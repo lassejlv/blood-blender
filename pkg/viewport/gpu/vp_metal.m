@@ -36,6 +36,7 @@ static_assert(VP_SLOTS == 16);
 @interface VPTexture : NSObject {
 @public
     id<MTLTexture> texture;
+    id<MTLTexture> display;
     id<MTLCommandBuffer> writer;
 }
 @end
@@ -228,6 +229,7 @@ uint64_t vp_texture_new(uint64_t h, uint32_t w, uint32_t ht, uint32_t layers, ui
         td.usage = MTLTextureUsageUnknown;
         if (usage & VP_TEX_TARGET) td.usage |= MTLTextureUsageRenderTarget;
         if (usage & VP_TEX_SAMPLED) td.usage |= MTLTextureUsageShaderRead;
+        if (format == VP_FMT_RGBA8) td.usage |= MTLTextureUsagePixelFormatView;
         if (layers) {
             td.textureType = MTLTextureType2DArray;
             td.arrayLength = layers;
@@ -267,7 +269,11 @@ uint64_t vp_texture_native(uint64_t tex) {
     if (t->writer && t->writer.status < MTLCommandBufferStatusCommitted) return 0;
     [t->writer waitUntilCompleted];
     if (t->writer.status == MTLCommandBufferStatusError) return 0;
-    return (uintptr_t)(__bridge void *)t->texture;
+    // fs_display already wrote sRGB bytes. Match ui's external image sampler,
+    // which reads linear light and encodes it again when compositing the window.
+    if (t->texture.pixelFormat != MTLPixelFormatRGBA8Unorm) return (uintptr_t)(__bridge void *)t->texture;
+    if (!t->display) t->display = [t->texture newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+    return (uintptr_t)(__bridge void *)t->display;
 }
 
 uint64_t vp_data(uint32_t index, uint8_t *out, size_t cap) {
