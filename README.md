@@ -30,6 +30,7 @@ A folder in `pkg/` or `tools/` with a `package.blood` joins the workspace by its
 Blood 0.0.22 and `lld` are needed.
 
 ```sh
+tools/wire/wire                  # after cloning and after pulling: lists all operators
 blood check                      # every package
 blood check && blood test && blood lint && blood build app.main -o out/blood-blender
 ```
