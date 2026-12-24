@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: node_shader_tex_checker.cc, node_shader_tex_gradient.cc,
+// node_shader_tex_magic.cc, node_shader_tex_white_noise.cc, node_shader_tex_brick.cc and
+// node_shader_tex_wave.cc of source/blender/nodes/shader/nodes. The Noise, Voronoi and Gabor
+// textures have files of their own.
+//
+// The first input of every texture is the place it is read at. When nothing is linked to it, Blender
+// takes the uniform image coordinates of the frame: `render_coordinates`.
+
+namespace pixels.comp
+
+/// sinf of the C library, bit for bit. Blender takes it from the system: these are the steps of glibc,
+/// from sysdeps/ieee754/flt-32/s_sinf.c and sincosf.h (Arm's optimized-routines, MIT). The nearest f32
+/// to the true sine is another one for one number in eighty.
+@inline(always)
+pub fn mf_sin(x: f32) -> f32 {
+    if !(x.abs() < 120.0) { return std.f64.sin(x.to_f64()).to_f32() }
+    mf_trig(x, 0)
+}
+
+/// cosf of the C library
+@inline(always)
+pub fn mf_cos(x: f32) -> f32 {
+    if !(x.abs() < 120.0) { return std.f64.cos(x.to_f64()).to_f32() }
+    mf_trig(x, 1)
+}
+
+@inline(always)
+priv fn mf_trig(y: f32, cosine: i32) -> f32 {
+    let a = y.to_f64()
+    let n = ((a * 10680707.430881744).to_i32() + 0x800000) >> 24
+    let x = a - n.to_f64() * 1.5707963267948966
+    let x2 = x * x
+    if (n ^ cosine) & 1 == 0 {
+        let v = if (n & 3) == 1 || (n & 3) == 2 { -x } else { x }
+        let x3 = v * x2
+        let s1 = 0.008332178146138854 + x2 * -0.00019517298981385725
+        return (v + x3 * -0.16666654943701084 + x3 * x2 * s1).to_f32()
+    }
+    let x4 = x2 * x2
+    let c2 = -0.001388676379437604 + x2 * 2.4390450703564542e-5
+    let c1 = 1.0 + x2 * -0.49999999725108224
+    let c = c1 + x4 * 0.041666623324344516 + x4 * x2 * c2
+    (if n & 2 != 0 { -c } else { c }).to_f32()
+}
+
+@inline(always)
+pub fn texture_put(mut dst: [f32], i: u64, r: f32, g: f32, b: f32) {
+    dst[i * 4] = r
+    dst[i * 4 + 1] = g
+    dst[i * 4 + 2] = b
+    dst[i * 4 + 3] = 1.0
+}
+
+priv fn texture_kind(o: TextureOutput) -> Kind { if o is .Color { .Color } else { .Float } }
+
+/// Spreads a row of factors, written at the start of `dst`, to grey pixels.
+priv fn texture_grey(mut dst: [f32]) {
+    let n = dst.len() / 4
+    for k in 0..n {
+        let i = n - 1 - k
+        let v = dst[i]
+        texture_put(mut dst, i, v, v, v)
+    }
+}
+
+@derive(Copy)
+pub struct CheckerOptions { output: TextureOutput = .Color }
+
+/// Checker Texture
+pub fn checker_texture(vector: Result, color1: Result, color2: Result, scale: Result, o: CheckerOptions) -> Result
+    needs { std.tasks.Tasks }
+{
+    let ins = [MfIn { r: vector, kind: .Float3 }, MfIn { r: color1, kind: .Color }, MfIn { r: color2, kind: .Color },
+        MfIn { r: scale, kind: .Float }]
+    mf_run(o, ins, texture_kind(o.output), false)
+}
+
+impl MfKernel for CheckerOptions {
+    fn mf_row(k: Self, rows: MfRows, _y: u64, mut dst: [f32]) {
+        let (v, a, b, s) = (rows.get(0), rows.get(1), rows.get(2), rows.get(3))
+        for i in 0..s.len() {
+            let x = checker_odd(v[i * 3], s[i])
+            let y = checker_odd(v[i * 3 + 1], s[i])
+            let z = checker_odd(v[i * 3 + 2], s[i])
+            let first = (x == y) == z
+            if k.output is .Factor {
+                dst[i] = mf_bool(first)
+                continue
+            }
+            for c in 0..4 { dst[i * 4 + c] = if first { a[i * 4 + c] } else { b[i * 4 + c] } }
+        }
+    }
+}
+
+@inline(always)
+priv fn checker_odd(x: f32, scale: f32) -> bool { mf_i32(((x * scale + 0.000001) * 0.999999).floor()) & 1 != 0 }
+
+@derive(Copy, Eq, Show)
+pub enum GradientType { Linear, Quadratic, Easing, Diagonal, Spherical, QuadraticSphere, Radial }
+
+@derive(Copy)
+pub struct GradientOptions { type: GradientType = .Linear, output: TextureOutput = .Color }
+
+/// Gradient Texture
+pub fn gradient_texture(vector: Result, o: GradientOptions) -> Result needs { std.tasks.Tasks } {
+    mf_run(o, [MfIn { r: vector, kind: .Float3 }], texture_kind(o.output), false)
+}
+
+impl MfKernel for GradientOptions {
+    fn mf_row(k: Self, rows: MfRows, _y: u64, mut dst: [f32]) {
+        let v = rows.get(0)
+        for i in 0..v.len() / 3 { dst[i] = gradient_at(k.type, MfVec.at(v, i)) }
+        if k.output is .Color { texture_grey(mut dst) }
+    }
+}
+
+@inline(always)
+priv fn gradient_at(type: GradientType, p: MfVec) -> f32 {
+    match type {
+        .Linear => mf_clamp(p.x, 0.0, 1.0),
+        .Quadratic => {
+            let r = mf_max(p.x, 0.0)
+            mf_clamp(r * r, 0.0, 1.0)
+        },
+        .Easing => {
+            let r = mf_min(mf_max(p.x, 0.0), 1.0)
+            let t = r * r
+            3.0 * t - 2.0 * t * r
+        },
+        .Diagonal => mf_clamp((p.x + p.y) * 0.5, 0.0, 1.0),
+        .Radial => (std.f64.atan2(p.y.to_f64(), p.x.to_f64()).to_f32().to_f64() / (std.f64.PI * 2.0) + 0.5).to_f32(),
+        .QuadraticSphere => {
+            let r = mf_max(0.999999 - p.length(), 0.0)
+            r * r
+        },
+        .Spherical => mf_max(0.999999 - p.length(), 0.0),
+    }
+}
+
+@derive(Copy)
+pub struct MagicOptions { depth: u64 = 2, output: TextureOutput = .Color }
+
+/// Magic Texture. The depth goes from 0 to 10.
+pub fn magic_texture(vector: Result, scale: Result, distortion: Result, o: MagicOptions) -> Result needs { std.tasks.Tasks } {
+    let ins = [MfIn { r: vector, kind: .Float3 }, MfIn { r: scale, kind: .Float }, MfIn { r: distortion, kind: .Float }]
+    mf_run(o, ins, texture_kind(o.output), false)
+}
+
+impl MfKernel for MagicOptions {
+    fn mf_row(k: Self, rows: MfRows, _y: u64, mut dst: [f32]) {
+        let (v, s, t) = (rows.get(0), rows.get(1), rows.get(2))
+        for i in 0..s.len() {
+            let c = magic_at(MfVec.at(v, i).times(s[i]), t[i], k.depth)
+            if k.output is .Color { texture_put(mut dst, i, c.x, c.y, c.z) } else { dst[i] = (c.x + c.y + c.z) * (1.0 / 3.0) }
+        }
+    }
+}
+
+priv fn magic_at(p: MfVec, d: f32, depth: u64) -> MfVec {
+    let x = mf_sin((p.x + p.y + p.z) * 5.0)
+    let y = mf_cos((-p.x + p.y - p.z) * 5.0)
+    let z = -mf_cos((-p.x - p.y + p.z) * 5.0)
+    if depth > 0 {
+        x *= d
+        y *= d
+        z *= d
+        y = -mf_cos(x - y + z) * d
+    }
+    if depth > 1 { x = mf_cos(x - y - z) * d }
+    if depth > 2 { z = mf_sin(-x - y - z) * d }
+    if depth > 3 { x = -mf_cos(-x + y - z) * d }
+    if depth > 4 { y = -mf_sin(-x + y + z) * d }
+    if depth > 5 { y = -mf_cos(-x + y + z) * d }
+    if depth > 6 { x = mf_cos(x + y + z) * d }
+    if depth > 7 { z = mf_sin(x + y - z) * d }
+    if depth > 8 { x = -mf_cos(-x - y + z) * d }
+    if depth > 9 { y = -mf_sin(x - y + z) * d }
+    if d != 0.0 {
+        let twice = d * 2.0
+        x /= twice
+        y /= twice
+        z /= twice
+    }
+    MfVec { x: 0.5 - x, y: 0.5 - y, z: 0.5 - z }
+}
+
+@derive(Copy)
+pub struct WhiteNoiseOptions { dimensions: u64 = 2, output: TextureOutput = .Color }
+
+/// White Noise Texture. `vector` counts from two dimensions on, `w` in one and four.
+pub fn white_noise_texture(vector: Result, w: Result, o: WhiteNoiseOptions) -> Result needs { std.tasks.Tasks } {
+    let ins = [MfIn { r: vector, kind: .Float3 }, MfIn { r: w, kind: .Float }]
+    let kind = texture_kind(o.output)
+    match o.dimensions {
+        1 => mf_run(o, ins[1..2], kind, false),
+        4 => mf_run(o, ins, kind, false),
+        _ => mf_run(o, ins[0..1], kind, false),
+    }
+}
+
+impl MfKernel for WhiteNoiseOptions {
+    fn mf_row(k: Self, rows: MfRows, _y: u64, mut dst: [f32]) {
+        let v = rows.get(0)
+        let color = k.output is .Color
+        let n = if color { dst.len() / 4 } else { dst.len() }
+        let one: f32 = 1.0
+        let two: f32 = 2.0
+        for i in 0..n {
+            let (a, b, c) = match k.dimensions {
+                1 => {
+                    let x = v[i].to_bits()
+                    (hash1(x), hash2(x, one.to_bits()), hash2(x, two.to_bits()))
+                },
+                2 => {
+                    let (x, y) = (v[i * 3].to_bits(), v[i * 3 + 1].to_bits())
+                    (hash2(x, y), hash3(x, y, one.to_bits()), hash3(x, y, two.to_bits()))
+                },
+                3 => {
+                    let (x, y, z) = (v[i * 3].to_bits(), v[i * 3 + 1].to_bits(), v[i * 3 + 2].to_bits())
+                    (hash3(x, y, z), hash4(x, y, z, one.to_bits()), hash4(x, y, z, two.to_bits()))
+                },
+                _ => {
+                    let (x, y, z) = (v[i * 3].to_bits(), v[i * 3 + 1].to_bits(), v[i * 3 + 2].to_bits())
+                    let w = rows.get(1)[i].to_bits()
+                    (hash4(x, y, z, w), hash4(z, x, w, y), hash4(w, z, y, x))
+                },
+            }
+            if color { texture_put(mut dst, i, hash_unit(a), hash_unit(b), hash_unit(c)) } else { dst[i] = hash_unit(a) }
+        }
+    }
+}
+
+/// A frequency of 0 turns both the offset and the squash off.
+@derive(Copy)
+pub struct BrickOptions {
+    offset: f32 = 0.5, offset_frequency: i32 = 2, squash: f32 = 1.0, squash_frequency: i32 = 2, output: TextureOutput = .Color,
+}
+
+/// Brick Texture
+pub fn brick_texture(vector: Result, color1: Result, color2: Result, mortar: Result, scale: Result, mortar_size: Result,
+    mortar_smooth: Result, bias: Result, brick_width: Result, row_height: Result, o: BrickOptions) -> Result
+    needs { std.tasks.Tasks }
+{
+    let ins = [MfIn { r: vector, kind: .Float3 }, MfIn { r: color1, kind: .Color }, MfIn { r: color2, kind: .Color },
+        MfIn { r: mortar, kind: .Color }, MfIn { r: scale, kind: .Float }, MfIn { r: mortar_size, kind: .Float },
+        MfIn { r: mortar_smooth, kind: .Float }, MfIn { r: bias, kind: .Float }, MfIn { r: brick_width, kind: .Float },
+        MfIn { r: row_height, kind: .Float }]
+    mf_run(o, ins, texture_kind(o.output), false)
+}
+
+impl MfKernel for BrickOptions {
+    fn mf_row(k: Self, rows: MfRows, _y: u64, mut dst: [f32]) {
+        let (v, a, b, m) = (rows.get(0), rows.get(1), rows.get(2), rows.get(3))
+        let (scale, size, smooth) = (rows.get(4), rows.get(5), rows.get(6))
+        let (bias, width, height) = (rows.get(7), rows.get(8), rows.get(9))
+        for i in 0..scale.len() {
+            let (tint, f) = brick_at(k, v[i * 3] * scale[i], v[i * 3 + 1] * scale[i], size[i], smooth[i], bias[i], width[i], height[i])
+            if k.output is .Factor {
+                dst[i] = f
+                continue
+            }
+            for c in 0..4 {
+                let at = i * 4 + c
+                let color = if f != 1.0 { a[at] * (1.0 - tint) + b[at] * tint } else { a[at] }
+                dst[at] = color * (1.0 - f) + m[at] * f
+            }
+        }
+    }
+}
+
+/// How much of the second colour the brick has, and how much mortar lies here.
+priv fn brick_at(o: BrickOptions, px: f32, py: f32, size: f32, smooth: f32, bias: f32, width0: f32, height: f32) -> (f32, f32) {
+    let width = width0
+    let offset: f32 = 0.0
+    let row = mf_i32((py / height).floor())
+    if o.offset_frequency != 0 && o.squash_frequency != 0 {
+        width *= if row % o.squash_frequency != 0 { 1.0 } else { o.squash }
+        offset = if row % o.offset_frequency != 0 { 0.0 } else { width * o.offset }
+    }
+    let number = mf_i32(((px + offset) / width).floor())
+    let x = (px + offset) - width * number.to_f32()
+    let y = py - height * row.to_f32()
+    let tint = mf_clamp(brick_noise((row.cast_unsigned() << 16u32).wrapping_add(number.cast_unsigned() & 0xffff)) + bias, 0.0, 1.0)
+    let near = mf_min(mf_min(mf_min(x, y), width - x), height - y)
+    if near >= size { return (tint, 0.0) }
+    if smooth == 0.0 { return (tint, 1.0) }
+    let d = 1.0 - near / size
+    if !(d < smooth) { return (tint, 1.0) }
+    let f = d / smooth
+    let ff = f * f
+    (tint, 3.0 * ff - 2.0 * ff * f)
+}
+
+@overflow(wrap)
+priv fn brick_noise(seed: u32) -> f32 {
+    let a = (seed + 1013) & 0x7fffffff
+    let n = (a >> 13u32) ^ a
+    let nn = (n * (n * n * 60493 + 19990303) + 1376312589) & 0x7fffffff
+    0.5 * (nn.to_f32() / 1073741824.0)
+}
+
+@derive(Copy, Eq, Show)
+pub enum WaveType { Bands, Rings }
+
+/// Diagonal is for bands and Spherical for rings; each stands for the other when they are swapped.
+@derive(Copy, Eq, Show)
+pub enum WaveDirection { X, Y, Z, Diagonal, Spherical }
+
+@derive(Copy, Eq, Show)
+pub enum WaveProfile { Sine, Saw, Triangle }
+
+@derive(Copy)
+pub struct WaveOptions {
+    type: WaveType = .Bands, direction: WaveDirection = .X, profile: WaveProfile = .Sine, output: TextureOutput = .Color,
+}
+
+/// Wave Texture
+pub fn wave_texture(vector: Result, scale: Result, distortion: Result, detail: Result, detail_scale: Result, detail_roughness: Result,
+    phase: Result, o: WaveOptions) -> Result needs { std.tasks.Tasks }
+{
+    let ins = [MfIn { r: vector, kind: .Float3 }, MfIn { r: scale, kind: .Float }, MfIn { r: distortion, kind: .Float },
+        MfIn { r: detail, kind: .Float }, MfIn { r: detail_scale, kind: .Float }, MfIn { r: detail_roughness, kind: .Float },
+        MfIn { r: phase, kind: .Float }]
+    mf_run(o, ins, texture_kind(o.output), false)
+}
+
+impl MfKernel for WaveOptions {
+    fn mf_row(k: Self, rows: MfRows, _y: u64, mut dst: [f32]) {
+        let (v, scale, distortion) = (rows.get(0), rows.get(1), rows.get(2))
+        let (detail, detail_scale, rough, phase) = (rows.get(3), rows.get(4), rows.get(5), rows.get(6))
+        for i in 0..scale.len() {
+            let q = MfVec.at(v, i).times(scale[i])
+            let p = MfVec { x: (q.x + 0.000001) * 0.999999, y: (q.y + 0.000001) * 0.999999, z: (q.z + 0.000001) * 0.999999 }
+            let n = wave_place(k, p) + phase[i]
+            if distortion[i] != 0.0 {
+                let d = detail_scale[i]
+                n += distortion[i] * (noise_fbm(Noise3 { x: p.x * d, y: p.y * d, z: p.z * d }, detail[i], rough[i], 2.0, true) * 2.0 - 1.0)
+            }
+            dst[i] = wave_profile(k.profile, n)
+        }
+        if k.output is .Color { texture_grey(mut dst) }
+    }
+}
+
+@inline(always)
+priv fn wave_place(k: WaveOptions, p: MfVec) -> f32 {
+    if k.type is .Bands {
+        return match k.direction {
+            .X => p.x * 20.0,
+            .Y => p.y * 20.0,
+            .Z => p.z * 20.0,
+            _ => (p.x + p.y + p.z) * 10.0,
+        }
+    }
+    let r = match k.direction {
+        .X => MfVec { x: p.x * 0.0, ..p },
+        .Y => MfVec { y: p.y * 0.0, ..p },
+        .Z => MfVec { z: p.z * 0.0, ..p },
+        _ => p,
+    }
+    r.length() * 20.0
+}
+
+/// The turns are divided out in f64, as in the C code.
+@inline(always)
+priv fn wave_profile(profile: WaveProfile, n: f32) -> f32 {
+    match profile {
+        .Sine => 0.5 + 0.5 * mf_sin((n.to_f64() - std.f64.PI / 2.0).to_f32()),
+        .Saw => {
+            let t = (n.to_f64() / (std.f64.PI * 2.0)).to_f32()
+            t - t.floor()
+        },
+        .Triangle => {
+            let t = (n.to_f64() / (std.f64.PI * 2.0)).to_f32()
+            (t - (t + 0.5).floor()).abs() * 2.0
+        },
+    }
+}

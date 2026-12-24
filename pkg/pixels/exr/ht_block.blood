@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// OpenJPH src/core/coding/{ojph_block_encoder.cpp,ojph_block_decoder32.cpp,ojph_block_decoder64.cpp}.
+// Copyright (c) 2019, Aous Naman, Kakadu Software Pty Ltd, Australia, and
+// The University of New South Wales, Sydney, Australia. BSD-2-Clause; see HT-LICENSES.txt.
+
+namespace pixels.exr
+
+// OpenEXR uses one lossless cleanup pass. The three bitstreams run in different directions:
+// MagSgn forwards LSB first, MEL forwards MSB first, and VLC backwards LSB first.
+const HT_EXP: [u64; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5]
+
+struct HtBits { data: Vec<u8>, bits: u64 = 0, used: u64 = 0, stuff: bool = false }
+
+@inline(always)
+priv fn ht_msb(mut s: HtBits, v: u64) {
+    s.bits = s.bits << 1 | (v & 1)
+    s.used += 1
+    if s.used == 8 {
+        s.data.push(s.bits.to_u8())
+        s.used = if s.bits == 255 { 1 } else { 0 }
+        s.bits = 0
+    }
+}
+
+priv fn ht_msb_word(mut s: HtBits, v: u64, n: u64) {
+    for i in 0..n { ht_msb(mut s, v >> (n - 1 - i)) }
+}
+
+@inline(always)
+priv fn ht_mag(mut s: HtBits, v: u64, n: u64) {
+    s.bits |= (v & ((1u64 << n) - 1)) << s.used
+    s.used += n
+    loop {
+        let len: u64 = if s.stuff { 7 } else { 8 }
+        if s.used < len { break }
+        let byte = (s.bits & ((1u64 << len) - 1)).to_u8()
+        s.data.push(byte)
+        s.bits >>= len
+        s.used -= len
+        s.stuff = byte == 255
+    }
+}
+
+@inline(always)
+priv fn ht_vlc(mut s: HtBits, v: u64, n: u64) {
+    s.bits |= v << s.used
+    s.used += n
+    while s.used >= 7 {
+        let len: u64 = if s.stuff && s.bits & 127 == 127 { 7 } else { 8 }
+        if s.used < len { break }
+        let byte = (s.bits & ((1u64 << len) - 1)).to_u8()
+        s.data.push(byte)
+        s.bits >>= len
+        s.used -= len
+        s.stuff = byte > 0x8f
+    }
+}
+
+struct HtMel { stream: HtBits, k: u64 = 0, run: u64 = 0 }
+
+priv fn ht_event(mut m: HtMel, one: bool) {
+    let e = HT_EXP[m.k]
+    if one {
+        ht_msb(mut m.stream, 0)
+        ht_msb_word(mut m.stream, m.run, e)
+        m.run = 0
+        if m.k > 0 { m.k -= 1 }
+    } else {
+        m.run += 1
+        if m.run == 1u64 << e {
+            ht_msb(mut m.stream, 1)
+            m.run = 0
+            if m.k < 12 { m.k += 1 }
+        }
+    }
+}
+
+priv fn ht_terminate(mut ms: HtBits, mut mel: HtMel, mut vlc: HtBits) -> bool {
+    if ms.used > 0 {
+        let limit: u64 = if ms.stuff { 127 } else { 255 }
+        let v = ms.bits | (limit & (255u64 << ms.used))
+        if v != 255 { ms.data.push(v.to_u8()) }
+    } else if ms.stuff {
+        ms.data.truncate(ms.data.len() - 1)
+    }
+    if mel.run != 0 { ht_msb(mut mel.stream, 1) }
+    let left = 8 - mel.stream.used
+    let m = mel.stream.bits << left
+    let mm = (255u64 << left) & 255
+    let vm = (1u64 << vlc.used) - 1
+    if mm | vm != 0 {
+        let both = m | vlc.bits
+        if (both ^ m) & mm == 0 && (both ^ vlc.bits) & vm == 0 && both != 255 && vlc.data.len() > 1 {
+            mel.stream.data.push(both.to_u8())
+        } else {
+            mel.stream.data.push(m.to_u8())
+            vlc.data.push(vlc.bits.to_u8())
+        }
+    }
+    let size = mel.stream.data.len() + vlc.data.len()
+    if size > 4079 || size < 2 { return false }
+    vlc.data[0] = (size >> 4).to_u8()
+    vlc.data[1] = vlc.data[1] & 0xf0 | (size & 15).to_u8()
+    vlc.data.reverse()
+    ms.data.push_bytes(mel.stream.data)
+    ms.data.push_bytes(vlc.data)
+    true
+}
+
+@derive(Copy)
+struct HtU { prefix: u64, plen: u64, suffix: u64 = 0, slen: u64 = 0, ext: u64 = 0, elen: u64 = 0 }
+
+priv fn ht_u(v: u64) -> HtU {
+    if v == 0 { return HtU { prefix: 0, plen: 0 } }
+    if v <= 2 { return HtU { prefix: v, plen: v } }
+    if v <= 4 { return HtU { prefix: 4, plen: 3, suffix: v - 3, slen: 1 } }
+    if v <= 32 { return HtU { prefix: 0, plen: 3, suffix: v - 5, slen: 5 } }
+    HtU { prefix: 0, plen: 3, suffix: 28 + (v - 33) % 4, slen: 5, ext: (v - 33) / 4, elen: 4 }
+}
+
+priv fn ht_write_pair(mut vlc: HtBits, mut mel: HtMel, first: bool, x: u64, y: u64) {
+    let a = ht_u(x)
+    let b = ht_u(y)
+    if first && x > 0 && y > 0 {
+        let both = x > 2 && y > 2
+        ht_event(mut mel, both)
+        if both {
+            a = ht_u(x - 2)
+            b = ht_u(y - 2)
+        } else if x > 2 {
+            b = HtU { prefix: y - 1, plen: 1 }
+        }
+    }
+    ht_vlc(mut vlc, a.prefix | b.prefix << a.plen, a.plen + b.plen)
+    ht_vlc(mut vlc, a.suffix | b.suffix << a.slen, a.slen + b.slen)
+    ht_vlc(mut vlc, a.ext | b.ext << a.elen, a.elen + b.elen)
+}
+
+// Boundary entries hold the largest exponent of two neighbouring samples in the row above.
+struct HtRow { top: [u64; 66], west: u64 = 0, carry: u64 = 0 }
+
+@inline(always)
+priv fn ht_context(r: HtRow, j: u64, first: bool) -> u64 {
+    if first { return (r.west >> 1) | (r.west & 1) }
+    let ctx: u64 = if r.top[j] != 0 { 1 } else { 0 }
+    if r.west & 12 != 0 { ctx |= 2 }
+    if r.top[j + 1] != 0 { ctx |= 4 }
+    ctx
+}
+
+@inline(always)
+priv fn ht_kappa(r: HtRow, j: u64, rho: u64, first: bool) -> u64 {
+    if first || rho.popcount() <= 1 { return 1 }
+    std.num.max(2, std.num.max(r.top[j], r.top[j + 1])) - 1
+}
+
+@inline(always)
+priv fn ht_advance(mut r: HtRow, j: u64, rho: u64, left: u64, right: u64) {
+    r.top[j] = std.num.max(r.carry, left)
+    r.carry = right
+    r.west = rho
+}
+
+@derive(Copy)
+struct HtRect { base: u64, stride: u64, w: u64, h: u64 }
+
+priv fn ht_encode_block(src: [i64], b: HtRect) -> Option<Vec<u8>> {
+    let ms = HtBits { data: Vec.with_capacity(b.w * b.h) }
+    let vlc = HtBits { data: [255], bits: 15, used: 4, stuff: true }
+    let mel = HtMel { stream: HtBits { data: [] } }
+    let r = HtRow { top: [0; 66] }
+    let nonzero = false
+    let cols = (b.w + 1) / 2
+    for row in 0..(b.h + 1) / 2 {
+        r.west = 0
+        r.carry = 0
+        let u: [u64; 2] = [0; 2]
+        for j in 0..cols {
+            let ctx = ht_context(r, j, row == 0)
+            let rho: u64 = 0
+            let exp: [u64; 4] = [0; 4]
+            let mag: [u64; 4] = [0; 4]
+            let peak: u64 = 0
+            for k in 0..4u64 {
+                let y = row * 2 + k % 2
+                let x = j * 2 + k / 2
+                if x >= b.w || y >= b.h { continue }
+                let v = src[b.base + y * b.stride + x]
+                if v == 0 { continue }
+                nonzero = true
+                rho |= 1u64 << k
+                let t = 2 * v.unsigned_abs() - 1
+                exp[k] = 64 - t.leading_zeros()
+                peak = std.num.max(peak, exp[k])
+                mag[k] = if v < 0 { t } else { t - 1 }
+            }
+            let kappa = ht_kappa(r, j, rho, row == 0)
+            let width = std.num.max(peak, kappa)
+            u[j % 2] = width - kappa
+            let e: u64 = 0
+            if width > kappa {
+                for k in 0..4u64 { if exp[k] == peak { e |= 1u64 << k } }
+            }
+            let table: u64 = if row == 0 { 0 } else { 2048 }
+            let code = HT_ENC[table + ctx * 256 + rho * 16 + e].to_u64()
+            ht_vlc(mut vlc, code >> 8, code >> 4 & 7)
+            if ctx == 0 { ht_event(mut mel, rho != 0) }
+            for k in 0..4u64 {
+                if rho >> k & 1 != 0 { ht_mag(mut ms, mag[k], width - (code >> k & 1)) }
+            }
+            ht_advance(mut r, j, rho, exp[1], exp[3])
+            if j % 2 == 1 || j + 1 == cols {
+                ht_write_pair(mut vlc, mut mel, row == 0, u[0], if j % 2 == 1 { u[1] } else { 0 })
+            }
+        }
+        r.top[cols] = r.carry
+    }
+    if !nonzero { return .Some([]) }
+    if !ht_terminate(mut ms, mut mel, mut vlc) { return .None }
+    let HtBits { data, .. } = move ms
+    .Some(move data)
+}
+
+@derive(Copy)
+struct HtReader {
+    at: u64 = 0, bits: u64 = 0, len: u64 = 0, stuff: bool = false,
+    k: u64 = 0, run: u64 = 0, one: bool = false, bad: bool = false,
+}
+
+@inline(always)
+priv fn ht_take(mut r: HtReader, n: u64) -> u64 {
+    if r.len < n {
+        r.bad = true
+        return 0
+    }
+    let v = r.bits & ((1u64 << n) - 1)
+    r.bits >>= n
+    r.len -= n
+    v
+}
+
+@inline(always)
+priv fn ht_read_mag(mut r: HtReader, src: [u8], n: u64) -> u64 {
+    while r.len < n {
+        let v: u64 = if r.at < src.len() { src[r.at].to_u64() } else { 255 }
+        if r.at > src.len() { r.bad = true }
+        r.at += 1
+        r.bits |= v << r.len
+        r.len += if r.stuff { 7 } else { 8 }
+        r.stuff = v == 255
+    }
+    ht_take(mut r, n)
+}
+
+@inline(always)
+priv fn ht_refill(mut r: HtReader, src: [u8]) {
+    while r.len <= 48 && r.at > 0 {
+        r.at -= 1
+        let v = src[r.at].to_u64()
+        let drop = r.stuff && v & 127 == 127
+        r.bits |= (if drop { v & 127 } else { v }) << r.len
+        r.len += if drop { 7 } else { 8 }
+        r.stuff = v > 0x8f
+    }
+}
+
+priv fn ht_mel_bit(mut m: HtReader, src: [u8]) -> u64 {
+    if m.len == 0 {
+        if m.at >= src.len() - 1 {
+            m.bad = true
+            return 1
+        }
+        m.bits = src[m.at].to_u64()
+        if m.at + 2 == src.len() { m.bits |= 15 }
+        m.at += 1
+        m.len = if m.stuff { 7 } else { 8 }
+        m.stuff = m.bits == 255
+    }
+    m.len -= 1
+    m.bits >> m.len & 1
+}
+
+priv fn ht_read_event(mut m: HtReader, src: [u8]) -> bool {
+    if m.run == 0 && !m.one {
+        let e = HT_EXP[m.k]
+        if ht_mel_bit(mut m, src) == 1 {
+            m.run = 1u64 << e
+            if m.k < 12 { m.k += 1 }
+        } else {
+            for _ in 0..e {
+                let bit = ht_mel_bit(mut m, src)
+                m.run = m.run << 1 | bit
+            }
+            m.one = true
+            if m.k > 0 { m.k -= 1 }
+        }
+    }
+    if m.run > 0 {
+        m.run -= 1
+        return false
+    }
+    m.one = false
+    true
+}
+
+@inline(always)
+priv fn ht_prefix(mut r: HtReader, present: bool) -> u64 {
+    if !present { return 0 }
+    if ht_take(mut r, 1) != 0 { return 1 }
+    if ht_take(mut r, 1) != 0 { return 2 }
+    if ht_take(mut r, 1) != 0 { 3 } else { 5 }
+}
+
+@inline(always)
+priv fn ht_suffix(mut r: HtReader, pre: u64) -> u64 {
+    if pre < 3 { return pre }
+    pre + ht_take(mut r, if pre == 3 { 1 } else { 5 })
+}
+
+priv fn ht_read_pair(mut r: HtReader, mut m: HtReader, src: [u8], first: bool, a: bool, b: bool) -> [u64; 2] {
+    if !a && !b { return [0, 0] }
+    ht_refill(mut r, src)
+    let both = first && a && b && ht_read_event(mut m, src)
+    let x = ht_prefix(mut r, a)
+    let y = if first && !both && x > 2 && b { 1 + ht_take(mut r, 1) } else { ht_prefix(mut r, b) }
+    x = ht_suffix(mut r, x)
+    y = ht_suffix(mut r, y)
+    if x >= 33 { x += 4 * ht_take(mut r, 4) }
+    if y >= 33 { y += 4 * ht_take(mut r, 4) }
+    if both { [x + 2, y + 2] } else { [x, y] }
+}
+
+priv fn ht_decode_block(src: [u8], b: HtRect, mut dst: Vec<i64>) -> bool {
+    let n = src.len()
+    if n < 2 { return false }
+    let size = src[n - 1].to_u64() * 16 + (src[n - 2] & 15).to_u64()
+    if size < 2 || size > n || size > 4079 { return false }
+    let mag: [u8] = src[..n - size]
+    let tail: [u8] = src[n - size..]
+    let start = (src[n - 2] >> 4).to_u64()
+    let vlc = HtReader { at: size - 2, bits: start, len: if start & 7 == 7 { 3 } else { 4 }, stuff: start > 8 }
+    let mel = HtReader {}
+    let ms = HtReader {}
+    let r = HtRow { top: [0; 66] }
+    let cols = (b.w + 1) / 2
+    for row in 0..(b.h + 1) / 2 {
+        let first = row == 0
+        r.west = 0
+        r.carry = 0
+        let j: u64 = 0
+        while j < cols {
+            let count = std.num.min(2, cols - j)
+            let code: [u64; 2] = [0; 2]
+            ht_refill(mut vlc, tail)
+            for q in 0..count {
+                let ctx = ht_context(r, j + q, first)
+                if ctx != 0 || ht_read_event(mut mel, tail) {
+                    let table: u64 = if first { 0 } else { 1024 }
+                    let v = HT_DEC[table + ctx * 128 + (vlc.bits & 127)].to_u64()
+                    if v & 7 == 0 { return false }
+                    let _ = ht_take(mut vlc, v & 7)
+                    code[q] = v
+                }
+                r.west = code[q] >> 4 & 15
+            }
+            let u = ht_read_pair(mut vlc, mut mel, tail, first, code[0] & 8 != 0, code[1] & 8 != 0)
+            if vlc.bad || mel.bad { return false }
+            for q in 0..count {
+                let rho = code[q] >> 4 & 15
+                let width = ht_kappa(r, j + q, rho, first) + u[q]
+                if width > 40 { return false }
+                let exp: [u64; 4] = [0; 4]
+                for k in 0..4u64 {
+                    if rho >> k & 1 == 0 { continue }
+                    let x = 2 * (j + q) + k / 2
+                    let y = 2 * row + k % 2
+                    if x >= b.w || y >= b.h { return false }
+                    let len = width - (code[q] >> (8 + k) & 1)
+                    let s = ht_read_mag(mut ms, mag, len) | ((code[q] >> (12 + k) & 1) << len)
+                    exp[k] = 64 - (s | 1).leading_zeros()
+                    let v = ((s >> 1) + 1).to_i64()
+                    dst[b.base + y * b.stride + x] = if s & 1 == 0 { v } else { -v }
+                }
+                ht_advance(mut r, j + q, rho, exp[1], exp[3])
+            }
+            j += count
+        }
+        r.top[cols] = r.carry
+    }
+    !ms.bad
+}

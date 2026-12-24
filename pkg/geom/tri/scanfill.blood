@@ -1,0 +1,772 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Port of source/blender/blenlib/intern/scanfill.cc of Blender 5.3.1: fills outlines, with holes
+// and outlines in any order, by sweeping from the top. Pointers are indices here.
+//
+// Vertices with the same height and place keep the order of the C library's sort. This port
+// sorts as glibc's qsort does, which is what the Linux build uses; on a Mac Blender may start
+// from another one of several equal points.
+namespace geom
+
+/// Removes edges without a length. Edges must follow each other along the outlines.
+pub const SCANFILL_CALC_REMOVE_DOUBLES: u32 = 2
+/// Finds out which outlines are separate, unless the caller has numbered them.
+pub const SCANFILL_CALC_POLYS: u32 = 4
+/// Outlines may lie in each other. Without it no point may be in more than one.
+pub const SCANFILL_CALC_HOLES: u32 = 8
+/// Edges may have loose ends, which are taken off first.
+pub const SCANFILL_CALC_LOOSE: u32 = 16
+
+/// `SF_POLY_UNSET`. Blender counts outlines in 16 bits, this port in 32.
+pub const SF_POLY_UNSET: u32 = 0xffff_ffff
+
+const SF_EPSILON: f32 = 0.00003
+const SF_NEW: u8 = 0
+const SF_AVAILABLE: u8 = 1
+const SF_ZERO_LEN: u8 = 2
+const SF_EDGE_INTERNAL: u8 = 2
+const SF_NONE: u32 = 0xffff_ffff
+
+@derive(Copy)
+pub struct ScanFillVert {
+    co: math.Vec3
+    /// `co` in the plane of the fill.
+    xy: math.Vec2 = SF_ORIGIN
+    poly_nr: u32
+    /// Free for the caller.
+    keyindex: u32 = 0
+    /// The vertex that takes the place of one without a length of edge.
+    same_as: u32 = 0
+    /// How many edges use the vertex, modulo 256.
+    edge_count: u8 = 0
+    f: u8 = 0
+    user_flag: u8 = 0
+    /// True when the vertex has been taken off the list.
+    gone: bool = false
+}
+
+const SF_ORIGIN: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+
+@derive(Copy)
+pub struct ScanFillEdge {
+    v1: u32
+    v2: u32
+    poly_nr: u32
+    /// Free for the caller. Edges that the fill makes have 0.
+    tmp: u32 = 0
+    f: u8 = 0
+    user_flag: u8 = 0
+    next: u32 = 0xffff_ffff
+    prev: u32 = 0xffff_ffff
+}
+
+@derive(Copy)
+struct SfList { first: u32, last: u32 }
+
+const SF_EMPTY: SfList = SfList { first: 0xffff_ffff, last: 0xffff_ffff }
+
+pub struct ScanFillContext {
+    verts: Vec<ScanFillVert>
+    edges: Vec<ScanFillEdge>
+    /// The triangles, after `scanfill_calc`.
+    faces: Vec<[u32; 3]>
+    /// Add 1, wrapping, before each outline to number them, which saves finding out.
+    poly_nr: u32
+    /// The vertices in the order that Blender's list has after `scanfill_calc`.
+    vert_order: Vec<u32>
+    edge_list: SfList
+}
+
+/// `BLI_scanfill_begin`.
+pub fn scanfill_begin() -> ScanFillContext {
+    ScanFillContext { verts: [], edges: [], faces: [], poly_nr: SF_POLY_UNSET, vert_order: [], edge_list: SF_EMPTY }
+}
+
+/// Adds a point and returns its number.
+pub fn scanfill_vert_add(mut sf: ScanFillContext, co: math.Vec3) -> u32 {
+    sf.verts.push(ScanFillVert { co, poly_nr: sf.poly_nr })
+    (sf.verts.len() - 1).to_u32()
+}
+
+/// Adds an edge between two points and returns its number.
+pub fn scanfill_edge_add(mut sf: ScanFillContext, v1: u32, v2: u32) -> u32 {
+    let e = sf_edge_new(mut sf, v1, v2)
+    sf_addtail(mut sf.edges, mut sf.edge_list, e)
+    e
+}
+
+priv fn sf_edge_new(mut sf: ScanFillContext, v1: u32, v2: u32) -> u32 {
+    sf.edges.push(ScanFillEdge { v1, v2, poly_nr: sf.poly_nr })
+    (sf.edges.len() - 1).to_u32()
+}
+
+priv fn sf_addtail(mut edges: Vec<ScanFillEdge>, mut list: SfList, e: u32) {
+    edges[e.to_u64()].next = SF_NONE
+    edges[e.to_u64()].prev = list.last
+    if list.last != SF_NONE { edges[list.last.to_u64()].next = e }
+    if list.first == SF_NONE { list.first = e }
+    list.last = e
+}
+
+/// Leaves the links of `e` itself, as `BLI_remlink` does.
+priv fn sf_remlink(mut edges: Vec<ScanFillEdge>, mut list: SfList, e: u32) {
+    let link = edges[e.to_u64()]
+    if link.next != SF_NONE { edges[link.next.to_u64()].prev = link.prev }
+    if link.prev != SF_NONE { edges[link.prev.to_u64()].next = link.next }
+    if list.last == e { list.last = link.prev }
+    if list.first == e { list.first = link.next }
+}
+
+priv fn sf_insert_before(mut edges: Vec<ScanFillEdge>, mut list: SfList, next: u32, e: u32) {
+    let prev = edges[next.to_u64()].prev
+    if list.first == next { list.first = e }
+    edges[e.to_u64()].next = next
+    edges[e.to_u64()].prev = prev
+    edges[next.to_u64()].prev = e
+    if prev != SF_NONE { edges[prev.to_u64()].next = e }
+}
+
+/// A point of the sweep and the edges that hang down from it, from left to right.
+@derive(Copy)
+struct SfSweep { xy: math.Vec2, vert: u32, list: SfList }
+
+/// `vergscdata`: from top to bottom, then from left to right.
+@inline(always)
+priv fn sf_cmp(a: math.Vec2, b: math.Vec2) -> i32 {
+    if a.y < b.y { 1 } else if a.y > b.y { -1 } else if a.x > b.x { 1 } else if a.x < b.x { -1 } else { 0 }
+}
+
+/// The merge sort of glibc's qsort, step by step, so that points that compare as equal, or with
+/// NaN, come out the same.
+priv fn sf_sort(mut a: Vec<SfSweep>, mut tmp: Vec<SfSweep>, from: u64, n: u64) {
+    if n <= 1 { return }
+    let n1 = n / 2
+    let mid = from + n1
+    let end = from + n
+    sf_sort(mut a, mut tmp, from, n1)
+    sf_sort(mut a, mut tmp, mid, n - n1)
+    let i = from
+    let j = mid
+    let k: u64 = 0
+    while i < mid && j < end {
+        if sf_cmp(a[i].xy, a[j].xy) <= 0 {
+            tmp[k] = a[i]
+            i += 1
+        } else {
+            tmp[k] = a[j]
+            j += 1
+        }
+        k += 1
+    }
+    while i < mid {
+        tmp[k] = a[i]
+        i += 1
+        k += 1
+    }
+    for x in 0..k { a[from + x] = tmp[x] }
+}
+
+/// `bsearch` of glibc: the place of a point like this one, `sc.len()` when there is none.
+priv fn sf_search(sc: Vec<SfSweep>, xy: math.Vec2) -> u64 {
+    let l: u64 = 0
+    let u = sc.len()
+    while l < u {
+        let i = (l + u) / 2
+        let c = sf_cmp(xy, sc[i].xy)
+        if c < 0 { u = i } else if c > 0 { l = i + 1 } else { return i }
+    }
+    sc.len()
+}
+
+/// `testedgeside`: is `v3` to the right of the line from `v1` to `v2`, or on it, but not on one
+/// of its ends?
+@inline(always)
+priv fn sf_right_of(v1: math.Vec2, v2: math.Vec2, v3: math.Vec2) -> bool {
+    let inp = (v2.x - v1.x) * (v1.y - v3.y) + (v1.y - v2.y) * (v1.x - v3.x)
+    if inp < 0.0 { return false }
+    if inp == 0.0 {
+        if v1.x == v3.x && v1.y == v3.y { return false }
+        if v2.x == v3.x && v2.y == v3.y { return false }
+    }
+    true
+}
+
+/// `cos_v2v2v2`: of the angle at `p2`.
+priv fn sf_cos(p1: math.Vec2, p2: math.Vec2, p3: math.Vec2) -> f32 {
+    dot2(normalize_len2(sub2(p2, p1)).0, normalize_len2(sub2(p2, p3)).0)
+}
+
+/// How far to the left the edge from `top` to `to` leans.
+@inline(always)
+priv fn sf_slope(top: math.Vec2, to: math.Vec2) -> f32 {
+    let dy = to.y - top.y
+    if dy == 0.0 { 1.0e10 * (to.x - top.x) } else { (top.x - to.x) / dy }
+}
+
+@inline(always)
+priv fn sf_xy(sf: ScanFillContext, v: u32) -> math.Vec2 { sf.verts[v.to_u64()].xy }
+
+@inline(always)
+priv fn sf_count(mut sf: ScanFillContext, v: u32, by: u8) {
+    sf.verts[v.to_u64()].edge_count = sf.verts[v.to_u64()].edge_count.wrapping_add(by)
+}
+
+const SF_LESS: u8 = 255
+
+/// Counts the edge off at both ends.
+@inline(always)
+priv fn sf_uncount(mut sf: ScanFillContext, e: u32) {
+    let edge = sf.edges[e.to_u64()]
+    sf_count(mut sf, edge.v1, SF_LESS)
+    sf_count(mut sf, edge.v2, SF_LESS)
+}
+
+/// `addedgetoscanlist`: hangs the edge from its upper point. Returns the place of that point
+/// when it has an edge to the same vertex already, else `sc.len()`.
+priv fn sf_hang(mut sf: ScanFillContext, mut sc: Vec<SfSweep>, e: u32) -> u64 {
+    let i = e.to_u64()
+    let a = sf_xy(sf, sf.edges[i].v1)
+    let b = sf_xy(sf, sf.edges[i].v2)
+    if if a.y == b.y { a.x > b.x } else { a.y < b.y } {
+        let v = sf.edges[i].v1
+        sf.edges[i].v1 = sf.edges[i].v2
+        sf.edges[i].v2 = v
+    }
+    let v2 = sf.edges[i].v2
+    let top = sf_xy(sf, sf.edges[i].v1)
+    let at = sf_search(sc, top)
+    // Only NaN is not found. The edge is lost, in Blender with a message.
+    if at == sc.len() { return at }
+    let slope = sf_slope(top, sf_xy(sf, v2))
+    let ed = sc[at].list.first
+    while ed != SF_NONE {
+        let other = sf.edges[ed.to_u64()].v2
+        if other == v2 { return at }
+        if sf_slope(top, sf_xy(sf, other)) > slope {
+            sf_insert_before(mut sf.edges, mut sc[at].list, ed, e)
+            return sc.len()
+        }
+        ed = sf.edges[ed.to_u64()].next
+    }
+    sf_addtail(mut sf.edges, mut sc[at].list, e)
+    sc.len()
+}
+
+/// Follows a vertex to the one that stands for it. Blender may go round for ever here when the
+/// edges are not in order; this stops.
+priv fn sf_same(sf: ScanFillContext, v: u32) -> u32 {
+    let at = v
+    for _ in 0..sf.verts.len() {
+        let x = sf.verts[at.to_u64()]
+        if x.f != SF_ZERO_LEN || x.same_as == v || x.same_as == at { break }
+        at = x.same_as
+    }
+    at
+}
+
+/// `scanfill`: fills one group of outlines. `verts` and `edges` are its points and edges.
+/// `closed` says that every point has two edges.
+priv fn sf_fill(mut sf: ScanFillContext, verts: [u32], edges: [u32], closed: bool, flag: u32) -> u64 {
+    let doubles = flag & SCANFILL_CALC_REMOVE_DOUBLES != 0
+    if doubles {
+        for e in edges {
+            let a = sf.edges[e.to_u64()].v1.to_u64()
+            let b = sf.edges[e.to_u64()].v2.to_u64()
+            if !(sf.verts[a].xy.x == sf.verts[b].xy.x && sf.verts[a].xy.y == sf.verts[b].xy.y) { continue }
+            let za = sf.verts[a].f == SF_ZERO_LEN
+            let zb = sf.verts[b].f == SF_ZERO_LEN
+            if za && !zb {
+                sf.verts[b].f = SF_ZERO_LEN
+                sf.verts[b].same_as = sf.verts[a].same_as
+            } else if zb && !za {
+                sf.verts[a].f = SF_ZERO_LEN
+                sf.verts[a].same_as = sf.verts[b].same_as
+            } else if za { sf.verts[a].same_as = sf.verts[b].same_as }
+            else {
+                sf.verts[b].f = SF_ZERO_LEN
+                sf.verts[b].same_as = a.to_u32()
+            }
+        }
+    }
+
+    let sc: Vec<SfSweep> = Vec.with_capacity(verts.len())
+    for v in verts {
+        if sf.verts[v.to_u64()].f == SF_ZERO_LEN { continue }
+        sf.verts[v.to_u64()].f = SF_NEW
+        sc.push(SfSweep { xy: sf.verts[v.to_u64()].xy, vert: v, list: SF_EMPTY })
+    }
+    let n = sc.len()
+    if n > 1 {
+        let tmp: Vec<SfSweep> = Vec.filled(n, sc[0])
+        sf_sort(mut sc, mut tmp, 0, n)
+    }
+    for e in edges {
+        if doubles {
+            sf.edges[e.to_u64()].v1 = sf_same(sf, sf.edges[e.to_u64()].v1)
+            sf.edges[e.to_u64()].v2 = sf_same(sf, sf.edges[e.to_u64()].v2)
+        }
+        if sf.edges[e.to_u64()].v1 != sf.edges[e.to_u64()].v2 { let _ = sf_hang(mut sf, mut sc, e) }
+    }
+
+    // Never many more triangles than points, or it would not end.
+    let maxface = if flag & SCANFILL_CALC_HOLES != 0 { 2 * n } else { n.wrapping_sub(2) }
+    let totface: u64 = 0
+    let a: u64 = 0
+    while a < n {
+        let ed = sc[a].list.first
+        while ed != SF_NONE {
+            let edge = sf.edges[ed.to_u64()]
+            if sf.verts[edge.v1.to_u64()].edge_count == 1 || sf.verts[edge.v2.to_u64()].edge_count == 1 {
+                sf_drop_loose(mut sf, mut sc[a], ed)
+            } else { sf.verts[edge.v2.to_u64()].f = SF_AVAILABLE }
+            ed = edge.next
+        }
+        while sc[a].list.first != SF_NONE {
+            let ed1 = sc[a].list.first
+            let e1 = sf.edges[ed1.to_u64()]
+            let ed2 = e1.next
+            if totface >= maxface { return totface }
+            if ed2 == SF_NONE {
+                sc[a].list = SF_EMPTY
+                sf.verts[e1.v2.to_u64()].f = SF_NEW
+                sf_uncount(mut sf, ed1)
+            } else {
+                let v1 = e1.v2
+                let v2 = e1.v1
+                let v3 = sf.edges[ed2.to_u64()].v2
+                if v1 == v2 || v2 == v3 { break }
+                let best = sf_point_inside(sf, sc, a, sf_xy(sf, v1), sf_xy(sf, v2), sf_xy(sf, v3))
+                if best != SF_NONE {
+                    // An edge to that point, and once more.
+                    let ed3 = sf_edge_new(mut sf, v2, best)
+                    sf_insert_before(mut sf.edges, mut sc[a].list, ed2, ed3)
+                    sf.verts[best.to_u64()].f = SF_AVAILABLE
+                    sf.edges[ed3.to_u64()].f = SF_EDGE_INTERNAL
+                    sf_count(mut sf, v2, 1)
+                    sf_count(mut sf, best, 1)
+                } else {
+                    sf.faces.push([v1, v2, v3])
+                    totface += 1
+                    sf_remlink(mut sf.edges, mut sc[a].list, ed1)
+                    sf.verts[v1.to_u64()].f = SF_NEW
+                    sf_uncount(mut sf, ed1)
+                    if sf.edges[ed2.to_u64()].f == 0 && closed {
+                        sf_remlink(mut sf.edges, mut sc[a].list, ed2)
+                        sf.verts[v3.to_u64()].f = SF_NEW
+                        sf_uncount(mut sf, ed2)
+                    }
+                    sf_close(mut sf, mut sc, v1, v3, closed)
+                }
+            }
+            let loose = sc[a].list.first
+            while loose != SF_NONE {
+                let edge = sf.edges[loose.to_u64()]
+                if sf.verts[edge.v1.to_u64()].edge_count < 2 || sf.verts[edge.v2.to_u64()].edge_count < 2 {
+                    sf_drop_loose(mut sf, mut sc[a], loose)
+                }
+                loose = edge.next
+            }
+        }
+        a += 1
+    }
+    totface
+}
+
+/// Takes an edge with a loose end out of the sweep.
+priv fn sf_drop_loose(mut sf: ScanFillContext, mut at: SfSweep, e: u32) {
+    sf_remlink(mut sf.edges, mut at.list, e)
+    let edge = sf.edges[e.to_u64()]
+    if sf.verts[edge.v1.to_u64()].edge_count > 1 { sf_count(mut sf, edge.v1, SF_LESS) }
+    if sf.verts[edge.v2.to_u64()].edge_count > 1 { sf_count(mut sf, edge.v2, SF_LESS) }
+}
+
+/// The third side of a new triangle, for the triangles below it. When that edge is there
+/// already it is an outline, and done with.
+priv fn sf_close(mut sf: ScanFillContext, mut sc: Vec<SfSweep>, v1: u32, v3: u32, closed: bool) {
+    let ed3 = sf_edge_new(mut sf, v1, v3)
+    sf.edges[ed3.to_u64()].f = SF_EDGE_INTERNAL
+    sf_count(mut sf, v1, 1)
+    sf_count(mut sf, v3, 1)
+    let at = sf_hang(mut sf, mut sc, ed3)
+    if at == sc.len() { return }
+    sf_uncount(mut sf, ed3)
+    let ed = sc[at].list.first
+    while ed != SF_NONE {
+        let edge = sf.edges[ed.to_u64()]
+        if (edge.v1 == v1 && edge.v2 == v3) || (edge.v1 == v3 && edge.v2 == v1) {
+            if closed {
+                sf_remlink(mut sf.edges, mut sc[at].list, ed)
+                sf_uncount(mut sf, ed)
+            }
+            return
+        }
+        ed = edge.next
+    }
+}
+
+/// The free point in the triangle, `SF_NONE` when there is none; of several the one with the
+/// sharpest angle at `p1`.
+priv fn sf_point_inside(
+    sf: ScanFillContext, sc: Vec<SfSweep>, a: u64, p1: math.Vec2, p2: math.Vec2, p3: math.Vec2,
+) -> u32 {
+    let miny = prim_min_ff(p1.y, p3.y)
+    let best: u32 = SF_NONE
+    let best_cos: f32 = -1.0
+    let have_cos = false
+    for b in a + 1..sc.len() {
+        let v = sc[b].vert
+        if sf.verts[v.to_u64()].f != SF_NEW { continue }
+        let p = sc[b].xy
+        if p.y <= miny { break }
+        if !(sf_right_of(p1, p2, p) && sf_right_of(p2, p3, p) && sf_right_of(p3, p1, p)) { continue }
+        if best == SF_NONE {
+            best = v
+            continue
+        }
+        if !have_cos {
+            best_cos = sf_cos(p2, p1, sf_xy(sf, best))
+            have_cos = true
+        }
+        let c = sf_cos(p2, p1, p)
+        if c > best_cos {
+            best = v
+            best_cos = c
+        }
+    }
+    best
+}
+
+@derive(Copy)
+struct SfPoly { edges: u32, verts: u32, min: math.Vec2, max: math.Vec2, valid: bool }
+
+/// `boundisect`: do the two boxes touch?
+priv fn sf_boxes_touch(a: SfPoly, b: SfPoly) -> bool {
+    a.edges != 0 && b.edges != 0
+        && !(a.max.x < b.min.x) && !(a.max.y < b.min.y) && !(a.min.x > b.max.x) && !(a.min.y > b.max.y)
+}
+
+/// `BLI_scanfill_calc`: fills with triangles, which go to `sf.faces`, and returns their number.
+/// The plane comes from the points.
+pub fn scanfill_calc(mut sf: ScanFillContext, flag: u32) -> u64 { scanfill_calc_ex(mut sf, flag, .None) }
+
+/// `BLI_scanfill_calc_ex`: `scanfill_calc` with the normal of the plane, of any length. A context
+/// can be filled once.
+pub fn scanfill_calc_ex(mut sf: ScanFillContext, flag: u32, nor_proj: Option<math.Vec3>) -> u64 {
+    sf.vert_order = [v.to_u32() for v in 0..sf.verts.len() if !sf.verts[v].gone]
+    if sf.edge_list.first == SF_NONE || sf.vert_order.is_empty() { return 0 }
+    let ed = sf.edge_list.first
+    while ed != SF_NONE {
+        let edge = sf.edges[ed.to_u64()]
+        sf.verts[edge.v1.to_u64()].f = SF_AVAILABLE
+        sf.verts[edge.v2.to_u64()].f = SF_AVAILABLE
+        ed = edge.next
+    }
+
+    let n = v3(0.0, 0.0, 0.0)
+    if nor_proj is .Some(given) { n = given }
+    else {
+        let prev = sf.verts[sf.vert_order[sf.vert_order.len() - 1].to_u64()].co
+        for v in sf.vert_order {
+            let co = sf.verts[v.to_u64()].co
+            let same = fabs(prev.x - co.x) <= SF_EPSILON && fabs(prev.y - co.y) <= SF_EPSILON
+                && fabs(prev.z - co.z) <= SF_EPSILON
+            if !same {
+                n = tess_newell(n, prev, co)
+                prev = co
+            }
+        }
+    }
+    let (unit, length) = normalize_len3(n)
+    if length == 0.0 { return 0 }
+    let m = tri_plane_negate(unit)
+    for v in sf.vert_order { sf.verts[v.to_u64()].xy = tri_project(m, sf.verts[v.to_u64()].co) }
+
+    let polys: u64 = 1
+    if sf.poly_nr != SF_POLY_UNSET {
+        polys = sf.poly_nr.to_u64() + 1
+        sf.poly_nr = SF_POLY_UNSET
+    } else if flag & SCANFILL_CALC_POLYS != 0 { polys = sf_number_polys(mut sf) }
+    else {
+        for v in sf.vert_order { sf.verts[v.to_u64()].poly_nr = 0 }
+        for e in mut sf.edges { e.poly_nr = 0 }
+    }
+
+    if flag & SCANFILL_CALC_LOOSE != 0 {
+        let ed = sf.edge_list.first
+        while ed != SF_NONE {
+            let edge = sf.edges[ed.to_u64()]
+            // More would not fit in the count.
+            let many = sf.verts[edge.v1.to_u64()].edge_count > 250
+            sf_count(mut sf, edge.v1, 1)
+            if many { return 0 }
+            many = sf.verts[edge.v2.to_u64()].edge_count > 250
+            sf_count(mut sf, edge.v2, 1)
+            if many { return 0 }
+            ed = edge.next
+        }
+        sf_join_near_edges(mut sf)
+        sf_take_off_loose(mut sf)
+        sf.vert_order = [v for v in sf.vert_order if !sf.verts[v.to_u64()].gone]
+        if sf.edge_list.first == SF_NONE { return 0 }
+    } else {
+        let ed = sf.edge_list.first
+        while ed != SF_NONE {
+            let edge = sf.edges[ed.to_u64()]
+            sf_count(mut sf, edge.v1, 1)
+            sf_count(mut sf, edge.v2, 1)
+            ed = edge.next
+        }
+    }
+
+    let list: Vec<SfPoly> = Vec.filled(
+        polys, SfPoly { edges: 0, verts: 0, min: v2(1.0e20, 1.0e20), max: v2(-1.0e20, -1.0e20), valid: false },
+    )
+    let ed = sf.edge_list.first
+    while ed != SF_NONE {
+        list[sf.edges[ed.to_u64()].poly_nr.to_u64()].edges += 1
+        ed = sf.edges[ed.to_u64()].next
+    }
+    for v in sf.vert_order {
+        let x = sf.verts[v.to_u64()]
+        let p = list[x.poly_nr.to_u64()]
+        p.verts += 1
+        p.min = v2(prim_min_ff(p.min.x, x.xy.x), prim_min_ff(p.min.y, x.xy.y))
+        p.max = v2(prim_max_ff(p.max.x, x.xy.x), prim_max_ff(p.max.y, x.xy.y))
+        if x.edge_count > 2 { p.valid = true }
+        list[x.poly_nr.to_u64()] = p
+    }
+
+    // Outlines whose boxes touch, directly or by way of others, are filled together.
+    let target: Vec<u32> = [p.to_u32() for p in 0..polys]
+    if flag & SCANFILL_CALC_HOLES != 0 && polys > 1 {
+        let stack: Vec<u32> = []
+        for a in 0..polys {
+            if target[a] != a.to_u32() { continue }
+            stack.push(a.to_u32())
+            while stack.try_pop() is .Some(near) {
+                for b in a + 1..polys {
+                    if target[b] == b.to_u32() && sf_boxes_touch(list[near.to_u64()], list[b]) {
+                        target[b] = a.to_u32()
+                        stack.push(b.to_u32())
+                    }
+                }
+            }
+        }
+        for a in 0..polys {
+            let to = target[a].to_u64()
+            if to == a { continue }
+            list[to].edges += list[a].edges
+            list[to].valid = list[to].valid || list[a].valid
+            list[a].edges = 0
+        }
+    }
+
+    // The points and edges of each group, in the order of the lists.
+    let vert_at: Vec<u64> = Vec.filled(polys + 1, 0)
+    let edge_at: Vec<u64> = Vec.filled(polys + 1, 0)
+    for v in sf.vert_order { vert_at[target[sf.verts[v.to_u64()].poly_nr.to_u64()].to_u64() + 1] += 1 }
+    let ed = sf.edge_list.first
+    while ed != SF_NONE {
+        edge_at[target[sf.edges[ed.to_u64()].poly_nr.to_u64()].to_u64() + 1] += 1
+        ed = sf.edges[ed.to_u64()].next
+    }
+    for p in 0..polys {
+        vert_at[p + 1] += vert_at[p]
+        edge_at[p + 1] += edge_at[p]
+    }
+    let verts: Vec<u32> = Vec.filled(vert_at[polys], 0)
+    let edges: Vec<u32> = Vec.filled(edge_at[polys], 0)
+    let next = vert_at.clone()
+    for v in sf.vert_order {
+        let p = target[sf.verts[v.to_u64()].poly_nr.to_u64()].to_u64()
+        verts[next[p]] = v
+        next[p] += 1
+    }
+    next = edge_at.clone()
+    let ed = sf.edge_list.first
+    while ed != SF_NONE {
+        let p = target[sf.edges[ed.to_u64()].poly_nr.to_u64()].to_u64()
+        edges[next[p]] = ed
+        next[p] += 1
+        ed = sf.edges[ed.to_u64()].next
+    }
+
+    let total: u64 = 0
+    let filled: Vec<u32> = []
+    for p in 0..polys {
+        if list[p].edges < 2 { continue }
+        filled.push(p.to_u32())
+        total += sf_fill(
+            mut sf, verts.view_of()[vert_at[p]..vert_at[p + 1]], edges.view_of()[edge_at[p]..edge_at[p + 1]],
+            !list[p].valid, flag,
+        )
+    }
+    // Blender moves each group to the end of its list to fill it, all but the last one, which
+    // stays in front.
+    if filled.len() > 1 {
+        let done: Vec<bool> = Vec.filled(polys, false)
+        let order: Vec<u32> = []
+        let last = filled[filled.len() - 1].to_u64()
+        for v in verts.view_of()[vert_at[last]..vert_at[last + 1]] { order.push(v) }
+        for p in filled { done[p.to_u64()] = true }
+        for v in sf.vert_order {
+            if !done[target[sf.verts[v.to_u64()].poly_nr.to_u64()].to_u64()] { order.push(v) }
+        }
+        for i in 0..filled.len() - 1 {
+            let p = filled[i].to_u64()
+            for v in verts.view_of()[vert_at[p]..vert_at[p + 1]] { order.push(v) }
+        }
+        sf.vert_order = move order
+    } else if filled.len() == 1 {
+        let p = filled[0]
+        let order: Vec<u32> = []
+        for v in verts.view_of()[vert_at[p.to_u64()]..vert_at[p.to_u64() + 1]] { order.push(v) }
+        for v in sf.vert_order { if target[sf.verts[v.to_u64()].poly_nr.to_u64()] != p { order.push(v) } }
+        sf.vert_order = move order
+    }
+    sf.edge_list = SF_EMPTY
+    total
+}
+
+/// Gives each connected outline a number, in the order of their first points.
+priv fn sf_number_polys(mut sf: ScanFillContext) -> u64 {
+    let root: Vec<u32> = [v.to_u32() for v in 0..sf.verts.len()]
+    let ed = sf.edge_list.first
+    while ed != SF_NONE {
+        let edge = sf.edges[ed.to_u64()]
+        let a = sf_root(mut root, edge.v1)
+        let b = sf_root(mut root, edge.v2)
+        if a < b { root[b.to_u64()] = a } else { root[a.to_u64()] = b }
+        ed = edge.next
+    }
+    let number: Vec<u32> = Vec.filled(sf.verts.len(), SF_NONE)
+    let polys: u32 = 0
+    for v in sf.vert_order {
+        let r = sf_root(mut root, v).to_u64()
+        if number[r] == SF_NONE {
+            number[r] = polys
+            polys += 1
+        }
+        sf.verts[v.to_u64()].poly_nr = number[r]
+    }
+    ed = sf.edge_list.first
+    while ed != SF_NONE {
+        sf.edges[ed.to_u64()].poly_nr = sf.verts[sf.edges[ed.to_u64()].v1.to_u64()].poly_nr
+        ed = sf.edges[ed.to_u64()].next
+    }
+    polys.to_u64()
+}
+
+priv fn sf_root(mut root: Vec<u32>, v: u32) -> u32 {
+    let at = v
+    while root[at.to_u64()] != at {
+        root[at.to_u64()] = root[root[at.to_u64()].to_u64()]
+        at = root[at.to_u64()]
+    }
+    at
+}
+
+@inline(always)
+priv fn sf_near(a: math.Vec2, b: math.Vec2) -> bool { fabs(a.x - b.x) <= SF_EPSILON && fabs(a.y - b.y) <= SF_EPSILON }
+
+/// `testvertexnearedge`: joins points with one edge to a point or an edge they lie on.
+priv fn sf_join_near_edges(mut sf: ScanFillContext) {
+    for v in sf.vert_order.clone() {
+        if sf.verts[v.to_u64()].edge_count != 1 { continue }
+        let ed1 = sf.edge_list.first
+        while ed1 != SF_NONE && sf.edges[ed1.to_u64()].v1 != v && sf.edges[ed1.to_u64()].v2 != v {
+            ed1 = sf.edges[ed1.to_u64()].next
+        }
+        if ed1 == SF_NONE { continue }
+        if sf.edges[ed1.to_u64()].v1 == v {
+            sf.edges[ed1.to_u64()].v1 = sf.edges[ed1.to_u64()].v2
+            sf.edges[ed1.to_u64()].v2 = v
+        }
+        let p = sf_xy(sf, v)
+        let ed = sf.edge_list.first
+        while ed != SF_NONE {
+            let edge = sf.edges[ed.to_u64()]
+            if v != edge.v1 && v != edge.v2 && sf.verts[v.to_u64()].poly_nr == edge.poly_nr {
+                let a = sf_xy(sf, edge.v1)
+                let b = sf_xy(sf, edge.v2)
+                let to = if sf_near(p, a) { edge.v1 } else if sf_near(p, b) { edge.v2 } else { SF_NONE }
+                if to != SF_NONE {
+                    sf.edges[ed1.to_u64()].v2 = to
+                    sf_count(mut sf, to, 1)
+                    sf.verts[v.to_u64()].edge_count = 0
+                    break
+                }
+                let minx = if a.x < b.x { a.x } else { b.x }
+                let maxx = if a.x < b.x { b.x } else { a.x }
+                let miny = if a.y < b.y { a.y } else { b.y }
+                let maxy = if a.y < b.y { b.y } else { a.y }
+                // The distance is of one end of the edge to the line through the other end and the
+                // point, as in Blender.
+                if p.x >= minx && p.x <= maxx && p.y >= miny && p.y <= maxy
+                    && dist_squared_to_line_v2(a, b, p) < SF_EPSILON * SF_EPSILON {
+                    let new = scanfill_edge_add(mut sf, edge.v1, v)
+                    sf.edges[new.to_u64()].poly_nr = edge.poly_nr
+                    sf.edges[ed.to_u64()].v1 = v
+                    sf.verts[v.to_u64()].edge_count = 3
+                    break
+                }
+            }
+            ed = edge.next
+        }
+    }
+}
+
+/// Takes off edges with a loose end until none is left, from both ends of the list by turns.
+priv fn sf_take_off_loose(mut sf: ScanFillContext) {
+    let forward = true
+    loop {
+        let any = false
+        let ed = if forward { sf.edge_list.first } else { sf.edge_list.last }
+        while ed != SF_NONE {
+            let edge = sf.edges[ed.to_u64()]
+            let one = sf.verts[edge.v1.to_u64()].edge_count == 1
+            if one || sf.verts[edge.v2.to_u64()].edge_count == 1 {
+                sf_count(mut sf, if one { edge.v2 } else { edge.v1 }, SF_LESS)
+                sf.verts[(if one { edge.v1 } else { edge.v2 }).to_u64()].gone = true
+                sf_remlink(mut sf.edges, mut sf.edge_list, ed)
+                any = true
+            }
+            ed = if forward { edge.next } else { edge.prev }
+        }
+        if !any { return }
+        forward = !forward
+    }
+}
+
+/// `mathutils.geometry.tessellate_polygon`, and how curves were filled before the Delaunay fill
+/// (`BKE_displist_fill`): triangles between closed lines, of which some may be holes in others.
+/// `offsets` says where each line starts in `positions`, with the end of the last one.
+///
+/// Without a normal it comes from the points. For points in 2D Blender takes `(0, 0, -1)`.
+/// Where Blender finds no triangle it returns one of corner 0 alone; this returns none. For
+/// lines that are filled apart from each other Blender returns numbers in another order of the
+/// points, and so the wrong points (`vert_order`); here they are places in `positions`.
+pub fn tessellate_polygon(positions: [math.Vec3], offsets: [u32], normal: Option<math.Vec3>) -> Vec<[u32; 3]> {
+    let sf = scanfill_begin()
+    tri_fill_lines(mut sf, positions, offsets, normal)
+    sf.faces.clone()
+}
+
+priv fn tri_fill_lines(mut sf: ScanFillContext, positions: [math.Vec3], offsets: [u32], normal: Option<math.Vec3>) {
+    if offsets.len() < 2 { return }
+    // One vertex for each point, so that their numbers are the same.
+    assert offsets[0] == 0
+    for line in 0..offsets.len() - 1 {
+        let from = offsets[line]
+        let to = offsets[line + 1]
+        if to <= from { continue }
+        sf.poly_nr = sf.poly_nr.wrapping_add(1)
+        for i in from..to {
+            let _ = scanfill_vert_add(mut sf, positions[i.to_u64()])
+            if i > from { let _ = scanfill_edge_add(mut sf, i - 1, i) }
+        }
+        let _ = scanfill_edge_add(mut sf, to - 1, from)
+    }
+    let _ = scanfill_calc_ex(
+        mut sf, SCANFILL_CALC_REMOVE_DOUBLES | SCANFILL_CALC_POLYS | SCANFILL_CALC_HOLES, normal,
+    )
+}

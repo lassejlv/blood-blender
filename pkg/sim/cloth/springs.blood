@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from `cloth_build_springs` and what it calls in blenkernel/intern/cloth.cc, and
+// `normals_calc_verts` in mesh_normals.cc.
+
+namespace sim.cloth
+
+const STRUCTURAL: u32 = 2
+const SHEAR: u32 = 4
+const BENDING: u32 = 8
+const SEWING: u32 = 32
+const BENDING_HAIR: u32 = 64
+const INTERNAL: u32 = 128
+
+/// `ClothSpring`. `kind` can hold two bits: with angular bending, a structural or shear spring is
+/// also the hinge between the corners `a` and `b`, which are stretches of `Cloth.corners`.
+@derive(Copy)
+pub struct Spring {
+    i: u32
+    j: u32
+    /// The third vertex of a hair's bending spring.
+    k: u32 = 0
+    kind: u32
+    rest: f32 = 0.0
+    angle: f32 = 0.0
+    a: u32 = 0
+    a_len: u32 = 0
+    b: u32 = 0
+    b_len: u32 = 0
+    linear: f32 = 0.0
+    angular: f32 = 0.0
+    target: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// The mesh of a cloth, in the space of its object.
+pub struct Mesh {
+    verts: Vec<math.Vec3>
+    edges: Vec<[u32; 2]>
+    /// One more than there are faces.
+    face_offsets: Vec<u32> = [0]
+    corner_verts: Vec<u32> = []
+    corner_edges: Vec<u32> = []
+    /// The vertices of Blender's triangulation (`corner_tris`).
+    tris: Vec<[u32; 3]> = []
+    /// The rest shape key, or empty.
+    rest: Vec<math.Vec3> = []
+}
+
+pub fn Mesh.faces(m: Mesh) -> u64 { if m.face_offsets.is_empty() { 0 } else { m.face_offsets.len() - 1 } }
+
+@inline(always)
+pub fn Mesh.corners(m: Mesh, f: u64) -> [u32] {
+    m.corner_verts.view_of()[m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64()]
+}
+
+/// Every index points at something.
+pub fn Mesh.sound(m: Mesh) -> bool {
+    let n = m.verts.len()
+    let c = m.corner_verts.len()
+    if m.edges.is_empty() || n >= 0x7fff_ffff || c >= 0x7fff_ffff || m.corner_edges.len() != c { return false }
+    if !m.rest.is_empty() && m.rest.len() != n { return false }
+    for e in m.edges { if e[0].to_u64() >= n || e[1].to_u64() >= n { return false } }
+    for v in m.corner_verts { if v.to_u64() >= n { return false } }
+    for e in m.corner_edges { if e.to_u64() >= m.edges.len() { return false } }
+    for t in m.tris { if t[0].to_u64() >= n || t[1].to_u64() >= n || t[2].to_u64() >= n { return false } }
+    let at: u64 = 0
+    for f in 0..m.face_offsets.len() {
+        let o = m.face_offsets[f].to_u64()
+        if (f == 0 && o != 0) || (f > 0 && o < at + 3) { return false }
+        at = o
+    }
+    at == c
+}
+
+@inline(always)
+priv fn pair(a: u32, b: u32) -> u64 { (std.num.min(a, b).to_u64() << 32) | std.num.max(a, b).to_u64() }
+
+/// `cloth_shrink_factor`.
+priv fn shrinking(s: Settings, verts: [Vert], i: u32, j: u32) -> f32 {
+    let base: f32 = 1.0 - s.shrink_min
+    let delta = s.shrink_min - s.shrink_max
+    let a = base + delta * verts[i.to_u64()].shrink
+    let b = base + delta * verts[j.to_u64()].shrink
+    std.f32.sqrt(a * b)
+}
+
+/// `cloth_bend_poly_dir`.
+priv fn hinge_side(verts: [Vert], i: u32, j: u32, at: [u32]) -> math.Vec3 {
+    let k: f32 = 1.0 / at.len().to_f32()
+    let mid = math.Vec3.ZERO
+    for v in at { mid = sim.vec.madd(mid, verts[v.to_u64()].xrest, k) }
+    sim.vec.normal_tri(verts[i.to_u64()].xrest, verts[j.to_u64()].xrest, mid).dir
+}
+
+/// `cloth_spring_angle`.
+priv fn rest_angle(verts: [Vert], s: Spring, corners: [u32]) -> f32 {
+    let a = hinge_side(verts, s.j, s.i, corners[s.a.to_u64()..(s.a + s.a_len).to_u64()])
+    let b = hinge_side(verts, s.i, s.j, corners[s.b.to_u64()..(s.b + s.b_len).to_u64()])
+    let e = sim.vec.unit(verts[s.i.to_u64()].xrest.sub(verts[s.j.to_u64()].xrest))
+    sim.cloth.solver.fold(a, b, e)
+}
+
+priv struct Net { springs: Vec<Spring>, corners: Vec<u32>, sewn: Set<u64>, average: f32 }
+
+priv fn joined(s: Settings, verts: [Vert], a: u32, b: u32, kind: u32) -> Spring {
+    let i = std.num.min(a, b)
+    let j = std.num.max(a, b)
+    let shrink = shrinking(s, verts, i, j)
+    Spring { i, j, kind, rest: verts[j.to_u64()].xrest.distance(verts[i.to_u64()].xrest) * shrink }
+}
+
+/// `cloth_build_springs`. Blender puts each new spring at the front of its list, and forces add up
+/// in that order, so the result is turned around at the end.
+priv fn build(s: Settings, m: Mesh, verts: [Vert]) -> Net {
+    let net = Net { springs: [], corners: [], sewn: Set.new(), average: 0.0 }
+    let angular = s.bending_model == .Angular
+    let faces = m.faces()
+    if s.use_internal_springs && faces > 0 { inner_springs(s, m, verts, mut net) }
+
+    let loose: Vec<bool> = Vec.filled(m.edges.len(), true)
+    for e in m.corner_edges { loose[e.to_u64()] = false }
+    let first = net.springs.len()
+    let counted: u64 = 0
+    for e in 0..m.edges.len() {
+        let a = m.edges[e][0]
+        let b = m.edges[e][1]
+        if s.use_sewing_springs && loose[e] {
+            net.springs.push(Spring { i: std.num.min(a, b), j: std.num.max(a, b), kind: SEWING })
+            let _ = net.sewn.insert(pair(a, b))
+        } else {
+            let spring = joined(s, verts, a, b, STRUCTURAL)
+            net.average += spring.rest
+            net.springs.push(spring)
+            counted += 1
+        }
+    }
+    if counted > 0 { net.average /= counted.to_f32() }
+
+    if faces > 0 {
+        let shear_from = net.springs.len()
+        let uses: Vec<u32> = Vec.filled(m.edges.len(), 0)
+        let seen: Vec<u32> = Vec.filled(m.edges.len(), 0)
+        for f in 0..faces {
+            let n = m.corners(f).len()
+            if n > 3 {
+                for j in 1..n - 1 {
+                    if j > 1 { shear_spring(s, m, verts, f, 0, j, mut net) }
+                    for k in j + 2..n { shear_spring(s, m, verts, f, j, k, mut net) }
+                }
+            }
+            if angular { hinges(m, verts, f, first, mut uses, mut seen, mut net) }
+        }
+        if !angular { bending_springs(s, verts, shear_from, mut net) }
+    } else if m.edges.len() > 2 {
+        strand_springs(verts, mut net)
+    }
+    net.springs.reverse()
+    net
+}
+
+/// `cloth_add_shear_bend_spring`, between the corners `j` and `k` of face `f`.
+priv fn shear_spring(s: Settings, m: Mesh, verts: [Vert], f: u64, j: u64, k: u64, mut net: Net) {
+    let c = m.corners(f)
+    let spring = joined(s, verts, c[j], c[k], SHEAR)
+    if s.bending_model == .Angular {
+        spring.kind |= BENDING
+        spring.a = net.corners.len().to_u32()
+        for x in j..k + 1 { net.corners.push(c[x]) }
+        spring.b = net.corners.len().to_u32()
+        spring.a_len = spring.b - spring.a
+        for x in 0..j + 1 { net.corners.push(c[x]) }
+        for x in k..c.len() { net.corners.push(c[x]) }
+        spring.b_len = net.corners.len().to_u32() - spring.b
+        spring.angle = rest_angle(verts, spring, net.corners)
+    }
+    net.springs.push(spring)
+}
+
+/// The angular bending springs along the edges of face `f`: an edge between exactly two faces.
+priv fn hinges(m: Mesh, verts: [Vert], f: u64, first: u64, mut uses: [u32], mut seen: [u32], mut net: Net) {
+    for c in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() {
+        let e = m.corner_edges[c].to_u64()
+        uses[e] += 1
+        if uses[e] == 1 { seen[e] = f.to_u32() }
+        if uses[e] == 2 {
+            let spring = net.springs[first + e]
+            spring.kind |= BENDING
+            spring.a = net.corners.len().to_u32()
+            for v in m.corners(seen[e].to_u64()) { net.corners.push(v) }
+            spring.b = net.corners.len().to_u32()
+            spring.a_len = spring.b - spring.a
+            for v in m.corners(f) { net.corners.push(v) }
+            spring.b_len = net.corners.len().to_u32() - spring.b
+            spring.angle = rest_angle(verts, spring, net.corners)
+            net.springs[first + e] = spring
+        }
+        if uses[e] == 3 { net.springs[first + e].kind &= ~BENDING }
+    }
+}
+
+/// Linear bending: a spring across every two shear springs that meet.
+priv fn bending_springs(s: Settings, verts: [Vert], from: u64, mut net: Net) {
+    let to = net.springs.len()
+    // The shear springs at each vertex, in the order they were made.
+    let starts: Vec<u32> = Vec.filled(verts.len() + 1, 0)
+    for k in from..to {
+        starts[net.springs[k].i.to_u64() + 1] += 1
+        starts[net.springs[k].j.to_u64() + 1] += 1
+    }
+    for v in 0..verts.len() { starts[v + 1] += starts[v] }
+    let fill = starts.clone()
+    let at: Vec<u32> = Vec.filled((to - from) * 2, 0)
+    for k in from..to {
+        for v in [net.springs[k].i.to_u64(), net.springs[k].j.to_u64()] {
+            at[fill[v].to_u64()] = k.to_u32()
+            fill[v] += 1
+        }
+    }
+    let made: Set<u64> = Set.new()
+    let k = to
+    while k > from {
+        k -= 1
+        let here = net.springs[k]
+        let v = here.j.to_u64()
+        for x in starts[v].to_u64()..starts[v + 1].to_u64() {
+            let other = net.springs[at[x].to_u64()]
+            let far = if other.i == here.j { other.j } else { other.i }
+            if far == here.i || made.contains(pair(here.i, far)) { continue }
+            net.springs.push(joined(s, verts, here.i, far, BENDING))
+            let _ = made.insert(pair(here.i, far))
+        }
+    }
+}
+
+/// Meshes without faces: a bending spring for each two edges that follow each other in the list.
+priv fn strand_springs(verts: [Vert], mut net: Net) {
+    let k = net.springs.len()
+    while k > 1 {
+        k -= 1
+        let near = net.springs[k - 1]
+        let far = net.springs[k]
+        if far.i != near.j { continue }
+        let rest = verts[far.i.to_u64()].xrest.distance(verts[near.i.to_u64()].xrest)
+        net.springs.push(Spring { i: near.i, j: far.i, k: far.j, kind: BENDING_HAIR, rest })
+    }
+}
+
+/// The springs inside a closed mesh: a ray from each vertex, inwards.
+priv fn inner_springs(s: Settings, m: Mesh, verts: [Vert], mut net: Net) {
+    let resting = !m.rest.is_empty() && !s.use_dynamic_mesh
+    let at: Vec<math.Vec3> = if resting { [v.xrest for v in verts] } else { [v for v in m.verts] }
+    let normals = vertex_normals(m, at)
+    let surface = sim.surface.Surface.new(at, m.tris)
+    let rng = sim.rand.Rng.scrambled(0)
+    let far = if s.internal_spring_max_length == 0.0 { sim.vec.FLT_MAX } else { s.internal_spring_max_length }
+    let reach = sim.cmath.sin(s.internal_spring_max_diversion)
+    let made: Set<u64> = Set.new()
+    for i in 0..at.len() {
+        let x: f32 = 0.5 - rng.float()
+        let y: f32 = 0.5 - rng.float()
+        let z: f32 = 0.5 - rng.float()
+        let off = sim.vec.unit(math.Vec3 { x, y, z }).scale(reach)
+        let no = sim.vec.unit(normals[i].neg().add(off))
+        let from = no.scale(sim.vec.FLT_EPSILON).add(at[i])
+        let .Some(hit) = surface.cast(from, no, far) else { continue }
+        if s.internal_spring_normal_check && unit(hit.no).dot(no) < 0.0 { continue }
+        let t = m.tris[hit.tri]
+        let me = i.to_u32()
+        if t[0] == me || t[1] == me || t[2] == me { continue }
+        // Blender means the nearest corner, but measures the same distance three times.
+        if !made.insert(pair(me, t[0])) { continue }
+        net.springs.push(joined(s, verts, me, t[0], INTERNAL))
+    }
+}
+
+/// `math::normalize`, which divides where `normalize_v3` multiplies.
+priv fn unit(a: math.Vec3) -> math.Vec3 {
+    let d = a.dot(a)
+    if !(d > 1.0e-35) { return math.Vec3.ZERO }
+    let len = std.f32.sqrt(d)
+    math.Vec3 { x: a.x / len, y: a.y / len, z: a.z / len }
+}
+
+/// `safe_acos_approx`.
+priv fn acos(x: f32) -> f32 {
+    let f = std.f32.abs(x)
+    let m: f32 = if f < 1.0 { 1.0 - (1.0 - f) } else { 1.0 }
+    let a = std.f32.sqrt(1.0 - m) * (1.5707964 + m * (-0.213300989 + m * (0.077980478 + m * -0.02164095)))
+    if x < 0.0 { std.f32.PI - a } else { a }
+}
+
+/// `Mesh::vert_normals` of a smooth mesh: face normals weighted by their angle at the vertex.
+pub fn vertex_normals(m: Mesh, at: [math.Vec3]) -> Vec<math.Vec3> {
+    let sum: Vec<math.Vec3> = Vec.filled(at.len(), math.Vec3.ZERO)
+    let used: Vec<bool> = Vec.filled(at.len(), false)
+    for f in 0..m.faces() {
+        let c = m.corners(f)
+        let n = c.len()
+        let no = math.Vec3.ZERO
+        for k in 0..n {
+            let p = at[c[if k == 0 { n - 1 } else { k - 1 }].to_u64()]
+            let q = at[c[k].to_u64()]
+            no.x += (p.y - q.y) * (p.z + q.z)
+            no.y += (p.z - q.z) * (p.x + q.x)
+            no.z += (p.x - q.x) * (p.y + q.y)
+        }
+        let u = sim.vec.normalize(no)
+        let face = if u.len == 0.0 { math.Vec3.Z } else { u.dir }
+        for k in 0..n {
+            let v = c[k].to_u64()
+            let prev = unit(at[c[if k == 0 { n - 1 } else { k - 1 }].to_u64()].sub(at[v]))
+            let next = unit(at[c[if k + 1 == n { 0 } else { k + 1 }].to_u64()].sub(at[v]))
+            sum[v] = sum[v].add(face.scale(acos(prev.dot(next))))
+            used[v] = true
+        }
+    }
+    [unit(if used[v] { sum[v] } else { at[v] }) for v in 0..at.len()]
+}
