@@ -19,7 +19,7 @@ Step through every frame in order from the first, and move `World` (emitter, mat
 | `frand`, `frand_vec` | the random table of a system | `BKE_particle.h`, `particle.cc` |
 | `Texture` | what textures do to a particle, sampled by the caller | `psys_get_texture` |
 | `place`, `turn`, `compose`, `axis_angle`, `slerp`, `mat3_to_quat`, `mat4_to_quat`, `mat3_to_quat_legacy` | rotations that round as Blender's | `math_rotation_c.cc`, `math_matrix_c.cc` |
-| `libm.acos`, `atan`, `atan2` | glibc 2.39's `float` functions that `sim.cmath` does not have | glibc `flt-32` |
+
 
 ## How close it is
 
@@ -28,7 +28,7 @@ Every compared number equals Blender's, tolerance zero. `tests/oracle/particles_
 - 14 distributions, 60 to 90 particles each or a grid: place, velocity, birth and death time, size.
 - 14 systems of 24 particles run to frame 40, with six frames kept: the same, and alive state; for the eight that turn, rotation and angular velocity too. They cover the four integrators, subframes, a start before frame 1, five rotation modes, no physics, a noisy wind in half frames, and a moving emitter.
 
-`tests/oracle/particles_libm.py` checks up to 460 arguments each of `sinf`, `cosf`, `atanf`, `acosf`, `atan2f`, `expf` and `powf`, asked from inside Blender.
+`tests/oracle/cmath.py` checks up to 460 arguments each of `sinf`, `cosf`, `atanf`, `acosf`, `atan2f`, `expf` and `powf`, asked from inside Blender.
 
 Ported but not compared with Blender: `Texture`, fields other than wind (their forces are compared in `base/`), emitters without a UV map, `Mesh.move_to`, `display_percentage`, `show_unborn`, the rotation modes Global X and Y and Object X and Z.
 
