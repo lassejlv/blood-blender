@@ -123,7 +123,10 @@ for path in CommandLine.arguments.dropFirst() {
 if failed { exit(1) }
 SWIFT
 fi
-MTL_DEBUG_LAYER=1 blood test pkg/viewport --show-output
+if ! MTL_DEBUG_LAYER=1 blood test pkg/viewport --show-output; then
+    VIEWPORT_METAL_SERIAL=1 MTL_DEBUG_LAYER=1 blood test pkg/viewport -k 'workbench draws' --show-output
+    exit 1
+fi
 if [[ $device == none ]]; then
     echo "::warning::The runner exposes no Metal device. Native CPU tests passed; no GPU image or window was verified."
     exit 0

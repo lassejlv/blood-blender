@@ -100,7 +100,7 @@ uint64_t vp_gpu_open(uint64_t device, uint64_t queue) {
         g->device = device ? OBJ(id<MTLDevice>, device) : default_device();
         g->queue = queue ? OBJ(id<MTLCommandQueue>, queue) : [g->device newCommandQueue];
         if (!g->device || g->queue.device != g->device) return 0;
-        g->split = [g->device.name containsString:@"Paravirtual"] || getenv("VIEWPORT_METAL_SERIAL");
+        g->split = getenv("VIEWPORT_METAL_SERIAL") != NULL;
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
         sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -477,7 +477,7 @@ void vp_set_pipeline(uint64_t h, uint64_t pipeline) {
     g->dirty |= p->mask;
     [g->pass setRenderPipelineState:p->state];
     [g->pass setCullMode:p->cull];
-    [g->pass setDepthStencilState:p->depth];
+    if (p->depth) [g->pass setDepthStencilState:p->depth];
     [g->pass setDepthBias:p->bias slopeScale:p->slope clamp:0];
 }
 
