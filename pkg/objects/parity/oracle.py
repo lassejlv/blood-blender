@@ -10,12 +10,14 @@ properties that are compared for each kind of data-block. The port reads the sam
     layer      {"select": [..], "hide": [..], "active": "Cube", "collection": "A",
                 "exclude": [..], "hide_collections": [..]}
     before     [["object.duplicate", {"linked": true}], ..]                 operators to run first
+    context    {"collection": "@Collection/Far"}      what Blender takes from the panel an operator is in
     call       another operator than the feature, for features that are not operators
     props      the properties of the operator
 
 In every value `"@Mesh/Cube"` is a data-block and `"#Collection/A"` its session uid.
 """
 import bpy
+from mathutils import Matrix
 
 import drivers
 import items
@@ -50,6 +52,8 @@ def assign(owner, props):
         v = value(v)
         if p.type == "ENUM" and p.is_enum_flag:
             v = set(v)
+        if p.type == "FLOAT" and p.subtype == "MATRIX":
+            v = Matrix(v)
         if isinstance(v, str) and p.type == "POINTER":
             v = getattr(bpy.data, KINDS[p.fixed_type.identifier])[v]
         setattr(to, last, v)
@@ -155,6 +159,13 @@ def build(spec, meshes):
     for s in spec.get("scenes", ()):
         scene = bpy.data.scenes[s["name"]]
         assign(scene, s.get("props"))
+        for l in s.get("layers", ()):
+            layer = scene.view_layers.get(l["name"]) or scene.view_layers.new(l["name"])
+            for n in l.get("aovs", ()):
+                layer.aovs.add().name = n
+            for n in l.get("lightgroups", ()):
+                layer.lightgroups.add(name=n)
+            assign(layer, l.get("props"))
         for m in s.get("markers", ()):
             made = scene.timeline_markers.new(m["name"], frame=m["frame"])
             made.select = m.get("select", False)
@@ -202,6 +213,30 @@ def fields(out, w, name, owner, paths, lines):
             out["%s %s" % (name, path)] = items.values(flatten(x, []), w)
 
 
+# The lists inside a data-block that are compared item by item, and the table of what is in an item.
+PARTS = {"Armature": [("bones", "Bone"), ("collections_all", "BoneCollection")], "MetaBall": [("elements", "MetaElement")], "Lattice": [("points", "LatticePoint")]}
+
+
+def parts(kind, b, name, w, out, lines, table):
+    if kind == "Lattice" and b.is_editmode:
+        return  # The points shown then are numbers from anywhere.
+    for where, what in PARTS.get(kind, ()):
+        for i, x in enumerate(getattr(b, where)):
+            fields(out, w, "%s %s %d" % (name, what, i), x, table[what], lines)
+            if what == "Bone":
+                lines.append("in %s" % (x.parent.name if x.parent else ""))
+            if what == "BoneCollection":
+                lines.append("in %s: %s" % (x.parent.name if x.parent else "", ", ".join(o.name for o in x.bones)))
+    if kind == "PointCloud":
+        lines.append("materials = " + ", ".join(shown(m) for m in b.materials))
+        for a in sorted((a for a in b.attributes if a.name[0] != "."), key=lambda a: a.name):
+            lines.append("attribute %s %s" % (a.name, a.data_type))
+        if len(b.points):
+            out[name + " points"] = items.values([x for p in b.points for x in p.co], w)
+    if kind == "Armature":
+        lines.append("active collection = %d" % b.collections.active_index)
+
+
 def splines(cu, name, w, out, lines, table):
     for i, s in enumerate(cu.splines):
         at = "%s spline %d" % (name, i)
@@ -234,6 +269,9 @@ def tree(top, vl, depth, lines):
         tree(child, vl, depth + 1, lines)
 
 
+MISCOUNTED = set()  # Blocks of this case whose users Blender itself loses count of.
+
+
 def state(w, table):
     vl = bpy.context.view_layer
     vl.update()
@@ -247,6 +285,12 @@ def state(w, table):
             tree(layer.layer_collection, layer, 0, doc)
             doc.append("  objects: " + ", ".join(o.name + ("*" if o.select_get(view_layer=layer) else "") + ("-" if o.hide_get(view_layer=layer) else "")
                                                   for o in layer.objects))
+            if layer.aovs:
+                doc.append("  aovs: %s, active %d" % (", ".join("%s %s" % (a.name, a.type) for a in layer.aovs), layer.active_aov_index))
+            if layer.lightgroups:
+                doc.append("  light groups: %s, active %d" % (", ".join(g.name for g in layer.lightgroups), layer.active_lightgroup_index))
+        views = scene.render.views
+        doc.append("  views: %s, active %d" % (", ".join("%s %s %s %s" % (v.name, v.file_suffix, v.camera_suffix, str(v.use).lower()) for v in views), views.active_index))
         for m in scene.timeline_markers:
             doc.append("  marker %s at %d%s%s" % (m.name, m.frame, " selected" if m.select else "", " camera " + m.camera.name if m.camera else ""))
         lines = []
@@ -261,7 +305,7 @@ def state(w, table):
             blocks = [b for b in blocks if b.type not in {"RENDER_RESULT", "COMPOSITING"}]
         if not blocks:
             continue
-        out[kind] = items.text(["%s, %d users%s" % (b.name, b.users, ", fake" if b.use_fake_user else "") for b in blocks])
+        out[kind] = items.text(["%s, %d users%s" % (b.name, b.users, ", fake" if b.use_fake_user else "") if b.name not in MISCOUNTED else b.name for b in blocks])
         for b in blocks:
             name, lines = "%s %s" % (kind, b.name), []
             paths = [p for p in table[kind] if hasattr(b, p.split("|")[-1].split(".")[0])]
@@ -276,6 +320,7 @@ def state(w, table):
                 for c in b.constraints:
                     lines.append("constraint %s %s" % (c.name, c.type))
                     fields(out, w, "%s constraint %s" % (name, c.name), c, table.get("constraint " + c.type, []), lines)
+            parts(kind, b, name, w, out, lines, table)
             if kind == "Mesh":
                 out[name] = items.mesh(b, w)
                 mesh_extra(b, name, w, out, lines)
@@ -294,23 +339,28 @@ def run(name, props):
     made = {}
     for k, v in props.items():
         v = value(v)
+        if k == "matrix":
+            v = Matrix(v)
         made[k] = set(v) if isinstance(v, list) and v and isinstance(v[0], str) else v
     return getattr(getattr(bpy.ops, module), op)("EXEC_DEFAULT", **made)
 
 
 def scene(case, w):
+    MISCOUNTED.clear()
+    MISCOUNTED.update(case.get("miscounted", ()))
     build(items.read(case["scene"]), case.get("meshes", {}))
     table = items.read(case["fields"])
     for name, props in case.get("set", {}).items():
         assign(block(name), props)
     set_layer(case.get("layer", {}))
-    with drivers.window_override(case.get("editor", "VIEW_3D")):
+    given = {k: value(v) for k, v in case.get("context", {}).items()}
+    with drivers.window_override(case.get("editor", "VIEW_3D")), bpy.context.temp_override(**given):
         for name, props in case.get("before", ()):
             run(name, props)
         before = state(w, table)
         try:
             result = run(case.get("call") or case["feature"][3:], case.get("props", {}))
-        except RuntimeError:
+        except (RuntimeError, TypeError):
             if not case.get("refused"):
                 raise
             result = {"REFUSED"}
