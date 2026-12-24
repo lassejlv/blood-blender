@@ -12,6 +12,45 @@ import drivers
 import items
 
 
+def brush(case, w):
+    props = case["props"]
+    bpy.context.scene.frame_set(0)
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8)
+    ob = bpy.context.object
+    bpy.ops.object.modifier_add(type="DYNAMIC_PAINT")
+    bpy.ops.dpaint.type_toggle(type="CANVAS")
+    bpy.ops.dpaint.output_toggle(output="A")
+    bpy.ops.dpaint.output_toggle(output="B")
+    bpy.ops.dpaint.surface_slot_add()
+    ob.modifiers[0].canvas_settings.canvas_surfaces.active.surface_type = "WAVE"
+    particles = props.get("paint_source") == "PARTICLE_SYSTEM"
+    bpy.ops.mesh.primitive_cube_add(size=0.3 if particles else 0.9)
+    source = bpy.context.object
+    if particles:
+        bpy.ops.object.particle_system_add()
+        ps = source.particle_systems.active
+        ps.settings.count, ps.settings.frame_end = 16, 1
+    bpy.ops.object.modifier_add(type="DYNAMIC_PAINT")
+    mod = source.modifiers[-1]
+    mod.ui_type = "BRUSH"
+    bpy.ops.dpaint.type_toggle(type="BRUSH")
+    items.set_props(mod.brush_settings, props)
+    if particles:
+        mod.brush_settings.particle_system = ps
+    source.update_tag()
+    bpy.context.scene.frame_set(1)
+    evaluated = drivers.evaluated(source).modifiers[-1].brush_settings
+    assert all(getattr(evaluated, key) == value for key, value in props.items())
+    mesh = drivers.evaluated(ob).data
+    out = {"wave": items.values([v.co[:] for v in mesh.vertices], w, 3)}
+    changed = False
+    for layer in mesh.color_attributes:
+        data = [[round(x * 255) for x in pixel.color_srgb] for pixel in layer.data]
+        out[layer.name] = items.values(data, w, 4)
+        changed |= any(pixel[0] for pixel in data)
+    return {"changed": changed, "out": out}
+
+
 def paint(case, w):
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8)
     ob = bpy.context.object
