@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from geometry/intern/uv_parametrizer.cc: Angle Based Flattening (ABF++), which finds the
+// angles that LSCM should aim for. The matrix of Blender's `SparseLU` is symmetric here, so
+// `uv.sparse` can factorise it.
+
+namespace uv.param
+
+const ABF_MAX_ITER: u64 = 20
+
+/// `PAbfSystem`. Angle `i` belongs to edge `i` of the chart.
+struct Abf {
+    interior: u64
+    alpha: Vec<f32>
+    beta: Vec<f32>
+    sine: Vec<f32>
+    cosine: Vec<f32>
+    weight: Vec<f32>
+    b_alpha: Vec<f32>
+    b_triangle: Vec<f32>
+    b_interior: Vec<f32>
+    lambda_triangle: Vec<f32>
+    lambda_planar: Vec<f32>
+    lambda_length: Vec<f32>
+    j2dt: Vec<[f32; 3]>
+    bstar: Vec<f32>
+    dstar: Vec<f32>
+}
+
+/// `p_abf_compute_sines`.
+priv fn Abf.sines(mut s: Abf) {
+    for i in 0..s.alpha.len() {
+        let (sin, cos) = std.f64.sin_cos(s.alpha[i].to_f64())
+        s.sine[i] = sin.to_f32()
+        s.cosine[i] = cos.to_f32()
+    }
+}
+
+/// `p_abf_compute_sin_product`: the difference of the products of sines round a vertex, or its
+/// derivative by angle `by`.
+priv fn Abf.sin_product(s: Abf, c: Chart, v: u32, by: u32) -> f32 {
+    let sin1: f32 = 1.0
+    let sin2: f32 = 1.0
+    let start = c.verts[v.to_u64()].edge
+    let e = start
+    while true {
+        let e1 = c.next(e)
+        let e2 = c.next(e1)
+        if by == e1 {
+            sin1 *= s.cosine[e1.to_u64()]
+            sin2 = 0.0
+        } else { sin1 *= s.sine[e1.to_u64()] }
+        if by == e2 {
+            sin1 = 0.0
+            sin2 *= s.cosine[e2.to_u64()]
+        } else { sin2 *= s.sine[e2.to_u64()] }
+        e = c.pair(e2)
+        if e == NONE || e == start { break }
+    }
+    sin1 - sin2
+}
+
+@inline(always)
+fn Chart.is_marked(c: Chart, v: u32) -> bool { c.verts[v.to_u64()].flag & VERT_INTERIOR != 0 }
+@inline(always)
+fn Chart.id(c: Chart, v: u32) -> u64 { c.verts[v.to_u64()].id.to_u64() }
+
+/// `p_abf_compute_grad_alpha`.
+priv fn Abf.gradient_of(s: Abf, c: Chart, f: u64, e: u32) -> f32 {
+    let i = e.to_u64()
+    let v = c.vert_of(e)
+    let v1 = c.vert_of(c.next(e))
+    let v2 = c.vert_of(c.next(c.next(e)))
+    let d = (s.alpha[i] - s.beta[i]) * s.weight[i]
+    d += s.lambda_triangle[f]
+    if c.is_marked(v) { d += s.lambda_planar[c.id(v)] }
+    if c.is_marked(v1) { d += s.lambda_length[c.id(v1)] * s.sin_product(c, v1, e) }
+    if c.is_marked(v2) { d += s.lambda_length[c.id(v2)] * s.sin_product(c, v2, e) }
+    d
+}
+
+/// `p_abf_compute_gradient`: fills the right-hand sides and returns their squared length.
+priv fn Abf.gradient(mut s: Abf, c: Chart) -> f32 {
+    let norm: f32 = 0.0
+    for f in 0..c.faces.len() {
+        let e = f * 3
+        let g1 = s.gradient_of(c, f, e.to_u32())
+        let g2 = s.gradient_of(c, f, e.to_u32() + 1)
+        let g3 = s.gradient_of(c, f, e.to_u32() + 2)
+        s.b_alpha[e] = -g1
+        s.b_alpha[e + 1] = -g2
+        s.b_alpha[e + 2] = -g3
+        norm += g1 * g1 + g2 * g2 + g3 * g3
+        let g = s.alpha[e] + s.alpha[e + 1] + s.alpha[e + 2] - std.f32.PI
+        s.b_triangle[f] = -g
+        norm += g * g
+    }
+    for v in 0..c.verts.len() {
+        if !c.is_marked(v.to_u32()) { continue }
+        let planar: f32 = -std.f32.TAU
+        let start = c.verts[v].edge
+        let e = start
+        while true {
+            planar += s.alpha[e.to_u64()]
+            e = c.wheel_next(e)
+            if e == NONE || e == start { break }
+        }
+        let id = c.verts[v].id.to_u64()
+        s.b_interior[id] = -planar
+        norm += planar * planar
+        let length = s.sin_product(c, v.to_u32(), NONE)
+        s.b_interior[s.interior + id] = -length
+        norm += length * length
+    }
+    norm
+}
+
+/// `p_abf_matrix_invert`: one Newton step. False when the system has no answer.
+priv fn Abf.step(mut s: Abf, c: Chart, mut k: uv.sparse.System) -> bool {
+    let n = s.interior
+    // Two unknowns for each interior vertex: the planar condition, then the length condition.
+    let b: Vec<f64> = Vec.filled(2 * n, 0.0)
+    for i in 0..n {
+        b[2 * i] = s.b_interior[i].to_f64()
+        b[2 * i + 1] = s.b_interior[n + i].to_f64()
+    }
+    k.clear()
+    for f in 0..c.faces.len() {
+        let e = f * 3
+        let wi: [f32; 3] = [1.0 / s.weight[e], 1.0 / s.weight[e + 1], 1.0 / s.weight[e + 2]]
+        let g = s.b_alpha[e] * wi[0]
+        g += s.b_alpha[e + 1] * wi[1]
+        g += s.b_alpha[e + 2] * wi[2]
+        g -= s.b_triangle[f]
+        let si: f32 = 1.0 / (wi[0] + wi[1] + wi[2])
+        let beta = [g * si - s.b_alpha[e], g * si - s.b_alpha[e + 1], g * si - s.b_alpha[e + 2]]
+        s.bstar[f] = g
+        s.dstar[f] = si
+        // `W[l][m]` is `si`, less the weight on the diagonal.
+        let w: [[f32; 3]; 3] = [[si; 3]; 3]
+        for i in 0..3 { w[i][i] = si - s.weight[e + i] }
+        let t = c.corners(f)
+        let j2: [[f32; 3]; 3] = [[0.0; 3]; 3]
+        // How each angle changes the conditions: `planar[l][i]` and `length[l][i]`, times W.
+        let row: [[f32; 6]; 3] = [[0.0; 6]; 3]
+        for i in 0..3 {
+            if !c.is_marked(t[i]) { continue }
+            let l = (i + 1) % 3
+            let m = (i + 2) % 3
+            j2[i][i] = 1.0 * wi[i]
+            j2[l][i] = s.sin_product(c, t[i], (e + l).to_u32()) * wi[l]
+            j2[m][i] = s.sin_product(c, t[i], (e + m).to_u32()) * wi[m]
+            for q in 0..3 { s.j2dt[e + q][i] = j2[q][i] }
+            let id = c.id(t[i])
+            let lo = std.num.min(l, m)
+            let hi = std.num.max(l, m)
+            b[2 * id] += (j2[i][i] * beta[i]).to_f64()
+            b[2 * id + 1] += (j2[lo][i] * beta[lo] + j2[hi][i] * beta[hi]).to_f64()
+            for q in 0..3 {
+                row[q][2 * i] = j2[i][i] * w[q][i]
+                row[q][2 * i + 1] = j2[lo][i] * w[q][lo] + j2[hi][i] * w[q][hi]
+            }
+        }
+        let el: [[f64; 6]; 6] = [[0.0; 6]; 6]
+        for i in 0..3 {
+            if !c.is_marked(t[i]) { continue }
+            for q in 0..3 {
+                let to = 2 * i + (if q == i { 0u64 } else { 1 })
+                // The two halves differ in their last bits, because the entries are f32.
+                for j in 0..6 {
+                    let half = (j2[q][i] * row[q][j]).to_f64() * 0.5
+                    el[to][j] += half
+                    el[j][to] += half
+                }
+            }
+        }
+        k.add(f, el)
+    }
+    if !k.factor() { return false }
+    k.solve(mut b)
+    for x in b { if !std.f64.is_finite(x) { return false } }
+
+    for f in 0..c.faces.len() {
+        let e = f * 3
+        let t = c.corners(f)
+        let pre: [f32; 3] = [0.0; 3]
+        for i in 0..3 {
+            if !c.is_marked(t[i]) { continue }
+            let id = c.id(t[i])
+            let x = b[2 * id].to_f32()
+            let x2 = b[2 * id + 1].to_f32()
+            for q in 0..3 { pre[q] += s.j2dt[e + q][i] * (if q == i { x } else { x2 }) }
+        }
+        let d = pre[0] + pre[1] + pre[2]
+        d = s.dstar[f] * (s.bstar[f] - d)
+        s.lambda_triangle[f] += d
+        for q in 0..3 {
+            let a = s.alpha[e + q]
+            a += (s.b_alpha[e + q] - d) / s.weight[e + q] - pre[q]
+            s.alpha[e + q] = uv.vec.clamp(a, 0.0, std.f32.PI)
+        }
+    }
+    for i in 0..n {
+        s.lambda_planar[i] += b[2 * i].to_f32()
+        s.lambda_length[i] += b[2 * i + 1].to_f32()
+    }
+    true
+}
+
+/// `p_chart_abf_solve`: leaves the angles in `abf_alpha`, or nothing when it does not converge;
+/// then LSCM uses the angles of the mesh.
+fn Chart.abf_solve(mut c: Chart) -> bool {
+    let faces = c.faces.len()
+    let limit: f32 = if faces > 100 { 1.0 } else { 0.001 }
+    let n: u64 = 0
+    for v in 0..c.verts.len() {
+        if c.is_interior(v) {
+            c.verts[v].flag |= VERT_INTERIOR
+            c.verts[v].id = n.to_u32()
+            n += 1
+        } else { c.verts[v].flag &= ~VERT_INTERIOR }
+    }
+    let zeros: Vec<f32> = Vec.filled(faces * 3, 0.0)
+    let small: Vec<f32> = Vec.filled(n, 0.0)
+    let per_face: Vec<f32> = Vec.filled(faces, 0.0)
+    let s = Abf {
+        interior: n, alpha: zeros.clone(), beta: zeros.clone(), sine: zeros.clone(), cosine: zeros.clone()
+        weight: zeros.clone(), b_alpha: zeros.clone(), b_triangle: per_face.clone(), b_interior: Vec.filled(2 * n, 0.0)
+        lambda_triangle: per_face.clone(), lambda_planar: small.clone(), lambda_length: Vec.filled(n, 1.0)
+        j2dt: Vec.filled(faces * 3, [0.0, 0.0, 0.0]), bstar: per_face.clone(), dstar: per_face.clone()
+    }
+    for f in 0..faces {
+        let a = c.angles(f)
+        let e = f * 3
+        s.beta[e] = a.a1.to_f32()
+        s.beta[e + 1] = a.a2.to_f32()
+        s.beta[e + 2] = a.a3.to_f32()
+        s.weight[e] = (2.0 / (a.a1 * a.a1)).to_f32()
+        s.weight[e + 1] = (2.0 / (a.a2 * a.a2)).to_f32()
+        s.weight[e + 2] = (2.0 / (a.a3 * a.a3)).to_f32()
+    }
+    for v in 0..c.verts.len() {
+        if !c.is_marked(v.to_u32()) { continue }
+        let start = c.verts[v].edge
+        let sum: f32 = 0.0
+        let e = start
+        while true {
+            sum += s.beta[e.to_u64()]
+            e = c.wheel_next(e)
+            if e == NONE || e == start { break }
+        }
+        let scale: f32 = if sum == 0.0 { 0.0 } else { 2.0 * std.f32.PI / sum }
+        while true {
+            s.beta[e.to_u64()] = s.beta[e.to_u64()] * scale
+            e = c.wheel_next(e)
+            if e == NONE || e == start { break }
+        }
+    }
+    s.alpha = s.beta.clone()
+    if n > 0 {
+        s.sines()
+        let tris: Vec<[u32; 3]> = []
+        for f in 0..faces {
+            let t = c.corners(f)
+            let of: [u32; 3] = [NONE, NONE, NONE]
+            for i in 0..3 { if c.is_marked(t[i]) { of[i] = c.verts[t[i].to_u64()].id } }
+            tris.push(of)
+        }
+        let k = uv.sparse.System.new(n, tris)
+        let done = false
+        for _ in 0..ABF_MAX_ITER {
+            if s.gradient(c) < limit {
+                done = true
+                break
+            }
+            if !s.step(c, mut k) { return false }
+            s.sines()
+        }
+        if !done { return false }
+    }
+    c.abf_alpha = std.mem.take(mut s.alpha)
+    true
+}

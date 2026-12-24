@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from geometry/intern/uv_parametrizer.cc: Least Squares Conformal Maps. The matrix is the
+// same; `uv.sparse` factorises it instead of Eigen's `SparseLU`.
+
+namespace uv.param
+
+/// Two rows of the least squares matrix, for one triangle whose corners were put in the most
+/// stable order: the third is where the angle has the largest sine.
+@derive(Copy)
+struct Rows { v1: u32, v2: u32, v3: u32, cosine: f64, sine: f64 }
+
+/// The system of a chart, kept between solves so that moving a pin is cheap.
+struct Lscm {
+    /// The unknown number of each vertex, or `NONE` when it is pinned.
+    unknown: Vec<u32> = []
+    rows: Vec<Rows> = []
+    /// Empty when everything is pinned.
+    system: Option<uv.sparse.System> = .None
+    ok: bool = true
+    built: bool = false
+}
+
+/// The angles of a triangle, in radians.
+@derive(Copy)
+struct Angles { a1: f64, a2: f64, a3: f64 }
+
+/// `fix_large_angle`: an angle above 179 degrees gives what it has too much to the others.
+priv fn fix_large(v: math.Vec3, v1: math.Vec3, v2: math.Vec3, mut big: f64, mut a1: f64, mut a2: f64) {
+    let over = big - 179.0 * (3.141_592_653_589_793 / 180.0)
+    if over < 0.0 { return }
+    let d1 = v.distance(v1).to_f64()
+    let d2 = v.distance(v2).to_f64()
+    let sum = d1 + d2
+    let weight = if sum > 1.0e-20f32.to_f64() { d2 / sum } else { 0.5 }
+    big -= over
+    a1 += over * weight
+    a2 += over * (1.0 - weight)
+}
+
+/// `p_triangle_angles`.
+priv fn triangle_angles(v1: math.Vec3, v2: math.Vec3, v3: math.Vec3) -> Angles {
+    let a1 = uv.vec.angle3(v3, v1, v2).to_f64()
+    let a2 = uv.vec.angle3(v1, v2, v3).to_f64()
+    let a3 = uv.vec.angle3(v2, v3, v1).to_f64()
+    fix_large(v1, v2, v3, mut a1, mut a2, mut a3)
+    fix_large(v2, v3, v1, mut a2, mut a3, mut a1)
+    fix_large(v3, v1, v2, mut a3, mut a1, mut a2)
+    let least = 0.001f32.to_f64()
+    Angles { a1: std.f64.max(a1, least), a2: std.f64.max(a2, least), a3: std.f64.max(a3, least) }
+}
+
+fn Chart.angles(c: Chart, f: u64) -> Angles {
+    let t = c.corners(f)
+    triangle_angles(c.verts[t[0].to_u64()].co, c.verts[t[1].to_u64()].co, c.verts[t[2].to_u64()].co)
+}
+
+/// `p_chart_pin_positions`.
+fn Chart.pin_positions(mut c: Chart, mut pin1: u32, mut pin2: u32) {
+    if pin1 == NONE || pin2 == NONE || pin1 == pin2 {
+        let t = c.corners(0)
+        pin1 = t[0]
+        pin2 = t[1]
+        c.verts[pin1.to_u64()].pos = math.Vec2 { x: 0.0, y: 0.5 }
+        c.verts[pin2.to_u64()].pos = math.Vec2 { x: 1.0, y: 0.5 }
+        return
+    }
+    let p1 = c.verts[pin1.to_u64()].co
+    let p2 = c.verts[pin2.to_u64()].co
+    let d = p1.sub(p2).abs()
+    if d.x > d.y && d.x > d.z {
+        c.verts[pin1.to_u64()].pos = math.Vec2 { x: p1.x, y: (if d.y > d.z { p1.y } else { p1.z }) }
+        c.verts[pin2.to_u64()].pos = math.Vec2 { x: p2.x, y: (if d.y > d.z { p2.y } else { p2.z }) }
+    } else if d.y > d.x && d.y > d.z {
+        c.verts[pin1.to_u64()].pos = math.Vec2 { x: p1.y, y: (if d.x > d.z { p1.x } else { p1.z }) }
+        c.verts[pin2.to_u64()].pos = math.Vec2 { x: p2.y, y: (if d.x > d.z { p2.x } else { p2.z }) }
+    } else {
+        c.verts[pin1.to_u64()].pos = math.Vec2 { x: (if d.x > d.y { p1.x } else { p1.y }), y: p1.z }
+        c.verts[pin2.to_u64()].pos = math.Vec2 { x: (if d.x > d.y { p2.x } else { p2.y }), y: p2.z }
+    }
+}
+
+/// `p_chart_symmetry_pins`: when a seam runs along at least half of the boundary, pins its middle
+/// and the point opposite. The result is `NONE` twice when there is no such seam.
+fn Chart.symmetry_pins(mut c: Chart, outer: u32) -> (u32, u32) {
+    let none = (NONE, NONE)
+    let maxe1 = NONE
+    let maxe2 = NONE
+    let cur = NONE
+    let first1 = NONE
+    let first2 = NONE
+    let longest: f32 = 0.0
+    let len: f32 = 0.0
+    let total: f32 = 0.0
+    let first_len: f32 = 0.0
+    let be = outer
+    let last = c.boundary_prev(be)
+    while true {
+        total += c.edge_length(be)
+        let next = c.boundary_next(be)
+        let split = c.verts[c.vert_of(be).to_u64()].flag & VERT_SPLIT != 0
+        let both = c.verts[c.vert_of(last).to_u64()].flag & c.verts[c.vert_of(next).to_u64()].flag & VERT_SPLIT != 0
+        if split || both {
+            if cur == NONE {
+                if be == outer { first1 = be }
+                cur = be
+            } else { len += c.edge_length(last) }
+        } else if cur != NONE {
+            if len > longest {
+                longest = len
+                maxe1 = cur
+                maxe2 = last
+            }
+            if first1 == cur {
+                first_len = len
+                first2 = last
+            }
+            len = 0.0
+            cur = NONE
+        }
+        last = be
+        be = next
+        if be == outer { break }
+    }
+    // A run of split vertices can go over the starting point.
+    if cur != NONE && cur != outer {
+        first_len += len + c.edge_length(be)
+        if first_len > longest {
+            longest = first_len
+            maxe1 = cur
+            maxe2 = first2
+        }
+    }
+    if maxe1 == NONE || maxe2 == NONE || longest < 0.5 * total { return none }
+
+    let b1 = maxe1
+    let b2 = maxe2
+    let len1: f32 = 0.0
+    let len2: f32 = 0.0
+    while true {
+        if len1 < len2 {
+            len1 += c.edge_length(b1)
+            b1 = c.boundary_next(b1)
+        } else {
+            b2 = c.boundary_prev(b2)
+            len2 += c.edge_length(b2)
+        }
+        if b1 == b2 { break }
+    }
+    let pin1 = c.vert_of(b1)
+    b1 = maxe1
+    b2 = maxe2
+    len1 = 0.0
+    len2 = 0.0
+    while true {
+        if len1 < len2 {
+            b1 = c.boundary_prev(b1)
+            len1 += c.edge_length(b1)
+        } else {
+            len2 += c.edge_length(b2)
+            b2 = c.boundary_next(b2)
+        }
+        if b1 == b2 { break }
+    }
+    let pin2 = c.vert_of(b1)
+    c.pin_positions(mut pin1, mut pin2)
+    if c.verts[pin1.to_u64()].co == c.verts[pin2.to_u64()].co { none } else { (pin1, pin2) }
+}
+
+/// `p_chart_extrema_verts`: pins the two ends of the longest axis.
+fn Chart.extrema_pins(mut c: Chart) -> (u32, u32) {
+    let lo: [f32; 3] = [1.0e20, 1.0e20, 1.0e20]
+    let hi: [f32; 3] = [-1.0e20, -1.0e20, -1.0e20]
+    let lo_vert = [NONE, NONE, NONE]
+    let hi_vert = [NONE, NONE, NONE]
+    for v in 0..c.verts.len() {
+        let co = c.verts[v].co
+        let at = [co.x, co.y, co.z]
+        for i in 0..3 {
+            if at[i] < lo[i] {
+                lo[i] = at[i]
+                lo_vert[i] = v.to_u32()
+            }
+            if at[i] > hi[i] {
+                hi[i] = at[i]
+                hi_vert[i] = v.to_u32()
+            }
+        }
+    }
+    let dir: u64 = 0
+    let longest: f32 = -1.0
+    for i in 0..3 {
+        if hi[i] - lo[i] > longest {
+            dir = i
+            longest = hi[i] - lo[i]
+        }
+    }
+    let pin1 = lo_vert[dir]
+    let pin2 = hi_vert[dir]
+    c.pin_positions(mut pin1, mut pin2)
+    (pin1, pin2)
+}
+
+/// `p_chart_uv_area`.
+fn Chart.uv_area(c: Chart) -> f32 {
+    let sum: f32 = 0.0
+    for f in 0..c.faces.len() { sum += std.f32.abs(c.area_uv_of(f)) }
+    sum
+}
+
+/// `p_chart_lscm_begin`.
+fn Chart.lscm_begin(mut c: Chart, live: bool, abf: bool, use_original_bounds: bool) {
+    if use_original_bounds { c.keep_bounds() }
+    let select = false
+    let deselect = false
+    let pins: u64 = 0
+    for v in c.verts {
+        if v.flag & VERT_PIN != 0 {
+            pins += 1
+            if v.flag & VERT_SELECT != 0 { select = true }
+        }
+        if v.flag & VERT_SELECT == 0 { deselect = true }
+    }
+    if live && (!select || !deselect) {
+        c.skip_flush = true
+        return
+    }
+    if pins == 1 {
+        c.area_uv = c.uv_area()
+        for v in 0..c.verts.len() {
+            if c.verts[v].flag & VERT_PIN != 0 {
+                c.single_pin = v.to_u32()
+                break
+            }
+        }
+    }
+    if abf { let _ = c.abf_solve() }
+    if pins <= 1 {
+        let outer = c.find_boundaries()
+        let found = if outer == NONE { (NONE, NONE) } else { c.symmetry_pins(outer) }
+        if found.0 == NONE { found = c.extrema_pins() }
+        c.pin1 = found.0
+        c.pin2 = found.1
+    }
+    c.lscm = .Some(Lscm {})
+}
+
+/// The rows of every triangle, and the factorised normal equations.
+fn Chart.lscm_build(c: Chart, locked: [bool]) -> Lscm {
+    let s = Lscm { built: true }
+    let n: u32 = 0
+    for v in 0..c.verts.len() {
+        if locked[v] { s.unknown.push(NONE) } else {
+            s.unknown.push(n)
+            n += 1
+        }
+    }
+
+    // Which way is up, going by the faces whose corners are all pinned.
+    let up: f32 = 0.0
+    let down: f32 = 0.0
+    for f in 0..c.faces.len() {
+        let t = c.corners(f)
+        if c.verts[t[0].to_u64()].flag & c.verts[t[1].to_u64()].flag & c.verts[t[2].to_u64()].flag & VERT_PIN != 0 {
+            let area = c.area_uv_of(f)
+            if area > 0.0 { up += area } else { down -= area }
+        }
+    }
+    let flip = down > up
+
+    s.rows.reserve(c.faces.len())
+    for f in 0..c.faces.len() {
+        let t = c.corners(f)
+        let v1 = t[0]
+        let v2 = t[1]
+        let v3 = t[2]
+        let a = if c.abf_alpha.is_empty() { c.angles(f) } else {
+            Angles { a1: c.abf_alpha[f * 3].to_f64(), a2: c.abf_alpha[f * 3 + 1].to_f64(), a3: c.abf_alpha[f * 3 + 2].to_f64() }
+        }
+        if flip {
+            std.mem.swap(mut a.a2, mut a.a3)
+            std.mem.swap(mut v2, mut v3)
+        }
+        let s1 = std.f64.sin(a.a1)
+        let s2 = std.f64.sin(a.a2)
+        let s3 = std.f64.sin(a.a3)
+        let most = std.f64.max(std.f64.max(s1, s2), s3)
+        let r = if s3 == most {
+            rows_of(v1, v2, v3, a.a1, s1, s2, s3)
+        } else if s1 == most {
+            rows_of(v2, v3, v1, a.a2, s2, s3, s1)
+        } else {
+            rows_of(v3, v1, v2, a.a3, s3, s1, s2)
+        }
+        s.rows.push(r)
+    }
+    if n == 0 { return s }
+    let tris = [[s.unknown[r.v1.to_u64()], s.unknown[r.v2.to_u64()], s.unknown[r.v3.to_u64()]] for r in s.rows]
+    let k = uv.sparse.System.new(n.to_u64(), tris)
+    for f in 0..s.rows.len() {
+        let r = s.rows[f]
+        let p: [f64; 6] = [r.cosine - 1.0, -r.sine, -r.cosine, r.sine, 1.0, 0.0]
+        let q: [f64; 6] = [r.sine, r.cosine - 1.0, -r.sine, -r.cosine, 0.0, 1.0]
+        let e: [[f64; 6]; 6] = [[0.0; 6]; 6]
+        for i in 0..6 { for j in 0..=i { e[i][j] = p[i] * p[j] + q[i] * q[j] } }
+        k.add(f, e)
+    }
+    s.ok = k.factor()
+    s.system = .Some(move k)
+    s
+}
+
+@inline(always)
+priv fn rows_of(v1: u32, v2: u32, v3: u32, a1: f64, s1: f64, s2: f64, s3: f64) -> Rows {
+    let ratio = if s3 == 0.0 { 1.0 } else { s2 / s3 }
+    Rows { v1, v2, v3, cosine: std.f64.cos(a1) * ratio, sine: s1 * ratio }
+}
+
+/// `p_chart_lscm_solve`: false when the system has no answer.
+fn Chart.lscm_solve(mut c: Chart, uvs: [math.Vec2], aspect_y: f32) -> bool {
+    for v in 0..c.verts.len() { if c.verts[v].flag & VERT_PIN != 0 { c.load(uvs, aspect_y, v.to_u32()) } }
+    if c.single_pin != NONE { c.origin = c.verts[c.single_pin.to_u64()].pos }
+    let s = std.mem.take(mut c.lscm) ?? Lscm {}
+    if !s.built {
+        let locked: Vec<bool> = if c.pin1 != NONE {
+            [v.to_u32() == c.pin1 || v.to_u32() == c.pin2 for v in 0..c.verts.len()]
+        } else { [v.flag & VERT_PIN != 0 for v in c.verts] }
+        s = c.lscm_build(locked)
+    }
+    let done = c.lscm_place(mut s)
+    c.lscm = .Some(move s)
+    if !done { for v in mut c.verts { v.pos = math.Vec2 { x: 0.0, y: 0.0 } } }
+    done
+}
+
+fn Chart.lscm_place(mut c: Chart, mut s: Lscm) -> bool {
+    if !s.ok { return false }
+    let .Some(k) = std.mem.take(mut s.system) else { return true }
+    let b: Vec<f64> = Vec.filled(2 * k.n, 0.0)
+    for r in s.rows {
+        let at = [r.v1.to_u64(), r.v2.to_u64(), r.v3.to_u64()]
+        let id = [s.unknown[at[0]], s.unknown[at[1]], s.unknown[at[2]]]
+        if id[0] != NONE && id[1] != NONE && id[2] != NONE { continue }
+        let p: [f64; 6] = [r.cosine - 1.0, -r.sine, -r.cosine, r.sine, 1.0, 0.0]
+        let q: [f64; 6] = [r.sine, r.cosine - 1.0, -r.sine, -r.cosine, 0.0, 1.0]
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        for i in 0..3 {
+            if id[i] != NONE { continue }
+            let g = c.verts[at[i]].pos
+            x -= p[2 * i] * g.x.to_f64() + p[2 * i + 1] * g.y.to_f64()
+            y -= q[2 * i] * g.x.to_f64() + q[2 * i + 1] * g.y.to_f64()
+        }
+        for i in 0..3 {
+            if id[i] == NONE { continue }
+            let to = 2 * id[i].to_u64()
+            b[to] += p[2 * i] * x + q[2 * i] * y
+            b[to + 1] += p[2 * i + 1] * x + q[2 * i + 1] * y
+        }
+    }
+    k.solve(mut b)
+    for v in 0..c.verts.len() {
+        let id = s.unknown[v]
+        if id != NONE { c.verts[v].pos = math.Vec2 { x: b[2 * id.to_u64()].to_f32(), y: b[2 * id.to_u64() + 1].to_f32() } }
+    }
+    s.system = .Some(move k)
+    true
+}
+
+/// `p_chart_lscm_transform_single_pin`: keeps the area, and the pin where it was.
+fn Chart.keep_single_pin(mut c: Chart) {
+    let area = c.uv_area()
+    if area > 0.0 {
+        let scale = c.area_uv / area
+        if scale > 0.0 { c.scale(std.f32.sqrt(scale)) }
+    }
+    c.translate(c.origin.sub(c.verts[c.single_pin.to_u64()].pos))
+}
+
+/// `p_chart_lscm_end`.
+fn Chart.lscm_end(mut c: Chart) {
+    c.lscm = .None
+    c.abf_alpha = []
+    c.pin1 = NONE
+    c.pin2 = NONE
+    c.single_pin = NONE
+}
+
+/// How many charts a solver changed, and how many had no answer.
+@derive(Copy, Eq, Show, Default)
+pub struct Count { pub changed: u32 = 0, pub failed: u32 = 0 }
+
+/// `uv_parametrizer_lscm_begin`: picks pins and, with `abf`, finds the angles to aim for.
+/// With `live`, charts without both a selected pin and something not selected stay as they are.
+pub fn Param.lscm_begin(mut p: Param, uvs: [math.Vec2], live: bool, abf: bool, use_original_bounds: bool) {
+    for c in mut p.charts {
+        c.backup(uvs)
+        c.lscm_begin(live, abf, use_original_bounds)
+    }
+}
+
+/// `uv_parametrizer_lscm_solve`: call it again after moving pins in `uvs`; only the first time is
+/// slow.
+pub fn Param.lscm_solve(mut p: Param, uvs: [math.Vec2]) -> Count {
+    let count = Count {}
+    for c in mut p.charts {
+        if c.lscm is .None { continue }
+        let ok = c.lscm_solve(uvs, p.aspect_y)
+        if ok && !c.has_pins { c.rotate_minimum_area() }
+        else if ok && c.single_pin != NONE {
+            c.rotate_fit_box()
+            c.keep_single_pin()
+        }
+        if !ok || !c.has_pins { c.lscm_end() }
+        if ok { count.changed += 1 } else { count.failed += 1 }
+    }
+    count
+}
+
+/// `uv_parametrizer_lscm_end`.
+pub fn Param.lscm_end(mut p: Param) { for c in mut p.charts { c.lscm_end() } }
