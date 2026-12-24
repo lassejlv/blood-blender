@@ -11,7 +11,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gen_fields as fields
 
 root = Path(fields.SRC) / "source/blender"
-header = re.sub(r"/\*.*?\*/|//[^\n]*", "", (root / "makesdna/DNA_constraint_types.h").read_text(), flags=re.S)
 rna = (root / "makesrna/intern/rna_constraint.cc").read_text()
 structs = {}
 for name, source in re.findall(r'RNA_def_struct\(brna,\s*"(\w+)", "Constraint"\)(.*?)(?=RNA_def_struct\(|\Z)', rna, flags=re.S):
@@ -36,9 +35,9 @@ for item in bpy.types.Constraint.bl_rna.properties["type"].enum_items:
         fields.ROWS[name, "subtarget"] = {"sdna": ("string_sdna", ["nullptr", "subtarget"])}
     if item.identifier == "SHRINKWRAP":
         fields.ROWS[name, "cull_face"] = {"sdna": ("enum_bitflag_sdna", ["nullptr", "flag"])}
-    found = fields.modifier_fields(item.identifier, name, struct, bpy.types.Constraint, header)
+    found = fields.modifier_fields(item.identifier, name, struct, bpy.types.Constraint)
     found = [(k, "FLOAT" if t == "math.Mat4" else t) for k, t in found]
-    fields.table(item.identifier, name, "C_" + item.identifier, found)
+    fields.table(item.identifier, name, "C_" + item.identifier, found, struct)
     defaults[item.identifier] = {}
     for key, kind in found:
         if kind == "Ptr":
