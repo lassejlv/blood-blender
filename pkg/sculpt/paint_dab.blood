@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/{sculpt_paint_color,brushes/draw_face_sets}.cc
+namespace sculpt
+
+@derive(Copy)
+struct Pigment { original: math.Vec4, opacity: f32 = 0.0 }
+
+priv fn attribute_tool(tool: Tool) -> bool { tool is .Paint | .Blur | .Smear | .DrawFaceSets | .Mask }
+
+priv fn smear_color(m: core.Mesh, s: Surface, colors: [math.Vec4], id: u32, dir: math.Vec3, amount: f32) -> math.Vec4 {
+    let v = id.to_u64()
+    let normal = s.normals[v]
+    let motion = geom.normalize3(geom.madd3(dir, normal, -geom.dot3(dir, normal)))
+    let sum = math.Vec4.ZERO
+    let total: f32 = 0.0
+    let ring: Vec<u32> = []
+    let next: Vec<u32> = []
+    mask_neighbors(m, s.faces.span(), id, mut ring)
+    for other in ring {
+        mask_neighbors(m, s.faces.span(), other, mut next)
+        for n in next {
+            if n == id { continue }
+            let co = m.positions[n.to_u64()]
+            let delta = geom.sub3(co, m.positions[v])
+            let weight = 1.0 + geom.fabs(geom.len3(delta) / amount - 1.0)
+            let stretch = geom.dist3(co, m.positions[other.to_u64()])
+            if stretch > 0.0 { weight *= amount / stretch }
+            let tangent = geom.normalize3(geom.madd3(delta, normal, -geom.dot3(normal, delta)))
+            let dot = geom.dot3(motion, tangent)
+            if dot >= 0.0 { continue }
+            weight *= dot * dot
+            sum = sum.add(colors[n.to_u64()].scale(weight))
+            total += weight
+        }
+    }
+    if total == 0.0 { sum } else { sum.scale(1.0 / total) }
+}
+
+priv fn color_dab(mut stroke: Stroke, mut s: Surface, mut m: core.Mesh, d: sculpt.stroke.Dab) {
+    let p = stroke.settings
+    let amount = strength(p, d)
+    if amount <= 0.0 { return }
+    let data = if m.attribute_index(m.active_color) is .Some(i) && m.attributes[i].domain == .Point && m.attributes[i].data is .FloatColor(_) {
+        let name = m.active_color.clone()
+        PaletteData { name: name.clone(), bytes: false, corner: false, colors: m.take<math.Vec4>(name, .Point) }
+    } else {
+        let .Ok(palette) = try colors_of(m) else { return }
+        move palette
+    }
+    let rgb = if p.mode == .Invert { p.secondary_color } else { p.brush.color }
+    let changes: Vec<(u32, math.Vec4)> = []
+    let neighbors: Vec<u32> = []
+    for pass in stroke.passes {
+        let center = pass.transform(d.sample.location)
+        let delta = pass.transform(geom.sub3(d.sample.location, stroke.previous ?? d.sample.location))
+        s.tree.query(m.positions, center, d.radius, mut s.hits)
+        for id in s.hits {
+            let v = id.to_u64()
+            if p.frontface && geom.dot3(s.normals[v], pass.transform(p.view)) <= 0.0 { continue }
+            let dist = geom.dist3(center, m.positions[v])
+            let factor = amount * visibility(m, v) * sculpt.stroke.weight(p.brush.falloff, stroke.curves, dist, d.radius, d.hardness)
+            if factor <= 0.0 { continue }
+            let color = data.colors[v]
+            if p.tool == .Paint {
+                let paint = stroke.pigment.get(id) ?? Pigment { original: color }
+                paint.opacity += (1.0 - paint.opacity) * unit(factor * p.flow)
+                color = mix_color(paint.original, rgb.extend(1.0), p.brush.strength * paint.opacity)
+                stroke.pigment.insert(id, paint)
+            } else if p.tool == .Blur {
+                mask_neighbors(m, s.faces.span(), id, mut neighbors)
+                color = mix_color(color, color_mean(data.colors, neighbors, v), factor)
+            } else {
+                let direction = match p.smear_deform_type {
+                    .Drag => delta, .Pinch => geom.sub3(center, m.positions[v]), .Expand => geom.sub3(m.positions[v], center),
+                }
+                color = mix_color(color, smear_color(m, s, data.colors, id, direction, amount), factor)
+            }
+            if color != data.colors[v] { changes.push((id, color)) }
+        }
+        for (id, color) in changes { data.colors[id.to_u64()] = color; s.moved.push(id) }
+        changes.clear()
+    }
+    store_colors(mut m, move data)
+}
+
+priv fn face_dab(mut stroke: Stroke, mut s: Surface, mut m: core.Mesh, d: sculpt.stroke.Dab) {
+    let p = stroke.settings
+    let sets = take_sets(mut m)
+    if stroke.set_id == 0 {
+        if p.mode == .Invert { stroke.set_id = std.num.max(p.active_face_set, 1) }
+        else {
+            let largest: i32 = 1
+            for id in sets { largest = std.num.max(largest, id) }
+            stroke.set_id = largest.saturating_add(1)
+        }
+    }
+    s.updated_faces.clear()
+    for pass in stroke.passes {
+        let center = pass.transform(d.sample.location)
+        s.tree.query(m.positions, center, d.radius + s.face_extent, mut s.hits)
+        let candidates: Vec<u32> = []
+        for id in s.hits {
+            for face in s.faces.span().group(id.to_u64()) {
+                if s.face_marked[face.to_u64()] { continue }
+                s.face_marked[face.to_u64()] = true
+                candidates.push(face)
+            }
+        }
+        for face in candidates {
+            let f = face.to_u64()
+            s.face_marked[f] = false
+            if sets[f] == stroke.set_id || bool_at(m, ".hide_poly", f) { continue }
+            if p.frontface && geom.dot3(s.face_normals[f], pass.transform(p.view)) <= 0.0 { continue }
+            let verts = m.face_verts(f)
+            let sum = math.Vec3.ZERO
+            let mask: f32 = 0.0
+            for v in verts {
+                sum = geom.add3(sum, m.positions[v.to_u64()])
+                mask += float_at(m, ".sculpt_mask", v.to_u64())
+            }
+            let inv = 1.0 / verts.len().to_f32()
+            let dist = geom.dist3(geom.mul3(sum, inv), center)
+            let weight = sculpt.stroke.weight(p.brush.falloff, stroke.curves, dist, d.radius, d.hardness)
+            if strength(p, d) * (1.0 - mask * inv) * weight <= 0.05 { continue }
+            sets[f] = stroke.set_id
+            s.updated_faces.push(face)
+            for v in verts { s.moved.push(v) }
+        }
+    }
+    m.put(".sculpt_face_set", .Face, move sets)
+}
