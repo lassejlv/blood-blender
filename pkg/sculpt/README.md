@@ -88,6 +88,27 @@ for undo; they are not standalone `.blend` data-blocks. Set the current
 accepts `image_name` and `pixels` (sRGB triples). For `brush.stencil_fit_image_aspect`
 use `set_stencil` to provide the image aspect, texture scale and repeats.
 
+## Brush assets
+
+`brush.asset_activate` accepts a document brush, an Essentials name such as
+`Brush/Clay Strips`, or `filepath` plus an optional brush name from an
+existing `.blend`. `active_settings(context)` returns the current preset
+with the edited size and strength. An otherwise default `sculpt.brush_stroke`
+uses this preset. Run Blender with `-b --factory-startup -P
+pkg/sculpt/essentials.py` to regenerate the bundled numeric settings and
+descriptions from its sculpt Essentials file. Textures and curves attached
+to Blender's assets are not bundled.
+
+`brush.asset_save_as`, `brush.asset_save`, `brush.asset_edit_metadata`,
+`brush.asset_load_preview`, `brush.asset_revert` and `brush.asset_delete`
+operate on the document library. An explicit `filepath` for Save, Save As
+or Edit Metadata exports a native brush `.blend` through `run_with_files`.
+Load Preview reads an image; the saved preview is RGBA with Blender's
+8-bit premultiplication. The writer exports the common sculpt parameters,
+not arbitrary sub-data-blocks. Catalog names are embedded but there is no
+external catalog index, online download or automatic library discovery.
+Delete never removes an external file.
+
 ## Verification
 
 Run `tools/parity/parity --from pkg/sculpt`. The brush oracle uses Blender
