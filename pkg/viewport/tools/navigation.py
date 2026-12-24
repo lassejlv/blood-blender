@@ -6,6 +6,22 @@ import items
 from mathutils import Quaternion
 
 
+def clip_border(case, writer):
+    drivers.start()
+    with drivers.window_override():
+        region = bpy.context.region
+        view = bpy.context.space_data.region_3d
+        assert [region.width, region.height] == case["size"]
+        assert [x for col in view.perspective_matrix.transposed() for x in col] == case["matrix"]
+        before = view.use_clip_planes
+        result = bpy.ops.view3d.clip_border(**case["props"])
+        assert "FINISHED" in result, result
+        values = [view.use_clip_planes]
+        for x, y, z, w in view.clip_planes:
+            values.extend([x, y, z, w / case["distance"]])
+        return {"out": {"planes": items.values(values, writer)}, "changed": before != view.use_clip_planes}
+
+
 def navigation(case, writer):
     # The parity runner reuses a window. Switching its largest area to UV and
     # back changes both the region dimensions and the saved view inverse.

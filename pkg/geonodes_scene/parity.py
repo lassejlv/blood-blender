@@ -70,6 +70,50 @@ wide=rnd('ids','INT',13,Min=-900,Max=900)
 split=lambda d,g,i,s=True:{'interface':{'in':GEO,'out':GEO},'nodes':[N('n',G+'SplitToInstances',{'domain':d}),i,N('st',G+'StoreNamedAttribute',{'data_type':'INT','domain':'INSTANCE'},Name='of group')]+([sel] if s else []),'links':[['Group Input','Geometry','n','Geometry'],['ids','Value','n','Group ID'],['n','Instances','st','Geometry'],['n','Group ID','st','Value'],['st','Geometry','Group Output','Geometry']]+(S if s else []),'inputs':{'Geometry':g},'props':{'domain':d}}
 check('split to instances',G+'SplitToInstances',[split(d,g,i,i is ids) for d,gs in (('POINT',(PTS,CRV,CUBE,ALL)),('EDGE',(CUBE,)),('FACE',(CUBE,SUZ)),('CURVE',(CRV,)),('INSTANCE',(INS,)),('LAYER',(CUBE,))) for g in gs for i in (ids,wide)],T)
 
+# What is in the scene
+OBJ={'cube':{'geometry':CUBE,'props':{'location':[1,2,3],'rotation_euler':[.3,-.5,1.1],'scale':[1,2,.5]}},'Cube 10':{'geometry':FEW,'props':{'location':[-1,0,.5],'scale':[-1,1,1]}},'Cube 9':{'geometry':CRV,'props':{'rotation_euler':[0,0,1]}},
+ 'low':{'geometry':'fixture:cube','props':{'parent':{'data':'OBJECT','name':'cube'},'location':[0,0,2]}},'eye':{'camera':{'lens':35,'shift_x':.1,'shift_y':-.05,'clip_start':.2,'clip_end':80,'dof.focus_distance':3},'props':{'location':[4,-5,3],'rotation_euler':[1.1,0,.8]}},
+ 'flat':{'camera':{'type':'ORTHO','ortho_scale':4.5,'sensor_fit':'VERTICAL','sensor_height':20,'shift_y':.2,'dof.focus_object':{'data':'OBJECT','name':'cube'}},'props':{'location':[0,-6,1],'rotation_euler':[1.4,0,0]}},'tall':{'camera':{'sensor_fit':'HORIZONTAL','sensor_width':30}}}
+COL={'inner':{'objects':['low'],'props':{'instance_offset':[.5,0,0]}},'Inner 2':{'objects':['Cube 9','low']},'outer':{'objects':['cube','Cube 10','Cube 9'],'children':['Inner 2','inner'],'props':{'instance_offset':[0,1,0]}}}
+def scene(**k): return dict({'objects':OBJ,'collections':COL},**k)
+D=lambda t,n:{'data':t,'name':n}
+K={'Transform':'NodeSocketMatrix','Location':'NodeSocketVector','Rotation':'NodeSocketRotation','Scale':'NodeSocketVector','Geometry':'NodeSocketGeometry'}
+def info(name,space,inst=False,**k): return dict({'scene':scene(),'interface':{'in':[],'out':[[a,b] for a,b in K.items()]},'nodes':[{'name':'n','type':G+'ObjectInfo','props':{'transform_space':space},'inputs':{'Object':D('OBJECT',name),'As Instance':inst}}],'links':[['n',a,'Group Output',a] for a in K],'props':{'transform_space':space}},**k)
+check('object info',G+'ObjectInfo',[info(n,s,i) for n in ('cube','Cube 10','Cube 9','low') for s in ('ORIGINAL','RELATIVE') for i in (False,True)],(3e-6,3e-6))
+def col(name,space,apart,reset): return {'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[{'name':'n','type':G+'CollectionInfo','props':{'transform_space':space},'inputs':{'Collection':D('COLLECTION',name),'Separate Children':apart,'Reset Children':reset}}],'links':[['n','Instances','Group Output','Geometry']],'props':{'transform_space':space}}
+check('collection info',G+'CollectionInfo',[col('outer',s,a,z) for s in ('ORIGINAL','RELATIVE') for a,z in ((False,False),(True,False),(True,True))],(2e-6,2e-6))
+def first(ns,ls,o,k,n):  # The location of object k of a list
+    return ns+[N('g'+n,G+'ListGetItem',{'socket_type':'OBJECT'},Index=k),N('i'+n,G+'ObjectInfo')],ls+[o+['g'+n,'List'],['g'+n,'Value','i'+n,'Object'],['i'+n,'Location','Group Output','L'+n]]
+def kids(name,deep,count):
+    ns=[{'name':'n','type':G+'CollectionChildren','props':{},'inputs':{'Collection':D('COLLECTION',name),'Recursive':deep}},N('a',G+'ListLength',{'data_type':'OBJECT'}),N('b',G+'ListLength',{'data_type':'COLLECTION'})]; ls=[['n','Objects','a','List'],['n','Collections','b','List'],['a','Length','Group Output','A'],['b','Length','Group Output','B']]
+    for k in range(count): ns,ls=first(ns,ls,['n','Objects'],k,str(k))
+    ns+=[N('c',G+'ListGetItem',{'socket_type':'COLLECTION'},Index=0),N('d',G+'CollectionInfo')]; ls+=[['n','Collections','c','List'],['c','Value','d','Collection'],['d','Instances','Group Output','Geometry']]
+    return {'scene':scene(),'interface':{'in':[],'out':GEO+[['A','NodeSocketInt'],['B','NodeSocketInt']]+[['L%d'%k,'NodeSocketVector'] for k in range(count)]},'nodes':ns,'links':ls}
+check('collection children',G+'CollectionChildren',[kids('outer',False,3),kids('outer',True,4)],T)
+CAM={'Projection Matrix':'NodeSocketMatrix','Focal Length':'NodeSocketFloat','Sensor':'NodeSocketVector','Shift':'NodeSocketVector','Clip Start':'NodeSocketFloat','Clip End':'NodeSocketFloat','Focus Distance':'NodeSocketFloat','Is Orthographic':'NodeSocketBool','Orthographic Scale':'NodeSocketFloat'}
+# Render settings stay from one case to the next, so each says all of them.
+RENDER={'resolution_x':1920,'resolution_y':1080,'resolution_percentage':100,'pixel_aspect_x':1.0,'pixel_aspect_y':1.0}
+def cam(name,**r): return {'scene':scene(props={'render.'+k:v for k,v in dict(RENDER,**r).items()}),'interface':{'in':[],'out':[[a,b] for a,b in CAM.items()]},'nodes':[{'name':'n','type':G+'CameraInfo','props':{},'inputs':{'Camera':D('OBJECT',name)}}],'links':[['n',a,'Group Output',a] for a in CAM]}
+check('camera info',G+'CameraInfo',[cam(n,**k) for n in ('eye','flat','tall') for k in ({},{'resolution_x':600,'resolution_y':900,'resolution_percentage':50},{'pixel_aspect_x':2.0,'pixel_aspect_y':1.0})],(2e-6,3e-6))
+def place(node,settings,out,**k): return dict({'scene':scene(**k),'interface':{'in':[],'out':[['L','NodeSocketVector']]},'nodes':[N('n',G+node,settings),N('i',G+'ObjectInfo')],'links':[['n',out,'i','Object'],['i','Location','Group Output','L']]})
+check('active camera',G+'InputActiveCamera',[place('InputActiveCamera',{},'Active Camera',props={'camera':D('OBJECT',n)}) for n in ('eye','flat')],T)
+check('object',G+'InputObject',[place('InputObject',{'object':D('OBJECT',n)},'Object') for n in ('cube','low')],T)
+check('self object',G+'SelfObject',[dict(c,interface={'in':[],'out':[['L','NodeSocketVector'],['S','NodeSocketVector']]},links=c['links']+[['i','Scale','Group Output','S']]) for c in [place('SelfObject',{},'Self Object')]])
+check('collection',G+'InputCollection',[{'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[N('n',G+'InputCollection',{'collection':D('COLLECTION',n)}),N('i',G+'CollectionInfo',Separate__Children=True)],'links':[['n','Collection','i','Collection'],['i','Instances','Group Output','Geometry']]} for n in ('outer','inner')],T)
+# Realize Instances
+LINES=shape('strokes',{'layers':[{'name':'A','strokes':floats(9),'offsets':[0,3],'attributes':{}},{'name':'B','strokes':floats(12),'offsets':[0,2,4],'attributes':{}}],'attributes':{}})
+DEEP={'instances':[INS,CUBE],'handles':[0,1,0],'matrices':trs(3)}
+iv=rnd('iv','FLOAT',21); ii_=rnd('ii','INT',22); dep=rnd('dep','INT',23,Min=-1,Max=2); rall=rnd('rall','BOOLEAN',24)
+def real(geo,props=None,ids=False,extra=(),links=(),**i):
+    ns=[N('n',G+'RealizeInstances',props,**i),N('a',G+'StoreNamedAttribute',{'data_type':'FLOAT','domain':'INSTANCE'},Name='shade'),iv]+list(extra); ls=[['Group Input','Geometry','a','Geometry'],['iv','Value','a','Value'],['n','Geometry','Group Output','Geometry']]+list(links)
+    if ids: ns+=[N('si',G+'SetID'),ii_]; ls+=[['a','Geometry','si','Geometry'],['ii','Value','si','ID'],['si','Geometry','n','Geometry']]
+    else: ls.append(['a','Geometry','n','Geometry'])
+    return {'interface':{'in':GEO,'out':GEO},'nodes':ns,'links':ls,'inputs':{'Geometry':geo},'props':props or {}}
+varied=([sel,dep,rall],S+[['dep','Value','n','Depth'],['rall','Value','n','Realize All']])
+check('realize instances',G+'RealizeInstances',[real(g,ids=i,Preserve__Normals=k) for g in (INS,DEEP,ALL) for i,k in ((False,False),(True,True))]+[real(DEEP,None,False,*varied),real(DEEP,None,True,*varied),real(DEEP,None,False,Realize__All=False,Depth=1),real(CUBE),real({'instances':[CUBE],'handles':[0],'matrices':trs(1)}),real({'instances':[LINES,CRV],'handles':[0,1,0],'matrices':trs(3)}),real(INS,{'realize_to_point_domain':True})],(2e-6,2e-6))
+def seen(name,apart): return {'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[{'name':'c','type':G+'CollectionInfo','props':{},'inputs':{'Collection':D('COLLECTION',name),'Separate Children':apart}},N('n',G+'RealizeInstances')],'links':[['c','Instances','n','Geometry'],['n','Geometry','Group Output','Geometry']]}
+check('realize collections',G+'RealizeInstances',[seen(n,a) for n in ('outer','inner') for a in (False,True)],(3e-6,3e-6))
+
 def dump(checks):
     parts=[]
     for c in checks:
