@@ -1,0 +1,45 @@
+# geom
+
+Blender 5.3.1's general geometry library, in Blood: search trees, distances and intersections, and what the mesh tools share. It takes and returns flat arrays and knows nothing about documents. License: GPL-3.0-or-later; `kd/kdtree_new.blood` is BSD-2-Clause.
+
+Functions keep Blender's names without `BLI_`, all under `geom.`. Mesh arrays are the ones of `core.Mesh`: `[math.Vec3]` positions, `[u32]` offsets and corners, `[[u32; 2]]` edges, `[[u32; 3]]` corner triangles.
+
+## What is here
+
+| Part | Public names | Blender file |
+|---|---|---|
+| kd-tree, `kd/kdtree.blood` | `KdTree`: `kdtree_new`, `kdtree_from_points`, `insert`, `balance`, `find_nearest`, `find_nearest_cb`, `find_nearest_n` (`_into`, `_with_len_squared_cb`), `range_search` (`_into`, `_cb`, `_with_len_squared_cb`), `calc_duplicates_fast`, `calc_duplicates_cb`; `kd1`, `kd2`, `kd3` | `blenlib/BLI_kdtree.hh` |
+| kd-tree of geometry nodes, `kd/kdtree_new.blood` | `KdTreeNew`: `kdtree_new_build` (`_indices`, `_2d`), `find_nearest`, `find_nearest_filtered`, `find_nearest_n`, `foreach_in_radius`, `find_in_radius`, `count_in_radius`, `calc_duplicates` (`_ordered`), `tree_indices` | `blenlib/BLI_kdtree_new.hh`, `intern/kdtree.cc` |
+| Bounding volume tree, `bvh/` | `BvhTree`: `bvhtree_new`, `insert`, `balance`, `update_node`, `update_tree`, `find_nearest` (`_box`, `_first`, `_optimal_order`, `_projected`, `_projected_box`), `ray_cast` (`_box`, `_all`), `range_query`, `overlap`, `overlap_twice`, `overlap_self`, `overlap_limited`, `intersect_plane`, `get_bounding_box`; `bvhtree_bb_raycast` | `blenlib/intern/BLI_kdopbvh.cc` |
+| Trees of meshes, `bvh/mesh.blood` | `bvhtree_from_corner_tris`, `bvhtree_from_some_corner_tris`, `bvhtree_from_edges`, `bvhtree_from_verts`, `nearest_on_corner_tris`, `corner_tris_in_range`, `ray_cast_corner_tris`, `ray_cast_verts`, `ray_cast_edges`, `nearest_on_edges`, `bvhtree_overlap_corner_tris`, `overlap_self_corner_tris` | `blenkernel/intern/bvhutils.cc`, `python/mathutils/mathutils_bvhtree.cc` |
+| Intersection, distance, areas, weights, planes, projection, `prim/` | 209 functions with Blender's names, from `isect_ray_tri_watertight_v3` and `closest_on_tri_to_point_v3` to `interp_weights_poly_v3`, `area_poly_v3`, `normal_poly_v3`, `axis_dominant_v3_to_m3`, `perspective_m4` and `lasso_is_point_inside`: `blood map --sig pkg/geom/prim` lists them | `blenlib/intern/math_geom.cc`, `math_geom_inline.cc`, `BLI_math_geom.hh`, `lasso_2d.cc` |
+| Heaps, `tri/` | `heap_*`, `heapsimple_*` | `blenlib/intern/BLI_heap.cc`, `BLI_heap_simple.cc` |
+
+## Same as Blender
+
+The order of results is Blender's as well as their values. Where the port differs on purpose, the function says so. Functions built on sine, cosine and the like can differ in the last digits, because Blood's are not glibc's; their tests state the tolerance. Fixtures are in `tests/data`, and the first lines of each name its source:
+
+- the real 5.3.1 binary, by a script in `tests/gen/*.py` (`blender --background --python FILE`), or
+- a C++ program on the unmodified 5.3.1 source with the release build's flags, `tests/gen/*.cc` (`build_oracle.sh`), for what Python cannot reach.
+
+## Speed
+
+A million elements, one thread, AMD EPYC, milliseconds: `blood bench -k kdtree`, `blood bench -k bench_bvh`, and `tests/gen/bench_*.cc` for Blender. Blood's numbers are medians, Blender's the best of seven.
+
+| | Blender | Blood |
+|---|---|---|
+| kd-tree: build / 100k nearest / 100k 8 nearest | 248 / 2374 / 3615 | 227 / 2095 / 4495 |
+| kd-tree: merge by distance | 2185 | 1838 |
+| new kd-tree: build / 100k nearest / 100k 8 nearest | 86 / 267 / 812 | 61 / 131 / 263 |
+| new kd-tree: merge by distance | 467 | 324 |
+| BVH: build / refit | 748 / 99 | 444 / 89 |
+| BVH: 100k rays / 100k nearest on surface | 2345 / 1617 | 1636 / 1312 |
+| BVH: overlap with itself | 1168 | 1276 |
+
+## Not here yet
+
+- Being ported: noise, triangulation, convex hulls, box packing, random numbers, mesh normals and tangents, linear solvers, smoothing, welding a mesh by distance.
+- Threads in tree builds; Blender uses them above 1,024 (BVH) and 10,000 (kd-tree) elements. The results do not depend on it.
+- The 18-DOP: nothing in Blender uses it, and its split axes come from another node's memory.
+- `bke::bvh::Tree`, which wraps Embree.
+- Exact arithmetic, constrained Delaunay and booleans are in `pkg/exact`.
