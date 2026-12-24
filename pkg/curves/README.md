@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # curves
 
 Curves, surfaces, metaballs and text for Blood Blender, ported from Blender 5.3.1. It knows nothing about the document: everything goes in and out as flat arrays laid out as Blender does.
@@ -30,24 +31,40 @@ let normals = c.evaluated_normals(e, tangents)
 | `curves_of_edges` | `mesh_to_curve_convert.cc` |
 | `circle`, `circle_through`, `arc`, `arc_through`, `line`, `line_along`, `quad`, `rectangle`, `parallelogram`, `trapezoid`, `kite`, `quadratic_bezier`, `bezier_curve`, `spiral`, `star` | `node_geo_curve_primitive_*.cc` |
 | `Curves.sample` | `node_geo_curve_sample.cc` |
+| `sinf`, `cosf`, `sincosf`, `tanf`, `asinf`, `acosf`, `atanf`, `atan2f` | glibc 2.39, which Blender calls |
 | `sample_uniform`, `sample_at_length`, `interpolate_samples` | `length_parameterize.cc` |
 | the `Blend` trait: how each attribute type is mixed | `BKE_attribute_math.hh` |
+
+### Curve and surface objects (`curves.legacy`)
+
+For a NURBS spline set the row-major control net and call `Nurb.update_knots()`. For a Bezier spline populate both handles, then call `Nurb.calc_handles(.Curve)` when automatic handles need updating. Use `c.mesh_from(c.evaluate(false).disps)` for a mesh, or `c.to_curves()` when `!c.becomes_mesh()`.
+
+| Functions | From |
+|---|---|
+| `calc_knots`, `Nurb.update_knots`, `.make_curve`, `.make_faces`, `.length`, `.switch_direction`, `.calc_handles`, `.detect_handle_types`, `calc_handle`, `bezier_points`, `Curve.bevel_lists` | `curve.cc` |
+| `Curve.bevel_shape`, `Profile.preset`, `.segments`, `.table`, `table_at_length`, `position_weights` | `curve_bevel.cc`, `curveprofile.cc`, `key.cc` |
+| `Curve.evaluate`, `.fill_outlines`, `.bevel_range`, `.as_bevel_object`, `.as_taper`, `taper_at`, `scan.ScanFill`, `triangulate_outlines` | `displist.cc`, `scanfill.cc`, `delaunay_2d.cc`, `math_boolean.cc` |
+| `Curve.mesh_from`, `.to_curves`, `.becomes_mesh`, `calc_edges` | `mesh_convert.cc`, `curve_legacy_convert.cc`, `displist.cc`, `mesh_calc_edges.cc` |
+| `Curve.path`, `Path.at`, `.length`, `Curve.deform`, `.deform_point`, `quat_apply_track`, `vec_apply_track` | `anim_path.cc`, `curve_deform.cc`, `math_rotation_c.cc` |
+
+### Metaballs (`curves.meta`)
+
+| Functions | From |
+|---|---|
+| `Element.new`, `primitive`, `transform`, `center_median`, `center_bounds`, `center_box`, `split_name`, `same_family`, `is_basis`, `mother`, `family` | `mball.cc`, `mball_edit.cc`, `object_add.cc`, `string_utils.cc` |
+| `Field.new`, `.value`, `polygonize`, `calc_edges` | `mball_tessellate.cc`, `mesh_calc_edges.cc` |
+
+Pass elements in scene order, omitting objects with a zero-scale parent. `polygonize` returns mesh and normals. From 1,000 faces, Blender's edge ordering depends on thread count; the default here and in `legacy` matches Blender with eight threads. `meta` also accepts a smaller `edge_maps`.
 
 ## How close it is
 
 `fixtures/` holds numbers written by the real Blender 5.3.1 with the scripts in `tools/`, and the tests compare with them.
 
-| What | Largest difference |
-|---|---|
-| primitives, samples along a curve | 3e-7 |
-| deleting points and curves, bounds, mesh edges to curves | none |
-| curve to mesh: vertices, edges, faces, corners, attributes | same order, positions 2.4e-7 |
-| resample, subdivide, fillet, trim, reverse, convert | same points and handle types, positions 5e-7 |
-| evaluated points (custom knots too), Bezier handles, lengths, attributes | none, equal to the last bit |
-| tangents | 1.2e-7 |
-| normals with tilt | 2.5e-7 (`sin`, `cos` and `asin` round differently) |
+The committed curve fixtures use zero numeric tolerance for positions, handles, frames, lengths, attributes and mesh order, including 87 surface objects and 312 bevel, taper and fill cases. Metaballs compare 3,308 faces directly, plus counts and hashes of 273,031 faces in 172 families. Regenerate from the repository root with `blender -t 8 --background --factory-startup --python pkg/curves/tools/NAME.py`.
 
-The scripts take `SEEDS=300` to look for rare differences without committing the result.
+That takes the C library's own rounding, so `libm.blood` has the algorithms of glibc 2.39 for `sinf`, `cosf`, `tanf`, `asinf`, `acosf` and `atan2f`, compared with the real ones on 1.2 million inputs. The fixtures come from an x86-64 Linux with that library; Blender on another system can differ from them in the last bit.
+
+`operations.py`, `sweep.py` and `keep.py` take `SEEDS` to look for rare differences without committing the result.
 
 Where Blender 5.3.1 crashes or gives infinite numbers, this does not: one NURBS point with Bezier knots turned into a Bezier curve stays one point, and a miter at a corner that turns back on itself stays as wide as the profile.
 
@@ -65,4 +82,4 @@ Blender's evaluation times also hold the bounds of the evaluated points, so the 
 
 ## Not ported yet
 
-Bevel and extrude of curve objects, NURBS surfaces, metaballs, text. Attributes that hold quaternions, matrices and pairs of integers.
+Text, quaternion/matrix/integer-pair attributes, shape keys and pre-tessellation modifiers, old tube element types and metaball lattice deformation. Legacy profile presets, path weights, custom surface knots, handle detection and deform-without-rotation lack direct Blender fixtures.

@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the purpose of source/blender/depsgraph: what objects look like once parents and modifiers
+// have had their say, computed again only where something it depends on changed.
+
+namespace core
+
+/// The evaluated state of a document. Call `update` after changing it.
+///
+/// Nothing has to be tagged: every data-block knows the revision that last changed it. An object
+/// whose own matrix comes out as it was does not disturb its children, and one whose shape comes
+/// out of the same data and settings is left alone.
+pub struct Depsgraph {
+    /// Everything up to this revision has been looked at.
+    priv seen: u64 = 0,
+    priv frame: i32 = 0,
+    /// By uid, less one.
+    priv objects: Vec<Evaluated> = [],
+    /// Every object, after the ones it depends on.
+    priv order: Vec<u32> = [],
+    /// What the last update had to do.
+    stats: Stats = Stats {},
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Matrices that were computed.
+    transforms: u64 = 0,
+    /// Modifier stacks that ran.
+    geometry: u64 = 0,
+    /// Whether the order of evaluation had to be found again.
+    sorted: bool = false,
+}
+
+priv struct Evaluated {
+    alive: bool = false,
+    world: math.Mat4 = math.Mat4.IDENTITY,
+    /// Only when modifiers changed the mesh; without them the object shows its data.
+    mesh: Option<Mesh> = .None,
+    /// What the shape was computed from.
+    data: Ptr = Ptr.NONE,
+    modifiers: Vec<Modifier> = [],
+    /// The objects this one needs first, and the other data-blocks its modifiers read.
+    needs: Vec<Ptr> = [],
+    reads: Vec<Ptr> = [],
+    parent: Ptr = Ptr.NONE,
+    uses_time: bool = false,
+    /// In a circle of dependencies, evaluated with what was there.
+    cyclic: bool = false,
+    problems: Vec<Problem> = [],
+    moved_at: u64 = 0,
+    reshaped_at: u64 = 0,
+}
+
+/// A modifier that could not do its work.
+@derive(Eq, Show)
+pub struct Problem { modifier: str, why: str }
+
+/// Nothing evaluated yet.
+pub fn Depsgraph.new() -> Depsgraph { Depsgraph {} }
+
+/// Brings the evaluated state up to date with the document.
+pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
+    let since = g.seen
+    g.seen = d.rev
+    g.stats = Stats {}
+    d.tick()
+    let count = d.main.objects.slots.len()
+    while g.objects.len() < count { g.objects.push(Evaluated {}) }
+
+    let frame = if d.main.scenes.has(d.scene) { d.active_scene().frame_current } else { 0 }
+    let new_frame = frame != g.frame
+    g.frame = frame
+
+    let sort = false
+    for i in 0..count { if g.find_needs(d, i, since) { sort = true } }
+    if sort { g.sort(d); g.stats.sorted = true }
+
+    // What became different in this update, so that whatever depends on it follows.
+    let moved: Vec<bool> = Vec.filled(count, false)
+    let reshaped: Vec<bool> = Vec.filled(count, false)
+    for at in 0..g.order.len() {
+        let i = g.order[at].to_u64() - 1
+        let p = Ptr { kind: .Object, uid: g.order[at] }
+        let o = d.main.objects.at(p)
+        let changed = d.main.objects.slots[i].rev > since
+
+        let parent = if o.parent.is_none() { 0 } else { o.parent.uid.to_u64() }
+        let follow = parent > 0 && (moved[parent - 1] || o.parent_type is .Vertex | .Vertex3 && reshaped[parent - 1])
+        if changed || follow {
+            g.stats.transforms += 1
+            let world = world_matrix(g, d, o)
+            if world != g.objects[i].world || g.objects[i].moved_at == 0 {
+                g.objects[i].world = world
+                g.objects[i].moved_at = g.seen
+                moved[i] = true
+            }
+        }
+
+        let other = g.objects[i].reshaped_at == 0 || o.data != g.objects[i].data || changed && o.modifiers != g.objects[i].modifiers
+        if d.main.meshes.has(o.data) && d.main.meshes.rev(o.data) > since { other = true }
+        if new_frame && g.objects[i].uses_time { other = true }
+        // A modifier that looks at another object works in its own object's space.
+        let looks = false
+        for n in g.objects[i].needs {
+            if n == o.parent && !in_modifiers(o, n) { continue }
+            looks = true
+            if moved[n.uid.to_u64() - 1] || reshaped[n.uid.to_u64() - 1] { other = true }
+        }
+        if looks && moved[i] { other = true }
+        for r in g.objects[i].reads { if d.main.has(r) && d.main.rev_of(r) > since { other = true } }
+        if other {
+            g.reshape(d, types, i, p)
+            reshaped[i] = true
+        }
+    }
+}
+
+priv fn in_modifiers(o: Object, p: Ptr) -> bool {
+    let refs: Vec<Ptr> = []
+    Rna.rna_refs(o.modifiers, mut refs)
+    refs.contains(p)
+}
+
+/// Finds what object `i` depends on. Answers whether that, or the object being there, is new.
+priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, i: u64, since: u64) -> bool {
+    let alive = d.main.objects.slots[i].alive
+    if !alive {
+        if !g.objects[i].alive { return false }
+        g.objects[i] = Evaluated {}
+        return true
+    }
+    let stale = !g.objects[i].alive || d.main.objects.slots[i].rev > since
+    for r in g.objects[i].reads { if !d.main.has(r) || d.main.rev_of(r) > since { stale = true } }
+    if !stale { return false }
+    let p = Ptr { kind: .Object, uid: i.to_u32() + 1 }
+    let o = d.main.objects.at(p)
+    let (needs, reads): (Vec<Ptr>, Vec<Ptr>) = ([], [])
+    let todo: Vec<Ptr> = []
+    Rna.rna_refs(o.modifiers, mut todo)
+    if !o.parent.is_none() { todo.push(o.parent) }
+    // Node groups and collections point at objects in turn.
+    while todo.try_pop() is .Some(r) {
+        if !d.main.has(r) { continue }
+        if r.kind == .Object { if r != p && !needs.contains(r) { needs.push(r) }; continue }
+        if reads.contains(r) { continue }
+        reads.push(r)
+        d.main.refs(r, mut todo)
+    }
+    let new = !g.objects[i].alive || needs != g.objects[i].needs
+    g.objects[i].alive = true
+    g.objects[i].needs = needs
+    g.objects[i].reads = reads
+    new
+}
+
+/// Orders the objects so that each comes after the ones it needs, and otherwise by age.
+priv fn Depsgraph.sort(mut g: Depsgraph, d: Doc) {
+    let count = d.main.objects.slots.len()
+    let waiting: Vec<u32> = Vec.filled(count, 0)
+    let users: Vec<Vec<u32>> = Vec.from_fn(count) { _ => [] }
+    for i in 0..count {
+        if !g.objects[i].alive { continue }
+        g.objects[i].cyclic = false
+        for n in g.objects[i].needs {
+            waiting[i] += 1
+            users[n.uid.to_u64() - 1].push(i.to_u32())
+        }
+    }
+    let order: Vec<u32> = [i.to_u32() for i in 0..count if g.objects[i].alive && waiting[i] == 0]
+    let at: u64 = 0
+    while at < order.len() {
+        for u in users[order[at].to_u64()] {
+            waiting[u.to_u64()] -= 1
+            if waiting[u.to_u64()] == 0 { order.push(u) }
+        }
+        at += 1
+    }
+    for i in 0..count {
+        if g.objects[i].alive && waiting[i] > 0 { g.objects[i].cyclic = true; order.push(i.to_u32()) }
+    }
+    g.order = [i + 1 for i in order]
+}
+
+/// Runs the modifiers of an object.
+priv fn Depsgraph.reshape(mut g: Depsgraph, d: Doc, types: Types, i: u64, p: Ptr) {
+    let o = d.main.objects.at(p)
+    let mesh: Option<Mesh> = .None
+    let problems: Vec<Problem> = []
+    let uses_time = false
+    if o.modifiers.any({ m => m.show_viewport }) && d.main.meshes.get(o.data) is .Some(source) {
+        g.stats.geometry += 1
+        let m: Mesh = source.to_owned()
+        for mod in o.modifiers {
+            if !mod.show_viewport { continue }
+            let .Some(type) = types.modifier(mod.type) else {
+                problems.push(Problem { modifier: mod.name.clone(), why: "the modifier ${mod.type} is not ported yet" })
+                continue
+            }
+            let time = type.uses_time
+            if time(mod.settings) { uses_time = true }
+            let modify = type.modify
+            let r: Result<(), ModifierError> = modify(mod.settings, d, g, p, mut m).clone()
+            if r is .Err(e) { problems.push(Problem { modifier: mod.name.clone(), why: e.why.clone() }) }
+        }
+        mesh = .Some(m)
+    }
+    g.objects[i].mesh = mesh
+    g.objects[i].problems = problems
+    g.objects[i].uses_time = uses_time
+    g.objects[i].data = o.data
+    g.objects[i].modifiers = o.modifiers.clone()
+    g.objects[i].reshaped_at = g.seen
+}
+
+priv fn world_matrix(g: Depsgraph, d: Doc, o: Object) -> math.Mat4 {
+    if !d.main.objects.has(o.parent) { return o.matrix_basis() }
+    parent_matrix(g, d, o).mul(o.matrix_parent_inverse).mul(o.matrix_basis())
+}
+
+/// Where the parent of `o` puts things: its own place, or that of one or three of its vertices.
+priv fn parent_matrix(g: Depsgraph, d: Doc, o: Object) -> math.Mat4 {
+    let world = g.objects[o.parent.uid.to_u64() - 1].world
+    match o.parent_type {
+        .Vertex => math.Mat4.from_translation(world.transform_point3(parent_vertex(g, d, o, 0))),
+        .Vertex3 => {
+            let (a, b, c) = (parent_vertex(g, d, o, 0), parent_vertex(g, d, o, 1), parent_vertex(g, d, o, 2))
+            let place = math.Vec3 { x: (a.x + b.x + c.x) / 3.0, y: (a.y + b.y + c.y) / 3.0, z: (a.z + b.z + c.z) / 3.0 }
+            world.mul(math.Mat4.from_mat3_translation(quat_to_mat3(tri_to_quat(a, b, c)), place))
+        },
+        .Object | .Armature | .Lattice | .Bone => world,
+    }
+}
+
+priv fn parent_vertex(g: Depsgraph, d: Doc, o: Object, which: u64) -> math.Vec3 {
+    let .Some(m) = g.mesh(d, o.parent) else { return math.Vec3.ZERO }
+    let v = o.parent_vertices[which]
+    if v < 0 || v.to_u64() >= m.positions.len() { return math.Vec3.ZERO }
+    m.positions[v.to_u64()]
+}
+
+/// The rotation that lays the x axis along the first side of a triangle and z along its normal.
+pub fn tri_to_quat(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> math.Quat {
+    let normal = a.sub(b).cross(b.sub(c)).normalize_or_zero()
+    let n = math.Vec3 { x: normal.y, y: -normal.x, z: 0.0 }.normalize_or_zero()
+    if n.x == 0.0 && n.y == 0.0 { n.x = 1.0 }
+    let angle = -0.5 * std.f32.acos(std.f32.clamp(normal.z, -1.0, 1.0))
+    let (co, si) = (std.f32.cos(angle), std.f32.sin(angle))
+    let q1 = math.Quat { w: co, x: n.x * si, y: n.y * si, z: 0.0 }
+    let side = quat_to_mat3(q1).transpose().mul_vec3(b.sub(a))
+    let turn = 0.5 * std.f32.atan2(side.y, side.x)
+    quat_mul(q1, math.Quat { w: std.f32.cos(turn), x: 0.0, y: 0.0, z: std.f32.sin(turn) })
+}
+
+/// Where an object is in the world.
+pub fn Depsgraph.matrix_world(g: Depsgraph, p: Ptr) -> math.Mat4 {
+    if p.uid == 0 || p.uid.to_u64() > g.objects.len() { return math.Mat4.IDENTITY }
+    g.objects[p.uid.to_u64() - 1].world
+}
+
+/// Everything above an object's own location, rotation and scale: what `matrix_basis` is
+/// multiplied with to get `matrix_world`.
+pub fn Depsgraph.parent_space(g: Depsgraph, d: Doc, p: Ptr) -> math.Mat4 {
+    let o = d.main.objects.at(p)
+    if !d.main.objects.has(o.parent) { return math.Mat4.IDENTITY }
+    parent_matrix(g, d, o).mul(o.matrix_parent_inverse)
+}
+
+/// The mesh an object shows, its modifiers applied. `None` for an object without a mesh.
+pub fn Depsgraph.mesh(g: Depsgraph, d: Doc, p: Ptr) -> Option<view Mesh> {
+    if p.uid == 0 || p.uid.to_u64() > g.objects.len() { return .None }
+    if g.objects[p.uid.to_u64() - 1].mesh is .Some(m) { return .Some(m) }
+    if !d.main.objects.has(p) { return .None }
+    let o = d.main.objects.at(p)
+    d.main.meshes.get(o.data)
+}
+
+/// The modifiers of an object that could not do their work, and why.
+pub fn Depsgraph.problems(g: Depsgraph, p: Ptr) -> Vec<Problem> {
+    let e = g.objects[p.uid.to_u64() - 1]
+    let out = e.problems.clone()
+    if e.cyclic { out.push(Problem { modifier: "", why: "the object depends on itself through its parent or a modifier" }) }
+    out
+}
+
+/// The revisions at which the place and the shape of an object last became different: what a
+/// viewport compares to know what to draw again.
+pub fn Depsgraph.moved_at(g: Depsgraph, p: Ptr) -> u64 { g.objects[p.uid.to_u64() - 1].moved_at }
+pub fn Depsgraph.reshaped_at(g: Depsgraph, p: Ptr) -> u64 { g.objects[p.uid.to_u64() - 1].reshaped_at }

@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Where the view looks from, and moving it: Blender's `RegionView3D` with the operators that change
+/// it. From source/blender: blenkernel/intern/camera.cc, blenkernel/intern/screen.cc and
+/// editors/space_view3d (view3d_view, _utils, _project, _navigate_view_rotate, _pan, _zoom, _roll,
+/// _all, _axis).
+///
+/// Pixels start at the bottom left, as in Blender. A window that counts from the top gives
+/// `view.height - y`.
+namespace viewport
+
+@derive(Copy, Eq, Show)
+pub enum Projection { Perspective, Orthographic, Camera }
+@derive(Copy, Eq, Show)
+pub enum Axis { User, Front, Back, Left, Right, Top, Bottom }
+
+@derive(Copy)
+pub struct View {
+    width: f32
+    height: f32
+    /// The point the view turns around.
+    target: math.Vec3 = math.Vec3.ZERO
+    /// From the world to the view: Blender's `viewquat`.
+    quat: math.Quat
+    distance: f32
+    projection: Projection = .Perspective
+    /// Kept exact while the view looks along an axis.
+    axis: Axis = .User
+    /// Quarter turns of an axis view.
+    axis_roll: u32 = 0
+    lens: f32 = 50.0
+    clip: (f32, f32) = CLIP
+    /// Leaving an axis view goes back to perspective when it was left for it.
+    auto_perspective: bool = true
+    before_axis: Projection = .Perspective
+    camera: Camera = Camera {}
+    camera_matrix: math.Mat4 = math.Mat4.IDENTITY
+    /// Blender's `camzoom` (-30 to 600) and `camdx`, `camdy`.
+    camera_zoom: f32 = 0.0
+    camera_offset: (f32, f32) = ORIGIN
+}
+const CLIP: (f32, f32) = (0.01, 1000.0)
+const HALF_ROOT: f32 = 0.70710678
+
+/// The view of a new Blender file.
+pub fn View.new(width: f32, height: f32) -> View {
+    View { width, height, quat: math.Quat.from_xyzw(-0.441062093, -0.287358254, -0.464122921, 0.712375879),
+        target: math.Vec3.new(-0.020693248, -0.04602547, 0.000669431), distance: 18.388048 }
+}
+
+/// Matrices and sizes for drawing and projecting, all in OpenGL's clip space.
+@derive(Copy)
+pub struct Matrices {
+    win: math.Mat4
+    view: math.Mat4
+    view_inv: math.Mat4
+    win_inv: math.Mat4
+    pers: math.Mat4
+    pers_inv: math.Mat4
+    perspective: bool
+    near: f32
+    far: f32
+    /// World size of a pixel at distance one, Blender's `pixsize`.
+    pixel: f32
+    width: f32
+    height: f32
+}
+
+fn inverse(m: math.Mat4) -> math.Mat4 { m.try_inverse() ?? math.Mat4.IDENTITY }
+
+pub fn frustum(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(2.0 * n / (r - l), 0.0, 0.0, 0.0), math.Vec4.new(0.0, 2.0 * n / (t - b), 0.0, 0.0),
+        math.Vec4.new((r + l) / (r - l), (t + b) / (t - b), -(f + n) / (f - n), -1.0), math.Vec4.new(0.0, 0.0, -2.0 * n * f / (f - n), 0.0))
+}
+pub fn ortho(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(2.0 / (r - l), 0.0, 0.0, 0.0), math.Vec4.new(0.0, 2.0 / (t - b), 0.0, 0.0),
+        math.Vec4.new(0.0, 0.0, -2.0 / (f - n), 0.0), math.Vec4.new(-(r + l) / (r - l), -(t + b) / (t - b), -(f + n) / (f - n), 1.0))
+}
+
+/// `BKE_camera_params_*`: what is needed for a view plane.
+@derive(Copy)
+struct Params { lens: f32, sensor: (f32, f32), fit: SensorFit, ortho: bool, scale: f32, zoom: f32, shift: (f32, f32), offset: (f32, f32), clip: (f32, f32), aspect: Option<f32> }
+@derive(Copy)
+struct Plane { x0: f32, x1: f32, y0: f32, y1: f32 }
+
+fn Params.of_camera(c: Camera) -> Params {
+    Params { lens: std.f32.max(c.lens, 1.0e-9), sensor: c.sensor, fit: c.fit, ortho: c.ortho, scale: std.f32.max(c.ortho_scale, 1.0e-9), zoom: 1.0, shift: c.shift, offset: ORIGIN, clip: c.clip, aspect: .None }
+}
+fn View.params(v: View) -> Params {
+    if v.projection is .Camera {
+        let p = Params.of_camera(v.camera)
+        let zoom = camera_zoom_factor(v.camera_zoom)
+        p.aspect = .Some(v.camera.render.1 / v.camera.render.0)
+        p.offset = (2.0 * v.camera_offset.0 * zoom, 2.0 * v.camera_offset.1 * zoom)
+        p.shift = (p.shift.0 * zoom, p.shift.1 * zoom)
+        p.zoom = 1.0 / zoom
+        return p
+    }
+    let p = Params { lens: std.f32.max(v.lens, 1.0e-9), sensor: SENSOR, fit: .Auto, ortho: false, scale: 6.0, zoom: 2.0, shift: ORIGIN, offset: ORIGIN, clip: v.clip, aspect: .None }
+    if v.projection is .Orthographic {
+        p.ortho = true
+        p.clip = (-v.clip.1 * 0.5, v.clip.1 * 0.5)
+        p.scale = std.f32.max(v.distance * SENSOR.0 / v.lens, 1.0e-9)
+    }
+    p
+}
+fn Params.sensor_size(p: Params) -> f32 { if p.fit is .Vertical { p.sensor.1 } else { p.sensor.0 } }
+fn Params.plane(p: Params, w: f32, h: f32) -> (Plane, f32) {
+    let aspect = p.aspect ?? h / w
+    let frame_x = std.f32.min(w, h / aspect)
+    let frame_y = frame_x * aspect
+    let horizontal = match p.fit { .Horizontal => true, .Vertical => false, .Auto => 1.0 >= aspect }
+    let fac = if horizontal { frame_x } else { frame_y }
+    let pixel = (if p.ortho { p.scale } else { p.sensor_size() * p.clip.0 / p.lens }) / fac * p.zoom
+    let dx = p.shift.0 * fac + w * p.offset.0
+    let dy = p.shift.1 * fac + h * p.offset.1
+    (Plane { x0: (-0.5 * w + dx) * pixel, x1: (0.5 * w + dx) * pixel, y0: (-0.5 * h + dy) * pixel, y1: (0.5 * h + dy) * pixel }, pixel)
+}
+/// `BKE_screen_view3d_zoom_to_fac` and back.
+pub fn camera_zoom_factor(zoom: f32) -> f32 { let r = 1.4142135 + zoom / 50.0; r * r / 4.0 }
+pub fn camera_zoom_from_factor(f: f32) -> f32 { (std.f32.sqrt(4.0 * f) - 1.4142135) * 50.0 }
+
+pub fn View.matrices(v: View) -> Matrices {
+    let p = v.params()
+    let (plane, _) = p.plane(v.width, v.height)
+    let win = if p.ortho { ortho(plane.x0, plane.x1, plane.y0, plane.y1, p.clip.0, p.clip.1) } else { frustum(plane.x0, plane.x1, plane.y0, plane.y1, p.clip.0, p.clip.1) }
+    let view = match v.projection {
+        .Camera => inverse(unscaled(v.camera_matrix)),
+        _ => {
+            let m = math.Mat4.from_quat(v.quat).mul(math.Mat4.from_translation(v.target.neg()))
+            if v.projection is .Perspective { m.w_axis.z -= v.distance }
+            m
+        }
+    }
+    Matrices.of(win, view, v.width, v.height, p.clip.0, p.clip.1)
+}
+pub fn Matrices.of(win: math.Mat4, view: math.Mat4, width: f32, height: f32, near: f32, far: f32) -> Matrices {
+    let pers = win.mul(view)
+    let x = math.Vec3.new(pers.x_axis.x, pers.y_axis.x, pers.z_axis.x).length_sq()
+    let y = math.Vec3.new(pers.x_axis.y, pers.y_axis.y, pers.z_axis.y).length_sq()
+    Matrices {
+        win, view, view_inv: inverse(view), win_inv: inverse(win), pers, pers_inv: inverse(pers), perspective: win.w_axis.w == 0.0, near, far
+        pixel: 2.0 / std.f32.sqrt(std.f32.min(x, y)) / std.f32.max(width, height), width, height
+    }
+}
+/// Rotation and place only: a camera's own scale does not change what it sees.
+fn unscaled(m: math.Mat4) -> math.Mat4 {
+    math.Mat4.from_cols(m.x_axis.truncate().normalize_or_zero().extend(0.0), m.y_axis.truncate().normalize_or_zero().extend(0.0), m.z_axis.truncate().normalize_or_zero().extend(0.0), m.w_axis)
+}
+
+/// How far a point is along the view, for turning pixels into distances: `ED_view3d_calc_zfac`.
+pub fn Matrices.depth_factor(m: Matrices, p: math.Vec3) -> f32 {
+    let z = m.pers.x_axis.w * p.x + m.pers.y_axis.w * p.y + m.pers.z_axis.w * p.z + m.pers.w_axis.w
+    if z.abs() < 1.0e-6 { 1.0 } else { z.abs() }
+}
+/// World size of one pixel at `p`.
+pub fn Matrices.pixel_size(m: Matrices, p: math.Vec3) -> f32 { m.depth_factor(p) * m.pixel }
+/// A movement in pixels as one in the world, at a depth factor.
+pub fn Matrices.delta(m: Matrices, dx: f32, dy: f32, zfac: f32) -> math.Vec3 {
+    let x = 2.0 * dx * zfac / m.width
+    let y = 2.0 * dy * zfac / m.height
+    let i = m.win_inv
+    m.view_inv.transform_vector3(math.Vec3.new(i.x_axis.x * x + i.y_axis.x * y, i.x_axis.y * x + i.y_axis.y * y, i.x_axis.z * x + i.y_axis.z * y))
+}
+/// Where a point is on screen, and its depth from 0 at the near plane to 1. `None` behind the viewer.
+pub fn Matrices.project(m: Matrices, p: math.Vec3) -> Option<math.Vec3> {
+    let c = m.pers.mul_vec4(p.extend(1.0))
+    if c.w <= 0.0 || (m.perspective && c.z < -c.w) { return .None }
+    .Some(math.Vec3.new((c.x / c.w * 0.5 + 0.5) * m.width, (c.y / c.w * 0.5 + 0.5) * m.height, c.z / c.w * 0.5 + 0.5))
+}
+/// The point of the world at a pixel and a depth from 0 to 1.
+pub fn Matrices.unproject(m: Matrices, x: f32, y: f32, depth: f32) -> math.Vec3 {
+    let c = m.pers_inv.mul_vec4(math.Vec4.new(x / m.width * 2.0 - 1.0, y / m.height * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0))
+    c.truncate().scale(1.0 / c.w)
+}
+/// The line under a pixel, from the near plane on.
+pub fn Matrices.ray(m: Matrices, x: f32, y: f32) -> math.Ray {
+    let a = m.unproject(x, y, 0.0)
+    math.Ray.new(a, m.unproject(x, y, 1.0).sub(a).normalize_or_zero())
+}
+pub fn Matrices.position(m: Matrices) -> math.Vec3 { m.view_inv.w_axis.truncate() }
+/// Out of the screen, towards the viewer.
+pub fn Matrices.towards(m: Matrices) -> math.Vec3 { m.view_inv.z_axis.truncate() }
+
+// --- Looking along an axis.
+
+/// `view3d_quat_axis`: w, x, y, z for each quarter turn.
+priv fn axis_quat(a: Axis, roll: u32) -> math.Quat {
+    let h = HALF_ROOT
+    let q: [f32; 4] = match (a, roll & 3) {
+        (.Front, 0) => [h, -h, 0.0, 0.0], (.Front, 1) => [0.5, -0.5, -0.5, 0.5], (.Front, 2) => [0.0, 0.0, -h, h], (.Front, _) => [-0.5, 0.5, -0.5, 0.5],
+        (.Back, 0) => [0.0, 0.0, -h, -h], (.Back, 1) => [0.5, 0.5, -0.5, -0.5], (.Back, 2) => [h, h, 0.0, 0.0], (.Back, _) => [0.5, 0.5, 0.5, 0.5],
+        (.Left, 0) => [0.5, -0.5, 0.5, 0.5], (.Left, 1) => [0.0, -h, 0.0, h], (.Left, 2) => [-0.5, -0.5, -0.5, 0.5], (.Left, _) => [-h, 0.0, -h, 0.0],
+        (.Right, 0) => [0.5, -0.5, -0.5, -0.5], (.Right, 1) => [h, 0.0, -h, 0.0], (.Right, 2) => [0.5, 0.5, -0.5, 0.5], (.Right, _) => [0.0, h, 0.0, h],
+        (.Top, 0) => [1.0, 0.0, 0.0, 0.0], (.Top, 1) => [h, 0.0, 0.0, h], (.Top, 2) => [0.0, 0.0, 0.0, 1.0], (.Top, _) => [-h, 0.0, 0.0, h],
+        (.Bottom, 0) => [0.0, -1.0, 0.0, 0.0], (.Bottom, 1) => [0.0, -h, -h, 0.0], (.Bottom, 2) => [0.0, 0.0, -1.0, 0.0], (.Bottom, _) => [0.0, h, -h, 0.0],
+        (.User, _) => [1.0, 0.0, 0.0, 0.0],
+    }
+    math.Quat { x: q[1], y: q[2], z: q[3], w: q[0] }
+}
+
+/// Numpad 1, 3, 7 and their opposites.
+pub fn View.look_along(mut v: View, axis: Axis, roll: u32 = 0) {
+    if axis is .User { return }
+    if !(v.projection is .Orthographic) { v.before_axis = .Perspective }
+    else if v.axis is .User { v.before_axis = .Orthographic }
+    v.quat = axis_quat(axis, roll)
+    v.axis = axis
+    v.axis_roll = roll & 3
+    if v.auto_perspective || v.projection is .Camera { v.projection = .Orthographic }
+}
+/// The other side of where the view looks from, numpad 9.
+pub fn View.look_opposite(mut v: View) {
+    let to = match v.axis { .Front => Axis.Back, .Back => Axis.Front, .Left => Axis.Right, .Right => Axis.Left, .Top => Axis.Bottom, .Bottom => Axis.Top, .User => Axis.User }
+    if to is .User { v.orbit_by(std.f32.PI, 0.0) } else { v.look_along(to, v.axis_roll) }
+}
+/// The view has been turned by hand: it follows no axis any more.
+priv fn View.leave_axis(mut v: View) {
+    if !(v.axis is .User) && v.auto_perspective && v.projection is .Orthographic { v.projection = v.before_axis }
+    v.axis = .User
+    v.axis_roll = 0
+}
+pub fn View.toggle_perspective(mut v: View) {
+    v.projection = match v.projection { .Perspective => .Orthographic, _ => .Perspective }
+    v.before_axis = v.projection
+}
+
+// --- Turning.
+
+/// Turns by angles: `yaw` about the world's Z, `pitch` about the view's horizontal.
+pub fn View.orbit_by(mut v: View, yaw: f32, pitch: f32) {
+    if v.projection is .Camera { v.leave_camera() }
+    v.leave_axis()
+    v.quat = turntable(v.quat, yaw, pitch)
+}
+/// Dragging the middle button from one place to another: Blender's turntable, 0.4 degrees a pixel.
+/// `reversed` is for a drag that began with the view upside down.
+pub fn View.orbit(mut v: View, dx: f32, dy: f32, reversed: bool = false, ui_scale: f32 = 1.0) {
+    let k = 0.4 * std.f32.PI / 180.0 / ui_scale
+    v.orbit_by(k * (if reversed { -dx } else { dx }), -k * dy)
+}
+pub fn View.upside_down(v: View) -> bool { v.quat.conjugate().mul_vec3(math.Vec3.Y).z < 0.0 }
+
+priv fn turntable(q: math.Quat, yaw: f32, pitch: f32) -> math.Quat {
+    let inv = q.conjugate()
+    let right = inv.mul_vec3(math.Vec3.X)
+    let out = inv.mul_vec3(math.Vec3.Z)
+    let axis = right
+    // Looking straight down there is no horizon to turn about: go over to the view's own.
+    if math.Vec3.Z.distance_sq(out) > 0.001 {
+        let flat = math.Vec3.Z.cross(out)
+        if flat.dot(right) < 0.0 { flat = flat.neg() }
+        let f = (std.f32.acos(std.f32.clamp(out.z, -1.0, 1.0)) / std.f32.PI - 0.5).abs() * 2.0
+        axis = flat.lerp(right, f * f)
+    }
+    let x = math.Quat.from_axis_angle(axis.normalize_or_zero(), pitch)
+    q.mul(x).mul(math.Quat.from_rotation_z(yaw)).normalize_or_identity()
+}
+
+/// A drag that keeps to the nearest straight view, Blender's Alt while turning. It changes what is
+/// shown, not `free`, the rotation the drag goes on from.
+pub fn View.snap_to_axis(mut v: View, free: math.Quat, limit: f32 = 0.7853982) {
+    let out = free.conjugate().mul_vec3(math.Vec3.Z)
+    let best: Option<math.Quat> = .None
+    let least = limit
+    for x in 0..3u32 { for y in 0..3u32 { for z in 0..3u32 {
+        if x == 1 && y == 1 && z == 1 { continue }
+        let d = math.Vec3.new(x.to_f32() - 1.0, y.to_f32() - 1.0, z.to_f32() - 1.0).normalize_or_zero()
+        let angle = std.f32.acos(std.f32.clamp(d.dot(out), -1.0, 1.0))
+        if angle < least {
+            least = angle
+            best = .Some(math.Quat.from_rotation_arc(d, out))
+        }
+    } } }
+    let .Some(turn) = best else { return }
+    let aligned = free.mul(turn).normalize_or_identity()
+    // The eighth turns about that direction, by which of them the view's right comes closest to.
+    let to = aligned.conjugate().mul_vec3(math.Vec3.Z)
+    let up = if to.z.abs() > 0.999 { math.Vec3.Y } else { math.Vec3.Z }
+    let right0 = up.cross(to).normalize_or_zero()
+    let up0 = to.cross(right0)
+    let right = aligned.conjugate().mul_vec3(math.Vec3.X)
+    let best_dot: f32 = -2.0
+    let pick = right0
+    for j in 0..8u32 {
+        let (s, c) = std.f32.sin_cos(j.to_f32() * std.f32.PI / 4.0)
+        let d = right0.scale(c).add(up0.scale(s))
+        if d.dot(right) > best_dot { best_dot = d.dot(right); pick = d }
+    }
+    let m = math.Mat3.from_cols(pick, to.cross(pick), to)
+    v.quat = quat_of(m).conjugate()
+    v.axis = .User
+    for a in [Axis.Front, Axis.Back, Axis.Left, Axis.Right, Axis.Top, Axis.Bottom] {
+        for roll in 0..4u32 {
+            if v.quat.dot(axis_quat(a, roll)).abs() > 0.99999 { v.quat = axis_quat(a, roll); v.axis = a; v.axis_roll = roll }
+        }
+    }
+    if v.auto_perspective { v.projection = if v.axis is .User { v.before_axis } else { .Orthographic } }
+}
+fn quat_of(m: math.Mat3) -> math.Quat {
+    let (a, b, c) = (m.x_axis, m.y_axis, m.z_axis)
+    let t = a.x + b.y + c.z
+    let q = if t > 0.0 { math.Quat { x: b.z - c.y, y: c.x - a.z, z: a.y - b.x, w: 1.0 + t } }
+        else if a.x > b.y && a.x > c.z { math.Quat { x: 1.0 + a.x - b.y - c.z, y: b.x + a.y, z: c.x + a.z, w: b.z - c.y } }
+        else if b.y > c.z { math.Quat { x: b.x + a.y, y: 1.0 + b.y - a.x - c.z, z: c.y + b.z, w: c.x - a.z } }
+        else { math.Quat { x: c.x + a.z, y: c.y + b.z, z: 1.0 + c.z - a.x - b.y, w: a.y - b.x } }
+    q.normalize_or_identity()
+}
+
+pub fn View.roll(mut v: View, angle: f32) {
+    if v.projection is .Camera { v.leave_camera() }
+    v.leave_axis()
+    v.quat = math.Quat.from_rotation_z(angle).mul(v.quat).normalize_or_identity()
+}
+
+// --- Moving.
+
+pub fn View.pan(mut v: View, dx: f32, dy: f32) {
+    if v.projection is .Camera {
+        // `ED_view3d_camera_view_pan`
+        let zoom = camera_zoom_factor(v.camera_zoom) * 2.0
+        v.camera_offset = (std.f32.clamp(v.camera_offset.0 - dx / (v.width * zoom), -1.0, 1.0), std.f32.clamp(v.camera_offset.1 - dy / (v.height * zoom), -1.0, 1.0))
+        return
+    }
+    let m = v.matrices()
+    v.target = v.target.sub(m.delta(dx, dy, m.depth_factor(v.target)))
+}
+
+/// The nearest and farthest the target may be.
+pub fn View.distance_range(v: View, perspective: bool = false) -> (f32, f32) { (if perspective { v.clip.0 * 1.5 } else { 0.001 }, v.clip.1 * 10.0) }
+
+/// Scales the distance to the target by `factor`, keeping the point under `at` in its place.
+pub fn View.zoom(mut v: View, factor: f32, at: Option<(f32, f32)> = .None) {
+    if v.projection is .Camera {
+        let f = std.f32.clamp(camera_zoom_factor(v.camera_zoom) / factor, 0.16573593, 44.985281)
+        v.camera_zoom = std.f32.clamp(camera_zoom_from_factor(f), -30.0, 600.0)
+        return
+    }
+    let (lo, hi) = v.distance_range()
+    let f = std.f32.clamp(factor, lo / v.distance, hi / v.distance)
+    if at is .Some(p) {
+        let m = v.matrices()
+        let d = m.delta(p.0 - v.width * 0.5, p.1 - v.height * 0.5, m.depth_factor(v.target))
+        v.target = v.target.add(d).sub(d.scale(f))
+    }
+    v.distance *= f
+}
+/// Notches of the wheel, in with a positive number: a fifth nearer or farther each.
+pub fn View.zoom_steps(mut v: View, steps: f32, at: Option<(f32, f32)> = .None) { v.zoom(std.f32.pow(1.2, -steps), at) }
+/// Dragging with Ctrl and the middle button from `y0` to `y`, up is nearer. `start` is the distance
+/// when it began. `viewzoom_scale_value`, dolly style.
+pub fn View.zoom_drag(mut v: View, start: f32, y0: f32, y: f32) {
+    let ratio = (5.0 + v.height - y) / std.f32.max(5.0 + v.height - y0, 1.0)
+    v.zoom(start * (2.0 * (ratio - 1.0) + 1.0) / v.distance)
+}
+
+// --- Framing.
+
+/// `view3d_from_minmax`: moves to the middle of a box and far enough to see it.
+pub fn View.frame(mut v: View, b: math.Aabb) {
+    let e = b.extents()
+    let size = std.f32.max(e.x, std.f32.max(e.y, e.z))
+    if v.projection is .Camera { v.leave_camera(); v.projection = .Perspective }
+    v.target = b.center()
+    let perspective = v.projection is .Perspective
+    if !perspective && size < 0.0001 { return }
+    // A margin around it, VIEW3D_MARGIN.
+    let radius = size * 0.5 * 1.4
+    let d = if perspective {
+        let angle = 2.0 * std.f32.atan(SENSOR.0 * 0.5 / v.lens)
+        angle = 2.0 * std.f32.atan(std.f32.tan(angle * 0.5) * 2.0)
+        std.f32.max(radius / std.f32.tan(angle * 0.5), v.distance_range(true).0)
+    } else { radius / (SENSOR.0 / v.lens) }
+    let aspect = v.width / v.height
+    v.distance = d * (if aspect < 1.0 { 1.0 / aspect } else { aspect })
+    if perspective { v.distance = std.f32.max(v.distance, v.distance_range(true).0) }
+}
+
+// --- Cameras.
+
+pub fn View.look_through(mut v: View, camera: Camera, matrix: math.Mat4) {
+    v.camera = camera
+    v.camera_matrix = matrix
+    v.projection = .Camera
+    v.axis = .User
+}
+/// Out of the camera, the view staying where the camera was: `ED_view3d_persp_switch_from_camera`.
+pub fn View.leave_camera(mut v: View) {
+    if !(v.projection is .Camera) { return }
+    let m = unscaled(v.camera_matrix)
+    let r = math.Mat3.from_cols(m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate())
+    v.quat = quat_of(r).conjugate()
+    v.target = m.w_axis.truncate().sub(m.z_axis.truncate().scale(v.distance))
+    v.projection = .Perspective
+}
+/// The camera's picture within the view, in pixels: left, bottom, right, top.
+pub fn View.camera_frame(v: View) -> (f32, f32, f32, f32) {
+    let (view, _) = v.params().plane(v.width, v.height)
+    let p = Params.of_camera(v.camera)
+    // Both planes at the view's near distance, as `BKE_camera_view_border` compares them.
+    p.clip = v.params().clip
+    let (cam, _) = p.plane(v.camera.render.0, v.camera.render.1)
+    let w = view.x1 - view.x0
+    let h = view.y1 - view.y0
+    ((cam.x0 - view.x0) / w * v.width, (cam.y0 - view.y0) / h * v.height, (cam.x1 - view.x0) / w * v.width, (cam.y1 - view.y0) / h * v.height)
+}
+/// A view that is exactly the camera's picture, for rendering it.
+pub fn View.of_camera(camera: Camera, matrix: math.Mat4, width: f32, height: f32) -> View {
+    let v = View.new(width, height)
+    v.look_through(Camera { render: (width, height), ..camera }, matrix)
+    v.camera_zoom = camera_zoom_from_factor(1.0)
+    v
+}
+/// A view from a place towards another, for pictures from anywhere.
+pub fn View.look_at(width: f32, height: f32, eye: math.Vec3, target: math.Vec3, up: math.Vec3 = math.Vec3.Z) -> View {
+    let v = View.new(width, height)
+    let z = eye.sub(target).normalize_or_zero()
+    let x = up.cross(z).normalize_or_zero()
+    if x == math.Vec3.ZERO { x = math.Vec3.X }
+    v.quat = quat_of(math.Mat3.from_cols(x, z.cross(x), z)).conjugate()
+    v.target = target
+    v.distance = eye.distance(target)
+    v
+}

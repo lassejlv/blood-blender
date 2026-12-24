@@ -14,6 +14,10 @@ Functions keep Blender's names without `BLI_`, all under `geom.`. Mesh arrays ar
 | Trees of meshes, `bvh/mesh.blood` | `bvhtree_from_corner_tris`, `bvhtree_from_some_corner_tris`, `bvhtree_from_edges`, `bvhtree_from_verts`, `nearest_on_corner_tris`, `corner_tris_in_range`, `ray_cast_corner_tris`, `ray_cast_verts`, `ray_cast_edges`, `nearest_on_edges`, `bvhtree_overlap_corner_tris`, `overlap_self_corner_tris` | `blenkernel/intern/bvhutils.cc`, `python/mathutils/mathutils_bvhtree.cc` |
 | Intersection, distance, areas, weights, planes, projection, `prim/` | 209 functions with Blender's names, from `isect_ray_tri_watertight_v3` and `closest_on_tri_to_point_v3` to `interp_weights_poly_v3`, `area_poly_v3`, `normal_poly_v3`, `axis_dominant_v3_to_m3`, `perspective_m4` and `lasso_is_point_inside`: `blood map --sig pkg/geom/prim` lists them | `blenlib/intern/math_geom.cc`, `math_geom_inline.cc`, `BLI_math_geom.hh`, `lasso_2d.cc` |
 | Heaps, `tri/` | `heap_*`, `heapsimple_*` | `blenlib/intern/BLI_heap.cc`, `BLI_heap_simple.cc` |
+| Welding, `merge/` | `merge_targets_by_distance`, `merge_targets_connected`, `mesh_merge_verts`, `point_merge_by_distance`, `merge_points`; `MergeMap` with `mix_f32`, `mix_vec2`, `mix_vec3`, `mix_vec4`, `mix_i32`, `mix_bool` | `geometry/intern/mesh_merge_verts.cc`, `point_merge.cc` |
+| Noise, `noise/`, all under `geom.noise` | hashes, `perlin_*`, `voronoi_*`, `fractal_voronoi_*`, `gabor_*`, each with a dimension at the end and many with an `_array` form; the older `generic_noise`, `turbulence`, `mg_*`, `voronoi`, `cell` | `blenlib/intern/noise.cc`, `noise_c.cc` |
+| Solvers, `solve/` | `linear_solver_*`, `SparseMatrix`, `SparseLu`, `SparseCholesky`, `eigen_solve_selfadjoint_m3`, `svd_m3`, `invert_m4_m4`, `tridiagonal_solve`, `newton3d_solve`, `filter_kernel_value` | `intern/eigen`, `blenlib/intern/math_solvers.cc`, `math_filter.cc` |
+| 2D hull, random numbers and small tools, `hull/` | `convexhull_2d`, `convexhull_aabb_fit_points_2d`, `RandomNumberGenerator`, `rng_*`, `halton_*`, `hammersley_1d`, `Quadric`, `covariance_*`, `jitter_init`, `voxel_sample_trilinear`, `DisjointSet` | `convexhull_2d.cc`, `rand.cc`, `quadric.cc`, `math_statistics.cc`, `jitter_2d.cc`, `voxel.cc` |
 
 ## Same as Blender
 
@@ -38,7 +42,7 @@ A million elements, one thread, AMD EPYC, milliseconds: `blood bench -k kdtree`,
 
 ## Not here yet
 
-- Being ported: noise, triangulation, convex hulls, box packing, random numbers, mesh normals and tangents, linear solvers, smoothing, welding a mesh by distance.
+- Being ported: triangulation, 3D convex hulls, box packing, mesh normals and tangents, smoothing, Laplacian deform and heat weights.
 - Threads in tree builds; Blender uses them above 1,024 (BVH) and 10,000 (kd-tree) elements. The results do not depend on it.
 - The 18-DOP: nothing in Blender uses it, and its split axes come from another node's memory.
 - `bke::bvh::Tree`, which wraps Embree.

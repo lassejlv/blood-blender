@@ -31,7 +31,7 @@ def write(w, name, specs, blend=False):
     g = t.store(g, "out_normal", points.outputs["Normal"], "FLOAT_VECTOR")
     cloud = t.run(g).pointcloud
     w.case(name)
-    write_curves(w, data, extra=extra)
+    write_curves(w, data, extra=extra, mask_unused=False)
     w.f("e_positions", get(cloud, "position"))
     w.f("e_tangents", get(cloud, "out_tangent"))
     w.f("e_normals", get(cloud, "out_normal"))

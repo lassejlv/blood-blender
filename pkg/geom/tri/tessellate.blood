@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Port of source/blender/blenkernel/intern/mesh_tessellate.cc of Blender 5.3.1: the triangles of
+// every face of a mesh, as the viewport, the BVH and the exporters use them.
+//
+// Triangles are three corner indices each, in the order of the faces. In a valid mesh each face
+// has at least three corners and its triangles start at `poly_to_tri_count(face, face_offsets[face])`. A face with fewer corners gets no triangles
+// here, where Blender would write over its neighbours.
+namespace geom
+
+/// Working memory for the faces with more than four corners.
+struct TessScratch { projverts: Vec<math.Vec2>, tris: Vec<[u32; 3]>, arena: PolyfillArena }
+
+priv fn tess_scratch_new() -> TessScratch {
+    TessScratch { projverts: [], tris: [], arena: polyfill_arena_new() }
+}
+
+/// The number of triangles, and true when no face has fewer than three corners.
+priv fn tess_count(face_offsets: [u32]) -> (u64, bool) {
+    if face_offsets.len() < 2 { return (0, true) }
+    let faces = face_offsets.len() - 1
+    let low: i32 = 3
+    for f in 0..faces { low = std.num.min(low, face_offsets[f + 1].wrapping_sub(face_offsets[f]).to_i32()) }
+    if low >= 3 { return ((face_offsets[faces] - face_offsets[0]).to_u64() - faces * 2, true) }
+    let count: u64 = 0
+    for f in 0..faces { count += tess_face_tris(face_offsets, f) }
+    (count, false)
+}
+
+@inline(always)
+priv fn tess_face_tris(face_offsets: [u32], f: u64) -> u64 {
+    let start = face_offsets[f].to_u64()
+    let end = face_offsets[f + 1].to_u64()
+    if end > start + 2 { end - start - 2 } else { 0 }
+}
+
+/// `add_newell_cross_v3_v3v3`: `n` plus the term of the edge from `prev` to `curr`.
+@inline(always)
+priv fn tess_newell(n: math.Vec3, prev: math.Vec3, curr: math.Vec3) -> math.Vec3 {
+    v3(
+        n.x + (prev.y - curr.y) * (prev.z + curr.z),
+        n.y + (prev.z - curr.z) * (prev.x + curr.x),
+        n.z + (prev.x - curr.x) * (prev.y + curr.y),
+    )
+}
+
+/// The normal that `corner_tris_calc` projects along: Newell's, `(0, 0, 1)` for a face without
+/// an area.
+priv fn tess_ngon_normal(positions: [math.Vec3], face_verts: [u32]) -> math.Vec3 {
+    let n = v3(0.0, 0.0, 0.0)
+    let prev = positions[face_verts[face_verts.len() - 1].to_u64()]
+    for v in face_verts {
+        let curr = positions[v.to_u64()]
+        n = tess_newell(n, prev, curr)
+        prev = curr
+    }
+    let (unit, len) = normalize_len3(n)
+    if len == 0.0 { v3(0.0, 0.0, 1.0) } else { unit }
+}
+
+priv fn tess_ngon(
+    positions: [math.Vec3], face_verts: [u32], normal: math.Vec3, start: u32,
+    mut out: [[u32; 3]], at: u64, mut w: TessScratch,
+) {
+    let m = tri_plane_negate(normal)
+    w.projverts.clear()
+    w.projverts.reserve(face_verts.len())
+    for v in face_verts { w.projverts.push(tri_project(m, positions[v.to_u64()])) }
+    w.tris.clear()
+    pf_calc(w.projverts, 1, start, mut w.tris, mut w.arena)
+    for i in 0..w.tris.len() { out[at + i] = w.tris[i] }
+}
+
+/// Writes the triangles of `from..to` from `out[at]` on, and returns where it stopped.
+priv fn tess_faces(
+    positions: [math.Vec3], face_offsets: [u32], corner_verts: [u32], face_normals: [math.Vec3],
+    from: u64, to: u64, mut out: [[u32; 3]], first: u64, mut w: TessScratch,
+) -> u64 {
+    let at = first
+    let start = face_offsets[from]
+    for f in from..to {
+        let end = face_offsets[f + 1]
+        let size = end.wrapping_sub(start)
+        if size == 4 {
+            let s = start.to_u64()
+            let v = corner_verts[s..s + 4]
+            let flip = is_quad_flip_v3_first_third_fast(
+                positions[v[0].to_u64()], positions[v[1].to_u64()], positions[v[2].to_u64()], positions[v[3].to_u64()],
+            )
+            // The diagonal runs from corner 0 to 2, or from 1 to 3 when that one folds the quad.
+            let f1: u32 = if flip { 1 } else { 0 }
+            out[at + 1] = [start + f1, start + 2, start + 3]
+            out[at] = [start, start + 1, start + 2 + f1]
+            at += 2
+        } else if size == 3 {
+            out[at] = [start, start + 1, start + 2]
+            at += 1
+        } else if size > 4 && end > start {
+            let verts = corner_verts[start.to_u64()..end.to_u64()]
+            let normal = if face_normals.is_empty() { tess_ngon_normal(positions, verts) } else { face_normals[f] }
+            tess_ngon(positions, verts, normal, start, mut out, at, mut w)
+            at += verts.len() - 2
+        }
+        start = end
+    }
+    at
+}
+
+/// `corner_tris_calc` that writes to `corner_tris`, which has room for
+/// `corner_tris_num(face_offsets)` triangles. `face_normals` may be empty; they only save the work of
+/// computing the normals of faces with more than four corners.
+pub fn corner_tris_calc_to(
+    positions: [math.Vec3], face_offsets: [u32], corner_verts: [u32], face_normals: [math.Vec3],
+    mut corner_tris: [[u32; 3]],
+) {
+    if face_offsets.len() < 2 { return }
+    let w = tess_scratch_new()
+    let _ = tess_faces(
+        positions, face_offsets, corner_verts, face_normals, 0, face_offsets.len() - 1, mut corner_tris, 0, mut w,
+    )
+}
+
+/// The number of triangles of the whole mesh.
+pub fn corner_tris_num(face_offsets: [u32]) -> u64 { tess_count(face_offsets).0 }
+
+/// `bke::mesh::corner_tris_calc`: the triangles of every face.
+pub fn corner_tris_calc(positions: [math.Vec3], face_offsets: [u32], corner_verts: [u32]) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.filled(corner_tris_num(face_offsets), [0; 3])
+    let all = out.slice_mut(0, out.len())
+    corner_tris_calc_to(positions, face_offsets, corner_verts, [], mut all)
+    out
+}
+
+/// `bke::mesh::corner_tris_calc_with_normals`: `corner_tris_calc` with a normal for each face.
+pub fn corner_tris_calc_with_normals(
+    positions: [math.Vec3], face_offsets: [u32], corner_verts: [u32], face_normals: [math.Vec3],
+) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.filled(corner_tris_num(face_offsets), [0; 3])
+    let all = out.slice_mut(0, out.len())
+    corner_tris_calc_to(positions, face_offsets, corner_verts, face_normals, mut all)
+    out
+}
+
+/// Triangles in each piece of work of `corner_tris_calc_par`.
+const TESS_CHUNK: u64 = 4096
+
+@inline(always)
+priv fn tess_start(face_offsets: [u32], f: u64) -> u64 {
+    (face_offsets[f] - face_offsets[0]).to_u64() - f * 2
+}
+
+/// The first face, or the end, whose triangles start at `tri` or later.
+priv fn tess_face_at(face_offsets: [u32], tri: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = face_offsets.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if tess_start(face_offsets, mid) < tri { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// `corner_tris_calc_to` on every thread. The result is the same for any number of them.
+///
+/// Each piece of work owns a run of triangles and fills in the faces that lie wholly in it. The
+/// few faces that cross from one run into the next are done at the end.
+pub fn corner_tris_calc_par_to(
+    positions: [math.Vec3], face_offsets: [u32], corner_verts: [u32], face_normals: [math.Vec3],
+    mut corner_tris: [[u32; 3]],
+) needs { std.tasks.Tasks } {
+    let (tris, regular) = tess_count(face_offsets)
+    if !regular || tris <= TESS_CHUNK * 2 || std.tasks.Tasks.width() < 2 {
+        corner_tris_calc_to(positions, face_offsets, corner_verts, face_normals, mut corner_tris)
+        return
+    }
+    assert corner_tris.len() == tris
+    std.tasks.par_for_chunks_mut(mut corner_tris, TESS_CHUNK, { k, mut out =>
+        let lo = k * TESS_CHUNK
+        let hi = lo + out.len()
+        let from = tess_face_at(face_offsets, lo)
+        // Every face has a triangle, so only the last face that starts before `hi` can cross it.
+        let to = tess_face_at(face_offsets, hi)
+        if to > from && tess_start(face_offsets, to) > hi { to -= 1 }
+        if to > from {
+            let w = tess_scratch_new()
+            let first = tess_start(face_offsets, from) - lo
+            let _ = tess_faces(
+                positions, face_offsets, corner_verts, face_normals, from, to, mut out, first, mut w,
+            )
+        }
+    })
+    let w = tess_scratch_new()
+    let done: u64 = 0
+    let edge = TESS_CHUNK
+    while edge < tris {
+        let f = tess_face_at(face_offsets, edge)
+        // `f` starts at the edge or after it: the face before it crosses when it does not end there.
+        if f > done && tess_start(face_offsets, f) > edge {
+            let first = tess_start(face_offsets, f - 1)
+            let _ = tess_faces(
+                positions, face_offsets, corner_verts, face_normals, f - 1, f, mut corner_tris, first, mut w,
+            )
+            done = f
+        }
+        edge += TESS_CHUNK
+    }
+}
+
+/// `corner_tris_calc` on every thread, with `face_normals` or an empty slice.
+pub fn corner_tris_calc_par(
+    positions: [math.Vec3], face_offsets: [u32], corner_verts: [u32], face_normals: [math.Vec3],
+) -> Vec<[u32; 3]> needs { std.tasks.Tasks } {
+    let out: Vec<[u32; 3]> = Vec.filled(corner_tris_num(face_offsets), [0; 3])
+    let all = out.slice_mut(0, out.len())
+    corner_tris_calc_par_to(positions, face_offsets, corner_verts, face_normals, mut all)
+    out
+}
+
+/// `bke::mesh::corner_tris_calc_face_indices`: the face of each triangle.
+pub fn corner_tris_calc_face_indices(face_offsets: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(corner_tris_num(face_offsets))
+    if face_offsets.len() < 2 { return out }
+    for f in 0..face_offsets.len() - 1 {
+        for _ in 0..tess_face_tris(face_offsets, f) { out.push(f.to_u32()) }
+    }
+    out
+}
+
+/// `bke::mesh::vert_tris_from_corner_tris`: the three vertices of each triangle.
+pub fn vert_tris_from_corner_tris(corner_verts: [u32], corner_tris: [[u32; 3]]) -> Vec<[u32; 3]> {
+    [[corner_verts[t[0].to_u64()], corner_verts[t[1].to_u64()], corner_verts[t[2].to_u64()]] for t in corner_tris]
+}
+
+/// `bke::mesh::corner_tri_get_real_edges`: for each side of a triangle the edge of the mesh, or
+/// -1 when the side is a diagonal.
+pub fn corner_tri_get_real_edges(
+    edges: [[u32; 2]], corner_verts: [u32], corner_edges: [u32], corner_tri: [u32; 3],
+) -> [i32; 3] {
+    let real: [i32; 3] = [-1; 3]
+    for i in 0..3 {
+        let c1 = corner_tri[i].to_u64()
+        let c2 = corner_tri[if i == 2 { 0 } else { i + 1 }].to_u64()
+        let v1 = corner_verts[c1]
+        let v2 = corner_verts[c2]
+        let e = corner_edges[c1]
+        let edge = edges[e.to_u64()]
+        if (v1 == edge[0] && v2 == edge[1]) || (v1 == edge[1] && v2 == edge[0]) { real[i] = e.to_i32() }
+    }
+    real
+}
