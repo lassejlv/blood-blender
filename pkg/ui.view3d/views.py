@@ -24,12 +24,26 @@ def measure(case):
                  int(bpy.context.view_layer.objects.active == cube), int(rv.view_perspective == "CAMERA")]
         for obj in (cube, light, camera):
             state.extend([int(obj.select_get()), int(obj.visible_get(viewport=space))])
+        if name == "dolly":
+            state.extend([*rv.view_location, rv.view_distance, *rv.view_rotation])
+        if name == "drop_world":
+            state.append(int(bpy.context.scene.world.name == "Studio"))
+        if name in ("render_border", "clear_render_border"):
+            state.extend([int(space.use_render_border), space.render_border_min_x, space.render_border_min_y,
+                          space.render_border_max_x, space.render_border_max_y])
         if name == "camera_to_view":
             state.extend(f for row in camera.matrix_world for f in row)
             state.extend([*camera.location, *camera.rotation_euler, *camera.scale])
         return state
 
     with bpy.context.temp_override(area=a, region=r):
+        if name == "drop_world":
+            bpy.data.worlds.new("Studio")
+        if name in ("render_border", "clear_render_border"):
+            if (r.width, r.height) != (1048, 787):
+                raise RuntimeError(f"unexpected region size {r.width}x{r.height}")
+            if name == "clear_render_border":
+                bpy.ops.view3d.render_border(xmin=125, ymin=75, xmax=775, ymax=610)
         if case.get("lock"):
             space.lock_object = cube
         if case.get("local"):
