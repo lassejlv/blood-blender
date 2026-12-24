@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: node_composite_chroma_key.cc, node_composite_color_key.cc,
+// node_composite_channel_key.cc, node_composite_difference_key.cc, node_composite_distance_key.cc and
+// node_composite_luminance_key.cc in source/blender/nodes/composite/nodes/, with the colour spaces of
+// source/blender/blenlib/intern/math_color.cc.
+
+namespace pixels.comp
+
+/// What a key node gives: the image with its alpha multiplied by the matte, and the matte.
+pub struct Keyed {
+    pub image: Result
+    pub matte: Result
+}
+
+/// std::min, std::max and std::clamp: which operand a NaN leaves is part of the result.
+@inline(always)
+pub fn key_min(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+@inline(always)
+pub fn key_max(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+@inline(always)
+pub fn key_clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if hi < x { hi } else { x } }
+
+/// glibc's sinf, cosf and tanf round the exact value; std.f32 is one bit off now and then, which is
+/// enough to move a hard edge by a pixel.
+@inline
+pub fn key_sin(x: f32) -> f32 { std.f64.sin(x.to_f64()).to_f32() }
+
+@inline
+pub fn key_cos(x: f32) -> f32 { std.f64.cos(x.to_f64()).to_f32() }
+
+@inline
+pub fn key_tan(x: f32) -> f32 { std.f64.tan(x.to_f64()).to_f32() }
+
+/// rgb_to_ycc with BLI_YCC_ITU_BT709: values from 0 to 255.
+@inline(always)
+pub fn key_rgb_to_ycc(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let sr = 255.0 * r
+    let sg = 255.0 * g
+    let sb = 255.0 * b
+    [
+        0.183 * sr + 0.614 * sg + 0.062 * sb + 16.0,
+        -0.101 * sr - 0.338 * sg + 0.439 * sb + 128.0,
+        0.439 * sr - 0.399 * sg - 0.040 * sb + 128.0,
+    ]
+}
+
+/// ycc_to_rgb with BLI_YCC_ITU_BT709
+@inline(always)
+pub fn key_ycc_to_rgb(y: f32, cb: f32, cr: f32) -> [f32; 3] {
+    let r = 1.164 * (y - 16.0) + 1.793 * (cr - 128.0)
+    let g = 1.164 * (y - 16.0) - 0.534 * (cr - 128.0) - 0.213 * (cb - 128.0)
+    let b = 1.164 * (y - 16.0) + 2.115 * (cb - 128.0)
+    [r / 255.0, g / 255.0, b / 255.0]
+}
+
+/// rgb_to_yuv with BLI_YUV_ITU_BT709
+@inline(always)
+priv fn key_rgb_to_yuv(r: f32, g: f32, b: f32) -> [f32; 3] {
+    [
+        0.2126 * r + 0.7152 * g + 0.0722 * b,
+        -0.09991 * r - 0.33609 * g + 0.436 * b,
+        0.615 * r - 0.55861 * g - 0.05639 * b,
+    ]
+}
+
+/// rgb_to_hsv
+@inline(always)
+priv fn key_rgb_to_hsv(red: f32, green: f32, blue: f32) -> [f32; 3] {
+    let r = red
+    let g = green
+    let b = blue
+    let k: f32 = 0.0
+    if g < b {
+        g = blue
+        b = green
+        k = -1.0
+    }
+    let least = b
+    if r < g {
+        let t = r
+        r = g
+        g = t
+        k = -2.0 / 6.0 - k
+        least = if g < b { g } else { b }
+    }
+    let chroma = r - least
+    [(k + (g - b) / (6.0 * chroma + 1e-20)).abs(), chroma / (r + 1e-20), r]
+}
+
+@inline(always)
+priv fn key_div(a: f32, b: f32) -> f32 { if b != 0.0 { a / b } else { 0.0 } }
+
+/// The image times the matte, which is how every key node makes its image.
+fn key_apply(image: Result, move matte: Result) -> Keyed needs { std.tasks.Tasks } {
+    let out = Result.new(.Color, matte.domain, matte.single)
+    let row = out.stride()
+    let w = out.w()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let at = y.to_i64()
+        for x in 0..w { store_px(mut dst, 4, x, image.load(x, at) * std.simd.f32x4.splat(matte.load1(x, at))) }
+    }
+    Keyed { image: move out, matte: move matte }
+}
+
+/// Chroma Key. `minimum` and `maximum` are angles in radians (Blender starts them at 10 and 30
+/// degrees), `falloff` starts at 1.
+pub fn chroma_key(image: Result, key: Result, minimum: Result, maximum: Result, falloff: Result) -> Keyed
+    needs { std.tasks.Tasks }
+{
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(key, 1)
+    on.add(minimum, 2)
+    on.add(maximum, 3)
+    on.add(falloff, 4)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    let key_own = prepare(key, .Color, domain)
+    let key = pick(key_own, key)
+    let minimum_own = prepare(minimum, .Float, domain)
+    let minimum = pick(minimum_own, minimum)
+    let maximum_own = prepare(maximum, .Float, domain)
+    let maximum = pick(maximum_own, maximum)
+    let falloff_own = prepare(falloff, .Float, domain)
+    let falloff = pick(falloff_own, falloff)
+    let matte = Result.new(.Float, domain, on.single())
+    let row = matte.stride()
+    let w = matte.w()
+    let d = matte.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let at = y.to_i64()
+        for x in 0..w {
+            dst[x.to_u64()] = key_chroma(image.load(x, at), key.load(x, at), minimum.load1(x, at),
+                maximum.load1(x, at), falloff.load1(x, at))
+        }
+    }
+    key_apply(image, move matte)
+}
+
+/// chroma_matte. The angle is measured in the CrCb plane, turned so that the key lies on the x axis.
+@inline
+priv fn key_chroma(color: simd<f32, 4>, key: simd<f32, 4>, minimum: f32, maximum: f32, falloff: f32) -> f32 {
+    let c = std.simd.f32x4.to_array(color)
+    let k = std.simd.f32x4.to_array(key)
+    let cy = key_rgb_to_ycc(c[0], c[1], c[2])
+    let ky = key_rgb_to_ycc(k[0], k[1], k[2])
+    let cx = cy[1] / 255.0 * 2.0 - 1.0
+    let cz = cy[2] / 255.0 * 2.0 - 1.0
+    let kx = ky[1] / 255.0 * 2.0 - 1.0
+    let kz = ky[2] / 255.0 * 2.0 - 1.0
+    let square = kx * kx + kz * kz
+    if square > 1.0e-35 {
+        let long = square.sqrt()
+        kx = kx / long
+        kz = kz / long
+    } else {
+        kx = 0.0
+        kz = 0.0
+    }
+    let dy = kz * -1.0
+    let u = kx * cx + (dy * -1.0) * cz
+    let v = dy * cx + kx * cz
+    let foreground = u - v.abs() / key_tan(maximum / 2.0)
+    let alpha = c[3]
+    if foreground > 0.0 {
+        alpha = 1.0 - foreground / falloff
+        if std.f32.atan2(v, u).abs() < minimum / 2.0 { alpha = 0.0 }
+    }
+    key_min(alpha, c[3])
+}
+
+/// Color Key. The thresholds start at 0.01 for hue and 0.1 for saturation and value.
+pub fn color_key(image: Result, key: Result, hue: Result, saturation: Result, value: Result) -> Keyed
+    needs { std.tasks.Tasks }
+{
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(key, 1)
+    on.add(hue, 2)
+    on.add(saturation, 3)
+    on.add(value, 4)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    let key_own = prepare(key, .Color, domain)
+    let key = pick(key_own, key)
+    let hue_own = prepare(hue, .Float, domain)
+    let hue = pick(hue_own, hue)
+    let saturation_own = prepare(saturation, .Float, domain)
+    let saturation = pick(saturation_own, saturation)
+    let value_own = prepare(value, .Float, domain)
+    let value = pick(value_own, value)
+    let matte = Result.new(.Float, domain, on.single())
+    let row = matte.stride()
+    let w = matte.w()
+    let d = matte.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let at = y.to_i64()
+        for x in 0..w {
+            dst[x.to_u64()] = key_color(image.load(x, at), key.load(x, at), hue.load1(x, at),
+                saturation.load1(x, at), value.load1(x, at))
+        }
+    }
+    key_apply(image, move matte)
+}
+
+/// color_matte. Hue goes round, so it is compared both ways.
+@inline
+priv fn key_color(color: simd<f32, 4>, key: simd<f32, 4>, hue: f32, saturation: f32, value: f32) -> f32 {
+    let c = std.simd.f32x4.to_array(color)
+    let k = std.simd.f32x4.to_array(key)
+    let a = key_rgb_to_hsv(c[0], c[1], c[2])
+    let b = key_rgb_to_hsv(k[0], k[1], k[2])
+    let near = hue / 2.0
+    let in_hue = (a[0] - b[0]).abs() < near || key_min(a[0], b[0]) + (1.0 - key_max(a[0], b[0])) < near
+    if in_hue && (a[1] - b[1]).abs() < saturation && (a[2] - b[2]).abs() < value { 0.0 } else { c[3] }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelSpace { Rgb, Hsv, Yuv, Ycc }
+
+/// How Channel Key finds the value the key channel is compared with.
+@derive(Copy, Eq, Show)
+pub enum ChannelLimit { Single, Max }
+
+/// Each colour space keeps its own channels, counted from 0, as the node does.
+@derive(Copy)
+pub struct ChannelKeyOptions {
+    pub space: ChannelSpace = .Rgb
+    pub limit: ChannelLimit = .Max
+    pub rgb_key: u8 = 1
+    pub hsv_key: u8 = 0
+    pub yuv_key: u8 = 2
+    pub ycc_key: u8 = 2
+    pub rgb_limit: u8 = 0
+    pub hsv_limit: u8 = 1
+    pub yuv_limit: u8 = 1
+    pub ycc_limit: u8 = 1
+}
+
+/// Channel Key. `minimum` starts at 0 and `maximum` at 1.
+pub fn channel_key(image: Result, minimum: Result, maximum: Result, o: ChannelKeyOptions) -> Keyed
+    needs { std.tasks.Tasks }
+{
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(minimum, 1)
+    on.add(maximum, 2)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    let minimum_own = prepare(minimum, .Float, domain)
+    let minimum = pick(minimum_own, minimum)
+    let maximum_own = prepare(maximum, .Float, domain)
+    let maximum = pick(maximum_own, maximum)
+    let (channel, limit) = match o.space {
+        .Rgb => (o.rgb_key, o.rgb_limit),
+        .Hsv => (o.hsv_key, o.hsv_limit),
+        .Yuv => (o.yuv_key, o.yuv_limit),
+        .Ycc => (o.ycc_key, o.ycc_limit),
+    }
+    let at_key = channel.to_u64()
+    let (one, two) = match o.limit {
+        .Single => (limit.to_u64(), limit.to_u64()),
+        .Max => ((at_key + 1) % 3, (at_key + 2) % 3),
+    }
+    let space = o.space
+    let matte = Result.new(.Float, domain, on.single())
+    let row = matte.stride()
+    let w = matte.w()
+    let d = matte.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let at = y.to_i64()
+        for x in 0..w {
+            let c = std.simd.f32x4.to_array(image.load(x, at))
+            let v = key_channels(c, space)
+            dst[x.to_u64()] = key_between(1.0 - (v[at_key] - key_max(v[one], v[two])), minimum.load1(x, at),
+                maximum.load1(x, at), c[3])
+        }
+    }
+    key_apply(image, move matte)
+}
+
+/// compute_channels
+@inline(always)
+priv fn key_channels(c: [f32; 4], space: ChannelSpace) -> [f32; 3] {
+    match space {
+        .Rgb => [c[0], c[1], c[2]],
+        .Hsv => key_rgb_to_hsv(c[0], c[1], c[2]),
+        .Yuv => key_rgb_to_yuv(c[0], c[1], c[2]),
+        .Ycc => {
+            let v = key_rgb_to_ycc(c[0], c[1], c[2])
+            [v[0] / 255.0, v[1] / 255.0, v[2] / 255.0]
+        },
+    }
+}
+
+@inline(always)
+priv fn key_between(level: f32, minimum: f32, maximum: f32, own: f32) -> f32 {
+    let alpha = if level > maximum { own }
+        else if level < minimum { 0.0 }
+        else { (level - minimum) / (maximum - minimum) }
+    key_min(alpha, own)
+}
+
+/// The end that Difference Key and Distance Key share.
+@inline(always)
+priv fn key_falloff(difference: f32, tolerance: f32, falloff: f32, own: f32) -> f32 {
+    let alpha = if difference > tolerance + falloff { own }
+        else { key_div(key_max(0.0, difference - tolerance), falloff) }
+    key_min(alpha, own)
+}
+
+/// Difference Key: keys what `image` has in common with `other`. Both levels start at 0.1.
+pub fn difference_key(image: Result, other: Result, tolerance: Result, falloff: Result) -> Keyed
+    needs { std.tasks.Tasks }
+{
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(other, 1)
+    on.add(tolerance, 2)
+    on.add(falloff, 3)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    let other_own = prepare(other, .Color, domain)
+    let other = pick(other_own, other)
+    let tolerance_own = prepare(tolerance, .Float, domain)
+    let tolerance = pick(tolerance_own, tolerance)
+    let falloff_own = prepare(falloff, .Float, domain)
+    let falloff = pick(falloff_own, falloff)
+    let matte = Result.new(.Float, domain, on.single())
+    let row = matte.stride()
+    let w = matte.w()
+    let d = matte.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let at = y.to_i64()
+        for x in 0..w {
+            let c = image.load(x, at)
+            let e = std.simd.f32x4.to_array(std.simd.f32x4.abs(c - other.load(x, at)))
+            dst[x.to_u64()] = key_falloff((e[0] + e[1] + e[2]) / 3.0, tolerance.load1(x, at),
+                falloff.load1(x, at), std.simd.f32x4.lane(c, 3))
+        }
+    }
+    key_apply(image, move matte)
+}
+
+@derive(Copy, Eq, Show)
+pub enum DistanceSpace { Rgb, Ycc }
+
+/// Distance Key: the distance between two colours. Both levels start at 0.1.
+pub fn distance_key(image: Result, key: Result, tolerance: Result, falloff: Result, space: DistanceSpace) -> Keyed
+    needs { std.tasks.Tasks }
+{
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(key, 1)
+    on.add(tolerance, 3)
+    on.add(falloff, 4)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    let key_own = prepare(key, .Color, domain)
+    let key = pick(key_own, key)
+    let tolerance_own = prepare(tolerance, .Float, domain)
+    let tolerance = pick(tolerance_own, tolerance)
+    let falloff_own = prepare(falloff, .Float, domain)
+    let falloff = pick(falloff_own, falloff)
+    let ycc = (space is .Ycc)
+    let matte = Result.new(.Float, domain, on.single())
+    let row = matte.stride()
+    let w = matte.w()
+    let d = matte.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let at = y.to_i64()
+        for x in 0..w {
+            let c = std.simd.f32x4.to_array(image.load(x, at))
+            let k = std.simd.f32x4.to_array(key.load(x, at))
+            dst[x.to_u64()] = key_falloff(key_distance(c, k, ycc), tolerance.load1(x, at), falloff.load1(x, at), c[3])
+        }
+    }
+    key_apply(image, move matte)
+}
+
+@inline(always)
+priv fn key_distance(c: [f32; 4], k: [f32; 4], ycc: bool) -> f32 {
+    let a = [c[0], c[1], c[2]]
+    let b = [k[0], k[1], k[2]]
+    if ycc {
+        a = key_channels(c, .Ycc)
+        b = key_channels(k, .Ycc)
+    }
+    let x = a[0] - b[0]
+    let y = a[1] - b[1]
+    let z = a[2] - b[2]
+    (x * x + y * y + z * z).sqrt()
+}
+
+/// Luminance Key. `minimum` starts at 0 and `maximum` at 1.
+pub fn luminance_key(image: Result, minimum: Result, maximum: Result) -> Keyed needs { std.tasks.Tasks } {
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(minimum, 1)
+    on.add(maximum, 2)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    let minimum_own = prepare(minimum, .Float, domain)
+    let minimum = pick(minimum_own, minimum)
+    let maximum_own = prepare(maximum, .Float, domain)
+    let maximum = pick(maximum_own, maximum)
+    let matte = Result.new(.Float, domain, on.single())
+    let row = matte.stride()
+    let w = matte.w()
+    let d = matte.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let at = y.to_i64()
+        for x in 0..w {
+            let c = image.load(x, at)
+            let lo = minimum.load1(x, at)
+            let alpha = key_clamp((luminance(c) - lo) / (maximum.load1(x, at) - lo), 0.0, 1.0)
+            dst[x.to_u64()] = key_min(alpha, std.simd.f32x4.lane(c, 3))
+        }
+    }
+    key_apply(image, move matte)
+}

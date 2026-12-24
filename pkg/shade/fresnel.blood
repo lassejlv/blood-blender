@@ -1,0 +1,286 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+//
+// Ported from intern/cycles/kernel/closure/bsdf_util.h and scene/shader.cpp
+// (compute_thin_film_table) (Blender 5.3.1). The thin film follows "A Practical Extension to
+// Microfacet Theory for the Modeling of Varying Iridescence", Belcour and Barla.
+namespace shade
+
+/// A thin film on a surface. Thickness in nanometres; below 0.1 there is no film.
+@derive(Copy)
+pub struct ThinFilm { thickness: f32 = 0.0, ior: f32 = 1.33 }
+
+const THIN_FILM_CUTOFF: f32 = 0.1
+const THIN_FILM_SIZE: u64 = 512
+
+/// A phase factor `exp(i phi)`.
+@derive(Copy)
+priv struct Phasor { re: f32, im: f32 }
+
+@inline(always)
+priv fn Phasor.times(a: Phasor, b: Phasor) -> Phasor {
+    Phasor { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+/// Reflectance at a dielectric for both polarizations, the cosine of the refracted ray (negative,
+/// 0 on total internal reflection) and the signs of the reflected amplitudes.
+@derive(Copy)
+priv struct Dielectric { rs: f32, rp: f32, cos_t: f32, sign_s: f32, sign_p: f32, tir: bool }
+
+@inline(always)
+priv fn dielectric_polarized(cos_i: f32, eta: f32) -> Dielectric {
+    let k = sqr(eta) - (1.0 - sqr(cos_i))
+    if k <= 0.0 { return Dielectric { rs: 1.0, rp: 1.0, cos_t: 0.0, sign_s: 1.0, sign_p: 1.0, tir: true } }
+    let c = fabsf(cos_i)
+    let cos_t = -safe_sqrtf(k) / eta
+    let rs = (c + eta * cos_t) / (c - eta * cos_t)
+    let rp = (cos_t + eta * c) / (eta * c - cos_t)
+    Dielectric {
+        rs: sqr(rs)
+        rp: sqr(rp)
+        cos_t
+        sign_s: if rs >= 0.0 { 1.0 } else { -1.0 }
+        sign_p: if rp >= 0.0 { 1.0 } else { -1.0 }
+        tir: false
+    }
+}
+
+/// Reflectance of a dielectric for unpolarized light, by the refracted angle.
+@inline
+pub fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
+    let d = dielectric_polarized(cos_i, eta)
+    (d.rs + d.rp) * 0.5
+}
+/// Reflectance of a dielectric for unpolarized light, `fresnel_dielectric_cos` in Cycles.
+@inline
+pub fn fresnel_dielectric_cos(cos_i: f32, eta: f32) -> f32 {
+    let c = fabsf(cos_i)
+    let g2 = eta * eta - 1.0 + c * c
+    if !(g2 > 0.0) { return 1.0 }
+    let g = sqrtf(g2)
+    let a = (g - c) / (g + c)
+    let b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0)
+    0.5 * a * a * (1.0 + b * b)
+}
+/// The average reflectance over the hemisphere.
+@inline
+priv fn fresnel_dielectric_fss(eta: f32) -> f32 {
+    if eta < 1.0 { return 0.997118 + eta * (0.1014 - eta * (0.965241 + eta * 0.130607)) }
+    (eta - 1.0) / (4.08567 + 1.00071 * eta)
+}
+
+/// `(1 - u)^5`
+@inline
+pub fn schlick_fresnel(u: f32) -> f32 { pow5(clampf(1.0 - u, 0.0, 1.0)) }
+@inline
+pub fn ior_from_f0(f0: f32) -> f32 {
+    let s = sqrtf(clampf(f0, 0.0, 0.99))
+    (1.0 + s) / (1.0 - s)
+}
+@inline
+pub fn f0_from_ior(ior: f32) -> f32 { sqr((ior - 1.0) / (ior + 1.0)) }
+
+// The F82 metallic model, "Novel aspects of the Adobe Standard Material", Kutz et al.
+
+const F82_F: f32 = 6.0 / 7.0
+const F82_F5: f32 = F82_F * F82_F * F82_F * F82_F * F82_F
+const F82_SCALE: f32 = 7.0 / (F82_F5 * F82_F)
+
+@inline
+priv fn fresnel_f82_channel(cos_i: f32, f0: f32, b: f32) -> f32 {
+    let s = saturate(1.0 - cos_i)
+    let s5 = pow5(s)
+    saturate(mixf(f0, 1.0, s5) - b * cos_i * s5 * s)
+}
+@inline
+priv fn fresnel_f82(cos_i: f32, f0: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    v3(fresnel_f82_channel(cos_i, f0.x, b.x), fresnel_f82_channel(cos_i, f0.y, b.y), fresnel_f82_channel(cos_i, f0.z, b.z))
+}
+@inline
+priv fn fresnel_f82_b(f0: f32, f82: f32) -> f32 { F82_SCALE * (mixf(f0, 1.0, F82_F5) - f82) }
+@inline
+priv fn fresnel_f82_b3(f0: math.Vec3, f82: math.Vec3) -> math.Vec3 {
+    v3(fresnel_f82_b(f0.x, f82.x), fresnel_f82_b(f0.y, f82.y), fresnel_f82_b(f0.z, f82.z))
+}
+@inline
+priv fn fresnel_f82_tint_b(f0: math.Vec3, tint: math.Vec3) -> math.Vec3 {
+    mix3(f0, splat(1.0), F82_F5).scale(F82_SCALE).mul(one_minus(tint))
+}
+@inline
+priv fn fresnel_f82_fss(f0: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    mix3(f0, splat(1.0), 1.0 / 21.0).sub(b.scale(1.0 / 126.0))
+}
+
+@derive(Copy)
+priv struct ConductorResult { rs: f32, rp: f32, phase_s: Phasor, phase_p: Phasor }
+
+/// Equations from section 14.4.1 of Principles of Optics, 7th ed., Born and Wolf. A non-negative
+/// `f82` asks for the F82 model's reflectance instead, keeping the physical phase shifts.
+@inline
+priv fn conductor_polarized(cos_i: f32, ambient: f32, n: f32, k: f32, f82: f32) -> ConductorResult {
+    let eta1_sq = sqr(ambient)
+    let n_sq = sqr(n)
+    let k_sq = sqr(k)
+    let two_nk = 2.0 * n * k
+    let t1 = n_sq - k_sq - eta1_sq * (1.0 - sqr(cos_i))
+    let t2 = sqrtf(sqr(t1) + sqr(two_nk))
+    let u_sq = maxf(0.5 * (t2 + t1), 0.0)
+    let v_sq = maxf(0.5 * (t2 - t1), 0.0)
+    let u = sqrtf(u_sq)
+    let v = sqrtf(v_sq)
+    let e1c = ambient * cos_i
+    let rs: f32 = 0.0
+    let rp: f32 = 0.0
+    if f82 >= 0.0 {
+        let nr = n / ambient
+        let kr = sqr(k / ambient)
+        let f0 = (sqr(nr - 1.0) + kr) / (sqr(nr + 1.0) + kr)
+        rs = fresnel_f82_channel(cos_i, f0, fresnel_f82_b(f0, f82))
+        rp = rs
+    } else {
+        rs = safe_divide(sqr(e1c - u) + v_sq, sqr(e1c + u) + v_sq)
+        let t3 = (n_sq - k_sq) * cos_i
+        let t4 = two_nk * cos_i
+        rp = safe_divide(sqr(t3 - ambient * u) + sqr(t4 - ambient * v), sqr(t3 + ambient * u) + sqr(t4 + ambient * v))
+    }
+    ConductorResult {
+        rs
+        rp
+        phase_s: unit_phasor(-u_sq - v_sq + sqr(e1c), -2.0 * e1c * v)
+        phase_p: unit_phasor(sqr((n_sq + k_sq) * cos_i) - eta1_sq * (u_sq + v_sq), 2.0 * e1c * (two_nk * u - (n_sq - k_sq) * v))
+    }
+}
+@inline(always)
+priv fn unit_phasor(re: f32, im: f32) -> Phasor {
+    let m = sqrtf(sqr(re) + sqr(im))
+    if m == 0.0 { Phasor { re: 1.0, im: 0.0 } } else { Phasor { re: re / m, im: im / m } }
+}
+
+@inline
+priv fn conductor_channel(cos_i: f32, n: f32, k: f32) -> f32 {
+    let r = conductor_polarized(cos_i, 1.0, n, k, -1.0)
+    (r.rs + r.rp) * 0.5
+}
+/// Reflectance of a conductor with refractive index `n + ik` per channel.
+@inline
+pub fn fresnel_conductor(cos_i: f32, n: math.Vec3, k: math.Vec3) -> math.Vec3 {
+    v3(conductor_channel(cos_i, n.x, k.x), conductor_channel(cos_i, n.y, k.y), conductor_channel(cos_i, n.z, k.z))
+}
+priv fn fresnel_conductor_fss(n: math.Vec3, k: math.Vec3) -> math.Vec3 {
+    let f0 = fresnel_conductor(1.0, n, k)
+    let f82 = fresnel_conductor(1.0 / 7.0, n, k)
+    saturate3(fresnel_f82_fss(f0, fresnel_f82_b3(f0, f82)))
+}
+
+// Thin film.
+
+/// The Fourier-transformed colour matching functions in scene-linear RGB: real parts of R, G and
+/// B, then the imaginary parts.
+const THIN_FILM: [f32; 3072] = thin_film_table()
+
+priv fn thin_film_table() -> [f32; 3072] {
+    let t: [f32; 3072] = [0.0; 3072]
+    let n = splat(1.0)
+    for i in 0..THIN_FILM_SIZE {
+        let at = i * 6
+        let re = xyz_to_rgb(v3(TABLE_THIN_FILM_CMF[at], TABLE_THIN_FILM_CMF[at + 1], TABLE_THIN_FILM_CMF[at + 2]))
+        let im = xyz_to_rgb(v3(TABLE_THIN_FILM_CMF[at + 3], TABLE_THIN_FILM_CMF[at + 4], TABLE_THIN_FILM_CMF[at + 5]))
+        if i == 0 { n = splat(1.0).div(re) }
+        t[i] = re.x * n.x
+        t[i + THIN_FILM_SIZE] = re.y * n.y
+        t[i + 2 * THIN_FILM_SIZE] = re.z * n.z
+        t[i + 3 * THIN_FILM_SIZE] = im.x * n.x
+        t[i + 4 * THIN_FILM_SIZE] = im.y * n.y
+        t[i + 5 * THIN_FILM_SIZE] = im.z * n.z
+    }
+    t
+}
+
+@inline
+priv fn airy_summation(channel: u64, r12: f32, r23: f32, opd: f32, phase: Phasor) -> f32 {
+    let t121 = 1.0 - r12
+    let r123 = r12 * r23
+    let amplitude = sqrtf(r123)
+    let rs = sqr(t121) * r23 / (1.0 - r123)
+    let acc = phase
+    let r = rs + r12
+    let cm = rs - t121
+    for m in 1..4u64 {
+        cm *= amplitude
+        let x = TWO_PI * (m.to_f32() * opd) / 60000.0
+        let re = table_1d(THIN_FILM, channel * THIN_FILM_SIZE, x, THIN_FILM_SIZE)
+        let im = table_1d(THIN_FILM, (channel + 3) * THIN_FILM_SIZE, x, THIN_FILM_SIZE)
+        r += cm * 2.0 * (acc.re * re + acc.im * im)
+        acc = acc.times(phase)
+    }
+    r
+}
+
+/// What lies under a film, for one channel.
+@derive(Copy)
+priv enum Substrate { Dielectric(f32), Conductor { n: f32, k: f32, f82: f32 } }
+
+/// Reflectance of one channel, and the cosine of the ray in a dielectric substrate.
+@derive(Copy)
+priv struct FilmResult { f: f32, cos_t: f32 }
+
+priv fn iridescence_channel(channel: u64, film: ThinFilm, sub: Substrate, cos_1: f32) -> FilmResult {
+    let film_ior = film.ior
+    if film.thickness < 1.0 { film_ior = mixf(1.0, film_ior, smoothstep(0.0, 1.0, film.thickness)) }
+    let top = dielectric_polarized(cos_1, film_ior)
+    if top.rs == 1.0 && top.rp == 1.0 { return FilmResult { f: 1.0, cos_t: 0.0 } }
+    let rs: f32 = 0.0
+    let rp: f32 = 0.0
+    let phase_s = Phasor { re: 1.0, im: 0.0 }
+    let phase_p = phase_s
+    let cos_t: f32 = 0.0
+    match sub {
+        .Conductor { n, k, f82 } => {
+            let c = conductor_polarized(-top.cos_t, film_ior, n, k, f82)
+            rs = c.rs
+            rp = c.rp
+            phase_s = c.phase_s
+            phase_p = c.phase_p
+        },
+        .Dielectric(n) => {
+            let d = dielectric_polarized(-top.cos_t, n / film_ior)
+            cos_t = d.cos_t
+            if d.rs == 1.0 && d.rp == 1.0 { return FilmResult { f: 1.0, cos_t } }
+            rs = d.rs
+            rp = d.rp
+            phase_s = Phasor { re: d.sign_s, im: 0.0 }
+            phase_p = Phasor { re: d.sign_p, im: 0.0 }
+        },
+    }
+    let opd = -2.0 * film_ior * film.thickness * top.cos_t
+    let ps = Phasor { re: phase_s.re * -top.sign_s, im: phase_s.im * -top.sign_s }
+    let pp = Phasor { re: phase_p.re * -top.sign_p, im: phase_p.im * -top.sign_p }
+    let r = airy_summation(channel, top.rs, rs, opd, ps) + airy_summation(channel, top.rp, rp, opd, pp)
+    FilmResult { f: saturate(0.5 * r), cos_t }
+}
+
+// Principled hair pigments live with the hair closures; layering is shared.
+
+/// The weight left for what lies under a layer with the given albedo.
+@inline
+priv fn layering_weight(albedo: math.Vec3, weight: math.Vec3) -> math.Vec3 {
+    min3(max3(weight.sub(albedo), zero3()), weight)
+}
+
+/// `ensure_valid_specular_reflection`: bends the shading normal `n` towards the geometric normal
+/// until the mirror direction of `i` leaves the surface.
+pub fn ensure_valid_specular_reflection(ng: math.Vec3, i: math.Vec3, n: math.Vec3) -> math.Vec3 {
+    let r = madd3(n, 2.0 * dot(n, i), i.neg())
+    let iz = dot(i, ng)
+    let threshold = minf(0.9 * iz, 0.01)
+    if dot(ng, r) >= threshold { return n }
+    let x = safe_normalize_fallback(madd3(ng, -dot(n, ng), n), n)
+    let ix = dot(i, x)
+    let a = sqr(ix) + sqr(iz)
+    let b = 2.0 * (a + iz * threshold)
+    let c = sqr(threshold + iz)
+    let root = safe_sqrtf(sqr(b) - 4.0 * a * c)
+    let nz2: f32 = if ix < 0.0 { 0.25 * (b + root) / a } else { 0.25 * (b - root) / a }
+    comb2(x, safe_sqrtf(1.0 - nz2), ng, safe_sqrtf(nz2))
+}
