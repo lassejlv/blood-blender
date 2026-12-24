@@ -48,6 +48,8 @@ echo "== appended to the default scene, Blender and ours: nothing"
 python3 pkg/blend_ops/tools/same.py "$work/theirs.json" "$work/ours.json"
 
 for id in $(grep -rhoP '^@core\.IsModifier\(id: "\K\w+' pkg --include='*.blood' --exclude='*_tests.blood' | sort -u); do
+    # Each on a cube of its own: all of them on one would make a mesh of many gigabytes.
+    echo '{"op": "mesh.primitive_cube_add"}'
     echo "{\"op\": \"object.modifier_add\", \"args\": {\"type\": \"$id\"}}"
 done > "$work/steps"
 echo "{\"op\": \"wm.save_as_mainfile\", \"args\": {\"filepath\": \"$work/mods.blend\"}}" >> "$work/steps"

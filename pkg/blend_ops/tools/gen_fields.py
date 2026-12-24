@@ -59,7 +59,7 @@ def rows():
     for path in glob.glob(SRC + "/source/blender/makesrna/intern/rna_*.cc"):
         text = re.sub(r"/\*.*?\*/|//[^\n]*", "", open(path).read(), flags=re.S)
         struct, prop = "?", None
-        for m in re.finditer(r"RNA_def_struct\(\s*brna,\s*\"(\w+)\"|RNA_def_property\(\s*srna,\s*\"(\w+)\"|RNA_def_property_(\w+?_sdna)\((.*?)\);|^(?:static )?void (\w+)\(|RNA_def_property_(\w+)_funcs\((.*?)\);", text, flags=re.S | re.M):
+        for m in re.finditer(r"RNA_def_struct\(\s*brna,\s*\"(\w+)\"|RNA_def_(?:property|boolean|enum|enum_flag|int|float|string)(?:_vector|_array|_factor|_distance|_rotation|_color|_matrix|_translation|_file_path)?\(\s*srna,\s*\"(\w+)\"|RNA_def_property_(\w+?_sdna)\((.*?)\);|^(?:static )?void (\w+)\(|RNA_def_property_(\w+)_funcs\((.*?)\);", text, flags=re.S | re.M):
             if m.group(1):
                 struct = m.group(1)
             elif m.group(5):
@@ -94,10 +94,14 @@ def declared():
 
 CONST, ROWS, FIELDS, STRUCTS = constants(), rows(), declared(), structs()
 
+# The function that defines this one gets the field and the flag as arguments.
+for name, field in (("Edit", "edit_flags"), ("Mix", "flag"), ("Proximity", "proximity_flags")):
+    ROWS["VertexWeight%sModifier" % name, "invert_mask_vertex_group"] = {"sdna": ("boolean_sdna", ["nullptr", field, "MOD_WVG_%s_INVERT_VGROUP_MASK" % name.upper()]), "funcs": None, "file": ""}
+
 # What the sources do not say in a way that can be read here: struct and field, places in the file.
 BY_HAND = {("Object", "rotation_axis_angle"): "rotAngle rotAxis[0] rotAxis[1] rotAxis[2]", ("Cursor", "rotation_axis_angle"): "rotation_angle rotation_axis[0] rotation_axis[1] rotation_axis[2]",
            ("Object", "parent_vertices"): "par1 par2 par3", ("Light", "color"): "r g b", ("Material", "diffuse_color"): "r g b a", ("Material", "specular_color"): "specr specg specb", ("World", "color"): "horr horg horb"}
-NOT_FIELDS = re.compile(r"^(Vec<|RenderSettings|UnitSettings|ToolSettings|Cursor|Collection|DepthOfField|TextSettings|Bag|Modifier)")
+NOT_FIELDS = re.compile(r"^(Vec<|RenderSettings|UnitSettings|ToolSettings|Cursor|Collection|DepthOfField|TextSettings|TextCharacterFormat|LightLinking|Bag|Modifier)")
 
 
 def text(s):
@@ -113,6 +117,9 @@ def find(rna, name):
     for r in rna.split():
         if (r, name) in ROWS:
             return ROWS[r, name]
+    if rna.endswith("Modifier"):
+        # Several modifiers have the same mask, texture and subdivision settings.
+        return next((v for (owner, prop), v in ROWS.items() if prop == name and owner.startswith("?") and v["file"] == "rna_modifier.cc"), None)
     # A property that several types share is defined in a function of its own.
     shared = [v for (owner, prop), v in ROWS.items() if prop == name and owner.startswith("?") and any(r.lower()[:5] in owner.replace("_", "") or r.lower()[:5] in v["file"].replace("_", "") for r in rna.split())]
     return shared[0] if shared else None
@@ -135,6 +142,7 @@ def table(core, rna, const, fields):
             continue
         call, args = r["sdna"] or ("", ["nullptr", name])
         where, how = BY_HAND.get((core, name), args[1]), ".Number"
+        where = re.sub(r"\[([A-Z]\w+)\]", lambda m: "[%d]" % number(m.group(1)), where)
         if kind == "bool":
             how = (".Clear(%d)" if "negative" in call else ".Set(%d)") % number(args[2]) if len(args) > 2 and args[2] != "0" else ".Truth"
         elif kind == "[bool; 3]":
@@ -149,6 +157,8 @@ def table(core, rna, const, fields):
             how = ".Pointer"
         elif kind == "str":
             how = ".Text"
+        elif p.type == "ENUM" and p.is_enum_flag:
+            how = ".Flags(%s)" % text(" ".join("%s=%d" % (i.identifier, i.value) for i in p.enum_items))
         elif p.type == "ENUM":
             items = [(i.identifier, i.value) for i in p.enum_items]
             mask = 0
@@ -178,7 +188,7 @@ def modifier_fields(id, rna, struct):
     out = []
     for p in getattr(bpy.types, rna).bl_rna.properties:
         r = find(rna, p.identifier)
-        if p.identifier in base or r is None or p.type == "COLLECTION" or p.type == "ENUM" and p.is_enum_flag:
+        if p.identifier in base or r is None or p.type == "COLLECTION":
             continue
         call, args = r["sdna"] or ("", ["nullptr", p.identifier])
         # A call that belongs to a property defined in another way after this one.
