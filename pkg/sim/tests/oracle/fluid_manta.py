@@ -108,3 +108,15 @@ def pack(fix, name, a, scale):
     q = np.clip(np.round(a / scale) + 128, 0, 255).astype(np.uint8)
     fix.add(name, "b", q)
     return ((q.astype(np.float32) - np.float32(128)) * np.float32(scale)).astype(np.float32)
+
+
+def flags_of(sim, obs, open_sides):
+    """Fluid everywhere but in walls and in `obs`, with outflow at the open sides."""
+    flags = sim.flags()
+    walls = sim.level()
+    flags.initDomain(boundaryWidth=0, phiWalls=walls, outflow=open_sides)
+    walls.join(sim.level(obs))
+    m.setObstacleFlags(flags=flags, phiObs=walls, boundaryWidth=1)
+    flags.fillGrid()
+    m.resetOutflow(flags=flags, real=sim.real())
+    return flags
