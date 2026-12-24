@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Answers for rigid bodies and their constraints, for tools/parity. What a case holds is written
+/// down in rigid.py, which asks Blender the same. A setting this does not know is refused, never
+/// passed over.
+namespace sim.score.bodies
+
+priv fn no(why: str) -> parity.port.Refused { parity.port.Refused.No { why: why.clone() } }
+
+priv struct Field { key: str, value: std.json.Value }
+
+priv fn fields(c: parity.port.Case, path: [str]) -> Vec<Field> {
+    match c.at(path) {
+        .Some(v) => match v {
+            .Object { keys, values } => [Field { key: keys[i].clone(), value: values[i].clone() } for i in 0..keys.len()],
+            _ => [],
+        },
+        .None => [],
+    }
+}
+
+priv fn Field.f32(f: Field) -> f32 { (f.value.as_f64() ?? 0.0).to_f32() }
+priv fn Field.i32(f: Field) -> i32 { (f.value.as_f64() ?? 0.0).to_i32() }
+priv fn Field.on(f: Field) -> bool { f.value.as_bool() ?? false }
+priv fn Field.text(f: Field) -> str { f.value.as_str() ?? "" }
+
+priv fn vec(c: parity.port.Case, path: [str], start: math.Vec3) -> math.Vec3 {
+    let x = c.numbers(path)
+    if x.len() == 3 { math.Vec3 { x: x[0], y: x[1], z: x[2] } } else { start }
+}
+
+/// `BKE_object_to_mat4` for an object with a quaternion.
+priv fn matrix(c: parity.port.Case, of: str, name: str, loc: math.Vec3) -> math.Mat4 fails { parity.port.Refused } {
+    let q = c.numbers([of.clone(), name.clone(), "quat"])
+    let rot = if q.len() == 4 { math.Quat { w: q[0], x: q[1], y: q[2], z: q[3] } } else { math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+    let size = vec(c, [of.clone(), name.clone(), "scale"], math.Vec3.splat(1.0))
+    if !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0) { fail no("$name: only sizes above zero") }
+    sim.rigid.Pose { loc, rot }.matrix(math.Mat4.from_scale(size))
+}
+
+priv fn points(m: parity.port.Mesh) -> Vec<math.Vec3> {
+    [math.Vec3 { x: m.positions[i * 3], y: m.positions[i * 3 + 1], z: m.positions[i * 3 + 2] } for i in 0..m.positions.len() / 3]
+}
+
+/// `mesh_calc_tessellation_for_face` for faces of three and four corners.
+priv fn triangles(m: parity.port.Mesh, at: [math.Vec3]) -> Vec<u32> fails { parity.port.Refused } {
+    let out: Vec<u32> = []
+    for f in 1..m.face_offsets.len() {
+        let from = m.face_offsets[f - 1].to_u64()
+        let n = m.face_offsets[f].to_u64() - from
+        if n < 3 || n > 4 { fail no("only faces of three and four corners") }
+        let v = m.corner_verts.slice(from, from + n)
+        if n == 3 { for x in v { out.push(x) }; continue }
+        let a = at[v[0].to_u64()]
+        let d12 = at[v[1].to_u64()].sub(a)
+        let d13 = at[v[2].to_u64()].sub(a)
+        let d14 = at[v[3].to_u64()].sub(a)
+        let flip = d12.cross(d13).dot(d14.cross(d13)) > 0.0
+        for k in (if flip { [0u64, 1, 3, 1, 2, 3] } else { [0u64, 1, 2, 0, 2, 3] }) { out.push(v[k]) }
+    }
+    out
+}
+
+priv fn shape_of(s: str) -> sim.rigid.CollisionShape fails { parity.port.Refused } {
+    match s {
+        "BOX" => .Box, "SPHERE" => .Sphere, "CAPSULE" => .Capsule, "CYLINDER" => .Cylinder, "CONE" => .Cone,
+        "CONVEX_HULL" => .ConvexHull, "MESH" => .Mesh, "COMPOUND" => .Compound,
+        _ => fail no("no shape '$s'"),
+    }
+}
+
+priv fn kind_of(s: str) -> sim.rigid.ConstraintType fails { parity.port.Refused } {
+    match s {
+        "POINT" => .Point, "HINGE" => .Hinge, "SLIDER" => .Slider, "GENERIC" => .Generic, "GENERIC_SPRING" => .GenericSpring,
+        "FIXED" => .Fixed, "PISTON" => .Piston, "MOTOR" => .Motor,
+        _ => fail no("no constraint '$s'"),
+    }
+}
+
+/// The body's own settings, and the case's "props" over them when it is the subject.
+priv fn settings(c: parity.port.Case, of: str, name: str) -> Vec<Field> {
+    let out = fields(c, [of.clone(), name.clone(), "settings"])
+    let bodies = c.feature() == "physics.RIGID_BODY"
+    if bodies == (of == "bodies") && c.text(["subject"], "") == name { for f in fields(c, ["props"]) { out.push(f.clone()) } }
+    out
+}
+
+priv fn last(all: [Field], key: str, start: str) -> str {
+    let out = start.clone()
+    for f in all { if f.key == key { out = f.text() } }
+    out
+}
+
+priv fn body(c: parity.port.Case, name: str) -> sim.rigid.BodyInput fails { parity.port.Refused } {
+    let own = settings(c, "bodies", name)
+    let base = c.mesh(["bodies", name.clone(), "mesh"])?
+    let form = base.clone()
+    let positions = points(base)
+    let source = last(own, "mesh_source", "DEFORM")
+    let has_final = c.at(["bodies", name.clone(), "final"]) is .Some(_)
+    let deformed = positions.clone()
+    let stretch = vec(c, ["bodies", name.clone(), "deform"], math.Vec3.splat(1.0))
+    // `rel_flerp` with a weight of one.
+    for i in 0..deformed.len() {
+        let p = deformed[i]
+        deformed[i] = p.add(p.mul(stretch).sub(p))
+    }
+    let shown = deformed.clone()
+    if has_final { shown = points(c.mesh(["bodies", name.clone(), "final"])?) }
+    match source {
+        "BASE" => {}
+        "DEFORM" => { positions = deformed.clone() }
+        "FINAL" => {
+            positions = shown.clone()
+            if has_final { form = c.mesh(["bodies", name.clone(), "final"])? }
+        }
+        _ => fail no("no mesh source '$source'"),
+    }
+    let shape = shape_of(last(own, "collision_shape", "CONVEX_HULL"))?
+    let b = sim.rigid.BodyInput {
+        shape, tris: if shape == .Mesh { triangles(form, positions)? } else { [] }, positions: move positions
+        bounds: .Some(sim.rigid.bounds_of(shown)), matrix: matrix(c, "bodies", name, place_at(c, name, 1))?
+    }
+    for f in own {
+        match f.key {
+            "type" => { b.passive = f.text() == "PASSIVE" }
+            "collision_shape" | "mesh_source" => {}
+            "mass" => { b.mass = f.f32() }
+            "friction" => { b.friction = f.f32() }
+            "restitution" => { b.restitution = f.f32() }
+            "use_margin" => { b.use_margin = f.on() }
+            "collision_margin" => { b.margin = f.f32() }
+            "linear_damping" => { b.linear_damping = f.f32() }
+            "angular_damping" => { b.angular_damping = f.f32() }
+            "use_deactivation" => { b.use_deactivation = f.on() }
+            "use_start_deactivated" => { b.use_start_deactivated = f.on() }
+            "deactivate_linear_velocity" => { b.linear_sleep = f.f32() }
+            "deactivate_angular_velocity" => { b.angular_sleep = f.f32() }
+            "kinematic" => { b.kinematic = f.on() }
+            "enabled" => { b.disabled = !f.on() }
+            "collision_collections" => {
+                b.collections = 0
+                for i in 0..f.value.len() { if f.value.at_view(i) is .Some(x) { if x.as_bool() ?? false { b.collections = b.collections | (1u32 << i.to_u32()) } } }
+            }
+            _ => fail no("$name: no setting '${f.key}'"),
+        }
+    }
+    let l = c.numbers(["bodies", name.clone(), "lock_location"])
+    let r = c.numbers(["bodies", name.clone(), "lock_rotation"])
+    if l.len() == 3 { for i in 0..3u64 { b.lock_location[i] = l[i] != 0.0 } }
+    if r.len() == 3 { for i in 0..3u64 { b.lock_rotation[i] = r[i] != 0.0 } }
+    b
+}
+
+/// Where the object's own animation has it. After the last key it stays.
+priv fn place_at(c: parity.port.Case, name: str, frame: u64) -> math.Vec3 {
+    let path = c.numbers(["bodies", name.clone(), "path"])
+    if path.is_empty() { return vec(c, ["bodies", name.clone(), "loc"], math.Vec3.ZERO) }
+    let i = std.num.min(frame - 1, path.len() / 3 - 1) * 3
+    math.Vec3 { x: path[i], y: path[i + 1], z: path[i + 2] }
+}
+
+priv const LIMITS: [str; 6] = ["lin_x", "lin_y", "lin_z", "ang_x", "ang_y", "ang_z"]
+priv const SPRINGS: [str; 6] = ["x", "y", "z", "ang_x", "ang_y", "ang_z"]
+
+priv fn joint(c: parity.port.Case, name: str, names: [str]) -> sim.rigid.ConstraintInput fails { parity.port.Refused } {
+    let own = settings(c, "joints", name)
+    let a = c.text(["joints", name.clone(), "object1"], "")
+    let b = c.text(["joints", name.clone(), "object2"], "")
+    let .Some(first) = names.find_index({ n => n == a }) else { fail no("$name: no body '$a'") }
+    let .Some(second) = names.find_index({ n => n == b }) else { fail no("$name: no body '$b'") }
+    let start = if c.text(["subject"], "") == name { c.feature().split(".")[1].clone() } else { "" }
+    let j = sim.rigid.ConstraintInput {
+        kind: kind_of(last(own, "type", start))?, a: first, b: second
+        matrix: matrix(c, "joints", name, vec(c, ["joints", name.clone(), "loc"], math.Vec3.ZERO))?
+    }
+    for f in own {
+        match f.key {
+            "type" => {}
+            "enabled" => { j.enabled = f.on() }
+            "disable_collisions" => { j.disable_collisions = f.on() }
+            "use_breaking" => { j.use_breaking = f.on() }
+            "breaking_threshold" => { j.breaking_threshold = f.f32() }
+            "use_override_solver_iterations" => { j.use_override_solver_iterations = f.on() }
+            "solver_iterations" => { j.solver_iterations = f.i32() }
+            "spring_type" => { j.use_old_springs = f.text() == "SPRING1" }
+            "use_motor_lin" => { j.use_motor_lin = f.on() }
+            "use_motor_ang" => { j.use_motor_ang = f.on() }
+            "motor_lin_target_velocity" => { j.motor_lin_target_velocity = f.f32() }
+            "motor_lin_max_impulse" => { j.motor_lin_max_impulse = f.f32() }
+            "motor_ang_target_velocity" => { j.motor_ang_target_velocity = f.f32() }
+            "motor_ang_max_impulse" => { j.motor_ang_max_impulse = f.f32() }
+            _ => {
+                let known = false
+                for i in 0..6u64 {
+                    if f.key == "use_limit_${LIMITS[i]}" { j.use_limit[i] = f.on(); known = true }
+                    if f.key == "limit_${LIMITS[i]}_lower" { j.lower[i] = f.f32(); known = true }
+                    if f.key == "limit_${LIMITS[i]}_upper" { j.upper[i] = f.f32(); known = true }
+                    if f.key == "use_spring_${SPRINGS[i]}" { j.use_spring[i] = f.on(); known = true }
+                    if f.key == "spring_stiffness_${SPRINGS[i]}" { j.stiffness[i] = f.f32(); known = true }
+                    if f.key == "spring_damping_${SPRINGS[i]}" { j.damping[i] = f.f32(); known = true }
+                }
+                if !known { fail no("$name: no setting '${f.key}'") }
+            }
+        }
+    }
+    j
+}
+
+priv fn world(c: parity.port.Case) -> sim.rigid.Settings fails { parity.port.Refused } {
+    let s = sim.rigid.Settings { gravity: vec(c, ["world", "gravity"], math.Vec3 { x: 0.0, y: 0.0, z: -9.81 }) }
+    for f in fields(c, ["world"]) {
+        match f.key {
+            "gravity" => {}
+            "fps" => { s.fps = f.f32() }
+            "time_scale" => { s.time_scale = f.f32() }
+            "substeps_per_frame" => { s.substeps_per_frame = f.i32().to_u32() }
+            "solver_iterations" => { s.solver_iterations = f.i32() }
+            "use_split_impulse" => { s.use_split_impulse = f.on() }
+            _ => fail no("no world setting '${f.key}'"),
+        }
+    }
+    s
+}
+
+/// Row by row.
+priv fn put(mut out: Vec<f32>, m: math.Mat4) {
+    let (a, b, c, d) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis)
+    for x in [a.x, b.x, c.x, d.x, a.y, b.y, c.y, d.y, a.z, b.z, c.z, d.z, a.w, b.w, c.w, d.w] { out.push(x) }
+}
+
+/// `physics.RIGID_BODY` and every `rigid_constraint.*`.
+pub fn rigid(c: parity.port.Case, mut out: parity.port.Answers) fails { parity.port.Refused } {
+    let names: Vec<str> = []
+    let whole: Vec<str> = []
+    for f in fields(c, ["bodies"]) {
+        let up = c.text(["bodies", f.key.clone(), "part_of"], "")
+        if !up.is_empty() && last(settings(c, "bodies", up), "collision_shape", "") != "COMPOUND" { continue }
+        names.push(f.key.clone())
+        whole.push(up)
+    }
+    let bodies: Vec<sim.rigid.BodyInput> = []
+    for i in 0..names.len() {
+        let b = body(c, names[i])?
+        if !whole[i].is_empty() {
+            let .Some(up) = names.find_index({ n => n == whole[i] }) else { fail no("${names[i]}: no body '${whole[i]}'") }
+            // A parent that is only moved leaves both products of matrices exact.
+            if !c.numbers(["bodies", whole[i].clone(), "quat"]).is_empty() || !c.numbers(["bodies", whole[i].clone(), "scale"]).is_empty() {
+                fail no("${whole[i]}: a compound with parts starts unturned and unscaled")
+            }
+            b.parent = .Some(up)
+            b.matrix_local = b.matrix
+            b.matrix = math.Mat4.from_translation(place_at(c, whole[i], 1)).mul(b.matrix)
+        }
+        bodies.push(move b)
+    }
+    let joints: Vec<sim.rigid.ConstraintInput> = []
+    for f in fields(c, ["joints"]) { joints.push(joint(c, f.key, names)?) }
+    let matrices = [b.matrix for b in bodies]
+    let n = names.len()
+    let about = world(c)?
+    let r = sim.rigid.Rigid.new(about, move bodies, joints) catch { e => fail no("refused: ${std.text.show(e)}") }
+    let shown: Vec<Vec<f32>> = [[] for _ in 0..n]
+    for i in 0..n { put(mut shown[i], matrices[i]) }
+    for frame in 2..c.number(["frames"], 1.0).to_u64() + 1 {
+        for i in 0..n { if whole[i].is_empty() { matrices[i] = matrix(c, "bodies", names[i], place_at(c, names[i], frame))? } }
+        let stepped = try r.step(sim.rigid.Frame { matrices, deformed: [] }) { _, _, _ => math.Vec3.ZERO }
+        if stepped is .Err(e) { fail no("refused: ${std.text.show(e)}") }
+        for i in 0..n { put(mut shown[i], if r.is_moved(i) { r.pose(i).matrix(matrices[i]) } else { matrices[i] }) }
+    }
+    for i in 0..n { if whole[i].is_empty() { out.transforms("matrix ${names[i]}", shown[i]) } }
+}

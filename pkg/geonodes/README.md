@@ -64,6 +64,8 @@ Two things that surprise:
 {"driver": "./../geonodes_check/oracle.py:tree", "feature": "node.GeometryNodeGroup"}
 ```
 
+`oracle.py:modifier` puts the tree on an object as its Geometry Nodes modifier.
+
 `oracle.py:node` is the driver `node` with every kind of geometry as input: `{"curves": [..], "offsets": [..]}`, points, Grease Pencil layers, instances and joins of them. It describes them at its top.
 
 To see values on edges, curves, instances or layers, read them with Sample Index in a tree. Blender looks for the nearest element with Embree, so Sample Nearest is only comparable where one element is clearly the nearest.
@@ -72,9 +74,17 @@ The driver `node` reads back only the letters from space to `~`. Compare other t
 
 ## Not here yet
 
-`pkg/core` has no fonts and sounds yet, so the nodes that take any type (Compare, the switches, most list and bundle nodes) are checked on every type but those and images. Integer Vector (`FunctionNodeInputIntVector`) has no check, because nothing in a geometry tree takes its output.
+Of the 132 features of the unit `geometry-core` these seven do not count:
 
-Curve normals are zero. Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. Viewer, Duplicate Elements, Transfer Attributes, Geometry Materials and Field to Grid are not written.
+| Node | Why |
+|---|---|
+| Frame, Comment | They do nothing, so a check of them has no effect. The nodes are there. |
+| Integer Vector | Nothing in a geometry tree takes its output. |
+| Viewer | It has no output; what it shows only reaches the editors. Not written. |
+| Field to Grid | `pkg/core` has no volumes with grids. Not written. |
+| Group in shader and texture trees | They run in `pkg/shade` and in the old textures, not here. |
+
+Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. The modifier has no baking: `bake_target` and `bake_directory` are only kept. Where many elements are equally near, Sample Nearest can take another one than Embree does.
 
 ## What is here
 
@@ -91,5 +101,6 @@ Curve normals are zero. Transform Geometry leaves Grease Pencils where they are,
 | `nodes/lists.blood`, `nodes/bundles.blood` | `node_geo_*list*.cc`, `node_geo_*bundle*.cc`, `node_geo_closure.cc`, `geometry_nodes_bundle.cc` |
 | `join.blood` | `join_geometries.cc` |
 | `elements.blood` | `mesh_copy_selection.cc`, `separate_geometry.cc`, `reorder.cc` |
-| `normals.blood` | `mesh_normals.cc` |
+| `normals.blood`, `curve_data.blood` | `mesh_normals.cc`, `geometry_component_curves.cc` |
+| `nodes/duplicate.blood`, `nodes/transfer.blood` | `node_geo_duplicate_elements.cc`, `node_geo_transfer_attributes.cc` |
 | `modifier.blood` | `MOD_nodes.cc` |

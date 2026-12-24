@@ -1,6 +1,12 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Rendering
 
+## Orrery: an operator-only scene
+
+From a fresh startup scene, run `out/blood-blender script pkg/render/examples/orrery.jsonl`. The same lines are operator calls for MCP. The last one writes `orrery.png` in the current directory at 1280×800 and 96 samples. For a draft, set `render.resolution_percentage` to 25 and `samples` to 4. For the reference, run `blender -b --python-exit-code 1 -P pkg/render/tools/orrery.py -- orrery-cycles.png`. The Blender script reads the same commands, not the Blood render.
+
+`data.new_shader` creates a reusable `NodeTree`. Give each node a name and a Blender `type`, optional `inputs` and `outputs` keyed by socket identifier, and `settings` for properties like `distribution`. Each link is `[source, output, destination, input]`. `data.new` or `data.set` binds the result with `"node_tree":"NodeTree/Name"` on a material, world or light. For a new mesh use `object.material_slot_add`, then set `material_slots[0].link` to `OBJECT` and `material_slots[0].material` to `Material/Name`. The authoring operator checks node and socket identifiers before inserting the tree. Shading options and external image names are resolved at render time.
+
 ## Window and MCP
 
 Call `render.register(mut registry)` once before constructing `ops.Session`. With an active camera, `session.run(ops.Call { id: "render.render" })` renders the active view layer at its document resolution. Use `run_with_files` for `images` (paths matching the Image Texture nodes) or `write_still: true` plus `filepath`. `render.result(context)` borrows a `core.Value` with `width`, `height`, `samples`, `mime_type` and base64 `data`. `render.result_png(context)` returns the PNG bytes. Render Result is editor state, not a change to the document or undo stack.
@@ -15,7 +21,9 @@ For interactive rendering use `render.Job.start(mut context, request, move image
 
 `render.Library` implements `trace.Materials` with `shade` programs. Build a material with `Library.tree` for a `core.NodeTree`, or `Library.compile` for a `shade.Graph`. Add materials in shader-slot order, then assign `scene.shaders = library.shaders()`. `combined` returns scene-linear premultiplied RGBA in a `pixels.Buffer`. `display` and `png` produce straight display pixels, Standard or Raw, with exposure in stops.
 
-`Image.png` decodes a texture with `pixels.png`. Add the image to `Library.images` under the name in the image node's `image` setting, before compiling. Flat image and equirectangular environment lookups use `pixels.interp`; byte sRGB textures are decoded after interpolation, as in Cycles. No UDIM, texture mipmaps, OSL, or nested image-driven coordinates. Subsurface is approximated as diffuse; ray portals and legacy OSL ramps are unsupported.
+`Image.png` decodes a PNG texture. Add the image to `Library.images` under the name in the image node's `image` setting before compiling. Flat, blended box, sphere and tube image projections and equirectangular and mirror-ball environments use `pixels.interp`. The live checks exercise all 72 projection, interpolation and extension combinations on a tilted surface and a world. Byte sRGB textures are decoded after interpolation, as in Cycles. No UDIM, texture mipmaps, OSL, or nested image-driven coordinates. Subsurface is approximated as diffuse; ray portals and legacy OSL ramps are unsupported.
+
+Ambient Occlusion and Bevel run against the render BVH. AO supports both outputs, inside rays and object-local queries. Bevel samples the current object's triangles with the Cycles cubic radius distribution and combines their normals. `tools/shaders.py` tests the nodes on a cube with a smaller occluder, including local inside AO. These nodes need a render context and are not available in standalone `shade` programs.
 
 ## Compare an actual Blender scene
 
