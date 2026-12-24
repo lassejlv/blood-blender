@@ -3,7 +3,8 @@
 
 `sweep`: `RigidBodyWorld.convex_sweep_test` with bodies of every convex shape in a small scene.
 `volume`: what "Calculate Mass" uses, as masses at a density of one. `fields`: bodies pushed by
-force fields. `posed`: the matrices of objects that bodies move."""
+force fields. `posed`: the matrices of objects that bodies move. `sources`: bodies whose base, deformed
+and final meshes differ, the last of the hulls with a flat final one."""
 import os
 import random
 import sys
@@ -85,4 +86,15 @@ w.body(box(9, 9, 0.5), kind="PASSIVE", shape="BOX", loc=(0, 0, -2))
 for i in range(3):
     w.body(box(0.4, 0.3, 0.5), loc=(1.5 * i, 0, 0.5 * i), rot=(0.5 * i, 0.4, 0.2 * i), scale=(1 + 0.3 * i, 0.8, 1.7))
 w.run(fix, matrices=True)
+
+w = Scene("sources", 40)
+w.body(box(9, 9, 0.5), kind="PASSIVE", shape="BOX", loc=(0, 0, -2), rot=(0.1, 0.05, 0))
+base, final = ico(0.4, 1), cone(0.5, 0.2, 0.6, 4)
+wide = [(2 * x, y, 0.5 * z) for x, y, z in base[0]]
+for i, shape in enumerate(["BOX", "SPHERE", "CONVEX_HULL", "MESH"]):
+    for j, source in enumerate(["BASE", "DEFORM", "FINAL"]):
+        w.body(base, deform=wide, final=final, loc=(2 * i - 3, 2 * j - 2, 0), rot=(0.4, 0.3, 0.1), shape=shape,
+               mesh_source=source)
+w.body(base, deform=wide, final=plane(0.4), loc=(5, 0, 0), rot=(0.4, 0.3, 0.1), mesh_source="BASE")
+w.run(fix, keep=3)
 fix.save("tests/data/rigid_more.fix")

@@ -13,6 +13,7 @@ let p = r.pose(0)
 | `Settings` | gravity, frame rate, speed, substeps, solver iterations, split impulse | `RigidBodyWorld` |
 | `BodyInput`, `CollisionShape` | one body with its mesh and settings, Blender's defaults | `RigidBodyOb` |
 | `ConstraintInput`, `ConstraintType` | point, hinge, slider, piston, generic, generic spring (both kinds), fixed, motor; limits, springs, breaking, own solver iterations | `RigidBodyCon` |
+| `Bounds`, `bounds_of` | the box around an object's final mesh, which sizes every shape but hull and mesh | `BKE_object_boundbox_get` |
 | `Rigid.new` | builds the world | `rigidbody_update_simulation(rebuild)` |
 | `Rigid.step` | one frame; the closure answers what force fields do, once every substep | `BKE_rigidbody_do_simulation` |
 | `Rigid.pose`, `Pose.matrix`, `is_moved` | where the body is, as location and quaternion or as `object_to_world` | `BKE_rigidbody_sync_transforms` |
@@ -33,7 +34,7 @@ Equal to Blender to the last bit of the f64 transforms inside Bullet, in every f
 | `rigid_meshes` | seven shapes on a hilly mesh, a moving torus on box, hull, sphere and torus, compounds, animated bodies, sizes, margins, a deforming mesh | 40 to 60, every second |
 | `rigid_world` | a stack of 8 (120 frames), 14 dominoes (150), a pile of 42 mixed bodies (120), sleeping, friction and restitution, split impulse, collections, locked axes | every third to twentieth |
 | `rigid_constraints` | pendulums (100 frames), limits of every kind (80), springs of both kinds (80), motors (60), a bridge of 12 planks (100), a wall that breaks (70) | every third to sixth |
-| `rigid_more` | bodies in force fields through `sim.effect` (50), object matrices (30, every one), 140 sweeps, 32 volumes | |
+| `rigid_more` | bodies in force fields through `sim.effect` (50), object matrices (30, every one), base, deformed and final meshes (40), 140 sweeps, 32 volumes | |
 
 Two things can still part a long run from Blender's:
 
