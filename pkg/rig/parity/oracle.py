@@ -3,6 +3,10 @@
 import bpy
 import items
 import drivers
+from types import SimpleNamespace
+from bl_operators import bone_selection_sets
+
+clipboard = SimpleNamespace(clipboard="")
 
 
 def state(ob, table):
@@ -26,12 +30,18 @@ def state(ob, table):
             add(getattr(o, k))
 
     record(a, 'armature')
+    add(ob.active_selection_set)
+    for group in ob.selection_sets:
+        add([group.name, group.is_selected, ",".join(b.name for b in group.bone_ids)])
+    if clipboard.clipboard:
+        add(clipboard.clipboard)
     add(a.collections.active_index)
     for col in a.collections_all:
         record(col, 'collection')
         add(col.parent.name if col.parent else "")
     for b in bones:
         record(b, 'bone')
+        add(b.color.palette)
         add(b.parent.name if b.parent else "")
         add(",".join(sorted(c.name for c in b.collections)))
         if edit:
@@ -41,6 +51,7 @@ def state(ob, table):
             p = ob.pose.bones[b.name]
             add([b.head_local, b.tail_local, b.matrix_local])
             record(p, 'pose')
+            add(p.color.palette)
             add([p.head, p.tail, p.matrix])
             for constraint in p.constraints:
                 record(constraint, 'ik')
@@ -49,6 +60,28 @@ def state(ob, table):
 
 
 def invoke(id, props):
+    if id == "palette":
+        ob = bpy.context.object
+        bone = ob.data.edit_bones.active if ob.mode == 'EDIT' else bpy.context.active_pose_bone
+        bone.color.palette = "THEME05"
+        return
+    if id == "keying":
+        keyset = bpy.context.scene.keying_sets.new(idname="Group", name="Group")
+        keyset.paths.add(bpy.context.object, 'pose.bones["Target"].location')
+        bpy.context.scene.keying_sets.active = keyset
+        return
+    if id in ("pose.selection_set_copy", "pose.selection_set_paste"):
+        ctx = SimpleNamespace(object=bpy.context.object, window_manager=clipboard)
+        op = getattr(bone_selection_sets, "POSE_OT_" + id.split(".")[1])
+        op.execute(SimpleNamespace(report=lambda *_: None), ctx)
+        return
+    if id == "channels":
+        b = bpy.context.object.pose.bones[props["name"]]
+        for attr, value in props.items():
+            if attr != "name":
+                setattr(b, attr, value)
+        bpy.context.view_layer.update()
+        return
     if id == "collection":
         for name, value in props.items():
             setattr(bpy.context.object.data.collections.active, name, value)
@@ -78,6 +111,7 @@ def invoke(id, props):
 
 
 def check(case, w):
+    clipboard.clipboard = ""
     table = items.read(case["fields"])
     bpy.context.scene.cursor.location = (0, 0, 0)
     bpy.ops.object.armature_add(enter_editmode=True)
@@ -97,6 +131,14 @@ def check(case, w):
             invoke(case["feature"].removeprefix("op."), case.get("props", {}))
     else:
         invoke(case.get("call", case["feature"].removeprefix("op.")), case.get("props", {}))
+    for id, props in case.get("after", []):
+        invoke(id, props)
     names, numbers = state(ob, table)
+    if case["feature"] == "op.armature.separate":
+        for other in bpy.context.scene.objects:
+            if other != ob and other.type == 'ARMATURE':
+                more, values = state(other, table)
+                names.extend(more)
+                numbers.extend(values)
     return {"out": {"names": items.text(names), "state": items.values(numbers, w)},
             "changed": before != (names, numbers)}
