@@ -25,8 +25,12 @@ PY
     xcodebuild -version
     xcrun --sdk macosx --show-sdk-version
     "$BLOOD_CC" --version
-    tools/wire/wire
+    if [[ ! -f pkg/wired/package.blood ]]; then
+        mkdir -p pkg/wired
+        printf 'Package {\n    name: "wired"\n    version: "0.1.0"\n}\n' > pkg/wired/package.blood
+    fi
     blood pkg fetch
+    tools/wire/wire
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     manifest=tools/viewport_window/package.blood
     if [[ -f app/window.blood ]] || grep -q '"ui.app"' app/package.blood; then
