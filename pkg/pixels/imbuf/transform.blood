@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/imbuf/intern/transform.cc and
+// source/blender/blenlib/intern/math_color_inline.cc (straight/premultiplied bytes).
+
+namespace pixels.imbuf
+
+@derive(Copy, Eq, Show)
+pub enum Filter { Nearest, Bilinear, CubicBSpline, CubicMitchell, Box }
+
+@derive(Copy, Eq, Show)
+pub struct Crop { pub xmin: f32, pub xmax: f32, pub ymin: f32, pub ymax: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum TransformMode { Regular, CropSource(Crop), WrapRepeat }
+
+@derive(Copy)
+struct Region {
+    x0: u64, x1: u64, y0: u64, y1: u64
+    corners: [(f32, f32); 4]
+}
+
+priv fn destination_region(mode: TransformMode, matrix: pixels.comp.Mat3, w: u64, h: u64) -> Region {
+    let r = Region { x0: 0, x1: w, y0: 0, y1: h, corners: [(0.0, 0.0); 4] }
+    if mode is .CropSource(crop) {
+        let inv = matrix.invert()
+        r.x0 = w
+        r.y0 = h
+        r.x1 = 0
+        r.y1 = 0
+        for i in 0..4 {
+            let x = if i == 1 || i == 2 { crop.xmax } else { crop.xmin }
+            let y = if i >= 2 { crop.ymax } else { crop.ymin }
+            let p = inv.point(pixels.interp.c_int(x).to_f32(), pixels.interp.c_int(y).to_f32())
+            r.corners[i] = p
+            let u = pixels.interp.c_int(p.0).to_i64()
+            let v = pixels.interp.c_int(p.1).to_i64()
+            r.x0 = std.num.min(r.x0, std.num.max(0, u - 2).to_u64())
+            r.y0 = std.num.min(r.y0, std.num.max(0, v - 2).to_u64())
+            r.x1 = std.num.max(r.x1, std.num.clamp(u + 2, 0, w.to_i64()).to_u64())
+            r.y1 = std.num.max(r.y1, std.num.clamp(v + 2, 0, h.to_i64()).to_u64())
+        }
+    }
+    r
+}
+
+@inline(always)
+priv fn discard(mode: TransformMode, u: f32, v: f32) -> bool {
+    if mode is .CropSource(r) { return u < r.xmin || u >= r.xmax || v < r.ymin || v >= r.ymax }
+    false
+}
+
+@inline(always)
+priv fn wrap_uv(u: f32, size: u64) -> f32 {
+    let i = pixels.interp.c_int(u.floor()) % size.to_i32()
+    if i < 0 { (i + size.to_i32()).to_f32() } else { i.to_f32() }
+}
+
+@derive(Copy)
+struct Sampling { w: u64, h: u64, c: u64, mode: TransformMode, filter: Filter }
+
+trait Sampler {
+    fn sample_image(src: [Self], s: Sampling, u: f32, v: f32, mut row: [Self], i: u64)
+    fn subsample(src: [Self], s: Sampling, u: f32, v: f32) -> [f32; 4]
+    fn store_premul(mut row: [Self], i: u64, p: [f32; 4])
+    fn cover(mut dst: [Self], i: u64, factor: f32)
+}
+
+@inline(always)
+priv fn rgba(p: [f32; 4], c: u64) -> [f32; 4] {
+    if c == 4 { return p }
+    if c == 1 { return [p[0], p[0], p[0], 1.0] }
+    [p[0], p[1], p[2], 1.0]
+}
+
+impl Sampler for f32 {
+    fn sample_image(src: [f32], s: Sampling, u: f32, v: f32, mut row: [f32], i: u64) {
+        let p = match s.filter {
+            .Nearest => pixels.interp.nearest_border_fl(src, s.w, s.h, s.c, u, v),
+            .Bilinear => {
+                if s.c < 4 && s.mode is .WrapRepeat {
+                    pixels.interp.bilinear_wrap_fl(src, s.w, s.h, s.c, u, v)
+                } else { pixels.interp.bilinear_fl(src, s.w, s.h, s.c, u, v) }
+            },
+            .CubicBSpline => pixels.interp.cubic_bspline_fl(src, s.w, s.h, s.c, u, v),
+            .CubicMitchell => pixels.interp.cubic_mitchell_fl(src, s.w, s.h, s.c, u, v),
+            .Box => return,
+        }
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array(rgba(p, s.c)), mut row, i)
+    }
+
+    fn subsample(src: [f32], s: Sampling, u: f32, v: f32) -> [f32; 4] {
+        rgba(pixels.interp.nearest_border_fl(src, s.w, s.h, s.c, u, v), s.c)
+    }
+
+    fn store_premul(mut row: [f32], i: u64, p: [f32; 4]) {
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array(p), mut row, i)
+    }
+
+    fn cover(mut dst: [f32], i: u64, factor: f32) {
+        for k in 0..4 { dst[i + k] *= factor }
+    }
+}
+
+@inline(always)
+priv fn unit_byte(x: f32) -> u8 {
+    if x <= 0.0 { 0 } else if x > 1.0 - 0.5 / 255.0 { 255 } else { (x * 255.0 + 0.5).to_u8() }
+}
+
+impl Sampler for u8 {
+    fn sample_image(src: [u8], s: Sampling, u: f32, v: f32, mut row: [u8], i: u64) {
+        let p = match s.filter {
+            .Nearest => pixels.interp.nearest_border_byte(src, s.w, s.h, u, v),
+            .Bilinear => pixels.interp.bilinear_byte(src, s.w, s.h, u, v),
+            .CubicBSpline => pixels.interp.cubic_bspline_byte(src, s.w, s.h, u, v),
+            .CubicMitchell => pixels.interp.cubic_mitchell_byte(src, s.w, s.h, u, v),
+            .Box => return,
+        }
+        for k in 0..4 { row[i + k] = p[k] }
+    }
+
+    fn subsample(src: [u8], s: Sampling, u: f32, v: f32) -> [f32; 4] {
+        let p = pixels.interp.nearest_border_byte(src, s.w, s.h, u, v)
+        let a = p[3].to_f32() * (1.0 / 255.0)
+        let f = a * (1.0 / 255.0)
+        [p[0].to_f32() * f, p[1].to_f32() * f, p[2].to_f32() * f, a]
+    }
+
+    fn store_premul(mut row: [u8], i: u64, p: [f32; 4]) {
+        let inv = if p[3] == 0.0 || p[3] == 1.0 { 1.0f32 } else { 1.0 / p[3] }
+        for k in 0..3 { row[i + k] = unit_byte(p[k] * inv) }
+        row[i + 3] = unit_byte(p[3])
+    }
+
+    fn cover(mut dst: [u8], i: u64, factor: f32) {
+        dst[i + 3] = (dst[i + 3].to_f32() * factor).to_u8()
+    }
+}
+
+priv fn sample_count(x: f32, y: f32) -> u64 {
+    std.f32.clamp((x * x + y * y).sqrt().round(), 2.0, 100.0).to_u64()
+}
+
+priv fn box_row<T: Sampler>(src: [T], s: Sampling, m: [f32; 9], r: Region, y: f32, mut row: [T]) {
+    let nx = sample_count(m[0], m[1])
+    let ny = sample_count(m[3], m[4])
+    let inv = std.simd.f32x4.splat(1.0 / (nx * ny).to_f32())
+    let ux = m[0] / nx.to_f32()
+    let vx = m[1] / nx.to_f32()
+    let uy = m[3] / ny.to_f32()
+    let vy = m[4] / ny.to_f32()
+    let start_u = m[6] + y * m[3]
+    let start_v = m[7] + y * m[4]
+    for x in r.x0..r.x1 {
+        let u0 = start_u + x.to_f32() * m[0]
+        let v0 = start_v + x.to_f32() * m[1]
+        let acc = std.simd.f32x4.splat(0.0)
+        for j in 0..ny {
+            let dy = j.to_f32() + 0.5
+            for i in 0..nx {
+                let dx = i.to_f32() + 0.5
+                let u = u0 + (dx * ux + dy * uy)
+                let v = v0 + (dx * vx + dy * vy)
+                if discard(s.mode, u, v) { continue }
+                if s.mode is .WrapRepeat { u = wrap_uv(u, s.w); v = wrap_uv(v, s.h) }
+                acc = acc + std.simd.f32x4.from_array(Sampler.subsample(src, s, u, v))
+            }
+        }
+        Sampler.store_premul(mut row, x * 4, std.simd.f32x4.to_array(acc * inv))
+    }
+}
+
+priv fn sample_row<T: Sampler>(src: [T], s: Sampling, m: [f32; 9], r: Region, y: f32, mut row: [T]) {
+    let start_u = m[6] + m[0] * 0.5 + m[3] * 0.5 + y * m[3]
+    let start_v = m[7] + m[1] * 0.5 + m[4] * 0.5 + y * m[4]
+    for x in r.x0..r.x1 {
+        let u = start_u + x.to_f32() * m[0]
+        let v = start_v + x.to_f32() * m[1]
+        if discard(s.mode, u, v) { continue }
+        if s.mode is .WrapRepeat { u = wrap_uv(u, s.w); v = wrap_uv(v, s.h) }
+        if !(s.filter is .Nearest) { u -= 0.5; v -= 0.5 }
+        Sampler.sample_image(src, s, u, v, mut row, x * 4)
+    }
+}
+
+priv fn edge_aa<T: Sampler>(mut dst: [T], w: u64, h: u64, r: Region) {
+    for line in 0..4 {
+        let a = r.corners[line]
+        let b = r.corners[(line + 1) % 4]
+        let dx = b.0 - a.0
+        let dy = b.1 - a.1
+        let length = std.f32.max(dx.abs(), dy.abs())
+        if length < 1.0 { continue }
+        let steep = length == dy.abs()
+        let minor = if steep { dx } else { dy }
+        let start = if steep { a.0 } else { a.1 }
+        if minor.abs() < 0.000001 && (start - start.round()).abs() < 0.01 { continue }
+        dx /= length
+        dy /= length
+        for i in 0..length.ceil().to_u64() {
+            let u = a.0 + i.to_f32() * dx
+            let v = a.1 + i.to_f32() * dy
+            let x = pixels.interp.c_int(u)
+            let y = pixels.interp.c_int(v)
+            if x < 0 || y < 0 || x.to_u64() >= w || y.to_u64() >= h { continue }
+            let cv = if steep { (x.to_f32() - u).abs() } else { (y.to_f32() - v).abs() }
+            if (steep && dy < 0.0) || (!steep && dx > 0.0) { cv = 1.0 - cv }
+            cv = std.f32.clamp(cv, 0.0, 1.0)
+            Sampler.cover(mut dst, (y.to_u64() * w + x.to_u64()) * 4, cv * cv)
+        }
+    }
+}
+
+priv fn scanlines<T: Sampler + std.Portable>(
+    src: [T], s: Sampling, matrix: pixels.comp.Mat3, w: u64, h: u64, mut dst: Vec<T>,
+) needs { std.tasks.Tasks } {
+    assert s.w > 0 && s.h > 0 && w > 0 && h > 0
+    let r = destination_region(s.mode, matrix, w, h)
+    if r.y1 > r.y0 && r.x1 > r.x0 {
+        let rows = dst.slice_mut(r.y0 * w * 4, r.y1 * w * 4)
+        std.tasks.par_for_chunks_mut(mut rows, w * 4) { j, mut row =>
+            let y = (j + r.y0).to_f32()
+            if s.filter is .Box { box_row(src, s, matrix.m, r, y, mut row) }
+            else { sample_row(src, s, matrix.m, r, y, mut row) }
+        }
+    }
+    if s.mode is .CropSource(_) && !(s.filter is .Nearest) { edge_aa(mut dst, w, h, r) }
+}
+
+/// IMB_transform. `matrix` maps destination to source pixel space. The caller provides
+/// the RGBA destination; cropped pixels can retain their previous values. For Box on
+/// fewer than four channels, expand like other filters instead of reading unused lanes.
+pub fn transform(src: pixels.Buffer, mut dst: pixels.Buffer, mode: TransformMode, filter: Filter, matrix: pixels.comp.Mat3) needs { std.tasks.Tasks } {
+    assert src.channels >= 1 && src.channels <= 4 && dst.channels == 4
+    let s = Sampling { w: src.w, h: src.h, c: src.channels, mode, filter }
+    scanlines(src.data, s, matrix, dst.w, dst.h, mut dst.data)
+}
+
+pub fn transform_byte(src: pixels.raster.Bytes, mut dst: pixels.raster.Bytes, mode: TransformMode, filter: Filter, matrix: pixels.comp.Mat3) needs { std.tasks.Tasks } {
+    assert src.channels == 4 && dst.channels == 4
+    let s = Sampling { w: src.w, h: src.h, c: 4, mode, filter }
+    scanlines(src.data, s, matrix, dst.w, dst.h, mut dst.data)
+}

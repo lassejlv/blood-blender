@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/imbuf/intern/scaling.cc.
+
+namespace pixels.imbuf
+
+@derive(Copy, Eq, Show)
+pub enum ScaleFilter { Nearest, Bilinear, Box }
+
+trait Component {
+    fn read_component(src: [Self], i: u64) -> f32
+    fn write_component(mut dst: [Self], i: u64, value: f32)
+    fn scale_bilinear(src: [Self], w: u64, h: u64, c: u64, u: f32, v: f32, mut dst: [Self], i: u64)
+}
+
+impl Component for f32 {
+    fn read_component(src: [f32], i: u64) -> f32 { src[i] }
+    fn write_component(mut dst: [f32], i: u64, value: f32) { dst[i] = value }
+    fn scale_bilinear(src: [f32], w: u64, h: u64, c: u64, u: f32, v: f32, mut dst: [f32], i: u64) {
+        let p = pixels.interp.bilinear_fl(src, w, h, c, u, v)
+        for k in 0..c { dst[i + k] = p[k] }
+    }
+}
+
+impl Component for u8 {
+    fn read_component(src: [u8], i: u64) -> f32 { src[i].to_f32() }
+    fn write_component(mut dst: [u8], i: u64, value: f32) { dst[i] = std.f32.clamp(value.round(), 0.0, 255.0).to_u8() }
+    fn scale_bilinear(src: [u8], w: u64, h: u64, c: u64, u: f32, v: f32, mut dst: [u8], i: u64) {
+        let p = pixels.interp.bilinear_byte(src, w, h, u, v)
+        for k in 0..c { dst[i + k] = p[k] }
+    }
+}
+
+/// One position in the running box filter. Build once per dimension so that columns
+/// can be evaluated in parallel without changing Blender's f32 accumulation order.
+@derive(Copy)
+struct Span { a: u64, b: u64, left: f32, right: f32 }
+
+struct Axis { spans: Vec<Span>, inv: f32 }
+
+priv fn axis(size: u64, count: u64) -> Axis {
+    let spans: Vec<Span> = Vec.with_capacity(count)
+    if count < size {
+        let add = (size.to_f32() - 0.01) / count.to_f32()
+        let sample: f32 = 0.0
+        let pos: u64 = 0
+        for _ in 0..count {
+            let left = sample
+            let a = pos
+            sample += add
+            while sample >= 1.0 { sample -= 1.0; pos += 1 }
+            spans.push(Span { a, b: std.num.min(pos, size - 1), left, right: sample })
+            pos += 1
+            sample -= 1.0
+        }
+        return Axis { spans: move spans, inv: 1.0 / add }
+    }
+    let add = (size.to_f32() - 0.001) / count.to_f32()
+    let sample = -0.5 + add * 0.5
+    let a: u64 = 0
+    let b = std.num.min(1, size - 1)
+    let pos: u64 = if size > 2 { 2 } else { 0 }
+    for _ in 0..count {
+        if sample >= 1.0 {
+            sample -= 1.0
+            a = b
+            b = pos
+            if pos + 1 < size { pos += 1 }
+        }
+        spans.push(Span { a, b, left: 0.0, right: std.f32.max(sample, 0.0) })
+        sample += add
+    }
+    Axis { spans: move spans, inv: 0.0 }
+}
+
+@inline(always)
+priv fn box_value<T: Component>(src: [T], base: u64, step: u64, s: Span, inv: f32) -> f32 {
+    let first = base + s.a * step
+    let last = base + s.b * step
+    if inv == 0.0 {
+        let a = Component.read_component(src, first)
+        if first == last { return a }
+        return a + s.right * (Component.read_component(src, last) - a)
+    }
+    let sum = if s.a == 0 { -0.0f32 } else { -Component.read_component(src, first - step) * s.left }
+    let i = first
+    while i < last { sum += Component.read_component(src, i); i += step }
+    (sum + s.right * Component.read_component(src, last)) * inv
+}
+
+priv fn box_passes<T: Component + std.Portable>(
+    src: [T], w: u64, h: u64, c: u64, width: u64, height: u64, stride: u64, mut tmp: [T], mut dst: [T],
+) needs { std.tasks.Tasks } {
+    assert w > 0 && h > 0 && c >= 1 && c <= 4 && width > 0 && height > 0
+    let pitch = if stride == 0 { w } else { stride }
+    assert pitch >= w && src.len() >= ((h - 1) * pitch + w) * c
+    let horizontal = axis(w, width)
+    let vertical = axis(h, height)
+    let line = width * c
+    std.tasks.par_for_chunks_mut(mut tmp, line) { y, mut row =>
+        for x in 0..width {
+            let s = horizontal.spans[x]
+            for k in 0..c {
+                let v = box_value(src, y * pitch * c + k, c, s, horizontal.inv)
+                Component.write_component(mut row, x * c + k, v)
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut dst, line) { y, mut row =>
+        let s = vertical.spans[y]
+        for i in 0..line {
+            let v = box_value(tmp, i, line, s, vertical.inv)
+            Component.write_component(mut row, i, v)
+        }
+    }
+}
+
+/// IMB_scale_box. `stride` is in pixels, zero for contiguous rows. Unlike `scale`,
+/// both passes run even when neither dimension changes.
+pub fn scale_box(src: [f32], w: u64, h: u64, c: u64, width: u64, height: u64, stride: u64 = 0) -> pixels.Buffer needs { std.tasks.Tasks } {
+    let tmp: Vec<f32> = Vec.filled(width * h * c, 0.0)
+    let out = pixels.Buffer.new(width, height, c)
+    box_passes(src, w, h, c, width, height, stride, mut tmp, mut out.data)
+    out
+}
+
+pub fn scale_box_byte(src: [u8], w: u64, h: u64, width: u64, height: u64, stride: u64 = 0) -> pixels.raster.Bytes needs { std.tasks.Tasks } {
+    let tmp: Vec<u8> = Vec.filled(width * h * 4, 0)
+    let out = pixels.raster.Bytes { w: width, h: height, channels: 4, data: Vec.filled(width * height * 4, 0) }
+    box_passes(src, w, h, 4, width, height, stride, mut tmp, mut out.data)
+    out
+}
+
+priv fn resize<T: Component + std.Copy + std.Portable>(
+    src: [T], w: u64, h: u64, c: u64, width: u64, height: u64, nearest: bool, mut dst: [T],
+) needs { std.tasks.Tasks } {
+    let sx = ((w << 16) + width / 2) / width
+    let sy = ((h << 16) + height / 2) / height
+    let fx = w.to_f32() / width.to_f32()
+    let fy = h.to_f32() / height.to_f32()
+    std.tasks.par_for_chunks_mut(mut dst, width * c) { y, mut row =>
+        if nearest {
+            let base = std.num.min((y * sy) >> 16, h - 1) * w
+            for x in 0..width {
+                let i = (base + std.num.min((x * sx) >> 16, w - 1)) * c
+                for k in 0..c { row[x * c + k] = src[i + k] }
+            }
+        } else {
+            let v = (y.to_f32() + 0.5) * fy - 0.5
+            for x in 0..width {
+                let u = (x.to_f32() + 0.5) * fx - 0.5
+                Component.scale_bilinear(src, w, h, c, u, v, mut row, x * c)
+            }
+        }
+    }
+}
+
+/// IMB_scale_into_new for a float image with one to four channels.
+pub fn scale(src: pixels.Buffer, width: u64, height: u64, filter: ScaleFilter) -> pixels.Buffer needs { std.tasks.Tasks } {
+    assert src.w > 0 && src.h > 0 && src.channels >= 1 && src.channels <= 4 && width > 0 && height > 0
+    if src.w == width && src.h == height { return src.clone() }
+    if filter is .Box { return scale_box(src.data, src.w, src.h, src.channels, width, height) }
+    let out = pixels.Buffer.new(width, height, src.channels)
+    resize(src.data, src.w, src.h, src.channels, width, height, filter is .Nearest, mut out.data)
+    out
+}
+
+pub fn scale_byte(src: pixels.raster.Bytes, width: u64, height: u64, filter: ScaleFilter) -> pixels.raster.Bytes needs { std.tasks.Tasks } {
+    assert src.w > 0 && src.h > 0 && src.channels == 4 && width > 0 && height > 0
+    if src.w == width && src.h == height { return src.clone() }
+    if filter is .Box { return scale_box_byte(src.data, src.w, src.h, width, height) }
+    let out = pixels.raster.Bytes { w: width, h: height, channels: 4, data: Vec.filled(width * height * 4, 0) }
+    resize(src.data, src.w, src.h, 4, width, height, filter is .Nearest, mut out.data)
+    out
+}
+
+/// IMB_scale: leave storage alone and return false on a no-op.
+pub fn scale_in_place(mut img: pixels.Buffer, width: u64, height: u64, filter: ScaleFilter) -> bool needs { std.tasks.Tasks } {
+    if img.w == width && img.h == height { return false }
+    img = scale(img, width, height, filter)
+    true
+}
+
+pub fn scale_in_place_byte(mut img: pixels.raster.Bytes, width: u64, height: u64, filter: ScaleFilter) -> bool needs { std.tasks.Tasks } {
+    if img.w == width && img.h == height { return false }
+    img = scale_byte(img, width, height, filter)
+    true
+}
