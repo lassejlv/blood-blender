@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Vertex weights from bones: bone heat (Parent, With Automatic Weights) and envelopes.
+//! Ported from editors `armature/meshlaplacian.cc` and `armature/armature_skinning.cc`, blenlib
+//! `math_geom.cc`, and editors `mesh/mesh_mirror.cc`.
+//!
+//! Heat follows Baran and Popovic, "Automatic Rigging and Animation of 3D Characters" (2007): every
+//! point takes heat from the closest bones it can see, and the heat spreads over the surface.
+namespace anim
+
+priv const HEAT_LIMIT_START: f32 = 0.05
+priv const HEAT_LIMIT_END: f32 = 0.025
+priv const HEAT_DISTANCE_EPSILON: f32 = 1e-4
+
+/// A bone, or one segment of a B-Bone, as a source of heat. In world space, as the points are.
+@derive(Copy, Eq, Show)
+pub struct SkinSource { bone: u64, root: [f32; 3], tip: [f32; 3] }
+
+/// What to weight, and how to mirror it. Empty lists stand for everything, and for no mirroring.
+pub struct SkinOptions {
+    /// The bones that get weights. The others still take heat away.
+    selected: Vec<bool> = [],
+    /// The points to change.
+    mask: Vec<bool> = [],
+    /// The point on the other side of each point, -1 for none: `mirror_points`.
+    mirror: Vec<i32> = [],
+    /// The bone on the other side of each bone, -1 for none: `mirror_bones`.
+    flipped: Vec<i32> = [],
+}
+
+/// Weights for every bone: a list as long as there are points, -1 where a point is not in the group. Bones
+/// that got no weights have an empty list.
+pub struct SkinWeights { points: u64 = 0, bones: Vec<Vec<f32>> = [] }
+
+@derive(Eq, Show)
+pub enum SkinError {
+    /// "Bone Heat Weighting: failed to find solution for one or more bones"
+    NoSolution,
+}
+
+/// The weights as vertex groups, with the number of the bone for the group.
+pub fn SkinWeights.groups(w: SkinWeights) -> VertexGroups {
+    let r = VertexGroups { offsets: [0] }
+    for i in 0..w.points {
+        for b in 0..w.bones.len() {
+            if w.bones[b].is_empty() || w.bones[b][i] < 0.0 { continue }
+            r.groups.push(b.to_u32())
+            r.weights.push(w.bones[b][i])
+        }
+        r.offsets.push(r.groups.len().to_u32())
+    }
+    r
+}
+
+/// The sources `add_verts_to_dgroups` makes from the bones that deform. For heat a B-Bone counts once for every
+/// segment, along its rest curve.
+pub fn skin_sources(bones: [Bone], channels: [PoseChannel], to_world: [[f32; 4]; 4], heat: bool) -> Vec<SkinSource> {
+    let r: Vec<SkinSource> = []
+    let joints: Vec<[[f32; 4]; 4]> = []
+    for i in 0..bones.len() {
+        if !bones[i].deform { continue }
+        if !heat || bones[i].segments <= 1 {
+            r.push(SkinSource { bone: i, root: mul_point(to_world, bones[i].arm_head), tip: mul_point(to_world, bones[i].arm_tail) })
+            continue
+        }
+        bbone_spline_matrices(bbone_spline(bones, channels, i, true), false, mut joints)
+        let s = joints.len()
+        while s > 0 {
+            s -= 1
+            let tip = if s + 1 < joints.len() { mul_point(bones[i].arm_mat, col(joints[s + 1], 3)) } else { bones[i].arm_tail }
+            r.push(SkinSource { bone: i, root: mul_point(to_world, mul_point(bones[i].arm_mat, col(joints[s], 3))), tip: mul_point(to_world, tip) })
+        }
+    }
+    r
+}
+
+priv fn heat_before(a: (f32, u32), b: (f32, u32)) -> std.Ordering {
+    if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) }
+}
+
+/// For each bone the one whose name has the other side, -1 for none. A name without a side is its own.
+pub fn mirror_bones(names: [str]) -> Vec<i32> {
+    let by_name: Map<str, i32> = Map.new()
+    for i in 0..names.len() { by_name.insert(names[i].clone(), i.to_i32()) }
+    [by_name.lookup(flip_side_name(name, false)) ?? -1 for name in names]
+}
+/// For each point the one at the same place with X turned around, within 0.00002, -1 for none
+/// (`ED_mesh_mirror_spatial_table_lookup`).
+pub fn mirror_points(co: [math.Vec3]) -> Vec<i32> {
+    let limit: f32 = 0.00002
+    let sorted: Vec<(f32, u32)> = [(co[i].x, i.to_u32()) for i in 0..co.len()]
+    sorted.sort_by { a, b => heat_before(a, b) }
+    let r: Vec<i32> = []
+    for i in 0..co.len() {
+        let x = -co[i].x
+        let lo: u64 = 0
+        let hi = sorted.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sorted[mid].0 < x - limit { lo = mid + 1 } else { hi = mid }
+        }
+        let best = limit * limit
+        let found: i32 = -1
+        while lo < sorted.len() && sorted[lo].0 <= x + limit {
+            let d = lensq3(sub3(v3(co[sorted[lo].1.to_u64()]), [x, co[i].y, co[i].z]))
+            if d < best {
+                best = d
+                found = sorted[lo].1.to_i32()
+            }
+            lo += 1
+        }
+        r.push(found)
+    }
+    r
+}
+
+// Rays.
+
+/// A box of the tree over the triangles. `count` is 0 for a box with two more, at `first` and `first + 1`.
+@derive(Copy)
+priv struct HeatBox { min: [f32; 3], max: [f32; 3], first: u32, count: u32 }
+priv struct HeatTree { boxes: Vec<HeatBox>, order: Vec<u32>, corners: Vec<[[f32; 3]; 3]> }
+
+priv fn heat_grow(mut b: HeatBox, p: [f32; 3]) {
+    for a in 0..3u64 {
+        b.min[a] = minf(b.min[a], p[a])
+        b.max[a] = maxf(b.max[a], p[a])
+    }
+}
+priv fn heat_box(order: [u32], corners: [[[f32; 3]; 3]], first: u64, count: u64) -> HeatBox {
+    let r = HeatBox { min: [1e30, 1e30, 1e30], max: [-1e30, -1e30, -1e30], first: first.to_u32(), count: count.to_u32() }
+    for k in first..first + count { for c in 0..3u64 { heat_grow(mut r, corners[order[k].to_u64()][c]) } }
+    r
+}
+priv fn heat_tree(co: [math.Vec3], tris: [[u32; 3]]) -> HeatTree {
+    let corners: Vec<[[f32; 3]; 3]> = []
+    for t in tris { corners.push([v3(co[t[0].to_u64()]), v3(co[t[1].to_u64()]), v3(co[t[2].to_u64()])]) }
+    let order: Vec<u32> = [i.to_u32() for i in 0..tris.len()]
+    let boxes: Vec<HeatBox> = [heat_box(order, corners, 0, tris.len())]
+    let at: u64 = 0
+    while at < boxes.len() {
+        let b = boxes[at]
+        let first = b.first.to_u64()
+        let count = b.count.to_u64()
+        at += 1
+        if count <= 4 { continue }
+        let axis: u64 = 0
+        for a in 1..3u64 { if b.max[a] - b.min[a] > b.max[axis] - b.min[axis] { axis = a } }
+        let keys: Vec<(f32, u32)> = []
+        for k in first..first + count {
+            let t = order[k]
+            let c = corners[t.to_u64()]
+            keys.push((c[0][axis] + c[1][axis] + c[2][axis], t))
+        }
+        keys.sort_by { x, y => heat_before(x, y) }
+        for k in 0..count { order[first + k] = keys[k].1 }
+        let half = count / 2
+        boxes[at - 1].first = boxes.len().to_u32()
+        boxes[at - 1].count = 0
+        boxes.push(heat_box(order, corners, first, half))
+        boxes.push(heat_box(order, corners, first + half, count - half))
+    }
+    HeatTree { boxes, order, corners }
+}
+
+/// `IsectRayPrecalc`
+priv struct HeatRay { start: [f32; 3], dir: [f32; 3], inverse: [f32; 3], kx: u64, ky: u64, kz: u64, shear: [f32; 3] }
+/// `isect_ray_tri_watertight_v3_precalc`
+priv fn heat_ray(start: [f32; 3], dir: [f32; 3]) -> HeatRay {
+    let x = absf(dir[0])
+    let y = absf(dir[1])
+    let z = absf(dir[2])
+    let kz: u64 = if x > y { if x > z { 0 } else { 2 } } else if y > z { 1 } else { 2 }
+    let kx = (kz + 1) % 3
+    let ky = (kz + 2) % 3
+    if dir[kz] < 0.0 {
+        let t = kx
+        kx = ky
+        ky = t
+    }
+    let inv = 1.0 / dir[kz]
+    let big: f32 = 1e30
+    HeatRay {
+        start, dir, kx, ky, kz, shear: [dir[kx] * inv, dir[ky] * inv, inv],
+        inverse: [if x < 1e-30 { big } else { 1.0 / dir[0] }, if y < 1e-30 { big } else { 1.0 / dir[1] }, if z < 1e-30 { big } else { 1.0 / dir[2] }],
+    }
+}
+/// `isect_ray_tri_watertight_v3`: how far along the ray the triangle is, -1 for a miss.
+priv fn heat_ray_hits(r: HeatRay, tri: [[f32; 3]; 3]) -> f32 {
+    let a = sub3(tri[0], r.start)
+    let b = sub3(tri[1], r.start)
+    let c = sub3(tri[2], r.start)
+    let ax = a[r.kx] - r.shear[0] * a[r.kz]
+    let ay = a[r.ky] - r.shear[1] * a[r.kz]
+    let bx = b[r.kx] - r.shear[0] * b[r.kz]
+    let by = b[r.ky] - r.shear[1] * b[r.kz]
+    let cx = c[r.kx] - r.shear[0] * c[r.kz]
+    let cy = c[r.ky] - r.shear[1] * c[r.kz]
+    let u = cx * by - cy * bx
+    let v = ax * cy - ay * cx
+    let w = bx * ay - by * ax
+    if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) { return -1.0 }
+    let det = u + v + w
+    if det == 0.0 || !std.f32.is_finite(det) { return -1.0 }
+    let t = (u * a[r.kz] + v * b[r.kz] + w * c[r.kz]) * r.shear[2]
+    if (if det < 0.0 { -t } else { t }) < 0.0 { return -1.0 }
+    t * (1.0 / det)
+}
+@inline priv fn heat_ray_enters(r: HeatRay, b: HeatBox, len: f32) -> bool {
+    // The box is taken a little larger than it is, because the test for the triangle has no gaps.
+    let near_at: f32 = 0.0
+    let far_at = len
+    for a in 0..3u64 {
+        let pad = 1e-6 * (1.0 + absf(b.min[a]) + absf(b.max[a]))
+        let p = (b.min[a] - pad - r.start[a]) * r.inverse[a]
+        let q = (b.max[a] + pad - r.start[a]) * r.inverse[a]
+        near_at = maxf(near_at, minf(p, q))
+        far_at = minf(far_at, maxf(p, q))
+    }
+    near_at <= far_at
+}
+/// `normal_tri_v3`
+priv fn heat_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] { unit3(cross3(sub3(a, b), sub3(b, c))) }
+
+/// Whether the ray meets the front of a triangle before `len`.
+priv fn heat_ray_blocked(tree: HeatTree, r: HeatRay, len: f32) -> bool {
+    let stack: [u32; 64] = [0; 64]
+    let depth: u64 = 1
+    while depth > 0 {
+        depth -= 1
+        let b = tree.boxes[stack[depth].to_u64()]
+        if !heat_ray_enters(r, b, len) { continue }
+        if b.count == 0 {
+            stack[depth] = b.first
+            stack[depth + 1] = b.first + 1
+            depth += 2
+            continue
+        }
+        for k in b.first.to_u64()..(b.first + b.count).to_u64() {
+            let tri = tree.corners[tree.order[k].to_u64()]
+            let t = heat_ray_hits(r, tri)
+            if t >= 0.0 && t < len && dot3(heat_normal(tri[0], tri[1], tri[2]), r.dir) < -1e-5 { return true }
+        }
+    }
+    false
+}
+
+// Heat.
+
+/// `closest_to_line_segment_v3`
+priv fn heat_closest(p: [f32; 3], s: SkinSource) -> [f32; 3] {
+    let d = sub3(s.tip, s.root)
+    if is_zero3(d) { return s.root }
+    let t = dot3(d, sub3(p, s.root)) / dot3(d, d)
+    if t <= 0.0 { s.root } else if t >= 1.0 { s.tip } else { madd3(s.root, d, t) }
+}
+/// `heat_source_distance`: longer when the surface looks towards the bone.
+priv fn heat_distance(p: [f32; 3], normal: [f32; 3], s: SkinSource) -> f32 {
+    let n = normalize3(sub3(p, heat_closest(p, s)))
+    n.1 / (0.5 * (dot3(n.0, normal) + 1.001))
+}
+/// `heat_ray_source_visible`
+priv fn heat_visible(tree: HeatTree, p: [f32; 3], s: SkinSource) -> bool {
+    let d = sub3(heat_closest(p, s), p)
+    let start = madd3(p, d, 1e-5)
+    let n = normalize3(scale3(d, 1.0 - 2e-5))
+    if n.1 == 0.0 { return true }
+    !heat_ray_blocked(tree, heat_ray(start, n.0), n.1)
+}
+
+/// What a run of points gets from the sources: `H`, `p`, and which sources are the closest.
+priv struct HeatPoints { h: Vec<f32>, p: Vec<f32>, closest: Vec<(u32, u32)> }
+/// `heat_set_H` for the points from `first` on
+priv fn heat_points(tree: HeatTree, co: [math.Vec3], normals: [[f32; 3]], used: [bool], sources: [SkinSource], first: u64, count: u64) -> HeatPoints {
+    let r = HeatPoints { h: [], p: [], closest: [] }
+    let dists: Vec<f32> = Vec.filled(sources.len(), 0.0)
+    for i in first..first + count {
+        let p = v3(co[i])
+        let nearest: f32 = 1e10
+        for j in 0..sources.len() {
+            dists[j] = heat_distance(p, normals[i], sources[j])
+            nearest = minf(dists[j], nearest)
+        }
+        let n: u64 = 0
+        for j in 0..sources.len() {
+            if dists[j] <= nearest * (1.0 + HEAT_DISTANCE_EPSILON) && (!used[i] || heat_visible(tree, p, sources[j])) {
+                n += 1
+                r.closest.push((j.to_u32(), i.to_u32()))
+            }
+        }
+        let d = maxf(nearest, 1e-4)
+        r.p.push(if n > 0 { 1.0 / n.to_f32() } else { 0.0 })
+        r.h.push(if n > 0 { n.to_f32() / (d * d) } else { 0.0 })
+    }
+    r
+}
+
+/// `cotangent_tri_weight_v3`
+priv fn heat_cotangent(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    let u = sub3(b, a)
+    let v = sub3(c, a)
+    let len = len3(cross3(u, v))
+    if len > FLT_EPSILON { dot3(u, v) / len } else { 0.0 }
+}
+/// `laplacian_triangle_area`: the share of a triangle that belongs to each corner.
+priv fn heat_corner_areas(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let right = HALF_PI
+    let wide: u64 = if angle3(sub3(a, b), sub3(a, c)) > right { 0 } else if angle3(sub3(b, a), sub3(b, c)) > right { 1 } else if angle3(sub3(c, a), sub3(c, b)) > right { 2 } else { 3 }
+    if wide < 3 {
+        let area = len3(cross3(sub3(a, b), sub3(b, c))) * 0.5
+        let r: [f32; 3] = [area * 0.5, area * 0.5, area * 0.5]
+        r[wide] = area
+        return r
+    }
+    let l1 = dist3(b, c)
+    let l2 = dist3(a, c)
+    let l3 = dist3(a, b)
+    let t1 = heat_cotangent(a, b, c) * (l1 * l1)
+    let t2 = heat_cotangent(b, c, a) * (l2 * l2)
+    let t3 = heat_cotangent(c, a, b) * (l3 * l3)
+    [(t2 + t3) * 0.25, (t1 + t3) * 0.25, (t1 + t2) * 0.25]
+}
+
+/// The equations. Blender's matrix `M` is `H + V L`, with `V` on the diagonal and `L` symmetric, so dividing each row by
+/// `V` makes a symmetric matrix that is quicker to factor. `row` and `values` keep `M` as Blender rounds it.
+priv struct HeatSystem {
+    diagonal: Vec<f64>,
+    offsets: Vec<u64>,
+    columns: Vec<u32>,
+    values: Vec<f64>,
+    /// What to divide a row by.
+    scale: Vec<f64>,
+    factor: SymmetricFactor,
+}
+
+/// The neighbours of each point, and how many triangles are on the edge to each.
+priv fn heat_edges(n: u64, tris: [[u32; 3]]) -> (Vec<u64>, Vec<u32>, Vec<u32>) {
+    let ends: Vec<u64> = Vec.filled(n + 1, 0)
+    for t in tris { for c in 0..3u64 { ends[t[c].to_u64() + 1] += 2 } }
+    for i in 0..n { ends[i + 1] += ends[i] }
+    let raw: Vec<u32> = Vec.filled(ends[n], 0)
+    let fill: Vec<u64> = [ends[i] for i in 0..n]
+    for t in tris {
+        for c in 0..3u64 {
+            let v = t[c].to_u64()
+            raw[fill[v]] = t[(c + 1) % 3]
+            raw[fill[v] + 1] = t[(c + 2) % 3]
+            fill[v] += 2
+        }
+    }
+    let offsets: Vec<u64> = [0]
+    let columns: Vec<u32> = []
+    let counts: Vec<u32> = []
+    for i in 0..n {
+        let first = columns.len()
+        for k in ends[i]..ends[i + 1] {
+            let e = first
+            while e < columns.len() && columns[e] != raw[k] { e += 1 }
+            if e == columns.len() {
+                columns.push(raw[k])
+                counts.push(0)
+            }
+            counts[e] += 1
+        }
+        offsets.push(columns.len())
+    }
+    (offsets, columns, counts)
+}
+priv fn heat_edge(offsets: [u64], columns: [u32], from: u32, to: u32) -> u64 {
+    let e = offsets[from.to_u64()]
+    while columns[e] != to { e += 1 }
+    e
+}
+
+/// `laplacian_system_construct_end` and the factorization of `EIG_linear_solver_solve`
+priv fn heat_system(co: [math.Vec3], tris: [[u32; 3]], h: [f32]) -> Option<HeatSystem> {
+    let n = co.len()
+    let area: Vec<f32> = Vec.filled(n, 0.0)
+    for t in tris {
+        let a = heat_corner_areas(v3(co[t[0].to_u64()]), v3(co[t[1].to_u64()]), v3(co[t[2].to_u64()]))
+        for c in 0..3u64 { area[t[c].to_u64()] += a[c] }
+    }
+    for i in 0..n { if area[i] != 0.0 { area[i] = 0.5 / area[i] } }
+
+    let (offsets, columns, counts) = heat_edges(n, tris)
+    let diagonal: Vec<f64> = [h[i].to_f64() for i in 0..n]
+    let values: Vec<f64> = Vec.filled(columns.len(), 0.0)
+    let plain: SymmetricMatrix = SymmetricMatrix { diagonal: Vec.filled(n, 0.0), offsets: offsets.clone(), columns: columns.clone(), values: Vec.filled(columns.len(), 0.0) }
+    for t in tris {
+        let p: [[f32; 3]; 3] = [v3(co[t[0].to_u64()]), v3(co[t[1].to_u64()]), v3(co[t[2].to_u64()])]
+        let w: [f32; 3] = [0.0; 3]
+        let there: [u64; 3] = [0; 3]
+        let back: [u64; 3] = [0; 3]
+        for c in 0..3u64 {
+            let i = t[(c + 1) % 3]
+            let j = t[(c + 2) % 3]
+            there[c] = heat_edge(offsets, columns, i, j)
+            back[c] = heat_edge(offsets, columns, j, i)
+            w[c] = heat_cotangent(p[c], p[(c + 1) % 3], p[(c + 2) % 3]) / counts[there[c]].to_f32()
+        }
+        for c in 0..3u64 {
+            let v = t[c].to_u64()
+            let c1 = if c == 0 { 1u64 } else { 0 }
+            let c2 = if c == 2 { 1u64 } else { 2 }
+            diagonal[v] += ((w[c1] + w[c2]) * area[v]).to_f64()
+            plain.diagonal[v] += w[c1].to_f64() + w[c2].to_f64()
+            let i = t[(c + 1) % 3].to_u64()
+            let j = t[(c + 2) % 3].to_u64()
+            values[there[c]] += (-w[c] * area[i]).to_f64()
+            values[back[c]] += (-w[c] * area[j]).to_f64()
+            plain.values[there[c]] -= w[c].to_f64()
+            plain.values[back[c]] -= w[c].to_f64()
+        }
+    }
+
+    // Parts no bone reaches have heat zero, but no unique solution: hold them there.
+    let reached = heat_reached(offsets, columns, values, h)
+    let scale: Vec<f64> = []
+    for i in 0..n {
+        let alone = area[i] == 0.0
+        let empty = diagonal[i] == 0.0
+        for e in offsets[i]..offsets[i + 1] { if values[e] != 0.0 { empty = false } }
+        if empty { return .None }
+        scale.push(if alone { diagonal[i] } else { area[i].to_f64() })
+        plain.diagonal[i] = if alone || !reached[i] { 1.0 } else { plain.diagonal[i] + h[i].to_f64() / area[i].to_f64() }
+    }
+    for i in 0..n {
+        for e in offsets[i]..offsets[i + 1] {
+            let j = columns[e].to_u64()
+            if area[i] == 0.0 || area[j] == 0.0 || !reached[i] || !reached[j] { plain.values[e] = 0.0 }
+        }
+    }
+    let .Some(factor) = factor_symmetric(plain) else { return .None }
+    .Some(HeatSystem { diagonal, offsets, columns, values, scale, factor })
+}
+/// Which points heat can get to over the surface.
+priv fn heat_reached(offsets: [u64], columns: [u32], values: [f64], h: [f32]) -> Vec<bool> {
+    let r: Vec<bool> = [x > 0.0 for x in h]
+    let todo: Vec<u32> = [i.to_u32() for i in 0..h.len() if h[i] > 0.0]
+    while !todo.is_empty() {
+        let i = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        for e in offsets[i.to_u64()]..offsets[i.to_u64() + 1] {
+            let j = columns[e].to_u64()
+            if r[j] || values[e] == 0.0 { continue }
+            r[j] = true
+            todo.push(columns[e])
+        }
+    }
+    r
+}
+/// Solves `M x = b`: with the symmetric matrix first, then again for what rounding `M` to floats has changed.
+priv fn heat_solve(s: HeatSystem, b: [f64]) -> Vec<f64> {
+    let n = b.len()
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    let r = b.to_vec()
+    let work: Vec<f64> = Vec.filled(n, 0.0)
+    for round in 0..3u64 {
+        if round > 0 {
+            for i in 0..n {
+                let sum = b[i] - s.diagonal[i] * x[i]
+                for e in s.offsets[i]..s.offsets[i + 1] { sum -= s.values[e] * x[s.columns[e].to_u64()] }
+                r[i] = sum
+            }
+        }
+        for i in 0..n { r[i] /= s.scale[i] }
+        solve_symmetric(s.factor, mut r, mut work)
+        for i in 0..n { x[i] += r[i] }
+    }
+    x
+}
+
+/// `heat_limit_weight`: fades weights below 0.05 to nothing at 0.025.
+priv fn heat_limit(w: f32) -> f32 {
+    if w < HEAT_LIMIT_END { return 0.0 }
+    if w < HEAT_LIMIT_START { return (w - HEAT_LIMIT_END) / (HEAT_LIMIT_START - HEAT_LIMIT_END) * HEAT_LIMIT_START }
+    w
+}
+
+/// `heat_bone_weighting`. `co` are the points in world space, `tris` the triangles of the mesh, and `sources` what
+/// `skin_sources` made, the segments of a bone together. `bones` is how many bones there are.
+pub fn heat_weights(co: [math.Vec3], tris: [[u32; 3]], sources: [SkinSource], bones: u64, options: SkinOptions) -> SkinWeights needs { std.tasks.Tasks } fails { SkinError } {
+    let n = co.len()
+    let weights = SkinWeights { points: n, bones: [] }
+    for _ in 0..bones { weights.bones.push([]) }
+    if n == 0 || sources.is_empty() { return weights }
+
+    let normals: Vec<[f32; 3]> = Vec.filled(n, ZERO3)
+    let used: Vec<bool> = Vec.filled(n, false)
+    for t in tris {
+        let normal = heat_normal(v3(co[t[0].to_u64()]), v3(co[t[1].to_u64()]), v3(co[t[2].to_u64()]))
+        for c in 0..3u64 {
+            normals[t[c].to_u64()] = add3(normals[t[c].to_u64()], normal)
+            used[t[c].to_u64()] = true
+        }
+    }
+    for i in 0..n { normals[i] = unit3(normals[i]) }
+
+    let tree = heat_tree(co, tris)
+    let size: u64 = 256
+    let runs: Vec<u64> = [i * size for i in 0..(n + size - 1) / size]
+    let parts = std.tasks.par_map_dynamic(runs, 1) { first => heat_points(tree, co, normals, used, sources, first, if first + size < n { size } else { n - first }) }
+    let h: Vec<f32> = []
+    let p: Vec<f32> = []
+    let seen: Vec<Vec<u32>> = []
+    for _ in 0..sources.len() { seen.push([]) }
+    for k in 0..parts.len() {
+        for i in 0..parts[k].h.len() {
+            h.push(parts[k].h[i])
+            p.push(parts[k].p[i])
+        }
+        for i in 0..parts[k].closest.len() { seen[parts[k].closest[i].0.to_u64()].push(parts[k].closest[i].1) }
+    }
+
+    let wanted: Vec<u64> = [j for j in 0..sources.len() if options.selected.is_empty() || options.selected[sources[j].bone]]
+    if wanted.is_empty() { return weights }
+    let .Some(system) = heat_system(co, tris, h) else { fail SkinError.NoSolution }
+    let solved = std.tasks.par_map_dynamic(wanted, 1) { j => heat_from_source(system, h, p, seen[j]) }
+
+    for k in 0..wanted.len() {
+        let bone = sources[wanted[k]].bone
+        let first = k == 0 || sources[wanted[k - 1]].bone != bone
+        let last = k + 1 == wanted.len() || sources[wanted[k + 1]].bone != bone
+        let flipped = if options.flipped.is_empty() || options.mirror.is_empty() { -1 } else { options.flipped[bone] }
+        if weights.bones[bone].is_empty() { weights.bones[bone] = Vec.filled(n, -1.0) }
+        if flipped >= 0 && weights.bones[flipped.to_u64()].is_empty() { weights.bones[flipped.to_u64()] = Vec.filled(n, -1.0) }
+        // A bone that is its own mirror gets both sides in one list, so each step goes over all points before the next.
+        for step in 0..3u64 {
+            if (step == 0 && !first) || (step == 2 && !last) || (step != 1 && first && last) { continue }
+            for i in 0..n {
+                if !options.mask.is_empty() && !options.mask[i] { continue }
+                heat_put(mut weights.bones[bone][i], solved[k][i], step, first && last)
+                if flipped < 0 || options.mirror[i] < 0 { continue }
+                heat_put(mut weights.bones[flipped.to_u64()][options.mirror[i].to_u64()], solved[k][i], step, first && last)
+            }
+        }
+    }
+    weights
+}
+priv fn heat_from_source(s: HeatSystem, h: [f32], p: [f32], seen: [u32]) -> Vec<f32> {
+    let b: Vec<f64> = Vec.filled(h.len(), 0.0)
+    for v in seen { b[v.to_u64()] = (h[v.to_u64()] * p[v.to_u64()]).to_f64() }
+    [x.to_f32() for x in heat_solve(s, b)]
+}
+/// Puts the heat of a source on a point. The segments of a B-Bone add up: step 0 clears the point, step 1 adds,
+/// step 2 takes the point out again when all of them left too little.
+priv fn heat_put(mut weight: f32, heat: f32, step: u64, whole: bool) {
+    if whole {
+        let w = heat_limit(heat)
+        weight = if w > 0.0 { w } else { -1.0 }
+    } else if step == 0 {
+        weight = -1.0
+    } else if step == 1 {
+        if heat > 0.0 { weight = if weight < 0.0 { heat } else { minf(weight + heat, 1.0) } }
+    } else if heat_limit(weight) <= 0.0 {
+        weight = -1.0
+    }
+}
+
+/// `envelope_bone_weighting`. `sources` has one entry for every bone, and `scale` is that of the armature object:
+/// `object_scale`.
+pub fn envelope_weights(co: [math.Vec3], bones: [Bone], sources: [SkinSource], scale: f32, options: SkinOptions) -> SkinWeights {
+    let n = co.len()
+    let weights = SkinWeights { points: n, bones: [] }
+    for _ in 0..bones.len() { weights.bones.push([]) }
+    let mirrored = !options.flipped.is_empty() && !options.mirror.is_empty()
+    for s in sources {
+        if !options.selected.is_empty() && !options.selected[s.bone] { continue }
+        weights.bones[s.bone] = Vec.filled(n, -1.0)
+        if mirrored && options.flipped[s.bone] >= 0 { weights.bones[options.flipped[s.bone].to_u64()] = Vec.filled(n, -1.0) }
+    }
+    for i in 0..n {
+        if !options.mask.is_empty() && !options.mask[i] { continue }
+        for s in sources {
+            if !options.selected.is_empty() && !options.selected[s.bone] { continue }
+            let b = s.bone
+            let f = envelope_factor(v3(co[i]), s.root, s.tip, bones[b].rad_head * scale, bones[b].rad_tail * scale, bones[b].dist * scale)
+            let w = if f != 0.0 { f } else { -1.0 }
+            weights.bones[b][i] = w
+            if mirrored && options.flipped[b] >= 0 && options.mirror[i] >= 0 { weights.bones[options.flipped[b].to_u64()][options.mirror[i].to_u64()] = w }
+        }
+    }
+    weights
+}
+/// `mat4_to_scale`: how much an object scales what is in it, on the whole.
+pub fn object_scale(to_world: [[f32; 4]; 4]) -> f32 { scale_of_m4(to_world) }

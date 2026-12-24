@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Deforming points with an armature: linear and dual quaternion blending, vertex groups, envelopes,
+//! B-Bone segments, a masking group, and the matrices that undo a deformation.
+//! Ported from blenkernel `armature_deform.cc`.
+//!
+//! `armature_deform_new` gathers what a posed rig does to a point; the chunk functions then only read it, so
+//! chunks can run on any number of threads and always give the same bytes.
+namespace anim
+
+/// Vertex group weights as flat arrays, `MDeformVert` for all points: those of point `i` are at
+/// `offsets[i]..offsets[i + 1]`. Without groups all three are empty.
+pub struct VertexGroups { offsets: Vec<u32> = [], groups: Vec<u32> = [], weights: Vec<f32> = [] }
+
+/// `BKE_defvert_find_weight`: the weight of a point in a group, 0 when it is not in it.
+pub fn vertex_group_weight(g: VertexGroups, point: u64, group: u32) -> f32 {
+    if point + 1 >= g.offsets.len() { return 0.0 }
+    for k in g.offsets[point].to_u64()..g.offsets[point + 1].to_u64() { if g.groups[k] == group { return g.weights[k] } }
+    0.0
+}
+
+/// The settings of the Armature modifier.
+pub struct DeformOptions {
+    /// `ARM_DEF_QUATERNION`, "Preserve Volume"
+    preserve_volume: bool = false,
+    /// `ARM_DEF_VGROUP`
+    use_groups: bool = true,
+    /// `ARM_DEF_ENVELOPE`, for points no group moves
+    use_envelopes: bool = false,
+    /// The vertex group that limits the modifier, -1 for none.
+    mask_group: i32 = -1,
+    /// `ARM_DEF_INVERT_VGROUP`
+    invert_mask: bool = false,
+}
+
+/// The envelope of a bone, with what does not depend on the point worked out.
+priv struct DeformEnvelope { head: [f32; 3], tail: [f32; 3], axis: [f32; 3], length: f32, rad_head: f32, rad_tail: f32, dist: f32 }
+
+/// What one posed bone does to a point.
+priv struct DeformBone {
+    /// The change from the rest pose, and the same as a dual quaternion.
+    mat: [[f32; 4]; 4],
+    dquat: DualQuat,
+    deform: bool,
+    multiply: bool,
+    segmented: bool,
+    weight: f32,
+    envelope: DeformEnvelope,
+}
+
+/// A posed rig, ready to deform the points of one object.
+pub struct ArmatureDeform {
+    options: DeformOptions = DeformOptions {},
+    priv target_to_armature: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    priv armature_to_target: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    priv bones: Vec<DeformBone> = [],
+    priv bbones: Vec<BboneCache> = [],
+    /// The bone each vertex group moves with, -1 for groups that are not of a deforming bone.
+    priv group_bones: Vec<i32> = [],
+}
+
+// Envelopes.
+
+priv fn envelope_falloff(dist_sq: f32, radius: f32, falloff: f32) -> f32 {
+    if dist_sq < radius * radius { return 1.0 }
+    let outer = radius + falloff
+    if falloff == 0.0 || dist_sq >= outer * outer { return 0.0 }
+    let d = sqrtf(dist_sq) - radius
+    1.0 - (d * d) / (falloff * falloff)
+}
+priv fn deform_envelope(head: [f32; 3], tail: [f32; 3], rad_head: f32, rad_tail: f32, dist: f32) -> DeformEnvelope {
+    let d = sub3(tail, head)
+    let len = lensq3(d)
+    let axis = ZERO3
+    if len > 1.0e-35 {
+        len = sqrtf(len)
+        axis = [d[0] / len, d[1] / len, d[2] / len]
+    } else {
+        len = 0.0
+    }
+    DeformEnvelope { head, tail, axis, length: len, rad_head, rad_tail, dist }
+}
+priv fn envelope_at(e: DeformEnvelope, p: [f32; 3]) -> f32 {
+    let from_head = sub3(p, e.head)
+    let height = dot3(from_head, e.axis)
+    if height < 0.0 { return envelope_falloff(lensq3(from_head), e.rad_head, e.dist) }
+    if height > e.length { return envelope_falloff(lensq3(sub3(p, e.tail)), e.rad_tail, e.dist) }
+    let radius = e.rad_head
+    if e.length != 0.0 {
+        let t = height / e.length
+        radius = e.rad_head * (1.0 - t) + e.rad_tail * t
+    }
+    envelope_falloff(lensq3(from_head) - height * height, radius, e.dist)
+}
+/// `distfactor_to_bone`: 1 inside the envelope of a bone, falling to 0 over `dist`.
+pub fn envelope_factor(p: [f32; 3], head: [f32; 3], tail: [f32; 3], rad_head: f32, rad_tail: f32, dist: f32) -> f32 {
+    envelope_at(deform_envelope(head, tail, rad_head, rad_tail, dist), p)
+}
+
+// Gathering.
+
+/// Prepares a posed rig. `bbones` are its `bbone_caches` (empty when no bone has segments), `group_names` the vertex
+/// groups of the target. The channels are the ones `pose_evaluate` or `pose_bone_done` left.
+pub fn armature_deform_new(
+    bones: [Bone],
+    channels: [PoseChannel],
+    bbones: [BboneCache],
+    group_names: [str],
+    armature_to_world: [[f32; 4]; 4],
+    target_to_world: [[f32; 4]; 4],
+    move options: DeformOptions,
+) -> ArmatureDeform {
+    let to_target = mul_m4(invert_m4(target_to_world), armature_to_world)
+    let r = ArmatureDeform { options: move options, target_to_armature: invert_m4(to_target), armature_to_target: to_target }
+    let by_name: Map<str, i32> = Map.new()
+    for i in 0..bones.len() {
+        if bones[i].deform { by_name.insert(bones[i].name.clone(), i.to_i32()) }
+        let segmented = i < bbones.len() && bones[i].segments > 1 && bbones[i].segments == bones[i].segments.to_u64()
+        r.bones.push(DeformBone {
+            mat: channels[i].chan_mat,
+            dquat: if bones[i].deform { m4_to_dquat(bones[i].arm_mat, channels[i].chan_mat) } else { DualQuat {} },
+            deform: bones[i].deform, multiply: bones[i].envelope_multiply, segmented, weight: bones[i].weight,
+            envelope: deform_envelope(bones[i].arm_head, bones[i].arm_tail, bones[i].rad_head, bones[i].rad_tail, bones[i].dist),
+        })
+    }
+    for i in 0..bbones.len() { r.bbones.push(bbones[i].clone()) }
+    for i in 0..group_names.len() {
+        r.group_bones.push(by_name.lookup(group_names[i]) ?? -1)
+    }
+    r
+}
+
+// Summing. One type for each of Blender's four mixers.
+
+priv trait DeformSum {
+    fn sum_new() -> Self
+    fn sum_add(mut s: Self, mat: [[f32; 4]; 4], dquat: DualQuat, co: [f32; 3], w: f32)
+    /// How far the point moves.
+    fn sum_delta(mut s: Self, co: [f32; 3], total: f32, strength: f32) -> [f32; 3]
+    /// After `sum_delta`: how the space around the point turns.
+    fn sum_matrix(s: Self) -> [[f32; 3]; 3]
+}
+
+priv struct LinearSum { delta: [f32; 3] }
+@inline(always) priv fn add_moved(mut delta: [f32; 3], mat: [[f32; 4]; 4], co: [f32; 3], w: f32) {
+    delta[0] += w * (co[0] * mat[0][0] + co[1] * mat[1][0] + co[2] * mat[2][0] + mat[3][0] - co[0])
+    delta[1] += w * (co[0] * mat[0][1] + co[1] * mat[1][1] + co[2] * mat[2][1] + mat[3][1] - co[1])
+    delta[2] += w * (co[0] * mat[0][2] + co[1] * mat[1][2] + co[2] * mat[2][2] + mat[3][2] - co[2])
+}
+impl DeformSum for LinearSum {
+    @inline(always) fn sum_new() -> Self { LinearSum { delta: [0.0, 0.0, 0.0] } }
+    @inline(always) fn sum_add(mut s: Self, mat: [[f32; 4]; 4], _dquat: DualQuat, co: [f32; 3], w: f32) { add_moved(mut s.delta, mat, co, w) }
+    @inline(always) fn sum_delta(mut s: Self, _co: [f32; 3], total: f32, strength: f32) -> [f32; 3] { scale3(s.delta, strength / total) }
+    fn sum_matrix(_s: Self) -> [[f32; 3]; 3] { UNIT_M3 }
+}
+
+priv struct LinearFullSum { delta: [f32; 3], deform: [[f32; 3]; 3] }
+impl DeformSum for LinearFullSum {
+    fn sum_new() -> Self { LinearFullSum { delta: ZERO3, deform: ZERO_M3 } }
+    fn sum_add(mut s: Self, mat: [[f32; 4]; 4], _dquat: DualQuat, co: [f32; 3], w: f32) {
+        add_moved(mut s.delta, mat, co, w)
+        for i in 0..3u64 { for j in 0..3u64 { s.deform[i][j] += w * mat[i][j] } }
+    }
+    fn sum_delta(mut s: Self, _co: [f32; 3], total: f32, strength: f32) -> [f32; 3] {
+        s.deform = scale_m3(s.deform, strength / total)
+        scale3(s.delta, strength / total)
+    }
+    fn sum_matrix(s: Self) -> [[f32; 3]; 3] { s.deform }
+}
+
+/// Without a matrix to give back, the scale of a bone only moves the pivot, so eight numbers are enough:
+/// `add_weighted_dq_dq_pivot` and `mul_v3m3_dq` with `compute_scale_matrix` off.
+priv struct DquatSum { quat: [f32; 4], trans: [f32; 4] }
+impl DeformSum for DquatSum {
+    @inline(always) fn sum_new() -> Self { DquatSum { quat: [0.0; 4], trans: [0.0; 4] } }
+    @inline(always) fn sum_add(mut s: Self, _mat: [[f32; 4]; 4], dq: DualQuat, co: [f32; 3], w_in: f32) {
+        let q = dq.quat
+        let t = dq.trans
+        if dq.scale_weight != 0.0 {
+            let d = sub3(mul_point(dq.scale, co), co)
+            t[0] -= 0.5 * (q[1] * d[0] + q[2] * d[1] + q[3] * d[2])
+            t[1] += 0.5 * (q[0] * d[0] + q[2] * d[2] - q[3] * d[1])
+            t[2] += 0.5 * (q[0] * d[1] + q[3] * d[0] - q[1] * d[2])
+            t[3] += 0.5 * (q[0] * d[2] + q[1] * d[1] - q[2] * d[0])
+        }
+        let w = if dot_qt(q, s.quat) < 0.0 { -w_in } else { w_in }
+        for i in 0..4u64 { s.quat[i] += w * q[i] }
+        for i in 0..4u64 { s.trans[i] += w * t[i] }
+    }
+    @inline(always) fn sum_delta(mut s: Self, co: [f32; 3], total: f32, strength: f32) -> [f32; 3] {
+        let f = 1.0 / total
+        let q = scale_qt(s.quat, f)
+        let t = scale_qt(s.trans, f)
+        let len2 = dot_qt(q, q)
+        if len2 > 0.0 { len2 = 1.0 / len2 }
+        let moved: [f32; 3] = [
+            2.0 * (-t[0] * q[1] + q[0] * t[1] - t[2] * q[3] + q[2] * t[3]),
+            2.0 * (-t[0] * q[2] + t[1] * q[3] - q[1] * t[3] + q[0] * t[2]),
+            2.0 * (-t[0] * q[3] + q[1] * t[2] + q[0] * t[3] - t[1] * q[2]),
+        ]
+        scale3(sub3(scale3(add3(mul_m3_v3(dquat_turn(q), co), moved), len2), co), strength)
+    }
+    fn sum_matrix(_s: Self) -> [[f32; 3]; 3] { UNIT_M3 }
+}
+
+priv struct DquatFullSum { dq: DualQuat }
+impl DeformSum for DquatFullSum {
+    fn sum_new() -> Self { DquatFullSum { dq: DualQuat {} } }
+    fn sum_add(mut s: Self, _mat: [[f32; 4]; 4], dq: DualQuat, co: [f32; 3], w: f32) { add_dquat_pivot(mut s.dq, dq, co, w, true) }
+    fn sum_delta(mut s: Self, co: [f32; 3], total: f32, strength: f32) -> [f32; 3] {
+        normalize_dquat(mut s.dq, total)
+        scale3(sub3(mul_dquat_point(s.dq, co), co), strength)
+    }
+    fn sum_matrix(s: Self) -> [[f32; 3]; 3] { dquat_deform_m3(s.dq) }
+}
+
+// One point.
+
+/// `b_bone_deform`
+priv fn add_bbone<S: DeformSum>(mut sum: S, c: BboneCache, co: [f32; 3], w: f32) {
+    let at = bbone_segment_index(c, co)
+    DeformSum.sum_add(mut sum, c.deform_mats[at.0 + 1], c.dual_quats[at.0], co, w * (1.0 - at.1))
+    DeformSum.sum_add(mut sum, c.deform_mats[at.0 + 2], c.dual_quats[at.0 + 1], co, w * at.1)
+}
+@inline(always) priv fn add_bone<S: DeformSum>(mut sum: S, d: ArmatureDeform, i: u64, co: [f32; 3], w: f32) {
+    if d.bones[i].segmented { add_bbone(mut sum, d.bbones[i], co, w) } else { DeformSum.sum_add(mut sum, d.bones[i].mat, d.bones[i].dquat, co, w) }
+}
+priv fn add_envelopes<S: DeformSum>(mut sum: S, d: ArmatureDeform, co: [f32; 3]) -> f32 {
+    let total: f32 = 0.0
+    for i in 0..d.bones.len() {
+        if !d.bones[i].deform || d.bones[i].weight == 0.0 { continue }
+        let f = envelope_at(d.bones[i].envelope, co)
+        if f == 0.0 { continue }
+        let w = f * d.bones[i].weight
+        add_bone(mut sum, d, i, co, w)
+        total += w
+    }
+    total
+}
+
+/// How strongly the modifier works on a point, and how much of the point stays as the modifier before
+/// left it. `multi` is on when it starts from older positions.
+priv fn deform_mask(d: ArmatureDeform, g: VertexGroups, point: u64, multi: bool) -> (f32, f32) {
+    if d.options.mask_group < 0 || g.offsets.is_empty() { return (1.0, 0.0) }
+    let w = vertex_group_weight(g, point, d.options.mask_group.to_u32())
+    if multi { (1.0, if d.options.invert_mask { w } else { 1.0 - w }) } else { (if d.options.invert_mask { 1.0 - w } else { w }, 0.0) }
+}
+
+/// `armature_vert_task_with_mixer`: where `start` goes, and how the space around it turns.
+@inline(always) priv fn deform_point<S: DeformSum>(d: ArmatureDeform, g: VertexGroups, point: u64, start: [f32; 3], strength: f32) -> ([f32; 3], Option<[[f32; 3]; 3]>) {
+    let co = mul_point(d.target_to_armature, start)
+    let sum: S = DeformSum.sum_new()
+    let total: f32 = 0.0
+    let deformed = false
+    if d.options.use_groups && point + 1 < g.offsets.len() {
+        for k in g.offsets[point].to_u64()..g.offsets[point + 1].to_u64() {
+            let group = g.groups[k].to_u64()
+            if group >= d.group_bones.len() || d.group_bones[group] < 0 { continue }
+            let i = d.group_bones[group].to_u64()
+            let w = g.weights[k]
+            if d.bones[i].multiply { w *= envelope_at(d.bones[i].envelope, co) }
+            if w != 0.0 { add_bone(mut sum, d, i, co, w) }
+            total += w
+            deformed = true
+        }
+    }
+    if !deformed && d.options.use_envelopes { total = add_envelopes(mut sum, d, co) }
+    if !(total > 0.0001) { return (mul_point(d.armature_to_target, co), .None) }
+    let at = add3(co, DeformSum.sum_delta(mut sum, co, total, strength))
+    (mul_point(d.armature_to_target, at), .Some(DeformSum.sum_matrix(sum)))
+}
+
+priv fn deform_chunk<S: DeformSum>(d: ArmatureDeform, g: VertexGroups, before: [math.Vec3], first: u64, mut co: [math.Vec3]) {
+    let multi = !before.is_empty()
+    for i in 0..co.len() {
+        let mask = deform_mask(d, g, first + i, multi)
+        if mask.0 == 0.0 || mask.1 == 1.0 { continue }
+        let at = deform_point<S>(d, g, first + i, v3(if multi { before[first + i] } else { co[i] }), mask.0).0
+        co[i] = to_vec3(if multi { add3(scale3(at, 1.0 - mask.1), scale3(v3(co[i]), mask.1)) } else { at })
+    }
+}
+
+/// Deforms part of the points in place. `first` is the number of the first one of `co`.
+///
+/// `before` is empty, or for a Multi Modifier the positions of all points before the armature modifier in
+/// front of it: the deformation starts from those, and the mask group blends it over `co`.
+pub fn armature_deform_chunk(d: ArmatureDeform, g: VertexGroups, before: [math.Vec3], first: u64, mut co: [math.Vec3]) {
+    if d.options.preserve_volume { deform_chunk<DquatSum>(d, g, before, first, mut co) } else { deform_chunk<LinearSum>(d, g, before, first, mut co) }
+}
+/// `BKE_armature_deform_coords_with_mesh`: deforms all points in place, on the threads of `Tasks`.
+pub fn armature_deform(d: ArmatureDeform, g: VertexGroups, before: [math.Vec3], mut co: [math.Vec3]) needs { std.tasks.Tasks } {
+    let size: u64 = 2048
+    std.tasks.par_for_chunks_mut(mut co, size) { n, mut part => armature_deform_chunk(d, g, before, n * size, mut part) }
+}
+
+/// A point and how the space around it has turned so far: the unit matrix to start with.
+@derive(Copy)
+pub struct DeformedPoint { co: math.Vec3, turn: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }
+
+priv fn deform_chunk_full<S: DeformSum>(d: ArmatureDeform, g: VertexGroups, first: u64, mut points: [DeformedPoint]) {
+    let to_target = m3(d.armature_to_target)
+    let to_armature = m3(d.target_to_armature)
+    for i in 0..points.len() {
+        let mask = deform_mask(d, g, first + i, false)
+        if mask.0 == 0.0 { continue }
+        let r = deform_point<S>(d, g, first + i, v3(points[i].co), mask.0)
+        points[i].co = to_vec3(r.0)
+        if r.1 is .Some(m) { points[i].turn = mul_m3(mul_m3(mul_m3(to_target, m), to_armature), points[i].turn) }
+    }
+}
+/// Deforms part of the points and keeps the matrix of each, for editing a mesh as it looks deformed
+/// (crazy space).
+pub fn armature_deform_matrices(d: ArmatureDeform, g: VertexGroups, first: u64, mut points: [DeformedPoint]) {
+    if d.options.preserve_volume { deform_chunk_full<DquatFullSum>(d, g, first, mut points) } else { deform_chunk_full<LinearFullSum>(d, g, first, mut points) }
+}
