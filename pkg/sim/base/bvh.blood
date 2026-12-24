@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenlib/intern/BLI_kdopbvh.cc. The order of overlaps and of visits is Blender's,
+// because solvers add up impulses in that order.
+
+/// A bounding volume tree over k-DOPs (boxes with 3 to 13 directions).
+namespace sim.bvh
+
+const AXES: [f32; 39] = [
+    1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0,
+    1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, -1.0,
+]
+const AXES_LENGTH: [f32; 13] = [
+    1.0, 1.0, 1.0, 1.7320508, 1.7320508, 1.7320508, 1.7320508, 1.4142135, 1.4142135, 1.4142135, 1.4142135, 1.4142135,
+    1.4142135,
+]
+/// Trees with more leaves than this are searched by several threads in Blender, one for each child
+/// of the root, and that changes the order of the overlaps.
+const THREAD_LEAVES: u64 = 1024
+const NONE: u32 = 0xffff_ffff
+
+@derive(Copy)
+priv struct Node { index: i32 = 0, count: u32 = 0, main_axis: u32 = 0 }
+
+/// Insert the leaves, `balance`, then search. `update_leaf` and `refit` move a built tree.
+pub struct Bvh {
+    epsilon: f32
+    arity: u64
+    /// Floats a node: a minimum and a maximum for each direction.
+    width: u64
+    first: u64
+    last: u64
+    leaves: u64 = 0
+    branches: u64 = 0
+    nodes: Vec<Node>
+    bv: Vec<f32>
+    children: Vec<u32>
+}
+
+/// The nearest point so far. `dist_sq` starts as the largest squared distance of interest.
+@derive(Copy)
+pub struct Nearest { index: i32 = -1, co: math.Vec3 = math.Vec3.ZERO, no: math.Vec3 = math.Vec3.ZERO, dist_sq: f32 = sim.vec.FLT_MAX }
+
+@derive(Copy)
+pub struct RayHit { index: i32 = -1, co: math.Vec3 = math.Vec3.ZERO, no: math.Vec3 = math.Vec3.ZERO, dist: f32 = sim.vec.FLT_MAX }
+
+@derive(Copy)
+pub struct Ray { origin: math.Vec3, direction: math.Vec3, radius: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Pair { a: i32, b: i32 }
+
+priv fn branches_for(arity: u64, leaves: u64) -> u64 { std.num.max(1u64, (leaves + arity - 3) / (arity - 1)) }
+
+/// `BLI_bvhtree_new`. `kdop` is 6, 8, 14, 18 or 26; `arity` children a node, 2 to 32.
+pub fn Bvh.new(max_leaves: u64, epsilon: f32, arity: u64, kdop: u64) -> Bvh requires arity >= 2 && arity <= 32 {
+    let (first, last): (u64, u64) = match kdop { 26 => (0, 13), 18 => (7, 13), 14 => (0, 7), 8 => (0, 4), _ => (0, 3) }
+    // One spare leaf keeps the sum above from going below zero in an empty tree.
+    let n = max_leaves + branches_for(arity, max_leaves + 1) + arity
+    Bvh {
+        epsilon: sim.vec.max(sim.vec.FLT_EPSILON, epsilon)
+        arity
+        width: 2 * last
+        first
+        last
+        nodes: Vec.filled(n, Node {})
+        bv: Vec.filled(n * 2 * last, 0.0)
+        children: Vec.filled(n * arity, NONE)
+    }
+}
+
+pub fn Bvh.len(t: Bvh) -> u64 { t.leaves }
+
+priv fn Bvh.empty_box(mut t: Bvh, node: u64) {
+    for a in t.first..t.last {
+        t.bv[node * t.width + 2 * a] = sim.vec.FLT_MAX
+        t.bv[node * t.width + 2 * a + 1] = -sim.vec.FLT_MAX
+    }
+}
+
+priv fn Bvh.grow(mut t: Bvh, node: u64, co: [math.Vec3]) {
+    let at = node * t.width
+    for p in co {
+        for a in t.first..t.last {
+            let d = p.x * AXES[3 * a] + p.y * AXES[3 * a + 1] + p.z * AXES[3 * a + 2]
+            t.bv[at + 2 * a] = sim.vec.min(d, t.bv[at + 2 * a])
+            t.bv[at + 2 * a + 1] = sim.vec.max(d, t.bv[at + 2 * a + 1])
+        }
+    }
+}
+
+priv fn Bvh.inflate(mut t: Bvh, node: u64) {
+    let at = node * t.width
+    for a in t.first..t.last {
+        let d = t.epsilon * AXES_LENGTH[a]
+        t.bv[at + 2 * a] -= d
+        t.bv[at + 2 * a + 1] += d
+    }
+}
+
+/// `BLI_bvhtree_insert`: a leaf around `co`. `index` is what searches report.
+pub fn Bvh.insert(mut t: Bvh, index: i32, co: [math.Vec3]) {
+    let node = t.leaves
+    t.leaves += 1
+    t.empty_box(node)
+    t.grow(node, co)
+    t.nodes[node].index = index
+    t.inflate(node)
+}
+
+/// `BLI_bvhtree_update_node` for the leaf inserted as number `leaf`: its box now holds `co` and
+/// `moving`, which may be empty. Call `refit` after the last one.
+pub fn Bvh.update_leaf(mut t: Bvh, leaf: u64, co: [math.Vec3], moving: [math.Vec3]) {
+    if leaf >= t.leaves { return }
+    t.empty_box(leaf)
+    t.grow(leaf, co)
+    t.grow(leaf, moving)
+    t.inflate(leaf)
+}
+
+/// `BLI_bvhtree_update_tree`.
+pub fn Bvh.refit(mut t: Bvh) {
+    let i = t.leaves + t.branches
+    while i > t.leaves {
+        i -= 1
+        t.empty_box(i)
+        for k in 0..t.arity {
+            let c = t.children[i * t.arity + k]
+            if c == NONE { break }
+            t.join(i, c.to_u64())
+        }
+    }
+}
+
+@inline
+priv fn Bvh.join(mut t: Bvh, node: u64, other: u64) {
+    let at = node * t.width
+    let from = other * t.width
+    for a in t.first..t.last {
+        t.bv[at + 2 * a] = sim.vec.min(t.bv[from + 2 * a], t.bv[at + 2 * a])
+        t.bv[at + 2 * a + 1] = sim.vec.max(t.bv[from + 2 * a + 1], t.bv[at + 2 * a + 1])
+    }
+}
+
+/// `get_largest_axis`, as a place in the box: the maximum of x, y or z.
+priv fn Bvh.widest(t: Bvh, node: u64) -> u64 {
+    let at = node * t.width
+    let x = t.bv[at + 1] - t.bv[at]
+    let y = t.bv[at + 3] - t.bv[at + 2]
+    let z = t.bv[at + 5] - t.bv[at + 4]
+    if x > y { if x > z { 1 } else { 5 } } else if y > z { 3 } else { 5 }
+}
+
+priv struct Shape { arity: i64, leaves: i64, per_child: [i64; 33], on_level: [i64; 33], remain: i64 }
+
+priv fn shape(arity: i64, leaves: i64) -> Shape {
+    let s = Shape { arity, leaves, per_child: [0; 33], on_level: [0; 33], remain: 0 }
+    let top: i64 = 1
+    while top < leaves { top *= arity }
+    s.per_child[0] = top
+    s.on_level[0] = 1
+    let depth: u64 = 1
+    while depth < 32 && s.per_child[depth - 1] != 0 {
+        s.on_level[depth] = s.on_level[depth - 1] * arity
+        s.per_child[depth] = s.per_child[depth - 1] / arity
+        depth += 1
+    }
+    let remain = leaves - s.per_child[1]
+    s.remain = remain + (remain + arity - 2) / (arity - 1)
+    s
+}
+
+/// `implicit_leafs_index`: the first leaf below a branch.
+priv fn Shape.first_leaf(s: Shape, depth: u64, child: i64) -> i64 {
+    let least = child * s.per_child[depth - 1]
+    if least <= s.remain { return least }
+    if s.per_child[depth] != 0 { return s.leaves - (s.on_level[depth - 1] - child) * s.per_child[depth] }
+    s.remain
+}
+
+@inline(always)
+priv fn Bvh.key(t: Bvh, node: u32, axis: u64) -> f32 { t.bv[node.to_u64() * t.width + axis] }
+
+/// `partition_nth_element`: whatever sorts before place `n` ends up before it.
+priv fn nth(t: Bvh, mut a: [u32], from: u64, to: u64, n: u64, axis: u64) {
+    let begin = from
+    let end = to
+    while end - begin > 3 {
+        let x = t.key(median3(t, a, begin, (begin + end) / 2, end - 1, axis), axis)
+        let i = begin
+        let j = end
+        loop {
+            while t.key(a[i], axis) < x { i += 1 }
+            j -= 1
+            while x < t.key(a[j], axis) { j -= 1 }
+            if i >= j { break }
+            let c = a[i]
+            a[i] = a[j]
+            a[j] = c
+            i += 1
+        }
+        if i <= n { begin = i } else { end = i }
+    }
+    for i in begin..end {
+        let j = i
+        let c = a[i]
+        while j != begin && t.key(c, axis) < t.key(a[j - 1], axis) {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = c
+    }
+}
+
+priv fn median3(t: Bvh, a: [u32], lo: u64, mid: u64, hi: u64, axis: u64) -> u32 {
+    let l = t.key(a[lo], axis)
+    let m = t.key(a[mid], axis)
+    let h = t.key(a[hi], axis)
+    if m < l {
+        if h < m { return a[mid] }
+        return if h < l { a[hi] } else { a[lo] }
+    }
+    if h < m { return if h < l { a[lo] } else { a[hi] } }
+    a[mid]
+}
+
+/// `BLI_bvhtree_balance`: builds the tree over the leaves inserted so far. Call it once.
+pub fn Bvh.balance(mut t: Bvh) {
+    let n = t.leaves
+    if n == 0 { return }
+    t.branches = branches_for(t.arity, n)
+    if n == 1 {
+        t.empty_box(1)
+        t.join(1, 0)
+        t.nodes[1] = Node { count: 1, main_axis: (t.widest(1) / 2).to_u32() }
+        t.children[t.arity] = 0
+        return
+    }
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    let s = shape(t.arity.to_i64(), n.to_i64())
+    let arity = t.arity.to_i64()
+    let offset = 2 - arity
+    let i: i64 = 1
+    let depth: u64 = 1
+    while i <= t.branches.to_i64() {
+        let next = i * arity + offset
+        let stop = std.num.min(next, t.branches.to_i64() + 1)
+        for j in i..stop { t.divide(mut order, s, depth, j, i, next) }
+        i = next
+        depth += 1
+    }
+}
+
+/// `non_recursive_bvh_div_nodes_task_cb`. Branch `j`, counted from 1, is node `leaves + j - 1`.
+priv fn Bvh.divide(mut t: Bvh, mut order: Vec<u32>, s: Shape, depth: u64, j: i64, level: i64, next: i64) {
+    let node = t.leaves + j.to_u64() - 1
+    let begin = s.first_leaf(depth, j - level).to_u64()
+    let end = s.first_leaf(depth, j - level + 1).to_u64()
+    t.empty_box(node)
+    for k in begin..end { t.join(node, order[k].to_u64()) }
+    let axis = t.widest(node)
+    t.nodes[node].main_axis = (axis / 2).to_u32()
+    let first_child = j * s.arity + 2 - s.arity
+    let cuts: [u64; 33] = [0; 33]
+    cuts[0] = begin
+    for k in 1..t.arity { cuts[k] = s.first_leaf(depth + 1, first_child + k.to_i64() - next).to_u64() }
+    cuts[t.arity] = end
+    for k in 0..t.arity - 1 {
+        if cuts[k] >= end { break }
+        nth(t, mut order, cuts[k], end, cuts[k + 1], axis)
+    }
+    let count: u64 = 0
+    while count < t.arity {
+        let child = first_child + count.to_i64()
+        let from = s.first_leaf(depth + 1, child - next)
+        let to = s.first_leaf(depth + 1, child - next + 1)
+        if to - from > 1 {
+            t.children[node * t.arity + count] = (t.leaves + child.to_u64() - 1).to_u32()
+        } else if to - from == 1 {
+            t.children[node * t.arity + count] = order[from.to_u64()]
+        } else {
+            break
+        }
+        count += 1
+    }
+    t.nodes[node].count = count.to_u32()
+}
+
+@inline(always)
+priv fn Bvh.is_leaf(t: Bvh, node: u64) -> bool { node < t.leaves }
+
+@inline(always)
+priv fn Bvh.child(t: Bvh, node: u64, k: u64) -> u64 { t.children[node * t.arity + k].to_u64() }
+
+@inline(always)
+priv fn Bvh.count(t: Bvh, node: u64) -> u64 { t.nodes[node].count.to_u64() }
+
+/// The box of the whole tree along x, y and z.
+pub fn Bvh.bounds(t: Bvh) -> math.Aabb {
+    let at = t.leaves * t.width
+    math.Aabb {
+        min: math.Vec3.new(t.bv[at], t.bv[at + 2], t.bv[at + 4])
+        max: math.Vec3.new(t.bv[at + 1], t.bv[at + 3], t.bv[at + 5])
+    }
+}
+
+/// Whether the boxes of two leaves meet.
+pub fn Bvh.leaves_meet(t: Bvh, a: u64, b: u64) -> bool { boxes_meet(t, a, t, b, t.first, t.last) }
+
+@inline(always)
+priv fn boxes_meet(a: Bvh, m: u64, b: Bvh, n: u64, first: u64, last: u64) -> bool {
+    let i = m * a.width
+    let j = n * b.width
+    for k in first..last {
+        if a.bv[i + 2 * k] > b.bv[j + 2 * k + 1] || b.bv[j + 2 * k] > a.bv[i + 2 * k + 1] { return false }
+    }
+    true
+}
+
+/// `BLI_bvhtree_overlap`: the pairs of leaves whose boxes meet and that `keep` accepts, in
+/// Blender's order.
+pub fn overlap(a: Bvh, b: Bvh, keep: (i32, i32) -> bool) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    if a.leaves == 0 || b.leaves == 0 { return out }
+    let first = std.num.min(a.first, b.first)
+    let last = std.num.min(a.last, b.last)
+    if !boxes_meet(a, a.leaves, b, b.leaves, first, last) { return out }
+    let work: Vec<(u32, u32)> = []
+    let parts: u64 = if a.leaves > THREAD_LEAVES { a.count(a.leaves) } else { 1 }
+    for p in 0..parts {
+        let start = out.len()
+        let root = if parts > 1 { a.child(a.leaves, p) } else { a.leaves }
+        work.push((root.to_u32(), b.leaves.to_u32()))
+        while work.try_pop() is .Some(w) {
+            let m = w.0.to_u64()
+            let n = w.1.to_u64()
+            if !boxes_meet(a, m, b, n, first, last) { continue }
+            if !a.is_leaf(m) {
+                let k = a.count(m)
+                while k > 0 { k -= 1; work.push((a.child(m, k).to_u32(), n.to_u32())) }
+            } else if !b.is_leaf(n) {
+                let k = b.count(n)
+                while k > 0 { k -= 1; work.push((m.to_u32(), b.child(n, k).to_u32())) }
+            } else if keep(a.nodes[m].index, b.nodes[n].index) {
+                out.push(Pair { a: a.nodes[m].index, b: b.nodes[n].index })
+            }
+        }
+        reverse_from(mut out, start)
+    }
+    out
+}
+
+/// Blender collects overlaps on a stack and pops them.
+priv fn reverse_from(mut out: Vec<Pair>, start: u64) {
+    if out.len() - start < 2 { return }
+    let i = start
+    let j = out.len() - 1
+    while i < j {
+        let p = out[i]
+        out[i] = out[j]
+        out[j] = p
+        i += 1
+        j -= 1
+    }
+}
+
+/// `BLI_bvhtree_overlap_self`: every pair of leaves once, in Blender's order.
+pub fn Bvh.overlap_self(t: Bvh, keep: (i32, i32) -> bool) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    if t.leaves == 0 { return out }
+    let first = t.first
+    let last = t.last
+    // A job (m, m) is "everything within m"; (m, n) is "m against n".
+    let work: Vec<(u32, u32)> = []
+    let threaded = t.leaves > THREAD_LEAVES
+    let count = t.count(t.leaves)
+    for p in 0..(if threaded { count } else { 1 }) {
+        let start = out.len()
+        if threaded {
+            let c = t.child(t.leaves, p).to_u32()
+            let k = count
+            while k > p + 1 { k -= 1; work.push((c, t.child(t.leaves, k).to_u32())) }
+            work.push((c, c))
+        } else {
+            work.push((t.leaves.to_u32(), t.leaves.to_u32()))
+        }
+        while work.try_pop() is .Some(w) {
+            let m = w.0.to_u64()
+            let n = w.1.to_u64()
+            if m == n {
+                let i = t.count(m)
+                while i > 0 {
+                    i -= 1
+                    let c = t.child(m, i).to_u32()
+                    let k = t.count(m)
+                    while k > i + 1 { k -= 1; work.push((c, t.child(m, k).to_u32())) }
+                    work.push((c, c))
+                }
+                continue
+            }
+            if !boxes_meet(t, m, t, n, first, last) { continue }
+            if !t.is_leaf(m) {
+                let k = t.count(m)
+                while k > 0 { k -= 1; work.push((t.child(m, k).to_u32(), n.to_u32())) }
+            } else if !t.is_leaf(n) {
+                let k = t.count(n)
+                while k > 0 { k -= 1; work.push((m.to_u32(), t.child(n, k).to_u32())) }
+            } else if keep(t.nodes[m].index, t.nodes[n].index) {
+                out.push(Pair { a: t.nodes[m].index, b: t.nodes[n].index })
+            }
+        }
+        reverse_from(mut out, start)
+    }
+    out
+}
+
+@inline(always)
+priv fn Bvh.box_distance_sq(t: Bvh, node: u64, co: math.Vec3) -> f32 {
+    let at = node * t.width
+    let x = sim.vec.min(t.bv[at + 1], sim.vec.max(t.bv[at], co.x)) - co.x
+    let y = sim.vec.min(t.bv[at + 3], sim.vec.max(t.bv[at + 2], co.y)) - co.y
+    let z = sim.vec.min(t.bv[at + 5], sim.vec.max(t.bv[at + 4], co.z)) - co.z
+    x * x + y * y + z * z
+}
+
+@inline(always)
+priv fn along(v: math.Vec3, axis: u32) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+/// `BLI_bvhtree_find_nearest`. `visit` looks at a leaf and improves the result it is given.
+pub fn Bvh.nearest(t: Bvh, co: math.Vec3, start: Nearest, visit: (i32, mut Nearest) -> ()) -> Nearest {
+    let best = start
+    if t.leaves == 0 { return best }
+    let work: Vec<u32> = Vec.with_capacity(64)
+    work.push(t.leaves.to_u32())
+    while work.try_pop() is .Some(w) {
+        let n = w.to_u64()
+        if t.box_distance_sq(n, co) >= best.dist_sq { continue }
+        if t.is_leaf(n) { visit(t.nodes[n].index, mut best); continue }
+        let axis = t.nodes[n].main_axis
+        let count = t.count(n)
+        if along(co, axis) <= t.bv[t.child(n, 0) * t.width + axis.to_u64() * 2 + 1] {
+            let k = count
+            while k > 0 { k -= 1; work.push(t.child(n, k).to_u32()) }
+        } else {
+            for k in 0..count { work.push(t.child(n, k).to_u32()) }
+        }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct Slabs { dot: math.Vec3, inv: math.Vec3 }
+
+priv fn flat(x: f32) -> f32 { if std.f32.abs(x) < sim.vec.FLT_EPSILON { 0.0 } else { x } }
+priv fn inverse(x: f32) -> f32 { if x == 0.0 { sim.vec.FLT_MAX } else { 1.0 / x } }
+
+priv fn slabs(d: math.Vec3) -> Slabs {
+    let dot = math.Vec3.new(flat(d.x), flat(d.y), flat(d.z))
+    Slabs { dot, inv: math.Vec3.new(inverse(dot.x), inverse(dot.y), inverse(dot.z)) }
+}
+
+/// `fast_ray_nearest_hit`.
+@inline(always)
+priv fn Bvh.enter_thin(t: Bvh, node: u64, r: Ray, s: Slabs, dist: f32) -> f32 {
+    let at = node * t.width
+    let nx: u64 = if s.inv.x < 0.0 { 1 } else { 0 }
+    let ny: u64 = if s.inv.y < 0.0 { 1 } else { 0 }
+    let nz: u64 = if s.inv.z < 0.0 { 1 } else { 0 }
+    let t1x = (t.bv[at + nx] - r.origin.x) * s.inv.x
+    let t2x = (t.bv[at + 1 - nx] - r.origin.x) * s.inv.x
+    let t1y = (t.bv[at + 2 + ny] - r.origin.y) * s.inv.y
+    let t2y = (t.bv[at + 3 - ny] - r.origin.y) * s.inv.y
+    let t1z = (t.bv[at + 4 + nz] - r.origin.z) * s.inv.z
+    let t2z = (t.bv[at + 5 - nz] - r.origin.z) * s.inv.z
+    if t1x > t2y || t2x < t1y || t1x > t2z || t2x < t1z || t1y > t2z || t2y < t1z { return sim.vec.FLT_MAX }
+    if t2x < 0.0 || t2y < 0.0 || t2z < 0.0 { return sim.vec.FLT_MAX }
+    if t1x > dist || t1y > dist || t1z > dist { return sim.vec.FLT_MAX }
+    sim.vec.max(sim.vec.max(t1x, t1y), t1z)
+}
+
+/// `ray_nearest_hit`, for a ray with a radius.
+priv fn Bvh.enter_thick(t: Bvh, node: u64, r: Ray, s: Slabs, dist: f32) -> f32 {
+    let low: f32 = 0.0
+    let upper = dist
+    for i in 0..3u32 {
+        let at = node * t.width + 2 * i.to_u64()
+        let o = along(r.origin, i)
+        let d = along(s.dot, i)
+        if d == 0.0 {
+            if o < t.bv[at] - r.radius || o > t.bv[at + 1] + r.radius { return sim.vec.FLT_MAX }
+        } else {
+            let ll = (t.bv[at] - r.radius - o) / d
+            let lu = (t.bv[at + 1] + r.radius - o) / d
+            if d > 0.0 {
+                low = sim.vec.max(ll, low)
+                upper = sim.vec.min(lu, upper)
+            } else {
+                low = sim.vec.max(lu, low)
+                upper = sim.vec.min(ll, upper)
+            }
+            if low > upper { return sim.vec.FLT_MAX }
+        }
+    }
+    low
+}
+
+/// `BLI_bvhtree_ray_cast`. `r.direction` has length one; `start.dist` is how far to look. `visit`
+/// tests a leaf and shortens the hit it is given.
+pub fn Bvh.ray(t: Bvh, r: Ray, start: RayHit, visit: (i32, mut RayHit) -> ()) -> RayHit {
+    let hit = start
+    if t.leaves == 0 { return hit }
+    let s = slabs(r.direction)
+    let work: Vec<u32> = Vec.with_capacity(64)
+    work.push(t.leaves.to_u32())
+    while work.try_pop() is .Some(w) {
+        let n = w.to_u64()
+        let dist = if r.radius == 0.0 { t.enter_thin(n, r, s, hit.dist) } else { t.enter_thick(n, r, s, hit.dist) }
+        if dist >= hit.dist { continue }
+        if t.is_leaf(n) { visit(t.nodes[n].index, mut hit); continue }
+        let count = t.count(n)
+        if along(s.dot, t.nodes[n].main_axis) > 0.0 {
+            let k = count
+            while k > 0 { k -= 1; work.push(t.child(n, k).to_u32()) }
+        } else {
+            for k in 0..count { work.push(t.child(n, k).to_u32()) }
+        }
+    }
+    hit
+}
+
+/// `BLI_bvhtree_range_query`: `visit(index, squared distance to the box)` for each leaf in reach.
+pub fn Bvh.range(t: Bvh, co: math.Vec3, radius: f32, visit: (i32, f32) -> ()) {
+    if t.leaves == 0 { return }
+    let work: Vec<u32> = Vec.with_capacity(64)
+    work.push(t.leaves.to_u32())
+    while work.try_pop() is .Some(w) {
+        let n = w.to_u64()
+        let d = t.box_distance_sq(n, co)
+        if d >= radius * radius { continue }
+        if t.is_leaf(n) { visit(t.nodes[n].index, d); continue }
+        let k = t.count(n)
+        while k > 0 { k -= 1; work.push(t.child(n, k).to_u32()) }
+    }
+}
