@@ -160,8 +160,8 @@ for n, frame in enumerate(FRAMES):
                     con.owner_space = "POSE" if bone else "WORLD"
                 shuffle(con, RANGES.get(kind, {}))
                 if kind == "CHILD_OF":
-                    con.set_inverse_pending = i == 3
                     con.inverse_matrix = Matrix.LocRotScale(vec(-1, 1), rotation("QUATERNION"), vec(0.5, 1.5))
+                    con.set_inverse_pending = i == 3  # setting the matrix clears it
                 if kind in ("LIMIT_DISTANCE", "STRETCH_TO") and i == 3:
                     setattr(con, "distance" if kind == "LIMIT_DISTANCE" else "rest_length", 0)
                 if i < 2:
