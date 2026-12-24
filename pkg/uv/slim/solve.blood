@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from intern/slim/intern/slim.cpp and flip_avoiding_line_search.cpp: scalable locally
+// injective maps, after Rabinovich et al. 2016. Of the energies there only the symmetric Dirichlet
+// energy is here, the one Blender always asks for.
+
+namespace uv.slim
+
+/// `soft_const_p`: what a pin costs for each unit of squared distance.
+const PIN_PENALTY: f64 = 10.0e100
+/// `proximal_p`: keeps every vertex a little where it is.
+const PROXIMAL: f64 = 0.0001
+
+/// `SLIMData`: what the solver keeps between iterations.
+pub struct Data {
+    /// False when setting up failed; then nothing runs.
+    valid: bool = true
+    no_flip: bool = false
+    skip_initialization: bool = false
+    use_weights: bool = false
+    /// Positions, scaled by `match_mesh_area`.
+    v: Vec<[f64; 3]> = []
+    tris: Vec<[u32; 3]> = []
+    /// `V_o`, the map so far, and `oldUVs`, the one that came in.
+    uvs: Vec<[f64; 2]> = []
+    old_uvs: Vec<[f64; 2]> = []
+    /// `b` and `bc`: the pinned vertices and where they belong.
+    pins: Vec<u32> = []
+    pin_at: Vec<[f64; 2]> = []
+    /// One weight for each triangle.
+    weights: Vec<f64> = []
+    /// `expectedSurfaceAreaOfResultingMap`: 0 when the mesh was not scaled.
+    expected_area: f64 = 0.0
+    /// The area of each triangle, and of all of them.
+    areas: Vec<f64> = []
+    mesh_area: f64 = 0.0
+    /// The energy of `uvs` for each unit of area.
+    energy: f64 = 0.0
+    /// `Dx` and `Dy`: for each triangle, how much each corner's value adds to the slope along the two
+    /// directions of `local_basis`.
+    slopes: Vec<[f64; 6]> = []
+    /// `Ji`: the Jacobian of each triangle in the map looked at last.
+    jacobians: Vec<Mat2> = []
+    /// The areas times the squared singular values of the map looked at last, summed up, and times
+    /// one over them.
+    sum_squares: f64 = 0.0
+    sum_inverses: f64 = 0.0
+    system: uv.sparse.System
+    rhs: Vec<f64> = []
+}
+
+@inline(always)
+priv fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline(always)
+priv fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+@inline(always)
+priv fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+@inline(always)
+priv fn scaled3(a: [f64; 3], x: f64) -> [f64; 3] { [a[0] * x, a[1] * x, a[2] * x] }
+
+@inline(always)
+priv fn unit3(a: [f64; 3]) -> [f64; 3] {
+    let z = dot3(a, a)
+    if z > 0.0 { let len = std.f64.sqrt(z); [a[0] / len, a[1] / len, a[2] / len] } else { a }
+}
+
+/// `local_basis` and `grad` for one triangle.
+priv fn slopes_of(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 6] {
+    let along = unit3(sub3(b, a))
+    let up = unit3(cross3(along, sub3(c, a)))
+    let across = scaled3(unit3(cross3(along, up)), -1.0)
+
+    let v32 = sub3(c, b)
+    let v13 = sub3(a, c)
+    let v21 = sub3(b, a)
+    let n = cross3(v32, v13)
+    let area = std.f64.sqrt(dot3(n, n))
+    let normal = [n[0] / area, n[1] / area, n[2] / area]
+    let e21 = cross3(normal, v21)
+    e21 = scaled3(scaled3(e21, 1.0 / std.f64.sqrt(dot3(e21, e21))), std.f64.sqrt(dot3(v21, v21)) / area)
+    let e13 = cross3(normal, v13)
+    e13 = scaled3(scaled3(e13, 1.0 / std.f64.sqrt(dot3(e13, e13))), std.f64.sqrt(dot3(v13, v13)) / area)
+    let e = scaled3(sub3([0.0, 0.0, 0.0], e13), 1.0)
+    let first = sub3(e, e21)
+    [dot3(along, first), dot3(along, e13), dot3(along, e21), dot3(across, first), dot3(across, e13), dot3(across, e21)]
+}
+
+/// `slim_precompute`.
+pub fn Data.precompute(mut d: Data) {
+    d.areas = [double_area(d.v, t) / 2.0 for t in d.tris]
+    d.mesh_area = eigen_sum(d.areas)
+    d.slopes = [slopes_of(d.v[t[0].to_u64()], d.v[t[1].to_u64()], d.v[t[2].to_u64()]) for t in d.tris]
+    d.jacobians = Vec.filled(d.tris.len(), Mat2 { m00: 0.0, m01: 0.0, m10: 0.0, m11: 0.0 })
+    d.system = uv.sparse.System.new(d.uvs.len(), d.tris)
+    d.rhs = Vec.filled(2 * d.uvs.len(), 0.0)
+    d.energy = d.energy_here() / d.mesh_area
+}
+
+/// `compute_energy` of `d.uvs`.
+priv fn Data.energy_here(mut d: Data) -> f64 {
+    let x = std.mem.take(mut d.uvs)
+    let e = d.compute_energy(x)
+    d.uvs = move x
+    e
+}
+
+/// `compute_jacobians`.
+priv fn Data.compute_jacobians(mut d: Data, x: [[f64; 2]]) {
+    for i in 0..d.tris.len() {
+        let t = d.tris[i]
+        let s = d.slopes[i]
+        let a = x[t[0].to_u64()]
+        let b = x[t[1].to_u64()]
+        let c = x[t[2].to_u64()]
+        let j = Mat2 {
+            m00: s[0] * a[0] + s[1] * b[0] + s[2] * c[0]
+            m01: s[3] * a[0] + s[4] * b[0] + s[5] * c[0]
+            m10: s[0] * a[1] + s[1] * b[1] + s[2] * c[1]
+            m11: s[3] * a[1] + s[4] * b[1] + s[5] * c[1]
+        }
+        if d.use_weights {
+            let w = d.weights[i]
+            j = Mat2 { m00: w * j.m00, m01: w * j.m01, m10: w * j.m10, m11: w * j.m11 }
+        }
+        d.jacobians[i] = j
+    }
+}
+
+/// `compute_energy`: of all triangles, `area (s1^2 + s2^2 + 1 / s1^2 + 1 / s2^2)`, and what the pins
+/// cost. The singular values are not needed for that: `s1^2 + s2^2` is the sum of the squares of
+/// the matrix and `s1 s2` its determinant.
+priv fn Data.compute_energy(mut d: Data, x: [[f64; 2]]) -> f64 {
+    d.compute_jacobians(x)
+    let squares: f64 = 0.0
+    let inverses: f64 = 0.0
+    for i in 0..d.jacobians.len() {
+        let j = d.jacobians[i]
+        let area = d.areas[i]
+        let sum = j.m00 * j.m00 + j.m01 * j.m01 + j.m10 * j.m10 + j.m11 * j.m11
+        let det = j.det()
+        if det != 0.0 && std.f64.is_finite(sum) {
+            squares += area * sum
+            inverses += area * (sum / (det * det))
+        } else {
+            // Eigen answers zeros for a matrix that is not finite.
+            if std.f64.is_finite(sum) { squares += area * sum }
+            inverses += area * std.f64.INFINITY
+        }
+    }
+    d.sum_squares = squares
+    d.sum_inverses = inverses
+    let cost: f64 = 0.0
+    for i in 0..d.pins.len() {
+        let p = x[d.pins[i].to_u64()]
+        let q = d.pin_at[i]
+        cost += PIN_PENALTY * ((q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1]))
+    }
+    squares + inverses + cost
+}
+
+/// The weight of one singular value: `sqrt(E'(s) / (2 (s - 1)))`, which is 1 where `s` is.
+@inline(always)
+priv fn singular_weight(s: f64) -> f64 {
+    if std.f64.abs(s - 1.0) < 1.0e-8 { return 1.0 }
+    let slope = 2.0 * (s - 1.0 / (s * s * s))
+    std.f64.sqrt(slope / (2.0 * (s - 1.0)))
+}
+
+/// `update_weights_and_closest_rotations` and `build_linear_system` in one pass over the triangles.
+/// False when a Jacobian is not finite.
+priv fn Data.build_system(mut d: Data) -> bool {
+    let x = std.mem.take(mut d.uvs)
+    d.compute_jacobians(x)
+    d.system.clear()
+    for i in 0..x.len() {
+        d.rhs[2 * i] = PROXIMAL * x[i][0]
+        d.rhs[2 * i + 1] = PROXIMAL * x[i][1]
+    }
+    d.uvs = move x
+    let ok = true
+    for i in 0..d.tris.len() {
+        let j = d.jacobians[i]
+        if !std.f64.is_finite(j.m00 + j.m01 + j.m10 + j.m11) {
+            ok = false
+            break
+        }
+        let f = svd(j)
+        let r = f.rotation()
+        let w1 = singular_weight(f.s1)
+        let w2 = singular_weight(f.s2)
+        // W = U diag(w1, w2) U^T, which is symmetric.
+        let u = f.u
+        let w00 = u.m00 * w1 * u.m00 + u.m01 * w2 * u.m01
+        let w01 = u.m00 * w1 * u.m10 + u.m01 * w2 * u.m11
+        let w11 = u.m10 * w1 * u.m10 + u.m11 * w2 * u.m11
+        let h00 = w00 * w00 + w01 * w01
+        let h01 = w00 * w01 + w01 * w11
+        let h11 = w01 * w01 + w11 * w11
+        // The right-hand side: A^T M (W R), and W^T W is `h`.
+        let p = Mat2 { m00: h00, m01: h01, m10: h01, m11: h11 }.mul(r)
+        let s = d.slopes[i]
+        let t = d.tris[i]
+        let weight = d.weights[i]
+        let scale = d.areas[i] * weight
+        for c in 0..3 {
+            let v = 2 * t[c].to_u64()
+            d.rhs[v] += scale * (s[c] * p.m00 + s[c + 3] * p.m01)
+            d.rhs[v + 1] += scale * (s[c] * p.m10 + s[c + 3] * p.m11)
+        }
+        scale *= weight
+        let k: [[f64; 6]; 6] = [[0.0; 6]; 6]
+        for a in 0..3 {
+            for b in a..3 {
+                let g = scale * (s[a] * s[b] + s[a + 3] * s[b + 3])
+                k[2 * b][2 * a] = g * h00
+                k[2 * b][2 * a + 1] = g * h01
+                k[2 * b + 1][2 * a] = g * h01
+                k[2 * b + 1][2 * a + 1] = g * h11
+            }
+        }
+        d.system.add(i, k)
+    }
+    ok
+}
+
+/// `solve_weighted_arap`: the map that is best for the weights as they are. `.None` when there is
+/// no finite one.
+priv fn Data.solve_proxy(mut d: Data) -> Option<Vec<[f64; 2]>> {
+    if !d.build_system() { return .None }
+    for i in 0..d.uvs.len() { d.system.add_diagonal(i.to_u32(), PROXIMAL) }
+    for i in 0..d.pins.len() {
+        d.system.add_diagonal(d.pins[i], PIN_PENALTY)
+        d.rhs[2 * d.pins[i].to_u64()] += PIN_PENALTY * d.pin_at[i][0]
+        d.rhs[2 * d.pins[i].to_u64() + 1] += PIN_PENALTY * d.pin_at[i][1]
+    }
+    // `add_soft_constraints`. The penalty is so large that a pin that is off by its last bit outweighs
+    // the energy of the whole map, so what the line search does next hangs on that bit. All other
+    // terms vanish beside the penalty, and Eigen's LDLT multiplies by one over the pivot.
+    let at: Vec<[f64; 2]> = [[d.rhs[2 * p.to_u64()] * (1.0 / PIN_PENALTY), d.rhs[2 * p.to_u64() + 1] * (1.0 / PIN_PENALTY)] for p in d.pins]
+    if !d.system.factor() { return .None }
+    d.system.solve(mut d.rhs)
+    for i in 0..d.pins.len() {
+        d.rhs[2 * d.pins[i].to_u64()] = at[i][0]
+        d.rhs[2 * d.pins[i].to_u64() + 1] = at[i][1]
+    }
+    for y in d.rhs { if !std.f64.is_finite(y) { return .None } }
+    .Some([[d.rhs[2 * i], d.rhs[2 * i + 1]] for i in 0..d.uvs.len()])
+}
+
+/// `get_smallest_pos_quad_zero`: the first time after now at which `a t^2 + b t + c` changes sign.
+/// `.None` when it cannot be told.
+priv fn first_root(a: f64, b: f64, c: f64) -> Option<f64> {
+    let t1: f64 = 0.0
+    let t2: f64 = 0.0
+    if a != 0.0 {
+        let inside = b * b - 4.0 * a * c
+        if inside < 0.0 { return .Some(std.f64.INFINITY) }
+        let root = std.f64.sqrt(inside)
+        t1 = (-b + root) / (2.0 * a)
+        t2 = (-b - root) / (2.0 * a)
+    } else {
+        // The root would be -c / b. Blender has it like this.
+        t1 = -b / c
+        t2 = t1
+    }
+    if !std.f64.is_finite(t1) || !std.f64.is_finite(t2) { return .None }
+    let low = if t2 < t1 { t2 } else { t1 }
+    let high = if t1 < t2 { t2 } else { t1 }
+    if high == low { return .Some(std.f64.INFINITY) }
+    if high > 0.0 { return .Some(if low > 0.0 { low } else { high }) }
+    .Some(std.f64.INFINITY)
+}
+
+/// `compute_max_step_from_singularities`: how far along `step` the first triangle collapses.
+priv fn max_step(tris: [[u32; 3]], x: [[f64; 2]], step: [[f64; 2]]) -> Option<f64> {
+    let least = std.f64.INFINITY
+    for t in tris {
+        let u1 = x[t[0].to_u64()]
+        let u2 = x[t[1].to_u64()]
+        let u3 = x[t[2].to_u64()]
+        let v1 = step[t[0].to_u64()]
+        let v2 = step[t[1].to_u64()]
+        let v3 = step[t[2].to_u64()]
+        let a = v1[0] * v2[1] - v1[1] * v2[0] - v1[0] * v3[1] + v1[1] * v3[0] + v2[0] * v3[1] - v2[1] * v3[0]
+        let b = u1[0] * v2[1] - u1[1] * v2[0] - u2[0] * v1[1] + u2[1] * v1[0] - u1[0] * v3[1] + u1[1] * v3[0] + u3[0] * v1[1] - u3[1] * v1[0] + u2[0] * v3[1] - u2[1] * v3[0] - u3[0] * v2[1] + u3[1] * v2[0]
+        let c = u1[0] * u2[1] - u1[1] * u2[0] - u1[0] * u3[1] + u1[1] * u3[0] + u2[0] * u3[1] - u2[1] * u3[0]
+        let .Some(root) = first_root(a, b, c) else { return .None }
+        if root < least { least = root }
+    }
+    .Some(least)
+}
+
+/// `flip_avoiding_line_search`: moves `d.uvs` towards `target` until the energy is lower than
+/// `current`, never so far that a triangle flips. Returns the new energy, `.None` on failure.
+priv fn Data.line_search(mut d: Data, target: [[f64; 2]], current: f64) -> Option<f64> {
+    let step: Vec<[f64; 2]> = [[target[i][0] - d.uvs[i][0], target[i][1] - d.uvs[i][1]] for i in 0..target.len()]
+    let .Some(far) = max_step(d.tris, d.uvs, step) else { return .None }
+    let size = if far * 0.8 < 1.0 { far * 0.8 } else { 1.0 }
+    let old = if current > 0.0 { current } else { d.energy_here() }
+    let new = old
+    let tries: u64 = 0
+    let x: Vec<[f64; 2]> = d.uvs.clone()
+    while new >= old && tries < 12 {
+        for i in 0..x.len() { x[i] = [d.uvs[i][0] + size * step[i][0], d.uvs[i][1] + size * step[i][1]] }
+        let e = d.compute_energy(x)
+        if e >= old {
+            size /= 2.0
+        } else {
+            std.mem.swap(mut d.uvs, mut x)
+            new = e
+        }
+        tries += 1
+    }
+    .Some(new)
+}
+
+/// `slim_solve`: runs some iterations. False when one fails; the map is then as it was before it.
+pub fn Data.solve(mut d: Data, iterations: u64) -> bool {
+    let pinned = !d.pins.is_empty()
+    if pinned { d.energy = d.energy_here() / d.mesh_area }
+    for _ in 0..iterations {
+        let .Some(target) = d.solve_proxy() else { return false }
+        let .Some(energy) = d.line_search(target, d.energy * d.mesh_area) else { return false }
+        d.energy = energy / d.mesh_area
+        if pinned {
+            // `computeGlobalScaleInvarianceFactor`, for the map that was tried last: the size of the
+            // mesh at which the energy would be lowest.
+            let factor = 1.0 / std.f64.sqrt(std.f64.sqrt(d.sum_inverses / d.sum_squares))
+            for s in mut d.slopes { for c in 0..6 { s[c] /= factor } }
+            d.energy = d.energy_here() / d.mesh_area
+        }
+    }
+    true
+}
