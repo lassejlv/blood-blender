@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/nodes/intern/geometry_nodes_repeat_zone.cc, geometry_nodes_closure_zone.cc,
+// geometry_nodes_closure.cc and geometry_nodes_foreach_geometry_element_zone.cc, with
+// geometry/intern/extract_elements.cc.
+
+namespace geonodes
+
+/// The zone that the node at work ends.
+@derive(Copy)
+struct Here { frame: u32, plan: u32, zone: u32, input: u32, output: u32 }
+
+fn Exec.zone_here(e: Exec) -> Here fails { core.NodeError } {
+    let c = e.s.calls.len() - 1
+    let (frame, node) = (e.s.calls[c].frame, e.s.calls[c].node)
+    let plan = e.s.frames[frame.to_u64()].plan
+    let .Some(z) = e.s.plans[plan.to_u64()].zones.find_index({ z => z.output == node }) else { fail oops("the zone has no input node") }
+    Here { frame, plan, zone: z.to_u32(), input: e.s.plans[plan.to_u64()].zones[z].input, output: node }
+}
+
+/// An input of the node that starts the zone.
+fn Exec.zone_input(mut e: Exec, h: Here, id: str) -> SocketValue fails { core.NodeError } { e.pull_input(h.frame, h.input, id)? }
+
+/// Whether anything takes an output of the node that starts the zone.
+fn Exec.zone_wants(e: Exec, h: Here, id: str) -> bool {
+    let tree = e.s.frames[h.frame.to_u64()].tree
+    let .Some(k) = e.doc.main.node_trees.at(tree).nodes[h.input.to_u64()].outputs.find_index({ s => s.identifier == id }) else { return false }
+    e.s.plans[h.plan.to_u64()].uses[h.input.to_u64()][k] > 0
+}
+
+/// Runs what is in a zone once. `given` is what comes out of its input node, and the answer what goes
+/// into the inputs `ids` of its output node.
+fn Exec.run_body(mut e: Exec, move f: Frame, zone: u32, move given: Vec<(str, SocketValue)>, ids: [str]) -> Vec<SocketValue> fails { core.NodeError } {
+    let f = move f
+    let given = move given
+    let z = e.s.plans[f.plan.to_u64()].zones[zone.to_u64()]
+    f.zone = zone
+    let start = z.input.to_u64()
+    f.done[start] = true
+    let out: Vec<Output> = []
+    let uses = e.s.plans[f.plan.to_u64()].uses[start].clone()
+    let sockets = e.doc.main.node_trees.at(f.tree).nodes[start].outputs.clone()
+    for i in 0..sockets.len() {
+        let value = nothing(sockets[i].type)
+        for k in 0..given.len() { if given[k].0 == sockets[i].identifier { value = std.mem.take(mut given[k].1) } }
+        let value = e.convert_value(move value, sockets[i].type)?
+        out.push(Output { value, left: uses[i] })
+    }
+    f.out[start] = out
+    e.s.frames.push(move f)
+    let frame = e.s.frames.len().to_u32() - 1
+    let all: Vec<SocketValue> = []
+    let why = ""
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let r: Result<SocketValue, core.NodeError> = try e.pull_input(frame, z.output, id)
+        let failed = r is .Err(_)
+        if r is .Err(x) { why = x.why.clone() }
+        if failed { break }
+        if move r is .Ok(v) { all.push(move v) }
+    }
+    let _ = e.s.frames.try_pop()
+    if why != "" { fail oops(why) }
+    all
+}
+
+/// A frame for the zone inside the frame its output node is in.
+fn Exec.body_frame(e: Exec, h: Here) -> Frame {
+    let f = e.new_frame(e.s.frames[h.frame.to_u64()].tree, h.plan)
+    f.parent = h.frame
+    f
+}
+
+priv fn is_inside(p: Plan, zone: u32, node: u32) -> bool {
+    let z = p.zone[node.to_u64()]
+    while z != NOWHERE { if z == zone { return true }; z = p.zones[z.to_u64()].parent }
+    false
+}
+
+/// Keeps a zone with everything it uses from outside.
+fn Exec.make_closure(mut e: Exec, h: Here) -> u32 fails { core.NodeError } {
+    let wires: Vec<Wire> = []
+    let count = e.s.plans[h.plan.to_u64()].from.len()
+    for n in 0..count {
+        if n.to_u32() != h.output && !is_inside(e.s.plans[h.plan.to_u64()], h.zone, n.to_u32()) { continue }
+        for s in e.s.plans[h.plan.to_u64()].from[n] { for w in s { if !is_inside(e.s.plans[h.plan.to_u64()], h.zone, w.node) && !wires.any({ x => x.node == w.node && x.socket == w.socket }) { wires.push(w) } } }
+    }
+    let captured: Vec<Captured> = []
+    for w in wires {
+        let v = e.pull(h.frame, w)?
+        captured.push(Captured { node: w.node, socket: w.socket, value: move v })
+    }
+    e.s.closures.push(Closure { tree: e.s.frames[h.frame.to_u64()].tree, plan: h.plan, zone: h.zone, captured })
+    e.s.closures.len().to_u32() - 1
+}
+
+/// Runs a closure. Inputs and outputs find each other by name; an input the closure does not get has
+/// the default of its type, and so has an output it does not give.
+pub fn Exec.call_closure(mut e: Exec, id: u32, move inputs: Vec<(str, core.SocketType, SocketValue)>, wanted: Vec<(str, core.SocketType)>) -> Vec<SocketValue> fails { core.NodeError } {
+    let inputs = move inputs
+    let c = e.s.closures[id.to_u64()].clone()
+    let z = e.s.plans[c.plan.to_u64()].zones[c.zone.to_u64()]
+    let node = e.doc.main.node_trees.at(c.tree).nodes[z.output.to_u64()].clone()
+    let opened: Option<NodeClosureOutput> = try node.settings.open<NodeClosureOutput>()
+    let p = opened ?? NodeClosureOutput {}
+    let given: Vec<(str, SocketValue)> = []
+    for i in p.input_items { for k in 0..inputs.len() { if inputs[k].0 == i.name { given.push(("Item_${i.identifier}", std.mem.take(mut inputs[k].2))) } } }
+    let ids: Vec<str> = []
+    let places: Vec<Option<u64>> = []
+    for w in wanted {
+        let found = p.output_items.find_index({ i => i.name == w.0 })
+        places.push(if found is .Some(_) { .Some(ids.len()) } else { .None })
+        if found is .Some(k) { ids.push("Item_${p.output_items[k].identifier}") }
+    }
+    let f = e.new_frame(c.tree, c.plan)
+    f.captured = c.captured.clone()
+    let r = e.run_body(move f, c.zone, move given, ids.view_of())?
+    let out: Vec<SocketValue> = []
+    for i in 0..wanted.len() {
+        let v = if places[i] is .Some(k) { r[k].clone() } else { nothing(wanted[i].1) }
+        out.push(e.convert_value(move v, wanted[i].1)?)
+    }
+    out
+}
+
+/// Gives every node of a tree the sockets that its settings call for. The node that starts a zone has
+/// its sockets from the one that ends it, so call this after changing the items of a zone.
+pub fn refresh_tree(types: core.Types, mut t: core.NodeTree) {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].bl_idname is "GeometryNodeGroup" | "NodeGroupInput" | "NodeGroupOutput" { continue }
+        refresh(types, mut t.nodes[i])
+        let .Some(s) = zone_input_sockets(t, i) else { continue }
+        let s = move s
+        for k in 0..s.inputs.len() { for had in t.nodes[i].inputs { if had.identifier == s.inputs[k].identifier && had.type == s.inputs[k].type { s.inputs[k].default_value = had.default_value.clone() } } }
+        t.nodes[i].inputs = s.inputs.clone()
+        t.nodes[i].outputs = s.outputs.clone()
+    }
+}
+
+/// The sockets of a node that starts a zone.
+pub fn zone_input_sockets(t: core.NodeTree, node: u64) -> Option<core.Sockets> {
+    if zone_start(t.nodes[node].bl_idname) == ZONES.len() { return .None }
+    let pair = paired(t.nodes[node])
+    let .Some(o) = t.nodes.find_index({ n => n.name == pair }) else { return .None }
+    let settings = t.nodes[o].settings
+    let inputs: Vec<core.Socket> = []
+    let outputs: Vec<core.Socket> = []
+    let items: Vec<(core.Socket, core.Socket)> = []
+    match t.nodes[o].bl_idname {
+        "GeometryNodeRepeatOutput" => {
+            let p: Option<GeometryNodeRepeatOutput> = try settings.open<GeometryNodeRepeatOutput>()
+            inputs.push(core.socket("Iterations", .Int, .Int(1)))
+            outputs.push(plain_socket("Iteration", .Int))
+            for i in (p ?? GeometryNodeRepeatOutput {}).repeat_items { items.push((i.socket("Item_"), i.socket("Item_"))) }
+        },
+        "GeometryNodeSimulationOutput" => {
+            let p: Option<GeometryNodeSimulationOutput> = try settings.open<GeometryNodeSimulationOutput>()
+            outputs.push(plain_socket("Delta Time", .Value))
+            for i in (p ?? GeometryNodeSimulationOutput {}).state_items { items.push((i.socket("Item_"), i.socket("Item_"))) }
+        },
+        "GeometryNodeForeachGeometryElementOutput" => {
+            let p: Option<GeometryNodeForeachGeometryElementOutput> = try settings.open<GeometryNodeForeachGeometryElementOutput>()
+            let p = p ?? GeometryNodeForeachGeometryElementOutput {}
+            inputs.push(plain_socket("Geometry", .Geometry))
+            inputs.push(core.socket("Selection", .Boolean, .Bool(true)))
+            outputs.push(plain_socket("Index", .Int))
+            outputs.push(only(p.domain != .Corner, plain_socket("Element", .Geometry)))
+            for i in p.input_items { items.push((i.socket("Input_"), i.socket("Input_"))) }
+        },
+        _ => {
+            let p: Option<NodeClosureOutput> = try settings.open<NodeClosureOutput>()
+            for i in (p ?? NodeClosureOutput {}).input_items { outputs.push(i.socket("Item_")) }
+        },
+    }
+    for i in items { inputs.push(i.0.clone()); outputs.push(i.1.clone()) }
+    if t.nodes[o].bl_idname != "NodeClosureOutput" { inputs.push(more_items()) }
+    outputs.push(more_items())
+    .Some(core.Sockets { inputs, outputs })
+}
+
+/// One element of a domain as a geometry of its own.
+pub fn element_of(g: core.GeometrySet, part: Part, domain: core.Domain, i: u32) -> Option<core.GeometrySet> {
+    let one = [i]
+    match part.component {
+        .Mesh => {
+            let .Some(m) = g.mesh else { return .None }
+            let k = i.to_u64()
+            let none: [u32; 0] = []
+            let out = match domain {
+                .Point => pick_mesh(m, .Some(one[..]), .Some(none[..]), none[..]),
+                .Edge => pick_mesh(m, .Some(m.edges[k][..]), .Some(one[..]), none[..]),
+                .Face => {
+                    let (a, b) = (m.face_offsets[k].to_u64(), m.face_offsets[k + 1].to_u64())
+                    let x = pick_mesh(m, .Some(m.corner_verts[a..b]), .Some(m.corner_edges[a..b]), one[..])
+                    let n = (b - a).to_u32()
+                    x.edges = [[c, if c + 1 == n { 0 } else { c + 1 }] for c in 0..n]
+                    x.corner_verts = [c for c in 0..n]
+                    x.corner_edges = [c for c in 0..n]
+                    x
+                },
+                _ => return .None,
+            }
+            // What the element has no corners or faces for goes to its points and its edge.
+            if domain is .Point | .Edge {
+                let list: Vec<core.Attribute> = []
+                for a in m.attributes {
+                    let to: core.Domain = if domain == .Point || a.domain is .Point | .Corner { .Point } else { .Edge }
+                    let .Some(c) = adapt_mesh(m, core.Column { data: a.data.clone() }, a.domain, to) else { continue }
+                    let picks: Vec<u32> = if domain == .Point || to == .Edge { [i] } else { [m.edges[k][0], m.edges[k][1]] }
+                    let count = if to == .Point { m.positions.len() } else { m.edges.len() }
+                    list.push(core.Attribute { name: a.name.clone(), domain: to, data: spread(move c, count).gather(picks.view_of()) })
+                }
+                out.attributes = list
+            }
+            .Some(core.GeometrySet.from_mesh(out))
+        },
+        .Points => if domain == .Point && g.points is .Some(p) { .Some(core.GeometrySet.from_points(pick_points(p, one[..]))) } else { .None },
+        .Curves => {
+            let .Some(c) = g.curves else { return .None }
+            if domain == .Curve { return .Some(core.GeometrySet.from_curves(pick_curves(c, one[..]))) }
+            if domain != .Point { return .None }
+            let x = pick_curve_points(c, one[..])
+            // Blender makes a poly curve for the point first.
+            if x.attributes.find_index({ a => a.name == "curve_type" }) is .None { x.attributes.push(core.Attribute { name: "curve_type", domain: .Curve, data: .Int8([1]) }) }
+            .Some(core.GeometrySet.from_curves(x))
+        },
+        .Instances => {
+            let .Some(x) = g.instances else { return .None }
+            if domain != .Instance { return .None }
+            let x = pick_instances(x, one[..])
+            drop_unused_references(mut x)
+            .Some(core.GeometrySet.from_instances(x))
+        },
+        .GreasePencil => {
+            let .Some(x) = g.grease_pencil else { return .None }
+            if part.layer == ALL_LAYERS {
+                if domain != .Layer { return .None }
+                return .Some(core.GeometrySet { grease_pencil: .Some(core.GreasePencil { layers: [x.layers[i.to_u64()].clone()], attributes: pick_attributes(x.attributes, .Layer, one[..]), materials: x.materials.clone() }) })
+            }
+            let l = x.layers[part.layer.to_u64()]
+            let strokes = if domain == .Curve { pick_curves(l.strokes, one[..]) } else { pick_curve_points(l.strokes, one[..]) }
+            .Some(core.GeometrySet { grease_pencil: .Some(core.GreasePencil { layers: [core.GreasePencilLayer { name: l.name.clone(), strokes }], materials: x.materials.clone() }) })
+        },
+    }
+}

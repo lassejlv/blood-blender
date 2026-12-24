@@ -20,6 +20,9 @@ A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one
     {"layers": [{"name": "a", "strokes": [x, y, z, ..], "offsets": [0, 4, ..], "attributes": {}}, ..], "attributes": {}}
     {"instances": [geometry, ..], "handles": [0, 1, ..], "matrices": [[16 numbers, row by row], ..]}
 
+"inputs" and "props" are those of the group. What the group has no input for says which modes of the
+nodes inside it the case goes through, for the score.
+
 A property that is a collection of items takes a list of {"name", "socket_type"}; "paired_output" names
 the node that ends a zone.
 """
@@ -81,7 +84,7 @@ def make_group(case):
         for name, kind in sides.get(side, ()):
             group.interface.new_socket(name, in_out=in_out, socket_type=kind)
     nodes = {"Group Input": group.nodes.new("NodeGroupInput"), "Group Output": group.nodes.new("NodeGroupOutput")}
-    pairs = []
+    pairs, menus = [], []
     for spec in case["nodes"]:
         node = group.nodes.new(spec["type"])
         node.name = spec["name"]
@@ -90,6 +93,8 @@ def make_group(case):
         for k, v in (spec.get("props") or {}).items():
             if k == "paired_output":
                 pairs.append((node, v))
+            elif node.bl_idname == "FunctionNodeInputMenu":
+                menus.append((node, "value", v))
             elif node.bl_rna.properties[k].type == "COLLECTION":
                 add_items(getattr(node, k), v)
             else:
@@ -100,9 +105,17 @@ def make_group(case):
         for name, value in (spec.get("inputs") or {}).items():
             if isinstance(value, dict):
                 value = data_block(value["data"], value["name"])
-            drivers.find_socket(nodes[spec["name"]].inputs, name).default_value = value
+            s = drivers.find_socket(nodes[spec["name"]].inputs, name)
+            if s.bl_idname == "NodeSocketMenu":
+                menus.append((s, "default_value", value))
+            else:
+                s.default_value = value
     for a, out, b, into in case["links"]:
         group.links.new(drivers.find_socket(nodes[a].outputs, out), drivers.find_socket(nodes[b].inputs, into))
+    if menus:  # What a menu can be is only known once it is linked to the node that has the items.
+        group.interface_update(bpy.context)
+        for owner, name, value in menus:
+            setattr(owner, name, value)
     return group
 
 
@@ -205,6 +218,9 @@ def tree(case, w):
     items.set_props = set_props
     drivers.fill_inputs = fill_inputs
     try:
+        # The other inputs only say which modes of the nodes inside the case goes through.
+        have = {name for name, _ in (case.get("interface") or {}).get("in", ())}
+        case = {**case, "inputs": {k: v for k, v in (case.get("inputs") or {}).items() if k in have}}
         return drivers.geometry_node({**case, "feature": "node.GeometryNodeGroup", "props": {"node_tree": "@"}}, w)
     finally:
         items.set_props = old
