@@ -74,6 +74,34 @@ if [[ $device != none ]]; then
 import Metal
 import Foundation
 let device = MTLCreateSystemDefaultDevice()!
+let queue = device.makeCommandQueue()!
+let cmd = queue.makeCommandBuffer()!
+let buffer = device.makeBuffer(length: 4096, options: .storageModeShared)!
+let blit = cmd.makeBlitCommandEncoder()!
+blit.fill(buffer: buffer, range: 0..<4096, value: 42)
+blit.endEncoding()
+cmd.commit()
+cmd.waitUntilCompleted()
+print("Independent Metal blit:", cmd.status.rawValue, cmd.error as Any, buffer.contents().load(as: UInt8.self))
+let textureDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 16, height: 16, mipmapped: false)
+textureDesc.usage = [.renderTarget, .shaderRead]
+textureDesc.storageMode = .private
+let texture = device.makeTexture(descriptor: textureDesc)!
+let pass = MTLRenderPassDescriptor()
+pass.colorAttachments[0].texture = texture
+pass.colorAttachments[0].loadAction = .clear
+pass.colorAttachments[0].storeAction = .store
+pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1)
+let frame = queue.makeCommandBuffer()!
+frame.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+let read = frame.makeBlitCommandEncoder()!
+read.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+          sourceSize: MTLSize(width: 16, height: 16, depth: 1), to: buffer, destinationOffset: 0,
+          destinationBytesPerRow: 256, destinationBytesPerImage: 4096)
+read.endEncoding()
+frame.commit()
+frame.waitUntilCompleted()
+print("Independent Metal clear:", frame.status.rawValue, frame.error as Any, buffer.contents().load(as: UInt8.self))
 let options = MTLCompileOptions()
 options.languageVersion = .version2_3
 var failed = false
@@ -91,7 +119,7 @@ for path in CommandLine.arguments.dropFirst() {
 if failed { exit(1) }
 SWIFT
 fi
-blood test pkg/viewport --show-output
+MTL_DEBUG_LAYER=1 blood test pkg/viewport --show-output
 if [[ $device == none ]]; then
     echo "::warning::The runner exposes no Metal device. Native CPU tests passed; no GPU image or window was verified."
     exit 0
