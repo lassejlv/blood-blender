@@ -32,7 +32,7 @@ Expected values come from Blender, never from a person. `fixtures/` holds small 
 | predicates | Blender's `math_boolean.cc`, linked by `predicates.cc` | 2,000,000 cases, no wrong sign. In 324 Blender's quick path is misled by underflow near 5e-324 and ours is not |
 | Delaunay on doubles | `mathutils.geometry.delaunay_2d_cdt` | 40,000 cases, identical: positions as f32, edges, faces, their order and the links |
 | Delaunay on fractions | the same triangles as on doubles where nothing rounds; otherwise checked for overlaps, gaps and the Delaunay condition | 1,500 random cases |
-| exact booleans | the Boolean modifier, `make_fixtures.py` | 7,650 cases, identical to the last bit: positions, edges, faces, corners, their order and all attributes. Quaternions may differ by 1e-5. 2 to 4 operands, all three operations, both material modes, open and self-crossing meshes |
+| exact booleans | the Boolean modifier, `make_fixtures.py` | 8,100 cases, identical to the last bit: positions, edges, faces, corners, their order and all attributes. Quaternions may differ by 1e-5. 2 to 4 operands, all three operations, both material modes, open and self-crossing meshes |
 | exact booleans, dense | `dense.py` with 8 threads | 12 cases up to 262,144 faces. 8 identical; in the other 4 the order of the points differs, and in those it also differs between two runs of Blender |
 | exact booleans, bad input | none: must not crash, indices must hold | 20,000 random meshes with NaN, infinity, huge and tiny numbers, doubled faces and repeated corners |
 
