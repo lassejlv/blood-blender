@@ -8,6 +8,8 @@ Blender's operators for objects, collections, scenes and markers, on the documen
 | `add.blood`, `edit.blood` | adding, deleting, duplicating, joining, shading |
 | `apply.blood` | applying and clearing transforms, moving origins |
 | `relations.blood` | parents, collections, single users, material slots |
+| `links.blood` | linking data and scenes, tracks, parent inverses, adding what is there |
+| `tools.blood` | the operators Blender writes in Python: align, randomize, deltas, join UVs, instance faces |
 | `curve.blood` | joining curves |
 | `collections.blood` | collections, their instances and hiding them |
 | `scenes.blood` | scenes, view layers, light groups, AOVs and render views |
@@ -25,3 +27,11 @@ tools/parity/parity --from pkg/objects
 A new operator needs one line in `checks.py`, and a line in `registry()` of `parity/main.blood`.
 
 Left out of the comparison: node trees inside materials and lights, and texture space.
+
+Not in a check, because the two differ on purpose or for now:
+
+- `object.track_set` adds the same constraints, but nothing evaluates constraints yet, so the objects do not turn.
+- `object.make_links_data` over an instanced collection: Blender forgets to count one user less for the collection it replaces.
+- `object.parent_no_inverse_set` with a loop among the selected objects: Blender sets the others and reports an error, here nothing changes.
+
+Copied although it looks like a mistake in Blender: `object.transforms_to_deltas` with reset leaves the rotation order on XYZ.
