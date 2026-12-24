@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: geometry/intern/resample_curves.cc, geometry/intern/subdivide_curves.cc,
+// nodes/geometry/nodes/node_geo_curve_to_points.cc
+
+namespace curves
+
+/// Resampled curves with the frame at each new point. Curves that were not selected have zeros there.
+pub struct Resampled { curves: Curves, tangents: Vec<math.Vec3>, normals: Vec<math.Vec3> }
+
+priv fn normalized_all(move v: Vec<math.Vec3>) -> Vec<math.Vec3> {
+    for i in 0..v.len() { v[i] = normalize3(v[i]) }
+    v
+}
+
+/// The frames of `picks`: zero where a point is only copied.
+priv fn pick_frames(evaluated: [math.Vec3], picks: [Pick]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity(picks.len())
+    for p in picks {
+        out.push(if p.how != .Evaluated {
+            V3_ZERO
+        } else {
+            normalize3(lerp3(evaluated[p.a.to_u64()], evaluated[p.b.to_u64()], p.t))
+        })
+    }
+    out
+}
+
+priv fn resample_picks(c: Curves, e: Evaluated, lengths: Lengths, i: u64, count: u64, mut picks: Vec<Pick>) {
+    let from = e.start(i)
+    let n = e.size(i)
+    for s in sample_uniform(lengths.of(i), count, !c.is_cyclic(i)) {
+        let at = s.segment.to_u64()
+        let next = if at + 1 == n { 0 } else { at + 1 }
+        picks.push(Pick { a: (from + at).to_u32(), b: (from + next).to_u32(), t: s.factor, how: .Evaluated })
+    }
+}
+
+priv enum Rate { Count, Length { keep_last: bool }, Evaluated }
+
+/// Curves with `count` points each: `Count` reads `counts`, `Length` reads `lengths`.
+priv fn Curves.resample(c: Curves, selection: [bool], rate: Rate, counts: [u32], lengths: [f32], frames: bool) -> Resampled {
+    let e = c.evaluate()
+    let p = c.evaluated_positions(e)
+    let l = c.evaluated_lengths(e, p)
+    let offsets: Vec<u32> = Vec.with_capacity(c.curves_num() + 1)
+    let picks: Vec<Pick> = []
+    for i in 0..c.curves_num() {
+        offsets.push(picks.len().to_u32())
+        if !is_selected(selection, i) {
+            copy_curve(c, i, mut picks)
+            continue
+        }
+        match rate {
+            .Count => resample_picks(c, e, l, i, std.num.max(1, one_or_each(counts, i).to_u64()), mut picks),
+            .Length { keep_last } => {
+                let count = count_from_length(l.total(i), one_or_each(lengths, i), keep_last)
+                resample_picks(c, e, l, i, count, mut picks)
+            },
+            .Evaluated => {
+                for k in e.start(i)..e.start(i) + e.size(i) {
+                    picks.push(Pick { a: k.to_u32(), b: k.to_u32(), how: .Evaluated })
+                }
+            },
+        }
+    }
+    offsets.push(picks.len().to_u32())
+    let out = c.rebuild(e, p, move offsets, picks)
+    out.fill_types(selection, .Poly)
+    out.drop_custom_knots(c, selection)
+    if !frames { return Resampled { curves: out, tangents: [], normals: [] } }
+    let t = c.evaluated_tangents(e, p)
+    let n = c.evaluated_normals(e, t)
+    Resampled { curves: out, tangents: pick_frames(t, picks), normals: pick_frames(n, picks) }
+}
+
+/// `get_count_from_length`
+priv fn count_from_length(curve: f32, sample: f32, keep_last: bool) -> u64 {
+    if sample == 0.0 { return 1 }
+    let count = (curve / sample).to_i32_sat().to_i64() + 1
+    std.num.max(if keep_last { 2 } else { 1 }, count).to_u64()
+}
+
+/// `resample_to_count`: poly curves of `counts` points at even distances. `counts` has one entry for
+/// each curve, or one for all.
+pub fn Curves.resample_count(c: Curves, selection: [bool], counts: [u32]) -> Curves {
+    c.resample(selection, .Count, counts, [], false).curves
+}
+
+/// `resample_to_length`: as many points as fit `lengths` apart. `keep_last` never leaves a single point.
+pub fn Curves.resample_length(c: Curves, selection: [bool], lengths: [f32], keep_last: bool) -> Curves {
+    c.resample(selection, .Length { keep_last }, [], lengths, false).curves
+}
+
+/// `resample_to_evaluated`: poly curves through the evaluated points.
+pub fn Curves.resample_evaluated(c: Curves, selection: [bool]) -> Curves {
+    c.resample(selection, .Evaluated, [], [], false).curves
+}
+
+/// The Curve to Points node: the points of `resample_count` with their tangents and normals.
+pub fn Curves.points_by_count(c: Curves, counts: [u32]) -> Resampled { c.resample([], .Count, counts, [], true) }
+pub fn Curves.points_by_length(c: Curves, lengths: [f32]) -> Resampled {
+    c.resample([], .Length { keep_last: false }, [], lengths, true)
+}
+pub fn Curves.points_evaluated(c: Curves) -> Resampled { c.resample([], .Evaluated, [], [], true) }
+
+/// `fill_rotation_attribute`: the rotation whose Z runs along the tangent and X along the normal.
+pub fn frame_rotation(tangent: math.Vec3, normal: math.Vec3) -> Quat {
+    let binormal = normalize3(cross3(tangent, normal))
+    M3 { x: cross3(binormal, tangent), y: binormal, z: tangent }.to_quat()
+}
+
+/// `subdivide_curves`: `cuts` new points in the segment after each point. Bezier curves keep their
+/// shape, Catmull-Rom curves get points on it, and NURBS curves are cut like poly curves. `cuts` has one
+/// entry for each point, or one for all.
+pub fn Curves.subdivide(c: Curves, selection: [bool], cuts: [u32]) -> Curves {
+    let offsets: Vec<u32> = Vec.with_capacity(c.curves_num() + 1)
+    let picks: Vec<Pick> = []
+    let segments: Vec<u32> = []
+    for i in 0..c.curves_num() {
+        offsets.push(picks.len().to_u32())
+        let from = c.start(i)
+        let n = c.size(i)
+        if !is_selected(selection, i) {
+            copy_curve(c, i, mut picks)
+            for _ in 0..n { segments.push(1) }
+            continue
+        }
+        let cyclic = c.is_cyclic(i)
+        let last = n - 1
+        for k in 0..n {
+            let count = if n == 1 || (!cyclic && k == last) { 1 } else { one_or_each(cuts, from + k) + 1 }
+            segments.push(count)
+            let next = if k == last { 0 } else { k + 1 }
+            picks.push(Pick { a: (from + k).to_u32() })
+            let step: f32 = 1.0 / count.to_f32()
+            for s in 1..count {
+                let t = s.to_f32() * step
+                if c.types[i] != .CatmullRom {
+                    picks.push(Pick { a: (from + k).to_u32(), b: (from + next).to_u32(), t, how: .Linear })
+                    continue
+                }
+                let before = if n == 2 { k } else if k > 0 { k - 1 } else if cyclic { last } else { 0 }
+                let after = if n == 2 { next } else if next < last { next + 1 } else if cyclic { 0 } else { next }
+                picks.push(Pick {
+                    a: (from + before).to_u32(), b: (from + k).to_u32(), c: (from + next).to_u32(),
+                    d: (from + after).to_u32(), t, how: .Catmull,
+                })
+            }
+        }
+    }
+    offsets.push(picks.len().to_u32())
+    let out = c.rebuild(Evaluated { offsets: [], bezier: [], bases: [], basis_of: [] }, [], move offsets, picks)
+    for i in 0..c.curves_num() {
+        if c.types[i] == .Bezier && is_selected(selection, i) { subdivide_bezier(c, i, segments, mut out) }
+    }
+    out.drop_custom_knots(c, selection)
+    out
+}
+
+/// `aligned_or_free_handle_type`
+priv fn after_cut(t: HandleType) -> HandleType { if t == .Auto || t == .Align { .Align } else { .Free } }
+
+/// `subdivide_bezier_positions`
+priv fn subdivide_bezier(c: Curves, i: u64, segments: [u32], mut out: Curves) {
+    let from = c.start(i)
+    let n = c.size(i)
+    let to = out.start(i)
+    let size = out.size(i)
+    let cyclic = c.is_cyclic(i)
+    let at = to
+    // a closed curve of one point has a segment to itself here
+    for k in from..from + if cyclic { n } else { n - 1 } {
+        let next = if k + 1 == from + n { from } else { k + 1 }
+        let count = segments[k].to_u64()
+        let end = if at + count == to + size { to } else { at + count }
+        if c.handle_type_right[k] == .Vector && c.handle_type_left[next] == .Vector {
+            out.handle_type_right[at] = .Vector
+            out.handle_type_left[end] = .Vector
+            for s in 1..count {
+                out.handle_type_left[at + s] = .Vector
+                out.handle_type_right[at + s] = .Vector
+            }
+        } else {
+            let start = c.positions[k]
+            let hp = c.handle_right[k]
+            let hn = c.handle_left[next]
+            for s in 0..count - 1 {
+                let cut = bezier_insert(start, hp, hn, c.positions[next], 1.0 / (count - s).to_f32())
+                out.handle_right[at + s] = cut.handle_prev
+                out.handle_left[at + s + 1] = cut.left_handle
+                out.positions[at + s + 1] = cut.position
+                start = cut.position
+                hp = cut.right_handle
+                hn = cut.handle_next
+            }
+            out.handle_right[at + count - 1] = hp
+            out.handle_left[end] = hn
+            out.handle_type_right[at] = after_cut(c.handle_type_right[k])
+            out.handle_type_left[end] = after_cut(c.handle_type_left[next])
+            for s in 1..count {
+                out.handle_type_left[at + s] = .Align
+                out.handle_type_right[at + s] = .Align
+            }
+        }
+        at += count
+    }
+    if !cyclic {
+        out.handle_type_left[to] = c.handle_type_left[from]
+        out.handle_left[to] = c.handle_left[from]
+        out.handle_type_right[to + size - 1] = c.handle_type_right[from + n - 1]
+        out.handle_right[to + size - 1] = c.handle_right[from + n - 1]
+    }
+    auto_handles(cyclic, out.handle_type_left, out.handle_type_right, out.positions, to, size, mut out.handle_left, mut out.handle_right)
+}
