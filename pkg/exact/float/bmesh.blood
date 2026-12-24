@@ -1,0 +1,818 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A private BMesh: vertices, edges, corners ("loops") and faces linked by index instead of pointer.
+//! Ported from Blender's `bmesh_structure.cc`, `bmesh_core.cc`, `bmesh_query.cc`, `bmesh_mods.cc` and
+//! `BLI_mempool.cc`. The links are kept in Blender's order, because results depend on it.
+namespace exact.fast
+
+const NIL: u32 = 0xffff_ffff
+
+/// Bits of `hflag` (`BM_ELEM_*`).
+const SELECT: u8 = 1
+const HIDDEN: u8 = 2
+const SEAM: u8 = 4
+const SMOOTH: u8 = 8
+const TAG: u8 = 16
+const INTERNAL: u8 = 128
+
+/// Bits of `api` (`_FLAG_WALK`, `_FLAG_WALK_ALT`).
+const WALK: u8 = 8
+const WALK_ALT: u8 = 16
+
+@derive(Copy)
+pub struct Vert { co: math.Vec3, e: u32, index: i32, hflag: u8, api: u8, live: bool }
+
+/// `n1`, `p1` are the next and previous edge around `v1`; `n2`, `p2` the same around `v2`.
+@derive(Copy)
+pub struct Edge {
+    v1: u32, v2: u32, l: u32,
+    n1: u32, p1: u32, n2: u32, p2: u32,
+    index: i32, hflag: u8, api: u8, live: bool,
+}
+
+/// `rn`, `rp`: the next and previous corner on the same edge.
+@derive(Copy)
+pub struct Loop { v: u32, e: u32, f: u32, rn: u32, rp: u32, next: u32, prev: u32, api: u8 }
+
+/// `side` is what the caller's test function says in Blender: operand 0 or 1, or -1 to leave it alone.
+@derive(Copy)
+pub struct Face {
+    no: math.Vec3, first: u32, len: u32, index: i32, mat: i16, side: i8, hflag: u8, api: u8, live: bool,
+}
+
+/// Hands out element numbers in the order `BLI_mempool` hands out addresses: the last one freed first,
+/// then the next one never used. Numbers rise with the position in the pool, over all its chunks.
+pub struct Pool { free: Vec<u32>, top: u32 = 0, used: u32 = 0, chunks: u32 = 1, per_chunk: u32 }
+
+/// `want` elements are expected, `nominal` is the chunk size Blender asks for, `bytes` one element.
+pub fn Pool.new(want: u64, nominal: u32, bytes: u32) -> Pool {
+    let size: u32 = 1
+    while size < nominal * bytes { size *= 2 }
+    let chunks = if want <= nominal.to_u64() { 1 } else { (want / nominal.to_u64()).to_u32() + 1 }
+    Pool { free: [], chunks, per_chunk: (size - 16) / bytes }
+}
+
+@inline
+pub fn Pool.take(mut p: Pool) -> u32 {
+    p.used += 1
+    if p.free.try_pop() is .Some(i) { return i }
+    let i = p.top
+    p.top += 1
+    if i / p.per_chunk >= p.chunks { p.chunks = i / p.per_chunk + 1 }
+    i
+}
+
+@inline
+pub fn Pool.give(mut p: Pool, i: u32) {
+    p.used -= 1
+    if p.used == 0 && p.chunks > 1 {
+        p.free.clear()
+        p.top = 0
+        p.chunks = 1
+    } else {
+        p.free.push(i)
+    }
+}
+
+/// `BLI_mempool_iter`: elements made while it runs are met if they lie ahead of it, except in a chunk
+/// added after it handed out the last element of the last one.
+@derive(Copy)
+pub struct Walk { at: u32 = 0, done: bool = false }
+
+pub struct Bm {
+    vs: Vec<Vert> = [],
+    es: Vec<Edge> = [],
+    ls: Vec<Loop> = [],
+    fs: Vec<Face> = [],
+    vpool: Pool,
+    epool: Pool,
+    lpool: Pool,
+    fpool: Pool,
+    vdata: Data = Data {},
+    edata: Data = Data {},
+    ldata: Data = Data {},
+    fdata: Data = Data {},
+    /// The size of an edge in Blender, 72 bytes, or 80 in edit mode.
+    edge_bytes: u32 = 72,
+    /// Scratch space, empty between calls.
+    stack_a: Vec<u32> = [],
+    stack_b: Vec<u32> = [],
+}
+
+pub fn Bm.new(verts: u64, edges: u64, corners: u64, faces: u64) -> Bm {
+    Bm {
+        vpool: Pool.new(verts, 512, 48),
+        epool: Pool.new(edges, 1024, 72),
+        lpool: Pool.new(corners, 2048, 72),
+        fpool: Pool.new(faces, 512, 48),
+    }
+}
+
+// Reading.
+
+@inline(always)
+pub fn Bm.co(b: Bm, v: u32) -> math.Vec3 { b.vs[v.to_u64()].co }
+@inline(always)
+pub fn Bm.ve(b: Bm, v: u32) -> u32 { b.vs[v.to_u64()].e }
+@inline(always)
+pub fn Bm.v1(b: Bm, e: u32) -> u32 { b.es[e.to_u64()].v1 }
+@inline(always)
+pub fn Bm.v2(b: Bm, e: u32) -> u32 { b.es[e.to_u64()].v2 }
+@inline(always)
+pub fn Bm.el(b: Bm, e: u32) -> u32 { b.es[e.to_u64()].l }
+@inline(always)
+pub fn Bm.lv(b: Bm, l: u32) -> u32 { b.ls[l.to_u64()].v }
+@inline(always)
+pub fn Bm.le(b: Bm, l: u32) -> u32 { b.ls[l.to_u64()].e }
+@inline(always)
+pub fn Bm.lf(b: Bm, l: u32) -> u32 { b.ls[l.to_u64()].f }
+@inline(always)
+pub fn Bm.rn(b: Bm, l: u32) -> u32 { b.ls[l.to_u64()].rn }
+@inline(always)
+pub fn Bm.next(b: Bm, l: u32) -> u32 { b.ls[l.to_u64()].next }
+@inline(always)
+pub fn Bm.prev(b: Bm, l: u32) -> u32 { b.ls[l.to_u64()].prev }
+@inline(always)
+pub fn Bm.first(b: Bm, f: u32) -> u32 { b.fs[f.to_u64()].first }
+@inline(always)
+pub fn Bm.flen(b: Bm, f: u32) -> u32 { b.fs[f.to_u64()].len }
+@inline(always)
+pub fn Bm.lco(b: Bm, l: u32) -> math.Vec3 { b.vs[b.ls[l.to_u64()].v.to_u64()].co }
+
+@inline(always)
+pub fn Bm.other_vert(b: Bm, e: u32, v: u32) -> u32 {
+    let ed = b.es[e.to_u64()]
+    if ed.v1 == v { ed.v2 } else if ed.v2 == v { ed.v1 } else { NIL }
+}
+@inline(always)
+pub fn Bm.vert_in_edge(b: Bm, e: u32, v: u32) -> bool { b.es[e.to_u64()].v1 == v || b.es[e.to_u64()].v2 == v }
+@inline(always)
+pub fn Bm.verts_in_edge(b: Bm, v: u32, w: u32, e: u32) -> bool {
+    let ed = b.es[e.to_u64()]
+    (ed.v1 == v && ed.v2 == w) || (ed.v1 == w && ed.v2 == v)
+}
+
+/// The next edge around `v`.
+@inline(always)
+pub fn Bm.disk_next(b: Bm, e: u32, v: u32) -> u32 {
+    let ed = b.es[e.to_u64()]
+    if v == ed.v2 { ed.n2 } else { ed.n1 }
+}
+@inline(always)
+pub fn Bm.disk_prev(b: Bm, e: u32, v: u32) -> u32 {
+    let ed = b.es[e.to_u64()]
+    if v == ed.v2 { ed.p2 } else { ed.p1 }
+}
+@inline(always)
+pub fn Bm.set_disk_next(mut b: Bm, e: u32, v: u32, to: u32) {
+    let i = e.to_u64()
+    if v == b.es[i].v2 { b.es[i].n2 = to } else { b.es[i].n1 = to }
+}
+@inline(always)
+pub fn Bm.set_disk_prev(mut b: Bm, e: u32, v: u32, to: u32) {
+    let i = e.to_u64()
+    if v == b.es[i].v2 { b.es[i].p2 = to } else { b.es[i].p1 = to }
+}
+
+// Flags.
+
+@inline(always)
+pub fn Bm.vtag(b: Bm, v: u32, f: u8) -> bool { b.vs[v.to_u64()].hflag & f != 0 }
+@inline(always)
+pub fn Bm.vtag_on(mut b: Bm, v: u32, f: u8) { b.vs[v.to_u64()].hflag |= f }
+@inline(always)
+pub fn Bm.vtag_off(mut b: Bm, v: u32, f: u8) { b.vs[v.to_u64()].hflag &= ~f }
+@inline(always)
+pub fn Bm.etag(b: Bm, e: u32, f: u8) -> bool { b.es[e.to_u64()].hflag & f != 0 }
+@inline(always)
+pub fn Bm.etag_on(mut b: Bm, e: u32, f: u8) { b.es[e.to_u64()].hflag |= f }
+@inline(always)
+pub fn Bm.etag_off(mut b: Bm, e: u32, f: u8) { b.es[e.to_u64()].hflag &= ~f }
+@inline(always)
+pub fn Bm.vapi(b: Bm, v: u32, f: u8) -> bool { b.vs[v.to_u64()].api & f != 0 }
+@inline(always)
+pub fn Bm.vapi_on(mut b: Bm, v: u32, f: u8) { b.vs[v.to_u64()].api |= f }
+@inline(always)
+pub fn Bm.vapi_off(mut b: Bm, v: u32, f: u8) { b.vs[v.to_u64()].api &= ~f }
+@inline(always)
+pub fn Bm.eapi(b: Bm, e: u32, f: u8) -> bool { b.es[e.to_u64()].api & f != 0 }
+@inline(always)
+pub fn Bm.eapi_on(mut b: Bm, e: u32, f: u8) { b.es[e.to_u64()].api |= f }
+@inline(always)
+pub fn Bm.eapi_off(mut b: Bm, e: u32, f: u8) { b.es[e.to_u64()].api &= ~f }
+@inline(always)
+pub fn Bm.fapi(b: Bm, f: u32, x: u8) -> bool { b.fs[f.to_u64()].api & x != 0 }
+
+// Walking the pools.
+
+@inline
+pub fn Walk.verts(mut w: Walk, b: Bm) -> u32 {
+    if w.done { return NIL }
+    while w.at < b.vpool.top {
+        let i = w.at
+        w.step(b.vpool)
+        if b.vs[i.to_u64()].live { return i }
+        if w.done { return NIL }
+    }
+    w.done = true
+    NIL
+}
+@inline
+pub fn Walk.edges(mut w: Walk, b: Bm) -> u32 {
+    if w.done { return NIL }
+    while w.at < b.epool.top {
+        let i = w.at
+        w.step(b.epool)
+        if b.es[i.to_u64()].live { return i }
+        if w.done { return NIL }
+    }
+    w.done = true
+    NIL
+}
+@inline
+pub fn Walk.faces(mut w: Walk, b: Bm) -> u32 {
+    if w.done { return NIL }
+    while w.at < b.fpool.top {
+        let i = w.at
+        w.step(b.fpool)
+        if b.fs[i.to_u64()].live { return i }
+        if w.done { return NIL }
+    }
+    w.done = true
+    NIL
+}
+@inline(always)
+pub fn Walk.step(mut w: Walk, p: Pool) {
+    w.at += 1
+    if w.at % p.per_chunk == 0 && w.at / p.per_chunk >= p.chunks { w.done = true }
+}
+
+// The disk cycle: the edges around a vertex.
+
+pub fn Bm.disk_append(mut b: Bm, e: u32, v: u32) {
+    let ve = b.ve(v)
+    if ve == NIL {
+        b.vs[v.to_u64()].e = e
+        b.set_disk_next(e, v, e)
+        b.set_disk_prev(e, v, e)
+        return
+    }
+    let last = b.disk_prev(ve, v)
+    b.set_disk_next(e, v, ve)
+    b.set_disk_prev(e, v, last)
+    b.set_disk_prev(ve, v, e)
+    if last != NIL { b.set_disk_next(last, v, e) }
+}
+
+pub fn Bm.disk_remove(mut b: Bm, e: u32, v: u32) {
+    let prev = b.disk_prev(e, v)
+    let next = b.disk_next(e, v)
+    if prev != NIL { b.set_disk_next(prev, v, next) }
+    // Read again: a cycle of one links to itself.
+    next = b.disk_next(e, v)
+    if next != NIL { b.set_disk_prev(next, v, b.disk_prev(e, v)) }
+    if b.ve(v) == e { b.vs[v.to_u64()].e = if e != b.disk_next(e, v) { b.disk_next(e, v) } else { NIL } }
+    b.set_disk_next(e, v, NIL)
+    b.set_disk_prev(e, v, NIL)
+}
+
+/// `bmesh_disk_vert_replace`: edge `e` leaves `src` for `dst`.
+pub fn Bm.disk_replace(mut b: Bm, e: u32, dst: u32, src: u32) {
+    b.disk_remove(e, src)
+    let i = e.to_u64()
+    if b.es[i].v1 == src {
+        b.es[i].v1 = dst
+        b.es[i].n1 = NIL
+        b.es[i].p1 = NIL
+    } else if b.es[i].v2 == src {
+        b.es[i].v2 = dst
+        b.es[i].n2 = NIL
+        b.es[i].p2 = NIL
+    }
+    b.disk_append(e, dst)
+}
+
+/// `bmesh_edge_vert_swap`: the same, corners included.
+pub fn Bm.edge_vert_swap(mut b: Bm, e: u32, dst: u32, src: u32) {
+    let first = b.el(e)
+    if first != NIL {
+        let l = first
+        loop {
+            let n = b.next(l)
+            if b.lv(l) == src { b.ls[l.to_u64()].v = dst } else if b.lv(n) == src { b.ls[n.to_u64()].v = dst }
+            l = b.rn(l)
+            if l == first { break }
+        }
+    }
+    b.disk_replace(e, dst, src)
+}
+
+pub fn Bm.disk_count_at_most(b: Bm, v: u32, max: u32) -> u32 {
+    let first = b.ve(v)
+    if first == NIL { return 0 }
+    let n: u32 = 0
+    let e = first
+    loop {
+        n += 1
+        if n == max { break }
+        e = b.disk_next(e, v)
+        if e == first { break }
+    }
+    n
+}
+
+// The radial cycle: the corners along an edge.
+
+pub fn Bm.radial_append(mut b: Bm, e: u32, l: u32) {
+    let i = l.to_u64()
+    let el = b.el(e)
+    if el == NIL {
+        b.ls[i].rn = l
+        b.ls[i].rp = l
+    } else {
+        let after = b.rn(el)
+        b.ls[i].rp = el
+        b.ls[i].rn = after
+        b.ls[after.to_u64()].rp = l
+        b.ls[el.to_u64()].rn = l
+    }
+    b.es[e.to_u64()].l = l
+    b.ls[i].e = e
+}
+
+pub fn Bm.radial_remove(mut b: Bm, e: u32, l: u32) {
+    let i = l.to_u64()
+    let n = b.ls[i].rn
+    let p = b.ls[i].rp
+    if n != l {
+        if b.el(e) == l { b.es[e.to_u64()].l = n }
+        b.ls[n.to_u64()].rp = p
+        b.ls[p.to_u64()].rn = n
+    } else if b.el(e) == l {
+        b.es[e.to_u64()].l = NIL
+    }
+    b.ls[i].rn = NIL
+    b.ls[i].rp = NIL
+    b.ls[i].e = NIL
+}
+
+pub fn Bm.radial_unlink(mut b: Bm, l: u32) {
+    let i = l.to_u64()
+    let n = b.ls[i].rn
+    let p = b.ls[i].rp
+    if n != l {
+        b.ls[n.to_u64()].rp = p
+        b.ls[p.to_u64()].rn = n
+    }
+    b.ls[i].rn = NIL
+    b.ls[i].rp = NIL
+    b.ls[i].e = NIL
+}
+
+// Making and killing.
+
+/// A new vertex with default values.
+pub fn Bm.vert_create(mut b: Bm, co: math.Vec3) -> u32 {
+    let v = b.vpool.take()
+    let new = Vert { co, e: NIL, index: -1, hflag: 0, api: 0, live: true }
+    if v.to_u64() == b.vs.len() { b.vs.push(new) } else { b.vs[v.to_u64()] = new }
+    b.vdata.reset(v)
+    v
+}
+
+pub fn Bm.edge_create(mut b: Bm, v1: u32, v2: u32) -> u32 {
+    let e = b.epool.take()
+    let new = Edge {
+        v1, v2, l: NIL, n1: NIL, p1: NIL, n2: NIL, p2: NIL, index: -1, hflag: SMOOTH, api: 0, live: true,
+    }
+    if e.to_u64() == b.es.len() { b.es.push(new) } else { b.es[e.to_u64()] = new }
+    b.disk_append(e, v1)
+    b.disk_append(e, v2)
+    b.edata.reset(e)
+    e
+}
+
+/// A new edge that takes flags and values from `like`.
+pub fn Bm.edge_create_like(mut b: Bm, v1: u32, v2: u32, like: u32) -> u32 {
+    let e = b.edge_create(v1, v2)
+    b.edge_attrs_copy(like, e)
+    e
+}
+
+@inline
+pub fn Bm.edge_attrs_copy(mut b: Bm, src: u32, dst: u32) {
+    b.edata.copy_row(src, dst)
+    let h = b.es[src.to_u64()].hflag
+    b.es[dst.to_u64()].hflag = b.es[dst.to_u64()].hflag & SELECT | h & ~SELECT
+}
+
+pub fn Bm.loop_create(mut b: Bm, v: u32, e: u32, f: u32) -> u32 {
+    let l = b.lpool.take()
+    let new = Loop { v, e, f, rn: NIL, rp: NIL, next: NIL, prev: NIL, api: 0 }
+    if l.to_u64() == b.ls.len() { b.ls.push(new) } else { b.ls[l.to_u64()] = new }
+    b.ldata.reset(l)
+    l
+}
+
+/// The face of these vertices and the edges that leave them. `verts` is not empty.
+pub fn Bm.face_create(mut b: Bm, verts: [u32], edges: [u32]) -> u32 {
+    let f = b.fpool.take()
+    let new = Face {
+        no: math.Vec3.ZERO, first: NIL, len: verts.len().to_u32(),
+        index: -1, mat: 0, side: 0, hflag: 0, api: 0, live: true,
+    }
+    if f.to_u64() == b.fs.len() { b.fs.push(new) } else { b.fs[f.to_u64()] = new }
+    let last = NIL
+    for i in 0..verts.len() {
+        let l = b.loop_create(verts[i], edges[i], f)
+        b.radial_append(edges[i], l)
+        if last == NIL {
+            b.fs[f.to_u64()].first = l
+        } else {
+            b.ls[l.to_u64()].prev = last
+            b.ls[last.to_u64()].next = l
+        }
+        last = l
+    }
+    let first = b.first(f)
+    b.ls[first.to_u64()].prev = last
+    b.ls[last.to_u64()].next = first
+    b.fdata.reset(f)
+    f
+}
+
+pub fn Bm.kill_only_vert(mut b: Bm, v: u32) { b.vs[v.to_u64()].live = false; b.vpool.give(v) }
+pub fn Bm.kill_only_edge(mut b: Bm, e: u32) { b.es[e.to_u64()].live = false; b.epool.give(e) }
+pub fn Bm.kill_only_face(mut b: Bm, f: u32) { b.fs[f.to_u64()].live = false; b.fpool.give(f) }
+
+pub fn Bm.face_kill(mut b: Bm, f: u32) {
+    let first = b.first(f)
+    if first != NIL {
+        let l = first
+        loop {
+            let n = b.next(l)
+            b.radial_remove(b.le(l), l)
+            b.lpool.give(l)
+            l = n
+            if l == first { break }
+        }
+    }
+    b.kill_only_face(f)
+}
+
+/// Kills a face with the edges and vertices nothing else uses.
+pub fn Bm.face_kill_loose(mut b: Bm, f: u32) {
+    let first = b.first(f)
+    if first != NIL {
+        let l = first
+        loop {
+            let n = b.next(l)
+            let e = b.le(l)
+            b.radial_remove(e, l)
+            b.lpool.give(l)
+            if b.el(e) == NIL {
+                let v1 = b.v1(e)
+                let v2 = b.v2(e)
+                b.disk_remove(e, v1)
+                b.disk_remove(e, v2)
+                b.kill_only_edge(e)
+                if b.ve(v1) == NIL { b.kill_only_vert(v1) }
+                if b.ve(v2) == NIL && v2 != v1 { b.kill_only_vert(v2) }
+            }
+            l = n
+            if l == first { break }
+        }
+    }
+    b.kill_only_face(f)
+}
+
+pub fn Bm.edge_kill(mut b: Bm, e: u32) {
+    while b.el(e) != NIL { b.face_kill(b.lf(b.el(e))) }
+    b.disk_remove(e, b.v1(e))
+    b.disk_remove(e, b.v2(e))
+    b.kill_only_edge(e)
+}
+
+pub fn Bm.vert_kill(mut b: Bm, v: u32) {
+    while b.ve(v) != NIL { b.edge_kill(b.ve(v)) }
+    b.kill_only_vert(v)
+}
+
+// Questions.
+
+/// `BM_edge_exists`: walks around both vertices at once, so which of two double edges it finds
+/// depends on both.
+pub fn Bm.edge_exists(b: Bm, v: u32, w: u32) -> u32 {
+    let ea = b.ve(v)
+    let eb = b.ve(w)
+    if ea == NIL || eb == NIL { return NIL }
+    let i = ea
+    let j = eb
+    loop {
+        if b.vert_in_edge(i, w) { return i }
+        if b.vert_in_edge(j, v) { return j }
+        i = b.disk_next(i, v)
+        if i == ea { break }
+        j = b.disk_next(j, w)
+        if j == eb { break }
+    }
+    NIL
+}
+
+/// `BM_edge_find_double`
+pub fn Bm.edge_has_double(b: Bm, e: u32) -> bool {
+    let v = b.v1(e)
+    let w = b.v2(e)
+    let i = b.disk_next(e, v)
+    while i != e {
+        if b.vert_in_edge(i, w) { return true }
+        i = b.disk_next(i, v)
+    }
+    false
+}
+
+pub fn Bm.edge_in_face(b: Bm, e: u32, f: u32) -> bool {
+    let first = b.el(e)
+    if first == NIL { return false }
+    let l = first
+    loop {
+        if b.lf(l) == f { return true }
+        l = b.rn(l)
+        if l == first { break }
+    }
+    false
+}
+
+pub fn Bm.vert_in_face(b: Bm, v: u32, f: u32) -> bool {
+    let first = b.first(f)
+    let l = first
+    loop {
+        if b.lv(l) == v { return true }
+        l = b.next(l)
+        if l == first { break }
+    }
+    false
+}
+
+/// Exactly two edges meet here.
+pub fn Bm.is_edge_pair(b: Bm, v: u32) -> bool {
+    let e = b.ve(v)
+    if e == NIL { return false }
+    let o = b.disk_next(e, v)
+    o != e && b.disk_next(o, v) == e
+}
+
+pub fn Bm.faces_share_edge(b: Bm, f: u32, g: u32) -> bool {
+    let first = b.first(f)
+    let l = first
+    loop {
+        if b.edge_in_face(b.le(l), g) { return true }
+        l = b.next(l)
+        if l == first { break }
+    }
+    false
+}
+
+pub fn Bm.radial_find_first(b: Bm, l: u32, v: u32) -> u32 {
+    let i = l
+    loop {
+        if b.lv(i) == v { return i }
+        i = b.rn(i)
+        if i == l { break }
+    }
+    NIL
+}
+
+pub fn Bm.radial_find_next(b: Bm, l: u32, v: u32) -> u32 {
+    let i = b.rn(l)
+    loop {
+        if b.lv(i) == v { return i }
+        i = b.rn(i)
+        if i == l { break }
+    }
+    l
+}
+
+/// The corners at `v`, in the order `BM_LOOPS_OF_VERT` gives them.
+pub fn Bm.loops_of_vert(b: Bm, v: u32, mut out: Vec<u32>) {
+    out.clear()
+    let e0 = b.ve(v)
+    if e0 == NIL { return }
+    let count: u64 = 0
+    let first = NIL
+    let e = e0
+    loop {
+        let l0 = b.el(e)
+        if l0 != NIL {
+            if first == NIL { first = if b.lv(l0) == v { l0 } else { b.next(l0) } }
+            let l = l0
+            loop {
+                if b.lv(l) == v { count += 1 }
+                l = b.rn(l)
+                if l == l0 { break }
+            }
+        }
+        e = b.disk_next(e, v)
+        if e == e0 { break }
+    }
+    if count == 0 || first == NIL { return }
+    let l = first
+    e = b.le(first)
+    loop {
+        out.push(l)
+        if out.len() == count { return }
+        l = b.radial_find_next(l, v)
+        if l == first {
+            // On to the next edge that starts a corner here.
+            let g = b.disk_next(e, v)
+            loop {
+                if b.el(g) != NIL && b.radial_find_first(b.el(g), v) != NIL { e = g; break }
+                g = b.disk_next(g, v)
+                if g == e { break }
+            }
+            first = b.radial_find_first(b.el(e), v)
+            if first == NIL { return }
+            l = first
+        }
+    }
+}
+
+/// `BM_vert_pair_share_face_check`
+pub fn Bm.verts_share_face(mut b: Bm, v: u32, w: u32) -> bool {
+    if b.ve(v) == NIL || b.ve(w) == NIL { return false }
+    let first = b.ve(v)
+    let e = first
+    loop {
+        let l0 = b.el(e)
+        if l0 != NIL {
+            let l = l0
+            loop {
+                if b.lv(l) == v && b.vert_in_face(w, b.lf(l)) { return true }
+                l = b.rn(l)
+                if l == l0 { break }
+            }
+        }
+        e = b.disk_next(e, v)
+        if e == first { break }
+    }
+    false
+}
+
+/// `BM_face_exists`
+pub fn Bm.face_exists(b: Bm, vs: [u32]) -> bool {
+    let e0 = b.ve(vs[0])
+    if e0 == NIL { return false }
+    let e = e0
+    loop {
+        let l0 = b.el(e)
+        if l0 != NIL {
+            let l = l0
+            loop {
+                if b.lv(l) == vs[0] && b.flen(b.lf(l)).to_u64() == vs.len() {
+                    let i: u64 = 2
+                    if b.lv(b.next(l)) == vs[1] {
+                        let w = b.next(b.next(l))
+                        while i < vs.len() && b.lv(w) == vs[i] { w = b.next(w); i += 1 }
+                    } else if b.lv(b.prev(l)) == vs[1] {
+                        let w = b.prev(b.prev(l))
+                        while i < vs.len() && b.lv(w) == vs[i] { w = b.prev(w); i += 1 }
+                    }
+                    if i == vs.len() && vs.len() > 2 { return true }
+                }
+                l = b.rn(l)
+                if l == l0 { break }
+            }
+        }
+        e = b.disk_next(e, vs[0])
+        if e == e0 { break }
+    }
+    false
+}
+
+/// `BM_vert_splice_check_double_edge`
+pub fn Bm.splice_makes_double_edge(mut b: Bm, v: u32, w: u32) -> bool {
+    let ea = b.ve(v)
+    let eb = b.ve(w)
+    if ea == NIL || eb == NIL { return false }
+    let e = ea
+    loop {
+        b.vapi_on(b.other_vert(e, v), WALK)
+        e = b.disk_next(e, v)
+        if e == ea { break }
+    }
+    let double = false
+    e = eb
+    loop {
+        if b.vapi(b.other_vert(e, w), WALK) { double = true; break }
+        e = b.disk_next(e, w)
+        if e == eb { break }
+    }
+    e = ea
+    loop {
+        b.vapi_off(b.other_vert(e, v), WALK)
+        e = b.disk_next(e, v)
+        if e == ea { break }
+    }
+    double
+}
+
+/// `BM_vert_splice_check_double_face`: whether two faces of the same length, one at each vertex, have
+/// all their other vertices in common. Blender sorts by length only to compare fewer pairs.
+pub fn Bm.splice_makes_double_face(mut b: Bm, v: u32, w: u32) -> bool {
+    if b.ve(v) == NIL || b.ve(w) == NIL { return false }
+    let la = std.mem.take(mut b.stack_a)
+    let lb = std.mem.take(mut b.stack_b)
+    corners_at(b, v, mut la)
+    corners_at(b, w, mut lb)
+    let found = double_face_among(b, la, lb)
+    la.clear()
+    lb.clear()
+    b.stack_a = move la
+    b.stack_b = move lb
+    found
+}
+
+priv fn corners_at(b: Bm, v: u32, mut out: Vec<u32>) {
+    let first = b.ve(v)
+    let e = first
+    loop {
+        let l0 = b.el(e)
+        if l0 != NIL {
+            let l = l0
+            loop {
+                if b.lv(l) == v { out.push(l) }
+                l = b.rn(l)
+                if l == l0 { break }
+            }
+        }
+        e = b.disk_next(e, v)
+        if e == first { break }
+    }
+}
+
+priv fn double_face_among(b: Bm, la: Vec<u32>, lb: Vec<u32>) -> bool {
+    for x in la {
+        let n = b.flen(b.lf(x))
+        for y in lb {
+            if b.flen(b.lf(y)) != n { continue }
+            let xn = b.lv(b.next(x))
+            let xp = b.lv(b.prev(x))
+            let yn = b.lv(b.next(y))
+            let yp = b.lv(b.prev(y))
+            if xn == yn && xp == yp {
+                if same_run(b, b.next(b.next(x)), b.prev(b.prev(x)), b.next(b.next(y)), false) { return true }
+            } else if xn == yp && xp == yn {
+                if same_run(b, b.next(b.next(x)), b.prev(b.prev(x)), b.prev(b.prev(y)), true) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// `BM_face_pair_overlap_check_subset_*_winding`
+priv fn same_run(b: Bm, from: u32, to: u32, other: u32, back: bool) -> bool {
+    let x = from
+    let y = other
+    let left = b.flen(b.lf(from))
+    loop {
+        if b.lv(x) != b.lv(y) { return false }
+        if x == to || left == 0 { return true }
+        left -= 1
+        x = b.next(x)
+        y = if back { b.prev(y) } else { b.next(y) }
+    }
+}
+
+/// `BM_vert_collapse_check_double_face`, for a vertex with two edges.
+pub fn Bm.collapse_makes_double_face(b: Bm, v: u32) -> bool {
+    let e = b.ve(v)
+    let first = b.el(e)
+    if first == NIL { return false }
+    let eb = if b.lv(first) == v { b.le(b.prev(first)) } else { b.le(b.next(first)) }
+    let va = b.other_vert(e, v)
+    let vb = b.other_vert(eb, v)
+    if va == NIL || vb == NIL || va == vb { return false }
+    let ex = b.edge_exists(va, vb)
+    if ex == NIL || b.el(ex) == NIL { return false }
+    let i = first
+    loop {
+        if b.flen(b.lf(i)) > 3 {
+            let c = if b.lv(i) == v { i } else if b.lv(b.next(i)) == v { b.next(i) } else { b.prev(i) }
+            let l0 = b.el(ex)
+            let j = l0
+            loop {
+                if b.flen(b.lf(i)) - 1 == b.flen(b.lf(j)) {
+                    let beg = b.next(c)
+                    let end = b.prev(c)
+                    let swap = b.lv(beg) == b.lv(j)
+                    let from = if swap { b.prev(j) } else { b.next(b.next(j)) }
+                    if same_run(b, b.next(beg), b.prev(end), from, swap) { return true }
+                }
+                j = b.rn(j)
+                if j == l0 { break }
+            }
+        }
+        i = b.rn(i)
+        if i == first { break }
+    }
+    false
+}

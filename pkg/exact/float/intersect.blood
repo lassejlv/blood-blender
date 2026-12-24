@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Cuts a mesh where its triangles cross, and keeps, drops or turns the pieces for a boolean.
+//! Ported from Blender's `bmesh_intersect.cc`.
+namespace exact.fast
+
+/// The arguments of `BM_mesh_intersect`.
+@derive(Copy)
+pub struct Cut {
+    /// `.None` only cuts.
+    op: Option<exact.Op> = .None,
+    /// Faces of side 0 against each other, instead of side 0 against side 1.
+    use_self: bool = false,
+    /// Open the mesh along the cuts.
+    separate: bool = false,
+    /// Drop the vertices that only exist because faces were cut up into triangles.
+    dissolve: bool = true,
+    /// Join loose cuts inside a face to its rim, so that they can become holes.
+    island_connect: bool = true,
+    /// As above for parts that hang on a single vertex. Only with `island_connect`.
+    partial_connect: bool = false,
+    /// Leave the cut edges tagged.
+    edge_tag: bool = false,
+    threshold: f32 = 0.000001,
+}
+
+@derive(Copy)
+struct Epsilon { eps: f32, eps2x: f32, eps2x_sq: f32, margin: f32, margin_sq: f32 }
+
+/// The edge of a set `BM_mesh_intersect` keeps apart (`wire_edges`), as a bit of `api`.
+const WIRE: u8 = 1
+
+const TRI: u64 = 3
+
+/// Where an edge and a triangle were found to cross, by the numbers of their vertices.
+struct CrossTable { slots: Vec<u32>, keys: Vec<[i32; 4]> = [], verts: Vec<u32> = [] }
+
+@overflow(wrap)
+priv fn cross_hash(k: [i32; 4]) -> u64 {
+    let h: u64 = k[0].to_u32().to_u64() | k[1].to_u32().to_u64() << 32
+    h = (h ^ h >> 29) * 0x9e37_79b9_7f4a_7c15
+    h ^= k[2].to_u32().to_u64() | k[3].to_u32().to_u64() << 32
+    h = (h ^ h >> 32) * 0xbf58_476d_1ce4_e5b9
+    h ^ h >> 31
+}
+
+pub fn CrossTable.find(t: CrossTable, k: [i32; 4]) -> u32 {
+    let mask = t.slots.len() - 1
+    let at = cross_hash(k) & mask
+    while t.slots[at] != NIL {
+        let i = t.slots[at].to_u64()
+        let q = t.keys[i]
+        if q[0] == k[0] && q[1] == k[1] && q[2] == k[2] && q[3] == k[3] { return t.verts[i] }
+        at = (at + 1) & mask
+    }
+    NIL
+}
+
+pub fn CrossTable.put(mut t: CrossTable, k: [i32; 4], v: u32) {
+    t.keys.push(k)
+    t.verts.push(v)
+    if t.keys.len() * 2 > t.slots.len() {
+        t.slots = Vec.filled(t.slots.len() * 2, NIL)
+        for i in 0..t.keys.len() { t.place(i) }
+    } else {
+        t.place(t.keys.len() - 1)
+    }
+}
+
+pub fn CrossTable.place(mut t: CrossTable, i: u64) {
+    let mask = t.slots.len() - 1
+    let at = cross_hash(t.keys[i]) & mask
+    while t.slots[at] != NIL { at = (at + 1) & mask }
+    t.slots[at] = i.to_u32()
+}
+
+/// Up to 16 vertices a triangle takes part in a crossing with. Blender has room for 8.
+@derive(Copy)
+struct Few { len: u64, v: [u32; 16] }
+
+struct State {
+    eps: Epsilon,
+    crossings: CrossTable,
+    /// Edge to the vertices that will split it.
+    edge_verts: ListHash,
+    /// Face, by its place in the table, to the edges that will cut it.
+    face_edges: ListHash,
+    /// Vertices to drop again, the first made first.
+    dissolve: Vec<u32>,
+}
+
+/// Blender's table of edges is ordered by where they lie in memory, so its results change from run to
+/// run. Here the edges lie where they would if the pool's chunks were 128 KiB apart from this address.
+/// Every address gives an answer Blender can give as well.
+const EDGE_POOL: u64 = 0x1000_0000_0010
+
+@inline
+priv fn edge_hash(b: Bm, e: u32) -> u32 {
+    let chunk = (e / b.epool.per_chunk).to_u64()
+    let at = EDGE_POOL + chunk * 0x2_0000 + (e % b.epool.per_chunk).to_u64() * b.edge_bytes.to_u64()
+    (at >> 4).to_u32() | at.to_u32() << 28
+}
+
+@inline
+priv fn State.edge_vert(mut s: State, b: Bm, e: u32, v: u32, once: bool) { s.edge_verts.add(e, edge_hash(b, e), v, once) }
+
+/// `intersect_line_tri`: which part of the triangle the edge crosses, 0 to 2 for its edges, 3 for the
+/// inside, -1 for none.
+priv fn line_tri(a: math.Vec3, c: math.Vec3, t: [math.Vec3; 3], normal: math.Vec3, e: Epsilon) -> (i32, math.Vec3) {
+    let dir = normalize(sub(a, c))
+    for i in 0..3u64 {
+        let t0 = t[i]
+        let t1 = t[if i == 2 { 0 } else { i + 1 }]
+        if std.f32.abs(dot(dir, normalize(sub(t0, t1)))) >= 1.0 - e.eps { continue }
+        let x = line_line(a, c, t0, t1)
+        if x.kind == 0 || !(x.kind == 1 || dist_sq(x.a, x.b) <= e.margin_sq) { continue }
+        let f = line_factor(x.b, t0, t1)
+        if !(f >= e.margin && f <= 1.0 - e.margin) { continue }
+        f = line_factor(x.a, a, c)
+        if f >= e.margin && f <= 1.0 - e.margin { return (i.to_i32(), x.a) }
+    }
+    if std.f32.abs(dot(dir, normal)) >= e.eps {
+        let f = segment_tri(a, c, t[0], t[1], t[2])
+        // A NaN passes the test for a hit, and fails this one.
+        if f >= e.margin && f <= 1.0 - e.margin {
+            let x = interp(a, c, f)
+            if min2(min2(dist_sq(t[0], x), dist_sq(t[1], x)), dist_sq(t[2], x)) >= e.margin_sq { return (3, x) }
+        }
+    }
+    (-1, a)
+}
+
+/// `KEY_EDGE_TRI_ORDER`
+priv fn edge_key(a: i32, b: i32, c: i32, d: i32) -> [i32; 4] {
+    let lo = if c > d { d } else { c }
+    let hi = if c > d { c } else { d }
+    if a > lo { [lo, hi, a, b] } else { [a, b, lo, hi] }
+}
+
+/// `bm_isect_edge_tri`: the vertex where the edge from `v0` to `v1` crosses the triangle, or `NIL`.
+priv fn State.edge_tri(mut s: State, mut b: Bm, va: u32, vb: u32, t: [u32; 3], tri: u32, normal: math.Vec3) -> u32 {
+    let flip = b.vs[va.to_u64()].index > b.vs[vb.to_u64()].index
+    let v0 = if flip { vb } else { va }
+    let v1 = if flip { va } else { vb }
+    let i0 = b.vs[v0.to_u64()].index
+    let i1 = b.vs[v1.to_u64()].index
+    let t0 = b.vs[t[0].to_u64()].index
+    let t1 = b.vs[t[1].to_u64()].index
+    let t2 = b.vs[t[2].to_u64()].index
+    let keys: [[i32; 4]; 4] = [
+        edge_key(i0, i1, t0, t1), edge_key(i0, i1, t1, t2), edge_key(i0, i1, t2, t0), [i0, i1, tri.to_i32(), -1],
+    ]
+    if !s.crossings.keys.is_empty() {
+        for k in keys {
+            let v = s.crossings.find(k)
+            if v != NIL { return v }
+        }
+    }
+    let (side, co) = line_tri(b.co(v0), b.co(v1), [b.co(t[0]), b.co(t[1]), b.co(t[2])], normal, s.eps)
+    if side < 0 { return NIL }
+    let v = b.vert_create(co)
+    let e = b.edge_exists(v0, v1)
+    if e != NIL {
+        s.edge_vert(b, e, v, false)
+    } else {
+        b.vtag_on(v, TAG)
+        s.dissolve.push(v)
+    }
+    let at = side.to_u64()
+    if at != TRI {
+        let g = b.edge_exists(t[at], t[if at == 2 { 0 } else { at + 1 }])
+        if g != NIL { s.edge_vert(b, g, v, false) }
+    }
+    s.crossings.put(keys[at], v)
+    v
+}
+
+@inline(always)
+priv fn note(mut b: Bm, mut f: Few, v: u32, bit: u8) {
+    if b.vapi(v, bit) || f.len >= 16 { return }
+    b.vapi_on(v, bit)
+    f.v[f.len] = v
+    f.len += 1
+}
+
+/// `bm_isect_tri_tri`
+priv fn State.tri_tri(mut s: State, mut b: Bm, ia: u32, ib: u32, a: [u32; 3], c: [u32; 3], no_shared: bool) {
+    let fa = b.lf(a[0])
+    let fb = b.lf(c[0])
+    let va: [u32; 3] = [b.lv(a[0]), b.lv(a[1]), b.lv(a[2])]
+    let vb: [u32; 3] = [b.lv(c[0]), b.lv(c[1]), b.lv(c[2])]
+    if no_shared {
+        for x in va { if x == vb[0] || x == vb[1] || x == vb[2] { return } }
+    } else if b.faces_share_edge(fa, fb) {
+        return
+    }
+    let la = Few { len: 0, v: [0; 16] }
+    let lb = Few { len: 0, v: [0; 16] }
+    for x in va {
+        for y in vb {
+            if dist_sq(b.co(x), b.co(y)) <= s.eps.eps2x_sq {
+                note(mut b, mut la, x, WALK)
+                note(mut b, mut lb, y, WALK_ALT)
+            }
+        }
+    }
+    s.verts_on_edges(mut b, va, vb, WALK, WALK_ALT, mut lb)
+    s.verts_on_edges(mut b, vb, va, WALK_ALT, WALK, mut la)
+    s.verts_in_tri(mut b, va, vb, WALK, mut la, mut lb)
+    s.verts_in_tri(mut b, vb, va, WALK_ALT, mut la, mut lb)
+    if la.len < 3 || lb.len < 3 {
+        let na = normal_tri(b.co(va[0]), b.co(va[1]), b.co(va[2]))
+        let nb = normal_tri(b.co(vb[0]), b.co(vb[1]), b.co(vb[2]))
+        s.edges_through_tri(mut b, va, vb, ib, nb, WALK, mut la, mut lb)
+        s.edges_through_tri(mut b, vb, va, ia, na, WALK_ALT, mut la, mut lb)
+        s.crossing_edge(mut b, la, fa)
+        s.crossing_edge(mut b, lb, fb)
+    }
+    for i in 0..la.len { b.vapi_off(la.v[i], WALK) }
+    for i in 0..lb.len { b.vapi_off(lb.v[i], WALK_ALT) }
+}
+
+/// Vertices `p` that lie on an edge of the triangle `q`. They go on the list of `q`.
+priv fn State.verts_on_edges(mut s: State, mut b: Bm, p: [u32; 3], q: [u32; 3], pbit: u8, qbit: u8, mut out: Few) {
+    for v in p {
+        if b.vapi(v, pbit) { continue }
+        for i in 0..3u64 {
+            let q0 = q[i]
+            let q1 = q[if i == 2 { 0 } else { i + 1 }]
+            if b.vapi(q0, qbit) || b.vapi(q1, qbit) { continue }
+            let co = b.co(v)
+            let f = line_factor(co, b.co(q0), b.co(q1))
+            if !(f > 0.0 - s.eps.eps && f < 1.0 + s.eps.eps) { continue }
+            if dist_sq(interp(b.co(q0), b.co(q1), f), co) <= s.eps.eps2x_sq {
+                note(mut b, mut out, v, qbit)
+                let e = b.edge_exists(q0, q1)
+                if e != NIL { s.edge_vert(b, e, v, true) }
+                break
+            }
+        }
+    }
+}
+
+/// Vertices `p` that lie inside the triangle `q`. They go on both lists.
+priv fn State.verts_in_tri(s: State, mut b: Bm, p: [u32; 3], q: [u32; 3], pbit: u8, mut la: Few, mut lb: Few) {
+    if b.vapi(p[0], pbit) && b.vapi(p[1], pbit) && b.vapi(p[2], pbit) { return }
+    // `tri_v3_scale` moves one corner after the other, but its middle is taken before.
+    let mid = mid3(b.co(q[0]), b.co(q[1]), b.co(q[2]))
+    let f = 1.0 - s.eps.eps2x
+    let t0 = interp(mid, b.co(q[0]), f)
+    let t1 = interp(mid, b.co(q[1]), f)
+    let t2 = interp(mid, b.co(q[2]), f)
+    for v in p {
+        if b.vapi(v, pbit) { continue }
+        let (over, x) = point_tri(b.co(v), t0, t1, t2)
+        if over && dist_sq(x, b.co(v)) <= s.eps.eps2x_sq {
+            note(mut b, mut la, v, WALK)
+            note(mut b, mut lb, v, WALK_ALT)
+        }
+    }
+}
+
+/// Edges of `p` that cross the triangle `q`.
+priv fn State.edges_through_tri(
+    mut s: State, mut b: Bm, p: [u32; 3], q: [u32; 3], tri: u32, normal: math.Vec3, pbit: u8, mut la: Few, mut lb: Few,
+) {
+    for i in 0..3u64 {
+        let p0 = p[i]
+        let p1 = p[if i == 2 { 0 } else { i + 1 }]
+        if b.vapi(p0, pbit) || b.vapi(p1, pbit) { continue }
+        let v = s.edge_tri(mut b, p0, p1, q, tri, normal)
+        if v != NIL {
+            note(mut b, mut la, v, WALK)
+            note(mut b, mut lb, v, WALK_ALT)
+        }
+    }
+}
+
+/// Two vertices on a face make an edge that will cut it.
+priv fn State.crossing_edge(mut s: State, mut b: Bm, l: Few, f: u32) {
+    if l.len != 2 { return }
+    let e = b.edge_exists(l.v[0], l.v[1])
+    let old = e != NIL
+    if !old { e = b.edge_create(l.v[0], l.v[1]) }
+    b.eapi_on(e, WIRE)
+    if old && b.edge_in_face(e, f) { return }
+    let at = b.fs[f.to_u64()].index.to_u32()
+    s.face_edges.add(at, hash_int(at), e, old)
+}
+
+/// `BM_mesh_intersect`. `tris` are the corners of the triangles of all faces. Returns whether
+/// anything was cut, dropped or turned.
+pub fn Bm.intersect(mut b: Bm, tris: Vec<[u32; 3]>, cut: Cut) -> bool {
+    let eps = cut.threshold
+    let eps2x = eps * 2.0
+    let margin = eps2x * 10.0
+    let s = State {
+        eps: Epsilon { eps, eps2x, eps2x_sq: eps2x * eps2x, margin, margin_sq: margin * margin },
+        crossings: CrossTable { slots: Vec.filled(64, NIL) },
+        edge_verts: ListHash.new(), face_edges: ListHash.new(), dissolve: [],
+    }
+    let faces = b.number()
+    if cut.dissolve {
+        for i in 0..b.vs.len() { b.vs[i].hflag &= ~TAG }
+        for i in 0..b.es.len() { b.es[i].hflag &= ~TAG }
+    }
+    // Vertex numbers, read again when needed: Blender keeps pointers to the coordinates.
+    let tri_verts: Vec<[u32; 3]> = Vec.with_capacity(tris.len())
+    for t in tris { tri_verts.push([b.lv(t[0]), b.lv(t[1]), b.lv(t[2])]) }
+
+    let tree_a = side_tree(b, tris, 0, margin)
+    let tree_b = side_tree(b, tris, if cut.use_self { 0 } else { 1 }, margin)
+    let pairs = overlaps(tree_b, tree_a)
+    let boolean = cut.op is .Some(_)
+    for p in pairs { s.tri_tri(mut b, p.0, p.1, tris[p.0.to_u64()], tris[p.1.to_u64()], boolean) }
+
+    b.split_edges(s)
+    if cut.dissolve && !boolean { b.dissolve_wires(mut s, mut faces) }
+    b.cut_faces(s, faces, cut)
+
+    if cut.separate {
+        for i in 0..b.es.len() { b.tag_wire(i, true) }
+        b.edgesplit()
+    } else if boolean || cut.edge_tag {
+        for i in 0..b.es.len() { b.tag_wire(i, false) }
+    }
+    let changed = !s.face_edges.keys.is_empty()
+    if cut.op is .Some(op) {
+        if b.pick(op, tri_verts, tree_a, tree_b, s.dissolve, cut.dissolve) { changed = true }
+    }
+    for i in 0..b.es.len() { b.es[i].api &= ~WIRE }
+    changed
+}
+
+pub fn Bm.tag_wire(mut b: Bm, i: u64, clear: bool) {
+    if clear { b.es[i].hflag &= ~TAG }
+    if b.es[i].api & WIRE != 0 { b.es[i].hflag |= TAG }
+}
+
+/// `BM_mesh_elem_index_ensure` and the face table.
+pub fn Bm.number(mut b: Bm) -> Vec<u32> {
+    let n: i32 = 0
+    for i in 0..b.vs.len() { if b.vs[i].live { b.vs[i].index = n; n += 1 } }
+    let table: Vec<u32> = Vec.with_capacity(b.fpool.used.to_u64())
+    for i in 0..b.fs.len() {
+        if b.fs[i].live {
+            b.fs[i].index = table.len().to_i32()
+            table.push(i.to_u32())
+        }
+    }
+    table
+}
+
+priv fn side_tree(b: Bm, tris: Vec<[u32; 3]>, side: i8, epsilon: f32) -> Bvh {
+    let t = Bvh.new(tris.len(), epsilon)
+    for i in 0..tris.len() {
+        let l = tris[i]
+        if b.fs[b.lf(l[0]).to_u64()].side == side { t.insert(i.to_u32(), [b.lco(l[0]), b.lco(l[1]), b.lco(l[2])]) }
+    }
+    t.balance()
+    t
+}
+
+/// Puts the vertices found on each edge into it.
+priv fn Bm.split_edges(mut b: Bm, s: State) {
+    let list: Vec<u32> = []
+    let sorted: Vec<Keyed> = []
+    for entry in s.edge_verts.order() {
+        let e = s.edge_verts.keys[entry.to_u64()]
+        s.edge_verts.list(entry, mut list)
+        let start = b.v1(e)
+        sorted.clear()
+        for v in list { sorted.push(Keyed { val: dist_sq(b.co(start), b.co(v)), id: v }) }
+        std_sort(mut sorted)
+        let wire = b.eapi(e, WIRE)
+        let prev = start
+        for k in sorted {
+            let v = k.id
+            let f = line_factor(b.co(v), b.co(b.v1(e)), b.co(b.v2(e)))
+            if !b.vert_in_edge(e, prev) { continue }
+            let (vn, en) = b.edge_split(e, prev, clamp01(f))
+            if b.edge_exists(vn, v) == NIL && !b.verts_share_face(vn, v)
+                && !b.splice_makes_double_edge(vn, v) && !b.splice_makes_double_face(vn, v) {
+                b.vert_splice(v, vn)
+            } else {
+                b.vs[vn.to_u64()].co = b.co(v)
+            }
+            prev = v
+            if wire { b.eapi_on(en, WIRE) }
+        }
+    }
+}
+
+/// Without a boolean: shortens chains of cuts over vertices that lie on no edge of a face.
+priv fn Bm.dissolve_wires(mut b: Bm, mut s: State, mut faces: Vec<u32>) {
+    let made = s.dissolve.clone()
+    made.reverse()
+    for v in made { if b.vtag(v, TAG) && !b.is_edge_pair(v) { b.vtag_off(v, TAG) } }
+    let splices: Vec<(u32, u32)> = []
+    for v in made {
+        if !b.vtag(v, TAG) { continue }
+        let e0 = b.ve(v)
+        let e1 = b.disk_next(e0, v)
+        if b.etag(e0, TAG) || b.etag(e1, TAG) { continue }
+        if !b.eapi(e0, WIRE) || !b.eapi(e1, WIRE) { continue }
+        let va = b.other_vert(e0, v)
+        let vb = b.other_vert(e1, v)
+        let ta = b.vtag(va, TAG)
+        let tb = b.vtag(vb, TAG)
+        if ta && tb { continue }
+        if !ta && !tb {
+            b.etag_on(e1, TAG)
+            splices.push((v, vb))
+            continue
+        }
+        let e = if ta { e0 } else { e1 }
+        let at = v
+        let steps = b.es.len() + 1
+        while steps > 0 {
+            steps -= 1
+            let w = b.other_vert(e, at)
+            b.etag_on(e, TAG)
+            if !b.vtag(w, TAG) {
+                splices.push((v, w))
+                break
+            }
+            e = if b.ve(w) != e { b.ve(w) } else { b.disk_next(e, w) }
+            at = w
+            b.etag_on(e, TAG)
+        }
+    }
+    for i in 0..s.face_edges.heads.len() { s.face_edges.drop_tagged(b, i) }
+    let w = Walk {}
+    let e = w.edges(b)
+    while e != NIL {
+        let after = w.edges(b)
+        if b.etag(e, TAG) {
+            let first = b.el(e)
+            if first != NIL {
+                let l = first
+                loop {
+                    let i = b.fs[b.lf(l).to_u64()].index
+                    if i >= 0 { faces[i.to_u64()] = NIL }
+                    l = b.rn(l)
+                    if l == first { break }
+                }
+            }
+            b.eapi_off(e, WIRE)
+            b.edge_kill(e)
+        }
+        e = after
+    }
+    let gone: Vec<u32> = []
+    for v in made {
+        if b.vtag(v, TAG) && b.ve(v) == NIL {
+            gone.push(v)
+            b.vert_kill(v)
+        }
+    }
+    gone.sort()
+    for x in splices {
+        if gone.binary_search(x.0) is .Ok(_) || gone.binary_search(x.1) is .Ok(_) { continue }
+        if !b.vs[x.0.to_u64()].live || !b.vs[x.1.to_u64()].live || x.0 == x.1 { continue }
+        if b.edge_exists(x.0, x.1) == NIL && !b.splice_makes_double_edge(x.0, x.1)
+            && !b.splice_makes_double_face(x.0, x.1) {
+            b.vert_splice(x.1, x.0)
+        }
+    }
+}
+
+/// Takes tagged edges off a list, the way Blender does it: after one goes, the link before it still
+/// points at it, so a kept edge that follows is linked in again.
+pub fn ListHash.drop_tagged(mut h: ListHash, b: Bm, i: u64) {
+    let prev = NIL
+    let c = h.heads[i]
+    while c != NIL {
+        let after = h.after[c.to_u64()]
+        if b.etag(h.items[c.to_u64()], TAG) {
+            if prev == NIL { h.heads[i] = after } else { h.after[prev.to_u64()] = after }
+            h.lens[i] -= 1
+        } else {
+            prev = c
+        }
+        c = after
+    }
+}
+
+/// Cuts every face along the edges found on it.
+priv fn Bm.cut_faces(mut b: Bm, s: State, faces: Vec<u32>, cut: Cut) {
+    let n = Net {}
+    let list: Vec<u32> = []
+    for entry in s.face_edges.order() {
+        let f = faces[s.face_edges.keys[entry.to_u64()].to_u64()]
+        if f == NIL { continue }
+        s.face_edges.list(entry, mut list)
+        if cut.island_connect && !list.is_empty() { b.connect_islands(f, mut list, cut.partial_connect) }
+        b.split_face(mut n, f, list)
+    }
+}
+
+/// The boolean part: drops the regions that lie on the wrong side of the other operand, turns those a
+/// difference shows from behind.
+priv fn Bm.pick(
+    mut b: Bm, op: exact.Op, tris: Vec<[u32; 3]>, tree_a: Bvh, tree_b: Bvh, made: Vec<u32>, dissolve: bool,
+) -> bool {
+    let table = b.number()
+    let order: Vec<u32> = []
+    let starts: Vec<u32> = []
+    b.face_groups(table, mut order, mut starts)
+    let filler = Filler {}
+    let ring: Vec<u32> = []
+    let depths: Vec<f32> = []
+    let changed = false
+    for g in 0..starts.len() - 1 {
+        let from = starts[g].to_u64()
+        let to = starts[g + 1].to_u64()
+        let f = order[from]
+        let mine = b.fs[f.to_u64()].side
+        if mine != 0 && mine != 1 { continue }
+        let co = point_in_face(b, mut filler, f, mut ring)
+        let inside = (if mine == 0 {
+            b.crossings_ahead(tree_b, tris, co, mut depths, mut ring)
+        } else {
+            b.crossings_ahead(tree_a, tris, co, mut depths, mut ring)
+        }) & 1 == 1
+        let (drop, turn) = match op {
+            .Intersect => (!inside, false),
+            .Union => (inside, false),
+            .Difference => (inside == (mine == 0), mine == 1),
+        }
+        if drop {
+            for i in from..to { b.fs[order[i].to_u64()].mat = -1 }
+        } else if turn {
+            for i in from..to { b.face_flip(order[i]) }
+        }
+        if drop || turn { changed = true }
+    }
+    if dissolve {
+        let i = made.len()
+        while i > 0 {
+            i -= 1
+            let v = made[i]
+            if !b.vs[v.to_u64()].live || !b.is_edge_pair(v) || b.on_triangle(b.ve(v)) { continue }
+            if !b.collapse_makes_double_face(v) { b.vert_collapse(b.ve(v), v) }
+        }
+    }
+    for f in table { if b.fs[f.to_u64()].mat == -1 { b.face_kill_loose(f) } }
+    changed
+}
+
+priv fn Bm.on_triangle(b: Bm, e: u32) -> bool {
+    let first = b.el(e)
+    if first == NIL { return false }
+    let l = first
+    loop {
+        if b.flen(b.lf(l)) == 3 { return true }
+        l = b.rn(l)
+        if l == first { break }
+    }
+    false
+}
+
+/// `isect_bvhtree_point_v3`: how often a ray from `co` along x meets the triangles of the tree. Hits
+/// that are almost as deep as the last one counted are one.
+priv fn Bm.crossings_ahead(
+    b: Bm, tree: Bvh, tris: Vec<[u32; 3]>, co: math.Vec3, mut depths: Vec<f32>, mut stack: Vec<u32>,
+) -> u32 {
+    depths.clear()
+    let ray = Ray.new(co, v3(1.0, 0.0, 0.0), FLT_MAX / 2.0)
+    tree.cast(mut ray, mut stack) { mut r, i =>
+        let t = tris[i.to_u64()]
+        let d = ray_x_tri(co, b.co(t[0]), b.co(t[1]), b.co(t[2]))
+        if d >= 0.0 { depths.push(d) }
+    }
+    if depths.is_empty() { return 0 }
+    std.slice.sort_by(mut depths.view_of_mut()) { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    let n: u32 = 1
+    let last = depths[0]
+    for d in depths { if d - last > FLT_EPSILON * 10.0 { last = d; n += 1 } }
+    n
+}
