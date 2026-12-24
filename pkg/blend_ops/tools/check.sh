@@ -28,6 +28,25 @@ facts "$work/anew.blend" "$work/anew.json"
 echo "== every data-block written into a new file: nothing"
 python3 pkg/blend_ops/tools/same.py pkg/blend_ops/fixtures/scene.json "$work/anew.json"
 
+cat > "$work/append.py" <<S
+import bpy
+for kind, name in (("Object", "Follower"), ("Collection", "Deep"), ("Material", "Red")):
+    bpy.ops.wm.append(directory="$work/scene.blend/%s/" % kind, filename=name)
+bpy.ops.wm.save_as_mainfile(filepath="$work/theirs.blend")
+S
+"$BLENDER" -b --factory-startup -P "$work/append.py" > /dev/null 2>&1
+cat > "$work/steps" <<S
+{"op": "wm.append", "args": {"filepath": "$work/scene.blend/Object/Follower"}}
+{"op": "wm.append", "args": {"filepath": "$work/scene.blend/Collection/Deep"}}
+{"op": "wm.append", "args": {"filepath": "$work/scene.blend/Material/Red"}}
+{"op": "wm.save_as_mainfile", "args": {"filepath": "$work/ours.blend"}}
+S
+out/blood-blender script "$work/steps" > /dev/null
+facts "$work/theirs.blend" "$work/theirs.json"
+facts "$work/ours.blend" "$work/ours.json"
+echo "== appended to the default scene, Blender and ours: only what differs in the default scene"
+python3 pkg/blend_ops/tools/same.py "$work/theirs.json" "$work/ours.json"
+
 for id in $(grep -rhoP '^@core\.IsModifier\(id: "\K\w+' pkg --include='*.blood' --exclude='*_tests.blood' | sort -u); do
     echo "{\"op\": \"object.modifier_add\", \"args\": {\"type\": \"$id\"}}"
 done > "$work/steps"
