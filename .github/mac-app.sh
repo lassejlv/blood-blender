@@ -37,11 +37,22 @@ PY
     echo "$entry" | tee "$proof/entry.txt"
     blood build "$entry" -o "$exe"
     cp tools/parity/fixtures/suzanne.json "$app/Contents/Resources/"
+    icons="$RUNNER_TEMP/BloodBlender.iconset"
+    mkdir -p "$icons"
+    for size in 16 32 128 256 512; do
+        for scale in 1 2; do
+            suffix=''
+            if [[ $scale == 2 ]]; then suffix='@2x'; fi
+            sips -Z "$((size*scale))" pkg/viewport/data/app-icon.png --out "$icons/icon_${size}x${size}${suffix}.png" >/dev/null
+        done
+    done
+    iconutil -c icns "$icons" -o "$app/Contents/Resources/BloodBlender.icns"
     cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>BloodBlender</string>
+<key>CFBundleIconFile</key><string>BloodBlender.icns</string>
 <key>CFBundleIdentifier</key><string>dev.lassejlv.blood-blender</string>
 <key>CFBundleName</key><string>Blood Blender</string>
 <key>CFBundlePackageType</key><string>APPL</string>
@@ -69,16 +80,18 @@ if [[ $device != none ]]; then
     export VIEWPORT_GPU_TEST=1
     export VIEWPORT_GPU_OUTPUT="$proof/offscreen.png"
 fi
-blood test pkg/viewport --show-output
+MTL_DEBUG_LAYER=1 blood test pkg/viewport --show-output
 if [[ $device == none ]]; then
     echo "::warning::The runner exposes no Metal device. Native CPU tests passed; no GPU image or window was verified."
     exit 0
 fi
 test -s "$proof/offscreen.png"
+script="$PWD/.github/mac-window.py"
+export XDG_RUNTIME_DIR="$(mktemp -d /tmp/viewport.XXXXXX)"
 cd "$RUNNER_TEMP"
 "$RUNNER_TEMP/unzipped/Blood Blender.app/Contents/MacOS/BloodBlender" >"$proof/window.log" 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
+trap 'kill "$pid" 2>/dev/null || true; rm -rf "$XDG_RUNTIME_DIR"' EXIT
 for attempt in {1..20}; do
     sleep 1
     if ! kill -0 "$pid" 2>/dev/null; then tail -30 "$proof/window.log"; exit 1; fi
@@ -90,4 +103,6 @@ for attempt in {1..20}; do
 done
 if [[ ! -s "$proof/window.png" ]]; then
     echo "::warning::No window capture on the runner. Inspect the offscreen render."
+elif [[ $(<"$proof/entry.txt") != viewport_window.main ]]; then
+    python3 "$script" "$wid" "$proof" | tee "$proof/interactions.txt"
 fi
