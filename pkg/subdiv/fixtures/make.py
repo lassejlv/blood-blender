@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Subdivides test meshes with the real Blender and writes what went in and what came out.
 
-    blender --background --python make.py -- OUT_DIR [small|sweep|bench]
+    blender --background --python make.py -- OUT_DIR [small|sweep|bench|parity]
     xvfb-run -a blender -t 1 --factory-startup --gpu-backend opengl --python make.py -- OUT_DIR [multires|multires_sweep]
 
 `small` makes the cases in this folder; `sweep` makes several hundred bigger ones that are not kept
@@ -10,6 +10,7 @@ sets go through sculpt mode, which needs a window, and one thread, because Blend
 for points that several faces share. A case is a list of arrays: name length u8, name, kind u8 (0 i32, 1 f32), count
 u32, data, all little-endian.
 """
+import json
 import math
 import os
 import random
@@ -218,7 +219,7 @@ TYPES = {"FLOAT": ("value", 1, "f4"), "FLOAT2": ("vector", 2, "f4"), "FLOAT_VECT
          "BOOLEAN": ("value", 1, "i4")}
 
 
-def add_attributes(me, seed):
+def add_attributes(me, seed, normals=True):
     """One attribute of every type on every domain, two vertex groups, and custom normals."""
     rnd = random.Random(seed)
     for domain in ("POINT", "EDGE", "FACE", "CORNER"):
@@ -242,6 +243,8 @@ def add_attributes(me, seed):
             else:
                 data = [rnd.uniform(-2, 2) for _ in range(n)]
             a.data.foreach_set(prop, data)
+    if not normals:
+        return me
     normals = []
     for loop in me.loops:
         x, y, z = me.corner_normals[loop.index].vector
@@ -401,24 +404,48 @@ def torus(n, m):
 def bench():
     """Times the modifier alone. A Triangulate that skips quads keeps it from being the last one,
     which Blender would put off, and a Cast in front moves the vertices without a new topology."""
-    for name, me, level in [("monkey", add_uv(SHAPES["monkey"](), 1, 0), 5), ("torus", torus(256, 256), 2),
-                            ("ico", bm_mesh(lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=6, radius=1)), 2)]:
-        run(name, me, level=1)
-        ob = bpy.data.objects.new("o", me)
-        bpy.context.scene.collection.objects.link(ob)
+    def time(name, ob, m):
         cast = ob.modifiers.new("c", "CAST")
-        m = ob.modifiers.new("s", "SUBSURF")
-        m.levels = level
+        ob.modifiers.move(len(ob.modifiers) - 1, 0)
         ob.modifiers.new("t", "TRIANGULATE").min_vertices = 5
         times = []
         for i in range(12):
             cast.factor = .1 + .01 * i
             bpy.context.view_layer.update()
             dg = bpy.context.evaluated_depsgraph_get()
-            times.append(ob.evaluated_get(dg).modifiers["s"].execution_time * 1000)
+            times.append(ob.evaluated_get(dg).modifiers[m.name].execution_time * 1000)
         faces = len(ob.evaluated_get(dg).data.polygons)
-        print(f"{name}: {len(me.polygons)} faces, level {level}, {faces} out: first {times[0]:.1f} ms, moved {sorted(times[1:])[len(times) // 2 - 1]:.1f} ms")
+        print(f"{name}: {len(ob.data.polygons)} faces, {faces} out: first {times[0]:.1f} ms, moved {sorted(times[1:])[len(times) // 2 - 1]:.1f} ms")
         ob.modifiers.clear()
+
+    for name, me, level, attributes in [
+            ("monkey", add_uv(SHAPES["monkey"](), 1, 0), 5, None), ("torus", torus(256, 256), 2, None),
+            ("ico", bm_mesh(lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=6, radius=1)), 2, None),
+            ("attributes", torus(128, 128), 2, 1)]:
+        run(name, me, level=1, attributes=attributes)
+        ob = bpy.data.objects.new("o", me)
+        bpy.context.scene.collection.objects.link(ob)
+        if attributes is not None:
+            for g in range(3):
+                ob.vertex_groups.new(name=f"g{g}")
+        m = ob.modifiers.new("s", "SUBSURF")
+        m.levels = level
+        time(name, ob, m)
+
+    me = torus(64, 64)
+    ob = bpy.data.objects.new("o", me)
+    bpy.context.scene.collection.objects.link(ob)
+    activate(ob)
+    m = ob.modifiers.new("M", "MULTIRES")
+    for _ in range(4):
+        bpy.ops.object.multires_subdivide(modifier="M", mode="CATMULL_CLARK")
+    smooth = shape_of(ob, 4)
+    reshape(ob, 4, smooth + np.random.default_rng(1).uniform(-.02, .02, smooth.size).astype("f4"))
+    arrays = [("settings", np.array([4, 4, 1, 0, 0, 2, 1], "i4"))] + topology(me, "")
+    activate(ob)
+    dump(os.path.join(OUT, "multires.bin"), arrays + [("disps", grids(twin(ob)))])
+    m.levels = 4
+    time("multires", ob, m)
 
 
 def evaluated(ob):
@@ -562,6 +589,29 @@ def multires_sweep():
                          quality=rnd.choice([1, 2, 3, 3, 4, 6]), corners=rnd.random() < .4, creases=k < 2 or rnd.random() < .5)
 
 
+def parity():
+    """The input meshes of ../parity.json. Only the shapes and random values come from here."""
+    for name, me, attributes in [("mixed", crease(SHAPES["mixed"](), 1), 1), ("loose", crease(SHAPES["loose"](), 2), 2),
+                                 ("fins", crease(SHAPES["fins3"](), 3), None), ("soup", crease(soup(4), 4), None),
+                                 ("flipped", SHAPES["flipped"](), None)]:
+        add_uv(me, 3, .4)
+        if attributes is not None:
+            add_attributes(me, attributes, normals=False)
+        data = {k: a.tolist() for k, a in topology(me, "")}
+        data["attributes"] = {}
+        for a in me.attributes:
+            head = a.name.split("_")[0]
+            if head not in ("POINT", "EDGE", "FACE", "CORNER", "crease", "UVMap"):
+                continue
+            prop, width, dtype = TYPES[a.data_type]
+            values = get(a.data, "color" if a.data_type == "BYTE_COLOR" else prop, width, "?" if a.data_type == "BOOLEAN" else dtype)
+            data["attributes"][a.name] = {"domain": a.domain.lower(), "size": width, "type": a.data_type,
+                                          "data": [int(x) if values.dtype.kind in "ib" else round(float(x), 9) for x in values]}
+        with open(os.path.join(OUT, name + ".json"), "w") as f:
+            json.dump(data, f, separators=(",", ":"))
+            f.write("\n")
+
+
 def in_window(work):
     """Runs `work` with the context the operators need, once Blender has its window."""
     def go():
@@ -588,5 +638,5 @@ if SET.startswith("multires"):
     in_window({"multires": multires, "multires_sweep": multires_sweep}[SET])
 else:
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    {"small": small, "sweep": sweep, "bench": bench}[SET]()
+    {"small": small, "sweep": sweep, "bench": bench, "parity": parity}[SET]()
     print("cases written to", OUT)
