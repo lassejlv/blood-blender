@@ -566,6 +566,8 @@ C.append({'name':'geometry nodes modifier','driver':'./../geonodes_check/oracle.
  on_object(CUBE,{'Scale':[1,1,1],'On':False},{}),on_object(MANY,{'Scale':[1,2,3],'On':{'attribute':'cyclic'}},{'A':'weight_a','B':'weight_b'},'POINT'),
  on_object(MANY,{'Scale':{'attribute':'position'},'On':True},{'A':'other','B':'cyclic'},'CURVE','DISK'),on_object(PTS,{'Scale':{'attribute':'radius'},'On':True},{'A':'radius','C':'position'},'POINT')]})
 
+pn,pl,po=noise('FLOAT_VECTOR','push',3); on,ol,oo=noise('BOOLEAN','sel',4)
+check('set position on other geometry',G+'SetPosition',[geo_node('SetPosition',g,None,pn+on,pl+ol+[po+['n','Offset'],oo+['n','Selection']]+more) for g in (CRV,KINDSC,PTS,INS,PEN,ALL) for more in ([],[po+['n','Position']])],T,driver=TREE)
 # Nodes that materials have as well, from pkg/value_nodes
 S='ShaderNode'; V6=(2e-6,4e-6)
 xa=floats(26,-3,3)+[0,1,-1,2,.5,-.5,2,-2,0,3]; xb=floats(26,-3,3)+[0,1,-1,0,.5,2,2,3,-2,0]; xc=floats(26,-2,2)+[0,1,1,0,.5,1,-1,0,2,0]
