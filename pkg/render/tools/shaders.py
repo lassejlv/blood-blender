@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Live shader checks. Run under Blender to serialize the input graphs, without rendering answers."""
+import itertools
+import json
+from pathlib import Path
+import sys
+
+import bpy
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+sys.path[:0] = [str(ROOT / "pkg/trace/tools"), str(ROOT / "pkg/shade/tests/ref")]
+import export as x
+from dump_graph import dump
+
+
+NODES = (
+    "Background Emission Holdout BsdfDiffuse BsdfTranslucent BsdfTransparent BsdfAnisotropic "
+    "BsdfGlass BsdfRefraction BsdfSheen BsdfToon BsdfMetallic MixShader AddShader "
+    "BrightContrast HueSaturation Invert RGBToBW RGB Wavelength Normal Fresnel LayerWeight "
+    "NewGeometry CameraData LightPath ObjectInfo TexCoord UVMap Mapping CombineColor SeparateColor "
+    "Bump Wireframe LightFalloff VolumeAbsorption VolumeScatter VolumeCoefficients VolumePrincipled"
+).split()
+
+
+def setup(kind):
+    s = x.reset(20, 14, 16)
+    s.world = x.world((0.14, 0.26, 0.5), 0.8)
+    x.add_camera((0, 0, 3), (0, 0, 0), lens=35).rotation_euler = (0, 0, 0)
+    volume = kind.startswith("Volume")
+    plane = x.add("cube" if volume else "plane", x.diffuse((0.4, 0.25, 0.15)), size=1.75)
+    if volume:
+        s.cycles.volume_biased = True
+        s.cycles.volume_bounces = 2
+    plane.pass_index = 7
+    x.add_light("POINT", 65, at=(-1, 0.6, 1.7), shadow_soft_size=0.24)
+    bpy.context.view_layer.update()
+    return s.world if kind == "Background" else plane.data.materials[0]
+
+
+def configure(owner, kind, props):
+    t = owner.node_tree
+    t.nodes.clear()
+    world = kind == "Background"
+    output = t.nodes.new("ShaderNodeOutputWorld" if world else "ShaderNodeOutputMaterial")
+    n = t.nodes.new("ShaderNode" + kind)
+    for key, value in props.items():
+        setattr(n, key, value)
+    color = (0.26, 0.56, 0.12, 1.0)
+    if kind.startswith("Volume"):
+        if kind == "VolumeCoefficients":
+            n.inputs["Absorption Coefficients"].default_value = (0.1, 0.15, 0.2)
+            n.inputs["Scatter Coefficients"].default_value = (0.21, 0.28, 0.34)
+        else:
+            n.inputs["Color"].default_value = color
+            n.inputs["Density"].default_value = 0.44
+        t.links.new(n.outputs[0], output.inputs["Volume"])
+        return dump(t)
+    if kind.startswith("Bsdf"):
+        if "Color" in n.inputs:
+            n.inputs["Color"].default_value = color
+        if "Base Color" in n.inputs:
+            n.inputs["Base Color"].default_value = color
+        if "Roughness" in n.inputs:
+            n.inputs["Roughness"].default_value = 0.34
+        if "IOR" in n.inputs and n.inputs["IOR"].type == "VALUE":
+            n.inputs["IOR"].default_value = 1.42
+    if kind in {"Background", "Emission"}:
+        n.inputs["Color"].default_value = color
+        n.inputs["Strength"].default_value = 1.7
+    if kind in {"MixShader", "AddShader"}:
+        a = x.node(t, "ShaderNodeBsdfDiffuse", Color=color)
+        b = x.node(t, "ShaderNodeBsdfTransparent", Color=(0.7, 0.9, 0.4, 1))
+        t.links.new(a.outputs[0], n.inputs[-2])
+        t.links.new(b.outputs[0], n.inputs[-1])
+        if kind == "MixShader":
+            n.inputs[0].default_value = 0.28
+    result = n.outputs[0]
+    if result.type != "SHADER":
+        if kind in {"BrightContrast", "HueSaturation", "Invert", "RGBToBW", "SeparateColor"}:
+            n.inputs["Color"].default_value = color
+        if kind == "BrightContrast":
+            n.inputs["Bright"].default_value = 0.07
+            n.inputs["Contrast"].default_value = 0.25
+        if kind == "HueSaturation":
+            n.inputs["Hue"].default_value = 0.17
+            n.inputs["Saturation"].default_value = 0.62
+        if kind == "RGB":
+            n.outputs[0].default_value = color
+        if kind == "Wavelength":
+            n.inputs[0].default_value = 510.0
+        if kind == "Bump":
+            coords = t.nodes.new("ShaderNodeNewGeometry")
+            t.links.new(coords.outputs["Position"], n.inputs["Height"])
+            n.inputs["Distance"].default_value = 0.65
+        if kind == "Wireframe":
+            n.inputs["Size"].default_value = 0.12
+        if kind == "LightFalloff":
+            n.inputs["Strength"].default_value = 0.1
+            result = n.outputs["Linear"]
+        if kind == "Normal":
+            n.inputs[0].default_value = (0.2, 0.6, 0.3)
+            result = n.outputs[1]
+        if kind == "NewGeometry":
+            result = n.outputs["Position"]
+        if kind == "LightPath":
+            result = n.outputs["Is Camera Ray"]
+        if kind == "ObjectInfo":
+            result = n.outputs["Object Index"]
+        if kind == "TexCoord":
+            result = n.outputs["UV"]
+        if kind == "Mapping":
+            uv = t.nodes.new("ShaderNodeTexCoord")
+            t.links.new(uv.outputs["UV"], n.inputs["Vector"])
+            n.inputs["Scale"].default_value = (1.2, 1.7, 0.8)
+            n.inputs["Rotation"].default_value = (0.1, 0.45, 0.3)
+        if kind == "CombineColor":
+            for i, v in enumerate(color[:3]):
+                n.inputs[i].default_value = v
+        e = t.nodes.new("ShaderNodeEmission")
+        t.links.new(result, e.inputs["Color"])
+        result = e.outputs[0]
+    t.links.new(result, output.inputs["Surface"])
+    return dump(t)
+
+
+def check(case, writer):
+    import items
+    kind = case["feature"].removeprefix("node.ShaderNode")
+    owner = setup(kind)
+    before, _ = x.render()
+    graph = configure(owner, kind, case.get("props", {}))
+    if graph != case["graph"]:
+        raise ValueError("Blender graph changed; regenerate the inputs with tools/shaders.py")
+    after, _ = x.render()
+    return {"changed": not np.array_equal(before["Combined"], after["Combined"]), "out": {
+        n: items.image(a.ravel().tolist(), a.shape[1], a.shape[0], a.shape[2], writer)
+        for n, a in after.items()
+    }}
+
+
+if __name__ == "__main__":
+    features = {f["key"]: f for f in map(json.loads, (ROOT / "tools/parity/list/data/features.jsonl").read_text().splitlines())}
+    inputs = HERE.parent / "inputs"
+    inputs.mkdir(exist_ok=True)
+    cases = []
+    scenes = set()
+    for kind in NODES:
+        key = "node.ShaderNode" + kind
+        modes = features[key].get("modes", {})
+        for values in itertools.product(*modes.values()):
+            owner = setup(kind)
+            scene = "medium" if kind.startswith("Volume") else "shader"
+            if scene not in scenes:
+                (inputs / f"{scene}.scene").write_text(x.scene_text())
+                scenes.add(scene)
+            props = dict(zip(modes, values))
+            graph = configure(owner, kind, props)
+            cases.append(dict(feature=key, props=props, graph=graph, scene=f"./inputs/{scene}.scene"))
+    (inputs / "shaders.jsonl").write_text("".join(json.dumps(c, separators=(",", ":")) + "\n" for c in cases))

@@ -103,11 +103,12 @@ cases+=cmp('RGBA',vecs(12,0,1,4)+[[.1,.2,.3,1]],vecs(12,0,1,4)+[[.1,.2,.3,0]],['
 cases+=cmp('STRING','abc','abc',OPS[4:])+cmp('STRING','abc','abd',OPS[4:])
 check('compare',F+'Compare',cases)
 cases=[]
-for t in ['OBJECT','COLLECTION','MATERIAL','IMAGE','FONT','SOUND']:
+HAVE=['OBJECT','COLLECTION','MATERIAL']  # The kinds of data-blocks that pkg/core has.
+for t in HAVE:
     for o in OPS[4:]:
         for b in 'ab': cases.append(tree([{'name':'c','type':F+'Compare','props':{'data_type':t,'operation':o},'inputs':{'A':{'data':t,'name':'a'},'B':{'data':t,'name':b}}}],[['c','Result','Group Output','R']],[['R','NodeSocketBool']]))
         cases[-1]['props']=cases[-2]['props']={'data_type':t,'operation':o}
-0 and check('compare data-blocks',F+'Compare',cases,driver=TREE)
+check('compare data-blocks',F+'Compare',cases,driver=TREE)
 # text
 def tx(node,cases,name=None,**k): check(name or node.lower(),F+node,[{'inputs':c} for c in cases],**k)
 W='  Hello, blood world  '
@@ -360,6 +361,155 @@ def conv(a,b):
     return table(CUBE,ns+n,l+[o+['n','Value']],[(['n','Value'],k)],'POINT','',{'data_type':b})
 OKC={'FLOAT':['INT','BOOLEAN','VECTOR','RGBA'],'INT':['FLOAT','BOOLEAN','VECTOR','RGBA'],'BOOLEAN':['FLOAT','INT','VECTOR','RGBA'],'VECTOR':['FLOAT','INT','BOOLEAN','RGBA','ROTATION'],'RGBA':['FLOAT','INT','BOOLEAN','VECTOR'],'ROTATION':['VECTOR','MATRIX'],'MATRIX':['ROTATION']}
 check('implicit conversion','NodeImplicitConversion',[conv(a,b) for a in OKC for b in OKC[a]],T,driver=TREE)
+
+
+# --- lists, bundles, closures and zones ---------------------------------------------------------
+# Kinds of sockets that cannot be read off an output are looked at through another node.
+KINDS=VK+['MENU','GEOMETRY','BUNDLE','CLOSURE']+HAVE
+def source(t,k,n):
+    """Nodes that give value k of a kind, with the socket it comes out of."""
+    if t in VAL:
+        i={'FLOAT':'FunctionNodeInputInt','INT':'FunctionNodeInputInt','BOOLEAN':'FunctionNodeInputBool','VECTOR':'FunctionNodeInputVector','RGBA':'FunctionNodeInputColor','ROTATION':'FunctionNodeInputRotation','STRING':'FunctionNodeInputString'}[t]
+        v=VAL[t][k%2]
+        if t=='FLOAT': return [N(n,F+'CombineColor')|{'inputs':{'Red':v}},N(n+'s',F+'SeparateColor')],[[n,'Color',n+'s','Color']],[n+'s','Red']
+        prop={'INT':'integer','BOOLEAN':'boolean','VECTOR':'vector','RGBA':'value','ROTATION':'rotation_euler','STRING':'string'}[t]
+        out={'INT':'Integer','BOOLEAN':'Boolean','VECTOR':'Vector','RGBA':'Color','ROTATION':'Rotation','STRING':'String'}[t]
+        return [N(n,i,{prop:v})],[],[n,out]
+    if t=='MATRIX': return [N(n,F+'CombineTransform',Translation=[k,2,3],Scale=[1,2,1+k])],[],[n,'Transform']
+    if t=='GEOMETRY': return [],[],['Group Input','G%d'%(k%2)]
+    if t=='MENU': return [N(n,F+'InputMenu',{'value':'AB'[k%2]})],[],[n,'Menu']
+    if t=='BUNDLE': return [N(n,'NodeCombineBundle',{'bundle_items':[{'name':'x','socket_type':'INT'}]},x=k+10)],[],[n,'Bundle']
+    if t=='CLOSURE': return [N(n,'NodeClosureOutput',{'output_items':[{'name':'x','socket_type':'INT'}]},x=k+20),N(n+'i','NodeClosureInput',{'paired_output':n})],[],[n,'Closure']
+    return [N(n,G+'Switch',{'input_type':t},False__=0)|{'inputs':{'False':{'data':t,'name':'ab'[k%2]}}}],[],[n,'Output']
+def probe(t,o,n,r):
+    """Nodes that turn a value of the kind into something that can be compared, as output r."""
+    if t in VAL or t in('MATRIX','GEOMETRY'): return [],[o+['Group Output',r]],[r,FK[t]]
+    if t=='MENU': return [N(n,G+'MenuSwitch',{'data_type':'INT'},A=1,B=2)],[o+[n,'Menu'],[n,'Output','Group Output',r]],[r,'NodeSocketInt']
+    if t=='BUNDLE': return [N(n,'NodeSeparateBundle',{'bundle_items':[{'name':'x','socket_type':'INT'}]})],[o+[n,'Bundle'],[n,'x','Group Output',r]],[r,'NodeSocketInt']
+    if t=='CLOSURE': return [N(n,'NodeEvaluateClosure',{'output_items':[{'name':'x','socket_type':'INT'}]})],[o+[n,'Closure'],[n,'x','Group Output',r]],[r,'NodeSocketInt']
+    return [N(n,F+'Compare',{'data_type':t,'operation':'EQUAL'})|{'inputs':{'B':{'data':t,'name':'a'}}}],[o+[n,'A'],[n,'Result','Group Output',r]],[r,'NodeSocketBool']
+def shown(t,ns,ls,outs,props,**k):
+    if t=='MENU': outs=[o for i,o in enumerate(outs) if i==0 or isinstance(o,tuple)]
+    out=[]
+    for i,o in enumerate(outs):
+        a,b,c=probe(t,o,'p%d'%i,'R%d'%i) if not isinstance(o,tuple) else ([],[list(o[0])+['Group Output','R%d'%i]],['R%d'%i,o[1]]); ns=ns+a; ls=ls+b; out.append(c)
+    c=dict(out_tree(ns,ls,out),props=props,**k); gs=sorted({l[1] for l in ls if l[0]=='Group Input'})
+    if gs: c['interface']={'in':[[g,'NodeSocketGeometry'] for g in gs],'out':out}; c['inputs']={g:{'G0':CUBE,'G1':PTS}[g] for g in gs}
+    return c
+def sources(t,count,n='v',known=True):
+    ns=[]; ls=[]; os_=[]
+    for k in range(count): a,b,c=source(t,k,'%s%d'%(n,k)); ns+=a; ls+=b; os_.append(c)
+    if t=='MENU' and known:
+        # Blender knows the items of a menu only while links lead from it to one Menu Switch, and to one only.
+        ns+=[N(n+'x',G+'IndexSwitch',{'data_type':'MENU','index_switch_items':[{}]*count}),N(n+'k',G+'MenuSwitch',{'data_type':'INT'})]
+        ls+=[o+[n+'x',str(i)] for i,o in enumerate(os_)]+[[n+'x','Output',n+'k','Menu']]
+    return ns,ls,os_
+def listed(t,count,n='l',known=False):
+    ns,ls,o=sources(t,count,n+'v',known); return ns+[N(n,G+'CombineList',{'data_type':t,'combine_list_items':[{}]*count})],ls+[x+[n,str(i)] for i,x in enumerate(o)],[n,'List']
+item=lambda t,o,k,n:([N(n,G+'ListGetItem',{'socket_type':t},Index=k)],[o+[n,'List']],[n,'Value'])
+cl=[];cg=[];cn=[];cf=[];co=[];bs=[];bg=[];sw=[];ix=[];mn=[];en=[];im=[]
+for t in KINDS:
+    ns,ls,o=listed(t,3); a,b,c=item(t,o,1,'g'); a2,b2,c2=item(t,o,2,'h')
+    cl.append(shown(t,ns+a+a2,ls+b+b2,[c,c2],{'data_type':t})); cg.append(shown(t,ns+a+a2,ls+b+b2,[c,c2],{'socket_type':t}))
+    ns_,ls_,o_=listed(t,3,known=True); cn.append(shown(t,ns_+[N('n',G+'ListLength',{'data_type':t})],ls_+[o_+['n','List']],[(['n','Length'],'NodeSocketInt')],{'data_type':t}))
+    pat,pl,po=listed('BOOLEAN',3,'q')
+    x,y,z=item(t,['n','Selection'],0,'g'); x2,y2,z2=item(t,['n','Inverted'],1,'h')
+    cf.append(shown(t,ns+pat+[N('n',G+'FilterList',{'socket_type':t}),N('len',G+'ListLength',{'data_type':t})]+x+x2,ls+pl+[o+['n','List'],po+['n','Selection'],['n','Selection','len','List']]+y+y2,[z,z2,(['len','Length'],'NodeSocketInt')],{'socket_type':t}))
+    w,wl2,wo2=listed('FLOAT',3,'q'); x,y,z=item(t,['n','List'],0,'g'); x2,y2,z2=item(t,['n','List'],2,'h')
+    co.append(shown(t,ns+w+[N('n',G+'SortList',{'socket_type':t})]+x+x2,ls+wl2+[o+['n','List'],wo2+['n','Sort Weight']]+y+y2,[z,z2],{'socket_type':t}))
+    ns,ls,o=sources(t,2); o=o[1]
+    st=[N('n','NodeStoreBundleItem',{'socket_type':t},Path='a/b'),N('g','NodeGetBundleItem',{'socket_type':t},Path='a/b')]; sl=[o+['n','Item'],['n','Bundle','g','Bundle']]
+    bs.append(shown(t,ns+st,ls+sl,[['g','Item'],(['g','Exists'],'NodeSocketBool')],{'socket_type':t})); bg.append(shown(t,ns+st,ls+sl,[['g','Item'],(['g','Exists'],'NodeSocketBool')],{'socket_type':t}))
+    if t in('MENU','GEOMETRY','BUNDLE','CLOSURE')+tuple(HAVE):
+        ns,ls,o=sources(t,2,known=False)
+        for on in (False,True):
+            sw.append(shown(t,ns+[N('n',G+'Switch',{'input_type':t},Switch=on)],ls+[o[0]+['n','False'],o[1]+['n','True']],[['n','Output']],{'input_type':t}))
+            ix.append(shown(t,ns+[N('n',G+'IndexSwitch',{'data_type':t,'index_switch_items':[{},{}]},Index=int(on))],ls+[o[0]+['n','0'],o[1]+['n','1']],[['n','Output']],{'data_type':t}))
+            mn.append(shown(t,ns+[N('n',G+'MenuSwitch',{'data_type':t},Menu='AB'[on])],ls+[o[0]+['n','A'],o[1]+['n','B']],[['n','Output']],{'data_type':t}))
+        if t!='MENU': en.append(shown(t,ns+[N('n','NodeEnableOutput',{'data_type':t},Enable=True)],ls+[o[1]+['n','Value']],[['n','Value']],{'data_type':t}))
+        else: ns,ls,o=sources(t,1,known=False); o=[0,o[0]]; en.append(shown(t,ns+[N('n','NodeEnableOutput',{'data_type':t},Enable=True)],ls+[o[1]+['n','Value']],[['n','Value']],{'data_type':t}))
+    if t in('MENU','GEOMETRY','BUNDLE','CLOSURE','STRING')+tuple(HAVE):
+        ns,ls,o=source(t,1,'v'); im.append(shown(t,ns+[N('n','NodeImplicitConversion',{'data_type':t})],ls+[o+['n','Value']],[['n','Value']],{'data_type':t}))
+for q in ('AUTO','DYNAMIC','FIELD','LIST','SINGLE','GRID'):
+    ns,ls,o=listed('FLOAT',3); a,b,c=item('FLOAT',o,1,'g'); a[0]['props']['structure_type']=q
+    if q=='LIST': i1,i2,i3=listed('INT',2,'ix'); a+=i1; b+=i2+[i3+['g','Index']]
+    if q=='GRID': a+=[N('put','NodeStoreBundleItem',{'socket_type':'FLOAT'},Path='x'),N('got','NodeGetBundleItem',{'socket_type':'FLOAT'},Path='x')]; b+=[c+['put','Item'],['put','Bundle','got','Bundle']]; c=['got','Item']
+    cg.append(shown('FLOAT',ns+a,ls+b,[c],{'socket_type':'FLOAT','structure_type':q}))
+    # The declared structure changes how the sockets look and not what they pass on. A grid cannot be read back, so there the item is read by a node that expects none.
+    if q=='LIST': ns,ls,o=listed('FLOAT',3)
+    else: ns,ls,o=source('FLOAT',1,'v')
+    st=[N('n','NodeStoreBundleItem',{'socket_type':'FLOAT','structure_type':q},Path='a/b'),N('g','NodeGetBundleItem',{'socket_type':'FLOAT','structure_type':q},Path='a/b'),N('again','NodeGetBundleItem',{'socket_type':'FLOAT'},Path='a/b')]
+    sl=[o+['n','Item'],['n','Bundle','g','Bundle'],['g','Bundle','again','Bundle']]; end=(['again' if q=='GRID' else 'g','Item'])
+    if q=='LIST': a,b,end=item('FLOAT',end,2,'pick'); st+=a; sl+=b
+    c=shown('FLOAT',ns+st,ls+sl,[end,(['g','Exists'],'NodeSocketBool')],{'socket_type':'FLOAT','structure_type':q}); bs.append(c); bg.append(c)
+check('combine list',G+'CombineList',cl,T,driver=TREE); check('list item',G+'ListGetItem',cg,T,driver=TREE); check('list length',G+'ListLength',cn,driver=TREE)
+check('filter list',G+'FilterList',cf,T,driver=TREE); check('sort list',G+'SortList',co,T,driver=TREE)
+check('store bundle item','NodeStoreBundleItem',bs,T,driver=TREE); check('get bundle item','NodeGetBundleItem',bg,T,driver=TREE)
+check('switch between other kinds',G+'Switch',sw,T,driver=TREE); check('index switch of other kinds',G+'IndexSwitch',ix,T,driver=TREE); check('menu switch of other kinds',G+'MenuSwitch',mn,T,driver=TREE)
+check('enable output of other kinds','NodeEnableOutput',en,T,driver=TREE); check('implicit conversion of other kinds','NodeImplicitConversion',im,T,driver=TREE)
+FL=[{'name':'a','socket_type':'FLOAT'},{'name':'b','socket_type':'VECTOR'}]
+nf,lf_,of_=noise('FLOAT','v'); nv,lv,ov=noise('FLOAT_VECTOR','u',3)
+ns=nf+nv+[N('n',G+'FieldToList',{'list_items':FL},Count=12)]; ls=lf_+lv+[of_+['n','a'],ov+['n','b']]
+gets=[N('g%d'%k,G+'ListGetItem',{'socket_type':t},Index=i) for k,(t,i) in enumerate([('FLOAT',0),('FLOAT',11),('VECTOR',5)])]
+check('field to list',G+'FieldToList',[shown('FLOAT',ns+gets+[N('len',G+'ListLength',{'data_type':'FLOAT'})],ls+[['n','a','g0','List'],['n','a','g1','List'],['n','b','g2','List'],['n','a','len','List']],[(['g0','Value'],'NodeSocketFloat'),(['g1','Value'],'NodeSocketFloat'),(['g2','Value'],'NodeSocketVector'),(['len','Length'],'NodeSocketInt')],{})],T,driver=TREE)
+def tags(f):
+    ns,ls,o=listed('STRING',2); return shown('BOOLEAN',ns+[N('n',G+'TagFilter',Tag__Filter=f)],ls+[o+['n','Tags']],[['n','Match']],{})
+check('tag filter',G+'TagFilter',[tags(f) for f in ('','yes','a, no ,b','a,b','Yes','a,,',' yes')],driver=TREE)
+AB=[{'name':'a','socket_type':'FLOAT'},{'name':'g','socket_type':'GEOMETRY'},{'name':'v','socket_type':'VECTOR'}]
+two=lambda n,**i:N(n,'NodeCombineBundle',{'bundle_items':AB},**i)
+split=N('sep','NodeSeparateBundle',{'bundle_items':AB}); so3=[(['sep','a'],'NodeSocketFloat'),(['sep','g'],'NodeSocketGeometry'),(['sep','v'],'NodeSocketVector')]
+c=shown('FLOAT',[two('n',a=2.5,v=[1,2,3]),split],[['Group Input','G0','n','g'],['n','Bundle','sep','Bundle']],so3,{})
+check('combine bundle','NodeCombineBundle',[c],T,driver=TREE); check('separate bundle','NodeSeparateBundle',[c],T,driver=TREE)
+other=N('m','NodeCombineBundle',{'bundle_items':[{'name':'a','socket_type':'FLOAT'},{'name':'z','socket_type':'INT'}]},a=9.0,z=4)
+last=N('sz','NodeSeparateBundle',{'bundle_items':[{'name':'a','socket_type':'FLOAT'},{'name':'z','socket_type':'INT'}]})
+check('join bundle','NodeJoinBundle',[shown('FLOAT',[two('n',a=2.5),other,N('j','NodeJoinBundle'),last],[[x,'Bundle','j','Bundle'] for x in o]+[['j','Bundle','sz','Bundle']],[(['sz','a'],'NodeSocketFloat'),(['sz','z'],'NodeSocketInt')],{}) for o in ('nm','mn')],T,driver=TREE)
+def paths(**i):
+    ns=[]; ls=[]; prev=None
+    for k,(t,p) in enumerate([('FLOAT','a/x'),('INT','a/y'),('VECTOR','b'),('STRING','t/Type'),('FLOAT','t/inside'),('BOOLEAN','c/d/e'),('GEOMETRY','g'),('MATRIX','m'),('ROTATION','r'),('RGBA','col'),('OBJECT','o'),('COLLECTION','oc'),('MATERIAL','om'),('MENU','me'),('IMAGE','oi'),('CLOSURE','cl'),('FONT','fo'),('SOUND','so')]):
+        ns.append(N('s%d'%k,'NodeStoreBundleItem',{'socket_type':t},Path=p,**({'Item':'thing'} if t=='STRING' else {})))
+        if prev: ls.append([prev,'Bundle','s%d'%k,'Bundle'])
+        prev='s%d'%k
+    ns+=[N('n','NodeGetNestedBundlePaths',None,**i),N('len',G+'ListLength',{'data_type':'STRING'})]; ls+=[[prev,'Bundle','n','Bundle'],['n','Paths','len','List']]; outs=[(['len','Length'],'NodeSocketInt')]
+    for k in range(3): ns.append(N('g%d'%k,G+'ListGetItem',{'socket_type':'STRING'},Index=k)); ls.append(['n','Paths','g%d'%k,'List']); outs.append((['g%d'%k,'Value'],'NodeSocketString'))
+    return shown('STRING',ns,ls,outs,{},inputs={k.replace('__',' '):v for k,v in i.items()})
+DTY=['Float','Integer','Boolean','Vector','Color','Rotation','Matrix','String','Menu','Object','Image','Geometry','Collection','Material','Bundle','Closure','Font','Sound']
+check('nested bundle paths','NodeGetNestedBundlePaths',[paths(Mode='All'),paths(Mode='Bundle Type',Bundle__Type='thing'),paths(Mode='Bundle Type',Pattern__Mode='Wildcard',Bundle__Type='th*'),paths(Mode='Bundle Type',Bundle__Type='other')]+[paths(Mode='Data Type',Data__Type=t) for t in DTY],driver=TREE)
+gb=[two('b',a=2.5,v=[1,2,3]),N('set',G+'SetGeometryBundle'),N('get',G+'GetGeometryBundle',Remove=True),split]
+c=shown('FLOAT',gb,[['Group Input','G0','set','Geometry'],['b','Bundle','set','Bundle'],['set','Geometry','get','Geometry'],['get','Bundle','sep','Bundle']],[(['get','Geometry'],'NodeSocketGeometry')]+so3,{})
+check('set geometry bundle',G+'SetGeometryBundle',[c],T,driver=TREE); check('get geometry bundle',G+'GetGeometryBundle',[c],T,driver=TREE)
+# A zone that multiplies and one that adds, on numbers and on geometry.
+RI=[{'name':'Geometry','socket_type':'GEOMETRY'},{'name':'x','socket_type':'INT'}]
+def rep(times): return {'interface':{'in':GEO,'out':GEO+[['X','NodeSocketInt']]},'nodes':[N('o',G+'RepeatOutput',{'repeat_items':RI}),N('i',G+'RepeatInput',{'paired_output':'o'},Iterations=times,x=3),N('mv',G+'SetPosition',Offset=[0,0,1]),N('m',F+'IntegerMath',{'operation':'MULTIPLY_ADD'},Value_001=2),N('outside',F+'InputInt',{'integer':5}),N('a',F+'IntegerMath')],
+ 'links':[['Group Input','Geometry','i','Geometry'],['i','Geometry','mv','Geometry'],['mv','Geometry','o','Geometry'],['i','x','m','Value'],['i','Iteration','m','Value_002'],['m','Value','a','Value'],['outside','Integer','a','Value_001'],['a','Value','o','x'],['o','Geometry','Group Output','Geometry'],['o','x','Group Output','X']],'inputs':{'Geometry':CUBE}}
+check('repeat zone',G+'RepeatOutput',[rep(k) for k in (0,1,5,-2)],T,driver=TREE)
+SI=[{'name':'Geometry','socket_type':'GEOMETRY'},{'name':'x','socket_type':'INT'},{'name':'f','socket_type':'FLOAT','attribute_domain':'FACE'}]
+def sim(frames,skip=False): return {'frame':frames,'interface':{'in':GEO+[['At','NodeSocketInt']],'out':GEO+[['X','NodeSocketInt'],['F','NodeSocketFloat']]},'nodes':[N('o',G+'SimulationOutput',{'state_items':SI},Skip=skip),N('i',G+'SimulationInput',{'paired_output':'o'},x=3),N('mv',G+'SetPosition',Offset=[0,0,1]),N('m',F+'IntegerMath',{'operation':'ADD'},Value_001=2),N('r',F+'RandomValue'),N('s',G+'SampleIndex',{'data_type':'FLOAT','domain':'FACE'})],
+ 'links':[['Group Input','Geometry','i','Geometry'],['i','Geometry','mv','Geometry'],['mv','Geometry','o','Geometry'],['i','x','m','Value'],['m','Value','o','x'],['r','Value','i','f'],['i','f','o','f'],['o','Geometry','Group Output','Geometry'],['o','x','Group Output','X'],['o','Geometry','s','Geometry'],['o','f','s','Value'],['Group Input','At','s','Index'],['s','Value','Group Output','F']],'inputs':{'Geometry':CUBE,'At':list(range(6))}}
+check('simulation zone',G+'SimulationOutput',[sim(1),sim(1,True)],T,driver=TREE)
+# Scales a small cube by a value of each element, and says what the element was.
+def each(d,geo):
+    gen=[{'name':'Made','socket_type':'GEOMETRY'},{'name':'tag','socket_type':'INT','domain':'POINT'},{'name':'Element','socket_type':'GEOMETRY'}]
+    if d=='CORNER': gen=gen[:2]
+    a,l,o=noise('FLOAT_VECTOR','v'); s,sl_,so_=noise('BOOLEAN','sel',4)
+    ns=a+s+[N('o',G+'ForeachGeometryElementOutput',{'domain':d,'input_items':[{'name':'p','socket_type':'VECTOR'}],'main_items':[{'name':'sum','socket_type':'INT'}],'generation_items':gen}),N('i',G+'ForeachGeometryElementInput',{'paired_output':'o'}),
+      N('mv',G+'SetPosition'),N('m',F+'IntegerMath',{'operation':'MULTIPLY_ADD'},Value_001=3,Value_002=1),N('s',G+'SampleIndex',{'data_type':'INT','domain':d}),N('t',G+'SampleIndex',{'data_type':'INT','domain':'POINT'})]
+    ls=l+sl_+[['Group Input','Geometry','i','Geometry'],so_+['i','Selection'],o+['i','p'],['Group Input','Cube','mv','Geometry'],['i','p','mv','Offset'],['mv','Geometry','o','Made'],['i','Index','m','Value'],['m','Value','o','sum'],['m','Value','o','tag'],
+      ['o','Geometry','s','Geometry'],['o','sum','s','Value'],['Group Input','At','s','Index'],['s','Value','Group Output','Sum'],['o','Made','Group Output','Made'],['o','Made','t','Geometry'],['o','tag','t','Value'],['Group Input','At','t','Index'],['t','Value','Group Output','Tag']]
+    out=[['Sum','NodeSocketInt'],['Made','NodeSocketGeometry'],['Tag','NodeSocketInt']]
+    if d!='CORNER': ls+=[['i','Element','o','Element'],['o','Element','Group Output','Element']]; out.append(['Element','NodeSocketGeometry'])
+    return {'interface':{'in':GEO+[['At','NodeSocketInt'],['Cube','NodeSocketGeometry']],'out':out},'nodes':ns,'links':ls,'inputs':{'Geometry':geo,'At':list(range(24)),'Cube':'fixture:cube'},'props':{'domain':d}}
+check('for each element',G+'ForeachGeometryElementOutput',[each(d,g) for d,g in (('POINT',CUBE),('EDGE',CUBE),('FACE',CUBE),('CORNER',CUBE),('CURVE',CRV),('INSTANCE',INS),('LAYER',PEN),('POINT',PTS),('POINT',CRV),('CURVE',PEN))],T,driver=TREE)
+XY=[{'name':'x','socket_type':'FLOAT'},{'name':'y','socket_type':'FLOAT'}]
+clo=[N('o','NodeClosureOutput',{'input_items':XY,'output_items':[{'name':'sum','socket_type':'FLOAT'},{'name':'g','socket_type':'GEOMETRY'}]}),N('i','NodeClosureInput',{'paired_output':'o'}),N('cc',F+'CombineTransform'),N('d',F+'MatrixDeterminant'),N('mv',G+'SetPosition',Offset=[1,0,0]),N('k',F+'InputVector',{'vector':[2,3,.5]}),N('w',F+'CombineColor'),N('ws',F+'SeparateColor')]
+cll=[['i','x','w','Red'],['w','Color','ws','Color'],['ws','Red','o','sum'],['k','Vector','mv','Offset'],['Group Input','G0','mv','Geometry'],['mv','Geometry','o','g']]
+ev=lambda n,**i:N(n,'NodeEvaluateClosure',{'input_items':XY[:1],'output_items':[{'name':'sum','socket_type':'FLOAT'},{'name':'g','socket_type':'GEOMETRY'}]},**i)
+c=shown('FLOAT',clo+[ev('e',x=2.5),ev('f',x=-1.0)],cll+[['o','Closure','e','Closure'],['o','Closure','f','Closure']],[(['e','sum'],'NodeSocketFloat'),(['f','sum'],'NodeSocketFloat'),(['e','g'],'NodeSocketGeometry')],{})
+check('closure','NodeClosureOutput',[c],T,driver=TREE); check('evaluate closure','NodeEvaluateClosure',[c],T,driver=TREE)
+ci_=[N('o','NodeClosureOutput',{'input_items':[{'name':'Index','socket_type':'INT'}],'output_items':[{'name':'v','socket_type':'INT'}]}),N('i','NodeClosureInput',{'paired_output':'o'}),N('m',F+'IntegerMath',{'operation':'MULTIPLY'},Value_001=7),N('n',G+'ClosureToList',{'list_items':[{'name':'v','socket_type':'INT'}]},Count=4)]
+check('closure to list',G+'ClosureToList',[shown('INT',ci_+[N('g%d'%k,G+'ListGetItem',{'socket_type':'INT'},Index=k) for k in (0,3)]+[N('len',G+'ListLength',{'data_type':'INT'})],[['i','Index','m','Value'],['m','Value','o','v'],['o','Closure','n','Closure'],['n','v','g0','List'],['n','v','g3','List'],['n','v','len','List']],[(['g0','Value'],'NodeSocketInt'),(['g3','Value'],'NodeSocketInt'),(['len','Length'],'NodeSocketInt')],{})],driver=TREE)
+bn,bl,bo=noise('FLOAT','v')
+check('bake',G+'Bake',[{'interface':{'in':GEO+[['At','NodeSocketInt']],'out':GEO+[['F','NodeSocketFloat']]},'nodes':bn+[N('n',G+'Bake',{'bake_items':[{'name':'Geometry','socket_type':'GEOMETRY'},{'name':'f','socket_type':'FLOAT','attribute_domain':'POINT'}]}),N('mv',G+'SetPosition',Offset=[1,1,1]),N('s',G+'SampleIndex',{'data_type':'FLOAT','domain':'EDGE'})],
+ 'links':bl+[['Group Input','Geometry','n','Geometry'],bo+['n','f'],['n','Geometry','mv','Geometry'],['mv','Geometry','Group Output','Geometry'],['n','Geometry','s','Geometry'],['n','f','s','Value'],['Group Input','At','s','Index'],['s','Value','Group Output','F']],'inputs':{'Geometry':CUBE,'At':list(range(12))}}],T,driver=TREE)
 
 old=json.load(open(P)); mine={c['name'] for c in C}
 FIRST=[c for c in old['checks'] if c['name'] in ('set position','fields on their own','node group')]
