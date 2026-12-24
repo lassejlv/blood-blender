@@ -12,9 +12,18 @@ A case has:
   "subject": the body, or in a check of a constraint the joint, that "props" belong to
   "world": {"gravity", "fps", properties of the rigid body world}, "frames"
 The answer is the matrix of every body on every frame. Parts of a compound are left out: they only
-follow their parent.
+follow their parent. For animated bodies, Blender's RIGIDBODY_REBUILD races the transform update
+at start+1. Use Blender's serial dependency graph so Bullet always starts from the evaluated pose.
 """
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
 import bpy
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools" / "parity" / "oracle"))
 import items
 import numpy
 
@@ -114,9 +123,21 @@ def run(case, joints):
         scene.gravity, scene.render.fps, scene.frame_start, scene.frame_end = before
 
 
+def serial_animation(case):
+    with tempfile.TemporaryDirectory() as folder:
+        request = Path(folder, "scene.json")
+        answer = Path(folder, "transforms.json")
+        request.write_text(json.dumps(case))
+        subprocess.run([bpy.app.binary_path, "--background", "--factory-startup",
+                        "--debug-depsgraph-no-threads", "--python-exit-code", "1",
+                        "--python", __file__, "--", str(request), str(answer)], check=True)
+        return json.loads(answer.read_text())
+
+
 def rigid(case, w):
     joints = case.get("joints", {})
-    out = run(case, joints)
+    animated = any(body.get("path") for body in case["bodies"].values())
+    out = serial_animation(case) if animated and case["feature"] == "physics.RIGID_BODY" else run(case, joints)
     if case["feature"] == "physics.RIGID_BODY":
         changed = any(m != all_[0] for all_ in out.values() for m in all_)
     else:  # A constraint did something when the bodies go elsewhere without it.
@@ -124,3 +145,13 @@ def rigid(case, w):
             bpy.data.batch_remove(list(getattr(bpy.data, name)))
         changed = out != run(case, {k: v for k, v in joints.items() if k != case["subject"]})
     return {"out": {"matrix " + name: items.transforms(all_, w) for name, all_ in out.items()}, "changed": changed}
+
+
+if __name__ == "__main__":
+    import drivers
+    drivers.start()
+    drivers.clean()
+    case = json.loads(Path(sys.argv[-2]).read_text())
+    result = run(case, case.get("joints", {}))
+    Path(sys.argv[-1]).write_text(json.dumps({k: [[list(row) for row in m] for m in matrices]
+                                              for k, matrices in result.items()}))

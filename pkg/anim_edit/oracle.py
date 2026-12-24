@@ -53,3 +53,60 @@ def keys(case, w):
     return {"changed": before != ((names, points), frame),
             "out": {"channels": items.text(names), "keys": items.values([frame, *points], w),
                     "motion": items.transforms(matrices, w)}}
+
+
+def edit(case, w):
+    editor, op = case["feature"].split(".")[1:]
+    obj = drivers.add_object("Subject", None)
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    scene = bpy.context.scene
+    scene.frame_end = 18
+    ad = obj.animation_data_create()
+    ad.action = bpy.data.actions.new("Test")
+    f = ad.action.fcurve_ensure_for_datablock(obj, "location", index=0)
+    coords = case["coords"]
+    f.keyframe_points.add(len(coords) // 2)
+    for i, k in enumerate(f.keyframe_points):
+        k.co = coords[i * 2:i * 2 + 2]
+        k.interpolation = "LINEAR" if case.get("linear") else "BEZIER"
+        k.handle_left_type = k.handle_right_type = "AUTO_CLAMPED"
+        k.select_control_point = k.select_left_handle = k.select_right_handle = i in case["selected"]
+    props = case.get("props", {})
+    if props.get("type") == "CLEAR_CYCLIC":
+        f.modifiers.new("CYCLES")
+    f.update()
+    f.select = True
+    if op == "samples_to_keys":
+        f.convert_to_samples(1, 19)
+    bpy.context.view_layer.update()
+
+    def state():
+        names, points = curves(obj)
+        states, values = [], []
+        for l in ad.action.layers:
+            for s in l.strips:
+                for b in s.channelbags:
+                    for curve in b.fcurves:
+                        states.append(curve.extrapolation)
+                        states.extend(m.type for m in curve.modifiers)
+                        states.extend(k.easing for k in curve.keyframe_points)
+                        values.extend(x for sample in curve.sampled_points for x in sample.co)
+                        values.extend(curve.evaluate(t) for t in case["at"])
+        return names, [scene.frame_current, *points], states, values
+
+    with drivers.window_override("FCURVES" if editor == "graph" else "DOPESHEET"):
+        if op in {"copy", "paste"}:
+            if "FINISHED" not in getattr(bpy.ops, editor).copy():
+                raise ValueError("copy did not finish")
+            scene.frame_set(12)
+            op = "paste"
+        before = state()
+        result = getattr(getattr(bpy.ops, editor), op)(**props)
+        if "FINISHED" not in result:
+            raise ValueError(f"{op}: {result}")
+        after = state()
+    names, keys, states, values = after
+    return {"changed": before != after,
+            "out": {"channels": items.text(names), "keys": items.values(keys, w),
+                    "state": items.text(states), "values": items.values(values, w)}}
