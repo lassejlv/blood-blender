@@ -113,6 +113,26 @@ varied=([sel,dep,rall],S+[['dep','Value','n','Depth'],['rall','Value','n','Reali
 check('realize instances',G+'RealizeInstances',[real(g,ids=i,Preserve__Normals=k) for g in (INS,DEEP,ALL) for i,k in ((False,False),(True,True))]+[real(DEEP,None,False,*varied),real(DEEP,None,True,*varied),real(DEEP,None,False,Realize__All=False,Depth=1),real(CUBE),real({'instances':[CUBE],'handles':[0],'matrices':trs(1)}),real({'instances':[LINES,CRV],'handles':[0,1,0],'matrices':trs(3)}),real(INS,{'realize_to_point_domain':True})],(2e-6,2e-6))
 def seen(name,apart): return {'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[{'name':'c','type':G+'CollectionInfo','props':{},'inputs':{'Collection':D('COLLECTION',name),'Separate Children':apart}},N('n',G+'RealizeInstances')],'links':[['c','Instances','n','Geometry'],['n','Geometry','Group Output','Geometry']]}
 check('realize collections',G+'RealizeInstances',[seen(n,a) for n in ('outer','inner') for a in (False,True)],(3e-6,3e-6))
+# Grease Pencils
+def strokes(name,sizes):
+    o=[0]
+    for z in sizes: o.append(o[-1]+z)
+    n,c=o[-1],len(sizes)
+    return {'name':name,'strokes':floats(3*n),'offsets':o,'attributes':{'vertex_color':A('FLOAT_COLOR','point',floats(4*n,0,1)),'fill_color':A('FLOAT_COLOR','curve',floats(4*c,0,1)),'opacity':A('FLOAT','point',floats(n,0,1)),'fill_opacity':A('FLOAT','curve',floats(c,0,1)),'softness':A('FLOAT','curve',floats(c,0,1)),
+      'init_time':A('FLOAT','curve',floats(c,0,50)),'delta_time':A('FLOAT','point',floats(n,0,5)),'fill_id':A('INT','curve',ints(c,0,4)),'hide_stroke':A('BOOLEAN','curve',[bool(x) for x in ints(c,0,1)])}}
+PENCIL=shape('pencil',{'layers':[strokes('Ink',[3,4,2]),strokes('Fill',[5,3]),strokes('Notes',[2,2,3])],'attributes':{'weight':A('FLOAT','layer',[.5,2,-1]),'kind':A('INT','layer',[4,7,9])}})
+def drawn(node,outs,domain): return {'interface':{'in':GEO,'out':GEO},'nodes':[N('v',G+node)]+[N('st%d'%i,G+'StoreNamedAttribute',{'data_type':t,'domain':domain},Name='seen %d'%i) for i,(o,t) in enumerate(outs)],
+  'links':[['Group Input','Geometry','st0','Geometry']]+[['v',o,'st%d'%i,'Value'] for i,(o,t) in enumerate(outs)]+[['st%d'%i,'Geometry','st%d'%(i+1),'Geometry'] for i in range(len(outs)-1)]+[['st%d'%(len(outs)-1),'Geometry','Group Output','Geometry']],'inputs':{'Geometry':PENCIL}}
+for n,node,outs in (('color','Color',[('Point','FLOAT_COLOR'),('Fill','FLOAT_COLOR')]),('draw time','DrawTime',[('Creation Time','FLOAT'),('Delta Time','FLOAT')]),('fill id','FillID',[('Fill ID','INT')]),('opacity','Opacity',[('Point','FLOAT'),('Fill','FLOAT')]),('stroke softness','StrokeSoftness',[('Softness','FLOAT')]),('stroke visibility','StrokeVisibility',[('Is Hidden','BOOLEAN')])):
+    check('grease pencil '+n,G+'GreasePencil'+node,[drawn('GreasePencil'+node,outs,d) for d in ('POINT','CURVE')],T)
+hue=N('hue',F+'CombineColor')
+pen=lambda node,g,ns=(),ls=(),**i:dict(change(node,g,[sel]+list(ns),S+list(ls),socket='Grease Pencil',**i))
+check('set grease pencil color',G+'SetGreasePencilColor',[dict(pen('SetGreasePencilColor',g,[vec,iv],[['vec','Value','n','Color'],['iv','Value','n','Opacity']],Mode=m),inputs={'Geometry':g,'Mode':m}) for m in ('Stroke','Fill','Both') for g in (PENCIL,LINES)],T)
+check('set grease pencil softness',G+'SetGreasePencilSoftness',[pen('SetGreasePencilSoftness',g,[iv],[['iv','Value','n','Softness']]) for g in (PENCIL,LINES,CUBE)],T)
+check('grease pencil to curves',G+'GreasePencilToCurves',[dict(change('GreasePencilToCurves',PENCIL,[sel] if s else [],S if s else [],socket='Grease Pencil',out='Curves',Layers__as__Instances=a)) for a in (True,False) for s in (False,True)]+[change('GreasePencilToCurves',CUBE,socket='Grease Pencil',out='Curves')],T)
+AGAIN=shape('again',{'layers':[strokes('A',[3,2]),strokes('B',[2]),strokes('C',[4,2]),strokes('D',[3])],'attributes':{'weight':A('FLOAT','layer',[.5,2,-1,4]),'kind':A('INT','layer',[4,7,9,1])}})
+same=N('same',F+'IntegerMath',{'operation':'MODULO'},Value_001=2); ix=N('ix',G+'InputIndex')
+check('merge layers',G+'MergeLayers',[dict(change('MergeLayers',g,([sel] if s else [])+[same,ix],(S if s else [])+[['ix','Index','same','Value'],['same','Value','n','Group ID']],socket='Grease Pencil',Mode=m),inputs={'Geometry':g,'Mode':m}) for m in ('By Name','By Group ID') for g in (AGAIN,PENCIL) for s in (False,True)],T)
 
 def dump(checks):
     parts=[]
