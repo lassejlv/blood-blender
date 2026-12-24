@@ -27,6 +27,7 @@ def curves(ob):
 
 
 def keys(case, w):
+    bpy.context.scene.keying_sets_all.active_index = -1
     op = case["feature"].split(".")[-1]
     obj = drivers.add_object("Subject", None)
     bpy.context.view_layer.objects.active = obj

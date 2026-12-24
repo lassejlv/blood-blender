@@ -7,6 +7,7 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 | `nodes/instances.blood` | `node_geo_{geometry_to_instance,translate_instances,rotate_instances,scale_instances,set_instance_transform}.cc`, `node_geo_input_instance_*.cc` |
 | `nodes/points.blood` | `node_geo_{points,instances_to_points,points_to_vertices,index_of_nearest}.cc` |
 | `nodes/groups.blood` | `node_geo_split_to_instances.cc`; the groups come in the order of Blender's hash table |
+| `nodes/pencil.blood` | `node_geo_*grease_pencil*.cc`, `node_geo_merge_layers.cc`, `merge_layers.cc` |
 | `nodes/realize.blood` | `realize_instances.cc`; the joining itself is `geonodes.join_geometries` |
 | `nodes/scene.blood`, `nodes/camera.blood`, `names.blood` | `node_geo_{object_info,collection_info,collection_children,self_object,input_*,camera_info}.cc`, `camera.cc`, `BLI_strcasecmp_natural` |
 | `bounds.blood` | `geometry_set.cc`, `node_geo_input_instance_bounds.cc` |
