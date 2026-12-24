@@ -100,6 +100,19 @@ check('active camera',G+'InputActiveCamera',[place('InputActiveCamera',{},'Activ
 check('object',G+'InputObject',[place('InputObject',{'object':D('OBJECT',n)},'Object') for n in ('cube','low')],T)
 check('self object',G+'SelfObject',[dict(c,interface={'in':[],'out':[['L','NodeSocketVector'],['S','NodeSocketVector']]},links=c['links']+[['i','Scale','Group Output','S']]) for c in [place('SelfObject',{},'Self Object')]])
 check('collection',G+'InputCollection',[{'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[N('n',G+'InputCollection',{'collection':D('COLLECTION',n)}),N('i',G+'CollectionInfo',Separate__Children=True)],'links':[['n','Collection','i','Collection'],['i','Instances','Group Output','Geometry']]} for n in ('outer','inner')],T)
+# Realize Instances
+LINES=shape('strokes',{'layers':[{'name':'A','strokes':floats(9),'offsets':[0,3],'attributes':{}},{'name':'B','strokes':floats(12),'offsets':[0,2,4],'attributes':{}}],'attributes':{}})
+DEEP={'instances':[INS,CUBE],'handles':[0,1,0],'matrices':trs(3)}
+iv=rnd('iv','FLOAT',21); ii_=rnd('ii','INT',22); dep=rnd('dep','INT',23,Min=-1,Max=2); rall=rnd('rall','BOOLEAN',24)
+def real(geo,props=None,ids=False,extra=(),links=(),**i):
+    ns=[N('n',G+'RealizeInstances',props,**i),N('a',G+'StoreNamedAttribute',{'data_type':'FLOAT','domain':'INSTANCE'},Name='shade'),iv]+list(extra); ls=[['Group Input','Geometry','a','Geometry'],['iv','Value','a','Value'],['n','Geometry','Group Output','Geometry']]+list(links)
+    if ids: ns+=[N('si',G+'SetID'),ii_]; ls+=[['a','Geometry','si','Geometry'],['ii','Value','si','ID'],['si','Geometry','n','Geometry']]
+    else: ls.append(['a','Geometry','n','Geometry'])
+    return {'interface':{'in':GEO,'out':GEO},'nodes':ns,'links':ls,'inputs':{'Geometry':geo},'props':props or {}}
+varied=([sel,dep,rall],S+[['dep','Value','n','Depth'],['rall','Value','n','Realize All']])
+check('realize instances',G+'RealizeInstances',[real(g,ids=i,Preserve__Normals=k) for g in (INS,DEEP,ALL) for i,k in ((False,False),(True,True))]+[real(DEEP,None,False,*varied),real(DEEP,None,True,*varied),real(DEEP,None,False,Realize__All=False,Depth=1),real(CUBE),real({'instances':[CUBE],'handles':[0],'matrices':trs(1)}),real({'instances':[LINES,CRV],'handles':[0,1,0],'matrices':trs(3)}),real(INS,{'realize_to_point_domain':True})],(2e-6,2e-6))
+def seen(name,apart): return {'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[{'name':'c','type':G+'CollectionInfo','props':{},'inputs':{'Collection':D('COLLECTION',name),'Separate Children':apart}},N('n',G+'RealizeInstances')],'links':[['c','Instances','n','Geometry'],['n','Geometry','Group Output','Geometry']]}
+check('realize collections',G+'RealizeInstances',[seen(n,a) for n in ('outer','inner') for a in (False,True)],(3e-6,3e-6))
 
 def dump(checks):
     parts=[]
