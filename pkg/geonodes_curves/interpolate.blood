@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/nodes/geometry/nodes/node_geo_interpolate_curves.cc.
+
+namespace geonodes_curves
+
+/// The guides around a new curve, with their weights.
+priv struct Near { guides: Vec<u32>, weights: Vec<f32> }
+
+/// `find_neighbor_guides`, for one point.
+priv fn near_guides(tree: geom.KdTreeNew, at: math.Vec3, most: u64, in_group: u64) -> Near {
+    let found: Vec<geom.KdNearestSq> = []
+    let extra = in_group > most
+    tree.find_nearest_n(at, if extra { most + 1 } else { most }, mut found)
+    let out = Near { guides: [], weights: [] }
+    if found.is_empty() { return out }
+    let far: f32 = 0.0
+    for x in found { far = std.f32.max(far, x.distance_sq) }
+    far = std.f32.sqrt(far)
+    if extra && far == 0.0 { return Near { guides: [found[0].index.to_u32()], weights: [1.0] } }
+    let sum: f32 = 0.0
+    for x in found {
+        let d = std.f32.sqrt(x.distance_sq)
+        // The one guide too many is as far as it gets, and has no weight.
+        let w = (if extra { far - d } else { 1.0 }) / std.f32.max(d, 0.000001)
+        if w > 0.0 { sum += w; out.guides.push(x.index.to_u32()); out.weights.push(w) }
+    }
+    if sum > 0.0 { let factor: f32 = 1.0 / sum; for w in mut out.weights { w = w * factor } }
+    out
+}
+
+/// `rotation_between_vecs_to_mat3`, for unit vectors.
+priv fn turn_between(a: math.Vec3, b: math.Vec3) -> math.Mat3 {
+    let (axis, sin) = curves.normalize_v3(a.cross(b))
+    let cos = a.dot(b)
+    if !(sin > 1.1920929e-07) {
+        if cos > 0.0 { return math.Mat3.IDENTITY }
+        axis = curves.normalize_v3(curves.ortho3(a)).0
+        sin = 0.0
+        cos = -1.0
+    }
+    let (n, i) = (axis.scale(sin), 1.0 - cos)
+    let (xx, xy, yy) = (axis.x * axis.x * i, axis.x * axis.y * i, axis.y * axis.y * i)
+    let (xz, yz, zz) = (axis.x * axis.z * i, axis.y * axis.z * i, axis.z * axis.z * i)
+    math.Mat3 {
+        x_axis: math.Vec3 { x: xx + cos, y: xy + n.z, z: xz - n.y }, y_axis: math.Vec3 { x: xy - n.z, y: yy + cos, z: yz + n.x },
+        z_axis: math.Vec3 { x: xz + n.y, y: yz - n.x, z: zz + cos },
+    }
+}
+
+/// `v`, with what Blender leaves on curves without a guide.
+priv fn bare_curves(move v: curves.Values, starts: [u32]) -> curves.Values {
+    let zero = math.Mat4 { x_axis: math.Vec4.ZERO, y_axis: math.Vec4.ZERO, z_axis: math.Vec4.ZERO, w_axis: math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+    match v {
+        .Color(x) => .Color([if starts[i] == starts[i + 1] { curves.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } } else { x[i] } for i in 0..x.len()]),
+        .Matrix(x) => .Matrix([if starts[i] == starts[i + 1] { zero } else { x[i] } for i in 0..x.len()]),
+        _ => v,
+    }
+}
+
+/// `v`, with what Blender leaves on the points of curves without a guide.
+priv fn bare_points(move v: curves.Values, starts: [u32]) -> curves.Values {
+    match v {
+        .Turn(x) => .Turn([if starts[i] == starts[i + 1] { math.Quat { w: 0.0, x: 0.0, y: 0.0, z: 0.0 } } else { x[i] } for i in 0..x.len()]),
+        _ => v,
+    }
+}
+
+/// How new curves come out of guides: for every new point the places on the guides that it mixes.
+priv struct Blending { offsets: Vec<u32>, picks: Vec<curves.Pick>, starts: Vec<u32>, weights: Vec<f32> }
+
+priv fn blending(c: curves.Curves, near: Vec<Near>, points_in_group: Vec<i64>, group: Vec<i64>) -> Blending {
+    let out = Blending { offsets: [0], picks: [], starts: [0], weights: [] }
+    for i in 0..near.len() {
+        let x = near[i]
+        let k = x.guides.len()
+        let size: u64 = 1
+        let direct = false
+        if k > 0 {
+            if points_in_group[group[i].to_u64()] >= 0 { size = points_in_group[group[i].to_u64()].to_u64(); direct = true } else {
+                let sum: f32 = 0.0
+                for j in 0..k { sum += x.weights[j] * c.size(x.guides[j].to_u64()).to_f32() }
+                size = std.num.max(std.f32.round(sum).to_i32_sat(), 1).to_u64()
+            }
+        }
+        let ways: Vec<Vec<curves.Pick>> = [places_along(c, g.to_u64(), size, direct) for g in x.guides]
+        for p in 0..size {
+            for j in 0..k { out.picks.push(ways[j][p]); out.weights.push(x.weights[j]) }
+            out.starts.push(out.picks.len().to_u32())
+        }
+        out.offsets.push((out.starts.len() - 1).to_u32())
+    }
+    out
+}
+
+/// `count` places at even distances on the control points of a guide, or just those points.
+priv fn places_along(c: curves.Curves, guide: u64, count: u64, direct: bool) -> Vec<curves.Pick> {
+    let (from, n) = (c.start(guide), c.size(guide))
+    if direct { return [curves.Pick { a: (from + i).to_u32() } for i in 0..count] }
+    if n == 1 { return Vec.filled(count, curves.Pick { a: from.to_u32() }) }
+    let lengths: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in from..from + n - 1 { sum += curves.dist3(c.positions[i], c.positions[i + 1]); lengths.push(sum) }
+    let step = curves.safe_div(sum, (count - 1).to_f32())
+    let hint = curves.SampleHint {}
+    let out: Vec<curves.Pick> = []
+    for i in 0..count {
+        let s = curves.sample_at_length(lengths, i.to_f32() * step, mut hint)
+        out.push(curves.Pick { a: from.to_u32() + s.segment, b: from.to_u32() + s.segment + 1, t: s.factor, how: .Linear })
+    }
+    out
+}
+
+/// The attributes of guides that new curves get, each with its domain.
+priv fn guide_attributes(from: core.Curves, c: curves.Curves) -> Vec<curves.Attribute> {
+    let out: Vec<curves.Attribute> = []
+    for a in from.attributes {
+        let own = geonodes.builtin_of(geonodes.Part.of(.Curves), a.name) is .Some(_)
+        if own && !(a.name == "radius" || a.name == "tilt" || a.name == "resolution" || a.name == "cyclic") { continue }
+        if values_of(a.data) is .Some(values) { out.push(curves.Attribute { name: a.name.clone(), domain: if a.domain == .Curve { .Curve } else { .Point }, values }) }
+    }
+    let _ = c
+    out
+}
+
+/// `generate_interpolated_curves`. `names`: the attributes for the nearest guide and its weight.
+priv fn grown(from: core.Curves, points: core.GeometrySet, part: geonodes.Part, up: (Vec<math.Vec3>, Vec<math.Vec3>), groups: (core.Column, Vec<i32>), most: u64, names: [Option<str>; 2]) -> core.Curves {
+    let c = geonodes.shape_of(from)
+    let at: Vec<math.Vec3> = if geonodes.positions(points, part) is .Some(v) { v.to_vec() } else { [] }
+    let roots = [c.positions[c.start(i)] for i in 0..c.curves_num()]
+    let lists = by_group(groups.0, c.curves_num())
+    let ids: Vec<i32> = if geonodes.spread(groups.0.clone(), c.curves_num()) is .Int(v) { v.clone() } else { [] }
+    let place: Map<i32, i64> = Map.new()
+    let trees: Vec<geom.KdTreeNew> = []
+    let sizes: Vec<i64> = []
+    for k in 0..lists.len() {
+        place.insert(ids[lists[k][0].to_u64()], k.to_i64())
+        let members = [x.to_i32() for x in lists[k]]
+        trees.push(geom.kdtree_new_build_indices(roots.view_of(), members.view_of(), geom.KD_LEAF_SIZE))
+        // The number of points that all guides of the group have, or -1.
+        let size = c.size(lists[k][0].to_u64()).to_i64()
+        for x in lists[k] { if c.size(x.to_u64()).to_i64() != size { size = -1 } }
+        sizes.push(size)
+    }
+    let (near, group): (Vec<Near>, Vec<i64>) = ([], [])
+    for i in 0..at.len() {
+        let k: i64 = place.get_cloned(groups.1[i]) ?? -1
+        group.push(k)
+        near.push(if k < 0 { Near { guides: [], weights: [] } } else { near_guides(trees[k.to_u64()], at[i], most, lists[k.to_u64()].len()) })
+    }
+    let b = blending(c, near, sizes, group)
+    let out = core.Curves { offsets: b.offsets.clone(), materials: from.materials.clone() }
+
+    let way = curves.pick_values(c.positions, [], b.picks)
+    for i in 0..at.len() {
+        let turns: Vec<Option<math.Mat3>> = []
+        for g in near[i].guides { turns.push(if up.0[g.to_u64()] == up.1[i] { .None } else { .Some(turn_between(up.0[g.to_u64()], up.1[i])) }) }
+        for p in b.offsets[i].to_u64()..b.offsets[i + 1].to_u64() {
+            let sum = at[i]
+            for j in b.starts[p].to_u64()..b.starts[p + 1].to_u64() {
+                let n = j - b.starts[p].to_u64()
+                let guide = near[i].guides[n].to_u64()
+                // Where one guide is a point and others are longer, Blender takes the point as it is.
+                let lone = c.size(guide) == 1 && sizes[group[i].to_u64()] < 0
+                let v = if lone { way[j] } else { way[j].sub(roots[guide]) }
+                if turns[n] is .Some(m) { v = m.mul_vec3(v) }
+                sum = sum.add(v.scale(b.weights[j]))
+            }
+            out.positions.push(sum)
+        }
+    }
+    let (picks, starts, weights): (Vec<curves.Pick>, Vec<u32>, Vec<f32>) = ([], [0], [])
+    for x in near {
+        for j in 0..x.guides.len() { picks.push(curves.Pick { a: x.guides[j] }); weights.push(x.weights[j]) }
+        starts.push(picks.len().to_u32())
+    }
+    let none = curves.Evaluated { offsets: [], bezier: [], bases: [], basis_of: [] }
+    for a in guide_attributes(from, c) {
+        let on_curves = a.domain == .Curve
+        let all = c.pick_attribute(none, false, a.values, if on_curves { picks.view_of() } else { b.picks.view_of() })
+        let mixed = if on_curves { bare_curves(curves.mix_runs(all, starts, weights, true), starts) } else { bare_points(curves.mix_runs(all, b.starts, b.weights, false), b.starts) }
+        out.attributes.push(core.Attribute { name: a.name.clone(), domain: if on_curves { .Curve } else { .Point }, data: plain_values(mixed) })
+    }
+    let every: Vec<u32> = [i.to_u32() for i in 0..at.len()]
+    for a in geonodes_mesh.attributes_seen(points, part, .Point, every.view_of(), .Curves, .Curve, []) {
+        let taken = from.attributes.any({ x => x.name == a.name })
+        let here = geonodes.attribute_info(points, part, a.name) is .Some(i) && i.domain == .Point
+        if !taken && here { out.attributes.push(core.Attribute { name: a.name.clone(), domain: .Curve, data: a.data.clone() }) }
+    }
+    let (closest, heaviest): (Vec<i32>, Vec<f32>) = ([], [])
+    for x in near {
+        let (which, best): (i32, f32) = (0, 0.0)
+        for j in 0..x.guides.len() { if j == 0 || x.weights[j] > best { which = x.guides[j].to_i32(); best = x.weights[j] } }
+        closest.push(which)
+        heaviest.push(best)
+    }
+    if names[0] is .Some(n) { out.attributes.push(core.Attribute { name: n.clone(), domain: .Curve, data: .Int(closest) }) }
+    if names[1] is .Some(n) { out.attributes.push(core.Attribute { name: n.clone(), domain: .Curve, data: .Float(heaviest) }) }
+    out
+}
+
+/// Generate new curves on points by interpolating between existing curves
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeInterpolateCurves", name: "Interpolate Curves")
+pub struct GeometryNodeInterpolateCurves {}
+impl geonodes.GeoNode for GeometryNodeInterpolateCurves {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [
+                core.socket("Guide Curves", .Geometry, .None),
+                core.socket("Guide Up", .Vector, .List([.Single(0.0), .Single(0.0), .Single(0.0)])),
+                core.socket("Guide Group ID", .Int, .Int(0)),
+                core.socket("Points", .Geometry, .None),
+                core.socket("Point Up", .Vector, .List([.Single(0.0), .Single(0.0), .Single(0.0)])),
+                core.socket("Point Group ID", .Int, .Int(0)),
+                core.socket("Max Neighbors", .Int, .Int(4)),
+            ],
+            outputs: [
+                core.socket("Curves", .Geometry, .None),
+                core.socket("Closest Index", .Int, .Int(0)),
+                core.socket("Closest Weight", .Value, .Single(0.0)),
+            ],
+        }
+    }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let guides = e.geometry("Guide Curves")?
+        let points = e.geometry("Points")?
+        let own = geonodes.Part.of(.Curves)
+        let count = geonodes.domain_size(guides, own, .Curve)
+        let part = geonodes.Part.of(if geonodes.has(points, .Points) { .Points } else { .Mesh })
+        let n = geonodes.domain_size(points, part, .Point)
+        if count == 0 || n == 0 { return }
+        let most: i32 = e.value("Max Neighbors")?
+        let (up, group) = (e.field("Guide Up")?, e.field("Guide Group ID")?)
+        let (up_too, group_too) = (e.field("Point Up")?, e.field("Point Group ID")?)
+        let (index, weight): (Option<str>, Option<str>) = (.None, .None)
+        if e.wants("Closest Index") { index = .Some(e.new_attribute()) }
+        if e.wants("Closest Weight") { weight = .Some(e.new_attribute()) }
+        let (a, b) = (e.hold(move guides), e.hold(move points))
+        let on_guides = e.on(a, own, .Curve)
+        let r = e.evaluate(on_guides, [up, group])?
+        let on_points = e.on(b, part, .Point)
+        let q = e.evaluate(on_points, [up_too, group_too])?
+        let (.FloatVector(ups), .FloatVector(ups_too), .Int(ids)) = (geonodes.spread(r[0].clone(), count), geonodes.spread(q[0].clone(), n), geonodes.spread(q[1].clone(), n)) else { return }
+        let points = e.release(b)
+        let guides = e.release(a)
+        let made: Option<core.Curves> = .None
+        if guides.curves is .Some(from) {
+            made = .Some(grown(from, points, part, ([geonodes.unit(x) for x in ups], [geonodes.unit(x) for x in ups_too]), (r[1].clone(), ids), std.num.max(most, 1).to_u64(), [index.clone(), weight.clone()]))
+        }
+        e.set_geometry("Curves", core.GeometrySet { curves: made, name: guides.name.clone(), bundle: guides.bundle })
+        if index is .Some(x) { let f = e.attribute_field(x.clone(), .Int); e.set_field("Closest Index", f) }
+        if weight is .Some(x) { let f = e.attribute_field(x.clone(), .Float); e.set_field("Closest Weight", f) }
+    }
+}
