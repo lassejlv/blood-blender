@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender editors/armature/pose_slide.cc.
+namespace rig
+
+@derive(Copy, Eq)
+priv enum SlideMode { Push, Relax, Breakdown, Neighbor, Rest }
+
+@derive(Copy)
+priv struct Slide { mode: SlideMode, factor: f32, prev: i32, next: i32, channels: SlideChannels, axis: SlideAxisLock }
+
+priv fn subject(path: str, names: Vec<str>) -> bool {
+    let steps = core.parse_path(path) ?? []
+    steps.len() >= 4 && steps[0] is .Name("pose") && steps[1] is .Name("bones") && steps[2] is .Key(name) && names.contains(name)
+}
+
+priv fn subjects(d: core.Doc, id: core.Ptr) -> Vec<str> {
+    let names = chosen(d, id)
+    if !names.is_empty() { return names }
+    [b.name.clone() for b in d.main.objects.at(id).pose.bones if !b.hide]
+}
+
+priv fn propagate_targets(d: core.Doc, p: Propagate, curves: Vec<anim.Fcurve>, names: Vec<str>) -> Vec<f32> {
+    let now = d.active_scene().time()
+    let times: Vec<f32> = []
+    if p.mode == .SelectedMarkers {
+        for m in d.active_scene().timeline_markers { if m.select { times.push(m.frame.to_f32()) } }
+        return times
+    }
+    for curve in curves {
+        if curve.keys.is_empty() || !subject(curve.path, names) { continue }
+        if p.mode == .NextKey {
+            let last = curve.keys[curve.keys.len() - 1].co[0]
+            let next = for key in curve.keys { if key.co[0] > now { break key.co[0] } } else { last }
+            if times.is_empty() { times.push(next) } else if times[0] > next { times[0] = next }
+            continue
+        }
+        for k in curve.keys {
+            let t = k.co[0]
+            if p.mode == .LastKey {
+                if times.is_empty() { times.push(t) } else if t > times[0] { times[0] = t }
+                continue
+            }
+            let use = if p.mode == .SelectedKeys { k.select } else { t >= now && (p.mode != .BeforeFrame || t <= p.end_frame) }
+            if use && !times.contains(t) { times.push(t) }
+        }
+    }
+    times.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    times
+}
+
+priv fn propagate(mut c: ops.Context, p: Propagate) fails { ops.Error } {
+    let id = c.doc.active()
+    let names = subjects(c.doc, id)
+    let ad = c.doc.main.objects.id(id).animation_data
+    let .Some(action) = c.doc.main.actions.get(ad.action) else { fail .Failed("No action to propagate") }
+    let .Some(bag) = action.data.bag(ad.action_slot_handle) else { fail .Failed("No keyframes in the current slot") }
+    let times = propagate_targets(c.doc, p, bag.curves, names)
+    if times.is_empty() { fail .Failed("No target frames") }
+    let now = c.doc.active_scene().time()
+    let a = c.doc.main.actions.edit(ad.action)
+    let index = a[0].data.ensure_bag(ad.action_slot_handle)
+    for curve in mut a[0].data.layers[0].strips[0].bags[index].curves {
+        if !subject(curve.path, names) || curve.keys.is_empty() { continue }
+        let value = curve.evaluate(now)
+        for t in times { let _ = curve.insert(t, value, anim.KeySettings {}, anim.InsertOptions {}) }
+    }
+}
+
+priv fn axis_enabled(axis: SlideAxisLock, index: i32) -> bool {
+    match axis { .Free => true, .X => index == 0, .Y => index == 1, .Z => index == 2 }
+}
+
+priv fn slide_weights(p: Slide, now: f32) -> (f32, f32) {
+    let t = (now - p.prev.to_f32()) / (p.next.to_f32() - p.prev.to_f32())
+    match p.mode {
+        .Push => (t, -p.factor),
+        .Relax => (t, p.factor),
+        .Breakdown => (p.factor, 1.0),
+        .Neighbor => (if p.factor < 0.5 { 0.0 } else { 1.0 }, ((p.factor - 0.5) * 2.0).abs()),
+        .Rest => (0.0, p.factor),
+    }
+}
+
+priv fn quaternion_mix(from: [f32; 4], to: [f32; 4], factor: f32) -> [f32; 4] {
+    let current = anim.PoseChannel { quat: from }
+    let keys = anim.PoseKeys { quat: [.Some(to[0]), .Some(to[1]), .Some(to[2]), .Some(to[3])] }
+    anim.blend_pose(mut current, keys, factor)
+    current.quat
+}
+
+priv fn slide_channel(mut b: core.PoseBone, curves: Vec<anim.Fcurve>, p: Slide, now: f32) fails { ops.Error } {
+    let prefix = "pose.bones[${std.json.encode(b.name)}]."
+    let (t, amount) = slide_weights(p, now)
+    let start = b.channel().quat
+    let end = start
+    let rotate = false
+    for curve in curves {
+        if !curve.path.starts_with(prefix) || curve.index < 0 { continue }
+        let key = curve.path[prefix.len()..].clone()
+        let kind: SlideChannels = if key == "location" { .Loc } else if key == "scale" { .Size }
+            else if key.starts_with("rotation_") { .Rot } else if key.starts_with("bbone_") { .Bbone } else { .Custom }
+        if p.channels != .All && p.channels != kind { continue }
+        let a = curve.evaluate(p.prev.to_f32())
+        let z = curve.evaluate(p.next.to_f32())
+        let index = curve.index.to_u64()
+        if key == "rotation_quaternion" && b.rotation_mode == .Quaternion && index < 4 {
+            start[index] = a
+            end[index] = z
+            rotate = true
+            continue
+        }
+        if kind == .Rot && (key != "rotation_euler" || b.rotation_mode is .Quaternion | .AxisAngle) { continue }
+        if kind == .Custom || kind == .Bbone && p.mode == .Rest { continue }
+        if kind != .Bbone && !axis_enabled(p.axis, curve.index) { continue }
+        let steps: Vec<core.Step> = [.Name(key)]
+        let old = core.Rna.rna_read(b, steps, 4) ?? .None
+        if old is .List(_) { steps.push(.Index(index)); old = core.Rna.rna_read(b, steps, 1) ?? .None }
+        let .Some(value) = old.as_f64() else { continue }
+        let goal = if p.mode == .Rest { if kind == .Size { 1.0 } else { 0.0 } } else { (1.0 - t) * a + t * z }
+        let next = (1.0 - amount) * value.to_f32() + goal * amount
+        core.Rna.rna_write(mut b, steps, .Single(next)) catch { e => fail .Failed("$e") }
+    }
+    if rotate {
+        let channel = b.channel()
+        let target = if p.mode == .Rest { anim.PoseChannel {}.quat } else { quaternion_mix(start, end, t) }
+        channel.quat = quaternion_mix(channel.quat, target, amount)
+        store_channel(mut b, channel)
+    }
+}
+
+priv fn slide(mut c: ops.Context, settings: Slide) fails { ops.Error } {
+    let id = c.doc.active()
+    let names = subjects(c.doc, id)
+    let ad = c.doc.main.objects.id(id).animation_data
+    let .Some(action) = c.doc.main.actions.get(ad.action) else { fail .Failed("No animation for the selected pose") }
+    let .Some(bag) = action.data.bag(ad.action_slot_handle) else { fail .Failed("No animated channels") }
+    let p = settings
+    if p.prev == p.next { p.prev -= 1; p.next += 1 }
+    let now = c.doc.active_scene().time()
+    let edit = c.doc.main.objects.edit(id)
+    for b in mut edit[0].pose.bones { if names.contains(b.name) { slide_channel(mut b, bag.curves, p, now)? } }
+}
