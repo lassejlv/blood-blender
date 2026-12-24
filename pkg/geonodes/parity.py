@@ -556,6 +556,16 @@ def moved(a,b,names,mode='Wildcard',ids=False,**k):
     return {'interface':{'in':[['Target','NodeSocketGeometry'],['Source','NodeSocketGeometry']],'out':GEO+[['Names','NodeSocketString']]},'nodes':ns,'links':ls,'inputs':{'Target':a,'Source':b,'Pattern Mode':mode}}
 check('transfer attributes',G+'TransferAttributes',[moved(a,b,n,m,i,**k) for a,b in ((MANY,RADII),(RADII,MANY),(KINDSC,CRV),(CUBE,SUZ),(CUBE,'fixture:grid'),(ALL,INS),(PEN,PEN2)) for n,m,i,k in ((['*'],'Wildcard',False,{}),(['weight_*','oth*','nothing'],'Wildcard',True,{}),(['weight_a','other'],'Exact',False,{}),(['weight_a'],'Exact',True,{'Exclude__Names':True}),('*','Wildcard',False,{}))],T,driver=TREE)
 
+# The modifier
+nv,lv,ov=noise('FLOAT_VECTOR','push',3); nf,lf_,of_=noise('FLOAT','val',6); nb,lb,ob_=noise('BOOLEAN','flag',7)
+def on_object(g,values,store,dom='FACE',target='PACKED'):
+    ns=[N('p',G+'SetPosition'),N('mul',F+'CombineTransform'),N('tp',F+'TransformPoint')]+nv+nf+nb; ls=lv+lf_+lb+[ov+['tp','Vector'],['Group Input','Scale','mul','Scale'],['mul','Transform','tp','Transform'],['tp','Vector','p','Offset'],['Group Input','On','p','Selection'],['Group Input','Geometry','p','Geometry'],['p','Geometry','Group Output','Geometry'],of_+['Group Output','A'],ob_+['Group Output','B'],['Group Input','Scale','Group Output','C']]
+    return {'interface':{'in':GEO+[['Scale','NodeSocketVector'],['On','NodeSocketBool']],'out':GEO+[['A','NodeSocketFloat',dom],['B','NodeSocketBool'],['C','NodeSocketVector']]},'nodes':ns,'links':ls,'geometry':g,'values':values,'store':store,'props':{'bake_target':target}}
+C.append({'name':'geometry nodes modifier','driver':'./../geonodes_check/oracle.py:modifier','feature':'modifier.NODES','tolerance':{'abs':1e-6,'rel':2e-6},'cases':[
+ on_object(SUZ,{'Scale':[1,.5,2],'On':True},{'A':'fresh','C':'scale'}),on_object(CUBE,{'Scale':[.1,.1,.1],'On':True},{'A':'on edges','B':'flag','C':'UVMap'},'EDGE','DISK'),
+ on_object(CUBE,{'Scale':[1,1,1],'On':False},{}),on_object(MANY,{'Scale':[1,2,3],'On':{'attribute':'cyclic'}},{'A':'weight_a','B':'weight_b'},'POINT'),
+ on_object(MANY,{'Scale':{'attribute':'position'},'On':True},{'A':'other','B':'cyclic'},'CURVE','DISK'),on_object(PTS,{'Scale':{'attribute':'radius'},'On':True},{'A':'radius','C':'position'},'POINT')]})
+
 old=json.load(open(P)); mine={c['name'] for c in C}
 FIRST=[c for c in old['checks'] if c['name'] in ('set position','fields on their own','node group')]
 def dump(checks):

@@ -81,8 +81,10 @@ def make_group(case):
     group = bpy.data.node_groups.new("group", "GeometryNodeTree")
     sides = case.get("interface") or {}
     for side, in_out in (("in", "INPUT"), ("out", "OUTPUT")):
-        for name, kind in sides.get(side, ()):
-            group.interface.new_socket(name, in_out=in_out, socket_type=kind)
+        for name, kind, *domain in sides.get(side, ()):  # The domain is where the modifier stores an output.
+            made = group.interface.new_socket(name, in_out=in_out, socket_type=kind)
+            if domain:
+                made.attribute_domain = domain[0]
     nodes = {"Group Input": group.nodes.new("NodeGroupInput"), "Group Output": group.nodes.new("NodeGroupOutput")}
     pairs, menus = [], []
     for spec in case["nodes"]:
@@ -137,6 +139,29 @@ def fill_strokes(owner, spec, key, add):
     add_attributes(owner, spec)
 
 
+def make_data(spec):
+    """The data of an object that holds one kind of geometry."""
+    if "mesh" in spec:
+        data = items.make_mesh(spec["mesh"])
+    elif "points" in spec:
+        data = bpy.data.pointclouds.new("points")
+        data.resize(len(spec["points"]) // 3)
+        data.attributes["position"].data.foreach_set("vector", spec["points"])
+        add_attributes(data, spec)
+    elif "curves" in spec:
+        data = bpy.data.hair_curves.new("curves")
+        fill_strokes(data, spec, "curves", data.add_curves)
+    else:
+        data = bpy.data.grease_pencils.new("pencil")
+        for layer in spec["layers"]:
+            drawing = data.layers.new(layer["name"]).frames.new(1).drawing
+            fill_strokes(drawing, layer, "strokes", drawing.add_strokes)
+        add_attributes(data, spec)
+    for name in spec.get("materials", ()):
+        data.materials.append(data_block("MATERIAL", name))
+    return data
+
+
 def geometry_socket(tree, spec):
     """The output of nodes that make this geometry."""
     if isinstance(spec, str):  # A file: a mesh, or anything else described here.
@@ -175,26 +200,8 @@ def geometry_socket(tree, spec):
             tree.links.new(out, forget.inputs[0])
             out = forget.outputs[0]
         return out
-    if "mesh" in spec:
-        data = items.make_mesh(spec["mesh"])
-    elif "points" in spec:
-        data = bpy.data.pointclouds.new("points")
-        data.resize(len(spec["points"]) // 3)
-        data.attributes["position"].data.foreach_set("vector", spec["points"])
-        add_attributes(data, spec)
-    elif "curves" in spec:
-        data = bpy.data.hair_curves.new("curves")
-        fill_strokes(data, spec, "curves", data.add_curves)
-    else:
-        data = bpy.data.grease_pencils.new("pencil")
-        for layer in spec["layers"]:
-            drawing = data.layers.new(layer["name"]).frames.new(1).drawing
-            fill_strokes(drawing, layer, "strokes", drawing.add_strokes)
-        add_attributes(data, spec)
-    for name in spec.get("materials", ()):
-        data.materials.append(data_block("MATERIAL", name))
     info = tree.nodes.new("GeometryNodeObjectInfo")
-    info.inputs["Object"].default_value = drivers.add_object("input", data)
+    info.inputs["Object"].default_value = drivers.add_object("input", make_data(spec))
     return info.outputs["Geometry"]
 
 
@@ -226,7 +233,7 @@ def tree(case, w):
     drivers.fill_inputs = fill_inputs
     try:
         # The other inputs only say which modes of the nodes inside the case goes through.
-        have = {name for name, _ in (case.get("interface") or {}).get("in", ())}
+        have = {name for name, *_ in (case.get("interface") or {}).get("in", ())}
         case = {**case, "inputs": {k: v for k, v in (case.get("inputs") or {}).items() if k in have}}
         return drivers.geometry_node({**case, "feature": "node.GeometryNodeGroup", "props": {"node_tree": "@"}}, w)
     finally:
@@ -242,3 +249,33 @@ def node(case, w):
         return drivers.node(case, w)
     finally:
         drivers.fill_inputs = fill_plain_inputs
+
+
+def modifier(case, w):
+    """The Geometry Nodes modifier with the group of the case on an object.
+
+    "geometry" is what the object holds. "values" sets inputs of the group by name, {"attribute": "a"}
+    for an attribute, and "store" gives the attributes that outputs become their names.
+    """
+    group = make_group(case)
+    spec = case["geometry"]
+    if isinstance(spec, str):
+        inner = items.read(spec)
+        spec = {"mesh": spec} if "positions" in inner else inner
+    ob = drivers.add_object("subject", make_data(spec))
+    m = ob.modifiers.new("m", "NODES")
+    m.node_group = group
+    items.set_props(m, case.get("props"))
+    ids = {(s.in_out, s.name): s.identifier for s in group.interface.items_tree}
+    for name, value in (case.get("values") or {}).items():
+        s = getattr(m.properties.inputs, ids["INPUT", name])
+        if isinstance(value, dict):
+            s.type = "ATTRIBUTE"
+            s.attribute_name = value["attribute"]
+        else:
+            s.value = value
+    for name, attribute in (case.get("store") or {}).items():
+        getattr(m.properties.outputs, ids["OUTPUT", name]).attribute_name = attribute
+    out = items.geometry(drivers.evaluated(ob), w)
+    changed = "mesh" not in out or ob.type != "MESH" or not drivers.same(ob.data, drivers.evaluated(ob).data)
+    return {"out": out, "changed": changed}
