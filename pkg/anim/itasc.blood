@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The iTaSC solver on a pose. Unlike the standard solver it keeps a scene from frame to frame.
+//!
+//! Build an `ItascPose` when the rig, a constraint or a setting changes, from a pose that has been
+//! evaluated without IK. Then once per frame, for each bone in order: if a scene starts at it
+//! (`ItascPose.scene_at`), evaluate the bones of the scene that are not done yet with their own
+//! constraints and call `solve_itasc`. Those bones are done. In simulation mode, and while the
+//! `ItascPose` is `fresh`, leave them as they are. Clear `fresh` after the first frame.
+//! `pose_with_itasc` does all of that for a pose without other constraints.
+//! Ported from ikplugin `itasc_plugin.cc`.
+namespace anim
+
+/// `IK_Channel`: a bone and the joints it is made of.
+@derive(Copy)
+priv struct ItascChannelBone {
+    bone: u64,
+    /// Index of the parent in the scene, -1 for the first bone.
+    parent: i32,
+    /// Bits of `ITASC_X` and so on.
+    joints: u32,
+    ndof: u64,
+    /// Segments at the tail of the bone and before its last joint.
+    tail: i32 = -1,
+}
+/// `IK_SegmentFlag` of the plugin.
+priv const ITASC_X: u32 = 1
+priv const ITASC_Y: u32 = 2
+priv const ITASC_Z: u32 = 4
+priv const ITASC_SWING: u32 = 8
+priv const ITASC_BALL: u32 = 16
+priv const ITASC_SLIDE: u32 = 32
+
+/// How far a constraint is from its goal (`bConstraint.lin_error` and `rot_error`).
+@derive(Copy, Eq, Show)
+pub struct ItascError {
+    constraint: u64,
+    location: f32 = 0.0,
+    rotation: f32 = 0.0,
+}
+
+/// The scenes of a pose (`IK_Data`).
+pub struct ItascPose {
+    priv scenes: Vec<ItascScene> = [],
+    priv scale: f32 = 1.0,
+    /// Nothing has been solved since this was built. Blender evaluates the bones of a scene when it
+    /// builds one, before any scene is solved, and not again in the same frame.
+    fresh: bool = true,
+    /// How far off each constraint was after the last solve.
+    errors: Vec<ItascError> = [],
+}
+
+/// `initialize_scene`: the trees iTaSC solves, at most one from each bone.
+pub fn itasc_trees(bones: [Bone], constraints: [IkConstraint]) -> Vec<IkTree> {
+    let trees: Vec<IkTree> = []
+    let in_chain: Vec<bool> = Vec.filled(bones.len(), false)
+    for b in 0..bones.len() {
+        for c in 0..constraints.len() {
+            if constraints[c].bone != b { continue }
+            if !constraints[c].auto && (!constraints[c].enabled || !constraints[c].has_target) { continue }
+            itasc_add_chain(bones, constraints, c, mut in_chain, mut trees)
+        }
+    }
+    trees
+}
+priv fn itasc_tree_from(trees: [IkTree], bone: u64) -> i32 {
+    for t in 0..trees.len() { if trees[t].bones[0] == bone { return t.to_i32() } }
+    -1
+}
+/// `initialize_chain`: a chain that ends inside another one goes on to the root of that one.
+priv fn itasc_add_chain(bones: [Bone], constraints: [IkConstraint], c: u64, mut in_chain: Vec<bool>, mut trees: Vec<IkTree>) {
+    let tip = constraints[c].bone.to_i32()
+    if !constraints[c].use_tail { tip = bones[constraints[c].bone].parent }
+    let count = constraints[c].chain_count
+    let chain: Vec<u64> = []
+    let at = tip
+    while at >= 0 {
+        let b = at.to_u64()
+        chain.push(b)
+        if chain.len() > 255 { break }
+        let owned = itasc_tree_from(trees, b) >= 0
+        if chain.len().to_i32() == count {
+            if !(in_chain[b] && !owned) { break }
+            count += 1
+        } else if owned { break }
+        at = bones[b].parent
+    }
+    if chain.is_empty() { return }
+    let root = chain[chain.len() - 1]
+    let found = itasc_tree_from(trees, root)
+    if in_chain[root] && found < 0 { return }
+    for b in chain { in_chain[b] = true }
+    if found < 0 {
+        let tree = IkTree { bones: [], parents: [], targets: [], iterations: constraints[c].iterations, stretch: constraints[c].use_stretch }
+        for i in 0..chain.len() {
+            tree.bones.push(chain[chain.len() - 1 - i])
+            tree.parents.push(i.to_i32() - 1)
+        }
+        tree.targets.push(IkTarget { constraint: c, tip: chain.len() - 1 })
+        trees.push(move tree)
+        return
+    }
+    let t = found.to_u64()
+    trees[t].iterations = std.num.max(constraints[c].iterations, trees[t].iterations)
+    trees[t].stretch = trees[t].stretch && !constraints[c].use_stretch
+    let end = ik_join_chain(bones, mut trees[t], chain)
+    trees[t].targets.push(IkTarget { constraint: c, tip: end })
+}
+
+/// The joints a bone gets (`convert_channels`).
+priv fn itasc_joints_of(p: PoseChannel, stretch: bool) -> (u32, u64) {
+    let free: u32 = 0
+    for i in 0..3u64 {
+        let k = i.to_u16()
+        let locked = p.ikflag & ((IK_NO_XDOF | IK_NO_XDOF_TEMP) << k) != 0
+        let held = p.ikflag & (IK_XLIMIT << k) != 0 && !(p.limitmin[i] < 0.0) && !(p.limitmax[i] > 0.0)
+        if !locked && !held { free |= ITASC_X << i.to_u32() }
+    }
+    let r: (u32, u64) = match free {
+        0 => (0, 0),
+        1 | 2 | 4 => (free, 1),
+        5 => (ITASC_SWING, 2),
+        7 => (if p.ikflag & (IK_XLIMIT | IK_YLIMIT | IK_ZLIMIT) != 0 { ITASC_SWING | ITASC_Y } else { ITASC_BALL }, 3),
+        _ => (free, 2),
+    }
+    if stretch && p.ikstretch > 0.0 { (r.0 | ITASC_SLIDE, r.1 + 1) } else { r }
+}
+
+/// `GetJointRotation`: the angles of the joints that give a rotation.
+priv fn itasc_joint_angles(m: [[f64; 3]; 3], joints: u32) -> [f64; 3] {
+    let r = IK_ZERO3
+    let kind = joints & ~ITASC_SLIDE
+    let twist = ik_twist(m)
+    let swing = if kind & ITASC_Y != 0 && kind != ITASC_Y { itasc_mul(m, ik_turn(-twist, 1)) } else { m }
+    match kind {
+        ITASC_X => r[0] = ik_euler_angle(m, 0, ITASC_EPSILON),
+        ITASC_Y => r[0] = twist,
+        ITASC_Z => r[0] = ik_euler_angle(m, 2, ITASC_EPSILON),
+        3 => r = [ik_euler_angle(swing, 0, ITASC_EPSILON), twist, 0.0],
+        6 => r = [ik_euler_angle(swing, 2, ITASC_EPSILON), twist, 0.0],
+        ITASC_SWING | 10 => {
+            let a = itasc_xz_vector(swing)
+            r = [a[0], a[1], if kind == 10 { twist } else { 0.0 }]
+        },
+        ITASC_BALL => r = itasc_rotation_vector(m),
+        _ => {},
+    }
+    r
+}
+
+/// `itasc_initialize_tree`: the scenes of a rig. `pose` holds the evaluated pose without IK, `armature`
+/// is the matrix of the armature object in world space.
+pub fn itasc_build(bones: [Bone], pose: Vec<PoseChannel>, constraints: [IkConstraint], settings: ItascSettings, armature: [[f32; 4]; 4]) -> ItascPose {
+    let r = ItascPose { scale: len3(col(armature, 1)) }
+    for t in itasc_trees(bones, constraints) {
+        if itasc_convert_tree(bones, pose, constraints, settings, armature, t) is .Some(s) { r.scenes.push(s.clone()) }
+    }
+    r
+}
+/// The scene that starts at a bone.
+pub fn ItascPose.scene_at(p: ItascPose, bone: u64) -> Option<u64> {
+    for i in 0..p.scenes.len() { if p.scenes[i].channels[0].bone == bone { return .Some(i) } }
+    .None
+}
+/// The bones a scene moves, parents before children.
+pub fn ItascPose.scene_bones(p: ItascPose, scene: u64) -> Vec<u64> {
+    let r: Vec<u64> = []
+    for c in p.scenes[scene].channels { r.push(c.bone) }
+    r
+}
+/// `init_scene`: whether the armature object is scaled otherwise than when this was built. Build again then.
+pub fn ItascPose.is_stale(p: ItascPose, armature: [[f32; 4]; 4]) -> bool { ik_abs((p.scale - len3(col(armature, 1))).to_f64()) > ITASC_EPSILON }
+/// `itasc_clear_cache`: forgets the simulation but for its start.
+pub fn ItascPose.clear_cache(mut p: ItascPose) {
+    for i in 0..p.scenes.len() {
+        itasc_forget(mut p.scenes[i].arm.cache)
+        itasc_forget(mut p.scenes[i].base.cache)
+        for g in mut p.scenes[i].goals { itasc_forget(mut g.mover.cache) }
+        for t in mut p.scenes[i].tasks { itasc_forget(mut t.cache) }
+    }
+}
+
+/// The base of a scene in the armature object and in the world, before any pole.
+priv fn itasc_base_of(bones: [Bone], pose: Vec<PoseChannel>, root: u64, armature: [[f32; 4]; 4], scale: f32) -> (ItascFrame, [[f32; 4]; 4]) {
+    if bones[root].parent < 0 { return (ItascFrame {}, armature) }
+    let m = itasc_tail_matrix(pose[bones[root].parent.to_u64()])
+    let f = itasc_frame_of(m)
+    f.p = ik_scale(f.p, scale.to_f64())
+    (f, mul_m4(armature, m))
+}
+priv fn itasc_tail_matrix(p: PoseChannel) -> [[f32; 4]; 4] {
+    let m = p.pose_mat
+    set_col(mut m, 3, p.pose_tail)
+    m
+}
+/// `target_callback`: the target in the world. Influence blends it with where the bone would rest.
+priv fn itasc_goal_frame(c: IkConstraint, rest: [[f32; 4]; 4], blend: bool, base: [[f32; 4]; 4], armature: [[f32; 4]; 4]) -> ItascFrame {
+    let m = mul_m4(armature, c.target)
+    if c.influence != 1.0 && blend { m = blend_m4(mul_m4(base, rest), m, c.influence) }
+    itasc_frame_of(m)
+}
+
+/// What Blender calls the constraint in its scene.
+priv fn itasc_task_name(bones: [Bone], constraints: [IkConstraint], tree: IkTree, target: u64) -> str {
+    let t = tree.targets[target]
+    "${bones[tree.bones[t.tip]].name}:C:${constraints[t.constraint].name}"
+}
+
+/// `convert_tree`. Two constraints that end at the same bone with the same name are one too many for
+/// Blender: the tree is not solved at all.
+priv fn itasc_convert_tree(bones: [Bone], pose: Vec<PoseChannel>, constraints: [IkConstraint], settings: ItascSettings, armature: [[f32; 4]; 4], tree: IkTree) -> Option<ItascScene> {
+    let scale = len3(col(armature, 1))
+    let arm = ItascArmature {}
+    let channels: Vec<ItascChannelBone> = []
+    for a in 0..tree.bones.len() {
+        let j = itasc_joints_of(pose[tree.bones[a]], tree.stretch)
+        channels.push(ItascChannelBone { bone: tree.bones[a], parent: if a > 0 { tree.parents[a] } else { -1 }, joints: j.0, ndof: j.1 })
+        let above = if a > 0 { channels[tree.parents[a].to_u64()].tail } else { -1 }
+        channels[a].tail = itasc_add_bone(bones, pose, settings, scale, channels[a], a, above, mut arm)
+    }
+
+    let first = tree.bones[0]
+    let base = itasc_base_of(bones, pose, first, armature, scale)
+    let rest_base = UNIT_M4
+    if bones[first].parent >= 0 {
+        let p = bones[first].parent.to_u64()
+        rest_base = bones[p].arm_mat
+        set_col(mut rest_base, 3, bones[p].arm_tail)
+        rest_base = invert_m4(rest_base)
+    }
+    for i in 0..tree.targets.len() {
+        for j in 0..i { if itasc_task_name(bones, constraints, tree, i) == itasc_task_name(bones, constraints, tree, j) { return .None } }
+    }
+    let single = tree.targets.len() == 1
+    let poled = single && constraints[tree.targets[0].constraint].has_pole
+
+    let goals: Vec<ItascGoal> = []
+    let tasks: Vec<ItascTask> = []
+    let row = arm.held
+    let effectors: Vec<u64> = []
+    for t in tree.targets { effectors.push(itasc_add_effector(mut arm, channels[t.tip].tail)) }
+    if !itasc_finalize(mut arm) { return .None }
+    for i in 0..tree.targets.len() {
+        let t = tree.targets[i]
+        let c = constraints[t.constraint]
+        let rest = bones[tree.bones[t.tip]].arm_mat
+        set_col(mut rest, 3, bones[tree.bones[t.tip]].arm_tail)
+        rest = mul_m4(rest_base, rest)
+        let mover = itasc_mover_new(itasc_goal_frame(c, rest, !poled && c.kind == .CopyPose, base.1, armature), settings.simulation)
+        goals.push(ItascGoal { constraint: t.constraint, channel: t.tip, rest, mover: move mover })
+        let outputs: Vec<u64> = []
+        match c.kind {
+            .CopyPose => {
+                for k in 0..3u64 { if c.use_location && c.lock_location[k] { outputs.push(k) } }
+                for k in 0..3u64 { if c.use_rotation && c.lock_rotation[k] { outputs.push(k + 3) } }
+            },
+            .Distance => outputs.push(2),
+        }
+        if outputs.is_empty() { continue }
+        let length: f64 = 0.0
+        let count: f64 = 0.0
+        let at = t.tip.to_i32()
+        while at >= 0 {
+            length += (scale * bones[tree.bones[at.to_u64()]].length).to_f64()
+            count += 1.0
+            at = tree.parents[at.to_u64()]
+        }
+        goals[i].task = tasks.len().to_i32()
+        let more = outputs.len()
+        let goal_distance = ik_max(c.distance.to_f64(), ITASC_EPSILON)
+        tasks.push(ItascTask {
+            kind: c.kind, target: i, effector: effectors[i], from_target: c.target_axes && c.kind == .CopyPose, outputs: move outputs, row,
+            max_error: length / count / 2.0, yd: goal_distance, next_yd: goal_distance,
+            inverse: Vec.filled(36, 0.0), jq: Vec.filled(arm.q.len() * 6, 0.0), jf: Vec.filled(36, 0.0),
+            sv: Vec.filled(6, 0.0), vv: Vec.filled(36, 0.0), room: Vec.filled(6, 0.0),
+            cache: if settings.simulation && c.kind == .Distance { itasc_channel_new(8) } else { ItascChannel {} },
+        })
+        row += more
+    }
+    if tasks.is_empty() { return .None }
+
+    let joints = arm.q.len()
+    let matrix: Vec<f64> = Vec.filled(row * joints, 0.0)
+    let r: u64 = 0
+    for h in arm.holds {
+        for i in 0..h.n {
+            matrix[(h.q + i) * row + r] = 1.0
+            r += 1
+        }
+    }
+    if settings.simulation {
+        arm.cache = itasc_channel_new(joints)
+        itasc_store_changed(mut arm.cache, 0, arm.q)
+    }
+    let scene = ItascScene {
+        damper: itasc_damper_new(settings.solver, row, joints, itasc_task_marks(bones, constraints, tree, tasks, row)),
+        channels: move channels, base: itasc_mover_new(itasc_frame_of(base.1), settings.simulation),
+        base_frame: base.0, base_world: base.1, goals: move goals, tasks: move tasks,
+        pole: if poled { .Some((ZERO3, 0.0)) } else { .None },
+        base_first: !("${bones[tree.bones[tree.targets[0].tip]].name}:T:" < "OB"),
+        scale, min_step: 1.0, max_step: 1.0,
+        matrix, ydot: Vec.filled(row, 0.0), wy: Vec.filled(row, 0.0), wq: arm.weights.clone(), arm: move arm,
+    }
+    for k in 0..scene.tasks.len() {
+        let start = itasc_task_pose(scene, k)
+        itasc_task_start(mut scene.tasks[k], start)
+        itasc_task_push(mut scene.tasks[k], 0)
+    }
+    .Some(move scene)
+}
+/// Which outputs belong together, for selective damping. Blender goes through the constraints by name
+/// and counts from the first row, also when the first rows hold joints or the constraints were made
+/// in another order. So the marks may be off, and are here too.
+priv fn itasc_task_marks(bones: [Bone], constraints: [IkConstraint], tree: IkTree, tasks: [ItascTask], rows: u64) -> Vec<bool> {
+    let marks: Vec<bool> = Vec.filled(rows, false)
+    let order: Vec<(str, u64)> = []
+    for k in 0..tasks.len() { order.push((itasc_task_name(bones, constraints, tree, tasks[k].target), k)) }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let at: u64 = 0
+    let mark = true
+    for i in 0..order.len() {
+        for _ in 0..tasks[order[i].1].outputs.len() {
+            marks[at] = mark
+            at += 1
+        }
+        mark = !mark
+    }
+    marks
+}
+
+/// The segments of one bone, below the segment `above`. Answers the one at its tail.
+priv fn itasc_add_bone(bones: [Bone], pose: Vec<PoseChannel>, settings: ItascSettings, scale: f32, ch: ItascChannelBone, index: u64, above: i32, mut arm: ItascArmature) -> i32 {
+    let b = ch.bone
+    let p = pose[b]
+    let up = bones[b].parent
+    let start = if up >= 0 { sub3(p.pose_head, pose[up.to_u64()].pose_tail) } else if settings.translate_roots { ZERO3 } else { p.pose_head }
+    let from_parent = normalize_m3(invert_m3(if up >= 0 { m3(pose[up.to_u64()].pose_mat) } else { UNIT_M3 }))
+    let head = ItascFrame { m: ik_from_m3(bones[b].bone_mat), p: ik_scale(ik_from_f32(mul_m3_v3(from_parent, start)), scale.to_f64()) }
+    let length = (bones[b].length * scale).to_f64()
+    let at = above
+    if !bones[b].connected || itasc_norm(itasc_rotation_vector(head.m)) > ITASC_EPSILON {
+        at = itasc_add_segment(mut arm, at, .None, IK_ZERO3, head)
+    }
+    let slides = ch.joints & ITASC_SLIDE != 0
+    let tip = if slides { ItascFrame {} } else { ItascFrame { p: [0.0, length, 0.0] } }
+    let none = ItascFrame {}
+    let w: [f64; 3] = [1.0 - p.stiffness[0].to_f64(), 1.0 - p.stiffness[1].to_f64(), 1.0 - p.stiffness[2].to_f64()]
+    let q = arm.angles.len()
+    let hold = p.ikflag & IK_ROTCTL != 0
+    match ch.joints & ~ITASC_SLIDE {
+        ITASC_X => {
+            at = itasc_add_segment(mut arm, at, .RotX, IK_ZERO3, tip)
+            arm.weights.push(w[0])
+            itasc_limit(mut arm, q, p, 0)
+            if hold { itasc_hold(mut arm, q, 1, index, 0) }
+        },
+        ITASC_Y => {
+            at = itasc_add_segment(mut arm, at, .RotY, IK_ZERO3, tip)
+            arm.weights.push(w[1])
+            itasc_limit(mut arm, q, p, 1)
+            if hold { itasc_hold(mut arm, q, 1, index, 0) }
+        },
+        ITASC_Z => {
+            at = itasc_add_segment(mut arm, at, .RotZ, IK_ZERO3, tip)
+            arm.weights.push(w[2])
+            itasc_limit(mut arm, q, p, 2)
+            if hold { itasc_hold(mut arm, q, 1, index, 0) }
+        },
+        3 => {
+            at = itasc_add_segment(mut arm, at, .RotX, IK_ZERO3, none)
+            at = itasc_add_segment(mut arm, at, .RotY, IK_ZERO3, tip)
+            arm.weights.push(w[0])
+            arm.weights.push(w[1])
+            itasc_limit(mut arm, q, p, 0)
+            itasc_limit(mut arm, q + 1, p, 1)
+            if hold {
+                itasc_hold(mut arm, q, 1, index, 0)
+                itasc_hold(mut arm, q + 1, 1, index, 1)
+            }
+        },
+        6 => {
+            at = itasc_add_segment(mut arm, at, .RotZ, IK_ZERO3, none)
+            at = itasc_add_segment(mut arm, at, .RotY, IK_ZERO3, tip)
+            arm.weights.push(w[2])
+            arm.weights.push(w[1])
+            itasc_limit(mut arm, q, p, 2)
+            itasc_limit(mut arm, q + 1, p, 1)
+            if hold {
+                itasc_hold(mut arm, q + 1, 1, index, 1)
+                itasc_hold(mut arm, q, 1, index, 0)
+            }
+        },
+        ITASC_SWING => {
+            at = itasc_add_segment(mut arm, at, .Swing, IK_ZERO3, tip)
+            arm.weights.push(w[0])
+            arm.weights.push(w[2])
+            itasc_limit(mut arm, q, p, 0)
+            itasc_limit(mut arm, q + 1, p, 2)
+            if hold { itasc_hold(mut arm, q, 2, index, 0) }
+        },
+        10 => {
+            at = itasc_add_segment(mut arm, at, .Swing, IK_ZERO3, none)
+            at = itasc_add_segment(mut arm, at, .RotY, IK_ZERO3, tip)
+            arm.weights.push(w[0])
+            arm.weights.push(w[2])
+            arm.weights.push(w[1])
+            itasc_limit(mut arm, q, p, 0)
+            itasc_limit(mut arm, q + 1, p, 2)
+            itasc_limit(mut arm, q + 2, p, 1)
+            if hold {
+                itasc_hold(mut arm, q + 2, 1, index, 2)
+                itasc_hold(mut arm, q, 2, index, 0)
+            }
+        },
+        ITASC_BALL => {
+            at = itasc_add_segment(mut arm, at, .Sphere, IK_ZERO3, tip)
+            for i in 0..3u64 { arm.weights.push(w[i]) }
+            if hold { itasc_hold(mut arm, q, 3, index, 0) }
+        },
+        _ => at = itasc_add_segment(mut arm, at, .None, IK_ZERO3, tip),
+    }
+    if slides {
+        at = itasc_add_segment(mut arm, at, .TransY, [length, 0.0, 0.0], none)
+        let stiff = (1.0 - (p.ikstretch * p.ikstretch).to_f64()).to_f32()
+        arm.weights.push(1.0 - minf(stiff, 0.999).to_f64())
+    }
+    at
+}
+/// `addLimitConstraint` for the axis of a bone, if it has that limit.
+priv fn itasc_limit(mut arm: ItascArmature, q: u64, p: PoseChannel, axis: u64) {
+    if p.ikflag & (IK_XLIMIT << axis.to_u16()) == 0 { return }
+    arm.angles[q].limited = true
+    arm.angles[q].lo = p.limitmin[axis].to_f64()
+    arm.angles[q].hi = p.limitmax[axis].to_f64()
+}
+priv fn itasc_hold(mut arm: ItascArmature, q: u64, n: u64, channel: u64, first: u64) {
+    arm.holds.push(ItascHold { q, n, channel, first })
+    arm.held += n
+}
+
+/// `joint_callback`: what the held joints are animated to.
+priv fn itasc_aim_holds(mut s: ItascScene, pose: Vec<PoseChannel>, feedback: f64) {
+    for h in mut s.arm.holds {
+        let p = pose[s.channels[h.channel].bone]
+        // Axis and angle are read from the quaternion, where old files had them.
+        let m = if p.rotmode > 0 { euler_to_m3(p.eul, p.rotmode) }
+            else if p.rotmode == ROT_AXIS_ANGLE { axis_angle_to_m3([p.quat[1], p.quat[2], p.quat[3]], p.quat[0]) }
+            else { qt_to_m3(unit_qt(p.quat)) }
+        let r = itasc_joint_angles(ik_from_m3(m), s.channels[h.channel].joints)
+        for i in 0..h.n { h.at[i] = r[h.first + i] }
+        h.alpha = p.ikrotweight.to_f64()
+        h.feedback = feedback
+    }
+}
+/// `convert_pose` and `setJointArray`: the joints as the pose has them.
+priv fn itasc_take_pose(bones: [Bone], pose: Vec<PoseChannel>, mut s: ItascScene) {
+    let at: u64 = 0
+    for c in s.channels {
+        let up = bones[c.bone].parent
+        let rest = if up >= 0 { m4(mul_m3(m3(pose[up.to_u64()].pose_mat), bones[c.bone].bone_mat)) } else { bones[c.bone].arm_mat }
+        let turn = normalize_m4(mul_m4(invert_m4(rest), pose[c.bone].pose_mat))
+        let r = itasc_joint_angles(itasc_from_columns(m3(turn)), c.joints)
+        let n = if c.joints & ITASC_SLIDE != 0 { c.ndof - 1 } else { c.ndof }
+        for i in 0..n { s.arm.q[at + i] = r[i] }
+        if n < c.ndof { s.arm.q[at + n] = (dist3(pose[c.bone].pose_tail, pose[c.bone].pose_head) * s.scale).to_f64() }
+        at += c.ndof
+    }
+    itasc_update_armature(mut s.arm)
+}
+
+/// `execute_scene`: solves one scene for a frame and writes `pose_mat`, `pose_head` and `pose_tail` of
+/// its bones. In animation mode they have to hold the pose before IK, and the parent of the first bone
+/// its final pose. `frame` may have a fraction, `frame_time` is the length of one in seconds.
+pub fn solve_itasc(mut state: ItascPose, scene: u64, bones: [Bone], mut pose: Vec<PoseChannel>, constraints: [IkConstraint], settings: ItascSettings, frame: f32, frame_time: f32, armature: [[f32; 4]; 4]) {
+    itasc_execute(mut state.scenes[scene], mut state.errors, bones, mut pose, constraints, settings, frame, frame_time, armature)
+}
+priv fn itasc_execute(mut s: ItascScene, mut errors: Vec<ItascError>, bones: [Bone], mut pose: Vec<PoseChannel>, constraints: [IkConstraint], settings: ItascSettings, frame: f32, frame_time: f32, armature: [[f32; 4]; 4]) {
+    let any = !s.arm.holds.is_empty()
+    for g in s.goals { if constraints[g.constraint].enabled { any = true } }
+    if !any { return }
+
+    let reach = s.arm.length
+    s.damper.lambda = settings.damping_max.to_f64() * reach
+    s.damper.epsilon = settings.damping_epsilon.to_f64() * reach
+    s.damper.qmax = if settings.simulation { settings.velocity_max.to_f64() } else { 0.52 }
+    s.min_step = if settings.simulation { settings.step_min.to_f64() } else { 1.0 }
+    s.max_step = if settings.simulation { settings.step_max.to_f64() } else { 1.0 }
+
+    let base = itasc_base_of(bones, pose, s.channels[0].bone, armature, s.scale)
+    s.base_frame = base.0
+    s.base_world = base.1
+    let poled = s.pole is .Some(_)
+    if poled {
+        let c = constraints[s.goals[0].constraint]
+        s.pole = .Some((mul_point(armature, c.pole), c.pole_angle))
+    }
+    for g in mut s.goals {
+        let c = constraints[g.constraint]
+        g.mover.next = itasc_goal_frame(c, g.rest, !poled && c.kind == .CopyPose, base.1, armature)
+    }
+    itasc_aim_holds(mut s, pose, settings.feedback.to_f64())
+
+    let stamp = (frame * frame_time).to_f64() + 2_147_483.648
+    let time = ItascTime { step: frame_time.to_f64(), cache_time: (stamp * 1000.0 + 0.5).to_u32(), interpolate: settings.simulation }
+    let reiterate = settings.reiterate_always
+    let steps = if settings.auto_step { 0 } else { settings.step_count }
+    let feedback: f64 = if settings.simulation { settings.feedback.to_f64() } else { 0.8 }
+    if !settings.simulation {
+        itasc_take_pose(bones, pose, mut s)
+        reiterate = true
+        time.step = 1.0
+        steps = 0
+    } else if !reiterate {
+        let now = std.f64.round(stamp * 1000.0).to_u32()
+        let last = itasc_previous(s.arm.cache, now) ?? 0
+        if last == 0 { reiterate = settings.reiterate_initial } else { time.step = (now - last).to_f64() / 1000.0 }
+    }
+    time.cache = !reiterate
+    let _ = itasc_update(mut s, constraints, feedback, time, steps)
+    if reiterate {
+        time.reiterate = true
+        time.cache = false
+        for _ in 0..settings.iterations {
+            let enough = settings.precision.to_f64()
+            if itasc_joint_change(s.arm) < enough || itasc_effector_change(s.arm) < enough { break }
+            let _ = itasc_update(mut s, constraints, feedback, time, steps)
+        }
+        if settings.simulation {
+            time.cache = true
+            time.step = 0.0
+            let _ = itasc_update(mut s, constraints, feedback, time, 1)
+        }
+    }
+    for g in s.goals { if g.task >= 0 && constraints[g.constraint].enabled { itasc_note_error(mut errors, g.constraint, s.tasks[g.task.to_u64()]) } }
+    itasc_give_pose(mut s, mut pose)
+}
+
+/// `copypose_error` and `distance_error`
+priv fn itasc_note_error(mut errors: Vec<ItascError>, constraint: u64, t: ItascTask) {
+    let e = ItascError { constraint }
+    if t.kind == .Distance {
+        e.location = (t.chi[2] - t.yd).to_f32()
+    } else {
+        let y = itasc_diff(t.pose, ItascFrame {}, 1.0)
+        let vel: f64 = 0.0
+        let rot: f64 = 0.0
+        for o in t.outputs { if o < 3 { vel += y.vel[o] * y.vel[o] } else { rot += y.rot[o - 3] * y.rot[o - 3] } }
+        e.location = std.f64.sqrt(vel).to_f32()
+        e.rotation = std.f64.sqrt(rot).to_f32()
+    }
+    for i in 0..errors.len() {
+        if errors[i].constraint == constraint {
+            errors[i] = e
+            return
+        }
+    }
+    errors.push(e)
+}
+
+/// Puts the frames of the joints on the bones.
+priv fn itasc_give_pose(mut s: ItascScene, mut pose: Vec<PoseChannel>) {
+    let inv: f32 = if s.scale.to_f64() < ITASC_EPSILON { 0.0 } else { 1.0 / s.scale }
+    let frames: Vec<ItascFrame> = Vec.with_capacity(s.channels.len())
+    for c in s.channels {
+        let above = if c.parent >= 0 { frames[c.parent.to_u64()] } else { s.base_frame }
+        let from = if c.parent >= 0 { s.channels[c.parent.to_u64()].tail } else { -1 }
+        let f = itasc_join(above, itasc_pose_from(s.arm.segments, s.arm.q, c.tail, from))
+        frames.push(f)
+        let end = s.arm.segments[c.tail.to_u64()]
+        let length = itasc_bone_length(s.arm, c.tail).to_f32() * inv
+        let scale: f32 = if end.joint == .TransY { (s.arm.q[end.q] / s.arm.angles[end.q].rest).to_f32() } else { 1.0 }
+        let m = itasc_to_m4(f)
+        let tail = scale3(col(m, 3), inv)
+        let head = sub3(tail, scale3(col(m, 1), length))
+        for i in 0..3u64 { set_col(mut m, i, scale3(col(m, i), scale)) }
+        set_col(mut m, 3, head)
+        pose[c.bone].pose_mat = m
+        pose[c.bone].pose_head = head
+        pose[c.bone].pose_tail = tail
+    }
+}
+
+/// `BKE_pose_where_is` with the iTaSC solver, for a pose whose only constraints are these.
+pub fn pose_with_itasc(mut state: ItascPose, bones: [Bone], mut pose: Vec<PoseChannel>, constraints: [IkConstraint], settings: ItascSettings, frame: f32, frame_time: f32, armature: [[f32; 4]; 4]) {
+    let done: Vec<bool> = Vec.filled(bones.len(), false)
+    for b in 0..bones.len() {
+        if state.scene_at(b) is .Some(i) {
+            for x in state.scene_bones(i) {
+                if !done[x] && !settings.simulation && !state.fresh { ik_pose_bone(bones, mut pose, x) }
+                done[x] = true
+            }
+            solve_itasc(mut state, i, bones, mut pose, constraints, settings, frame, frame_time, armature)
+        } else if !done[b] {
+            ik_pose_bone(bones, mut pose, b)
+            done[b] = true
+        }
+    }
+    state.fresh = false
+}
