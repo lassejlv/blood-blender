@@ -380,7 +380,8 @@ def filled(rng, case):
     case["props"] = {}
     if rng.random() < 0.4:
         keys = list(case["select"])
-        case["others"] = [{"mesh": LAYERS, "layers": ["%s=%s" % (case["active"], rng.choice(PLAIN))], "select": {k: some(rng, 60) if k == keys[0] else [] for k in keys}}]
+        # Rotations are left to "turned".
+        case["others"] = [{"mesh": LAYERS, "layers": ["%s=%s" % (case["active"], rng.choice([n for n in PLAIN if n != "a_quat"]))], "select": {k: some(rng, 60) if k == keys[0] else [] for k in keys}}]
     return {"value_float": number(), "value_float_vector_2d": [number(), number()], "value_float_vector_3d": [number() for _ in range(3)],
             "value_float_vector_4d": [number() for _ in range(4)], "value_int": rng.randint(-100, 100), "value_int_vector_2d": [rng.randint(-100, 100) for _ in range(2)],
             "value_color": [round(rng.random(), 3) for _ in range(4)], "value_bool": rng.random() < 0.5}
