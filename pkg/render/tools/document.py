@@ -36,6 +36,18 @@ def build():
 
 def setting_scene(s, key):
     lamp = next(o for o in s.objects if o.type == "LIGHT")
+    if "cull" in key or key == "setting.render.use_simplify":
+        camera = "camera_cull" in key
+        switch = "use_camera_cull" if camera else "use_distance_cull"
+        cube = s.objects["Cube"]
+        s.render.use_simplify = key != "setting.render.use_simplify"
+        setattr(cube.cycles, switch, not key.startswith("setting.cycles_object."))
+        setattr(s.cycles, switch, key != f"setting.cycles.{switch}")
+        if camera:
+            cube.location = (3.5, -0.25, 1.85)
+            lamp.location = (3.8, 0.0, 3.3)
+        elif key != "setting.cycles.distance_cull_margin":
+            s.cycles.distance_cull_margin = 4.0
     if key in {"op.render.shutter_curve_preset", "setting.render.motion_blur_position", "setting.render.motion_blur_shutter", "setting.layer.use_motion_blur",
                "setting.cycles_object.motion_steps", "setting.cycles_object.use_motion_blur", "setting.render.frame_map_old", "setting.render.frame_map_new"}:
         cube = s.objects["Cube"]

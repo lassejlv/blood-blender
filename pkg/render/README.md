@@ -17,6 +17,8 @@ The live `setting.cycles.bake_type` sweep compares all twelve types at one and f
 
 ## Window and MCP
 
+For simplification culling, enable `use_simplify` and `use_camera_cull` or `use_distance_cull` on the request and opt each object in via `objects`. Camera margins are fractions of the frame; distance margins are in scene units. If both are active, both must reject the object. `use_pixel_jitter` replaces the per-sample reconstruction filter with a Halton offset per render batch.
+
 Shader AOV outputs write the named active view-layer pass. Color passes have four channels including coverage; Value passes have one. The render request also accepts additional `aov_colors` and `aov_values` lists. Read them by name via `Job.read_pass` or the published result's `passes`, like named light groups.
 
 Normal Map, Tangent and Vector Displacement use the UV map's MikkTSpace basis from `geom`. Color attributes decode byte RGB before interpolation and preserve linear alpha. Output selection prefers a Cycles target to an all-renderers fallback, then the active output. For external IES Texture nodes list the `filepath` values in the render or bake operator's `profiles` array. Internal nodes accept IES text as their `profile` setting.
