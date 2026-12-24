@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Render the scene of document.py twice, without and with one setting.
+
+A case can replace the shader graph of "paint" (the cubes), "ground" or "sky", and set what the setting
+needs in "cycles", "cycles_object", "cycles_material", "cycles_light", "cycles_world", "render" and "layer".
+"raise" lifts the cube off the ground: where the two touch, the last bit of a hit decides what is seen. settings.blood reads the same words."""
+from pathlib import Path
+import sys
+
+import bpy
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import document
+
+
+def graph(tree, spec):
+    tree.nodes.clear()
+    for name, kind, props, inputs in spec["nodes"]:
+        n = tree.nodes.new(kind)
+        n.name = name
+        for key, value in props.items():
+            setattr(n, key, value)
+        for key, value in inputs.items():
+            next(s for s in n.inputs if s.identifier == key).default_value = value
+    for a, out, b, into in spec["links"]:
+        tree.links.new(next(s for s in tree.nodes[a].outputs if s.identifier == out),
+                       next(s for s in tree.nodes[b].inputs if s.identifier == into))
+
+
+def targets(s):
+    cube = s.objects["Cube"]
+    lamp = next(o for o in s.objects if o.type == "LIGHT")
+    return {"cycles": s.cycles, "cycles_object": cube.cycles, "cycles_material": cube.data.materials[0].cycles,
+            "cycles_light": lamp.data.cycles, "cycles_world": s.world.cycles, "render": s.render, "layer": s.view_layers[0]}
+
+
+def images(passes, writer):
+    import items
+    return {n: items.image(a.ravel().tolist(), a.shape[1], a.shape[0], a.shape[2], writer) for n, a in passes.items()}
+
+
+def check(case, writer):
+    s = document.build()
+    cube = s.objects["Cube"]
+    for word, tree in (("paint", cube.data.materials[0].node_tree), ("ground", s.objects["Plane"].data.materials[0].node_tree),
+                       ("sky", s.world.node_tree)):
+        if word in case:
+            graph(tree, case[word])
+    if case.get("smooth"):
+        for f in cube.data.polygons:
+            f.use_smooth = True
+    cube.location.z += case.get("raise", 0.0)
+    own = targets(s)
+    for word, target in own.items():
+        for key, value in case.get(word, {}).items():
+            setattr(target, key, value)
+    if "gi" in case:
+        s.world.light_settings.ao_factor, s.world.light_settings.distance = case["gi"]
+    before, _ = document.x.render()
+    if case["feature"].startswith("setting."):
+        for key, value in case.get("props", {}).items():
+            setattr(own[case["feature"].split(".")[1]], key, value)
+    passes, _ = document.x.render()
+    changed = any(n not in before or not np.array_equal(before[n], a) for n, a in passes.items())
+    return {"changed": changed, "out": images(passes, writer)}
