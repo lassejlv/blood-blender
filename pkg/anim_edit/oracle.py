@@ -96,6 +96,11 @@ def edit(case, w):
         return names, [scene.frame_current, *points], states, values
 
     with drivers.window_override("FCURVES" if editor == "graph" else "DOPESHEET"):
+        if op in {"copy", "paste"}:
+            if "FINISHED" not in getattr(bpy.ops, editor).copy():
+                raise ValueError("copy did not finish")
+            scene.frame_set(12)
+            op = "paste"
         before = state()
         result = getattr(getattr(bpy.ops, editor), op)(**props)
         if "FINISHED" not in result:
