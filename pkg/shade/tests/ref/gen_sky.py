@@ -57,8 +57,9 @@ def values(p):
 
 
 def world():
-    """The scattering types take no vector on a surface, so they are looked at as the world: one
-    pass has the direction Cycles traced, the other what the node gave for it."""
+    """With the sun disc on, a scattering sky has no Vector socket and ignores a link to it
+    (node_shader_update_sky), so these are looked at as the world: one pass has the direction Cycles
+    traced, the other what the node gave for it."""
     s = reset()
     nt = s.world.node_tree
     nt.nodes.clear()
