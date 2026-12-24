@@ -60,7 +60,7 @@ One frame of 10,000 vertices at quality 5, on a 4-core cloud machine. Blood is t
 | | Blood, 1 thread | Blender, 1 thread | Blender, 4 threads |
 |---|---|---|---|
 | hanging | 117 to 137 ms | 241 ms | 223 to 264 ms |
-| on a ball | 722 ms | 1015 ms | 494 to 642 ms |
+| on a ball | 722 to 732 ms | 1015 ms | 494 to 642 ms |
 | on a ball, with self collision | 974 to 994 ms | 1323 ms | 607 to 608 ms |
 
 With collisions, most of the time goes to the distance between triangles that are near and do not touch. Each pair is worked out on its own, so `Cloth.contacts` and `self_contacts` are the place for threads.
