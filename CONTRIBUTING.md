@@ -7,9 +7,11 @@ The code below is copied from the repository, and a test fails when it no longer
 ## Before you push
 
 ```sh
+tools/wire/wire        # after cloning, after pulling, and after adding an operator, modifier or node
 blood check && blood test && blood lint && blood build app.main -o out/blood-blender
-blood run wire.main -- --check
 ```
+
+`tools/wire/wire` writes `pkg/wired`, the list of every operator, modifier and node from any package. Git ignores it, so adding something touches only your own package. Without it Blood says that `wired` is not a workspace member.
 
 - `blood test pkg/ops` runs one package. Use the path: a bare name also matches the names of tests.
 - New files start with `// SPDX-License-Identifier: GPL-3.0-or-later`, and ported ones name the Blender source they come from.
@@ -45,7 +47,7 @@ impl Operator for ModifierMoveUp {
 }
 ```
 
-Then run `blood run wire.main` and commit `pkg/wired`: it lists every operator, modifier and node, from any package. Outside `pkg/ops`, write `ops.Operator`, `ops.Context` and so on.
+Then run `tools/wire/wire`. Outside `pkg/ops`, write `ops.Operator`, `ops.Context` and so on.
 
 - `op_poll` says why the operator cannot run now, in words that tell what to do. `op_exec` changes the document.
 - To change nothing, answer `.Cancelled`. To give up, `fail .Failed("why, and what to do")`. Either way everything already done is taken back.
@@ -74,7 +76,7 @@ impl core.ModifierKind for TestLift {
 }
 ```
 
-Run `blood run wire.main`. After that, `object.modifier_add` takes its id, and the dependency graph runs it when its object, its settings or anything they point at changes.
+Run `tools/wire/wire`. After that, `object.modifier_add` takes its id, and the dependency graph runs it when its object, its settings or anything they point at changes.
 
 ## Add a node
 
@@ -95,7 +97,7 @@ impl NodeKind for TestMath {
 }
 ```
 
-Run `blood run wire.main` here too. `sockets` may depend on the settings. `compute` works on many elements at once, and is for nodes whose outputs are values that follow from their inputs; a node that needs geometry implements `geonodes.GeoNode` instead.
+Run `tools/wire/wire` here too. `sockets` may depend on the settings. `compute` works on many elements at once, and is for nodes whose outputs are values that follow from their inputs; a node that needs geometry implements `geonodes.GeoNode` instead.
 
 ## Add a kind of data-block
 
