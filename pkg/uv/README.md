@@ -7,6 +7,7 @@ UV mapping from Blender 5.3.1 on flat arrays: unwrapping, packing, projections a
 | `mesh.blood` | `uv.Mesh`, the mesh every function reads | `makesdna/DNA_mesh_types.h` |
 | `unwrap.blood` | what the unwrap, live unwrap, minimise stretch and average island scale operators do to a mesh, before packing | `editors/uvedit/uvedit_unwrap_ops.cc` |
 | `param/` | charts from faces and seams, hole filling, LSCM, ABF++, minimise stretch, original bounds, average scale, the bridge to SLIM | `geometry/intern/uv_parametrizer.cc` |
+| `edit/` | UV element maps, vertex and edge stitching | `editors/mesh/editmesh_utils.cc`, `editors/uvedit/uvedit_smart_stitch.cc` |
 | `project/` | cube, sphere, cylinder, view and camera projection, reset, aspect, clip and scale to bounds, follow active quads, smart project, lightmap pack | `uvedit_unwrap_ops.cc`, `blenkernel/intern/uvproject.cc`, `uvcalc_follow_active.py`, `uvcalc_lightmap.py` |
 | `pack/` | packing islands, convex hull and best box, box packing, islands of a UV map | `geometry/intern/uv_pack.cc`, `blenlib/intern/convexhull_2d.cc`, `boxpack_2d.cc`, `editors/uvedit/uvedit_islands.cc` |
 | `slim/` | the types of the minimum stretch solver; the solver itself is on its way | `intern/slim` |
@@ -20,6 +21,8 @@ UV mapping from Blender 5.3.1 on flat arrays: unwrapping, packing, projections a
 | `uv.unwrap_and_pack` | the same, and then packs the islands: the whole operator | `uv.unwrap` |
 | `uv.pack.pack_mesh` | packs the islands of a map, with every option of the operator | `uv.pack_islands` |
 | `uv.pack.pack_islands`, `uv.pack.Job` | packs shapes, or several meshes into one square | `pack_islands`, `uvedit_pack_islands_multi` |
+| `uv.islands.find` | groups faces sharing matching UV edges | `bm_mesh_calc_uv_islands` |
+| `uv.stitch.stitch`, `.stitch_selected_islands` | joins vertices or edges, optionally moving entire islands; also used before Original Bounds | `uv.stitch`, `uv_stitch_selected_islands_for_original_bounds` |
 | `uv.LiveUnwrap.begin`, `.solve`, `.cancel` | an unwrap that follows dragged pins | `ED_uvedit_live_unwrap_*` |
 | `uv.minimize_stretch` | small random moves towards less stretch | `uv.minimize_stretch` |
 | `uv.average_islands_scale` | the same UV area for the same area in space; can even out U and V, and shear | `uv.average_islands_scale` |
@@ -48,6 +51,7 @@ Nine meshes: cubes, sphere, tube, torus, hills, hills with holes, Suzanne, a sta
 - Cube, sphere, cylinder, view and camera projections and reset equal Blender's to 1e-6. Follow active quads does so to 1e-6 of the size of the map.
 - Smart project equals Blender's to 1e-6 on six meshes with five sets of options. The packed unwrap does so too, apart from islands of the same size, which can trade places: their sizes differ in the last bit, and that decides which is packed first.
 - Lightmap pack puts every face where Blender does, to 1e-6. A hexagon that fits its box equally well in three ways can come out turned.
+- Stitch matches the corners within 1e-6 and the resulting seams exactly across 56 cases in vertex and edge mode, including partial selections, distance limits, midpoint snaps and different static islands.
 
 Time on one machine with four cores, for a sheet of 90,000 vertices. Ours is `blood bench -k 90k`, the median. Blender's is `tests/oracle/time.py`, the best of three; its operators also read and write the edit mesh, and unwrap packs its one island, which takes about 0.08 s.
 
@@ -59,10 +63,10 @@ Time on one machine with four cores, for a sheet of 90,000 vertices. Ours is `bl
 
 ## Not ported yet
 
-- The minimum stretch solver and stitching.
+- The minimum stretch solver.
 - Packing is compared with Blender only through unwrap and smart project so far. Tests of its other options (concave shapes, merging, pins, tiles) are on their way.
 - Unwrapping on the shape after a Subdivision Surface modifier: it needs the subdivided mesh.
-- "Original Bounds" stitches selected islands together first; that waits for stitching.
+- UV editor interaction, including stitch preview drawing and modal selection history. The caller supplies the current selection and can stitch a copy to preview it.
 
 ## Conventions
 

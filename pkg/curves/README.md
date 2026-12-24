@@ -56,11 +56,26 @@ For a NURBS spline set the row-major control net and call `Nurb.update_knots()`.
 
 Pass elements in scene order, omitting objects with a zero-scale parent. `polygonize` returns mesh and normals. From 1,000 faces, Blender's edge ordering depends on thread count; the default here and in `legacy` matches Blender with eight threads. `meta` also accepts a smaller `edge_maps`.
 
+### Fonts and text (`curves.font`, `curves.text`)
+
+Pass font bytes to `font.text_font` and put the result in `text.Fonts.fonts`. The second argument is `true` only for Blender's built-in Bfont; register fallback files in order using `font.fallback_files` and `Stack.add`. `Text` takes Unicode code points (`chars_of`), optional per-character styles, and text boxes. `Text.to_curves` lays out the text and returns the contours. Call `TextCurves.settle_handles` only to reproduce conversion to an editable curve.
+
+| Functions | From |
+|---|---|
+| `font.read`, `Font.metrics`, `.units`, `.glyph_of`, `.instance`, `.load`, `slot_curves`, `outline_curves` | `blf_font.cc`, `blf_glyph.cc`, FreeType's Type 1, TrueType, CFF and WOFF readers |
+| `font.text_font`, `TextFont.ensure`, `.place`, `Stack.add` | `vfontdata_freetype.cc`, `vfont.cc`, `blf_font.cc` |
+| `Text.layout`, `.outlines`, `.to_curves`, `.move_cursor`, `.index_at`, `Edit.selection`, `.clamp`, `no_width` | `vfont_curve.cc`, `vfont.cc` |
+| `path_scale`, `Path.lengths`, `.at`, `TextCurves.settle_handles` | `anim_path.cc`, `curve_convert.cc`, `curve.cc` |
+
+Text objects in 5.3.1 place glyphs in string order, even for Hebrew and Arabic. The port follows that behavior, including stacking combining marks and applying `CharStyle.kern` in fortieths of a glyph's width. It does not apply bidirectional reordering, OpenType shaping or automatic pair kerning.
+
 ## How close it is
 
 `fixtures/` holds numbers written by the real Blender 5.3.1 with the scripts in `tools/`, and the tests compare with them.
 
 The committed curve fixtures use zero numeric tolerance for positions, handles, frames, lengths, attributes and mesh order, including 87 surface objects and 312 bevel, taper and fill cases. Metaballs compare 3,308 faces directly, plus counts and hashes of 273,031 faces in 172 families. Regenerate from the repository root with `blender -t 8 --background --factory-startup --python pkg/curves/tools/NAME.py`.
+
+Text tests compare contour positions and hashes for 260 layouts including accents, Hebrew, Arabic, multiline boxes and text on paths. Small test fonts are in `fixtures/fonts`. Testing Blender's own fonts also requires `BLENDER_SOURCE` (default `~/blender-src`) and `BLENDER_DATAFILES` (default `~/blender/5.3/datafiles`); those cases log a skip if the font files are absent.
 
 That takes the C library's own rounding, so `libm.blood` has the algorithms of glibc 2.39 for `sinf`, `cosf`, `tanf`, `asinf`, `acosf` and `atan2f`, compared with the real ones on 1.2 million inputs. The fixtures come from an x86-64 Linux with that library; Blender on another system can differ from them in the last bit.
 
@@ -82,4 +97,4 @@ Blender's evaluation times also hold the bounds of the evaluated points, so the 
 
 ## Not ported yet
 
-Text, quaternion/matrix/integer-pair attributes, shape keys and pre-tessellation modifiers, old tube element types and metaball lattice deformation. Legacy profile presets, path weights, custom surface knots, handle detection and deform-without-rotation lack direct Blender fixtures.
+Quaternion/matrix/integer-pair attributes, shape keys and pre-tessellation modifiers, old tube element types and metaball lattice deformation. WOFF2 collections and multiple-master Type 1 fonts are unsupported. Legacy profile presets, path weights, custom surface knots, handle detection and deform-without-rotation lack direct Blender fixtures.
