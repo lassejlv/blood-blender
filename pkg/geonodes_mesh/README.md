@@ -11,5 +11,9 @@ Geometry nodes over meshes, ported from Blender 5.3.1 for the evaluator in [geon
 | `topology.blood` | Corners of Edge, Face and Vertex, Edges of Vertex and Corner, Face and Vertex of Corner, Offset Corner in Face |
 | `measures.blood` | Edge Angle, Edge, Face and Vertex Neighbors, Edge Vertices, Face Area, Is Face Planar, Mesh Island, Is Edge and Face Smooth, Material Index |
 | `groups.blood` | Face Group Boundaries, Edges to Face Groups, Shortest Edge Paths, Edge Paths to Selection, Cluster by Connected and by Distance |
+| `edits.blood` | Flip Faces, Triangulate, Split Edges, Merge by Distance, Subdivide Mesh, Subdivision Surface |
+| `dual.blood` | Dual Mesh |
+| `shapes.blood` | Bounding Box, Convex Hull, Mesh to Points, Edge Paths to Curves |
+| `shading.blood` | Material, Set Material, Set Material Index, Replace Material, Material Selection, Set Shade Smooth |
 
 Blender's order of new edges in a mesh of 1,000 faces or more depends on how many threads the machine has, so the checks of a cube stay below that.
