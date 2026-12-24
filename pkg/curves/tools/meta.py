@@ -105,12 +105,16 @@ def write(w, name, mother, size, dg, hashed=False):
     evaluated = mother.evaluated_get(dg)
     base = mother.name.split(".")[0]
     objects = [o for o in dg.view_layer_eval.objects if o.type == "META" and o.name.split(".")[0] == base]
+    write_mesh(w, name, evaluated, objects, [o.matrix_world for o in objects], size, hashed)
+
+
+def write_mesh(w, name, evaluated, objects, matrices, size, hashed=False):
     w.case(name)
     w.f("mother", columns(evaluated.matrix_world))
     w.f("threshold", [evaluated.data.threshold])
     w.f("resolution", [size])
     w.i("count", [len(o.data.elements) for o in objects])
-    w.f("matrix", [x for o in objects for x in columns(o.matrix_world)])
+    w.f("matrix", [x for m in matrices for x in columns(m)])
     elements_of(w, [e for o in objects for e in o.data.elements])
     a = arrays(evaluated.to_mesh())
     w.i("maps", [threads()])
@@ -167,7 +171,7 @@ def random_element(r, spread=1.5):
 
 def small(w):
     for kind in KINDS:
-        scene(w, "one_" + kind.lower(), [("M", [dict(kind=kind, radius=1.0)], None)])
+        scene(w, "one_" + kind.lower(), [("M", [dict(kind=kind, radius=1.0)], None)], resolution=0.6 if kind == "CUBE" else 0.4)
     turn = mathutils.Euler((0.4, -0.7, 1.1)).to_quaternion()
     for kind in KINDS[1:]:
         scene(w, "turned_" + kind.lower(),
@@ -206,6 +210,28 @@ def small(w):
     scene(w, "mother_with_scale_0", [("M", one, place(scale=(0, 1, 1))), ("M.001", one, place((0.5, 0, 0)))])
     scene(w, "tiny_mother", [("M", one, place(scale=(4e-4, 4e-4, 4e-4))), ("M.001", one, place((0.5, 0, 0), scale=(30, 30, 30)))], resolution=20000)
     scene(w, "small_mother", [("M", one, place(scale=(4e-4, 4e-4, 4e-4))), ("M.001", one, place((5e-4, 0, 0), scale=(0.002, 0.002, 0.002)))], resolution=1.5)
+
+
+def instances(w):
+    """A ball on every vertex of a mesh: the instances come in the place of the parent, and the ball itself
+    in its own place, where it counts only when the parent is shown."""
+    for shown in (True, False):
+        clear()
+        me = bpy.data.meshes.new("points")
+        me.from_pydata([(0, 0, 0), (0.9, 0.1, 0), (0.2, 1.0, 0.3)], [], [])
+        parent = bpy.data.objects.new("points", me)
+        parent.instance_type = "VERTS"
+        parent.show_instancer_for_viewport = shown
+        bpy.context.scene.collection.objects.link(parent)
+        mother = ball("M", [dict(kind="CAPSULE", radius=0.8, size=(0.3, 1, 1))])
+        mother.parent = parent
+        mother.location = (0.3, 0, 0)
+        dg = bpy.context.evaluated_depsgraph_get()
+        evaluated = mother.evaluated_get(dg)
+        matrices = [mathutils.Matrix.Translation(v.co) @ evaluated.matrix_world for v in me.vertices]
+        if shown:
+            matrices.append(evaluated.matrix_world)
+        write_mesh(w, "instances_%d" % shown, evaluated, [evaluated] * len(matrices), matrices, 0.4)
 
 
 def renders(w):
@@ -350,6 +376,7 @@ if "META_THREADS" in os.environ:
     sys.exit()
 w = Writer("meta.txt")
 small(w)
+instances(w)
 renders(w)
 w.close()
 w = Writer("meta_sweep.txt")
