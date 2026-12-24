@@ -35,8 +35,8 @@ def run(case, output):
     offset = 90
 
     def transform():
-        ob = ctx.object
-        return [*ob.location, *ob.rotation_euler, *ob.scale]
+        objects = [ctx.object] + [bpy.data.objects[name] for name in case.get("others", {})]
+        return [x for ob in objects for vector in (ob.location, ob.rotation_euler, ob.scale) for x in vector]
 
     def tick():
         nonlocal ready, offset
@@ -48,6 +48,11 @@ def run(case, output):
                     area.spaces.active.context = "OBJECT"
                     for k, v in case.get("initial", {}).items():
                         setattr(ctx.object, k, v)
+                    for name, props in case.get("others", {}).items():
+                        ob = bpy.data.objects[name]
+                        for k, v in props.items():
+                            setattr(ob, k, v)
+                        ob.select_set(name in case["selected"])
                     ready = True
                 elif bpy.ops.ui.copy_data_path_button.poll():
                     bpy.ops.ui.copy_data_path_button()
