@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/dynamicpaint.cc, "Brush Painting Calls".
+
+namespace sim.dpaint
+
+/// What a brush is at one moment. `prev` values are from one step before, for its speed.
+pub enum Shape {
+    /// Vertices and normals in object space.
+    Mesh {
+        verts: Vec<math.Vec3>
+        prev: Vec<math.Vec3>
+        normals: Vec<math.Vec3>
+        tris: Vec<[u32; 3]>
+        matrix: math.Mat4
+        prev_matrix: math.Mat4
+    },
+    /// `co` is `Object.location`, the others are where its origin is in the world.
+    Point { co: math.Vec3, now: math.Vec3, prev: math.Vec3 },
+    /// The particles that take part. `size` is the setting and `sizes` what each has, `random`
+    /// whether `size_random` is not zero. `timestep` is `0.04 * timestep`.
+    Particles { co: Vec<math.Vec3>, vel: Vec<math.Vec3>, sizes: Vec<f32>, size: f32, random: bool, timestep: f32 },
+}
+
+pub struct Stroke { brush: Brush, shape: Shape }
+
+const GAUSS: [f32; 5] = [0.996849, 0.596145, 0.596145, 0.596145, 0.524141]
+const GAUSS_TOTAL: f32 = 3.309425
+
+@inline
+priv fn unit_clamp(x: f32) -> f32 { sim.vec.clamp(x, 0.0, 1.0) }
+
+/// `dynamicPaint_mixPaintColors`.
+priv fn mix_paint(mut p: PaintPoint, b: Brush, color: [f32; 4], alpha: f32, wetness: f32, timescale: f32) {
+    if !b.use_paint_erase {
+        let mixed = over(p.wet, p.wet[3], color, alpha * (if b.use_absolute_alpha { 1.0 } else { timescale }))
+        let a = p.wet[3]
+        p.wet = mixed
+        if b.use_absolute_alpha {
+            p.wet[3] = if a < alpha { alpha } else { a }
+            if p.wetness < wetness { p.wetness = wetness }
+        } else {
+            let w = unit_clamp(wetness)
+            p.wetness = p.wetness * (1.0 - w) + w
+        }
+        if p.wetness < MIN_WETNESS { p.wetness = MIN_WETNESS }
+        p.state = .New
+        return
+    }
+    if b.use_absolute_alpha {
+        let keep: f32 = 1.0 - alpha
+        let most = sim.vec.max(p.dry[3], p.wet[3])
+        if most > keep {
+            let r = keep / most
+            p.wet[3] *= r
+            p.dry[3] *= r
+        }
+    } else {
+        p.wet[3] = sim.vec.max(p.wet[3] - alpha * timescale, 0.0)
+        p.dry[3] = sim.vec.max(p.dry[3] - alpha * timescale, 0.0)
+    }
+    let w: f32 = (1.0 - wetness) * p.wet[3]
+    if p.wetness > w { p.wetness = w }
+}
+
+/// `dynamicPaint_mixWaveHeight`.
+priv fn mix_wave(mut w: WavePoint, b: Brush, height: f32) {
+    let change = height - w.brush
+    w.brush = height
+    w.state = .Changed
+    let h = height * b.wave_factor
+    let hit = (b.wave_factor > 0.0 && w.height > h) || (b.wave_factor < 0.0 && w.height < h)
+    if !hit { return }
+    match b.wave_type {
+        .Depth => { w.height = h; w.state = .Obstacle; w.velocity = 0.0 },
+        .Force => { w.velocity = h },
+        .Reflect => { w.state = .Reflect },
+        .Change => { if change < 0.0 { w.height += change * b.wave_factor } },
+    }
+}
+
+/// `dynamicPaint_updatePointData`.
+priv fn Canvas.apply(mut c: Canvas, i: u64, b: Brush, color0: [f32; 4], influence0: f32, depth0: f32, speed: f32, timescale: f32) {
+    let color = color0
+    let influence = influence0 * c.settings.brush_influence_scale
+    let depth = depth0 * c.settings.brush_influence_scale
+    let strength = unit_clamp(influence * b.paint_alpha)
+    if b.use_velocity_alpha || b.use_velocity_color || b.use_velocity_depth {
+        if b.velocity_ramp.at(unit_clamp(speed / b.velocity_max)) is .Some(r) {
+            if b.use_velocity_color { color = r }
+            if b.use_velocity_alpha { strength *= r[3] }
+            if b.use_velocity_depth { depth *= r[3] }
+        }
+    }
+    match c.settings.kind {
+        .Paint => { mix_paint(mut c.paint[i], b, color, strength, b.paint_wetness * strength, timescale) },
+        .Displace | .Weight => {
+            let v = c.values[i]
+            let to = strength
+            if c.settings.kind == .Displace {
+                to = if c.settings.use_incremental_displace { v + depth } else { depth }
+                let most = c.settings.depth_clamp
+                if most != 0.0 { to = sim.vec.clamp(to, 0.0 - most, most) }
+            }
+            if b.use_paint_erase {
+                v = sim.vec.max(v * (1.0 - strength), 0.0)
+            } else if v < to {
+                v = to
+            }
+            c.values[i] = v
+        },
+        .Wave => {
+            if b.wave_clamp != 0.0 { depth = sim.vec.clamp(depth, 0.0 - b.wave_clamp, b.wave_clamp) }
+            mix_wave(mut c.waves[i], b, 0.0 - depth)
+        },
+    }
+    if !c.smudge.is_empty() { c.smudge[i].len *= influence }
+}
+
+/// `interp_weights_tri_v3`.
+priv fn tri_weights(a: math.Vec3, b: math.Vec3, c: math.Vec3, p: math.Vec3) -> math.Vec3 {
+    let n = sim.vec.normal_tri(a, b, c).dir
+    let x = std.f32.abs(n.x)
+    let y = std.f32.abs(n.y)
+    let z = std.f32.abs(n.z)
+    let drop: u32 = if z >= x && z >= y { 2 } else if y >= x && y >= z { 1 } else { 0 }
+    let w = math.Vec3 { x: signed_area(b, c, p, drop), y: signed_area(c, a, p, drop), z: signed_area(a, b, p, drop) }
+    let r = w.scale(1.0 / (w.x + w.y + w.z))
+    if r.is_finite() { r } else { math.Vec3.splat(1.0 / 3.0) }
+}
+
+priv fn flat(v: math.Vec3, drop: u32) -> math.Vec2 {
+    if drop == 2 { math.Vec2.new(v.x, v.y) } else if drop == 1 { math.Vec2.new(v.x, v.z) } else { math.Vec2.new(v.y, v.z) }
+}
+
+priv fn signed_area(a0: math.Vec3, b0: math.Vec3, c0: math.Vec3, drop: u32) -> f32 {
+    let a = flat(a0, drop)
+    let b = flat(b0, drop)
+    let c = flat(c0, drop)
+    0.5 * ((a.x - b.x) * (b.y - c.y) + (a.y - b.y) * (c.x - b.x))
+}
+
+/// A brush mesh in the world, ready to be asked.
+priv struct Tool { mesh: sim.surface.Surface, velocity: Vec<math.Vec3>, normal: math.Vec3, radius: f32 }
+
+@derive(Copy)
+priv struct Dab { strength: f32, depth: f32, speed: f32, color: [f32; 4], smudge: sim.vec.Unit }
+
+/// `dynamic_paint_paint_mesh_cell_point_cb_ex`: what the brush does to point `i`.
+priv fn Canvas.dab(c: Canvas, i: u64, b: Brush, t: Tool) -> Option<Dab> {
+    let samples = c.sample_count[i].to_u64()
+    let image = !c.pixels.is_empty()
+    let total: f32 = if samples > 1 && image { GAUSS_TOTAL } else { samples.to_f32() }
+    let strength: f32 = 0.0
+    let depth: f32 = 0.0
+    let speed: f32 = 0.0
+    let color: [f32; 4] = [0.0; 4]
+    let hits: u64 = 0
+    let smudge = if c.smudge.is_empty() { sim.vec.Unit { dir: math.Vec3.ZERO, len: 0.0 } } else { c.smudge[i] }
+    let inner = b.invert_proximity && b.paint_source == .VolumeDistance
+    let volume = b.paint_source == .Volume || b.paint_source == .VolumeDistance
+    let near = b.paint_source == .Distance || b.paint_source == .VolumeDistance
+    for s in 0..samples {
+        let factor: f32 = if samples > 1 && image { GAUSS[s] } else { 1.0 }
+        let p = c.coords[c.sample_start[i].to_u64() + s]
+        // A little aside, so that a ray does not run along an edge.
+        let from = math.Vec3 { x: p.x + 0.001, y: p.y + 0.001, z: p.z + 0.001 }
+        let dir = c.inward[i]
+        let in_volume = false
+        let in_reach = false
+        let volume_factor: f32 = 0.0
+        let near_factor: f32 = 0.0
+        let ramp: [f32; 4] = [0.0; 4]
+        let hit_at = math.Vec3.ZERO
+        let hit_tri: Option<u64> = .None
+        if volume {
+            if t.mesh.cast(from, dir, sim.vec.FLT_MAX) is .Some(h) && dir.dot(h.no) >= 0.0 {
+                // Inside, if there is a face behind as well.
+                let back = dir.neg()
+                if t.mesh.cast(from, back, sim.vec.FLT_MAX) is .Some(o) {
+                    volume_factor = 1.0
+                    in_volume = true
+                    hit_at = sim.vec.madd(from, back, o.dist)
+                    depth += h.dist * factor
+                    hit_tri = .Some(h.tri)
+                }
+            }
+        }
+        if near && (!in_volume || b.invert_proximity) {
+            if inner && !in_volume { continue }
+            let dist: f32 = -1.0
+            let at = math.Vec3.ZERO
+            let tri: u64 = 0
+            if !b.use_proximity_project {
+                if t.mesh.closest(from, t.radius) is .Some(n) {
+                    dist = n.co.distance(from)
+                    at = n.co
+                    tri = n.tri
+                }
+            } else {
+                let way = match b.ray_direction { .Canvas => dir.neg(), .Brush => t.normal, .ZAxis => math.Vec3.Z }
+                if t.mesh.cast(from, way, t.radius) is .Some(h) {
+                    dist = h.dist
+                    at = sim.vec.madd(from, way, h.dist)
+                    tri = h.tri
+                }
+            }
+            if dist >= 0.0 && dist <= t.radius {
+                near_factor = unit_clamp(dist / t.radius)
+                if !inner { near_factor = 1.0 - near_factor }
+                in_volume = false
+                in_reach = true
+                if hit_tri is .None {
+                    hit_at = at
+                    hit_tri = .Some(tri)
+                }
+            }
+        }
+        if !in_volume && !in_reach { continue }
+        if b.paint_source == .VolumeDistance && b.use_negative_volume {
+            volume_factor = 1.0 - volume_factor
+            if inner { near_factor = 1.0 - near_factor }
+        }
+        let sample = volume_factor
+        if in_reach {
+            if b.proximity_falloff == .Ramp {
+                if b.paint_ramp.at(1.0 - near_factor) is .Some(r) {
+                    ramp = r
+                    near_factor = r[3]
+                }
+            } else if b.proximity_falloff == .Constant {
+                near_factor = if !inner || b.use_negative_volume { 1.0 } else { 0.0 }
+            }
+            sample = near_factor
+        }
+        sample *= factor
+        if s == 0 && !t.velocity.is_empty() {
+            let v = t.mesh.tris[hit_tri ?? 0]
+            let k = t.mesh.corners(hit_tri ?? 0)
+            let w = tri_weights(k[0], k[1], k[2], hit_at)
+            let vel = sim.vec.interp3(t.velocity[v[0].to_u64()], t.velocity[v[1].to_u64()], t.velocity[v[2].to_u64()], w)
+            if !c.velocity.is_empty() { vel = vel.sub(c.velocity[i]) }
+            let u = sim.vec.normalize(vel)
+            speed = u.len
+            smudge = u
+        }
+        if c.settings.kind == .Paint {
+            let ramped = in_reach && b.proximity_falloff == .Ramp && !b.use_proximity_ramp_alpha
+            for k in 0..3u64 { color[k] += if ramped { ramp[k] } else { b.paint_color[k] } }
+            hits += 1
+        }
+        strength += sample
+    }
+    if !(strength > 0.0 || depth > 0.0) { return .Some(Dab { strength: -1.0, depth, speed, color, smudge }) }
+    if samples > 1 { strength /= total }
+    strength = unit_clamp(strength)
+    if c.settings.kind == .Paint {
+        for k in 0..3u64 { color[k] /= hits.to_f32() }
+    } else if c.settings.kind != .Weight {
+        depth /= c.normal_scale[i] * total
+    }
+    .Some(Dab { strength, depth, speed, color, smudge })
+}
+
+/// `dynamicPaint_paintMesh`.
+priv fn Canvas.paint_mesh(mut c: Canvas, b: Brush, shape: Shape, timescale: f32) {
+    let .Mesh { verts, prev, normals, tris, matrix, prev_matrix } = shape else { return }
+    if tris.is_empty() { return }
+    let radius = b.paint_distance * c.settings.brush_radius_scale
+    let world: Vec<math.Vec3> = [matrix.transform_point3(v) for v in verts]
+    let box = Box {}
+    for v in world { box.insert(v) }
+    let velocity: Vec<math.Vec3> = []
+    if b.uses_velocity() {
+        for i in 0..verts.len() {
+            let old = if prev.len() == verts.len() { prev[i] } else { verts[i] }
+            velocity.push(world[i].sub(prev_matrix.transform_point3(old)).scale(1.0 / timescale))
+        }
+    }
+    let normal = math.Vec3.ZERO
+    if b.use_proximity_project && b.paint_source != .Volume {
+        for n in normals { normal = normal.add(sim.vec.unit(matrix.transform_vector3(n))) }
+        let u = sim.vec.normalize(normal.scale(1.0 / verts.len().to_f32()))
+        normal = if u.len == 0.0 { math.Vec3.Z } else { u.dir }
+    }
+    let reach: Option<f32> = match b.paint_source {
+        .Volume => .Some(0.0),
+        .Distance | .VolumeDistance => .Some(radius),
+        _ => .None,
+    }
+    let points = c.points_near(box, reach)
+    if points.is_empty() { return }
+    let tool = Tool { mesh: sim.surface.Surface.new(world, tris), velocity, normal, radius }
+    for p in points {
+        let i = p.to_u64()
+        let .Some(d) = c.dab(i, b, tool) else { continue }
+        if !c.smudge.is_empty() { c.smudge[i] = d.smudge }
+        if d.strength >= 0.0 { c.apply(i, b, d.color, d.strength, d.depth, d.speed, timescale) }
+    }
+}
+
+/// `dynamicPaint_paintParticles`.
+priv fn Canvas.paint_particles(mut c: Canvas, b: Brush, shape: Shape, timescale: f32) {
+    let .Particles { co, vel, sizes, size, random, timestep } = shape else { return }
+    if co.is_empty() || !c.has_grid { return }
+    let solid = c.settings.brush_radius_scale * (if b.use_particle_radius { size } else { b.solid_radius })
+    let smooth = b.smooth_radius * c.settings.brush_radius_scale
+    let range = solid + smooth
+    let tree = sim.kdtree.Tree.empty()
+    let box = Box {}
+    for i in 0..co.len() {
+        if !co[i].is_finite() || !c.grid.bounds.near(co[i], range) { continue }
+        tree.insert(i.to_i32(), co[i])
+        box.insert(co[i])
+    }
+    if !box.valid { return }
+    tree.balance()
+    for q in c.points_near(box, .Some(range)) {
+        let i = q.to_u64()
+        let at = c.coords[c.sample_start[i].to_u64()]
+        let .Some(n) = tree.nearest(at) else { continue }
+        if n.dist > range { continue }
+        let own = if b.use_particle_radius { sizes[n.index.to_u64()] } else { solid }
+        let radius = own + smooth
+        let strength: f32 = 0.0
+        let inside: f32 = 0.0
+        let which: i64 = -1
+        if n.dist < radius {
+            let s = sim.vec.max(0.0, n.dist - own)
+            if smooth != 0.0 { s /= smooth }
+            strength = 1.0 - s
+            inside = radius - n.dist
+            which = n.index.to_i64()
+        }
+        if b.use_particle_radius && strength < 1.0 && random {
+            let s: f32 = smooth * (1.0 - strength)
+            let most = smooth - strength * smooth + solid
+            let dist = most
+            let depth_counts = c.settings.kind == .Displace || c.settings.kind == .Wave
+            for h in tree.within(at, most) {
+                let r = sizes[h.index.to_u64()]
+                if h.dist > r + smooth { continue }
+                let here = h.dist - r
+                if s < here { continue }
+                s = here
+                dist = h.dist
+                which = h.index.to_i64()
+                if here < 0.0 && !depth_counts { break }
+            }
+            let rad = radius + smooth
+            if rad - dist > inside {
+                inside = radius - dist
+                radius = rad
+            }
+            s = sim.vec.max(s, 0.0)
+            if smooth != 0.0 { s /= smooth }
+            strength = sim.vec.max(1.0 - s, strength)
+        }
+        if !(strength > 0.001) { continue }
+        let speed: f32 = 0.0
+        if b.uses_velocity() && which >= 0 {
+            let v = vel[which.to_u64()].scale(timestep)
+            if !c.velocity.is_empty() { v = v.sub(c.velocity[i]) }
+            let u = sim.vec.normalize(v)
+            speed = u.len
+            if !c.smudge.is_empty() { c.smudge[i] = u }
+        }
+        let depth: f32 = 0.0
+        if c.settings.kind == .Displace || c.settings.kind == .Wave {
+            inside = (1.0 - std.f32.sqrt(inside / radius)) * radius
+            depth = sim.vec.max(0.0, (radius - inside) / c.normal_scale[i])
+        }
+        c.apply(i, b, [b.paint_color[0], b.paint_color[1], b.paint_color[2], 0.0], strength, depth, speed, timescale)
+    }
+}
+
+/// `dynamicPaint_paintSinglePoint`.
+priv fn Canvas.paint_point(mut c: Canvas, b: Brush, shape: Shape, timescale: f32) {
+    let .Point { co, now, prev } = shape else { return }
+    let radius = b.paint_distance * c.settings.brush_radius_scale
+    let vel = now.sub(prev).scale(1.0 / timescale)
+    for i in 0..c.count {
+        let dist = co.distance(c.coords[c.sample_start[i].to_u64()])
+        if dist > radius { continue }
+        let strength: f32 = if b.proximity_falloff == .Constant { 1.0 } else { unit_clamp(1.0 - dist / radius) }
+        if !(strength >= 0.001) { continue }
+        let color: [f32; 4] = [b.paint_color[0], b.paint_color[1], b.paint_color[2], 0.0]
+        if b.proximity_falloff == .Ramp {
+            if b.paint_ramp.at(1.0 - strength) is .Some(r) {
+                strength = r[3]
+                if !b.use_proximity_ramp_alpha { color = r }
+            }
+        }
+        let speed: f32 = 0.0
+        if b.uses_velocity() {
+            let v = if c.velocity.is_empty() { vel } else { vel.sub(c.velocity[i]) }
+            speed = v.length()
+            if !c.smudge.is_empty() { c.smudge[i] = sim.vec.Unit { dir: v.scale(1.0 / speed), len: speed } }
+        }
+        let depth: f32 = 0.0
+        if c.settings.kind == .Displace || c.settings.kind == .Wave {
+            let inside = (1.0 - std.f32.sqrt((radius - dist) / radius)) * radius
+            depth = sim.vec.max(0.0, (radius - inside) / c.normal_scale[i])
+        }
+        c.apply(i, b, color, strength, depth, speed, timescale)
+    }
+}
+
+/// One brush on the canvas, for a step of `timescale` frames.
+pub fn Canvas.stroke(mut c: Canvas, s: Stroke, timescale: f32) {
+    match s.shape {
+        .Mesh { .. } => { c.paint_mesh(s.brush, s.shape, timescale) },
+        .Point { .. } => { c.paint_point(s.brush, s.shape, timescale) },
+        .Particles { .. } => { c.paint_particles(s.brush, s.shape, timescale) },
+    }
+}

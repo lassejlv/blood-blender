@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/nodes/composite/nodes/node_composite_bokeh_blur.cc
+// and node_composite_defocus.cc
+
+namespace pixels.comp
+
+/// The Bokeh Blur node. `bokeh` holds the shape, in any size. `size` is the radius in pixels, one for
+/// all or one for each pixel. Pixels whose `mask` is 0 stay as they are.
+pub fn bokeh_blur(image: Result, bokeh: Result, size: Result, mask: Result, extend_bounds: bool) -> Result needs { std.tasks.Tasks } {
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(size, 1)
+    on.add(mask, 2)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    if image.single { return image.to_owned() }
+    let size_own = prepare(size, .Float, domain)
+    let size = pick(size_own, size)
+    let mask_own = prepare(mask, .Float, domain)
+    let mask = pick(mask_own, mask)
+    let radius = std.num.max(0, (if size.single { size.data[0] } else { maximum_float(size) }).to_i32_sat().to_i64())
+    if (size.single && radius == 0) || (mask.single && mask.data[0] == 0.0) { return image.to_owned() }
+    let bokeh = bokeh.converted(.Color)
+    let bokeh_own = bokeh.realize_transforms()
+    let bokeh = pick(bokeh_own, bokeh)
+    if extend_bounds {
+        return bokeh_blur_inside(pad(image, radius, radius, .Zero), bokeh, pad(size, radius, radius, .Extend), pad(mask, radius, radius, .Extend), radius)
+    }
+    bokeh_blur_inside(image, bokeh, size, mask, radius)
+}
+
+/// execute_blur
+priv fn bokeh_blur_inside(image: Result, bokeh: Result, size: Result, mask: Result, radius: i64) -> Result needs { std.tasks.Tasks } {
+    if !size.single { return gather_variable(image, size, mask, bokeh, radius, true) }
+    let taps = Taps.new(image.w(), radius, radius)
+    let n = (2 * radius + 1).to_f32()
+    for y in 0 - radius..radius + 1 {
+        let v = 1.0 - ((y + radius).to_f32() + 0.5) / n
+        for x in 0 - radius..radius + 1 {
+            taps.add(x, y, bokeh.sample_bilinear_extended(1.0 - ((x + radius).to_f32() + 0.5) / n, v))
+        }
+    }
+    gather_masked(image, taps, mask)
+}
+
+/// The neighbours of every pixel, divided by the sum of their weights. Where `mask` is 0, the pixel.
+priv fn gather_masked(image: Result, taps: Taps, mask: Result) -> Result needs { std.tasks.Tasks } {
+    let total = taps.total()
+    let out = taps.gather(image)
+    let row = out.stride()
+    let w = out.w()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        for x in 0..w {
+            let on = mask.load1(x, y.to_i64()) != 0.0
+            let v = if on { safe_divide4(std.simd.f32x4.load_slice(dst, x.to_u64() * 4), total) } else { image.load(x, y.to_i64()) }
+            store_px(mut dst, 4, x, v)
+        }
+    }
+    out
+}
+
+/// Where the shape is sampled along one axis: the two texels and how far the point lies between them.
+@derive(Copy)
+priv struct ShapeAt { lo: i64, hi: i64, part: f32 }
+
+/// load_weight: `i` pixels from the middle of a shape with some radius, turned around.
+@inline(always)
+priv fn shape_at(i: i64, radius: f32, texels: i64) -> ShapeAt {
+    let u = (1.0 - (i.to_f32() + (radius + 0.5)) / (radius * 2.0 + 1.0)) * texels.to_f32() - 0.5
+    ShapeAt { lo: wrap_coord(u, texels, .Extend), hi: wrap_coord(u + 1.0, texels, .Extend), part: u - u.floor() }
+}
+
+@inline(always)
+priv fn shape_weight(shape: Result, h: ShapeAt, v: ShapeAt) -> simd<f32, 4> {
+    if shape.single { return shape.load(0, 0) }
+    let a = h.part
+    let b = v.part
+    let p1 = std.simd.f32x4.splat((1.0 - a) * (1.0 - b)) * shape.load(h.lo, v.lo)
+    let p2 = std.simd.f32x4.splat((1.0 - a) * b) * shape.load(h.lo, v.hi)
+    let p3 = std.simd.f32x4.splat(a * (1.0 - b)) * shape.load(h.hi, v.lo)
+    let p4 = std.simd.f32x4.splat(a * b) * shape.load(h.hi, v.hi)
+    (p1 + p3) + (p2 + p4)
+}
+
+/// execute_variable_size_cpu of Bokeh Blur and execute_cpu of Defocus. A neighbour counts when it lies
+/// within its own radius and within that of the pixel. With `whole_center` the pixel itself has a
+/// weight of 1.
+priv fn gather_variable(image: Result, radius: Result, mask: Result, shape: Result, search: i64, whole_center: bool) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Color, image.domain, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    let near = pad(radius, search, search, .Extend)
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => gather_variable_row(image, near, mask, shape, search, whole_center, y.to_i64(), mut dst) }
+    out
+}
+
+/// `near` holds the radii, with `search` more pixels on every side.
+priv fn gather_variable_row(image: Result, near: Result, mask: Result, shape: Result, search: i64, whole_center: bool, y: i64, mut dst: [f32]) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let last = image.w() - 1
+    let top = image.h() - 1
+    let across: Vec<ShapeAt> = []
+    let upwards: Vec<ShapeAt> = []
+    let known: f32 = -1.0
+    for x in 0..image.w() {
+        if mask.load1(x, y) == 0.0 {
+            store_px(mut dst, 4, x, image.load(x, y))
+            continue
+        }
+        let center = std.f32.max(0.0, near.load1(x + search, y + search))
+        let reach = std.num.min(search, center.to_i32_sat().to_i64())
+        if center != known {
+            known = center
+            across.clear()
+            upwards.clear()
+            for i in 0 - reach..reach + 1 {
+                across.push(shape_at(i, center, shape.w()))
+                upwards.push(shape_at(i, center, shape.h()))
+            }
+        }
+        let sum = zero
+        let total = zero
+        for j in 0 - reach..reach + 1 {
+            let ny = std.num.clamp(y + j, 0, top)
+            for i in 0 - reach..reach + 1 {
+                let own = std.f32.max(0.0, near.load1(x + search + i, y + search + j))
+                let size = std.f32.min(center, own)
+                if std.num.max(i.abs(), j.abs()).to_f32() > size { continue }
+                let weight = if whole_center && i == 0 && j == 0 { std.simd.f32x4.splat(1.0) }
+                    else if size == center { shape_weight(shape, across[(i + reach).to_u64()], upwards[(j + reach).to_u64()]) }
+                    else { shape_weight(shape, shape_at(i, size, shape.w()), shape_at(j, size, shape.h())) }
+                sum = sum + image.load(std.num.clamp(x + i, 0, last), ny) * weight
+                total = total + weight
+            }
+        }
+        store_px(mut dst, 4, x, safe_divide4(sum, total))
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SensorFit { Auto, Horizontal, Vertical }
+
+/// What Defocus needs of the scene's camera.
+@derive(Copy)
+pub struct DefocusCamera {
+    /// The focal length in millimetres.
+    pub lens: f32 = 50.0
+    /// The sensor in millimetres.
+    pub sensor_x: f32 = 36.0
+    pub sensor_y: f32 = 24.0
+    pub sensor_fit: SensorFit = .Auto
+    /// To the point in focus, in metres: BKE_camera_object_dof_distance.
+    pub distance: f32 = 10.0
+}
+
+@derive(Copy)
+pub struct DefocusOptions {
+    /// The sides of the bokeh from 3 to 8, or 0 for a circle.
+    pub sides: i64 = 0
+    pub angle: f32 = 0.0
+    pub f_stop: f32 = 128.0
+    pub blur_max: f32 = 16.0
+    /// Takes `z` as a distance in metres. Otherwise `z` times `z_scale` is the radius in pixels.
+    pub use_zbuffer: bool = false
+    pub z_scale: f32 = 1.0
+    /// `None` for a scene without a camera.
+    pub camera: Option<DefocusCamera> = .None
+}
+
+/// A lens, in metres and pixels.
+@derive(Copy)
+priv struct DefocusLens { f_stop: f32, focal_length: f32, focus_image: f32, pixels_per_meter: f32, blur_max: f32 }
+
+priv fn defocus_lens(size: Size, o: DefocusOptions) -> DefocusLens {
+    let focal: f32 = 50.0 / 1000.0
+    let distance: f32 = 10.0
+    let sensor: f32 = 36.0
+    let along = size.x
+    if o.camera is .Some(c) {
+        focal = std.f32.max(0.000001, c.lens / 1000.0)
+        distance = c.distance
+        let wide = match c.sensor_fit { .Horizontal => true, .Vertical => false, .Auto => size.x > size.y }
+        sensor = if wide { c.sensor_x } else { c.sensor_y }
+        along = if wide { size.x } else { size.y }
+    }
+    DefocusLens {
+        f_stop: std.f32.max(0.001, o.f_stop), focal_length: focal, focus_image: (focal * distance) / (distance - focal),
+        pixels_per_meter: along.to_f32() / (sensor / 1000.0), blur_max: o.blur_max,
+    }
+}
+
+/// compute_defocus_radius_from_depth_cpu: the circle of confusion of something at `depth`.
+priv fn DefocusLens.radius(l: DefocusLens, depth: f32) -> f32 {
+    let image = (l.focal_length * depth) / (depth - l.focal_length)
+    let diameter = ((image - l.focus_image) * (l.focal_length / (l.f_stop * image))).abs()
+    let radius = (diameter / 2.0) * l.pixels_per_meter
+    if radius < l.blur_max { radius } else { l.blur_max }
+}
+
+/// compute_maximum_defocus_radius
+priv fn DefocusLens.maximum(l: DefocusLens) -> f32 {
+    let diameter = (l.focus_image / (l.f_stop * l.focal_length) - l.focal_length / l.f_stop).abs()
+    std.f32.min((diameter / 2.0) * l.pixels_per_meter, l.blur_max)
+}
+
+/// The Defocus node.
+pub fn defocus(image: Result, z: Result, o: DefocusOptions) -> Result needs { std.tasks.Tasks } {
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(z, 1)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    if image.single || o.blur_max < 1.0 { return image.to_owned() }
+    let z_own = prepare(z, .Float, domain)
+    let z = pick(z_own, z)
+    let lens = defocus_lens(domain.data, o)
+    let most = if o.use_zbuffer { lens.maximum() } else { o.blur_max }
+    let radius = defocus_radius(z, lens, o)
+    let radius = if o.use_zbuffer && !radius.single { morphological_blur(radius, most, most, false, .Gauss) } else { move radius }
+    let search = most.ceil().to_i64()
+    let shape = bokeh_kernel(2 * search + 1, 2 * search + 1, BokehOptions {
+        flaps: if o.sides == 0 { 3 } else { o.sides }, angle: o.angle, roundness: if o.sides == 0 { 1.0 } else { 0.0 },
+    })
+    if !radius.single { return gather_variable(image, radius, Result.float(1.0), shape, search, false) }
+    let size = std.f32.max(0.0, radius.data[0])
+    let reach = std.num.min(search, size.to_i32_sat().to_i64())
+    let taps = Taps.new(image.w(), reach, reach)
+    for y in 0 - reach..reach + 1 {
+        for x in 0 - reach..reach + 1 { taps.add(x, y, shape_weight(shape, shape_at(x, size, shape.w()), shape_at(y, size, shape.h()))) }
+    }
+    gather_masked(image, taps, Result.float(1.0))
+}
+
+priv fn defocus_radius(z: Result, lens: DefocusLens, o: DefocusOptions) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Float, z.domain, z.single)
+    let w = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, w) { y, mut dst =>
+        for x in 0..w {
+            let depth = z.data[y * w + x]
+            dst[x] = if o.use_zbuffer { lens.radius(depth) } else { std.f32.min(std.f32.max(depth * o.z_scale, 0.0), o.blur_max) }
+        }
+    }
+    out
+}
