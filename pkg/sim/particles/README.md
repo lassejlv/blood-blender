@@ -1,6 +1,6 @@
 # sim.particles
 
-Particle systems of Blender 5.3.1 on flat arrays: emission, distribution, Newtonian motion, collisions, force fields between particles, curve guides, hair and children.
+Particle systems of Blender 5.3.1 on flat arrays: emission, distribution, Newtonian motion, keyed physics, collisions, force fields between particles, curve guides, hair, children and instances.
 
 ```blood
 let s = sim.particles.System.new(sim.particles.Settings { count: 500, seed: 3 })?
@@ -34,6 +34,8 @@ The last argument picks the settings of a final render (`render_step`, `rendered
 | `System.grow`, `hair_matrix`, `Mesh.face_matrix` | hair keys, in the space of the face they grow on | `particle_system_update`, `save_hair`, `psys_mat_hair_to_global` |
 | `System.paths`, `on_path` | the paths of the parents: cardinal or B-spline, start and end, random length, fields, guides, rotations | "Path Cache" in `particle.cc` |
 | `System.make_children`, `child_paths` | simple and interpolated children, virtual parents, parting, long hair, clump with noise and curve, the kinks curl, radial, wave, braid and spiral, roughness, twist, length, vertex groups (`Groups`), curves as tables (`Curves`) | `particle_distribute.cc`, `particle_child.cc`, `particle.cc` |
+| `Target`, `World.targets`, `System.states`, `keyed_at` | keyed physics: other systems as places to pass, loops, timing | `set_keyed_keys`, `do_particle_interpolation` |
+| `System.instance`, `path_instance`, `child_state`, `child_size` | where objects go that are drawn in the place of particles, children and hair | `psys_get_particle_state`, `psys_get_particle_on_path`, `object_dupli.cc` |
 | `invert` | Eigen's inverse of a matrix, bit for bit | `intern/eigen` |
 | `frand`, `frand_vec` | the random table of a system | `BKE_particle.h`, `particle.cc` |
 | `Texture` | what textures do to a particle, sampled by the caller | `psys_get_texture` |
@@ -49,7 +51,9 @@ Every compared number equals Blender's, tolerance zero. `tests/oracle/particles_
 
 `tests/oracle/particles_collide.py` sprays 30 particles at a box that flies past while it turns about two axes, and at a floor that ripples (a shape key), and keeps seven frames up to frame 40. Eight cases cover the four integrators, each collision setting with its random part, dying on contact, particles as large as half a unit, subframes and a start before frame 1. All equal, tolerance zero: place, velocity, rotation, spin, alive state and time of death.
 
-`particles_fields.py`: five systems of 20 particles that push themselves (charge, two kinds of springs, Lennard-Jones with an effector amount, noise in half frames), one that pushes another with its own pace, and one that flies through eight other fields at once. `particles_hair.py`: nine ways to grow eight hairs, with their keys and paths. `particles_children.py`: 32 sets of 24 to 60 children, every point of every path. `particles_guide.py`: two guides, one a ring, on particles, hair and both kinds of children. All of it is equal, tolerance zero.
+`particles_fields.py`: five systems of 20 particles that push themselves (charge, two kinds of springs, Lennard-Jones with an effector amount, noise in half frames), one that pushes another with its own pace, and one that flies through eight other fields at once. `particles_hair.py`: nine ways to grow eight hairs, with their keys and paths. `particles_children.py`: 32 sets of 24 to 60 children, every point of every path. `particles_guide.py`: two guides, one a ring, on particles, hair and both kinds of children. `particles_keyed.py`: the matrices of instances on two swarms with children, five keyed systems (loops, timing, both kinds of children) and two kinds of hair. All of it is equal, tolerance zero.
+
+Interpolated children of keyed particles have no rotation of their own: Blender never sets it, and they get that of the last particle drawn before them. `instance` does the same.
 
 `tests/oracle/cmath.py` checks up to 460 arguments each of `sinf`, `cosf`, `atanf`, `acosf`, `atan2f`, `expf` and `powf`, asked from inside Blender.
 
@@ -59,7 +63,7 @@ Frame 1 has a trap. When Blender takes it from the point cache, unborn particles
 
 ## Not ported yet
 
-`step` or `new` refuses these: keyed, boid and fluid physics. Also missing: children of particles that are not hair, hair dynamics (the cloth solver), adaptive subframes (which only fluids use; the setting has no effect), force fields with a texture, lattices, faces with more than four corners, and an emitter whose modifiers change the topology (hand in the final mesh, as with "Use Modifier Stack").
+`step` or `new` refuses these: boid and fluid physics. Also missing: hair dynamics (the cloth solver), adaptive subframes (which only fluids use; the setting has no effect), force fields with a texture, lattices, faces with more than four corners, and an emitter whose modifiers change the topology (hand in the final mesh, as with "Use Modifier Stack").
 
 ## Speed
 

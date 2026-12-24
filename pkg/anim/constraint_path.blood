@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The path of a curve object: building it from evaluated curve points, finding a place on it, and
+//! the two constraints that move along one, Follow Path and Clamp To.
+//! Ported from blenkernel `anim_path.cc`, the orientation of `BevPoint`s in `curve.cc`
+//! (`make_bevel_list_3D` and what it calls) and `constraint.cc`.
+namespace anim
+
+/// `Curve.twist_mode`
+@derive(Copy, Eq, Show)
+pub enum ConstraintTwist { ZUp, Minimum, Tangent }
+
+/// A point of an evaluated curve, before it has a direction.
+@derive(Copy, Eq, Show)
+pub struct ConstraintCurvePoint {
+    position: [f32; 3] = [0.0, 0.0, 0.0],
+    tilt: f32 = 0.0,
+    radius: f32 = 1.0,
+    weight: f32 = 0.0,
+    /// Only a Bezier curve with the `Tangent` twist has one, from `constraint_bezier_tangent`.
+    tangent: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+/// `forward_diff_bezier_cotangent`: which way a piece of a Bezier curve bends at `t`, for the
+/// `Tangent` twist. The points are an end, its handle, the next handle and the next end.
+pub fn constraint_bezier_tangent(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) -> [f32; 3] {
+    let r = ZERO3
+    for i in 0..3u64 {
+        r[i] = (-6.0 * t + 6.0) * p0[i] + (18.0 * t - 12.0) * p1[i] + (-18.0 * t + 6.0) * p2[i] + (6.0 * t) * p3[i]
+    }
+    unit3(r)
+}
+
+/// The first spline of an evaluated curve, as `constraint_path` reads it.
+@derive(Eq, Show)
+pub struct ConstraintCurve {
+    points: Vec<ConstraintCurvePoint>,
+    cyclic: bool = false,
+    /// A 2D curve, which has neither twist nor tilt.
+    flat: bool = false,
+    twist: ConstraintTwist = .Minimum,
+    twist_smooth: f32 = 0.0,
+    /// `Nurb.resolu`
+    resolution: i32 = 12,
+    /// The directions of the first and last Bezier handle, or of the first and last piece of the
+    /// control polygon. Zero takes them from the points.
+    start_direction: [f32; 3] = [0.0, 0.0, 0.0],
+    end_direction: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+/// A point of a path: `BevPoint`.
+@derive(Copy, Eq, Show)
+pub struct ConstraintPathPoint {
+    position: [f32; 3],
+    tilt: f32,
+    radius: f32,
+    weight: f32,
+    direction: [f32; 3],
+    quat: [f32; 4],
+}
+
+/// The path of a curve object, in the space of the object.
+@derive(Eq, Show)
+pub struct ConstraintPath {
+    points: Vec<ConstraintPathPoint> = [],
+    /// `anim_path_accum_length`: the length up to the end of each piece.
+    lengths: Vec<f32> = [],
+    cyclic: bool = false,
+    /// `Curve.ctime`, `pathlen` and `CU_PATH_CLAMP`: for Follow Path without a fixed location.
+    eval_time: f32 = 0.0,
+    duration: f32 = 100.0,
+    clamp: bool = true,
+    /// The bounds of the object, for Clamp To.
+    bounds_min: [f32; 3] = [0.0, 0.0, 0.0],
+    bounds_max: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+/// A place on a path: what `BKE_where_on_path` finds.
+@derive(Copy, Eq, Show)
+pub struct ConstraintPathPlace {
+    position: [f32; 3],
+    /// Against the way of the path, as `vec_to_quat` wants it.
+    direction: [f32; 3],
+    tilt: f32,
+    quat: [f32; 4],
+    radius: f32,
+    weight: f32,
+}
+
+/// Lays out the path of a curve: drops points on the same place, gives each a direction and a
+/// rotation, and adds up the lengths. `calc_nurb_minmax` includes the point radii.
+pub fn constraint_path(c: ConstraintCurve) -> ConstraintPath {
+    let r = ConstraintPath { cyclic: c.cyclic }
+    let count = c.points.len()
+    if count == 0 { return r }
+    let tangents: Vec<[f32; 3]> = Vec.with_capacity(count)
+    let threshold = 0.00001 / c.resolution.to_f32()
+    for i in 0..count {
+        let p = c.points[i]
+        for k in 0..3u64 {
+            let low = p.position[k] - absf(p.radius)
+            let high = p.position[k] + absf(p.radius)
+            if i == 0 || low < r.bounds_min[k] { r.bounds_min[k] = low }
+            if i == 0 || high > r.bounds_max[k] { r.bounds_max[k] = high }
+        }
+        // Of a closed curve, the last two points are never compared with each other.
+        if if c.cyclic { i + 2 != count && count > 1 } else { i + 1 < count } {
+            let next = c.points[(i + 1) % count].position
+            let d = sub3(p.position, next)
+            if absf(d[0]) <= threshold && absf(d[1]) <= threshold && absf(d[2]) <= threshold { continue }
+        }
+        r.points.push(ConstraintPathPoint {
+            position: p.position, tilt: if c.flat { 0.0 } else { p.tilt }, radius: p.radius, weight: p.weight,
+            direction: ZERO3, quat: UNIT_QT,
+        })
+        tangents.push(p.tangent)
+    }
+    let n = r.points.len()
+    if c.flat && c.cyclic && n > 1 && constraint_path_clockwise(r.points) { r.points.reverse() }
+    if !c.cyclic && count > 1 {
+        let a = sub3(c.points[1].position, c.points[0].position)
+        let b = sub3(c.points[count - 1].position, c.points[count - 2].position)
+        r.points[0].direction = unit3(if is_zero3(c.start_direction) { a } else { c.start_direction })
+        r.points[n - 1].direction = unit3(if is_zero3(c.end_direction) { b } else { c.end_direction })
+    }
+    if n == 2 {
+        let d = unit3(sub3(r.points[1].position, r.points[0].position))
+        for i in 0..2u64 {
+            r.points[i].direction = d
+            r.points[i].quat = vec_to_qt(d, 5, 1)
+        }
+    } else if n > 2 {
+        constraint_path_directions(mut r)
+        if c.flat || c.twist == ConstraintTwist.ZUp {
+            for i in 0..n { r.points[i].quat = vec_to_qt(r.points[i].direction, 5, 1) }
+        } else if c.twist == ConstraintTwist.Minimum {
+            constraint_path_minimum_twist(mut r)
+        } else {
+            constraint_path_tangent_twist(mut r, mut tangents)
+        }
+        if !c.flat { for _ in 0..(c.resolution.to_f32() * c.twist_smooth).to_i32() { constraint_path_smooth(mut r) } }
+    }
+    if n > 1 && !c.flat {
+        for i in 0..n {
+            let p = r.points[i]
+            r.points[i].quat = unit_qt(mul_qt(axis_angle_to_qt(p.direction, p.tilt), p.quat))
+        }
+    }
+    let length: f32 = 0.0
+    for i in 1..n {
+        length += dist3(r.points[i - 1].position, r.points[i].position)
+        r.lengths.push(length)
+    }
+    if c.cyclic { r.lengths.push(length + dist3(r.points[0].position, r.points[n - 1].position)) }
+    r
+}
+
+/// Whether `BKE_curve_bevelList_make` turns the points of a closed 2D curve around.
+priv fn constraint_path_clockwise(points: [ConstraintPathPoint]) -> bool {
+    let n = points.len()
+    let left: u64 = 0
+    for i in 0..n { if points[i].position[0] < points[left].position[0] { left = i } }
+    let a = points[(left + n - 1) % n].position
+    let b = points[left].position
+    let c = points[(left + 1) % n].position
+    !((b[0] - a[0]) * (a[1] - c[1]) + (a[1] - b[1]) * (a[0] - c[0]) > 0.0)
+}
+
+/// `bevel_list_calc_bisect`
+priv fn constraint_path_directions(mut p: ConstraintPath) {
+    let n = p.points.len()
+    for i in 0..n {
+        if !p.cyclic && (i == 0 || i == n - 1) { continue }
+        let at = p.points[i].position
+        let before = unit3(sub3(at, p.points[(i + n - 1) % n].position))
+        let after = unit3(sub3(p.points[(i + 1) % n].position, at))
+        p.points[i].direction = unit3(add3(before, after))
+    }
+    if p.cyclic { return }
+    if is_zero3(p.points[0].direction) {
+        let d = normalize3(sub3(p.points[1].position, p.points[0].position))
+        p.points[0].direction = if d.1 == 0.0 { p.points[1].direction } else { d.0 }
+    }
+    if is_zero3(p.points[n - 1].direction) {
+        let d = normalize3(sub3(p.points[n - 1].position, p.points[n - 2].position))
+        p.points[n - 1].direction = if d.1 == 0.0 { p.points[n - 2].direction } else { d.0 }
+    }
+}
+
+/// `minimum_twist_between_two_points`
+priv fn constraint_path_carry(prev: ConstraintPathPoint, direction: [f32; 3]) -> [f32; 4] {
+    let angle = angle_unit3(prev.direction, direction)
+    if !(angle > 0.0) { return prev.quat }
+    mul_qt(axis_angle_to_qt(cross3(prev.direction, direction), angle), prev.quat)
+}
+
+/// `make_bevel_list_3D_minimum_twist`. The walk starts at the last point.
+priv fn constraint_path_minimum_twist(mut p: ConstraintPath) {
+    let n = p.points.len()
+    let first: u64 = if p.cyclic { 1 } else { 2 }
+    for step in 0..n {
+        let i = (n - 1 + step) % n
+        let d = p.points[i].direction
+        p.points[i].quat = if step < first { vec_to_qt(d, 5, 1) } else { constraint_path_carry(p.points[(i + n - 1) % n], d) }
+    }
+    if !p.cyclic {
+        p.points[0].quat = constraint_path_carry(p.points[1], p.points[0].direction)
+        p.points[n - 1].quat = constraint_path_carry(p.points[n - 2], p.points[n - 1].direction)
+        return
+    }
+    let a = p.points[n - 1]
+    let b = p.points[n - 2]
+    let v1 = unit3(mul_qt_v3(a.quat, [0.0, 1.0, 0.0]))
+    let v2 = unit3(mul_qt_v3(b.quat, [0.0, 1.0, 0.0]))
+    v2 = mul_qt_v3(axis_angle_to_qt(cross3(b.direction, a.direction), angle_unit3(a.direction, b.direction)), v2)
+    let angle = angle_unit3(v1, v2)
+    if angle_unit3(a.direction, unit3(cross3(v1, v2))) < HALF_PI { angle = -angle }
+    for step in 0..n {
+        let i = (n - 1 + step) % n
+        let part = angle * (1.0 - (n - 1 - step).to_f32() / n.to_f32())
+        p.points[i].quat = mul_qt(axis_angle_to_qt(p.points[i].direction, part), p.points[i].quat)
+    }
+}
+
+/// `make_bevel_list_3D_tangent`
+priv fn constraint_path_tangent_twist(mut p: ConstraintPath, mut tangents: [[f32; 3]]) {
+    let n = p.points.len()
+    for step in 0..n {
+        let i = (n - 1 + step) % n
+        if angle_unit3(tangents[(i + n - 1) % n], tangents[i]) > HALF_PI { tangents[i] = neg3(tangents[i]) }
+    }
+    for i in 0..n {
+        let d = p.points[i].direction
+        let tangent = unit3(cross3(cross3(tangents[i], d), d))
+        p.points[i].quat = constraint_triangle_qt(unit3(cross3(tangent, d)), tangent)
+    }
+}
+
+/// `tri_to_quat` of the triangle from the origin to `a` and `b`.
+priv fn constraint_triangle_qt(a: [f32; 3], b: [f32; 3]) -> [f32; 4] {
+    let no = constraint_triangle_normal(ZERO3, a, b)
+    let n = unit3([no[1], -no[0], 0.0])
+    if n[0] == 0.0 && n[1] == 0.0 { n[0] = 1.0 }
+    let half = -0.5 * acos_safe(no[2])
+    let si = std.f32.sin(half)
+    let q: [f32; 4] = [std.f32.cos(half), n[0] * si, n[1] * si, 0.0]
+    let v = mul_m3_v3(invert_m3(qt_to_m3(q)), a)
+    v = unit3([v[0], v[1], 0.0])
+    let turn = 0.5 * std.f32.atan2(v[1], v[0])
+    mul_qt(q, [std.f32.cos(turn), 0.0, 0.0, std.f32.sin(turn)])
+}
+/// `normal_tri_v3`
+priv fn constraint_triangle_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] { unit3(cross3(sub3(a, b), sub3(b, c))) }
+
+/// One round of `bevel_list_smooth`.
+priv fn constraint_path_smooth(mut p: ConstraintPath) {
+    let n = p.points.len()
+    let from: u64 = if p.cyclic { 0 } else { 2 }
+    let prev = p.points[if p.cyclic { n - 2 } else { 0 }].quat
+    for next in from..n {
+        let i = (next + n - 1) % n
+        let own = p.points[i]
+        let q = unit_qt(slerp_qt(prev, p.points[next].quat, 0.5))
+        let z = mul_qt_v3(q, [0.0, 0.0, 1.0])
+        let turn = unit_qt(axis_angle_to_qt(cross3(z, own.direction), angle_unit3(z, own.direction)))
+        prev = own.quat
+        p.points[i].quat = unit_qt(slerp_qt(own.quat, mul_qt(turn, q), 0.5))
+    }
+}
+
+/// `get_curve_points_from_idx`: the ends of a piece, and the points on either side of it.
+priv fn constraint_path_piece(p: ConstraintPath, i: u64) -> [u64; 4] {
+    let n = p.points.len()
+    let before = if i > 0 { i - 1 } else if p.cyclic { n - 1 } else { 0 }
+    let b = (i + 1) % n
+    let after = if b + 1 < n { b + 1 } else if p.cyclic && i > 0 { 0 } else { b }
+    [before, i, b, after]
+}
+
+/// `binary_search_anim_path`: the piece at a length, and how far along it.
+priv fn constraint_path_search(lengths: [f32], goal: f32) -> (u64, f32) {
+    let base: u64 = 0
+    let step = lengths.len() - 1
+    if step == 0 { return (0, goal / lengths[0]) }
+    loop {
+        let i = base + step / 2
+        let left = lengths[i]
+        let right = lengths[i + 1]
+        if left <= goal && right > goal { return (i + 1, (goal - left) / (right - left)) }
+        if i == 0 || step == 0 { return (0, goal / lengths[0]) }
+        if left < goal {
+            base = i + 1
+            step -= 1
+        }
+        step /= 2
+    }
+}
+
+/// `BKE_where_on_path`: the place at `time`, from 0 at the start to 1 at the end. Beyond them an
+/// open path goes straight on and a closed one goes round. `.None` when it has no length.
+pub fn constraint_path_at(p: ConstraintPath, time: f32) -> Option<ConstraintPathPlace> {
+    if p.points.len() < 2 { return .None }
+    let t = time
+    if p.cyclic && (t < 0.0 || t > 1.0) { t -= std.f32.floor(t) }
+    let pieces = p.lengths.len()
+    let goal = t * p.lengths[pieces - 1]
+    let i: u64 = 0
+    let f: f32 = 0.0
+    if t <= 0.0 || t >= 1.0 {
+        i = (clampf(t, 0.0, 1.0) * (pieces - 1).to_f32()).to_u64()
+        f = if i == 0 { goal / p.lengths[0] } else { (goal - p.lengths[i - 1]) / (p.lengths[i] - p.lengths[i - 1]) }
+    } else {
+        let at = constraint_path_search(p.lengths, goal)
+        i = at.0
+        f = at.1
+    }
+    let k = constraint_path_piece(p, i)
+    let a = p.points[k[1]]
+    let b = p.points[k[2]]
+    let f2 = f * f
+    let w: [f32; 4] = [-0.5 * f2 + f - 0.5, 1.5 * f2 - f * 2.0, -1.5 * f2 + f + 0.5, 0.5 * f2]
+    let d = ZERO3
+    for n in 0..4u64 { d = madd3(d, p.points[k[n]].position, w[n]) }
+    let g = -f + 1.0
+    let cg = clampf(g, 0.0, 1.0)
+    let cf = clampf(f, 0.0, 1.0)
+    let total = cg + cf
+    .Some(ConstraintPathPlace {
+        position: [g * a.position[0] + f * b.position[0], g * a.position[1] + f * b.position[1], g * a.position[2] + f * b.position[2]],
+        direction: neg3(d),
+        tilt: cg * a.tilt + cf * b.tilt,
+        quat: slerp_qt(a.quat, slerp_qt(a.quat, b.quat, cf / total), 1.0),
+        radius: cg * a.radius + cf * b.radius,
+        weight: cg * a.weight + cf * b.weight,
+    })
+}
+
+/// `followpath_get_tarmat`: the place on the path in the world, for `follow_path_constraint`.
+/// `curve_world` is the world matrix of the curve object.
+pub fn follow_path_target(c: FollowPathConstraint, path: ConstraintPath, curve_world: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let time = c.offset_factor
+    if !c.use_fixed_location {
+        time = (path.eval_time - c.offset) / path.duration
+        if !path.cyclic && path.clamp { time = clampf(time, 0.0, 1.0) }
+    }
+    let .Some(place) = constraint_path_at(path, time) else { return UNIT_M4 }
+    let r = UNIT_M4
+    if c.use_curve_follow {
+        r = qt_to_m4(apply_track_qt(place.quat, std.arena.Ordinal.index(c.forward_axis), constraint_axis(c.up_axis)))
+    }
+    if c.use_curve_radius { r = mul_m4(size_m4([place.radius, place.radius, place.radius]), r) }
+    set_col(mut r, 3, place.position)
+    mul_m4(curve_world, r)
+}
+
+/// `clampto_evaluate`: moves the owner onto the path, at the height it has along one side of the
+/// bounds of the curve.
+pub fn clamp_to_constraint(c: ClampToConstraint, m: [[f32; 4]; 4], path: ConstraintPath, curve_world: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let r = m
+    if path.lengths.is_empty() {
+        set_col(mut r, 3, ZERO3)
+        return r
+    }
+    let size = sub3(path.bounds_max, path.bounds_min)
+    let axis = if c.main_axis is .Some(a) {
+        constraint_axis(a)
+    } else if size[2] > size[0] && size[2] > size[1] {
+        2
+    } else if size[1] > size[0] && size[1] > size[2] {
+        1
+    } else {
+        0
+    }
+    let at = m[3][axis]
+    let min = path.bounds_min[axis]
+    let max = path.bounds_max[axis]
+    let len = max - min
+    let has_len = !(absf(len) < FLT_EPSILON)
+    let time: f32 = 0.0
+    if c.use_cyclic {
+        if has_len {
+            time = if at < min {
+                (at - (min - std.f32.ceil((min - at) / len) * len)) / len
+            } else if at > max {
+                (at - (max + std.f32.trunc((at - max) / len) * len)) / len
+            } else {
+                (at - min) / len
+            }
+        }
+    } else if at <= min {
+        time = 0.0
+    } else if at >= max {
+        time = 1.0
+    } else if has_len {
+        time = (at - min) / len
+    }
+    set_col(mut r, 3, if constraint_path_at(path, time) is .Some(place) { mul_point(curve_world, place.position) } else { ZERO3 })
+    r
+}

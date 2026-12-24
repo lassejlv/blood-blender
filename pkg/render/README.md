@@ -15,7 +15,9 @@ For interactive rendering use `render.Job.start(mut context, request, move image
 
 `render.Library` implements `trace.Materials` with `shade` programs. Build a material with `Library.tree` for a `core.NodeTree`, or `Library.compile` for a `shade.Graph`. Add materials in shader-slot order, then assign `scene.shaders = library.shaders()`. `combined` returns scene-linear premultiplied RGBA in a `pixels.Buffer`. `display` and `png` produce straight display pixels, Standard or Raw, with exposure in stops.
 
-`Image.png` decodes a texture with `pixels.png`. Add the image to `Library.images` under the name in the image node's `image` setting, before compiling. Flat image and equirectangular environment lookups use `pixels.interp`; byte sRGB textures are decoded after interpolation, as in Cycles. No UDIM, texture mipmaps, OSL, or nested image-driven coordinates. Subsurface is approximated as diffuse; ray portals and legacy OSL ramps are unsupported.
+`Image.png` decodes a PNG texture. Add the image to `Library.images` under the name in the image node's `image` setting before compiling. Flat, blended box, sphere and tube image projections and equirectangular and mirror-ball environments use `pixels.interp`. The live checks exercise all 72 projection, interpolation and extension combinations on a tilted surface and a world. Byte sRGB textures are decoded after interpolation, as in Cycles. No UDIM, texture mipmaps, OSL, or nested image-driven coordinates. Subsurface is approximated as diffuse; ray portals and legacy OSL ramps are unsupported.
+
+Ambient Occlusion and Bevel run against the render BVH. AO supports both outputs, inside rays and object-local queries. Bevel samples the current object's triangles with the Cycles cubic radius distribution and combines their normals. `tools/shaders.py` tests the nodes on a cube with a smaller occluder, including local inside AO. These nodes need a render context and are not available in standalone `shade` programs.
 
 ## Compare an actual Blender scene
 

@@ -230,13 +230,13 @@ metal::int2 held(
 bool valid(
     Line l_1
 ) {
-    bool local_4 = {};
+    bool local_3 = {};
     if (l_1.raw != 0.0) {
-        local_4 = l_1.raw != 1.0;
+        local_3 = l_1.raw != 1.0;
     } else {
-        local_4 = false;
+        local_3 = false;
     }
-    bool _e10 = local_4;
+    bool _e10 = local_3;
     return _e10;
 }
 
@@ -265,7 +265,7 @@ Texel fetch(
     metal::texture2d<float, metal::access::sample> line_tx
 ) {
     Line l_3 = {};
-    bool local_5 = {};
+    bool local_4 = {};
     metal::int2 _e7 = held(as_type<metal::int2>(as_type<metal::uint2>(t_1) + as_type<metal::uint2>(metal::int2(o.x, naga_neg(o.y)))), view);
     metal::float4 _e10 = (uint(0) < line_tx.get_num_mip_levels() && metal::all(metal::uint2(_e7) < metal::uint2(line_tx.get_width(0), line_tx.get_height(0))) ? line_tx.read(metal::uint2(_e7), 0): DefaultConstructible());
     metal::float2 d = _e10.xy;
@@ -278,11 +278,11 @@ Texel fetch(
         if (!(!(_e43))) {
             float _e53 = l_3.dir.x;
             float _e57 = l_3.dir.y;
-            local_5 = (o.x != 0) != (metal::abs(_e53) > metal::abs(_e57));
+            local_4 = (o.x != 0) != (metal::abs(_e53) > metal::abs(_e57));
         } else {
-            local_5 = true;
+            local_4 = true;
         }
-        bool _e62 = local_5;
+        bool _e62 = local_4;
         if (_e62) {
             l_3.dist = 10000000000.0;
         } else {
@@ -338,19 +338,19 @@ metal::float4 antialiased(
     metal::texture2d<float, metal::access::sample> line_tx
 ) {
     Texel center = {};
+    bool local_5 = {};
     bool local_6 = {};
     bool local_7 = {};
-    bool local_8 = {};
     Texel _e3 = fetch(t_3, metal::int2(0), view, color_tx, depth_tx, line_tx);
     center = _e3;
     float _e8 = view.clipd.z;
     if (_e8 == 0.0) {
         float _e15 = center.line.dist;
-        local_6 = _e15 <= 1.0;
+        local_5 = _e15 <= 1.0;
     } else {
-        local_6 = false;
+        local_5 = false;
     }
-    bool _e19 = local_6;
+    bool _e19 = local_5;
     if (_e19) {
         metal::float4 _e21 = center.color;
         return _e21;
@@ -386,17 +386,17 @@ metal::float4 antialiased(
     Texel _e70 = neighbor(_e69, _e37, kernel_2, view);
     center = _e70;
     if (!(had_alpha)) {
-        local_7 = _e62;
+        local_6 = _e62;
+    } else {
+        local_6 = false;
+    }
+    bool _e75 = local_6;
+    if (_e75) {
+        local_7 = kernel_2 < 0.45;
     } else {
         local_7 = false;
     }
-    bool _e75 = local_7;
-    if (_e75) {
-        local_8 = kernel_2 < 0.45;
-    } else {
-        local_8 = false;
-    }
-    bool _e81 = local_8;
+    bool _e81 = local_7;
     if (_e81) {
         metal::float4 raw_1 = metal::float4(_e25.line.raw, _e29.line.raw, _e33.line.raw, _e37.line.raw);
         float blend = metal::clamp((metal::dot(metal::float4(0.25), metal::step(metal::float4(0.01), raw_1)) * 2.0) - 1.0, 0.0, 1.0);
@@ -523,16 +523,16 @@ Ends straight(
 metal::float2 diag_offset(
     metal::bool4 e
 ) {
-    bool local_9 = {};
+    bool local_8 = {};
     if (metal::all(e.wz)) {
         return metal::float2(2.5, 0.5);
     }
     if (!(e.x)) {
-        local_9 = !(e.w);
+        local_8 = !(e.w);
     } else {
-        local_9 = false;
+        local_8 = false;
     }
-    bool _e13 = local_9;
+    bool _e13 = local_8;
     if (_e13) {
         return metal::float2(0.5, 2.5);
     }
@@ -807,7 +807,6 @@ fragment fs_displayOutput fs_display(
     bool local = {};
     metal::float3 rgb = {};
     bool local_1 = {};
-    bool local_2 = {};
     metal::int2 t_7 = naga_f2i32(frag_5.xy);
     metal::float4 r = (uint(0) < color_tx.get_num_mip_levels() && metal::all(metal::uint2(t_7) < metal::uint2(color_tx.get_width(0), color_tx.get_height(0))) ? color_tx.read(metal::uint2(t_7), 0): DefaultConstructible());
     metal::float4 o_1 = (uint(0) < overlay_tx.get_num_mip_levels() && metal::all(metal::uint2(t_7) < metal::uint2(overlay_tx.get_width(0), overlay_tx.get_height(0))) ? overlay_tx.read(metal::uint2(t_7), 0): DefaultConstructible());
@@ -837,26 +836,31 @@ fragment fs_displayOutput fs_display(
     rgb = metal::pow(metal::max(mixed / metal::float3(metal::max(a, 0.000001)), metal::float3(0.0)), metal::float3(0.45454547));
     float _e80 = p_3.b.z;
     if (_e80 > 0.0) {
-        metal::float4 _e88 = p_3.a;
-        if (!(metal::any(frag_5.xy < _e88.xy))) {
-            metal::float4 _e98 = p_3.a;
-            local_2 = metal::any(frag_5.xy > _e98.zw);
+        metal::float4 _e86 = p_3.c;
+        float _e92 = p_3.b.w;
+        metal::float2 d_2 = (frag_5.xy - _e86.xy) * metal::float2(_e92, 1.0);
+        metal::float4 _e98 = p_3.c;
+        float _e104 = p_3.c.z;
+        float _e110 = p_3.c.w;
+        float _e117 = p_3.c.w;
+        float _e123 = p_3.c.z;
+        metal::float2 point = _e98.xy + metal::float2((d_2.x * _e104) - (d_2.y * _e110), (d_2.x * _e117) + (d_2.y * _e123));
+        metal::float4 _e130 = p_3.a;
+        if (!(metal::any(point < _e130.xy))) {
+            metal::float4 _e139 = p_3.a;
+            local_1 = metal::any(point > _e139.zw);
         } else {
-            local_2 = true;
+            local_1 = true;
         }
-        bool _e103 = local_2;
-        local_1 = _e103;
-    } else {
-        local_1 = false;
+        bool _e144 = local_1;
+        if (_e144) {
+            metal::float3 _e145 = rgb;
+            float _e149 = p_3.b.z;
+            rgb = _e145 * metal::pow(1.0 - _e149, 0.45454547);
+        }
     }
-    bool _e105 = local_1;
-    if (_e105) {
-        metal::float3 _e106 = rgb;
-        float _e110 = p_3.b.z;
-        rgb = _e106 * metal::pow(1.0 - _e110, 0.45454547);
-    }
-    metal::float3 _e116 = rgb;
-    return fs_displayOutput { metal::float4(_e116, a) };
+    metal::float3 _e155 = rgb;
+    return fs_displayOutput { metal::float4(_e155, a) };
 }
 
 
@@ -879,7 +883,7 @@ fragment fs_outlineOutput fs_outline(
     metal::bool4 edge = metal::bool4(false);
     float reach = 1.0;
     uint k = {};
-    bool local_3 = {};
+    bool local_2 = {};
     Outlined out_1 = {};
     Ends l = Ends {metal::float2(0.0), metal::float2(0.0)};
     metal::float2 _e1 = px(frag_6, view);
@@ -950,11 +954,11 @@ fragment fs_outlineOutput fs_outline(
     metal::bool4 _e66 = edge;
     if (!(!(metal::any(_e66)))) {
         metal::bool4 _e72 = edge;
-        local_3 = metal::all(_e72);
+        local_2 = metal::all(_e72);
     } else {
-        local_3 = true;
+        local_2 = true;
     }
-    bool _e75 = local_3;
+    bool _e75 = local_2;
     if (_e75) {
         metal::discard_fragment();
     }
