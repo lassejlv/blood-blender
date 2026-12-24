@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/session/session.cpp, integrator/path_trace.cpp, path_trace_work_cpu.cpp,
+// adaptive_sampling.cpp, render_scheduler.cpp, scene/integrator.cpp (get_adaptive_sampling) (Apache-2.0, Blender Foundation).
+//
+// Runs a render: all of it at once, a few samples at a time, or a rectangle of the picture. Each row belongs to
+// one task and every random number to its pixel, so the picture does not depend on the number of threads.
+
+namespace trace
+
+const ADAPTIVE_STEP: u32 = 16
+
+/// A rectangle of the picture, in pixels from the bottom left.
+@derive(Copy, Eq, Show)
+pub struct Region { x: u32, y: u32, width: u32, height: u32 }
+
+/// `AdaptiveSampling`
+@derive(Copy)
+struct Adaptive { on: bool, threshold: f32, min_samples: u32 }
+
+priv fn Adaptive.new(s: Settings) -> Adaptive {
+    let threshold = if s.adaptive_threshold == 0.0 { fmax(0.001, 1.0 / s.samples.to_f32()) } else { s.adaptive_threshold }
+    let least = if s.adaptive_min_samples == 0 { (16.0 / threshold.pow(0.3)).ceil().to_u32() } else { s.adaptive_min_samples }
+    Adaptive { on: s.adaptive, threshold: threshold * 5.0, min_samples: std.num.max(least, 4) }
+}
+
+/// `AdaptiveSampling::align_samples`: how many samples may run before pixels are checked.
+priv fn Adaptive.run(a: Adaptive, done: u32, wanted: u32) -> u32 {
+    if !a.on { return wanted }
+    let first = (a.min_samples + 1) | (ADAPTIVE_STEP - 1)
+    if done + wanted <= first { return wanted }
+    std.num.min(std.num.max(first, done | (ADAPTIVE_STEP - 1)) - done + 1, wanted)
+}
+
+/// `AdaptiveSampling::need_filter`, for the last sample that was taken.
+priv fn Adaptive.checks(a: Adaptive, sample: u32) -> bool {
+    a.on && sample > a.min_samples && sample & (ADAPTIVE_STEP - 1) == ADAPTIVE_STEP - 1
+}
+
+/// A render in progress. `image` can be read between steps.
+pub struct Session {
+    kernel: Kernel
+    area: Region
+    image: Image
+    /// Samples taken so far; with adaptive sampling a pixel may have fewer.
+    samples: u32 = 0
+    settled: bool = false
+}
+
+pub fn Session.new<M: Materials>(scene: Scene, materials: M, film: FilmSettings) -> Session needs { std.tasks.Tasks } {
+    Session.area(scene, materials, film, Region { x: 0, y: 0, width: scene.camera.width, height: scene.camera.height })
+}
+
+/// Renders only a part of the picture, with the same pixels the whole one would have.
+pub fn Session.area<M: Materials>(scene: Scene, materials: M, film: FilmSettings, area: Region) -> Session needs { std.tasks.Tasks } {
+    let kernel = Kernel.new(scene, materials)
+    let image = Image.empty(kernel, film, area)
+    Session { kernel, area, image }
+}
+
+priv fn Image.empty(k: Kernel, set: FilmSettings, r: Region) -> Image {
+    let film = Film.new(k, set)
+    let size = r.width.to_u64() * r.height.to_u64() * film.stride.to_u64()
+    Image { width: r.width, height: r.height, film, exposure: k.settings.exposure, samples: k.settings.samples, data: Vec.filled(size, 0.0f32) }
+}
+
+/// Starts another part of the same picture without packing the scene again.
+pub fn Session.move_to(mut s: Session, film: FilmSettings, area: Region) {
+    s.image = Image.empty(s.kernel, film, area)
+    s.area = area
+    s.samples = 0
+    s.settled = false
+}
+
+pub fn Session.is_done(s: Session) -> bool { s.settled || s.samples >= s.kernel.settings.samples }
+
+/// One row of the picture, `n` more samples to each pixel.
+priv fn render_row<M: Materials>(k: Kernel, m: M, f: Film, r: Region, y: u32, first: u32, n: u32, mut row: [f32]) {
+    let w = Worker.new()
+    let stride = f.stride.to_u64()
+    let count = f.offset[PASS_SAMPLE_COUNT.to_u64()].to_u64()
+    for x in 0..r.width {
+        let at = x.to_u64() * stride
+        for i in 0..n {
+            let sample = first + i
+            if k.settings.adaptive {
+                if row[at + f.offset[PASS_HALF.to_u64()].to_u64() + 3] != 0.0 { break }
+                sample = row[at + count].to_u32()
+            }
+            row[at + count] += 1.0
+            if Path.start(k, r.x + x, r.y + y, sample, at) is .Some(p) { trace_path(k, m, f, mut w, mut row, p) }
+        }
+    }
+}
+
+/// Takes up to `n` more samples of every pixel that needs them.
+pub fn Session.step<M: Materials>(mut s: Session, materials: M, n: u32) needs { std.tasks.Tasks } {
+    if s.image.data.is_empty() { s.settled = true; return }
+    let set = s.kernel.settings
+    let adaptive = Adaptive.new(set)
+    let left = std.num.min(n, set.samples - std.num.min(s.samples, set.samples))
+    while left > 0 && !s.settled {
+        let run = adaptive.run(s.samples, left)
+        let guided = s.kernel.has_volume && !set.volume_biased
+        if guided {
+            let next = 1u32 << (32 - s.samples.leading_zeros())
+            run = std.num.min(run, next - s.samples)
+        }
+        let len = s.image.data.len()
+        let width = s.area.width.to_u64() * s.image.film.stride.to_u64()
+        let k: view Kernel = s.kernel
+        let f: view Film = s.image.film
+        let area = s.area
+        let first = s.samples
+        std.tasks.par_for_chunks_mut(mut s.image.data.slice_mut(0, len), width) { y, mut row => render_row(k, materials, f, area, y.to_u32(), first, run, mut row) }
+        s.samples += run
+        left -= run
+        if guided && s.samples < set.samples && s.samples & (s.samples - 1) == 0 { s.image.guide_volumes() }
+        if adaptive.checks(s.samples - 1) && s.image.adapt(adaptive.threshold) == 0 { s.settled = true }
+    }
+    if s.is_done() && s.image.film.crypto { s.image.sort_ids() }
+}
+
+/// Renders a whole picture.
+pub fn render<M: Materials>(scene: Scene, materials: M, film: FilmSettings) -> Image needs { std.tasks.Tasks } {
+    let s = Session.new(scene, materials, film)
+    s.step(materials, scene.settings.samples)
+    let Session { image, .. } = move s
+    image
+}
+
+/// Cuts a picture into tiles of at most `size` pixels a side, bottom row first.
+pub fn tiles(width: u32, height: u32, size: u32) -> Vec<Region> {
+    let out: Vec<Region> = []
+    if size == 0 { return out }
+    let y: u32 = 0
+    while y < height {
+        let x: u32 = 0
+        while x < width {
+            out.push(Region { x, y, width: std.num.min(size, width - x), height: std.num.min(size, height - y) })
+            x += std.num.min(size, width - x)
+        }
+        y += std.num.min(size, height - y)
+    }
+    out
+}

@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 imbuf/intern/format_png.cc and OpenImageIO 3.1.16 src/png.imageio/pnginput.cpp,
+// png_pvt.h. Copyright Contributors to the OpenImageIO project. Apache-2.0.
+
+namespace pixels.png
+
+const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+const MAX_RAW: u64 = 536870912
+const MAX_METADATA: u64 = 8388608
+
+pub fn is_png(b: [u8]) -> bool { b.len() >= 8 && b[0..8] == SIGNATURE }
+
+pub struct Picture {
+    pub image: pixels.raster.Image
+    pub cicp: Option<[u8; 4]>
+    pub gamma: Option<f64>
+    pub srgb_intent: Option<u8>
+    pub icc: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Header {
+    w: u64
+    h: u64
+    n: u64
+    adam: bool
+    key: Option<[u16; 3]> = .None
+}
+
+priv fn header(d: [u8]) -> Header fails { pixels.raster.Error } {
+    if d.len() != 13 { fail .Malformed("IHDR length") }
+    let w = pixels.raster.u32_be(d, 0).to_u64()
+    let h = pixels.raster.u32_be(d, 4).to_u64()
+    if d[8] != 16 { fail .Unsupported("use image.png for depths below 16") }
+    let n: u64 = match d[9] { 0 => 1, 4 => 2, 2 => 3, 6 => 4, _ => fail .Malformed("PNG colour type") }
+    if d[10] != 0 || d[11] != 0 || d[12] > 1 { fail .Malformed("PNG method") }
+    let count = pixels.raster.sample_count(w, h, n, 2)?
+    if count > MAX_RAW / 2 { fail .TooLarge }
+    Header { w, h, n, adam: d[12] == 1 }
+}
+
+@inline(always)
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let x = b.to_i32() - c.to_i32()
+    let y = a.to_i32() - c.to_i32()
+    let z = (x + y).abs()
+    if x.abs() <= y.abs() && x.abs() <= z { a } else if y.abs() <= z { b } else { c }
+}
+
+priv fn unfilter(mut raw: [u8], at: u64, width: u64, step: u64, first: bool) fails { pixels.raster.Error } {
+    let kind = raw[at - 1]
+    if kind == 0 { return }
+    if kind > 4 { fail .Malformed("PNG filter") }
+    for i in 0..width {
+        let k = at + i
+        let a: u8 = if i >= step { raw[k - step] } else { 0 }
+        let b: u8 = if first { 0 } else { raw[k - width - 1] }
+        let predictor = match kind {
+            1 => a,
+            2 => b,
+            3 => ((a.to_u16() + b.to_u16()) / 2).to_u8(),
+            _ => paeth(a, b, if first || i < step { 0 } else { raw[k - width - 1 - step] }),
+        }
+        raw[k] = raw[k].wrapping_add(predictor)
+    }
+}
+
+const PASSES: [[u64; 4]; 8] = [
+    [0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4],
+    [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2], [0, 0, 1, 1],
+]
+
+priv fn extent(total: u64, start: u64, step: u64) -> u64 {
+    if total <= start { 0 } else { (total - start + step - 1) / step }
+}
+
+priv fn decode(h: Header, compressed: [u8]) -> pixels.raster.Samples fails { pixels.raster.Error } {
+    let start: u64 = if h.adam { 0 } else { 7 }
+    let end: u64 = if h.adam { 7 } else { 8 }
+    let expected: u64 = 0
+    for pass in start..end {
+        let p = PASSES[pass]
+        let w = extent(h.w, p[0], p[2])
+        if w > 0 { expected += extent(h.h, p[1], p[3]) * (1 + w * h.n * 2) }
+    }
+    if expected > MAX_RAW || expected / 1032 > compressed.len() { fail .TooLarge }
+    let opts = std.compress.deflate.Options { max_out: expected, size_hint: std.num.min(expected, 1 << 20) }
+    let .Some(raw) = (try std.compress.deflate.inflate_zlib(compressed, opts)).ok() else { fail .Malformed("PNG deflate") }
+    if raw.len() != expected { fail .Truncated }
+    let n = if h.key is .Some(_) { h.n + 1 } else { h.n }
+    let out = pixels.raster.Words.new(h.w, h.h, n)
+    let at: u64 = 0
+    for pass in start..end {
+        let p = PASSES[pass]
+        let w = extent(h.w, p[0], p[2])
+        if w == 0 { continue }
+        for y in 0..extent(h.h, p[1], p[3]) {
+            at += 1
+            unfilter(mut raw, at, w * h.n * 2, h.n * 2, y == 0)?
+            let row = (h.h - 1 - (p[1] + y * p[3])) * h.w
+            if !h.adam && n == h.n {
+                for i in 0..w * n { out.data[row * n + i] = pixels.raster.u16_be(raw, at + 2 * i) }
+            } else {
+                for x in 0..w {
+                    let dst = (row + p[0] + x * p[2]) * n
+                    for c in 0..h.n { out.data[dst + c] = pixels.raster.u16_be(raw, at + 2 * (x * h.n + c)) }
+                    if h.key is .Some(key) {
+                        let transparent = true
+                        for c in 0..h.n { if out.data[dst + c] != key[c] { transparent = false } }
+                        out.data[dst + h.n] = if transparent { 0 } else { 65535 }
+                    }
+                }
+            }
+            at += w * h.n * 2
+        }
+    }
+    .Word(move out)
+}
+
+priv fn resolution(v: u32, metres: bool) -> f64 {
+    if !metres { return v.to_f64() }
+    ((v.to_f32() * (2.54 / 100.0) * 10.0).round() / 10.0).to_f64() * (100.0 / 2.54)
+}
+
+priv fn read_text(tag: [u8], d: [u8], remaining: u64) -> Option<pixels.raster.Text> {
+    let k = std.bytes.find_byte_opt(d, 0)?
+    if k == 0 || k > 79 { return .None }
+    let at = k + 1
+    let compressed = false
+    if tag == b"zTXt" {
+        if at >= d.len() || d[at] != 0 { return .None }
+        at += 1
+        compressed = true
+    } else if tag == b"iTXt" {
+        if at + 2 > d.len() || d[at] > 1 || d[at + 1] != 0 { return .None }
+        compressed = d[at] == 1
+        at += 2
+        for _ in 0u64..2 {
+            let len = std.bytes.find_byte_opt(d[at..], 0)?
+            at += len + 1
+        }
+    }
+    if d.len() - at > remaining { return .None }
+    let name = std.text.from_utf8_lossy(d[0..k])
+    let value = if compressed {
+        let opts = std.compress.deflate.Options { max_out: remaining }
+        let bytes = (try std.compress.deflate.inflate_zlib(d[at..], opts)).ok()?
+        std.text.from_utf8_lossy(bytes)
+    } else {
+        std.text.from_utf8_lossy(d[at..])
+    }
+    let mapped = match std.text.lower(name) {
+        "description" => "ImageDescription",
+        "author" => "Artist",
+        "title" => "DocumentName",
+        _ => move name,
+    }
+    .Some(pixels.raster.Text { name: move mapped, value: move value })
+}
+
+priv fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Reads 16-bit PNG as straight, unmodified integer samples, including Adam7 and tRNS. Blender uses
+/// the byte colour space (normally sRGB) unless cICP overrides it, not the default HDR colour space.
+pub fn read(b: [u8]) -> Picture fails { pixels.raster.Error } {
+    if !is_png(b) { fail .NotThisFormat }
+    if b.len() < 33 { fail .Truncated }
+    if b[12..16] != b"IHDR" || pixels.raster.u32_be(b, 8) != 13 || std.hash.crc32(b[12..29]) != pixels.raster.u32_be(b, 29) {
+        fail .Malformed("PNG header")
+    }
+    let h = header(b[16..29])?
+    let text: Vec<pixels.raster.Text> = []
+    let idat: Vec<u8> = []
+    let icc: Vec<u8> = []
+    let cicp: Option<[u8; 4]> = .None
+    let gamma: Option<f64> = .None
+    let intent: Option<u8> = .None
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    let remaining = MAX_METADATA
+    let seen = false
+    let closed = false
+    let at: u64 = 33
+    loop {
+        if at + 12 > b.len() { fail .Truncated }
+        let size = pixels.raster.u32_be(b, at).to_u64()
+        let stop = at + 8 + size
+        if stop + 4 > b.len() { fail .Truncated }
+        let tag = b[at + 4..at + 8]
+        let d = b[at + 8..stop]
+        let valid = std.hash.crc32(b[at + 4..stop]) == pixels.raster.u32_be(b, stop)
+        at = stop + 4
+        if !valid {
+            if tag[0] & 32 == 0 { fail .Malformed("PNG checksum") }
+            continue
+        }
+        if tag == b"IDAT" {
+            if closed || idat.len() + size > MAX_RAW + (1 << 20) { fail .Malformed("PNG IDAT") }
+            seen = true
+            idat.push_bytes(d)
+            continue
+        }
+        if tag == b"IEND" {
+            if size != 0 || !seen { fail .Malformed("PNG end") }
+            break
+        }
+        if seen { closed = true }
+        if tag[0] & 32 == 0 && tag != b"PLTE" { fail .Unsupported("unknown critical PNG chunk") }
+        if seen { continue }
+        if tag == b"tRNS" && h.n % 2 == 1 && size == h.n * 2 {
+            let key: [u16; 3] = [0, 0, 0]
+            for c in 0..h.n { key[c] = pixels.raster.u16_be(d, c * 2) }
+            h.key = .Some(key)
+        } else if tag == b"cICP" && size == 4 && d[2] == 0 {
+            cicp = .Some([d[0], d[1], d[2], d[3]])
+        } else if tag == b"gAMA" && size == 4 {
+            gamma = .Some(pixels.raster.u32_be(d, 0).to_f64() / 100000.0)
+        } else if tag == b"sRGB" && size == 1 && d[0] < 4 {
+            intent = .Some(d[0])
+        } else if tag == b"pHYs" && size == 9 {
+            rx = resolution(pixels.raster.u32_be(d, 0), d[8] == 1)
+            ry = resolution(pixels.raster.u32_be(d, 4), d[8] == 1)
+        } else if tag == b"iCCP" && icc.is_empty() && size < MAX_METADATA {
+            if std.bytes.find_byte_opt(d, 0) is .Some(k) && k + 2 < size && d[k + 1] == 0 {
+                icc = std.compress.deflate.inflate_zlib(d[k + 2..], std.compress.deflate.Options { max_out: MAX_METADATA }) ?? []
+            }
+        } else if tag == b"tIME" && size == 7 {
+            let date = "${pixels.raster.u16_be(d, 0)}:${two(d[2])}:${two(d[3])} ${two(d[4])}:${two(d[5])}:${two(d[6])}"
+            text.push(pixels.raster.Text { name: "DateTime", value: move date })
+        } else if tag == b"tEXt" || tag == b"zTXt" || tag == b"iTXt" {
+            if remaining == 0 { fail .TooLarge }
+            if read_text(tag, d, remaining) is .Some(t) {
+                remaining = remaining.saturating_sub(t.value.len() + t.name.len())
+                text.push(t.clone())
+            }
+        }
+        if text.len() > 4096 { fail .TooLarge }
+    }
+    let image = pixels.raster.Image { samples: decode(h, idat)?, ppm_x: rx, ppm_y: ry, text: move text }
+    Picture { image, cicp, gamma, srgb_intent: intent, icc: move icc }
+}

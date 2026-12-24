@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/fluid.cc: "Bounding Box", "Effectors" and "Flow".
+
+namespace sim.fluid
+
+/// What an object adds to the domain.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum FlowType { Smoke, Fire, Both, Liquid }
+
+/// `Geometry` flows on the first frame only, `Outflow` takes fluid away.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Behavior { Inflow, Outflow, Geometry }
+
+/// The settings of a flow object, with the names that Blender's Python uses and Blender's defaults.
+@derive(Copy)
+pub struct FlowSettings {
+    flow_type: FlowType = .Smoke
+    flow_behavior: Behavior = .Geometry
+    use_inflow: bool = true
+    use_absolute: bool = true
+    density: f32 = 1.0
+    smoke_color: math.Vec3 = math.Vec3 { x: 0.7, y: 0.7, z: 0.7 }
+    temperature: f32 = 1.0
+    fuel_amount: f32 = 1.0
+    subframes: u64 = 0
+    /// How far from its surface an object emits, in cells.
+    surface_distance: f32 = 1.0
+    volume_density: f32 = 0.0
+    use_plane_init: bool = false
+    use_initial_velocity: bool = false
+    velocity_factor: f32 = 1.0
+    velocity_normal: f32 = 0.0
+    velocity_coord: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Emission from particles: each fills a ball of `particle_size` cells, or else one cell.
+    use_particle_size: bool = true
+    particle_size: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum EffectorType { Collision, Guide }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum GuideMode { Maximum, Minimum, Override, Averaged }
+
+/// The settings of an effector object.
+@derive(Copy)
+pub struct ObstacleSettings {
+    effector_type: EffectorType = .Collision
+    use_effector: bool = true
+    subframes: u64 = 0
+    /// Thickness around the surface, in cells.
+    surface_distance: f32 = 0.0
+    use_plane_init: bool = false
+    velocity_factor: f32 = 1.0
+    guide_mode: GuideMode = .Override
+}
+
+/// Where an object is at one moment.
+pub struct Shape {
+    matrix: math.Mat4
+    /// Vertices in the object's own space, or particles in world space.
+    verts: Vec<math.Vec3>
+    /// The speed of each particle in world space. Meshes leave it empty.
+    velocities: Vec<math.Vec3> = []
+}
+
+/// The surface of an object. Its vertices are in a `Shape`.
+pub struct Topology {
+    /// Blender's `corner_tris`, as vertices.
+    tris: Vec<[u32; 3]>
+    /// The faces as they were before they became triangles, only for `velocity_normal`: where each
+    /// starts in `corners`, and the end of the last.
+    faces: Vec<u32> = []
+    corners: Vec<u32> = []
+    /// `density_vertex_group`: how much each vertex emits, or empty.
+    weights: Vec<f32> = []
+}
+
+/// An object that adds or takes fluid. Without triangles it emits from its particles.
+pub struct Flow {
+    settings: FlowSettings
+    shape: Shape
+    mesh: Topology
+    particles: bool = false
+    /// `is_static_object`: nothing about it is animated.
+    is_static: bool = true
+}
+
+/// An object that is in the way, or that leads the fluid.
+pub struct Obstacle {
+    settings: ObstacleSettings
+    shape: Shape
+    mesh: Topology
+    is_static: bool = true
+}
+
+/// `FluidObjectBB`: what an object does to the cells of a box around it.
+pub struct Reached {
+    min: [i64; 3] = [0; 3]
+    max: [i64; 3] = [0; 3]
+    res: [i64; 3] = [0; 3]
+    valid: bool = false
+    influence: Vec<f32> = []
+    velocity: Vec<math.Vec3> = []
+    distances: Vec<f32> = []
+    numobjs: Vec<f32> = []
+}
+
+pub fn Reached.none() -> Reached { Reached {} }
+
+@inline(always)
+pub fn Reached.at(b: Reached, x: i64, y: i64, z: i64) -> u64 {
+    (x - b.min[0] + (y - b.min[1]) * b.res[0] + (z - b.min[2]) * b.res[0] * b.res[1]).to_u64()
+}
+
+@inline(always)
+pub fn Reached.holds(b: Reached, x: i64, y: i64, z: i64) -> bool {
+    x >= b.min[0] && x < b.max[0] && y >= b.min[1] && y < b.max[1] && z >= b.min[2] && z < b.max[2]
+}
+
+/// `bb_boundInsert`.
+priv fn Reached.insert(mut b: Reached, p: math.Vec3) {
+    for i in 0..3 {
+        let x = comp(p, i)
+        if !b.valid || x < b.min[i].to_f32() { b.min[i] = std.f32.floor(x).to_i64() }
+        if !b.valid || x > b.max[i].to_f32() { b.max[i] = std.f32.ceil(x).to_i64() }
+    }
+    b.valid = true
+}
+
+/// `bb_allocateData`.
+priv fn Reached.fill(mut b: Reached, velocity: bool, influence: bool) {
+    for i in 0..3 { if b.max[i] <= b.min[i] { return } }
+    for i in 0..3 { b.res[i] = b.max[i] - b.min[i] }
+    let n = (b.res[0] * b.res[1] * b.res[2]).to_u64()
+    b.numobjs = Vec.filled(n, 0.0)
+    if influence { b.influence = Vec.filled(n, 0.0) }
+    if velocity { b.velocity = Vec.filled(n, math.Vec3.ZERO) }
+    b.distances = Vec.filled(n, sim.vec.FLT_MAX)
+    b.valid = true
+}
+
+/// `bb_combineMaps`: adds what an object did in one part of a step to the parts before.
+priv fn combine(mut out: Reached, b: Reached, additive: bool, part: f32) {
+    let a = std.mem.replace(mut out, Reached.none())
+    for i in 0..3 {
+        out.min[i] = if a.valid { std.num.min(a.min[i], b.min[i]) } else { b.min[i] }
+        out.max[i] = if a.valid { std.num.max(a.max[i], b.max[i]) } else { b.max[i] }
+    }
+    out.fill(!a.velocity.is_empty() || !b.velocity.is_empty(), !a.influence.is_empty() || !b.influence.is_empty())
+    if out.numobjs.is_empty() { return }
+    for z in out.min[2]..out.max[2] {
+        for y in out.min[1]..out.max[1] {
+            for x in out.min[0]..out.max[0] {
+                let c = out.at(x, y, z)
+                if a.holds(x, y, z) && !a.numobjs.is_empty() {
+                    let i = a.at(x, y, z)
+                    out.numobjs[c] = a.numobjs[i]
+                    if !a.influence.is_empty() { out.influence[c] = a.influence[i] }
+                    out.distances[c] = a.distances[i]
+                    if !a.velocity.is_empty() { out.velocity[c] = a.velocity[i] }
+                }
+                if b.holds(x, y, z) && !b.numobjs.is_empty() {
+                    let i = b.at(x, y, z)
+                    out.numobjs[c] = sim.vec.max(b.numobjs[i], out.numobjs[c])
+                    if !b.influence.is_empty() {
+                        out.influence[c] = if additive { out.influence[c] + b.influence[i] * part } else { sim.vec.max(b.influence[i], out.influence[c]) }
+                    }
+                    out.distances[c] = sim.vec.min(b.distances[i], out.distances[c])
+                    if !b.velocity.is_empty() {
+                        let v = out.velocity[c]
+                        let w = b.velocity[i]
+                        out.velocity[c] = vec3(raise(v.x, w.x), raise(v.y, w.y), raise(v.z, w.z))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `clamp_bounds_in_domain`.
+priv fn clamp_bounds(s: Settings, base_res: [i64; 3], mut min: [i64; 3], mut max: [i64; 3], min_vel: math.Vec3, max_vel: math.Vec3, margin: i64, dt: f32) {
+    let more = if s.use_adaptive_domain { s.additional_res.to_i64() } else { 0 }
+    for i in 0..3 {
+        min[i] -= margin
+        max[i] += margin
+        let lo = comp(min_vel, i)
+        let hi = comp(max_vel, i)
+        if lo < 0.0 { min[i] += std.f32.floor(lo * dt).to_i64() }
+        if hi > 0.0 { max[i] += std.f32.ceil(hi * dt).to_i64() }
+        min[i] = std.num.clamp(min[i], -more, base_res[i] + more)
+        max[i] = std.num.clamp(max[i], -more, base_res[i] + more)
+    }
+}
+
+/// Three cell diagonals, rounded up: how far around an object its box reaches.
+priv const MARGIN: i64 = 6
+
+/// `manta_pos_to_cell`.
+@inline(always)
+priv fn Space.to_cell(s: Space, p: math.Vec3) -> math.Vec3 {
+    let q = mul_point(s.imat, p).sub(s.p0)
+    vec3(q.x * (1.0 / s.cell_size.x), q.y * (1.0 / s.cell_size.y), q.z * (1.0 / s.cell_size.z))
+}
+
+/// An object's mesh in cells, how fast its vertices move, and the cells it can reach.
+priv struct Placed { verts: Vec<math.Vec3>, vel: Vec<math.Vec3>, moving: bool, map: Reached }
+
+/// The start of `emit_from_mesh` and `obstacles_from_mesh`. `old` keeps the vertices for next time.
+priv fn place(s: Settings, d: Space, shape: Shape, mut old: Vec<math.Vec3>, velocity: bool, influence: bool, dt: f32) -> Placed {
+    let n = shape.verts.len()
+    let p = Placed { verts: Vec.with_capacity(n), vel: Vec.filled(if velocity { n } else { 0 }, math.Vec3.ZERO), moving: velocity && old.len() == n, map: Reached.none() }
+    if velocity && !p.moving { old = Vec.filled(n, math.Vec3.ZERO) }
+    let per: f32 = 1.0 / dt
+    let shift = vec3(d.shift[0].to_f32(), d.shift[1].to_f32(), d.shift[2].to_f32())
+    for i in 0..n {
+        let co = d.to_cell(mul_point(shape.matrix, shape.verts[i]))
+        if velocity {
+            let now = co.add(shift)
+            if p.moving { p.vel[i] = now.sub(old[i]).scale(per) }
+            old[i] = now
+        }
+        p.map.insert(co)
+        p.verts.push(co)
+    }
+    clamp_bounds(s, d.base_res, mut p.map.min, mut p.map.max, math.Vec3.ZERO, math.Vec3.ZERO, MARGIN, dt)
+    p.map.fill(velocity, influence)
+    p
+}
+
+/// The 26 directions `update_distances` looks in, of length one.
+priv fn directions() -> Vec<math.Vec3> {
+    let d: [[i32; 3]; 26] = [
+        [1, 0, 0], [0, 1, 0], [0, 0, 1], [-1, 0, 0], [0, -1, 0], [0, 0, -1], [1, 1, 0], [1, -1, 0], [-1, 1, 0], [-1, -1, 0],
+        [1, 0, 1], [1, 0, -1], [-1, 0, 1], [-1, 0, -1], [0, 1, 1], [0, 1, -1], [0, -1, 1], [0, -1, -1], [1, 1, 1], [1, -1, 1],
+        [-1, 1, 1], [-1, -1, 1], [1, 1, -1], [1, -1, -1], [-1, 1, -1], [-1, -1, -1],
+    ]
+    [sim.vec.unit(vec3(v[0].to_f32(), v[1].to_f32(), v[2].to_f32())) for v in d]
+}
+
+/// The diagonal of a cell: no point further away counts as near.
+priv const NEAR: f32 = 1.732
+
+/// `update_distances`: how far a point is from a mesh, negative inside.
+priv fn distance_to(mesh: sim.surface.Surface, dirs: [math.Vec3], p: math.Vec3, thickness: f32, plane: bool, old: f32) -> f32 {
+    let least = PHI_MAX
+    if plane {
+        let reach = if thickness != 0.0 { std.f32.sqrt(NEAR * NEAR + thickness) } else { NEAR }
+        if mesh.closest(p, reach) is .Some(q) { least = -std.f32.abs(p.sub(q.co).length()) }
+    } else {
+        let missed = false
+        let facing: u64 = 0
+        for d in dirs {
+            let .Some(h) = mesh.cast(p, d, PHI_MAX) else {
+                missed = true
+                continue
+            }
+            if d.dot(divided(h.no)) <= 0.0 { facing += 1 }
+            least = sim.vec.min(h.dist, least)
+        }
+        if !missed && facing != dirs.len() { least = -std.f32.abs(least) }
+        if thickness != 0.0 { least -= thickness }
+    }
+    sim.vec.clamp(sim.vec.min(old, least), -PHI_MAX, PHI_MAX)
+}
+
+/// `emit_from_mesh`.
+priv fn emit_from_mesh(s: Settings, d: Space, f: Flow, shape: Shape, mut old: Vec<math.Vec3>, dt: f32) -> Reached {
+    let fs = f.settings
+    let p = place(s, d, shape, mut old, fs.use_initial_velocity, true, dt)
+    if !fs.use_inflow || f.mesh.tris.is_empty() || p.map.numobjs.is_empty() { return p.map }
+    let mesh = sim.surface.Surface.new(p.verts, f.mesh.tris)
+    let normals: Vec<math.Vec3> = if fs.use_initial_velocity && fs.velocity_normal != 0.0 { vertex_normals(p.verts, f.mesh.corners, f.mesh.faces) } else { [] }
+    let dirs = directions()
+    let most = std.num.max(d.base_res[0], std.num.max(d.base_res[1], d.base_res[2])).to_f32()
+    let per_cell = most / largest(d.global_size)
+    let coord = fs.velocity_coord.scale(per_cell * 0.4)
+    let map = p.map.clone()
+    for z in map.min[2]..map.max[2] {
+        for x in map.min[0]..map.max[0] {
+            for y in map.min[1]..map.max[1] {
+                let c = map.at(x, y, z)
+                let at = vec3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+                if fs.flow_behavior != .Outflow { sample_mesh(f, p, mesh, normals, coord, at, c, mut map) }
+                map.distances[c] = distance_to(mesh, dirs, at, fs.surface_distance, fs.use_plane_init, map.distances[c])
+            }
+        }
+    }
+    map
+}
+
+/// `max_fff`.
+priv fn largest(v: math.Vec3) -> f32 { sim.vec.max(sim.vec.max(v.x, v.y), v.z) }
+
+/// `sample_mesh`: how much a cell takes from an object, and which velocity.
+priv fn sample_mesh(f: Flow, p: Placed, mesh: sim.surface.Surface, normals: [math.Vec3], coord: math.Vec3, at: math.Vec3, c: u64, mut map: Reached) {
+    let fs = f.settings
+    let gas = fs.flow_type != .Liquid
+    let volume: f32 = 0.0
+    let strength: f32 = if gas { 0.0 } else { 1.0 }
+    if gas && fs.volume_density != 0.0 {
+        if mesh.cast(at, math.Vec3.X, PHI_MAX) is .Some(h) && h.no.x >= 0.0 && mesh.cast(at, math.Vec3.NEG_X, PHI_MAX) is .Some(_) {
+            volume = fs.volume_density
+        }
+    }
+    if mesh.closest(at, NEAR) is .Some(q) {
+        let t = f.mesh.tris[q.tri]
+        let a = t[0].to_u64()
+        let b = t[1].to_u64()
+        let o = t[2].to_u64()
+        let w = tri_weights(p.verts[a], p.verts[b], p.verts[o], q.co)
+        if gas {
+            strength = if fs.surface_distance != 0.0 {
+                let far = sim.vec.clamp(q.co.sub(at).length() / fs.surface_distance, 0.0, 1.0)
+                sim.cmath.pow(1.0 - far, 0.5)
+            } else { 0.0 }
+            if !f.mesh.weights.is_empty() { strength *= f.mesh.weights[a] * w.x + f.mesh.weights[b] * w.y + f.mesh.weights[o] * w.z }
+        }
+        if !map.velocity.is_empty() && strength != 0.0 {
+            let v = map.velocity[c]
+            if fs.velocity_normal != 0.0 {
+                let no = sim.vec.unit(sim.vec.interp3(normals[a], normals[b], normals[o], w))
+                v = v.add(no.scale(fs.velocity_normal))
+            }
+            if p.moving && fs.velocity_factor != 0.0 { v = v.add(sim.vec.interp3(p.vel[a], p.vel[b], p.vel[o], w).scale(fs.velocity_factor)) }
+            map.velocity[c] = v.add(coord)
+        }
+    }
+    map.influence[c] = sim.vec.max(volume, strength)
+}
+
+/// `emit_from_particles`.
+priv fn emit_from_particles(s: Settings, d: Space, f: Flow, shape: Shape, dt: f32) -> Reached {
+    let fs = f.settings
+    let map = Reached.none()
+    let solid = fs.particle_size * 0.5
+    let smooth: f32 = 0.5
+    let pos: Vec<math.Vec3> = [d.to_cell(p) for p in shape.verts]
+    let vel: Vec<math.Vec3> = [mul_dir(d.imat, v) for v in shape.velocities]
+    for p in pos { map.insert(p) }
+    let margin: i64 = if fs.use_particle_size { std.f32.ceil(solid + smooth).to_i64() } else { 1 }
+    clamp_bounds(s, d.base_res, mut map.min, mut map.max, math.Vec3.ZERO, math.Vec3.ZERO, margin, dt)
+    map.fill(fs.use_initial_velocity, true)
+    if map.numobjs.is_empty() || pos.is_empty() { return map }
+    let moves = fs.use_initial_velocity && !vel.is_empty()
+    if !fs.use_particle_size {
+        for i in 0..pos.len() {
+            let at = Cell.floor(pos[i])
+            if !map.holds(at.x, at.y, at.z) { continue }
+            let c = map.at(at.x, at.y, at.z)
+            map.influence[c] = 1.0
+            if moves { map.velocity[c] = sim.vec.madd(map.velocity[c], vel[i], fs.velocity_factor) }
+        }
+        return map
+    }
+    let tree = sim.kdtree.Tree.new(pos)
+    for z in map.min[2]..map.max[2] {
+        for x in map.min[0]..map.max[0] {
+            for y in map.min[1]..map.max[1] {
+                let c = map.at(x, y, z)
+                let .Some(q) = tree.nearest(vec3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)) else { continue }
+                if !(q.dist < solid + smooth) { continue }
+                map.influence[c] = if q.dist < solid { 1.0 } else { 1.0 - (q.dist - solid) / smooth }
+                if moves { map.velocity[c] = sim.vec.madd(map.velocity[c], vel[q.index.to_u64()], fs.velocity_factor) }
+            }
+        }
+    }
+    map
+}
+
+/// `obstacles_from_mesh`.
+priv fn obstacles_from_mesh(s: Settings, d: Space, f: Obstacle, shape: Shape, mut old: Vec<math.Vec3>, dt: f32) -> Reached {
+    let fs = f.settings
+    let p = place(s, d, shape, mut old, true, false, dt)
+    if !fs.use_effector || f.mesh.tris.is_empty() || p.map.numobjs.is_empty() { return p.map }
+    let mesh = sim.surface.Surface.new(p.verts, f.mesh.tris)
+    let dirs = directions()
+    let map = p.map.clone()
+    for z in map.min[2]..map.max[2] {
+        for x in map.min[0]..map.max[0] {
+            for y in map.min[1]..map.max[1] {
+                let c = map.at(x, y, z)
+                let at = vec3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+                map.distances[c] = distance_to(mesh, dirs, at, fs.surface_distance, fs.use_plane_init, map.distances[c])
+                drag_along(f, p, mesh, at, c, mut map)
+                if map.distances[c] < 0.0 { map.numobjs[c] += 1.0 }
+            }
+        }
+    }
+    map
+}
+
+/// `update_velocities`. Where nothing is near, Blender clears the first cell of the map and not this
+/// one; that slip is kept, because it changes the result.
+priv fn drag_along(f: Obstacle, p: Placed, mesh: sim.surface.Surface, at: math.Vec3, c: u64, mut map: Reached) {
+    let fs = f.settings
+    let near = mesh.closest(at, NEAR)
+    let .Some(q) = near else {
+        map.velocity[0] = math.Vec3.ZERO
+        return
+    }
+    if !p.moving {
+        map.velocity[0] = math.Vec3.ZERO
+        return
+    }
+    let t = f.mesh.tris[q.tri]
+    let a = t[0].to_u64()
+    let b = t[1].to_u64()
+    let o = t[2].to_u64()
+    let v = sim.vec.interp3(p.vel[a], p.vel[b], p.vel[o], tri_weights(p.verts[a], p.verts[b], p.verts[o], q.co))
+    if fs.effector_type == .Collision {
+        map.velocity[c] = v
+        return
+    }
+    v = v.scale(fs.velocity_factor)
+    let old = map.velocity[c]
+    let x = v.abs()
+    let y = old.abs()
+    map.velocity[c] = match fs.guide_mode {
+        .Averaged => old.add(v).scale(0.5),
+        .Override => v,
+        .Minimum => vec3(sim.vec.min(x.x, y.x), sim.vec.min(x.y, y.y), sim.vec.min(x.z, y.z)),
+        .Maximum => vec3(sim.vec.max(x.x, y.x), sim.vec.max(x.y, y.y), sim.vec.max(x.z, y.z)),
+    }
+}
