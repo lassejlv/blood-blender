@@ -74,6 +74,31 @@ int main()
   opaque(WI);
   opaque(d);
   {
+    MicrofacetBsdf b{};
+    b.N = N;
+    b.T = T;
+    b.alpha_x = 0.35f;
+    b.alpha_y = 0.52f;
+    b.ior = 1.5f;
+    bsdf_microfacet_ggx_setup(&b);
+    opaque(b);
+    bench("ggx_eval", [&](int i) __attribute__((noinline)) {
+      float pdf = 0;
+      const auto f = bsdf_microfacet_ggx_eval(r.kg, SC(b), WI, d.wo[i], &pdf);
+      return f.y + pdf;
+    });
+    bench("ggx_sample", [&](int i) __attribute__((noinline)) {
+      float pdf = 0, eta;
+      float2 rough;
+      float3 f = zero_float3(), wo = zero_float3();
+      const int label = bsdf_microfacet_ggx_sample(r.kg, SC(b), N, WI, d.rand[i], &f, &wo, &pdf, &rough, &eta);
+      return label ? f.y + pdf + wo.x : 0.0f;
+    });
+    bench("math_sine", [&](int i) __attribute__((noinline)) {
+      return svm_math(NODE_MATH_SINE, d.wo[i].x, 0, 0);
+    });
+  }
+  {
     auto sd = r.surface(N, N, WI);
     bsdf_sheen_setup(r.kg, sd.get(), one_spectrum(), N, 0.4f);
     ShaderClosure *sc = &sd->closure[0];

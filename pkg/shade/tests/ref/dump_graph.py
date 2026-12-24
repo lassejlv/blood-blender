@@ -27,7 +27,6 @@ def dump(tree, prefix="", out=None, group=None):
     top = out is None
     out = [] if top else out
     links = []
-    ends = {}
 
     def name(node):
         return (prefix + node.name).replace("\t", " ")
@@ -47,6 +46,8 @@ def dump(tree, prefix="", out=None, group=None):
             continue
         out.append("node\t%s\t%s" % (name(n), n.bl_idname))
         for s in n.inputs:
+            if s.type == "STRING":
+                out.append("option\t%s\t%s\t%s" % (name(n), s.identifier, s.default_value))
             if s.type in {"VALUE", "INT", "BOOLEAN", "RGBA", "VECTOR"} and hasattr(s, "default_value"):
                 out.append("in\t%s\t%s\t%s" % (name(n), s.identifier, values(s.default_value)))
         for p in n.bl_rna.properties:
@@ -96,4 +97,4 @@ def dump(tree, prefix="", out=None, group=None):
     if top:
         # Links last: every node exists by then.
         lines = [x for x in out if isinstance(x, str)]
-        return "\n".join(lines + [y for x in out if isinstance(x, list) for y in x]) + "\n"
+        return "\n".join(x.rstrip() for x in lines + [y for x in out if isinstance(x, list) for y in x]) + "\n"

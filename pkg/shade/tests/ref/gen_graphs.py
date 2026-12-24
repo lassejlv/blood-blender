@@ -141,9 +141,10 @@ def render(name, build, smooth=False):
         POINTS.add(points)
         table = [f("m%02d" % i, w) for i, w in enumerate(mw)]
         ref.save("graph_points_" + points, *table, corners(me, table[0], smooth))
-    ref.save("graph_" + name, f("Combined", 3), *[f("t%02d" % i, w) for i, w in enumerate(widths)])
+    if name != "principled_sss":
+        ref.save("graph_" + name, f("Combined", 3), *[f("t%02d" % i, w) for i, w in enumerate(widths)])
     with open(os.path.join(ref.DATA, "graph_%s.txt" % name), "w") as fh:
-        fh.write("# %s %s\n%s" % (points, " ".join(map(str, widths)), text))
+        fh.write("# " + " ".join([points, *map(str, widths)]) + "\n" + text)
     if name == "inputs":
         dg = bpy.context.evaluated_depsgraph_get()
         cam = s.camera
@@ -334,6 +335,13 @@ render("smooth_displacement", displacement, True)
 render("smooth_normal_maps", normal_maps, True)
 render("layers", layers)
 render("smooth_layers", layers, True)
+for dist in ("MICROFIBER", "ASHIKHMIN"):
+    render("sheen_" + dist.lower(), simple("ShaderNodeBsdfSheen", {"distribution": dist}, {"Roughness": "fa", "Color": "Cb"}))
+for comp in ("DIFFUSE", "GLOSSY"):
+    render("toon_" + comp.lower(), simple("ShaderNodeBsdfToon", {"component": comp}, {"Size": "fa", "Smooth": 0.25, "Color": "Cb"}))
+render("ashikhmin", simple("ShaderNodeBsdfAnisotropic", {"distribution": "ASHIKHMIN_SHIRLEY"}, {"Roughness": 0.55, "Anisotropy": "fa", "Color": "Cb"}))
+render("sss_fallback", simple("ShaderNodeSubsurfaceScattering", {"falloff": "BURLEY"}, {"Scale": 0.0, "Color": "Cb"}))
+render("principled_sss", simple("ShaderNodeBsdfPrincipled", {"subsurface_method": "RANDOM_WALK_SKIN"}, {"Subsurface Weight": "fa", "Base Color": "Cb", "Roughness": 0.6}))
 film = {"Thin Film Thickness": 400.0, "Thin Film IOR": 1.4}
 for dist in ("BECKMANN", "GGX", "MULTI_GGX"):
     low = dist.lower()
