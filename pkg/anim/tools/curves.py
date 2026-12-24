@@ -299,4 +299,30 @@ for n in range(60):
         run(bpy.ops.graph.delete, confirm=False)
     after = keys(bag.fcurves[0]) if len(bag.fcurves) else []
     ops.append({"kind": kind, "smooth": fc.auto_smoothing == "CONT_ACCEL" if len(bag.fcurves) else False, "before": before, "args": args, "after": after})
+
+for n in range(60):
+    for old in list(bag.fcurves):
+        bag.fcurves.remove(old)
+    fc = bag.fcurves.new("location", index=0)
+    fc.auto_smoothing = random.choice(["NONE", "CONT_ACCEL"])
+    kind = ["drag", "action_snap", "drag", "drag_keys"][n % 4]
+    area.type = "DOPESHEET_EDITOR" if kind == "action_snap" else "GRAPH_EDITOR"
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    fill(fc, random.randint(2, 9), gap=(0.1, 0.8) if kind == "action_snap" else (0.7, 9), interp=["BEZIER"])
+    for k in fc.keyframe_points:
+        k.co[0] = round(k.co[0]) if kind != "action_snap" else k.co[0]
+        k.handle_left_type, k.handle_right_type = random.choice(HANDLE), random.choice(HANDLE)
+    fc.update()
+    fc.select = True
+    for k in fc.keyframe_points:
+        k.select_control_point = random.random() < 0.4
+        k.select_left_handle, k.select_right_handle = random.random() < 0.4, random.random() < 0.4
+    before, args = keys(fc), []
+    if kind == "action_snap":
+        run(bpy.ops.action.snap, type="NEAREST_FRAME")
+    else:
+        area.spaces[0].show_handles = kind == "drag"
+        args = [float(random.randint(-6, 6)), round(random.uniform(-2, 2), 2)]
+        run(bpy.ops.transform.translate, value=(*args, 0))
+    ops.append({"kind": kind, "smooth": fc.auto_smoothing == "CONT_ACCEL", "before": before, "args": args, "after": keys(fc)})
 dump("curve_ops.json", ops)
