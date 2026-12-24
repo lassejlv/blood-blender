@@ -9,10 +9,12 @@ import bpy
 import drivers
 import items
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sculpt_oracle_support import blender_dna
+
 
 def stored_values(path):
-    sys.path.insert(0, str(Path.home() / "blender-src/tools/modules"))
-    import blendfile
+    blendfile = blender_dna()
     with blendfile.open_blend(str(path)) as f:
         brush, = f.find_blocks_from_code(b"BR")
         return [brush.get(key) for key in (b"size", b"alpha", b"hardness", b"spacing")]

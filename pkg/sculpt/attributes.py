@@ -8,10 +8,12 @@ import sys
 import tempfile
 import struct
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sculpt_oracle_support import blender_dna
+
 
 def set_colors():
-    sys.path.insert(0, str(Path.home() / "blender-src/tools/modules"))
-    import blendfile
+    blendfile = blender_dna()
     with tempfile.TemporaryDirectory() as tmp:
         name = str(Path(tmp, "colors.blend"))
         bpy.ops.wm.save_as_mainfile(filepath=name, copy=True, compress=False, check_existing=False)
@@ -22,8 +24,7 @@ def set_colors():
 
 def seeded_mesh():
     """Set the clock-dependent initial seed only, in an uncompressed input copy."""
-    sys.path.insert(0, str(Path.home() / "blender-src/tools/modules"))
-    import blendfile
+    blendfile = blender_dna()
     with tempfile.TemporaryDirectory() as tmp:
         name = str(Path(tmp, "seed.blend"))
         bpy.ops.wm.save_as_mainfile(filepath=name, copy=True, compress=False, check_existing=False)
