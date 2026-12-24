@@ -11,7 +11,14 @@ def navigation(case, writer):
     with drivers.window_override():
         r = bpy.context.region
         view = bpy.context.space_data.region_3d
+        if case.get("projection") == "CAMERA":
+            bpy.ops.object.camera_add()
+            bpy.context.scene.camera = bpy.context.object
+            bpy.context.space_data.camera = bpy.context.object
+            bpy.context.view_layer.update()
         view.view_perspective = case.get("projection", "PERSP")
+        view.view_camera_roll = case.get("roll", 0)
+        view.use_view_flip_x = case.get("flipped", False)
         # Background mode retains the saved view inverse, even if the quaternion
         # changes. Start at that rotation for steps about the screen X or Z axis.
         view.view_rotation = Quaternion(case.get("rotation", (1, 0, 0, 0)))
@@ -30,6 +37,7 @@ def navigation(case, writer):
                 *view.view_location, view.view_distance, *view.view_rotation,
                 view.view_perspective == "ORTHO", bpy.context.space_data.lens,
                 *view.view_camera_offset, view.view_camera_zoom,
+                view.view_perspective == "CAMERA", view.view_camera_roll, view.use_view_flip_x,
             ]
 
         before = state()
