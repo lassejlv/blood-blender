@@ -23,7 +23,7 @@ NODES = (
     "Bump Wireframe LightFalloff VolumeAbsorption VolumeScatter VolumeCoefficients VolumePrincipled "
     "TexImage TexEnvironment AmbientOcclusion Bevel Raycast "
     "Tangent NormalMap Displacement VectorDisplacement VertexColor VectorTransform TexIES TexSky "
-    "OutputWorld OutputLight OutputMaterial"
+    "OutputWorld OutputLight OutputMaterial BsdfRayPortal"
 ).split()
 
 IES = ROOT / "pkg/shade/tests/data/ies/c_single.ies"
@@ -49,6 +49,8 @@ def setup(kind):
     plane = x.add("cube" if volume or probe else "plane", x.diffuse((0.4, 0.25, 0.15)), size=1.75)
     if probe:
         x.add("cube", x.diffuse((0.0, 0.0, 0.0)), at=(-0.31, 0.24, 1.12), size=0.44)
+    if kind == "BsdfRayPortal":
+        x.add("cube", x.emission((0.31, 0.16, 0.44)), at=(3.0, 0.0, -0.7), size=0.72)
     if kind == "TexImage":
         for v in plane.data.vertices:
             v.co.z = 0.5 * v.co.x - 0.3 * v.co.y
@@ -103,6 +105,13 @@ def configure(owner, kind, props, texels=None, socket=None):
         n.inputs["Distance"].default_value = 0.9
     if kind == "Bevel":
         n.inputs["Radius"].default_value = 0.4
+    if kind == "BsdfRayPortal":
+        pos = t.nodes.new("ShaderNodeCombineXYZ")
+        pos.inputs["X"].default_value = 3.0
+        direction = t.nodes.new("ShaderNodeCombineXYZ")
+        direction.inputs["Z"].default_value = -1.0
+        t.links.new(pos.outputs[0], n.inputs["Position"])
+        t.links.new(direction.outputs[0], n.inputs["Direction"])
     if kind == "Raycast":
         d = t.nodes.new("ShaderNodeCombineXYZ")
         d.inputs["Z"].default_value = -1.0 if n.only_local else 1.0
@@ -256,6 +265,8 @@ if __name__ == "__main__":
                 scene = kind.lower()
             if kind in {"AmbientOcclusion", "Bevel", "Raycast"}:
                 scene = "probes"
+            if kind == "BsdfRayPortal":
+                scene = "portal"
             if scene not in scenes:
                 (inputs / f"{scene}.scene").write_text(x.scene_text())
                 scenes.add(scene)
