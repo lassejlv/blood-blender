@@ -21,8 +21,13 @@ NODES = (
     "BrightContrast HueSaturation Invert RGBToBW RGB Wavelength Normal Fresnel LayerWeight "
     "NewGeometry CameraData LightPath ObjectInfo TexCoord UVMap Mapping CombineColor SeparateColor "
     "Bump Wireframe LightFalloff VolumeAbsorption VolumeScatter VolumeCoefficients VolumePrincipled "
-    "TexImage TexEnvironment AmbientOcclusion Bevel Raycast"
+    "TexImage TexEnvironment AmbientOcclusion Bevel Raycast "
+    "Tangent NormalMap Displacement VectorDisplacement VertexColor VectorTransform TexIES TexSky "
+    "OutputWorld OutputLight OutputMaterial"
 ).split()
+
+IES = ROOT / "pkg/shade/tests/data/ies/c_single.ies"
+COLORS = [[0.1, 0.8, 0.3, 1], [0.5, 0.9, 0.6, 1], [0.9, 0.25, 0.4, 1], [0.3, 0.2, 0.6, 1]]
 
 TEXELS = [
     channel
@@ -48,19 +53,34 @@ def setup(kind):
         for v in plane.data.vertices:
             v.co.z = 0.5 * v.co.x - 0.3 * v.co.y
         plane.data.update()
+    if kind == "VertexColor":
+        paint = plane.data.color_attributes.new(name="Swatch", type="FLOAT_COLOR", domain="POINT")
+        for v, color in zip(paint.data, COLORS):
+            v.color = color
     if volume:
         s.cycles.volume_biased = True
         s.cycles.volume_bounces = 2
     plane.pass_index = 7
-    x.add_light("POINT", 65, at=(-1, 0.6, 1.7), shadow_soft_size=0.24)
+    lamp = x.add_light("POINT", 65, at=(-1, 0.6, 1.7), shadow_soft_size=0.24)
     bpy.context.view_layer.update()
-    return s.world if kind == "Background" else plane.data.materials[0]
+    if kind == "OutputLight":
+        return lamp.data
+    return s.world if kind in {"Background", "OutputWorld"} else plane.data.materials[0]
 
 
 def configure(owner, kind, props, texels=None, socket=None):
     t = owner.node_tree
     t.nodes.clear()
-    world = kind in {"Background", "TexEnvironment"}
+    world = kind in {"Background", "TexEnvironment", "OutputWorld"}
+    if kind.startswith("Output"):
+        for i, target in enumerate(("ALL", props["target"])):
+            output = t.nodes.new("ShaderNode" + kind)
+            output.target = target
+            output.is_active_output = True
+            color = (0.24, 0.65, 0.38, 1) if i else (0.8, 0.16, 0.5, 1)
+            n = x.node(t, "ShaderNodeBackground" if world else "ShaderNodeEmission", Color=color, Strength=0.72)
+            t.links.new(n.outputs[0], output.inputs["Surface"])
+        return dump(t)
     output = t.nodes.new("ShaderNodeOutputWorld" if world else "ShaderNodeOutputMaterial")
     n = t.nodes.new("ShaderNode" + kind)
     for key, value in props.items():
@@ -88,6 +108,35 @@ def configure(owner, kind, props, texels=None, socket=None):
         d.inputs["Z"].default_value = -1.0 if n.only_local else 1.0
         t.links.new(d.outputs[0], n.inputs["Direction"])
         n.inputs["Length"].default_value = 2.5
+    if kind == "VertexColor":
+        n.layer_name = "Swatch"
+    if kind == "NormalMap":
+        n.inputs["Color"].default_value = (0.32, 0.66, 0.93, 1.0)
+        n.inputs["Strength"].default_value = 0.72
+    if kind == "Displacement":
+        n.inputs["Height"].default_value = 0.79
+        n.inputs["Scale"].default_value = 0.42
+    if kind == "VectorDisplacement":
+        n.inputs["Vector"].default_value = (0.57, 0.72, 0.66, 1)
+        n.inputs["Scale"].default_value = 0.63
+    if kind == "VectorTransform":
+        n.inputs["Vector"].default_value = (0.34, 0.52, 0.76)
+    if kind == "TexIES":
+        if n.mode == "INTERNAL":
+            n.ies = bpy.data.texts.new("Photometry")
+            n.ies.write(IES.read_text())
+        else:
+            n.filepath = str(IES)
+        n.inputs["Strength"].default_value = 0.8
+    if kind in {"TexSky", "TexIES"}:
+        coords = t.nodes.new("ShaderNodeTexCoord")
+        mapping = t.nodes.new("ShaderNodeMapping")
+        mapping.inputs["Location"].default_value = (-0.4, -0.3, 0.62)
+        t.links.new(coords.outputs["UV"], mapping.inputs["Vector"])
+        t.links.new(mapping.outputs[0], n.inputs[0])
+    if kind == "TexSky":
+        n.sun_disc = False
+        n.sun_elevation = 0.45
     if kind.startswith("Volume"):
         if kind == "VolumeCoefficients":
             n.inputs["Absorption Coefficients"].default_value = (0.1, 0.15, 0.2)
@@ -163,12 +212,16 @@ def configure(owner, kind, props, texels=None, socket=None):
             for i, v in enumerate(color[:3]):
                 n.inputs[i].default_value = v
         e = t.nodes.new("ShaderNodeBackground" if world else "ShaderNodeEmission")
+        if kind == "VectorTransform":
+            e.inputs["Color"].default_value = (0.31, 0.16, 0.88, 1.0)
         t.links.new(result, e.inputs["Color"])
         result = e.outputs[0]
     t.links.new(result, output.inputs["Surface"])
     graph = dump(t)
     if texels:
         graph += f"option\t{n.name}\timage\t{n.image.name}\n"
+    if kind == "TexIES":
+        graph = graph.replace(str(IES), IES.name)
     return graph
 
 
@@ -215,6 +268,12 @@ if __name__ == "__main__":
                 continue
             extra = {"texels": TEXELS} if kind in {"TexImage", "TexEnvironment"} else {}
             graph = configure(owner, kind, props, **extra)
+            if kind in {"NormalMap", "Tangent", "VectorDisplacement", "VertexColor"}:
+                extra["grid"] = True
+            if kind == "VertexColor":
+                extra["colors"] = COLORS
+            if kind == "TexIES":
+                extra["profile"] = IES.read_text()
             cases.append(dict(feature=key, props=props, graph=graph, scene=f"./inputs/{scene}.scene", **extra))
             if kind == "AmbientOcclusion":
                 props = {"inside": True, "only_local": True, "samples": 7}

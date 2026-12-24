@@ -17,6 +17,8 @@ The live `setting.cycles.bake_type` sweep compares all twelve types at one and f
 
 ## Window and MCP
 
+Normal Map, Tangent and Vector Displacement use the UV map's MikkTSpace basis from `geom`. Color attributes decode byte RGB before interpolation and preserve linear alpha. Output selection prefers a Cycles target to an all-renderers fallback, then the active output. For external IES Texture nodes list the `filepath` values in the render or bake operator's `profiles` array. Internal nodes accept IES text as their `profile` setting.
+
 `use_solid` and `use_sky` control the mesh and world contributions independently. For volumes use `volume_bounces`, `volume_biased`, `volume_step_rate` and `volume_max_steps`. The `world` object accepts `volume_sampling` and `volume_step_size`. The `materials` map accepts `volume_sampling`, `volume_step_rate`, `emission_sampling` and `use_bump_map_correction` by material data name. The five `use_pass_volume_` switches are `direct`, `indirect`, `scatter`, `transmit` and `majorant`. Scatter and transmit expose the RGBE-filtered path guiding buffers, not the raw accumulated radiance.
 
 `render.render` can render a region: set `use_border` and normalized `border_min_x`, `border_max_x`, `border_min_y`, `border_max_y` measured from the lower left. Outside the region the full image and its passes are zero. `use_crop_to_border` instead returns only the rectangle. These are request options, independent of window viewport borders. `use_sample_subset` restricts the full sequence to `sample_offset` and `sample_subset_length`; `use_animated_seed` mixes the frame and subframe into `seed`.
