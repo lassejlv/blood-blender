@@ -18,6 +18,9 @@ Matrices are `[[f32; 4]; 4]`, `m[column][row]`: the bytes of `float[4][4]` in Bl
 | `keyframe.blood` | animrig `fcurve.cc`, `clean_fcurve` in editors `keyframes_general.cc` |
 | `driver.blood` | blenkernel `fcurve_driver.cc` |
 | `expression.blood` | blenlib `expr_pylike_eval.cc` |
+| `action.blood` | animrig `action.cc`, `evaluation.cc`, and `default_channel_group_for_path` in `keyframing.cc` |
+| `nla.blood` | blenkernel `anim_sys.cc`: evaluating a stack, and the values a key needs under it |
+| `nla_edit.blood` | blenkernel `nla.cc`: strips, metas, pushing down, tweak mode |
 
 ## F-curves
 
@@ -48,6 +51,29 @@ An expression is parsed once and evaluated without allocating. It is the subset 
 | `transform_channel`, `rotation_difference`, `location_difference` | the numbers a variable reads from matrices |
 | `Fcurve.evaluate_driven` | the driver's value through the curve |
 
+## Actions and NLA
+
+Text is compared once: a plan maps every curve to a place in a flat array of values, and playing back writes numbers. Make the plan again when curves, slots, tracks or strips came or went.
+
+```blood
+let a = anim.Action {}
+let slot = a.add_slot("OB", "Cube")
+a.insert_key(slot, "location", 2, "", 1.0, 0.0, anim.KeySettings {}, anim.InsertOptions {}, .None)
+let plan = a.plan(slot)
+a.evaluate(plan, 12.5, mut values, mut set)
+```
+
+| Function | What it does |
+|---|---|
+| `Action.add_slot`, `remove_slot`, `duplicate_slot`, `find_slot`, `slot_to_assign` | slots, and the one Blender picks when an action is assigned |
+| `Action.insert_key`, `bag`, `ensure_bag`, `Channelbag.ensure_curve`, `assign_group`, `remove_group` | keys, curves and groups of a slot |
+| `Action.plan`, `evaluate`, `frame_range`, `key_range`, `slot_range` | layers and strips over time |
+| `NlaPlan.new`, `NlaData.paths`, `evaluate`, `remap_time` | an NLA stack; the document describes each path with an `NlaProperty` |
+| `NlaData.key_values` | what to key so that the stack shows the wanted value |
+| `NlaData.push_down`, `enter_tweak`, `exit_tweak`, `validate`, `nla_add_strip`, `nla_make_metas`, ... | editing the stack |
+
+A strip owns its curves; in Blender it refers to them by a number in the action. Blender 5.3 shows neither a second layer nor a layer's mix and influence to Python. The strip tests therefore take their numbers from Blender's own `evaluation_test.cc`, and the mix test from reading `blend_layer_results`.
+
 ## Not ported
 
 - Driver expressions that need Python.
@@ -58,7 +84,7 @@ An expression is parsed once and evaluated without allocating. It is the subset 
 The numbers in `fixtures/` come from the real Blender 5.3.1. To record them again:
 
 ```sh
-~/blender/blender --background --factory-startup --python pkg/anim/tools/math.py   # and curves.py, drivers.py
+~/blender/blender --background --factory-startup --python pkg/anim/tools/math.py   # and curves.py, drivers.py, actions.py, nla.py
 ```
 
 `blood bench pkg/anim` runs the timings.

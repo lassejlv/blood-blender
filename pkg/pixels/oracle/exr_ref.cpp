@@ -226,7 +226,7 @@ static void empty_planes (Level &l, const Header &h, bool deep)
         p.w = l.w / p.xs;
         p.h = l.h / p.ys;
         p.data.resize ((deep ? total : size_t (p.w) * p.h) * size_of (p.type));
-        l.planes.push_back (p);
+        l.planes.push_back (std::move (p));
     }
 }
 
@@ -269,7 +269,7 @@ static std::vector<Part> read_parts (const std::string &path)
             f.setFrameBuffer (deep_buffer_of (l, dw, ptrs));
             f.readPixelSampleCounts (dw.min.y, dw.max.y);
             f.readPixels (dw.min.y, dw.max.y);
-            p.levels.push_back (l);
+            p.levels.push_back (std::move (l));
         } else if (is_tiled (h)) {
             TiledInputPart f (in, i);
             levels_of (f, p.levels);
@@ -287,9 +287,9 @@ static std::vector<Part> read_parts (const std::string &path)
             empty_planes (l, h, false);
             f.setFrameBuffer (buffer_of (l, dw));
             f.readPixels (dw.min.y, dw.max.y);
-            p.levels.push_back (l);
+            p.levels.push_back (std::move (l));
         }
-        out.push_back (p);
+        out.push_back (std::move (p));
     }
     return out;
 }
