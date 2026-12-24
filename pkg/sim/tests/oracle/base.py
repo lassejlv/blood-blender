@@ -66,6 +66,15 @@ for name, sub in (("small", 2), ("large", 4)):
         near = [a.find_nearest(Vector(map(float, x))) for x in q]
         f.add("bvh.near_tri", "i", [h[2] for h in near])
         f.add("bvh.near_co", "f", [h[0][:] for h in near])
+        # The same question to a mesh, which Embree answers: ties go to the lowest triangle.
+        me = bpy.data.meshes.new("a")
+        me.from_pydata(va, [], ta.tolist())
+        mesh = bpy.data.objects.new("a", me)
+        bpy.context.collection.objects.link(mesh)
+        bpy.context.view_layer.update()
+        near = [mesh.closest_point_on_mesh(Vector(map(float, x))) for x in q]
+        f.add("bvh.mesh_tri", "i", [h[3] for h in near])
+        f.add("bvh.mesh_co", "f", [h[1][:] for h in near])
         d = -q / np.linalg.norm(q, axis=1)[:, None]
         rays = [a.ray_cast(Vector(map(float, x)), Vector(map(float, y))) for x, y in zip(q, d)]
         f.add("bvh.dirs", "f", d)  # not unit length in f32: `ray_cast` normalizes them
