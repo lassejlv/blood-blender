@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/nodes/composite/nodes/node_composite_vector_blur.cc
+
+namespace pixels.comp
+
+@derive(Copy)
+pub struct VectorBlurOptions {
+    pub samples: i64 = 32
+    /// How long the shutter is open, in frames.
+    pub shutter: f32 = 0.5
+}
+
+const MOTION_TILE: i64 = 32
+
+@derive(Copy)
+priv struct Motion { x: f32, y: f32 }
+
+@inline(always)
+priv fn Motion.length(m: Motion) -> f32 { (m.x * m.x + m.y * m.y).sqrt() }
+
+@inline(always)
+priv fn Motion.scaled(m: Motion, s: f32) -> Motion { Motion { x: m.x * s, y: m.y * s } }
+
+/// The movement since the frame before, or that to the frame after.
+@inline(always)
+priv fn motion_of(v: simd<f32, 4>, next: bool) -> Motion {
+    if next { Motion { x: std.simd.f32x4.lane(v, 2), y: std.simd.f32x4.lane(v, 3) } }
+    else { Motion { x: std.simd.f32x4.lane(v, 0), y: std.simd.f32x4.lane(v, 1) } }
+}
+
+/// The Vector Blur node. `speed` is a Float4 with the movement in pixels since the frame before and to
+/// the frame after, as render passes hold it, and `z` the depth.
+pub fn vector_blur(image: Result, speed: Result, z: Result, o: VectorBlurOptions) -> Result needs { std.tasks.Tasks } {
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(speed, 1)
+    on.add(z, 2)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    if image.single { return image.to_owned() }
+    let speed_own = prepare(speed, .Float4, domain)
+    let speed = pick(speed_own, speed)
+    let z_own = prepare(z, .Float, domain)
+    let z = pick(z_own, z)
+    let shutter = std.f32.max(0.0, o.shutter) / 2.0
+    let samples = std.num.clamp(o.samples, 1, 256)
+    let most = motion_dilate(motion_tiles(speed), shutter)
+    let out = Result.new(.Color, image.domain, false)
+    let row = out.stride()
+    let w = out.w()
+    let d = out.pixels_mut()
+    let scene = MotionScene { image, speed, z, shutter, samples }
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        for x in 0..w { store_px(mut dst, 4, x, motion_px(scene, most, x, y.to_i64())) }
+    }
+    out
+}
+
+/// compute_max_tile_velocity_cpu: the fastest movement in each tile, before and after apart.
+priv fn motion_tiles(speed: Result) -> Result {
+    if speed.single { return speed.clone() }
+    let size = Size { x: (speed.w() + MOTION_TILE - 1) / MOTION_TILE, y: (speed.h() + MOTION_TILE - 1) / MOTION_TILE }
+    let out = Result.new(.Float4, Domain.of(size), false)
+    for ty in 0..size.y {
+        for tx in 0..size.x {
+            let past = Motion { x: 0.0, y: 0.0 }
+            let next = past
+            for j in 0..MOTION_TILE {
+                for i in 0..MOTION_TILE {
+                    let v = speed.load_extended(tx * MOTION_TILE + i, ty * MOTION_TILE + j)
+                    past = motion_faster(motion_of(v, false), past)
+                    next = motion_faster(motion_of(v, true), next)
+                }
+            }
+            motion_store(mut out, tx, ty, past, next)
+        }
+    }
+    out
+}
+
+priv fn motion_store(mut r: Result, x: i64, y: i64, past: Motion, next: Motion) {
+    let at = (y * r.w() + x).to_u64() * 4
+    r.data[at] = past.x
+    r.data[at + 1] = past.y
+    r.data[at + 2] = next.x
+    r.data[at + 3] = next.y
+}
+
+/// max_velocity
+priv fn motion_faster(a: Motion, b: Motion) -> Motion { if a.x * a.x + a.y * a.y > b.x * b.x + b.y * b.y { a } else { b } }
+
+/// velocity_atomic_max_value: whole pixels of length first, then the position of the tile.
+priv fn motion_rank(m: Motion, x: i64, y: i64) -> u64 {
+    let length = std.f32.min(m.length().ceil(), 16383.0).to_u64()
+    length << 18 | (x & 511).to_u64() << 9 | (y & 511).to_u64()
+}
+
+/// dilate_max_velocity_cpu: takes each tile's movement, over the time that the shutter is open, to the
+/// tiles it passes.
+priv fn motion_dilate(tiles: Result, shutter: f32) -> Result {
+    if tiles.single {
+        let v = tiles.data
+        return Result.value(.Float4, [v[0] * shutter, v[1] * shutter, v[2] * (0.0 - shutter), v[3] * (0.0 - shutter)])
+    }
+    let out = Result.new(.Float4, tiles.domain, false)
+    for y in 0..tiles.h() {
+        for x in 0..tiles.w() {
+            let v = tiles.load(x, y)
+            let past = motion_of(v, false).scaled(shutter)
+            let next = motion_of(v, true).scaled(0.0 - shutter)
+            motion_spread(mut out, x, y, past, past, next)
+            motion_spread(mut out, x, y, next, past, next)
+        }
+    }
+    out
+}
+
+/// The tiles along `path` from tile (x, y): compute_motion_rect and is_inside_motion_line.
+priv fn motion_spread(mut out: Result, x: i64, y: i64, path: Motion, past: Motion, next: Motion) {
+    let length = path.length()
+    let nx = if length != 0.0 { 0.0 - path.y / length } else { 0.0 - path.y }
+    let ny = if length != 0.0 { path.x / length } else { path.x }
+    let (x0, x1) = motion_span(x, path.x, out.w())
+    let (y0, y1) = motion_span(y, path.y, out.h())
+    for ty in y0..y1 + 1 {
+        for tx in x0..x1 + 1 {
+            let away = nx * (x - tx).to_f32() + ny * (y - ty).to_f32()
+            if !(away.abs() < 1.41421356237309504880) { continue }
+            let now = out.load(tx, ty)
+            let own = motion_rank_better(motion_of(now, false), past, tx, ty, x, y)
+            let other = motion_rank_better(motion_of(now, true), next, tx, ty, x, y)
+            motion_store(mut out, tx, ty, own, other)
+        }
+    }
+}
+
+priv fn motion_rank_better(a: Motion, b: Motion, ax: i64, ay: i64, bx: i64, by: i64) -> Motion {
+    if motion_rank(a, ax, ay) > motion_rank(b, bx, by) { a } else { b }
+}
+
+priv fn motion_span(at: i64, move_by: f32, size: i64) -> (i64, i64) {
+    let steps = (move_by.abs() / MOTION_TILE.to_f32()).ceil().to_i64()
+    let end = if move_by > 0.0 { at + steps } else if move_by < 0.0 { at - steps } else { at }
+    (std.num.max(std.num.min(at, end), 0), std.num.min(std.num.max(at, end), size - 1))
+}
+
+@derive(Copy)
+priv struct MotionScene { image: view Result, speed: view Result, z: view Result, shutter: f32, samples: i64 }
+
+@derive(Copy)
+priv struct MotionSum { fg: simd<f32, 4>, bg: simd<f32, 4>, bg_weight: f32, fg_weight: f32, all_weight: f32 }
+
+/// One pixel of motion_blur_cpu.
+priv fn motion_px(s: MotionScene, most: Result, x: i64, y: i64) -> simd<f32, 4> {
+    let u = (x.to_f32() + 0.5) / s.image.w().to_f32()
+    let v = (y.to_f32() + 0.5) / s.image.h().to_f32()
+    let depth = s.z.load1(x, y)
+    let speed = s.speed.load(x, y)
+    // interleaved_gradient_noise
+    let inner = 0.06711056 * x.to_f32() + 0.00583715 * y.to_f32()
+    let outer = 52.9829189 * (inner - inner.floor())
+    let random = outer - outer.floor()
+    let shift = (random * 2.0 - 1.0 * MOTION_TILE.to_f32() * 0.25).to_i64()
+    let fastest = most.load((x + shift) / MOTION_TILE, (y + shift) / MOTION_TILE)
+    let zero = std.simd.f32x4.splat(0.0)
+    let sum = MotionSum { fg: zero, bg: zero, bg_weight: 0.0, fg_weight: 0.0, all_weight: 1.0 }
+    motion_gather(s, u, v, depth, motion_of(speed, false).scaled(s.shutter), motion_of(fastest, false), random, false, mut sum)
+    motion_gather(s, u, v, depth, motion_of(speed, true).scaled(0.0 - s.shutter), motion_of(fastest, true), random, true, mut sum)
+    let w = 1.0 / (50.0 * s.samples.to_f32() * 4.0)
+    let bg = sum.bg + s.image.load(x, y) * std.simd.f32x4.splat(w)
+    let bg_weight = sum.bg_weight + w
+    let center = bg / std.simd.f32x4.splat(bg_weight)
+    let all = std.simd.f32x4.splat(sum.all_weight)
+    let missing = std.f32.clamp(1.0 - (sum.fg_weight + bg_weight) / sum.all_weight, 0.0, 1.0)
+    (sum.fg + bg) / all + center * std.simd.f32x4.splat(missing)
+}
+
+/// gather_blur
+priv fn motion_gather(s: MotionScene, u: f32, v: f32, depth: f32, center: Motion, fastest: Motion, random: f32, next: bool, mut sum: MotionSum) {
+    let center_length = center.length()
+    let length = fastest.length()
+    let path = fastest
+    if length < center_length {
+        length = center_length
+        path = center
+    }
+    if length < 0.5 { return }
+    motion_line(s, u, v, depth, center_length, path, length, random, next, mut sum)
+    if center_length < 0.5 { return }
+    motion_line(s, u, v, depth, center_length, center, center_length, random, next, mut sum)
+}
+
+/// gather_sample along `path`.
+priv fn motion_line(s: MotionScene, u: f32, v: f32, depth: f32, center_length: f32, path: Motion, length: f32, random: f32, next: bool, mut sum: MotionSum) {
+    let w = s.image.w().to_f32()
+    let h = s.image.h().to_f32()
+    let step = 1.0 / s.samples.to_f32()
+    let t = random * step
+    let sign = if next { 0.0 - s.shutter } else { s.shutter }
+    for _ in 0..s.samples {
+        let off = path.scaled(t)
+        let off_length = length * t
+        t += step
+        let su = u - off.x / w
+        let sv = v - off.y / h
+        let motion = motion_of(s.speed.sample_bilinear_extended(su, sv), next).scaled(sign)
+        let motion_length = motion.length()
+        let gap = std.simd.f32x4.lane(s.z.sample_bilinear_extended(su, sv), 0) - depth
+        let color = s.image.sample_bilinear_extended(su, sv)
+        let same_way: f32 = if motion_length < 0.5 || off.x * motion.x + off.y * motion.y > 0.0 { 1.0 } else { 0.0 }
+        let bg = std.f32.clamp(0.5 + 100.0 * gap, 0.0, 1.0) * std.f32.clamp(center_length - off_length + 1.0, 0.0, 1.0) * same_way
+        let fg = std.f32.clamp(0.5 + -100.0 * gap, 0.0, 1.0) * std.f32.clamp(motion_length - off_length + 1.0, 0.0, 1.0) * same_way
+        sum.fg = sum.fg + color * std.simd.f32x4.splat(fg)
+        sum.bg = sum.bg + color * std.simd.f32x4.splat(bg)
+        sum.bg_weight += bg
+        sum.fg_weight += fg
+        sum.all_weight += same_way
+    }
+}

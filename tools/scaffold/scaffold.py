@@ -35,6 +35,8 @@ def f32(x):
 
 
 def f32_blood(x):
+    if x in (float("inf"), float("-inf")):
+        return "std.f32.INFINITY" if x > 0 else "std.f32.NEG_INFINITY"
     text = f32(x)
     if "e" in text and "." not in text:
         text = text.replace("e", ".0e")
@@ -221,10 +223,25 @@ def modifier(kind, options):
     item = bpy.types.Modifier.bl_rna.properties["type"].enum_items[kind]
     name = rna.identifier.removesuffix("Modifier")
     declare(name, own(rna, bpy.types.Modifier), instance, options,
-            head(rna.name, rna.description, "@core.Modifier(id: %s, name: %s)" % (quoted(kind), quoted(item.name))), [
-                "impl core.ModifierType for %s {" % name,
-                "    fn modify(p: Self, c: core.ModifierContext, move m: core.Mesh) -> core.Mesh fails { core.ModifierError } {",
-                "        m", "    }", "}"])
+            head(rna.name, rna.description, "@core.IsModifier(id: %s, name: %s)" % (quoted(kind), quoted(item.name))), [
+                "impl core.ModifierKind for %s {" % name,
+                "    fn modify(p: Self, c: core.ModifierContext, mut m: core.Mesh) fails { core.ModifierError } {",
+                "    }", "}"])
+
+
+def socket_value(s):
+    value = getattr(s, "default_value", None)
+    if isinstance(value, bool):
+        return ".Bool(%s)" % str(value).lower()
+    if isinstance(value, int):
+        return ".Int(%d)" % value
+    if isinstance(value, float):
+        return ".Single(%s)" % f32_blood(value)
+    if isinstance(value, str):
+        return ".Str(%s)" % quoted(value)
+    if hasattr(value, "__len__"):
+        return ".List([%s])" % ", ".join(".Single(%s)" % f32_blood(v) for v in value)
+    return ".None"
 
 
 def node(idname, options):
@@ -233,18 +250,29 @@ def node(idname, options):
     kind = next((t for p, t in trees.items() if idname.startswith(p)), "GeometryNodeTree")
     instance = bpy.data.node_groups.new("scaffold", kind).nodes.new(idname)
     rna = instance.bl_rna
-    sockets = []
-    for side, all_ in (("input", instance.inputs), ("output", instance.outputs)):
-        for s in all_:
-            value = getattr(s, "default_value", None)
-            if hasattr(value, "__len__") and not isinstance(value, str):
-                value = [round(v, 7) for v in value]
-            sockets.append("    // %s %s (%s): %s%s" % (side, quoted(s.identifier), s.name, s.type, "" if value is None else " = %s" % (value,)))
+    def sockets(side):
+        out = []
+        for s in side:
+            kind = {"RGBA": "Rgba"}.get(s.type, camel(s.type))
+            line = "core.Socket { name: %s, identifier: %s, type: .%s" % (quoted(s.name), quoted(s.identifier), kind)
+            if s.identifier == s.name:
+                line = "core.socket(%s, .%s, %s)" % (quoted(s.name), kind, socket_value(s))
+            else:
+                line += ", default_value: %s }" % socket_value(s)
+            out.append("                %s," % line)
+        return out or []
+
+    lines = ["impl core.NodeKind for %s {" % idname, "    fn sockets(p: Self) -> core.Sockets {", "        core.Sockets {",
+             "            inputs: ["] + sockets(instance.inputs) + ["            ],", "            outputs: ["] + sockets(instance.outputs)
+    lines += ["            ],", "        }", "    }"]
+    if not idname.startswith("Shader"):
+        lines += ["    fn run(p: Self, mut c: core.NodeContext) fails { core.NodeError } {", "    }"]
+    lines += ["}"]
     base = next((b for b in type(instance).__mro__[1:] if hasattr(b, "bl_rna")), bpy.types.Node)
     base = bpy.types.Node if base.bl_rna.identifier in ("NodeInternal", "Node") else base
     skip = {p.identifier for p in bpy.types.Node.bl_rna.properties}
     declare(idname, [p for p in rna.properties if p.identifier not in skip], instance, options,
-            head(rna.name, rna.description, "@core.Node(id: %s, name: %s)" % (quoted(idname), quoted(rna.name))), sockets)
+            head(rna.name, rna.description, "@core.IsNode(id: %s, name: %s)" % (quoted(idname), quoted(rna.name))), lines)
 
 
 INSTANCES = {

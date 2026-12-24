@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/dynamicpaint.cc, "Dynamic Paint Step / Baking".
+
+namespace sim.dpaint
+
+const MOVE_PER_FRAME: f32 = 0.05
+const WAVE_TIME: f32 = 1.0 / 24.0
+
+/// What else a frame needs to know.
+pub struct Frame {
+    /// The first frame has no sub-steps.
+    first: bool
+    /// Any brush of this canvas uses its velocity.
+    brush_velocity: bool = false
+    gravity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -9.81 }
+    use_gravity: bool = true
+}
+
+/// `dynamicPaint_calculateFrame` for one brush, or for several with `frame_all`. `moments` has the
+/// brush at each sub-step of the frame, the end of the frame last; one moment on the first frame.
+pub fn Canvas.frame_with(mut c: Canvas, mesh: Mesh, info: Frame, mut fields: [sim.effect.Effector], moments: [Stroke]) requires moments.len() > 0 {
+    c.frame_all(mesh, info, mut fields, moments, 1)
+}
+
+/// `moments` has `brushes` strokes for each sub-step, in the order Blender has the objects. The
+/// fields only pull at dripping paint.
+pub fn Canvas.frame_all(mut c: Canvas, mesh: Mesh, info: Frame, mut fields: [sim.effect.Effector], moments: [Stroke], brushes: u64) {
+    if c.settings.kind == .Displace && c.settings.use_incremental_displace {
+        let m = Mesh { verts: c.displaced(mesh.verts, mesh.normals), normals: mesh.normals.clone(), matrix: mesh.matrix, scale: mesh.scale }
+        c.prepare(m, info.brush_velocity)
+    } else {
+        c.prepare(mesh, info.brush_velocity)
+    }
+    let steps: u64 = if info.first { 1 } else { c.settings.frame_substeps.to_u64() + 1 }
+    for st in 0..steps { c.step(moments[st * brushes..(st + 1) * brushes], info, mut fields, 1.0 / steps.to_f32()) }
+}
+
+/// `dynamicPaint_doStep`.
+priv fn Canvas.step(mut c: Canvas, strokes: [Stroke], info: Frame, mut fields: [sim.effect.Effector], timescale: f32) {
+    c.dry(timescale)
+    for s in strokes {
+        let smudges = c.settings.kind == .Paint && s.brush.use_smudge
+        if smudges {
+            c.smudge = Vec.filled(c.count, sim.vec.Unit { dir: math.Vec3.ZERO, len: 0.0 })
+            if c.neighbour_dist.is_empty() { c.measure_neighbours() }
+        }
+        c.stroke(s, timescale)
+        if smudges {
+            c.drag(s.brush, timescale)
+            c.smudge = []
+        }
+    }
+    if c.adjacency.total == 0 || c.neighbour_dist.is_empty() { return }
+    if c.settings.kind == .Wave { c.move_waves(timescale) }
+    if c.settings.effects() { c.move_paint(info, mut fields, timescale) }
+    if c.settings.kind == .Paint { c.fill_border() }
+}
+
+/// `value_dissolve`.
+priv fn dissolve(v: f32, time: i32, scale: f32, log: bool) -> f32 {
+    if log { v * sim.cmath.pow(MIN_WETNESS, 1.0 / (1.2 * time.to_f32() / scale)) } else { v - 1.0 / time.to_f32() * scale }
+}
+
+/// `dynamic_paint_surface_pre_step_cb`: drying and dissolving.
+priv fn Canvas.dry(mut c: Canvas, timescale: f32) {
+    let time = c.settings.dissolve_speed
+    let log = c.settings.use_dissolve_log
+    if c.settings.use_dissolve && c.settings.kind != .Wave {
+        for v in mut c.values { v = sim.vec.max(dissolve(v, time, timescale, log), 0.0) }
+    }
+    for i in 0..c.paint.len() {
+        let p = c.paint[i]
+        if c.settings.use_drying {
+            if p.wetness >= MIN_WETNESS {
+                let was = p.wetness
+                p.wetness = sim.vec.max(dissolve(was, c.settings.dry_speed, timescale, c.settings.use_dry_log), 0.0)
+                if p.wetness < c.settings.color_dry_threshold {
+                    let left = p.wetness / was
+                    p.dry[3] = sim.vec.clamp(p.dry[3], 0.0, 1.0)
+                    p.wet[3] = sim.vec.clamp(p.wet[3], 0.0, 1.0)
+                    let f = over(p.dry, p.dry[3], p.wet, p.wet[3])
+                    p.wet[3] *= left
+                    // The dry layer takes over what keeps the sum of both the same.
+                    p.dry[3] = (f[3] - p.wet[3]) / (1.0 - p.wet[3])
+                    if p.dry[3] != 0.0 {
+                        for k in 0..3u64 { p.dry[k] = (f[k] * f[3] - p.wet[k] * p.wet[3]) / (p.dry[3] * (1.0 - p.wet[3])) }
+                    }
+                }
+                p.state = .Wet
+            } else if p.state != .Dry {
+                p.dry = over(p.dry, p.dry[3], p.wet, p.wet[3])
+                p.wetness = 0.0
+                p.wet[3] = 0.0
+                p.state = .Dry
+            }
+        }
+        if c.settings.use_dissolve {
+            p.dry[3] = sim.vec.max(dissolve(p.dry[3], time, timescale, log), 0.0)
+            p.wet[3] = sim.vec.max(dissolve(p.wet[3], time, timescale, log), 0.0)
+        }
+        c.paint[i] = p
+    }
+}
+
+/// `mixColors`: mixes `b` into `a` by `ratio`, and gives the new weight.
+priv fn mix_colors(mut a: [f32; 4], a_weight: f32, b: [f32; 4], b_weight: f32, ratio: f32) -> f32 {
+    if b_weight == 0.0 { return a_weight * (1.0 - ratio) }
+    if a_weight == 0.0 {
+        for k in 0..3u64 { a[k] = b[k] }
+        return b_weight * ratio
+    }
+    let w = b_weight / (a_weight + b_weight)
+    let f: f32 = if ratio <= 0.5 { w * (ratio * 2.0) } else {
+        let r: f32 = ratio * 2.0 - 1.0
+        w * (1.0 - r) + r
+    }
+    let g: f32 = 1.0 - f
+    for k in 0..3u64 { a[k] = g * a[k] + f * b[k] }
+    g * a_weight + f * b_weight
+}
+
+@derive(Copy)
+priv struct Pull { to: [Option<u64>; 2], share: [f32; 2] }
+
+/// `surface_determineForceTargetPoints`: the two neighbours that a force moves paint towards.
+priv fn Canvas.pull(c: Canvas, i: u64, force: math.Vec3) -> Pull {
+    let from = c.adjacency.index[i].to_u64()
+    let to = from + c.adjacency.count[i].to_u64()
+    let out = Pull { to: [.None, .None], share: [-1.0, -1.0] }
+    let a: u64 = 0
+    for k in from..to {
+        let d = c.neighbour_dir[k].dot(force)
+        if d > out.share[0] && d > 0.0 {
+            out.share[0] = d
+            out.to[0] = .Some(k)
+            a = k
+        }
+    }
+    if out.share[0] < 0.0 { return out }
+    let first = c.neighbour_dir[a]
+    let b: Option<u64> = .None
+    for k in from..to {
+        if k == a { continue }
+        let d = c.neighbour_dir[k].dot(force)
+        // On the other side of the force from the first one.
+        if d > out.share[1] && c.neighbour_dir[k].dot(first) < out.share[0] && d > 0.0 {
+            out.share[1] = d
+            b = .Some(k)
+        }
+    }
+    out.to[1] = b
+    if b is .Some(k) {
+        let second = c.neighbour_dir[k]
+        let between = sim.cmath.acos(first.dot(second))
+        let tangent = sim.vec.unit(first.cross(second))
+        let lift = force.dot(tangent)
+        let along = sim.vec.unit(sim.vec.madd(force, tangent, -lift))
+        out.share[1] = sim.cmath.acos(sim.vec.clamp(first.dot(along), -1.0, 1.0)) / between
+        out.share[0] = 1.0 - out.share[1]
+        let flat = sim.cmath.acos(sim.vec.clamp(std.f32.abs(lift), 0.0, 1.0)) / std.f32.HALF_PI
+        out.share[0] *= flat
+        out.share[1] *= flat
+    } else {
+        out.share[0] = 1.0 - sim.cmath.acos(out.share[0]) / std.f32.HALF_PI
+    }
+    out
+}
+
+/// `dynamicPaint_doSmudge`.
+priv fn Canvas.drag(mut c: Canvas, b: Brush, timescale: f32) {
+    if c.adjacency.total == 0 { return }
+    let most: f32 = 0.0
+    for s in c.smudge { if most < s.len { most = s.len } }
+    let steps = std.num.clamp(std.f64.ceil(most.to_f64() / c.average_dist * timescale.to_f64()).to_i64(), 0, 12)
+    let scale = b.smudge_strength / steps.to_f32() * timescale
+    for _ in 0..steps {
+        for i in 0..c.count {
+            let s = c.smudge[i]
+            if c.adjacency.is_border[i] || s.len == 0.0 { continue }
+            let t = c.pull(i, s.dir)
+            for k in 0..2u64 {
+                let .Some(n) = t.to[k] else { continue }
+                if !(t.share[k] > 0.0) { continue }
+                let f = t.share[k] * (scale * s.len / c.neighbour_dist[n])
+                if f > b.smudge_strength { f = b.smudge_strength }
+                let p = c.paint[i]
+                let j = c.adjacency.target[n].to_u64()
+                let e = c.paint[j]
+                let _ = mix_colors(mut e.dry, e.dry[3], p.dry, p.dry[3], f)
+                e.dry[3] = e.dry[3] * (1.0 - f) + p.dry[3] * f
+                let _ = mix_colors(mut e.wet, e.wet[3], p.wet, p.wet[3], f)
+                e.wet[3] = e.wet[3] * (1.0 - f) + p.wet[3] * f
+                c.paint[j] = e
+                c.paint[i].wetness *= 1.0 - f
+            }
+        }
+    }
+}
+
+/// `dynamic_paint_prepare_effect_cb`: where paint wants to run, and how hard.
+priv fn Canvas.forces(c: Canvas, info: Frame, mut fields: [sim.effect.Effector]) -> Vec<sim.vec.Unit> {
+    let out: Vec<sim.vec.Unit> = []
+    let w = c.settings.weights
+    for i in 0..c.count {
+        let point = sim.effect.Point { co: c.coords[c.sample_start[i].to_u64()], vel: math.Vec3.ZERO, index: i.to_i64() }
+        let push = sim.effect.Push {}
+        sim.effect.apply(mut fields, [], .Some(w), false, mut point, mut push)
+        let f = push.force
+        if info.use_gravity { f = sim.vec.madd(f, info.gravity, w.gravity * w.all / 10.0) }
+        if !c.velocity.is_empty() {
+            if c.settings.drip_velocity != 0.0 { f = sim.vec.madd(f, c.velocity[i], c.settings.drip_velocity * -1.0) }
+            if !c.prev_velocity.is_empty() && c.settings.drip_acceleration != 0.0 {
+                f = sim.vec.madd(f, c.velocity[i].sub(c.prev_velocity[i]), c.settings.drip_acceleration * -1.0)
+            }
+        }
+        out.push(sim.vec.normalize(f))
+    }
+    out
+}
+
+/// `dynamicPaint_prepareEffectStep` and `dynamicPaint_doEffectStep`.
+priv fn Canvas.move_paint(mut c: Canvas, info: Frame, mut fields: [sim.effect.Effector], timescale: f32) {
+    let force: Vec<sim.vec.Unit> = []
+    let mean: f64 = 0.0
+    if c.settings.use_drip {
+        force = c.forces(info, mut fields)
+        for f in force { mean += f.len.to_f64() }
+        mean /= c.count.to_f64()
+    }
+    let spread: f32 = if c.settings.use_spread { c.settings.spread_speed } else { 0.0 }
+    let shrink: f32 = if c.settings.use_shrink { c.settings.shrink_speed } else { 0.0 }
+    let fastest = sim.vec.max(sim.vec.max(spread, shrink), mean.to_f32())
+    let dist = (c.average_dist * REL_SIZE.to_f64() / c.size.to_f64()).to_f32()
+    let steps = std.num.clamp(std.f32.ceil(1.5 * MOVE_PER_FRAME * fastest / dist * timescale).to_i64(), 1, 20)
+    let wide = c.size / REL_SIZE
+    let t = timescale / steps.to_f32()
+    for _ in 0..steps {
+        if c.settings.use_spread { c.spread(wide * MOVE_PER_FRAME * spread * t) }
+        if c.settings.use_shrink { c.shrink(wide * MOVE_PER_FRAME * shrink * t) }
+        if c.settings.use_drip { c.drip(force, wide * MOVE_PER_FRAME * t / 2.0) }
+    }
+}
+
+priv fn Canvas.spread(mut c: Canvas, scale: f32) {
+    let before = c.paint.clone()
+    for i in 0..c.count {
+        if c.adjacency.is_border[i] { continue }
+        let p = c.paint[i]
+        let n = c.adjacency.count[i]
+        for k in c.adjacency.index[i].to_u64()..(c.adjacency.index[i] + n).to_u64() {
+            let q = before[c.adjacency.target[k].to_u64()]
+            let d = c.neighbour_dist[k]
+            let speed: f32 = if d < scale { 1.0 } else { scale / d }
+            let mix = sim.vec.min(sim.vec.min(q.wetness, p.wetness), 1.0) * 0.25 * c.settings.color_spread_speed
+            if mix != 0.0 { let _ = mix_colors(mut p.wet, p.wet[3], q.wet, q.wet[3], mix) }
+            if q.wetness < p.wetness || q.wetness < MIN_WETNESS { continue }
+            let w = sim.vec.clamp(1.0 / n.to_f32() * sim.vec.min(q.wetness, 1.0) * speed, 0.0, 1.0)
+            p.wetness = p.wetness + w * (q.wetness - p.wetness)
+            let a = mix_colors(mut p.wet, p.wet[3], q.wet, q.wet[3], w)
+            p.wet[3] = a
+        }
+        c.paint[i] = p
+    }
+}
+
+priv fn Canvas.shrink(mut c: Canvas, scale: f32) {
+    let before = c.paint.clone()
+    for i in 0..c.count {
+        if c.adjacency.is_border[i] { continue }
+        let p = c.paint[i]
+        let n = c.adjacency.count[i]
+        for k in c.adjacency.index[i].to_u64()..(c.adjacency.index[i] + n).to_u64() {
+            let q = before[c.adjacency.target[k].to_u64()]
+            let d = c.neighbour_dist[k]
+            let speed: f32 = if d < scale { 1.0 } else { scale / d }
+            if p.dry[3] <= 0.0 && p.wet[3] <= 0.0 && p.wetness <= 0.0 { continue }
+            let a = sim.vec.max((1.0 - q.dry[3]) / n.to_f32() * (p.dry[3] - q.dry[3]) * speed, 0.0)
+            let e = sim.vec.max((1.0 - q.wet[3]) / 8.0 * (p.wet[3] - q.wet[3]) * speed, 0.0)
+            let w = sim.vec.max((1.0 - q.wetness) / 8.0 * (p.wetness - q.wetness) * speed, 0.0)
+            p.dry[3] = sim.vec.max(p.dry[3] - a, 0.0)
+            p.wet[3] = sim.vec.max(p.wet[3] - e, 0.0)
+            p.wetness = sim.vec.max(p.wetness - w, 0.0)
+        }
+        c.paint[i] = p
+    }
+}
+
+/// Blender runs this on several threads from 1000 points on, and then its order varies.
+priv fn Canvas.drip(mut c: Canvas, force: [sim.vec.Unit], scale: f32) {
+    let before = c.paint.clone()
+    for i in 0..c.count {
+        if c.adjacency.is_border[i] { continue }
+        let p = before[i]
+        let wet: f32 = p.wetness - 0.025
+        if wet <= 0.0 { continue }
+        wet = sim.vec.clamp(wet, 0.0, 1.0)
+        let gone: f32 = 0.0
+        let t = c.pull(i, force[i].dir)
+        for k in 0..2u64 {
+            let .Some(n) = t.to[k] else { continue }
+            if !(t.share[k] > 0.0) { continue }
+            let speed = scale * force[i].len / c.neighbour_dist[n]
+            let j = c.adjacency.target[n].to_u64()
+            let e = c.paint[j]
+            let had = e.wetness
+            let f = sim.vec.min(0.5, t.share[k] * sim.vec.min(speed, 1.0) * wet)
+            e.wetness = sim.vec.clamp(e.wetness + f, 0.0, MAX_WETNESS)
+            let a = sim.vec.clamp(f / p.wetness, 0.0, 1.0)
+            let _ = mix_colors(mut e.wet, e.wet[3], p.wet, p.wet[3], a)
+            if p.wet[3] > e.wet[3] {
+                e.wet[3] += a * p.wet[3]
+                if e.wet[3] > p.wet[3] { e.wet[3] = p.wet[3] }
+            }
+            gone += e.wetness - had
+            c.paint[j] = e
+        }
+        c.paint[i].wetness = sim.vec.clamp(c.paint[i].wetness - gone, 0.0, MAX_WETNESS)
+    }
+}
+
+/// `dynamic_paint_border_cb`: pixels around an island take the mean of their neighbours.
+priv fn Canvas.fill_border(mut c: Canvas) {
+    for b in c.adjacency.border {
+        let i = b.to_u64()
+        let n = c.adjacency.count[i]
+        let dry: [f32; 4] = [0.0; 4]
+        let wet: [f32; 4] = [0.0; 4]
+        let wetness: f32 = 0.0
+        for k in c.adjacency.index[i].to_u64()..(c.adjacency.index[i] + n).to_u64() {
+            let q = c.paint[c.adjacency.target[k].to_u64()]
+            for x in 0..3u64 {
+                dry[x] += q.dry[x] * q.dry[3]
+                wet[x] += q.wet[x] * q.wet[3]
+            }
+            dry[3] += q.dry[3]
+            wet[3] += q.wet[3]
+            wetness += q.wetness
+        }
+        let part: f32 = 1.0 / n.to_f32()
+        c.paint[i].dry = mean_color(c.paint[i].dry, dry, part)
+        c.paint[i].wet = mean_color(c.paint[i].wet, wet, part)
+        c.paint[i].wetness = wetness / n.to_f32()
+    }
+}
+
+priv fn mean_color(old: [f32; 4], sum: [f32; 4], part: f32) -> [f32; 4] {
+    let out = old
+    out[3] = 0.0
+    if sum[3] != 0.0 {
+        out[3] = sum[3] * part
+        for x in 0..3u64 { out[x] = sum[x] * (part / out[3]) }
+    }
+    out
+}
+
+/// `dynamicPaint_doWaveStep`.
+priv fn Canvas.move_waves(mut c: Canvas, timescale: f32) {
+    let s = c.settings.wave_speed
+    let slope: f32 = if c.settings.wave_smoothness >= 0.01 { 0.5 / c.settings.wave_smoothness } else { 0.0 }
+    let scale = REL_SIZE / c.size
+    let mean: f64 = 0.0
+    for i in 0..c.count {
+        for k in c.adjacency.index[i].to_u64()..(c.adjacency.index[i] + c.adjacency.count[i]).to_u64() {
+            mean += c.neighbour_dist[k].to_f64()
+        }
+    }
+    mean *= scale.to_f64() / c.adjacency.total.to_f64()
+    let want = (WAVE_TIME * timescale * c.settings.wave_timescale).to_f64() / (mean / s.to_f64() / 3.0)
+    let steps = std.num.clamp(std.f64.ceil(want).to_i64(), 1, 20)
+    let t = timescale / steps.to_f32()
+    let dt = WAVE_TIME * t * c.settings.wave_timescale
+    let least = s * dt * 1.5
+    let damp = sim.cmath.pow(1.0 - c.settings.wave_damping, t * c.settings.wave_timescale)
+    for st in 0..steps {
+        let before = c.waves.clone()
+        for i in 0..c.count {
+            let w = c.waves[i]
+            if w.state == .Obstacle || w.state == .Reflect { continue }
+            let force: f32 = 0.0
+            let dist: f32 = 0.0
+            let height: f32 = 0.0
+            let inner: f32 = 0.0
+            let n: u64 = 0
+            let n_inner: u64 = 0
+            for k in c.adjacency.index[i].to_u64()..(c.adjacency.index[i] + c.adjacency.count[i]).to_u64() {
+                let d = c.neighbour_dist[k] * scale
+                let j = c.adjacency.target[k].to_u64()
+                let q = before[j]
+                if d == 0.0 || q.state == .Obstacle || q.state == .Reflect { continue }
+                if d < least { d = least }
+                dist += d
+                n += 1
+                if !c.adjacency.on_edge[j] {
+                    inner += q.height
+                    n_inner += 1
+                }
+                force += (q.height - w.height) / (d * d)
+                height += q.height
+            }
+            dist = if n > 0 { dist / n.to_f32() } else { 0.0 }
+            if c.settings.use_wave_open_border && c.adjacency.on_edge[i] {
+                // A made-up height lets the wave run out of the mesh.
+                inner = if n_inner > 0 { inner / n_inner.to_f32() } else { 0.0 }
+                w.height = (dt * s * inner + w.height * dist) / (dist + dt * s)
+            } else {
+                if dist != 0.0 { force += (0.0 - w.height) * c.settings.wave_spring / (dist * dist) / 2.0 }
+                w.velocity += force * dt * s * s
+                w.velocity *= damp
+                w.height += w.velocity * dt
+                if slope != 0.0 && dist != 0.0 {
+                    let most = slope * dist
+                    let off: f32 = if n > 0 { height / n.to_f32() - w.height } else { 0.0 }
+                    if off > most { w.height += off - most } else if off < -most { w.height += off + most }
+                }
+            }
+            if st == steps - 1 {
+                if w.state == .None { w.brush = 0.0 }
+                w.state = .None
+            }
+            c.waves[i] = w
+        }
+    }
+}

@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Radiance pictures (.hdr).
+// Ported from Blender 5.3.1: source/blender/imbuf/intern/format_hdr.cc, and from OpenImageIO 3.1.16:
+// src/hdr.imageio/hdrinput.cpp and hdroutput.cpp.
+// Copyright Contributors to the OpenImageIO project. Apache-2.0.
+
+namespace pixels.hdr
+
+/// How the rows and columns of the file lie in the picture, numbered as TIFF and Exif number them.
+/// 1 is the usual `-Y h +X w`. Blender reads the number and leaves the pixels as they are stored.
+pub struct Picture {
+    pub image: pixels.raster.Image
+    pub orientation: u64
+    /// The product of the EXPOSURE lines is not applied, as in Blender; this is the last one, or 1.
+    pub exposure: f32
+}
+
+@derive(Copy)
+priv struct Header { w: u64, h: u64, orientation: u64, exposure: f32, data: u64 }
+
+pub fn is_hdr(b: [u8]) -> bool { b.len() >= 2 && b[0] == '#' && b[1] == '?' }
+
+/// The end of the line that starts at `at`, its newline included. A line longer than 128 bytes is cut
+/// there, and the rest is read as the next one.
+priv fn line_end(b: [u8], at: u64) -> u64 fails { pixels.raster.Error } {
+    if at >= b.len() { fail .Truncated }
+    let end = std.num.min(at + 128, b.len())
+    let i = at
+    while i < end {
+        i += 1
+        if b[i - 1] == '\n' { return i }
+    }
+    end
+}
+
+/// The line without the carriage return a DOS file has before its newline.
+priv fn line_at(b: [u8], at: u64, end: u64) -> [u8] {
+    if end >= at + 2 && b[end - 1] == '\n' && b[end - 2] == '\r' { return b[at..end - 2] }
+    if b[end - 1] == '\n' { return b[at..end - 1] }
+    b[at..end]
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn skip_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_space(b[i]) { i += 1 }
+    i
+}
+
+/// Where `b` goes on after `word`, spaces before it skipped.
+priv fn after(b: [u8], from: u64, word: [u8]) -> Option<u64> {
+    let i = skip_space(b, from)
+    if b.len() - i < word.len() || b[i..i + word.len()] != word { return .None }
+    .Some(i + word.len())
+}
+
+priv fn number(b: [u8], from: u64) -> Option<(u64, u64)> {
+    let i = skip_space(b, from)
+    if i < b.len() && b[i] == '+' { i += 1 }
+    let start = i
+    let n: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        n = std.num.min(n * 10 + (b[i] - '0').to_u64(), 1 << 32)
+        i += 1
+    }
+    if i == start { .None } else { .Some((n, i)) }
+}
+
+priv fn size_line(b: [u8], first: [u8], second: [u8]) -> Option<(u64, u64)> {
+    let .Some(i) = after(b, 0, first) else { return .None }
+    let .Some((h, j)) = number(b, i) else { return .None }
+    let .Some(k) = after(b, j, second) else { return .None }
+    let .Some((w, _)) = number(b, k) else { return .None }
+    .Some((w, h))
+}
+
+priv fn read_header(b: [u8]) -> Header fails { pixels.raster.Error } {
+    if !is_hdr(b) { fail .NotThisFormat }
+    let at = line_end(b, 0)?
+    let found = false
+    let exposure: f32 = 1.0
+    let blank = for _ in 0u64..101 {
+        let end = line_end(b, at)?
+        let line = line_at(b, at, end)
+        let whole = b[end - 1] == '\n'
+        at = end
+        if line.is_empty() && whole {
+            break true
+        }
+        if whole && line == b"FORMAT=32-bit_rle_rgbe" { found = true }
+        if after(line, 0, b"EXPOSURE=") is .Some(i) {
+            exposure = std.num.parse_f32_bytes(std.bytes.trim_ascii(line[i..])) ?? exposure
+        }
+    } else {
+        false
+    }
+    if !found { fail .Unsupported("no FORMAT=32-bit_rle_rgbe line") }
+    if !blank { fail .Malformed("no blank line after the header") }
+    let end = line_end(b, at)?
+    let line = line_at(b, at, end)
+    let ways = [
+        (b"-Y", b"+X"), (b"-Y", b"-X"), (b"+Y", b"-X"), (b"+Y", b"+X"), (b"+X", b"-Y"), (b"+X", b"+Y"), (b"-X", b"+Y"),
+        (b"-X", b"-Y"),
+    ]
+    for i in 0..ways.len() {
+        if size_line(line, ways[i].0, ways[i].1) is .Some((w, h)) {
+            if w == 0 || h == 0 || w > 65535 || h > 65535 { fail .Malformed("image size") }
+            return Header { w, h, orientation: i + 1, exposure, data: end }
+        }
+    }
+    fail .Malformed("no image size")
+}
+
+/// 2 to the power `e - 136` for the exponent byte `e`, in the decimals OpenImageIO has them: some are one
+/// unit in the last place away from the power itself, and Blender shows that difference.
+const SCALE: [f32; 256] = [
+    1.1479437e-41, 2.2958874e-41, 4.5917748e-41, 9.1835496e-41, 1.8367099e-40, 3.6734198e-40, 7.3468397e-40, 1.4693679e-39,
+    2.9387359e-39, 5.8774718e-39, 1.1754944e-38, 2.3509887e-38, 4.7019774e-38, 9.4039548e-38, 1.880791e-37, 3.7615819e-37,
+    7.5231638e-37, 1.5046328e-36, 3.0092655e-36, 6.0185311e-36, 1.2037062e-35, 2.4074124e-35, 4.8148249e-35, 9.6296497e-35,
+    1.9259299e-34, 3.8518599e-34, 7.7037198e-34, 1.540744e-33, 3.0814879e-33, 6.1629758e-33, 1.2325952e-32, 2.4651903e-32,
+    4.9303807e-32, 9.8607613e-32, 1.9721523e-31, 3.9443045e-31, 7.8886091e-31, 1.5777218e-30, 3.1554436e-30, 6.3108872e-30,
+    1.2621774e-29, 2.5243549e-29, 5.0487098e-29, 1.009742e-28, 2.0194839e-28, 4.0389678e-28, 8.0779357e-28, 1.6155871e-27,
+    3.2311743e-27, 6.4623485e-27, 1.2924697e-26, 2.5849394e-26, 5.1698788e-26, 1.0339758e-25, 2.0679515e-25, 4.1359031e-25,
+    8.2718061e-25, 1.6543612e-24, 3.3087225e-24, 6.6174449e-24, 1.323489e-23, 2.646978e-23, 5.2939559e-23, 1.0587912e-22,
+    2.1175824e-22, 4.2351647e-22, 8.4703295e-22, 1.6940659e-21, 3.3881318e-21, 6.7762636e-21, 1.3552527e-20, 2.7105054e-20,
+    5.4210109e-20, 1.0842022e-19, 2.1684043e-19, 4.3368087e-19, 8.6736174e-19, 1.7347235e-18, 3.469447e-18, 6.9388939e-18,
+    1.3877788e-17, 2.7755576e-17, 5.5511151e-17, 1.110223e-16, 2.220446e-16, 4.4408921e-16, 8.8817842e-16, 1.7763568e-15,
+    3.5527137e-15, 7.1054274e-15, 1.4210855e-14, 2.8421709e-14, 5.6843419e-14, 1.1368684e-13, 2.2737368e-13, 4.5474735e-13,
+    9.094947e-13, 1.8189894e-12, 3.6379788e-12, 7.2759576e-12, 1.4551915e-11, 2.910383e-11, 5.8207661e-11, 1.1641532e-10,
+    2.3283064e-10, 4.6566129e-10, 9.3132257e-10, 1.8626451e-9, 3.7252903e-9, 7.4505806e-9, 1.4901161e-8, 2.9802322e-8,
+    5.9604645e-8, 1.1920929e-7, 2.3841858e-7, 4.7683716e-7, 9.5367432e-7, 1.9073486e-6, 3.8146973e-6, 7.6293945e-6,
+    1.5258789e-5, 3.0517578e-5, 6.1035156e-5, 0.00012207031, 0.00024414062, 0.00048828125, 0.0009765625, 0.001953125,
+    0.00390625, 0.0078125, 0.015625, 0.03125, 0.0625, 0.125, 0.25, 0.5,
+    1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0,
+    256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0,
+    65536.0, 131072.0, 262144.0, 524288.0, 1048576.0, 2097152.0, 4194304.0, 8388608.0,
+    16777216.0, 33554432.0, 67108864.0, 1.3421773e8, 2.6843546e8, 5.3687091e8, 1.0737418e9, 2.1474836e9,
+    4.2949673e9, 8.5899346e9, 1.7179869e10, 3.4359738e10, 6.8719477e10, 1.3743895e11, 2.7487791e11, 5.4975581e11,
+    1.0995116e12, 2.1990233e12, 4.3980465e12, 8.796093e12, 1.7592186e13, 3.5184372e13, 7.0368744e13, 1.4073749e14,
+    2.8147498e14, 5.6294995e14, 1.1258999e15, 2.2517998e15, 4.5035996e15, 9.0071993e15, 1.8014399e16, 3.6028797e16,
+    7.2057594e16, 1.4411519e17, 2.8823038e17, 5.7646075e17, 1.1529215e18, 2.305843e18, 4.611686e18, 9.223372e18,
+    1.8446744e19, 3.6893488e19, 7.3786976e19, 1.4757395e20, 2.9514791e20, 5.9029581e20, 1.1805916e21, 2.3611832e21,
+    4.7223665e21, 9.444733e21, 1.8889466e22, 3.7778932e22, 7.5557864e22, 1.5111573e23, 3.0223145e23, 6.0446291e23,
+    1.2089258e24, 2.4178516e24, 4.8357033e24, 9.6714066e24, 1.9342813e25, 3.8685626e25, 7.7371252e25, 1.547425e26,
+    3.0948501e26, 6.1897002e26, 1.23794e27, 2.4758801e27, 4.9517602e27, 9.9035203e27, 1.9807041e28, 3.9614081e28,
+    7.9228163e28, 1.5845633e29, 3.1691265e29, 6.338253e29, 1.2676506e30, 2.5353012e30, 5.0706024e30, 1.0141205e31,
+    2.028241e31, 4.0564819e31, 8.1129638e31, 1.6225928e32, 3.2451855e32, 6.4903711e32, 1.2980742e33, 2.5961484e33,
+    5.1922969e33, 1.0384594e34, 2.0769187e34, 4.1538375e34, 8.307675e34, 1.661535e35, 3.32307e35, 6.64614e35,
+]
+
+/// Blender runs with denormal floats flushed to zero.
+@inline(always)
+priv fn flush(x: f32) -> f32 { if x < std.f32.MIN_POSITIVE { 0.0 } else { x } }
+
+@inline(always)
+priv fn put_float(mut out: [f32], at: u64, r: u8, g: u8, b: u8, e: u8) {
+    if e != 0 {
+        let f = flush(SCALE[e.to_u64()])
+        out[at] = flush(r.to_f32() * f)
+        out[at + 1] = flush(g.to_f32() * f)
+        out[at + 2] = flush(b.to_f32() * f)
+    }
+}
+
+/// One scanline without the new run lengths. A pixel of (1, 1, 1, n) repeats the one before it n
+/// times, a second one in a row n * 256 times, and so on: the run lengths of Radiance before 1991.
+/// OpenImageIO, and Blender with it, takes those for colours; no file it reads well has them, because
+/// the largest mantissa of a colour is at least 128.
+priv fn read_flat(b: [u8], from: u64, w: u64, mut out: [f32], row: u64) -> u64 fails { pixels.raster.Error } {
+    let at = from
+    let x: u64 = 0
+    let shift: u64 = 0
+    while x < w {
+        if at + 4 > b.len() { fail .Truncated }
+        if b[at] == 1 && b[at + 1] == 1 && b[at + 2] == 1 {
+            if x == 0 || shift > 24 { fail .Malformed("a run without a pixel before it") }
+            let run = b[at + 3].to_u64() << shift.to_u8()
+            if run > w - x { fail .Malformed("a run past the end of the line") }
+            let p = row + (x - 1) * 3
+            for i in 0..run * 3 { out[row + x * 3 + i] = out[p + i % 3] }
+            x += run
+            shift += 8
+        } else {
+            put_float(mut out, row + x * 3, b[at], b[at + 1], b[at + 2], b[at + 3])
+            x += 1
+            shift = 0
+        }
+        at += 4
+    }
+    at
+}
+
+/// Unpacks the four planes of a scanline into `planes`.
+priv fn read_planes(b: [u8], from: u64, w: u64, mut planes: [u8]) -> u64 fails { pixels.raster.Error } {
+    let at = from
+    for c in 0u64..4 {
+        let x = c * w
+        let end = x + w
+        while x < end {
+            if at + 2 > b.len() { fail .Truncated }
+            let n = b[at].to_u64()
+            if n > 128 {
+                let run = n - 128
+                if run > end - x { fail .Malformed("a run past the end of the line") }
+                let v = b[at + 1]
+                for i in x..x + run { planes[i] = v }
+                x += run
+                at += 2
+            } else {
+                if n == 0 || n > end - x { fail .Malformed("bad scanline data") }
+                if n > b.len() - at - 1 { fail .Truncated }
+                for i in 0..n { planes[x + i] = b[at + 1 + i] }
+                x += n
+                at += 1 + n
+            }
+        }
+    }
+    at
+}
+
+priv fn planes_to_row(planes: [u8], w: u64, mut out: [f32], row: u64) {
+    let r = planes[0..w]
+    let g = planes[w..2 * w]
+    let b = planes[2 * w..3 * w]
+    let e = planes[3 * w..4 * w]
+    for x in 0..w { put_float(mut out, row + x * 3, r[x], g[x], b[x], e[x]) }
+}
+
+/// Reads a Radiance picture into three float channels. Blender takes the colours for scene linear
+/// Rec.709 and adds an alpha of 1 that counts as premultiplied.
+pub fn read(b: [u8]) -> Picture fails { pixels.raster.Error } {
+    let head = read_header(b)?
+    let w = head.w
+    let h = head.h
+    let count = pixels.raster.sample_count(w, h, 3, 4)?
+    if b.len() - head.data < h * 4 { fail .Truncated }
+    let data: Vec<f32> = Vec.filled(count, 0.0)
+    let planes: Vec<u8> = Vec.filled(w * 4, 0)
+    let at = head.data
+    for y in 0..h {
+        let row = (h - 1 - y) * w * 3
+        let packed = w >= 8 && w <= 0x7fff && at + 4 <= b.len() && b[at] == 2 && b[at + 1] == 2 && b[at + 2] < 128
+        if packed {
+            if (b[at + 2].to_u64() << 8 | b[at + 3].to_u64()) != w { fail .Malformed("wrong scanline width") }
+            at = read_planes(b, at + 4, w, mut planes)?
+            planes_to_row(planes, w, mut data, row)
+        } else {
+            at = read_flat(b, at, w, mut data, row)?
+        }
+    }
+    let samples = pixels.raster.Samples.Float(pixels.Buffer.from_data(w, h, 3, move data))
+    Picture {
+        image: pixels.raster.Image { samples, premultiplied: true, linear: true },
+        orientation: head.orientation,
+        exposure: head.exposure,
+    }
+}
+
+/// A float cut to an integer and then to its low byte, as C does it on x86: 0 when it does not fit 32 bits.
+@inline(always)
+priv fn low_byte(x: f32) -> u8 {
+    if x > -2147483648.0 && x < 2147483648.0 { x.to_i32().to_u8() } else { 0 }
+}
+
+/// The exponent of `frexpf`: `v` is a fraction from 0.5 to 1 times 2 to this power.
+@inline(always)
+priv fn exponent(v: f32) -> i32 { ((v.to_bits() >> 23) & 255).to_i32() - 126 }
+
+/// The shared exponent bytes of a colour: red, green, blue, exponent.
+@inline(always)
+pub fn encode(r: f32, g: f32, b: f32) -> [u8; 4] {
+    let v = r
+    if g > v { v = g }
+    if b > v { v = b }
+    if v.to_f64() < 1e-32 { return [0, 0, 0, 0] }
+    if !(v < std.f32.INFINITY) { return [0, 0, 0, 128] }
+    let e = exponent(v)
+    let mantissa = std.f32.from_bits(v.to_bits() & 0x7f_ffff | 126 << 23)
+    let k = mantissa * 256.0 / v
+    [low_byte(r * k), low_byte(g * k), low_byte(b * k), (e + 128).to_u8()]
+}
+
+/// Run lengths of one plane: runs of 4 to 127 equal bytes, and stretches of up to 128 others.
+priv fn pack_plane(d: [u8], mut out: Vec<u8>) {
+    let n = d.len()
+    let cur: u64 = 0
+    while cur < n {
+        let start = cur
+        let run: u64 = 0
+        let before: u64 = 0
+        while run < 4 && start < n {
+            start += run
+            before = run
+            run = 1
+            while start + run < n && run < 127 && d[start] == d[start + run] { run += 1 }
+        }
+        if before > 1 && before == start - cur {
+            out.push(128 + before.to_u8())
+            out.push(d[cur])
+            cur = start
+        }
+        while cur < start {
+            let some = std.num.min(start - cur, 128)
+            out.push(some.to_u8())
+            out.push_bytes(d[cur..cur + some])
+            cur += some
+        }
+        if run >= 4 {
+            out.push(128 + run.to_u8())
+            out.push(d[start])
+            cur += run
+        }
+    }
+}
+
+/// Writes the first three channels of an image (one channel is repeated) as Blender does: the short
+/// `#?RADIANCE` header, new run lengths from 8 to 32767 pixels wide, flat pixels otherwise.
+pub fn write(image: pixels.Buffer) -> Vec<u8> {
+    let w = image.w
+    let h = image.h
+    let n = image.channels
+    let out: Vec<u8> = []
+    out.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y $h +X $w\n")
+    let green: u64 = if n >= 3 { 1 } else { 0 }
+    let blue: u64 = if n >= 3 { 2 } else { 0 }
+    let planes: Vec<u8> = Vec.filled(w * 4, 0)
+    for y in 0..h {
+        let row = image.row(h - 1 - y)
+        let packed = w >= 8 && w <= 0x7fff
+        if packed {
+            out.push(2)
+            out.push(2)
+            out.push((w >> 8).to_u8())
+            out.push(w.to_u8())
+            for x in 0..w {
+                let p = encode(row[x * n], row[x * n + green], row[x * n + blue])
+                planes[x] = p[0]
+                planes[w + x] = p[1]
+                planes[2 * w + x] = p[2]
+                planes[3 * w + x] = p[3]
+            }
+            for c in 0u64..4 { pack_plane(planes.view_of()[c * w..(c + 1) * w], mut out) }
+        } else {
+            for x in 0..w {
+                let p = encode(row[x * n], row[x * n + green], row[x * n + blue])
+                for v in p { out.push(v) }
+            }
+        }
+    }
+    out
+}

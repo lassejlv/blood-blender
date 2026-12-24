@@ -26,15 +26,20 @@ f.save("scene.blend", .Zstd)?
 | Add and remove | `File.add`, `add_raw`, `add_id`, `remove`, `append`, `insert_after`, `unlink` | `listbase.cc` |
 | Remap pointers | `File.renumber` gives every block an address of its own; `Dna.pointers`, `File.pointer_arrays` | `PointersInDNA` in `dna_genfile.cc`, `writefile.cc` |
 
+| Convert old structs | `File.convert` gives every struct the layout of 5.3.1; `current_dna`, `current_dna_bytes` | `DNA_struct_get_compareflags`, `DNA_reconstruct_info_create`, `DNA_struct_reconstruct` in `dna_genfile.cc`, `read_struct` in `readfile.cc` |
+| Compare files | `diff` pairs data-blocks by name and pointers by what they lead to | |
+
 Every way a file can be broken is a `BlendError`; `.text()` says it in a sentence.
 
-`blood run blendfile.cli.main -- info FILE..` shows a file. `dump` reads every field, `check` compares the bytes after writing, `pack` and `renumber` write a new file.
+`blood run blendfile.cli.main -- info FILE..` shows a file. `dump` reads every field, `check` compares the bytes after writing, `diff A B` says what differs between two files, `pack` and `renumber` write a new file.
 
 ## Proof
 
 - `fixtures/everything.blend` is made by the real 5.3.1 (`tools/make_fixtures.py`). Its own Python writes down 7,378 values with their place in the file, and the tests compare them exactly, without a tolerance.
 - All 2,155 `.blend` files of Blender's own tests were tried. 2,114 (2.55 to 5.4) read, with every field of every struct, and give the same bytes when written. The other 41 are 31 big endian files, which 5.3.1 does not read either, and 10 that are damaged on purpose.
 - After `renumber` every address in a file is another. `tools/compare.py` lets the real Blender open both files and compares all its Python can see: 302,168 values of `everything.blend`, none differ. The same for 298 of 300 files picked at random from Blender's tests; one of the others is big endian, and one makes Blender itself crash under that script.
+- `old_279_32.blend` and `old_279_64.blend` are made by Blender 2.79b, built for 32 and 64 bit (`tools/make_old.py`). After `convert` they hold the 205 values each that 5.3.1 sees when it opens them, in fields that no upgrade touches.
+- `diff` after `convert` ran over 2,089 of Blender's test files and what 5.3.1 makes of them (open and save), without a failure or a trap. What differs is the work of the upgrades.
 - Damaged bytes and files that are cut off fail and never trap (`damaged bytes never trap`, run with 3,000 seeds).
 
 One mesh of 2.25 million vertices and 3,000 objects, 222 MB, on a shared cloud machine with four cores. Blender's time includes building its scene, so this only says that reading is not the slow part:
@@ -47,7 +52,7 @@ One mesh of 2.25 million vertices and 3,000 objects, 222 MB, on a shared cloud m
 
 ## Not here yet
 
-- Converting structs to the layout of 5.3.1, and the upgrades of `versioning_*.cc`. The names are those of 5.3.1 already, the content is as the old file has it.
+- The upgrades of `versioning_*.cc`. After `convert` the layout is that of 5.3.1 and new fields are zero.
 - Reading linked libraries. `LI` and `ID` blocks are there, the files behind them are not opened.
 - The checks of meaning that Blender does while it links, such as a modifier block that is too short for its type.
 - Big endian files are refused, as in 5.3.1.

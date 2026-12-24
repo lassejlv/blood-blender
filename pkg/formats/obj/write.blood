@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/source/blender/io/wavefront_obj/exporter: obj_exporter.cc,
+// obj_export_mesh.cc, obj_export_nurbs.cc and obj_export_file_writer.cc.
+
+namespace formats.obj
+
+/// The options of `wm.obj_export`, with its defaults. Modifiers and animation are up to the caller,
+/// which passes the scene as it should be written.
+pub struct Export {
+    pub forward: formats.Axis = .NegZ
+    pub up: formats.Axis = .Y
+    pub scale: f32 = 1.0
+    pub selected_only: bool = false
+    pub apply_transform: bool = true
+    pub uvs: bool = true
+    pub normals: bool = true
+    pub colors: bool = false
+    pub materials: bool = true
+    pub pbr: bool = false
+    pub triangulate: bool = false
+    pub nurbs: bool = false
+    pub paths: formats.PathMode = .Auto
+    pub object_groups: bool = false
+    pub material_groups: bool = false
+    pub vertex_groups: bool = false
+    pub smooth_groups: bool = false
+    pub smooth_bits: bool = false
+    /// Named in the first line of the files.
+    pub program: str = "Blender 5.3.1"
+    /// The document the scene comes from, named in the material library.
+    pub source: str = ""
+}
+
+/// A mesh with the numbers its lines need.
+struct Ready {
+    node: u64
+    mesh: u64
+    /// The triangulated copy, when there is one.
+    own: Option<formats.Mesh>
+    place: formats.Place
+    mirrored: bool
+    normals: Vec<math.Vec3> = []
+    corner_normal: Vec<u32> = []
+    uvs: Vec<math.Vec2> = []
+    corner_uv: Vec<u32> = []
+    order: Vec<u32> = []
+    groups: Vec<u32> = []
+    face_groups: Vec<u32> = []
+    loose: Vec<u32> = []
+    first_vertex: u64 = 0
+    first_uv: u64 = 0
+    first_normal: u64 = 0
+}
+
+/// Lines are made in blocks of this many, each on its own thread.
+const BLOCK: u64 = 32_768
+
+/// Writes the scene as OBJ text, a piece at a time, until `sink` answers false. `library` is the name of the MTL file the text
+/// refers to. Answers the materials for `put_library`.
+pub fn write(s: formats.Scene, o: Export, library: str, sink: [u8] -> bool) -> Vec<Mtl> needs { std.tasks.Tasks } fails { formats.Bad } {
+    let world = s.world()
+    let used: Vec<Option<u32>> = Vec.filled(s.materials.len(), .None)
+    let list: Vec<Mtl> = []
+    let picked: Vec<u64> = []
+    let curves: Vec<u64> = []
+    for i in 0..s.nodes.len() {
+        if !s.nodes[i].visible || (o.selected_only && !s.nodes[i].selected) { continue }
+        match s.nodes[i].data {
+            .Mesh(m) => {
+                if m.to_u64() >= s.meshes.len() { fail formats.bad("OBJ", i, "node ${s.nodes[i].name} names a mesh that does not exist") }
+                check(s.meshes[m.to_u64()])?
+                picked.push(i)
+            },
+            .Curves(c) => if o.nurbs && c.to_u64() < s.curves.len() && nurbs_only(s.curves[c.to_u64()]) { curves.push(i) },
+            _ => {},
+        }
+    }
+    let head = "# ${o.program}\n# www.blender.org\n"
+    if o.materials { head.push("mtllib $library\n") }
+    if !sink(head) { return list }
+    if o.materials || o.material_groups {
+        for i in picked {
+            let .Mesh(m) = s.nodes[i].data else { continue }
+            for slot in s.meshes[m.to_u64()].materials {
+                let .Some(k) = slot else { continue }
+                if k.to_u64() >= used.len() || used[k.to_u64()] is .Some(_) { continue }
+                used[k.to_u64()] = .Some(list.len().to_u32())
+                list.push(mtl_of(s, s.materials[k.to_u64()]))
+            }
+        }
+    }
+    let axes = formats.to_file_axes(o.forward, o.up)
+    let first_vertex: u64 = 0
+    let first_uv: u64 = 0
+    let first_normal: u64 = 0
+    // Objects are prepared together and written in order, a few at a time, so that memory follows the
+    // largest object and not the scene.
+    let at: u64 = 0
+    while at < picked.len() {
+        let group: Vec<u64> = []
+        let corners: u64 = 0
+        while at < picked.len() && (group.is_empty() || corners < 4_000_000) {
+            let .Mesh(m) = s.nodes[picked[at]].data else { break }
+            corners += s.meshes[m.to_u64()].corner_verts.len() + s.meshes[m.to_u64()].positions.len()
+            group.push(picked[at])
+            at += 1
+        }
+        let ready = std.tasks.par_map_dynamic(group, 1) { i => prepare(s, i, world[i], axes, o) }
+        for k in 0..ready.len() {
+            ready[k].first_vertex = first_vertex
+            ready[k].first_uv = first_uv
+            ready[k].first_normal = first_normal
+            first_vertex += s.meshes[ready[k].mesh].positions.len()
+            first_uv += ready[k].uvs.len()
+            first_normal += ready[k].normals.len()
+        }
+        if ready.len() > 1 && corners < ready.len() * BLOCK {
+            // Many small objects: one thread each.
+            let texts = std.tasks.par_map_dynamic(ready, 8) { r => whole(s, r, used, list, o) }
+            for t in texts { if !sink(t) { return list } }
+        } else {
+            for r in ready { if !write_object(s, r, used, list, o, sink) { return list } }
+        }
+    }
+    for i in curves {
+        let .Curves(c) = s.nodes[i].data else { continue }
+        let text: Vec<u8> = []
+        put_curves(mut text, s.nodes[i].name, s.curves[c.to_u64()], formats.place(if o.apply_transform || true { world[i] } else { math.Mat4.IDENTITY }, axes, o.scale))
+        if !sink(text) { return list }
+    }
+    list
+}
+
+/// Refuses arrays that would point outside of each other.
+pub fn check(m: formats.Mesh) fails { formats.Bad } {
+    if m.first_fault() is .Some(why) { fail formats.bad("mesh", 0, "mesh ${m.name}: $why") }
+}
+
+priv fn mesh_of(s: formats.Scene, r: Ready) -> view formats.Mesh {
+    if r.own is .Some(m) { m } else { s.meshes[r.mesh] }
+}
+
+priv fn prepare(s: formats.Scene, node: u64, world: math.Mat4, axes: math.Mat3, o: Export) -> Ready {
+    let at: u64 = match s.nodes[node].data { .Mesh(m) => m.to_u64(), _ => 0 }
+    let base = if o.apply_transform { world } else { math.Mat4.IDENTITY }
+    let turn = formats.mul33(axes, math.Mat3.from_mat4(base))
+    let for_normals = formats.normal_matrix(turn)
+    let out = Ready { node, mesh: at, own: .None, place: formats.place(base, axes, o.scale), mirrored: formats.is_mirrored(for_normals) }
+    if o.triangulate && s.meshes[at].face_count() > 0 { out.own = .Some(s.meshes[at].triangulated(4)) }
+    else if s.meshes[at].corner_edges.len() != s.meshes[at].corner_verts.len() {
+        let m = s.meshes[at].clone()
+        m.calc_edges()
+        out.own = .Some(move m)
+    }
+    let own = std.mem.take(mut out.own)
+    if own is .Some(m) { fill(mut out, m, for_normals, o) } else { fill(mut out, s.meshes[at], for_normals, o) }
+    out.own = move own
+    out
+}
+
+priv fn fill(mut r: Ready, m: formats.Mesh, for_normals: math.Mat3, o: Export) {
+    r.loose = m.loose_edges()
+    if m.face_count() > 0 {
+        if o.normals { index_normals(mut r, m, for_normals) }
+        if o.uvs { index_uvs(mut r, m) }
+        if o.smooth_groups { r.groups = m.smooth_groups(o.smooth_bits) }
+        if o.vertex_groups { r.face_groups = face_groups(m) }
+        if o.materials && !m.material_index.is_empty() {
+            r.order = [i.to_u32() for i in 0..m.face_count()]
+            r.order.sort_by { a, b => m.material_index[a.to_u64()].cmp(m.material_index[b.to_u64()]).then(a.cmp(b)) }
+        }
+    }
+}
+
+/// A table from up to three words to a running number.
+struct Numbers { slots: Vec<u32>, keys: Vec<[u32; 3]> }
+
+priv fn numbers(expected: u64) -> Numbers {
+    let size: u64 = 64
+    while size < expected * 2 { size *= 2 }
+    Numbers { slots: Vec.filled(size, NONE), keys: Vec.with_capacity(expected) }
+}
+
+@inline(always)
+priv fn mix(k: [u32; 3], mask: u64) -> u64 {
+    let a = (k[0].to_u64() << 32 | k[1].to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let b = (a ^ (a >> 29) ^ k[2].to_u64()).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    (b ^ (b >> 32)) & mask
+}
+
+priv fn number(mut n: Numbers, k: [u32; 3]) -> u32 {
+    let mask = n.slots.len() - 1
+    let at = mix(k, mask)
+    loop {
+        let i = n.slots[at]
+        if i == NONE {
+            let new = n.keys.len()
+            n.slots[at] = new.to_u32()
+            n.keys.push(k)
+            if (new + 1) * 2 > n.slots.len() { regrow(mut n) }
+            return new.to_u32()
+        }
+        let e = n.keys[i.to_u64()]
+        if e[0] == k[0] && e[1] == k[1] && e[2] == k[2] { return i }
+        at = (at + 1) & mask
+    }
+}
+
+@cold
+priv fn regrow(mut n: Numbers) {
+    let size = n.slots.len() * 2
+    n.slots = Vec.filled(size, NONE)
+    for i in 0..n.keys.len() {
+        let at = mix(n.keys[i], size - 1)
+        while n.slots[at] != NONE { at = (at + 1) & (size - 1) }
+        n.slots[at] = i.to_u32()
+    }
+}
+
+/// Zero and minus zero are the same number.
+@inline(always)
+priv fn bits(x: f32) -> u32 { if x == 0.0 { 0 } else { x.to_bits() } }
+
+@inline(always)
+priv fn round4(x: f32) -> f32 { std.f32.ceil(10_000.0 * x - 0.5) / 10_000.0 }
+
+/// Normals are rounded to four digits before equal ones are joined.
+priv fn index_normals(mut r: Ready, m: formats.Mesh, turn: math.Mat3) {
+    let table = numbers(m.face_count())
+    let corners = m.corner_verts.len()
+    let domain = m.normal_domain()
+    let list: Vec<math.Vec3> = []
+    let index: Vec<u32> = Vec.filled(corners, 0)
+    match domain {
+        .Face => {
+            let n = m.face_normals()
+            for f in 0..m.face_count() {
+                let k = add_normal(mut table, mut list, turn, n[f])
+                for c in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() { index[c] = k }
+            }
+        },
+        .Point => {
+            let n = m.vertex_normals()
+            let used: Vec<bool> = Vec.filled(m.positions.len(), false)
+            for v in m.corner_verts { used[v.to_u64()] = true }
+            let of: Vec<u32> = Vec.filled(m.positions.len(), 0)
+            for v in 0..n.len() { if used[v] { of[v] = add_normal(mut table, mut list, turn, n[v]) } }
+            for c in 0..corners { index[c] = of[m.corner_verts[c].to_u64()] }
+        },
+        _ => {
+            let n = m.normals()
+            for c in 0..corners { index[c] = add_normal(mut table, mut list, turn, n[c]) }
+        },
+    }
+    r.normals = move list
+    r.corner_normal = move index
+}
+
+priv fn add_normal(mut table: Numbers, mut list: Vec<math.Vec3>, turn: math.Mat3, n: math.Vec3) -> u32 {
+    let v = formats.unit(formats.mul3(turn, n))
+    let q = math.Vec3 { x: round4(v.x), y: round4(v.y), z: round4(v.z) }
+    let i = number(mut table, [bits(q.x), bits(q.y), bits(q.z)])
+    if i.to_u64() == list.len() { list.push(q) }
+    i
+}
+
+priv fn index_uvs(mut r: Ready, m: formats.Mesh) {
+    let .Some(at) = m.attribute(m.active_uv) else { return }
+    let .Vec2(uvs) = m.attributes[at].values else { return }
+    if m.attributes[at].domain != .Corner { return }
+    let table = numbers(m.positions.len())
+    let list: Vec<math.Vec2> = Vec.with_capacity(m.positions.len())
+    let index: Vec<u32> = Vec.with_capacity(uvs.len())
+    for uv in uvs {
+        let i = number(mut table, [bits(uv.x), bits(uv.y), 0])
+        if i.to_u64() == list.len() { list.push(uv) }
+        index.push(i)
+    }
+    r.uvs = move list
+    r.corner_uv = move index
+}
+
+/// The group with the most weight among the vertices of each face, or none.
+priv fn face_groups(m: formats.Mesh) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(m.face_count())
+    let sum: Vec<f32> = Vec.filled(m.groups.len(), 0.0)
+    for f in 0..m.face_count() {
+        for x in mut sum { x = 0.0 }
+        let any = false
+        if !m.weight_offsets.is_empty() {
+            for c in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() {
+                let v = m.corner_verts[c].to_u64()
+                for w in m.weight_offsets[v]..m.weight_offsets[v + 1] {
+                    let g = m.weights[w.to_u64()]
+                    if g.group.to_u64() < sum.len() {
+                        sum[g.group.to_u64()] += g.weight
+                        any = true
+                    }
+                }
+            }
+        }
+        let best: u64 = 0
+        for i in 0..sum.len() { if sum[i] > sum[best] { best = i } }
+        out.push(if any { best.to_u32() } else { NONE })
+    }
+    out
+}
+
+@derive(Copy)
+enum Block { Head, Verts { from: u64, to: u64 }, Normals { from: u64, to: u64 }, Uvs { from: u64, to: u64 }, Faces { from: u64, to: u64 }, Edges }
+
+/// Pieces of an object in the order they are written.
+priv fn blocks(verts: u64, r: Ready, faces: u64) -> Vec<Block> {
+    let out: Vec<Block> = [.Head]
+    let at: u64 = 0
+    while at < verts { out.push(.Verts { from: at, to: std.num.min(at + BLOCK, verts) }); at += BLOCK }
+    if faces > 0 {
+        at = 0
+        while at < r.normals.len() { out.push(.Normals { from: at, to: std.num.min(at + BLOCK, r.normals.len()) }); at += BLOCK }
+        at = 0
+        while at < r.uvs.len() { out.push(.Uvs { from: at, to: std.num.min(at + BLOCK, r.uvs.len()) }); at += BLOCK }
+        at = 0
+        while at < faces { out.push(.Faces { from: at, to: std.num.min(at + BLOCK, faces) }); at += BLOCK }
+    }
+    if !r.loose.is_empty() { out.push(.Edges) }
+    out
+}
+
+priv fn whole(s: formats.Scene, r: Ready, used: [Option<u32>], list: [Mtl], o: Export) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let m = mesh_of(s, r)
+    for b in blocks(m.positions.len(), r, m.face_count()) { put_block(mut out, s, r, used, list, o, b) }
+    out
+}
+
+priv fn write_object(s: formats.Scene, r: Ready, used: [Option<u32>], list: [Mtl], o: Export, sink: [u8] -> bool) -> bool needs { std.tasks.Tasks } {
+    let m = mesh_of(s, r)
+    let all = blocks(m.positions.len(), r, m.face_count())
+    let wide = std.tasks.Tasks.width() * 4
+    let at: u64 = 0
+    while at < all.len() {
+        let some: Vec<Block> = [all[i] for i in at..std.num.min(all.len(), at + wide)]
+        let texts = std.tasks.par_map_dynamic(some, 1) { b => block_text(s, r, used, list, o, b) }
+        for t in texts { if !sink(t) { return false } }
+        at += wide
+    }
+    true
+}
+
+priv fn block_text(s: formats.Scene, r: Ready, used: [Option<u32>], list: [Mtl], o: Export, b: Block) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(match b { .Head | .Edges => 64, _ => BLOCK * 32 })
+    put_block(mut out, s, r, used, list, o, b)
+    out
+}
+
+priv fn put_block(mut out: Vec<u8>, s: formats.Scene, r: Ready, used: [Option<u32>], list: [Mtl], o: Export, b: Block) {
+    let m = mesh_of(s, r)
+    match b {
+        .Head => {
+            let name = s.nodes[r.node].name.replace(" ", "_")
+            if o.object_groups { out.push_str("g ${name}_${s.meshes[r.mesh].name.replace(" ", "_")}\n") } else { out.push_str("o $name\n") }
+        },
+        .Verts { from, to } => put_verts(mut out, m, r.place, o.colors, from, to),
+        .Normals { from, to } => for i in from..to {
+            let n = r.normals[i]
+            out.push_str("vn ")
+            formats.put_fixed(mut out, n.x, 4)
+            out.push_byte(' ')
+            formats.put_fixed(mut out, n.y, 4)
+            out.push_byte(' ')
+            formats.put_fixed(mut out, n.z, 4)
+            out.push_byte('\n')
+        },
+        .Uvs { from, to } => for i in from..to {
+            out.push_str("vt ")
+            formats.put_fixed(mut out, r.uvs[i].x, 6)
+            out.push_byte(' ')
+            formats.put_fixed(mut out, r.uvs[i].y, 6)
+            out.push_byte('\n')
+        },
+        .Faces { from, to } => put_faces(mut out, s, m, r, used, list, o, from, to),
+        .Edges => for e in r.loose {
+            let pair = m.edges[e.to_u64()]
+            out.push_str("l ${pair[0].to_u64() + r.first_vertex + 1} ${pair[1].to_u64() + r.first_vertex + 1}\n")
+        },
+    }
+}
+
+priv fn put_verts(mut out: Vec<u8>, m: formats.Mesh, place: formats.Place, colors: bool, from: u64, to: u64) {
+    let paint: Vec<math.Vec4> = if colors && !m.active_color.is_empty() { m.point_colors(m.active_color) } else { [] }
+    for i in from..to {
+        let v = place.point(m.positions[i])
+        out.push_str("v ")
+        formats.put_fixed(mut out, v.x, 6)
+        out.push_byte(' ')
+        formats.put_fixed(mut out, v.y, 6)
+        out.push_byte(' ')
+        formats.put_fixed(mut out, v.z, 6)
+        if !paint.is_empty() {
+            for c in [paint[i].x, paint[i].y, paint[i].z] {
+                out.push_byte(' ')
+                formats.put_fixed(mut out, formats.linear_to_srgb(c), 4)
+            }
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn smooth_of(m: formats.Mesh, r: Ready, o: Export, f: u64) -> u32 {
+    if !m.sharp_faces.is_empty() && m.sharp_faces[f] { return 0 }
+    if o.smooth_groups { r.groups[f] } else { 1 }
+}
+
+priv fn put_faces(mut out: Vec<u8>, s: formats.Scene, m: formats.Mesh, r: Ready, used: [Option<u32>], list: [Mtl], o: Export, from: u64, to: u64) {
+    let slots = m.materials.len()
+    let vertex = r.first_vertex + 1
+    let uv = r.first_uv + 1
+    let normal = r.first_normal + 1
+    let with_uv = o.uvs && !r.uvs.is_empty()
+    for i in from..to {
+        let f = if r.order.is_empty() { i } else { r.order[i].to_u64() }
+        let before: Option<u64> = if i == 0 { .None } else if r.order.is_empty() { .Some(i - 1) } else { .Some(r.order[i - 1].to_u64()) }
+        let smooth = smooth_of(m, r, o, f)
+        let new_smooth = if before is .Some(b) { smooth_of(m, r, o, b) != smooth } else { true }
+        if new_smooth { out.push_str("s $smooth\n") }
+        if o.vertex_groups {
+            let g = r.face_groups[f]
+            let changed = if before is .Some(b) { r.face_groups[b] != g } else { true }
+            if changed { out.push_str("g ${if g == NONE { "off" } else { m.groups[g.to_u64()].clone() }}\n") }
+        }
+        if (o.materials || o.material_groups) && slots > 0 {
+            let slot = if m.material_index.is_empty() { 0 } else { m.material_index[f].to_u64() }
+            let changed = if before is .Some(b) { !m.material_index.is_empty() && m.material_index[b].to_u64() != slot } else { true }
+            if changed {
+                let name = slot_name(m, used, list, slot)
+                if o.material_groups { out.push_str("g ${s.nodes[r.node].name.replace(" ", "_")}_$name\n") }
+                if o.materials { out.push_str("usemtl $name\n") }
+            }
+        }
+        out.push_byte('f')
+        let a = m.face_offsets[f].to_u64()
+        let n = m.face_offsets[f + 1].to_u64() - a
+        for k in 0..n {
+            let c = a + (if r.mirrored && k > 0 { n - k } else { k })
+            out.push_byte(' ')
+            out.push_u64(m.corner_verts[c].to_u64() + vertex)
+            if o.normals {
+                out.push_byte('/')
+                if with_uv { out.push_u64(r.corner_uv[c].to_u64() + uv) }
+                out.push_byte('/')
+                out.push_u64(r.corner_normal[c].to_u64() + normal)
+            } else if with_uv {
+                out.push_byte('/')
+                out.push_u64(r.corner_uv[c].to_u64() + uv)
+            }
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// Empty for a slot without a material.
+priv fn slot_name(m: formats.Mesh, used: [Option<u32>], list: [Mtl], slot: u64) -> str {
+    if slot >= m.materials.len() { return "" }
+    let .Some(k) = m.materials[slot] else { return "" }
+    if k.to_u64() >= used.len() { return "" }
+    let .Some(i) = used[k.to_u64()] else { return "" }
+    list[i.to_u64()].name.clone()
+}
+
+priv fn nurbs_only(c: formats.Curves) -> bool {
+    for k in c.kinds { if k is .Bezier | .CatmullRom { return false } }
+    c.offsets.len() == c.kinds.len() + 1 && c.offsets[c.offsets.len() - 1].to_u64() == c.positions.len()
+}
+
+/// `write_nurbs_curve`: control points and knots, one group for each spline.
+priv fn put_curves(mut out: Vec<u8>, name: str, c: formats.Curves, place: formats.Place) {
+    let custom: u64 = 0
+    for i in 0..c.kinds.len() {
+        let from = c.offsets[i].to_u64()
+        let count = c.offsets[i + 1].to_u64() - from
+        let cyclic = i < c.cyclic.len() && c.cyclic[i]
+        let degree: u64 = if c.kinds[i] == .Poly || i >= c.orders.len() { 1 } else { std.num.max(c.orders[i].to_u64(), 2) - 1 }
+        let mode = if i < c.knots.len() { c.knots[i] } else { formats.Knots.Normal }
+        let total = formats.knot_count(count, degree + 1, cyclic)
+        let knots: Vec<f32> = []
+        if mode == .Custom && custom + total <= c.custom_knots.len() {
+            for k in custom..custom + total { knots.push(c.custom_knots[k]) }
+            custom += total
+        } else { knots = formats.make_knots(count, if mode == .Custom { .Normal } else { mode }, degree + 1, cyclic) }
+        out.push_str("g $name\ncstype bspline\ndeg $degree\n")
+        if count == 0 { continue }
+        let points = count + (if cyclic { degree } else { 0 })
+        let (skip, drop) = formats.trim_knots(degree + 1, knots)
+        if skip + drop >= points { continue }
+        let used = points - skip - drop
+        let unique = std.num.min(used, count)
+        for k in 0..unique {
+            let v = place.point(c.positions[from + (skip + k) % count])
+            out.push_str("v ")
+            formats.put_fixed(mut out, v.x, 6)
+            out.push_byte(' ')
+            formats.put_fixed(mut out, v.y, 6)
+            out.push_byte(' ')
+            formats.put_fixed(mut out, v.z, 6)
+            out.push_byte('\n')
+        }
+        let k: [f32] = knots.view_of()[skip..knots.len() - drop]
+        out.push_str("curv")
+        for x in [k[degree], k[k.len() - 1 - degree]] {
+            out.push_byte(' ')
+            formats.put_fixed(mut out, x, 6)
+        }
+        for j in 0..used { out.push_str(" -${unique - j % unique}") }
+        out.push_str("\nparm u")
+        for x in k {
+            out.push_byte(' ')
+            formats.put_fixed(mut out, x, 6)
+        }
+        out.push_str("\nend\n")
+    }
+}
+
+/// Writes an OBJ file and, when materials are wanted, the MTL file beside it.
+pub fn save(s: formats.Scene, path: str, o: Export) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, formats.Bad } {
+    let library = "${formats.stem(path)}.mtl"
+    let out = formats.create_file(path)?
+    let list = write(s, o, formats.base_name(library)) { bytes => out.put(bytes) } catch { formats.Bad { format, at, why } => {
+        let _ = try out.finish()
+        fail formats.Bad { format, at, why }
+    } }
+    out.finish()?
+    if !o.materials { return }
+    let text: Vec<u8> = []
+    put_library(mut text, mut list, o, formats.folder_of(o.source), formats.folder_of(path))
+    std.sys.Fs.write_atomic(library, text)?
+}
