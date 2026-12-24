@@ -45,7 +45,7 @@ def load(case, w):
     dump.clear()
     prepare(case)
     run(case, **({"filepath": case["file"]} if "file" in case else {}))
-    out = state(w)
+    out = state(w, case.get("rig"))
     if case.get("decoded"):
         for o in bpy.context.scene.objects:
             out["mesh " + o.name]["attributes"].pop("custom_normal")
@@ -60,7 +60,7 @@ def number(x):
     return "%.6g" % x
 
 
-def state(w):
+def state(w, rig=False):
     bpy.context.view_layer.update()
     scene, layer = bpy.context.scene, bpy.context.view_layer
     out = {}
@@ -81,8 +81,16 @@ def state(w):
             curve(o, out, w)
         elif o.type == "POINTCLOUD":
             out["points " + o.name] = items.points(o.data, w)
+    if rig:
+        for o in objects:
+            rigged(o, out, w)
+        animation(out, w)
+    d = dump.Dump()
     for m in sorted(bpy.data.materials, key=lambda m: m.name):
-        material(m, out, w)
+        if rig:
+            look(d, d.material(m), out, w)
+        else:
+            material(m, out, w)
     return out
 
 
@@ -119,6 +127,108 @@ def curve(o, out, w):
             points += [*p.co, 0, 0, 0, 0, 0, p.radius, p.tilt]
     out["curve " + o.name] = items.text(lines)
     out["points " + o.name] = items.values([*points, c.bevel_depth, c.extrude], w)
+
+
+def shown(v):
+    """A custom property as text, the same way parity.blood writes one."""
+    if hasattr(v, "to_dict"):
+        v = v.to_dict()
+    if hasattr(v, "to_list"):
+        v = v.to_list()
+    if isinstance(v, dict):
+        return "{%s}" % ", ".join("%s: %s" % (k, shown(v[k])) for k in sorted(v))
+    if isinstance(v, (list, tuple)):
+        return "[%s]" % ", ".join(shown(x) for x in v)
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return "%.4f" % v
+    return str(v)
+
+
+def own_props(kind, owner):
+    return ["%s %s = %s" % (kind, k, shown(owner[k])) for k in sorted(owner.keys()) if not k.startswith("gltf2")]
+
+
+def rigged(o, out, w):
+    """Cameras, lights, armatures, shape keys, modifiers and custom properties."""
+    lines = own_props("object", o) + (own_props("data", o.data) if o.data else [])
+    for m in o.modifiers:
+        lines.append("modifier %s %s" % (m.type, m.object.name if getattr(m, "object", None) else "-"))
+    c = o.data
+    if o.type == "CAMERA":
+        lines.append("%s %s" % (c.type, c.sensor_fit))
+        out["camera " + o.name] = items.values([c.lens, c.sensor_width, c.sensor_height, c.ortho_scale, c.clip_start, c.clip_end, c.shift_x, c.shift_y], w)
+    elif o.type == "LIGHT":
+        lines.append(c.type)
+        v = [*c.color, c.energy, c.exposure]
+        v += [c.shadow_soft_size] if c.type in {"POINT", "SPOT"} else []
+        v += [c.spot_size, c.spot_blend] if c.type == "SPOT" else []
+        out["light " + o.name] = items.values(v, w)
+    elif o.type == "ARMATURE":
+        for b in c.bones:
+            lines.append("bone %s in %s connected %d deform %d" % (b.name, b.parent.name if b.parent else "-", b.use_connect, b.use_deform))
+        out["rest " + o.name] = items.transforms([b.matrix_local for b in c.bones], w)
+        out["ends " + o.name] = items.values([x for b in c.bones for x in (*b.head_local, *b.tail_local)], w, 3)
+        out["pose " + o.name] = items.transforms([o.pose.bones[b.name].matrix_basis for b in c.bones], w)
+    elif o.type == "MESH" and c.shape_keys:
+        v = []
+        for k in c.shape_keys.key_blocks:
+            lines.append("key %s relative to %s" % (k.name, k.relative_key.name))
+            v += [k.value, k.slider_min, k.slider_max, *(x for p in k.points for x in p.co)]
+        out["keys " + o.name] = items.values(v, w)
+    out["rig " + o.name] = items.text(lines)
+
+
+def animation(out, w):
+    names = {}
+    for o in bpy.context.scene.objects:
+        names[o] = "object " + o.name
+        if o.data:
+            names[o.data] = "data " + o.name
+            if getattr(o.data, "shape_keys", None):
+                names[o.data.shape_keys] = "data " + o.name
+    lines = []
+    for owner in sorted(names, key=lambda x: names[x]):
+        a = owner.animation_data
+        if not a:
+            continue
+        lines.append("%s plays %s" % (names[owner], a.action.name if a.action else "-"))
+        for t in a.nla_tracks:
+            for s in t.strips:
+                lines.append("  track %s mute %d lock %d strip %s of %s from %.4f to %.4f action %.4f to %.4f" % (
+                    t.name, t.mute, t.is_locked if hasattr(t, "is_locked") else t.lock, s.name, s.action.name, s.frame_start, s.frame_end, s.action_frame_start, s.action_frame_end))
+                bag = s.action.layers[0].strips[0].channelbag(s.action_slot)
+                for f in sorted(bag.fcurves, key=lambda f: (f.data_path, f.array_index)):
+                    lines.append("    %s[%d] %d keys %s" % (f.data_path, f.array_index, len(f.keyframe_points), f.keyframe_points[0].interpolation))
+                    v = [x for k in f.keyframe_points for x in (*k.co, *((*k.handle_left, *k.handle_right) if k.interpolation == "BEZIER" else ()))]
+                    out["curve %s %s %s %d" % (names[owner], s.action.name, f.data_path, f.array_index)] = items.values(v, w)
+    out["animation"] = items.text(lines)
+
+
+FIELDS = (("base_color", [0.8] * 3), ("metallic", 0), ("roughness", 0.5), ("ior", 1.5), ("alpha", 1), ("subsurface", 0), ("specular", 0.5), ("specular_tint", [1] * 3),
+          ("anisotropic", 0), ("anisotropic_rotation", 0), ("transmission", 0), ("coat", 0), ("coat_roughness", 0.03), ("coat_ior", 1.5), ("coat_tint", [1] * 3),
+          ("sheen", 0), ("sheen_roughness", 0.5), ("sheen_tint", [1] * 3), ("emission", [1] * 3), ("emission_strength", 0), ("thin_film_thickness", 0), ("thin_film_ior", 1.33),
+          ("normal_strength", 1), ("alpha_cutoff", 0.5), ("thickness", 0), ("gltf_dispersion", 0), ("iridescence", 0), ("thin_film_thickness_min", 100),
+          ("attenuation_color", [1] * 3))
+
+
+def look(d, m, out, w):
+    """What a material says, whichever nodes say it."""
+    v = []
+    for name, plain in FIELDS:
+        x = m.get(name, plain)
+        v += x if isinstance(x, list) else [x]
+    far = m.get("attenuation_distance", "inf")
+    v.append(0 if far == "inf" else 1 / far)
+    lines = ["double sided %d unlit %d mask %d colour %s" % (m["double_sided"], m.get("unlit", False), m.get("alpha_mode") == "Mask", m.get("vertex_color", ""))]
+    for t in sorted(m["textures"], key=lambda t: (t["input"], t.get("channel", ""))):
+        image = os.path.basename(d.images[t["image"]].filepath) or d.images[t["image"]].name
+        lines.append("%s from %s %s uv %s wrap %s %s nearest %d" % (t["input"], image, t["channel"], t.get("uv", ""), t["wrap_x"], t["wrap_y"], t["nearest"]))
+        f = t.get("factor", [1, 1, 1])
+        v += [*t.get("location", [0] * 3), *t.get("rotation", [0] * 3), *t.get("scale", [1] * 3), *(f[:3] if len(f) > 2 else [f[0]] * 3)]
+    out["look " + m["name"]] = items.text(lines)
+    out["amounts " + m["name"]] = items.values(v, w)
 
 
 SIZES = {"VALUE": 1, "INT": 1, "BOOLEAN": 1, "VECTOR": 3, "RGBA": 3}
