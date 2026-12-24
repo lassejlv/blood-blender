@@ -44,7 +44,7 @@ S
 out/blood-blender script "$work/steps" > /dev/null
 facts "$work/theirs.blend" "$work/theirs.json"
 facts "$work/ours.blend" "$work/ours.json"
-echo "== appended to the default scene, Blender and ours: only what differs in the default scene"
+echo "== appended to the default scene, Blender and ours: nothing"
 python3 pkg/blend_ops/tools/same.py "$work/theirs.json" "$work/ours.json"
 
 for id in $(grep -rhoP '^@core\.IsModifier\(id: "\K\w+' pkg --include='*.blood' --exclude='*_tests.blood' | sort -u); do
@@ -58,5 +58,5 @@ echo "{\"op\": \"wm.save_as_mainfile\", \"args\": {\"filepath\": \"$work/new.ble
 "$BLENDER" -b --factory-startup --python-expr "import bpy; bpy.ops.wm.save_as_mainfile(filepath='$work/theirs.blend')" > /dev/null 2>&1
 facts "$work/theirs.blend" "$work/theirs.json"
 facts "$work/new.blend" "$work/new.json"
-echo "== the default scene: Blender's, then ours"
+echo "== the default scene: nothing"
 python3 pkg/blend_ops/tools/same.py "$work/theirs.json" "$work/new.json"
