@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from `distribute_simple_children` and `distribute_children_exec` in
+// blenkernel/intern/particle_distribute.cc, `psys_find_parents`, `psys_thread_create_path` and
+// `psys_get_particle_on_path` in particle.cc, and `do_kink_spiral` and
+// `psys_apply_child_modifiers` in particle_child.cc.
+
+namespace sim.particles
+
+@derive(Copy, Eq, Show)
+pub enum ChildType { None, Simple, Interpolated }
+
+/// `ChildParticle`.
+@derive(Copy, Eq)
+pub struct Child {
+    /// The parent particle. With virtual parents: a child further to the front, for all but those.
+    parent: i32 = 0
+    /// The particles between which an interpolated child lies, -1 for none, and their weights. For
+    /// a simple child the first is 0, and Blender takes the size for the fields from there.
+    pa: [i32; 4] = [0; 4]
+    w: [f32; 4] = [0.0; 4]
+    /// Interpolated: the face it stands on and the weights of its corners. Simple: -1, and a place
+    /// in the unit sphere.
+    num: i32 = -1
+    fuv: [f32; 4] = [0.0; 4]
+}
+
+/// Vertex groups of a system: a weight a vertex, or empty for 1 everywhere.
+pub struct Groups {
+    length: Vec<f32> = []
+    clump: Vec<f32> = []
+    kink: Vec<f32> = []
+    roughness_1: Vec<f32> = []
+    roughness_2: Vec<f32> = []
+    roughness_end: Vec<f32> = []
+    field: Vec<f32> = []
+    twist: Vec<f32> = []
+}
+
+pub fn Groups.check(g: Groups, m: Mesh) fails { Refused } {
+    let n = m.positions.len()
+    for len in [g.length.len(), g.clump.len(), g.kink.len(), g.roughness_1.len(), g.roughness_2.len(), g.roughness_end.len(), g.field.len(), g.twist.len()] {
+        if len != 0 && len != n { fail Refused.Mesh("a vertex group needs a weight a vertex") }
+    }
+}
+
+priv fn parts_of(w: [f32; 4]) -> math.Vec3 { math.Vec3 { x: w[0], y: w[1], z: w[2] } }
+
+/// `psys_get_tot_child`.
+priv fn System.child_count(s: System, render: bool) -> u64 {
+    if s.settings.child_type == .None { return 0 }
+    s.particles.len() * (if render { s.settings.rendered_child_count } else { s.settings.child_percent }).to_u64()
+}
+
+/// The number of children at the front that only serve as parents (`part->parents`).
+priv fn System.virtual_count(s: System, children: u64, render: bool) -> u64 {
+    let n = sim.vec.trunc_int(children.to_f32() * s.settings.virtual_parents * 0.3)
+    if render && s.settings.child_percent > 0 && s.settings.rendered_child_count > 0 {
+        n = sim.vec.trunc_int(n.to_f32() * (s.settings.child_percent.to_f32() / s.settings.rendered_child_count.to_f32()))
+    }
+    std.num.max(n, 0).to_u64()
+}
+
+/// `distribute_particles(PART_FROM_CHILD)`: puts the children in their places. Call it after the
+/// parents are there, and again when their number or a child setting changes.
+pub fn System.make_children(mut s: System, w: World, render: bool) fails { Refused } {
+    s.children.clear()
+    let total = s.child_count(render)
+    if total > 50_000_000 { fail Refused.Setting("child_percent") }
+    if total == 0 { return }
+    let seed = 31415926u32.wrapping_add(s.settings.seed)
+    if s.settings.child_type == .Simple {
+        let r = sim.rand.Rng.scrambled(seed.wrapping_add(s.settings.child_seed))
+        for i in 0..total {
+            let at: [f32; 4] = [0.0; 4]
+            let length: f32 = 2.0
+            while length >= 1.0 {
+                for k in 0..3u64 { at[k] = 2.0 * r.float() - 1.0 }
+                length = parts_of(at).length()
+            }
+            s.children.push(Child { parent: (i % s.particles.len()).to_i32(), fuv: at })
+        }
+        return
+    }
+    let m = w.emitter
+    if !s.density.is_empty() && s.density.len() != m.positions.len() { fail Refused.Mesh("density needs a weight a vertex") }
+    let spread = Spread {
+        count: total
+        on_vertices: false
+        even: true
+        random: s.settings.use_emit_random
+        seed: seed.wrapping_add(s.settings.child_seed)
+        sort: s.settings.sorts()
+    }
+    let .Some(p) = plan(m, s.density, spread) else {
+        for _ in 0..total { s.children.push(Child {}) }
+        return
+    }
+    let tree = sim.kdtree.Tree.empty()
+    for i in 0..s.particles.len() {
+        let seat = s.particles[i].seat
+        // Blender takes this out of the texture space twice.
+        tree.insert(i.to_i32(), m.from_texture_space(m.orco(s.settings.emit_from, seat.num, seat.w)))
+    }
+    tree.balance()
+    let r = sim.rand.Rng.new(seed)
+    for i in 0..total {
+        let face = p.element[i].to_u64()
+        let u = r.float()
+        let v = r.float()
+        r.skip(1)
+        let c = Child { num: face.to_i32(), fuv: uv_weights(u, v, m.faces[face].quad), pa: [-1; 4] }
+        let near = tree.nearest_n(m.from_texture_space(m.orco_on_face(face, c.fuv)), 3)
+        let total_w: f32 = 0.0
+        for k in 0..near.len() {
+            c.pa[k] = near[k].index
+            c.w[k] = std.f64.pow(2.0, (-6.0 * near[k].dist / near[near.len() - 1].dist).to_f64()).to_f32()
+            total_w += c.w[k]
+        }
+        if total_w > 0.0 { for k in 0..4u64 { c.w[k] /= total_w } }
+        c.parent = c.pa[0]
+        s.children.push(c)
+    }
+    if s.settings.virtual_parents != 0.0 { s.find_virtual_parents(m, render) }
+}
+
+/// For hair, places are sorted by face, but not when children need to come in random order.
+pub fn Settings.sorts(s: Settings) -> bool {
+    s.kind == .Hair && !(s.child_type == .Interpolated && s.virtual_parents != 0.0)
+}
+
+/// The place in the texture space's rounding, `orco` of `psys_particle_on_emitter`.
+priv fn Mesh.orco(m: Mesh, from: From, num: i32, w: [f32; 4]) -> math.Vec3 {
+    if num < 0 { return math.Vec3.ZERO }
+    let i = num.to_u64()
+    if from == .Vert {
+        if i >= m.positions.len() { return math.Vec3.ZERO }
+        return m.from_texture_space(m.to_texture_space(m.positions[i]))
+    }
+    if i >= m.faces.len() { return math.Vec3.ZERO }
+    m.orco_on_face(i, w)
+}
+
+/// `psys_particle_on_emitter`, which takes the place on a grid as it is.
+priv fn System.orco_of(s: System, m: Mesh, seat: Seat) -> math.Vec3 {
+    if s.settings.distribution == .Grid && s.settings.emit_from != .Vert { return parts_of(seat.w) }
+    m.orco(s.settings.emit_from, seat.num, seat.w)
+}
+
+priv fn System.child_orco(s: System, m: Mesh, c: Child) -> math.Vec3 {
+    if s.settings.distribution == .Grid && s.settings.emit_from != .Vert { return parts_of(c.fuv) }
+    m.orco(.Face, c.num, c.fuv)
+}
+
+/// `psys_find_parents`.
+pub fn System.find_virtual_parents(mut s: System, m: Mesh, render: bool) {
+    let n = std.num.min(s.virtual_count(s.children.len(), render), s.particles.len())
+    let tree = sim.kdtree.Tree.empty()
+    for i in 0..n {
+        if s.child_exist(i) >= frand(s.settings.seed, i.to_u32() + 24) { tree.insert(i.to_i32(), s.child_orco(m, s.children[i])) }
+    }
+    tree.balance()
+    for i in n..s.children.len() {
+        s.children[i].parent = if tree.nearest(s.child_orco(m, s.children[i])) is .Some(h) { h.index } else { -1 }
+    }
+}
+
+@inline
+priv fn System.child_exist(s: System, i: u64) -> f32 { if i < s.child_textures.len() { s.child_textures[i].exist } else { 1.0 } }
+
+/// `get_cpa_texture` and `get_child_modifier_parameters`.
+priv fn System.child_look(s: System, m: Mesh, i: u64, from: From, num: i32, w: [f32; 4], groups: bool) -> Look {
+    let set = s.settings
+    let k = i.to_u32()
+    let look = Look { length: 1.0 - set.length_random * frand(set.seed, k + 26) }
+    if set.child_length_threshold < frand(set.seed, k + 27) { look.length *= set.child_length }
+    if i < s.child_textures.len() {
+        let t = s.child_textures[i]
+        look.length *= t.length
+        look.exist = t.exist
+        look.clump = t.clump
+        look.kink_freq = t.kink_frequency
+        look.kink_amp = t.kink_amplitude
+        look.rough1 = t.roughness
+        look.rough2 = t.roughness
+        look.rough_end = t.roughness
+        look.twist = t.twist
+    }
+    look.length = sim.vec.clamp(look.length, 0.0, 1.0)
+    if look.exist < frand(set.seed, k + 24) || !groups { return look }
+    let g = s.groups
+    if !g.length.is_empty() { look.length *= m.value_at(from, num, w, g.length) }
+    if !g.clump.is_empty() { look.clump *= m.value_at(from, num, w, g.clump) }
+    if !g.kink.is_empty() { look.kink_freq *= m.value_at(from, num, w, g.kink) }
+    if !g.roughness_1.is_empty() { look.rough1 *= m.value_at(from, num, w, g.roughness_1) }
+    if !g.roughness_2.is_empty() { look.rough2 *= m.value_at(from, num, w, g.roughness_2) }
+    if !g.roughness_end.is_empty() { look.rough_end *= m.value_at(from, num, w, g.roughness_end) }
+    if !g.field.is_empty() && set.apply_effector_to_children { look.effector *= m.value_at(from, num, w, g.field) }
+    if !g.twist.is_empty() { look.twist *= m.value_at(from, num, w, g.twist) }
+    look
+}
+
+/// `psys_cache_child_paths`: the paths of the children around those of their parents. Fewer come
+/// out than there are children when `display_percentage` is below 100. Virtual parents come first
+/// and are hidden.
+pub fn System.child_paths(s: System, mut w: World, parents: Paths, render: bool) -> Paths fails { Refused } {
+    s.groups.check(w.emitter)?
+    s.curves.check()?
+    w.check()?
+    let set = s.settings
+    let segments = set.segments(render)
+    if parents.len() != s.particles.len() || parents.stride != segments + 1 { fail Refused.Setting("these are not the paths of the parents") }
+    let extra: u64 = if set.kink == .Spiral { std.num.max(set.kink_extra_steps.to_u64(), 1) } else { 0 }
+    let n = s.children.len()
+    if !render { n = std.num.min(n, sim.vec.trunc_int(n.to_f32() * set.display_percentage.to_f32() / 100.0).to_u64()) }
+    if n == 0 { return Paths { keys: [], stride: 1, segments: [] } }
+    let between = set.child_type == .Interpolated
+    let virtuals: u64 = if between { std.num.min(s.virtual_count(s.children.len(), render), n) } else { 0 }
+    let stride = segments + extra + 1
+    let out = Paths { keys: Vec.filled(n * stride, PathKey {}), stride, segments: Vec.filled(n, segments.to_i32()) }
+    let guides = s.guide_data(w)
+    let rngs = [e.rng for e in w.effectors]
+    let keys: Vec<PathKey> = Vec.filled(stride, PathKey {})
+    for i in 0..n {
+        for x in mut keys { x = PathKey {} }
+        let c = s.children[i]
+        let first = if between { c.pa[0] } else { c.parent }
+        if first < 0 || first.to_u64() >= s.particles.len() {
+            out.segments[i] = -1
+            continue
+        }
+        let mat = s.hair_matrix(w, first.to_u64())
+        let own = s.particles[first.to_u64()].seat
+        let look = if between { s.child_look(w.emitter, i, .Face, c.num, c.fuv, true) } else { s.child_look(w.emitter, i, set.emit_from, own.num, own.w, true) }
+        if look.exist < frand(set.seed, i.to_u32() + 24) {
+            out.segments[i] = -1
+            continue
+        }
+        let orco = if between { s.child_orco(w.emitter, c) } else { s.orco_of(w.emitter, own) }
+        if between { s.between(w, parents, c, segments, mut keys) } else { s.beside(parents, c, segments, mut keys) }
+        if set.apply_effector_to_children { s.bend(mut w, c.pa[0].to_u64(), mut keys, segments, look.effector) }
+        // Whose path the child follows, and whose number that is among the particles.
+        let last = segments.to_i32()
+        if (virtuals == 0 || i >= virtuals) && c.parent >= 0 && c.parent.to_u64() < s.particles.len() {
+            let q = c.parent.to_u64()
+            let par_orco = s.orco_of(w.emitter, s.particles[q].seat)
+            let par = if virtuals > 0 {
+                out.keys.view_of()[q * stride..(q + 1) * stride]
+            } else {
+                parents.keys.view_of()[q * parents.stride..(q + 1) * parents.stride]
+            }
+            last = s.shape(w, guides, i, look, orco, par_orco, mat, par, segments, extra, mut keys)
+        }
+        for k in 0..stride { out.keys[i * stride + k] = keys[k] }
+        out.segments[i] = if i < virtuals { -1 } else { last }
+    }
+    for i in 0..rngs.len() { w.effectors[i].rng = rngs[i] }
+    out
+}
+
+/// An interpolated child: the weighted mean of its parents' paths, each moved to the child's root.
+priv fn System.between(s: System, w: World, parents: Paths, c: Child, segments: u64, mut keys: Vec<PathKey>) {
+    let set = s.settings
+    let from: [u64; 4] = [0; 4]
+    let weight: [f32; 4] = [0.0; 4]
+    for k in 0..4u64 {
+        if c.pa[k] >= 0 && c.pa[k].to_u64() < s.particles.len() {
+            from[k] = c.pa[k].to_u64() * parents.stride
+            weight[k] = c.w[k]
+        }
+    }
+    if set.child_parting_factor > 0.0 && !(set.virtual_parents > 0.0) { weight = s.parted(parents, from, weight, c.w) }
+    let co = math.Vec3.ZERO
+    if set.distribution == .Grid && set.emit_from != .Vert {
+        co = parts_of(c.fuv)
+    } else {
+        co = w.emitter.spot(.Face, c.num, c.fuv, 0.0).co
+    }
+    co = place(w.matrix, co)
+    let off: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    for k in 0..4u64 { off[k] = co.sub(parents.keys[from[k]].co) }
+    for k in 0..segments + 1 {
+        let at = off
+        for j in 0..4u64 {
+            let key = parents.keys[from[j] + k]
+            if set.create_long_hair_children {
+                if k > 0 { at[j] = sim.vec.rotate(key.rot, at[j]) }
+                at[j] = sim.vec.madd(at[j], sim.vec.project(at[j], key.vel), -k.to_f32() / segments.to_f32())
+            }
+            at[j] = at[j].add(key.co)
+        }
+        let a = parents.keys[from[0] + k]
+        keys[k] = PathKey {
+            co: interp4(at[0], at[1], at[2], at[3], weight)
+            vel: interp4(a.vel, parents.keys[from[1] + k].vel, parents.keys[from[2] + k].vel, parents.keys[from[3] + k].vel, weight)
+            rot: a.rot
+            time: k.to_f32() / segments.to_f32()
+        }
+    }
+}
+
+/// `child_parting_factor`: children leave parents whose hair goes another way.
+priv fn System.parted(s: System, parents: Paths, from: [u64; 4], start: [f32; 4], own: [f32; 4]) -> [f32; 4] {
+    let set = s.settings
+    let weight = start
+    // Blender looks at the point before the last.
+    let tips: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    let roots: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    for k in 0..4u64 {
+        let n = parents.segments[from[k] / parents.stride]
+        roots[k] = parents.keys[from[k]].co
+        tips[k] = parents.keys[from[k] + (if n > 0 { (n - 1).to_u64() } else { 0 })].co
+    }
+    let sum: f32 = 0.0
+    for k in 0..4u64 {
+        if k > 0 && weight[k] > 0.0 {
+            let d: f32 = 0.0
+            if set.create_long_hair_children {
+                let d1 = roots[0].sub(roots[k]).length()
+                let d2 = tips[0].sub(tips[k]).length()
+                d = if d1 > 0.0 { d2 / d1 - 1.0 } else { 10000.0 }
+            } else {
+                let v1 = sim.vec.unit(tips[0].sub(roots[0]))
+                let v2 = sim.vec.unit(tips[k].sub(roots[k]))
+                d = sim.cmath.safe_acos(v1.dot(v2)) * (180.0 / std.f64.PI).to_f32()
+            }
+            let min = set.child_parting_min
+            let max = set.child_parting_max
+            d = if max > min { (d - min) / (max - min) } else if d - min <= 0.0 { 0.0 } else { 1.0 }
+            d = sim.vec.clamp(d, 0.0, 1.0)
+            if d > 0.0 { weight[k] *= 1.0 - d }
+        }
+        sum += weight[k]
+    }
+    let f = set.child_parting_factor
+    for k in 0..4u64 { weight[k] = (1.0 - f) * own[k] + f * (weight[k] / sum) }
+    weight
+}
+
+/// `offset_child`: a place beside the parent, turned with it.
+priv fn offset(set: Settings, c: Child, par_co: math.Vec3, rot: math.Quat) -> math.Vec3 {
+    let co = parts_of(c.fuv).scale(set.child_radius)
+    co.x *= set.child_roundness
+    sim.vec.rotate(rot, co).add(par_co)
+}
+
+/// A simple child: its parent's path, moved to the side.
+priv fn System.beside(s: System, parents: Paths, c: Child, segments: u64, mut keys: Vec<PathKey>) {
+    let from = c.parent.to_u64() * parents.stride
+    let root = parents.keys[from].rot
+    for k in 0..segments + 1 {
+        let key = parents.keys[from + k]
+        let rot = if k > 0 { sim.vec.mul_quat(key.rot, root) } else { root }
+        keys[k] = PathKey { co: offset(s.settings, c, key.co, rot), vel: key.vel, rot, time: k.to_f32() / segments.to_f32() }
+    }
+}
+
+/// `psys_apply_child_modifiers`: gives the number of segments that are left, or -1.
+priv fn System.shape(
+    s: System, w: World, guides: [GuideData], child: u64, look: Look, orco: math.Vec3, par_orco: math.Vec3, mat: math.Mat4
+    parent: [PathKey], segments: u64, extra: u64, mut keys: Vec<PathKey>
+) -> i32 {
+    let set = s.settings
+    let whose = s.children[child].parent.to_u64()
+    let b = Bending {
+        child: child.to_u32(), look: .Some(look), orco, par_orco, segments
+        par_co: math.Vec3.ZERO, par_vel: math.Vec3.ZERO, par_rot: math.Quat.IDENTITY
+    }
+    let total = segments + 1
+    let max_length = look.length
+    if set.kink == .Spiral {
+        total = s.spiral(w, guides, b, look, mat, parent, segments, extra, whose, mut keys)
+        max_length = 0.0
+        for k in 1..total { max_length += keys[k].co.sub(keys[k - 1].co).length() }
+    } else {
+        for k in 0..total {
+            let par = parent[k]
+            b.par_co = par.co
+            b.par_vel = par.vel
+            b.par_rot = if k > 0 { sim.vec.mul_quat(par.rot, parent[0].rot) } else { par.rot }
+            let key = keys[k]
+            deform(set, s.curves, w, guides, b, parent, mat, mut key, k.to_f32() / (total - 1).to_f32(), whose)
+            keys[k] = key
+        }
+    }
+    let left = total.to_i32() - 1
+    if max_length <= 0.0 { return -1 }
+    let step: f32 = 1.0 / (total - 1).to_f32()
+    let length: f32 = 0.0
+    for k in 0..total {
+        if k >= 2 { keys[k - 1].vel = keys[k].co.sub(keys[k - 2].co).scale(0.5) }
+        if set.kink != .Spiral && k > 0 {
+            if length + step > max_length {
+                let cut = keys[k].co.sub(keys[k - 1].co).scale((max_length - length) / step)
+                keys[k].co = keys[k - 1].co.add(cut)
+                keys[k].vel = keys[k].co.sub(keys[k - 1].co)
+                return k.to_i32()
+            }
+            length += step
+        }
+        if k == total - 1 && k > 0 { keys[k].vel = keys[k].co.sub(keys[k - 1].co) }
+    }
+    left
+}
+
+/// `do_kink_spiral`: the path up to its length, then a spiral at the end. Gives the number of points.
+priv fn System.spiral(
+    s: System, w: World, guides: [GuideData], start: Bending, look: Look, mat: math.Mat4, parent: [PathKey]
+    segments: u64, extra: u64, whose: u64, mut keys: Vec<PathKey>
+) -> u64 {
+    let set = s.settings
+    let b = start
+    let seed = set.child_seed.wrapping_add(b.child)
+    let amp = set.kink_amplitude * (1.0 - set.kink_amplitude_random * frand(set.seed, seed.wrapping_add(93541)))
+    amp *= look.kink_amp
+    let freq = set.kink_frequency * look.kink_freq
+    let cut = segments.to_f32() * look.length
+    let first: u64 = 0
+    let total: u64 = 0
+    let from = math.Vec3.ZERO
+    let from_time: f32 = 0.0
+    let par = PathKey { rot: math.Quat.IDENTITY }
+    for k in 0..segments {
+        if (k + 1).to_f32() >= cut {
+            let fac = cut - k.to_f32()
+            first = k + 1
+            total = first + extra
+            from_time = (k.to_f32() + fac) / segments.to_f32()
+            from = sim.vec.interp(keys[k].co, keys[k + 1].co, fac)
+            par.co = sim.vec.interp(parent[k].co, parent[k + 1].co, fac)
+            par.vel = sim.vec.interp(parent[k].vel, parent[k + 1].vel, fac)
+            par.rot = slerp(parent[k].rot, parent[k + 1].rot, fac)
+            break
+        }
+    }
+    let base = turn(w.matrix, set.kink_axis.unit())
+    let dir = math.Vec3.ZERO
+    for k in 0..total {
+        let time = from_time
+        let p = par
+        let key = keys[k]
+        if k < first {
+            dir = sim.vec.unit(keys[k + 1].co.sub(key.co))
+            time = k.to_f32() / segments.to_f32()
+            p = parent[k]
+        } else {
+            let axis = sim.vec.unit(base.sub(sim.vec.project(base, dir)))
+            if set.kink_axis_random > 0.0 {
+                let a = set.kink_axis_random * (frand(set.seed, seed.wrapping_add(7112)) * 2.0 - 1.0) * PI_F
+                axis = turn_about(dir, a, axis)
+            }
+            key.co = spiral_place(dir, axis, (k - first).to_f32() / (extra.to_f32() - 1.0), freq, set.kink_shape, amp, from)
+        }
+        b.par_co = p.co
+        b.par_vel = p.vel
+        b.par_rot = p.rot
+        deform(set, s.curves, w, guides, b, parent, mat, mut key, time, whose)
+        keys[k] = key
+    }
+    total
+}

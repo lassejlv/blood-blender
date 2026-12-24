@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from scripts/startup/bl_operators/uvcalc_lightmap.py, with the search tree it uses
+// (blenlib/BLI_kdtree.hh): which of two equal triangles comes first follows from that tree.
+
+namespace uv.project
+
+/// The options of `lightmap_pack`.
+@derive(Copy)
+pub struct Lightmap {
+    /// "Pack Quality": boxes are joined into larger ones up to this part of the map.
+    pub box_div: u32 = 12
+    /// "Margin", in hundredths of the map.
+    pub margin: f32 = 0.1
+}
+
+@derive(Copy)
+struct KdNode { co: math.Vec3, item: u32, left: u32, right: u32, axis: u8 }
+
+const NO_NODE: u32 = 0xffff_ffff
+
+struct KdTree { nodes: Vec<KdNode>, root: u32 }
+
+@inline(always)
+priv fn part(p: math.Vec3, axis: u8) -> f32 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+
+priv fn KdTree.new(points: [math.Vec3]) -> KdTree {
+    let nodes = [KdNode { co: points[i], item: i.to_u32(), left: NO_NODE, right: NO_NODE, axis: 0 } for i in 0..points.len()]
+    let root = kd_balance(mut nodes, 0, points.len(), 0)
+    KdTree { nodes: move nodes, root }
+}
+
+/// `kdtree_balance`, over `nodes[from..from + count]`.
+priv fn kd_balance(mut nodes: Vec<KdNode>, from: u64, count: u64, axis: u8) -> u32 {
+    if count == 0 { return NO_NODE }
+    if count == 1 { return from.to_u32() }
+    let left: i64 = 0
+    let right: i64 = count.to_i64() - 1
+    let median = (count / 2).to_i64()
+    while right > left {
+        let pivot = part(nodes[from + right.to_u64()].co, axis)
+        let i: i64 = left - 1
+        let j: i64 = right
+        while true {
+            i += 1
+            while part(nodes[from + i.to_u64()].co, axis) < pivot { i += 1 }
+            j -= 1
+            while j > left && part(nodes[from + j.to_u64()].co, axis) > pivot { j -= 1 }
+            if i >= j { break }
+            nodes.swap(from + i.to_u64(), from + j.to_u64())
+        }
+        nodes.swap(from + i.to_u64(), from + right.to_u64())
+        if i >= median { right = i - 1 }
+        if i <= median { left = i + 1 }
+    }
+    let m = from + median.to_u64()
+    let next: u8 = (axis + 1) % 3
+    nodes[m].axis = axis
+    let a = kd_balance(mut nodes, from, median.to_u64(), next)
+    let b = kd_balance(mut nodes, m + 1, count - median.to_u64() - 1, next)
+    nodes[m].left = a
+    nodes[m].right = b
+    m.to_u32()
+}
+
+/// `kdtree_find_nearest_cb`: the nearest item that is not `taken`, and its distance.
+priv fn KdTree.nearest(t: KdTree, p: math.Vec3, taken: [bool]) -> Option<(u32, f32)> {
+    if t.root == NO_NODE { return .None }
+    let best = NO_NODE
+    let least = uv.vec.FLT_MAX
+    let stack: Vec<u32> = [t.root]
+    while stack.try_pop() is .Some(at) {
+        let n = t.nodes[at.to_u64()]
+        let d = part(n.co, n.axis) - part(p, n.axis)
+        let (near, far) = if d < 0.0 { (n.right, n.left) } else { (n.left, n.right) }
+        if d * d < least {
+            let dist = n.co.distance_sq(p)
+            if dist < least && !taken[n.item.to_u64()] {
+                least = dist
+                best = n.item
+            }
+            if far != NO_NODE { stack.push(far) }
+        }
+        if near != NO_NODE { stack.push(near) }
+    }
+    if best == NO_NODE { .None } else { .Some((best, std.f32.sqrt(least))) }
+}
+
+/// `kdtree_range_search`: every item within `range`, the nearest first.
+priv fn KdTree.within(t: KdTree, p: math.Vec3, range: f32) -> Vec<u32> {
+    let found: Vec<(u32, f32)> = []
+    let stack: Vec<u32> = [t.root]
+    while stack.try_pop() is .Some(at) {
+        let n = t.nodes[at.to_u64()]
+        let x = part(p, n.axis)
+        let y = part(n.co, n.axis)
+        if x + range < y {
+            if n.left != NO_NODE { stack.push(n.left) }
+        } else if x - range > y {
+            if n.right != NO_NODE { stack.push(n.right) }
+        } else {
+            let dist = p.distance_sq(n.co)
+            if dist <= range * range { found.push((n.item, std.f32.sqrt(dist))) }
+            if n.left != NO_NODE { stack.push(n.left) }
+            if n.right != NO_NODE { stack.push(n.right) }
+        }
+    }
+    found.sort_by { a, b => if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    [x.0 for x in found]
+}
+
+/// What a box of the map holds.
+@derive(Copy)
+enum Content {
+    /// Smaller boxes.
+    Boxes,
+    /// The four corners of a quad, turned with the box.
+    Quad([u32; 4]),
+    /// The corners of a face with more sides, already laid out in a square.
+    Ngon { first: u32, end: u32 },
+    /// The first corners of one or two triangles.
+    Tris { a: u32, b: Option<u32> },
+}
+
+/// `prettyface`. `w` and `h` are lengths at first, then whole numbers of the smallest box.
+struct Piece {
+    w: f64
+    h: f64
+    x: f64 = 0.0
+    y: f64 = 0.0
+    content: Content
+    children: Vec<u32> = []
+    has_parent: bool = false
+    turned: bool = false
+}
+
+/// `spin`: turns a box and all in it by a quarter.
+priv fn spin(mut pieces: Vec<Piece>, at: u32) {
+    let i = at.to_u64()
+    if pieces[i].content is .Quad(q) { pieces[i].content = .Quad([q[1], q[2], q[3], q[0]]) }
+    std.mem.swap(mut pieces[i].w, mut pieces[i].h)
+    std.mem.swap(mut pieces[i].x, mut pieces[i].y)
+    pieces[i].turned = !pieces[i].turned
+    for k in 0..pieces[i].children.len() { spin(mut pieces, pieces[i].children[k]) }
+}
+
+/// The lengths of the sides of a triangle, and which is the shortest, middle and longest.
+@derive(Copy)
+struct Sides { first: u32, len: [f64; 3], order: [u64; 3] }
+
+priv fn Sides.of(m: uv.Mesh, first: u64) -> Sides {
+    let p = [m.at(first), m.at(first + 1), m.at(first + 2)]
+    let len: [f64; 3] = [length(p[0].sub(p[1])), length(p[1].sub(p[2])), length(p[2].sub(p[0]))]
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for i in 1..3 {
+        if len[i] < len[lo] { lo = i }
+        if len[i] > len[hi] { hi = i }
+    }
+    let mid: u64 = 0
+    while mid == lo || mid == hi { mid += 1 }
+    Sides { first: first.to_u32(), len, order: [lo, mid, hi] }
+}
+
+@inline(always)
+priv fn Sides.key(s: Sides) -> math.Vec3 {
+    math.Vec3 { x: s.len[s.order[0]].to_f32(), y: s.len[s.order[1]].to_f32(), z: s.len[s.order[2]].to_f32() }
+}
+
+/// Two triangles make a box together, as long as the mean of their sides.
+priv fn pair_of(a: Sides, b: Sides) -> Piece {
+    Piece {
+        w: (a.len[a.order[0]] + b.len[b.order[0]]) / 2.0
+        h: (a.len[a.order[1]] + b.len[b.order[1]]) / 2.0
+        content: .Tris { a: a.first, b: .Some(b.first) }
+    }
+}
+
+/// Pairs triangles that are alike.
+priv fn add_triangles(mut pieces: Vec<Piece>, tris: Vec<Sides>) {
+    let tree = KdTree.new([t.key() for t in tris])
+    let taken: Vec<bool> = Vec.filled(tris.len(), false)
+    let same: f32 = 0.00001
+    for i in 0..tris.len() {
+        if taken[i] { continue }
+        taken[i] = true
+        let key = tris[i].key()
+        let .Some(near) = tree.nearest(key, taken) else {
+            pieces.push(Piece { w: tris[i].len[0], h: tris[i].len[1], content: .Tris { a: tris[i].first, b: .None } })
+            break
+        }
+        pieces.push(pair_of(tris[i], tris[near.0.to_u64()]))
+        taken[near.0.to_u64()] = true
+        if near.1 >= same { continue }
+        // Pair everything else that is just like it at once.
+        let alike = [k for k in tree.within(key, same) if !taken[k.to_u64()]]
+        for k in 0..alike.len() / 2 {
+            let a = alike[2 * k].to_u64()
+            let b = alike[2 * k + 1].to_u64()
+            pieces.push(pair_of(tris[a], tris[b]))
+            taken[a] = true
+            taken[b] = true
+        }
+    }
+}
+
+/// `mul_qt_v3` with `rotation_between_vecs_to_quat(normal, z)`, the first two parts.
+priv fn lay_flat(normal: math.Vec3, points: Vec<math.Vec3>) -> Vec<math.Vec2> {
+    let n = uv.vec.normalize3(normal).dir
+    let across = uv.vec.normalize3(n.cross(math.Vec3.Z))
+    let axis = across.dir
+    let angle: f32 = 0.0
+    if across.len > uv.vec.FLT_EPSILON { angle = uv.vec.angle_unit3(n, math.Vec3.Z) }
+    else if n.z > 0.0 { return [p.truncate() for p in points] }
+    else {
+        // The other way up: half a turn round `ortho_v3_v3`.
+        axis = uv.vec.normalize3(math.Vec3 { x: n.z, y: n.z, z: -n.x - n.y }).dir
+        angle = std.f32.PI
+    }
+    let (s, w) = std.f32.sin_cos(0.5 * angle)
+    let q = axis.scale(s)
+    let out: Vec<math.Vec2> = []
+    for p in points {
+        let t0 = -q.x * p.x - q.y * p.y - q.z * p.z
+        let x = w * p.x + q.y * p.z - q.z * p.y
+        let y = w * p.y + q.z * p.x - q.x * p.z
+        let z = w * p.z + q.x * p.y - q.y * p.x
+        out.push(math.Vec2 { x: t0 * -q.x + x * w - y * q.z + z * q.y, y: t0 * -q.y + y * w - z * q.x + x * q.z })
+    }
+    out
+}
+
+/// A face with five sides or more: turned so that the box round it is the smallest, and stretched
+/// over the square.
+priv fn ngon_piece(m: uv.Mesh, mut uvs: [math.Vec2], f: u64) -> Piece {
+    let first = m.first(f)
+    let end = m.end(f)
+    let n = m.normal(f)
+    if n == math.Vec3.ZERO { n = math.Vec3.Z }
+    let flat = lay_flat(n, [m.at(c) for c in first..end])
+    let (sin, cos) = std.f32.sin_cos(uv.hull.fit_angle(flat))
+    let b = uv.vec.Box2.EMPTY
+    for p in mut flat {
+        p = math.Vec2 { x: cos * p.x - sin * p.y, y: sin * p.x + cos * p.y }
+        b.add(p)
+    }
+    let w = b.max.x.to_f64() - b.min.x.to_f64()
+    let h = b.max.y.to_f64() - b.min.y.to_f64()
+    for i in 0..flat.len() {
+        uvs[first + i] = if w < 0.0000001 || h < 0.0000001 { math.Vec2.ZERO } else {
+            math.Vec2 { x: ((flat[i].x.to_f64() - b.min.x.to_f64()) / w).to_f32(), y: ((flat[i].y.to_f64() - b.min.y.to_f64()) / h).to_f32() }
+        }
+    }
+    Piece { w, h, content: .Ngon { first: first.to_u32(), end: end.to_u32() } }
+}
+
+priv fn quad_piece(m: uv.Mesh, f: u64) -> Piece {
+    let c = m.first(f)
+    let p = [m.at(c), m.at(c + 1), m.at(c + 2), m.at(c + 3)]
+    let q = c.to_u32()
+    Piece {
+        w: (length(p[0].sub(p[1])) + length(p[2].sub(p[3]))) / 2.0
+        h: (length(p[1].sub(p[2])) + length(p[0].sub(p[3]))) / 2.0
+        content: .Quad([q, q + 1, q + 2, q + 3])
+    }
+}
+
+/// `face_area_calc`.
+priv fn area(m: uv.Mesh, f: u64) -> f32 {
+    let first = m.first(f)
+    let end = m.end(f)
+    if end - first == 3 { return uv.vec.area_tri3(m.at(first), m.at(first + 1), m.at(first + 2)) }
+    let n = math.Vec3.ZERO
+    let prev = m.at(end - 1)
+    for c in first..end {
+        n = uv.vec.newell(n, prev, m.at(c))
+        prev = m.at(c)
+    }
+    n.length() * 0.5
+}
+
+/// Boxes of one size that can still be joined.
+struct Shelf { w: f64, h: f64, pieces: Vec<u32> }
+
+priv fn shelve(mut shelves: Vec<Shelf>, w: f64, h: f64, piece: u32) {
+    for s in mut shelves {
+        if s.w == w && s.h == h {
+            s.pieces.push(piece)
+            return
+        }
+    }
+    shelves.push(Shelf { w, h, pieces: [piece] })
+}
+
+/// Takes the last `count` boxes of a shelf into a new one.
+priv fn join(mut pieces: Vec<Piece>, mut from: Vec<u32>, count: u64) -> u32 {
+    let kids: Vec<u32> = []
+    for _ in 0..count { if from.try_pop() is .Some(k) { kids.push(k) } }
+    let w = pieces[kids[0].to_u64()].w
+    let h = pieces[kids[0].to_u64()].h
+    let k1 = kids[1].to_u64()
+    if count == 2 { pieces[k1].x = w } else {
+        let k2 = kids[2].to_u64()
+        let k3 = kids[3].to_u64()
+        pieces[k1].x += w
+        pieces[k2].y += w
+        pieces[k3].x += w
+        pieces[k3].y += w
+    }
+    for k in kids { pieces[k.to_u64()].has_parent = true }
+    pieces.push(Piece { w: w * 2.0, h: if count == 2 { h } else { w * 2.0 }, content: .Boxes, children: move kids })
+    (pieces.len() - 1).to_u32()
+}
+
+/// Joins equal boxes two by two and four by four while they stay below `limit`.
+priv fn consolidate(mut pieces: Vec<Piece>, limit: f64) {
+    let square: Vec<Shelf> = []
+    let oblong: Vec<Shelf> = []
+    for i in 0..pieces.len() {
+        let w = pieces[i].w
+        let h = pieces[i].h
+        if w == h { shelve(mut square, w, w, i.to_u32()) } else { shelve(mut oblong, w, h, i.to_u32()) }
+    }
+    let more = true
+    while more {
+        more = false
+        for s in 0..oblong.len() {
+            if !(oblong[s].h < limit) { continue }
+            while oblong[s].pieces.len() >= 2 {
+                more = true
+                let at = join(mut pieces, mut oblong[s].pieces, 2)
+                let w = pieces[at.to_u64()].w
+                let h = pieces[at.to_u64()].h
+                if w == h { shelve(mut square, w, w, at) } else { shelve(mut oblong, w, h, at) }
+            }
+        }
+        for s in 0..square.len() {
+            if !(square[s].w < limit) { continue }
+            square[s].pieces.sort_by { a, b => pieces[a.to_u64()].children.len().cmp(pieces[b.to_u64()].children.len()) }
+            while square[s].pieces.len() >= 4 {
+                more = true
+                let at = join(mut pieces, mut square[s].pieces, 4)
+                let w = pieces[at.to_u64()].w
+                shelve(mut square, w, w, at)
+            }
+        }
+    }
+}
+
+/// Where the boxes go in the map, and the margin round each.
+@derive(Copy)
+struct Target { w: f64, h: f64, margin_w: f64, margin_h: f64 }
+
+@inline(always)
+priv fn at_f32(x: f64, y: f64) -> math.Vec2 { math.Vec2 { x: x.to_f32(), y: y.to_f32() } }
+
+/// `place`: writes the UVs of a box and all in it.
+priv fn put(m: uv.Mesh, mut uvs: [math.Vec2], pieces: Vec<Piece>, at: u32, x: f64, y: f64, t: Target) {
+    let i = at.to_u64()
+    let left = x + pieces[i].x
+    let low = y + pieces[i].y
+    for k in pieces[i].children { put(m, mut uvs, pieces, k, left, low, t) }
+    let x1 = left / t.w + t.margin_w
+    let x2 = (left + pieces[i].w) / t.w - t.margin_w
+    let y1 = low / t.h + t.margin_h
+    let y2 = (low + pieces[i].h) / t.h - t.margin_h
+    match pieces[i].content {
+        .Boxes => {}
+        .Quad(q) => {
+            uvs[q[1].to_u64()] = at_f32(x1, y1)
+            uvs[q[2].to_u64()] = at_f32(x1, y2)
+            uvs[q[3].to_u64()] = at_f32(x2, y2)
+            uvs[q[0].to_u64()] = at_f32(x2, y1)
+        }
+        .Ngon { first, end } => {
+            for c in first.to_u64()..end.to_u64() {
+                uvs[c] = at_f32(x1 + uvs[c].x.to_f64() * (x2 - x1), y1 + uvs[c].y.to_f64() * (y2 - y1))
+            }
+        }
+        .Tris { a, b } => {
+            let turned = pieces[i].turned
+            put_triangle(m, mut uvs, a, turned, [at_f32(x1, y1), at_f32(x1, y2 - t.margin_h), at_f32(x2 - t.margin_w, y1)])
+            if b is .Some(other) {
+                put_triangle(m, mut uvs, other, turned, [at_f32(x2, y2), at_f32(x2, y1 + t.margin_h), at_f32(x1 + t.margin_w, y2)])
+            }
+        }
+    }
+}
+
+/// `Vector.angle` of Python, with half a turn when one has no length.
+priv fn angle_of(a: math.Vec3, b: math.Vec3) -> f64 {
+    let ax = a.x.to_f64()
+    let ay = a.y.to_f64()
+    let az = a.z.to_f64()
+    let bx = b.x.to_f64()
+    let by = b.y.to_f64()
+    let bz = b.z.to_f64()
+    let aa = ax * ax + ay * ay + az * az
+    let bb = bx * bx + by * by + bz * bz
+    if aa == 0.0 || bb == 0.0 { return std.f64.PI }
+    let c = ((ax * bx + ay * by + az * bz) / (std.f64.sqrt(aa) * std.f64.sqrt(bb))).to_f32()
+    std.f32.acos(uv.vec.clamp(c, -1.0, 1.0)).to_f64()
+}
+
+/// Puts the widest angle of a triangle in the corner of its half of the box.
+priv fn put_triangle(m: uv.Mesh, mut uvs: [math.Vec2], first: u32, turned: bool, p: [math.Vec2; 3]) {
+    let c = first.to_u64()
+    let v1 = m.at(c)
+    let v2 = m.at(c + 1)
+    let v3 = m.at(c + 2)
+    let a1 = angle_of(v2.sub(v1), v3.sub(v1))
+    let a2 = angle_of(v1.sub(v2), v3.sub(v2))
+    let angles: Vec<(f64, u64)> = [(a1, 0), (a2, 1), (std.f64.PI - (a1 + a2), 2)]
+    angles.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) } }
+    uvs[c + angles[2].1] = p[0]
+    let second: u64 = if turned { 1 } else { 0 }
+    uvs[c + angles[second].1] = p[1]
+    uvs[c + angles[1 - second].1] = p[2]
+}
+
+/// `uv.lightmap_pack`: gives every face a place of its own in the map, sized by its size in space
+/// in steps of two. For "Share Texture Space" give one mesh with the faces of all.
+pub fn lightmap_pack(m: uv.Mesh, mut uvs: [math.Vec2], faces: [bool], o: Lightmap) {
+    let pieces: Vec<Piece> = []
+    let tris: Vec<Sides> = []
+    let most: f64 = 0.0
+    let least: f64 = 100_000_000.0
+    let total: f64 = 0.0
+    for f in 0..m.face_count() {
+        if !on(faces, f) { continue }
+        let n = m.end(f) - m.first(f)
+        if n == 3 { tris.push(Sides.of(m, m.first(f))) } else if n == 4 { pieces.push(quad_piece(m, f)) } else { pieces.push(ngon_piece(m, mut uvs, f)) }
+        let a = area(m, f).to_f64()
+        most = std.f64.max(most, a)
+        least = std.f64.min(least, a)
+        total += a
+    }
+    if !tris.is_empty() { add_triangles(mut pieces, tris) }
+    if pieces.is_empty() { return }
+
+    // The sizes boxes can have, each half of the one before.
+    let margin_div = std.f64.trunc(1.0 / (o.margin.to_f64() / 100.0))
+    let side = std.f64.sqrt(total)
+    let len = std.f64.sqrt(most)
+    let min_len = std.f64.sqrt(least)
+    let sizes: Vec<f64> = []
+    while len > min_len {
+        sizes.push(len)
+        len = len / 2.0
+        if len / 4.0 < side / margin_div { break }
+    }
+    if sizes.is_empty() { sizes.push(len) }
+    sizes.reverse()
+
+    for i in 0..pieces.len() {
+        let w = nearest_size(sizes, pieces[i].w)
+        let h = nearest_size(sizes, pieces[i].h)
+        pieces[i].w = w
+        pieces[i].h = h
+        if w > h { spin(mut pieces, i.to_u32()) }
+    }
+    if sizes[0] > 0.0 { consolidate(mut pieces, std.f64.trunc(side / sizes[0] / o.box_div.to_f64())) }
+
+    let top = [i.to_u32() for i in 0..pieces.len() if !pieces[i].has_parent]
+    let odd = false
+    for back in 0..top.len() {
+        let at = top[top.len() - 1 - back]
+        if pieces[at.to_u64()].w == pieces[at.to_u64()].h { continue }
+        odd = !odd
+        if odd { spin(mut pieces, at) }
+    }
+    let boxes = [uv.boxpack.Box { w: pieces[i.to_u64()].w.to_f32(), h: pieces[i.to_u64()].h.to_f32() } for i in top]
+    let size = uv.boxpack.pack(mut boxes, true)
+    let w = size.w.to_f64()
+    let h = size.h.to_f64()
+    let t = Target { w, h, margin_w: w / margin_div / w, margin_h: h / margin_div / h }
+    for i in 0..top.len() { put(m, mut uvs, pieces, top[i], boxes[i].x.to_f64(), boxes[i].y.to_f64(), t) }
+}
+
+/// The size closest to `x`, in units of the smallest: 1, 2, 4 and so on.
+priv fn nearest_size(sizes: Vec<f64>, x: f64) -> f64 {
+    let best: f64 = 1_000_000_000.0
+    let out: f64 = 0.0
+    let unit: f64 = 1.0
+    for s in sizes {
+        let d = std.f64.abs(s - x)
+        if d < best {
+            best = d
+            out = unit
+        }
+        unit *= 2.0
+    }
+    out
+}
