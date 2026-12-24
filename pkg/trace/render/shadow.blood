@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/kernel/integrator/intersect_shadow.h, shade_shadow.h, shade_light.h,
+// intersect_dedicated_light.h, shade_dedicated_light.h, kernel/light/sample.h (Apache-2.0, Blender Foundation).
+
+namespace trace
+
+const MAX_LOBES: u64 = 64
+const LINK_STEPS: u32 = 1024
+
+@inline(always)
+priv fn least3(a: f32, b: f32, c: f32) -> f32 { fmin(fmin(a, b), c) }
+
+/// One corner of `shadow_ray_smooth_surface_offset`: how high its tangent plane is over `p`.
+priv fn over_corner(at: math.Vec3, n: math.Vec3, b: math.Vec3, c: math.Vec3, p: math.Vec3, sign: f32) -> f32 {
+    let h = fmax(fmax(sign * b.sub(at).dot(n), sign * c.sub(at).dot(n)), 0.0)
+    fmax(sign * at.sub(p).dot(n) + h, 0.0)
+}
+
+/// `shadow_ray_smooth_surface_offset`: from the flat triangle to the round surface it stands for.
+priv fn Shading.lift(s: Shading, k: Kernel, ng: math.Vec3) -> math.Vec3 {
+    if k.object(s.object).normal_offset == NONE { return ZERO3 }
+    let t = k.triangle(s.object, s.prim, s.time)
+    let n = k.normals_at(s.object, s.prim, s.time)
+    let u = 1.0 - s.u - s.v
+    let v = s.u
+    let w = s.v
+    let p = blend3(t.a, u, t.b, v, t.c, w)
+    let up = blend3(n.a, u, n.b, v, n.c, w)
+    if s.object_flag & OB_APPLIED == 0 { up = s.tfm.dir(up) }
+    let a = n.c.sub(n.a).dot(t.a.sub(t.c))
+    let b = n.c.sub(n.b).dot(t.b.sub(t.c))
+    let c = n.b.sub(n.a).dot(t.b.sub(t.a))
+    let h = a * u * (u - 1.0) + (a + b + c) * u * v + b * v * (v - 1.0)
+    let sign: f32 = if up.dot(ng) > 0.0 { 1.0 } else { -1.0 }
+    let low = least3(over_corner(t.a, n.a, t.b, t.c, p, sign), over_corner(t.b, n.b, t.a, t.c, p, sign), over_corner(t.c, n.c, t.a, t.b, p, sign))
+    up.scale(sign * fmax(low, sign * h * 0.5))
+}
+
+/// `shadow_ray_offset`: where a shadow ray starts, moved off the surface when the object asks for it.
+fn Shading.leave_towards(s: Shading, k: Kernel, d: math.Vec3, mut skip_self: bool) -> math.Vec3 {
+    if s.kind & PRIM_TRIANGLE == 0 || s.shader & SHADER_SMOOTH == 0 { return s.p }
+    let cutoff = k.object(s.object).geometry_offset
+    if !(cutoff > 0.0) { return s.p }
+    let nl = s.n.dot(d)
+    let ng = if nl < 0.0 { s.ng.neg() } else { s.ng }
+    nl = nl.abs()
+    let ngl = ng.dot(d)
+    let amount = if nl < cutoff { fclamp(2.0 - (ngl + nl) / cutoff, 0.0, 1.0) } else { fclamp(1.0 - ngl / cutoff, 0.0, 1.0) }
+    if !(amount > 0.0) { return s.p }
+    skip_self = ngl > 0.0
+    madd(s.p, s.lift(k, ng), amount)
+}
+
+/// `shadow_ray_setup`
+fn shadow_ray(k: Kernel, s: Shading, ls: LightSample, p: math.Vec3, skip_self: bool) -> Ray {
+    let r = Ray { p, d: ls.d, tmax: FLT_MAX, time: s.time, dp: s.dp, light_prim: ls.prim, light_object: ls.object }
+    if ls.t != FLT_MAX {
+        let to = ls.p.sub(p)
+        let len = len3(to)
+        r.tmax = len
+        r.d = if len > 0.0 { v3(to.x / len, to.y / len, to.z / len) } else { v3(1.0, 0.0, 0.0) }
+    }
+    if ls.shader & SHADER_CAST_SHADOW == 0 { r.tmin = r.tmax }
+    if skip_self { r.self_prim = s.prim; r.self_object = s.object }
+    r
+}
+
+/// `light_sample_terminate`: dim light is left to chance when there is no light tree. Returns what the light
+/// is worth then, 0 when it is dropped.
+fn Kernel.keep_light(k: Kernel, rng: Rng, l: math.Vec3) -> f32 {
+    if is_zero3(l) { return 0.0 }
+    if k.settings.light_tree || k.settings.light_threshold == 0.0 { return 1.0 }
+    let chance = max3(abs3(l)) * k.settings.exposure / k.settings.light_threshold
+    if chance >= 1.0 { return 1.0 }
+    if rng.d1(k.sampler, DIM_LIGHT_TERMINATE) >= chance { 0.0 } else { 1.0 / chance }
+}
+
+/// `integrate_light_nee`: the colour of the light a shadow ray goes to.
+priv fn light_color<M: Materials>(k: Kernel, m: M, mut s: Shading, q: ShadowPath, linked: Option<Hit>) -> math.Vec3 {
+    let ray = q.ray
+    let kind = k.object(ray.light_object).kind
+    if kind == PRIM_LAMP {
+        let l = k.lights.lights[ray.light_prim.to_u64()]
+        if l.kind == LIGHT_BACKGROUND { s.from_background(k, ray.p, ray.d, fmin(ray.dd, k.lights.map_dd), ray.time) } else {
+            let p = if ray.tmax == FLT_MAX { ray.d.neg() } else { madd(ray.p, ray.d, ray.tmax) }
+            let at = k.lamp_point(ray.light_prim, p, ray.d)
+            s.from_light(k, p, at.ng, ray.d.neg(), l.shader, l.object, ray.light_prim, at.uv, ray.tmax, ray.time)
+        }
+        s.evaluate(k, m, PathInfo { visibility: 0, flag: PATH_EMISSION, ..q.info }, 0)
+        return if l.kind == LIGHT_BACKGROUND { s.emission } else { s.emitted() }
+    }
+    let h = Hit { t: ray.tmax, prim: ray.light_prim, object: ray.light_object, kind }
+    if linked is .Some(l) { h = l } else {
+        let p = ray.p
+        let d = ray.d
+        let ob = k.object(ray.light_object)
+        if ob.flag & OB_APPLIED == 0 {
+            let inv = if ob.flag & OB_MOTION != 0 { k.transform_at(ray.light_object, ray.time).inverse() } else { ob.itfm }
+            p = inv.point(p)
+            d = inv.dir(d)
+        }
+        let uv = triangle_uv(p, d, k.triangle(ray.light_object, ray.light_prim, ray.time))
+        h.u = uv.x
+        h.v = uv.y
+    }
+    s.from_hit(k, ray, h)
+    s.evaluate(k, m, PathInfo { visibility: 0, flag: PATH_EMISSION, ..q.info }, 0)
+    s.emitted()
+}
+
+/// Finds a light's colour when it is not known yet, then casts the shadow.
+fn light_shadow<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut q: ShadowPath, known: bool, weight: f32, linked: Option<Hit>) {
+    if !known {
+        let c = light_color(k, m, mut w.other, q, linked)
+        let keep = k.keep_light(q.rng, c.scale(weight))
+        if keep == 0.0 { return }
+        q.throughput = mul3(q.throughput, c.scale(keep))
+    }
+    cast_shadow(k, m, f, mut w, mut row, mut q)
+}
+
+/// `integrator_intersect_shadow` and `integrator_shade_shadow`: what is left of the light behind see-through
+/// surfaces and volumes, added to the picture.
+fn cast_shadow<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut q: ShadowPath) {
+    let visibility = if k.transparent_shadows { VISIBLE_SHADOW } else { VISIBLE_SHADOW_OPAQUE }
+    if q.flag & PATH_CATCHER_PASS != 0 { visibility = visibility << 16 }
+    let most = if q.transparent_bounce < k.settings.transparent_bounces { k.settings.transparent_bounces - q.transparent_bounce } else { 0 }
+    if k.blocked(q.ray, visibility, most, mut w.hits, mut w.stack) { return }
+    let info = q.info
+    info.visibility = VISIBLE_SHADOW
+    info.flag = 0
+    for i in 0..w.hits.len() + 1 {
+        if q.inside.count > 0 {
+            let ray = q.ray
+            if i > 0 { ray.tmin = w.hits[i - 1].t }
+            if i < w.hits.len() { ray.tmax = w.hits[i].t }
+            volume_shadow(k, m, mut w.other, mut q, ray)
+            if is_zero3(q.throughput) { return }
+        }
+        if i == w.hits.len() { break }
+        w.other.from_hit(k, q.ray, w.hits[i])
+        if w.other.shader_flag & SD_ONLY_VOLUME == 0 {
+            info.transparent_bounce = q.transparent_bounce
+            info.rng = q.rng
+            w.other.evaluate(k, m, info, 0)
+        } else {
+            q.volume_bounds += 1
+            if q.volume_bounds > VOLUME_BOUNDS_MAX { return }
+        }
+        if k.has_volume { q.inside.cross(w.other) }
+        q.throughput = mul3(q.throughput, w.other.transparency())
+        if is_zero3(q.throughput) { return }
+        q.transparent_bounce += 1
+        q.rng.offset += DIM_BOUNCE
+    }
+    let l = k.clamp_light(q.throughput, q.bounce)
+    let a = Arrival { at: q.at, sample: q.rng.sample, visibility: q.visibility, flag: q.flag, direct: q.bounce == 0, diffuse: q.diffuse, glossy: q.glossy }
+    if q.flag & PATH_SHADOW_FOR_AO != 0 {
+        if q.visibility & VISIBLE_CAMERA != 0 { f.add3(mut row, q.at, PASS_AO, l) }
+        if k.settings.ao_additive != 0.0 { f.add_combined(k, mut row, a, mul3(l, q.unshadowed), 0.0) }
+        return
+    }
+    f.add_combined(k, mut row, a, l, 0.0)
+    f.add_light(mut row, a, l, NO_PASS, q.lightgroup)
+}
+
+/// `shadow_linking_pick_mesh_intersection`: glowing meshes with shadow linking along a ray, one kept by chance.
+/// The ray is cut where nothing behind can light it.
+priv fn pick_linked_mesh(k: Kernel, mut w: Worker, p: Path, mut ray: Ray, mut rng: Lcg, mut found: Hit) -> u32 {
+    let from = ray.tmin
+    let n: u32 = 0
+    let clear = p.transparent_bounce
+    let bounds = p.volume_bounds
+    for _ in 0..LINK_STEPS {
+        let h = k.nearest(ray, p.sees(), mut w.stack)
+        if h.prim == NONE { break }
+        let flags = k.flags_of(k.hit_shader(h))
+        let ob = k.object(h.object)
+        if flags & SD_HAS_EMISSION != 0 && ob.shadow_set_membership != ALL_SETS && k.linked(p.mis_object, h.object) {
+            n += 1
+            if found.prim == NONE || rng.next() < 1.0 / n.to_f32() { found = h }
+        }
+        let stop = false
+        if flags & (SD_ONLY_VOLUME | SD_TRANSPARENT_SHADOW) == 0 { stop = ob.blocker_shadow_set == 0 }
+        else if flags & SD_ONLY_VOLUME != 0 { bounds += 1; stop = bounds >= VOLUME_BOUNDS_MAX }
+        else { clear += 1; stop = clear >= k.settings.transparent_bounces }
+        if stop { ray.tmax = h.t; break }
+        ray.tmin = t_offset(h.t)
+        ray.self_prim = NONE
+        ray.self_object = NONE
+    }
+    ray.tmin = from
+    n
+}
+
+/// `integrator_intersect_dedicated_light` and `integrator_shade_dedicated_light`: light from shadow-linked lights
+/// that the path itself would find blocked by things that cast no shadow for them.
+fn shade_linked_light<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], p: Path) {
+    let ray = Ray { self_prim: p.hit.prim, self_object: p.hit.object, ..p.ray }
+    let rng = Lcg.new(p.rng, 0x68bc_21eb)
+    let h = Hit {}
+    let n = pick_linked_mesh(k, mut w, p, mut ray, mut rng, mut h)
+    n = k.hit_linked_lamps(ray, p.visibility, p.flag, p.hit, p.mis_object, mut rng, n, mut h)
+    if n == 0 { return }
+    let shader: u32 = 0
+    let by = ONE3
+    let weight = n.to_f32()
+    if h.kind == PRIM_LAMP {
+        let l = k.lights.lights[h.prim.to_u64()]
+        let e = if l.kind == LIGHT_SUN { eval_sun(l, ray.d) } else { k.eval_lamp(h.prim, ray.p, ray.d, h.t, p.mis_n, p.flag) }
+        if e.eval_fac == 0.0 || !light_visible(l.shader, p.visibility, p.flag) { return }
+        shader = l.shader
+        by = l.strength
+        weight *= e.eval_fac * p.lamp_weight(k, h.object, e.pdf)
+    } else {
+        w.other.from_hit(k, p.ray, h)
+        if w.other.shader_flag & SD_ONLY_VOLUME != 0 { return }
+        shader = w.other.shader
+        weight *= p.surface_weight(k, w.other)
+    }
+    let about: view Shader = k.shaders[(shader & SHADER_MASK).to_u64()]
+    if about.constant_emission { by = mul3(by, about.emission) }
+    by = by.scale(weight)
+    if is_zero3(by) { return }
+    let to = Ray { tmax: h.t, light_prim: h.prim, light_object: h.object, ..ray }
+    let q = p.shadow(to, by, k.object(h.object).lightgroup)
+    q.bounce -= 1
+    q.flag |= PATH_SHADOW_FOR_LINKING
+    light_shadow(k, m, f, mut w, mut row, mut q, about.constant_emission, average3(by), .Some(h))
+}

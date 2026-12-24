@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND Zlib
+// Ported from extern/bullet2/src: BulletDynamics/Dynamics/btDiscreteDynamicsWorld.cpp,
+// BulletCollision/CollisionDispatch/btCollisionWorld.cpp, btSimulationIslandManager.cpp,
+// btUnionFind.cpp, btCollisionDispatcher.cpp; LinearMath/btAlignedObjectArray.h.
+// Copyright (c) 2003-2009 Erwin Coumans  https://bulletphysics.org
+// This is an altered version of that software: see rigid/LICENSE-BULLET.
+
+/// All bodies together, and one step of time.
+namespace sim.rigid
+
+struct World {
+    shapes: Vec<Shape>
+    bodies: Vec<Body>
+    /// `m_collisionObjects` and `m_nonStaticRigidBodies`: the order things happen in.
+    order: Vec<u32>
+    moving: Vec<u32>
+    broad: Broad
+    narrow: Narrow
+    solving: Solving
+    joints: Vec<Joint>
+    /// `m_objectsWithoutCollisionCheck`: pairs of bodies that pass through each other.
+    apart: Set<u64>
+    gravity: V3
+    /// Scratch.
+    gone: Vec<i32>
+    roots: Vec<Root>
+    touching: Vec<Tagged>
+    holding: Vec<Tagged>
+    group: Vec<u32>
+    batch: Vec<u32>
+    held: Vec<u32>
+}
+
+/// `btElement` of `btUnionFind`. `size` holds a place in `order` later on.
+@derive(Copy)
+struct Root { id: i32, size: i32 }
+
+/// A manifold or a joint, and its island.
+@derive(Copy)
+struct Tagged { island: i32, at: u32 }
+
+/// `m_minimumSolverBatchSize`: islands are solved together until this many contacts and joints are there.
+const BATCH: u64 = 128
+
+fn World.new() -> World {
+    World {
+        shapes: [], bodies: [], order: [], moving: [], broad: Broad.new(), narrow: Narrow.new(), solving: Solving.new()
+        joints: [], apart: Set.new(), gravity: ZERO, gone: [], roots: [], touching: [], holding: [], group: [], batch: [], held: []
+    }
+}
+
+/// `setGravity`.
+fn World.set_gravity(mut w: World, g: V3) {
+    w.gravity = g
+    for i in w.moving { if w.bodies[i.to_u64()].is_active() { w.bodies[i.to_u64()].set_gravity(g) } }
+}
+
+/// `addRigidBody`.
+fn World.add(mut w: World, i: u64) {
+    if w.bodies[i].moves() { w.bodies[i].set_gravity(w.gravity) }
+    if w.bodies[i].fixed { w.bodies[i].set_activity(.Sleeping) } else { w.moving.push(i.to_u32()) }
+    w.order.push(i.to_u32())
+    w.bodies[i].present = true
+    let b = w.bodies[i]
+    w.broad.add(i, w.shapes[b.shape].bounds(b.xf), !b.moves(), b.groups)
+}
+
+/// `removeRigidBody`.
+fn World.remove(mut w: World, i: u64) {
+    if !w.bodies[i].present { return }
+    w.bodies[i].present = false
+    drop_from(mut w.moving, i.to_u32())
+    for k in 0..w.broad.pairs.len() {
+        let p = w.broad.pairs[k]
+        if (p.a.to_u64() == i || p.b.to_u64() == i) && p.algo >= 0 {
+            w.narrow.release(p.algo)
+            w.broad.pairs[k].algo = -1
+        }
+    }
+    w.broad.remove(i)
+    drop_from(mut w.order, i.to_u32())
+}
+
+/// `btAlignedObjectArray::remove`: the last takes its place.
+fn drop_from(mut xs: Vec<u32>, x: u32) {
+    for k in 0..xs.len() {
+        if xs[k] == x {
+            let last = xs.len() - 1
+            xs[k] = xs[last]
+            xs.truncate(last)
+            return
+        }
+    }
+}
+
+/// `stepSimulation(dt, 0, dt)`, the way Blender calls it.
+fn World.step(mut w: World, dt: f64) {
+    if fabs(dt) >= EPSILON {
+        for i in w.order {
+            let k = i.to_u64()
+            if w.bodies[k].kinematic && w.bodies[k].activity != .Sleeping { w.bodies[k].follow(dt) }
+        }
+        for i in w.moving {
+            let k = i.to_u64()
+            if w.bodies[k].is_active() && w.bodies[k].moves() { w.bodies[k].push(w.bodies[k].pull) }
+        }
+        w.single_step(dt)
+    }
+    for i in w.moving {
+        let k = i.to_u64()
+        if w.bodies[k].is_active() && w.bodies[k].moves() { w.bodies[k].show() }
+        w.bodies[k].force = ZERO
+    }
+}
+
+/// `internalSingleStepSimulation`.
+fn World.single_step(mut w: World, dt: f64) {
+    for i in w.moving {
+        let k = i.to_u64()
+        if w.bodies[k].moves() {
+            w.bodies[k].damp(dt)
+            w.bodies[k].next = integrate(w.bodies[k].xf, w.bodies[k].lin, w.bodies[k].ang, dt)
+        }
+    }
+    w.move_boxes()
+    w.broad.tidy(mut w.gone)
+    for a in w.gone { w.narrow.release(a) }
+    w.touch()
+    w.find_islands()
+    w.solve(dt)
+    for i in w.moving {
+        let k = i.to_u64()
+        if w.bodies[k].is_active() && w.bodies[k].moves() {
+            w.bodies[k].move_to(integrate(w.bodies[k].xf, w.bodies[k].lin, w.bodies[k].ang, dt))
+        }
+        w.bodies[k].rest(dt)
+    }
+}
+
+/// `updateAabbs`: boxes 2 cm larger than the shapes, around where bodies are and where they go.
+fn World.move_boxes(mut w: World) {
+    let pad = splat(0.02)
+    for i in w.order {
+        let k = i.to_u64()
+        let b = w.shapes[w.bodies[k].shape].bounds(w.bodies[k].xf)
+        b = Box3 { lo: b.lo.minus(pad), hi: b.hi.plus(pad) }
+        if w.bodies[k].moves() {
+            let n = w.shapes[w.bodies[k].shape].bounds(w.bodies[k].next)
+            b = Box3 { lo: b.lo.lower(n.lo.minus(pad)), hi: b.hi.upper(n.hi.plus(pad)) }
+        }
+        if w.bodies[k].fixed || b.hi.minus(b.lo).len2() < 1.0e12 {
+            w.broad.move_box(k, b)
+        } else {
+            w.bodies[k].set_activity(.Lost)
+        }
+    }
+}
+
+/// `dispatchAllCollisionPairs` with `defaultNearCallback`.
+fn World.touch(mut w: World) {
+    for k in 0..w.broad.pairs.len() {
+        let p = w.broad.pairs[k]
+        let a = p.a.to_u64()
+        let b = p.b.to_u64()
+        if !w.bodies[a].is_active() && !w.bodies[b].is_active() { continue }
+        if !w.apart.is_empty() && w.apart.contains(pair_key(p.a, p.b)) { continue }
+        let sa = w.bodies[a].shape
+        let sb = w.bodies[b].shape
+        let algo = p.algo
+        if algo < 0 {
+            algo = w.narrow.find(w.shapes, w.bodies, sa, sb, a, b)
+            w.broad.pairs[k].algo = algo
+        }
+        let r = Touch { a, b, manifold: -1 }
+        w.narrow.collide(w.shapes, w.bodies, algo, sa, w.bodies[a].xf, sb, w.bodies[b].xf, mut r)
+    }
+}
+
+fn pair_key(a: u32, b: u32) -> u64 { if a < b { a.to_u64() << 32 | b.to_u64() } else { b.to_u64() << 32 | a.to_u64() } }
+
+fn root_of(mut roots: Vec<Root>, i: i32) -> i32 {
+    let x = i
+    while x != roots[x.to_u64()].id {
+        let up = roots[roots[x.to_u64()].id.to_u64()].id
+        roots[x.to_u64()].id = up
+        x = up
+    }
+    x
+}
+
+fn unite(mut roots: Vec<Root>, p: i32, q: i32) {
+    let i = root_of(mut roots, p)
+    let j = root_of(mut roots, q)
+    if i != j { roots[i.to_u64()].id = j }
+}
+
+/// `calculateSimulationIslands`, then `buildIslands`: what touches moves and sleeps as one.
+fn World.find_islands(mut w: World) {
+    w.roots.clear()
+    for i in w.order {
+        let k = i.to_u64()
+        w.bodies[k].seat = -1
+        if w.bodies[k].moves() {
+            let n = w.roots.len().to_i32()
+            w.bodies[k].island = n
+            w.roots.push(Root { id: n, size: 1 })
+        }
+    }
+    for p in w.broad.pairs {
+        let a = w.bodies[p.a.to_u64()]
+        let b = w.bodies[p.b.to_u64()]
+        if a.moves() && b.moves() { unite(mut w.roots, a.island, b.island) }
+    }
+    for j in w.joints {
+        let a = j.a.to_u64()
+        let b = j.b.to_u64()
+        if j.enabled && w.bodies[a].moves() && w.bodies[b].moves() { unite(mut w.roots, w.bodies[a].island, w.bodies[b].island) }
+    }
+    let n: u64 = 0
+    for at in 0..w.order.len() {
+        let k = w.order[at].to_u64()
+        if w.bodies[k].moves() {
+            w.bodies[k].island = root_of(mut w.roots, n.to_i32())
+            w.roots[n].size = at.to_i32()
+            n += 1
+        } else {
+            w.bodies[k].island = -1
+            w.bodies[k].seat = -2
+        }
+    }
+    for i in 0..n {
+        let r = root_of(mut w.roots, i.to_i32())
+        w.roots[i].id = r
+    }
+    if n > 1 { quick_sort(mut w.roots, 0, (n - 1).to_i64()) }
+    let from: u64 = 0
+    while from < n {
+        let to = from + 1
+        while to < n && w.roots[to].id == w.roots[from].id { to += 1 }
+        let asleep = true
+        for i in from..to { if w.bodies[w.member(i)].activity is .Active | .Awake { asleep = false } }
+        for i in from..to {
+            let k = w.member(i)
+            if asleep {
+                w.bodies[k].set_activity(.Sleeping)
+            } else if w.bodies[k].activity == .Sleeping {
+                w.bodies[k].set_activity(.Tired)
+                w.bodies[k].idle = 0.0
+            }
+        }
+        from = to
+    }
+}
+
+@inline(always)
+fn World.member(w: World, i: u64) -> u64 { w.order[w.roots[i].size.to_u64()].to_u64() }
+
+/// `btAlignedObjectArray::quickSort` by island. It does not keep the order of equals, and Bullet
+/// solves in the order it leaves.
+trait Keyed { fn sort_key(x: Self) -> i32 }
+impl Keyed for Root { fn sort_key(x: Self) -> i32 { x.id } }
+impl Keyed for Tagged { fn sort_key(x: Self) -> i32 { x.island } }
+
+fn quick_sort<T: Keyed>(mut xs: Vec<T>, lo: i64, hi: i64) {
+    let i = lo
+    let j = hi
+    let x = Keyed.sort_key(xs[((lo + hi) / 2).to_u64()])
+    loop {
+        while Keyed.sort_key(xs[i.to_u64()]) < x { i += 1 }
+        while x < Keyed.sort_key(xs[j.to_u64()]) { j -= 1 }
+        if i <= j {
+            xs.swap(i.to_u64(), j.to_u64())
+            i += 1
+            j -= 1
+        }
+        if i > j { break }
+    }
+    if lo < j { quick_sort(mut xs, lo, j) }
+    if i < hi { quick_sort(mut xs, i, hi) }
+}
+
+/// The second half of `buildIslands`, `processIslands` and `solveConstraints`.
+fn World.solve(mut w: World, dt: f64) {
+    w.solving.dt = dt
+    w.touching.clear()
+    for at in w.narrow.order {
+        let a = w.narrow.manifolds[at.to_u64()].a.to_u64()
+        let b = w.narrow.manifolds[at.to_u64()].b.to_u64()
+        if w.bodies[a].activity == .Sleeping && w.bodies[b].activity == .Sleeping { continue }
+        if w.bodies[a].kinematic && w.bodies[a].activity != .Sleeping { w.bodies[b].wake() }
+        if w.bodies[b].kinematic && w.bodies[b].activity != .Sleeping { w.bodies[a].wake() }
+        if w.bodies[a].moves() || w.bodies[b].moves() {
+            let island = if w.bodies[a].island >= 0 { w.bodies[a].island } else { w.bodies[b].island }
+            w.touching.push(Tagged { island, at })
+        }
+    }
+    if w.touching.len() > 1 { quick_sort(mut w.touching, 0, w.touching.len().to_i64() - 1) }
+    w.holding.clear()
+    for k in 0..w.joints.len() {
+        let a = w.bodies[w.joints[k].a.to_u64()].island
+        let island = if a >= 0 { a } else { w.bodies[w.joints[k].b.to_u64()].island }
+        w.holding.push(Tagged { island, at: k.to_u32() })
+    }
+    if w.holding.len() > 1 { quick_sort(mut w.holding, 0, w.holding.len().to_i64() - 1) }
+    let tie: u64 = 0
+    while tie < w.holding.len() && w.holding[tie].island < 0 { tie += 1 }
+    w.group.clear()
+    w.batch.clear()
+    w.held.clear()
+    let next: u64 = 0
+    let from: u64 = 0
+    while from < w.roots.len() {
+        let island = w.roots[from].id
+        let to = from
+        let awake = false
+        while to < w.roots.len() && w.roots[to].id == island {
+            if w.bodies[w.member(to)].is_active() { awake = true }
+            to += 1
+        }
+        let start = next
+        while next < w.touching.len() && w.touching[next].island == island { next += 1 }
+        let first = tie
+        while tie < w.holding.len() && w.holding[tie].island == island { tie += 1 }
+        if awake {
+            for i in from..to { w.group.push(w.member(i).to_u32()) }
+            for i in start..next { w.batch.push(w.touching[i].at) }
+            for i in first..tie { w.held.push(w.holding[i].at) }
+            if w.batch.len() + w.held.len() > BATCH { w.solve_batch() }
+        }
+        from = to
+    }
+    w.solve_batch()
+}
+
+fn World.solve_batch(mut w: World) {
+    w.solving.solve(mut w.bodies, mut w.narrow.manifolds, mut w.joints, w.group, w.batch, w.held)
+    w.group.clear()
+    w.batch.clear()
+    w.held.clear()
+}

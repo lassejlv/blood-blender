@@ -31,7 +31,7 @@ def write(w, name, specs, blend=False):
     g = t.store(g, "out_normal", points.outputs["Normal"], "FLOAT_VECTOR")
     cloud = t.run(g).pointcloud
     w.case(name)
-    write_curves(w, data, extra=extra)
+    write_curves(w, data, extra=extra, mask_unused=False)
     w.f("e_positions", get(cloud, "position"))
     w.f("e_tangents", get(cloud, "out_tangent"))
     w.f("e_normals", get(cloud, "out_normal"))
@@ -83,6 +83,10 @@ def handles(n, r):
 
 
 write(w, "poly", variants("POLY"), True)
+write(w, "large_tilt", [
+    dict(type="POLY", points=spread(90, 8), normal_mode=0,
+         tilt=[120, -127.125, 1e8, -1e12, 1e18, -1e25, 1e30, -3e38]),
+])
 write(w, "catmull", variants("CATMULL_ROM"), True)
 write(w, "bezier_mixed", variants("BEZIER", handles) + variants("BEZIER", handles), True)
 write(w, "bezier_auto", variants("BEZIER", lambda n, r: dict(tl=[1] * n, tr=[1] * n)))
