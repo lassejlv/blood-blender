@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/operators/bmo_dissolve.cc and its operators in
+// source/blender/editors/mesh/editmesh_tools.cc.
+
+namespace mesh_clean
+
+// Flags of the running operator.
+const V_MARK: u16 = 1
+const V_SPLIT: u16 = 2
+const V_PAIR: u16 = 4
+const V_LOOSE: u16 = 8
+const V_TEAR: u16 = 16
+const E_GONE: u16 = 2
+const E_LOOSE: u16 = 8
+const E_CHAIN: u16 = 16
+
+/// `bm_vert_collapse_edge_and_merge`: joins the two edges at `v`, without leaving a visible edge at a
+/// hidden vertex.
+priv fn collapse_pair(mut bm: bmesh.BMesh, v: bmesh.Vert, del: bool) {
+    let .Some((a, b)) = v.edge_pair(bm) else { return }
+    if !(a.has(bm, bmesh.HIDDEN) && b.has(bm, bmesh.HIDDEN)) { a.off(mut bm, bmesh.HIDDEN); b.off(mut bm, bmesh.HIDDEN) }
+    let both = a.hflag(bm) | b.hflag(bm)
+    a.set_hflag(mut bm, both)
+    b.set_hflag(mut bm, both)
+    let e = bm.vert_collapse_edge(v.e(bm), v, del, true, true)
+    if e.is_nil() || e.has(bm, bmesh.HIDDEN) || !(e.v1(bm).has(bm, bmesh.HIDDEN) || e.v2(bm).has(bm, bmesh.HIDDEN)) { return }
+    if e.has(bm, bmesh.SELECT) { bm.edge_select_set_noflush(e, false) }
+    e.on(mut bm, bmesh.HIDDEN)
+}
+
+/// `bm_face_split`: cuts the corners at vertices with the flag `f` off their faces. With `del` the
+/// edges at those vertices go as well.
+priv fn cut_corners(mut bm: bmesh.BMesh, f: u16, del: bool) {
+    let gone: Vec<bmesh.Vert> = []
+    for v in bm.verts_flagged(f) {
+        if v.is_edge_pair(bm) { continue }
+        for l in v.loops(bm) {
+            if l.f(bm).len(bm) <= 3 || l.next(bm).v(bm).o_has(bm, f) || l.prev(bm).v(bm).o_has(bm, f) { continue }
+            let _ = bm.face_split(l.f(bm), l.next(bm), l.prev(bm), bmesh.Edge.NIL, true)
+        }
+        gone.push(v)
+    }
+    if !del { return }
+    while gone.try_pop() is .Some(v) { while !v.e(bm).is_nil() { bm.edge_kill(v.e(bm)) } }
+}
+
+/// Removes what only the faces that were joined had: edges without a face, then vertices without an edge.
+priv fn drop_loose_edges(mut bm: bmesh.BMesh) { for e in bm.edges_flagged(E_LOOSE) { if e.l(bm).is_nil() { bm.edge_kill(e) } } }
+priv fn drop_loose_verts(mut bm: bmesh.BMesh) { for v in bm.verts_flagged(V_LOOSE) { if v.e(bm).is_nil() { bm.vert_kill(v) } } }
+
+/// `bmo_dissolve_verts_exec`
+pub fn dissolve_verts(mut bm: bmesh.BMesh, verts: [bmesh.Vert], face_split: bool, boundary_tear: bool) {
+    bm.push()
+    for v in verts { v.o_on(mut bm, V_MARK | V_LOOSE) }
+    if face_split { cut_corners(mut bm, V_MARK, false) }
+    if boundary_tear {
+        for v in verts {
+            if v.is_edge_pair(bm) { continue }
+            for e in v.edges(bm) { if e.is_boundary(bm) { v.o_on(mut bm, V_TEAR); break } }
+        }
+        cut_corners(mut bm, V_TEAR, true)
+    }
+    for v in verts {
+        let loops = v.loops(bm)
+        for first in loops { for l in first.f(bm).loops(bm) { l.v(bm).o_on(mut bm, V_LOOSE); l.e(bm).o_on(mut bm, E_LOOSE) } }
+        if !loops.is_empty() { for e in v.edges(bm) { if e.is_wire(bm) { bm.edge_kill(e) } } }
+    }
+    // Marked before anything changes.
+    for v in verts { if v.is_edge_pair(bm) { v.o_on(mut bm, V_PAIR) } }
+    for v in verts {
+        if v.o_has(bm, V_PAIR) { continue }
+        for e in v.edges(bm) { if e.loop_pair(bm) is .Some((a, b)) { let _ = bm.faces_join_pair(a, b, false, false) } }
+    }
+    drop_loose_edges(mut bm)
+    for v in verts { collapse_pair(mut bm, v, false) }
+    drop_loose_verts(mut bm)
+    bm.pop(bmesh.After.ALL)
+}
+
+/// `bmo_find_end_of_chain`: the vertex where the row of edges from `e` over `v` ends. Marks the edges
+/// on the way, and answers nothing when it meets one that is marked.
+priv fn chain_end(mut bm: bmesh.BMesh, from: bmesh.Edge, start: bmesh.Vert, f: u16) -> Option<bmesh.Vert> {
+    let e = from
+    let v = start
+    while v.is_edge_pair(bm) {
+        e = e.disk_next(bm, v)
+        v = e.other_vert(bm, v)
+        if e.o_has(bm, f) { return .None }
+        e.o_on(mut bm, f)
+        if v == start { return .None }
+    }
+    .Some(v)
+}
+
+/// Whether a face at `v` stays as it is, because neither of its edges there goes away.
+priv fn touches_kept_face(bm: bmesh.BMesh, v: bmesh.Vert) -> bool {
+    if v.o_has(bm, V_MARK) { return false }
+    for l in v.loops(bm) { if !l.e(bm).o_has(bm, E_GONE) && !l.other_edge_loop(bm, v).e(bm).o_has(bm, E_GONE) { return true } }
+    false
+}
+
+/// `bmo_vert_calc_edge_angle_blended`: how far the two edges at `v` are from a straight line, seen
+/// along the normal unless the faces are folded onto each other.
+priv fn bend_at(bm: bmesh.BMesh, v: bmesh.Vert, a: bmesh.Edge, b: bmesh.Edge) -> f32 {
+    let (p, o, q) = (a.other_vert(bm, v).co(bm), v.co(bm), b.other_vert(bm, v).co(bm))
+    let angle = (std.f64.PI - bmesh.angle_v3(p, o, q).to_f64()).to_f32()
+    let .Some((f, g)) = v.e(bm).face_pair(bm) else { return angle }
+    // Joining faces does not keep their normals up to date.
+    let raw = std.num.clamp(-geom.dot3(f.calc_normal(bm).0, g.calc_normal(bm).0), 0.0, 1.0)
+    let no = v.no(bm)
+    let seen = bmesh.angle_between(bmesh.project_plane_normalized(geom.sub3(p, o), no), bmesh.project_plane_normalized(geom.sub3(q, o), no))
+    raw * angle + (1.0 - raw) * (std.f64.PI - seen.to_f64()).to_f32()
+}
+
+/// What `dissolve_edges` does beyond joining the faces.
+@derive(Copy)
+pub struct EdgeDissolve { use_verts: bool = false, face_split: bool = false, angle: f32 = std.f32.PI, preserve_quads: bool = false }
+
+/// `bmo_dissolve_edges_exec`
+pub fn dissolve_edges(mut bm: bmesh.BMesh, edges: [bmesh.Edge], how: EdgeDissolve) {
+    // Room for rounding. Blender turns it into degrees, which makes it a third of a degree.
+    let room: f32 = 0.0001 * (180.0 / std.f32.PI)
+    let use_verts = how.use_verts && how.angle > room
+    let all = how.angle.to_f64() > std.f64.PI - room.to_f64()
+    bm.push()
+    if how.face_split || use_verts { for e in edges { e.o_on(mut bm, E_GONE) } }
+    for e in edges {
+        if e.v1(bm).is_edge_pair(bm) || e.v2(bm).is_edge_pair(bm) { e.o_on(mut bm, E_CHAIN) }
+        let .Some((f, g)) = e.face_pair(bm) else { continue }
+        for x in [f, g] { for l in x.loops(bm) { l.v(bm).o_on(mut bm, V_LOOSE); l.e(bm).o_on(mut bm, E_LOOSE) } }
+        if use_verts && e.o_has(bm, E_CHAIN) { for v in e.verts(bm) { let _ = chain_end(mut bm, e, v, E_GONE) } }
+    }
+    if use_verts {
+        for e in edges {
+            let .Some((f, g)) = e.face_pair(bm) else { continue }
+            for v in e.verts(bm) {
+                // Two triangles become a quad again, so its corners stay.
+                if how.preserve_quads && f.len(bm) == 3 && g.len(bm) == 3 && bmesh.count_flagged(bm, v.edges(bm), E_GONE) == 1 { continue }
+                let end: Option<bmesh.Vert> = if v.is_edge_pair(bm) { chain_end(mut bm, e, v, E_CHAIN) } else { .Some(v) }
+                let .Some(at) = end else { continue }
+                if touches_kept_face(bm, at) && bmesh.count_flagged(bm, at.edges(bm), E_GONE) != 1 { continue }
+                at.o_on(mut bm, V_MARK)
+            }
+        }
+    }
+    if how.face_split {
+        for v in bm.verts() {
+            let around = v.edges(bm)
+            if around.len() - bmesh.count_flagged(bm, around, E_GONE) <= 2 { v.o_on(mut bm, V_SPLIT) }
+        }
+        cut_corners(mut bm, V_SPLIT, false)
+    }
+    for e in edges { if e.loop_pair(bm) is .Some((a, b)) { let _ = bm.faces_join_pair(a, b, false, false) } }
+    drop_loose_edges(mut bm)
+    drop_loose_verts(mut bm)
+    if use_verts {
+        // All angles are measured before the first vertex goes.
+        for v in bm.verts_flagged(V_MARK) {
+            let .Some((a, b)) = v.edge_pair(bm) else { v.o_off(mut bm, V_MARK); continue }
+            if all || a.o_has(bm, E_CHAIN) || b.o_has(bm, E_CHAIN) { continue }
+            if bend_at(bm, v, a, b) > how.angle - room { v.o_off(mut bm, V_MARK) }
+        }
+        for v in bm.verts_flagged(V_MARK) { collapse_pair(mut bm, v, true) }
+    }
+    bm.pop(bmesh.After.ALL)
+}
+
+/// `bmo_dissolve_faces_exec`: joins faces that hang together. Answers the new ones.
+pub fn dissolve_faces(mut bm: bmesh.BMesh, faces: [bmesh.Face], use_verts: bool) -> Vec<bmesh.Face> {
+    // Vertices that lie between two edges already are left alone.
+    let corners = [v for v in bm.verts() if !v.is_edge_pair(bm)]
+    let out = bm.dissolve_faces(faces)
+    if !use_verts { return out }
+    bm.push()
+    for v in corners { if v.alive(bm) { collapse_pair(mut bm, v, true) } }
+    bm.pop(bmesh.After.ALL)
+    [f for f in out if f.alive(bm)]
+}
+
+/// Runs `f` on every mesh that has something selected of the kinds in `htype`.
+priv fn each_selected(mut c: ops.Context, htype: u8, f: (mut bmesh.BMesh) -> ()) {
+    let _ = mesh_edit.each_edit(mut c) { mut bm, _world =>
+        let any = htype & bmesh.VERT != 0 && bm.totvertsel > 0 || htype & bmesh.EDGE != 0 && bm.totedgesel > 0 || htype & bmesh.FACE != 0 && bm.totfacesel > 0
+        if any { f(mut bm) }
+        any
+    }
+}
+
+priv fn verts_go(mut c: ops.Context, face_split: bool, boundary_tear: bool) {
+    each_selected(mut c, bmesh.VERT) { mut bm => dissolve_verts(mut bm, bm.verts_with(bmesh.SELECT), face_split, boundary_tear) }
+}
+
+priv fn edges_go(mut c: ops.Context, how: EdgeDissolve) {
+    each_selected(mut c, bmesh.EDGE) { mut bm => dissolve_edges(mut bm, bm.edges_with(bmesh.SELECT), how) }
+}
+
+priv fn faces_go(mut c: ops.Context, use_verts: bool) {
+    each_selected(mut c, bmesh.FACE) { mut bm =>
+        bm.select_faces(dissolve_faces(mut bm, bm.faces_with(bmesh.SELECT), use_verts))
+    }
+}
+
+/// Dissolve vertices, merge edges and faces
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.dissolve_verts", name: "Dissolve Vertices")
+pub struct DissolveVerts {
+    /// Split off face corners to maintain surrounding geometry
+    @core.Rna(name: "Face Split")
+    use_face_split: bool = false,
+    /// Split off face corners instead of merging faces
+    @core.Rna(name: "Tear Boundary")
+    use_boundary_tear: bool = false,
+}
+
+impl ops.Operator for DissolveVerts {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        verts_go(mut c, p.use_face_split, p.use_boundary_tear)
+        .Finished
+    }
+}
+
+/// Dissolve edges, merging faces
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.dissolve_edges", name: "Dissolve Edges")
+pub struct DissolveEdges {
+    /// Dissolve remaining vertices which connect to only two edges
+    @core.Rna(name: "Dissolve Vertices")
+    use_verts: bool = true,
+    /// Remaining vertices which separate edge pairs are preserved if their edge angle exceeds this threshold.
+    @core.Rna(min: "0.0", max: "3.1415927", unit: "angle")
+    angle_threshold: f32 = 3.1415927,
+    /// Split off face corners to maintain surrounding geometry
+    @core.Rna(name: "Face Split")
+    use_face_split: bool = false,
+    /// When dissolving the edge between two triangles, don't dissolve vertices
+    @core.Rna(name: "Preserve Quads")
+    use_preserve_quads: bool = true,
+}
+
+impl ops.Operator for DissolveEdges {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        edges_go(mut c, EdgeDissolve { use_verts: p.use_verts, face_split: p.use_face_split, angle: p.angle_threshold, preserve_quads: p.use_preserve_quads })
+        .Finished
+    }
+}
+
+/// Dissolve faces
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.dissolve_faces", name: "Dissolve Faces")
+pub struct DissolveFaces {
+    /// Dissolve remaining vertices which connect to only two edges
+    @core.Rna(name: "Dissolve Vertices")
+    use_verts: bool = false,
+}
+
+impl ops.Operator for DissolveFaces {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        faces_go(mut c, p.use_verts)
+        .Finished
+    }
+}
+
+/// Dissolve geometry based on the selection mode
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.dissolve_mode", name: "Dissolve Selection")
+pub struct DissolveMode {
+    /// Dissolve remaining vertices. Left out, it is on unless faces can be selected which connect to only two edges
+    @core.Rna(name: "Dissolve Vertices")
+    use_verts: Option<bool> = .None,
+    /// Remaining vertices which separate edge pairs are preserved if their edge angle exceeds this threshold.
+    @core.Rna(min: "0.0", max: "3.1415927", unit: "angle")
+    angle_threshold: f32 = 3.1415927,
+    /// When dissolving the edge between two triangles, don't dissolve vertices
+    @core.Rna(name: "Preserve Quads")
+    use_preserve_quads: bool = true,
+    /// Split off face corners to maintain surrounding geometry
+    @core.Rna(name: "Face Split")
+    use_face_split: bool = false,
+    /// Split off face corners instead of merging faces
+    @core.Rna(name: "Tear Boundary")
+    use_boundary_tear: bool = false,
+}
+
+impl ops.Operator for DissolveMode {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let mode = mesh_edit.select_mode(c)
+        let use_verts = p.use_verts ?? (mode & bmesh.SELECT_FACE == 0)
+        if mode & bmesh.SELECT_VERTEX != 0 { verts_go(mut c, p.use_face_split, p.use_boundary_tear) }
+        else if mode & bmesh.SELECT_EDGE != 0 {
+            edges_go(mut c, EdgeDissolve { use_verts, face_split: p.use_face_split, angle: p.angle_threshold, preserve_quads: p.use_preserve_quads })
+        } else { faces_go(mut c, use_verts) }
+        .Finished
+    }
+}
+
+/// Delete an edge loop by merging the faces on each side
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.delete_edgeloop", name: "Delete Edge Loop")
+pub struct DeleteEdgeloop {
+    /// Split off face corners to maintain surrounding geometry
+    @core.Rna(name: "Face Split")
+    use_face_split: bool = true,
+}
+
+impl ops.Operator for DeleteEdgeloop {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        each_selected(mut c, bmesh.EDGE) { mut bm =>
+            let edges = bm.edges_with(bmesh.SELECT)
+            bm.flag_off_all(bmesh.FACE, bmesh.TAG, false)
+            for e in edges { for f in e.faces(bm) { f.on(mut bm, bmesh.TAG) } }
+            dissolve_edges(mut bm, edges, EdgeDissolve { use_verts: true, face_split: p.use_face_split })
+            for f in bm.faces_with(bmesh.TAG) { if !f.has(bm, bmesh.HIDDEN) { bm.face_select_set(f, true) } }
+            bm.select_mode_flush_ex(bmesh.SELECT_VERTEX, false)
+        }
+        .Finished
+    }
+}
