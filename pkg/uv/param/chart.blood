@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from geometry/intern/uv_parametrizer.cc: the half-edge charts, how they are built from
+// faces and seams, and how their UVs are read and written.
+
+namespace uv.param
+
+/// "Nothing", for every index in here.
+pub const NONE: u32 = 0xffff_ffff
+
+const VERT_PIN: u32 = 1
+const VERT_SELECT: u32 = 2
+const VERT_INTERIOR: u32 = 4
+const VERT_SPLIT: u32 = 16
+
+const EDGE_SEAM: u32 = 1
+const EDGE_VERTEX_SPLIT: u32 = 2
+const EDGE_PIN: u32 = 4
+const EDGE_SELECT: u32 = 8
+const EDGE_DONE: u32 = 16
+const EDGE_FILLED: u32 = 32
+
+const FACE_CONNECTED: u32 = 1
+const FACE_FILLED: u32 = 2
+const FACE_DONE: u32 = 8
+
+/// `PVert`. `id` is its row in a solver.
+@derive(Copy)
+pub struct Vert {
+    pub co: math.Vec3
+    pub pos: math.Vec2
+    pub flag: u32
+    pub weight: f32
+    pub edge: u32
+    pub id: u32
+    pub slim_id: u32
+    pub on_boundary: bool
+}
+
+/// `PEdge`: a side of a triangle. Triangle `f` has edges `3 f`, `3 f + 1` and `3 f + 2`, and in a
+/// chart they follow each other in that order.
+@derive(Copy)
+pub struct Edge {
+    pub vert: u32
+    pub pair: u32
+    pub next: u32
+    /// The corner of the mesh it reads from and writes to, or `NONE` in a filled hole.
+    pub corner: u32
+    /// The UV before the solver began.
+    pub old: math.Vec2
+    pub flag: u32
+}
+
+/// Per-chart state of the "Original Bounds" option.
+@derive(Copy)
+struct OrigBounds { bounds: uv.vec.Box2, angle: f32 }
+
+/// `PChart`: a connected piece of triangles that becomes one island. The order of its vertices and
+/// faces is the order of Blender's linked lists.
+pub struct Chart {
+    pub verts: Vec<Vert> = []
+    pub edges: Vec<Edge> = []
+    pub faces: Vec<u32> = []
+    pub has_pins: bool = false
+    boundaries: u32 = 0
+    area_uv: f32 = 0.0
+    area_3d: f32 = 0.0
+    origin: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    orig_bounds: Option<OrigBounds> = .None
+    lscm: Option<Lscm> = .None
+    abf_alpha: Vec<f32> = []
+    pin1: u32 = NONE
+    pin2: u32 = NONE
+    single_pin: u32 = NONE
+    skip_flush: bool = false
+}
+
+/// `ParamHandle` after construction: the charts of one unwrap.
+pub struct Param {
+    pub charts: Vec<Chart> = []
+    pub aspect_y: f32 = 1.0
+    /// Pieces that could not become a chart, because they are closed.
+    pub failed: u32 = 0
+    blend: f32 = 0.0
+    rng: uv.rand.Rng = uv.rand.Rng { x: 0 }
+    slim: Vec<uv.slim.Chart> = []
+    slim_options: uv.slim.Options = uv.slim.Options {}
+}
+
+@derive(Copy)
+struct PinIndex { at: math.Vec2, key: u64 }
+
+/// `ParamHandle` during construction: add pins, then faces, then seams, then `finish`.
+pub struct Builder {
+    vert_hash: Hash = Hash {}
+    edge_hash: Hash = Hash {}
+    face_hash: Hash = Hash {}
+    verts: Vec<Vert> = []
+    edges: Vec<Edge> = []
+    faces: Vec<u32> = []
+    /// The chart of each face, while they are being told apart.
+    chart: Vec<u32> = []
+    pins: Map<u32, Vec<PinIndex>> = Map.new()
+    pin_count: u64 = 0
+    filler: uv.polyfill.Filler = uv.polyfill.Filler {}
+    aspect_y: f32 = 1.0
+}
+
+/// `aspect_y` is the width of the image divided by its height, or 1.
+pub fn Builder.new(aspect_y: f32) -> Builder { Builder { aspect_y } }
+
+/// `uv_prepare_pin_index`: gives a pinned UV of a vertex a key of its own, so that pins in
+/// different places split the vertex.
+pub fn Builder.pin(mut b: Builder, vert: u32, at: math.Vec2) {
+    let key = std.u64.MAX - b.pin_count
+    let list = b.pins.get(vert) ?? []
+    for p in list { if p.at == at { return } }
+    b.pin_count += 1
+    list.push(PinIndex { at, key })
+    b.pins.insert(vert, move list)
+}
+
+/// `uv_find_pin_index`: the key of a vertex at a corner, given the UV of that corner.
+pub fn Builder.key(b: Builder, vert: u32, at: math.Vec2) -> u64 {
+    if b.pin_count == 0 { return vert.to_u64() }
+    let .Some(list) = b.pins.get_view(vert) else { return vert.to_u64() }
+    let best = list[0]
+    for i in 1..list.len() { if best.at.distance_sq(at) > list[i].at.distance_sq(at) { best = list[i] } }
+    best.key
+}
+
+/// One corner of a face for `Builder.face`.
+@derive(Copy)
+pub struct Corner {
+    pub key: u64
+    pub co: math.Vec3
+    /// Its place in the UV map.
+    pub corner: u32
+    pub weight: f32 = 1.0
+    pub pin: bool = false
+    pub select: bool = false
+}
+
+priv fn Builder.edge_joins(b: Builder, e: u32, a: u64, c: u64) -> bool {
+    let i = e.to_u64()
+    b.vert_key(b.edges[i].vert) == a && b.vert_key(b.edges[b.edges[i].next.to_u64()].vert) == c
+}
+
+@inline(always)
+priv fn Builder.vert_key(b: Builder, v: u32) -> u64 { b.vert_hash.keys[v.to_u64()] }
+
+/// `p_face_exists`.
+priv fn Builder.exists(b: Builder, k1: u64, k2: u64, k3: u64) -> bool {
+    let key = edge_key(k1, k2)
+    let e = b.edge_hash.find(key)
+    while e != NONE {
+        if b.edge_joins(e, k1, k2) || b.edge_joins(e, k2, k1) {
+            let last = b.edges[b.edges[e.to_u64()].next.to_u64()].next
+            if b.vert_key(b.edges[last.to_u64()].vert) == k3 { return true }
+        }
+        e = b.edge_hash.find_next(key, e)
+    }
+    false
+}
+
+@inline(always)
+priv fn finite(x: f32) -> f32 { if std.f32.is_finite(x) { x } else { 0.0 } }
+
+/// `p_face_add_construct`.
+priv fn Builder.triangle(mut b: Builder, key: u64, t: [Corner; 3]) {
+    let first = b.edges.len().to_u32()
+    for i in 0..3 {
+        let c = t[i]
+        let v = b.vert_hash.find(c.key)
+        if v == NONE {
+            v = b.vert_hash.insert(c.key)
+            b.verts.push(Vert {
+                co: math.Vec3 { x: finite(c.co.x), y: finite(c.co.y), z: finite(c.co.z) }
+                pos: math.Vec2 { x: 0.0, y: 0.0 }
+                flag: 0, weight: c.weight, edge: first + i.to_u32(), id: 0, slim_id: 0, on_boundary: false
+            })
+        }
+        b.edges.push(Edge {
+            vert: v, pair: NONE, next: first + ((i + 1) % 3).to_u32(), corner: c.corner
+            old: math.Vec2 { x: 0.0, y: 0.0 }
+            flag: (if c.pin { EDGE_PIN } else { 0 }) | (if c.select { EDGE_SELECT } else { 0 })
+        })
+    }
+    let _ = b.face_hash.insert(key)
+    b.faces.push(0)
+    for i in 0..3 { let _ = b.edge_hash.insert(edge_key(t[i].key, t[(i + 1) % 3].key)) }
+}
+
+/// `uv_parametrizer_face_add`: adds a polygon of three corners or more. `key` is its number.
+pub fn Builder.face(mut b: Builder, key: u64, corners: [Corner]) {
+    let n = corners.len()
+    if n < 3 { return }
+    if n == 3 {
+        if !b.exists(corners[0].key, corners[1].key, corners[2].key) {
+            b.triangle(key, [corners[0], corners[1], corners[2]])
+        }
+        return
+    }
+    // A manifold polygon can have a triangle that another one already has, see #102543.
+    let left: Vec<Corner> = [c for c in corners]
+    let i = n.to_i64() - 1
+    while i >= 0 {
+        let m = left.len()
+        let at = i.to_u64()
+        let c0 = left[at]
+        let c1 = left[(at + 1) % m]
+        if !b.exists(c0.key, c1.key, left[(at + 2) % m].key) {
+            i -= 1
+            continue
+        }
+        b.triangle(key, [left[(at + m - 1) % m], c0, c1])
+        let _ = left.try_remove(at)
+        if left.len() == 3 { break }
+        i -= 1
+    }
+    b.ngon(key, left)
+}
+
+/// `p_add_ngon`.
+priv fn Builder.ngon(mut b: Builder, key: u64, corners: Vec<Corner>) {
+    let co = [c.co for c in corners]
+    fill_polygon(mut b.filler, co)
+    for i in 0..b.filler.tris.len() {
+        let t = b.filler.tris[i]
+        let a = corners[t[0].to_u64()]
+        let c = corners[t[1].to_u64()]
+        let d = corners[t[2].to_u64()]
+        if !b.exists(a.key, c.key, d.key) { b.triangle(key, [a, c, d]) }
+    }
+}
+
+/// `p_polygon_calc_tris`: leaves the triangles in `f.tris`.
+priv fn fill_polygon(mut f: uv.polyfill.Filler, co: [math.Vec3]) {
+    let sum = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let prev = co[co.len() - 1]
+    for cur in co {
+        sum = uv.vec.newell(sum, prev, cur)
+        prev = cur
+    }
+    let n = uv.vec.normalize3(sum)
+    if n.len == 0.0 { n.dir.z = 1.0 }
+    let plane = uv.vec.plane_of_negated(n.dir)
+    let flat = [plane.project(p) for p in co]
+    f.fill(flat, 1)
+    f.beautify(flat)
+}
+
+/// `uv_parametrizer_edge_set_seam`: marks the edge between two vertex keys. Pinned vertices have
+/// a key for each corner, so mark an edge once for each corner that has it.
+pub fn Builder.seam(mut b: Builder, k1: u64, k2: u64) {
+    let key = edge_key(k1, k2)
+    let e = b.edge_hash.find(key)
+    while e != NONE {
+        if b.edge_joins(e, k1, k2) || b.edge_joins(e, k2, k1) {
+            b.edges[e.to_u64()].flag |= EDGE_SEAM
+            return
+        }
+        e = b.edge_hash.find_next(key, e)
+    }
+}
+
+/// `p_edge_implicit_seam`: whether two faces that share an edge are apart in the UV map.
+priv fn Builder.apart(mut b: Builder, uvs: [math.Vec2], e: u32, other: u32) -> bool {
+    let i = e.to_u64()
+    let j = other.to_u64()
+    let a1 = uvs[b.edges[i].corner.to_u64()]
+    let a2 = uvs[b.edges[b.edges[i].next.to_u64()].corner.to_u64()]
+    let b1 = uvs[b.edges[j].corner.to_u64()]
+    let b2 = uvs[b.edges[b.edges[j].next.to_u64()].corner.to_u64()]
+    if b.edges[i].vert != b.edges[j].vert { std.mem.swap(mut b1, mut b2) }
+    let limit: f32 = 0.00001
+    if std.f32.abs(a1.x - b1.x) > limit || std.f32.abs(a1.y - b1.y) > limit
+        || std.f32.abs(a2.x - b2.x) > limit || std.f32.abs(a2.y - b2.y) > limit {
+        b.edges[i].flag |= EDGE_SEAM
+        b.edges[j].flag |= EDGE_SEAM
+        return true
+    }
+    false
+}
+
+/// `p_edge_has_pair`.
+priv fn Builder.pair_of(mut b: Builder, uvs: [math.Vec2], e: u32, from_uvs: bool) -> u32 {
+    let i = e.to_u64()
+    if b.edges[i].flag & EDGE_SEAM != 0 { return NONE }
+    let k1 = b.vert_key(b.edges[i].vert)
+    let k2 = b.vert_key(b.edges[b.edges[i].next.to_u64()].vert)
+    let key = edge_key(k1, k2)
+    let pair = NONE
+    let at = b.edge_hash.find(key)
+    while at != NONE {
+        if at != e && (b.edge_joins(at, k1, k2) || b.edge_joins(at, k2, k1)) {
+            if b.edges[at.to_u64()].flag & EDGE_SEAM != 0 || pair != NONE || (from_uvs && b.apart(uvs, e, at)) {
+                return NONE
+            }
+            pair = at
+        }
+        at = b.edge_hash.find_next(key, at)
+    }
+    if pair != NONE && b.edges[i].vert == b.edges[pair.to_u64()].vert {
+        // Not unfoldable, maybe a Moebius strip or a Klein bottle.
+        let n1 = b.edges[pair.to_u64()].next
+        let n2 = b.edges[n1.to_u64()].next
+        if b.edges[n1.to_u64()].pair != NONE || b.edges[n2.to_u64()].pair != NONE { return NONE }
+    }
+    pair
+}
+
+/// `p_face_flip`.
+priv fn Builder.flip(mut b: Builder, face: u32) {
+    let e1 = face * 3
+    let e2 = b.edges[e1.to_u64()].next
+    let e3 = b.edges[e2.to_u64()].next
+    let a = b.edges[e1.to_u64()]
+    let c = b.edges[e2.to_u64()]
+    let d = b.edges[e3.to_u64()]
+    b.edges[e1.to_u64()] = Edge { vert: c.vert, next: e3, corner: c.corner, flag: (a.flag & ~EDGE_PIN) | (c.flag & EDGE_PIN), ..a }
+    b.edges[e2.to_u64()] = Edge { vert: d.vert, next: e1, corner: d.corner, flag: (c.flag & ~EDGE_PIN) | (d.flag & EDGE_PIN), ..c }
+    b.edges[e3.to_u64()] = Edge { vert: a.vert, next: e2, corner: a.corner, flag: (d.flag & ~EDGE_PIN) | (a.flag & EDGE_PIN), ..d }
+}
+
+/// `p_edge_connect_pair`.
+priv fn Builder.connect(mut b: Builder, uvs: [math.Vec2], e: u32, from_uvs: bool, mut stack: Vec<u32>) -> bool {
+    let i = e.to_u64()
+    if b.edges[i].pair == NONE {
+        let pair = b.pair_of(uvs, e, from_uvs)
+        if pair != NONE {
+            if b.edges[i].vert == b.edges[pair.to_u64()].vert { b.flip(pair / 3) }
+            b.edges[i].pair = pair
+            b.edges[pair.to_u64()].pair = e
+            if b.faces[(pair / 3).to_u64()] & FACE_CONNECTED == 0 { stack.push(pair) }
+        }
+    }
+    b.edges[i].pair != NONE
+}
+
+/// `p_connect_pairs`: joins triangles over edges that are not seams, and counts the pieces.
+priv fn Builder.connect_all(mut b: Builder, uvs: [math.Vec2], from_uvs: bool) -> u32 {
+    let stack: Vec<u32> = []
+    let count: u32 = 0
+    b.chart = Vec.filled(b.faces.len(), 0)
+    let first = b.face_hash.first
+    while first != NONE {
+        if b.faces[first.to_u64()] & FACE_CONNECTED == 0 {
+            stack.push(first * 3)
+            while stack.try_pop() is .Some(e) {
+                let e1 = b.edges[e.to_u64()].next
+                let e2 = b.edges[e1.to_u64()].next
+                b.faces[(e / 3).to_u64()] |= FACE_CONNECTED
+                b.chart[(e / 3).to_u64()] = count
+                for side in [e, e1, e2] {
+                    if !b.connect(uvs, side, from_uvs, mut stack) {
+                        b.verts[b.edges[side.to_u64()].vert.to_u64()].edge = side
+                    }
+                }
+            }
+            count += 1
+        }
+        first = b.face_hash.next[first.to_u64()]
+    }
+    count
+}
+
+@inline(always)
+priv fn Builder.wheel_next(b: Builder, e: u32) -> u32 {
+    b.edges[b.edges[b.edges[e.to_u64()].next.to_u64()].next.to_u64()].pair
+}
+
+@inline(always)
+priv fn Builder.wheel_prev(b: Builder, e: u32) -> u32 {
+    let p = b.edges[e.to_u64()].pair
+    if p == NONE { NONE } else { b.edges[p.to_u64()].next }
+}
+
+/// `p_split_vert`: gives the vertex under `e` to a chart, as a copy if another fan of triangles
+/// keeps the original.
+priv fn Builder.split_vert(mut b: Builder, mut list: Vec<u32>, mut has_pins: bool, e: u32) {
+    let v = b.edges[e.to_u64()].vert
+    if b.edges[e.to_u64()].flag & EDGE_PIN != 0 { has_pins = true }
+    if b.edges[e.to_u64()].flag & EDGE_VERTEX_SPLIT != 0 { return }
+    let last = e
+    let we = b.wheel_prev(e)
+    while we != NONE && we != e {
+        last = we
+        we = b.wheel_prev(we)
+    }
+    let copy = true
+    we = last
+    while we != NONE {
+        if b.edges[we.to_u64()].flag & EDGE_VERTEX_SPLIT != 0 { break }
+        b.edges[we.to_u64()].flag |= EDGE_VERTEX_SPLIT
+        if we == b.verts[v.to_u64()].edge {
+            copy = false
+            list.push(v)
+        }
+        we = b.wheel_next(we)
+    }
+    if copy {
+        b.verts[v.to_u64()].flag |= VERT_SPLIT
+        let nv = b.verts.len().to_u32()
+        b.verts.push(Vert { edge: last, ..b.verts[v.to_u64()] })
+        list.push(nv)
+        we = last
+        while true {
+            b.edges[we.to_u64()].vert = nv
+            we = b.wheel_next(we)
+            if we == NONE || we == last { break }
+        }
+    }
+}
+
+/// How `Builder.finish` finds the charts.
+@derive(Copy)
+pub struct Cut {
+    /// Close all boundaries of a chart but the longest.
+    pub fill_holes: bool = false
+    /// The UV map decides what hangs together, and seams only cut further. Without it, only seams
+    /// cut, and closed pieces fail.
+    pub topology_from_uvs: bool = false
+}
+
+/// `uv_parametrizer_construct_end`: cuts the triangles into charts and reads the UVs. The builder
+/// is used up.
+pub fn Builder.finish(mut b: Builder, uvs: [math.Vec2], how: Cut) -> Param {
+    let from_uvs = how.topology_from_uvs
+    let out = Param { aspect_y: b.aspect_y }
+    let count = b.connect_all(uvs, from_uvs).to_u64()
+
+    // `p_split_charts` puts everything at the front of its list, so collect and turn round.
+    let vert_lists: Vec<Vec<u32>> = [[] for _ in 0..count]
+    let face_lists: Vec<Vec<u32>> = [[] for _ in 0..count]
+    let has_pins: Vec<bool> = Vec.filled(count, false)
+    let f = b.face_hash.first
+    while f != NONE {
+        let c = b.chart[f.to_u64()].to_u64()
+        face_lists[c].push(f)
+        let e2 = b.edges[(f * 3).to_u64()].next
+        let e3 = b.edges[e2.to_u64()].next
+        for e in [f * 3, e2, e3] { b.split_vert(mut vert_lists[c], mut has_pins[c], e) }
+        f = b.face_hash.next[f.to_u64()]
+    }
+
+    let new_vert: Vec<u32> = Vec.filled(b.verts.len(), NONE)
+    let new_edge: Vec<u32> = Vec.filled(b.edges.len(), NONE)
+    for c in 0..count {
+        let verts = std.mem.take(mut vert_lists[c])
+        let faces = std.mem.take(mut face_lists[c])
+        verts.reverse()
+        faces.reverse()
+        for i in 0..verts.len() { new_vert[verts[i].to_u64()] = i.to_u32() }
+        // A face that was flipped runs through its edges the other way.
+        let sides: Vec<u32> = []
+        for f in faces {
+            let e2 = b.edges[(f * 3).to_u64()].next
+            for e in [f * 3, e2, b.edges[e2.to_u64()].next] {
+                new_edge[e.to_u64()] = sides.len().to_u32()
+                sides.push(e)
+            }
+        }
+        let chart = Chart { has_pins: has_pins[c], faces: Vec.filled(faces.len(), 0) }
+        for v in verts {
+            let vert = b.verts[v.to_u64()]
+            chart.verts.push(Vert { edge: new_edge[vert.edge.to_u64()], ..vert })
+        }
+        for side in sides {
+            let e = b.edges[side.to_u64()]
+            let pair = if e.pair == NONE { NONE } else { new_edge[e.pair.to_u64()] }
+            chart.edges.push(Edge { vert: new_vert[e.vert.to_u64()], pair, next: new_edge[e.next.to_u64()], ..e })
+        }
+        let outer = chart.find_boundaries()
+        if !from_uvs && chart.boundaries == 0 {
+            out.failed += 1
+            continue
+        }
+        if how.fill_holes && chart.boundaries > 1 { chart.fill_boundaries(mut b.filler, outer) }
+        for v in 0..chart.verts.len() { chart.load(uvs, out.aspect_y, v.to_u32()) }
+        out.charts.push(move chart)
+    }
+    out
+}
+
+@inline(always)
+fn Chart.next(c: Chart, e: u32) -> u32 { c.edges[e.to_u64()].next }
+@inline(always)
+fn Chart.pair(c: Chart, e: u32) -> u32 { c.edges[e.to_u64()].pair }
+@inline(always)
+fn Chart.vert_of(c: Chart, e: u32) -> u32 { c.edges[e.to_u64()].vert }
+@inline(always)
+fn Chart.co_of(c: Chart, e: u32) -> math.Vec3 { c.verts[c.vert_of(e).to_u64()].co }
+@inline(always)
+fn Chart.pos_of(c: Chart, e: u32) -> math.Vec2 { c.verts[c.vert_of(e).to_u64()].pos }
+
+/// `p_wheel_edge_next`: the next edge out of the same vertex, or `NONE` at a boundary.
+@inline(always)
+fn Chart.wheel_next(c: Chart, e: u32) -> u32 { c.pair(c.next(c.next(e))) }
+
+/// `p_boundary_edge_next`.
+@inline(always)
+fn Chart.boundary_next(c: Chart, e: u32) -> u32 { c.verts[c.vert_of(c.next(e)).to_u64()].edge }
+
+/// `p_boundary_edge_prev`.
+fn Chart.boundary_prev(c: Chart, e: u32) -> u32 {
+    let last = e
+    let we = c.wheel_next(e)
+    while we != NONE && we != e {
+        last = we
+        we = c.wheel_next(we)
+    }
+    c.next(c.next(last))
+}
+
+/// `p_vert_interior`.
+@inline(always)
+fn Chart.is_interior(c: Chart, v: u64) -> bool { c.pair(c.verts[v].edge) != NONE }
+
+/// The vertices of a triangle, in its own order.
+@inline(always)
+fn Chart.corners(c: Chart, f: u64) -> [u32; 3] {
+    let e1 = (f * 3).to_u32()
+    let e2 = c.next(e1)
+    [c.vert_of(e1), c.vert_of(e2), c.vert_of(c.next(e2))]
+}
+
+/// `p_edge_length`.
+@inline(always)
+fn Chart.edge_length(c: Chart, e: u32) -> f32 { c.co_of(e).distance(c.co_of(c.next(e))) }
+
+/// `p_face_area`.
+fn Chart.area_3d_of(c: Chart, f: u64) -> f32 {
+    let t = c.corners(f)
+    uv.vec.area_tri3(c.verts[t[0].to_u64()].co, c.verts[t[1].to_u64()].co, c.verts[t[2].to_u64()].co)
+}
+
+/// `p_face_uv_area_signed`.
+fn Chart.area_uv_of(c: Chart, f: u64) -> f32 {
+    let t = c.corners(f)
+    uv.vec.area_signed2(c.verts[t[0].to_u64()].pos, c.verts[t[1].to_u64()].pos, c.verts[t[2].to_u64()].pos)
+}
+
+/// `p_chart_boundaries`: counts the boundaries and returns an edge of the longest.
+fn Chart.find_boundaries(mut c: Chart) -> u32 {
+    c.boundaries = 0
+    let outer = NONE
+    let longest: f32 = -1.0
+    for f in 0..c.faces.len() {
+        for back in 0..3 {
+            let e = (f * 3 + 2 - back).to_u32()
+            if c.pair(e) != NONE || c.edges[e.to_u64()].flag & EDGE_DONE != 0 { continue }
+            c.boundaries += 1
+            let len: f32 = 0.0
+            let be = e
+            while true {
+                c.edges[be.to_u64()].flag |= EDGE_DONE
+                len += c.edge_length(be)
+                be = c.boundary_next(be)
+                if be == e { break }
+            }
+            if len > longest {
+                outer = e
+                longest = len
+            }
+        }
+    }
+    for e in mut c.edges { e.flag &= ~EDGE_DONE }
+    outer
+}
+
+/// `p_chart_fill_boundaries`: closes every boundary but the outer one.
+fn Chart.fill_boundaries(mut c: Chart, mut filler: uv.polyfill.Filler, outer: u32) {
+    let had = c.faces.len()
+    let border: Vec<u32> = []
+    for f in 0..had {
+        for back in 0..3 {
+            let e = (f * 3 + 2 - back).to_u32()
+            if c.pair(e) != NONE || c.edges[e.to_u64()].flag & EDGE_FILLED != 0 { continue }
+            border.clear()
+            let be = e
+            while true {
+                border.push(be)
+                c.edges[be.to_u64()].flag |= EDGE_FILLED
+                be = c.boundary_next(be)
+                if be == e { break }
+            }
+            if e == outer { continue }
+            if border.len() == 2 {
+                // Not a real boundary but a seam on its own.
+                let other = c.boundary_next(e)
+                c.edges[e.to_u64()].pair = other
+                c.edges[other.to_u64()].pair = e
+                continue
+            }
+            for i in 0..border.len() { c.verts[c.vert_of(border[i]).to_u64()].id = i.to_u32() }
+            c.fill_boundary(mut filler, mut border)
+        }
+    }
+    c.fills_first(had)
+}
+
+/// `p_face_add_fill`.
+fn Chart.add_fill(mut c: Chart, v1: u32, v2: u32, v3: u32) -> u32 {
+    let first = c.edges.len().to_u32()
+    let zero = math.Vec2 { x: 0.0, y: 0.0 }
+    c.edges.push(Edge { vert: v1, pair: NONE, next: first + 1, corner: NONE, old: zero, flag: EDGE_FILLED })
+    c.edges.push(Edge { vert: v2, pair: NONE, next: first + 2, corner: NONE, old: zero, flag: EDGE_FILLED })
+    c.edges.push(Edge { vert: v3, pair: NONE, next: first, corner: NONE, old: zero, flag: EDGE_FILLED })
+    c.faces.push(FACE_FILLED)
+    first
+}
+
+/// `p_chart_fill_boundary`.
+fn Chart.fill_boundary(mut c: Chart, mut filler: uv.polyfill.Filler, mut border: Vec<u32>) {
+    let co = [c.co_of(e) for e in border]
+    fill_polygon(mut filler, co)
+    let count = filler.tris.len()
+    let filled: Vec<bool> = Vec.filled(count, false)
+    let left = border.len()
+    while left >= 3 {
+        let before = left
+        for t in 0..count {
+            if filled[t] { continue }
+            let i1 = filler.tris[t][0]
+            let i2 = filler.tris[t][1]
+            let i3 = filler.tris[t][2]
+            for _ in 0..3 {
+                let inner = border[i2.to_u64()]
+                let prev = c.boundary_prev(inner)
+                let next = c.boundary_next(inner)
+                let pv = c.vert_of(prev)
+                let nv = c.vert_of(next)
+                if c.verts[pv.to_u64()].id != i1 || c.verts[nv.to_u64()].id != i3 {
+                    let last = i3
+                    i3 = i2
+                    i2 = i1
+                    i1 = last
+                    continue
+                }
+                let iv = c.vert_of(inner)
+                let new_next = c.add_fill(iv, pv, nv)
+                let new_prev = new_next + 1
+                let new_inner = new_next + 2
+                c.edges[inner.to_u64()].pair = new_inner
+                c.edges[new_inner.to_u64()].pair = inner
+                c.edges[prev.to_u64()].pair = new_next
+                c.edges[new_next.to_u64()].pair = prev
+                if left == 3 {
+                    c.edges[next.to_u64()].pair = new_prev
+                    c.edges[new_prev.to_u64()].pair = next
+                } else {
+                    filled[t] = true
+                    c.verts[pv.to_u64()].edge = new_prev
+                    border[c.verts[pv.to_u64()].id.to_u64()] = new_prev
+                    border[c.verts[nv.to_u64()].id.to_u64()] = next
+                }
+                left -= 1
+                break
+            }
+        }
+        // Blender goes round for ever here. It takes a boundary that touches itself.
+        if left == before { return }
+    }
+}
+
+/// Puts the faces added since `had` before the others, the last one first, as in Blender's lists.
+fn Chart.fills_first(mut c: Chart, had: u64) {
+    let total = c.faces.len()
+    let added = total - had
+    if added == 0 { return }
+    let new_face: Vec<u32> = [(if f < had { f + added } else { total - 1 - f }).to_u32() for f in 0..total]
+    let move_edge: Vec<u32> = [new_face[e / 3] * 3 + (e % 3).to_u32() for e in 0..total * 3]
+    let edges = c.edges.clone()
+    let faces = c.faces.clone()
+    for f in 0..total {
+        let to = new_face[f].to_u64()
+        c.faces[to] = faces[f]
+        for k in 0..3 {
+            let e = edges[f * 3 + k]
+            c.edges[to * 3 + k] = Edge { pair: (if e.pair == NONE { NONE } else { move_edge[e.pair.to_u64()] }), next: move_edge[e.next.to_u64()], ..e }
+        }
+    }
+    for v in mut c.verts { v.edge = move_edge[v.edge.to_u64()] }
+}
+
+/// `p_vert_load_pin_select_uvs`: reads the place of a vertex from the UV map, from its pins only
+/// if it has any.
+fn Chart.load(mut c: Chart, uvs: [math.Vec2], aspect_y: f32, v: u32) {
+    let i = v.to_u64()
+    let sum = math.Vec2 { x: 0.0, y: 0.0 }
+    let pin_sum = math.Vec2 { x: 0.0, y: 0.0 }
+    let count: i32 = 0
+    let pins: i32 = 0
+    let start = c.verts[i].edge
+    let e = start
+    while true {
+        let edge = c.edges[e.to_u64()]
+        if edge.corner != NONE {
+            let at = uvs[edge.corner.to_u64()]
+            if edge.flag & EDGE_SELECT != 0 { c.verts[i].flag |= VERT_SELECT }
+            if edge.flag & EDGE_PIN != 0 {
+                pin_sum.x += at.x * aspect_y
+                pin_sum.y += at.y
+                pins += 1
+            } else {
+                sum.x += at.x * aspect_y
+                sum.y += at.y
+            }
+            count += 1
+        }
+        e = c.wheel_next(e)
+        if e == NONE || e == start { break }
+    }
+    if pins > 0 {
+        sum = math.Vec2 { x: pin_sum.x / pins.to_f32(), y: pin_sum.y / pins.to_f32() }
+        c.verts[i].flag |= VERT_PIN
+    } else if count > 0 {
+        sum = math.Vec2 { x: sum.x / count.to_f32(), y: sum.y / count.to_f32() }
+    }
+    c.verts[i].pos = sum
+}
+
+/// `p_face_backup_uvs`, for all faces.
+fn Chart.backup(mut c: Chart, uvs: [math.Vec2]) {
+    for e in mut c.edges { if e.corner != NONE { e.old = uvs[e.corner.to_u64()] } }
+}
+
+/// `uv_parametrizer_flush`: writes the UVs of every corner.
+pub fn Param.flush(p: Param, mut uvs: [math.Vec2]) {
+    let blend = p.blend
+    let rest: f32 = 1.0 - blend
+    let rest_x = rest / p.aspect_y
+    for c in p.charts {
+        if c.skip_flush { continue }
+        for e in c.edges {
+            if e.corner == NONE { continue }
+            let at = c.verts[e.vert.to_u64()].pos
+            uvs[e.corner.to_u64()] = math.Vec2 { x: blend * e.old.x + rest_x * at.x, y: blend * e.old.y + rest * at.y }
+        }
+    }
+}
+
+/// `uv_parametrizer_flush_restore`: writes back what the UVs were before the solver began.
+pub fn Param.flush_restore(p: Param, mut uvs: [math.Vec2]) {
+    for c in p.charts { for e in c.edges { if e.corner != NONE { uvs[e.corner.to_u64()] = e.old } } }
+}
