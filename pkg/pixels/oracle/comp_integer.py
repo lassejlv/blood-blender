@@ -247,6 +247,13 @@ for name in "ABC":
     for s in n.outputs[1:4]:
         c.value("menu", s)
 
+TEXTS = ("blender", "Blender", "", "Bl\u00f8d og \u7a7a", "a rather longer text than fits in a small buffer")
+for i, t in enumerate(TEXTS):
+    s = c.node("FunctionNodeInputString", props={"string": t}).outputs[0]
+    for op in ("EQUAL", "NOT_EQUAL"):
+        c.value("text", node("FunctionNodeCompare", (s,), {1: "blender"}, data_type="STRING", operation=op))
+    c.value("text", node("FunctionNodeHashValue", (s,), {1: i * 7 - 9}, data_type="STRING"))
+
 domains = [n for n in c.names if "/" not in n and not n.startswith("value_")]
 found = c.save()
 for name in domains:
