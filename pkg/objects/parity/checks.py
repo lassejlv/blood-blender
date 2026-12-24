@@ -119,6 +119,21 @@ SCENES["uv maps"] = {**SCENES["odd shapes"], "data": SCENES["odd shapes"]["data"
                      "objects": SCENES["odd shapes"]["objects"] + [{"name": "Twin", "data": "Mesh/Plain", "props": at(0, 9, 0)}],
                      "collections": [{"name": "Garden", "objects": ["House", "Door.L", "Twin"]}]}
 
+# Objects that have more to pass on: modifiers, constraints and collections for light linking.
+MORE = {
+    "House": {"modifiers": [{"name": "Mirror", "type": "MIRROR", "props": {"use_axis": [False, True, False], "mirror_object": "@Handle", "merge_threshold": 0.25}}, {"name": "Rows", "type": "ARRAY", "props": {"count": 3, "show_render": False}}],
+              "constraints": [{"name": "Look", "type": "TRACK_TO", "props": {"target": "@Handle", "enabled": False, "track_axis": "TRACK_X"}}],
+              "props": {"light_linking.receiver_collection": "@Collection/Far", "light_linking.blocker_collection": "@Collection/Locked"}},
+    "Fence": {"modifiers": [{"name": "Old", "type": "ARRAY"}]},
+    "Sun": {"constraints": [{"name": "Turn", "type": "LOCKED_TRACK", "props": {"target": "@House", "enabled": False, "influence": 0.5}}, {"name": "Face", "type": "DAMPED_TRACK", "props": {"target": "@Knob", "enabled": False}}]},
+}
+SCENES["linked"] = {**SCENES["two scenes"], "objects": [{**o, **MORE.get(o["name"], {}), "props": {**o["props"], **MORE.get(o["name"], {}).get("props", {})}} for o in SCENES["yard"]["objects"]]}
+
+# One of every other kind of data, as Blender makes it.
+SCENES["all kinds"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [
+    {"kind": "Armature", "name": "Bones"}, {"kind": "Lattice", "name": "Cage"}, {"kind": "MetaBall", "name": "Drop"}, {"kind": "Speaker", "name": "Horn"}, {"kind": "LightProbe", "name": "Probe", "type": "SPHERE"},
+    {"kind": "Curves", "name": "Hair"}, {"kind": "PointCloud", "name": "Dust"}, {"kind": "Volume", "name": "Fog"}, {"kind": "GreasePencil", "name": "Ink"}]}
+
 SOME = {"select": ["Door.L", "Shed"], "active": "Door.L"}
 HIDDEN = {"select": ["Knob"], "active": "Knob", "hide": ["Sun", "Shed", "House"]}
 AWAY = {"exclude": ["Garden"], "select": ["Shed"], "active": "Shed"}
@@ -288,6 +303,34 @@ op("object.align", *[{"props": {"align_mode": "OPT_%d" % m, "relative_to": "OPT_
 op("object.join_uvs", {"layer": {"select": ["Head", "House", "Twin", "Shed"], "active": "House"}}, {"layer": {"select": ["Head", "House"], "active": "Head"}}, {"layer": {"select": ["Twin", "House"], "active": "House"}},
    {"layer": {"select": ["Fence"], "active": "Fence"}, "refused": True}, scene="uv maps")
 op("object.make_dupli_face", {}, {"layer": {"select": ["House", "Shed", "Door.L", "Copies", "Copies 2", "Sign"], "active": "House", "collection": "Far"}}, {"layer": {"select": ["Fixed", "Knob", "Shed"]}})
+
+
+# --- linking and adding what is there ---------------------------------------------------------
+
+EVERYTHING = ["House", "Door.L", "Door.R", "Knob", "Shed", "Fence", "Sign", "Roof", "Lamp.L", "Lamp.R", "Sun", "Camera", "Handle", "Copies", "Copies 2"]
+TURNED = {"Door.L": {"matrix_parent_inverse": [[1, 0.2, 0, 3], [0, 0.5, 0, 1], [0.3, 0, 2, -1], [0, 0, 0, 1]]}}
+PLACE = [[0, -2, 0, 4], [1, 0, 0, 5], [0, 0, 3, -6], [0, 0, 0, 1]]
+op("object.origin_clear", {"layer": {"select": ["Door.L", "Knob", "House"]}, "set": TURNED}, {"layer": {"select": ["Door.R"]}, "set": {"Door.R": {"location": [0, 0, 0]}}})
+op("object.parent_inverse_apply", *[{"layer": {"select": s}, "set": x} for s in (["Door.L", "Door.R", "Shed"], ["Knob", "House"]) for x in ({}, TURNED, SWING[0])])
+op("object.parent_no_inverse_set", *[{"props": {"keep_transform": k}, "layer": {"select": s, "active": a}} for k in (False, True)
+                                     for s, a in ((["Shed", "Camera", "House"], "House"), (["Knob", "Lamp.L"], "House"), (["House", "Door.L"], "Fence"))],
+   {"layer": {"select": ["Knob", "House"], "active": "Knob"}, "refused": True})
+op("object.track_clear", *[{"props": {"type": t}, "layer": {"select": ["House", "Sun", "Shed"], "active": "Shed"}} for t in ("CLEAR", "CLEAR_KEEP_TRANSFORM")], scene="linked")
+op("object.make_links_data", *[{"props": {"type": t}, "layer": {"select": EVERYTHING, "active": a}}
+                               for t in ("OBDATA", "MATERIAL", "GROUPS", "MODIFIERS", "CONSTRAINTS", "LIGHT_LINKING", "SHADOW_LINKING") for a in ("House", "Copies", "Door.L", "Sun", "Sign")],
+   # Blender forgets to count one user less for the collection that is replaced, so here none is.
+   {"props": {"type": "DUPLICOLLECTION"}, "layer": {"select": ["Handle", "Camera", "Copies"], "active": "Copies"}}, {"props": {"type": "DUPLICOLLECTION"}, "layer": {"select": ["Handle", "Shed"], "active": "House"}},
+   scene="linked")
+op("object.make_links_scene", {"props": {"scene": "Other"}, "layer": {"select": ["House", "Lamp.L", "Handle"]}}, {"props": {"scene": "Other"}, "layer": {"select": []}}, {"props": {"scene": "Scene"}, "refused": True}, scene="two scenes")
+op("object.data_instance_add", *[{"props": {"type": t, "name": n, **more}} for t, n, more in (
+    ("MESH", "Sheet", {}), ("MESH", "Tin", {"location": [1, 2, 3], "rotation": [0.1, 0.2, 0.3]}), ("CURVE", "Wire", {"align": "CURSOR"}), ("CURVE", "Words", {}), ("CURVE", "Skin", {}), ("LIGHT", "Day", {"scale": [2, 2, 2]}), ("CAMERA", "Lens", {}))],
+   *[{"props": {"type": t, "name": n}} for t, n in (("ARMATURE", "Bones"), ("LATTICE", "Cage"), ("META", "Drop"), ("SPEAKER", "Horn"), ("LIGHT_PROBE", "Probe"), ("CURVES", "Hair"), ("POINTCLOUD", "Dust"), ("VOLUME", "Fog"), ("GREASEPENCIL_V3", "Ink"))],
+   *[{"props": {"type": t, "name": "Nothing"}, "refused": True} for t in (
+       "ACTION", "BRUSH", "CACHEFILE", "COLLECTION", "FONT", "GREASEPENCIL", "IMAGE", "KEY", "LIBRARY", "LINESTYLE", "MASK", "MATERIAL", "MESH", "MOVIECLIP", "NODETREE", "OBJECT", "PAINTCURVE", "PALETTE", "PARTICLE", "SCENE", "SCREEN", "SOUND",
+       "TEXT", "TEXTURE", "WINDOWMANAGER", "WORKSPACE", "WORLD")], scene="all kinds")
+op("object.add_named", *[{"props": {"name": n, "linked": l, **more}} for n, l, more in (("House", False, {}), ("Door.L", True, {"matrix": PLACE}), ("Knob", False, {"matrix": PLACE}), ("Gone", False, {}), ("Lamp.L", True, {}))],
+   {"props": {"name": "Nothing"}, "refused": True})
+op("object.transform_to_mouse", *[{"props": {"name": n, "matrix": PLACE}, "layer": {"select": s, "active": "Door.L"}} for n, s in (("", ["Door.L"]), ("House", ["House", "Shed", "Knob"]), ("Camera", ["Door.L", "Lamp.L"]))], {"props": {}})
 
 
 def main():

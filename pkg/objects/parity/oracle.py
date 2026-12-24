@@ -52,6 +52,8 @@ def assign(owner, props):
         v = value(v)
         if p.type == "ENUM" and p.is_enum_flag:
             v = set(v)
+        if p.type == "FLOAT" and p.subtype == "MATRIX":
+            v = Matrix(v)
         if isinstance(v, str) and p.type == "POINTER":
             v = getattr(bpy.data, KINDS[p.fixed_type.identifier])[v]
         setattr(to, last, v)
