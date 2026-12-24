@@ -19,10 +19,18 @@ def measure(case):
     area = next(a for a in c.screen.areas if a.type == "VIEW_3D")
     region = next(r for r in area.regions if r.type == "WINDOW")
     with c.temp_override(window=c.window, area=area, region=region):
-        bpy.ops.mesh.primitive_grid_add(x_subdivisions=16, y_subdivisions=16)
+        grid = case.get("grid_level", 0)
+        segments = 2 if grid else 16
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=segments, y_subdivisions=segments)
         mesh = c.object.data
         mesh.use_mirror_x = False
-        mesh.vertices[144].co.z = case.get("peak", 0.0)
+        if grid:
+            md = c.object.modifiers.new("Multires", "MULTIRES")
+            for _ in range(grid):
+                bpy.ops.object.multires_subdivide(modifier=md.name)
+            md.levels = md.sculpt_levels = grid
+        else:
+            mesh.vertices[144].co.z = case.get("peak", 0.0)
         mesh.update()
         positions = lambda: [x for v in mesh.vertices for x in v.co]
         before = positions()
@@ -65,9 +73,26 @@ def measure(case):
                                 pressure=pressure, time=i / 60, is_start=i == 0, size=70,
                                 x_tilt=0, y_tilt=0))
         props = case.get("props", {"mode": case.get("mode", "NORMAL")})
+        if grid:
+            b.sculpt_brush_type = "DRAW"
+            bpy.ops.sculpt.brush_stroke(stroke=samples[:1], override_location=False)
+            b.sculpt_brush_type = case["tool"]
+            if "smear" in case:
+                b.smear_deform_type = case["smear"]
+            def evaluated():
+                c.view_layer.update()
+                obj = c.object.evaluated_get(c.evaluated_depsgraph_get())
+                return [x for v in obj.data.vertices for x in v.co]
+            bpy.ops.sculpt.sculptmode_toggle()
+            before = evaluated()
+            bpy.ops.sculpt.sculptmode_toggle()
         status = bpy.ops.sculpt.brush_stroke(stroke=samples, override_location=False, **props)
         if status != {"FINISHED"}:
             raise RuntimeError(str(status))
+        if grid:
+            bpy.ops.sculpt.sculptmode_toggle()
+            after = evaluated()
+            return {"positions": after, "base": positions(), "changed": before != after}
         after = positions()
         data = {"positions": after, "changed": before != after}
         if ".sculpt_mask" in mesh.attributes:
@@ -92,6 +117,8 @@ def run(case, writer):
     output = {"positions": items.values(data["positions"], writer, 3)}
     if "mask" in data:
         output["mask"] = items.values(data["mask"], writer)
+    if "base" in data:
+        output["base"] = items.values(data["base"], writer, 3)
     return {"out": output, "changed": data["changed"]}
 
 
