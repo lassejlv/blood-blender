@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/softbody.cc: forces, the Heun integrator with its adaptive step,
+// and `sbObjectStep`.
+
+namespace sim.softbody
+
+/// A goal this strong holds the point where it is.
+const GOAL_SNAP: f32 = 0.999
+const FRICTION_SCALE: f32 = 0.01
+const GRAVITY_SCALE: f32 = 0.001
+
+/// What the scene does to a body in one frame.
+pub struct Scene {
+    gravity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -9.81 }
+    use_gravity: bool = true
+    /// `render.fps`: fields scale speeds with it.
+    fps: f32 = 24.0
+    /// How many frames to go.
+    frames: f32 = 1.0
+}
+
+/// `_final_goal`.
+priv fn Body.hold(b: Body, i: u64) -> f32 {
+    let g = b.nodes[i].goal
+    if !b.settings.use_goal || g < 0.0 { return 0.0 }
+    std.f32.pow(b.settings.goal_min + g * std.f32.abs(b.settings.goal_max - b.settings.goal_min), 4.0)
+}
+
+@inline
+priv fn stiff(k: f32) -> f32 { 1.0 / (1.0 - k) - 1.0 }
+
+@inline
+priv fn middle(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    math.Vec3 { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y), z: 0.5 * (a.z + b.z) }
+}
+
+/// Blender makes the fields anew for every pass over the points, so their noise starts over.
+priv fn rewind(mut fields: [sim.effect.Effector], start: [sim.rand.Rng]) {
+    for i in 0..fields.len() { fields[i].rng = start[i] }
+}
+
+/// `_scan_for_ext_spring_forces`.
+priv fn Body.push_edges(mut b: Body, scene: Scene, mut fields: [sim.effect.Effector], collide: bool, time: f32) {
+    let aero = b.settings.aero.to_f32()
+    let weights = b.settings.weights
+    for k in 0..b.springs.len() {
+        b.springs[k].ext_force = math.Vec3.ZERO
+        b.springs[k].crosses = false
+        if b.springs[k].kind != .Edge { continue }
+        let p = b.nodes[b.springs[k].v1.to_u64()]
+        let q = b.nodes[b.springs[k].v2.to_u64()]
+        let out = math.Vec3.ZERO
+        if collide {
+            if edge_crossed(b, p.pos, q.pos, time) is .Some(f) {
+                out = out.add(f)
+                b.springs[k].crosses = true
+                b.springs[k].choke = b.settings.choke.to_f32() * 0.01
+            }
+        }
+        if b.settings.aero != 0 {
+            let vel = p.vel.add(q.vel)
+            if fields.len() > 0 {
+                let mid = middle(p.vel, q.vel)
+                let point = sim.effect.Point.from_soft(middle(p.pos, q.pos), mid, -1, scene.fps)
+                let push = sim.effect.Push {}
+                sim.effect.apply(mut fields, [], .Some(weights), false, mut point, mut push)
+                vel = mid.add(push.impulse.scale(0.25))
+            }
+            let v = sim.vec.normalize(vel)
+            let f: f32 = -0.0001 * v.len * v.len * aero
+            let along = p.pos.sub(q.pos)
+            let across = sim.vec.unit(v.dir.sub(sim.vec.project(v.dir, along)))
+            if b.settings.lift_force { f = f * (1.0 - std.f32.abs(across.dot(sim.vec.unit(along)))) }
+            out = sim.vec.madd(out, across, f)
+        }
+        b.springs[k].ext_force = out
+    }
+}
+
+/// `sb_spring_force` on node `i`.
+@inline
+priv fn Body.pull(b: Body, i: u64, s: Spring, mut force: math.Vec3) {
+    let j = if s.v1.to_u64() == i { s.v2.to_u64() } else { s.v1.to_u64() }
+    let d = sim.vec.normalize(b.nodes[i].pos.sub(b.nodes[j].pos))
+    let k = stiff(if s.len < d.len { b.settings.pull } else { b.settings.push })
+    if s.len > 0.0 { k = k / s.len }
+    let w: f32 = (b.nodes[i].spring_weight + b.nodes[j].spring_weight) / 2.0
+    w = w * w
+    w = w * w
+    match s.kind {
+        .Edge | .Handle => { k *= w },
+        .Bend => { k *= b.settings.bend * w },
+        .StiffQuad => { k *= b.settings.shear * b.settings.shear * w },
+    }
+    force = sim.vec.madd(force, d.dir, (s.len - d.len) * k)
+    let v = sim.vec.normalize(b.nodes[i].vel.sub(b.nodes[j].vel))
+    let kd = b.settings.damping * FRICTION_SCALE
+    kd *= v.len * d.dir.dot(v.dir)
+    force = sim.vec.madd(force, d.dir, -kd)
+}
+
+/// The self collision of `_softbody_calc_forces_slice_in_a_thread`.
+priv fn Body.push_balls(b: Body, i: u64) -> math.Vec3 {
+    let force = math.Vec3.ZERO
+    let me = b.nodes[i]
+    let tune = b.settings.ball_stiff
+    for j in 0..b.nodes.len() {
+        let reach = b.nodes[j].ball + me.ball
+        let d = me.pos.sub(b.nodes[j].pos)
+        if std.f32.abs(d.x) > reach || std.f32.abs(d.y) > reach || std.f32.abs(d.z) > reach { continue }
+        let u = sim.vec.normalize(d)
+        if !(u.len < reach) || b.joined(j, i) { continue }
+        let f: f32 = tune / u.len + tune / (reach * reach) * u.len - 2.0 * tune / reach
+        let dv = middle(me.vel, b.nodes[j].vel).sub(me.vel).scale(me.mass * b.settings.mass)
+        force = sim.vec.madd(force, u.dir, f * (1.0 - b.settings.ball_damp))
+        force = sim.vec.madd(force, dv, b.settings.ball_damp)
+    }
+    force
+}
+
+priv fn Body.joined(b: Body, j: u64, i: u64) -> bool {
+    for k in b.starts[j].to_u64()..b.starts[j + 1].to_u64() {
+        let s = b.springs[b.node_springs[k].to_u64()]
+        if s.v1.to_u64() == i || s.v2.to_u64() == i { return true }
+    }
+    false
+}
+
+/// `softbody_calc_forces`. `time` is 0 to 1 of the frame.
+priv fn Body.gather(mut b: Body, scene: Scene, colliders: [sim.collider.Collider], mut fields: [sim.effect.Effector], start: [sim.rand.Rng], time: f32) {
+    let edges = b.settings.use_edges
+    let edge_collision = colliders.len() > 0 && edges && b.settings.use_edge_collision
+    let aero = b.settings.aero != 0 && edges
+    if edge_collision || aero {
+        rewind(mut fields, start)
+        b.push_edges(scene, mut fields, edges && b.settings.use_edge_collision, time)
+    }
+    rewind(mut fields, start)
+    let near = false
+    for t in b.targets { near = near || !apart(b.bounds, t.bounds) }
+    let use_ext = (near && edge_collision) || aero
+    let self_collision = edges && b.springs.len() > 0 && b.settings.use_self_collision
+    let weights = b.settings.weights
+    let drag = b.settings.friction * FRICTION_SCALE
+    let goal_drag = b.settings.goal_friction * FRICTION_SCALE
+    for i in 0..b.nodes.len() {
+        let force = if self_collision { b.push_balls(i) } else { math.Vec3.ZERO }
+        let hold = b.hold(i)
+        if !(hold < GOAL_SNAP) {
+            b.nodes[i].force = force
+            continue
+        }
+        let n = b.nodes[i]
+        if b.settings.use_goal {
+            force = sim.vec.madd(force, n.pos.sub(n.goal_now), -stiff(hold * b.settings.goal_spring))
+            force = force.sub(n.goal_from.sub(n.goal_to).add(n.vel).scale(goal_drag))
+        }
+        if scene.use_gravity {
+            force = force.add(scene.gravity.scale(GRAVITY_SCALE * (n.mass * b.settings.mass) * weights.gravity))
+        }
+        if fields.len() > 0 {
+            let point = sim.effect.Point.from_soft(n.pos, n.vel, -(i.to_i64()), scene.fps)
+            let push = sim.effect.Push {}
+            sim.effect.apply(mut fields, [], .Some(weights), false, mut point, mut push)
+            force = force.add(push.force.scale(-1.0 * FRICTION_SCALE))
+            force = math.Vec3 {
+                x: force.x - drag * (n.vel.x + 0.25 * push.impulse.x / FRICTION_SCALE)
+                y: force.y - drag * (n.vel.y + 0.25 * push.impulse.y / FRICTION_SCALE)
+                z: force.z - drag * (n.vel.z + 0.25 * push.impulse.z / FRICTION_SCALE)
+            }
+        } else {
+            force = force.sub(n.vel.scale(drag))
+        }
+        b.nodes[i].choke = 0.0
+        b.nodes[i].choke2 = 0.0
+        b.nodes[i].fuzzy = false
+        if near && !n.no_collision {
+            if point_near(b, colliders, n.pos, time) is .Some(h) {
+                if h.intrusion < 0.0 {
+                    b.fuzzy = true
+                    b.nodes[i].fuzzy = true
+                    b.nodes[i].choke = b.settings.choke.to_f32() * 0.01
+                }
+                force = sim.vec.madd(force, n.vel.sub(h.vel), -h.damp * 50.0)
+                force = force.add(h.force)
+            }
+        }
+        if edges {
+            let k = b.starts[i + 1].to_u64()
+            while k > b.starts[i].to_u64() {
+                k -= 1
+                let s = b.springs[b.node_springs[k].to_u64()]
+                if use_ext {
+                    force = force.add(s.ext_force)
+                    if s.crosses { b.nodes[i].choke = s.choke }
+                }
+                b.pull(i, s, mut force)
+            }
+        }
+        b.nodes[i].force = force
+    }
+    if b.settings.use_face_collision { b.push_faces(colliders, time) }
+}
+
+/// `softbody_apply_forces`: the first half of a Heun step, or the second, which gives its error.
+priv fn Body.advance(mut b: Body, step: f32, second: bool) -> f32 {
+    let dt = step * b.settings.speed
+    let box = math.Aabb { min: math.Vec3.splat(1.0e20), max: math.Vec3.splat(-1.0e20) }
+    let err_pos: f32 = 0.0
+    let err_vel: f32 = 0.0
+    let fuzzy = false
+    for i in 0..b.nodes.len() {
+        let mass = b.nodes[i].mass * b.settings.mass
+        let over: f32 = if mass > 0.009999 { dt / mass } else { dt / 0.009999 }
+        if b.hold(i) < GOAL_SNAP {
+            let n = b.nodes[i]
+            let dv = n.force.scale(over)
+            n.force = dv
+            if second {
+                n.vel = blend(n.prev_vel, dv, n.prev_dv)
+                err_vel = larger(err_vel, dv, n.prev_dv)
+            } else {
+                n.prev_vel = n.vel
+                n.prev_dv = dv
+                n.vel = n.vel.add(dv)
+            }
+            let dx = n.vel.scale(dt)
+            if second {
+                n.pos = blend(n.prev_pos, dx, n.prev_dx)
+                err_pos = larger(err_pos, dx, n.prev_dx)
+                if n.choke2 > 0.0 { n.vel = n.vel.scale(1.0 - n.choke2) }
+                if n.choke > 0.0 { n.vel = n.vel.scale(1.0 - n.choke) }
+            } else {
+                n.prev_pos = n.pos
+                n.prev_dx = dx
+                n.pos = n.pos.add(dx)
+            }
+            b.nodes[i] = n
+        }
+        box = around(box, b.nodes[i].pos, 0.0)
+        fuzzy = fuzzy || b.nodes[i].fuzzy
+    }
+    b.bounds = box
+    let err = if b.settings.use_auto_step { sim.vec.max(err_pos, err_vel) } else { err_pos }
+    if fuzzy { err / b.settings.fuzzy.to_f32() } else { err }
+}
+
+@inline
+priv fn blend(from: math.Vec3, a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    math.Vec3 { x: from.x + 0.5 * (a.x + b.x), y: from.y + 0.5 * (a.y + b.y), z: from.z + 0.5 * (a.z + b.z) }
+}
+
+@inline
+priv fn larger(e: f32, a: math.Vec3, b: math.Vec3) -> f32 {
+    sim.vec.max(sim.vec.max(sim.vec.max(e, std.f32.abs(a.x - b.x)), std.f32.abs(a.y - b.y)), std.f32.abs(a.z - b.z))
+}
+
+/// `interpolate_exciter`: moves the goals to `f` of the frame.
+priv fn Body.move_goals(mut b: Body, f: f32) {
+    for i in 0..b.nodes.len() {
+        let n = b.nodes[i]
+        b.nodes[i].goal_now = sim.vec.madd(n.goal_from, n.goal_to.sub(n.goal_from), f)
+        if b.hold(i) >= GOAL_SNAP { b.nodes[i].vel = n.goal_to.sub(n.goal_from) }
+    }
+}
+
+/// `softbody_apply_goalsnap`.
+priv fn Body.snap(mut b: Body) {
+    for i in 0..b.nodes.len() {
+        if b.hold(i) >= GOAL_SNAP {
+            b.nodes[i].prev_pos = b.nodes[i].pos
+            b.nodes[i].pos = b.nodes[i].goal_now
+        }
+    }
+}
+
+/// `sbObjectStep`: one frame. `goals` are the vertices from the modifiers before this one, in
+/// object space, and `matrix` is the object's place, both at the end of the frame. Give the
+/// colliders in the same order each frame, moved on with `advance`; leave out the body itself.
+/// `fields` belong to this frame.
+pub fn Body.step(mut b: Body, scene: Scene, goals: [math.Vec3], matrix: math.Mat4, colliders: [sim.collider.Collider], mut fields: [sim.effect.Effector]) requires goals.len() == b.nodes.len() {
+    for i in 0..b.nodes.len() {
+        b.nodes[i].goal_from = b.nodes[i].goal_to
+        b.nodes[i].goal_to = matrix.transform_point3(goals[i])
+        b.nodes[i].goal_now = b.nodes[i].goal_to
+    }
+    let total = scene.frames
+    if total < 0.0 || total > 10.5 { return }
+    b.watch(colliders)
+    let start: Vec<sim.rand.Rng> = [f.rng for f in fields]
+    let longest: f32 = if b.settings.step_min > 0 { total / b.settings.step_min.to_f32() } else { 1.0 }
+    let shortest: f32 = if b.settings.step_max > 0 { total / b.settings.step_max.to_f32() } else { 0.01 }
+    let done: f32 = 0.0
+    let dt = longest
+    let loops: u64 = 0
+    while std.f32.abs(done) < std.f32.abs(total) && loops < 2000 {
+        b.move_goals(sim.vec.trunc_int(200.0 * (done / total)).to_f32() / 200.0)
+        b.fuzzy = false
+        b.gather(scene, colliders, mut fields, start, done / total)
+        let _ = b.advance(dt, false)
+        b.gather(scene, colliders, mut fields, start, done / total)
+        let err = b.advance(dt, true)
+        b.snap()
+        if err > b.settings.error_threshold {
+            if dt > shortest {
+                dt = sim.vec.max(dt / 2.0, shortest)
+                for i in 0..b.nodes.len() {
+                    b.nodes[i].vel = b.nodes[i].prev_vel
+                    b.nodes[i].pos = b.nodes[i].prev_pos
+                }
+            } else {
+                done += dt
+            }
+        } else {
+            let next: f32 = if b.fuzzy || err > b.settings.error_threshold / 2.0 { dt } else { dt * 1.1 }
+            done += dt
+            next = sim.vec.min(longest, sim.vec.max(next, shortest))
+            dt = if dt > 0.0 { sim.vec.min(total - done, next) } else { sim.vec.max(total - done, next) }
+        }
+        loops += 1
+    }
+    b.move_goals(1.0)
+    b.snap()
+    if b.settings.plastic != 0 { b.remember() }
+}
+
+/// `apply_spring_memory`: springs that stretched too far keep some of it.
+priv fn Body.remember(mut b: Body) {
+    let k = b.settings.plastic.to_f32()
+    for s in mut b.springs {
+        let l = b.nodes[s.v1.to_u64()].pos.distance(b.nodes[s.v2.to_u64()].pos)
+        let r = s.len / l
+        if r > 1.05 || r < 0.95 { s.len = ((100.0 - k) * s.len + k * l) / 100.0 }
+    }
+}
+
+/// The points in world space. Multiply by the inverse of the object's matrix for its mesh.
+pub fn Body.positions(b: Body) -> Vec<math.Vec3> { [n.pos for n in b.nodes] }
+pub fn Body.velocities(b: Body) -> Vec<math.Vec3> { [n.vel for n in b.nodes] }
