@@ -1,0 +1,622 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+// Ported from extern/mantaflow/preprocessed/multigrid.cpp and multigrid.h:
+//   MantaFlow fluid solver framework, Copyright 2011-2016 Tobias Pfaff, Nils Thuerey, Florian Ferstl.
+//   Licensed under the Apache License, Version 2.0, http://www.apache.org/licenses/LICENSE-2.0
+
+namespace sim.fluid
+
+/// What a cell of a level is to the solver.
+priv const INACTIVE: u8 = 0
+priv const ACTIVE: u8 = 1
+priv const TRIVIAL: u8 = 2
+priv const REMOVED: u8 = 3
+priv const ZERO: u8 = 4
+priv const FREE: u8 = 5
+
+/// One grid of the hierarchy. The finest keeps 4 numbers of the matrix a cell, the others 14: the
+/// diagonal and the entries towards later cells. The matrix is symmetric.
+priv struct Level {
+    n: Dim
+    a: Vec<f32>
+    x: Vec<f32>
+    b: Vec<f32>
+    r: Vec<f32>
+    kind: Vec<u8>
+}
+
+/// `GridMg`: a geometric multigrid solver, used as the preconditioner of smoke pressure.
+///
+/// Mantaflow builds it from the first pressure solve and keeps it while the walls stand still, even
+/// where in and outflow change. `r` of cells that take no part also lives on from call to call.
+pub struct Multigrid { levels: Vec<Level>, accuracy: f32, ready: bool }
+
+priv const TRIVIAL_SCALE: f32 = 1.0e-6
+
+pub fn Multigrid.new(n: Dim) -> Multigrid {
+    let m = Multigrid { levels: [level(n, 4)], accuracy: 1.0e-8, ready: false }
+    let s = n
+    while (s.x > 5 || s.y > 5 || s.z > 5) && s.len() > 1000 {
+        s = Dim { x: (s.x + 2) / 2, y: (s.y + 2) / 2, z: (s.z + 2) / 2 }
+        m.levels.push(level(s, 14))
+    }
+    m
+}
+
+/// Nothing yet: the first solve builds it.
+pub fn Multigrid.none() -> Multigrid { Multigrid { levels: [], accuracy: 1.0e-8, ready: false } }
+
+priv fn level(n: Dim, stencil: u64) -> Level {
+    Level { n, a: Vec.filled(n.len() * stencil, 0.0), x: zeros(n), b: zeros(n), r: zeros(n), kind: Vec.filled(n.len(), INACTIVE) }
+}
+
+/// `setA`: takes the matrix and builds the coarser levels from it.
+pub fn Multigrid.set_matrix(mut m: Multigrid, a: Matrix) {
+    let n = m.levels[0].n
+    let y = n.x
+    let z = n.slab()
+    let len = n.len()
+    for v in 0..len {
+        m.levels[0].a[v * 4] = a.diag[v]
+        m.levels[0].a[v * 4 + 1] = a.x[v]
+        m.levels[0].a[v * 4 + 2] = a.y[v]
+        m.levels[0].a[v * 4 + 3] = a.z[v]
+    }
+    for v in 0..len {
+        let trivial = a.diag[v] == 1.0 && a.x[v] == 0.0 && a.y[v] == 0.0 && a.z[v] == 0.0 &&
+            (v % n.x == 0 || a.x[v - 1] == 0.0) && (v % z < y || a.y[v - y] == 0.0) && (v < z || a.z[v - z] == 0.0)
+        m.levels[0].kind[v] = if a.diag[v] == 0.0 { INACTIVE } else if trivial { TRIVIAL } else { ACTIVE }
+        if a.diag[v] != 0.0 && trivial { m.levels[0].a[v * 4] *= TRIVIAL_SCALE }
+    }
+    let paths = coarsening_paths()
+    for l in 1..m.levels.len() {
+        let coarse = m.take(l)
+        coarsen(m.levels[l - 1], mut coarse)
+        if l == 1 { first_operator(m.levels[0], mut coarse, paths) } else { operator(m.levels[l - 1], mut coarse) }
+        m.levels[l] = move coarse
+    }
+    m.ready = true
+}
+
+/// `NKMinHeap`: ids with small keys. Ids of one key come out last in, first out.
+priv struct KeyHeap { key: Vec<i32>, prev: Vec<i64>, next: Vec<i64>, keys: i64, size: u64, least: i64 }
+
+priv fn KeyHeap.new(n: u64, keys: u64) -> KeyHeap {
+    KeyHeap { key: Vec.filled(n + keys, -1), prev: Vec.filled(n + keys, -1), next: Vec.filled(n + keys, -1), keys: keys.to_i64(), size: 0, least: -1 }
+}
+
+priv fn KeyHeap.unlink(mut h: KeyHeap, at: u64) {
+    let before = h.prev[at]
+    let after = h.next[at]
+    h.next[before.to_u64()] = after
+    if after != -1 { h.prev[after.to_u64()] = before }
+}
+
+priv fn KeyHeap.seek(mut h: KeyHeap) {
+    while h.least < h.keys && h.next[h.least.to_u64()] == -1 { h.least += 1 }
+}
+
+priv fn KeyHeap.set(mut h: KeyHeap, id: u64, key: i32) {
+    let at = h.keys.to_u64() + id
+    if h.key[at] == key { return }
+    if h.key[at] != -1 {
+        h.unlink(at)
+        if h.key[at].to_i64() == h.least { if h.size == 1 { h.least = -1 } else { h.seek() } }
+        h.size -= 1
+    }
+    h.key[at] = key
+    if key == -1 {
+        h.next[at] = -1
+        h.prev[at] = -1
+        return
+    }
+    h.size += 1
+    let k = key.to_i64()
+    h.least = if h.least == -1 || k < h.least { k } else { h.least }
+    let first = h.next[k.to_u64()]
+    h.next[k.to_u64()] = at.to_i64()
+    h.prev[at] = k
+    h.next[at] = first
+    if first != -1 { h.prev[first.to_u64()] = at.to_i64() }
+}
+
+priv fn KeyHeap.pop(mut h: KeyHeap) -> u64 {
+    let at = h.next[h.least.to_u64()].to_u64()
+    h.unlink(at)
+    h.key[at] = -1
+    h.prev[at] = -1
+    h.next[at] = -1
+    h.size -= 1
+    if h.size == 0 { h.least = -1 } else { h.seek() }
+    at - h.keys.to_u64()
+}
+
+@inline(always)
+priv fn cell_at(n: Dim, v: u64) -> Cell {
+    let s = n.slab()
+    Cell { x: (v % n.x).to_i64(), y: (v % s / n.x).to_i64(), z: (v / s).to_i64() }
+}
+
+@inline(always)
+priv fn odd(c: Cell) -> u32 { (c.x % 2 + c.y % 2 + c.z % 2).to_u32() }
+
+/// How much a cell passes to the coarser level: 1, 1/2, 1/4 or 1/8.
+@inline(always)
+priv fn share(c: Cell) -> f32 { 1.0 / (1u32 << odd(c)).to_f32() }
+
+@inline(always)
+priv fn least(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+@inline(always)
+priv fn most(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// `genCoarseGrid`: picks coarse cells so that every fine cell has one and few have many.
+priv fn coarsen(fine: Level, mut coarse: Level) {
+    let kind: Vec<u8> = Vec.filled(coarse.n.len(), FREE)
+    let heap = KeyHeap.new(fine.n.len(), 9)
+    for v in 0..fine.n.len() {
+        if fine.kind[v] != INACTIVE { heap.set(v, 1i32 << odd(cell_at(fine.n, v)).to_i32()) }
+    }
+    while heap.size > 0 {
+        let v = cell_at(fine.n, heap.pop())
+        let done = false
+        for z in v.z / 2..(v.z + 1) / 2 + 1 {
+            for y in v.y / 2..(v.y + 1) / 2 + 1 {
+                for x in v.x / 2..(v.x + 1) / 2 + 1 {
+                    let i = coarse.n.of(Cell { x, y, z })
+                    if kind[i] != FREE { continue }
+                    kind[i] = if done { REMOVED } else { ZERO }
+                    done = true
+                    for rz in most(0, z * 2 - 1)..least(fine.n.z.to_i64() - 1, z * 2 + 1) + 1 {
+                        for ry in most(0, y * 2 - 1)..least(fine.n.y.to_i64() - 1, y * 2 + 1) + 1 {
+                            for rx in most(0, x * 2 - 1)..least(fine.n.x.to_i64() - 1, x * 2 + 1) + 1 {
+                                let r = fine.n.of(Cell { x: rx, y: ry, z: rz })
+                                let key = heap.key[heap.keys.to_u64() + r]
+                                if key > 1 { heap.set(r, key - 1) } else if key > -1 { heap.set(r, -1) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..kind.len() { coarse.kind[i] = if kind[i] == ZERO { ACTIVE } else { INACTIVE } }
+}
+
+/// `CoarseningPath`: one product of the coarse matrix P^T A P, for the first coarse level.
+@derive(Copy)
+priv struct Path { u: Cell, w: Cell, n: Cell, sc: u64, sf: u64, rw: f32, iw: f32, in_u: bool, order: i64 }
+
+priv fn coarsening_paths() -> Vec<Path> {
+    let step: [Cell; 7] = [
+        Cell { x: 0, y: 0, z: 0 }, Cell { x: -1, y: 0, z: 0 }, Cell { x: 1, y: 0, z: 0 }, Cell { x: 0, y: -1, z: 0 },
+        Cell { x: 0, y: 1, z: 0 }, Cell { x: 0, y: 0, z: -1 }, Cell { x: 0, y: 0, z: 1 },
+    ]
+    let out: Vec<Path> = []
+    for uz in 1i64..4 {
+        for uy in 1i64..4 {
+            for ux in 1i64..4 {
+                for i in 0..7 {
+                    let u = Cell { x: ux, y: uy, z: uz }
+                    let w = Cell { x: ux + step[i].x, y: uy + step[i].y, z: uz + step[i].z }
+                    for nz in w.z / 2..(w.z + 1) / 2 + 1 {
+                        for ny in w.y / 2..(w.y + 1) / 2 + 1 {
+                            for nx in w.x / 2..(w.x + 1) / 2 + 1 {
+                                let s = nx + 3 * ny + 9 * nz
+                                if s < 13 { continue }
+                                out.push(Path {
+                                    u: Cell { x: ux - 2, y: uy - 2, z: uz - 2 }
+                                    w: Cell { x: w.x - 2, y: w.y - 2, z: w.z - 2 }
+                                    n: Cell { x: nx - 1, y: ny - 1, z: nz - 1 }
+                                    sc: (s - 13).to_u64()
+                                    sf: (i + 1) / 2
+                                    rw: share(u)
+                                    iw: share(w)
+                                    in_u: i % 2 == 0
+                                    order: (s - 13) * 27 + (ux - 1) + 3 * (uy - 1) + 9 * (uz - 1)
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sort_paths(mut out)
+    out
+}
+
+/// libstdc++'s `std::sort`: paths of equal rank end up in its order, which decides how the sums
+/// below round.
+priv fn sort_paths(mut p: Vec<Path>) {
+    let depth: u64 = 0
+    let n = p.len()
+    while n > 1 {
+        n = n / 2
+        depth += 2
+    }
+    introsort(mut p, 0, p.len(), depth)
+    for i in 1..p.len() {
+        let x = p[i]
+        if i < 16 && x.order < p[0].order {
+            let j = i
+            while j > 0 {
+                p[j] = p[j - 1]
+                j -= 1
+            }
+            p[0] = x
+        } else {
+            let j = i
+            while x.order < p[j - 1].order {
+                p[j] = p[j - 1]
+                j -= 1
+            }
+            p[j] = x
+        }
+    }
+}
+
+priv fn introsort(mut p: Vec<Path>, first: u64, end: u64, limit: u64) {
+    let last = end
+    let depth = limit
+    while last - first > 16 {
+        assert depth > 0
+        depth -= 1
+        let mid = first + (last - first) / 2
+        let a = p[first + 1].order
+        let b = p[mid].order
+        let c = p[last - 1].order
+        let pivot = if a < b { if b < c { mid } else if a < c { last - 1 } else { first + 1 } } else if a < c { first + 1 } else if b < c { last - 1 } else { mid }
+        p.swap(first, pivot)
+        let key = p[first].order
+        let lo = first + 1
+        let hi = last
+        loop {
+            while p[lo].order < key { lo += 1 }
+            hi -= 1
+            while key < p[hi].order { hi -= 1 }
+            if lo >= hi { break }
+            p.swap(lo, hi)
+            lo += 1
+        }
+        introsort(mut p, lo, last, depth)
+        last = lo
+    }
+}
+
+/// `knGenCoarseGridOperator` for the first coarse level.
+priv fn first_operator(fine: Level, mut coarse: Level, paths: [Path]) {
+    for idx in 0..coarse.n.len() {
+        if coarse.kind[idx] == INACTIVE { continue }
+        let v = cell_at(coarse.n, idx)
+        for p in paths {
+            let n = Cell { x: v.x + p.n.x, y: v.y + p.n.y, z: v.z + p.n.z }
+            if !coarse.n.holds(n, 0) || coarse.kind[coarse.n.of(n)] == INACTIVE { continue }
+            let u = Cell { x: v.x * 2 + p.u.x, y: v.y * 2 + p.u.y, z: v.z * 2 + p.u.z }
+            if !fine.n.holds(u, 0) || fine.kind[fine.n.of(u)] == INACTIVE { continue }
+            let w = Cell { x: v.x * 2 + p.w.x, y: v.y * 2 + p.w.y, z: v.z * 2 + p.w.z }
+            if !fine.n.holds(w, 0) || fine.kind[fine.n.of(w)] == INACTIVE { continue }
+            let from = if p.in_u { fine.n.of(u) } else { fine.n.of(w) }
+            coarse.a[idx * 14 + p.sc] += p.rw * fine.a[from * 4 + p.sf] * p.iw
+        }
+    }
+}
+
+/// `knGenCoarseGridOperator` for the levels below.
+priv fn operator(fine: Level, mut coarse: Level) {
+    let fx = fine.n.x.to_i64() - 1
+    let fy = fine.n.y.to_i64() - 1
+    let fz = fine.n.z.to_i64() - 1
+    for idx in 0..coarse.n.len() {
+        if coarse.kind[idx] == INACTIVE { continue }
+        let v = cell_at(coarse.n, idx)
+        for uz in most(0, v.z * 2 - 1)..least(fz, v.z * 2 + 1) + 1 {
+            for uy in most(0, v.y * 2 - 1)..least(fy, v.y * 2 + 1) + 1 {
+                for ux in most(0, v.x * 2 - 1)..least(fx, v.x * 2 + 1) + 1 {
+                    let uc = Cell { x: ux, y: uy, z: uz }
+                    let u = fine.n.of(uc)
+                    if fine.kind[u] == INACTIVE { continue }
+                    let rw = share(uc)
+                    for nz in (uz - 1) / 2..least(coarse.n.z.to_i64() - 1, (uz + 2) / 2) + 1 {
+                        for ny in (uy - 1) / 2..least(coarse.n.y.to_i64() - 1, (uy + 2) / 2) + 1 {
+                            for nx in (ux - 1) / 2..least(coarse.n.x.to_i64() - 1, (ux + 2) / 2) + 1 {
+                                if coarse.kind[coarse.n.of(Cell { x: nx, y: ny, z: nz })] == INACTIVE { continue }
+                                let sc = nx - v.x + 1 + 3 * (ny - v.y + 1) + 9 * (nz - v.z + 1)
+                                if sc < 13 { continue }
+                                let at = idx * 14 + sc.to_u64() - 13
+                                for wz in most(0, most(uz - 1, nz * 2 - 1))..least(fz, least(uz + 1, nz * 2 + 1)) + 1 {
+                                    for wy in most(0, most(uy - 1, ny * 2 - 1))..least(fy, least(uy + 1, ny * 2 + 1)) + 1 {
+                                        for wx in most(0, most(ux - 1, nx * 2 - 1))..least(fx, least(ux + 1, nx * 2 + 1)) + 1 {
+                                            let wc = Cell { x: wx, y: wy, z: wz }
+                                            let w = fine.n.of(wc)
+                                            if fine.kind[w] == INACTIVE { continue }
+                                            let sf = (wx - ux + 1 + 3 * (wy - uy + 1) + 9 * (wz - uz + 1)).to_u64()
+                                            let a = if sf < 14 { fine.a[w * 14 + 13 - sf] } else { fine.a[u * 14 + sf - 13] }
+                                            coarse.a[at] += rw * a * share(wc)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The part of row `v` of a coarse matrix off the diagonal, times `x`, taken from `sum`.
+@inline(always)
+priv fn off_diagonal(l: Level, v: u64, sum: f32, diagonal: bool) -> f32 {
+    let p = cell_at(l.n, v)
+    let s: u64 = 0
+    let out = sum
+    for dz in -1i64..2 {
+        for dy in -1i64..2 {
+            for dx in -1i64..2 {
+                let q = s
+                s += 1
+                if !diagonal && q == 13 { continue }
+                let c = Cell { x: p.x + dx, y: p.y + dy, z: p.z + dz }
+                if !l.n.holds(c, 0) { continue }
+                let n = l.n.of(c)
+                if l.kind[n] == INACTIVE { continue }
+                out -= (if q < 14 { l.a[n * 14 + 13 - q] } else { l.a[v * 14 + q - 13] }) * l.x[n]
+            }
+        }
+    }
+    out
+}
+
+/// The same for the finest level, whose matrix couples a cell with six neighbours.
+@inline(always)
+priv fn off_diagonal_fine(l: Level, i: u64, j: u64, k: u64, v: u64) -> f32 {
+    let y = l.n.x
+    let z = l.n.slab()
+    let sum = l.b[v]
+    if i > 0 { sum -= l.a[(v - 1) * 4 + 1] * l.x[v - 1] }
+    if i + 1 < l.n.x { sum -= l.a[v * 4 + 1] * l.x[v + 1] }
+    if j > 0 { sum -= l.a[(v - y) * 4 + 2] * l.x[v - y] }
+    if j + 1 < l.n.y { sum -= l.a[v * 4 + 2] * l.x[v + y] }
+    if k > 0 { sum -= l.a[(v - z) * 4 + 3] * l.x[v - z] }
+    if k + 1 < l.n.z { sum -= l.a[v * 4 + 3] * l.x[v + z] }
+    sum
+}
+
+/// `smoothGS`: one Gauss-Seidel sweep, colour by colour: two on the finest level, eight below.
+priv fn smooth(mut l: Level, fine: bool, reversed: bool) {
+    let n = l.n
+    if fine {
+        for c in 0..2 {
+            let color: u64 = if reversed { 1 - c } else { c }
+            for k in 0..n.z {
+                for j in 0..n.y {
+                    let i = (color + j + k) % 2
+                    while i < n.x {
+                        let v = n.at(i, j, k)
+                        if l.kind[v] != INACTIVE { l.x[v] = off_diagonal_fine(l, i, j, k, v) / l.a[v * 4] }
+                        i += 2
+                    }
+                }
+            }
+        }
+        return
+    }
+    for c in 0..8 {
+        let color: u64 = if reversed { 7 - c } else { c }
+        let k = color / 4
+        while k < n.z {
+            let j = color / 2 % 2
+            while j < n.y {
+                let i = color % 2
+                while i < n.x {
+                    let v = n.at(i, j, k)
+                    if l.kind[v] != INACTIVE { l.x[v] = off_diagonal(l, v, l.b[v], false) / l.a[v * 14] }
+                    i += 2
+                }
+                j += 2
+            }
+            k += 2
+        }
+    }
+}
+
+/// `calcResidual`.
+priv fn residual(mut l: Level, fine: bool) {
+    let n = l.n
+    for k in 0..n.z {
+        for j in 0..n.y {
+            for i in 0..n.x {
+                let v = n.at(i, j, k)
+                if l.kind[v] == INACTIVE { continue }
+                l.r[v] = if fine { off_diagonal_fine(l, i, j, k, v) - l.a[v * 4] * l.x[v] } else { off_diagonal(l, v, l.b[v], true) }
+            }
+        }
+    }
+}
+
+/// `knRestrict`: the residual of the finer level becomes the right side of the coarser.
+priv fn restrict(fine: Level, mut coarse: Level) {
+    for idx in 0..coarse.n.len() {
+        if coarse.kind[idx] == INACTIVE { continue }
+        let v = cell_at(coarse.n, idx)
+        let sum: f32 = 0.0
+        for z in most(0, v.z * 2 - 1)..least(fine.n.z.to_i64() - 1, v.z * 2 + 1) + 1 {
+            for y in most(0, v.y * 2 - 1)..least(fine.n.y.to_i64() - 1, v.y * 2 + 1) + 1 {
+                for x in most(0, v.x * 2 - 1)..least(fine.n.x.to_i64() - 1, v.x * 2 + 1) + 1 {
+                    let c = Cell { x, y, z }
+                    let r = fine.n.of(c)
+                    if fine.kind[r] != INACTIVE { sum += share(c) * fine.r[r] }
+                }
+            }
+        }
+        coarse.b[idx] = sum
+    }
+}
+
+/// `knInterpolate` and `knAddAssign`: adds the coarser level's correction. Cells that take no part
+/// add what `r` still holds, as Mantaflow does.
+priv fn prolong(mut fine: Level, coarse: Level) {
+    for idx in 0..fine.n.len() {
+        if fine.kind[idx] != INACTIVE {
+            let v = cell_at(fine.n, idx)
+            let sum: f32 = 0.0
+            for z in v.z / 2..(v.z + 1) / 2 + 1 {
+                for y in v.y / 2..(v.y + 1) / 2 + 1 {
+                    for x in v.x / 2..(v.x + 1) / 2 + 1 {
+                        let i = coarse.n.of(Cell { x, y, z })
+                        if coarse.kind[i] != INACTIVE { sum += coarse.x[i] }
+                    }
+                }
+            }
+            fine.r[idx] = share(v) * sum
+        }
+        fine.x[idx] += fine.r[idx]
+    }
+}
+
+/// Row `v` of a matrix times `p`, in double precision.
+priv fn row_times(l: Level, fine: bool, v: u64, p: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    let c = cell_at(l.n, v)
+    if fine {
+        let y = l.n.x
+        let z = l.n.slab()
+        if c.x > 0 { sum += l.a[(v - 1) * 4 + 1].to_f64() * p[v - 1] }
+        if c.x + 1 < l.n.x.to_i64() { sum += l.a[v * 4 + 1].to_f64() * p[v + 1] }
+        if c.y > 0 { sum += l.a[(v - y) * 4 + 2].to_f64() * p[v - y] }
+        if c.y + 1 < l.n.y.to_i64() { sum += l.a[v * 4 + 2].to_f64() * p[v + y] }
+        if c.z > 0 { sum += l.a[(v - z) * 4 + 3].to_f64() * p[v - z] }
+        if c.z + 1 < l.n.z.to_i64() { sum += l.a[v * 4 + 3].to_f64() * p[v + z] }
+        return sum + l.a[v * 4].to_f64() * p[v]
+    }
+    let s: u64 = 0
+    for dz in -1i64..2 {
+        for dy in -1i64..2 {
+            for dx in -1i64..2 {
+                let q = s
+                s += 1
+                let o = Cell { x: c.x + dx, y: c.y + dy, z: c.z + dz }
+                if !l.n.holds(o, 0) { continue }
+                let n = l.n.of(o)
+                if l.kind[n] == INACTIVE { continue }
+                sum += (if q < 14 { l.a[n * 14 + 13 - q] } else { l.a[v * 14 + q - 13] }).to_f64() * p[n]
+            }
+        }
+    }
+    sum
+}
+
+/// `solveCG`: conjugate gradients on the coarsest level.
+priv fn solve_coarsest(mut l: Level, fine: bool, accuracy: f32) {
+    let len = l.n.len()
+    let stencil: u64 = if fine { 4 } else { 14 }
+    let x: Vec<f64> = [l.x[v].to_f64() for v in 0..len]
+    let r: Vec<f64> = Vec.filled(len, 0.0)
+    let z: Vec<f64> = Vec.filled(len, 0.0)
+    let p: Vec<f64> = Vec.filled(len, 0.0)
+    let top: f64 = 0.0
+    let first: f64 = 0.0
+    for v in 0..len {
+        if l.kind[v] == INACTIVE { continue }
+        r[v] = l.b[v].to_f64() - row_times(l, fine, v, x)
+        z[v] = r[v] / l.a[v * stencil].to_f64()
+        first += r[v] * r[v]
+        p[v] = z[v]
+        top += r[v] * z[v]
+    }
+    first = std.f64.sqrt(first)
+    let iter: u64 = 0
+    while iter < 10000 && first > 1.0e-12 {
+        iter += 1
+        let bottom: f64 = 0.0
+        for v in 0..len {
+            if l.kind[v] == INACTIVE { continue }
+            z[v] = row_times(l, fine, v, p)
+            bottom += p[v] * z[v]
+        }
+        let alpha = top / bottom
+        let next: f64 = 0.0
+        let left: f64 = 0.0
+        for v in 0..len {
+            if l.kind[v] == INACTIVE { continue }
+            x[v] += alpha * p[v]
+            r[v] -= alpha * z[v]
+            left += r[v] * r[v]
+            z[v] = r[v] / l.a[v * stencil].to_f64()
+            next += r[v] * z[v]
+        }
+        if std.f64.sqrt(left) / first < accuracy.to_f64() { break }
+        let beta = next / top
+        top = next
+        for v in 0..len { p[v] = z[v] + beta * p[v] }
+    }
+    for v in 0..len { l.x[v] = x[v].to_f32() }
+}
+
+/// `setRhs` and `doVCycle`: one V-cycle on `A dst = rhs` from zero.
+pub fn Multigrid.cycle(mut m: Multigrid, mut dst: [f32], rhs: [f32]) {
+    assert m.ready && rhs.len() == m.levels[0].n.len()
+    for v in 0..rhs.len() {
+        m.levels[0].b[v] = if m.levels[0].kind[v] == TRIVIAL { rhs[v] * TRIVIAL_SCALE } else { rhs[v] }
+        m.levels[0].x[v] = 0.0
+    }
+    let last = m.levels.len() - 1
+    for l in 0..last {
+        let coarse = m.take(l + 1)
+        smooth(mut m.levels[l], l == 0, false)
+        residual(mut m.levels[l], l == 0)
+        restrict(m.levels[l], mut coarse)
+        set_const(mut coarse.x, 0.0)
+        m.levels[l + 1] = move coarse
+    }
+    solve_coarsest(mut m.levels[last], last == 0, m.accuracy)
+    for up in 0..last {
+        let l = last - 1 - up
+        let coarse = m.take(l + 1)
+        prolong(mut m.levels[l], coarse)
+        m.levels[l + 1] = move coarse
+        smooth(mut m.levels[l], l == 0, true)
+    }
+    residual(mut m.levels[0], true)
+    copy_from(mut dst, m.levels[0].x)
+}
+
+priv fn Multigrid.take(mut m: Multigrid, l: u64) -> Level {
+    let out = Level { n: m.levels[l].n, a: [], x: [], b: [], r: [], kind: [] }
+    std.mem.swap(mut out, mut m.levels[l])
+    out
+}
+
+pub fn Multigrid.save(m: Multigrid, mut w: sim.wire.Writer) {
+    w.bool(m.ready)
+    w.f32(m.accuracy)
+    w.u64(m.levels.len())
+    for l in m.levels {
+        w.f32s(l.a)
+        w.f32s(l.r)
+        for k in l.kind { w.u8(k) }
+    }
+}
+
+pub fn Multigrid.load(n: Dim, mut r: sim.wire.Reader) -> Multigrid fails { std.Malformed } {
+    let ready = r.bool()?
+    let accuracy = r.f32()?
+    let count = r.u64()?
+    if count == 0 && !ready { return Multigrid.none() }
+    let m = Multigrid.new(n)
+    m.ready = ready
+    m.accuracy = accuracy
+    if count != m.levels.len() { fail std.Malformed { at: r.at } }
+    for l in 0..m.levels.len() {
+        let a = r.f32s()?
+        let left = r.f32s()?
+        if a.len() != m.levels[l].a.len() || left.len() != m.levels[l].r.len() { fail std.Malformed { at: r.at } }
+        m.levels[l].a = move a
+        m.levels[l].r = move left
+        for i in 0..m.levels[l].kind.len() {
+            let k = r.u8()?
+            if k > TRIVIAL { fail std.Malformed { at: r.at } }
+            m.levels[l].kind[i] = k
+        }
+    }
+    m
+}
