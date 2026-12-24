@@ -1,0 +1,86 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# geonodes
+
+The evaluator of geometry nodes, ported from Blender 5.3.1. A `NODES` modifier runs a node tree on whatever an object holds.
+
+## Writing a node
+
+A node is one struct for its settings and one function. `~/blender/blender -b --factory-startup -P tools/scaffold/scaffold.py -- node GeometryNodeSetPosition` prints the struct, its enums and its sockets as Blender has them. Then run `tools/wire/wire`, which registers it.
+
+**Values in, values out** (Math, Combine Matrix, String Length): implement `core.NodeKind`. `compute` works on whole columns and never sees geometry. It does not matter whether the inputs are single values, fields or lists: the evaluator sorts that out.
+
+```blood
+impl core.NodeKind for FunctionNodeInvertRotation {
+    fn sockets(_p: Self) -> core.Sockets { .. }
+    fn compute(_p: Self, mut c: core.Columns) fails { core.NodeError } {
+        c.map1("Rotation", "Rotation") { q: math.Quat => q.conjugate() }?
+    }
+}
+```
+
+**Everything else**: implement `geonodes.GeoNode`. `nodes/set_position.blood` is the example to copy.
+
+```blood
+fn run(p: Self, mut e: Exec) fails { core.NodeError } {
+    let g = e.geometry("Geometry")?          // takes the input
+    let offset = e.field("Offset")?          // a field, also when it is one value
+    let h = e.hold(move g)                   // lends the geometry to fields
+    let at = e.on(h, Part.of(.Mesh), .Point) // where to evaluate: a domain of a component
+    let got = e.evaluate(at, [offset])?      // one column for each field
+    let g = e.release(h)
+    e.set_geometry("Geometry", move g)
+}
+```
+
+| Need | Use |
+|---|---|
+| one value of an input | `e.value<f32>("Scale")?`, `e.text("Name")?`, `e.menu("Mode")?` |
+| several links in one socket | `e.inputs("Geometry")?`, newest link first, as Blender orders them |
+| geometry inside instances too | `let o = e.open(move g)`, `for h in o.sets { .. }`, `let g = e.close(move o)` |
+| write fields into attributes | `e.store(h, part, domain, selection, names, fields)?` |
+| read or write attributes directly | `lookup`, `write_attribute`, `remove_attribute`, `adapt` in `attributes.blood` |
+| an output that is an attribute | `let name = e.new_attribute()`, store it, `e.set_field("Out", e.attribute_field(name, type))` |
+| an output that only geometry can answer (Edge Angle, Island Index) | `e.field_here(settings, args, type)` in `run`, and `GeoNode.field`, which reads `e.context()` |
+| skip work nobody uses | `e.wants("Rotation")` |
+| only read some inputs | `lazy: true` in `@geonodes.IsGeoNode(..)`: then `e.input` runs what it needs |
+| tell the user something | `e.warn(.Info, "..")`; a failure shows as an error and gives default outputs |
+
+A node that shader trees have as well goes in `pkg/value_nodes`, on the formulas of `pkg/shade`. Its check then sweeps `tree`, and the port's side runs it without a geometry tree.
+
+Sockets that a user adds to a node are a `Vec<SocketItem>` in its settings; `item.socket("Item_")` makes the socket.
+
+Two things that surprise:
+
+- Blood lets no function pointer into the evaluator's state, so a field names its node type and settings, and nothing else. Equal fields are one entry and are computed once.
+- `e.held(h)` lends a view. Copy what you need out of it before you call anything on `mut e`.
+
+## How it is checked
+
+`parity.json` compares nodes with the real Blender; the port's side is `pkg/geonodes_check`, which knows every registered node. A package with nodes of its own writes a `parity.json` with `"port": {"entry": "geonodes_check.main"}` and needs no program. The driver `node` checks one node. `oracle.py:tree` beside it checks a whole tree, zones and groups included:
+
+```json
+{"driver": "./../geonodes_check/oracle.py:tree", "feature": "node.GeometryNodeGroup"}
+```
+
+The driver `node` reads back only the letters from space to `~`. Compare other text by its hash, in a tree that ends in Hash Value.
+
+## Not here yet
+
+Compare has no check on data-blocks, because `pkg/core` has no images, fonts and sounds yet; `{"data": "OBJECT", "name": "a"}` as an input is ready for it. Integer Vector (`FunctionNodeInputIntVector`) has no check, because nothing in a geometry tree takes its output.
+
+Repeat, simulation, for-each and closure zones: `tree.blood` finds them, but nothing runs them. Lists, bundles and closures have a place in `SocketValue` and no nodes. Curve normals are zero, and joining, domain changes and type conversions have no checks against Blender of their own yet.
+
+## What is here
+
+| File | From |
+|---|---|
+| `tree.blood` | `geometry_nodes_lazy_function.cc`, `node_tree_zones.cc` |
+| `exec.blood`, `node.blood`, `value.blood` | `NOD_geometry_exec.hh`, `BKE_node_socket_value.hh` |
+| `fields.blood` | `FN_field.hh`, `field_evaluation.cc`, `geometry_fields.cc` |
+| `attributes.blood`, `domains.blood`, `mix.blood` | `*_attributes.cc`, `BKE_attribute_math.hh` |
+| `convert.blood` | `type_conversions.cc` |
+| `format.blood`, `letters.blood` | `node_fn_format_string.cc`, `path_templates.cc`, fmt 12.1, `string_utf8.cc` |
+| `nodes/rotation.blood`, `matrix.blood`, `numbers.blood`, `text.blood` | `nodes/function/nodes/*.cc` |
+| `join.blood` | `join_geometries.cc` |
+| `normals.blood` | `mesh_normals.cc` |
+| `modifier.blood` | `MOD_nodes.cc` |

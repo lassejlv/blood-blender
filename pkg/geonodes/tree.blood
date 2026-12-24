@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/nodes/intern/geometry_nodes_lazy_function.cc and
+// blenkernel/intern/node_tree_zones.cc.
+
+namespace geonodes
+
+/// A pair of nodes with nodes between them that run on their own: again and again in a repeat zone,
+/// for each element, or later in a closure.
+@derive(Copy, Eq, Show)
+struct Zone { input: u32, output: u32, parent: u32 }
+
+const NOWHERE: u32 = 0xffff_ffff
+
+/// A link as its ends in the lists of nodes and sockets.
+@derive(Copy)
+struct Wire { node: u32, socket: u32 }
+
+/// What there is to know about a tree before it runs, by node.
+struct Plan {
+    tree: u32,
+    rev: u64,
+    /// For every input socket the outputs that are linked to it, the newest link first.
+    from: Vec<Vec<Vec<Wire>>>,
+    /// For every output socket how many inputs take it, counting only nodes that lead somewhere.
+    uses: Vec<Vec<u32>>,
+    /// The innermost zone a node is in. The two nodes of a zone: the input is inside, the output is not.
+    zone: Vec<u32>,
+    zones: Vec<Zone>,
+    /// The Group Output node that counts.
+    output: u32,
+}
+
+/// Which input nodes start a zone, and which output nodes end it.
+priv const ZONES: [(str, str); 4] = [
+    ("GeometryNodeRepeatInput", "GeometryNodeRepeatOutput"),
+    ("GeometryNodeSimulationInput", "GeometryNodeSimulationOutput"),
+    ("GeometryNodeForeachGeometryElementInput", "GeometryNodeForeachGeometryElementOutput"),
+    ("NodeClosureInput", "NodeClosureOutput"),
+]
+
+priv fn plan_tree(t: core.NodeTree, uid: u32, rev: u64) -> Plan fails { core.NodeError } {
+    let count = t.nodes.len()
+    let at: Map<str, u32> = Map.new()
+    for i in 0..count { at.insert(t.nodes[i].name.clone(), i.to_u32()) }
+    let from: Vec<Vec<Vec<Wire>>> = [Vec.from_fn(n.inputs.len()) { _ => [] } for n in t.nodes]
+    let k = t.links.len()
+    while k > 0 {
+        k -= 1
+        let l = t.links[k]
+        if l.is_muted { continue }
+        let (a, b) = (at.get(l.from_node) ?? NOWHERE, at.get(l.to_node) ?? NOWHERE)
+        if a == NOWHERE || b == NOWHERE { continue }
+        let out = t.nodes[a.to_u64()].outputs.find_index({ s => s.identifier == l.from_socket && s.enabled })
+        let into = t.nodes[b.to_u64()].inputs.find_index({ s => s.identifier == l.to_socket && s.enabled })
+        if out is .Some(x) && into is .Some(y) { from[b.to_u64()][y].push(Wire { node: a, socket: x.to_u32() }) }
+    }
+
+    // Zones, and which of them each node depends on.
+    let zones: Vec<Zone> = []
+    for i in 0..count {
+        let kind = zone_start(t.nodes[i].bl_idname)
+        if kind == ZONES.len() { continue }
+        let pair = paired(t.nodes[i])
+        let o = at.get(pair) ?? NOWHERE
+        if o != NOWHERE && t.nodes[o.to_u64()].bl_idname == ZONES[kind].1 { zones.push(Zone { input: i.to_u32(), output: o, parent: NOWHERE }) }
+    }
+    let order = sorted(from, zones)?
+    let inside: Vec<Vec<bool>> = [Vec.filled(zones.len(), false) for _ in 0..count]
+    for n in order {
+        let i = n.to_u64()
+        let mine: Vec<bool> = Vec.filled(zones.len(), false)
+        for s in from[i] { for w in s { for z in 0..zones.len() { if inside[w.node.to_u64()][z] { mine[z] = true } } } }
+        for z in 0..zones.len() {
+            if zones[z].input == n { mine[z] = true }
+            if zones[z].output == n {
+                for y in 0..zones.len() { if inside[zones[z].input.to_u64()][y] { mine[y] = true } }
+                mine[z] = false
+            }
+        }
+        inside[i] = mine
+    }
+    // A zone is in another when its output node is.
+    let depth: Vec<u32> = [count_true(inside[z.output.to_u64()]) for z in zones]
+    for z in 0..zones.len() { zones[z].parent = innermost(inside[zones[z].output.to_u64()], depth) }
+    let zone = [innermost(inside[i], depth) for i in 0..count]
+
+    // Backwards from the output, so that what leads nowhere does not count.
+    let output: u32 = NOWHERE
+    for i in 0..count { if output == NOWHERE && t.nodes[i].bl_idname == "NodeGroupOutput" { output = i.to_u32() } }
+    let uses: Vec<Vec<u32>> = [Vec.filled(n.outputs.len(), 0) for n in t.nodes]
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let stack: Vec<u32> = []
+    if output != NOWHERE { stack.push(output) }
+    // Viewers and warnings speak even when nothing follows them.
+    while stack.try_pop() is .Some(n) {
+        let i = n.to_u64()
+        if seen[i] { continue }
+        seen[i] = true
+        for s in from[i] { for w in s { uses[w.node.to_u64()][w.socket.to_u64()] += 1; stack.push(w.node) } }
+        for z in zones { if z.output == n { stack.push(z.input) } }
+    }
+    Plan { tree: uid, rev, from, uses, zone, zones, output }
+}
+
+priv fn zone_start(id: str) -> u64 { for k in 0..ZONES.len() { if ZONES[k].0 == id { return k } }; ZONES.len() }
+
+/// The name of the node that ends the zone this one starts.
+priv fn paired(n: core.Node) -> str {
+    for i in 0..n.settings.values.len() { if n.settings.values[i].0 == "paired_output" && n.settings.values[i].1 is .Str(s) { return s.clone() } }
+    ""
+}
+
+priv fn count_true(v: Vec<bool>) -> u32 { let n: u32 = 0; for x in v { if x { n += 1 } }; n }
+priv fn innermost(inside: Vec<bool>, depth: Vec<u32>) -> u32 {
+    let best = NOWHERE
+    for z in 0..inside.len() { if inside[z] && (best == NOWHERE || depth[z] > depth[best.to_u64()]) { best = z.to_u32() } }
+    best
+}
+
+/// The nodes, each after the ones it depends on.
+priv fn sorted(from: Vec<Vec<Vec<Wire>>>, zones: Vec<Zone>) -> Vec<u32> fails { core.NodeError } {
+    let order: Vec<u32> = []
+    let state: Vec<u8> = Vec.filled(from.len(), 0)
+    for start in 0..from.len() {
+        let stack: Vec<(u32, bool)> = [(start.to_u32(), false)]
+        while stack.try_pop() is .Some(next) {
+            let (n, ready) = next
+            let i = n.to_u64()
+            if ready { state[i] = 2; order.push(n); continue }
+            if state[i] == 2 { continue }
+            if state[i] == 1 { fail oops("the links of the node tree go in a circle") }
+            state[i] = 1
+            stack.push((n, true))
+            for s in from[i] { for w in s { if state[w.node.to_u64()] != 2 { stack.push((w.node, false)) } } }
+            for z in zones { if z.output == n && state[z.input.to_u64()] != 2 { stack.push((z.input, false)) } }
+        }
+    }
+    order
+}
+
+/// One run of a tree, or of a zone in it.
+struct Frame {
+    tree: core.Ptr,
+    plan: u32,
+    /// The zone this frame runs, or `NOWHERE` for the tree itself.
+    zone: u32 = 0xffff_ffff,
+    /// The frame around the zone.
+    parent: u32 = 0xffff_ffff,
+    /// Where the inputs of the tree come from: a group node in another frame, or `inputs`.
+    caller: u32 = 0xffff_ffff,
+    caller_node: u32 = 0,
+    inputs: Vec<(str, SocketValue)> = [],
+    done: Vec<bool>,
+    out: Vec<Vec<Output>>,
+    /// In a closure, the values that came from outside of it: by node and socket.
+    captured: Vec<Captured> = [],
+}
+
+struct Output { value: SocketValue, left: u32 }
+struct Captured { node: u32, socket: u32, value: SocketValue }
+
+/// A zone to run later, with everything it uses from outside.
+struct Closure { tree: core.Ptr, plan: u32, zone: u32, captured: Vec<Captured> }
+
+fn Exec.plan(mut e: Exec, tree: core.Ptr) -> u32 fails { core.NodeError } {
+    for i in 0..e.s.plans.len() { if e.s.plans[i].tree == tree.uid { return i.to_u32() } }
+    let p = plan_tree(e.doc.main.node_trees.at(tree), tree.uid, 0)?
+    e.s.plans.push(p)
+    e.s.plans.len().to_u32() - 1
+}
+
+fn Exec.new_frame(e: Exec, tree: core.Ptr, plan: u32) -> Frame {
+    let nodes = e.doc.main.node_trees.at(tree).nodes.len()
+    let out: Vec<Vec<Output>> = Vec.from_fn(nodes) { _ => [] }
+    Frame { tree, plan, done: Vec.filled(nodes, false), out }
+}
+
+/// Runs a node tree: `inputs` are values for the sockets of the tree, by identifier, and the answer
+/// is what reaches its Group Output node.
+pub fn Exec.run_tree(mut e: Exec, tree: core.Ptr, move inputs: Vec<(str, SocketValue)>) -> Vec<(str, SocketValue)> fails { core.NodeError } {
+    if !e.doc.main.node_trees.has(tree) { fail oops("there is no node tree to run") }
+    let plan = e.plan(tree)?
+    if e.s.plans[plan.to_u64()].output == NOWHERE { fail oops("the tree has no Group Output node") }
+    let f = e.new_frame(tree, plan)
+    f.inputs = inputs
+    e.s.frames.push(move f)
+    let frame = e.s.frames.len().to_u32() - 1
+    let r = try e.finish_tree(frame)
+    let _ = e.s.frames.try_pop()
+    match move r { .Ok(v) => v, .Err(x) => fail oops(x.why) }
+}
+
+/// Everything the Group Output node of a frame gets.
+fn Exec.finish_tree(mut e: Exec, frame: u32) -> Vec<(str, SocketValue)> fails { core.NodeError } {
+    let f = frame.to_u64()
+    let output = e.s.plans[e.s.frames[f].plan.to_u64()].output
+    e.demand_inputs(frame, output)?
+    let out: Vec<(str, SocketValue)> = []
+    let ids = [s.identifier.clone() for s in e.doc.main.node_trees.at(e.s.frames[f].tree).nodes[output.to_u64()].inputs if s.enabled && s.type != .Custom]
+    for i in 0..ids.len() { let id = ids[i].clone(); let v = e.pull_input(frame, output, id)?; out.push((id, move v)) }
+    out
+}
+
+/// The frame that runs a node: this one, or one around it.
+priv fn Exec.home(e: Exec, frame: u32, node: u32) -> u32 {
+    let f = frame
+    let zone = e.s.plans[e.s.frames[frame.to_u64()].plan.to_u64()].zone[node.to_u64()]
+    while e.s.frames[f.to_u64()].zone != zone && e.s.frames[f.to_u64()].parent != NOWHERE { f = e.s.frames[f.to_u64()].parent }
+    f
+}
+
+/// Runs whatever has to run before a node can read its inputs, without going deeper into the stack
+/// for long chains of nodes.
+priv fn Exec.demand_inputs(mut e: Exec, frame: u32, node: u32) fails { core.NodeError } {
+    let stack: Vec<(u32, u32, bool)> = []
+    e.push_sources(mut stack, frame, node)
+    while stack.try_pop() is .Some(next) {
+        let (f, n, ready) = next
+        if e.s.frames[f.to_u64()].done[n.to_u64()] { continue }
+        if ready { e.run_node(f, n)?; continue }
+        stack.push((f, n, true))
+        if !e.is_lazy(f, n) { e.push_sources(mut stack, f, n) }
+    }
+}
+
+priv fn Exec.is_lazy(e: Exec, frame: u32, node: u32) -> bool {
+    let n = e.doc.main.node_trees.at(e.s.frames[frame.to_u64()].tree).nodes[node.to_u64()]
+    if n.mute { return false }
+    let .Some(t) = e.types.node(n.bl_idname) else { return true }
+    if t.geometry is .Some(way) { way.lazy } else { false }
+}
+
+priv fn Exec.push_sources(e: Exec, mut stack: Vec<(u32, u32, bool)>, frame: u32, node: u32) {
+    let plan = e.s.plans[e.s.frames[frame.to_u64()].plan.to_u64()].from[node.to_u64()].clone()
+    for s in plan {
+        for w in s {
+            if e.is_captured(frame, w) { continue }
+            let f = e.home(frame, w.node)
+            if !e.s.frames[f.to_u64()].done[w.node.to_u64()] { stack.push((f, w.node, false)) }
+        }
+    }
+}
+
+priv fn Exec.is_captured(e: Exec, frame: u32, w: Wire) -> bool {
+    let f = frame
+    while f != NOWHERE {
+        for c in e.s.frames[f.to_u64()].captured { if c.node == w.node && c.socket == w.socket { return true } }
+        f = e.s.frames[f.to_u64()].parent
+    }
+    false
+}
+
+/// What comes out of a socket, running its node first when needed.
+priv fn Exec.pull(mut e: Exec, frame: u32, w: Wire) -> SocketValue fails { core.NodeError } {
+    let f = frame
+    while f != NOWHERE {
+        for i in 0..e.s.frames[f.to_u64()].captured.len() {
+            let c = e.s.frames[f.to_u64()].captured[i].clone()
+            if c.node == w.node && c.socket == w.socket { return c.value }
+        }
+        f = e.s.frames[f.to_u64()].parent
+    }
+    let home = e.home(frame, w.node)
+    let (h, n, s) = (home.to_u64(), w.node.to_u64(), w.socket.to_u64())
+    if !e.s.frames[h].done[n] {
+        if !e.is_lazy(home, w.node) { e.demand_inputs(home, w.node)? }
+        e.run_node(home, w.node)?
+    }
+    if s >= e.s.frames[h].out[n].len() { return .None }
+    // The last one to use a value takes it, unless a zone may come back for it.
+    if home == frame && e.s.frames[h].out[n][s].left == 1 {
+        e.s.frames[h].out[n][s].left = 0
+        return std.mem.take(mut e.s.frames[h].out[n][s].value)
+    }
+    if home == frame && e.s.frames[h].out[n][s].left > 1 { e.s.frames[h].out[n][s].left -= 1 }
+    e.s.frames[h].out[n][s].value.clone()
+}
+
+/// The value of an input socket of any node, in the type of the socket.
+pub fn Exec.pull_input(mut e: Exec, frame: u32, node: u32, id: str) -> SocketValue fails { core.NodeError } {
+    let f = frame.to_u64()
+    let tree = e.s.frames[f].tree
+    let .Some(k) = e.doc.main.node_trees.at(tree).nodes[node.to_u64()].inputs.find_index({ s => s.identifier == id && s.enabled }) else {
+        fail core.NodeError { why: "the node has no input \"$id\"" }
+    }
+    let links = e.s.plans[e.s.frames[f].plan.to_u64()].from[node.to_u64()][k].clone()
+    let type = e.doc.main.node_trees.at(tree).nodes[node.to_u64()].inputs[k].type
+    if links.is_empty() { return e.unlinked(tree, node, k) }
+    let v = e.pull(frame, links[0])?
+    e.convert_value(move v, type)?
+}
+
+/// All values that are linked to an input, converted to its type.
+pub fn Exec.pull_inputs(mut e: Exec, frame: u32, node: u32, id: str) -> Vec<SocketValue> fails { core.NodeError } {
+    let f = frame.to_u64()
+    let tree = e.s.frames[f].tree
+    let .Some(k) = e.doc.main.node_trees.at(tree).nodes[node.to_u64()].inputs.find_index({ s => s.identifier == id && s.enabled }) else {
+        fail core.NodeError { why: "the node has no input \"$id\"" }
+    }
+    let links = e.s.plans[e.s.frames[f].plan.to_u64()].from[node.to_u64()][k].clone()
+    let type = e.doc.main.node_trees.at(tree).nodes[node.to_u64()].inputs[k].type
+    let out: Vec<SocketValue> = []
+    for w in links { let v = e.pull(frame, w)?; out.push(e.convert_value(move v, type)?) }
+    out
+}
+
+/// What an input has that nothing is linked to.
+priv fn Exec.unlinked(mut e: Exec, tree: core.Ptr, node: u32, k: u64) -> SocketValue {
+    let s = e.doc.main.node_trees.at(tree).nodes[node.to_u64()].inputs[k].clone()
+    match s.default_input {
+        .Value => default_value(s.type, s.default_value),
+        .Index => .Field(e.index_field()),
+        .IdOrIndex => .Field(e.id_field()),
+        .Position => .Field(e.attribute_field("position", .FloatVector)),
+        .Normal => .Field(e.field_of("GeometryNodeInputNormal", core.Bag { values: [] }, [], .FloatVector)),
+        .InstanceTransform => .Field(e.attribute_field("instance_transform", .Float4x4)),
+        .HandleLeft => .Field(e.attribute_field("handle_left", .FloatVector)),
+        .HandleRight => .Field(e.attribute_field("handle_right", .FloatVector)),
+    }
+}
+
+/// A value as a socket of another type takes it. What cannot be converted becomes the default.
+pub fn Exec.convert_value(mut e: Exec, move v: SocketValue, to: core.SocketType) -> SocketValue fails { core.NodeError } {
+    let .Some(want) = data_type_of(to) else { return keep_kind(move v, to) }
+    match move v {
+        .One(c) => if convert_column(c, want) is .Some(x) { .One(x) } else { nothing(to) },
+        .Field(f) => if e.convert(f, want) is .Some(x) { .Field(x) } else { nothing(to) },
+        .List(l) => {
+            let l = move l
+            if !l.items.is_empty() { return nothing(to) }
+            let .Some(x) = convert_column(l.values, want) else { return nothing(to) }
+            l.values = x
+            l.type = to
+            .List(l)
+        },
+        _ => nothing(to),
+    }
+}
+
+/// A value for a socket that takes one kind of thing only.
+priv fn keep_kind(move v: SocketValue, to: core.SocketType) -> SocketValue {
+    match move v {
+        .Geometry(g) => { let same = to == .Geometry; if same { .Geometry(g) } else { nothing(to) } },
+        .Bundle(b) => { let same = to == .Bundle; if same { .Bundle(b) } else { nothing(to) } },
+        .Closure(c) => if to == .Closure { .Closure(c) } else { nothing(to) },
+        .Data(p) => if to is .Object | .Image | .Collection | .Texture | .Material | .Font | .Scene | .Text | .Mask | .Sound { .Data(p) } else { nothing(to) },
+        .List(l) => .List(l),
+        _ => nothing(to),
+    }
+}
+
+/// Runs one node and keeps what it gives.
+priv fn Exec.run_node(mut e: Exec, frame: u32, node: u32) fails { core.NodeError } {
+    let (f, n) = (frame.to_u64(), node.to_u64())
+    e.s.frames[f].done[n] = true
+    let tree = e.s.frames[f].tree
+    let plan = e.s.frames[f].plan.to_u64()
+    e.s.calls.push(Call { frame, node })
+    let r: Result<(), core.NodeError> = try e.run_call(frame, node)
+    let why = if r is .Err(x) { x.why.clone() } else { "" }
+    let failed = why != ""
+    if failed { e.warn(.Error, why) }
+    let call = e.s.calls.try_pop() ?? Call { frame, node }
+    let kept: Vec<Output> = []
+    let count = e.doc.main.node_trees.at(tree).nodes[n].outputs.len()
+    for i in 0..count {
+        let (id, type) = (e.doc.main.node_trees.at(tree).nodes[n].outputs[i].identifier.clone(), e.doc.main.node_trees.at(tree).nodes[n].outputs[i].type)
+        let value = nothing(type)
+        if !failed { for k in 0..call.outputs.len() { if call.outputs[k].0 == id { value = std.mem.take(mut call.outputs[k].1) } } }
+        // What nobody takes need not stay in memory.
+        let left = e.s.plans[plan].uses[n][i]
+        if left == 0 { value = .None }
+        kept.push(Output { value, left })
+    }
+    e.s.frames[f].out[n] = kept
+}
+
+priv fn Exec.run_call(mut e: Exec, frame: u32, node: u32) fails { core.NodeError } {
+    let n = node.to_u64()
+    let tree = e.s.frames[frame.to_u64()].tree
+    let c = e.s.calls.len() - 1
+    let id = e.doc.main.node_trees.at(tree).nodes[n].bl_idname.clone()
+    if e.doc.main.node_trees.at(tree).nodes[n].mute { e.run_muted(frame, node)?; return }
+    let .Some(type) = e.types.node(id) else { fail core.NodeError { why: "$id is not ported yet" } }
+    let .Some(way) = type.geometry else { e.run_values(frame, node, id)?; return }
+    if !way.lazy {
+        let count = e.doc.main.node_trees.at(tree).nodes[n].inputs.len()
+        for i in 0..count {
+            let s = e.doc.main.node_trees.at(tree).nodes[n].inputs[i].clone()
+            // An input with room for many links is read with `inputs`.
+            if !s.enabled || s.type == .Custom || e.s.plans[e.s.frames[frame.to_u64()].plan.to_u64()].from[n][i].len() > 1 { continue }
+            let v = e.pull_input(frame, node, s.identifier)?
+            e.s.calls[c].inputs.push((s.identifier.clone(), move v))
+        }
+    }
+    let run = way.run
+    let settings = e.doc.main.node_trees.at(tree).nodes[n].settings.clone()
+    let state = std.hot.box_new(std.mem.take(mut e.s))
+    let r: Result<(), core.NodeError> = run(settings, e.types, e.doc, e.graph, state).clone()
+    e.s = std.hot.box_into_inner(state)
+    if r is .Err(x) { fail core.NodeError { why: x.why.clone() } }
+}
+
+/// A muted node gives each output the first input of the same type.
+priv fn Exec.run_muted(mut e: Exec, frame: u32, node: u32) fails { core.NodeError } {
+    let tree = e.s.frames[frame.to_u64()].tree
+    let me: core.Node = e.doc.main.node_trees.at(tree).nodes[node.to_u64()].clone()
+    for k in 0..me.outputs.len() {
+        if !me.outputs[k].enabled { continue }
+        let type = me.outputs[k].type
+        let .Some(i) = me.inputs.find_index({ s => s.enabled && s.type == type }) else { continue }
+        let (from, to) = (me.inputs[i].identifier.clone(), me.outputs[k].identifier.clone())
+        let v = e.pull_input(frame, node, from)?
+        e.set(to, move v)
+    }
+}
+
+/// A value node: computed at once when its inputs are plain values, or else a field or a list.
+priv fn Exec.run_values(mut e: Exec, frame: u32, node: u32, id: str) fails { core.NodeError } {
+    let tree = e.s.frames[frame.to_u64()].tree
+    let me: core.Node = e.doc.main.node_trees.at(tree).nodes[node.to_u64()].clone()
+    let values: Vec<(str, SocketValue)> = []
+    let (varies, lists) = (false, false)
+    for k in 0..me.inputs.len() {
+        if !me.inputs[k].enabled || me.inputs[k].type == .Custom { continue }
+        let id = me.inputs[k].identifier.clone()
+        let v = e.pull_input(frame, node, id)?
+        if v is .Field(f) && e.varies(f) { varies = true }
+        if v is .List(_) { lists = true }
+        values.push((id, move v))
+    }
+    let outputs: Vec<(str, DataType)> = []
+    for s in me.outputs { if s.enabled && data_type_of(s.type) is .Some(t) { outputs.push((s.identifier.clone(), t)) } }
+    let given = e.compute_values(id, me.settings, move values, outputs.clone(), varies, lists)?
+    let given = move given
+    for i in 0..outputs.len() { let v = std.mem.take(mut given[i]); e.set(outputs[i].0, move v) }
+}
+
+/// Runs a value node on whatever its inputs are, and gives one value for each output.
+pub fn Exec.compute_values(mut e: Exec, id: str, settings: core.Bag, move values: Vec<(str, SocketValue)>, outputs: Vec<(str, DataType)>, varies: bool, lists: bool) -> Vec<SocketValue> fails { core.NodeError } {
+    let values = move values
+    if varies && !lists {
+        let args: Vec<(str, Field)> = []
+        for i in 0..values.len() { let v = std.mem.take(mut values[i].1); args.push((values[i].0.clone(), e.as_field(move v)?)) }
+        return [SocketValue.Field(f) for f in e.compute_field(id, settings, move args, outputs.clone())]
+    }
+    let count: u64 = 1
+    if lists { count = 0; for v in values { if v.1 is .List(l) { count = std.num.max(count, l.count) } } }
+    let c = core.Columns { count }
+    for i in 0..values.len() {
+        let v = std.mem.take(mut values[i].1)
+        let column = match move v {
+            .List(l) => stretch(l, count),
+            .Field(f) => { let r = e.evaluate(Context { count }, [f])?; r.try_pop() ?? f.type.zero() },
+            // A value node can only tell data-blocks apart.
+            .Data(d) => core.Column.one("$d"),
+            other => e.single(move other)?,
+        }
+        c.inputs.push((values[i].0.clone(), column))
+    }
+    let .Some(type) = e.types.node(id) else { fail core.NodeError { why: "$id is not ported yet" } }
+    let compute = type.compute
+    let r: Result<(), core.NodeError> = compute(settings, mut c).clone()
+    if r is .Err(x) { fail core.NodeError { why: x.why.clone() } }
+    let out: Vec<SocketValue> = []
+    for o in outputs {
+        let found = o.1.zero()
+        for m in 0..c.outputs.len() { if c.outputs[m].0 == o.0 { found = std.mem.take(mut c.outputs[m].1); found.single = !lists } }
+        out.push(if lists { .List(List { type: o.1.socket_type(), count, values: found }) } else { .One(found) })
+    }
+    out
+}
+
+/// The values of a list for `count` elements. A shorter one repeats its last value.
+priv fn stretch(l: List, count: u64) -> core.Column {
+    if l.values.single || l.count == count { return l.values.clone() }
+    if l.count == 0 { return core.Column { data: type_of_data(l.values.data).zeros(count) } }
+    core.Column { data: l.values.data.gather([std.num.min(i, l.count - 1).to_u32() for i in 0..count].view_of()) }
+}
