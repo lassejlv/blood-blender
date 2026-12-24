@@ -8,6 +8,7 @@ from legacy_lib import Writer, bpy, curve, evaluated, spline, write_curve, write
 
 w = Writer("text_mesh.txt")
 for name, body, extrude, bevel in (
+    ("plain", "Åg", 0.05, 0),
     ("counters", "BO", 0, 0),
     ("accent", "é", 0.12, 0),
     ("overlap", "OO", 0, 0),
@@ -20,6 +21,8 @@ for name, body, extrude, bevel in (
     text = curve(name, "FONT", "2D", body=body, resolution_u=3, extrude=extrude,
                  bevel_depth=bevel, bevel_resolution=1)
     cu = text.data
+    if name == "plain":
+        cu.font = bpy.data.fonts.load(os.path.join(os.path.dirname(__file__), "../fixtures/fonts/plain.ttf"))
     if name == "overlap":
         cu.space_character = 0.12
     if name == "underline":
