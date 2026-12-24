@@ -19,9 +19,18 @@ pub enum BakeView { @std.Default(default) AboveSurface, ActiveCamera }
 @derive(Copy, Eq, Show, core.Rna, std.Default)
 pub enum NormalAxis { @std.Default(default) PosX, PosY, PosZ, NegX, NegY, NegZ }
 
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum BakeMargin { @std.Default(default) AdjacentFaces, Extend }
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum BakeTarget { @std.Default(default) ImageTextures, VertexColors }
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum BakeSave { @std.Default(default) Internal, External }
+
 /// Bake the evaluated active mesh into a UV-space texture. Optionally write the PNG to a file.
 @derive(core.Rna, std.Default, ops.Op)
-@ops.Op(id: "object.bake", name: "Bake", no_undo: true)
+@ops.Op(id: "object.bake", name: "Bake")
 pub struct Bake {
     type: BakeType = .Combined,
     @core.Rna(min: "1", max: "8192")
@@ -32,6 +41,21 @@ pub struct Bake {
     samples: i32 = 16,
     @core.Rna(min: "0", max: "32767")
     margin: i32 = 16,
+    margin_type: BakeMargin = .AdjacentFaces,
+    /// Vertex colors go to the active color attribute of the mesh instead of a picture.
+    target: BakeTarget = .ImageTextures,
+    /// Copy what the other selected objects show onto the active one.
+    use_selected_to_active: bool = false,
+    /// Send the rays from a mesh around the active one: the object named here, or itself with smooth normals.
+    use_cage: bool = false,
+    cage_object: str = "",
+    @core.Rna(min: "0.0")
+    cage_extrusion: f32 = 0.0,
+    /// How far a ray goes, 0 for any distance.
+    @core.Rna(min: "0.0")
+    max_ray_distance: f32 = 0.0,
+    /// Blender 5.3.1 has the choice and always bakes to the picture; `filepath` saves it here.
+    save_mode: BakeSave = .Internal,
     normal_space: NormalSpace = .Tangent,
     view_from: BakeView = .AboveSurface,
     use_pass_color: bool = true,
@@ -50,62 +74,6 @@ pub struct Bake {
     profiles: Vec<str> = [],
 }
 
-priv fn extend_bake(mut b: pixels.Buffer, margin: i32) {
-    let filled: Vec<i32> = [if b.data[4 * i + 3] > 0.0 { 0 } else { -1 } for i in 0..(b.w * b.h)]
-    for step in 0i32..margin {
-        let changed = false
-        for i in 0..filled.len() {
-            if filled[i] >= 0 { continue }
-            let x = i % b.w
-            let y = i / b.w
-            let sum = trace.ZERO3
-            let total = 0.0f32
-            let adjacent = false
-            for ny in y.saturating_sub(1)..std.num.min(y + 2, b.h) {
-                for nx in x.saturating_sub(1)..std.num.min(x + 2, b.w) {
-                    let j = ny * b.w + nx
-                    if filled[j] < 0 || filled[j] > step { continue }
-                    if x == nx || y == ny { adjacent = true }
-                    let w = if x == nx || y == ny { 2.0f32 } else { 1.0f32 }
-                    sum = sum.add(trace.v3(b.data[j * 4], b.data[j * 4 + 1], b.data[j * 4 + 2]).scale(w))
-                    total += w
-                }
-            }
-            if !adjacent { continue }
-            filled[i] = step + 1
-            changed = true
-            b.data[i * 4] = sum.x / total
-            b.data[i * 4 + 1] = sum.y / total
-            b.data[i * 4 + 2] = sum.z / total
-            b.data[i * 4 + 3] = 1.0
-        }
-        if !changed { break }
-    }
-}
-
-priv fn swizzle(n: math.Vec3, axis: NormalAxis) -> f32 {
-    match axis { .PosX => n.x, .PosY => n.y, .PosZ => n.z, .NegX => -n.x, .NegY => -n.y, .NegZ => -n.z }
-}
-
-priv fn normal_map(mesh: trace.Mesh, tfm: trace.Affine, t: trace.Texel, normal: math.Vec3, p: Bake) -> math.Vec3 {
-    let n = trace.safe_normalize(tfm.dir_transposed(normal))
-    let result = n
-    if p.normal_space is .Tangent {
-        let j = t.triangle.to_u64() * 3
-        let a = mesh.positions[mesh.corner_verts[j].to_u64()]
-        let e = mesh.positions[mesh.corner_verts[j + 1].to_u64()].sub(a)
-        let f = mesh.positions[mesh.corner_verts[j + 2].to_u64()].sub(a)
-        let dx = e.scale(t.dx.y).sub(f.scale(t.dx.x + t.dx.y))
-        let dy = e.scale(t.dy.y).sub(f.scale(t.dy.x + t.dy.y))
-        let basis = trace.safe_normalize(e.cross(f))
-        let tangent = trace.safe_normalize(dx)
-        let bitangent = basis.cross(tangent)
-        if bitangent.dot(dy) < 0.0 { bitangent = bitangent.neg() }
-        result = trace.v3(n.dot(tangent), n.dot(bitangent), n.dot(basis))
-    }
-    trace.v3(swizzle(result, p.normal_r), swizzle(result, p.normal_g), swizzle(result, p.normal_b)).scale(0.5).add(trace.ONE3.scale(0.50001))
-}
-
 priv fn bake_pass(kind: BakeType) -> u32 {
     match kind {
         .Position => trace.PASS_POSITION, .Normal => trace.PASS_NORMAL, .Uv => trace.PASS_UV,
@@ -116,14 +84,74 @@ priv fn bake_pass(kind: BakeType) -> u32 {
     }
 }
 
+/// `RE_bake_pixels_populate`, and the texture coordinates it used.
+priv fn uv_of(m: core.Mesh, layer: str) -> Vec<math.Vec2> fails { ops.Error } {
+    let name = if layer.is_empty() { m.active_uv.clone() } else { layer.clone() }
+    let .Some(uv) = m.attribute<math.Vec2>(name) else { fail .Failed("The active mesh has no UV map named ${if name.is_empty() { "uv" } else { name }}") }
+    if uv.len() != m.corner_verts.len() { fail .Failed("The UV map $name is not one of face corners") }
+    uv.to_vec()
+}
+
+priv fn uv_map(m: core.Mesh, uv: [math.Vec2], p: Bake) -> Vec<trace.Texel> {
+    let tris = geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts)
+    let a = trace.Attribute { name: "uv", domain: .Corner, size: 2, data: Vec.with_capacity(tris.len() * 6) }
+    for t in tris { for c in t { a.data.push(uv[c.to_u64()].x); a.data.push(uv[c.to_u64()].y) } }
+    trace.bake_map(a, p.width.to_u32(), p.height.to_u32())
+}
+
+/// `bake_targets_populate_pixels_color_attributes`: a pixel for each corner, in a square.
+priv fn corner_map(m: core.Mesh, side: u32) -> Vec<trace.Texel> {
+    let map: Vec<trace.Texel> = Vec.filled(side.to_u64() * side.to_u64(), trace.Texel {})
+    let tris = geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts)
+    for i in 0..tris.len() {
+        for j in 0u64..3 {
+            let at = tris[i][j].to_u64()
+            if map[at].triangle != trace.NONE { continue }
+            map[at] = trace.Texel {
+                triangle: i.to_u32(), u: if j == 0 { 1.0 } else { 0.0 }, v: if j == 1 { 1.0 } else { 0.0 }, seed: m.corner_verts[at],
+            }
+        }
+    }
+    map
+}
+
+/// What a bake gives: linear RGBA, and which pixels were baked rather than left or painted by the margin.
+pub struct Baked { image: pixels.Buffer, mask: Vec<bool> }
+
+/// Bake into a picture, with its margin.
 pub fn bake(mut c: ops.Context, p: Bake, move images: Vec<Image>) -> pixels.Buffer needs { std.tasks.Tasks } fails { ops.Error } {
+    if p.target is .VertexColors { fail .Failed("Vertex colors have no picture") }
+    let baked = bake_raw(mut c, p, move images)?
+    if p.margin > 0 { add_margin(c, p, mut baked)? }
+    move baked.image
+}
+
+/// `RE_bake_margin`
+priv fn add_margin(c: ops.Context, p: Bake, mut b: Baked) fails { ops.Error } {
+    let mask = b.mask.clone()
+    // `bake_init_api_data`: tangents and UVs change across a seam, so what is beside it cannot be used.
+    if p.margin_type is .Extend || p.type is .Uv || (p.type is .Normal && p.normal_space is .Tangent) { extend_margin(mut b.image, mut mask, p.margin); return }
+    let .Some(m) = c.graph.mesh(c.doc, c.doc.active()) else { fail .Failed("Bake needs an active mesh") }
+    adjacent_margin(mut b.image, mut mask, p.margin, m, uv_of(m, p.uv_layer)?)
+}
+
+fn bake_raw(mut c: ops.Context, p: Bake, move images: Vec<Image>) -> Baked needs { std.tasks.Tasks } fails { ops.Error } {
     if p.width < 1 || p.height < 1 || p.width.to_i64() * p.height.to_i64() > 4194304 || p.samples < 1 || p.margin < 0 {
         fail .Failed("Bake needs positive dimensions and samples, at most four megapixels, and a nonnegative margin")
     }
-    let camera = trace.Camera { lens: .Orthographic, width: p.width.to_u32(), height: p.height.to_u32(), transform: trace.Affine {},
+    c.update()
+    let active = c.doc.active()
+    if active.is_none() || !c.doc.main.objects.has(active) { fail .Failed("Choose a visible mesh to bake") }
+    let .Some(found) = c.graph.mesh(c.doc, active) else { fail .Failed("Bake needs an active mesh") }
+    let low = found.clone()
+    let to_colors = p.target is .VertexColors
+    let side = low.corner_verts.len().to_f32().sqrt().ceil().to_u32()
+    let (width, height) = if to_colors { (side, side) } else { (p.width.to_u32(), p.height.to_u32()) }
+    let low_tfm = affine(c.graph.matrix_world(active))
+
+    let camera = trace.Camera { lens: .Orthographic, width, height, transform: trace.Affine {},
         viewplane: trace.ViewPlane { left: -1.0, right: 1.0, bottom: -1.0, top: 1.0 } }
     if p.view_from is .ActiveCamera {
-        c.update()
         let eye = c.doc.active_scene().camera
         let .Some(o) = c.doc.main.objects.get(eye) else { fail .Failed("Select a camera to bake from its view") }
         let .Some(lens) = c.doc.main.cameras.get(o.data) else { fail .Failed("Camera data is missing") }
@@ -131,8 +159,28 @@ pub fn bake(mut c: ops.Context, p: Bake, move images: Vec<Image>) -> pixels.Buff
         camera.transform = cam.transform
         camera.lens = cam.lens
     }
+    // What is baked onto is not there while other objects are copied to it.
+    let sample = ops.Context.new(c.doc.clone(), c.types.clone())
+    sample.files = c.files.clone()
+    let others: Vec<core.Ptr> = []
+    let cage_id = core.Ptr.NONE
+    if p.use_selected_to_active {
+        for id in c.doc.selected() { if id != active { others.push(id) } }
+        if others.is_empty() { fail .Failed("Select the objects to bake from as well as the active one") }
+        if p.use_cage && !p.cage_object.is_empty() {
+            let .Some(id) = c.doc.main.objects.find(p.cage_object) else { fail .Failed("No cage object named ${p.cage_object}") }
+            cage_id = id
+            let row = sample.doc.main.objects.edit(id)
+            row[0].hide_render = true
+        }
+        let row = sample.doc.main.objects.edit(active)
+        row[0].hide_render = true
+        for id in others { let o = sample.doc.main.objects.edit(id); o[0].hide_render = false }
+    }
     let request = Render { samples: p.samples, profiles: p.profiles.clone() }
-    let prepared = prepare_with_settings(mut c, request.settings(), move images, request, .Some(camera))?
+    if to_colors { request.sampling_pattern = .TabulatedSobol }
+    let prepared = prepare_with_settings(mut sample, request.settings(), move images, request, .Some(camera))?
+    prepared.library.read_properties(sample.doc, prepared.sources)
     let component = p.type is .Diffuse | .Glossy | .Transmission
     prepared.scene.settings.bake_view_camera = p.view_from is .ActiveCamera
     if component || p.type is .Combined {
@@ -144,17 +192,71 @@ pub fn bake(mut c: ops.Context, p: Bake, move images: Vec<Image>) -> pixels.Buff
             transmission: if component { p.type is .Transmission } else { p.use_pass_transmission },
         })
     }
-    if prepared.active == trace.NONE { fail .Failed("Choose a visible mesh to bake") }
-    if p.type is .Shadow { prepared.scene.objects[prepared.active.to_u64()].shadow_catcher = true }
-    let ob: view trace.Object = prepared.scene.objects[prepared.active.to_u64()]
-    let .Mesh(index) = ob.geometry else { fail .Failed("Bake needs an active mesh") }
-    let mesh: view trace.Mesh = prepared.scene.meshes[index.to_u64()]
-    let name = if p.uv_layer.is_empty() { "uv" } else { p.uv_layer.clone() }
-    let .Some(uv) = mesh.attributes.find_index({ a => a.name == name && a.size == 2 && a.domain is .Corner }) else {
-        fail .Failed("The active mesh has no UV map named $name")
-    }
-    let map = trace.bake_map(mesh.attributes[uv], p.width.to_u32(), p.height.to_u32())
+    let uv: Vec<math.Vec2> = if to_colors && !(p.type is .Normal) { [] } else { uv_of(low, p.uv_layer)? }
+    let map = if to_colors { corner_map(low, side) } else { uv_map(low, uv, p) }
     if !map.any({ t => t.triangle != trace.NONE }) { fail .Failed("UV map does not cover any texels") }
+    let faces = bake_faces(low, uv)
+
+    let sources: Vec<BakeSource> = []
+    let owner: Vec<u32> = []
+    let texels = map.clone()
+    if p.use_selected_to_active {
+        for id in others {
+            let .Some(m) = sample.graph.mesh(sample.doc, id) else { continue }
+            let .Some(i) = scene_mesh(prepared, id) else { fail .Failed("Object \"${c.doc.main.objects.name(id)}\" is hidden and cannot be baked from") }
+            sources.push(BakeSource.new(i, m, affine(sample.graph.matrix_world(id))))
+        }
+        let cage = BakeCage { faces: faces.clone(), tfm: low_tfm, custom: false, smooth: p.use_cage, extrusion: p.cage_extrusion, reach: p.max_ray_distance }
+        if !cage_id.is_none() {
+            let .Some(m) = c.graph.mesh(c.doc, cage_id) else { fail .Failed("The cage is no mesh") }
+            if m.face_offsets.len() != low.face_offsets.len() || m.corner_verts.len() != low.corner_verts.len() {
+                fail .Failed("The cage needs as many faces as the active object")
+            }
+            cage.faces = bake_faces(m, [])
+            cage.tfm = affine(c.graph.matrix_world(cage_id))
+            cage.custom = true
+        }
+        let (to, from) = cast_bake(mut map, faces, low_tfm, cage, sources)
+        texels = move to
+        owner = move from
+    } else {
+        let .Some(i) = scene_mesh(prepared, active) else { fail .Failed("Choose a visible mesh to bake") }
+        sources.push(BakeSource.new(i, low, low_tfm))
+        owner = [if t.triangle == trace.NONE { trace.NONE } else { 0u32 } for t in map]
+    }
+
+    let b = pixels.Buffer.new(width.to_u64(), height.to_u64(), 4)
+    for j in 0..sources.len() {
+        if !owner.contains(j.to_u32()) { continue }
+        let part: Vec<trace.Texel> = [if owner[i] == j.to_u32() { texels[i] } else { trace.Texel {} } for i in 0..texels.len()]
+        paint(mut prepared, p, sources[j].object, part, mut b)?
+    }
+    let tangent = p.type is .Normal && p.normal_space is .Tangent
+    for i in 0..map.len() {
+        let at = i * 4
+        if map[i].triangle == trace.NONE {
+            if tangent { b.data[at] = 0.5; b.data[at + 1] = 0.5; b.data[at + 2] = 1.0; b.data[at + 3] = 1.0 }
+            continue
+        }
+        if p.type is .Normal {
+            let n = normal_color(faces[map[i].triangle.to_u64()], low_tfm, map[i], trace.v3(b.data[at], b.data[at + 1], b.data[at + 2]), p)
+            b.data[at] = n.x
+            b.data[at + 1] = n.y
+            b.data[at + 2] = n.z
+        }
+    }
+    Baked { image: b, mask: [t.triangle != trace.NONE for t in map] }
+}
+
+priv fn scene_mesh(p: Prepared, id: core.Ptr) -> Option<u32> {
+    for i in 0..p.sources.len() { if p.sources[i] == id && p.scene.objects[i].geometry is .Mesh(_) { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// `RE_bake_engine`: the light on one object, at the pixels that are its own.
+priv fn paint(mut prepared: Prepared, p: Bake, object: u32, map: [trace.Texel], mut b: pixels.Buffer) needs { std.tasks.Tasks } fails { ops.Error } {
+    if p.type is .Shadow { prepared.scene.objects[object.to_u64()].shadow_catcher = true }
+    let component = p.type is .Diffuse | .Glossy | .Transmission
     let id = bake_pass(p.type)
     let film = trace.FilmSettings {}
     if id != trace.PASS_COMBINED { film.passes.push(id) }
@@ -164,7 +266,8 @@ pub fn bake(mut c: ops.Context, p: Bake, move images: Vec<Image>) -> pixels.Buff
         film.passes.push(id + 1)
         film.passes.push(color)
     }
-    let image = trace.bake(prepared.scene, prepared.library, film, prepared.active, map)
+    let image = trace.bake(prepared.scene, prepared.library, film, object, map)
+    if p.type is .Shadow { prepared.scene.objects[object.to_u64()].shadow_catcher = false }
     let values = image.read(id)
     if component {
         let indirect = image.read(id + 1)
@@ -176,19 +279,62 @@ pub fn bake(mut c: ops.Context, p: Bake, move images: Vec<Image>) -> pixels.Buff
         }
     }
     let channels = image.channels(id).to_u64()
-    let b = pixels.Buffer.new(p.width.to_u64(), p.height.to_u64(), 4)
     for i in 0..map.len() {
         if map[i].triangle == trace.NONE { continue }
         let j = i * channels
         let rgb = if channels == 1 { trace.ONE3.scale(values[j]) } else { trace.v3(values[j], values[j + 1], values[j + 2]) }
-        if p.type is .Normal { rgb = normal_map(mesh, ob.transform, map[i], rgb, p) }
         b.data[i * 4] = rgb.x
         b.data[i * 4 + 1] = rgb.y
         b.data[i * 4 + 2] = rgb.z
         b.data[i * 4 + 3] = 1.0
     }
-    if p.margin > 0 { extend_bake(mut b, p.margin) }
-    b
+}
+
+/// `is_noncolor_pass`
+priv fn is_data(kind: BakeType) -> bool { kind is .Normal | .Position | .Uv }
+
+priv fn to_srgb(x: f32) -> f32 { if x < 0.0031308 { if x < 0.0 { 0.0 } else { 12.92 * x } } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 } }
+
+/// `bake_targets_output_vertex_colors`
+priv fn bake_colors(mut c: ops.Context, p: Bake, move images: Vec<Image>) needs { std.tasks.Tasks } fails { ops.Error } {
+    let active = c.doc.active()
+    let data = c.doc.main.objects.at(active).data
+    let .Some(original) = c.doc.main.meshes.get(data) else { fail .Failed("Vertex colors are only for mesh objects") }
+    let name = original.active_color.clone()
+    let .Some(at) = original.attributes.find_index({ a => a.name == name }) else { fail .Failed("No active color attribute to bake to") }
+    let corners = original.corner_verts.clone()
+    let points = original.positions.len()
+    let domain = original.attributes[at].domain
+    let baked = bake_raw(mut c, p, move images)?
+    let .Some(shown) = c.graph.mesh(c.doc, active) else { fail .Failed("Bake needs an active mesh") }
+    if shown.corner_verts != corners { fail .Failed("Vertex colors cannot be baked while modifiers change the faces of the mesh") }
+    let colors: Vec<math.Vec4> = [math.Vec4 { x: baked.image.data[i * 4], y: baked.image.data[i * 4 + 1], z: baked.image.data[i * 4 + 2], w: baked.image.data[i * 4 + 3] } for i in 0..corners.len()]
+    if domain is .Point {
+        let sums: Vec<math.Vec4> = Vec.filled(points, math.Vec4.ZERO)
+        let counts: Vec<f32> = Vec.filled(points, 0.0)
+        for i in 0..corners.len() {
+            let v = corners[i].to_u64()
+            sums[v] = math.Vec4 { x: sums[v].x + colors[i].x, y: sums[v].y + colors[i].y, z: sums[v].z + colors[i].z, w: sums[v].w + colors[i].w }
+            counts[v] += 1.0
+        }
+        for i in 0..points {
+            if counts[i] == 0.0 { continue }
+            let k = 1.0 / counts[i]
+            sums[i] = math.Vec4 { x: sums[i].x * k, y: sums[i].y * k, z: sums[i].z * k, w: sums[i].w * k }
+        }
+        colors = move sums
+    } else if !(domain is .Corner) { fail .Failed("The active color attribute must be one of points or corners") }
+    let rows = c.doc.main.meshes.edit(data)
+    if rows[0].attributes[at].data is .ByteColor(_) {
+        let bytes: Vec<[u8; 4]> = []
+        for v in colors {
+            let rgb: [f32; 3] = [v.x, v.y, v.z]
+            let to: [u8; 4] = [0, 0, 0, pixels.raster.quantize(v.w, 255.0).to_u8()]
+            for j in 0u64..3 { to[j] = pixels.raster.quantize(if is_data(p.type) { rgb[j] } else { to_srgb(rgb[j]) }, 255.0).to_u8() }
+            bytes.push(to)
+        }
+        rows[0].attributes[at].data = .ByteColor(bytes)
+    } else { rows[0].attributes[at].data = .FloatColor(colors) }
 }
 
 impl ops.Operator for Bake {
@@ -197,6 +343,11 @@ impl ops.Operator for Bake {
     fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
         let images = load_images(c, p.images)?
         provide { std.tasks.Tasks.Deterministic } {
+            if p.target is .VertexColors {
+                bake_colors(mut c, p, move images)?
+                c.info("Baked ${p.type} to vertex colors")
+                return .Finished
+            }
             let b = bake(mut c, p, move images)?
             let view = if p.type is .Normal | .Position | .Uv | .Roughness | .Ao { View.Raw } else { View.Standard }
             let bytes = png(b, view, 0.0, 0.0) catch { e => fail .Failed("Cannot encode bake: $e") }
