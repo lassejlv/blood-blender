@@ -31,7 +31,7 @@ def run(case, output):
     ctx = bpy.context
     ctx.preferences.view.show_splash = False
     _, editor, operator = case["feature"].split(".")
-    kind = {"buttons": "PROPERTIES", "outliner": "OUTLINER", "wm": "PROPERTIES"}[editor]
+    kind = {"buttons": "PROPERTIES", "outliner": "OUTLINER", "wm": "PROPERTIES", "preferences": "PREFERENCES"}[editor]
     field = "filter_text" if editor == "outliner" else "search_filter"
     step = 0
     before = None
@@ -48,6 +48,8 @@ def run(case, output):
     def tick():
         nonlocal step, before, status
         try:
+            if kind == "PREFERENCES" and step == 0:
+                next(a for a in ctx.screen.areas if a.type == "VIEW_3D").type = kind
             area = next(a for a in ctx.screen.areas if a.type == kind)
             region = next(r for r in area.regions if r.type == "WINDOW")
             space = area.spaces.active

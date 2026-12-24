@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender source/blender/editors/object/object_light_linking_ops.cc,
+// blenkernel/intern/light_linking.cc and depsgraph/intern/depsgraph_light_linking.cc.
+namespace render
+
+const EXCLUDED: str = "_cycles_link_excluded"
+const ALL_GROUPS: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum LinkState { @std.Default(default) Include, Exclude }
+
+priv fn group(d: core.Doc, id: core.Ptr, shadow: bool) -> core.Ptr {
+    let link = d.main.objects.at(id).light_linking
+    if shadow { link.blocker_collection } else { link.receiver_collection }
+}
+
+pub fn excluded(d: core.Doc, collection: core.Ptr) -> Vec<core.Ptr> {
+    let ids: Vec<core.Ptr> = []
+    for (key, value) in d.main.collections.id(collection).properties {
+        if key == EXCLUDED && value is .List(items) {
+            for item in items { if item is .Ptr(id) { ids.push(id) } }
+        }
+    }
+    ids
+}
+
+priv fn save_excluded(mut d: core.Doc, collection: core.Ptr, ids: [core.Ptr]) {
+    let value: core.Value = if ids.is_empty() { .None } else { .List([core.Value.Ptr(id) for id in ids]) }
+    d.main.collections.set_custom(collection, EXCLUDED, value)
+}
+
+priv fn new_group(mut d: core.Doc, shadow: bool) -> core.Ptr {
+    let id = d.active()
+    let prefix = if shadow { "Shadow" } else { "Light" }
+    let name = "$prefix Linking for ${d.main.objects.name(id)}"
+    let collection = d.main.collections.add(name, core.Collection {})
+    let rows = d.main.objects.edit(id)
+    if shadow { rows[0].light_linking.blocker_collection = collection }
+    else { rows[0].light_linking.receiver_collection = collection }
+    collection
+}
+
+priv fn editable(d: core.Doc, id: core.Ptr) fails { ops.Error } {
+    if !d.main.collections.has(id) { fail .Failed("Choose a light linking collection") }
+    for scene in d.main.scenes.all() {
+        if d.is_in_collection(id, scene) { fail .Failed("A light linking collection must be outside the scene hierarchy") }
+    }
+}
+
+priv fn link_selected(mut d: core.Doc, shadow: bool, state: LinkState) -> ops.Status fails { ops.Error } {
+    let emitter = d.active()
+    let collection = group(d, emitter, shadow)
+    if !collection.is_none() { editable(d, collection)? }
+    let members: Vec<core.Ptr> = []
+    for id in d.selected() {
+        if id == emitter { continue }
+        let ob = d.main.objects.at(id)
+        if ob.data.kind.has_materials() || !ob.instance_collection.is_none() { members.push(id) }
+    }
+    if members.is_empty() { return .Finished }
+    if collection.is_none() { collection = new_group(mut d, shadow) }
+    let exceptions = excluded(d, collection)
+    let rows = d.main.collections.edit(collection)
+    for id in members {
+        if !rows[0].objects.contains(id) { rows[0].objects.push(id) }
+        exceptions.retain { item => item != id }
+        if state is .Exclude { exceptions.push(id) }
+    }
+    save_excluded(mut d, collection, exceptions)
+    .Finished
+}
+
+priv fn select_linked(mut d: core.Doc, shadow: bool) -> ops.Status {
+    let emitter = d.active()
+    let collection = group(d, emitter, shadow)
+    let .Some(c) = d.main.collections.get(collection) else { return .Finished }
+    let objects = c.objects.clone()
+    let keep = d.selected().contains(emitter)
+    d.deselect_all()
+    if keep { d.select([emitter], true) }
+    d.select(objects, true)
+    .Finished
+}
+
+fn link_sets(d: core.Doc, sources: [core.Ptr], mut scene: trace.Scene, shadow: bool) fails { ops.Error } {
+    let collections: Vec<core.Ptr> = []
+    for source in sources {
+        let id = group(d, source, shadow)
+        if d.main.collections.has(id) && !collections.contains(id) { collections.push(id) }
+    }
+    if collections.is_empty() { return }
+    if collections.len() > 64 { fail .Failed("Cycles supports at most 64 distinct linking collections") }
+    let masks: Map<core.Ptr, (u64, u64)> = Map.new()
+    for i in 0..collections.len() {
+        let list = collections[i]
+        let exceptions = excluded(d, list)
+        for obj in d.all_objects(list) {
+            let (included, omitted) = masks.lookup(obj) ?? (0u64, 0u64)
+            let bit = 1u64 << i
+            if exceptions.contains(obj) { omitted |= bit } else { included |= bit }
+            masks.insert(obj, (included, omitted))
+        }
+    }
+    let sets: Vec<(u64, u64)> = [(0, 0)]
+    for i in 0..sources.len() {
+        let mask = masks.lookup(sources[i]) ?? (0u64, 0u64)
+        let index = sets.find_index({ s => s == mask }) ?? sets.len()
+        if index >= 64 { fail .Failed("Cycles supports at most 64 distinct light sets") }
+        if index == sets.len() { sets.push(mask) }
+        if shadow { scene.objects[i].blocker_shadow_set = index.to_u32() }
+        else { scene.objects[i].receiver_light_set = index.to_u32() }
+    }
+    for i in 0..sources.len() {
+        let collection = group(d, sources[i], shadow)
+        let .Some(bit) = collections.find_index({ id => id == collection }) else { continue }
+        let positive = 0u64
+        let negative = 0u64
+        for j in 0..sets.len() {
+            if sets[j].0 & (1u64 << bit) != 0 { positive |= 1u64 << j }
+            if sets[j].1 & (1u64 << bit) != 0 { negative |= 1u64 << j }
+        }
+        let mask = (if positive == 0 { ALL_GROUPS } else { positive }) & ~negative
+        if shadow { scene.objects[i].shadow_set_membership = mask }
+        else { scene.objects[i].light_set_membership = mask }
+    }
+}
+
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.light_linking_blocker_collection_new", name: "New Shadow Linking Collection")
+pub struct NewBlockers {}
+impl ops.Operator for NewBlockers {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let _ = new_group(mut c.doc, true)
+        .Finished
+    }
+}
+
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.light_linking_receiver_collection_new", name: "New Light Linking Collection")
+pub struct NewReceivers {}
+impl ops.Operator for NewReceivers {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let _ = new_group(mut c.doc, false)
+        .Finished
+    }
+}
+
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.light_linking_blockers_link", name: "Link Shadow Blockers")
+pub struct LinkBlockers { link_state: LinkState = .Include }
+impl ops.Operator for LinkBlockers {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { link_selected(mut c.doc, true, p.link_state)? }
+}
+
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.light_linking_receivers_link", name: "Link Light Receivers")
+pub struct LinkReceivers { link_state: LinkState = .Include }
+impl ops.Operator for LinkReceivers {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { link_selected(mut c.doc, false, p.link_state)? }
+}
+
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.light_linking_blockers_select", name: "Select Shadow Blockers")
+pub struct SelectBlockers {}
+impl ops.Operator for SelectBlockers {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } { select_linked(mut c.doc, true) }
+}
+
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.light_linking_receivers_select", name: "Select Light Receivers")
+pub struct SelectReceivers {}
+impl ops.Operator for SelectReceivers {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } { select_linked(mut c.doc, false) }
+}
+
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.light_linking_unlink_from_collection", name: "Unlink from Light Linking Collection")
+pub struct UnlinkLighting {
+    collection: str = "",
+    /// The linked object, or Collection/Name for a child collection.
+    on: str = "",
+}
+impl ops.Operator for UnlinkLighting {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let .Some(collection) = c.doc.main.collections.find(p.collection) else { fail .Failed("Unknown collection: ${p.collection}") }
+        editable(c.doc, collection)?
+        let id = ops.find_block(c.doc, p.on)?
+        let exceptions = excluded(c.doc, collection)
+        let rows = c.doc.main.collections.edit(collection)
+        if rows[0].objects.contains(id) { rows[0].objects.retain { item => item != id } }
+        else if rows[0].children.contains(id) { rows[0].children.retain { item => item != id } }
+        else { fail .Failed("${p.on} is not a member of ${p.collection}") }
+        exceptions.retain { item => item != id }
+        save_excluded(mut c.doc, collection, exceptions)
+        .Finished
+    }
+}
