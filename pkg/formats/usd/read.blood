@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/source/blender/io/usd/intern: usd_reader_stage.cc, usd_reader_prim.cc,
+// usd_reader_xform.cc, usd_reader_instance.cc, usd_reader_utils.cc and usd_capi_import.cc.
+
+namespace formats.usd
+
+/// Which material bindings count. `Full` falls back to the preview.
+@derive(Copy, Eq, Show)
+pub enum Purpose { All, Preview, Full }
+
+@derive(Copy, Eq, Show)
+pub enum Custom { None, User, All }
+
+/// The options of `wm.usd_import`, with its defaults.
+pub struct Import {
+    pub scale: f32 = 1.0
+    pub light_scale: f32 = 1.0
+    pub apply_units: bool = true
+    pub set_frame_range: bool = true
+    pub cameras: bool = true
+    pub curves: bool = true
+    pub lights: bool = true
+    pub materials: bool = true
+    pub meshes: bool = true
+    pub volumes: bool = true
+    pub shapes: bool = true
+    pub skeletons: bool = true
+    pub shape_keys: bool = true
+    pub points: bool = true
+    pub instancing: bool = true
+    pub visible_only: bool = true
+    pub defined_only: bool = true
+    /// Puts everything into a collection named after the file.
+    pub collection: bool = false
+    pub uvs: bool = true
+    pub colors: bool = true
+    pub attributes: bool = true
+    /// Paths to keep, split by commas or semicolons. Empty for all.
+    pub mask: str = ""
+    pub guide: bool = false
+    pub proxy: bool = false
+    pub render: bool = true
+    /// Materials nobody uses too.
+    pub all_materials: bool = false
+    pub preview_surface: bool = true
+    /// Gives a material with a constant opacity below one a blended look.
+    pub blend: bool = true
+    pub purpose: Purpose = .Full
+    pub custom: Custom = .All
+    pub validate: bool = false
+    pub merge_parents: bool = true
+    /// Reads transforms, meshes, curves and points at all their times.
+    pub animation: bool = true
+}
+
+@derive(Copy, Eq, Show)
+priv enum What { Instance, Shape, Instancer, Camera, Curves, Nurbs, Mesh, Light, Volume, Splat, Skeleton, Points, Xform }
+
+/// One prim that becomes an object.
+@derive(Copy)
+struct Reader {
+    prim: u64
+    what: What
+    /// Takes the place of the Xform above it.
+    merged: bool = false
+    parent: Option<u64> = .None
+    /// Below a prototype of a point instancer.
+    loose: bool = false
+}
+
+/// What is known while a stage becomes a scene.
+struct Load {
+    s: Stage
+    o: Import
+    out: formats.Scene = formats.Scene {}
+    readers: Vec<Reader> = []
+    /// Place of each reader's object, and the readers in the order of the objects.
+    node_of: Vec<u32> = []
+    order: Vec<u64> = []
+    /// Readers of the prototypes of instances and of point instancers.
+    homes: Vec<Vec<u64>> = []
+    pools: Vec<(str, Vec<u64>)> = []
+    /// Metres in a unit, and what root objects are scaled by.
+    unit: f64 = 0.01
+    scale: f64 = 0.01
+    /// The file has Y up.
+    turn: bool = false
+    /// Written by a Blender that did not convert creases yet.
+    old_creases: bool = false
+    /// Prims above the scene that Blender wrote around it.
+    skip: str = ""
+    mask: Vec<str> = []
+    materials: std.Map<str, u32> = std.Map.new()
+    /// Materials in the order the file has them.
+    found_materials: Vec<u64> = []
+    names: std.Map<str, formats.Names> = std.Map.new()
+}
+
+/// Reads one file from memory. What it refers to in other files is left out.
+pub fn parse(d: [u8], name: str, o: Import) -> formats.Scene fails { formats.Bad } {
+    build(stage_of(d, name, o.instancing)?, name, o)
+}
+
+/// Reads a file, all the files it is made of and its textures, as `wm.usd_import` does.
+pub fn read(path: str, o: Import) -> formats.Scene needs { std.sys.Fs } fails { std.sys.IoError, formats.Bad } {
+    let s = open_stage(path, o.instancing)?
+    let out = build(move s, path, o)
+    embed(mut out)
+    out
+}
+
+/// Turns a composed stage into a scene.
+pub fn build(move s: Stage, path: str, o: Import) -> formats.Scene {
+    let l = Load { s: move s, o: o.clone() }
+    for w in l.s.warnings.clone() { l.out.warnings.push(w) }
+    for m in l.s.wanted.clone() { l.warn("cannot read $m") }
+    l.settings()
+    for m in std.text.split(std.text.replace(o.mask, ";", ","), ",") { if m.starts_with("/") { l.mask.push(m.clone()) } }
+
+    let pruned: std.Set<str> = std.Set.new()
+    let pools: Vec<str> = []
+    l.instancer_goals(0, mut pruned, mut pools)
+    for p in l.s.prototypes.clone() { l.instancer_goals(p.prim.to_u64(), mut pruned, mut pools) }
+    let _ = l.collect(0, pruned, o.defined_only, false)
+    if o.instancing {
+        for p in l.s.prototypes.clone() {
+            let from = l.readers.len()
+            let _ = l.collect(p.prim.to_u64(), pruned, true, false)
+            l.homes.push([i for i in from..l.readers.len()])
+        }
+    }
+    for path_ in pools {
+        let .Some(prim) = l.s.find(path_) else { continue }
+        let from = l.readers.len()
+        let _ = l.collect(prim, pruned, false, true)
+        l.pools.push((path_.clone(), [i for i in from..l.readers.len()]))
+    }
+
+    l.put_in_order()
+    if o.materials && o.all_materials { for p in l.found_materials.clone() { let _ = l.material(p) } }
+    for i in 0..l.order.len() { l.create(i) }
+    for i in 0..l.order.len() {
+        let r = l.readers[l.order[i]]
+        l.fill(i, r)
+        if r.parent is .Some(p) { l.out.nodes[i].parent = .Some(l.node_of[p]) }
+    }
+    if o.skeletons { l.join_armatures() }
+    l.put_in_collections(path)
+    let Load { out, .. } = move l
+    out
+}
+
+priv fn Load.warn(mut l: Load, why: str) { if l.out.warnings.len() < 200 && !l.out.warnings.contains(why) { l.out.warnings.push(why.clone()) } }
+
+/// What the root layer says about the whole file.
+priv fn Load.settings(mut l: Load) {
+    let unit: f64 = 0.01
+    let up = "Y"
+    let doc = ""
+    let range: [f64; 2] = [0.0, 0.0]
+    if !l.s.files.layers.is_empty() {
+        let root: view Layer = l.s.files.layers[0]
+        if root.find("/") is .Some(i) {
+            if root.get(i, "metersPerUnit") is .Some(v) { unit = v.number() ?? 0.01 }
+            if root.get(i, "upAxis") is .Some(v) { up = v.word() ?? "Y" }
+            if root.get(i, "documentation") is .Some(v) { doc = v.word() ?? "" }
+            if root.get(i, "startTimeCode") is .Some(v) { range[0] = v.number() ?? 0.0 }
+            if root.get(i, "endTimeCode") is .Some(v) { range[1] = v.number() ?? 0.0 }
+        }
+    }
+    if !(unit > 0.0) || unit.is_infinite() { unit = 0.01 }
+    l.unit = unit
+    l.scale = l.o.scale.to_f64() * (if l.o.apply_units { unit } else { 1.0 })
+    l.turn = up != "Z"
+    l.old_creases = doc.starts_with("Blender v") && doc < "Blender v4.4"
+    if l.o.set_frame_range {
+        l.out.frame_start = whole(range[0])
+        l.out.frame_end = whole(range[1])
+    }
+    let prim: u64 = 0
+    loop {
+        let below = l.children(prim, true)
+        if below.len() != 1 { break }
+        prim = below[0]
+        let ours = false
+        if l.s.field(prim, "customData") is .Some(v) { if v is .Dictionary(list) { for e in list { if e.name == "Blender:generated" { ours = true } } } }
+        if !ours { break }
+        l.skip = l.s.prims[prim].path.clone()
+    }
+}
+
+priv fn whole(x: f64) -> f32 { if x.is_nan() { 0.0 } else { std.f64.clamp(x, -1_048_574.0, 1_048_574.0).trunc().to_f32() } }
+
+/// Children the traversal of the library visits.
+priv fn Load.children(l: Load, prim: u64, defined: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in l.s.prims[prim].children {
+        let p: view Prim = l.s.prims[c.to_u64()]
+        if p.abstract_ || (defined && !p.defined) { continue }
+        if !l.mask.is_empty() && !l.mask.any({ m => is_below(p.path, m) || is_below(m, p.path) }) { continue }
+        out.push(c.to_u64())
+    }
+    out
+}
+
+priv fn Load.is_included(l: Load, prim: u64) -> bool {
+    let kind: view str = l.s.prims[prim].kind
+    if !is_imageable(kind) { return true }
+    if !(l.o.skeletons && kind == "Skeleton") {
+        let ok = match l.s.word(prim, "purpose", 0.0, "default") { "guide" => l.o.guide, "proxy" => l.o.proxy, "render" => l.o.render, _ => true }
+        if !ok && !(l.o.guide && l.o.proxy && l.o.render) { return false }
+    }
+    if !l.o.visible_only || l.s.is_animated(prim, "visibility") { return true }
+    l.s.word(prim, "visibility", 0.0, "inherited") != "invisible"
+}
+
+/// Finds the prims that point instancers place. They may be there only as `over`.
+priv fn Load.instancer_goals(mut l: Load, prim: u64, mut pruned: std.Set<str>, mut pools: Vec<str>) {
+    for c in l.children(prim, false) {
+        if l.s.prims[c].defined && (!is_imageable(l.s.prims[c].kind) || !l.is_included(c)) { continue }
+        if l.s.prims[c].kind == "PointInstancer" {
+            for t in l.s.targets(c, "prototypes", "targetPaths") { if pruned.insert(t.clone()) { pools.push(t.clone()) } }
+        }
+        l.instancer_goals(c, mut pruned, mut pools)
+    }
+}
+
+/// Finds the prims below one that become objects, children first. Answers the reader of the prim.
+priv fn Load.collect(mut l: Load, prim: u64, pruned: std.Set<str>, defined: bool, loose: bool) -> Option<u64> {
+    if !l.is_included(prim) { return .None }
+    let below: Vec<u64> = []
+    for c in l.children(prim, defined) {
+        if pruned.contains_str(l.s.prims[c].path) { continue }
+        if l.collect(c, pruned, defined, loose) is .Some(r) { below.push(r) }
+    }
+    if prim == 0 { return .None }
+    if !l.skip.is_empty() && is_below(l.skip, l.s.prims[prim].path) { return .None }
+    if below.len() == 1 && l.can_merge(below[0]) {
+        l.readers[below[0]].merged = true
+        return .Some(below[0])
+    }
+    if l.s.prims[prim].kind == "Material" {
+        l.found_materials.push(prim)
+        return .None
+    }
+    let .Some(what) = l.kind_of(prim) else { return .None }
+    let at = l.readers.len()
+    l.readers.push(Reader { prim, what, loose })
+    for r in below { l.readers[r].parent = .Some(at) }
+    .Some(at)
+}
+
+/// An Xform with nothing but one object below it becomes one with it.
+priv fn Load.can_merge(l: Load, reader: u64) -> bool {
+    let r = l.readers[reader]
+    if !l.o.merge_parents || r.merged { return false }
+    let kind: view str = l.s.prims[r.prim].kind
+    let .Some(up) = l.s.prims[r.prim].parent else { return false }
+    l.s.prims[up.to_u64()].kind == "Xform" && kind != "Xform" && kind != "Scope" && l.s.ops(r.prim).is_empty()
+}
+
+priv fn Load.kind_of(l: Load, prim: u64) -> Option<What> {
+    let kind: view str = l.s.prims[prim].kind
+    if l.o.instancing && l.s.prims[prim].prototype is .Some(_) { return .Some(.Instance) }
+    if l.o.shapes && is_shape(kind) { return .Some(.Shape) }
+    if kind == "PointInstancer" { return .Some(.Instancer) }
+    if l.o.cameras && kind == "Camera" { return .Some(.Camera) }
+    if l.o.curves && kind == "BasisCurves" { return .Some(.Curves) }
+    if l.o.curves && kind == "NurbsCurves" { return .Some(.Nurbs) }
+    if l.o.meshes && kind == "Mesh" { return .Some(.Mesh) }
+    if l.o.lights && is_dome(kind) { return .None }
+    if l.o.lights && is_light(kind) { return .Some(.Light) }
+    if l.o.volumes && kind == "Volume" { return .Some(.Volume) }
+    if kind == "ParticleField3DGaussianSplat" { return .Some(.Splat) }
+    if l.o.skeletons && kind == "Skeleton" { return .Some(.Skeleton) }
+    if l.o.points && kind == "Points" { return .Some(.Points) }
+    if is_imageable(kind) { .Some(.Xform) } else { .None }
+}
+
+/// Objects come by name without regard to case, then by path.
+priv fn Load.put_in_order(mut l: Load) {
+    let keys: Vec<(Vec<u8>, Vec<u8>, u64)> = []
+    for i in 0..l.readers.len() {
+        let p: view Prim = l.s.prims[l.readers[i].prim]
+        keys.push((std.bytes.of_str(std.text.ascii_lower_str(p.name)), sort_key(p.path), i))
+    }
+    keys.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    l.node_of = Vec.filled(l.readers.len(), 0)
+    for i in 0..keys.len() {
+        l.node_of[keys[i].2] = i.to_u32()
+        l.order.push(keys[i].2)
+    }
+}
+
+/// A name nothing of its kind has yet.
+priv fn Load.claim(mut l: Load, kind: str, name: str) -> str {
+    let n = l.names.remove(kind) ?? formats.Names.new()
+    let got = n.claim(if name.is_empty() { kind } else { name })
+    l.names.insert(kind.clone(), move n)
+    got
+}
+
+/// Makes the object and its empty data, which settles the names.
+priv fn Load.create(mut l: Load, at: u64) {
+    let r = l.readers[l.order[at]]
+    let name = l.s.prims[r.prim].name.clone()
+    let data: formats.Data = match r.what {
+        .Mesh | .Shape => { let own = l.claim("Mesh", name); l.out.meshes.push(formats.Mesh.new(own)); .Mesh((l.out.meshes.len() - 1).to_u32()) },
+        .Curves | .Nurbs => { let own = l.claim("Curves", name); l.out.curves.push(formats.Curves { name: own }); .Curves((l.out.curves.len() - 1).to_u32()) },
+        .Points | .Instancer | .Splat => { let own = l.claim("PointCloud", name); l.out.points.push(formats.Points { name: own }); .Points((l.out.points.len() - 1).to_u32()) },
+        .Camera => { let own = l.claim("Camera", name); l.out.cameras.push(formats.Camera { name: own }); .Camera((l.out.cameras.len() - 1).to_u32()) },
+        .Light => { let own = l.claim("Light", name); l.out.lights.push(formats.Light { name: own }); .Light((l.out.lights.len() - 1).to_u32()) },
+        .Skeleton => { let own = l.claim("Armature", name); l.out.skeletons.push(formats.Skeleton { name: own }); .Skeleton((l.out.skeletons.len() - 1).to_u32()) },
+        .Instance | .Volume | .Xform => .Empty,
+    }
+    let node = formats.Node { name: l.claim("Object", name), data }
+    l.out.nodes.push(move node)
+}
+
+/// Reads what the object holds and where it is.
+priv fn Load.fill(mut l: Load, at: u64, r: Reader) {
+    match l.out.nodes[at].data {
+        .Mesh(i) => {
+            if r.what == .Shape { l.shape(i.to_u64(), r.prim) } else { l.mesh(at, i.to_u64(), r.prim) }
+        },
+        .Curves(i) => if r.what == .Nurbs { l.nurbs(i.to_u64(), r.prim) } else { l.basis_curves(i.to_u64(), r.prim) },
+        .Points(i) => match r.what {
+            .Instancer => l.instancer(i.to_u64(), r.prim),
+            .Splat => l.splats(i.to_u64(), r.prim),
+            _ => l.point_cloud(i.to_u64(), r.prim),
+        },
+        .Camera(i) => l.camera(i.to_u64(), r.prim),
+        .Light(i) => l.light(i.to_u64(), r.prim),
+        .Skeleton(i) => l.skeleton(at, i.to_u64(), r.prim),
+        .Empty => if r.what == .Volume { l.warn("${l.s.prims[r.prim].path} is a volume, which is not read") },
+    }
+    l.place(at, r)
+    l.custom(at, r)
+}
+
+/// Where a prim sits relative to its parent at a time, and whether that never changes. Nothing for prims
+/// without a transform.
+priv fn Load.local(l: Load, r: Reader, time: f64) -> Option<math.Mat4> {
+    if r.what == .Mesh && l.o.skeletons { if l.skin_matrix(r.prim) is .Some(m) { return .Some(m) } }
+    let prim = if r.merged { l.s.prims[r.prim].parent ?? 0 } else { r.prim.to_u32() }
+    if !is_placed(l.s.prims[prim.to_u64()].kind) { return .None }
+    .Some(l.s.local(prim.to_u64(), time).single())
+}
+
+/// Whether nothing above the prim can be moved.
+priv fn Load.is_root(l: Load, r: Reader) -> bool {
+    let p: view Prim = l.s.prims[r.prim]
+    if r.loose || p.inside is .Some(_) || !is_placed(p.kind) { return false }
+    if r.what == .Mesh && l.o.skeletons && !l.skeleton_path(r.prim).is_empty() { return false }
+    let at = p.parent
+    if r.merged { if at is .Some(up) { at = l.s.prims[up.to_u64()].parent } }
+    while at is .Some(up) {
+        if is_placed(l.s.prims[up.to_u64()].kind) { return false }
+        at = l.s.prims[up.to_u64()].parent
+    }
+    true
+}
+
+/// To Blender's axes and metres. Only roots need it.
+priv fn Load.upright(l: Load, m: math.Mat4) -> math.Mat4 {
+    let k = l.scale.to_f32()
+    let size = math.Mat4.from_cols(math.Vec4.new(k, 0.0, 0.0, 0.0), math.Vec4.new(0.0, k, 0.0, 0.0), math.Vec4.new(0.0, 0.0, k, 0.0), math.Vec4.new(0.0, 0.0, 0.0, 1.0))
+    let out = if k == 1.0 { m } else { formats.mul44(size, m) }
+    if l.turn { out = formats.mul44(math.Mat4.from_mat3((formats.Euler { x: std.f32.PI / 2.0 }).matrix()), out) }
+    out
+}
+
+priv fn Load.place(mut l: Load, at: u64, r: Reader) {
+    let .Some(m) = l.local(r, 0.0) else { return }
+    let root = l.is_root(r)
+    l.out.nodes[at].set_matrix(if root { l.upright(m) } else { m })
+    if !l.o.animation || (r.what == .Mesh && l.o.skeletons && l.skin_matrix(r.prim) is .Some(_)) { return }
+    let prim = if r.merged { (l.s.prims[r.prim].parent ?? 0).to_u64() } else { r.prim }
+    let times = l.s.op_times(prim)
+    if times.is_empty() { return }
+    let poses: Vec<math.Mat4> = []
+    for t in times {
+        let x = l.s.local(prim, t).single()
+        poses.push(if root { l.upright(x) } else { x })
+    }
+    let clip = l.clip("${l.out.nodes[at].name}Action", times)
+    clip.channels = transform_channels(.Node(at.to_u32()), times, poses)
+    l.out.clips.push(move clip)
+}
+
+priv fn Load.clip(mut l: Load, name: str, times: [f64]) -> formats.Clip {
+    let start: f32 = if times.is_empty() { 0.0 } else { times[0].to_f32() }
+    let end: f32 = if times.is_empty() { 0.0 } else { times[times.len() - 1].to_f32() }
+    formats.Clip { name: l.claim("Action", name), frame_start: start, frame_end: end }
+}
+
+/// Location, turn and scale as curves. A turn keeps its sign from key to key, so that it takes the short
+/// way.
+pub fn transform_channels(target: formats.Target, times: [f64], poses: [math.Mat4]) -> Vec<formats.Channels> {
+    let out: Vec<formats.Channels> = []
+    for i in 0..3u32 { out.push(formats.Channels { target, path: .Location, index: i }) }
+    for i in 0..4u32 { out.push(formats.Channels { target, path: .Quaternion, index: i }) }
+    for i in 0..3u32 { out.push(formats.Channels { target, path: .Scale, index: i }) }
+    let last = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    for k in 0..times.len() {
+        let m = poses[k]
+        let (q, size) = formats.decompose(math.Mat3.from_mat4(m))
+        if q.w * last.w + q.x * last.x + q.y * last.y + q.z * last.z < 0.0 { q = math.Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w } }
+        last = q
+        let row: [f32; 10] = [m.w_axis.x, m.w_axis.y, m.w_axis.z, q.w, q.x, q.y, q.z, size.x, size.y, size.z]
+        for c in 0..10 { out[c].keys.push(formats.Key { frame: times[k].to_f32(), value: row[c] }) }
+    }
+    out
+}
+
+/// Custom properties go to the data, those of a merged Xform to the object.
+priv fn Load.custom(mut l: Load, at: u64, r: Reader) {
+    if l.o.custom == .None { return }
+    if r.merged { if l.s.prims[r.prim].parent is .Some(up) { l.out.nodes[at].props = l.props_of(up.to_u64()) } }
+    let own = l.props_of(r.prim)
+    if own.is_empty() { return }
+    match l.out.nodes[at].data {
+        .Empty => for p in own { add_prop(mut l.out.nodes[at].props, p) },
+        .Mesh(i) => l.out.meshes[i.to_u64()].props = move own,
+        .Curves(i) => l.out.curves[i.to_u64()].props = move own,
+        .Points(i) => l.out.points[i.to_u64()].props = move own,
+        .Camera(i) => l.out.cameras[i.to_u64()].props = move own,
+        .Light(i) => l.out.lights[i.to_u64()].props = move own,
+        .Skeleton(i) => l.out.skeletons[i.to_u64()].props = move own,
+    }
+}
+
+priv fn add_prop(mut list: Vec<formats.Prop>, p: formats.Prop) { if !list.any({ x => x.name == p.name }) { list.push(p.clone()) } }
+
+/// The custom attributes of a prim, as `set_id_props_from_prim` picks them.
+priv fn Load.props_of(l: Load, prim: u64) -> Vec<formats.Prop> {
+    let out: Vec<formats.Prop> = []
+    let spoken: Vec<str> = []
+    for a in l.s.applied(prim) { if a.starts_with("AccessibilityAPI:") { spoken.push(a[17..].clone()) } }
+    for name in l.s.properties(prim) {
+        let kind = l.s.type_name(prim, name)
+        if kind.is_empty() { continue }
+        let user = name == "userProperties" || name.starts_with("userProperties:")
+        let custom = if l.s.property_field(prim, name, "custom") is .Some(v) { v.is_true() } else { false }
+        let access = spoken.any({ i => name == "accessibility:$i:label" || name == "accessibility:$i:description" || name == "accessibility:$i:priority" })
+        if !access {
+            if !custom || (user && name.starts_with("userProperties:blender:")) { continue }
+            if l.o.custom != .All && !user { continue }
+        }
+        let short = if name.starts_with("userProperties:") { name[15..].clone() } else { name.clone() }
+        let .Some(v) = l.s.value(prim, name, 0.0) else { continue }
+        if prop_value(v) is .Some(x) { add_prop(mut out, formats.Prop { name: cut(short, 63), value: move x }) }
+    }
+    out
+}
+
+priv fn cut(name: str, most: u64) -> str { if name.len() <= most { name.clone() } else { name[..name.floor_char_boundary(most)].clone() } }
+
+/// A value as a custom property. Lists and matrices have none.
+pub fn prop_value(v: Value) -> Option<formats.Value> {
+    match v {
+        .Word { kind, array, items } => {
+            if array || items.is_empty() || kind == .PathExpression { return .None }
+            .Some(.Text(items[0].clone()))
+        },
+        .Number { kind, array, .. } => {
+            if array || kind.rows() > 0 || kind.is_quat() { return .None }
+            let x = v.number() ?? 0.0
+            match kind {
+                .Bool => .Some(.Bool(x != 0.0)),
+                .Int => .Some(.Int(x.to_i64())),
+                .Half | .Float | .Double => .Some(.Float(x)),
+                .Vec2i | .Vec3i | .Vec4i => .Some(.Ints([a.to_i64() for a in v.ints() ?? []])),
+                .UChar | .UInt | .Int64 | .UInt64 | .TimeCode => .None,
+                _ => .Some(.Floats(v.doubles() ?? [])),
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Gives objects their collections. The contents of an instance are in one that the scene does not show.
+priv fn Load.put_in_collections(mut l: Load, path: str) {
+    let base = if l.o.collection { "${l.claim("Collection", display_name(path))}" } else { "" }
+    for n in mut l.out.nodes { n.collection = base.clone() }
+    if l.homes.is_empty() && l.pools.is_empty() { return }
+    let own = l.claim("Collection", "prototypes")
+    let all = if base.is_empty() { own } else { "$base/$own" }
+    let homes: Vec<str> = []
+    for _ in 0..l.homes.len() { homes.push("$all/${l.claim("Collection", "proto")}") }
+    for i in 0..l.order.len() {
+        let r = l.readers[l.order[i]]
+        if r.what != .Instance { continue }
+        let .Some(p) = l.s.prims[r.prim].prototype else { continue }
+        for k in 0..homes.len() { if l.s.prototypes[k].prim == p { l.out.nodes[i].instance = homes[k].clone() } }
+    }
+    for k in 0..homes.len() { for r in l.homes[k].clone() { l.out.nodes[l.node_of[r].to_u64()].collection = homes[k].clone() } }
+    let placed: std.Set<u64> = std.Set.new()
+    for i in 0..l.order.len() {
+        let r = l.readers[l.order[i]]
+        if r.what != .Instancer { continue }
+        let goals = l.s.targets(r.prim, "prototypes", "targetPaths")
+        let around = "$all/${l.claim("Collection", l.s.prims[r.prim].name.clone())}"
+        let digits = "${goals.len()}".len()
+        for k in 0..goals.len() {
+            let number = "$k"
+            while number.len() < digits { number = "0$number" }
+            let into = "$around/${l.claim("Collection", "proto_$number")}"
+            for p in 0..l.pools.len() {
+                if l.pools[p].0 != goals[k] { continue }
+                for x in l.pools[p].1.clone() { if placed.insert(x) { l.out.nodes[l.node_of[x].to_u64()].collection = into.clone() } }
+            }
+        }
+        l.out.nodes[i].instance = around
+    }
+}
+
+/// `BLI_path_to_display_name`: without the extension, with spaces for underscores, and in title case when
+/// there is no capital.
+pub fn display_name(path: str) -> str {
+    let name = std.text.replace(formats.stem(formats.base_name(path)), "_", " ")
+    while name.starts_with(" ") { name = name[1..].clone() }
+    if std.text.ascii_lower_str(name) != name { return name }
+    let out: Vec<u8> = []
+    let start = true
+    for c in std.bytes.of_str(name) {
+        out.push(if start && c >= 'a' && c <= 'z' { c - 32 } else { c })
+        start = c == ' '
+    }
+    formats.text_of(out)
+}
