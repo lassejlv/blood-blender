@@ -115,6 +115,10 @@ SCENES["odd shapes"] = {
     "layer": {"select": ["House"], "active": "House"},
 }
 
+SCENES["uv maps"] = {**SCENES["odd shapes"], "data": SCENES["odd shapes"]["data"] + [{"kind": "Mesh", "name": "Plain", "mesh": "cube"}],
+                     "objects": SCENES["odd shapes"]["objects"] + [{"name": "Twin", "data": "Mesh/Plain", "props": at(0, 9, 0)}],
+                     "collections": [{"name": "Garden", "objects": ["House", "Door.L", "Twin"]}]}
+
 SOME = {"select": ["Door.L", "Shed"], "active": "Door.L"}
 HIDDEN = {"select": ["Knob"], "active": "Knob", "hide": ["Sun", "Shed", "House"]}
 AWAY = {"exclude": ["Garden"], "select": ["Shed"], "active": "Shed"}
@@ -267,6 +271,23 @@ op("marker.select_leftright", *[{"props": {"mode": m, "extend": e}, "set": AT[2]
 op("marker.delete", {}, {"props": {}, "before": [["marker.select_all", {"action": "INVERT"}]]}, **time)
 op("marker.rename", {"name": "Start"}, {}, {"props": {}, "before": [["marker.select_all", {"action": "DESELECT"}]], "refused": True}, **time)
 op("marker.make_links_scene", {"scene": "Other"}, {"props": {"scene": "Scene"}, "refused": True}, **time)
+
+
+# --- the operators written in Python ----------------------------------------------------------
+
+MIXED = {"select": ["House", "Knob", "Handle", "Camera"], "active": "Knob"}
+op("object.hide_render_clear_all", {"set": {n: {"hide_render": True} for n in ("House", "Camera", "Gone")}}, scene="two scenes")
+op("object.isolate_type_render", {"layer": SOME, "set": {"Door.L": {"hide_render": True}}}, {"layer": {"select": ["Sun"], "active": "Sun", "hide": ["Lamp.L"]}})
+op("object.transforms_to_deltas", *[{"props": {"mode": m, "reset_values": r}, "set": s} for m in ("ALL", "LOC", "ROT", "SCALE") for s, r in zip(SWING, (True, False, True, True))],
+   {"props": {"mode": "ALL"}, "layer": {"select": []}, "refused": True}, {"props": {"mode": "ROT"}, "set": SWING[1]})
+op("object.randomize_transform", *[{"props": {"random_seed": n, "use_delta": d, "loc": [1, 2, 3], "rot": [0.5, 1, 0.2], "scale": [2, 1.5, 3], "scale_even": e}, "layer": MIXED, "set": s}
+                                   for n, d, e, s in ((0, False, False, {}), (7, True, True, {}), (10000, False, True, SWING[1]), (3, True, False, SWING[2]), (4, False, False, SWING[2]))],
+   {"props": {"use_loc": False, "loc": [1, 1, 1], "rot": [1, 1, 1], "use_scale": False}, "layer": MIXED}, {"props": {"use_rot": False, "scale": [1, 1, 2]}, "layer": MIXED})
+op("object.align", *[{"props": {"align_mode": "OPT_%d" % m, "relative_to": "OPT_%d" % r, "align_axis": a, "bb_quality": q}, "layer": MIXED}
+                     for m in (1, 2, 3) for r in (1, 2, 3, 4) for a, q in ((["X", "Y", "Z"], True), (["Y"], False))], {"props": {"align_axis": ["X"]}, "layer": {"select": []}, "refused": True})
+op("object.join_uvs", {"layer": {"select": ["Head", "House", "Twin", "Shed"], "active": "House"}}, {"layer": {"select": ["Head", "House"], "active": "Head"}}, {"layer": {"select": ["Twin", "House"], "active": "House"}},
+   {"layer": {"select": ["Fence"], "active": "Fence"}, "refused": True}, scene="uv maps")
+op("object.make_dupli_face", {}, {"layer": {"select": ["House", "Shed", "Door.L", "Copies", "Copies 2", "Sign"], "active": "House", "collection": "Far"}}, {"layer": {"select": ["Fixed", "Knob", "Shed"]}})
 
 
 def main():

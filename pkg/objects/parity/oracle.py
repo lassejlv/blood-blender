@@ -17,6 +17,7 @@ properties that are compared for each kind of data-block. The port reads the sam
 In every value `"@Mesh/Cube"` is a data-block and `"#Collection/A"` its session uid.
 """
 import bpy
+from mathutils import Matrix
 
 import drivers
 import items
@@ -308,6 +309,8 @@ def run(name, props):
     made = {}
     for k, v in props.items():
         v = value(v)
+        if k == "matrix":
+            v = Matrix(v)
         made[k] = set(v) if isinstance(v, list) and v and isinstance(v[0], str) else v
     return getattr(getattr(bpy.ops, module), op)("EXEC_DEFAULT", **made)
 
