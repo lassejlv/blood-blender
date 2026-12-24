@@ -47,3 +47,18 @@ returns the original UTF-8 strings and projected anchors for the interface.
 The Linux driver uses wgpu-native 29 over Vulkan. Run the included GPU tests
 with `VIEWPORT_GPU_TEST=1 BLOOD_CC=clang-19 blood test pkg/viewport` on a
 machine with the driver installed. Pure tests do not require a display.
+
+## Picking
+
+`Picker.new(scene, view, .Edge).pick(.Click(point))` returns zero or one
+`Hit { object, index }` in bottom-left device pixels. Other domains are
+`.Object`, `.Vertex`, `.Face`; area gestures are `.Box(a,b)`, `.Circle(at,r)`
+and `.Lasso(path)`. Reuse the picker for a stroke until geometry, selection or
+the view changes. It projects geometry once, then rasterizes IDs and depth on
+the CPU only inside the queried rectangle. For individual solid object clicks
+on large scenes prefer `Renderer.object_at`.
+
+`PickOptions { through: true }` tests edit elements without occlusion. Object
+circle and lasso use origins and box selects all touched objects by default;
+`object_geometry: true` uses actual geometry instead. The 96 comparisons in
+`select_fixture_tests.blood` use exact IDs from Blender's live OpenGL window.
