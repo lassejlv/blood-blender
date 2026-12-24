@@ -77,7 +77,7 @@ static void boxes(Suite &s)
   s.tame("dist_squared_ray_to_aabb_v3", F { V3 p = g.v3(), d = g.n3(), a, b, r; box(g, a, b); float l; o.f(dist_squared_ray_to_aabb_v3_simple(p, d, a, b, r, &l)); o.v3(r); o.f(l); });
   s.tame("dist_squared_to_projected_aabb", F { M4 m = g.proj(); V2 win = {640.0f, 480.0f}; V2 mval; mval.x = g.range(0.0f, 640.0f); mval.y = g.range(0.0f, 480.0f);
     V3 a, b; box(g, a, b); DistProjectedAABBPrecalc pre; dist_squared_to_projected_aabb_precalc(&pre, m.m, win, mval);
-    o.v3(pre.ray_origin); o.v3(pre.ray_direction); o.v3(pre.ray_inv_dir); bool c[3]; o.f(dist_squared_to_projected_aabb(&pre, a, b, c)); for (bool x : c) o.i(x);
+    o.v3(pre.ray_origin); o.v3(pre.ray_direction); o.v3(pre.ray_inv_dir); bool c[3] = {true, true, true}; o.f(dist_squared_to_projected_aabb(&pre, a, b, c)); for (bool x : c) o.i(x);
     o.f(dist_squared_to_projected_aabb_simple(m.m, win, mval, a, b)); });
   s.exact("planes_from_projmat", F { M4 m = g.m4(); V4 p[6]; planes_from_projmat(m.m, p[0], p[1], p[2], p[3], p[4], p[5]); for (V4 &x : p) o.v4(x); });
 }
