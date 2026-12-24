@@ -48,8 +48,18 @@ def load(case, w):
     out = state(w, case.get("rig"))
     if case.get("decoded"):
         for o in bpy.context.scene.objects:
+            if o.type != "MESH" or "custom_normal" not in out["mesh " + o.name]["attributes"]:
+                continue
             out["mesh " + o.name]["attributes"].pop("custom_normal")
             out["normals " + o.name] = items.values([x for n in o.data.corner_normals for x in n.vector], w, 3)
+    if case.get("rig"):
+        # A flag that is off everywhere, or a slot that is 0, says the same as none.
+        for name, item in out.items():
+            for flag in ("sharp_face", "sharp_edge", "material_index") if name.startswith("mesh ") else ():
+                if flag in item["attributes"] and not items.load_array(item["attributes"][flag]["data"], w.folder).any():
+                    del item["attributes"][flag]
+    for name in case.get("leave_out", ()):
+        del out[name]
     return out
 
 
@@ -131,6 +141,8 @@ def curve(o, out, w):
 
 def shown(v):
     """A custom property as text, the same way parity.blood writes one."""
+    if isinstance(v, bpy.types.ID):
+        return v.name
     if hasattr(v, "to_dict"):
         v = v.to_dict()
     if hasattr(v, "to_list"):
@@ -147,7 +159,8 @@ def shown(v):
 
 
 def own_props(kind, owner):
-    return ["%s %s = %s" % (kind, k, shown(owner[k])) for k in sorted(owner.keys()) if not k.startswith("gltf2")]
+    return ["%s %s = %s" % (kind, k, shown(owner[k])) for k in sorted(owner.keys())
+            if not k.startswith("gltf2") and k != "blender_object_data" and owner[k] is not None]
 
 
 def rigged(o, out, w):
@@ -223,7 +236,8 @@ def look(d, m, out, w):
     v.append(0 if far == "inf" else 1 / far)
     lines = ["double sided %d unlit %d mask %d colour %s" % (m["double_sided"], m.get("unlit", False), m.get("alpha_mode") == "Mask", m.get("vertex_color", ""))]
     for t in sorted(m["textures"], key=lambda t: (t["input"], t.get("channel", ""))):
-        image = os.path.basename(d.images[t["image"]].filepath) or d.images[t["image"]].name
+        image = d.images[t["image"]]
+        image = image.name if image.packed_file else os.path.basename(image.filepath)
         lines.append("%s from %s %s uv %s wrap %s %s nearest %d" % (t["input"], image, t["channel"], t.get("uv", ""), t["wrap_x"], t["wrap_y"], t["nearest"]))
         f = t.get("factor", [1, 1, 1])
         v += [*t.get("location", [0] * 3), *t.get("rotation", [0] * 3), *t.get("scale", [1] * 3), *(f[:3] if len(f) > 2 else [f[0]] * 3)]
