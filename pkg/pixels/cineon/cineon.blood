@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Kodak Cineon (.cin). DPX has its own folder: since Blender 5.x it goes through OpenImageIO.
+// Ported from Blender 5.3.1: source/blender/imbuf/intern/cineon/cineonlib.cc, logImageCore.cc,
+// logmemfile.cc and cineon_dpx.cc. Copyright 1999-2001 David Hodson.
+
+namespace pixels.cineon
+
+const HEADER: u64 = 2048
+/// What the port of an undefined float is compared with: the bits as a number, a slip of the original.
+const UNDEFINED: f32 = 2139095040.0
+
+@derive(Copy)
+priv struct Element {
+    depth: u64
+    bits: u64
+    /// 0 packed, 1 filled with the padding at the low end of a word, 2 at the high end.
+    packing: u8
+    offset: u64
+    low: u32
+    high: u32
+    high_quantity: f32
+    /// The largest sample.
+    max: f32
+}
+
+/// How logarithmic samples become light. Blender always uses these: 95 and 685 of 1023, scaled to the
+/// bits of the file, and 1.7.
+@derive(Copy)
+pub struct Film {
+    pub black: f32 = 95.0
+    pub white: f32 = 685.0
+    pub gamma: f32 = 1.7
+}
+
+pub fn is_cineon(b: [u8]) -> bool {
+    b.len() >= 4 && (b[0..4] == [0x80u8, 0x2a, 0x5f, 0xd7] || b[0..4] == [0xd7u8, 0x5f, 0x2a, 0x80])
+}
+
+@inline(always)
+priv fn u32_at(b: [u8], at: u64, msb: bool) -> u32 {
+    if msb { pixels.raster.u32_be(b, at) } else { pixels.raster.u32_le(b, at) }
+}
+
+@inline(always)
+priv fn u16_at(b: [u8], at: u64, msb: bool) -> u16 {
+    if msb { pixels.raster.u16_be(b, at) } else { pixels.raster.u16_le(b, at) }
+}
+
+/// Bytes of a row of `n` samples.
+priv fn row_length(n: u64, bits: u64, packing: u8) -> Option<u64> {
+    match bits {
+        1 => .Some((n - 1) / 32 * 4 + 4),
+        8 => .Some((n - 1) / 4 * 4 + 4),
+        10 => .Some(if packing == 0 { (n * 10 - 1) / 32 * 4 + 4 } else { (n - 1) / 3 * 4 + 4 }),
+        12 => .Some(if packing == 0 { (n * 12 - 1) / 32 * 4 + 4 } else { n * 2 }),
+        16 => .Some(n * 2),
+        _ => .None,
+    }
+}
+
+/// The samples of one element as floats, 1 for the largest.
+priv fn samples(b: [u8], e: Element, w: u64, h: u64, msb: bool) -> Vec<f32> fails { pixels.raster.Error } {
+    let n = w * e.depth
+    let .Some(stride) = row_length(n, e.bits, e.packing) else { fail .Unsupported("Cineon with these bits a sample") }
+    let need = if e.bits == 8 { (h - 1) * stride + n } else { h * stride }
+    if e.offset > b.len() || b.len() - e.offset < need { fail .Truncated }
+    let out: Vec<f32> = Vec.filled(n * h, 0.0)
+    for y in 0..h {
+        let at = e.offset + y * stride
+        let to = y * n
+        if e.bits == 8 {
+            for x in 0..n { out[to + x] = b[at + x].to_f32() / 255.0 }
+        } else if e.bits == 16 {
+            for x in 0..n { out[to + x] = u16_at(b, at + 2 * x, msb).to_f32() / 65535.0 }
+        } else if e.bits == 1 {
+            for x in 0..w { out[to + x] = (u32_at(b, at + x / 32 * 4, msb) >> (x % 32).to_u8() & 1).to_f32() }
+        } else if e.packing == 0 {
+            let mask = (1u32 << e.bits.to_u8()) - 1
+            for x in 0..n {
+                let bit = x * e.bits
+                let k = at + bit / 32 * 4
+                let shift = (bit % 32).to_u32()
+                let v = u32_at(b, k, msb) >> shift.to_u8()
+                if shift + e.bits.to_u32() > 32 { v |= u32_at(b, k + 4, msb) << (32 - shift).to_u8() }
+                out[to + x] = (v & mask).to_f32() / e.max
+            }
+        } else if e.bits == 10 {
+            let first: u32 = if e.packing == 1 { 22 } else { 20 }
+            for x in 0..n {
+                let shift = first - (x % 3).to_u32() * 10
+                out[to + x] = (u32_at(b, at + x / 3 * 4, msb) >> shift.to_u8() & 1023).to_f32() / 1023.0
+            }
+        } else {
+            for x in 0..n {
+                let v = u16_at(b, at + 2 * x, msb)
+                out[to + x] = (if e.packing == 1 { v >> 4 } else { v }).to_f32() / 4095.0
+            }
+        }
+    }
+    out
+}
+
+/// The place in a table of `max + 1` entries.
+@inline(always)
+priv fn index(x: f32, max: f32) -> u64 {
+    if !(x >= 0.0) { return 0 }
+    if x > 1.0 - 0.5 / max { return max.to_u64() }
+    (max * x + 0.5).to_u64()
+}
+
+priv fn pow(x: f32, y: f32) -> f32 { std.f64.pow(x.to_f64(), y.to_f64()).to_f32() }
+
+const FILM_GAMMA: f32 = 0.6
+
+priv fn gain_of(film: Film, step: f32, max: f32) -> f32 {
+    max / (1.0 - pow(10.0, (film.black - film.white) * step / FILM_GAMMA * film.gamma / 1.7))
+}
+
+/// From the density of a printing negative to light, as a table over the samples.
+pub fn log_to_lin(film: Film, high_quantity: f32, max: f32) -> Vec<f32> {
+    let step = high_quantity / max
+    let gain = gain_of(film, step, max)
+    let offset = gain - max
+    let knee_offset = pow(10.0, (film.white - film.white) * step / FILM_GAMMA * film.gamma / 1.7) * gain - offset
+    let knee_gain = max - knee_offset
+    let out: Vec<f32> = []
+    for i in 0..max.to_u64() + 1 {
+        let x = i.to_f32()
+        out.push(if x < film.black {
+            0.0
+        } else if x > film.white {
+            (knee_gain + knee_offset) / max
+        } else {
+            (pow(10.0, (x - film.white) * step / FILM_GAMMA * film.gamma / 1.7) * gain - offset) / max
+        })
+    }
+    out
+}
+
+/// The way back.
+pub fn lin_to_log(film: Film, high_quantity: f32, max: f32) -> Vec<f32> {
+    let step = high_quantity / max
+    let gain = gain_of(film, step, max)
+    let offset = gain - max
+    let out: Vec<f32> = []
+    for i in 0..max.to_u64() + 1 {
+        let light = pow((i.to_f32() + offset) / gain, 1.7 / film.gamma)
+        out.push((film.white + std.f64.log10(light.to_f64()).to_f32() / (step / FILM_GAMMA)) / max)
+    }
+    out
+}
+
+pub fn srgb_to_lin(max: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..max.to_u64() + 1 {
+        let c = i.to_f32() / max
+        out.push(if c < 0.04045 { c * (1.0 / 12.92) } else { pow((c + 0.055) * (1.0 / 1.055), 2.4) })
+    }
+    out
+}
+
+pub fn lin_to_srgb(max: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..max.to_u64() + 1 {
+        let c = i.to_f32() / max
+        out.push(if c < 0.0031308 { c * 12.92 } else { 1.055 * pow(c, 1.0 / 2.4) - 0.055 })
+    }
+    out
+}
+
+/// Reads a Cineon file of 1, 8, 10, 12 or 16 bits, packed or filled, in either byte order: grey, or RGB
+/// interleaved or in three planes. Grey gives one channel and colour three; the values are scene linear
+/// Rec.709, and Blender adds an alpha of 1 that counts as premultiplied.
+pub fn read(b: [u8]) -> pixels.raster.Image fails { pixels.raster.Error } {
+    if !is_cineon(b) { fail .NotThisFormat }
+    if b.len() < HEADER { fail .Truncated }
+    let msb = b[0] == 0x80
+    let w = u32_at(b, 200, msb).to_u64()
+    let h = u32_at(b, 204, msb).to_u64()
+    let depth = b[193].to_u64()
+    let layout = b[680]
+    if layout != 0 && layout != 2 { fail .Unsupported("Cineon interleaved by line") }
+    if depth != 1 && depth != 3 { fail .Unsupported("Cineon with these channels") }
+    let packing: u8 = match b[681] { 0 => 0, 5 => 1, 6 => 2, _ => fail .Unsupported("this Cineon packing") }
+    let count = pixels.raster.sample_count(w, h, depth, 4)?
+    if count / 32 > b.len() { fail .Truncated }
+    let offset = u32_at(b, 4, msb).to_u64()
+    let planes: u64 = if layout == 2 { depth } else { 1 }
+    let elements: Vec<Element> = []
+    for i in 0..planes {
+        let at = 196 + i * 28
+        let bits = b[at + 2].to_u64()
+        let each = depth / planes
+        let .Some(stride) = row_length(w * each, bits, packing) else { fail .Unsupported("Cineon with these bits a sample") }
+        let max = ((1u64 << bits.to_u8()) - 1).to_f32()
+        let low = u32_at(b, at + 12, msb)
+        let high = u32_at(b, at + 20, msb)
+        let quantity = std.f32.from_bits(u32_at(b, at + 24, msb))
+        if quantity == UNDEFINED || quantity.is_nan() { quantity = if depth == 1 { max } else { 2.048 } }
+        elements.push(Element {
+            depth: each, bits, packing, offset, max, low: if low == std.u32.MAX { 0 } else { low },
+            high: if high == std.u32.MAX { max.to_u32() } else { high }, high_quantity: quantity,
+        })
+        offset += h * stride
+    }
+    let e = elements[0]
+    let to_lin = srgb_to_lin(e.max)
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    let n = w * depth
+    if depth == 1 {
+        let low = e.low.to_f32() / e.max
+        let scale = 1.0 / (e.high.to_f32() / e.max - low)
+        let d = samples(b, e, w, h, msb)?
+        for y in 0..h {
+            for x in 0..w {
+                let v = (d[(h - 1 - y) * w + x] - low) * scale
+                out[y * w + x] = to_lin[index(if v > 1.0 { 1.0 } else { v }, e.max)]
+            }
+        }
+    } else {
+        let film = Film { black: 95.0 / 1023.0 * e.max, white: 685.0 / 1023.0 * e.max }
+        let table = log_to_lin(film, e.high_quantity, e.max)
+        for x in mut table { x = to_lin[index(x, e.max)] }
+        for i in 0..planes {
+            let d = samples(b, elements[i], w, h, msb)?
+            for y in 0..h {
+                let from = (h - 1 - y) * w * (depth / planes)
+                if planes == 1 {
+                    for x in 0..n { out[y * n + x] = table[index(d[from + x], e.max)] }
+                } else {
+                    for x in 0..w { out[y * n + x * 3 + i] = table[index(d[from + x], e.max)] }
+                }
+            }
+        }
+    }
+    pixels.raster.Image {
+        samples: .Float(pixels.Buffer.from_data(w, h, depth, move out)), premultiplied: true, linear: true
+    }
+}
+
+pub struct Options {
+    /// The name without its folder, as Blender stores it in the header.
+    pub file_name: str = ""
+    /// `2026:12:24` and `17:30:00CET`, local time. Blender always writes the present moment.
+    pub date: str = ""
+    pub time: str = ""
+    /// False for pixels that are display values already: Blender's byte images.
+    pub linear: bool = true
+}
+
+priv fn put_text(mut out: Vec<u8>, at: u64, s: str, size: u64) {
+    for i in 0..std.num.min(s.len(), size - 1) { out[at + i] = s.byte(i) }
+}
+
+/// Writes the first three channels as Blender does, which is the only kind it writes: 10-bit printing
+/// density, big endian, three samples to a word. An alpha is left out without a trace.
+pub fn write(image: pixels.Buffer, options: Options) -> Vec<u8> fails { pixels.raster.Error } {
+    let w = image.w
+    let h = image.h
+    let c = image.channels
+    if c < 3 { fail .Unsupported("Blender writes Cineon from RGB and RGBA only") }
+    if w == 0 || h == 0 { fail .Malformed("an image without pixels") }
+    if w > 1 << 24 || h > 1 << 24 || w * h > (1 << 32) / 4 - HEADER { fail .TooLarge }
+    let film = Film {}
+    let table = lin_to_log(film, 2.048, 1023.0)
+    let to_srgb = lin_to_srgb(1023.0)
+    let codes: Vec<u32> = []
+    for i in 0u64..1024 {
+        let v = if options.linear { table[index(to_srgb[i], 1023.0)] } else { table[i] }
+        codes.push(index(v, 1023.0).to_u32())
+    }
+    let out: Vec<u8> = Vec.filled(HEADER + w * h * 4, 0)
+    out.put_u32_be(0, 0x802a_5fd7)
+    out.put_u32_be(4, 2048)
+    out.put_u32_be(8, 1024)
+    out.put_u32_be(20, (HEADER + w * h * 4).to_u32())
+    put_text(mut out, 24, "v4.5", 8)
+    put_text(mut out, 32, options.file_name, 100)
+    put_text(mut out, 132, options.date, 12)
+    put_text(mut out, 144, options.time, 12)
+    out[193] = 3
+    for i in 0u64..3 {
+        let at = 196 + i * 28
+        out[at + 1] = i.to_u8()
+        out[at + 2] = 10
+        out.put_u32_be(at + 4, w.to_u32())
+        out.put_u32_be(at + 8, h.to_u32())
+        out.put_u32_be(at + 20, 1023)
+        out.put_u32_be(at + 24, (2.048f32).to_bits())
+    }
+    put_text(mut out, 452, "Blender", 200)
+    out[681] = 5
+    for y in 0..h {
+        let row = image.row(h - 1 - y)
+        for x in 0..w {
+            let r = codes[index(row[x * c], 1023.0)]
+            let g = codes[index(row[x * c + 1], 1023.0)]
+            let b = codes[index(row[x * c + 2], 1023.0)]
+            out.put_u32_be(HEADER + (y * w + x) * 4, r << 22 | g << 12 | b << 2)
+        }
+    }
+    out
+}
