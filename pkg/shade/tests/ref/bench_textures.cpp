@@ -5,8 +5,14 @@
 #include "cycles_ref.h"
 #include <chrono>
 
+/* Only the names that contain the argument of the program run. */
+static const char *filter = "";
+
 template<typename F> static void bench(const char *name, F f)
 {
+  if (!strstr(name, filter)) {
+    return;
+  }
   double best = 1e30;
   volatile float sink;
   for (int sample = 0; sample < 9; sample++) {
@@ -142,8 +148,11 @@ static void bench_voronoi(const char *name, const Voronoi v)
   });
 }
 
-int main()
+int main(int argc, char **argv)
 {
+  if (argc > 1) {
+    filter = argv[1];
+  }
   bench("perlin_1d", [](float x) { return perlin_1d(x); });
   bench("perlin_2d", [](float x) { return perlin_2d(x, x * 0.7f); });
   bench("perlin_3d", [](float x) { return perlin_3d(x, x * 0.7f, x * 1.3f); });
