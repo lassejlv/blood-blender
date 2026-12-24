@@ -33,8 +33,10 @@ def photo(w, h):
 
 if __name__ == "__main__":
     c = comp.Cases()
-    noise, scene = comp.noise(64, 48, 1), photo(96, 64)
-    c.want("noise_64x48", c.image(noise))
-    c.want("photo_96x64", c.image(scene))
+    images = {"noise_64x48": comp.noise(64, 48, 1), "photo_96x64": photo(96, 64), "photo_48x32": photo(48, 32),
+              "noise_40x30": comp.noise(40, 30, 1), "wild_45x31": comp.noise(45, 31, 2, -1, 3)}
+    for name, a in images.items():
+        c.want(name, c.image(a))
     got = c.run("")
-    assert np.array_equal(got["noise_64x48"], noise) and np.array_equal(got["photo_96x64"], scene)
+    for name, a in images.items():
+        assert np.array_equal(got[name], a), name
