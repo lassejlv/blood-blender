@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One update of an iTaSC scene.
+//! Ported from intern/itasc `Scene.cpp` and the control half of `Armature.cpp`.
+namespace anim
+
+/// A target object, and where the end effector rests.
+priv struct ItascGoal {
+    constraint: u64,
+    /// Index into the channels of the scene.
+    channel: u64,
+    /// The end of the bone at rest, seen from the base of the tree.
+    rest: [[f32; 4]; 4],
+    mover: ItascMover,
+    /// Index of its task, -1 when nothing is controlled.
+    task: i32 = -1,
+}
+
+/// `Scene`, with the part of `IK_Scene` that goes with it.
+priv struct ItascScene {
+    channels: Vec<ItascChannelBone>,
+    arm: ItascArmature,
+    base: ItascMover,
+    /// Where the base is in the space of the armature object, and in the world.
+    base_frame: ItascFrame,
+    base_world: [[f32; 4]; 4],
+    goals: Vec<ItascGoal>,
+    tasks: Vec<ItascTask>,
+    /// The pole target in the world and the angle, when there is one.
+    pole: Option<([f32; 3], f32)>,
+    /// The base moves before the target does. Blender goes through its objects by name.
+    base_first: bool,
+    scale: f32,
+    damper: ItascDamper,
+    min_step: f64,
+    max_step: f64,
+    /// A row for each output and a column for each joint.
+    matrix: Vec<f64>,
+    ydot: Vec<f64>,
+    wy: Vec<f64>,
+    wq: Vec<f64>,
+}
+
+priv fn itasc_effector_pose(s: ItascScene, k: u64) -> ItascFrame { itasc_join(s.base.pose, s.arm.effectors[s.tasks[k].effector].pose) }
+/// `getConstraintPose`
+priv fn itasc_task_pose(s: ItascScene, k: u64) -> ItascFrame {
+    let end = itasc_effector_pose(s, k)
+    let target = s.goals[s.tasks[k].target].mover.pose
+    if s.tasks[k].from_target { itasc_join(itasc_invert(target), end) } else { itasc_join(itasc_invert(end), target) }
+}
+
+/// `updateControlOutput` of the armature.
+priv fn itasc_arm_control(mut a: ItascArmature, time: ItascTime) {
+    if !time.substep && !time.reiterate && time.interpolate && a.cache.on {
+        if itasc_previous(a.cache, time.cache_time) is .Some(t) {
+            if t != a.cached_at {
+                let v = itasc_cached(a.cache, t)
+                for i in 0..v.len() { a.q[i] = v[i] }
+                a.cached_at = t
+                itasc_update_armature(mut a)
+            }
+        }
+    }
+    if !time.substep {
+        for i in 0..a.q.len() { a.old_q[i] = a.q[i] }
+        for e in mut a.effectors { e.old = e.pose }
+    }
+    for j in mut a.angles { j.locked = false }
+}
+priv fn itasc_arm_push(mut a: ItascArmature, time: ItascTime) {
+    if time.substep || !time.cache || !a.cache.on { return }
+    itasc_store_changed(mut a.cache, time.cache_time, a.q)
+    a.cached_at = time.cache_time
+}
+
+priv fn itasc_move_goals(mut s: ItascScene, time: ItascTime) {
+    for g in mut s.goals {
+        let found = time.reiterate || itasc_mover_pop(mut g.mover, time.cache_time)
+        itasc_mover_aim(mut g.mover, time, found)
+    }
+}
+priv fn itasc_move_base(mut s: ItascScene, time: ItascTime) {
+    let found = time.reiterate || itasc_mover_pop(mut s.base, time.cache_time)
+    if !time.reiterate { itasc_aim_base(mut s) }
+    itasc_mover_aim(mut s.base, time, found)
+}
+/// The pole half of `base_callback`: turns the base so that the chain points its pole axis at the pole.
+priv fn itasc_aim_base(mut s: ItascScene) {
+    s.base.next = itasc_frame_of(s.base_world)
+    let .Some(pole) = s.pole else { return }
+    let inv = invert_m4(s.base_world)
+    let goal = ik_from_f32(col(mul_m4(inv, itasc_to_m4(s.goals[0].mover.pose)), 3))
+    let pole_at = ik_from_f32(col(mul_m4(inv, loc_m4(pole.0)), 3))
+    let end = s.arm.effectors[s.tasks[s.goals[0].task.to_u64()].effector].pose.p
+    let tail = s.channels[0].tail
+    let root = itasc_pose_from(s.arm.segments, s.arm.q, tail, -1)
+    let from = ik_sub(root.p, ik_scale(root.m[1], itasc_bone_length(s.arm, tail)))
+    let dir = itasc_unit(ik_sub(end, from))
+    let pole_dir = itasc_unit(ik_sub(goal, from))
+    let pole_up = itasc_unit(ik_sub(pole_at, from))
+    let a = pole.1.to_f64()
+    let up = ik_add(ik_scale(root.m[0], std.f64.cos(a)), ik_scale(root.m[2], std.f64.sin(a)))
+    let x = itasc_unit(ik_cross(dir, up))
+    let have: [[f64; 3]; 3] = [x, itasc_unit(ik_cross(x, dir)), ik_neg(dir)]
+    let px = itasc_unit(ik_cross(pole_dir, pole_up))
+    let want: [[f64; 3]; 3] = [px, itasc_unit(ik_cross(px, pole_dir)), ik_neg(pole_dir)]
+    let turn = itasc_mul(want, ik_transpose(have))
+    s.base.next.m = itasc_mul(s.base.next.m, turn)
+    s.base_frame.m = itasc_mul(s.base_frame.m, turn)
+}
+/// Length of the bone that ends with a segment, in world units.
+priv fn itasc_bone_length(a: ItascArmature, tail: i32) -> f64 {
+    let t = a.segments[tail.to_u64()]
+    if t.joint == .TransY { a.q[t.q] } else { t.tip.p[1] }
+}
+
+/// Writes the rows of one task: its outputs, weights, and what the joints do to them.
+priv fn itasc_task_rows(mut s: ItascScene, k: u64, c: IkConstraint, feedback: f64, time: ItascTime) {
+    let goal = s.tasks[k].target
+    if s.base.updated || s.arm.updated || s.goals[goal].mover.updated {
+        let pose = itasc_task_pose(s, k)
+        itasc_task_start(mut s.tasks[k], pose)
+    }
+    itasc_task_control(mut s.tasks[k], c, feedback, time)
+    let flip = s.tasks[k].from_target
+    let at = if flip { s.goals[goal].mover.pose } else { itasc_effector_pose(s, k) }
+    itasc_task_invert(mut s.tasks[k], at)
+    let sign: f64 = if flip { -1.0 } else { 1.0 }
+    let rows = s.ydot.len()
+    let e = s.tasks[k].effector
+    let base = s.base.pose
+    for j in 0..s.arm.q.len() {
+        let t = itasc_get_twist(s.arm.effectors[e].jacobian, j)
+        t = itasc_move_twist(base, if flip { ItascTwist { vel: ik_neg(t.vel), rot: ik_neg(t.rot) } } else { t })
+        itasc_put_twist(mut s.tasks[k].jq, j, t)
+        for i in 0..s.tasks[k].outputs.len() {
+            let o = s.tasks[k].outputs[i]
+            let x: f64 = 0.0
+            for n in 0..3u64 { x += s.tasks[k].inverse[n * 6 + o] * t.vel[n] }
+            for n in 0..3u64 { x += s.tasks[k].inverse[(n + 3) * 6 + o] * t.rot[n] }
+            s.matrix[j * rows + s.tasks[k].row + i] = 0.0 - x
+        }
+    }
+    for i in 0..s.tasks[k].outputs.len() {
+        let o = s.tasks[k].outputs[i]
+        let r = s.tasks[k].row + i
+        let part: u64 = if s.tasks[k].kind == .CopyPose && o > 2 { 1 } else { 0 }
+        if !time.substep || s.tasks[k].kind == .Distance { s.wy[r] = s.tasks[k].alpha[part] }
+        let row: [f64; 6] = [0.0; 6]
+        for n in 0..6u64 { row[n] = s.tasks[k].inverse[n * 6 + o] }
+        let push = itasc_mover_effect(s.base, row, sign, 0.0)
+        s.ydot[r] = s.tasks[k].ydot[i] + itasc_mover_effect(s.goals[goal].mover, row, -sign, push)
+    }
+}
+/// How fast the joints of a constraint move, which limits the length of the step.
+priv fn itasc_task_velocity(mut s: ItascScene, k: u64) {
+    let sign: f64 = if s.tasks[k].from_target { -1.0 } else { 1.0 }
+    let vel = IK_ZERO3
+    let rot = IK_ZERO3
+    for j in 0..s.arm.q.len() {
+        let t = itasc_get_twist(s.tasks[k].jq, j)
+        vel = ik_add(vel, ik_scale(t.vel, s.arm.qdot[j]))
+        rot = ik_add(rot, ik_scale(t.rot, s.arm.qdot[j]))
+    }
+    let b = itasc_mover_twist(s.base, sign)
+    let g = itasc_mover_twist(s.goals[s.tasks[k].target].mover, -sign)
+    vel = ik_add(ik_add(vel, b.vel), g.vel)
+    rot = ik_add(ik_add(rot, b.rot), g.rot)
+    for r in 0..6u64 {
+        let x: f64 = 0.0
+        for n in 0..3u64 { x += s.tasks[k].inverse[n * 6 + r] * -vel[n] }
+        for n in 0..3u64 { x += s.tasks[k].inverse[(n + 3) * 6 + r] * -rot[n] }
+        s.tasks[k].chidot[r] = x
+    }
+}
+
+/// The longest step that keeps every joint within 0.52 radians or units (`getMaxTimestep`).
+priv fn itasc_max_step(s: ItascScene, step: f64) -> f64 {
+    let r = step
+    let m: f64 = 0.0
+    for x in s.arm.qdot { m = ik_max(m, ik_abs(x)) }
+    if r * m > 0.52 { r = 0.52 / m }
+    for t in s.tasks {
+        m = 0.0
+        for i in (if t.kind == .CopyPose { 3u64 } else { 0u64 })..6 { m = ik_max(m, ik_abs(t.chidot[i])) }
+        if r * m > 0.52 { r = 0.52 / m }
+    }
+    r
+}
+
+/// `Scene::update` over `time.step` seconds in `steps` steps, 0 for as many as it takes. A step of no
+/// length only fills the cache. False when the solver failed.
+priv fn itasc_update(mut s: ItascScene, constraints: [IkConstraint], feedback: f64, whole: ItascTime, steps: i32) -> bool {
+    let time = whole
+    if time.step == 0.0 {
+        itasc_arm_push(mut s.arm, time)
+        itasc_mover_push(mut s.base, time)
+        for g in mut s.goals { itasc_mover_push(mut g.mover, time) }
+        for t in mut s.tasks { if time.cache { itasc_task_push(mut t, time.cache_time) } }
+        return true
+    }
+    let n = if steps < 1 { 1 } else { steps }
+    let step = whole.step / n.to_f64()
+    let left = whole.step
+    while n > 0 {
+        itasc_arm_control(mut s.arm, time)
+        if !time.substep {
+            if s.base_first { itasc_move_base(mut s, time) }
+            itasc_move_goals(mut s, time)
+            if !s.base_first { itasc_move_base(mut s, time) }
+        }
+        for j in 0..s.wq.len() { s.wq[j] = s.arm.weights[j] }
+        let r: u64 = 0
+        for h in s.arm.holds {
+            for i in 0..h.n {
+                s.wy[r] = h.alpha
+                s.ydot[r] = h.feedback * (h.at[i] - s.arm.q[h.q + i])
+                r += 1
+            }
+        }
+        for k in 0..s.tasks.len() {
+            let c = s.goals[s.tasks[k].target].constraint
+            itasc_task_rows(mut s, k, constraints[c], feedback, time)
+        }
+        let .Some(gap) = itasc_damp(mut s.damper, s.matrix, s.wy, s.ydot, s.wq, mut s.arm.qdot) else { return false }
+        for k in 0..s.tasks.len() { itasc_task_velocity(mut s, k) }
+
+        if steps == 0 {
+            step = left
+            let longest = ik_max(gap * s.max_step, s.min_step)
+            if step > longest { step = longest }
+            step = itasc_max_step(s, step)
+            let parts = 2.0 * std.f64.floor(whole.step / 2.0 / step - 0.66666)
+            step = if parts < 0.0 { whole.step } else { whole.step / (2.0 + parts) }
+            if step >= left - s.min_step / 2.0 {
+                step = left
+                n = 1
+                left = 0.0
+            } else {
+                n = 2
+                left -= step
+            }
+        }
+        time.substep = n > 1
+        time.step = step
+        while itasc_move_joints(mut s.arm, step, s.matrix, mut s.ydot, mut s.wq) == .Again {
+            if itasc_damp(mut s.damper, s.matrix, s.wy, s.ydot, s.wq, mut s.arm.qdot) is .None { return false }
+        }
+
+        for i in 0..s.arm.q.len() { s.arm.q[i] = s.arm.new_q[i] }
+        itasc_arm_push(mut s.arm, time)
+        itasc_update_armature(mut s.arm)
+        s.arm.updated = false
+        itasc_mover_step(mut s.base, time)
+        for g in mut s.goals { itasc_mover_step(mut g.mover, time) }
+        for k in 0..s.tasks.len() {
+            let pose = itasc_task_pose(s, k)
+            itasc_task_follow(mut s.tasks[k], pose, step)
+            if s.tasks[k].kind == .Distance && time.interpolate {
+                if time.substep {
+                    s.tasks[k].yd = ik_max(s.tasks[k].yd + s.tasks[k].yddot * step, ITASC_EPSILON)
+                } else {
+                    s.tasks[k].yd = s.tasks[k].next_yd
+                    s.tasks[k].yddot = 0.0
+                }
+            }
+            if !time.substep && time.cache { itasc_task_push(mut s.tasks[k], time.cache_time) }
+        }
+        n -= 1
+    }
+    true
+}

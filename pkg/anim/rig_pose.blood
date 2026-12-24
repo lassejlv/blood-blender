@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A whole rig: bones, their constraints, the IK solvers and B-Bones, in the order Blender's
+//! dependency graph runs them. The order is worked out once, in a `RigPlan`.
+//! Ported from depsgraph `deg_builder_relations_rig.cc` and the evaluation callbacks of blenkernel
+//! `armature_update.cc`.
+namespace anim
+
+/// Which targets of a constraint are bones of the rig itself. Those are filled in while the rig is
+/// evaluated; the document fills in the others in `ConstraintInput`.
+@derive(Eq, Show)
+pub struct RigLink {
+    /// For each target of the input the bone it is, -1 for none. The second target of an IK
+    /// constraint is its pole.
+    targets: Vec<i32> = [],
+    /// The bone of the custom space.
+    space: i32 = -1,
+    /// Spline IK: index into the curves of the rig.
+    curve: i32 = -1,
+}
+
+/// The constraints of one bone, with an input and a link for each.
+pub struct RigStack { stack: Vec<Constraint> = [], inputs: Vec<ConstraintInput> = [], links: Vec<RigLink> = [] }
+
+pub struct Rig {
+    object: ConstraintObject = ConstraintObject {},
+    bones: Vec<Bone>,
+    /// One for each bone.
+    constraints: Vec<RigStack>,
+    curves: Vec<SplineIkCurve> = [],
+}
+
+@derive(Copy, Eq, Show)
+enum RigStep {
+    /// A bone from its parent, with its constraints.
+    Bone(u64),
+    /// The IK trees that start at this bone, with all their bones.
+    Ik(u64),
+    /// A Spline IK chain, with all its bones.
+    Spline(u64),
+    /// Nothing moves this bone any more.
+    Done(u64),
+    Bbone(u64),
+}
+
+/// Where the constraint of an IK or Spline IK chain is.
+@derive(Copy, Eq, Show)
+struct RigPlace { bone: u64, at: u64 }
+
+/// The order of a rig. Make it again after bones, constraints, targets or chain lengths changed.
+/// Influence and the other settings may change from frame to frame, but the influence of an IK or
+/// Spline IK constraint may not go to or come from 0.
+pub struct RigPlan {
+    steps: Vec<RigStep>,
+    ik: Vec<IkConstraint>,
+    ik_places: Vec<RigPlace>,
+    trees: Vec<IkTree>,
+    splines: Vec<SplineIkConstraint>,
+    spline_places: Vec<RigPlace>,
+    chains: Vec<SplineIkTree>,
+    solved: Vec<bool>,
+}
+
+priv struct RigUnit { step: RigStep, bones: Vec<u64> }
+
+/// Puts the steps of a rig in order.
+priv struct RigOrder {
+    units: Vec<RigUnit>,
+    /// The units that move each bone.
+    of_bone: Vec<Vec<u64>>,
+    left: Vec<u64>,
+    /// 0 for a unit that is not in the order yet, 1 while the ones before it are added, 2 after.
+    state: Vec<u8>,
+    bbone_done: Vec<bool>,
+    steps: Vec<RigStep> = [],
+}
+
+pub fn RigPlan.new(rig: Rig, channels: [PoseChannel]) -> RigPlan {
+    let n = rig.bones.len()
+    let ik: Vec<IkConstraint> = []
+    let ik_places: Vec<RigPlace> = []
+    let splines: Vec<SplineIkConstraint> = []
+    let spline_places: Vec<RigPlace> = []
+    for b in 0..n {
+        for at in 0..rig.constraints[b].stack.len() {
+            let c = rig.constraints[b].stack.view_of()[at]
+            if c.kind is .Kinematic(k) {
+                ik.push(rig_ik_settings(c, k, b, rig.constraints[b].inputs[at].targets.len()))
+                ik_places.push(RigPlace { bone: b, at })
+            }
+            if c.kind is .SplineIk(k) {
+                splines.push(rig_spline_settings(c, k, b, rig.constraints[b].links[at].curve))
+                spline_places.push(RigPlace { bone: b, at })
+            }
+        }
+    }
+    let trees = ik_trees(rig.bones, ik)
+    let chains = spline_ik_trees(rig.bones, mut splines, rig.curves)
+    let order = RigOrder { units: [], of_bone: [], left: Vec.filled(n, 0), state: [], bbone_done: Vec.filled(n, false) }
+    for _ in 0..n { order.of_bone.push([]) }
+    for t in 0..trees.len() {
+        let first = trees[t].bones[0]
+        let known = false
+        for u in mut order.units {
+            if u.step != RigStep.Ik(first) { continue }
+            known = true
+            for x in trees[t].bones { if !u.bones.contains(x) { u.bones.push(x) } }
+        }
+        if !known { order.units.push(RigUnit { step: .Ik(first), bones: trees[t].bones.clone() }) }
+    }
+    for c in 0..chains.len() { order.units.push(RigUnit { step: .Spline(c), bones: chains[c].bones.clone() }) }
+    let taken: Vec<bool> = Vec.filled(n, false)
+    for u in order.units { for b in u.bones { taken[b] = true } }
+    for b in 0..n { if !taken[b] { order.units.push(RigUnit { step: .Bone(b), bones: [b] }) } }
+    for u in 0..order.units.len() {
+        order.state.push(0)
+        for b in order.units[u].bones.clone() {
+            order.of_bone[b].push(u)
+            order.left[b] += 1
+        }
+    }
+    for b in 0..n { rig_order_bone(mut order, rig, channels, b) }
+    for b in 0..n { rig_order_bbone(mut order, rig, channels, b) }
+    RigPlan { steps: move order.steps, ik, ik_places, trees, splines, spline_places, chains, solved: Vec.filled(n, false) }
+}
+
+/// Adds everything that moves a bone.
+priv fn rig_order_bone(mut o: RigOrder, rig: Rig, channels: [PoseChannel], b: u64) {
+    for u in o.of_bone[b].clone() { rig_order_unit(mut o, rig, channels, u) }
+}
+priv fn rig_order_bbone(mut o: RigOrder, rig: Rig, channels: [PoseChannel], b: u64) {
+    if o.bbone_done[b] || rig.bones[b].segments <= 1 { return }
+    o.bbone_done[b] = true
+    rig_order_bone(mut o, rig, channels, b)
+    let handles = bbone_handle_bones(rig.bones[b], channels[b])
+    if handles.0 >= 0 { rig_order_bone(mut o, rig, channels, handles.0.to_u64()) }
+    if handles.1 >= 0 { rig_order_bone(mut o, rig, channels, handles.1.to_u64()) }
+    o.steps.push(.Bbone(b))
+}
+/// A dependency that leads back to itself is left out, as Blender breaks those too.
+priv fn rig_order_unit(mut o: RigOrder, rig: Rig, channels: [PoseChannel], u: u64) {
+    if o.state[u] != 0 { return }
+    o.state[u] = 1
+    let members = o.units[u].bones.clone()
+    for b in members {
+        let parent = rig.bones[b].parent
+        if parent >= 0 && !members.contains(parent.to_u64()) { rig_order_bone(mut o, rig, channels, parent.to_u64()) }
+        for i in 0..rig.constraints[b].links.len() {
+            let c = rig.constraints[b].stack.view_of()[i]
+            let link = rig.constraints[b].links.view_of()[i]
+            let curved = c.use_bbone_shape || c.kind is .Armature(_)
+            for t in link.targets {
+                if t < 0 || members.contains(t.to_u64()) { continue }
+                rig_order_bone(mut o, rig, channels, t.to_u64())
+                if curved { rig_order_bbone(mut o, rig, channels, t.to_u64()) }
+            }
+            if link.space >= 0 && !members.contains(link.space.to_u64()) { rig_order_bone(mut o, rig, channels, link.space.to_u64()) }
+        }
+    }
+    o.steps.push(o.units[u].step)
+    o.state[u] = 2
+    for b in members {
+        o.left[b] -= 1
+        if o.left[b] == 0 { o.steps.push(.Done(b)) }
+    }
+}
+
+priv fn rig_ik_settings(c: Constraint, k: KinematicConstraint, bone: u64, targets: u64) -> IkConstraint {
+    IkConstraint {
+        bone, enabled: !c.mute, influence: c.influence, has_target: targets > 0 && !c.invalid, has_pole: targets > 1,
+        pole_angle: k.pole_angle, iterations: k.iterations.to_i32(), chain_count: k.chain_count.to_i32(), use_tail: k.use_tail,
+        use_stretch: k.use_stretch, use_location: k.use_location, use_rotation: k.use_rotation, weight: k.weight,
+        orient_weight: k.orient_weight, auto: k.auto_ik, kind: if k.ik_type == .CopyPose { .CopyPose } else { .Distance },
+        distance_mode: match k.limit_mode {
+            .Inside => .Inside,
+            .Outside => .Outside,
+            .OnSurface => .OnSurface,
+        },
+        distance: k.distance, lock_location: k.lock_location, lock_rotation: k.lock_rotation, target_axes: k.reference_target,
+    }
+}
+priv fn rig_spline_settings(c: Constraint, k: SplineIkSettings, bone: u64, curve: i32) -> SplineIkConstraint {
+    SplineIkConstraint {
+        bone, enabled: !c.mute && !c.invalid, influence: c.influence, curve, chain_count: k.chain_count.to_i32(),
+        y_scale: match k.y_scale_mode {
+            .None => .None,
+            .FitCurve => .FitCurve,
+            .BoneOriginal => .BoneOriginal,
+        },
+        xz_scale: match k.xz_scale_mode {
+            .None => .None,
+            .BoneOriginal => .BoneOriginal,
+            .InverseScale => .InverseScale,
+            .VolumePreserve => .VolumePreserve,
+        },
+        use_original_scale: k.use_original_scale, use_curve_radius: k.use_curve_radius, use_even_divisions: k.use_even_divisions,
+        use_chain_offset: k.use_chain_offset, bulge: k.bulge, bulge_min: k.bulge_min, bulge_max: k.bulge_max, bulge_smooth: k.bulge_smooth,
+        use_bulge_min: k.use_bulge_min, use_bulge_max: k.use_bulge_max, joint_bindings: if k.bound { k.joint_bindings.clone() } else { [] },
+    }
+}
+
+/// Evaluates the pose: `pose_mat`, `chan_mat`, `constinv`, head and tail of every channel, and the
+/// B-Bone caches. Constraints that learn something the first time write it into their settings.
+pub fn RigPlan.evaluate(mut plan: RigPlan, mut rig: Rig, mut channels: Vec<PoseChannel>, mut caches: Vec<BboneCache>) {
+    while caches.len() < rig.bones.len() { caches.push(BboneCache {}) }
+    for s in mut plan.solved { s = false }
+    for s in 0..plan.steps.len() {
+        match plan.steps[s] {
+            .Bone(b) => rig_bone(mut rig, mut channels, caches, b),
+            .Ik(first) => {
+                for t in 0..plan.trees.len() {
+                    if plan.trees[t].bones[0] != first { continue }
+                    for x in plan.trees[t].bones {
+                        if !plan.solved[x] { rig_bone(mut rig, mut channels, caches, x) }
+                        plan.solved[x] = true
+                    }
+                    for g in plan.trees[t].targets {
+                        let place = plan.ik_places[g.constraint]
+                        plan.ik[g.constraint] = rig_ik_goal(mut rig, channels, caches, place)
+                    }
+                    let _ = solve_ik_tree(rig.bones, mut channels, plan.ik, plan.trees[t])
+                }
+            },
+            .Spline(c) => {
+                let chain = plan.chains.view_of()[c]
+                for i in 0..chain.bones.len() {
+                    let x = chain.bones[chain.bones.len() - 1 - i]
+                    if !plan.solved[x] { rig_bone(mut rig, mut channels, caches, x) }
+                    plan.solved[x] = true
+                }
+                let at = chain.constraint
+                let place = plan.spline_places[at]
+                plan.splines[at].influence = rig.constraints[place.bone].stack[place.at].influence
+                plan.splines[at].enabled = !rig.constraints[place.bone].stack[place.at].mute
+                let curve = plan.splines[at].curve.to_u64()
+                solve_spline_ik(rig.bones, mut channels, plan.splines[at], rig.curves[curve], chain, rig.object.world)
+            },
+            .Done(b) => pose_bone_done(rig.bones[b], mut channels[b]),
+            .Bbone(b) => bbone_cache(rig.bones, channels, b, mut caches[b]),
+        }
+    }
+}
+
+/// `BKE_pose_where_is_bone`
+priv fn rig_bone(mut rig: Rig, mut channels: Vec<PoseChannel>, caches: [BboneCache], b: u64) {
+    pose_bone_start(rig.bones, mut channels, b, ZERO3)
+    if !rig.constraints[b].stack.is_empty() {
+        for at in 0..rig.constraints[b].stack.len() { rig_link(mut rig, channels, caches, RigPlace { bone: b, at }) }
+        let own = std.mem.take(mut rig.constraints[b].stack)
+        let r = solve_bone_constraints(mut own, rig.constraints[b].inputs, rig_target(rig, channels, caches, b))
+        rig.constraints[b].stack = move own
+        channels[b].pose_mat = r.matrix
+        channels[b].constinv = r.inverse
+    }
+    pose_bone_finish(rig.bones[b], mut channels[b])
+}
+
+/// A bone of the rig as a constraint sees it.
+priv fn rig_target(rig: Rig, channels: [PoseChannel], caches: [BboneCache], b: u64) -> ConstraintTarget {
+    let bone = constraint_bone(rig.bones, channels, b)
+    if rig.bones[b].segments > 1 && caches[b].segments > 0 {
+        let c = caches[b].clone()
+        bone.bbone = .Some(ConstraintBbone {
+            pose_mats: c.pose_mats, rest_mats: c.rest_mats, deform_mats: [c.deform_mats[i] for i in 1..c.deform_mats.len()], to_bone: c.deform_mats[0],
+            boundaries: [ConstraintBboneBoundary { normal: x.normal, offset: x.offset, depth_scale: x.depth_scale } for x in c.boundaries],
+            arc_length_reciprocal: c.arc_length_reciprocal,
+        })
+    }
+    ConstraintTarget { object: rig.object.clone(), bone: .Some(move bone) }
+}
+/// Fills in the targets of one constraint that are bones of the rig.
+priv fn rig_link(mut rig: Rig, channels: [PoseChannel], caches: [BboneCache], p: RigPlace) {
+    for t in 0..rig.constraints[p.bone].links[p.at].targets.len() {
+        let b = rig.constraints[p.bone].links[p.at].targets[t]
+        if b < 0 { continue }
+        let target = rig_target(rig, channels, caches, b.to_u64())
+        target.weight = rig.constraints[p.bone].inputs[p.at].targets[t].weight
+        rig.constraints[p.bone].inputs[p.at].targets[t] = move target
+    }
+    let space = rig.constraints[p.bone].links[p.at].space
+    if space >= 0 { rig.constraints[p.bone].inputs[p.at].space = .Some(rig_target(rig, channels, caches, space.to_u64())) }
+}
+/// An IK constraint with its target and pole where they are now.
+priv fn rig_ik_goal(mut rig: Rig, channels: [PoseChannel], caches: [BboneCache], p: RigPlace) -> IkConstraint {
+    rig_link(mut rig, channels, caches, p)
+    let c = rig.constraints[p.bone].stack.view_of()[p.at]
+    let input = rig.constraints[p.bone].inputs.view_of()[p.at]
+    let .Kinematic(k) = c.kind else { return IkConstraint { bone: p.bone, enabled: false } }
+    let r = rig_ik_settings(c, k, p.bone, input.targets.len())
+    let to_rig = invert_m4(rig.object.world)
+    let shape: ConstraintBboneShape = if c.use_bbone_shape { .Location } else { .Straight }
+    if r.has_target {
+        r.target = mul_m4(to_rig, constraint_target_matrix(input.targets[0], ConstraintSpaces {}, c.target_space, c.head_tail, shape))
+    } else if r.auto {
+        r.target = loc_m4(k.grab_target)
+    }
+    if r.has_pole {
+        r.pole = col(mul_m4(to_rig, constraint_target_matrix(input.targets[1], ConstraintSpaces {}, c.target_space, c.head_tail, shape)), 3)
+    }
+    r
+}

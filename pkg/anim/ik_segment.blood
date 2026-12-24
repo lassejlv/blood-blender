@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The joints of the standard IK solver: hinge, swing, elbow, ball, sliding and fixed.
+//! One flat record with a kind takes the place of the class hierarchy, and indices into a `Vec` the
+//! place of its pointers.
+//! Ported from intern/iksolver `IK_QSegment.h`, `IK_QSegment.cpp` and the segment half of
+//! `IK_Solver.cpp`.
+namespace anim
+
+/// `IK_SegmentFlag`: the axes a segment turns around, and then the axes it slides along.
+priv const IK_XDOF: u32 = 1
+priv const IK_YDOF: u32 = 2
+priv const IK_ZDOF: u32 = 4
+priv const IK_TRANS_YDOF: u32 = 16
+
+@derive(Copy, Eq, Show)
+priv enum IkJoint { Fixed, Revolute, Swing, Elbow, Spherical, Translate }
+
+@derive(Copy)
+priv struct IkSegment {
+    kind: IkJoint,
+    parent: i32 = -1,
+    child: i32 = -1,
+    sibling: i32 = -1,
+    /// The sliding segment that belongs to the same bone, -1 for none.
+    composite: i32 = -1,
+
+    /// The segment ends at `start * rest * basis * translation` in the space of its parent.
+    start: [f64; 3] = [0.0, 0.0, 0.0],
+    rest: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    basis: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    translation: [f64; 3] = [0.0, 0.0, 0.0],
+    orig_basis: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    orig_translation: [f64; 3] = [0.0, 0.0, 0.0],
+    max_extension: f64 = 0.0,
+    global_start: [f64; 3] = [0.0, 0.0, 0.0],
+    global_basis: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    global_end: [f64; 3] = [0.0, 0.0, 0.0],
+
+    ndof: u64 = 0,
+    /// Column of the first degree of freedom in the Jacobian.
+    dof: u64 = 0,
+    locked: [bool; 3] = [false, false, false],
+    weight: [f64; 3] = [1.0, 1.0, 1.0],
+
+    /// The axis of each degree of freedom: the hinge of a revolute or elbow, the axes of a slide.
+    axis: [u64; 3] = [0, 0, 0],
+    /// Limits by axis. A swing limit is the sine of half the angle, and mirrored.
+    limited: [bool; 3] = [false, false, false],
+    lo: [f64; 3] = [0.0, 0.0, 0.0],
+    hi: [f64; 3] = [0.0, 0.0, 0.0],
+    locked_at: [f64; 3] = [0.0, 0.0, 0.0],
+
+    angle: f64 = 0.0,
+    twist: f64 = 0.0,
+    sin_twist: f64 = 0.0,
+    cos_twist: f64 = 1.0,
+    new_angle: f64 = 0.0,
+    new_twist: f64 = 0.0,
+    new_basis: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    new_translation: [f64; 3] = [0.0, 0.0, 0.0],
+}
+
+/// `CreateSegment`, `.None` without any freedom. `flag` has a bit for X, Y and Z.
+priv fn ik_joint(flag: u32, slide: bool) -> Option<IkSegment> {
+    let axes: [u64; 3] = [0, 0, 0]
+    let n: u64 = 0
+    for i in 0..3u64 {
+        if flag & (1u32 << i.to_u32()) != 0 {
+            axes[n] = i
+            n += 1
+        }
+    }
+    if n == 0 { return .None }
+    if slide { return .Some(IkSegment { kind: .Translate, ndof: n, axis: axes }) }
+    if n == 1 { return .Some(IkSegment { kind: .Revolute, ndof: 1, axis: axes }) }
+    if n == 3 { return .Some(IkSegment { kind: .Spherical, ndof: 3, axis: [0, 1, 2] }) }
+    if axes[1] == 2 && axes[0] == 0 { return .Some(IkSegment { kind: .Swing, ndof: 2, axis: [0, 2, 0] }) }
+    .Some(IkSegment { kind: .Elbow, ndof: 2, axis: [if axes[0] == 0 { 0 } else { 2 }, 1, 0] })
+}
+
+/// `IK_SetParent` with `IK_QSegment::SetParent`: below the sliding half of `parent` if it has one.
+priv fn ik_set_parent(mut segs: Vec<IkSegment>, seg: u64, parent: i32) {
+    if parent < 0 { return }
+    let p = parent
+    if segs[p.to_u64()].composite >= 0 { p = segs[p.to_u64()].composite }
+    segs[seg].sibling = segs[p.to_u64()].child
+    segs[p.to_u64()].child = seg.to_i32()
+    segs[seg].parent = p
+}
+
+/// `IK_CreateSegment`: appends the segment of a bone, two of them when it both turns and slides.
+priv fn ik_add_segment(mut segs: Vec<IkSegment>, flag: u32) -> u64 {
+    let at = segs.len()
+    let rot = ik_joint(flag & 7, false)
+    let slide = ik_joint(flag >> 3, true)
+    if rot is .Some(r) {
+        segs.push(r)
+        if slide is .Some(t) {
+            segs.push(t)
+            ik_set_parent(mut segs, at + 1, at.to_i32())
+            segs[at].composite = at.to_i32() + 1
+        }
+    } else if slide is .Some(t) {
+        segs.push(t)
+    } else {
+        segs.push(IkSegment { kind: .Fixed })
+    }
+    at
+}
+
+/// `SetBasis`: the nearest turn the joint can make.
+priv fn ik_set_basis(mut s: IkSegment, basis: [[f64; 3]; 3]) {
+    match s.kind {
+        .Fixed => { s.basis = IK_UNIT3 },
+        .Revolute => {
+            if s.axis[0] == 1 {
+                s.angle = ik_twist(basis)
+                s.basis = ik_turn(s.angle, 1)
+            } else {
+                s.angle = ik_euler_angle(basis, s.axis[0], IK_EPSILON)
+                s.basis = ik_turn(s.angle, s.axis[0])
+            }
+        },
+        .Swing => { s.basis = ik_remove_twist(basis) },
+        .Elbow => {
+            s.twist = ik_twist(basis)
+            s.angle = ik_euler_angle(basis, s.axis[0], IK_EPSILON)
+            s.basis = ik_mul(ik_turn(s.angle, s.axis[0]), ik_turn(s.twist, 1))
+        },
+        .Spherical | .Translate => { s.basis = basis },
+    }
+}
+/// `IK_QSegment::SetTransform`
+priv fn ik_set_one(mut s: IkSegment, start: [f64; 3], rest: [[f64; 3]; 3], basis: [[f64; 3]; 3], length: f64) {
+    s.max_extension = ik_len(start) + length
+    s.start = start
+    s.rest = rest
+    s.orig_basis = basis
+    ik_set_basis(mut s, basis)
+    s.translation = [0.0, length, 0.0]
+    s.orig_translation = s.translation
+}
+/// `IK_SetTransform`
+priv fn ik_set_transform(mut segs: Vec<IkSegment>, seg: u64, start: [f32; 3], rest: [[f32; 3]; 3], basis: [[f32; 3]; 3], length: f32) {
+    let composite = segs[seg].composite
+    let l = length.to_f64()
+    ik_set_one(mut segs[seg], ik_from_f32(start), ik_from_m3(rest), ik_from_m3(basis), if composite >= 0 { 0.0 } else { l })
+    if composite >= 0 { ik_set_one(mut segs[composite.to_u64()], IK_ZERO3, IK_UNIT3, IK_UNIT3, l) }
+}
+
+/// The sliding segment of a bone, -1 when it has none.
+priv fn ik_slide_of(segs: [IkSegment], seg: u64) -> i32 {
+    if segs[seg].kind == .Translate { seg.to_i32() } else { segs[seg].composite }
+}
+
+/// `IK_SetLimit` around X, Y or Z.
+priv fn ik_set_limit(mut s: IkSegment, axis: u64, lmin: f32, lmax: f32) {
+    let lo = lmin.to_f64()
+    let hi = lmax.to_f64()
+    if lo > hi { return }
+    if s.kind != .Translate {
+        lo = ik_clamp(lo, -IK_PI, IK_PI)
+        hi = ik_clamp(hi, -IK_PI, IK_PI)
+    }
+    match s.kind {
+        .Fixed => return,
+        .Revolute => if axis != s.axis[0] { return },
+        .Elbow => if axis != 1 && axis != s.axis[0] { return },
+        .Swing | .Spherical => {
+            if axis == 1 && s.kind == .Swing { return }
+            if axis != 1 {
+                let l = std.f64.sin(lo * 0.5)
+                lo = -std.f64.sin(hi * 0.5)
+                hi = -l
+            }
+        },
+        .Translate => {},
+    }
+    s.lo[axis] = lo
+    s.hi[axis] = hi
+    s.limited[axis] = true
+}
+/// `IK_SetStiffness` around X, Y or Z, or along Y of a sliding segment.
+priv fn ik_set_stiffness(mut s: IkSegment, axis: u64, stiffness: f32) {
+    if stiffness < 0.0 { return }
+    let eps: f32 = 0.01
+    let k = ik_min(stiffness.to_f64(), 1.0 - eps.to_f64()).to_f32()
+    let w = (1.0 - k).to_f64()
+    if s.kind == .Spherical {
+        s.weight[axis] = w
+        return
+    }
+    for i in 0..s.ndof { if s.axis[i] == axis { s.weight[i] = w } }
+}
+
+/// `IK_QSegment::Scale`. The limits of a slide are scaled as Blender does it: the lower one of X and
+/// the upper one of Y, three times over.
+priv fn ik_scale_segment(mut s: IkSegment, f: f64) {
+    s.start = ik_scale(s.start, f)
+    s.translation = ik_scale(s.translation, f)
+    s.orig_translation = ik_scale(s.orig_translation, f)
+    s.global_start = ik_scale(s.global_start, f)
+    s.global_end = ik_scale(s.global_end, f)
+    s.max_extension *= f
+    if s.kind == .Translate {
+        for _ in 0..3u64 {
+            s.lo[0] *= f
+            s.hi[1] *= f
+        }
+        s.new_translation = ik_scale(s.new_translation, f)
+    }
+}
+
+/// `Axis`: where a degree of freedom points now.
+@inline priv fn ik_axis(s: IkSegment, dof: u64) -> [f64; 3] {
+    if s.kind == .Elbow && dof == 0 {
+        let v: [f64; 3] = if s.axis[0] == 0 { [s.cos_twist, 0.0, s.sin_twist] } else { [-s.sin_twist, 0.0, s.cos_twist] }
+        return ik_mul_v(s.global_basis, v)
+    }
+    s.global_basis[s.axis[dof]]
+}
+
+@inline priv fn ik_slides(s: IkSegment, axis: u64) -> bool {
+    for i in 0..s.ndof { if s.axis[i] == axis { return true } }
+    false
+}
+
+/// Holds one value between its limits: the value, and whether it had to be moved.
+@inline priv fn ik_hold(x: f64, lo: f64, hi: f64) -> (f64, bool) { if x < lo { (lo, true) } else if x > hi { (hi, true) } else { (x, false) } }
+
+/// `UpdateAngle`: works out the next position from the step of the solver, and says which degrees of
+/// freedom ran into a limit and how far they could go.
+priv fn ik_update_angle(mut s: IkSegment, step: [f64]) -> ([bool; 3], [f64; 3]) {
+    let clamp: [bool; 3] = [false, false, false]
+    let delta = IK_ZERO3
+    let at = s.dof
+    match s.kind {
+        .Fixed => {},
+        .Revolute => {
+            if s.locked[0] { return (clamp, delta) }
+            s.new_angle = s.angle + step[at]
+            if s.limited[s.axis[0]] {
+                let lo = s.lo[s.axis[0]]
+                let hi = s.hi[s.axis[0]]
+                if s.new_angle > hi { delta[0] = hi - s.angle }
+                else if s.new_angle < lo { delta[0] = lo - s.angle }
+                else { return (clamp, delta) }
+                clamp[0] = true
+                s.new_angle = s.angle + delta[0]
+            }
+        },
+        .Swing => {
+            if s.locked[0] && s.locked[1] { return (clamp, delta) }
+            let dq: [f64; 3] = [step[at], 0.0, step[at + 1]]
+            let theta = ik_len(dq)
+            s.new_basis = if ik_is_zero(theta) { s.basis } else { ik_remove_twist(ik_mul(s.basis, ik_turn_by(dq, theta))) }
+            if !s.limited[0] && !s.limited[2] { return (clamp, delta) }
+            let a = ik_swing_twist(s.new_basis)
+            let ax: f64 = 0.0
+            let az: f64 = 0.0
+            if s.limited[0] && s.limited[2] {
+                let e = ik_ellipse_clamp(a[0], a[2], [s.lo[0], s.lo[2]], [s.hi[0], s.hi[2]])
+                ax = e.0
+                az = e.1
+                clamp[0] = e.2
+                clamp[1] = e.2
+            } else if s.limited[0] {
+                let h = ik_hold(0.0, s.lo[0], s.hi[0])
+                ax = h.0
+                clamp[0] = h.1
+            } else {
+                let h = ik_hold(0.0, s.lo[2], s.hi[2])
+                az = h.0
+                clamp[1] = h.1
+            }
+            if !clamp[0] && !clamp[1] { return (clamp, delta) }
+            s.new_basis = ik_swing(ax, az)
+            let d = ik_axis_angle(ik_tmul(s.basis, s.new_basis))
+            delta = [d[0], d[2], 0.0]
+        },
+        .Elbow => {
+            if !s.locked[0] {
+                s.new_angle = s.angle + step[at]
+                if s.limited[s.axis[0]] {
+                    let h = ik_hold(s.new_angle, s.lo[s.axis[0]], s.hi[s.axis[0]])
+                    if h.1 {
+                        delta[0] = h.0 - s.angle
+                        s.new_angle = h.0
+                        clamp[0] = true
+                    }
+                }
+            }
+            if !s.locked[1] {
+                s.new_twist = s.twist + step[at + 1]
+                if s.limited[1] {
+                    let h = ik_hold(s.new_twist, s.lo[1], s.hi[1])
+                    if h.1 {
+                        delta[1] = h.0 - s.twist
+                        s.new_twist = h.0
+                        clamp[1] = true
+                    }
+                }
+            }
+        },
+        .Spherical => return ik_update_spherical(mut s, [step[at], step[at + 1], step[at + 2]]),
+        .Translate => {
+            if s.ndof < 3 { for i in 0..3u64 { if !ik_slides(s, i) { s.new_translation[i] = s.translation[i] } } }
+            for i in 0..s.ndof {
+                if !s.locked[i] {
+                    let axis = s.axis[i]
+                    let t = s.translation[axis] + step[at + i]
+                    if s.limited[axis] {
+                        let h = ik_hold(t, s.lo[axis], s.hi[axis])
+                        if h.1 {
+                            delta[i] = h.0 - s.translation[axis]
+                            t = h.0
+                            clamp[i] = true
+                        }
+                    }
+                    s.new_translation[axis] = t
+                }
+            }
+        },
+    }
+    (clamp, delta)
+}
+
+priv fn ik_update_spherical(mut s: IkSegment, dq: [f64; 3]) -> ([bool; 3], [f64; 3]) {
+    let clamp: [bool; 3] = [false, false, false]
+    if s.locked[0] && s.locked[1] && s.locked[2] { return (clamp, IK_ZERO3) }
+    let theta = ik_len(dq)
+    s.new_basis = if ik_is_zero(theta) { s.basis } else { ik_mul(s.basis, ik_turn_by(dq, theta)) }
+    if !s.limited[0] && !s.limited[1] && !s.limited[2] { return (clamp, IK_ZERO3) }
+    let a = ik_swing_twist(s.new_basis)
+    for i in 0..3u64 { if s.locked[i] { a[i] = s.locked_at[i] } }
+    let ax = a[0]
+    let ay = a[1]
+    let az = a[2]
+    if s.limited[1] {
+        let h = ik_hold(ay, s.lo[1], s.hi[1])
+        ay = h.0
+        clamp[1] = h.1
+    }
+    if s.limited[0] && s.limited[2] {
+        let e = ik_ellipse_clamp(ax, az, [s.lo[0], s.lo[2]], [s.hi[0], s.hi[2]])
+        ax = e.0
+        az = e.1
+        clamp[0] = e.2
+        clamp[2] = e.2
+    } else if s.limited[0] {
+        let h = ik_hold(ax, s.lo[0], s.hi[0])
+        ax = h.0
+        clamp[0] = h.1
+    } else if s.limited[2] {
+        let h = ik_hold(az, s.lo[2], s.hi[2])
+        az = h.0
+        clamp[2] = h.1
+    }
+    if !clamp[0] && !clamp[1] && !clamp[2] {
+        if s.locked[0] || s.locked[1] || s.locked[2] { s.new_basis = ik_mul(ik_swing(ax, az), ik_turn(ay, 1)) }
+        return (clamp, IK_ZERO3)
+    }
+    s.new_basis = ik_mul(ik_swing(ax, az), ik_turn(ay, 1))
+    let delta = ik_axis_angle(ik_tmul(s.basis, s.new_basis))
+    if !(s.locked[0] || s.locked[2]) && (clamp[0] || clamp[2]) {
+        s.locked_at[0] = ax
+        s.locked_at[2] = az
+    }
+    if !s.locked[1] && clamp[1] { s.locked_at[1] = ay }
+    (clamp, delta)
+}
+
+/// `UpdateAngleApply`
+priv fn ik_apply_angle(mut s: IkSegment) {
+    match s.kind {
+        .Fixed => {},
+        .Revolute => {
+            s.angle = s.new_angle
+            s.basis = ik_turn(s.angle, s.axis[0])
+        },
+        .Swing | .Spherical => { s.basis = s.new_basis },
+        .Elbow => {
+            s.angle = s.new_angle
+            s.twist = s.new_twist
+            s.sin_twist = std.f64.sin(s.twist)
+            s.cos_twist = std.f64.cos(s.twist)
+            s.basis = ik_mul(ik_turn(s.angle, s.axis[0]), ik_turn_sc(s.sin_twist, s.cos_twist, 1))
+        },
+        .Translate => { s.translation = s.new_translation },
+    }
+}
