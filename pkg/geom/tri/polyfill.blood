@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Port of source/blender/blenlib/intern/polyfill_2d.cc of Blender 5.3.1: ear clipping that sweeps
+// back and forth, with a kd-tree of the concave corners. Pointers are indices here.
+namespace geom
+
+const PF_UNSET: u32 = 0xffff_ffff
+const PF_CONCAVE: i32 = -1
+const PF_TANGENTIAL: i32 = 0
+const PF_CONVEX: i32 = 1
+
+/// A corner that is still part of the polygon, in a circular list.
+@derive(Copy)
+struct PfIndex {
+    next: u32
+    prev: u32
+    index: u32
+    sign: i32
+    /// The corner that last blocked this ear, and whether the ear has changed since.
+    last_hit: u32
+    dirty: bool
+}
+
+@derive(Copy)
+struct PfNode {
+    neg: u32
+    pos: u32
+    index: u32
+    parent: u32
+    axis: u8
+    removed: bool
+}
+
+/// Working memory of `polyfill_calc_arena`. Keep one for many polygons, and it allocates only
+/// when a polygon is larger than all before it.
+pub struct PolyfillArena {
+    indices: Vec<PfIndex>
+    nodes: Vec<PfNode>
+    /// Corner to node, `PF_UNSET` for corners that are convex or gone.
+    nodes_map: Vec<u32>
+    first: u32
+    coords_num: u64
+    concave_num: u64
+    root: u32
+    node_num: u64
+}
+
+pub fn polyfill_arena_new() -> PolyfillArena {
+    PolyfillArena {
+        indices: [], nodes: [], nodes_map: [], first: 0, coords_num: 0, concave_num: 0, root: 0, node_num: 0,
+    }
+}
+
+/// The three edges of a triangle, prepared for many point tests.
+@derive(Copy)
+struct PfTriIsect { edge0: math.Vec2, edge1: math.Vec2, edge2: math.Vec2, c0: f32, c1: f32, c2: f32 }
+
+@inline(always)
+priv fn pf_isect_init(v0: math.Vec2, v1: math.Vec2, v2: math.Vec2) -> PfTriIsect {
+    let edge0 = sub2(v1, v0)
+    let edge1 = sub2(v2, v1)
+    let edge2 = sub2(v0, v2)
+    PfTriIsect {
+        edge0, edge1, edge2,
+        c0: edge0.x * v0.y - v0.x * edge0.y,
+        c1: edge1.x * v1.y - v1.x * edge1.y,
+        c2: edge2.x * v2.y - v2.x * edge2.y,
+    }
+}
+
+@inline(always)
+priv fn pf_isect_test(t: PfTriIsect, co: math.Vec2) -> bool {
+    t.edge1.y * co.x - t.edge1.x * co.y + t.c1 >= 0.0
+        && t.edge2.y * co.x - t.edge2.x * co.y + t.c2 >= 0.0
+        && t.edge0.y * co.x - t.edge0.x * co.y + t.c0 >= 0.0
+}
+
+/// `span_tri_v2_sign`.
+@inline(always)
+priv fn pf_sign(v1: math.Vec2, v2: math.Vec2, v3: math.Vec2) -> i32 {
+    let d2 = sub2(v2, v3)
+    let d3 = sub2(v1, v3)
+    let a = d2.x * d3.y - d3.x * d2.y
+    if a > 0.0 { PF_CONVEX } else if a == 0.0 { PF_TANGENTIAL } else { PF_CONCAVE }
+}
+
+/// `kdtree2d_balance_recursive` for the nodes `ofs..ofs + node_num`.
+priv fn pf_kd_balance(mut nodes: [PfNode], coords: [math.Vec2], ofs: u64, node_num: u64, axis: u8) -> u32 {
+    if node_num == 0 { return PF_UNSET }
+    if node_num == 1 { return ofs.to_u32() }
+    let axis_i = axis.to_u64()
+    let neg = ofs
+    let pos = ofs + node_num - 1
+    let median = ofs + node_num / 2
+    while pos > neg {
+        let co = at2(coords[nodes[pos].index.to_u64()], axis_i)
+        let i = neg
+        let j = pos
+        loop {
+            while at2(coords[nodes[i].index.to_u64()], axis_i) < co { i += 1 }
+            j -= 1
+            while at2(coords[nodes[j].index.to_u64()], axis_i) > co && j > neg { j -= 1 }
+            if i >= j { break }
+            // Blender swaps `neg` and `pos` too, which are all unset at this point.
+            let t = nodes[i].index
+            nodes[i].index = nodes[j].index
+            nodes[j].index = t
+            i += 1
+        }
+        let t = nodes[i].index
+        nodes[i].index = nodes[pos].index
+        nodes[pos].index = t
+        if i >= median { pos = i - 1 }
+        if i <= median { neg = i + 1 }
+    }
+    nodes[median].axis = axis
+    let side = pf_kd_balance(mut nodes, coords, ofs, median - ofs, 1 - axis)
+    nodes[median].neg = side
+    side = pf_kd_balance(mut nodes, coords, median + 1, ofs + node_num - (median + 1), 1 - axis)
+    nodes[median].pos = side
+    median.to_u32()
+}
+
+priv fn pf_kd_build(mut pf: PolyfillArena, coords: [math.Vec2]) {
+    let n = pf.concave_num
+    pf.nodes.clear()
+    pf.nodes_map.clear()
+    pf.nodes.reserve(n)
+    pf.nodes_map.reserve(coords.len())
+    for i in 0..coords.len() {
+        pf.nodes_map.push(PF_UNSET)
+        if pf.indices[i].sign != PF_CONVEX {
+            pf.nodes.push(PfNode {
+                neg: PF_UNSET, pos: PF_UNSET, index: pf.indices[i].index, parent: PF_UNSET, axis: 0, removed: false,
+            })
+        }
+    }
+    pf.node_num = n
+    let all = pf.nodes.slice_mut(0, n)
+    pf.root = pf_kd_balance(mut all, coords, 0, n, 0)
+    for i in 0..n {
+        let node = pf.nodes[i]
+        if node.neg != PF_UNSET { pf.nodes[node.neg.to_u64()].parent = i.to_u32() }
+        if node.pos != PF_UNSET { pf.nodes[node.pos.to_u64()].parent = i.to_u32() }
+        pf.nodes_map[node.index.to_u64()] = i.to_u32()
+    }
+    pf.nodes[pf.root.to_u64()].parent = PF_UNSET
+}
+
+/// `kdtree2d_node_remove`: marks the node, and takes it out of the tree when it has fewer than
+/// two children, and the same for removed nodes above it.
+priv fn pf_kd_remove(mut pf: PolyfillArena, index: u32) {
+    let at = pf.nodes_map[index.to_u64()]
+    if at == PF_UNSET { return }
+    pf.nodes_map[index.to_u64()] = PF_UNSET
+    pf.node_num -= 1
+    pf.nodes[at.to_u64()].removed = true
+    loop {
+        let node = pf.nodes[at.to_u64()]
+        if node.parent == PF_UNSET { return }
+        let child = if node.neg == PF_UNSET { node.pos } else if node.pos == PF_UNSET { node.neg } else { return }
+        let parent = node.parent.to_u64()
+        if pf.nodes[parent].neg == at { pf.nodes[parent].neg = child } else { pf.nodes[parent].pos = child }
+        if child != PF_UNSET { pf.nodes[child.to_u64()].parent = node.parent }
+        if !pf.nodes[parent].removed { return }
+        at = node.parent
+    }
+}
+
+@derive(Copy)
+struct PfQuery {
+    tri: PfTriIsect
+    a: u32
+    b: u32
+    c: u32
+    center: math.Vec2
+    min: math.Vec2
+    max: math.Vec2
+}
+
+/// `kdtree2d_isect_tri_recursive`: the corner that lies in the triangle, or `PF_UNSET`.
+priv fn pf_kd_isect(nodes: [PfNode], coords: [math.Vec2], q: PfQuery, start: u32) -> u32 {
+    let at = start
+    loop {
+        let node = nodes[at.to_u64()]
+        let co = coords[node.index.to_u64()]
+        if !node.removed && pf_isect_test(q.tri, co) && node.index != q.a && node.index != q.b && node.index != q.c {
+            return node.index
+        }
+        let (x, center, min, max) = if node.axis == 0 { (co.x, q.center.x, q.min.x, q.max.x) }
+            else { (co.y, q.center.y, q.min.y, q.max.y) }
+        let neg = if x >= min { node.neg } else { PF_UNSET }
+        let pos = if x <= max { node.pos } else { PF_UNSET }
+        let (near, far) = if center > x { (pos, neg) } else { (neg, pos) }
+        if near == PF_UNSET {
+            if far == PF_UNSET { return PF_UNSET }
+            at = far
+        } else {
+            if far == PF_UNSET { at = near } else {
+                let hit = pf_kd_isect(nodes, coords, q, near)
+                if hit != PF_UNSET { return hit }
+                at = far
+            }
+        }
+    }
+}
+
+/// `pf_ear_tip_check` after its fast path: true when no concave corner lies in the ear.
+priv fn pf_ear_tip_check(mut pf: PolyfillArena, coords: [math.Vec2], ear: u64) -> bool {
+    let pi = pf.indices[ear]
+    let a = pi.index
+    let b = pf.indices[pi.next.to_u64()].index
+    let c = pf.indices[pi.prev.to_u64()].index
+    let last = pi.last_hit
+    // Still blocked by the corner that blocked it before, when that one is still concave.
+    if last != PF_UNSET && !pi.dirty && pf.nodes_map[last.to_u64()] != PF_UNSET { return false }
+    let v0 = coords[a.to_u64()]
+    let v1 = coords[b.to_u64()]
+    let v2 = coords[c.to_u64()]
+    let tri = pf_isect_init(v0, v1, v2)
+    if last != PF_UNSET && pi.dirty && pf.nodes_map[last.to_u64()] != PF_UNSET
+        && last != a && last != b && last != c && pf_isect_test(tri, coords[last.to_u64()]) {
+        pf.indices[ear].dirty = false
+        return false
+    }
+    let third: f32 = 1.0 / 3.0
+    let q = PfQuery {
+        tri, a, b, c,
+        center: geom.v2((v0.x + v1.x + v2.x) * third, (v0.y + v1.y + v2.y) * third),
+        min: geom.v2(fmin(fmin(v0.x, v1.x), v2.x), fmin(fmin(v0.y, v1.y), v2.y)),
+        max: geom.v2(fmax(fmax(v0.x, v1.x), v2.x), fmax(fmax(v0.y, v1.y), v2.y)),
+    }
+    let hit = pf_kd_isect(pf.nodes, coords, q, pf.root)
+    if hit == PF_UNSET { return true }
+    pf.indices[ear].last_hit = hit
+    pf.indices[ear].dirty = false
+    false
+}
+
+priv fn pf_ear_tip_find(mut pf: PolyfillArena, coords: [math.Vec2], init: u32, reverse: bool) -> u32 {
+    if pf.concave_num == 0 { return init }
+    // First ears with an area, then flat ones, then anything that is not concave.
+    let accept = PF_CONVEX
+    while accept >= PF_TANGENTIAL {
+        let ear = init
+        for _ in 0..pf.coords_num {
+            let at = ear.to_u64()
+            if pf.indices[at].sign == accept && pf_ear_tip_check(mut pf, coords, at) { return ear }
+            ear = if reverse { pf.indices[at].prev } else { pf.indices[at].next }
+        }
+        accept -= 1
+    }
+    let ear = init
+    for _ in 0..pf.coords_num {
+        if pf.indices[ear.to_u64()].sign != PF_CONCAVE { return ear }
+        ear = pf.indices[ear.to_u64()].next
+    }
+    ear
+}
+
+/// The part of the main loop that runs for each neighbour of a cut ear.
+@inline(always)
+priv fn pf_update_neighbour(mut pf: PolyfillArena, coords: [math.Vec2], at: u32) {
+    let i = at.to_u64()
+    pf.indices[i].dirty = true
+    let pi = pf.indices[i]
+    if pi.sign == PF_CONVEX { return }
+    let prev = pf.indices[pi.prev.to_u64()].index
+    let next = pf.indices[pi.next.to_u64()].index
+    let sign = pf_sign(coords[prev.to_u64()], coords[pi.index.to_u64()], coords[next.to_u64()])
+    pf.indices[i].sign = sign
+    if sign == PF_CONVEX {
+        pf.concave_num -= 1
+        pf_kd_remove(mut pf, pi.index)
+    }
+}
+
+/// `cross_poly_v2`: twice the signed area, positive when the corners run counter-clockwise.
+pub fn cross_poly_v2(verts: [math.Vec2]) -> f32 {
+    if verts.is_empty() { return 0.0 }
+    let prev = verts[verts.len() - 1]
+    let cross: f32 = 0.0
+    for curr in verts {
+        cross += (prev.x - curr.x) * (curr.y + prev.y)
+        prev = curr
+    }
+    cross
+}
+
+/// Appends `base` plus the corners of each triangle to `tris`. The order in which the ears come
+/// off is Blender's.
+priv fn pf_calc(coords: [math.Vec2], coords_sign: i32, base: i32, mut tris: Vec<i32>, mut pf: PolyfillArena) {
+    let n = coords.len()
+    if n < 3 { return }
+    let sign = if coords_sign != 0 { coords_sign } else if cross_poly_v2(coords) <= 0.0 { 1 } else { -1 }
+
+    pf.indices.clear()
+    pf.indices.reserve(n)
+    pf.concave_num = 0
+    pf.node_num = 0
+    pf.first = 0
+    pf.coords_num = n
+    let last = n - 1
+    for i in 0..n {
+        let prev = if i == 0 { last } else { i - 1 }
+        let next = if i == last { 0 } else { i + 1 }
+        let s = if sign == 1 { pf_sign(coords[prev], coords[i], coords[next]) }
+            else { pf_sign(coords[last - prev], coords[last - i], coords[last - next]) }
+        if s != PF_CONVEX { pf.concave_num += 1 }
+        pf.indices.push(PfIndex {
+            next: next.to_u32(), prev: prev.to_u32(), index: (if sign == 1 { i } else { last - i }).to_u32(),
+            sign: s, last_hit: PF_UNSET, dirty: false,
+        })
+    }
+    if pf.concave_num > 0 { pf_kd_build(mut pf, coords) }
+
+    let ear_init: u32 = 0
+    let reverse = false
+    while pf.coords_num > 3 {
+        let ear = pf_ear_tip_find(mut pf, coords, ear_init, reverse)
+        let pi = pf.indices[ear.to_u64()]
+        if pi.sign != PF_CONVEX { pf.concave_num -= 1 }
+        tris.push(base + pf.indices[pi.prev.to_u64()].index.to_i32())
+        tris.push(base + pi.index.to_i32())
+        tris.push(base + pf.indices[pi.next.to_u64()].index.to_i32())
+        if pf.node_num > 0 { pf_kd_remove(mut pf, pi.index) }
+        pf.indices[pi.next.to_u64()].prev = pi.prev
+        pf.indices[pi.prev.to_u64()].next = pi.next
+        if pf.first == ear { pf.first = pi.next }
+        pf.coords_num -= 1
+
+        pf_update_neighbour(mut pf, coords, pi.prev)
+        pf_update_neighbour(mut pf, coords, pi.next)
+
+        ear_init = if reverse { pf.indices[pi.prev.to_u64()].prev } else { pf.indices[pi.next.to_u64()].next }
+        let start = pf.indices[ear_init.to_u64()]
+        if start.sign != PF_CONVEX {
+            ear_init = if reverse { start.prev } else { start.next }
+            reverse = !reverse
+        }
+    }
+    let a = pf.indices[pf.first.to_u64()]
+    let b = pf.indices[a.next.to_u64()]
+    let c = pf.indices[b.next.to_u64()]
+    tris.push(base + a.index.to_i32())
+    tris.push(base + b.index.to_i32())
+    tris.push(base + c.index.to_i32())
+}
+
+/// Triangulates a simple polygon without holes: `n - 2` triangles, three indices into `coords`
+/// each. `coords_sign` is 1 when the corners run clockwise, -1 when they run counter-clockwise,
+/// and 0 to find out. Triangles wind like a clockwise polygon. Fewer than three corners give
+/// nothing.
+pub fn polyfill_calc(coords: [math.Vec2], coords_sign: i32) -> Vec<i32> {
+    let arena = polyfill_arena_new()
+    let tris: Vec<i32> = []
+    polyfill_calc_arena(coords, coords_sign, mut tris, mut arena)
+    tris
+}
+
+/// `polyfill_calc` that keeps its memory in `arena`, and replaces what is in `r_tris`.
+pub fn polyfill_calc_arena(coords: [math.Vec2], coords_sign: i32, mut r_tris: Vec<i32>, mut arena: PolyfillArena) {
+    r_tris.clear()
+    if coords.len() >= 3 { r_tris.reserve((coords.len() - 2) * 3) }
+    pf_calc(coords, coords_sign, 0, mut r_tris, mut arena)
+}
