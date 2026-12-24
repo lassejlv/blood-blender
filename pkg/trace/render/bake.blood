@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender source/blender/render/intern/{bake,zbuf}.cc and
+// intern/cycles/kernel/integrator/init_from_bake.h (Apache-2.0, Blender Foundation).
+
+namespace trace
+
+@derive(Copy)
+pub struct Texel {
+    triangle: u32 = NONE
+    u: f32 = 0.0
+    v: f32 = 0.0
+    dx: math.Vec2 = math.Vec2.ZERO
+    dy: math.Vec2 = math.Vec2.ZERO
+}
+
+priv fn bake_uv(a: Attribute, i: u64, w: u32, h: u32) -> math.Vec2 {
+    v2(a.data[i * 2] * w.to_f32() - 0.501, a.data[i * 2 + 1] * h.to_f32() - 0.502)
+}
+
+priv fn edge(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+/// Triangle ownership and barycentrics of each pixel on the active UV map, bottom row first.
+pub fn bake_map(a: Attribute, w: u32, h: u32) -> Vec<Texel> {
+    let out = Vec.filled(w.to_u64() * h.to_u64(), Texel {})
+    if !(a.domain is .Corner) || a.size != 2 { return out }
+    for i in 0..(a.data.len() / 6) {
+        let p = bake_uv(a, i * 3, w, h)
+        let q = bake_uv(a, i * 3 + 1, w, h)
+        let r = bake_uv(a, i * 3 + 2, w, h)
+        let e = p.sub(r)
+        let f = q.sub(r)
+        let det = edge(e, f)
+        if det == 0.0 { continue }
+        let dx = v2(f.y / det, -e.y / det)
+        let dy = v2(-f.x / det, e.x / det)
+        let lo_x = fclamp(fmin(p.x, fmin(q.x, r.x)).ceil(), 0.0, w.to_f32()).to_u32()
+        let hi_x = fclamp(fmax(p.x, fmax(q.x, r.x)).floor() + 1.0, 0.0, w.to_f32()).to_u32()
+        let lo_y = fclamp(fmin(p.y, fmin(q.y, r.y)).ceil(), 0.0, h.to_f32()).to_u32()
+        let hi_y = fclamp(fmax(p.y, fmax(q.y, r.y)).floor() + 1.0, 0.0, h.to_f32()).to_u32()
+        for y in lo_y..hi_y {
+            for x in lo_x..hi_x {
+                let d = v2(x.to_f32() - r.x, y.to_f32() - r.y)
+                let u = edge(d, f) / det
+                let v = edge(e, d) / det
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                    out[y.to_u64() * w.to_u64() + x.to_u64()] = Texel { triangle: i.to_u32(), u, v, dx, dy }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn jitter(t: Texel, filter: math.Vec2) -> math.Vec2 {
+    let r = filter
+    for _ in 0..10 {
+        let u = t.u + (r.x - 0.5) * t.dx.x + (r.y - 0.5) * t.dy.x
+        let v = t.v + (r.x - 0.5) * t.dx.y + (r.y - 0.5) * t.dy.y
+        if u > 0.0 && v > 0.0 && u + v < 1.0 { return v2(v, 1.0 - u - v) }
+        let x = r.x.to_bits()
+        let y = r.y.to_bits()
+        r = v2(hash2(x, y).to_f32() / 4294967295.0, hash3(x, y, 0x3f800000).to_f32() / 4294967295.0)
+    }
+    v2(t.v, 1.0 - t.u - t.v)
+}
+
+priv fn bake_row<M: Materials>(k: Kernel, m: M, f: Film, object: u32, texels: [Texel], base: u64, mut row: [f32]) {
+    let worker = Worker.new()
+    let s = Shading {}
+    for x in 0..texels.len() {
+        let t = texels[x]
+        if t.triangle == NONE { continue }
+        let at = x * f.stride.to_u64()
+        let pixel = k.sampler.pixel(x.to_u32(), (base / texels.len()).to_u32())
+        let prim = k.object(object).prim_offset + t.triangle
+        let tri = k.world_triangle(object, prim, 0.5)
+        let a = tri.b.sub(tri.a)
+        let b = tri.c.sub(tri.a)
+        let ng = safe_normalize(a.cross(b))
+        let dx = a.scale(t.dx.y).sub(b.scale(t.dx.x + t.dx.y))
+        let dy = a.scale(t.dy.y).sub(b.scale(t.dy.x + t.dy.y))
+        let dp = fmax(len3(dx), len3(dy))
+        for sample in 0u32..k.settings.samples {
+            let r = if sample == 0 { v2(0.5, 0.5) } else { k.sampler.d2(pixel, sample, DIM_FILTER) }
+            let uv = jitter(t, r)
+            let hit = Hit { object, prim, kind: PRIM_TRIANGLE, t: 1.0, u: uv.x, v: uv.y }
+            let ray = Ray { p: ZERO3, d: ng.neg(), dp }
+            s.from_hit(k, ray, hit)
+            let n = if s.flag & SR_BACKFACING != 0 { s.n.neg() } else { s.n }
+            ray.p = s.p.add(n)
+            ray.d = n.neg()
+            let path = Path.initial(k, ray, pixel, sample, at)
+            f.add1(mut row, at, PASS_SAMPLE_COUNT, 1.0)
+            if f.has(PASS_BACKGROUND) {
+                s.from_background(k, ZERO3, safe_normalize(s.p), 0.0, 0.5)
+                s.evaluate(k, m, path.info(), 0)
+                f.add3(mut row, at, PASS_BACKGROUND, s.emission)
+            } else if f.has(PASS_NORMAL) {
+                f.add3(mut row, at, PASS_NORMAL, n)
+            } else if f.has(PASS_POSITION) {
+                f.add3(mut row, at, PASS_POSITION, s.p)
+            } else {
+                path.phase = .Surface
+                path.hit = hit
+                trace_path(k, m, f, mut worker, mut row, path)
+            }
+        }
+    }
+}
+
+/// Start each path on the mapped surface instead of shooting a ray from the camera.
+pub fn bake<M: Materials>(scene: Scene, materials: M, film: FilmSettings, object: u32, texels: [Texel]) -> Image needs { std.tasks.Tasks } {
+    let session = Session.new(scene, materials, film)
+    let k: view Kernel = session.kernel
+    let f: view Film = session.image.film
+    let width = session.image.width.to_u64()
+    let len = session.image.data.len()
+    assert texels.len() == width * session.image.height.to_u64()
+    std.tasks.par_for_chunks_mut(mut session.image.data.slice_mut(0, len), width * f.stride.to_u64()) { y, mut row =>
+        let base = y * width
+        bake_row(k, materials, f, object, texels[base..base + width], base, mut row)
+    }
+    move session.image
+}

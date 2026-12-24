@@ -7,6 +7,12 @@ From a fresh startup scene, run `out/blood-blender script pkg/render/examples/or
 
 `data.new_shader` creates a reusable `NodeTree`. Give each node a name and a Blender `type`, optional `inputs` and `outputs` keyed by socket identifier, and `settings` for properties like `distribution`. Each link is `[source, output, destination, input]`. `data.new` or `data.set` binds the result with `"node_tree":"NodeTree/Name"` on a material, world or light. For a new mesh use `object.material_slot_add`, then set `material_slots[0].link` to `OBJECT` and `material_slots[0].material` to `Material/Name`. The authoring operator checks node and socket identifiers before inserting the tree. Shading options and external image names are resolved at render time.
 
+## Baking
+
+With a visible mesh active, run `{"op":"object.bake","args":{"type":"EMIT","width":512,"height":512,"samples":4,"filepath":"emission.png"}}`. A camera is not required. `uv_layer` chooses a corner UV map; by default the active one is used. `render.bake` in editor state holds the PNG independently of Render Result. `render.bake(mut context, request, images)` returns the float RGBA buffer including values outside the PNG range. Use one sample for POSITION: Blender accumulates that pass rather than averaging it.
+
+The live `setting.cycles.bake_type` sweep compares all twelve types at one and four samples against the float target of Blender's `object.bake`. The test uses an unwrapped plane under a parented cube and its instance. This is the active-mesh image path, not full operator parity: no multires, projection from selected objects, cages, vertex-color target, in-place image data-block edits, pass filters or adjacent-face margins. Margins extend filled texels. Tangent normals use the triangle UV basis rather than MikkTSpace, so smooth seams can differ. The rasterizer does not yet conservatively fill subpixel UV islands.
+
 ## Window and MCP
 
 Call `render.register(mut registry)` once before constructing `ops.Session`. With an active camera, `session.run(ops.Call { id: "render.render" })` renders the active view layer at its document resolution. Use `run_with_files` for `images` (paths matching the Image Texture nodes) or `write_still: true` plus `filepath`. `render.result(context)` borrows a `core.Value` with `width`, `height`, `samples`, `mime_type` and base64 `data`. `render.result_png(context)` returns the PNG bytes. Render Result is editor state, not a change to the document or undo stack.
