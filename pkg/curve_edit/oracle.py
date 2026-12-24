@@ -215,7 +215,8 @@ class Plain:
         return numpy.asarray(values, numpy.float32).ravel().tolist()
 
 
-def run(case, w):
+def prepare(case):
+    """Makes the objects of a case, with the first one active, and all of its type selected."""
     if "shapes" in case:
         with open(case["shapes"]) as f:
             shapes = json.load(f)
@@ -236,6 +237,10 @@ def run(case, w):
         bpy.context.view_layer.objects.active = obs[0]
     for ob in obs:
         ob.select_set(ob.type == obs[0].type and not (case.get("edit") and "@" + ob.name in str(case)))
+
+
+def run(case, w):
+    prepare(case)
     feature = case["feature"]
     changed = True
     with drivers.window_override():

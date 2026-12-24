@@ -19,15 +19,15 @@ The rest are the operators, one file for each group. They work on the splines of
 
 Some operators take from their properties what Blender takes from the mouse or a popup: `curve.select_linked_pick` and `curve.shortest_path_pick` the spline and point, `font.selection_set` the place that was clicked, `font.text_insert_unicode` the number of the character, and `font.unlink` works on the regular font of the active text.
 
-Slips of Blender are copied where the result is usable, such as poly splines that Select Similar never finds by type, or Toggle Case, which makes the selection small when the text has a letter from a to z in it and capital when it has none, so doing it twice does not go back. One is not: smoothing the radius, weight or tilt of the last point of a Bezier spline gives 1.7e38 there, and the value of the point before it here.
+Slips of Blender are copied where the result is usable, such as the way round a closed curve that Pick Shortest Path takes, which is not always the shorter one, poly splines that Select Similar never finds by type, or Toggle Case, which makes the selection small when the text has a letter from a to z in it and capital when it has none, so doing it twice does not go back. One is not: smoothing the radius, weight or tilt of the last point of a Bezier spline gives 1.7e38 there, and the value of the point before it here.
 
 Not ported: `curve.draw`, `curve.pen`, and showing control points, handles and the text cursor in the 3D view in edit mode.
 
 ## Checks
 
-Three operators have only tests here, because Blender cannot be asked without a window: `font.text_copy` leaves nothing to read, `font.text_paste` is always cancelled, and `font.unlink` wants the mouse over a font button.
+`parity.json` runs every operator in Blender and here on the same objects and compares everything: points, handles, weights, flags, selection, the active point, names, and the evaluated geometry where a case says `show`. [`oracle.py`](oracle.py) says what a case can hold. `shapes.json` has the splines that cases share.
 
-`parity.json` runs the others in Blender and here on the same objects and compares everything: points, handles, weights, flags, selection, the active point, names, and the evaluated geometry where a case says `show`. [`oracle.py`](oracle.py) says what a case can hold. `shapes.json` has the splines that cases share.
+Seven operators need a window in Blender: the clipboard, the mouse or a popup. [`window.py`](window.py) runs those in a Blender on a screen in memory (`xvfb-run`), and moves the mouse and types there.
 
 ```sh
 tools/parity/parity --from pkg/curve_edit
