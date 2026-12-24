@@ -29,6 +29,10 @@ Matrices are `[[f32; 4]; 4]`, `m[column][row]`: the bytes of `float[4][4]` in Bl
 | `heat.blood`, `heat_cage.blood`, `heat_solver.blood` | editors `meshlaplacian.cc`, `armature_skinning.cc`, `MOD_meshdeform.cc`; the solver stands in for Eigen's SparseLU |
 | `constraint.blood`, `constraint_solve.blood`, `constraint_space.blood`, `constraint_eval.blood` | blenkernel `constraint.cc`, makesdna `DNA_constraint_types.h` |
 | `constraint_path.blood`, `constraint_shrinkwrap.blood`, `constraint_track.blood` | what those constraints use of blenkernel `anim_path.cc`, `shrinkwrap.cc`, `tracking.cc` |
+| `ik_*.blood` | `intern/iksolver`, ikplugin `iksolver_plugin.cc` |
+| `splineik.blood` | Spline IK in blenkernel `armature_update.cc` |
+| `itasc*.blood` | `intern/itasc`, ikplugin `itasc_plugin.cc` |
+| `rig_pose.blood` | the order of a rig: depsgraph `deg_builder_relations_rig.cc`, blenkernel `armature_update.cc` |
 
 ## F-curves
 
@@ -131,6 +135,12 @@ let r = anim.solve_object_constraints(mut stack, [input], owner)   // r.matrix, 
 
 `set_inverse_pending` makes Child Of and Object Solver store their inverse at the next solve. Shrinkwrap reads marked-sharp faces the wrong way round, as Blender 5.3.1 does. The document undistorts tracking markers and reads the cache, attribute and action data itself.
 
+## Whole rigs and IK
+
+`RigPlan.new(rig, channels)` works out once in which order bones, constraints, IK, Spline IK and B-Bones are evaluated; `plan.evaluate(mut rig, mut channels, mut caches)` runs it for a frame. It uses the standard solver. `pose_with_itasc` is the iTaSC one, for rigs without other constraints. Make the plan again when bones, constraints, targets or chain lengths change.
+
+When two IK chains overlap and the one with the deeper root belongs to an earlier bone, Blender 5.3.1 gives its solvers no order, and the same frame comes out in two or more poses depending on its threads. Here the chain nearer the root is always solved first. `tools/rig.py` leaves such rigs out.
+
 ## Not ported
 
 - Driver expressions that need Python.
@@ -142,7 +152,7 @@ let r = anim.solve_object_constraints(mut stack, [input], owner)   // r.matrix, 
 The numbers in `fixtures/` come from the real Blender 5.3.1. To record them again:
 
 ```sh
-~/blender/blender --background --factory-startup --python pkg/anim/tools/math.py   # and curves.py, drivers.py, actions.py, nla.py, armature.py, pose.py, bbone.py, deform.py, dualquat.py, shapekey.py, heat.py, heat_cage.py, and one constraint_*.py for each group of constraints
+~/blender/blender --background --factory-startup --python pkg/anim/tools/math.py   # and curves.py, drivers.py, actions.py, nla.py, armature.py, pose.py, bbone.py, deform.py, dualquat.py, shapekey.py, heat.py, heat_cage.py, ik.py, splineik.py, itasc.py, rig.py, and one constraint_*.py for each group of constraints
 ```
 
 `blood bench pkg/anim` runs the timings.
