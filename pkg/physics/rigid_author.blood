@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// scripts/startup/bl_operators/rigidbody.py and source/blender/editors/physics/rigidbody_object.cc
+namespace physics
+
+/// Calculate mass from the volume of each selected body and the material density
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "rigidbody.mass_calculate", name: "Calculate Mass")
+pub struct MassCalculate {
+    material: str = "Air",
+    @core.Rna(min: "0.0")
+    density: f32 = 1.0,
+}
+
+impl ops.Operator for MassCalculate {
+    fn op_poll(c: ops.Context) -> Option<str> { body_poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let density = material_density(p.material, p.density)?
+        c.update()
+        let changed = false
+        for ob in c.doc.selected() {
+            let o = c.doc.main.objects.at(ob)
+            if o.rigid_body.values.is_empty() { continue }
+            let settings = o.rigid_body.open<RigidBodyObject>() catch { e => fail .Failed("$e") }
+            let .Some(mesh) = c.graph.mesh(c.doc, ob) else { continue }
+            let indices: Vec<u32> = []
+            for t in triangles(mesh) { for k in t { indices.push(k) } }
+            let volume = sim.rigid.volume(settings.collision_shape.solver(), mesh.positions, indices, c.graph.matrix_world(ob))
+            let mass = std.f32.max(0.001, volume * density)
+            c.doc.set(ob, "rigid_body.mass", .Single(mass)) catch { e => fail .Failed("$e") }
+            changed = true
+        }
+        if changed { .Finished } else { .Cancelled }
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum PivotType { @std.Default(default) Center, Active, Selected }
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ConnectionPattern { @std.Default(default) SelectedToActive, ChainDistance }
+
+/// Create rigid body constraints between selected objects
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "rigidbody.connect", name: "Connect Rigid Bodies")
+pub struct ConnectBodies {
+    con_type: JointType = .Fixed,
+    pivot_type: PivotType = .Center,
+    connection_pattern: ConnectionPattern = .SelectedToActive,
+}
+
+priv fn ConnectBodies.join(p: ConnectBodies, mut c: ops.Context, a: core.Ptr, b: core.Ptr) fails { ops.Error } {
+    let x = c.doc.main.objects.at(a).location
+    let y = c.doc.main.objects.at(b).location
+    let location = match p.pivot_type { .Active => x, .Selected => y, .Center => x.add(y).scale(0.5) }
+    let ob = c.doc.main.objects.add("Constraint", core.Object { location, empty_display_type: .Arrows })
+    let scene = c.doc.scene
+    c.doc.link(ob, scene)
+    c.doc.set_active(ob)
+    let _ = ops.call(mut c, JointAdd { type: p.con_type })?
+    c.doc.set(ob, "rigid_body_constraint.object1", .Ptr(a)) catch { e => fail .Failed("$e") }
+    c.doc.set(ob, "rigid_body_constraint.object2", .Ptr(b)) catch { e => fail .Failed("$e") }
+}
+
+impl ops.Operator for ConnectBodies {
+    fn op_poll(c: ops.Context) -> Option<str> { body_poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let active = c.doc.active()
+        let selected = c.doc.selected()
+        let remaining = [ob for ob in selected if ob != active]
+        if p.connection_pattern == .ChainDistance {
+            if remaining.is_empty() { return .Cancelled }
+            let previous = active
+            while !remaining.is_empty() {
+                let loc = c.doc.main.objects.at(previous).location
+                let ranked = [(loc.sub(c.doc.main.objects.at(ob).location).length(), ob) for ob in remaining]
+                ranked.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+                remaining = [item.1 for item in ranked]
+                let next = remaining.remove(0) catch { std.NotFound {} => fail .Failed("Missing constraint endpoint") }
+                p.join(mut c, previous, next)?
+                previous = next
+            }
+        } else {
+            for ob in remaining { p.join(mut c, active, ob)? }
+        }
+        c.doc.deselect_all()
+        c.doc.select(selected, true)
+        c.doc.set_active(active)
+        .Finished
+    }
+}
+
+priv fn linearize(mut d: core.Doc, p: core.Ptr) {
+    let data = d.main.objects.id(p).animation_data
+    if !d.main.actions.has(data.action) { return }
+    let action = d.main.actions.edit(data.action)
+    for layer in mut action[0].data.layers {
+        for strip in mut layer.strips {
+            for bag in mut strip.bags {
+                if bag.slot != data.action_slot_handle { continue }
+                for curve in mut bag.curves {
+                    let i: u64 = 1
+                    while i + 1 < curve.keys.len() {
+                        let value = curve.keys[i].co[1]
+                        let error = (value - curve.keys[i-1].co[1]).abs() + (value - curve.keys[i+1].co[1]).abs()
+                        if error < 0.0001 {
+                            let _ = curve.keys.remove(i) catch { std.NotFound {} => break }
+                        } else { i += 1 }
+                    }
+                    for key in mut curve.keys { key.interp = .Linear }
+                }
+            }
+        }
+    }
+}
+
+/// Convert rigid body transforms into editable animation keys
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "rigidbody.bake_to_keyframes", name: "Bake to Keyframes")
+pub struct BakeRigid {
+    @core.Rna(min: "0", max: "300000")
+    frame_start: i32 = 1,
+    @core.Rna(min: "1", max: "300000")
+    frame_end: i32 = 250,
+    @core.Rna(min: "1", max: "120")
+    step: i32 = 1,
+}
+
+priv fn set_time(mut c: ops.Context, t: i32) {
+    let scene = c.doc.scene
+    let s = c.doc.main.scenes.edit(scene)
+    s[0].frame_current = t
+    c.update()
+}
+
+impl ops.Operator for BakeRigid {
+    fn op_poll(c: ops.Context) -> Option<str> { body_poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        if p.step < 1 || p.frame_start > p.frame_end { fail .Failed("Invalid frame range or step") }
+        let original = c.doc.active_scene().frame_current
+        let bodies: Vec<core.Ptr> = []
+        for ob in c.doc.selected() {
+            let o = c.doc.main.objects.at(ob)
+            if !o.rigid_body.values.is_empty() && (try o.rigid_body.open<RigidBodyObject>()) is .Ok(s) && s.type == .Active {
+                bodies.push(ob)
+            } else { c.doc.select([ob], false) }
+        }
+        if bodies.is_empty() { return .Finished }
+        let samples: Vec<(i32, Vec<math.Mat4>)> = []
+        let time = p.frame_start
+        while time <= p.frame_end {
+            set_time(mut c, time)
+            if !c.graph.rigid.problem.is_empty() { fail .Failed(c.graph.rigid.problem.clone()) }
+            if (time - p.frame_start) % p.step == 0 {
+                let matrices: Vec<math.Mat4> = []
+                for ob in bodies {
+                    let parent = c.graph.parent_space(c.doc, ob)
+                    let .Some(back) = parent.try_inverse() else { fail .Failed("Singular parent transform") }
+                    matrices.push(back.mul(c.graph.matrix_world(ob)))
+                }
+                samples.push((time, move matrices))
+            }
+            time += 1
+        }
+        for (frame, matrices) in samples {
+            let scene = c.doc.scene
+            let s = c.doc.main.scenes.edit(scene)
+            s[0].frame_current = frame
+            for i in 0..bodies.len() {
+                let o = c.doc.main.objects.edit(bodies[i])
+                let scale = o[0].scale
+                o[0].set_matrix_basis(matrices[i], true)
+                o[0].scale = scale
+            }
+            let _ = ops.call(mut c, anim_edit.KeyframeInsertByName { type: "BUILTIN_KSI_LocRot" })?
+        }
+        let _ = remove_bodies(mut c.doc, bodies)
+        for ob in bodies { linearize(mut c.doc, ob) }
+        set_time(mut c, original)
+        .Finished
+    }
+}
