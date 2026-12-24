@@ -15,6 +15,8 @@ The live `setting.cycles.bake_type` sweep compares all twelve types at one and f
 
 ## Window and MCP
 
+`render.render` can render a region: set `use_border` and normalized `border_min_x`, `border_max_x`, `border_min_y`, `border_max_y` measured from the lower left. Outside the region the full image and its passes are zero. `use_crop_to_border` instead returns only the rectangle. These are request options, independent of window viewport borders. `use_sample_subset` restricts the full sequence to `sample_offset` and `sample_subset_length`; `use_animated_seed` mixes the frame and subframe into `seed`.
+
 Call `render.register(mut registry)` once before constructing `ops.Session`. With an active camera, `session.run(ops.Call { id: "render.render" })` renders the active view layer at its document resolution. Use `run_with_files` for `images` (paths matching the Image Texture nodes) or `write_still: true` plus `filepath`. `render.result(context)` borrows a `core.Value` with `width`, `height`, `samples`, `mime_type` and base64 `data`. `render.result_png(context)` returns the PNG bytes. Render Result is editor state, not a change to the document or undo stack.
 
 For interactive rendering use `render.Job.start(mut context, request, move images)` under `std.tasks.PoolTasks`, then `job.step(1)` between events. `job.progress()` reports samples, total, fraction and state. `job.preview()` gives bottom-up RGBA8, `job.image()` gives scene-linear RGBA, and `job.cancel()` stops further sampling. `job.publish(mut context)` replaces the last Render Result only on success. The synchronous operator uses Blood's deterministic scheduler because the registry accepts only service-free functions.
