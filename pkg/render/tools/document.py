@@ -46,6 +46,10 @@ def setting_scene(s, key):
         s.cycles.sample_subset_length = 5
     if key == "setting.cycles.use_animated_seed":
         s.frame_set(19, subframe=0.25)
+    if key == "setting.layer.pass_alpha_threshold":
+        s.objects["Cube"].data.materials[0] = x.cutout((0.2, 0.6, 0.9), 0.35)
+        s.view_layers[0].use_pass_uv = True
+        s.view_layers[0].use_pass_normal = True
     if "cryptomatte" in key:
         floor = s.objects["Plane"]
         floor.name = "Floor"
@@ -113,6 +117,9 @@ def variant(s, case):
         setattr(target.cycles, prop, case["props"][prop])
     if key == "setting.layer.samples":
         s.view_layers[0].samples = case["props"]["samples"]
+    if key in {"setting.layer.use_sky", "setting.layer.use_solid", "setting.layer.pass_alpha_threshold"}:
+        prop = key.split(".")[-1]
+        setattr(s.view_layers[0], prop, case["props"][prop])
     if key == "setting.layer.pass_cryptomatte_depth":
         s.view_layers[0].pass_cryptomatte_depth = case["props"]["pass_cryptomatte_depth"]
     if key == "setting.cycles.use_layer_samples":
