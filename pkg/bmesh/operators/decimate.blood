@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/tools/bmesh_decimate_collapse.cc.
+
+namespace bmesh
+
+/// How to take edges out. See `BMesh.decimate_collapse`.
+pub struct Decimate {
+    /// How many of the triangles to keep.
+    factor: f32,
+    /// For each slot of a vertex, how much its edges may go: from 0, not at all, to 1. Empty for 1.
+    weights: Vec<f32> = [],
+    weight_factor: f32 = 0.0,
+    /// Leave the triangles that faces with more corners were cut into.
+    triangulate: bool = false,
+    /// Take out edges in pairs that mirror each other on this axis.
+    symmetry_axis: Option<u64> = .None,
+    symmetry_eps: f32 = 0.00002,
+}
+
+struct Collapser {
+    heap: geom.Heap,
+    /// By the slot of the edge.
+    nodes: Vec<geom.HeapNode>,
+    quadrics: Vec<geom.Quadric>,
+    weights: Vec<f32>,
+    weight_factor: f32,
+    /// The edge across, by slot, or -1. Empty without symmetry.
+    mirror: Vec<i64>,
+}
+
+const COST_INVALID: f32 = 3.4028235e38
+
+fn wide(v: math.Vec3) -> [f64; 3] { [v.x.to_f64(), v.y.to_f64(), v.z.to_f64()] }
+fn narrow(v: [f64; 3]) -> math.Vec3 { math.Vec3 { x: v[0].to_f32(), y: v[1].to_f32(), z: v[2].to_f32() } }
+fn dot_wide(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+fn middle(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y), z: 0.5 * (a.z + b.z) } }
+
+/// How far the planes around each vertex are, and at the border also planes that stand on it.
+fn build_quadrics(bm: BMesh) -> Vec<geom.Quadric> {
+    let out: Vec<geom.Quadric> = Vec.filled(bm.v.len(), geom.Quadric {})
+    for f in bm.faces() {
+        let no = wide(f.no(bm))
+        let q = geom.quadric_from_plane([no[0], no[1], no[2], -dot_wide(no, wide(f.center_median(bm)))])
+        for l in f.loops(bm) { geom.quadric_add_qu_qu(mut out[l.v(bm).at()], q) }
+    }
+    for e in bm.edges() {
+        if !e.is_boundary(bm) { continue }
+        let (a, b) = (e.v1(bm), e.v2(bm))
+        let n = wide(geom.cross3(geom.sub3(b.co(bm), a.co(bm)), e.l(bm).f(bm).no(bm)))
+        let d = dot_wide(n, n)
+        if d <= 1.0e-70 { continue }
+        let len = d.sqrt()
+        if len <= 1.1920928955078125e-07 { continue }
+        let s = 1.0 / len
+        n = [n[0] * s, n[1] * s, n[2] * s]
+        let q = geom.quadric_from_plane([n[0], n[1], n[2], -dot_wide(n, wide(middle(a.co(bm), b.co(bm))))])
+        geom.quadric_mul(mut q, 100.0)
+        geom.quadric_add_qu_qu(mut out[a.at()], q)
+        geom.quadric_add_qu_qu(mut out[b.at()], q)
+    }
+    out
+}
+
+/// The best place for the vertex that an edge shrinks to.
+fn Collapser.target(c: Collapser, bm: BMesh, e: Edge) -> [f64; 3] {
+    let q = geom.quadric_add_qu_ququ(c.quadrics[e.v1(bm).at()], c.quadrics[e.v2(bm).at()])
+    if geom.quadric_optimize(q, 1.0e-8) is .Some(co) { return co }
+    let (a, b) = (wide(e.v1(bm).co(bm)), wide(e.v2(bm).co(bm)))
+    [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])]
+}
+
+/// Puts an edge in the queue with what taking it out costs, or takes it from the queue when it has
+/// to stay.
+fn Collapser.price(mut c: Collapser, bm: BMesh, e: Edge) {
+    let (a, b) = (e.v1(bm), e.v2(bm))
+    let weighted = c.weights.len() > 0
+    let l = e.l(bm)
+    let free = (e.is_boundary(bm) || e.is_manifold(bm) && l.radial_next(bm).f(bm).len(bm) == 3) && l.f(bm).len(bm) == 3
+    if !free || weighted && (c.weights[a.at()] == 0.0 || c.weights[b.at()] == 0.0) {
+        c.drop(e)
+        return
+    }
+    let co = c.target(bm, e)
+    let cost = geom.fabs((geom.quadric_evaluate(c.quadrics[a.at()], co) + geom.quadric_evaluate(c.quadrics[b.at()], co)).to_f32())
+    let both: f32 = if weighted { c.weights[a.at()] + c.weights[b.at()] } else { 0.0 }
+    if cost < 1.0e-12 {
+        // On flat ground the shorter edges go first.
+        let turn = geom.fabs(geom.dot3(a.no(bm), b.no(bm)))
+        let len = if weighted { geom.dist3(a.co(bm), b.co(bm)) } else { let gap = geom.sub3(a.co(bm), b.co(bm)); geom.dot3(gap, gap) }
+        cost = turn / std.f32.min(-len, -1.1920929e-07) - cost
+        if weighted && both != 0.0 { cost *= 1.0 + both * c.weight_factor }
+    } else if weighted && 2.0 - both != 0.0 { cost += e.calc_length(bm) * ((2.0 - both) * c.weight_factor) }
+    let node = c.nodes[e.at()]
+    geom.heap_insert_or_update(mut c.heap, mut node, cost, e.i)
+    c.nodes[e.at()] = node
+}
+
+fn Collapser.drop(mut c: Collapser, e: Edge) {
+    if c.nodes[e.at()] != geom.HEAP_NODE_NONE { geom.heap_remove(mut c.heap, c.nodes[e.at()]) }
+    c.nodes[e.at()] = geom.HEAP_NODE_NONE
+}
+
+fn Collapser.refuse(mut c: Collapser, e: Edge) { c.nodes[e.at()] = geom.heap_insert(mut c.heap, COST_INVALID, e.i) }
+
+/// Whether a face around the edge would turn over.
+fn flips_face(bm: BMesh, e: Edge, co: math.Vec3) -> bool {
+    for v in e.verts(bm) {
+        for l in v.loops(bm) {
+            if l.e(bm) == e || l.prev(bm).e(bm) == e { continue }
+            let prev = l.prev(bm).v(bm).co(bm)
+            let side = geom.sub3(prev, l.next(bm).v(bm).co(bm))
+            let was = geom.cross3(side, geom.sub3(prev, v.co(bm)))
+            let will = geom.cross3(side, geom.sub3(prev, co))
+            if geom.dot3(was, will) <= (geom.dot3(was, was) + geom.dot3(will, will)) * 0.01 { return true }
+        }
+    }
+    false
+}
+
+fn tag_around(mut bm: BMesh, e: Edge, on: bool) {
+    e.v1(bm).put(mut bm, TAG, on)
+    e.v2(bm).put(mut bm, TAG, on)
+    let l = e.l(bm)
+    if l.is_nil() { return }
+    l.f(bm).put(mut bm, TAG, on)
+    l.radial_next(bm).f(bm).put(mut bm, TAG, on)
+}
+
+/// Whether the faces around the edge would no longer form a surface.
+fn breaks_surface(mut bm: BMesh, e: Edge) -> bool {
+    let sides = [e.v1(bm).edges(bm), e.v2(bm).edges(bm)]
+    for side in sides {
+        for x in side {
+            let l = x.l(bm)
+            if l.is_nil() || l.radial_next(bm).radial_next(bm) != l { return true }
+            tag_around(mut bm, x, false)
+        }
+    }
+    for x in sides[0] { tag_around(mut bm, x, true) }
+    for l in e.loops(bm) {
+        l.f(bm).off(mut bm, TAG)
+        l.v(bm).off(mut bm, TAG)
+        l.next(bm).v(bm).off(mut bm, TAG)
+        l.next(bm).next(bm).v(bm).off(mut bm, TAG)
+    }
+    for x in sides[1] {
+        let l = x.l(bm)
+        if x.v1(bm).has(bm, TAG) || x.v2(bm).has(bm, TAG) || l.f(bm).has(bm, TAG) || l.radial_next(bm).f(bm).has(bm, TAG) { return true }
+    }
+    false
+}
+
+/// Values that can be mixed corner by corner.
+trait Mixes { fn mixed(a: Self, b: Self, wa: f32, wb: f32) -> Self }
+
+impl Mixes for math.Vec2 { fn mixed(a: Self, b: Self, wa: f32, wb: f32) -> Self { math.Vec2 { x: a.x * wa + b.x * wb, y: a.y * wa + b.y * wb } } }
+
+impl Mixes for math.Vec4 {
+    fn mixed(a: Self, b: Self, wa: f32, wb: f32) -> Self { math.Vec4 { x: a.x * wa + b.x * wb, y: a.y * wa + b.y * wb, z: a.z * wa + b.z * wb, w: a.w * wa + b.w * wb } }
+}
+
+impl Mixes for [u8; 4] {
+    fn mixed(a: Self, b: Self, wa: f32, wb: f32) -> Self {
+        let out: [u8; 4] = [0; 4]
+        for i in 0..4 { out[i] = round_to_byte(a[i].to_f32() * wa + b[i].to_f32() * wb) }
+        out
+    }
+}
+
+/// Gives the corners `fan` around one end of an edge the mix, where they had the same value as the
+/// corner `a`.
+fn mix_fan<T: Agrees + Mixes + std.Clone>(mut col: Vec<T>, fan: [Loop], a: Loop, b: Loop, wa: f32, wb: f32) {
+    for l in fan { if Agrees.agrees(col[a.at()], col[l.at()]) { col[l.at()] = Mixes.mixed(col[a.at()].clone(), col[b.at()].clone(), wa, wb) } }
+}
+
+/// `bm_edge_collapse_loop_customdata`.
+fn mix_corners(mut bm: BMesh, l: Loop, v_clear: Vert, fac: f32) {
+    let (gone, kept) = if l.v(bm) == v_clear { (l, l.next(bm)) } else { (l.next(bm), l) }
+    let stop = if l.e(bm).is_manifold(bm) { l.radial_next(bm).f(bm) } else { Face.NIL }
+    for side in [(gone, kept, fac, 1.0 - fac), (kept, gone, 1.0 - fac, fac)] {
+        let (a, b, wa, wb) = side
+        let fan: Vec<Loop> = []
+        let step = l.e(bm)
+        let x = a.step_fan(bm, mut step)
+        while x != a && !x.is_nil() && x.f(bm) != stop { fan.push(x); x = x.step_fan(bm, mut step) }
+        for k in 0..bm.ldata.float2.len() { mix_fan(mut bm.ldata.float2[k].data, fan, a, b, wa, wb) }
+        for k in 0..bm.ldata.color.len() { mix_fan(mut bm.ldata.color[k].data, fan, a, b, wa, wb) }
+        for k in 0..bm.ldata.byte_color.len() { mix_fan(mut bm.ldata.byte_color[k].data, fan, a, b, wa, wb) }
+    }
+}
+
+/// Shrinks an edge to its first vertex. Answers the edges that went with it, or nothing when it has
+/// to stay.
+fn Collapser.join_ends(mut c: Collapser, mut bm: BMesh, e: Edge, fac: f32) -> Option<Vec<Edge>> {
+    let (keep, gone) = (e.v1(bm), e.v2(bm))
+    // On each side, the edge that goes and the one that stays.
+    let pairs: Vec<(Edge, Edge)> = []
+    for l in e.loops(bm) {
+        let (a, b) = (l.prev(bm).e(bm), l.next(bm).e(bm))
+        pairs.push(if a.has_vert(bm, gone) { (a, b) } else { (b, a) })
+    }
+    if pairs.is_empty() || pairs.len() > 2 { return .None }
+    if pairs.len() == 2 {
+        let (a, b) = (pairs[0], pairs[1])
+        if a.0 == b.0 || a.0 == b.1 || a.1 == b.0 || a.1 == b.1 { return .None }
+    }
+    bm.interp_from_verts(keep, gone, keep, fac)
+    for p in pairs { bm.interp_from_edges(p.1, p.0, p.1, fac) }
+    for l in e.loops(bm) { mix_corners(mut bm, l, gone, fac) }
+    bm.edge_kill(e)
+    let flags = bm.v[gone.at()].h.hflag
+    bm.v[keep.at()].h.hflag |= flags
+    let _ = bm.vert_splice(keep, gone)
+    for p in pairs { let f = bm.e[p.0.at()].h.hflag; bm.e[p.1.at()].h.hflag |= f }
+    for p in pairs { let _ = bm.edge_splice(p.1, p.0) }
+    if c.mirror.len() > 0 { for p in pairs { let m = c.mirror[p.0.at()]; if m != -1 { c.mirror[m.to_u64()] = p.1.at().to_i64() } } }
+    .Some([p.0 for p in pairs])
+}
+
+/// Shrinks an edge to `co`. `bm_decim_edge_collapse`.
+fn Collapser.collapse(mut c: Collapser, mut bm: BMesh, e: Edge, co: math.Vec3) -> bool {
+    let (keep, gone) = (e.v1(bm), e.v2(bm))
+    let (a, b, no) = (keep.co(bm), gone.co(bm), gone.no(bm))
+    let gap = geom.sub3(a, b)
+    let same = geom.fabs(gap.x) <= 1.1920929e-07 && geom.fabs(gap.y) <= 1.1920929e-07 && geom.fabs(gap.z) <= 1.1920929e-07
+    let fac = if same { 0.5 } else { geom.line_point_factor_v3(co, a, b) }
+    let .Some(went) = c.join_ends(mut bm, e, fac) else { c.refuse(e); return false }
+    if c.weights.len() > 0 { c.weights[keep.at()] = std.f32.min(std.f32.max(fac * c.weights[keep.at()] + (1.0 - fac) * c.weights[gone.at()], 0.0), 1.0) }
+    bm.v[keep.at()].co = co
+    for x in went { c.drop(x) }
+    let q = c.quadrics[gone.at()]
+    geom.quadric_add_qu_qu(mut c.quadrics[keep.at()], q)
+    bm.v[keep.at()].no = geom.normalize3(geom.interp3(keep.no(bm), no, fac))
+    for x in keep.edges(bm) { c.price(bm, x) }
+    for l in keep.loops(bm) { if l.f(bm).len(bm) == 3 { c.price(bm, l.next(bm).e(bm)) } }
+    true
+}
+
+/// Cuts all faces to triangles. Answers for each slot of a corner the face that was cut there.
+fn cut_faces(mut bm: BMesh) -> Vec<i64> {
+    let from: Vec<i64> = Vec.filled(bm.l.len(), -1)
+    let doubles: Vec<Face> = []
+    for f in bm.faces() {
+        if f.len(bm) <= 3 { continue }
+        let cut = bm.face_triangulate(f, .Beauty, .Beauty, false)
+        while from.len() < bm.l.len() { from.push(-1) }
+        for e in cut.edges { for l in e.loops(bm) { from[l.at()] = f.at().to_i64() } }
+        for x in cut.faces { bm.face_normal_update(x) }
+        for x in cut.doubles { doubles.push(x) }
+    }
+    for f in doubles { bm.face_kill(f) }
+    from
+}
+
+/// Joins what is left of the triangles that came from one face. `bm_decim_triangulate_end`.
+fn join_cut_faces(mut bm: BMesh, from: [i64]) {
+    let edges: Vec<Edge> = []
+    for e in bm.edges() {
+        let .Some((a, b)) = e.loop_pair(bm) else { continue }
+        let face = from[a.at()]
+        if face == -1 || from[b.at()] != face || a.v(bm) == b.v(bm) { continue }
+        if a.f(bm).len(bm) == 3 && b.f(bm).len(bm) == 3 {
+            let more = false
+            for l in [a.next(bm), a.prev(bm), b.next(bm), b.prev(bm)] {
+                let r = l.radial_next(bm)
+                if r != l && r.radial_next(bm) == l && l.v(bm) != r.v(bm) && from[l.at()] == face && from[r.at()] == face { more = true }
+            }
+            if !more {
+                let (x, y) = (a.prev(bm).v(bm), b.prev(bm).v(bm))
+                if !geom.is_quad_convex_v3(e.v1(bm).co(bm), x.co(bm), e.v2(bm).co(bm), y.co(bm)) { continue }
+            }
+        }
+        edges.push(e)
+    }
+    for e in edges {
+        let .Some((a, b)) = e.loop_pair(bm) else { continue }
+        let joined = bm.faces_join([a.f(bm), b.f(bm)], false, true)
+        if !joined.double.is_nil() && !joined.face.is_nil() { bm.face_kill(joined.face) }
+        if e.l(bm).is_nil() { bm.edge_kill(e) }
+    }
+}
+
+/// Finds the edge across for each. `bm_edge_symmetry_map`.
+fn mirror_edges(bm: BMesh, axis: u64, limit: f32) -> Vec<i64> {
+    let edges = bm.edges()
+    let map: Vec<i64> = Vec.filled(bm.e.len(), -1)
+    let tree = geom.kdtree_from_points([middle(e.v1(bm).co(bm), e.v2(bm).co(bm)) for e in edges])
+    for e in edges {
+        if map[e.at()] != -1 { continue }
+        let (a, b) = (across(e.v1(bm).co(bm), axis), across(e.v2(bm).co(bm), axis))
+        let mid = across(middle(e.v1(bm).co(bm), e.v2(bm).co(bm)), axis)
+        for near in tree.range_search(math.Vec4 { x: mid.x, y: mid.y, z: mid.z, w: 0.0 }, limit) {
+            let o = edges[near.index.to_u64()]
+            let (x, y) = (o.v1(bm).co(bm), o.v2(bm).co(bm))
+            if geom.dot3(geom.sub3(y, x), geom.sub3(b, a)) <= 0.0 { let t = x; x = y; y = t }
+            let (p, q) = (geom.sub3(a, x), geom.sub3(b, y))
+            if geom.dot3(p, p) > limit * limit || geom.dot3(q, q) > limit * limit { continue }
+            map[e.at()] = o.at().to_i64()
+            map[o.at()] = e.at().to_i64()
+            break
+        }
+    }
+    map
+}
+
+fn across(v: math.Vec3, axis: u64) -> math.Vec3 {
+    math.Vec3 { x: if axis == 0 { v.x * -1.0 } else { v.x }, y: if axis == 1 { v.y * -1.0 } else { v.y }, z: if axis == 2 { v.z * -1.0 } else { v.z } }
+}
+
+fn flat_on(v: math.Vec3, axis: u64) -> math.Vec3 {
+    math.Vec3 { x: if axis == 0 { 0.0 } else { v.x }, y: if axis == 1 { 0.0 } else { v.y }, z: if axis == 2 { 0.0 } else { v.z } }
+}
+
+/// Takes out edges, those first that change the shape the least, until few enough triangles are
+/// left. Normals must be right.
+pub fn BMesh.decimate_collapse(mut bm: BMesh, move how: Decimate) {
+    let from = cut_faces(mut bm)
+    let quadrics = build_quadrics(bm)
+    let weights = how.weights.clone()
+    let c = Collapser { heap: geom.heap_new_ex(bm.edges().len()), nodes: Vec.filled(bm.e.len(), geom.HEAP_NODE_NONE), quadrics, weights, weight_factor: how.weight_factor, mirror: [] }
+    for e in bm.edges() { c.price(bm, e) }
+    let most = (bm.totface().to_f32() * how.factor).to_u64()
+    if how.symmetry_axis is .Some(axis) { c.mirror = mirror_edges(bm, axis, how.symmetry_eps) }
+    while bm.totface() > most && !geom.heap_is_empty(c.heap) && geom.heap_top_value(c.heap) != COST_INVALID {
+        let e = Edge { i: geom.heap_pop_min(mut c.heap) }
+        c.nodes[e.at()] = geom.HEAP_NODE_NONE
+        let other = Edge.NIL
+        let own = false
+        if how.symmetry_axis is .Some(_) {
+            let m = c.mirror[e.at()]
+            if m == e.at().to_i64() { own = true }
+            else if m != -1 {
+                if c.nodes[m.to_u64()] == geom.HEAP_NODE_NONE { c.refuse(e); continue }
+                other = Edge { i: m.to_u32() }
+                // Too close to go in pairs. It is not looked at again, as in Blender.
+                if !e.share_vert(bm, other).is_nil() { continue }
+            }
+        }
+        if breaks_surface(mut bm, e) || !other.is_nil() && breaks_surface(mut bm, other) { c.refuse_pair(e, other); continue }
+        let co = narrow(c.target(bm, e))
+        if own { co = flat_on(co, how.symmetry_axis ?? 0) }
+        if flips_face(bm, e, co) { c.refuse_pair(e, other); continue }
+        let went = c.collapse(mut bm, e, co)
+        if other.is_nil() || c.nodes[other.at()] == geom.HEAP_NODE_NONE { continue }
+        c.drop(other)
+        if went { let _ = c.collapse(mut bm, other, across(co, how.symmetry_axis ?? 0)) } else { c.refuse(other) }
+    }
+    if !how.triangulate { join_cut_faces(mut bm, from) }
+}
+
+fn Collapser.refuse_pair(mut c: Collapser, e: Edge, other: Edge) {
+    c.refuse(e)
+    if !other.is_nil() { c.drop(other); c.refuse(other) }
+}
