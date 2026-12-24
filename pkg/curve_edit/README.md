@@ -17,9 +17,11 @@ The rest are the operators, one file for each group. They work on the splines of
 | `text/` | `font.*`: typing, the cursor and selection, styles, case, the clipboard, boxes and font files |
 | `ball.blood` | `mball.*`: choosing, copying, deleting and hiding elements |
 
-Three operators take from their properties what Blender takes from the mouse or a popup: `font.selection_set` the place that was clicked, `font.text_insert_unicode` the number of the character, and `font.unlink` works on the regular font of the active text.
+Some operators take from their properties what Blender takes from the mouse or a popup: `curve.select_linked_pick` and `curve.shortest_path_pick` the spline and point, `font.selection_set` the place that was clicked, `font.text_insert_unicode` the number of the character, and `font.unlink` works on the regular font of the active text.
 
-Slips of Blender are copied where the result is usable, such as poly splines that Select Similar never finds by type, or Toggle Case, which only ever makes letters small when the text has a small letter, and changes nothing when it has none. One is not: smoothing the radius, weight or tilt of the last point of a Bezier spline gives 1.7e38 there, and the value of the point before it here.
+Slips of Blender are copied where the result is usable, such as poly splines that Select Similar never finds by type, or Toggle Case, which makes the selection small when the text has a letter from a to z in it and capital when it has none, so doing it twice does not go back. One is not: smoothing the radius, weight or tilt of the last point of a Bezier spline gives 1.7e38 there, and the value of the point before it here.
+
+Not ported: `curve.draw`, `curve.pen`, and showing control points, handles and the text cursor in the 3D view in edit mode.
 
 ## Checks
 
