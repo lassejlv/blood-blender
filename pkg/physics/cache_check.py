@@ -19,6 +19,17 @@ def point_cache(case, w):
     for frame in range(1, 6):
         scene.frame_set(frame)
     op = case["feature"].split(".")[-1]
+    if op in ("add", "remove"):
+        with bpy.context.temp_override(point_cache=cache):
+            bpy.ops.ptcache.bake(bake=True)
+            if op == "remove":
+                bpy.ops.ptcache.add()
+        before = len(modifier.point_cache.point_caches)
+        with bpy.context.temp_override(point_cache=modifier.point_cache):
+            assert "FINISHED" in getattr(bpy.ops.ptcache, op)()
+        cache = modifier.point_cache
+        values = [len(cache.point_caches), cache.point_caches.active_index, cache.is_baked, cache.frame_start, cache.frame_end]
+        return {"changed": values[0] != before, "out": {"slots": items.values(values, w)}}
     with bpy.context.temp_override(point_cache=cache):
         if op.startswith("free"):
             bpy.ops.ptcache.bake(bake=True)
