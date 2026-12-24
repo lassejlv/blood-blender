@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate the rig operator sweeps for tools/parity/parity."""
 import json
+import subprocess
 from pathlib import Path
 
 checks = []
@@ -35,5 +36,68 @@ case("op.armature.click_extrude")
 case("op.armature.extrude", alternatives=[{}, {"props": {"forked": True}}])
 case("op.pose.ik_add", before=selected, alternatives=[{}, {"props": {"with_targets": False}}])
 case("op.pose.ik_clear", before=selected + [["pose.ik_add", {}]])
-result = {"port": {"entry": "rig.parity.main"}, "checks": checks}
-Path(__file__).parents[1].joinpath("parity.json").write_text(json.dumps(result, indent=2) + "\n")
+
+
+def pick(name="Bone", extend=False):
+    return ["rig.select_bone", {"name": name, "extend": extend}]
+
+
+chain = [["armature.click_extrude", {}]]
+chain_all = chain + [["armature.select_all", {"action": "SELECT"}]]
+single = [extra, pick()]
+both = single + [pick("Target", True)]
+for op in ("subdivide", "duplicate", "roll_clear", "switch_direction", "align"):
+    options = {"subdivide": {"number_cuts": 3}, "roll_clear": {"roll": .52}, "duplicate": {"do_flip_names": True}}
+    case("op.armature." + op, before=chain_all, props=options.get(op))
+for op in ("delete", "split", "select_linked", "select_less"):
+    case("op.armature." + op, before=chain + [pick()])
+case("op.armature.dissolve", before=chain_all)
+case("op.armature.select_more", before=chain)
+case("op.armature.fill")
+case("op.armature.parent_set", before=both, sweep=["type"])
+case("op.armature.parent_clear", before=chain + [pick("Bone.001")], sweep=["type"])
+case("op.pose.select_parent", before=chain + [pose, pick("Bone.001")])
+case("op.pose.select_constraint_target", before=selected + [["pose.ik_add", {}], pick()])
+case("op.pose.select_linked", before=chain + [pose, pick()])
+for group, enter in (("armature", []), ("pose", [pose])):
+    case("op." + group + ".select_hierarchy", alternatives=[
+        {"before": chain + enter + [pick(name)], "props": {"direction": direction, "extend": extend}}
+        for direction, name in (("PARENT", "Bone.001"), ("CHILD", "Bone")) for extend in (True, False)])
+    case("op." + group + ".hide", before=[extra] + enter + [pick()],
+         alternatives=[{"props": {"unselected": x}} for x in (True, False)])
+    case("op." + group + ".reveal", before=[extra] + enter + [pick(), [group + ".hide", {}]],
+         alternatives=[{"props": {"select": x}} for x in (True, False)])
+add_col = ["armature.collection_add", {}]
+case("op.armature.collection_add")
+case("op.armature.collection_remove", before=[add_col])
+case("op.armature.collection_move", before=[add_col], props={"direction": "UP"})
+case("op.armature.collection_assign", before=single + [add_col])
+case("op.armature.collection_unassign", before=single)
+case("op.armature.collection_unassign_named", before=single, props={"name": "Bones", "bone_name": "Bone"})
+case("op.armature.collection_create_and_assign", before=both, props={"name": "Guides"})
+case("op.armature.collection_select", before=[extra])
+case("op.armature.collection_deselect", before=both)
+case("op.armature.collection_show_all", before=[["collection", {"is_visible": False}]])
+case("op.armature.collection_unsolo_all", before=[["collection", {"is_solo": True}]])
+case("op.armature.collection_remove_unused", before=[add_col])
+for op in ("assign_to_collection", "move_to_collection"):
+    case("op.armature." + op, before=single, props={"new_collection_name": "Helpers"})
+side = ["armature.bone_primitive_add", {"name": "Hand.L"}]
+other = ["armature.bone_primitive_add", {"name": "Hand.R"}]
+for group, enter, axis in (("armature", [], "type"), ("pose", [pose], "axis")):
+    case("op." + group + ".flip_names", before=[side] + enter + [pick("Hand.L")])
+    case("op." + group + ".autoside_names", before=[extra] + enter + [pick("Target")], sweep=[axis])
+    case("op." + group + ".select_mirror", before=[side, other] + enter + [pick("Hand.L")],
+         alternatives=[{}, {"props": {"extend": True, "only_active": True}}])
+case("op.armature.symmetrize", before=[side, pick("Hand.L")], sweep=["direction"])
+view_query = ("import bpy,json; v=next(a for a in bpy.context.screen.areas if a.type=='VIEW_3D').spaces.active.region_3d;"
+              "print('VIEW:',json.dumps(list(v.view_rotation)))")
+startup = subprocess.check_output([Path.home() / "blender/blender", "-b", "--factory-startup", "--python-expr", view_query], text=True)
+rotation = json.loads(startup.split("VIEW: ", 1)[1].splitlines()[0])
+case("op.armature.calculate_roll", before=chain_all, alternatives=[
+    {"props": {"type": roll}} for roll in ("POS_X", "POS_Z", "GLOBAL_POS_X", "GLOBAL_POS_Y", "GLOBAL_POS_Z",
+                                           "NEG_X", "NEG_Z", "GLOBAL_NEG_X", "GLOBAL_NEG_Y", "GLOBAL_NEG_Z",
+                                           "ACTIVE", "CURSOR")] + [{"view": rotation, "props": {"type": "VIEW"}}])
+rows = ",\n".join("    " + json.dumps(check) for check in checks)
+Path(__file__).parents[1].joinpath("parity.json").write_text(
+    '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
