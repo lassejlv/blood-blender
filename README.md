@@ -11,26 +11,26 @@ One cube with a Subdivision Surface and an Array modifier.
 A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
 
 <!-- status: written by tools/parity/parity readme -->
-**1,545 of 4,156 features done (37.2%)**, counted on 24 December 2026.
+**1,663 of 4,156 features done (40.0%)**, counted on 24 December 2026.
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
+| Geometry | 21 | 21 | 100.0% |
 | Function nodes | 53 | 54 | 98.1% |
 | Transform | 30 | 31 | 96.8% |
-| Physics | 108 | 114 | 94.7% |
+| Armature | 101 | 106 | 95.3% |
+| Physics | 107 | 114 | 93.9% |
 | Modifiers | 45 | 49 | 91.8% |
-| Animation | 211 | 230 | 91.7% |
+| Animation | 210 | 230 | 91.3% |
 | Shared nodes | 13 | 15 | 86.7% |
+| Mesh | 132 | 162 | 81.5% |
+| Constraint | 37 | 47 | 78.7% |
+| Object | 206 | 270 | 76.3% |
 | 3D view | 52 | 71 | 73.2% |
-| Object | 193 | 270 | 71.5% |
-| Geometry | 15 | 21 | 71.4% |
 | Curve | 76 | 107 | 71.0% |
-| Mesh | 115 | 162 | 71.0% |
 | Shader nodes | 66 | 101 | 65.3% |
-| Geometry nodes | 158 | 279 | 56.6% |
-| Paint and sculpt | 97 | 181 | 53.6% |
-| Armature | 52 | 106 | 49.1% |
-| Constraint | 19 | 47 | 40.4% |
+| Geometry nodes | 173 | 279 | 62.0% |
+| Paint and sculpt | 99 | 181 | 54.7% |
 | UV | 13 | 53 | 24.5% |
 | Interface | 84 | 357 | 23.5% |
 | Render settings | 109 | 470 | 23.2% |
