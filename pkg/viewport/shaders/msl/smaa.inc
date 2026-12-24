@@ -15,6 +15,9 @@ struct DefaultConstructible {
 struct type_2 {
     metal::float4 inner[40];
 };
+struct type_3 {
+    metal::float4 inner[6];
+};
 struct View {
     metal::float4x4 winmat;
     metal::float4x4 viewmat;
@@ -24,6 +27,7 @@ struct View {
     metal::float4 misc;
     metal::float4 clipd;
     type_2 theme;
+    type_3 planes;
 };
 struct Object {
     metal::float4x4 model;
@@ -96,6 +100,41 @@ bool is_persp(
     return _e3 != 0.0;
 }
 
+bool clipped(
+    metal::float3 world,
+    constant View& view
+) {
+    uint i_1 = 0u;
+    float _e4 = view.clipd.w;
+    if (_e4 == 0.0) {
+        return false;
+    }
+    uint2 loop_bound = uint2(4294967295u);
+    bool loop_init = true;
+    while(true) {
+        if (metal::all(loop_bound == uint2(0u))) { break; }
+        loop_bound -= uint2(loop_bound.y == 0u, 1u);
+        if (!loop_init) {
+            uint _e25 = i_1;
+            i_1 = _e25 + 1u;
+        }
+        loop_init = false;
+        uint _e10 = i_1;
+        if (_e10 < 6u) {
+        } else {
+            break;
+        }
+        {
+            uint _e15 = i_1;
+            metal::float4 _e17 = uint(_e15) < 6 ? view.planes.inner[_e15] : DefaultConstructible();
+            if (metal::dot(_e17, metal::float4(world, 1.0)) < 0.0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 metal::float4 clip(
     metal::float4 p
 ) {
@@ -150,8 +189,8 @@ metal::float4 no_vertex(
 metal::float3 unpack_normal(
     uint v
 ) {
-    metal::int3 i_2 = metal::int3(static_cast<int>(v << 22u) >> 22u, static_cast<int>(v << 12u) >> 22u, static_cast<int>(v << 2u) >> 22u);
-    return metal::max(static_cast<metal::float3>(i_2) / metal::float3(511.0), metal::float3(-1.0));
+    metal::int3 i_3 = metal::int3(static_cast<int>(v << 22u) >> 22u, static_cast<int>(v << 12u) >> 22u, static_cast<int>(v << 2u) >> 22u);
+    return metal::max(static_cast<metal::float3>(i_3) / metal::float3(511.0), metal::float3(-1.0));
 }
 
 metal::float4 pack_line(
@@ -183,9 +222,9 @@ metal::float4 pack_line(
 }
 
 metal::float4 fullscreen(
-    uint i_1
+    uint i_2
 ) {
-    return metal::float4(static_cast<float>((i_1 & 1u) << 2u) - 1.0, static_cast<float>((i_1 & 2u) << 1u) - 1.0, 0.0, 1.0);
+    return metal::float4(static_cast<float>((i_2 & 1u) << 2u) - 1.0, static_cast<float>((i_2 & 2u) << 1u) - 1.0, 0.0, 1.0);
 }
 
 metal::float4 color(
@@ -258,10 +297,10 @@ Diag search_diag(
         float _e9 = view.size.z;
         at.x = _e5 + (0.25 * _e9);
     }
-    uint2 loop_bound = uint2(4294967295u);
+    uint2 loop_bound_1 = uint2(4294967295u);
     while(true) {
-        if (metal::all(loop_bound == uint2(0u))) { break; }
-        loop_bound -= uint2(loop_bound.y == 0u, 1u);
+        if (metal::all(loop_bound_1 == uint2(0u))) { break; }
+        loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
         float _e20 = steps;
         if (_e20 < 7.0) {
             float _e25 = w_1;
@@ -416,10 +455,10 @@ float search(
     e_8 = along_x ? metal::float2(0.0, 1.0) : metal::float2(1.0, 0.0);
     metal::float4 _e22 = view.size;
     metal::float2 move_by = ((along_x ? metal::float2(2.0, 0.0) : metal::float2(0.0, 2.0)) * _e22.zw) * sign;
-    uint2 loop_bound_1 = uint2(4294967295u);
+    uint2 loop_bound_2 = uint2(4294967295u);
     while(true) {
-        if (metal::all(loop_bound_1 == uint2(0u))) { break; }
-        loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
+        if (metal::all(loop_bound_2 == uint2(0u))) { break; }
+        loop_bound_2 -= uint2(loop_bound_2.y == 0u, 1u);
         float _e27 = at_1.y;
         float _e29 = at_1.x;
         float here = along_x ? _e29 : _e27;

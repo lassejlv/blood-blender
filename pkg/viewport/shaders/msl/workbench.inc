@@ -24,6 +24,9 @@ struct _mslBufferSizes {
 struct type_2 {
     metal::float4 inner[40];
 };
+struct type_3 {
+    metal::float4 inner[6];
+};
 struct View {
     metal::float4x4 winmat;
     metal::float4x4 viewmat;
@@ -33,6 +36,7 @@ struct View {
     metal::float4 misc;
     metal::float4 clipd;
     type_2 theme;
+    type_3 planes;
 };
 struct Object {
     metal::float4x4 model;
@@ -48,11 +52,11 @@ struct Light {
     metal::float4 specular;
     metal::float4 diffuse_wrap;
 };
-struct type_10 {
+struct type_11 {
     Light inner[4];
 };
 struct World {
-    type_10 lights;
+    type_11 lights;
     metal::float4 ambient;
     metal::float4 mode;
     metal::float4 cavity;
@@ -61,11 +65,11 @@ struct World {
     metal::float4 outline;
     metal::float4 options;
 };
-typedef Object type_11[1];
-typedef float type_12[1];
-typedef metal::uint4 type_13[1];
-typedef metal::float4 type_14[1];
-typedef metal::uint2 type_16[1];
+typedef Object type_12[1];
+typedef float type_13[1];
+typedef metal::uint4 type_14[1];
+typedef metal::float4 type_15[1];
+typedef metal::uint2 type_17[1];
 struct V {
     metal::float4 pos;
     metal::float3 normal;
@@ -74,6 +78,7 @@ struct V {
     uint id;
     uint mirrored;
     char _pad6[12];
+    metal::float3 world_pos;
 };
 struct GBuffer {
     metal::float4 material;
@@ -139,6 +144,41 @@ bool is_persp(
     return _e3 != 0.0;
 }
 
+bool clipped(
+    metal::float3 world,
+    constant View& view
+) {
+    uint i_2 = 0u;
+    float _e4 = view.clipd.w;
+    if (_e4 == 0.0) {
+        return false;
+    }
+    uint2 loop_bound = uint2(4294967295u);
+    bool loop_init = true;
+    while(true) {
+        if (metal::all(loop_bound == uint2(0u))) { break; }
+        loop_bound -= uint2(loop_bound.y == 0u, 1u);
+        if (!loop_init) {
+            uint _e25 = i_2;
+            i_2 = _e25 + 1u;
+        }
+        loop_init = false;
+        uint _e10 = i_2;
+        if (_e10 < 6u) {
+        } else {
+            break;
+        }
+        {
+            uint _e15 = i_2;
+            metal::float4 _e17 = uint(_e15) < 6 ? view.planes.inner[_e15] : DefaultConstructible();
+            if (metal::dot(_e17, metal::float4(world, 1.0)) < 0.0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 metal::float4 clip(
     metal::float4 p
 ) {
@@ -193,8 +233,8 @@ metal::float4 no_vertex(
 metal::float3 unpack_normal(
     uint v_3
 ) {
-    metal::int3 i_7 = metal::int3(static_cast<int>(v_3 << 22u) >> 22u, static_cast<int>(v_3 << 12u) >> 22u, static_cast<int>(v_3 << 2u) >> 22u);
-    return metal::max(static_cast<metal::float3>(i_7) / metal::float3(511.0), metal::float3(-1.0));
+    metal::int3 i_8 = metal::int3(static_cast<int>(v_3 << 22u) >> 22u, static_cast<int>(v_3 << 12u) >> 22u, static_cast<int>(v_3 << 2u) >> 22u);
+    return metal::max(static_cast<metal::float3>(i_8) / metal::float3(511.0), metal::float3(-1.0));
 }
 
 metal::float4 pack_line(
@@ -226,14 +266,14 @@ metal::float4 pack_line(
 }
 
 metal::float4 fullscreen(
-    uint i_2
+    uint i_3
 ) {
-    return metal::float4(static_cast<float>((i_2 & 1u) << 2u) - 1.0, static_cast<float>((i_2 & 2u) << 1u) - 1.0, 0.0, 1.0);
+    return metal::float4(static_cast<float>((i_3 & 1u) << 2u) - 1.0, static_cast<float>((i_3 & 2u) << 1u) - 1.0, 0.0, 1.0);
 }
 
 metal::float3 position(
     uint v_4,
-    device type_12 const& positions,
+    device type_13 const& positions,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     uint _e3 = 3u * v_4;
@@ -292,8 +332,8 @@ metal::float3 world_lighting(
     float roughness,
     float metallic,
     metal::float3 n_3,
-    metal::float3 i_3,
-    constant World& world
+    metal::float3 i_4,
+    constant World& world_1
 ) {
     metal::float3 diffuse_color = {};
     metal::float3 specular_color = metal::float3(0.0);
@@ -308,34 +348,34 @@ metal::float3 world_lighting(
     metal::float4 dnl = {};
     uint k_3 = 0u;
     uint k_4 = 0u;
-    float _e8 = world.mode.y;
+    float _e8 = world_1.mode.y;
     bool use_specular = _e8 != 0.0;
     diffuse_color = base;
     if (use_specular) {
         diffuse_color = metal::mix(base, metal::float3(0.0), metallic);
         specular_color = metal::mix(metal::float3(0.05), base, metallic);
     }
-    metal::float4 _e23 = world.ambient;
+    metal::float4 _e23 = world_1.ambient;
     specular_light = _e23.xyz;
-    metal::float4 _e28 = world.ambient;
+    metal::float4 _e28 = world_1.ambient;
     diffuse_light = _e28.xyz;
-    float _e36 = world.lights.inner[0].diffuse_wrap.w;
-    float _e42 = world.lights.inner[1].diffuse_wrap.w;
-    float _e48 = world.lights.inner[2].diffuse_wrap.w;
-    float _e54 = world.lights.inner[3].diffuse_wrap.w;
+    float _e36 = world_1.lights.inner[0].diffuse_wrap.w;
+    float _e42 = world_1.lights.inner[1].diffuse_wrap.w;
+    float _e48 = world_1.lights.inner[2].diffuse_wrap.w;
+    float _e54 = world_1.lights.inner[3].diffuse_wrap.w;
     metal::float4 wrap = metal::float4(_e36, _e42, _e48, _e54);
     if (use_specular) {
-        metal::float3 r = -(metal::reflect(i_3, n_3));
-        uint2 loop_bound = uint2(4294967295u);
-        bool loop_init = true;
+        metal::float3 r = -(metal::reflect(i_4, n_3));
+        uint2 loop_bound_1 = uint2(4294967295u);
+        bool loop_init_1 = true;
         while(true) {
-            if (metal::all(loop_bound == uint2(0u))) { break; }
-            loop_bound -= uint2(loop_bound.y == 0u, 1u);
-            if (!loop_init) {
+            if (metal::all(loop_bound_1 == uint2(0u))) { break; }
+            loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
+            if (!loop_init_1) {
                 uint _e87 = k_1;
                 k_1 = _e87 + 1u;
             }
-            loop_init = false;
+            loop_init_1 = false;
             uint _e63 = k_1;
             if (_e63 < 4u) {
             } else {
@@ -343,7 +383,7 @@ metal::float3 world_lighting(
             }
             {
                 uint _e68 = k_1;
-                metal::float4 _e71 = uint(_e68) < 4 ? world.lights.inner[_e68].direction : DefaultConstructible();
+                metal::float4 _e71 = uint(_e68) < 4 ? world_1.lights.inner[_e68].direction : DefaultConstructible();
                 metal::float3 l = _e71.xyz;
                 uint _e73 = k_1;
                 if (uint(_e73) < 4) {
@@ -351,7 +391,7 @@ metal::float3 world_lighting(
                 }
                 uint _e76 = k_1;
                 if (uint(_e76) < 4) {
-                    angle[_e76] = metal::saturate(metal::dot(metal::normalize(l + i_3), n_3));
+                    angle[_e76] = metal::saturate(metal::dot(metal::normalize(l + i_4), n_3));
                 }
                 uint _e82 = k_1;
                 if (uint(_e82) < 4) {
@@ -368,16 +408,16 @@ metal::float3 world_lighting(
         metal::float4 _e118 = wrapped_lighting(_e113, metal::mix(wrap, metal::float4(1.0), metal::float4(roughness)));
         metal::float4 _e119 = spec;
         spec = metal::mix(_e119, _e118, wrap * wrap);
-        uint2 loop_bound_1 = uint2(4294967295u);
-        bool loop_init_1 = true;
+        uint2 loop_bound_2 = uint2(4294967295u);
+        bool loop_init_2 = true;
         while(true) {
-            if (metal::all(loop_bound_1 == uint2(0u))) { break; }
-            loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
-            if (!loop_init_1) {
+            if (metal::all(loop_bound_2 == uint2(0u))) { break; }
+            loop_bound_2 -= uint2(loop_bound_2.y == 0u, 1u);
+            if (!loop_init_2) {
                 uint _e141 = k_2;
                 k_2 = _e141 + 1u;
             }
-            loop_init_1 = false;
+            loop_init_2 = false;
             uint _e124 = k_2;
             if (_e124 < 4u) {
             } else {
@@ -388,27 +428,27 @@ metal::float3 world_lighting(
                 uint _e128 = k_2;
                 float _e130 = uint(_e128) < 4 ? spec[_e128] : DefaultConstructible();
                 uint _e133 = k_2;
-                metal::float4 _e136 = uint(_e133) < 4 ? world.lights.inner[_e133].specular : DefaultConstructible();
+                metal::float4 _e136 = uint(_e133) < 4 ? world_1.lights.inner[_e133].specular : DefaultConstructible();
                 specular_light = _e127 + (_e130 * _e136.xyz);
             }
         }
-        float nv = metal::saturate(metal::dot(n_3, i_3));
+        float nv = metal::saturate(metal::dot(n_3, i_4));
         metal::float3 _e145 = specular_color;
         specular_color = metal::mix(_e145, metal::float3(1.0), metal::exp2(-8.35 * nv) * (1.0 - roughness));
     }
     metal::float3 _e155 = specular_light;
     metal::float3 _e156 = specular_color;
     specular_light = _e155 * _e156;
-    uint2 loop_bound_2 = uint2(4294967295u);
-    bool loop_init_2 = true;
+    uint2 loop_bound_3 = uint2(4294967295u);
+    bool loop_init_3 = true;
     while(true) {
-        if (metal::all(loop_bound_2 == uint2(0u))) { break; }
-        loop_bound_2 -= uint2(loop_bound_2.y == 0u, 1u);
-        if (!loop_init_2) {
+        if (metal::all(loop_bound_3 == uint2(0u))) { break; }
+        loop_bound_3 -= uint2(loop_bound_3.y == 0u, 1u);
+        if (!loop_init_3) {
             uint _e175 = k_3;
             k_3 = _e175 + 1u;
         }
-        loop_init_2 = false;
+        loop_init_3 = false;
         uint _e161 = k_3;
         if (_e161 < 4u) {
         } else {
@@ -417,7 +457,7 @@ metal::float3 world_lighting(
         {
             uint _e164 = k_3;
             uint _e168 = k_3;
-            metal::float4 _e171 = uint(_e168) < 4 ? world.lights.inner[_e168].direction : DefaultConstructible();
+            metal::float4 _e171 = uint(_e168) < 4 ? world_1.lights.inner[_e168].direction : DefaultConstructible();
             if (uint(_e164) < 4) {
                 dnl[_e164] = metal::dot(_e171.xyz, n_3);
             }
@@ -425,16 +465,16 @@ metal::float3 world_lighting(
     }
     metal::float4 _e177 = dnl;
     metal::float4 _e178 = wrapped_lighting(_e177, wrap);
-    uint2 loop_bound_3 = uint2(4294967295u);
-    bool loop_init_3 = true;
+    uint2 loop_bound_4 = uint2(4294967295u);
+    bool loop_init_4 = true;
     while(true) {
-        if (metal::all(loop_bound_3 == uint2(0u))) { break; }
-        loop_bound_3 -= uint2(loop_bound_3.y == 0u, 1u);
-        if (!loop_init_3) {
+        if (metal::all(loop_bound_4 == uint2(0u))) { break; }
+        loop_bound_4 -= uint2(loop_bound_4.y == 0u, 1u);
+        if (!loop_init_4) {
             uint _e197 = k_4;
             k_4 = _e197 + 1u;
         }
-        loop_init_3 = false;
+        loop_init_4 = false;
         uint _e181 = k_4;
         if (_e181 < 4u) {
         } else {
@@ -444,7 +484,7 @@ metal::float3 world_lighting(
             metal::float3 _e184 = diffuse_light;
             uint _e185 = k_4;
             uint _e189 = k_4;
-            metal::float4 _e192 = uint(_e189) < 4 ? world.lights.inner[_e189].diffuse_wrap : DefaultConstructible();
+            metal::float4 _e192 = uint(_e189) < 4 ? world_1.lights.inner[_e189].diffuse_wrap : DefaultConstructible();
             diffuse_light = _e184 + ((uint(_e185) < 4 ? _e178[_e185] : DefaultConstructible()) * _e192.xyz);
         }
     }
@@ -460,16 +500,16 @@ metal::float3 world_lighting(
 metal::float3 matcap_lighting(
     metal::float3 base_1,
     metal::float3 n_4,
-    metal::float3 i_4,
-    constant World& world,
+    metal::float3 i_5,
+    constant World& world_1,
     metal::texture2d_array<float, metal::access::sample> matcap,
     metal::sampler linear_clamp
 ) {
     metal::float2 uv = {};
-    float a_1 = 1.0 / (1.0 + i_4.z);
-    float b_2 = (-(i_4.x) * i_4.y) * a_1;
-    uv = metal::float2(metal::dot(metal::float3(1.0 - ((i_4.x * i_4.x) * a_1), b_2, -(i_4.x)), n_4), metal::dot(metal::float3(b_2, 1.0 - ((i_4.y * i_4.y) * a_1), -(i_4.y)), n_4));
-    float _e38 = world.mode.z;
+    float a_1 = 1.0 / (1.0 + i_5.z);
+    float b_2 = (-(i_5.x) * i_5.y) * a_1;
+    uv = metal::float2(metal::dot(metal::float3(1.0 - ((i_5.x * i_5.x) * a_1), b_2, -(i_5.x)), n_4), metal::dot(metal::float3(b_2, 1.0 - ((i_5.y * i_5.y) * a_1), -(i_5.y)), n_4));
+    float _e38 = world_1.mode.z;
     if (_e38 != 0.0) {
         float _e43 = uv.x;
         uv.x = -(_e43);
@@ -482,7 +522,7 @@ metal::float3 matcap_lighting(
     metal::float2 _e60 = uv;
     metal::float4 _e63 = matcap.sample(linear_clamp, _e60, 1, metal::level(0.0));
     metal::float3 specular = _e63.xyz;
-    float _e69 = world.mode.y;
+    float _e69 = world_1.mode.y;
     return (diffuse * base_1) + (specular * _e69);
 }
 
@@ -504,19 +544,19 @@ metal::float3 shade(
     float roughness_1,
     float metallic_1,
     metal::float3 n_5,
-    metal::float3 i_5,
-    constant World& world,
+    metal::float3 i_6,
+    constant World& world_1,
     metal::texture2d_array<float, metal::access::sample> matcap,
     metal::sampler linear_clamp
 ) {
-    float _e8 = world.mode.x;
+    float _e8 = world_1.mode.x;
     if (_e8 == 1.0) {
-        metal::float3 _e11 = matcap_lighting(base_2, n_5, i_5, world, matcap, linear_clamp);
+        metal::float3 _e11 = matcap_lighting(base_2, n_5, i_6, world_1, matcap, linear_clamp);
         return _e11;
     }
-    float _e15 = world.mode.x;
+    float _e15 = world_1.mode.x;
     if (_e15 == 0.0) {
-        metal::float3 _e18 = world_lighting(base_2, roughness_1, metallic_1, n_5, i_5, world);
+        metal::float3 _e18 = world_lighting(base_2, roughness_1, metallic_1, n_5, i_6, world_1);
         return _e18;
     }
     return base_2;
@@ -591,15 +631,15 @@ metal::float2 cavity(
     float depth,
     metal::float3 normal,
     constant View& view,
-    constant World& world,
-    device type_14 const& cavity_samples,
+    constant World& world_1,
+    device type_15 const& cavity_samples,
     metal::depth2d<float, metal::access::sample> depth_tx,
     metal::texture2d<float, metal::access::sample> jitter_tx,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     float closed = 0.0;
     float edges = 0.0;
-    uint i_6 = {};
+    uint i_7 = {};
     float sd = {};
     metal::float3 sp = {};
     if (depth == 0.0) {
@@ -610,7 +650,7 @@ metal::float2 cavity(
     metal::int2 at = naga_f2i32(metal::floor(uv_4 * _e10.xy)) & metal::int2(63);
     metal::float4 _e20 = (uint(0) < jitter_tx.get_num_mip_levels() && metal::all(metal::uint2(at) < metal::uint2(jitter_tx.get_width(0), jitter_tx.get_height(0))) ? jitter_tx.read(metal::uint2(at), 0): DefaultConstructible());
     metal::float3 noise = _e20.xyz;
-    float distance = world.cavity_factor.z;
+    float distance = world_1.cavity_factor.z;
     float _e30 = view.winmat[2].w;
     float _e37 = view.winmat[3].w;
     float w_1 = (_e30 * _e7.z) + _e37;
@@ -618,26 +658,26 @@ metal::float2 cavity(
     float _e48 = view.winmat[1].y;
     metal::float2 offset = ((metal::float2(_e43, _e48) * distance) / metal::float2(w_1)) * 0.5;
     metal::float2 rot_y = metal::float2(-(noise.y), noise.x);
-    float _e66 = world.cavity.x;
-    i_6 = naga_f2u32(_e66);
-    uint2 loop_bound_4 = uint2(4294967295u);
-    bool loop_init_4 = true;
+    float _e66 = world_1.cavity.x;
+    i_7 = naga_f2u32(_e66);
+    uint2 loop_bound_5 = uint2(4294967295u);
+    bool loop_init_5 = true;
     while(true) {
-        if (metal::all(loop_bound_4 == uint2(0u))) { break; }
-        loop_bound_4 -= uint2(loop_bound_4.y == 0u, 1u);
-        if (!loop_init_4) {
-            uint _e145 = i_6;
-            i_6 = _e145 + 1u;
+        if (metal::all(loop_bound_5 == uint2(0u))) { break; }
+        loop_bound_5 -= uint2(loop_bound_5.y == 0u, 1u);
+        if (!loop_init_5) {
+            uint _e145 = i_7;
+            i_7 = _e145 + 1u;
         }
-        loop_init_4 = false;
-        uint _e69 = i_6;
-        float _e73 = world.cavity.y;
+        loop_init_5 = false;
+        uint _e69 = i_7;
+        float _e73 = world_1.cavity.y;
         if (_e69 < naga_f2u32(_e73)) {
         } else {
             break;
         }
         {
-            uint _e77 = i_6;
+            uint _e77 = i_7;
             metal::float4 _e79 = uint(_e77) < 1 + (_buffer_sizes.size9 - 0 - 16) / 16 ? cavity_samples[_e77] : DefaultConstructible();
             metal::float3 s = _e79.xyz;
             metal::float2 dir2_ = metal::float2(metal::dot(s.xy, noise.xy), metal::dot(s.xy, rot_y)) * (s.z + noise.z);
@@ -665,7 +705,7 @@ metal::float2 cavity(
             float len_1 = metal::length(dir);
             float f_1 = metal::dot(dir, normal);
             float bias = (0.05 * len_1) + 0.0001;
-            float _e127 = world.cavity.w;
+            float _e127 = world_1.cavity.w;
             float attenuation = 1.0 / (len_1 * (1.0 + ((len_1 * len_1) * _e127)));
             if (f_1 > -(bias)) {
                 float _e136 = closed;
@@ -678,15 +718,15 @@ metal::float2 cavity(
         }
     }
     float _e147 = closed;
-    float _e151 = world.cavity.z;
+    float _e151 = world_1.cavity.z;
     closed = _e147 * _e151;
     float _e153 = edges;
-    float _e157 = world.cavity.z;
+    float _e157 = world_1.cavity.z;
     edges = _e153 * _e157;
     float _e159 = closed;
-    float _e163 = world.cavity_factor.x;
+    float _e163 = world_1.cavity_factor.x;
     float _e168 = edges;
-    float _e172 = world.cavity_factor.y;
+    float _e172 = world_1.cavity_factor.y;
     return metal::float2(metal::clamp(_e159 * _e163, 0.0, 1.0), _e168 * _e172);
 }
 
@@ -703,7 +743,7 @@ float soft_clamp(
 float curvature(
     metal::float2 uv_5,
     constant View& view,
-    constant World& world,
+    constant World& world_1,
     metal::texture2d<float, metal::access::sample> normal_tx,
     metal::texture2d<uint, metal::access::sample> id_tx
 ) {
@@ -763,11 +803,11 @@ float curvature(
     metal::float3 _e99 = normal_decode(_e97.xy);
     float d_1 = ((_e73.y - _e81.y) + _e90.x) - _e99.x;
     if (d_1 < 0.0) {
-        float _e108 = world.curvature.y;
+        float _e108 = world_1.curvature.y;
         float _e109 = soft_clamp(-(d_1), _e108);
         return -2.0 * _e109;
     }
-    float _e115 = world.curvature.x;
+    float _e115 = world_1.curvature.x;
     float _e116 = soft_clamp(d_1, _e115);
     return 2.0 * _e116;
 }
@@ -781,34 +821,37 @@ struct vsOutput {
     metal::float3 surface [[user(loc2), flat]];
     uint id [[user(loc3), flat]];
     uint mirrored [[user(loc4), flat]];
+    metal::float3 world_pos [[user(loc5), center_perspective]];
 };
 vertex vsOutput vs(
   uint i [[vertex_id]]
 , uint o [[instance_id]]
 , constant View& view [[buffer(0)]]
-, constant World& world [[buffer(1)]]
-, device type_11 const& objects [[buffer(2)]]
-, device type_12 const& positions [[buffer(3)]]
-, device type_13 const& corners [[buffer(4)]]
-, device type_14 const& materials [[buffer(5)]]
-, device type_16 const& colors [[buffer(6)]]
+, constant World& world_1 [[buffer(1)]]
+, device type_12 const& objects [[buffer(2)]]
+, device type_13 const& positions [[buffer(3)]]
+, device type_14 const& corners [[buffer(4)]]
+, device type_15 const& materials [[buffer(5)]]
+, device type_17 const& colors [[buffer(6)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     V out = {};
     bool local = {};
     Object ob_2 = uint(o) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o] : DefaultConstructible();
     metal::uint4 c_2 = uint(i) < 1 + (_buffer_sizes.size4 - 0 - 16) / 16 ? corners[i] : DefaultConstructible();
-    metal::float4x4 _e12 = view.winmat;
-    metal::float3 _e15 = position(c_2.x, positions, _buffer_sizes);
-    metal::float3 _e16 = to_view(ob_2.model, _e15, view);
-    metal::float4 _e20 = clip(_e12 * metal::float4(_e16, 1.0));
-    out.pos = _e20;
-    metal::float3 _e23 = unpack_normal(c_2.y);
-    metal::float3 _e24 = normal_to_world(ob_2, _e23);
-    metal::float3 _e25 = world_to_view_dir(_e24, view);
-    out.normal = metal::normalize(_e25);
-    uint _e36 = ob_2.info.z + metal::min(c_2.z, ob_2.info.w - 1u);
-    metal::float4 m = uint(_e36) < 1 + (_buffer_sizes.size5 - 0 - 16) / 16 ? materials[_e36] : DefaultConstructible();
+    metal::float3 _e12 = position(c_2.x, positions, _buffer_sizes);
+    out.world_pos = (ob_2.model * metal::float4(_e12, 1.0)).xyz;
+    metal::float4x4 _e20 = view.winmat;
+    metal::float4x4 _e23 = view.viewmat;
+    metal::float3 _e25 = out.world_pos;
+    metal::float4 _e30 = clip(_e20 * (_e23 * metal::float4(_e25, 1.0)));
+    out.pos = _e30;
+    metal::float3 _e33 = unpack_normal(c_2.y);
+    metal::float3 _e34 = normal_to_world(ob_2, _e33);
+    metal::float3 _e35 = world_to_view_dir(_e34, view);
+    out.normal = metal::normalize(_e35);
+    uint _e46 = ob_2.info.z + metal::min(c_2.z, ob_2.info.w - 1u);
+    metal::float4 m = uint(_e46) < 1 + (_buffer_sizes.size5 - 0 - 16) / 16 ? materials[_e46] : DefaultConstructible();
     out.color = m.xyz;
     if (m.x == -1.0) {
         metal::uint2 k_5 = uint(i) < 1 + (_buffer_sizes.size6 - 0 - 8) / 8 ? colors[i] : DefaultConstructible();
@@ -818,22 +861,22 @@ vertex vsOutput vs(
     out.surface = static_cast<metal::float3>(metal::uint3((bits >> 16u) & 255u, (bits >> 8u) & 255u, bits & 255u)) / metal::float3(255.0);
     out.id = ob_2.info.y;
     out.mirrored = ob_2.info.x & OB_MIRRORED;
-    float _e83 = world.curvature.z;
-    if (_e83 != 0.0) {
-        float _e90 = out.surface[0];
-        float _e96 = world.curvature.z;
-        local = (_e90 == 1.0) != (_e96 == 1.0);
+    float _e93 = world_1.curvature.z;
+    if (_e93 != 0.0) {
+        float _e100 = out.surface[0];
+        float _e106 = world_1.curvature.z;
+        local = (_e100 == 1.0) != (_e106 == 1.0);
     } else {
         local = false;
     }
-    bool _e101 = local;
-    if (_e101) {
-        metal::float4 _e103 = no_vertex();
-        out.pos = _e103;
+    bool _e111 = local;
+    if (_e111) {
+        metal::float4 _e113 = no_vertex();
+        out.pos = _e113;
     }
-    V _e104 = out;
-    const auto _tmp = _e104;
-    return vsOutput { _tmp.pos, _tmp.normal, _tmp.color, _tmp.surface, _tmp.id, _tmp.mirrored };
+    V _e114 = out;
+    const auto _tmp = _e114;
+    return vsOutput { _tmp.pos, _tmp.normal, _tmp.color, _tmp.surface, _tmp.id, _tmp.mirrored, _tmp.world_pos };
 }
 
 
@@ -843,6 +886,7 @@ struct fs_opaqueInput {
     metal::float3 surface [[user(loc2), flat]];
     uint id [[user(loc3), flat]];
     uint mirrored [[user(loc4), flat]];
+    metal::float3 world_pos [[user(loc5), center_perspective]];
 };
 struct fs_opaqueOutput {
     metal::float4 material [[color(0)]];
@@ -853,33 +897,38 @@ fragment fs_opaqueOutput fs_opaque(
   fs_opaqueInput varyings_1 [[stage_in]]
 , metal::float4 pos_1 [[position]]
 , bool facing [[front_facing]]
-, constant World& world [[buffer(1)]]
+, constant View& view [[buffer(0)]]
+, constant World& world_1 [[buffer(1)]]
 ) {
-    const V v = { pos_1, varyings_1.normal, varyings_1.color, varyings_1.surface, varyings_1.id, varyings_1.mirrored };
+    const V v = { pos_1, varyings_1.normal, varyings_1.color, varyings_1.surface, varyings_1.id, varyings_1.mirrored, {}, varyings_1.world_pos };
     bool local_1 = {};
     GBuffer out_1 = {};
-    bool _e2 = faces_us(v, facing);
-    float _e6 = world.options.x;
-    if (_e6 != 0.0) {
-        local_1 = !(_e2);
+    bool _e3 = clipped(v.world_pos, view);
+    if (_e3) {
+        metal::discard_fragment();
+    }
+    bool _e4 = faces_us(v, facing);
+    float _e8 = world_1.options.x;
+    if (_e8 != 0.0) {
+        local_1 = !(_e4);
     } else {
         local_1 = false;
     }
-    bool _e13 = local_1;
-    if (_e13) {
+    bool _e15 = local_1;
+    if (_e15) {
         metal::discard_fragment();
     }
-    metal::float2 _e17 = normal_encode(_e2, v.normal);
-    out_1.normal = _e17;
-    float _e24 = pair_encode(v.surface[1], v.surface[2]);
-    out_1.material = metal::float4(v.color, _e24);
-    float _e29 = world.mode.x;
-    if (_e29 == 1.0) {
-        out_1.material.w = static_cast<float>(_e2);
+    metal::float2 _e19 = normal_encode(_e4, v.normal);
+    out_1.normal = _e19;
+    float _e26 = pair_encode(v.surface[1], v.surface[2]);
+    out_1.material = metal::float4(v.color, _e26);
+    float _e31 = world_1.mode.x;
+    if (_e31 == 1.0) {
+        out_1.material.w = static_cast<float>(_e4);
     }
     out_1.id = v.id;
-    GBuffer _e37 = out_1;
-    const auto _tmp = _e37;
+    GBuffer _e39 = out_1;
+    const auto _tmp = _e39;
     return fs_opaqueOutput { _tmp.material, _tmp.normal, _tmp.id };
 }
 
@@ -890,6 +939,7 @@ struct fs_idInput {
     metal::float3 surface [[user(loc2), flat]];
     uint id [[user(loc3), flat]];
     uint mirrored [[user(loc4), flat]];
+    metal::float3 world_pos [[user(loc5), center_perspective]];
 };
 struct fs_idOutput {
     uint member_2 [[color(0)]];
@@ -898,19 +948,24 @@ fragment fs_idOutput fs_id(
   fs_idInput varyings_2 [[stage_in]]
 , metal::float4 pos_2 [[position]]
 , bool facing_1 [[front_facing]]
-, constant World& world [[buffer(1)]]
+, constant View& view [[buffer(0)]]
+, constant World& world_1 [[buffer(1)]]
 ) {
-    const V v_1 = { pos_2, varyings_2.normal, varyings_2.color, varyings_2.surface, varyings_2.id, varyings_2.mirrored };
+    const V v_1 = { pos_2, varyings_2.normal, varyings_2.color, varyings_2.surface, varyings_2.id, varyings_2.mirrored, {}, varyings_2.world_pos };
     bool local_2 = {};
-    float _e5 = world.options.x;
-    if (_e5 != 0.0) {
-        bool _e10 = faces_us(v_1, facing_1);
-        local_2 = !(_e10);
+    bool _e3 = clipped(v_1.world_pos, view);
+    if (_e3) {
+        metal::discard_fragment();
+    }
+    float _e7 = world_1.options.x;
+    if (_e7 != 0.0) {
+        bool _e12 = faces_us(v_1, facing_1);
+        local_2 = !(_e12);
     } else {
         local_2 = false;
     }
-    bool _e13 = local_2;
-    if (_e13) {
+    bool _e15 = local_2;
+    if (_e15) {
         metal::discard_fragment();
     }
     return fs_idOutput { v_1.id };
@@ -923,6 +978,7 @@ struct fs_transparentInput {
     metal::float3 surface [[user(loc2), flat]];
     uint id [[user(loc3), flat]];
     uint mirrored [[user(loc4), flat]];
+    metal::float3 world_pos [[user(loc5), center_perspective]];
 };
 struct fs_transparentOutput {
     metal::float4 accum [[color(0)]];
@@ -933,32 +989,36 @@ fragment fs_transparentOutput fs_transparent(
 , metal::float4 pos_3 [[position]]
 , bool facing_2 [[front_facing]]
 , constant View& view [[buffer(0)]]
-, constant World& world [[buffer(1)]]
+, constant World& world_1 [[buffer(1)]]
 , metal::texture2d_array<float, metal::access::sample> matcap [[texture(8)]]
 , metal::sampler linear_clamp [[sampler(12)]]
 ) {
-    const V v_2 = { pos_3, varyings_3.normal, varyings_3.color, varyings_3.surface, varyings_3.id, varyings_3.mirrored };
+    const V v_2 = { pos_3, varyings_3.normal, varyings_3.color, varyings_3.surface, varyings_3.id, varyings_3.mirrored, {}, varyings_3.world_pos };
     bool local_3 = {};
-    float _e5 = world.options.x;
-    if (_e5 != 0.0) {
-        bool _e10 = faces_us(v_2, facing_2);
-        local_3 = !(_e10);
+    bool _e3 = clipped(v_2.world_pos, view);
+    if (_e3) {
+        metal::discard_fragment();
+    }
+    float _e7 = world_1.options.x;
+    if (_e7 != 0.0) {
+        bool _e12 = faces_us(v_2, facing_2);
+        local_3 = !(_e12);
     } else {
         local_3 = false;
     }
-    bool _e13 = local_3;
-    if (_e13) {
+    bool _e15 = local_3;
+    if (_e15) {
         metal::discard_fragment();
     }
-    metal::float2 _e22 = px(v_2.pos, view);
-    metal::float4 _e25 = view.size;
-    metal::float3 _e28 = incident(_e22 * _e25.zw, view);
-    metal::float3 _e29 = shade(v_2.color, v_2.surface[1], v_2.surface[2], metal::normalize(v_2.normal), _e28, world, matcap, linear_clamp);
-    float _e35 = world.mode.w;
-    float alpha = v_2.surface[0] * _e35;
-    float _e39 = weight(v_2.pos.z, view);
-    float w_2 = _e39 * alpha;
-    const auto _tmp = Accum {metal::float4(_e29 * w_2, alpha), metal::float4(w_2)};
+    metal::float2 _e24 = px(v_2.pos, view);
+    metal::float4 _e27 = view.size;
+    metal::float3 _e30 = incident(_e24 * _e27.zw, view);
+    metal::float3 _e31 = shade(v_2.color, v_2.surface[1], v_2.surface[2], metal::normalize(v_2.normal), _e30, world_1, matcap, linear_clamp);
+    float _e37 = world_1.mode.w;
+    float alpha = v_2.surface[0] * _e37;
+    float _e41 = weight(v_2.pos.z, view);
+    float w_2 = _e41 * alpha;
+    const auto _tmp = Accum {metal::float4(_e31 * w_2, alpha), metal::float4(w_2)};
     return fs_transparentOutput { _tmp.accum, _tmp.weight };
 }
 
@@ -984,10 +1044,10 @@ struct fs_resolveOutput {
 fragment fs_resolveOutput fs_resolve(
   metal::float4 frag [[position]]
 , constant View& view [[buffer(0)]]
-, constant World& world [[buffer(1)]]
+, constant World& world_1 [[buffer(1)]]
 , metal::texture2d_array<float, metal::access::sample> matcap [[texture(8)]]
 , metal::sampler linear_clamp [[sampler(12)]]
-, device type_14 const& cavity_samples [[buffer(7)]]
+, device type_15 const& cavity_samples [[buffer(7)]]
 , metal::depth2d<float, metal::access::sample> depth_tx [[texture(9)]]
 , metal::texture2d<float, metal::access::sample> normal_tx [[texture(10)]]
 , metal::texture2d<float, metal::access::sample> material_tx [[texture(11)]]
@@ -1013,7 +1073,7 @@ fragment fs_resolveOutput fs_resolve(
     metal::float3 _e18 = normal_decode(_e16.xy);
     n = _e18;
     metal::float4 m_1 = (uint(0) < material_tx.get_num_mip_levels() && metal::all(metal::uint2(t) < metal::uint2(material_tx.get_width(0), material_tx.get_height(0))) ? material_tx.read(metal::uint2(t), 0): DefaultConstructible());
-    float _e30 = world.mode.x;
+    float _e30 = world_1.mode.x;
     if (_e30 == 1.0) {
         if (m_1.w <= 0.0) {
             metal::float3 _e36 = n;
@@ -1028,18 +1088,18 @@ fragment fs_resolveOutput fs_resolve(
     float _e52 = metal_;
     metal::float3 _e53 = n;
     metal::float3 _e54 = incident(uv_6, view);
-    metal::float3 _e55 = shade(m_1.xyz, _e51, _e52, _e53, _e54, world, matcap, linear_clamp);
+    metal::float3 _e55 = shade(m_1.xyz, _e51, _e52, _e53, _e54, world_1, matcap, linear_clamp);
     color = _e55;
-    float _e65 = world.cavity_factor.w;
+    float _e65 = world_1.cavity_factor.w;
     if (_e65 != 0.0) {
         metal::float4 _e70 = (uint(0) < normal_tx.get_num_mip_levels() && metal::all(metal::uint2(t) < metal::uint2(normal_tx.get_width(0), normal_tx.get_height(0))) ? normal_tx.read(metal::uint2(t), 0): DefaultConstructible());
         metal::float3 _e72 = normal_decode(_e70.xy);
-        metal::float2 _e73 = cavity(uv_6, depth_1, _e72, view, world, cavity_samples, depth_tx, jitter_tx, _buffer_sizes);
+        metal::float2 _e73 = cavity(uv_6, depth_1, _e72, view, world_1, cavity_samples, depth_tx, jitter_tx, _buffer_sizes);
         c = _e73;
     }
-    float _e77 = world.curvature.w;
+    float _e77 = world_1.curvature.w;
     if (_e77 != 0.0) {
-        float _e80 = curvature(uv_6, view, world, normal_tx, id_tx);
+        float _e80 = curvature(uv_6, view, world_1, normal_tx, id_tx);
         k = _e80;
     }
     metal::float3 _e81 = color;
@@ -1060,7 +1120,7 @@ struct fs_object_outlineOutput {
 fragment fs_object_outlineOutput fs_object_outline(
   metal::float4 frag_1 [[position]]
 , constant View& view [[buffer(0)]]
-, constant World& world [[buffer(1)]]
+, constant World& world_1 [[buffer(1)]]
 , metal::texture2d<uint, metal::access::sample> id_tx [[texture(13)]]
 ) {
     metal::float2 _e1 = px(frag_1, view);
@@ -1084,7 +1144,7 @@ fragment fs_object_outlineOutput fs_object_outline(
     metal::int2 _e55 = texel(uv_7 - dx_1, view);
     metal::uint4 _e57 = (uint(0) < id_tx.get_num_mip_levels() && metal::all(metal::uint2(_e55) < metal::uint2(id_tx.get_width(0), id_tx.get_height(0))) ? id_tx.read(metal::uint2(_e55), 0): DefaultConstructible());
     metal::uint4 around = metal::uint4(_e39.x, _e45.x, _e51.x, _e57.x);
-    metal::float4 _e62 = world.outline;
+    metal::float4 _e62 = world_1.outline;
     return fs_object_outlineOutput { _e62 * (1.0 - metal::dot(static_cast<metal::float4>(around == metal::uint4(id)), metal::float4(0.25))) };
 }
 

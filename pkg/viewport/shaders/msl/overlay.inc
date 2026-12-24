@@ -24,6 +24,9 @@ struct _mslBufferSizes {
 struct type_2 {
     metal::float4 inner[40];
 };
+struct type_3 {
+    metal::float4 inner[6];
+};
 struct View {
     metal::float4x4 winmat;
     metal::float4x4 viewmat;
@@ -33,6 +36,7 @@ struct View {
     metal::float4 misc;
     metal::float4 clipd;
     type_2 theme;
+    type_3 planes;
 };
 struct Object {
     metal::float4x4 model;
@@ -43,7 +47,7 @@ struct Object {
     metal::uint4 info;
     metal::float4 extra;
 };
-struct type_11 {
+struct type_12 {
     metal::float4 inner[8];
 };
 struct Pass {
@@ -51,18 +55,19 @@ struct Pass {
     metal::float4 b;
     metal::float4 c;
     metal::float4 d;
-    type_11 steps;
+    type_12 steps;
 };
-typedef Object type_12[1];
-typedef float type_13[1];
-typedef metal::uint4 type_14[1];
-typedef metal::uint2 type_16[1];
-typedef metal::float4 type_17[1];
+typedef Object type_13[1];
+typedef float type_14[1];
+typedef metal::uint4 type_15[1];
+typedef metal::uint2 type_17[1];
+typedef metal::float4 type_18[1];
 struct L {
     metal::float4 pos;
     metal::float4 color;
     metal::float2 start;
     metal::float2 at;
+    metal::float3 world_pos;
 };
 struct Out {
     metal::float4 color;
@@ -78,15 +83,18 @@ struct Id {
     metal::float4 pos;
     uint id;
     char _pad2[12];
+    metal::float3 world_pos;
 };
 struct Side {
     metal::float4 pos;
     uint mirrored;
     char _pad2[12];
+    metal::float3 world_pos;
 };
 struct Tint {
     metal::float4 pos;
     metal::float4 color;
+    metal::float3 world_pos;
 };
 struct Edge {
     metal::float4 pos;
@@ -94,12 +102,14 @@ struct Edge {
     metal::float4 outer;
     float coord;
     char _pad4[12];
+    metal::float3 world_pos;
 };
 struct End {
     metal::float4 pos;
     metal::float4 color;
+    metal::float3 world_pos;
 };
-struct type_20 {
+struct type_21 {
     uint inner[6];
 };
 struct Dot {
@@ -109,7 +119,7 @@ struct Dot {
     float crease;
     char _pad4[4];
 };
-struct type_21 {
+struct type_22 {
     metal::float2 inner[6];
 };
 struct Origin {
@@ -134,10 +144,10 @@ struct GridEnd {
     bool shown;
     char _pad3[7];
 };
-struct type_22 {
+struct type_23 {
     GridEnd inner[2];
 };
-struct type_24 {
+struct type_25 {
     float inner[4];
 };
 struct Flat {
@@ -209,6 +219,41 @@ bool is_persp(
     return _e3 != 0.0;
 }
 
+bool clipped(
+    metal::float3 world,
+    constant View& view
+) {
+    uint i_13 = 0u;
+    float _e4 = view.clipd.w;
+    if (_e4 == 0.0) {
+        return false;
+    }
+    uint2 loop_bound = uint2(4294967295u);
+    bool loop_init = true;
+    while(true) {
+        if (metal::all(loop_bound == uint2(0u))) { break; }
+        loop_bound -= uint2(loop_bound.y == 0u, 1u);
+        if (!loop_init) {
+            uint _e25 = i_13;
+            i_13 = _e25 + 1u;
+        }
+        loop_init = false;
+        uint _e10 = i_13;
+        if (_e10 < 6u) {
+        } else {
+            break;
+        }
+        {
+            uint _e15 = i_13;
+            metal::float4 _e17 = uint(_e15) < 6 ? view.planes.inner[_e15] : DefaultConstructible();
+            if (metal::dot(_e17, metal::float4(world, 1.0)) < 0.0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 metal::float4 clip(
     metal::float4 p
 ) {
@@ -263,8 +308,8 @@ metal::float4 no_vertex(
 metal::float3 unpack_normal(
     uint v_10
 ) {
-    metal::int3 i_16 = metal::int3(static_cast<int>(v_10 << 22u) >> 22u, static_cast<int>(v_10 << 12u) >> 22u, static_cast<int>(v_10 << 2u) >> 22u);
-    return metal::max(static_cast<metal::float3>(i_16) / metal::float3(511.0), metal::float3(-1.0));
+    metal::int3 i_17 = metal::int3(static_cast<int>(v_10 << 22u) >> 22u, static_cast<int>(v_10 << 12u) >> 22u, static_cast<int>(v_10 << 2u) >> 22u);
+    return metal::max(static_cast<metal::float3>(i_17) / metal::float3(511.0), metal::float3(-1.0));
 }
 
 metal::float4 pack_line(
@@ -296,14 +341,14 @@ metal::float4 pack_line(
 }
 
 metal::float4 fullscreen(
-    uint i_13
+    uint i_14
 ) {
-    return metal::float4(static_cast<float>((i_13 & 1u) << 2u) - 1.0, static_cast<float>((i_13 & 2u) << 1u) - 1.0, 0.0, 1.0);
+    return metal::float4(static_cast<float>((i_14 & 1u) << 2u) - 1.0, static_cast<float>((i_14 & 2u) << 1u) - 1.0, 0.0, 1.0);
 }
 
 metal::float3 position(
     uint v_11,
-    device type_13 const& positions,
+    device type_14 const& positions,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     uint _e3 = 3u * v_11;
@@ -414,8 +459,8 @@ End edit_end(
     uint edge_1,
     constant View& view,
     constant Pass& p_3,
-    device type_13 const& positions,
-    device type_16 const& vert_data,
+    device type_14 const& positions,
+    device type_17 const& vert_data,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     metal::float4 pos_9 = {};
@@ -453,7 +498,8 @@ End edit_end(
     metal::float4 _e64 = color_8;
     metal::float3 _e66 = unpack_normal(d.x);
     metal::float4 _e67 = by_facing(_e64, ob_4, _e66, _e8, view, p_3);
-    return End {_e63, _e67};
+    metal::float3 _e69 = position(v_13, positions, _buffer_sizes);
+    return End {_e63, _e67, (ob_4.model * metal::float4(_e69, 1.0)).xyz};
 }
 
 metal::float4 edge_outer(
@@ -493,29 +539,29 @@ uint naga_mod(uint lhs, uint rhs) {
 }
 
 metal::float2 point_quad(
-    uint i_14
+    uint i_15
 ) {
-    uint _e21 = naga_mod(i_14, 6u);
-    return uint(_e21) < 6 ? type_21 {{metal::float2(-1.0, -1.0), metal::float2(1.0, -1.0), metal::float2(1.0, 1.0), metal::float2(-1.0, -1.0), metal::float2(1.0, 1.0), metal::float2(-1.0, 1.0)}}.inner[_e21] : DefaultConstructible();
+    uint _e21 = naga_mod(i_15, 6u);
+    return uint(_e21) < 6 ? type_22 {{metal::float2(-1.0, -1.0), metal::float2(1.0, -1.0), metal::float2(1.0, 1.0), metal::float2(-1.0, -1.0), metal::float2(1.0, 1.0), metal::float2(-1.0, 1.0)}}.inner[_e21] : DefaultConstructible();
 }
 
 Dot dot_at(
     metal::float4 pos_10,
     float size,
-    uint i_15,
+    uint i_16,
     metal::float4 color_10,
     float crease,
     constant View& view
 ) {
-    bool local_20 = {};
-    metal::float2 _e5 = point_quad(i_15);
+    bool local_23 = {};
+    metal::float2 _e5 = point_quad(i_16);
     if (pos_10.w <= 0.0) {
         bool _e11 = is_persp(view);
-        local_20 = _e11;
+        local_23 = _e11;
     } else {
-        local_20 = false;
+        local_23 = false;
     }
-    bool _e13 = local_20;
+    bool _e13 = local_23;
     if (_e13) {
         metal::float4 _e14 = no_vertex();
         return Dot {_e14, color_10, _e5, crease};
@@ -539,8 +585,8 @@ GridEnd grid_end(
     metal::float2 at_1 = {};
     GridEnd out_5 = {};
     metal::float2 ofs_1 = {};
-    bool local_21 = {};
-    bool local_22 = {};
+    bool local_24 = {};
+    bool local_25 = {};
     float _e10 = p_3.c.x;
     bool grid = _e10 != 0.0;
     float _e16 = p_3.b.y;
@@ -584,11 +630,11 @@ GridEnd grid_end(
         metal::float2 _e97 = at_1;
         if (!(metal::all(_e97 < low))) {
             metal::float2 _e103 = at_1;
-            local_21 = metal::all(_e103 > high);
+            local_24 = metal::all(_e103 > high);
         } else {
-            local_21 = true;
+            local_24 = true;
         }
-        bool _e107 = local_21;
+        bool _e107 = local_24;
         if (_e107) {
             GridEnd _e108 = out_5;
             return _e108;
@@ -609,11 +655,11 @@ GridEnd grid_end(
             }
         }
         if (line_level_1 < 2) {
-            local_22 = level < 7;
+            local_25 = level < 7;
         } else {
-            local_22 = false;
+            local_25 = false;
         }
-        bool _e141 = local_22;
+        bool _e141 = local_25;
         if (_e141) {
             float _e143 = uint(axis_1) < 2 ? at_1[axis_1] : DefaultConstructible();
             int _e148 = as_type<int>(as_type<uint>(level) + as_type<uint>(1));
@@ -653,6 +699,7 @@ struct fs_lineInput {
     metal::float4 color [[user(loc0), flat]];
     metal::float2 start [[user(loc1), flat]];
     metal::float2 at [[user(loc2), center_no_perspective]];
+    metal::float3 world_pos [[user(loc3), center_perspective]];
 };
 struct fs_lineOutput {
     metal::float4 color [[color(0)]];
@@ -663,10 +710,14 @@ fragment fs_lineOutput fs_line(
 , metal::float4 pos_11 [[position]]
 , constant View& view [[buffer(0)]]
 ) {
-    const L v = { pos_11, varyings.color, varyings.start, varyings.at };
-    metal::float2 _e3 = px(v.pos, view);
-    metal::float4 _e6 = pack_line(_e3, v.start, v.at);
-    const auto _tmp = Out {v.color, _e6};
+    const L v = { pos_11, varyings.color, varyings.start, varyings.at, varyings.world_pos };
+    bool _e2 = clipped(v.world_pos, view);
+    if (_e2) {
+        metal::discard_fragment();
+    }
+    metal::float2 _e5 = px(v.pos, view);
+    metal::float4 _e8 = pack_line(_e5, v.start, v.at);
+    const auto _tmp = Out {v.color, _e8};
     return fs_lineOutput { _tmp.color, _tmp.line };
 }
 
@@ -682,16 +733,17 @@ struct vs_wireOutput {
     metal::float4 color [[user(loc0), flat]];
     metal::float2 start [[user(loc1), flat]];
     metal::float2 at [[user(loc2), center_no_perspective]];
+    metal::float3 world_pos [[user(loc3), center_perspective]];
 };
 vertex vs_wireOutput vs_wire(
   uint i [[vertex_id]]
 , uint o [[instance_id]]
 , constant View& view [[buffer(0)]]
 , constant Pass& p_3 [[buffer(1)]]
-, device type_12 const& objects [[buffer(2)]]
-, device type_13 const& positions [[buffer(3)]]
-, device type_14 const& corners [[buffer(4)]]
-, device type_14 const& elems [[buffer(5)]]
+, device type_13 const& objects [[buffer(2)]]
+, device type_14 const& positions [[buffer(3)]]
+, device type_15 const& corners [[buffer(4)]]
+, device type_15 const& elems [[buffer(5)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     metal::float3 n = metal::float3(0.0);
@@ -732,7 +784,7 @@ vertex vs_wireOutput vs_wire(
         out.pos = _e49;
         L _e50 = out;
         const auto _tmp = _e50;
-        return vs_wireOutput { _tmp.pos, _tmp.color, _tmp.start, _tmp.at };
+        return vs_wireOutput { _tmp.pos, _tmp.color, _tmp.start, _tmp.at, _tmp.world_pos };
     }
     float _e54 = p_3.a.w;
     bool theme_color = _e54 == 0.0;
@@ -835,14 +887,15 @@ vertex vs_wireOutput vs_wire(
     float _e292 = p_3.a.y;
     float _e297 = p_3.a.y;
     out.color = metal::float4(color_11 * _e292, _e297);
-    metal::float4 _e300 = pos;
-    metal::float2 _e301 = screen_of(_e300, view);
-    out.start = _e301;
-    metal::float2 _e304 = out.start;
-    out.at = _e304;
-    L _e305 = out;
-    const auto _tmp = _e305;
-    return vs_wireOutput { _tmp.pos, _tmp.color, _tmp.start, _tmp.at };
+    out.world_pos = wpos;
+    metal::float4 _e301 = pos;
+    metal::float2 _e302 = screen_of(_e301, view);
+    out.start = _e302;
+    metal::float2 _e305 = out.start;
+    out.at = _e305;
+    L _e306 = out;
+    const auto _tmp = _e306;
+    return vs_wireOutput { _tmp.pos, _tmp.color, _tmp.start, _tmp.at, _tmp.world_pos };
 }
 
 
@@ -850,6 +903,7 @@ struct fs_wireInput {
     metal::float4 color [[user(loc0), flat]];
     metal::float2 start [[user(loc1), flat]];
     metal::float2 at [[user(loc2), center_no_perspective]];
+    metal::float3 world_pos [[user(loc3), center_perspective]];
 };
 struct fs_wireOutput {
     metal::float4 color [[color(0)]];
@@ -863,44 +917,48 @@ fragment fs_wireOutput fs_wire(
 , constant Pass& p_3 [[buffer(1)]]
 , metal::depth2d<float, metal::access::sample> depth_tx [[texture(9)]]
 ) {
-    const L v_1 = { pos_12, varyings_2.color, varyings_2.start, varyings_2.at };
+    const L v_1 = { pos_12, varyings_2.color, varyings_2.start, varyings_2.at, varyings_2.world_pos };
     float z = {};
     bool local_2 = {};
     bool local_3 = {};
-    metal::float2 _e2 = px(v_1.pos, view);
-    metal::float4 _e5 = pack_line(_e2, v_1.start, v_1.at);
+    bool _e2 = clipped(v_1.world_pos, view);
+    if (_e2) {
+        metal::discard_fragment();
+    }
+    metal::float2 _e4 = px(v_1.pos, view);
+    metal::float4 _e7 = pack_line(_e4, v_1.start, v_1.at);
     z = v_1.pos.z;
-    float _e12 = p_3.b.x;
-    if (_e12 != 0.0) {
-        float _e20 = view.clipd.z;
-        local_2 = _e20 != 0.0;
+    float _e14 = p_3.b.x;
+    if (_e14 != 0.0) {
+        float _e22 = view.clipd.z;
+        local_2 = _e22 != 0.0;
     } else {
         local_2 = false;
     }
-    bool _e24 = local_2;
-    if (_e24) {
-        float s_1 = (_e5.x - 0.5) * 2.0;
+    bool _e26 = local_2;
+    if (_e26) {
+        float s_1 = (_e7.x - 0.5) * 2.0;
         bool across = metal::abs(s_1) > metal::sqrt(metal::max(1.0 - (s_1 * s_1), 0.0));
         metal::int2 t_1 = naga_f2i32(v_1.pos.xy);
         metal::int2 step1_ = across ? metal::int2(1, 0) : metal::int2(0, 1);
-        float _e48 = depth_at(t_1, view, depth_tx);
-        float _e50 = depth_at(as_type<metal::int2>(as_type<metal::uint2>(t_1) - as_type<metal::uint2>(step1_)), view, depth_tx);
-        float _e52 = depth_at(as_type<metal::int2>(as_type<metal::uint2>(t_1) + as_type<metal::uint2>(step1_)), view, depth_tx);
-        float least = metal::min(_e48, metal::min(_e50, _e52));
-        float _e55 = z;
-        if (_e55 < (_e48 + metal::abs(_e48 - least))) {
-            float _e62 = z;
-            local_3 = _e62 > _e48;
+        float _e50 = depth_at(t_1, view, depth_tx);
+        float _e52 = depth_at(as_type<metal::int2>(as_type<metal::uint2>(t_1) - as_type<metal::uint2>(step1_)), view, depth_tx);
+        float _e54 = depth_at(as_type<metal::int2>(as_type<metal::uint2>(t_1) + as_type<metal::uint2>(step1_)), view, depth_tx);
+        float least = metal::min(_e50, metal::min(_e52, _e54));
+        float _e57 = z;
+        if (_e57 < (_e50 + metal::abs(_e50 - least))) {
+            float _e64 = z;
+            local_3 = _e64 > _e50;
         } else {
             local_3 = false;
         }
-        bool _e65 = local_3;
-        if (_e65) {
-            z = _e48;
+        bool _e67 = local_3;
+        if (_e67) {
+            z = _e50;
         }
     }
-    float _e67 = z;
-    const auto _tmp = WireOut {v_1.color, _e5, _e67};
+    float _e69 = z;
+    const auto _tmp = WireOut {v_1.color, _e7, _e69};
     return fs_wireOutput { _tmp.color, _tmp.line, _tmp.depth };
 }
 
@@ -910,14 +968,15 @@ struct vs_outlineInput {
 struct vs_outlineOutput {
     metal::float4 pos [[position]];
     uint id [[user(loc0), flat]];
+    metal::float3 world_pos [[user(loc1), center_perspective]];
 };
 vertex vs_outlineOutput vs_outline(
   uint i_1 [[vertex_id]]
 , uint o_1 [[instance_id]]
 , constant View& view [[buffer(0)]]
-, device type_12 const& objects [[buffer(2)]]
-, device type_13 const& positions [[buffer(3)]]
-, device type_14 const& corners [[buffer(4)]]
+, device type_13 const& objects [[buffer(2)]]
+, device type_14 const& positions [[buffer(3)]]
+, device type_15 const& corners [[buffer(4)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     metal::float4 pos_1 = {};
@@ -932,8 +991,10 @@ vertex vs_outlineOutput vs_outline(
     metal::float4 _e23 = pos_1;
     metal::float4 _e24 = clip(_e23);
     uint _e25 = outline_id(ob_6);
-    const auto _tmp = Id {_e24, _e25};
-    return vs_outlineOutput { _tmp.pos, _tmp.id };
+    uint _e30 = uint(i_1) < 1 + (_buffer_sizes.size4 - 0 - 16) / 16 ? corners[i_1].x : DefaultConstructible();
+    metal::float3 _e31 = position(_e30, positions, _buffer_sizes);
+    const auto _tmp = Id {_e24, _e25, {}, (ob_6.model * metal::float4(_e31, 1.0)).xyz};
+    return vs_outlineOutput { _tmp.pos, _tmp.id, _tmp.world_pos };
 }
 
 
@@ -942,15 +1003,16 @@ struct vs_outline_wireInput {
 struct vs_outline_wireOutput {
     metal::float4 pos [[position]];
     uint id [[user(loc0), flat]];
+    metal::float3 world_pos [[user(loc1), center_perspective]];
 };
 vertex vs_outline_wireOutput vs_outline_wire(
   uint i_2 [[vertex_id]]
 , uint o_2 [[instance_id]]
 , constant View& view [[buffer(0)]]
-, device type_12 const& objects [[buffer(2)]]
-, device type_13 const& positions [[buffer(3)]]
-, device type_14 const& corners [[buffer(4)]]
-, device type_14 const& elems [[buffer(5)]]
+, device type_13 const& objects [[buffer(2)]]
+, device type_14 const& positions [[buffer(3)]]
+, device type_15 const& corners [[buffer(4)]]
+, device type_15 const& elems [[buffer(5)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     metal::float4 pos_2 = {};
@@ -969,13 +1031,16 @@ vertex vs_outline_wireOutput vs_outline_wire(
     metal::float4 _e35 = pos_2;
     metal::float4 _e36 = clip(_e35);
     uint _e37 = outline_id(ob_7);
-    const auto _tmp = Id {_e36, _e37};
-    return vs_outline_wireOutput { _tmp.pos, _tmp.id };
+    uint _e42 = uint(k_2) < 1 + (_buffer_sizes.size4 - 0 - 16) / 16 ? corners[k_2].x : DefaultConstructible();
+    metal::float3 _e47 = position((e_2.w == 0u) ? _e42 : k_2, positions, _buffer_sizes);
+    const auto _tmp = Id {_e36, _e37, {}, (ob_7.model * metal::float4(_e47, 1.0)).xyz};
+    return vs_outline_wireOutput { _tmp.pos, _tmp.id, _tmp.world_pos };
 }
 
 
 struct fs_idInput {
     uint id [[user(loc0), flat]];
+    metal::float3 world_pos [[user(loc1), center_perspective]];
 };
 struct fs_idOutput {
     uint member_5 [[color(0)]];
@@ -983,8 +1048,13 @@ struct fs_idOutput {
 fragment fs_idOutput fs_id(
   fs_idInput varyings_5 [[stage_in]]
 , metal::float4 pos_13 [[position]]
+, constant View& view [[buffer(0)]]
 ) {
-    const Id v_2 = { pos_13, varyings_5.id };
+    const Id v_2 = { pos_13, varyings_5.id, {}, varyings_5.world_pos };
+    bool _e2 = clipped(v_2.world_pos, view);
+    if (_e2) {
+        metal::discard_fragment();
+    }
     return fs_idOutput { v_2.id };
 }
 
@@ -994,30 +1064,33 @@ struct vs_surfaceInput {
 struct vs_surfaceOutput {
     metal::float4 pos [[position]];
     uint mirrored [[user(loc0), flat]];
+    metal::float3 world_pos [[user(loc1), center_perspective]];
 };
 vertex vs_surfaceOutput vs_surface(
   uint i_3 [[vertex_id]]
 , uint o_3 [[instance_id]]
 , constant View& view [[buffer(0)]]
-, device type_12 const& objects [[buffer(2)]]
-, device type_13 const& positions [[buffer(3)]]
-, device type_14 const& corners [[buffer(4)]]
+, device type_13 const& objects [[buffer(2)]]
+, device type_14 const& positions [[buffer(3)]]
+, device type_15 const& corners [[buffer(4)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
-    metal::float4x4 _e4 = view.winmat;
-    metal::float4x4 _e8 = uint(o_3) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o_3].model : DefaultConstructible();
-    uint _e12 = uint(i_3) < 1 + (_buffer_sizes.size4 - 0 - 16) / 16 ? corners[i_3].x : DefaultConstructible();
-    metal::float3 _e13 = position(_e12, positions, _buffer_sizes);
-    metal::float3 _e14 = to_view(_e8, _e13, view);
-    metal::float4 _e18 = clip(_e4 * metal::float4(_e14, 1.0));
-    uint _e23 = uint(o_3) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o_3].info.x : DefaultConstructible();
-    const auto _tmp = Side {_e18, _e23 & OB_MIRRORED};
-    return vs_surfaceOutput { _tmp.pos, _tmp.mirrored };
+    metal::float4x4 _e5 = uint(o_3) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o_3].model : DefaultConstructible();
+    uint _e9 = uint(i_3) < 1 + (_buffer_sizes.size4 - 0 - 16) / 16 ? corners[i_3].x : DefaultConstructible();
+    metal::float3 _e10 = position(_e9, positions, _buffer_sizes);
+    metal::float4 w_1 = _e5 * metal::float4(_e10, 1.0);
+    metal::float4x4 _e16 = view.winmat;
+    metal::float4x4 _e19 = view.viewmat;
+    metal::float4 _e22 = clip(_e16 * (_e19 * w_1));
+    uint _e27 = uint(o_3) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o_3].info.x : DefaultConstructible();
+    const auto _tmp = Side {_e22, _e27 & OB_MIRRORED, {}, w_1.xyz};
+    return vs_surfaceOutput { _tmp.pos, _tmp.mirrored, _tmp.world_pos };
 }
 
 
 struct fs_facingInput {
     uint mirrored [[user(loc0), flat]];
+    metal::float3 world_pos [[user(loc1), center_perspective]];
 };
 struct fs_facingOutput {
     metal::float4 color [[color(0)]];
@@ -1029,10 +1102,14 @@ fragment fs_facingOutput fs_facing(
 , bool facing_1 [[front_facing]]
 , constant View& view [[buffer(0)]]
 ) {
-    const Side v_3 = { pos_14, varyings_7.mirrored };
-    metal::float4 _e5 = view.theme.inner[17];
-    metal::float4 _e9 = view.theme.inner[18];
-    metal::float4 c_1 = (facing_1 == (v_3.mirrored == 0u)) ? _e9 : _e5;
+    const Side v_3 = { pos_14, varyings_7.mirrored, {}, varyings_7.world_pos };
+    bool _e3 = clipped(v_3.world_pos, view);
+    if (_e3) {
+        metal::discard_fragment();
+    }
+    metal::float4 _e7 = view.theme.inner[17];
+    metal::float4 _e11 = view.theme.inner[18];
+    metal::float4 c_1 = (facing_1 == (v_3.mirrored == 0u)) ? _e11 : _e7;
     const auto _tmp = Out {metal::float4(c_1.xyz * c_1.w, c_1.w), LINE_NONE};
     return fs_facingOutput { _tmp.color, _tmp.line };
 }
@@ -1043,16 +1120,17 @@ struct vs_edit_faceInput {
 struct vs_edit_faceOutput {
     metal::float4 pos [[position]];
     metal::float4 color [[user(loc0), flat]];
+    metal::float3 world_pos [[user(loc1), center_perspective]];
 };
 vertex vs_edit_faceOutput vs_edit_face(
   uint i_4 [[vertex_id]]
 , uint o_4 [[instance_id]]
 , constant View& view [[buffer(0)]]
 , constant Pass& p_3 [[buffer(1)]]
-, device type_12 const& objects [[buffer(2)]]
-, device type_13 const& positions [[buffer(3)]]
-, device type_14 const& corners [[buffer(4)]]
-, device type_14 const& elems [[buffer(5)]]
+, device type_13 const& objects [[buffer(2)]]
+, device type_14 const& positions [[buffer(3)]]
+, device type_15 const& corners [[buffer(4)]]
+, device type_15 const& elems [[buffer(5)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     bool local_4 = {};
@@ -1128,19 +1206,22 @@ vertex vs_edit_faceOutput vs_edit_face(
     if ((f_2 & HIDDEN) != 0u) {
         metal::float4 _e116 = no_vertex();
         metal::float4 _e117 = color;
-        const auto _tmp = Tint {_e116, _e117};
-        return vs_edit_faceOutput { _tmp.pos, _tmp.color };
+        const auto _tmp = Tint {_e116, _e117, metal::float3(0.0)};
+        return vs_edit_faceOutput { _tmp.pos, _tmp.color, _tmp.world_pos };
     }
-    metal::float4 _e119 = pos_3;
-    metal::float4 _e120 = clip(_e119);
-    metal::float4 _e121 = color;
-    const auto _tmp = Tint {_e120, _e121};
-    return vs_edit_faceOutput { _tmp.pos, _tmp.color };
+    metal::float4 _e121 = pos_3;
+    metal::float4 _e122 = clip(_e121);
+    metal::float4 _e123 = color;
+    metal::float4x4 _e127 = uint(o_4) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o_4].model : DefaultConstructible();
+    metal::float3 _e129 = position(c_2.x, positions, _buffer_sizes);
+    const auto _tmp = Tint {_e122, _e123, (_e127 * metal::float4(_e129, 1.0)).xyz};
+    return vs_edit_faceOutput { _tmp.pos, _tmp.color, _tmp.world_pos };
 }
 
 
 struct fs_tintInput {
     metal::float4 color [[user(loc0), flat]];
+    metal::float3 world_pos [[user(loc1), center_perspective]];
 };
 struct fs_tintOutput {
     metal::float4 color [[color(0)]];
@@ -1149,8 +1230,13 @@ struct fs_tintOutput {
 fragment fs_tintOutput fs_tint(
   fs_tintInput varyings_9 [[stage_in]]
 , metal::float4 pos_15 [[position]]
+, constant View& view [[buffer(0)]]
 ) {
-    const Tint v_4 = { pos_15, varyings_9.color };
+    const Tint v_4 = { pos_15, varyings_9.color, varyings_9.world_pos };
+    bool _e2 = clipped(v_4.world_pos, view);
+    if (_e2) {
+        metal::discard_fragment();
+    }
     const auto _tmp = Out {v_4.color, LINE_NONE};
     return fs_tintOutput { _tmp.color, _tmp.line };
 }
@@ -1163,26 +1249,28 @@ struct vs_edit_edgeOutput {
     metal::float4 color [[user(loc0), center_perspective]];
     metal::float4 outer [[user(loc1), flat]];
     float coord [[user(loc2), center_no_perspective]];
+    metal::float3 world_pos [[user(loc3), center_perspective]];
 };
 vertex vs_edit_edgeOutput vs_edit_edge(
   uint i_5 [[vertex_id]]
 , uint o_5 [[instance_id]]
 , constant View& view [[buffer(0)]]
 , constant Pass& p_3 [[buffer(1)]]
-, device type_12 const& objects [[buffer(2)]]
-, device type_13 const& positions [[buffer(3)]]
-, device type_14 const& elems [[buffer(5)]]
-, device type_16 const& vert_data [[buffer(6)]]
+, device type_13 const& objects [[buffer(2)]]
+, device type_14 const& positions [[buffer(3)]]
+, device type_15 const& elems [[buffer(5)]]
+, device type_17 const& vert_data [[buffer(6)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     Edge out_1 = {};
     End a = {};
     End b = {};
     bool local_8 = {};
+    bool local_9 = {};
     float half_size = {};
     metal::float2 ofs = {};
     End end = {};
-    bool local_9 = {};
+    bool local_10 = {};
     Object ob_8 = uint(o_5) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o_5] : DefaultConstructible();
     uint _e7 = naga_div(i_5, 6u);
     metal::uint4 e_3 = uint(_e7) < 1 + (_buffer_sizes.size5 - 0 - 16) / 16 ? elems[_e7] : DefaultConstructible();
@@ -1191,7 +1279,7 @@ vertex vs_edit_edgeOutput vs_edit_edge(
     if ((e_3.w & HIDDEN) != 0u) {
         Edge _e18 = out_1;
         const auto _tmp = _e18;
-        return vs_edit_edgeOutput { _tmp.pos, _tmp.color, _tmp.outer, _tmp.coord };
+        return vs_edit_edgeOutput { _tmp.pos, _tmp.color, _tmp.outer, _tmp.coord, _tmp.world_pos };
     }
     End _e21 = edit_end(ob_8, e_3.x, e_3.w, view, p_3, positions, vert_data, _buffer_sizes);
     a = _e21;
@@ -1210,12 +1298,12 @@ vertex vs_edit_edgeOutput vs_edit_edge(
     }
     float _e57 = a.pos.z;
     float _e60 = a.pos.w;
-    float za = _e57 / _e60;
+    float za = _e57 + _e60;
     float _e64 = b.pos.z;
     float _e67 = b.pos.w;
-    float zb = _e64 / _e67;
-    if (za < -1.0) {
-        local_8 = zb < -1.0;
+    float zb = _e64 + _e67;
+    if (za < 0.0) {
+        local_8 = zb < 0.0;
     } else {
         local_8 = false;
     }
@@ -1223,77 +1311,87 @@ vertex vs_edit_edgeOutput vs_edit_edge(
     if (_e76) {
         Edge _e77 = out_1;
         const auto _tmp = _e77;
-        return vs_edit_edgeOutput { _tmp.pos, _tmp.color, _tmp.outer, _tmp.coord };
+        return vs_edit_edgeOutput { _tmp.pos, _tmp.color, _tmp.outer, _tmp.coord, _tmp.world_pos };
     }
-    metal::float4 _e79 = a.pos;
-    metal::float4 _e81 = b.pos;
-    metal::float4 across_1 = _e79 - _e81;
-    float cut = metal::abs((zb + 1.0) / (za - zb));
-    if (zb < -1.0) {
-        metal::float4 _e91 = b.pos;
-        b.pos = _e91 + (across_1 * cut);
+    if (!((za < 0.0))) {
+        local_9 = zb < 0.0;
     } else {
-        if (za < -1.0) {
-            metal::float4 _e97 = a.pos;
-            a.pos = _e97 - (across_1 * (1.0 - cut));
+        local_9 = true;
+    }
+    bool _e86 = local_9;
+    if (_e86) {
+        float cut = za / (za - zb);
+        metal::float4 _e90 = a.pos;
+        metal::float4 _e92 = b.pos;
+        metal::float4 _e95 = a.color;
+        metal::float4 _e97 = b.color;
+        metal::float3 _e100 = a.world_pos;
+        metal::float3 _e102 = b.world_pos;
+        End end_1 = End {metal::mix(_e90, _e92, cut), metal::mix(_e95, _e97, cut), metal::mix(_e100, _e102, cut)};
+        if (za < 0.0) {
+            a = end_1;
+        } else {
+            b = end_1;
         }
     }
-    metal::float4 _e103 = a.pos;
-    float _e107 = a.pos.w;
-    metal::float4 _e111 = b.pos;
-    float _e115 = b.pos.w;
-    metal::float4 _e122 = view.size;
-    metal::float2 run = metal::abs((_e103.xy / metal::float2(_e107)) - (_e111.xy / metal::float2(_e115))) * _e122.xy;
+    metal::float4 _e108 = a.pos;
+    float _e112 = a.pos.w;
+    metal::float4 _e116 = b.pos;
+    float _e120 = b.pos.w;
+    metal::float4 _e127 = view.size;
+    metal::float2 run = metal::abs((_e108.xy / metal::float2(_e112)) - (_e116.xy / metal::float2(_e120))) * _e127.xy;
     float width = view.theme.inner[36].y;
     half_size = width;
-    float _e133 = out_1.outer.w;
-    if (_e133 > 0.0) {
-        float _e136 = half_size;
-        half_size = _e136 + metal::max(width, 1.0);
+    float _e138 = out_1.outer.w;
+    if (_e138 > 0.0) {
+        float _e141 = half_size;
+        half_size = _e141 + metal::max(width, 1.0);
     }
-    float _e140 = half_size;
-    half_size = _e140 + 0.5;
-    float _e143 = half_size;
-    float _e147 = view.size.z;
-    ofs = metal::float2(_e143 * _e147, 0.0);
+    float _e145 = half_size;
+    half_size = _e145 + 0.5;
+    float _e148 = half_size;
+    float _e152 = view.size.z;
+    ofs = metal::float2(_e148 * _e152, 0.0);
     if (run.x > run.y) {
-        float _e155 = half_size;
-        float _e159 = view.size.w;
-        ofs = metal::float2(0.0, _e155 * _e159);
+        float _e160 = half_size;
+        float _e164 = view.size.w;
+        ofs = metal::float2(0.0, _e160 * _e164);
     }
-    uint _e171 = naga_mod(i_5, 6u);
-    uint k_3 = uint(_e171) < 6 ? type_20 {{0u, 1u, 2u, 2u, 1u, 3u}}.inner[_e171] : DefaultConstructible();
+    uint _e176 = naga_mod(i_5, 6u);
+    uint k_3 = uint(_e176) < 6 ? type_21 {{0u, 1u, 2u, 2u, 1u, 3u}}.inner[_e176] : DefaultConstructible();
     float side_1 = ((k_3 & 1u) != 0u) ? -1.0 : 1.0;
-    End _e180 = a;
-    end = _e180;
+    End _e185 = a;
+    end = _e185;
     if (k_3 >= 2u) {
-        End _e184 = b;
-        end = _e184;
-        bool _e186 = selects(1u, p_3);
-        if (_e186) {
-            local_9 = (e_3.w & 16u) != 0u;
+        End _e189 = b;
+        end = _e189;
+        bool _e191 = selects(1u, p_3);
+        if (_e191) {
+            local_10 = (e_3.w & 16u) != 0u;
         } else {
-            local_9 = false;
+            local_10 = false;
         }
-        bool _e195 = local_9;
-        if (_e195) {
-            metal::float4 _e198 = a.color;
-            end.color = _e198;
+        bool _e200 = local_10;
+        if (_e200) {
+            metal::float4 _e203 = a.color;
+            end.color = _e203;
         }
     }
-    metal::float4 _e201 = end.pos;
-    metal::float2 _e203 = ofs;
-    float _e209 = end.pos.w;
-    metal::float4 _e213 = end.pos;
-    metal::float4 _e216 = clip(metal::float4(_e201.xy + (((_e203 * side_1) * 2.0) * _e209), _e213.zw));
-    out_1.pos = _e216;
-    metal::float4 _e219 = end.color;
-    out_1.color = _e219;
-    float _e221 = half_size;
-    out_1.coord = _e221 * side_1;
-    Edge _e223 = out_1;
-    const auto _tmp = _e223;
-    return vs_edit_edgeOutput { _tmp.pos, _tmp.color, _tmp.outer, _tmp.coord };
+    metal::float4 _e206 = end.pos;
+    metal::float2 _e208 = ofs;
+    float _e214 = end.pos.w;
+    metal::float4 _e218 = end.pos;
+    metal::float4 _e221 = clip(metal::float4(_e206.xy + (((_e208 * side_1) * 2.0) * _e214), _e218.zw));
+    out_1.pos = _e221;
+    metal::float4 _e224 = end.color;
+    out_1.color = _e224;
+    metal::float3 _e227 = end.world_pos;
+    out_1.world_pos = _e227;
+    float _e229 = half_size;
+    out_1.coord = _e229 * side_1;
+    Edge _e231 = out_1;
+    const auto _tmp = _e231;
+    return vs_edit_edgeOutput { _tmp.pos, _tmp.color, _tmp.outer, _tmp.coord, _tmp.world_pos };
 }
 
 
@@ -1301,6 +1399,7 @@ struct fs_edit_edgeInput {
     metal::float4 color [[user(loc0), center_perspective]];
     metal::float4 outer [[user(loc1), flat]];
     float coord [[user(loc2), center_no_perspective]];
+    metal::float3 world_pos [[user(loc3), center_perspective]];
 };
 struct fs_edit_edgeOutput {
     metal::float4 color [[color(0)]];
@@ -1313,31 +1412,35 @@ fragment fs_edit_edgeOutput fs_edit_edge(
 , constant Pass& p_3 [[buffer(1)]]
 , metal::depth2d<float, metal::access::sample> depth_tx [[texture(9)]]
 ) {
-    const Edge v_5 = { pos_16, varyings_11.color, varyings_11.outer, varyings_11.coord };
+    const Edge v_5 = { pos_16, varyings_11.color, varyings_11.outer, varyings_11.coord, {}, varyings_11.world_pos };
     metal::float4 color_1 = {};
-    bool local_10 = {};
+    bool local_11 = {};
+    bool _e2 = clipped(v_5.world_pos, view);
+    if (_e2) {
+        metal::discard_fragment();
+    }
     float width_1 = view.theme.inner[36].y;
     float dist = metal::abs(v_5.coord) - metal::max(width_1 - 0.5, 0.0);
-    float w_1 = metal::smoothstep(-0.09239906, 1.0923991, dist);
+    float w_2 = metal::smoothstep(-0.09239906, 1.0923991, dist);
     float w_outer = metal::smoothstep(-0.09239906, 1.0923991, dist - metal::max(width_1, 1.0));
-    color_1 = metal::mix(v_5.outer, v_5.color, 1.0 - (w_1 * v_5.outer.w));
-    float _e32 = color_1.w;
-    color_1.w = _e32 * (1.0 - ((v_5.outer.w > 0.0) ? w_outer : w_1));
-    float _e44 = p_3.a.z;
-    if (_e44 != 0.0) {
-        float _e54 = depth_at(naga_f2i32(v_5.pos.xy), view, depth_tx);
-        local_10 = v_5.pos.z > _e54;
+    color_1 = metal::mix(v_5.outer, v_5.color, 1.0 - (w_2 * v_5.outer.w));
+    float _e34 = color_1.w;
+    color_1.w = _e34 * (1.0 - ((v_5.outer.w > 0.0) ? w_outer : w_2));
+    float _e46 = p_3.a.z;
+    if (_e46 != 0.0) {
+        float _e56 = depth_at(naga_f2i32(v_5.pos.xy), view, depth_tx);
+        local_11 = v_5.pos.z > _e56;
     } else {
-        local_10 = false;
+        local_11 = false;
     }
-    bool _e57 = local_10;
-    if (_e57) {
-        float _e59 = color_1.w;
-        float _e63 = p_3.a.x;
-        color_1.w = _e59 * _e63;
+    bool _e59 = local_11;
+    if (_e59) {
+        float _e61 = color_1.w;
+        float _e65 = p_3.a.x;
+        color_1.w = _e61 * _e65;
     }
-    metal::float4 _e65 = color_1;
-    const auto _tmp = Out {_e65, LINE_NO_AA};
+    metal::float4 _e67 = color_1;
+    const auto _tmp = Out {_e67, LINE_NO_AA};
     return fs_edit_edgeOutput { _tmp.color, _tmp.line };
 }
 
@@ -1355,15 +1458,16 @@ vertex vs_edit_vertOutput vs_edit_vert(
 , uint o_6 [[instance_id]]
 , constant View& view [[buffer(0)]]
 , constant Pass& p_3 [[buffer(1)]]
-, device type_12 const& objects [[buffer(2)]]
-, device type_13 const& positions [[buffer(3)]]
-, device type_16 const& vert_data [[buffer(6)]]
+, device type_13 const& objects [[buffer(2)]]
+, device type_14 const& positions [[buffer(3)]]
+, device type_17 const& vert_data [[buffer(6)]]
 , metal::depth2d<float, metal::access::sample> depth_tx [[texture(9)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     metal::float4 color_2 = {};
     metal::float4 pos_4 = {};
     Dot out_2 = {};
+    bool local_12 = {};
     Object ob_9 = uint(o_6) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o_6] : DefaultConstructible();
     uint _e7 = naga_div(i_6, 6u);
     metal::uint2 d_1 = uint(_e7) < 1 + (_buffer_sizes.size6 - 0 - 8) / 8 ? vert_data[_e7] : DefaultConstructible();
@@ -1423,12 +1527,20 @@ vertex vs_edit_vertOutput vs_edit_vert(
     metal::float4 _e142 = color_2;
     Dot _e143 = dot_at(_e130, _e135 * ((crease_2 > 0.0) ? 3.0 : 2.0), i_6, _e142, crease_2, view);
     out_2 = _e143;
-    if ((d_1.y & HIDDEN) != 0u) {
-        metal::float4 _e151 = no_vertex();
-        out_2.pos = _e151;
+    if (!(((d_1.y & HIDDEN) != 0u))) {
+        metal::float3 _e156 = position(naga_div(i_6, 6u), positions, _buffer_sizes);
+        bool _e161 = clipped((ob_9.model * metal::float4(_e156, 1.0)).xyz, view);
+        local_12 = _e161;
+    } else {
+        local_12 = true;
     }
-    Dot _e152 = out_2;
-    const auto _tmp = _e152;
+    bool _e163 = local_12;
+    if (_e163) {
+        metal::float4 _e165 = no_vertex();
+        out_2.pos = _e165;
+    }
+    Dot _e166 = out_2;
+    const auto _tmp = _e166;
     return vs_edit_vertOutput { _tmp.pos, _tmp.color, _tmp.uv, _tmp.crease };
 }
 
@@ -1446,15 +1558,16 @@ vertex vs_facedotOutput vs_facedot(
 , uint o_7 [[instance_id]]
 , constant View& view [[buffer(0)]]
 , constant Pass& p_3 [[buffer(1)]]
-, device type_12 const& objects [[buffer(2)]]
-, device type_14 const& elems [[buffer(5)]]
-, device type_17 const& marks [[buffer(7)]]
+, device type_13 const& objects [[buffer(2)]]
+, device type_15 const& elems [[buffer(5)]]
+, device type_18 const& marks [[buffer(7)]]
 , metal::depth2d<float, metal::access::sample> depth_tx [[texture(9)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     metal::float4 color_3 = {};
     metal::float4 pos_5 = {};
     Dot out_3 = {};
+    bool local_13 = {};
     Object ob_10 = uint(o_7) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o_7] : DefaultConstructible();
     uint _e7 = naga_div(i_7, 6u);
     metal::float4 m = uint(_e7) < 1 + (_buffer_sizes.size7 - 0 - 16) / 16 ? marks[_e7] : DefaultConstructible();
@@ -1497,12 +1610,19 @@ vertex vs_facedotOutput vs_facedot(
     metal::float4 _e90 = color_3;
     Dot _e92 = dot_at(_e84, _e89, i_7, _e90, 0.0, view);
     out_3 = _e92;
-    if ((f_3.w & HIDDEN) != 0u) {
-        metal::float4 _e100 = no_vertex();
-        out_3.pos = _e100;
+    if (!(((f_3.w & HIDDEN) != 0u))) {
+        bool _e108 = clipped((ob_10.model * metal::float4(m.xyz, 1.0)).xyz, view);
+        local_13 = _e108;
+    } else {
+        local_13 = true;
     }
-    Dot _e101 = out_3;
-    const auto _tmp = _e101;
+    bool _e110 = local_13;
+    if (_e110) {
+        metal::float4 _e112 = no_vertex();
+        out_3.pos = _e112;
+    }
+    Dot _e113 = out_3;
+    const auto _tmp = _e113;
     return vs_facedotOutput { _tmp.pos, _tmp.color, _tmp.uv, _tmp.crease };
 }
 
@@ -1523,18 +1643,18 @@ fragment fs_dotOutput fs_dot(
 ) {
     const Dot v_6 = { pos_17, varyings_14.color, varyings_14.uv, varyings_14.crease };
     metal::float4 color_4 = {};
-    bool local_11 = {};
+    bool local_14 = {};
     float d_2 = metal::dot(v_6.uv, v_6.uv);
     if (d_2 > 0.25) {
         metal::discard_fragment();
     }
     color_4 = v_6.color;
     if (v_6.crease > 0.0) {
-        local_11 = d_2 > 0.125;
+        local_14 = d_2 > 0.125;
     } else {
-        local_11 = false;
+        local_14 = false;
     }
-    bool _e16 = local_11;
+    bool _e16 = local_14;
     if (_e16) {
         metal::float4 _e17 = color_4;
         metal::float4 _e22 = view.theme.inner[12];
@@ -1554,17 +1674,18 @@ struct vs_normalOutput {
     metal::float4 color [[user(loc0), flat]];
     metal::float2 start [[user(loc1), flat]];
     metal::float2 at [[user(loc2), center_no_perspective]];
+    metal::float3 world_pos [[user(loc3), center_perspective]];
 };
 vertex vs_normalOutput vs_normal(
   uint i_8 [[vertex_id]]
 , uint o_8 [[instance_id]]
 , constant View& view [[buffer(0)]]
 , constant Pass& p_3 [[buffer(1)]]
-, device type_12 const& objects [[buffer(2)]]
-, device type_13 const& positions [[buffer(3)]]
-, device type_14 const& corners [[buffer(4)]]
-, device type_16 const& vert_data [[buffer(6)]]
-, device type_17 const& marks [[buffer(7)]]
+, device type_13 const& objects [[buffer(2)]]
+, device type_14 const& positions [[buffer(3)]]
+, device type_15 const& corners [[buffer(4)]]
+, device type_17 const& vert_data [[buffer(6)]]
+, device type_18 const& marks [[buffer(7)]]
 , metal::depth2d<float, metal::access::sample> depth_tx [[texture(9)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
@@ -1642,8 +1763,9 @@ vertex vs_normalOutput vs_normal(
     metal::float2 _e133 = screen_of(pos_18, view);
     metal::float4 _e134 = clip(pos_18);
     metal::float4 _e135 = color_5;
-    const auto _tmp = L {_e134, _e135, _e133, _e133};
-    return vs_normalOutput { _tmp.pos, _tmp.color, _tmp.start, _tmp.at };
+    metal::float3 _e136 = w;
+    const auto _tmp = L {_e134, _e135, _e133, _e133, _e136};
+    return vs_normalOutput { _tmp.pos, _tmp.color, _tmp.start, _tmp.at, _tmp.world_pos };
 }
 
 
@@ -1654,11 +1776,12 @@ struct vs_lineOutput {
     metal::float4 color [[user(loc0), flat]];
     metal::float2 start [[user(loc1), flat]];
     metal::float2 at [[user(loc2), center_no_perspective]];
+    metal::float3 world_pos [[user(loc3), center_perspective]];
 };
 vertex vs_lineOutput vs_line(
   uint i_9 [[vertex_id]]
 , constant View& view [[buffer(0)]]
-, device type_17 const& marks [[buffer(7)]]
+, device type_18 const& marks [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     metal::float4x4 _e3 = view.winmat;
@@ -1670,8 +1793,10 @@ vertex vs_lineOutput vs_line(
     metal::float4 _e18 = clip(pos_19);
     uint _e23 = (2u * i_9) + 1u;
     metal::float4 _e25 = uint(_e23) < 1 + (_buffer_sizes.size7 - 0 - 16) / 16 ? marks[_e23] : DefaultConstructible();
-    const auto _tmp = L {_e18, _e25, _e17, _e17};
-    return vs_lineOutput { _tmp.pos, _tmp.color, _tmp.start, _tmp.at };
+    uint _e28 = 2u * i_9;
+    metal::float4 _e30 = uint(_e28) < 1 + (_buffer_sizes.size7 - 0 - 16) / 16 ? marks[_e28] : DefaultConstructible();
+    const auto _tmp = L {_e18, _e25, _e17, _e17, _e30.xyz};
+    return vs_lineOutput { _tmp.pos, _tmp.color, _tmp.start, _tmp.at, _tmp.world_pos };
 }
 
 
@@ -1686,7 +1811,7 @@ struct vs_originOutput {
 vertex vs_originOutput vs_origin(
   uint i_10 [[vertex_id]]
 , constant View& view [[buffer(0)]]
-, device type_17 const& marks [[buffer(7)]]
+, device type_18 const& marks [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     uint _e5 = 2u * naga_div(i_10, 6u);
@@ -1697,7 +1822,9 @@ vertex vs_originOutput vs_origin(
     uint _e26 = (2u * naga_div(i_10, 6u)) + 1u;
     metal::float4 _e28 = uint(_e26) < 1 + (_buffer_sizes.size7 - 0 - 16) / 16 ? marks[_e26] : DefaultConstructible();
     Dot _e30 = dot_at(pos_20, m_2.w, i_10, _e28, 0.0, view);
-    const auto _tmp = Origin {_e30.pos, _e30.color, _e30.uv, m_2.w};
+    metal::float4 _e32 = no_vertex();
+    bool _e34 = clipped(m_2.xyz, view);
+    const auto _tmp = Origin {_e34 ? _e32 : _e30.pos, _e30.color, _e30.uv, m_2.w};
     return vs_originOutput { _tmp.pos, _tmp.color, _tmp.uv, _tmp.size };
 }
 
@@ -1752,13 +1879,13 @@ vertex vs_gridOutput vs_grid(
     int line_level = 2;
     float line = 0.0;
     G out_4 = {};
-    bool local_12 = {};
+    bool local_15 = {};
     float from_t = 0.0;
     float to_t = 1.0;
     uint k = 0u;
     float da = {};
     float db = {};
-    bool local_13 = {};
+    bool local_16 = {};
     metal::float4 pos_6 = {};
     float _e4 = p_3.b.w;
     uint flags_2 = naga_f2u32(_e4);
@@ -1800,13 +1927,13 @@ vertex vs_gridOutput vs_grid(
     float _e104 = line;
     int _e105 = line_level;
     GridEnd _e106 = grid_end(_e102, 1u, _e104, size_2, level_1, _e105, flags_2, view, p_3);
-    type_22 e_4 = type_22 {{_e101, _e106}};
+    type_23 e_4 = type_23 {{_e101, _e106}};
     if (!(!(e_4.inner[0].shown))) {
-        local_12 = !(e_4.inner[1].shown);
+        local_15 = !(e_4.inner[1].shown);
     } else {
-        local_12 = true;
+        local_15 = true;
     }
-    bool _e118 = local_12;
+    bool _e118 = local_15;
     if (_e118) {
         G _e119 = out_4;
         const auto _tmp = _e119;
@@ -1818,16 +1945,16 @@ vertex vs_gridOutput vs_grid(
     metal::float4x4 _e134 = view.winmat;
     metal::float4x4 _e137 = view.viewmat;
     metal::float4 b_2 = _e134 * (_e137 * metal::float4(e_4.inner[1].world, 1.0));
-    uint2 loop_bound = uint2(4294967295u);
-    bool loop_init = true;
+    uint2 loop_bound_1 = uint2(4294967295u);
+    bool loop_init_1 = true;
     while(true) {
-        if (metal::all(loop_bound == uint2(0u))) { break; }
-        loop_bound -= uint2(loop_bound.y == 0u, 1u);
-        if (!loop_init) {
+        if (metal::all(loop_bound_1 == uint2(0u))) { break; }
+        loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
+        if (!loop_init_1) {
             uint _e222 = k;
             k = _e222 + 1u;
         }
-        loop_init = false;
+        loop_init_1 = false;
         uint _e150 = k;
         if (_e150 < 5u) {
         } else {
@@ -1850,11 +1977,11 @@ vertex vs_gridOutput vs_grid(
             float _e190 = da;
             if (_e190 < 0.0) {
                 float _e195 = db;
-                local_13 = _e195 < 0.0;
+                local_16 = _e195 < 0.0;
             } else {
-                local_13 = false;
+                local_16 = false;
             }
-            bool _e199 = local_13;
+            bool _e199 = local_16;
             if (_e199) {
                 G _e200 = out_4;
                 const auto _tmp = _e200;
@@ -1936,45 +2063,45 @@ fragment fs_gridOutput fs_grid(
 , constant Pass& p_3 [[buffer(1)]]
 ) {
     const G v_8 = { pos_22, varyings_20.world, varyings_20.coord, varyings_20.emphasis, varyings_20.alpha, varyings_20.start, varyings_20.at };
-    bool local_14 = {};
-    bool local_15 = {};
-    bool local_16 = {};
     bool local_17 = {};
-    metal::float4 color_6 = {};
-    metal::float4 line_1 = LINE_NONE;
     bool local_18 = {};
     bool local_19 = {};
+    bool local_20 = {};
+    metal::float4 color_6 = {};
+    metal::float4 line_1 = LINE_NONE;
+    bool local_21 = {};
+    bool local_22 = {};
     float _e4 = p_3.b.w;
     uint flags_3 = naga_f2u32(_e4);
     if ((flags_3 & SHOW_X) != 0u) {
         bool _e14 = near_zero(v_8.world.yz);
-        local_14 = _e14;
-    } else {
-        local_14 = false;
-    }
-    bool _e16 = local_14;
-    if ((flags_3 & SHOW_Y) != 0u) {
-        bool _e25 = near_zero(v_8.world.xz);
-        local_15 = _e25;
-    } else {
-        local_15 = false;
-    }
-    bool _e27 = local_15;
-    if ((flags_3 & SHOW_Z) != 0u) {
-        bool _e36 = near_zero(v_8.world.xy);
-        local_16 = _e36;
-    } else {
-        local_16 = false;
-    }
-    bool _e38 = local_16;
-    metal::bool3 on = metal::bool3(_e16, _e27, _e38);
-    if (metal::any(on)) {
-        float _e46 = p_3.c.x;
-        local_17 = _e46 != 0.0;
+        local_17 = _e14;
     } else {
         local_17 = false;
     }
-    bool _e50 = local_17;
+    bool _e16 = local_17;
+    if ((flags_3 & SHOW_Y) != 0u) {
+        bool _e25 = near_zero(v_8.world.xz);
+        local_18 = _e25;
+    } else {
+        local_18 = false;
+    }
+    bool _e27 = local_18;
+    if ((flags_3 & SHOW_Z) != 0u) {
+        bool _e36 = near_zero(v_8.world.xy);
+        local_19 = _e36;
+    } else {
+        local_19 = false;
+    }
+    bool _e38 = local_19;
+    metal::bool3 on = metal::bool3(_e16, _e27, _e38);
+    if (metal::any(on)) {
+        float _e46 = p_3.c.x;
+        local_20 = _e46 != 0.0;
+    } else {
+        local_20 = false;
+    }
+    bool _e50 = local_20;
     if (_e50) {
         metal::discard_fragment();
     }
@@ -2026,11 +2153,11 @@ fragment fs_gridOutput fs_grid(
     }
     float _e172 = color_6.w;
     if (_e172 != 0.0) {
-        local_18 = (flags_3 & ALIGNED) == 0u;
+        local_21 = (flags_3 & ALIGNED) == 0u;
     } else {
-        local_18 = false;
+        local_21 = false;
     }
-    bool _e182 = local_18;
+    bool _e182 = local_21;
     if (_e182) {
         metal::float2 _e184 = px(v_8.pos, view);
         metal::float4 _e187 = pack_line(_e184, v_8.start, v_8.at);
@@ -2039,11 +2166,11 @@ fragment fs_gridOutput fs_grid(
     float _e189 = color_6.w;
     if (_e189 < 0.1) {
         float _e195 = color_6.w;
-        local_19 = (10.0 * _e195) < metal::fract(metal::distance(v_8.start, v_8.at) / 4.0);
+        local_22 = (10.0 * _e195) < metal::fract(metal::distance(v_8.start, v_8.at) / 4.0);
     } else {
-        local_19 = false;
+        local_22 = false;
     }
-    bool _e206 = local_19;
+    bool _e206 = local_22;
     if (_e206) {
         metal::discard_fragment();
     }
@@ -2052,7 +2179,7 @@ fragment fs_gridOutput fs_grid(
         float _e209 = color_6.w;
         float _e218 = p_3.b.z;
         uint _e219 = naga_f2u32(_e218);
-        color_6.w = _e209 * (uint(_e219) < 4 ? type_24 {{1.0, 0.5, 0.25, 0.125}}.inner[_e219] : DefaultConstructible());
+        color_6.w = _e209 * (uint(_e219) < 4 ? type_25 {{1.0, 0.5, 0.25, 0.125}}.inner[_e219] : DefaultConstructible());
     }
     metal::float4 _e222 = color_6;
     metal::float4 _e223 = line_1;
@@ -2071,7 +2198,7 @@ struct vs_flatOutput {
 vertex vs_flatOutput vs_flat(
   uint i_11 [[vertex_id]]
 , constant View& view [[buffer(0)]]
-, device type_17 const& marks [[buffer(7)]]
+, device type_18 const& marks [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     uint _e3 = 2u * i_11;
@@ -2108,11 +2235,12 @@ struct vs_fillInput {
 struct vs_fillOutput {
     metal::float4 pos [[position]];
     metal::float4 color [[user(loc0), flat]];
+    metal::float3 world_pos [[user(loc1), center_perspective]];
 };
 vertex vs_fillOutput vs_fill(
   uint i_12 [[vertex_id]]
 , constant View& view [[buffer(0)]]
-, device type_17 const& marks [[buffer(7)]]
+, device type_18 const& marks [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     metal::float4x4 _e3 = view.winmat;
@@ -2122,6 +2250,8 @@ vertex vs_fillOutput vs_fill(
     metal::float4 _e17 = clip(_e3 * (_e6 * metal::float4(_e11.xyz, 1.0)));
     uint _e22 = (2u * i_12) + 1u;
     metal::float4 _e24 = uint(_e22) < 1 + (_buffer_sizes.size7 - 0 - 16) / 16 ? marks[_e22] : DefaultConstructible();
-    const auto _tmp = Tint {_e17, _e24};
-    return vs_fillOutput { _tmp.pos, _tmp.color };
+    uint _e27 = 2u * i_12;
+    metal::float4 _e29 = uint(_e27) < 1 + (_buffer_sizes.size7 - 0 - 16) / 16 ? marks[_e27] : DefaultConstructible();
+    const auto _tmp = Tint {_e17, _e24, _e29.xyz};
+    return vs_fillOutput { _tmp.pos, _tmp.color, _tmp.world_pos };
 }

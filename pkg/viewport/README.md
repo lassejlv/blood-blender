@@ -70,3 +70,19 @@ on large scenes prefer `Renderer.object_at`.
 circle and lasso use origins and box selects all touched objects by default;
 `object_geometry: true` uses actual geometry instead. The 96 comparisons in
 `select_fixture_tests.blood` use exact IDs from Blender's live OpenGL window.
+
+## World clipping
+
+`view.clip_border(a, b)` projects bottom-left device-pixel corners into four
+world planes. They remain fixed when the view moves. Or assign up to six
+`view.clip_planes` directly: each stores `(nx, ny, nz, w)` and keeps points
+with `n · p + w >= 0`. Zero planes do nothing. `view.clear_clip()` disables
+all six. Rebuild the picker after changing clipping. The GPU cuts fragments
+on interpolated world positions; the picker intersects edges and polygons
+with the same half-spaces before rasterization.
+
+The oracle uses the saved Layout projection, compares every coefficient
+(distance terms divided by view distance), and allows 3e-4 absolute error.
+Blender constructs the normals from differences of f32 near-plane corners:
+their precision is limited by the eye distance divided by clip start
+(`18.39 / 0.01 × 2⁻²³ ≈ 2.2e-4`). Blood instead transforms the planes directly.

@@ -24,10 +24,14 @@ struct L {
     @location(0) @interpolate(flat, first) color: vec4f,
     @location(1) @interpolate(flat, first) start: vec2f,
     @location(2) @interpolate(linear) at: vec2f,
+    @location(3) world_pos: vec3f,
 }
 struct Out { @location(0) color: vec4f, @location(1) line: vec4f }
 
-@fragment fn fs_line(v: L) -> Out { return Out(v.color, pack_line(px(v.pos), v.start, v.at)); }
+@fragment fn fs_line(v: L) -> Out {
+    if (clipped(v.world_pos)) { discard; }
+    return Out(v.color, pack_line(px(v.pos), v.start, v.at));
+}
 
 // --- Wireframe. p.a: threshold, opacity, colour by selection, how to colour (0 theme, 1 random,
 // 4 object). p.b.x: depth_tx holds the scene.
@@ -88,6 +92,7 @@ fn hsv(h: f32, s: f32, v: f32) -> vec3f {
     let color = pow(mix(rim, mix(rim, wire, 0.35), clamp(abs(facing), 0.0, 1.0)), vec3f(2.2));
     out.pos = clip(pos);
     out.color = vec4f(color * p.a.y, p.a.y);
+    out.world_pos = wpos;
     out.start = screen_of(pos);
     out.at = out.start;
     return out;
@@ -95,6 +100,7 @@ fn hsv(h: f32, s: f32, v: f32) -> vec3f {
 struct WireOut { @location(0) color: vec4f, @location(1) line: vec4f, @builtin(frag_depth) depth: f32 }
 fn depth_at(t: vec2i) -> f32 { return textureLoad(depth_tx, clamp(t, vec2i(0), vec2i(view.size.xy) - 1), 0); }
 @fragment fn fs_wire(v: L) -> WireOut {
+    if (clipped(v.world_pos)) { discard; }
     let line = pack_line(px(v.pos), v.start, v.at);
     var z = v.pos.z;
     if (p.b.x != 0.0 && view.clipd.z != 0.0) {
@@ -110,7 +116,7 @@ fn depth_at(t: vec2i) -> f32 { return textureLoad(depth_tx, clamp(t, vec2i(0), v
 }
 
 // --- Selected objects as numbers, for their outline.
-struct Id { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) id: u32 }
+struct Id { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) id: u32, @location(1) world_pos: vec3f }
 fn outline_id(ob: Object) -> u32 {
     var which = 1u;
     if ((ob.info.x & OB_ACTIVE) != 0u) { which = 3u; }
@@ -121,7 +127,7 @@ fn outline_id(ob: Object) -> u32 {
     let ob = objects[o];
     var pos = view.winmat * vec4f(to_view(ob.model, position(corners[i].x)), 1.0);
     pos.z -= 1e-3;
-    return Id(clip(pos), outline_id(ob));
+    return Id(clip(pos), outline_id(ob), (ob.model * vec4f(position(corners[i].x), 1.0)).xyz);
 }
 @vertex fn vs_outline_wire(@builtin(vertex_index) i: u32, @builtin(instance_index) o: u32) -> Id {
     let ob = objects[o];
@@ -129,16 +135,21 @@ fn outline_id(ob: Object) -> u32 {
     let k = e[i & 1u];
     var pos = view.winmat * vec4f(to_view(ob.model, position(select(k, corners[k].x, e.w == 0u))), 1.0);
     pos.z -= 1e-3;
-    return Id(clip(pos), outline_id(ob));
+    return Id(clip(pos), outline_id(ob), (ob.model * vec4f(position(select(k, corners[k].x, e.w == 0u)), 1.0)).xyz);
 }
-@fragment fn fs_id(v: Id) -> @location(0) u32 { return v.id; }
+@fragment fn fs_id(v: Id) -> @location(0) u32 {
+    if (clipped(v.world_pos)) { discard; }
+    return v.id;
+}
 
 // --- The faces' sides, blue in front and red behind.
-struct Side { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) mirrored: u32 }
+struct Side { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) mirrored: u32, @location(1) world_pos: vec3f }
 @vertex fn vs_surface(@builtin(vertex_index) i: u32, @builtin(instance_index) o: u32) -> Side {
-    return Side(clip(view.winmat * vec4f(to_view(objects[o].model, position(corners[i].x)), 1.0)), objects[o].info.x & OB_MIRRORED);
+    let w = objects[o].model * vec4f(position(corners[i].x), 1.0);
+    return Side(clip(view.winmat * (view.viewmat * w)), objects[o].info.x & OB_MIRRORED, w.xyz);
 }
 @fragment fn fs_facing(v: Side, @builtin(front_facing) facing: bool) -> Out {
+    if (clipped(v.world_pos)) { discard; }
     let c = select(view.theme[FACE_BACK], view.theme[FACE_FRONT], facing == (v.mirrored == 0u));
     return Out(vec4f(c.rgb * c.a, c.a), LINE_NONE);
 }
@@ -162,7 +173,7 @@ fn by_facing(color: vec4f, ob: Object, n: vec3f, vp: vec3f) -> vec4f {
 }
 fn selects(bit: u32) -> bool { return (u32(p.a.y) & bit) != 0u; }
 
-struct Tint { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) color: vec4f }
+struct Tint { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) color: vec4f, @location(1) world_pos: vec3f }
 @vertex fn vs_edit_face(@builtin(vertex_index) i: u32, @builtin(instance_index) o: u32) -> Tint {
     let c = corners[i];
     let f = elems[c.w].w;
@@ -178,18 +189,22 @@ struct Tint { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) col
     color.a *= p.b.z;
     var pos = view.winmat * vec4f(to_view(objects[o].model, position(c.x)), 1.0);
     pos.z -= view.misc.y * p.b.x;
-    if ((f & HIDDEN) != 0u) { return Tint(no_vertex(), color); }
-    return Tint(clip(pos), color);
+    if ((f & HIDDEN) != 0u) { return Tint(no_vertex(), color, vec3f(0)); }
+    return Tint(clip(pos), color, (objects[o].model * vec4f(position(c.x), 1.0)).xyz);
 }
-@fragment fn fs_tint(v: Tint) -> Out { return Out(v.color, LINE_NONE); }
+@fragment fn fs_tint(v: Tint) -> Out {
+    if (clipped(v.world_pos)) { discard; }
+    return Out(v.color, LINE_NONE);
+}
 
 struct Edge {
     @builtin(position) pos: vec4f,
     @location(0) color: vec4f,
     @location(1) @interpolate(flat) outer: vec4f,
     @location(2) @interpolate(linear) coord: f32,
+    @location(3) world_pos: vec3f,
 }
-struct End { pos: vec4f, color: vec4f }
+struct End { pos: vec4f, color: vec4f, world_pos: vec3f }
 fn edit_end(ob: Object, v: u32, edge: u32) -> End {
     let d = vert_data[v];
     let vp = to_view(ob.model, position(v));
@@ -203,7 +218,7 @@ fn edit_end(ob: Object, v: u32, edge: u32) -> End {
     }
     color.a = 1.0;
     pos.z -= view.misc.y * p.b.x;
-    return End(pos, by_facing(color, ob, unpack_normal(d.x), vp));
+    return End(pos, by_facing(color, ob, unpack_normal(d.x), vp), (ob.model * vec4f(position(v), 1.0)).xyz);
 }
 fn edge_outer(e: u32) -> vec4f {
     let flags = e & u32(p.c.x);
@@ -227,12 +242,14 @@ fn edge_outer(e: u32) -> vec4f {
     out.outer = edge_outer(e.w);
     if (out.outer.a > 0.0) { a.pos.z -= 5e-7 * abs(a.pos.w); b.pos.z -= 5e-7 * abs(b.pos.w); }
     // Cut at the near plane, or a line that passes the eye is torn apart.
-    let za = a.pos.z / a.pos.w;
-    let zb = b.pos.z / b.pos.w;
-    if (za < -1.0 && zb < -1.0) { return out; }
-    let across = a.pos - b.pos;
-    let cut = abs((zb + 1.0) / (za - zb));
-    if (zb < -1.0) { b.pos += across * cut; } else if (za < -1.0) { a.pos -= across * (1.0 - cut); }
+    let za = a.pos.z + a.pos.w;
+    let zb = b.pos.z + b.pos.w;
+    if (za < 0.0 && zb < 0.0) { return out; }
+    if (za < 0.0 || zb < 0.0) {
+        let cut = za / (za - zb);
+        let end = End(mix(a.pos, b.pos, cut), mix(a.color, b.color, cut), mix(a.world_pos, b.world_pos, cut));
+        if (za < 0.0) { a = end; } else { b = end; }
+    }
     let run = abs(a.pos.xy / a.pos.w - b.pos.xy / b.pos.w) * view.size.xy;
     let width = view.theme[SIZES].y;
     var half_size = width;
@@ -247,10 +264,12 @@ fn edge_outer(e: u32) -> vec4f {
     if (k >= 2u) { end = b; if (selects(1u) && (e.w & 16u) != 0u) { end.color = a.color; } }
     out.pos = clip(vec4f(end.pos.xy + ofs * side * 2.0 * end.pos.w, end.pos.zw));
     out.color = end.color;
+    out.world_pos = end.world_pos;
     out.coord = half_size * side;
     return out;
 }
 @fragment fn fs_edit_edge(v: Edge) -> Out {
+    if (clipped(v.world_pos)) { discard; }
     let width = view.theme[SIZES].y;
     let dist = abs(v.coord) - max(width - 0.5, 0.0);
     let w = smoothstep(LINE_SMOOTH_START, LINE_SMOOTH_END, dist);
@@ -290,7 +309,7 @@ fn dot_at(pos: vec4f, size: f32, i: u32, color: vec4f, crease: f32) -> Dot {
     pos.z -= view.misc.y * p.b.x;
     if ((d.y & HIDDEN) != 0u) { pos = vec4f(0.0, 0.0, 0.0, -1.0); }
     var out = dot_at(pos, view.theme[SIZES].x * select(2.0, 3.0, crease > 0.0), i, color, crease);
-    if ((d.y & HIDDEN) != 0u) { out.pos = no_vertex(); }
+    if ((d.y & HIDDEN) != 0u || clipped((ob.model * vec4f(position(i / 6u), 1.0)).xyz)) { out.pos = no_vertex(); }
     return out;
 }
 // Faces' middles: elems holds the middle's place and normal, vert_data nothing.
@@ -308,7 +327,7 @@ fn dot_at(pos: vec4f, size: f32, i: u32, color: vec4f, crease: f32) -> Dot {
     color = by_facing(color, ob, unpack_normal(bitcast<u32>(m.w)), vp);
     pos.z -= view.misc.y * p.b.x;
     var out = dot_at(pos, view.theme[SIZES].z, i, color, 0.0);
-    if ((f.w & HIDDEN) != 0u) { out.pos = no_vertex(); }
+    if ((f.w & HIDDEN) != 0u || clipped((ob.model * vec4f(m.xyz, 1.0)).xyz)) { out.pos = no_vertex(); }
     return out;
 }
 @fragment fn fs_dot(v: Dot) -> Out {
@@ -342,14 +361,14 @@ fn dot_at(pos: vec4f, size: f32, i: u32, color: vec4f, crease: f32) -> Dot {
     let pos = view.winmat * (view.viewmat * vec4f(w, 1.0));
     if (hidden_behind(vec4f(pos.xy, pos.z - 0.0007 * pos.w, pos.w))) { color.a *= p.a.x; }
     let s = screen_of(pos);
-    return L(clip(pos), color, s, s);
+    return L(clip(pos), color, s, s, w);
 }
 
 // --- Loose lines: marks holds a place and a colour for each end. Places are in the world.
 @vertex fn vs_line(@builtin(vertex_index) i: u32) -> L {
     let pos = view.winmat * (view.viewmat * vec4f(marks[2u * i].xyz, 1.0));
     let s = screen_of(pos);
-    return L(clip(pos), marks[2u * i + 1u], s, s);
+    return L(clip(pos), marks[2u * i + 1u], s, s, marks[2u * i].xyz);
 }
 // Loose points with a ring around them: a place and a size, then a colour.
 struct Origin { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) color: vec4f, @location(1) @interpolate(linear) uv: vec2f, @location(2) @interpolate(flat) size: f32 }
@@ -357,7 +376,7 @@ struct Origin { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) c
     let m = marks[2u * (i / 6u)];
     let pos = view.winmat * (view.viewmat * vec4f(m.xyz, 1.0));
     let d = dot_at(pos, m.w, i, marks[2u * (i / 6u) + 1u], 0.0);
-    return Origin(d.pos, d.color, d.uv, m.w);
+    return Origin(select(d.pos, no_vertex(), clipped(m.xyz)), d.color, d.uv, m.w);
 }
 @fragment fn fs_origin(v: Origin) -> @location(0) vec4f {
     let radius = 0.5 * v.size;
@@ -508,5 +527,5 @@ struct Flat { @builtin(position) pos: vec4f, @location(0) color: vec4f, @locatio
 }
 // Loose triangles in the world, without lighting: a camera's marker.
 @vertex fn vs_fill(@builtin(vertex_index) i: u32) -> Tint {
-    return Tint(clip(view.winmat * (view.viewmat * vec4f(marks[2u * i].xyz, 1.0))), marks[2u * i + 1u]);
+    return Tint(clip(view.winmat * (view.viewmat * vec4f(marks[2u * i].xyz, 1.0))), marks[2u * i + 1u], marks[2u * i].xyz);
 }

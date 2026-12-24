@@ -10,7 +10,7 @@ with the same "inputs" and "outputs".
     "nodes": [{"name": "set", "type": "GeometryNodeSetPosition", "props": {}, "inputs": {"Offset": [0, 0, 1]}}]
     "links": [["Group Input", "Geometry", "set", "Geometry"], ["set", "Geometry", "Group Output", "Geometry"]]
 
-An input can be a data-block: {"data": "OBJECT", "name": "a"} makes it, or takes the one of that name.
+An input or a setting can be a data-block: {"data": "OBJECT", "name": "a"} makes it, or takes the one of that name.
 
 A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one of them:
 
@@ -135,6 +135,8 @@ def make_group(case):
                 pairs.append((node, v))
             elif node.bl_idname == "FunctionNodeInputMenu":
                 menus.append((node, "value", v))
+            elif isinstance(v, dict) and "data" in v:
+                setattr(node, k, data_block(v["data"], v["name"]))
             elif node.bl_rna.properties[k].type == "COLLECTION":
                 add_items(getattr(node, k), v)
             elif isinstance(v, dict) and "data" in v:
