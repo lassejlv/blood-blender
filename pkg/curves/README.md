@@ -65,13 +65,15 @@ Pass font bytes to `font.text_font` and put the result in `text.Fonts.fonts`. Th
 | `font.read`, `Font.metrics`, `.units`, `.glyph_of`, `.instance`, `.load`, `slot_curves`, `outline_curves` | `blf_font.cc`, `blf_glyph.cc`, FreeType's Type 1, TrueType, CFF and WOFF readers |
 | `font.text_font`, `TextFont.ensure`, `.place`, `Stack.add` | `vfontdata_freetype.cc`, `vfont.cc`, `blf_font.cc` |
 | `Text.layout`, `.outlines`, `.to_curves`, `.move_cursor`, `.index_at`, `Edit.selection`, `.clamp`, `no_width` | `vfont_curve.cc`, `vfont.cc` |
-| `path_scale`, `Path.lengths`, `.at`, `TextCurves.settle_handles` | `anim_path.cc`, `curve_convert.cc`, `curve.cc` |
+| `path_scale`, `Path.from_curve`, `.lengths`, `.at`, `TextCurves.settle_handles`, `.object` | `anim_path.cc`, `curve_convert.cc`, `curve.cc`, `displist.cc` |
+
+To mesh the text directly, use `let obj = t.to_curves(mut fonts).object()`, set `obj.extrude` and `obj.bevel_radius`, then call `obj.mesh_from(obj.evaluate(false).disps)`. The curve object groups holes by character and material, so overlapping letters fill independently.
 
 Text objects in 5.3.1 place glyphs in string order, even for Hebrew and Arabic. The port follows that behavior, including stacking combining marks and applying `CharStyle.kern` in fortieths of a glyph's width. It does not apply bidirectional reordering, OpenType shaping or automatic pair kerning.
 
 ## How close it is
 
-`fixtures/` holds numbers written by the real Blender 5.3.1 with the scripts in `tools/`, and the tests compare with them.
+`tools/parity/parity --from pkg/curves` compares the five object types live against Blender. `fixtures/` holds numbers written by the real Blender 5.3.1 with the scripts in `tools/`, and the tests compare with them.
 
 The committed curve fixtures use zero numeric tolerance for positions, handles, frames, lengths, attributes and mesh order, including 87 surface objects and 312 bevel, taper and fill cases. Metaballs compare 3,308 faces directly, plus counts and hashes of 273,031 faces in 172 families. Regenerate from the repository root with `blender -t 8 --background --factory-startup --python pkg/curves/tools/NAME.py`.
 

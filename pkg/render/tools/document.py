@@ -36,6 +36,13 @@ def build():
 
 def setting_scene(s, key):
     lamp = next(o for o in s.objects if o.type == "LIGHT")
+    if "cryptomatte" in key:
+        floor = s.objects["Plane"]
+        floor.name = "Floor"
+        floor.data.materials[0].name = "Floor"
+        s.objects["Cube"].data.materials[0].name = "Paint"
+        if key.endswith("depth"):
+            s.view_layers[0].use_pass_cryptomatte_object = True
     if key.startswith("setting.cycles_world.") or key == "setting.cycles_light.is_portal":
         tree = s.world.node_tree
         background = next(n for n in tree.nodes if n.type == "BACKGROUND")
@@ -70,7 +77,7 @@ def setting_scene(s, key):
 def variant(s, case):
     key = case["feature"]
     lamp = next(o for o in s.objects if o.type == "LIGHT")
-    floor = next(o for o in s.objects if o.name == "Plane")
+    floor = s.objects["Floor" if "cryptomatte" in key else "Plane"]
     cube = s.objects["Cube"]
     if key.startswith("camera."):
         s.camera.data.type = key.split(".")[-1]
@@ -96,6 +103,8 @@ def variant(s, case):
         setattr(target.cycles, prop, case["props"][prop])
     if key == "setting.layer.samples":
         s.view_layers[0].samples = case["props"]["samples"]
+    if key == "setting.layer.pass_cryptomatte_depth":
+        s.view_layers[0].pass_cryptomatte_depth = case["props"]["pass_cryptomatte_depth"]
     if key == "setting.cycles.use_layer_samples":
         s.view_layers[0].samples = case["layer_samples"]
         s.cycles.use_layer_samples = case["props"]["use_layer_samples"]
@@ -143,7 +152,14 @@ def check(case, writer):
     before, _ = x.render()
     variant(s, case)
     passes, _ = x.render()
-    result = {n: items.image(a.ravel().tolist(), a.shape[1], a.shape[0], a.shape[2], writer) for n, a in passes.items()}
+    result = {}
+    for n, a in passes.items():
+        if n.startswith("Crypto"):
+            for slot in (0, 2):
+                ids = np.ascontiguousarray(a[:, :, slot], dtype="<f4").view(np.uint8)
+                result[f"{n}.id{slot // 2}"] = items.image(ids.ravel().tolist(), a.shape[1], a.shape[0], 4, writer)
+            a = a[:, :, 1::2]
+        result[n] = items.image(a.ravel().tolist(), a.shape[1], a.shape[0], a.shape[2], writer)
     changed = any(not np.array_equal(before.get(n), a) for n, a in passes.items())
     return {"out": result, "changed": changed}
 
