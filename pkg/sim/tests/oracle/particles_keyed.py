@@ -106,7 +106,6 @@ def keyed(name, seed, targets, timing=False, **settings):
     drop_systems(ob)
 
 
-# Python cannot remove the target that a new system starts with, so it is always the first.
 ALL = [(ball, 1, 0, 0), (ball, 2, 0, 0)]
 keyed("pass", 7, ALL)
 keyed("loop", 8, ALL, keyed_loops=2, time_tweak=1.3, use_dead=True)
