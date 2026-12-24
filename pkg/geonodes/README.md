@@ -84,6 +84,8 @@ Of the 132 features of the unit `geometry-core` these seven do not count:
 | Field to Grid | `pkg/core` has no volumes with grids. Not written. |
 | Group in shader and texture trees | They run in `pkg/shade` and in the old textures, not here. |
 
+Math, Vector Math, Mix, Map Range, Clamp, Combine XYZ and Separate XYZ are in `pkg/value_nodes`, over the formulas of `pkg/shade`; `core.Columns.tree` says where geometry nodes and materials differ. The checks for them are here.
+
 Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. The modifier has no baking: `bake_target` and `bake_directory` are only kept. Where many elements are equally near, Sample Nearest can take another one than Embree does.
 
 ## What is here

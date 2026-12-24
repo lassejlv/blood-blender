@@ -11,27 +11,27 @@ One cube with a Subdivision Surface and an Array modifier.
 A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
 
 <!-- status: written by tools/parity/parity readme -->
-**729 of 4,156 features done (17.5%)**, counted on 24 December 2026.
+**996 of 4,156 features done (24.0%)**, counted on 24 December 2026.
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
 | Function nodes | 53 | 54 | 98.1% |
 | Transform | 30 | 31 | 96.8% |
+| Modifiers | 44 | 49 | 89.8% |
 | Shared nodes | 13 | 15 | 86.7% |
-| Modifiers | 41 | 49 | 83.7% |
-| Object | 165 | 270 | 61.1% |
-| Mesh | 81 | 162 | 50.0% |
-| Shader nodes | 43 | 101 | 42.6% |
+| Object | 177 | 270 | 65.6% |
+| Mesh | 105 | 162 | 64.8% |
+| 3D view | 36 | 71 | 50.7% |
+| Shader nodes | 51 | 101 | 50.5% |
+| Geometry nodes | 132 | 279 | 47.3% |
+| Animation | 102 | 230 | 44.3% |
+| Physics | 49 | 114 | 43.0% |
 | Constraint | 19 | 47 | 40.4% |
 | Geometry | 8 | 21 | 38.1% |
-| 3D view | 26 | 71 | 36.6% |
-| Physics | 32 | 114 | 28.1% |
 | UV | 13 | 53 | 24.5% |
-| Geometry nodes | 60 | 279 | 21.5% |
+| Interface | 63 | 357 | 17.6% |
+| Render settings | 79 | 470 | 16.8% |
 | Render | 22 | 140 | 15.7% |
-| Interface | 53 | 357 | 14.8% |
-| Render settings | 53 | 470 | 11.3% |
-| Animation | 17 | 230 | 7.4% |
 
 <details>
 <summary>16 areas with nothing done yet</summary>

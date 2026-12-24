@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Writes parity.json and shapes/ of this package.
+
+    python3 pkg/geonodes_scene/parity.py     from the root of the repository
+"""
+import json,os,random
+R=random.Random(11); HERE='pkg/geonodes_scene/'; G='GeometryNode'; F='FunctionNode'
+TREE='./../geonodes_check/oracle.py:tree'; NODE='./../geonodes_check/oracle.py:node'; T=(1e-6,2e-6); C=[]
+r=lambda a,b:round(R.uniform(a,b),4)
+floats=lambda n,a=-3,b=3:[r(a,b) for _ in range(n)]
+ints=lambda n,a,b:[R.randint(a,b) for _ in range(n)]
+def unit(v): l=sum(x*x for x in v)**.5; return [x/l for x in v]
+def trs(n,flip=True):
+    out=[]
+    for _ in range(n):
+        w,x,y,z=unit([R.gauss(0,1) for _ in range(4)]); s=[r(.3,2)*(R.choice([1,1,-1]) if flip else 1) for _ in range(3)]
+        m=[[1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w)],[2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w)],[2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)]]
+        out.append(sum([[round(m[i][j]*s[j],5) for j in range(3)]+[r(-3,3)] for i in range(3)],[])+[0,0,0,1])
+    return out
+def shape(name,data):
+    os.makedirs(HERE+'shapes',exist_ok=True); json.dump(data,open(HERE+'shapes/%s.json'%name,'w')); return './shapes/%s.json'%name
+A=lambda t,d,v:{'type':t,'domain':d,'data':v}
+def pts(n,**k): return {'points':floats(3*n),'attributes':dict({'radius':A('FLOAT','point',floats(n,.05,.5))},**k)}
+def crv(sizes,**k):
+    o=[0]
+    for s in sizes: o.append(o[-1]+s)
+    return {'curves':floats(3*o[-1]),'offsets':o,'attributes':dict({'radius':A('FLOAT','point',floats(o[-1],.05,.5))},**k)}
+CUBE='fixture:cube_uv'; SUZ='fixture:suzanne'; GEO=[['Geometry','NodeSocketGeometry']]
+PTS=shape('points',pts(14,id=A('INT','point',ints(14,0,99)),group=A('INT','point',ints(14,-3,3)))); FEW=shape('few',pts(3)); CRV=shape('curves',crv([4,5,2,3]))
+INS={'instances':[CUBE,FEW,CRV],'handles':[0,1,2,0,1,2,0],'matrices':trs(7)}
+PLACED={'instances':[CUBE,FEW],'handles':[1,0,0,1],'matrices':trs(4,False)}
+ALL={'join':[SUZ,PTS,CRV,INS]}
+def N(name,type,props=None,**inputs): return {'name':name,'type':type,'props':props or {},'inputs':{k.replace('__',' '):v for k,v in inputs.items()}}
+def rnd(name,t,seed,**k): return N(name,F+'RandomValue',{'data_type':t},Seed=seed,**k)
+def check(name,feature,cases,tol=(0,0),driver=TREE,**k):
+    c={'name':name,'driver':driver,'feature':feature if '.' in feature else 'node.'+feature,'tolerance':{'abs':tol[0],'rel':tol[1]}}; c.update(k); c['cases']=cases; C.append(c)
+def change(node,geo,nodes=(),links=(),socket='Instances',out=None,props=None,**i):
+    """A node that changes the geometry, with the nodes that drive its fields."""
+    return {'interface':{'in':GEO,'out':GEO},'nodes':[N('n',G+node,props,**i)]+list(nodes),'links':[['Group Input','Geometry','n',socket],['n',out or socket,'Group Output','Geometry']]+list(links),'inputs':{'Geometry':geo},'props':props or {}}
+def table(geo,nodes,outs,domain,n=24,feature_props=None,links=()):
+    """Reads fields element by element with Sample Index."""
+    K={'FLOAT':'NodeSocketFloat','INT':'NodeSocketInt','BOOLEAN':'NodeSocketBool','FLOAT_VECTOR':'NodeSocketVector','QUATERNION':'NodeSocketRotation','FLOAT4X4':'NodeSocketMatrix'}
+    ns=list(nodes); ls=list(links); o=[]
+    for i,(a,b,t) in enumerate(outs):
+        ns.append(N('s%d'%i,G+'SampleIndex',{'data_type':t,'domain':domain})); o.append(['R%d'%i,K[t]])
+        ls+=[['Group Input','Geometry','s%d'%i,'Geometry'],[a,b,'s%d'%i,'Value'],['Group Input','At','s%d'%i,'Index'],['s%d'%i,'Value','Group Output','R%d'%i]]
+    return {'interface':{'in':GEO+[['At','NodeSocketInt']],'out':o},'nodes':ns,'links':ls,'inputs':{'Geometry':geo,'At':list(range(n))},'props':feature_props or {}}
+
+sel=rnd('sel','BOOLEAN',3,Probability=.7); loc=rnd('loc','BOOLEAN',5); vec=rnd('vec','FLOAT_VECTOR',7,Min=[-2,-2,-2],Max=[2,2,2]); piv=rnd('piv','FLOAT_VECTOR',8,Min=[-1,-1,-1],Max=[1,1,1]); turn=N('turn',F+'EulerToRotation')
+S=[['sel','Value','n','Selection']]; L=[['loc','Value','n','Local Space']]
+check('translate instances',G+'TranslateInstances',[change('TranslateInstances',g,[sel,loc,vec],S+L+[['vec','Value','n','Translation']]) for g in (INS,ALL,CUBE)],T)
+check('rotate instances',G+'RotateInstances',[change('RotateInstances',g,[sel,loc,vec,piv,turn],S+L+[['vec','Value','turn','Euler'],['turn','Rotation','n','Rotation'],['piv','Value','n','Pivot Point']]) for g in (INS,ALL)],(3e-6,3e-6))
+check('scale instances',G+'ScaleInstances',[change('ScaleInstances',g,[sel,loc,vec,piv],S+L+[['vec','Value','n','Scale'],['piv','Value','n','Center']]) for g in (INS,ALL)],(2e-6,2e-6))
+mat=N('mat',F+'CombineTransform')
+check('set instance transform',G+'SetInstanceTransform',[change('SetInstanceTransform',INS,[sel,vec,piv,mat],S+[['vec','Value','mat','Translation'],['piv','Value','mat','Scale'],['mat','Transform','n','Transform']])],T)
+check('geometry to instance',G+'GeometryToInstance',[{'interface':{'in':[['A','NodeSocketGeometry'],['B','NodeSocketGeometry']],'out':GEO},'nodes':[N('n',G+'GeometryToInstance')],'links':[['Group Input',x,'n','Geometry'] for x in 'AB']+[['n','Instances','Group Output','Geometry']],'inputs':{'A':a,'B':b}} for a,b in ((CUBE,PTS),(INS,CRV))],T)
+check('instance transform',G+'InstanceTransform',[table(INS,[N('v',G+'InstanceTransform')],[('v','Transform','FLOAT4X4')],'INSTANCE',7)],T)
+check('instance rotation',G+'InputInstanceRotation',[table(INS,[N('v',G+'InputInstanceRotation')],[('v','Rotation','QUATERNION')],'INSTANCE',7)],(2e-6,2e-6))
+check('instance scale',G+'InputInstanceScale',[table(INS,[N('v',G+'InputInstanceScale')],[('v','Scale','FLOAT_VECTOR')],'INSTANCE',7)],T)
+check('instance reference',G+'InputInstanceReference',[table(INS,[N('v',G+'InputInstanceReference')],[('v','Reference Index','INT')],'INSTANCE',7)])
+check('instance bounds',G+'InputInstanceBounds',[table(INS,[N('v',G+'InputInstanceBounds',Use__Radius=u)],[('v','Min','FLOAT_VECTOR'),('v','Max','FLOAT_VECTOR')],'INSTANCE',7) for u in (True,False)],T)
+rad=rnd('rad','FLOAT',9)
+check('instances to points',G+'InstancesToPoints',[change('InstancesToPoints',g,[sel,rad],S+[['rad','Value','n','Radius']],out='Points') for g in (INS,ALL)]+[change('InstancesToPoints',INS,[vec],[['vec','Value','n','Position']],out='Points')],T)
+check('points to vertices',G+'PointsToVertices',[change('PointsToVertices',g,[sel],S,socket='Points',out='Mesh') for g in (PTS,ALL)]+[change('PointsToVertices',PTS,socket='Points',out='Mesh')],T)
+check('points',G+'Points',[{'interface':{'in':[],'out':GEO},'nodes':[N('n',G+'Points',Count=c),vec,rad],'links':[['n','Points','Group Output','Geometry'],['vec','Value','n','Position'],['rad','Value','n','Radius']]} for c in (9,1,0)]+[{'interface':{'in':[],'out':GEO},'nodes':[N('n',G+'Points',Count=5,Position=[1,2,3])],'links':[['n','Points','Group Output','Geometry']]}],T)
+ids=rnd('ids','INT',12,Min=-2,Max=3)
+near=lambda geo,d,n,g:table(geo,[N('v',G+'IndexOfNearest')]+([ids] if g else []),[('v','Index','INT'),('v','Has Neighbor','BOOLEAN')],d,n,links=[['ids','Value','v','Group ID']] if g else [])
+check('index of nearest',G+'IndexOfNearest',[near(PTS,'POINT',14,False),near(PTS,'POINT',14,True),near(SUZ,'FACE',24,False),near(CRV,'POINT',14,True),near(FEW,'POINT',3,True)])
+wide=rnd('ids','INT',13,Min=-900,Max=900)
+split=lambda d,g,i,s=True:{'interface':{'in':GEO,'out':GEO},'nodes':[N('n',G+'SplitToInstances',{'domain':d}),i,N('st',G+'StoreNamedAttribute',{'data_type':'INT','domain':'INSTANCE'},Name='of group')]+([sel] if s else []),'links':[['Group Input','Geometry','n','Geometry'],['ids','Value','n','Group ID'],['n','Instances','st','Geometry'],['n','Group ID','st','Value'],['st','Geometry','Group Output','Geometry']]+(S if s else []),'inputs':{'Geometry':g},'props':{'domain':d}}
+check('split to instances',G+'SplitToInstances',[split(d,g,i,i is ids) for d,gs in (('POINT',(PTS,CRV,CUBE,ALL)),('EDGE',(CUBE,)),('FACE',(CUBE,SUZ)),('CURVE',(CRV,)),('INSTANCE',(INS,)),('LAYER',(CUBE,))) for g in gs for i in (ids,wide)],T)
+
+# What is in the scene
+OBJ={'cube':{'geometry':CUBE,'props':{'location':[1,2,3],'rotation_euler':[.3,-.5,1.1],'scale':[1,2,.5]}},'Cube 10':{'geometry':FEW,'props':{'location':[-1,0,.5],'scale':[-1,1,1]}},'Cube 9':{'geometry':CRV,'props':{'rotation_euler':[0,0,1]}},
+ 'low':{'geometry':'fixture:cube','props':{'parent':{'data':'OBJECT','name':'cube'},'location':[0,0,2]}},'eye':{'camera':{'lens':35,'shift_x':.1,'shift_y':-.05,'clip_start':.2,'clip_end':80,'dof.focus_distance':3},'props':{'location':[4,-5,3],'rotation_euler':[1.1,0,.8]}},
+ 'flat':{'camera':{'type':'ORTHO','ortho_scale':4.5,'sensor_fit':'VERTICAL','sensor_height':20,'shift_y':.2,'dof.focus_object':{'data':'OBJECT','name':'cube'}},'props':{'location':[0,-6,1],'rotation_euler':[1.4,0,0]}},'tall':{'camera':{'sensor_fit':'HORIZONTAL','sensor_width':30}}}
+COL={'inner':{'objects':['low'],'props':{'instance_offset':[.5,0,0]}},'Inner 2':{'objects':['Cube 9','low']},'outer':{'objects':['cube','Cube 10','Cube 9'],'children':['Inner 2','inner'],'props':{'instance_offset':[0,1,0]}}}
+def scene(**k): return dict({'objects':OBJ,'collections':COL},**k)
+D=lambda t,n:{'data':t,'name':n}
+K={'Transform':'NodeSocketMatrix','Location':'NodeSocketVector','Rotation':'NodeSocketRotation','Scale':'NodeSocketVector','Geometry':'NodeSocketGeometry'}
+def info(name,space,inst=False,**k): return dict({'scene':scene(),'interface':{'in':[],'out':[[a,b] for a,b in K.items()]},'nodes':[{'name':'n','type':G+'ObjectInfo','props':{'transform_space':space},'inputs':{'Object':D('OBJECT',name),'As Instance':inst}}],'links':[['n',a,'Group Output',a] for a in K],'props':{'transform_space':space}},**k)
+check('object info',G+'ObjectInfo',[info(n,s,i) for n in ('cube','Cube 10','Cube 9','low') for s in ('ORIGINAL','RELATIVE') for i in (False,True)],(3e-6,3e-6))
+def col(name,space,apart,reset): return {'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[{'name':'n','type':G+'CollectionInfo','props':{'transform_space':space},'inputs':{'Collection':D('COLLECTION',name),'Separate Children':apart,'Reset Children':reset}}],'links':[['n','Instances','Group Output','Geometry']],'props':{'transform_space':space}}
+check('collection info',G+'CollectionInfo',[col('outer',s,a,z) for s in ('ORIGINAL','RELATIVE') for a,z in ((False,False),(True,False),(True,True))],(2e-6,2e-6))
+def first(ns,ls,o,k,n):  # The location of object k of a list
+    return ns+[N('g'+n,G+'ListGetItem',{'socket_type':'OBJECT'},Index=k),N('i'+n,G+'ObjectInfo')],ls+[o+['g'+n,'List'],['g'+n,'Value','i'+n,'Object'],['i'+n,'Location','Group Output','L'+n]]
+def kids(name,deep,count):
+    ns=[{'name':'n','type':G+'CollectionChildren','props':{},'inputs':{'Collection':D('COLLECTION',name),'Recursive':deep}},N('a',G+'ListLength',{'data_type':'OBJECT'}),N('b',G+'ListLength',{'data_type':'COLLECTION'})]; ls=[['n','Objects','a','List'],['n','Collections','b','List'],['a','Length','Group Output','A'],['b','Length','Group Output','B']]
+    for k in range(count): ns,ls=first(ns,ls,['n','Objects'],k,str(k))
+    ns+=[N('c',G+'ListGetItem',{'socket_type':'COLLECTION'},Index=0),N('d',G+'CollectionInfo')]; ls+=[['n','Collections','c','List'],['c','Value','d','Collection'],['d','Instances','Group Output','Geometry']]
+    return {'scene':scene(),'interface':{'in':[],'out':GEO+[['A','NodeSocketInt'],['B','NodeSocketInt']]+[['L%d'%k,'NodeSocketVector'] for k in range(count)]},'nodes':ns,'links':ls}
+check('collection children',G+'CollectionChildren',[kids('outer',False,3),kids('outer',True,4)],T)
+CAM={'Projection Matrix':'NodeSocketMatrix','Focal Length':'NodeSocketFloat','Sensor':'NodeSocketVector','Shift':'NodeSocketVector','Clip Start':'NodeSocketFloat','Clip End':'NodeSocketFloat','Focus Distance':'NodeSocketFloat','Is Orthographic':'NodeSocketBool','Orthographic Scale':'NodeSocketFloat'}
+# Render settings stay from one case to the next, so each says all of them.
+RENDER={'resolution_x':1920,'resolution_y':1080,'resolution_percentage':100,'pixel_aspect_x':1.0,'pixel_aspect_y':1.0}
+def cam(name,**r): return {'scene':scene(props={'render.'+k:v for k,v in dict(RENDER,**r).items()}),'interface':{'in':[],'out':[[a,b] for a,b in CAM.items()]},'nodes':[{'name':'n','type':G+'CameraInfo','props':{},'inputs':{'Camera':D('OBJECT',name)}}],'links':[['n',a,'Group Output',a] for a in CAM]}
+check('camera info',G+'CameraInfo',[cam(n,**k) for n in ('eye','flat','tall') for k in ({},{'resolution_x':600,'resolution_y':900,'resolution_percentage':50},{'pixel_aspect_x':2.0,'pixel_aspect_y':1.0})],(2e-6,3e-6))
+def place(node,settings,out,**k): return dict({'scene':scene(**k),'interface':{'in':[],'out':[['L','NodeSocketVector']]},'nodes':[N('n',G+node,settings),N('i',G+'ObjectInfo')],'links':[['n',out,'i','Object'],['i','Location','Group Output','L']]})
+check('active camera',G+'InputActiveCamera',[place('InputActiveCamera',{},'Active Camera',props={'camera':D('OBJECT',n)}) for n in ('eye','flat')],T)
+check('object',G+'InputObject',[place('InputObject',{'object':D('OBJECT',n)},'Object') for n in ('cube','low')],T)
+check('self object',G+'SelfObject',[dict(c,interface={'in':[],'out':[['L','NodeSocketVector'],['S','NodeSocketVector']]},links=c['links']+[['i','Scale','Group Output','S']]) for c in [place('SelfObject',{},'Self Object')]])
+check('collection',G+'InputCollection',[{'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[N('n',G+'InputCollection',{'collection':D('COLLECTION',n)}),N('i',G+'CollectionInfo',Separate__Children=True)],'links':[['n','Collection','i','Collection'],['i','Instances','Group Output','Geometry']]} for n in ('outer','inner')],T)
+# Realize Instances
+LINES=shape('strokes',{'layers':[{'name':'A','strokes':floats(9),'offsets':[0,3],'attributes':{}},{'name':'B','strokes':floats(12),'offsets':[0,2,4],'attributes':{}}],'attributes':{}})
+DEEP={'instances':[INS,CUBE],'handles':[0,1,0],'matrices':trs(3)}
+iv=rnd('iv','FLOAT',21); ii_=rnd('ii','INT',22); dep=rnd('dep','INT',23,Min=-1,Max=2); rall=rnd('rall','BOOLEAN',24)
+def real(geo,props=None,ids=False,extra=(),links=(),**i):
+    ns=[N('n',G+'RealizeInstances',props,**i),N('a',G+'StoreNamedAttribute',{'data_type':'FLOAT','domain':'INSTANCE'},Name='shade'),iv]+list(extra); ls=[['Group Input','Geometry','a','Geometry'],['iv','Value','a','Value'],['n','Geometry','Group Output','Geometry']]+list(links)
+    if ids: ns+=[N('si',G+'SetID'),ii_]; ls+=[['a','Geometry','si','Geometry'],['ii','Value','si','ID'],['si','Geometry','n','Geometry']]
+    else: ls.append(['a','Geometry','n','Geometry'])
+    return {'interface':{'in':GEO,'out':GEO},'nodes':ns,'links':ls,'inputs':{'Geometry':geo},'props':props or {}}
+varied=([sel,dep,rall],S+[['dep','Value','n','Depth'],['rall','Value','n','Realize All']])
+check('realize instances',G+'RealizeInstances',[real(g,ids=i,Preserve__Normals=k) for g in (INS,DEEP,ALL) for i,k in ((False,False),(True,True))]+[real(DEEP,None,False,*varied),real(DEEP,None,True,*varied),real(DEEP,None,False,Realize__All=False,Depth=1),real(CUBE),real({'instances':[CUBE],'handles':[0],'matrices':trs(1)}),real({'instances':[LINES,CRV],'handles':[0,1,0],'matrices':trs(3)}),real(INS,{'realize_to_point_domain':True})],(2e-6,2e-6))
+def seen(name,apart): return {'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[{'name':'c','type':G+'CollectionInfo','props':{},'inputs':{'Collection':D('COLLECTION',name),'Separate Children':apart}},N('n',G+'RealizeInstances')],'links':[['c','Instances','n','Geometry'],['n','Geometry','Group Output','Geometry']]}
+check('realize collections',G+'RealizeInstances',[seen(n,a) for n in ('outer','inner') for a in (False,True)],(3e-6,3e-6))
+# Grease Pencils
+def strokes(name,sizes):
+    o=[0]
+    for z in sizes: o.append(o[-1]+z)
+    n,c=o[-1],len(sizes)
+    return {'name':name,'strokes':floats(3*n),'offsets':o,'attributes':{'vertex_color':A('FLOAT_COLOR','point',floats(4*n,0,1)),'fill_color':A('FLOAT_COLOR','curve',floats(4*c,0,1)),'opacity':A('FLOAT','point',floats(n,0,1)),'fill_opacity':A('FLOAT','curve',floats(c,0,1)),'softness':A('FLOAT','curve',floats(c,0,1)),
+      'init_time':A('FLOAT','curve',floats(c,0,50)),'delta_time':A('FLOAT','point',floats(n,0,5)),'fill_id':A('INT','curve',ints(c,0,4)),'hide_stroke':A('BOOLEAN','curve',[bool(x) for x in ints(c,0,1)])}}
+PENCIL=shape('pencil',{'layers':[strokes('Ink',[3,4,2]),strokes('Fill',[5,3]),strokes('Notes',[2,2,3])],'attributes':{'weight':A('FLOAT','layer',[.5,2,-1]),'kind':A('INT','layer',[4,7,9])}})
+def drawn(node,outs,domain): return {'interface':{'in':GEO,'out':GEO},'nodes':[N('v',G+node)]+[N('st%d'%i,G+'StoreNamedAttribute',{'data_type':t,'domain':domain},Name='seen %d'%i) for i,(o,t) in enumerate(outs)],
+  'links':[['Group Input','Geometry','st0','Geometry']]+[['v',o,'st%d'%i,'Value'] for i,(o,t) in enumerate(outs)]+[['st%d'%i,'Geometry','st%d'%(i+1),'Geometry'] for i in range(len(outs)-1)]+[['st%d'%(len(outs)-1),'Geometry','Group Output','Geometry']],'inputs':{'Geometry':PENCIL}}
+for n,node,outs in (('color','Color',[('Point','FLOAT_COLOR'),('Fill','FLOAT_COLOR')]),('draw time','DrawTime',[('Creation Time','FLOAT'),('Delta Time','FLOAT')]),('fill id','FillID',[('Fill ID','INT')]),('opacity','Opacity',[('Point','FLOAT'),('Fill','FLOAT')]),('stroke softness','StrokeSoftness',[('Softness','FLOAT')]),('stroke visibility','StrokeVisibility',[('Is Hidden','BOOLEAN')])):
+    check('grease pencil '+n,G+'GreasePencil'+node,[drawn('GreasePencil'+node,outs,d) for d in ('POINT','CURVE')],T)
+hue=N('hue',F+'CombineColor')
+pen=lambda node,g,ns=(),ls=(),**i:dict(change(node,g,[sel]+list(ns),S+list(ls),socket='Grease Pencil',**i))
+check('set grease pencil color',G+'SetGreasePencilColor',[dict(pen('SetGreasePencilColor',g,[vec,iv],[['vec','Value','n','Color'],['iv','Value','n','Opacity']],Mode=m),inputs={'Geometry':g,'Mode':m}) for m in ('Stroke','Fill','Both') for g in (PENCIL,LINES)],T)
+check('set grease pencil softness',G+'SetGreasePencilSoftness',[pen('SetGreasePencilSoftness',g,[iv],[['iv','Value','n','Softness']]) for g in (PENCIL,LINES,CUBE)],T)
+check('grease pencil to curves',G+'GreasePencilToCurves',[dict(change('GreasePencilToCurves',PENCIL,[sel] if s else [],S if s else [],socket='Grease Pencil',out='Curves',Layers__as__Instances=a)) for a in (True,False) for s in (False,True)]+[change('GreasePencilToCurves',CUBE,socket='Grease Pencil',out='Curves')],T)
+AGAIN=shape('again',{'layers':[strokes('A',[3,2]),strokes('B',[2]),strokes('C',[4,2]),strokes('D',[3])],'attributes':{'weight':A('FLOAT','layer',[.5,2,-1,4]),'kind':A('INT','layer',[4,7,9,1])}})
+same=N('same',F+'IntegerMath',{'operation':'MODULO'},Value_001=2); ix=N('ix',G+'InputIndex')
+check('merge layers',G+'MergeLayers',[dict(change('MergeLayers',g,([sel] if s else [])+[same,ix],(S if s else [])+[['ix','Index','same','Value'],['same','Value','n','Group ID']],socket='Grease Pencil',Mode=m),inputs={'Geometry':g,'Mode':m}) for m in ('By Name','By Group ID') for g in (AGAIN,PENCIL) for s in (False,True)],T)
+
+def dump(checks):
+    parts=[]
+    for c in checks:
+        cs=c['cases']; head={k:v for k,v in c.items() if k!='cases'}
+        parts.append('  {'+json.dumps(head)[1:-1]+', "cases": [\n'+',\n'.join('   '+json.dumps(x,separators=(',',':')) for x in cs)+'\n  ]}')
+    return '{\n "port": {"entry": "geonodes_check.main"},\n "checks": [\n'+',\n'.join(parts)+'\n ]\n}\n'
+open(HERE+'parity.json','w').write(dump(C))
