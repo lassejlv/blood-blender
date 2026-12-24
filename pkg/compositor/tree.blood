@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/compositor/intern: scheduler.cc, node_tree_evaluator.cc, node_group_operation.cc
+// and group_node_operation.cc.
+
+namespace compositor
+
+const NOWHERE: u32 = 0xffff_ffff
+
+/// A link as its ends in the lists of nodes and sockets.
+@derive(Copy)
+struct Wire { node: u32, socket: u32 }
+
+/// The links of a tree by node, which do not change while it runs.
+struct Plan {
+    tree: u32,
+    /// For every input socket the output that is linked to it.
+    from: Vec<Vec<Vec<Wire>>>,
+    /// The Group Output node that counts.
+    output: u32,
+}
+
+/// One run of a tree.
+struct Frame {
+    tree: core.Ptr,
+    plan: u32,
+    inputs: Vec<(str, SocketValue)>,
+    /// The outputs of the tree that somebody wants.
+    wanted: Vec<str>,
+    results: Vec<(str, SocketValue)> = [],
+    /// How many inputs still take each output.
+    uses: Vec<Vec<u32>>,
+    out: Vec<Vec<SocketValue>>,
+}
+
+priv fn plan_tree(t: core.NodeTree, uid: u32) -> Plan {
+    let count = t.nodes.len()
+    let at: Map<str, u32> = Map.new()
+    for i in 0..count { at.insert(t.nodes[i].name.clone(), i.to_u32()) }
+    let from: Vec<Vec<Vec<Wire>>> = [Vec.from_fn(n.inputs.len()) { _ => [] } for n in t.nodes]
+    let k = t.links.len()
+    while k > 0 {
+        k -= 1
+        let l = t.links[k]
+        if l.is_muted { continue }
+        let (a, b) = (at.get(l.from_node) ?? NOWHERE, at.get(l.to_node) ?? NOWHERE)
+        if a == NOWHERE || b == NOWHERE { continue }
+        let out = t.nodes[a.to_u64()].outputs.find_index({ s => s.identifier == l.from_socket && s.enabled })
+        let into = t.nodes[b.to_u64()].inputs.find_index({ s => s.identifier == l.to_socket && s.enabled })
+        if out is .Some(x) && into is .Some(y) { from[b.to_u64()][y].push(Wire { node: a, socket: x.to_u32() }) }
+    }
+    let output = NOWHERE
+    for i in 0..count {
+        if t.nodes[i].bl_idname != "NodeGroupOutput" || t.nodes[i].mute { continue }
+        if output == NOWHERE || setting_on(t.nodes[i], "is_active_output") && !setting_on(t.nodes[output.to_u64()], "is_active_output") { output = i.to_u32() }
+    }
+    Plan { tree: uid, from, output }
+}
+
+/// A yes or no setting of a node whose type is declared elsewhere.
+fn setting_on(n: core.Node, name: str) -> bool {
+    for i in 0..n.settings.values.len() { if n.settings.values[i].0 == name && n.settings.values[i].1 is .Bool(b) { return b } }
+    false
+}
+
+fn setting_ptr(n: core.Node, name: str) -> core.Ptr {
+    for i in 0..n.settings.values.len() { if n.settings.values[i].0 == name && n.settings.values[i].1 is .Ptr(p) { return p } }
+    core.Ptr.NONE
+}
+
+fn is_group(n: core.Node) -> bool { n.bl_idname == "CompositorNodeGroup" }
+
+/// `has_file_output_recursive` and `has_viewer_node`.
+fn has_side_effect(d: core.Doc, tree: core.Ptr, depth: u64, wanted: str) -> bool {
+    if depth > 32 || !d.main.node_trees.has(tree) { return false }
+    let t = d.main.node_trees.at(tree)
+    for n in t.nodes {
+        if n.mute { continue }
+        if n.bl_idname == wanted { return true }
+        if is_group(n) && has_side_effect(d, setting_ptr(n, "node_tree"), depth + 1, wanted) { return true }
+    }
+    false
+}
+
+/// The nodes that something has to come out of: `get_output_nodes`.
+priv fn Exec.roots(e: Exec, f: u64) -> Vec<u32> {
+    let t = e.doc.main.node_trees.at(e.s.frames[f].tree)
+    let out: Vec<u32> = []
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.mute { continue }
+        let counts = match n.bl_idname {
+            "CompositorNodeOutputFile" => e.s.moment.is_render,
+            "CompositorNodeViewer" => !e.s.moment.is_render && setting_on(n, "is_active_output"),
+            "GeometryNodeWarning" => true,
+            "CompositorNodeGroup" => {
+                let inside = setting_ptr(n, "node_tree")
+                has_side_effect(e.doc, inside, 0, if e.s.moment.is_render { "CompositorNodeOutputFile" } else { "CompositorNodeViewer" })
+            },
+            _ => false,
+        }
+        if counts { out.push(i.to_u32()) }
+    }
+    let end = e.s.plans[e.s.frames[f].plan.to_u64()].output
+    if end != NOWHERE && !e.s.frames[f].wanted.is_empty() { out.push(end) }
+    out
+}
+
+/// The value of an input when it is known before anything runs: `get_input_socket_value`.
+priv fn Exec.known(e: Exec, f: u64, n: u64, id: str) -> Option<core.Column> {
+    let node = e.doc.main.node_trees.at(e.s.frames[f].tree).nodes[n]
+    let .Some(k) = node.inputs.find_index({ s => s.identifier == id && s.enabled }) else { return .None }
+    let from = e.s.plans[e.s.frames[f].plan.to_u64()].from[n][k]
+    let type = data_type(node.inputs[k]) ?? geonodes.DataType.Float
+    if from.is_empty() {
+        return if default_value(node.inputs[k].type, node.inputs[k].default_value) is .One(c) { .Some(c.clone()) } else { .None }
+    }
+    let source = e.doc.main.node_trees.at(e.s.frames[f].tree).nodes[from[0].node.to_u64()]
+    if source.bl_idname == "GeometryNodeIsViewport" { return geonodes.convert_column(core.Column.one(!e.s.moment.is_render), type) }
+    if source.bl_idname != "NodeGroupInput" || source.mute { return .None }
+    let name = source.outputs[from[0].socket.to_u64()].identifier
+    if source.outputs[from[0].socket.to_u64()].type != node.inputs[k].type { return .None }
+    for i in 0..e.s.frames[f].inputs.len() {
+        if e.s.frames[f].inputs[i].0 == name && e.s.frames[f].inputs[i].1 is .One(c) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Whether a node needs one of its inputs, or can do without it: `is_input_needed`.
+priv fn Exec.needs_input(e: Exec, f: u64, n: u64, k: u64) -> bool {
+    let node = e.doc.main.node_trees.at(e.s.frames[f].tree).nodes[n]
+    let id = node.inputs[k].identifier
+    match node.bl_idname {
+        "NodeGroupOutput" => e.s.frames[f].wanted.contains(id),
+        "GeometryNodeSwitch" if id != "Switch" => {
+            let on = e.known(f, n, "Switch")
+            let .Some(c) = on else { return true }
+            c.data is .Boolean(v) && !v.is_empty() && (id == "True") == v[0]
+        },
+        "GeometryNodeIndexSwitch" if id != "Index" => {
+            let .Some(c) = e.known(f, n, "Index") else { return true }
+            c.data is .Int(v) && !v.is_empty() && v[0] >= 0 && index_switch_input(node, v[0].to_u64()) == k
+        },
+        "GeometryNodeMenuSwitch" if id != "Menu" => {
+            let .Some(c) = e.known(f, n, "Menu") else { return true }
+            c.data is .String(v) && !v.is_empty() && node.inputs[k].name == v[0]
+        },
+        _ => true,
+    }
+}
+
+/// Which input an index switch gives for an index, or how many inputs there are.
+fn index_switch_input(n: core.Node, index: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..n.inputs.len() {
+        if n.inputs[i].identifier == "Index" || n.inputs[i].type == .Custom { continue }
+        if seen == index { return i }
+        seen += 1
+    }
+    n.inputs.len()
+}
+
+/// The nodes that have to run, each after the ones it depends on. Counts who takes each output.
+priv fn Exec.schedule(mut e: Exec, f: u64) -> Vec<u32> fails { core.NodeError } {
+    let order: Vec<u32> = []
+    let count = e.doc.main.node_trees.at(e.s.frames[f].tree).nodes.len()
+    let state: Vec<u8> = Vec.filled(count, 0)
+    for root in e.roots(f) {
+        let stack: Vec<(u32, bool)> = [(root, false)]
+        while stack.try_pop() is .Some(next) {
+            let (n, ready) = next
+            let i = n.to_u64()
+            if ready { state[i] = 2; order.push(n); continue }
+            if state[i] == 2 { continue }
+            if state[i] == 1 { fail oops("the links of the node tree go in a circle") }
+            state[i] = 1
+            stack.push((n, true))
+            let inputs = e.s.plans[e.s.frames[f].plan.to_u64()].from[i].len()
+            for k in 0..inputs {
+                if !e.needs_input(f, i, k) { continue }
+                let from = e.s.plans[e.s.frames[f].plan.to_u64()].from[i][k]
+                if from.is_empty() { continue }
+                let w = from[0]
+                e.s.frames[f].uses[w.node.to_u64()][w.socket.to_u64()] += 1
+                if state[w.node.to_u64()] != 2 { stack.push((w.node, false)) }
+            }
+        }
+    }
+    order
+}
+
+/// Runs a node tree. `inputs` are values for its inputs, by identifier, and the answer is what
+/// reaches its Group Output node for the outputs in `wanted`.
+pub fn Exec.run_tree(mut e: Exec, tree: core.Ptr, move inputs: Vec<(str, SocketValue)>, move wanted: Vec<str>) -> Vec<(str, SocketValue)>
+    needs { std.tasks.Tasks } fails { core.NodeError }
+{
+    if !e.doc.main.node_trees.has(tree) { return [] }
+    if e.s.frames.len() > 128 || e.s.frames.any({ f => f.tree == tree }) { fail oops("a node group contains itself") }
+    let plan: u64 = 0
+    while plan < e.s.plans.len() && e.s.plans[plan].tree != tree.uid { plan += 1 }
+    if plan == e.s.plans.len() { let new = plan_tree(e.doc.main.node_trees.at(tree), tree.uid); e.s.plans.push(move new) }
+    let counts = [n.outputs.len() for n in e.doc.main.node_trees.at(tree).nodes]
+    let out: Vec<Vec<SocketValue>> = [Vec.from_fn(n) { _ => SocketValue.None } for n in counts]
+    e.s.frames.push(Frame { tree, plan: plan.to_u32(), inputs, wanted, uses: [Vec.filled(n, 0) for n in counts], out })
+    let r: Result<(), core.NodeError> = try e.run_frame(e.s.frames.len() - 1)
+    let .Some(done) = e.s.frames.try_pop() else { return [] }
+    if r is .Err(x) { fail oops(x.why) }
+    done.results
+}
+
+priv fn Exec.run_frame(mut e: Exec, f: u64) needs { std.tasks.Tasks } fails { core.NodeError } {
+    let order = e.schedule(f)?
+    for n in order { e.run_node(f, n) }
+}
+
+/// What comes out of a socket. The last one to use it takes it.
+priv fn Exec.pull(mut e: Exec, f: u64, w: Wire) -> SocketValue {
+    let (n, s) = (w.node.to_u64(), w.socket.to_u64())
+    let left = e.s.frames[f].uses[n][s]
+    if left > 0 { e.s.frames[f].uses[n][s] = left - 1 }
+    if left == 1 { return std.mem.take(mut e.s.frames[f].out[n][s]) }
+    e.s.frames[f].out[n][s].clone()
+}
+
+/// What an input has that nothing is linked to: `map_unlinked_input`.
+priv fn Exec.unlinked(e: Exec, s: core.Socket) -> SocketValue needs { std.tasks.Tasks } {
+    if s.default_input == .Position { return .Image(pixels.comp.render_coordinates(e.s.width, e.s.height)) }
+    default_value(s.type, s.default_value)
+}
+
+/// Runs one node and keeps what it gives.
+priv fn Exec.run_node(mut e: Exec, f: u64, node: u32) needs { std.tasks.Tasks } {
+    let n = node.to_u64()
+    let tree = e.s.frames[f].tree
+    let me: core.Node = e.doc.main.node_trees.at(tree).nodes[n].clone()
+    let inputs: Vec<(str, SocketValue)> = []
+    for k in 0..me.inputs.len() {
+        if !me.inputs[k].enabled || me.inputs[k].type == .Custom { continue }
+        let from = e.s.plans[e.s.frames[f].plan.to_u64()].from[n][k].clone()
+        let v = if from.is_empty() || !e.needs_input(f, n, k) { e.unlinked(me.inputs[k]) } else { e.pull(f, from[0]) }
+        inputs.push((me.inputs[k].identifier.clone(), move v))
+    }
+    e.s.calls.push(Call { frame: f.to_u32(), node, me: me.clone(), inputs })
+    let r: Result<(), core.NodeError> = try e.run_call(f, me)
+    let why: Option<str> = match move r { .Ok(_) => .None, .Err(x) => .Some(x.why.clone()) }
+    let failed = why is .Some(_)
+    if why is .Some(text) { e.warn(.Error, text) }
+    let .Some(call) = e.s.calls.try_pop() else { return }
+    let call = move call
+    for i in 0..me.outputs.len() {
+        if e.s.frames[f].uses[n][i] == 0 { continue }
+        let value: SocketValue = .None
+        if !failed { for k in 0..call.outputs.len() { if call.outputs[k].0 == me.outputs[i].identifier { value = std.mem.take(mut call.outputs[k].1) } } }
+        if value is .None { value = invalid(me.outputs[i].type, me.outputs[i].default_value) }
+        e.s.frames[f].out[n][i] = value
+    }
+}
+
+/// `Result::allocate_invalid`: a single zero.
+priv fn invalid(type: core.SocketType, v: core.Value) -> SocketValue {
+    if v is .List(items) && type is .Vector | .IntVector { return default_value(type, .List([core.Value.Int(0) for _ in items])) }
+    if type == .Rgba { return SocketValue.one(math.Vec4.ZERO) }
+    default_value(type, .None)
+}
+
+priv fn Exec.run_call(mut e: Exec, f: u64, me: core.Node) needs { std.tasks.Tasks } fails { core.NodeError } {
+    if me.mute { e.run_muted(me); return }
+    match me.bl_idname {
+        "NodeGroupInput" => {
+            for k in 0..me.outputs.len() {
+                let id = me.outputs[k].identifier.clone()
+                if me.outputs[k].type == .Custom || !e.wants(id) { continue }
+                for i in 0..e.s.frames[f].inputs.len() { if e.s.frames[f].inputs[i].0 == id { let v = e.s.frames[f].inputs[i].1.clone(); e.set(id, move v) } }
+            }
+        },
+        "NodeGroupOutput" => {
+            let wanted = e.s.frames[f].wanted.clone()
+            for i in 0..wanted.len() { let id = wanted[i].clone(); let v = e.typed(me, id); e.s.frames[f].results.push((id, move v)) }
+        },
+        "CompositorNodeGroup" => e.run_group(me)?,
+        "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch" => e.run_switch(f, me)?,
+        "GeometryNodeIsViewport" => e.put_one("Is Viewport", !e.s.moment.is_render),
+        "NodeReroute" => { let v = e.typed(me, "Input"); e.set("Output", move v) },
+        id => {
+            if run_type(id, me.settings, mut e)? { return }
+            let .Some(type) = e.types.node(id) else { fail oops("$id is not ported yet") }
+            if type.geometry is .Some(_) { fail oops("$id does not run in the compositor yet") }
+            e.run_values(me, id)?
+        },
+    }
+}
+
+/// An input converted to the type of its socket, whatever that is.
+priv fn Exec.typed(mut e: Exec, me: core.Node, id: str) -> SocketValue needs { std.tasks.Tasks } {
+    let .Some(k) = me.inputs.find_index({ s => s.identifier == id && s.enabled }) else { return .None }
+    let .Some(type) = data_type(me.inputs[k]) else { return e.input(id) }
+    match move e.input(id) {
+        .Image(r) => {
+            let .Some(kind) = kind_of(type) else { return .None }
+            if r.kind == kind { .Image(r) } else { .Image(r.converted(kind)) }
+        },
+        .One(c) => if geonodes.convert_column(c, type) is .Some(x) { .One(x.clone()) } else { .None },
+        v => v,
+    }
+}
+
+/// A muted node gives each output the first input of the same type.
+priv fn Exec.run_muted(mut e: Exec, me: core.Node) needs { std.tasks.Tasks } {
+    let c = e.s.calls.len() - 1
+    for k in 0..me.outputs.len() {
+        let (id, type) = (me.outputs[k].identifier.clone(), me.outputs[k].type)
+        if !me.outputs[k].enabled || !e.wants(id) { continue }
+        let .Some(i) = me.inputs.find_index({ s => s.enabled && s.type == type }) else { continue }
+        // Two outputs may take the same input, so it is left where it is.
+        let .Some(at) = e.s.calls[c].inputs.find_index({ v => v.0 == me.inputs[i].identifier }) else { continue }
+        let v = e.s.calls[c].inputs[at].1.clone()
+        e.set(id, move v)
+    }
+}
+
+priv fn Exec.run_group(mut e: Exec, me: core.Node) needs { std.tasks.Tasks } fails { core.NodeError } {
+    let inputs: Vec<(str, SocketValue)> = []
+    for k in 0..me.inputs.len() {
+        if !me.inputs[k].enabled || me.inputs[k].type == .Custom { continue }
+        let id = me.inputs[k].identifier.clone()
+        let v = e.typed(me, id)
+        inputs.push((id, move v))
+    }
+    let wanted = [s.identifier.clone() for s in me.outputs if s.enabled && s.type != .Custom && e.wants(s.identifier)]
+    let out = e.run_tree(setting_ptr(me, "node_tree"), move inputs, move wanted)?
+    for i in 0..out.len() { let v = std.mem.take(mut out[i].1); e.set(out[i].0, move v) }
+}
+
+/// The switches: what is chosen goes through as it is, unless every pixel chooses for itself.
+priv fn Exec.run_switch(mut e: Exec, f: u64, me: core.Node) needs { std.tasks.Tasks } fails { core.NodeError } {
+    let by = me.inputs[0].identifier
+    let condition = e.typed(me, by)
+    let choices = [k for k in 1..me.inputs.len() if me.inputs[k].enabled && me.inputs[k].type != .Custom]
+    let chosen: Option<u64> = .None
+    if condition is .One(c) {
+        match c.data {
+            .Boolean(v) => { let want = if v[0] { "True" } else { "False" }; for k in choices { if me.inputs[k].identifier == want { chosen = .Some(k) } } },
+            .Int(v) => { if v[0] >= 0 && v[0].to_u64() < choices.len() { chosen = .Some(choices[v[0].to_u64()]) } },
+            .String(v) => { for k in choices { if me.inputs[k].name == v[0] { chosen = .Some(k) } } },
+            _ => {},
+        }
+        if chosen is .Some(k) {
+            let id = me.inputs[k].identifier.clone()
+            let v = e.typed(me, id)
+            e.set("Output", move v)
+        }
+        for k in choices { e.put_one(me.inputs[k].identifier, chosen is .Some(x) && x == k) }
+        return
+    }
+    let .Image(r) = condition else { return }
+    let .Some(out) = me.outputs.find_index({ s => s.identifier == "Output" }) else { return }
+    let .Some(type) = data_type(me.outputs[out]) else { return }
+    let .Some(kind) = kind_of(type) else { return }
+    let all: Vec<pixels.comp.Result> = []
+    for k in choices { all.push(e.image(me.inputs[k].identifier)) }
+    let o = pixels.comp.SwitchOptions { kind }
+    if me.bl_idname == "GeometryNodeSwitch" { if all.len() == 2 { let made = pixels.comp.switch(r, all[0], all[1], o); e.put("Output", move made) }; return }
+    let items: Vec<pixels.comp.SwitchItem> = [pixels.comp.SwitchItem { r: x } for x in all]
+    let made = pixels.comp.index_switch(r, items, o)
+    e.put("Output", move made)
+}
+
+const CHUNK: u64 = 65536
+
+/// A node that turns values into values, on one value or on every pixel: the pixel operations of
+/// `multi_function_procedure_operation.cc`. The first image says which pixels there are.
+priv fn Exec.run_values(mut e: Exec, me: core.Node, id: str) needs { std.tasks.Tasks } fails { core.NodeError } {
+    let .Some(type) = e.types.node(id) else { return }
+    let compute = type.compute
+    let outputs = [s.clone() for s in me.outputs if s.enabled && data_type(s) is .Some(_)]
+    // Text and the like are never images, so then the whole node works on single values.
+    let whole = outputs.any({ s => data_type(s) is .Some(t) && kind_of(t) is .None })
+    let inputs: Vec<(str, geonodes.DataType, SocketValue)> = []
+    let on = pixels.comp.Common.new()
+    for k in 0..me.inputs.len() {
+        let s = me.inputs[k].clone()
+        if !s.enabled || s.type == .Custom { continue }
+        let v = e.input(s.identifier)
+        let t = data_type(s) ?? geonodes.DataType.String
+        if kind_of(t) is .None { whole = true }
+        if v is .Image(r) { on.add(r, k.to_i64()) }
+        inputs.push((s.identifier.clone(), t, move v))
+    }
+    if whole || on.single() {
+        let c = core.Columns { count: 1, tree: .Compositing }
+        for i in 0..inputs.len() { c.inputs.push((inputs[i].0.clone(), one_column(inputs[i].2, inputs[i].1))) }
+        let r: Result<(), core.NodeError> = compute(me.settings, mut c).clone()
+        if r is .Err(x) { fail oops(x.why) }
+        for i in 0..c.outputs.len() { let column = core.Column { data: c.outputs[i].1.data.clone(), single: true }; e.set(c.outputs[i].0, .One(column)) }
+        return
+    }
+    let domain = on.domain()
+    for i in 0..inputs.len() {
+        let v = std.mem.take(mut inputs[i].2)
+        inputs[i].2 = match move v { .Image(r) => if r.domain.near(domain) { .Image(r) } else { .Image(r.realize(domain)) }, other => other }
+    }
+    let made: Vec<pixels.comp.Result> = []
+    for s in outputs {
+        let r = pixels.comp.Result.new(kind_of(data_type(s) ?? geonodes.DataType.Float) ?? pixels.comp.Kind.Float, pixels.comp.Domain.identity(), false)
+        r.domain = domain
+        r.data = Vec.with_capacity(domain.data.x.to_u64() * domain.data.y.to_u64() * r.kind.channels())
+        made.push(move r)
+    }
+    let count = domain.data.x.to_u64() * domain.data.y.to_u64()
+    let at: u64 = 0
+    while at < count {
+        let n = std.num.min(CHUNK, count - at)
+        let c = core.Columns { count: n, tree: .Compositing }
+        for i in 0..inputs.len() {
+            let column = if inputs[i].2 is .Image(r) {
+                let own = core.Column { data: attributes(r, at, n) }
+                geonodes.convert_column(own, inputs[i].1) ?? inputs[i].1.zero()
+            } else { one_column(inputs[i].2, inputs[i].1) }
+            c.inputs.push((inputs[i].0.clone(), column))
+        }
+        let r: Result<(), core.NodeError> = compute(me.settings, mut c).clone()
+        if r is .Err(x) { fail oops(x.why) }
+        for k in 0..outputs.len() {
+            let want = data_type(outputs[k]) ?? geonodes.DataType.Float
+            let had = made[k].data.len()
+            for o in c.outputs {
+                if o.0 != outputs[k].identifier { continue }
+                let data = geonodes.convert_data(o.1.data, want) ?? want.zeros(n)
+                if o.1.single || data.len() < n { for _ in 0..n { let _ = append(mut made[k].data, data) } } else { let _ = append(mut made[k].data, data) }
+            }
+            // An output the node does not have a value for is 0.
+            while made[k].data.len() < had + n * made[k].kind.channels() { made[k].data.push(0.0) }
+        }
+        at += n
+    }
+    let k = outputs.len()
+    while k > 0 { k -= 1; if made.try_pop() is .Some(r) { e.put(outputs[k].identifier, r) } }
+}
+
+/// One value in the type of a socket. What cannot be one is the default of the type.
+priv fn one_column(v: SocketValue, type: geonodes.DataType) -> core.Column {
+    match v {
+        .One(c) => geonodes.convert_column(c, type) ?? type.zero(),
+        // A value node can only tell data-blocks apart.
+        .Data(p) => core.Column.one("$p"),
+        _ => type.zero(),
+    }
+}

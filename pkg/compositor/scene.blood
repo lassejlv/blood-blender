@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/compositor/intern/scene_compositor_effects_operation.cc, blenkernel/intern/compositor.cc
+// and what render/intern/compositor.cc does with the result.
+
+namespace compositor
+
+/// What came out of the effects of a scene.
+pub struct Composited {
+    /// The new Render Result, or nothing when the effects do not change it.
+    image: Option<pixels.Buffer> = .None,
+    /// What the Viewer node shows, or the result when there is none. Only when no render asked.
+    viewer: Option<pixels.comp.Result> = .None,
+    written: Vec<Written> = [],
+    warnings: Vec<Warning> = [],
+    /// Files to put in `doc.files` before the effects can run. Nothing else counts then.
+    missing: Vec<str> = [],
+}
+
+/// `is_effect_enabled`
+pub fn is_enabled(d: core.Doc, x: core.CompositorEffect, is_render: bool) -> bool {
+    d.main.node_trees.has(x.node_group) && (if is_render { x.enable_for_render } else { x.enable_for_preview })
+}
+
+/// Whether a render of this scene goes through the compositor.
+pub fn runs(d: core.Doc, scene: core.Ptr) -> bool {
+    let s = d.main.scenes.at(scene)
+    s.render.use_compositing && s.compositor_effects.any({ x => is_enabled(d, x, true) })
+}
+
+/// Runs the effects of a scene, each on what the one before made.
+///
+///     let out = compositor.run(c.types, c.doc, c.graph, compositor.State { moment, width, height, passes })
+pub fn run(types: core.Types, doc: core.Doc, graph: core.Depsgraph, move state: State) -> Composited needs { std.tasks.Tasks } {
+    let e = Exec { types, doc, graph, s: state }
+    let made = e.run_effects()
+    let out = Composited { missing: std.mem.take(mut e.s.missing) }
+    if !out.missing.is_empty() { return out }
+    if made is .Some(r) {
+        if e.s.moment.is_render { out.image = .Some(e.on_render(r)) } else if e.s.viewer is .None { e.show(r) }
+    }
+    out.viewer = std.mem.take(mut e.s.viewer)
+    out.written = std.mem.take(mut e.s.written)
+    out.warnings = std.mem.take(mut e.s.warnings)
+    out
+}
+
+priv fn Exec.run_effects(mut e: Exec) -> Option<pixels.comp.Result> needs { std.tasks.Tasks } {
+    let effects = [x.clone() for x in e.scene().compositor_effects if is_enabled(e.doc, x, e.s.moment.is_render)]
+    let first = if e.scene().view_layers.is_empty() { "" } else { e.scene().view_layers[0].name.clone() }
+    let image: SocketValue = match e.pass(e.s.moment.scene, first, "Combined") { .Some(r) => SocketValue.of(r), .None => .None }
+    if effects.is_empty() { return .None }
+    for i in 0..effects.len() {
+        image = e.run_effect(effects[i], move image)
+        // Without an output there is nothing for the next one to work on.
+        if image is .None { break }
+    }
+    match move image { .Image(r) => .Some(r), .One(c) => .Some(single(c)), _ => .None }
+}
+
+/// What an effect makes of an image, or nothing when it has no use for the result.
+priv fn Exec.run_effect(mut e: Exec, x: core.CompositorEffect, move image: SocketValue) -> SocketValue needs { std.tasks.Tasks } {
+    let sockets = [s.clone() for s in e.doc.main.node_trees.at(x.node_group).inputs]
+    let outputs = [s.clone() for s in e.doc.main.node_trees.at(x.node_group).outputs]
+    let inputs: Vec<(str, SocketValue)> = []
+    let image = move image
+    for i in 0..sockets.len() {
+        let s = sockets[i].clone()
+        if i == 0 {
+            let v = to_socket(std.mem.take(mut image), s)
+            inputs.push((s.identifier.clone(), move v))
+            continue
+        }
+        let set = x.inputs.find_index({ v => v.identifier == s.identifier })
+        inputs.push((s.identifier.clone(), default_value(s.type, if set is .Some(k) { x.inputs[k].value } else { s.default_value })))
+    }
+    let wanted: Vec<str> = []
+    if !outputs.is_empty() && outputs[0].type == .Rgba && (e.s.moment.is_render || !x.is_active || !e.has_viewer()) { wanted.push(outputs[0].identifier.clone()) }
+    let shown = !wanted.is_empty()
+    let r: Result<Vec<(str, SocketValue)>, core.NodeError> = try e.run_tree(x.node_group, move inputs, move wanted)
+    match move r {
+        .Err(why) => { e.s.warnings.push(Warning { tree: x.node_group, node: "", kind: .Error, text: why.why.clone() }); .None },
+        .Ok(all) => {
+            let all = move all
+            // A group without a Group Output node gives zeros.
+            if !shown { .None } else if all.is_empty() { SocketValue.one(math.Vec4.ZERO) } else { std.mem.take(mut all[0].1) }
+        },
+    }
+}
+
+/// Whether the active effect has a Viewer that says what to show.
+priv fn Exec.has_viewer(e: Exec) -> bool {
+    for x in e.scene().compositor_effects { if x.is_active { return has_side_effect(e.doc, x.node_group, 0, "CompositorNodeViewer") } }
+    false
+}
+
+priv fn to_socket(move v: SocketValue, s: core.Socket) -> SocketValue needs { std.tasks.Tasks } {
+    let .Some(type) = data_type(s) else { return default_value(s.type, .None) }
+    match move v {
+        .Image(r) => {
+            let .Some(kind) = kind_of(type) else { return default_value(s.type, .None) }
+            if r.kind == kind { .Image(r) } else { .Image(r.converted(kind)) }
+        },
+        .One(c) => .One(geonodes.convert_column(c, type) ?? type.zero()),
+        _ => .One(type.zero()),
+    }
+}
+
+/// A pass of a view layer in the view that is composited, or nothing when it was not rendered.
+pub fn Exec.pass(e: Exec, scene: core.Ptr, layer: str, name: str) -> Option<pixels.comp.Result> {
+    let want = if name == "Image" { "Combined" } else { name }
+    for p in e.s.passes { if p.scene == scene && p.layer == layer && p.name == want && p.view == e.s.moment.view { return .Some(p.image.clone()) } }
+    .None
+}
+
+/// `write_output`: the result as the picture of the whole render.
+priv fn Exec.on_render(e: Exec, r: pixels.comp.Result) -> pixels.Buffer needs { std.tasks.Tasks } {
+    let domain = e.domain()
+    let own = pixels.comp.prepare(r, .Color, domain)
+    let r = pixels.comp.pick(own, r)
+    let out = pixels.Buffer.new(e.s.width.to_u64(), e.s.height.to_u64(), 4)
+    if !r.single { out.data = r.data.clone(); return out }
+    for i in 0..out.data.len() { out.data[i] = r.data[i % 4] }
+    out
+}
+
+/// `write_viewer`: the pixels as they are, with rotation and scale worked out.
+pub fn Exec.show(mut e: Exec, r: pixels.comp.Result) needs { std.tasks.Tasks } {
+    let own = pixels.comp.prepare(r, .Color, r.domain.realized(false))
+    e.s.viewer = .Some(pixels.comp.pick(own, r).to_owned())
+}
