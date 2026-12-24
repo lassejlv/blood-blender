@@ -46,6 +46,9 @@ def compare(x, settings, at):
         if p.is_readonly:
             continue
         now = plain(getattr(x, key))
+        if isinstance(getattr(x, key), bpy.types.ID) and isinstance(want, str):
+            # A collection is told as Collection/Name.
+            want = want.split("/", 1)[-1]
         if now == "" and p.type == "ENUM":
             # Blender stores this value, but does not offer it together with the other settings.
             continue
@@ -57,8 +60,12 @@ def compare(x, settings, at):
 
 
 ob = bpy.data.objects["Cube"]
+want = json.load(open(sys.argv[sys.argv.index("--") + 1]))
+if "field" in want:
+    compare(bpy.context.scene, {"rigidbody_world": want.pop("rigidbody_world")}, want["field"]["type"])
+    compare(ob, want, want["field"]["type"])
 for m in ob.modifiers:
-    compare(m, json.load(open(sys.argv[sys.argv.index("--") + 1])), m.type)
+    compare(m, want, m.type)
 print("COMPARED")
 ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
 print("READ")
