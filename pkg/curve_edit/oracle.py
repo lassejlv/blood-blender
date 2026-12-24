@@ -6,17 +6,20 @@ A case has: objects, a list of
      "text": {..}, "data": {property: value, or "@object"}, "matrix": [16 numbers, row by row], "active": [spline, point],
      "modifiers": [[type, props], ..]}
 edit (whether they are in edit mode), before (operators that run first), feature, props, times, and show: whether the
-evaluated geometry is compared too. Without a feature that is an operator only the geometry is compared.
+evaluated geometry is compared too. view is the rotation of the view as w, x, y, z. Without a feature that is an operator only the geometry is compared.
 
 A spline has type and points: for BEZIER [x, y, z], or nine numbers with both handles, for the others [x, y, z, w]. handles
 is a type for each point or a pair of them, and tilt, weight and radius a number for each. select has a number for
 each point: 1, or for BEZIER the sum of 1 for the left handle, 2 for the point and 4 for the right handle. hidden lists points.
-Anything else is a property of the spline. A spline that make added is changed instead of being made.
+like takes everything that is not given from the spline of that name in the file shapes. Anything else is a property
+of the spline. A spline that make added is changed instead of being made.
 """
 import ctypes
+import json
 
 import bpy
 import numpy
+from mathutils import Quaternion
 
 import drivers
 import items
@@ -202,6 +205,12 @@ class Plain:
 
 
 def run(case, w):
+    if "shapes" in case:
+        with open(case["shapes"]) as f:
+            shapes = json.load(f)
+        for spec in case["objects"]:
+            for i, s in enumerate(spec.get("splines", ())):
+                spec["splines"][i] = {**shapes.get(s.pop("like", ""), {}), **s}
     obs = [add(spec) for spec in case.get("objects", ())]
     by_name = {ob.name: ob for ob in obs}
     for ob, spec in zip(obs, case.get("objects", ())):
@@ -217,6 +226,12 @@ def run(case, w):
     feature = case["feature"]
     changed = True
     with drivers.window_override():
+        # Without a window Blender crashes when it updates a view. DNA_view3d_types.h: RegionView3D starts with
+        # winmat, viewmat and viewinv, 16 numbers each, column by column.
+        numbers = (ctypes.c_float * 48).from_address(bpy.context.region_data.as_pointer())
+        view = Quaternion(case.get("view", (1, 0, 0, 0))).to_matrix().to_4x4()
+        numbers[16:32] = [x for column in view.transposed().col for x in column]
+        numbers[32:48] = [x for column in view.col for x in column]
         if case.get("edit"):
             bpy.ops.object.mode_set(mode="EDIT")
         for op, props in case.get("before", ()):

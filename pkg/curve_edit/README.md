@@ -7,9 +7,19 @@ Curves, surfaces, texts and metaballs of the document, ported from Blender 5.3.1
 
 The rest are the operators, one file for each group. They work on the splines of the document directly; there is no copy for edit mode.
 
+| File | Operators |
+|---|---|
+| `add.blood` | `curve.primitive_*`, `surface.primitive_*` |
+| `select.blood` | choosing control points |
+| `points.blood` | weight, radius, tilt, smoothing, hiding, handles, spline types, cyclic, direction, texture space |
+| `splines.blood` | delete, duplicate, split, separate, make segment, subdivide, extrude, add a point, spin |
+| `dissolve.blood` | dissolve and decimate, with the curve fitting of `curves.fit` |
+
+Slips of Blender are copied where the result is usable, such as poly splines that Select Similar never finds by type. One is not: smoothing the radius, weight or tilt of the last point of a Bezier spline gives 1.7e38 there, and the value of the point before it here.
+
 ## Checks
 
-`parity.json` runs every operator in Blender and here on the same objects and compares everything: points, handles, weights, flags, selection, the active point, names, and the evaluated geometry where a case says `show`. [`oracle.py`](oracle.py) says what a case can hold.
+`parity.json` runs every operator in Blender and here on the same objects and compares everything: points, handles, weights, flags, selection, the active point, names, and the evaluated geometry where a case says `show`. [`oracle.py`](oracle.py) says what a case can hold. `shapes.json` has the splines that cases share.
 
 ```sh
 tools/parity/parity --from pkg/curve_edit
