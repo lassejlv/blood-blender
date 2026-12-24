@@ -3,6 +3,78 @@
 import bpy
 
 
+def driver_values(case, w):
+    import drivers
+    import items
+
+    scene = bpy.context.scene
+    scene.frame_start = case["frame_start"]
+    obj, a, b = [drivers.add_object(name, None) for name in ("Subject", "Source", "Other")]
+    a.location, a.rotation_euler, a.scale = case["source"], case["turn"], case["scale"]
+    b.location, b.rotation_euler = case["other"], case["second_turn"]
+    props = case["props"]
+    driver = obj.driver_add("location", 0).driver
+    driver.type = props["type"]
+    x = driver.variables.new()
+    x.name = "x"
+    x.type = props["variable"]
+    if x.type == "CONTEXT_PROP":
+        x.targets[0].data_path = "frame_start"
+    else:
+        x.targets[0].id = a
+        if x.type == "TRANSFORMS":
+            x.targets[0].transform_type = props.get("transform", "LOC_X")
+        elif x.type == "SINGLE_PROP":
+            x.targets[0].data_path = "scale[1]"
+        else:
+            x.targets[1].id = b
+    y = driver.variables.new()
+    y.name = "y"
+    y.type = "SINGLE_PROP"
+    y.targets[0].id = b
+    y.targets[0].data_path = "location[1]"
+    if driver.type == "SCRIPTED":
+        driver.expression = "sin(x) + y * 2 + frame / 8"
+    values = []
+    for t in case["at"]:
+        scene.frame_set(t)
+        values.append(drivers.evaluated(obj).location.x)
+    return {"out": {"values": items.values(values, w)}, "changed": any(values)}
+
+
+def nla_values(case, w):
+    import drivers
+    import items
+
+    obj = drivers.add_object("Subject", None)
+    ad = obj.animation_data_create()
+    for i, name in enumerate(("base", "upper")):
+        values = case[name]
+        a = bpy.data.actions.new(name)
+        ad.action = a
+        for j, frame in enumerate((1, 9)):
+            obj.location.x, obj.scale.y = values[j], values[j + 2]
+            obj.keyframe_insert("location", index=0, frame=frame)
+            obj.keyframe_insert("scale", index=1, frame=frame)
+        ad.action = None
+        strip = ad.nla_tracks.new().strips.new(name, 1 + 4 * i, a)
+        strip.action_slot = a.slots[0]
+        if not i:
+            strip.repeat = 4
+        else:
+            strip.scale, strip.repeat = 1.5, 2
+            strip.use_reverse = case.get("reverse", False)
+            strip.blend_type = case["props"]["blend_type"]
+            strip.extrapolation = case["props"]["extrapolation"]
+            strip.blend_in, strip.blend_out = case.get("blend_in", 0), case.get("blend_out", 0)
+    values = []
+    for t in case["at"]:
+        bpy.context.scene.frame_set(int(t), subframe=t % 1)
+        ob = drivers.evaluated(obj)
+        values.extend([ob.location.x, ob.scale.y])
+    return {"out": {"values": items.values(values, w, 2)}, "changed": len(set(values[::2])) > 1}
+
+
 def curve_samples(case, w):
     import drivers
     import items
