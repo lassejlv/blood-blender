@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Cut triangles along the lines where they cross.
+//! Ported from Blender's `blenlib/intern/mesh_intersect.cc` (`trimesh_nary_intersect`).
+//!
+//! The steps are Blender's: find pairs of triangles whose boxes overlap, intersect each pair, gather
+//! triangles that overlap in one plane into clusters, and triangulate every triangle or cluster again
+//! together with the points and segments found on it. Points and triangles come out in Blender's order.
+namespace exact.solid
+
+/// Triangles in one arena, and how the input faces are divided into shapes.
+pub struct Soup { tris: Vec<Tri> = [] }
+
+/// `shape[f]` is the operand that input face `f` belongs to, or -1 for faces to leave alone.
+@derive(Copy)
+pub struct Shapes { shape: [i32], count: u32 }
+
+@inline(always)
+pub fn Shapes.of(s: Shapes, face: i32) -> i32 { if face < 0 { -1 } else { s.shape[face.to_u64()] } }
+
+/// A stretch of work for one task.
+@derive(Copy)
+pub struct Chunk { from: u64, to: u64 }
+
+pub fn chunks(n: u64, size: u64) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    let from: u64 = 0
+    while from < n {
+        out.push(Chunk { from, to: std.num.min(from + size, n) })
+        from += size
+    }
+    out
+}
+
+const EPS32: f32 = 0.00000011920929
+const EPS64: f64 = 2.220446049250313e-16
+
+/// Is the triangle without area? (`face_is_degenerate`)
+priv fn flat(a: Arena, t: Tri) -> bool {
+    if t.v[0] == t.v[1] || t.v[0] == t.v[2] || t.v[1] == t.v[2] { return true }
+    let p = a.co[t.v[0].to_u64()]
+    let q = a.co[t.v[1].to_u64()]
+    let r = a.co[t.v[2].to_u64()]
+    // Flat means flat from three sides, and each side is a test in the plane that is never wrong.
+    exact.orient2d(exact.V2 { x: p.x, y: p.y }, exact.V2 { x: q.x, y: q.y }, exact.V2 { x: r.x, y: r.y }) == 0
+        && exact.orient2d(exact.V2 { x: p.y, y: p.z }, exact.V2 { x: q.y, y: q.z }, exact.V2 { x: r.y, y: r.z }) == 0
+        && exact.orient2d(exact.V2 { x: p.z, y: p.x }, exact.V2 { x: q.z, y: q.x }, exact.V2 { x: r.z, y: r.x }) == 0
+}
+
+/// `calc_face_bounding_boxes`: boxes grown a little, so that touching counts as overlapping.
+priv fn boxes_of(a: Arena, tris: [Tri]) -> Vec<exact.boxes.Box> {
+    let out: Vec<exact.boxes.Box> = Vec.with_capacity(tris.len())
+    let most: f64 = 0.0
+    for t in tris {
+        let b = exact.boxes.Box.NONE
+        for v in t.v {
+            let p = a.co[v.to_u64()]
+            b = b.with(p)
+            let q = p.abs()
+            most = std.num.max(most, std.num.max(q.x, std.num.max(q.y, q.z)))
+        }
+        out.push(b)
+    }
+    let pad = padding(most)
+    for i in 0..out.len() { out[i] = out[i].grow(pad) }
+    out
+}
+
+pub fn padding(most: f64) -> f32 {
+    let pad: f32 = if most == 0.0 { EPS32 } else { ((2.0f32 * EPS32).to_f64() * most).to_f32() }
+    pad * 10.0
+}
+
+/// Pairs `(a, b)` with `a < b`, in order, and for every triangle the pairs it is in, by the other
+/// triangle's number. (`TriOverlaps`)
+priv struct Pairs { pair: Vec<[u32; 2]> = [], start: Vec<u32> = [], of: Vec<u32> = [] }
+
+priv fn find_pairs(tris: [Tri], tri_boxes: [exact.boxes.Box], shapes: Shapes, use_self: bool) -> Pairs needs { std.tasks.Tasks } {
+    let two = shapes.count == 2 && !use_self
+    let grown: Vec<exact.boxes.Box> = Vec.with_capacity(tris.len())
+    for b in tri_boxes { grown.push(b.grow(EPS32)) }
+    let first: Vec<u32> = []
+    let second: Vec<u32> = []
+    if two {
+        // Only what lies in the box of the other shape can touch it.
+        let all0 = exact.boxes.Box.NONE
+        let all1 = exact.boxes.Box.NONE
+        for i in 0..tris.len() {
+            let s = shapes.of(tris[i].orig)
+            if s == 0 { all0 = all0.join(grown[i]) } else if s == 1 { all1 = all1.join(grown[i]) }
+        }
+        for i in 0..tris.len() {
+            let s = shapes.of(tris[i].orig)
+            if s == 0 && grown[i].touches(all1) { first.push(i.to_u32()) }
+            if s == 1 && grown[i].touches(all0) { second.push(i.to_u32()) }
+        }
+    } else {
+        for i in 0..tris.len() { if shapes.of(tris[i].orig) != -1 { first.push(i.to_u32()) } }
+        second = first.clone()
+    }
+    let tree = exact.boxes.Tree.new(grown, second)
+    let one_shape = shapes.count == 1
+    let found = std.tasks.par_map_dynamic(chunks(first.len(), 1024), 1) { c => query(tree, tris, grown, first, c, two, one_shape) }
+    let p = Pairs {}
+    for list in found { for x in list { p.pair.push(x) } }
+    p.start = Vec.filled(tris.len() + 1, 0)
+    for x in p.pair {
+        p.start[x[0].to_u64() + 1] += 1
+        p.start[x[1].to_u64() + 1] += 1
+    }
+    for i in 0..tris.len() { p.start[i + 1] += p.start[i] }
+    let fill = p.start.clone()
+    p.of = Vec.filled(2 * p.pair.len(), 0)
+    // Smaller partners first: they come in order because the pairs do.
+    for i in 0..p.pair.len() {
+        let b = p.pair[i][1].to_u64()
+        p.of[fill[b].to_u64()] = i.to_u32()
+        fill[b] += 1
+    }
+    for i in 0..p.pair.len() {
+        let a = p.pair[i][0].to_u64()
+        p.of[fill[a].to_u64()] = i.to_u32()
+        fill[a] += 1
+    }
+    p
+}
+
+priv fn query(tree: exact.boxes.Tree, tris: [Tri], boxes: [exact.boxes.Box], items: [u32], c: Chunk, two: bool, one_shape: bool) -> Vec<[u32; 2]> {
+    let out: Vec<[u32; 2]> = []
+    let near: Vec<u32> = []
+    for i in c.from..c.to {
+        let a = items[i]
+        near.clear()
+        tree.touching(boxes[a.to_u64()], mut near)
+        near.sort_unstable()
+        let orig = tris[a.to_u64()].orig
+        for b in near {
+            // With one tree every pair shows up from both sides. Blender compares faces here where it
+            // means shapes, so faces of one shape are cut by each other even without `use_self`.
+            if two || b > a && (one_shape || tris[b.to_u64()].orig != orig) {
+                out.push(if a < b { [a, b] } else { [b, a] })
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv enum Meet { Nothing, Point, Segment, Coplanar }
+
+/// An end of what two triangles share: a point of the arena, or number `cut` in a list of new ones.
+@derive(Copy)
+priv struct End { vert: u32 = EMPTY, cut: u32 = EMPTY }
+
+/// `ITT_value`
+@derive(Copy)
+priv struct Meeting { kind: Meet = .Nothing, p: End = End {}, q: End = End {} }
+
+/// New points and their limbs.
+priv struct Cuts { limbs: Vec<u64> = [], p: Vec<Hom3> = [], co: Vec<exact.V3> = [] }
+
+priv fn Cuts.add(mut c: Cuts, pool: exact.big.Pool, h: Hom3, co: exact.V3) -> u32 {
+    let x = save(mut c.limbs, pool.w, h.x)
+    let y = save(mut c.limbs, pool.w, h.y)
+    let z = save(mut c.limbs, pool.w, h.z)
+    let w = save(mut c.limbs, pool.w, h.w)
+    c.p.push(Hom3 { x, y, z, w })
+    c.co.push(co)
+    (c.p.len() - 1).to_u32()
+}
+
+/// Everything the crossing of two triangles reads, and the pool it computes in.
+priv struct Work { pool: exact.big.Pool, cuts: Cuts = Cuts {} }
+
+/// Which side of the plane through a, b, c is p on: 1 above, seen so that they turn counter-clockwise.
+@inline(always)
+priv fn above(a: Arena, u: u32, v: u32, w: u32, p: u32) -> i32 {
+    -exact.orient3d(a.co[u.to_u64()], a.co[v.to_u64()], a.co[w.to_u64()], a.co[p.to_u64()])
+}
+
+/// The same for the plane of a triangle, tried first with its normal (`filter_plane_side`).
+@inline(always)
+priv fn side(a: Arena, t: Tri, p: u32) -> i32 {
+    let q = a.co[p.to_u64()]
+    let r = a.co[t.v[2].to_u64()]
+    let d = q.sub(r).dot(t.norm)
+    let size = q.abs().add(r.abs()).dot(t.norm.abs())
+    if std.f64.abs(d) > size * 33.0 * EPS64 { return if d > 0.0 { 1 } else { -1 } }
+    above(a, t.v[0], t.v[1], t.v[2], p)
+}
+
+/// The two triangles as the last step of Guigue and Devillers wants them, with their planes.
+@derive(Copy)
+priv struct Order { p1: u32, q1: u32, r1: u32, p2: u32, q2: u32, r2: u32 }
+
+/// Where segment a-b goes through a plane that has one end on each side (`tti_interp`).
+priv fn through(a: Arena, mut w: Work, planes: Planes, plane: u32, u: u32, v: u32) -> (Hom3, End) {
+    let n = planes.load(mut w.pool, plane)
+    let p = a.load(mut w.pool, u)
+    let q = a.load(mut w.pool, v)
+    let fp = height(mut w.pool, n, p)
+    if fp.is_zero() { return (p, End { vert: u }) }
+    let fq = height(mut w.pool, n, q)
+    if fq.is_zero() { return (q, End { vert: v }) }
+    // (q fp - p fq) / (fp - fq)
+    let x = w.pool.det2(q.x, p.x, fq, fp)
+    let y = w.pool.det2(q.y, p.y, fq, fp)
+    let z = w.pool.det2(q.z, p.z, fq, fp)
+    let d = w.pool.sub(fp, fq)
+    (tidy(mut w.pool, Hom3 { x, y, z, w: d }), End {})
+}
+
+/// The plane's equation for a grid point.
+priv fn height(mut pool: exact.big.Pool, n: Plane, p: Hom3) -> exact.big.Int {
+    let x = pool.mul(n.x, p.x)
+    let y = pool.mul(n.y, p.y)
+    let z = pool.mul(n.z, p.z)
+    let s = pool.add(x, y)
+    let s = pool.add(s, z)
+    pool.add(s, n.d)
+}
+
+/// `itt_canon2`: how do the stretches that both triangles cover of their planes' common line overlap?
+priv fn overlap_on_line(a: Arena, mut w: Work, planes: Planes, o: Order, plane1: u32, plane2: u32) -> Meeting {
+    // Each end is a side of one triangle going through the plane of the other.
+    let (s1, s2) = if above(a, o.p1, o.q1, o.r2, o.p2) > 0 {
+        if above(a, o.p1, o.r1, o.r2, o.p2) > 0 { return Meeting {} }
+        if above(a, o.p1, o.r1, o.q2, o.p2) > 0 { ((plane2, o.p1, o.r1), (plane1, o.p2, o.r2)) }
+        else { ((plane1, o.p2, o.q2), (plane1, o.p2, o.r2)) }
+    } else {
+        if above(a, o.p1, o.q1, o.q2, o.p2) < 0 { return Meeting {} }
+        if above(a, o.p1, o.r1, o.q2, o.p2) >= 0 { ((plane2, o.p1, o.r1), (plane2, o.p1, o.q1)) }
+        else { ((plane1, o.p2, o.q2), (plane2, o.p1, o.q1)) }
+    }
+    let mark = w.pool.top
+    let (h1, e1) = through(a, mut w, planes, s1.0, s1.1, s1.2)
+    let (h2, e2) = through(a, mut w, planes, s2.0, s2.1, s2.2)
+    let c1 = if e1.vert == EMPTY { round(mut w.pool, h1, a.scale) } else { a.co[e1.vert.to_u64()] }
+    let c2 = if e2.vert == EMPTY { round(mut w.pool, h2, a.scale) } else { a.co[e2.vert.to_u64()] }
+    let equal = same(c1, c2) && (e1.vert != EMPTY && e1.vert == e2.vert || equal3(mut w.pool, h1, h2))
+    if e1.vert == EMPTY { e1.cut = w.cuts.add(w.pool, h1, c1) }
+    if !equal && e2.vert == EMPTY { e2.cut = w.cuts.add(w.pool, h2, c2) }
+    w.pool.reset(mark)
+    if equal { Meeting { kind: .Point, p: e1 } } else { Meeting { kind: .Segment, p: e1, q: e2 } }
+}
+
+/// `itt_canon1`: put the second triangle in order. The first one has p1 alone on its side.
+priv fn order_second(a: Arena, mut w: Work, planes: Planes, o: Order, plane1: u32, plane2: u32, sp2: i32, sq2: i32, sr2: i32) -> Meeting {
+    let Order { p1, q1, r1, p2, q2, r2 } = o
+    let turned = Order { p1, q1: r1, r1: q1, p2, q2, r2 }
+    let ord: Order = if sp2 > 0 {
+        if sq2 > 0 { Order { p2: r2, q2: p2, r2: q2, ..turned } }
+        else if sr2 > 0 { Order { p2: q2, q2: r2, r2: p2, ..turned } }
+        else { o }
+    } else if sp2 < 0 {
+        if sq2 < 0 { Order { p2: r2, q2: p2, r2: q2, ..o } }
+        else if sr2 < 0 { Order { p2: q2, q2: r2, r2: p2, ..o } }
+        else { turned }
+    } else if sq2 < 0 {
+        if sr2 >= 0 { Order { p2: q2, q2: r2, r2: p2, ..turned } } else { o }
+    } else if sq2 > 0 {
+        if sr2 > 0 { turned } else { Order { p2: q2, q2: r2, r2: p2, ..o } }
+    } else if sr2 > 0 { Order { p2: r2, q2: p2, r2: q2, ..o } }
+    else if sr2 < 0 { Order { p2: r2, q2: p2, r2: q2, ..turned } }
+    else { return Meeting { kind: .Coplanar } }
+    overlap_on_line(a, mut w, planes, ord, plane1, plane2)
+}
+
+/// What two triangles have in common (`intersect_tri_tri`), after Guigue and Devillers, "Faster
+/// Triangle-Triangle Intersection Tests".
+priv fn meet(a: Arena, mut w: Work, planes: Planes, t1: Tri, t2: Tri, plane1: u32, plane2: u32) -> Meeting {
+    let sp1 = side(a, t2, t1.v[0])
+    let sq1 = side(a, t2, t1.v[1])
+    let sr1 = side(a, t2, t1.v[2])
+    if sp1 * sq1 > 0 && sp1 * sr1 > 0 { return Meeting {} }
+    let sp2 = side(a, t1, t2.v[0])
+    let sq2 = side(a, t1, t2.v[1])
+    let sr2 = side(a, t1, t2.v[2])
+    if sp2 * sq2 > 0 && sp2 * sr2 > 0 { return Meeting {} }
+    let (p1, q1, r1) = (t1.v[0], t1.v[1], t1.v[2])
+    let (p2, q2, r2) = (t2.v[0], t2.v[1], t2.v[2])
+    // Turn the first triangle so that p1 is alone on its side, and mirror the second to match.
+    let same2 = (p2, q2, r2, sp2, sq2, sr2)
+    let swap2 = (p2, r2, q2, sp2, sr2, sq2)
+    let (f, s) = if sp1 > 0 {
+        if sq1 > 0 { ((r1, p1, q1), swap2) } else if sr1 > 0 { ((q1, r1, p1), swap2) } else { ((p1, q1, r1), same2) }
+    } else if sp1 < 0 {
+        if sq1 < 0 { ((r1, p1, q1), same2) } else if sr1 < 0 { ((q1, r1, p1), same2) } else { ((p1, q1, r1), swap2) }
+    } else if sq1 < 0 {
+        if sr1 >= 0 { ((q1, r1, p1), swap2) } else { ((p1, q1, r1), same2) }
+    } else if sq1 > 0 {
+        if sr1 > 0 { ((p1, q1, r1), swap2) } else { ((q1, r1, p1), same2) }
+    } else if sr1 > 0 { ((r1, p1, q1), same2) }
+    else if sr1 < 0 { ((r1, p1, q1), swap2) }
+    else { return Meeting { kind: .Coplanar } }
+    let o = Order { p1: f.0, q1: f.1, r1: f.2, p2: s.0, q2: s.1, r2: s.2 }
+    order_second(a, mut w, planes, o, plane1, plane2, s.3, s.4, s.5)
+}
+
+priv struct Meetings { m: Vec<Meeting> = [], cuts: Cuts = Cuts {} }
+
+priv fn meet_pairs(a: Arena, tris: [Tri], planes: Planes, plane_of: [u32], pairs: [[u32; 2]], c: Chunk) -> Meetings {
+    let w = Work { pool: exact.big.Pool.new() }
+    let out: Vec<Meeting> = Vec.with_capacity(c.to - c.from)
+    for i in c.from..c.to {
+        let x = pairs[i][0].to_u64()
+        let y = pairs[i][1].to_u64()
+        out.push(meet(a, mut w, planes, tris[x], tris[y], plane_of[x], plane_of[y]))
+    }
+    let Work { cuts, .. } = move w
+    Meetings { m: move out, cuts: move cuts }
+}
+
+/// Append `more` to `all`, renumbering.
+priv fn append_meetings(mut all: Meetings, more: Meetings) {
+    let limb0 = all.cuts.limbs.len().to_u32()
+    let cut0 = all.cuts.p.len().to_u32()
+    for x in more.cuts.limbs { all.cuts.limbs.push(x) }
+    for h in more.cuts.p { all.cuts.p.push(Hom3 { x: moved(h.x, limb0), y: moved(h.y, limb0), z: moved(h.z, limb0), w: moved(h.w, limb0) }) }
+    for c in more.cuts.co { all.cuts.co.push(c) }
+    for m in more.m {
+        let m2 = m
+        if m2.p.cut != EMPTY { m2.p.cut += cut0 }
+        if m2.q.cut != EMPTY { m2.q.cut += cut0 }
+        all.m.push(m2)
+    }
+}
+
+@inline(always)
+priv fn moved(a: exact.big.Int, by: u32) -> exact.big.Int { exact.big.Int { at: a.at + by, len: a.len, neg: a.neg } }
+
+/// A set of triangles in one plane whose boxes overlap in a chain (`CoplanarCluster`).
+priv struct Cluster { tris: Vec<u32>, reach: exact.boxes.Box }
+
+/// `find_clusters`. Answers only clusters of two or more.
+priv fn find_clusters(tris: [Tri], boxes: [exact.boxes.Box], planes: Planes, plane_of: [u32], pairs: [[u32; 2]], meetings: [Meeting]) -> Vec<Vec<u32>> {
+    let any: u64 = 0
+    for m in meetings { if m.kind is .Coplanar { any += 1 } }
+    if any == 0 { return [] }
+    // Blender walks its map of pairs, so the triangles come in the order of that map's slots.
+    let hashes: Vec<u64> = Vec.with_capacity(pairs.len())
+    for p in pairs { hashes.push(exact.order.hash_pair(p[0].to_i32(), p[1].to_i32())) }
+    let maybe: Vec<u32> = []
+    let listed: Vec<bool> = Vec.filled(tris.len(), false)
+    for i in exact.order.slots(hashes, 2 * pairs.len(), exact.order.LARGE_ENTRIES) {
+        if !(meetings[i.to_u64()].kind is .Coplanar) { continue }
+        for t in pairs[i.to_u64()] {
+            if !listed[t.to_u64()] {
+                listed[t.to_u64()] = true
+                maybe.push(t)
+            }
+        }
+    }
+    let pool = exact.big.Pool.new()
+    let keys: Vec<PlaneKey> = []
+    let sets: Vec<Vec<Cluster>> = []
+    let by_hash: Map<u64, Vec<u32>> = Map.new()
+    let canonical = Planes {}
+    for t in maybe {
+        pool.reset(0)
+        let k = canonical_plane(mut pool, planes, plane_of[t.to_u64()], mut canonical)
+        let at: u32 = EMPTY
+        if by_hash.get_view(k.hash) is .Some(list) {
+            for j in 0..list.len() { if equal_planes(canonical, list[j].to_u64(), canonical.p.len() - 1) { at = list[j] } }
+        }
+        if at == EMPTY {
+            at = keys.len().to_u32()
+            by_hash.push_entry(k.hash, at)
+            keys.push(k)
+            sets.push([Cluster { tris: [t], reach: boxes[t.to_u64()] }])
+            continue
+        }
+        let _ = canonical.p.try_pop()
+        add_to_clusters(mut sets[at.to_u64()], t, boxes)
+    }
+    let out: Vec<Vec<u32>> = []
+    let plane_hashes: Vec<u64> = [k.hash for k in keys]
+    for i in exact.order.slots(plane_hashes, maybe.len(), exact.order.LARGE_ENTRIES) {
+        for c in sets[i.to_u64()] { if c.tris.len() > 1 { out.push(c.tris.clone()) } }
+    }
+    out
+}
+
+priv fn add_to_clusters(mut set: Vec<Cluster>, t: u32, boxes: [exact.boxes.Box]) {
+    let b = boxes[t.to_u64()]
+    let hits: Vec<u64> = []
+    for i in 0..set.len() { if b.crosses(set[i].reach) { hits.push(i) } }
+    if hits.is_empty() {
+        set.push(Cluster { tris: [t], reach: b })
+        return
+    }
+    if hits.len() == 1 {
+        set[hits[0]].tris.push(t)
+        set[hits[0]].reach = set[hits[0]].reach.join(b)
+        return
+    }
+    // The triangle links several clusters: they become one, in front.
+    let one = Cluster { tris: [t], reach: b }
+    for h in hits {
+        for u in set[h].tris { one.tris.push(u) }
+        one.reach = one.reach.join(set[h].reach)
+    }
+    let next: Vec<Cluster> = [move one]
+    let old = std.mem.take(mut set)
+    let i: u64 = 0
+    for c in move old {
+        if !hits.contains(i) { next.push(move c) }
+        i += 1
+    }
+    set = move next
+}
+
+@derive(Copy)
+priv struct PlaneKey { hash: u64 }
+
+/// Scale the plane so that the first part of its normal that is not zero is 1 (`make_canonical`), and
+/// hash it as `Plane::hash` does. The scaled plane is added to `out` as whole numbers without a common
+/// factor.
+@overflow(wrap)
+priv fn canonical_plane(mut pool: exact.big.Pool, planes: Planes, i: u32, mut out: Planes) -> PlaneKey {
+    let p = planes.load(mut pool, i)
+    let lead = if !p.x.is_zero() { p.x } else if !p.y.is_zero() { p.y } else { p.z }
+    if lead.neg { p = Plane { x: p.x.negate(), y: p.y.negate(), z: p.z.negate(), d: p.d.negate() } }
+    let g = pool.gcd(lead, p.x)
+    g = pool.gcd(g, p.y)
+    g = pool.gcd(g, p.z)
+    g = pool.gcd(g, p.d)
+    if !exact.cdt.is_one(pool, g) && !g.is_zero() {
+        p = Plane { x: pool.div_rem(p.x, g).0, y: pool.div_rem(p.y, g).0, z: pool.div_rem(p.z, g).0, d: pool.div_rem(p.d, g).0 }
+    }
+    let x = save(mut out.limbs, pool.w, p.x)
+    let y = save(mut out.limbs, pool.w, p.y)
+    let z = save(mut out.limbs, pool.w, p.z)
+    let d = save(mut out.limbs, pool.w, p.d)
+    out.p.push(Plane { x, y, z, d })
+    let lead = if !p.x.is_zero() { p.x } else if !p.y.is_zero() { p.y } else { p.z }
+    if lead.is_zero() { return PlaneKey { hash: 0 } }
+    let hx = std.f64.to_bits(pool.ratio_to_f64(p.x, lead, 0))
+    let hy = std.f64.to_bits(pool.ratio_to_f64(p.y, lead, 0))
+    let hz = std.f64.to_bits(pool.ratio_to_f64(p.z, lead, 0))
+    let hd = std.f64.to_bits(pool.ratio_to_f64(p.d, lead, -planes.scale))
+    PlaneKey {
+        hash: (hx >> 56 ^ hx >> 46 ^ hx) ^ (hy >> 55 ^ hy >> 45 ^ hy) ^ (hz >> 54 ^ hz >> 44 ^ hz) ^ (hd >> 53 ^ hd >> 43 ^ hd)
+    }
+}
+
+priv fn equal_planes(s: Planes, i: u64, j: u64) -> bool {
+    let p = s.p[i]
+    let q = s.p[j]
+    equal_limbs(s.limbs, p.x, q.x) && equal_limbs(s.limbs, p.y, q.y) && equal_limbs(s.limbs, p.z, q.z) && equal_limbs(s.limbs, p.d, q.d)
+}
+
+priv fn equal_limbs(w: [u64], a: exact.big.Int, b: exact.big.Int) -> bool {
+    if a.len != b.len || a.neg != b.neg { return false }
+    for i in 0..a.len.to_u64() { if w[a.at.to_u64() + i] != w[b.at.to_u64() + i] { return false } }
+    true
+}
+
+/// A point on the way from a triangulation back to space: a point of the arena, a cut that two
+/// triangles made, or number `made` among the points where cuts cross each other.
+@derive(Copy)
+priv struct Source { vert: u32 = EMPTY, cut: u32 = EMPTY, made: u32 = EMPTY }
+
+/// A piece of a triangle, with corners numbered in `Pieces.points` from the job's first.
+@derive(Copy)
+priv struct Piece { v: [u32; 3], edge: [i32; 3], cut: [bool; 3], input: u32 }
+
+/// The outcome of several triangulations: `piece_start[j]` and `point_start[j]` begin those of job j.
+priv struct Pieces {
+    pieces: Vec<Piece> = [],
+    points: Vec<Source> = [],
+    piece_start: Vec<u32> = [0],
+    point_start: Vec<u32> = [0],
+    made: Cuts = Cuts {},
+}
+
+/// What one task needs for triangulating again and again.
+priv struct Bench {
+    net: exact.cdt.Net,
+    plane: exact.cdt.Fractions,
+    source: Vec<Source> = [],
+    edges: Vec<[u32; 2]> = [],
+    faces: Vec<u32> = [],
+    face_offsets: Vec<u32> = [],
+    input: Vec<u32> = [],
+    reversed: Vec<bool> = [],
+}
+
+/// All that is known about the input once the pairs have been met.
+@derive(Copy)
+priv struct Scene { arena: view Arena, tris: [Tri], planes: view Planes, plane_of: [u32], pairs: view Pairs, meetings: view Meetings }
+
+priv fn Bench.start(mut b: Bench, scale: i64) {
+    b.plane.clear()
+    b.plane.scale = scale
+    b.source.clear()
+    b.edges.clear()
+    b.faces.clear()
+    b.face_offsets.clear()
+    b.face_offsets.push(0)
+    b.input.clear()
+    b.reversed.clear()
+}
+
+@inline(always)
+priv fn project(p: exact.V3, axis: u8) -> exact.V2 {
+    if axis == 0 { exact.V2 { x: p.y, y: p.z } } else if axis == 1 { exact.V2 { x: p.x, y: p.z } } else { exact.V2 { x: p.x, y: p.y } }
+}
+
+/// Add a point, looked at along `axis` (`prepare_need_vert`).
+priv fn Bench.need_point(mut b: Bench, s: Scene, e: End, axis: u8) -> u32 {
+    let n = b.source.len().to_u32()
+    if e.vert != EMPTY {
+        b.source.push(Source { vert: e.vert })
+        let mark = b.plane.pool.top
+        let h = s.arena.load(mut b.plane.pool, e.vert)
+        let (x, y) = if axis == 0 { (h.y, h.z) } else if axis == 1 { (h.x, h.z) } else { (h.x, h.y) }
+        b.plane.push_own(x, y, h.w, project(s.arena.co[e.vert.to_u64()], axis))
+        b.plane.pool.reset(mark)
+        return n
+    }
+    b.source.push(Source { cut: e.cut })
+    let h = s.meetings.cuts.p[e.cut.to_u64()]
+    let (x, y) = if axis == 0 { (h.y, h.z) } else if axis == 1 { (h.x, h.z) } else { (h.x, h.y) }
+    b.plane.push(s.meetings.cuts.limbs, x, y, h.w, project(s.meetings.cuts.co[e.cut.to_u64()], axis))
+    n
+}
+
+/// Add a whole triangle, turned so that it runs counter-clockwise (`prepare_need_tri`).
+priv fn Bench.need_tri(mut b: Bench, s: Scene, t: u32, axis: u8) {
+    let v = s.tris[t.to_u64()].v
+    let v0 = b.need_point(s, End { vert: v[0] }, axis)
+    let v1 = b.need_point(s, End { vert: v[1] }, axis)
+    let v2 = b.need_point(s, End { vert: v[2] }, axis)
+    let up = !s.planes.p[s.plane_of[t.to_u64()].to_u64()].along(axis).neg
+    let rev = up == (axis == 1)
+    b.faces.push(v0)
+    b.faces.push(if rev { v2 } else { v1 })
+    b.faces.push(if rev { v1 } else { v2 })
+    b.face_offsets.push(b.faces.len().to_u32())
+    b.input.push(t)
+    b.reversed.push(rev)
+}
+
+priv fn Bench.need_meeting(mut b: Bench, s: Scene, pair: u32, axis: u8, coplanar: bool) {
+    let m = s.meetings.m[pair.to_u64()]
+    match m.kind {
+        .Nothing => {}
+        .Point => { let _ = b.need_point(s, m.p, axis) }
+        .Segment => {
+            let p = b.need_point(s, m.p, axis)
+            let q = b.need_point(s, m.q, axis)
+            b.edges.push([p, q])
+        }
+        .Coplanar => if coplanar { b.need_tri(s, s.pairs.pair[pair.to_u64()][1], axis) }
+    }
+}
+
+/// Triangulate what was gathered, on the plane of triangle `t`, and add the pieces of `only` (or of
+/// every input triangle) to `out`.
+priv fn Bench.finish(mut b: Bench, s: Scene, t: u32, only: u32, mut out: Pieces) {
+    let c = exact.cdt.Constraints { edges: b.edges, face_offsets: b.face_offsets, face_verts: b.faces }
+    let r = exact.cdt.delaunay(mut b.net, mut b.plane, c, .Inside, exact.cdt.Needs { edges: true, faces: true })
+    let given = b.source.len()
+    let plane = s.planes.p[s.plane_of[t.to_u64()].to_u64()]
+    // Corners in the order they are first used. That is the order the arena will number them in.
+    let place: Vec<u32> = Vec.filled(r.points.len(), EMPTY)
+    let first = out.points.len().to_u32()
+    for f in 0..r.faces.offsets.len() - 1 {
+        for input in r.face_from.of(f) {
+            if only != EMPTY && input != only { continue }
+            let at = 3 * f
+            let p: [u32; 3] = [0; 3]
+            for i in 0..3u64 {
+                let v = r.faces.items[at + i].to_u64()
+                if place[v] == EMPTY {
+                    place[v] = out.points.len().to_u32() - first
+                    let point = r.points[v].to_u64()
+                    if point < given { out.points.push(b.source[point]) } else {
+                        let made = lift(mut b.plane, s, plane, point, mut out.made)
+                        out.points.push(Source { made })
+                    }
+                }
+                p[i] = place[v]
+            }
+            let side: [u64; 3] = [r.face_edges[at].to_u64(), r.face_edges[at + 1].to_u64(), r.face_edges[at + 2].to_u64()]
+            let rev = b.reversed[input.to_u64()]
+            let v = if rev { [p[0], p[2], p[1]] } else { p }
+            let sides = if rev { [side[2], side[1], side[0]] } else { side }
+            let piece = Piece { v, edge: [NONE, NONE, NONE], cut: [false, false, false], input: b.input[input.to_u64()] }
+            for i in 0..3u64 {
+                let (edge, cut) = b.edge_origin(s, r, sides[i])
+                piece.edge[i] = edge
+                piece.cut[i] = cut
+            }
+            out.pieces.push(piece)
+        }
+    }
+    out.piece_start.push(out.pieces.len().to_u32())
+    out.point_start.push(out.points.len().to_u32())
+}
+
+/// Which input edge does this edge of the triangulation lie on, and is it a cut? An edge of a face
+/// wins over a cut (`get_cdt_edge_orig`).
+priv fn Bench.edge_origin(b: Bench, s: Scene, r: exact.cdt.Triangulation, e: u64) -> (i32, bool) {
+    let face_edge: i32 = NONE
+    let other = false
+    for from in r.edge_from.of(e) {
+        if from >= r.face_edge_offset {
+            if face_edge == NONE {
+                let f = (from / r.face_edge_offset - 1).to_u64()
+                let pos = (from % r.face_edge_offset).to_u64()
+                let t = s.tris[b.input[f].to_u64()]
+                face_edge = if b.reversed[f] { t.edge[2 - pos] } else { t.edge[pos] }
+            }
+        } else {
+            other = true
+            if face_edge != NONE { break }
+        }
+    }
+    if face_edge != NONE { (face_edge, false) } else { (NONE, other) }
+}
+
+/// Put a point of the triangulation back on the plane it came from (`unproject_cdt_vert`).
+priv fn lift(mut g: exact.cdt.Fractions, s: Scene, plane: Plane, point: u64, mut to: Cuts) -> u32 {
+    let mark = g.pool.top
+    let (u, v, w) = g.load_own(point)
+    let n = Plane {
+        x: g.pool.load(s.planes.limbs, plane.x), y: g.pool.load(s.planes.limbs, plane.y),
+        z: g.pool.load(s.planes.limbs, plane.z), d: g.pool.load(s.planes.limbs, plane.d),
+    }
+    let (nu, nv, na) = if plane.axis == 0 { (n.y, n.z, n.x) } else if plane.axis == 1 { (n.x, n.z, n.y) } else { (n.x, n.y, n.z) }
+    // -(nu u + nv v + d w) / na, over w
+    let a = g.pool.mul(nu, u)
+    let b = g.pool.mul(nv, v)
+    let c = g.pool.mul(n.d, w)
+    let ab = g.pool.add(a, b)
+    let up = g.pool.add(ab, c).negate()
+    let uu = g.pool.mul(u, na)
+    let vv = g.pool.mul(v, na)
+    let ww = g.pool.mul(w, na)
+    let h = if plane.axis == 0 { Hom3 { x: up, y: uu, z: vv, w: ww } } else if plane.axis == 1 { Hom3 { x: uu, y: up, z: vv, w: ww } }
+        else { Hom3 { x: uu, y: vv, z: up, w: ww } }
+    let h = tidy(mut g.pool, h)
+    let co = round(mut g.pool, h, s.arena.scale)
+    let i = to.add(g.pool, h, co)
+    g.pool.reset(mark)
+    i
+}
+
+/// Cut single triangles (`calc_subdivided_non_cluster_tris`).
+priv fn cut_tris(s: Scene, jobs: [u32], c: Chunk) -> Pieces {
+    let b = Bench { net: exact.cdt.Net.new(), plane: exact.cdt.Fractions.new() }
+    let out = Pieces {}
+    for i in c.from..c.to {
+        let t = jobs[i]
+        b.start(s.arena.scale)
+        let axis = s.planes.p[s.plane_of[t.to_u64()].to_u64()].axis
+        b.need_tri(s, t, axis)
+        for k in s.pairs.start[t.to_u64()]..s.pairs.start[t.to_u64() + 1] { b.need_meeting(s, s.pairs.of[k.to_u64()], axis, true) }
+        // Blender looks the triangle up among the inputs and takes the last match.
+        let only: u32 = 0
+        for k in 0..b.input.len() { if b.input[k] == t { only = k.to_u32() } }
+        b.finish(s, t, only, mut out)
+    }
+    out
+}
+
+/// Cut a cluster as one (`calc_cluster_subdivided`).
+priv fn cut_cluster(s: Scene, clusters: [Vec<u32>], cluster_of: [u32], c: Chunk) -> Pieces {
+    let b = Bench { net: exact.cdt.Net.new(), plane: exact.cdt.Fractions.new() }
+    let out = Pieces {}
+    for i in c.from..c.to {
+        b.start(s.arena.scale)
+        let axis = s.planes.p[s.plane_of[clusters[i][0].to_u64()].to_u64()].axis
+        for t in clusters[i] { b.need_tri(s, t, axis) }
+        for t in clusters[i] {
+            for k in s.pairs.start[t.to_u64()]..s.pairs.start[t.to_u64() + 1] {
+                let pair = s.pairs.of[k.to_u64()]
+                let p = s.pairs.pair[pair.to_u64()]
+                let other = if p[0] == t { p[1] } else { p[0] }
+                if cluster_of[other.to_u64()] != i.to_u32() { b.need_meeting(s, pair, axis, false) }
+            }
+        }
+        b.finish(s, clusters[i][0], EMPTY, mut out)
+    }
+    out
+}
+
+/// Number the new points and make triangles of the pieces, job by job, in the order Blender does.
+priv fn settle(mut a: Arena, mut pool: exact.big.Pool, tris: [Tri], cuts: Cuts, mut cut_vert: Vec<u32>, p: Pieces, mut out: Vec<(u32, Tri)>) {
+    for j in 0..p.piece_start.len() - 1 {
+        let base = p.point_start[j].to_u64()
+        let id: Vec<u32> = Vec.filled(p.point_start[j + 1].to_u64() - base, EMPTY)
+        for k in p.piece_start[j]..p.piece_start[j + 1] {
+            let piece = p.pieces[k.to_u64()]
+            let from = tris[piece.input.to_u64()]
+            // The arena sees the corners before a turned piece is turned back.
+            let v = piece.v
+            let order = if v[1] > v[2] { [0u64, 2, 1] } else { [0u64, 1, 2] }
+            for i in order {
+                let at = v[i].to_u64()
+                if id[at] == EMPTY {
+                    let s = p.points[base + at]
+                    id[at] = if s.vert != EMPTY { s.vert } else if s.cut != EMPTY {
+                        if cut_vert[s.cut.to_u64()] == EMPTY {
+                            cut_vert[s.cut.to_u64()] = a.add_cut(mut pool, cuts.limbs, cuts.p[s.cut.to_u64()], cuts.co[s.cut.to_u64()])
+                        }
+                        cut_vert[s.cut.to_u64()]
+                    } else { a.add_cut(mut pool, p.made.limbs, p.made.p[s.made.to_u64()], p.made.co[s.made.to_u64()]) }
+                }
+            }
+            let w = [id[v[0].to_u64()], id[v[1].to_u64()], id[v[2].to_u64()]]
+            out.push((piece.input, Tri { v: w, edge: piece.edge, cut: piece.cut, orig: from.orig, norm: a.normal(w) }))
+        }
+    }
+}
+
+/// Cut the triangles wherever triangles of different shapes meet, or with `use_self` wherever any two
+/// meet. Where triangles overlap in one plane, each keeps its own copy of the pieces. `orig` and `edge`
+/// lead back to the input.
+pub fn intersect(mut a: Arena, move tris: Vec<Tri>, shapes: Shapes, use_self: bool) -> Vec<Tri> needs { std.tasks.Tasks } {
+    tris.retain { t => !flat(a, t) }
+    let boxes = boxes_of(a, tris)
+    let pairs = find_pairs(tris, boxes, shapes, use_self)
+    let pool = exact.big.Pool.new()
+    let planes = Planes { scale: a.scale }
+    let plane_of: Vec<u32> = Vec.filled(tris.len(), EMPTY)
+    for t in 0..tris.len() {
+        if pairs.start[t] == pairs.start[t + 1] { continue }
+        plane_of[t] = planes.p.len().to_u32()
+        tris[t].norm = planes.add(mut pool, a, tris[t].v)
+    }
+    let met = std.tasks.par_map_dynamic(chunks(pairs.pair.len(), 2048), 1) { c => meet_pairs(a, tris, planes, plane_of, pairs.pair, c) }
+    let meetings = Meetings {}
+    for m in met { append_meetings(mut meetings, m) }
+    let clusters = find_clusters(tris, boxes, planes, plane_of, pairs.pair, meetings.m)
+    let cluster_of: Vec<u32> = Vec.filled(tris.len(), EMPTY)
+    for c in 0..clusters.len() { for t in clusters[c] { cluster_of[t.to_u64()] = c.to_u32() } }
+    let jobs: Vec<u32> = []
+    for t in 0..tris.len() {
+        if cluster_of[t] != EMPTY { continue }
+        for k in pairs.start[t]..pairs.start[t + 1] {
+            if !(meetings.m[pairs.of[k.to_u64()].to_u64()].kind is .Nothing) {
+                jobs.push(t.to_u32())
+                break
+            }
+        }
+    }
+    let cut: Vec<(u32, Tri)> = []
+    let cut_vert: Vec<u32> = Vec.filled(meetings.cuts.p.len(), EMPTY)
+    let scene = Scene { arena: a, tris, planes, plane_of, pairs, meetings }
+    let single = std.tasks.par_map_dynamic(chunks(jobs.len(), 32), 1) { c => cut_tris(scene, jobs, c) }
+    let groups = std.tasks.par_map_dynamic(chunks(clusters.len(), 1), 1) { c => cut_cluster(scene, clusters, cluster_of, c) }
+    for p in single { settle(mut a, mut pool, tris, meetings.cuts, mut cut_vert, p, mut cut) }
+    for p in groups { settle(mut a, mut pool, tris, meetings.cuts, mut cut_vert, p, mut cut) }
+    // Pieces take the place of their triangle; the rest stay.
+    let count: Vec<u32> = Vec.filled(tris.len() + 1, 0)
+    for c in cut { count[c.0.to_u64()] += 1 }
+    let whole: Vec<bool> = Vec.filled(tris.len(), false)
+    let at: u32 = 0
+    for t in 0..tris.len() {
+        let n = count[t]
+        count[t] = at
+        if n == 0 && cluster_of[t] == EMPTY { whole[t] = true; at += 1 } else { at += n }
+    }
+    if at == 0 { return [] }
+    let out: Vec<Tri> = Vec.filled(at.to_u64(), Tri { v: [0; 3], edge: [NONE; 3], orig: NONE, norm: exact.V3 { x: 0.0, y: 0.0, z: 0.0 } })
+    for t in 0..tris.len() { if whole[t] { out[count[t].to_u64()] = tris[t] } }
+    for c in cut {
+        out[count[c.0.to_u64()].to_u64()] = c.1
+        count[c.0.to_u64()] += 1
+    }
+    out
+}
