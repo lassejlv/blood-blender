@@ -13,6 +13,32 @@ def armature():
     return ob
 
 
+KEYS = {"FLOAT": "value", "INT": "value", "BOOLEAN": "value", "FLOAT_COLOR": "color", "FLOAT_VECTOR": "vector",
+        "QUATERNION": "value", "FLOAT4X4": "value"}
+
+
+def geometry(case):
+    """A cube, two curves or three points with one more attribute, moved, turned and scaled."""
+    if case["shape"] == "MESH":
+        bpy.ops.mesh.primitive_cube_add(size=2)
+        ob = bpy.context.object
+    else:
+        if case["shape"] == "CURVES":
+            data = bpy.data.hair_curves.new("Curves")
+            data.add_curves([2, 3])
+        else:
+            data = bpy.data.pointclouds.new("Points")
+            data.resize(3)
+        data.attributes["position"].data.foreach_set("vector", case["positions"])
+        ob = drivers.add_object("Curves", data)
+    if "values" in case:
+        kind = case["type"]
+        a = ob.data.attributes.new("extra", kind, case["on"])
+        a.data.foreach_set(KEYS[kind], case["values"])
+    ob.location, ob.rotation_euler, ob.scale = (.3, -.2, .5), (.1, .2, .3), (1.1, .9, 1.3)
+    return ob
+
+
 def run(case, w):
     kind = case["feature"].split(".")[1]
     bpy.context.scene.cursor.location = (0, 0, 0)
@@ -41,6 +67,9 @@ def run(case, w):
         rig = armature()
         owner = rig.pose.bones[0]
         owner.location = case["position"]
+    if kind == "GEOMETRY_ATTRIBUTE":
+        target = geometry(case)
+        owner.rotation_euler, owner.scale = (.4, -.3, .2), (1.2, .8, 1.5)
     bpy.context.scene.frame_set(4)
     read = lambda: list(x for row in (owner.matrix if kind == "SHRINKWRAP" else owner.matrix_world) for x in row)
     before = read()

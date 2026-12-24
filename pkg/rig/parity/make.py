@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate the rig operator sweeps for tools/parity/parity."""
 import json
+import random
 import subprocess
 from pathlib import Path
 
@@ -237,6 +238,50 @@ for i, axis in enumerate(("TRACK_X", "TRACK_Y", "TRACK_Z", "TRACK_NEGATIVE_X", "
                    "use_track_normal": True, "distance": .125, "track_axis": axis,
                    "wrap_mode": ("ON_SURFACE", "INSIDE", "OUTSIDE", "OUTSIDE_SURFACE", "ABOVE_SURFACE", "ON_SURFACE")[i]}})
 target("SHRINKWRAP", shrink)
+
+sizes = {"FLOAT": 1, "INT": 1, "BOOLEAN": 1, "FLOAT_COLOR": 4, "FLOAT_VECTOR": 3, "QUATERNION": 4, "FLOAT4X4": 16}
+counts = {"MESH": {"POINT": 8, "EDGE": 12, "FACE": 6, "CORNER": 24}, "CURVES": {"POINT": 5, "CURVE": 2}, "POINTS": {"POINT": 3}}
+
+
+def sampled(shape, kind, on, domain, data_type, index, **props):
+    rng = random.Random(shape + kind + on)
+    found = {"shape": shape, "props": {"attribute_name": "extra" if kind else "position", "domain": domain,
+                                       "data_type": data_type, "sample_index": index, **props}}
+    if shape != "MESH":
+        found["positions"] = [round(rng.uniform(-2, 2), 3) for _ in range(3 * counts[shape]["POINT"])]
+    if kind:
+        found |= {"type": kind, "on": on}
+        n = counts[shape][on]
+        if kind == "FLOAT4X4":
+            found["values"] = []
+            for _ in range(n):
+                x, y, z = (round(rng.uniform(.5, 1.5), 3) for _ in range(3))
+                s = round(rng.uniform(-.4, .4), 3)
+                found["values"] += [x, s, 0, 0, -s, y, s, 0, 0, -s, z, 0, *(round(rng.uniform(-2, 2), 3) for _ in range(3)), 1]
+        elif kind in ("INT", "BOOLEAN"):
+            found["values"] = [rng.randint(0, 1 if kind == "BOOLEAN" else 4) for _ in range(n)]
+        else:
+            found["values"] = [round(rng.uniform(.1, 1), 3) for _ in range(n * sizes[kind])]
+    return found
+
+
+attribute = [sampled("MESH", "", "", domain, "VECTOR", index) for domain, index in
+             (("POINT", 3), ("POINT", 99), ("POINT", -4), ("EDGE", 5), ("FACE", 2), ("FACE_CORNER", 17), ("CURVE", 0))]
+attribute += [sampled("MESH", kind, on, domain, "VECTOR", 4) for kind, on, domain in
+              (("FLOAT", "POINT", "POINT"), ("INT", "FACE", "FACE"), ("BOOLEAN", "EDGE", "EDGE"), ("FLOAT_COLOR", "CORNER", "POINT"),
+               ("FLOAT_VECTOR", "FACE", "POINT"), ("FLOAT_VECTOR", "CORNER", "EDGE"), ("FLOAT_VECTOR", "EDGE", "FACE_CORNER"),
+               ("QUATERNION", "POINT", "POINT"), ("FLOAT4X4", "POINT", "POINT"))]
+attribute += [sampled("MESH", kind, "POINT", "POINT", "QUATERNION", 2) for kind in ("QUATERNION", "FLOAT4X4", "FLOAT_VECTOR", "FLOAT", "INT")]
+attribute += [sampled("MESH", kind, "POINT", "POINT", "FLOAT4X4", 6) for kind in ("FLOAT4X4", "QUATERNION", "FLOAT_VECTOR")]
+attribute += [sampled("MESH", "FLOAT4X4", "POINT", "POINT", data_type, 1, mix_mode=mix, apply_target_transform=mix != "REPLACE")
+              for data_type in ("VECTOR", "QUATERNION", "FLOAT4X4")
+              for mix in ("REPLACE", "BEFORE_FULL", "BEFORE_SPLIT", "AFTER_FULL", "AFTER_SPLIT")]
+attribute += [sampled("MESH", "FLOAT4X4", "POINT", "POINT", "FLOAT4X4", 5, **{"mix_" + off: False}) for off in ("loc", "rot", "scl")]
+attribute += [sampled("CURVES", "", "", "POINT", "VECTOR", 4), sampled("CURVES", "", "", "CURVE", "VECTOR", 1),
+              sampled("CURVES", "FLOAT_VECTOR", "CURVE", "POINT", "VECTOR", 3), sampled("CURVES", "QUATERNION", "POINT", "POINT", "QUATERNION", 1),
+              sampled("POINTS", "", "", "POINT", "VECTOR", 1), sampled("POINTS", "FLOAT4X4", "POINT", "POINT", "FLOAT4X4", 2),
+              sampled("POINTS", "", "", "INSTANCE", "VECTOR", 0)]
+target("GEOMETRY_ATTRIBUTE", attribute)
 rows = ",\n".join("    " + json.dumps(check) for check in checks)
 Path(__file__).parents[1].joinpath("parity.json").write_text(
     '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
