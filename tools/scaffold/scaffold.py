@@ -266,7 +266,7 @@ def node(idname, options):
              "            inputs: ["] + sockets(instance.inputs) + ["            ],", "            outputs: ["] + sockets(instance.outputs)
     lines += ["            ],", "        }", "    }"]
     if not idname.startswith("Shader"):
-        lines += ["    fn run(p: Self, mut c: core.NodeContext) fails { core.NodeError } {", "    }"]
+        lines += ["    fn compute(p: Self, mut c: core.Columns) fails { core.NodeError } {", "    }"]
     lines += ["}"]
     base = next((b for b in type(instance).__mro__[1:] if hasattr(b, "bl_rna")), bpy.types.Node)
     base = bpy.types.Node if base.bl_rna.identifier in ("NodeInternal", "Node") else base
