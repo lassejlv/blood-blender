@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/nodes/composite/nodes/node_composite_blur.cc
+
+namespace pixels.comp
+
+@derive(Copy, Eq, Show)
+pub enum BlurType { Flat, Tent, Quadratic, Cubic, Gaussian, FastGaussian, Catrom, Mitch }
+
+pub fn BlurType.filter(t: BlurType) -> Filter {
+    match t {
+        .Flat => .Box,
+        .Tent => .Tent,
+        .Quadratic => .Quad,
+        .Cubic => .Cubic,
+        .Gaussian | .FastGaussian => .Gauss,
+        .Catrom => .Catrom,
+        .Mitch => .Mitch,
+    }
+}
+
+@derive(Copy)
+pub struct BlurOptions {
+    pub kind: BlurType = .Gaussian
+    pub extend_bounds: bool = false
+    pub separable: bool = true
+}
+
+/// The Blur node. `size` holds the radius along x and along y as a Float2, one for all or one for
+/// each pixel.
+pub fn blur(image: Result, size: Result, o: BlurOptions) -> Result needs { std.tasks.Tasks } {
+    let on = Common.new()
+    on.add(image, 0)
+    on.add(size, 1)
+    let domain = on.domain()
+    let image_own = prepare(image, .Color, domain)
+    let image = pick(image_own, image)
+    if image.single { return image.to_owned() }
+    let size_own = prepare(size, .Float2, domain)
+    let size = pick(size_own, size)
+    let filter = o.kind.filter()
+    if !size.single {
+        let most = maximum(size)
+        let rx = std.f32.max(0.0, std.simd.f32x4.lane(most, 0))
+        let ry = std.f32.max(0.0, std.simd.f32x4.lane(most, 1))
+        if !o.extend_bounds { return blur_variable(image, size, rx, ry, filter) }
+        let x = rx.ceil().to_i64()
+        let y = ry.ceil().to_i64()
+        return blur_variable(pad(image, x, y, .Zero), pad(size, x, y, .Extend), rx, ry, filter)
+    }
+    let rx = std.f32.max(0.0, size.data[0])
+    let ry = std.f32.max(0.0, size.data[1])
+    if rx == 0.0 && ry == 0.0 { return image.to_owned() }
+    if o.kind is .FastGaussian { return recursive_gaussian_blur(image, rx, ry, o.extend_bounds) }
+    if o.separable || (o.kind is .Gaussian) { return symmetric_separable_blur(image, rx, ry, filter, o.extend_bounds) }
+    if o.extend_bounds { return blur_round(pad(image, rx.ceil().to_i64(), ry.ceil().to_i64(), .Zero), rx, ry, filter) }
+    blur_round(image, rx, ry, filter)
+}
+
+/// A filter of two dimensions as a list: where each pixel lies from the first one, and its weight.
+priv struct BlurTaps { at: Vec<u64>, weights: Vec<f32> }
+
+/// execute_constant_size_cpu
+priv fn blur_round(r: Result, rx: f32, ry: f32, filter: Filter) -> Result needs { std.tasks.Tasks } {
+    let table = symmetric_blur_weights(filter, rx, ry)
+    let nx = table.w()
+    let ny = table.h()
+    let ext = pad(r, nx - 1, ny - 1, .Extend)
+    let stride = ext.stride().to_i64()
+    let taps = BlurTaps { at: [], weights: [] }
+    taps.add(nx, ny, stride, 0, 0, table.data[0])
+    for x in 1..nx {
+        let w = table.load1(x, 0)
+        taps.add(nx, ny, stride, x, 0, w)
+        taps.add(nx, ny, stride, 0 - x, 0, w)
+    }
+    for y in 1..ny {
+        let w = table.load1(0, y)
+        taps.add(nx, ny, stride, 0, y, w)
+        taps.add(nx, ny, stride, 0, 0 - y, w)
+    }
+    for y in 1..ny {
+        for x in 1..nx {
+            let w = table.load1(x, y)
+            taps.add(nx, ny, stride, x, y, w)
+            taps.add(nx, ny, stride, 0 - x, y, w)
+            taps.add(nx, ny, stride, x, 0 - y, w)
+            taps.add(nx, ny, stride, 0 - x, 0 - y, w)
+        }
+    }
+    let out = Result.new(.Color, r.domain, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => blur_round_row(ext.data, taps, y * stride.to_u64(), mut dst) }
+    out
+}
+
+/// Remembers pixel (x, y) of the filter for an image with `nx - 1` and `ny - 1` pixels around it.
+priv fn BlurTaps.add(mut t: BlurTaps, nx: i64, ny: i64, stride: i64, x: i64, y: i64, weight: f32) {
+    t.at.push(((ny - 1 + y) * stride + (nx - 1 + x) * 4).to_u64())
+    t.weights.push(weight)
+}
+
+priv fn blur_round_row(src: [f32], taps: BlurTaps, from: u64, mut dst: [f32]) {
+    let k: u64 = 0
+    let zero = std.simd.f32x8.splat(0.0)
+    while k + 32 <= dst.len() {
+        let a0 = zero
+        let a1 = zero
+        let a2 = zero
+        let a3 = zero
+        for i in 0..taps.at.len() {
+            let p = taps.at[i] + from + k
+            let w = std.simd.f32x8.splat(taps.weights[i])
+            a0 = a0 + std.simd.f32x8.load_slice(src, p) * w
+            a1 = a1 + std.simd.f32x8.load_slice(src, p + 8) * w
+            a2 = a2 + std.simd.f32x8.load_slice(src, p + 16) * w
+            a3 = a3 + std.simd.f32x8.load_slice(src, p + 24) * w
+        }
+        std.simd.f32x8.store_slice(a0, mut dst, k)
+        std.simd.f32x8.store_slice(a1, mut dst, k + 8)
+        std.simd.f32x8.store_slice(a2, mut dst, k + 16)
+        std.simd.f32x8.store_slice(a3, mut dst, k + 24)
+        k += 32
+    }
+    while k < dst.len() {
+        let sum = std.simd.f32x4.splat(0.0)
+        for i in 0..taps.at.len() {
+            sum = sum + std.simd.f32x4.load_slice(src, taps.at[i] + from + k) * std.simd.f32x4.splat(taps.weights[i])
+        }
+        std.simd.f32x4.store_slice(sum, mut dst, k)
+        k += 4
+    }
+}
+
+/// Where a filter of some size meets the table of weights along one axis, for each pixel from the
+/// centre: the two entries and how far it lies between them. Kept while the size stays the same.
+priv struct BlurAxis { size: f32, radius: i64, lo: Vec<u64>, hi: Vec<u64>, part: Vec<f32> }
+
+priv fn BlurAxis.new() -> BlurAxis { BlurAxis { size: -1.0, radius: 0, lo: [], hi: [], part: [] } }
+
+priv fn BlurAxis.fit(mut a: BlurAxis, size: f32, table: i64) {
+    if size == a.size { return }
+    a.size = size
+    a.radius = size.ceil().to_i64()
+    a.lo.clear()
+    a.hi.clear()
+    a.part.clear()
+    let scale = 1.0 / (size + 1.0)
+    // The axis itself is sampled at 0, the edge of the first texel.
+    for i in 0..a.radius + 1 {
+        let at = if i == 0 { 0.0 } else { (i.to_f32() + 0.5) * scale }
+        let u = at * table.to_f32() - 0.5
+        a.lo.push(wrap_coord(u, table, .Extend).to_u64())
+        a.hi.push(wrap_coord(u + 1.0, table, .Extend).to_u64())
+        a.part.push(u - u.floor())
+    }
+}
+
+/// execute_variable_size_cpu
+priv fn blur_variable(r: Result, size: Result, rx: f32, ry: f32, filter: Filter) -> Result needs { std.tasks.Tasks } {
+    let table = symmetric_blur_weights(filter, rx, ry)
+    let out = Result.new(.Color, r.domain, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => blur_variable_row(r, size, table, y.to_i64(), mut dst) }
+    out
+}
+
+@inline(always)
+priv fn blur_table(table: Result, h: BlurAxis, i: u64, v: BlurAxis, j: u64) -> f32 {
+    let a = h.part[i]
+    let b = v.part[j]
+    let w = table.domain.data.x.to_u64()
+    let p1 = (1.0 - a) * (1.0 - b) * table.data[v.lo[j] * w + h.lo[i]]
+    let p2 = (1.0 - a) * b * table.data[v.hi[j] * w + h.lo[i]]
+    let p3 = a * (1.0 - b) * table.data[v.lo[j] * w + h.hi[i]]
+    let p4 = a * b * table.data[v.hi[j] * w + h.hi[i]]
+    ((p1 + p3) + p2) + p4
+}
+
+priv fn blur_variable_row(r: Result, size: Result, table: Result, y: i64, mut dst: [f32]) {
+    let h = BlurAxis.new()
+    let v = BlurAxis.new()
+    let right: Vec<u64> = []
+    let left: Vec<u64> = []
+    let src = r.data.view_of()
+    let stride = r.stride()
+    let last = r.w() - 1
+    let top = r.h() - 1
+    for x in 0..r.w() {
+        let s = size.load(x, y)
+        h.fit(std.f32.max(0.0, std.simd.f32x4.lane(s, 0)), table.w())
+        v.fit(std.f32.max(0.0, std.simd.f32x4.lane(s, 1)), table.h())
+        right.clear()
+        left.clear()
+        for i in 0..h.radius + 1 {
+            right.push(std.num.min(x + i, last).to_u64() * 4)
+            left.push(std.num.max(x - i, 0).to_u64() * 4)
+        }
+        let total = table.data[0]
+        let base = y.to_u64() * stride
+        let sum = std.simd.f32x4.load_slice(src, base + right[0]) * std.simd.f32x4.splat(total)
+        for i in 1..right.len() {
+            let weight = blur_table(table, h, i, v, 0)
+            let w = std.simd.f32x4.splat(weight)
+            sum = sum + std.simd.f32x4.load_slice(src, base + right[i]) * w + std.simd.f32x4.load_slice(src, base + left[i]) * w
+            total += weight * 2.0
+        }
+        for j in 1..v.radius + 1 {
+            let weight = blur_table(table, h, 0, v, j.to_u64())
+            let w = std.simd.f32x4.splat(weight)
+            let up = std.num.min(y + j, top).to_u64() * stride
+            let down = std.num.max(y - j, 0).to_u64() * stride
+            sum = sum + std.simd.f32x4.load_slice(src, up + right[0]) * w + std.simd.f32x4.load_slice(src, down + right[0]) * w
+            total += weight * 2.0
+        }
+        for j in 1..v.radius + 1 {
+            let up = std.num.min(y + j, top).to_u64() * stride
+            let down = std.num.max(y - j, 0).to_u64() * stride
+            for i in 1..right.len() {
+                let weight = blur_table(table, h, i, v, j.to_u64())
+                let w = std.simd.f32x4.splat(weight)
+                sum = sum + std.simd.f32x4.load_slice(src, up + right[i]) * w + std.simd.f32x4.load_slice(src, up + left[i]) * w
+                    + std.simd.f32x4.load_slice(src, down + right[i]) * w + std.simd.f32x4.load_slice(src, down + left[i]) * w
+                total += weight * 4.0
+            }
+        }
+        store_px(mut dst, 4, x, if total != 0.0 { sum / std.simd.f32x4.splat(total) } else { std.simd.f32x4.splat(0.0) })
+    }
+}
