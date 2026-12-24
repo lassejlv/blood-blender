@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the readers of blenlib/intern/filereader_zstd.cc and filereader_gzip.cc, and the zstd writer
+// of blenloader/intern/writefile.cc.
+namespace blendfile
+
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    None,
+    /// Blender 2.4 to 2.93.
+    Gzip,
+    /// Blender 3.0 and later.
+    Zstd,
+}
+
+/// Bytes in each zstd frame, as Blender cuts them.
+priv const FRAME: u64 = 1 << 20
+
+/// How `d` is packed, from its first bytes.
+pub fn compression_of(d: [u8]) -> Compression {
+    if d.len() < 4 { return .None }
+    if d[0] == 0x1f && d[1] == 0x8b && d[2] == 0x08 { return .Gzip }
+    let magic = std.bytes.load_u32_le(d, 0).to_u64()
+    if magic == std.compress.zstd.FRAME_MAGIC || std.compress.zstd.is_skippable_magic(magic) { return .Zstd }
+    .None
+}
+
+/// A frame of a zstd file: where it lies and where it goes.
+@derive(Copy)
+priv struct Frame { from: u64, to: u64, out: u64, size: u64 }
+
+/// The table at the end of the file that says where each frame lies. Empty when there is none, or
+/// when it does not add up: the file is then unpacked from start to end.
+priv fn seek_table(d: [u8]) -> Vec<Frame> {
+    let n = d.len()
+    if n < 17 || std.bytes.load_u32_le(d, n - 4) != 0x8f92_eab1 { return [] }
+    let flags = d[n - 5]
+    if flags & 0x60 != 0 { return [] }
+    let entry: u64 = if flags & 0x80 != 0 { 12 } else { 8 }
+    let count = std.bytes.load_u32_le(d, n - 9).to_u64()
+    let table = count * entry + 9
+    if table + 8 > n { return [] }
+    let start = n - table - 8
+    if std.bytes.load_u32_le(d, start) != 0x184d_2a5e { return [] }
+    if std.bytes.load_u32_le(d, start + 4).to_u64() != table { return [] }
+    let frames: Vec<Frame> = Vec.with_capacity(count)
+    let from: u64 = 0
+    let out: u64 = 0
+    for i in 0..count {
+        let e = start + 8 + i * entry
+        let packed = std.bytes.load_u32_le(d, e).to_u64()
+        let size = std.bytes.load_u32_le(d, e + 4).to_u64()
+        frames.push(Frame { from, to: from + packed, out, size })
+        from += packed
+        out += size
+    }
+    if from != start { return [] }
+    frames
+}
+
+priv fn zstd_error(e: std.compress.zstd.Error, limit: u64) -> BlendError {
+    match e {
+        .OutputTooLarge => .TooLarge { limit },
+        .Truncated => .Compression("the zstd data ends too early"),
+        .ChecksumMismatch => .Compression("a zstd checksum does not match"),
+        .BadMagic | .Corrupt | .UnsupportedDict | .DictMismatch | .WindowTooLarge => .Compression("not valid zstd data"),
+    }
+}
+
+priv fn gzip_error(e: std.compress.gzip.Error, limit: u64) -> BlendError {
+    match e {
+        .OutputTooLarge => .TooLarge { limit },
+        .Truncated => .Compression("the gzip data ends too early"),
+        .ChecksumMismatch => .Compression("a gzip checksum does not match"),
+        .BadMagic | .Corrupt => .Compression("not valid gzip data"),
+    }
+}
+
+/// Unpacks a gzip or zstd file. `limit` is the largest result allowed.
+pub fn unpack(d: [u8], limit: u64) -> Vec<u8> fails { BlendError } {
+    match compression_of(d) {
+        .None => {
+            if d.len() > limit { fail .TooLarge { limit } }
+            let out: Vec<u8> = Vec.with_capacity(d.len())
+            out.push_bytes(d)
+            out
+        }
+        .Gzip => std.compress.gzip.decompress(d, limit) catch { e => fail gzip_error(e, limit) },
+        .Zstd => {
+            let frames = seek_table(d)
+            let out: Vec<u8> = []
+            if !frames.is_empty() {
+                let last = frames[frames.len() - 1]
+                if last.out + last.size > limit { fail .TooLarge { limit } }
+                out.reserve(std.num.min(last.out + last.size, d.len() * 64))
+            }
+            let _ = std.compress.zstd.decompress_into(d, limit, mut out) catch { e => fail zstd_error(e, limit) }
+            out
+        }
+    }
+}
+
+/// Packs a file the way Blender does: a zstd frame for each MiB, then a table of the frames, so that
+/// a reader can start anywhere.
+pub fn pack_zstd(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len() / 3 + 64)
+    let table: Vec<u8> = []
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let to = std.num.min(at + FRAME, d.len())
+        let before = out.len()
+        let _ = std.compress.zstd.compress_with_scratch_into(d[at..to], mut scratch, mut out)
+        table.push_u32_le((out.len() - before).to_u32())
+        table.push_u32_le((to - at).to_u32())
+        at = to
+    }
+    push_seek_table(mut out, table)
+    out
+}
+
+priv fn push_seek_table(mut out: Vec<u8>, table: [u8]) {
+    out.push_u32_le(0x184d_2a5e)
+    out.push_u32_le((table.len() + 9).to_u32())
+    out.push_bytes(table)
+    out.push_u32_le((table.len() / 8).to_u32())
+    out.push(0)
+    out.push_u32_le(0x8f92_eab1)
+}
+
+pub fn pack_gzip(d: [u8]) -> Vec<u8> { std.compress.gzip.compress(d) }
+
+priv fn sample(n: u64) -> Vec<u8> {
+    let d: Vec<u8> = Vec.with_capacity(n)
+    let x: u32 = 1
+    for i in 0..n {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345)
+        d.push(if i % 7 < 4 { (i / 64).to_u8() } else { (x >> 16).to_u8() & 15 })
+    }
+    d
+}
+
+test "packing and unpacking" {
+    for n in [0u64, 1, 100, 70_000, 2_500_000] {
+        let d = sample(n)
+        let z = pack_zstd(d)
+        assert compression_of(z) == .Zstd && unpack(z, 1 << 30)? == d
+        assert seek_table(z).len() == (n + FRAME - 1) / FRAME
+        let g = pack_gzip(d)
+        assert compression_of(g) == .Gzip && unpack(g, 1 << 30)? == d
+    }
+}
+
+test "damaged and oversized packed data fails" {
+    let z = pack_zstd(sample(100_000))
+    assert (try unpack(z, 1000)) == .Err(.TooLarge { limit: 1000 })
+    assert (try unpack(z[0..z.len() / 2], 1 << 30)) is .Err(.Compression(_))
+    let g = pack_gzip(sample(100_000))
+    assert (try unpack(g, 1000)) == .Err(.TooLarge { limit: 1000 })
+    assert (try unpack(g[0..g.len() / 2], 1 << 30)) is .Err(.Compression(_))
+}

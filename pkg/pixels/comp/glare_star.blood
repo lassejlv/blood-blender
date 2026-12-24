@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: the Simple Star, Streaks and Ghosts glares of
+// source/blender/nodes/composite/nodes/node_composite_glare.cc, with
+// source/blender/compositor/algorithms/intern/symmetric_separable_blur.cc for the ghosts.
+
+namespace pixels.comp
+
+/// execute_simple_star. Blender walks each line of the star from end to end. A line meets a row in
+/// one pixel, so walking the rows does the same for all lines at once; the two arms run side by
+/// side.
+priv fn glare_simple_star(highlights: Result, o: GlareOptions) -> Result needs { std.tasks.Tasks } {
+    let w = highlights.w()
+    let n = highlights.data.len()
+    let iterations = glare_iterations(o)
+    let fade = glare_fade(o)
+    let diagonal = o.diagonal
+    let arms: Vec<f32> = Vec.with_capacity(n * 2)
+    arms.append_copy(highlights.data)
+    arms.append_copy(highlights.data)
+    let a = arms.slice_mut(0, n * 2)
+    std.tasks.par_for_chunks_mut(mut a, n) { i, mut arm =>
+        if diagonal { star_arm(mut arm, w, if i == 0 { 1 } else { -1 }, iterations, fade) }
+        else if i == 0 { star_rows(mut arm, w, iterations, fade) }
+        else { star_arm(mut arm, w, 0, iterations, fade) }
+    }
+    let out = Result.new(.Color, highlights.domain, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        for x in 0..w {
+            let at = y * row + x.to_u64() * 4
+            store_px(mut dst, 4, x, glare_with_alpha(load_px(arms, 4, at) + load_px(arms, 4, n + at), 1.0))
+        }
+    }
+    out
+}
+
+/// One step of the filter: the pixel at `at` mixed with the mean of two others, where -1 is outside.
+@inline(always)
+priv fn star_mix(mut d: [f32], at: i64, before: i64, after: i64, fade: f32) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let a = if before < 0 { zero } else { load_px(d, 4, before.to_u64()) }
+    let b = if after < 0 { zero } else { load_px(d, 4, after.to_u64()) }
+    let mean = (a + b) / std.simd.f32x4.splat(2.0)
+    let v = load_px(d, 4, at.to_u64()) * std.simd.f32x4.splat(1.0 - fade) + mean * std.simd.f32x4.splat(fade)
+    std.simd.f32x4.store_slice(v, mut d, at.to_u64())
+}
+
+/// The arm along the rows.
+priv fn star_rows(mut d: [f32], w: i64, iterations: i64, fade: f32) {
+    let h = d.len().to_i64() / 4 / w
+    for y in 0..h {
+        let row = y * w * 4
+        for i in 0..iterations {
+            for x in 0..w {
+                star_mix(mut d, row + x * 4, if x >= i { row + (x - i) * 4 } else { -1 }, if x + i < w { row + (x + i) * 4 } else { -1 }, fade)
+            }
+            for k in 0..w {
+                let x = w - 1 - k
+                star_mix(mut d, row + x * 4, if x + i < w { row + (x + i) * 4 } else { -1 }, if x >= i { row + (x - i) * 4 } else { -1 }, fade)
+            }
+        }
+    }
+}
+
+/// The arm whose lines move `dx` pixels to the right for each row up.
+priv fn star_arm(mut d: [f32], w: i64, dx: i64, iterations: i64, fade: f32) {
+    let h = d.len().to_i64() / 4 / w
+    for i in 0..iterations {
+        for y in 0..h { star_row(mut d, w, h, y, 0 - i, dx, fade) }
+        for k in 0..h { star_row(mut d, w, h, h - 1 - k, i, dx, fade) }
+    }
+}
+
+/// Row `y` of an arm, with the pixels `step` rows further done before this one.
+priv fn star_row(mut d: [f32], w: i64, h: i64, y: i64, step: i64, dx: i64, fade: f32) {
+    let before = y + step
+    let after = y - step
+    let has_before = before >= 0 && before < h
+    let has_after = after >= 0 && after < h
+    let shift = dx * step
+    for x in 0..w {
+        let xb = x + shift
+        let xa = x - shift
+        star_mix(mut d, (y * w + x) * 4,
+            if has_before && xb >= 0 && xb < w { (before * w + xb) * 4 } else { -1 },
+            if has_after && xa >= 0 && xa < w { (after * w + xa) * 4 } else { -1 }, fade)
+    }
+}
+
+@derive(Copy)
+priv struct StreakPass { modulator: f32, fades: [f32; 3], x: f32, y: f32 }
+
+/// The numbers for one round of a streak: the color modulator, the fade factors and the vector.
+priv fn StreakPass.new(o: GlareOptions, iteration: i64, dx: f32, dy: f32) -> StreakPass {
+    let modulator = (1.0f64 - std.f64.pow(glare_modulation(o).to_f64(), (iteration + 1).to_f64())).to_f32()
+    let reach = std.f64.pow(4.0, iteration.to_f64()).to_f32()
+    let fade = std.f32.pow(glare_fade(o), reach)
+    StreakPass { modulator, fades: [fade, std.f32.pow(fade, 2.0), std.f32.pow(fade, 3.0)], x: dx * reach, y: dy * reach }
+}
+
+/// execute_streaks
+priv fn glare_streaks(highlights: Result, o: GlareOptions) -> Result needs { std.tasks.Tasks } {
+    let count = std.num.clamp(o.streaks, 1, 16)
+    let iterations = glare_iterations(o)
+    let weight = 1.0 / (6 - iterations).to_f32()
+    let sum = Result.new(.Color, highlights.domain, false)
+    let row = sum.stride()
+    let from = highlights.clone()
+    let to = Result.new(.Color, highlights.domain, false)
+    for i in 0..count {
+        let angle = (o.streaks_angle.to_f64() + (i.to_f32() / count.to_f32()).to_f64() * (std.f64.PI * 2.0)).to_f32()
+        let (dx, dy) = (std.f32.cos(angle), std.f32.sin(angle))
+        for k in 0..iterations {
+            let pass = StreakPass.new(o, k, dx, dy)
+            let d = to.pixels_mut()
+            if k == 0 {
+                std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => streak_row(highlights, pass, y.to_i64(), mut dst) }
+            } else {
+                std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => streak_row(from, pass, y.to_i64(), mut dst) }
+            }
+            std.mem.swap(mut from, mut to)
+        }
+        let d = sum.pixels_mut()
+        std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+            for x in 0..dst.len() / 4 {
+                let v = load_px(dst, 4, x * 4) + load_px(from.data, 4, y * row + x * 4) * std.simd.f32x4.splat(weight)
+                std.simd.f32x4.store_slice(glare_with_alpha(v, 1.0), mut dst, x * 4)
+            }
+        }
+    }
+    sum
+}
+
+/// A row of apply_streak_filter_cpu.
+priv fn streak_row(r: Result, p: StreakPass, y: i64, mut dst: [f32]) {
+    let w = r.w().to_f32()
+    let h = r.h().to_f32()
+    let v = (y.to_f32() + 0.5) / h
+    let vx = p.x / w
+    let vy = p.y / h
+    let m = p.modulator
+    let m0 = std.simd.f32x4.from_array([1.0, m, m, 1.0])
+    let m1 = std.simd.f32x4.from_array([m, m, 1.0, 1.0])
+    let m2 = std.simd.f32x4.from_array([m, 1.0, m, 1.0])
+    for x in 0..r.w() {
+        let u = (x.to_f32() + 0.5) / w
+        let n0 = r.sample_bilinear_zero(u + vx, v + vy) * m0
+        let n1 = r.sample_bilinear_zero(u + vx * 2.0, v + vy * 2.0) * m1
+        let n2 = r.sample_bilinear_zero(u + vx * 3.0, v + vy * 3.0) * m2
+        let sum = std.simd.f32x4.splat(p.fades[0]) * n0 + std.simd.f32x4.splat(p.fades[1]) * n1 + std.simd.f32x4.splat(p.fades[2]) * n2
+        store_px(mut dst, 4, x, (r.sample_bilinear_zero(u, v) + sum) / std.simd.f32x4.splat(2.0))
+    }
+}
+
+/// execute_ghost
+priv fn glare_ghosts(highlights: Result, o: GlareOptions) -> Result needs { std.tasks.Tasks } {
+    let radius = 16.0 / o.quality.factor().to_f32()
+    let small = ghost_blur(highlights, radius)
+    let big = ghost_blur(highlights, radius * 2.0)
+    let base = Result.new(.Color, highlights.domain, false)
+    let row = base.stride()
+    let d = base.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => ghost_base_row(small, big, y.to_i64(), mut dst) }
+
+    let iterations = glare_iterations(o)
+    let m = 1.0 - glare_modulation(o)
+    let from = move base
+    let to = Result.new(.Color, highlights.domain, false)
+    for i in 1..iterations {
+        let scales = ghost_scales(i, iterations)
+        let d = to.pixels_mut()
+        std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => ghost_row(from, scales, m, y.to_i64(), mut dst) }
+        if i + 1 < iterations { from.data = to.data.clone() }
+    }
+    to
+}
+
+/// compute_ghost_scales
+priv fn ghost_scales(iteration: i64, iterations: i64) -> [f32; 4] {
+    let offset: f32 = if iterations % 2 == 1 { 0.5 } else { 0.0 }
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let progress = ((iteration * 4 + i.to_i64()).to_f32() + offset) / (iterations * 4).to_f32()
+        let scale = 2.1 * (1.0 - progress)
+        out[i] = if i % 2 == 1 { -0.99 / scale } else { scale }
+    }
+    out
+}
+
+/// How far a point is from the middle, where half of the image is 1.
+@inline(always)
+priv fn ghost_distance(u: f32, v: f32) -> f32 { ((u - 0.5) * (u - 0.5) + (v - 0.5) * (v - 0.5)).sqrt() * 2.0 }
+
+/// A row of compute_base_ghost_cpu.
+priv fn ghost_base_row(small: Result, big: Result, y: i64, mut dst: [f32]) {
+    let v = (y.to_f32() + 0.5) / small.h().to_f32()
+    for x in 0..small.w() {
+        let u = (x.to_f32() + 0.5) / small.w().to_f32()
+        let far = ghost_distance(u, v)
+        let a = small.sample_bilinear_zero((u - 0.5) * 2.13 + 0.5, (v - 0.5) * 2.13 + 0.5)
+        let b = big.sample_bilinear_zero((u - 0.5) * -0.97 + 0.5, (v - 0.5) * -0.97 + 0.5)
+        store_px(mut dst, 4, x, a * std.simd.f32x4.splat(glare_max(0.0, 1.0 - far * 2.13))
+            + b * std.simd.f32x4.splat(glare_max(0.0, 1.0 - far * 0.97)))
+    }
+}
+
+/// A row of accumulate_ghosts_cpu: adds four scaled ghosts to `dst`.
+priv fn ghost_row(r: Result, scales: [f32; 4], m: f32, y: i64, mut dst: [f32]) {
+    let v = (y.to_f32() + 0.5) / r.h().to_f32()
+    let colors: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(1.0), std.simd.f32x4.from_array([1.0, m, m, 1.0]),
+        std.simd.f32x4.from_array([m, m, 1.0, 1.0]), std.simd.f32x4.from_array([m, 1.0, m, 1.0])]
+    for x in 0..r.w() {
+        let u = (x.to_f32() + 0.5) / r.w().to_f32()
+        let far = ghost_distance(u, v)
+        let sum = std.simd.f32x4.splat(0.0)
+        for i in 0..4 {
+            let s = scales[i]
+            let weight = glare_max(0.0, 1.0 - far * s.abs()) / 4.0
+            sum = sum + r.sample_bilinear_zero((u - 0.5) * s + 0.5, (v - 0.5) * s + 0.5) * (std.simd.f32x4.splat(weight) * colors[i])
+        }
+        store_px(mut dst, 4, x, glare_with_alpha(load_px(dst, 4, x.to_u64() * 4) + sum, 1.0))
+    }
+}
+
+/// SymmetricSeparableBlurWeights for the Gauss kernel: the middle weight, then those of one side.
+priv fn ghost_weights(radius: f32) -> Vec<f32> {
+    let two_scale2: f32 = 2.0 * 1.6 * 1.6
+    let n = radius.ceil().to_u64() + 1
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let sum: f32 = 0.0
+    let step: f32 = if radius > 0.0 { 1.0 / radius } else { 0.0 }
+    for i in 0..n {
+        let x = i.to_f32() * step * (3.0 * 1.6)
+        let weight = 1.0 / (std.f32.PI * two_scale2).sqrt() * std.f32.exp((0.0 - x) * x / two_scale2)
+        out.push(weight)
+        sum += if i == 0 { weight } else { weight * 2.0 }
+    }
+    for i in 0..n { out[i] = out[i] / sum }
+    out
+}
+
+/// symmetric_separable_blur with the Gauss kernel, one radius and no added bounds.
+priv fn ghost_blur(r: Result, radius: f32) -> Result needs { std.tasks.Tasks } {
+    let weights = ghost_weights(radius)
+    let across = Result.new(.Color, r.domain, false)
+    let row = across.stride()
+    let d = across.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => ghost_blur_row(r, weights, y.to_i64(), mut dst) }
+    let out = Result.new(.Color, r.domain, false)
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => ghost_blur_column(across, weights, y.to_i64(), mut dst) }
+    out
+}
+
+priv fn ghost_blur_row(r: Result, weights: [f32], y: i64, mut dst: [f32]) {
+    for x in 0..r.w() {
+        let sum = r.load(x, y) * std.simd.f32x4.splat(weights[0])
+        for i in 1..weights.len() {
+            let weight = std.simd.f32x4.splat(weights[i])
+            sum = sum + r.load_extended(x + i.to_i64(), y) * weight
+            sum = sum + r.load_extended(x - i.to_i64(), y) * weight
+        }
+        store_px(mut dst, 4, x, sum)
+    }
+}
+
+/// Row `y` of the pass along the columns, a whole row of the input at a time.
+priv fn ghost_blur_column(r: Result, weights: [f32], y: i64, mut dst: [f32]) {
+    let n = dst.len()
+    let from = y.to_u64() * n
+    for x in 0..n { dst[x] = r.data[from + x] * weights[0] }
+    for i in 1..weights.len() {
+        let up = std.num.min(y + i.to_i64(), r.h() - 1).to_u64() * n
+        let down = std.num.max(y - i.to_i64(), 0).to_u64() * n
+        let a = r.data.view_of()[up..up + n]
+        let b = r.data.view_of()[down..down + n]
+        let weight = weights[i]
+        for x in 0..n { dst[x] = dst[x] + a[x] * weight + b[x] * weight }
+    }
+}

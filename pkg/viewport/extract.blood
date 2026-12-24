@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// From a mesh's arrays to the arrays the shaders read. From source/blender/draw/intern/
+/// mesh_extractors (extract_mesh_vbo_edge_fac.cc, _edit_data.cc, _pos_nor.cc, extract_mesh_ibo_lines.cc),
+/// blenkernel/intern/mesh_normals.cc and mesh_tessellate.cc.
+namespace viewport
+
+/// Bits the shaders test, Blender's VFLAG_*.
+const G_ACTIVE: u32 = 1
+const G_SELECTED: u32 = 2
+const G_EDGE_ACTIVE: u32 = 8
+const G_EDGE_SELECTED: u32 = 16
+const G_SEAM: u32 = 32
+const G_SHARP: u32 = 64
+const G_HIDDEN: u32 = 0x8000_0000
+
+/// Ten bits a component, cut off as Blender does.
+pub fn pack_normal(n: math.Vec3) -> u32 {
+    (ten(n.x) | ten(n.y) << 10 | ten(n.z) << 20)
+}
+@inline(always)
+priv fn ten(x: f32) -> u32 { (std.f32.clamp(x * 511.0, -511.0, 511.0)).to_i32().to_u32() & 0x3FF }
+
+pub struct Normals { faces: Vec<math.Vec3>, verts: Vec<math.Vec3>, corners: Vec<math.Vec3> }
+
+pub fn normals(m: Mesh) -> Normals {
+    let faces = geom.normals_calc_faces(m.positions, m.face_offsets, m.corner_verts)
+    let verts = geom.normals_calc_verts(m.positions, m.face_offsets, m.corner_verts, faces)
+    let corners: Vec<math.Vec3> = Vec.with_capacity(m.corner_verts.len())
+    if !m.corner_normals.is_empty() { corners = m.corner_normals.clone() }
+    else if !m.smooth.any({ x => x }) {
+        for f in 0..faces.len() { for _c in m.face_offsets[f]..m.face_offsets[f + 1] { corners.push(faces[f]) } }
+    } else {
+        let map = geom.build_vert_to_face_map(m.face_offsets, m.corner_verts, m.positions.len())
+        corners = geom.normals_calc_corners(m.positions, m.face_offsets, m.corner_verts, m.corner_edges,
+            map.span(), faces, [e & SHARP != 0 for e in m.edge_flags], [!x for x in m.smooth], [])
+    }
+    Normals { faces, verts, corners }
+}
+
+pub fn triangulate(m: Mesh, faces: [math.Vec3]) -> Vec<u32> {
+    if !m.corner_tris.is_empty() { return m.corner_tris.clone() }
+    let tris = geom.corner_tris_calc_with_normals(m.positions, m.face_offsets, m.corner_verts, faces)
+    let out: Vec<u32> = Vec.with_capacity(tris.len() * 3)
+    for t in tris { out.push(t[0]); out.push(t[1]); out.push(t[2]) }
+    out
+}
+
+/// What `workbench.wgsl` and `overlay.wgsl` read of the shape.
+pub struct Geometry {
+    /// Four numbers a corner: vertex, normal, material, face.
+    corners: Vec<u32>
+    tris: Vec<u32>
+    /// Four numbers an edge: its ends as corners (or vertices when no face has it), how flat it is, 1 when loose.
+    wires: Vec<u32>
+    vert_normals: Vec<u32>
+    /// A face's middle and its packed normal.
+    dots: Vec<f32>
+    colors: Vec<u32>
+}
+
+pub fn geometry(m: Mesh) -> Geometry {
+    let n = normals(m)
+    let nc = m.corner_verts.len()
+    let corners: Vec<u32> = Vec.with_capacity(nc * 4)
+    let dots: Vec<f32> = Vec.with_capacity(n.faces.len() * 4)
+    for f in 0..n.faces.len() {
+        let mat = if m.face_materials.is_empty() { 0 } else { m.face_materials[f] }
+        let sum = math.Vec3.ZERO
+        let a = m.face_offsets[f].to_u64()
+        let b = m.face_offsets[f + 1].to_u64()
+        for c in a..b {
+            corners.push(m.corner_verts[c]); corners.push(pack_normal(n.corners[c])); corners.push(mat); corners.push(f.to_u32())
+            sum = sum.add(m.positions[m.corner_verts[c].to_u64()])
+        }
+        let mid = sum.scale(1.0 / (b - a).to_f32())
+        dots.push(mid.x); dots.push(mid.y); dots.push(mid.z); dots.push(std.f32.from_bits(pack_normal(n.faces[f])))
+    }
+    let colors: Vec<u32> = []
+    if m.colors.len() == nc {
+        for c in m.colors { colors.push(half2(c.x, c.y)); colors.push(half2(c.z, c.w)) }
+    }
+    Geometry {
+        corners, tris: triangulate(m, n.faces), wires: wires(m, n.faces), vert_normals: [pack_normal(v) for v in n.verts], dots, colors
+    }
+}
+priv fn half2(a: f32, b: f32) -> u32 { half_bits(a) | half_bits(b) << 16 }
+/// A 16-bit float's bits, for 0 and up.
+fn half_bits(x: f32) -> u32 {
+    let b = std.f32.to_bits(std.f32.clamp(x, 0.0, 65504.0))
+    if b < 0x3880_0000 { return (x * 16777216.0 + 0.5).to_u32() }
+    ((b - 0x3800_0000 + 0x1000) >> 13)
+}
+
+/// `edge_factor_calc`: 254/255 for an edge between faces that lie flat, 0 for a clear one.
+priv fn edge_factor(a: math.Vec3, b: math.Vec3) -> f32 { std.f32.clamp(200.0 * (a.dot(b) - 1.0) + 1.0, 0.0, 1.0) * (254.0 / 255.0) }
+
+priv fn wires(m: Mesh, faces: [math.Vec3]) -> Vec<u32> {
+    let ne = m.edge_count()
+    let out: Vec<u32> = Vec.filled(ne * 4, 0)
+    for e in 0..ne { out[4 * e] = m.edges[2 * e]; out[4 * e + 1] = m.edges[2 * e + 1]; out[4 * e + 3] = 1 }
+    let other: Vec<u32> = Vec.filled(ne, 0)
+    let count: Vec<u8> = Vec.filled(ne, 0)
+    for f in 0..faces.len() {
+        let a = m.face_offsets[f].to_u64()
+        let b = m.face_offsets[f + 1].to_u64()
+        for c in a..b {
+            let e = m.corner_edges[c].to_u64()
+            let k = count[e]
+            let fac = if k == 1 { edge_factor(faces[other[e].to_u64()], faces[f]) } else { 0.0 }
+            if k < 4 { count[e] = k + 1 }
+            other[e] = f.to_u32()
+            out[4 * e] = c.to_u32()
+            out[4 * e + 1] = (if c + 1 == b { a } else { c + 1 }).to_u32()
+            out[4 * e + 2] = std.f32.to_bits(fac)
+            out[4 * e + 3] = 0
+        }
+    }
+    out
+}
+
+/// What the shaders read of selection and marks.
+pub struct Flags {
+    /// A vertex's packed normal and flags.
+    verts: Vec<u32>
+    /// Two vertices, nothing, flags.
+    edges: Vec<u32>
+    /// Nothing three times, flags.
+    faces: Vec<u32>
+    /// The triangles again without those of hidden faces, when there are any.
+    tris: Option<Vec<u32>>
+}
+
+priv fn state_bits(f: u32) -> u32 {
+    (if f & ACTIVE != 0 { G_ACTIVE } else { 0 }) | (if f & SELECT != 0 { G_SELECTED } else { 0 }) | (if f & HIDE != 0 { G_HIDDEN } else { 0 })
+}
+pub fn flags(m: Mesh, g: Geometry, select_mode: u32) -> Flags {
+    let verts: Vec<u32> = Vec.with_capacity(m.positions.len() * 2)
+    for v in 0..m.positions.len() {
+        let bits = if m.vert_flags.is_empty() { 0 } else { state_bits(m.vert_flags[v]) }
+        if !m.vert_creases.is_empty() && m.vert_creases[v] > 0.0 { bits |= std.f32.ceil(m.vert_creases[v] * 15.0).to_u32() << 4 }
+        verts.push(g.vert_normals[v])
+        verts.push(bits)
+    }
+    let edges: Vec<u32> = Vec.with_capacity(m.edge_count() * 4)
+    for e in 0..m.edge_count() {
+        let f = if m.edge_flags.is_empty() { 0 } else { m.edge_flags[e] }
+        let (a, b) = (m.edges[2 * e], m.edges[2 * e + 1])
+        let selected = if select_mode & VERTS != 0 && !m.vert_flags.is_empty() { m.vert_flags[a.to_u64()] & m.vert_flags[b.to_u64()] & SELECT != 0 } else { f & SELECT != 0 }
+        let bits = (if f & ACTIVE != 0 { G_EDGE_ACTIVE } else { 0 }) | (if selected { G_EDGE_SELECTED } else { 0 }) | (if f & SEAM != 0 { G_SEAM } else { 0 })
+            | (if f & SHARP != 0 { G_SHARP } else { 0 }) | (if f & HIDE != 0 { G_HIDDEN } else { 0 })
+        if !m.edge_creases.is_empty() && m.edge_creases[e] > 0.0 { bits |= std.f32.ceil(m.edge_creases[e] * 15.0).to_u32() << 8 }
+        if !m.edge_bevels.is_empty() { bits |= (m.edge_bevels[e] * 255.0).to_u32() << 16 }
+        edges.push(a); edges.push(b); edges.push(0); edges.push(bits)
+    }
+    let faces: Vec<u32> = Vec.with_capacity(m.face_count() * 4)
+    let hidden = false
+    for f in 0..m.face_count() {
+        let bits = if m.face_flags.is_empty() { 0 } else { state_bits(m.face_flags[f]) }
+        if bits & G_HIDDEN != 0 { hidden = true }
+        faces.push(0); faces.push(0); faces.push(0); faces.push(bits)
+    }
+    let tris: Option<Vec<u32>> = .None
+    if hidden {
+        let kept: Vec<u32> = []
+        for t in 0..g.tris.len() / 3 {
+            let f = g.corners[g.tris[3 * t].to_u64() * 4 + 3].to_u64()
+            if faces[4 * f + 3] & G_HIDDEN == 0 { for k in 0..3u64 { kept.push(g.tris[3 * t + k]) } }
+        }
+        tris = .Some(move kept)
+    }
+    Flags { verts, edges, faces, tris }
+}

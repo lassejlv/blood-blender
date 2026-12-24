@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: blenkernel/intern/curve.cc (BKE_curve_bevelList_make and what it calls), key.cc
+
+namespace curves.legacy
+
+/// `BevPoint`: an evaluated point of a spline, with the frame its bevel stands in.
+@derive(Copy, Eq)
+pub struct BevPoint {
+    co: math.Vec3 = curves.V3_ZERO,
+    tilt: f32 = 0.0,
+    radius: f32 = 0.0,
+    weight: f32 = 0.0,
+    /// The distance from the point before it. Only when a factor mapping needs it.
+    offset: f32 = 0.0,
+    /// 2D curves: where the bevel goes, scaled so that it keeps its width in corners.
+    sina: f32 = 0.0,
+    cosa: f32 = 0.0,
+    dir: math.Vec3 = curves.V3_ZERO,
+    tan: math.Vec3 = curves.V3_ZERO,
+    quat: curves.Quat = curves.Quat { w: 0.0, x: 0.0, y: 0.0, z: 0.0 },
+}
+
+/// `BevList`: one evaluated spline. Without points when the spline is not valid.
+@derive(Eq)
+pub struct BevList {
+    points: Vec<BevPoint> = [],
+    cyclic: bool = false,
+    hole: bool = false,
+    reversed: bool = false,
+    char_index: i32 = 0,
+    /// The length of each segment between control points, and how many evaluated points it has.
+    segment_lengths: Vec<f32> = [],
+    segment_counts: Vec<i32> = [],
+}
+
+const THRESHOLD: f32 = 0.00001
+
+/// `key_curve_position_weights`
+pub fn position_weights(t: f32, kind: Interpolation) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    let fc: f32 = 0.71
+    match kind {
+        .Linear => [0.0, -t + 1.0, t, 0.0],
+        .Cardinal => [
+            -fc * t3 + 2.0 * fc * t2 - fc * t,
+            (2.0 - fc) * t3 + (fc - 3.0) * t2 + 1.0,
+            (fc - 2.0) * t3 + (3.0 - 2.0 * fc) * t2 + fc * t,
+            fc * t3 - fc * t2,
+        ],
+        .BSpline => [
+            -0.16666666 * t3 + 0.5 * t2 - 0.5 * t + 0.16666666,
+            0.5 * t3 - t2 + 0.66666666,
+            -0.5 * t3 + 0.5 * t2 + 0.5 * t + 0.16666666,
+            0.16666666 * t3,
+        ],
+        .Ease => {
+            let w = 3.0 * t * t - 2.0 * t * t * t
+            [0.0, 1.0 - w, w, 0.0]
+        },
+    }
+}
+
+/// One value of `tilt_bezpart`.
+@inline(always)
+priv fn blend(kind: Interpolation, w: [f32; 4], fac: f32, before: f32, a: f32, b: f32, after: f32) -> f32 {
+    if kind == .Ease { return ease(fac, a, b) }
+    w[0] * before + w[1] * a + w[2] * b + w[3] * after
+}
+
+@inline(always)
+priv fn ease(fac: f32, a: f32, b: f32) -> f32 { a + (b - a) * (3.0 * fac * fac - 2.0 * fac * fac * fac) }
+
+/// The evaluated points of the segment from Bezier point `i` to `k`, written from `out[at]` on. The point after
+/// the last one is written as well.
+priv fn bezier_segment(nu: Nurb, i: u64, k: u64, resolution: u64, tangents: bool, tilt: bool, radius: bool, mut out: [BevPoint], at: u64) {
+    let a = nu.bezier[i]
+    let b = nu.bezier[k]
+    let n = nu.points_u
+    let x = ForwardDiff.new(a.co.x, a.right.x, b.left.x, b.co.x, resolution)
+    let y = ForwardDiff.new(a.co.y, a.right.y, b.left.y, b.co.y, resolution)
+    let z = ForwardDiff.new(a.co.z, a.right.z, b.left.z, b.co.z, resolution)
+    for s in 0..resolution + 1 {
+        out[at + s].co = curves.v3(x.q0, y.q0, z.q0)
+        x.step()
+        y.step()
+        z.step()
+    }
+    let before = nu.bezier[if i > 0 { i - 1 } else if nu.u.cyclic { n - 1 } else { i }]
+    let after = nu.bezier[if k + 1 < n { k + 1 } else if nu.u.cyclic { 0 } else { k }]
+    let fac: f32 = 0.0
+    let step = 1.0 / resolution.to_f32()
+    for s in 0..resolution {
+        if tilt {
+            let w = position_weights(fac, nu.tilt_interpolation)
+            out[at + s].tilt = blend(nu.tilt_interpolation, w, fac, before.tilt, a.tilt, b.tilt, after.tilt)
+        }
+        if radius {
+            let w = position_weights(fac, nu.radius_interpolation)
+            out[at + s].radius = blend(nu.radius_interpolation, w, fac, before.radius, a.radius, b.radius, after.radius)
+        }
+        if tilt || radius { out[at + s].weight = ease(fac, a.weight, b.weight) }
+        fac += step
+    }
+    if !tangents { return }
+    for s in 0..resolution + 1 {
+        let t = s.to_f32() / resolution.to_f32()
+        out[at + s].tan = curves.normalize_v3(curves.v3(cotangent(t, a.co.x, a.right.x, b.left.x, b.co.x),
+            cotangent(t, a.co.y, a.right.y, b.left.y, b.co.y), cotangent(t, a.co.z, a.right.z, b.left.z, b.co.z))).0
+    }
+}
+
+/// `forward_diff_bezier_cotangent` for one axis
+@inline(always)
+priv fn cotangent(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+    (-6.0 * t + 6.0) * p0 + (18.0 * t - 12.0) * p1 + (-18.0 * t + 6.0) * p2 + (6.0 * t) * p3
+}
+
+/// Everything about a spline before points that lie on each other are taken out.
+struct Raw { list: BevList, measured: bool }
+
+priv fn raw_poly(nu: Nurb, measure: bool) -> Raw {
+    let n = nu.points_u
+    let points: Vec<BevPoint> = [BevPoint { co: p.co, tilt: p.tilt, radius: p.radius, weight: p.weight } for p in nu.points]
+    let lengths: Vec<f32> = []
+    let counts: Vec<i32> = []
+    if measure {
+        for i in 1..n {
+            let l = curves.dist3(points[i - 1].co, points[i].co)
+            points[i].offset = l
+            lengths.push(l)
+            counts.push(if l > THRESHOLD { 1 } else { 0 })
+        }
+    }
+    end_directions(nu, mut points)
+    Raw {
+        list: BevList { points, cyclic: nu.u.cyclic, char_index: nu.char_index, segment_lengths: lengths, segment_counts: counts },
+        measured: measure,
+    }
+}
+
+priv fn raw_nurbs(nu: Nurb, resolution: u64, measure: bool, tilt: bool, radius: bool) -> Raw {
+    let points: Vec<BevPoint> = [BevPoint { co: p.co, tilt: if tilt { p.tilt } else { 0.0 }, radius: if radius { p.radius } else { 0.0 }, weight: p.weight }
+        for p in nu.make_curve(resolution)]
+    let lengths: Vec<f32> = []
+    let counts: Vec<i32> = []
+    if measure {
+        let segments = nu.segments_u()
+        let at: u64 = 1
+        for s in 0..segments {
+            let sum: f32 = 0.0
+            let count: i32 = 0
+            for _ in 0..(if s + 1 == segments { resolution - 1 } else { resolution }) {
+                let l = curves.dist3(points[at - 1].co, points[at].co)
+                points[at].offset = l
+                if l > THRESHOLD {
+                    sum += l
+                    count += 1
+                }
+                at += 1
+            }
+            lengths.push(sum)
+            counts.push(count)
+        }
+    }
+    end_directions(nu, mut points)
+    Raw {
+        list: BevList { points, cyclic: nu.u.cyclic, char_index: nu.char_index, segment_lengths: lengths, segment_counts: counts },
+        measured: measure,
+    }
+}
+
+/// `bevlist_firstlast_direction_calc_from_bpoint`
+priv fn end_directions(nu: Nurb, mut points: Vec<BevPoint>) {
+    let n = nu.points_u
+    let m = points.len()
+    if nu.u.cyclic || n < 2 || m == 0 { return }
+    points[0].dir = curves.normalize_v3(curves.sub3(nu.points[1].co, nu.points[0].co)).0
+    points[m - 1].dir = curves.normalize_v3(curves.sub3(nu.points[n - 1].co, nu.points[n - 2].co)).0
+}
+
+priv fn raw_bezier(nu: Nurb, resolution: u64, measure: bool, tangents: bool, tilt: bool, radius: bool) -> Raw {
+    let n = nu.points_u
+    let segments = nu.segments_u()
+    let points: Vec<BevPoint> = Vec.filled(segments * resolution + 1, BevPoint {})
+    let lengths: Vec<f32> = []
+    let counts: Vec<i32> = []
+    let prev = if nu.u.cyclic { n - 1 } else { 0 }
+    let first: u64 = if nu.u.cyclic { 0 } else { 1 }
+    points[0].dir = curves.normalize_v3(curves.sub3(nu.bezier[prev].right, nu.bezier[prev].co)).0
+    let at: u64 = 0
+    for i in first..n {
+        let a = nu.bezier[prev]
+        let b = nu.bezier[i]
+        if a.right_type == .Vector && b.left_type == .Vector {
+            points[at].co = a.co
+            points[at].tilt = a.tilt
+            points[at].radius = a.radius
+            points[at].weight = a.weight
+            at += 1
+            if measure {
+                let l = curves.dist3(a.co, b.co)
+                points[at].offset = l
+                lengths.push(l)
+                counts.push(if l > THRESHOLD { 1 } else { 0 })
+            }
+        } else {
+            bezier_segment(nu, prev, i, resolution, tangents, tilt, radius, mut points, at)
+            if measure {
+                let sum: f32 = 0.0
+                let count: i32 = 0
+                for _ in 0..resolution {
+                    at += 1
+                    let l = curves.dist3(points[at - 1].co, points[at].co)
+                    points[at].offset = l
+                    if l > THRESHOLD {
+                        sum += l
+                        count += 1
+                    }
+                }
+                lengths.push(sum)
+                counts.push(count)
+            } else {
+                at += resolution
+            }
+        }
+        prev = i
+    }
+    if !nu.u.cyclic {
+        let b = nu.bezier[prev]
+        points[at].co = b.co
+        points[at].tilt = b.tilt
+        points[at].radius = b.radius
+        points[at].weight = b.weight
+        points[at].dir = curves.normalize_v3(curves.sub3(b.co, b.left)).0
+        at += 1
+    }
+    points.truncate(at)
+    Raw {
+        list: BevList { points, cyclic: nu.u.cyclic, char_index: nu.char_index, segment_lengths: lengths, segment_counts: counts },
+        measured: measure,
+    }
+}
+
+/// Takes out points that lie on the next one. As in Blender it is the *last* spline that says whether to go by the
+/// lengths measured before, for all of them; a cyclic spline has no lengths, so then only one of its points stays.
+priv fn drop_doubles(mut list: BevList, by_length: bool, resolution: u64) {
+    let n = list.points.len()
+    if n == 0 { return }
+    let near = THRESHOLD / resolution.to_f32()
+    let doubled: Vec<bool> = Vec.filled(n, false)
+    let any = false
+    let prev = if list.cyclic { n - 1 } else { 0 }
+    let first: u64 = if list.cyclic { 0 } else { 1 }
+    if !list.cyclic { list.points[0].offset = 0.0 }
+    for i in first..first + n - 1 {
+        let b = list.points[i].co
+        let a = list.points[prev].co
+        let same = if by_length {
+            list.points[i].offset.abs() < THRESHOLD
+        } else {
+            (a.x - b.x).abs() <= near && (a.y - b.y).abs() <= near && (a.z - b.z).abs() <= near
+        }
+        if same {
+            doubled[prev] = true
+            any = true
+        }
+        prev = i
+    }
+    if !any { return }
+    let kept: Vec<BevPoint> = Vec.with_capacity(n)
+    for i in 0..n { if !doubled[i] { kept.push(list.points[i]) } }
+    list.points = move kept
+}
+
+/// `BKE_curve_bevelList_make`: every spline evaluated, with the frames its bevel and paths along it use. One
+/// list for each spline, in the same order.
+pub fn Curve.bevel_lists(c: Curve, render: bool) -> Vec<BevList> {
+    let measure = c.start_mapping != .Resolution || c.end_mapping != .Resolution
+    let radius = c.uses_radius()
+    let out: Vec<BevList> = Vec.with_capacity(c.nurbs.len())
+    let resolution: u64 = 0
+    let by_length = false
+    for i in 0..c.nurbs.len() {
+        if !c.nurbs[i].valid_u() {
+            out.push(BevList { char_index: c.nurbs[i].char_index })
+            continue
+        }
+        resolution = c.resolution_u_of(i, render)
+        let open = measure && !c.nurbs[i].u.cyclic
+        let raw = match c.nurbs[i].kind {
+            .Poly => raw_poly(c.nurbs[i], open),
+            .Bezier => raw_bezier(c.nurbs[i], resolution, open, c.twist_mode == .Tangent, c.is_3d, radius),
+            .Nurbs => raw_nurbs(c.nurbs[i], resolution, open, c.is_3d, radius),
+        }
+        by_length = raw.measured
+        out.push(raw.list)
+    }
+    for i in 0..out.len() { drop_doubles(mut out[i], by_length, resolution) }
+    find_holes(mut out, !c.is_3d)
+    let smooth = (resolution.to_f32() * c.twist_smooth).to_i32_sat()
+    for i in 0..out.len() {
+        let n = out[i].points.len()
+        if n == 0 { continue }
+        if n == 1 {
+            out[i].points[0].quat = curves.Quat.UNIT
+        } else if n == 2 {
+            if !c.is_3d { corners_of_segment(mut out[i].points) }
+            orient_segment(mut out[i].points)
+        } else if c.is_3d {
+            orient_3d(mut out[i], smooth, c.twist_mode)
+        } else {
+            orient_2d(mut out[i])
+        }
+    }
+    out
+}
+
+/// What the order of the polygons from left to right needs of each.
+@derive(Copy)
+struct Leftmost { list: u64, left: f32, turns: bool }
+
+/// Which cyclic splines are holes, and the direction 2D curves need so that a bevel faces out.
+priv fn find_holes(mut lists: Vec<BevList>, is_2d: bool) {
+    let sorted: Vec<Leftmost> = []
+    for i in 0..lists.len() {
+        let n = lists[i].points.len()
+        if n == 0 || !lists[i].cyclic { continue }
+        let at: u64 = 0
+        let min = lists[i].points[0].co.x
+        for k in 0..n {
+            if min > lists[i].points[k].co.x {
+                min = lists[i].points[k].co.x
+                at = k
+            }
+        }
+        let p1 = lists[i].points[at].co
+        let p0 = lists[i].points[if at == 0 { n - 1 } else { at - 1 }].co
+        let p2 = lists[i].points[if at == n - 1 { 0 } else { at + 1 }].co
+        let turn = (p1.x - p0.x) * (p0.y - p2.y) + (p0.y - p1.y) * (p0.x - p2.x)
+        sorted.push(Leftmost { list: i, left: min, turns: turn > 0.0 })
+    }
+    sorted.sort_by { a, b => if a.left > b.left { std.Ordering.Greater } else if a.left < b.left { std.Ordering.Less } else { std.Ordering.Equal } }
+    for a in 1..sorted.len() {
+        let inner = sorted[a].list
+        for back in 0..a {
+            let outer = sorted[a - 1 - back].list
+            if lists[outer].char_index == lists[inner].char_index && is_inside(lists[outer].points, lists[inner].points[0].co) {
+                lists[inner].hole = !lists[outer].hole
+                break
+            }
+        }
+    }
+    if !is_2d { return }
+    for s in sorted {
+        if lists[s.list].hole == s.turns {
+            lists[s.list].reversed = true
+            lists[s.list].points.reverse()
+        }
+    }
+}
+
+/// `bevelinside`: an odd number of edges on both sides of the point.
+priv fn is_inside(outer: [BevPoint], p: math.Vec3) -> bool {
+    let left: u64 = 0
+    let right: u64 = 0
+    let a = outer[outer.len() - 1].co
+    let far = p.x + 1000.0
+    for q in outer {
+        let b = q.co
+        let min = a.y
+        let max = b.y
+        if max < min {
+            min = max
+            max = a.y
+        }
+        if min != max && min <= p.y && max >= p.y {
+            // `cu_isectLL` with the line from `p` to a point 1000 to its right
+            let deler = (a.x - b.x) * (p.y - p.y) - (p.x - far) * (a.y - b.y)
+            if deler != 0.0 {
+                let lambda = -(((a.y - p.y) * (p.x - far) - (a.x - p.x) * (p.y - p.y)) / deler)
+                if lambda != 0.0 { if lambda * (b.x - a.x) + a.x < p.x { left += 1 } else { right += 1 } }
+            }
+        }
+        a = b
+    }
+    left & 1 == 1 && right & 1 == 1
+}
+
+/// `calc_bevel_sin_cos`: the direction to the side in a corner, longer the sharper it is.
+priv fn bevel_sin_cos(ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
+    let l1 = std.f32.sqrt(ax * ax + ay * ay)
+    let l2 = std.f32.sqrt(bx * bx + by * by)
+    if l1 == 0.0 { l1 = 1.0 }
+    if l2 == 0.0 { l2 = 1.0 }
+    let x1 = ax / l1
+    let y1 = ay / l1
+    let x2 = bx / l2
+    let y2 = by / l2
+    let t = x1 * x2 + y1 * y2
+    t = if t.abs() >= 1.0 { HALF_PI32 } else { curves.safe_acos(t) / 2.0 }
+    t = curves.sinf(t)
+    if t == 0.0 { t = 1.0 }
+    let x3 = x1 - x2
+    let y3 = y1 - y2
+    if x3 == 0.0 && y3 == 0.0 {
+        x3 = y1
+        y3 = -x1
+    } else {
+        let l = std.f32.sqrt(x3 * x3 + y3 * y3)
+        x3 /= l
+        y3 /= l
+    }
+    (-y3 / t, x3 / t)
+}
+
+priv fn corners_of_segment(mut p: Vec<BevPoint>) {
+    let x = p[1].co.x - p[0].co.x
+    let y = p[1].co.y - p[0].co.y
+    let (sina, cosa) = bevel_sin_cos(x, y, -x, -y)
+    for i in 0..2u64 {
+        p[i].sina = sina
+        p[i].cosa = cosa
+    }
+}
+
+/// `make_bevel_list_segment_3D`
+priv fn orient_segment(mut p: Vec<BevPoint>) {
+    let dir = curves.normalize_v3(curves.sub3(p[1].co, p[0].co)).0
+    for i in 0..2u64 {
+        p[i].dir = dir
+        p[i].quat = axis_angle_to_quat(dir, p[i].tilt).mul(curves.vec_to_quat(dir, 5, 1)).normalized()
+    }
+}
+
+/// `make_bevel_list_2D`
+priv fn orient_2d(mut list: BevList) {
+    let n = list.points.len()
+    for i in (if list.cyclic { 0u64 } else { 1 })..(if list.cyclic { n } else { n - 1 }) {
+        let a = list.points[if i == 0 { n - 1 } else { i - 1 }].co
+        let b = list.points[i].co
+        let c = list.points[if i == n - 1 { 0 } else { i + 1 }].co
+        let (sina, cosa) = bevel_sin_cos(b.x - a.x, b.y - a.y, b.x - c.x, b.y - c.y)
+        let dir = bisect3(a, b, c)
+        list.points[i].sina = sina
+        list.points[i].cosa = cosa
+        list.points[i].dir = dir
+        list.points[i].quat = curves.vec_to_quat(dir, 5, 1)
+    }
+    if list.cyclic { return }
+    for i in [0u64, n - 1] {
+        let dir = list.points[i].dir
+        let angle = curves.atan2f(dir.x, dir.y) - HALF_PI32
+        list.points[i].sina = curves.sinf(angle)
+        list.points[i].cosa = curves.cosf(angle)
+        list.points[i].quat = curves.vec_to_quat(dir, 5, 1)
+    }
+}
+
+/// `make_bevel_list_3D`
+priv fn orient_3d(mut list: BevList, smooth: i32, mode: TwistMode) {
+    bisect_directions(mut list)
+    match mode {
+        .Tangent => orient_tangent(mut list.points),
+        .Minimum => orient_minimum(mut list),
+        .ZUp => { for p in mut list.points { p.quat = curves.vec_to_quat(p.dir, 5, 1) } },
+    }
+    for _ in 0..std.num.max(0, smooth) { smooth_twist(mut list) }
+    for p in mut list.points { p.quat = axis_angle_to_quat(p.dir, p.tilt).mul(p.quat).normalized() }
+}
+
+/// `bevel_list_calc_bisect`: the ends of an open spline keep the direction of their handles.
+priv fn bisect_directions(mut list: BevList) {
+    let n = list.points.len()
+    for i in (if list.cyclic { 0u64 } else { 1 })..(if list.cyclic { n } else { n - 1 }) {
+        list.points[i].dir = bisect3(list.points[if i == 0 { n - 1 } else { i - 1 }].co, list.points[i].co,
+            list.points[if i == n - 1 { 0 } else { i + 1 }].co)
+    }
+    if list.cyclic { return }
+    if curves.is_zero3(list.points[0].dir) {
+        let (dir, l) = curves.normalize_v3(curves.sub3(list.points[1].co, list.points[0].co))
+        list.points[0].dir = if l == 0.0 { list.points[1].dir } else { dir }
+    }
+    if curves.is_zero3(list.points[n - 1].dir) {
+        let (dir, l) = curves.normalize_v3(curves.sub3(list.points[n - 1].co, list.points[n - 2].co))
+        list.points[n - 1].dir = if l == 0.0 { list.points[n - 2].dir } else { dir }
+    }
+}
+
+/// `minimum_twist_between_two_points`
+priv fn carry_twist(mut p: Vec<BevPoint>, to: u64, from: u64) {
+    let angle = curves.angle_normalized3(p[from].dir, p[to].dir)
+    p[to].quat = if angle > 0.0 {
+        axis_angle_to_quat(curves.cross3(p[from].dir, p[to].dir), angle).mul(p[from].quat)
+    } else {
+        p[from].quat
+    }
+}
+
+/// `make_bevel_list_3D_minimum_twist`. The walk starts at the last point, as in Blender.
+priv fn orient_minimum(mut list: BevList) {
+    let n = list.points.len()
+    let start: u64 = if list.cyclic { 1 } else { 2 }
+    for k in 0..n {
+        let i = (n - 1 + k) % n
+        if k < start {
+            list.points[i].quat = curves.vec_to_quat(list.points[i].dir, 5, 1)
+        } else {
+            carry_twist(mut list.points, i, (i + n - 1) % n)
+        }
+    }
+    if !list.cyclic {
+        carry_twist(mut list.points, 0, 1)
+        carry_twist(mut list.points, n - 1, n - 2)
+        return
+    }
+    // spread the angle that is left where the walk closes over the whole spline
+    let first = list.points[n - 1]
+    let last = list.points[n - 2]
+    let side = curves.v3(0.0, 1.0, 0.0)
+    let v1 = curves.normalize_v3(first.quat.apply(side)).0
+    let v2 = curves.normalize_v3(last.quat.apply(side)).0
+    v2 = axis_angle_to_quat(curves.cross3(last.dir, first.dir), curves.angle_normalized3(first.dir, last.dir)).apply(v2)
+    let angle = curves.angle_normalized3(v1, v2)
+    if curves.angle_normalized3(first.dir, curves.normalize_v3(curves.cross3(v1, v2)).0) < HALF_PI32 { angle = -angle }
+    for k in 0..n {
+        let i = (n - 1 + k) % n
+        let part = angle * (1.0 - (n - 1 - k).to_f32() / n.to_f32())
+        list.points[i].quat = axis_angle_to_quat(list.points[i].dir, part).mul(list.points[i].quat)
+    }
+}
+
+/// `make_bevel_list_3D_tangent`
+priv fn orient_tangent(mut p: Vec<BevPoint>) {
+    let n = p.len()
+    for k in 0..n {
+        let i = (n - 1 + k) % n
+        if curves.angle_normalized3(p[(i + n - 1) % n].tan, p[i].tan) > HALF_PI32 { p[i].tan = curves.neg3(p[i].tan) }
+    }
+    for q in mut p { q.tan = curves.normalize_v3(curves.cross3(curves.cross3(q.tan, q.dir), q.dir)).0 }
+    for q in mut p {
+        q.quat = tri_to_quat(curves.V3_ZERO, curves.normalize_v3(curves.cross3(q.tan, q.dir)).0, q.tan)
+    }
+}
+
+/// `bevel_list_smooth`, one round.
+priv fn smooth_twist(mut list: BevList) {
+    let n = list.points.len()
+    let first = if list.cyclic { n - 1 } else { 1 }
+    let count = if list.cyclic { n } else { n - 2 }
+    let before = list.points[first - 1].quat
+    for k in 0..count {
+        let i = (first + k) % n
+        let dir = list.points[i].dir
+        let q = before.slerp(list.points[(i + 1) % n].quat, 0.5).normalized()
+        let z = q.apply(curves.V3_UP)
+        let q2 = axis_angle_to_quat(curves.cross3(z, dir), curves.angle_normalized3(z, dir)).normalized()
+        before = list.points[i].quat
+        list.points[i].quat = before.slerp(q2.mul(q), 0.5).normalized()
+    }
+}
