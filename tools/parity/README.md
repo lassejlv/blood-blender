@@ -74,7 +74,7 @@ Your own driver is a Python function `name(case, writer)` that returns `{"NAME":
 
 ### The port's side
 
-A Blood program that gets `CASES.jsonl OUT` as its last two arguments and writes `OUT/results.jsonl`. `parity.port` does the reading and writing: see `examples/example.blood`, which answers for two features. Add `Dep { name: "parity" }` to your package. The program sees the questions and never Blender's answers.
+A Blood program that gets `CASES.jsonl OUT` as its last two arguments and writes `OUT/results.jsonl`. Add `Dep { name: "parity" }` to your package. Call `parity.port.serve_fn` with a named callback as in [../parity_example/main.blood](../parity_example/main.blood). It does the reading and writing. Blood 0.0.22 cannot specialize the closure form `serve` across packages. [examples/example.blood](examples/example.blood) shows how to answer for two features inside the parity package. The program sees the questions and never Blender's answers.
 
 A line is `{"id": .., "out": {"NAME": item}}` or `{"id": .., "error": ".."}`. An item has a `kind`:
 
