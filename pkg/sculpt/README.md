@@ -88,12 +88,48 @@ for undo; they are not standalone `.blend` data-blocks. Set the current
 accepts `image_name` and `pixels` (sRGB triples). For `brush.stencil_fit_image_aspect`
 use `set_stencil` to provide the image aspect, texture scale and repeats.
 
+## Brush assets
+
+`brush.asset_activate` accepts a document brush, an Essentials name such as
+`Brush/Clay Strips`, or `filepath` plus an optional brush name from an
+existing `.blend`. `active_settings(context)` returns the current preset
+with the edited size and strength. An otherwise default `sculpt.brush_stroke`
+uses this preset. Run Blender with `-b --factory-startup -P
+pkg/sculpt/essentials.py` to regenerate the bundled numeric settings and
+descriptions from its sculpt Essentials file. Textures and curves attached
+to Blender's assets are not bundled.
+
+`brush.asset_save_as`, `brush.asset_save`, `brush.asset_edit_metadata`,
+`brush.asset_load_preview`, `brush.asset_revert` and `brush.asset_delete`
+operate on the document library. An explicit `filepath` for Save, Save As
+or Edit Metadata exports a native brush `.blend` through `run_with_files`.
+Load Preview reads an image; the saved preview is RGBA with Blender's
+8-bit premultiplication. The writer exports the common sculpt parameters,
+not arbitrary sub-data-blocks. Catalog names are embedded but there is no
+external catalog index, online download or automatic library discovery.
+Delete never removes an external file.
+
 ## Verification
 
-Run `tools/parity/parity --from pkg/sculpt`. The brush oracle uses Blender
+Run `tools/parity/parity --from pkg/sculpt` on Linux with Blender 5.3.1,
+`xvfb-run`, `faketime` and `libfaketime`. The asset, metadata and paint
+curve oracles read Blender's DNA with the official v5.3.1
+`tools/modules/blendfile.py`. The loader looks under `~/blender-src` first,
+then `~/blender` (the status workflow verifies and installs just that module).
+
+Only the mask initialization oracle sets a child process's clock. Blender
+seeds `mask_init` with integer `steady_clock` seconds, and exposes no seed
+argument. The child checks that `time.monotonic()` equals the case seed
+before calling the operator. Both disconnected grids, all mask elements
+and both seeds are compared exactly for all three modes. `sculpt.optimize`
+is checked via Blender's geometry-update notification and the single-use
+tree invalidation in `rebuild_if_tagged`, with unchanged positions.
+
+The brush oracle uses Blender
 5.3.1 on a virtual display because `RegionView3D.update()` for the top-down
 view crashes in background mode. It compares all three coordinates of every vertex, including
 those outside the brush. The f32 comparisons allow `1e-6` absolute and relative
-for interpolation, normalization and screen-to-object conversion. Mode and
+for interpolation, normalization and screen-to-object conversion; some
+checks allow `2e-6` absolute for repeated conversions or integration. Mode and
 diameter comparisons are exact. To time one dab including the normal update
 and tree refit, run `blood bench pkg/sculpt/brush_bench.blood`.

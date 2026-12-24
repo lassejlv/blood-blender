@@ -20,6 +20,21 @@ def run(case, writer):
         bpy.ops.ed.undo_push(message="Initialize sculpt undo")
         bpy.ops.sculpt.sculptmode_toggle()
         settings = bpy.context.tool_settings.sculpt
+        if case["feature"] == "op.sculpt.sample_detail_size":
+            mode = case["props"]["mode"]
+            if mode == "DYNTOPO":
+                bpy.ops.sculpt.dynamic_topology_toggle()
+            region = bpy.context.region
+            xy = (region.x + region.width // 2, region.y + region.height // 2)
+
+            def read_detail():
+                return settings.constant_detail_resolution if mode == "DYNTOPO" else mesh.remesh_voxel_size
+
+            before = read_detail()
+            if bpy.ops.sculpt.sample_detail_size(mode=mode, location=xy) != {"FINISHED"}:
+                raise RuntimeError("Blender could not sample detail")
+            after = read_detail()
+            return {"out": {"detail": items.values([after], writer)}, "changed": before != after}
         if case["feature"] == "op.sculpt.symmetrize":
             mesh.vertices[0].co.z = 0.375
             mesh.update()

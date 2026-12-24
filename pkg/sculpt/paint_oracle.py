@@ -8,6 +8,9 @@ import bpy
 import drivers
 import items
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sculpt_oracle_support import blender_dna
+
 
 def snapshot_palette(p):
     active = list(p.colors).index(p.colors.active) if p.colors.active else -1
@@ -86,8 +89,7 @@ def run(case, writer):
 
 
 def curve_data(curve):
-    sys.path.insert(0, str(Path.home() / "blender-src/tools/modules"))
-    import blendfile
+    blendfile = blender_dna()
     with tempfile.TemporaryDirectory() as tmp:
         local = curve.copy()
         local.use_fake_user = True

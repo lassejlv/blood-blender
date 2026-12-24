@@ -64,6 +64,17 @@ def measure(case):
             p = location_3d_to_region_2d(region, rv, Vector(co))
             assert (p - Vector((200 + co[0] * 200, 200 + co[1] * 200))).length < 0.001
         props = case.get("props", {})
+        if case.get("feature") == "op.sculpt.set_pivot_position":
+            for i, v in enumerate(mesh.attributes[".sculpt_mask"].data):
+                v.value = i % 9 / 8
+            if bpy.ops.sculpt.set_pivot_position(**props) != {"FINISHED"}:
+                raise RuntimeError("Cannot set pivot")
+            # The pivot lives in SculptSession, not RNA. Vertex zero is unmasked.
+            # Scaling by 1.25 gives Q = P + (P - pivot) / 4.
+            point = mesh.vertices[0].co.copy()
+            bpy.ops.transform.resize(value=(1.25, 1.25, 1.25))
+            pivot = point + (point - mesh.vertices[0].co) * 4
+            return {"out": {"pivot": list(pivot)}, "changed": pivot.length > 0}
         if case["feature"] == "op.paintcurve.draw":
             brush = c.tool_settings.sculpt.brush
             brush.stroke_method = "CURVE"
@@ -122,7 +133,7 @@ def run(case, writer):
         data = json.loads(result.read_text())
     if case.get("trim"):
         return data
-    return {"out": {k: items.values(v, writer, 3 if k == "positions" else 1)
+    return {"out": {k: items.values(v, writer, 3 if k in ("positions", "pivot") else 1)
                     for k, v in data["out"].items()}, "changed": data["changed"]}
 
 
