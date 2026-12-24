@@ -133,6 +133,18 @@ check('grease pencil to curves',G+'GreasePencilToCurves',[dict(change('GreasePen
 AGAIN=shape('again',{'layers':[strokes('A',[3,2]),strokes('B',[2]),strokes('C',[4,2]),strokes('D',[3])],'attributes':{'weight':A('FLOAT','layer',[.5,2,-1,4]),'kind':A('INT','layer',[4,7,9,1])}})
 same=N('same',F+'IntegerMath',{'operation':'MODULO'},Value_001=2); ix=N('ix',G+'InputIndex')
 check('merge layers',G+'MergeLayers',[dict(change('MergeLayers',g,([sel] if s else [])+[same,ix],(S if s else [])+[['ix','Index','same','Value'],['same','Value','n','Group ID']],socket='Grease Pencil',Mode=m),inputs={'Geometry':g,'Mode':m}) for m in ('By Name','By Group ID') for g in (AGAIN,PENCIL) for s in (False,True)],T)
+# Files
+def from_file(node,path,out,**i): return {'interface':{'in':[],'out':GEO},'nodes':[N('n',G+node,Path=path,**i)],'links':[['n',out,'Group Output','Geometry']]}
+FM='./../formats/testdata/'
+check('import text',G+'ImportText',[{'interface':{'in':[],'out':[['H','NodeSocketInt'],['L','NodeSocketInt']]},'nodes':[N('n',G+'ImportText',Path=p),N('h',F+'HashValue',{'data_type':'STRING'}),N('l',F+'StringLength')],'links':[['n','String','h','Value'],['n','String','l','String'],['h','Hash','Group Output','H'],['l','Length','Group Output','L']]} for p in ('./files/note.txt','./files/table.csv')])
+check('import csv',G+'ImportCSV',[from_file('ImportCSV','./files/table.csv','Point Cloud'),from_file('ImportCSV','./files/semi.csv','Point Cloud',Delimiter=';'),from_file('ImportCSV','./files/semi.csv','Point Cloud')],T)
+check('import ply',G+'ImportPLY',[from_file('ImportPLY',FM+'ply/'+f,'Mesh') for f in ('text.ply','bent.ply','in/words.ply','in/points.ply','in/strips.ply','both.ply','uvs.ply','in/big.ply','in/splat.ply')],T)
+check('import stl',G+'ImportSTL',[from_file('ImportSTL',FM+'stl/'+f,'Mesh') for f in ('text.stl','in/odd.stl','plain.stl')],T)
+check('import obj',G+'ImportOBJ',[from_file('ImportOBJ',FM+'obj/'+f,'Instances') for f in ('plain.obj','full.obj','splines.obj','bits.obj','triangles.obj','in/colors.obj','in/curves.obj','in/names.obj','in/points.obj','in/materials.obj')],T)
+# The normals of this file point almost exactly against those of its faces. There the direction of the stored turn is noise, and Blender itself is off by 5e-4.
+turned=from_file('ImportPLY',FM+'ply/cut.ply','Mesh'); turned['nodes']+=[N('nn',G+'InputNormal'),N('st',G+'StoreNamedAttribute',{'data_type':'FLOAT_VECTOR','domain':'CORNER'},Name='normal')]
+turned['links']=[['n','Mesh','st','Geometry'],['nn','Normal','st','Value'],['st','Geometry','Group Output','Geometry']]; turned['attributes']=['normal','sharp_edge','Left side','Right']
+check('normals of a ply',G+'ImportPLY',[turned],(1e-3,0))
 
 def dump(checks):
     parts=[]

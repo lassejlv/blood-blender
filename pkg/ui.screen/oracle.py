@@ -92,6 +92,8 @@ def apply(case):
     _, group, name = case["feature"].split(".")
     op = getattr(getattr(bpy.ops, group), name)
     props = case.get("props", {}).copy()
+    if name == "append_activate":
+        props["filepath"] = str(Path(__file__).resolve().parents[1] / "blend_ops" / "fixtures" / props["filepath"])
     ox, oy, _, _ = bounds(ctx.screen)
     for key in ("cursor", "source_xy", "target_xy"):
         if key in props:

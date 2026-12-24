@@ -80,6 +80,13 @@ def edit(case, w):
     f.select = True
     if op == "samples_to_keys":
         f.convert_to_samples(1, 19)
+    if case.get("tools"):
+        scene.timeline_markers.clear()
+        scene.timeline_markers.new("One", frame=5).select = True
+        scene.timeline_markers.new("Two", frame=16).select = op == "select_column"
+        for i, k in enumerate(f.keyframe_points):
+            k.type = ("KEYFRAME", "EXTREME", "BREAKDOWN", "JITTER", "MOVING_HOLD", "GENERATED")[i % 6]
+        scene.frame_set(9)
     bpy.context.view_layer.update()
 
     def state():
@@ -97,6 +104,8 @@ def edit(case, w):
         return names, [scene.frame_current, *points], states, values
 
     with drivers.window_override("FCURVES" if editor == "graph" else "DOPESHEET"):
+        if case.get("tools") and editor == "graph":
+            bpy.context.space_data.cursor_position_y = 1.75
         if op in {"copy", "paste"}:
             if "FINISHED" not in getattr(bpy.ops, editor).copy():
                 raise ValueError("copy did not finish")
@@ -104,10 +113,16 @@ def edit(case, w):
             op = "paste"
         before = state()
         result = getattr(getattr(bpy.ops, editor), op)(**props)
-        if "FINISHED" not in result:
+        if "FINISHED" not in result and not (case.get("tools") and "CANCELLED" in result):
             raise ValueError(f"{op}: {result}")
         after = state()
+        if case.get("tools"):
+            scene.timeline_markers.clear()
+            if editor == "graph":
+                bpy.context.space_data.cursor_position_y = 0.0
     names, keys, states, values = after
-    return {"changed": before != after,
-            "out": {"channels": items.text(names), "keys": items.values(keys, w),
-                    "state": items.text(states), "values": items.values(values, w)}}
+    output = {"channels": items.text(names), "keys": items.values(keys, w),
+              "state": items.text(states), "values": items.values(values, w)}
+    if case.get("tools"):
+        output["status"] = items.text(sorted(result))
+    return {"changed": before != after, "out": output}
