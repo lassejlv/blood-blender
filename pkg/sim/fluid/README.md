@@ -18,7 +18,7 @@ A grid is a flat array, x fastest, then y, then z, with its size in a `Dim`. Vel
 
 ## How close it is
 
-Every function that the tests call gives **the same bits** as Blender's plugin on the same grids of 14 x 12 x 11 cells: difference 0, proven by a hash of the whole grid. That covers the pressure solve with Cholesky, with the multigrid built anew, with the multigrid kept from an earlier solve after cells changed, on open and closed domains, with fractional obstacles, moving obstacles, ghost fluid and surface tension.
+Every function that the tests call gives **the same bits** as Blender's plugin on the same grids of 14 x 12 x 11 cells: difference 0 in all 79 compared grids, proven by a hash of the whole grid (for the two changes of resolution, of every fifth slice). That covers the pressure solve with Cholesky, with the multigrid built anew, with the multigrid kept from an earlier solve after cells changed, on open and closed domains, with fractional obstacles, moving obstacles, ghost fluid and surface tension.
 
 Not compared with Blender: `splat`, `splat_mac`, `set_bound`, `safe_divide`, `join_max`, `max_of3` and `clamp_grid`, which are ported but no test calls. No whole frame of a domain has been compared yet, and larger grids only in speed.
 
