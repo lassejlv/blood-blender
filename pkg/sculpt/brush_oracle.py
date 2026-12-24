@@ -86,7 +86,10 @@ def measure(case):
             bpy.ops.sculpt.sculptmode_toggle()
             before = evaluated()
             bpy.ops.sculpt.sculptmode_toggle()
-        status = bpy.ops.sculpt.brush_stroke(stroke=samples, override_location=False, **props)
+        if case["feature"] == "op.sculpt.mesh_filter":
+            status = bpy.ops.sculpt.mesh_filter(**props)
+        else:
+            status = bpy.ops.sculpt.brush_stroke(stroke=samples, override_location=False, **props)
         if status != {"FINISHED"}:
             raise RuntimeError(str(status))
         if grid:
