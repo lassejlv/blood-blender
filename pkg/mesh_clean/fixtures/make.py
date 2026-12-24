@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Writes the cases of the parity checks: python3 make.py
+"""Writes the mesh and the cases of the parity checks: python3 make.py
 
-The meshes are those of ../mesh_select/fixtures and tools/parity/fixtures. The cases are random but
+painted.json has two UV maps and two color attributes. The other meshes are those of ../mesh_select/fixtures and tools/parity/fixtures. The cases are random but
 the same on every run.
 """
 import json
@@ -199,7 +199,58 @@ def thin(rng, case, size):
     return {"threshold": rng.choice((0.0001, 0.05, 0.15, 0.3))}
 
 
+PAINTED = "./fixtures/painted.json"
+
+
+def painted(rng):
+    with open(path(MARKS), encoding="utf-8") as f:
+        m = json.load(f)
+    n = m["face_offsets"][-1]
+    numbers = lambda size: [round(rng.random(), 4) for _ in range(n * size)]
+    m["attributes"]["Second"] = {"domain": "corner", "size": 2, "type": "FLOAT2", "data": numbers(2)}
+    for name in ("Paint", "Light"):
+        m["attributes"][name] = {"domain": "corner", "size": 4, "type": "FLOAT_COLOR", "data": numbers(4)}
+    with open(path(PAINTED), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(m, f, separators=(",", ":"))
+        f.write("\n")
+
+
+def shuffled(rng, case, size):
+    case["active_uv"], case["active_color"] = rng.choice(("UVMap", "Second")), rng.choice(("Paint", "Light"))
+    return {}
+
+
+def shuffled_ccw(rng, case, size):
+    shuffled(rng, case, size)
+    return {"use_ccw": rng.random() < 0.5}
+
+
+def smooth(rng, *_):
+    return {"factor": rng.choice((0.5, 1.0, -0.3)), "repeat": rng.randint(1, 5), **{k: rng.random() < 0.8 for k in ("xaxis", "yaxis", "zaxis")}}
+
+
+def flatten(rng, case, size):
+    if "faces" in case["select"]:
+        case["select"] = {k: some(rng, size["faces"]) if k == "faces" else [] for k in case["select"]}
+        case.pop("hide", None)
+    return {"factor": rng.choice((1.0, 0.5)), "repeat": rng.randint(1, 20)}
+
+
+def link(rng, case, size):
+    key = "verts"
+    case["may_cancel"] = True
+    if rng.random() < 0.7:
+        near = close(rng, size, case["mesh"])
+        case["select"][key] = sorted(rng.sample(near, 2)) if rng.random() < 0.6 else near
+        if rng.random() < 0.5:
+            case.pop("hide", None)
+    elif rng.random() < 0.5:
+        case["select"][key] = sorted(rng.sample(range(size[key]), 2))
+    return {}
+
+
 if __name__ == "__main__":
+    painted(random.Random(19))
     make("clear", 1, 40, MIXED, MODES, clear, FLAGS)
     make("sharp", 2, 50, MIXED, MODES, lambda rng, *_: {"clear": rng.random() < 0.5, "use_verts": rng.random() < 0.5}, FLAGS)
     make("shade", 3, 40, [*MIXED, MARKS, MARKS, MARKS], MODES, nothing, FLAGS)
@@ -218,3 +269,12 @@ if __name__ == "__main__":
     make("split", 16, 100, [*MIXED, RODS], [V, E, F], split)
     make("limited", 17, 140, [*MIXED, "fixture:grid", "fixture:ico_sphere"], [V, E, F, ("edges", "faces")], limited)
     make("thin", 18, 80, [*MIXED, "fixture:three_fins"], [V, E, F], thin)
+    MAPS = ["UVMap", "Second", "Paint", "Light"]
+    make("shuffled", 20, 16, [PAINTED], [E, F, ("edges", "faces")], shuffled, MAPS)
+    make("shuffled_ccw", 21, 24, [PAINTED], [F, ("edges", "faces")], shuffled_ccw, MAPS)
+    make("turned", 22, 30, MIXED, [F, ("edges", "faces")], nothing)
+    make("smooth", 23, 60, [*MIXED, RODS], MODES, smooth)
+    make("planar", 24, 50, [*MIXED, "fixture:concave"], [F, ("edges", "faces")], flatten)
+    make("link", 25, 200, [*MIXED, "fixture:grid", "fixture:uv_sphere", "fixture:concave"], [V, ("verts", "edges")], link)
+    make("concave", 26, 40, [PATCH, MARKS, "fixture:concave", CELLS], [F, V], nothing)
+    make("bent", 27, 50, [*MIXED, "fixture:concave"], [F, ("edges", "faces")], lambda rng, *_: {"angle_limit": rng.choice((0.02, 0.0873, 0.3, 1.0))})

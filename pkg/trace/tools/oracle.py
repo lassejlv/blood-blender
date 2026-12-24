@@ -41,6 +41,21 @@ def setup(name):
         scenes.fog_mis()
     elif name == "height":
         scenes.fog_height()
+    elif name == "worldfog":
+        s = x.reset(20, 14, 16)
+        x.add_camera((2.0, -4.0, 2.5), (0, 0, 0.5))
+        x.add("plane", x.diffuse((0.7, 0.6, 0.5)), size=15)
+        x.add_light("POINT", 80, at=(-0.4, -1.3, 2.2), shadow_soft_size=0.3)
+        s.world = x.fog(0.07, 0.04, 0.12, kind="world", sampling="EQUIANGULAR")
+        s.cycles.volume_biased = True
+        s.cycles.volume_bounces = 2
+        s.view_layers[0].cycles.use_pass_volume_direct = True
+        s.view_layers[0].cycles.use_pass_volume_indirect = True
+    elif name == "emitter":
+        s = x.reset(20, 14, 16)
+        x.add_camera((2.0, -4.0, 2.5), (0, 0, 0.5))
+        x.add("plane", x.diffuse((0.7, 0.6, 0.5)), size=15)
+        x.add("cube", x.emission((0.8, 0.4, 0.2), 4.0), at=(0.5, 0.2, 1.1), size=1.4)
     else:
         raise ValueError(name)
     bpy.context.view_layer.update()
@@ -53,8 +68,16 @@ def render(case, writer):
     s = bpy.context.scene
     bpy.context.preferences.view.show_developer_ui = True
     bpy.context.preferences.experimental.use_cycles_debug = True
-    target = s.render if case["feature"].startswith("setting.render.") else s.cycles
+    group = case["feature"].split(".")[1]
+    target = s.render if group == "render" else s.cycles
     key = case["feature"].split(".")[-1]
+    if group == "cycles_material":
+        target = s.objects["Cube"].data.materials[0].cycles
+    if group == "cycles_world":
+        target = s.world.cycles
+    if group == "cycles_layer":
+        target = s.view_layers[0].cycles
+        setattr(target, key, False)
     before, _ = x.render()
     setattr(target, key, case["props"][key])
     after, _ = x.render()
@@ -68,6 +91,6 @@ def render(case, writer):
 if __name__ == "__main__":
     folder = HERE.parent / "inputs"
     folder.mkdir(exist_ok=True)
-    for name in ("studio", "adaptive", "motion", "fog", "height"):
+    for name in ("studio", "adaptive", "motion", "fog", "height", "worldfog", "emitter"):
         setup(name)
         (folder / (name + ".scene")).write_text(x.scene_text())

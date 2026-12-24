@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Blender 5.3.1 sculpt.brush_stroke needs an initialized region and GPU context."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import traceback
+
+import bpy
+
+
+def measure(case):
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from mathutils import Vector
+
+    c = bpy.context
+    area = next(a for a in c.screen.areas if a.type == "VIEW_3D")
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    with c.temp_override(window=c.window, area=area, region=region):
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=16, y_subdivisions=16)
+        mesh = c.object.data
+        mesh.use_mirror_x = False
+        mesh.vertices[144].co.z = case.get("peak", 0.0)
+        mesh.update()
+        positions = lambda: [x for v in mesh.vertices for x in v.co]
+        before = positions()
+        bpy.ops.sculpt.sculptmode_toggle()
+        b = c.tool_settings.sculpt.brush
+        b.sculpt_brush_type = case["tool"]
+        b.use_unified_size = False
+        b.use_unified_strength = False
+        b.use_locked_size = "SCENE"
+        b.unprojected_size = 2 * case.get("radius", 0.5)
+        b.strength = case.get("strength", 0.5)
+        b.use_pressure_strength = True
+        b.use_pressure_size = False
+        b.use_accumulate = True
+        b.use_frontface = False
+        b.normal_radius_factor = 0.5
+        b.area_radius_factor = 0.5
+        b.hardness = case.get("hardness", 0.0)
+        b.crease_pinch_factor = 0.5
+        b.curve_distance_falloff_preset = case.get("falloff", "SMOOTH")
+        b.plane_offset = case.get("offset", 0.0)
+        b.plane_height = 1.0
+        b.plane_depth = 1.0
+        b.tip_scale_x = 1.0
+        b.tip_roundness = 1.0
+        rv = c.region_data
+        rv.view_rotation = (1, 0, 0, 0)
+        rv.view_location = (0, 0, 0)
+        rv.view_distance = 3
+        rv.view_perspective = "ORTHO"
+        rv.update()
+        samples = []
+        for i, (x, y, z, pressure) in enumerate(case["samples"]):
+            mouse = location_3d_to_region_2d(region, rv, Vector((x, y, z)))
+            samples.append(dict(name="", mouse=mouse, mouse_event=mouse, location=(x, y, z),
+                                pressure=pressure, time=i / 60, is_start=i == 0, size=70,
+                                x_tilt=0, y_tilt=0))
+        status = bpy.ops.sculpt.brush_stroke(stroke=samples, override_location=False,
+                                             mode=case.get("mode", "NORMAL"))
+        if status != {"FINISHED"}:
+            raise RuntimeError(str(status))
+        after = positions()
+        return {"positions": after, "changed": before != after}
+
+
+def run(case, writer):
+    import items
+    with tempfile.TemporaryDirectory() as tmp:
+        result = Path(tmp, "result.json")
+        command = [bpy.app.binary_path, "-t", "2", "--factory-startup", "--python-exit-code", "1",
+                   "-P", str(Path(__file__).resolve()), "--", json.dumps(case), str(result)]
+        if sys.platform == "linux":
+            command = ["xvfb-run", "-a", *command]
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env={**os.environ, "XDG_RUNTIME_DIR": tmp}, timeout=70)
+        if proc.returncode or not result.exists():
+            raise RuntimeError(proc.stdout.decode(errors="replace")[-800:])
+        data = json.loads(result.read_text())
+    return {"out": {"positions": items.values(data["positions"], writer, 3)}, "changed": data["changed"]}
+
+
+if __name__ == "__main__":
+    def tick():
+        try:
+            Path(sys.argv[-1]).write_text(json.dumps(measure(json.loads(sys.argv[-2]))))
+        except Exception:
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+
+    bpy.app.timers.register(tick, first_interval=0.4)
