@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Random curve and surface objects with random settings, for a larger check than the committed fixtures:
+"""Random curve objects with random settings, for a larger check than the committed fixtures:
 
     blender --background --factory-startup --python pkg/curves/tools/legacy_fuzz.py -- SEED COUNT
 
-writes fixtures/legacy_fuzz.txt, which is not committed.
+writes fixtures/legacy_fuzz.txt, which is not committed. Start Blender with -t 8: the order of the edges of a mesh
+with 1000 faces or more depends on the number of threads.
 """
 import os
 import random
@@ -52,6 +53,8 @@ for k in range(count):
     cu.twist_mode = r.choice(["Z_UP", "MINIMUM", "TANGENT"])
     cu.twist_smooth = r.choice([0, 0, 0.5, 2, 8])
     cu.use_radius = r.random() < 0.8
+    if r.random() < 0.4:
+        cu.fill_solver, cu.fill_rule = "CDT", r.choice(["EVEN_ODD", "NONZERO"])
     if r.random() < 0.5:
         cu.bevel_factor_start, cu.bevel_factor_end = rnd(2, 0, 1)
         if r.random() < 0.2: cu.bevel_factor_end = 1
