@@ -3,7 +3,7 @@
 
 A case has: objects, a list of
     {"name", "kind": "CURVE", "SURFACE", "FONT" or "META", "make": [[operator, props], ..], "splines": [..], "elements": [..],
-     "text": {..}, "data": {property: value, or "@object"}, "matrix": [16 numbers, row by row], "active": [spline, point],
+     "text": {..}, "data": {property: value, or "@object"}, "matrix": [16 numbers, row by row], "slots" and "slot": how many materials and which is active, "active": [spline, point],
      "modifiers": [[type, props], ..]}
 edit (whether they are in edit mode), before (operators that run first), feature, props, times, and show: whether the
 evaluated geometry is compared too. view is the rotation of the view as w, x, y, z. Without a feature that is an operator only the geometry is compared.
@@ -16,6 +16,7 @@ of the spline. A spline that make added is changed instead of being made.
 """
 import ctypes
 import json
+import os
 
 import bpy
 import numpy
@@ -149,6 +150,9 @@ def add(spec):
         for key, value in e.items():
             if key != "type":
                 setattr(new, key, value)
+    for i in range(spec.get("slots", 0)):
+        ob.data.materials.append(bpy.data.materials.new("Slot"))
+        ob.active_material_index = spec["slot"]
     if "text" in spec:
         set_text(ob.data, spec["text"])
     if "active" in spec:
@@ -172,7 +176,8 @@ def state(ob, w):
         out["body"] = items.text(data.body.split("\n"))
         out["format"] = items.values([getattr(f, k) for f in [*data.body_format, data.edit_format] for k in FORMAT], w, 6)
         out["boxes"] = items.values([x for b in data.text_boxes for x in (b.x, b.y, b.width, b.height)], w, 4)
-        out["cursor"] = items.values([private(data, k).value for k in ("pos", "selstart", "selend")] + [data.active_textbox], w)
+        out["cursor"] = items.values([private(data, k).value for k in ("pos", "selstart", "selend")] + [data.active_textbox, ob.active_material_index], w)
+        out["fonts"] = items.text([file_name(getattr(data, k)) for k in ("font", "font_bold", "font_italic", "font_bold_italic")])
         return out
     out["splines"] = items.values([x for s in data.splines for x in (TYPES.index(s.type), *(getattr(s, k) for k in SPLINE))], w, 16)
     rows = [[*p.handle_left, *p.co, *p.handle_right, p.tilt, p.weight_softbody, p.radius, p.select_left_handle, p.select_control_point,
@@ -186,11 +191,17 @@ def state(ob, w):
     return out
 
 
+def file_name(font):
+    """Which file a font comes from, or nothing for the font in the program."""
+    return "" if font is None or font.filepath == "<builtin>" else os.path.basename(font.filepath)
+
+
 def everything(w):
     names = sorted(ob.name for ob in bpy.data.objects)
     active = bpy.context.view_layer.objects.active
     out = {"scene": items.text(["%s %s" % (n, bpy.data.objects[n].data.name if bpy.data.objects[n].data else "") for n in names] +
-                               ["active " + (active.name if active else ""), "selected " + " ".join(sorted(o.name for o in bpy.context.selected_objects))])}
+                               ["active " + (active.name if active else ""), "selected " + " ".join(sorted(o.name for o in bpy.context.selected_objects))] +
+                               ["font %s %s" % (f.name, file_name(f)) for f in sorted(bpy.data.fonts, key=lambda f: f.name) if file_name(f)])}
     for name in names:
         for key, item in state(bpy.data.objects[name], w).items():
             out[name + " " + key] = item
@@ -211,6 +222,8 @@ def run(case, w):
         for spec in case["objects"]:
             for i, s in enumerate(spec.get("splines", ())):
                 spec["splines"][i] = {**shapes.get(s.pop("like", ""), {}), **s}
+    for font in [f for f in bpy.data.fonts if file_name(f)]:
+        bpy.data.fonts.remove(font)
     obs = [add(spec) for spec in case.get("objects", ())]
     by_name = {ob.name: ob for ob in obs}
     for ob, spec in zip(obs, case.get("objects", ())):
