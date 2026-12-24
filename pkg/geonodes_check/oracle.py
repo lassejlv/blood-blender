@@ -23,7 +23,8 @@ A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one
     {"instances": [geometry, ..], "handles": [0, 1, ..], "matrices": [[16 numbers, row by row], ..]}
 
 "scene" is what is there before the nodes: {"objects": {"a": {"geometry": .., "props": {"location": [1, 2, 3]}},
-"eye": {"camera": {"lens": 35}}}, "collections": {"c": {"objects": ["a"], "children": [], "props": {}}},
+"eye": {"camera": {"lens": 35}}},
+"skin": {"geometry": .., "data": {..}, "modifiers": [{"type": "CAST", "props": {"factor": 1}}]}}, "collections": {"c": {"objects": ["a"], "children": [], "props": {}}},
 "props": {"render.resolution_x": 640}}. A collection comes after those inside it.
 
 "inputs" and "props" are those of the group. What the group has no input for says which modes of the
@@ -114,7 +115,9 @@ def make_scene(case):
         drivers.add_object(name, data)
     for name, w in (spec.get("objects") or {}).items():
         put(bpy.data.objects[name], w.get("props") or {})
-        put(bpy.data.objects[name].data, w.get("camera") or {})
+        put(bpy.data.objects[name].data, w.get("camera") or w.get("data") or {})
+        for m in w.get("modifiers") or ():
+            items.set_props(bpy.data.objects[name].modifiers.new(m["type"], m["type"]), m.get("props"))
     for name, w in (spec.get("collections") or {}).items():
         made = bpy.data.collections.new(name)
         put(made, w.get("props") or {})
@@ -318,10 +321,15 @@ def modifier(case, w):
     """The Geometry Nodes modifier with the group of the case on an object.
 
     "geometry" is what the object holds. "values" sets inputs of the group by name, {"attribute": "a"}
-    for an attribute, and "store" gives the attributes that outputs become their names.
+    for an attribute, and "store" gives the attributes that outputs become their names. "on" is an object of
+    the "scene" to use in place of a new one.
     """
+    make_scene(case)
     group = make_group(case)
-    ob = drivers.add_object("subject", make_data(described(case["geometry"])))
+    if "on" in case:
+        ob = bpy.data.objects[case["on"]]
+    else:
+        ob = drivers.add_object("subject", make_data(described(case["geometry"])))
     m = ob.modifiers.new("m", "NODES")
     m.node_group = group
     items.set_props(m, case.get("props"))

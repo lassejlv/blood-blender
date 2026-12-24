@@ -193,6 +193,25 @@ check('interpolate curves', G + 'InterpolateCurves', [result(G + 'InterpolateCur
     for i, s in (({}, ()), ({'Max Neighbors': 1}, ()), ({'Max Neighbors': 2, **UPS}, ()), (GROUPS, ()), ({'Max Neighbors': 9, **GROUPS, **UPS}, [('Closest Index', I, 'CURVE'), ('Closest Weight', R, 'CURVE')]))], SOFT)
 check('curves to grease pencil', G + 'CurvesToGreasePencil', [result(G + 'CurvesToGreasePencil', {'Curves': g, **i}, None, 'Grease Pencil') for g in (POLY, MIXED, INSIDE, ALL, BARE) for i in ({}, {'Instances as Layers': False}, {'Selection': some(5)}, {'Selection': some(5), 'Instances as Layers': False}) if g != BARE or len(i) < 2], NEAR)  # Nothing is left of BARE, which cannot be read back.
 
+# --- on a surface ---------------------------------------------------------------------------------
+SIDE = 7
+sheet = [(i, j) for j in range(SIDE) for i in range(SIDE)]
+grid = [k for j in range(SIDE - 1) for i in range(SIDE - 1) for k in (j * SIDE + i, j * SIDE + i + 1, (j + 1) * SIDE + i + 1, (j + 1) * SIDE + i)]
+sides = [tuple(sorted((grid[f * 4 + k], grid[f * 4 + (k + 1) % 4]))) for f in range(len(grid) // 4) for k in range(4)]
+edges = sorted(set(sides))
+flat = [x for i, j in sheet for x in (i / 3 - 1, j / 3 - 1, round(.3 * math.sin(i) + .1 * j, 6))]
+SKIN = C.shape('skin', {'positions': flat, 'edges': [v for e in edges for v in e], 'face_offsets': list(range(0, len(grid) + 1, 4)), 'corner_verts': grid, 'corner_edges': [edges.index(e) for e in sides], 'attributes': {
+    'map': {'type': 'FLOAT2', 'domain': 'corner', 'size': 2, 'data': [x for v in grid for x in (round(sheet[v][0] / SIDE + .05, 6), round(sheet[v][1] / SIDE + .03 * math.sin(sheet[v][0]), 6))]},
+    'rest_position': {'type': V, 'domain': 'point', 'size': 3, 'data': flat}}})
+HAIR = C.shape('hair', {'curves': C.numbers(120, -1, 1), 'offsets': list(range(0, 41, 4)), 'attributes': {'surface_uv_coordinate': {'type': 'FLOAT2', 'domain': 'curve', 'size': 2, 'data': [round(rng.uniform(.1, .8), 6) for _ in range(18)] + [2, 2]}}})  # The last curve is attached nowhere.
+def grown(modifiers, hair={}, skin={}):
+    return {'interface': {'in': [['Curves', KIND['GEOMETRY']]], 'out': [['Curves', KIND['GEOMETRY']]]}, 'nodes': [node('n', G + 'DeformCurvesOnSurface')], 'links': [['Group Input', 'Curves', 'n', 'Curves'], ['n', 'Curves', 'Group Output', 'Curves']], 'on': 'hair',
+        'scene': {'objects': {'skin': {'geometry': SKIN, 'props': skin, 'modifiers': modifiers}, 'hair': {'geometry': HAIR, 'props': hair, 'data': {'surface': {'data': 'OBJECT', 'name': 'skin'}, 'surface_uv_map': 'map'}}}}}
+CAST = {'type': 'CAST', 'props': {'factor': .7}}
+TWIST = {'type': 'SIMPLE_DEFORM', 'props': {'deform_method': 'TWIST', 'angle': 1.2, 'deform_axis': 'Z'}}
+SPOT = {'location': [1, -.5, .3], 'rotation_euler': [.3, 1, -.4], 'scale': [1, 2, .7]}
+check('deform curves on surface', G + 'DeformCurvesOnSurface', [grown(*x) for x in (([],), ([CAST],), ([TWIST],), ([TWIST, CAST], SPOT), ([CAST], {}, SPOT), ([TWIST, {'type': 'TRIANGULATE'}], SPOT, {'location': [0, 0, 1]}))], SOFT, './../geonodes_check/oracle.py:modifier')
+
 # --- text -----------------------------------------------------------------------------------------
 def font(name, file):
     with open('pkg/curves/fixtures/fonts/' + file, 'rb') as f:
