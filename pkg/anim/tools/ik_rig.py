@@ -16,7 +16,7 @@ def add_object(name, data=None):
     return ob
 
 
-def build(parents, points, connected, rolls):
+def build(parents, points, connected, rolls, prefix="B"):
     """An armature object with bones B0, B1 .. from point pairs, parents first."""
     arm = bpy.data.armatures.new("Rig")
     ob = add_object("Rig", arm)
@@ -24,7 +24,7 @@ def build(parents, points, connected, rolls):
     bpy.ops.object.mode_set(mode="EDIT")
     made = []
     for i, (p, (head, tail)) in enumerate(zip(parents, points)):
-        b = arm.edit_bones.new("B%d" % i)
+        b = arm.edit_bones.new(prefix + str(i))
         b.head, b.tail, b.roll = head, tail, rolls[i]
         if p >= 0:
             b.parent = made[p]
@@ -34,7 +34,7 @@ def build(parents, points, connected, rolls):
     return ob
 
 
-def random_rig(rng, count, straight=False, branch=0.0, scale=1.0):
+def random_rig(rng, count, straight=False, branch=0.0, scale=1.0, prefix="B"):
     """Bones that carry on from each other; some start off the parent's tail, some branch."""
     parents, points, connected, rolls = [], [], [], []
     for i in range(count):
@@ -54,7 +54,7 @@ def random_rig(rng, count, straight=False, branch=0.0, scale=1.0):
         points.append((head, head + d * length))
         connected.append(joined)
         rolls.append(0.0 if straight else rng.uniform(-3, 3))
-    return build(parents, points, connected, rolls)
+    return build(parents, points, connected, rolls, prefix)
 
 
 def quat(rng, amount=1.0):
