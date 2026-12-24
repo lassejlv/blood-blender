@@ -74,7 +74,11 @@ Your own driver is a Python function `name(case, writer)` that returns `{"NAME":
 
 ### The port's side
 
-A Blood program that gets `CASES.jsonl OUT` as its last two arguments and writes `OUT/results.jsonl`. Add `Dep { name: "parity" }` to your package. Call `parity.port.serve_fn` with a named callback as in [../parity_example/main.blood](../parity_example/main.blood). It does the reading and writing. Blood 0.0.22 cannot specialize the closure form `serve` across packages. [examples/example.blood](examples/example.blood) shows how to answer for two features inside the parity package. The program sees the questions and never Blender's answers.
+A Blood program that gets `CASES.jsonl OUT` as its last two arguments and writes `OUT/results.jsonl`. The program sees the questions and never Blender's answers.
+
+Add `Dep { name: "parity" }` and **declare `entry: "deform.parity.main"`** (using your port's actual entry) in your [package.blood](../parity_example/package.blood) as well as in `parity.json`. Without a manifest entry, Blood 0.0.22 can report `[solve] unsupported generics` when the package becomes a dependency of `wired`, even when the build command names the entry explicitly.
+
+`parity.port.serve_fn` does the reading and writing with a [named callback](../parity_example/main.blood). The [two-feature example](examples/example.blood) uses the closure form `parity.port.serve` instead.
 
 A line is `{"id": .., "out": {"NAME": item}}` or `{"id": .., "error": ".."}`. An item has a `kind`:
 
