@@ -9,6 +9,9 @@ Blender's operators for objects, collections, scenes and markers, on the documen
 | `apply.blood` | applying and clearing transforms, moving origins |
 | `relations.blood` | parents, collections, single users, material slots |
 | `curve.blood` | joining curves |
+| `collections.blood` | collections, their instances and hiding them |
+| `scenes.blood` | scenes, view layers, light groups, AOVs and render views |
+| `markers.blood` | timeline markers |
 
 ## Checks
 
