@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender blenkernel/intern/constraint.cc: Armature, Action, Shrinkwrap and Geometry Attribute targets.
+namespace core
+
+priv fn armature_targets(g: Depsgraph, d: Doc, owner: Ptr, settings: Bag, indices: Map<str, i32>,
+    mut input: anim.ConstraintInput, mut link: anim.RigLink) {
+    for (key, v) in settings.values {
+        if key != "targets" { continue }
+        let .List(items) = v else { continue }
+        for item in items {
+            let .Some(.Ptr(target)) = item.field("target") else { continue }
+            let .Some(.Str(name)) = item.field("subtarget") else { continue }
+            if !d.main.objects.has(target) || name.is_empty() { continue }
+            let local = local_link(owner, target, indices, name)
+            if target == owner && local < 0 { continue }
+            let t = if local >= 0 { anim.ConstraintTarget {} } else { constraint_target(g, d, target, name) }
+            if local < 0 && t.bone.is_none() { continue }
+            if item.field("weight") is .Some(w) { t.weight = (w.as_f64() ?? 1.0).to_f32() }
+            input.targets.push(move t)
+            link.targets.push(local)
+        }
+    }
+}
+
+priv fn shrink_mesh(m: Mesh) -> anim.ConstraintData {
+    if m.positions.is_empty() || m.broken().is_some() { return .None }
+    let faces = geom.normals_calc_faces(m.positions, m.face_offsets, m.corner_verts)
+    let verts = geom.normals_calc_verts(m.positions, m.face_offsets, m.corner_verts, faces)
+    let mesh = anim.ConstraintMesh {
+        positions: [pose_xyz(v) for v in m.positions], face_normals: [pose_xyz(n) for n in faces], vert_normals: [pose_xyz(n) for n in verts],
+        corner_verts: m.corner_verts.clone(), edges: m.edges.clone(), corner_edges: m.corner_edges.clone(),
+        corner_tris: geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts),
+        tri_faces: geom.corner_tris_calc_face_indices(m.face_offsets), sharp_faces: (m.attribute<bool>("sharp_face") ?? []).to_vec(),
+    }
+    anim.constraint_mesh_prepare(mut mesh)
+    .Mesh(move mesh)
+}
+
+priv fn attribute_matrix(m: Mesh, k: anim.GeometryAttributeConstraint) -> anim.ConstraintData {
+    if k.sample_index < 0 { return .None }
+    let i = k.sample_index.to_u64()
+    if k.attribute_name == "position" && k.domain == .Point && k.data_type == .Vector && i < m.positions.len() {
+        return .Matrix(anim_matrix(math.Mat4.from_translation(m.positions[i])))
+    }
+    let .Some(at) = m.attribute_index(k.attribute_name) else { return .None }
+    let a = m.attributes.view_of()[at]
+    if !(a.domain == .Point && k.domain == .Point || a.domain == .Edge && k.domain == .Edge ||
+        a.domain == .Face && k.domain == .Face || a.domain == .Corner && k.domain == .FaceCorner) { return .None }
+    if k.data_type == .Vector && a.data is .FloatVector(v) && i < v.len() { return .Matrix(anim_matrix(math.Mat4.from_translation(v[i]))) }
+    if k.data_type == .Quaternion && a.data is .Quaternion(q) && i < q.len() {
+        return .Matrix(anim_matrix(math.Mat4.from_mat3_translation(quat_to_mat3(q[i]), math.Vec3.ZERO)))
+    }
+    if k.data_type == .Matrix && a.data is .Float4x4(ms) && i < ms.len() { return .Matrix(anim_matrix(ms[i])) }
+    .None
+}
+
+priv fn action_sample(d: Doc, settings: Bag, k: anim.ActionConstraint, time: f32, name: str, mode: RotationMode) -> anim.ConstraintData {
+    let id = Ptr.NONE
+    let slot: i32 = 0
+    for (key, v) in settings.values {
+        if key == "action" && v is .Ptr(p) { id = p }
+        if key == "action_slot_handle" && v is .Int(n) { slot = n.to_i32() }
+    }
+    let .Some(a) = d.main.actions.get(id) else { return .None }
+    if slot == 0 && a.data.slots.len() == 1 { slot = a.data.slots[0].handle }
+    let plan = a.data.plan(slot)
+    let values: Vec<f32> = Vec.filled(plan.channels.len(), 0.0)
+    let set: Vec<bool> = Vec.filled(values.len(), false)
+    a.data.evaluate(plan, time, mut values, mut set)
+    let bone = !name.is_empty() && !k.use_bone_object_action
+    let prefix = if bone { "pose.bones[${std.json.encode(name)}]." } else { "" }
+    let channel = PoseBone { rotation_mode: mode }
+    let object = Object { rotation_mode: mode }
+    for i in 0..values.len() {
+        let path = plan.channels[i].path
+        let index = plan.channels[i].index
+        if !set[i] || index < 0 || !path.starts_with(prefix) { continue }
+        let prop = path[prefix.len()..].clone()
+        if !(prop is "location" | "scale" | "rotation_quaternion" | "rotation_euler" | "rotation_axis_angle" |
+            "delta_location" | "delta_scale" | "delta_rotation_quaternion" | "delta_rotation_euler") { continue }
+        let steps: Vec<Step> = [.Name(prop), .Index(index.to_u64())]
+        if bone { Rna.rna_write(mut channel, steps, .Single(values[i])) catch { RnaError { .. } => continue } }
+        else { Rna.rna_write(mut object, steps, .Single(values[i])) catch { RnaError { .. } => continue } }
+    }
+    if bone { .Matrix(anim.channel_matrix(channel.channel(), false)) } else { .Matrix(anim_matrix(object.matrix_basis())) }
+}
+
+priv fn constraint_data(g: Depsgraph, d: Doc, target: Ptr, con: anim.Constraint, settings: Bag, name: str,
+    mode: RotationMode, mut input: anim.ConstraintInput) {
+    if con.kind is .Action(k) {
+        let matrix = if input.targets.is_empty() { anim_matrix(math.Mat4.IDENTITY) }
+            else { anim.constraint_target_matrix(input.targets[0], anim.ConstraintSpaces {}, con.target_space, con.head_tail, .Straight) }
+        input.data = action_sample(d, settings, k, anim.action_constraint_time(k, matrix), name, mode)
+    } else if con.kind is .Shrinkwrap(_) && g.mesh(d, target) is .Some(m) {
+        input.data = shrink_mesh(m)
+    } else if con.kind is .GeometryAttribute(k) && g.mesh(d, target) is .Some(m) {
+        input.data = attribute_matrix(m, k)
+    }
+}
