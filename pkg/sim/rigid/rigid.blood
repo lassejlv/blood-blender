@@ -23,12 +23,17 @@ pub enum CollisionShape { Box, Sphere, Capsule, Cylinder, Cone, ConvexHull, Mesh
 /// `RigidBodyOb` and what the solver needs of its object. The mesh is in the object's own space.
 /// The children of a `Compound` are bodies too, with `parent` set and their place in the parent
 /// in `matrix_local`; they move with it.
+///
+/// A convex hull and a mesh take their form from the mesh that Blender's "Source" chooses, and that
+/// is `positions`. The other shapes take their size from the object's final mesh whatever "Source"
+/// says: that is `bounds`, which can stay away when both are the same mesh.
 pub struct BodyInput {
     passive: bool = false
     shape: CollisionShape = .ConvexHull
     positions: Vec<math.Vec3>
     /// Three corners a triangle.
     tris: Vec<u32>
+    bounds: Option<Bounds> = .None
     matrix: math.Mat4
     parent: Option<u64> = .None
     matrix_local: math.Mat4 = math.Mat4.IDENTITY
@@ -53,6 +58,41 @@ pub struct BodyInput {
     lock_rotation: [bool; 3] = [false; 3]
 }
 
+/// `eRigidBodyCon_Type`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum ConstraintType { Point, Hinge, Slider, Generic, GenericSpring, Fixed, Piston, Motor }
+
+/// `RigidBodyCon`: ties the bodies `a` and `b` together at `matrix`, the place of the constraint's
+/// object. The arrays run along x, y and z, then around them. `Hinge` turns around z; `Slider`,
+/// `Piston` and `Motor` go along x.
+@derive(Copy)
+pub struct ConstraintInput {
+    kind: ConstraintType = .Point
+    a: u64
+    b: u64
+    matrix: math.Mat4
+    enabled: bool = true
+    disable_collisions: bool = true
+    use_breaking: bool = false
+    breaking_threshold: f32 = 10.0
+    use_override_solver_iterations: bool = false
+    solver_iterations: i32 = 10
+    use_limit: [bool; 6] = [false; 6]
+    lower: [f32; 6] = [-1.0, -1.0, -1.0, -0.7853982, -0.7853982, -0.7853982]
+    upper: [f32; 6] = [1.0, 1.0, 1.0, 0.7853982, 0.7853982, 0.7853982]
+    use_spring: [bool; 6] = [false; 6]
+    stiffness: [f32; 6] = [10.0; 6]
+    damping: [f32; 6] = [0.5; 6]
+    /// The older springs, `SPRING1`.
+    use_old_springs: bool = false
+    use_motor_lin: bool = false
+    use_motor_ang: bool = false
+    motor_lin_target_velocity: f32 = 1.0
+    motor_lin_max_impulse: f32 = 1.0
+    motor_ang_target_velocity: f32 = 1.0
+    motor_ang_max_impulse: f32 = 1.0
+}
+
 /// What a scene cannot be.
 @derive(Copy, Eq, Show)
 pub enum Refused {
@@ -60,6 +100,8 @@ pub enum Refused {
     Body(u64),
     /// The parent of this body is itself, comes from nowhere, or leads back to it.
     Parent(u64),
+    /// A number that is not finite, or a body that is not there, in this constraint.
+    Constraint(u64),
     Settings,
     /// `matrices` or `deformed` do not fit the bodies.
     Frame,
@@ -73,11 +115,11 @@ pub struct Frame {
     /// New corners for bodies with `use_deform`.
     deformed: [Deformed]
 }
-pub struct Deformed { body: u64, positions: [math.Vec3] }
+pub struct Deformed { body: u64, positions: [math.Vec3], bounds: Option<Bounds> = .None }
 
 struct Owner { input: BodyInput, shape: i32, margin: f32 }
 
-pub struct Rigid { settings: Settings, owners: Vec<Owner>, world: World }
+pub struct Rigid { settings: Settings, owners: Vec<Owner>, ties: Vec<i32>, world: World }
 
 fn BodyInput.is_sound(b: BodyInput) -> bool {
     for p in b.positions { if !p.is_finite() { return false } }
@@ -85,6 +127,7 @@ fn BodyInput.is_sound(b: BodyInput) -> bool {
     for x in [b.mass, b.friction, b.restitution, b.margin, b.linear_damping, b.angular_damping, b.linear_sleep, b.angular_sleep] {
         if !std.f32.is_finite(x) { return false }
     }
+    if b.bounds is .Some(x) { if !x.is_finite() { return false } }
     b.tris.len() % 3 == 0 && b.mass >= 0.0 && b.margin >= 0.0 && b.matrix.is_finite() && b.matrix_local.is_finite()
 }
 
@@ -94,7 +137,7 @@ fn Settings.is_sound(s: Settings) -> bool {
 }
 
 /// Builds the world as Blender does on the second frame, with every body where its matrix says.
-pub fn Rigid.new(settings: Settings, move bodies: Vec<BodyInput>) -> Rigid fails { Refused } {
+pub fn Rigid.new(settings: Settings, move bodies: Vec<BodyInput>, constraints: [ConstraintInput]) -> Rigid fails { Refused } {
     if !settings.is_sound() { fail .Settings }
     for i in 0..bodies.len() {
         if !bodies[i].is_sound() { fail .Body(i) }
@@ -105,7 +148,8 @@ pub fn Rigid.new(settings: Settings, move bodies: Vec<BodyInput>) -> Rigid fails
             at = up
         }
     }
-    let r = Rigid { settings, owners: [], world: World.new() }
+    for i in 0..constraints.len() { if !constraints[i].is_sound(bodies.len()) { fail .Constraint(i) } }
+    let r = Rigid { settings, owners: [], ties: [], world: World.new() }
     r.world.solving.iterations = settings.solver_iterations
     r.world.solving.split = settings.use_split_impulse
     r.world.set_gravity(wide(settings.gravity))
@@ -115,7 +159,87 @@ pub fn Rigid.new(settings: Settings, move bodies: Vec<BodyInput>) -> Rigid fails
         if !r.rides(i) { r.add_body(i) }
     }
     for i in 0..r.owners.len() { r.resize(i, r.owners[i].input.matrix) }
+    for c in constraints {
+        if r.rides(c.a) || r.rides(c.b) {
+            r.ties.push(-1)
+        } else {
+            r.ties.push(r.world.joints.len().to_i32())
+            r.world.joints.push(r.tie(c))
+            if c.disable_collisions { r.world.apart.insert(pair_key(c.a.to_u32(), c.b.to_u32())) }
+        }
+    }
     r
+}
+
+fn ConstraintInput.is_sound(c: ConstraintInput, bodies: u64) -> bool {
+    for i in 0..6u64 {
+        for x in [c.lower[i], c.upper[i], c.stiffness[i], c.damping[i]] { if !std.f32.is_finite(x) { return false } }
+    }
+    for x in [c.breaking_threshold, c.motor_lin_target_velocity, c.motor_lin_max_impulse, c.motor_ang_target_velocity, c.motor_ang_max_impulse] {
+        if !std.f32.is_finite(x) { return false }
+    }
+    c.a < bodies && c.b < bodies && c.matrix.is_finite()
+}
+
+/// `rigidbody_validate_sim_constraint`.
+fn Rigid.tie(r: Rigid, c: ConstraintInput) -> Joint {
+    let kind: Tie = match c.kind {
+        .Point => .Point,
+        .Hinge => .Hinge,
+        .Slider | .Piston => .Slider,
+        .Generic | .Motor => .Free,
+        .GenericSpring => if c.use_old_springs { .Spring } else { .Spring2 },
+        .Fixed => .Spring2,
+    }
+    let j = new_joint(kind, c.a.to_u32(), c.b.to_u32())
+    let place = place_of(c.matrix)
+    let a = r.world.bodies[c.a]
+    let b = r.world.bodies[c.b]
+    let pivot = xf_of(place.loc, place.rot)
+    if kind == .Point {
+        j.frame_a.o = a.xf.inverse().point(pivot.o)
+        j.frame_b.o = b.xf.inverse().point(pivot.o)
+    } else {
+        j.frame_a = a.xf.inverse().mul(pivot)
+        j.frame_b = b.xf.inverse().mul(pivot)
+    }
+    for i in 0..6u64 {
+        let used = match c.kind {
+            .Hinge => i == 5,
+            .Slider => i == 0,
+            .Piston => i == 0 || i == 3,
+            .Generic | .GenericSpring => true,
+            .Point | .Fixed | .Motor => false,
+        }
+        let on = used && c.use_limit[i]
+        j.limits[i].lo = if on { c.lower[i].to_f64() } else { 0.0 }
+        j.limits[i].hi = if on { c.upper[i].to_f64() } else if c.kind == .Fixed || (c.kind == .Slider && i == 3) { 0.0 } else { -1.0 }
+        if i >= 3 && kind != .Hinge {
+            j.limits[i].lo = wrap_angle(j.limits[i].lo)
+            j.limits[i].hi = wrap_angle(j.limits[i].hi)
+        }
+        if c.kind == .GenericSpring {
+            j.limits[i].spring = c.use_spring[i]
+            j.limits[i].motor = c.use_spring[i]
+            j.limits[i].stiffness = c.stiffness[i].to_f64()
+            let d = c.damping[i]
+            if c.use_old_springs { d = if d > 1.0 { 0.0 } else { 1.0 - d } }
+            j.limits[i].damping = d.to_f64()
+        }
+    }
+    if c.kind == .Motor {
+        j.limits[0].motor = c.use_motor_lin
+        j.limits[0].target = c.motor_lin_target_velocity.to_f64()
+        j.limits[0].max_force = c.motor_lin_max_impulse.to_f64()
+        j.limits[3].motor = c.use_motor_ang
+        j.limits[3].target = c.motor_ang_target_velocity.to_f64()
+        j.limits[3].max_force = c.motor_ang_max_impulse.to_f64()
+    }
+    if c.kind == .GenericSpring { j.settle(a, b) }
+    j.enabled = c.enabled
+    if c.use_breaking { j.threshold = c.breaking_threshold.to_f64() }
+    if c.use_override_solver_iterations { j.rounds = c.solver_iterations }
+    j
 }
 
 /// Whether the body is a part of its parent's shape.
@@ -130,13 +254,8 @@ fn Owner.reach(o: Owner) -> f32 {
 
 /// `rigidbody_validate_sim_shape_helper`.
 fn Rigid.make_shape(mut r: Rigid, i: u64) -> u64 {
-    let lo = math.Vec3 { x: sim.vec.FLT_MAX, y: sim.vec.FLT_MAX, z: sim.vec.FLT_MAX }
-    let hi = lo.neg()
-    for p in r.owners[i].input.positions {
-        lo = math.Vec3 { x: sim.vec.min(lo.x, p.x), y: sim.vec.min(lo.y, p.y), z: sim.vec.min(lo.z, p.z) }
-        hi = math.Vec3 { x: sim.vec.max(hi.x, p.x), y: sim.vec.max(hi.y, p.y), z: sim.vec.max(hi.z, p.z) }
-    }
-    let half = if r.owners[i].input.positions.is_empty() { math.Vec3.splat(0.5) } else { hi.sub(lo).scale(0.5) }
+    let b = r.owners[i].input.bounds ?? bounds_of(r.owners[i].input.positions)
+    let half = b.hi.sub(b.lo).scale(0.5)
     let kind = r.owners[i].input.shape
     let radius = sim.vec.max(half.x, half.y)
     if kind == .Sphere { radius = sim.vec.max(radius, half.z) }
@@ -226,7 +345,7 @@ fn Rigid.resize(mut r: Rigid, i: u64, m: math.Mat4) {
 }
 
 /// `RB_shape_trimesh_update`.
-fn Rigid.reshape(mut r: Rigid, i: u64, positions: [math.Vec3]) {
+fn Rigid.reshape(mut r: Rigid, i: u64, positions: [math.Vec3], bounds: Option<Bounds>) {
     let at = r.owners[i].shape
     if at < 0 { return }
     let k = at.to_u64()
@@ -238,6 +357,10 @@ fn Rigid.reshape(mut r: Rigid, i: u64, positions: [math.Vec3]) {
         r.world.shapes[k].points[j] = p
         lo = lo.lower(p)
         hi = hi.upper(p)
+    }
+    if bounds is .Some(b) {
+        lo = wide(b.lo)
+        hi = wide(b.hi)
     }
     if r.world.shapes[k].kind == .Mesh { r.world.shapes[k].refit(lo, hi) } else { r.world.shapes[k].measure_grid() }
 }
@@ -257,7 +380,7 @@ pub fn Rigid.step(mut r: Rigid, frame: Frame, force: (u64, math.Vec3, math.Vec3)
     let paths = r.paths(frame.matrices)
     r.world.set_gravity(wide(s.gravity))
     for i in 0..r.owners.len() {
-        for d in frame.deformed { if d.body == i { r.reshape(i, d.positions) } }
+        for d in frame.deformed { if d.body == i { r.reshape(i, d.positions, d.bounds) } }
         r.resize(i, frame.matrices[i])
     }
     let part: f32 = 1.0 / s.substeps_per_frame.to_f32()
@@ -282,6 +405,7 @@ fn Rigid.check_frame(r: Rigid, frame: Frame) fails { Refused } {
         if d.body >= r.owners.len() || d.positions.len() != r.owners[d.body].input.positions.len() { fail .Frame }
         if !r.owners[d.body].input.use_deform { fail .Frame }
         for p in d.positions { if !p.is_finite() { fail .Frame } }
+        if d.bounds is .Some(b) { if !b.is_finite() { fail .Frame } }
     }
 }
 
@@ -329,3 +453,6 @@ pub fn Rigid.is_asleep(r: Rigid, i: u64) -> bool { r.world.bodies[i].activity ==
 
 pub fn Rigid.velocity(r: Rigid, i: u64) -> math.Vec3 { r.world.bodies[i].lin.narrow() }
 pub fn Rigid.angular_velocity(r: Rigid, i: u64) -> math.Vec3 { r.world.bodies[i].ang.narrow() }
+
+/// Whether the constraint `i` still holds: one that is switched off or has broken does not.
+pub fn Rigid.is_holding(r: Rigid, i: u64) -> bool { r.ties[i] >= 0 && r.world.joints[r.ties[i].to_u64()].enabled }
