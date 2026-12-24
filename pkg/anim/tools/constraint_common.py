@@ -198,6 +198,8 @@ def learn_defaults(ob):
 
 def settings(con, everything=False):
     s = {"type": con.type, "set": props(con, everything)}
+    if con.type == "ACTION":
+        s["set"]["mix_mode"] = con.mix_mode  # its default is another one on bones
     for key, first in (("name", None), ("mute", False), ("influence", 1.0), ("owner_space", "WORLD"), ("target_space", "WORLD")):
         if key == "name" and not everything:
             continue
