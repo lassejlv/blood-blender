@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/blenkernel/intern/colortools.cc (CurveMapping, CurveMap),
+// with BKE_curve_correct_bezpart and BKE_curve_forward_diff_bezier of blenkernel/intern/curve.cc.
+
+namespace pixels.curve
+
+priv const RESOLUTION: u64 = 32
+priv const TABLE: u64 = 256
+
+/// How the curve passes through a point.
+@derive(Copy, Eq, Show)
+pub enum Handle { Auto, AutoClamped, Vector }
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+    pub handle: Handle = .Auto
+    pub selected: bool = false
+    pub active: bool = false
+}
+
+/// What the curve does beyond its first and last point.
+@derive(Copy, Eq, Show)
+pub enum Extend { Horizontal, Extrapolated }
+
+/// Filmlike keeps the hue: it uses only the combined curve, on the largest and smallest channel.
+@derive(Copy, Eq, Show)
+pub enum Tone { Standard, Filmlike }
+
+@derive(Copy, Eq, Show)
+pub enum Preset { Line, Sharp, Smooth, Max, Mid8, Round, Root, Gauss, Bell, ConstantMedian }
+
+/// CurveMapSlopeType: `Both` is a preset mirrored around the middle.
+@derive(Copy, Eq, Show)
+pub enum Slope { Negative, Positive, Both }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub xmin: f32, pub ymin: f32, pub xmax: f32, pub ymax: f32 }
+
+/// One curve: its points, and the table that `Mapping.update` makes from them.
+@derive(Eq, Show)
+pub struct Curve {
+    pub points: Vec<Point>
+    /// The handle type of points that are added.
+    pub handle: Handle
+    /// 257 heights at equal distances from `min` to `max`.
+    pub table: Vec<f32>
+    pub min: f32
+    pub max: f32
+    /// Table steps in one unit of x.
+    pub range: f32
+    /// The x of the last entry, which may differ from `max` in the last bit.
+    pub last: f32
+    /// The directions in which the curve goes on beyond its ends.
+    pub ext_in: (f32, f32)
+    pub ext_out: (f32, f32)
+}
+
+/// A curve for one value, a vector, a hue, or a colour. For a colour: red, green, blue, combined.
+///
+///     let m = pixels.curve.Mapping.rgb()
+///     m.curves[3].insert(0.3, 0.6)
+///     m.update()
+///     let y = m.evaluate(3, 0.5)
+@derive(Eq, Show)
+pub struct Mapping {
+    pub curves: Vec<Curve>
+    pub clip: Rect
+    pub use_clip: bool
+    pub extend: Extend
+    /// The two ends meet, for hues.
+    pub wrap: bool
+    pub tone: Tone
+    pub black: [f32; 3]
+    pub white: [f32; 3]
+    /// One over the distance from black to white: `set_levels` keeps it.
+    pub scale: [f32; 3]
+}
+
+pub const NO_BLACK: [f32; 3] = [0.0, 0.0, 0.0]
+pub const NO_WHITE: [f32; 3] = [1.0, 1.0, 1.0]
+
+/// BKE_curvemapping_add: `count` straight lines from (x0, y0) to (x1, y1).
+pub fn Mapping.new(count: u64, x0: f32, y0: f32, x1: f32, y1: f32) -> Mapping {
+    let curves: Vec<Curve> = Vec.with_capacity(count)
+    for _ in 0..count { curves.push(Curve.of([Point { x: x0, y: y0 }, Point { x: x1, y: y1 }])) }
+    let m = Mapping {
+        curves: move curves,
+        clip: Rect { xmin: std.f32.min(x0, x1), ymin: std.f32.min(y0, y1), xmax: std.f32.max(x0, x1), ymax: std.f32.max(y0, y1) },
+        use_clip: true, extend: .Extrapolated, wrap: false, tone: .Standard,
+        black: NO_BLACK, white: NO_WHITE, scale: NO_WHITE,
+    }
+    m.update()
+    m
+}
+
+/// The curves of a new RGB Curves node and of the colour management of a scene.
+pub fn Mapping.rgb() -> Mapping { Mapping.new(4, 0.0, 0.0, 1.0, 1.0) }
+
+/// The curve of a new Float Curve or Time Curve node.
+pub fn Mapping.value() -> Mapping { Mapping.new(1, 0.0, 0.0, 1.0, 1.0) }
+
+/// The curves of a new Vector Curves node.
+pub fn Mapping.vector() -> Mapping { Mapping.new(3, 0.0 - 1.0, 0.0 - 1.0, 1.0, 1.0) }
+
+/// The curves of a new Hue Correct node: hue, saturation and value over the hue.
+pub fn Mapping.hue() -> Mapping {
+    let m = Mapping.new(3, 0.0, 0.0, 1.0, 1.0)
+    m.wrap = true
+    for i in 0..3 { m.reset(i, .Mid8, .Positive) }
+    m
+}
+
+/// A curve without a table yet: `Mapping.update` makes it.
+pub fn Curve.of(points: [Point]) -> Curve {
+    let own: Vec<Point> = Vec.with_capacity(points.len())
+    for p in points { own.push(p) }
+    Curve {
+        points: move own, handle: .Auto, table: Vec.filled(TABLE + 1, 0.0),
+        min: 0.0, max: 0.0, range: 0.0, last: 0.0, ext_in: (0.0, 0.0), ext_out: (0.0, 0.0),
+    }
+}
+
+/// BKE_curvemap_insert: adds a point in its place and selects it alone. Gives its index.
+pub fn Curve.insert(mut c: Curve, x: f32, y: f32) -> u64 {
+    let at = c.points.len()
+    for i in 0..c.points.len() {
+        if x < c.points[i].x {
+            at = i
+            break
+        }
+    }
+    for p in mut c.points {
+        p.selected = false
+        p.active = false
+    }
+    let handle = c.handle
+    c.points.push(Point { x, y, handle, selected: true })
+    let i = c.points.len() - 1
+    while i > at {
+        c.points.swap(i, i - 1)
+        i -= 1
+    }
+    at
+}
+
+/// BKE_curvemap_remove_point: false when only two points are left.
+pub fn Curve.remove(mut c: Curve, at: u64) -> bool {
+    if c.points.len() <= 2 || at >= c.points.len() { return false }
+    let kept: Vec<Point> = Vec.with_capacity(c.points.len())
+    for i in 0..c.points.len() { if i != at { kept.push(c.points[i]) } }
+    c.points = move kept
+    true
+}
+
+/// BKE_curvemap_reset: the points of a preset. Makes the table again.
+pub fn Mapping.reset(mut m: Mapping, index: u64, preset: Preset, slope: Slope) {
+    let handle = m.curves[index].handle
+    let points = preset_points(preset, slope, m.clip, handle)
+    m.curves[index].points = move points
+    m.update_curve(index)
+}
+
+priv fn preset_points(preset: Preset, slope: Slope, clip: Rect, handle: Handle) -> Vec<Point> {
+    let xy: Vec<(f32, f32)> = match preset {
+        .Line => [(clip.xmin, clip.ymax), (clip.xmax, clip.ymin)],
+        .ConstantMedian => [(clip.xmin, (clip.ymin + clip.ymax) / 2.0), (clip.xmax, (clip.ymin + clip.ymax) / 2.0)],
+        .Sharp => [(0.0, 1.0), (0.25, 0.5625), (0.5, 0.25), (0.75, 0.0625), (1.0, 0.0)],
+        .Smooth => [(0.0, 1.0), (0.12, 0.96), (0.25, 0.84), (0.42, 0.62), (0.58, 0.38), (0.75, 0.16), (0.88, 0.04), (1.0, 0.0)],
+        .Max => [(0.0, 1.0), (1.0, 1.0)],
+        .Mid8 => [(0.0, 0.5), (0.125, 0.5), (0.25, 0.5), (0.375, 0.5), (0.5, 0.5), (0.625, 0.5), (0.75, 0.5), (0.875, 0.5)],
+        .Round => [(0.0, 1.0), (0.5, 0.866), (0.6765, 0.7364), (0.8582, 0.5133), (0.967, 0.2547), (1.0, 0.0)],
+        .Root => [(0.0, 1.0), (0.25, 0.866), (0.5, 0.707), (0.75, 0.5), (0.9375, 0.25), (1.0, 0.0)],
+        .Gauss => [(0.0, 0.025), (0.16, 0.135), (0.298, 0.36), (0.5, 1.0), (0.7, 0.36), (0.84, 0.135), (1.0, 0.025)],
+        .Bell => [(0.0, 0.025), (0.5, 1.0), (1.0, 0.025)],
+    }
+    let n = xy.len()
+    let points: Vec<Point> = Vec.with_capacity(n * 2)
+    for p in xy { points.push(Point { x: p.0, y: p.1, handle }) }
+    if slope is .Both && preset is .Line | .Sharp | .Root {
+        points[0].handle = .Vector
+        points[n - 1].handle = .Vector
+    }
+    match slope {
+        .Negative => {},
+        .Positive => {
+            if preset is .Line | .ConstantMedian {
+                points[0].y = xy[1].1
+                points[1].y = xy[0].1
+            } else if !(preset is .Mid8) {
+                for i in 0..n {
+                    points[i].x = 1.0 - xy[n - 1 - i].0
+                    points[i].y = xy[n - 1 - i].1
+                }
+            }
+        },
+        .Both => {
+            let half = std.mem.take(mut points)
+            for i in 0..n { points.push(Point { x: (1.0 - xy[n - 1 - i].0) * 0.5, ..half[n - 1 - i] }) }
+            for i in 1..n { points.push(Point { x: 0.5 + xy[i].0 * 0.5, ..half[i] }) }
+        },
+    }
+    points
+}
+
+/// BKE_curvemapping_set_black_white: the colours that become black and white.
+pub fn Mapping.set_levels(mut m: Mapping, black: [f32; 3], white: [f32; 3]) {
+    m.black = black
+    m.white = white
+    m.scale = level_scale(black, white)
+}
+
+/// BKE_curvemapping_set_black_white_ex
+@inline
+pub fn level_scale(black: [f32; 3], white: [f32; 3]) -> [f32; 3] {
+    [1.0 / std.f32.max(white[0] - black[0], 0.00001), 1.0 / std.f32.max(white[1] - black[1], 0.00001),
+        1.0 / std.f32.max(white[2] - black[2], 0.00001)]
+}
+
+/// BKE_curvemapping_changed_all: sorts the points and makes the tables. Call it after any change to
+/// the points, the clip rectangle, `extend` or `wrap`.
+pub fn Mapping.update(mut m: Mapping) {
+    for i in 0..m.curves.len() { m.update_curve(i) }
+}
+
+/// The same for one curve.
+pub fn Mapping.update_curve(mut m: Mapping, index: u64) {
+    if m.use_clip { clamp_selected(mut m.curves[index].points, m.clip) }
+    m.curves[index].points.sort_by { a, b => order(a.x, b.x) }
+    make_table(mut m.curves[index], m.clip, m.extend, m.wrap)
+}
+
+/// BKE_curvemapping_changed with `rem_doubles`, which the interface asks for after a drag: joins the
+/// first two points that are closer than a hundredth of the width.
+pub fn Mapping.remove_double(mut m: Mapping, index: u64) {
+    m.update_curve(index)
+    let near = 0.01 * (m.clip.xmax - m.clip.xmin)
+    let n = m.curves[index].points.len()
+    if n <= 2 { return }
+    for i in 0..n - 1 {
+        let a = m.curves[index].points[i]
+        let b = m.curves[index].points[i + 1]
+        if ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt() >= near { continue }
+        let (gone, kept) = if i == 0 { (i + 1, i) } else { (i, i + 1) }
+        m.curves[index].points[kept].selected = a.selected || b.selected
+        m.curves[index].points[kept].active = a.active || b.active
+        let _ = m.curves[index].remove(gone)
+        m.update_curve(index)
+        return
+    }
+}
+
+priv fn order(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if b < a { .Greater } else { .Equal } }
+
+/// Moves the selected points together until none of them is outside the clip rectangle.
+priv fn clamp_selected(mut points: Vec<Point>, clip: Rect) {
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    for p in points {
+        if !p.selected { continue }
+        if p.x < clip.xmin { dx = std.f32.min(dx, p.x - clip.xmin) }
+        else if p.x > clip.xmax { dx = std.f32.max(dx, p.x - clip.xmax) }
+        if p.y < clip.ymin { dy = std.f32.min(dy, p.y - clip.ymin) }
+        else if p.y > clip.ymax { dy = std.f32.max(dy, p.y - clip.ymax) }
+    }
+    for i in 0..points.len() {
+        if !points[i].selected { continue }
+        points[i].x -= dx
+        points[i].y -= dy
+    }
+}
+
+@derive(Copy)
+priv struct V2 { x: f32, y: f32 }
+
+priv fn V2.sub(a: V2, b: V2) -> V2 { V2 { x: a.x - b.x, y: a.y - b.y } }
+
+priv fn V2.madd(a: V2, b: V2, f: f32) -> V2 { V2 { x: a.x + b.x * f, y: a.y + b.y * f } }
+
+priv fn V2.length(a: V2) -> f32 { (a.x * a.x + a.y * a.y).sqrt() }
+
+/// A point with its two handles: BezTriple.
+@derive(Copy)
+priv struct Bez { left: V2, at: V2, right: V2, handle: Handle }
+
+priv fn Bez.of(x: f32, y: f32, handle: Handle) -> Bez {
+    let zero = V2 { x: 0.0, y: 0.0 }
+    Bez { left: zero, at: V2 { x, y }, right: zero, handle }
+}
+
+priv fn Bez.moved(b: Bez, dx: f32) -> Bez {
+    Bez {
+        left: V2 { x: b.left.x + dx, y: b.left.y }, at: V2 { x: b.at.x + dx, y: b.at.y },
+        right: V2 { x: b.right.x + dx, y: b.right.y }, handle: b.handle,
+    }
+}
+
+/// calchandle_curvemap
+priv fn with_handles(b: Bez, prev: Option<V2>, next: Option<V2>) -> Bez {
+    let out = b
+    let p2 = b.at
+    let p1 = p2
+    let p3 = p2
+    if next is .Some(v) { p3 = v }
+    if prev is .Some(v) { p1 = v } else { p1 = V2 { x: 2.0 * p2.x - p3.x, y: 2.0 * p2.y - p3.y } }
+    if next is .None { p3 = V2 { x: 2.0 * p2.x - p1.x, y: 2.0 * p2.y - p1.y } }
+    let a = p2.sub(p1)
+    let c = p3.sub(p2)
+    let len_a = a.length()
+    let len_c = c.length()
+    if len_a == 0.0 { len_a = 1.0 }
+    if len_c == 0.0 { len_c = 1.0 }
+    if b.handle is .Vector {
+        out.left = p2.madd(a, 0.0 - 1.0f32 / 3.0)
+        out.right = p2.madd(c, 1.0f32 / 3.0)
+        return out
+    }
+    let t = V2 { x: c.x / len_c + a.x / len_a, y: c.y / len_c + a.y / len_a }
+    let len = t.length() * 2.5614
+    if len == 0.0 { return out }
+    out.left = p2.madd(t, 0.0 - len_a / len)
+    out.right = p2.madd(t, len_c / len)
+    if !(b.handle is .AutoClamped) || prev is .None || next is .None { return out }
+    let before = p1.y - p2.y
+    let after = p3.y - p2.y
+    if (before <= 0.0 && after <= 0.0) || (before >= 0.0 && after >= 0.0) {
+        out.left.y = p2.y
+        out.right.y = p2.y
+    } else if before <= 0.0 {
+        out.left.y = std.f32.max(p1.y, out.left.y)
+        out.right.y = std.f32.min(p3.y, out.right.y)
+    } else {
+        out.left.y = std.f32.min(p1.y, out.left.y)
+        out.right.y = std.f32.max(p3.y, out.right.y)
+    }
+    out
+}
+
+/// BKE_curve_forward_diff_bezier
+priv fn forward_diff(q0: f32, q1: f32, q2: f32, q3: f32, mut out: Vec<f32>) {
+    let it: f32 = (RESOLUTION - 1).to_f32()
+    let f2 = it * it
+    let f3 = f2 * it
+    let rt1 = 3.0 * (q1 - q0) / it
+    let rt2 = 3.0 * (q0 - 2.0 * q1 + q2) / f2
+    let rt3 = (q3 - q0 + 3.0 * (q1 - q2)) / f3
+    let p = q0
+    let d1 = rt1 + rt2 + rt3
+    let d2 = 2.0 * rt2 + 6.0 * rt3
+    let d3 = 6.0 * rt3
+    for _ in 0..RESOLUTION {
+        out.push(p)
+        p += d1
+        d1 += d2
+        d2 += d3
+    }
+}
+
+/// curve_eval_bezier_point, with BKE_curve_correct_bezpart: handles that cross are shortened. Gives
+/// the right handle of `a` and the left handle of `b` as they were used.
+priv fn segment(a: Bez, b: Bez, mut xs: Vec<f32>, mut ys: Vec<f32>) -> (V2, V2) {
+    let v2 = a.right
+    let v3 = b.left
+    let h1 = a.at.sub(v2)
+    let h2 = b.at.sub(v3)
+    let len = b.at.x - a.at.x
+    let both = h1.x.abs() + h2.x.abs()
+    if both != 0.0 && both > len {
+        let f = len / both
+        v2 = V2 { x: a.at.x - f * h1.x, y: a.at.y - f * h1.y }
+        v3 = V2 { x: b.at.x - f * h2.x, y: b.at.y - f * h2.y }
+    }
+    forward_diff(a.at.x, v2.x, v3.x, b.at.x, mut xs)
+    forward_diff(a.at.y, v2.y, v3.y, b.at.y, mut ys)
+    (v2, v3)
+}
+
+/// The handle of an end point aims at the closest handle of its neighbour. Gives the way to it, as
+/// long as the handle was.
+priv fn aim(at: V2, own: V2, x: f32, y: f32) -> Option<V2> {
+    let long = at.sub(own).length()
+    let v = V2 { x, y }.sub(at)
+    let n = v.length()
+    if !(n > std.f32.EPSILON) { return .None }
+    .Some(V2 { x: v.x * (long / n), y: v.y * (long / n) })
+}
+
+priv fn unit(v: V2) -> (f32, f32) {
+    let n = v.length()
+    (v.x / n, v.y / n)
+}
+
+/// curvemap_make_table
+priv fn make_table(mut c: Curve, clip: Rect, extend: Extend, wrap: bool) {
+    c.min = clip.xmin
+    c.max = clip.xmax
+    let bez: Vec<Bez> = Vec.with_capacity(std.num.max(c.points.len(), 2))
+    if c.points.len() >= 2 {
+        for p in c.points {
+            c.min = std.f32.min(c.min, p.x)
+            c.max = std.f32.max(c.max, p.x)
+            bez.push(Bez.of(p.x, p.y, p.handle))
+        }
+    } else {
+        c.min = 0.0
+        c.max = 0.0
+        for _ in 0..2 { bez.push(Bez.of(0.0, 0.0, .Auto)) }
+    }
+    let n = bez.len()
+    let width = c.max - c.min
+    let before: Option<V2> = if wrap { .Some(V2 { x: bez[n - 1].at.x - width, y: bez[n - 1].at.y }) } else { .None }
+    let after: Option<V2> = if wrap { .Some(V2 { x: bez[0].at.x + width, y: bez[0].at.y }) } else { .None }
+    for i in 0..n {
+        let prev: Option<V2> = if i > 0 { .Some(bez[i - 1].at) } else { before }
+        let next: Option<V2> = if i + 1 < n { .Some(bez[i + 1].at) } else { after }
+        bez[i] = with_handles(bez[i], prev, next)
+    }
+    if n > 2 && !wrap {
+        let first = bez[0]
+        if first.handle is .Auto {
+            let to = bez[1].left
+            if aim(first.at, first.right, std.f32.max(to.x, first.at.x), to.y) is .Some(v) {
+                bez[0].right = V2 { x: v.x + first.at.x, y: v.y + first.at.y }
+                bez[0].left = first.at.sub(v)
+            }
+        }
+        let last = bez[n - 1]
+        if last.handle is .Auto {
+            let to = bez[n - 2].right
+            if aim(last.at, last.left, std.f32.min(to.x, last.at.x), to.y) is .Some(v) {
+                bez[n - 1].left = V2 { x: v.x + last.at.x, y: v.y + last.at.y }
+                bez[n - 1].right = last.at.sub(v)
+            }
+        }
+    }
+    let xs: Vec<f32> = Vec.with_capacity((n + 1) * RESOLUTION)
+    let ys: Vec<f32> = Vec.with_capacity((n + 1) * RESOLUTION)
+    let head = bez[0]
+    if wrap { bez[0].left = segment(bez[n - 1].moved(0.0 - width), head, mut xs, mut ys).1 }
+    for i in 0..n - 1 { let _ = segment(bez[i], bez[i + 1], mut xs, mut ys) }
+    if wrap { bez[n - 1].right = segment(bez[n - 1], head.moved(width), mut xs, mut ys).0 }
+    c.ext_in = unit(bez[0].left.sub(bez[0].at))
+    c.ext_out = unit(bez[n - 1].at.sub(bez[n - 1].right))
+
+    let step = 1.0f32 / 256.0 * width
+    c.range = 1.0 / step
+    c.last = c.min + step * TABLE.to_f32()
+    let end = xs.len() - 1
+    let at: u64 = 0
+    c.table.clear()
+    for i in 0..TABLE + 1 {
+        let x = c.min + step * i.to_f32()
+        while at != end && x >= xs[at] { at += 1 }
+        if !wrap && (at == 0 || (at == end && x >= xs[at])) {
+            let y = if (x - xs[at]).abs() <= 0.000001 { ys[at] }
+                else { beyond(c, extend, x, (xs[0], ys[0]), (xs[end], ys[end])) }
+            c.table.push(y)
+        } else {
+            let from = if at > 0 { at - 1 } else { 0 }
+            let gap = xs[at] - xs[from]
+            let f = if gap > std.f32.EPSILON { (xs[at] - x) / gap } else { 0.0 }
+            c.table.push(f * ys[from] + (1.0 - f) * ys[at])
+        }
+    }
+}
+
+/// curvemap_calc_extend: the height at an x beyond the first or last point.
+priv fn beyond(c: Curve, extend: Extend, x: f32, first: (f32, f32), last: (f32, f32)) -> f32 {
+    if x <= first.0 {
+        if extend is .Horizontal { return first.1 }
+        if c.ext_in.0 == 0.0 { return first.1 + c.ext_in.1 * 10000.0 }
+        return first.1 + c.ext_in.1 * (x - first.0) / c.ext_in.0
+    }
+    if x >= last.0 {
+        if extend is .Horizontal { return last.1 }
+        if c.ext_out.0 == 0.0 { return last.1 - c.ext_out.1 * 10000.0 }
+        return last.1 + c.ext_out.1 * (x - last.0) / c.ext_out.0
+    }
+    0.0
+}
+
+/// BKE_curvemap_evaluateF, which is `curve_mapping.evaluate(curve, x)` in Python.
+@inline
+pub fn Mapping.evaluate(m: Mapping, index: u64, x: f32) -> f32 { m.curves[index].at(m.extend, x) }
+
+@inline
+pub fn Curve.at(c: Curve, extend: Extend, x: f32) -> f32 {
+    let f = (x - c.min) * c.range
+    let t = c.table.view_of()
+    if f < 0.0 || f > 256.0 { return beyond(c, extend, x, (c.min, t[0]), (c.last, t[TABLE])) }
+    if !(f >= 0.0) { return t[0] }
+    let i = f.to_u64()
+    if i >= TABLE { return t[TABLE] }
+    let r = f - i.to_f32()
+    (1.0 - r) * t[i] + r * t[i + 1]
+}
+
+/// BKE_curvemapping_evaluateF: with `use_clip`, the height stays inside the clip rectangle.
+@inline
+pub fn Mapping.evaluate_clipped(m: Mapping, index: u64, x: f32) -> f32 {
+    let y = m.evaluate(index, x)
+    if m.use_clip {
+        if y < m.clip.ymin { return m.clip.ymin }
+        if y > m.clip.ymax { return m.clip.ymax }
+    }
+    y
+}
+
+/// BKE_curvemapping_evaluateRGBF: the combined curve, then that of the channel, without levels and
+/// tone. The fourth lane is passed on.
+@inline
+pub fn Mapping.evaluate_rgb(m: Mapping, v: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([m.evaluate(0, m.evaluate(3, std.simd.f32x4.lane(v, 0))),
+        m.evaluate(1, m.evaluate(3, std.simd.f32x4.lane(v, 1))),
+        m.evaluate(2, m.evaluate(3, std.simd.f32x4.lane(v, 2))), std.simd.f32x4.lane(v, 3)])
+}
+
+/// BKE_curvemapping_evaluate3F: each channel through its own curve. The fourth lane is passed on.
+@inline
+pub fn Mapping.evaluate_vector(m: Mapping, v: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([m.evaluate(0, std.simd.f32x4.lane(v, 0)), m.evaluate(1, std.simd.f32x4.lane(v, 1)),
+        m.evaluate(2, std.simd.f32x4.lane(v, 2)), std.simd.f32x4.lane(v, 3)])
+}
+
+/// BKE_curvemapping_premultiply: a copy whose colour curves already hold the combined curve, applied
+/// after them, for `evaluate_premultiplied`.
+pub fn Mapping.premultiplied(m: Mapping) -> Mapping {
+    let out = m.clone()
+    for i in 0..3 {
+        for j in 0..TABLE + 1 { out.curves[i].table[j] = m.evaluate(3, m.curves[i].table[j]) }
+        let a = m.curves[i].ext_in
+        let b = m.curves[3].ext_in
+        out.curves[i].ext_in = (a.0 * b.0, a.1 * b.1)
+        let c = m.curves[i].ext_out
+        let d = m.curves[3].ext_out
+        out.curves[i].ext_out = (c.0 * d.0, c.1 * d.1)
+    }
+    out
+}
+
+/// BKE_curvemapping_evaluate_premulRGBF: levels, then the curves in the way `tone` says. `m` comes
+/// from `premultiplied`. The fourth lane is passed on.
+@inline
+pub fn Mapping.evaluate_premultiplied(m: Mapping, v: simd<f32, 4>) -> simd<f32, 4> {
+    m.evaluate_levels(v, m.black, m.scale)
+}
+
+/// BKE_curvemapping_evaluate_premulRGBF_ex: the same with other levels; `scale` is from
+/// `level_scale`.
+@inline
+pub fn Mapping.evaluate_levels(m: Mapping, v: simd<f32, 4>, black: [f32; 3], scale: [f32; 3]) -> simd<f32, 4> {
+    let r = (std.simd.f32x4.lane(v, 0) - black[0]) * scale[0]
+    let g = (std.simd.f32x4.lane(v, 1) - black[1]) * scale[1]
+    let b = (std.simd.f32x4.lane(v, 2) - black[2]) * scale[2]
+    let a = std.simd.f32x4.lane(v, 3)
+    if m.tone is .Filmlike {
+        let out = m.filmlike(r, g, b)
+        return std.simd.f32x4.from_array([out[0], out[1], out[2], a])
+    }
+    std.simd.f32x4.from_array([m.evaluate(0, r), m.evaluate(1, g), m.evaluate(2, b), a])
+}
+
+/// evaluate_film_like
+pub fn Mapping.filmlike(m: Mapping, r: f32, g: f32, b: f32) -> [f32; 3] {
+    let lo = std.f32.min(std.f32.min(r, g), b)
+    let hi = std.f32.max(std.f32.max(r, g), b)
+    let mid = std.f32.max(std.f32.min(r, g), std.f32.min(b, std.f32.max(r, g)))
+    let new_lo = m.evaluate(3, lo)
+    let new_hi = m.evaluate(3, hi)
+    let new_mid = new_lo + (mid - lo) * ((new_hi - new_lo) / (hi - lo))
+    let out = [r, g, b]
+    for i in 0..3 {
+        let x = out[i]
+        out[i] = if x == hi { new_hi } else if x == lo { new_lo } else { new_mid }
+    }
+    out
+}
+
+/// BKE_curvemapping_RGBA_does_something: false for a mapping that surely changes no colour.
+pub fn Mapping.does_something(m: Mapping) -> bool {
+    if m.black != NO_BLACK || m.white != NO_WHITE { return true }
+    for c in m.curves {
+        if c.points.len() != 2 { return true }
+        let a = c.points[0]
+        let b = c.points[1]
+        if a.x != 0.0 || a.y != 0.0 || b.x != 1.0 || b.y != 1.0 { return true }
+    }
+    false
+}
