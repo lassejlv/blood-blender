@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/object/object_transform.cc.
+
+namespace ops
+
+/// Apply the object's transformation to its data
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.transform_apply", name: "Apply Object Transform")
+pub struct TransformApply {
+    location: bool = true,
+    rotation: bool = true,
+    scale: bool = true,
+    /// Modify properties such as curve vertex radius, font size and bone envelope
+    @core.Rna(name: "Apply Properties")
+    properties: bool = true,
+    /// Invert normals for negative scaled objects.
+    corrective_flip_normals: bool = true,
+    /// Create new object-data users if needed
+    @core.Rna(name: "Isolate Multi User Data", hidden: true)
+    isolate_users: bool = false,
+}
+impl Operator for TransformApply {
+    fn op_exec(mut c: Context, p: Self) -> Status fails { Error } {
+        if !(p.location || p.rotation || p.scale) { return .Finished }
+        c.update()
+        let objects = parents_first(c.doc)
+        if objects.is_empty() { c.info("no object is selected"); return .Cancelled }
+
+        let active = c.doc.active()
+        let shared = if active.is_none() { core.Ptr.NONE } else { c.doc.main.objects.at(active).data }
+        // Objects that all show the active one's data keep sharing it: their own transforms take up the difference.
+        let together = !shared.is_none() && c.doc.real_users(shared) > 1 && objects.contains(active) && objects.all({ o => c.doc.main.objects.at(o).data == shared })
+        let alone = together && c.doc.real_users(shared) > objects.len()
+        if alone && !p.isolate_users { fail .Failed(many_users(c.doc, active)) }
+        for o in objects { if refusal(c.doc, o, p, together) is .Some(why) { fail .Failed(why) } }
+        if alone { own_data(mut c, active) }
+
+        let own = if active.is_none() { core.Ptr.NONE } else { c.doc.main.objects.at(active).data }
+        let from_active = if active.is_none() { math.Mat4.IDENTITY } else { core.invert(c.graph.matrix_world(active)).mul(c.graph.parent_space(c.doc, active)) }
+        let changed = false
+        for o in objects {
+            let x = c.doc.main.objects.at(o)
+            let scale = math.Mat3.from_diagonal(x.scale.mul(x.delta_scale))
+            let whole = math.Mat3.from_mat4(x.matrix_basis())
+            let part = if p.scale && p.rotation { whole } else if p.scale { scale } else if p.rotation {
+                let .Some(undo) = scale.try_inverse() else {
+                    c.warn("Object \"${c.doc.main.objects.name(o)}\" has a non-invertible transformation matrix, not applying transform")
+                    continue
+                }
+                undo.mul(x.rotation()).mul(scale)
+            } else { math.Mat3.IDENTITY }
+            let place = math.Vec3.ZERO
+            if p.location {
+                place = x.location.add(x.delta_location)
+                if !(p.scale && p.rotation) { place = part.mul(whole.try_inverse() ?? math.Mat3.ZERO).mul_vec3(place) }
+            }
+            if together && o != active {
+                let world = c.graph.matrix_world(o).mul(from_active)
+                let x = c.doc.main.objects.edit(o)
+                x[0].data = own
+                let space = core.invert(c.graph.parent_space(c.doc, o)).mul(world)
+                let x = c.doc.main.objects.edit(o)
+                let was = x[0].clone()
+                x[0].set_matrix_basis(space, false)
+                if !p.location { x[0].location = was.location }
+                if !p.scale { x[0].scale = was.scale }
+                if !p.rotation { x[0].rotation_euler = was.rotation_euler; x[0].rotation_quaternion = was.rotation_quaternion; x[0].rotation_axis_angle = was.rotation_axis_angle }
+            } else {
+                if !apply_to_data(mut c, o, math.Mat4.from_mat3_translation(part, place), p) { continue }
+                let x = c.doc.main.objects.edit(o)
+                if p.location { x[0].location = math.Vec3.ZERO; x[0].delta_location = math.Vec3.ZERO }
+                if p.scale { x[0].scale = ONES; x[0].delta_scale = ONES }
+                if p.rotation {
+                    x[0].rotation_euler = math.Vec3.ZERO
+                    x[0].delta_rotation_euler = math.Vec3.ZERO
+                    x[0].rotation_quaternion = math.Quat.IDENTITY
+                    x[0].delta_rotation_quaternion = math.Quat.IDENTITY
+                    x[0].rotation_axis_angle = math.Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }
+                }
+            }
+            keep_children(mut c, o)
+            changed = true
+        }
+        if !changed { c.warn("Objects have no data to transform"); return .Cancelled }
+        .Finished
+    }
+}
+
+priv const ONES: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+
+/// The selected objects, each after its parent.
+priv fn parents_first(d: core.Doc) -> Vec<core.Ptr> {
+    let selected = d.selected()
+    let left: Set<core.Ptr> = Set.new()
+    for o in selected { left.insert(o) }
+    let out: Vec<core.Ptr> = []
+    for o in selected {
+        let line: Vec<core.Ptr> = []
+        let at = o
+        while !at.is_none() && line.len() <= d.main.objects.len() { line.push(at); at = d.main.objects.at(at).parent }
+        line.reverse()
+        for a in line { if left.remove(a) { out.push(a) } }
+    }
+    out
+}
+
+priv fn named(d: core.Doc, o: core.Ptr) -> str {
+    let data = d.main.objects.at(o).data
+    "Object \"${d.main.objects.name(o)}\", ${data.kind} \"${d.main.id(data).name}\""
+}
+
+priv fn many_users(d: core.Doc, o: core.Ptr) -> str { "Cannot apply to a multi user: ${named(d, o)}, aborting. Set isolate_users, or run object.make_single_user with obdata first" }
+
+/// Why the transform of an object cannot go into its data.
+priv fn refusal(d: core.Doc, o: core.Ptr, p: TransformApply, together: bool) -> Option<str> {
+    let data = d.main.objects.at(o).data
+    if data.is_none() { return .None }
+    if data.kind is .Mesh | .Curve && !together && d.real_users(data) > 1 { return .Some(many_users(d, o)) }
+    if d.main.curves.get(data) is .Some(cu) {
+        if cu.kind == .Curve && cu.dimensions == .N2d && (p.rotation || p.location) { return .Some("Rotation/Location cannot apply to a 2D curve: ${named(d, o)}, aborting") }
+        if cu.kind == .Font && (p.rotation || p.location) { return .Some("Text objects can only have their scale applied: \"${d.main.objects.name(o)}\"") }
+    }
+    if d.main.lights.get(data) is .Some(l) && l.type == .Area && (p.rotation || p.location) { return .Some("Area Lights can only have scale applied: \"${d.main.objects.name(o)}\"") }
+    .None
+}
+
+/// Moves the data of an object by `m`. Answers false for data that has nothing to move, whose
+/// object then keeps its transform.
+priv fn apply_to_data(mut c: Context, o: core.Ptr, m: math.Mat4, p: TransformApply) -> bool {
+    let data = c.doc.main.objects.at(o).data
+    let part = math.Mat3.from_mat4(m)
+    if data.is_none() {
+        if p.scale {
+            let x = c.doc.main.objects.edit(o)
+            let s = x[0].scale
+            x[0].empty_display_size *= std.f32.max(s.x.abs(), std.f32.max(s.y.abs(), s.z.abs()))
+        }
+        return true
+    }
+    if c.doc.main.meshes.has(data) {
+        let flip = p.corrective_flip_normals && part.determinant() < 0.0
+        let x = c.doc.main.meshes.edit_part(data, if flip || c.doc.main.meshes.at(data).attribute_index("custom_normal") is .Some(_) { .Whole } else { .Positions })
+        x[0].transform(m)
+        if flip { x[0].flip_faces() }
+        return true
+    }
+    // How much a length in every direction at once becomes longer.
+    let grow = part.mul_vec3(math.Vec3 { x: 0.57735027, y: 0.57735027, z: 0.57735027 }).length()
+    if c.doc.main.curves.has(data) {
+        let cu = c.doc.main.curves.edit(data)
+        if cu[0].kind == .Font { if p.properties { cu[0].text.size *= grow }; return true }
+        cu[0].transform(m, if p.properties { grow } else { 1.0 })
+        return true
+    }
+    if c.doc.main.lights.has(data) {
+        if c.doc.main.lights.at(data).type != .Area { return false }
+        let l = c.doc.main.lights.edit(data)
+        let (x, y) = (part.x_axis.x, part.y_axis.y)
+        let even = (x - y).abs() <= std.f32.max(x.abs(), y.abs()) * 64.0 * 1.1920929e-7
+        if !even && l[0].shape == .Square { l[0].shape = .Rectangle; l[0].size_y = l[0].size }
+        if !even && l[0].shape == .Disk { l[0].shape = .Ellipse; l[0].size_y = l[0].size }
+        l[0].size *= x
+        l[0].size_y *= y
+        return true
+    }
+    false
+}
+
+/// Leaves the children of an object where they were after it was moved.
+priv fn keep_children(mut c: Context, parent: core.Ptr) {
+    let children = [o for o in c.doc.main.objects.all() if c.doc.main.objects.at(o).parent == parent]
+    if children.is_empty() { return }
+    let places = [c.graph.matrix_world(o) for o in children]
+    c.update()
+    for i in 0..children.len() {
+        let x = c.doc.main.objects.edit(children[i])
+        x[0].set_matrix_basis(places[i], true)
+        reset_parent_inverse(mut c, children[i])
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum OriginSetType {
+    /// Move object geometry to object origin
+    @core.Rna(name: "Geometry to Origin")
+    @std.Default(default)
+    GeometryOrigin,
+    /// Calculate the center of geometry based on the current pivot point (median, otherwise bounding box)
+    @core.Rna(name: "Origin to Geometry")
+    OriginGeometry,
+    /// Move object origin to position of the 3D cursor
+    @core.Rna(name: "Origin to 3D Cursor")
+    OriginCursor,
+    /// Calculate the center of mass from the surface area
+    @core.Rna(name: "Origin to Center of Mass (Surface)")
+    OriginCenterOfMass,
+    /// Calculate the center of mass from the volume (must be manifold geometry with consistent normals)
+    @core.Rna(name: "Origin to Center of Mass (Volume)")
+    OriginCenterOfVolume,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum OriginSetCenter {
+    @core.Rna(name: "Median Center")
+    @std.Default(default)
+    Median,
+    @core.Rna(name: "Bounds Center")
+    Bounds,
+}
+
+/// Set the object's origin, by either moving the data, or set to center of data, or use 3D cursor
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.origin_set", name: "Set Origin")
+pub struct OriginSet {
+    type: OriginSetType = .GeometryOrigin,
+    center: Option<OriginSetCenter> = .None,
+}
+impl Operator for OriginSet {
+    fn op_exec(mut c: Context, p: Self) -> Status fails { Error } {
+        c.update()
+        let objects = parents_first(c.doc)
+        if objects.is_empty() { c.info("no object is selected"); return .Cancelled }
+        let active = c.doc.active()
+        if objects.contains(active) { objects = [active].to_vec(); for o in parents_first(c.doc) { if o != active { objects.push(o) } } }
+        let bounds = p.center == .Some(.Bounds) || p.center is .None && c.doc.active_scene().tool_settings.transform_pivot_point == .BoundingBoxCenter
+        let cursor = c.doc.active_scene().cursor.location
+        let done: Set<core.Ptr> = Set.new()
+        let changed: u64 = 0
+        for o in objects {
+            if done.contains(o) { continue }
+            done.insert(o)
+            let data = c.doc.main.objects.at(o).data
+            let local = core.invert(c.graph.matrix_world(o)).transform_point3(cursor)
+            let to_cursor = p.type == .OriginCursor
+            let middle = math.Vec3.ZERO
+            if c.doc.main.meshes.has(data) {
+                let m = c.doc.main.meshes.at(data)
+                middle = if to_cursor { local } else if p.type == .OriginCenterOfMass { m.center_of_surface() } else if p.type == .OriginCenterOfVolume { m.center_of_volume() } else if bounds { m.center_of_bounds() } else { m.center_median() }
+                let x = c.doc.main.meshes.edit_part(data, .Positions)
+                for v in mut x[0].positions { v = v.sub(middle) }
+            } else if c.doc.main.curves.has(data) && c.doc.main.curves.at(data).kind != .Font {
+                let cu = c.doc.main.curves.at(data)
+                middle = if to_cursor { local } else { cu.center(bounds) }
+                if cu.kind == .Curve && cu.dimensions == .N2d { middle.z = 0.0 }
+                let x = c.doc.main.curves.edit(data)
+                x[0].move_by(middle.neg())
+            } else {
+                let name = c.doc.main.objects.name(o).to_owned()
+                c.info("Set Origin not supported for \"$name\"")
+                continue
+            }
+            changed += 1
+            if p.type == .GeometryOrigin { continue }
+            let shift = math.Mat3.from_mat4(c.doc.main.objects.at(o).matrix_basis()).mul_vec3(middle)
+            let x = c.doc.main.objects.edit(o)
+            x[0].location = x[0].location.add(shift)
+            keep_children(mut c, o)
+            for other in objects {
+                if done.contains(other) || c.doc.main.objects.at(other).data != data { continue }
+                done.insert(other)
+                let shift = math.Mat3.from_mat4(c.graph.matrix_world(other)).mul_vec3(middle)
+                let x = c.doc.main.objects.edit(other)
+                x[0].location = x[0].location.add(shift)
+                keep_children(mut c, other)
+            }
+        }
+        if changed == 0 { .Cancelled } else { .Finished }
+    }
+}
+
+/// Clear the object's location
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.location_clear", name: "Clear Location")
+pub struct LocationClear {
+    /// Clear delta location in addition to clearing the normal location transform
+    clear_delta: bool = false,
+}
+impl Operator for LocationClear {
+    fn op_exec(mut c: Context, p: Self) -> Status fails { Error } {
+        let objects = c.doc.selected()
+        for at in objects {
+            let x = c.doc.main.objects.edit(at)
+            let o = x[0].clone()
+            o.location = pick(o.lock_location, o.location, math.Vec3.ZERO)
+            if p.clear_delta { o.delta_location = pick(o.lock_location, o.delta_location, math.Vec3.ZERO) }
+            x[0] = o
+        }
+        cleared(mut c, objects)
+    }
+}
+
+/// Clear the object's scale
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.scale_clear", name: "Clear Scale")
+pub struct ScaleClear {
+    /// Clear delta scale in addition to clearing the normal scale transform
+    clear_delta: bool = false,
+}
+impl Operator for ScaleClear {
+    fn op_exec(mut c: Context, p: Self) -> Status fails { Error } {
+        let objects = c.doc.selected()
+        for at in objects {
+            let x = c.doc.main.objects.edit(at)
+            let o = x[0].clone()
+            o.scale = pick(o.lock_scale, o.scale, ONES)
+            if p.clear_delta { o.delta_scale = pick(o.lock_scale, o.delta_scale, ONES) }
+            x[0] = o
+        }
+        cleared(mut c, objects)
+    }
+}
+
+/// Clear the object's rotation
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.rotation_clear", name: "Clear Rotation")
+pub struct RotationClear {
+    /// Clear delta rotation in addition to clearing the normal rotation transform
+    clear_delta: bool = false,
+}
+impl Operator for RotationClear {
+    fn op_exec(mut c: Context, p: Self) -> Status fails { Error } {
+        let objects = c.doc.selected()
+        for at in objects {
+            let x = c.doc.main.objects.edit(at)
+            let o = x[0].clone()
+            let was = o.clone()
+            o.rotation_euler = math.Vec3.ZERO
+            o.rotation_quaternion = math.Quat.IDENTITY
+            o.rotation_axis_angle = math.Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }
+            if p.clear_delta { o.delta_rotation_euler = math.Vec3.ZERO; o.delta_rotation_quaternion = math.Quat.IDENTITY }
+            // Only the form in use is cleared, and not where it is locked.
+            match o.rotation_mode {
+                .Quaternion => { o.rotation_euler = was.rotation_euler; o.rotation_axis_angle = was.rotation_axis_angle; o.delta_rotation_euler = was.delta_rotation_euler },
+                .AxisAngle => { o.rotation_euler = was.rotation_euler; o.rotation_quaternion = was.rotation_quaternion; o.delta_rotation_euler = was.delta_rotation_euler; o.delta_rotation_quaternion = was.delta_rotation_quaternion },
+                _ => { o.rotation_quaternion = was.rotation_quaternion; o.rotation_axis_angle = was.rotation_axis_angle; o.delta_rotation_quaternion = was.delta_rotation_quaternion },
+            }
+            hold_rotation(mut o, was)
+            x[0] = o
+        }
+        cleared(mut c, objects)
+    }
+}
+
+priv fn cleared(mut c: Context, objects: Vec<core.Ptr>) -> Status {
+    if !objects.is_empty() { return .Finished }
+    c.info("no object is selected")
+    .Cancelled
+}
+
+/// `now`, except where it is locked.
+pub fn pick(locked: [bool; 3], was: math.Vec3, now: math.Vec3) -> math.Vec3 {
+    math.Vec3 { x: if locked[0] { was.x } else { now.x }, y: if locked[1] { was.y } else { now.y }, z: if locked[2] { was.z } else { now.z } }
+}
+
+/// Puts back what the locks of an object do not let change.
+pub fn hold_rotation(mut o: core.Object, was: core.Object) {
+    if !(o.lock_rotation[0] || o.lock_rotation[1] || o.lock_rotation[2] || o.lock_rotation_w) { return }
+    match o.rotation_mode {
+        .Quaternion => {
+            let (q, had) = (o.rotation_quaternion, was.rotation_quaternion)
+            if o.lock_rotations_4d {
+                let v = pick(o.lock_rotation, math.Vec3 { x: had.x, y: had.y, z: had.z }, math.Vec3 { x: q.x, y: q.y, z: q.z })
+                o.rotation_quaternion = math.Quat { w: if o.lock_rotation_w { had.w } else { q.w }, x: v.x, y: v.y, z: v.z }
+                return
+            }
+            let len = std.f32.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+            let unit = core.quat_normalize(q)
+            let now = core.mat3_to_euler(core.quat_to_mat3(unit), .Xyz, .None)
+            let old = core.mat3_to_euler(core.quat_to_mat3(core.quat_normalize(had)), .Xyz, .None)
+            let r = core.euler_to_quat(pick(o.lock_rotation, old, now), .Xyz)
+            let s = if unit.w < 0.0 && r.w > 0.0 || unit.w > 0.0 && r.w < 0.0 { -len } else { len }
+            o.rotation_quaternion = math.Quat { w: r.w * s, x: r.x * s, y: r.y * s, z: r.z * s }
+        },
+        .AxisAngle => {
+            let (a, had) = (o.rotation_axis_angle, was.rotation_axis_angle)
+            if o.lock_rotations_4d {
+                let v = pick(o.lock_rotation, math.Vec3 { x: had.y, y: had.z, z: had.w }, math.Vec3 { x: a.y, y: a.z, z: a.w })
+                o.rotation_axis_angle = math.Vec4 { x: if o.lock_rotation_w { had.x } else { a.x }, y: v.x, z: v.y, w: v.z }
+                return
+            }
+            o.rotation_axis_angle = core.quat_to_axis_angle(core.euler_to_quat(pick(o.lock_rotation, axis_angle_euler(had), axis_angle_euler(a)), .Xyz))
+        },
+        _ => o.rotation_euler = pick(o.lock_rotation, was.rotation_euler, o.rotation_euler),
+    }
+}
+
+priv fn axis_angle_euler(r: math.Vec4) -> math.Vec3 { core.mat3_to_euler(core.axis_angle_to_mat3(math.Vec3 { x: r.y, y: r.z, z: r.w }, r.x), .Xyz, .None) }

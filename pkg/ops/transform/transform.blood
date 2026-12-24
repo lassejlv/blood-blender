@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the object mode parts of source/blender/editors/transform: transform_mode.cc,
+// transform_mode_{translate,rotate,resize}.cc, transform_convert_object.cc, transform_generics.cc
+// and transform_orientations.cc.
+
+namespace ops
+
+/// The axes a transform works along.
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum Orientation {
+    /// Align the transformation axes to world space
+    @std.Default(default)
+    Global,
+    /// Align the transformation axes to the selected objects' local space
+    Local,
+    /// Align the transformation axes to average normal of selected elements
+    Normal,
+    /// Align each axis to the Euler rotation axis as used for input
+    Gimbal,
+    /// Align the transformation axes to the window
+    View,
+    /// Align the transformation axes to the 3D cursor
+    Cursor,
+    /// Align the transformation axes to the object's parent space
+    Parent,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum Axis {
+    X,
+    Y,
+    @std.Default(default)
+    Z,
+}
+
+/// The properties every transform shares.
+@derive(core.Rna, std.Default)
+pub struct TransformOptions {
+    /// Transformation orientation. Without it, global
+    @core.Rna(name: "Orientation")
+    orient_type: Option<Orientation> = .None,
+    /// The axes themselves, in place of an orientation
+    @core.Rna(name: "Matrix", unit: "matrix", hidden: true)
+    orient_matrix: Option<math.Mat3> = .None,
+    @core.Rna(name: "Matrix Orientation", hidden: true)
+    orient_matrix_type: Option<Orientation> = .None,
+    constraint_axis: [bool; 3] = [false, false, false],
+    @core.Rna(name: "Mirror Editing")
+    mirror: bool = false,
+    /// Also move the objects around the selected ones, less the further away they are
+    @core.Rna(name: "Proportional Editing")
+    use_proportional_edit: bool = false,
+    /// Falloff type for proportional editing mode
+    @core.Rna(name: "Proportional Falloff")
+    proportional_edit_falloff: core.Falloff = .Smooth,
+    @core.Rna(min: "1e-06", max: "1e+12", soft_min: "0.001", soft_max: "100.0")
+    proportional_size: f32 = 1.0,
+    @core.Rna(name: "Connected")
+    use_proportional_connected: bool = false,
+    @core.Rna(name: "Projected (2D)")
+    use_proportional_projected: bool = false,
+    @core.Rna(name: "Use Snapping Options", hidden: true)
+    snap: bool = false,
+}
+
+/// One object that is transformed.
+struct Item {
+    object: core.Ptr,
+    /// Its place in the world.
+    center: math.Vec3,
+    /// Its own axes in the world, without their lengths, and the axes its Euler angles turn about.
+    axes: math.Mat3,
+    gimbal: math.Mat3,
+    /// From the world into the space of its own location, and back.
+    inward: math.Mat3,
+    outward: math.Mat3,
+    /// How much of the transform it gets.
+    factor: f32 = 1.0,
+    /// Its parent is transformed too, so that its place follows by itself.
+    follows: bool = false,
+}
+
+/// A transform about to happen.
+struct Transform {
+    items: Vec<Item>,
+    space: math.Mat3,
+    /// Each object is transformed along its own axes, by this orientation.
+    own: Option<Orientation>,
+    pivot: math.Vec3,
+    around_each: bool,
+    /// Turn and scale places only.
+    places_only: bool,
+}
+
+priv fn start(mut c: Context, p: TransformOptions, turn: bool, center: Option<math.Vec3>) -> Transform fails { Error } {
+    c.update()
+    let settings = c.doc.active_scene().tool_settings
+    if p.snap { c.warn("snapping is not ported yet, so the transform is done as given") }
+    if settings.use_transform_data_origin || settings.use_transform_skip_children { fail .Failed("transforming only origins or only parents is not ported yet: turn off use_transform_data_origin and use_transform_skip_children in the scene's tool_settings") }
+    let around = if center is .Some(_) { core.PivotPoint.MedianPoint } else { settings.transform_pivot_point }
+    let each = around == .IndividualOrigins
+
+    let picked: Set<core.Ptr> = Set.new()
+    for o in c.doc.selected() { picked.insert(o) }
+    let items: Vec<Item> = []
+    for o in c.doc.selected() {
+        let below = has_above(c.doc, o, picked)
+        if below && !(each && turn) { continue }
+        let i = item(c, o)
+        i.follows = below
+        items.push(i)
+    }
+    if items.is_empty() { return Transform { items, space: math.Mat3.IDENTITY, own: .None, pivot: math.Vec3.ZERO, around_each: false, places_only: false } }
+
+    let centers = [i.center for i in items if !i.follows]
+    let active = c.doc.active()
+    let pivot = if center is .Some(at) { at } else {
+        match around {
+            .Cursor => c.doc.active_scene().cursor.location,
+            .BoundingBoxCenter => {
+                let (low, high) = (centers[0], centers[0])
+                for x in centers { low = low.min(x); high = high.max(x) }
+                low.add(high).scale(0.5)
+            },
+            .ActiveElement if !active.is_none() => c.graph.matrix_world(active).w_axis.truncate(),
+            _ => {
+                let sum = math.Vec3.ZERO
+                for x in centers { sum = sum.add(x) }
+                sum.scale(1.0 / centers.len().to_f32())
+            },
+        }
+    }
+    if p.use_proportional_edit { add_nearby(mut c, p, picked, mut items, each && turn)? }
+
+    let (space, own) = orientation(c, p)
+    Transform { items, space, own, pivot, around_each: each, places_only: settings.use_transform_pivot_point_align }
+}
+
+/// Whether one of `objects` is above `o`.
+priv fn has_above(d: core.Doc, o: core.Ptr, objects: Set<core.Ptr>) -> bool {
+    let at = d.main.objects.at(o).parent
+    let left = d.main.objects.len()
+    while !at.is_none() && left > 0 {
+        if objects.contains(at) { return true }
+        at = d.main.objects.at(at).parent
+        left -= 1
+    }
+    false
+}
+
+priv fn item(c: Context, o: core.Ptr) -> Item {
+    let world = c.graph.matrix_world(o)
+    let x = c.doc.main.objects.at(o)
+    let axes = unit_axes(world)
+    let (inward, outward) = (math.Mat3.IDENTITY, math.Mat3.IDENTITY)
+    if !x.parent.is_none() {
+        inward = fill_axes(math.Mat3.from_mat4(x.matrix_basis())).mul(fill_axes(math.Mat3.from_mat4(world)).try_inverse() ?? math.Mat3.IDENTITY)
+        outward = inward.try_inverse() ?? math.Mat3.IDENTITY
+    }
+    Item { object: o, center: world.w_axis.truncate(), axes, gimbal: gimbal_axes(c, o) ?? axes, inward, outward }
+}
+
+/// The axes of a matrix with length 1, square ones in place of those with no length.
+priv fn unit_axes(m: math.Mat4) -> math.Mat3 {
+    let a = fill_axes(math.Mat3.from_mat4(m))
+    math.Mat3 { x_axis: a.x_axis.normalize_or_zero(), y_axis: a.y_axis.normalize_or_zero(), z_axis: a.z_axis.normalize_or_zero() }
+}
+
+/// The axes the Euler angles of an object turn about. `None` for a quaternion.
+priv fn gimbal_axes(c: Context, o: core.Ptr) -> Option<math.Mat3> {
+    let x = c.doc.main.objects.at(o)
+    let own = match x.rotation_mode {
+        .Quaternion => return .None,
+        .AxisAngle => {
+            // The axis itself, and two square to it.
+            let r = x.rotation_axis_angle
+            let axis = math.Vec3 { x: r.y, y: r.z, z: r.w }
+            let turn = if axis.dot(axis) == 0.0 { math.Mat3.IDENTITY } else { core.quat_to_mat3(track_quat(axis)) }
+            math.Mat3 { x_axis: turn.x_axis, y_axis: turn.y_axis, z_axis: axis.normalize_or_zero() }
+        },
+        mode => core.euler_gimbal(x.rotation_euler, mode),
+    }
+    if x.parent.is_none() { return .Some(own) }
+    .Some(unit_axes(c.graph.matrix_world(x.parent)).mul(own))
+}
+
+/// A rotation that lays the z axis along `v`.
+priv fn track_quat(v: math.Vec3) -> math.Quat {
+    let n = v.normalize_or_zero()
+    let side = math.Vec3 { x: -n.y, y: n.x, z: 0.0 }.normalize_or_zero()
+    let half = 0.5 * core.acosf(std.f32.clamp(n.z, -1.0, 1.0))
+    if side.dot(side) == 0.0 { return if n.z < 0.0 { math.Quat { w: 0.0, x: 1.0, y: 0.0, z: 0.0 } } else { math.Quat.IDENTITY } }
+    let s = core.sinf(half)
+    math.Quat { w: core.cosf(half), x: side.x * s, y: side.y * s, z: 0.0 }
+}
+
+/// The axes of the transform, and whether each object uses its own.
+priv fn orientation(c: Context, p: TransformOptions) -> (math.Mat3, Option<Orientation>) {
+    if p.orient_matrix is .Some(m) && (p.orient_type is .None || p.orient_type == p.orient_matrix_type) {
+        // Given as a list of axes.
+        return (m.transpose(), .None)
+    }
+    let active = c.doc.active()
+    if active.is_none() && p.orient_type is .Some(.Local | .Normal | .Gimbal | .Parent) { return (math.Mat3.IDENTITY, .None) }
+    match p.orient_type ?? .Global {
+        .Global | .View => (math.Mat3.IDENTITY, .None),
+        .Local => (unit_axes(c.graph.matrix_world(active)), .Some(.Local)),
+        .Normal => (unit_axes(c.graph.matrix_world(active)), .None),
+        .Gimbal => (gimbal_axes(c, active) ?? parent_axes(c, active), .Some(.Gimbal)),
+        .Parent => (parent_axes(c, active), .None),
+        .Cursor => {
+            let cursor = c.doc.active_scene().cursor
+            let at = core.Object { rotation_mode: cursor.rotation_mode, rotation_euler: cursor.rotation_euler, rotation_quaternion: cursor.rotation_quaternion, rotation_axis_angle: cursor.rotation_axis_angle }
+            (at.rotation(), .None)
+        },
+    }
+}
+
+priv fn parent_axes(c: Context, o: core.Ptr) -> math.Mat3 {
+    let parent = c.doc.main.objects.at(o).parent
+    if parent.is_none() { math.Mat3.IDENTITY } else { unit_axes(c.graph.matrix_world(parent)) }
+}
+
+/// The axes that count for one object.
+priv fn Transform.axes_for(t: Transform, i: Item) -> math.Mat3 {
+    match t.own { .None => t.space, .Some(.Gimbal) => i.gimbal, .Some(_) => i.axes }
+}
+
+/// Adds the objects near the selected ones, each with a smaller part of the transform.
+priv fn add_nearby(mut c: Context, p: TransformOptions, picked: Set<core.Ptr>, mut items: Vec<Item>, turn_each: bool) fails { Error } {
+    if p.proportional_edit_falloff == .Random { fail .Failed("the Random falloff is not ported yet, use another proportional_edit_falloff") }
+    if p.use_proportional_projected { c.warn("there is no view to project distances into, so they are measured in space") }
+    let above: Set<core.Ptr> = Set.new()
+    for o in c.doc.selected() {
+        let at = c.doc.main.objects.at(o).parent
+        while !at.is_none() && above.insert(at) { at = c.doc.main.objects.at(at).parent }
+    }
+    let centers = [i.center for i in items if !i.follows]
+    for v in c.doc.visibility() {
+        if !v.selectable || picked.contains(v.object) { continue }
+        if !turn_each && (above.contains(v.object) || has_above(c.doc, v.object, picked)) { continue }
+        let i = item(c, v.object)
+        let near = std.f32.INFINITY
+        for x in centers { near = std.f32.min(near, x.distance(i.center)) }
+        if near > p.proportional_size { continue }
+        i.factor = falloff(p.proportional_edit_falloff, std.f32.max((p.proportional_size - near) / p.proportional_size, 0.0))
+        items.push(i)
+    }
+}
+
+/// How much is left of an effect, from `x` 0 at the edge to 1 in the middle.
+pub fn falloff(kind: core.Falloff, x: f32) -> f32 {
+    match kind {
+        .Smooth => std.f32.min(1.0, 3.0 * x * x - 2.0 * x * x * x),
+        .Sphere => std.f32.sqrt(2.0 * x - x * x),
+        .Root => std.f32.sqrt(x),
+        .InverseSquare => x * (2.0 - x),
+        .Sharp => x * x,
+        .Linear | .Random => x,
+        .Constant => 1.0,
+    }
+}
+
+priv fn nothing(mut c: Context) -> Status { c.info("no object is selected"); .Cancelled }
+
+/// Move selected items
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "transform.translate", name: "Move")
+pub struct Translate {
+    /// How far, along the axes of the orientation
+    @core.Rna(name: "Move", unit: "translation")
+    value: math.Vec3 = math.Vec3.ZERO,
+    @core.Rna(flatten: true)
+    options: TransformOptions = TransformOptions {},
+}
+impl Operator for Translate {
+    fn op_exec(mut c: Context, p: Self) -> Status fails { Error } {
+        let t = start(mut c, p.options, false, .None)?
+        if t.items.is_empty() { return nothing(mut c) }
+        for i in t.items {
+            let by = i.inward.mul_vec3(t.axes_for(i).mul_vec3(p.value)).scale(i.factor)
+            let x = c.doc.main.objects.edit(i.object)
+            x[0].location = pick(x[0].lock_location, x[0].location, x[0].location.add(by))
+        }
+        .Finished
+    }
+}
+
+/// Rotate selected items
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "transform.rotate", name: "Rotate")
+pub struct Rotate {
+    /// How far, counterclockwise when the axis points at you
+    @core.Rna(name: "Angle", soft_min: "-6.2831855", soft_max: "6.2831855", unit: "angle")
+    value: f32 = 0.0,
+    @core.Rna(name: "Axis")
+    orient_axis: Axis = .Z,
+    /// The point to turn around, in place of the scene's pivot point
+    @core.Rna(name: "Center Override", unit: "xyz", hidden: true)
+    center_override: Option<math.Vec3> = .None,
+    @core.Rna(flatten: true)
+    options: TransformOptions = TransformOptions {},
+}
+impl Operator for Rotate {
+    fn op_exec(mut c: Context, p: Self) -> Status fails { Error } {
+        let t = start(mut c, p.options, true, p.center_override)?
+        if t.items.is_empty() { return nothing(mut c) }
+        let on = p.options.constraint_axis
+        for i in t.items {
+            let own = t.axes_for(i)
+            // Two axes together stand for the third.
+            let axis = if on[0] != on[1] && on[1] == on[2] { own.x_axis } else if on[0] != on[1] && on[0] == on[2] { own.y_axis } else if on[0] == on[1] && on[1] != on[2] { own.z_axis } else {
+                match p.orient_axis { .X => t.space.x_axis, .Y => t.space.y_axis, .Z => t.space.z_axis }
+            }
+            let turn = core.axis_angle_to_mat3(axis, p.value * i.factor)
+            let around = if t.around_each { i.center } else { t.pivot }
+            let x = c.doc.main.objects.edit(i.object)
+            let was = x[0].clone()
+            if !i.follows {
+                let by = turn.mul_vec3(i.center.sub(around)).add(around).sub(i.center)
+                x[0].location = pick(was.lock_location, was.location, was.location.add(i.inward.mul_vec3(by)))
+            }
+            if t.places_only { continue }
+            turn_object(mut x[0], i.inward.mul(turn).mul(i.outward))
+            hold_rotation(mut x[0], was)
+        }
+        .Finished
+    }
+}
+
+/// Turns an object in the space of its own location.
+priv fn turn_object(mut o: core.Object, turn: math.Mat3) {
+    match o.rotation_mode {
+        .Quaternion => {
+            let delta = o.delta_rotation_quaternion
+            let q = core.mat3_to_quat(turn.mul(core.quat_to_mat3(core.quat_normalize(delta))))
+            let undo = core.quat_normalize(math.Quat { w: delta.w, x: -delta.x, y: -delta.y, z: -delta.z })
+            o.rotation_quaternion = core.quat_mul(core.quat_mul(undo, q), o.rotation_quaternion)
+        },
+        .AxisAngle => {
+            let r = o.rotation_axis_angle
+            let had = core.mat3_to_quat(core.axis_angle_to_mat3(math.Vec3 { x: r.y, y: r.z, z: r.w }, r.x))
+            o.rotation_axis_angle = core.quat_to_axis_angle(core.quat_mul(core.mat3_to_quat(turn), had))
+        },
+        mode => {
+            let (own, delta) = (o.rotation_euler, o.delta_rotation_euler)
+            if delta.dot(delta) == 0.0 { o.rotation_euler = core.mat3_to_euler(turn.mul(core.euler_to_mat3(own, mode)), mode, .Some(own)); return }
+            let d = core.euler_to_quat(delta, mode)
+            let whole = core.mat3_to_euler(core.quat_to_mat3(core.quat_mul(d, core.euler_to_quat(own, mode))), mode, .None)
+            let turned = core.mat3_to_euler(turn.mul(core.euler_to_mat3(whole, mode)), mode, .Some(own))
+            let undo = math.Quat { w: d.w, x: -d.x, y: -d.y, z: -d.z }
+            o.rotation_euler = core.mat3_to_euler(core.quat_to_mat3(core.quat_mul(undo, core.euler_to_quat(turned, mode))), mode, .None)
+        },
+    }
+}
+
+/// Scale (resize) selected items
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "transform.resize", name: "Resize")
+pub struct Resize {
+    /// How many times larger, along the axes of the orientation
+    @core.Rna(name: "Scale", unit: "xyz")
+    value: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+    /// The point that stays where it is, in place of the scene's pivot point
+    @core.Rna(name: "Center Override", unit: "xyz", hidden: true)
+    center_override: Option<math.Vec3> = .None,
+    @core.Rna(flatten: true)
+    options: TransformOptions = TransformOptions {},
+}
+impl Operator for Resize {
+    fn op_exec(mut c: Context, p: Self) -> Status fails { Error } {
+        let t = start(mut c, p.options, false, p.center_override)?
+        if t.items.is_empty() { return nothing(mut c) }
+        for i in t.items {
+            let axes = t.axes_for(i)
+            let grow = axes.mul(math.Mat3.from_diagonal(p.value)).mul(axes.try_inverse() ?? math.Mat3.IDENTITY)
+            let x = c.doc.main.objects.edit(i.object)
+            if !t.places_only {
+                let s = signed_size(grow.mul(i.axes), i.axes)
+                let one = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+                x[0].scale = pick(x[0].lock_scale, x[0].scale, x[0].scale.mul(one.add(s.sub(one).scale(i.factor))))
+            }
+            let around = if t.around_each { i.center } else { t.pivot }
+            let by = grow.mul_vec3(i.center.sub(around)).add(around).sub(i.center).scale(i.factor)
+            x[0].location = pick(x[0].lock_location, x[0].location, x[0].location.add(i.inward.mul_vec3(by)))
+        }
+        .Finished
+    }
+}
+
+/// How long the axes of `m` are, negative for one that turned around compared to `was`.
+priv fn signed_size(m: math.Mat3, was: math.Mat3) -> math.Vec3 {
+    let parts = core.decompose(math.Mat4.from_mat3_translation(m, math.Vec3.ZERO))
+    let (r, s) = (parts.rotation, parts.scale)
+    math.Vec3 {
+        x: if r.x_axis.dot(was.x_axis) < 0.0 { -s.x } else { s.x },
+        y: if r.y_axis.dot(was.y_axis) < 0.0 { -s.y } else { s.y },
+        z: if r.z_axis.dot(was.z_axis) < 0.0 { -s.z } else { s.z },
+    }
+}
