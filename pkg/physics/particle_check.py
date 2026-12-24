@@ -6,15 +6,21 @@ import items
 
 
 def particles(case, w):
-    for settings in list(bpy.data.particles):
-        if not settings.users:
-            bpy.data.particles.remove(settings)
+    bpy.data.batch_remove(list(bpy.data.particles))
     bpy.ops.mesh.primitive_plane_add()
     ob = bpy.context.object
     for _ in range(case.get("systems", 1)):
         bpy.ops.object.particle_system_add()
     guide = case["feature"] == "force.GUIDE"
     _, module, name = ("op.object.particle_system_add" if guide else case["feature"]).split(".")
+    owner = ob
+    if name == "copy_particle_systems":
+        owner.particle_systems[1].settings.count = 7
+        bpy.ops.mesh.primitive_plane_add(location=(2, 0, 0))
+        ob = bpy.context.object
+        bpy.ops.object.particle_system_add()
+        owner.select_set(True)
+        bpy.context.view_layer.objects.active = owner
 
     def snapshot():
         numbers = [len(ob.particle_systems)]
@@ -27,7 +33,7 @@ def particles(case, w):
                 numbers.extend([t.system, t.time, t.duration])
         return numbers, labels
 
-    with bpy.context.temp_override(particle_system=ob.particle_systems.active):
+    with bpy.context.temp_override(particle_system=owner.particle_systems.active):
         if name.startswith("target_"):
             for i in range(2):
                 bpy.ops.particle.new_target()
