@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// The port's side of the checks in ../parity.json: it builds the scene of a case, runs the operator
+/// and writes down everything that is there afterwards, as `oracle.py` does with the real Blender.
+namespace objects.parity
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { parity.port.serve_fn(answer) }
+
+priv fn answer(c: parity.port.Case, mut out: parity.port.Answers) -> Result<(), parity.port.Refused> { try run_case(c, mut out) }
+
+priv fn no<T>(why: str) -> T fails { parity.port.Refused } { fail .No { why: why.clone() } }
+
+/// A JSON file that the case names.
+priv fn file(c: parity.port.Case, key: str) -> core.Value fails { parity.port.Refused } {
+    let text = c.file_text([key.clone()])?
+    core.Value.from_json(std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .No { why: "$key is not JSON" } })
+}
+
+priv fn run_case(c: parity.port.Case, mut out: parity.port.Answers) fails { parity.port.Refused } {
+    let scene = file(c, "scene")?
+    let table = file(c, "fields")?
+    let asked = core.Value.from_json(c.json)
+    let r = registry()
+    let s = ops.Session.new(r, core.Doc.new())
+    build(mut s.context, scene, c)?
+    if asked.field("set") is .Some(.Struct(all)) { for (name, props) in all { let p = find(s.context.doc, name)?; assign(mut s.context.doc, p, props)? } }
+    s.context.doc.sync_layers()
+    if asked.field("layer") is .Some(layer) { set_layer(mut s.context.doc, layer)? }
+    s.context.update()
+    if asked.field("before") is .Some(.List(steps)) {
+        for step in steps {
+            let .List(pair) = step else { continue }
+            let name = text(pair[0])
+            let args = with_blocks(s.context.doc, pair[1])?
+            let ran = try s.run(ops.Call { id: name.clone(), args })
+            match ran {
+                .Err(e) => fail .No { why: "$name: $e" },
+                .Ok(o) => if o.status != .Finished { fail .No { why: "$name was cancelled" } },
+            }
+        }
+    }
+    let feature = c.feature()
+    let id = c.text(["call"], feature[3..].clone())
+    let args = if asked.field("props") is .Some(p) { with_blocks(s.context.doc, p)? } else { core.Value.None }
+    let refused = c.flag(["refused"], false)
+    let ran = try s.run(ops.Call { id, args })
+    match ran {
+        .Err(e) => if !refused || e is .Unknown { .. } | .Property { .. } { fail .No { why: "$e" } },
+        .Ok(o) => if (o.status == .Finished) == refused { fail .No { why: if refused { "it did not refuse" } else { "it was cancelled" } } },
+    }
+    s.context.update()
+    write_state(s.context, table, mut out)?
+}
+
+priv fn text(v: core.Value) -> str { match v { .Str(s) => s.clone(), _ => "" } }
+priv fn text_at(v: core.Value, key: str) -> str { if v.field(key) is .Some(.Str(s)) { s.clone() } else { "" } }
+priv fn list_at(v: core.Value, key: str) -> Vec<core.Value> { if v.field(key) is .Some(.List(items)) { items.clone() } else { [] } }
+priv fn texts_at(v: core.Value, key: str) -> Vec<str> { [text(x) for x in list_at(v, key)] }
+
+priv fn kinds() -> Vec<core.Kind> { [std.arena.Ordinal.of(i) for i in 0..std.arena.Ordinal.index(core.Kind.Library) + 1] }
+
+/// `Mesh/Cube`, or `Cube` for an object.
+priv fn find(d: core.Doc, name: str) -> core.Ptr fails { parity.port.Refused } {
+    let at = name.find("/") catch { std.NotFound { .. } => 0 }
+    let (kind, rest) = if at > 0 { (name[..at].clone(), name[at + 1..].clone()) } else { ("Object", name.clone()) }
+    for k in kinds() { if "$k" == kind { if d.main.find(k, rest) is .Some(p) { return p } } }
+    fail .No { why: "the scene has no $kind called $rest" }
+}
+
+/// `v` with `@Mesh/Cube` replaced by the data-block and `#Mesh/Cube` by its uid.
+priv fn with_blocks(d: core.Doc, v: core.Value) -> core.Value fails { parity.port.Refused } {
+    match v {
+        .Str(s) if s.starts_with("@") => .Ptr(find(d, s[1..])?),
+        .Str(s) if s.starts_with("#") => { let p = find(d, s[1..])?; .Int(if p.kind == .Scene { 0 } else { p.uid.to_i64() }) },
+        .List(items) => { let out: Vec<core.Value> = []; for x in items { out.push(with_blocks(d, x)?) }; .List(out) },
+        .Struct(items) => { let out: Vec<(str, core.Value)> = []; for (k, x) in items { out.push((k.clone(), with_blocks(d, x)?)) }; .Struct(out) },
+        _ => v.clone(),
+    }
+}
+
+priv fn assign(mut d: core.Doc, p: core.Ptr, props: core.Value) fails { parity.port.Refused } {
+    let .Struct(all) = props else { return }
+    for (path, v) in all {
+        let v = with_blocks(d, v)?
+        d.set(p, path, v) catch { e => fail .No { why: "${d.main.id(p).name}: $e" } }
+    }
+}
+
+// Building the scene.
+
+priv fn build(mut c: ops.Context, spec: core.Value, given: parity.port.Case) fails { parity.port.Refused } {
+    for s in list_at(spec, "scenes") { let name = text_at(s, "name"); if c.doc.main.scenes.find(name) is .None { let _ = c.doc.add_scene(name) } }
+    for s in list_at(spec, "data") {
+        let p = make_data(mut c.doc, s, given)?
+        let materials: Vec<core.Ptr> = []
+        for m in texts_at(s, "materials") { materials.push(find(c.doc, "Material/$m")?) }
+        if !materials.is_empty() { c.doc.set_data_materials(p, materials) }
+        if s.field("props") is .Some(props) { assign(mut c.doc, p, props)? }
+    }
+    let objects = list_at(spec, "objects")
+    for o in objects {
+        let data = if o.field("data") is .Some(.Str(name)) { find(c.doc, name)? } else { core.Ptr.NONE }
+        let p = c.doc.main.objects.add(text_at(o, "name"), core.Object.showing(data))
+        if !data.is_none() { { let had = c.doc.data_materials(data); c.doc.set_data_materials(data, had) } }
+        let _ = p
+    }
+    for x in list_at(spec, "collections") {
+        let p = c.doc.main.collections.add(text_at(x, "name"), core.Collection {})
+        let up = if x.field("in") is .Some(.Str(name)) { name.clone() } else { "Scene/Scene" }
+        if up != "" { let to = find(c.doc, up)?; let _ = c.doc.link_collection(p, to) }
+        for o in texts_at(x, "objects") { let o = find(c.doc, o)?; c.doc.link(o, p) }
+    }
+    for s in list_at(spec, "scenes") {
+        let p = find(c.doc, "Scene/${text_at(s, "name")}")?
+        for o in texts_at(s, "objects") { let o = find(c.doc, o)?; c.doc.link(o, p) }
+    }
+    for o in objects {
+        let p = find(c.doc, text_at(o, "name"))?
+        for m in list_at(o, "modifiers") {
+            let .Some(made) = c.types.new_modifier(text_at(m, "type"), text_at(m, "name")) else { fail .No { why: "the modifier ${text_at(m, "type")} is not ported" } }
+            let x = c.doc.main.objects.edit(p)
+            x[0].modifiers.push(made)
+            if m.field("props") is .Some(.Struct(props)) {
+                for (path, v) in props { assign(mut c.doc, p, .Struct([("modifiers[\"${text_at(m, "name")}\"].$path", v.clone())]))? }
+            }
+        }
+        if !list_at(o, "constraints").is_empty() { fail .No { why: "constraints are not ported" } }
+        if o.field("groups") is .Some(.Struct(groups)) { add_groups(mut c.doc, p, groups) }
+        if o.field("props") is .Some(props) { assign(mut c.doc, p, props)? }
+    }
+    for x in list_at(spec, "collections") { if x.field("props") is .Some(props) { let p = find(c.doc, "Collection/${text_at(x, "name")}")?; assign(mut c.doc, p, props)? } }
+    for s in list_at(spec, "scenes") {
+        let p = find(c.doc, "Scene/${text_at(s, "name")}")?
+        if s.field("props") is .Some(props) { assign(mut c.doc, p, props)? }
+        for m in list_at(s, "markers") {
+            let camera = if m.field("camera") is .Some(.Str(name)) { find(c.doc, name)? } else { core.Ptr.NONE }
+            let frame = if m.field("frame") is .Some(.Int(n)) { n.to_i32() } else { 0 }
+            let x = c.doc.main.scenes.edit(p)
+            x[0].timeline_markers.push(core.TimelineMarker { name: text_at(m, "name"), frame, camera, select: m.field("select") is .Some(.Bool(true)) })
+        }
+    }
+    c.doc.sync_layers()
+    if spec.field("layer") is .Some(layer) { set_layer(mut c.doc, layer)? }
+}
+
+priv fn add_groups(mut d: core.Doc, p: core.Ptr, groups: Vec<(str, core.Value)>) {
+    let data = d.main.objects.at(p).data
+    let x = d.main.meshes.edit(data)
+    let count = x[0].verts_num()
+    let at: Vec<Vec<core.Weight>> = Vec.filled(count, [])
+    for g in 0..groups.len() {
+        x[0].vertex_groups.push(core.VertexGroup { name: groups[g].0.clone() })
+        let .List(members) = groups[g].1 else { continue }
+        for v in 0..members.len() { let w = members[v].as_f64() ?? 0.0; if w != 0.0 { at[v].push(core.Weight { group: g.to_u32(), weight: w.to_f32() }) } }
+    }
+    x[0].weight_offsets = [0]
+    x[0].weights = []
+    for v in 0..count {
+        for w in at[v] { x[0].weights.push(w) }
+        let end = x[0].weights.len().to_u32()
+        x[0].weight_offsets.push(end)
+    }
+}
+
+priv fn make_data(mut d: core.Doc, s: core.Value, given: parity.port.Case) -> core.Ptr fails { parity.port.Refused } {
+    let (kind, name, type) = (text_at(s, "kind"), text_at(s, "name"), text_at(s, "type"))
+    let p = match kind {
+        "Mesh" => {
+            let m = if s.field("mesh") is .Some(.Str(which)) { mesh_of(core.Value.from_json(std.json.Value.parse(given.file_text(["meshes", which.clone()])?) ?? std.json.Value.Null))? } else { core.Mesh {} }
+            d.main.meshes.add(name, m)
+        },
+        "Curve" => {
+            let cu = core.Curve.of_kind(match type { "SURFACE" => .Surface, "FONT" => .Font, _ => .Curve })
+            if type == "" || type == "CURVE" { cu.dimensions = .N3d }
+            
+            for x in list_at(s, "splines") { cu.splines.push(spline_of(x)?) }
+            d.main.curves.add(name, cu)
+        },
+        _ => {
+            let found: Option<core.Kind> = .None
+            for k in kinds() { if "$k" == kind { found = .Some(k) } }
+            let .Some(k) = found else { fail .No { why: "there is no $kind in the document yet" } }
+            d.main.create(k, name)
+        },
+    }
+    if type != "" && kind != "Curve" { d.set(p, "type", .Str(type)) catch { e => fail .No { why: "$name: $e" } } }
+    p
+}
+
+priv fn spline_of(x: core.Value) -> core.Spline fails { parity.port.Refused } {
+    let out = core.Spline { type: .Bezier }
+    let points = list_at(x, "points")
+    let kind = if text_at(x, "type") == "" { "BEZIER" } else { text_at(x, "type") }
+    let put: Result<(), core.RnaError> = try core.Rna.rna_write(mut out.type, [], .Str(kind.clone()))
+    let .Struct(all) = x else { return out }
+    for (key, v) in all { if key != "type" && key != "points" { put = if put is .Ok(_) { try core.Rna.rna_write(mut out, [.Name(key.clone())], v) } else { put.clone() } } }
+    for q in points {
+        if kind == "BEZIER" {
+            let b = core.BezierPoint {}
+            if put is .Ok(_) { put = try core.Rna.rna_write(mut b, [], q) }
+            out.bezier_points.push(b)
+        } else {
+            let b = core.SplinePoint {}
+            if put is .Ok(_) { put = try core.Rna.rna_write(mut b, [], q) }
+            out.points.push(b)
+        }
+    }
+    if put is .Err(e) { fail .No { why: "a spline: $e" } }
+    objects.calc_handles(mut out)
+    out.point_count_u = points.len().to_i32()
+    out
+}
+
+/// A mesh from the JSON of the shared fixtures.
+priv fn mesh_of(v: core.Value) -> core.Mesh fails { parity.port.Refused } {
+    let m = core.Mesh { corner_verts: whole(v, "corner_verts"), corner_edges: whole(v, "corner_edges"), face_offsets: whole(v, "face_offsets") }
+    if m.face_offsets.is_empty() { m.face_offsets = [0] }
+    let at = numbers(v, "positions")
+    for i in 0..at.len() / 3 { m.positions.push(math.Vec3 { x: at[i * 3], y: at[i * 3 + 1], z: at[i * 3 + 2] }) }
+    let edges = whole(v, "edges")
+    for i in 0..edges.len() / 2 { m.edges.push([edges[i * 2], edges[i * 2 + 1]]) }
+    if m.corner_edges.is_empty() { m.calc_edges() }
+    if v.field("attributes") is .Some(.Struct(all)) {
+        for (key, a) in all {
+            let name = key.clone()
+            let domain = match text_at(a, "domain") { "point" => core.Domain.Point, "edge" => core.Domain.Edge, "face" => core.Domain.Face, _ => core.Domain.Corner }
+            let x = numbers(a, "data")
+            match text_at(a, "type") {
+                "FLOAT2" => { m.put(name, domain, [math.Vec2 { x: x[i * 2], y: x[i * 2 + 1] } for i in 0..x.len() / 2]); if m.active_uv == "" { m.active_uv = name.clone() } },
+                "BOOLEAN" => m.put(name, domain, [y != 0.0 for y in x]),
+                "INT" => m.put(name, domain, [y.to_i32() for y in x]),
+                "FLOAT_VECTOR" => m.put(name, domain, [math.Vec3 { x: x[i * 3], y: x[i * 3 + 1], z: x[i * 3 + 2] } for i in 0..x.len() / 3]),
+                "FLOAT_COLOR" => m.put(name, domain, [math.Vec4 { x: x[i * 4], y: x[i * 4 + 1], z: x[i * 4 + 2], w: x[i * 4 + 3] } for i in 0..x.len() / 4]),
+                _ => m.put(name, domain, x),
+            }
+        }
+    }
+    if m.broken() is .Some(why) { fail .No { why } }
+    m
+}
+
+priv fn numbers(v: core.Value, key: str) -> Vec<f32> { [(x.as_f64() ?? 0.0).to_f32() for x in list_at(v, key)] }
+priv fn whole(v: core.Value, key: str) -> Vec<u32> { [(x.as_i64() ?? 0).to_u32() for x in list_at(v, key)] }
+
+priv fn set_layer(mut d: core.Doc, spec: core.Value) fails { parity.port.Refused } {
+    for (key, what) in [("exclude", 0u8), ("hide_collections", 1u8), ("holdout", 2u8)] {
+        for name in texts_at(spec, key) {
+            let p = find(d, "Collection/$name")?
+            // Excluding a collection excludes the ones in it.
+            let which = if what == 0 { [x for x in below(d, p)] } else { [p].to_vec() }
+            for q in which {
+                let known = d.layer().collections.any({ x => x.collection == q })
+                let l = d.edit_layer()
+                if !known { l[0].collections.push(core.LayerCollection { collection: q }) }
+                for i in 0..l[0].collections.len() {
+                    if l[0].collections[i].collection != q { continue }
+                    match what { 0 => l[0].collections[i].exclude = true, 1 => l[0].collections[i].hide_viewport = true, _ => l[0].collections[i].holdout = true }
+                }
+            }
+        }
+    }
+    d.sync_layers()
+    if spec.field("select") is .Some(_) { d.deselect_all() }
+    let hidden: Vec<core.Ptr> = []
+    for name in texts_at(spec, "hide") { hidden.push(find(d, name)?) }
+    let l = d.edit_layer()
+    for b in mut l[0].bases { if hidden.contains(b.object) { b.hide_viewport = true; b.select = false } }
+    let on: Vec<core.Ptr> = []
+    for name in texts_at(spec, "select") { on.push(find(d, name)?) }
+    d.select(on, true)
+    if spec.field("active") is .Some(.Str(name)) { let p = if name == "" { core.Ptr.NONE } else { find(d, name)? }; d.set_active(p) }
+    if spec.field("collection") is .Some(.Str(name)) { let p = find(d, "Collection/$name")?; let l = d.edit_layer(); l[0].active_collection = p }
+}
+
+priv fn below(d: core.Doc, p: core.Ptr) -> Vec<core.Ptr> {
+    let out = [p].to_vec()
+    let at: u64 = 0
+    while at < out.len() {
+        for x in d.collection(out[at]).children { if !out.contains(x) { out.push(x) } }
+        at += 1
+    }
+    out
+}
+
+// Reading it back.
+
+priv fn name_of(d: core.Doc, p: core.Ptr) -> str { if p.is_none() || !d.main.has(p) { "none" } else { d.main.id(p).name.clone() } }
+
+priv fn flatten(v: core.Value, mut out: Vec<f32>) {
+    match v {
+        .Bool(b) => out.push(if b { 1.0 } else { 0.0 }),
+        .List(items) => { for x in items { flatten(x, mut out) } },
+        _ => out.push((v.as_f64() ?? 0.0).to_f32()),
+    }
+}
+
+/// The value as text when it is one.
+priv fn shown(d: core.Doc, v: core.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Ptr(p) => .Some(name_of(d, p)),
+        .Set(items) => { let all = items.clone(); all.sort(); .Some(std.text.join(all, ",")) },
+        _ => .None,
+    }
+}
+
+priv fn write_value(d: core.Doc, name: str, path: str, v: core.Value, mut lines: Vec<str>, mut out: parity.port.Answers) {
+    if shown(d, v) is .Some(s) { lines.push("$path = $s"); return }
+    let xs: Vec<f32> = []
+    flatten(v, mut xs)
+    out.values("$name $path", 1, xs)
+}
+
+priv fn paths_of(table: core.Value, kind: str) -> Vec<str> { texts_at(table, kind) }
+
+priv fn write_fields(d: core.Doc, p: core.Ptr, name: str, prefix: str, paths: Vec<str>, mut lines: Vec<str>, mut out: parity.port.Answers) fails { parity.port.Refused } {
+    for entry in paths {
+        // "text.body|body": what Blender calls it comes second.
+        let path = entry.split("|")[0].clone()
+        let v = d.get(p, "$prefix$path", std.u64.MAX) catch { e => fail .No { why: "$name: $e" } }
+        write_value(d, name, path, v, mut lines, mut out)
+    }
+}
+
+priv fn mode_name(d: core.Doc) -> str {
+    let active = d.active()
+    if active.is_none() { return "OBJECT" }
+    let mode = text(core.read_all(d.main.objects.at(active).mode, 1))
+    match mode {
+        "EDIT" => { let type = objects.object_type(d, active); "EDIT_" .concat(if type is .Some(t) { let id = text(core.read_all(t, 1)); if id == "FONT" { "TEXT" } else { id } } else { "" }) },
+        "VERTEX_PAINT" => "PAINT_VERTEX",
+        "WEIGHT_PAINT" => "PAINT_WEIGHT",
+        "TEXTURE_PAINT" => "PAINT_TEXTURE",
+        "PARTICLE_EDIT" => "PARTICLE",
+        _ => mode,
+    }
+}
+
+priv fn write_tree(d: core.Doc, scene: core.Ptr, l: core.ViewLayer, at: core.Ptr, depth: u64, mut lines: Vec<str>) {
+    let c = d.collection(at).to_owned()
+    let flags: Vec<str> = []
+    let line = ""
+    for _ in 0..depth { line.push("  ") }
+    if depth > 0 {
+        if c.hide_select { flags.push("hide_select") }
+        if c.hide_viewport { flags.push("hide_viewport") }
+        if c.hide_render { flags.push("hide_render") }
+        for x in l.collections {
+            if x.collection != at { continue }
+            if x.exclude { flags.push("layer.exclude") }
+            if x.hide_viewport { flags.push("layer.hide_viewport") }
+            if x.holdout { flags.push("layer.holdout") }
+            if x.indirect_only { flags.push("layer.indirect_only") }
+        }
+    }
+    line.push("${if depth == 0 { "Scene Collection" } else { name_of(d, at) }} [${std.text.join([name_of(d, o) for o in c.objects], ", ")}] ${std.text.join(flags, " ")}")
+    lines.push(line)
+    for child in c.children { write_tree(d, scene, l, child, depth + 1, mut lines) }
+}
+
+priv fn write_state(c: ops.Context, table: core.Value, mut out: parity.port.Answers) fails { parity.port.Refused } {
+    let d: view core.Doc = c.doc
+    let doc = ["scene ${name_of(d, d.scene)}, layer ${d.layer().name}, mode ${mode_name(d)}"].to_vec()
+    let seen = d.visibility()
+    let scenes = by_name(d, .Scene)
+    for p in scenes {
+        let s = d.main.scenes.at(p).to_owned()
+        for i in 0..s.view_layers.len() {
+            let l = s.view_layers[i].clone()
+            let here = p == d.scene && l.name == d.layer().name
+            doc.push("${name_of(d, p)}/${l.name}: active ${name_of(d, l.active)}, in ${if l.active_collection.kind == .Scene { "Scene Collection" } else { name_of(d, l.active_collection) }}")
+            write_tree(d, p, l, p, 0, mut doc)
+            let names: Vec<str> = []
+            for b in l.bases {
+                let on = if here { seen.any({ v => v.object == b.object && v.selected }) } else { b.select }
+                names.push("${name_of(d, b.object)}${if on { "*" } else { "" }}${if b.hide_viewport { "-" } else { "" }}")
+            }
+            doc.push("  objects: ${std.text.join(names, ", ")}")
+        }
+        for m in s.timeline_markers {
+            doc.push("  marker ${m.name} at ${m.frame}${if m.select { " selected" } else { "" }}${if m.camera.is_none() { "" } else { " camera ${name_of(d, m.camera)}" }}")
+        }
+        let lines: Vec<str> = []
+        let name = "Scene ${name_of(d, p)}"
+        write_fields(d, p, name, "", paths_of(table, "Scene"), mut lines, mut out)?
+        out.text("$name text", lines)
+    }
+    doc.push("visible: ${std.text.join([name_of(d, v.object) for v in seen if v.visible], ", ")}")
+    out.text("document", doc)
+    for kind in kinds() {
+        let what = "$kind"
+        if kind == .Scene || table.field(what) is .None { continue }
+        let blocks = by_name(d, kind)
+        if blocks.is_empty() { continue }
+        out.text(what, ["${name_of(d, p)}, ${d.users(p)} users${if d.main.id(p).use_fake_user { ", fake" } else { "" }}" for p in blocks])
+        for p in blocks {
+            let name = "$what ${name_of(d, p)}"
+            let lines: Vec<str> = []
+            let paths = paths_of(table, what)
+            if kind == .Curve && d.main.curves.at(p).kind != .Font { paths.retain { path => !path.contains("|") } }
+            if kind == .Light { paths.retain { path => light_has(d, p, path) } }
+            write_fields(d, p, name, "", paths, mut lines, mut out)?
+            if kind == .Object { write_object(c, p, name, table, seen, mut lines, mut out)? }
+            if kind == .Mesh { write_mesh(d, p, name, mut lines, mut out) }
+            if kind == .Curve {
+                lines.push("materials = ${std.text.join([name_of(d, m) for m in d.main.curves.at(p).materials], ", ")}")
+                write_splines(d, p, name, table, mut lines, mut out)?
+            }
+            out.text("$name text", lines)
+        }
+    }
+}
+
+priv fn by_name(d: core.Doc, kind: core.Kind) -> Vec<core.Ptr> {
+    let all = d.main.all(kind)
+    all.sort_by { a, b => d.main.id(a).name.cmp(d.main.id(b).name) }
+    all
+}
+
+/// Blender shows only the properties of a light's own type.
+priv fn light_has(d: core.Doc, p: core.Ptr, path: str) -> bool {
+    let type = d.main.lights.at(p).type
+    match path {
+        "shape" | "size" | "size_y" | "spread" => type == .Area,
+        "spot_size" | "spot_blend" | "show_cone" | "use_square" => type == .Spot,
+        "angle" => type == .Sun,
+        "use_soft_falloff" => type == .Point || type == .Spot,
+        _ => true,
+    }
+}
+
+priv fn write_object(c: ops.Context, p: core.Ptr, name: str, table: core.Value, seen: Vec<core.Visibility>, mut lines: Vec<str>, mut out: parity.port.Answers) fails { parity.port.Refused } {
+    let d: view core.Doc = c.doc
+    let o = d.main.objects.at(p).to_owned()
+    if seen.any({ v => v.object == p && v.visible }) {
+        let xs: Vec<f32> = []
+        flatten(core.read_all(c.graph.matrix_world(p), 16), mut xs)
+        out.transforms("$name matrix_world", xs)
+    }
+    lines.push("slots = ${std.text.join(["${if o.material_slots[i].link == .Object { "OBJECT" } else { "DATA" }}:${name_of(d, d.slot_material(p, i))}" for i in 0..o.material_slots.len()], ", ")}")
+    for m in o.modifiers {
+        lines.push("modifier ${m.name} ${m.type}")
+        write_fields(d, p, "$name modifier ${m.name}", "modifiers[\"${m.name}\"].", paths_of(table, "modifier ${m.type}"), mut lines, mut out)?
+    }
+}
+
+priv fn write_mesh(d: core.Doc, p: core.Ptr, name: str, mut lines: Vec<str>, mut out: parity.port.Answers) {
+    let m = d.main.meshes.at(p).to_owned()
+    let x = parity.port.Mesh.empty()
+    for v in m.positions { x.positions.push(v.x); x.positions.push(v.y); x.positions.push(v.z) }
+    for e in m.edges { x.edges.push(e[0]); x.edges.push(e[1]) }
+    x.face_offsets = m.face_offsets.clone()
+    x.corner_verts = m.corner_verts.clone()
+    x.corner_edges = m.corner_edges.clone()
+    for a in m.attributes {
+        if a.name.starts_with(".") { continue }
+        let data: Vec<f32> = []
+        flatten(core.read_all(a.data, std.u64.MAX), mut data)
+        let domain = match a.domain { .Point => "point", .Edge => "edge", .Face => "face", _ => "corner" }
+        let size = if a.data.len() == 0 { size_of(a.data) } else { data.len() / a.data.len() }
+        if a.data is .ByteColor(_) { for i in 0..data.len() { data[i] = byte_color(data[i], i % 4 == 3) } }
+        x.attributes.push(parity.port.Attribute { name: a.name.clone(), domain, size, data })
+    }
+    out.mesh(name, x)
+    lines.push("materials = ${std.text.join([name_of(d, q) for q in m.materials], ", ")}")
+    let used = d.main.objects.all().any({ o => d.main.objects.at(o).data == p })
+    lines.push("groups = ${std.text.join([g.name.clone() for g in m.vertex_groups if used], ", ")}")
+    let weights: Vec<f32> = []
+    if m.weight_offsets.len() > 0 {
+        for v in 0..m.verts_num() {
+            let own = [m.weights[i] for i in m.weight_offsets[v].to_u64()..m.weight_offsets[v + 1].to_u64()]
+            own.sort_by { a, b => a.group.cmp(b.group) }
+            for w in own { weights.push(v.to_f32()); weights.push(w.group.to_f32()); weights.push(w.weight) }
+        }
+    }
+    if weights.len() > 0 { out.values("$name weights", 3, weights) }
+}
+
+priv fn size_of(d: core.AttrData) -> u64 {
+    match d { .FloatVector(_) => 3, .Float2(_) | .Int16x2(_) | .Int32x2(_) => 2, .FloatColor(_) | .ByteColor(_) | .Quaternion(_) => 4, .Float4x4(_) => 16, _ => 1 }
+}
+
+/// Blender's scripts read byte colours in linear light.
+priv fn byte_color(x: f32, alpha: bool) -> f32 {
+    let c = x / 255.0
+    if alpha { c } else if c < 0.04045 { if c < 0.0 { 0.0 } else { c * (1.0 / 12.92) } } else { std.f32.pow((c + 0.055) * (1.0 / 1.055), 2.4) }
+}
+
+priv fn write_splines(d: core.Doc, p: core.Ptr, name: str, table: core.Value, mut lines: Vec<str>, mut out: parity.port.Answers) fails { parity.port.Refused } {
+    let cu = d.main.curves.at(p).to_owned()
+    for i in 0..cu.splines.len() {
+        let at = "$name spline $i"
+        write_fields(d, p, at, "splines[$i].", paths_of(table, "Spline"), mut lines, mut out)?
+        for (kind, list, count) in [("BezierPoint", "bezier_points", cu.splines[i].bezier_points.len()), ("SplinePoint", "points", cu.splines[i].points.len())] {
+            if count == 0 { continue }
+            for path in paths_of(table, kind) {
+                let (words, xs): (Vec<str>, Vec<f32>) = ([], [])
+                for k in 0..count {
+                    let v = d.get(p, "splines[$i].$list[$k].$path", std.u64.MAX) catch { e => fail .No { why: "$at: $e" } }
+                    if shown(d, v) is .Some(s) { words.push(s) } else { flatten(v, mut xs) }
+                }
+                if words.len() > 0 { lines.push("$i $path = ${std.text.join(words, " ")}") } else { out.values("$at points $path", 1, xs) }
+            }
+        }
+    }
+}
+
+/// The operators the checks run. The program registers them through `pkg/wired`.
+priv fn registry() -> ops.Registry {
+    let r = ops.Registry.new()
+    r.add(objects.CameraAdd.op_type())
+    r.add(objects.Delete.op_type())
+    r.add(objects.Duplicate.op_type())
+    r.add(objects.EmptyAdd.op_type())
+    r.add(objects.HideViewClear.op_type())
+    r.add(objects.HideViewSet.op_type())
+    r.add(objects.Join.op_type())
+    r.add(objects.LightAdd.op_type())
+    r.add(objects.LinkToCollection.op_type())
+    r.add(objects.LocationClear.op_type())
+    r.add(objects.MakeSingleUser.op_type())
+    r.add(objects.MaterialSlotAdd.op_type())
+    r.add(objects.MaterialSlotRemove.op_type())
+    r.add(objects.MoveToCollection.op_type())
+    r.add(objects.OriginSet.op_type())
+    r.add(objects.ParentClear.op_type())
+    r.add(objects.ParentSet.op_type())
+    r.add(objects.RotationClear.op_type())
+    r.add(objects.ScaleClear.op_type())
+    r.add(objects.SelectAll.op_type())
+    r.add(objects.SelectByType.op_type())
+    r.add(objects.SelectCamera.op_type())
+    r.add(objects.SelectGrouped.op_type())
+    r.add(objects.SelectHierarchy.op_type())
+    r.add(objects.SelectLess.op_type())
+    r.add(objects.SelectLinked.op_type())
+    r.add(objects.SelectMirror.op_type())
+    r.add(objects.SelectMore.op_type())
+    r.add(objects.SelectPattern.op_type())
+    r.add(objects.SelectRandom.op_type())
+    r.add(objects.SelectSameCollection.op_type())
+    r.add(objects.ShadeFlat.op_type())
+    r.add(objects.ShadeSmooth.op_type())
+    r.add(objects.ShadeSmoothByAngle.op_type())
+    r.add(objects.TransformApply.op_type())
+    r
+}
