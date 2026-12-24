@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/blenkernel/intern/data_transfer.cc, customdata.cc
+namespace deform
+
+priv fn matches(a: core.Attribute, kind: TransferType) -> bool {
+    match kind {
+        .VgroupWeights => false, .BevelWeightVert => a.name == "bevel_weight_vert",
+        .ColorVertex => a.domain == .Point && (a.data is .FloatColor(_) | .ByteColor(_)),
+        .SharpEdge => a.name == "sharp_edge", .Seam => a.name == "uv_seam", .Crease => a.name == "crease_edge",
+        .BevelWeightEdge => a.name == "bevel_weight_edge", .FreestyleEdge => a.name == "freestyle_edge",
+        .CustomNormal => a.name == "custom_normal",
+        .ColorCorner => a.domain == .Corner && (a.data is .FloatColor(_) | .ByteColor(_)),
+        .Uv => a.domain == .Corner && a.data is .Float2(_),
+        .Smooth => a.name == "sharp_face", .FreestyleFace => a.name == "freestyle_face",
+    }
+}
+
+priv fn layer_names(m: core.Mesh, kind: TransferType) -> Vec<str> {
+    if kind == .VgroupWeights { return [g.name.clone() for g in m.vertex_groups] }
+    [a.name.clone() for a in m.attributes if matches(a,kind)]
+}
+
+priv fn active_name(m: core.Mesh, kind: TransferType, names: Vec<str>) -> str {
+    let name = if kind == .Uv { m.active_uv.clone() } else { m.active_color.clone() }
+    if names.contains(name) { name } else if names.is_empty() { "" } else { names[0].clone() }
+}
+
+priv fn mixed(a: f32, b: f32, mode: DataTransferMixMode, factor: f32) -> f32 {
+    let value = match mode {
+        .AboveThreshold => return if a >= factor { b } else { a },
+        .BelowThreshold => return if a <= factor { b } else { a },
+        .Replace => b, .Mix => (a+b)*0.5, .Add => a+b, .Sub => a-b, .Mul => a*b,
+    }
+    a*(1.0-factor)+value*factor
+}
+
+priv fn mapped(values: [f32], pick: Mapping) -> f32 {
+    let value: f32 = 0.0
+    for k in 0..pick.ids.len() { value += values[pick.ids[k]] * pick.weights[k] }
+    value
+}
+
+priv fn copy_layer(mut dst: core.Mesh, name: str, a: core.Attribute, p: DataTransfer, map: [Mapping], factors: [f32], layout: bool) {
+    if layout && dst.attribute_index(name).is_some() { return }
+    match a.data {
+        .Float(values) => {
+            let d = dst.take<f32>(name,a.domain)
+            for i in 0..map.len() { if !map[i].ids.is_empty() { d[i] = mixed(d[i],mapped(values,map[i]),p.mix_mode,factors[i]) } }
+            dst.put(name,a.domain,move d)
+        },
+        .Boolean(values) => {
+            let d = dst.take<bool>(name,a.domain)
+            let src = [if v { 1.0f32 } else { 0.0f32 } for v in values]
+            for i in 0..map.len() {
+                if !map[i].ids.is_empty() && factors[i] >= 0.5 && !(p.mix_mode == .AboveThreshold && !d[i] || p.mix_mode == .BelowThreshold && d[i]) {
+                    d[i] = mapped(src,map[i]) >= 0.5
+                }
+            }
+            dst.put(name,a.domain,move d)
+        },
+        .Float2(values) => {
+            let d = dst.take<math.Vec2>(name,a.domain)
+            for i in 0..map.len() {
+                if map[i].ids.is_empty() { continue }
+                let v = math.Vec2.ZERO
+                for k in 0..map[i].ids.len() { v = v.add(values[map[i].ids[k]].scale(map[i].weights[k])) }
+                d[i] = d[i].scale(1.0-factors[i]).add(v.scale(factors[i]))
+            }
+            dst.put(name,a.domain,move d)
+            if dst.active_uv.is_empty() { dst.active_uv = name.clone() }
+        },
+        .FloatColor(values) => {
+            let create = dst.attribute_index(name).is_none()
+            let d = dst.take<math.Vec4>(name,a.domain)
+            if create { for v in mut d { v = math.Vec4.ONE } }
+            for i in 0..map.len() {
+                if map[i].ids.is_empty() { continue }
+                let v = math.Vec4.ZERO
+                for k in 0..map[i].ids.len() { v = v.add(values[map[i].ids[k]].scale(map[i].weights[k])) }
+                let old = d[i]
+                d[i] = math.Vec4 { x: mixed(old.x,v.x,p.mix_mode,factors[i]), y: mixed(old.y,v.y,p.mix_mode,factors[i]),
+                    z: mixed(old.z,v.z,p.mix_mode,factors[i]), w: mixed(old.w,v.w,p.mix_mode,factors[i]) }
+            }
+            dst.put(name,a.domain,move d)
+            if dst.active_color.is_empty() { dst.active_color = name.clone() }
+        },
+        .ByteColor(values) => {
+            let create = dst.attribute_index(name).is_none()
+            let d = dst.take<[u8;4]>(name,a.domain)
+            if create { for v in mut d { v = [255;4] } }
+            for i in 0..map.len() {
+                if map[i].ids.is_empty() { continue }
+                for c in 0..4 {
+                    let v: f32 = 0.0
+                    for k in 0..map[i].ids.len() { v += values[map[i].ids[k]][c].to_f32()*map[i].weights[k] }
+                    d[i][c] = std.num.clamp(mixed(d[i][c].to_f32()/255.0,v/255.0,p.mix_mode,factors[i])*255.0+0.5,0.0,255.0).to_u8()
+                }
+            }
+            dst.put(name,a.domain,move d)
+        },
+        _ => {},
+    }
+}
+
+priv fn domain_mask(dst: core.Mesh, domain: core.Domain, mask: [f32], factor: f32) -> Vec<f32> {
+    if mask.is_empty() { return Vec.filled(dst.domain_size(domain),factor) }
+    let out: Vec<f32> = []
+    for i in 0..dst.domain_size(domain) {
+        let w = match domain {
+            .Point => mask[i],
+            .Edge => (mask[dst.edges[i][0].to_u64()]+mask[dst.edges[i][1].to_u64()])*0.5,
+            .Corner => mask[dst.corner_verts[i].to_u64()],
+            .Face => {
+                let sum: f32 = 0.0
+                let vertices = dst.face_verts(i)
+                for v in vertices { sum += mask[v.to_u64()] }
+                sum / vertices.len().to_f32()
+            },
+            _ => 1.0,
+        }
+        out.push(w * factor)
+    }
+    out
+}
+
+priv fn transfer_normals(src: core.Mesh, mut dst: core.Mesh, p: DataTransfer, matrix: math.Mat4, mask: [f32]) {
+    let old = corner_spaces(dst,geom.normals_calc_faces(dst.positions,dst.face_offsets,dst.corner_verts))
+    let source = corner_spaces(src,geom.normals_calc_faces(src.positions,src.face_offsets,src.corner_verts))
+    let map = mappings(src,dst,.Corner,p,matrix)
+    let custom = old.normals.clone()
+    let factors = domain_mask(dst,.Corner,mask,p.mix_factor)
+    for i in 0..map.len() {
+        if map[i].ids.is_empty() { continue }
+        let v = math.Vec3.ZERO
+        for k in 0..map[i].ids.len() { v = v.add(source.normals[map[i].ids[k]].scale(map[i].weights[k])) }
+        let n = matrix.transpose().transform_vector3(v).normalize_or_zero()
+        custom[i] = spherical_mix(custom[i],n,factors[i],3.1415927)
+    }
+    store_normals(mut dst,mut custom,false)
+}
+
+priv fn transfer_layers(src: core.Mesh, mut dst: core.Mesh, p: DataTransfer, matrix: math.Mat4, mask: [f32], layout: bool, remove: bool) {
+    let kind = p.data_type
+    if layout && kind == .FreestyleEdge { return }
+    if kind == .CustomNormal {
+        if !layout { transfer_normals(src,mut dst,p,matrix,mask) }
+        return
+    }
+    let sources = layer_names(src,kind)
+    let targets = layer_names(dst,kind)
+    if remove && p.layers_select_src == .All {
+        for name in targets { if !sources.contains(name) { dst.remove_attribute(name) } }
+    }
+    for k in 0..sources.len() {
+        let src_name = sources[k]
+        if p.layers_select_src == .Active && src_name != active_name(src,kind,sources) { continue }
+        let dst_name = src_name.clone()
+        if p.layers_select_dst == .Active && !targets.is_empty() { dst_name = active_name(dst,kind,targets) }
+        else if p.layers_select_dst == .Index && k < targets.len() { dst_name = targets[k].clone() }
+        if !p.use_create && !targets.contains(dst_name) && (kind is .VgroupWeights | .Uv | .ColorVertex | .ColorCorner) { continue }
+        if kind == .VgroupWeights {
+            let j = for g in 0..dst.vertex_groups.len() { if dst.vertex_groups[g].name == dst_name { break g } } else { dst.vertex_groups.len() }
+            if j == dst.vertex_groups.len() { dst.vertex_groups.push(core.VertexGroup { name: dst_name.clone() }) }
+            if layout { continue }
+            let map = mappings(src,dst,.Point,p,matrix)
+            let values = weights(src,src_name,false)
+            let rows = deform.groups.rows(dst)
+            let factors = domain_mask(dst,.Point,mask,p.mix_factor)
+            for i in 0..map.len() {
+                if map[i].ids.is_empty() { continue }
+                let old = rows[i].weight(j)
+                let w = mixed(old ?? 0.0,mapped(values,map[i]),p.mix_mode,factors[i])
+                if w > 0.0 || old.is_some() { rows[i].put_weight(j,std.num.clamp(w,0.0,1.0)) }
+            }
+            deform.groups.store_rows(mut dst,rows)
+        } else if src.attribute_index(src_name) is .Some(a) {
+            let domain = src.attributes[a].domain
+            let map: Vec<Mapping> = if layout { [] } else { mappings(src,dst,domain,p,matrix) }
+            let factors = domain_mask(dst,domain,mask,p.mix_factor)
+            copy_layer(mut dst,dst_name,src.attributes[a],p,map,factors,layout)
+        }
+    }
+}
