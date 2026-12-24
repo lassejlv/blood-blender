@@ -3,10 +3,14 @@
 
 A case has what the operator driver of tools/parity takes, and also: hide (as select), history (a
 list of ["verts", index], oldest first), active_face, times (how often to run the operator), and
-others: more objects in edit mode, each with mesh, select, hide, history, active_face and matrix.
+others: more objects in edit mode, each with mesh, select, hide, history, active_face, groups (name: [[vertex, weight]]) and
+matrix. view and cursor are rotations as w, x, y, z.
 """
+import ctypes
+
 import bmesh
 import bpy
+from mathutils import Quaternion
 
 import drivers
 import items
@@ -59,7 +63,15 @@ def run(case, w):
     bpy.context.view_layer.objects.active = obs[0]
     mode = [k in case["select"] for k in KINDS]
     module, name = case["feature"].split(".")[1:]
+    scene = bpy.context.scene
+    scene.cursor.rotation_mode = "QUATERNION"
+    scene.cursor.rotation_quaternion = case.get("cursor", (1, 0, 0, 0))
     with drivers.window_override():
+        if "view" in case:
+            # Without a window Blender crashes when it updates a view. DNA_view3d_types.h: RegionView3D
+            # starts with winmat, viewmat and viewinv, 16 numbers each, column by column.
+            numbers = (ctypes.c_float * 48).from_address(bpy.context.region_data.as_pointer())
+            numbers[32:48] = [x for column in Quaternion(case["view"]).to_matrix().to_4x4().col for x in column]
         bpy.context.tool_settings.mesh_select_mode = mode
         bpy.ops.object.mode_set(mode="EDIT")
         for ob, spec in zip(obs, specs):
