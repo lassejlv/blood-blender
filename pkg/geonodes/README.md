@@ -45,6 +45,10 @@ fn run(p: Self, mut e: Exec) fails { core.NodeError } {
 | only read some inputs | `lazy: true` in `@geonodes.IsGeoNode(..)`: then `e.input` runs what it needs |
 | tell the user something | `e.warn(.Info, "..")`; a failure shows as an error and gives default outputs |
 
+A node that shader trees have as well goes in `pkg/value_nodes`, on the formulas of `pkg/shade`. Its check then sweeps `tree`, and the port's side runs it without a geometry tree.
+
+Sockets that a user adds to a node are a `Vec<SocketItem>` in its settings; `item.socket("Item_")` makes the socket.
+
 Two things that surprise:
 
 - Blood lets no function pointer into the evaluator's state, so a field names its node type and settings, and nothing else. Equal fields are one entry and are computed once.
@@ -58,7 +62,11 @@ Two things that surprise:
 {"driver": "./../geonodes_check/oracle.py:tree", "feature": "node.GeometryNodeGroup"}
 ```
 
+The driver `node` reads back only the letters from space to `~`. Compare other text by its hash, in a tree that ends in Hash Value.
+
 ## Not here yet
+
+Compare has no check on data-blocks, because `pkg/core` has no images, fonts and sounds yet; `{"data": "OBJECT", "name": "a"}` as an input is ready for it. Integer Vector (`FunctionNodeInputIntVector`) has no check, because nothing in a geometry tree takes its output.
 
 Repeat, simulation, for-each and closure zones: `tree.blood` finds them, but nothing runs them. Lists, bundles and closures have a place in `SocketValue` and no nodes. Curve normals are zero, and joining, domain changes and type conversions have no checks against Blender of their own yet.
 
@@ -71,6 +79,8 @@ Repeat, simulation, for-each and closure zones: `tree.blood` finds them, but not
 | `fields.blood` | `FN_field.hh`, `field_evaluation.cc`, `geometry_fields.cc` |
 | `attributes.blood`, `domains.blood`, `mix.blood` | `*_attributes.cc`, `BKE_attribute_math.hh` |
 | `convert.blood` | `type_conversions.cc` |
+| `format.blood`, `letters.blood` | `node_fn_format_string.cc`, `path_templates.cc`, fmt 12.1, `string_utf8.cc` |
+| `nodes/rotation.blood`, `matrix.blood`, `numbers.blood`, `text.blood` | `nodes/function/nodes/*.cc` |
 | `join.blood` | `join_geometries.cc` |
 | `normals.blood` | `mesh_normals.cc` |
 | `modifier.blood` | `MOD_nodes.cc` |

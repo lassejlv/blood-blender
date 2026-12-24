@@ -8,11 +8,15 @@ with the same "inputs" and "outputs".
     "nodes": [{"name": "set", "type": "GeometryNodeSetPosition", "props": {}, "inputs": {"Offset": [0, 0, 1]}}]
     "links": [["Group Input", "Geometry", "set", "Geometry"], ["set", "Geometry", "Group Output", "Geometry"]]
 
+An input can be a data-block: {"data": "OBJECT", "name": "a"} makes it, or takes the one of that name.
+
 A property that is a collection of items takes a list of {"name", "socket_type"}; "paired_output" names
 the node that ends a zone.
 """
 import os
 import sys
+import tempfile
+import wave
 
 import bpy
 
@@ -34,6 +38,30 @@ def add_items(collection, wanted):
         for k, v in w.items():
             if k not in {"name", "socket_type", "data_type", "identifier"}:
                 setattr(made, k, v)
+
+
+def data_block(kind, name):
+    """The data-block of this kind and name, which is made when it is not there."""
+    at = {"OBJECT": bpy.data.objects, "COLLECTION": bpy.data.collections, "MATERIAL": bpy.data.materials,
+          "IMAGE": bpy.data.images, "FONT": bpy.data.fonts, "SOUND": bpy.data.sounds}[kind]
+    if name in at:
+        return at[name]
+    if kind == "OBJECT":
+        return at.new(name, None)
+    if kind == "IMAGE":
+        return at.new(name, 4, 4)
+    if kind in {"FONT", "SOUND"}:  # Both come from files, and Blender ships some of each.
+        folder = os.path.join(bpy.utils.system_resource("DATAFILES"), "fonts") if kind == "FONT" else tempfile.mkdtemp()
+        if kind == "FONT":
+            made = at.load(os.path.join(folder, sorted(f for f in os.listdir(folder) if f.startswith("Inter") or f.startswith("Noto"))[len(at)]))
+        else:
+            path = os.path.join(folder, "silence.wav")
+            with wave.open(path, "wb") as f:
+                f.setnchannels(1), f.setsampwidth(2), f.setframerate(8000), f.writeframes(bytes(160))
+            made = at.load(path)
+        made.name = name
+        return made
+    return at.new(name)
 
 
 def make_group(case):
@@ -60,6 +88,8 @@ def make_group(case):
         node.pair_with_output(nodes[other])
     for spec in case["nodes"]:
         for name, value in (spec.get("inputs") or {}).items():
+            if isinstance(value, dict):
+                value = data_block(value["data"], value["name"])
             drivers.find_socket(nodes[spec["name"]].inputs, name).default_value = value
     for a, out, b, into in case["links"]:
         group.links.new(drivers.find_socket(nodes[a].outputs, out), drivers.find_socket(nodes[b].inputs, into))
