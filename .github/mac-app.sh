@@ -25,12 +25,8 @@ PY
     xcodebuild -version
     xcrun --sdk macosx --show-sdk-version
     "$BLOOD_CC" --version
-    if [[ ! -f pkg/wired/package.blood ]]; then
-        mkdir -p pkg/wired
-        printf 'Package {\n    name: "wired"\n    version: "0.1.0"\n}\n' > pkg/wired/package.blood
-    fi
-    blood pkg fetch
     tools/wire/wire
+    blood pkg fetch
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     manifest=tools/viewport_window/package.blood
     if [[ -f app/window.blood ]] || grep -q '"ui.app"' app/package.blood; then
@@ -72,61 +68,8 @@ echo "Metal: $device" | tee "$proof/device.txt"
 if [[ $device != none ]]; then
     export VIEWPORT_GPU_TEST=1
     export VIEWPORT_GPU_OUTPUT="$proof/offscreen.png"
-    # Compile every module independently so the log includes all diagnostics,
-    # even when the first invalid module stops construction of the renderer.
-    xcrun swift - pkg/viewport/shaders/msl/*.inc <<'SWIFT'
-import Metal
-import Foundation
-let device = MTLCreateSystemDefaultDevice()!
-let queue = device.makeCommandQueue()!
-let cmd = queue.makeCommandBuffer()!
-let buffer = device.makeBuffer(length: 4096, options: .storageModeShared)!
-let blit = cmd.makeBlitCommandEncoder()!
-blit.fill(buffer: buffer, range: 0..<4096, value: 42)
-blit.endEncoding()
-cmd.commit()
-cmd.waitUntilCompleted()
-print("Independent Metal blit:", cmd.status.rawValue, cmd.error as Any, buffer.contents().load(as: UInt8.self))
-let textureDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 16, height: 16, mipmapped: false)
-textureDesc.usage = [.renderTarget, .shaderRead]
-textureDesc.storageMode = .private
-let texture = device.makeTexture(descriptor: textureDesc)!
-let pass = MTLRenderPassDescriptor()
-pass.colorAttachments[0].texture = texture
-pass.colorAttachments[0].loadAction = .clear
-pass.colorAttachments[0].storeAction = .store
-pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1)
-let frame = queue.makeCommandBuffer()!
-frame.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
-let read = frame.makeBlitCommandEncoder()!
-read.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-          sourceSize: MTLSize(width: 16, height: 16, depth: 1), to: buffer, destinationOffset: 0,
-          destinationBytesPerRow: 256, destinationBytesPerImage: 4096)
-read.endEncoding()
-frame.commit()
-frame.waitUntilCompleted()
-print("Independent Metal clear:", frame.status.rawValue, frame.error as Any, buffer.contents().load(as: UInt8.self))
-let options = MTLCompileOptions()
-options.languageVersion = .version2_3
-var failed = false
-for path in CommandLine.arguments.dropFirst() {
-    print(path)
-    do {
-        let source = try String(contentsOfFile: path, encoding: .utf8)
-        let library = try device.makeLibrary(source: source, options: options)
-        print(library.functionNames.sorted())
-    } catch {
-        failed = true
-        print(error.localizedDescription)
-    }
-}
-if failed { exit(1) }
-SWIFT
 fi
-if ! MTL_DEBUG_LAYER=1 blood test pkg/viewport --show-output; then
-    VIEWPORT_METAL_SERIAL=1 MTL_DEBUG_LAYER=1 blood test pkg/viewport -k 'workbench draws' --show-output
-    exit 1
-fi
+MTL_DEBUG_LAYER=1 blood test pkg/viewport --show-output
 if [[ $device == none ]]; then
     echo "::warning::The runner exposes no Metal device. Native CPU tests passed; no GPU image or window was verified."
     exit 0

@@ -3,8 +3,6 @@
 // vp_gpu.h over Apple's Objective-C Metal API. All scene and pass decisions stay in Blood.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include "vp_gpu.h"
 #include "vp_shaders.h"
@@ -57,7 +55,6 @@ typedef struct { SlotKind kind; id resource; } Slot;
     NSMutableArray<id<MTLCommandBuffer>> *pending;
     id<MTLRenderCommandEncoder> pass;
     VPPipeline *pipeline;
-    bool split;
     Slot slots[VP_SLOTS];
     uint32_t dirty;
     NSString *error;
@@ -72,7 +69,6 @@ static uint64_t keep(id value) { return (uintptr_t)(__bridge_retained void *)val
 static void drop(uint64_t handle) { (void)(__bridge_transfer id)(void *)(uintptr_t)handle; }
 
 static void note(VPGpu *g, NSString *message) {
-    if (getenv("VIEWPORT_GPU_TEST")) fprintf(stderr, "viewport Metal: %s\n", message.UTF8String);
     if (!g->error) g->error = message;
 }
 
@@ -100,7 +96,6 @@ uint64_t vp_gpu_open(uint64_t device, uint64_t queue) {
         g->device = device ? OBJ(id<MTLDevice>, device) : default_device();
         g->queue = queue ? OBJ(id<MTLCommandQueue>, queue) : [g->device newCommandQueue];
         if (!g->device || g->queue.device != g->device) return 0;
-        g->split = getenv("VIEWPORT_METAL_SERIAL") != NULL;
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
         sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -113,14 +108,12 @@ uint64_t vp_gpu_open(uint64_t device, uint64_t queue) {
 static void submit(VPGpu *g, id<MTLCommandBuffer> cmd) {
     [cmd commit];
     [g->pending addObject:cmd];
-    if (g->split) [cmd waitUntilCompleted];
 }
 
 static void reap(VPGpu *g) {
     while (g->pending.count) {
         id<MTLCommandBuffer> cmd = g->pending.firstObject;
-        if (cmd.status == MTLCommandBufferStatusError)
-            note(g, [NSString stringWithFormat:@"%@: %@", cmd.label, cmd.error]);
+        if (cmd.status == MTLCommandBufferStatusError) note(g, cmd.error.localizedDescription ?: @"Metal command failed");
         else if (cmd.status != MTLCommandBufferStatusCompleted) break;
         [g->pending removeObjectAtIndex:0];
     }
@@ -130,7 +123,6 @@ static void reap(VPGpu *g) {
 static id<MTLBlitCommandEncoder> upload(VPGpu *g) {
     if (!g->uploads) {
         g->uploads = [g->queue commandBuffer];
-        g->uploads.label = @"viewport uploads";
         g->upload = [g->uploads blitCommandEncoder];
         if (!g->upload) note(g, @"Metal upload encoder unavailable");
     }
@@ -143,18 +135,6 @@ static void flush(VPGpu *g) {
     g->upload = nil;
     submit(g, g->uploads);
     g->uploads = nil;
-}
-
-// Some virtual GPUs fault on a frame containing several render and blit encoders.
-// Keep each encoder independent there; physical GPUs still submit one frame at a time.
-static void boundary(VPGpu *g) {
-    if (!g->split) return;
-    @autoreleasepool {
-        flush(g);
-        submit(g, g->frame);
-        reap(g);
-        g->frame = [g->queue commandBuffer];
-    }
 }
 
 void vp_gpu_wait(uint64_t h) {
@@ -308,10 +288,7 @@ uint64_t vp_shader_new(uint64_t h, uint32_t index) {
         NSError *error = nil;
         NSString *source = [NSString stringWithUTF8String:msl_shaders[index].source];
         s->library = [g->device newLibraryWithSource:source options:options error:&error];
-        if (!s->library) {
-            note(g, [NSString stringWithFormat:@"shader %u: %@", index, error.localizedDescription]);
-            return 0;
-        }
+        if (!s->library) { note(g, error.localizedDescription ?: @"Metal shader compilation failed"); return 0; }
         return keep(s);
     }
 }
@@ -366,7 +343,6 @@ uint64_t vp_pipeline_new(uint64_t h, uint64_t shader, const uint8_t *vs, size_t 
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = [s->library newFunctionWithName:name(vs, vs_len)];
         if (fs_len) pd.fragmentFunction = [s->library newFunctionWithName:name(fs, fs_len)];
-        pd.label = [NSString stringWithFormat:@"%@/%@", pd.vertexFunction.name, pd.fragmentFunction.name];
         if (!pd.vertexFunction || (fs_len && !pd.fragmentFunction)) { note(g, @"Metal shader entry point not found"); return 0; }
         if (d[2]) {
             pd.depthAttachmentPixelFormat = pixel_format(d[2]);
@@ -384,10 +360,7 @@ uint64_t vp_pipeline_new(uint64_t h, uint64_t shader, const uint8_t *vs, size_t 
         }
         NSError *error = nil;
         p->state = [g->device newRenderPipelineStateWithDescriptor:pd error:&error];
-        if (!p->state) {
-            note(g, [NSString stringWithFormat:@"%@/%@: %@", pd.vertexFunction.name, pd.fragmentFunction.name, error.localizedDescription]);
-            return 0;
-        }
+        if (!p->state) { note(g, error.localizedDescription ?: @"Metal pipeline creation failed"); return 0; }
         return keep(p);
     }
 }
@@ -443,7 +416,6 @@ uint32_t vp_pass_begin(uint64_t h, const uint64_t *colors, size_t n, uint64_t de
             rd.depthAttachment.clearDepth = 1.0;
         }
         g->pass = [g->frame renderCommandEncoderWithDescriptor:rd];
-        if (g->split) g->frame.label = @"clear";
         if (!g->pass) { note(g, @"Metal render encoder unavailable"); return 0; }
         [g->pass setFrontFacingWinding:MTLWindingCounterClockwise];
         g->dirty = UINT32_MAX;
@@ -457,7 +429,6 @@ void vp_pass_end(uint64_t h) {
     [g->pass endEncoding];
     g->pass = nil;
     g->pipeline = nil;
-    boundary(g);
 }
 
 void vp_scissor(uint64_t h, uint32_t x, uint32_t y, uint32_t w, uint32_t ht) {
@@ -470,10 +441,6 @@ void vp_set_pipeline(uint64_t h, uint64_t pipeline) {
     VPPipeline *p = OBJ(VPPipeline *, pipeline);
     if (!g->pass || g->pipeline == p) return;
     g->pipeline = p;
-    if (g->split) {
-        g->pass.label = p->state.label;
-        g->frame.label = p->state.label;
-    }
     g->dirty |= p->mask;
     [g->pass setRenderPipelineState:p->state];
     [g->pass setCullMode:p->cull];
@@ -595,8 +562,6 @@ void vp_copy_texture(uint64_t h, uint64_t from, uint64_t to) {
             destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [enc endEncoding];
         dst->writer = g->frame;
-        if (g->split) g->frame.label = @"copy texture";
-        boundary(g);
     }
 }
 
@@ -612,7 +577,6 @@ uint64_t vp_texture_read(uint64_t h, uint64_t tex, uint32_t x, uint32_t y, uint3
         if (!dst) return 0;
         flush(g);
         id<MTLCommandBuffer> cmd = [g->queue commandBuffer];
-        cmd.label = @"readback";
         id<MTLBlitCommandEncoder> enc = [cmd blitCommandEncoder];
         if (!enc) return 0;
         [enc copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0)
