@@ -33,15 +33,16 @@ def snapshot(ctx):
     names = []
     flags = []
 
-    def visit(lc):
+    def visit(lc, parent):
         c = lc.collection
         names.extend([c.name, c.color_tag])
+        names.append(parent)
         flags.extend([c.hide_viewport, c.hide_render, lc.exclude, lc.holdout, lc.indirect_only, lc.hide_viewport])
         for child in lc.children:
-            visit(child)
+            visit(child, c.name)
 
     for child in layer.layer_collection.children:
-        visit(child)
+        visit(child, "")
     for obj in sorted(ctx.scene.objects, key=lambda o: o.name):
         names.append(obj.name)
         exists = obj.name in layer.objects
@@ -54,6 +55,7 @@ def run(case, output):
     ctx.preferences.view.show_splash = False
     step = 0
     before = None
+    adding = case["feature"] == "op.outliner.collection_new"
 
     def tick():
         nonlocal step, before
@@ -63,6 +65,8 @@ def run(case, output):
             with ctx.temp_override(area=a, region=r):
                 collection = bpy.data.collections["Collection"]
                 if step == 0:
+                    if adding:
+                        collection.color_tag = "COLOR_03"
                     nested = bpy.data.collections.new("Nested")
                     collection.children.link(nested)
                     nested.objects.link(bpy.data.objects["Light"])
