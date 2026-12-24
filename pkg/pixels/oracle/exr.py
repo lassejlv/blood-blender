@@ -82,7 +82,7 @@ def check(tool):
         for d in (gen, a, b):
             os.mkdir(d)
         ref("gen", gen)
-        names = [n for n in sorted(os.listdir(gen)) if not n.startswith("htj2k")]
+        names = sorted(os.listdir(gen))
         paths = [os.path.join(gen, n) for n in names]
         want = hashes(paths)
         got = dict(x.split(" ", 1) for x in blood(tool, ["hash " + p for p in paths]).stdout.splitlines())
@@ -97,7 +97,7 @@ def check(tool):
                 commands.append("copy %s %s" % (os.path.join(gen, n), os.path.join(b, n)))
                 shutil.copy(os.path.join(gen, n), os.path.join(a, n))
                 continue
-            for c in CODECS:
+            for c in CODECS + ["htj2k32", "htj2k256"]:
                 ref("copy", os.path.join(gen, n), os.path.join(a, c + "-" + n), c)
                 commands.append("copy %s %s %s" % (os.path.join(gen, n), os.path.join(b, c + "-" + n), c))
         print(blood(tool, commands).stderr, end="")

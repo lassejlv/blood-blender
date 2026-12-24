@@ -610,6 +610,67 @@ def absorption_inside():
     x.add("cube", x.fog(0, 0.35), at=(4.5, -5.0, 3.2), size=3)
 
 
+def mist(method, biased, samples=64):
+    s = x.reset(width=24, height=16, samples=samples)
+    x.add_camera((4.5, -5.0, 3.2), (0, 0, 0.6))
+    x.add("plane", x.diffuse((0.7, 0.6, 0.5)), size=12)
+    x.add("cube", x.fog(0.4, 0.1, 0.25, sampling=method), at=(0, 0, 1.55), size=2.8)
+    x.add_light("POINT", 180, at=(2, -2, 3), shadow_soft_size=0.2)
+    s.world = x.world((0.1, 0.15, 0.2))
+    s.cycles.volume_biased = biased
+    s.cycles.volume_bounces = 2
+    s.view_layers[0].cycles.use_pass_volume_direct = True
+    s.view_layers[0].cycles.use_pass_volume_indirect = True
+
+
+@scene
+def fog_distance():
+    mist("DISTANCE", True)
+
+
+@scene
+def fog_angular():
+    mist("EQUIANGULAR", True)
+
+
+@scene
+def fog_mis():
+    mist("MULTIPLE_IMPORTANCE", True)
+
+
+@scene
+def fog_analytic():
+    mist("MULTIPLE_IMPORTANCE", False, 1024)
+
+
+@scene
+def fog_emission():
+    s = x.reset()
+    x.add_camera((0, -5, 0), (0, 0, 0))
+    x.add("cube", x.fog(0, 0.4, glow=(0.3, 0.2, 0.1)), size=2)
+    x.add("cube", x.fog(0, 0.2, glow=(0.1, 0.3, 0.6)), at=(0.6, 0.8, 0), size=1.8)
+    s.view_layers[0].use_pass_emit = True
+
+
+@scene
+def fog_height():
+    mist("MULTIPLE_IMPORTANCE", True)
+    m = bpy.data.objects["Cube"].data.materials[0]
+    t = m.node_tree
+    pos = t.nodes.new("ShaderNodeNewGeometry")
+    xyz = t.nodes.new("ShaderNodeSeparateXYZ")
+    density = t.nodes.new("ShaderNodeMath")
+    density.operation = "MULTIPLY"
+    density.inputs[1].default_value = 0.3
+    t.links.new(pos.outputs["Position"], xyz.inputs[0])
+    t.links.new(xyz.outputs["Z"], density.inputs[0])
+    scatter = next(n for n in t.nodes if n.type == "VOLUME_SCATTER")
+    scatter.inputs["Anisotropy"].default_value = 0
+    t.links.new(density.outputs[0], scatter.inputs["Density"])
+    x.materials[m] = "height_fog 0.3 0.1"
+    cycles().volume_step_rate = 0.5
+
+
 DEMOS = {}
 
 

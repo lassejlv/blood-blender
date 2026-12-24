@@ -55,3 +55,18 @@ After editing WGSL, run `cargo run --locked --manifest-path pkg/viewport/tools/m
 to refresh the checked-in MSL. This is a build-time Naga adapter, not a runtime
 dependency: it preserves explicit binding indices and emits the ordered table
 of storage-buffer sizes used by Metal's bounds checks.
+
+## Picking
+
+`Picker.new(scene, view, .Edge).pick(.Click(point))` returns zero or one
+`Hit { object, index }` in bottom-left device pixels. Other domains are
+`.Object`, `.Vertex`, `.Face`; area gestures are `.Box(a,b)`, `.Circle(at,r)`
+and `.Lasso(path)`. Reuse the picker for a stroke until geometry, selection or
+the view changes. It projects geometry once, then rasterizes IDs and depth on
+the CPU only inside the queried rectangle. For individual solid object clicks
+on large scenes prefer `Renderer.object_at`.
+
+`PickOptions { through: true }` tests edit elements without occlusion. Object
+circle and lasso use origins and box selects all touched objects by default;
+`object_geometry: true` uses actual geometry instead. The 96 comparisons in
+`select_fixture_tests.blood` use exact IDs from Blender's live OpenGL window.

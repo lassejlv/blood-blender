@@ -71,6 +71,19 @@ def grid(n, s, height):
     return v, f
 
 
+def swap(geometry):
+    """Geometry nodes that give `geometry` for whatever comes in."""
+    me = bpy.data.meshes.new("final")
+    me.from_pydata(geometry[0], [], geometry[1])
+    tree = bpy.data.node_groups.new("swap", "GeometryNodeTree")
+    tree.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    tree.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    info = tree.nodes.new("GeometryNodeObjectInfo")
+    info.inputs["Object"].default_value = bpy.data.objects.new("final", me)
+    tree.links.new(info.outputs["Geometry"], tree.nodes.new("NodeGroupOutput").inputs[0])
+    return tree
+
+
 def mesh_of(bm):
     bm.verts.ensure_lookup_table()
     out = [tuple(v.co) for v in bm.verts], [tuple(v.index for v in f.verts) for f in bm.faces]
@@ -98,7 +111,9 @@ class Scene:
 
     def body(self, geometry, loc=(0, 0, 0), rot=(0, 0, 0), scale=(1, 1, 1), kind="ACTIVE",
              shape="CONVEX_HULL", parent=None, lock_location=None, lock_rotation=None, keys=None,
-             shape_keys=None, **settings):
+             deform=None, final=None, **settings):
+        """`deform`: corners that a shape key moves the mesh to. `final`: a geometry that a modifier
+        puts in its place."""
         v, f = geometry
         me = bpy.data.meshes.new("m")
         me.from_pydata(v, [], f)
@@ -109,6 +124,13 @@ class Scene:
         self.scene.collection.objects.link(ob)
         if parent:
             ob.parent = parent
+        if deform:
+            ob.shape_key_add(name="Basis")
+            key = ob.shape_key_add(name="deform")
+            key.data.foreach_set("co", np.array(deform, np.float32).ravel())
+            key.value = 1
+        if final:
+            ob.modifiers.new("final", "NODES").node_group = swap(final)
         self.rbw.collection.objects.link(ob)
         rb = ob.rigid_body
         rb.type, rb.collision_shape = kind, shape
@@ -164,12 +186,35 @@ class Scene:
         def matrix(ob):
             return np.array(ob.evaluated_get(deps).matrix_world, np.float32).T.ravel()
 
+        def source(ob):
+            """`rigidbody_get_mesh`, and the box around the final mesh."""
+            nodes = [m for m in ob.modifiers if m.type == "NODES"]
+            if not nodes:
+                return ob.data, None
+            final = ob.evaluated_get(deps).data
+            box = np.array([v.co for v in final.vertices], np.float32)
+            box = [*box.min(0), *box.max(0)]
+            if ob.rigid_body.mesh_source == "FINAL":
+                return final.copy(), box
+            if ob.rigid_body.mesh_source == "BASE":
+                return ob.data, box
+            for m in nodes:
+                m.show_viewport = False
+            deps.update()
+            me = ob.evaluated_get(deps).data.copy()
+            for m in nodes:
+                m.show_viewport = True
+            deps.update()
+            return me, box
+
         p = self.name + "/"
         fix.add(p + "world_f", "f", [*scene.gravity, scene.render.fps / scene.render.fps_base, rbw.time_scale])
         ints, floats, mats, verts, tris, sizes, locals_ = [], [], [], [], [], [], []
+        boxes = []
         meshes = {}
         for ob in obs:
-            rb, me = ob.rigid_body, ob.data
+            rb, (me, final_box) = ob.rigid_body, source(ob)
+            boxes.append(final_box)
             me.calc_loop_triangles()
             v = np.empty(len(me.vertices) * 3, np.float32)
             me.vertices.foreach_get("co", v)
@@ -196,6 +241,9 @@ class Scene:
         fix.add(p + "body_m", "f", mats)
         if any(ob.parent for ob in obs):
             fix.add(p + "body_local", "f", locals_)
+        if any(boxes):
+            fix.add(p + "body_has_box", "i", [int(b is not None) for b in boxes])
+            fix.add(p + "body_box", "f", [b or [0] * 6 for b in boxes])
         fix.add(p + "mesh_n", "i", sizes)
         fix.add(p + "mesh_v", "f", np.concatenate(verts))
         fix.add(p + "mesh_t", "i", np.concatenate(tris))

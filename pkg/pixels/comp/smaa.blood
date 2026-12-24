@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/compositor/algorithms/intern/smaa.cc,
+// cached_resources/intern/smaa_precomputed_textures.cc and node_composite_anti_aliasing.cc.
+// Copyright 2017-2023 Blender Authors.
+//
+// SMAA and the textures in smaa_tables.blood:
+// Copyright (c) 2013 Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro,
+// Diego Gutierrez.
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+namespace pixels.comp
+
+@derive(Copy)
+pub struct AntiAliasingOptions {
+    pub threshold: f32 = 0.2
+    pub contrast_limit: f32 = 2.0
+    pub corner_rounding: f32 = 0.25
+}
+
+/// The Anti-Aliasing node uses a normalized threshold and corner rounding.
+pub fn anti_aliasing(input: Result, o: AntiAliasingOptions) -> Result needs { std.tasks.Tasks } {
+    let own = prepare(input, .Color, input.domain.realized(false))
+    smaa(pick(own, input), std.f32.clamp(o.threshold, 0.0, 1.0) / 2.0, std.f32.max(0.0, o.contrast_limit),
+        (std.f32.clamp(o.corner_rounding, 0.0, 1.0) * 100.0).to_i64())
+}
+
+/// SMAA 1x on the supplied data domain. Float masks and colors; Blender defaults: 0.1, 2.0, 25.
+pub fn smaa(input: Result, threshold: f32, contrast_limit: f32, corner_rounding: i64) -> Result needs { std.tasks.Tasks } {
+    if input.single { return input.clone() }
+    assert input.kind is .Float | .Color
+    let edges = smaa_edges(input, threshold, contrast_limit)
+    let weights = smaa_weights(edges, 1.0 - corner_rounding.to_f32() / 100.0)
+    let out = Result.new(input.kind, input.domain, false)
+    let stride = out.stride()
+    let n = input.kind.channels()
+    let w = input.w()
+    let dst = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut dst, stride) { y, mut row =>
+        let v = (y.to_f32() + 0.5) / input.h().to_f32()
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5) / w.to_f32()
+            store_px(mut row, n, x, smaa_blend(input, weights, u, v))
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn smaa_luma(input: Result, x: i64, y: i64) -> f32 {
+    let p = input.load_extended(x, y)
+    if input.kind is .Float { std.simd.f32x4.lane(p, 0) } else { luminance(p) }
+}
+
+priv fn smaa_edges(input: Result, threshold: f32, contrast: f32) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Float2, input.domain, false)
+    let stride = out.stride()
+    let dst = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut dst, stride) { iy, mut row =>
+        let y = iy.to_i64()
+        for x in 0..input.w() {
+            let l = smaa_luma(input, x, y)
+            let left = smaa_luma(input, x - 1, y)
+            let top = smaa_luma(input, x, y - 1)
+            let dx = (l - left).abs()
+            let dy = (l - top).abs()
+            if dx < threshold && dy < threshold { continue }
+            let mx = std.f32.max(dx, std.f32.max((l - smaa_luma(input, x + 1, y)).abs(), (left - smaa_luma(input, x - 2, y)).abs()))
+            let my = std.f32.max(dy, std.f32.max((l - smaa_luma(input, x, y + 1)).abs(), (top - smaa_luma(input, x, y - 2)).abs()))
+            let peak = std.f32.max(mx, my)
+            if dx >= threshold && contrast * dx >= peak { row[x.to_u64() * 2] = 1.0 }
+            if dy >= threshold && contrast * dy >= peak { row[x.to_u64() * 2 + 1] = 1.0 }
+        }
+    }
+    out
+}
+
+priv fn smaa_weights(edges: Result, rounding: f32) -> Result needs { std.tasks.Tasks } {
+    let raw = std.compress.deflate.inflate_zlib(SMAA_PACKED, std.compress.deflate.Options {}) ?? []
+    assert raw.len() == 26624
+    let search = Result.new(.Float, Domain.of(Size { x: 64, y: 16 }), false)
+    let area = Result.new(.Float2, Domain.of(Size { x: 160, y: 80 }), false)
+    for i in 0..search.data.len() { search.data[i] = raw[i].to_f32() / 255.0 }
+    for i in 0..area.data.len() { area.data[i] = raw[1024 + i].to_f32() / 255.0 }
+    let out = Result.new(.Float4, edges.domain, false)
+    let stride = out.stride()
+    let dst = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut dst, stride) { y, mut row =>
+        let v = (y.to_f32() + 0.5) / edges.h().to_f32()
+        for x in 0..edges.w() {
+            let e = std.simd.f32x4.to_array(edges.load(x, y.to_i64()))
+            if e[0] == 0.0 && e[1] == 0.0 { continue }
+            let u = (x.to_f32() + 0.5) / edges.w().to_f32()
+            let a: [f32; 2] = [0.0, 0.0]
+            let b: [f32; 2] = [0.0, 0.0]
+            let vertical = e[0] > 0.0
+            if e[1] > 0.0 {
+                a = smaa_diagonals(edges, area, u, v, vertical)
+                if a[0] == -a[1] {
+                    a = smaa_axis(edges, area, search, u, v, false, rounding)
+                } else { vertical = false }
+            }
+            if vertical { b = smaa_axis(edges, area, search, v, u, true, rounding) }
+            store_px(mut row, 4, x, std.simd.f32x4.from_array([a[0], a[1], b[0], b[1]]))
+        }
+    }
+    out
+}
+
+/// Keep the full texture's coordinate arithmetic, though only its first 80 rows are needed.
+priv fn smaa_area(area: Result, x: f32, y: f32, diagonal: bool) -> [f32; 2] {
+    let u = (1.0 / 160.0) * x + 0.5 * (1.0 / 160.0)
+    let v = (1.0 / 560.0) * y + 0.5 * (1.0 / 560.0)
+    if diagonal { u += 0.5 }
+    let p = std.simd.f32x4.to_array(area.bilinear(u * 160.0 - 0.5, v * 560.0 - 0.5, .Extend, .Extend))
+    [p[0], p[1]]
+}
+
+@inline
+priv fn smaa_sample(edges: Result, u: f32, v: f32, flip: bool) -> [f32; 2] {
+    if flip {
+        let p = std.simd.f32x4.to_array(edges.sample_bilinear_extended(v, u))
+        return [p[1], p[0]]
+    }
+    let p = std.simd.f32x4.to_array(edges.sample_bilinear_extended(u, v))
+    [p[0], p[1]]
+}
+
+priv fn smaa_search(edges: Result, search: Result, u: f32, v: f32, size: f32, flip: bool, dir: f32) -> f32 {
+    let pos = u + (if dir < 0.0 { -0.25f32 } else { 1.25f32 }) / size
+    let end = pos + dir * 32.0 / size
+    let e: [f32; 2] = [0.0, 1.0]
+    while dir * (end - pos) > 0.0 && e[1] > 0.8281 && e[0] == 0.0 {
+        e = smaa_sample(edges, pos, v, flip)
+        pos += dir * 2.0 / size
+    }
+    let bias: f32 = if dir < 0.0 { 0.5 / 64.0 } else { 33.5 / 64.0 }
+    let length = std.simd.f32x4.lane(search.sample_bilinear_extended(0.5 * e[0] + bias, -2.0 * e[1] + 32.5 / 16.0), 0)
+    pos - dir * (3.25 - (255.0 / 127.0) * length) / size
+}
+
+/// Horizontal patterns, or vertical ones with texture axes and edge channels interchanged.
+priv fn smaa_axis(edges: Result, area: Result, search: Result, u: f32, v: f32, flip: bool, rounding: f32) -> [f32; 2] {
+    let w = (if flip { edges.h() } else { edges.w() }).to_f32()
+    let h = (if flip { edges.w() } else { edges.h() }).to_f32()
+    let a = smaa_search(edges, search, u, v - 0.125 / h, w, flip, -1.0)
+    let b = smaa_search(edges, search, u, v - 0.125 / h, w, flip, 1.0)
+    let l = (w * a - u * w).round().abs()
+    let r = (w * b - u * w).round().abs()
+    let end = b + 1.0 / w
+    let e1 = smaa_sample(edges, a, v - 0.25 / h, flip)[0]
+    let e2 = smaa_sample(edges, end, v - 0.25 / h, flip)[0]
+    let value = smaa_area(area, 16.0 * (4.0 * e1).round() + l.sqrt(), 16.0 * (4.0 * e2).round() + r.sqrt(), false)
+    let weight = if l == r { rounding / 2.0 } else { rounding }
+    for i in 0..2 {
+        let y = v + (if i == 0 { 1.0f32 } else { -2.0f32 }) / h
+        let factor: f32 = 1.0
+        if l <= r { factor -= weight * smaa_sample(edges, a, y, flip)[0] }
+        if r <= l { factor -= weight * smaa_sample(edges, end, y, flip)[0] }
+        value[i] *= std.f32.clamp(factor, 0.0, 1.0)
+    }
+    value
+}
+
+priv fn smaa_decode(x: f32) -> f32 { (x * (5.0 * x - 3.75).abs()).round() }
+
+priv fn smaa_diag_search(edges: Result, u: f32, v: f32, dir: f32, second: bool) -> (f32, bool) {
+    let x = if second { u + 0.25 / edges.w().to_f32() } else { u }
+    let y = v
+    let d: f32 = -1.0
+    let top: f32 = 0.0
+    let active = true
+    while d < 7.0 && active {
+        x += dir / edges.w().to_f32()
+        y += (if second { dir } else { -dir }) / edges.h().to_f32()
+        d += 1.0
+        if second {
+            let e = smaa_sample(edges, x, y, false)
+            top = e[1].round()
+            active = (smaa_decode(e[0]) + top) * 0.5 > 0.9
+        } else {
+            let e = std.simd.f32x4.to_array(edges.sample(x, y, .Nearest, .Extend, .Extend))
+            top = e[1]
+            active = (e[0] + top) * 0.5 > 0.9
+        }
+    }
+    if second == (dir > 0.0) && top > 0.9 { d += 1.0 }
+    (d, active)
+}
+
+priv fn smaa_diagonals(edges: Result, area: Result, u: f32, v: f32, west: bool) -> [f32; 2] {
+    let w = edges.w().to_f32()
+    let h = edges.h().to_f32()
+    let weights: [f32; 2] = [0.0, 0.0]
+    let (a, open_a) = if west { smaa_diag_search(edges, u, v, -1.0, false) } else { (0.0f32, false) }
+    let (b, open_b) = smaa_diag_search(edges, u, v, 1.0, false)
+    if a + b > 2.0 {
+        let left = smaa_sample(edges, u + (-a + 0.25) / w - 1.0 / w, v + a / h, false)
+        let right = smaa_sample(edges, u + b / w + 1.0 / w, v + (-b - 0.25) / h, false)
+        let e1 = if open_a { 0.0 } else { 2.0 * left[1].round() + smaa_decode(left[0]) }
+        let e2 = if open_b { 0.0 } else { 2.0 * right[1].round() + smaa_decode(right[0]) }
+        weights = smaa_area(area, 20.0 * e1 + a, 20.0 * e2 + b, true)
+    }
+    let east = std.simd.f32x4.lane(edges.sample(u + 1.0 / w, v, .Nearest, .Extend, .Extend), 0) > 0.0
+    let (c, open_c) = smaa_diag_search(edges, u, v, -1.0, true)
+    let (d, open_d) = if east { smaa_diag_search(edges, u, v, 1.0, true) } else { (0.0f32, false) }
+    if c + d > 2.0 {
+        let x = u - c / w
+        let y = v - c / h
+        let right = smaa_sample(edges, u + d / w + 1.0 / w, v + d / h, false)
+        let e1 = if open_c { 0.0 } else {
+            2.0 * smaa_sample(edges, x - 1.0 / w, y, false)[1] + smaa_sample(edges, x, y - 1.0 / h, false)[0]
+        }
+        let e2 = if open_d { 0.0 } else { 2.0 * right[1] + right[0] }
+        let value = smaa_area(area, 20.0 * e1 + c, 20.0 * e2 + d, true)
+        weights[0] += value[1]
+        weights[1] += value[0]
+    }
+    weights
+}
+
+priv fn smaa_blend(input: Result, weights: Result, u: f32, v: f32) -> simd<f32, 4> {
+    let w = input.w().to_f32()
+    let h = input.h().to_f32()
+    let x = std.simd.f32x4.lane(weights.sample_bilinear_extended(u + 1.0 / w, v), 3)
+    let y = std.simd.f32x4.lane(weights.sample_bilinear_extended(u, v + 1.0 / h), 1)
+    let center = std.simd.f32x4.to_array(weights.sample_bilinear_extended(u, v))
+    let z = center[2]
+    let t = center[0]
+    if x + y + z + t < 0.00001 { return input.sample_bilinear_extended(u, v) }
+    let horizontal = std.f32.max(x, z) > std.f32.max(y, t)
+    let (a, b) = if horizontal { (x, z) } else { (y, t) }
+    let p = if horizontal { input.sample_bilinear_extended(u + a / w, v) } else { input.sample_bilinear_extended(u, v + a / h) }
+    let q = if horizontal { input.sample_bilinear_extended(u - b / w, v) } else { input.sample_bilinear_extended(u, v - b / h) }
+    std.simd.f32x4.splat(a / (a + b)) * p + std.simd.f32x4.splat(b / (a + b)) * q
+}
