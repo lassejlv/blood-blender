@@ -74,7 +74,7 @@ The driver `node` reads back only the letters from space to `~`. Compare other t
 
 `pkg/core` has no fonts and sounds yet, so the nodes that take any type (Compare, the switches, most list and bundle nodes) are checked on every type but those and images. Integer Vector (`FunctionNodeInputIntVector`) has no check, because nothing in a geometry tree takes its output.
 
-Curve normals are zero. Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. Bake, Viewer, Duplicate Elements, Transfer Attributes, Geometry Materials and Field to Grid are not written.
+Curve normals are zero. Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. Viewer, Duplicate Elements, Transfer Attributes, Geometry Materials and Field to Grid are not written.
 
 ## What is here
 
