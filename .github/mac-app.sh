@@ -69,7 +69,7 @@ if [[ $device != none ]]; then
     export VIEWPORT_GPU_TEST=1
     export VIEWPORT_GPU_OUTPUT="$proof/offscreen.png"
 fi
-blood test pkg/viewport --show-output
+MTL_DEBUG_LAYER=1 blood test pkg/viewport --show-output
 if [[ $device == none ]]; then
     echo "::warning::The runner exposes no Metal device. Native CPU tests passed; no GPU image or window was verified."
     exit 0

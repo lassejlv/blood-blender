@@ -177,6 +177,10 @@ def make(name, seed, count, meshes, modes, props):
     for _ in range(count):
         case, size = start(rng, meshes, modes)
         case["props"] = props(rng, case, size)
+        # What is hidden is never selected, so it cannot be in the history either.
+        for key, i in case.get("history", ()):
+            if key == "faces" and i in case.get("hide", {}).get("faces", ()):
+                case["hide"]["faces"].remove(i)
         cases.append(case)
     save(name + ".jsonl", cases)
 
@@ -192,3 +196,162 @@ make("ring", 8, 120, ALL, MODES, pick("delimit_edge_ring", RING))
 make("loop_multi", 9, 60, ALL, [E, ("edges", "faces")], multi("delimit_edge_loop", LOOP))
 make("ring_multi", 10, 60, ALL, [E, ("edges", "faces")], multi("delimit_edge_ring", RING))
 make("boundary_multi", 11, 40, [PATCH, WALLS], [E], boundary)
+
+
+# --- by what an element is like ---------------------------------------------------------------------
+
+
+def turn(rng):
+    q = [rng.gauss(0, 1) for _ in range(4)]
+    n = math.sqrt(sum(x * x for x in q))
+    return [round(x / n, 6) for x in q]
+
+
+def place(rng):
+    """A matrix with a turn, a scale and a shift, row by row."""
+    from mathutils import Matrix, Quaternion
+    m = Matrix.LocRotScale([rng.uniform(-2, 2) for _ in range(3)], Quaternion(turn(rng)), [rng.uniform(0.4, 2) for _ in range(3)])
+    return [round(x, 5) for row in m for x in row]
+
+
+def last(rng, case, size, key, count=1):
+    """Puts a few selected elements in the history."""
+    on = case["select"][key]
+    case["history"] = [[key, i] for i in rng.sample(on, min(count, len(on)))]
+
+
+def hidden(rng, case, size):
+    case["hide"] = {"faces": some(rng, size["faces"], 20)}
+    return {"select": rng.random() < 0.6}
+
+
+def mode(rng, case, size):
+    if rng.random() < 0.5:
+        last(rng, case, size, next(iter(case["select"])), 2)
+    others = [k for k in ("VERT", "EDGE", "FACE")]
+    now = {"verts": "VERT", "edges": "EDGE", "faces": "FACE"}
+    alone = now[next(iter(case["select"]))] if len(case["select"]) == 1 else None
+    action = rng.choice(("ENABLE", "TOGGLE", "TOGGLE", "DISABLE")) if not alone else rng.choice(("ENABLE", "TOGGLE"))
+    have = [now[k] for k in case["select"]]
+    choices = [k for k in others if (k in have) == (action == "DISABLE")] if action != "TOGGLE" else [k for k in others if k != alone]
+    if not choices:
+        action, choices = "TOGGLE", others
+    return {"type": rng.choice(choices), "action": action, "use_extend": rng.random() < 0.4, "use_expand": rng.random() < 0.5}
+
+
+def sides(rng, *_):
+    return {"number": rng.randint(3, 8), "type": rng.choice(("LESS", "EQUAL", "GREATER", "NOTEQUAL")), "extend": rng.random() < 0.5}
+
+
+def poles(rng, *_):
+    return {"pole_count": rng.randint(0, 6), "type": rng.choice(("LESS", "EQUAL", "GREATER", "NOTEQUAL")), "extend": rng.random() < 0.5,
+            "exclude_nonmanifold": rng.random() < 0.5}
+
+
+def manifold(rng, *_):
+    return {k: rng.random() < 0.5 for k in ("extend", "use_wire", "use_boundary", "use_multi_face", "use_non_contiguous", "use_verts")}
+
+
+def chance(rng, case, size):
+    if rng.random() < 0.3:
+        case["others"] = [{"mesh": "fixture:cube", "select": {}}, {"mesh": "fixture:torus", "select": {}}]
+    return {"ratio": round(rng.random(), 3), "seed": rng.randint(0, 1000), "action": rng.choice(("SELECT", "DESELECT"))}
+
+
+def ungrouped(rng, case, size):
+    case["groups"] = {n: [[i, round(rng.random(), 3)] for i in some(rng, size["verts"], 20)] for n in ("a", "b")}
+    return {"extend": rng.random() < 0.5}
+
+
+def axis(rng, case, size):
+    last(rng, case, size, "verts")
+    if rng.random() < 0.8:
+        case["matrix"] = place(rng)
+    if rng.random() < 0.3:
+        case["others"] = [{"mesh": "fixture:torus", "select": {}, "matrix": place(rng)}]
+    case["view"], case["cursor"] = turn(rng), turn(rng)
+    return {"orientation": rng.choice(("GLOBAL", "LOCAL", "NORMAL", "GIMBAL", "VIEW", "CURSOR", "PARENT")), "sign": rng.choice(("POS", "NEG", "ALIGN")),
+            "axis": rng.choice("XYZ"), "threshold": rng.choice((0.0001, 0.05, 0.3))}
+
+
+def mirror(rng, *_):
+    return {"axis": rng.sample("XYZ", rng.randint(1, 2)), "extend": rng.random() < 0.5}
+
+
+def checker(rng, case, size):
+    key = next(iter(case["select"]))
+    if rng.random() < 0.7:
+        case["select"][key] = list(range(size[key])) if rng.random() < 0.5 else sorted(rng.sample(range(size[key]), size[key] * 2 // 3))
+    if rng.random() < 0.7 or key == "faces":
+        last(rng, case, size, key)
+    return {"skip": rng.randint(1, 3), "nth": rng.randint(1, 3), "offset": rng.randint(-4, 4)}
+
+
+def ring_checker(rng, case, size):
+    """The rim of a cylinder and the rows of a torus: closed chains, which are counted one way round."""
+    case["mesh"] = "fixture:" + rng.choice(("cylinder", "torus"))
+    size = shape(case["mesh"])
+    case.pop("hide", None)
+    key = next(iter(case["select"]))
+    with open(os.path.join(SHARED, case["mesh"][8:] + ".json"), encoding="utf-8") as f:
+        m = json.load(f)
+    bm = bmesh.new()
+    verts = [bm.verts.new(m["positions"][i:i + 3]) for i in range(0, len(m["positions"]), 3)]
+    for a, b in zip(m["face_offsets"], m["face_offsets"][1:]):
+        bm.faces.new([verts[i] for i in m["corner_verts"][a:b]])
+    pairs = {frozenset(m["edges"][i:i + 2]): i // 2 for i in range(0, len(m["edges"]), 2)}
+    bm.verts.index_update()
+    bm.faces.index_update()
+    bm.faces.ensure_lookup_table()
+    loop = rng.choice([f for f in bm.faces if len(f.verts) == 4]).loops[rng.randint(0, 1)]
+    chain = [loop]
+    while True:
+        l = chain[-1].link_loop_next.link_loop_next.link_loop_radial_next
+        if l is loop or len(l.face.verts) != 4 or len(chain) > 500:
+            break
+        chain.append(l)
+    got = {"faces": [l.face.index for l in chain], "verts": [l.vert.index for l in chain],
+           "edges": [pairs[frozenset((l.link_loop_next.vert.index, l.link_loop_next.link_loop_next.vert.index))] for l in chain]}[key]
+    case["select"][key] = sorted(set(got))
+    last(rng, case, size, key)
+    bm.free()
+    return {"skip": rng.randint(1, 3), "nth": rng.randint(1, 3), "offset": rng.randint(-4, 4)}
+
+
+def follow(rng, case, size):
+    """Two elements close to each other, so that something can lie beyond them."""
+    key = next(iter(case["select"]))
+    a = rng.randrange(size[key])
+    b = min(size[key] - 1, max(0, a + rng.choice((-12, -11, -2, -1, 1, 2, 3, 10, 11))))
+    if a == b:
+        b = (a + 1) % size[key]
+    case["select"] = {key: sorted((a, b))}
+    case["history"] = [[key, a], [key, b]]
+    case["times"] = rng.randint(1, 4)
+    return {}
+
+
+def back(rng, case, size):
+    last(rng, case, size, next(iter(case["select"])), 3)
+    case["times"] = rng.randint(1, 2)
+    return {}
+
+
+PLAIN = [PATCH, "fixture:suzanne", "fixture:grid", "fixture:torus", "fixture:uv_sphere", "fixture:ico_sphere"]
+EVEN = ["fixture:suzanne", "fixture:torus", "fixture:cylinder", "fixture:uv_sphere", "fixture:cube", "fixture:grid"]
+make("hide", 20, 50, ALL, MODES, lambda rng, *_: {"unselected": rng.random() < 0.5})
+make("reveal", 21, 50, ALL, MODES, hidden)
+make("mode", 22, 80, ALL, MODES, mode)
+make("sides", 23, 40, ALL, MODES, sides)
+make("poles", 24, 50, ALL, MODES, poles)
+make("extend", 25, 24, [PATCH, "fixture:loose_parts"], MODES, lambda rng, *_: {"extend": rng.random() < 0.5})
+make("manifold", 26, 50, ALL, [V, E, ("edges", "faces")], manifold)
+make("random", 27, 40, ALL, MODES, chance)
+make("sharp", 28, 30, ALL, MODES, lambda rng, *_: {"sharpness": round(rng.uniform(0.01, 2), 4)})
+make("ungrouped", 29, 20, ALL, [V, ("verts", "edges")], ungrouped)
+make("axis", 30, 90, PLAIN, [V], axis)
+make("mirror", 31, 60, EVEN, MODES, mirror)
+make("checker", 32, 80, ALL, [V, E, F], checker)
+make("ring_checker", 33, 40, ["fixture:torus"], [V, E, F], ring_checker)
+make("next", 34, 90, PLAIN, [V, E, F], follow)
+make("previous", 35, 30, PLAIN, [V, E, F], back)
