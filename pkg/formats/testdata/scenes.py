@@ -218,3 +218,25 @@ def splines():
         o.location.x = 5 * len(out)
         out.append(o)
     return out
+
+
+def tubes():
+    """Curves that are more than a line: with a bevel, and Bezier ones."""
+    out = []
+    for name, depth, cyclic in (("Tube", 0.2, False), ("Wire", 0.0, False), ("Hoop", 0.0, True)):
+        c = bpy.data.curves.new(name + " curve", "CURVE")
+        c.dimensions = "3D"
+        c.bevel_depth = depth
+        c.bevel_resolution = 4
+        s = c.splines.new("BEZIER")
+        s.bezier_points.add(3)
+        for i, p in enumerate(s.bezier_points):
+            p.co = (i * 1.5, math.sin(i * 2), 0.3 * i * i)
+            p.handle_left_type = p.handle_right_type = "AUTO"
+            p.radius = 1 + 0.25 * i
+        s.use_cyclic_u = cyclic
+        o = link(name, c)
+        o.location.y = 4 * len(out)
+        out.append(o)
+    bpy.context.view_layer.update()
+    return out
