@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports dna::pointers::PointersInDNA of makesdna/intern/dna_genfile.cc and the stable addresses of
+// blenloader/intern/writefile.cc.
+namespace blendfile
+
+/// One pointer in a struct, however deep it lies.
+@derive(Copy, Eq, Show)
+pub struct PointerSlot {
+    /// Bytes from the start of the struct.
+    offset: u64,
+    /// 1 for `*next`, 2 for `**mat`.
+    stars: u32,
+    /// The type it points to.
+    type_index: u32,
+}
+
+/// Every pointer in a struct, those of the structs inside it too.
+pub fn Dna.pointers(dna: Dna, struct_index: u32) -> Vec<PointerSlot> {
+    let out: Vec<PointerSlot> = []
+    gather(dna, struct_index.to_u64(), 0, mut out)
+    out
+}
+
+priv fn gather(dna: Dna, s: u64, from: u64, mut out: Vec<PointerSlot>) {
+    for i in 0..dna.structs[s].fields.len() {
+        let kind = dna.structs[s].fields[i].kind
+        let each = dna.structs[s].fields[i].each
+        let at = from + dna.structs[s].fields[i].offset
+        if each == 0 { continue }
+        if kind is .Pointer {
+            for n in 0..dna.structs[s].fields[i].count {
+                out.push(PointerSlot { offset: at + n * each, stars: dna.structs[s].fields[i].stars, type_index: dna.structs[s].fields[i].type_index })
+            }
+        }
+        if kind is .Struct(inner) {
+            for n in 0..dna.structs[s].fields[i].count { gather(dna, inner.to_u64(), at + n * each, mut out) }
+        }
+    }
+}
+
+/// For each block of raw bytes whether it is an array of pointers. The file does not say so: it
+/// follows from the pointers that lead to it.
+pub fn File.pointer_arrays(f: File) -> Vec<bool> fails { BlendError } {
+    let out: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let slots = all_pointers(f.dna)
+    let property = f.dna.find("IDProperty")
+    for g in f.groups {
+        mark_arrays(f, g.head, slots, property, mut out)?
+        for b in g.data { mark_arrays(f, b, slots, property, mut out)? }
+    }
+    out
+}
+
+priv fn all_pointers(dna: Dna) -> Vec<Vec<PointerSlot>> { [dna.pointers(s.to_u32()) for s in 0..dna.structs.len()] }
+
+priv fn mark_arrays(f: File, block: u32, slots: [Vec<PointerSlot>], property: Option<u32>, mut out: Vec<bool>) fails { BlendError } {
+    let .Some(first) = f.at(block) else { return }
+    let b = f.blocks[block.to_u64()]
+    let s = first.struct_index.to_u64()
+    let size = f.dna.structs[s].size
+    let is_property = property is .Some(p) && p == first.struct_index
+    for i in 0..b.len / size {
+        for slot in slots[s] {
+            if slot.stars < 2 { continue }
+            if raw_target(f, block, load_address(f, b.at + i * size + slot.offset)) is .Some(t) { out[t.to_u64()] = true }
+        }
+        // An array of groups in custom properties is an array of pointers behind a `void *`.
+        if is_property {
+            let at = At { block, offset: i * size, struct_index: first.struct_index }
+            if f.int(at, "type")? == 5 && f.int(at, "subtype")? == 6 {
+                if raw_target(f, block, f.address(at, "data.pointer")?) is .Some(t) { out[t.to_u64()] = true }
+            }
+        }
+    }
+}
+
+priv fn raw_target(f: File, from: u32, address: u64) -> Option<u32> {
+    let .Some(t) = f.find_block(from, address) else { return .None }
+    if f.blocks[t.to_u64()].struct_index == 0 { .Some(t) } else { .None }
+}
+
+/// Gives every block an address of its own, one that no other block of the file has, and changes all
+/// pointers with it. Pointers to something that is not in the file stay different from each other
+/// and lead nowhere. Files before 5.0 use one address for blocks of several data-blocks.
+pub fn File.renumber(mut f: File) fails { BlendError } {
+    let arrays = f.pointer_arrays()?
+    let slots = all_pointers(f.dna)
+    // Pointers over the border of a data-block, such as the view layer in the global block.
+    let anywhere: Vec<Place> = []
+    let place: Vec<u32> = Vec.filled(f.blocks.len(), 0)
+    let n: u32 = 0
+    for g in f.groups {
+        n += 1
+        place[g.head.to_u64()] = n
+        for b in g.data { n += 1; place[b.to_u64()] = n; anywhere.push(Place { address: f.blocks[b.to_u64()].address, block: b }) }
+    }
+    sort_places(mut anywhere)
+    let lost: Map<u64, ()> = Map.new()
+    let changes: Vec<(u64, u64)> = []
+    for g in 0..f.groups.len() {
+        for i in 0..f.groups[g].data.len() + 1 {
+            let block = if i == 0 { f.groups[g].head } else { f.groups[g].data[i - 1] }
+            let b = f.blocks[block.to_u64()]
+            if arrays[block.to_u64()] {
+                for k in 0..b.len / f.dna.pointer_size { changes.push((b.at + k * f.dna.pointer_size, 0)) }
+            }
+            if f.at(block) is .Some(first) {
+                let size = f.struct_at(first).size
+                for k in 0..b.len / size {
+                    for slot in slots[first.struct_index.to_u64()] { changes.push((b.at + k * size + slot.offset, 0)) }
+                }
+            }
+            for c in 0..changes.len() {
+                let old = load_address(f, changes[c].0)
+                if old == 0 { continue }
+                let target = f.find_block(block, old)
+                if target is .None { target = find_place(anywhere, old) }
+                changes[c].1 = match target {
+                    .Some(t) => place[t.to_u64()].to_u64() * 16,
+                    .None => (n.to_u64() + 1 + lost.ensure(old, ())) * 16,
+                }
+            }
+            for c in changes { store_address(mut f, c.0, c.1) }
+            changes.clear()
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let code = f.blocks[b].code
+        if code == ENDB || f.blocks[b].address == 0 { continue }
+        f.blocks[b].address = place[b].to_u64() * 16
+    }
+    f.next_address = (n.to_u64() + 1 + lost.len()) * 16
+    f.heads.clear()
+    index_all(mut f)
+}
