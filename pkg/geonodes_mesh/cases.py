@@ -126,7 +126,7 @@ def result(type, inputs, props=None, out='Mesh', store=(), menus=()):
         links += [ends[at] + ['k%d' % i, 'Geometry'], ['n', socket, 'k%d' % i, 'Value']]
         ends[at] = ['k%d' % i, 'Geometry']
     links += [ends[o] + ['Group Output', o] for o in outs]
-    return {'interface': {'in': sides, 'out': [[o, KIND['GEOMETRY']] for o in outs]}, 'nodes': nodes, 'links': links, 'inputs': {**given, **{m: inputs[m] for m in menus}}, 'props': props or {}}
+    return {'interface': {'in': sides, 'out': [[o, KIND['GEOMETRY']] for o in outs]}, 'nodes': nodes, 'links': links, 'inputs': {**given, **{m: inputs[m] for m in menus if m in inputs}}, 'props': props or {}}
 
 
 def table(type, geometry, domain, outs, inputs=None, props=None, count=48, menus=()):
@@ -139,4 +139,4 @@ def table(type, geometry, domain, outs, inputs=None, props=None, count=48, menus
         nodes.append(node('s%d' % i, G + 'SampleIndex', {'data_type': kind, 'domain': domain}))
         links += [['Group Input', 'On', 's%d' % i, 'Geometry'], ['n', socket, 's%d' % i, 'Value'], ['Group Input', 'At', 's%d' % i, 'Index'], ['s%d' % i, 'Value', 'Group Output', 'R%d' % i]]
         out.append(['R%d' % i, KIND[kind]])
-    return {'interface': {'in': sides, 'out': out}, 'nodes': nodes, 'links': links, 'inputs': {**given, 'On': geometry, 'At': list(range(count)), **{m: inputs[m] for m in menus}}, 'props': props or {}}
+    return {'interface': {'in': sides, 'out': out}, 'nodes': nodes, 'links': links, 'inputs': {**given, 'On': geometry, 'At': list(range(count)), **{m: inputs[m] for m in menus if m in inputs}}, 'props': props or {}}
