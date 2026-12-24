@@ -2,10 +2,12 @@
 """Whole materials, rendered by the real Cycles, for the graph evaluator.
 
 For every material: graph_NAME.txt is the node tree as text; graph_NAME.tab has one row per
-pixel: position, normal, true normal, tangent, backfacing, generated, UV, two colour and two
-number attributes (Ca with alpha, Cb, fa, fb), then the radiance and the AOV outputs. The first
-line of the text names the AOVs with their widths. graph_context.tab holds the object's matrix,
-the camera's matrices and the sun."""
+pixel: the radiance, then the AOV outputs. The first line of the text says which points the rows
+belong to and how wide each AOV is. graph_points_flat.tab and graph_points_smooth.tab describe the
+points: position, normal, true normal, tangent, backfacing, generated, UV, two colour and two
+number attributes (Ca with alpha, Cb, fa, fb), the UV tangent with its sign, and the corners of
+the triangle: three world positions, UVs, generated coordinates and object-space normals.
+graph_context.tab holds the object's matrix, the camera's matrices and the sun."""
 import os
 import sys
 
@@ -26,7 +28,40 @@ def rows(m, n=3):
     return [x for r in list(m)[:n] for x in r]
 
 
-def render(name, build, perspective=True):
+def corners(me, position, smooth):
+    """For each pixel, the corners of the triangle it sees."""
+    me.calc_loop_triangles()
+    inv = MATRIX.inverted()
+    lo, hi = np.array(me.vertices[0].co), np.array(me.vertices[0].co)
+    for v in me.vertices:
+        lo, hi = np.minimum(lo, v.co), np.maximum(hi, v.co)
+    size = np.where(hi - lo == 0, 1, hi - lo)
+    normals = me.corner_normals
+    uv = me.uv_layers[0].data
+    faces = {}
+    for t in me.loop_triangles:
+        faces.setdefault(t.polygon_index, []).append(t)
+    out = []
+    for i, p in enumerate(position):
+        best = None
+        for t in faces[i]:
+            a, b, c = (np.array(MATRIX @ me.vertices[v].co) for v in t.vertices)
+            u, v = np.linalg.lstsq(np.stack([b - a, c - a], 1), p - a, rcond=None)[0]
+            inside = min(u, v, 1 - u - v)
+            if best is None or inside > best[0]:
+                best = inside, t
+        assert best[0] > 1e-3
+        t = best[1]
+        co = [np.array(me.vertices[v].co) for v in t.vertices]
+        out.append(np.concatenate([np.array(MATRIX @ mathutils.Vector(c)) for c in co] + [np.array(uv[l].uv) for l in t.loops]
+                                  + [(c - lo) / size for c in co] + [np.array(normals[l].vector) for l in t.loops]))
+    return np.array(out)
+
+
+POINTS = set()
+
+
+def render(name, build, smooth=False):
     s = ref.reset()
     c = s.cycles
     c.max_bounces = 0
@@ -51,6 +86,12 @@ def render(name, build, perspective=True):
     a = r.uniform(-0.4, 0.4, (COUNT, 1, 2))
     uv.data.foreach_set("uv", (r.uniform(0, 1, (COUNT, 1, 2)) + base[None] * 0.3 + base[None][:, :, ::-1] * a).astype(np.float32).ravel())
     me.transform(MATRIX.inverted())
+    if smooth:
+        me.polygons.foreach_set("use_smooth", np.ones(COUNT, bool))
+        me.update()
+        flat = np.array([p.normal for p in me.polygons for _ in range(4)])
+        bent = flat + r.uniform(-0.25, 0.25, (COUNT * 4, 3))
+        me.normals_split_custom_set(bent / np.linalg.norm(bent, axis=1)[:, None])
     me.materials.append(b.mat)
     ob = bpy.data.objects.new("q", me)
     ob.matrix_world = MATRIX
@@ -88,13 +129,21 @@ def render(name, build, perspective=True):
     measured = [g.outputs[k] for k in ("Position", "Normal", "True Normal", "Tangent", "Backfacing")]
     measured += [tc.outputs["Generated"], tc.outputs["UV"], at.outputs["Color"], at.outputs["Alpha"]]
     measured += [b.attr(k) for k in ("Cb", "fa", "fb")]
+    for k, o in (("UVMap.tangent", "Vector"), ("UVMap.tangent_sign", "Fac")):
+        t = b.nt.nodes.new("ShaderNodeAttribute")
+        t.attribute_name = k
+        measured.append(t.outputs[o])
     mw = [b.aov("m%02d" % i, o) for i, o in enumerate(measured)]
     layers = ref.render_layers(s)
     f = lambda k, w: layers[k].reshape(COUNT, -1)[:, :w]
-    table = [f("m%02d" % i, w) for i, w in enumerate(mw)] + [f("Combined", 3)] + [f("t%02d" % i, w) for i, w in enumerate(widths)]
-    ref.save("graph_" + name, *table)
+    points = "smooth" if smooth else "flat"
+    if points not in POINTS:
+        POINTS.add(points)
+        table = [f("m%02d" % i, w) for i, w in enumerate(mw)]
+        ref.save("graph_points_" + points, *table, corners(me, table[0], smooth))
+    ref.save("graph_" + name, f("Combined", 3), *[f("t%02d" % i, w) for i, w in enumerate(widths)])
     with open(os.path.join(ref.DATA, "graph_%s.txt" % name), "w") as fh:
-        fh.write("# aovs %s\n%s" % (" ".join(map(str, widths)), text))
+        fh.write("# %s %s\n%s" % (points, " ".join(map(str, widths)), text))
     if name == "inputs":
         dg = bpy.context.evaluated_depsgraph_get()
         cam = s.camera
@@ -231,6 +280,24 @@ def normal_maps(b):
     return d.outputs[0], o
 
 
+def smooth_bump(b):
+    """Bump from the interpolated normal itself."""
+    tc = b.node("ShaderNodeTexCoord")
+    h = b.node("ShaderNodeVectorMath", {"operation": "MULTIPLY"}, {"Vector": tc.outputs["Normal"], "Vector_001": tc.outputs["UV"]})
+    n = b.node("ShaderNodeBump", {}, {"Distance": 2.0, "Filter Width": 0.2, "Height": h.outputs[0]})
+    d = b.node("ShaderNodeBsdfDiffuse", {}, {"Color": "Cb", "Roughness": 0.5, "Normal": n.outputs[0]})
+    return d.outputs[0], [n.outputs[0]]
+
+
+def layers(b):
+    """Every layer of the Principled BSDF on a bent normal; the coat keeps the surface's own."""
+    n = b.node("ShaderNodeNormalMap", {}, {"Color": "Cb", "Strength": 0.3})
+    p = {"Base Color": "Cb", "Roughness": "fa", "Metallic": 0.3, "Transmission Weight": 0.2, "Coat Weight": 0.7, "Coat Roughness": 0.4,
+         "Coat Tint": (0.5, 0.7, 0.9, 1), "Anisotropic": 0.6, "Anisotropic Rotation": 0.1, "Specular Tint": (0.4, 0.8, 1, 1),
+         "Emission Color": "Cb", "Emission Strength": 0.2, "Alpha": 0.9, "Thin Film Thickness": 300.0, "Normal": n.outputs[0]}
+    return b.node("ShaderNodeBsdfPrincipled", {}, p).outputs[0], []
+
+
 render("inputs", inputs)
 render("transforms", transforms)
 render("conversions", conversions)
@@ -238,6 +305,12 @@ render("closures", closures)
 render("bump", bump)
 render("displacement", displacement)
 render("normal_maps", normal_maps)
+render("smooth_inputs", inputs, True)
+render("smooth_bump", smooth_bump, True)
+render("smooth_displacement", displacement, True)
+render("smooth_normal_maps", normal_maps, True)
+render("layers", layers)
+render("smooth_layers", layers, True)
 film = {"Thin Film Thickness": 400.0, "Thin Film IOR": 1.4}
 for dist in ("BECKMANN", "GGX", "MULTI_GGX"):
     low = dist.lower()

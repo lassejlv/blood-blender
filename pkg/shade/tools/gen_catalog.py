@@ -40,7 +40,7 @@ def auto(idname, s):
         return {"Image": "Uv", "Environment": "Position", "Ies": "Incoming"}.get(t, "Nothing")
     if s.identifier in ("Normal", "Coat Normal") and k != "Normal":
         return "Normal"
-    if s.identifier == "Tangent":
+    if s.identifier == "Tangent" and k != "BsdfHair":
         return "Tangent"
     if k == "BsdfRayPortal" and s.identifier == "Position" or k == "Raycast" and s.identifier == "Position":
         return "Position"
@@ -68,14 +68,14 @@ for idname in known:
         missing.append(idname)
         continue
     span = []
-    for group in (n.inputs, n.outputs):
+    for is_input, group in ((True, n.inputs), (False, n.outputs)):
         start = len(sockets)
         for s in group:
             if s.type not in KIND:
                 continue
             v = getattr(s, "default_value", 0.0)
             v = [0.0] * 3 if v is None or isinstance(v, str) else (list(v) + [0.0] * 3)[:3] if hasattr(v, "__len__") else [float(v), 0.0, 0.0]
-            a = auto(idname, s) if group is n.inputs else "Nothing"
+            a = auto(idname, s) if is_input else "Nothing"
             sockets.append('    SocketDef { %s, kind: .%s, auto: .%s, value: math.Vec3 { x: %r, y: %r, z: %r } },' % (name(s.identifier), KIND[s.type], a, *[float("%.7g" % x) for x in v]))
         span += [start, len(sockets) - start]
     nodes.append((idname, span))
