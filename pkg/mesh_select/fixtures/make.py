@@ -4,6 +4,10 @@
 patch.json    a wavy grid with a hole, n-gons, seams, sharp edges, materials, a cut UV map, wire and
               loose parts
 walls.json    sheets that meet along edges with three and four faces, some of them turned over
+marks.json    the patch with creases, bevel weights, Freestyle marks, flat faces and boolean attributes
+cells.json    rooms of a building: faces inside a closed surface
+copies.json   one shape four times over, moved, turned over and bent, its elements in any order
+rods.json     closed and open rows of wire edges, some crossing
 *.jsonl       random cases, the same on every run
 """
 import json
@@ -25,7 +29,7 @@ def save(name, lines):
             f.write("\n")
 
 
-def write(name, bm):
+def write(name, bm, more={}):
     me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     save(name + ".json", [{
@@ -37,6 +41,7 @@ def write(name, bm):
             "sharp_edge": {"domain": "edge", "size": 1, "type": "BOOLEAN", "data": [int(e.use_edge_sharp) for e in me.edges]},
             "material_index": {"domain": "face", "size": 1, "type": "INT", "data": [p.material_index for p in me.polygons]},
             "UVMap": {"domain": "corner", "size": 2, "type": "FLOAT2", "data": [round(x, 5) for u in me.uv_layers[0].uv for x in u.vector]},
+            **more,
         },
     }])
 
@@ -110,6 +115,8 @@ def shape(name):
 
 def some(rng, count, most=6):
     """A few elements, or about a third of all."""
+    if not count:
+        return []
     n = rng.randint(1, min(most, count)) if rng.random() < 0.6 else count // 3
     return sorted(rng.sample(range(count), n))
 
@@ -355,3 +362,291 @@ make("checker", 32, 80, ALL, [V, E, F], checker)
 make("ring_checker", 33, 40, ["fixture:torus"], [V, E, F], ring_checker)
 make("next", 34, 90, PLAIN, [V, E, F], follow)
 make("previous", 35, 30, PLAIN, [V, E, F], back)
+
+
+# --- regions, paths and what is alike --------------------------------------------------------------
+
+
+def marks(rng):
+    """Attributes for the patch."""
+    size = shape(PATCH)
+
+    def values(domain, key, share, kind="BOOLEAN", pick=lambda: 1):
+        return {"domain": domain, "size": 1, "type": kind, "data": [pick() if rng.random() < share else 0 for _ in range(size[key])]}
+
+    steps = lambda: rng.choice((0.25, 0.3, 0.5, 1.0))
+    return {
+        "crease_vert": values("point", "verts", 0.5, "FLOAT", steps), "crease_edge": values("edge", "edges", 0.5, "FLOAT", steps),
+        "bevel_weight_edge": values("edge", "edges", 0.5, "FLOAT", steps), "freestyle_edge": values("edge", "edges", 0.2),
+        "freestyle_face": values("face", "faces", 0.3), "sharp_face": values("face", "faces", 0.4),
+        "picked_vert": values("point", "verts", 0.3), "picked_edge": values("edge", "edges", 0.1), "picked_face": values("face", "faces", 0.2),
+    }
+
+
+def with_uv(bm):
+    uv = bm.loops.layers.uv.new("UVMap")
+    for f in bm.faces:
+        for l in f.loops:
+            l[uv].uv = l.vert.co.x, l.vert.co.y
+    return bm
+
+
+def cells(rng):
+    """4 by 3 by 2 rooms with nearly all of the walls between them."""
+    bm = bmesh.new()
+    n = (4, 3, 2)
+    at = {(x, y, z): bm.verts.new((x + rng.uniform(-0.2, 0.2), y + rng.uniform(-0.2, 0.2), 1.3 * z + rng.uniform(-0.2, 0.2)))
+          for x in range(n[0] + 1) for y in range(n[1] + 1) for z in range(n[2] + 1)}
+    for axis in range(3):
+        u, v = [i for i in range(3) if i != axis]
+        for p in at:
+            if p[u] == n[u] or p[v] == n[v] or (0 < p[axis] < n[axis] and rng.random() < 0.15):
+                continue
+            ring = []
+            for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                q = list(p)
+                q[u] += a
+                q[v] += b
+                ring.append(at[tuple(q)])
+            bm.faces.new(ring)
+    return with_uv(bm)
+
+
+def copies(rng):
+    one = bmesh.new()
+    bmesh.ops.create_grid(one, x_segments=6, y_segments=5, size=1)
+    one.faces.ensure_lookup_table()
+    bmesh.ops.triangulate(one, faces=[one.faces[i] for i in (7, 15)])
+    one.faces.ensure_lookup_table()
+    bmesh.ops.dissolve_faces(one, faces=[one.faces[i] for i in (20, 21)])
+    one.verts.index_update()
+    bm = bmesh.new()
+    parts = []
+    for k in range(4):
+        bend = rng.uniform(0, 0.4)
+        verts = {}
+        for v in rng.sample(list(one.verts), len(one.verts)):
+            verts[v.index] = bm.verts.new((v.co.x * (1 + 0.3 * k) + 4 * k, v.co.y, bend * v.co.x ** 2))
+        for f in rng.sample(list(one.faces), len(one.faces)):
+            ring = [verts[v.index] for v in f.verts]
+            turn = rng.randrange(len(ring))
+            ring = ring[turn:] + ring[:turn]
+            parts.append(ring[::-1] if k == 2 else ring)
+    rng.shuffle(parts)
+    for ring in parts:
+        bm.faces.new(ring)
+    return with_uv(bm)
+
+
+def rods(rng):
+    bm = bmesh.new()
+
+    def row(points, closed=False):
+        verts = [bm.verts.new(p) for p in points]
+        for a, b in zip(verts, verts[1:] + verts[:1] if closed else verts[1:]):
+            bm.edges.new((a, b))
+        return verts
+
+    row([(math.cos(i * math.tau / 14), math.sin(i * math.tau / 14), 0.2 * rng.random()) for i in range(14)], True)
+    row([(3 + 0.5 * i, rng.random(), rng.random()) for i in range(12)])
+    a = row([(3 + 0.5 * i, 4, 0) for i in range(9)])
+    for s in (-1, 1):
+        verts = row([(5, 4 + s * (i + 1), 0.3 * i) for i in range(4)])
+        bm.edges.new((a[4], verts[0]))
+    return with_uv(bm)
+
+
+def flat(rng, case, size):
+    if rng.random() < 0.3:
+        case["others"] = [{"mesh": "fixture:cube", "select": {"faces": [0]}}]
+    return {"sharpness": round(rng.choice((0.0175, 0.2, 0.5, 1.0)), 4)}
+
+
+def patch_of(rng, mesh, most):
+    """Faces that hang together."""
+    path = os.path.join(HERE, "..", mesh) if mesh.startswith("./") else os.path.join(SHARED, mesh[8:] + ".json")
+    with open(path, encoding="utf-8") as f:
+        m = json.load(f)
+    faces = [m["corner_verts"][a:b] for a, b in zip(m["face_offsets"], m["face_offsets"][1:])]
+    on = [rng.randrange(len(faces))]
+    want = rng.randint(2, most)
+    while len(on) < want:
+        verts = {v for i in on for v in faces[i]}
+        near = [i for i, f in enumerate(faces) if i not in on and len(verts.intersection(f)) >= 2]
+        if not near:
+            break
+        on.append(rng.choice(near))
+    return sorted(on)
+
+
+def border(rng, case, size):
+    """Closed rows of edges, mostly: the rim of a few faces."""
+    if rng.random() < 0.8:
+        path = os.path.join(HERE, "..", case["mesh"]) if case["mesh"].startswith("./") else os.path.join(SHARED, case["mesh"][8:] + ".json")
+        with open(path, encoding="utf-8") as f:
+            m = json.load(f)
+        count = {}
+        for i in patch_of(rng, case["mesh"], 14):
+            for e in m["corner_edges"][m["face_offsets"][i]:m["face_offsets"][i + 1]]:
+                count[e] = count.get(e, 0) + 1
+        rim = sorted(e for e, n in count.items() if n == 1)
+        case["select"] = {k: rim if k == "edges" else [] for k in case["select"]}
+        case.pop("hide", None)
+    return {"select_bigger": rng.random() < 0.5}
+
+
+def regions(rng, case, size):
+    case["select"] = {k: patch_of(rng, case["mesh"], 9) if k == "faces" else [] for k in case["select"]}
+    if rng.random() < 0.3:
+        case["select"]["faces"] = sorted({*case["select"]["faces"], *patch_of(rng, case["mesh"], 4)})
+    if "hide" in case:
+        case["hide"]["faces"] = [i for i in case["hide"]["faces"] if i not in case["select"]["faces"]] or [i for i in range(size["faces"]) if i not in case["select"]["faces"]][:1]
+    return {}
+
+
+def by_attribute(rng, case, size):
+    case["active_attribute"] = "picked_" + rng.choice(("vert", "edge", "face"))
+    return {}
+
+
+KIND_OF = {"verts": "VERT", "edges": "EDGE", "faces": "FACE"}
+ALIKE = [x.identifier for x in bpy.ops.mesh.select_similar.get_rna_type().properties["type"].enum_items]
+
+
+def alike(rng, case, size):
+    key = next(iter(case["select"]))
+    kind = rng.choice([x for x in ALIKE if x.startswith(KIND_OF[key])])
+    if rng.random() < 0.7:
+        case["select"][key] = some(rng, size[key], 3)
+    if kind in ("VERT_CREASE", "EDGE_CREASE", "EDGE_BEVEL", "EDGE_SEAM", "EDGE_SHARP", "EDGE_FREESTYLE", "FACE_MATERIAL", "FACE_SMOOTH", "FACE_FREESTYLE") and rng.random() < 0.9:
+        case["mesh"] = MARKS
+        size = shape(MARKS)
+        case["select"][key] = some(rng, size[key], 3)
+        case.pop("hide", None)
+    if kind == "VERT_GROUPS":
+        case["groups"] = {n: [[i, rng.choice((0, 0.5, 1))] for i in some(rng, size["verts"], 20)] for n in "abc"}
+        on = rng.choice(case["groups"]["b"])[0]
+        case["select"][key] = sorted({*case["select"][key], on})
+    if case["mesh"] in (MARKS, PATCH):
+        case["materials"] = rng.choice((["red", "blue", "red"], ["red", None, "blue"], ["red", "blue", "green"]))
+    if rng.random() < 0.5:
+        case["matrix"] = place(rng)
+    if rng.random() < 0.4:
+        mesh = rng.choice(("fixture:cube", MARKS))
+        n = shape(mesh)
+        case["others"] = [{"mesh": mesh, "matrix": place(rng), "select": {k: some(rng, n[k], 2) if k == key and rng.random() < 0.5 else [] for k in case["select"]}}]
+        if mesh == MARKS:
+            case["others"][0]["materials"] = ["blue", "red", "green"]
+        if kind == "VERT_GROUPS":
+            case["others"][0]["groups"] = {"c": [[0, 1], [3, 0.5]], "b": [[1, 1], [2, 0.2]]}
+    if any(set(case["select"][key]) & set(case.get("hide", {}).get(key, ())) for key in case["select"]):
+        case.pop("hide")
+    return {"type": kind, "compare": rng.choice(("EQUAL", "EQUAL", "GREATER", "LESS")), "threshold": rng.choice((0.0, 0.0001, 0.01, 0.1, 0.4))}
+
+
+TAGS = ["uv_seam", "sharp_edge", "crease_edge", "bevel_weight_edge", "freestyle_edge"]
+
+
+def way(rng, case, size):
+    key = next(iter(case["select"]))
+    out = {"edge_mode": rng.choice(("SEAM", "SHARP", "CREASE", "BEVEL", "FREESTYLE")) if key == "edges" and rng.random() < 0.6 else "SELECT",
+           "use_face_step": rng.random() < 0.5, "use_topology_distance": rng.random() < 0.4, "use_fill": rng.random() < 0.3}
+    if rng.random() < 0.4:
+        out.update(skip=rng.randint(0, 3), nth=rng.randint(1, 3), offset=rng.randint(-4, 4))
+    case["attributes"] = TAGS
+    return out
+
+
+def way_pick(rng, case, size):
+    out = way(rng, case, size)
+    key = next(iter(case["select"]))
+    a = rng.randrange(size[key])
+    case["select"][key] = sorted({a, *(case["select"][key] if rng.random() < 0.3 else ())})
+    hidden = set(case.get("hide", {}).get("faces", ()))
+    if key == "faces":
+        hidden.discard(a)
+        if hidden:
+            case["hide"]["faces"] = sorted(hidden)
+        else:
+            case.pop("hide", None)
+    if key == "faces" and rng.random() < 0.3:
+        case["active_face"] = a
+    else:
+        case["history"] = [[key, a]]
+    b = a if rng.random() < 0.05 else rng.randrange(size[key])
+    out["index"] = {"verts": 0, "edges": size["verts"], "faces": size["verts"] + size["edges"]}[key] + b
+    case["times"] = rng.randint(1, 2)
+    return out
+
+
+def way_select(rng, case, size):
+    out = way(rng, case, size)
+    key = next(iter(case["select"]))
+    two = rng.sample(range(size[key]), 2)
+    case["select"][key] = sorted(two)
+    if "hide" in case and key == "faces":
+        case["hide"]["faces"] = [i for i in case["hide"]["faces"] if i not in two] or [i for i in range(size["faces"]) if i not in two][:1]
+    if rng.random() < 0.7:
+        case["history"] = [[key, i] for i in two]
+    if rng.random() < 0.2:
+        case["others"] = [{"mesh": "fixture:torus", "select": {k: [3, 40] if k == key else [] for k in case["select"]}, "attributes": TAGS}]
+    return out
+
+
+def rows_of(mesh):
+    """Vertices along edge loops, from Blender's own loops over quads and wire."""
+    path = os.path.join(HERE, "..", mesh) if mesh.startswith("./") else os.path.join(SHARED, mesh[8:] + ".json")
+    with open(path, encoding="utf-8") as f:
+        m = json.load(f)
+    near = {}
+    for a, b in zip(m["edges"][::2], m["edges"][1::2]):
+        near.setdefault(a, set()).add(b)
+        near.setdefault(b, set()).add(a)
+    quads = [m["corner_verts"][a:b] for a, b in zip(m["face_offsets"], m["face_offsets"][1:])]
+    sides = {}
+    for i, q in enumerate(quads):
+        for v in q:
+            sides.setdefault(v, set()).add(i)
+    return near, sides
+
+
+def row_from(rng, near, sides):
+    a = rng.choice(sorted(near))
+    row = [a, rng.choice(sorted(near[a]))]
+    while len(row) < 60:
+        x, y = row[-2:]
+        ahead = [n for n in sorted(near[y]) if n != x and not (sides.get(n, set()) & sides.get(x, set()))]
+        if len(ahead) != 1 or ahead[0] in row:
+            break
+        row.append(ahead[0])
+    return row
+
+
+def bend(rng, case, size):
+    near, sides = rows_of(case["mesh"])
+    on = set()
+    for _ in range(rng.randint(1, 3)):
+        row = max((row_from(rng, near, sides) for _ in range(4)), key=len)
+        on.update(row if rng.random() < 0.25 else rng.sample(row, min(len(row), rng.randint(1, 5))))
+    case["select"] = {k: sorted(on) if k == "verts" else [] for k in case["select"]}
+    case.pop("hide", None)
+    return {"factor": rng.choice((1.0, 1.0, 0.35)), "clamp_elevation": rng.choice(("NONE", "NONE", "RAISE", "LOWER")), "extend_loop": rng.random() < 0.5,
+            "regular": rng.random() < 0.5, "lock": [rng.random() < 0.15 for _ in range(3)], "interpolation": rng.choice(("CUBIC", "CUBIC", "LINEAR"))}
+
+
+MARKS, CELLS, COPIES, RODS = ("./fixtures/%s.json" % n for n in ("marks", "cells", "copies", "rods"))
+write("marks", patch(random.Random(1)), marks(random.Random(40)))
+write("cells", cells(random.Random(41)))
+write("copies", copies(random.Random(42)))
+write("rods", rods(random.Random(43)))
+ROUND = [WALLS, "fixture:suzanne", "fixture:cylinder", "fixture:torus"]
+make("flat", 44, 40, [*ALL, "fixture:cube"], [F, ("edges", "faces")], flat)
+make("to_border", 45, 50, [*ALL, CELLS], [V, E, F, ("edges", "faces"), ("verts", "faces"), ("verts", "edges", "faces")], lambda *_: {})
+make("to_region", 46, 60, [PATCH, WALLS, "fixture:suzanne", "fixture:torus", "fixture:uv_sphere", CELLS], [E, ("edges", "faces")], border)
+make("interior", 47, 30, [CELLS, CELLS, WALLS, PATCH, "fixture:three_fins"], MODES, lambda *_: {})
+make("by_attribute", 48, 24, [MARKS], MODES, by_attribute)
+make("alike", 49, 260, [*ALL, MARKS], [V, E, F], alike)
+make("regions", 50, 80, [COPIES, COPIES, PATCH, "fixture:suzanne", "fixture:torus", "fixture:grid", "fixture:cylinder"], [F, ("edges", "faces")], regions)
+make("way_pick", 51, 160, [PATCH, *ROUND, MARKS, "fixture:grid"], [V, E, F], way_pick)
+make("way_select", 52, 100, [PATCH, *ROUND, MARKS, "fixture:uv_sphere"], [V, E, F], way_select)
+make("bend", 53, 140, [PATCH, RODS, RODS, "fixture:torus", "fixture:grid", "fixture:cylinder", "fixture:uv_sphere", "fixture:suzanne"], [V, ("verts", "edges")], bend)

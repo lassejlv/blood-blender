@@ -3,8 +3,8 @@
 
 A case has what the operator driver of tools/parity takes, and also: hide (as select), history (a
 list of ["verts", index], oldest first), active_face, times (how often to run the operator), and
-others: more objects in edit mode, each with mesh, select, hide, history, active_face, groups (name: [[vertex, weight]]) and
-matrix. view and cursor are rotations as w, x, y, z.
+others: more objects in edit mode, each with mesh, select, hide, history, active_face, groups (name: [[vertex, weight]]),
+materials (names, or null for an empty slot), active_attribute and matrix. view and cursor are rotations as w, x, y, z.
 """
 import ctypes
 
@@ -37,6 +37,8 @@ def add(name, spec):
             g.add([i], x, "REPLACE")
     if "active_attribute" in spec:
         me.attributes.active = me.attributes[spec["active_attribute"]]
+    for m in spec.get("materials", ()):
+        me.materials.append(bpy.data.materials.get(m) or bpy.data.materials.new(m) if m else None)
     ob.select_set(True)
     return ob
 
@@ -53,6 +55,7 @@ def state(ob):
         "history": [x for e in bm.select_history for x in (kind[type(e)], e.index)],
         "active": [bm.faces.active.index if bm.faces.active else -1],
         "co": [x for v in bm.verts for x in v.co],
+        "numbers": [[e[layer] for e in s] for s in seqs[:2] for kind in (s.layers.float, s.layers.bool) for layer in kind.values()],
         "marks": [[e.seam for e in bm.edges], [e.smooth for e in bm.edges]],
     }
 
