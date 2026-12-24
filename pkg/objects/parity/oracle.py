@@ -10,6 +10,7 @@ properties that are compared for each kind of data-block. The port reads the sam
     layer      {"select": [..], "hide": [..], "active": "Cube", "collection": "A",
                 "exclude": [..], "hide_collections": [..]}
     before     [["object.duplicate", {"linked": true}], ..]                 operators to run first
+    context    {"collection": "@Collection/Far"}      what Blender takes from the panel an operator is in
     call       another operator than the feature, for features that are not operators
     props      the properties of the operator
 
@@ -155,6 +156,13 @@ def build(spec, meshes):
     for s in spec.get("scenes", ()):
         scene = bpy.data.scenes[s["name"]]
         assign(scene, s.get("props"))
+        for l in s.get("layers", ()):
+            layer = scene.view_layers.get(l["name"]) or scene.view_layers.new(l["name"])
+            for n in l.get("aovs", ()):
+                layer.aovs.add().name = n
+            for n in l.get("lightgroups", ()):
+                layer.lightgroups.add(name=n)
+            assign(layer, l.get("props"))
         for m in s.get("markers", ()):
             made = scene.timeline_markers.new(m["name"], frame=m["frame"])
             made.select = m.get("select", False)
@@ -247,6 +255,12 @@ def state(w, table):
             tree(layer.layer_collection, layer, 0, doc)
             doc.append("  objects: " + ", ".join(o.name + ("*" if o.select_get(view_layer=layer) else "") + ("-" if o.hide_get(view_layer=layer) else "")
                                                   for o in layer.objects))
+            if layer.aovs:
+                doc.append("  aovs: %s, active %d" % (", ".join("%s %s" % (a.name, a.type) for a in layer.aovs), layer.active_aov_index))
+            if layer.lightgroups:
+                doc.append("  light groups: %s, active %d" % (", ".join(g.name for g in layer.lightgroups), layer.active_lightgroup_index))
+        views = scene.render.views
+        doc.append("  views: %s, active %d" % (", ".join("%s %s %s %s" % (v.name, v.file_suffix, v.camera_suffix, str(v.use).lower()) for v in views), views.active_index))
         for m in scene.timeline_markers:
             doc.append("  marker %s at %d%s%s" % (m.name, m.frame, " selected" if m.select else "", " camera " + m.camera.name if m.camera else ""))
         lines = []
@@ -304,7 +318,8 @@ def scene(case, w):
     for name, props in case.get("set", {}).items():
         assign(block(name), props)
     set_layer(case.get("layer", {}))
-    with drivers.window_override(case.get("editor", "VIEW_3D")):
+    given = {k: value(v) for k, v in case.get("context", {}).items()}
+    with drivers.window_override(case.get("editor", "VIEW_3D")), bpy.context.temp_override(**given):
         for name, props in case.get("before", ()):
             run(name, props)
         before = state(w, table)

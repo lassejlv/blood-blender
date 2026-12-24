@@ -30,7 +30,7 @@ def check(name, feature, cases, scene="yard", tolerance=TOLERANCE, sweep=(), **s
 
 def op(id, *cases, name=None, **shared):
     """An operator: each case is its properties, or a whole case when it has a key of one."""
-    whole = ("props", "set", "layer", "before", "refused", "call", "scene")
+    whole = ("props", "set", "layer", "before", "refused", "call", "context")
     full = [c if any(k in c for k in whole) else {"props": c} for c in cases or [{}]]
     check(name or id.replace(".", " "), "op." + id, full, **shared)
 
@@ -204,6 +204,69 @@ for verb in ("move", "link"):
     op("object.%s_to_collection" % verb, {"collection_uid": "#Collection/Far"}, {"collection_uid": "#Collection/Lights", "is_new": True, "new_collection_name": "Far"},
        {"props": {"collection_uid": "#Collection/Far", "is_new": True}, "layer": {"select": ["Door.R", "Knob", "Sun"], "active": "Knob"}},
        {"props": {"collection_uid": "#Collection/Locked"}, "layer": {"select": ["Handle", "Camera"], "active": "Camera"}}, {"props": {"collection_uid": "#Collection/Far"}, "layer": {"select": []}})
+
+
+ALL = "All Collections"
+ONES = ({"select": ["Shed", "Lamp.L"], "active": "House"}, {"select": ["House", "Camera", "Knob"], "active": "Knob"}, {"select": ["Handle", "Sun"], "active": "Handle"})
+op("collection.create", {}, {"name": "Garden"}, {"props": {"name": "New"}, "layer": {"select": []}})
+op("collection.objects_add_active", *[{"props": n, "layer": l} for l in ONES for n in ({}, {"collection": ALL}) if not n or l != ONES[2]], {"props": {"collection": "Garden"}, "layer": ONES[0]},
+   {"props": {"collection": "Lights"}, "layer": {"select": ["Copies", "Sign"], "active": "Sun"}})
+op("collection.objects_remove", *[{"props": n, "layer": l} for l in ONES for n in ({}, {"collection": ALL}) if not n or l != ONES[2]], {"props": {"collection": "Garden"}, "layer": ONES[0]}, {"props": {}, "layer": {"select": [], "active": "House"}, "refused": True})
+op("collection.objects_remove_active", *[{"props": n, "layer": l} for l in ONES for n in ({}, {"collection": ALL}) if not n or l != ONES[2]], {"props": {"collection": "Garden"}, "layer": ONES[0]})
+op("collection.objects_remove_all", *[{"layer": l} for l in ONES])
+op("object.collection_add", *[{"layer": l} for l in ONES])
+op("object.collection_link", *[{"props": {"collection": n}, "layer": l} for l in ONES for n in ("Far", "Loose")], {"props": {"collection": "Lights"}, "layer": {"active": "Copies"}, "refused": True})
+op("object.collection_remove", *[{"context": {"collection": "@Collection/" + n}, "layer": l} for l in ONES for n in ("Far", "Loose", "Garden")])
+op("object.collection_unlink", *[{"context": {"collection": "@Collection/" + n}} for n in ("Far", "Loose", "Garden", "Lights")])
+op("object.collection_objects_select", *[{"context": {"collection": "@Collection/" + n}} for n in ("Far", "Loose", "Garden", "Lights")])
+op("object.hide_collection", *[{"props": {"collection_index": i, "extend": e}, "layer": l} for i in range(5) for e in (False, True) for l in ({}, {"hide_collections": ["Garden", "Far"]})], {"props": {"collection_index": 9}, "refused": True})
+op("object.collection_instance_add", *[{"props": {"collection": "Far", **p}, "set": TURNED} for p in PLACES[:3]], {"collection": "Loose", "scale": [2, 3, 1]}, {"session_uid": "#Collection/Lights"}, {"name": "Lights"},
+   {"props": {"collection": "Garden"}, "layer": {"collection": "Lights"}})
+op("object.collection_external_asset_drop", {"session_uid": "#Collection/Far"}, {"session_uid": "#Collection/Loose", "location": [1, 2, 3], "rotation": [1, 0, 0]},
+   *[{"props": {"session_uid": "#Collection/Far", "use_instance": False, "location": [1, 2, 3], "rotation": r}, "layer": {"select": ["House", "Door.L", "Shed"]}, "set": {"Collection/Far": {"instance_offset": [0, 1, 0]}}} for r in ([0, 0, 0], [0.5, 0.2, 0.1])])
+for what in ("from_cursor", "from_object", "to_cursor"):
+    op("object.instance_offset_" + what, *[{"context": {"collection": "@Collection/" + n}, "layer": {"active": "Door.L"}, "set": {"Collection/Far": {"instance_offset": [4, 5, 6]}}} for n in ("Garden", "Far")])
+
+# --- scenes and view layers -------------------------------------------------------------------
+
+SCENES["two layers"] = {**SCENES["two scenes"], "scenes": [
+    {**SCENES["yard"]["scenes"][0], "markers": [{"name": "A", "frame": 1, "select": True}, {"name": "B", "frame": 30, "camera": "Camera"}],
+     "layers": [{"name": "ViewLayer", "aovs": ["Dirt", "Paint", "Rust"], "lightgroups": ["Key", "Rim", "Unused"], "props": {"active_aov_index": 1, "active_lightgroup_index": 2, "samples": 5}}, {"name": "Second"}]},
+    {"name": "Other", "objects": ["House", "Shed", "Camera"], "props": {"frame_end": 99}}],
+    "data": SCENES["yard"]["data"] + [{"kind": "World", "name": "Sky", "props": {"color": [0.1, 0.2, 0.3], "lightgroup": "Key"}}]}
+OF_SCENE = {"Scene/Scene": {"world": "@World/Sky", "render.resolution_x": 640, "unit_settings.scale_length": 0.5, "frame_end": 50, "gravity": [0, 0, -5]}}
+two = {"scene": "two layers"}
+op("scene.new", *[{"props": {"type": t}, "set": s, "layer": l} for t in ("NEW", "EMPTY", "LINK_COPY", "FULL_COPY") for s, l in ((OF_SCENE, {}), ({}, {"exclude": ["Far"], "hide": ["Lamp.R"], "collection": "Lights"}))], **two)
+op("scene.delete", {}, {"props": {}, "before": [["scene.new", {"type": "NEW"}]]}, {"props": {}, "before": [["scene.new", {"type": "LINK_COPY"}]]}, **two)
+op("scene.view_layer_add", *[{"props": {"type": t}, "layer": l} for t in ("NEW", "COPY", "EMPTY") for l in ({}, {"exclude": ["Lights"], "hide": ["Shed"], "hide_collections": ["Garden"]})], **two)
+op("scene.view_layer_remove", {}, {"props": {}, "before": [["scene.view_layer_add", {"type": "COPY"}]]}, **two)
+op("scene.view_layer_add_aov", {}, {"props": {}, "before": [["scene.view_layer_add_aov", {}], ["scene.view_layer_add_aov", {}]]}, **two)
+op("scene.view_layer_remove_aov", *[{"props": {}, "before": [["scene.view_layer_remove_aov", {}]] * n} for n in range(4)], **two)
+op("scene.view_layer_add_lightgroup", {}, {"name": "Fill.1"}, {"props": {"name": "Key"}, "refused": True}, {"props": {}, "before": [["scene.view_layer_add_lightgroup", {}]]}, **two)
+op("scene.view_layer_remove_lightgroup", *[{"props": {}, "before": [["scene.view_layer_remove_lightgroup", {}]] * n} for n in range(4)], **two)
+GROUPS = {"Lamp.L": {"lightgroup": "Key"}, "Lamp.R": {"lightgroup": "Bounce"}, "Sun": {"lightgroup": "Sunlight"}, "House": {"lightgroup": "Window"}, "Shed": {"lightgroup": "Porch"}, "Scene/Scene": {"world": "@World/Sky"}}
+op("scene.view_layer_add_used_lightgroups", {"set": {"Lamp.L": GROUPS["Lamp.L"], "Sun": GROUPS["Sun"]}}, {"set": GROUPS}, **two)
+op("scene.view_layer_remove_unused_lightgroups", {"set": GROUPS}, {"set": {"Lamp.L": {"lightgroup": "Rim"}}}, {}, **two)
+op("scene.render_view_add", {}, {"props": {}, "before": [["scene.render_view_add", {}]]})
+op("scene.render_view_remove", {"props": {}, "refused": True}, {"props": {}, "before": [["scene.render_view_add", {}]]}, {"props": {}, "before": [["scene.render_view_add", {}]] * 2})
+
+# --- markers ----------------------------------------------------------------------------------
+
+SCENES["timeline"] = {**SCENES["two scenes"], "scenes": [
+    {"name": "Scene", "objects": SCENES["yard"]["scenes"][0]["objects"], "props": {"camera": "@Lamp.L"},
+     "markers": [{"name": "A", "frame": 1, "select": True}, {"name": "B", "frame": 30, "camera": "Camera"}, {"name": "C", "frame": -12, "select": True, "camera": "Lamp.L"},
+                                               {"name": "D", "frame": 30, "select": True}, {"name": "E", "frame": 90, "camera": "Sun"}]}, SCENES["two scenes"]["scenes"][1]]}
+AT = [{"Scene/Scene": {"frame_current": f}} for f in (1, 7, 30, 120)]
+time = {"scene": "timeline", "editor": "TIMELINE"}
+op("marker.add", *[{"set": s} for s in (AT[1], AT[3])], {"set": AT[0], "refused": True}, **time)
+op("marker.camera_bind", *[{"set": s, "layer": {"active": "Shed"}} for s in AT], {"set": AT[0], "layer": {"active": ""}, "refused": True}, **time)
+op("marker.move", *[{"props": {"frames": n}, "set": s} for n in (5, -40, 100) for s in (AT[0], AT[2])], **time)
+op("marker.duplicate", *[{"props": {"frames": n}, "set": s} for n in (0, 25) for s in (AT[0], AT[2])], **time)
+op("marker.select_all", *[{"props": {"action": a}, "before": b} for a in ("TOGGLE", "SELECT", "DESELECT", "INVERT") for b in ([], [["marker.select_all", {"action": "DESELECT"}]])], **time)
+op("marker.select_leftright", *[{"props": {"mode": m, "extend": e}, "set": AT[2]} for m in ("LEFT", "RIGHT", "CLICK_SIDE") for e in (False, True)], **time)
+op("marker.delete", {}, {"props": {}, "before": [["marker.select_all", {"action": "INVERT"}]]}, **time)
+op("marker.rename", {"name": "Start"}, {}, {"props": {}, "before": [["marker.select_all", {"action": "DESELECT"}]], "refused": True}, **time)
+op("marker.make_links_scene", {"scene": "Other"}, {"props": {"scene": "Scene"}, "refused": True}, **time)
 
 
 def main():
