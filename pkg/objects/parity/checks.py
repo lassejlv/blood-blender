@@ -333,6 +333,16 @@ op("object.add_named", *[{"props": {"name": n, "linked": l, **more}} for n, l, m
 op("object.transform_to_mouse", *[{"props": {"name": n, "matrix": PLACE}, "layer": {"select": s, "active": "Door.L"}} for n, s in (("", ["Door.L"]), ("House", ["House", "Shed", "Knob"]), ("Camera", ["Door.L", "Lamp.L"]))], {"props": {}})
 
 
+# --- adding data with something in it ---------------------------------------------------------
+
+op("object.add", *[{"type": t, "radius": r, **PLACES[i % len(PLACES)]} for i, t in enumerate((
+    "MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD", "VOLUME", "GREASEPENCIL", "ARMATURE", "LATTICE", "EMPTY", "LIGHT", "LIGHT_PROBE", "CAMERA", "SPEAKER")) for r in (1, 2.5)])
+op("object.armature_add", *[{"radius": r, **p} for r, p in zip((1, 0.3, 2.5, 4), PLACES)])
+op("object.metaball_add", *[{"type": t, "radius": r, **PLACES[i % len(PLACES)]} for i, t in enumerate(("BALL", "CAPSULE", "PLANE", "ELLIPSOID", "CUBE")) for r in (2, 0.7)])
+op("object.text_add", *[{"size": z, **p} for z, p in zip((1, 0.3, 2.5, 4), PLACES)])
+op("object.speaker_add", *PLACES)
+
+
 def main():
     folder = os.path.join(HERE, "scenes")
     os.makedirs(folder, exist_ok=True)

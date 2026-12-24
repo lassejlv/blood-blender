@@ -213,6 +213,22 @@ def fields(out, w, name, owner, paths, lines):
             out["%s %s" % (name, path)] = items.values(flatten(x, []), w)
 
 
+# The lists inside a data-block that are compared item by item, and the table of what is in an item.
+PARTS = {"Armature": [("bones", "Bone"), ("collections_all", "BoneCollection")], "MetaBall": [("elements", "MetaElement")], "Lattice": [("points", "LatticePoint")]}
+
+
+def parts(kind, b, name, w, out, lines, table):
+    for where, what in PARTS.get(kind, ()):
+        for i, x in enumerate(getattr(b, where)):
+            fields(out, w, "%s %s %d" % (name, what, i), x, table[what], lines)
+            if what == "Bone":
+                lines.append("in %s" % (x.parent.name if x.parent else ""))
+            if what == "BoneCollection":
+                lines.append("in %s: %s" % (x.parent.name if x.parent else "", ", ".join(o.name for o in x.bones)))
+    if kind == "Armature":
+        lines.append("active collection = %d" % b.collections.active_index)
+
+
 def splines(cu, name, w, out, lines, table):
     for i, s in enumerate(cu.splines):
         at = "%s spline %d" % (name, i)
@@ -293,6 +309,7 @@ def state(w, table):
                 for c in b.constraints:
                     lines.append("constraint %s %s" % (c.name, c.type))
                     fields(out, w, "%s constraint %s" % (name, c.name), c, table.get("constraint " + c.type, []), lines)
+            parts(kind, b, name, w, out, lines, table)
             if kind == "Mesh":
                 out[name] = items.mesh(b, w)
                 mesh_extra(b, name, w, out, lines)
