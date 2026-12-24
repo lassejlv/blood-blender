@@ -39,6 +39,7 @@ def constants():
                     continue
                 if m.group(2):
                     e = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", m.group(2))
+                    e = re.sub(r"static_cast<[\w ]+>", "", e)
                     e = re.sub(r"[A-Za-z_]\w*", lambda k: str(out.get(k.group(0), "None")), e)
                     try:
                         last = eval(e, {})
@@ -65,7 +66,7 @@ def rows():
                 struct = "?" + m.group(5)
             elif m.group(2):
                 prop = out.setdefault((struct, m.group(2)), {"sdna": None, "funcs": None, "file": os.path.basename(path)})
-            elif m.group(3) and prop:
+            elif m.group(3) and prop and not prop["sdna"]:
                 prop["sdna"] = (m.group(3), [a.strip().strip('"') for a in re.split(r",(?![^()]*\))", m.group(4))][1:])
             elif m.group(6) and prop:
                 prop["funcs"] = [a.strip().strip('"') for a in m.group(7).split(",")][1:]
@@ -165,24 +166,61 @@ def table(core, rna, const, fields):
 for core, rna, dna in TYPES:
     table(core, rna, re.sub(r"(?<!^)(?=[A-Z])", "_", core).upper(), FIELDS[core])
 
-# The modifiers this program has, found by their mark, with Blender's type and struct for each.
+# Every modifier a mesh can have, with Blender's type and struct for each, also those this program
+# does not have yet: porting one must not need a change here.
+HEADER = re.sub(r"/\*.*?\*/|//[^\n]*", "", open(SRC + "/source/blender/makesdna/DNA_modifier_types.h").read(), flags=re.S)
+
+
+def modifier_fields(id, rna, struct):
+    """The properties the struct has a place for, with the type the document would give them."""
+    base = {p.identifier for p in bpy.types.Modifier.bl_rna.properties}
+    body = re.search(r"^struct %s \{\n(.*?)^\};" % struct, HEADER, flags=re.S | re.M).group(1)
+    out = []
+    for p in getattr(bpy.types, rna).bl_rna.properties:
+        r = find(rna, p.identifier)
+        if p.identifier in base or r is None or p.type == "COLLECTION" or p.type == "ENUM" and p.is_enum_flag:
+            continue
+        call, args = r["sdna"] or ("", ["nullptr", p.identifier])
+        # A call that belongs to a property defined in another way after this one.
+        if call and not call.replace("negative_", "").startswith({"INT": "int", "FLOAT": "float", "BOOLEAN": "boolean", "ENUM": "enum", "STRING": "string", "POINTER": "pointer"}[p.type]):
+            continue
+        if args[0] != "nullptr" or not re.search(r"\b%s\b" % re.match(r"\w+", args[1]).group(0), body):
+            continue
+        size = getattr(p, "array_length", 0)
+        if p.type == "POINTER":
+            if not issubclass(getattr(bpy.types, p.fixed_type.identifier), bpy.types.ID):
+                continue
+            kind = "Ptr"
+        elif p.type == "BOOLEAN":
+            kind = "bool" if size == 0 else "[bool; %d]" % size
+            if size not in (0, 3) or size == 3 and len(args) < 3:
+                continue
+        elif p.type == "STRING":
+            if not re.search(r"\bchar %s\[" % args[1], body):
+                continue
+            kind = "str"
+        else:
+            kind = "math.Mat4" if size == 16 else p.type
+        out.append((p.identifier, kind))
+    return out
+
+
 bpy.ops.mesh.primitive_cube_add()
 known = []
-for path in sorted(glob.glob(TOP + "/pkg/*/*.blood") + glob.glob(TOP + "/pkg/*/*/*.blood")):
-    if path.endswith("_tests.blood"):
+for item in bpy.types.Modifier.bl_rna.properties["type"].enum_items:
+    id = item.identifier
+    try:
+        rna = bpy.context.object.modifiers.new("x", id).bl_rna.identifier
+    except (AttributeError, RuntimeError, TypeError):
         continue
-    source = open(path).read()
-    for id, name, fields in re.findall(r"^@core\.IsModifier\(id: \"(\w+)\".*?^(?:pub )?struct (\w+) \{\n(.*?)^\}", source, flags=re.S | re.M):
-        md = bpy.context.object.modifiers.new("x", id)
-        rna = md.bl_rna.identifier
-        fields = re.findall(r"^    (?:pub )?(\w+): ([^=]+?)(?: = .*)?,$", fields, flags=re.M)
-        const = "M_" + id
-        table(id, rna, const, fields)
-        struct = next(r["struct"] for r in STRUCTS if r["rna"] == rna)
-        known.append((id, struct, const))
-tables.append("/// The settings of a modifier this program has.\npriv fn read_modifier(f: blendfile.File, at: blendfile.At, id: str, links: Links) -> Vec<(str, core.Value)> fails { blendfile.BlendError } {\n    match id {\n%s\n        _ => [],\n    }\n}\n" % "\n".join('        "%s" => read_fields(f, at, %s, links)?,' % (k[0], k[2]) for k in known))
+    bpy.context.object.modifiers.clear()
+    struct = next(r["struct"] for r in STRUCTS if r["rna"] == rna)
+    table(id, rna, "M_" + id, modifier_fields(id, rna, struct))
+    known.append((id, struct, "M_" + id))
+known.sort()
+tables.append("/// The settings of a modifier.\npriv fn read_modifier(f: blendfile.File, at: blendfile.At, id: str, links: Links) -> Vec<(str, core.Value)> fails { blendfile.BlendError } {\n    match id {\n%s\n        _ => [],\n    }\n}\n" % "\n".join('        "%s" => read_fields(f, at, %s, links)?,' % (k[0], k[2]) for k in known))
 tables.append("priv fn write_modifier(mut f: blendfile.File, at: blendfile.At, id: str, settings: core.Bag, links: Links) fails { blendfile.BlendError } {\n    match id {\n%s\n        _ => {},\n    }\n}\n" % "\n".join('        "%s" => write_struct(mut f, at, %s, settings, links)?,' % (k[0], k[2]) for k in known))
-tables.append("/// The struct of a modifier in a file. Empty for one this program does not have.\npriv fn modifier_struct(id: str) -> str {\n    match id {\n%s\n        _ => \"\",\n    }\n}\n" % "\n".join('        "%s" => "%s",' % k[:2] for k in known))
+tables.append("/// The struct of a modifier in a file. Empty for one a mesh cannot have.\npriv fn modifier_struct(id: str) -> str {\n    match id {\n%s\n        _ => \"\",\n    }\n}\n" % "\n".join('        "%s" => "%s",' % k[:2] for k in known))
 items = [(i.identifier, i.value) for i in bpy.types.Modifier.bl_rna.properties["type"].enum_items]
 tables.append('/// All modifiers of Blender with their numbers.\npriv const MODIFIER_IDS: str = "%s"\n' % " ".join("%s=%d" % i for i in items))
 
