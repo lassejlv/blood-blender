@@ -3,6 +3,8 @@
 
     python3 pkg/geonodes_curves/parity.py     from the root of the repository
 """
+import math
+import random
 import sys
 sys.path.insert(0, 'pkg/geonodes_mesh')
 from cases import *
@@ -15,7 +17,25 @@ some = lambda seed, p=.5: Field(B, seed, Probability=p)
 
 # --- shapes ---------------------------------------------------------------------------------------
 SIZES = [4, 5, 1, 3, 2, 7]
-WIDTH = {R: 1, I: 1, B: 1, V: 3, 'FLOAT2': 2, 'FLOAT_COLOR': 4, 'INT8': 1}
+WIDTH = {R: 1, I: 1, B: 1, V: 3, 'FLOAT2': 2, 'FLOAT_COLOR': 4, 'INT8': 1, 'QUATERNION': 4, 'FLOAT4X4': 16}
+rng = random.Random(28)
+def turns(n):
+    q = [[rng.gauss(0, 1) for _ in range(4)] for _ in range(n)]
+    return [round(x / sum(y * y for y in r) ** .5, 6) for r in q for x in r]
+def places(n):
+    """Matrices with a rotation, a scale, some shear and a place. The rotations are far apart: Blender
+    finds the angle between two of them with an arc cosine, which loses half of the digits near zero."""
+    out = []
+    for _ in range(n):
+        s, r = [[0] * 3] * 3, [[0] * 3] * 3
+        while math.dist([sum(s[0][k] * r[k][c] for k in range(3)) for c in range(2)], (0, 0)) < .5:  # Mixing goes over Euler angles, which are no good near a pole.
+            w, x, y, z = turns(1)
+            r = [[1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)], [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)], [2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)]]
+            s = [[(1.5 if a == b else 0) + rng.uniform(-.4, .4) for a in range(3)] for b in range(3)]
+        for a in range(3):
+            out += [round(sum(s[a][k] * r[k][c] for k in range(3)), 4) for c in range(3)] + [0]
+        out += [round(rng.uniform(-3, 3), 4) for _ in range(3)] + [1]
+    return out
 def shape(name, sizes, types, extra=(), cyclic=True, size=2):
     """Curves of these types with attributes of every kind on points and curves."""
     n, k, a = sum(sizes), len(sizes), {}
@@ -39,12 +59,12 @@ def shape(name, sizes, types, extra=(), cyclic=True, size=2):
     for d in ('point', 'curve'):
         for kind in extra:
             m = count(d) * WIDTH[kind]
-            put('%s %s' % (d[0], kind.lower()), kind, d, C.ints(m, 0, 1 if kind == B else 9) if kind in (I, B) else C.numbers(m, 0, 1))
+            put('%s %s' % (d[0], kind.lower()), kind, d, turns(count(d)) if kind == 'QUATERNION' else places(count(d)) if kind == 'FLOAT4X4' else C.ints(m, 0, 1 if kind == B else 9) if kind in (I, B) else C.numbers(m, 0, 1))
     offsets = [0]
     for s in sizes:
         offsets.append(offsets[-1] + s)
     return C.shape(name, {'curves': C.numbers(3 * n, -size, size), 'offsets': offsets, 'attributes': a})
-KINDS = (R, I, B, V, 'FLOAT2', 'FLOAT_COLOR')
+KINDS = (R, I, B, V, 'FLOAT2', 'FLOAT_COLOR', 'QUATERNION', 'FLOAT4X4')
 CATMULL, POLY, BEZIER, NURBS = (shape(name, SIZES, [t] * 6, KINDS) for t, name in enumerate(('catmull', 'poly', 'bezier', 'nurbs')))
 MIXED = shape('mixed', [4, 6, 5, 7, 3, 4, 5, 1], [0, 1, 2, 3, 0, 1, 2, 3], KINDS)
 BARE = shape('bare', [4, 3], [0, 0], cyclic=False)
@@ -54,6 +74,11 @@ KINDS4 = (CATMULL, POLY, BEZIER, NURBS)
 EACH = KINDS4 + (MIXED, BARE)
 INSIDE = {'instances': [POLY, BEZIER], 'handles': [0, 1, 0], 'matrices': [[1, 0, 0, k, 0, 1, 0, 2, 0, 0, 2, 0, 0, 0, 0, 1] for k in range(3)]}
 ALL = {'join': [MIXED, PTS, 'fixture:cube', INSIDE]}
+# Blender crashes when it trims NURBS curves, or sweeps a profile along smooth ones, that have matrices on points.
+PLAIN4 = [shape(name + '_no_matrix', SIZES, [t] * 6, KINDS[:-1]) for t, name in ((0, 'catmull'), (2, 'bezier'), (3, 'nurbs'))]
+MIXED_ = shape('mixed_no_matrix', [4, 6, 5, 7, 3, 4, 5, 1], [0, 1, 2, 3, 0, 1, 2, 3], KINDS[:-1])
+CALM = [(CATMULL, PLAIN4[0]), (BEZIER, PLAIN4[1]), (NURBS, PLAIN4[2]), (MIXED, MIXED_), (ALL, {'join': [MIXED_, PTS, 'fixture:cube', {**INSIDE, 'instances': [POLY, PLAIN4[1]]}]})]
+calm = lambda g: next((b for a, b in CALM if a == g), g)
 
 # --- fields ---------------------------------------------------------------------------------------
 def read(n, outs, tolerance=(0, 0), inputs=None, props=None, shapes=EACH, domains=('POINT', 'CURVE'), more=(), **k):
@@ -136,7 +161,7 @@ def many(n, inputs, props=None, shapes=SHAPES, tolerance=SOFT, menus=(), drop=()
 many('ReverseCurve', [{}, {'Selection': some(5)}])
 many('SubdivideCurve', [{}, {'Cuts': 3}, {'Cuts': 0}, {'Cuts': Field(I, 4, Min=-1, Max=4)}])
 many('ResampleCurve', [{'Mode': 'Count', 'Count': 7}, {'Mode': 'Count', 'Count': Field(I, 4, Min=-1, Max=9), 'Selection': some(5)}, {'Mode': 'Length', 'Length': .4}, {'Mode': 'Length', 'Length': Field(R, 4, Min=.1, Max=5), 'Selection': some(5)}, {'Mode': 'Evaluated'}, {'Mode': 'Evaluated', 'Selection': some(5)}], [{'keep_last_segment': True}, {'keep_last_segment': False}], menus=('Mode',))
-many('TrimCurve', lambda p: [{'Start' + s: a, 'End' + s: b, 'Selection': c} for s in ['' if p['mode'] == 'FACTOR' else '_001'] for a, b, c in ((.2, .7, True), (Field(R, 3, Min=-.1, Max=1), Field(R, 4, Min=0, Max=1.2), some(5)), (.8, .3, True), (.5, .5, True))], [{'mode': 'FACTOR'}, {'mode': 'LENGTH'}])
+many('TrimCurve', lambda p: [{'Start' + s: a, 'End' + s: b, 'Selection': c} for s in ['' if p['mode'] == 'FACTOR' else '_001'] for a, b, c in ((.2, .7, True), (Field(R, 3, Min=-.1, Max=1), Field(R, 4, Min=0, Max=1.2), some(5)), (.8, .3, True), (.5, .5, True))], [{'mode': 'FACTOR'}, {'mode': 'LENGTH'}], shapes=tuple(g if g in (CATMULL, BEZIER) else calm(g) for g in SHAPES))
 many('FilletCurve', [{'Mode': m, 'Radius': r, 'Limit Radius': l, **({'Count': c} if m == 'Poly' else {})} for m in ('Bézier', 'Poly') for r, l, c in ((.25, False, 1), (Field(R, 3, Min=0, Max=1), True, Field(I, 4, Min=0, Max=5)), (.6, True, 3))], menus=('Mode',))
 
 # --- to something else ----------------------------------------------------------------------------
@@ -144,7 +169,7 @@ RING, BAR = shape('ring', [5], [1], (R, V)), C.shape('bar', {'curves': [-.1, 0, 
 LOOP = C.shape('loop', {'curves': [.1, 0, 0, 0, .12, 0, -.1, 0, 0, 0, -.1, 0], 'offsets': [0, 4], 'attributes': {'curve_type': {'type': 'INT8', 'domain': 'curve', 'size': 1, 'data': [2]}, 'cyclic': {'type': B, 'domain': 'curve', 'size': 1, 'data': [1]},
     'q vector': {'type': V, 'domain': 'point', 'size': 3, 'data': C.numbers(12)}, 'handle_type_left': {'type': 'INT8', 'domain': 'point', 'size': 1, 'data': [1, 1, 2, 1]}, 'handle_type_right': {'type': 'INT8', 'domain': 'point', 'size': 1, 'data': [1, 2, 2, 1]},
     'handle_left': {'type': V, 'domain': 'point', 'size': 3, 'data': C.numbers(12, -.1, .1)}, 'handle_right': {'type': V, 'domain': 'point', 'size': 3, 'data': C.numbers(12, -.1, .1)}}})
-check('curve to mesh', G + 'CurveToMesh', [result(G + 'CurveToMesh', {'Curve': g, **i}) for g in SHAPES + (PTS,) for i in ({}, {'Profile Curve': LOOP, 'Fill Caps': True, 'Scale': Field(R, 4, Min=.1, Max=2)}, {'Profile Curve': BAR, 'Fill Caps': True}, {'Profile Curve': LOOP, 'Miter Scale': True}, {'Profile Curve': MIXED, 'Scale': .1, 'Miter Scale': True, 'Miter Scale Limit': 1})], (6e-6, 6e-6))
+check('curve to mesh', G + 'CurveToMesh', [result(G + 'CurveToMesh', {'Curve': calm(g) if i else g, **i}) for g in SHAPES + (PTS,) for i in ({}, {'Profile Curve': LOOP, 'Fill Caps': True, 'Scale': Field(R, 4, Min=.1, Max=2)}, {'Profile Curve': BAR, 'Fill Caps': True}, {'Profile Curve': LOOP, 'Miter Scale': True}, {'Profile Curve': MIXED_, 'Scale': .1, 'Miter Scale': True, 'Miter Scale Limit': 1})], (6e-6, 6e-6))
 frame = [('Tangent', V, 'POINT'), ('Normal', V, 'POINT'), ('Rotation', 'QUATERNION', 'POINT')]
 check('curve to points', G + 'CurveToPoints', [result(G + 'CurveToPoints', {'Curve': g, **i}, {'mode': m}, 'Points', frame if g != ALL else ()) for g in EACH + (ALL, PENCIL) for m, i in (('EVALUATED', {}), ('COUNT', {'Count': 7}), ('COUNT', {'Count': Field(I, 4, Min=-1, Max=9)}), ('LENGTH', {'Length': .4}), ('LENGTH', {'Length': Field(R, 4, Min=.1, Max=5)}))], (6e-6, 6e-6))
 check('fill curve', G + 'FillCurve', [result(G + 'FillCurve', {'Curve': g, 'Mode': m, 'Fill Rule': r, 'Group ID': i}, menus=('Mode', 'Fill Rule')) for g in SHAPES + (LOOP,) for m in ('Triangles', 'N-gons') for r in ('Even-Odd', 'Non-Zero') for i in (0, Field(I, 3, Min=0, Max=2))], SOFT)
@@ -160,6 +185,38 @@ make_lists = lambda n, m, start=0, step=3: {'interface': {'in': [], 'out': [['Cu
     'links': [['v', 'Value', 'p', 'a'], ['i', 'Index', 'm', 'Value'], ['m', 'Value', 'o', 'b'], ['p', 'a', 'c', 'Positions'], ['o', 'b', 'c', 'Curve Offsets'], ['c', 'Curves', 'Group Output', 'Curves']]}
 check('construct curves', G + 'ConstructCurves', [make_lists(12, 5), make_lists(2, 2, 0, 2), make_lists(7, 8, 0, 1)], NEAR)  # What is wrong with other lists is an error, which the port refuses to answer.
 
+STRANDS = shape('strands', [4, 5, 3, 6], [1] * 4, KINDS)
+SEEDS = C.points('seeds', 25, 1, **{'s float': {'type': R, 'domain': 'point', 'data': C.numbers(25)}, 's int': {'type': I, 'domain': 'point', 'data': C.ints(25, 0, 9)}})
+UPS = {'Guide Up': Field(V, 3), 'Point Up': Field(V, 4)}
+GROUPS = {'Guide Group ID': Field(I, 5, Min=0, Max=2), 'Point Group ID': Field(I, 6, Min=0, Max=3)}
+check('interpolate curves', G + 'InterpolateCurves', [result(G + 'InterpolateCurves', {'Guide Curves': g, 'Points': p, **i}, None, 'Curves', s) for g in (STRANDS, POLY, CATMULL, BEZIER, MIXED) for p in (SEEDS, 'fixture:cube')
+    for i, s in (({}, ()), ({'Max Neighbors': 1}, ()), ({'Max Neighbors': 2, **UPS}, ()), (GROUPS, ()), ({'Max Neighbors': 9, **GROUPS, **UPS}, [('Closest Index', I, 'CURVE'), ('Closest Weight', R, 'CURVE')]))], SOFT)
+check('curves to grease pencil', G + 'CurvesToGreasePencil', [result(G + 'CurvesToGreasePencil', {'Curves': g, **i}, None, 'Grease Pencil') for g in (POLY, MIXED, INSIDE, ALL, BARE) for i in ({}, {'Instances as Layers': False}, {'Selection': some(5)}, {'Selection': some(5), 'Instances as Layers': False}) if g != BARE or len(i) < 2], NEAR)  # Nothing is left of BARE, which cannot be read back.
+
+# --- text -----------------------------------------------------------------------------------------
+def font(name, file):
+    with open('pkg/curves/fixtures/fonts/' + file, 'rb') as f:
+        return {'data': 'FONT', 'name': C.shape(name, {'font': list(f.read())})}
+PLAIN, BOLD = font('plain_font', 'plain.ttf'), font('bold_font', 'bold.ttf')
+TEXT = 'Two words,\nand a third line'
+text = lambda extra, store=(): result(G + 'StringToCurves', {'String': TEXT, 'Font': PLAIN, **extra}, None, 'Curve Instances', store, ('Align X', 'Align Y', 'Pivot Point', 'Overflow'))
+BOX = {'Text Box Width': 3, 'Text Box Height': 1.6}
+check('string to curves', G + 'StringToCurves', [text(e) for e in [{}, {'Font': BOLD, 'Size': .4}, {'String': '  '}, {'String': 'a\n\nb a'}, {'Character Spacing': 1.5, 'Word Spacing': 2, 'Line Spacing': .7}]
+    + [{'Align X': a, 'Text Box Width': w} for a in ('Left', 'Center', 'Right', 'Justify', 'Flush') for w in (0, 4)] + [{'Align Y': a, **b} for a in ('Top', 'Top Baseline', 'Middle', 'Bottom Baseline', 'Bottom') for b in ({}, BOX)]
+    + [{'Overflow': o, **b} for o in ('Overflow', 'Scale To Fit', 'Truncate') for b in (BOX, {'Text Box Width': 2, 'Text Box Height': .5})]]
+    + [text({'Pivot Point': p}, [('Line', I, 'INSTANCE'), ('Word', I, 'INSTANCE'), ('Pivot Point', V, 'INSTANCE')]) for p in ('Midpoint', 'Top Left', 'Top Center', 'Top Right', 'Bottom Left', 'Bottom Center', 'Bottom Right')], SOFT)
+def rest(extra):
+    case = text({'String': TEXT.replace('\n', ' '), **extra})  # The oracle cannot read a new line back.
+    case['interface']['out'] = [['Remainder', KIND['STRING']]]
+    case['links'][-1] = ['n', 'Remainder', 'Group Output', 'Remainder']
+    return case
+check('string to curves, remainder', G + 'StringToCurves', [rest({'Overflow': o, 'Text Box Width': w, 'Text Box Height': h}) for o in ('Truncate',) for w, h in ((3, 1.6), (2, .5), (9, 9))])  # Blender crashes when only the remainder is asked for and nothing is cut off by the mode.
+used = text({})
+used['nodes'][-1]['inputs'].pop('Font')
+used['nodes'].append(node('font', G + 'InputFont', {'font': BOLD}))
+used['links'].append(['font', 'Font', 'n', 'Font'])
+check('font', G + 'InputFont', [used], SOFT)
+
 # --- sampling -------------------------------------------------------------------------------------
 take = G + 'SampleCurve'
 def sample(g, i, mode, t, whole=False):
@@ -167,6 +224,6 @@ def sample(g, i, mode, t, whole=False):
 FAR = Field(R, 3, Min=-.1, Max=1.1)
 check('sample curve', take, [sample(g, {n: f, 'Curve Index': k}, m, V) for g in EACH + (LOOP,) for m, n, f in (('FACTOR', 'Factor', FAR), ('LENGTH', 'Length', Field(R, 3, Min=-.1, Max=6))) for k in (0, Field(I, 4, Min=-1, Max=8))]
     + [sample(g, {n: f}, m, V, True) for g in EACH + (LOOP,) for m, n, f in (('FACTOR', 'Factor', FAR), ('LENGTH', 'Length', Field(R, 3, Min=-.1, Max=20)))]
-    + [sample(MIXED, {'Factor': FAR, 'Curve Index': 3}, 'FACTOR', t) for t in (R, I, B, 'FLOAT_COLOR')] + [sample(PTS, {'Factor': .5}, 'FACTOR', V)], (6e-6, 6e-6))
+    + [sample(MIXED, {'Factor': FAR, 'Curve Index': 3}, 'FACTOR', t) for t in (R, I, B, 'FLOAT_COLOR', 'QUATERNION', 'FLOAT4X4')] + [sample(PTS, {'Factor': .5}, 'FACTOR', V)], (6e-6, 6e-6))
 
 C.write()

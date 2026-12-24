@@ -11,6 +11,8 @@ with the same "inputs" and "outputs".
     "links": [["Group Input", "Geometry", "set", "Geometry"], ["set", "Geometry", "Group Output", "Geometry"]]
 
 An input or a setting can be a data-block: {"data": "OBJECT", "name": "a"} makes it, or takes the one of that name.
+A "FONT" can be named by a file, "./shapes/a.json" with {"font": [the bytes of a font file]}: evaluation does not
+read from the disk, so this is how both sides get the same one.
 
 A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one of them:
 
@@ -30,6 +32,7 @@ nodes inside it the case goes through, for the score.
 A property that is a collection of items takes a list of {"name", "socket_type"}; "paired_output" names
 the node that ends a zone.
 """
+import json
 import os
 import sys
 import tempfile
@@ -67,6 +70,13 @@ def data_block(kind, name):
         return at.new(name, None)
     if kind == "IMAGE":
         return at.new(name, 4, 4)
+    if kind == "FONT" and name.startswith("/"):
+        path = os.path.join(tempfile.mkdtemp(), "font")
+        with open(name) as f, open(path, "wb") as g:
+            g.write(bytes(json.load(f)["font"]))
+        made = at.load(path)
+        made.name = name
+        return made
     if kind in {"FONT", "SOUND"}:  # Both come from files, and Blender ships some of each.
         folder = os.path.join(bpy.utils.system_resource("DATAFILES"), "fonts") if kind == "FONT" else tempfile.mkdtemp()
         if kind == "FONT":
@@ -212,13 +222,14 @@ def described(spec):
     return {"mesh": spec} if "positions" in inner else inner
 
 
-def geometry_socket(tree, spec):
-    """The output of nodes that make this geometry."""
+def geometry_socket(tree, spec, name="input"):
+    """The output of nodes that make this geometry. Parts are named "input 0", "input 1" and so on."""
     spec = described(spec)
     if "join" in spec or "instances" in spec:
         join = tree.nodes.new("GeometryNodeJoinGeometry")
-        for part in reversed(spec.get("join") or spec["instances"]):  # The newest link comes first.
-            out = geometry_socket(tree, part)
+        parts = list(enumerate(spec.get("join") or spec["instances"]))
+        for k, part in reversed(parts):  # The newest link comes first.
+            out = geometry_socket(tree, part, "%s %d" % (name, k))
             if "instances" in spec:
                 one = tree.nodes.new("GeometryNodeGeometryToInstance")
                 tree.links.new(out, one.inputs[0])
@@ -235,22 +246,25 @@ def geometry_socket(tree, spec):
         tree.links.new(join.outputs[0], put.inputs["Instance"])
         put.inputs["Pick Instance"].default_value = True
         place = tree.nodes.new("GeometryNodeSetInstanceTransform")
-        for name, kind, socket in (("which", "INT", put.inputs["Instance Index"]), ("where", "FLOAT4X4", place.inputs["Transform"])):
+        for field, kind, socket in (("which", "INT", put.inputs["Instance Index"]), ("where", "FLOAT4X4", place.inputs["Transform"])):
             read = tree.nodes.new("GeometryNodeInputNamedAttribute")
             read.data_type = kind
-            read.inputs["Name"].default_value = name
+            read.inputs["Name"].default_value = field
             tree.links.new(next(o for o in read.outputs if o.enabled), socket)
         tree.links.new(put.outputs[0], place.inputs[0])
         out = place.outputs[0]
-        for name in ("which", "where"):
+        for used in ("which", "where"):
             forget = tree.nodes.new("GeometryNodeRemoveAttribute")
-            forget.inputs["Name"].default_value = name
+            forget.inputs["Name"].default_value = used
             tree.links.new(out, forget.inputs[0])
             out = forget.outputs[0]
         return out
     info = tree.nodes.new("GeometryNodeObjectInfo")
     info.inputs["Object"].default_value = drivers.add_object("input", make_data(spec))
-    return info.outputs["Geometry"]
+    call = tree.nodes.new("GeometryNodeSetGeometryName")
+    call.inputs["Name"].default_value = name
+    tree.links.new(info.outputs["Geometry"], call.inputs[0])
+    return call.outputs[0]
 
 
 fill_plain_inputs = drivers.fill_inputs
