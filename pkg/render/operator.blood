@@ -60,6 +60,9 @@ pub enum PixelFilter { Box, Gaussian, @std.Default(default) BlackmanHarris }
 @derive(Copy, Eq, Show, core.Rna, std.Default)
 pub enum FastGi { @std.Default(default) Replace, Add }
 
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum CurveShape { @std.Default(default) Ribbons, Thick, ThickLinear }
+
 /// Render the active scene from its camera.
 @derive(core.Rna, std.Default, ops.Op)
 @ops.Op(id: "render.render", name: "Render", no_undo: true)
@@ -69,8 +72,13 @@ pub struct Render {
     filepath: str = "",
     /// Texture paths to read before invoking the operator. The Image Texture setting uses the same name.
     images: Vec<str> = [],
+    /// Paths to IES photometric profiles used by external IES Texture nodes.
+    profiles: Vec<str> = [],
     /// Additional view-layer pass switches, e.g. use_pass_normal and use_pass_z.
     passes: Vec<str> = [],
+    /// Additional color and value AOV names, as on the active View Layer.
+    aov_colors: Vec<str> = [],
+    aov_values: Vec<str> = [],
     @core.Rna(min: "2", max: "16")
     pass_cryptomatte_depth: i32 = 6,
     @core.Rna(min: "1", max: "16777216")
@@ -79,6 +87,28 @@ pub struct Render {
     @core.Rna(min: "0", max: "2147483647")
     seed: i32 = 0,
     use_animated_seed: bool = false,
+    use_pixel_jitter: bool = false,
+    use_simplify: bool = false,
+    use_camera_cull: bool = false,
+    use_distance_cull: bool = false,
+    @core.Rna(min: "0.0")
+    camera_cull_margin: f32 = 0.1,
+    @core.Rna(min: "0.0")
+    distance_cull_margin: f32 = 50.0,
+    @core.Rna(min: "1", max: "900")
+    frame_map_old: i32 = 100,
+    @core.Rna(min: "1", max: "900")
+    frame_map_new: i32 = 100,
+    use_motion_blur: bool = false,
+    layer_motion_blur: bool = true,
+    motion_blur_position: ShutterPosition = .Center,
+    @core.Rna(min: "0.0")
+    motion_blur_shutter: f32 = 0.5,
+    rolling_shutter_type: RollingShutter = .None,
+    @core.Rna(min: "0.0", max: "1.0")
+    rolling_shutter_duration: f32 = 0.1,
+    /// Per-object Cycles settings, keyed by object name.
+    objects: core.Value = core.Value.None,
     use_sample_subset: bool = false,
     @core.Rna(min: "0", max: "16777216")
     sample_offset: i32 = 0,
@@ -136,6 +166,10 @@ pub struct Render {
     materials: core.Value = core.Value.None,
     use_sky: bool = true,
     use_solid: bool = true,
+    use_strand: bool = true,
+    curve_shape: CurveShape = .Ribbons,
+    @core.Rna(min: "0", max: "24")
+    curve_subdivisions: i32 = 2,
     use_light_tree: bool = true,
     @core.Rna(min: "0.0", max: "1.0")
     light_sampling_threshold: f32 = 0.01,
@@ -156,6 +190,19 @@ pub struct Render {
 }
 
 pub fn register(mut registry: ops.Registry) {
+    registry.add(NewBlockers.op_type())
+    registry.add(NewReceivers.op_type())
+    registry.add(LinkBlockers.op_type())
+    registry.add(LinkReceivers.op_type())
+    registry.add(SelectBlockers.op_type())
+    registry.add(SelectReceivers.op_type())
+    registry.add(UnlinkLighting.op_type())
+    registry.add(ShutterCurvePreset.op_type())
+    registry.add(MaterialNew.op_type())
+    registry.add(WorldNew.op_type())
+    registry.add(MaterialCopy.op_type())
+    registry.add(MaterialPaste.op_type())
+    registry.add(UseShadingNodes.op_type())
     registry.add(MaterialSlotMove.op_type())
     registry.add(MaterialSlotCopy.op_type())
     registry.add(MaterialSlotRemoveUnused.op_type())
@@ -188,6 +235,8 @@ impl ops.Operator for SwapDimensions {
 pub fn Render.settings(r: Render) -> trace.Settings {
     trace.Settings {
         samples: r.samples.to_u32(), seed: r.seed.to_u32(), max_bounces: r.max_bounces.to_u32(),
+        use_pixel_jitter: r.use_pixel_jitter,
+        curve_subdivisions: r.curve_subdivisions.to_u32(),
         min_bounces: r.min_light_bounces.to_u32(), diffuse_bounces: r.diffuse_bounces.to_u32(),
         glossy_bounces: r.glossy_bounces.to_u32(), transmission_bounces: r.transmission_bounces.to_u32(),
         volume_bounces: r.volume_bounces.to_u32(), transparent_bounces: r.transparent_max_bounces.to_u32(),
@@ -245,7 +294,7 @@ pub fn Job.start(mut c: ops.Context, r: Render, move images: Vec<Image>) -> Job 
         fail .Failed("World sample map resolution must be between 4 and 8192")
     }
     if r.write_still && r.filepath.is_empty() { fail .Failed("Specify a PNG filepath when write_still is enabled") }
-    let snapshot = prepare_with_settings(mut c, r.settings(), move images, r)?
+    let snapshot = prepare_frame(mut c, r, move images)?
     if r.use_layer_samples is .Ignore || (r.use_layer_samples is .Bounded && snapshot.scene.settings.samples > r.samples.to_u32()) {
         snapshot.scene.settings.samples = r.samples.to_u32()
     }
@@ -273,6 +322,22 @@ pub fn Job.start(mut c: ops.Context, r: Render, move images: Vec<Image>) -> Job 
             passes.push(Pass { id: trace.PASS_LIGHTGROUPS, name: "Combined_${groups[i].name}", plane: i.to_u32() })
             extra += 3
         }
+    }
+    let aovs = c.doc.layer().aovs.clone()
+    for name in r.aov_colors { aovs.push(core.Aov { name: name.clone(), type: .Color }) }
+    for name in r.aov_values { aovs.push(core.Aov { name: name.clone(), type: .Value }) }
+    for aov in aovs {
+        if aov.name.is_empty() || aov.name == "Combined" || passes.any({ p => p.name == aov.name }) {
+            fail .Failed("Empty or conflicting AOV name: ${aov.name}")
+        }
+        let color = aov.type is .Color
+        let id = if color { trace.PASS_AOV_COLOR } else { trace.PASS_AOV_VALUE }
+        let plane = if color { film.aov_colors } else { film.aov_values }
+        if plane == 0 { film.passes.push(id) }
+        if color { film.aov_colors += 1; extra += 4 } else { film.aov_values += 1; extra += 1 }
+        let pass = Pass { id, name: aov.name.clone(), plane }
+        snapshot.library.aovs.push(pass.clone())
+        passes.push(move pass)
     }
     let camera: view trace.Camera = snapshot.scene.camera
     if camera.width.to_u64() * camera.height.to_u64() * (5 + extra) > 134217728 {
@@ -406,6 +471,12 @@ fn load_images(c: ops.Context, paths: [str]) -> Vec<Image> fails { ops.Error } {
     images
 }
 
+fn texture_files(images: [str], profiles: [str]) -> Vec<str> {
+    let paths = [path.clone() for path in images]
+    for path in profiles { if !paths.contains(path) { paths.push(path.clone()) } }
+    paths
+}
+
 impl ops.Operator for Render {
     fn op_poll(c: ops.Context) -> Option<str> {
         let d: view core.Doc = c.doc
@@ -415,7 +486,7 @@ impl ops.Operator for Render {
         if !d.main.cameras.has(o.data) { return .Some("The active camera has no camera data") }
         .None
     }
-    fn op_reads(p: Self) -> Vec<str> { p.images.clone() }
+    fn op_reads(p: Self) -> Vec<str> { texture_files(p.images, p.profiles) }
     fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
         let images = load_images(c, p.images)?
         provide { std.tasks.Tasks.Deterministic } {
