@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The ACES 2.0 output transform on eight pixels at a time: colour appearance (JMh), tone scale, chroma
+// compression and gamut compression, forward and backward.
+// Ported from OpenColorIO v2.5.0: src/OpenColorIO/ops/fixedfunction/ACES2/Transform.cpp and
+// Renderer_ACES_OutputTransform20 of ops/fixedfunction/FixedFunctionOpCPU.cpp.
+// Copyright Contributors to the OpenColorIO Project. BSD-3-Clause.
+
+namespace pixels.aces
+
+/// The colour appearance model for one set of primaries.
+@derive(Copy, Eq, Show)
+pub struct Cam {
+    pub to_cone: [f32; 9]
+    pub from_cone: [f32; 9]
+    pub to_aab: [f32; 9]
+    pub from_aab: [f32; 9]
+    pub f_l_n: f32
+    pub cz: f32
+    pub inv_cz: f32
+    pub a_w_j: f32
+    pub inv_a_w_j: f32
+}
+
+/// Everything the transform needs for one peak luminance and one set of limiting primaries. The
+/// tables have an entry a degree of hue, with one more on each side to wrap around.
+@derive(Eq, Show)
+pub struct Output20 {
+    pub cam_in: Cam
+    pub cam_out: Cam
+    pub peak: f32
+    /// Tone scale
+    pub s_2: f32
+    pub m_2: f32
+    pub c_t: f32
+    pub forward_limit: f32
+    pub inverse_limit: f32
+    pub log_peak: f32
+    pub limit_j: f32
+    pub gamma_inv: f32
+    /// Chroma compression
+    pub sat: f32
+    pub sat_thr: f32
+    pub compr: f32
+    pub norm_scale: f32
+    /// Gamut compression
+    pub mid_j: f32
+    pub focus_dist: f32
+    pub lower_gamma_inv: f32
+    pub search: [i32; 2]
+    pub reach_m: Vec<f32>
+    pub hues: Vec<f32>
+    pub cusp_j: Vec<f32>
+    pub cusp_m: Vec<f32>
+    pub cusp_gamma_inv: Vec<f32>
+}
+
+const REF_LUMINANCE: f32 = 100.0
+const CONE_OFFSET: f32 = 0.2713 * 100.0
+const TONE_G: f32 = 1.15
+const TONE_T1: f32 = 0.04
+const DEG_PI: f32 = 3.14159265358979
+const SMOOTH_CUSPS: f32 = 0.12
+
+@inline(always)
+priv fn mul33(v: V3, m: [f32; 9]) -> V3 {
+    V3 { x: v.x * sp(m[0]) + v.y * sp(m[1]) + v.z * sp(m[2]),
+        y: v.x * sp(m[3]) + v.y * sp(m[4]) + v.z * sp(m[5]),
+        z: v.x * sp(m[6]) + v.y * sp(m[7]) + v.z * sp(m[8]) }
+}
+
+/// Cone response compression of a value that is not negative.
+@inline(always)
+priv fn cone_squeeze(v: simd<f32, 8>) -> simd<f32, 8> {
+    let p = v_powf(v, 0.42)
+    p / (sp(CONE_OFFSET) + p)
+}
+
+@inline(always)
+priv fn cone_expand(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = vmin(v, sp(0.99))
+    v_powf((sp(CONE_OFFSET) * a) / (sp(1.0) - a), 1.0 / 0.42)
+}
+
+@inline(always)
+priv fn v_rgb_to_aab(rgb: V3, c: Cam) -> V3 {
+    let m = mul33(rgb, c.to_cone)
+    mul33(V3 { x: v_copysign(cone_squeeze(vabs(m.x)), m.x), y: v_copysign(cone_squeeze(vabs(m.y)), m.y),
+        z: v_copysign(cone_squeeze(vabs(m.z)), m.z) }, c.to_aab)
+}
+
+/// Lightness, colourfulness and hue in degrees. No light at all is (0, 0, 0).
+@inline(always)
+priv fn v_aab_to_jmh(p: V3, c: Cam) -> V3 {
+    let none = p.x <= sp(0.0)
+    let j = sp(100.0) * v_powf(p.x, c.cz)
+    let m = vsqrt(p.y * p.y + p.z * p.z)
+    let h = sp(180.0) * v_atan2f(p.z, p.y) / sp(DEG_PI)
+    let wrapped = sel(h < sp(0.0), h + sp(360.0), h)
+    sel3(none, V3 { x: sp(0.0), y: sp(0.0), z: sp(0.0) }, V3 { x: j, y: m, z: wrapped })
+}
+
+@inline(always)
+priv fn j_to_a(j: simd<f32, 8>, c: Cam) -> simd<f32, 8> { v_powf(j * sp(1.0 / 100.0), c.inv_cz) }
+
+@inline(always)
+priv fn v_jmh_to_aab(p: V3, t: SinCos, c: Cam) -> V3 { V3 { x: j_to_a(p.x, c), y: p.y * t.cos, z: p.y * t.sin } }
+
+@inline(always)
+priv fn v_aab_to_rgb(p: V3, c: Cam) -> V3 {
+    let a = mul33(p, c.from_aab)
+    mul33(V3 { x: v_copysign(cone_expand(vabs(a.x)), a.x), y: v_copysign(cone_expand(vabs(a.y)), a.y),
+        z: v_copysign(cone_expand(vabs(a.z)), a.z) }, c.from_cone)
+}
+
+@inline(always)
+priv fn hue_sincos(h: simd<f32, 8>) -> SinCos { v_sincosf(sp(DEG_PI) * h / sp(180.0)) }
+
+@inline(always)
+priv fn a_to_y(a: simd<f32, 8>, c: Cam) -> simd<f32, 8> { cone_expand(sp(c.a_w_j) * a) / sp(c.f_l_n) }
+
+@inline(always)
+priv fn y_to_j(y: simd<f32, 8>, c: Cam) -> simd<f32, 8> {
+    sp(100.0) * v_powf(cone_squeeze(y * sp(c.f_l_n)) * sp(c.inv_a_w_j), c.cz)
+}
+
+@inline(always)
+priv fn v_tone(y: simd<f32, 8>, p: Output20) -> simd<f32, 8> {
+    let f = sp(p.m_2) * v_powf(y / (y + sp(p.s_2)), TONE_G)
+    vmax(sp(0.0), f * f / (f + sp(TONE_T1))) * sp(100.0)
+}
+
+@inline(always)
+priv fn v_tone_inverse(y: simd<f32, 8>, p: Output20) -> simd<f32, 8> {
+    let z = vmax(sp(0.0), vmin(sp(p.inverse_limit), y / sp(REF_LUMINANCE)))
+    let f = (z + vsqrt(z * (sp(4.0 * TONE_T1) + z))) / sp(2.0)
+    let none = f == sp(0.0)
+    sel(none, sp(0.0), sp(p.s_2) / (v_powf(sel(none, sp(1.0), sp(p.m_2) / f), 1.0 / TONE_G) - sp(1.0)))
+}
+
+/// The colourfulness of the reach gamut around the hue circle, by which chroma is normalised.
+@inline(always)
+priv fn chroma_norm(t: SinCos, scale: f32) -> simd<f32, 8> {
+    let c = t.cos
+    let s = t.sin
+    let c2 = sp(2.0) * c * c - sp(1.0)
+    let s2 = sp(2.0) * c * s
+    let c3 = sp(4.0) * c * c * c - sp(3.0) * c
+    let s3 = sp(3.0) * s - sp(4.0) * s * s * s
+    (sp(11.34072) * c + sp(16.46899) * c2 + sp(7.88380) * c3 + sp(14.66441) * s + sp(-6.37224) * s2
+        + sp(9.19364) * s3 + sp(77.12896)) * sp(scale)
+}
+
+@inline(always)
+priv fn toe(x: simd<f32, 8>, limit: simd<f32, 8>, k1_in: simd<f32, 8>, k2_in: simd<f32, 8>) -> simd<f32, 8> {
+    let k2 = vmax(k2_in, sp(0.001))
+    let k1 = vsqrt(k1_in * k1_in + k2 * k2)
+    let k3 = (limit + k1) / (limit + k2)
+    let b = k3 * x - k1
+    let ac = k2 * k3 * x
+    sel(x > limit, x, sp(0.5) * (b + vsqrt(b * b + sp(4.0) * ac)))
+}
+
+@inline(always)
+priv fn toe_inverse(x: simd<f32, 8>, limit: simd<f32, 8>, k1_in: simd<f32, 8>, k2_in: simd<f32, 8>) -> simd<f32, 8> {
+    let k2 = vmax(k2_in, sp(0.001))
+    let k1 = vsqrt(k1_in * k1_in + k2 * k2)
+    let k3 = (limit + k1) / (limit + k2)
+    sel(x > limit, x, (x * x + k1 * x) / (k3 * (x + k2)))
+}
+
+@inline(always)
+priv fn v_chroma_compress(p: V3, j_ts: simd<f32, 8>, norm: simd<f32, 8>, reach: simd<f32, 8>, q: Output20) -> V3 {
+    let nj = j_ts / sp(q.limit_j)
+    let snj = vmax(sp(0.0), sp(1.0) - nj)
+    let limit = v_powf(nj, q.gamma_inv) * reach / norm
+    let grey = p.y == sp(0.0)
+    let m = p.y * v_powf(sel(grey, sp(1.0), j_ts / p.x), q.gamma_inv) / norm
+    m = limit - toe(limit - m, limit - sp(0.001), snj * sp(q.sat), vsqrt(nj * nj + sp(q.sat_thr)))
+    m = toe(m, limit, nj * sp(q.compr), snj) * norm
+    V3 { x: j_ts, y: sel(grey, p.y, m), z: p.z }
+}
+
+@inline(always)
+priv fn v_chroma_expand(p: V3, j: simd<f32, 8>, norm: simd<f32, 8>, reach: simd<f32, 8>, q: Output20) -> V3 {
+    let nj = p.x / sp(q.limit_j)
+    let snj = vmax(sp(0.0), sp(1.0) - nj)
+    let limit = v_powf(nj, q.gamma_inv) * reach / norm
+    let m = toe_inverse(p.y / norm, limit, nj * sp(q.compr), snj)
+    m = limit - toe_inverse(limit - m, limit - sp(0.001), snj * sp(q.sat), vsqrt(nj * nj + sp(q.sat_thr)))
+    let grey = p.y == sp(0.0)
+    m = m * norm * v_powf(sel(grey, sp(1.0), p.x / j), -q.gamma_inv)
+    V3 { x: j, y: sel(grey, p.y, m), z: p.z }
+}
+
+/// What the gamut compression needs to know about a hue.
+@derive(Copy)
+priv struct HueGamut {
+    cusp_j: simd<f32, 8>
+    cusp_m: simd<f32, 8>
+    gamma_top_inv: simd<f32, 8>
+    focus_j: simd<f32, 8>
+    threshold: simd<f32, 8>
+}
+
+/// A uniform table read between its two entries around each hue.
+@inline(always)
+priv fn v_reach(table: [f32], h: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(h))
+    let lo: [u32; 8] = [0; 8]
+    let hi: [u32; 8] = [0; 8]
+    for k in 0u64..8 {
+        let i = a[k].to_u32()
+        lo[k] = i + 1
+        hi[k] = if i < 360 { i + 2 } else { 361 }
+    }
+    let base = std.simd.i32x8.to_f32(std.simd.i32x8.from_array(a))
+    vlerp(take(table, lo), take(table, hi), h - base)
+}
+
+/// The upper end of the interval of `hues` that holds `h`.
+@inline(always) @overflow(wrap)
+priv fn hue_interval(hues: [f32], h: f32, search: [i32; 2]) -> u32 {
+    let i = h.to_i32() + 1
+    let lo = i + search[0]
+    let hi = i + search[1]
+    if lo < 0 { lo = 0 }
+    if hi > 361 { hi = 361 }
+    while lo + 1 < hi {
+        if h > hues[i.to_u32().to_u64()] { lo = i } else { hi = i }
+        i = (lo + hi) / 2
+    }
+    if hi < 1 { 1 } else { hi.to_u32() }
+}
+
+@inline(always)
+priv fn focus_j_of(cusp_j: simd<f32, 8>, q: Output20) -> simd<f32, 8> {
+    vlerp(cusp_j, sp(q.mid_j), vmin(sp(1.0), sp(1.3) - (cusp_j / sp(q.limit_j))))
+}
+
+@inline(always)
+priv fn v_hue_gamut(h: simd<f32, 8>, q: Output20) -> HueGamut {
+    let a = std.simd.f32x8.to_array(h)
+    let hi: [u32; 8] = [0; 8]
+    let lo: [u32; 8] = [0; 8]
+    for k in 0u64..8 {
+        hi[k] = hue_interval(q.hues, a[k], q.search)
+        lo[k] = hi[k] - 1
+    }
+    let h0 = take(q.hues, lo)
+    let t = (h - h0) / (take(q.hues, hi) - h0)
+    let cusp_j = vlerp(take(q.cusp_j, lo), take(q.cusp_j, hi), t)
+    HueGamut {
+        cusp_j,
+        cusp_m: vlerp(take(q.cusp_m, lo), take(q.cusp_m, hi), t),
+        gamma_top_inv: vlerp(take(q.cusp_gamma_inv, lo), take(q.cusp_gamma_inv, hi), t),
+        focus_j: focus_j_of(cusp_j, q),
+        threshold: vlerp(cusp_j, sp(q.limit_j), sp(0.3)),
+    }
+}
+
+@inline(always)
+priv fn focus_gain(j: simd<f32, 8>, threshold: simd<f32, 8>, q: Output20) -> simd<f32, 8> {
+    let gain = sp(q.limit_j * q.focus_dist)
+    let bright = j > threshold
+    if !std.simd.boolx8.any(bright) { return gain }
+    let adjust = v_log10f((sp(q.limit_j) - threshold) / vmax(sp(0.0001), sp(q.limit_j) - j), bright)
+    sel(bright, gain * (adjust * adjust + sp(1.0)), gain)
+}
+
+/// Where the compression line through (j, m) meets the achromatic axis.
+@inline(always)
+priv fn j_intersect(j: simd<f32, 8>, m: simd<f32, 8>, focus_j: simd<f32, 8>, gain: simd<f32, 8>, limit_j: f32) -> simd<f32, 8> {
+    let ms = m / gain
+    let a = ms / focus_j
+    let below = j < focus_j
+    let b = sel(below, sp(1.0) - ms, -(sp(1.0) + ms + sp(limit_j) * a))
+    let c = sel(below, -j, sp(limit_j) * ms + j)
+    let root = vsqrt(b * b - sp(4.0) * a * c)
+    sp(-2.0) * c / sel(below, b + root, b - root)
+}
+
+@inline(always)
+priv fn compress_slope(axis: simd<f32, 8>, focus_j: simd<f32, 8>, gain: simd<f32, 8>, limit_j: f32) -> simd<f32, 8> {
+    sel(axis < focus_j, axis, sp(limit_j) - axis) * (axis - focus_j) / (focus_j * gain)
+}
+
+@inline(always)
+priv fn line_boundary_m(axis: simd<f32, 8>, slope: simd<f32, 8>, inv_gamma: simd<f32, 8>, j_max: simd<f32, 8>,
+    m_max: simd<f32, 8>, reference: simd<f32, 8>) -> simd<f32, 8> {
+    let shifted = reference * v_powfv(axis / reference, inv_gamma)
+    shifted * m_max / (j_max - slope * m_max)
+}
+
+/// The colourfulness at which the compression line leaves the display's gamut.
+@inline(always)
+priv fn gamut_boundary_m(cusp_j: simd<f32, 8>, cusp_m: simd<f32, 8>, gamma_top_inv: simd<f32, 8>, axis: simd<f32, 8>,
+    slope: simd<f32, 8>, axis_cusp: simd<f32, 8>, q: Output20) -> simd<f32, 8> {
+    let limit = sp(q.limit_j)
+    let lower = line_boundary_m(axis, slope, sp(q.lower_gamma_inv), cusp_j, cusp_m, axis_cusp)
+    let upper = line_boundary_m(limit - axis, -slope, gamma_top_inv, limit - cusp_j, cusp_m, limit - axis_cusp)
+    let s = sp(SMOOTH_CUSPS) * cusp_m
+    let h = vmax(s - vabs(lower - upper), sp(0.0)) / s
+    vmin(lower, upper) - h * h * h * s * sp(1.0 / 6.0)
+}
+
+/// Compresses (or expands) one colour along its line. `jx` sets the line's slope.
+@inline(always)
+priv fn v_squeeze(p: V3, jx: simd<f32, 8>, reach: simd<f32, 8>, g: HueGamut, q: Output20, inverse: bool) -> V3 {
+    let gain = focus_gain(jx, g.threshold, q)
+    let axis = j_intersect(p.x, p.y, g.focus_j, gain, q.limit_j)
+    let slope = compress_slope(axis, g.focus_j, gain, q.limit_j)
+    let axis_cusp = j_intersect(g.cusp_j, g.cusp_m, g.focus_j, gain, q.limit_j)
+    let edge = gamut_boundary_m(g.cusp_j, g.cusp_m, g.gamma_top_inv, axis, slope, axis_cusp, q)
+    let limit = sp(q.limit_j)
+    let reach_edge = line_boundary_m(axis, slope, sp(q.gamma_inv), limit, reach, limit)
+
+    let share = vmax(edge / reach_edge, sp(0.75))
+    let start = share * edge
+    let reach_offset = reach_edge - start
+    let scale = reach_offset / ((reach_offset / (edge - start)) - sp(1.0))
+    let nd = (p.y - start) / scale
+    let bent = if inverse { sel(nd >= sp(1.0), scale, scale * -(nd / (nd - sp(1.0)))) } else { scale * nd / (sp(1.0) + nd) }
+    let m = sel((p.y <= start) | (share >= sp(1.0)), p.y, start + bent)
+    let none = edge <= sp(0.0)
+    V3 { x: sel(none, p.x, axis + m * slope), y: sel(none, sp(0.0), m), z: p.z }
+}
+
+/// Colours to leave alone: no light, no colour, or lighter than the display.
+@inline(always)
+priv fn v_settle(p: V3, moved: V3, q: Output20) -> V3 {
+    let dark = p.x <= sp(0.0)
+    let grey = (p.y <= sp(0.0)) | (p.x > sp(q.limit_j))
+    V3 { x: sel(dark, sp(0.0), sel(grey, p.x, moved.x)), y: sel(dark | grey, sp(0.0), moved.y), z: p.z }
+}
+
+@inline(always)
+priv fn v_gamut_compress(p: V3, reach: simd<f32, 8>, q: Output20) -> V3 {
+    v_settle(p, v_squeeze(p, p.x, reach, v_hue_gamut(p.z, q), q, false), q)
+}
+
+@inline(always)
+priv fn v_gamut_expand(p: V3, reach: simd<f32, 8>, q: Output20) -> V3 {
+    let g = v_hue_gamut(p.z, q)
+    let high = p.x > g.threshold
+    let jx = if std.simd.boolx8.any(high) { sel(high, v_squeeze(p, p.x, reach, g, q, true).x, p.x) } else { p.x }
+    v_settle(p, v_squeeze(p, jx, reach, g, q, true), q)
+}
+
+/// Scene linear AP0 to linear RGB of the limiting primaries, 1 at 100 nits.
+@inline(always)
+priv fn v_output20(rgb: V3, q: Output20) -> V3 {
+    let aab = v_rgb_to_aab(rgb, q.cam_in)
+    let jmh = v_aab_to_jmh(aab, q.cam_in)
+    let reach = v_reach(q.reach_m, jmh.z)
+    let t = hue_sincos(jmh.z)
+    let norm = chroma_norm(t, q.norm_scale)
+    let j_ts = v_copysign(y_to_j(v_tone(a_to_y(aab.x, q.cam_in), q), q.cam_in), aab.x)
+    let toned = v_chroma_compress(jmh, j_ts, norm, reach, q)
+    let fitted = v_gamut_compress(toned, reach, q)
+    v_aab_to_rgb(v_jmh_to_aab(fitted, t, q.cam_out), q.cam_out)
+}
+
+@inline(always)
+priv fn v_output20_inverse(rgb: V3, q: Output20) -> V3 {
+    let jmh = v_aab_to_jmh(v_rgb_to_aab(rgb, q.cam_out), q.cam_out)
+    let reach = v_reach(q.reach_m, jmh.z)
+    let t = hue_sincos(jmh.z)
+    let norm = chroma_norm(t, q.norm_scale)
+    let toned = v_gamut_expand(jmh, reach, q)
+    let y = a_to_y(j_to_a(vabs(toned.x), q.cam_in), q.cam_in)
+    let j = v_copysign(y_to_j(v_tone_inverse(y, q), q.cam_in), toned.x)
+    let scene = v_chroma_expand(toned, j, norm, reach, q)
+    v_aab_to_rgb(v_jmh_to_aab(scene, t, q.cam_in), q.cam_in)
+}

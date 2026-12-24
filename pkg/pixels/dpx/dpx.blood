@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Digital picture exchange, SMPTE 268M (.dpx).
+// Ported from Blender 5.3.1: source/blender/imbuf/intern/format_dpx.cc, and from OpenImageIO 3.1.16:
+// src/dpx.imageio/dpxinput.cpp, dpxoutput.cpp and libdpx (DPXHeader, Reader, ReaderInternal, Writer,
+// WriterInternal, DPXColorConverter, BaseTypeConverter).
+// Copyright Contributors to the OpenImageIO project. Apache-2.0.
+// Copyright 2009 Patrick A. Palmer (libdpx). BSD-3-Clause.
+
+namespace pixels.dpx
+
+const HEADER: u64 = 2048
+/// Pixels start on the next multiple of this.
+const DATA: u64 = 8192
+
+/// What the samples mean, from the header. Blender shows them as they are and assumes scene linear.
+@derive(Copy, Eq, Show)
+pub enum Transfer { UserDefined, PrintingDensity, Linear, Logarithmic, Video, Rec709, Rec601, Other }
+
+pub struct Picture {
+    pub image: pixels.raster.Image
+    pub transfer: Transfer
+    /// 1 to 8 as TIFF numbers them, 0 when the file does not say. The pixels are as stored, as in Blender.
+    pub orientation: u64
+}
+
+pub fn is_dpx(b: [u8]) -> bool { b.len() >= 4 && (b[0..4] == b"SDPX" || b[0..4] == b"XPDS") }
+
+@inline(always)
+priv fn u32_at(b: [u8], at: u64, big: bool) -> u32 {
+    if big { pixels.raster.u32_be(b, at) } else { pixels.raster.u32_le(b, at) }
+}
+
+@inline(always)
+priv fn u16_at(b: [u8], at: u64, big: bool) -> u16 {
+    if big { pixels.raster.u16_be(b, at) } else { pixels.raster.u16_le(b, at) }
+}
+
+/// Samples a pixel for a descriptor.
+priv fn components(descriptor: u8) -> u64 {
+    match descriptor {
+        50 => 3,
+        51 | 52 => 4,
+        100 => 2,
+        101 | 102 => 3,
+        103 => 4,
+        150 | 151 | 152 | 153 | 154 | 155 | 156 => descriptor.to_u64() - 148,
+        _ => 1,
+    }
+}
+
+/// The largest code of a component, times this row of the matrix, gives red, green and blue.
+priv fn matrix(colorimetric: u8) -> Option<[f32; 9]> {
+    match colorimetric {
+        5 | 6 => .Some([1.0, 0.0, 1.5748, 1.0, -0.187324, -0.468124, 1.0, 1.8556, 0.0]),
+        7 | 8 => .Some([1.0, 0.0, 1.402, 1.0, -0.344136, -0.714136, 1.0, -0.772, 0.0]),
+        _ => .None,
+    }
+}
+
+/// A float cut to an integer of `max` as C cuts it on x86: a negative one wraps.
+@inline(always)
+priv fn cut(x: f32, max: f32) -> f32 {
+    if max == 1.0 { return if x > 0.0 { x } else { 0.0 } }
+    (x.to_i32().to_u32() & max.to_u32()).to_f32()
+}
+
+/// One pixel of video colour. libdpx writes red where blue belongs and takes the two colour differences
+/// for each other; Blender shows it so.
+@inline(always)
+priv fn video(m: [f32; 9], y: f32, cb: f32, cr: f32, max: f32) -> [f32; 3] {
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3 {
+        let v = m[i * 3] * y + m[i * 3 + 1] * (cb - 0.5 * max) + m[i * 3 + 2] * (cr - 0.5 * max)
+        out[2 - i] = cut(if v < max { v } else { max }, max)
+    }
+    out
+}
+
+/// Where sample `x` of a row is among the 10-bit samples of the filled words. A grey image is stored with
+/// the three samples of a word the other way round.
+@inline(always)
+priv fn filled_shift(x: u64, n: u64, grey: bool, pad: u32) -> u8 {
+    let k = x % 3
+    if grey && x - k + 2 < n { k = 2 - k }
+    ((2 - k).to_u32() * 10 + pad).to_u8()
+}
+
+/// The integer samples of a picture as 16 bits, top row first.
+priv fn words(b: [u8], from: u64, w: u64, h: u64, c: u64, bits: u8, packing: u16, pad: u64, big: bool) -> Vec<u16> fails { pixels.raster.Error } {
+    let n = w * c
+    let stride: u64 = if bits == 10 && packing != 0 {
+        (n - 1) / 3 * 4 + 4
+    } else if bits < 16 && packing == 0 {
+        (n * bits.to_u64() + 31) / 32 * 4
+    } else {
+        n * 2
+    }
+    if from > b.len() || b.len() - from < h * stride + (h - 1) * pad { fail .Truncated }
+    let out: Vec<u16> = Vec.with_capacity(n * h)
+    for y in 0..h {
+        let at = from + y * (stride + pad)
+        if bits == 10 && packing != 0 {
+            let low: u32 = if packing == 1 { 2 } else { 0 }
+            for x in 0..n {
+                let v = (u32_at(b, at + x / 3 * 4, big) >> filled_shift(x, n, c == 1, low) & 1023).to_u16()
+                out.push(v << 6 | v >> 4)
+            }
+        } else if bits < 16 && packing == 0 {
+            let size = bits.to_u64()
+            for x in 0..n {
+                let bit = x * size
+                let k = at + bit / 32 * 4
+                let shift = (bit % 32).to_u8()
+                let v = u32_at(b, k, big) >> shift
+                if shift + bits > 32 { v |= u32_at(b, k + 4, big) << (32 - shift) }
+                let s = (v & (1u32 << bits) - 1).to_u16()
+                out.push(if bits == 10 { s << 6 | s >> 4 } else { s << 4 | s >> 8 })
+            }
+        } else if bits == 12 && packing == 2 {
+            for x in 0..n {
+                let v = u16_at(b, at + 2 * x, big)
+                out.push(v << 4 | v >> 8)
+            }
+        } else {
+            for x in 0..n { out.push(u16_at(b, at + 2 * x, big)) }
+        }
+    }
+    out
+}
+
+/// Turns four samples the other way round, or video colour into RGB. Gives the channels that are left.
+priv fn to_rgb(mut d: Vec<f32>, w: u64, h: u64, descriptor: u8, colorimetric: u8, max: f32) -> u64 fails { pixels.raster.Error } {
+    let pixels = w * h
+    if descriptor == 52 {
+        for i in 0..pixels {
+            d.swap(i * 4, i * 4 + 3)
+            d.swap(i * 4 + 1, i * 4 + 2)
+        }
+        return 4
+    }
+    let .Some(m) = matrix(colorimetric) else { fail .Unsupported("video colour without a known standard") }
+    if descriptor == 102 || descriptor == 103 {
+        let c = components(descriptor)
+        for i in 0..pixels {
+            let p = video(m, d[i * c + 1], d[i * c], d[i * c + 2], max)
+            for k in 0u64..3 { d[i * c + k] = p[k] }
+        }
+        return c
+    }
+    let c = components(descriptor)
+    let to = c + 1
+    let out: Vec<f32> = Vec.filled(pixels * to, 0.0)
+    for i in 0..pixels {
+        let odd = (i | 1) * c
+        let p = video(m, d[i * c + 1], if odd < d.len() { d[odd] } else { 0.0 }, d[(i & ~1) * c], max)
+        for k in 0u64..3 { out[i * to + k] = p[k] }
+        if c == 3 { out[i * to + 3] = d[i * c + 2] }
+    }
+    d = move out
+    to
+}
+
+priv fn orientation(code: u16) -> u64 {
+    match code { 0 => 1, 1 => 2, 2 => 4, 3 => 3, 4 => 5, 5 => 6, 6 => 8, 7 => 7, _ => 0 }
+}
+
+priv fn transfer(code: u8) -> Transfer {
+    match code {
+        0 => .UserDefined,
+        1 => .PrintingDensity,
+        2 => .Linear,
+        3 => .Logarithmic,
+        4 | 5 => .Video,
+        6 => .Rec709,
+        7 | 8 => .Rec601,
+        _ => .Other,
+    }
+}
+
+priv fn put_text(mut out: Vec<pixels.raster.Text>, name: str, field: [u8]) {
+    if field[0] != 0 && field[0] != 0xff {
+        out.push(pixels.raster.Text { name: name.clone(), value: pixels.raster.fixed_text(field) })
+    }
+}
+
+priv fn flip_rows<T: std.Copy>(mut d: Vec<T>, stride: u64, h: u64) {
+    for y in 0..h / 2 {
+        for x in 0..stride { d.swap(y * stride + x, (h - 1 - y) * stride + x) }
+    }
+}
+
+/// Reads the first element of a DPX file: 8, 10, 12 and 16-bit integers, packed or filled by method A or
+/// B, 32 and 64-bit floats, either byte order; grey, RGB, RGBA, ABGR and video colour. 8 bits give bytes,
+/// the rest 16-bit integers or floats. Blender takes the values for scene linear Rec.709 with
+/// premultiplied alpha, whatever transfer the file names, and applies no logarithm.
+///
+/// Where Blender goes on after the end of a cut file, or reads a depth it does not know, with whatever was
+/// in memory, this fails.
+pub fn read(b: [u8]) -> Picture fails { pixels.raster.Error } {
+    if !is_dpx(b) { fail .NotThisFormat }
+    if b.len() < HEADER { fail .Truncated }
+    let big = b[0] == 'S'
+    let way = u16_at(b, 768, big)
+    let across = u32_at(b, 772, big).to_u64()
+    let down = u32_at(b, 776, big).to_u64()
+    let turned = way >= 4 && way <= 7
+    let w = if turned { down } else { across }
+    let h = if turned { across } else { down }
+    let descriptor = b[800]
+    let bits = b[803]
+    let packing = u16_at(b, 804, big)
+    if descriptor == 255 { fail .Malformed("no picture element") }
+    if u16_at(b, 806, big) == 1 { fail .Unsupported("run length encoded DPX") }
+    if bits != 8 && bits != 10 && bits != 12 && bits != 16 && bits != 32 && bits != 64 {
+        fail .Unsupported("DPX with these bits a sample")
+    }
+    let user = u32_at(b, 32, big).to_u64()
+    if user != 0xffff_ffff && user > b.len() { fail .Malformed("user data larger than the file") }
+    if bits == 10 && packing > 2 { fail .Unsupported("this DPX packing") }
+    let c = components(descriptor)
+    let rgb = descriptor == 50 || descriptor == 51
+    if c > 1 && !rgb && (descriptor < 52 || descriptor > 103) { fail .Unsupported("DPX with unnamed channels") }
+    let size: u64 = if bits == 8 { 1 } else if bits <= 16 { 2 } else { bits.to_u64() / 8 }
+    let count = pixels.raster.sample_count(w, h, c, 8)?
+    let from = u32_at(b, 808, big).to_u64()
+    let pad = u32_at(b, 812, big).to_u64()
+    if pad == 0xffff_ffff { pad = 0 }
+    if count / 8 > b.len() { fail .Truncated }
+    let signed = u32_at(b, 780, big) != 0
+    let kept = c
+    let samples = if bits == 10 || bits == 12 || (bits == 16 && !signed) {
+        let d = words(b, from, w, h, c, bits, packing, pad, big)?
+        if c > 1 && !rgb {
+            let f: Vec<f32> = [x.to_f32() for x in d]
+            kept = to_rgb(mut f, w, h, descriptor, b[802], 65535.0)?
+            d = [x.to_u16() for x in f]
+        }
+        flip_rows(mut d, w * kept, h)
+        if signed {
+            let f: Vec<f32> = [x.to_i16().to_f32() * (1.0 / 32767.0) for x in d]
+            pixels.raster.Samples.Float(pixels.Buffer.from_data(w, h, kept, move f))
+        } else {
+            pixels.raster.Samples.Word(pixels.raster.Words.from_data(w, h, kept, move d))
+        }
+    } else {
+        let stride = w * c * size
+        if from > b.len() || b.len() - from < h * stride + (h - 1) * pad { fail .Truncated }
+        if bits == 8 {
+            let d: Vec<u8> = Vec.with_capacity(count)
+            for y in 0..h { d.push_bytes(b[from + y * (stride + pad)..from + y * (stride + pad) + stride]) }
+            if c > 1 && !rgb {
+                let f: Vec<f32> = [x.to_f32() for x in d]
+                kept = to_rgb(mut f, w, h, descriptor, b[802], 255.0)?
+                d = [x.to_u8() for x in f]
+            }
+            flip_rows(mut d, w * kept, h)
+            if signed { for x in mut d { x = signed_byte(x) } }
+            pixels.raster.Samples.Byte(pixels.raster.Bytes.from_data(w, h, kept, move d))
+        } else {
+            let d: Vec<f32> = Vec.with_capacity(count)
+            for y in 0..h {
+                let at = from + y * (stride + pad)
+                for x in 0..w * c { d.push(float_at(b, at + x * size, bits, big)) }
+            }
+            if c > 1 && !rgb { kept = to_rgb(mut d, w, h, descriptor, b[802], 1.0)? }
+            flip_rows(mut d, w * kept, h)
+            pixels.raster.Samples.Float(pixels.Buffer.from_data(w, h, kept, move d))
+        }
+    }
+    let text: Vec<pixels.raster.Text> = []
+    put_text(mut text, "Copyright", b[460..660])
+    put_text(mut text, "Software", b[160..260])
+    put_text(mut text, "DocumentName", b[260..460])
+    put_text(mut text, "ImageDescription", b[820..852])
+    Picture {
+        image: pixels.raster.Image { samples, premultiplied: true, linear: true, text: move text },
+        transfer: transfer(b[801]),
+        orientation: orientation(way),
+    }
+}
+
+/// A 16-bit signed integer, a float or a double, as a float.
+@inline(always)
+priv fn float_at(b: [u8], at: u64, bits: u8, big: bool) -> f32 {
+    if bits == 16 { return u16_at(b, at, big).to_i16().to_f32() * (1.0 / 32767.0) }
+    if bits == 32 { return std.f32.from_bits(u32_at(b, at, big)) }
+    let first = u32_at(b, at, big).to_u64()
+    let second = u32_at(b, at + 4, big).to_u64()
+    std.f64.from_bits(if big { first << 32 | second } else { second << 32 | first }).to_f32()
+}
+
+/// -127 to 127 as Blender's bytes: nothing below zero.
+priv fn signed_byte(x: u8) -> u8 {
+    let v = x.to_i8().to_f32() * (1.0 / 127.0 * 255.0)
+    if v > 0.0 { std.f32.min(v + 0.5, 255.0).to_u8() } else { 0 }
+}
+
+pub struct Options {
+    /// 8, 10, 12 or 16.
+    pub bits: u8 = 8
+    /// Blender's Log setting. It names the transfer in the header, and changes no pixel.
+    pub log: bool = false
+    /// The whole path, as Blender stores it, cut to 99 bytes.
+    pub file_name: str = ""
+    /// Software, DocumentName, Copyright, DateTime (`2026:12:24 17:30:00`) and ImageDescription.
+    pub text: Vec<pixels.raster.Text> = []
+}
+
+priv fn store_text(mut out: Vec<u8>, at: u64, s: str, size: u64) {
+    for i in 0..std.num.min(s.len(), size - 1) { out[at + i] = s.byte(i) }
+}
+
+priv fn write_header(mut out: Vec<u8>, w: u64, h: u64, c: u64, options: Options, size: u64) {
+    out.resize_u8(HEADER, 0)
+    let undefined: [u64; 8] = [660, 1620, 1624, 1712, 1716, 1720, 1920, 1924]
+    for at in undefined { out.put_u32_le(at, 0xffff_ffff) }
+    let nan: [u64; 14] = [1416, 1420, 1636, 1640, 1724, 1728, 1932, 1936, 1940, 1944, 1948, 1956, 1960, 1968]
+    for at in nan { out.put_u32_le(at, 0x7fc0_0000) }
+    store_text(mut out, 0, "XPDS", 5)
+    out.put_u32_le(4, 8192)
+    store_text(mut out, 8, "V2.0", 8)
+    out.put_u32_le(16, size.to_u32())
+    out.put_u32_le(20, 1)
+    out.put_u32_le(24, 1664)
+    out.put_u32_le(28, 384)
+    store_text(mut out, 36, options.file_name, 100)
+    store_text(mut out, 160, "OpenImageIO 3.1.16.0 http://www.openimageio.org", 100)
+    for t in options.text {
+        match t.name {
+            "Software" => {
+                for i in 160u64..260 { out[i] = 0 }
+                store_text(mut out, 160, t.value, 100)
+            },
+            "DocumentName" => store_text(mut out, 260, t.value, 200),
+            "Copyright" => store_text(mut out, 460, t.value, 200),
+            "ImageDescription" => store_text(mut out, 820, t.value, 32),
+            "DateTime" => if t.value.len() >= 19 {
+                for i in 0u64..19 { out[136 + i] = if i == 10 { ':' } else { t.value.byte(i) } }
+                out[155] = 'Z'
+            },
+            _ => {},
+        }
+    }
+    let max = ((1u32 << options.bits) - 1).to_f32()
+    out.put_u16_le(770, 1)
+    out.put_u32_le(772, w.to_u32())
+    out.put_u32_le(776, h.to_u32())
+    for i in 0u64..8 {
+        let at = 780 + i * 72
+        for k in [0u64, 4, 12, 28, 32, 36] { out.put_u32_le(at + k, 0xffff_ffff) }
+        for k in [8u64, 16] { out.put_u32_le(at + k, (4294967296.0f32).to_bits()) }
+        for k in 20u64..28 { out[at + k] = 0xff }
+    }
+    for k in [0u64, 4, 8, 32, 36] { out.put_u32_le(780 + k, 0) }
+    out.put_u32_le(796, (if options.log { 2.048f32 } else { max }).to_bits())
+    out[800] = match c { 1 => 6, 3 => 50, _ => 51 }
+    out[801] = if options.log { 1 } else { 2 }
+    out[802] = 0
+    out[803] = options.bits
+    out.put_u16_le(804, if options.bits == 10 && c > 1 { 1 } else { 0 })
+    out.put_u16_le(806, 0)
+    out.put_u32_le(808, 8192)
+    out.put_u32_le(1408, 0)
+    out.put_u32_le(1412, 0)
+    out.put_u32_le(1424, w.to_u32())
+    out.put_u32_le(1428, h.to_u32())
+    out.put_u32_le(1628, 1)
+    out.put_u32_le(1632, 1)
+    out[1928] = 0xff
+    out[1929] = 0xff
+    out[1931] = 0xff
+    out.put_u32_le(1952, (95.0 / 1023.0 * max).to_bits())
+    out.put_u32_le(1964, (685.0 / 1023.0 * max).to_bits())
+}
+
+/// A row of 10 or 12-bit samples one after the other, from the lowest bit up. The bits after the last one
+/// keep what OpenImageIO leaves there: the 16-bit samples it packs in place.
+priv fn pack(mut out: Vec<u8>, row: [u16], bits: u64) {
+    let total = (row.len() * bits + 31) / 32
+    let words: Vec<u32> = Vec.filled(total, 0)
+    for i in 0..total {
+        let low = if i * 2 < row.len() { row[i * 2].to_u32() } else { 0 }
+        let high = if i * 2 + 1 < row.len() { row[i * 2 + 1].to_u32() } else { 0 }
+        words[i] = low | high << 16
+    }
+    let mask = (1u32 << bits.to_u8()) - 1
+    for i in 0..row.len() {
+        let v = row[i].to_u32() >> (16 - bits).to_u8()
+        let k = i * bits / 32
+        let shift = (i * bits % 32).to_u8()
+        words[k] = words[k] & ~(mask << shift) | v << shift
+        if shift.to_u64() + bits > 32 {
+            let back = 32 - shift
+            words[k + 1] = words[k + 1] & ~(mask >> back) | v >> back
+        }
+    }
+    for x in words { out.push_u32_le(x) }
+}
+
+/// Writes a DPX file as Blender does: little endian, one element of grey, RGB or RGBA; 8 and 16 bits as
+/// they are, 10 bits three to a word (grey packed), 12 bits packed. Floats are cut to 0 to 1 and rounded
+/// to 16 bits first, then the low bits are dropped.
+pub fn write(image: pixels.raster.Samples, options: Options) -> Vec<u8> fails { pixels.raster.Error } {
+    let (w, h, c) = image.size()
+    let bits = options.bits
+    if c != 1 && c != 3 && c != 4 { fail .Unsupported("DPX holds grey, RGB or RGBA") }
+    if bits != 8 && bits != 10 && bits != 12 && bits != 16 { fail .Unsupported("8, 10, 12 or 16 bits a sample") }
+    pixels.raster.sample_count(w, h, c, 2)?
+    let n = w * c
+    if n * h > (1 << 32) / 2 - DATA { fail .TooLarge }
+    let stride: u64 = match bits { 8 => n, 16 => n * 2, 10 => if c == 1 { (n * 10 + 31) / 32 * 4 } else { (n + 2) / 3 * 4 }, _ => (n * 12 + 31) / 32 * 4 }
+    let out: Vec<u8> = Vec.with_capacity(DATA + stride * h)
+    write_header(mut out, w, h, c, options, DATA + stride * h)
+    out.resize_u8(DATA, 0xff)
+    if bits == 8 {
+        let d = match image {
+            .Byte(x) => x.clone(),
+            .Word(x) => pixels.raster.to_bytes(x.to_float()),
+            .Float(x) => pixels.raster.to_bytes(x),
+        }
+        for y in 0..h { out.push_bytes(d.row(h - 1 - y)) }
+        return out
+    }
+    let d = match image {
+        .Byte(x) => pixels.raster.widen(x),
+        .Word(x) => x.clone(),
+        .Float(x) => pixels.raster.to_words(x),
+    }
+    for y in 0..h {
+        let row = d.row(h - 1 - y)
+        if bits == 16 {
+            for v in row { out.push_u16_le(v) }
+        } else if bits == 10 && c > 1 {
+            for i in 0..(n + 2) / 3 {
+                let v: u32 = 0
+                for k in 0u64..3 { if i * 3 + k < n { v |= (row[i * 3 + k].to_u32() >> 6) << (22 - k * 10).to_u8() } }
+                out.push_u32_le(v)
+            }
+        } else {
+            pack(mut out, row, bits.to_u64())
+        }
+    }
+    out
+}
