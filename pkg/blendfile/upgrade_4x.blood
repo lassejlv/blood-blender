@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What the upgrades of 4.3 to 4.5 share: curves of animation, action slots, and nodes with all the
+// sockets of their type. Ports parts of blenkernel/intern/anim_data.cc and fcurve.cc,
+// animrig/intern/action.cc, and blenloader/versioning_common.hh.
+namespace blendfile
+
+// Curves of animation.
+
+/// `foreach_fcurve_in_action`: all curves of an action, for whatever slot.
+priv fn all_action_curves(f: File, action: At) -> Vec<At> fails { BlendError } {
+    let out: Vec<At> = []
+    if f.name_at(action) != "bAction" { return out }
+    if is_layered(f, action)? {
+        for bag in channel_bags(f, action)? {
+            for c in pointed(f, bag, "fcurve_array", f.int(bag, "fcurve_array_num")?)? { out.push(c) }
+        }
+        return out
+    }
+    f.list(action, "curves")?
+}
+
+/// `fcurves_for_action_slot`. Before 4.4 an action had no slots: then all its curves count.
+priv fn slot_curves(f: File, action: At, slot: i64) -> Vec<At> fails { BlendError } {
+    let out: Vec<At> = []
+    if f.name_at(action) != "bAction" { return out }
+    if !is_layered(f, action)? { return f.list(action, "curves")? }
+    for bag in channel_bags(f, action)? {
+        if f.int(bag, "slot_handle")? != slot { continue }
+        for c in pointed(f, bag, "fcurve_array", f.int(bag, "fcurve_array_num")?)? { out.push(c) }
+    }
+    out
+}
+
+/// `action_is_layered`, but false for an action that holds nothing.
+priv fn is_layered(f: File, action: At) -> bool fails { BlendError } {
+    f.int(action, "layer_array_num")? > 0 || f.int(action, "slot_array_num")? > 0
+}
+
+/// The channel bags of all strips of an action.
+priv fn channel_bags(f: File, action: At) -> Vec<At> fails { BlendError } {
+    let out: Vec<At> = []
+    for data in pointed(f, action, "strip_keyframe_data_array", f.int(action, "strip_keyframe_data_array_num")?)? {
+        for bag in pointed(f, data, "channelbag_array", f.int(data, "channelbag_array_num")?)? { out.push(bag) }
+    }
+    out
+}
+
+/// `BKE_fcurves_id_cb`: every curve that animates a data-block, from its action, its drivers and the
+/// NLA tracks that are switched on.
+priv fn id_curves(f: File, id: At) -> Vec<At> fails { BlendError } {
+    let out: Vec<At> = []
+    let .Some(adt) = f.follow(id, "adt")? else { return out }
+    if f.follow(adt, "action")? is .Some(a) { for c in slot_curves(f, a, f.int(adt, "slot_handle")?)? { out.push(c) } }
+    if f.follow(adt, "tmpact")? is .Some(a) { for c in slot_curves(f, a, f.int(adt, "tmp_slot_handle")?)? { out.push(c) } }
+    for d in f.list(adt, "drivers")? { out.push(d) }
+    let solo = has_bits(f, adt, "flag", ADT_NLA_SOLO_TRACK)?
+    for track in f.list(adt, "nla_tracks")? {
+        let on = if solo { has_bits(f, track, "flag", NLATRACK_SOLO)? } else { !has_bits(f, track, "flag", NLATRACK_MUTED)? }
+        if on { add_strip_curves(f, track, mut out, 0)? }
+    }
+    out
+}
+
+priv fn add_strip_curves(f: File, at: At, mut out: Vec<At>, depth: u64) fails { BlendError } {
+    if depth > 64 { fail .Endless("a nest of NLA strips") }
+    for s in f.list(at, "strips")? {
+        if f.follow(s, "act")? is .Some(a) { for c in slot_curves(f, a, f.int(s, "action_slot_handle")?)? { out.push(c) } }
+        add_strip_curves(f, s, mut out, depth + 1)?
+    }
+}
+
+/// How the values of keys change when an option becomes a socket with another range.
+@derive(Copy)
+priv enum Change {
+    Keep,
+    Times(f32),
+    Over(f32),
+    Plus(f32),
+    /// 1 - x, for a switch.
+    Flip,
+    /// The Mix of the Glare node to its Strength.
+    GlareMix,
+    /// The Size of the Glare node: a power of two of the image, or of pixels in an image so large.
+    GlareSize { bloom: bool, largest: i64 },
+}
+
+priv fn Change.apply(c: Change, x: f32) -> f32 {
+    match c {
+        .Keep => x,
+        .Times(k) => x * k,
+        .Over(k) => x / k,
+        .Plus(k) => x + k,
+        .Flip => 1.0 - x,
+        .GlareMix => 1.0 - std.num.clamp(-x, 0.0, 1.0),
+        .GlareSize { bloom, largest } => {
+            let size = std.num.clamp(x.to_f64(), -1000.0, 1000.0).to_i64()
+            if bloom { return std.f32.exp2((size - 9).to_f32()) }
+            let pixels = (1i64 << (size & 31).to_u8()).to_i32().to_i64() + 1
+            let part = pixels.to_f32() / largest.to_f32()
+            if part < 1.0 { part } else { 1.0 }
+        }
+    }
+}
+
+/// `adjust_fcurve_key_frame_values`
+priv fn change_keys(mut f: File, curve: At, c: Change, discrete: bool) fails { BlendError } {
+    let n = f.int(curve, "totvert")?
+    for k in items(f, curve, "bezt", n)? {
+        for path in ["vec[1]", "vec[4]", "vec[7]"] { f.set_float(k, path, c.apply(single(f, k, path)?).to_f64())? }
+    }
+    for k in items(f, curve, "fpt", n)? { f.set_float(k, "vec[1]", c.apply(single(f, k, "vec[1]")?).to_f64())? }
+    put_bits(mut f, curve, "flag", discrete, FCURVE_INT_VALUES | FCURVE_DISCRETE_VALUES)?
+    update_handles(mut f, curve)?
+}
+
+priv fn handle_kind(n: i64) -> anim.Handle {
+    if n == 1 { return .Auto }
+    if n == 2 { return .Vector }
+    if n == 3 { return .Align }
+    if n == 4 { return .AutoClamped }
+    if n == 5 { return .AlignDoubleside }
+    .Free
+}
+
+priv fn cycle_mode(n: i64) -> anim.CycleMode {
+    if n == 1 { return .Repeat }
+    if n == 2 { return .RepeatOffset }
+    if n == 3 { return .RepeatMirror }
+    .None
+}
+
+/// `BKE_fcurve_handles_recalc`, with the port of it in `pkg/anim`.
+priv fn update_handles(mut f: File, curve: At) fails { BlendError } {
+    let keys = items(f, curve, "bezt", f.int(curve, "totvert")?)?
+    if keys.len() < 2 { return }
+    let c = anim.Fcurve { extend: if f.int(curve, "extend")? == FCURVE_EXTRAPOLATE_CONSTANT { .Constant } else { .Linear }, smooth: f.int(curve, "auto_smoothing")? != FCURVE_SMOOTH_NONE }
+    for k in keys {
+        c.keys.push(anim.Keyframe {
+            handle_left: [single(f, k, "vec[0]")?, single(f, k, "vec[1]")?],
+            co: [single(f, k, "vec[3]")?, single(f, k, "vec[4]")?],
+            handle_right: [single(f, k, "vec[6]")?, single(f, k, "vec[7]")?],
+            left_type: handle_kind(f.int(k, "h1")?),
+            right_type: handle_kind(f.int(k, "h2")?),
+            select_left: f.int(k, "f1")? & 1 != 0,
+        })
+    }
+    let modifiers = f.list(curve, "modifiers")?
+    if !modifiers.is_empty() && f.int(modifiers[0], "type")? == FMODIFIER_TYPE_CYCLES && f.follow(modifiers[0], "data")? is .Some(d) && f.name_at(d) == "FMod_Cycles" {
+        let m = modifiers[0]
+        c.modifiers.push(anim.Fmodifier {
+            kind: .Cycles {
+                before: cycle_mode(f.int(d, "before_mode")?), after: cycle_mode(f.int(d, "after_mode")?),
+                before_count: f.int(d, "before_cycles")?.to_i32(), after_count: f.int(d, "after_cycles")?.to_i32(),
+            },
+            mute: has_bits(f, m, "flag", FMODIFIER_FLAG_DISABLED | FMODIFIER_FLAG_MUTED)?,
+            use_range: has_bits(f, m, "flag", FMODIFIER_FLAG_RANGERESTRICT)?,
+            use_influence: has_bits(f, m, "flag", FMODIFIER_FLAG_USEINFLUENCE)?,
+        })
+    }
+    c.update_handles()
+    for i in 0..keys.len() {
+        let k = c.keys[i]
+        for (path, x) in [("vec[0]", k.handle_left[0]), ("vec[1]", k.handle_left[1]), ("vec[6]", k.handle_right[0]), ("vec[7]", k.handle_right[1])] {
+            f.set_float(keys[i], path, x.to_f64())?
+        }
+        f.set_int(keys[i], "auto_handle_type", if k.auto_locked { 1 } else { 0 })?
+    }
+}
+
+priv fn node_path(f: File, node: At) -> str fails { BlendError } { "nodes[\"${escaped(f.text(node, "name")?)}\"]" }
+
+// Sockets and nodes.
+
+/// `version_node_add_socket_if_not_exist`: `node_add_static_socket` unless it is there.
+priv fn ensure_socket(mut f: File, node: At, side: str, idname: str, identifier: str, name: str) -> At fails { BlendError } {
+    if find_socket(f, node, side, identifier)? is .Some(s) { return s }
+    let s = add_socket(mut f, node, side, idname, identifier)?
+    f.set_text(s, "name", name)?
+    set_bits(mut f, s, "flag", SOCK_COLLAPSED)?
+    s
+}
+
+/// The socket of a node that is known to have it.
+priv fn socket(f: File, node: At, side: str, identifier: str) -> At fails { BlendError } {
+    let .Some(s) = find_socket(f, node, side, identifier)? else { fail .Refused("a node without the socket $identifier") }
+    s
+}
+
+priv fn input_float(f: File, node: At, identifier: str) -> f32 fails { BlendError } { single(f, socket_value(f, socket(f, node, "inputs", identifier)?)?, "value")? }
+
+priv fn set_input(mut f: File, node: At, identifier: str, x: f64) fails { BlendError } {
+    let v = socket_value(f, socket(f, node, "inputs", identifier)?)?
+    f.set_float(v, "value", x)?
+}
+
+/// A socket as the definition of a node type has it.
+priv struct Declared { node: str, input: bool, idname: str, id: str, name: str, value: f64 = 0.0, min: f64 = -3.4028234663852886e38, max: f64 = 3.4028234663852886e38, hide: bool = false }
+
+/// The sockets of the nodes that the upgrades of 4.3 to 4.5 add, from the `node_declare` functions
+/// in nodes/. A colour has its value in red, green and blue, and an alpha of 1.
+priv const DECLARED: [Declared; 63] = [
+    Declared { node: "CompositorNodeSetAlpha", input: true, idname: "NodeSocketColor", id: "Image", name: "Image", value: 1.0, hide: true },
+    Declared { node: "CompositorNodeSetAlpha", input: true, idname: "NodeSocketFloat", id: "Alpha", name: "Alpha", value: 1.0, min: 0.0, max: 1.0 },
+    Declared { node: "CompositorNodeSetAlpha", input: true, idname: "NodeSocketMenu", id: "Type", name: "Type" },
+    Declared { node: "CompositorNodeSetAlpha", input: false, idname: "NodeSocketColor", id: "Image", name: "Image" },
+    Declared { node: "CompositorNodePremulKey", input: true, idname: "NodeSocketColor", id: "Image", name: "Image", value: 1.0, hide: true },
+    Declared { node: "CompositorNodePremulKey", input: true, idname: "NodeSocketMenu", id: "Type", name: "Type" },
+    Declared { node: "CompositorNodePremulKey", input: false, idname: "NodeSocketColor", id: "Image", name: "Image" },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketFloatFactor", id: "Factor_Float", name: "Factor", value: 1.0, min: 0.0, max: 1.0 },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketVectorFactor", id: "Factor_Vector", name: "Factor", value: 0.5, min: 0.0, max: 1.0 },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketFloat", id: "A_Float", name: "A", min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketFloat", id: "B_Float", name: "B", min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketVector", id: "A_Vector", name: "A" },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketVector", id: "B_Vector", name: "B" },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketColor", id: "A_Color", name: "A", value: 0.5 },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketColor", id: "B_Color", name: "B", value: 0.5 },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketRotation", id: "A_Rotation", name: "A" },
+    Declared { node: "ShaderNodeMix", input: true, idname: "NodeSocketRotation", id: "B_Rotation", name: "B" },
+    Declared { node: "ShaderNodeMix", input: false, idname: "NodeSocketFloat", id: "Result_Float", name: "Result" },
+    Declared { node: "ShaderNodeMix", input: false, idname: "NodeSocketVector", id: "Result_Vector", name: "Result" },
+    Declared { node: "ShaderNodeMix", input: false, idname: "NodeSocketColor", id: "Result_Color", name: "Result" },
+    Declared { node: "ShaderNodeMix", input: false, idname: "NodeSocketRotation", id: "Result_Rotation", name: "Result" },
+    Declared { node: "ShaderNodeGamma", input: true, idname: "NodeSocketColor", id: "Color", name: "Color", value: 1.0, hide: true },
+    Declared { node: "ShaderNodeGamma", input: true, idname: "NodeSocketFloat", id: "Gamma", name: "Gamma", value: 1.0, min: 0.001, max: 10.0 },
+    Declared { node: "ShaderNodeGamma", input: false, idname: "NodeSocketColor", id: "Color", name: "Color" },
+    Declared { node: "CompositorNodeTranslate", input: true, idname: "NodeSocketColor", id: "Image", name: "Image", value: 1.0, hide: true },
+    Declared { node: "CompositorNodeTranslate", input: true, idname: "NodeSocketFloatPixel", id: "X", name: "X", min: -10000.0, max: 10000.0 },
+    Declared { node: "CompositorNodeTranslate", input: true, idname: "NodeSocketFloatPixel", id: "Y", name: "Y", min: -10000.0, max: 10000.0 },
+    Declared { node: "CompositorNodeTranslate", input: true, idname: "NodeSocketMenu", id: "Interpolation", name: "Interpolation", value: 1.0 },
+    Declared { node: "CompositorNodeTranslate", input: true, idname: "NodeSocketMenu", id: "Extension X", name: "Extension X" },
+    Declared { node: "CompositorNodeTranslate", input: true, idname: "NodeSocketMenu", id: "Extension Y", name: "Extension Y" },
+    Declared { node: "CompositorNodeTranslate", input: false, idname: "NodeSocketColor", id: "Image", name: "Image" },
+    Declared { node: "CompositorNodeRelativeToPixel", input: true, idname: "NodeSocketVectorFactor2D", id: "Vector Value", name: "Value", min: 0.0, max: 1.0 },
+    Declared { node: "CompositorNodeRelativeToPixel", input: true, idname: "NodeSocketFloatFactor", id: "Float Value", name: "Value", min: 0.0, max: 1.0 },
+    Declared { node: "CompositorNodeRelativeToPixel", input: true, idname: "NodeSocketColor", id: "Image", name: "Image" },
+    Declared { node: "CompositorNodeRelativeToPixel", input: false, idname: "NodeSocketFloat", id: "Float Value", name: "Value" },
+    Declared { node: "CompositorNodeRelativeToPixel", input: false, idname: "NodeSocketVector2D", id: "Vector Value", name: "Value" },
+    Declared { node: "CompositorNodeImageCoordinates", input: true, idname: "NodeSocketColor", id: "Image", name: "Image", hide: true },
+    Declared { node: "CompositorNodeImageCoordinates", input: false, idname: "NodeSocketVector2D", id: "Uniform", name: "Uniform" },
+    Declared { node: "CompositorNodeImageCoordinates", input: false, idname: "NodeSocketVector2D", id: "Normalized", name: "Normalized" },
+    Declared { node: "CompositorNodeImageCoordinates", input: false, idname: "NodeSocketIntVector2D", id: "Pixel", name: "Pixel" },
+    Declared { node: "ShaderNodeVectorMath", input: true, idname: "NodeSocketVector", id: "Vector", name: "Vector", min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeVectorMath", input: true, idname: "NodeSocketVector", id: "Vector_001", name: "Vector", min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeVectorMath", input: true, idname: "NodeSocketVector", id: "Vector_002", name: "Vector", min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeVectorMath", input: true, idname: "NodeSocketFloat", id: "Scale", name: "Scale", value: 1.0, min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeVectorMath", input: false, idname: "NodeSocketVector", id: "Vector", name: "Vector" },
+    Declared { node: "ShaderNodeVectorMath", input: false, idname: "NodeSocketFloat", id: "Value", name: "Value" },
+    Declared { node: "ShaderNodeMath", input: true, idname: "NodeSocketFloat", id: "Value", name: "Value", value: 0.5, min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeMath", input: true, idname: "NodeSocketFloat", id: "Value_001", name: "Value", value: 0.5, min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeMath", input: true, idname: "NodeSocketFloat", id: "Value_002", name: "Value", value: 0.5, min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeMath", input: false, idname: "NodeSocketFloat", id: "Value", name: "Value" },
+    Declared { node: "ShaderNodeClamp", input: true, idname: "NodeSocketFloat", id: "Value", name: "Value", value: 1.0 },
+    Declared { node: "ShaderNodeClamp", input: true, idname: "NodeSocketFloat", id: "Min", name: "Min", min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeClamp", input: true, idname: "NodeSocketFloat", id: "Max", name: "Max", value: 1.0, min: -10000.0, max: 10000.0 },
+    Declared { node: "ShaderNodeClamp", input: false, idname: "NodeSocketFloat", id: "Result", name: "Result" },
+    Declared { node: "GeometryNodeSetCurveRadius", input: true, idname: "NodeSocketGeometry", id: "Curve", name: "Curve" },
+    Declared { node: "GeometryNodeSetCurveRadius", input: true, idname: "NodeSocketBool", id: "Selection", name: "Selection", value: 1.0, hide: true },
+    Declared { node: "GeometryNodeSetCurveRadius", input: true, idname: "NodeSocketFloatDistance", id: "Radius", name: "Radius", value: 0.005, min: 0.0 },
+    Declared { node: "GeometryNodeSetCurveRadius", input: false, idname: "NodeSocketGeometry", id: "Curve", name: "Curve" },
+    Declared { node: "GeometryNodeInputNamedLayerSelection", input: true, idname: "NodeSocketString", id: "Name", name: "Name" },
+    Declared { node: "GeometryNodeInputNamedLayerSelection", input: false, idname: "NodeSocketBool", id: "Selection", name: "Selection" },
+    Declared { node: "GeometryNodeInputRadius", input: false, idname: "NodeSocketFloat", id: "Radius", name: "Radius", value: 1.0, min: 0.0 },
+    Declared { node: "NodeGroupInput", input: false, idname: "NodeSocketVirtual", id: "__extend__", name: "" },
+    Declared { node: "NodeGroupOutput", input: true, idname: "NodeSocketVirtual", id: "__extend__", name: "" },
+]
+
+/// `node_add_node`: a new node with all sockets of its type.
+priv fn declared_node(mut f: File, tree: At, idname: str) -> At fails { BlendError } {
+    let n = add_node(mut f, tree, idname)?
+    f.set_int(n, "ui_order", nodes(f, tree)?.len().to_i64())?
+    for i in 0..DECLARED.len() {
+        if DECLARED[i].node != idname { continue }
+        let d = DECLARED[i].clone()
+        let s = ensure_socket(mut f, n, if d.input { "inputs" } else { "outputs" }, d.idname, d.id, d.name)?
+        put_bits(mut f, s, "flag", d.hide, SOCK_HIDE_VALUE)?
+        let .Some(v) = f.follow(s, "default_value")? else { continue }
+        match f.name_at(v) {
+            "bNodeSocketValueFloat" => { f.set_float(v, "value", d.value)?; f.set_float(v, "min", d.min)?; f.set_float(v, "max", d.max)? }
+            "bNodeSocketValueVector" => {
+                for k in 0u64..3 { f.set_float(v, "value[$k]", d.value)? }
+                f.set_float(v, "min", d.min)?
+                f.set_float(v, "max", d.max)?
+            }
+            "bNodeSocketValueRGBA" => f.set_floats(v, "value", if d.input { [d.value, d.value, d.value, if d.value == 0.0 { 0.0 } else { 1.0 }] } else { [0.0, 0.0, 0.0, 0.0] })?,
+            "bNodeSocketValueMenu" | "bNodeSocketValueBoolean" => f.set_int(v, "value", d.value.to_i64())?,
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Places a new node in the same frame as another, and at `dx` and `dy` from it.
+priv fn put_beside(mut f: File, node: At, beside: At, dx: f32, dy: f32) fails { BlendError } {
+    f.copy_field(beside, "parent", node, "parent")?
+    f.set_floats(node, "location", [(single(f, beside, "location[0]")? + dx).to_f64(), (single(f, beside, "location[1]")? + dy).to_f64()])?
+}
+
+/// Both ends of a link. None when one of them is missing, as in a damaged file.
+@derive(Copy)
+priv struct Ends { from_node: At, from: At, to_node: At, to: At }
+
+priv fn ends(f: File, link: At) -> Option<Ends> fails { BlendError } {
+    let a = f.follow(link, "fromnode")?
+    let b = f.follow(link, "fromsock")?
+    let c = f.follow(link, "tonode")?
+    let d = f.follow(link, "tosock")?
+    let .Some(from_node) = a else { return .None }
+    let .Some(from) = b else { return .None }
+    let .Some(to_node) = c else { return .None }
+    let .Some(to) = d else { return .None }
+    if f.name_at(from_node) != "bNode" || f.name_at(to_node) != "bNode" || f.name_at(from) != "bNodeSocket" || f.name_at(to) != "bNodeSocket" { return .None }
+    .Some(Ends { from_node, from, to_node, to })
+}
+
+/// The links of a tree from last to first, as `items_reversed_mutable`: what is added meanwhile is not met.
+priv fn links_reversed(f: File, tree: At) -> Vec<At> fails { BlendError } {
+    let all = f.list(tree, "links")?
+    [all[all.len() - 1 - i] for i in 0..all.len()]
+}
+
+/// The last link into the input of a node, by its identifier.
+priv fn link_to(f: File, tree: At, node: At, identifier: str) -> Option<At> fails { BlendError } {
+    let found: Option<At> = .None
+    for l in f.list(tree, "links")? {
+        if !leads_to(f, l, "tonode", node)? { continue }
+        if f.follow(l, "tosock")? is .Some(s) && f.text(s, "identifier")? == identifier { found = .Some(l) }
+    }
+    found
+}
+
+/// `version_socket_update_is_used`
+priv fn count_links(mut f: File, tree: At) fails { BlendError } {
+    for n in nodes(f, tree)? {
+        for side in ["inputs", "outputs"] { for s in f.list(n, side)? { clear_bits(mut f, s, "flag", SOCK_IS_LINKED)? } }
+    }
+    for l in f.list(tree, "links")? {
+        for end in ["fromsock", "tosock"] { if f.follow(l, end)? is .Some(s) { set_bits(mut f, s, "flag", SOCK_IS_LINKED)? } }
+    }
+}
+
+/// `node_remove_socket`: with its links.
+priv fn remove_socket(mut f: File, tree: At, node: At, side: str, s: At) fails { BlendError } {
+    for l in f.list(tree, "links")? {
+        if leads_to(f, l, "fromsock", s)? || leads_to(f, l, "tosock", s)? { remove_link(mut f, tree, l)? }
+    }
+    f.unlink(node, side, s)?
+    drop_data(mut f, s, "default_value")?
+    f.remove(s.block)?
+}
+
+// Cycles keeps its settings among the custom properties.
+
+/// `version_cycles_properties_from_ID`
+priv fn cycles_settings(f: File, id: At) -> Option<At> fails { BlendError } {
+    let field = if f.address(id, "id.system_properties")? != 0 { "id.system_properties" } else { "id.properties" }
+    let .Some(group) = f.follow(id, field)? else { return .None }
+    typed_property(f, group, "cycles", IDP_GROUP)?
+}
+
+/// `version_cycles_property_int_set`
+priv fn set_cycles_int(mut f: File, group: At, name: str, x: i64) fails { BlendError } {
+    if typed_property(f, group, name, IDP_INT)? is .Some(p) { f.set_int(p, "data.val", x)?; return }
+    let p = new_int(mut f, group.block, name, x)?
+    let _ = add_to_group(mut f, group, p)?
+}
+
+/// `BKE_render_resolution` with the crop.
+priv fn render_size(f: File, scene: At) -> (i64, i64) fails { BlendError } {
+    let size = f.int(scene, "r.size")?
+    let w = f.int(scene, "r.xsch")? * size / 100
+    let h = f.int(scene, "r.ysch")? * size / 100
+    let mode = f.int(scene, "r.mode")?
+    if mode & R_BORDER == 0 || mode & R_CROP == 0 { return (w, h) }
+    let across = (single(f, scene, "r.border.xmax")? * w.to_f32()).to_i64() - (single(f, scene, "r.border.xmin")? * w.to_f32()).to_i64()
+    let up = (single(f, scene, "r.border.ymax")? * h.to_f32()).to_i64() - (single(f, scene, "r.border.ymin")? * h.to_f32()).to_i64()
+    (across, up)
+}
