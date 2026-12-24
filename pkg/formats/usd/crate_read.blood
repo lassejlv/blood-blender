@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The binary form of a layer, `usdc`. Follows OpenUSD 26.08: pxr/usd/sdf/crateFile.cpp, crateFile.h,
+// crateValueInliners.h and crateData.cpp.
+
+namespace formats.usd
+
+const ARRAY: u64 = 0x8000_0000_0000_0000
+const INLINED: u64 = 0x4000_0000_0000_0000
+const COMPRESSED: u64 = 0x2000_0000_0000_0000
+const ARRAY_EDIT: u64 = 0x1000_0000_0000_0000
+const PAYLOAD: u64 = 0xffff_ffff_ffff
+/// Ends a run in the field sets.
+const NO_FIELD: u32 = 0xffff_ffff
+/// How deep values may sit in values, and prims in prims.
+const DEEPEST_VALUE: u64 = 64
+const DEEPEST_PATH: u64 = 1000
+
+pub fn is_crate(d: [u8]) -> bool { std.bytes.starts_with(d, b"PXR-USDC") }
+
+struct Crate {
+    /// 0.8.0 is 0x000800.
+    version: u32
+    tokens: Vec<str> = []
+    /// Tokens the strings are.
+    strings: Vec<u32> = []
+    paths: Vec<str> = []
+    /// Place in `Layer.values` of what was read already, by its rep.
+    seen: std.Map<u64, u32> = std.Map.new()
+    /// Bytes of the file that may still be read as values. Reps can name the same bytes over and over.
+    left: u64
+}
+
+priv fn broken(at: u64, why: str) -> formats.Bad { formats.bad("USD", at, why) }
+
+@inline
+priv fn need(d: [u8], at: u64, n: u64) fails { formats.Bad } {
+    if at > d.len() || n > d.len() - at { fail broken(at, "the file ends early") }
+}
+
+@inline
+priv fn get32(d: [u8], mut at: u64) -> u32 fails { formats.Bad } {
+    need(d, at, 4)?
+    let x = std.bytes.load_u32_le(d, at)
+    at += 4
+    x
+}
+
+@inline
+priv fn get64(d: [u8], mut at: u64) -> u64 fails { formats.Bad } {
+    need(d, at, 8)?
+    let x = std.bytes.load_u64_le(d, at)
+    at += 8
+    x
+}
+
+/// A count of things that take at least `least` bytes each.
+priv fn count_at(d: [u8], mut at: u64, least: u64) -> u64 fails { formats.Bad } {
+    let start = at
+    let n = get64(d, mut at)?
+    if n > (d.len() - at) / least { fail broken(start, "a count of $n does not fit in the file") }
+    n
+}
+
+/// A block with its size in front.
+priv fn sized(d: [u8], mut at: u64) -> (u64, u64) fails { formats.Bad } {
+    let size = get64(d, mut at)?
+    need(d, at, size)?
+    let from = at
+    at += size
+    (from, at)
+}
+
+priv fn packed_ints(d: [u8], mut at: u64, count: u64) -> Vec<i32> fails { formats.Bad } {
+    let (from, to) = sized(d, mut at)?
+    let .Some(v) = unpack_ints(d[from..to], count) else { fail broken(from, "packed integers are damaged") }
+    v
+}
+
+/// Reads a crate file of any version since 0.0.1.
+pub fn read_crate(d: [u8]) -> Layer fails { formats.Bad } {
+    if !is_crate(d) || d.len() < 88 { fail broken(0, "not a USD crate file") }
+    let version = d[8].to_u32() << 16 | d[9].to_u32() << 8 | d[10].to_u32()
+    if version == 0 || d[8] != 0 { fail broken(8, "crate version ${d[8]}.${d[9]}.${d[10]} is not known") }
+    let l = Layer {}
+    if d[9] > 15 { l.warn("crate version 0.${d[9]}.${d[10]} is newer than 0.15.0") }
+    let sections = table_of_contents(d)?
+    let c = Crate { version, left: d.len() * 16 + 65_536 }
+    c.tokens = read_tokens(d, section(sections, "TOKENS")?, version)?
+    let at = section(sections, "STRINGS")?
+    let n = count_at(d, mut at, 4)?
+    for _ in 0..n { c.strings.push(get32(d, mut at)?) }
+    let (names, reps) = read_fields(d, section(sections, "FIELDS")?, version)?
+    let sets = read_field_sets(d, section(sections, "FIELDSETS")?, version)?
+    c.paths = read_paths(d, section(sections, "PATHS")?, c)?
+    read_specs(d, section(sections, "SPECS")?, mut c, names, reps, sets, mut l)?
+    l
+}
+
+struct Section { name: str, start: u64 }
+
+priv fn table_of_contents(d: [u8]) -> Vec<Section> fails { formats.Bad } {
+    let at = std.bytes.load_u64_le(d, 16)
+    let n = count_at(d, mut at, 32)?
+    let out: Vec<Section> = []
+    for _ in 0..n {
+        let end: u64 = 0
+        while end < 16 && d[at + end] != 0 { end += 1 }
+        out.push(Section { name: formats.text_of(d[at..at + end]), start: std.bytes.load_u64_le(d, at + 16) })
+        at += 32
+    }
+    out
+}
+
+priv fn section(list: [Section], name: str) -> u64 fails { formats.Bad } {
+    for s in list { if s.name == name { return s.start } }
+    fail broken(0, "the file has no section $name")
+}
+
+priv fn read_tokens(d: [u8], from: u64, version: u32) -> Vec<str> fails { formats.Bad } {
+    let at = from
+    let count = get64(d, mut at)?
+    let size = get64(d, mut at)?
+    if version < 0x000400 {
+        need(d, at, size)?
+        return split_tokens(d[at..at + size], count, from)?
+    }
+    let (a, b) = sized(d, mut at)?
+    let .Some(raw) = unpack(d[a..b], size) else { fail broken(a, "packed tokens are damaged") }
+    split_tokens(raw, count, from)?
+}
+
+priv fn split_tokens(raw: [u8], count: u64, from: u64) -> Vec<str> fails { formats.Bad } {
+    if count > raw.len() { fail broken(from, "the file has fewer than $count tokens") }
+    let out: Vec<str> = Vec.with_capacity(count)
+    let at: u64 = 0
+    while at < raw.len() && out.len() < count {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 0)
+        out.push(formats.text_of(raw[at..end]))
+        at = end + 1
+    }
+    if out.len() != count { fail broken(from, "the file has ${out.len()} tokens, not $count") }
+    out
+}
+
+/// The name of every field, as a token, and its value.
+priv fn read_fields(d: [u8], from: u64, version: u32) -> (Vec<u32>, Vec<u64>) fails { formats.Bad } {
+    let at = from
+    let names: Vec<u32> = []
+    let reps: Vec<u64> = []
+    if version < 0x000400 {
+        let n = count_at(d, mut at, 16)?
+        for i in 0..n {
+            names.push(std.bytes.load_u32_le(d, at + i * 16 + 4))
+            reps.push(std.bytes.load_u64_le(d, at + i * 16 + 8))
+        }
+        return (move names, move reps)
+    }
+    let n = get64(d, mut at)?
+    names = [x.to_u32() for x in packed_ints(d, mut at, n)?]
+    let (a, b) = sized(d, mut at)?
+    let .Some(raw) = unpack(d[a..b], n * 8) else { fail broken(a, "packed values are damaged") }
+    if raw.len() != n * 8 { fail broken(a, "packed values are damaged") }
+    for i in 0..n { reps.push(std.bytes.load_u64_le(raw, i * 8)) }
+    (move names, move reps)
+}
+
+priv fn read_field_sets(d: [u8], from: u64, version: u32) -> Vec<u32> fails { formats.Bad } {
+    let at = from
+    let out: Vec<u32> = []
+    if version < 0x000400 {
+        let n = count_at(d, mut at, 4)?
+        for _ in 0..n { out.push(get32(d, mut at)?) }
+    } else {
+        let n = get64(d, mut at)?
+        out = [x.to_u32() for x in packed_ints(d, mut at, n)?]
+    }
+    out
+}
+
+@derive(Copy)
+struct Step { path: u32, token: u32, property: bool, child: bool, sibling: Option<u64> }
+
+/// Builds the paths from their tree. A step names its token, whether a child follows it and where its
+/// sibling is.
+priv fn read_paths(d: [u8], from: u64, c: Crate) -> Vec<str> fails { formats.Bad } {
+    let at = from
+    let n = get64(d, mut at)?
+    // A step is two bits at least, before LZ4.
+    if n / 1024 > d.len() { fail broken(from, "$n paths do not fit in the file") }
+    let steps: Vec<Step> = []
+    let old = c.version < 0x000400
+    if !old {
+        let count = get64(d, mut at)?
+        let places = packed_ints(d, mut at, count)?
+        let tokens = packed_ints(d, mut at, count)?
+        let jumps = packed_ints(d, mut at, count)?
+        for i in 0..count {
+            let jump = jumps[i].to_i64()
+            steps.push(Step {
+                path: places[i].to_u32(), token: tokens[i].to_i64().abs().to_u32(), property: tokens[i] < 0, child: jump > 0 || jump == -1,
+                sibling: if jump > 0 { .Some(i + jump.to_u64()) } else if jump == 0 { .Some(i + 1) } else { .None },
+            })
+        }
+    }
+    let out: Vec<str> = Vec.filled(n, "")
+    let made: u64 = 0
+    let total: u64 = 0
+    // Where siblings wait, with their parent and their depth.
+    let waiting: Vec<(u64, u32, u64)> = [(if old { at } else { 0 }, NO_FIELD, 0)]
+    while waiting.try_pop() is .Some(w) {
+        let (here, parent, depth) = w
+        loop {
+            let next = here
+            let s = if old { old_step(d, mut next, c.version)? } else {
+                if here >= steps.len() { fail broken(from, "the tree of paths is damaged") }
+                next = here + 1
+                steps[here]
+            }
+            made += 1
+            if made > n || s.path.to_u64() >= n || !out[s.path.to_u64()].is_empty() { fail broken(from, "the tree of paths is damaged") }
+            let own = if parent == NO_FIELD { "/" } else {
+                if s.token.to_u64() >= c.tokens.len() { fail broken(from, "a path names a token that is not there") }
+                let up: view str = out[parent.to_u64()]
+                if s.property { "$up.${c.tokens[s.token.to_u64()]}" } else { element_path(up, c.tokens[s.token.to_u64()]) }
+            }
+            total += own.len()
+            if depth > DEEPEST_PATH || total > d.len() * 4096 { fail broken(from, "the paths are too deep") }
+            out[s.path.to_u64()] = move own
+            if parent == NO_FIELD && s.sibling is .Some(_) { fail broken(from, "the tree of paths has two roots") }
+            if s.child {
+                if s.sibling is .Some(x) { waiting.push((x, parent, depth)) }
+                parent = s.path
+                depth += 1
+            } else {
+                let .Some(x) = s.sibling else { break }
+                if !old { next = x }
+            }
+            here = next
+        }
+    }
+    out
+}
+
+/// Joins a prim, a variant selection or a target to the path above it.
+priv fn element_path(up: str, element: str) -> str {
+    if element.starts_with("{") || element.starts_with("[") || element.starts_with(".") { return "$up$element" }
+    child_path(up, element)
+}
+
+/// One step of the tree in files before 0.4.0. `sibling` is only a place when there is a child too.
+priv fn old_step(d: [u8], mut at: u64, version: u32) -> Step fails { formats.Bad } {
+    if version == 1 { at += 4 }
+    need(d, at, 12)?
+    let bits = d[at + 8]
+    let s = Step {
+        path: std.bytes.load_u32_le(d, at), token: std.bytes.load_u32_le(d, at + 4), property: bits & 4 != 0, child: bits & 1 != 0,
+        sibling: if bits & 2 != 0 { .Some(0) } else { .None },
+    }
+    at += 12
+    if s.child && s.sibling is .Some(_) { s.sibling = .Some(get64(d, mut at)?) }
+    s
+}
+
+priv fn read_specs(d: [u8], from: u64, mut c: Crate, names: [u32], reps: [u64], sets: [u32], mut l: Layer) fails { formats.Bad } {
+    let at = from
+    let paths: Vec<i32> = []
+    let starts: Vec<i32> = []
+    let types: Vec<i32> = []
+    if c.version < 0x000400 {
+        let old = c.version == 1
+        let n = count_at(d, mut at, if old { 16 } else { 12 })?
+        for _ in 0..n {
+            if old { at += 4 }
+            paths.push(std.bytes.load_i32_le(d, at))
+            starts.push(std.bytes.load_i32_le(d, at + 4))
+            types.push(std.bytes.load_i32_le(d, at + 8))
+            at += 12
+        }
+    } else {
+        let n = get64(d, mut at)?
+        paths = packed_ints(d, mut at, n)?
+        starts = packed_ints(d, mut at, n)?
+        types = packed_ints(d, mut at, n)?
+    }
+    // Many specs share a run of fields, which a damaged file could make as long as it likes.
+    let fields: u64 = 0
+    for i in 0..paths.len() {
+        let p = paths[i].to_u32().to_u64()
+        if p >= c.paths.len() || c.paths[p].is_empty() { fail broken(from, "spec $i has no path") }
+        let .Some(kind) = spec_kind(types[i].to_u32()) else {
+            l.warn("${c.paths[p]}: a spec of type ${types[i]} is left out")
+            continue
+        }
+        if l.find(c.paths[p]) is .Some(_) {
+            l.warn("${c.paths[p]} is there twice, the second is left out")
+            continue
+        }
+        let spec = l.add(c.paths[p], kind)
+        let k = starts[i].to_u32().to_u64()
+        while k < sets.len() && sets[k] != NO_FIELD {
+            let f = sets[k].to_u64()
+            k += 1
+            fields += 1
+            if f >= names.len() || names[f].to_u64() >= c.tokens.len() { fail broken(from, "a field is not in the file") }
+            if fields > d.len() * 64 { fail broken(from, "more fields than the file can hold") }
+            let v = value_of(d, mut c, reps[f], mut l)?
+            l.specs[spec].fields.push(Field { name: c.tokens[names[f].to_u64()].clone(), value: v })
+        }
+    }
+    if l.find("/") is .None { let _ = l.add("/", .Root) }
+}
+
+/// The place of a value in the layer, reading it the first time.
+priv fn value_of(d: [u8], mut c: Crate, rep: u64, mut l: Layer) -> u32 fails { formats.Bad } {
+    if c.seen.lookup(rep) is .Some(i) { return i }
+    let v = if (rep >> 48).to_u8() == 46 { read_samples(d, mut c, rep & PAYLOAD, mut l)? } else { read_value(d, mut c, rep, 0, mut l.warnings)? }
+    let at = l.values.len().to_u32()
+    l.values.push(move v)
+    c.seen.insert(rep, at)
+    at
+}
+
+priv fn read_samples(d: [u8], mut c: Crate, from: u64, mut l: Layer) -> Value fails { formats.Bad } {
+    let at = jump(d, from)?
+    let times = get64(d, mut at)?
+    let t = read_value(d, mut c, times, 0, mut l.warnings)?
+    let values = jump(d, at)?
+    let n = count_at(d, mut values, 8)?
+    spend(mut c, n * 8, from)?
+    let list = t.doubles() ?? []
+    let reps: Vec<u32> = []
+    for i in 0..std.num.min(n, list.len()) {
+        let rep = std.bytes.load_u64_le(d, values + i * 8)
+        if (rep >> 48).to_u8() == 46 { fail broken(from, "time samples inside of time samples") }
+        reps.push(value_of(d, mut c, rep, mut l)?)
+    }
+    list.truncate(reps.len())
+    .Samples { times: list, values: reps }
+}
+
+/// Values that hold values say how far away the rest of them is.
+priv fn jump(d: [u8], from: u64) -> u64 fails { formats.Bad } {
+    let at = from
+    let far = get64(d, mut at)?
+    if far > d.len() { fail broken(from, "a value lies outside of the file") }
+    from + far
+}
+
+priv fn spend(mut c: Crate, bytes: u64, at: u64) fails { formats.Bad } {
+    if bytes > c.left { fail broken(at, "the values are larger than the file") }
+    c.left -= bytes
+}
+
+priv fn string_at(c: Crate, i: u32) -> str {
+    if i.to_u64() >= c.strings.len() { return "" }
+    token_at(c, c.strings[i.to_u64()])
+}
+
+priv fn token_at(c: Crate, i: u32) -> str { if i.to_u64() < c.tokens.len() { c.tokens[i.to_u64()].clone() } else { "" } }
+
+priv fn path_at(c: Crate, i: u32) -> str { if i.to_u64() < c.paths.len() { c.paths[i.to_u64()].clone() } else { "" } }
+
+priv fn read_value(d: [u8], mut c: Crate, rep: u64, depth: u64, mut warnings: Vec<str>) -> Value fails { formats.Bad } {
+    let code = (rep >> 48).to_u8()
+    let at = rep & PAYLOAD
+    let small = rep.to_u32()
+    if rep & ARRAY_EDIT != 0 {
+        if warnings.len() < 100 { warnings.push("an array edit is left out") }
+        return .Block
+    }
+    if kind_of_code(code) is .Some(kind) {
+        if rep & ARRAY != 0 { return read_array(d, mut c, kind, rep)? }
+        return read_single(d, mut c, kind, rep)?
+    }
+    match code {
+        31 => {
+            if rep & INLINED != 0 { return .Dictionary([]) }
+            .Dictionary(read_dictionary(d, mut c, mut at, depth, mut warnings)?)
+        },
+        32 => .TokenList(read_words_op(d, mut c, mut at, 1)?),
+        33 => .StringList(read_words_op(d, mut c, mut at, 0)?),
+        34 => .PathList(read_words_op(d, mut c, mut at, 2)?),
+        35 => .References(read_references(d, mut c, mut at, true, depth, mut warnings)?),
+        36 | 37 | 38 | 39 => {
+            let kind: Kind = match code { 36 => .Int, 37 => .Int64, 38 => .UInt, _ => .UInt64 }
+            .IntList { kind, list: read_ints_op(d, mut c, mut at, kind.scalar().size())? }
+        },
+        40 => .Paths(read_words(d, mut c, mut at, 2)?),
+        41 => .Tokens(read_words(d, mut c, mut at, 1)?),
+        42 => .Specifier(small.to_u8()),
+        43 => .Permission(small.to_u8()),
+        44 => .Variability(if small == 2 { 1 } else { small.to_u8() }),
+        45 => {
+            let n = count_at(d, mut at, 8)?
+            spend(mut c, n * 8, at)?
+            let list: Vec<Entry> = []
+            for _ in 0..n {
+                let name = string_at(c, get32(d, mut at)?)
+                list.push(Entry { name, value: text(string_at(c, get32(d, mut at)?)) })
+            }
+            .Variants(move list)
+        },
+        47 => .Payload(read_reference(d, mut c, mut at, false, depth, mut warnings)?),
+        48 => {
+            let n = count_at(d, mut at, 8)?
+            spend(mut c, n * 8, at)?
+            .Doubles([std.f64.from_bits(std.bytes.load_u64_le(d, at + i * 8)) for i in 0..n])
+        },
+        49 => {
+            let n = count_at(d, mut at, 16)?
+            spend(mut c, n * 16, at)?
+            let list: Vec<Offset> = []
+            for _ in 0..n { list.push(read_offset(d, mut at)?) }
+            .Offsets(move list)
+        },
+        50 => .Strings(read_words(d, mut c, mut at, 0)?),
+        51 => .Block,
+        52 | 53 => .Unregistered([read_inner(d, mut c, mut at, depth, mut warnings)?]),
+        55 => .Payloads(read_references(d, mut c, mut at, false, depth, mut warnings)?),
+        58 => {
+            let n = count_at(d, mut at, 8)?
+            spend(mut c, n * 8, at)?
+            let list: Vec<(str, str)> = []
+            for _ in 0..n {
+                let from = path_at(c, get32(d, mut at)?)
+                list.push((move from, path_at(c, get32(d, mut at)?)))
+            }
+            .Relocates(move list)
+        },
+        59 => {
+            let n = count_at(d, mut at, 1)?
+            spend(mut c, n, at)?
+            .Spline([x for x in d[at..at + n]])
+        },
+        60 => .AnimationBlock,
+        _ => {
+            if warnings.len() < 100 { warnings.push("a value of type $code is left out") }
+            .Unknown(code)
+        },
+    }
+}
+
+/// A value inside of another: how far its rep is, then the rep.
+priv fn read_inner(d: [u8], mut c: Crate, mut at: u64, depth: u64, mut warnings: Vec<str>) -> Value fails { formats.Bad } {
+    if depth >= DEEPEST_VALUE { fail broken(at, "values are nested too deep") }
+    at = jump(d, at)?
+    let rep = get64(d, mut at)?
+    spend(mut c, 16, at)?
+    if (rep >> 48).to_u8() == 46 { return .Unknown(46) }
+    read_value(d, mut c, rep, depth + 1, mut warnings)?
+}
+
+priv fn read_dictionary(d: [u8], mut c: Crate, mut at: u64, depth: u64, mut warnings: Vec<str>) -> Vec<Entry> fails { formats.Bad } {
+    let n = count_at(d, mut at, 20)?
+    let out: Vec<Entry> = []
+    for _ in 0..n {
+        let name = string_at(c, get32(d, mut at)?)
+        out.push(Entry { name, value: read_inner(d, mut c, mut at, depth, mut warnings)? })
+    }
+    out
+}
+
+/// `from` says what the numbers mean: 0 strings, 1 tokens, 2 paths.
+priv fn read_words(d: [u8], mut c: Crate, mut at: u64, from: u8) -> Vec<str> fails { formats.Bad } {
+    let n = count_at(d, mut at, 4)?
+    spend(mut c, n * 24, at)?
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = std.bytes.load_u32_le(d, at + i * 4)
+        let word = if from == 0 { string_at(c, x) } else if from == 1 { token_at(c, x) } else { path_at(c, x) }
+        if word.len() > 24 { spend(mut c, word.len(), at)? }
+        out.push(move word)
+    }
+    at += n * 4
+    out
+}
+
+priv fn read_words_op(d: [u8], mut c: Crate, mut at: u64, from: u8) -> ListOp<str> fails { formats.Bad } {
+    need(d, at, 1)?
+    let bits = d[at]
+    at += 1
+    let op: ListOp<str> = ListOp { is_explicit: bits & 1 != 0 }
+    if bits & 2 != 0 { op.items = read_words(d, mut c, mut at, from)? }
+    if bits & 4 != 0 { op.added = read_words(d, mut c, mut at, from)? }
+    if bits & 32 != 0 { op.prepended = read_words(d, mut c, mut at, from)? }
+    if bits & 64 != 0 { op.appended = read_words(d, mut c, mut at, from)? }
+    if bits & 8 != 0 { op.deleted = read_words(d, mut c, mut at, from)? }
+    if bits & 16 != 0 { op.ordered = read_words(d, mut c, mut at, from)? }
+    op
+}
+
+priv fn read_ints_list(d: [u8], mut c: Crate, mut at: u64, size: u64) -> Vec<i64> fails { formats.Bad } {
+    let n = count_at(d, mut at, size)?
+    spend(mut c, n * 8, at)?
+    let out: Vec<i64> = [if size == 4 { std.bytes.load_i32_le(d, at + i * 4).to_i64() } else { std.bytes.load_i64_le(d, at + i * 8) } for i in 0..n]
+    at += n * size
+    out
+}
+
+priv fn read_ints_op(d: [u8], mut c: Crate, mut at: u64, size: u64) -> ListOp<i64> fails { formats.Bad } {
+    need(d, at, 1)?
+    let bits = d[at]
+    at += 1
+    let op: ListOp<i64> = ListOp { is_explicit: bits & 1 != 0 }
+    if bits & 2 != 0 { op.items = read_ints_list(d, mut c, mut at, size)? }
+    if bits & 4 != 0 { op.added = read_ints_list(d, mut c, mut at, size)? }
+    if bits & 32 != 0 { op.prepended = read_ints_list(d, mut c, mut at, size)? }
+    if bits & 64 != 0 { op.appended = read_ints_list(d, mut c, mut at, size)? }
+    if bits & 8 != 0 { op.deleted = read_ints_list(d, mut c, mut at, size)? }
+    if bits & 16 != 0 { op.ordered = read_ints_list(d, mut c, mut at, size)? }
+    op
+}
+
+priv fn read_offset(d: [u8], mut at: u64) -> Offset fails { formats.Bad } {
+    let offset = std.f64.from_bits(get64(d, mut at)?)
+    Offset { offset, scale: std.f64.from_bits(get64(d, mut at)?) }
+}
+
+/// A reference, or a payload, which has no data and before 0.8.0 no offset.
+priv fn read_reference(d: [u8], mut c: Crate, mut at: u64, whole: bool, depth: u64, mut warnings: Vec<str>) -> Reference fails { formats.Bad } {
+    let r = Reference {}
+    r.asset = string_at(c, get32(d, mut at)?)
+    r.path = path_at(c, get32(d, mut at)?)
+    if whole || c.version >= 0x000800 { r.offset = read_offset(d, mut at)? }
+    if whole { r.data = read_dictionary(d, mut c, mut at, depth, mut warnings)? }
+    r
+}
+
+priv fn read_reference_list(d: [u8], mut c: Crate, mut at: u64, whole: bool, depth: u64, mut warnings: Vec<str>) -> Vec<Reference> fails { formats.Bad } {
+    let n = count_at(d, mut at, 8)?
+    spend(mut c, n * 32, at)?
+    let out: Vec<Reference> = []
+    for _ in 0..n { out.push(read_reference(d, mut c, mut at, whole, depth, mut warnings)?) }
+    out
+}
+
+priv fn read_references(d: [u8], mut c: Crate, mut at: u64, whole: bool, depth: u64, mut warnings: Vec<str>) -> ListOp<Reference> fails { formats.Bad } {
+    need(d, at, 1)?
+    let bits = d[at]
+    at += 1
+    let op: ListOp<Reference> = ListOp { is_explicit: bits & 1 != 0 }
+    if bits & 2 != 0 { op.items = read_reference_list(d, mut c, mut at, whole, depth, mut warnings)? }
+    if bits & 4 != 0 { op.added = read_reference_list(d, mut c, mut at, whole, depth, mut warnings)? }
+    if bits & 32 != 0 { op.prepended = read_reference_list(d, mut c, mut at, whole, depth, mut warnings)? }
+    if bits & 64 != 0 { op.appended = read_reference_list(d, mut c, mut at, whole, depth, mut warnings)? }
+    if bits & 8 != 0 { op.deleted = read_reference_list(d, mut c, mut at, whole, depth, mut warnings)? }
+    if bits & 16 != 0 { op.ordered = read_reference_list(d, mut c, mut at, whole, depth, mut warnings)? }
+    op
+}
+
+/// One element: small ones sit in the rep itself.
+priv fn read_single(d: [u8], mut c: Crate, kind: Kind, rep: u64) -> Value fails { formats.Bad } {
+    let small = rep.to_u32()
+    let at = rep & PAYLOAD
+    let scalar = kind.scalar()
+    let width = kind.width()
+    if scalar == .Word {
+        let word = match kind {
+            .String => string_at(c, small),
+            .PathExpression => string_at(c, get32(d, mut at)?),
+            _ => token_at(c, small),
+        }
+        return .Word { kind, array: false, items: [move word] }
+    }
+    let size = scalar.size() * width
+    if size <= 4 || (rep & INLINED != 0 && width == 1) {
+        let data: Numbers = match scalar {
+            .Bool => .Byte([if small & 255 == 0 { 0 } else { 1 }]),
+            .U8 => .Byte([small.to_u8()]),
+            .I32 | .U32 => .I32([small.to_i32()]),
+            .I64 => .I64([small.to_i32().to_i64()]),
+            .U64 => .I64([small.to_i64()]),
+            .F16 => .F32([half_to_f32((small >> (16 * i).to_u32()).to_u16()) for i in 0..width]),
+            .F32 => .F32([std.f32.from_bits(small)]),
+            _ => .F64([std.f32.from_bits(small).to_f64()]),
+        }
+        return .Number { kind, array: false, data }
+    }
+    if rep & INLINED != 0 {
+        let rows = kind.rows()
+        let bytes: [i8; 4] = [small.to_u8().to_i8(), (small >> 8).to_u8().to_i8(), (small >> 16).to_u8().to_i8(), (small >> 24).to_u8().to_i8()]
+        let parts: Vec<f64> = if rows > 0 { [if i / rows == i % rows { bytes[i / rows].to_f64() } else { 0.0 } for i in 0..width] } else { [bytes[i].to_f64() for i in 0..width] }
+        let data: Numbers = match scalar {
+            .F64 => .F64(move parts),
+            .I32 | .U32 => .I32([x.to_i32() for x in parts]),
+            _ => .F32([x.to_f32() for x in parts]),
+        }
+        return .Number { kind, array: false, data }
+    }
+    need(d, at, size)?
+    spend(mut c, size, at)?
+    .Number { kind, array: false, data: numbers(d[at..at + size], scalar, width) }
+}
+
+/// Numbers one after the other.
+priv fn numbers(d: [u8], scalar: Scalar, n: u64) -> Numbers {
+    match scalar {
+        .Bool => .Byte([if x == 0 { 0 } else { 1 } for x in d]),
+        .I32 | .U32 | .Word => .I32([std.bytes.load_i32_le(d, i * 4) for i in 0..n]),
+        .I64 | .U64 => .I64([std.bytes.load_i64_le(d, i * 8) for i in 0..n]),
+        .F16 => .F32([half_to_f32(std.bytes.load_u16_le(d, i * 2)) for i in 0..n]),
+        .F32 => .F32([std.f32.from_bits(std.bytes.load_u32_le(d, i * 4)) for i in 0..n]),
+        .F64 => .F64([std.f64.from_bits(std.bytes.load_u64_le(d, i * 8)) for i in 0..n]),
+        .U8 => .Byte([x for x in d]),
+    }
+}
+
+priv fn read_array(d: [u8], mut c: Crate, kind: Kind, rep: u64) -> Value fails { formats.Bad } {
+    let scalar = kind.scalar()
+    let width = kind.width()
+    let at = rep & PAYLOAD
+    if at == 0 {
+        return if scalar == .Word { .Word { kind, array: true, items: [] } } else { .Number { kind, array: true, data: numbers([], scalar, 0) } }
+    }
+    if c.version < 0x000500 { at += 4 }
+    let count = if c.version < 0x000700 { get32(d, mut at)?.to_u64() } else { get64(d, mut at)? }
+    let packs = scalar is .I32 | .U32 | .I64 | .U64 | .F16 | .F32 | .F64
+    if rep & COMPRESSED != 0 && c.version >= 0x000500 && width == 1 && packs && count >= 16 {
+        return .Number { kind, array: true, data: read_packed(d, mut c, scalar, at, count)? }
+    }
+    let size = scalar.size() * width
+    if count > (d.len() - std.num.min(at, d.len())) / size { fail broken(at, "an array of $count is larger than the file") }
+    spend(mut c, count * size, at)?
+    if scalar == .Word {
+        let items: Vec<str> = Vec.with_capacity(count)
+        for i in 0..count {
+            let x = std.bytes.load_u32_le(d, at + i * 4)
+            let word = if kind == .Token { token_at(c, x) } else { string_at(c, x) }
+            if word.len() > 24 { spend(mut c, word.len(), at)? }
+            items.push(move word)
+        }
+        return .Word { kind, array: true, items }
+    }
+    .Number { kind, array: true, data: numbers(d[at..at + count * size], scalar, count * width) }
+}
+
+/// Integers as differences; floats as whole numbers (`i`) or as places in a table (`t`).
+priv fn read_packed(d: [u8], mut c: Crate, scalar: Scalar, from: u64, count: u64) -> Numbers fails { formats.Bad } {
+    let at = from
+    if scalar is .I32 | .U32 | .I64 | .U64 {
+        let (a, b) = sized(d, mut at)?
+        spend(mut c, b - a, at)?
+        if scalar is .I32 | .U32 {
+            let .Some(v) = unpack_ints(d[a..b], count) else { fail broken(a, "a packed array is damaged") }
+            return .I32(move v)
+        }
+        let .Some(v) = unpack_longs(d[a..b], count) else { fail broken(a, "a packed array is damaged") }
+        return .I64(move v)
+    }
+    need(d, at, 1)?
+    let how = d[at]
+    at += 1
+    if how == 'i' {
+        spend(mut c, std.num.min(count, d.len()), at)?
+        let v = packed_ints(d, mut at, count)?
+        return if scalar == .F64 { .F64([x.to_f64() for x in v]) } else { .F32([x.to_f32() for x in v]) }
+    }
+    if how != 't' { fail broken(from, "a packed array is damaged") }
+    let n = get32(d, mut at)?.to_u64()
+    let size = scalar.size()
+    need(d, at, n * size)?
+    spend(mut c, n * size + std.num.min(count, d.len()), at)?
+    let table = numbers(d[at..at + n * size], scalar, n)
+    at += n * size
+    let places = packed_ints(d, mut at, count)?
+    for p in places { if p.to_u32().to_u64() >= n { fail broken(from, "a packed array is damaged") } }
+    match table {
+        .F64(t) => .F64([t[p.to_u64()] for p in places]),
+        .F32(t) => .F32([t[p.to_u64()] for p in places]),
+        _ => fail broken(from, "a packed array is damaged"),
+    }
+}
+
+/// Half precision, as `GfHalf` turns into a float.
+pub fn half_to_f32(h: u16) -> f32 {
+    let sign = (h & 0x8000).to_u32() << 16
+    let exp = (h >> 10 & 31).to_u32()
+    let part = (h & 1023).to_u32()
+    if exp == 0 {
+        let x = part.to_f32() * std.f32.from_bits(0x3380_0000)
+        return if sign != 0 { -x } else { x }
+    }
+    if exp == 31 { return std.f32.from_bits(sign | 0x7f80_0000 | part << 13) }
+    std.f32.from_bits(sign | (exp + 112) << 23 | part << 13)
+}
+
+/// The nearest half, ties to even, as `GfHalf` rounds.
+pub fn f32_to_half(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let sign = (bits >> 16 & 0x8000).to_u16()
+    let a = bits & 0x7fff_ffff
+    if a >= 0x7f80_0000 {
+        if a == 0x7f80_0000 { return sign | 0x7c00 }
+        let part = (a >> 13 & 1023).to_u16()
+        return sign | 0x7c00 | (if part == 0 { 1 } else { part })
+    }
+    if a >= 0x477f_f000 { return sign | 0x7c00 }
+    if a < 0x3880_0000 {
+        // Below the normal range the steps are 2^-24.
+        let n = std.f32.round_ties_even(std.f32.from_bits(a) * 16_777_216.0)
+        return sign | n.to_u32().to_u16()
+    }
+    let r = a - 0x3800_0000
+    let half = r >> 13
+    let rest = r & 0x1fff
+    if rest > 0x1000 || (rest == 0x1000 && half & 1 == 1) { half += 1 }
+    sign | half.to_u16()
+}
+
+test "halves survive" {
+    let wrong: u64 = 0
+    for i in 0..65_536u32 {
+        let h = i.to_u16()
+        let x = half_to_f32(h)
+        if !x.is_nan() && f32_to_half(x) != h { wrong += 1 }
+    }
+    assert wrong == 0
+    assert f32_to_half(65_504.0) == 0x7bff && f32_to_half(65_520.0) == 0x7c00 && f32_to_half(0.1) == 0x2e66 && f32_to_half(1.000_488_3) == 0x3c00
+}
