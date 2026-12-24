@@ -77,6 +77,14 @@ def measure(case):
             b.multiplane_scrape_angle = case.get("angle", 0.0)
         if "elastic" in case:
             b.elastic_deform_type = case["elastic"]
+        if case["tool"] == "CLOTH":
+            b.cloth_mass = 1.0
+            b.cloth_deform_type = case["cloth"]
+            b.cloth_simulation_area_type = "GLOBAL"
+        if case["tool"] == "BOUNDARY":
+            b.boundary_deform_type = case["boundary"]
+        if case["tool"] == "POSE":
+            b.pose_smooth_iterations = case.get("iterations", 4)
         rv = c.region_data
         rv.view_rotation = (1, 0, 0, 0)
         rv.view_location = (0, 0, 0)
