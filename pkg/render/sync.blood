@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender intern/cycles/blender/{camera,light,mesh,object,sync}.cpp.
+
+namespace render
+
+priv fn affine(m: math.Mat4) -> trace.Affine {
+    trace.Affine.from_columns(m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate(), m.w_axis.truncate())
+}
+
+priv fn camera(c: core.Camera, world: trace.Affine, g: core.Depsgraph, r: core.RenderSettings) -> trace.Camera fails { ops.Error } {
+    if c.type is .Custom { fail .Failed("Custom cameras need an OSL shader") }
+    if r.resolution_percentage <= 0 || r.resolution_x <= 0 || r.resolution_y <= 0 || r.pixel_aspect_x <= 0.0 || r.pixel_aspect_y <= 0.0 {
+        fail .Failed("The image dimensions and pixel aspect must be positive")
+    }
+    let w = std.num.max(1u64, r.resolution_x.to_u64() * r.resolution_percentage.to_u64() / 100)
+    let h = std.num.max(1u64, r.resolution_y.to_u64() * r.resolution_percentage.to_u64() / 100)
+    if w > 65536 || h > 65536 || w * h > 16777216 { fail .Failed("Render exceeds the 16 megapixel working limit; reduce resolution percentage") }
+    let x = w.to_f32() * r.pixel_aspect_x
+    let y = h.to_f32() * r.pixel_aspect_y
+    let horizontal = if c.sensor_fit is .Auto { x > y } else { c.sensor_fit is .Horizontal }
+    let sensor = if c.sensor_fit is .Vertical { c.sensor_height } else { c.sensor_width }
+    let ratio = if horizontal { x / y } else { y / x }
+    let sx = if horizontal { ratio } else { 1.0 }
+    let sy = if horizontal { 1.0 } else { ratio }
+    let lens = trace.Lens.Perspective { fov: 2.0 * (0.5 * sensor * (1.0 / c.lens) * (1.0 / ratio)).atan() }
+    let right = trace.safe_normalize(world.column(0))
+    let up = trace.safe_normalize(world.column(1))
+    let forward = trace.safe_normalize(world.column(2)).neg()
+    let p = world.column(3)
+    let transform = trace.Affine.from_columns(right, up, forward, p)
+    if c.type is .Ortho {
+        lens = .Orthographic
+        sx *= c.ortho_scale / (ratio * 2.0)
+        sy *= c.ortho_scale / (ratio * 2.0)
+        ratio = c.ortho_scale * 0.5
+    }
+    let dx = 2.0 * ratio * c.shift_x
+    let dy = 2.0 * ratio * c.shift_y
+    let viewplane = trace.ViewPlane { left: dx - sx, right: dx + sx, bottom: dy - sy, top: dy + sy }
+    if c.type is .Pano {
+        viewplane = trace.ViewPlane { left: c.shift_x, right: 1.0 + c.shift_x, bottom: c.shift_y, top: 1.0 + c.shift_y }
+        transform = if c.panorama_type is .Mirrorball { trace.Affine.from_columns(right, forward.neg(), up, p) }
+            else { trace.Affine.from_columns(forward, right.neg(), up, p) }
+        lens = match c.panorama_type {
+            .Equirectangular => .Equirectangular { latitude_min: -trace.PI_2, latitude_max: trace.PI_2, longitude_min: -trace.PI, longitude_max: trace.PI },
+            .EquiangularCubemapFace => .CubemapFace,
+            .Mirrorball => .MirrorBall,
+            .FisheyeEquidistant => .FisheyeEquidistant(c.fisheye_fov),
+            .FisheyeEquisolid => .FisheyeEquisolid { fov: c.fisheye_fov, lens: c.fisheye_lens },
+            .CentralCylindrical => .CentralCylindrical { u_min: -trace.PI, u_max: trace.PI, v_min: -1.0, v_max: 1.0 },
+            .FisheyeLensPolynomial => .FisheyePolynomial {
+                fov: c.fisheye_fov, k0: -1.1735143712967577e-5, k1: -0.019988736953434998,
+                k2: -3.3525322965709175e-6, k3: 3.099275275886036e-6, k4: -2.6064646454854524e-8,
+            },
+        }
+    }
+    let dof = c.dof
+    let focus = dof.focus_distance
+    if dof.use_dof && !dof.focus_object.is_none() {
+        focus = forward.dot(g.matrix_world(dof.focus_object).w_axis.truncate().sub(p)).abs()
+    }
+    let aperture = if !dof.use_dof { 0.0 } else {
+        (if c.type is .Ortho { 1.0 } else { c.lens * 0.001 }) / (2.0 * trace.fmax(0.00001, dof.aperture_fstop))
+    }
+    trace.Camera {
+        lens, transform, width: w.to_u32(), height: h.to_u32(), viewplane, near: c.clip_start, far: c.clip_end,
+        aperture, focal_distance: focus, blades: dof.aperture_blades.to_u32(), blades_rotation: dof.aperture_rotation,
+        aperture_ratio: dof.aperture_ratio, sensor_width: if horizontal { sensor } else { sensor * x / y },
+        sensor_height: if horizontal { sensor * y / x } else { sensor },
+    }
+}
+
+priv fn light(l: core.Light, shader: u32, options: LightSettings) -> trace.Light {
+    let shape = match l.type {
+        .Point => trace.LightShape.Point { radius: l.shadow_soft_size, soft_falloff: l.use_soft_falloff },
+        .Spot => trace.LightShape.Spot { radius: l.shadow_soft_size, soft_falloff: l.use_soft_falloff, angle: l.spot_size, blend: l.spot_blend },
+        .Sun => trace.LightShape.Sun(l.angle),
+        .Area => trace.LightShape.Area {
+            size_u: l.size, size_v: if l.shape is .Square | .Disk { l.size } else { l.size_y },
+            ellipse: l.shape is .Disk | .Ellipse, spread: l.spread, portal: options.is_portal,
+        },
+    }
+    trace.Light { shape, shader, strength: l.color.scale(l.energy * l.exposure.exp2()), normalize: l.normalize, cast_shadow: l.use_shadow,
+        max_bounces: options.max_bounces.to_u32(), use_mis: options.use_multiple_importance_sampling }
+}
+
+priv fn visibility(o: core.Object) -> u32 {
+    let v: u32 = 0
+    if o.visible_camera { v |= trace.VISIBLE_CAMERA }
+    if o.visible_diffuse { v |= trace.VISIBLE_DIFFUSE }
+    if o.visible_glossy { v |= trace.VISIBLE_GLOSSY }
+    if o.visible_transmission { v |= trace.VISIBLE_TRANSMIT }
+    if o.visible_volume_scatter { v |= trace.VISIBLE_SCATTER }
+    if o.visible_shadow { v |= trace.VISIBLE_SHADOW }
+    v
+}
+
+priv fn convert_attribute(a: core.Attribute, picks: [u32]) -> Option<trace.Attribute> {
+    let domain = match a.domain { .Point => trace.Domain.Vertex, .Corner => trace.Domain.Corner, .Face => trace.Domain.Face, _ => return .None }
+    let values: Vec<f32> = []
+    let size: u32 = 1
+    for index in picks {
+        let i = index.to_u64()
+        match a.data {
+            .Float(v) => values.push(v[i]),
+            .Int(v) => values.push(v[i].to_f32()),
+            .Boolean(v) => values.push(if v[i] { 1.0 } else { 0.0 }),
+            .Float2(v) => { size = 2; values.push(v[i].x); values.push(v[i].y) }
+            .FloatVector(v) => { size = 3; values.push(v[i].x); values.push(v[i].y); values.push(v[i].z) }
+            .FloatColor(v) => { size = 4; values.push(v[i].x); values.push(v[i].y); values.push(v[i].z); values.push(v[i].w) }
+            _ => return .None,
+        }
+    }
+    .Some(trace.Attribute { name: a.name.clone(), domain, size, data: values })
+}
+
+priv fn generated(m: core.Mesh) -> trace.Attribute {
+    let t = m.texspace_location
+    let size = m.texspace_size
+    if m.use_auto_texspace && !m.positions.is_empty() {
+        let low = m.positions[0]
+        let high = low
+        for v in m.positions { low = low.min(v); high = high.max(v) }
+        t = low.add(high).scale(0.5)
+        size = high.sub(low).scale(0.5)
+    }
+    let data: Vec<f32> = Vec.with_capacity(m.positions.len() * 3)
+    for p in m.positions {
+        let v = trace.safe_div3(p.sub(t), size)
+        data.push(0.5 + 0.5 * v.x)
+        data.push(0.5 + 0.5 * v.y)
+        data.push(0.5 + 0.5 * v.z)
+    }
+    trace.Attribute { name: "generated", domain: .Vertex, size: 3, data }
+}
+
+pub fn mesh(m: core.Mesh) -> trace.Mesh fails { ops.Error } {
+    if m.broken() is .Some(why) { fail .Failed("Cannot render the mesh: $why") }
+    let tris = geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts)
+    let faces = geom.corner_tris_calc_face_indices(m.face_offsets)
+    let corners: Vec<u32> = Vec.with_capacity(tris.len() * 3)
+    for t in tris { corners.push(t[0]); corners.push(t[1]); corners.push(t[2]) }
+    let out = trace.Mesh { positions: m.positions.clone(), corner_verts: [m.corner_verts[i.to_u64()] for i in corners] }
+    let sharp = m.attribute<bool>("sharp_face") ?? []
+    let edges = m.attribute<bool>("sharp_edge") ?? []
+    let material = m.attribute<i32>("material_index") ?? []
+    for i in faces {
+        out.material.push(if material.is_empty() { 0 } else { std.num.max(material[i.to_u64()], 0).to_u32() })
+        out.smooth.push(sharp.is_empty() || !sharp[i.to_u64()])
+    }
+    if out.smooth.any({ v => v }) {
+        let normals = geom.normals_calc_faces(m.positions, m.face_offsets, m.corner_verts)
+        if !edges.is_empty() || !sharp.is_empty() {
+            let map = geom.build_vert_to_face_map(m.face_offsets, m.corner_verts, m.positions.len())
+            let n = geom.normals_calc_corners(m.positions, m.face_offsets, m.corner_verts, m.corner_edges, map.span(), normals, edges, sharp, [])
+            out.corner_normals = [n[i.to_u64()] for i in corners]
+        } else { out.vertex_normals = geom.normals_calc_verts(m.positions, m.face_offsets, m.corner_verts, normals) }
+    }
+    out.attributes.push(generated(m))
+    let verts: Vec<u32> = [i.to_u32() for i in 0..m.positions.len()]
+    for a in m.attributes {
+        let picks: [u32] = match a.domain { .Face => faces.view_of(), .Corner => corners.view_of(), .Point => verts.view_of(), _ => continue }
+        if convert_attribute(a, picks) is .Some(attr) {
+            if a.name == m.active_uv && a.name != "uv" { out.attributes.push(trace.Attribute { name: "uv", domain: attr.domain, size: attr.size, data: attr.data.clone() }) }
+            if a.name == m.active_color && a.name != "color" { out.attributes.push(trace.Attribute { name: "color", domain: attr.domain, size: attr.size, data: attr.data.clone() }) }
+            out.attributes.push(attr.clone())
+        }
+    }
+    out
+}
+
+priv fn material(lib: Library, d: core.Doc, tree: core.Ptr, move fallback: Material) -> Material fails { ops.Error } {
+    if tree.is_none() { return fallback }
+    let .Some(nodes) = d.main.node_trees.get(tree) else { fail .Failed("Missing shader tree $tree") }
+    lib.tree(nodes) catch { e => fail .Failed("Cannot compile ${d.main.node_trees.name(tree)}: $e") }
+}
+
+priv fn slots(mut lib: Library, d: core.Doc, m: core.Mesh, o: core.Object, mut cache: Map<core.Ptr, u32>) -> Vec<u32> fails { ops.Error } {
+    let result: Vec<u32> = []
+    for i in 0..std.num.max(m.materials.len(), o.material_slots.len()) {
+        let id = if i < m.materials.len() { m.materials[i] } else { core.Ptr.NONE }
+        if i < o.material_slots.len() && o.material_slots[i].link is .Object { id = o.material_slots[i].material }
+        if id.is_none() { result.push(0); continue }
+        if cache.lookup(id) is .Some(index) { result.push(index); continue }
+        let .Some(mat) = d.main.materials.get(id) else { fail .Failed("Missing material $id") }
+        let converted = material(lib, d, mat.node_tree, Material.diffuse(mat.diffuse_color.truncate()))?
+        converted.info.pass_id = mat.pass_index.to_f32()
+        let index = lib.add(move converted)
+        cache.insert(id, index)
+        result.push(index)
+    }
+    if result.is_empty() { result.push(0) }
+    result
+}
+
+priv fn lightgroup(d: core.Doc, name: str) -> i32 {
+    if !name.is_empty() && d.layer().lightgroups.find_index({ g => g.name == name }) is .Some(i) { return i.to_i32() }
+    -1
+}
+
+priv fn asset_name(d: core.Doc, id: core.Ptr) -> str {
+    let at = id
+    while d.main.objects.get(d.main.objects.at(at).parent) is .Some(_) { at = d.main.objects.at(at).parent }
+    d.main.objects.name(at).clone()
+}
+
+/// Snapshot the active view layer after updating the dependency graph. No references into the document escape.
+pub fn prepare(mut c: ops.Context, settings: trace.Settings, move images: Vec<Image>) -> Prepared fails { ops.Error } {
+    prepare_with_settings(mut c, settings, move images, Render {})?
+}
+
+fn prepare_with_settings(mut c: ops.Context, settings: trace.Settings, move images: Vec<Image>, request: Render, bake: Option<trace.Camera> = .None) -> Prepared fails { ops.Error } {
+    c.update()
+    let d: view core.Doc = c.doc
+    let lights: Map<core.Ptr, LightSettings> = Map.new()
+    if request.lights is .Struct(overrides) {
+        for (name, args) in overrides {
+            let .Some(ptr) = d.main.lights.find(name) else { fail .Failed("Unknown light: $name") }
+            let override = core.from_value<LightSettings>(args) catch { e => fail .Failed("Light $name: $e") }
+            lights.insert(ptr, override)
+        }
+    } else if !(request.lights is .None) { fail .Failed("Specify light settings by light data name") }
+    let src: view core.Scene = d.active_scene()
+    let cam = if bake is .Some(target) { target.clone() } else {
+        let .Some(camera_object) = d.main.objects.get(src.camera) else { fail .Failed("Choose a camera for this scene") }
+        let .Some(lens) = d.main.cameras.get(camera_object.data) else { fail .Failed("The active camera has no camera data") }
+        camera(lens, affine(c.graph.matrix_world(src.camera)), c.graph, src.render)?
+    }
+    let frame = src.frame_current.to_f32() + src.frame_subframe
+    let lib = Library { images, frame, seconds: frame * src.render.fps_base / src.render.fps.to_f32() }
+    let _ = lib.add(Material.diffuse(trace.ONE3.scale(0.8)))
+    let world = Material.emission(trace.ZERO3)
+    if request.use_sky && d.main.worlds.get(src.world) is .Some(w) { world = material(lib, d, w.node_tree, Material.emission(w.color))? }
+    world.info.volume_sampling = request.world.volume_sampling.method()
+    world.info.volume_step = request.world.volume_step_size
+    let has_volume = world.info.has_volume
+    let world_id = lib.add(move world)
+    let options = settings
+    if request.use_animated_seed {
+        options.seed = trace.hash2(src.frame_current.to_u32(), settings.seed)
+        if src.frame_subframe != 0.0 {
+            options.seed = options.seed.wrapping_add(trace.hash2((src.frame_subframe * 2147483647.0).to_u32(), settings.seed))
+        }
+    }
+    options.pass_alpha_threshold = d.layer().pass_alpha_threshold
+    if d.layer().samples > 0 { options.samples = d.layer().samples.to_u32() }
+    let scene = trace.Scene {
+        camera: cam, settings: options, world: trace.World { shader: world_id, transparent: src.render.film_transparent,
+            transparent_glass: if src.render.film_transparent && request.film_transparent_glass { .Some(request.film_transparent_roughness) } else { .None },
+            volume_shader: if has_volume { .Some(world_id) } else { .None } },
+    }
+    let shaders: Map<core.Ptr, u32> = Map.new()
+    let meshes: Map<core.Ptr, u32> = Map.new()
+    let matte = pixels.comp.CryptoSession.new()
+    let active = trace.NONE
+    let selected = d.active()
+    let prefix = d.layer().name.clone()
+    let object_ids = request.passes.contains("use_pass_cryptomatte_object")
+    let asset_ids = request.passes.contains("use_pass_cryptomatte_asset")
+    if d.main.worlds.get(src.world) is .Some(w) { scene.world.lightgroup = lightgroup(d, w.lightgroup) }
+    for v in d.visibility() {
+        if !v.rendered { continue }
+        let o: view core.Object = d.main.objects.at(v.object)
+        let ob = trace.Object {
+            geometry: .Mesh(0), transform: affine(c.graph.matrix_world(v.object)), visibility: visibility(o),
+            lightgroup: lightgroup(d, o.lightgroup),
+            holdout: o.is_holdout, shadow_catcher: o.is_shadow_catcher, color: o.color.truncate(), alpha: o.color.w, pass_id: o.pass_index.to_f32(),
+        }
+        if ob.visibility == 0 { continue }
+        if d.main.lights.get(o.data) is .Some(l) {
+            let mat = material(lib, d, l.node_tree, Material.emission(trace.ONE3))?
+            let index = lib.add(move mat)
+            ob.geometry = .Light(scene.lights.len().to_u32())
+            ob.shaders = [index]
+            scene.lights.push(light(l, index, lights.lookup(o.data) ?? LightSettings {}))
+        } else if c.graph.mesh(d, v.object) is .Some(m) {
+            if (!request.use_solid && bake is .None) || m.face_offsets.len() < 2 { continue }
+            ob.shaders = slots(mut lib, d, m, o, mut shaders)?
+            let shared = o.modifiers.is_empty() && !o.data.is_none()
+            if shared && meshes.lookup(o.data) is .Some(index) { ob.geometry = .Mesh(index) }
+            else {
+                let index = scene.meshes.len().to_u32()
+                if shared { meshes.insert(o.data, index) }
+                ob.geometry = .Mesh(index)
+                scene.meshes.push(mesh(m)?)
+            }
+        } else { continue }
+        if object_ids {
+            let layer = matte.layer("$prefix.CryptoObject")
+            ob.crypto_object = pixels.comp.crypto_to_float(matte.layers[layer].add(d.main.objects.name(v.object)))
+        }
+        if asset_ids {
+            let layer = matte.layer("$prefix.CryptoAsset")
+            ob.crypto_asset = pixels.comp.crypto_to_float(matte.layers[layer].add(asset_name(d, v.object)))
+        }
+        if v.object == selected { active = scene.objects.len().to_u32() }
+        scene.objects.push(move ob)
+    }
+    if request.materials is .Struct(overrides) {
+        for (name, args) in overrides {
+            let .Some(ptr) = d.main.materials.find(name) else { fail .Failed("Unknown material: $name") }
+            let v = core.from_value<MaterialSettings>(args) catch { e => fail .Failed("Material $name: $e") }
+            let .Some(i) = shaders.lookup(ptr) else { continue }
+            let info = lib.materials[i.to_u64()].info
+            info.volume_sampling = v.volume_sampling.method()
+            info.volume_step_rate = v.volume_step_rate
+            info.bump_correction = v.use_bump_map_correction
+            info.sampling = match v.emission_sampling {
+                .Auto => info.sampling, .None => .None, .Front => .Front, .Back => .Back, .FrontBack => .FrontBack,
+            }
+            lib.materials[i.to_u64()].info = info
+        }
+    } else if !(request.materials is .None) { fail .Failed("Specify material settings by material name") }
+    if request.passes.contains("use_pass_cryptomatte_material") {
+        let layer = matte.layer("$prefix.CryptoMaterial")
+        for id in d.main.materials.all() {
+            if shaders.lookup(id) is .Some(i) {
+                lib.materials[i.to_u64()].info.crypto_id = pixels.comp.crypto_to_float(matte.layers[layer].add(d.main.materials.name(id)))
+            }
+        }
+    }
+    let bg = scene.lights.len().to_u32()
+    let w = request.world
+    let resolution = if w.sampling_method is .Manual { w.sample_map_resolution.to_u32() } else { 0 }
+    scene.lights.push(trace.Light { shape: .Background(resolution), shader: world_id, max_bounces: w.max_bounces.to_u32(),
+        use_mis: !(w.sampling_method is .None), cast_shadow: w.use_shadows })
+    scene.objects.push(trace.Object { geometry: .Light(bg), shaders: [world_id], lightgroup: scene.world.lightgroup, shadow_catcher: true })
+    scene.shaders = lib.shaders()
+    Prepared { scene, library: lib, metadata: matte.metadata(), active }
+}

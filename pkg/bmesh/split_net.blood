@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/intern/bmesh_polygon_edgenet.cc.
+
+namespace bmesh
+
+// Splitting a face along edges. `API_WALK` marks the edges of the net, the faces in it, and
+// vertices that were visited; `API_WALK_ALT` marks vertices in the queue.
+
+/// The corners on faces of the net at an edge.
+fn net_corners(bm: BMesh, e: Edge) -> Vec<Loop> { [l for l in e.loops(bm) if l.f(bm).api_has(bm, API_WALK)] }
+
+fn dir_flat(m: math.Mat3, to: Vert, from: Vert, bm: BMesh) -> math.Vec2 {
+    let v = project2(m, geom.sub3(to.co(bm), from.co(bm)))
+    let d = geom.dot2(v, v)
+    if d <= 1.0e-35 { return math.Vec2.ZERO }
+    let k = 1.0 / d.sqrt()
+    math.Vec2 { x: v.x * k, y: v.y * k }
+}
+
+/// The two edges at a vertex between which a face is missing. The first is where the search starts.
+/// `bm_face_split_edgenet_find_loop_pair`.
+fn open_corner(bm: BMesh, v: Vert, f: Face, m: math.Mat3) -> Option<(Edge, Edge)> {
+    let (border, wire): (Vec<Edge>, Vec<Edge>) = ([], [])
+    for e in v.edges(bm) {
+        if !e.api_has(bm, API_WALK) { continue }
+        let n = net_corners(bm, e).len()
+        if n == 1 { border.push(e) } else if n == 0 { wire.push(e) }
+    }
+    if border.is_empty() || border.len() == 1 && wire.is_empty() { return .None }
+    let a = border[border.len() - 1]
+    border.truncate(border.len() - 1)
+    let rest = if wire.is_empty() { border } else { wire }
+    let b = rest[rest.len() - 1]
+    rest.truncate(rest.len() - 1)
+    if rest.len() > 0 {
+        let prev = dir_flat(m, a.other_vert(bm, v), v, bm)
+        let best = geom.dot2(dir_flat(m, b.other_vert(bm, v), v, bm), prev)
+        rest.reverse()
+        for e in rest {
+            let c = geom.dot2(prev, dir_flat(m, e.other_vert(bm, v), v, bm))
+            if c > best { best = c; b = e }
+        }
+    }
+    let l = net_corners(bm, a)[0]
+    let swap = (l.f(bm) == f) != (l.v(bm) != v)
+    .Some(if swap { (b, a) } else { (a, b) })
+}
+
+/// Whether a face is missing at a vertex.
+fn has_open_corner(bm: BMesh, v: Vert) -> bool {
+    let (border, wire) = (0u32, 0u32)
+    for e in v.edges(bm) {
+        if !e.api_has(bm, API_WALK) { continue }
+        let n = net_corners(bm, e).len()
+        if n == 1 { border += 1 } else if n == 0 { wire += 1 }
+    }
+    border > 1 || border == 1 && wire > 0
+}
+
+/// Walks along the net from one edge at a vertex back to the other, turning as sharply as it can.
+/// The way back is kept as the first edge of each vertex. `bm_face_split_edgenet_find_loop_walk`.
+fn walk_net(mut bm: BMesh, start: Vert, no: math.Vec3, first: Edge, last: Edge) -> bool {
+    let goal = last.other_vert(bm, start)
+    let from = first.other_vert(bm, start)
+    bm.v[from.at()].e = first
+    let visited: Vec<Vert> = []
+    let (stack, later): (Vec<Vert>, Vec<Vert>) = ([from], [])
+    let found = false
+    while stack.try_pop() is .Some(top) {
+        let v = top
+        let ahead: Vec<(f32, Vert)> = []
+        while true {
+            if v == goal { found = true; break }
+            ahead.clear()
+            let e_first = v.e(bm)
+            let e = e_first.disk_next(bm, v)
+            while e != e_first {
+                if e.api_has(bm, API_WALK) && net_corners(bm, e).len() < 2 {
+                    let w = e.other_vert(bm, v)
+                    if !w.api_has(bm, API_WALK) { ahead.push((0.0, w)); bm.v[w.at()].e = e }
+                }
+                e = e.disk_next(bm, v)
+            }
+            if ahead.len() != 1 { break }
+            v = ahead[0].1
+        }
+        if found { break }
+        if ahead.len() > 1 {
+            let prev = v.e(bm).other_vert(bm, v)
+            for x in mut ahead { x.0 = angle_signed_on_axis(prev.co(bm), v.co(bm), x.1.co(bm), no) }
+            ahead.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+            visited.push(v)
+            v.api_on(mut bm, API_WALK)
+        }
+        while ahead.try_pop() is .Some(x) { later.push(x.1) }
+        if later.len() > 0 { let t = std.mem.take(mut stack); stack = std.mem.take(mut later); later = t }
+    }
+    for v in visited { v.api_off(mut bm, API_WALK) }
+    found
+}
+
+/// Splits a face along edges that lie in it and are joined to it. Answers the faces it became, `f`
+/// first.
+pub fn BMesh.face_split_edgenet(mut bm: BMesh, f: Face, net: [Edge]) -> Vec<Face> {
+    if net.is_empty() { return [] }
+    let (no, m) = (f.no(bm), geom.axis_dominant_v3_to_m3(f.no(bm)))
+    let loops = f.loops(bm)
+    f.api_on(mut bm, API_WALK)
+    for e in net {
+        e.api_on(mut bm, API_WALK)
+        e.v1(bm).api_off(mut bm, API_WALK_ALT)
+        e.v2(bm).api_off(mut bm, API_WALK_ALT)
+    }
+    for l in loops { l.e(bm).api_on(mut bm, API_WALK); l.v(bm).api_off(mut bm, API_WALK_ALT) }
+    let queue: Vec<Vert> = [loops[0].v(bm)]
+    queue[0].api_on(mut bm, API_WALK_ALT)
+    let made: Vec<Face> = []
+    while queue.try_pop() is .Some(start) {
+        start.api_off(mut bm, API_WALK_ALT)
+        let .Some((first, last)) = open_corner(bm, start, f, m) else { continue }
+        if !walk_net(mut bm, start, no, first, last) { continue }
+        let (verts, edges): (Vec<Vert>, Vec<Edge>) = ([start], [last])
+        let v = last.other_vert(bm, start)
+        while v != start { verts.push(v); edges.push(v.e(bm)); v = v.e(bm).other_vert(bm, v) }
+        if verts.len() < 3 { continue }
+        let wired = false
+        for e in edges { if e.is_wire(bm) { wired = true; break } }
+        if !wired && !bm.face_exists(verts).is_nil() { continue }
+        let x = bm.face_create(verts, edges, f)
+        made.push(x)
+        bm.f[x.at()].no = no
+        let flags = bm.f[f.at()].h.hflag
+        bm.f[x.at()].h.hflag = flags
+        if flags & SELECT != 0 { bm.totfacesel += 1 }
+        x.api_on(mut bm, API_WALK)
+        for l in x.loops(bm) {
+            let w = l.v(bm)
+            if !w.api_has(bm, API_WALK_ALT) && has_open_corner(bm, w) { queue.push(w); w.api_on(mut bm, API_WALK_ALT) }
+        }
+    }
+    if bm.ldata.float2.len() + bm.ldata.color.len() + bm.ldata.byte_color.len() > 0 { net_corner_values(mut bm, f, loops, net, m) }
+    for e in net {
+        e.api_off(mut bm, API_WALK)
+        e.v1(bm).api_off(mut bm, API_WALK)
+        e.v2(bm).api_off(mut bm, API_WALK)
+    }
+    for l in loops { l.e(bm).api_off(mut bm, API_WALK); l.v(bm).api_off(mut bm, API_WALK) }
+    if made.len() > 0 {
+        face_swap_data(mut bm, f, made[0])
+        bm.face_kill(made[0])
+        made[0] = f
+    }
+    f.api_off(mut bm, API_WALK)
+    for x in made { x.api_off(mut bm, API_WALK) }
+    made
+}
+
+/// Gives the corners of the new faces the values of the face at that place.
+fn net_corner_values(mut bm: BMesh, f: Face, loops: [Loop], net: [Edge], m: math.Mat3) {
+    for l in loops {
+        for x in l.v(bm).loops(bm) { if x.f(bm) != f && x.f(bm).api_has(bm, API_WALK) { bm.ldata.copy_slot(l.at(), x.at()) } }
+        l.v(bm).api_on(mut bm, API_WALK)
+    }
+    let flat: Vec<math.Vec2> = [project2(m, l.co(bm)) for l in loops]
+    let slots: Vec<u64> = [l.at() for l in loops]
+    let w: Vec<f32> = Vec.filled(loops.len(), 0.0)
+    for e in net {
+        for v in e.verts(bm) {
+            if v.api_has(bm, API_WALK) { continue }
+            v.api_on(mut bm, API_WALK)
+            let first = Loop.NIL
+            for x in v.loops(bm) {
+                if !x.f(bm).api_has(bm, API_WALK) { continue }
+                if first.is_nil() {
+                    geom.interp_weights_poly_v2(mut w, flat, project2(m, v.co(bm)))
+                    bm.ldata.interp(slots, w, x.at())
+                    first = x
+                } else { bm.ldata.copy_slot(first.at(), x.at()) }
+            }
+        }
+    }
+}
+
+// Joining parts of a net that lie apart in a face, so that it can be split.
+
+struct NetIsland {
+    edges: Vec<Edge>,
+    verts: u64,
+    min: Vert, max: Vert,
+    min_at: math.Vec2, max_at: math.Vec2,
+    /// Whether an earlier one was joined to it.
+    joined: bool = false,
+}
+
+fn left_of(a: math.Vec2, b: math.Vec2) -> bool { a.x < b.x || a.x == b.x && a.y < b.y }
+
+/// The net laid out flat, for finding what is beside a vertex.
+struct FlatNet {
+    edges: Vec<Edge>,
+    /// Those that were added to join islands.
+    added: Vec<Edge>,
+    /// By the slot of a vertex, where it is, and its number, or -1.
+    co: Vec<math.Vec2>,
+    at: Vec<i64>,
+    /// Vertices with these numbers belong to the island in hand.
+    from: i64, to: i64,
+}
+
+fn FlatNet.own(n: FlatNet, bm: BMesh, e: Edge) -> bool { let i = n.at[e.v1(bm).at()]; i >= n.from && i < n.to }
+
+/// Where an edge crosses the line between two vertices that are not on it.
+fn FlatNet.crossing(n: FlatNet, bm: BMesh, e: Edge, a: Vert, b: Vert) -> Option<f32> {
+    let (v, w) = (e.v1(bm), e.v2(bm))
+    if v == a || w == a || v == b || w == b { return .None }
+    let .Some(p) = geom.isect_seg_seg_v2_point_ex(n.co[a.at()], n.co[b.at()], n.co[v.at()], n.co[w.at()], 1.0e-4) else { return .None }
+    .Some(geom.line_point_factor_v2(p, n.co[a.at()], n.co[b.at()]))
+}
+
+/// The first edge that is in the way between two vertices. `test_edges_isect_2d_vert`.
+fn FlatNet.blocking(n: FlatNet, bm: BMesh, a: Vert, b: Vert) -> Edge {
+    let hit = Edge.NIL
+    let far = geom.len2(geom.sub2(n.co[b.at()], n.co[a.at()]))
+    let near = far
+    for e in n.edges {
+        if n.crossing(bm, e, a, b) is .Some(t) { if far * t < near && far * t > 0.0 && !n.own(bm, e) { near = far * t; hit = e } }
+    }
+    if !hit.is_nil() { return hit }
+    let best: f32 = 1.0
+    for e in n.added { if n.crossing(bm, e, a, b) is .Some(t) { if t < best { best = t; hit = e } } }
+    hit
+}
+
+/// The first edge to the left or right of a vertex. `test_edges_isect_2d_ray`.
+fn FlatNet.beside(n: FlatNet, bm: BMesh, v: Vert, dir: math.Vec2) -> Edge {
+    let hit = Edge.NIL
+    let near: f32 = 3.4028235e38
+    for e in n.edges {
+        if e.has_vert(bm, v) || n.own(bm, e) { continue }
+        if geom.isect_ray_seg_v2(n.co[v.at()], dir, n.co[e.v1(bm).at()], n.co[e.v2(bm).at()]) is .Some(t) { if t.0 < near && t.0 > 0.0 { near = t.0; hit = e } }
+    }
+    if hit.is_nil() { return hit }
+    for e in n.added {
+        if e.has_vert(bm, v) { continue }
+        if geom.isect_ray_seg_v2(n.co[v.at()], dir, n.co[e.v1(bm).at()], n.co[e.v2(bm).at()]) is .Some(t) { if t.0 < near { near = t.0; hit = e } }
+    }
+    hit
+}
+
+/// A vertex to the left or right that a straight edge from `v` can reach.
+/// `bm_face_split_edgenet_find_connection`.
+fn FlatNet.reach(n: FlatNet, bm: BMesh, v: Vert, right: bool) -> Vert {
+    let hit = n.beside(bm, v, math.Vec2 { x: if right { 1.0 } else { -1.0 }, y: 0.0 })
+    if hit.is_nil() { return Vert.NIL }
+    let o = n.co[v.at()]
+    let seen: Set<Vert> = Set.new()
+    let search: Vec<Vert> = []
+    let (found, before) = (Vert.NIL, Vert.NIL)
+    while true {
+        let (a, b) = (hit.v1(bm), hit.v2(bm))
+        let (da, db) = (geom.sub2(n.co[a.at()], o), geom.sub2(n.co[b.at()], o))
+        // The closer end is looked at first, so it is put on the stack last.
+        let ends = if geom.dot2(da, da) > geom.dot2(db, db) { [a, b] } else { [b, a] }
+        for x in ends {
+            let ahead = if right { n.co[x.at()].x > o.x } else { n.co[x.at()].x < o.x }
+            if ahead && seen.insert(x) { search.push(x) }
+        }
+        before = found
+        let .Some(next) = search.try_pop() else { found = Vert.NIL; break }
+        found = next
+        hit = n.blocking(bm, v, found)
+        if hit.is_nil() { break }
+    }
+    if found.is_nil() { before } else { found }
+}
+
+/// Where parts of a net touch in one vertex, gives the part that is not joined to the face a vertex
+/// of its own for now. `NIL` when there is none. `bm_face_split_edgenet_partial_connect`.
+fn part_at_vert(mut bm: BMesh, v: Vert, f: Face) -> Vert {
+    let around = [e for e in v.edges(bm) if e.has(bm, INTERNAL_TAG)]
+    if around.len() <= 2 { return Vert.NIL }
+    let start = v.e(bm)
+    for e in around { if e.in_face(bm, f) { start = e } }
+    let seen: Set<Vert> = Set.new()
+    seen.insert(v)
+    let other = start.other_vert(bm, v)
+    let search: Vec<Vert> = [other]
+    seen.insert(other)
+    while search.try_pop() is .Some(x) {
+        for e in x.edges(bm) {
+            let w = e.other_vert(bm, x)
+            if e.has(bm, INTERNAL_TAG) && w.has(bm, INTERNAL_TAG) && seen.insert(w) { search.push(w) }
+        }
+    }
+    let apart: Vec<Edge> = []
+    for e in v.edges(bm) {
+        let w = e.other_vert(bm, v)
+        if w.has(bm, INTERNAL_TAG) && !seen.contains(w) && !e.in_face(bm, f) { if e.has(bm, INTERNAL_TAG) { apart.push(e) }; continue }
+    }
+    if apart.is_empty() { return Vert.NIL }
+    let out = bm.vert_create(v.co(bm), Vert.NIL)
+    apart.reverse()
+    for e in apart { disk_vert_replace(mut bm, e, out, v) }
+    out.on(mut bm, INTERNAL_TAG)
+    out
+}
+
+/// Joins the parts of a net that lie apart in a face with new edges. Answers the net with those, or
+/// nothing when it is in one piece. With `partial`, parts that touch in just one vertex count as
+/// apart. `BM_face_split_edgenet_connect_islands`.
+pub fn BMesh.edgenet_connect_islands(mut bm: BMesh, f: Face, net: [Edge], partial: bool) -> Option<Vec<Edge>> {
+    let edges: Vec<Edge> = net.to_vec()
+    for e in f.edges(bm) { edges.push(e) }
+    for e in edges {
+        e.on(mut bm, INTERNAL_TAG)
+        e.v1(bm).on(mut bm, INTERNAL_TAG)
+        e.v2(bm).on(mut bm, INTERNAL_TAG)
+    }
+    let parted: Vec<(Vert, Vert)> = []
+    if partial {
+        for e in net {
+            for i in 0..2 {
+                let v = if i == 0 { e.v1(bm) } else { e.v2(bm) }
+                while true {
+                    let w = part_at_vert(mut bm, v, f)
+                    if w.is_nil() { break }
+                    parted.push((w, v))
+                }
+            }
+        }
+    }
+    let islands = net_islands(mut bm, edges, geom.axis_dominant_v3_to_m3(f.no(bm)))
+    let out: Option<Vec<Edge>> = .None
+    let fresh: Set<Edge> = Set.new()
+    if islands.len() > 1 { out = .Some(join_islands(mut bm, f, net, edges, islands, parted, mut fresh)) }
+    parted.reverse()
+    for p in parted { if bm.edge_exists(p.1, p.0).is_nil() && !bm.vert_splice_check_double_face(p.1, p.0) { let _ = bm.vert_splice(p.1, p.0) } }
+    if out is .Some(all) {
+        if parted.len() > 0 {
+            let whole = all.clone()
+            let i = net.len()
+            while i < whole.len() {
+                if bm.edge_find_double(whole[i]).is_nil() { i += 1; continue }
+                if fresh.contains(whole[i]) { bm.edge_kill(whole[i]) }
+                let last = whole[whole.len() - 1]
+                whole.truncate(whole.len() - 1)
+                if i < whole.len() { whole[i] = last }
+            }
+            out = .Some(whole)
+        }
+    }
+    for e in edges {
+        e.off(mut bm, INTERNAL_TAG)
+        e.v1(bm).off(mut bm, INTERNAL_TAG)
+        e.v2(bm).off(mut bm, INTERNAL_TAG)
+    }
+    out
+}
+
+/// The parts of a net that hang together, from left to right.
+fn net_islands(mut bm: BMesh, edges: [Edge], m: math.Mat3) -> Vec<NetIsland> {
+    let out: Vec<NetIsland> = []
+    let (seen_v, seen_e): (Set<Vert>, Set<Edge>) = (Set.new(), Set.new())
+    let k = edges.len()
+    while k > 0 {
+        k -= 1
+        if seen_e.contains(edges[k]) { continue }
+        let stack: Vec<Vert> = [edges[k].v1(bm)]
+        seen_v.insert(stack[0])
+        let group: Vec<Edge> = []
+        let verts: u64 = 0
+        while stack.try_pop() is .Some(v) {
+            verts += 1
+            for e in v.edges(bm) {
+                if !e.has(bm, INTERNAL_TAG) || !seen_e.insert(e) { continue }
+                group.push(e)
+                let w = e.other_vert(bm, v)
+                if seen_v.insert(w) { stack.push(w) }
+            }
+        }
+        group.reverse()
+        let x = NetIsland {
+            edges: [], verts, min: group[0].v1(bm), max: group[0].v2(bm),
+            min_at: math.Vec2 { x: 3.4028235e38, y: 3.4028235e38 }, max_at: math.Vec2 { x: -3.4028235e38, y: -3.4028235e38 },
+        }
+        for e in group {
+            for v in e.verts(bm) {
+                let p = project2(m, v.co(bm))
+                if left_of(p, x.min_at) { x.min = v; x.min_at = p }
+                if left_of(x.max_at, p) { x.max = v; x.max_at = p }
+            }
+        }
+        x.edges = group
+        out.push(move x)
+    }
+    let order: Vec<u64> = [i for i in 0..out.len()]
+    order.sort_by { a, b =>
+        let (x, y) = (out[a].min_at, out[b].min_at)
+        let (p, q) = (out[a].max_at, out[b].max_at)
+        if left_of(x, y) { .Less } else if left_of(y, x) { .Greater } else if left_of(p, q) { .Less } else if left_of(q, p) { .Greater } else { .Equal }
+    }
+    [NetIsland { edges: out[i].edges.clone(), verts: out[i].verts, min: out[i].min, max: out[i].max, min_at: out[i].min_at, max_at: out[i].max_at } for i in order]
+}
+
+fn join_islands(mut bm: BMesh, f: Face, net: [Edge], edges: [Edge], islands: Vec<NetIsland>, parted: [(Vert, Vert)], mut fresh: Set<Edge>) -> Vec<Edge> {
+    let m = geom.axis_dominant_v3_to_m3(f.no(bm))
+    let origin = f.first(bm).co(bm)
+    let n = FlatNet { edges: edges.to_vec(), added: [], co: Vec.filled(bm.v.len(), math.Vec2.ZERO), at: Vec.filled(bm.v.len(), -1), from: 0, to: 0 }
+    let group: Vec<u64> = []
+    for i in 0..islands.len() {
+        for e in islands[i].edges {
+            for v in e.verts(bm) {
+                if n.at[v.at()] != -1 { continue }
+                n.at[v.at()] = group.len().to_i64()
+                n.co[v.at()] = project2(m, geom.sub3(v.co(bm), origin))
+                group.push(i)
+            }
+        }
+    }
+    let joined: Vec<bool> = Vec.filled(islands.len(), false)
+    n.to = islands[0].verts.to_i64()
+    for i in 1..islands.len() {
+        n.from = n.to
+        n.to += islands[i].verts.to_i64()
+        for right in [false, true] {
+            if !right && joined[i] { continue }
+            let v = if right { islands[i].max } else { islands[i].min }
+            let w = n.reach(bm, v, right)
+            if w.is_nil() { continue }
+            let same = false
+            for p in parted { if p.0 == v && p.1 == w || p.0 == w && p.1 == v { same = true } }
+            if !same {
+                let e = bm.edge_exists(v, w)
+                if e.is_nil() { e = bm.edge_create(v, w, Edge.NIL); fresh.insert(e) }
+                n.added.push(e)
+            }
+            if right { joined[group[n.at[w.at()].to_u64()]] = true }
+        }
+    }
+    let out = net.to_vec()
+    for e in n.added { out.push(e) }
+    out
+}

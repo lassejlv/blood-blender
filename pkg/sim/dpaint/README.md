@@ -35,9 +35,11 @@ Things Blender does that a caller should know:
 - Going back to the first frame clears the canvas, and the first speed after that is lost if the canvas stood still in between. `reset` does the same.
 - From 1000 points on, Blender drips and spreads on several threads, and dripping then depends on their order. Here it does not.
 
-## Not compared yet
+`tests/oracle/dpaint_brush.py` adds 12 six-frame runs: fixed, individual and random particle radii, particle speed, inverted proximity and negated volumes, brush and canvas projection, a force field on dripping paint, non-uniform scale and overlapping brushes. All colour and wetness bytes agree, and xyz displacement agrees to 1e-7. When projecting along the brush normal, pass that exact brush's normals: even two newly made UV spheres can have a different average direction when their normals nearly cancel.
 
-Particle brushes, `use_particle_radius`, inverse and negated volumes, the brush and canvas projection directions, force fields on dripping paint, a scaled canvas, several brushes at once.
+## Timing
+
+On a 128×128 vertex grid, 31 frames of a moving point brush with spread took 18.4 ms in Blood (`blood bench -k dpaint_spread pkg/sim`, release, one thread) and 40.0/32.1 ms in Blender (`tests/oracle/dpaint_time.py`, `-t 1`/`-t 4`). Medians of five runs on a shared Linux machine. Blood includes constructing the grid and reading final colours. Blender times `frame_set`, including evaluating the scene and writing the colour attribute, not scene creation.
 
 ## Not here
 

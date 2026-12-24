@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The standard IK solver: tasks fill a Jacobian, its singular value decomposition gives a damped
+//! step, and joints that run into a limit are locked before the step is tried again.
+//! Ported from intern/iksolver `IK_QTask.cpp`, `IK_QJacobian.cpp`, `IK_QJacobianSolver.cpp` and
+//! `IK_Solver.cpp`.
+namespace anim
+
+// Tasks.
+
+@derive(Copy, Eq, Show)
+priv enum IkGoal { Position, Orientation, CenterOfMass }
+
+@derive(Copy)
+priv struct IkTask {
+    kind: IkGoal,
+    /// A task that is not primary only uses the freedom the primary ones leave.
+    primary: bool = true,
+    segment: u64,
+    goal: [f64; 3] = [0.0, 0.0, 0.0],
+    goal_basis: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    /// Longest step towards the goal in one iteration.
+    clamp_length: f64 = 0.0,
+    total_mass_inv: f64 = 0.0,
+    /// The square root of the weight that was asked for.
+    weight: f64 = 1.0,
+    row: u64 = 0,
+}
+
+priv fn ik_position_task(segs: [IkSegment], segment: u64, goal: [f64; 3], weight: f64) -> IkTask {
+    let length: f64 = 0.0
+    let n: f64 = 0.0
+    let s = segment.to_i32()
+    while s >= 0 {
+        length += segs[s.to_u64()].max_extension
+        n += 1.0
+        s = segs[s.to_u64()].parent
+    }
+    IkTask { kind: .Position, segment, goal, clamp_length: length / (2.0 * n), weight: std.f64.sqrt(weight) }
+}
+priv fn ik_center_of_mass_task(segs: [IkSegment], segment: u64, goal: [f64; 3], weight: f64) -> IkTask {
+    let mass = ik_total_mass(segs, segment)
+    IkTask { kind: .CenterOfMass, segment, goal, total_mass_inv: if ik_is_zero(mass) { mass } else { 1.0 / mass }, weight: std.f64.sqrt(weight) }
+}
+priv fn ik_total_mass(segs: [IkSegment], segment: u64) -> f64 {
+    let mass: f64 = 1.0
+    let c = segs[segment].child
+    while c >= 0 {
+        mass += ik_total_mass(segs, c.to_u64())
+        c = segs[c.to_u64()].sibling
+    }
+    mass
+}
+priv fn ik_center(segs: [IkSegment], segment: u64) -> [f64; 3] {
+    let center = segs[segment].global_start
+    let c = segs[segment].child
+    while c >= 0 {
+        center = ik_add(center, ik_center(segs, c.to_u64()))
+        c = segs[c.to_u64()].sibling
+    }
+    center
+}
+
+/// `ComputeJacobian`: how far off the goal is, and how each joint would change that.
+priv fn ik_fill_jacobian(t: IkTask, segs: [IkSegment], mut jac: IkJacobian) {
+    match t.kind {
+        .Position => {
+            let end = segs[t.segment].global_end
+            let d = ik_sub(t.goal, end)
+            let length = ik_len(d)
+            if length > t.clamp_length { d = ik_scale(d, t.clamp_length / length) }
+            ik_set_beta(mut jac, t.row, ik_scale(d, t.weight))
+            let s = t.segment.to_i32()
+            while s >= 0 {
+                let at = s.to_u64()
+                let p = ik_sub(segs[at].global_start, end)
+                for i in 0..segs[at].ndof {
+                    let axis = ik_scale(ik_axis(segs[at], i), t.weight)
+                    if segs[at].kind == .Translate { ik_set_derivative(mut jac, t.row, segs[at].dof + i, axis, 1e2) }
+                    else { ik_set_derivative(mut jac, t.row, segs[at].dof + i, ik_cross(p, axis), 1.0) }
+                }
+                s = segs[at].parent
+            }
+        },
+        .Orientation => {
+            let m = ik_mul(t.goal_basis, ik_transpose(segs[t.segment].global_basis))
+            let d: [f64; 3] = [-0.5 * (m[2][1] - m[1][2]), -0.5 * (m[0][2] - m[2][0]), -0.5 * (m[1][0] - m[0][1])]
+            ik_set_beta(mut jac, t.row, ik_scale(d, t.weight))
+            let s = t.segment.to_i32()
+            while s >= 0 {
+                let at = s.to_u64()
+                for i in 0..segs[at].ndof {
+                    if segs[at].kind == .Translate { ik_set_derivative(mut jac, t.row, segs[at].dof + i, IK_ZERO3, 1e2) }
+                    else { ik_set_derivative(mut jac, t.row, segs[at].dof + i, ik_scale(ik_axis(segs[at], i), t.weight), 1.0) }
+                }
+                s = segs[at].parent
+            }
+        },
+        .CenterOfMass => {
+            let center = ik_scale(ik_center(segs, t.segment), t.total_mass_inv)
+            ik_set_beta(mut jac, t.row, ik_scale(ik_sub(t.goal, center), t.weight))
+            ik_center_derivatives(t, segs, mut jac, center, t.segment)
+        },
+    }
+}
+priv fn ik_center_derivatives(t: IkTask, segs: [IkSegment], mut jac: IkJacobian, center: [f64; 3], at: u64) {
+    let p = ik_sub(center, segs[at].global_start)
+    for i in 0..segs[at].ndof {
+        let axis = ik_scale(ik_scale(ik_axis(segs[at], i), t.weight), t.total_mass_inv)
+        if segs[at].kind == .Translate { ik_set_derivative(mut jac, t.row, segs[at].dof + i, axis, 1e2) }
+        else { ik_set_derivative(mut jac, t.row, segs[at].dof + i, ik_cross(axis, p), 1.0) }
+    }
+    let c = segs[at].child
+    while c >= 0 {
+        ik_center_derivatives(t, segs, mut jac, center, c.to_u64())
+        c = segs[c.to_u64()].sibling
+    }
+}
+
+// The Jacobian.
+
+priv struct IkJacobian {
+    dof: u64,
+    rows: u64,
+    /// Selectively damped least squares, or plain damped least squares. Blender always uses the first.
+    sdls: bool,
+    /// The decomposition is of the transpose, which is the smaller one.
+    transposed: bool,
+    /// `rows` x `dof`, column after column.
+    j: Vec<f64>,
+    beta: Vec<f64>,
+    d_theta: Vec<f64>,
+    d_tmp: Vec<f64>,
+    d_norm_weight: Vec<f64>,
+    norm: Vec<f64>,
+    weight: Vec<f64>,
+    weight_sqrt: Vec<f64>,
+    input: Vec<f64>,
+    svd: IkSvd,
+}
+
+/// `ArmMatrices`
+priv fn ik_jacobian_new(dof: u64, rows: u64, sdls: bool) -> IkJacobian {
+    let transposed = rows < dof
+    IkJacobian {
+        dof, rows, sdls, transposed,
+        j: Vec.filled(rows * dof, 0.0),
+        beta: Vec.filled(rows, 0.0),
+        d_theta: Vec.filled(dof, 0.0),
+        d_tmp: Vec.filled(dof, 0.0),
+        d_norm_weight: Vec.filled(dof, 0.0),
+        norm: Vec.filled(dof, 0.0),
+        weight: Vec.filled(dof, 1.0),
+        weight_sqrt: Vec.filled(dof, 1.0),
+        input: Vec.filled(rows * dof, 0.0),
+        svd: if transposed { ik_svd_new(dof, rows) } else { ik_svd_new(rows, dof) },
+    }
+}
+@inline priv fn ik_set_beta(mut jac: IkJacobian, row: u64, v: [f64; 3]) {
+    for i in 0..3u64 { jac.beta[row + i] = v[i] }
+}
+@inline priv fn ik_set_derivative(mut jac: IkJacobian, row: u64, dof: u64, v: [f64; 3], norm_weight: f64) {
+    let w = jac.weight_sqrt[dof]
+    for i in 0..3u64 { jac.j[dof * jac.rows + row + i] = v[i] * w }
+    jac.d_norm_weight[dof] = norm_weight
+}
+/// `Lock`: takes a joint that moves by `delta` and no further out of the problem.
+priv fn ik_lock_dof(mut jac: IkJacobian, dof: u64, delta: f64) {
+    for i in 0..jac.rows {
+        jac.beta[i] -= jac.j[dof * jac.rows + i] * delta
+        jac.j[dof * jac.rows + i] = 0.0
+    }
+    jac.d_theta[dof] = 0.0
+}
+
+/// `Invert`: `d_theta`, the damped step that brings the tasks closer.
+priv fn ik_invert_jacobian(mut jac: IkJacobian) {
+    let rows = jac.rows
+    let dof = jac.dof
+    if jac.transposed {
+        for c in 0..rows { for r in 0..dof { jac.input[c * dof + r] = jac.j[r * rows + c] } }
+    } else {
+        for i in 0..rows * dof { jac.input[i] = jac.j[i] }
+    }
+    let _ = ik_svd(mut jac.svd, jac.input)
+    if jac.sdls { ik_invert_sdls(mut jac) } else { ik_invert_dls(mut jac) }
+}
+
+/// `InvertSDLS`
+priv fn ik_invert_sdls(mut jac: IkJacobian) {
+    let max_change = IK_PI / 4.0
+    let rows = jac.rows
+    let dof = jac.dof
+    for i in 0..dof {
+        jac.d_theta[i] = 0.0
+        let sum: f64 = 0.0
+        for k in 0..rows / 3 {
+            let at = i * rows + k * 3
+            sum += std.f64.sqrt(jac.j[at] * jac.j[at] + jac.j[at + 1] * jac.j[at + 1] + jac.j[at + 2] * jac.j[at + 2])
+        }
+        jac.norm[i] = sum
+    }
+    for i in 0..jac.svd.cols {
+        if jac.svd.s[i] <= 1e-10 { continue }
+        let w_inv = 1.0 / jac.svd.s[i]
+        let alpha: f64 = 0.0
+        let n: f64 = 0.0
+        for k in 0..rows / 3 {
+            let at = i * rows + k * 3
+            let u: [f64; 3] = if jac.transposed { [jac.svd.v[at], jac.svd.v[at + 1], jac.svd.v[at + 2]] } else { [jac.svd.u[at], jac.svd.u[at + 1], jac.svd.u[at + 2]] }
+            alpha += u[0] * jac.beta[k * 3]
+            alpha += u[1] * jac.beta[k * 3 + 1]
+            alpha += u[2] * jac.beta[k * 3 + 2]
+            n += ik_len(u)
+        }
+        alpha *= w_inv
+        let m: f64 = 0.0
+        let max_dtheta: f64 = 0.0
+        for k in 0..dof {
+            let v = if jac.transposed { jac.svd.u[i * dof + k] } else { jac.svd.v[i * dof + k] }
+            m += ik_abs(v) * jac.norm[k]
+            jac.d_tmp[k] = v * alpha
+            max_dtheta = ik_max(ik_abs(jac.d_tmp[k]) * jac.weight_sqrt[k], max_dtheta)
+        }
+        m *= w_inv
+        let gamma = max_change
+        if n < m { gamma *= n / m }
+        let damp = if gamma < max_dtheta { gamma / max_dtheta } else { 1.0 }
+        for k in 0..dof { jac.d_theta[k] += 0.80 * ik_min(damp / jac.weight[k], 1.0) * jac.d_tmp[k] }
+    }
+    let max_angle: f64 = 0.0
+    for k in 0..dof {
+        jac.d_theta[k] *= jac.weight[k]
+        max_angle = ik_max(ik_abs(jac.d_theta[k]), max_angle)
+    }
+    if max_angle > max_change {
+        let damp = max_change / (max_change + max_angle)
+        for k in 0..dof { jac.d_theta[k] *= damp }
+    }
+}
+
+/// `InvertDLS`
+priv fn ik_invert_dls(mut jac: IkJacobian) {
+    let rows = jac.rows
+    let dof = jac.dof
+    let beta_sq: f64 = 0.0
+    for i in 0..rows { beta_sq += jac.beta[i] * jac.beta[i] }
+    let w_min = std.f64.MAX
+    for i in 0..jac.svd.cols { if jac.svd.s[i] > 1e-10 && jac.svd.s[i] < w_min { w_min = jac.svd.s[i] } }
+    let d = std.f64.sqrt(beta_sq) / 0.1
+    let lambda = if w_min <= d / 2.0 { d / 2.0 } else if w_min < d { std.f64.sqrt(w_min * (d - w_min)) } else { 0.0 }
+    lambda = ik_min(lambda * lambda, 10.0)
+    for k in 0..dof { jac.d_theta[k] = 0.0 }
+    for i in 0..jac.svd.cols {
+        let s = jac.svd.s[i]
+        if s <= 1e-10 { continue }
+        let ub: f64 = 0.0
+        for k in 0..rows { ub += (if jac.transposed { jac.svd.v[i * rows + k] } else { jac.svd.u[i * rows + k] }) * jac.beta[k] }
+        ub *= s / (s * s + lambda)
+        for k in 0..dof { jac.d_theta[k] += (if jac.transposed { jac.svd.u[i * dof + k] } else { jac.svd.v[i * dof + k] }) * ub }
+    }
+    for k in 0..dof { jac.d_theta[k] *= jac.weight[k] }
+}
+
+/// `SubTask` with `ComputeNullProjection` and `Restrict`: adds the step of the secondary tasks that
+/// leaves the primary ones alone.
+priv fn ik_sub_task(mut jac: IkJacobian, mut sub: IkJacobian) {
+    let dof = jac.dof
+    let rank: u64 = 0
+    for i in 0..jac.svd.cols { if jac.svd.s[i] > 1e-10 { rank += 1 } }
+    if rank < jac.rows { return }
+    for r in 0..sub.rows {
+        for k in 0..dof { sub.beta[r] -= sub.j[k * sub.rows + r] * jac.d_theta[k] }
+        for k in 0..dof { sub.d_tmp[k] = sub.j[k * sub.rows + r] }
+        for i in 0..jac.svd.cols {
+            if jac.svd.s[i] <= 1e-10 { continue }
+            let along: f64 = 0.0
+            for k in 0..dof { along += (if jac.transposed { jac.svd.u[i * dof + k] } else { jac.svd.v[i * dof + k] }) * sub.j[k * sub.rows + r] }
+            for k in 0..dof { sub.d_tmp[k] -= (if jac.transposed { jac.svd.u[i * dof + k] } else { jac.svd.v[i * dof + k] }) * along }
+        }
+        for k in 0..dof { sub.j[k * sub.rows + r] = sub.d_tmp[k] }
+    }
+    ik_invert_jacobian(mut sub)
+    for k in 0..dof { jac.d_theta[k] += sub.d_theta[k] }
+}
+
+/// `AngleUpdateNorm`
+priv fn ik_step_norm(jac: IkJacobian) -> f64 {
+    let m: f64 = 0.0
+    for i in 0..jac.dof { m = ik_max(ik_abs(jac.d_theta[i] * jac.d_norm_weight[i]), m) }
+    m
+}
+
+// The solver.
+
+priv struct IkPole {
+    tip: u64,
+    goal: [f64; 3],
+    pole: [f64; 3],
+    angle: f32,
+    /// Work out the angle that keeps the chain as it is, instead of using `angle`.
+    get_angle: bool,
+}
+
+/// `IK_QSolver`. Segment 0 is the root.
+priv struct IkSolver {
+    segs: Vec<IkSegment> = [],
+    tasks: Vec<IkTask> = [],
+    pole: Option<IkPole> = .None,
+    sdls: bool = true,
+}
+
+/// Where a segment ends: its composite, when it has one.
+@inline priv fn ik_tip_of(segs: [IkSegment], seg: u64) -> u64 { if segs[seg].composite >= 0 { segs[seg].composite.to_u64() } else { seg } }
+
+/// `IK_SolverAddGoal`
+priv fn ik_add_goal(mut s: IkSolver, tip: u64, goal: [f32; 3], weight: f32) {
+    s.tasks.push(ik_position_task(s.segs, ik_tip_of(s.segs, tip), ik_from_f32(goal), weight.to_f64()))
+}
+/// `IK_SolverAddGoalOrientation`
+priv fn ik_add_goal_orientation(mut s: IkSolver, tip: u64, goal: [[f32; 3]; 3], weight: f32) {
+    s.tasks.push(IkTask { kind: .Orientation, segment: ik_tip_of(s.segs, tip), goal_basis: ik_from_m3(goal), weight: std.f64.sqrt(weight.to_f64()) })
+}
+/// `IK_SolverSetPoleVectorConstraint`
+priv fn ik_set_pole(mut s: IkSolver, tip: u64, goal: [f32; 3], pole: [f32; 3], angle: f32, get_angle: bool) {
+    s.pole = .Some(IkPole { tip: ik_tip_of(s.segs, tip), goal: ik_from_f32(goal), pole: ik_from_f32(pole), angle: if get_angle { 0.0 } else { angle }, get_angle })
+}
+
+/// `UpdateTransform` from a segment down.
+priv fn ik_update_transform(mut segs: Vec<IkSegment>, order: [u64], root_basis: [[f64; 3]; 3], root: [f64; 3]) {
+    for at in order {
+        let p = segs[at].parent
+        let basis = if p >= 0 { segs[p.to_u64()].global_basis } else { root_basis }
+        let origin = if p >= 0 { segs[p.to_u64()].global_end } else { root }
+        let start = ik_add(origin, ik_mul_v(basis, segs[at].start))
+        let turned = ik_mul(ik_mul(basis, segs[at].rest), segs[at].basis)
+        segs[at].global_start = start
+        segs[at].global_basis = turned
+        segs[at].global_end = ik_add(start, ik_mul_v(turned, segs[at].translation))
+    }
+}
+
+/// `AddSegmentList`: parents before children, the latest child first.
+priv fn ik_list_segments(segs: [IkSegment], at: u64, mut out: Vec<u64>) {
+    out.push(at)
+    let c = segs[at].child
+    while c >= 0 {
+        ik_list_segments(segs, c.to_u64(), mut out)
+        c = segs[c.to_u64()].sibling
+    }
+}
+
+/// `ConstrainPoleVector`: how far the root has to turn around the line to the goal, and the pole
+/// angle that was used.
+priv fn ik_pole_turn(segs: [IkSegment], p: IkPole, goal: [f64; 3], pole: [f64; 3], root: [[f64; 3]; 3]) -> ([[f64; 3]; 3], f32) {
+    let from = segs[0].global_start
+    let dir = ik_unit(ik_sub(segs[p.tip].global_end, from))
+    let root_x = root[0]
+    let root_z = root[2]
+    let pole_up = ik_unit(ik_sub(pole, from))
+    let angle = p.angle
+    let get = p.get_angle
+    while true {
+        let a = angle.to_f64()
+        let up = ik_add(ik_scale(root_x, std.f64.cos(a)), ik_scale(root_z, std.f64.sin(a)))
+        let pole_dir = if get { dir } else { ik_unit(ik_sub(goal, from)) }
+        let x = ik_unit(ik_cross(dir, up))
+        let y = ik_cross(x, dir)
+        let px = ik_unit(ik_cross(pole_dir, pole_up))
+        let py = ik_cross(px, pole_dir)
+        if !get {
+            let m = ik_transpose([x, y, ik_neg(dir)])
+            let pm = ik_transpose([px, py, ik_neg(pole_dir)])
+            return (ik_tmul(pm, m), angle)
+        }
+        angle = ik_acos(ik_dot(y, py)).to_f32()
+        let b = angle.to_f64()
+        if ik_dot(root_z, ik_add(ik_scale(y, std.f64.cos(b)), ik_scale(x, std.f64.sin(b)))) > 0.0 { angle = -angle }
+        get = false
+    }
+    (IK_UNIT3, angle)
+}
+
+/// `UpdateAngles`: moves the joints, or locks the ones at a limit and answers true for another try.
+priv fn ik_update_angles(mut segs: Vec<IkSegment>, order: [u64], mut jac: IkJacobian, mut norm: f64) -> bool {
+    let nearest: f64 = 1e10
+    let near_delta = IK_ZERO3
+    let near_seg: i64 = -1
+    let near_dof: u64 = 0
+    let locked = false
+    for at in order {
+        let r = ik_update_angle(mut segs[at], jac.d_theta)
+        for i in 0..segs[at].ndof {
+            if r.0[i] && !segs[at].locked[i] {
+                let d = ik_abs(r.1[i])
+                if d < IK_EPSILON {
+                    ik_lock(mut segs[at], i, mut jac, r.1)
+                    locked = true
+                } else if d < nearest {
+                    nearest = d
+                    near_delta = r.1
+                    near_seg = at.to_i64()
+                    near_dof = i
+                }
+            }
+        }
+    }
+    if near_seg >= 0 {
+        ik_lock(mut segs[near_seg.to_u64()], near_dof, mut jac, near_delta)
+        locked = true
+        norm = ik_max(nearest, norm)
+    }
+    if !locked {
+        for at in order {
+            segs[at].locked = [false, false, false]
+            ik_apply_angle(mut segs[at])
+        }
+    }
+    locked
+}
+/// `Lock`: the two axes of a swing lock together.
+priv fn ik_lock(mut s: IkSegment, dof: u64, mut jac: IkJacobian, delta: [f64; 3]) {
+    match s.kind {
+        .Swing => {
+            s.locked[0] = true
+            s.locked[1] = true
+            ik_lock_dof(mut jac, s.dof, delta[0])
+            ik_lock_dof(mut jac, s.dof + 1, delta[1])
+        },
+        .Spherical => if dof == 1 {
+            s.locked[1] = true
+            ik_lock_dof(mut jac, s.dof + 1, delta[1])
+        } else {
+            s.locked[0] = true
+            s.locked[2] = true
+            ik_lock_dof(mut jac, s.dof, delta[0])
+            ik_lock_dof(mut jac, s.dof + 2, delta[2])
+        },
+        .Fixed | .Revolute | .Elbow | .Translate => {
+            s.locked[dof] = true
+            ik_lock_dof(mut jac, s.dof + dof, delta[dof])
+        },
+    }
+}
+
+/// `IK_Solve`: true when it converged. Iterations allocate nothing.
+priv fn ik_solve(mut s: IkSolver, max_iterations: i32) -> bool {
+    let order: Vec<u64> = Vec.with_capacity(s.segs.len())
+    ik_list_segments(s.segs, 0, mut order)
+    let dof: u64 = 0
+    let length: f64 = 0.0
+    for at in order {
+        s.segs[at].dof = dof
+        dof += s.segs[at].ndof
+        length += s.segs[at].max_extension
+    }
+    if dof == 0 { return false }
+    let rows: u64 = 0
+    let sub_rows: u64 = 0
+    let weight: f64 = 0.0
+    let sub_weight: f64 = 0.0
+    for t in mut s.tasks {
+        if t.primary {
+            t.row = rows
+            rows += 3
+            weight += t.weight * t.weight
+        } else {
+            t.row = sub_rows
+            sub_rows += 3
+            sub_weight += t.weight * t.weight
+        }
+    }
+    if rows == 0 || ik_is_zero(weight) { return false }
+    let rescale = 1.0 / weight
+    let sub_rescale = if ik_is_zero(sub_weight) { 0.0 } else { 1.0 / sub_weight }
+    for t in mut s.tasks { t.weight = std.f64.sqrt(t.weight * t.weight * (if t.primary { rescale } else { sub_rescale })) }
+
+    let jac = ik_jacobian_new(dof, rows, s.sdls)
+    let sub = ik_jacobian_new(if sub_rows > 0 { dof } else { 0 }, sub_rows, s.sdls)
+    for at in order {
+        for i in 0..s.segs[at].ndof {
+            jac.weight[s.segs[at].dof + i] = s.segs[at].weight[i]
+            jac.weight_sqrt[s.segs[at].dof + i] = std.f64.sqrt(s.segs[at].weight[i])
+        }
+    }
+
+    let scale = (if length == 0.0 { 1.0 } else { 1.0 / length }).to_f32()
+    let f = scale.to_f64()
+    for t in mut s.tasks {
+        t.goal = ik_scale(t.goal, f)
+        t.clamp_length *= f
+    }
+    for g in mut s.segs { ik_scale_segment(mut g, f) }
+
+    let root = IK_UNIT3
+    let positions: u64 = 0
+    for t in s.tasks { if t.kind == .Position { positions += 1 } }
+    let poled = false
+    if s.pole is .Some(p) {
+        if positions < 2 {
+            ik_update_transform(mut s.segs, order, root, IK_ZERO3)
+            let r = ik_pole_turn(s.segs, p, ik_scale(p.goal, f), ik_scale(p.pole, f), s.segs[0].global_basis)
+            root = r.0
+            poled = true
+            s.pole = .Some(IkPole { angle: r.1, ..p })
+        }
+    }
+
+    let solved = false
+    for n in 0..max_iterations {
+        ik_update_transform(mut s.segs, order, root, IK_ZERO3)
+        for t in s.tasks {
+            if t.primary { ik_fill_jacobian(t, s.segs, mut jac) } else { ik_fill_jacobian(t, s.segs, mut sub) }
+        }
+        let norm: f64 = 0.0
+        while true {
+            ik_invert_jacobian(mut jac)
+            if sub_rows > 0 { ik_sub_task(mut jac, mut sub) }
+            if !ik_update_angles(mut s.segs, order, mut jac, mut norm) { break }
+        }
+        norm = ik_max(ik_step_norm(jac), norm)
+        if norm < 1e-3 && n > 10 {
+            solved = true
+            break
+        }
+    }
+    if poled {
+        let g = s.segs[0]
+        s.segs[0].basis = ik_mul(ik_mul(ik_mul(ik_invert(g.rest), root), g.rest), g.basis)
+    }
+    let back = (1.0 / scale).to_f64()
+    for g in mut s.segs { ik_scale_segment(mut g, back) }
+    solved
+}
+
+/// `IK_GetBasisChange`
+priv fn ik_basis_change(s: IkSegment) -> [[f32; 3]; 3] { ik_to_m3(ik_tmul(s.orig_basis, s.basis)) }
+/// `IK_GetTranslationChange` along Y.
+priv fn ik_slide_change(segs: [IkSegment], seg: u64) -> f32 {
+    let at = ik_slide_of(segs, seg)
+    if at < 0 { return 0.0 }
+    (segs[at.to_u64()].translation[1] - segs[at.to_u64()].orig_translation[1]).to_f32()
+}

@@ -1,0 +1,52 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Rendering
+
+## Orrery: an operator-only scene
+
+From a fresh startup scene, run `out/blood-blender script pkg/render/examples/orrery.jsonl`. The same lines are operator calls for MCP. The last one writes `orrery.png` in the current directory at 1280×800 and 96 samples. For a draft, set `render.resolution_percentage` to 25 and `samples` to 4. For the reference, run `blender -b --python-exit-code 1 -P pkg/render/tools/orrery.py -- orrery-cycles.png`. The Blender script reads the same commands, not the Blood render.
+
+`data.new_shader` creates a reusable `NodeTree`. Give each node a name and a Blender `type`, optional `inputs` and `outputs` keyed by socket identifier, and `settings` for properties like `distribution`. Each link is `[source, output, destination, input]`. `data.new` or `data.set` binds the result with `"node_tree":"NodeTree/Name"` on a material, world or light. For a new mesh use `object.material_slot_add`, then set `material_slots[0].link` to `OBJECT` and `material_slots[0].material` to `Material/Name`. The authoring operator checks node and socket identifiers before inserting the tree. Shading options and external image names are resolved at render time.
+
+## Baking
+
+With a visible mesh active, run `{"op":"object.bake","args":{"type":"EMIT","width":512,"height":512,"samples":4,"filepath":"emission.png"}}`. A camera is not required. `uv_layer` chooses a corner UV map; by default the active one is used. `render.bake` in editor state holds the PNG independently of Render Result. `render.bake(mut context, request, images)` returns the float RGBA buffer including values outside the PNG range. Use one sample for POSITION: Blender accumulates that pass rather than averaging it.
+
+The live `setting.cycles.bake_type` sweep compares all twelve types at one and four samples against the float target of Blender's `object.bake`. The test uses an unwrapped plane under a parented cube and its instance. This is the active-mesh image path, not full operator parity: no multires, projection from selected objects, cages, vertex-color target, in-place image data-block edits, pass filters or adjacent-face margins. Margins extend filled texels. Tangent normals use the triangle UV basis rather than MikkTSpace, so smooth seams can differ. The rasterizer does not yet conservatively fill subpixel UV islands.
+
+## Window and MCP
+
+`use_solid` and `use_sky` control the mesh and world contributions independently. For volumes use `volume_bounces`, `volume_biased`, `volume_step_rate` and `volume_max_steps`. The `world` object accepts `volume_sampling` and `volume_step_size`. The `materials` map accepts `volume_sampling`, `volume_step_rate`, `emission_sampling` and `use_bump_map_correction` by material data name. The five `use_pass_volume_` switches are `direct`, `indirect`, `scatter`, `transmit` and `majorant`. Scatter and transmit expose the RGBE-filtered path guiding buffers, not the raw accumulated radiance.
+
+`render.render` can render a region: set `use_border` and normalized `border_min_x`, `border_max_x`, `border_min_y`, `border_max_y` measured from the lower left. Outside the region the full image and its passes are zero. `use_crop_to_border` instead returns only the rectangle. These are request options, independent of window viewport borders. `use_sample_subset` restricts the full sequence to `sample_offset` and `sample_subset_length`; `use_animated_seed` mixes the frame and subframe into `seed`.
+
+Call `render.register(mut registry)` once before constructing `ops.Session`. With an active camera, `session.run(ops.Call { id: "render.render" })` renders the active view layer at its document resolution. Use `run_with_files` for `images` (paths matching the Image Texture nodes) or `write_still: true` plus `filepath`. `render.result(context)` borrows a `core.Value` with `width`, `height`, `samples`, `mime_type` and base64 `data`. `render.result_png(context)` returns the PNG bytes. Render Result is editor state, not a change to the document or undo stack.
+
+For interactive rendering use `render.Job.start(mut context, request, move images)` under `std.tasks.PoolTasks`, then `job.step(1)` between events. `job.progress()` reports samples, total, fraction and state. `job.preview()` gives bottom-up RGBA8, `job.image()` gives scene-linear RGBA, and `job.cancel()` stops further sampling. `job.publish(mut context)` replaces the last Render Result only on success. The synchronous operator uses Blood's deterministic scheduler because the registry accepts only service-free functions.
+
+`prepare` updates the dependency graph and snapshots evaluated meshes, material slots, parenting, camera, lights and world. This is a still-frame operator. It does not yet gather motion steps, collection instances or curves from the document. Cycles options absent from the document are operator properties. Default: 16 samples, blue noise, Standard display. The working limit is 16 megapixels. `tools/document.py` builds the Blender reference for the operator test.
+
+`render.render` accepts Cycles bounce limits, `blur_glossy`, sample clamps, `pixel_filter_type`, `filter_width`, `film_exposure`, glass transparency and fast GI. `film_exposure` scales the linear film; `exposure` is a display adjustment in stops. Glass transparency also needs `render.film_transparent` on the scene. Use `world` for `sampling_method` (`NONE`, `AUTOMATIC`, or `MANUAL`), `sample_map_resolution`, `use_shadows` and `max_bounces`. The default is a manual 512-wide map. Set `lights` by light data name, e.g. `{"Point":{"max_bounces":0,"use_multiple_importance_sampling":false},"Area":{"is_portal":true}}`. These options apply to one render, not the document.
+
+Request `use_pass_cryptomatte_object`, `use_pass_cryptomatte_material` or `use_pass_cryptomatte_asset` in `passes`. `pass_cryptomatte_depth` defaults to 6. Each numbered RGBA plane (`CryptoObject00`, `CryptoObject01`, …) holds two ID/coverage pairs. `render.result` publishes their manifests in `metadata`. `Job.read_pass` accepts the numbered names or the switch for all planes together. Light groups on the active layer automatically produce `Combined_<name>` RGB planes. `tools/lightgroups.py` regenerates both reference planes; the live matte checks compare the four bytes of each ID separately so that small float bit patterns cannot disappear inside a color tolerance.
+
+`Render.passes` takes view-layer property names such as `use_pass_normal` and `use_pass_z`. `Job.read_pass` returns the matching bottom-up float buffer. Published `render.result.passes` uses Blender's pass names, with `channels` and base64 little-endian f32 `data` per entry. Layer sample counts can override the scene limit, be bounded by it, or be ignored. `render.swap_dimensions` swaps X and Y. The generated registry picks up both operators through `tools/wire/wire`.
+
+## Materials
+
+`render.Library` implements `trace.Materials` with `shade` programs. Build a material with `Library.tree` for a `core.NodeTree`, or `Library.compile` for a `shade.Graph`. Add materials in shader-slot order, then assign `scene.shaders = library.shaders()`. `combined` returns scene-linear premultiplied RGBA in a `pixels.Buffer`. `display` and `png` produce straight display pixels, Standard or Raw, with exposure in stops.
+
+`Image.png` decodes a PNG texture. Add the image to `Library.images` under the name in the image node's `image` setting before compiling. Flat, blended box, sphere and tube image projections and equirectangular and mirror-ball environments use `pixels.interp`. The live checks exercise all 72 projection, interpolation and extension combinations on a tilted surface and a world. Byte sRGB textures are decoded after interpolation, as in Cycles. No UDIM, texture mipmaps, OSL, or nested image-driven coordinates. Subsurface is approximated as diffuse; ray portals and legacy OSL ramps are unsupported.
+
+Ambient Occlusion, Bevel and Raycast run against the render BVH. AO supports both outputs, inside rays and object-local queries. Bevel samples the current object's triangles with the Cycles cubic radius distribution and combines their normals. Raycast shares one hit across its five built-in outputs, with optional object-local traversal. Dynamic sampled-attribute sockets and probe-to-probe inputs are not supported. `tools/shaders.py` tests the nodes on a cube with a smaller occluder. These nodes need a render context and are not available in standalone `shade` programs.
+
+## Compare an actual Blender scene
+
+```sh
+blood build render.main -o /tmp/render
+~/blender/blender -b --python-exit-code 3 -P pkg/render/tools/scene.py -- /tmp/still 640 48
+/tmp/render /tmp/still /tmp/still/blood.png
+```
+
+The exporter creates `still.blend`, evaluates the geometry, writes the shader graphs, and renders `cycles.png` and `cycles.f32` in Blender 5.3.1. The Blood executable reads only the scene, graphs and textures, not Blender's result. It writes a PNG and a scene-linear `.f32` sidecar. The fixture is the same script at its default 48×30, 16 samples. `blood test pkg/render` compares all RGBA channels against the EXR values (RMS <2e-5, maximum <1e-3 for accumulated glossy paths). The exported folder is a trusted test input, not a `.blend` reader.
+
+`tools/parity/parity --from pkg/render` checks the document and shader paths. Run `blender -b -P pkg/render/tools/shaders.py` to regenerate the shader **inputs** under `inputs/`. The oracle rebuilds each graph in Blender, checks that its serialized inputs still agree, and compares the render against the unmodified scene for effect. Linear passes allow 1e-4 absolute plus 2e-5 relative error per channel and 2e-5 RMS; byte output allows one code value. `tools/refraction.py` captures the first samples on shared diagonals and a glass exit touching the floor, where tiny coordinate differences can change which triangle is hit.

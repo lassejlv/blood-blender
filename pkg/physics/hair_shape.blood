@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/editors/physics/particle_edit.cc and particle_object.cc
+namespace physics
+
+pub fn Strand.selected(s: Strand) -> bool { !s.hide && s.keys.any({ key => key.select }) }
+
+priv fn Strand.length(s: Strand) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..s.keys.len() { sum += sim.vec.normalize(s.keys[i].co.sub(s.keys[i-1].co)).len }
+    sum
+}
+
+priv fn Strand.resize(mut s: Strand, target: f32) {
+    let current = s.length()
+    if current == 0.0 { return }
+    let scale = target / current
+    let last = s.keys[0].co
+    for i in 1..s.keys.len() {
+        let delta = s.keys[i].co.sub(last)
+        last = s.keys[i].co
+        s.keys[i].co = s.keys[i-1].co.add(delta.scale(scale))
+    }
+}
+
+priv struct EmitterField { tree: sim.kdtree.Tree, normals: Vec<math.Vec3> }
+
+priv fn emitter_field(c: ops.Context) -> EmitterField fails { ops.Error } {
+    let .Some(m) = c.graph.mesh(c.doc, c.doc.active()) else { fail .Failed("Missing hair emitter") }
+    let mesh = emitter(m) catch { e => fail .Failed("$e") }
+    let field = EmitterField { tree: sim.kdtree.Tree.empty(), normals: [] }
+    for f in mesh.faces {
+        let pos = math.Vec3.ZERO
+        let normal = math.Vec3.ZERO
+        let n: u64 = if f.quad { 4 } else { 3 }
+        for j in 0..n {
+            pos = pos.add(mesh.positions[f.v[j].to_u64()])
+            normal = normal.add(mesh.normals[f.v[j].to_u64()])
+        }
+        field.tree.insert(field.normals.len().to_i32(), pos.scale(1.0 / n.to_f32()))
+        field.normals.push(sim.vec.unit(normal))
+    }
+    field.tree.balance()
+    field
+}
+
+priv fn Strand.apply_lengths(mut s: Strand, field: EmitterField) {
+    let lengths = [sim.vec.normalize(s.keys[i].co.sub(s.keys[i-1].co)).len for i in 1..s.keys.len()]
+    let matrix = s.root
+    let back = sim.particles.invert(matrix)
+    for k in mut s.keys { k.co = matrix.transform_point3(k.co) }
+    let distance = s.keys[1].co.sub(s.keys[0].co).length() * (0.75 * 0.25)
+    for i in 1..s.keys.len() {
+        let co = s.keys[i].co
+        if field.tree.nearest(co) is .Some(hit) {
+            let normal = field.normals[hit.index.to_u64()]
+            let dot = co.sub(hit.co).dot(normal)
+            if dot < distance { s.keys[i].co = co.add(sim.vec.unit(normal).scale(distance - dot)) }
+        }
+        if i == 1 { distance *= 1.3333 }
+    }
+    for k in mut s.keys { k.co = back.transform_point3(k.co) }
+    for i in 1..s.keys.len() {
+        let prev = s.keys[i-1].co
+        let direction = sim.vec.unit(s.keys[i].co.sub(prev))
+        s.keys[i].co = prev.add(direction.scale(lengths[i-1]))
+    }
+}
+
+priv fn root_inside(shape: sim.surface.Surface, co: math.Vec3) -> bool {
+    let ray = sim.geom.TriRay.new(co, math.Vec3.X)
+    let count: u64 = 0
+    let _ = shape.tree.ray(sim.bvh.Ray { origin: co, direction: math.Vec3.X }, sim.bvh.RayHit { dist: sim.vec.FLT_MAX }) { i, mut _hit =>
+        let tri = shape.corners(i.to_u64())
+        if ray.hit(tri[0], tri[1], tri[2]) is .Some(_) { count += 1 }
+    }
+    count % 2 == 1
+}
+
+priv fn clip_strand(mut s: Strand, shape: sim.surface.Surface, to_shape: math.Mat4, segments: u64, bspline: bool) -> bool {
+    if s.keys.len() < 2 { return false }
+    let keys = [sim.particles.HairKey { co: k.co, time: k.time, weight: k.weight } for k in s.keys]
+    let start = keys[0].time
+    let span = keys[keys.len()-1].time - start
+    if span <= 0.0 { return false }
+    let cursor: u64 = 1
+    let a = to_shape.transform_point3(sim.particles.hair_at(keys, start, bspline, mut cursor).co)
+    if !root_inside(shape, a) {
+        s.keys.clear()
+        return true
+    }
+    for k in 0..segments {
+        let time = start + (k + 1).to_f32() / segments.to_f32() * span
+        let b = to_shape.transform_point3(sim.particles.hair_at(keys, time, bspline, mut cursor).co)
+        let line = sim.vec.normalize(b.sub(a))
+        if line.len > 0.0 && shape.ray(a, line.dir, line.len) is .Some(hit) {
+            let fraction = (hit.dist / line.len + k.to_f32()) / segments.to_f32()
+            cursor = 1
+            for j in 1..keys.len() {
+                let t = fraction * j.to_f32() / (keys.len()-1).to_f32()
+                s.keys[j].co = sim.particles.hair_at(keys, start + span*t, bspline, mut cursor).co
+            }
+            return true
+        }
+        a = b
+    }
+    false
+}
+
+/// Trim selected hair to the mesh chosen as the particle edit shape
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "particle.shape_cut", name: "Shape Cut")
+pub struct HairShapeCut {}
+
+impl ops.Operator for HairShapeCut {
+    fn op_poll(c: ops.Context) -> Option<str> { hair_edit_poll(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let (i, system) = active_particles(c.doc)?
+        let ob = c.doc.active()
+        let cutter = system.edit.shape_object
+        c.update()
+        let .Some(mesh) = c.graph.mesh(c.doc, cutter) else { fail .Failed("Choose a shape mesh") }
+        let .Some(inv) = c.graph.matrix_world(cutter).try_inverse() else { fail .Failed("Singular shape transform") }
+        let shape = sim.surface.Surface.new(mesh.positions, triangles(mesh))
+        let selected = system.edit.strands.any({ s => s.selected() })
+        let segments = 1u64 << std.num.min(10u32, system.edit.display_step).to_u64()
+        let field = emitter_field(c)?
+        let world = c.graph.matrix_world(ob)
+        let connected = !system.edit.disconnected
+        let bspline = system.settings.use_hair_bspline
+        let cut: Vec<u64> = []
+        let removed = false
+        for j in 0..system.edit.strands.len() {
+            let s = system.edit.strands[j]
+            if s.hide || selected && !s.selected() { continue }
+            let m = if connected { inv.mul(world).mul(s.root) } else { inv }
+            if clip_strand(mut system.edit.strands[j], shape, m, segments, bspline) {
+                if system.edit.strands[j].keys.is_empty() { removed = true }
+                else { cut.push(j) }
+            }
+        }
+        if removed { system.edit.strands.retain { s => !s.keys.is_empty() } }
+        else if connected { for j in cut { system.edit.strands[j].apply_lengths(field) } }
+        write_system(mut c.doc, ob, i, move system)
+        .Finished
+    }
+}
+
+pub fn prepare_strands(c: ops.Context, mut edit: HairEdit) fails { ops.Error } {
+    if edit.disconnected { return }
+    let field = emitter_field(c)?
+    for strand in mut edit.strands {
+        if strand.keys.len() >= 2 { strand.apply_lengths(field) }
+    }
+}
+
+priv fn Strand.resample(mut s: Strand, count: u64, bspline: bool) {
+    let n = s.keys.len()
+    if n < 2 { return }
+    let keys = [sim.particles.HairKey { co: k.co, weight: k.weight, time: k.time } for k in s.keys]
+    let out: Vec<EditKey> = []
+    let at: u64 = 1
+    if count == 0 {
+        for i in 0..n-1 {
+            out.push(s.keys[i])
+            if s.keys[i].select && s.keys[i+1].select {
+                let time = (s.keys[i].time + s.keys[i+1].time) * 0.5
+                let v = sim.particles.hair_at(keys, time, bspline, mut at)
+                out.push(EditKey { co: v.co, time, select: true })
+            }
+        }
+        out.push(s.keys[n-1])
+    } else {
+        let first = s.keys[0]
+        let last = s.keys[n-1]
+        let step = (last.time - first.time) / (count - 1).to_f32()
+        out.push(EditKey { co: first.co, time: first.time, select: true })
+        for i in 1..count-1 {
+            let time = first.time + step * i.to_f32()
+            let sample = first.time + (last.time - first.time) * (i.to_f32() / (count-1).to_f32())
+            let v = sim.particles.hair_at(keys, sample, bspline, mut at)
+            out.push(EditKey { co: v.co, time, select: true })
+        }
+        out.push(EditKey { co: last.co, time: last.time, select: true })
+    }
+    s.keys = move out
+}
+
+priv fn HairEdit.merge_roots(mut edit: HairEdit, threshold: f32) -> bool {
+    let changed = false
+    loop {
+        let tree = sim.kdtree.Tree.empty()
+        for i in 0..edit.strands.len() {
+            let s = edit.strands[i]
+            if s.selected() { tree.insert(i.to_i32(), s.root.transform_point3(s.keys[0].co)) }
+        }
+        tree.balance()
+        let removed = false
+        for i in 0..edit.strands.len() {
+            let s = edit.strands[i]
+            if !s.selected() { continue }
+            let pos = s.root.transform_point3(s.keys[0].co)
+            if tree.nearest_n(pos, 10).any({ hit => hit.index.to_u64() > i && hit.dist < threshold }) {
+                edit.strands[i].keys.clear()
+                removed = true
+            }
+        }
+        if !removed { break }
+        edit.strands.retain { s => !s.keys.is_empty() }
+        changed = true
+    }
+    changed
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum DeleteHair { @std.Default(default) Particle, Key }
+
+@derive(Copy)
+priv enum StrandEdit { Delete(DeleteHair), Resample(u64), Unify, Merge(f32), Clear }
+
+priv fn edit_strands(mut c: ops.Context, action: StrandEdit) -> ops.Status fails { ops.Error } {
+    let (i, system) = active_particles(c.doc)?
+    let edit = std.mem.take(mut system.edit)
+    match action {
+        .Delete(kind) => {
+            if kind == .Key {
+                for strand in mut edit.strands { if strand.selected() { strand.keys.retain { key => !key.select } } }
+                edit.strands.retain { strand => strand.keys.len() >= 2 }
+            } else { edit.strands.retain { strand => !strand.selected() } }
+        },
+        .Resample(count) => {
+            let field = emitter_field(c)?
+            let fixed = !edit.disconnected
+            for strand in mut edit.strands {
+                if !strand.selected() { continue }
+                strand.resample(count, system.settings.use_hair_bspline)
+                if count > 0 && fixed && strand.keys.len() > 1 { strand.apply_lengths(field) }
+            }
+        },
+        .Unify => {
+            let sum: f32 = 0.0
+            let count: u64 = 0
+            for strand in edit.strands { if strand.selected() { sum += strand.length(); count += 1 } }
+            if sum == 0.0 || count == 0 { return .Cancelled }
+            let fixed = !edit.disconnected
+            let field = emitter_field(c)?
+            for strand in mut edit.strands {
+                if !strand.selected() { continue }
+                strand.resize(sum / count.to_f32())
+                if fixed && strand.keys.len() > 1 { strand.apply_lengths(field) }
+            }
+        },
+        .Merge(distance) => {
+            if edit.disconnected || !edit.merge_roots(distance) { return .Cancelled }
+        },
+        .Clear => { edit = HairEdit {} },
+    }
+    system.edit = move edit
+    let p = c.doc.active()
+    write_system(mut c.doc, p, i, move system)
+    .Finished
+}
+
+priv fn attach_hair(mut c: ops.Context, all: bool, detach: bool) -> ops.Status fails { ops.Error } {
+    let p = c.doc.active()
+    let .Some(active) = active_system(c.doc, p) else { return .Cancelled }
+    let slots = particle_indices(c.doc.main.objects.at(p))
+    let changed = false
+    for i in slots {
+        if !all && i != active { continue }
+        let mod = c.doc.main.objects.at(p).modifiers[i].settings.open<ParticleModifier>() catch { e => fail .Failed("$e") }
+        let system = mod.particle_system
+        if system.settings.type != .Hair || system.edit.disconnected == detach { continue }
+        capture(mut c, p, i, mut system)?
+        let world = c.graph.matrix_world(p)
+        for strand in mut system.edit.strands {
+            let m = world.mul(strand.root)
+            if !detach {
+                let .Some(back) = m.try_inverse() else { fail .Failed("The emitter transform cannot be inverted") }
+                m = back
+            }
+            for key in mut strand.keys { key.co = m.transform_point3(key.co) }
+        }
+        system.edit.disconnected = detach
+        write_system(mut c.doc, p, i, move system)
+        changed = true
+    }
+    if changed { .Finished } else { .Cancelled }
+}

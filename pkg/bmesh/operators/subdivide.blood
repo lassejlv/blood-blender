@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/operators/bmo_subdivide.cc, without shape keys.
+
+namespace bmesh
+
+const SUBD_CUT: u16 = 1
+const SUBD_INNER: u16 = 8
+const SUBD_PART: u16 = 16
+
+/// What to do in a quad when two edges that meet are cut.
+@derive(Copy, Eq, Show)
+pub enum QuadCorner { StraightCut, InnerVert, Path, Fan }
+
+/// How to subdivide. See `BMesh.subdivide_edges`.
+@derive(Copy)
+pub struct Subdivide {
+    cuts: u32 = 1,
+    smooth: f32 = 0.0,
+    falloff: Falloff = .Linear,
+    smooth_even: bool = false,
+    fractal: f32 = 0.0,
+    along_normal: f32 = 0.0,
+    seed: u32 = 0,
+    corner: QuadCorner = .StraightCut,
+    /// Also cut up quads and triangles with a single cut edge, so that no n-gons are left.
+    single_edge: bool = false,
+    /// Fill quads and triangles with all edges cut with a grid.
+    grid_fill: bool = false,
+    only_quads: bool = false,
+}
+
+/// What a subdivision made.
+pub struct Subdivided {
+    /// Inside the faces, and the new vertices on the edges.
+    inner: Geom,
+    /// The parts of the edges, and the vertices between them.
+    parts: Geom,
+}
+
+@derive(Copy, Eq)
+priv enum Pattern { None, Quad1, Path, InnerVert, Fan, Quad3, Quad4, Tri1, Tri3 }
+
+/// While it runs, the vertices stay where a straight cut puts them, and `to` has where they go.
+priv struct Cutter { how: Subdivide, to: Vec<math.Vec3>, offset: math.Vec3 }
+
+fn mix3(a: math.Vec3, b: math.Vec3, t: f32) -> math.Vec3 {
+    let s = 1.0 - t
+    math.Vec3 { x: s * a.x + t * b.x, y: s * a.y + t * b.y, z: s * a.z + t * b.z }
+}
+
+/// Two directions square to `n`. `ortho_basis_v3v3_v3`.
+pub fn ortho_basis(n: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let f = n.x * n.x + n.y * n.y
+    if f > 1.1920929e-07 {
+        let d: f32 = 1.0 / f.sqrt()
+        let a = math.Vec3 { x: n.y * d, y: -n.x * d, z: 0.0 }
+        return (a, math.Vec3 { x: -n.z * a.y, y: n.z * a.x, z: n.x * a.y - n.y * a.x })
+    }
+    (math.Vec3 { x: if n.z < 0.0 { -1.0 } else { 1.0 }, y: 0.0, z: 0.0 }, math.Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+}
+
+/// Between two directions, `None` when they are opposite. `interp_v3_v3v3_slerp`.
+pub fn slerp3(a: math.Vec3, b: math.Vec3, t: f32) -> Option<math.Vec3> {
+    let cosom = geom.dot3(a, b)
+    if cosom < -1.0 + 1.1920929e-07 { return .None }
+    if geom.fabs(cosom) >= 1.0 - 0.0001 { return .Some(mix3(a, b, t)) }
+    let omega = core.acosf(cosom)
+    let sinom = core.sinf(omega)
+    let (wa, wb) = (core.sinf((1.0 - t) * omega) / sinom, core.sinf(t * omega) / sinom)
+    .Some(geom.madd3(geom.mul3(a, wa), b, wb))
+}
+
+/// On the arc through two points with these normals. `interp_slerp_co_no_v3`.
+priv fn slerp_with_normals(co_a: math.Vec3, no_a: math.Vec3, co_b: math.Vec3, no_b: math.Vec3, dir: math.Vec3, fac: f32) -> math.Vec3 {
+    let center = geom.mul3(geom.add3(co_a, co_b), 0.5)
+    let (ortho, len) = geom.normalize_len3(geom.cross3(geom.normalize3(geom.add3(no_a, no_b)), dir))
+    if len != 0.0 {
+        let pa = geom.plane_from_point_normal_v3(co_a, geom.cross3(ortho, no_a))
+        let pb = geom.plane_from_point_normal_v3(co_b, geom.cross3(ortho, no_b))
+        let pc = geom.plane_from_point_normal_v3(co_b, ortho)
+        if geom.isect_plane_plane_plane_v3(pa, pb, pc) is .Some(x) { center = x }
+    }
+    let (a, dist_a) = geom.normalize_len3(geom.sub3(co_a, center))
+    let (b, dist_b) = geom.normalize_len3(geom.sub3(co_b, center))
+    if slerp3(a, b, fac) is .Some(d) { geom.madd3(center, d, dist_b * fac + dist_a * (1.0 - fac)) } else { mix3(co_a, co_b, fac) }
+}
+
+priv fn noise(x: f32, y: f32, z: f32) -> f32 { geom.noise.generic_turbulence(1.0, x, y, z, 15, false, .PerlinNew) - 0.5 }
+
+/// Decides where a vertex goes that is `fac` of the way from one point to another. `alter_co`.
+priv fn Cutter.place(mut c: Cutter, bm: BMesh, v: Vert, fac: f32, a: VertData, b: VertData) {
+    let co = v.co(bm)
+    if c.how.smooth != 0.0 {
+        let dir = geom.normalize3(geom.sub3(a.co, b.co))
+        let other = geom.madd3(a.no, dir, -(2.0 * geom.dot3(a.no, dir)))
+        let from_a = if geom.len_sq3(geom.sub3(a.no, other)) < 0.00001 { mix3(a.co, b.co, fac) } else { slerp_with_normals(a.co, a.no, b.co, other, dir, fac) }
+        other = geom.madd3(b.no, dir, -(2.0 * geom.dot3(b.no, dir)))
+        let from_b = if geom.len_sq3(geom.sub3(b.no, other)) < 0.00001 { mix3(a.co, b.co, fac) } else { slerp_with_normals(a.co, other, b.co, b.no, dir, fac) }
+        co = mix3(from_a, from_b, fac)
+        let smooth: f32 = 1.0
+        if c.how.falloff != .Linear { smooth = 1.0 + c.how.falloff.at(geom.fabs(1.0 - 2.0 * geom.fabs(0.5 - fac))) }
+        if c.how.smooth_even { smooth *= geom.shell_v3v3_mid_normalized_to_dist(a.no, b.no) }
+        smooth *= c.how.smooth
+        if smooth != 1.0 { co = mix3(mix3(a.co, b.co, fac), co, smooth) }
+    }
+    if c.how.fractal != 0.0 {
+        let scale = c.how.fractal * geom.dist3(a.co, b.co)
+        let normal = geom.mul3(geom.add3(a.no, b.no), 0.5)
+        let (u, w) = ortho_basis(normal)
+        let p = geom.mul3(geom.add3(v.co(bm), c.offset), 10.0)
+        co = geom.madd3(co, normal, scale * noise(p.x, p.y, p.z))
+        co = geom.madd3(co, u, scale * noise(p.y, p.x, p.z) * (1.0 - c.how.along_normal))
+        co = geom.madd3(co, w, scale * noise(p.y, p.z, p.x) * (1.0 - c.how.along_normal))
+    }
+    while c.to.len() <= v.at() { c.to.push(math.Vec3.ZERO) }
+    c.to[v.at()] = co
+}
+
+/// Moves every vertex to where it goes.
+priv fn Cutter.apply(c: Cutter, mut bm: BMesh) { for v in bm.verts() { bm.v[v.at()].co = c.to[v.at()] } }
+
+/// Puts a vertex into an edge: `split` of the way along the edge, `fac` of the way from `a` to `b`.
+priv fn Cutter.add_vert(mut c: Cutter, mut bm: BMesh, e: Edge, split: f32, fac: f32, a: Vert, b: Vert) -> (Vert, Edge) {
+    let (v, e_new) = bm.edge_split(e, e.v1(bm), split)
+    v.o_on(mut bm, SUBD_INNER)
+    let (da, db) = (bm.v[a.at()], bm.v[b.at()])
+    c.place(bm, v, fac, da, db)
+    bm.v[v.at()].no = geom.normalize3(mix3(da.no, db.no, fac))
+    (v, e_new)
+}
+
+/// The cut `i` of `n` on an edge from `a` to `b`. `subdivide_edge_num`.
+priv fn Cutter.add_cut(mut c: Cutter, mut bm: BMesh, e: Edge, i: u32, n: u32, a: Vert, b: Vert) -> (Vert, Edge) {
+    c.add_vert(mut bm, e, 1.0 / (n + 1 - i).to_f32(), (i + 1).to_f32() / (n + 1).to_f32(), a, b)
+}
+
+/// `bm_subdivide_multicut`.
+priv fn Cutter.cut_edge(mut c: Cutter, mut bm: BMesh, e: Edge) {
+    let (a, b) = (e.v1(bm), e.v2(bm))
+    for i in 0..c.how.cuts {
+        let (v, e_new) = c.add_cut(mut bm, e, i, c.how.cuts, a, b)
+        v.o_on(mut bm, SUBD_CUT | SUBD_PART)
+        e.o_on(mut bm, SUBD_CUT | SUBD_PART)
+        e_new.o_on(mut bm, SUBD_CUT | SUBD_PART)
+    }
+    let (da, db) = (bm.v[a.at()], bm.v[b.at()])
+    c.place(bm, a, 0.0, da, db)
+    c.place(bm, b, 1.0, da, db)
+}
+
+/// Splits the smallest face that has both vertices between them. Answers the edge and the face.
+priv fn connect_smallest_face(mut bm: BMesh, a: Vert, b: Vert) -> (Edge, Face) {
+    let .Some((la, lb)) = bm.vert_pair_share_face_by_len(a, b, true) else { return (Edge.NIL, Face.NIL) }
+    let (f_new, l_new) = bm.face_split(la.f(bm), la, lb, Edge.NIL, false)
+    if l_new.is_nil() { (Edge.NIL, f_new) } else { (l_new.e(bm), f_new) }
+}
+
+priv fn mark_inner(mut bm: BMesh, x: (Edge, Face)) {
+    if !x.0.is_nil() { x.0.o_on(mut bm, SUBD_INNER) }
+    if !x.1.is_nil() { x.1.o_on(mut bm, SUBD_INNER) }
+}
+
+/// Which corners have to be cut for a pattern, starting from its first.
+priv fn Pattern.cut_edges(p: Pattern) -> Vec<bool> {
+    match p {
+        .Quad1 => [true, false, false, false].to_vec(),
+        .Path | .InnerVert | .Fan => [true, true, false, false].to_vec(),
+        .Quad3 => [true, true, true, false].to_vec(),
+        .Quad4 => [true, true, true, true].to_vec(),
+        .Tri1 => [true, false, false].to_vec(),
+        .Tri3 => [true, true, true].to_vec(),
+        .None => [],
+    }
+}
+
+/// Where in the ring of edges the pattern fits.
+priv fn fits(cut: Vec<bool>, want: Vec<bool>) -> Option<u64> {
+    let n = want.len()
+    if cut.len() != n { return .None }
+    for a in 0..n {
+        let ok = true
+        for b in 0..n { if cut[(a + b) % n] != want[b] { ok = false; break } }
+        if ok { return .Some(a) }
+    }
+    .None
+}
+
+/// Connects the cuts of one face. `v` are its vertices, from the first after the one the pattern
+/// starts at.
+priv fn Cutter.fill(mut c: Cutter, mut bm: BMesh, p: Pattern, v: Vec<Vert>) {
+    let n = c.how.cuts.to_u64()
+    match p {
+        .None => {},
+        .Quad1 => {
+            let add: u64 = 2
+            for i in 0..n {
+                if n % 2 == 0 && i == n / 2 { add -= 1 }
+                let _ = connect_smallest_face(mut bm, v[i], v[n + add])
+                if n % 2 == 1 && i == n / 2 { add -= 1; let _ = connect_smallest_face(mut bm, v[i], v[n + add]) }
+            }
+        },
+        .Path => {
+            for i in 0..n { let _ = connect_smallest_face(mut bm, v[i], v[n + (n - i)]) }
+            let _ = connect_smallest_face(mut bm, v[n * 2 + 3], v[n * 2 + 1])
+        },
+        .InnerVert => {
+            let last = v[n]
+            for k in 0..n {
+                let i = n - 1 - k
+                let (e, _f) = connect_smallest_face(mut bm, v[i], v[n + (n - i)])
+                if e.is_nil() { continue }
+                let (x, _e) = c.add_vert(mut bm, e, 0.5, 0.5, e.v1(bm), e.v2(bm))
+                if i != n - 1 { let _ = connect_smallest_face(mut bm, last, x) }
+                last = x
+            }
+            let _ = connect_smallest_face(mut bm, last, v[n * 2 + 2])
+        },
+        .Fan => {
+            for i in 0..n {
+                let _ = connect_smallest_face(mut bm, v[i], v[n * 2 + 2])
+                let _ = connect_smallest_face(mut bm, v[n + (n - i)], v[n * 2 + 2])
+            }
+        },
+        .Quad3 => {
+            let add: u64 = 0
+            for i in 0..n {
+                if i == n / 2 {
+                    if n % 2 != 0 { let _ = connect_smallest_face(mut bm, v[n - i - 1 + add], v[i + n + 1]) }
+                    add = n * 2 + 2
+                }
+                let _ = connect_smallest_face(mut bm, v[n - i - 1 + add], v[i + n + 1])
+            }
+            for i in 0..n / 2 + 1 { let _ = connect_smallest_face(mut bm, v[i], v[(n - i) + n * 2 + 1]) }
+        },
+        .Quad4 => c.fill_quad(mut bm, v),
+        .Tri1 => { for i in 0..n { let _ = connect_smallest_face(mut bm, v[i], v[n + 1]) } },
+        .Tri3 => c.fill_tri(mut bm, v),
+    }
+}
+
+/// `quad_4edge_subdivide`.
+priv fn Cutter.fill_quad(mut c: Cutter, mut bm: BMesh, v: Vec<Vert>) {
+    let n = c.how.cuts.to_u64()
+    let s = n + 2
+    let lines: Vec<Vert> = Vec.filled(s * s, Vert.NIL)
+    for i in 0..s { lines[i] = v[n * 3 + 2 + (n + 1 - i)]; lines[(s - 1) * s + i] = v[n + i] }
+    for i in 0..n {
+        let (a, b) = (v[i], v[n + 1 + n + 1 + (n - i - 1)])
+        let (e, f) = connect_smallest_face(mut bm, a, b)
+        if e.is_nil() { continue }
+        mark_inner(mut bm, (e, f))
+        lines[(i + 1) * s] = a
+        lines[(i + 1) * s + s - 1] = b
+        for k in 0..n {
+            let (x, e_new) = c.add_cut(mut bm, e, k.to_u32(), n.to_u32(), a, b)
+            e_new.o_on(mut bm, SUBD_INNER)
+            lines[(i + 1) * s + k + 1] = x
+        }
+    }
+    for i in 1..s {
+        for j in 1..n + 1 {
+            let (a, b) = (lines[i * s + j], lines[(i - 1) * s + j])
+            if !a.is_nil() && !b.is_nil() { let made = connect_smallest_face(mut bm, a, b); mark_inner(mut bm, made) }
+        }
+    }
+}
+
+/// `tri_3edge_subdivide`.
+priv fn Cutter.fill_tri(mut c: Cutter, mut bm: BMesh, v: Vec<Vert>) {
+    let n = c.how.cuts.to_u64()
+    let lines: Vec<Vec<Vert>> = [[v[n * 2 + 1]].to_vec()]
+    for i in 0..n {
+        let (a, b) = (v[n * 2 + 2 + i], v[n + n - i])
+        let (e, f) = connect_smallest_face(mut bm, a, b)
+        if e.is_nil() { return }
+        mark_inner(mut bm, (e, f))
+        let row: Vec<Vert> = [a].to_vec()
+        for j in 0..i {
+            let (x, e_new) = c.add_cut(mut bm, e, j.to_u32(), i.to_u32(), a, b)
+            e_new.o_on(mut bm, SUBD_INNER)
+            row.push(x)
+        }
+        row.push(b)
+        lines.push(row)
+    }
+    let last: Vec<Vert> = [v[n * 3 + 2]].to_vec()
+    for i in 0..n + 1 { last.push(v[i]) }
+    lines.push(last)
+    for i in 1..n + 1 {
+        for j in 0..i {
+            for a in [lines[i][j], lines[i][j + 1]] { let made = connect_smallest_face(mut bm, a, lines[i + 1][j + 1]); mark_inner(mut bm, made) }
+        }
+    }
+}
+
+/// Connects the cuts across a face with two cut edges and no pattern.
+priv fn split_across(mut bm: BMesh, f: Face, cuts: u64) {
+    let loops = f.loops(bm)
+    let n = loops.len()
+    let inner = [l.v(bm).o_has(bm, SUBD_INNER) for l in loops]
+    let a: u64 = 0
+    while a < n && !(!inner[(a + n - 1) % n] && inner[a]) { a += 1 }
+    let b = (a + cuts + 1) % n
+    if !inner[b] {
+        for j in 0..n {
+            b = (j + a + cuts + 1) % n
+            if !inner[(b + n - 1) % n] && inner[b] { break }
+        }
+    }
+    b += cuts - 1
+    let pairs: Vec<(Loop, Loop)> = []
+    for j in 0..cuts {
+        let (la, lb) = (loops[(a + j) % n], loops[(b + n - j % n) % n])
+        let ok = true
+        for l in la.v(bm).loops(bm) { if l.f(bm) != f && l.f(bm).has_vert(bm, lb.v(bm)) { ok = false; break } }
+        if ok { pairs.push((la, lb)) }
+    }
+    for p in pairs {
+        let (f_new, l_new) = bm.face_split(f, p.0, p.1, Edge.NIL, false)
+        if !f_new.is_nil() { l_new.e(bm).o_on(mut bm, SUBD_INNER) }
+    }
+}
+
+/// Cuts edges into equal parts, and the faces on them where a pattern fits.
+pub fn BMesh.subdivide_edges(mut bm: BMesh, edges: [Edge], how: Subdivide) -> Subdivided {
+    bm.push()
+    for e in edges { e.o_on(mut bm, SUBD_CUT) }
+    let patterns: Vec<Pattern> = []
+    if how.single_edge { patterns.push(.Quad1) }
+    match how.corner { .StraightCut => {}, .Path => patterns.push(.Path), .InnerVert => patterns.push(.InnerVert), .Fan => patterns.push(.Fan) }
+    if how.single_edge { patterns.push(.Tri1) }
+    if how.grid_fill { patterns.push(.Quad4) }
+    patterns.push(.Quad3)
+    if how.grid_fill { patterns.push(.Tri3) }
+
+    let c = Cutter { how, to: [x.co for x in bm.v], offset: math.Vec3.ZERO }
+    if how.fractal != 0.0 {
+        let rng = geom.rng_new_srandom(how.seed)
+        let (x, y, z) = (rng.get_float() * 200.0, rng.get_float() * 200.0, rng.get_float() * 200.0)
+        c.offset = math.Vec3 { x, y, z }
+    }
+
+    // Look at all faces before anything is cut.
+    let todo: Vec<(Face, Pattern, Vert, u64)> = []
+    for f in bm.faces() {
+        if how.only_quads && f.len(bm) != 4 { continue }
+        let loops = f.loops(bm)
+        let cut = [l.e(bm).o_has(bm, SUBD_CUT) for l in loops]
+        let mine = [loops[i].e(bm) for i in 0..loops.len() if cut[i]]
+        let count = mine.len()
+        if count == 2 && share_vert(bm, mine[0], mine[1]) {
+            let (a, b) = (mine[0], mine[1])
+            let da = geom.normalize3(geom.sub3(a.v2(bm).co(bm), a.v1(bm).co(bm)))
+            let db = geom.normalize3(geom.sub3(b.v2(bm).co(bm), b.v1(bm).co(bm)))
+            // In one line, there is nothing to connect.
+            if geom.fabs(geom.dot3(da, db)) > 1.0 - 0.00005 { count = 0 }
+        }
+        let found = false
+        for p in patterns { if fits(cut, p.cut_edges()) is .Some(a) { todo.push((f, p, loops[a].v(bm), count)); found = true; break } }
+        if !found && count > 0 { todo.push((f, .None, Vert.NIL, count)) }
+        if found || count > 0 { f.o_on(mut bm, SUBD_CUT) }
+    }
+    for e in bm.edges_flagged(SUBD_CUT) { c.cut_edge(mut bm, e) }
+    c.apply(mut bm)
+
+    // Blender takes them off a stack.
+    todo.reverse()
+    for x in todo {
+        let (f, p, start, count) = x
+        if p == .None {
+            if count == 2 { split_across(mut bm, f, how.cuts.to_u64()) }
+            continue
+        }
+        let verts = f.verts(bm)
+        let n = verts.len()
+        let a: u64 = 0
+        for j in 0..n { if verts[j] == start { a = j + 1; break } }
+        c.fill(mut bm, p, [verts[(a + j) % n] for j in 0..n])
+    }
+    c.apply(mut bm)
+    if find_column(bm.vdata.float, "crease_vert") is .Some(k) { for v in bm.verts_flagged(SUBD_INNER) { bm.vdata.float[k].data[v.at()] = 0.0 } }
+    let out = Subdivided { inner: bm.geom_flagged(ALL_NOLOOP, SUBD_INNER), parts: bm.geom_flagged(ALL_NOLOOP, SUBD_PART) }
+    bm.pop(After.ALL)
+    out
+}
+
+/// `BM_edge_share_vert_check`.
+pub fn share_vert(bm: BMesh, a: Edge, b: Edge) -> bool { a.has_vert(bm, b.v1(bm)) || a.has_vert(bm, b.v2(bm)) }

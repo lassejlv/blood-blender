@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Implicit smoothing with cotangent weights: one linear system for the whole mesh. Ports the
+// Laplacian Smooth modifier of Blender 5.3.1, source/blender/modifiers/intern/MOD_laplaciansmooth.cc,
+// and the operator smooth_laplacian_vert, source/blender/bmesh/operators/bmo_smooth_laplacian.cc.
+namespace geom
+
+/// Edges shorter and triangles smaller than this leave their vertices where they are.
+const LAPLACIAN_MIN_AREA: f32 = 0.00001
+
+/// The weights of a mesh, before and then after they are divided by their sums.
+priv struct LaplacianWeights {
+    /// One over the length of each edge.
+    edges: Vec<f32>
+    /// Cotangents at the previous, this and the next corner's side.
+    corners: Vec<math.Vec3>
+    ring_areas: Vec<f32>
+    vlengths: Vec<f32>
+    vweights: Vec<f32>
+    /// The vertex is at an edge without length or a triangle without area.
+    zero: Vec<bool>
+}
+
+priv fn laplacian_weights_new(verts: u64, edges: u64, corners: u64) -> LaplacianWeights {
+    LaplacianWeights {
+        edges: Vec.filled(edges, 0.0),
+        corners: Vec.filled(corners, v3(0.0, 0.0, 0.0)),
+        ring_areas: Vec.filled(verts, 0.0),
+        vlengths: Vec.filled(verts, 0.0),
+        vweights: Vec.filled(verts, 0.0),
+        zero: Vec.filled(verts, false),
+    }
+}
+
+/// Adds the corner `c` of the vertex `v`, between `prev` and `next`.
+@inline
+priv fn laplacian_add_corner(mut w: LaplacianWeights, positions: [math.Vec3], c: u64, prev: u64, v: u64, next: u64) {
+    let a = positions[prev]
+    let b = positions[v]
+    let d = positions[next]
+    let area = area_tri_v3(a, b, d)
+    if area < LAPLACIAN_MIN_AREA { w.zero[v] = true }
+    w.ring_areas[prev] += area
+    w.ring_areas[v] += area
+    w.ring_areas[next] += area
+    let w1 = cotangent_tri_weight_v3(b, d, a) / 2.0
+    let w2 = cotangent_tri_weight_v3(d, a, b) / 2.0
+    let w3 = cotangent_tri_weight_v3(a, b, d) / 2.0
+    w.corners[c] = v3(w1, w2, w3)
+    w.vweights[v] += w2 + w3
+    w.vweights[next] += w1 + w3
+    w.vweights[prev] += w1 + w2
+}
+
+@inline
+priv fn laplacian_matrix_add(mut s: LinearSolver, row: u64, col: u64, weight: f32) {
+    linear_solver_matrix_add(mut s, row, col, weight.to_f64())
+}
+
+/// The entries of one corner. A row is written when its vertex is `ok`.
+@inline
+priv fn laplacian_fill_corner(mut s: LinearSolver, w: LaplacianWeights, ok: [bool], c: u64, prev: u64, v: u64, next: u64) {
+    let f = w.corners[c]
+    if ok[v] {
+        laplacian_matrix_add(mut s, v, next, f.z * w.vweights[v])
+        laplacian_matrix_add(mut s, v, prev, f.y * w.vweights[v])
+    }
+    if ok[next] {
+        laplacian_matrix_add(mut s, next, v, f.z * w.vweights[next])
+        laplacian_matrix_add(mut s, next, prev, f.x * w.vweights[next])
+    }
+    if ok[prev] {
+        laplacian_matrix_add(mut s, prev, v, f.y * w.vweights[prev])
+        laplacian_matrix_add(mut s, prev, next, f.x * w.vweights[prev])
+    }
+}
+
+@inline
+priv fn laplacian_solved(s: LinearSolver, v: u64) -> math.Vec3 {
+    v3(
+        linear_solver_variable_get(s, 0, v).to_f32(),
+        linear_solver_variable_get(s, 1, v).to_f32(),
+        linear_solver_variable_get(s, 2, v).to_f32(),
+    )
+}
+
+@inline
+priv fn laplacian_set(mut s: LinearSolver, v: u64, p: math.Vec3) {
+    linear_solver_variable_set(mut s, 0, v, p.x.to_f64())
+    linear_solver_variable_set(mut s, 1, v, p.y.to_f64())
+    linear_solver_variable_set(mut s, 2, v, p.z.to_f64())
+}
+
+@inline
+priv fn laplacian_right_side(mut s: LinearSolver, v: u64, p: math.Vec3) {
+    linear_solver_right_hand_side_add(mut s, 0, v, p.x.to_f64())
+    linear_solver_right_hand_side_add(mut s, 1, v, p.y.to_f64())
+    linear_solver_right_hand_side_add(mut s, 2, v, p.z.to_f64())
+}
+
+/// `compute_volume`: the volume between the faces and a point, each face cut from its first corner.
+priv fn laplacian_volume(center: math.Vec3, positions: [math.Vec3], face_offsets: [u32], corner_verts: [u32]) -> f32 {
+    let volume: f32 = 0.0
+    for f in 0..offsets_size(face_offsets) {
+        let start = face_offsets[f].to_u64()
+        let first = positions[corner_verts[start].to_u64()]
+        for c in start + 2..face_offsets[f + 1].to_u64() {
+            volume += volume_tetrahedron_signed_v3(
+                center, first, positions[corner_verts[c - 1].to_u64()], positions[corner_verts[c].to_u64()])
+        }
+    }
+    fabs(volume)
+}
+
+/// `pow(before / after, 1 / 3)`, with the exponent in f32 as in Blender.
+priv fn laplacian_volume_scale(before: f32, after: f32) -> f32 {
+    let third: f32 = 1.0 / 3.0
+    (before / after).to_f64().pow(third.to_f64()).to_f32()
+}
+
+/// The settings of the Laplacian Smooth modifier, with its defaults.
+@derive(Copy)
+pub struct LaplacianSmooth {
+    /// Lambda Factor, and Lambda Border for vertices whose faces do not go all the way round. Below
+    /// zero they sharpen.
+    factor: f32 = 0.01
+    border: f32 = 0.01
+    repeat: u64 = 1
+    axes: SmoothAxes = SmoothAxes {}
+    preserve_volume: bool = true
+    /// Weights without the areas, so that the size of the faces does not matter.
+    normalized: bool = true
+}
+
+/// The Laplacian Smooth modifier. The matrix is that of the shape at the start, for all steps.
+/// `weights` has one number for each vertex, or is empty. False when a system had no solution; its
+/// step then changed nothing.
+pub fn laplacian_smooth(
+    mut positions: [math.Vec3],
+    edges: [[u32; 2]],
+    face_offsets: [u32],
+    corner_verts: [u32],
+    weights: [f32],
+    s: LaplacianSmooth,
+) -> bool {
+    let n = positions.len()
+    if n == 0 { return true }
+    assert weights.len() == 0 || weights.len() == n
+    let w = laplacian_weights_new(n, edges.len(), corner_verts.len())
+    let edges_at: Vec<u32> = Vec.filled(n, 0)
+    let faces_at: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..edges.len() {
+        let a = edges[i][0].to_u64()
+        let b = edges[i][1].to_u64()
+        edges_at[a] += 1
+        edges_at[b] += 1
+        let len = dist3(positions[a], positions[b])
+        if len < LAPLACIAN_MIN_AREA {
+            w.zero[a] = true
+            w.zero[b] = true
+            w.edges[i] = len
+        } else { w.edges[i] = 1.0 / len }
+    }
+    for f in 0..offsets_size(face_offsets) {
+        let start = face_offsets[f].to_u64()
+        let end = face_offsets[f + 1].to_u64()
+        if start == end { continue }
+        // From the last corner on, as Blender goes round.
+        for k in start..end {
+            let c = face_corner_prev(start, end, k)
+            let v = corner_verts[c].to_u64()
+            faces_at[v] += 1
+            laplacian_add_corner(
+                mut w, positions, c, corner_verts[face_corner_prev(start, end, c)].to_u64(), v, corner_verts[k].to_u64())
+        }
+    }
+    // Faces all the way round.
+    let inside: Vec<bool> = [edges_at[i] == faces_at[i] for i in 0..n]
+    for i in 0..edges.len() {
+        let a = edges[i][0].to_u64()
+        let b = edges[i][1].to_u64()
+        if !inside[a] && !inside[b] {
+            w.vlengths[a] += w.edges[i]
+            w.vlengths[b] += w.edges[i]
+        }
+    }
+
+    let solver = linear_least_squares_solver_new(n, n, 3)
+    let factor = fabs(s.factor)
+    let border = fabs(s.border)
+    let center = v3(0.0, 0.0, 0.0)
+    for p in positions { center = add3(center, p) }
+    center = mul3(center, 1.0 / n.to_f32())
+    let all_solved = true
+    for step in 0..s.repeat {
+        for i in 0..n {
+            laplacian_set(mut solver, i, positions[i])
+            laplacian_right_side(mut solver, i, positions[i])
+        }
+        if step == 0 {
+            for i in 0..n {
+                let paint: f32 = if weights.len() > 0 { weights[i] } else { 1.0 }
+                let diagonal: f32 = 1.0
+                if !w.zero[i] {
+                    let sum = if s.normalized { w.vweights[i] } else { w.vweights[i] * w.ring_areas[i] }
+                    w.vweights[i] = if sum == 0.0 { 0.0 } else if s.normalized { -factor * paint / sum } else {
+                        -factor * paint / (4.0 * sum)
+                    }
+                    let length = w.vlengths[i]
+                    w.vlengths[i] = if length == 0.0 { 0.0 } else { -border * paint * 2.0 / length }
+                    diagonal = if !inside[i] { 1.0 + border * paint * 2.0 } else if s.normalized { 1.0 + factor * paint } else {
+                        1.0 + factor * paint / (4.0 * w.ring_areas[i])
+                    }
+                }
+                laplacian_matrix_add(mut solver, i, i, diagonal)
+            }
+            let ok: Vec<bool> = [inside[i] && !w.zero[i] for i in 0..n]
+            for f in 0..offsets_size(face_offsets) {
+                let start = face_offsets[f].to_u64()
+                let end = face_offsets[f + 1].to_u64()
+                for c in start..end {
+                    laplacian_fill_corner(
+                        mut solver, w, ok, c, corner_verts[face_corner_prev(start, end, c)].to_u64(), corner_verts[c].to_u64(),
+                        corner_verts[face_corner_next(start, end, c)].to_u64())
+                }
+            }
+            for i in 0..edges.len() {
+                let a = edges[i][0].to_u64()
+                let b = edges[i][1].to_u64()
+                if !inside[a] && !inside[b] && !w.zero[a] && !w.zero[b] {
+                    laplacian_matrix_add(mut solver, a, b, w.edges[i] * w.vlengths[a])
+                    laplacian_matrix_add(mut solver, b, a, w.edges[i] * w.vlengths[b])
+                }
+            }
+        }
+        if !linear_solver_solve(mut solver) {
+            all_solved = false
+            continue
+        }
+        let before: f32 = if s.preserve_volume { laplacian_volume(center, positions, face_offsets, corner_verts) } else { 0.0 }
+        for i in 0..n {
+            if w.zero[i] { continue }
+            let sign: f32 = if (if inside[i] { s.factor } else { s.border }) >= 0.0 { 1.0 } else { -1.0 }
+            let p = positions[i]
+            positions[i] = smooth_pick(s.axes, p, add3(p, mul3(sub3(laplacian_solved(solver, i), p), sign)))
+        }
+        if s.preserve_volume {
+            let after = laplacian_volume(center, positions, face_offsets, corner_verts)
+            if after != 0.0 {
+                let scale = laplacian_volume_scale(before, after)
+                for i in 0..n {
+                    let p = positions[i]
+                    positions[i] = smooth_pick(s.axes, p, add3(mul3(sub3(p, center), scale), center))
+                }
+            }
+        }
+    }
+    all_solved
+}
+
+/// What `bm_smooth_laplacian` works on: the vertices of the operator, and the selection flags of the
+/// mesh, which decide where the edge of the smoothed part is.
+@derive(Copy)
+pub struct LaplacianSelection { verts: [bool], edges: [bool], faces: [bool] }
+
+/// `BM_mesh_calc_volume`: from the origin, without a sign. `face_normals` say along which axis the
+/// faces with more than three corners are cut, so they may be those of an earlier shape.
+pub fn bm_mesh_calc_volume(positions: [math.Vec3], face_offsets: [u32], corner_verts: [u32], face_normals: [math.Vec3]) -> f64 {
+    let volume: f64 = 0.0
+    let scratch = tess_scratch_new()
+    let tris: Vec<[u32; 3]> = []
+    for f in 0..offsets_size(face_offsets) {
+        let face = corner_verts[face_offsets[f].to_u64()..face_offsets[f + 1].to_u64()]
+        if face.len() < 3 { continue }
+        while tris.len() < face.len() - 2 { tris.push([0, 1, 2]) }
+        tris[0] = [0, 1, 2]
+        if face.len() > 3 { tess_ngon(positions, face, face_normals[f], 0, mut tris, 0, mut scratch) }
+        let sum: f64 = 0.0
+        for k in 0..face.len() - 2 {
+            let a = positions[face[tris[k][0].to_u64()].to_u64()]
+            let b = positions[face[tris[k][1].to_u64()].to_u64()]
+            let c = positions[face[tris[k][2].to_u64()].to_u64()]
+            let (bx, by, bz) = (b.x.to_f64(), b.y.to_f64(), b.z.to_f64())
+            let (cx, cy, cz) = (c.x.to_f64(), c.y.to_f64(), c.z.to_f64())
+            sum += a.x.to_f64() * (by * cz - bz * cy) + a.y.to_f64() * (bz * cx - bx * cz) + a.z.to_f64() * (bx * cy - by * cx)
+        }
+        volume += 1.0 / 6.0 * sum
+    }
+    if volume < 0.0 { -volume } else { volume }
+}
+
+/// `bmesh.ops.smooth_laplacian_vert`. Vertices whose edges would become much longer or shorter stay
+/// where they are. False when the system had no solution.
+pub fn bm_smooth_laplacian(
+    mut positions: [math.Vec3],
+    edges: [[u32; 2]],
+    face_offsets: [u32],
+    corner_verts: [u32],
+    corner_edges: [u32],
+    pick: LaplacianSelection,
+    factor: f32,
+    border: f32,
+    axes: SmoothAxes,
+    preserve_volume: bool,
+) -> bool {
+    let n = positions.len()
+    if offsets_size(face_offsets) == 0 { return true }
+    let w = laplacian_weights_new(n, edges.len(), corner_verts.len())
+    let faces_of: Vec<u32> = Vec.filled(edges.len(), 0)
+    for e in corner_edges { faces_of[e.to_u64()] += 1 }
+    // `vert_is_boundary`: at the end of the mesh or of the selection.
+    let outside: Vec<bool> = Vec.filled(n, false)
+    for i in 0..edges.len() { if faces_of[i] == 1 { for v in edges[i] { outside[v.to_u64()] = true } } }
+
+    let solver = linear_least_squares_solver_new(n, n, 3)
+    for i in 0..n { linear_solver_variable_lock(mut solver, i) }
+    for i in 0..n {
+        if !pick.verts[i] { continue }
+        linear_solver_variable_unlock(mut solver, i)
+        laplacian_set(mut solver, i, positions[i])
+    }
+    for i in 0..edges.len() {
+        if pick.edges[i] || faces_of[i] != 1 { continue }
+        let a = edges[i][0].to_u64()
+        let b = edges[i][1].to_u64()
+        let len = dist3(positions[a], positions[b])
+        if len > LAPLACIAN_MIN_AREA {
+            w.edges[i] = 1.0 / len
+            w.vlengths[a] += w.edges[i]
+            w.vlengths[b] += w.edges[i]
+        } else {
+            w.zero[a] = true
+            w.zero[b] = true
+        }
+    }
+    for f in 0..offsets_size(face_offsets) {
+        let start = face_offsets[f].to_u64()
+        let end = face_offsets[f + 1].to_u64()
+        for c in start..end {
+            let v = corner_verts[c].to_u64()
+            if !pick.faces[f] {
+                outside[v] = true
+                continue
+            }
+            laplacian_add_corner(
+                mut w, positions, c, corner_verts[face_corner_prev(start, end, c)].to_u64(), v,
+                corner_verts[face_corner_next(start, end, c)].to_u64())
+        }
+    }
+    for i in 0..n {
+        if !pick.verts[i] { continue }
+        laplacian_right_side(mut solver, i, positions[i])
+        let diagonal: f32 = 1.0
+        if !w.zero[i] && w.ring_areas[i] != 0.0 {
+            let sum = w.vweights[i] * w.ring_areas[i]
+            w.vweights[i] = if sum == 0.0 { 0.0 } else { -factor / (4.0 * sum) }
+            let length = w.vlengths[i]
+            w.vlengths[i] = if length == 0.0 { 0.0 } else { -border * 2.0 / length }
+            diagonal = if outside[i] { 1.0 + border * 2.0 } else { 1.0 + factor / (4.0 * w.ring_areas[i]) }
+        }
+        laplacian_matrix_add(mut solver, i, i, diagonal)
+    }
+    let ok: Vec<bool> = [!outside[i] && !w.zero[i] for i in 0..n]
+    for f in 0..offsets_size(face_offsets) {
+        if !pick.faces[f] { continue }
+        let start = face_offsets[f].to_u64()
+        let end = face_offsets[f + 1].to_u64()
+        for c in start..end {
+            laplacian_fill_corner(
+                mut solver, w, ok, c, corner_verts[face_corner_prev(start, end, c)].to_u64(), corner_verts[c].to_u64(),
+                corner_verts[face_corner_next(start, end, c)].to_u64())
+        }
+    }
+    for i in 0..edges.len() {
+        if pick.edges[i] || faces_of[i] != 1 { continue }
+        let a = edges[i][0].to_u64()
+        let b = edges[i][1].to_u64()
+        if !w.zero[a] && !w.zero[b] {
+            laplacian_matrix_add(mut solver, a, b, w.edges[i] * w.vlengths[a])
+            laplacian_matrix_add(mut solver, b, a, w.edges[i] * w.vlengths[b])
+        }
+    }
+    if !linear_solver_solve(mut solver) { return false }
+
+    // A vertex outside the operator is at the origin for this test, as in Blender.
+    for e in edges {
+        let a = e[0].to_u64()
+        let b = e[1].to_u64()
+        let before = dist3(positions[a], positions[b])
+        let after = dist3(laplacian_solved(solver, a), laplacian_solved(solver, b))
+        if after > before * 1.8 || after < before * 0.15 {
+            w.zero[a] = true
+            w.zero[b] = true
+        }
+    }
+    let normals: Vec<math.Vec3> = if preserve_volume { normals_calc_faces(positions, face_offsets, corner_verts) } else { [] }
+    let volume: f32 = if preserve_volume {
+        bm_mesh_calc_volume(positions, face_offsets, corner_verts, normals).to_f32()
+    } else { 0.0 }
+    for i in 0..n {
+        if pick.verts[i] && !w.zero[i] { positions[i] = smooth_pick(axes, positions[i], laplacian_solved(solver, i)) }
+    }
+    if preserve_volume {
+        let now = bm_mesh_calc_volume(positions, face_offsets, corner_verts, normals).to_f32()
+        if now != 0.0 {
+            let scale = laplacian_volume_scale(volume, now)
+            for i in 0..n {
+                if pick.verts[i] { positions[i] = smooth_pick(axes, positions[i], mul3(positions[i], scale)) }
+            }
+        }
+    }
+    true
+}

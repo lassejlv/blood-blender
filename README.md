@@ -2,7 +2,93 @@
 
 A port of [Blender](https://www.blender.org) 5.3.1 to [Blood](https://github.com/anomalyco/blood), for Linux and macOS, with an MCP server that lets an agent do everything a person can do in the window.
 
-It is early: the shared document, the operators and the MCP server are being built first.
+![The window: four subdivided cubes in the 3D view, and the modifiers that make them in the panel at the right](.github/pictures/modifiers.png)
+
+One cube with a Subdivision Surface and an Array modifier.
+
+## Status
+
+A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
+
+<!-- status: written by tools/parity/parity readme -->
+**1,203 of 4,156 features done (28.9%)**, counted on 24 December 2026.
+
+| Area | Done | Of | Share |
+|---|--:|--:|--:|
+| Function nodes | 53 | 54 | 98.1% |
+| Transform | 30 | 31 | 96.8% |
+| Physics | 103 | 114 | 90.4% |
+| Modifiers | 44 | 49 | 89.8% |
+| Shared nodes | 13 | 15 | 86.7% |
+| Mesh | 115 | 162 | 71.0% |
+| Animation | 157 | 230 | 68.3% |
+| Object | 184 | 270 | 68.1% |
+| Geometry nodes | 153 | 279 | 54.8% |
+| 3D view | 36 | 71 | 50.7% |
+| Shader nodes | 51 | 101 | 50.5% |
+| Constraint | 19 | 47 | 40.4% |
+| Geometry | 8 | 21 | 38.1% |
+| UV | 13 | 53 | 24.5% |
+| Interface | 77 | 357 | 21.6% |
+| Render settings | 89 | 470 | 18.9% |
+| Render | 22 | 140 | 15.7% |
+| Paint and sculpt | 20 | 181 | 11.0% |
+| Curve | 11 | 107 | 10.3% |
+| Files and assets | 4 | 138 | 2.9% |
+| Formats | 1 | 86 | 1.2% |
+
+<details>
+<summary>12 areas with nothing done yet</summary>
+
+| Area | Done | Of | Share |
+|---|--:|--:|--:|
+| Grease pencil | 0 | 185 | 0.0% |
+| Sequencer | 0 | 149 | 0.0% |
+| Tools | 0 | 131 | 0.0% |
+| Tracking and masks | 0 | 124 | 0.0% |
+| Armature | 0 | 106 | 0.0% |
+| Node editor | 0 | 103 | 0.0% |
+| Add-ons | 0 | 99 | 0.0% |
+| Compositor nodes | 0 | 86 | 0.0% |
+| Python | 0 | 57 | 0.0% |
+| Image editor | 0 | 49 | 0.0% |
+| Editors | 0 | 46 | 0.0% |
+| Texture nodes | 0 | 45 | 0.0% |
+
+</details>
+<!-- /status -->
+
+What you can do today:
+
+- **In the window:** turn, move and zoom the view, select objects, move, rotate and scale them, add meshes, search all operators with F3, undo, scrub the timeline, and split, resize and switch the editors.
+- **From the command line, or with an agent over MCP:** all operators there are so far. They add and edit meshes, select, move and rotate, stack modifiers, and render with a port of Cycles that runs on the processor. An agent can also look at the scene, from the camera or any side.
+- **Files:** open and save .blend files of Blender 5.0 and later, not from the window yet. What this program has no place for stays in the file.
+
+What is missing: sculpting, painting, UV editing, the node editors, playing an animation, simulations, compositing, video editing and Python scripts. For some of these the calculations are ported and wait for their operators.
+
+## Pictures
+
+| ![Two boxes, one of them with the coloured rings for rotating it](.github/pictures/rotate.png) | ![The same window with macOS window buttons](.github/pictures/mac.png) |
+|---|---|
+| Turning an object with the rotate gizmo, on Linux. | The same app on macOS. |
+
+![Two pictures of a marble ball, a golden ring and a striped ball on a chequered floor, which look the same](.github/pictures/cycles-and-blood.jpg)
+
+One scene in Blender's Cycles on the left, and in our path tracer on the right.
+
+![The word Blood inside a knot of red ribbons](.github/pictures/curves.jpg)
+
+Curves and text turned into meshes by our code. Blender rendered the picture.
+
+## Try it
+
+```sh
+out/blood-blender run mesh.primitive_cube_add '{"size": 3, "location": [3, 0, 0]}'
+out/blood-blender find smooth
+claude mcp add blood-blender -- $PWD/out/blood-blender mcp      # let an agent work in it
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) shows how to add an operator, a modifier, a node or a kind of data-block.
 
 ## Layout
 
@@ -22,6 +108,7 @@ A folder in `pkg/` or `tools/` with a `package.blood` joins the workspace by its
 Blood 0.0.22 and `lld` are needed.
 
 ```sh
+tools/wire/wire                  # after cloning and after pulling: lists all operators
 blood check                      # every package
 blood check && blood test && blood lint && blood build app.main -o out/blood-blender
 ```

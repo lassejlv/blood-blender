@@ -2,7 +2,7 @@
 // Runs the unmodified mesh_normals.cc on the meshes and inputs of normals_mesh.txt and
 // normals_custom.txt and counts where it differs from what the binary wrote there: the check that
 // the source build and the binary agree. Also writes normals_maps.txt, the maps of
-// mesh_mapping.cc for the smaller meshes. Compile the kernel file beside it, as Python reaches
+// mesh_mapping.cc for the smaller meshes, and normals_fans.txt. Compile the kernel file beside it, as Python reaches
 // everything else these tests need:
 //   S=~/blender-src/source/blender; INC="-I$S/blenkernel -I$S/functions -I$S/makesrna -I$S/blentranslation -I$S/imbuf"
 //   build_oracle.sh $INC normals_oracle.cc $S/blenkernel/intern/mesh_normals.cc $S/blenkernel/intern/mesh_mapping.cc \
@@ -51,6 +51,7 @@ int main(int, char **argv)
   std::string dir = argv[1];
   std::map<std::string, M> meshes;
   In r(dir + "/normals_mesh.txt");
+  Fixture fans((dir + "/normals_fans.txt").c_str(), "normals_calc_corners on the meshes of normals_mesh.txt without sharp marks", "normals_oracle.cc");
   while (r.word() == "mesh") {
     std::string name = r.word();
     M &m = meshes[name];
@@ -66,7 +67,10 @@ int main(int, char **argv)
     normals_calc_faces(m.pos, OffsetIndices<int>(m.off), m.cv, fn);
     normals_calc_verts(m.pos, OffsetIndices<int>(m.off), m.cv, m.map, fn, vn);
     normals_calc_corners(m.pos, OffsetIndices<int>(m.off), m.cv, m.ce, m.map, fn, m.se, m.sf, {}, nullptr, cn);
-    if (int n = wrong(fn, m.fn) + wrong(vn, m.vn) + wrong(cn, m.cn)) printf("%s: %d normals differ\n", name.c_str(), n);
+    /* Without marks the binary copies the vertex normals and does not come here. */
+    const bool marks = !m.se.is_empty() || !m.sf.is_empty();
+    if (!marks) { fans.tag("fans"); fans.tag(name.c_str()); for (const float3 &n : cn) fans.vn(n, 3); }
+    if (int n = wrong(fn, m.fn) + wrong(vn, m.vn) + (marks ? wrong(cn, m.cn) : 0)) printf("%s: %d normals differ\n", name.c_str(), n);
   }
   {
     Fixture fx((dir + "/normals_maps.txt").c_str(), "Topology maps of the meshes of normals_mesh.txt", "normals_oracle.cc");

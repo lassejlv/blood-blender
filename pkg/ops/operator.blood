@@ -11,10 +11,46 @@ pub struct Context {
     /// What the objects look like with parents and modifiers applied. Call `c.update()` before
     /// reading it when the document may have changed since.
     graph: core.Depsgraph,
+    /// Session-local editor state shared by window and headless operators, outside document undo.
+    editor: core.Bag = core.Bag { values: [] },
+    animation_clipboard: AnimationClipboard = AnimationClipboard {},
+    priv repeat_index: Option<i32> = .None,
     /// What operators want to tell whoever ran them.
     reports: Vec<Report> = [],
     files: Files = Files {},
+    /// The file the document was opened from or saved to.
+    source: Source = Source {},
 }
+
+/// The independent buffers in editors/animation/drivers.cc and keyframes_general.cc.
+/// RNA skips curve control data, so these need to stay typed rather than go through the editor bag.
+pub struct AnimationClipboard {
+    driver: Option<core.DriverCurve> = .None,
+    variables: Vec<core.DriverVariable> = [],
+    modifiers: Vec<anim.Fmodifier> = [],
+}
+
+/// A non-undo operator may request that the session repeat one recorded command.
+/// Indices start at the oldest command; -1 means the most recent.
+pub fn Context.request_repeat(mut c: Context, index: i32) -> Status {
+    c.repeat_index = .Some(index)
+    .Finished
+}
+
+/// A file on disk that the document came from or went to. It is kept whole, since it can hold more
+/// than the document knows. `pkg/blend_ops` fills it.
+pub struct Source {
+    /// Empty for a document that was never saved.
+    path: str = "",
+    bytes: Vec<u8> = [],
+    /// Where each data-block is in the file.
+    ids: Vec<(core.Ptr, u64)> = [],
+    /// What changed after this revision is not in the file.
+    rev: u64 = 0,
+}
+
+/// Whether something changed since the document was opened or saved.
+pub fn Context.is_dirty(c: Context) -> bool { !c.doc.changes(c.source.rev).is_empty() }
 
 pub fn Context.new(move doc: core.Doc, move types: core.Types) -> Context {
     let c = Context { doc, types, graph: core.Depsgraph.new() }
@@ -38,15 +74,24 @@ pub fn Context.warn(mut c: Context, text: str) { c.reports.push(Report { level: 
 /// `op_reads` names before it runs one, and writes what is left in `writes` after it succeeded.
 pub struct Files { read: Vec<File> = [], writes: Vec<File> = [] }
 
-pub struct File { path: str, bytes: Vec<u8> }
+pub struct File {
+    path: str,
+    bytes: Vec<u8>,
+    /// Whether what is there now is kept, with a 1 behind the name.
+    backup: bool = false,
+}
 
-/// The contents of a file that `op_reads` asked for.
+/// The contents of a file. One that `op_reads` did not name is read now: the operator is taken
+/// back and runs again with it, so ask before doing much work.
 pub fn Context.file(c: Context, path: str) -> [u8] fails { Error } {
     for i in 0..c.files.read.len() { if c.files.read[i].path == path { return c.files.read[i].bytes.view_of() } }
-    fail .Failed("$path was not read: name it in op_reads")
+    fail .NotRead(path.clone())
 }
 
 pub fn Context.write_file(mut c: Context, path: str, move bytes: Vec<u8>) { c.files.writes.push(File { path: path.clone(), bytes }) }
+
+/// The same, and what the file held before stays beside it with a 1 behind the name.
+pub fn Context.replace_file(mut c: Context, path: str, move bytes: Vec<u8>) { c.files.writes.push(File { path: path.clone(), bytes, backup: true }) }
 
 /// How an operator ended. One that was cancelled changed nothing.
 @derive(Copy, Eq, Show)
@@ -63,6 +108,8 @@ pub enum Error {
     Property { id: str, error: core.RnaError },
     /// It ran and gave up. Everything it did is taken back.
     Failed(str),
+    /// It needs this file first. `Session.run_with_files` reads it and runs the operator again.
+    NotRead(str),
     /// Step `at` of a list failed, and the steps before it are taken back.
     Step { at: u64, id: str, why: str },
 }
@@ -77,6 +124,7 @@ impl std.Show for Error {
             .Poll { id, why } => out.push("$id cannot run now: $why"),
             .Property { id, error } => out.push("$id: $error"),
             .Failed(why) => out.push(why),
+            .NotRead(path) => out.push("$path was not read"),
             .Step { at, id, why } => out.push("step ${at + 1} ($id) failed, so none of the steps were kept: $why"),
         }
     }
@@ -93,6 +141,9 @@ impl std.Show for Error {
 ///         fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { .. }
 ///     }
 pub trait Operator {
+    fn rigid_evaluator() -> Option<core.RigidEvaluator> from {} { .None }
+    /// How curves, surfaces, texts and metaballs become geometry. One operator in the program has it.
+    fn shape_evaluator() -> Option<core.ShapeEvaluator> from {} { .None }
     /// Why it cannot run now, or `None` when it can.
     fn op_poll(_c: Context) -> Option<str> from {} { .None }
     /// Files it needs the contents of.
@@ -101,8 +152,15 @@ pub trait Operator {
     fn op_exec(mut c: Context, p: Self) -> Status fails { Error }
 }
 
+/// The refusal of an operator that works on the active object when there is none.
+pub fn needs_active(c: Context) -> Option<str> {
+    if c.doc.active().is_none() { .Some("there is no active object: add one or make one active first") } else { .None }
+}
+
 /// An operator as the registry knows it, its type forgotten.
 pub struct OpType {
+    rigid_body: Option<core.RigidEvaluator> = .None,
+    shapes: Option<core.ShapeEvaluator> = .None,
     /// Blender's id: `mesh.primitive_cube_add`.
     id: str,
     name: str,
@@ -149,11 +207,11 @@ pub fn reads_typed<T: Operator + core.Rna>(args: core.Value) -> Result<Vec<str>,
     }
 }
 
-pub fn op_type_of<T: core.Rna>(
+pub fn op_type_of<T: core.Rna + Operator>(
     id: str, name: str, description: str, undo: bool, poll: fn(Context) -> Option<str>,
     reads: fn(core.Value) -> Result<Vec<str>, core.RnaError>, run: fn(mut Context, move core.Value) -> Result<Status, Error>,
 ) -> OpType {
-    OpType { id: id.clone(), name: name.clone(), description: description.trim(), props: core.props_of<T>(), undo, poll, reads, run }
+    OpType { id: id.clone(), name: name.clone(), description: description.trim(), props: core.props_of<T>(), undo, poll, reads, run, rigid_body: Operator.rigid_evaluator<T>(), shapes: Operator.shape_evaluator<T>() }
 }
 
 @budget(max_steps: 4000000)

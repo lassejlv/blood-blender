@@ -50,6 +50,11 @@ pub struct World {
     /// The fields that act on the system, see `sim.effect.relevant`. A field that comes from its own
     /// particles ("Self Effect") may stay without sources.
     effectors: Vec<sim.effect.Effector> = []
+    /// Other systems that boids watch, and objects that their rules name.
+    flocks: Vec<Flock> = []
+    objects: Vec<Placed> = []
+    /// What a keyed system passes, in order.
+    targets: Vec<Target> = []
     /// Curves that lead the system along.
     guides: Vec<Guide> = []
     /// What particles bounce off. `advance` them with every step after the first.
@@ -86,6 +91,20 @@ pub struct System {
     particles: Vec<Particle> = []
     /// `hair_step + 1` keys a particle, see `grow`.
     hair: Vec<HairKey> = []
+    /// `keyed_count` keys a particle, that a keyed system passes at this frame.
+    keyed: Vec<Key> = []
+    keyed_count: u64 = 0
+    /// Time and duration of each target, with `use_keyed_timing`.
+    key_times: Vec<(f32, f32)> = []
+    /// Boids: what they do, in order, and what each one is up to. `System.new` gives them Blender's
+    /// first two rules, separate and flock.
+    rules: Vec<Rule> = []
+    boids: Vec<Boid> = []
+    leaders: Vec<Leader> = []
+    tree_points: Vec<TreePoint> = []
+    tree_frame: f32 = 0.0
+    /// The pull on a newborn boid.
+    fall: f32 = -1.0
     /// See `make_children`.
     children: Vec<Child> = []
     /// The frame, with its part, that the particles are at.
@@ -97,21 +116,22 @@ pub struct System {
 
 pub fn System.new(move settings: Settings) -> System fails { Refused } {
     supported(settings)?
-    System { settings: move settings }
+    let boids = settings.physics_type == .Boids
+    System { settings: move settings, rules: if boids { [Rule.new(.Separate), Rule.new(.Flock)] } else { [] } }
 }
 
 /// Refuses what is not ported yet, instead of doing something else.
 priv fn supported(s: Settings) fails { Refused } {
     s.check()?
     if s.kind == .Hair && s.physics_type != .Newton && s.physics_type != .No { fail Refused.Setting("physics_type: hair grows by Newton or not at all") }
-    if s.physics_type != .Newton && s.physics_type != .No {
-        fail Refused.Setting("physics_type: keyed, boids and fluid are not ported yet")
+    if s.physics_type == .Fluid {
+        fail Refused.Setting("physics_type: fluid is not ported yet")
     }
 }
 
 /// The state as bytes: a loaded system goes on as if the run had never stopped.
 pub fn System.save(s: System) -> Vec<u8> {
-    let w = sim.wire.Writer.new("particles", 2)
+    let w = sim.wire.Writer.new("particles", 3)
     w.f32(s.frame)
     w.f32(s.dt_frac)
     w.bool(s.started)
@@ -136,6 +156,15 @@ pub fn System.save(s: System) -> Vec<u8> {
         w.f32(k.time)
         w.f32(k.weight)
     }
+    w.u64(s.keyed_count)
+    w.u64(s.keyed.len())
+    for k in s.keyed { write_key(mut w, k) }
+    w.u64(s.key_times.len())
+    for t in s.key_times {
+        w.f32(t.0)
+        w.f32(t.1)
+    }
+    write_boids(mut w, s)
     w.u64(s.children.len())
     for c in s.children {
         w.i32(c.parent)
@@ -163,7 +192,10 @@ pub fn System.save(s: System) -> Vec<u8> {
 /// What `save` wrote, under the settings it ran with.
 pub fn System.load(move settings: Settings, move data: Vec<u8>) -> System fails { Refused, std.Malformed } {
     supported(settings)?
-    let r = sim.wire.Reader.open(move data, "particles", 2)?
+    let r = sim.wire.Reader { data: move data }
+    if r.text()? != "particles" { fail std.Malformed { at: 0 } }
+    let version = r.u32()?
+    if version != 3 && (version != 2 || settings.physics_type == .Boids) { fail std.Malformed { at: r.at } }
     let s = System { settings: move settings }
     s.frame = r.f32()?
     s.dt_frac = r.f32()?
@@ -177,6 +209,10 @@ pub fn System.load(move settings: Settings, move data: Vec<u8>) -> System fails 
     }
     s.curves = Curves { clump: r.f32s()?, twist: r.f32s()?, roughness: r.f32s()? }
     for _ in 0..r.count(20)? { s.hair.push(HairKey { co: r.vec3()?, time: r.f32()?, weight: r.f32()? }) }
+    s.keyed_count = r.u64()?
+    for _ in 0..r.count(56)? { s.keyed.push(read_key(mut r)?) }
+    for _ in 0..r.count(8)? { s.key_times.push((r.f32()?, r.f32()?)) }
+    if version == 3 { read_boids(mut r, mut s)? }
     for _ in 0..r.count(56)? {
         let c = Child { parent: r.i32()?, num: r.i32()? }
         for k in 0..4u64 {
@@ -202,6 +238,10 @@ pub fn System.load(move settings: Settings, move data: Vec<u8>) -> System fails 
         s.particles.push(p)
     }
     r.end()?
+    if s.boids.len() != (if s.settings.physics_type == .Boids { s.particles.len() } else { 0 }) { fail std.Malformed { at: r.at } }
+    for point in s.tree_points {
+        if point.index < 0 || point.index.to_u64() >= s.boids.len() { fail std.Malformed { at: r.at } }
+    }
     s
 }
 
@@ -258,6 +298,7 @@ priv fn System.emit(mut s: System, w: World, frame: f32) fails { Refused } {
     if !s.textures.is_empty() && s.textures.len() != n { fail Refused.Setting("textures") }
     s.particles.clear()
     for seat in seats { s.particles.push(Particle { seat }) }
+    s.boids = Vec.filled(if s.settings.physics_type == .Boids { n } else { 0 }, Boid {})
     for p in 0..n {
         let before = s.particles[p].seat.exists
         s.particles[p].size = s.size_of(p)
@@ -266,13 +307,16 @@ priv fn System.emit(mut s: System, w: World, frame: f32) fails { Refused } {
     }
     let kept: Vec<Particle> = []
     let textures: Vec<Texture> = []
+    let boids: Vec<Boid> = []
     for p in 0..n {
         if !s.particles[p].seat.exists { continue }
+        if !s.boids.is_empty() { boids.push(s.boids[p]) }
         kept.push(s.particles[p])
         if !s.textures.is_empty() { textures.push(s.textures[p]) }
     }
     s.particles = move kept
     s.textures = move textures
+    s.boids = move boids
     s.started = true
 }
 
@@ -296,11 +340,11 @@ priv fn random_direction(seed: u32, i: u32, ob: math.Mat4) -> math.Vec3 {
 }
 
 /// `psys_get_birth_coords`.
-priv fn System.birth(mut s: System, p: u64, mesh: Mesh, ob: math.Mat4, dtime: f32) {
+pub fn System.birth(mut s: System, p: u64, mesh: Mesh, ob: math.Mat4, dtime: f32) {
     let set = s.settings.motion()
     let i = p.to_u32()
     let pa = s.particles[p]
-    let tangents = set.tangent_factor != 0.0 || set.rotation_mode == .NormalTangent
+    let tangents = !set.boids && (set.tangent_factor != 0.0 || set.rotation_mode == .NormalTangent)
     let spot = Spot { co: math.Vec3.ZERO, nor: math.Vec3.ZERO, tangent_u: math.Vec3.Y, tangent_v: math.Vec3.Z }
     if set.on_grid {
         spot.co = math.Vec3 { x: pa.seat.w[0], y: pa.seat.w[1], z: pa.seat.w[2] }
@@ -312,6 +356,10 @@ priv fn System.birth(mut s: System, p: u64, mesh: Mesh, ob: math.Mat4, dtime: f3
     }
     let loc = place(ob, spot.co)
     let nor = sim.vec.unit(turn(ob, spot.nor))
+    if set.boids {
+        s.particles[p].state = boid_birth(set.seed, i, ob, loc, nor, pa.state.time)
+        return
+    }
     let vtan = spot.tangent_v
     if tangents {
         let phase: f32 = std.f32.PI * (set.tangent_phase + 0.0)
@@ -410,11 +458,19 @@ priv fn System.reset(mut s: System, p: u64, mesh: Mesh, ob: math.Mat4, dtime: f3
     s.particles[p].die_time = birth + life
     s.particles[p].alive = if birth > frame { .Unborn } else if birth + life <= frame { .Dead } else { .Alive }
     s.particles[p].state.time = frame
+    if p < s.boids.len() {
+        let me = s.boids[p]
+        s.boids[p] = Boid {
+            ground: me.ground, wander: me.wander, health: s.settings.boid_parameters().health
+            gravity: math.Vec3 { x: 0.0, y: 0.0, z: s.fall }
+        }
+    }
 }
 
 /// The settings that one particle's motion depends on, small enough to copy.
 @derive(Copy)
 priv struct Motion {
+    boids: bool
     seed: u32
     from: From
     on_grid: bool
@@ -444,6 +500,7 @@ priv struct Motion {
 
 pub fn Settings.motion(s: Settings) -> Motion {
     Motion {
+        boids: s.physics_type == .Boids
         seed: s.seed
         from: s.emit_from
         on_grid: s.distribution == .Grid && s.emit_from != .Vert
@@ -648,6 +705,7 @@ priv fn System.dynamics(mut s: System, mut w: World, frame: f32, now: f32, span:
         }
         return
     }
+    let tree = if set.boids { s.gather(mut w, frame) } else { sim.kdtree.Tree.empty() }
     let rng = sim.rand.Rng.scrambled((31415926 + sim.vec.trunc_int(frame) + set.seed.to_i64()).to_u32())
     for p in 0..n {
         if !s.particles[p].shown { continue }
@@ -689,8 +747,20 @@ priv fn System.dynamics(mut s: System, mut w: World, frame: f32, now: f32, span:
                 for i in own { s.act_on_self(mut w.effectors[i], .Some(p), now, w.fps) }
             }
         },
+        .Boids => {
+            for p in 0..n {
+                let t = s.particles[p].state.time
+                if !(t > 0.0) { continue }
+                let wants = s.boid_brain(mut w, tree, mut rng, p, frame)
+                if s.particles[p].alive != .Dying {
+                    s.boid_body(mut w, wants, mut rng, p, dfra)
+                    if collides { s.collide(w, mut rng, p, t, frame, span) }
+                }
+                for i in own { s.act_on_self(mut w.effectors[i], .Some(p), now, w.fps) }
+            }
+        },
         // `supported` lets no other kind through; `.No` never gets here.
-        .No | .Keyed | .Boids | .Fluid => {},
+        .No | .Keyed | .Fluid => {},
     }
     for p in 0..n {
         if !(s.particles[p].state.time > 0.0) { continue }
@@ -708,10 +778,11 @@ priv fn System.dynamics(mut s: System, mut w: World, frame: f32, now: f32, span:
 pub fn System.step(mut s: System, mut w: World, frame: f32, pose: (f32) -> math.Mat4) fails { Refused } {
     if !std.f32.is_finite(frame) || std.f32.abs(frame) > 1.0e6 { fail Refused.Setting("frame") }
     let fresh = !s.started
+    s.fall = if w.use_gravity && w.gravity.z != 0.0 { w.gravity.z } else { -1.0 }
     if fresh { s.emit(w, frame)? }
     let shown: f32 = s.settings.display_percentage.to_f32() / 100.0
     for p in 0..s.particles.len() { s.particles[p].shown = !(frand(s.settings.seed, p.to_u32()) > shown) }
-    let settled = s.settings.physics_type == .No && s.settings.kind != .Hair
+    let settled = (s.settings.physics_type == .No || s.settings.physics_type == .Keyed) && s.settings.kind != .Hair
     if settled && !fresh {
         for p in 0..s.particles.len() {
             s.particles[p].size = s.size_of(p)
@@ -720,6 +791,7 @@ pub fn System.step(mut s: System, mut w: World, frame: f32, pose: (f32) -> math.
     }
     if !w.guides.is_empty() { s.curves.check()? }
     w.check()?
+    if s.settings.physics_type == .Keyed { s.set_keyed(w)? }
     if s.particles.is_empty() || settled {
         s.frame = frame
         return

@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/modifiers/intern/MOD_fluid.cc and blenkernel/intern/fluid.cc
+namespace physics
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum FluidType { @std.Default(default) None, Domain, Flow, Effector }
+
+/// Fluid simulation
+@derive(core.Rna, std.Default, core.IsModifier)
+@core.IsModifier(id: "FLUID", name: "Fluid")
+pub struct Fluid {
+    fluid_type: FluidType = .None,
+    domain_settings: FluidDomainSettings = FluidDomainSettings {},
+    flow_settings: FluidFlowSettings = FluidFlowSettings {},
+    effector_settings: FluidEffectorSettings = FluidEffectorSettings {},
+}
+
+priv fn members(d: core.Doc, group: core.Ptr) -> Vec<core.Ptr> {
+    d.all_objects(if d.main.collections.has(group) { group } else { d.scene })
+}
+
+priv fn fluid_sources(d: core.Doc, owner: core.Ptr, settings: core.Bag) -> Vec<core.Ptr> {
+    let .Ok(mod) = (try settings.open<Fluid>()) else { return [] }
+    if mod.fluid_type != .Domain { return [] }
+    let out: Vec<core.Ptr> = []
+    for p in d.all_objects(d.scene) {
+        if p == owner { continue }
+        let o = d.main.objects.at(p)
+        if !o.field.values.is_empty() { out.push(p); continue }
+        for m in o.modifiers {
+            if m.type != "FLUID" || !m.show_viewport { continue }
+            let .Ok(f) = (try m.settings.open<Fluid>()) else { continue }
+            if f.fluid_type is .Flow | .Effector { out.push(p); break }
+        }
+    }
+    out
+}
+
+priv fn fluid_simulation() -> core.Simulation { core.Simulation { dependencies: fluid_sources } }
+
+pub fn FluidDomainSettings.simulate(s: FluidDomainSettings, c: core.ModifierContext, m: core.Mesh, mut cache: core.SimulationCache) -> sim.fluid.Domain fails { core.ModifierError } {
+    if s.domain_type != .Gas { fail core.ModifierError { why: "Liquid domains are not supported yet" } }
+    if m.positions.is_empty() { fail core.ModifierError { why: "The fluid domain needs a bounding box" } }
+    let end = std.num.min(s.cache_frame_end, c.doc.active_scene().frame_current)
+    if cache.baked && !cache.samples.is_empty() {
+        let index = std.num.clamp(end.to_i64() - cache.samples[0].0.to_i64(), 0, cache.samples.len().to_i64() - 1)
+        return sim.fluid.Domain.load(cache.samples[index.to_u64()].1.clone()) catch {
+            std.Malformed { .. } => fail core.ModifierError { why: "Invalid baked fluid domain" },
+        }
+    }
+    let bounds = sim.rigid.bounds_of(m.positions)
+    let body = sim.fluid.Body {
+        min: bounds.lo, max: bounds.hi, scale: c.doc.main.objects.at(c.object).scale,
+        matrix: c.graph.matrix_world(c.object),
+    }
+    let flows: Vec<sim.fluid.Flow> = []
+    let obstacles: Vec<sim.fluid.Obstacle> = []
+    let emitters = members(c.doc, s.fluid_group)
+    let walls = members(c.doc, s.effector_group)
+    for p in c.doc.all_objects(c.doc.scene) {
+        if p == c.object { continue }
+        for mod in c.doc.main.objects.at(p).modifiers {
+            if mod.type != "FLUID" || !mod.show_viewport { continue }
+            let .Ok(fluid) = (try mod.settings.open<Fluid>()) else { continue }
+            let flow = fluid.fluid_type == .Flow && emitters.contains(p)
+            if !flow && !(fluid.fluid_type == .Effector && walls.contains(p)) { continue }
+            let .Some(mesh) = c.graph.mesh(c.doc, p) else { continue }
+            if mesh.faces_num() == 0 { continue }
+            let topology = sim.fluid.Topology { tris: triangles(mesh), faces: mesh.face_offsets.clone(), corners: mesh.corner_verts.clone() }
+            let shape = sim.fluid.Shape { matrix: c.graph.matrix_world(p), verts: mesh.positions.clone() }
+            if flow {
+                topology.weights = weights(mesh, fluid.flow_settings.density_vertex_group, 0.0)
+                flows.push(sim.fluid.Flow { settings: fluid.flow_settings.solver(), shape, mesh: move topology })
+            } else {
+                if fluid.effector_settings.effector_type == .Guide { fail core.ModifierError { why: "Fluid guides are not supported yet" } }
+                obstacles.push(sim.fluid.Obstacle { settings: fluid.effector_settings.solver(), shape, mesh: move topology })
+            }
+        }
+    }
+    let scene = c.doc.active_scene()
+    let fps = scene.render.fps.to_f64() / scene.render.fps_base.to_f64()
+    let gravity = if scene.use_gravity { scene.gravity } else { s.gravity }
+    let t = s.cache_frame_start.to_i64()
+    let domain = if !cache.state.is_empty() && cache.frame <= end {
+        t = cache.frame.to_i64() + 1
+        sim.fluid.Domain.load(std.mem.take(mut cache.state)) catch {
+            std.Malformed { .. } => fail core.ModifierError { why: "Invalid replay fluid domain" },
+        }
+    } else { sim.fluid.Domain.new(s.solver(), t) }
+    while t <= end.to_i64() {
+        let fields = effectors(c, t.to_i32())
+        domain.step(sim.fluid.Moment { frame: t, gravity, fps }, body, flows, obstacles, mut fields, []) catch {
+            sim.fluid.Diverged { residual } => fail core.ModifierError { why: "Pressure solver diverged at frame $t: $residual" },
+            sim.fluid.Refused.Setting => fail core.ModifierError { why: "Invalid fluid settings" },
+            sim.fluid.Refused.Domain => fail core.ModifierError { why: "Flat or singular fluid domain" },
+            sim.fluid.Refused.Frame => fail core.ModifierError { why: "Out-of-order fluid frame $t" },
+            sim.fluid.Refused.Mesh => fail core.ModifierError { why: "Invalid flow or obstacle mesh" },
+        }
+        t += 1
+    }
+    cache.state = domain.save()
+    cache.frame = end
+    domain
+}
+
+priv fn cells(d: sim.fluid.Domain) -> core.PointCloud {
+    let sp = d.space
+    let g = d.smoke
+    let points = core.PointCloud {}
+    for z in 0..g.n.z {
+        for y in 0..g.n.y {
+            for x in 0..g.n.x {
+                let cell = math.Vec3.new(
+                    sp.res_min[0].to_f32() + x.to_f32() + 0.5,
+                    sp.res_min[1].to_f32() + y.to_f32() + 0.5,
+                    sp.res_min[2].to_f32() + z.to_f32() + 0.5,
+                )
+                points.positions.push(sp.p0.add(cell.mul(sp.cell_size)))
+            }
+        }
+    }
+    points.attributes.push(core.Attribute { name: "density", data: .Float(g.density.clone()) })
+    points.attributes.push(core.Attribute { name: "velocity", data: .FloatVector(g.vel.clone()) })
+    let colors: Vec<math.Vec4> = []
+    for i in 0..g.n.len() {
+        let a = g.density[i]
+        let v = if g.color.r.is_empty() {
+            math.Vec4 { x: d.active_color.x, y: d.active_color.y, z: d.active_color.z, w: 1.0 }
+        } else {
+            math.Vec4 { x: g.color.r[i] * a, y: g.color.g[i] * a, z: g.color.b[i] * a, w: a }
+        }
+        colors.push(v)
+    }
+    points.attributes.push(core.Attribute { name: "color", data: .FloatColor(move colors) })
+    if !g.heat.is_empty() { points.attributes.push(core.Attribute { name: "heat", data: .Float([sim.fluid.flush(x * 0.5) for x in g.heat]) }) }
+    if !g.flame.is_empty() { points.attributes.push(core.Attribute { name: "flame", data: .Float(g.flame.clone()) }) }
+    if !g.fuel.is_empty() { points.attributes.push(core.Attribute { name: "fuel", data: .Float(g.fuel.clone()) }) }
+    points
+}
+
+impl core.ModifierKind for Fluid {
+    fn simulation() -> Option<core.Simulation> { .Some(fluid_simulation()) }
+    fn uses_time(p: Self) -> bool { p.fluid_type == .Domain }
+    fn modify_geometry(p: Self, c: core.ModifierContext, mut g: core.GeometrySet) fails { core.ModifierError } {
+        if p.fluid_type != .Domain || c.doc.active_scene().frame_current < p.domain_settings.cache_frame_start { return }
+        let .Some(m) = g.mesh else { fail core.ModifierError { why: "Fluid domain must be a mesh" } }
+        let cache = std.mem.take(mut g.cache) ?? core.SimulationCache {}
+        let domain = p.domain_settings.simulate(c, m, mut cache)?
+        g.cache = .Some(move cache)
+        g.points = .Some(cells(domain))
+    }
+}

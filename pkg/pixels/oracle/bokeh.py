@@ -42,6 +42,8 @@ def bokeh(name, **sockets):
 
 bokeh("constant", Image="photo", Bokeh="turned", Size=4.7)
 bokeh("shape", Image="wild", Bokeh="shape", Size=3)
+img["rotated"] = c.node("CompositorNodeRotate", {"Angle": 0.5}, {0: img["shape"]}).outputs[0]
+bokeh("rotated", Image="photo", Bokeh="rotated", Size=4)
 bokeh("flat", Image="wild", Size=2)
 bokeh("masked", Image="photo", Bokeh="shape", Size=3, Mask="mask")
 bokeh("grow", Image="photo", Bokeh="shape", Size=3, Mask="mask", Extend_Bounds=True)

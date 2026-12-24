@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// The port's side of checks with the drivers `node` (in geometry trees) and `./oracle.py:tree`.
+///
+/// It does what tools/parity/oracle/drivers.py does in Blender: it builds a tree with the node of the
+/// case, links lists of values as fields, evaluates it on one point for each sample and reads every
+/// output. Any package with geometry nodes can name `geonodes_check.main` as the entry of its port.
+namespace geonodes_check
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { parity.port.serve_fn(dispatch) }
+
+priv fn dispatch(c: parity.port.Case, mut out: parity.port.Answers) -> Result<(), parity.port.Refused> {
+    let r: Result<(), core.NodeError> = try answer(c, mut out)
+    match r { .Ok(_) => .Ok(()), .Err(e) => .Err(.No { why: e.why.clone() }) }
+}
+
+priv fn no(why: str) -> core.NodeError { core.NodeError { why: why.clone() } }
+
+/// The tree that is being built, and what its Group Input node gives.
+struct Bench {
+    types: core.Types,
+    doc: core.Doc,
+    tree: core.NodeTree,
+    inputs: Vec<(str, geonodes.SocketValue)>,
+    /// A column for each input that has a value for each sample, by the name of its attribute.
+    samples: Vec<(str, core.AttrData)>,
+    count: u64,
+    /// Inputs that read a sample: the socket, the attribute and its type.
+    fields: Vec<(str, str, core.SocketType)>,
+}
+
+priv fn answer(c: parity.port.Case, mut out: parity.port.Answers) fails { core.NodeError } {
+    let r = wired.registry()
+    let b = Bench { types: move r.types, doc: core.Doc.new(), tree: core.NodeTree { kind: .Geometry }, inputs: [], samples: [], count: 1, fields: [] }
+    b.tree.nodes.push(core.Node { name: "In", bl_idname: "NodeGroupInput" })
+    b.tree.nodes.push(core.Node { name: "Out", bl_idname: "NodeGroupOutput" })
+    b.scene(c)?
+    if c.feature() == "modifier.NODES" { let g = b.modified(c)?; geometry(b.doc, g, "", c, mut out); return }
+    let id = c.feature().replace("node.", "")
+    let props = c.at(["props"]) ?? std.json.Value.Null
+    let group = core.Ptr.NONE
+    if c.at(["nodes"]) is .Some(_) { group = b.group(c)?; id = "GeometryNodeGroup"; props = std.json.Value.Null }
+    // A node like Scene Time, which is no value node, answers the same in either tree.
+    let values = if b.types.node(id) is .Some(t) { t.geometry is .None } else { true }
+    if values && c.text(["tree"], "geometry") == "shader" { return shader(b, c, id, props, mut out)? }
+    let node = b.add_node(c, id, props, c.at(["inputs"]) ?? std.json.Value.Null, group)?
+
+    // Every output goes to the end of the tree.
+    let wanted = c.at(["outputs"])
+    let outs: Vec<core.Socket> = []
+    for s in b.tree.nodes[node].outputs {
+        if !s.enabled || s.type == .Custom { continue }
+        if wanted is .Some(w) { if !names_it(w, s) { continue } }
+        outs.push(s.clone())
+    }
+    let name = b.tree.nodes[node].name.clone()
+    for s in outs {
+        let k = "o${b.tree.nodes[1].inputs.len()}"
+        b.tree.nodes[1].inputs.push(core.Socket { name: s.identifier.clone(), identifier: k.clone(), type: s.type })
+        b.tree.links.push(core.Link { from_node: name.clone(), from_socket: s.identifier.clone(), to_node: "Out", to_socket: k })
+    }
+    let tree = b.doc.main.node_trees.add("check", std.mem.take(mut b.tree))
+    let graph = core.Depsgraph.new()
+    let me = core.Ptr.NONE
+    if c.at(["scene"]) is .Some(_) { me = b.doc.main.objects.add("subject", core.Object {}); graph.update(mut b.doc, b.types) }
+    let at: f64 = c.number(["frame"], 1.0)
+    let e = geonodes.Exec.new(b.types, b.doc, graph, geonodes.Moment { object: me, frame: at.to_f32() })
+    let inputs = std.mem.take(mut b.inputs)
+    for i in 0..b.fields.len() {
+        let .Some(t) = geonodes.data_type_of(b.fields[i].2) else { continue }
+        let name = b.fields[i].1.clone()
+        let f = e.attribute_field(name, t)
+        inputs.push((b.fields[i].0.clone(), .Field(f)))
+    }
+    let got = e.run_tree(tree, move inputs)?
+    let got = move got
+
+    // The points that fields are evaluated on.
+    let points = core.Mesh { positions: Vec.filled(b.count, math.Vec3.ZERO) }
+    for s in b.samples { points.attributes.push(core.Attribute { name: s.0.clone(), domain: .Point, data: s.1.clone() }) }
+    let held = e.hold(core.GeometrySet.from_mesh(points))
+    let on = e.on(held, geonodes.Part.of(.Mesh), .Point)
+    for i in 0..outs.len() {
+        let v = std.mem.take(mut got[i].1)
+        read(mut e, on, outs[i].identifier, outs[i].type, move v, c, mut out)?
+    }
+    for w in e.s.warnings { if w.kind == .Error { fail no("${w.node}: ${w.text}") } }
+}
+
+/// A value node of a material, one element for each sample. Cycles hands it every input as floats.
+priv fn shader(b: Bench, c: parity.port.Case, id: str, props: std.json.Value, mut out: parity.port.Answers) fails { core.NodeError } {
+    let n = b.make(id, "check", props, core.Ptr.NONE)?
+    let columns = core.Columns { count: 1, tree: .Shader }
+    let inputs = c.at(["inputs"]) ?? std.json.Value.Null
+    for s in n.inputs {
+        if !s.enabled { continue }
+        let given: Option<std.json.Value> = try inputs.get(s.identifier)
+        let column = plain(s.type, if given is .Some(v) { value(v) } else { s.default_value.clone() })
+        if given is .Some(v) { if samples(v, s.type) is .Some(d) { column = core.Column { data: d } } }
+        if !column.single { columns.count = std.num.max(columns.count, column.data.len()) }
+        columns.inputs.push((s.identifier.clone(), column))
+    }
+    let .Some(type) = b.types.node(id) else { fail no("$id is not ported yet") }
+    let compute = type.compute
+    let r: Result<(), core.NodeError> = compute(n.settings, mut columns).clone()
+    if r is .Err(e) { fail no(e.why) }
+    for o in columns.outputs {
+        let (size, exact) = flat(o.1.data)
+        // The answer comes out of a picture, where everything is an f32.
+        let xs: Vec<f64> = [x.to_f32().to_f64() for x in exact]
+        if size == 4 { out.numbers(o.0, 3, [xs[i / 3 * 4 + i % 3] for i in 0..xs.len() / 4 * 3]) } else { out.numbers(o.0, size, xs) }
+    }
+}
+
+priv fn plain(type: core.SocketType, v: core.Value) -> core.Column {
+    if geonodes.default_value(type, v) is .One(c) { c.clone() } else { core.Column.one(0.0f32) }
+}
+
+priv fn names_it(w: std.json.Value, s: core.Socket) -> bool {
+    for i in 0..w.len() { if w.at_view(i) is .Some(x) && x.as_str() is .Some(n) && (n == s.identifier || n == s.name) { return true } }
+    false
+}
+
+/// One output, as the driver in Blender reads it.
+priv fn read(mut e: geonodes.Exec, on: geonodes.Context, name: str, type: core.SocketType, move v: geonodes.SocketValue, c: parity.port.Case, mut out: parity.port.Answers) fails { core.NodeError } {
+    match move v {
+        .Geometry(g) => { let g = move g; geonodes.remove_anonymous(mut g); geometry(e.doc, g, "$name ", c, mut out) },
+        .List(l) => {
+            let l = move l
+            out.numbers("$name length", 1, [l.count.to_f64() for _ in 0..on.count])
+            let items = c.number(["items"], 8.0).to_u64()
+            let data = geonodes.data_type_of(type)
+            for k in 0..items {
+                let .Some(t) = data else { continue }
+                let one = if k < l.count { l.values.data.gather([if l.values.single { 0 } else { k.to_u32() }]) } else { t.zeros(1) }
+                column("$name $k", core.Column { data: one, single: true }, on.count, type, mut out)
+            }
+        },
+        .One(x) => column(name, x, on.count, type, mut out),
+        .Field(f) => { let r = e.evaluate(on, [f])?; column(name, r[0], on.count, type, mut out) },
+        _ => {},
+    }
+}
+
+priv fn column(name: str, c: core.Column, count: u64, type: core.SocketType, mut out: parity.port.Answers) {
+    let d = geonodes.spread(c.clone(), count)
+    if type == .Menu { return }
+    if d is .String(v) { out.text(name, v.clone()); return }
+    let (size, xs) = flat(d)
+    out.numbers(name, size, xs)
+}
+
+/// Numbers of attribute values, matrices row by row.
+priv fn flat(d: core.AttrData) -> (u64, Vec<f64>) {
+    let x: Vec<f64> = []
+    let size: u64 = 1
+    match d {
+        .Float(v) => for a in v { x.push(a.to_f64()) },
+        .Int(v) => for a in v { x.push(a.to_f64()) },
+        .Int8(v) => for a in v { x.push(a.to_f64()) },
+        .Boolean(v) => for a in v { x.push(if a { 1.0 } else { 0.0 }) },
+        .FloatVector(v) => { size = 3; for a in v { x.push(a.x.to_f64()); x.push(a.y.to_f64()); x.push(a.z.to_f64()) } },
+        .Float2(v) => { size = 2; for a in v { x.push(a.x.to_f64()); x.push(a.y.to_f64()) } },
+        .Float4(v) => { size = 4; for a in v { for k in 0..4 { x.push(a[k].to_f64()) } } },
+        .FloatColor(v) => { size = 4; for a in v { x.push(a.x.to_f64()); x.push(a.y.to_f64()); x.push(a.z.to_f64()); x.push(a.w.to_f64()) } },
+        // Blender's Python shows bytes as colours in linear light.
+        .ByteColor(v) => { size = 4; for b in v { let a = geonodes.decode_color(b); x.push(a.x.to_f64()); x.push(a.y.to_f64()); x.push(a.z.to_f64()); x.push(a.w.to_f64()) } },
+        .Quaternion(v) => { size = 4; for a in v { x.push(a.w.to_f64()); x.push(a.x.to_f64()); x.push(a.y.to_f64()); x.push(a.z.to_f64()) } },
+        .Int16x2(v) => { size = 2; for a in v { x.push(a[0].to_f64()); x.push(a[1].to_f64()) } },
+        .Int32x2(v) => { size = 2; for a in v { x.push(a[0].to_f64()); x.push(a[1].to_f64()) } },
+        .Int32x3(v) => { size = 3; for a in v { for k in 0..3 { x.push(a[k].to_f64()) } } },
+        .Float4x4(v) => { size = 16; for m in v { x.append_move(rows(m)) } },
+        .String(_) => {},
+    }
+    (size, x)
+}
+
+priv fn rows(m: math.Mat4) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in 0..4 {
+        for a in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { out.push((if r == 0 { a.x } else if r == 1 { a.y } else if r == 2 { a.z } else { a.w }).to_f64()) }
+    }
+    out
+}
+
+/// Everything a geometry set holds, under the names that items.geometry_set gives.
+priv fn geometry(doc: core.Doc, g: core.GeometrySet, start: str, c: parity.port.Case, mut out: parity.port.Answers) {
+    let before = out.items.len()
+    let others = g.curves is .Some(_) || g.points is .Some(_) || g.grease_pencil is .Some(_) || g.instances is .Some(i) && i.transforms.len() > 0
+    if g.curves is .Some(x) { out.curves("${start}curves", x.offsets, points(x.positions), attributes(x.attributes, c)) }
+    if g.points is .Some(x) { out.points("${start}points", points(x.positions), attributes(x.attributes, c)) }
+    if g.grease_pencil is .Some(x) {
+        for i in 0..x.layers.len() {
+            let l = x.layers[i]
+            // Of layers with the same name the driver in Blender keeps the last.
+            let later = false
+            for k in i + 1..x.layers.len() { if x.layers[k].name == l.name { later = true } }
+            if later { continue }
+            out.curves("${start}layer ${l.name}", l.strokes.offsets, points(l.strokes.positions), attributes(l.strokes.attributes, c))
+        }
+    }
+    if g.instances is .Some(x) && x.transforms.len() > 0 {
+        let m: Vec<f32> = []
+        for t in x.transforms { for v in rows(t) { m.push(v.to_f32()) } }
+        out.transforms("${start}instances", m)
+        out.numbers("${start}instances reference", 1, [h.to_f64() for h in x.handles])
+        for i in 0..x.references.len() {
+            match x.references[i] {
+                .Geometry(inner) => geometry(doc, inner, "${start}instance $i ", c, mut out),
+                .Object(p) | .Collection(p) => out.text("${start}instance $i", [doc.main.id(p).name.clone()]),
+                .None => out.text("${start}instance $i", [""]),
+            }
+        }
+    }
+    let _ = before
+    let empty = core.Mesh {}
+    let any = false
+    if g.mesh is .Some(m) { if m.positions.len() > 0 || !others { any = true; write_mesh("${start}mesh", m, c, mut out) } }
+    // An object always has a mesh; one inside an instance does not.
+    if !any && !others && g.mesh is .None && !start.contains("instance") { write_mesh("${start}mesh", empty, c, mut out) }
+}
+
+priv fn write_mesh(name: str, m: core.Mesh, c: parity.port.Case, mut out: parity.port.Answers) {
+    let r = parity.port.Mesh { positions: points(m.positions), edges: [], face_offsets: m.face_offsets.clone(), corner_verts: m.corner_verts.clone(), corner_edges: m.corner_edges.clone(), attributes: attributes(m.attributes, c) }
+    for e in m.edges { r.edges.push(e[0]); r.edges.push(e[1]) }
+    out.mesh(name, r)
+}
+
+priv fn points(v: Vec<math.Vec3>) -> Vec<f32> { let x: Vec<f32> = Vec.with_capacity(v.len() * 3); for a in v { x.push(a.x); x.push(a.y); x.push(a.z) }; x }
+
+priv fn attributes(list: Vec<core.Attribute>, c: parity.port.Case) -> Vec<parity.port.Attribute> {
+    let only = c.at(["attributes"])
+    let out: Vec<parity.port.Attribute> = []
+    for a in list {
+        // The driver in Blender leaves these types out too.
+        if a.data is .String(_) | .Float4(_) { continue }
+        if only is .Some(names) { if !in_list(names, a.name) { continue } } else if a.name.starts_with(".") { continue }
+        let domain = match a.domain { .Point => "point", .Edge => "edge", .Face => "face", .Corner => "corner", .Curve => "curve", .Instance => "instance", .Layer => "layer" }
+        let (size, xs) = flat(a.data)
+        out.push(parity.port.Attribute { name: a.name.clone(), domain, size, data: [x.to_f32() for x in xs] })
+    }
+    out
+}
+
+priv fn in_list(names: std.json.Value, name: str) -> bool {
+    for i in 0..names.len() { if names.at_view(i) is .Some(x) && x.as_str() is .Some(n) && n == name { return true } }
+    false
+}

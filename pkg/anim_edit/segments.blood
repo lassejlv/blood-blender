@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports editors/animation/keyframes_general.cc and keyframes_edit.cc.
+namespace anim_edit
+
+@derive(Copy)
+priv enum SegmentEdit {
+    Breakdown(f32), BlendToDefault(f32), BlendToNeighbor(f32), BlendOffset(f32), BlendToEase(f32),
+    ScaleAverage(f32), ScaleFromNeighbor(f32, ScaleFromNeighborAnchor), Shear(f32, ShearDirection),
+    PushPull(f32), MatchSlope(f32), TimeOffset(f32), Ease(f32, f32),
+    EqualizeHandles(EqualizeHandlesSide, f32, bool), GaussianSmooth(f32, f32, i32),
+    Butterworth(GraphButterworthSmooth, f32),
+}
+
+priv fn edit_segments(mut f: anim.Fcurve, op: SegmentEdit) -> bool {
+    let changed = false
+    let i: u64 = 0
+    while i < f.keys.len() {
+        if !f.keys[i].select { i += 1; continue }
+        let first = i
+        while i < f.keys.len() && f.keys[i].select { i += 1 }
+        if change_segment(mut f, op, first, i) { changed = true }
+    }
+    if changed { f.update_handles() }
+    changed
+}
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 { b * t + a * (1.0 - t) }
+
+priv fn sigmoid(x: f32, width: f32, factor: f32) -> f32 {
+    let d = (x + factor) * width
+    (d / std.f32.sqrt(1.0 + d * d) + 1.0) * 0.5
+}
+
+priv fn default_value(f: anim.Fcurve) -> f32 {
+    let path = core.parse_path(f.path) ?? []
+    if path.is_empty() || f.index < 0 { return 0.0 }
+    let value = core.Rna.rna_read(core.Object {}, path, 16) ?? .None
+    if value is .List(v) && f.index.to_u64() < v.len() { return (v[f.index.to_u64()].as_f64() ?? 0.0).to_f32() }
+    (value.as_f64() ?? 0.0).to_f32()
+}
+
+priv fn change_segment(mut f: anim.Fcurve, op: SegmentEdit, first: u64, end: u64) -> bool {
+    let left = f.keys[if first == 0 { 0 } else { first - 1 }].co
+    let right = f.keys[std.num.min(end, f.keys.len() - 1)].co
+    let width = right[0] - left[0]
+    let height = right[1] - left[1]
+    let average: f32 = 0.0
+    let delta: f32 = 0.0
+    if op is .ScaleAverage(_) {
+        for i in first..end { average += f.keys[i].co[1] }
+        average /= (end - first).to_f32()
+    }
+    if op is .BlendOffset(factor) {
+        delta = if factor > 0.0 { right[1] - f.keys[end - 1].co[1] } else { left[1] - f.keys[first].co[1] }
+    }
+    if op is .BlendToDefault(_) { average = default_value(f) }
+    if op is .TimeOffset(offset) { return shift_time(mut f, first, end, offset) }
+    if op is .GaussianSmooth(factor, sigma, radius) { return gaussian(mut f, first, end, factor, sigma, radius.to_u64()) }
+    if op is .Butterworth(settings, fps) { return butterworth(mut f, first, end, settings, fps) }
+    if op is .EqualizeHandles(side, len, flat) {
+        for i in first..end { equalize(mut f.keys[i], side, len, flat) }
+        return true
+    }
+    for i in first..end {
+        let x = f.keys[i].co[0]
+        let y = f.keys[i].co[1]
+        let t = if width.abs() > 1.1920929e-7 { (x - left[0]) / width } else { 0.0 }
+        let next = match op {
+            .Breakdown(factor) => lerp(left[1], right[1], (factor + 1.0) * 0.5),
+            .BlendToDefault(factor) => lerp(y, average, factor),
+            .BlendToNeighbor(factor) => lerp(y, if factor < 0.0 { left[1] } else { right[1] }, factor.abs()),
+            .BlendOffset(factor) => y + delta * factor.abs(),
+            .ScaleAverage(factor) => lerp(y, average, 1.0 - factor),
+            .ScaleFromNeighbor(factor, anchor) => lerp(if anchor == .Left { left[1] } else { right[1] }, y, factor),
+            .Shear(factor, direction) => {
+                if width == 0.0 { return false }
+                let u = if direction == .FromLeft { t } else { (right[0] - x) / width }
+                y + height * u * factor
+            },
+            .PushPull(factor) => {
+                let line = left[1] + height * t
+                line + (y - line) * factor
+            },
+            .MatchSlope(factor) => {
+                if factor < 0.0 && first < 2 || factor >= 0.0 && end + 1 >= f.keys.len() { return false }
+                let ref = if factor < 0.0 { left } else { right }
+                let beyond = f.keys[if factor < 0.0 { first - 2 } else { end + 1 }].co
+                if beyond[0] == ref[0] { return false }
+                let rise = (x - ref[0]) * (beyond[1] - ref[1]) / (beyond[0] - ref[0])
+                y + (ref[1] + rise - y) * factor.abs()
+            },
+            .BlendToEase(factor) => {
+                if width == 0.0 { return false }
+                let shift: f32 = if factor > 0.0 { -1.0 } else { 0.0 }
+                let a = (t - shift).to_f64()
+                let b = (2.0 - (t - shift)).to_f64()
+                let u = (2.0 * a * a * a / (a * a * a + b * b * b)).to_f32() + shift
+                y + (left[1] + height * u - y) * factor.abs()
+            },
+            .Ease(factor, sharpness) => {
+                let low = sigmoid(-1.0, sharpness, factor)
+                let high = sigmoid(1.0, sharpness, factor)
+                if low == high || width == 0.0 { return false }
+                let u = (sigmoid(2.0 * t - 1.0, sharpness, factor) - low) * (1.0 / (high - low))
+                left[1] + height * u
+            },
+            .EqualizeHandles(_, _, _) | .TimeOffset(_) | .GaussianSmooth(_, _, _) | .Butterworth(_, _) => return false,
+        }
+        f.keys[i].move_value(next)
+    }
+    true
+}
+
+priv fn shift_time(mut f: anim.Fcurve, first: u64, end: u64, offset: f32) -> bool {
+    let start = f.keys[0].co
+    let last = f.keys[f.keys.len() - 1].co
+    let width = last[0] - start[0]
+    if width <= 0.0 { return false }
+    let values: Vec<f32> = []
+    for i in first..end {
+        let t = f.keys[i].co[0] + offset - start[0]
+        let n = std.f32.floor(t / width)
+        values.push(f.evaluate(t - n * width + start[0]) + (last[1] - start[1]) * n)
+    }
+    for i in first..end { f.keys[i].move_value(values[i - first]) }
+    true
+}
+
+priv fn equalize(mut k: anim.Keyframe, side: EqualizeHandlesSide, len: f32, flat: bool) {
+    for left in [true, false] {
+        if left && side == .Right || !left && side == .Left { continue }
+        let h = if left { k.left_type } else { k.right_type }
+        if h is .Auto | .AutoClamped | .Vector { k.left_type = .Align; k.right_type = .Align }
+        let point = if left { k.handle_left } else { k.handle_right }
+        let x = point[0] - k.co[0]
+        let y = point[1] - k.co[1]
+        let norm = std.f32.sqrt(x * x + y * y)
+        let scale = if norm > 0.0 { len / norm } else { 0.0 }
+        let result = if flat { [k.co[0] + (if left { -len } else { len }), k.co[1]] }
+            else { [k.co[0] + x * scale, k.co[1] + y * scale] }
+        if left { k.handle_left = result } else { k.handle_right = result }
+    }
+}
+
+priv fn gaussian(mut f: anim.Fcurve, first: u64, end: u64, factor: f32, sigma: f32, radius: u64) -> bool {
+    let variance = 2.0 * sigma.to_f64() * sigma.to_f64()
+    let weights: Vec<f64> = []
+    let total: f64 = 0.0
+    for j in 0..=radius {
+        let x = j.to_f64() / radius.to_f64()
+        let w = std.f64.exp(-x * x / variance)
+        weights.push(w)
+        total += if j == 0 { w } else { 2.0 * w }
+    }
+    for w in mut weights { w /= total }
+    let start = f.keys[first].co[0]
+    let values: Vec<f32> = []
+    for i in first..end {
+        let t = start + std.f32.round(f.keys[i].co[0] - start)
+        let result = f.evaluate(t).to_f64() * weights[0]
+        for j in 1..=radius {
+            result += f.evaluate(t + j.to_f32()).to_f64() * weights[j]
+            result += f.evaluate(t - j.to_f32()).to_f64() * weights[j]
+        }
+        values.push(lerp(f.keys[i].co[1], result.to_f32(), factor))
+    }
+    for i in first..end { f.keys[i].move_value(values[i - first]) }
+    true
+}

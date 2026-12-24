@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/{sculpt_gesture,paint_hide,paint_mask,
+// sculpt_face_set,sculpt_project}.cc and blenlib/intern/bitmap_draw_2d.cc
+namespace sculpt
+
+/// Object-to-clip matrix. The origin of the region's pixels is its bottom left.
+@derive(core.Rna, std.Default)
+pub struct Projection {
+    matrix: math.Mat4 = math.Mat4.IDENTITY,
+    width: f32 = 400.0, height: f32 = 400.0,
+    view_normal: math.Vec3 = math.Vec3.Z,
+    mirror: u32 = 0,
+}
+
+@derive(Copy, core.Rna, std.Default)
+pub struct MousePoint { loc: math.Vec2 = math.Vec2.ZERO, time: f32 = 0.0 }
+
+@derive(Copy, Eq, core.Rna, std.Default)
+pub enum Area {
+    @std.Default(default)
+    @core.Rna(id: "Inside")
+    Inside,
+    Outside,
+}
+
+enum Gesture {
+    Box(math.Vec2, math.Vec2),
+    Path(Vec<[i32; 2]>),
+    Line { start: math.Vec2, dir: math.Vec2, flip: bool, limited: bool, plane: math.Vec4 },
+}
+
+@derive(Copy)
+enum GestureOp { Hide(Visibility, Area), Mask(FillMode, f32), FaceSet, Project }
+
+priv fn box_shape(xmin: i32, xmax: i32, ymin: i32, ymax: i32) -> Gesture {
+    .Box(geom.v2(xmin.to_f32(), ymin.to_f32()), geom.v2(xmax.to_f32(), ymax.to_f32()))
+}
+
+priv fn path_shape(path: [MousePoint]) -> Gesture {
+    .Path([[p.loc.x.to_i32(), p.loc.y.to_i32()] for p in path])
+}
+
+priv fn in_scanline(path: [[i32; 2]], x: i32, y: i32) -> bool {
+    if path.len() < 3 { return false }
+    let inside = false
+    let prev = path[path.len() - 1]
+    for current in path {
+        let a = if prev[1] < current[1] { prev } else { current }
+        let b = if prev[1] < current[1] { current } else { prev }
+        if a[1] < y && y <= b[1] {
+            let t = (y.to_f64() - b[1].to_f64()) / (a[1].to_f64() - b[1].to_f64())
+            let crossing = (b[0].to_f64() + t * (a[0].to_f64() - b[0].to_f64())).to_i32()
+            if x >= crossing { inside = !inside }
+        }
+        prev = current
+    }
+    inside
+}
+
+priv fn line_shape(viewport: Projection, a: math.Vec2, b: math.Vec2, flip: bool, limited: bool) -> Gesture {
+    let dir = geom.sub2(b, a)
+    let x = viewport.width * 0.5
+    let y = viewport.height * 0.5
+    let coefficients = geom.v4(dir.y * x, -dir.x * y, 0.0, dir.y * (x - a.x) - dir.x * (y - a.y))
+    let eq = viewport.matrix.transpose().mul_vec4(coefficients)
+    let length = geom.len3(eq.truncate())
+    let plane = if length > 0.0 { eq.scale(1.0 / length) } else { math.Vec4.ZERO }
+    .Line { start: a, dir, flip, limited, plane }
+}
+
+priv fn affected(shape: Gesture, vp: Projection, point: math.Vec3, outside: bool) -> bool {
+    let clip = vp.matrix.mul_vec4(point.extend(1.0))
+    if clip.w <= 0.0 { return false }
+    let screen = geom.v2((1.0 + clip.x / clip.w) * 0.5 * vp.width, (1.0 + clip.y / clip.w) * 0.5 * vp.height)
+    match shape {
+        .Box(a, b) => (screen.x >= a.x && screen.x <= b.x && screen.y >= a.y && screen.y <= b.y) != outside,
+        .Path(points) => in_scanline(points, screen.x.to_i32(), screen.y.to_i32()) != outside,
+        .Line { start, dir, flip, limited, plane } => {
+            let along = geom.dot2(geom.sub2(screen, start), dir)
+            if limited && !(along > 0.0 && along < geom.len_sq2(dir)) { return false }
+            let side = geom.dot3(plane.truncate(), point) + plane.w
+            if flip { side < 0.0 } else { side > 0.0 }
+        },
+    }
+}
+
+priv fn gesture_faces(mut m: core.Mesh, vp: Projection, shape: Gesture, front: bool) {
+    let sets = take_sets(mut m)
+    let largest: i32 = 1
+    for id in sets { largest = std.num.max(largest, id) }
+    let passes = sculpt.stroke.symmetry(vp.mirror, [1, 1, 1])
+    for f in 0..sets.len() {
+        if bool_at(m, ".hide_poly", f) { continue }
+        let verts = m.face_verts(f)
+        let center = math.Vec3.ZERO
+        for v in verts { center = geom.add3(center, m.positions[v.to_u64()]) }
+        center = geom.mul3(center, 1.0 / verts.len().to_f32())
+        for pass in passes {
+            if front && geom.dot3(pass.transform(vp.view_normal), geom.face_normal_calc(m.positions, verts)) < 0.0 { continue }
+            if affected(shape, vp, pass.transform(center), false) {
+                sets[f] = largest.saturating_add(1)
+                break
+            }
+        }
+    }
+    m.put(".sculpt_face_set", .Face, move sets)
+}
+
+priv fn gesture_points(mut m: core.Mesh, vp: Projection, shape: Gesture, front: bool, operation: GestureOp) {
+    let normals: Vec<math.Vec3> = []
+    if front {
+        let faces = geom.normals_calc_faces(m.positions, m.face_offsets, m.corner_verts)
+        normals = geom.normals_calc_verts(m.positions, m.face_offsets, m.corner_verts, faces)
+    }
+    let outside = operation is .Hide(_, .Outside)
+    if operation is .Hide(.Show, _) && m.attribute_index(".hide_vert") is .None { return }
+    let hide: Vec<bool> = if operation is .Hide(_, _) { m.take<bool>(".hide_vert", .Point) } else { [] }
+    let masks: Vec<f32> = if operation is .Mask(_, _) { m.take<f32>(".sculpt_mask", .Point) } else { [] }
+    for pass in sculpt.stroke.symmetry(vp.mirror, [1, 1, 1]) {
+        let direction = pass.transform(vp.view_normal)
+        for i in 0..m.verts_num() {
+            if front && geom.dot3(direction, normals[i]) < 0.0 { continue }
+            let point = pass.transform(m.positions[i])
+            if !affected(shape, vp, point, outside) { continue }
+            match operation {
+                .Hide(action, _) => hide[i] = action == .Hide,
+                .Mask(mode, value) => {
+                    if hidden(m, i) { continue }
+                    masks[i] = match mode { .Value => value, .ValueInverse => 1.0 - value, .Invert => 1.0 - masks[i] }
+                },
+                .Project => {
+                    if shape is .Line { plane, .. } {
+                        let dist = geom.dot3(plane.truncate(), point) + plane.w
+                        let factor = visibility(m, i)
+                        m.positions[i] = geom.madd3(m.positions[i], pass.transform(plane.truncate()), -dist * factor)
+                    }
+                },
+                .FaceSet => {},
+            }
+        }
+    }
+    if operation is .Mask(_, _) { m.put(".sculpt_mask", .Point, move masks) }
+    if operation is .Hide(_, _) { hide_vertices(mut m, move hide) }
+}
+
+priv fn gesture(mut c: ops.Context, vp: Projection, shape: Gesture, front: bool, operation: GestureOp) -> ops.Status fails { ops.Error } {
+    if !(vp.width > 0.0 && vp.height > 0.0) { fail .Failed("The view must have a positive size") }
+    if shape is .Path(points) && points.len() < 3 { fail .Failed("Provide at least three points for the gesture") }
+    if shape is .Line { dir, .. } && geom.len_sq2(dir) == 0.0 { return .Cancelled }
+    let id = c.doc.main.objects.at(c.doc.active()).data
+    let m = c.doc.main.meshes.edit_part(id, if operation is .Project { .Positions } else { .Attributes })
+    if operation is .FaceSet { gesture_faces(mut m[0], vp, shape, front) }
+    else { gesture_points(mut m[0], vp, shape, front, operation) }
+    .Finished
+}

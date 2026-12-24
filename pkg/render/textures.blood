@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender intern/cycles/kernel/{svm/image,camera/projection,util/image}.h and util/math_float3.h.
+
+namespace render
+
+/// Straight RGBA, bottom row first. Cycles decodes sRGB after filtering packed textures.
+pub struct Image { name: str, pixels: pixels.Buffer, srgb: bool = false }
+
+pub struct Texture {
+    name: str
+    image: u64
+    vector: Option<shade.Program>
+    environment: bool
+    projection: str
+    blend: f32
+    wrap: pixels.interp.Wrap
+    interpolation: str
+}
+
+priv fn linear(x: f32) -> f32 {
+    if x < 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+
+pub fn Image.png(name: str, bytes: [u8], srgb: bool) -> Image fails { pixels.raster.Error } {
+    if pixels.png.is_png(bytes) && bytes.len() > 24 && bytes[24] < 16 {
+        let raw = image.decode(bytes, image.Caps {}) catch { _ => fail .Malformed("PNG texture") }
+        let rgba = pixels.raster.Bytes.from_data(raw.w.to_u64(), raw.h.to_u64(), 4, move raw.pixels)
+        return Image { name: name.clone(), pixels: rgba.to_float().flipped(), srgb }
+    }
+    let decoded = pixels.png.read(bytes)?
+    let buffer = match move decoded.image.samples.rgba() {
+        .Byte(b) => b.to_float(),
+        .Float(b) => b.clone(),
+    }
+    Image { name: name.clone(), pixels: buffer, srgb }
+}
+
+priv fn project(t: Texture, coord: math.Vec3) -> math.Vec2 {
+    if t.environment {
+        let d = trace.safe_normalize(coord)
+        if t.projection != "MIRROR_BALL" { return trace.direction_to_equirectangular(d) }
+        let div = 2.0 * trace.fmax(0.5 * (1.0 - d.y), 0.0).sqrt()
+        if div > 0.0 { d = d.scale(1.0 / div) }
+        return trace.v2(0.5 * (d.x + 1.0), 0.5 * (d.z + 1.0))
+    }
+    let c = coord.scale(2.0).sub(trace.ONE3)
+    if t.projection == "SPHERE" {
+        let l = trace.len3(c)
+        if l == 0.0 { return trace.v2(0.0, 0.0) }
+        let u = if c.x == 0.0 && c.y == 0.0 { 0.0 } else { 0.5 - c.x.atan2(c.y) * (0.5 * trace.INV_PI) }
+        return trace.v2(u, 1.0 - trace.safe_acos(c.z / l) * trace.INV_PI)
+    }
+    if t.projection == "TUBE" {
+        let l = (c.x * c.x + c.y * c.y).sqrt()
+        if l == 0.0 { return trace.v2(0.0, 0.0) }
+        return trace.v2((1.0 - (c.x / l).atan2(c.y / l) / trace.PI) * 0.5, coord.z)
+    }
+    trace.v2(coord.x, coord.y)
+}
+
+priv fn sample_image(t: Texture, image: Image, uv: math.Vec2) -> math.Vec4 {
+    let b: view pixels.Buffer = image.pixels
+    let x = uv.x * b.w.to_f32()
+    let y = uv.y * b.h.to_f32()
+    let v = t.wrap
+    let rgba = match t.interpolation {
+        "Closest" => pixels.interp.nearest_wrapmode_fl(b.data, b.w, b.h, 4, x, y, t.wrap, v),
+        "Cubic" | "Smart" => pixels.interp.cubic_bspline_wrapmode_fl(b.data, b.w, b.h, 4, x - 0.5, y - 0.5, t.wrap, v),
+        _ => pixels.interp.bilinear_wrapmode_fl(b.data, b.w, b.h, 4, x - 0.5, y - 0.5, t.wrap, v),
+    }
+    if image.srgb { for i in 0u64..3 { rgba[i] = linear(rgba[i]) } }
+    math.Vec4 { x: rgba[0], y: rgba[1], z: rgba[2], w: rgba[3] }
+}
+
+priv fn box_weights(normal: math.Vec3, blend: f32) -> math.Vec3 {
+    let n = trace.abs3(normal)
+    let sum = n.x + n.y + n.z
+    if sum > 0.0 { n = n.scale(1.0 / sum) }
+    let limit = 0.5 * (1.0 + blend)
+    if n.x > limit * (n.x + n.y) && n.x > limit * (n.x + n.z) { return trace.v3(1.0, 0.0, 0.0) }
+    if n.y > limit * (n.x + n.y) && n.y > limit * (n.y + n.z) { return trace.v3(0.0, 1.0, 0.0) }
+    if n.z > limit * (n.x + n.z) && n.z > limit * (n.y + n.z) { return trace.v3(0.0, 0.0, 1.0) }
+    if blend <= 0.0 || sum == 0.0 { return trace.v3(1.0, 0.0, 0.0) }
+    let edge = 1.0 - limit
+    if n.z < edge * (n.x + n.y) {
+        let x = trace.saturate((n.x / (n.x + n.y) - edge) / blend)
+        return trace.v3(x, 1.0 - x, 0.0)
+    }
+    if n.x < edge * (n.y + n.z) {
+        let y = trace.saturate((n.y / (n.y + n.z) - edge) / blend)
+        return trace.v3(0.0, y, 1.0 - y)
+    }
+    if n.y < edge * (n.x + n.z) {
+        let x = trace.saturate((n.x / (n.x + n.z) - edge) / blend)
+        return trace.v3(x, 0.0, 1.0 - x)
+    }
+    n.scale(2.0 - limit).sub(trace.ONE3.scale(edge)).scale(1.0 / (2.0 * limit - 1.0))
+}
+
+priv fn box_image(t: Texture, image: Image, c: math.Vec3, n: math.Vec3) -> math.Vec4 {
+    let w = box_weights(n, t.blend)
+    let result = math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    if w.x > 0.0 { result = sample_image(t, image, trace.v2(if n.x < 0.0 { 1.0 - c.y } else { c.y }, c.z)).scale(w.x) }
+    if w.y > 0.0 { result = result.add(sample_image(t, image, trace.v2(if n.y > 0.0 { 1.0 - c.x } else { c.x }, c.z)).scale(w.y)) }
+    if w.z > 0.0 { result = result.add(sample_image(t, image, trace.v2(if n.z > 0.0 { 1.0 - c.y } else { c.y }, c.x)).scale(w.z)) }
+    result
+}
+
+fn texture_values(lib: Library, mat: Material, k: trace.Kernel, s: trace.Shading, input: shade.ShadeInput) -> Vec<shade.Attribute> {
+    let values: Vec<shade.Attribute> = []
+    for t in mat.textures {
+        let coord = s.p
+        if t.vector is .Some(program) {
+            let sample = shade.ShadeInput { point: input.point, object: input.object, view: input.view }
+            for request in program.attributes { sample.attributes.push(attribute(k, s, request)) }
+            let scratch = shade.Scratch.new()
+            let out = shade.Shading {}
+            program.eval(mut sample, mut scratch, mut out)
+            coord = out.displacement
+        } else if !t.environment {
+            let uv = geometry_attribute(k, s, "uv").value
+            coord = uv.truncate()
+        }
+        let rgba = if t.projection == "BOX" {
+            box_image(t, lib.images[t.image], coord, s.tfm.dir_transposed(s.n))
+        } else { sample_image(t, lib.images[t.image], project(t, coord)) }
+        values.push(shade.Attribute.color(rgba))
+    }
+    values
+}
+
+/// Lower texture reads to attributes; compile their coordinate subgraphs once, not per shading point.
+fn bind_textures(lib: Library, mut g: shade.Graph) -> Vec<Texture> fails { shade.GraphError } {
+    let result: Vec<Texture> = []
+    let count = g.nodes.len()
+    for i in 0..count {
+        let environment = g.nodes[i].kind is .TexEnvironment
+        if !environment && !(g.nodes[i].kind is .TexImage) { continue }
+        let image = g.nodes[i].option_text("image", "")
+        let .Some(index) = lib.images.find_index({ b => b.name == image }) else {
+            fail .BadOption { node: "Image Texture", option: "image", value: image.clone() }
+        }
+        let b: view pixels.Buffer = lib.images[index].pixels
+        if b.channels != 4 || b.w == 0 || b.h == 0 || b.data.len() != 4 * b.w * b.h {
+            fail .BadOption { node: "Image Texture", option: "RGBA pixels", value: image.clone() }
+        }
+        let extension = g.nodes[i].option_text("extension", "REPEAT")
+        let interpolation = g.nodes[i].option_text("interpolation", "Linear")
+        let projection = g.nodes[i].option_text("projection", "FLAT")
+        let blend = g.nodes[i].option_number("projection_blend", 0.0)
+        let wrap = match extension { "CLIP" => pixels.interp.Wrap.Border, "EXTEND" => pixels.interp.Wrap.Extend, "MIRROR" => pixels.interp.Wrap.Mirror, _ => pixels.interp.Wrap.Repeat }
+        let vector: Option<shade.Program> = .None
+        let socket = g.nodes[i].inputs[0]
+        if socket.linked {
+            let output = g.add("ShaderNodeOutputMaterial")?
+            g.nodes[output].inputs[2] = socket
+            vector = .Some(g.compile(output, .Displacement, false)?)
+        }
+        let name = ".render.texture.$i"
+        let replacement = g.add("ShaderNodeAttribute")?
+        g.option(replacement, "attribute_name", name)?
+        for node in mut g.nodes {
+            for input in mut node.inputs {
+                if !input.linked || input.from != i { continue }
+                input.from = replacement
+                if input.output == 1 { input.output = 3 }
+            }
+        }
+        result.push(Texture { name, image: index, vector, environment, wrap, projection, blend, interpolation })
+    }
+    result
+}
