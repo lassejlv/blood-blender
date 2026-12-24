@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Where the chunks of a part lie in its levels and in the file.
+// Ported from OpenEXR 3.4.10: src/lib/OpenEXRCore/{chunk.c,parse_header.c}, src/lib/OpenEXR/ImfTiledMisc.cpp.
+// Copyright (c) Contributors to the OpenEXR Project. BSD-3-Clause.
+
+namespace pixels.exr
+
+struct Plan {
+    name: str
+    kind: PixelType
+    bytes: u64
+    xs: u64
+    ys: u64
+    linear: bool
+    /// Bytes of one pixel in the channels before this one.
+    before: u64
+}
+
+@derive(Copy)
+struct LevelPlan { x: u64, y: u64, w: u64, h: u64, first: u64, nx: u64, ny: u64 }
+
+/// Scan line parts are handled as tiles as wide as the image.
+struct Layout {
+    tiled: bool
+    deep: bool
+    compression: Compression
+    min_y: i64
+    tile_w: u64
+    tile_h: u64
+    levels: Vec<LevelPlan>
+    chunks: u64
+    channels: Vec<Plan>
+    /// Bytes of one pixel in all channels.
+    pixel: u64
+    sampled: bool
+    /// The tables of B44, when a channel asks for them.
+    b44_exp: Vec<u16>
+    b44_log: Vec<u16>
+    /// The curves of DWA.
+    dwa_linear: Vec<u16>
+    dwa_nonlinear: Vec<u16>
+}
+
+/// A chunk in its level: its first pixel and size.
+@derive(Copy)
+struct Place { level: u64, tx: u64, ty: u64, x: u64, y: u64, w: u64, h: u64 }
+
+/// A chunk in the file. `at` is 0 when it is missing. Only deep chunks have a `table`, which lies
+/// before the `size` bytes of samples, and say how long those are `unpacked`.
+@derive(Copy)
+struct ChunkRef { at: u64 = 0, table: u64 = 0, size: u64 = 0, unpacked: u64 = 0 }
+
+priv fn level_count(size: u64, up: bool) -> u64 {
+    let n: u64 = 1
+    let x = size
+    let odd = false
+    while x > 1 {
+        if x % 2 == 1 { odd = true }
+        x /= 2
+        n += 1
+    }
+    if up && odd { n + 1 } else { n }
+}
+
+priv fn level_size(size: u64, level: u64, up: bool) -> u64 {
+    let n = size >> level
+    let whole = if up && (n << level) < size { n + 1 } else { n }
+    std.num.max(whole, 1)
+}
+
+/// Fails when the part has more than `most` chunks, the number the file has room to list.
+priv fn layout_of(h: Header, most: u64) -> Layout fails { Error } {
+    let w = h.data_window.width()
+    let rows = h.data_window.height()
+    let out = Layout {
+        tiled: h.kind.is_tiled(),
+        deep: h.kind.is_deep(),
+        compression: h.compression,
+        min_y: h.data_window.min_y.to_i64(),
+        tile_w: w,
+        tile_h: h.compression.lines(),
+        levels: [],
+        chunks: 0,
+        channels: [],
+        pixel: 0,
+        sampled: false,
+        b44_exp: [],
+        b44_log: [],
+        dwa_linear: if h.compression is .Dwaa | .Dwab { dwa_to_linear() } else { [] },
+        dwa_nonlinear: if h.compression is .Dwaa | .Dwab { dwa_to_nonlinear() } else { [] },
+    }
+    for c in h.channels {
+        out.channels.push(Plan {
+            name: c.name.clone(),
+            kind: c.kind,
+            bytes: c.kind.bytes(),
+            xs: c.x_sampling.to_u64(),
+            ys: c.y_sampling.to_u64(),
+            linear: c.linear,
+            before: out.pixel,
+        })
+        out.pixel += c.kind.bytes()
+        if c.linear && c.kind is .Half && h.compression is .B44 | .B44a && out.b44_exp.is_empty() {
+            out.b44_exp = b44_exp()
+            out.b44_log = b44_log()
+        }
+        if c.x_sampling != 1 || c.y_sampling != 1 { out.sampled = true }
+    }
+    if out.tiled && h.tiles is .Some(t) {
+        out.tile_w = t.w.to_u64()
+        out.tile_h = t.h.to_u64()
+        let up = t.rounding is .Up
+        match t.mode {
+            .One => add_level(mut out, 0, 0, w, rows, most)?,
+            .Mipmap => for l in 0..level_count(std.num.max(w, rows), up) {
+                add_level(mut out, l, l, level_size(w, l, up), level_size(rows, l, up), most)?
+            },
+            .Ripmap => for ly in 0..level_count(rows, up) {
+                for lx in 0..level_count(w, up) {
+                    add_level(mut out, lx, ly, level_size(w, lx, up), level_size(rows, ly, up), most)?
+                }
+            },
+        }
+    } else {
+        add_level(mut out, 0, 0, w, rows, most)?
+    }
+    out
+}
+
+priv fn add_level(mut l: Layout, x: u64, y: u64, w: u64, h: u64, most: u64) fails { Error } {
+    let nx = (w + l.tile_w - 1) / l.tile_w
+    let ny = (h + l.tile_h - 1) / l.tile_h
+    if nx * ny > most || l.chunks + nx * ny > most { fail .Truncated }
+    l.levels.push(LevelPlan { x, y, w, h, first: l.chunks, nx, ny })
+    l.chunks += nx * ny
+}
+
+priv fn place_of(l: Layout, chunk: u64) -> Place {
+    let level: u64 = 0
+    while level + 1 < l.levels.len() && l.levels[level + 1].first <= chunk { level += 1 }
+    let v = l.levels[level]
+    let i = chunk - v.first
+    let tx = i % v.nx
+    let ty = i / v.nx
+    let x = tx * l.tile_w
+    let y = ty * l.tile_h
+    Place { level, tx, ty, x, y, w: std.num.min(l.tile_w, v.w - x), h: std.num.min(l.tile_h, v.h - y) }
+}
+
+/// Rows of the channel among the `h` lines from line `y` of the data window.
+@inline(always)
+priv fn rows_in(ys: u64, y: u64, h: u64) -> u64 {
+    if ys == 1 { h } else { (y + h + ys - 1) / ys - (y + ys - 1) / ys }
+}
+
+/// Bytes of the `h` lines from `y`, `w` pixels wide.
+priv fn lines_size(l: Layout, y: u64, w: u64, h: u64) -> u64 {
+    if !l.sampled { return l.pixel * w * h }
+    let n: u64 = 0
+    for c in l.channels { n += w / c.xs * c.bytes * rows_in(c.ys, y, h) }
+    n
+}
+
+priv fn unpacked_size(l: Layout, p: Place) -> u64 { lines_size(l, p.y, p.w, p.h) }
+
+/// Where the samples of channel `c` for line `y` start in the unpacked chunk `p`.
+@inline(always)
+priv fn row_offset(l: Layout, p: Place, y: u64, c: u64) -> u64 {
+    if !l.sampled { return ((y - p.y) * l.pixel + l.channels[c].before) * p.w }
+    let n = lines_size(l, p.y, p.w, y - p.y)
+    for k in 0..c {
+        let q: view Plan = l.channels[k]
+        if y % q.ys == 0 { n += p.w / q.xs * q.bytes }
+    }
+    n
+}
+
+/// Reads the words in front of the chunk at `at`. Answers the part, the index of the chunk in it
+/// and where its bytes are, when all of that makes sense.
+priv fn read_leader(b: [u8], at: u64, multipart: bool, layouts: Vec<Layout>, tables_end: u64) -> Option<(u64, u64, ChunkRef)> {
+    let total = b.len()
+    if at < tables_end || at >= total || total - at < 8 { return .None }
+    let i = at
+    let part: u64 = 0
+    if multipart {
+        part = std.bytes.load_u32_le(b, i).to_u64()
+        i += 4
+        if part >= layouts.len() { return .None }
+    }
+    let l: view Layout = layouts[part]
+    let words: u64 = if l.tiled { 16 } else { 4 }
+    let sizes: u64 = if l.deep { 24 } else { 4 }
+    if total - i < words + sizes { return .None }
+    let chunk: u64 = 0
+    if l.tiled {
+        let tx = std.bytes.load_u32_le(b, i).to_u64()
+        let ty = std.bytes.load_u32_le(b, i + 4).to_u64()
+        let lx = std.bytes.load_u32_le(b, i + 8).to_u64()
+        let ly = std.bytes.load_u32_le(b, i + 12).to_u64()
+        let found = for v in l.levels {
+            if v.x == lx && v.y == ly && tx < v.nx && ty < v.ny {
+                chunk = v.first + ty * v.nx + tx
+                break true
+            }
+        } else { false }
+        if !found { return .None }
+    } else {
+        let y = std.bytes.load_i32_le(b, i).to_i64() - l.min_y
+        if y < 0 || y.to_u64() % l.tile_h != 0 || y.to_u64() / l.tile_h >= l.chunks { return .None }
+        chunk = y.to_u64() / l.tile_h
+    }
+    i += words
+    let r = ChunkRef {}
+    if l.deep {
+        r.table = std.bytes.load_u64_le(b, i)
+        r.size = std.bytes.load_u64_le(b, i + 8)
+        r.unpacked = std.bytes.load_u64_le(b, i + 16)
+    } else {
+        r.size = std.bytes.load_u32_le(b, i).to_u64()
+    }
+    r.at = i + sizes
+    if r.table > total - r.at || r.size > total - r.at - r.table { return .None }
+    .Some((part, chunk, r))
+}
+
+/// The chunks of every part. Entries of the offset tables that are zero or wrong, as in a file whose
+/// writer stopped early, are looked for by walking the chunks from the end of the tables.
+priv fn find_chunks(b: [u8], tables: u64, multipart: bool, layouts: Vec<Layout>) -> Vec<Vec<ChunkRef>> fails { Error } {
+    let end = tables
+    for l in layouts { end += l.chunks * 8 }
+    if end > b.len() { fail .Truncated }
+    let out: Vec<Vec<ChunkRef>> = []
+    let at = tables
+    let missing: u64 = 0
+    for part in 0..layouts.len() {
+        let refs: Vec<ChunkRef> = Vec.with_capacity(layouts[part].chunks)
+        for i in 0..layouts[part].chunks {
+            let r = ChunkRef {}
+            if read_leader(b, std.bytes.load_u64_le(b, at), multipart, layouts, end) is .Some(found)
+                && found.0 == part && found.1 == i
+            {
+                r = found.2
+            } else {
+                missing += 1
+            }
+            refs.push(r)
+            at += 8
+        }
+        out.push(move refs)
+    }
+    let walk = end
+    while missing > 0 {
+        let .Some(found) = read_leader(b, walk, multipart, layouts, end) else { break }
+        let (part, chunk, r) = found
+        if out[part][chunk].at == 0 {
+            out[part][chunk] = r
+            missing -= 1
+        }
+        walk = r.at + r.table + r.size
+    }
+    out
+}

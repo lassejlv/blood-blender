@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ported from `BKE_ocean_bake` and `BKE_ocean_cache_eval_uv` in blenkernel/intern/ocean.cc, and
+// `interpolate_bilinear_wrapmode_fl` in blenlib/BLI_math_interp.hh.
+//
+// Blender writes each frame as OpenEXR images of 16-bit floats and reads them back; a `Frame` holds
+// what comes back, without the files. Only a baked sea has foam that lasts from frame to frame.
+
+namespace sim.ocean
+
+/// One baked frame: images of `size * size` pixels, rows along z.
+pub struct Frame {
+    size: u64
+    disp: Vec<math.Vec3>
+    /// Empty when the settings do not ask for them.
+    foam: Vec<f32>
+    spray: Vec<math.Vec3>
+    spray_inverse: Vec<math.Vec3>
+    normal: Vec<math.Vec3>
+}
+
+/// Bakes a sea frame by frame: call `step` with the time of each.
+pub struct Baker { settings: Settings, ocean: Ocean, foam: Vec<f32>, frames: u64 }
+
+/// Through a 16-bit float and back, as `float_to_half_clamp_array` does it.
+@inline(always)
+priv fn half(x: f32) -> f32 {
+    if x != x { return 0.0 }
+    sim.vec.clamp(x, -65504.0, 65504.0).to_f16().to_f32()
+}
+
+priv fn half3(v: math.Vec3) -> math.Vec3 { math.Vec3 { x: half(v.x), y: half(v.y), z: half(v.z) } }
+
+pub fn Baker.new(move settings: Settings) -> Baker needs { std.tasks.Tasks } fails { Refused } {
+    let ocean = Ocean.new(settings)?
+    let points = if ocean.do_jacobian { ocean.m * ocean.n } else { 0 }
+    Baker { settings: move settings, ocean: move ocean, foam: Vec.filled(points, 0.0), frames: 0 }
+}
+
+/// The next frame, at time `t` (`OceanModifierData.time` of that frame).
+pub fn Baker.step(mut b: Baker, t: f32) -> Frame needs { std.tasks.Tasks } {
+    b.ocean.simulate(t, b.settings.wave_scale, b.settings.chop_amount)
+    let size = b.ocean.m
+    let foam = b.ocean.do_jacobian
+    let out = Frame { size, disp: Vec.with_capacity(size * size), foam: [], spray: [], spray_inverse: [], normal: [] }
+    for y in 0..size {
+        for x in 0..size {
+            let r = b.ocean.eval_ij(x.to_i64(), y.to_i64())
+            out.disp.push(half3(r.disp))
+            if foam {
+                let at = size * y + x
+                let before = if b.frames > 0 { b.foam[at] } else { 0.0 }
+                let turned = if r.eplus.z < 0.0 { r.eplus.z + 1.0 } else { 1.0 }
+                if turned < 0.0 { turned = 0.0 }
+                if before < 1.0 { before *= before }
+                before *= b.settings.foam_fade * (0.75 + turned * 0.25)
+                let now = before + jminus_to_foam(r.jminus, b.settings.foam_coverage)
+                now = if now < 1.0 { now } else { 1.0 }
+                b.foam[at] = now
+                out.foam.push(half(now))
+                if b.ocean.do_spray {
+                    out.spray.push(half3(r.eplus))
+                    out.spray_inverse.push(half3(r.eminus))
+                }
+            }
+            if b.ocean.do_normals { out.normal.push(half3(r.normal)) }
+        }
+    }
+    b.frames += 1
+    out
+}
+
+/// The foam and the frame count are all that a bake carries on; the sea follows from the settings.
+pub fn Baker.save(b: Baker) -> Vec<u8> {
+    let w = sim.wire.Writer.new("ocean.bake", 1)
+    b.settings.write(mut w)
+    w.f32s(b.foam)
+    w.u64(b.frames)
+    sim.wire.Writer.finish(move w)
+}
+
+pub fn Baker.load(move data: Vec<u8>) -> Baker needs { std.tasks.Tasks } fails { std.Malformed } {
+    let r = sim.wire.Reader.open(move data, "ocean.bake", 1)?
+    let settings = Settings.read(mut r)?
+    let foam = r.f32s()?
+    let frames = r.u64()?
+    r.end()?
+    let at = r.at
+    let b = Baker.new(move settings) catch { _ => fail std.Malformed { at } }
+    if b.foam.len() != foam.len() { fail std.Malformed { at } }
+    b.foam = move foam
+    b.frames = frames
+    b
+}
+
+pub fn Settings.write(s: Settings, mut w: sim.wire.Writer) {
+    for x in [s.resolution, s.spatial_size, s.seed, s.repeat_x, s.repeat_y] { w.i32(x) }
+    for x in [
+        s.wind_velocity, s.damp, s.smallest_wave, s.depth, s.wave_alignment, s.wave_direction, s.wave_scale
+        s.chop_amount, s.foam_coverage, s.foam_fade, s.time, s.fetch_jonswap, s.sharpen_peak_jonswap, s.size
+    ] { w.f32(x) }
+    w.u8(match s.spectrum { .Phillips => 0, .PiersonMoskowitz => 1, .Jonswap => 2, .TexelMarsenArsloe => 3 })
+    w.u8(match s.geometry_mode { .Generate => 0, .Displace => 1 })
+    for x in [s.use_normals, s.use_foam, s.use_spray, s.invert_spray] { w.bool(x) }
+}
+
+pub fn Settings.read(mut r: sim.wire.Reader) -> Settings fails { std.Malformed } {
+    let s = Settings {}
+    s.resolution = r.i32()?
+    s.spatial_size = r.i32()?
+    s.seed = r.i32()?
+    s.repeat_x = r.i32()?
+    s.repeat_y = r.i32()?
+    s.wind_velocity = r.f32()?
+    s.damp = r.f32()?
+    s.smallest_wave = r.f32()?
+    s.depth = r.f32()?
+    s.wave_alignment = r.f32()?
+    s.wave_direction = r.f32()?
+    s.wave_scale = r.f32()?
+    s.chop_amount = r.f32()?
+    s.foam_coverage = r.f32()?
+    s.foam_fade = r.f32()?
+    s.time = r.f32()?
+    s.fetch_jonswap = r.f32()?
+    s.sharpen_peak_jonswap = r.f32()?
+    s.size = r.f32()?
+    s.spectrum = match r.u8()? {
+        0 => .Phillips, 1 => .PiersonMoskowitz, 2 => .Jonswap, 3 => .TexelMarsenArsloe,
+        _ => fail std.Malformed { at: r.at },
+    }
+    s.geometry_mode = match r.u8()? { 0 => .Generate, 1 => .Displace, _ => fail std.Malformed { at: r.at } }
+    s.use_normals = r.bool()?
+    s.use_foam = r.bool()?
+    s.use_spray = r.bool()?
+    s.invert_spray = r.bool()?
+    s
+}
+
+/// `wrap_coord` with `InterpWrapMode::Extend`.
+@inline(always)
+priv fn edge(u: f32, size: u64) -> u64 {
+    if !(u >= 0.0) { return 0 }
+    if u < size.to_f32() { u.to_u64() } else { size - 1 }
+}
+
+@derive(Copy)
+struct Mix { p: [u64; 4], w: [f32; 4] }
+
+@inline(always)
+priv fn Mix.of(m: Mix, xs: [f32]) -> f32 {
+    (xs[m.p[0]] * m.w[0] + xs[m.p[2]] * m.w[2]) + (xs[m.p[1]] * m.w[1] + xs[m.p[3]] * m.w[3])
+}
+
+priv fn Mix.of3(m: Mix, xs: [math.Vec3]) -> math.Vec3 {
+    let one = xs[m.p[0]].scale(m.w[0]).add(xs[m.p[2]].scale(m.w[2]))
+    one.add(xs[m.p[1]].scale(m.w[1]).add(xs[m.p[3]].scale(m.w[3])))
+}
+
+/// `BKE_ocean_cache_eval_uv`. Unlike the live sea it samples pixel centres and stops at the border.
+pub fn Frame.eval_uv(f: Frame, u: f32, v: f32) -> Sample {
+    let x: f32 = wrap(u) * f.size.to_f32() - 0.5
+    let y: f32 = wrap(v) * f.size.to_f32() - 0.5
+    let x1 = edge(x, f.size)
+    let x2 = edge(x + 1.0, f.size)
+    let y1 = edge(y, f.size) * f.size
+    let y2 = edge(y + 1.0, f.size) * f.size
+    let a = x - std.f32.floor(x)
+    let b = y - std.f32.floor(y)
+    let m = Mix { p: [y1 + x1, y2 + x1, y1 + x2, y2 + x2], w: [(1.0 - a) * (1.0 - b), (1.0 - a) * b, a * (1.0 - b), a * b] }
+    let r = Sample { disp: m.of3(f.disp) }
+    if !f.foam.is_empty() { r.foam = m.of(f.foam) }
+    if !f.spray.is_empty() {
+        r.eplus = m.of3(f.spray)
+        r.eminus = m.of3(f.spray_inverse)
+    }
+    if !f.normal.is_empty() { r.normal = m.of3(f.normal) }
+    r
+}
