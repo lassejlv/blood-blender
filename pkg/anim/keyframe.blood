@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Editing the keys of an F-curve: inserting, removing, sorting, merging, cleaning and baking.
+//! Ported from animrig `fcurve.cc`, blenkernel `fcurve.cc` and `clean_fcurve` in editors
+//! `keyframes_general.cc`.
+namespace anim
+
+/// `eInsertKeyFlags`, the ones that reach a curve.
+@derive(Copy, Eq, Show)
+pub struct InsertOptions {
+    /// Only when the curve does not already have the value there.
+    needed: bool = false,
+    /// Only change keys that exist.
+    replace: bool = false,
+    /// Leave the handles for a later `update_handles`.
+    fast: bool = false,
+    /// Fold the time into a curve that repeats, and keep the two ends alike.
+    cycle_aware: bool = false,
+    /// Replace a whole key, not only its value.
+    overwrite: bool = false,
+}
+
+/// The look of a new key.
+@derive(Copy, Eq, Show)
+pub struct KeySettings { interp: Interp = .Bezier, handle: Handle = .AutoClamped, key_type: KeyType = .Keyframe }
+
+@derive(Copy, Eq, Show)
+pub enum InsertResult { Inserted(u64), NotNeeded, NotReplaced }
+
+/// A key as `initialize_bezt` makes it, for a curve of floats.
+pub fn Keyframe.new(frame: f32, value: f32) -> Keyframe {
+    Keyframe { handle_left: [frame - 1.0, value], co: [frame, value], handle_right: [frame + 1.0, value] }
+}
+/// `initialize_bezt`
+priv fn Fcurve.new_key(f: Fcurve, frame: f32, value: f32, s: KeySettings) -> Keyframe {
+    let k = Keyframe.new(frame, value)
+    k.left_type = s.handle
+    k.right_type = s.handle
+    k.key_type = s.key_type
+    k.interp = if f.discrete_values { .Constant } else if s.interp == .Bezier && f.int_values { .Linear } else { s.interp }
+    k
+}
+
+/// `BEZT_ISSEL_ANY`
+@inline priv fn selected_any(k: Keyframe) -> bool { k.select_left || k.select || k.select_right }
+priv fn set_selected(mut k: Keyframe, on: bool) {
+    k.select_left = on
+    k.select = on
+    k.select_right = on
+}
+
+/// `BKE_fcurve_keyframe_move_value_with_handles`
+pub fn Keyframe.move_value(mut k: Keyframe, value: f32) {
+    let d = value - k.co[1]
+    k.handle_left[1] += d
+    k.co[1] = value
+    k.handle_right[1] += d
+}
+/// `BKE_fcurve_keyframe_move_time_with_handles`
+pub fn Keyframe.move_time(mut k: Keyframe, frame: f32) {
+    let d = frame - k.co[0]
+    k.handle_left[0] += d
+    k.co[0] = frame
+    k.handle_right[0] += d
+}
+
+/// `compare_ff_relative`
+priv fn nearly_equal(a: f32, b: f32, max_diff: f32, max_ulps: i64) -> bool {
+    if absf(a - b) <= max_diff { return true }
+    let ia = a.to_bits().to_i32()
+    let ib = b.to_bits().to_i32()
+    if (ia < 0) != (ib < 0) { return false }
+    let d = ia.to_i64() - ib.to_i64()
+    (if d < 0 { -d } else { d }) <= max_ulps
+}
+
+/// `replace_bezt_keyframe_ypos`
+priv fn replace_value(mut k: Keyframe, from: Keyframe) {
+    let d = from.co[1] - k.co[1]
+    k.handle_left[1] += d
+    k.co[1] += d
+    k.handle_right[1] += d
+    k.select_left = from.select_left
+    k.select = from.select
+    k.select_right = from.select_right
+}
+
+/// Puts a finished key in its place, or its value on the key that is there. Leaves the handles.
+/// `insert_bezt_fcurve`
+pub fn Fcurve.insert_key(mut f: Fcurve, k: Keyframe, o: InsertOptions) -> Option<u64> {
+    if f.keys.is_empty() {
+        if o.replace || !f.samples.is_empty() { return .None }
+        f.keys.push(k)
+        return .Some(0)
+    }
+    let at = find_key(f.keys, k.co[0], SAME_FRAME)
+    let i = at.0
+    if at.1 {
+        if o.overwrite { f.keys[i] = k } else { replace_value(mut f.keys[i], k) }
+        let last = f.keys.len() - 1
+        if o.cycle_aware && (i == 0 || i == last) && f.cycle_type() == .Perfect {
+            replace_value(mut f.keys[if i == 0 { last } else { 0 }], k)
+        }
+    } else if !o.replace {
+        f.keys.insert(i, k) catch { std.NotFound { .. } => f.keys.push(k) }
+    } else {
+        return .None
+    }
+    .Some(i)
+}
+
+/// Keys a value at a time, with everything Blender does around it: cycles, handles that are not
+/// automatic, and taking over the interpolation of the key before. `insert_vert_fcurve`
+pub fn Fcurve.insert(mut f: Fcurve, frame: f32, value: f32, s: KeySettings, options: InsertOptions) -> InsertResult {
+    let o = options
+    let p: [f32; 2] = [frame, value]
+    if o.cycle_aware {
+        let cycle = f.cycle_type()
+        p = f.fold_into_cycle(cycle, p)
+        if cycle != .Perfect { o.cycle_aware = false }
+    }
+    if o.needed && !f.needs_key(p[0], p[1]) { return .NotNeeded }
+    let k = f.new_key(p[0], p[1], s)
+    let before = f.keys.len()
+    let .Some(i) = f.insert_key(k, o) else { return .NotReplaced }
+    f.active_key = .Some(i)
+    let n = f.keys.len()
+    if n > 2 && !o.replace && n > before {
+        f.keys[i].interp = if i > 0 { f.keys[i - 1].interp } else { f.keys[i + 1].interp }
+        if i > 0 && i < n - 1 && !o.overwrite { f.split_segment(i) }
+    }
+    if !o.fast { f.update_handles() }
+    .Inserted(i)
+}
+
+/// `new_key_needed`
+priv fn Fcurve.needs_key(f: Fcurve, frame: f32, value: f32) -> bool {
+    if f.keys.is_empty() { return true }
+    let at = find_key(f.keys, frame, SAME_FRAME)
+    if at.1 { return f.keys[at.0].co[1] != value }
+    !nearly_equal(f.evaluate(frame), value, FLT_EPSILON, 32)
+}
+
+/// `remap_cyclic_keyframe_location`
+priv fn Fcurve.fold_into_cycle(f: Fcurve, cycle: CycleType, p: [f32; 2]) -> [f32; 2] {
+    let n = f.keys.len()
+    if n < 2 || cycle == .None { return p }
+    let first = f.keys[0].co
+    let last = f.keys[n - 1].co
+    if first[0] >= last[0] || (p[0] >= first[0] && p[0] <= last[0]) { return p }
+    let period = last[0] - first[0]
+    let step = std.f32.floor((p[0] - first[0]) / period)
+    let r = p
+    r[0] -= step * period
+    if cycle == .Offset && f.modifiers.view_of()[0].kind is .Cycles { before, after, .. } {
+        if (if step >= 0.0 { after } else { before }) == .RepeatOffset { r[1] -= step * (last[1] - first[1]) }
+    }
+    r
+}
+
+/// `subdivide_nonauto_handles`: a new key between hand-made handles keeps the shape of the curve.
+priv fn Fcurve.split_segment(mut f: Fcurve, i: u64) {
+    let prev = f.keys[i - 1]
+    let k = f.keys[i]
+    let next = f.keys[i + 1]
+    if prev.interp != .Bezier || k.interp != .Bezier { return }
+    let k_auto = both_auto(k) || (k.left_type == .Vector && k.right_type == .Vector)
+    let prev_auto = both_auto(prev) || prev.right_type == .Vector
+    let next_auto = both_auto(next) || next.left_type == .Vector
+    if k_auto && prev_auto && next_auto { return }
+    if split_bezier(mut k, mut prev, mut next) is .None { return }
+    if both_auto(k) {
+        let works = f.smooth && (prev_auto || next_auto)
+            && absf((k.co[0] - k.handle_left[0]) - (k.co[0] - prev.co[0]) / 3.0) < 0.001
+        if !works {
+            k.left_type = .Align
+            k.right_type = .Align
+        }
+    }
+    f.keys[i - 1] = prev
+    f.keys[i] = k
+    f.keys[i + 1] = next
+}
+
+priv fn lerp2(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    let s = 1.0 - t
+    [s * a[0] + t * b[0], s * a[1] + t * b[1]]
+}
+
+/// Sets the handles of `k` and the facing handles of its neighbours so that the curve through them
+/// keeps its shape, and gives how far `k` was from it. `BKE_fcurve_bezt_subdivide_handles`
+pub fn split_bezier(mut k: Keyframe, mut prev: Keyframe, mut next: Keyframe) -> Option<f32> {
+    if k.co[0] <= prev.co[0] || k.co[0] >= next.co[0] { return .None }
+    let h = correct_handles(prev.co, prev.handle_right, next.handle_left, next.co)
+    prev.handle_right = h.0
+    next.handle_left = h.1
+    let root = find_zero(k.co[0], prev.co[0], h.0[0], h.1[0], next.co[0])
+    if !root.1 || root.0 <= 0.0 || root.0 >= 1.0 { return .None }
+    let t = root.0
+    let a = lerp2(prev.co, h.0, t)
+    let b = lerp2(h.0, h.1, t)
+    let c = lerp2(h.1, next.co, t)
+    let ab = lerp2(a, b, t)
+    let bc = lerp2(b, c, t)
+    let mid = lerp2(ab, bc, t)
+    prev.handle_right = a
+    next.handle_left = c
+    let d: [f32; 2] = [k.co[0] - mid[0], k.co[1] - mid[1]]
+    k.handle_left = [ab[0] + d[0], ab[1] + d[1]]
+    k.handle_right = [bc[0] + d[0], bc[1] + d[1]]
+    .Some(d[1])
+}
+
+/// Removes the key at a time and places the handles again. `fcurve_delete_keyframe_at_time`
+pub fn Fcurve.delete_at(mut f: Fcurve, frame: f32) -> bool {
+    if f.lock { return false }
+    let at = find_key(f.keys, frame, SAME_FRAME)
+    if !at.1 { return false }
+    f.drop_keys(at.0, at.0 + 1)
+    f.update_handles()
+    true
+}
+
+/// Removes the keys from `from` up to `to`, and leaves the handles. `BKE_fcurve_delete_keys`
+pub fn Fcurve.drop_keys(mut f: Fcurve, from: u64, to: u64) {
+    let n = f.keys.len()
+    if from >= to || to > n { return }
+    for i in to..n { f.keys[from + i - to] = f.keys[i] }
+    f.keys.truncate(n - (to - from))
+}
+
+/// Removes the selected keys. `BKE_fcurve_delete_keys_selected`
+pub fn Fcurve.delete_selected(mut f: Fcurve) -> bool {
+    let n = f.keys.len()
+    if f.active_key is .Some(a) && a < n && f.keys[a].select { f.active_key = .None }
+    f.keys.retain { k => !k.select }
+    f.keys.len() != n
+}
+
+priv fn by_time(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Puts the keys in order of time, and handles that crossed over back on their side.
+/// `sort_time_fcurve`
+pub fn Fcurve.sort(mut f: Fcurve) {
+    let n = f.keys.len()
+    if f.is_unsorted() {
+        let order: Vec<u64> = [i for i in 0..n]
+        order.sort_by { a, b => by_time(f.keys[a].co[0], f.keys[b].co[0]) }
+        let sorted: Vec<Keyframe> = [f.keys[i] for i in order]
+        if f.active_key is .Some(a) {
+            for i in 0..n { if order[i] == a { f.active_key = .Some(i) } }
+        }
+        f.keys = move sorted
+    }
+    for k in mut f.keys {
+        let t = k.co[0]
+        if k.handle_left[0] > t && k.handle_right[0] < t {
+            let l = k.handle_left
+            k.handle_left = k.handle_right
+            k.handle_right = l
+        } else {
+            if k.handle_left[0] > t { k.handle_left[0] = t }
+            if k.handle_right[0] < t { k.handle_right[0] = t }
+        }
+    }
+}
+/// `test_time_fcurve`
+pub fn Fcurve.is_unsorted(f: Fcurve) -> bool {
+    for i in 1..f.keys.len() { if f.keys[i - 1].co[0] > f.keys[i].co[0] { return true } }
+    for i in 1..f.samples.len() { if f.samples[i - 1][0] > f.samples[i][0] { return true } }
+    false
+}
+
+/// Keeps the last of the keys on one frame. `BKE_fcurve_deduplicate_keys`
+pub fn Fcurve.deduplicate(mut f: Fcurve) {
+    let n = f.keys.len()
+    if n < 2 { return }
+    let at: u64 = 0
+    for i in 1..n {
+        let k = f.keys[i]
+        let prev_x = f.keys[at].co[0]
+        if k.co[0] - prev_x <= SAME_FRAME {
+            f.keys[at] = k
+            if std.f32.floor(k.co[0]) != k.co[0] { f.keys[at].move_time(prev_x) }
+            continue
+        }
+        at += 1
+        f.keys[at] = k
+    }
+    f.keys.truncate(at + 1)
+}
+
+/// What Blender does after keys were moved by hand: sort, drop doubles, place handles.
+/// `rna_FCurve_update_data_ex`
+pub fn Fcurve.update(mut f: Fcurve) {
+    f.sort()
+    f.deduplicate()
+    f.update_handles()
+}
+
+/// A frame where selected keys meet: their sum, how many there were, how many are gone.
+@derive(Copy)
+priv struct Meeting { frame: f32, value: f32, count: u64, gone: u64 }
+
+/// Selected keys that meet on a frame become one with their average, and win over keys that were
+/// not selected. `BKE_fcurve_merge_duplicate_keys`
+pub fn Fcurve.merge_duplicates(mut f: Fcurve, use_handles: bool) {
+    let meet: Vec<Meeting> = []
+    for k in f.keys {
+        if !selected_any(k) { continue }
+        let n = meet.len()
+        let found: Option<u64> = .None
+        for b in 0..n {
+            let i = n - 1 - b
+            if is_eqt(meet[i].frame, k.co[0], SAME_FRAME) {
+                found = .Some(i)
+                break
+            }
+            if meet[i].frame < k.co[0] { break }
+        }
+        if found is .Some(i) {
+            meet[i].value += k.co[1]
+            meet[i].count += 1
+        } else {
+            meet.push(Meeting { frame: k.co[0], value: k.co[1], count: 1, gone: 0 })
+        }
+    }
+    if meet.is_empty() { return }
+    for m in mut meet { m.value = m.value / m.count.to_f32() }
+    let average = !f.int_values && !f.discrete_values
+    let n = f.keys.len()
+    for b in 0..n {
+        let i = n - 1 - b
+        let frame = f.keys[i].co[0]
+        let on = selected_any(f.keys[i])
+        for c in 0..meet.len() {
+            let j = meet.len() - 1 - c
+            if !is_eqt(frame, meet[j].frame, SAME_FRAME) { continue }
+            if on && meet[j].gone + 1 == meet[j].count {
+                if average { f.keys[i].co[1] = meet[j].value }
+            } else {
+                f.drop_keys(i, i + 1)
+            }
+            if on { meet[j].gone += 1 }
+            break
+        }
+    }
+    f.test_handles(use_handles)
+}
+
+/// Partly selected keys give up their automatic handles, then all handles are placed.
+/// `testhandles_fcurve`
+pub fn Fcurve.test_handles(mut f: Fcurve, use_handles: bool) {
+    for k in mut f.keys {
+        let l = if use_handles { k.select_left } else { k.select }
+        let m = k.select
+        let r = if use_handles { k.select_right } else { k.select }
+        if l == m && m == r { continue }
+        if is_auto(k.left_type) { k.left_type = .Align }
+        if is_auto(k.right_type) { k.right_type = .Align }
+        if k.left_type == .Vector && l != m { k.left_type = .Free }
+        if k.right_type == .Vector && r != m { k.right_type = .Free }
+    }
+    f.update_handles()
+}
+
+/// Drops keys that repeat the value of the keys around them within `threshold`. The keys come back
+/// selected as they were; the handles are left. `clean_fcurve`
+pub fn Fcurve.clean(mut f: Fcurve, threshold: f32, only_selected: bool) {
+    let n = f.keys.len()
+    if n <= 1 { return }
+    let old = std.mem.take(mut f.keys)
+    let plain = InsertOptions {}
+    let _ = f.insert_key(old[0], plain)
+    if !old[0].select { set_selected(mut f.keys[0], false) }
+    for i in 1..n {
+        let k = old[i]
+        let prev = f.keys[f.keys.len() - 1].co
+        let cur = k.co
+        if only_selected && !k.select {
+            let _ = f.insert_key(k, plain)
+            let last = f.keys.len() - 1
+            set_selected(mut f.keys[last], false)
+            continue
+        }
+        let moved = !is_eqt(cur[1], prev[1], threshold)
+        let keep = moved
+        if i + 1 < n {
+            let next = old[i + 1].co
+            if is_eqt(cur[0], prev[0], threshold) {
+                if is_eqt(cur[0], next[0], threshold) && !is_eqt(next[1], prev[1], threshold) { keep = cur[1] > next[1] && moved }
+            } else {
+                keep = moved || !is_eqt(cur[1], next[1], threshold)
+            }
+        }
+        if keep { let _ = f.insert_key(k, plain) }
+    }
+}
+
+/// Which keys `bake` removes first. The range is inclusive.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum BakeRemove { None, InRange, OutRange, All }
+
+/// Keys the curve every `step` frames from `start` to `end`. `bake_fcurve`
+pub fn Fcurve.bake(mut f: Fcurve, start: i32, end: i32, step: f32, remove: BakeRemove, s: KeySettings) {
+    if step <= 0.0 || end < start { return }
+    let count = ((end - start).to_f32() / step + 1.0).to_u64()
+    let rate = 1.0 / step
+    let baked: Vec<Keyframe> = Vec.with_capacity(count)
+    for i in 0..count {
+        let value = f.evaluate(start.to_f32() + i.to_f32() / rate)
+        baked.push(f.new_key(start.to_f32() + i.to_f32() * step, value, s))
+    }
+    let from = find_key(f.keys, start.to_f32(), SAME_FRAME).0
+    let to = find_key(f.keys, end.to_f32(), SAME_FRAME)
+    let past = if to.1 { to.0 + 1 } else { to.0 }
+    match remove {
+        .None => {},
+        .All => f.keys = [],
+        .InRange => f.drop_keys(from, past),
+        .OutRange => {
+            f.drop_keys(past, f.keys.len())
+            f.drop_keys(0, from)
+        },
+    }
+    f.keys = merge_keys(baked, f.keys)
+    f.samples = []
+    f.update_handles()
+}
+
+/// Two sorted lists as one; on the same frame the first list wins. `BKE_bezier_array_merge`
+pub fn merge_keys(a: [Keyframe], b: [Keyframe]) -> Vec<Keyframe> {
+    let r: Vec<Keyframe> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if i >= a.len() {
+            r.push(b[j])
+            j += 1
+        } else if j >= b.len() {
+            r.push(a[i])
+            i += 1
+        } else if nearly_equal(a[i].co[0], b[j].co[0], SAME_FRAME, 32) {
+            r.push(a[i])
+            i += 1
+            j += 1
+        } else if a[i].co[0] < b[j].co[0] {
+            r.push(a[i])
+            i += 1
+        } else {
+            r.push(b[j])
+            j += 1
+        }
+    }
+    r
+}
+
+/// Keys every frame between neighbouring selected keys. `bake_fcurve_segments`
+pub fn Fcurve.bake_segments(mut f: Fcurve) {
+    let s = KeySettings { key_type: .Breakdown }
+    let start: Option<f32> = .None
+    let i: u64 = 0
+    while i < f.keys.len() {
+        if !selected_any(f.keys[i]) {
+            i += 1
+            continue
+        }
+        let .Some(from) = start else {
+            start = .Some(f.keys[i].co[0])
+            i += 1
+            continue
+        }
+        if i + 1 < f.keys.len() && selected_any(f.keys[i + 1]) {
+            i += 1
+            continue
+        }
+        let range = std.f32.ceil(f.keys[i].co[0] - from).to_i32()
+        let first = std.f32.floor(from).to_i32()
+        let values: Vec<f32> = [f.evaluate((first + n).to_f32()) for n in 1..range]
+        for n in 1..range { let _ = f.insert((first + n).to_f32(), values[(n - 1).to_u64()], s, InsertOptions {}) }
+        if range > 0 { i += (range - 1).to_u64() }
+        start = .None
+        i += 1
+    }
+    f.update_handles()
+}
+
+/// Turns samples back into linear keys from `start` up to `end`. `fcurve_samples_to_keyframes`
+pub fn Fcurve.samples_to_keys(mut f: Fcurve, start: i32, end: i32) {
+    if start > end || f.samples.is_empty() { return }
+    let samples = std.mem.take(mut f.samples)
+    let count = (end - start).to_u64()
+    let at: u64 = 0
+    while at < samples.len() && samples[at][0] < start.to_f32() { at += 1 }
+    // Blender fills the whole range with the first sample when the samples start after `start`.
+    let flat = at < samples.len() && samples[at][0] > start.to_f32()
+    f.keys = []
+    for i in 0..count {
+        let frame = (start + i.to_i32()).to_f32()
+        let p: [f32; 2] = if flat { [frame, samples[at][1]] }
+            else if at + i < samples.len() { samples[at + i] }
+            else { [frame, samples[samples.len() - 1][1]] }
+        f.keys.push(Keyframe { handle_left: [0.0, 0.0], co: p, handle_right: [0.0, 0.0], interp: .Linear, back: 0.0, amplitude: 0.0, period: 0.0 })
+    }
+    f.update_handles()
+}
