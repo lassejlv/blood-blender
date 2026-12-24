@@ -8,6 +8,7 @@ driver reads from a case.
 import math
 import os
 
+import addon_utils
 import bpy
 import numpy
 from mathutils import Matrix
@@ -78,19 +79,34 @@ def same(a, b):
 
 def modifier(case, w):
     kind = case["feature"].split(".", 1)[1]
-    ob = add_object("subject", items.make_mesh(case["mesh"]))
+    if kind in {"VOLUME_TO_MESH", "VOLUME_DISPLACE"}:  # These start from a mesh made into a volume.
+        ob = add_object("subject", bpy.data.volumes.new("volume"))
+        source = add_object("source", items.make_mesh(case["mesh"]))
+        fill = ob.modifiers.new("fill", "MESH_TO_VOLUME")
+        items.set_props(fill, {"object": source, **case.get("fill", {})})
+        if kind == "VOLUME_TO_MESH":
+            filled, ob = ob, add_object("mesh", bpy.data.meshes.new("mesh"))
+    else:
+        ob = add_object("subject", items.make_mesh(case["mesh"]))
     others = add_objects(case)
+    if kind == "MESH_TO_VOLUME":
+        others["mesh"] = ob
+        ob = add_object("volume", bpy.data.volumes.new("volume"))
     for g, members in (case.get("groups") or {}).items():
         group = ob.vertex_groups.new(name=g)
         for i, weight in enumerate(members):
             if weight:
                 group.add([i], weight, "REPLACE")
     m = ob.modifiers.new("m", kind)
+    if kind == "MESH_TO_VOLUME":
+        m.object = others["mesh"]
+    if kind == "VOLUME_TO_MESH":
+        m.object = filled
     items.set_props(m, case.get("props"), others)
     if "frame" in case:
         bpy.context.scene.frame_set(case["frame"])
     out = items.geometry(evaluated(ob), w, case.get("attributes"))
-    changed = "mesh" not in out or not same(ob.data, evaluated(ob).data)
+    changed = ob.type != "MESH" or "mesh" not in out or not same(ob.data, evaluated(ob).data)
     return {"out": out, "changed": changed}
 
 
@@ -111,6 +127,8 @@ SELECT = (("verts", "vertices"), ("edges", "edges"), ("faces", "polygons"))
 
 def operator(case, w):
     module, name = case["feature"].split(".")[1:]
+    if "addon" in case:
+        addon_utils.enable(case["addon"], default_set=True)
     ob = None
     others = add_objects(case)
     if "mesh" in case:
@@ -275,9 +293,60 @@ def find_socket(sockets, name):
     return found[0]
 
 
+SOCKET_TYPE = {"NodeSocketFloat": "FLOAT", "NodeSocketInt": "INT", "NodeSocketBool": "BOOLEAN", "NodeSocketVector": "VECTOR",
+               "NodeSocketColor": "RGBA", "NodeSocketRotation": "ROTATION", "NodeSocketMatrix": "MATRIX", "NodeSocketString": "STRING"}
+GRID_TYPE = {"VECTOR": "VECTOR_FLOAT"}
+
+
+def set_type(node, prop, socket):
+    """Makes a helper node take what the socket gives. False when Blender has no way to read that."""
+    kind = next((v for k, v in SOCKET_TYPE.items() if socket.bl_idname.startswith(k)), None)
+    if kind is None:
+        return False
+    if node.bl_idname == "GeometryNodeStoreNamedGrid":
+        kind = GRID_TYPE.get(kind, kind)
+    setattr(node, prop, kind)
+    return True
+
+
 def is_samples(value, size):
     """Does the case give one value for each sample, or one value for all?"""
     return isinstance(value, list) and value and (isinstance(value[0], list) or size == 1)
+
+
+def fill_inputs(tree, node, inputs, given):
+    """Sets or links the inputs of a node. given collects those with a value for each sample."""
+    links = tree.links
+    for name, value in (inputs or {}).items():
+        s = find_socket(node.inputs, name)
+        if s is None:
+            continue
+        kind = store_type(s)
+        if isinstance(value, dict) and "node" in value:  # Another node makes it: a grid, a list, a field.
+            maker = tree.nodes.new(value["node"])
+            items.set_props(maker, value.get("props"))
+            fill_inputs(tree, maker, value.get("inputs"), given)
+            ends = [o for o in maker.outputs if o.enabled]
+            links.new(find_socket(ends, value["output"]) if "output" in value else ends[0], s)
+            continue
+        if s.bl_idname == "NodeSocketMatrix" and not isinstance(value[0], list):
+            value = [value]
+        if kind and is_samples(value, kind[1]):
+            if kind[1] == 16:
+                value = [[m[r * 4 + c] for c in range(4) for r in range(4)] for m in value]
+            given[len(given)] = (s, kind, value)
+        elif s.bl_idname == "NodeSocketGeometry":
+            for v in value if isinstance(value, list) else [value]:
+                info = tree.nodes.new("GeometryNodeObjectInfo")
+                info.inputs["Object"].default_value = add_object("input", items.make_mesh(v))
+                links.new(info.outputs["Geometry"], s)
+        elif s.bl_idname == "NodeSocketRotation" and len(value) == 4:
+            quat = tree.nodes.new("FunctionNodeQuaternionToRotation")
+            for i, x in enumerate(value):
+                quat.inputs[i].default_value = x
+            links.new(quat.outputs[0], s)
+        else:
+            s.default_value = value
 
 
 def geometry_node(case, w):
@@ -291,46 +360,56 @@ def geometry_node(case, w):
     tree.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
     tree.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
     links, node = tree.links, make_node(tree, case)
-    count, given = 1, {}
-    for name, value in (case.get("inputs") or {}).items():
-        s = find_socket(node.inputs, name)
-        if s is None:
-            continue
-        kind = store_type(s)
-        if kind and is_samples(value, kind[1]):
-            count = max(count, len(value))
-            given[name] = (s, kind, value)
-        elif s.bl_idname == "NodeSocketGeometry":
-            for v in value if isinstance(value, list) else [value]:
-                info = tree.nodes.new("GeometryNodeObjectInfo")
-                info.inputs["Object"].default_value = add_object("input", items.make_mesh(v))
-                links.new(info.outputs["Geometry"], s)
-        elif s.bl_idname == "NodeSocketRotation" and len(value) == 4:
-            quat = tree.nodes.new("FunctionNodeQuaternionToRotation")
-            for i, x in enumerate(value):
-                quat.inputs[i].default_value = x
-            links.new(quat.outputs[0], s)
+    given = {}
+    fill_inputs(tree, node, case.get("inputs"), given)
+    count = max([len(v[2]) for v in given.values()], default=1)
+    outputs = [s for s in node.outputs if s.enabled and s.identifier != "__extend__"]
+    if "outputs" in case:
+        outputs = [s for s in (find_socket(node.outputs, n) for n in case["outputs"]) if s]
+    shapes = [(s.identifier, s) for s in outputs if s.bl_idname == "NodeSocketGeometry"]
+    fields, words, grids = [], [], []
+
+    def sort_out(name, s):
+        if store_type(s):
+            fields.append((name, s))
+        elif s.bl_idname == "NodeSocketString":
+            words.append((name, s))
+
+    for s in outputs:
+        shape = s.inferred_structure_type
+        if shape == "GRID":
+            grids.append(s)
+        elif shape == "LIST":  # Its length, and its first items one by one.
+            length = tree.nodes.new("GeometryNodeListLength")
+            if not set_type(length, "data_type", s):
+                continue
+            links.new(s, length.inputs[0])
+            fields.append((s.identifier + " length", length.outputs[0]))
+            for k in range(case.get("items", 8)):
+                item = tree.nodes.new("GeometryNodeListGetItem")
+                set_type(item, "socket_type", s)
+                links.new(s, item.inputs["List"])
+                item.inputs["Index"].default_value = k
+                sort_out("%s %d" % (s.identifier, k), item.outputs[0])
         else:
-            s.default_value = value
+            sort_out(s.identifier, s)
+    # Text cannot be stored in an attribute, but the place of a letter in CHARS can. So with text to
+    # read, every sample gets a point for each letter.
+    letters = case.get("letters", 64) if words else 1
     me = bpy.data.meshes.new("samples")
-    me.vertices.add(count)
+    me.vertices.add(count * letters)
     ob = add_object("subject", me)
+    me.attributes.new("letter", "INT", "POINT").data.foreach_set("value", numpy.tile(numpy.arange(letters), count))
     for i, (name, (s, (kind, size), value)) in enumerate(given.items()):
         a = me.attributes.new("in%d" % i, kind, "POINT")
         flat = numpy.asarray(value).ravel()
-        flat = numpy.resize(flat, count * size)
+        flat = numpy.repeat(numpy.resize(flat, count * size).reshape(count, size), letters, axis=0).ravel()
         a.data.foreach_set(items.ATTRIBUTE[kind][0], flat.astype(bool) if kind == "BOOLEAN" else flat)
         read = tree.nodes.new("GeometryNodeInputNamedAttribute")
         read.data_type = kind
         read.inputs["Name"].default_value = "in%d" % i
         links.new(next(o for o in read.outputs if o.enabled), s)
 
-    outputs = [s for s in node.outputs if s.enabled and s.identifier != "__extend__"]
-    if "outputs" in case:
-        outputs = [s for s in (find_socket(node.outputs, n) for n in case["outputs"]) if s]
-    shapes = [s for s in outputs if s.bl_idname == "NodeSocketGeometry"]
-    fields = [s for s in outputs if store_type(s)]
-    words = [s for s in outputs if s.bl_idname == "NodeSocketString"]
     group_in, group_out = tree.nodes.new("NodeGroupInput"), tree.nodes.new("NodeGroupOutput")
     out = {}
     at = group_in.outputs[0]
@@ -344,39 +423,52 @@ def geometry_node(case, w):
         links.new(source, next(i for i in put.inputs if i.name == "Value" and i.enabled))
         return put.outputs["Geometry"]
 
-    for i, s in enumerate(fields):
+    for i, (_, s) in enumerate(fields):
         at = keep(at, s, store_type(s)[0], "out%d" % i)
-    for i, s in enumerate(words):  # Text cannot be stored, but the place of each letter can.
+    for i, (_, s) in enumerate(words):
         length = tree.nodes.new("FunctionNodeStringLength")
         links.new(s, length.inputs[0])
-        at = keep(at, length.outputs[0], "INT", "text%d" % i)
-        for k in range(case.get("letters", 32)):
-            cut, find = tree.nodes.new("FunctionNodeSliceString"), tree.nodes.new("FunctionNodeFindInString")
-            links.new(s, cut.inputs["String"])
-            cut.inputs["Position"].default_value, cut.inputs["Length"].default_value = k, 1
-            find.inputs["String"].default_value = CHARS
-            links.new(cut.outputs[0], find.inputs["Search"])
-            at = keep(at, find.outputs["First Found"], "INT", "text%d.%d" % (i, k))
+        at = keep(at, length.outputs[0], "INT", "length%d" % i)
+        place = tree.nodes.new("GeometryNodeInputNamedAttribute")
+        place.data_type = "INT"
+        place.inputs["Name"].default_value = "letter"
+        cut, find = tree.nodes.new("FunctionNodeSliceString"), tree.nodes.new("FunctionNodeFindInString")
+        links.new(s, cut.inputs["String"])
+        links.new(next(o for o in place.outputs if o.enabled), cut.inputs["Position"])
+        cut.inputs["Length"].default_value = 1
+        find.inputs["String"].default_value = CHARS
+        links.new(cut.outputs[0], find.inputs["Search"])
+        at = keep(at, find.outputs["First Found"], "INT", "text%d" % i)
     links.new(at, group_out.inputs[0])
     m = ob.modifiers.new("check", "NODES")
     m.node_group = tree
     result = evaluated(ob).data
-    for i, s in enumerate(fields):
+    for i, (name, _) in enumerate(fields):
         a = result.attributes["out%d" % i]
         data, size, kind = items.attribute_array(a, len(a.data))
-        out[s.identifier] = items.values(data, w, size, kind)
-    for i, s in enumerate(words):
+        out[name] = items.values(data.reshape(-1, letters, size)[:, 0], w, size, kind)
+    for i, (name, _) in enumerate(words):
+        lengths = [d.value for d in result.attributes["length%d" % i].data]
+        places = [d.value for d in result.attributes["text%d" % i].data]
         rows = []
-        for v in range(count):
-            n = result.attributes["text%d" % i].data[v].value
-            row = [result.attributes["text%d.%d" % (i, k)].data[v].value for k in range(min(n, case.get("letters", 32)))]
-            rows.append("".join(CHARS[c] for c in row))
-        out[s.identifier] = items.text(rows)
-    for s in shapes:
+        for v in range(0, count * letters, letters):
+            if lengths[v] > letters:
+                raise ValueError("a text of %d letters: the case needs a larger \"letters\"" % lengths[v])
+            rows.append("".join(CHARS[c] for c in places[v: v + lengths[v]]))
+        out[name] = items.text(rows)
+    for s in grids:
+        put = tree.nodes.new("GeometryNodeStoreNamedGrid")
+        set_type(put, "data_type", s)
+        put.inputs["Name"].default_value = "out"
+        links.new(s, put.inputs["Grid"])
+        shapes.append((s.identifier, put.outputs[0]))
+    for start, s in shapes:
         links.new(s, group_out.inputs[0])
         found = items.geometry(evaluated(ob), w, case.get("attributes"))
         for name, item in found.items():
-            out[s.identifier + " " + name] = item
+            if start in {g.identifier for g in grids} and not name.startswith("grid "):
+                continue
+            out[start + " " + name] = item
     return out
 
 
