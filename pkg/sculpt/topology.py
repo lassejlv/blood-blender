@@ -20,6 +20,13 @@ def run(case, writer):
         bpy.ops.ed.undo_push(message="Initialize sculpt undo")
         bpy.ops.sculpt.sculptmode_toggle()
         settings = bpy.context.tool_settings.sculpt
+        if case["feature"] == "op.sculpt.symmetrize":
+            mesh.vertices[0].co.z = 0.375
+            mesh.update()
+            before = sorted(tuple(v.co) for v in mesh.vertices)
+            bpy.ops.sculpt.symmetrize(**case.get("props", {}))
+            return {"out": {"mesh": items.mesh(mesh, writer, set(mesh.attributes.keys()))},
+                    "changed": before != sorted(tuple(v.co) for v in mesh.vertices)}
         settings.detail_type_method = "CONSTANT"
         settings.constant_detail_resolution = case["resolution"]
         before = len(mesh.vertices)

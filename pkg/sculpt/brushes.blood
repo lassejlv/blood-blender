@@ -8,6 +8,7 @@ pub enum Tool {
     @std.Default(default) Draw,
     Smooth, Grab, ClayStrips, Inflate, Crease, Blob, Plane,
     DrawSharp, Clay, Mask, Layer, Nudge, Thumb, Pinch, SnakeHook,
+    DisplacementEraser, DisplacementSmear,
 }
 
 @derive(Copy, Eq, core.Rna, std.Default)
@@ -25,6 +26,7 @@ pub struct Settings {
     radius: f32 = 0.25,
     view: math.Vec3 = math.Vec3.Z,
     frontface: bool = false,
+    accumulate: bool = false,
     mirror: u32 = 0,
     radial: [i32; 3] = [1, 1, 1],
     normal_radius_factor: f32 = 0.5,
@@ -34,9 +36,10 @@ pub struct Settings {
     tip_scale_x: f32 = 1.0,
     height: f32 = 0.5,
     persistent: bool = false,
+    smear_deform_type: SmearMode = .Drag,
     /// Dynamic topology target, in edges per object-space unit
-    @core.Rna(min: "0.001", max: "1000")
-    resolution: f32 = 3.0,
+    @core.Rna(min: "0", max: "1000")
+    resolution: f32 = 0.0,
 }
 
 @derive(Copy)
@@ -50,10 +53,12 @@ pub struct Stroke {
     priv passes: Vec<sculpt.stroke.Pass>, priv grip: Vec<Grip> = [],
     priv previous: Option<math.Vec3> = .None,
     priv layer: Map<u32, LayerPoint> = Map.new(),
+    priv original: Map<u32, LayerPoint> = Map.new(),
 }
 
 pub fn Stroke.new(p: Settings) -> Stroke {
     let settings = p.clone()
+    if settings.resolution <= 0.0 { settings.resolution = 3.0 }
     if settings.mode == .Smooth { settings.tool = .Smooth }
     let radial = [1u32; 3]
     for i in 0..3 { radial[i] = std.num.clamp(settings.radial[i], 1, 64).to_u32() }
@@ -74,19 +79,20 @@ priv fn visibility(m: core.Mesh, v: u64) -> f32 {
 @derive(Copy)
 struct Plane { normal: math.Vec3, center: math.Vec3 }
 
-priv fn sample_plane(s: Surface, m: core.Mesh, center: math.Vec3, view_dir: math.Vec3, radius: f32) -> Plane {
+priv fn sample_plane(s: Surface, m: core.Mesh, center: math.Vec3, view_dir: math.Vec3, radius: f32, original: Map<u32, LayerPoint>) -> Plane {
     let normal = [math.Vec3.ZERO; 2]
     let position = [math.Vec3.ZERO; 2]
     let count = [0u64; 2]
     for id in s.hits {
         let v = id.to_u64()
-        let co = m.positions[v]
+        let base = original.get(id) ?? LayerPoint { position: m.positions[v], normal: s.normals[v] }
+        let co = base.position
         let dist = geom.dist3(co, center)
         if dist > radius || hidden(m, v) { continue }
-        let side: u64 = if geom.dot3(s.normals[v], view_dir) > 0.0 { 0 } else { 1 }
+        let side: u64 = if geom.dot3(base.normal, view_dir) > 0.0 { 0 } else { 1 }
         let t = 1.0 - dist / radius
         let w = 3.0 * t * t - 2.0 * t * t * t
-        normal[side] = geom.madd3(normal[side], s.normals[v], w)
+        normal[side] = geom.madd3(normal[side], base.normal, w)
         position[side] = geom.add3(position[side], geom.madd3(center, geom.sub3(co, center), 1.0 - w))
         count[side] += 1
     }
@@ -101,6 +107,7 @@ priv fn strength(p: Settings, d: sculpt.stroke.Dab) -> f32 {
     let base = alpha * flip * d.pressure * d.overlap
     match p.tool {
         .Draw | .DrawSharp | .Crease | .Blob | .Layer => base,
+        .DisplacementEraser | .DisplacementSmear => geom.fmin(1.0, geom.fabs(base)),
         .Mask => alpha * flip * d.pressure * 0.5 * (1.0 + d.overlap),
         .Clay => {
             let square = d.pressure * d.pressure
@@ -142,12 +149,13 @@ priv fn apply_changes(mut s: Surface, mut m: core.Mesh) {
     s.changes.clear()
 }
 
-priv fn deform(mut s: Surface, mut m: core.Mesh, p: Settings, curves: sculpt.stroke.Curves, d: sculpt.stroke.Dab,
+priv fn deform(mut s: Surface, mut m: core.Mesh, p: Settings, curves: sculpt.stroke.Curves, mut original: Map<u32, LayerPoint>, d: sculpt.stroke.Dab,
                center: math.Vec3, view_dir: math.Vec3, delta: math.Vec3, first: bool) {
     if p.tool is .ClayStrips | .Plane | .Pinch | .Nudge | .SnakeHook && geom.len_sq3(delta) == 0.0 { return }
+    if p.tool is .DisplacementEraser | .DisplacementSmear && s.limit.len() != m.verts_num() { return }
     let search = if p.tool == .ClayStrips { 2.0 } else { 1.0 }
     s.tree.query(m.positions, center, d.radius * geom.fmax(search, p.normal_radius_factor), mut s.hits)
-    let plane = sample_plane(s, m, center, view_dir, d.radius * p.normal_radius_factor)
+    let plane = sample_plane(s, m, center, view_dir, d.radius * p.normal_radius_factor, original)
     let n = plane.normal
     let tangent = geom.normalize3(geom.cross3(n, delta))
     let amount = strength(p, d)
@@ -180,6 +188,8 @@ priv fn deform(mut s: Surface, mut m: core.Mesh, p: Settings, curves: sculpt.str
                     geom.mul3(geom.madd3(x, n, geom.dot3(to, n)), amount)
                 },
                 .Inflate => geom.mul3(s.normals[v], amount * d.radius),
+                .DisplacementEraser => geom.mul3(geom.sub3(s.limit[v], co), amount),
+                .DisplacementSmear => geom.mul3(smear(s, m, id, center, delta, p.smear_deform_type), amount),
                 .Crease | .Blob => {
                     let pinch = p.crease_pinch_factor * p.crease_pinch_factor * d.pressure * d.overlap
                     let to = geom.sub3(center, co)
@@ -191,6 +201,15 @@ priv fn deform(mut s: Surface, mut m: core.Mesh, p: Settings, curves: sculpt.str
                 .Grab | .Thumb | .Mask | .Layer => math.Vec3.ZERO,
             }
             s.changes.push(Change { id, position: geom.madd3(co, translation, factor) })
+        }
+        if !p.accumulate && !s.dynamic && p.tool is .Draw | .DrawSharp {
+            for change in s.changes {
+                for f in s.faces.span().group(change.id.to_u64()) {
+                    for v in m.face_verts(f.to_u64()) {
+                        let _ = original.ensure(v, LayerPoint { position: m.positions[v.to_u64()], normal: s.normals[v.to_u64()] })
+                    }
+                }
+            }
         }
         apply_changes(mut s, mut m)
         if first { break }
@@ -306,7 +325,7 @@ pub fn Stroke.apply(mut stroke: Stroke, mut s: Surface, mut m: core.Mesh, d: scu
         let delta = geom.sub3(d.sample.location, stroke.previous ?? d.sample.location)
         for pass in stroke.passes {
             let center = if stroke.settings.tool == .SnakeHook { stroke.previous ?? d.sample.location } else { d.sample.location }
-            deform(mut s, mut m, stroke.settings, stroke.curves, d, pass.transform(center), pass.transform(stroke.settings.view), pass.transform(delta), stroke.previous is .None)
+            deform(mut s, mut m, stroke.settings, stroke.curves, mut stroke.original, d, pass.transform(center), pass.transform(stroke.settings.view), pass.transform(delta), stroke.previous is .None)
         }
     }
     stroke.previous = .Some(d.sample.location)
