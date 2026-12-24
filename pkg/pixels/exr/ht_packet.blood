@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// OpenJPH src/core/codestream/{ojph_precinct.cpp,ojph_codeblock.cpp,ojph_bitbuffer_read.h,
+// ojph_bitbuffer_write.h}. Copyright (c) 2019, Aous Naman, Kakadu Software Pty Ltd, Australia,
+// and The University of New South Wales, Sydney, Australia. BSD-2-Clause; see HT-LICENSES.txt.
+
+namespace pixels.exr
+
+@derive(Copy)
+struct HtBand { rect: HtRect, missing: u64 }
+
+@derive(Copy)
+struct HtTag { seen: bool = false, included: bool = false, zeros: u64 = 0, known: bool = false }
+
+@derive(Copy)
+struct HtGrid { nx: u64, ny: u64, start: u64 }
+
+struct HtTree { grids: Vec<HtGrid>, tags: Vec<HtTag> }
+
+priv fn ht_tree(rect: HtRect) -> HtTree {
+    let nx = (rect.w + 127) / 128
+    let ny = (rect.h + 31) / 32
+    let grids: Vec<HtGrid> = []
+    let total: u64 = 0
+    loop {
+        grids.push(HtGrid { nx, ny, start: total })
+        total += nx * ny
+        if nx == 1 && ny == 1 { break }
+        nx = (nx + 1) / 2
+        ny = (ny + 1) / 2
+    }
+    HtTree { grids: move grids, tags: Vec.filled(total, HtTag {}) }
+}
+
+@inline(always)
+priv fn ht_tag(tree: HtTree, x: u64, y: u64, level: u64) -> u64 {
+    let g = tree.grids[level]
+    g.start + (y >> level) * g.nx + (x >> level)
+}
+
+priv fn ht_cb(rect: HtRect, x: u64, y: u64) -> HtRect {
+    HtRect {
+        base: rect.base + y * 32 * rect.stride + x * 128,
+        stride: rect.stride,
+        w: std.num.min(128, rect.w - x * 128),
+        h: std.num.min(32, rect.h - y * 32),
+    }
+}
+
+/// The inclusion and zero-bitplane trees share their shape and traversal.
+priv fn ht_write_tag(mut t: HtTree, x: u64, y: u64, mut head: HtBits) {
+    let level = t.grids.len()
+    while level > 0 {
+        level -= 1
+        let i = ht_tag(t, x, y, level)
+        if !t.tags[i].seen {
+            ht_msb(mut head, if t.tags[i].included { 1 } else { 0 })
+            t.tags[i].seen = true
+        }
+        if !t.tags[i].included { return }
+    }
+    let parent: u64 = 0
+    level = t.grids.len()
+    while level > 0 {
+        level -= 1
+        let i = ht_tag(t, x, y, level)
+        if !t.tags[i].known {
+            ht_msb_word(mut head, 1, 1 + t.tags[i].zeros - parent)
+            t.tags[i].known = true
+        }
+        parent = t.tags[i].zeros
+    }
+}
+
+priv fn ht_encode_packet(src: Vec<i64>, bands: [HtBand], mut out: Vec<u8>) -> bool {
+    let head = HtBits { data: [] }
+    ht_msb(mut head, 1)
+    let payload: Vec<u8> = []
+    for band in bands {
+        let t = ht_tree(band.rect)
+        let grid = t.grids[0]
+        let lengths: Vec<u64> = []
+        for y in 0..grid.ny {
+            for x in 0..grid.nx {
+                let .Some(block) = ht_encode_block(src, ht_cb(band.rect, x, y)) else { return false }
+                let len = block.len()
+                let i = y * grid.nx + x
+                t.tags[i].included = len > 0
+                t.tags[i].zeros = if len > 0 { band.missing } else { 0 }
+                lengths.push(len)
+                payload.push_bytes(block)
+            }
+        }
+        for level in 1..t.grids.len() {
+            let g = t.grids[level - 1]
+            for y in 0..g.ny {
+                for x in 0..g.nx {
+                    let child = t.tags[g.start + y * g.nx + x]
+                    let i = ht_tag(t, x << (level - 1), y << (level - 1), level)
+                    t.tags[i].included = t.tags[i].included || child.included
+                    if x % 2 == 0 && y % 2 == 0 || child.zeros < t.tags[i].zeros { t.tags[i].zeros = child.zeros }
+                }
+            }
+        }
+        for y in 0..grid.ny {
+            for x in 0..grid.nx {
+                ht_write_tag(mut t, x, y, mut head)
+                let n = lengths[y * grid.nx + x]
+                if n == 0 { continue }
+                ht_msb(mut head, 0)
+                let bits = std.num.max(3, 64 - n.leading_zeros())
+                ht_msb_word(mut head, std.u64.MAX - 1, bits - 2)
+                ht_msb_word(mut head, n, bits)
+            }
+        }
+    }
+    if payload.is_empty() {
+        out.push(0)
+    } else {
+        if head.used > 0 { head.data.push((head.bits << (8 - head.used)).to_u8()) }
+        out.push_bytes(head.data)
+        out.push_bytes(payload)
+    }
+    true
+}
+
+@inline(always)
+priv fn ht_ph_bit(mut r: HtReader, src: [u8]) -> u64 {
+    if r.len == 0 {
+        if r.at >= src.len() {
+            r.bad = true
+            return 0
+        }
+        r.bits = src[r.at].to_u64()
+        r.at += 1
+        r.len = if r.stuff { 7 } else { 8 }
+        if r.stuff && r.bits > 127 { r.bad = true }
+        r.stuff = r.bits == 255
+    }
+    r.len -= 1
+    r.bits >> r.len & 1
+}
+
+priv fn ht_read_tag(mut t: HtTree, x: u64, y: u64, mut r: HtReader, src: [u8], missing: u64) -> Option<u64> {
+    let level = t.grids.len()
+    while level > 0 {
+        level -= 1
+        let i = ht_tag(t, x, y, level)
+        if !t.tags[i].seen {
+            t.tags[i].included = ht_ph_bit(mut r, src) == 1
+            t.tags[i].seen = true
+        }
+        if !t.tags[i].included { return .Some(0) }
+    }
+    let zeros: u64 = 0
+    level = t.grids.len()
+    while level > 0 {
+        level -= 1
+        let i = ht_tag(t, x, y, level)
+        if !t.tags[i].known {
+            while ht_ph_bit(mut r, src) == 0 {
+                zeros += 1
+                if zeros > missing { return .None }
+            }
+            t.tags[i].zeros = zeros
+            t.tags[i].known = true
+        }
+        zeros = t.tags[i].zeros
+    }
+    if zeros != missing || ht_ph_bit(mut r, src) != 0 { return .None }
+    let bits: u64 = 3
+    while ht_ph_bit(mut r, src) != 0 {
+        bits += 1
+        if bits > 16 { return .None }
+    }
+    let n: u64 = 0
+    for _ in 0..bits { n = n << 1 | ht_ph_bit(mut r, src) }
+    if n < 2 || r.bad { return .None }
+    .Some(n)
+}
+
+priv fn ht_decode_packet(src: [u8], bands: [HtBand], mut dst: Vec<i64>) -> Option<u64> {
+    if src.is_empty() { return .None }
+    if src[0] == 0 { return .Some(1) }
+    let r = HtReader {}
+    if ht_ph_bit(mut r, src) != 1 { return .None }
+    let blocks: Vec<(HtRect, u64)> = []
+    for band in bands {
+        let t = ht_tree(band.rect)
+        let grid = t.grids[0]
+        for y in 0..grid.ny {
+            for x in 0..grid.nx {
+                let .Some(n) = ht_read_tag(mut t, x, y, mut r, src, band.missing) else { return .None }
+                if n > 0 { blocks.push((ht_cb(band.rect, x, y), n)) }
+            }
+        }
+    }
+    if r.bad || blocks.is_empty() { return .None }
+    let at = r.at
+    if r.stuff {
+        if at >= src.len() || src[at] != 0 { return .None }
+        at += 1
+    }
+    for block in blocks {
+        if block.1 > src.len() - at { return .None }
+        if !ht_decode_block(src[at..at + block.1], block.0, mut dst) { return .None }
+        at += block.1
+    }
+    .Some(at)
+}

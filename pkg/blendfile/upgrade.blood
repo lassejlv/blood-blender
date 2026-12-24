@@ -1,0 +1,659 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What the version upgrades share. Ports blenloader/intern/versioning_common.cc, and the parts of
+// blenkernel that it calls: node.cc (sockets, links, names), idprop.cc, colortools.cc, anim_data.cc.
+namespace blendfile
+
+/// True when the file was saved by at least this version, as MAIN_VERSION_FILE_ATLEAST.
+priv fn atleast(f: File, version: u32, subversion: u32) -> bool {
+    f.header.version > version || f.header.version == version && f.subversion >= subversion
+}
+
+// Fields.
+
+priv fn set_bits(mut f: File, at: At, path: str, bits: i64) fails { BlendError } {
+    let x = f.int(at, path)?
+    f.set_int(at, path, x | bits)?
+}
+
+priv fn clear_bits(mut f: File, at: At, path: str, bits: i64) fails { BlendError } {
+    let x = f.int(at, path)?
+    f.set_int(at, path, x & ~bits)?
+}
+
+/// SET_FLAG_FROM_TEST
+priv fn put_bits(mut f: File, at: At, path: str, on: bool, bits: i64) fails { BlendError } {
+    if on { set_bits(mut f, at, path, bits)? } else { clear_bits(mut f, at, path, bits)? }
+}
+
+priv fn has_bits(f: File, at: At, path: str, bits: i64) -> bool fails { BlendError } { f.int(at, path)? & bits != 0 }
+
+/// A number rounded to f32, for sums that Blender does in float.
+priv fn single(f: File, at: At, path: str) -> f32 fails { BlendError } { f.float(at, path)?.to_f32() }
+
+priv fn unset(mut f: File, at: At, path: str) fails { BlendError } { f.set_address(at, path, 0)? }
+
+/// Takes out what a pointer leads to, and sets the pointer to nothing.
+priv fn drop_data(mut f: File, at: At, path: str) fails { BlendError } {
+    if f.follow_block(at, path)? is .Some(b) && f.blocks[b.to_u64()].code == DATA { f.remove(b)? }
+    unset(mut f, at, path)?
+}
+
+/// Lets a `char *` field lead to a new text.
+priv fn set_string(mut f: File, at: At, path: str, text: str) fails { BlendError } {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    bytes.push(0)
+    let b = f.add_raw(at.block, bytes)
+    let address = f.blocks[b.to_u64()].address
+    f.set_address(at, path, address)?
+}
+
+/// Blocks taken out of a file, to be put into the same or another one.
+priv struct Parcel {
+    /// Struct, count and bytes of each block. The first is the one that was asked for.
+    blocks: Vec<(i32, u64, Vec<u8>)> = [],
+    /// Pointers between them: in which block, where, and to which.
+    links: Vec<(u64, u64, u64)> = [],
+}
+
+/// A block and everything it owns: what its pointers lead to, but not its neighbours in a list, and not
+/// data-blocks. Pointers to those stay when `same` says that the parcel stays in this file.
+priv fn pack_owned(f: File, block: u32, same: bool) -> Parcel fails { BlendError } {
+    let p = Parcel {}
+    let place: Map<u32, u64> = Map.new()
+    let todo: Vec<u32> = [block]
+    place.insert(block, 0)
+    let i: u64 = 0
+    while i < todo.len() {
+        let b = f.blocks[todo[i].to_u64()]
+        let bytes = f.bytes(todo[i]).to_vec()
+        if f.at(todo[i]) is .Some(first) {
+            let size = f.struct_at(first).size
+            let slots = f.dna.pointers(first.struct_index)
+            let listed = is_link(f, first.struct_index)
+            for n in 0..b.len / size {
+                for s in slots {
+                    let at = n * size + s.offset
+                    let target = f.find_block(todo[i], load_address(f, b.at + at))
+                    let inside = false
+                    if target is .Some(t) && f.blocks[t.to_u64()].code == DATA && !(i == 0 && listed && s.offset < 2 * f.dna.pointer_size) {
+                        inside = true
+                        if !place.contains(t) { place.insert(t, todo.len()); todo.push(t) }
+                        p.links.push((i, at, place.lookup(t) ?? 0))
+                    }
+                    if inside || i == 0 && listed && s.offset < 2 * f.dna.pointer_size || !same { for k in 0..f.dna.pointer_size { bytes[at + k] = 0 } }
+                }
+            }
+        }
+        p.blocks.push((b.struct_index, b.count, move bytes))
+        i += 1
+    }
+    p
+}
+
+/// Puts a parcel into the data-block that `owner` is part of. Gives its first block.
+priv fn unpack_owned(mut f: File, owner: u32, p: Parcel) -> u32 {
+    let made: Vec<u32> = []
+    for i in 0..p.blocks.len() {
+        let n = add_block(mut f, owner, 0, p.blocks[i].1, p.blocks[i].2.len())
+        f.blocks[n.to_u64()].struct_index = p.blocks[i].0
+        let at = f.blocks[n.to_u64()].at
+        f.data.copy_from_slice(at, p.blocks[i].2, 0, p.blocks[i].2.len())
+        made.push(n)
+    }
+    for l in p.links {
+        let at = f.blocks[made[l.0].to_u64()].at + l.1
+        let address = f.blocks[made[l.2].to_u64()].address
+        store_address(mut f, at, address)
+    }
+    made[0]
+}
+
+/// A copy of a block with everything it owns.
+priv fn clone_owned(mut f: File, owner: u32, block: u32) -> u32 fails { BlendError } {
+    let p = pack_owned(f, block, true)?
+    unpack_owned(mut f, owner, p)
+}
+
+/// Whether a struct starts with `next` and `prev`.
+priv fn is_link(f: File, s: u32) -> bool {
+    let fields = f.dna.structs[s.to_u64()].fields.len()
+    if fields == 0 { return false }
+    if f.dna.structs[s.to_u64()].fields[0].name == "next" { return true }
+    if f.dna.structs[s.to_u64()].fields[0].kind is .Struct(inner) { is_link(f, inner) } else { false }
+}
+
+/// More room at the end of an array of structs that a pointer leads to. Gives the first new one.
+priv fn grow(mut f: File, at: At, path: str, name: str, more: u64) -> At fails { BlendError } {
+    let .Some(first) = f.follow(at, path)? else {
+        let made = f.add(at.block, name, more)?
+        f.point(at, path, .Some(made))?
+        return made
+    }
+    let bytes = f.bytes(first.block).to_vec()
+    let size = f.struct_at(first).size
+    let old = bytes.len()
+    bytes.resize_u8(old + more * size, 0)
+    f.set_bytes(first.block, bytes)
+    At { block: first.block, offset: old, struct_index: first.struct_index }
+}
+
+/// The items of an array that a pointer leads to, at most `n`.
+priv fn items(f: File, at: At, path: str, n: i64) -> Vec<At> fails { BlendError } {
+    let out: Vec<At> = []
+    let here = f.follow(at, path)?
+    while here is .Some(x) {
+        if out.len().to_i64() >= n { break }
+        out.push(x)
+        here = f.nth(x, 1)
+    }
+    out
+}
+
+/// The structs that an array of pointers leads to.
+priv fn pointed(f: File, at: At, path: str, n: i64) -> Vec<At> fails { BlendError } {
+    let out: Vec<At> = []
+    let .Some(b) = f.follow_block(at, path)? else { return out }
+    let count = f.blocks[b.to_u64()].len / f.dna.pointer_size
+    for i in 0..count {
+        if i.to_i64() >= n { break }
+        let address = load_address(f, f.blocks[b.to_u64()].at + i * f.dna.pointer_size)
+        if f.find_block(at.block, address) is .Some(t) && f.at(t) is .Some(x) { out.push(x) }
+    }
+    out
+}
+
+// Names.
+
+/// `BLI_uniquename_cb`: `Name`, `Name.001`, and so on, whatever is not taken.
+priv fn unique_name(taken: [str], delimiter: str, name: str) -> str {
+    if !has_name(taken, name) { return name.clone() }
+    let (left, number) = split_number(name, delimiter)
+    loop {
+        number += 1
+        let digits = "$number"
+        while digits.len() < 3 { digits = "0$digits" }
+        let made = "$left$delimiter$digits"
+        if !has_name(taken, made) { return made }
+    }
+}
+
+priv fn has_name(taken: [str], name: str) -> bool {
+    for t in taken { if t == name { return true } }
+    false
+}
+
+/// `BLI_string_split_name_number`
+priv fn split_number(name: str, delimiter: str) -> (str, u64) {
+    let i = name.len()
+    while i > 0 && is_digit(name.byte(i - 1)) { i -= 1 }
+    if i == 0 || i == name.len() || name.byte(i - 1) != delimiter.byte(0) || name.len() - i > 9 { return (name.clone(), 0) }
+    (name[0..i - 1].clone(), std.num.parse_u64(name[i..name.len()]) ?? 0)
+}
+
+/// `BLI_str_escape`, for names inside animation paths.
+priv fn escaped(name: str) -> str {
+    let s = ""
+    for c in name.chars() {
+        match c {
+            0x5c => s.push("\\\\"),
+            0x22 => s.push("\\\""),
+            0x09 => s.push("\\t"),
+            0x0a => s.push("\\n"),
+            0x0d => s.push("\\r"),
+            0x07 => s.push("\\a"),
+            0x08 => s.push("\\b"),
+            0x0c => s.push("\\f"),
+            _ => s.push_scalar(c),
+        }
+    }
+    s
+}
+
+// Editors.
+
+/// An editor in an area. Its regions are kept by the area when it is the visible one.
+@derive(Copy)
+priv struct Space { screen: At, area: At, space: At, regions: At }
+
+/// Every editor of every screen, or only those of a type. -1 for all.
+priv fn spaces(f: File, kind: i64) -> Vec<Space> fails { BlendError } {
+    let out: Vec<Space> = []
+    for screen in f.all(code("SR")) {
+        for area in f.list(screen, "areabase")? {
+            let all = f.list(area, "spacedata")?
+            for i in 0..all.len() {
+                if kind != -1 && f.int(all[i], "spacetype")? != kind { continue }
+                out.push(Space { screen, area, space: all[i], regions: if i == 0 { area } else { all[i] } })
+            }
+        }
+    }
+    out
+}
+
+/// `do_versions_add_region_if_not_found`
+priv fn add_region(mut f: File, s: Space, kind: i64, after: i64) -> Option<At> fails { BlendError } {
+    let before: Option<At> = .None
+    for r in f.list(s.regions, "regionbase")? {
+        let t = f.int(r, "regiontype")?
+        if t == kind { return .None }
+        if t == after { before = .Some(r) }
+    }
+    let area = f.add_new(s.screen.block, "ARegion")?
+    f.set_int(area, "regiontype", kind)?
+    f.insert_after(s.regions, "regionbase", before, area)?
+    .Some(area)
+}
+
+/// `do_versions_ensure_region`
+priv fn ensure_region(mut f: File, s: Space, kind: i64, after: i64) -> At fails { BlendError } {
+    for r in f.list(s.regions, "regionbase")? { if f.int(r, "regiontype")? == kind { return r } }
+    let .Some(made) = add_region(mut f, s, kind, after)? else { fail .Refused("no area was made") }
+    made
+}
+
+// Strips.
+
+/// `seq::foreach_strip`: all strips of a scene, those in meta strips behind their meta.
+priv fn strips(f: File, scene: At) -> Vec<At> fails { BlendError } {
+    let out: Vec<At> = []
+    if f.follow(scene, "ed")? is .Some(ed) { add_strips(f, ed, "seqbase", mut out, 0)? }
+    out
+}
+
+priv fn add_strips(f: File, at: At, path: str, mut out: Vec<At>, depth: u64) fails { BlendError } {
+    if depth > 64 { fail .Endless("a nest of meta strips") }
+    for s in f.list(at, path)? {
+        out.push(s)
+        if f.int(s, "type")? == STRIP_TYPE_META { add_strips(f, s, "seqbase", mut out, depth + 1)? }
+    }
+}
+
+// Custom properties.
+
+/// `IDP_GetPropertyFromGroup`
+priv fn property(f: File, group: At, name: str) -> Option<At> fails { BlendError } {
+    for p in f.list(group, "data.group")? { if f.text(p, "name")? == name { return .Some(p) } }
+    .None
+}
+
+/// `IDP_GetPropertyTypeFromGroup`
+priv fn typed_property(f: File, group: At, name: str, kind: i64) -> Option<At> fails { BlendError } {
+    let found = property(f, group, name)?
+    if found is .Some(p) && f.int(p, "type")? != kind { return .None }
+    found
+}
+
+priv fn new_property(mut f: File, owner: u32, name: str, kind: i64) -> At fails { BlendError } {
+    let p = f.add_new(owner, "IDProperty")?
+    f.set_text(p, "name", name)?
+    f.set_int(p, "type", kind)?
+    p
+}
+
+priv fn new_group(mut f: File, owner: u32, name: str) -> At fails { BlendError } { new_property(mut f, owner, name, IDP_GROUP)? }
+
+priv fn new_int(mut f: File, owner: u32, name: str, x: i64) -> At fails { BlendError } {
+    let p = new_property(mut f, owner, name, IDP_INT)?
+    f.set_int(p, "data.val", x)?
+    p
+}
+
+priv fn new_float(mut f: File, owner: u32, name: str, x: f64) -> At fails { BlendError } {
+    let p = new_property(mut f, owner, name, IDP_FLOAT)?
+    f.set_int(p, "data.val", std.f32.to_bits(x.to_f32()).to_i64())?
+    p
+}
+
+priv fn new_text(mut f: File, owner: u32, name: str, text: str) -> At fails { BlendError } {
+    let p = new_property(mut f, owner, name, IDP_STRING)?
+    set_string(mut f, p, "data.pointer", text)?
+    f.set_int(p, "len", text.len().to_i64() + 1)?
+    f.set_int(p, "totallen", text.len().to_i64() + 1)?
+    p
+}
+
+/// `IDP_AddToGroup`: false when the name is taken.
+priv fn add_to_group(mut f: File, group: At, p: At) -> bool fails { BlendError } {
+    let name = f.text(p, "name")?
+    if property(f, group, name)? is .Some(_) { return false }
+    let n = f.int(group, "len")?
+    f.set_int(group, "len", n + 1)?
+    f.append(group, "data.group", p)?
+    true
+}
+
+/// `IDP_ReplaceInGroup`
+priv fn replace_in_group(mut f: File, group: At, p: At) fails { BlendError } {
+    let name = f.text(p, "name")?
+    if property(f, group, name)? is .Some(old) {
+        f.insert_after(group, "data.group", .Some(old), p)?
+        f.unlink(group, "data.group", old)?
+        f.remove(old.block)?
+        return
+    }
+    let _ = add_to_group(mut f, group, p)?
+}
+
+/// `IDP_CopyProperty`
+priv fn copy_property(mut f: File, owner: u32, from: At) -> At fails { BlendError } { copy_property_deep(mut f, owner, from, 0)? }
+
+priv fn copy_property_deep(mut f: File, owner: u32, from: At, depth: u64) -> At fails { BlendError } {
+    if depth > 64 { fail .Endless("a nest of custom properties") }
+    let kind = f.int(from, "type")?
+    let p = f.add(owner, "IDProperty", 1)?
+    copy_struct(mut f, from, p)?
+    unset(mut f, p, "next")?
+    unset(mut f, p, "prev")?
+    unset(mut f, p, "data.group.first_")?
+    unset(mut f, p, "data.group.last_")?
+    if f.follow_block(from, "ui_data")? is .Some(b) {
+        let c = clone_owned(mut f, owner, b)?
+        let address = f.blocks[c.to_u64()].address
+        f.set_address(p, "ui_data", address)?
+    }
+    if kind == IDP_GROUP {
+        for x in f.list(from, "data.group")? {
+            let c = copy_property_deep(mut f, owner, x, depth + 1)?
+            f.append(p, "data.group", c)?
+        }
+    } else if kind == IDP_ARRAY && f.int(from, "subtype")? == IDP_GROUP {
+        let addresses: Vec<u8> = []
+        for x in pointed(f, from, "data.pointer", f.int(from, "len")?)? {
+            let c = copy_property_deep(mut f, owner, x, depth + 1)?
+            addresses.push_u64_le(f.address_of(c))
+        }
+        let b = f.add_raw(owner, addresses)
+        let address = f.blocks[b.to_u64()].address
+        f.set_address(p, "data.pointer", address)?
+    } else if kind == IDP_IDPARRAY {
+        let n = f.int(from, "len")?
+        if n > 0 {
+            let to = f.add(owner, "IDProperty", n.to_u64())?
+            f.point(p, "data.pointer", .Some(to))?
+            let all = items(f, from, "data.pointer", n)?
+            for i in 0..all.len() {
+                let c = copy_property_deep(mut f, owner, all[i], depth + 1)?
+                if f.nth(to, i) is .Some(slot) { copy_struct(mut f, c, slot)? }
+                f.remove(c.block)?
+            }
+        }
+    } else if kind != IDP_ID {
+        if f.follow_block(from, "data.pointer")? is .Some(b) {
+            let bytes = f.bytes(b).to_vec()
+            let c = f.add_raw(owner, bytes)
+            let address = f.blocks[c.to_u64()].address
+            f.set_address(p, "data.pointer", address)?
+        }
+    }
+    p
+}
+
+/// Copies all bytes of a struct over another of the same kind.
+priv fn copy_struct(mut f: File, from: At, to: At) fails { BlendError } {
+    if from.struct_index != to.struct_index { fail .Refused("two kinds of struct") }
+    let size = f.struct_at(from).size
+    let a = f.blocks[from.block.to_u64()].at + from.offset
+    let b = f.blocks[to.block.to_u64()].at + to.offset
+    f.data.copy_within(b, a, size)
+}
+
+// Curves.
+
+/// `BKE_curvemapping_add(1, 0, 0, 1, 1)` with a straight line, as the brushes have it.
+priv fn new_curve(mut f: File, owner: u32, rising: bool) -> At fails { BlendError } {
+    let c = f.add_new(owner, "CurveMapping")?
+    f.set_int(c, "flag", CUMA_DO_CLIP | CUMA_EXTEND_EXTRAPOLATE)?
+    for name in ["curr", "clipr"] {
+        f.set_float(c, "$name.xmax", 1.0)?
+        f.set_float(c, "$name.ymax", 1.0)?
+    }
+    f.set_floats(c, "white", [1.0, 1.0, 1.0])?
+    f.set_floats(c, "bwmul", [1.0, 1.0, 1.0])?
+    let points = f.add(owner, "CurveMapPoint", 2)?
+    f.point(c, "cm[0].curve", .Some(points))?
+    f.set_int(c, "cm[0].totpoint", 2)?
+    let .Some(second) = f.nth(points, 1) else { fail .Refused("no second point") }
+    f.set_float(second, "x", 1.0)?
+    if rising { f.set_float(second, "y", 1.0)? } else { f.set_float(points, "y", 1.0)? }
+    c
+}
+
+/// `BKE_sculpt_default_cavity_curve`
+priv fn cavity_curve(mut f: File, owner: u32) -> At fails { BlendError } {
+    let c = new_curve(mut f, owner, true)?
+    f.set_int(c, "flag", CUMA_DO_CLIP)?
+    f.set_int(c, "preset", CURVE_PRESET_LINE)?
+    c
+}
+
+/// `BKE_curvemapping_copy`: a copy of the curve that a pointer leads to, or none.
+priv fn copy_curve(mut f: File, from: At, path: str, to: At, to_path: str) fails { BlendError } {
+    if f.follow_block(from, path)? is .Some(b) {
+        let c = clone_owned(mut f, to.block, b)?
+        let address = f.blocks[c.to_u64()].address
+        f.set_address(to, to_path, address)?
+    } else { unset(mut f, to, to_path)? }
+}
+
+/// `BKE_colorband_add`
+priv fn new_colorband(mut f: File, owner: u32, opaque: bool) -> At fails { BlendError } {
+    let c = f.add_new(owner, "ColorBand")?
+    for i in 2u64..32 {
+        for name in ["r", "g", "b", "pos"] { f.set_float(c, "data[$i].$name", 0.5)? }
+        f.set_float(c, "data[$i].a", 1.0)?
+    }
+    for name in ["r", "g", "b", "pos"] {
+        f.set_float(c, "data[0].$name", 0.0)?
+        f.set_float(c, "data[1].$name", 1.0)?
+    }
+    f.set_float(c, "data[0].a", if opaque { 1.0 } else { 0.0 })?
+    f.set_float(c, "data[1].a", 1.0)?
+    f.set_int(c, "tot", 2)?
+    f.set_int(c, "color_mode", COLBAND_BLEND_RGB)?
+    c
+}
+
+// Attributes.
+
+/// `CustomData_free_layer`: takes a layer out. Gives its data.
+priv fn take_layer(mut f: File, owner: At, path: str, i: u64) -> Option<u32> fails { BlendError } {
+    let all = layers(f, owner, path)?
+    if i >= all.len() { return .None }
+    let data = f.follow_block(all[i], "data")?
+    let kind = f.int(all[i], "type")?
+    let first = i
+    while first > 0 && f.int(all[first - 1], "type")? == kind { first -= 1 }
+    let least = std.num.max((i - first).to_i64(), 1)
+    for k in 0..all.len() {
+        if k == i || f.int(all[k], "type")? != kind { continue }
+        for field in ["active", "active_rnd"] {
+            let x = f.int(all[k], field)?
+            if x >= least { f.set_int(all[k], field, x - 1)? }
+        }
+    }
+    keep_layers(mut f, owner, path, [k != i for k in 0..all.len()])?
+    data
+}
+
+/// `CustomData_add_layer_named_with_data`: layers are in the order of their types.
+priv fn add_layer(mut f: File, owner: At, path: str, kind: i64, name: str, data: Option<u32>) fails { BlendError } {
+    let all = layers(f, owner, path)?
+    let place = all.len()
+    while place > 0 && f.int(all[place - 1], "type")? > kind { place -= 1 }
+    let l = f.add_new(owner.block, "CustomDataLayer")?
+    f.set_int(l, "type", kind)?
+    f.set_text(l, "name", name)?
+    if data is .Some(b) {
+        let address = f.blocks[b.to_u64()].address
+        f.set_address(l, "data", address)?
+    }
+    if place > 0 && f.int(all[place - 1], "type")? == kind {
+        for field in ["active", "active_rnd"] { f.copy_field(all[place - 1], field, l, field)? }
+    }
+    if all.is_empty() { f.point(owner, "$path.layers", .Some(l))? } else {
+        let size = f.struct_at(l).size
+        let old = f.bytes(all[0].block)[0..all.len() * size].to_vec()
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(old.view_of()[0..place * size])
+        bytes.push_bytes(f.bytes(l.block))
+        bytes.push_bytes(old.view_of()[place * size..old.len()])
+        f.set_bytes(all[0].block, bytes)
+        f.remove(l.block)?
+    }
+    f.set_int(owner, "$path.totlayer", all.len().to_i64() + 1)?
+    f.set_int(owner, "$path.maxlayer", all.len().to_i64() + 1)?
+    keep_layers(mut f, owner, path, [])?
+}
+
+/// The attributes in an `AttributeStorage`.
+priv fn attributes(f: File, storage: At) -> Vec<At> fails { BlendError } {
+    items(f, storage, "dna_attributes", f.int(storage, "dna_attributes_num")?)?
+}
+
+priv fn find_attribute(f: File, storage: At, name: str) -> Option<At> fails { BlendError } {
+    for a in attributes(f, storage)? { if f.string(a, "name")? == name { return .Some(a) } }
+    .None
+}
+
+/// `AttributeStorage::add` with an array. `data` is the block with the values.
+priv fn add_attribute(mut f: File, storage: At, name: str, domain: i64, kind: i64, data: Option<u32>, size: i64) fails { BlendError } {
+    let n = f.int(storage, "dna_attributes_num")?
+    let a = grow(mut f, storage, "dna_attributes", "Attribute", 1)?
+    f.set_int(storage, "dna_attributes_num", n + 1)?
+    set_string(mut f, a, "name", name)?
+    f.set_int(a, "domain", domain)?
+    f.set_int(a, "data_type", kind)?
+    f.set_int(a, "storage_type", 0)?
+    let array = f.add_new(storage.block, "AttributeArray")?
+    f.point(a, "data", .Some(array))?
+    f.set_int(array, "size", size)?
+    if data is .Some(b) {
+        let address = f.blocks[b.to_u64()].address
+        f.set_address(array, "data", address)?
+    }
+}
+
+/// `custom_data_type_to_attr_type`: the kind of attribute that a layer of custom data is.
+priv fn attribute_type(layer: i64) -> Option<i64> {
+    if layer == CD_PROP_FLOAT { return .Some(AttrType_Float) }
+    if layer == CD_PROP_INT32 { return .Some(AttrType_Int32) }
+    if layer == CD_PROP_BYTE_COLOR { return .Some(AttrType_ColorByte) }
+    if layer == CD_PROP_FLOAT4X4 { return .Some(AttrType_Float4x4) }
+    if layer == CD_PROP_INT16_2D { return .Some(AttrType_Int16_2D) }
+    if layer == CD_PROP_INT8 { return .Some(AttrType_Int8) }
+    if layer == CD_PROP_INT32_2D { return .Some(AttrType_Int32_2D) }
+    if layer == CD_PROP_COLOR { return .Some(AttrType_ColorFloat) }
+    if layer == CD_PROP_FLOAT3 { return .Some(AttrType_Float3) }
+    if layer == CD_PROP_FLOAT4 { return .Some(AttrType_Float4) }
+    if layer == CD_PROP_FLOAT2 { return .Some(AttrType_Float2) }
+    if layer == CD_PROP_BOOL { return .Some(AttrType_Bool) }
+    if layer == CD_PROP_STRING { return .Some(AttrType_String) }
+    if layer == CD_PROP_QUATERNION { return .Some(AttrType_Quaternion) }
+    .None
+}
+
+priv fn layers(f: File, owner: At, path: str) -> Vec<At> fails { BlendError } {
+    items(f, owner, "$path.layers", f.int(owner, "$path.totlayer")?)?
+}
+
+/// Keeps only those layers of a `CustomData` for which `keep` says so, and counts them anew.
+priv fn keep_layers(mut f: File, owner: At, path: str, keep: [bool]) fails { BlendError } {
+    let all = layers(f, owner, path)?
+    let bytes: Vec<u8> = []
+    let n: i64 = 0
+    for i in 0..all.len() {
+        if i < keep.len() && !keep[i] { continue }
+        let from = f.blocks[all[i].block.to_u64()].at + all[i].offset
+        bytes.push_bytes(f.data.view_of()[from..from + f.struct_at(all[i]).size])
+        n += 1
+    }
+    f.set_int(owner, "$path.totlayer", n)?
+    f.set_int(owner, "$path.maxlayer", n)?
+    if n == 0 { drop_data(mut f, owner, "$path.layers")? } else if !all.is_empty() { f.set_bytes(all[0].block, bytes) }
+    let first = [-1i64; 64]
+    let kept = layers(f, owner, path)?
+    for i in 0..kept.len() {
+        let t = f.int(kept[i], "type")?
+        if t >= 0 && t < 64 && first[t.to_u64()] == -1 { first[t.to_u64()] = i.to_i64() }
+    }
+    let count = f.dna.slot(owner.struct_index, "$path.typemap")?.count
+    for t in 0..count { f.set_int(owner, "$path.typemap[$t]", if t < 64 { first[t] } else { -1 })? }
+}
+
+/// `attribute_legacy_convert_customdata_to_storage` for one `CustomData`.
+priv fn layers_to_attributes(mut f: File, owner: At, path: str, storage: At, domain: i64, size: i64) fails { BlendError } {
+    let keep: Vec<bool> = []
+    let moved: Vec<(str, i64, Option<u32>)> = []
+    for l in layers(f, owner, path)? {
+        if attribute_type(f.int(l, "type")?) is .Some(t) {
+            moved.push((f.text(l, "name")?, t, f.follow_block(l, "data")?))
+            keep.push(false)
+        } else { keep.push(true) }
+    }
+    if moved.is_empty() { return }
+    for m in moved {
+        let taken: Vec<str> = []
+        for a in attributes(f, storage)? { taken.push(f.string(a, "name")?) }
+        if has_name(taken, m.0) { remove_attribute(mut f, storage, m.0)? }
+        add_attribute(mut f, storage, m.0, domain, m.1, m.2, size)?
+    }
+    keep_layers(mut f, owner, path, keep)?
+}
+
+priv fn remove_attribute(mut f: File, storage: At, name: str) fails { BlendError } {
+    let all = attributes(f, storage)?
+    let bytes: Vec<u8> = []
+    let n: i64 = 0
+    for a in all {
+        if f.string(a, "name")? == name { continue }
+        let from = f.blocks[a.block.to_u64()].at + a.offset
+        bytes.push_bytes(f.data.view_of()[from..from + f.struct_at(a).size])
+        n += 1
+    }
+    f.set_int(storage, "dna_attributes_num", n)?
+    if n == 0 { drop_data(mut f, storage, "dna_attributes")? } else { f.set_bytes(all[0].block, bytes) }
+}
+
+// The way through all versions.
+
+/// The oldest version this package can upgrade from. Older files are converted, not upgraded.
+pub const OLDEST: (u32, u32) = (500, 0)
+
+/// Brings a file to 5.3.1, as Blender does while it opens it: `convert`, then every upgrade from its
+/// version on. False when the file is older than `OLDEST`: it is converted then, and has a warning.
+pub fn File.upgrade(mut f: File) -> bool fails { BlendError } {
+    let old = f.convert()?
+    // Two steps ask whether the file knows a struct already.
+    let had = (old.find("SpaceClipOverlay") is .Some(_), old.find("SpaceActionOverlays") is .Some(_))
+    let kit = open_kit()?
+    let whole = atleast(f, OLDEST.0, OLDEST.1)
+    if !whole { f.warnings.push("version ${f.header.version}.${f.subversion} is older than what can be upgraded") }
+    // A scene that has a node group for compositing keeps its old tree only for older versions.
+    for sc in f.all(code("SC")) { if f.address(sc, "compositing_node_group")? != 0 { unset(mut f, sc, "nodetree")? } }
+    system_properties_500(mut f)?
+    versions_500(mut f, kit, had)?
+    versions_501(mut f)?
+    versions_502(mut f)?
+    versions_503(mut f)?
+    after_500(mut f, kit)?
+    after_501(mut f)?
+    after_502(mut f)?
+    after_503(mut f)?
+    setup_500(mut f)?
+    settle(mut f)?
+    stamp(mut f)?
+    whole
+}
+
+/// Writes the version of 5.3.1 into the file, as `write_global` does.
+priv fn stamp(mut f: File) fails { BlendError } {
+    if atleast(f, VERSION, SUBVERSION) { return }
+    f.header.version = VERSION
+    f.subversion = SUBVERSION
+    let .Some(g) = f.first(GLOB) else { return }
+    for (i, c) in [(0u64, 32i64), (1, 32), (2, '0' + SUBVERSION.to_i64() / 10), (3, '0' + SUBVERSION.to_i64() % 10)] { f.set_int(g, "subvstr[$i]", c)? }
+    f.set_int(g, "subversion", SUBVERSION.to_i64())?
+    f.set_int(g, "minversion", MIN_VERSION.to_i64())?
+    f.set_int(g, "minsubversion", MIN_SUBVERSION.to_i64())?
+}

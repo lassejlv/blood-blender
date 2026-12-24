@@ -21,6 +21,12 @@ Matrices are `[[f32; 4]; 4]`, `m[column][row]`: the bytes of `float[4][4]` in Bl
 | `action.blood` | animrig `action.cc`, `evaluation.cc`, and `default_channel_group_for_path` in `keyframing.cc` |
 | `nla.blood` | blenkernel `anim_sys.cc`: evaluating a stack, and the values a key needs under it |
 | `nla_edit.blood` | blenkernel `nla.cc`: strips, metas, pushing down, tweak mode |
+| `armature.blood` | blenkernel `armature.cc` (rest pose), editors `armature_utils.cc`, blenlib `string_utils.cc` (names with a side) |
+| `pose.blood`, `pose_blend.blood` | blenkernel `armature.cc` (poses, spaces), animrig `pose.cc` |
+| `bbone.blood` | B-Bones in blenkernel `armature.cc`, `equalize_cubic_bezier` |
+| `deform.blood`, `dualquat.blood` | blenkernel `armature_deform.cc`, dual quaternions in blenlib |
+| `shapekey.blood` | blenkernel `key.cc` |
+| `heat.blood`, `heat_cage.blood`, `heat_solver.blood` | editors `meshlaplacian.cc`, `armature_skinning.cc`, `MOD_meshdeform.cc`; the solver stands in for Eigen's SparseLU |
 
 ## F-curves
 
@@ -74,9 +80,38 @@ a.evaluate(plan, 12.5, mut values, mut set)
 
 A strip owns its curves; in Blender it refers to them by a number in the action. Blender 5.3 shows neither a second layer nor a layer's mix and influence to Python. The strip tests therefore take their numbers from Blender's own `evaluation_test.cc`, and the mix test from reading `blend_layer_results`.
 
+## Armatures and deformation
+
+A rig is a `[Bone]` and a `[PoseChannel]` with the same indices, parents before children.
+
+```blood
+anim.bones_from_edit(mut bones)            // from arm_head, arm_tail and arm_roll
+let channels = anim.pose_channels(bones)
+anim.pose_evaluate(bones, mut channels)
+let d = anim.armature_deform_new(bones, channels, caches, group_names, target, armature, anim.DeformOptions {})
+anim.armature_deform(d, groups, [], mut co)
+```
+
+With constraints, go through the bones one at a time, parents first: `pose_bone_start`, solve the constraints on `pose_mat`, `pose_bone_keep_joint`, `pose_bone_finish`. When nothing moves bones any more, `pose_bone_done` for each, then `bbone_caches`.
+
+| Function | What it does |
+|---|---|
+| `rest_pose`, `bones_from_edit`, `armature_transform`, `flip_side_name` | armatures at rest |
+| `pose_evaluate`, `set_pose_matrix`, `change_rotation_mode`, `blend_pose`, `pose_to_bone`, `bone_parent_space` | poses |
+| `bbone_caches`, `bbone_spline_matrices`, `bbone_segment_at` | B-Bones |
+| `armature_deform`, `armature_deform_matrices` | linear, dual quaternion, envelopes, masks |
+| `shape_keys_evaluate`, `key_weights` | relative and absolute shape keys |
+| `heat_weights`, `envelope_weights` | automatic weights |
+| `mesh_deform_bind`, `mesh_deform` | the Mesh Deform cage |
+
+Two places differ from Blender on purpose. A part of a mesh that no bone can see gets no heat weights; Blender mostly does the same, and sometimes gives up on the whole mesh. In a dented Mesh Deform cage Blender counts a few points in the dent as inside, depending on its search tree; here the nearest hit decides (6 of 1,800 compared positions).
+
+`blood build anim.timing.main` and `tools/armature_timing.py` time the same rigs here and in Blender.
+
 ## Not ported
 
 - Driver expressions that need Python.
+- Mirrored weights by mesh topology (by position works), editing shape keys, and the Outside option of lattices.
 - The key tools of `keyframes_general.cc` other than cleaning: decimate, breakdown, blend to neighbour and the rest of the graph editor's sliders.
 
 ## Tests
@@ -84,7 +119,7 @@ A strip owns its curves; in Blender it refers to them by a number in the action.
 The numbers in `fixtures/` come from the real Blender 5.3.1. To record them again:
 
 ```sh
-~/blender/blender --background --factory-startup --python pkg/anim/tools/math.py   # and curves.py, drivers.py, actions.py, nla.py
+~/blender/blender --background --factory-startup --python pkg/anim/tools/math.py   # and curves.py, drivers.py, actions.py, nla.py, armature.py, pose.py, bbone.py, deform.py, dualquat.py, shapekey.py, heat.py, heat_cage.py
 ```
 
 `blood bench pkg/anim` runs the timings.

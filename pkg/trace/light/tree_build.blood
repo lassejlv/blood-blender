@@ -1,0 +1,616 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/scene/light_tree.cpp, light_tree.h, light.cpp (light_tree_flatten and
+// light_tree_specialize_nodes_flatten) (Apache-2.0, Blender Foundation). `nth_element` follows libstdc++, because
+// the order it leaves behind decides which random number picks which light.
+
+namespace trace
+
+const TREE_BUCKETS: u64 = 12
+const TREE_LEAF_MAX: u64 = 8
+
+/// `OrientationBounds`: a cone around the directions a group of lights faces, and how far each shines around that.
+@derive(Copy)
+struct Cone { axis: math.Vec3, theta_o: f32, theta_e: f32 }
+
+const NO_CONE: Cone = Cone { axis: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, theta_o: 1.1754944e-38, theta_e: 1.1754944e-38 }
+
+priv fn Cone.measure(c: Cone) -> f32 {
+    if is_zero3(c.axis) { return 0.0 }
+    let w = fmin(PI, c.theta_o + c.theta_e)
+    let co = c.theta_o.cos()
+    let so = c.theta_o.sin()
+    TWO_PI * (1.0 - co) + PI_2 * (2.0 * w * so - (c.theta_o - 2.0 * w).cos() - 2.0 * c.theta_o * so + co)
+}
+
+/// `merge`
+priv fn Cone.join(x: Cone, y: Cone) -> Cone {
+    if is_zero3(x.axis) { return y }
+    if is_zero3(y.axis) { return x }
+    let swap = y.theta_o > x.theta_o
+    let a = if swap { y } else { x }
+    let b = if swap { x } else { y }
+    let c = a.axis.dot(b.axis)
+    let theta_d = safe_acos(c)
+    let theta_e = fmax(a.theta_e, b.theta_e)
+    if a.theta_o + 0.0005 >= fmin(PI, theta_d + b.theta_o) { return Cone { axis: a.axis, theta_o: a.theta_o, theta_e } }
+    let theta_o = (theta_d + a.theta_o + b.theta_o) * 0.5
+    if theta_o >= PI { return Cone { axis: a.axis, theta_o: PI, theta_e } }
+    if c < -0.9995 { return Cone { axis: orthonormals(a.axis).t, theta_o, theta_e } }
+    let r = theta_o - a.theta_o
+    let ortho = safe_normalize(madd(b.axis, a.axis, -c))
+    Cone { axis: a.axis.scale(r.cos()).add(ortho.scale(r.sin())), theta_o, theta_e }
+}
+
+/// `LightTreeMeasure`
+@derive(Copy)
+struct Measure { box: Box3, cone: Cone, energy: f32 }
+
+const NO_MEASURE: Measure = Measure { box: NO_BOX, cone: NO_CONE, energy: 0.0 }
+
+priv fn Measure.add(a: Measure, b: Measure) -> Measure {
+    if b.energy == 0.0 { return a }
+    Measure { box: a.box.join(b.box), cone: a.cone.join(b.cone), energy: a.energy + b.energy }
+}
+
+priv fn Measure.cost(m: Measure) -> f32 {
+    if m.energy == 0.0 { return 0.0 }
+    let d = m.box.hi.sub(m.box.lo)
+    let area = (d.x * d.z + d.y * d.z + d.x * d.y) * 2.0
+    m.energy * (if area == 0.0 { len3(d) } else { area }) * m.cone.measure()
+}
+
+/// `LightTreeLightLink`
+@derive(Copy)
+struct Link { sets: u64 = 0, shareable: bool = true, shared: i32 = -1 }
+
+priv fn Link.add(a: Link, b: Link) -> Link {
+    if b.sets == 0 { return a }
+    if a.sets == 0 { return Link { sets: b.sets, shareable: b.shareable, shared: a.shared } }
+    if a.sets != b.sets { return Link { sets: a.sets | b.sets, shareable: false, shared: a.shared } }
+    Link { sets: a.sets, shareable: a.shareable && b.shareable, shared: a.shared }
+}
+
+/// `LightTreeEmitter` while the tree is built. `root` is the subtree of a mesh.
+@derive(Copy)
+struct Source { root: i32, prim: i32, object: u32, center: math.Vec3, sets: u64, measure: Measure }
+
+const NODE_INSTANCE: u32 = 1
+const NODE_INNER: u32 = 2
+const NODE_LEAF: u32 = 4
+const NODE_DISTANT: u32 = 8
+
+/// `LightTreeNode` while the tree is built.
+@derive(Copy)
+struct Branch {
+    measure: Measure
+    link: Link
+    trail: u32
+    kind: u32 = NODE_INNER
+    left: i32 = -1
+    right: i32 = -1
+    first: i32 = -1
+    count: i32 = -1
+    /// The node whose subtree an instance uses.
+    reference: i32 = -1
+}
+
+/// `KernelLightTreeNode`
+@derive(Copy)
+pub struct TreeNode {
+    lo: math.Vec3, hi: math.Vec3
+    cone: Cone
+    energy: f32
+    kind: u32
+    count: i32
+    first: i32
+    left: i32
+    right: i32
+    reference: i32
+    trail: u32
+    skip: u32
+}
+
+/// `KernelLightTreeEmitter`. `prim` below 0 is a lamp; `node` at least 0 is a mesh.
+@derive(Copy)
+pub struct TreeEmitter {
+    theta_o: f32, theta_e: f32, energy: f32
+    prim: i32
+    object: u32
+    node: i32 = -1
+    mesh_object: u32 = NONE
+    sampling: EmissionSampling = .None
+    exclude: u32 = 0
+    trail: u32 = 0
+}
+
+const NO_NODE: TreeNode = TreeNode {
+    lo: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, hi: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, cone: NO_CONE, energy: 0.0, kind: NODE_LEAF,
+    count: 0, first: -1, left: -1, right: -1, reference: -1, trail: 0, skip: 0,
+}
+
+pub struct LightTree {
+    nodes: Vec<TreeNode>
+    emitters: Vec<TreeEmitter>
+    /// Emitter of each object that is a lamp or a glowing mesh.
+    object_emitter: Vec<u32>
+    /// Where each object's triangles start in `triangle_emitter`.
+    triangle_offset: Vec<u32>
+    triangle_emitter: Vec<u32>
+    /// Top node for each light linking set.
+    roots: Vec<u32>
+}
+
+pub fn LightTree.empty() -> LightTree { LightTree { nodes: [], emitters: [], object_emitter: [], triangle_offset: [], triangle_emitter: [], roots: [0] } }
+
+struct Builder { nodes: Vec<Branch>, sources: Vec<Source> }
+
+priv fn less(a: Source, b: Source, dim: u64) -> bool { axis(a.center, dim) < axis(b.center, dim) }
+
+priv fn swap_sources(mut v: Vec<Source>, i: u64, j: u64) {
+    let t = v[i]
+    v[i] = v[j]
+    v[j] = t
+}
+
+/// `std::nth_element` of libstdc++ (`__introselect`).
+priv fn nth_element(mut v: Vec<Source>, from: u64, nth: u64, to: u64, dim: u64) {
+    if from == to || nth == to { return }
+    let first = from
+    let last = to
+    while last - first > 3 {
+        let mid = first + (last - first) / 2
+        // __move_median_to_first
+        let a = first + 1
+        let c = last - 1
+        let m = if less(v[a], v[mid], dim) {
+            if less(v[mid], v[c], dim) { mid } else if less(v[a], v[c], dim) { c } else { a }
+        } else if less(v[a], v[c], dim) { a } else if less(v[mid], v[c], dim) { c } else { mid }
+        swap_sources(mut v, first, m)
+        // __unguarded_partition
+        let i = first + 1
+        let j = last
+        let cut = i
+        loop {
+            while less(v[i], v[first], dim) { i += 1 }
+            j -= 1
+            while less(v[first], v[j], dim) { j -= 1 }
+            if !(i < j) { cut = i; break }
+            swap_sources(mut v, i, j)
+            i += 1
+        }
+        if cut <= nth { first = cut } else { last = cut }
+    }
+    for i in first + 1..last {
+        let x = v[i]
+        let j = i
+        while j > first && less(x, v[j - 1], dim) { v[j] = v[j - 1]; j -= 1 }
+        v[j] = x
+    }
+}
+
+/// `sort_leaf`: keeps lights of one linking set together.
+priv fn sort_leaf(mut v: Vec<Source>, from: u64, to: u64) {
+    for i in from + 1..to {
+        let x = v[i]
+        let j = i
+        while j > from && x.sets < v[j - 1].sets { v[j] = v[j - 1]; j -= 1 }
+        v[j] = x
+    }
+}
+
+@derive(Copy)
+struct Bucket { measure: Measure = NO_MEASURE, link: Link = NO_LINK, count: u64 = 0 }
+
+const NO_LINK: Link = Link { sets: 0, shareable: true, shared: -1 }
+
+priv fn Bucket.join(a: Bucket, b: Bucket) -> Bucket { Bucket { measure: a.measure.add(b.measure), link: a.link.add(b.link), count: a.count + b.count } }
+
+priv fn Bucket.take(b: Bucket, s: Source) -> Bucket {
+    Bucket { measure: b.measure.add(s.measure), link: b.link.add(Link { sets: s.sets }), count: b.count + 1 }
+}
+
+@derive(Copy)
+struct Split { yes: bool, middle: u64, dim: i32 }
+
+/// `LightTree::should_split`
+priv fn should_split(mut b: Builder, node: u64, from: u64, to: u64) -> Split {
+    let n = to - from
+    if n < 2 {
+        if n == 1 {
+            b.nodes[node].measure = b.sources[from].measure
+            b.nodes[node].link = Link { sets: b.sources[from].sets }
+        }
+        return Split { yes: false, middle: from, dim: -1 }
+    }
+    let out = Split { yes: false, middle: (from + to) / 2, dim: -1 }
+    let box = NO_BOX
+    for i in from..to { box = box.with(b.sources[i].center) }
+    let extent = box.hi.sub(box.lo)
+    let max_extent = max3(extent)
+    let total: f32 = 0.0
+    let min_cost = FLT_MAX
+    for dim in 0u64..3 {
+        let buckets: [Bucket; 12] = [Bucket {}; 12]
+        let size = axis(extent, dim)
+        let inv = FLT_MAX
+        if size == 0.0 {
+            if dim != 0 { continue }
+            for i in from..to { buckets[0] = buckets[0].take(b.sources[i]) }
+        } else {
+            inv = 1.0 / size
+            for i in from..to {
+                let at = (12.0 * (axis(b.sources[i].center, dim) - axis(box.lo, dim)) * inv).to_i32()
+                let j = std.num.clamp(at, 0, 11).to_u64()
+                buckets[j] = buckets[j].take(b.sources[i])
+            }
+        }
+        let left: [Bucket; 12] = [Bucket {}; 12]
+        left[0] = buckets[0]
+        for i in 1u64..11 { left[i] = left[i - 1].join(buckets[i]) }
+        if dim == 0 {
+            b.nodes[node].measure = left[10].measure.add(buckets[11].measure)
+            b.nodes[node].link = left[10].link.add(buckets[11].link)
+            if is_zero3(extent) { break }
+            if size == 0.0 { continue }
+            total = b.nodes[node].measure.cost()
+            if total == 0.0 { break }
+        }
+        let right: [Bucket; 12] = [Bucket {}; 12]
+        right[10] = buckets[11]
+        for back in 0u64..10 { let i = 9 - back; right[i] = right[i + 1].join(buckets[i + 1]) }
+        let regular = max_extent * inv
+        for i in 0u64..11 {
+            let cost = regular * (left[i].measure.cost() + right[i].measure.cost())
+            if cost < total && cost < min_cost {
+                min_cost = cost
+                out.dim = dim.to_i32()
+                out.middle = from + left[i].count
+            }
+        }
+    }
+    out.yes = min_cost < total || n > TREE_LEAF_MAX
+    out
+}
+
+priv fn new_node(mut b: Builder, trail: u32) -> u64 {
+    b.nodes.push(Branch { measure: NO_MEASURE, link: Link {}, trail })
+    b.nodes.len() - 1
+}
+
+/// `LightTree::recursive_build` on a node that exists.
+priv fn build_branch(mut b: Builder, node: u64, from: u64, to: u64, trail: u32, depth: u32) {
+    let s = should_split(mut b, node, from, to)
+    if !s.yes {
+        if to > from { sort_leaf(mut b.sources, from, to) }
+        b.nodes[node].kind = NODE_LEAF
+        b.nodes[node].first = from.to_i32()
+        b.nodes[node].count = (to - from).to_i32()
+        return
+    }
+    if s.dim >= 0 { nth_element(mut b.sources, from, s.middle, to, s.dim.to_u64()) }
+    let left = new_node(mut b, trail)
+    b.nodes[node].left = left.to_i32()
+    build_branch(mut b, left, from, s.middle, trail, depth + 1)
+    let bit: u32 = if depth < 32 { 1u32 << depth } else { 0 }
+    let right = new_node(mut b, trail | bit)
+    b.nodes[node].right = right.to_i32()
+    build_branch(mut b, right, s.middle, to, trail | bit, depth + 1)
+}
+
+/// `LightTreeEmitter` of a triangle.
+priv fn triangle_source(k: Kernel, prim: u32, object: u32, to_world: bool) -> Source {
+    let ob = k.object(object)
+    let t = k.triangle_center(object, prim)
+    if to_world { t = Tri { a: ob.tfm.point(t.a), b: ob.tfm.point(t.b), c: ob.tfm.point(t.c) } }
+    let s = k.shaders[(k.tri_shader[prim.to_u64()] & SHADER_MASK).to_u64()]
+    let cone = Cone { axis: safe_normalize(t.a.sub(t.b)), theta_o: PI_2, theta_e: PI_2 }
+    if s.sampling is .Front | .Back {
+        cone.axis = safe_normalize(t.b.sub(t.a).cross(t.c.sub(t.a)))
+        if s.sampling is .Back { cone.axis = cone.axis.neg() }
+        if (to_world || ob.flag & OB_APPLIED != 0) && ob.flag & OB_NEGATIVE != 0 { cone.axis = cone.axis.neg() }
+        cone.theta_o = 0.0
+    }
+    Source {
+        root: -1, prim: prim.to_i32(), object, center: t.a.add(t.b).add(t.c).scale(1.0 / 3.0), sets: ob.light_set_membership,
+        measure: Measure { box: NO_BOX.with(t.a).with(t.b).with(t.c), cone, energy: triangle_area(t) * average3(abs3(s.emission)) },
+    }
+}
+
+/// `LightTreeEmitter` of a lamp.
+priv fn lamp_source(scene: Scene, k: Kernel, lamp: u32, l: KLight, background: f32) -> Source {
+    let ob: view Object = scene.objects[l.object.to_u64()]
+    let at: u64 = if ob.geometry is .Light(g) { g.to_u64() } else { 0 }
+    let light: view Light = scene.lights[at]
+    let tfm = ob.transform
+    let strength = light.strength
+    if !light.normalize { strength = strength.scale(light_area(light.shape, tfm)) }
+    let center = tfm.column(3)
+    let cone = Cone { axis: safe_normalize(tfm.column(2)).neg(), theta_o: 0.0, theta_e: 0.0 }
+    let box = NO_BOX
+    let emission = scene.shaders[light.shader.to_u64()].emission
+    match light.shape {
+        .Area { size_u, size_v, spread, .. } => {
+            cone.theta_e = spread * 0.5
+            let u = tfm.column(0).scale(0.5 * size_u)
+            let v = tfm.column(1).scale(0.5 * size_v)
+            box = box.with(center.add(u).add(v)).with(center.add(u).sub(v)).with(center.sub(u).add(v)).with(center.sub(u).sub(v))
+            strength = strength.scale(INV_PI)
+        },
+        .Point { radius, .. } => {
+            cone.theta_o = PI
+            cone.theta_e = PI_2
+            let r = v3(radius, radius, radius)
+            box = box.with(center.sub(r)).with(center.add(r))
+            strength = strength.scale(0.25 * INV_PI)
+        },
+        .Spot { radius, angle, .. } => {
+            let e = fmin(angle * 0.5, PI_2)
+            if (PI_2 - e).abs() < 0.000001 { e = PI_2 }
+            else { e = fast_atan(fast_tan(e) * fmax(len3(tfm.column(0)), len3(tfm.column(1))) / len3(tfm.column(2))) }
+            cone.theta_e = e
+            let r = v3(radius, radius, radius)
+            box = box.with(center.sub(r)).with(center.add(r))
+            strength = strength.scale(0.25 * INV_PI)
+        },
+        .Background { .. } => {
+            cone = Cone { axis: v3(0.0, 0.0, 1.0), theta_o: PI, theta_e: 0.0 }
+            strength = strength.scale(background * PI)
+        },
+        .Sun { angle } => { cone.theta_e = 0.5 * angle },
+    }
+    strength = strength.mul(emission)
+    Source {
+        root: -1, prim: -1 - lamp.to_i32(), object: l.object, center, sets: ob.light_set_membership,
+        measure: Measure { box, cone, energy: average3(abs3(strength)) },
+    }
+}
+
+priv fn glows(k: Kernel, prim: u32) -> bool { !(k.shaders[(k.tri_shader[prim.to_u64()] & SHADER_MASK).to_u64()].sampling is .None) }
+
+/// `LightTreeMeasure::transform`; `None` when the scale is not the same on all axes.
+priv fn Measure.moved(m: Measure, t: Affine) -> Option<Measure> {
+    let scale = t.uniform_scale() ?? -1.0
+    if scale < 0.0 { return .None }
+    .Some(Measure { box: m.box.moved(t), cone: Cone { axis: t.dir(m.cone.axis).scale(1.0 / scale.sqrt()), ..m.cone }, energy: m.energy * scale })
+}
+
+struct Flat { tree: LightTree, next: u64, instances: Map<u64, u64> }
+
+priv fn pack_node(b: Branch, left: i32, right: i32) -> TreeNode {
+    let inner = b.kind & (NODE_LEAF | NODE_DISTANT) == 0
+    TreeNode {
+        lo: b.measure.box.lo, hi: b.measure.box.hi, cone: b.measure.cone, energy: b.measure.energy, kind: b.kind, count: b.count,
+        first: b.first, left: if inner { left } else { -1 }, right: if inner { right } else { -1 }, reference: -1, trail: b.trail, skip: 0,
+    }
+}
+
+/// `light_tree_leaf_emitters_copy_and_flatten`
+priv fn flatten_emitters(scene: Scene, k: Kernel, mut b: Builder, node: Branch, mut f: Flat) {
+    for i in 0..std.num.max(node.count, 0) {
+        let at = (node.first + i).to_u64()
+        let s = b.sources[at]
+        let e = TreeEmitter { theta_o: s.measure.cone.theta_o, theta_e: s.measure.cone.theta_e, energy: s.measure.energy, prim: s.prim, object: s.object, trail: node.trail }
+        if s.root >= 0 {
+            e.mesh_object = s.object
+            e.object = NONE
+            e.prim = 0
+            f.tree.object_emitter[s.object.to_u64()] = at.to_u32()
+            // Instances of one mesh share the subtree that comes first in this walk.
+            let own = s.root.to_u64()
+            let target = if b.nodes[own].reference >= 0 { b.nodes[own].reference.to_u64() } else { own }
+            let known = f.instances.lookup(target)
+            if known is .None {
+                if own != target {
+                    let t = b.nodes[target]
+                    let o = b.nodes[own]
+                    b.nodes[own] = Branch { measure: o.measure, link: o.link, trail: o.trail, ..t }
+                    b.nodes[target].kind = NODE_INSTANCE
+                    b.nodes[target].reference = target.to_i32()
+                }
+                b.nodes[own].kind = b.nodes[own].kind & ~NODE_INSTANCE
+                b.nodes[own].reference = -1
+            }
+            let to = flatten(scene, k, mut b, own, mut f)
+            e.node = to.to_i32()
+            f.tree.nodes[to].trail = node.trail
+            if known is .Some(r) { f.tree.nodes[to].reference = r.to_i32() } else { f.instances.insert(target, to) }
+        } else if s.prim >= 0 {
+            let ob = k.object(s.object)
+            e.exclude = exclude_flags(scene.objects[s.object.to_u64()])
+            e.sampling = k.shaders[(k.tri_shader[s.prim.to_u64()] & SHADER_MASK).to_u64()].sampling
+            f.tree.triangle_emitter[(f.tree.triangle_offset[s.object.to_u64()] + s.prim.to_u32() - ob.prim_offset).to_u64()] = at.to_u32()
+        } else { f.tree.object_emitter[s.object.to_u64()] = at.to_u32() }
+        f.tree.emitters[at] = e
+    }
+}
+
+/// `light_tree_flatten`
+priv fn flatten(scene: Scene, k: Kernel, mut b: Builder, node: u64, mut f: Flat) -> u64 {
+    let at = f.next
+    f.next += 1
+    while f.tree.nodes.len() <= at { f.tree.nodes.push(NO_NODE) }
+    let n = b.nodes[node]
+    let left: i32 = -1
+    let right: i32 = -1
+    if n.kind & (NODE_LEAF | NODE_DISTANT) != 0 && n.kind & NODE_INSTANCE == 0 { flatten_emitters(scene, k, mut b, n, mut f) }
+    else if n.kind & NODE_INNER != 0 && n.kind & NODE_INSTANCE == 0 {
+        left = flatten(scene, k, mut b, n.left.to_u64(), mut f).to_i32()
+        right = flatten(scene, k, mut b, n.right.to_u64(), mut f).to_i32()
+    }
+    let packed = pack_node(n, left, right)
+    if n.kind & NODE_INSTANCE != 0 { packed.kind = NODE_INSTANCE }
+    f.tree.nodes[at] = packed
+    at
+}
+
+/// `light_tree_emitters_copy_and_flatten`: the emitters only, for trees made for light linking.
+priv fn flatten_only_emitters(scene: Scene, k: Kernel, mut b: Builder, node: u64, mut f: Flat) {
+    let n = b.nodes[node]
+    if n.kind & (NODE_LEAF | NODE_DISTANT) != 0 { flatten_emitters(scene, k, mut b, n, mut f); return }
+    flatten_only_emitters(scene, k, mut b, n.left.to_u64(), mut f)
+    flatten_only_emitters(scene, k, mut b, n.right.to_u64(), mut f)
+}
+
+@derive(Copy)
+struct Special { node: u64, measure: Measure }
+
+/// `light_tree_specialize_nodes_flatten`: the tree as one light linking set sees it.
+priv fn specialize(mut b: Builder, node: u64, mask: u64, depth: u32, mut f: Flat, can_share: bool) -> Special {
+    let n = b.nodes[node]
+    let made = Branch { measure: NO_MEASURE, link: Link {}, trail: n.trail }
+    let left: i32 = -1
+    let right: i32 = -1
+    let at = f.next
+    if depth == 0 && n.link.sets & mask == 0 {
+        f.next += 1
+        made.kind = NODE_LEAF
+        made.count = 0
+    } else if can_share && n.link.shareable && n.link.shared != -1 {
+        return Special { node: n.link.shared.to_u64(), measure: n.measure }
+    } else if n.kind & (NODE_LEAF | NODE_DISTANT) != 0 {
+        f.next += 1
+        let count: i32 = 0
+        for i in n.first..n.first + n.count {
+            if b.sources[i.to_u64()].sets & mask == 0 { continue }
+            if made.first == -1 { made.first = i }
+            count += 1
+            made.measure = made.measure.add(b.sources[i.to_u64()].measure)
+        }
+        made.count = count
+        made.kind = if n.kind & NODE_LEAF != 0 { NODE_LEAF } else { NODE_DISTANT }
+    } else {
+        let has_left = b.nodes[n.left.to_u64()].link.sets & mask != 0
+        let has_right = b.nodes[n.right.to_u64()].link.sets & mask != 0
+        if !has_left || !has_right {
+            let only = specialize(mut b, (if has_left { n.left } else { n.right }).to_u64(), mask, depth + 1, mut f, false)
+            f.tree.nodes[only.node].skip += 1
+            return only
+        }
+        f.next += 1
+        let l = specialize(mut b, n.left.to_u64(), mask, depth + 1, mut f, true)
+        let r = specialize(mut b, n.right.to_u64(), mask, depth + 1, mut f, true)
+        made.measure = l.measure.add(r.measure)
+        left = l.node.to_i32()
+        right = r.node.to_i32()
+    }
+    while f.tree.nodes.len() <= at { f.tree.nodes.push(NO_NODE) }
+    f.tree.nodes[at] = pack_node(made, left, right)
+    if n.link.shareable { b.nodes[node].link.shared = at.to_i32() }
+    Special { node: at, measure: made.measure }
+}
+
+/// `LightTree::build` and `LightManager::device_update_tree`. `background` is the world's average radiance.
+pub fn LightTree.build(scene: Scene, k: Kernel, lights: [KLight], background: f32) -> LightTree {
+    let local: Vec<Source> = []
+    let distant: Vec<Source> = []
+    let meshes: Vec<Source> = []
+    let receivers: u64 = 1
+    let n = k.objects.len()
+    let tree = LightTree { nodes: [], emitters: [], object_emitter: Vec.filled(n, 0), triangle_offset: Vec.filled(n, 0), triangle_emitter: [], roots: [] }
+    let shape_offset: Map<u32, u32> = Map.new()
+    let triangles: u32 = 0
+    for i in 0..lights.len() {
+        let l = lights[i]
+        if l.kind == LIGHT_AREA && is_portal_object(scene, l.object) { continue }
+        let s = lamp_source(scene, k, i.to_u32(), l, background)
+        if l.kind == LIGHT_SUN || l.kind == LIGHT_BACKGROUND { distant.push(s) } else { local.push(s) }
+    }
+    for i in 0..n {
+        let ob = k.objects[i]
+        if ob.kind == PRIM_LAMP { continue }
+        receivers |= 1u64 << ob.receiver_light_set.to_u64()
+        if !mesh_shines(scene, k, i) { continue }
+        let b = k.bvh.object_bounds[i]
+        meshes.push(Source { root: -1, prim: 0, object: i.to_u32(), center: b.lo.add(b.hi).scale(0.5), sets: ob.light_set_membership, measure: NO_MEASURE })
+        if shape_offset.lookup(ob.shape) is .Some(at) { tree.triangle_offset[i] = at } else {
+            shape_offset.insert(ob.shape, triangles)
+            tree.triangle_offset[i] = triangles
+            triangles += ob.num_prims
+        }
+    }
+    if local.is_empty() && distant.is_empty() && meshes.is_empty() { return LightTree.empty() }
+    tree.triangle_emitter = Vec.filled(triangles.to_u64(), 0)
+    let b = Builder { nodes: [], sources: [] }
+    // One subtree for each mesh; other objects with that mesh refer to it.
+    let unique: Map<u32, u64> = Map.new()
+    let spans: Vec<(u64, u64, u64)> = []
+    for i in 0..meshes.len() {
+        let ob = k.object(meshes[i].object)
+        let node = new_node(mut b, 0)
+        meshes[i].root = node.to_i32()
+        if unique.lookup(ob.shape) is .Some(first) {
+            b.nodes[node].kind = NODE_INSTANCE
+            b.nodes[node].reference = first.to_i32()
+            continue
+        }
+        unique.insert(ob.shape, node)
+        let from = b.sources.len()
+        for prim in ob.prim_offset..ob.prim_offset + ob.num_prims {
+            if glows(k, prim) { b.sources.push(triangle_source(k, prim, meshes[i].object, false)) }
+        }
+        spans.push((node, from, b.sources.len()))
+    }
+    for s in spans {
+        build_branch(mut b, s.0, s.1, s.2, 0, 0)
+    }
+    for i in 0..meshes.len() {
+        let ob = k.object(meshes[i].object)
+        let own = meshes[i].root.to_u64()
+        let from = if b.nodes[own].reference >= 0 { b.nodes[own].reference.to_u64() } else { own }
+        let m = b.nodes[from].measure
+        if ob.flag & OB_APPLIED == 0 {
+            if m.moved(ob.tfm) is .Some(w) { m = w } else {
+                m = NO_MEASURE
+                for prim in ob.prim_offset..ob.prim_offset + ob.num_prims {
+                    if glows(k, prim) { m = m.add(triangle_source(k, prim, meshes[i].object, true).measure) }
+                }
+            }
+        }
+        meshes[i].measure = m
+    }
+    for m in meshes { b.nodes[m.root.to_u64()].measure = m.measure }
+    let from = b.sources.len()
+    b.sources.append_copy(local)
+    b.sources.append_copy(meshes)
+    let to = b.sources.len()
+    let root = new_node(mut b, 0)
+    let left = new_node(mut b, 0)
+    build_branch(mut b, left, from, to, 0, 1)
+    let right = new_node(mut b, 1)
+    let measure = NO_MEASURE
+    let link = Link {}
+    for s in distant {
+        measure = measure.add(s.measure)
+        link = link.add(Link { sets: s.sets })
+    }
+    sort_leaf(mut distant, 0, distant.len())
+    b.nodes[right].measure = measure
+    b.nodes[right].link = link
+    b.nodes[right].kind = NODE_DISTANT
+    b.nodes[right].first = to.to_i32()
+    b.nodes[right].count = distant.len().to_i32()
+    b.sources.append_copy(distant)
+    b.nodes[root].left = left.to_i32()
+    b.nodes[root].right = right.to_i32()
+    b.nodes[root].measure = b.nodes[left].measure.add(measure)
+    b.nodes[root].link = b.nodes[left].link.add(link)
+    b.nodes[root].link.shareable = false
+    tree.emitters = Vec.filled(b.sources.len(), TreeEmitter { theta_o: 0.0, theta_e: 0.0, energy: 0.0, prim: 0, object: NONE })
+    let f = Flat { tree: move tree, next: 0, instances: Map.new() }
+    if receivers == 1 {
+        let _ = flatten(scene, k, mut b, root, mut f)
+        f.tree.roots = [0]
+        return f.tree
+    }
+    flatten_only_emitters(scene, k, mut b, root, mut f)
+    f.tree.roots = Vec.filled(64, 0)
+    for set in 0u64..64 {
+        if (receivers >> set) & 1 == 0 { continue }
+        f.tree.roots[set] = specialize(mut b, root, 1u64 << set, 0, mut f, true).node.to_u32()
+    }
+    f.tree
+}
+
+priv fn is_portal_object(scene: Scene, object: u32) -> bool {
+    if scene.objects[object.to_u64()].geometry is .Light(g) { is_portal(scene.lights[g.to_u64()]) } else { false }
+}
