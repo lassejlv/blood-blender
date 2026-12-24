@@ -74,6 +74,20 @@ falloffs or tablet response supply initialized `pixels.curve.Mapping`s in
 `sculpt.stroke.Curves`. `sculpt.stroke.symmetry` returns mirror and radial
 passes. The X, Y and Z mirror bits are 1, 2 and 4.
 
+`paintcurve.new`, `paintcurve.add_point`, `paintcurve.select` and
+`paintcurve.delete_point` edit the current curve. `paintcurve.draw` projects
+the curve through `projection` and accepts the same `settings` as a stroke.
+Supply the view's `width`, `height` and object-to-clip `matrix`; screen
+coordinates are measured from the bottom left. The window can edit the
+handles with `paint_curve` and `save_curve`. `curve_dabs` exposes the resampled
+points to other painting modes without requiring an object.
+
+Palettes, stencils and the current paint curve are saved as scene properties
+for undo; they are not standalone `.blend` data-blocks. Set the current
+`brush.color` before `palette.color_add`. `palette.extract_from_image`
+accepts `image_name` and `pixels` (sRGB triples). For `brush.stencil_fit_image_aspect`
+use `set_stencil` to provide the image aspect, texture scale and repeats.
+
 ## Verification
 
 Run `tools/parity/parity --from pkg/sculpt`. The brush oracle uses Blender
