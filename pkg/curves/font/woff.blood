@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// After FreeType 2.13.3: sfnt/sfwoff.c, sfnt/sfwoff2.c, sfnt/woff2tags.c
+
+namespace curves.font
+
+const MOST_BYTES: u64 = 256 << 20
+
+/// The tables that WOFF2 names by number.
+const KNOWN_TAGS: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+
+/// `sfnt/sfwoff.c`: every table packed with zlib on its own.
+priv fn unpack_woff(d: [u8], mut f: Sfnt) fails { FontError } {
+    for i in 0..u16_at(d, 12) {
+        let e = 44 + i * 20
+        let from = u32_at(d, e + 4)
+        let packed = u32_at(d, e + 8)
+        let len = u32_at(d, e + 12)
+        if from + packed > d.len() || len > MOST_BYTES { fail .Broken("a table of the WOFF font is cut off") }
+        let at = f.data.len()
+        if packed == len {
+            f.data.push_bytes(d[from..from + packed])
+        } else {
+            let options = std.compress.deflate.Options { max_out: len, ..std.compress.deflate.Options {} }
+            let out = std.compress.deflate.inflate_zlib(d[from..from + packed], options) catch { _ => fail .Broken("a table of the WOFF font does not unpack") }
+            if out.len() != len { fail .Broken("a table of the WOFF font has another size than it says") }
+            f.data.push_bytes(out)
+        }
+        f.tables.push(TableEntry { tag: u32_at(d, e).to_u32(), table: Table { at, len } })
+    }
+}
+
+/// `ReadBase128`
+priv fn base128(d: [u8], mut at: u64) -> u64 fails { FontError } {
+    let v: u64 = 0
+    for i in 0..5u64 {
+        let b = u8_at(d, at)
+        at += 1
+        if (i == 0 && b == 0x80) || v & 0xfe00_0000 != 0 { break }
+        v = (v << 7) | (b & 0x7f)
+        if b & 0x80 == 0 { return v }
+    }
+    fail .Broken("a number in the WOFF2 font")
+}
+
+/// `Read255UShort`
+priv fn ushort255(d: [u8], mut at: u64) -> u64 {
+    let b = u8_at(d, at)
+    at += 1
+    if b == 253 {
+        at += 2
+        return u16_at(d, at - 2)
+    }
+    if b < 253 { return b }
+    at += 1
+    u8_at(d, at - 1) + (if b == 255 { 253 } else { 506 })
+}
+
+struct Packed { tag: u32, transformed: bool, at: u64, len: u64 }
+
+/// All tables in one Brotli stream, with outlines and widths stored in a way that packs better.
+priv fn unpack_woff2(d: [u8], mut f: Sfnt) fails { FontError } {
+    if u32_at(d, 4).to_u32() == tag("ttcf") { fail .Unsupported("a WOFF2 collection of fonts") }
+    let count = u16_at(d, 12)
+    let packed_len = u32_at(d, 20)
+    let at: u64 = 48
+    let list: Vec<Packed> = []
+    let total: u64 = 0
+    for _ in 0..count {
+        let flags = u8_at(d, at)
+        at += 1
+        let name: u32 = 0
+        let known = flags & 0x3f
+        if known == 0x3f {
+            name = u32_at(d, at).to_u32()
+            at += 4
+        } else {
+            let tags: [u8] = KNOWN_TAGS
+            name = tag(tags[known * 4..known * 4 + 4])
+        }
+        let version = flags >> 6
+        let outlines = name == tag("glyf") || name == tag("loca")
+        let transformed = if outlines { version == 0 } else { version != 0 }
+        let len = base128(d, mut at)?
+        if transformed { len = base128(d, mut at)? }
+        list.push(Packed { tag: name, transformed, at: total, len })
+        total += len
+    }
+    if at + packed_len > d.len() || total > MOST_BYTES { fail .Broken("the WOFF2 font is cut off") }
+    let raw = brotli.decompress(d[at..at + packed_len], total) catch { _ => fail .Broken("the WOFF2 font does not unpack") }
+    if raw.len() != total { fail .Broken("the WOFF2 font has another size than it says") }
+    let x_mins: Vec<i64> = []
+    let long_metrics: u64 = 0
+    for p in list { if p.tag == tag("hhea") && p.len >= 36 { long_metrics = u16_at(raw, p.at + 34) } }
+    f.data = Vec.with_capacity(total + total / 2)
+    for p in list {
+        let bytes: [u8] = raw.view_of()[p.at..p.at + p.len]
+        if p.transformed && p.tag == tag("loca") { continue }
+        let from = f.data.len()
+        if p.transformed && p.tag == tag("glyf") {
+            let loca = rebuild_glyf(bytes, mut f.data, mut x_mins)?
+            f.tables.push(TableEntry { tag: p.tag, table: Table { at: from, len: f.data.len() - from } })
+            let to = f.data.len()
+            for v in loca { push32(mut f.data, v) }
+            f.loca_long = true
+            f.tables.push(TableEntry { tag: tag("loca"), table: Table { at: to, len: f.data.len() - to } })
+            continue
+        }
+        if p.transformed && p.tag == tag("hmtx") {
+            rebuild_hmtx(bytes, long_metrics, x_mins, mut f.data)?
+        } else if p.transformed {
+            fail .Unsupported("a WOFF2 table stored in an unknown way")
+        } else {
+            f.data.push_bytes(bytes)
+        }
+        f.tables.push(TableEntry { tag: p.tag, table: Table { at: from, len: f.data.len() - from } })
+    }
+}
+
+@inline(always)
+priv fn push16(mut out: Vec<u8>, v: i64) {
+    out.push((v >> 8).to_u8())
+    out.push(v.to_u8())
+}
+
+priv fn push32(mut out: Vec<u8>, v: u64) {
+    push16(mut out, (v >> 16).to_i64())
+    push16(mut out, v.to_i64())
+}
+
+/// `reconstruct_hmtx`
+priv fn rebuild_hmtx(d: [u8], long: u64, x_mins: [i64], mut out: Vec<u8>) fails { FontError } {
+    let flags = u8_at(d, 0)
+    let glyphs = x_mins.len()
+    if long == 0 || long > glyphs || flags & 0xfc != 0 { fail .Broken("the widths of the WOFF2 font") }
+    let at = 1 + long * 2
+    for g in 0..glyphs {
+        if g < long { push16(mut out, i16_at(d, 1 + g * 2)) }
+        let omitted = if g < long { flags & 1 != 0 } else { flags & 2 != 0 }
+        if omitted {
+            push16(mut out, x_mins[g])
+        } else {
+            push16(mut out, i16_at(d, at))
+            at += 2
+        }
+    }
+}
+
+/// `with_sign`
+@inline(always)
+priv fn signed(flag: u64, v: u64) -> i64 { if flag & 1 == 1 { v.to_i64() } else { -v.to_i64() } }
+
+/// `triplet_decode` of one point: the step to it.
+@inline(always)
+priv fn triplet(d: [u8], mut at: u64, flag: u64) -> (i64, i64) {
+    let b0 = u8_at(d, at)
+    if flag < 10 {
+        at += 1
+        return (0, signed(flag, ((flag & 14) << 7) + b0))
+    }
+    if flag < 20 {
+        at += 1
+        return (signed(flag, (((flag - 10) & 14) << 7) + b0), 0)
+    }
+    if flag < 84 {
+        at += 1
+        let k = flag - 20
+        return (signed(flag, 1 + (k & 0x30) + (b0 >> 4)), signed(flag >> 1, 1 + ((k & 0x0c) << 2) + (b0 & 0x0f)))
+    }
+    let b1 = u8_at(d, at + 1)
+    if flag < 120 {
+        at += 2
+        let k = flag - 84
+        return (signed(flag, 1 + ((k / 12) << 8) + b0), signed(flag >> 1, 1 + (((k % 12) >> 2) << 8) + b1))
+    }
+    let b2 = u8_at(d, at + 2)
+    if flag < 124 {
+        at += 3
+        return (signed(flag, (b0 << 4) + (b1 >> 4)), signed(flag >> 1, ((b1 & 0x0f) << 8) + b2))
+    }
+    at += 4
+    (signed(flag, (b0 << 8) + b1), signed(flag >> 1, (b2 << 8) + u8_at(d, at - 1)))
+}
+
+/// `reconstruct_glyf`: writes a `glyf` table without instructions and gives the offsets for `loca`.
+priv fn rebuild_glyf(d: [u8], mut out: Vec<u8>, mut x_mins: Vec<i64>) -> Vec<u64> fails { FontError } {
+    let glyphs = u16_at(d, 4)
+    let base = out.len()
+    // contours, points, flags, steps, composites, boxes, instructions
+    let s: [u64; 7] = [0; 7]
+    let from: u64 = 36
+    for i in 0..7u64 {
+        s[i] = from
+        from += u32_at(d, 8 + i * 4)
+    }
+    if from > d.len() { fail .Broken("the outlines of the WOFF2 font are cut off") }
+    let bitmap = s[5]
+    s[5] += ((glyphs + 31) >> 5) << 2
+    let loca: Vec<u64> = Vec.with_capacity(glyphs + 1)
+    let ends: Vec<u64> = []
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    let on: Vec<u8> = []
+    for g in 0..glyphs {
+        loca.push(out.len() - base)
+        let has_box = u8_at(d, bitmap + (g >> 3)) & (0x80u64 >> (g & 7)) != 0
+        let contours = u16_at(d, s[0])
+        s[0] += 2
+        if contours == 0 {
+            x_mins.push(0)
+            continue
+        }
+        if contours == 0xffff {
+            if !has_box { fail .Broken("a glyph of the WOFF2 font has no box") }
+            x_mins.push(i16_at(d, s[5]))
+            let at = s[4]
+            let instructions = false
+            loop {
+                let flags = u16_at(d, at)
+                if flags & 0x100 != 0 { instructions = true }
+                at += 4 + (if flags & 1 != 0 { 4 } else { 2 })
+                at += if flags & 0x08 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 }
+                if flags & 0x20 == 0 { break }
+                if at > d.len() { fail .Broken("a glyph of the WOFF2 font is cut off") }
+            }
+            if at > d.len() || s[5] + 8 > d.len() { fail .Broken("a glyph of the WOFF2 font is cut off") }
+            push16(mut out, -1)
+            out.push_bytes(d[s[5]..s[5] + 8])
+            out.push_bytes(d[s[4]..at])
+            if instructions { let _ = ushort255(d, mut s[3]) }
+            s[5] += 8
+            s[4] = at
+        } else {
+            ends.clear()
+            xs.clear()
+            ys.clear()
+            on.clear()
+            let n: u64 = 0
+            for _ in 0..contours {
+                n += ushort255(d, mut s[1])
+                ends.push(n)
+            }
+            if n > 0xffff || s[2] + n > d.len() { fail .Broken("a glyph of the WOFF2 font has too many points") }
+            let x: i64 = 0
+            let y: i64 = 0
+            for i in 0..n {
+                let flag = d[s[2] + i].to_u64()
+                let step = triplet(d, mut s[3], flag & 0x7f)
+                x += step.0
+                y += step.1
+                xs.push(step.0)
+                ys.push(step.1)
+                on.push(if flag >> 7 == 0 { 1 } else { 0 })
+            }
+            s[2] += n
+            let _ = ushort255(d, mut s[3])
+            push16(mut out, contours.to_i64())
+            if has_box {
+                if s[5] + 8 > d.len() { fail .Broken("a glyph of the WOFF2 font is cut off") }
+                x_mins.push(i16_at(d, s[5]))
+                out.push_bytes(d[s[5]..s[5] + 8])
+                s[5] += 8
+            } else {
+                let least: i64 = 0
+                let px: i64 = 0
+                for i in 0..n {
+                    px += xs[i]
+                    least = if i == 0 { px } else { std.num.min(least, px) }
+                }
+                x_mins.push(least)
+                push16(mut out, least)
+                // nothing here reads the other three sides
+                for _ in 0..3u64 { push16(mut out, 0) }
+            }
+            for e in ends { push16(mut out, e.to_i64() - 1) }
+            push16(mut out, 0)
+            out.push_bytes(on)
+            for v in xs { push16(mut out, v) }
+            for v in ys { push16(mut out, v) }
+        }
+        while (out.len() - base) % 4 != 0 { out.push(0) }
+    }
+    loca.push(out.len() - base)
+    loca
+}
