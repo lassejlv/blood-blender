@@ -67,6 +67,28 @@ echo "Metal: $device" | tee "$proof/device.txt"
 if [[ $device != none ]]; then
     export VIEWPORT_GPU_TEST=1
     export VIEWPORT_GPU_OUTPUT="$proof/offscreen.png"
+    # Compile every module independently so the log includes all diagnostics,
+    # even when the first invalid module stops construction of the renderer.
+    xcrun swift - pkg/viewport/shaders/msl/*.inc <<'SWIFT'
+import Metal
+import Foundation
+let device = MTLCreateSystemDefaultDevice()!
+let options = MTLCompileOptions()
+options.languageVersion = .version2_3
+var failed = false
+for path in CommandLine.arguments.dropFirst() {
+    print(path)
+    do {
+        let source = try String(contentsOfFile: path, encoding: .utf8)
+        let library = try device.makeLibrary(source: source, options: options)
+        print(library.functionNames.sorted())
+    } catch {
+        failed = true
+        print(error.localizedDescription)
+    }
+}
+if failed { exit(1) }
+SWIFT
 fi
 blood test pkg/viewport --show-output
 if [[ $device == none ]]; then

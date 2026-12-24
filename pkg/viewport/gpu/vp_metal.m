@@ -3,6 +3,8 @@
 // vp_gpu.h over Apple's Objective-C Metal API. All scene and pass decisions stay in Blood.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "vp_gpu.h"
 #include "vp_shaders.h"
@@ -69,6 +71,7 @@ static uint64_t keep(id value) { return (uintptr_t)(__bridge_retained void *)val
 static void drop(uint64_t handle) { (void)(__bridge_transfer id)(void *)(uintptr_t)handle; }
 
 static void note(VPGpu *g, NSString *message) {
+    if (getenv("VIEWPORT_GPU_TEST")) fprintf(stderr, "viewport Metal: %s\n", message.UTF8String);
     if (!g->error) g->error = message;
 }
 
@@ -288,7 +291,10 @@ uint64_t vp_shader_new(uint64_t h, uint32_t index) {
         NSError *error = nil;
         NSString *source = [NSString stringWithUTF8String:msl_shaders[index].source];
         s->library = [g->device newLibraryWithSource:source options:options error:&error];
-        if (!s->library) { note(g, error.localizedDescription ?: @"Metal shader compilation failed"); return 0; }
+        if (!s->library) {
+            note(g, [NSString stringWithFormat:@"shader %u: %@", index, error.localizedDescription]);
+            return 0;
+        }
         return keep(s);
     }
 }
@@ -360,7 +366,10 @@ uint64_t vp_pipeline_new(uint64_t h, uint64_t shader, const uint8_t *vs, size_t 
         }
         NSError *error = nil;
         p->state = [g->device newRenderPipelineStateWithDescriptor:pd error:&error];
-        if (!p->state) { note(g, error.localizedDescription ?: @"Metal pipeline creation failed"); return 0; }
+        if (!p->state) {
+            note(g, [NSString stringWithFormat:@"%@/%@: %@", pd.vertexFunction.name, pd.fragmentFunction.name, error.localizedDescription]);
+            return 0;
+        }
         return keep(p);
     }
 }
