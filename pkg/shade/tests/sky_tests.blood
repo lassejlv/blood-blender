@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// In the namespace of the package: a full image takes seconds in an unoptimised build, so most
+// settings only compute the pixels that their directions look at.
+namespace shade
+
+priv fn sky_check_params(t: shade.fixture.Table, r: u64) -> SkyParams {
+    SkyParams {
+        sky_type: match t.i(r, 0) { 0 => .SingleScattering, 1 => .MultipleScattering, 2 => .Preetham, _ => .HosekWilkie }
+        sun_disc: t.f(r, 1) != 0.0
+        sun_size: t.f(r, 2)
+        sun_intensity: t.f(r, 3)
+        sun_elevation: t.f(r, 4)
+        sun_rotation: t.f(r, 5)
+        altitude: t.f(r, 6)
+        air_density: t.f(r, 7)
+        aerosol_density: t.f(r, 8)
+        ozone_density: t.f(r, 9)
+        sun_direction: t.v3(r, 10)
+        turbidity: t.f(r, 13)
+        ground_albedo: t.f(r, 14)
+    }
+}
+
+/// `Sky.new` with an image that is right only where the directions of rows `from..to` look.
+priv fn sky_check_partial(p: SkyParams, mut lut: Sky2Lut, t: shade.fixture.Table, from: u64, to: u64) -> Sky needs { std.tasks.Tasks } {
+    let s = sky_start(p)
+    let air = SkyAir { air: p.air_density, aerosol: p.aerosol_density, ozone: p.ozone_density }
+    let single = p.sky_type is .SingleScattering
+    if !single && (lut.data.is_empty() || lut.air != air) {
+        lut.data = Vec.filled(SKY2_LUT_X * SKY2_LUT_Y * 4, 0.0)
+        lut.air = air
+        let all = lut.data.slice_mut(0, SKY2_LUT_X * SKY2_LUT_Y * 4)
+        sky_fill_parallel(mut all, SKY2_LUT_X * 4, .Transmittance { air })
+    }
+    let sun1 = sky_geo_direction(s.sun_elevation, 0.0)
+    let sun2 = sky2_sun_direction(sky_cos(PI_2 - s.sun_elevation))
+    for r in from..to {
+        let d = t.v3(r, 1)
+        let q = sky_texel(std.f32.atan2(d.y, d.x), PI_2 - safe_acosf(d.z), s.sun_rotation)
+        for x in [q.x0, q.x1] {
+            let left = std.num.min(x, SKY_WIDTH - 1 - x)
+            for y in [q.y0, q.y1] {
+                let row = if single { std.num.max(y, SKY_HEIGHT / 2) } else { y }
+                let c = if single { sky1_pixel(left, row, sun1, sky1_origin(p.altitude), air) }
+                    else { sky2_pixel(left, row, lut, sun2, sky2_origin(p.altitude)) }
+                let pixels = s.image.slice_mut(row * SKY_WIDTH * 4, (row + 1) * SKY_WIDTH * 4)
+                sky_put_mirrored(mut pixels, left, c)
+            }
+        }
+    }
+    if single {
+        let all = s.image.slice_mut(0, SKY_IMAGE)
+        sky1_fade_down(mut all)
+    }
+    s
+}
+
+/// The rows of one setting are neighbours.
+priv fn sky_check_end(t: shade.fixture.Table, from: u64) -> u64 {
+    let r = from
+    while r < t.rows && t.i(r, 0) == t.i(from, 0) { r += 1 }
+    r
+}
+
+test "scattering skies match Blender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let settings = shade.fixture.load("sky_params")?
+        let t = shade.fixture.load("sky_nishita")?
+        let sky = shade.fixture.Diff.new(3e-6)
+        // The limb darkening is a square root that falls to 0 at the rim: the last bit of a direction
+        // grows there.
+        let disc = shade.fixture.Diff.new(4e-5)
+        let lut = Sky2Lut { data: [], air: SkyAir { air: 0.0, aerosol: 0.0, ozone: 0.0 } }
+        let r: u64 = 0
+        while r < t.rows {
+            let to = sky_check_end(t, r)
+            let s = sky_check_partial(sky_check_params(settings, t.i(r, 0).to_u32().to_u64()), mut lut, t, r, to)
+            while r < to {
+                let d = t.v3(r, 1)
+                let on_disc = s.sun() is .Some(sun) && precise_angle(d, sun.dir) <= sun.half_angle
+                if on_disc { disc.v3(r, s.eval(d), t.v3(r, 4)) } else { sky.v3(r, s.eval(d), t.v3(r, 4)) }
+                r += 1
+            }
+        }
+        let a = sky.ok("sky", 0)
+        assert disc.ok("sun disc", 0) && a
+    }
+}
+
+test "Preetham and Hosek-Wilkie match Blender" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let settings = shade.fixture.load("sky_params")?
+        let t = shade.fixture.load("sky_analytic")?
+        let d = shade.fixture.Diff.new(1e-5)
+        let r: u64 = 0
+        while r < t.rows {
+            let to = sky_check_end(t, r)
+            let s = Sky.new(sky_check_params(settings, t.i(r, 0).to_u32().to_u64()))
+            assert s.sun() is .None
+            while r < to {
+                d.v3(r, s.eval(t.v3(r, 1)), t.v3(r, 4))
+                r += 1
+            }
+        }
+        assert d.ok("analytic skies", 0)
+    }
+}
+
+test "a whole sky matches Blender, with threads and without" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let settings = shade.fixture.load("sky_params")?
+        let t = shade.fixture.load("sky_nishita")?
+        let d = shade.fixture.Diff.new(2e-5)
+        let r: u64 = 0
+        while r < t.rows {
+            let to = sky_check_end(t, r)
+            let i = t.i(r, 0).to_u32().to_u64()
+            let p = sky_check_params(settings, i)
+            if i == 0 || i == 32 {
+                let s = Sky.new(p)
+                assert s.image == Sky.new_serial(p).image
+                let before = std.perf.heap_allocs()
+                for k in r..to { d.v3(k, s.eval(t.v3(k, 1)), t.v3(k, 4)) }
+                assert std.perf.heap_allocs() == before
+            }
+            r = to
+        }
+        assert d.ok("whole sky", 0)
+    }
+}
+
+priv fn sky_check_kernel_params(t: shade.fixture.Table, r: u64) -> SkyParams {
+    SkyParams {
+        sky_type: if t.f(r, 0) != 0.0 { .MultipleScattering } else { .SingleScattering }
+        sun_size: t.f(r, 1)
+        sun_intensity: t.f(r, 2)
+        sun_elevation: t.f(r, 3)
+        sun_rotation: t.f(r, 4)
+        altitude: t.f(r, 5)
+        air_density: t.f(r, 6)
+        aerosol_density: t.f(r, 7)
+        ozone_density: t.f(r, 8)
+    }
+}
+
+test "the sun and its sampling match the Cycles kernel" {
+    provide { std.sys.Host } {
+        let t = shade.fixture.load("sky_sun")?
+        let sun = shade.fixture.Diff.new(1e-7)
+        let average = shade.fixture.Diff.new(2e-7)
+        let sampled = shade.fixture.Diff.new(2e-7)
+        for r in 0..t.rows {
+            let .Some(s) = sky_start(sky_check_kernel_params(t, r)).sun() else { fail std.NotFound {} }
+            sun.v3(r, s.dir, t.v3(r, 9))
+            sun.f(r, s.half_angle, t.f(r, 12))
+            average.f(r, s.average_radiance, t.f(r, 13))
+            let w = s.sample(v2(t.f(r, 14), t.f(r, 15)))
+            sampled.v3(r, w.wo, t.v3(r, 16))
+            sampled.f(r, w.pdf, t.f(r, 19))
+            sampled.f(r, s.pdf(t.v3(r, 20)), t.f(r, 23))
+        }
+        let a = sun.ok("sun", 0)
+        let b = average.ok("sun average radiance", 0)
+        assert sampled.ok("sun sampling", 0) && a && b
+    }
+}
+
+test "exact directions match the Cycles kernel, with the sun and without" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let settings = shade.fixture.load("sky_sun")?
+        let t = shade.fixture.load("sky_exact")?
+        let with_sun = shade.fixture.Diff.new(1e-6)
+        let without = shade.fixture.Diff.new(1e-6)
+        let lut = Sky2Lut { data: [], air: SkyAir { air: 0.0, aerosol: 0.0, ozone: 0.0 } }
+        let r: u64 = 0
+        while r < t.rows {
+            let to = sky_check_end(t, r)
+            let s = sky_check_partial(sky_check_kernel_params(settings, t.i(r, 0).to_u32().to_u64()), mut lut, t, r, to)
+            while r < to {
+                with_sun.v3(r, s.eval(t.v3(r, 1)), t.v3(r, 4))
+                without.v3(r, s.eval_without_sun(t.v3(r, 1)), t.v3(r, 7))
+                r += 1
+            }
+        }
+        let a = with_sun.ok("exact directions", 0)
+        assert without.ok("without the sun", 0) && a
+    }
+}
