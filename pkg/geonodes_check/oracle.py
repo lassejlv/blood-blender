@@ -129,6 +129,11 @@ def fill_strokes(owner, spec, key, add):
     add([b - a for a, b in zip(offsets, offsets[1:])])
     at = owner.attributes.get("position") or owner.attributes.new("position", "FLOAT_VECTOR", "POINT")
     at.data.foreach_set("vector", spec[key])
+    kinds = (spec.get("attributes") or {}).get("curve_type")
+    if kinds and hasattr(owner, "set_types"):  # Blender counts the curves of every type, and crashes when only the attribute says so.
+        for i, kind in enumerate(kinds["data"]):
+            owner.set_types(type=("CATMULL_ROM", "POLY", "BEZIER", "NURBS")[kind], indices=[i])
+        spec = {**spec, "attributes": {k: v for k, v in spec["attributes"].items() if k != "curve_type"}}
     add_attributes(owner, spec)
 
 
@@ -186,6 +191,8 @@ def geometry_socket(tree, spec):
             drawing = data.layers.new(layer["name"]).frames.new(1).drawing
             fill_strokes(drawing, layer, "strokes", drawing.add_strokes)
         add_attributes(data, spec)
+    for name in spec.get("materials", ()):
+        data.materials.append(data_block("MATERIAL", name))
     info = tree.nodes.new("GeometryNodeObjectInfo")
     info.inputs["Object"].default_value = drivers.add_object("input", data)
     return info.outputs["Geometry"]
