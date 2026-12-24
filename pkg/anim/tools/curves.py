@@ -262,8 +262,8 @@ for n in range(60):
         bag.fcurves.remove(old)
     fc = bag.fcurves.new("location", index=0)
     fc.auto_smoothing = random.choice(["NONE", "CONT_ACCEL"])
-    kind = ["clean", "bake_keys", "bake", "samples", "delete"][n % 5]
-    fill(fc, random.randint(2, 9), gap=(0.7, 9), interp=["BEZIER"])
+    kind = ["clean", "bake_keys", "bake", "samples", "delete", "snap"][n % 6]
+    fill(fc, random.randint(2, 9), gap=(0.1, 0.8) if kind == "snap" else (0.7, 9), interp=["BEZIER"])
     fc.update()
     if kind == "clean":
         for i, k in enumerate(fc.keyframe_points):
@@ -293,6 +293,8 @@ for n in range(60):
         fc = bag.fcurves[0]
         ops.append({"kind": "to_keys", "smooth": fc.auto_smoothing == "CONT_ACCEL", "before": before, "args": [], "after": keys(fc)})
         continue
+    elif kind == "snap":
+        run(bpy.ops.graph.snap, type="NEAREST_FRAME")
     elif kind == "delete":
         run(bpy.ops.graph.delete, confirm=False)
     after = keys(bag.fcurves[0]) if len(bag.fcurves) else []
