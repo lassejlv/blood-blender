@@ -2,6 +2,7 @@
 """Runs an operator in edit mode in the real Blender: the operator driver of tools/parity, plus the
 selection, modifiers and material slots on the subject, and the meshes of all other objects."""
 import bpy
+import numpy
 
 import drivers
 import items
@@ -25,6 +26,12 @@ def edit(case, w):
     finally:
         drivers.add_object = plain
     ob = bpy.data.objects["subject"]
+    normals = ob.data.attributes.get("custom_normal")
+    if normals:
+        steps = numpy.zeros(2 * len(normals.data), numpy.int32)
+        normals.data.foreach_get("value", steps)
+        # As parts of the whole range, so that a tolerance means the same as for positions.
+        answer["out"]["mesh"]["attributes"]["custom_normal"]["data"] = w.array(steps / 32767.0, "f32")
     start = items.make_mesh(case["mesh"], "start")
     answer["changed"] = not drivers.same(start, ob.data) or not topology(start, ob.data)
     for other in sorted(bpy.context.scene.objects, key=lambda o: o.name):
