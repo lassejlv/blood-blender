@@ -21,7 +21,7 @@ NODES = (
     "BrightContrast HueSaturation Invert RGBToBW RGB Wavelength Normal Fresnel LayerWeight "
     "NewGeometry CameraData LightPath ObjectInfo TexCoord UVMap Mapping CombineColor SeparateColor "
     "Bump Wireframe LightFalloff VolumeAbsorption VolumeScatter VolumeCoefficients VolumePrincipled "
-    "TexImage TexEnvironment"
+    "TexImage TexEnvironment AmbientOcclusion Bevel"
 ).split()
 
 TEXELS = [
@@ -40,7 +40,10 @@ def setup(kind):
         bpy.context.view_layer.update()
         return s.world
     volume = kind.startswith("Volume")
-    plane = x.add("cube" if volume else "plane", x.diffuse((0.4, 0.25, 0.15)), size=1.75)
+    probe = kind in {"AmbientOcclusion", "Bevel"}
+    plane = x.add("cube" if volume or probe else "plane", x.diffuse((0.4, 0.25, 0.15)), size=1.75)
+    if probe:
+        x.add("cube", x.diffuse((0.0, 0.0, 0.0)), at=(-0.31, 0.24, 1.12), size=0.44)
     if kind == "TexImage":
         for v in plane.data.vertices:
             v.co.z = 0.5 * v.co.x - 0.3 * v.co.y
@@ -75,6 +78,11 @@ def configure(owner, kind, props, texels=None):
         mapping.inputs["Rotation"].default_value = (0.28, -0.18, 0.13)
         t.links.new(coords.outputs["UV"], mapping.inputs["Vector"])
         t.links.new(mapping.outputs[0], n.inputs[0])
+    if kind == "AmbientOcclusion":
+        n.inputs["Color"].default_value = color
+        n.inputs["Distance"].default_value = 0.9
+    if kind == "Bevel":
+        n.inputs["Radius"].default_value = 0.4
     if kind.startswith("Volume"):
         if kind == "VolumeCoefficients":
             n.inputs["Absorption Coefficients"].default_value = (0.1, 0.15, 0.2)
@@ -104,6 +112,8 @@ def configure(owner, kind, props, texels=None):
         if kind == "MixShader":
             n.inputs[0].default_value = 0.28
     result = n.outputs[0]
+    if kind == "AmbientOcclusion" and n.inside:
+        result = n.outputs["AO"]
     if result.type != "SHADER":
         if kind in {"BrightContrast", "HueSaturation", "Invert", "RGBToBW", "SeparateColor"}:
             n.inputs["Color"].default_value = color
@@ -184,6 +194,8 @@ if __name__ == "__main__":
             scene = "medium" if kind.startswith("Volume") else "shader"
             if kind in {"TexImage", "TexEnvironment"}:
                 scene = kind.lower()
+            if kind in {"AmbientOcclusion", "Bevel"}:
+                scene = "probes"
             if scene not in scenes:
                 (inputs / f"{scene}.scene").write_text(x.scene_text())
                 scenes.add(scene)
@@ -191,4 +203,8 @@ if __name__ == "__main__":
             extra = {"texels": TEXELS} if kind in {"TexImage", "TexEnvironment"} else {}
             graph = configure(owner, kind, props, **extra)
             cases.append(dict(feature=key, props=props, graph=graph, scene=f"./inputs/{scene}.scene", **extra))
+            if kind == "AmbientOcclusion":
+                props = {"inside": True, "only_local": True, "samples": 7}
+                graph = configure(owner, kind, props)
+                cases.append(dict(feature=key, props=props, graph=graph, scene=f"./inputs/{scene}.scene"))
     (inputs / "shaders.jsonl").write_text("".join(json.dumps(c, separators=(",", ":")) + "\n" for c in cases))
