@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The Fourier transforms that Blender 5.3.1 takes from FFTW: real 2D transforms and circular
+// convolution. optimal_size is ported from source/blender/blenlib/intern/fftw.cc.
+//
+// Every transform is a Stockham FFT of radix 2, 3, 4, 5 and 7 that works on eight rows or eight
+// columns at once, one in each lane.
+
+namespace pixels.fft
+
+/// optimal_size_for_real_transform: the next even number with no prime factor above 7.
+pub fn optimal_size(n: u64) -> u64 {
+    let s = n + n % 2
+    while !smooth(s) { s += 2 }
+    s
+}
+
+/// True when 2, 3, 5 and 7 are the only prime factors: is_humble_number.
+pub fn smooth(n: u64) -> bool {
+    let r = n
+    for f in [2u64, 3, 5, 7] { while r > 1 && r % f == 0 { r = r / f } }
+    r <= 1
+}
+
+/// Eight complex numbers. In memory: eight real parts, then eight imaginary parts.
+@derive(Copy)
+priv struct Cx { re: simd<f32, 8>, im: simd<f32, 8> }
+
+/// f32 values in a `Cx`.
+const CELL: u64 = 16
+
+@inline(always)
+priv fn get(x: [f32], i: u64) -> Cx {
+    Cx { re: std.simd.f32x8.load_slice(x, i * CELL), im: std.simd.f32x8.load_slice(x, i * CELL + 8) }
+}
+
+@inline(always)
+priv fn put(mut y: [f32], i: u64, v: Cx) {
+    std.simd.f32x8.store_slice(v.re, mut y, i * CELL)
+    std.simd.f32x8.store_slice(v.im, mut y, i * CELL + 8)
+}
+
+@inline(always)
+priv fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn add(a: Cx, b: Cx) -> Cx { Cx { re: a.re + b.re, im: a.im + b.im } }
+
+@inline(always)
+priv fn sub(a: Cx, b: Cx) -> Cx { Cx { re: a.re - b.re, im: a.im - b.im } }
+
+/// a + b * k
+@inline(always)
+priv fn axpy(a: Cx, b: Cx, k: f32) -> Cx { Cx { re: a.re + b.re * splat(k), im: a.im + b.im * splat(k) } }
+
+/// a - i b
+@inline(always)
+priv fn sub_i(a: Cx, b: Cx) -> Cx { Cx { re: a.re + b.im, im: a.im - b.re } }
+
+/// a + i b
+@inline(always)
+priv fn add_i(a: Cx, b: Cx) -> Cx { Cx { re: a.re - b.im, im: a.im + b.re } }
+
+@inline(always)
+priv fn scale(a: Cx, k: f32) -> Cx { Cx { re: a.re * splat(k), im: a.im * splat(k) } }
+
+@inline(always)
+priv fn mul(a: Cx, b: Cx) -> Cx { Cx { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re } }
+
+/// The factor `k` of step `p`, the same in all lanes.
+@inline(always)
+priv fn twiddle(tw: [f32], at: u64) -> Cx { Cx { re: splat(tw[at]), im: splat(tw[at + 1]) } }
+
+/// One pass of radix `radix`: `m` steps of `s` numbers.
+priv struct Stage { radix: u64, m: u64, s: u64, tw: Vec<f32> }
+
+/// How to transform `n` complex numbers, where `n` has no prime factor above 7.
+pub struct Plan { pub n: u64, priv stages: Vec<Stage> }
+
+/// exp(-2 pi i k / n)
+priv fn root(k: u64, n: u64) -> (f32, f32) {
+    let a = -2.0f64 * std.f64.PI * (k % n).to_f64() / n.to_f64()
+    (std.f64.cos(a).to_f32(), std.f64.sin(a).to_f32())
+}
+
+pub fn Plan.new(n: u64) -> Plan {
+    assert n > 0 && smooth(n)
+    let stages: Vec<Stage> = []
+    let left = n
+    let s: u64 = 1
+    while left > 1 {
+        let radix: u64 = if left % 4 == 0 { 4 } else if left % 2 == 0 { 2 } else if left % 3 == 0 { 3 } else if left % 5 == 0 { 5 } else { 7 }
+        let m = left / radix
+        let tw: Vec<f32> = Vec.with_capacity(m * (radix - 1) * 2)
+        for p in 0..m {
+            for k in 1..radix {
+                let (c, d) = root(p * k, left)
+                tw.push(c)
+                tw.push(d)
+            }
+        }
+        stages.push(Stage { radix, m, s, tw: move tw })
+        left = m
+        s *= radix
+    }
+    Plan { n, stages: move stages }
+}
+
+/// Transforms eight sequences in `x`, forward and without a scale. `y` is scratch of the same
+/// length. The inverse transform is this one with the real and imaginary parts trading places.
+priv fn Plan.run(p: Plan, mut x: Vec<f32>, mut y: Vec<f32>) {
+    let len = p.n * CELL
+    for i in 0..p.stages.len() {
+        let out = y.slice_mut(0, len)
+        match p.stages[i].radix {
+            4 => pass4(x, mut out, p.stages[i]),
+            2 => pass2(x, mut out, p.stages[i]),
+            3 => pass3(x, mut out, p.stages[i]),
+            5 => pass5(x, mut out, p.stages[i]),
+            _ => pass7(x, mut out, p.stages[i]),
+        }
+        std.mem.swap(mut x, mut y)
+    }
+}
+
+priv fn pass2(x: [f32], mut y: [f32], st: Stage) {
+    let (m, s) = (st.m, st.s)
+    for p in 0..m {
+        let w1 = twiddle(st.tw, p * 2)
+        for q in 0..s {
+            let i = q + s * p
+            let o = q + s * 2 * p
+            let a = get(x, i)
+            let b = get(x, i + s * m)
+            put(mut y, o, add(a, b))
+            put(mut y, o + s, mul(sub(a, b), w1))
+        }
+    }
+}
+
+priv fn pass3(x: [f32], mut y: [f32], st: Stage) {
+    let (m, s) = (st.m, st.s)
+    let n1 = s * m
+    for p in 0..m {
+        let w1 = twiddle(st.tw, p * 4)
+        let w2 = twiddle(st.tw, p * 4 + 2)
+        for q in 0..s {
+            let i = q + s * p
+            let o = q + s * 3 * p
+            let a = get(x, i)
+            let b = get(x, i + n1)
+            let c = get(x, i + 2 * n1)
+            let t = add(b, c)
+            let u = axpy(a, t, -0.5)
+            let v = scale(sub(b, c), 0.8660254037844386)
+            put(mut y, o, add(a, t))
+            put(mut y, o + s, mul(sub_i(u, v), w1))
+            put(mut y, o + 2 * s, mul(add_i(u, v), w2))
+        }
+    }
+}
+
+priv fn pass4(x: [f32], mut y: [f32], st: Stage) {
+    let (m, s) = (st.m, st.s)
+    let n1 = s * m
+    for p in 0..m {
+        let w1 = twiddle(st.tw, p * 6)
+        let w2 = twiddle(st.tw, p * 6 + 2)
+        let w3 = twiddle(st.tw, p * 6 + 4)
+        for q in 0..s {
+            let i = q + s * p
+            let o = q + s * 4 * p
+            let a = get(x, i)
+            let b = get(x, i + n1)
+            let c = get(x, i + 2 * n1)
+            let d = get(x, i + 3 * n1)
+            let e = add(a, c)
+            let f = sub(a, c)
+            let g = add(b, d)
+            let h = sub(b, d)
+            put(mut y, o, add(e, g))
+            put(mut y, o + s, mul(sub_i(f, h), w1))
+            put(mut y, o + 2 * s, mul(sub(e, g), w2))
+            put(mut y, o + 3 * s, mul(add_i(f, h), w3))
+        }
+    }
+}
+
+const C51: f32 = 0.30901699437494745
+const C52: f32 = -0.8090169943749475
+const S51: f32 = 0.9510565162951535
+const S52: f32 = 0.5877852522924731
+
+priv fn pass5(x: [f32], mut y: [f32], st: Stage) {
+    let (m, s) = (st.m, st.s)
+    let n1 = s * m
+    for p in 0..m {
+        let w1 = twiddle(st.tw, p * 8)
+        let w2 = twiddle(st.tw, p * 8 + 2)
+        let w3 = twiddle(st.tw, p * 8 + 4)
+        let w4 = twiddle(st.tw, p * 8 + 6)
+        for q in 0..s {
+            let i = q + s * p
+            let o = q + s * 5 * p
+            let a = get(x, i)
+            let b = get(x, i + n1)
+            let c = get(x, i + 2 * n1)
+            let d = get(x, i + 3 * n1)
+            let e = get(x, i + 4 * n1)
+            let t1 = add(b, e)
+            let t2 = add(c, d)
+            let u1 = sub(b, e)
+            let u2 = sub(c, d)
+            let r1 = axpy(axpy(a, t1, C51), t2, C52)
+            let r2 = axpy(axpy(a, t1, C52), t2, C51)
+            let v1 = axpy(scale(u1, S51), u2, S52)
+            let v2 = axpy(scale(u1, S52), u2, 0.0 - S51)
+            put(mut y, o, add(a, add(t1, t2)))
+            put(mut y, o + s, mul(sub_i(r1, v1), w1))
+            put(mut y, o + 2 * s, mul(sub_i(r2, v2), w2))
+            put(mut y, o + 3 * s, mul(add_i(r2, v2), w3))
+            put(mut y, o + 4 * s, mul(add_i(r1, v1), w4))
+        }
+    }
+}
+
+const C71: f32 = 0.6234898018587335
+const C72: f32 = -0.2225209339563144
+const C73: f32 = -0.9009688679024191
+const S71: f32 = 0.7818314824680298
+const S72: f32 = 0.9749279121818236
+const S73: f32 = 0.4338837391175581
+
+priv fn pass7(x: [f32], mut y: [f32], st: Stage) {
+    let (m, s) = (st.m, st.s)
+    let n1 = s * m
+    for p in 0..m {
+        for q in 0..s {
+            let i = q + s * p
+            let o = q + s * 7 * p
+            let a = get(x, i)
+            let b1 = get(x, i + n1)
+            let b2 = get(x, i + 2 * n1)
+            let b3 = get(x, i + 3 * n1)
+            let b4 = get(x, i + 4 * n1)
+            let b5 = get(x, i + 5 * n1)
+            let b6 = get(x, i + 6 * n1)
+            let t1 = add(b1, b6)
+            let t2 = add(b2, b5)
+            let t3 = add(b3, b4)
+            let u1 = sub(b1, b6)
+            let u2 = sub(b2, b5)
+            let u3 = sub(b3, b4)
+            let r1 = axpy(axpy(axpy(a, t1, C71), t2, C72), t3, C73)
+            let r2 = axpy(axpy(axpy(a, t1, C72), t2, C73), t3, C71)
+            let r3 = axpy(axpy(axpy(a, t1, C73), t2, C71), t3, C72)
+            let v1 = axpy(axpy(scale(u1, S71), u2, S72), u3, S73)
+            let v2 = axpy(axpy(scale(u1, S72), u2, 0.0 - S73), u3, 0.0 - S71)
+            let v3 = axpy(axpy(scale(u1, S73), u2, 0.0 - S71), u3, S72)
+            put(mut y, o, add(a, add(t1, add(t2, t3))))
+            put(mut y, o + s, mul(sub_i(r1, v1), twiddle(st.tw, p * 12)))
+            put(mut y, o + 2 * s, mul(sub_i(r2, v2), twiddle(st.tw, p * 12 + 2)))
+            put(mut y, o + 3 * s, mul(sub_i(r3, v3), twiddle(st.tw, p * 12 + 4)))
+            put(mut y, o + 4 * s, mul(add_i(r3, v3), twiddle(st.tw, p * 12 + 6)))
+            put(mut y, o + 5 * s, mul(add_i(r2, v2), twiddle(st.tw, p * 12 + 8)))
+            put(mut y, o + 6 * s, mul(add_i(r1, v1), twiddle(st.tw, p * 12 + 10)))
+        }
+    }
+}
+
+/// How to transform an image of `w` by `h` real numbers. `w` is even, and neither has a prime
+/// factor above 7. The transform keeps `w / 2 + 1` numbers of a row: the rest mirrors them.
+pub struct Plan2 { pub w: u64, pub h: u64, priv row: Plan, priv col: Plan, priv tw: Vec<f32> }
+
+pub fn Plan2.new(w: u64, h: u64) -> Plan2 {
+    assert w % 2 == 0
+    let tw: Vec<f32> = Vec.with_capacity(w + 2)
+    for k in 0..w / 2 + 1 {
+        let (c, s) = root(k, w)
+        tw.push(c)
+        tw.push(s)
+    }
+    Plan2 { w, h, row: Plan.new(w / 2), col: Plan.new(h), tw: move tw }
+}
+
+/// Complex numbers kept of a row.
+@inline
+pub fn Plan2.bins(p: Plan2) -> u64 { p.w / 2 + 1 }
+
+/// Groups of eight columns.
+priv fn Plan2.groups(p: Plan2) -> u64 { (p.bins() + 7) / 8 }
+
+/// The length of both scratch buffers.
+priv fn Plan2.scratch(p: Plan2) -> u64 { std.num.max(p.groups() * 8, p.h) * CELL }
+
+/// Eight rows of real numbers in `x`, packed two to a cell, to the half of their spectrum.
+priv fn Plan2.row_forward(p: Plan2, mut x: Vec<f32>, mut y: Vec<f32>) {
+    p.row.run(mut x, mut y)
+    let h = p.w / 2
+    let first = get(x, 0)
+    let end = x.slice_mut(0, x.len())
+    let zero = splat(0.0)
+    put(mut end, 0, Cx { re: first.re + first.im, im: zero })
+    put(mut end, h, Cx { re: first.re - first.im, im: zero })
+    let half = splat(0.5)
+    for k in 1..h / 2 + 1 {
+        let a = get(end, k)
+        let b = get(end, h - k)
+        let w = twiddle(p.tw, k * 2)
+        let er = (a.re + b.re) * half
+        let ei = (a.im - b.im) * half
+        let or = (a.im + b.im) * half
+        let oi = (b.re - a.re) * half
+        let tr = or * w.re - oi * w.im
+        let ti = or * w.im + oi * w.re
+        put(mut end, k, Cx { re: er + tr, im: ei + ti })
+        put(mut end, h - k, Cx { re: er - tr, im: ti - ei })
+    }
+}
+
+/// The reverse of `row_forward`, times `w`.
+priv fn Plan2.row_inverse(p: Plan2, mut x: Vec<f32>, mut y: Vec<f32>) {
+    let h = p.w / 2
+    let d = x.slice_mut(0, x.len())
+    let a0 = get(d, 0)
+    let b0 = get(d, h)
+    put(mut d, 0, Cx { re: a0.re - b0.re, im: a0.re + b0.re })
+    for k in 1..h / 2 + 1 {
+        let a = get(d, k)
+        let b = get(d, h - k)
+        let w = twiddle(p.tw, k * 2)
+        let er = a.re + b.re
+        let ei = a.im - b.im
+        let tr = a.re - b.re
+        let ti = a.im + b.im
+        let or = tr * w.re + ti * w.im
+        let oi = ti * w.re - tr * w.im
+        put(mut d, k, Cx { re: ei + or, im: er - oi })
+        put(mut d, h - k, Cx { re: or - ei, im: er + oi })
+    }
+    p.row.run(mut x, mut y)
+}
+
+@inline(always)
+priv fn low(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
+}
+
+@inline(always)
+priv fn high(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always)
+priv fn low2(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline(always)
+priv fn high2(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+@inline(always)
+priv fn low4(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+priv fn high4(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+/// Turns lanes into cells: vector `i` of `src` (at `from + i * CELL`) becomes lane `i` of the eight
+/// vectors at `to + k * CELL`.
+@inline(always)
+priv fn transpose(src: [f32], from: u64, mut dst: [f32], to: u64) {
+    let a0 = std.simd.f32x8.load_slice(src, from)
+    let a1 = std.simd.f32x8.load_slice(src, from + CELL)
+    let a2 = std.simd.f32x8.load_slice(src, from + 2 * CELL)
+    let a3 = std.simd.f32x8.load_slice(src, from + 3 * CELL)
+    let a4 = std.simd.f32x8.load_slice(src, from + 4 * CELL)
+    let a5 = std.simd.f32x8.load_slice(src, from + 5 * CELL)
+    let a6 = std.simd.f32x8.load_slice(src, from + 6 * CELL)
+    let a7 = std.simd.f32x8.load_slice(src, from + 7 * CELL)
+    let b0 = low(a0, a1)
+    let b1 = high(a0, a1)
+    let b2 = low(a2, a3)
+    let b3 = high(a2, a3)
+    let b4 = low(a4, a5)
+    let b5 = high(a4, a5)
+    let b6 = low(a6, a7)
+    let b7 = high(a6, a7)
+    let c0 = low2(b0, b2)
+    let c1 = high2(b0, b2)
+    let c2 = low2(b1, b3)
+    let c3 = high2(b1, b3)
+    let c4 = low2(b4, b6)
+    let c5 = high2(b4, b6)
+    let c6 = low2(b5, b7)
+    let c7 = high2(b5, b7)
+    std.simd.f32x8.store_slice(low4(c0, c4), mut dst, to)
+    std.simd.f32x8.store_slice(low4(c1, c5), mut dst, to + CELL)
+    std.simd.f32x8.store_slice(low4(c2, c6), mut dst, to + 2 * CELL)
+    std.simd.f32x8.store_slice(low4(c3, c7), mut dst, to + 3 * CELL)
+    std.simd.f32x8.store_slice(high4(c0, c4), mut dst, to + 4 * CELL)
+    std.simd.f32x8.store_slice(high4(c1, c5), mut dst, to + 5 * CELL)
+    std.simd.f32x8.store_slice(high4(c2, c6), mut dst, to + 6 * CELL)
+    std.simd.f32x8.store_slice(high4(c3, c7), mut dst, to + 7 * CELL)
+}
+
+/// Images whose rows are transformed and whose columns are not. Rows past `rows` are zero, or with
+/// `mirrored` equal to row `h - y`.
+pub struct Rows {
+    pub channels: u64
+    pub rows: u64
+    priv mirrored: bool
+    /// Eight rows after eight rows; in each the channels one after the other.
+    priv data: Vec<f32>
+}
+
+/// About how many parts the work is cut into, whatever the number of threads.
+const PARTS: u64 = 48
+
+priv fn part_of(batches: u64) -> u64 { (batches + PARTS - 1) / PARTS }
+
+/// Transforms the rows of an image of `w` by `rows` pixels that lies at the origin of the plan's
+/// area, with zeros around it. `channels` values make a pixel.
+pub fn Plan2.rows(p: Plan2, image: [f32], w: u64, rows: u64, channels: u64) -> Rows needs { std.tasks.Tasks } {
+    assert w <= p.w && rows <= p.h && image.len() == w * rows * channels
+    p.rows_with(image, w, rows, channels, false)
+}
+
+/// The same for a plane of `h / 2 + 1` rows that stands for all of the area, where row `h - y`
+/// equals row `y`.
+pub fn Plan2.rows_mirrored(p: Plan2, plane: [f32]) -> Rows needs { std.tasks.Tasks } {
+    assert plane.len() == p.w * (p.h / 2 + 1)
+    p.rows_with(plane, p.w, p.h / 2 + 1, 1, true)
+}
+
+priv fn Plan2.rows_with(p: Plan2, image: [f32], w: u64, rows: u64, channels: u64, mirrored: bool) -> Rows needs { std.tasks.Tasks } {
+    let batches = (rows + 7) / 8
+    let len = p.groups() * 8 * CELL
+    let part = part_of(batches)
+    let data: Vec<f32> = Vec.filled(batches * channels * len, 0.0)
+    let d = data.slice_mut(0, data.len())
+    std.tasks.par_for_chunks_mut(mut d, part * channels * len) { i, mut dst =>
+        p.rows_part(image, w, rows, channels, i * part, mut dst)
+    }
+    Rows { channels, rows, mirrored, data: move data }
+}
+
+priv fn Plan2.rows_part(p: Plan2, image: [f32], w: u64, rows: u64, channels: u64, first: u64, mut dst: [f32]) {
+    let len = p.groups() * 8 * CELL
+    let x: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    let y: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    for j in 0..dst.len() / len {
+        let y0 = (first + j / channels) * 8
+        let c = j % channels
+        for k in 0..p.w / 2 * CELL { x[k] = 0.0 }
+        for l in 0..std.num.min(8, rows - y0) {
+            let from = (y0 + l) * w * channels + c
+            for i in 0..w { x[i / 2 * CELL + i % 2 * 8 + l] = image[from + i * channels] }
+        }
+        p.row_forward(mut x, mut y)
+        for k in 0..p.bins() { put(mut dst, j * p.groups() * 8 + k, get(x, k)) }
+    }
+}
+
+/// Gathers columns `g * 8 ..` of channel `c` into `x`, a cell for each row.
+priv fn Plan2.gather(p: Plan2, r: Rows, c: u64, g: u64, mut x: Vec<f32>) {
+    let len = p.groups() * 8 * CELL
+    let d = x.slice_mut(0, x.len())
+    let batches = (r.rows + 7) / 8
+    for b in 0..batches {
+        let from = (b * r.channels + c) * len + g * 8 * CELL
+        if b * 8 + 8 <= p.h {
+            transpose(r.data, from, mut d, b * 8 * CELL)
+            transpose(r.data, from + 8, mut d, b * 8 * CELL + 8)
+        } else {
+            for l in 0..p.h - b * 8 {
+                for k in 0..8 {
+                    d[(b * 8 + l) * CELL + k] = r.data[from + k * CELL + l]
+                    d[(b * 8 + l) * CELL + 8 + k] = r.data[from + k * CELL + 8 + l]
+                }
+            }
+        }
+    }
+    if r.mirrored {
+        for j in r.rows..p.h { put(mut d, j, get(d, p.h - j)) }
+    } else {
+        for i in std.num.min(batches * 8, p.h) * CELL..p.h * CELL { d[i] = 0.0 }
+    }
+}
+
+/// The spectrum of an image as FFTW lays it out: `h` rows of `w / 2 + 1` pairs of a real and an
+/// imaginary part. There is no scale.
+pub fn Plan2.forward(p: Plan2, image: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let r = p.rows(image, p.w, p.h, 1)
+    let columns: Vec<f32> = Vec.filled(p.groups() * p.h * CELL, 0.0)
+    let d = columns.slice_mut(0, columns.len())
+    std.tasks.par_for_chunks_mut(mut d, p.h * CELL) { g, mut dst => p.forward_group(r, g, mut dst) }
+    let bins = p.bins()
+    let out: Vec<f32> = Vec.with_capacity(bins * p.h * 2)
+    for y in 0..p.h {
+        for k in 0..bins {
+            let at = (k / 8 * p.h + y) * CELL + k % 8
+            out.push(columns[at])
+            out.push(columns[at + 8])
+        }
+    }
+    out
+}
+
+priv fn Plan2.forward_group(p: Plan2, r: Rows, g: u64, mut dst: [f32]) {
+    let x: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    let y: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    p.gather(r, 0, g, mut x)
+    p.col.run(mut x, mut y)
+    for i in 0..dst.len() { dst[i] = x[i] }
+}
+
+/// The reverse of `forward`, times `w * h`.
+pub fn Plan2.inverse(p: Plan2, spectrum: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    assert spectrum.len() == p.bins() * p.h * 2
+    let rows = (p.h + 7) / 8 * 8
+    let columns: Vec<f32> = Vec.filled(p.groups() * rows * CELL, 0.0)
+    let d = columns.slice_mut(0, columns.len())
+    std.tasks.par_for_chunks_mut(mut d, rows * CELL) { g, mut dst => p.inverse_group(spectrum, g, mut dst) }
+    let out: Vec<f32> = Vec.filled(p.w * p.h, 0.0)
+    let o = out.slice_mut(0, out.len())
+    std.tasks.par_for_chunks_mut(mut o, part_of(rows / 8) * 8 * p.w) { i, mut dst =>
+        p.columns_part(columns, rows, 1, 0, p.w, i * part_of(rows / 8), mut dst)
+    }
+    out
+}
+
+priv fn Plan2.inverse_group(p: Plan2, spectrum: [f32], g: u64, mut dst: [f32]) {
+    let x: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    let y: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    let bins = p.bins()
+    for j in 0..p.h {
+        for l in 0..std.num.min(8, bins - g * 8) {
+            let at = (j * bins + g * 8 + l) * 2
+            x[j * CELL + l] = spectrum[at + 1]
+            x[j * CELL + 8 + l] = spectrum[at]
+        }
+    }
+    p.col.run(mut x, mut y)
+    for j in 0..p.h {
+        for l in 0..8 {
+            dst[j * CELL + l] = x[j * CELL + 8 + l]
+            dst[j * CELL + 8 + l] = x[j * CELL + l]
+        }
+    }
+}
+
+/// Transforms rows back from `columns` (eight columns after eight columns; in each the channels one
+/// after the other, `rows` cells long) and writes pixels `shift..shift + w` of them.
+priv fn Plan2.columns_part(p: Plan2, columns: [f32], rows: u64, channels: u64, shift: u64, w: u64, first: u64, mut dst: [f32]) {
+    let x: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    let y: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    let count = dst.len() / (w * channels)
+    for b in 0..(count + 7) / 8 {
+        for c in 0..channels {
+            let d = x.slice_mut(0, x.len())
+            for g in 0..p.groups() {
+                let from = ((g * channels + c) * rows + (first + b) * 8) * CELL
+                transpose(columns, from, mut d, g * 8 * CELL)
+                transpose(columns, from + 8, mut d, g * 8 * CELL + 8)
+            }
+            p.row_inverse(mut x, mut y)
+            for l in 0..std.num.min(8, count - b * 8) {
+                let to = (b * 8 + l) * w * channels + c
+                for i in 0..w {
+                    let j = i + shift
+                    dst[to + i * channels] = x[j / 2 * CELL + (1 - j % 2) * 8 + l]
+                }
+            }
+        }
+    }
+}
+
+/// Circular convolution of `image` with `kernel`, which has as many channels or one for all, times
+/// `scale` for each channel. Divide the scale by `w * h` for a convolution without a gain. Gives
+/// `w` by `h` pixels from (`x`, `y`) of the plan's area on.
+pub fn Plan2.convolve(p: Plan2, image: Rows, kernel: Rows, scale: [f32; 4], x: u64, y: u64, w: u64, h: u64) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    assert x + w <= p.w && y + h <= p.h && image.channels <= 4
+    let n = image.channels
+    let rows = (h + 7) / 8 * 8
+    let columns: Vec<f32> = Vec.filled(p.groups() * n * rows * CELL, 0.0)
+    let d = columns.slice_mut(0, columns.len())
+    let part = part_of(p.groups())
+    std.tasks.par_for_chunks_mut(mut d, part * n * rows * CELL) { i, mut dst =>
+        p.convolve_part(image, kernel, scale, y, h, i * part, mut dst)
+    }
+    let out: Vec<f32> = Vec.filled(w * h * n, 0.0)
+    let o = out.slice_mut(0, out.len())
+    let part = part_of(rows / 8)
+    std.tasks.par_for_chunks_mut(mut o, part * 8 * w * n) { i, mut dst =>
+        p.columns_part(columns, rows, n, x, w, i * part, mut dst)
+    }
+    out
+}
+
+priv fn Plan2.convolve_part(p: Plan2, image: Rows, kernel: Rows, scale: [f32; 4], y0: u64, h: u64, first: u64, mut dst: [f32]) {
+    let x: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    let k: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    let y: Vec<f32> = Vec.filled(p.scratch(), 0.0)
+    let n = image.channels
+    let rows = (h + 7) / 8 * 8
+    for j in 0..dst.len() / (rows * CELL) {
+        let g = first + j / n
+        let c = j % n
+        if c < kernel.channels {
+            p.gather(kernel, c, g, mut k)
+            p.col.run(mut k, mut y)
+        }
+        p.gather(image, c, g, mut x)
+        p.col.run(mut x, mut y)
+        let d = x.slice_mut(0, x.len())
+        let by = splat(scale[c])
+        for i in 0..p.h {
+            let v = mul(get(d, i), get(k, i))
+            put(mut d, i, Cx { re: v.im * by, im: v.re * by })
+        }
+        p.col.run(mut x, mut y)
+        for i in 0..h {
+            let v = get(x, y0 + i)
+            put(mut dst, j * rows + i, Cx { re: v.im, im: v.re })
+        }
+    }
+}
