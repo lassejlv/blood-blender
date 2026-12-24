@@ -38,6 +38,15 @@ for ours, rna, dna in [
     found = [(name, "ENUM" if name in ("guide_kink_type", "guide_kink_axis") else kind) for name, kind in DECLARED[ours]]
     fields.table(ours, rna, re.sub(r"(?<!^)(?=[A-Z])", "_", ours).upper(), found, dna)
 
+# What these two offer depends on the domain, so the running Blender names only some of it.
+SOURCE = open(fields.SRC + "/source/blender/makesrna/intern/rna_fluid.cc").read()
+for name, value in (("cache_mesh_format", "FLUID_DOMAIN_FILE_"), ("color_ramp_field", "FLUID_DOMAIN_FIELD_")):
+    found = dict(re.findall(r'tmp\.value = (%s\w+);\s*tmp\.identifier = "(\w+)"' % value, SOURCE))
+    items = " ".join("%s=%d" % (id, fields.CONST[c]) for c, id in found.items())
+    fields.tables[:] = [re.sub(r'(id: "%s", .*Choice\(0, )"[^"]*"' % name, lambda m: m.group(1) + '"' + items + '"', t) for t in fields.tables]
+
+fields.tables[:] = [t.replace('"EMITTER=0 HAIR=2"', '"EMITTER=0 HAIR=2 FLIP=%d"' % fields.CONST["PART_FLUID_FLIP"]) for t in fields.tables]
+
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "physics_fields.blood"), "w") as f:
     f.write("// SPDX-License-Identifier: GPL-3.0-or-later\n// Written by tools/gen_physics.py from makesrna and the real Blender 5.3.1. Do not edit.\n\nnamespace blend_ops\n\n" + "\n".join(fields.tables))
 for m in fields.missing:

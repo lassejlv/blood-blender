@@ -26,13 +26,15 @@ def alike(a, b):
 
 
 # Follow from other settings, or stand for the same number.
-FOLLOW = {"has_cache_baked_any", "hair_length", "point_caches", "edit", "active_index"}
+FOLLOW = {"has_cache_baked_any", "point_caches", "edit", "active_index"}
 
 
 def compare(x, settings, at):
     for key, want in settings.items():
         p = x.bl_rna.properties.get(key)
-        if p is None or key in FOLLOW:
+        # The length of hair is the speed along the normal under another name.
+        other = "normal_factor" if getattr(x, "type", "") == "HAIR" else "hair_length"
+        if p is None or key in FOLLOW or key == other:
             continue
         if isinstance(want, dict):
             compare(getattr(x, key), want, at + "." + key)
@@ -44,8 +46,11 @@ def compare(x, settings, at):
         if p.is_readonly:
             continue
         now = plain(getattr(x, key))
-        if key.startswith("layers_") and now == "":
-            # The value for the active layer, which Blender stores but does not offer here.
+        if now == "" and p.type == "ENUM":
+            # Blender stores this value, but does not offer it together with the other settings.
+            continue
+        if x.bl_rna.identifier == "PointCache" and "particle_system" in at and key.startswith("frame_"):
+            # Follow from when the particles are emitted.
             continue
         if not alike(now, set(want) if isinstance(now, set) else want):
             print("DIFFERS %s.%s: %s in Blender, %s here" % (at, key, now, want))
