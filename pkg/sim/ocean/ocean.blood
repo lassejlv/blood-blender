@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ported from blenkernel/intern/ocean.cc, which is based on code by Drew Whitehouse (Houdini Ocean
+// Toolkit). Names of the axes are Blender's: the simulation has Y up, so `disp.y` is the height.
+
+/// Ocean waves: a statistical sum of waves, moved through time and added up by a Fourier transform.
+namespace sim.ocean
+
+/// `OceanModifierData`: the settings with Blender's names and defaults.
+pub struct Settings {
+    /// The simulation is `resolution * resolution` points wide. Blender keeps one for rendering and
+    /// one for the viewport; pass the one that applies.
+    resolution: i32 = 7
+    spatial_size: i32 = 50
+    wind_velocity: f32 = 30.0
+    damp: f32 = 0.5
+    smallest_wave: f32 = 0.01
+    depth: f32 = 200.0
+    wave_alignment: f32 = 0.0
+    wave_direction: f32 = 0.0
+    wave_scale: f32 = 1.0
+    chop_amount: f32 = 1.0
+    foam_coverage: f32 = 0.0
+    foam_fade: f32 = 0.98
+    time: f32 = 1.0
+    spectrum: Spectrum = .Phillips
+    fetch_jonswap: f32 = 120.0
+    sharpen_peak_jonswap: f32 = 0.0
+    seed: i32 = 0
+    use_normals: bool = false
+    use_foam: bool = false
+    use_spray: bool = false
+    invert_spray: bool = false
+    geometry_mode: GeometryMode = .Generate
+    size: f32 = 1.0
+    repeat_x: i32 = 1
+    repeat_y: i32 = 1
+}
+
+@derive(Copy, Eq, Show)
+pub enum GeometryMode { Generate, Displace }
+
+@derive(Eq, Show)
+pub enum Refused {
+    /// A setting that is not a finite number, or out of Blender's range.
+    Setting(str),
+    /// More points than memory is likely to hold.
+    TooLarge,
+}
+
+/// Blender's own limit for `resolution` is 1024, which asks for terabytes.
+const MAX_POINTS: u64 = 1 << 28
+
+pub fn Settings.check(s: Settings) fails { Refused } {
+    if s.resolution < 1 || s.resolution > 1024 { fail .Setting("resolution") }
+    if s.repeat_x < 1 || s.repeat_x > 1024 { fail .Setting("repeat_x") }
+    if s.repeat_y < 1 || s.repeat_y > 1024 { fail .Setting("repeat_y") }
+    for x in [
+        ("wind_velocity", s.wind_velocity), ("damp", s.damp), ("smallest_wave", s.smallest_wave),
+        ("depth", s.depth), ("wave_alignment", s.wave_alignment), ("wave_direction", s.wave_direction),
+        ("wave_scale", s.wave_scale), ("chop_amount", s.chop_amount), ("foam_coverage", s.foam_coverage),
+        ("foam_fade", s.foam_fade), ("time", s.time), ("fetch_jonswap", s.fetch_jonswap),
+        ("sharpen_peak_jonswap", s.sharpen_peak_jonswap), ("size", s.size),
+    ] {
+        if !std.f32.is_finite(x.1) { fail .Setting(x.0.clone()) }
+    }
+    let n = s.resolution.to_u64() * s.resolution.to_u64()
+    if n * n > MAX_POINTS { fail .TooLarge }
+}
+
+/// `struct Ocean`: a sea for one group of settings, at one time.
+pub struct Ocean {
+    /// Points along x and along z.
+    m: u64
+    n: u64
+    lx: f32
+    lz: f32
+    do_chop: bool
+    do_normals: bool
+    do_jacobian: bool
+    do_spray: bool
+    /// Makes the highest wave at time 0 one unit high.
+    normalize_factor: f32
+    kx: Vec<f32>
+    kz: Vec<f32>
+    /// For every row of `n / 2 + 1` waves: two random numbers, the strength with and against, the
+    /// angular speed and the wave number.
+    waves: Vec<f32>
+    along: sim.ocean.fft.Plan
+    across: sim.ocean.fft.Plan
+    /// The sea as waves, a row of real parts and then one of imaginary parts.
+    htilda: Vec<f64>
+    work: Vec<f64>
+    mid: Vec<f64>
+    normal_y: f32
+    /// Empty when not asked for.
+    disp_x: Vec<f32>
+    disp_y: Vec<f32>
+    disp_z: Vec<f32>
+    normal_x: Vec<f32>
+    normal_z: Vec<f32>
+    jxx: Vec<f32>
+    jzz: Vec<f32>
+    jxz: Vec<f32>
+}
+
+/// `OceanResult`: the sea at one place. What the settings do not ask for stays 0.
+@derive(Copy)
+pub struct Sample {
+    disp: math.Vec3 = math.Vec3.ZERO
+    normal: math.Vec3 = math.Vec3.ZERO
+    foam: f32 = 0.0
+    jminus: f32 = 0.0
+    jplus: f32 = 0.0
+    eminus: math.Vec3 = math.Vec3.ZERO
+    eplus: math.Vec3 = math.Vec3.ZERO
+}
+
+/// `BLI_hash_int_2d`.
+@overflow(wrap)
+priv fn hash2(kx: u32, ky: u32) -> u32 {
+    let c: u32 = 0xdeadbeef + 8 + 13
+    let a = c + kx
+    let b = c + ky
+    c = (c ^ b) - rot(b, 14)
+    a = (a ^ c) - rot(c, 11)
+    b = (b ^ a) - rot(a, 25)
+    c = (c ^ b) - rot(b, 16)
+    a = (a ^ c) - rot(c, 4)
+    b = (b ^ a) - rot(a, 14)
+    (c ^ b) - rot(b, 24)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rot(x: u32, k: u32) -> u32 { (x << k) | (x >> (32 - k)) }
+
+/// C's `int(x)` on x86, which gives the smallest `int` for what does not fit.
+@inline(always)
+priv fn c_int(x: f32) -> i32 { if x >= -2147483648.0 && x < 2147483648.0 { x.to_i32() } else { std.i32.MIN } }
+
+priv fn gauss(mut r: sim.rand.Rng) -> f32 {
+    while true {
+        let x = r.float() * -2.0 + 1.0
+        let y = r.float() * -2.0 + 1.0
+        let len = x * x + y * y
+        if len < 1.0 && len != 0.0 { return x * std.f32.sqrt(-2.0 * sim.cmath.ln(len) / len) }
+    }
+    0.0
+}
+
+/// Wave numbers. The negative half starts at 0 where it should start at 1, as in Blender.
+priv fn wave_numbers(n: u64, size: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n / 2 + 1 { if i < n { out[i] = std.f32.TAU * i.to_f32() / size } }
+    let i = n - 1
+    while i > n / 2 {
+        out[i] = -std.f32.TAU * (n - 1 - i).to_f32() / size
+        i -= 1
+    }
+    out
+}
+
+const PARTS: u64 = 6
+
+/// `BKE_ocean_init_from_modifier`.
+pub fn Ocean.new(s: Settings) -> Ocean needs { std.tasks.Tasks } fails { Refused } {
+    s.check()?
+    let m = s.resolution.to_u64() * s.resolution.to_u64()
+    let n = m
+    let size = if s.spatial_size == 0 { 0.001f32 } else { s.spatial_size.to_f32() }
+    let width = n / 2 + 1
+    let points = m * n
+    let foam = s.use_foam
+    let chop = s.chop_amount > 0.0
+    let o = Ocean {
+        m, n, lx: size, lz: size
+        do_chop: chop, do_normals: s.use_normals, do_jacobian: foam, do_spray: foam && s.use_spray
+        normalize_factor: 1.0, normal_y: 0.0
+        kx: wave_numbers(m, size), kz: wave_numbers(n, size)
+        waves: Vec.filled(m * width * PARTS, 0.0)
+        along: sim.ocean.fft.Plan.new(m), across: sim.ocean.fft.Plan.new(n)
+        htilda: Vec.filled(m * width * 2, 0.0), work: Vec.filled(m * width * 2, 0.0), mid: []
+        disp_x: Vec.filled(if chop { points } else { 0 }, 0.0)
+        disp_y: Vec.filled(points, 0.0)
+        disp_z: Vec.filled(if chop { points } else { 0 }, 0.0)
+        normal_x: Vec.filled(if s.use_normals { points } else { 0 }, 0.0)
+        normal_z: Vec.filled(if s.use_normals { points } else { 0 }, 0.0)
+        jxx: Vec.filled(if foam { points } else { 0 }, 0.0)
+        jzz: Vec.filled(if foam { points } else { 0 }, 0.0)
+        jxz: Vec.filled(if foam { points } else { 0 }, 0.0)
+    }
+    let v = s.wind_velocity
+    let wind = Wind {
+        spectrum: s.spectrum, speed: v, smallest: s.smallest_wave, damp_reflections: 1.0 - s.damp
+        alignment: s.wave_alignment * 10.0, depth: s.depth
+        x: sim.cmath.cos(s.wave_direction), z: -sim.cmath.sin(s.wave_direction)
+        largest: v * v / GRAVITY, fetch: s.fetch_jonswap, sharpen: s.sharpen_peak_jonswap * 10.0
+    }
+    let kx: [f32] = o.kx
+    let kz: [f32] = o.kz
+    let seed = s.seed
+    std.tasks.par_for_chunks_mut(mut o.waves, width * PARTS) { i, mut row => raise(wind, kx[i], kz, seed, mut row) }
+    // `set_height_normalize_factor`
+    o.simulate_waves(0.0)
+    o.field(.DispY, 1.0, 0.0)
+    let highest: f32 = 0.0
+    for y in o.disp_y { highest = sim.vec.max(highest, std.f32.abs(y)) }
+    if highest == 0.0 { highest = 0.00001 }
+    o.normalize_factor = 1.0 / highest
+    o
+}
+
+/// One row of `waves`.
+@overflow(wrap)
+priv fn raise(w: Wind, kx: f32, kz: [f32], seed: i32, mut row: [f32]) {
+    let width = row.len() / PARTS
+    let hash_x = c_int(kx * 360.0).to_u32()
+    for j in 0..width {
+        // Tied to the place, so that a finer ocean has the same large waves.
+        let rng = sim.rand.Rng.new(seed.to_u32() + hash2(hash_x, c_int(kz[j] * 360.0).to_u32()))
+        let k = std.f32.sqrt(kx * kx + kz[j] * kz[j])
+        row[j] = gauss(mut rng)
+        row[width + j] = gauss(mut rng)
+        row[2 * width + j] = std.f32.sqrt(strength(w, kx, kz[j]) / 2.0)
+        row[3 * width + j] = std.f32.sqrt(strength(w, -kx, -kz[j]) / 2.0)
+        row[4 * width + j] = angular_speed(k, w.depth)
+        row[5 * width + j] = k
+    }
+}
+
+/// `ocean_compute_htilda`, one row.
+priv fn move_waves(waves: [f32], t: f32, mut out: [f64]) {
+    let width = out.len() / 2
+    for j in 0..width {
+        let angle = waves[4 * width + j] * t
+        let c = sim.cmath.cos(angle).to_f64()
+        let s = sim.cmath.sin(angle).to_f64()
+        let r1 = waves[j].to_f64()
+        let r2 = waves[width + j].to_f64()
+        let with = waves[2 * width + j].to_f64()
+        let against = waves[3 * width + j].to_f64()
+        let a = r1 * with
+        let b = r2 * with
+        let p = r1 * against
+        let q = -(r2 * against)
+        out[j] = (a * c - b * s).to_f32().to_f64() + (p * c + q * s).to_f32().to_f64()
+        out[width + j] = (a * s + b * c).to_f32().to_f64() + (q * c - p * s).to_f32().to_f64()
+    }
+}
+
+priv fn Ocean.simulate_waves(mut o: Ocean, t: f32) needs { std.tasks.Tasks } {
+    let width = o.n / 2 + 1
+    let waves: [f32] = o.waves
+    std.tasks.par_for_chunks_mut(mut o.htilda, width * 2) { i, mut row =>
+        move_waves(waves[i * width * PARTS..(i + 1) * width * PARTS], t, mut row)
+    }
+}
+
+@derive(Copy, Eq)
+enum Field { DispX, DispY, DispZ, NormalX, NormalZ, Jxx, Jzz, Jxz }
+
+/// One row of what is transformed: the sea times the factor that belongs to `f`.
+priv fn weigh(f: Field, h: [f64], k: [f32], kx: f32, kz_row: f32, kz: [f32], scale: f32, chop: f32, mut out: [f64]) {
+    let width = out.len() / 2
+    match f {
+        .DispY => for j in 0..2 * width { out[j] = h[j] * scale.to_f64() },
+        .DispX | .DispZ => {
+            let s = (scale.to_f64() * chop.to_f64()).to_f32().to_f64()
+            for j in 0..width {
+                let top = if f == .DispX { kx } else { kz[j] }
+                let ratio: f32 = if k[j] == 0.0 { 0.0 } else { top / k[j] }
+                out[j] = ((-(s * h[width + j])).to_f32() * ratio).to_f64()
+                out[width + j] = ((s * h[j]).to_f32() * ratio).to_f64()
+            }
+        }
+        .NormalX | .NormalZ => {
+            // Blender indexes `_kz` by row for the z normal as well.
+            let w = if f == .NormalX { kx } else { kz_row }
+            for j in 0..width {
+                out[j] = (h[width + j].to_f32() * w).to_f64()
+                out[width + j] = ((-h[j]).to_f32() * w).to_f64()
+            }
+        }
+        .Jxx | .Jzz | .Jxz => {
+            let s = -chop.to_f64()
+            for j in 0..width {
+                let top = match f { .Jxx => kx * kx, .Jzz => kz[j] * kz[j], _ => kx * kz[j] }
+                let ratio: f32 = if k[j] == 0.0 { 0.0 } else { top / k[j] }
+                out[j] = ((s * h[j]).to_f32() * ratio).to_f64()
+                out[width + j] = ((s * h[width + j]).to_f32() * ratio).to_f64()
+            }
+        }
+    }
+}
+
+priv fn Ocean.field(mut o: Ocean, f: Field, scale: f32, chop: f32) needs { std.tasks.Tasks } {
+    let width = o.n / 2 + 1
+    let h: [f64] = o.htilda
+    let waves: [f32] = o.waves
+    let kx: [f32] = o.kx
+    let kz: [f32] = o.kz
+    std.tasks.par_for_chunks_mut(mut o.work, width * 2) { i, mut row =>
+        weigh(f, h[i * width * 2..(i + 1) * width * 2], waves[(i * PARTS + 5) * width..(i + 1) * PARTS * width], kx[i], kz[i], kz, scale, chop, mut row)
+    }
+    match f {
+        .DispX => sim.ocean.fft.to_real(o.along, o.across, o.work, mut o.mid, 0.0, mut o.disp_x),
+        .DispY => sim.ocean.fft.to_real(o.along, o.across, o.work, mut o.mid, 0.0, mut o.disp_y),
+        .DispZ => sim.ocean.fft.to_real(o.along, o.across, o.work, mut o.mid, 0.0, mut o.disp_z),
+        .NormalX => sim.ocean.fft.to_real(o.along, o.across, o.work, mut o.mid, 0.0, mut o.normal_x),
+        .NormalZ => sim.ocean.fft.to_real(o.along, o.across, o.work, mut o.mid, 0.0, mut o.normal_z),
+        .Jxx => sim.ocean.fft.to_real(o.along, o.across, o.work, mut o.mid, 1.0, mut o.jxx),
+        .Jzz => sim.ocean.fft.to_real(o.along, o.across, o.work, mut o.mid, 1.0, mut o.jzz),
+        .Jxz => sim.ocean.fft.to_real(o.along, o.across, o.work, mut o.mid, 0.0, mut o.jxz),
+    }
+}
+
+/// `BKE_ocean_simulate`: the sea at time `t`, with waves `scale` high.
+pub fn Ocean.simulate(mut o: Ocean, t: f32, scale: f32, chop_amount: f32) needs { std.tasks.Tasks } {
+    let high = scale * o.normalize_factor
+    o.simulate_waves(t)
+    o.field(.DispY, high, chop_amount)
+    if o.do_chop {
+        o.field(.DispX, high, chop_amount)
+        o.field(.DispZ, high, chop_amount)
+    }
+    if o.do_jacobian {
+        o.field(.Jxx, high, chop_amount)
+        o.field(.Jzz, high, chop_amount)
+        o.field(.Jxz, high, chop_amount)
+    }
+    if o.do_normals {
+        o.field(.NormalX, high, chop_amount)
+        o.field(.NormalZ, high, chop_amount)
+        o.normal_y = 1.0 / high
+    }
+}
+
+/// `BKE_ocean_jminus_to_foam`.
+pub fn jminus_to_foam(jminus: f32, coverage: f32) -> f32 { sim.vec.clamp(jminus * -0.005 + coverage, 0.0, 1.0) }
+
+/// `compute_eigenstuff`: how the surface folds, and in which direction spray leaves it.
+priv fn Sample.fold(mut r: Sample, jxx: f32, jzz: f32, jxz: f32) {
+    let a = jxx + jzz
+    let b = std.f32.sqrt((jxx - jzz) * (jxx - jzz) + 4.0 * jxz * jxz)
+    r.jminus = 0.5 * (a - b)
+    r.jplus = 0.5 * (a + b)
+    let qplus = (r.jplus - jxx) / jxz
+    let qminus = (r.jminus - jxx) / jxz
+    let lp = std.f32.sqrt(1.0 + qplus * qplus)
+    let lm = std.f32.sqrt(1.0 + qminus * qminus)
+    r.eplus = math.Vec3 { x: 1.0 / lp, y: 0.0, z: qplus / lp }
+    r.eminus = math.Vec3 { x: 1.0 / lm, y: 0.0, z: qminus / lm }
+}
+
+/// Where on the grid a uv coordinate is: the point below it on each axis, and how far beyond.
+@derive(Copy)
+struct Cell { i: u64, j: u64, fx: f32, fz: f32 }
+
+priv fn Ocean.cell(o: Ocean, u: f32, v: f32) -> Cell {
+    let uu = wrap(u) * o.m.to_f32()
+    let vv = wrap(v) * o.n.to_f32()
+    let i = std.f32.floor(uu)
+    let j = std.f32.floor(vv)
+    Cell { i: i.to_u64() % o.m, j: j.to_u64() % o.n, fx: uu - i, fz: vv - j }
+}
+
+/// `fmodf(u, 1.0f)`, then never below 0.
+@inline(always)
+priv fn wrap(u: f32) -> f32 {
+    let r = u - std.f32.trunc(u)
+    if r < 0.0 { r + 1.0 } else { r }
+}
+
+/// `interpf`
+@inline(always)
+priv fn blend(target: f32, origin: f32, t: f32) -> f32 { t * target + (1.0 - t) * origin }
+
+@derive(Copy)
+struct Near { a: u64, b: u64, c: u64, d: u64, fx: f32, fz: f32 }
+
+@inline(always)
+priv fn Near.of(p: Near, m: [f32]) -> f32 {
+    blend(blend(m[p.d], m[p.c], p.fx), blend(m[p.b], m[p.a], p.fx), p.fz)
+}
+
+/// `BKE_ocean_eval_uv`: linear between the four points around. A sea repeats every unit of `u`, `v`.
+pub fn Ocean.eval_uv(o: Ocean, u: f32, v: f32) -> Sample {
+    let c = o.cell(u, v)
+    let i1 = (c.i + 1) % o.m * o.n
+    let i0 = c.i * o.n
+    let j1 = (c.j + 1) % o.n
+    let p = Near { a: i0 + c.j, b: i1 + c.j, c: i0 + j1, d: i1 + j1, fx: c.fx, fz: c.fz }
+    let r = Sample {}
+    r.disp.y = p.of(o.disp_y)
+    if o.do_normals { r.normal = math.Vec3 { x: p.of(o.normal_x), y: o.normal_y, z: p.of(o.normal_z) } }
+    if o.do_chop {
+        r.disp.x = p.of(o.disp_x)
+        r.disp.z = p.of(o.disp_z)
+    }
+    if o.do_jacobian { r.fold(p.of(o.jxx), p.of(o.jzz), p.of(o.jxz)) }
+    r
+}
+
+@inline(always)
+priv fn catrom(p0: f32, p1: f32, p2: f32, p3: f32, f: f32) -> f32 {
+    0.5 * ((2.0 * p1) + (-p0 + p2) * f + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f * f
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f * f * f)
+}
+
+struct Around { i: [u64; 4], j: [u64; 4], fx: f32, fz: f32 }
+
+priv fn Around.of(p: Around, m: [f32]) -> f32 {
+    let r: [f32; 4] = [0.0; 4]
+    for q in 0..4 { r[q] = catrom(m[p.i[0] + p.j[q]], m[p.i[1] + p.j[q]], m[p.i[2] + p.j[q]], m[p.i[3] + p.j[q]], p.fx) }
+    catrom(r[0], r[1], r[2], r[3], p.fz)
+}
+
+/// `BKE_ocean_eval_uv_catrom`: Catmull-Rom through the sixteen points around.
+pub fn Ocean.eval_uv_catrom(o: Ocean, u: f32, v: f32) -> Sample {
+    let c = o.cell(u, v)
+    let p = Around { i: [0; 4], j: [0; 4], fx: c.fx, fz: c.fz }
+    for q in 0..4 {
+        p.i[q] = (c.i + o.m - 1 + q) % o.m * o.n
+        p.j[q] = (c.j + o.n - 1 + q) % o.n
+    }
+    let r = Sample {}
+    r.disp.y = p.of(o.disp_y)
+    if o.do_normals { r.normal = math.Vec3 { x: p.of(o.normal_x), y: o.normal_y, z: p.of(o.normal_z) } }
+    if o.do_chop {
+        r.disp.x = p.of(o.disp_x)
+        r.disp.z = p.of(o.disp_z)
+    }
+    if o.do_jacobian { r.fold(p.of(o.jxx), p.of(o.jzz), p.of(o.jxz)) }
+    r
+}
+
+/// `BKE_ocean_eval_xz`
+pub fn Ocean.eval_xz(o: Ocean, x: f32, z: f32) -> Sample { o.eval_uv(x / o.lx, z / o.lz) }
+
+/// `BKE_ocean_eval_xz_catrom`
+pub fn Ocean.eval_xz_catrom(o: Ocean, x: f32, z: f32) -> Sample { o.eval_uv_catrom(x / o.lx, z / o.lz) }
+
+priv fn magnitude(i: i64) -> u64 { (if i < 0 { -i } else { i }).to_u64() }
+
+/// `BKE_ocean_eval_ij`: one point of the grid itself, with a unit normal.
+pub fn Ocean.eval_ij(o: Ocean, i: i64, j: i64) -> Sample {
+    let at = magnitude(i) % o.m * o.n + magnitude(j) % o.n
+    let r = Sample {}
+    r.disp.y = o.disp_y[at]
+    if o.do_chop {
+        r.disp.x = o.disp_x[at]
+        r.disp.z = o.disp_z[at]
+    }
+    if o.do_normals { r.normal = sim.vec.unit(math.Vec3 { x: o.normal_x[at], y: o.normal_y, z: o.normal_z[at] }) }
+    if o.do_jacobian { r.fold(o.jxx[at], o.jzz[at], o.jxz[at]) }
+    r
+}
