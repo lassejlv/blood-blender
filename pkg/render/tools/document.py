@@ -36,6 +36,20 @@ def build():
 
 def setting_scene(s, key):
     lamp = next(o for o in s.objects if o.type == "LIGHT")
+    if key in {"node.ShaderNodeOutputAOV", "setting.layer.active_aov_index"}:
+        layer = s.view_layers[0]
+        for name, kind in (("Tint", "COLOR"), ("Gain", "VALUE")):
+            aov = layer.aovs.add()
+            aov.name = name
+            aov.type = kind
+        layer.active_aov_index = 0
+    if key == "setting.layer.active_lightgroup_index":
+        layer = s.view_layers[0]
+        layer.lightgroups.add(name="Lamp")
+        layer.lightgroups.add(name="Daylight")
+        layer.active_lightgroup_index = 0
+        lamp.lightgroup = "Lamp"
+        s.world.lightgroup = "Daylight"
     if key in {"setting.render.use_border", "setting.render.use_crop_to_border"}:
         s.render.border_min_x, s.render.border_max_x = 0.19, 0.79
         s.render.border_min_y, s.render.border_max_y = 0.26, 0.84
@@ -117,6 +131,23 @@ def variant(s, case):
         setattr(target.cycles, prop, case["props"][prop])
     if key == "setting.layer.samples":
         s.view_layers[0].samples = case["props"]["samples"]
+    if key == "setting.layer.active_lightgroup_index":
+        layer = s.view_layers[0]
+        layer.active_lightgroup_index = case["props"]["active_lightgroup_index"]
+        lamp.lightgroup = layer.active_lightgroup.name
+    if key in {"node.ShaderNodeOutputAOV", "setting.layer.active_aov_index"}:
+        layer = s.view_layers[0]
+        t = cube.data.materials[0].node_tree
+        if key == "setting.layer.active_aov_index":
+            layer.active_aov_index = case["props"]["active_aov_index"]
+            names = [layer.active_aov.name]
+        else:
+            names = ["Tint", "Gain"]
+        for name in names:
+            aov = t.nodes.new("ShaderNodeOutputAOV")
+            aov.aov_name = name
+            aov.inputs["Color"].default_value = (0.13, 0.42, 0.86, 1.0)
+            aov.inputs["Value"].default_value = 0.31
     if key in {"setting.layer.use_sky", "setting.layer.use_solid", "setting.layer.pass_alpha_threshold"}:
         prop = key.split(".")[-1]
         setattr(s.view_layers[0], prop, case["props"][prop])

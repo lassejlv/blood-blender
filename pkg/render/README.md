@@ -17,6 +17,8 @@ The live `setting.cycles.bake_type` sweep compares all twelve types at one and f
 
 ## Window and MCP
 
+Shader AOV outputs write the named active view-layer pass. Color passes have four channels including coverage; Value passes have one. The render request also accepts additional `aov_colors` and `aov_values` lists. Read them by name via `Job.read_pass` or the published result's `passes`, like named light groups.
+
 Normal Map, Tangent and Vector Displacement use the UV map's MikkTSpace basis from `geom`. Color attributes decode byte RGB before interpolation and preserve linear alpha. Output selection prefers a Cycles target to an all-renderers fallback, then the active output. For external IES Texture nodes list the `filepath` values in the render or bake operator's `profiles` array. Internal nodes accept IES text as their `profile` setting.
 
 `use_solid` and `use_sky` control the mesh and world contributions independently. For volumes use `volume_bounces`, `volume_biased`, `volume_step_rate` and `volume_max_steps`. The `world` object accepts `volume_sampling` and `volume_step_size`. The `materials` map accepts `volume_sampling`, `volume_step_rate`, `emission_sampling` and `use_bump_map_correction` by material data name. The five `use_pass_volume_` switches are `direct`, `indirect`, `scatter`, `transmit` and `majorant`. Scatter and transmit expose the RGBE-filtered path guiding buffers, not the raw accumulated radiance.
