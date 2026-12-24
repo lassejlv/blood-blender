@@ -16,6 +16,8 @@ properties that are compared for each kind of data-block. The port reads the sam
 
 In every value `"@Mesh/Cube"` is a data-block and `"#Collection/A"` its session uid.
 """
+import re
+
 import bpy
 from mathutils import Matrix
 
@@ -297,6 +299,25 @@ def tree(top, vl, depth, lines):
         tree(child, vl, depth + 1, lines)
 
 
+NUMBER = re.compile(r"-?\d+\.\d+(?:e[-+]?\d+)?")
+
+
+class Clipboard:
+    """Stands in for the clipboard, which Blender does not have without a window."""
+
+    clipboard = None
+
+    @classmethod
+    def attach(cls):
+        from bl_operators import copy_global_transform as script
+        paste = script.OBJECT_OT_paste_transform
+        if not hasattr(paste, "read_text"):
+            paste.read_text = paste.string_to_matrix
+            paste.string_to_matrix = classmethod(lambda own, _: own.read_text((cls.clipboard or "").strip()))
+            write = script._copy_matrix_to_clipboard
+            script._copy_matrix_to_clipboard = lambda _, matrix: write(cls, matrix)
+
+
 MISCOUNTED = set()  # Blocks of this case whose users Blender itself loses count of.
 
 
@@ -324,6 +345,9 @@ def state(w, table):
         lines = []
         fields(out, w, "Scene " + scene.name, scene, table["Scene"], lines)
         out["Scene %s text" % scene.name] = items.text(lines)
+    if Clipboard.clipboard:
+        out["clipboard"] = items.values([float(n) for n in NUMBER.findall(Clipboard.clipboard)], w)
+        doc.append("clipboard: " + NUMBER.sub("#", Clipboard.clipboard).replace("\n", "|"))
     doc.append("visible: " + ", ".join(o.name for o in vl.objects if o.visible_get()))
     out["document"] = items.text(doc)
     shows = {o.name for o in vl.objects if o.visible_get()}
@@ -378,6 +402,8 @@ def run(name, props):
 
 
 def scene(case, w):
+    Clipboard.attach()
+    Clipboard.clipboard = case.get("clipboard")
     MISCOUNTED.clear()
     MISCOUNTED.update(case.get("miscounted", ()))
     build(items.read(case["scene"]), case.get("meshes", {}))

@@ -30,7 +30,7 @@ def check(name, feature, cases, scene="yard", tolerance=TOLERANCE, sweep=(), **s
 
 def op(id, *cases, name=None, **shared):
     """An operator: each case is its properties, or a whole case when it has a key of one."""
-    whole = ("miscounted", "props", "set", "layer", "before", "refused", "call", "context")
+    whole = ("clipboard", "miscounted", "props", "set", "layer", "before", "refused", "call", "context")
     full = [c if any(k in c for k in whole) else {"props": c} for c in cases or [{}]]
     check(name or id.replace(".", " "), "op." + id, full, **shared)
 
@@ -443,6 +443,18 @@ OWN = {"House": {'["weight"]': 2.5, '["count"]': 3, '["title"]': "Home"}, "Mesh/
 op("object.assign_property_defaults", *[{"props": {"process_data": d}, "set": OWN, "layer": {"select": [], "active": a}} for d in (True, False) for a in ("House", "Handle")],
    {"props": {}, "set": OWN, "before": go(("POSE", False)), "layer": {"active": "Bones"}}, {"props": {}, "before": go(("EDIT", False)), "layer": {"active": "House"}, "refused": True}, scene="every mode")
 op("scene.drop_scene_asset", {"session_uid": "#Scene/Other"}, {"props": {}, "refused": True}, scene="two scenes")
+
+FROM = {"Scene/Scene": {"tool_settings.anim_relative_object": "@Shed", "tool_settings.anim_mirror_object": "@Door.L"}}
+PYTHON = "Matrix((\n    (0.0, -2.0, 0.0, 4.0),\n    (1.0, 0.0, 0.5, 5.0),\n    (0.0, 0.0, 3.0, -6.0),\n    (0.0, 0.0, 0.0, 1.0),\n))"
+LINES = "0.0 -2.0 0.0 4.0\n1.0 0.0 0.5 5.0\n0.0 0.0 3.0 -6.0\n0.0 0.0 0.0 1.0"
+SHOWN = "<Matrix 4x4 (0.6000, -0.8000,  0.0000, 1.0000)\n            (0.8000,  0.6000,  0.0000, 2.0000)\n            (0.0000,  0.0000,  1.0000, 3.0000)\n            (0.0000,  0.0000,  0.0000, 1.0000)>"
+op("object.copy_global_transform", *[{"props": {}, "layer": {"active": a}, "set": x} for a in ("House", "Knob", "Camera") for x in ({}, SWING[1])], {"props": {}, "layer": {"active": None}, "refused": True})
+op("object.copy_relative_transform", *[{"props": {}, "layer": {"active": a}, "set": x} for a in ("House", "Knob") for x in ({}, FROM)], {"props": {}, "set": {"Scene/Scene": {"camera": None}}, "refused": True})
+op("object.paste_transform", *[{"props": {}, "clipboard": t, "layer": {"active": a}, "set": x} for t in (PYTHON, LINES, SHOWN) for a, x in (("Shed", {}), ("Knob", {}), ("House", SWING[1]))],
+   *[{"props": {"use_relative": True}, "clipboard": PYTHON, "layer": {"active": "Knob"}, "set": x} for x in ({}, FROM)],
+   *[{"props": {"use_mirror": True, "mirror_axis_loc": l, "mirror_axis_rot": r}, "clipboard": SHOWN, "layer": {"active": a}, "set": FROM} for l in "xyz" for r in "xyz" for a in ("Shed", "Knob")],
+   {"props": {}, "before": [["object.copy_global_transform", {}]], "layer": {"active": "Knob"}}, {"props": {"use_mirror": True}, "clipboard": PYTHON, "refused": True},
+   *[{"props": {}, "clipboard": t, "refused": True} for t in ("", "a matrix", "Matrix((1.0, 2.0))", "1.0 2.0")], *[{"props": {"method": m, "bake_step": 2}, "clipboard": PYTHON, "refused": True} for m in ("EXISTING_KEYS", "BAKE")])
 
 
 def main():
