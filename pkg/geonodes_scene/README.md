@@ -5,12 +5,18 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 | File | From |
 |---|---|
 | `nodes/instances.blood` | `node_geo_{geometry_to_instance,translate_instances,rotate_instances,scale_instances,set_instance_transform}.cc`, `node_geo_input_instance_*.cc` |
-| `nodes/points.blood` | `node_geo_{points,instances_to_points,points_to_vertices,index_of_nearest}.cc` |
+| `nodes/points.blood` | `node_geo_{points,instances_to_points,points_to_vertices,index_of_nearest,merge_points,set_points_type}.cc` |
 | `nodes/groups.blood` | `node_geo_split_to_instances.cc`; the groups come in the order of Blender's hash table |
 | `nodes/pencil.blood` | `node_geo_*grease_pencil*.cc`, `node_geo_merge_layers.cc`, `merge_layers.cc` |
-| `nodes/files.blood` | `node_geo_import_{text,csv,ply,stl,obj}.cc`, `csv_reader.cc`, `csv_parse.cc`; the other readers are in `pkg/formats` |
+| `nodes/files.blood` | `node_geo_import_{text,csv,ply,stl,obj,spz}.cc`, `csv_reader.cc`, `csv_parse.cc`; the other readers are in `pkg/formats` |
 | `nodes/realize.blood` | `realize_instances.cc`; the joining itself is `geonodes.join_geometries` |
+| `nodes/images.blood` | `node_geo_image_{info,texture}.cc`, `image.cc`, `image_gen.cc`, `readimage.cc`; the files are read by `pkg/pixels` and `image` |
+| `spz.blood` | `io/spz/intern/*.cc` |
 | `nodes/scene.blood`, `nodes/camera.blood`, `names.blood` | `node_geo_{object_info,collection_info,collection_children,self_object,input_*,camera_info}.cc`, `camera.cc`, `BLI_strcasecmp_natural` |
+| `nodes/tools.blood` | `node_geo_tool_{3d_cursor,active_element,selection,set_selection}.cc`, `node_geo_{mouse_position,viewport_transform}.cc`, `mesh_select_*_flush` |
+| `nodes/gizmos.blood` | `node_geo_gizmo_{dial,linear,transform}.cc`, evaluation only: nothing draws or drags them yet |
+| `operators/points.blood` | `editors/pointcloud/intern/*.cc`, `object_pointcloud_add_exec` |
+| `operators/modifier.blood` | `geometry_node_tree_copy_assign` and `geometry_nodes_input_attribute_toggle` of `object_modifier.cc`, `MoveModifierToNodes` of `geometry_nodes.py` |
 | `bounds.blood` | `geometry_set.cc`, `node_geo_input_instance_bounds.cc` |
 
 `python3 pkg/geonodes_scene/parity.py` writes `parity.json`, which compares them with the real Blender. A case can have a "scene" with objects, collections and render settings; `pkg/geonodes_check/oracle.py` describes it at its top. Render settings stay from one case to the next, so a case that needs some says all of them.
