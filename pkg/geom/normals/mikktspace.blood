@@ -1,0 +1,533 @@
+// SPDX-FileCopyrightText: 2011 Morten S. Mikkelsen
+// SPDX-FileCopyrightText: 2012-2021 Meta Platforms, Inc. and affiliates.
+// SPDX-FileCopyrightText: 2020-2023 Blender Authors
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Tangent space for normal maps. Ports intern/mikktspace of Blender 5.3.1: mikktspace.hh,
+// mikk_atomic_hash_set.hh, mikk_float3.hh and mikk_util.hh. Changed from those: written in Blood,
+// on flat arrays, with vertices numbered in the order they are first seen, neighbours found
+// without a hash, and groups filled without recursion.
+//
+// The results are those of the C++ on one thread. From 10,000 faces on the C++ sums tangents and
+// welds vertices on many threads in whatever order they come, so its last bits change from run to
+// run. The threaded version here gives the bits of one thread.
+namespace geom
+
+/// What the algorithm reads. A "face" is a triangle or quad here; its corners are
+/// `spaces[faces[f]..faces[f + 1]]`, and each of them gets a tangent of its own. A face with
+/// another number of corners is left out.
+priv struct MikkMesh {
+    positions: [math.Vec3]
+    corner_verts: [u32]
+    /// By corner.
+    uv: [math.Vec2]
+    /// By corner, or by entry of `spaces` when `normals_by_space`.
+    normals: [math.Vec3]
+    normals_by_space: bool
+    spaces: [u32]
+    faces: [u32]
+    /// The texture coordinates go round a sphere, so an edge may cross the seam.
+    wrap: bool
+}
+
+@derive(Copy)
+priv struct MikkVert { p: math.Vec3, n: math.Vec3, t: math.Vec2 }
+
+priv const MIKK_DEGENERATE: u8 = 1
+/// Its quad has one triangle with an area and one without.
+priv const MIKK_ONE_GOOD: u8 = 2
+/// The triangle has no tangent of its own and joins whichever group comes first.
+priv const MIKK_ANY: u8 = 4
+priv const MIKK_ORIENT: u8 = 8
+
+priv const MIKK_UNSET: u32 = 0xffff_ffff
+
+@derive(Copy)
+priv struct MikkTri {
+    /// Welded vertices.
+    vert: [u32; 3]
+    face: u32
+    /// Where the tangents of its face start.
+    space: u32
+    /// Which corners of its face these are.
+    corner: [u8; 3]
+    flags: u8
+}
+
+@derive(Copy)
+priv struct MikkGroup { tangent: math.Vec3, vert: u32, orient: bool }
+
+@derive(Copy)
+priv struct MikkSpace { tangent: math.Vec3, count: u8, orient: bool }
+
+/// `float3::normalize`: only an exact zero stays as it is.
+@inline(always)
+priv fn mikk_normalize(a: math.Vec3) -> math.Vec3 {
+    let len = len3(a)
+    if len != 0.0 { mul3(a, 1.0 / len) } else { a }
+}
+
+/// `project`: the direction of `v` on the plane with normal `n`.
+@inline(always)
+priv fn mikk_project(n: math.Vec3, v: math.Vec3) -> math.Vec3 { mikk_normalize(sub3(v, mul3(n, dot3(n, v)))) }
+
+@inline(always)
+priv fn mikk_not_zero(x: f32) -> bool { fabs(x) > PRIM_FLT_MIN }
+
+@inline(always)
+@overflow(wrap)
+priv fn mikk_hash_vec(x: f32, y: f32, z: f32) -> u32 {
+    (x.to_bits() * 73856093) ^ (y.to_bits() * 19349663) ^ (z.to_bits() * 83492791)
+}
+
+@inline(always)
+priv fn mikk_rotl(x: u32, k: u32) -> u32 { (x << k) | (x >> (32 - k)) }
+
+/// `hash_float3x3`. The bits count: 0.0 and -0.0 are equal but hash apart, so whether they weld
+/// depends on where they land, and the table below is Blender's to the cell.
+@inline(always)
+@overflow(wrap)
+priv fn mikk_hash(v: MikkVert) -> u32 {
+    let start: u32 = 0xdead_bef7 + 13
+    let a = start + mikk_hash_vec(v.p.x, v.p.y, v.p.z)
+    let b = start + mikk_hash_vec(v.n.x, v.n.y, v.n.z)
+    let c = start + mikk_hash_vec(v.t.x, v.t.y, 1.0)
+    c = (c ^ b) - mikk_rotl(b, 14)
+    a = (a ^ c) - mikk_rotl(c, 11)
+    b = (b ^ a) - mikk_rotl(a, 25)
+    (c ^ b) - mikk_rotl(b, 16)
+}
+
+/// The same for equal vertices, whatever the signs of their zeros.
+@inline(always)
+@overflow(wrap)
+priv fn mikk_tag(v: MikkVert) -> u32 {
+    let h = mikk_hash_vec(v.p.x + 0.0, v.p.y + 0.0, v.p.z + 0.0)
+    h = h * 5 + mikk_hash_vec(v.t.x + 0.0, v.t.y + 0.0, v.n.x + 0.0)
+    h * 5 + mikk_hash_vec(v.n.y + 0.0, v.n.z + 0.0, 0.0)
+}
+
+@inline(always)
+priv fn mikk_same(a: MikkVert, b: MikkVert) -> bool {
+    a.t.x == b.t.x && a.t.y == b.t.y && prim_eq3(a.n, b.n) && prim_eq3(a.p, b.p)
+}
+
+/// `AtomicHashSet` on one thread. A cell holds the tag and the number of a vertex.
+priv struct MikkTable { cells: Vec<u64>, mask: u64, verts: Vec<MikkVert> }
+
+priv const MIKK_EMPTY: u64 = 0xffff_ffff_ffff_ffff
+
+priv fn mikk_table(max_size: u64) -> MikkTable {
+    let capacity = (max_size.to_f64() / 0.8).to_u64() + 1
+    let size: u64 = 1
+    while size < capacity { size *= 2 }
+    MikkTable { cells: Vec.filled(capacity, MIKK_EMPTY), mask: size - 1, verts: Vec.with_capacity(max_size / 4) }
+}
+
+/// The number of the vertex equal to `v`, which is `v` itself when it is new.
+@inline(always)
+priv fn mikk_weld(mut table: MikkTable, v: MikkVert, hash: u32, tag: u32) -> u32 {
+    let capacity = table.cells.len()
+    let at = hash.to_u64() & table.mask
+    if at >= capacity { at = hash.to_u64() % capacity }
+    loop {
+        let cell = table.cells[at]
+        if cell == MIKK_EMPTY { break }
+        let known = cell.to_u32()
+        if (cell >> 32u8).to_u32() == tag && mikk_same(table.verts[known.to_u64()], v) { return known }
+        at += 1
+        if at == capacity { at = 0 }
+    }
+    let new = table.verts.len().to_u32()
+    table.verts.push(v)
+    // A NaN equals nothing, so each one stays alone. Blender puts them in the table all the same,
+    // where many of them take the square of their number to walk past.
+    if mikk_same(v, v) { table.cells[at] = (tag.to_u64() << 32u8) | new.to_u64() }
+    new
+}
+
+@inline(always)
+priv fn mikk_read(m: MikkMesh, space: u64) -> MikkVert {
+    let corner = m.spaces[space].to_u64()
+    MikkVert {
+        p: m.positions[m.corner_verts[corner].to_u64()]
+        n: m.normals[if m.normals_by_space { space } else { corner }]
+        t: m.uv[corner]
+    }
+}
+
+/// True when a quad is cut from corner 0 to 2: along the shorter diagonal of the texture, and of
+/// the mesh when those are the same.
+@inline(always)
+priv fn mikk_cut_02(a: MikkVert, b: MikkVert, c: MikkVert, d: MikkVert) -> bool {
+    let t02 = len_sq2(sub2(c.t, a.t))
+    let t13 = len_sq2(sub2(d.t, b.t))
+    if t02 != t13 { return t02 < t13 }
+    !(len_sq3(sub3(d.p, b.p)) < len_sq3(sub3(c.p, a.p)))
+}
+
+/// How many triangles there are.
+priv fn mikk_count(faces: [u32]) -> u64 {
+    let n: u64 = 0
+    for f in 0..offsets_size(faces) {
+        let size = faces[f + 1] - faces[f]
+        if size == 3 { n += 1 } else if size == 4 { n += 2 }
+    }
+    n
+}
+
+@inline(always)
+priv fn mikk_tri(vert: [u32; 3], corner: [u8; 3], face: u64, space: u64) -> MikkTri {
+    MikkTri { vert, face: face.to_u32(), space: space.to_u32(), corner, flags: MIKK_ANY }
+}
+
+/// `generateInitialVerticesIndexList` and `generateSharedVerticesIndexList`: cuts the quads and
+/// welds corners that are the same in position, normal and texture.
+priv fn mikk_triangles(m: MikkMesh, tris_num: u64) -> (Vec<MikkTri>, Vec<MikkVert>) {
+    let table = mikk_table(tris_num * 3)
+    let tris: Vec<MikkTri> = Vec.with_capacity(tris_num)
+    for f in 0..offsets_size(m.faces) {
+        let s = m.faces[f].to_u64()
+        let size = m.faces[f + 1].to_u64() - s
+        if size != 3 && size != 4 { continue }
+        let a = mikk_read(m, s)
+        let b = mikk_read(m, s + 1)
+        let c = mikk_read(m, s + 2)
+        let ia = mikk_weld(mut table, a, mikk_hash(a), mikk_tag(a))
+        let ib = mikk_weld(mut table, b, mikk_hash(b), mikk_tag(b))
+        if size == 3 {
+            let ic = mikk_weld(mut table, c, mikk_hash(c), mikk_tag(c))
+            tris.push(mikk_tri([ia, ib, ic], [0, 1, 2], f, s))
+            continue
+        }
+        let d = mikk_read(m, s + 3)
+        // The order in which corners reach the table is that of the triangles.
+        if mikk_cut_02(a, b, c, d) {
+            let ic = mikk_weld(mut table, c, mikk_hash(c), mikk_tag(c))
+            let id = mikk_weld(mut table, d, mikk_hash(d), mikk_tag(d))
+            tris.push(mikk_tri([ia, ib, ic], [0, 1, 2], f, s))
+            tris.push(mikk_tri([ia, ic, id], [0, 2, 3], f, s))
+        } else {
+            let id = mikk_weld(mut table, d, mikk_hash(d), mikk_tag(d))
+            let ic = mikk_weld(mut table, c, mikk_hash(c), mikk_tag(c))
+            tris.push(mikk_tri([ia, ib, id], [0, 1, 3], f, s))
+            tris.push(mikk_tri([ib, ic, id], [1, 2, 3], f, s))
+        }
+    }
+    (move tris, std.mem.take(mut table.verts))
+}
+
+/// `degenPrologue`: moves triangles with two corners in one place to the end, and returns how
+/// many are left before them.
+priv fn mikk_part_degenerate(mut tris: Vec<MikkTri>, verts: [MikkVert]) -> u64 {
+    let bad: u64 = 0
+    for t in mut tris {
+        let a = verts[t.vert[0].to_u64()].p
+        let b = verts[t.vert[1].to_u64()].p
+        let c = verts[t.vert[2].to_u64()].p
+        if prim_eq3(a, b) || prim_eq3(a, c) || prim_eq3(b, c) {
+            t.flags |= MIKK_DEGENERATE
+            bad += 1
+        }
+    }
+    if bad == 0 { return tris.len() }
+    for t in 0..tris.len() - 1 {
+        if tris[t].face == tris[t + 1].face && (tris[t].flags ^ tris[t + 1].flags) & MIKK_DEGENERATE != 0 {
+            tris[t].flags |= MIKK_ONE_GOOD
+            tris[t + 1].flags |= MIKK_ONE_GOOD
+        }
+    }
+    let last: Vec<MikkTri> = Vec.with_capacity(bad)
+    let good: u64 = 0
+    for t in 0..tris.len() {
+        let tri = tris[t]
+        if tri.flags & MIKK_DEGENERATE != 0 { last.push(tri) }
+        else {
+            tris[good] = tri
+            good += 1
+        }
+    }
+    for i in 0..last.len() { tris[good + i] = last[i] }
+    good
+}
+
+/// The tangent of one triangle, `initTriangle`, and its flags.
+@inline(always)
+priv fn mikk_tri_tangent(tri: MikkTri, verts: [MikkVert], wrap: bool) -> (math.Vec3, u8) {
+    let a = verts[tri.vert[0].to_u64()]
+    let b = verts[tri.vert[1].to_u64()]
+    let c = verts[tri.vert[2].to_u64()]
+    let t21x = b.t.x - a.t.x
+    let t31x = c.t.x - a.t.x
+    if wrap {
+        t21x -= (t21x + 0.5).floor()
+        t31x -= (t31x + 0.5).floor()
+    }
+    let t21y = b.t.y - a.t.y
+    let t31y = c.t.y - a.t.y
+    let d1 = sub3(b.p, a.p)
+    let d2 = sub3(c.p, a.p)
+    let area = t21x * t31y - t21y * t31x
+    let along_s = sub3(mul3(d1, t31y), mul3(d2, t21y))
+    let along_t = add3(mul3(d1, -t31x), mul3(d2, t21x))
+    let flags = tri.flags
+    let sign: f32 = -1.0
+    if area > 0.0 {
+        flags |= MIKK_ORIENT
+        sign = 1.0
+    }
+    let tangent = v3(0.0, 0.0, 0.0)
+    if mikk_not_zero(area) {
+        let len_s = len_sq3(along_s)
+        if mikk_not_zero(len_s) {
+            tangent = mul3(along_s, sign / len_s.sqrt())
+            if mikk_not_zero(len_sq3(along_t)) { flags &= ~MIKK_ANY }
+        }
+    }
+    (tangent, flags)
+}
+
+/// `calcTexArea`: twice the area on the texture.
+priv fn mikk_tex_area(tri: MikkTri, verts: [MikkVert]) -> f32 {
+    let a = verts[tri.vert[0].to_u64()].t
+    let b = verts[tri.vert[1].to_u64()].t
+    let c = verts[tri.vert[2].to_u64()].t
+    fabs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x))
+}
+
+/// Gives both triangles of a quad the same orientation.
+priv fn mikk_orient_quads(mut tris: Vec<MikkTri>, good: u64, verts: [MikkVert]) {
+    for t in 1..good {
+        let a = tris[t - 1]
+        let b = tris[t]
+        if a.face != b.face || (a.flags ^ b.flags) & MIKK_ORIENT == 0 { continue }
+        if b.flags & MIKK_ANY != 0 || mikk_tex_area(a, verts) >= mikk_tex_area(b, verts) { tris[t].flags ^= MIKK_ORIENT }
+        else { tris[t - 1].flags ^= MIKK_ORIENT }
+    }
+}
+
+/// Around a vertex with more edges than this they are sorted first.
+priv const MIKK_SCAN: u64 = 48
+
+/// `buildNeighbors`: the triangle across each edge, which must run the other way there. Of
+/// several the first that is still free is taken, as in Blender: only triangles with the same
+/// edge ever compare, in rising order, so neither its hash nor its shards show in the result.
+priv fn mikk_neighbors(tris: [MikkTri], verts_num: u64) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.filled(tris.len(), [MIKK_UNSET; 3])
+    assert tris.len() < 0x2000_0000
+    // The edges by their lower vertex: the higher one, the way they run, triangle and side.
+    let starts: Vec<u32> = Vec.filled(verts_num + 2, 0)
+    for t in tris {
+        for i in 0..3 {
+            let j = if i == 2 { 0 } else { i + 1 }
+            starts[std.num.min(t.vert[i], t.vert[j]).to_u64() + 2] += 1
+        }
+    }
+    for v in 2..starts.len() { starts[v] += starts[v - 1] }
+    let edges: Vec<u64> = Vec.filled(tris.len() * 3, 0)
+    for t in 0..tris.len() {
+        let vert = tris[t].vert
+        for i in 0..3 {
+            let a = vert[i]
+            let b = vert[if i == 2 { 0 } else { i + 1 }]
+            let low = std.num.min(a, b).to_u64() + 1
+            let way: u64 = if a < b { 0 } else { 0x8000_0000 }
+            edges[starts[low].to_u64()] = (std.num.max(a, b).to_u64() << 32u8) | way | (t << 2u8) | i
+            starts[low] += 1
+        }
+    }
+    for v in 0..verts_num {
+        let from = starts[v].to_u64()
+        let to = starts[v + 1].to_u64()
+        let sorted = to - from > MIKK_SCAN
+        if sorted { mikk_sort_edges(mut edges, from, to) }
+        for i in from..to {
+            let a = edges[i]
+            if a == MIKK_EMPTY { continue }
+            for j in i + 1..to {
+                let b = edges[j]
+                if (a ^ b) >> 31u8 == 1 {
+                    let ta = (a & 0x7fff_ffff) >> 2u8
+                    let tb = (b & 0x7fff_ffff) >> 2u8
+                    out[ta][a & 3] = tb.to_u32()
+                    out[tb][b & 3] = ta.to_u32()
+                    edges[j] = MIKK_EMPTY
+                    break
+                }
+                if sorted && b != MIKK_EMPTY && (a ^ b) >> 32u8 != 0 { break }
+            }
+        }
+    }
+    out
+}
+
+/// By the higher vertex, then by triangle.
+@cold
+priv fn mikk_sort_edges(mut edges: Vec<u64>, from: u64, to: u64) {
+    let part: Vec<u64> = [edges[i].rotate_left(32) for i in from..to]
+    // Which way the edge runs must not count, so it moves to the lowest bit.
+    for e in mut part {
+        let low = e >> 32u8
+        e = (e << 32u8) | ((low & 0x7fff_ffff) << 1u8) | (low >> 31u8)
+    }
+    part.sort()
+    for i in from..to {
+        let e = part[i - from]
+        edges[i] = (e & 0xffff_ffff_0000_0000) | ((e & 1) << 31u8) | ((e & 0xffff_ffff) >> 1u8)
+    }
+}
+
+/// Walks from triangle to triangle around the vertex of a group, `assignRecur`.
+@inline(always)
+priv fn mikk_walk(mut tris: Vec<MikkTri>, neighbors: [[u32; 3]], mut groups: Vec<[u32; 3]>, from: u32, id: u32, vert: u32, orient: u8, left: bool) {
+    let next = from
+    while next != MIKK_UNSET {
+        let t = next.to_u64()
+        let tri = tris[t]
+        let i: u64 = if tri.vert[0] == vert { 0 } else if tri.vert[1] == vert { 1 } else { 2 }
+        let g = groups[t]
+        if g[i] != MIKK_UNSET { return }
+        // The first group to reach a triangle without a tangent decides its orientation.
+        if tri.flags & MIKK_ANY != 0 && g[0] == MIKK_UNSET && g[1] == MIKK_UNSET && g[2] == MIKK_UNSET {
+            tris[t].flags = (tri.flags & ~MIKK_ORIENT) | orient
+        } else if tri.flags & MIKK_ORIENT != orient { return }
+        groups[t][i] = id
+        next = neighbors[t][if left { i } else if i > 0 { i - 1 } else { 2 }]
+    }
+}
+
+/// `build4RuleGroups`: the corners around a vertex that share a tangent.
+priv fn mikk_groups(mut tris: Vec<MikkTri>, neighbors: [[u32; 3]]) -> (Vec<[u32; 3]>, Vec<MikkGroup>) {
+    let of_tri: Vec<[u32; 3]> = Vec.filled(neighbors.len(), [MIKK_UNSET; 3])
+    let groups: Vec<MikkGroup> = []
+    for t in 0..neighbors.len() {
+        if tris[t].flags & MIKK_ANY != 0 { continue }
+        for i in 0..3 {
+            if of_tri[t][i] != MIKK_UNSET { continue }
+            let id = groups.len().to_u32()
+            of_tri[t][i] = id
+            let vert = tris[t].vert[i]
+            let orient = tris[t].flags & MIKK_ORIENT
+            groups.push(MikkGroup { tangent: v3(0.0, 0.0, 0.0), vert, orient: orient != 0 })
+            mikk_walk(mut tris, neighbors, mut of_tri, neighbors[t][i], id, vert, orient, true)
+            mikk_walk(mut tris, neighbors, mut of_tri, neighbors[t][if i > 0 { i - 1 } else { 2 }], id, vert, orient, false)
+        }
+    }
+    (move of_tri, move groups)
+}
+
+/// What a triangle adds to the groups of its corners, `accumulateTSpaces`: its tangent on the
+/// plane of each corner's normal, times the angle there.
+@inline(always)
+priv fn mikk_tri_adds(tri: MikkTri, verts: [MikkVert], tangent: math.Vec3) -> [math.Vec3; 3] {
+    let a = verts[tri.vert[0].to_u64()]
+    let b = verts[tri.vert[1].to_u64()]
+    let c = verts[tri.vert[2].to_u64()]
+    let cos_a = dot3(mikk_project(a.n, sub3(b.p, a.p)), mikk_project(a.n, sub3(c.p, a.p)))
+    let cos_b = dot3(mikk_project(b.n, sub3(c.p, b.p)), mikk_project(b.n, sub3(a.p, b.p)))
+    let cos_c = dot3(mikk_project(c.n, sub3(a.p, c.p)), mikk_project(c.n, sub3(b.p, c.p)))
+    [
+        mul3(mikk_project(a.n, tangent), prim_acos_approx(prim_clamp(cos_a, -1.0, 1.0))),
+        mul3(mikk_project(b.n, tangent), prim_acos_approx(prim_clamp(cos_b, -1.0, 1.0))),
+        mul3(mikk_project(c.n, tangent), prim_acos_approx(prim_clamp(cos_c, -1.0, 1.0))),
+    ]
+}
+
+/// The end of `generateTSpaces`: the tangent of each corner of a face, from one group or two.
+priv fn mikk_spaces(spaces_num: u64, tris: [MikkTri], of_tri: [[u32; 3]], mut groups: Vec<MikkGroup>) -> Vec<MikkSpace> {
+    for g in mut groups { g.tangent = mikk_normalize(g.tangent) }
+    let out: Vec<MikkSpace> = Vec.filled(spaces_num, MikkSpace { tangent: v3(1.0, 0.0, 0.0), count: 0, orient: false })
+    for t in 0..of_tri.len() {
+        for i in 0..3 {
+            let id = of_tri[t][i]
+            if id == MIKK_UNSET { continue }
+            let g = groups[id.to_u64()]
+            let s = tris[t].space.to_u64() + tris[t].corner[i].to_u64()
+            let old = out[s]
+            let tangent = if old.count == 0 { g.tangent }
+                else if prim_eq3(old.tangent, g.tangent) { old.tangent }
+                else { mikk_normalize(add3(old.tangent, g.tangent)) }
+            out[s] = MikkSpace { tangent, count: 1, orient: g.orient }
+        }
+    }
+    out
+}
+
+/// `degenEpilogue`: corners of triangles without an area copy the tangent of a corner that welded
+/// to the same vertex, or that lies in the same place in the same quad.
+@cold
+priv fn mikk_copy_degenerate(m: MikkMesh, tris: [MikkTri], good: u64, verts_num: u64, mut out: Vec<MikkSpace>) {
+    // The first corner of a good triangle at each vertex.
+    let first: Vec<u32> = Vec.filled(verts_num, MIKK_UNSET)
+    for t in 0..good {
+        for i in 0..3 {
+            let v = tris[t].vert[i].to_u64()
+            if first[v] == MIKK_UNSET { first[v] = tris[t].space + tris[t].corner[i].to_u32() }
+        }
+    }
+    for t in good..tris.len() {
+        if tris[t].flags & MIKK_ONE_GOOD != 0 { continue }
+        for i in 0..3 {
+            let from = first[tris[t].vert[i].to_u64()]
+            if from == MIKK_UNSET { continue }
+            out[tris[t].space.to_u64() + tris[t].corner[i].to_u64()] = out[from.to_u64()]
+        }
+    }
+    for t in 0..good {
+        if tris[t].flags & MIKK_ONE_GOOD == 0 { continue }
+        let used: u64 = 0
+        for i in 0..3 { used += tris[t].corner[i].to_u64() }
+        // Corners 0 to 3 add up to 6.
+        let missing = tris[t].space.to_u64() + 6 - used
+        let there = mikk_read(m, missing).p
+        for i in 0..3 {
+            let s = tris[t].space.to_u64() + tris[t].corner[i].to_u64()
+            if prim_eq3(mikk_read(m, s).p, there) {
+                out[missing] = out[s]
+                break
+            }
+        }
+    }
+}
+
+/// Writes the tangents to their corners. Where triangles of an n-gon share a corner the last one
+/// stays.
+priv fn mikk_write(m: MikkMesh, spaces: [MikkSpace]) -> Vec<math.Vec4> {
+    let out: Vec<math.Vec4> = Vec.filled(m.corner_verts.len(), v4(0.0, 0.0, 0.0, 0.0))
+    for f in 0..offsets_size(m.faces) {
+        let size = m.faces[f + 1] - m.faces[f]
+        if size != 3 && size != 4 { continue }
+        for s in m.faces[f].to_u64()..m.faces[f + 1].to_u64() {
+            let t = spaces[s]
+            out[m.spaces[s].to_u64()] = v4(t.tangent.x, t.tangent.y, t.tangent.z, if t.orient { 1.0 } else { -1.0 })
+        }
+    }
+    out
+}
+
+/// `genTangSpace`: a tangent for each corner, and in `w` the sign of the bitangent.
+priv fn mikk_tangents(m: MikkMesh) -> Vec<math.Vec4> {
+    let (tris, verts) = mikk_triangles(m, mikk_count(m.faces))
+    let good = mikk_part_degenerate(mut tris, verts)
+    let tangents: Vec<math.Vec3> = Vec.with_capacity(good)
+    for t in 0..good {
+        let (tangent, flags) = mikk_tri_tangent(tris[t], verts, m.wrap)
+        tangents.push(tangent)
+        tris[t].flags = flags
+    }
+    mikk_orient_quads(mut tris, good, verts)
+    let neighbors = mikk_neighbors(tris.view_of()[0..good], verts.len())
+    let (of_tri, groups) = mikk_groups(mut tris, neighbors)
+    for t in 0..good {
+        if tris[t].flags & MIKK_ANY != 0 { continue }
+        let adds = mikk_tri_adds(tris[t], verts, tangents[t])
+        for i in 0..3 {
+            let id = of_tri[t][i]
+            if id != MIKK_UNSET { groups[id.to_u64()].tangent = add3(groups[id.to_u64()].tangent, adds[i]) }
+        }
+    }
+    let out = mikk_spaces(m.spaces.len(), tris, of_tri, mut groups)
+    if good != tris.len() { mikk_copy_degenerate(m, tris, good, verts.len(), mut out) }
+    mikk_write(m, out)
+}
