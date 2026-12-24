@@ -3,6 +3,7 @@
 
 A case can replace the shader graph of "paint" (the cubes), "ground" or "sky", and set what the setting
 needs in "cycles", "cycles_object", "cycles_material", "cycles_light", "cycles_world", "render" and "layer".
+"groups" are node groups by name, inner ones first.
 "raise" lifts the cube off the ground: where the two touch, the last bit of a hit decides what is seen. settings.blood reads the same words."""
 from pathlib import Path
 import sys
@@ -14,18 +15,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import document
 
 
+def pick(sockets, name):
+    """By identifier, or by name for the sockets of a group, whose identifiers Blender makes up."""
+    return next((s for s in sockets if s.identifier == name), None) or next(s for s in sockets if s.name == name)
+
+
+def groups(specs):
+    for name, spec in specs.items():
+        tree = bpy.data.node_groups.new(name, "ShaderNodeTree")
+        for side, rows in (("INPUT", spec["inputs"]), ("OUTPUT", spec["outputs"])):
+            for socket, kind, value in rows:
+                made = tree.interface.new_socket(socket, in_out=side, socket_type=kind)
+                if value is not None:
+                    made.default_value = value
+        graph(tree, spec)
+
+
 def graph(tree, spec):
     tree.nodes.clear()
     for name, kind, props, inputs in spec["nodes"]:
         n = tree.nodes.new(kind)
         n.name = name
         for key, value in props.items():
-            setattr(n, key, value)
+            setattr(n, key, bpy.data.node_groups[value] if key == "node_tree" else value)
         for key, value in inputs.items():
-            next(s for s in n.inputs if s.identifier == key).default_value = value
+            pick(n.inputs, key).default_value = value
     for a, out, b, into in spec["links"]:
-        tree.links.new(next(s for s in tree.nodes[a].outputs if s.identifier == out),
-                       next(s for s in tree.nodes[b].inputs if s.identifier == into))
+        tree.links.new(pick(tree.nodes[a].outputs, out), pick(tree.nodes[b].inputs, into))
 
 
 def targets(s):
@@ -46,6 +62,7 @@ def check(case, writer):
     node = case["feature"].startswith("node.")
     if node:
         before, _ = document.x.render()
+    groups(case.get("groups", {}))
     for word, tree in (("paint", cube.data.materials[0].node_tree), ("ground", s.objects["Plane"].data.materials[0].node_tree),
                        ("sky", s.world.node_tree)):
         if word in case:
