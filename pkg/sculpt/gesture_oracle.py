@@ -17,13 +17,27 @@ def measure(case):
     area = next(a for a in c.screen.areas if a.type == "VIEW_3D")
     region = next(r for r in area.regions if r.type == "WINDOW")
     with c.temp_override(window=c.window, area=area, region=region):
-        if case.get("trim"):
+        color = case.get("feature") == "op.sculpt.mask_by_color"
+        if color:
+            bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4)
+        elif case.get("trim"):
             bpy.ops.mesh.primitive_cube_add(size=1.5, calc_uvs=False)
         else:
             bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8)
         mesh = c.object.data
         mesh.use_mirror_x = False
-        if case.get("trim"):
+        if color:
+            mesh.vertices[12].co.z = 0.375
+            for i, item in enumerate(mesh.attributes.new(".sculpt_mask", "FLOAT", "POINT").data):
+                item.value = (i % 5) / 4
+            for i, item in enumerate(mesh.attributes.new(".sculpt_face_set", "INT", "FACE").data):
+                item.value = 3 + i % 4
+            layer = mesh.color_attributes.new(name="Paint", type="FLOAT_COLOR", domain="POINT")
+            for i, item in enumerate(layer.data):
+                item.color = (i % 5 / 4, i // 5 / 4, 0.5, 1.0)
+            mesh.color_attributes.active_color = layer
+            mesh.update()
+        elif case.get("trim"):
             for face in mesh.polygons:
                 face.use_smooth = True
             for seq in (mesh.polygons, mesh.edges, mesh.vertices):
