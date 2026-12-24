@@ -37,7 +37,7 @@ Every function that the tests call gives **the same bits** as Blender's plugin o
 
 Not compared with Blender: `splat`, `splat_mac`, `set_bound`, `safe_divide`, `join_max`, `max_of3` and `clamp_grid`, which are ported but no test calls.
 
-What had to be right for that: settings lose everything after six decimals on their way into Mantaflow's scripts; `pow(x, 0.5)` is not a square root; Blender's processor turns numbers below 1.2e-38 into zero, which thin smoke reaches; heat and smoke copy green and blue the wrong way round in cells where nothing flows in. A domain that moves is one frame late in Blender, because its modifier does not ask for its own place: `Domain` uses the matrix you give it.
+What had to be right for that: settings lose everything after six decimals on their way into Mantaflow's scripts; `pow(x, 0.5)` is not a square root; Blender's processor turns numbers below 1.2e-38 into zero, which thin smoke reaches; of coloured smoke, green and blue change places in the inflow grids where nothing flows in. A domain that moves is one frame late in Blender (with one thread), because its modifier does not ask for its own place first: `Domain` uses the matrix you give it.
 
 Speed on 64 x 64 x 64 cells, on a 4-core cloud machine: `advect_mac` 26 ms and the smoke pressure solve 42 ms (median, `blood bench -k bench_fluid`, one thread). Blender's plugins take 54 and 106 ms with `--threads 1`, 16 and 27 ms with 4 threads (best of 9, `tests/oracle/fluid_time.py`).
 
