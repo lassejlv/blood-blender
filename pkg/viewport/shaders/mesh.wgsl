@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+struct View { winmat: mat4x4f, viewmat: mat4x4f, size: vec4f }
+@group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<storage, read> positions: array<f32>;
 struct V { @builtin(position) pos: vec4f, @location(0) n: vec3f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
