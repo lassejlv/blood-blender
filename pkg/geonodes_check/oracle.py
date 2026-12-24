@@ -20,6 +20,10 @@ A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one
     {"layers": [{"name": "a", "strokes": [x, y, z, ..], "offsets": [0, 4, ..], "attributes": {}}, ..], "attributes": {}}
     {"instances": [geometry, ..], "handles": [0, 1, ..], "matrices": [[16 numbers, row by row], ..]}
 
+"scene" is what is there before the nodes: {"objects": {"a": {"geometry": .., "props": {"location": [1, 2, 3]}},
+"eye": {"camera": {"lens": 35}}}, "collections": {"c": {"objects": ["a"], "children": [], "props": {}}},
+"props": {"render.resolution_x": 640}}. A collection comes after those inside it.
+
 "inputs" and "props" are those of the group. What the group has no input for says which modes of the
 nodes inside it the case goes through, for the score.
 
@@ -77,6 +81,40 @@ def data_block(kind, name):
     return at.new(name)
 
 
+def make_scene(case):
+    """The objects, collections and render settings of a case, before its nodes name them."""
+    scene = bpy.context.scene
+    spec = case.get("scene") or {}
+
+    def put(owner, props):
+        for path, value in props.items():
+            *way, last = path.split(".")
+            at = owner
+            for step in way:
+                at = getattr(at, step)
+            if isinstance(value, dict):
+                value = data_block(value["data"], value["name"])
+            setattr(at, last, value)
+
+    for name, w in (spec.get("objects") or {}).items():
+        if "camera" in w:
+            data = bpy.data.cameras.new(name)
+        else:
+            data = make_data(described(w["geometry"]))
+        drivers.add_object(name, data)
+    for name, w in (spec.get("objects") or {}).items():
+        put(bpy.data.objects[name], w.get("props") or {})
+        put(bpy.data.objects[name].data, w.get("camera") or {})
+    for name, w in (spec.get("collections") or {}).items():
+        made = bpy.data.collections.new(name)
+        put(made, w.get("props") or {})
+        for child in w.get("children", ()):
+            made.children.link(bpy.data.collections[child])
+        for ob in w.get("objects", ()):
+            made.objects.link(bpy.data.objects[ob])
+    put(scene, spec.get("props") or {})
+
+
 def make_group(case):
     group = bpy.data.node_groups.new("group", "GeometryNodeTree")
     sides = case.get("interface") or {}
@@ -99,6 +137,8 @@ def make_group(case):
                 menus.append((node, "value", v))
             elif node.bl_rna.properties[k].type == "COLLECTION":
                 add_items(getattr(node, k), v)
+            elif isinstance(v, dict) and "data" in v:
+                setattr(node, k, data_block(v["data"], v["name"]))
             else:
                 items.set_props(node, {k: v})
     for node, other in pairs:
@@ -162,11 +202,17 @@ def make_data(spec):
     return data
 
 
+def described(spec):
+    """What a file holds, which is a mesh or anything else described here."""
+    if not isinstance(spec, str):
+        return spec
+    inner = items.read(spec)
+    return {"mesh": spec} if "positions" in inner else inner
+
+
 def geometry_socket(tree, spec):
     """The output of nodes that make this geometry."""
-    if isinstance(spec, str):  # A file: a mesh, or anything else described here.
-        inner = items.read(spec)
-        spec = {"mesh": spec} if "positions" in inner else inner
+    spec = described(spec)
     if "join" in spec or "instances" in spec:
         join = tree.nodes.new("GeometryNodeJoinGeometry")
         for part in reversed(spec.get("join") or spec["instances"]):  # The newest link comes first.
@@ -220,6 +266,7 @@ def fill_inputs(tree, node, inputs, given):
 
 
 def tree(case, w):
+    make_scene(case)
     group = make_group(case)
     old = items.set_props
 
@@ -258,11 +305,7 @@ def modifier(case, w):
     for an attribute, and "store" gives the attributes that outputs become their names.
     """
     group = make_group(case)
-    spec = case["geometry"]
-    if isinstance(spec, str):
-        inner = items.read(spec)
-        spec = {"mesh": spec} if "positions" in inner else inner
-    ob = drivers.add_object("subject", make_data(spec))
+    ob = drivers.add_object("subject", make_data(described(case["geometry"])))
     m = ob.modifiers.new("m", "NODES")
     m.node_group = group
     items.set_props(m, case.get("props"))
