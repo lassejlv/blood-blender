@@ -71,7 +71,7 @@ xvfb-run -a ~/blender/blender -t 1 --factory-startup --gpu-backend opengl --pyth
 SUBDIV_MULTIRES=/tmp/multires blood test pkg/subdiv -k multires --release --show-output
 ```
 
-Displacement is stored along axes taken from the derivatives of the surface. Where those almost vanish or almost line up, the last digit of the input decides the result, in Blender as here. So a vector may differ by 1e-5 of the size of the mesh, plus 8 times as far as our own result moves when its input moves by 5e-7. All but 18,580 vectors (1.4%) are within the plain 1e-5; the most any needs is 6.3 times. Where the axes lie exactly in a plane Blender stores no displacement, and so does this.
+Displacement is stored along axes taken from the derivatives of the surface. Where those almost vanish or almost line up, the last digit of the input decides the result, in Blender as here. So a vector may differ by 1e-5 of the size of the mesh, plus 8 times as far as our own result moves when its input moves by 5e-7. All but 18,580 vectors (1.4%) are within the plain 1e-5; the most any needs is 6.3 times. The 8 is the worst case of rounding in the 20 control points a point blends, against a typical one: √(3 · 20) = 7.7. Six was tried first, and one vector missed it. Where the axes lie exactly in a plane Blender stores no displacement, and so does this.
 
 Functions Blender cannot be asked about from outside (`grids` without displacement, `neighbors`, `stitch_faces`, `set_masks`) are held against the subdivided mesh instead.
 
