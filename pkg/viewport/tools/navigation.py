@@ -15,8 +15,15 @@ def navigation(case, writer):
             bpy.ops.object.camera_add()
             bpy.context.scene.camera = bpy.context.object
             bpy.context.space_data.camera = bpy.context.object
+            settings = bpy.context.scene.render
+            settings.resolution_x, settings.resolution_y = case.get("render", [1920, 1080])
+            settings.resolution_percentage = case.get("percentage", 100)
             bpy.context.view_layer.update()
+        if "size" in case:
+            assert (r.width, r.height) == tuple(case["size"])
         view.view_perspective = case.get("projection", "PERSP")
+        view.view_camera_offset = case.get("offset", (0, 0))
+        view.view_camera_zoom = case.get("zoom", 0)
         view.view_camera_roll = case.get("roll", 0)
         view.use_view_flip_x = case.get("flipped", False)
         # Background mode retains the saved view inverse, even if the quaternion
@@ -26,7 +33,6 @@ def navigation(case, writer):
         view.view_distance = case.get("distance", 10)
         bpy.context.space_data.lens = case.get("lens", 50)
         if "cube" in case:
-            assert (r.width, r.height) == tuple(case["size"])
             bpy.ops.mesh.primitive_cube_add(size=case["cube"], location=case["center"])
             bpy.context.view_layer.update()
         if "cursor" in case:
@@ -38,6 +44,7 @@ def navigation(case, writer):
                 view.view_perspective == "ORTHO", bpy.context.space_data.lens,
                 *view.view_camera_offset, view.view_camera_zoom,
                 view.view_perspective == "CAMERA", view.view_camera_roll, view.use_view_flip_x,
+                *bpy.context.scene.cursor.location, *bpy.context.scene.cursor.matrix.to_quaternion(),
             ]
 
         before = state()
