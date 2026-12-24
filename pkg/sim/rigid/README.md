@@ -37,7 +37,7 @@ Equal to Blender to the last bit of the f64 transforms inside Bullet, in every f
 
 Two things can still part a long run from Blender's:
 
-- **The C library.** `trig.blood` gives the bits of glibc 2.39's `sin`, `cos`, `asin`, `acos`, `atan2` and `pow` on a processor without fused multiply-add. With it, glibc rounds about one result in a thousand differently. `rigid_constraints` was therefore made with `GLIBC_TUNABLES=glibc.cpu.hwcaps=-FMA,-AVX2,-FMA4`. Without that setting two of its six scenes differ from here, by 7e-18 in the last frame and by 8e-9; every scene of the other fixtures comes out the same either way.
+- **The C library.** `trig.blood` gives the bits of glibc 2.39's `sin`, `cos`, `asin`, `acos`, `atan2` and `pow` on a processor with fused multiply-add, compared on millions of numbers with none different. On an older processor, or with another C library, Blender itself rounds about one result in a thousand differently, and so gives another last bit than here. A pile of 600 bodies turns that bit into another resting place within 20 frames.
 - **Addresses.** Bullet's tree of boxes compares the addresses of its nodes when it tidies itself. Here a node made later counts as the lower address, which holds in the scenes above but depends on Blender's allocator.
 
 ## Not here

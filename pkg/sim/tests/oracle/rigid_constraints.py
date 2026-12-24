@@ -1,15 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Every kind of constraint with its limits, springs and motors, chains, and breaking.
-
-Run it with the C library's plain sin, cos, asin and atan2, which are the ones rigid/trig.blood ports:
-    GLIBC_TUNABLES=glibc.cpu.hwcaps=-FMA,-AVX2,-FMA4 ~/blender/blender ...
-With the variants for processors with fused multiply-add, two scenes differ: "limits" by 7e-18 in
-the last frame and "springs" by 8e-9.
 """
 import os
 import sys
-
-assert "-FMA" in os.environ.get("GLIBC_TUNABLES", ""), "see the top of this file"
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rigid_scene import *
