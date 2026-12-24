@@ -22,6 +22,9 @@ struct Fixture {
   void vn(const float *x, int n) { for (int k = 0; k < n; k++) v(x[k]); }
 };
 
+inline uint64_t mix(uint64_t h, uint32_t x) { return (h ^ x) * 0x100000001b3ull; }
+#define MIX 0xcbf29ce484222325ull
+
 // The same small generator everywhere, so that a program gives the same numbers each time.
 struct Rng {
   uint64_t s;
