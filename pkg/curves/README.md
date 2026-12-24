@@ -27,6 +27,8 @@ let normals = c.evaluated_normals(e, tangents)
 | `Curves.trim` | `trim_curves.cc` |
 | `Curves.convert` | `set_curve_type.cc` |
 | `Curves.reverse` | `curves_geometry.cc` |
+| `circle`, `circle_through`, `arc`, `arc_through`, `line`, `line_along`, `quad`, `rectangle`, `parallelogram`, `trapezoid`, `kite`, `quadratic_bezier`, `bezier_curve`, `spiral`, `star` | `node_geo_curve_primitive_*.cc` |
+| `Curves.sample` | `node_geo_curve_sample.cc` |
 | `sample_uniform`, `sample_at_length`, `interpolate_samples` | `length_parameterize.cc` |
 | the `Blend` trait: how each attribute type is mixed | `BKE_attribute_math.hh` |
 
@@ -36,6 +38,7 @@ let normals = c.evaluated_normals(e, tangents)
 
 | What | Largest difference |
 |---|---|
+| primitives, samples along a curve | 3e-7 |
 | curve to mesh: vertices, edges, faces, corners, attributes | same order, positions 2.4e-7 |
 | resample, subdivide, fillet, trim, reverse, convert | same points and handle types, positions 5e-7 |
 | evaluated points (custom knots too), Bezier handles, lengths, attributes | none, equal to the last bit |
@@ -60,4 +63,4 @@ Blender's evaluation times also hold the bounds of the evaluated points, so the 
 
 ## Not ported yet
 
-The handle options of `Curves.convert` have no fixture. Bevel and extrude of curve objects, NURBS surfaces, metaballs, text. Attributes that hold quaternions, matrices and pairs of integers.
+Bevel and extrude of curve objects, NURBS surfaces, metaballs, text. Attributes that hold quaternions, matrices and pairs of integers.
