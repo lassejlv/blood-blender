@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Written for this port in the place of intern/cycles/bvh (bvh2.cpp, build.cpp, binning.cpp, embree.cpp): a tree
+// with eight children a node, which Embree also uses on AVX2. What goes in it and the bounds follow
+// scene/object.cpp (compute_bounds), scene/hair.cpp (bounds_grow) and scene/pointcloud.cpp.
+
+namespace trace
+
+const BINS: u64 = 16
+const LEAF_MAX: u64 = 8
+const PARALLEL_FROM: u64 = 4096
+
+@derive(Copy)
+pub struct Box3 { lo: math.Vec3, hi: math.Vec3 }
+
+const NO_BOX: Box3 = Box3 {
+    lo: math.Vec3 { x: 3.4028235e38, y: 3.4028235e38, z: 3.4028235e38 },
+    hi: math.Vec3 { x: -3.4028235e38, y: -3.4028235e38, z: -3.4028235e38 },
+}
+
+@inline(always)
+priv fn low(a: math.Vec3, b: math.Vec3) -> math.Vec3 { v3(fmin(a.x, b.x), fmin(a.y, b.y), fmin(a.z, b.z)) }
+
+@inline(always)
+priv fn high(a: math.Vec3, b: math.Vec3) -> math.Vec3 { v3(fmax(a.x, b.x), fmax(a.y, b.y), fmax(a.z, b.z)) }
+
+@inline(always)
+pub fn Box3.with(b: Box3, p: math.Vec3) -> Box3 { Box3 { lo: low(b.lo, p), hi: high(b.hi, p) } }
+
+@inline(always)
+pub fn Box3.join(a: Box3, b: Box3) -> Box3 { Box3 { lo: low(a.lo, b.lo), hi: high(a.hi, b.hi) } }
+
+@inline(always)
+pub fn Box3.half_area(b: Box3) -> f32 {
+    let d = b.hi.sub(b.lo)
+    if d.x < 0.0 { return 0.0 }
+    d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+pub fn Box3.is_empty(b: Box3) -> bool { b.hi.x < b.lo.x }
+
+/// The box around a transformed box.
+pub fn Box3.moved(b: Box3, t: Affine) -> Box3 {
+    if b.is_empty() { return b }
+    let out = NO_BOX
+    for i in 0u64..8 {
+        let p = v3(if i & 1 == 0 { b.lo.x } else { b.hi.x }, if i & 2 == 0 { b.lo.y } else { b.hi.y }, if i & 4 == 0 { b.lo.z } else { b.hi.z })
+        out = out.with(t.point(p))
+    }
+    out
+}
+
+// What a leaf holds.
+const LEAF: u32 = 0x8000_0000
+const LEAF_TRIANGLES: u32 = 0
+const LEAF_ITEMS: u32 = 0x4000_0000
+const LEAF_INDEX: u32 = 0x3fff_ffff
+
+/// Eight boxes and where each leads: a node, a leaf (`LEAF` set) or nothing (`NONE`).
+@derive(Copy)
+pub struct Node8 {
+    /// Lower x, y, z then upper x, y, z.
+    b: [simd<f32, 8>; 6]
+    child: [u32; 8]
+    /// Items in a leaf that is not triangles.
+    count: [u32; 8]
+}
+
+/// Eight triangles side by side.
+@derive(Copy)
+pub struct Tri8 {
+    /// x, y, z of the first corners, then the second, then the third.
+    v: [simd<f32, 8>; 9]
+    prim: [u32; 8]
+    object: [u32; 8]
+}
+
+/// Anything tested one at a time: a curve segment, a point, a moving triangle, or an instance (`kind` 0).
+@derive(Copy)
+pub struct Item { kind: u32, object: u32, prim: u32 }
+
+pub struct Bvh {
+    nodes: Vec<Node8>
+    tris: Vec<Tri8>
+    items: Vec<Item>
+    /// The top node, or `NONE` when nothing can be hit.
+    root: u32
+    /// The top node of each shape that is used through instances.
+    shape_root: Vec<u32>
+    bounds: Box3
+    /// Box of each object over the shutter time, in world space.
+    object_bounds: Vec<Box3>
+}
+
+pub fn Bvh.empty() -> Bvh { Bvh { nodes: [], tris: [], items: [], root: NONE, shape_root: [], bounds: NO_BOX, object_bounds: [] } }
+
+@derive(Copy)
+struct Ref { box: Box3, item: Item }
+
+@inline(always)
+priv fn Ref.simple(r: Ref) -> bool { r.item.kind == PRIM_TRIANGLE }
+
+/// Where three times a segment's spline can reach: its Bezier hull with the largest radius around it.
+priv fn segment_box(c: Span4) -> Box3 {
+    let r = fmax(fmax(c.a.r, c.b.r), fmax(c.c.r, c.d.r))
+    let e = v3(r, r, r)
+    let b1 = madd(c.b.p, c.c.p.sub(c.a.p), 1.0 / 6.0)
+    let b2 = madd(c.c.p, c.d.p.sub(c.b.p), -1.0 / 6.0)
+    let b = NO_BOX.with(c.b.p).with(c.c.p).with(b1).with(b2)
+    Box3 { lo: b.lo.sub(e), hi: b.hi.add(e) }
+}
+
+/// Adds the primitives of a shape. `object` is written in each one, or `NONE` when instances share it.
+priv fn push_refs(k: Kernel, shape: Shape, any_object: u32, object: u32, mut refs: Vec<Ref>) {
+    let from = shape.prim_offset
+    let kind = shape.kind
+    let steps = shape.steps
+    for prim in from..from + shape.num_prims {
+        if kind & PRIM_TRIANGLE != 0 {
+            let v = k.tri_verts[prim.to_u64()]
+            let b = NO_BOX
+            for s in 0..steps {
+                let o = shape.position_offset + s * shape.num_verts
+                b = b.with(k.verts[(o + v[0]).to_u64()]).with(k.verts[(o + v[1]).to_u64()]).with(k.verts[(o + v[2]).to_u64()])
+            }
+            if !(finite(b.lo.x + b.lo.y + b.lo.z) && finite(b.hi.x + b.hi.y + b.hi.z)) { continue }
+            refs.push(Ref { box: b, item: Item { kind, object, prim } })
+        } else if kind & PRIM_CURVE != 0 {
+            let c = k.curves[prim.to_u64()]
+            if c.count < 2 { continue }
+            for g in 0..c.count - 1 {
+                let packed = kind | (g << PRIM_BITS)
+                let b = segment_box(k.segment(any_object, prim, packed & ~PRIM_MOTION, 0.5))
+                if kind & PRIM_MOTION != 0 {
+                    for s in 0..steps { b = b.join(segment_box(k.segment(any_object, prim, packed, s.to_f32() / (steps - 1).to_f32()))) }
+                }
+                refs.push(Ref { box: b, item: Item { kind: packed, object, prim } })
+            }
+        } else if kind & PRIM_POINT != 0 {
+            let b = NO_BOX
+            for s in 0..steps {
+                let p = k.keys[(shape.position_offset + s * shape.num_verts + (prim - from)).to_u64()]
+                let e = v3(p.r, p.r, p.r)
+                b = b.with(p.p.sub(e)).with(p.p.add(e))
+            }
+            refs.push(Ref { box: b, item: Item { kind, object, prim } })
+        }
+    }
+}
+
+struct Part { nodes: Vec<Node8>, tris: Vec<Tri8>, items: Vec<Item> }
+
+@derive(Copy)
+struct Range { from: u64, to: u64, box: Box3 }
+
+@inline(always)
+priv fn Range.len(r: Range) -> u64 { r.to - r.from }
+
+priv fn center_of(b: Box3, dim: u64) -> f32 { 0.5 * (axis(b.lo, dim) + axis(b.hi, dim)) }
+
+/// Whether the range can be a leaf: few enough, and all triangles or none.
+priv fn is_leaf(refs: [Ref], r: Range) -> bool {
+    if r.len() > LEAF_MAX { return false }
+    let first = refs[r.from].simple()
+    for i in r.from + 1..r.to { if refs[i].simple() != first { return false } }
+    true
+}
+
+/// Puts what belongs left first. Returns where the right part starts.
+priv fn partition(mut refs: [Ref], from: u64, to: u64, dim: u64, lo: f32, scale: f32, split: u64) -> u64 {
+    let i = from
+    let j = to
+    while i < j {
+        let b = bin_of(center_of(refs[i].box, dim), lo, scale)
+        if b <= split { i += 1 } else {
+            j -= 1
+            let t = refs[i]
+            refs[i] = refs[j]
+            refs[j] = t
+        }
+    }
+    i
+}
+
+@inline(always)
+priv fn bin_of(c: f32, lo: f32, scale: f32) -> u64 {
+    let b = ((c - lo) * scale).to_i32()
+    std.num.clamp(b, 0, (BINS - 1).to_i32()).to_u64()
+}
+
+priv fn box_of(refs: [Ref], from: u64, to: u64) -> Box3 {
+    let b = NO_BOX
+    for i in from..to { b = b.join(refs[i].box) }
+    b
+}
+
+/// Splits a range in two where the surface area heuristic is lowest.
+priv fn split(mut refs: [Ref], r: Range) -> (Range, Range) {
+    let n = r.len()
+    if n <= LEAF_MAX {
+        // A small mixed range: triangles to the left.
+        let i = r.from
+        for j in r.from..r.to {
+            if refs[j].simple() {
+                let t = refs[i]
+                refs[i] = refs[j]
+                refs[j] = t
+                i += 1
+            }
+        }
+        if i > r.from && i < r.to {
+            return (Range { from: r.from, to: i, box: box_of(refs, r.from, i) }, Range { from: i, to: r.to, box: box_of(refs, i, r.to) })
+        }
+    }
+    let c = NO_BOX
+    for i in r.from..r.to { let b = refs[i].box; c = c.with(b.lo.add(b.hi).scale(0.5)) }
+    let best = FLT_MAX
+    let best_dim: u64 = 3
+    let best_split: u64 = 0
+    let best_left = NO_BOX
+    let best_right = NO_BOX
+    for dim in 0u64..3 {
+        let lo = axis(c.lo, dim)
+        let size = axis(c.hi, dim) - lo
+        if !(size > 0.0) { continue }
+        let scale = BINS.to_f32() * 0.99999 / size
+        let boxes: [Box3; 16] = [NO_BOX; 16]
+        let counts: [u64; 16] = [0; 16]
+        for i in r.from..r.to {
+            let b = refs[i].box
+            let at = bin_of(center_of(b, dim), lo, scale)
+            boxes[at] = boxes[at].join(b)
+            counts[at] += 1
+        }
+        let right: [Box3; 16] = [NO_BOX; 16]
+        let acc = NO_BOX
+        for back in 0..BINS { let i = BINS - 1 - back; acc = acc.join(boxes[i]); right[i] = acc }
+        let left = NO_BOX
+        let left_n: u64 = 0
+        for i in 0..BINS - 1 {
+            left = left.join(boxes[i])
+            left_n += counts[i]
+            if left_n == 0 || left_n == n { continue }
+            let cost = left.half_area() * ((left_n + LEAF_MAX - 1) / LEAF_MAX).to_f32()
+                + right[i + 1].half_area() * ((n - left_n + LEAF_MAX - 1) / LEAF_MAX).to_f32()
+            if cost < best { best = cost; best_dim = dim; best_split = i; best_left = left; best_right = right[i + 1] }
+        }
+    }
+    if best_dim == 3 {
+        let m = r.from + n / 2
+        return (Range { from: r.from, to: m, box: box_of(refs, r.from, m) }, Range { from: m, to: r.to, box: box_of(refs, m, r.to) })
+    }
+    let lo = axis(c.lo, best_dim)
+    let m = partition(mut refs, r.from, r.to, best_dim, lo, BINS.to_f32() * 0.99999 / (axis(c.hi, best_dim) - lo), best_split)
+    (Range { from: r.from, to: m, box: best_left }, Range { from: m, to: r.to, box: best_right })
+}
+
+priv fn push_leaf(k: Kernel, mut out: Part, refs: [Ref], r: Range) -> (u32, u32) {
+    if !refs[r.from].simple() {
+        let at = out.items.len().to_u32()
+        for i in r.from..r.to { out.items.push(refs[i].item) }
+        return (LEAF | LEAF_ITEMS | at, r.len().to_u32())
+    }
+    let v: [[f32; 8]; 9] = [[0.0; 8]; 9]
+    let prim: [u32; 8] = [NONE; 8]
+    let object: [u32; 8] = [NONE; 8]
+    for i in 0..r.len() {
+        let it = refs[r.from + i].item
+        prim[i] = it.prim
+        object[i] = it.object
+        // The box is exact, but the corners have to come from the mesh.
+        let t = k.triangle_of(it.prim)
+        let c: [math.Vec3; 3] = [t.a, t.b, t.c]
+        for j in 0u64..3 {
+            v[j * 3][i] = c[j].x
+            v[j * 3 + 1][i] = c[j].y
+            v[j * 3 + 2][i] = c[j].z
+        }
+    }
+    let s = std.simd.f32x8.splat(0.0)
+    let packed: [simd<f32, 8>; 9] = [s; 9]
+    for j in 0u64..9 { packed[j] = std.simd.f32x8.from_array(v[j]) }
+    out.tris.push(Tri8 { v: packed, prim, object })
+    (LEAF | LEAF_TRIANGLES | (out.tris.len() - 1).to_u32(), r.len().to_u32())
+}
+
+/// The corners of a triangle by its number alone: the shape it belongs to is found by its place.
+priv fn Kernel.triangle_of(k: Kernel, prim: u32) -> Tri {
+    let lo: u64 = 0
+    let hi = k.tri_shapes.len()
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if k.tri_shapes[m].0 <= prim { lo = m } else { hi = m }
+    }
+    let o = k.tri_shapes[lo].1
+    let v = k.tri_verts[prim.to_u64()]
+    Tri { a: k.verts[(o + v[0]).to_u64()], b: k.verts[(o + v[1]).to_u64()], c: k.verts[(o + v[2]).to_u64()] }
+}
+
+/// A subtree left for another thread: where its node goes and what is in it.
+struct Job { slot_node: u64, slot: u64, refs: Vec<Ref>, box: Box3 }
+
+/// Builds the node for a range and everything under it, and returns its number. Ranges smaller than
+/// `defer_below` become jobs instead when that is not 0.
+priv fn build_node(k: Kernel, mut out: Part, mut refs: [Ref], whole: Range, defer_below: u64, mut jobs: Vec<Job>) -> u32 {
+    let parts: [Range; 8] = [Range { from: 0, to: 0, box: NO_BOX }; 8]
+    parts[0] = whole
+    let n: u64 = 1
+    while n < 8 {
+        let pick: u64 = 8
+        let area: f32 = -1.0
+        for i in 0..n {
+            if parts[i].box.half_area() > area && !is_leaf(refs, parts[i]) { area = parts[i].box.half_area(); pick = i }
+        }
+        if pick == 8 { break }
+        let two = split(mut refs, parts[pick])
+        parts[pick] = two.0
+        parts[n] = two.1
+        n += 1
+    }
+    let at = out.nodes.len()
+    let zero = std.simd.f32x8.splat(0.0)
+    out.nodes.push(Node8 { b: [zero; 6], child: [NONE; 8], count: [0; 8] })
+    let b: [[f32; 8]; 6] = [[0.0; 8]; 6]
+    for i in 0u64..8 {
+        // An empty slot has its box inside out, so no ray enters it.
+        let box = if i < n { parts[i].box } else { NO_BOX }
+        for d in 0u64..3 { b[d][i] = axis(box.lo, d); b[d + 3][i] = axis(box.hi, d) }
+    }
+    let child: [u32; 8] = [NONE; 8]
+    let count: [u32; 8] = [0; 8]
+    for i in 0..n {
+        let r = parts[i]
+        if is_leaf(refs, r) {
+            let leaf = push_leaf(k, mut out, refs, r)
+            child[i] = leaf.0
+            count[i] = leaf.1
+        } else if r.len() < defer_below {
+            let mine: Vec<Ref> = []
+            for j in r.from..r.to { mine.push(refs[j]) }
+            jobs.push(Job { slot_node: at, slot: i, refs: mine, box: r.box })
+        } else {
+            child[i] = build_node(k, mut out, mut refs, r, defer_below, mut jobs)
+        }
+    }
+    let packed: [simd<f32, 8>; 6] = [zero; 6]
+    for d in 0u64..6 { packed[d] = std.simd.f32x8.from_array(b[d]) }
+    out.nodes[at] = Node8 { b: packed, child, count }
+    at.to_u32()
+}
+
+priv fn run_job(k: Kernel, job: Job) -> Part {
+    let part = Part { nodes: [], tris: [], items: [] }
+    let refs = job.refs.clone()
+    let n = refs.len()
+    let none: Vec<Job> = []
+    let _ = build_node(k, mut part, mut refs, Range { from: 0, to: n, box: job.box }, 0, mut none)
+    part
+}
+
+/// Builds one tree and appends it. Returns its top node.
+priv fn build_tree(k: Kernel, mut out: Part, mut refs: Vec<Ref>) -> u32 needs { std.tasks.Tasks } {
+    let n = refs.len()
+    if n == 0 { return NONE }
+    let whole = Range { from: 0, to: n, box: box_of(refs, 0, n) }
+    let jobs: Vec<Job> = []
+    let root = build_node(k, mut out, mut refs, whole, if n >= PARALLEL_FROM { n / 32 } else { 0 }, mut jobs)
+    if jobs.is_empty() { return root }
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j => run_job(k, j) }
+    for i in 0..done.len() {
+        let nodes = out.nodes.len().to_u32()
+        let tris = out.tris.len().to_u32()
+        let items = out.items.len().to_u32()
+        for node in done[i].nodes {
+            let c = node
+            for s in 0u64..8 {
+                let to = c.child[s]
+                if to == NONE { continue }
+                c.child[s] = if to & LEAF == 0 { to + nodes } else if to & LEAF_ITEMS != 0 { to + items } else { to + tris }
+            }
+            out.nodes.push(c)
+        }
+        for t in done[i].tris { out.tris.push(t) }
+        for t in done[i].items { out.items.push(t) }
+        out.nodes[jobs[i].slot_node].child[jobs[i].slot] = nodes
+    }
+    root
+}
+
+priv fn instance_box(k: Kernel, i: u32, local: Box3) -> Box3 {
+    let ob = k.objects[i.to_u64()]
+    if ob.flag & OB_MOTION == 0 { return local.moved(ob.tfm) }
+    let b = NO_BOX
+    for s in 0u32..129 { b = b.join(local.moved(k.transform_at(i, s.to_f32() / 128.0))) }
+    b
+}
+
+/// Builds the tree over everything in the scene that a ray can hit.
+pub fn Bvh.build(k: Kernel) -> Bvh needs { std.tasks.Tasks } {
+    let out = Part { nodes: [], tris: [], items: [] }
+    let shape_root: Vec<u32> = Vec.filled(k.shapes.len(), NONE)
+    let shape_box: Vec<Box3> = Vec.filled(k.shapes.len(), NO_BOX)
+    let object_bounds: Vec<Box3> = []
+    let top: Vec<Ref> = []
+    for i in 0..k.objects.len() {
+        let id = i.to_u32()
+        let ob = k.objects[i]
+        let s = ob.shape.to_u64()
+        if ob.kind == PRIM_LAMP { object_bounds.push(NO_BOX); continue }
+        if ob.flag & OB_APPLIED != 0 {
+            let from = top.len()
+            push_refs(k, k.shapes[s], id, id, mut top)
+            object_bounds.push(box_of(top, from, top.len()))
+            if ob.visibility == 0 { top.truncate(from) }
+            continue
+        }
+        if shape_root[s] == NONE {
+            let refs: Vec<Ref> = []
+            push_refs(k, k.shapes[s], id, NONE, mut refs)
+            shape_box[s] = box_of(refs, 0, refs.len())
+            shape_root[s] = build_tree(k, mut out, mut refs)
+        }
+        let b = instance_box(k, id, shape_box[s])
+        object_bounds.push(b)
+        if shape_root[s] != NONE && ob.visibility != 0 { top.push(Ref { box: b, item: Item { kind: 0, object: id, prim: shape_root[s] } }) }
+    }
+    let bounds = box_of(top, 0, top.len())
+    let root = build_tree(k, mut out, mut top)
+    let Part { nodes, tris, items } = move out
+    Bvh { nodes, tris, items, root, shape_root, bounds, object_bounds }
+}

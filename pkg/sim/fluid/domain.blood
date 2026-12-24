@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/fluid.cc: the domain's box, "Fluid Step" and the replay cache's frames.
+
+namespace sim.fluid
+
+/// The domain object at one frame: its box in its own space, and where it stands.
+@derive(Copy)
+pub struct Body { min: math.Vec3, max: math.Vec3, matrix: math.Mat4 = math.Mat4.IDENTITY, scale: math.Vec3 = math.Vec3.ONE }
+
+/// The frame to simulate, and what holds for the whole scene.
+@derive(Copy)
+pub struct Moment {
+    frame: i64
+    fps: f64 = 24.0
+    /// The scene's gravity, or the domain's own when the scene has none.
+    gravity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -9.81 }
+    /// `effector_weights` of the domain.
+    weights: sim.effect.Weights = sim.effect.Weights {}
+}
+
+/// Which object a step asks the place of.
+@derive(Copy, Eq, Show)
+pub enum Who { Flow(u64), Obstacle(u64) }
+
+/// Where the grid lies in the domain object.
+@derive(Copy)
+pub struct Space {
+    /// The lower corner of the box, moved by less than a cell when the domain adapts.
+    p0: math.Vec3 = math.Vec3.ZERO
+    dp0: math.Vec3 = math.Vec3.ZERO
+    cell_size: math.Vec3 = math.Vec3.ONE
+    global_size: math.Vec3 = math.Vec3.ONE
+    prev_loc: math.Vec3 = math.Vec3.ZERO
+    /// How far the domain has moved, in cells.
+    shift: [i64; 3] = [0; 3]
+    shift_f: math.Vec3 = math.Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    imat: math.Mat4 = math.Mat4.IDENTITY
+    obmat: math.Mat4 = math.Mat4.IDENTITY
+    /// The whole domain in cells, and the part of it in use.
+    base_res: [i64; 3] = [1; 3]
+    res_min: [i64; 3] = [0; 3]
+    res_max: [i64; 3] = [1; 3]
+    res: [i64; 3] = [1; 3]
+    dx: f32 = 1.0
+}
+
+pub fn Space.dim(s: Space) -> Dim { Dim { x: s.res[0].to_u64(), y: s.res[1].to_u64(), z: s.res[2].to_u64() } }
+priv fn Space.cells(s: Space) -> i64 { s.res[0] * s.res[1] * s.res[2] }
+
+/// `manta_set_domain_from_mesh`.
+priv fn Space.set_from(mut s: Space, b: Body, res: u64, init: bool) fails { Refused } {
+    let .Some(imat) = invert(b.matrix) else { fail .Domain }
+    let size = b.max.sub(b.min)
+    let world = size.mul(b.scale).abs()
+    if !size.is_finite() || !world.is_finite() || !b.matrix.is_finite() { fail .Domain }
+    for i in 0..3 { if comp(world, i) < sim.vec.FLT_EPSILON { fail .Domain } }
+    s.p0 = b.min
+    s.dp0 = b.min
+    s.dx = 1.0 / res.to_f32()
+    s.global_size = world
+    s.imat = imat
+    s.obmat = b.matrix
+    if !init { return }
+    let long: u64 = if world.x >= sim.vec.max(world.y, world.z) { 0 } else if world.y >= sim.vec.max(world.x, world.z) { 1 } else { 2 }
+    let scale = res.to_f32() / comp(world, long)
+    for i in 0..3 { s.base_res[i] = if i == long { res.to_i64() } else { std.num.max(4i64, (comp(world, i) * scale + 0.5).to_i64()) } }
+    s.cell_size = vec3(size.x / s.base_res[0].to_f32(), size.y / s.base_res[1].to_f32(), size.z / s.base_res[2].to_f32())
+}
+
+/// A fluid domain: `step` it once a frame, from its first frame on.
+pub struct Domain {
+    settings: Settings
+    space: Space
+    active: Active = Active {}
+    /// The colour that smoke without a colour of its own has.
+    active_color: math.Vec3 = math.Vec3.ZERO
+    color_set: bool = false
+    smoke: Smoke
+    /// The first frame, and the last one that was simulated.
+    start: i64
+    frame: Option<i64> = .None
+    dt: f32 = 0.0
+    frame_length: f32 = 0.0
+    time_per_frame: f32 = 0.0
+    time_total: f32 = 0.0
+    /// Where the vertices of the objects were, in cells.
+    flow_old: Vec<Vec<math.Vec3>> = []
+    obstacle_old: Vec<Vec<math.Vec3>> = []
+}
+
+/// A domain whose first frame is `start` (`cache_frame_start`).
+pub fn Domain.new(settings: Settings, start: i64) -> Domain {
+    let n = Dim.new(1, 1, 1)
+    Domain { settings, space: Space {}, smoke: Smoke.new(n, Clock.new(0.1, 0.0)), start }
+}
+
+/// `update_flowsflags` and `update_obstacleflags`: which grids the objects need.
+priv fn Domain.mark(mut d: Domain, flows: [Flow], obstacles: [Obstacle]) {
+    let a = Active { colors: d.active.colors }
+    for f in flows {
+        let s = f.settings
+        if s.use_initial_velocity { a.invel = true }
+        if s.flow_behavior == .Outflow { a.outflow = true }
+        if d.settings.domain_type == .Liquid { continue }
+        if s.temperature != 0.0 { a.heat = true }
+        if s.fuel_amount != 0.0 || s.flow_type == .Fire || s.flow_type == .Both { a.fire = true }
+        if s.density != 0.0 && (s.flow_type == .Smoke || s.flow_type == .Both) { d.mark_color(mut a, s.smoke_color) }
+    }
+    if a.fire {
+        a.heat = true
+        d.mark_color(mut a, d.settings.flame_smoke_color)
+    }
+    for o in obstacles { if o.settings.effector_type == .Collision { a.obstacle = true } }
+    d.active = a
+}
+
+priv fn Domain.mark_color(mut d: Domain, mut a: Active, color: math.Vec3) {
+    if d.color_set && d.active_color != color { a.colors = true }
+    d.color_set = true
+    d.active_color = color
+}
+
+priv fn Domain.vars(d: Domain, m: Moment) -> Vars {
+    d.settings.vars(largest(d.space.global_size), m.gravity.scale(m.weights.gravity), d.frame_length)
+}
+
+/// `BKE_fluid_reallocate_fluid`: empty grids at the resolution the domain has now.
+priv fn Domain.renew(mut d: Domain) {
+    d.smoke = Smoke.new(d.space.dim(), Clock.new(d.dt, d.time_per_frame))
+    d.smoke.ensure(d.active, d.active_color)
+}
+
+priv fn finite(xs: [math.Vec3]) -> bool {
+    for x in xs { if !x.is_finite() { return false } }
+    true
+}
+
+/// Whether a step can work with this object.
+priv fn check_object(s: Shape, t: Topology, particles: bool, normals: bool) fails { Refused } {
+    let n = s.verts.len()
+    if !s.matrix.is_finite() || !finite(s.verts) || !finite(s.velocities) { fail .Mesh }
+    if particles {
+        if !s.velocities.is_empty() && s.velocities.len() != n { fail .Mesh }
+        return
+    }
+    if n == 0 || n > 0x7fff_ffff { fail .Mesh }
+    for c in t.tris { for v in c { if v.to_u64() >= n { fail .Mesh } } }
+    if !t.weights.is_empty() && t.weights.len() != n { fail .Mesh }
+    if !normals { return }
+    if t.faces.is_empty() || t.faces[0] != 0 || t.faces[t.faces.len() - 1].to_u64() != t.corners.len() { fail .Mesh }
+    for i in 1..t.faces.len() { if t.faces[i] < t.faces[i - 1] || t.faces[i] - t.faces[i - 1] < 3 { fail .Mesh } }
+    for c in t.corners { if c.to_u64() >= n { fail .Mesh } }
+}
+
+/// One frame, for objects that stand still or are only known at whole frames.
+pub fn Domain.step(
+    mut d: Domain,
+    m: Moment,
+    body: Body,
+    flows: [Flow],
+    obstacles: [Obstacle],
+    mut fields: [sim.effect.Effector],
+    colliders: [sim.collider.Collider],
+) fails { Refused, Diverged } {
+    d.step_posed(m, body, flows, obstacles, mut fields, colliders) { _, _, mut _shape => () }?
+}
+
+/// One frame. A frame may take several steps, and objects emit between frames as well: `pose` puts an
+/// object that is not `is_static` where it is at a time (in frames), starting from its `shape`.
+pub fn Domain.step_posed(
+    mut d: Domain,
+    m: Moment,
+    body: Body,
+    flows: [Flow],
+    obstacles: [Obstacle],
+    mut fields: [sim.effect.Effector],
+    colliders: [sim.collider.Collider],
+    pose: (Who, f32, mut Shape) -> (),
+) fails { Refused, Diverged } {
+    d.settings.check()?
+    let first = d.frame is .None
+    if m.frame != (if d.frame is .Some(f) { f + 1 } else { d.start }) { fail .Frame }
+    if !(m.fps > 0.0 && m.fps <= 100000.0) || !m.gravity.is_finite() { fail .Setting }
+    for f in flows { check_object(f.shape, f.mesh, f.particles, f.settings.use_initial_velocity && f.settings.velocity_normal != 0.0)? }
+    for o in obstacles { check_object(o.shape, o.mesh, false, false)? }
+    let frame_length = (0.1f32.to_f64() * (25.0 / m.fps) * d.settings.time_scale.to_f64()).to_f32()
+    if as_text(frame_length) == 0.0 { fail .Setting }
+    let space = d.space
+    space.set_from(body, d.settings.resolution_max, first || d.settings.use_adaptive_domain)?
+    d.frame_length = frame_length
+    d.dt = frame_length
+    d.time_per_frame = 0.0
+    d.mark(flows, obstacles)
+    d.space = space
+    if first {
+        d.space.prev_loc = translation(body.matrix)
+        if !d.settings.use_adaptive_domain {
+            d.space.res = d.space.base_res
+            d.space.res_max = d.space.base_res
+        }
+        d.renew()
+        d.flow_old = [[] for _ in flows]
+        d.obstacle_old = [[] for _ in obstacles]
+    }
+    while d.flow_old.len() < flows.len() { d.flow_old.push([]) }
+    while d.obstacle_old.len() < obstacles.len() { d.obstacle_old.push([]) }
+
+    let v = d.vars(m)
+    let passed: f32 = 0.0
+    let before = d.time_total
+    let total = d.time_total
+    while passed + sim.vec.FLT_EPSILON < frame_length {
+        d.smoke.adapt(v)
+        let dt = d.smoke.clock.dt
+        if !(dt > 0.0) { fail Diverged { residual: dt } }
+        d.dt = dt
+        d.update_flows(m, v, flows, passed, dt, first, pose)
+        d.update_obstacles(m, obstacles, passed, dt, first, pose)
+        if d.space.cells() > 1 {
+            d.update_forces(m, mut fields, colliders)
+            d.smoke.step(v, d.active)?
+        }
+        passed += dt
+        total += dt
+        d.time_per_frame = passed
+        d.time_total = total
+    }
+    d.time_total = sim.vec.min(d.time_total, before + frame_length)
+    d.frame = .Some(m.frame)
+}
+
+priv fn translation(m: math.Mat4) -> math.Vec3 { vec3(m.w_axis.x, m.w_axis.y, m.w_axis.z) }
+
+/// The time, in frames, that part `part` of a step stands for.
+priv fn moment_of(m: Moment, first: bool, part: u64, parts: u64, passed: f32, dt: f32, frame_length: f32) -> f32 {
+    if (part + 1 < parts || passed + dt + sim.vec.FLT_EPSILON < frame_length) && !first {
+        let at = (passed + (part.to_f32() + 1.0) * (dt * (1.0 / parts.to_f32()))) / frame_length
+        return (m.frame - 1).to_f32() + sim.vec.clamp(at, 0.0, 1.0)
+    }
+    m.frame.to_f32()
+}
+
+/// `compute_flowsemission` for one object.
+priv fn Domain.emission(mut d: Domain, m: Moment, k: u64, f: Flow, passed: f32, dt: f32, first: bool, pose: (Who, f32, mut Shape) -> ()) -> Reached {
+    let s = f.settings
+    let liquid = s.flow_type == .Liquid
+    if liquid != (d.settings.domain_type == .Liquid) { return Reached.none() }
+    if liquid && s.flow_behavior == .Geometry && !first { return Reached.none() }
+    if liquid && f.is_static && !first && !s.use_initial_velocity { return Reached.none() }
+    let parts: u64 = if first { 1 } else { s.subframes + 1 }
+    let size: f32 = 1.0 / parts.to_f32()
+    let out = Reached.none()
+    for part in 0..parts {
+        let shape = f.shape.clone()
+        if !f.is_static { pose(.Flow(k), moment_of(m, first, part, parts, passed, dt, d.frame_length), mut shape) }
+        let got = if f.particles { emit_from_particles(d.settings, d.space, f, shape, dt * size) } else {
+            emit_from_mesh(d.settings, d.space, f, shape, mut d.flow_old[k], dt * size)
+        }
+        if parts == 1 { return got }
+        combine(mut out, got, !s.use_absolute, size)
+    }
+    out
+}
+
+/// `update_flowsfluids`: what the flow objects do in this step.
+priv fn Domain.update_flows(mut d: Domain, m: Moment, v: Vars, flows: [Flow], passed: f32, dt: f32, first: bool, pose: (Who, f32, mut Shape) -> ()) {
+    d.mark_flows_ensure()
+    let maps: Vec<Reached> = []
+    for k in 0..flows.len() { maps.push(d.emission(m, k, flows[k], passed, dt, first, pose)) }
+    if d.settings.use_adaptive_domain { d.adapt(v, maps, dt) }
+
+    let s = std.mem.replace(mut d.smoke, Smoke.new(Dim.new(1, 1, 1), d.smoke.clock))
+    let g = std.mem.replace(mut s.inputs, Inputs { phi_in: [], phi_in_static: [], force: [] })
+    if first {
+        set_const(mut g.phi_in_static, PHI_MAX)
+        set_const(mut g.phi_out_static, PHI_MAX)
+    }
+    set_const(mut g.phi_in, PHI_MAX)
+    set_const(mut g.phi_out, PHI_MAX)
+    copy_from(mut s.density_in, s.density)
+    copy_from(mut s.heat_in, s.heat)
+    copy_from(mut s.fuel_in, s.fuel)
+    copy_from(mut s.react_in, s.react)
+    copy_from(mut s.color_in.r, s.color.r)
+    // Blender mixes up green and blue here; cells that no object reaches keep it.
+    copy_from(mut s.color_in.g, s.color.b)
+    copy_from(mut s.color_in.b, s.color.g)
+    set_const(mut s.emission_in, 0.0)
+    set_const3(mut g.invel, math.Vec3.ZERO)
+    set_const3(mut g.force, math.Vec3.ZERO)
+
+    let lo = d.space.res_min
+    let n = s.n
+    for k in 0..flows.len() {
+        let f = flows[k].settings
+        let still = first && flows[k].is_static && !d.settings.use_adaptive_domain
+        let b = maps[k]
+        if b.numobjs.is_empty() { continue }
+        for z in b.min[2]..b.max[2] {
+            for y in b.min[1]..b.max[1] {
+                for x in b.min[0]..b.max[0] {
+                    let at = Cell { x: x - lo[0], y: y - lo[1], z: z - lo[2] }
+                    if !n.holds(at, 0) { continue }
+                    let c = n.of(at)
+                    let e = b.at(x, y, z)
+                    if f.flow_behavior == .Outflow {
+                        if still { g.phi_out_static[c] = sim.vec.min(b.distances[e], g.phi_out_static[c]) } else { g.phi_out[c] = sim.vec.min(b.distances[e], g.phi_out[c]) }
+                        s.drain(c)
+                        continue
+                    }
+                    if f.flow_behavior == .Geometry && !first {
+                        s.inflow(f, 0.0, c)
+                        continue
+                    }
+                    if still && f.flow_behavior != .Geometry { g.phi_in_static[c] = sim.vec.min(b.distances[e], g.phi_in_static[c]) } else { g.phi_in[c] = sim.vec.min(b.distances[e], g.phi_in[c]) }
+                    s.inflow(f, b.influence[e], c)
+                    if f.use_initial_velocity {
+                        let w = b.velocity[e]
+                        if w.length_sq() > g.invel[c].length_sq() { g.invel[c] = w }
+                    }
+                }
+            }
+        }
+    }
+    s.inputs = move g
+    d.smoke = move s
+}
+
+/// `ensure_flowsfields`.
+priv fn Domain.mark_flows_ensure(mut d: Domain) { d.smoke.ensure(d.active, d.active_color) }
+
+/// `apply_outflow_fields`.
+priv fn Smoke.drain(mut s: Smoke, c: u64) {
+    if s.density_in.is_empty() { return }
+    s.density_in[c] = 0.0
+    if !s.heat_in.is_empty() { s.heat_in[c] = 0.0 }
+    if !s.fuel_in.is_empty() {
+        s.fuel_in[c] = 0.0
+        s.react_in[c] = 0.0
+    }
+    if !s.color_in.r.is_empty() {
+        s.color_in.r[c] = 0.0
+        s.color_in.g[c] = 0.0
+        s.color_in.b[c] = 0.0
+    }
+}
+
+/// `apply_inflow_fields`, but for the level set.
+priv fn Smoke.inflow(mut s: Smoke, f: FlowSettings, value: f32, c: u64) {
+    if s.density_in.is_empty() { return }
+    s.emission_in[c] = sim.vec.max(value, s.emission_in[c])
+    let burns = !s.fuel.is_empty()
+    let old = s.density[c]
+    let dens: f32 = if f.flow_type == .Fire { 0.0 } else { value * f.density }
+    let fuel: f32 = if burns { value * f.fuel_amount } else { 0.0 }
+    if !s.heat.is_empty() && value > 0.0 { s.heat_in[c] = raise(s.heat[c], f.temperature) }
+    if f.use_absolute {
+        if f.flow_type != .Fire && dens > old { s.density_in[c] = sim.vec.max(dens, s.density_in[c]) }
+        if burns && f.flow_type != .Smoke && fuel != 0.0 && fuel > s.fuel[c] { s.fuel_in[c] = sim.vec.max(fuel, s.fuel_in[c]) }
+    } else {
+        if f.flow_type != .Fire { s.density_in[c] = sim.vec.clamp(s.density_in[c] + dens, 0.0, 1.0) }
+        if burns && f.flow_type != .Smoke && f.fuel_amount != 0.0 { s.fuel_in[c] = sim.vec.clamp(s.fuel_in[c] + fuel, 0.0, 10.0) }
+    }
+    if !s.color.r.is_empty() && dens != 0.0 {
+        let total = old / (old + dens)
+        s.color_in.r[c] = (s.color.r[c] + f.smoke_color.x * dens) * total
+        s.color_in.g[c] = (s.color.g[c] + f.smoke_color.y * dens) * total
+        s.color_in.b[c] = (s.color.b[c] + f.smoke_color.z * dens) * total
+    }
+    if burns {
+        let left: f32 = 1.0 - value
+        let r: f32 = 1.0 - left * left
+        if s.fuel_in[c] > sim.vec.FLT_EPSILON && r > s.react[c] {
+            let part = fuel / s.fuel_in[c]
+            s.react_in[c] = sim.vec.clamp(r * part + (1.0 - part) * s.react[c], 0.0, r)
+        }
+    }
+}
+
+/// `update_obstacles`.
+priv fn Domain.update_obstacles(mut d: Domain, m: Moment, obstacles: [Obstacle], passed: f32, dt: f32, first: bool, pose: (Who, f32, mut Shape) -> ()) {
+    d.smoke.ensure(d.active, d.active_color)
+    let maps: Vec<Reached> = []
+    for k in 0..obstacles.len() { maps.push(d.reach(m, k, obstacles[k], passed, dt, first, pose)) }
+    if !d.active.obstacle { return }
+    let adaptive = d.settings.use_adaptive_domain
+    let g = std.mem.replace(mut d.smoke.inputs, Inputs { phi_in: [], phi_in_static: [], force: [] })
+    set_const(mut g.phi_obs, PHI_MAX)
+    if first || adaptive { set_const(mut g.phi_obs_static, PHI_MAX) }
+    set_const(mut g.num_obs, 0.0)
+    set_const3(mut g.obvel, math.Vec3.ZERO)
+    let lo = d.space.res_min
+    let n = d.smoke.n
+    for k in 0..obstacles.len() {
+        let o = obstacles[k].settings
+        let b = maps[k]
+        if !o.use_effector || o.effector_type != .Collision || b.numobjs.is_empty() { continue }
+        let still = first && obstacles[k].is_static && !adaptive
+        for z in b.min[2]..b.max[2] {
+            for y in b.min[1]..b.max[1] {
+                for x in b.min[0]..b.max[0] {
+                    let at = Cell { x: x - lo[0], y: y - lo[1], z: z - lo[2] }
+                    if !n.holds(at, 0) { continue }
+                    let c = n.of(at)
+                    let e = b.at(x, y, z)
+                    if still { g.phi_obs_static[c] = sim.vec.min(b.distances[e], g.phi_obs_static[c]) } else { g.phi_obs[c] = sim.vec.min(b.distances[e], g.phi_obs[c]) }
+                    if b.numobjs[e] > 0.0 {
+                        g.num_obs[c] += 1.0
+                        g.obvel[c] = g.obvel[c].add(b.velocity[e])
+                    }
+                }
+            }
+        }
+    }
+    d.smoke.inputs = move g
+}
+
+/// `compute_obstaclesemission` for one object.
+priv fn Domain.reach(mut d: Domain, m: Moment, k: u64, o: Obstacle, passed: f32, dt: f32, first: bool, pose: (Who, f32, mut Shape) -> ()) -> Reached {
+    if o.is_static && !d.settings.use_adaptive_domain && !first { return Reached.none() }
+    let parts: u64 = if first { 1 } else { o.settings.subframes + 1 }
+    let size: f32 = 1.0 / parts.to_f32()
+    let out = Reached.none()
+    for part in 0..parts {
+        let shape = o.shape.clone()
+        if !o.is_static { pose(.Obstacle(k), moment_of(m, first, part, parts, passed, dt, d.frame_length), mut shape) }
+        let got = obstacles_from_mesh(d.settings, d.space, o, shape, mut d.obstacle_old[k], dt * size)
+        if parts == 1 { return got }
+        combine(mut out, got, false, 0.0)
+    }
+    out
+}
+
+/// `update_effectors`: force fields push cells that hold smoke.
+priv fn Domain.update_forces(mut d: Domain, m: Moment, mut fields: [sim.effect.Effector], colliders: [sim.collider.Collider]) {
+    if fields.is_empty() { return }
+    let w = m.weights
+    w.by_kind[std.arena.Ordinal.index(sim.effect.Kind.Fluid)] = 0.0
+    let seeds = [f.rng for f in fields]
+    let sp = d.space
+    let s = d.smoke
+    let n = s.n
+    let force = zeros3(n)
+    for x in 0..n.x {
+        for y in 0..n.y {
+            for z in 0..n.z {
+                let c = n.at(x, y, z)
+                let held = if s.fuel.is_empty() { s.density[c] } else { sim.vec.max(s.density[c], s.fuel[c]) }
+                if held < sim.vec.FLT_EPSILON || (d.active.obstacle && s.inputs.phi_obs[c] < 0.0) || s.flags[c] & OBSTACLE != 0 { continue }
+                let vel = s.vel[c].scale(sp.dx)
+                let speed = vel.length()
+                vel = sim.vec.unit(mul_dir(sp.obmat, vel)).scale(speed)
+                let at = vec3(
+                    sp.p0.x + sp.cell_size.x * ((x.to_i64() + sp.res_min[0]).to_f32() + 0.5),
+                    sp.p0.y + sp.cell_size.y * ((y.to_i64() + sp.res_min[1]).to_f32() + 0.5),
+                    sp.p0.z + sp.cell_size.z * ((z.to_i64() + sp.res_min[2]).to_f32() + 0.5),
+                )
+                let p = sim.effect.Point.from_location(mul_point(sp.obmat, at), vel, c.to_i64(), std.f64.round(m.fps).to_f32())
+                let push = sim.effect.Push {}
+                sim.effect.apply(mut fields, colliders, .Some(w), false, mut p, mut push)
+                let strength = push.force.length()
+                let f = sim.vec.unit(mul_dir(sp.imat, push.force)).scale(strength).scale(0.2)
+                force[c] = vec3(sim.vec.clamp(f.x, -1.0, 1.0), sim.vec.clamp(f.y, -1.0, 1.0), sim.vec.clamp(f.z, -1.0, 1.0))
+            }
+        }
+    }
+    for i in 0..fields.len() { fields[i].rng = seeds[i] }
+    d.smoke.inputs.force = move force
+}
+
+/// `adaptive_domain_adjust`: the part of the domain in use follows the smoke and what flows in.
+priv fn Domain.adapt(mut d: Domain, v: Vars, maps: [Reached], dt: f32) {
+    let sp = d.space
+    let loc = translation(sp.obmat)
+    let step = mul_dir(sp.imat, loc.sub(sp.prev_loc))
+    sp.prev_loc = loc
+    sp.shift_f = sp.shift_f.add(vec3(step.x / sp.cell_size.x, step.y / sp.cell_size.y, step.z / sp.cell_size.z))
+    let was = sp.shift
+    let turn: [i64; 3] = [0; 3]
+    for i in 0..3 {
+        sp.shift[i] = std.f32.floor(comp(sp.shift_f, i)).to_i64()
+        turn[i] = sp.shift[i] - was[i]
+        let part = comp(sp.shift_f, i) - sp.shift[i].to_f32() - 0.5
+        sp.p0 = with_comp(sp.p0, i, comp(sp.dp0, i) - comp(sp.cell_size, i) * part)
+    }
+    let min: [i64; 3] = [32767; 3]
+    let max: [i64; 3] = [-32767; 3]
+    let slow = math.Vec3.splat(sim.vec.FLT_MAX)
+    let fast = math.Vec3.splat(-sim.vec.FLT_MAX)
+    let limit = d.settings.adapt_threshold
+    let s = d.smoke
+    for x in sp.res_min[0]..sp.res_max[0] {
+        for y in sp.res_min[1]..sp.res_max[1] {
+            for z in sp.res_min[2]..sp.res_max[2] {
+                let xn = x - turn[0]
+                let yn = y - turn[1]
+                let zn = z - turn[2]
+                if xn >= min[0] && xn <= max[0] && yn >= min[1] && yn <= max[1] && zn >= min[2] && zn <= max[2] { continue }
+                let c = s.n.of(Cell { x: x - sp.res_min[0], y: y - sp.res_min[1], z: z - sp.res_min[2] })
+                let most = s.density[c]
+                if !s.fuel.is_empty() { most = sim.vec.max(most, s.fuel[c]) }
+                if !s.heat.is_empty() { most = sim.vec.max(most, s.heat[c]) }
+                if most >= limit { widen(mut min, mut max, xn, yn, zn) }
+                let w = s.vel[c]
+                slow = vec3(sim.vec.min(slow.x, w.x), sim.vec.min(slow.y, w.y), sim.vec.min(slow.z, w.z))
+                fast = vec3(sim.vec.max(fast.x, w.x), sim.vec.max(fast.y, w.y), sim.vec.max(fast.z, w.z))
+            }
+        }
+    }
+    for b in maps {
+        if b.influence.is_empty() { continue }
+        for z in b.min[2]..b.max[2] {
+            for y in b.min[1]..b.max[1] {
+                for x in b.min[0]..b.max[0] { if b.influence[b.at(x, y, z)] >= limit { widen(mut min, mut max, x, y, z) } }
+            }
+        }
+    }
+    clamp_bounds(d.settings, sp.base_res, mut min, mut max, slow, fast, d.settings.adapt_margin.to_i64() + 1, dt)
+    let changed = turn != [0i64, 0, 0]
+    for i in 0..3 {
+        if max[i] <= min[i] {
+            min = [0; 3]
+            max = [1; 3]
+            changed = true
+            break
+        }
+        if min[i] != sp.res_min[i] || max[i] != sp.res_max[i] { changed = true }
+    }
+    let old_min = sp.res_min
+    if changed {
+        sp.res_min = min
+        sp.res_max = max
+        for i in 0..3 { sp.res[i] = max[i] - min[i] }
+    }
+    d.space = sp
+    if !changed { return }
+    let fresh = Smoke.new(d.space.dim(), Clock.new(d.dt, d.time_per_frame))
+    fresh.ensure(d.active, d.active_color)
+    let old = std.mem.replace(mut d.smoke, move fresh)
+    if old.n.len() > 1 && d.smoke.n.len() > 1 {
+        for i in 0..3 { turn[i] += min[i] - old_min[i] }
+        d.smoke.take_over(old, turn)
+    }
+    d.smoke.adapt(v)
+}
+
+priv fn widen(mut min: [i64; 3], mut max: [i64; 3], x: i64, y: i64, z: i64) {
+    min = [std.num.min(min[0], x), std.num.min(min[1], y), std.num.min(min[2], z)]
+    max = [std.num.max(max[0], x), std.num.max(max[1], y), std.num.max(max[2], z)]
+}
+
+/// `BKE_fluid_reallocate_copy_fluid`: the cells that both grids have. Cell `c` here was `c + by` there.
+priv fn Smoke.take_over(mut s: Smoke, old: Smoke, by: [i64; 3]) {
+    for z in 0..old.n.z {
+        for y in 0..old.n.y {
+            for x in 0..old.n.x {
+                let to = Cell { x: x.to_i64() - by[0], y: y.to_i64() - by[1], z: z.to_i64() - by[2] }
+                if !s.n.holds(to, 0) { continue }
+                let c = s.n.of(to)
+                let o = old.n.at(x, y, z)
+                s.density[c] = old.density[o]
+                s.vel[c] = old.vel[o]
+                if !s.heat.is_empty() && !old.heat.is_empty() { s.heat[c] = old.heat[o] }
+                if !s.fuel.is_empty() && !old.fuel.is_empty() {
+                    s.flame[c] = old.flame[o]
+                    s.fuel[c] = old.fuel[o]
+                    s.react[c] = old.react[o]
+                }
+                if !s.color.r.is_empty() && !old.color.r.is_empty() {
+                    s.color.r[c] = old.color.r[o]
+                    s.color.g[c] = old.color.g[o]
+                    s.color.b[c] = old.color.b[o]
+                }
+            }
+        }
+    }
+}
