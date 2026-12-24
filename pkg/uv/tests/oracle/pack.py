@@ -5,6 +5,7 @@
 rotate method, scale, merge, margin method, pin method, shape method, target. The numbers are those of
 the enums in GEO_uv_pack.hh; pin method 0 is `pin=False`. `CASES=name` runs one group only."""
 import contextlib
+import ctypes
 import math
 import os
 import random
@@ -17,6 +18,12 @@ import bpy
 import numpy as np
 
 import fix
+
+# Some library that Blender 5.3.1 loads on Linux makes the processor flush subnormal floats to zero.
+# Then `edge_length_squared < 1e-40f` in uv_pack.cc never holds, islands with corners in one place
+# divide zero by zero, and the packer does not see them. Take the default back (FE_DFL_ENV), so
+# that the numbers are those of the code as it is written.
+ctypes.CDLL("libm.so.6").fesetenv(ctypes.c_void_p(-1))
 
 ROTATE = ["NONE", "AXIS_ALIGNED", "AXIS_ALIGNED_X", "AXIS_ALIGNED_Y", "CARDINAL", "ANY"]
 MARGIN = ["SCALED", "ADD", "FRACTION"]
@@ -143,8 +150,8 @@ GROUPS = {
     + [case(n, margin_method="FRACTION", margin=0.02) for n in ("few", "one", "thin", "monkey", "star")],
     "many": [case("small200", shape=s, rotate=r) for s in SHAPE for r in ("ANY", "NONE")]
     + [case("small200", margin_method="FRACTION", margin=0.003)]
-    + [case("sizes130", shape=s) for s in SHAPE] + [case("sizes130", margin_method="FRACTION", margin=0.003)]
-    + [case("boxes1200", shape="AABB"), case("boxes1200", shape="AABB", rotate="NONE")],
+    + [case("sizes130", shape=s) for s in SHAPE] + [case("sizes130", margin_method="FRACTION", margin=0.003)],
+    "boxes": [case("boxes1200", shape="AABB"), case("boxes1200", shape="AABB", rotate="NONE")],
 }
 
 ts = bpy.context.scene.tool_settings

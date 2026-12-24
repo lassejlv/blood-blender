@@ -62,7 +62,8 @@ def shared(me, bd):
     f.add("brush_tris", "i", [t.vertices[:] for t in bd.loop_triangles])
 
 
-def setup(kind, frames, path=((-0.7, -0.4, 0.1), (0.7, 0.5, 0.0)), surface=None, brush=None, canvas_move=None, ramp=None, image=False):
+def setup(kind, frames, path=((-0.7, -0.4, 0.1), (0.7, 0.5, 0.0)), surface=None, brush=None, canvas_move=None, ramp=None, image=False,
+          particles=None):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     sc = bpy.context.scene
     sc.frame_end = frames
@@ -85,6 +86,11 @@ def setup(kind, frames, path=((-0.7, -0.4, 0.1), (0.7, 0.5, 0.0)), surface=None,
             ob.keyframe_insert("location", frame=fr)
         linear(ob)
     sc.frame_set(1)
+    if particles:
+        br.modifiers.new("particles", "PARTICLE_SYSTEM")
+        ps = br.particle_systems[-1]
+        for k, v in particles.items():
+            setattr(ps.settings, k, v)
     bm = br.modifiers.new("dp", "DYNAMIC_PAINT")
     bm.ui_type = "BRUSH"
     bpy.context.view_layer.objects.active = br
@@ -92,6 +98,8 @@ def setup(kind, frames, path=((-0.7, -0.4, 0.1), (0.7, 0.5, 0.0)), surface=None,
     b = bm.brush_settings
     for k, v in (brush or {}).items():
         setattr(b, k, v)
+    if particles:
+        b.particle_system = ps
     br.update_tag()
     if ramp:
         for el, (at, c) in zip(b.paint_ramp.elements, ramp):
@@ -124,6 +132,10 @@ def record(name, kind, frames, sc, ob, br, s, b, canvas_m):
         brush_m.append(cols(br.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world))
     if not NAMES:
         shared(me, br.data)
+    if b.use_proximity_project and b.ray_direction == "BRUSH":
+        # A sphere's mean normal is roundoff-sized. Even the order of the faces in a
+        # newly-created sphere can change its direction, so keep this brush's own normals.
+        f.add(f"{name}.normals", "f", [v.vector[:] for v in br.data.vertex_normals])
     f.add(f"{name}.brush_matrix", "f", brush_m)
     f.add(f"{name}.canvas_matrix", "f", canvas_m)
     f.add(f"{name}.surface_floats", "f", [getattr(s, k) for k in S_FLOATS])
@@ -137,8 +149,28 @@ def record(name, kind, frames, sc, ob, br, s, b, canvas_m):
     f.add(f"{name}.frames", "i", [frames])
 
 
-def case(name, kind, frames, path=((-0.7, -0.4, 0.1), (0.7, 0.5, 0.0)), surface=None, brush=None, canvas_move=None, ramp=None):
-    sc, ob, br, s, b = setup(kind, frames, path, surface, brush, canvas_move, ramp)
+def case(name, kind, frames, path=((-0.7, -0.4, 0.1), (0.7, 0.5, 0.0)), surface=None, brush=None, canvas_move=None, ramp=None,
+         particles=None, scale=None, force=None, second=False):
+    sc, ob, br, s, b = setup(kind, frames, path, surface, brush, canvas_move, ramp, particles=particles)
+    if scale:
+        ob.scale = scale
+        f.add(f"{name}.scale", "f", ob.scale)
+    if force:
+        bpy.ops.object.effector_add(type="FORCE", location=(0.45, -0.6, 0.01))
+        effector = bpy.context.object
+        effector.field.strength = force
+        bpy.context.view_layer.update()
+        f.add(f"{name}.force", "f", [effector.field.strength, effector.field.falloff_power])
+        f.add(f"{name}.field_matrix", "f", cols(effector.matrix_world))
+        bpy.context.view_layer.objects.active = ob
+    if second:
+        other = br.copy()
+        sc.collection.objects.link(other)
+        other.animation_data_clear()
+        other.location = (0.03, 0.11, 0.05)
+        other.modifiers["dp"].brush_settings.paint_color = (0.8, 0.17, 0.1)
+        other.update_tag()
+        f.add(f"{name}.second", "f", [*other.location, *other.modifiers["dp"].brush_settings.paint_color])
     if kind == "PAINT":
         bpy.ops.dpaint.output_toggle(output="A")
         bpy.ops.dpaint.output_toggle(output="B")
@@ -151,8 +183,16 @@ def case(name, kind, frames, path=((-0.7, -0.4, 0.1), (0.7, 0.5, 0.0)), surface=
         dg = bpy.context.evaluated_depsgraph_get()
         ev = ob.evaluated_get(dg)
         m = ev.data
+        if particles:
+            system = br.evaluated_get(dg).particle_systems[-1]
+            live = [p for p in system.particles if p.alive_state in ("ALIVE", "DYING")]
+            f.add(f"{name}.particles.{fr}", "f", [[*p.location, *p.velocity, p.size] for p in live])
+            if fr == 1:
+                part = system.settings
+                f.add(f"{name}.particle_settings", "f", [part.particle_size, part.size_random, part.timestep])
         if kind in ("DISPLACE", "WAVE"):
-            out.append(positions(ob, dg)[:, 2])
+            xyz = positions(ob, dg)
+            out.append(xyz if scale else xyz[:, 2])
         elif kind == "WEIGHT":
             w = np.zeros(len(m.vertices), "f4")
             for v in m.vertices:
