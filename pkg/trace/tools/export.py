@@ -119,7 +119,7 @@ def cutout(c, fac):
                         lambda t, o: t.links.new(mix(t, node(t, "ShaderNodeBsdfTransparent", Color=(1, 1, 1, 1)), node(t, "ShaderNodeBsdfDiffuse", Color=rgba(c), Roughness=0.0), fac).outputs[0], o.inputs["Surface"]))
 
 
-def fog(scatter, absorb, g=0.0, name="fog", kind="material"):
+def fog(scatter, absorb, g=0.0, name="fog", kind="material", sampling="MULTIPLE_IMPORTANCE", glow=(0, 0, 0)):
     """Grey scattering and absorption, so that colour and density are the same number."""
     def build(t, o):
         s = node(t, "ShaderNodeVolumeScatter", Color=(1, 1, 1, 1), Density=scatter, Anisotropy=g)
@@ -127,8 +127,18 @@ def fog(scatter, absorb, g=0.0, name="fog", kind="material"):
         n = t.nodes.new("ShaderNodeAddShader")
         t.links.new(s.outputs[0], n.inputs[0])
         t.links.new(a.outputs[0], n.inputs[1])
+        if any(glow):
+            e = node(t, "ShaderNodeEmission", Color=rgba(glow), Strength=1)
+            both = t.nodes.new("ShaderNodeAddShader")
+            t.links.new(n.outputs[0], both.inputs[0])
+            t.links.new(e.outputs[0], both.inputs[1])
+            n = both
         t.links.new(n.outputs[0], o.inputs["Volume"])
-    return new_material(name, "fog %s %s 0 0 0 %s" % (nums([scatter] * 3), nums([absorb] * 3), num(g)), build, kind)
+    method = {"DISTANCE": 0, "EQUIANGULAR": 1, "MULTIPLE_IMPORTANCE": 2}[sampling]
+    basic = "fog %s %s %s %s %d" % (nums([scatter] * 3), nums([absorb] * 3), nums(glow), num(g), method)
+    owner = new_material(name, basic, build, kind)
+    owner.cycles.volume_sampling = sampling
+    return owner
 
 
 def world(c, strength=1.0):

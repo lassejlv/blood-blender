@@ -300,8 +300,9 @@ if strips is not None:
     made = []
     for i, kind in enumerate(("COLOR", "COLOR", "TEXT", "ADJUSTMENT", "CROSS", "GAMMA_CROSS", "WIPE", "GLOW", "TRANSFORM", "SPEED", "GAUSSIAN_BLUR", "MULTICAM", "ADD", "COLORMIX")):
         need = {"CROSS": 2, "GAMMA_CROSS": 2, "WIPE": 2, "ADD": 2, "COLORMIX": 2, "GLOW": 1, "TRANSFORM": 1, "SPEED": 1, "GAUSSIAN_BLUR": 1}.get(kind, 0)
-        extra = {"seq%d" % (k + 1): made[k] for k in range(need)} if V < (5, 0, 0) else {"input%d" % (k + 1): made[k] for k in range(need)}
         name = "length" if V >= (5, 0, 0) else "frame_end"
+        first = [k for k in strips.bl_rna.functions["new_effect"].parameters.keys() if k in ("seq1", "input1")][0][:-1]
+        extra = {first + str(k + 1): made[k] for k in range(need)}
         s = attempt(lambda: strips.new_effect(name=kind.title(), type=kind, channel=i + 1, frame_start=1, **{name: 40}, **extra))
         if s:
             made.append(s)

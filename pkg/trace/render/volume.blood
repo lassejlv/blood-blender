@@ -38,8 +38,8 @@ priv fn medium<M: Materials>(k: Kernel, m: M, mut s: Shading, ray: Ray, stack: I
     s.lobes.clear()
     s.transparent = ZERO3
     s.emission = ZERO3
-    s.lcg = Lcg.new(info.rng, 0xb4bc_3953)
     let shadow = info.visibility & VISIBLE_SHADOW != 0
+    s.lcg = Lcg.new(info.rng, if shadow { 0xd911_1870 } else { 0x15b4_f88d })
     s.max_lobes = if shadow || info.flag & (PATH_END | PATH_EMISSION | PATH_EXTINCTION) != 0 { 0 } else { MAX_LOBES }
     for i in 0..stack.count {
         let object = stack.object[i]
@@ -66,6 +66,232 @@ priv fn glow_length(sigma: f32, dt: f32) -> f32 {
     if depth > 0.00001 { (1.0 - (-depth).exp()) / sigma } else { dt * (1.0 - 0.5 * depth) }
 }
 
+@derive(Copy)
+struct March { count: u32, size: f32, offset: f32, shade: f32, method: VolumeSampling }
+
+priv fn march(k: Kernel, stack: Inside, rng: Rng, length: f32, shadow: bool) -> March {
+    let size = FLT_MAX
+    let method = VolumeSampling.Distance
+    for i in 0..stack.count {
+        let shader = k.shaders[stack.shader[i].to_u64()]
+        if shader.volume_varies {
+            let step = shader.volume_step
+            if step <= 0.0 {
+                let object = stack.object[i]
+                if object == NONE || object == k.background_object { step = 1.0 }
+                else {
+                    let box = k.bvh.object_bounds[object.to_u64()]
+                    step = 0.1 * average3(box.hi.sub(box.lo))
+                }
+            }
+            size = fmin(size, step * k.settings.volume_step_rate)
+        }
+        if i == 0 { method = shader.volume_sampling }
+        else if method != shader.volume_sampling { method = .MultipleImportance }
+    }
+    if size == FLT_MAX { return March { count: 1, size: length, offset: 1.0, shade: 0.0, method } }
+    let count = std.num.max(1u32, k.settings.volume_max_steps)
+    March {
+        count, size: fmax(length / count.to_f32(), fmin(length, size)),
+        offset: if shadow { 1.0 } else { rng.d1(k.sampler, PRNG_VOLUME_OFFSET) }, shade: rng.d1(k.sampler, PRNG_VOLUME_SHADE_OFFSET), method,
+    }
+}
+
+priv fn March.end(v: March, ray: Ray, i: u32) -> f32 {
+    if i + 1 == v.count { return ray.tmax }
+    fmin(ray.tmax, ray.tmin + (i.to_f32() + v.offset) * v.size)
+}
+
+@derive(Copy)
+struct Angular { delta: f32, distance: f32, a: f32, b: f32, start: f32, end: f32 }
+
+priv fn Angular.new(ray: Ray, light: math.Vec3) -> Angular {
+    let to = light.sub(ray.p)
+    let delta = to.dot(ray.d)
+    let distance = len3(madd(to, ray.d, -delta))
+    Angular {
+        delta, distance, a: (ray.tmin - delta).atan2(distance), b: (ray.tmax - delta).atan2(distance),
+        start: ray.tmin, end: ray.tmax,
+    }
+}
+
+priv fn Angular.at(q: Angular, r: f32) -> f32 {
+    if q.b - q.a < 0.000001 { return mix(q.start, q.end, r) }
+    fclamp(q.delta + q.distance * (r * q.b + (1.0 - r) * q.a).tan(), q.start, q.end)
+}
+
+priv fn Angular.pdf(q: Angular, t: f32) -> f32 {
+    if q.b - q.a < 0.000001 { return safe_div(1.0, q.end - q.start) }
+    safe_div(q.distance, (q.b - q.a) * (sqr(q.distance) + sqr(t - q.delta)))
+}
+
+priv fn channel_pdf(weight: math.Vec3) -> math.Vec3 {
+    let v = abs3(weight)
+    let sum = v.x + v.y + v.z
+    if 1.0 - sum < 1.0 { v.scale(1.0 / sum) } else { ONE3.scale(1.0 / 3.0) }
+}
+
+priv fn choose_channel(pdf: math.Vec3, mut r: f32) -> u64 {
+    let sum: f32 = 0.0
+    for i in 0u64..3 {
+        let w = axis(pdf, i)
+        if r < sum + w { r = (r - sum) / w; return i }
+        sum += w
+    }
+    2
+}
+
+priv fn distance_sample(r: f32, sigma: f32, length: f32) -> f32 {
+    if sigma <= 0.0 { return r * length }
+    fclamp(-(1.0 - r * (1.0 - (-sigma * length).exp())).ln() / sigma, 0.0, length)
+}
+
+priv fn phase_sum<M: Materials>(m: M, s: Shading, wo: math.Vec3, skip: u64, chosen: LobeEval) -> LobeEval {
+    let sum = ZERO3
+    let weights: f32 = 0.0
+    let pdf: f32 = 0.0
+    for i in 0..s.lobes.len() {
+        let l: view Lobe = s.lobes[i]
+        let e = if i == skip { chosen } else { Materials.phase_eval(m, l, s.wi, wo) }
+        sum = madd(sum, e.eval, l.sample_weight)
+        pdf += e.pdf * l.sample_weight
+        weights += l.sample_weight
+    }
+    LobeEval { eval: sum.scale(safe_div(1.0, weights)), pdf: safe_div(pdf, weights) }
+}
+
+priv fn phase_bounce<M: Materials>(k: Kernel, m: M, s: Shading, mut p: Path, segment: Ray, t: f32) -> bool {
+    if s.lobes.is_empty() { return false }
+    let r = p.rng.d2(k.sampler, PRNG_VOLUME_PHASE)
+    let index: u64 = 0
+    let total = s.lobes[0].sample_weight
+    for i in 1..s.lobes.len() {
+        total += s.lobes[i].sample_weight
+        let share = s.lobes[i].sample_weight / total
+        if r.x < share { index = i; r.x /= share }
+        else { r.x = (r.x - share) / (1.0 - share) }
+    }
+    let b = Materials.phase_sample(m, s.lobes[index], s.wi, r)
+    if !(b.pdf > 0.0) { return false }
+    let e = LobeEval { pdf: b.pdf, eval: b.eval }
+    if s.lobes.len() > 1 { e = phase_sum(m, s, b.wo, index, e) }
+    if !(e.pdf > 0.0) || is_zero3(e.eval) { return false }
+    let point = madd(segment.p, segment.d, t)
+    let spread = 1.0 - s.lobes[index].data[0].abs()
+    p.ray = Ray { p: point, d: normalize(b.wo), time: segment.time, dd: k.widen(segment.dd, sqr(spread)) }
+    p.hit = Hit { object: s.object }
+    p.previous_dt = segment.tmax - segment.tmin
+    p.mis_n = point.sub(madd(segment.p, segment.d, segment.tmin))
+    p.mis_pdf = e.pdf
+    p.min_pdf = fmin(p.min_pdf, e.pdf)
+    p.mis_object = s.object
+    p.throughput = mul3(p.throughput, e.eval.scale(1.0 / e.pdf))
+    p.next(k, LABEL_VOLUME_SCATTER, s.flag)
+    true
+}
+
+priv fn scatter_light<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], p: Path, first: LightSample, t: f32, throughput: math.Vec3) {
+    let point = madd(p.ray.p, p.ray.d, t)
+    let .Some(ls) = k.resample_volume_light(first, p.rng.d3(k.sampler, DIM_LIGHT), point, p.ray.time, p.flag) else { return }
+    if ls.shader & SHADER_EXCLUDE_SCATTER != 0 { return }
+    let e = phase_sum(m, w.main, ls.d, NONE.to_u64(), LobeEval { eval: ZERO3, pdf: 0.0 })
+    let pdf = if ls.shader & SHADER_USE_MIS == 0 { 0.0 } else { e.pdf }
+    let shader = k.shaders[(ls.shader & SHADER_MASK).to_u64()]
+    let color = if shader.constant_emission { shader.emission } else { ONE3 }
+    if ls.kind != LIGHT_TRIANGLE { color = mul3(color, k.lights.lights[ls.prim.to_u64()].strength) }
+    let value = mul3(e.eval, color).scale(ls.eval_fac / ls.pdf * power_heuristic(ls.pdf, pdf))
+    if shader.constant_emission { value = value.scale(k.keep_light(p.rng, value)) }
+    if is_zero3(value) { return }
+    let q = p.shadow(shadow_ray(k, w.main, ls, point, false), ONE3, ls.group)
+    q.throughput = mul3(throughput, value)
+    if q.flag & PATH_ANY_PASS == 0 { q.flag |= PATH_VOLUME_PASS }
+    if p.bounce == 0 { q.visibility |= VISIBLE_SCATTER; q.flag &= ~PATH_VOLUME_PRIMARY_TRANSMIT }
+    light_shadow(k, m, f, mut w, mut row, mut q, shader.constant_emission, average3(value), .None)
+}
+
+@derive(Copy)
+struct Scatter {
+    indirect: math.Vec3, direct: math.Vec3, t: f32 = -1.0, light_t: f32 = -1.0,
+    xi: f32, channel: f32, distance_pdf: f32 = 1.0, angle: Angular, equi: bool, mis: bool,
+}
+
+priv fn Scatter.direct_weight(v: Scatter, t: f32, density: f32) -> f32 {
+    let angular = v.angle.pdf(t)
+    let pdf = if v.equi { angular } else { density }
+    if !(pdf > 0.0) { return 0.0 }
+    if !v.mis { return 1.0 / pdf }
+    2.0 * power_heuristic(pdf, if v.equi { density } else { angular }) / pdf
+}
+
+priv fn uniform_scatter(mut v: Scatter, p: Path, ray: Ray, sigma: math.Vec3, scatter: math.Vec3, tr: math.Vec3, direct: bool, f: Film, row: [f32]) {
+    let attenuation = ONE3.sub(tr)
+    let albedo = mul3(mul3(safe_div3(scatter, sigma), attenuation), p.throughput)
+    let channels = channel_pdf(mul3(albedo.add(tr), p.throughput))
+    let picked = choose_channel(channels, mut v.channel)
+    let chance = attenuation
+    if p.bounce == 0 {
+        let prior = guiding_prior(f, row, p.at, sigma, attenuation)
+        chance = attenuation.scale(0.25).add(prior.scale(0.75))
+    }
+    let how_often = axis(chance, picked)
+    let length = ray.tmax - ray.tmin
+    if v.xi < how_often {
+        v.xi /= how_often
+        let dt = distance_sample(v.xi, axis(sigma, picked), length)
+        let at = transmission(sigma, dt)
+        let density = channels.dot(mul3(chance, safe_div3(mul3(sigma, at), attenuation)))
+        v.indirect = mul3(v.indirect, mul3(scatter, at)).scale(safe_div(1.0, density))
+        v.t = ray.tmin + dt
+    } else {
+        v.indirect = mul3(v.indirect, tr).scale(safe_div(1.0, channels.dot(ONE3.sub(chance))))
+        v.xi = safe_div(v.xi - how_often, 1.0 - how_often)
+    }
+    if !direct { return }
+    let lights = channel_pdf(mul3(albedo, p.throughput))
+    let color = choose_channel(lights, mut v.channel)
+    if !v.equi { v.light_t = ray.tmin + distance_sample(v.xi, axis(sigma, color), length) }
+    let at = transmission(sigma, v.light_t - ray.tmin)
+    let density = lights.dot(safe_div3(mul3(sigma, at), attenuation))
+    v.direct = mul3(v.direct, mul3(scatter, at)).scale(v.direct_weight(v.light_t, density))
+}
+
+priv fn marching_scatter(mut v: Scatter, start: f32, end: f32, sigma: math.Vec3, scatter: math.Vec3, tr: math.Vec3, direct: bool) {
+    let albedo = safe_div3(scatter, sigma)
+    if sigma.x == 0.0 { albedo.x = 1.0 }
+    if sigma.y == 0.0 { albedo.y = 1.0 }
+    if sigma.z == 0.0 { albedo.z = 1.0 }
+    let channels = channel_pdf(mul3(albedo, v.indirect))
+    let picked = choose_channel(channels, mut v.channel)
+    if v.equi && v.light_t >= start && v.light_t <= end {
+        let at = transmission(sigma, v.light_t - start)
+        let pdf = v.distance_pdf * channels.dot(mul3(sigma, at))
+        v.direct = mul3(v.direct, mul3(scatter, at)).scale(v.direct_weight(v.light_t, pdf))
+    } else if v.equi && v.light_t > end {
+        v.direct = mul3(v.direct, tr)
+        v.distance_pdf *= channels.dot(tr)
+    }
+    if v.t >= 0.0 { return }
+    let pass = axis(tr, picked)
+    if 1.0 - v.xi >= pass && axis(sigma, picked) > 0.0 {
+        let delta = -(1.0 - v.xi).ln() / axis(sigma, picked)
+        let at = transmission(sigma, delta)
+        let pdf = channels.dot(mul3(sigma, at))
+        if !(pdf > 0.0) { v.indirect = ZERO3; return }
+        v.t = start + delta
+        v.indirect = mul3(v.indirect, mul3(scatter, at)).scale(1.0 / pdf)
+        if direct && !v.equi {
+            v.light_t = v.t
+            let density = v.distance_pdf * pdf
+            v.direct = v.indirect.scale(density * v.direct_weight(v.t, density))
+        }
+    } else {
+        let pdf = channels.dot(tr)
+        v.indirect = mul3(v.indirect, tr).scale(safe_div(1.0, pdf))
+        if !v.equi { v.distance_pdf *= pdf }
+        v.xi = 1.0 - safe_div(1.0 - v.xi, pass)
+    }
+}
+
 fn shade_volume<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut p: Path) -> Crossing {
     let ray = p.ray
     if p.hit.prim == NONE {
@@ -73,21 +299,87 @@ fn shade_volume<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: 
         ray.tmax = FLT_MAX
     } else { ray.tmax = p.hit.t }
     if p.bounce == 0 { p.flag |= PATH_VOLUME_PRIMARY_TRANSMIT }
-    medium(k, m, mut w.main, ray, p.inside, p.info())
-    let dt = fmax(0.0, ray.tmax - ray.tmin)
-    let sigma = w.main.transparent
-    if !is_zero3(w.main.emission) {
-        let lengths = v3(glow_length(sigma.x, dt), glow_length(sigma.y, dt), glow_length(sigma.z, dt))
-        let group = if w.main.object == NONE { k.world.lightgroup } else { k.object(w.main.object).lightgroup }
-        p.add_emission(k, f, mut row, mul3(p.throughput, mul3(w.main.emission, lengths)), group)
+    if p.inside.count == 0 || ray.tmax <= ray.tmin { return .Passed }
+    let length = ray.tmax - ray.tmin
+    let steps = march(k, p.inside, p.rng, length, false)
+    let first = LightSample {}
+    let direct = false
+    if p.flag & PATH_END == 0 && k.lights.use_direct_light {
+        let start = madd(ray.p, ray.d, ray.tmin)
+        if k.sample_light(p.rng.d3(k.sampler, DIM_LIGHT), ray.time, start, ray.d, length, p.inside.object[0], true, p.bounce, p.flag, true) is .Some(ls) {
+            first = ls
+            direct = ls.shader & SHADER_EXCLUDE_SCATTER == 0
+        }
     }
-    if p.flag & (PATH_END_IN_VOLUME | PATH_END_AFTER_VOLUME) != 0 { return .Ended }
-    p.throughput = mul3(p.throughput, transmission(sigma, dt))
-    if is_zero3(p.throughput) { .Ended } else { .Passed }
+    let angle = Angular.new(ray, first.p)
+    let finite_light = direct && first.t != FLT_MAX && angle.distance > 0.0
+    let mis = finite_light && steps.method is .MultipleImportance
+    let xi = p.rng.d1(k.sampler, PRNG_VOLUME_SCATTER_DISTANCE)
+    let equi = finite_light && (steps.method is .Equiangular || (mis && xi >= 0.5))
+    if mis { xi = xi * 2.0 - (if equi { 1.0 } else { 0.0 }) }
+    let v = Scatter { indirect: p.throughput, direct: p.throughput, xi, channel: p.rng.d1(k.sampler, PRNG_VOLUME_COLOR_CHANNEL), angle, equi, mis }
+    if equi { v.light_t = angle.at(xi) }
+    let start = ray.tmin
+    let emission = ZERO3
+    let paid = false
+    let indirect_sample: f32 = -1.0
+    for i in 0..steps.count {
+        let end = steps.end(ray, i)
+        let dt = end - start
+        if !(dt > 0.0) { continue }
+        let sample = mix(start, end, steps.shade)
+        medium(k, m, mut w.main, Ray { tmin: sample, ..ray }, p.inside, p.info())
+        let sigma = w.main.transparent
+        let tr = transmission(sigma, dt)
+        if p.bounce == 0 { p.optical_depth += max3(sigma) * dt }
+        if !is_zero3(w.main.emission) && v.t < 0.0 {
+            let lengths = v3(glow_length(sigma.x, dt), glow_length(sigma.y, dt), glow_length(sigma.z, dt))
+            emission = emission.add(mul3(v.indirect, mul3(w.main.emission, lengths)))
+        }
+        let scatter = ZERO3
+        for l in w.main.lobes { if l.class == LOBE_PHASE { scatter = scatter.add(l.weight) } }
+        if is_zero3(scatter) || p.flag & PATH_END != 0 {
+            if v.t < 0.0 { v.indirect = mul3(v.indirect, tr) }
+            if !paid { v.direct = mul3(v.direct, tr) }
+        } else {
+            if steps.count == 1 && !k.settings.volume_biased {
+                uniform_scatter(mut v, p, ray, sigma, scatter, tr, direct, f, row)
+            } else { marching_scatter(mut v, start, end, sigma, scatter, tr, direct) }
+            if v.t >= 0.0 && indirect_sample < 0.0 { indirect_sample = sample }
+            if !paid && direct && v.light_t >= start && v.light_t <= end && p.continuation > 0.0 {
+                scatter_light(k, m, f, mut w, mut row, p, first, v.light_t, v.direct.scale(1.0 / p.continuation))
+                paid = true
+            }
+        }
+        if end == ray.tmax || (v.t >= 0.0 && (paid || !direct)) { break }
+        start = end
+    }
+    if !is_zero3(emission) && (w.main.object == NONE || k.linked(p.mis_object, w.main.object)) {
+        let group = if w.main.object == NONE { k.world.lightgroup } else { k.object(w.main.object).lightgroup }
+        p.add_emission(k, f, mut row, emission, group)
+    }
+    if p.flag & (PATH_END_IN_VOLUME | PATH_END_AFTER_VOLUME) != 0 || p.continuation == 0.0 || is_zero3(v.indirect) { return .Ended }
+    p.throughput = v.indirect
+    if v.t < 0.0 { return .Passed }
+    if steps.count > 1 { medium(k, m, mut w.main, Ray { tmin: indirect_sample, ..ray }, p.inside, p.info()) }
+    p.throughput = p.throughput.scale(1.0 / p.continuation)
+    if !phase_bounce(k, m, w.main, mut p, ray, v.t) { return .Ended }
+    if k.use_shadow_linking { shade_linked_light(k, m, f, mut w, mut row, p) }
+    .Scattered
 }
 
 fn volume_shadow<M: Materials>(k: Kernel, m: M, mut s: Shading, mut q: ShadowPath, ray: Ray) {
     if ray.tmax <= ray.tmin { return }
-    medium(k, m, mut s, ray, q.inside, PathInfo { visibility: VISIBLE_SHADOW, flag: PATH_EXTINCTION, rng: q.rng, ..q.info })
-    q.throughput = mul3(q.throughput, transmission(s.transparent, ray.tmax - ray.tmin))
+    let info = PathInfo { visibility: VISIBLE_SHADOW, flag: PATH_EXTINCTION, rng: q.rng, ..q.info }
+    let steps = march(k, q.inside, q.rng, ray.tmax - ray.tmin, true)
+    let start = ray.tmin
+    let depth = ZERO3
+    for i in 0..steps.count {
+        let end = steps.end(ray, i)
+        medium(k, m, mut s, Ray { tmin: mix(start, end, steps.shade), ..ray }, q.inside, info)
+        depth = madd(depth, s.transparent, end - start)
+        if end == ray.tmax { break }
+        start = end
+    }
+    q.throughput = mul3(q.throughput, transmission(depth, 1.0))
 }
