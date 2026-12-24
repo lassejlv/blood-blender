@@ -417,6 +417,102 @@ def extra(names, share=1.0, alone=None):
     return props
 
 
+BENT, FREE, TURNED = ("./fixtures/%s.json" % n for n in ("bent", "free", "turned"))
+NORMALS = ["custom_normal", "sharp_edge", "sharp_face", "__mod_weightednormals_faceweight"]
+
+
+def normals_files(rng):
+    """bent.json is the mesh with marks and custom normals, free.json has them as vectors, and turned.json
+    is a torus with a hole and custom normals where some faces look the wrong way."""
+    def write(name, m):
+        with open(path(name), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(m, f, separators=(",", ":"))
+            f.write("\n")
+
+    def custom(m):
+        # Most are near the normal the corner has by itself.
+        data = [rng.randint(-32767, 32767) if rng.random() < 0.3 else rng.randint(0, 9000) for _ in range(2 * len(m["corner_verts"]))]
+        m["attributes"]["custom_normal"] = {"domain": "corner", "size": 2, "type": "INT16_2D", "data": data}
+
+    with open(path(MARKS), encoding="utf-8") as f:
+        m = json.load(f)
+    m["attributes"] = {k: v for k, v in m["attributes"].items() if k in ("sharp_edge", "sharp_face")}
+    custom(m)
+    write(BENT, m)
+    m["attributes"]["custom_normal"] = {"domain": "point", "size": 3, "type": "FLOAT_VECTOR", "data": [round(rng.uniform(-1, 1), 4) for _ in m["positions"]]}
+    write(FREE, m)
+    with open(path("fixture:torus"), encoding="utf-8") as f:
+        m = json.load(f)
+    m = {k: m[k] for k in ("positions", "edges", "face_offsets", "corner_verts", "corner_edges")}
+    m["attributes"] = {}
+    for a, b in zip(m["face_offsets"], m["face_offsets"][1:]):
+        if rng.random() < 0.3:
+            m["corner_verts"][a + 1:b] = m["corner_verts"][a + 1:b][::-1]
+            m["corner_edges"][a:b] = m["corner_edges"][a:b][::-1]
+    custom(m)
+    write(TURNED, m)
+
+
+def corner_of(rng, case):
+    """A vertex, and then a face it belongs to, which stand for one corner."""
+    with open(path(case["mesh"]), encoding="utf-8") as f:
+        m = json.load(f)
+    face = rng.randrange(len(m["face_offsets"]) - 1)
+    vert = rng.choice(m["corner_verts"][m["face_offsets"][face]:m["face_offsets"][face + 1]])
+    case.pop("hide", None)
+    case["select"] = {"verts": [vert], "faces": [face]}
+    case["history"] = [["verts", vert], ["faces", face]]
+
+
+def on_corners(props, share=0.2):
+    def inner(rng, case, size):
+        if rng.random() < share:
+            corner_of(rng, case)
+        return props(rng, case, size)
+    return inner
+
+
+def one_of(rng, case, size):
+    key = next(iter(case["select"]))
+    case["select"][key] = [rng.randrange(size[key])]
+
+
+def with_faces(props):
+    """In every mode the faces are what is selected."""
+    def inner(rng, case, size):
+        case["select"] = {k: some(rng, size[k], 30) if k == "faces" else [] for k in case["select"]}
+        return props(rng, case, size)
+    return inner
+
+
+def averaged(rng, *_):
+    return {"average_type": rng.choice(("CUSTOM_NORMAL", "FACE_AREA", "CORNER_ANGLE")), "weight": rng.choice((1, 20, 50, 70, 100)), "threshold": rng.choice((0.0, 0.01, 1.0, 5.0))}
+
+
+def vector(rng):
+    return [round(rng.uniform(-2, 2), 3) for _ in range(3)]
+
+
+def with_vector(rng, case, size):
+    mode = rng.choice(("COPY", "PASTE", "PASTE", "ADD", "MULTIPLY", "RESET"))
+    if mode == "COPY" and "history" not in case:
+        # More than one is an error.
+        case["select"] = {rng.choice(("verts", "faces")): []}
+        case.pop("hide", None)
+        one_of(rng, case, size)
+    case["normal_vector"] = vector(rng)
+    return {"mode": mode, "absolute": rng.random() < 0.5}
+
+
+def pointed(rng, *_):
+    out = {"mode": rng.choice(("COORDINATES", "MOUSE")), "target_location": vector(rng), "invert": rng.random() < 0.3, "align": rng.random() < 0.4, "spherize": rng.random() < 0.4}
+    return {**out, "spherize_strength": round(rng.random(), 3)}
+
+
+def strength(rng, *_):
+    return {"set": rng.random() < 0.6, "face_strength": rng.choice(("WEAK", "MEDIUM", "STRONG"))}
+
+
 if __name__ == "__main__":
     painted(random.Random(19))
     layers_file(random.Random(28))
@@ -447,6 +543,18 @@ if __name__ == "__main__":
     make("link", 25, 200, [*MIXED, "fixture:grid", "fixture:uv_sphere", "fixture:concave"], [V, ("verts", "edges")], link)
     make("concave", 26, 40, [PATCH, MARKS, "fixture:concave", CELLS], [F, V], nothing)
     make("bent", 27, 50, [*MIXED, "fixture:concave"], [F, ("edges", "faces")], lambda rng, *_: {"angle_limit": rng.choice((0.02, 0.0873, 0.3, 1.0))})
+    normals_files(random.Random(46))
+    WITH = [BENT, BENT, TURNED, PATCH, "fixture:cylinder"]
+    make("outward", 47, 80, [TURNED, TURNED, BENT, CELLS, MARKS, "fixture:suzanne"], [F, ("edges", "faces")], with_faces(lambda rng, *_: {"inside": rng.random() < 0.5}), NORMALS)
+    make("flip", 48, 80, WITH, [F, ("verts", "faces"), V], on_corners(lambda rng, case, _: {"only_clnors": "faces" not in case["select"] or rng.random() < 0.5}), NORMALS)
+    make("normals_merge", 49, 60, WITH, MODES, on_corners(nothing), NORMALS)
+    make("normals_split", 50, 60, WITH, MODES, nothing, NORMALS)
+    make("normals_average", 51, 120, WITH, MODES, averaged, NORMALS)
+    make("normals_vector", 52, 120, WITH, MODES, on_corners(with_vector), NORMALS)
+    make("normals_point", 53, 80, WITH, MODES, on_corners(pointed), NORMALS)
+    make("normals_faces", 54, 60, WITH, [F, ("edges", "faces")], with_faces(lambda rng, *_: {"keep_sharp": rng.random() < 0.5}), NORMALS)
+    make("normals_smooth", 55, 60, [*WITH, FREE], MODES, on_corners(lambda rng, *_: {"factor": round(rng.random(), 3)}), NORMALS)
+    make("strength", 56, 40, WITH, [F, ("edges", "faces")], with_faces(strength), NORMALS)
     with_layers("layer_add", 29, 90, new_layer)
     with_layers("layer_remove", 30, 80, nothing)
     with_layers("layer_convert", 31, 160, converted, edit=0)
