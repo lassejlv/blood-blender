@@ -18,8 +18,10 @@ A file that makes no sense fails with `formats.Bad { format, at, why }`. What a 
 | Format | Functions | From Blender |
 |---|---|---|
 | OBJ, MTL | `formats.obj`: `read`, `parse`, `build`, `parse_mtl`, `save`, `write`, `put_library` | `source/blender/io/wavefront_obj` |
+| STL, binary and text | `formats.stl`: `read`, `parse`, `save`, `write`, `batch_path` | `source/blender/io/stl` |
+| PLY, binary of both byte orders and text; Gaussian splats | `formats.ply`: `read`, `parse`, `save`, `write` | `source/blender/io/ply` |
 
-Not ported yet: STL, PLY, glTF, FBX, USD, SVG, BVH, Alembic.
+Not ported yet: glTF, FBX, USD, SVG, BVH, Alembic.
 
 ## Shared parts
 
@@ -42,10 +44,13 @@ Not ported yet: STL, PLY, glTF, FBX, USD, SVG, BVH, Alembic.
 | | Blender reads | formats reads | Blender writes | formats writes |
 |---|---|---|---|---|
 | OBJ, 149 MB | 970 ms | 580 ms | 570 ms | 600 ms |
+| STL, 100 MB | 770 ms | 690 ms | 220 ms | 200 ms |
+| PLY, 37 MB | 160 ms | 180 ms | 200 ms | 90 ms |
 
 ## Where it differs from Blender
 
 - OBJ: Blender writes the mapping of a material's first image node for all its maps. This keeps each map's own.
 - OBJ: a face whose edges cross each other is cut along its own corners. Blender adds the crossing points and then drops them again.
+- PLY: Blender writes loose edges without the vertex offset of their object, so in a file of several objects they join vertices of the first. Here they join their own.
 - Custom normals keep their full precision. Blender stores them in 16 bits, as angles against the faces around them, so they also turn when an exporter cuts the faces into triangles.
 - Above a thousand faces Blender numbers new edges by a hash that depends on the number of processors. Here they always follow the corners.

@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from geometry/GEO_uv_pack.hh and geometry/intern/uv_pack.cc: the options, the islands,
+// and the search for a scale. `fast.blood`, `atlas.blood` and `overlap.blood` hold the rest of
+// that file. Blender packs in one thread, so the result cannot depend on their number.
+
+namespace uv.pack
+
+/// `eUVPackIsland_MarginMethod`.
+@derive(Copy, Eq, Show, Default)
+pub enum MarginMethod {
+    /// Multiply the margin by the size the islands have.
+    @std.Default(default) Scaled
+    /// Just add the margin, ignoring any UV scale.
+    Add
+    /// The margin is a precise part of the final UV square. Slower: it searches for the scale.
+    Fraction
+}
+
+/// `eUVPackIsland_RotationMethod`.
+@derive(Copy, Eq, Show, Default)
+pub enum RotateMethod {
+    @std.Default(default) None
+    /// Turned to a minimal rectangle, either upright or lying.
+    AxisAligned
+    /// The same, always lying.
+    AxisAlignedX
+    /// The same, always upright.
+    AxisAlignedY
+    /// Only quarter turns.
+    Cardinal
+    /// Any angle.
+    Any
+}
+
+/// `eUVPackIsland_ShapeMethod`.
+@derive(Copy, Eq, Show, Default)
+pub enum ShapeMethod {
+    /// Pack the boxes around the islands.
+    @std.Default(default) Aabb
+    /// Pack their convex hulls.
+    Convex
+    /// Pack their exact shape: islands may lie in the holes of others.
+    Concave
+}
+
+/// `eUVPackIsland_PinMethod`: what happens to islands with a pinned UV.
+@derive(Copy, Eq, Show, Default)
+pub enum PinMethod {
+    /// Pins mean nothing.
+    @std.Default(default) None
+    /// Leave those islands out. For live unwrapping; the operator does not offer it.
+    Ignore
+    LockRotation
+    LockRotationScale
+    LockScale
+    /// They stay where they are, and the others go around them.
+    LockAll
+}
+
+/// `UVPackIsland_Params`, with its defaults. The three pointers with which a background job
+/// stops it and reads its progress are left out.
+@derive(Copy)
+pub struct Params {
+    rotate_method: RotateMethod = .None
+    /// Resize islands to fill the square.
+    scale_to_fit: bool = true
+    /// Only pack islands of which UVs are selected.
+    only_selected_uvs: bool = false
+    /// Only pack islands of which faces are selected.
+    only_selected_faces: bool = false
+    /// Cut islands at seams too.
+    use_seams: bool = false
+    /// Use the aspect ratio of the image. The callers of this package pass that ratio themselves.
+    correct_aspect: bool = false
+    pin_method: PinMethod = .None
+    /// Treat UVs that are not selected as if they were pinned.
+    pin_unselected: bool = false
+    /// Islands that overlap stick together.
+    merge_overlap: bool = false
+    /// Room to leave around each island.
+    margin: f32 = 0.001
+    margin_method: MarginMethod = .Scaled
+    /// The lower left corner of the place to fill.
+    udim_base_offset: math.Vec2 = ZERO
+    /// The height of the place to fill.
+    target_extent: f32 = 1.0
+    /// Its width divided by its height.
+    target_aspect_y: f32 = 1.0
+    shape_method: ShapeMethod = .Aabb
+}
+
+const ZERO: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+/// The sine and cosine of no rotation.
+const UPRIGHT: math.Vec2 = math.Vec2 { x: 0.0, y: 1.0 }
+
+/// `DEG2RADF`.
+@inline(always)
+priv fn radians(degrees: f32) -> f32 { degrees * 0.017453292519943295 }
+
+/// `UVPhi`: where an island goes. Its middle moves to `translation`.
+@derive(Copy)
+struct Phi { translation: math.Vec2, rotation: f32 }
+
+const NO_PHI: Phi = Phi { translation: math.Vec2 { x: -1.0, y: -1.0 }, rotation: 0.0 }
+
+@inline(always)
+priv fn is_valid(p: Phi) -> bool { p.translation.x != -1.0 }
+
+/// `rctf`.
+@derive(Copy)
+struct Rect { x0: f32, x1: f32, y0: f32, y1: f32 }
+
+const HUGE: Rect = Rect { x0: 0.0, x1: 1.0e30, y0: 0.0, y1: 1.0e30 }
+const EMPTY: Rect = Rect { x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0 }
+
+/// `get_aspect_scaled_extent`.
+@inline(always)
+priv fn extent_of(r: Rect, params: Params) -> f32 {
+    uv.vec.max((r.x1 - r.x0) / params.target_aspect_y, r.y1 - r.y0)
+}
+
+/// `get_aspect_scaled_area`.
+priv fn area_of(r: Rect, params: Params) -> f32 { ((r.x1 - r.x0) / params.target_aspect_y) * (r.y1 - r.y0) }
+
+/// `compare_ff_relative(a, b, FLT_EPSILON, 64)`.
+priv fn nearly(a: f32, b: f32) -> bool {
+    if std.f32.abs(a - b) <= uv.vec.FLT_EPSILON { return true }
+    let x = a.to_bits()
+    let y = b.to_bits()
+    let p = x & 0x7fff_ffff
+    let q = y & 0x7fff_ffff
+    if p > 0x7f80_0000 || q > 0x7f80_0000 { return false }
+    if (x ^ y) >> 31 == 0 { return (if p > q { p - q } else { q - p }) <= 64 }
+    p.wrapping_add(q) <= 64
+}
+
+/// `is_larger`: whether `b` is a better layout than `a`.
+priv fn is_larger(a: Rect, b: Rect, params: Params) -> bool {
+    let p = extent_of(a, params)
+    let q = extent_of(b, params)
+    if nearly(p, q) { return area_of(b, params) < area_of(a, params) }
+    q < p
+}
+
+/// `PackIsland`: a shape to pack, and after `pack_islands` where it goes. The new place of a UV
+/// is `transformation(scale, angle)` times its old place plus `pre_translate`.
+pub struct Island {
+    /// The width of the image divided by its height, which a rotation has to know.
+    aspect_y: f32 = 1.0
+    /// Whether any of its UVs is pinned.
+    pinned: bool = false
+    pre_translate: math.Vec2 = ZERO
+    /// In radians.
+    angle: f32 = 0.0
+    /// For the caller: `pack_islands` leaves it alone.
+    caller_index: i32 = -31415927
+    /// The middle of its box, and half of the size of that box.
+    pivot: math.Vec2 = ZERO
+    half_diagonal: math.Vec2 = ZERO
+    /// The sine and cosine of the turn it gets before packing.
+    pre_rotate: math.Vec2 = UPRIGHT
+    /// Three points for each triangle.
+    triangles: Vec<math.Vec2> = []
+}
+
+pub fn Island.new() -> Island { Island {} }
+
+/// `dist_signed_squared_to_edge`.
+@inline(always)
+priv fn edge_distance(probe: math.Vec2, a: math.Vec2, b: math.Vec2) -> f32 {
+    let edge = b.sub(a)
+    let side = probe.sub(a)
+    let len2 = edge.x * edge.x + edge.y * edge.y
+    if len2 < 1.0e-40 { return side.x * side.x + side.y * side.y }
+    let n = edge.x * side.y - edge.y * side.x
+    (if n >= 0.0 { n * n } else { -n * n }) / len2
+}
+
+/// `PackIsland::add_triangle`. Any winding will do.
+pub fn Island.add_triangle(mut s: Island, a: math.Vec2, b: math.Vec2, c: math.Vec2) {
+    s.triangles.push(a)
+    if edge_distance(a, b, c) < 0.0 {
+        s.triangles.push(b)
+        s.triangles.push(c)
+    } else {
+        s.triangles.push(c)
+        s.triangles.push(b)
+    }
+}
+
+/// `PackIsland::add_polygon`: adds a face of three corners or more, cut into triangles. Pass the
+/// same `filler` each time.
+pub fn Island.add_polygon(mut s: Island, uvs: [math.Vec2], mut filler: uv.polyfill.Filler) {
+    if uvs.len() == 3 {
+        s.add_triangle(uvs[0], uvs[1], uvs[2])
+        return
+    }
+    filler.fill(uvs, 0)
+    filler.beautify(uvs)
+    for i in 0..filler.tris.len() {
+        let t = filler.tris[i]
+        s.add_triangle(uvs[t[0].to_u64()], uvs[t[1].to_u64()], uvs[t[2].to_u64()])
+    }
+}
+
+/// `PackIsland::build_transformation`: the matrix that turns and scales an island.
+pub fn Island.transformation(s: Island, scale: f32, angle: f64) -> uv.vec.Mat2 {
+    let c = std.f64.cos(angle)
+    let n = std.f64.sin(angle)
+    let k = scale.to_f64()
+    let a = s.aspect_y.to_f64()
+    uv.vec.Mat2 {
+        x: math.Vec2 { x: (c * k).to_f32(), y: (-n * k * a).to_f32() }
+        y: math.Vec2 { x: (n * k / a).to_f32(), y: (c * k).to_f32() }
+    }
+}
+
+/// `PackIsland::build_inverse_transformation`.
+pub fn Island.inverse_transformation(s: Island, scale: f32, angle: f64) -> uv.vec.Mat2 {
+    let c = std.f64.cos(angle)
+    let n = std.f64.sin(angle)
+    let k = scale.to_f64()
+    let a = s.aspect_y.to_f64()
+    uv.vec.Mat2 {
+        x: math.Vec2 { x: (c / k).to_f32(), y: (n / k * a).to_f32() }
+        y: math.Vec2 { x: (-n / k / a).to_f32(), y: (c / k).to_f32() }
+    }
+}
+
+/// `mul_v2_m2_add_v2v2`: `m * (a + b)`, in doubles, which spares small islands far from the
+/// origin.
+@inline(always)
+pub fn transform(m: uv.vec.Mat2, a: math.Vec2, b: math.Vec2) -> math.Vec2 {
+    let x = a.x.to_f64() + b.x.to_f64()
+    let y = a.y.to_f64() + b.y.to_f64()
+    math.Vec2 { x: (m.x.x.to_f64() * x + m.y.x.to_f64() * y).to_f32(), y: (m.x.y.to_f64() * x + m.y.y.to_f64() * y).to_f32() }
+}
+
+/// `can_rotate_with_method`.
+priv fn Island.may_turn(s: Island, params: Params, method: RotateMethod) -> bool {
+    if method is .None | .AxisAlignedX | .AxisAlignedY { return false }
+    !s.pinned || !(params.pin_method is .LockAll | .LockRotation | .LockRotationScale)
+}
+
+/// `PackIsland::can_rotate_before_pack_`.
+priv fn Island.can_rotate_before_pack(s: Island, params: Params) -> bool {
+    s.may_turn(params, if params.rotate_method is .AxisAlignedX | .AxisAlignedY { .AxisAligned } else { params.rotate_method })
+}
+
+/// `PackIsland::can_rotate_`: whether packing may turn this island.
+pub fn Island.can_rotate(s: Island, params: Params) -> bool { s.may_turn(params, params.rotate_method) }
+
+/// `PackIsland::can_scale_`: whether the scale that `pack_islands` gives applies to this island.
+pub fn Island.can_scale(s: Island, params: Params) -> bool {
+    params.scale_to_fit && (!s.pinned || !(params.pin_method is .LockAll | .LockScale | .LockRotationScale))
+}
+
+/// `PackIsland::can_translate_`: false for an island that stays where it is.
+pub fn Island.can_translate(s: Island, params: Params) -> bool { !s.pinned || !(params.pin_method is .LockAll) }
+
+/// `sincos_rotate_90`.
+@inline(always)
+priv fn quarter(s: math.Vec2) -> math.Vec2 { math.Vec2 { x: s.y, y: -s.x } }
+
+/// `sincos_wrap`: the same axis, within a quarter turn of upright.
+priv fn wrapped(s: math.Vec2) -> math.Vec2 { if s.y <= 0.0 { s.neg() } else { s } }
+
+/// `sincos_plusminus_90`: that, snapped to whole quarters from a tenth of a degree away.
+priv fn snapped(s: math.Vec2) -> math.Vec2 {
+    let r = wrapped(s)
+    let eps = radians(0.1)
+    if std.f32.abs(r.x) < eps { return UPRIGHT }
+    if std.f32.abs(r.y) < eps { return math.Vec2 { x: if r.x < 0.0 { -1.0 } else { 1.0 }, y: 0.0 } }
+    r
+}
+
+/// `bounds::min_max`.
+priv fn bounds(points: [math.Vec2]) -> uv.vec.Box2 {
+    let b = uv.vec.Box2 { min: points[0], max: points[0] }
+    for p in points { b.add(p) }
+    b
+}
+
+/// `PackIsland::calculate_pre_rotation_`: turns the island so that its box is smallest, and
+/// stands that box upright.
+priv fn Island.rotate_before(mut s: Island, params: Params) {
+    s.pre_rotate = UPRIGHT
+    if params.rotate_method is .Cardinal { return }
+    if !s.can_rotate_before_pack(params) { return }
+    let coords: Vec<math.Vec2> = [math.Vec2 { x: p.x * s.aspect_y, y: p.y } for p in s.triangles]
+    let fit = uv.hull.fit_sincos(coords)
+    let turn = math.Vec2 { x: -fit.x, y: fit.y }
+    let m = uv.vec.Mat2 { x: math.Vec2 { x: fit.y, y: fit.x }, y: math.Vec2 { x: -fit.x, y: fit.y } }
+    for p in mut coords { p = m.apply(p) }
+    let size = bounds(coords).size()
+    if params.rotate_method is .AxisAlignedX {
+        turn = wrapped(if size.x < size.y { quarter(turn) } else { turn })
+    } else if params.rotate_method is .AxisAlignedY {
+        turn = wrapped(if size.x > size.y { quarter(turn) } else { turn })
+    } else {
+        turn = snapped(if size.y < size.x { quarter(turn) } else { turn })
+    }
+    if turn.x == 0.0 && turn.y == 1.0 { return }
+    s.pre_rotate = turn
+    let before = uv.vec.Mat2 {
+        x: math.Vec2 { x: turn.y, y: -turn.x * s.aspect_y }
+        y: math.Vec2 { x: turn.x / s.aspect_y, y: turn.y }
+    }
+    for p in mut s.triangles { p = before.apply(p) }
+}
+
+/// `PackIsland::calculate_pivot_`.
+priv fn find_pivot(mut s: Island) {
+    let b = bounds(s.triangles)
+    s.pivot = b.min.add(b.max).scale(0.5)
+    s.half_diagonal = b.max.sub(b.min).scale(0.5)
+}
+
+/// `PackIsland::finalize_geometry_`.
+priv fn Island.finalize(mut s: Island, params: Params, mut filler: uv.polyfill.Filler) {
+    s.rotate_before(params)
+    if params.shape_method is .Convex && s.triangles.len() > 3 {
+        let index = uv.hull.convex(s.triangles)
+        if index.len() >= 3 {
+            let hull: Vec<math.Vec2> = [s.triangles[i.to_u64()] for i in index]
+            s.triangles.clear()
+            s.add_polygon(hull, mut filler)
+        }
+    }
+    find_pivot(mut s)
+}
+
+/// `PackIsland::place_`: writes down the angle and the shift.
+priv fn Island.place(mut s: Island, scale: f32, phi: Phi) {
+    s.angle = phi.rotation + std.f32.atan2(s.pre_rotate.x, s.pre_rotate.y)
+    let back = s.inverse_transformation(scale, phi.rotation.to_f64())
+    s.pre_translate = back.apply(phi.translation).sub(s.pivot)
+    let t = s.pre_rotate
+    if t.x == 0.0 && t.y == 1.0 { return }
+    let undo = uv.vec.Mat2 {
+        x: math.Vec2 { x: t.y, y: t.x * s.aspect_y }
+        y: math.Vec2 { x: -t.x / s.aspect_y, y: t.y }
+    }
+    s.pre_translate = undo.apply(s.pre_translate)
+}
+
+/// `UVAABBIsland`: an island as the packers of boxes see it.
+@derive(Copy)
+struct Item { size: math.Vec2, index: u64, aspect_y: f32 }
+
+/// The order for islands that may turn: the longest side first, with room for rounding.
+priv fn longest_first(a: Item, b: Item) -> bool {
+    let au = a.size.x * a.aspect_y
+    let av = a.size.y
+    let bu = b.size.x * b.aspect_y
+    let bv = b.size.y
+    if au > av {
+        av = au
+        au = a.size.y
+    }
+    if bu > bv {
+        bv = bu
+        bu = b.size.y
+    }
+    let u = au - bu
+    let v = av - bv
+    v += u * 0.05
+    if v == 0.0 { u > 0.0 } else { v > 0.0 }
+}
+
+@inline(always)
+priv fn order(before: bool, after: bool) -> std.Ordering { if before { .Less } else if after { .Greater } else { .Equal } }
+
+/// `pack_islands_scale_margin`: the smallest square that all packers together find, for one scale
+/// and margin.
+priv fn pack_at(islands: [Island], scale: f32, margin: f32, params: Params, mut phis: Vec<Phi>) -> f32 {
+    let turns = true
+    for s in islands { if !s.can_rotate(params) { turns = false } }
+    let items: Vec<Item> = Vec.with_capacity(islands.len())
+    for i in 0..islands.len() {
+        let k: f32 = if islands[i].can_scale(params) { scale } else { 1.0 }
+        let h = islands[i].half_diagonal
+        items.push(Item {
+            size: math.Vec2 { x: h.x * 2.0 * k + 2.0 * margin, y: h.y * 2.0 * k + 2.0 * margin }
+            index: i, aspect_y: islands[i].aspect_y
+        })
+    }
+    let free: Vec<bool> = [s.can_translate(params) for s in islands]
+    items.sort_by { a, b =>
+        if free[a.index] != free[b.index] { order(free[b.index], free[a.index]) }
+        else if turns { order(longest_first(a, b), longest_first(b, a)) }
+        else {
+            let p = a.size.x * a.size.y
+            let q = b.size.x * b.size.y
+            order(q < p, p < q)
+        }
+    }
+
+    let locked_bounds = EMPTY
+    let locked: u64 = 0
+    while locked < items.len() && !free[items[locked].index] {
+        let s = islands[items[locked].index].pivot
+        let h = islands[items[locked].index].half_diagonal
+        if locked == 0 {
+            locked_bounds = Rect { x0: s.x - h.x, x1: s.x + h.x, y0: s.y - h.y, y1: s.y + h.y }
+        } else {
+            let b = locked_bounds
+            locked_bounds = Rect {
+                x0: uv.vec.min(b.x0, s.x - h.x), x1: uv.vec.max(b.x1, s.x + h.x)
+                y0: uv.vec.min(b.y0, s.y - h.y), y1: uv.vec.max(b.y1, s.y + h.y)
+            }
+        }
+        phis[items[locked].index] = Phi { translation: s.sub(params.udim_base_offset), rotation: 0.0 }
+        locked += 1
+    }
+
+    // The slow packers get the largest islands, the fast one the rest.
+    let cutoff: u64 = if params.margin_method is .Fraction && margin > 0.0 { 81 } else { 1024 }
+    let slow = std.num.min(std.num.max(cutoff, locked), items.len())
+    let extent = pack_fast(locked, locked_bounds, items.view_of()[..slow], turns, params.target_aspect_y, mut phis)
+    let fast_extent = extent
+    if locked == 0 {
+        pack_optimal(items.view_of()[..slow], params, mut phis, mut extent)
+        pack_boxes(items.view_of()[..slow], params, mut phis, mut extent)
+    }
+    let placed = pack_atlas(items.view_of()[..slow], islands, scale, margin, params, mut phis, mut extent)
+    if placed > 0 { slow = placed }
+    if turns && items.len() > slow {
+        let _ = rotate_inside_square(items.view_of()[..slow], islands, params, scale, margin, mut phis, mut extent)
+    }
+    if extent.x0 == fast_extent.x0 && extent.x1 == fast_extent.x1 && extent.y0 == fast_extent.y0 && extent.y1 == fast_extent.y1 {
+        slow = std.num.min(slow, locked)
+        extent = locked_bounds
+    }
+    extent_of(pack_fast(slow, extent, items, turns, params.target_aspect_y, mut phis), params)
+}
+
+/// `pack_islands_margin_fraction`: searches the largest scale at which everything fits, first in
+/// steps of ten, then between the best that fits and the best that does not.
+priv fn search_scale(mut islands: [Island], margin: f32, rescale_margin: bool, params: Params) -> f32 {
+    let low: f32 = 0.0
+    let low_value: f32 = 0.0
+    let high: f32 = 0.0
+    let high_value: f32 = 0.0
+    let best: Vec<Phi> = Vec.filled(islands.len(), NO_PHI)
+    let trial = best.clone()
+    let found = false
+    // Smaller scales destroy what the UVs hold.
+    let least: f32 = 1.0e-5
+    for round in 0..25 {
+        let scale: f32 = 1.0
+        if round > 0 {
+            if low == 0.0 {
+                scale = high * 0.1
+            } else if high == 0.0 {
+                scale = low * 10.0
+            } else {
+                if high < low * 1.0001 { break }
+                scale = (std.f32.sqrt(low) * high_value - std.f32.sqrt(high) * low_value) / (high_value - low_value)
+                scale = scale * scale
+                if round % 2 == 1 { scale = std.f32.sqrt(scale * std.f32.sqrt(low * high)) }
+            }
+        }
+        scale = uv.vec.max(scale, least)
+        let room = if rescale_margin { margin * scale } else { margin }
+        let size = pack_at(islands, scale, room, params, mut trial) / params.target_extent
+        let value: f32 = std.f32.sqrt(size) - 1.0
+        if value <= 0.0 {
+            low = scale
+            low_value = value
+            std.mem.swap(mut best, mut trial)
+            found = true
+            if value == 0.0 { break }
+        } else {
+            high = scale
+            high_value = value
+            if scale == least {
+                low = scale
+                break
+            }
+            if !found {
+                // Better a wrong layout than none.
+                std.mem.swap(mut best, mut trial)
+                found = true
+            }
+        }
+    }
+    if found {
+        for i in 0..islands.len() {
+            let k: f32 = if islands[i].can_scale(params) { low } else { 1.0 }
+            islands[i].place(k, best[i])
+        }
+    }
+    low
+}
+
+/// `calc_margin_from_aabb_length_sum`: a margin that does not depend on the scale of the UVs.
+priv fn scaled_margin(islands: [Island], params: Params) -> f32 {
+    let sum: f64 = 0.0
+    for s in islands { sum += std.f32.sqrt((s.half_diagonal.x * 2.0) * (s.half_diagonal.y * 2.0)).to_f64() }
+    let tenth: f32 = 0.1
+    (params.margin.to_f64() * sum * tenth.to_f64()).to_f32()
+}
+
+/// Finds places for all islands so that none overlaps another: `geometry::pack_islands`. Fills
+/// in `angle` and `pre_translate` of each, and gives the scale for those that `can_scale`. Uses
+/// up their `triangles`.
+pub fn pack_islands(mut islands: [Island], params: Params) -> f32 {
+    if islands.is_empty() { return 1.0 }
+    if params.merge_overlap { return pack_merged(mut islands, params) }
+    let filler = uv.polyfill.Filler.new()
+    let scales: u64 = 0
+    let moves: u64 = 0
+    for s in mut islands {
+        s.finalize(params, mut filler)
+        if s.can_scale(params) { scales += 1 }
+        if s.can_translate(params) { moves += 1 }
+    }
+    if moves == 0 { return 1.0 }
+    if params.margin_method is .Fraction && params.margin > 0.0 && scales > 0 {
+        return search_scale(mut islands, params.margin, false, params)
+    }
+    let margin = if params.margin_method is .Scaled { scaled_margin(islands, params) } else { params.margin }
+    if scales > 0 && scales != islands.len() { return search_scale(mut islands, margin, true, params) }
+    let phis: Vec<Phi> = Vec.filled(islands.len(), NO_PHI)
+    let size = pack_at(islands, 1.0, margin, params, mut phis)
+    for i in 0..islands.len() { islands[i].place(1.0, phis[i]) }
+    if scales > 0 && size > 1.0e-14 { params.target_extent / size } else { 1.0 }
+}

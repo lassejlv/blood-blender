@@ -27,6 +27,12 @@ let map = t.uvs(mesh, s, 0)
 | `MeshTopology.vertex_groups` | vertex group weights | `subdiv_mesh.cc`, `deform.cc` |
 | `MeshTopology.corner_normals` | custom normals | `subdiv_mesh.cc` |
 | `MeshTopology.normals` | face and vertex normals of the result | `mesh_normals.cc` |
+| `Subdiv.grids`, `displaced_grids`, `Grids.stitch`, `update_normals` | one square of points per corner (CCG), which sculpting works on | `subdiv_ccg.cc` |
+| `GridSeams.neighbors`, `Grids.set_masks`, `MeshTopology.grid_verts` | points next to a grid point, sculpt masks, the mesh vertex at a grid point | `subdiv_ccg.cc`, `subdiv_ccg_mask.cc` |
+| `MeshTopology.displace` | multires displacement on the subdivided mesh | `subdiv_displacement_multires.cc`, `subdiv_mesh.cc` |
+| `Subdiv.reshape`, `reshape_grids`, `displacement_to` | displacement from new positions, keeping the details of finer levels | `multires_reshape.cc`, `multires_reshape_util.cc`, `multires_reshape_smooth.cc`, `multires_reshape_vertcos.cc`, `multires_reshape_ccg.cc` |
+| `Subdiv.first_level`, `subdivide`, `Displacement.lower` | add a level (smooth, simple, linear) or drop some | `multires_reshape_subdivide.cc`, `multires.cc` |
+| `Subdiv.apply_base` | "Apply Base" | `multires_reshape_apply_base.cc` |
 | `Level`, `refine`, `select_features` | topology of one level and the step to the next | `vtr/level.cpp`, `quadRefinement.cpp`, `fvarLevel.cpp`, `fvarRefinement.cpp`, `far/topologyRefiner.cpp` |
 | `Refiner.limit_patches`, `GregoryRows.build` | B-spline and Gregory patches | `far/patchTableFactory.cpp`, `patchBuilder.cpp`, `catmarkPatchBuilder.cpp` |
 
@@ -57,13 +63,25 @@ Vertex normals are compared before the last step because faces that nearly cance
 
 `corner_normals` returns the interpolated normals. Blender then stores them (`mesh_normals_corner_custom_set`): it marks edges sharp where neighbours differ, gives corners within 0.81 degrees of each other their mean, and keeps two 16-bit angles. That moves a normal by up to 0.0122 and is not part of this package, so the test does the averaging and drops small angles before it compares, taking from Blender's result which corners share a normal.
 
+Multires has a set of its own: 5 cases kept here and 81 made on demand, 1,292,569 vectors, none outside the tolerance. Blender has to go through sculpt mode for these, which needs a window:
+
+```sh
+xvfb-run -a ~/blender/blender -t 1 --factory-startup --gpu-backend opengl --python pkg/subdiv/fixtures/make.py -- pkg/subdiv/fixtures/multires multires
+xvfb-run -a ~/blender/blender -t 1 --factory-startup --gpu-backend opengl --python pkg/subdiv/fixtures/make.py -- /tmp/multires multires_sweep
+SUBDIV_MULTIRES=/tmp/multires blood test pkg/subdiv -k multires --release --show-output
+```
+
+Displacement is stored along axes taken from the derivatives of the surface. Where those almost vanish or almost line up, the last digit of the input decides the result, in Blender as here. So a vector may differ by 1e-5 of the size of the mesh, plus 8 times as far as our own result moves when its input moves by 5e-7. All but 18,580 vectors (1.4%) are within the plain 1e-5; the most any needs is 6.3 times. The 8 is the worst case of rounding in the 20 control points a point blends, against a typical one: √(3 · 20) = 7.7. Six was tried first, and one vector missed it. Where the axes lie exactly in a plane Blender stores no displacement, and so does this.
+
+Functions Blender cannot be asked about from outside (`grids` without displacement, `neighbors`, `stitch_faces`, `set_masks`) are held against the subdivided mesh instead.
+
 The cases cover levels 1 to 5, quality 1 to 6, both boundary modes, all six UV modes, creases, Simple, the surface without limit, loose geometry and non-manifold input.
 
 ## Not ported yet
 
 - Original coordinates (orco)
 - Storing custom normals as Blender does, with the sharp edges that come with it
-- Grids (CCG) and multires displacement
+- Multires: "Unsubdivide" and "Rebuild Lower Levels" (`multires_unsubdivide.cc`), sculpt masks carried to finer levels, moving only the coarse vertices (`subdiv_deform.cc`), reading old files (`multires_versioning.cc`)
 - Threads, and compute shaders for the GPU
 
 Left out on purpose, because Blender never reaches it: Loop and bilinear schemes, triangle patches, B-spline end caps, single-crease patches, holes, varying data.
