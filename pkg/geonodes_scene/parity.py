@@ -3,7 +3,7 @@
 
     python3 pkg/geonodes_scene/parity.py     from the root of the repository
 """
-import json,os,random
+import gzip,json,os,random,struct,zlib
 R=random.Random(11); HERE='pkg/geonodes_scene/'; G='GeometryNode'; F='FunctionNode'
 TREE='./../geonodes_check/oracle.py:tree'; NODE='./../geonodes_check/oracle.py:node'; T=(1e-6,2e-6); C=[]
 r=lambda a,b:round(R.uniform(a,b),4)
@@ -39,7 +39,7 @@ def change(node,geo,nodes=(),links=(),socket='Instances',out=None,props=None,**i
     return {'interface':{'in':GEO,'out':GEO},'nodes':[N('n',G+node,props,**i)]+list(nodes),'links':[['Group Input','Geometry','n',socket],['n',out or socket,'Group Output','Geometry']]+list(links),'inputs':{'Geometry':geo},'props':props or {}}
 def table(geo,nodes,outs,domain,n=24,feature_props=None,links=()):
     """Reads fields element by element with Sample Index."""
-    K={'FLOAT':'NodeSocketFloat','INT':'NodeSocketInt','BOOLEAN':'NodeSocketBool','FLOAT_VECTOR':'NodeSocketVector','QUATERNION':'NodeSocketRotation','FLOAT4X4':'NodeSocketMatrix'}
+    K={'FLOAT':'NodeSocketFloat','INT':'NodeSocketInt','BOOLEAN':'NodeSocketBool','FLOAT_VECTOR':'NodeSocketVector','FLOAT_COLOR':'NodeSocketColor','QUATERNION':'NodeSocketRotation','FLOAT4X4':'NodeSocketMatrix'}
     ns=list(nodes); ls=list(links); o=[]
     for i,(a,b,t) in enumerate(outs):
         ns.append(N('s%d'%i,G+'SampleIndex',{'data_type':t,'domain':domain})); o.append(['R%d'%i,K[t]])
@@ -141,10 +141,123 @@ check('import csv',G+'ImportCSV',[from_file('ImportCSV','./files/table.csv','Poi
 check('import ply',G+'ImportPLY',[from_file('ImportPLY',FM+'ply/'+f,'Mesh') for f in ('text.ply','bent.ply','in/words.ply','in/points.ply','in/strips.ply','both.ply','uvs.ply','in/big.ply','in/splat.ply')],T)
 check('import stl',G+'ImportSTL',[from_file('ImportSTL',FM+'stl/'+f,'Mesh') for f in ('text.stl','in/odd.stl','plain.stl')],T)
 check('import obj',G+'ImportOBJ',[from_file('ImportOBJ',FM+'obj/'+f,'Instances') for f in ('plain.obj','full.obj','splines.obj','bits.obj','triangles.obj','in/colors.obj','in/curves.obj','in/names.obj','in/points.obj','in/materials.obj')],T)
+# Images, and Gaussian splats in SPZ.
+W=random.Random(5)
+def binary(name,data): open(HERE+'files/'+name,'wb').write(data); return './files/'+name
+def png(name,w,h,bits,channels):
+    chunk=lambda t,d: struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d))
+    rows=b''.join(b'\0'+W.randbytes(w*channels*bits//8) for _ in range(h))
+    return binary(name,b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,bits,{1:0,3:2,4:6}[channels],0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b''))
+def tga(name,w,h): return binary(name,struct.pack('<BBBHHBHHHHBB',0,0,2,0,0,0,0,0,w,h,32,8)+W.randbytes(w*h*4))
+def tiff(name,w,h):
+    tags=[(256,3,w),(257,3,h),(258,3,8),(259,3,1),(262,3,1),(273,4,8+2+12*9+4),(277,3,1),(278,3,h),(279,4,w*h)]
+    return binary(name,struct.pack('<2sHIH',b'II',42,8,len(tags))+b''.join(struct.pack('<HHII',t,k,1,v) for t,k,v in tags)+bytes(4)+W.randbytes(w*h))
+def spz(name,version,degree,n=6,fraction=12):
+    sh=(degree+1)**2-1; parts=[W.randbytes(n*k) for k in (9,1,3,3,3 if version==2 else 4,sh*3)]; head=lambda streams:struct.pack('<4sIIBBBB',b'NGSP',version,n,degree,fraction,0,streams)
+    if version<4: return binary(name,gzip.compress(head(0)+b''.join(parts),mtime=0))
+    raw=[b'\x28\xb5\x2f\xfd\xa0'+struct.pack('<I',len(p))+struct.pack('<I',1|len(p)<<3)[:3]+p for p in parts]
+    return binary(name,head(6)+struct.pack('<I12x',32)+b''.join(struct.pack('<QQ',len(z),len(p)) for z,p in zip(raw,parts))+b''.join(raw))
+SPLATS=[spz('v2.spz',2,1),spz('v3.spz',3,3),spz('v3_none.spz',3,0),spz('v4.spz',4,4),spz('v4_two.spz',4,2)]
+check('import spz',G+'ImportSPZ',[from_file('ImportSPZ',f,'Points') for f in SPLATS],T)
+IMAGES={'rgba':{'file':png('rgba.png',7,5,8,4)},'deep':{'file':png('deep.png',5,4,16,4)},'rgb':{'file':png('rgb.png',6,6,8,3)},'grey':{'file':png('grey.png',4,3,8,1)},'targa':{'file':tga('straight.tga',5,3)},'tiff':{'file':tiff('grey.tif',6,4)},'photo':{'file':'./files/small.jpg'},'light':{'file':'./../pixels/fixtures/hdr/narrow.hdr'},
+    'plain':{'props':{'generated_width':3,'generated_height':2,'generated_color':[.2,.5,.9,.6]}},'grid':{'props':{'generated_type':'UV_GRID','generated_width':80,'generated_height':70}},'floats':{'props':{'use_generated_float':True,'generated_type':'UV_GRID','generated_width':70,'generated_height':40}},
+    'packed':{'file':'./files/rgba.png','props':{'alpha_mode':'CHANNEL_PACKED'}},'opaque':{'file':'./files/rgba.png','props':{'alpha_mode':'NONE'}},'multiplied':{'file':'./files/rgba.png','props':{'alpha_mode':'PREMUL'}}}
+def with_image(name,case): case['scene']={'images':{name:IMAGES[name]}}; return case
+IMG=lambda n:{'data':'IMAGE','name':n}
+OUT=[['Width','NodeSocketInt'],['Height','NodeSocketInt'],['Has Alpha','NodeSocketBool'],['Frame Count','NodeSocketInt'],['FPS','NodeSocketFloat']]
+info=lambda n,nodes,links:with_image(n,{'interface':{'in':[],'out':OUT},'nodes':nodes,'links':links+[['n',o,'Group Output',o] for o,_ in OUT],'inputs':{}})
+check('image info',G+'ImageInfo',[info(n,[N('n',G+'ImageInfo',Image=IMG(n))],[]) for n in IMAGES])
+check('image',G+'InputImage',[info(n,[N('i',G+'InputImage',{'image':IMG(n)}),N('n',G+'ImageInfo')],[['i','Image','n','Image']]) for n in ('rgba','light')])
+SPOTS=shape('spots',{'points':floats(180,-1.6,1.6),'attributes':{}})
+def lookup(n,how='Linear',past='REPEAT'):
+    p={'interpolation':how,'extension':past}
+    return with_image(n,table(SPOTS,[N('n',G+'ImageTexture',p,Image=IMG(n))],[('n','Color','FLOAT_COLOR'),('n','Alpha','FLOAT')],'POINT',60,p))
+check('image texture',G+'ImageTexture',[lookup('rgba',h,p) for h in ('Linear','Closest','Cubic') for p in ('REPEAT','EXTEND','CLIP','MIRROR')]+[lookup(n) for n in IMAGES if n not in ('rgba','deep')],(1e-6,4e-6))
+# OpenColorIO converts 16-bit files, with a power function that is only good to about 1e-5.
+check('image texture, 16 bits',G+'ImageTexture',[lookup('deep')],(1e-6,3e-5))
+some=rnd('ids','INT',9,Min=0,Max=6)
+check('merge points',G+'MergePoints',[change('MergePoints',g,[some],[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,SUZ,ALL)]+[change('MergePoints',g,[some,sel],S+[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,ALL)]+[change('MergePoints',ALL,socket='Geometry')],T)
+typed=lambda g,t:(lambda c:(c['inputs'].update(Type=t),c)[1])(change('PointsSetType',g,socket='Points',Type=t))
+check('set point cloud type',G+'PointsSetType',[typed(g,t) for g in (PTS,ALL) for t in ('3D Gaussian Splat','Points')],T)
+# Node tools. What a node says is stored in an attribute, because a tool only leaves geometry.
+TOOL='./../geonodes_check/oracle.py:tool'
+def chain(nodes,links,stores,first='Group Input'):
+    """Stores outputs one after the other, as (node, output, type, domain)."""
+    ns=list(nodes); ls=list(links); last=(first,'Geometry')
+    for i,(a,o,t,d) in enumerate(stores):
+        ns.append(N('w%d'%i,G+'StoreNamedAttribute',{'data_type':t,'domain':d},Name='got%d'%i)); ls+=[[last[0],last[1],'w%d'%i,'Geometry'],[a,o,'w%d'%i,'Value']]; last=('w%d'%i,'Geometry')
+    return ns,ls+[[last[0],last[1],'Group Output','Geometry']]
+def tooled(geo,nodes,links,stores,tool=None,first='Group Input',**k):
+    ns,ls=chain(nodes,links,stores,first); return dict({'interface':{'in':GEO,'out':GEO},'nodes':ns,'links':ls,'geometry':geo,'tool':tool or {'mode':'OBJECT'},'inputs':{},'props':{}},**k)
+def marked(verts):
+    """The cube with these vertices selected, and the edges and faces between them, as edit mode keeps them."""
+    m=json.load(open('tools/parity/fixtures/cube_uv.json')); e=m['edges']; f=m['face_offsets']; c=m['corner_verts']
+    sets=(('.select_vert','point',[[i] for i in range(8)]),('.select_edge','edge',[e[i:i+2] for i in range(0,len(e),2)]),('.select_poly','face',[c[x:y] for x,y in zip(f,f[1:])]))
+    return {'mesh':CUBE,'attributes':{n:A('BOOLEAN',d,[all(v in verts for v in x) for x in xs]) for n,d,xs in sets}}
+MARKED=marked([0,1,2,3,5]); NONE=marked([]); EVERY=marked(range(8))
+PLACE={'location':[1,-2,.5],'rotation_euler':[.3,.7,-1.1],'scale':[2,2,2]}
+quat=unit([.4,-.2,.7,.3])
+check('3d cursor',G+'Tool3DCursor',[tooled(CUBE,[N('n',G+'Tool3DCursor')],[],[('n','Location','FLOAT_VECTOR','POINT'),('n','Rotation','QUATERNION','POINT')],dict(mode=m,cursor_position=[1,2,3],cursor_rotation=quat),object=o) for m,o in (('OBJECT',{}),('OBJECT',PLACE),('EDIT',PLACE))],(2e-6,2e-6),TOOL)
+check('mouse position',G+'ToolMousePosition',[tooled(CUBE,[N('n',G+'ToolMousePosition')],[],[('n',o,'INT','POINT') for o in ('Mouse X','Mouse Y','Region Width','Region Height')],dict(mode='OBJECT',mouse_position=[120,45],region_size=[800,600]))],(0,0),TOOL)
+check('viewport transform',G+'ViewportTransform',[tooled(CUBE,[N('n',G+'ViewportTransform')],[],[('n','Projection','FLOAT4X4','POINT'),('n','View','FLOAT4X4','POINT'),('n','Is Orthographic','BOOLEAN','POINT')],dict(mode='OBJECT',viewport_projection_matrix=floats(16),viewport_view_matrix=floats(16),viewport_is_perspective=p),object=PLACE) for p in (True,False)],(4e-6,4e-6),TOOL)
+check('active element',G+'ToolActiveElement',[tooled(NONE,[N('n',G+'ToolActiveElement',{'domain':d})],[],[('n','Index','INT','POINT'),('n','Exists','BOOLEAN','POINT')],{'mode':m},active=a,props={'domain':d}) for d in ('POINT','EDGE','FACE','LAYER') for m,a in (('EDIT',{'VERT':3}),('EDIT',{'EDGE':5}),('EDIT',{'FACE':2}),('EDIT',{}),('OBJECT',{}))],(0,0),TOOL)
+SOFT={'mesh':CUBE,'attributes':{'.sculpt_mask':A('FLOAT','point',[0,.25,.5,1,1,.75,0,.1])}}
+PICKED=dict(json.load(open(HERE+PTS[2:]))); PICKED['attributes']=dict(PICKED['attributes'],**{'.selection':A('BOOLEAN','point',[i%3==0 for i in range(14)])})
+STRANDS=dict(json.load(open(HERE+CRV[2:]))); STRANDS['attributes']=dict(STRANDS['attributes'],**{'.selection':A('FLOAT','point',[round(i%5/4,2) for i in range(14)])})
+seen=lambda ds:[('s',o,t,d) for d in ds for o,t in (('Selection','BOOLEAN'),('Float','FLOAT'))]
+MESHY=('POINT','EDGE','FACE'); LINEAR=('POINT','CURVE')
+check('selection',G+'ToolSelection',[tooled(g,[N('s',G+'ToolSelection')],[],seen(d),{'mode':m}) for g,d,m in ((MARKED,MESHY,'EDIT'),(MARKED,MESHY,'OBJECT'),(SOFT,MESHY,'SCULPT'),(CUBE,MESHY,'SCULPT'),(EVERY,MESHY,'EDIT'),(PICKED,('POINT',),'EDIT'),(STRANDS,LINEAR,'EDIT'),(STRANDS,LINEAR,'SCULPT_CURVES'),(STRANDS,LINEAR,'OBJECT'))],T,TOOL)
+def chosen(g,seeing,mode,domain,type):
+    p={'domain':domain,'selection_type':type}; by=rnd('by','BOOLEAN' if type=='BOOLEAN' else 'FLOAT',4,**({'Probability':.6} if type=='BOOLEAN' else {'Min':-.5,'Max':1.5}))
+    return tooled(g,[N('n',G+'ToolSetSelection',p),by,N('s',G+'ToolSelection')],[['Group Input','Geometry','n','Geometry'],['by','Value','n','Selection']],seen(seeing),{'mode':mode},'n',props=p)
+check('set selection',G+'ToolSetSelection',[chosen(g,s,m,d,t) for t in ('BOOLEAN','FLOAT') for g,s,m,ds in ((EVERY,MESHY,'EDIT',MESHY),(MARKED,MESHY,'EDIT',MESHY),(CUBE,MESHY,'SCULPT',MESHY),(CUBE,MESHY,'OBJECT',('POINT',)),(PICKED,('POINT',),'EDIT',('POINT',)),(STRANDS,LINEAR,'EDIT',LINEAR)) for d in ds],T,TOOL)
+def gizmo(kind,props,value,**i): return {'interface':{'in':GEO,'out':GEO},'nodes':[N('n',G+kind,props,**i),N('j',G+'JoinGeometry')]+value,'links':[['n','Transform','j','Geometry'],['Group Input','Geometry','j','Geometry'],['j','Geometry','Group Output','Geometry']]+([['v','Value','n','Value']] if value else []),'inputs':{'Geometry':CUBE},'props':props}
+GV=[N('v','ShaderNodeMath')]
+check('dial gizmo',G+'GizmoDial',[gizmo('GizmoDial',{'color_id':c},GV) for c in ('PRIMARY','SECONDARY','X','Y','Z')])
+check('linear gizmo',G+'GizmoLinear',[gizmo('GizmoLinear',{'color_id':c,'draw_style':d},GV) for c,d in (('PRIMARY','ARROW'),('SECONDARY','CROSS'),('X','BOX'),('Y','ARROW'),('Z','ARROW'))])
+flags=['use_%s_%s'%(a,b) for a in ('translation','rotation','scale') for b in 'xyz']
+check('transform gizmo',G+'GizmoTransform',[gizmo('GizmoTransform',{},[]),gizmo('GizmoTransform',{f:False for f in flags},[])])
 # The normals of this file point almost exactly against those of its faces. There the direction of the stored turn is noise, and Blender itself is off by 5e-4.
 turned=from_file('ImportPLY',FM+'ply/cut.ply','Mesh'); turned['nodes']+=[N('nn',G+'InputNormal'),N('st',G+'StoreNamedAttribute',{'data_type':'FLOAT_VECTOR','domain':'CORNER'},Name='normal')]
 turned['links']=[['n','Mesh','st','Geometry'],['nn','Normal','st','Value'],['st','Geometry','Group Output','Geometry']]; turned['attributes']=['normal','sharp_edge','Left side','Right']
 check('normals of a ply',G+'ImportPLY',[turned],(1e-3,0))
+
+# Operators.
+OPER='./../geonodes_check/oracle.py:operator'
+def cloud(n,select=None):
+    p=pts(n,id=A('INT','point',ints(n,0,99)),tint=A('FLOAT_COLOR','point',floats(4*n,0,1)),on=A('BOOLEAN','point',[R.random()<.5 for _ in range(n)]),far=A('FLOAT_VECTOR','point',floats(3*n)),flat=A('FLOAT2','point',floats(2*n)))
+    if select is not None: p['attributes']['.selection']=select
+    return p
+half=lambda n:A('BOOLEAN','point',[i%3!=1 for i in range(n)]); none=lambda n:A('BOOLEAN','point',[False]*n); soft=lambda n:A('FLOAT','point',[round(i%4/3,3) for i in range(n)])
+NAMES=['radius','id','tint','on','far','flat','.selection']
+def points_op(first,second=None,props=None,**k):
+    o={'a':{'geometry':first,'props':{'location':[1,2,3]}}}
+    if second: o['b']={'geometry':second,'props':{'location':[-1,0,0]}}
+    return dict({'scene':{'objects':o},'active':'a','selected':sorted(o),'mode':'EDIT','props':props or {},'attributes':NAMES},**k)
+CL=[shape('cloud_%d'%i,c) for i,c in enumerate((cloud(12),cloud(12,half(12)),cloud(9,none(9)),cloud(9,soft(9)),cloud(7,A('BOOLEAN','point',[True]*7))))]
+check('select all points','op.pointcloud.select_all',[points_op(a,b,{'action':t}) for t in ('TOGGLE','SELECT','DESELECT','INVERT') for a,b in ((CL[0],None),(CL[1],CL[2]),(CL[2],None),(CL[3],CL[4]))],driver=OPER)
+check('select random points','op.pointcloud.select_random',[points_op(a,b,{'seed':q,'probability':p}) for a,b,q,p in ((CL[0],None,0,.5),(CL[1],CL[2],7,.3),(CL[3],None,-5,.8),(CL[2],None,3,1),(CL[4],None,3,0))],driver=OPER)
+check('delete points','op.pointcloud.delete',[points_op(a,b) for a,b in ((CL[0],None),(CL[1],CL[2]),(CL[3],None),(CL[2],CL[4]))],driver=OPER)
+check('duplicate points','op.pointcloud.duplicate',[points_op(a,b) for a,b in ((CL[0],None),(CL[1],CL[2]),(CL[3],None),(CL[2],CL[4]))],driver=OPER)
+check('separate points','op.pointcloud.separate',[points_op(a,b) for a,b in ((CL[0],None),(CL[1],CL[2]),(CL[3],CL[4]))],driver=OPER)
+VAL={'value_float':.7,'value_float_vector_2d':[.1,-.2],'value_float_vector_3d':[1,2,-3],'value_int':42,'value_color':[.1,.4,.9,.5],'value_bool':True}
+check('set point attribute','op.pointcloud.attribute_set',[points_op(a,b,{t:VAL[t]},active_attribute={'a':n}) for n,t in (('radius','value_float'),('id','value_int'),('tint','value_color'),('on','value_bool'),('far','value_float_vector_3d'),('flat','value_float_vector_2d'),('position','value_float_vector_3d')) for a,b in ((CL[1],CL[3]),(CL[0],None))]+[points_op(CL[1],None,{},active_attribute={'a':'radius'})],driver=OPER)
+check('add random points','op.object.pointcloud_random_add',[{'scene':{},'props':p} for p in ({},{'location':[1,2,3],'rotation':[.1,.2,.3]})],driver=OPER)
+# A group with an input of each kind, on objects that are set up differently.
+KINDS=[['Geometry','NodeSocketGeometry'],['Offset','NodeSocketVector'],['Pick','NodeSocketBool'],['Size','NodeSocketFloat'],['Count','NodeSocketInt']]
+def modified(stacks,props=None):
+    return {'interface':{'in':KINDS,'out':GEO},'nodes':[N('p',G+'SetPosition'),N('r',G+'StoreNamedAttribute',{'data_type':'FLOAT','domain':'POINT'},Name='size'),N('q',G+'StoreNamedAttribute',{'data_type':'INT','domain':'POINT'},Name='count')],
+        'links':[['Group Input','Geometry','p','Geometry'],['Group Input','Offset','p','Offset'],['Group Input','Pick','p','Selection'],['p','Geometry','r','Geometry'],['Group Input','Size','r','Value'],['r','Geometry','q','Geometry'],['Group Input','Count','q','Value'],['q','Geometry','Group Output','Geometry']],
+        'scene':{'objects':{n:{'geometry':CL[0]} for n in stacks}},'modifiers':stacks,'active':sorted(stacks)[0],'selected':sorted(stacks),'props':props or {},'attributes':NAMES+['size','count']}
+SET={'Offset':[1,.5,-.25],'Pick':True,'Size':.25,'Count':3}
+FROM={'Offset':{'attribute':'far'},'Pick':{'attribute':'on'},'Size':{'attribute':'radius'},'Count':5}
+stack=lambda v:[{'name':'m','values':v}]
+check('copy node group','op.object.geometry_node_tree_copy_assign',[modified({'a':stack(SET)}),modified({'a':stack(FROM),'b':stack(SET)})],T,OPER)
+check('toggle attribute input','op.object.geometry_nodes_input_attribute_toggle',[modified({'a':stack(v)},{'modifier_name':'m','input_name':{'input':n}}) for v,n in ((SET,'Size'),(FROM,'Size'),(FROM,'Offset'),({},'Pick'),(FROM,'Count'))],T,OPER)
+check('move to nodes','op.object.geometry_nodes_move_to_nodes',[modified({'a':stack(v),'b':stack(SET)},{'use_selected_objects':u}) for v in (SET,FROM,{}) for u in (False,True)],T,OPER)
+# The object itself: its data, where it is, and node trees on it.
+still=lambda c:dict(c,mode='OBJECT')
+check('point cloud objects','object.POINTCLOUD',[still(points_op(CL[0],CL[1])),still(points_op(CL[3]))]+[modified({'a':stack(v)}) for v in (SET,FROM,{})],T,OPER)
 
 def dump(checks):
     parts=[]
