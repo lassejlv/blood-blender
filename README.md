@@ -2,7 +2,69 @@
 
 A port of [Blender](https://www.blender.org) 5.3.1 to [Blood](https://github.com/anomalyco/blood), for Linux and macOS, with an MCP server that lets an agent do everything a person can do in the window.
 
-It is early. The document with undo, the operators, modifiers and nodes have their frame, and the MCP server and the command line drive them. The window is being built.
+![The window with a cube and a selected Suzanne, the outliner, the object's transform and the timeline](.github/window.png)
+
+## Status
+
+A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
+
+<!-- status: written by tools/parity/parity readme -->
+**446 of 4,156 features done (10.7%)**, counted on 24 December 2026.
+
+| Area | Done | Of | Share |
+|---|--:|--:|--:|
+| Transform | 30 | 31 | 96.8% |
+| Function nodes | 51 | 54 | 94.4% |
+| Modifiers | 29 | 49 | 59.2% |
+| Geometry | 8 | 21 | 38.1% |
+| Object | 100 | 270 | 37.0% |
+| Shader nodes | 37 | 101 | 36.6% |
+| Uv | 13 | 53 | 24.5% |
+| 3D view | 16 | 71 | 22.5% |
+| Mesh | 34 | 162 | 21.0% |
+| Geometry nodes | 38 | 279 | 13.6% |
+| Render settings | 50 | 470 | 10.6% |
+| Interface | 31 | 357 | 8.7% |
+| Render | 9 | 140 | 6.4% |
+
+<details>
+<summary>20 areas with nothing done yet</summary>
+
+| Area | Done | Of | Share |
+|---|--:|--:|--:|
+| Animation | 0 | 230 | 0.0% |
+| Grease pencil | 0 | 185 | 0.0% |
+| Paint and sculpt | 0 | 181 | 0.0% |
+| Sequencer | 0 | 149 | 0.0% |
+| Files and assets | 0 | 138 | 0.0% |
+| Tools | 0 | 131 | 0.0% |
+| Tracking and masks | 0 | 124 | 0.0% |
+| Physics | 0 | 114 | 0.0% |
+| Curve | 0 | 107 | 0.0% |
+| Armature | 0 | 106 | 0.0% |
+| Node editor | 0 | 103 | 0.0% |
+| Add-ons | 0 | 99 | 0.0% |
+| Compositor nodes | 0 | 86 | 0.0% |
+| Formats | 0 | 86 | 0.0% |
+| Python | 0 | 57 | 0.0% |
+| Image editor | 0 | 49 | 0.0% |
+| Constraint | 0 | 47 | 0.0% |
+| Editors | 0 | 46 | 0.0% |
+| Texture nodes | 0 | 45 | 0.0% |
+| Shared nodes | 0 | 15 | 0.0% |
+
+</details>
+<!-- /status -->
+
+What you can do today:
+
+- **In the window:** turn, move and zoom the view, select objects, add meshes, search all operators with F3, undo, scrub the timeline, and split, resize and switch the editors.
+- **From the command line, or with an agent over MCP:** all operators there are so far. They add and edit meshes, select, move and rotate, stack modifiers, and render with a port of Cycles that runs on the processor.
+- **Files:** open and save .blend files of Blender 5.0 and later. What this program has no place for stays in the file.
+
+What is missing: sculpting, painting, UV editing, the node editors, playing an animation, simulations, compositing, video editing and Python scripts. For some of these the calculations are ported and wait for their operators.
+
+## Try it
 
 ```sh
 out/blood-blender run mesh.primitive_cube_add '{"size": 3, "location": [3, 0, 0]}'
