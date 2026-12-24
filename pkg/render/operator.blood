@@ -49,6 +49,8 @@ pub struct Render {
     images: Vec<str> = [],
     /// Additional view-layer pass switches, e.g. use_pass_normal and use_pass_z.
     passes: Vec<str> = [],
+    @core.Rna(min: "2", max: "16")
+    pass_cryptomatte_depth: i32 = 6,
     @core.Rna(min: "1", max: "16777216")
     samples: i32 = 16,
     use_layer_samples: LayerSamples = LayerSamples.Use,
@@ -160,6 +162,7 @@ pub struct Job {
     exposure: f32
     filepath: Option<str>
     passes: Vec<Pass>
+    metadata: Vec<(str, str)>
 }
 
 pub fn Job.start(mut c: ops.Context, r: Render, move images: Vec<Image>) -> Job needs { std.tasks.Tasks } fails { ops.Error } {
@@ -179,19 +182,37 @@ pub fn Job.start(mut c: ops.Context, r: Render, move images: Vec<Image>) -> Job 
         snapshot.scene.settings.samples = r.samples.to_u32()
     }
     if snapshot.scene.settings.samples > 16777216 { fail .Failed("View layer sample limit exceeded") }
-    let film = trace.FilmSettings {}
+    if r.pass_cryptomatte_depth < 2 || r.pass_cryptomatte_depth > 16 { fail .Failed("Cryptomatte depth must be between 2 and 16") }
+    let film = trace.FilmSettings { cryptomatte_depth: r.pass_cryptomatte_depth.to_u32() }
     let passes: Vec<Pass> = []
+    let extra = 0u64
     for name in r.passes {
         let .Some(pass) = pass_info(name) else { fail .Failed("Unknown render pass: $name") }
-        if !film.passes.contains(pass.id) { film.passes.push(pass.id); passes.push(pass.clone()) }
+        if film.passes.contains(pass.id) { continue }
+        film.passes.push(pass.id)
+        if pass.id >= trace.PASS_CRYPTO_OBJECT && pass.id <= trace.PASS_CRYPTO_ASSET {
+            for i in 0u32..((film.cryptomatte_depth + 1) / 2) {
+                passes.push(Pass { id: pass.id, name: "${pass.name}0$i", plane: i })
+                extra += 4
+            }
+        } else { passes.push(pass.clone()); extra += 3 }
+    }
+    let groups: view Vec<core.Lightgroup> = c.doc.layer().lightgroups
+    if !groups.is_empty() {
+        film.lightgroups = groups.len().to_u32()
+        film.passes.push(trace.PASS_LIGHTGROUPS)
+        for i in 0..groups.len() {
+            passes.push(Pass { id: trace.PASS_LIGHTGROUPS, name: "Combined_${groups[i].name}", plane: i.to_u32() })
+            extra += 3
+        }
     }
     let camera: view trace.Camera = snapshot.scene.camera
-    if camera.width.to_u64() * camera.height.to_u64() * (5 + (film.passes.len() - 1) * 3) > 134217728 {
+    if camera.width.to_u64() * camera.height.to_u64() * (5 + extra) > 134217728 {
         fail .Failed("Requested passes exceed the render working limit; reduce resolution or pass count")
     }
     let session = trace.Session.new(snapshot.scene, snapshot.library, film)
     Job {
-        session, library: snapshot.library, state: .Running, view_transform: r.view_transform, exposure: r.exposure, passes,
+        session, library: snapshot.library, metadata: snapshot.metadata, state: .Running, view_transform: r.view_transform, exposure: r.exposure, passes,
         filepath: if r.write_still { .Some(r.filepath.clone()) } else { .None },
     }
 }
@@ -217,10 +238,12 @@ pub fn Job.cancel(mut j: Job) {
 pub fn Job.image(j: Job) -> pixels.Buffer { combined(j.session.image) }
 
 pub fn Job.read_pass(j: Job, name: str) -> Option<pixels.Buffer> {
-    let .Some(pass) = pass_info(name) else { return .None }
+    let p = pass_info(name)
+    if p is .None && j.passes.find_index({ pass => pass.name == name }) is .Some(i) { p = .Some(j.passes[i].clone()) }
+    let .Some(pass) = p else { return .None }
     let image: view trace.Image = j.session.image
     if !image.film.wanted.contains(pass.id) { return .None }
-    .Some(pixels.Buffer.from_data(image.width.to_u64(), image.height.to_u64(), image.channels(pass.id).to_u64(), image.read(pass.id)))
+    .Some(pixels.Buffer.from_data(image.width.to_u64(), image.height.to_u64(), pass.channels(image).to_u64(), image.read(pass.id, pass.plane)))
 }
 
 pub fn Job.preview(j: Job) -> pixels.raster.Bytes { display(j.image(), j.view_transform, j.exposure) }
@@ -232,8 +255,8 @@ pub fn Job.publish(j: Job, mut c: ops.Context) -> ops.Status fails { ops.Error }
     let data = png(image, j.view_transform, j.exposure) catch { e => fail .Failed("Cannot encode Render Result: $e") }
     let passes: Vec<(str, core.Value)> = []
     for pass in j.passes {
-        let channels = j.session.image.channels(pass.id)
-        let numbers = j.session.image.read(pass.id)
+        let channels = pass.channels(j.session.image)
+        let numbers = j.session.image.read(pass.id, pass.plane)
         let bytes: Vec<u8> = Vec.with_capacity(numbers.len() * 4)
         for x in numbers {
             let n = x.to_bits()
@@ -243,13 +266,17 @@ pub fn Job.publish(j: Job, mut c: ops.Context) -> ops.Status fails { ops.Error }
             ("channels", core.Value.Int(channels.to_i64())), ("data", core.Value.Str(std.enc.base64_str(bytes, .Standard))),
         ])))
     }
-    let result = core.Value.Struct([
+    let fields: Vec<(str, core.Value)> = [
         ("width", core.Value.Int(image.w.to_i64())), ("height", core.Value.Int(image.h.to_i64())),
         ("samples", core.Value.Int(j.session.samples.to_i64())), ("mime_type", core.Value.Str("image/png")),
         ("data", core.Value.Str(std.enc.base64_str(data, .Standard))), ("passes", core.Value.Struct(move passes)),
-    ])
+    ]
+    if !j.metadata.is_empty() {
+        let metadata: Vec<(str, core.Value)> = [(pair.0.clone(), core.Value.Str(pair.1.clone())) for pair in j.metadata]
+        fields.push(("metadata", core.Value.Struct(move metadata)))
+    }
     c.editor.values.retain { pair => pair.0 != "render.result" }
-    c.editor.values.push(("render.result", move result))
+    c.editor.values.push(("render.result", core.Value.Struct(move fields)))
     if j.filepath is .Some(path) { c.write_file(path, move data) }
     c.info("Rendered ${image.w}×${image.h}, ${j.session.samples} samples")
     .Finished
