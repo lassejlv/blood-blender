@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from editors/uvedit/uvedit_unwrap_ops.cc (`uvedit_pack_islands_multi`,
+// `pack_islands_exec`), editors/uvedit/uvedit_islands.cc (`uv_coords_isect_udim`) and
+// blenkernel/intern/image.cc (`BKE_image_find_nearest_tile_with_offset`).
+
+namespace uv.pack
+
+/// What to pack of a mesh. An empty list means that there are no seams or pins, or that
+/// everything is selected.
+pub struct Marks {
+    /// For each edge. Only used with `Params.use_seams`.
+    seams: [bool] = []
+    /// For each corner.
+    pins: [bool] = []
+    /// The faces selected in the 3D view.
+    faces: [bool] = []
+    /// The corners selected in the UV editor.
+    corners: [bool] = []
+}
+
+/// The image in the UV editor, which decides on the tiles there are to fill.
+pub enum Image {
+    None
+    /// An image without tiles.
+    Single
+    /// The UDIM number of each tile (1001 and up), and which of them is active.
+    Tiled { tiles: Vec<i32>, active: u64 }
+}
+
+/// What the UV editor shows: the part of `SpaceImage` that packing reads.
+pub struct Editor {
+    /// Columns and rows of the UDIM grid (`tile_grid_shape`).
+    grid: [i32; 2] = [1, 1]
+    /// The 2D cursor, in UV space.
+    cursor: math.Vec2 = ZERO
+    image: Image = .None
+}
+
+/// `eUVPackIsland` "Pack to" (`udim_source`): the place to fill.
+pub enum Target {
+    /// The square from (0, 0) to (1, 1), moved by `Params.udim_base_offset`: without a UV editor.
+    Square
+    /// The tile nearest to the islands. The operator's default.
+    ClosestUdim(Editor)
+    /// The active tile of the image, or the tile of the grid with the 2D cursor.
+    ActiveUdim(Editor)
+    /// The box the islands fill now.
+    OriginalBox
+    /// Any box.
+    Region { min: math.Vec2, max: math.Vec2 }
+}
+
+/// The options of the operator `uv.pack_islands`, with its defaults.
+@derive(Copy)
+pub struct Options {
+    rotate: bool = true
+    rotate_method: RotateMethod = .Any
+    /// Scale islands to fill the square.
+    scale: bool = true
+    merge_overlap: bool = false
+    margin_method: MarginMethod = .Scaled
+    margin: f32 = 0.001
+    /// Hold back islands with a pinned UV, as `pin_method` says.
+    pin: bool = false
+    pin_method: PinMethod = .LockAll
+    shape_method: ShapeMethod = .Concave
+    /// The width of the image divided by its height.
+    aspect_y: f32 = 1.0
+}
+
+/// The parameters that `pack_islands_exec` makes of its options.
+pub fn Options.params(o: Options) -> Params {
+    Params {
+        only_selected_uvs: true, only_selected_faces: true, correct_aspect: true
+        rotate_method: if o.rotate { o.rotate_method } else { .None }
+        scale_to_fit: o.scale, merge_overlap: o.merge_overlap
+        pin_method: if o.pin { o.pin_method } else { .None }
+        margin_method: o.margin_method, margin: o.margin, shape_method: o.shape_method
+        ..Params {}
+    }
+}
+
+/// Moves, turns and scales the islands of a UV map so that they fill a square and do not overlap:
+/// the operator `uv.pack_islands` on one mesh. Gives false when there was nothing to pack.
+pub fn pack_mesh(m: uv.Mesh, mut uvs: [math.Vec2], marks: Marks, target: Target, options: Options) -> bool {
+    pack_uvs(m, mut uvs, marks, target, options.aspect_y, options.params())
+}
+
+/// `uvedit_pack_islands_multi` for one mesh.
+pub fn pack_uvs(m: uv.Mesh, mut uvs: [math.Vec2], marks: Marks, target: Target, aspect_y: f32, params: Params) -> bool {
+    let job = Job.new(params)
+    job.add(m, uvs, marks, aspect_y)
+    if !job.run(target) { return false }
+    job.apply(0, m, mut uvs)
+    true
+}
+
+/// `uvedit_pack_islands_multi`, in steps, to pack several meshes into one square: `add` each,
+/// `run`, then `apply` to each.
+pub struct Job {
+    pub params: Params
+    islands: Vec<Island> = []
+    /// The mesh each island comes from, and its faces as a range of `faces`.
+    parts: Vec<Part> = []
+    faces: Vec<u32> = []
+    meshes: u64 = 0
+    bounds: uv.vec.Box2 = uv.vec.Box2.EMPTY
+    filler: uv.polyfill.Filler = uv.polyfill.Filler {}
+}
+
+@derive(Copy)
+struct Part { mesh: u64, from: u64, end: u64, pinned: bool, matrix: uv.vec.Mat2, shift: math.Vec2 }
+
+const IDENTITY: uv.vec.Mat2 = uv.vec.Mat2 { x: math.Vec2 { x: 1.0, y: 0.0 }, y: math.Vec2 { x: 0.0, y: 1.0 } }
+
+pub fn Job.new(params: Params) -> Job { Job { params } }
+
+/// `uvedit_is_face_affected_for_calc_uv_islands`, for every face.
+priv fn affected(m: uv.Mesh, marks: Marks, params: Params) -> Vec<bool> {
+    // Live unwrapping looks at all faces, and then leaves out islands that are not selected.
+    let all = params.pin_method is .Ignore && params.pin_unselected
+    if all || !params.only_selected_faces { return [] }
+    let out: Vec<bool> = if marks.faces.is_empty() { Vec.filled(m.face_count(), true) } else { [x for x in marks.faces] }
+    if params.only_selected_uvs && !marks.corners.is_empty() {
+        let whole_face = uv.islands.whole_faces(m, marks.corners)
+        for f in 0..out.len() { if !whole_face[f] { out[f] = false } }
+    }
+    out
+}
+
+/// `island_has_pins`.
+priv fn has_pins(m: uv.Mesh, faces: [u32], marks: Marks, params: Params) -> bool {
+    for face in faces {
+        let f = face.to_u64()
+        if params.pin_unselected && params.only_selected_faces && !marks.faces.is_empty() && !marks.faces[f] { return true }
+        for c in m.first(f)..m.end(f) {
+            if !marks.pins.is_empty() && marks.pins[c] { return true }
+            if params.pin_unselected && !marks.corners.is_empty() && !marks.corners[c] { return true }
+        }
+    }
+    false
+}
+
+/// Takes the islands of one more mesh. `aspect_y` is the width of its image divided by the height.
+pub fn Job.add(mut j: Job, m: uv.Mesh, uvs: [math.Vec2], marks: Marks, aspect_y: f32) {
+    let seams: [bool] = if j.params.use_seams { marks.seams } else { [] }
+    let found = uv.islands.find(m, uvs, seams, affected(m, marks, j.params))
+    for i in 0..found.len() {
+        let faces = found.at(i)
+        let pinned = has_pins(m, faces, marks, j.params)
+        if pinned && j.params.pin_method is .Ignore { continue }
+        let island = Island { aspect_y, pinned, caller_index: j.parts.len().to_i32() }
+        let from = j.faces.len()
+        for face in faces {
+            let a = m.first(face.to_u64())
+            let b = m.end(face.to_u64())
+            for c in a..b { j.bounds.add(uvs[c]) }
+            island.add_polygon(uvs[a..b], mut j.filler)
+            j.faces.push(face)
+        }
+        j.islands.push(move island)
+        j.parts.push(Part { mesh: j.meshes, from, end: j.faces.len(), pinned, matrix: IDENTITY, shift: ZERO })
+    }
+    j.meshes += 1
+}
+
+/// Packs all islands. Gives false when there are none.
+pub fn Job.run(mut j: Job, target: Target) -> bool {
+    if j.islands.is_empty() { return false }
+    match target {
+        .OriginalBox => {
+            let size = j.bounds.size()
+            // Not for a box without an inside.
+            if size.x * size.y > 1.0e-40 { j.fill(j.bounds.min, size) }
+        }
+        .Region { min, max } => { if max.x > min.x && max.y > min.y { j.fill(min, max.sub(min)) } }
+        .ActiveUdim(editor) => { if editor.active_tile() is .Some(at) { j.params.udim_base_offset = at } }
+        .ClosestUdim(_) => {}
+        .Square => {}
+    }
+    let scale = pack_islands(mut j.islands, j.params)
+    let base = if target is .ClosestUdim(editor) { editor.closest_tile(j.bounds.center()) } else { j.params.udim_base_offset }
+    for i in 0..j.islands.len() {
+        let k: f32 = if j.islands[i].can_scale(j.params) { scale } else { 1.0 }
+        let m = j.islands[i].transformation(k, j.islands[i].angle.to_f64())
+        let back = m.inverse() ?? uv.vec.Mat2 { x: math.Vec2 { x: m.y.y, y: -m.x.y }, y: math.Vec2 { x: -m.y.x, y: m.x.x } }
+        j.parts[i].matrix = m
+        j.parts[i].shift = back.apply(base).add(j.islands[i].pre_translate)
+    }
+    true
+}
+
+priv fn Job.fill(mut j: Job, corner: math.Vec2, size: math.Vec2) {
+    j.params.udim_base_offset = corner
+    j.params.target_extent = size.y
+    j.params.target_aspect_y = size.x / size.y
+}
+
+/// Moves the UVs of a mesh: `island_uv_transform`. `mesh` counts the calls of `add`, from 0.
+pub fn Job.apply(j: Job, mesh: u64, m: uv.Mesh, mut uvs: [math.Vec2]) {
+    for p in j.parts {
+        if p.mesh != mesh || (p.pinned && j.params.pin_method is .LockAll) { continue }
+        for i in p.from..p.end {
+            let f = j.faces[i].to_u64()
+            for c in m.first(f)..m.end(f) { uvs[c] = transform(p.matrix, uvs[c], p.shift) }
+        }
+    }
+}
+
+/// `uv_coords_isect_udim`: whether a point lies on a tile.
+priv fn Editor.has_tile(e: Editor, p: math.Vec2) -> bool {
+    if p.x < e.grid[0].to_f32() && p.x > 0.0 && p.y < e.grid[1].to_f32() && p.y > 0.0 { return true }
+    let x = std.f32.floor(p.x)
+    let y = std.f32.floor(p.y)
+    match e.image {
+        .None => false,
+        .Single => x == 0.0 && y == 0.0,
+        .Tiled { tiles, .. } => tiles.any({ t => x == tile_corner(t).x && y == tile_corner(t).y }),
+    }
+}
+
+/// The lower left corner of a UDIM tile.
+pub fn tile_corner(number: i32) -> math.Vec2 {
+    math.Vec2 { x: ((number - 1001) % 10).to_f32(), y: ((number - 1001) / 10).to_f32() }
+}
+
+/// `setUDIMOffsetFromSpaceImage`.
+priv fn Editor.active_tile(e: Editor) -> Option<math.Vec2> {
+    if e.image is .Tiled { tiles, active } {
+        return if active < tiles.len() { .Some(tile_corner(tiles[active])) } else { .None }
+    }
+    if e.has_tile(e.cursor) { return .Some(math.Vec2 { x: std.f32.floor(e.cursor.x), y: std.f32.floor(e.cursor.y) }) }
+    .None
+}
+
+/// The tile that `uvedit_pack_islands_multi` packs to for `udim_source_closest`.
+priv fn Editor.closest_tile(e: Editor, center: math.Vec2) -> math.Vec2 {
+    let floor = math.Vec2 { x: std.f32.floor(center.x), y: std.f32.floor(center.y) }
+    if e.has_tile(center) { return floor }
+    let on_grid = math.Vec2 { x: on_grid_line(center.x, e.grid[0]), y: on_grid_line(center.y, e.grid[1]) }
+    if e.image is .None { return on_grid }
+    let on_image = e.image_tile(center)
+    if middle_distance(center, on_image) < middle_distance(center, on_grid) { on_image } else { on_grid }
+}
+
+/// `uv_nearest_grid_tile_distance`, along one axis.
+priv fn on_grid_line(x: f32, count: i32) -> f32 {
+    if x > count.to_f32() { (count - 1).to_f32() } else if x < 0.0 { 0.0 } else { std.f32.floor(x) }
+}
+
+priv fn middle_distance(p: math.Vec2, tile: math.Vec2) -> f32 {
+    let dx = p.x - (tile.x + 0.5)
+    let dy = p.y - (tile.y + 0.5)
+    dx * dx + dy * dy
+}
+
+/// `distance_to_unit_interval`.
+priv fn outside_unit(x: f32) -> f32 { if x <= 0.0 { -x } else if x <= 1.0 { 0.0 } else { x - 1.0 } }
+
+/// `BKE_image_find_nearest_tile_with_offset`.
+priv fn Editor.image_tile(e: Editor, p: math.Vec2) -> math.Vec2 {
+    let best = ZERO
+    let least = uv.vec.FLT_MAX
+    if e.image is .Tiled { tiles, .. } {
+        for t in tiles {
+            let at = tile_corner(t)
+            let dx = outside_unit(p.x - at.x)
+            let dy = outside_unit(p.y - at.y)
+            let d = dx * dx + dy * dy
+            if d == 0.0 && std.f32.floor(p.x) == at.x && std.f32.floor(p.y) == at.y { return at }
+            // Of tiles equally near, the one to the right, then the one above.
+            let nearer = if d != least { d < least } else if best.x == at.x { at.y > best.y } else { at.x > best.x }
+            if nearer {
+                least = d
+                best = at
+            }
+        }
+    }
+    best
+}
