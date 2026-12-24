@@ -35,6 +35,8 @@ fn run(p: Self, mut e: Exec) fails { core.NodeError } {
 | Need | Use |
 |---|---|
 | one value of an input | `e.value<f32>("Scale")?`, `e.text("Name")?`, `e.menu("Mode")?` |
+| values from another geometry (Sample Index) | `e.keep_values(column)` or `e.keep_geometry(g)` in `run`, `e.kept_values(e.arg_value("Table")?)` in `field` |
+| the same answer for a value, a field or a list | `e.for_each_value(settings, args, type)?`, answered by `GeoNode.field` |
 | several links in one socket | `e.inputs("Geometry")?`, newest link first, as Blender orders them |
 | geometry inside instances too | `let o = e.open(move g)`, `for h in o.sets { .. }`, `let g = e.close(move o)` |
 | write fields into attributes | `e.store(h, part, domain, selection, names, fields)?` |
@@ -56,11 +58,15 @@ Two things that surprise:
 
 ## How it is checked
 
-`parity.json` compares nodes with the real Blender; the port's side is `pkg/geonodes_check`, which knows every registered node. A package with nodes of its own writes a `parity.json` with `"port": {"entry": "geonodes_check.main"}` and needs no program. The driver `node` checks one node. `oracle.py:tree` beside it checks a whole tree, zones and groups included:
+`parity.json` compares nodes with the real Blender, and `python3 pkg/geonodes/parity.py` writes it; the port's side is `pkg/geonodes_check`, which knows every registered node. A package with nodes of its own writes a `parity.json` with `"port": {"entry": "geonodes_check.main"}` and needs no program. The driver `node` checks one node. `oracle.py:tree` beside it checks a whole tree, zones and groups included:
 
 ```json
 {"driver": "./../geonodes_check/oracle.py:tree", "feature": "node.GeometryNodeGroup"}
 ```
+
+`oracle.py:node` is the driver `node` with every kind of geometry as input: `{"curves": [..], "offsets": [..]}`, points, Grease Pencil layers, instances and joins of them. It describes them at its top.
+
+To see values on edges, curves, instances or layers, read them with Sample Index in a tree. Blender looks for the nearest element with Embree, so Sample Nearest is only comparable where one element is clearly the nearest.
 
 The driver `node` reads back only the letters from space to `~`. Compare other text by its hash, in a tree that ends in Hash Value.
 
@@ -68,7 +74,7 @@ The driver `node` reads back only the letters from space to `~`. Compare other t
 
 Compare has no check on data-blocks, because `pkg/core` has no images, fonts and sounds yet; `{"data": "OBJECT", "name": "a"}` as an input is ready for it. Integer Vector (`FunctionNodeInputIntVector`) has no check, because nothing in a geometry tree takes its output.
 
-Repeat, simulation, for-each and closure zones: `tree.blood` finds them, but nothing runs them. Lists, bundles and closures have a place in `SocketValue` and no nodes. Curve normals are zero, and joining, domain changes and type conversions have no checks against Blender of their own yet.
+Repeat, simulation, for-each and closure zones: `tree.blood` finds them, but nothing runs them. Lists, bundles and closures have a place in `SocketValue` and no nodes. Curve normals are zero. Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. The switches have no checks on data-blocks, menus, bundles and closures.
 
 ## What is here
 
@@ -82,5 +88,6 @@ Repeat, simulation, for-each and closure zones: `tree.blood` finds them, but not
 | `format.blood`, `letters.blood` | `node_fn_format_string.cc`, `path_templates.cc`, fmt 12.1, `string_utf8.cc` |
 | `nodes/rotation.blood`, `matrix.blood`, `numbers.blood`, `text.blood` | `nodes/function/nodes/*.cc` |
 | `join.blood` | `join_geometries.cc` |
+| `elements.blood` | `mesh_copy_selection.cc`, `separate_geometry.cc`, `reorder.cc` |
 | `normals.blood` | `mesh_normals.cc` |
 | `modifier.blood` | `MOD_nodes.cc` |
