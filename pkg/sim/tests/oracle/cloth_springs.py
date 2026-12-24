@@ -80,6 +80,8 @@ record(f, "dynamic", ob, 25, source=src, keep=3)
 reset()
 ob = mesh_object("c", *sheet(8, 8))
 k = shaped(ob)
+# Blender 5.3.1 reads the rest shape key only behind a modifier that makes a new mesh.
+ob.modifiers.new("Same mesh", "WEIGHTED_NORMAL")
 md = cloth(ob, {}, OFF, {"pin": corners(8, 8)})
 md.settings.rest_shape_key = k
 record(f, "rest", ob, 25, keep=3)
@@ -97,14 +99,18 @@ for name, most in (("sewing", 0.0), ("sewing_limit", 3.0)):
 f.save("tests/data/cloth_springs.fix")
 f = Fix()
 
-# A ball with springs inside, and one with springs along the normals up to a length.
+# Balls with springs inside.
 for name, props in (("inside", {}),
                     ("inside_far", {"internal_spring_max_length": 1.9, "internal_spring_max_diversion": 0.3,
                                     "internal_spring_normal_check": False, "internal_tension_stiffness_max": 40,
-                                    "internal_compression_stiffness": 0.0, "internal_compression_stiffness_max": 0.0})):
+                                    "internal_compression_stiffness": 0.0, "internal_compression_stiffness_max": 0.0}),
+                    # Half the faces point inwards, so many rays are refused.
+                    ("inside_checked", {})):
     reset()
     verts, faces = ball(2, 1.0, jitter=0.1)
     n = len(verts)
+    if name == "inside_checked":
+        faces = [q if verts[q[0]][0] > 0 else q[::-1] for q in faces]
     ob = mesh_object("c", verts, faces)
     groups = {"pin": [1.0 if v[2] < -0.8 else 0.0 for v in verts]}
     if props:

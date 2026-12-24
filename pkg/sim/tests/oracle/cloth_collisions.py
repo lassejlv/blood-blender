@@ -51,21 +51,24 @@ for fr in range(1, 31):
     g.rotation_euler = (0.1 * t, 0.2 * t, 0.0)
     for p in ("location", "rotation_euler"):
         g.keyframe_insert(p, frame=fr)
-record(f, "push", ob, 30, [g], keep=3)
+record(f, "push", ob, 30, [g], keep=4)
+
+f.save("tests/data/cloth_collisions.fix")
+f = Fix()
 
 # The other ways to tell inside from outside, a limit on impulses, and vertices left out.
 for name, props, coll, groups in (
         ("both_sides", {"use_culling": False}, {}, {}),
         ("normals", {"use_culling": False, "use_normal": True}, {}, {}),
         ("culled_normals", {"use_culling": True, "use_normal": True}, {}, {}),
-        ("clamped", {}, {"impulse_clamp": 0.4}, {}),
+        ("clamped", {}, {"impulse_clamp": 0.03}, {}),
         ("left_out", {}, {}, {"object": [1.0 if i % 10 < 5 else 0.0 for i in range(100)]})):
     reset()
     ob = mesh_object("c", *sheet(10, 10, z=0.5, wave=0.02))
     cloth(ob, SOFT, coll, groups)
     record(f, name, ob, 25, [globe(2, 0.4, (0.05, 0.02, 0.0), **props)], keep=4)
 
-f.save("tests/data/cloth_collisions.fix")
+f.save("tests/data/cloth_modes.fix")
 
 # Against itself: a tall strip that folds up on a floor, with one tree and with two; two sheets
 # sewn into a bag; a strip whose middle ignores itself.
@@ -79,7 +82,7 @@ def strip(nx=5, ny=17):
 
 for name, coll, groups in (("fold", {}, {}),
                            ("fold_two_trees", {"self_distance_min": 0.03, "self_friction": 30, "collision_quality": 4}, {}),
-                           ("fold_clamped", {"self_impulse_clamp": 0.3}, {}),
+                           ("fold_clamped", {"self_impulse_clamp": 0.008}, {}),
                            ("fold_left_out", {}, {"self": [1.0 if 30 <= i < 50 else 0.0 for i in range(85)]})):
     reset()
     v, q = strip()
@@ -100,7 +103,7 @@ reset()
 v, q = strip()
 ob = mesh_object("c", v, q)
 cloth(ob, SOFT, {"use_self_collision": True, "use_collision": False},
-      groups={"pin": [1.0 if i < 5 or i >= 80 else 0.0 for i in range(85)]})
-record(f, "alone", ob, 30, keep=4)
+      groups={"pin": [1.0 if i < 5 else 0.0 for i in range(85)]})
+record(f, "alone", ob, 50, keep=5)
 
 f.save("tests/data/cloth_self.fix")

@@ -190,7 +190,7 @@ def record(f, name, ob, frames, colliders=(), source=None, keep=1, digits=None):
         still = all((x == w[0]).all() for x in w)
         f.add(f"{name}.wall{i}.verts", "f", w[:1] if still else w)
         f.add(f"{name}.wall{i}.tris", "i", triangles(c.data))
-        f.add(f"{name}.wall{i}.floats", "f", [p.thickness_outer, p.cloth_friction])
+        f.add(f"{name}.wall{i}.floats", "f", [p.thickness_outer, p.cloth_friction, p.absorption])
         f.add(f"{name}.wall{i}.flags", "i", [p.use_culling, p.use_normal])
     move = float(np.abs(out[-1] - out[0]).max())
     print(f"{name}: {len(me.vertices)} vertices, moved {move:.3f}, finite {np.isfinite(out[-1]).all()}")
