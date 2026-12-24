@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/nodes/composite/nodes/node_composite_movie_distortion.cc,
+// source/blender/compositor/cached_resources/intern/distortion_grid.cc, BKE_tracking_distortion_* in
+// source/blender/blenkernel/intern/tracking.cc, and libmv: intern/libmv/libmv/simple_pipeline/
+// camera_intrinsics.cc, distortion_models.h, distortion_models.cc, numeric/levenberg_marquardt.h and
+// numeric/function_derivative.h (libmv is Copyright (c) 2007-2011 libmv authors, MIT licence).
+
+namespace pixels.comp
+
+@derive(Copy, Eq, Show)
+pub enum LensModel { Polynomial, Division, Nuke, Brown }
+
+/// The camera of a movie clip, as motion tracking stores it.
+@derive(Copy)
+pub struct TrackingCamera {
+    pub model: LensModel = .Polynomial
+    /// The size of the clip.
+    pub width: i64 = 1920
+    pub height: i64 = 1080
+    /// The focal length in pixels.
+    pub focal: f32 = 1920.0
+    /// From the middle of the frame, 1 at its right and upper edge.
+    pub principal_x: f32 = 0.0
+    pub principal_y: f32 = 0.0
+    pub pixel_aspect: f32 = 1.0
+    /// The coefficients of the model in use: k1 to k3 for Polynomial, k1 and k2 for Division, k1, k2, p1
+    /// and p2 for Nuke, and all of them for Brown.
+    pub k1: f32 = 0.0
+    pub k2: f32 = 0.0
+    pub k3: f32 = 0.0
+    pub k4: f32 = 0.0
+    pub p1: f32 = 0.0
+    pub p2: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum DistortionType { Undistort, Distort }
+
+/// MovieDistortion and libmv's CameraIntrinsics in one.
+@derive(Copy)
+pub struct Lens {
+    model: LensModel
+    k: [f64; 4]
+    p: [f64; 2]
+    focal: f64
+    center_x: f64
+    center_y: f64
+    /// Half the longer side, which is the unit of the Nuke model.
+    half: f64
+    focal_f: f32
+    principal_x: f32
+    principal_y: f32
+}
+
+/// BKE_tracking_distortion_new
+pub fn Lens.new(c: TrackingCamera) -> Lens {
+    let aspect_y = 1.0 / c.pixel_aspect
+    let half_w = c.width.to_f32() / 2.0
+    let half_h = c.height.to_f32() / 2.0
+    let px = half_w + c.principal_x * half_w
+    let py = (half_h + c.principal_y * half_h) * aspect_y
+    let tall = (c.height.to_f32() * aspect_y).to_i64()
+    let tangential = c.model is .Nuke | .Brown
+    Lens {
+        model: c.model, k: [c.k1.to_f64(), c.k2.to_f64(), c.k3.to_f64(), c.k4.to_f64()],
+        p: if tangential { [c.p1.to_f64(), c.p2.to_f64()] } else { [0.0, 0.0] },
+        focal: c.focal.to_f64(), center_x: px.to_f64(), center_y: py.to_f64(), half: std.num.max(c.width, tall).to_f64() * 0.5,
+        focal_f: c.focal, principal_x: px, principal_y: py,
+    }
+}
+
+/// The direction of the model that has a formula: from normalized coordinates to pixels, and for Nuke
+/// from pixels to normalized coordinates.
+@inline(always)
+priv fn lens_formula(l: Lens, x: f64, y: f64) -> (f64, f64) {
+    match l.model {
+        .Polynomial => {
+            let r2 = x * x + y * y
+            let r4 = r2 * r2
+            let r6 = r4 * r2
+            let r = 1.0 + l.k[0] * r2 + l.k[1] * r4 + l.k[2] * r6
+            (l.focal * (x * r) + l.center_x, l.focal * (y * r) + l.center_y)
+        },
+        .Division => {
+            let r2 = x * x + y * y
+            let r4 = r2 * r2
+            let r = 1.0 + l.k[0] * r2 + l.k[1] * r4
+            (l.focal * (x / r) + l.center_x, l.focal * (y / r) + l.center_y)
+        },
+        .Brown => {
+            let x2 = x * x
+            let y2 = y * y
+            let xy2 = 2.0 * x * y
+            let r2 = x2 + y2
+            let r = 1.0 + (((l.k[3] * r2 + l.k[2]) * r2 + l.k[1]) * r2 + l.k[0]) * r2
+            let tx = l.p[0] * (r2 + 2.0 * x2) + l.p[1] * xy2
+            let ty = l.p[1] * (r2 + 2.0 * y2) + l.p[0] * xy2
+            (l.focal * (x * r + tx) + l.center_x, l.focal * (y * r + ty) + l.center_y)
+        },
+        .Nuke => {
+            if l.half == 0.0 { return (x * l.half / l.focal, y * l.half / l.focal) }
+            let xd = (x - l.center_x) / l.half
+            let yd = (y - l.center_y) / l.half
+            let xd2 = xd * xd
+            let yd2 = yd * yd
+            let rd2 = xd2 + yd2
+            let rd4 = rd2 * rd2
+            let xu = xd / (1.0 + l.k[0] * rd2 + l.k[1] * rd4 + l.p[0] * yd2)
+            let yu = yd / (1.0 + l.k[0] * rd2 + l.k[1] * rd4 + l.p[1] * xd2)
+            (xu * l.half / l.focal, yu * l.half / l.focal)
+        },
+    }
+}
+
+/// Where the normal equations of one step stand.
+@derive(Copy)
+priv struct LensStep { a00: f64, a01: f64, a10: f64, a11: f64, ex: f64, ey: f64, gx: f64, gy: f64, done: bool }
+
+/// LevenbergMarquardt::Update with a NumericJacobian of central differences.
+priv fn lens_step(l: Lens, x: f64, y: f64, tx: f64, ty: f64) -> LensStep {
+    let hx = x.abs() * 0.00001
+    let hy = y.abs() * 0.00001
+    let mean = (hx + hy) / 2.0
+    if mean == 0.0 { mean = 0.00000001 }
+    if hx == 0.0 { hx = mean }
+    if hy == 0.0 { hy = mean }
+    let a = lens_formula(l, x + hx, y)
+    let b = lens_formula(l, x - hx, y)
+    let over = 1.0 / hx / 2.0
+    let j00 = ((a.0 - tx) - (b.0 - tx)) * over
+    let j10 = ((a.1 - ty) - (b.1 - ty)) * over
+    let a = lens_formula(l, x, y + hy)
+    let b = lens_formula(l, x, y - hy)
+    let over = 1.0 / hy / 2.0
+    let j01 = ((a.0 - tx) - (b.0 - tx)) * over
+    let j11 = ((a.1 - ty) - (b.1 - ty)) * over
+    let f = lens_formula(l, x, y)
+    let ex = 0.0 - (f.0 - tx)
+    let ey = 0.0 - (f.1 - ty)
+    let gx = j00 * ex + j10 * ey
+    let gy = j01 * ex + j11 * ey
+    LensStep {
+        a00: j00 * j00 + j10 * j10, a01: j00 * j01 + j10 * j11, a10: j01 * j00 + j11 * j10, a11: j01 * j01 + j11 * j11,
+        ex, ey, gx, gy, done: std.f64.max(gx.abs(), gy.abs()) < 1.0e-16 || (ex * ex + ey * ey).sqrt() < 1.0e-16,
+    }
+}
+
+/// LevenbergMarquardt::minimize: the point whose formula gives the target, from a first guess.
+priv fn lens_solve(l: Lens, x0: f64, y0: f64, tx: f64, ty: f64) -> (f64, f64) {
+    let x = x0
+    let y = y0
+    let s = lens_step(l, x, y, tx, ty)
+    let u = 0.001 * std.f64.max(s.a00, s.a11)
+    let v: f64 = 2.0
+    for _ in 0..100 {
+        if s.done { break }
+        let a00 = s.a00 + u
+        let a11 = s.a11 + u
+        let (dx, dy) = lens_solve2(a00, s.a01, s.a10, a11, s.gx, s.gy)
+        let bx = a00 * dx + s.a01 * dy
+        let by = s.a10 * dx + a11 * dy
+        let off = (bx - s.gx) * (bx - s.gx) + (by - s.gy) * (by - s.gy)
+        if off <= 1.0e-24 * std.f64.min(bx * bx + by * by, s.gx * s.gx + s.gy * s.gy) {
+            if (dx * dx + dy * dy).sqrt() <= 1.0e-16 * (x * x + y * y).sqrt() { break }
+            let nx = x + dx
+            let ny = y + dy
+            let f = lens_formula(l, nx, ny)
+            let fx = f.0 - tx
+            let fy = f.1 - ty
+            let rho = ((s.ex * s.ex + s.ey * s.ey) - (fx * fx + fy * fy)) / (dx * (u * dx + s.gx) + dy * (u * dy + s.gy))
+            if rho > 0.0 {
+                x = nx
+                y = ny
+                s = lens_step(l, x, y, tx, ty)
+                let t = 2.0 * rho - 1.0
+                u = u * std.f64.max(1.0 / 3.0, 1.0 - t * t * t)
+                v = 2.0
+                continue
+            }
+        }
+        u *= v
+        v *= 2.0
+    }
+    (x, y)
+}
+
+/// A 2x2 system by elimination with the larger pivot, as Eigen's PartialPivLU.
+@inline(always)
+priv fn lens_solve2(a: f64, b: f64, c: f64, d: f64, p: f64, q: f64) -> (f64, f64) {
+    if c.abs() > a.abs() {
+        let m = a / c
+        let y = (p - m * q) / (b - m * d)
+        return ((q - d * y) / c, y)
+    }
+    let m = c / a
+    let y = (q - m * p) / (d - m * b)
+    ((p - b * y) / a, y)
+}
+
+/// BKE_tracking_distortion_distort_v2: from a pixel of the straight frame to that of the filmed one.
+pub fn Lens.distort(l: Lens, x: f32, y: f32) -> (f32, f32) {
+    let inverse = 1.0 / l.focal_f
+    let nx = ((x - l.principal_x) * inverse).to_f64()
+    let ny = ((y - l.principal_y) * inverse).to_f64()
+    let r = if l.model is .Nuke { lens_solve(l, nx * l.focal + l.center_x, ny * l.focal + l.center_y, nx, ny) } else { lens_formula(l, nx, ny) }
+    (r.0.to_f32(), r.1.to_f32())
+}
+
+/// BKE_tracking_distortion_undistort_v2: the other way.
+pub fn Lens.undistort(l: Lens, x: f32, y: f32) -> (f32, f32) {
+    let ix = x.to_f64()
+    let iy = y.to_f64()
+    let r = if l.model is .Nuke { lens_formula(l, ix, iy) }
+        else { lens_solve(l, (ix - l.center_x) / l.focal, (iy - l.center_y) / l.focal, ix, iy) }
+    (r.0.to_f32() * l.focal_f + l.principal_x, r.1.to_f32() * l.focal_f + l.principal_y)
+}
+
+/// The lens and what it takes to go from pixels of an image to pixels of the clip and back.
+@derive(Copy)
+priv struct Bend { lens: Lens, w: f32, h: f32, clip_w: f32, clip_h: f32 }
+
+/// A point of the display window of the image, straightened with `distort` false and bent otherwise.
+@inline
+priv fn Bend.point(b: Bend, x: f32, y: f32, distort: bool) -> (f32, f32) {
+    let cx = x / b.w * b.clip_w
+    let cy = y / b.h * b.clip_h
+    let r = if distort { b.lens.distort(cx, cy) } else { b.lens.undistort(cx, cy) }
+    (r.0 / b.clip_w * b.w, r.1 / b.clip_h * b.h)
+}
+
+/// How far a side moves out, rounded up and no more than the image is long.
+priv fn bend_grow(size: i64, by: f32) -> i64 { std.num.min(size, std.f32.clamp(by.ceil(), -1.0e9, 1.0e9).to_i64()) }
+
+/// The data window after the distortion; the display window stays: compute_output_domain.
+priv fn bend_domain(b: Bend, domain: Domain, distort: bool) -> Domain {
+    let w = domain.data.x
+    let h = domain.data.y
+    let ox = domain.offset.x.to_f32()
+    let oy = domain.offset.y.to_f32()
+    let right = std.f32.MIN
+    let left = std.f32.MAX
+    let bottom = std.f32.MAX
+    let top = std.f32.MIN
+    for i in 0..h + 1 {
+        right = std.f32.max(right, b.point(w.to_f32() + ox, i.to_f32() + oy, distort).0)
+        left = std.f32.min(left, b.point(0.0 + ox, i.to_f32() + oy, distort).0)
+    }
+    for i in 0..w + 1 {
+        bottom = std.f32.min(bottom, b.point(i.to_f32() + ox, 0.0 + oy, distort).1)
+        top = std.f32.max(top, b.point(i.to_f32() + ox, h.to_f32() + oy, distort).1)
+    }
+    let lx = bend_grow(w, 0.0 - left)
+    let ly = bend_grow(h, 0.0 - bottom)
+    let ux = bend_grow(w, right - w.to_f32())
+    let uy = bend_grow(h, top - h.to_f32())
+    Domain {
+        data: Size { x: std.num.max(1, w + lx + ux), y: std.num.max(1, h + ly + uy) },
+        offset: Size { x: 0 - lx, y: 0 - ly }, ..domain
+    }
+}
+
+/// Where each pixel of the result reads the image, as a Float2 from 0 to 1. It depends on the camera and
+/// the size of the image alone, so it can be kept from frame to frame: DistortionGrid.
+pub fn distortion_grid(camera: TrackingCamera, domain: Domain, how: DistortionType) -> Result needs { std.tasks.Tasks } {
+    let b = Bend {
+        lens: Lens.new(camera), w: domain.display.x.to_f32(), h: domain.display.y.to_f32(),
+        clip_w: camera.width.to_f32(), clip_h: camera.height.to_f32(),
+    }
+    let distort = how is .Distort
+    let to = bend_domain(b, domain, distort)
+    let out = Result.new(.Float2, to, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => grid_row(b, domain, to, distort, y.to_i64(), mut dst) }
+    out
+}
+
+/// To straighten the image, the place to read is the bent one, and the other way around.
+priv fn grid_row(b: Bend, from: Domain, to: Domain, distort: bool, y: i64, mut dst: [f32]) {
+    let ox = from.offset.x.to_f32()
+    let oy = from.offset.y.to_f32()
+    let w = from.data.x.to_f32()
+    let h = from.data.y.to_f32()
+    let py = (y + to.offset.y).to_f32() + 0.5
+    for x in 0..to.data.x {
+        let p = b.point((x + to.offset.x).to_f32() + 0.5, py, !distort)
+        let at = x.to_u64() * 2
+        dst[at] = (p.0 - ox) / w
+        dst[at + 1] = (p.1 - oy) / h
+    }
+}
+
+/// Reads `image`, a colour, at the places of a grid from `distortion_grid`.
+pub fn distort_by_grid(image: Result, grid: Result) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Color, grid.domain, false)
+    let row = out.stride()
+    let w = out.w()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        for x in 0..w {
+            let at = grid.load(x, y.to_i64())
+            store_px(mut dst, 4, x, image.sample_bilinear_zero(std.simd.f32x4.lane(at, 0), std.simd.f32x4.lane(at, 1)))
+        }
+    }
+    out
+}
+
+/// The Movie Distortion node: takes the lens out of filmed images, or puts it into rendered ones. The
+/// data window grows or shrinks with the image. Without a clip Blender hands the image on.
+pub fn movie_distortion(image: Result, camera: TrackingCamera, how: DistortionType) -> Result needs { std.tasks.Tasks } {
+    let own = prepare(image, .Color, image.domain.realized(false))
+    let input = pick(own, image)
+    if input.single { return input.to_owned() }
+    distort_by_grid(input, distortion_grid(camera, input.domain, how))
+}

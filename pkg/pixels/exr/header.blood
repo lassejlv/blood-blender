@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Reads and writes the version field and the headers of an OpenEXR file.
+// Ported from OpenEXR 3.4.10: src/lib/OpenEXRCore/{parse_header.c,validation.c,write_header.c} and
+// src/lib/OpenEXR/{ImfHeader.cpp,ImfVersion.cpp,Imf*Attribute.cpp}.
+// Copyright (c) Contributors to the OpenEXR Project. BSD-3-Clause.
+
+namespace pixels.exr
+
+const MAGIC: u32 = 20000630
+const FLAG_TILED: u32 = 0x200
+const FLAG_LONG_NAMES: u32 = 0x400
+const FLAG_DEEP: u32 = 0x800
+const FLAG_MULTIPART: u32 = 0x1000
+const MAX_NAME: u64 = 255
+const LARGE: i64 = 1_073_741_823
+
+@inline(always)
+priv fn need(b: [u8], at: u64, n: u64) fails { Error } {
+    if n > b.len() || at > b.len() - n { fail .Truncated }
+}
+
+@inline(always)
+priv fn load_f32(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+@inline(always)
+priv fn load_f64(b: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(b, at)) }
+
+/// The offset of the zero byte that ends the name at `at`.
+priv fn name_end(b: [u8], at: u64) -> u64 fails { Error } {
+    let i = at
+    while i < b.len() && i - at <= MAX_NAME {
+        if b[i] == 0 { return i }
+        i += 1
+    }
+    if i >= b.len() { fail .Truncated }
+    fail .BadHeader("a name is longer than 255 bytes")
+}
+
+priv fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn read_box2i(d: [u8]) -> Box2i {
+    Box2i {
+        min_x: std.bytes.load_i32_le(d, 0),
+        min_y: std.bytes.load_i32_le(d, 4),
+        max_x: std.bytes.load_i32_le(d, 8),
+        max_y: std.bytes.load_i32_le(d, 12),
+    }
+}
+
+priv fn read_channels(d: [u8]) -> Option<Vec<Channel>> {
+    let out: Vec<Channel> = []
+    let at: u64 = 0
+    loop {
+        if at >= d.len() { return .None }
+        if d[at] == 0 { break }
+        let end = at
+        while end < d.len() && d[end] != 0 { end += 1 }
+        if end - at > MAX_NAME || d.len() - end < 17 { return .None }
+        let kind = std.bytes.load_u32_le(d, end + 1)
+        if kind > 2 { return .None }
+        out.push(Channel {
+            name: text_of(d[at..end]),
+            kind: std.arena.Ordinal.of(kind.to_u64()),
+            linear: d[end + 5] != 0,
+            x_sampling: std.bytes.load_i32_le(d, end + 9),
+            y_sampling: std.bytes.load_i32_le(d, end + 13),
+        })
+        at = end + 17
+    }
+    .Some(move out)
+}
+
+priv fn read_strings(d: [u8]) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < d.len() {
+        if d.len() - at < 4 { return .None }
+        let n = std.bytes.load_u32_le(d, at).to_u64()
+        at += 4
+        if n > d.len() - at || !std.bytes.is_valid_utf8(d[at..at + n]) { return .None }
+        out.push(text_of(d[at..at + n]))
+        at += n
+    }
+    .Some(move out)
+}
+
+priv fn floats(d: [u8], mut out: [f32]) { for i in 0..out.len() { out[i] = load_f32(d, i * 4) } }
+priv fn doubles(d: [u8], mut out: [f64]) { for i in 0..out.len() { out[i] = load_f64(d, i * 8) } }
+priv fn ints(d: [u8], mut out: [i32]) { for i in 0..out.len() { out[i] = std.bytes.load_i32_le(d, i * 4) } }
+
+/// The value of an attribute of type `kind`. Bytes that do not fit the type stay opaque.
+pub fn read_value(kind: str, d: [u8]) -> Value {
+    let n = d.len()
+    match kind {
+        "box2i" if n == 16 => return .Box2i(read_box2i(d)),
+        "box2f" if n == 16 => {
+            let v: [f32; 4] = [0.0; 4]
+            floats(d, mut v)
+            return .Box2f(v)
+        }
+        "bytes" if n >= 4 => {
+            let hint = std.bytes.load_u32_le(d, 0).to_u64()
+            if hint <= n - 4 {
+                return .Bytes { hint: d[4..4 + hint].to_vec(), data: d[4 + hint..].to_vec() }
+            }
+        }
+        "chlist" => if read_channels(d) is .Some(c) { return .Chlist(c.clone()) },
+        "chromaticities" if n == 32 => {
+            let f: [f32; 8] = [0.0; 8]
+            floats(d, mut f)
+            return .Chromaticities(Chromaticities {
+                red: [f[0], f[1]], green: [f[2], f[3]], blue: [f[4], f[5]], white: [f[6], f[7]],
+            })
+        }
+        "compression" if n == 1 => return .Compression(d[0]),
+        "deepImageState" if n == 1 => return .DeepImageState(d[0]),
+        "double" if n == 8 => return .Double(load_f64(d, 0)),
+        "envmap" if n == 1 => return .Envmap(d[0]),
+        "float" if n == 4 => return .Float(load_f32(d, 0)),
+        "floatvector" if n % 4 == 0 => {
+            let v: Vec<f32> = Vec.with_capacity(n / 4)
+            for i in 0..n / 4 { v.push(load_f32(d, i * 4)) }
+            return .FloatVector(move v)
+        }
+        "int" if n == 4 => return .Int(std.bytes.load_i32_le(d, 0)),
+        "keycode" if n == 28 => {
+            let v: [i32; 7] = [0; 7]
+            ints(d, mut v)
+            return .Keycode(v)
+        }
+        "lineOrder" if n == 1 => return .LineOrder(d[0]),
+        "m33f" if n == 36 => {
+            let v: [f32; 9] = [0.0; 9]
+            floats(d, mut v)
+            return .M33f(v)
+        }
+        "m33d" if n == 72 => {
+            let v: [f64; 9] = [0.0; 9]
+            doubles(d, mut v)
+            return .M33d(v)
+        }
+        "m44f" if n == 64 => {
+            let v: [f32; 16] = [0.0; 16]
+            floats(d, mut v)
+            return .M44f(v)
+        }
+        "m44d" if n == 128 => {
+            let v: [f64; 16] = [0.0; 16]
+            doubles(d, mut v)
+            return .M44d(v)
+        }
+        "preview" if n >= 8 => {
+            let w = std.bytes.load_u32_le(d, 0)
+            let h = std.bytes.load_u32_le(d, 4)
+            let pixels = w.to_u64() * h.to_u64()
+            if pixels <= n && pixels * 4 == n - 8 {
+                return .Preview { w, h, rgba: d[8..].to_vec() }
+            }
+        }
+        "rational" if n == 8 => {
+            return .Rational { n: std.bytes.load_i32_le(d, 0), d: std.bytes.load_u32_le(d, 4) }
+        }
+        "string" if std.bytes.is_valid_utf8(d) => return .String(text_of(d)),
+        "stringvector" => if read_strings(d) is .Some(v) { return .StringVector(v.clone()) },
+        "tiledesc" if n == 9 && (d[8] & 15) < 3 && (d[8] >> 4) < 2 => {
+            return .TileDesc(TileDesc {
+                w: std.bytes.load_u32_le(d, 0),
+                h: std.bytes.load_u32_le(d, 4),
+                mode: std.arena.Ordinal.of((d[8] & 15).to_u64()),
+                rounding: std.arena.Ordinal.of((d[8] >> 4).to_u64()),
+            })
+        }
+        "timecode" if n == 8 => {
+            return .Timecode { time: std.bytes.load_u32_le(d, 0), user: std.bytes.load_u32_le(d, 4) }
+        }
+        "v2i" if n == 8 => {
+            let v: [i32; 2] = [0; 2]
+            ints(d, mut v)
+            return .V2i(v)
+        }
+        "v2f" if n == 8 => {
+            let v: [f32; 2] = [0.0; 2]
+            floats(d, mut v)
+            return .V2f(v)
+        }
+        "v2d" if n == 16 => {
+            let v: [f64; 2] = [0.0; 2]
+            doubles(d, mut v)
+            return .V2d(v)
+        }
+        "v3i" if n == 12 => {
+            let v: [i32; 3] = [0; 3]
+            ints(d, mut v)
+            return .V3i(v)
+        }
+        "v3f" if n == 12 => {
+            let v: [f32; 3] = [0.0; 3]
+            floats(d, mut v)
+            return .V3f(v)
+        }
+        "v3d" if n == 24 => {
+            let v: [f64; 3] = [0.0; 3]
+            doubles(d, mut v)
+            return .V3d(v)
+        }
+        _ => {}
+    }
+    .Opaque { kind: kind.clone(), data: d.to_vec() }
+}
+
+/// The name the format has for the type of `v`.
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Box2i(_) => "box2i",
+        .Box2f(_) => "box2f",
+        .Bytes { .. } => "bytes",
+        .Chlist(_) => "chlist",
+        .Chromaticities(_) => "chromaticities",
+        .Compression(_) => "compression",
+        .DeepImageState(_) => "deepImageState",
+        .Double(_) => "double",
+        .Envmap(_) => "envmap",
+        .Float(_) => "float",
+        .FloatVector(_) => "floatvector",
+        .Int(_) => "int",
+        .Keycode(_) => "keycode",
+        .LineOrder(_) => "lineOrder",
+        .M33f(_) => "m33f",
+        .M33d(_) => "m33d",
+        .M44f(_) => "m44f",
+        .M44d(_) => "m44d",
+        .Preview { .. } => "preview",
+        .Rational { .. } => "rational",
+        .String(_) => "string",
+        .StringVector(_) => "stringvector",
+        .TileDesc(_) => "tiledesc",
+        .Timecode { .. } => "timecode",
+        .V2i(_) => "v2i",
+        .V2f(_) => "v2f",
+        .V2d(_) => "v2d",
+        .V3i(_) => "v3i",
+        .V3f(_) => "v3f",
+        .V3d(_) => "v3d",
+        .Opaque { kind, .. } => kind.clone(),
+    }
+}
+
+priv fn put_f32s(mut out: Vec<u8>, v: [f32]) { for x in v { out.push_u32_le(x.to_bits()) } }
+priv fn put_f64s(mut out: Vec<u8>, v: [f64]) { for x in v { out.push_u64_le(x.to_bits()) } }
+priv fn put_i32s(mut out: Vec<u8>, v: [i32]) { for x in v { out.push_u32_le(x.to_u32()) } }
+
+priv fn put_channels(mut out: Vec<u8>, channels: [Channel]) {
+    for c in channels {
+        out.push_bytes(c.name)
+        out.push(0)
+        out.push_u32_le(std.arena.Ordinal.index(c.kind).to_u32())
+        out.push_u32_le(if c.linear { 1 } else { 0 })
+        out.push_u32_le(c.x_sampling.to_u32())
+        out.push_u32_le(c.y_sampling.to_u32())
+    }
+    out.push(0)
+}
+
+/// Appends the bytes of `v` as the file stores them, without its type and size.
+pub fn write_value(v: Value, mut out: Vec<u8>) {
+    match v {
+        .Box2i(b) => put_i32s(mut out, [b.min_x, b.min_y, b.max_x, b.max_y]),
+        .Box2f(a) => put_f32s(mut out, a),
+        .Bytes { hint, data } => {
+            out.push_u32_le(hint.len().to_u32())
+            out.push_bytes(hint)
+            out.push_bytes(data)
+        }
+        .Chlist(c) => put_channels(mut out, c),
+        .Chromaticities(c) => {
+            put_f32s(mut out, c.red)
+            put_f32s(mut out, c.green)
+            put_f32s(mut out, c.blue)
+            put_f32s(mut out, c.white)
+        }
+        .Compression(x) => out.push(x),
+        .DeepImageState(x) => out.push(x),
+        .Double(x) => out.push_u64_le(x.to_bits()),
+        .Envmap(x) => out.push(x),
+        .Float(x) => out.push_u32_le(x.to_bits()),
+        .FloatVector(a) => put_f32s(mut out, a),
+        .Int(x) => out.push_u32_le(x.to_u32()),
+        .Keycode(a) => put_i32s(mut out, a),
+        .LineOrder(x) => out.push(x),
+        .M33f(a) => put_f32s(mut out, a),
+        .M33d(a) => put_f64s(mut out, a),
+        .M44f(a) => put_f32s(mut out, a),
+        .M44d(a) => put_f64s(mut out, a),
+        .Preview { w, h, rgba } => {
+            out.push_u32_le(w)
+            out.push_u32_le(h)
+            out.push_bytes(rgba)
+        }
+        .Rational { n, d } => {
+            out.push_u32_le(n.to_u32())
+            out.push_u32_le(d)
+        }
+        .String(s) => out.push_bytes(s),
+        .StringVector(a) => for s in a {
+            out.push_u32_le(s.len().to_u32())
+            out.push_bytes(s)
+        },
+        .TileDesc(t) => {
+            out.push_u32_le(t.w)
+            out.push_u32_le(t.h)
+            out.push(std.arena.Ordinal.index(t.mode).to_u8() | std.arena.Ordinal.index(t.rounding).to_u8() << 4)
+        }
+        .Timecode { time, user } => {
+            out.push_u32_le(time)
+            out.push_u32_le(user)
+        }
+        .V2i(a) => put_i32s(mut out, a),
+        .V2f(a) => put_f32s(mut out, a),
+        .V2d(a) => put_f64s(mut out, a),
+        .V3i(a) => put_i32s(mut out, a),
+        .V3f(a) => put_f32s(mut out, a),
+        .V3d(a) => put_f64s(mut out, a),
+        .Opaque { data, .. } => out.push_bytes(data),
+    }
+}
+
+/// The version field of a file.
+@derive(Copy, Eq, Show)
+pub struct Version { pub tiled: bool, pub deep: bool, pub multipart: bool, pub long_names: bool }
+
+pub fn is_exr(b: [u8]) -> bool { b.len() >= 4 && std.bytes.load_u32_le(b, 0) == MAGIC }
+
+priv fn read_version(b: [u8]) -> Version fails { Error } {
+    if !is_exr(b) { fail .NotExr }
+    need(b, 4, 4)?
+    let v = std.bytes.load_u32_le(b, 4)
+    if v & 255 != 2 { fail .UnsupportedVersion(v & 255) }
+    let known = FLAG_TILED | FLAG_LONG_NAMES | FLAG_DEEP | FLAG_MULTIPART
+    if (v & ~255u32) & ~known != 0 { fail .UnsupportedFlags(v & ~255u32) }
+    let out = Version {
+        tiled: v & FLAG_TILED != 0,
+        deep: v & FLAG_DEEP != 0,
+        multipart: v & FLAG_MULTIPART != 0,
+        long_names: v & FLAG_LONG_NAMES != 0,
+    }
+    if out.tiled && (out.deep || out.multipart) {
+        fail .BadHeader("the flag of a tiled single part is set together with deep or multi-part")
+    }
+    out
+}
+
+/// Reads the attributes of one part up to its end mark, and moves `at` past that.
+priv fn read_header(b: [u8], mut at: u64, version: Version, part: u64) -> Header fails { Error } {
+    let h = Header {
+        channels: [],
+        data_window: Box2i {},
+        display_window: Box2i {},
+        screen_window_center: [0.0, 0.0],
+        attributes: [],
+    }
+    let has_data_window = false
+    let has_display_window = false
+    let has_channels = false
+    loop {
+        need(b, at, 1)?
+        if b[at] == 0 {
+            at += 1
+            break
+        }
+        let name_to = name_end(b, at)?
+        let name = text_of(b[at..name_to])
+        let kind_to = name_end(b, name_to + 1)?
+        let kind = text_of(b[name_to + 1..kind_to])
+        need(b, kind_to + 1, 4)?
+        let size = std.bytes.load_u32_le(b, kind_to + 1).to_u64()
+        let from = kind_to + 5
+        need(b, from, size)?
+        at = from + size
+        let value = read_value(kind, b[from..at])
+        match (name, value) {
+            ("channels", .Chlist(c)) => {
+                h.channels = c.clone()
+                has_channels = true
+            }
+            ("compression", .Compression(c)) if c < 12 => h.compression = std.arena.Ordinal.of(c.to_u64()),
+            ("dataWindow", .Box2i(w)) => {
+                h.data_window = w
+                has_data_window = true
+            }
+            ("displayWindow", .Box2i(w)) => {
+                h.display_window = w
+                has_display_window = true
+            }
+            ("lineOrder", .LineOrder(o)) if o < 3 => h.line_order = std.arena.Ordinal.of(o.to_u64()),
+            ("pixelAspectRatio", .Float(x)) => h.pixel_aspect_ratio = x,
+            ("screenWindowCenter", .V2f(v)) => h.screen_window_center = v,
+            ("screenWindowWidth", .Float(x)) => h.screen_window_width = x,
+            ("tiles", .TileDesc(t)) => h.tiles = .Some(t),
+            _ => {
+                if is_required(name) { fail .BadAttribute { part, name: name.clone() } }
+                h.set(name, move value)
+            }
+        }
+    }
+    if !has_channels { fail .MissingAttribute { part, name: "channels" } }
+    if !has_data_window { fail .MissingAttribute { part, name: "dataWindow" } }
+    if !has_display_window { h.display_window = h.data_window }
+    h.kind = part_type(h, version, part)?
+    h.channels.sort_by { x, y => x.name.cmp(y.name) }
+    h
+}
+
+priv fn is_required(name: str) -> bool {
+    match name {
+        "channels" | "compression" | "dataWindow" | "displayWindow" | "lineOrder" | "pixelAspectRatio"
+        | "screenWindowCenter" | "screenWindowWidth" | "tiles" => true,
+        _ => false,
+    }
+}
+
+/// The version flags decide in a file of one part, the attribute `type` in the others.
+priv fn part_type(h: Header, version: Version, part: u64) -> PartType fails { Error } {
+    if version.tiled { return .Tiled }
+    if !version.deep && !version.multipart { return .Scanline }
+    let .Some(name) = h.text("type") else { fail .MissingAttribute { part, name: "type" } }
+    match name {
+        "scanlineimage" => .Scanline,
+        "tiledimage" => .Tiled,
+        "deepscanline" => .DeepScanline,
+        "deeptile" => .DeepTiled,
+        _ => fail .BadAttribute { part, name: "type" },
+    }
+}
+
+priv fn good_window(b: Box2i) -> bool {
+    b.min_x <= b.max_x && b.min_y <= b.max_y && b.min_x.to_i64() > -LARGE && b.min_y.to_i64() > -LARGE
+        && b.max_x.to_i64() < LARGE && b.max_y.to_i64() < LARGE
+}
+
+/// The rules every header must follow, read or written. Channels must be sorted.
+priv fn check_header(h: Header, part: u64) fails { Error } {
+    if !good_window(h.data_window) { fail .BadAttribute { part, name: "dataWindow" } }
+    if !good_window(h.display_window) { fail .BadAttribute { part, name: "displayWindow" } }
+    let ratio = h.pixel_aspect_ratio
+    if !(ratio >= 1e-6 && ratio <= 1e6) { fail .BadAttribute { part, name: "pixelAspectRatio" } }
+    if h.screen_window_width < 0.0 { fail .BadAttribute { part, name: "screenWindowWidth" } }
+    if h.channels.is_empty() { fail .BadAttribute { part, name: "channels" } }
+    let w = h.data_window.width().to_i64()
+    let rows = h.data_window.height().to_i64()
+    for i in 0..h.channels.len() {
+        let c: view Channel = h.channels[i]
+        if c.name.is_empty() || (i > 0 && h.channels[i - 1].name == c.name) || c.x_sampling < 1 || c.y_sampling < 1 {
+            fail .BadAttribute { part, name: "channels" }
+        }
+        let xs = c.x_sampling.to_i64()
+        let ys = c.y_sampling.to_i64()
+        if h.data_window.min_x.to_i64() % xs != 0 || h.data_window.min_y.to_i64() % ys != 0 || w % xs != 0 || rows % ys != 0 {
+            fail .BadAttribute { part, name: "channels" }
+        }
+        if (xs != 1 || ys != 1) && !(h.kind is .Scanline) { fail .BadAttribute { part, name: "channels" } }
+    }
+    if h.kind.is_tiled() {
+        let .Some(t) = h.tiles else { fail .MissingAttribute { part, name: "tiles" } }
+        if t.w == 0 || t.h == 0 || t.w > 536_870_911 || t.h > 536_870_911 { fail .BadAttribute { part, name: "tiles" } }
+    }
+    if h.kind.is_deep() && !(h.compression is .None | .Rle | .Zips) {
+        fail .BadAttribute { part, name: "compression" }
+    }
+}
+
+/// The headers of a file without its pixels, and the offset where the chunk tables start.
+priv fn read_headers(b: [u8]) -> (Version, Vec<Header>, u64) fails { Error } {
+    let version = read_version(b)?
+    let at: u64 = 8
+    let headers: Vec<Header> = []
+    loop {
+        let part = headers.len()
+        let h = read_header(b, mut at, version, part)?
+        check_header(h, part)?
+        headers.push(move h)
+        if !version.multipart { break }
+        need(b, at, 1)?
+        if b[at] == 0 {
+            at += 1
+            break
+        }
+    }
+    (version, move headers, at)
+}
+
+/// Reads the headers and leaves the pixels alone.
+pub fn decode_headers(b: [u8]) -> Vec<Header> fails { Error } {
+    let (_, headers, _) = read_headers(b)?
+    move headers
+}
+
+priv fn attribute_bytes(name: str, v: Value, mut out: Vec<u8>, mut long: bool) {
+    let kind = v.type_name()
+    if name.len() > 31 || kind.len() > 31 { long = true }
+    out.push_bytes(name)
+    out.push(0)
+    out.push_bytes(kind)
+    out.push(0)
+    let at = out.len()
+    out.push_u32_le(0)
+    write_value(v, mut out)
+    out.put_u32_le(at, (out.len() - at - 4).to_u32())
+}
+
+/// Appends the attributes in the order OpenEXR writes them, sorted by name, and the end mark.
+/// Answers whether a name needs the flag for long names.
+priv fn write_header(h: Header, mut out: Vec<u8>) -> bool fails { Error } {
+    let all: Vec<Attribute> = h.attributes.clone()
+    all.push(Attribute { name: "channels", value: .Chlist(h.channels.clone()) })
+    all.push(Attribute { name: "compression", value: .Compression(std.arena.Ordinal.index(h.compression).to_u8()) })
+    all.push(Attribute { name: "dataWindow", value: .Box2i(h.data_window) })
+    all.push(Attribute { name: "displayWindow", value: .Box2i(h.display_window) })
+    all.push(Attribute { name: "lineOrder", value: .LineOrder(std.arena.Ordinal.index(h.line_order).to_u8()) })
+    all.push(Attribute { name: "pixelAspectRatio", value: .Float(h.pixel_aspect_ratio) })
+    all.push(Attribute { name: "screenWindowCenter", value: .V2f(h.screen_window_center) })
+    all.push(Attribute { name: "screenWindowWidth", value: .Float(h.screen_window_width) })
+    if h.tiles is .Some(t) { all.push(Attribute { name: "tiles", value: .TileDesc(t) }) }
+    all.sort_by { x, y => x.name.cmp(y.name) }
+    let long = false
+    for c in h.channels {
+        if c.name.len() > MAX_NAME || c.name.contains("\0") { fail .Invalid("a channel name is too long or holds a zero byte") }
+        if c.name.len() > 31 { long = true }
+    }
+    for i in 0..all.len() {
+        let name: view str = all[i].name
+        if name.is_empty() || name.len() > MAX_NAME || name.contains("\0") {
+            fail .Invalid("an attribute name is empty, too long or holds a zero byte")
+        }
+        if i > 0 && all[i - 1].name == name { fail .Invalid("two attributes are named $name") }
+        attribute_bytes(name, all[i].value, mut out, mut long)
+    }
+    out.push(0)
+    long
+}

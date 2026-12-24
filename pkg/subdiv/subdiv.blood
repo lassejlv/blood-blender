@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/blenkernel/intern/subdiv.cc, subdiv_converter_mesh.cc,
+// subdiv_eval.cc, mesh_mapping.cc (BKE_mesh_uv_vert_map_create), and
+// intern/opensubdiv/internal/topology/topology_refiner_factory.cc and evaluator/evaluator_impl.cc.
+
+/// A mesh prepared for subdivision. Building it does all the work that depends on the topology;
+/// after that, new positions only cost `set_positions`.
+namespace subdiv
+
+/// The choices of Blender's Subdivision Surface modifier that shape the surface.
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    /// "Simple" instead of Catmull-Clark: new points without smoothing.
+    simple: bool = false,
+    /// "Use Limit Surface": place points where infinitely many subdivisions would.
+    limit: bool = true,
+    /// Levels of isolation around irregular points with `limit`, and refined levels without it.
+    level: u64 = 3,
+    use_creases: bool = true,
+    /// "Boundary Smooth: Keep Corners". Otherwise corners of a boundary are rounded.
+    keep_corners: bool = false,
+    uv_smooth: UvSmooth = .KeepCornersJunctions,
+}
+
+/// A mesh as borrowed arrays, laid out as Blender lays them out.
+pub struct Surface {
+    verts: u64,
+    edges: [[u32; 2]],
+    /// Faces + 1 offsets into the corners.
+    face_offsets: [u32],
+    corner_verts: [u32],
+    corner_edges: [u32],
+    /// One value from 0 to 1 per edge or vertex, or empty.
+    edge_creases: [f32],
+    vert_creases: [f32],
+}
+
+pub struct Subdiv {
+    settings: Settings,
+    refiner: Refiner,
+    verts: Stencils,
+    uvs: Vec<Stencils>,
+    patches: PatchTable,
+    /// The original index of every vertex in use, or empty where they are all in use.
+    used_verts: Vec<i32>,
+    /// Points of all levels and patches, in the order the stencils number them.
+    points: Vec<math.Vec3>,
+    uv_points: Vec<Vec<math.Vec2>>,
+}
+
+/// Blender's edge crease of 0 to 1 as OpenSubdiv sharpness.
+pub fn crease_to_sharpness(crease: f32) -> f32 { crease * crease * 10.0 }
+pub fn sharpness_to_crease(sharpness: f32) -> f32 { std.f32.sqrt(sharpness * 0.1) }
+
+/// Prepares a mesh. `uvs` holds the UV maps, one value per corner: their seams decide how each map
+/// is refined, so a map whose seams change needs a new `Subdiv`.
+pub fn Subdiv.new(mesh: Surface, uvs: [Vec<math.Vec2>], settings: Settings) -> Subdiv fails { TopologyError } {
+    // Vertices without a face stay out of the refined topology.
+    let used: Vec<bool> = Vec.filled(mesh.verts, false)
+    for c in 0..mesh.corner_verts.len() {
+        let v = mesh.corner_verts[c].to_u64()
+        if v >= mesh.verts { fail .BadIndex { at: c } }
+        used[v] = true
+    }
+    let count: u64 = 0
+    let last: u64 = 0
+    for v in 0..mesh.verts { if used[v] { count += 1; last = v + 1 } }
+    let to_used: Vec<i32> = []
+    let used_verts: Vec<i32> = []
+    let corner_verts: Vec<i32> = Vec.with_capacity(mesh.corner_verts.len())
+    if last != count {
+        to_used = Vec.filled(mesh.verts, NONE)
+        for v in 0..mesh.verts { if used[v] { to_used[v] = used_verts.len().to_i32(); used_verts.push(v.to_i32()) } }
+    }
+    for v in mesh.corner_verts { corner_verts.push(if last != count { to_used[v.to_u64()] } else { v.to_i32() }) }
+    let face_offsets: Vec<i32> = [x.to_i32() for x in mesh.face_offsets]
+    let base = Level.from_faces(count, face_offsets, corner_verts)?
+    base.set_sharpness(mesh, to_used, used_verts, settings)
+    base.tag(settings.keep_corners)
+    for uv in uvs {
+        let (values, n) = uv_values(base, uv)
+        let channel = FVarLevel.build(base, values, n, settings.uv_smooth, settings.keep_corners)
+        base.fvar.push(move channel)
+    }
+    build(move base, move used_verts, settings)
+}
+
+priv fn build(move base: Level, move used_verts: Vec<i32>, settings: Settings) -> Subdiv {
+    let r = Refiner { ptex_offsets: Vec.with_capacity(base.faces + 1) }
+    let ptex: i32 = 0
+    for f in 0..base.faces {
+        r.ptex_offsets.push(ptex)
+        if base.face_size(f) != 4 { r.irregular = true; ptex += base.face_size(f).to_i32() } else { ptex += 1 }
+    }
+    r.ptex_offsets.push(ptex)
+    let verts = Stencils { points: base.verts }
+    let uvs: Vec<Stencils> = []
+    for c in base.fvar { uvs.push(Stencils { points: c.values }) }
+    r.levels.push(move base)
+    let from: u64 = 0
+    let uv_from: Vec<u64> = Vec.filled(uvs.len(), 0)
+    let depth = if settings.simple { 1 } else { settings.level }
+    for i in 0..depth {
+        let selected: Vec<bool> = []
+        if settings.limit {
+            let (picked, any) = select_features(r.levels[i])
+            if !any { break }
+            selected = move picked
+        } else {
+            selected = Vec.filled(r.levels[i].faces, true)
+        }
+        let (child, step) = refine(r.levels[i], move selected, !settings.limit && i + 1 == depth)
+        verts.add_level(r.levels[i], child, step, from, verts.points)
+        from = verts.points
+        verts.points += child.verts
+        for c in 0..uvs.len() {
+            uvs[c].add_fvar_level(r.levels[i], child, step, c, uv_from[c], uvs[c].points)
+            uv_from[c] = uvs[c].points
+            uvs[c].points += child.fvar[c].values
+        }
+        r.levels.push(move child)
+        r.steps.push(move step)
+    }
+    let patches = if settings.limit { r.limit_patches(mut verts, mut uvs) } else { r.uniform_patches() }
+    let points: Vec<math.Vec3> = Vec.filled(verts.points, math.Vec3.ZERO)
+    let uv_points: Vec<Vec<math.Vec2>> = []
+    for s in uvs { uv_points.push(Vec.filled(s.points, math.Vec2.ZERO)) }
+    Subdiv { settings, refiner: move r, verts: move verts, uvs: move uvs, patches: move patches, used_verts: move used_verts, points: move points, uv_points: move uv_points }
+}
+
+pub fn Level.set_sharpness(mut l: Level, mesh: Surface, to_used: Vec<i32>, used_verts: Vec<i32>, settings: Settings) {
+    if settings.simple {
+        for e in 0..l.edges { l.edge_sharp[e] = SHARP_INFINITE }
+        for v in 0..l.verts { l.vert_sharp[v] = SHARP_INFINITE }
+        return
+    }
+    let in_face: Vec<bool> = Vec.filled(mesh.edges.len(), false)
+    for e in mesh.corner_edges { in_face[e.to_u64()] = true }
+    if settings.use_creases {
+        for e in 0..mesh.edge_creases.len() {
+            let s = crease_to_sharpness(mesh.edge_creases[e])
+            if s < 0.000001 || !in_face[e] { continue }
+            let ends = mesh.edges[e]
+            let found = l.find_edge(if to_used.len() > 0 { to_used[ends[0].to_u64()] } else { ends[0].to_i32() }, if to_used.len() > 0 { to_used[ends[1].to_u64()] } else { ends[1].to_i32() })
+            if found != NONE { l.edge_sharp[found.to_u64()] = s }
+        }
+        if mesh.vert_creases.len() > 0 {
+            for v in 0..l.verts { l.vert_sharp[v] = crease_to_sharpness(mesh.vert_creases[if used_verts.len() > 0 { used_verts[v].to_u64() } else { v }]) }
+        }
+    }
+    // A vertex that also holds a loose edge stays where it is.
+    for e in 0..mesh.edges.len() {
+        if in_face[e] { continue }
+        for v in mesh.edges[e] {
+            let x = if to_used.len() > 0 { to_used[v.to_u64()] } else { v.to_i32() }
+            if x >= 0 && x.to_u64() < l.verts { l.vert_sharp[x.to_u64()] = SHARP_INFINITE }
+        }
+    }
+    // Two sharp edges that meet alone sharpen their vertex.
+    for v in 0..l.verts {
+        let edges = l.edges_of_vert(v)
+        let s = l.vert_sharp[v]
+        if s < SHARP_INFINITE && edges.len() == 2 {
+            s += std.num.min(l.edge_sharp[edges[0].to_u64()], l.edge_sharp[edges[1].to_u64()])
+            l.vert_sharp[v] = std.num.min(s, SHARP_INFINITE)
+        }
+    }
+}
+
+/// Numbers the distinct UVs around every vertex. Corners share a value when their UVs are within
+/// 0.0001 and their faces wind the same way in UV space.
+priv fn uv_values(l: Level, uvs: [math.Vec2]) -> (Vec<i32>, u64) {
+    let turned: Vec<bool> = Vec.with_capacity(l.faces)
+    for f in 0..l.faces {
+        let start = l.face_start(f)
+        let n = l.face_size(f)
+        let area: f32 = 0.0
+        let prev = uvs[start + n - 1]
+        for i in start..start + n {
+            let p = uvs[i]
+            area += (prev.x - p.x) * (p.y + prev.y)
+            prev = p
+        }
+        turned.push(area < 0.0)
+    }
+    let values: Vec<i32> = Vec.filled(l.face_verts.len(), NONE)
+    let next: i32 = 0
+    let corners: Vec<u64> = []
+    let sides: Vec<bool> = []
+    for v in 0..l.verts {
+        corners.clear()
+        sides.clear()
+        let faces = l.faces_of_vert(v)
+        for f in faces { sides.push(turned[f.to_u64()]) }
+        let places = l.vert_in_faces(v)
+        for i in 0..faces.len() { corners.push(l.face_start(faces[i].to_u64()) + places[i].to_u64()) }
+        // Blender walks the corners from the last face to the first, and compares with the first of
+        // each group only.
+        loop {
+            let head: Option<u64> = .None
+            for i in 0..corners.len() {
+                if values[corners[i]] != NONE { continue }
+                if head is .Some(h) { if corners[i] > corners[h] { head = .Some(i) } } else { head = .Some(i) }
+            }
+            let .Some(h) = head else { break }
+            let p = uvs[corners[h]]
+            for i in 0..corners.len() {
+                if values[corners[i]] != NONE || sides[i] != sides[h] { continue }
+                let q = uvs[corners[i]]
+                if i == h || (std.f32.abs(p.x - q.x) < 0.0001 && std.f32.abs(p.y - q.y) < 0.0001) { values[corners[i]] = next }
+            }
+            next += 1
+        }
+    }
+    (move values, next.to_u64())
+}
+
+/// Moves the coarse vertices and refines them. `positions` covers all vertices, loose ones included.
+pub fn Subdiv.set_positions(mut s: Subdiv, positions: [math.Vec3]) {
+    let n = s.refiner.levels[0].verts
+    if s.used_verts.len() > 0 {
+        for v in 0..n { s.points[v] = positions[s.used_verts[v].to_u64()] }
+    } else {
+        for v in 0..n { s.points[v] = positions[v] }
+    }
+    s.verts.apply3(mut s.points)
+}
+
+/// Changes the UVs of a map without changing its seams.
+pub fn Subdiv.set_uvs(mut s: Subdiv, channel: u64, uvs: [math.Vec2]) {
+    let values = s.refiner.levels[0].fvar[channel].face_values
+    for c in 0..uvs.len() { s.uv_points[channel][values[c].to_u64()] = uvs[c] }
+    s.uvs[channel].apply2(mut s.uv_points[channel])
+}
+
+/// A point of the limit surface with its derivatives along the ptex face.
+@derive(Copy, Eq)
+pub struct Frame { p: math.Vec3, du: math.Vec3, dv: math.Vec3 }
+
+/// The surface at a place of a ptex face.
+pub fn Subdiv.point(s: Subdiv, face: u64, u: f32, v: f32) -> math.Vec3 {
+    let .Some(i) = s.patches.find(face, u, v) else { return math.Vec3.ZERO }
+    let b = Basis {}
+    let k = s.patches.verts
+    b.evaluate(s.patches.patches[i], k.kind[i], k.boundary[i], u, v, false)
+    let at = k.first[i].to_u64()
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let z: f32 = 0.0
+    for j in 0..b.count {
+        let p = s.points[k.points[at + j].to_u64()]
+        x += p.x * b.p[j]
+        y += p.y * b.p[j]
+        z += p.z * b.p[j]
+    }
+    math.Vec3 { x, y, z }
+}
+
+priv fn Subdiv.raw_frame(s: Subdiv, face: u64, u: f32, v: f32) -> Frame {
+    let f = Frame { p: math.Vec3.ZERO, du: math.Vec3.ZERO, dv: math.Vec3.ZERO }
+    let .Some(i) = s.patches.find(face, u, v) else { return f }
+    let b = Basis {}
+    let k = s.patches.verts
+    b.evaluate(s.patches.patches[i], k.kind[i], k.boundary[i], u, v, true)
+    let at = k.first[i].to_u64()
+    for j in 0..b.count {
+        let p = s.points[k.points[at + j].to_u64()]
+        f.p = add_scaled(f.p, p, b.p[j])
+        f.du = add_scaled(f.du, p, b.du[j])
+        f.dv = add_scaled(f.dv, p, b.dv[j])
+    }
+    f
+}
+
+@inline(always)
+priv fn add_scaled(a: math.Vec3, b: math.Vec3, w: f32) -> math.Vec3 { math.Vec3 { x: a.x + b.x * w, y: a.y + b.y * w, z: a.z + b.z * w } }
+
+/// The surface and its derivatives. Where they vanish or coincide, they come from a little further
+/// inside the face, so that a tangent space always exists.
+pub fn Subdiv.frame(s: Subdiv, face: u64, u: f32, v: f32) -> Frame {
+    let f = s.raw_frame(face, u, v)
+    if f.du == math.Vec3.ZERO || f.dv == math.Vec3.ZERO || f.du == f.dv {
+        return s.raw_frame(face, u * 0.999 + 0.0005, v * 0.999 + 0.0005)
+    }
+    f
+}
+
+/// A UV map at a place of a ptex face.
+pub fn Subdiv.uv(s: Subdiv, channel: u64, face: u64, u: f32, v: f32) -> math.Vec2 {
+    let .Some(i) = s.patches.find(face, u, v) else { return math.Vec2.ZERO }
+    let b = Basis {}
+    let k = s.patches.fvar[channel]
+    b.evaluate(s.patches.patches[i], k.kind[i], k.boundary[i], u, v, false)
+    let at = k.first[i].to_u64()
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for j in 0..b.count {
+        let p = s.uv_points[channel][k.points[at + j].to_u64()]
+        x += p.x * b.p[j]
+        y += p.y * b.p[j]
+    }
+    math.Vec2 { x, y }
+}

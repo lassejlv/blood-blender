@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/dynamicpaint.cc, "Image Sequence / UV Image Surface Calls":
+// `dynamicPaint_createUVSurface`, `dynamicPaint_symmetrizeAdjData` and
+// `dynamicPaint_outputSurfaceImage`.
+
+namespace sim.dpaint
+
+const JITTER: [[f32; 2]; 5] = [[0.0, 0.0], [-0.2, -0.4], [0.2, 0.4], [0.4, -0.2], [-0.4, 0.3]]
+const AROUND: [[i64; 2]; 8] = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]]
+/// Straight neighbours before diagonal ones.
+const STRAIGHT: [[i64; 2]; 8] = [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [-1, -1], [1, -1]]
+
+/// The canvas mesh as an image surface sees it. It is read once, when the surface is made.
+pub struct UvMesh {
+    vert_count: u64
+    corner_verts: Vec<u32>
+    /// Triangles as corners, Blender's `corner_tris`.
+    corner_tris: Vec<[u32; 3]>
+    /// One for each corner.
+    uv: Vec<math.Vec2>
+}
+
+@derive(Eq, Show)
+pub struct BadImage { why: str }
+
+/// What a search for the next pixel came to.
+@derive(Copy, Eq)
+enum Next { Pixel(u64), Nowhere, MeshEdge, OutOfTexture }
+
+@derive(Copy)
+struct Found { best: Next = .Nowhere, weight: f32 = 1.0 }
+
+struct Unwrap {
+    mesh: UvMesh
+    size: i64
+    /// By pixel: the triangle, and the pixel it was taken from if it lies outside its island.
+    tri: Vec<Option<u32>>
+    neighbour: Vec<Option<u32>>
+    /// The triangles around vertex `i` are `around[start[i]..start[i + 1]]`.
+    start: Vec<u32>
+    around: Vec<u32>
+}
+
+@inline
+priv fn side(a: math.Vec2, b: math.Vec2, p: math.Vec2) -> f32 { (a.x - p.x) * (b.y - p.y) - (b.x - p.x) * (a.y - p.y) }
+
+/// `isect_point_tri_v2`.
+@inline
+priv fn inside(p: math.Vec2, a: math.Vec2, b: math.Vec2, c: math.Vec2) -> bool {
+    let u = side(a, b, p)
+    let v = side(b, c, p)
+    let w = side(c, a, p)
+    (u >= 0.0 && v >= 0.0 && w >= 0.0) || (u <= 0.0 && v <= 0.0 && w <= 0.0)
+}
+
+@inline
+priv fn cross_tri(a: math.Vec2, b: math.Vec2, c: math.Vec2) -> f32 { (a.x - b.x) * (b.y - c.y) + (a.y - b.y) * (c.x - b.x) }
+
+/// `barycentric_weights_v2`.
+priv fn barycentric(a: math.Vec2, b: math.Vec2, c: math.Vec2, p: math.Vec2) -> math.Vec3 {
+    let u = cross_tri(b, c, p)
+    let v = cross_tri(c, a, p)
+    let w = cross_tri(a, b, p)
+    let inv: f32 = 1.0 / (u + v + w)
+    let out = math.Vec3.new(u * inv, v * inv, w * inv)
+    if std.f32.is_finite(out.x) && std.f32.is_finite(out.y) && std.f32.is_finite(out.z) { return out }
+    let third: f32 = 1.0 / 3.0
+    math.Vec3.new(third, third, third)
+}
+
+/// `closest_to_line_v2`: how far along `a` to `b` the point nearest to `p` is.
+priv fn along(p: math.Vec2, a: math.Vec2, b: math.Vec2) -> f32 {
+    let ux = b.x - a.x
+    let uy = b.y - a.y
+    let d = ux * ux + uy * uy
+    if d == 0.0 { return 0.0 }
+    (ux * (p.x - a.x) + uy * (p.y - a.y)) / d
+}
+
+/// `dist_squared_to_line_segment_v2`.
+priv fn segment_distance(p: math.Vec2, a: math.Vec2, b: math.Vec2) -> f32 {
+    let t = along(p, a, b)
+    let near = if t <= 0.0 { a } else if t >= 1.0 { b } else { math.Vec2.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t) }
+    let dx = p.x - near.x
+    let dy = p.y - near.y
+    dx * dx + dy * dy
+}
+
+priv fn Unwrap.corner(u: Unwrap, tri: u32, k: u64) -> math.Vec2 { u.mesh.uv[u.mesh.corner_tris[tri.to_u64()][k].to_u64()] }
+priv fn Unwrap.vert(u: Unwrap, tri: u32, k: u64) -> u32 { u.mesh.corner_verts[u.mesh.corner_tris[tri.to_u64()][k].to_u64()] }
+
+/// A point in the image, `dx` and `dy` pixels from the lower left corner of pixel `x`, `y`.
+priv fn Unwrap.point(u: Unwrap, x: i64, y: i64, dx: f32, dy: f32) -> math.Vec2 {
+    let w = u.size.to_f32()
+    math.Vec2.new((x.to_f32() + dx) / w, (y.to_f32() + dy) / w)
+}
+
+/// The triangles that may cover a spot of the image. Blender tries all of them for each pixel; the
+/// first that fits wins, so every tile has its own in the same order.
+struct Tiles { per_side: i64, start: Vec<u32>, tris: Vec<u32> }
+
+priv fn tile(x: f32, per_side: i64) -> i64 {
+    if !(x > 0.0) { return 0 }
+    if x >= 1.0 { return per_side - 1 }
+    std.num.min((x * per_side.to_f32()).to_i64(), per_side - 1)
+}
+
+priv fn Unwrap.sort(u: Unwrap) -> Tiles {
+    let side = std.num.clamp(u.size / 8, 1, 256)
+    let cells = (side * side).to_u64()
+    let t = Tiles { per_side: side, start: Vec.filled(cells + 1, 0), tris: [] }
+    let boxes: Vec<[i64; 4]> = []
+    for i in 0..u.mesh.corner_tris.len() {
+        let a = u.corner(i.to_u32(), 0)
+        let b = u.corner(i.to_u32(), 1)
+        let c = u.corner(i.to_u32(), 2)
+        let r: [i64; 4] = [
+            tile(sim.vec.min(sim.vec.min(a.x, b.x), c.x), side),
+            tile(sim.vec.max(sim.vec.max(a.x, b.x), c.x), side),
+            tile(sim.vec.min(sim.vec.min(a.y, b.y), c.y), side),
+            tile(sim.vec.max(sim.vec.max(a.y, b.y), c.y), side),
+        ]
+        for y in r[2]..=r[3] { for x in r[0]..=r[1] { t.start[(y * side + x + 1).to_u64()] += 1 } }
+        boxes.push(r)
+    }
+    for i in 0..cells { t.start[i + 1] += t.start[i] }
+    t.tris = Vec.filled(t.start[cells].to_u64(), 0)
+    let next = t.start.clone()
+    for i in 0..boxes.len() {
+        let r = boxes[i]
+        for y in r[2]..=r[3] {
+            for x in r[0]..=r[1] {
+                let k = (y * side + x).to_u64()
+                t.tris[next[k].to_u64()] = i.to_u32()
+                next[k] += 1
+            }
+        }
+    }
+    t
+}
+
+/// `dynamic_paint_create_uv_surface_direct_cb`: the triangle under the middle of a pixel, else
+/// under one of its corners.
+priv fn Unwrap.cover(u: Unwrap, t: Tiles, x: i64, y: i64) -> Option<u32> {
+    let spots: [[f32; 2]; 5] = [[0.5, 0.5], [0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+    for s in spots {
+        let p = u.point(x, y, s[0], s[1])
+        let k = (tile(p.y, t.per_side) * t.per_side + tile(p.x, t.per_side)).to_u64()
+        for i in t.start[k].to_u64()..t.start[k + 1].to_u64() {
+            let tri = t.tris[i]
+            let a = u.corner(tri, 0)
+            let b = u.corner(tri, 1)
+            let c = u.corner(tri, 2)
+            // A triangle without area contains every point of its line, also outside of its box.
+            if (a.x > p.x && b.x > p.x && c.x > p.x) || (a.x < p.x && b.x < p.x && c.x < p.x) { continue }
+            if (a.y > p.y && b.y > p.y && c.y > p.y) || (a.y < p.y && b.y < p.y && c.y < p.y) { continue }
+            if inside(p, a, b, c) { return .Some(tri) }
+        }
+    }
+    .None
+}
+
+/// `dynamic_paint_create_uv_surface_neighbor_cb`: a pixel that nothing covers takes the triangle of
+/// a covered one beside it, so that no seam shows.
+priv fn Unwrap.widen(mut u: Unwrap) {
+    for y in 0..u.size {
+        for x in 0..u.size {
+            let i = (x + u.size * y).to_u64()
+            if u.tri[i] is .Some(_) { continue }
+            for d in STRAIGHT {
+                let nx = x + d[0]
+                let ny = y + d[1]
+                if nx < 0 || nx >= u.size || ny < 0 || ny >= u.size { continue }
+                let n = (nx + u.size * ny).to_u64()
+                if u.neighbour[n] is .None && u.tri[n] is .Some(t) {
+                    u.neighbour[i] = .Some(n.to_u32())
+                    u.tri[i] = .Some(t)
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// `dynamic_paint_find_neighbor_pixel`.
+priv fn Unwrap.next(u: Unwrap, x: i64, y: i64, d: [i64; 2]) -> Next {
+    let nx = x + d[0]
+    let ny = y + d[1]
+    if nx < 0 || nx >= u.size || ny < 0 || ny >= u.size { return .OutOfTexture }
+    let n = (nx + u.size * ny).to_u64()
+    if u.tri[n] is .Some(_) && u.neighbour[n] is .None { return .Pixel(n) }
+    // The next pixel on the mesh is on another island.
+    let from = (x + u.size * y).to_u64()
+    let found = Found {}
+    if u.tri[from] is .Some(t) { u.cross(mut found, from, t, u.point(nx, ny, 0.5, 0.5), .None, 5) }
+    found.best
+}
+
+/// `dynamic_paint_find_island_border`: the nearest edge of the island, and the pixel at the same
+/// place of that edge on the island on its other side.
+priv fn Unwrap.cross(u: Unwrap, mut found: Found, origin: u64, tri: u32, goal: math.Vec2, from_edge: Option<u64>, depth: u32) {
+    for e in 0..3u64 {
+        if from_edge is .Some(f) && f == e { continue }
+        let a = u.corner(tri, e)
+        let b = u.corner(tri, (e + 1) % 3)
+        let c = u.corner(tri, (e + 2) % 3)
+        let goal_side = side(a, b, goal)
+        let own_side = side(a, b, c)
+        if own_side == 0.0 { continue }
+        // Always closer to the goal, but any edge of the first triangle will do.
+        let onward = from_edge is .None || (goal_side < 0.0 && own_side > 0.0) || (goal_side > 0.0 && own_side < 0.0)
+        if !onward && goal_side != 0.0 { continue }
+
+        let va = u.vert(tri, e)
+        let vb = u.vert(tri, (e + 1) % 3)
+        let other: Option<(u32, u64, bool)> = .None
+        for k in u.start[va.to_u64()].to_u64()..u.start[va.to_u64() + 1].to_u64() {
+            let t = u.around[k]
+            if t == tri { continue }
+            for j in 0..3u64 {
+                let wa = u.vert(t, j)
+                let wb = u.vert(t, (j + 1) % 3)
+                if wa == va && wb == vb { other = .Some((t, j, false)) } else if wa == vb && wb == va { other = .Some((t, j, true)) }
+                if other is .Some(_) { break }
+            }
+            if other is .Some(_) { break }
+        }
+        if other is .Some((t, j, swapped)) {
+            let oa = u.corner(t, if swapped { (j + 1) % 3 } else { j })
+            let ob = u.corner(t, if swapped { j } else { (j + 1) % 3 })
+            if a.x == oa.x && a.y == oa.y && b.x == ob.x && b.y == ob.y {
+                if depth > 0 && onward { u.cross(mut found, origin, t, goal, .Some(j), depth - 1) }
+                continue
+            }
+            let dist = segment_distance(goal, a, b)
+            if found.best is .Pixel(_) && dist >= found.weight { continue }
+            let s = sim.vec.clamp(along(goal, a, b), 0.0, 1.0)
+            let w = u.size.to_f32()
+            let px = std.f32.floor((oa.x + (ob.x - oa.x) * s) * w)
+            let py = std.f32.floor((oa.y + (ob.y - oa.y) * s) * w)
+            if !(px >= 0.0 && px < w && py >= 0.0 && py < w) {
+                if found.best == .Nowhere { found.best = .OutOfTexture }
+                continue
+            }
+            let at = px.to_u64() + u.size.to_u64() * py.to_u64()
+            if at == origin { continue }
+            if u.neighbour[at] is .Some(real) {
+                at = real.to_u64()
+                if at == origin { continue }
+            }
+            if u.tri[at] is .Some(got) && got != t {
+                // Another face, with triangles smaller than a pixel. Near enough counts.
+                let p = u.point(at.to_i64() % u.size, at.to_i64() / u.size, 0.5, 0.5)
+                let least: f32 = std.f32.MAX
+                for k in 0..3u64 { least = sim.vec.min(segment_distance(p, u.corner(got, k), u.corner(got, (k + 1) % 3)), least) }
+                let limit: f32 = 0.7
+                if least > limit * limit / (u.size * u.size).to_f32() { continue }
+            }
+            found.best = .Pixel(at)
+            found.weight = dist
+        } else if !(found.best is .Pixel(_)) {
+            found.best = .MeshEdge
+        }
+    }
+}
+
+priv fn Adjacency.has(a: Adjacency, of: u64, target: u32) -> bool {
+    for k in a.index[of].to_u64()..(a.index[of] + a.count[of]).to_u64() { if a.target[k] == target { return true } }
+    false
+}
+
+/// `dynamicPaint_symmetrizeAdjData`: if A is next to B then B is next to A, but nothing is next to
+/// a border pixel.
+priv fn Adjacency.symmetric(move a: Adjacency) -> Adjacency {
+    let n = a.index.len()
+    let more: Vec<[u32; 2]> = []
+    let count = a.count.clone()
+    for i in 0..n {
+        if a.is_border[i] { continue }
+        for k in a.index[i].to_u64()..(a.index[i] + a.count[i]).to_u64() {
+            let t = a.target[k]
+            if !a.has(t.to_u64(), i.to_u32()) {
+                more.push([t, i.to_u32()])
+                count[t.to_u64()] += 1
+            }
+        }
+    }
+    let index: Vec<u32> = []
+    let at: u32 = 0
+    for c in count {
+        index.push(at)
+        at += c
+    }
+    let target: Vec<u32> = Vec.filled(at.to_u64(), 0)
+    let next = index.clone()
+    for i in 0..n {
+        for k in a.index[i].to_u64()..(a.index[i] + a.count[i]).to_u64() {
+            target[next[i].to_u64()] = a.target[k]
+            next[i] += 1
+        }
+    }
+    for m in more {
+        target[next[m[0].to_u64()].to_u64()] = m[1]
+        next[m[0].to_u64()] += 1
+    }
+    a.index = move index
+    a.count = move count
+    a.target = move target
+    a.total = at.to_u64()
+    a
+}
+
+/// A canvas on the pixels of a square image that the mesh is unwrapped to
+/// (`MOD_DPAINT_SURFACE_F_IMAGESEQ`).
+pub fn Canvas.on_image(move settings: Settings, move mesh: UvMesh, resolution: u32) -> Canvas fails { BadImage } {
+    if settings.kind == .Weight { fail BadImage { why: "weights belong on vertices" } }
+    if resolution < 16 || resolution > 8192 { fail BadImage { why: "the resolution must be from 16 to 8192" } }
+    if mesh.uv.is_empty() || mesh.uv.len() != mesh.corner_verts.len() { fail BadImage { why: "every corner needs a UV" } }
+    for v in mesh.corner_verts { if v.to_u64() >= mesh.vert_count { fail BadImage { why: "a corner without its vertex" } } }
+    for t in mesh.corner_tris { for k in t { if k.to_u64() >= mesh.uv.len() { fail BadImage { why: "a triangle without its corner" } } } }
+    for p in mesh.uv { if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) { fail BadImage { why: "a UV that is no number" } } }
+
+    let size = resolution.to_i64()
+    let total = (size * size).to_u64()
+    // `BKE_mesh_vert_corner_tri_map_create`.
+    let start: Vec<u32> = Vec.filled(mesh.vert_count + 1, 0)
+    for t in mesh.corner_tris { for k in t { start[mesh.corner_verts[k.to_u64()].to_u64() + 1] += 1 } }
+    for i in 0..mesh.vert_count { start[i + 1] += start[i] }
+    let around: Vec<u32> = Vec.filled(start[mesh.vert_count].to_u64(), 0)
+    let next = start.clone()
+    for i in 0..mesh.corner_tris.len() {
+        for k in mesh.corner_tris[i] {
+            let v = mesh.corner_verts[k.to_u64()].to_u64()
+            around[next[v].to_u64()] = i.to_u32()
+            next[v] += 1
+        }
+    }
+    let u = Unwrap { mesh: move mesh, size, tri: [], neighbour: Vec.filled(total, .None), start: move start, around: move around }
+    let tiles = u.sort()
+    for y in 0..size { for x in 0..size { u.tri.push(u.cover(tiles, x, y)) } }
+    u.widen()
+
+    let final_index: Vec<u32> = []
+    let pixels: Vec<Pixel> = []
+    for i in 0..total {
+        final_index.push(0)
+        if u.tri[i] is .Some(t) {
+            final_index[i] = pixels.len().to_u32()
+            let w: [math.Vec3; 5] = [math.Vec3.ZERO; 5]
+            let mid = u.point(i.to_i64() % size, i.to_i64() / size, 0.5, 0.5)
+            for j in 0..(if settings.use_antialiasing { 5u64 } else { 1 }) {
+                let p = math.Vec2.new(mid.x + JITTER[j][0] / size.to_f32(), mid.y + JITTER[j][1] / size.to_f32())
+                w[j] = barycentric(u.corner(t, 0), u.corner(t, 1), u.corner(t, 2), p)
+            }
+            pixels.push(Pixel { tri: t, verts: [u.vert(t, 0), u.vert(t, 1), u.vert(t, 2)], at: i.to_u32(), neighbour: u.neighbour[i], weights: w })
+        }
+    }
+
+    let a = Adjacency {}
+    for p in pixels {
+        a.index.push(a.target.len().to_u32())
+        a.count.push(0)
+        a.on_edge.push(false)
+        a.is_border.push(p.neighbour is .Some(_))
+        let i = a.index.len() - 1
+        if a.is_border[i] { a.border.push(i.to_u32()) }
+        for d in AROUND {
+            match u.next(p.at.to_i64() % size, p.at.to_i64() / size, d) {
+                .Pixel(n) => {
+                    if n != p.at.to_u64() && !a.has(i, final_index[n]) {
+                        a.target.push(final_index[n])
+                        a.count[i] += 1
+                    }
+                }
+                .MeshEdge | .OutOfTexture => { a.on_edge[i] = true }
+                .Nowhere => {}
+            }
+        }
+    }
+    let c = Canvas.empty(move settings, pixels.len())
+    c.adjacency = a.symmetric()
+    c.pixels = move pixels
+    c.resolution = resolution
+    c
+}
+
+/// `rgba_uchar_to_float`.
+priv fn unbyte(b: [u8; 4]) -> [f32; 4] {
+    let part: f32 = 1.0 / 255.0
+    [b[0].to_f32() * part, b[1].to_f32() * part, b[2].to_f32() * part, b[3].to_f32() * part]
+}
+
+fn Canvas.apply_start_colors(mut c: Canvas) {
+    if c.paint.len() == c.start_colors.len() { for i in 0..c.paint.len() { c.paint[i].dry = c.start_colors[i] } }
+}
+
+/// `MOD_DPAINT_INITIAL_TEXTURE`. The sampler gets Blender texture coordinates in [-1, 1]
+/// and returns RGB with the texture intensity in the fourth channel.
+pub fn Canvas.start_from_texture(mut c: Canvas, mesh: UvMesh, sample: (math.Vec3) -> [f32; 4]) {
+    let out: Vec<[f32; 4]> = Vec.filled(c.count, [0.0; 4])
+    if c.resolution == 0 {
+        for t in mesh.corner_tris {
+            for j in 0..3u64 {
+                let k = t[2 - j].to_u64()
+                let i = mesh.corner_verts[k].to_u64()
+                let uv = mesh.uv[k]
+                let color = sample(math.Vec3.new(2.0 * uv.x - 1.0, 2.0 * uv.y - 1.0, 0.0))
+                if color[3] > out[i][3] { out[i] = color }
+            }
+        }
+    } else {
+        for i in 0..c.count {
+            let t = mesh.corner_tris[c.pixels[i].tri.to_u64()]
+            let w = c.pixels[i].weights[0]
+            let a = mesh.uv[t[0].to_u64()]
+            let b = mesh.uv[t[1].to_u64()]
+            let d = mesh.uv[t[2].to_u64()]
+            let x = a.x * w.x + b.x * w.y + d.x * w.z
+            let y = a.y * w.x + b.y * w.y + d.y * w.z
+            out[i] = sample(math.Vec3.new(2.0 * x - 1.0, 2.0 * y - 1.0, 0.0))
+        }
+    }
+    c.start_colors = move out
+    c.reset()
+}
+
+/// Starts the paint from a colour for each corner of the mesh (`MOD_DPAINT_INITIAL_VERTEXCOLOR`).
+/// On vertices the last corner counts. `corner_tris` is only read for an image.
+pub fn Canvas.start_from_corners(mut c: Canvas, colors: [[u8; 4]], corner_verts: [u32], corner_tris: [[u32; 3]]) {
+    let out: Vec<[f32; 4]> = Vec.filled(c.count, [0.0; 4])
+    if c.resolution == 0 {
+        for i in 0..corner_verts.len() { out[corner_verts[i].to_u64()] = unbyte(colors[i]) }
+    } else {
+        for i in 0..c.count {
+            let t = corner_tris[c.pixels[i].tri.to_u64()]
+            let w = c.pixels[i].weights[0]
+            let x = unbyte(colors[t[0].to_u64()])
+            let y = unbyte(colors[t[1].to_u64()])
+            let z = unbyte(colors[t[2].to_u64()])
+            for k in 0..4u64 { out[i][k] = x[k] * w.x + y[k] * w.y + z[k] * w.z }
+        }
+    }
+    c.start_colors = move out
+    c.reset()
+}
+
+/// The image of a surface, four floats for each pixel, row by row from the lower left
+/// (`dynamicPaint_outputSurfaceImage`): paint, or dents or waves in grey.
+pub fn Canvas.image(c: Canvas) -> Vec<f32> requires c.resolution > 0 {
+    let out: Vec<f32> = Vec.filled(4 * c.resolution.to_u64() * c.resolution.to_u64(), 0.0)
+    for i in 0..c.pixels.len() {
+        let at = 4 * c.pixels[i].at.to_u64()
+        let v: [f32; 4] = [0.0; 4]
+        if c.settings.kind == .Paint {
+            let p = c.paint[i]
+            v = over(p.dry, p.dry[3], p.wet, p.wet[3])
+            if c.settings.use_premultiply { for k in 0..3u64 { v[k] *= v[3] } }
+        } else {
+            let depth: f32 = if c.settings.kind == .Wave { c.waves[i].height } else { c.values[i] }
+            if c.settings.depth_clamp != 0.0 { depth /= c.settings.depth_clamp }
+            if c.settings.kind == .Wave { depth = 0.5 + depth / 2.0 } else if c.settings.displace_type == .Displace { depth = 0.5 - depth / 2.0 }
+            depth = sim.vec.clamp(depth, 0.0, 1.0)
+            v = [depth, depth, depth, 1.0]
+        }
+        for k in 0..4u64 { out[at + k] = v[k] }
+    }
+    out
+}
+
+/// The second image of a paint surface: how wet it is.
+pub fn Canvas.wet_image(c: Canvas) -> Vec<f32> requires c.resolution > 0 && c.settings.kind == .Paint {
+    let out: Vec<f32> = Vec.filled(4 * c.resolution.to_u64() * c.resolution.to_u64(), 0.0)
+    for i in 0..c.pixels.len() {
+        let at = 4 * c.pixels[i].at.to_u64()
+        let w = c.paint[i].wetness
+        if w > 1.0 { w = 1.0 }
+        for k in 0..3u64 { out[at + k] = w }
+        out[at + 3] = 1.0
+    }
+    out
+}

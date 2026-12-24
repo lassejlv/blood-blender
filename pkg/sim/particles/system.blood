@@ -1,0 +1,763 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/particle_system.cc.
+
+namespace sim.particles
+
+/// `ParticleKey`: where a particle is at one moment.
+@derive(Copy, Eq)
+pub struct Key {
+    co: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.ZERO
+    /// Angular velocity. Boids keep the direction they look in here.
+    ave: math.Vec3 = math.Vec3.ZERO
+    time: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Alive { Dead, Unborn, Alive, Dying }
+
+/// `ParticleData`.
+@derive(Copy)
+pub struct Particle {
+    state: Key = NO_KEY
+    prev: Key = NO_KEY
+    birth_time: f32 = 0.0
+    lifetime: f32 = 0.0
+    die_time: f32 = 0.0
+    seat: Seat = NO_SEAT
+    size: f32 = 0.0
+    /// The density a classical fluid measured here.
+    density: f32 = 0.0
+    /// False for the particles that `display_percentage` leaves out. They do not move.
+    shown: bool = true
+    alive: Alive = .Dead
+}
+
+const NO_KEY: Key = Key {}
+const NO_SEAT: Seat = Seat {}
+
+/// What surrounds a system at one frame. The caller moves it on before each `step`.
+pub struct World {
+    /// The emitter in its own space, as this frame's modifiers leave it.
+    emitter: Mesh
+    /// `object_to_world` of the emitter at this frame.
+    matrix: math.Mat4 = math.Mat4.IDENTITY
+    use_gravity: bool = true
+    gravity: math.Vec3 = GRAVITY
+    /// `render.fps`.
+    fps: f32 = 24.0
+    /// The fields that act on the system, see `sim.effect.relevant`. A field that comes from its own
+    /// particles ("Self Effect") may stay without sources.
+    effectors: Vec<sim.effect.Effector> = []
+    /// Curves that lead the system along.
+    guides: Vec<Guide> = []
+    /// What particles bounce off. `advance` them with every step after the first.
+    colliders: Vec<sim.collider.Collider> = []
+    /// Which collider the emitter is, if it is one: its particles never touch it.
+    object: i32 = -1
+    /// The number of this system among the sources of the fields.
+    system: i32 = -1
+}
+
+/// Guides have to lie in the list of the fields.
+pub fn World.check(w: World) fails { Refused } {
+    for g in w.guides { if g.effector >= w.effectors.len() { fail Refused.Setting("guides: there is no such effector") } }
+}
+
+const GRAVITY: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -9.81 }
+
+const NO_GROUPS: Groups = Groups {}
+const NO_CURVES: Curves = Curves {}
+
+/// `ParticleSystem`. Make it with `System.new`, then `step` through every frame in order.
+pub struct System {
+    settings: Settings
+    /// The density vertex group: a weight a vertex, or empty for 1 everywhere.
+    density: Vec<f32> = []
+    /// A `Texture` a particle, or empty. Blender asks for new values as particles move; these are
+    /// yours to change between steps.
+    textures: Vec<Texture> = []
+    /// The other vertex groups.
+    groups: Groups = NO_GROUPS
+    curves: Curves = NO_CURVES
+    /// What textures do to each child, or empty.
+    child_textures: Vec<Texture> = []
+    particles: Vec<Particle> = []
+    /// `hair_step + 1` keys a particle, see `grow`.
+    hair: Vec<HairKey> = []
+    /// See `make_children`.
+    children: Vec<Child> = []
+    /// The frame, with its part, that the particles are at.
+    frame: f32 = 0.0
+    /// The current time step as a part of a frame.
+    dt_frac: f32 = 0.0
+    started: bool = false
+}
+
+pub fn System.new(move settings: Settings) -> System fails { Refused } {
+    supported(settings)?
+    System { settings: move settings }
+}
+
+/// Refuses what is not ported yet, instead of doing something else.
+priv fn supported(s: Settings) fails { Refused } {
+    s.check()?
+    if s.kind == .Hair && s.physics_type != .Newton && s.physics_type != .No { fail Refused.Setting("physics_type: hair grows by Newton or not at all") }
+    if s.physics_type != .Newton && s.physics_type != .No {
+        fail Refused.Setting("physics_type: keyed, boids and fluid are not ported yet")
+    }
+}
+
+/// The state as bytes: a loaded system goes on as if the run had never stopped.
+pub fn System.save(s: System) -> Vec<u8> {
+    let w = sim.wire.Writer.new("particles", 2)
+    w.f32(s.frame)
+    w.f32(s.dt_frac)
+    w.bool(s.started)
+    w.f32s(s.density)
+    write_textures(mut w, s.textures)
+    write_textures(mut w, s.child_textures)
+    let g = s.groups
+    w.f32s(g.length)
+    w.f32s(g.clump)
+    w.f32s(g.kink)
+    w.f32s(g.roughness_1)
+    w.f32s(g.roughness_2)
+    w.f32s(g.roughness_end)
+    w.f32s(g.field)
+    w.f32s(g.twist)
+    w.f32s(s.curves.clump)
+    w.f32s(s.curves.twist)
+    w.f32s(s.curves.roughness)
+    w.u64(s.hair.len())
+    for k in s.hair {
+        w.vec3(k.co)
+        w.f32(k.time)
+        w.f32(k.weight)
+    }
+    w.u64(s.children.len())
+    for c in s.children {
+        w.i32(c.parent)
+        w.i32(c.num)
+        for k in 0..4u64 {
+            w.i32(c.pa[k])
+            w.f32(c.w[k])
+            w.f32(c.fuv[k])
+        }
+    }
+    w.u64(s.particles.len())
+    for p in s.particles {
+        write_key(mut w, p.state)
+        write_key(mut w, p.prev)
+        for x in [p.birth_time, p.lifetime, p.die_time, p.size, p.density, p.seat.offset] { w.f32(x) }
+        for x in p.seat.w { w.f32(x) }
+        w.i32(p.seat.num)
+        w.bool(p.seat.exists)
+        w.bool(p.shown)
+        w.u8(match p.alive { .Dead => 0, .Unborn => 1, .Alive => 2, .Dying => 3 })
+    }
+    w.finish()
+}
+
+/// What `save` wrote, under the settings it ran with.
+pub fn System.load(move settings: Settings, move data: Vec<u8>) -> System fails { Refused, std.Malformed } {
+    supported(settings)?
+    let r = sim.wire.Reader.open(move data, "particles", 2)?
+    let s = System { settings: move settings }
+    s.frame = r.f32()?
+    s.dt_frac = r.f32()?
+    s.started = r.bool()?
+    s.density = r.f32s()?
+    s.textures = read_textures(mut r)?
+    s.child_textures = read_textures(mut r)?
+    s.groups = Groups {
+        length: r.f32s()?, clump: r.f32s()?, kink: r.f32s()?, roughness_1: r.f32s()?, roughness_2: r.f32s()?
+        roughness_end: r.f32s()?, field: r.f32s()?, twist: r.f32s()?
+    }
+    s.curves = Curves { clump: r.f32s()?, twist: r.f32s()?, roughness: r.f32s()? }
+    for _ in 0..r.count(20)? { s.hair.push(HairKey { co: r.vec3()?, time: r.f32()?, weight: r.f32()? }) }
+    for _ in 0..r.count(56)? {
+        let c = Child { parent: r.i32()?, num: r.i32()? }
+        for k in 0..4u64 {
+            c.pa[k] = r.i32()?
+            c.w[k] = r.f32()?
+            c.fuv[k] = r.f32()?
+        }
+        s.children.push(c)
+    }
+    for _ in 0..r.count(159)? {
+        let p = Particle { state: read_key(mut r)?, prev: read_key(mut r)? }
+        p.birth_time = r.f32()?
+        p.lifetime = r.f32()?
+        p.die_time = r.f32()?
+        p.size = r.f32()?
+        p.density = r.f32()?
+        p.seat.offset = r.f32()?
+        for i in 0..4u64 { p.seat.w[i] = r.f32()? }
+        p.seat.num = r.i32()?
+        p.seat.exists = r.bool()?
+        p.shown = r.bool()?
+        p.alive = match r.u8()? { 0 => .Dead, 1 => .Unborn, 2 => .Alive, 3 => .Dying, _ => fail std.Malformed { at: r.at } }
+        s.particles.push(p)
+    }
+    r.end()?
+    s
+}
+
+priv fn write_textures(mut w: sim.wire.Writer, xs: [Texture]) {
+    w.u64(xs.len())
+    for t in xs {
+        for x in [t.time, t.life, t.exist, t.size, t.velocity, t.damp, t.gravity, t.field, t.length, t.clump, t.kink_amplitude, t.kink_frequency, t.roughness, t.twist] { w.f32(x) }
+    }
+}
+
+priv fn read_textures(mut r: sim.wire.Reader) -> Vec<Texture> fails { std.Malformed } {
+    let out: Vec<Texture> = []
+    for _ in 0..r.count(56)? {
+        out.push(Texture {
+            time: r.f32()?, life: r.f32()?, exist: r.f32()?, size: r.f32()?, velocity: r.f32()?
+            damp: r.f32()?, gravity: r.f32()?, field: r.f32()?, length: r.f32()?, clump: r.f32()?
+            kink_amplitude: r.f32()?, kink_frequency: r.f32()?, roughness: r.f32()?, twist: r.f32()?
+        })
+    }
+    out
+}
+
+priv fn write_key(mut w: sim.wire.Writer, k: Key) {
+    w.vec3(k.co)
+    w.vec3(k.vel)
+    w.quat(k.rot)
+    w.vec3(k.ave)
+    w.f32(k.time)
+}
+
+priv fn read_key(mut r: sim.wire.Reader) -> Key fails { std.Malformed } {
+    Key { co: r.vec3()?, vel: r.vec3()?, rot: r.quat()?, ave: r.vec3()?, time: r.f32()? }
+}
+
+@inline(always)
+pub fn System.texture(s: System, p: u64) -> Texture {
+    let t = if p < s.textures.len() { s.textures[p] } else { Texture {} }
+    if t.time < 0.0 { t.time = p.to_f32() / s.particles.len().to_f32() }
+    t
+}
+
+/// The size a particle has: texture, then `size_random`.
+priv fn System.size_of(s: System, p: u64) -> f32 {
+    let size = s.settings.particle_size * s.texture(p).size
+    if s.settings.size_random > 0.0 { size *= 1.0 - s.settings.size_random * frand(s.settings.seed, p.to_u32() + 1) }
+    size
+}
+
+/// Emission: `distribute_particles`, `initialize_all_particles`, `reset_all_particles` and
+/// `free_unexisting_particles`.
+priv fn System.emit(mut s: System, w: World, frame: f32) fails { Refused } {
+    let seats = distribute(s.settings, w.emitter, s.density)?
+    let n = seats.len()
+    if !s.textures.is_empty() && s.textures.len() != n { fail Refused.Setting("textures") }
+    s.particles.clear()
+    for seat in seats { s.particles.push(Particle { seat }) }
+    for p in 0..n {
+        let before = s.particles[p].seat.exists
+        s.particles[p].size = s.size_of(p)
+        s.reset(p, w.emitter, w.matrix, 0.0, frame)
+        if !before { s.particles[p].seat.exists = false }
+    }
+    let kept: Vec<Particle> = []
+    let textures: Vec<Texture> = []
+    for p in 0..n {
+        if !s.particles[p].seat.exists { continue }
+        kept.push(s.particles[p])
+        if !s.textures.is_empty() { textures.push(s.textures[p]) }
+    }
+    s.particles = move kept
+    s.textures = move textures
+    s.started = true
+}
+
+/// `get_angular_velocity_vector`.
+priv fn spin_axis(mode: AngularMode, vel: math.Vec3) -> math.Vec3 {
+    match mode {
+        .Velocity => vel,
+        .Horizontal => vel.cross(math.Vec3.Z),
+        .Vertical => vel.cross(math.Vec3.Z).cross(vel),
+        .GlobalX => math.Vec3.X,
+        .GlobalY => math.Vec3.Y,
+        .GlobalZ => math.Vec3.Z,
+        .None | .Random => math.Vec3.ZERO,
+    }
+}
+
+/// Three random numbers from -1 to 1, turned with the object, length one.
+priv fn random_direction(seed: u32, i: u32, ob: math.Mat4) -> math.Vec3 {
+    let r = frand_vec(seed, i)
+    sim.vec.unit(turn(ob, math.Vec3 { x: 2.0 * (r.x - 0.5), y: 2.0 * (r.y - 0.5), z: 2.0 * (r.z - 0.5) }))
+}
+
+/// `psys_get_birth_coords`.
+priv fn System.birth(mut s: System, p: u64, mesh: Mesh, ob: math.Mat4, dtime: f32) {
+    let set = s.settings.motion()
+    let i = p.to_u32()
+    let pa = s.particles[p]
+    let tangents = set.tangent_factor != 0.0 || set.rotation_mode == .NormalTangent
+    let spot = Spot { co: math.Vec3.ZERO, nor: math.Vec3.ZERO, tangent_u: math.Vec3.Y, tangent_v: math.Vec3.Z }
+    if set.on_grid {
+        spot.co = math.Vec3 { x: pa.seat.w[0], y: pa.seat.w[1], z: pa.seat.w[2] }
+    } else {
+        spot = mesh.spot(set.from, pa.seat.num, pa.seat.w, pa.seat.offset)
+        if tangents && set.from != .Vert && pa.seat.num >= 0 && pa.seat.num.to_u64() < mesh.faces.len() {
+            mesh.tangents(pa.seat.num.to_u64(), mut spot)
+        }
+    }
+    let loc = place(ob, spot.co)
+    let nor = sim.vec.unit(turn(ob, spot.nor))
+    let vtan = spot.tangent_v
+    if tangents {
+        let phase: f32 = std.f32.PI * (set.tangent_phase + 0.0)
+        vtan = vtan.scale(-sim.cmath.cos(phase))
+        vtan = sim.vec.madd(vtan, spot.tangent_u, -sim.cmath.sin(phase))
+        vtan = turn(ob, vtan)
+        vtan = sim.vec.unit(vtan.sub(nor.scale(vtan.dot(nor))))
+    }
+    let r_rot = math.Quat.IDENTITY
+    if set.rotation_factor_random != 0.0 {
+        r_rot = normalize_quat(math.Quat {
+            w: 2.0 * (frand(set.seed, i + 16) - 0.5)
+            x: 2.0 * (frand(set.seed, i + 17) - 0.5)
+            y: 2.0 * (frand(set.seed, i + 18) - 0.5)
+            z: 2.0 * (frand(set.seed, i + 19) - 0.5)
+        })
+        r_rot = sim.vec.mul_quat(r_rot, mat4_to_quat(ob))
+    }
+    let vel = math.Vec3.ZERO
+    if dtime > 0.0 { vel = pa.state.vel.sub(pa.prev.vel) }
+    if dtime != 0.0 && set.object_factor != 0.0 { vel = loc.sub(pa.state.co).scale(set.object_factor / dtime) }
+    if set.normal_factor != 0.0 { vel = sim.vec.madd(vel, nor, set.normal_factor) }
+    if set.tangent_factor != 0.0 { vel = sim.vec.madd(vel, vtan, set.tangent_factor) }
+    let align = set.object_align_factor
+    if align.x != 0.0 { vel = sim.vec.madd(vel, sim.vec.unit(ob.x_axis.truncate()), align.x) }
+    if align.y != 0.0 { vel = sim.vec.madd(vel, sim.vec.unit(ob.y_axis.truncate()), align.y) }
+    if align.z != 0.0 { vel = sim.vec.madd(vel, sim.vec.unit(ob.z_axis.truncate()), align.z) }
+    if set.factor_random != 0.0 { vel = sim.vec.madd(vel, random_direction(set.seed, i + 10, ob), set.factor_random) }
+
+    let state = Key { co: loc, vel: vel.scale(s.texture(p).velocity), rot: math.Quat.IDENTITY, time: pa.state.time }
+    if set.rotation_mode != .None { state.rot = birth_rotation(set, i, ob, nor, vtan, vel, r_rot) }
+    if set.angular_velocity_mode != .None {
+        let axis = if set.angular_velocity_mode == .Random {
+            random_direction(set.seed, i + 13, ob)
+        } else {
+            spin_axis(set.angular_velocity_mode, state.vel)
+        }
+        state.ave = sim.vec.unit(axis).scale(set.angular_velocity_factor)
+    }
+    s.particles[p].state = state
+}
+
+priv fn birth_rotation(set: Motion, i: u32, ob: math.Mat4, nor: math.Vec3, vtan: math.Vec3, vel: math.Vec3, r_rot: math.Quat) -> math.Quat {
+    let about = match set.rotation_mode {
+        .None | .Normal | .NormalTangent => nor,
+        .Velocity => vel,
+        .GlobalX => math.Vec3.X,
+        .GlobalY => math.Vec3.Y,
+        .GlobalZ => math.Vec3.Z,
+        .ObjectX => ob.x_axis.truncate(),
+        .ObjectY => ob.y_axis.truncate(),
+        .ObjectZ => ob.z_axis.truncate(),
+    }
+    let global = match set.rotation_mode { .Velocity | .GlobalX | .GlobalY | .GlobalZ => true, _ => false }
+    let rot = math.Quat.IDENTITY
+    if global {
+        rot = track_quat(about.neg())
+        if set.rotation_factor_random != 0.0 { rot = slerp(rot, r_rot, set.rotation_factor_random) }
+    } else {
+        let q_ob = mat4_to_quat(ob)
+        let q_inv = math.Quat { w: q_ob.w, x: -q_ob.x, y: -q_ob.y, z: -q_ob.z }
+        if set.rotation_mode == .NormalTangent {
+            let a = sim.vec.rotate(q_inv, about)
+            let v = sim.vec.rotate(q_inv, vtan)
+            let u = v.cross(a)
+            rot = mat3_to_quat(math.Mat3 { x_axis: a, y_axis: u.cross(a), z_axis: u })
+        } else {
+            rot = track_quat(sim.vec.unit(sim.vec.rotate(q_inv, about.neg())))
+        }
+        if set.rotation_factor_random != 0.0 {
+            rot = slerp(rot, sim.vec.mul_quat(r_rot, q_inv), set.rotation_factor_random)
+        }
+        rot = sim.vec.mul_quat(q_ob, rot)
+    }
+    let phase = set.phase_factor
+    if set.phase_factor_random != 0.0 { phase += set.phase_factor_random * frand(set.seed, i + 20) }
+    sim.vec.mul_quat(rot, axis_angle(math.Vec3.X, phase * std.f32.PI))
+}
+
+/// `reset_particle`: puts a particle back on the emitter and works out how long it lives.
+priv fn System.reset(mut s: System, p: u64, mesh: Mesh, ob: math.Mat4, dtime: f32, frame: f32) {
+    s.birth(p, mesh, ob, dtime)
+    let t = s.texture(p)
+    let i = p.to_u32()
+    let start = s.settings.frame_start
+    let hair = s.settings.kind == .Hair
+    if t.exist < frand(s.settings.seed, i + 125) { s.particles[p].seat.exists = false }
+    let birth: f32 = if hair { 0.0 } else { start + (s.settings.frame_end - start) * t.time }
+    let life: f32 = 100.0
+    if !hair {
+        life = s.settings.lifetime * t.life
+        if s.settings.lifetime_random != 0.0 { life *= 1.0 - s.settings.lifetime_random * frand(s.settings.seed, i + 21) }
+    }
+    s.particles[p].birth_time = birth
+    s.particles[p].lifetime = life
+    s.particles[p].die_time = birth + life
+    s.particles[p].alive = if birth > frame { .Unborn } else if birth + life <= frame { .Dead } else { .Alive }
+    s.particles[p].state.time = frame
+}
+
+/// The settings that one particle's motion depends on, small enough to copy.
+@derive(Copy)
+priv struct Motion {
+    seed: u32
+    from: From
+    on_grid: bool
+    hair: bool
+    normal_factor: f32
+    tangent_factor: f32
+    tangent_phase: f32
+    object_align_factor: math.Vec3
+    object_factor: f32
+    factor_random: f32
+    use_rotations: bool
+    rotation_mode: RotationMode
+    rotation_factor_random: f32
+    phase_factor: f32
+    phase_factor_random: f32
+    use_dynamic_rotation: bool
+    angular_velocity_mode: AngularMode
+    angular_velocity_factor: f32
+    integrator: Integrator
+    mass: f32
+    size_mass: bool
+    brownian_factor: f32
+    drag_factor: f32
+    damping: f32
+    timestep: f32
+}
+
+pub fn Settings.motion(s: Settings) -> Motion {
+    Motion {
+        seed: s.seed
+        from: s.emit_from
+        on_grid: s.distribution == .Grid && s.emit_from != .Vert
+        hair: s.kind == .Hair
+        normal_factor: s.normal_factor
+        tangent_factor: s.tangent_factor
+        tangent_phase: s.tangent_phase
+        object_align_factor: s.object_align_factor
+        object_factor: s.object_factor
+        factor_random: s.factor_random
+        use_rotations: s.use_rotations
+        rotation_mode: s.rotation_mode
+        rotation_factor_random: s.rotation_factor_random
+        phase_factor: s.phase_factor
+        phase_factor_random: s.phase_factor_random
+        use_dynamic_rotation: s.use_dynamic_rotation
+        angular_velocity_mode: s.angular_velocity_mode
+        angular_velocity_factor: s.angular_velocity_factor
+        integrator: s.integrator
+        mass: s.mass
+        size_mass: s.use_multiply_size_mass
+        brownian_factor: s.brownian_factor
+        drag_factor: s.drag_factor
+        damping: s.damping
+        timestep: s.timestep()
+    }
+}
+
+/// `integrate_particle`. `force` answers for a state and may change its spin.
+@inline
+priv fn integrate(set: Motion, mut pa: Particle, dtime: f32, ext: Option<math.Vec3>, force: (mut Key) -> math.Vec3) {
+    let mass = if set.size_mass { set.mass * pa.size } else { set.mass }
+    let oldpos = pa.state.co
+    // Verlet starts with a step of Euler, because its last place may be on a moving emitter.
+    let kind = if pa.prev.time < 0.0 && set.integrator == .Verlet { Integrator.Euler } else { set.integrator }
+    let steps: u64 = match kind { .Euler | .Verlet => 1, .Midpoint => 2, .Rk4 => 4 }
+    let states: [Key; 4] = [pa.state; 4]
+    states[0].time = 0.0
+    let dx: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    let dv: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    for i in 0..steps {
+        let at = states[i]
+        let acc = force(mut at).scale(1.0 / mass)
+        states[i] = at
+        if ext is .Some(g) { acc = acc.add(g) }
+        let co = states[0].co
+        let vel = states[0].vel
+        match kind {
+            .Euler => {
+                pa.state.co = sim.vec.madd(co, vel, dtime)
+                pa.state.vel = sim.vec.madd(vel, acc, dtime)
+            },
+            .Midpoint => {
+                if i == 0 {
+                    states[1].co = sim.vec.madd(co, vel, dtime * 0.5)
+                    states[1].vel = sim.vec.madd(vel, acc, dtime * 0.5)
+                    states[1].time = dtime * 0.5
+                } else {
+                    pa.state.co = sim.vec.madd(co, states[1].vel, dtime)
+                    pa.state.vel = sim.vec.madd(vel, acc, dtime)
+                }
+            },
+            .Rk4 => {
+                let seen = if i == 0 { vel } else if i == 3 { vel.add(dv[2]) } else { sim.vec.madd(vel, dv[i - 1], 0.5) }
+                dx[i] = seen.scale(dtime)
+                dv[i] = acc.scale(dtime)
+                if i < 2 {
+                    states[i + 1].co = sim.vec.madd(co, dx[i], 0.5)
+                    states[i + 1].vel = sim.vec.madd(vel, dv[i], 0.5)
+                    states[i + 1].time = dtime * 0.5
+                } else if i == 2 {
+                    states[3].co = co.add(dx[2])
+                    states[3].vel = vel.add(dv[2])
+                    states[3].time = dtime
+                } else {
+                    let sixth: f32 = 1.0 / 6.0
+                    let third: f32 = 1.0 / 3.0
+                    pa.state.co = sim.vec.madd(sim.vec.madd(sim.vec.madd(sim.vec.madd(co, dx[0], sixth), dx[1], third), dx[2], third), dx[3], sixth)
+                    pa.state.vel = sim.vec.madd(sim.vec.madd(sim.vec.madd(sim.vec.madd(vel, dv[0], sixth), dv[1], third), dv[2], third), dv[3], sixth)
+                }
+            },
+            .Verlet => {
+                pa.state.vel = sim.vec.madd(pa.prev.vel, acc, dtime)
+                pa.state.co = sim.vec.madd(pa.prev.co, pa.state.vel, dtime)
+                pa.state.vel = pa.state.co.sub(oldpos).scale(1.0 / dtime)
+            },
+        }
+    }
+}
+
+/// `pd_point_from_particle`.
+@inline
+priv fn point_of(set: Motion, s: Settings, pa: Particle, p: u64, k: Key, system: i32) -> sim.effect.Point {
+    sim.effect.Point {
+        co: k.co
+        vel: k.vel
+        index: p.to_i64()
+        size: pa.size
+        charge: s.charge
+        vel_to_frame: set.timestep
+        system
+        rotates: set.use_dynamic_rotation
+        ave: k.ave
+        rot: k.rot
+    }
+}
+
+/// `basic_integrate` with `basic_force_cb`: gravity, fields, drag, random motion and damping.
+priv fn System.basic_integrate(mut s: System, mut w: World, mut rng: sim.rand.Rng, p: u64, dfra: f32) {
+    let set = s.settings.motion()
+    let tex = s.texture(p)
+    let pa = s.particles[p]
+    let dtime = dfra * set.timestep
+    let forced = !set.hair || s.settings.apply_to_hair_growing
+    let gravity: Option<math.Vec3> = .None
+    if w.use_gravity && s.settings.weights.gravity != 0.0 && forced {
+        gravity = .Some(w.gravity.scale(s.settings.weights.gravity * tex.gravity))
+    }
+    pa.state.ave = pa.prev.ave
+    let ave = pa.state.ave
+    let body = pa
+    integrate(set, mut pa, dtime, gravity) { mut k =>
+        let point = point_of(set, s.settings, body, p, k, w.system)
+        let push = sim.effect.Push {}
+        if forced && !w.effectors.is_empty() {
+            sim.effect.apply(mut w.effectors, w.colliders, .Some(s.settings.weights), false, mut point, mut push)
+        }
+        let force = push.force.scale(tex.field)
+        if set.drag_factor != 0.0 {
+            force = sim.vec.madd(force, k.vel, -set.drag_factor * body.size * body.size * k.vel.length())
+        }
+        if set.brownian_factor != 0.0 {
+            force.x += (rng.float() - 0.5) * set.brownian_factor
+            force.y += (rng.float() - 0.5) * set.brownian_factor
+            force.z += (rng.float() - 0.5) * set.brownian_factor
+        }
+        if set.use_dynamic_rotation {
+            k.ave = point.ave
+            ave = point.ave
+        }
+        force
+    }
+    pa.state.ave = ave
+    if set.damping != 0.0 { pa.state.vel = pa.state.vel.scale(1.0 - set.damping * tex.damp * 25.0 * dtime) }
+    s.particles[p] = pa
+}
+
+/// The end of `basic_integrate`: curve guides lead the particle.
+priv fn System.guided(mut s: System, w: World, guides: [GuideData], p: u64, dfra: f32, frame: f32) {
+    let pa = s.particles[p]
+    let time = sim.vec.clamp((frame - pa.birth_time) / pa.lifetime, 0.0, 1.0)
+    let co = pa.state.co
+    let vel = pa.state.vel
+    if follow_guides(s.settings, s.curves.clump, w.guides, guides, p, mut co, mut vel, time) {
+        s.particles[p].state.co = co
+        s.particles[p].state.vel = co.sub(pa.prev.co).scale(1.0 / (dfra * s.settings.timestep()))
+    }
+}
+
+/// `basic_rotate`.
+priv fn basic_rotate(set: Motion, mut pa: Particle, dfra: f32) {
+    if !set.use_rotations {
+        pa.state.rot = math.Quat.IDENTITY
+        return
+    }
+    let dtime = dfra * set.timestep
+    let extra: f32 = if set.use_dynamic_rotation { pa.state.ave.length() } else { 0.0 }
+    let rot2 = math.Quat.IDENTITY
+    let follows = match set.angular_velocity_mode { .Velocity | .Horizontal | .Vertical => true, _ => false }
+    if set.use_dynamic_rotation && follows {
+        let len1 = pa.prev.vel.length()
+        let len2 = pa.state.vel.length()
+        if len1 == 0.0 || len2 == 0.0 {
+            pa.state.ave = math.Vec3.ZERO
+        } else {
+            let axis = sim.vec.unit(pa.prev.vel.cross(pa.state.vel))
+            let angle = pa.prev.vel.dot(pa.state.vel) / (len1 * len2)
+            pa.state.ave = axis.scale(sim.cmath.safe_acos(angle) / dtime)
+        }
+        rot2 = axis_angle(spin_axis(set.angular_velocity_mode, pa.state.vel), dtime * set.angular_velocity_factor)
+    }
+    let speed = pa.state.ave.length()
+    let rot1 = if speed == 0.0 || !set.use_dynamic_rotation || extra == 0.0 {
+        math.Quat.IDENTITY
+    } else {
+        axis_angle(pa.state.ave, speed * dtime)
+    }
+    pa.state.rot = normalize_quat(sim.vec.mul_quat(rot2, sim.vec.mul_quat(rot1, pa.prev.rot)))
+}
+
+/// `dynamics_step`: from `s.frame` to `frame`, which may lie between frames.
+priv fn System.dynamics(mut s: System, mut w: World, frame: f32, now: f32, span: Span, pose: (f32) -> math.Mat4) {
+    let set = s.settings.motion()
+    let dfra = frame - s.frame
+    let dtime = dfra * set.timestep
+    let ob = w.matrix
+    let n = s.particles.len()
+    if dfra < 0.0 {
+        for p in 0..n {
+            s.particles[p].size = s.size_of(p)
+            s.reset(p, w.emitter, ob, dtime, frame)
+        }
+        return
+    }
+    let rng = sim.rand.Rng.scrambled((31415926 + sim.vec.trunc_int(frame) + set.seed.to_i64()).to_u32())
+    for p in 0..n {
+        if !s.particles[p].shown { continue }
+        s.particles[p].prev = s.particles[p].state
+        s.particles[p].size = s.size_of(p)
+        let birth = s.particles[p].birth_time
+        let die = s.particles[p].die_time
+        s.particles[p].state.time = dfra
+        if die <= frame && s.frame < die {
+            s.particles[p].state.time = die - (if birth > s.frame { birth } else { s.frame })
+            s.particles[p].alive = .Dying
+        } else if birth <= frame && birth >= s.frame {
+            if !set.hair && dtime > 0.0 && birth < frame { ob = pose(birth) }
+            s.reset(p, w.emitter, ob, dtime, frame)
+            s.particles[p].alive = .Alive
+            s.particles[p].state.time = frame - birth
+        }
+        if s.particles[p].alive == .Unborn && (s.settings.show_unborn || frame + 1.0 > s.particles[p].birth_time) {
+            s.reset(p, w.emitter, ob, dtime, frame)
+        } else if s.settings.physics_type == .No {
+            s.reset(p, w.emitter, ob, dtime, frame)
+        }
+        if s.particles[p].alive != .Alive && s.particles[p].alive != .Dying { s.particles[p].state.time = -1.0 }
+    }
+    // Colliders have been nowhere else before the first step, and Blender then divides by no time.
+    let collides = !set.hair && !w.colliders.is_empty() && span.from < span.to
+    let own = own_fields(w)
+    let guides = if set.hair || w.guides.is_empty() { [] } else { s.guide_data(w) }
+    for i in own { s.act_on_self(mut w.effectors[i], .None, now, w.fps) }
+    match s.settings.physics_type {
+        .Newton => {
+            for p in 0..n {
+                let t = s.particles[p].state.time
+                if !(t > 0.0) { continue }
+                s.basic_integrate(mut w, mut rng, p, t)
+                if !guides.is_empty() { s.guided(w, guides, p, t, frame) }
+                if collides { s.collide(w, mut rng, p, t, frame, span) }
+                basic_rotate(set, mut s.particles[p], t)
+                for i in own { s.act_on_self(mut w.effectors[i], .Some(p), now, w.fps) }
+            }
+        },
+        // `supported` lets no other kind through; `.No` never gets here.
+        .No | .Keyed | .Boids | .Fluid => {},
+    }
+    for p in 0..n {
+        if !(s.particles[p].state.time > 0.0) { continue }
+        if s.particles[p].alive == .Dying {
+            s.particles[p].alive = .Dead
+            s.particles[p].state.time = s.particles[p].die_time
+        } else {
+            s.particles[p].state.time = frame
+        }
+    }
+}
+
+/// `system_step`: brings the system to `frame`. Call it for every frame from the first; `pose`
+/// gives the emitter's matrix at any moment since the last one, for particles born in between.
+pub fn System.step(mut s: System, mut w: World, frame: f32, pose: (f32) -> math.Mat4) fails { Refused } {
+    if !std.f32.is_finite(frame) || std.f32.abs(frame) > 1.0e6 { fail Refused.Setting("frame") }
+    let fresh = !s.started
+    if fresh { s.emit(w, frame)? }
+    let shown: f32 = s.settings.display_percentage.to_f32() / 100.0
+    for p in 0..s.particles.len() { s.particles[p].shown = !(frand(s.settings.seed, p.to_u32()) > shown) }
+    let settled = s.settings.physics_type == .No && s.settings.kind != .Hair
+    if settled && !fresh {
+        for p in 0..s.particles.len() {
+            s.particles[p].size = s.size_of(p)
+            s.reset(p, w.emitter, w.matrix, 0.0, frame)
+        }
+    }
+    if !w.guides.is_empty() { s.curves.check()? }
+    w.check()?
+    if s.particles.is_empty() || settled {
+        s.frame = frame
+        return
+    }
+    let first: i64 = if s.settings.kind == .Hair { 0 } else { std.num.max(1, sim.vec.trunc_int(s.settings.frame_start)) }
+    let back: i64 = 0
+    let on_first = sim.vec.trunc_int(frame) == first
+    if on_first && s.settings.frame_start < first.to_f32() { back = first - sim.vec.trunc_int(s.settings.frame_start) }
+    let base: f32 = 1.0 / (s.settings.subframes + 1).to_f32()
+    if !s.settings.use_adaptive_subframes || on_first {
+        s.dt_frac = base
+    } else if s.dt_frac < MIN_TIMESTEP {
+        s.dt_frac = MIN_TIMESTEP
+    }
+    let span = Span { from: if fresh { frame } else { s.frame }, to: frame }
+    for c in mut w.colliders { c.move_to(0.0, 1.0, true) }
+    // Blender makes its fields anew in each part of a frame, so their random numbers start over.
+    let rngs = [e.rng for e in w.effectors]
+    for k in 0..back + 1 {
+        let at: f32 = frame + (k - back).to_f32()
+        let t = s.dt_frac
+        while t <= 1.0 {
+            let now: f32 = at + t - 1.0
+            for i in 0..rngs.len() { w.effectors[i].rng = rngs[i] }
+            s.dynamics(mut w, now, frame, span) { x => pose(x) }
+            s.frame = now
+            t += s.next_step(t)
+        }
+    }
+    for i in 0..rngs.len() { w.effectors[i].rng = rngs[i] }
+    s.frame = frame
+}
+
+const MIN_TIMESTEP: f32 = 1.0 / 101.0
+
+/// `sync_timestep`: the rest of the frame when it is short.
+priv fn System.next_step(s: System, t: f32) -> f32 {
+    if t == 1.0 { return s.dt_frac }
+    if t + (s.dt_frac * 1.5) >= 1.0 { return 1.0 - t }
+    s.dt_frac
+}

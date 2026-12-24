@@ -1,0 +1,569 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// How Blender reads an OpenEXR file: one image, or layers, passes and views.
+// Ported from Blender 5.3.1: source/blender/imbuf/intern/openexr/openexr_api.cpp; the views and the
+// flattening of deep parts from OpenEXR 3.4.10: src/lib/OpenEXR/{ImfMultiView.cpp,
+// ImfChannelList.cpp,ImfCompositeDeepScanLine.cpp,ImfDeepCompositing.cpp}.
+// Copyright (c) Contributors to the OpenEXR Project. BSD-3-Clause.
+
+namespace pixels.exr
+
+/// What the header says about colours. Blender asks its colour configuration which space that is,
+/// in this order: ACES 2065-1, the interop ID when it knows it, then linear CIE XYZ (E).
+@derive(Eq, Show)
+pub struct ColorHint { pub aces: bool = false, pub interop_id: str = "", pub xyz_e: bool = false }
+
+/// Facts about a file that Blender keeps with its image.
+@derive(Eq)
+pub struct ImageInfo {
+    pub w: u64
+    pub h: u64
+    /// Whether the first part has a channel `A`.
+    pub alpha: bool
+    /// Whether every channel is a half.
+    pub half: bool
+    pub compression: Compression
+    /// Pixels a metre, when the file has them.
+    pub ppm: Option<[f64; 2]>
+    pub display_size: [i32; 2]
+    pub display_offset: [i32; 2]
+    pub data_offset: [i32; 2]
+    pub color: ColorHint
+    /// The string attributes of the first part.
+    pub metadata: Vec<(str, str)>
+    /// Several parts, several views, or a channel name with a layer in it.
+    pub multilayer: bool
+}
+
+@derive(Copy, Eq)
+struct Source { part: u64, channel: u64, offset: u64 }
+
+/// A pass of one view: its channels are interleaved in the order of `chan_id`.
+@derive(Eq)
+pub struct Pass {
+    pub layer: str
+    pub name: str
+    pub view: str
+    pub chan_id: str
+    pub channels: u64
+    sources: Vec<Source>
+}
+
+@derive(Eq)
+pub struct Layers { pub views: Vec<str>, pub passes: Vec<Pass> }
+
+const MAX_PASS_CHANNELS: u64 = 24
+const NAME_BYTES: u64 = 63
+
+priv fn near(a: f32, b: f32) -> bool { a < b + 0.000001 && a > b - 0.000001 }
+
+priv fn matches(c: Chromaticities, red: [f32; 2], green: [f32; 2], blue: [f32; 2], white: [f32; 2]) -> bool {
+    near(c.red[0], red[0]) && near(c.red[1], red[1]) && near(c.green[0], green[0]) && near(c.green[1], green[1])
+        && near(c.blue[0], blue[0]) && near(c.blue[1], blue[1]) && near(c.white[0], white[0]) && near(c.white[1], white[1])
+}
+
+pub fn color_hint(h: Header) -> ColorHint {
+    let out = ColorHint {}
+    if h.find("acesImageContainerFlag") is .Some(.Int(v)) && v == 1 { out.aces = true }
+    if h.find("chromaticities") is .Some(.Chromaticities(c)) {
+        if matches(c, ACES.red, ACES.green, ACES.blue, ACES.white) { out.aces = true }
+        let third: f32 = 1.0 / 3.0
+        if matches(c, [1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [third, third]) { out.xyz_e = true }
+    }
+    out.interop_id = h.text("colorInteropID") ?? ""
+    out
+}
+
+/// The first part that names a colour space other than plain data speaks for the file.
+priv fn color_part(headers: [Header]) -> u64 {
+    for i in 0..headers.len() {
+        let c = color_hint(headers[i])
+        if c.aces || c.xyz_e || (!c.interop_id.is_empty() && c.interop_id != "data") { return i }
+    }
+    0
+}
+
+/// `multiView` lists the views a part holds in its channel names.
+priv fn views_of(h: Header) -> Option<Vec<str>> {
+    if h.find("multiView") is .Some(.StringVector(v)) { .Some(v.clone()) } else { .None }
+}
+
+/// A name like `Layer.R`, with something on both sides of its last dot.
+priv fn has_layer(name: str) -> bool {
+    let n = name.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' { return i != 0 && i + 1 < n }
+    }
+    false
+}
+
+priv fn is_multilayer(headers: [Header]) -> bool {
+    if headers.len() > 1 { return true }
+    for h in headers { if views_of(h) is .Some(_) { return true } }
+    for c in headers[0].channels { if has_layer(c.name) { return true } }
+    false
+}
+
+/// What Blender knows of the file without its pixels.
+pub fn image_info(headers: [Header]) -> ImageInfo {
+    let h: view Header = headers[0]
+    let color: view Header = headers[color_part(headers)]
+    let multilayer = is_multilayer(headers)
+    let alpha = false
+    for c in h.channels { if c.name == "A" { alpha = true } }
+    let half = true
+    for c in color.channels { if !(c.kind is .Half) { half = false } }
+    let ppm: Option<[f64; 2]> = .None
+    if h.find("xDensity") is .Some(.Float(x)) {
+        let p = x.to_f64() / 0.0254
+        ppm = .Some([p, p * h.pixel_aspect_ratio.to_f64()])
+    }
+    let metadata: Vec<(str, str)> = []
+    for a in h.attributes {
+        if multilayer && (a.name == "name" || a.name == "view") { continue }
+        if a.value is .String(s) { metadata.push((a.name.clone(), s.clone())) }
+    }
+    metadata.sort_by { x, y => x.0.cmp(y.0) }
+    let d = h.display_window
+    ImageInfo {
+        w: h.data_window.width(),
+        h: h.data_window.height(),
+        alpha,
+        half,
+        compression: color.compression,
+        ppm,
+        display_size: [d.width().to_i32(), d.height().to_i32()],
+        display_offset: [d.min_x, d.min_y],
+        data_offset: [h.data_window.min_x - d.min_x, h.data_window.min_y - d.min_y],
+        color: color_hint(color),
+        metadata: move metadata,
+        multilayer,
+    }
+}
+
+/// At most 63 bytes, cut between characters, as Blender's name buffers keep.
+priv fn short_name(move s: str) -> str {
+    if s.len() <= NAME_BYTES { return move s }
+    s[..s.floor_char_boundary(NAME_BYTES)].clone()
+}
+
+/// Splits at dots and takes the spaces off both ends of each piece.
+priv fn pieces(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < name.len() {
+        let to = from
+        while to < name.len() && name.byte(to) != '.' { to += 1 }
+        let a = from
+        let b = to
+        while a < b && name.byte(a) == ' ' { a += 1 }
+        while b > a && name.byte(b - 1) == ' ' { b -= 1 }
+        out.push(name[a..b].clone())
+        from = to + 1
+    }
+    out
+}
+
+/// The view a channel belongs to, and its name without the view.
+priv fn split_view(name: str, views: Vec<str>) -> (str, str) {
+    let s = pieces(name)
+    if s.is_empty() { return ("", "") }
+    if s.len() == 1 { return (if views.is_empty() { "" } else { views[0].clone() }, name.clone()) }
+    let at = s.len() - 2
+    let view_name: str = ""
+    for v in views { if v == s[at] { view_name = v.clone() } }
+    let out: str = ""
+    for i in 0..s.len() {
+        if i == at && s[i] == view_name { continue }
+        out.push(s[i])
+        if i + 1 < s.len() { out.push(".") }
+    }
+    (move view_name, move out)
+}
+
+/// Where the last piece of `name[..end]` starts.
+priv fn token_start(name: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 && name.byte(i - 1) != '.' { i -= 1 }
+    i
+}
+
+@inline(always)
+priv fn upper(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+
+priv fn same_word(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if upper(a.byte(i)) != upper(b.byte(i)) { return false } }
+    true
+}
+
+struct Split { layer: str, pass: str, id: u8 }
+
+/// Reads `Layer.Pass.Channel` from right to left. `xyz` says that the file has channels X, Y and Z.
+priv fn split_name(name: str, xyz: bool) -> Option<Split> {
+    if name.is_empty() { return .None }
+    if name.len() == 1 {
+        let id = upper(name.byte(0))
+        let pass = if id == 'Z' && !xyz {
+            "Depth"
+        } else if id == 'Y' && !xyz {
+            name.clone()
+        } else {
+            match id {
+                'R' | 'G' | 'B' | 'A' | 'V' | 'X' | 'Y' | 'Z' => "Combined",
+                _ => name.clone(),
+            }
+        }
+        return .Some(Split { layer: "", pass, id })
+    }
+    let at = token_start(name, name.len())
+    if at == name.len() { return .None }
+    let channel = short_name(name[at..].clone())
+    let id: u8 = 'X'
+    if name.len() - at == 1 {
+        id = upper(channel.byte(0))
+    } else if name.len() - at == 2 {
+        let c = upper(channel.byte(1))
+        id = match c { 'X' | 'Y' | 'Z' | 'R' | 'G' | 'B' | 'U' | 'V' | 'A' => c, _ => 'X' }
+    } else if same_word(channel, "red") {
+        id = 'R'
+    } else if same_word(channel, "green") {
+        id = 'G'
+    } else if same_word(channel, "blue") {
+        id = 'B'
+    } else if same_word(channel, "alpha") {
+        id = 'A'
+    } else if same_word(channel, "depth") {
+        id = 'Z'
+    }
+    if at < 2 { return .Some(Split { layer: "", pass: move channel, id }) }
+    let end = at - 1
+    let from = token_start(name, end)
+    if from == end { return .None }
+    let layer = if from >= 2 { short_name(name[..from - 1].clone()) } else { "" }
+    .Some(Split { layer, pass: short_name(name[from..end].clone()), id })
+}
+
+/// The part name without the view that made it unique.
+priv fn part_name(h: Header, view_name: str) -> str {
+    let name = h.text("name") ?? ""
+    if views_of(h) is .None {
+        for dot in [".", "-"] {
+            let tail = "$dot$view_name"
+            if name.ends_with(tail) { return name[..name.len() - tail.len()].clone() }
+        }
+    }
+    name
+}
+
+struct Draft { layer: str, key: str, name: str, view: str, ids: Vec<u8>, sources: Vec<Source> }
+
+/// The layers, passes and views of the file, in the order Blender lists them.
+pub fn list_layers(headers: [Header]) -> Layers fails { Error } {
+    let views: Vec<str> = []
+    let found: Vec<(str, str, Source)> = []
+    for p in 0..headers.len() {
+        let h: view Header = headers[p]
+        let own = h.text("view")
+        if own is .Some(v) && !views.contains(v) { views.push(v.clone()) }
+        let inside = views_of(h)
+        if inside is .Some(list) { for v in list { if !views.contains(v) { views.push(v.clone()) } } }
+        let part_view = own ?? ""
+        let prefix = part_name(h, part_view)
+        for c in 0..h.channels.len() {
+            let view_name = part_view.clone()
+            let name = h.channels[c].name.clone()
+            if inside is .Some(list) {
+                let (v, n) = split_view(h.channels[c].name, list)
+                view_name = move v
+                name = move n
+            }
+            if !prefix.is_empty() && !name.starts_with("$prefix.") { name = "$prefix.$name" }
+            found.push((move name, move view_name, Source { part: p, channel: c, offset: 0 }))
+        }
+    }
+    let x = false
+    let y = false
+    let z = false
+    for f in found {
+        if f.0 == "X" || f.0 == "x" { x = true }
+        if f.0 == "Y" || f.0 == "y" { y = true }
+        if f.0 == "Z" || f.0 == "z" { z = true }
+    }
+    let layers: Vec<str> = []
+    let drafts: Vec<Draft> = []
+    for f in found {
+        let .Some(s) = split_name(f.0, x && y && z) else { continue }
+        let key = if f.1.is_empty() { s.pass.clone() } else { short_name("${s.pass}.${f.1}") }
+        if !layers.contains(s.layer) { layers.push(s.layer.clone()) }
+        let at = drafts.len()
+        for i in 0..drafts.len() { if drafts[i].layer == s.layer && drafts[i].key == key { at = i } }
+        if at == drafts.len() {
+            let draft = Draft { layer: s.layer.clone(), key: key.clone(), name: "", view: "", ids: [], sources: [] }
+            drafts.push(move draft)
+            if key == "Combined" {
+                for i in 0..at { drafts.swap(at - i, at - i - 1) }
+                at = 0
+            }
+        }
+        drafts[at].name = s.pass.clone()
+        drafts[at].view = f.1.clone()
+        drafts[at].ids.push(s.id)
+        drafts[at].sources.push(f.2)
+        if drafts[at].ids.len() >= MAX_PASS_CHANNELS { fail .BadHeader("too many channels in the pass ${s.pass}") }
+    }
+    let passes: Vec<Pass> = []
+    for l in layers {
+        for d in drafts { if d.layer == l { passes.push(ordered(d)) } }
+    }
+    Layers { views: move views, passes: move passes }
+}
+
+/// Puts three or four channels in the order RGBA, XYZW or UVA. Others stay sorted by name.
+priv fn ordered(d: Draft) -> Pass {
+    let n = d.ids.len()
+    let order: [u8; 4] = [0; 4]
+    let known = n == 3 || n == 4
+    if known {
+        let three: [u8] = d.ids.view_of()[0..3]
+        order = if three[0] == 'B' || three[1] == 'B' || three[2] == 'B' {
+            b"RGBA"
+        } else if three[0] == 'Y' || three[1] == 'Y' || three[2] == 'Y' {
+            b"XYZW"
+        } else {
+            b"UVA\x00"
+        }
+    }
+    let ids: [u8; 24] = [0; 24]
+    let sources: Vec<Source> = []
+    for i in 0..n {
+        let to: u64 = i
+        if known {
+            to = 0
+            for k in 0..4u64 { if order[k] == d.ids[i] { to = k } }
+        }
+        sources.push(Source { offset: to, ..d.sources[i] })
+        ids[to] = d.ids[i]
+    }
+    let chan_id: str = ""
+    for i in 0..n {
+        if ids[i] == 0 { break }
+        chan_id.push(std.text.from_utf8_lossy([ids[i]]))
+    }
+    Pass { layer: d.layer.clone(), name: d.name.clone(), view: d.view.clone(), chan_id, channels: n, sources: move sources }
+}
+
+/// The pixels of a pass, bottom row first. A part whose size differs from that of the first is laid
+/// into the lower left corner of what the first gives, and cut there.
+pub fn read_pass(f: File, pass: Pass) -> pixels.Buffer needs { std.tasks.Tasks } fails { Error } {
+    read_sources(f, pass.sources, pass.channels)?
+}
+
+priv fn read_sources(f: File, sources: [Source], channels: u64) -> pixels.Buffer needs { std.tasks.Tasks } fails { Error } {
+    let first = f.parts[0].header.data_window
+    let out = pixels.Buffer.new(first.width(), first.height(), channels)
+    // Files from before Blender 2.55 are stored bottom row first.
+    let upright = f.parts[0].header.text("BlenderMultiChannel") is .Some(v) && v.starts_with("Blender V2.43")
+    for s in sources {
+        if s.offset >= channels { continue }
+        let plane = float_plane(f.parts[s.part], s.channel)?
+        put_plane(plane, f.parts[s.part].levels[0].w, s.offset, upright, mut out)
+    }
+    out
+}
+
+priv fn put_plane(plane: Vec<f32>, w: u64, offset: u64, upright: bool, mut out: pixels.Buffer) needs { std.tasks.Tasks } {
+    if out.data.is_empty() { return }
+    let line = out.w * out.channels
+    let rows = std.num.max(1, 32768 / line)
+    let channels = out.channels
+    let height = out.h
+    std.tasks.par_for_chunks_mut(mut out.data, rows * line, { i, mut part =>
+        put_rows(plane, w, offset, upright, i * rows, height, channels, line, mut part)
+    })
+}
+
+priv fn put_rows(
+    plane: Vec<f32>, w: u64, offset: u64, upright: bool, first: u64, height: u64, channels: u64, line: u64, mut out: [f32],
+) {
+    let n = std.num.min(w, line / channels)
+    for r in 0..out.len() / line {
+        let y = if upright { first + r } else { height - 1 - first - r }
+        if (y + 1) * w > plane.len() { continue }
+        let from: [f32] = plane.view_of()[y * w..y * w + n]
+        let to = r * line + offset
+        for x in 0..n { out[to + x * channels] = from[x] }
+    }
+}
+
+/// The channel as floats at full resolution, the way Blender asks OpenEXR for it.
+priv fn float_plane(p: Part, channel: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
+    let c: view Channel = p.header.channels[channel]
+    if c.x_sampling != 1 || c.y_sampling != 1 { fail .Unsupported("Blender does not read subsampled channels") }
+    if p.header.kind is .DeepTiled { fail .Unsupported("Blender does not read deep tiles") }
+    if p.levels.is_empty() { fail .Unsupported("the part was not decoded") }
+    let l: view Level = p.levels[0]
+    if p.header.kind is .DeepScanline { return flatten(p, channel)? }
+    floats_of(l.planes[channel])
+}
+
+/// The samples as floats: halves exactly, integers rounded to the nearest float.
+pub fn floats_of(s: Samples) -> Vec<f32> needs { std.tasks.Tasks } {
+    match s {
+        .Float(v) => v.clone(),
+        .Uint(v) => {
+            let out: Vec<f32> = Vec.with_capacity(v.len())
+            for x in v { out.push(x.to_f32()) }
+            out
+        }
+        .Half(v) => {
+            let out: Vec<f32> = Vec.filled(v.len(), 0.0)
+            std.tasks.par_for_chunks_mut(mut out, 65536, { i, mut part => widen(v, i * 65536, mut part) })
+            out
+        }
+    }
+}
+
+priv fn widen(src: Vec<u16>, from: u64, mut out: [f32]) {
+    let d: [u16] = src.view_of()[from..from + out.len()]
+    for i in 0..out.len() { out[i] = float_of(d[i]) }
+}
+
+/// The channel of a deep part with the samples of each pixel laid over each other, front first, in
+/// the order of the file. Needs the channels Z and A.
+pub fn flatten(p: Part, channel: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
+    let alpha: Option<u64> = .None
+    let depth = false
+    for i in 0..p.header.channels.len() {
+        if p.header.channels[i].name == "A" { alpha = .Some(i) }
+        if p.header.channels[i].name == "Z" { depth = true }
+    }
+    let .Some(a) = alpha else { fail .Unsupported("a deep part without alpha cannot be flattened") }
+    if !depth { fail .Unsupported("a deep part without Z cannot be flattened") }
+    let l: view Level = p.levels[0]
+    let cover = floats_of(l.planes[a])
+    let values = floats_of(l.planes[channel])
+    let out: Vec<f32> = Vec.with_capacity(l.counts.len())
+    let at: u64 = 0
+    for n in l.counts {
+        let sum: f32 = 0.0
+        let over: f32 = 0.0
+        for i in at..at + n.to_u64() {
+            if over >= 1.0 { break }
+            sum += (1.0 - over) * values[i]
+            over += (1.0 - over) * cover[i]
+        }
+        out.push(sum)
+        at += n.to_u64()
+    }
+    out
+}
+
+/// The file as a single image, as Blender loads it where it cannot use layers: the pass Combined,
+/// or else the first with the channels RGB or RGBA, or else the first. A file without layers always
+/// gives RGBA, with 1 for a missing alpha. Components that Blender leaves unset, such as the blue of
+/// a file with only R and G, are 0.
+pub fn read_image(f: File) -> pixels.Buffer needs { std.tasks.Tasks } fails { Error } {
+    let headers: Vec<Header> = [p.header.clone() for p in f.parts]
+    if is_multilayer(headers) {
+        let all = list_layers(headers)?
+        if all.passes.is_empty() { fail .BadHeader("the file has no pass") }
+        let best: u64 = 0
+        let color = false
+        for i in 0..all.passes.len() {
+            let p: view Pass = all.passes[i]
+            if p.name == "Combined" {
+                best = i
+                break
+            }
+            if !color && (p.chan_id == "RGBA" || p.chan_id == "RGB") {
+                best = i
+                color = true
+            }
+        }
+        let p: view Pass = all.passes[best]
+        let channels: u64 = if p.channels == 1 || p.channels == 3 || p.channels == 4 { p.channels } else { 3 }
+        return read_sources(f, p.sources, channels)?
+    }
+    read_flat(f)?
+}
+
+priv fn channel_named(h: Header, name: str) -> Option<u64> {
+    for i in 0..h.channels.len() { if h.channels[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The first channel whose last letter is `name`, in either case, or the one with that very name.
+priv fn channel_like(h: Header, name: str) -> Option<u64> {
+    for i in 0..h.channels.len() {
+        let c: view str = h.channels[i].name
+        if name.len() == 1 && upper(c.byte(c.len() - 1)) == upper(name.byte(0)) { return .Some(i) }
+    }
+    channel_named(h, name)
+}
+
+const RGB_NAMES: [str; 13] = ["V", "R", "Red", "G", "Green", "B", "Blue", "AR", "RA", "AG", "GA", "AB", "BA"]
+
+priv fn read_flat(f: File) -> pixels.Buffer needs { std.tasks.Tasks } fails { Error } {
+    let h: view Header = f.parts[0].header
+    let has: [bool; 3] = [false; 3]
+    let axes: [str; 3] = ["X", "Y", "Z"]
+    for i in 0..3u64 { has[i] = channel_named(h, axes[i]) is .Some(_) || channel_named(h, std.text.lower(axes[i])) is .Some(_) }
+    let xyz = has[0] && has[1] && has[2]
+    let luma = channel_named(h, "Y") is .Some(_)
+    let chroma = channel_named(h, "BY") is .Some(_) && channel_named(h, "RY") is .Some(_)
+    // A channel serves one component only: the last that asks for it.
+    let wanted: Vec<Option<u64>> = []
+    let rgb: u64 = 0
+    for name in RGB_NAMES {
+        if rgb == 3 { break }
+        if channel_named(h, name) is .Some(_) || channel_named(h, std.text.lower(name)) is .Some(_) {
+            wanted.push(channel_like(h, name))
+            rgb += 1
+        }
+    }
+    let fill: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    if rgb == 0 {
+        if xyz {
+            for a in axes { wanted.push(channel_like(h, a)) }
+        } else if luma {
+            // Blender looks for the first name that ends in Y, finds BY, and leaves the luminance unset.
+            wanted.push(channel_named(h, "Y"))
+            wanted.push(channel_like(h, "BY"))
+            wanted.push(channel_like(h, "RY"))
+            fill = [0.0, 0.5, 0.5, 1.0]
+        } else {
+            wanted.push(.Some(0))
+        }
+    }
+    let sources: Vec<Source> = []
+    for i in 0..4u64 {
+        let which: Option<u64> = if i == 3 { channel_like(h, "A") } else if i < wanted.len() { wanted[i] } else { .None }
+        if which is .Some(c) {
+            sources.retain { s => s.channel != c }
+            sources.push(Source { part: 0, channel: c, offset: i })
+        }
+    }
+    let out = read_sources(f, sources, 4)?
+    for i in 0..4u64 {
+        if fill[i] == 0.0 || sources.any({ s => s.offset == i }) { continue }
+        for p in 0..out.w * out.h { out.data[p * 4 + i] = fill[i] }
+    }
+    if rgb == 0 && luma && chroma {
+        for p in 0..out.w * out.h {
+            let y = out.data[p * 4] * 255.0
+            let cb = out.data[p * 4 + 1] * 255.0
+            let cr = out.data[p * 4 + 2] * 255.0
+            out.data[p * 4] = (1.164 * (y - 16.0) + 1.793 * (cr - 128.0)) / 255.0
+            out.data[p * 4 + 1] = (1.164 * (y - 16.0) - 0.534 * (cr - 128.0) - 0.213 * (cb - 128.0)) / 255.0
+            out.data[p * 4 + 2] = (1.164 * (y - 16.0) + 2.115 * (cb - 128.0)) / 255.0
+        }
+    } else if !xyz && rgb <= 1 {
+        for p in 0..out.w * out.h {
+            out.data[p * 4 + 1] = out.data[p * 4]
+            out.data[p * 4 + 2] = out.data[p * 4]
+        }
+    }
+    out
+}
