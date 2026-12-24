@@ -21,12 +21,14 @@ def from_bm(fill, name):
     me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     bm.free()
+    me.shade_smooth()
     return me
 
 
 def from_data(name, verts, faces, edges=()):
     me = bpy.data.meshes.new(name)
     me.from_pydata(verts, edges, faces)
+    me.shade_smooth()  # New faces are marked sharp, and then no two corners ever share a normal.
     return me
 
 
@@ -201,6 +203,11 @@ def meshes():
         yield "soup%d" % i, me
 
 
+def check_smooth(name, me):
+    """The meshes must not all be flat, or the fans go untested."""
+    assert name == "cube_faces" or not me.polygons or not all(bools(me, "sharp_face", me.polygons) or [0]), name
+
+
 def main():
     fx = Fixture("normals_mesh.txt", "Meshes: topology, sharp marks, normals, areas and centers of faces")
     cx = Fixture("normals_custom.txt", "Custom normals read and set, on the meshes of normals_mesh.txt")
@@ -208,6 +215,7 @@ def main():
     tx = Fixture("tangent.txt", "UV maps and tangents, on the meshes of normals_mesh.txt")
     r = rng(2)
     for name, me in meshes():
+        check_smooth(name, me)
         geometry(fx, name, me)
         fx.tag("normals")
         write_floats(fx, floats(me.vertex_normals, "vector", 3))

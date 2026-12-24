@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Hashes of the normals and tangents of a grid of 40,000 quads, large enough for Blender to use
-threads. Writes normals_big.txt. Run it with `blender --background -t 1 --python FILE`: with more
-threads Blender's tangents change from run to run, which `-- compare OTHER` measures against the
-raw numbers a run writes to the file named by `-- save FILE`."""
+threads. Writes normals_big.txt. Run it with `blender --background -t 1 --python FILE`: the C++
+adds up tangents in any order on more threads. `-- save FILE` writes the raw tangents instead, and
+`-- compare FILE` counts what differs from them."""
 import array
 import os
 import sys
@@ -52,11 +52,12 @@ verts = [(x * 0.125, y * 0.125, r.unit() * 0.25) for y in range(w) for x in rang
 faces = [(y * w + x, y * w + x + 1, (y + 1) * w + x + 1, (y + 1) * w + x) for y in range(N) for x in range(N)]
 me = bpy.data.meshes.new("big")
 me.from_pydata(verts, [], faces)
+me.shade_smooth()  # New faces are marked sharp.
 # Edges are marked by their vertices, whatever order Blender gives them.
 sharp = me.attributes.new("sharp_edge", "BOOLEAN", "EDGE")
 for i, e in enumerate(me.edges):
     a, b = e.vertices
-    sharp.data[i].value = (a * 7 + b * 13) % 10 == 0
+    sharp.data[i].value = (a * 3 + b * 4) % 10 == 0
 uv = me.uv_layers.new(name="UVMap")
 flat = array.array("f")
 for loop in me.loops:
