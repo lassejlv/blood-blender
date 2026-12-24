@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports graph_edit.cc, sound.cc and Audaspace's Envelope, LinearResampleReader and Accumulator.
+namespace anim_edit
+
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "graph.sound_to_samples", name: "Sound to Samples")
+pub struct SoundToSamples {
+    @core.Rna(unit: "file_path")
+    filepath: str = "",
+    @core.Rna(min: "0.0", max: "100000.0")
+    low: f32 = 0.0,
+    @core.Rna(min: "0.0", max: "100000.0")
+    high: f32 = 100000.0,
+    @core.Rna(min: "0.0", max: "2.0")
+    attack: f32 = 0.005,
+    @core.Rna(min: "0.0", max: "5.0")
+    release: f32 = 0.2,
+    @core.Rna(min: "0.0", max: "1.0")
+    threshold: f32 = 0.0,
+    use_accumulate: bool = false,
+    use_additive: bool = false,
+    use_square: bool = false,
+    @core.Rna(min: "0.0", max: "1.0")
+    sthreshold: f32 = 0.1,
+}
+
+impl ops.Operator for SoundToSamples {
+    fn op_poll(c: ops.Context) -> Option<str> { edit_poll(c) }
+    fn op_reads(p: Self) -> Vec<str> { [p.filepath.clone()] }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let scene = c.doc.active_scene()
+        let fps = scene.render.fps.to_f32() / scene.render.fps_base
+        let samples = envelope(c.file(p.filepath)?, p, fps, scene.frame_current)?
+        if samples.is_empty() { fail .Failed("No sound samples to bake") }
+        for (a, slot) in edit_slots(c.doc) {
+            let action = c.doc.main.actions.edit(a)
+            for layer in mut action[0].data.layers {
+                for strip in mut layer.strips {
+                    for bag in mut strip.bags {
+                        if bag.slot != slot { continue }
+                        for i in 0..bag.curves.len() {
+                            if bag.group_of(i) is .Some(g) && bag.groups[g].lock { continue }
+                            if !bag.curves[i].selected || !bag.curves[i].visible || bag.curves[i].lock { continue }
+                            bag.curves[i].keys = []
+                            bag.curves[i].samples = samples.clone()
+                        }
+                    }
+                }
+            }
+        }
+        .Finished
+    }
+}
+
+priv fn wave16(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) }
+priv fn wave32(b: [u8], at: u64) -> u32 { wave16(b, at) | (wave16(b, at + 2) << 16) }
+
+priv fn pcm_values(b: [u8]) -> (f32, Vec<f32>) fails { ops.Error } {
+    if b.len() < 12 || wave32(b, 0) != 0x46464952 || wave32(b, 8) != 0x45564157 {
+        fail .Failed("Expected a PCM or float WAV file")
+    }
+    let (at, format, start, size) = (12u64, 0u64, 0u64, 0u64)
+    while at + 8 <= b.len() {
+        let kind = wave32(b, at)
+        let len = wave32(b, at + 4).to_u64()
+        at += 8
+        if len > b.len() - at { fail .Failed("Truncated WAV chunk") }
+        if kind == 0x20746d66 && len >= 16 { format = at }
+        if kind == 0x61746164 { start = at; size = len }
+        at += len + len % 2
+    }
+    if format == 0 || size == 0 { fail .Failed("WAV file has no format or samples") }
+    let code = wave16(b, format)
+    let channels = wave16(b, format + 2).to_u64()
+    let rate = wave32(b, format + 4).to_f32()
+    let bits = wave16(b, format + 14)
+    let bytes = bits.to_u64() / 8
+    let stride = channels * bytes
+    if !((code == 1 && bits is 8 | 16 | 24 | 32) || code == 3 && bits == 32) ||
+       channels == 0 || channels > 2 || rate < 1.0 || wave16(b, format + 12).to_u64() != stride || size % stride != 0 {
+        fail .Failed("Expected mono or stereo PCM or 32-bit float WAV")
+    }
+    let samples: Vec<f32> = []
+    for i in 0..size / stride {
+        let sum: f32 = 0.0
+        for j in 0..channels {
+            let pos = start + stride * i + bytes * j
+            let x = if code == 3 { std.f32.from_bits(wave32(b, pos)) }
+                else if bits == 8 { (b[pos].to_f32() - 128.0) / 128.0 }
+                else if bits == 16 { wave16(b, pos).to_i16().to_f32() / 32767.0 }
+                else {
+                    let word = if bits == 24 { (wave16(b, pos) << 8) | (b[pos + 2].to_u32() << 24) }
+                        else { wave32(b, pos) }
+                    word.to_i32().to_f32() / 2147483648.0
+                }
+            if !std.f32.is_finite(x) { fail .Failed("Invalid WAV sample") }
+            sum += x
+        }
+        samples.push(sum / channels.to_f32())
+    }
+    (rate, move samples)
+}
+
+priv fn sound_filter(mut input: Vec<f32>, rate: f32, cutoff: f32, highpass: bool) {
+    let w = (6.283185307179586 * cutoff.to_f64() / rate.to_f64()).to_f32()
+    let alpha = std.f32.sin(w) * 0.5
+    let norm = 1.0 + alpha
+    let c = std.f32.cos(w)
+    let a1 = -2.0 * c / norm
+    let a2 = (1.0 - alpha) / norm
+    let b = (if highpass { 1.0 + c } else { 1.0 - c }) / (2.0 * norm)
+    let b1 = if highpass { (-1.0 - c) / norm } else { (1.0 - c) / norm }
+    let (x1, x2, y1, y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for v in mut input {
+        let y = -y1 * a1 - y2 * a2 + v * b + x1 * b1 + x2 * b
+        x2 = x1; x1 = v; y2 = y1; y1 = y
+        v = y
+    }
+}
+
+priv fn envelope(bytes: [u8], p: SoundToSamples, fps: f32, start: i32) -> Vec<[f32; 2]> fails { ops.Error } {
+    let (rate, input) = pcm_values(bytes)?
+    if !std.f32.is_finite(fps) || fps < 1.0 || fps > 32767.0 || fps * input.len().to_f32() / rate > 1000000.0 {
+        fail .Failed("Choose a valid frame rate and a sound shorter than one million frames")
+    }
+    if p.high < rate { sound_filter(mut input, rate, p.high, false) }
+    if p.low > 0.0 { sound_filter(mut input, rate, p.low, true) }
+    let attack = if p.attack == 0.0 { 0.0f32 } else { std.f32.pow(0.1, 1.0 / (rate * p.attack)) }
+    let release = if p.release == 0.0 { 0.0f32 } else { std.f32.pow(0.1, 1.0 / (rate * p.release)) }
+    let previous: f32 = 0.0
+    for v in mut input {
+        let raw = if v.abs() < p.threshold { 0.0f32 } else { v.abs() }
+        previous = (if raw > previous { attack } else { release }) * (previous - raw) + raw
+        v = previous
+    }
+    let factor = fps / rate
+    let offset: i64 = -1
+    let cache = 1.0 - 1.0 / factor
+    let (sum, last) = (0.0f32, 0.0f32)
+    let result: Vec<[f32; 2]> = []
+    while result.len() <= 1000000 {
+        let pos = cache
+        for i in 1..=fps.to_i32() {
+            pos = i.to_f32() / factor + cache
+            let l = std.f32.floor(pos)
+            let index = offset + l.to_i64()
+            let next = offset + std.f32.ceil(pos).to_i64()
+            if index < 0 || next >= input.len().to_i64() { return move result }
+            let low = input[index.to_u64()]
+            let x = low + (pos - l) * (input[next.to_u64()] - low)
+            if p.use_square { x = if x >= p.sthreshold { 1.0 } else if x <= -p.sthreshold { -1.0 } else { 0.0 } }
+            if p.use_accumulate {
+                if p.use_additive { sum = sum + x - last }
+                if x > last { sum += x - last }
+            } else if p.use_additive { sum += x } else { sum = x }
+            if !std.f32.is_finite(sum) { fail .Failed("Sound filter overflow") }
+            last = x
+            result.push([start.to_f32() + result.len().to_f32(), sum])
+        }
+        cache = pos - std.f32.floor(pos)
+        offset += std.f32.floor(pos).to_i64()
+        if cache == 0.0 { cache = 1.0; offset -= 1 }
+    }
+    fail .Failed("Too many samples")
+}
+
+test "reject unsupported and truncated WAV input before replacing keys" {
+    assert (try pcm_values([])) is .Err(_)
+    assert (try pcm_values([82, 73, 70, 70, 12, 0, 0, 0, 87, 65, 86, 69, 100, 97, 116, 97, 255, 255, 255, 255])) is .Err(_)
+}

@@ -45,6 +45,7 @@ For a NURBS spline set the row-major control net and call `Nurb.update_knots()`.
 | `Curve.bevel_shape`, `Profile.preset`, `.segments`, `.table`, `table_at_length`, `position_weights` | `curve_bevel.cc`, `curveprofile.cc`, `key.cc` |
 | `Curve.evaluate`, `.fill_outlines`, `.bevel_range`, `.as_bevel_object`, `.as_taper`, `taper_at`, `scan.ScanFill`, `triangulate_outlines` | `displist.cc`, `scanfill.cc`, `delaunay_2d.cc`, `math_boolean.cc` |
 | `Curve.mesh_from`, `.to_curves`, `.becomes_mesh`, `calc_edges` | `mesh_convert.cc`, `curve_legacy_convert.cc`, `displist.cc`, `mesh_calc_edges.cc` |
+| `fit.segment`, `decimate`, `dissolve_span` | `curve_fit_cubic.c` of `curve_fit_nd`, `curve_decimate.cc`, `editcurve.cc` |
 | `Curve.path`, `Path.at`, `.length`, `Curve.deform`, `.deform_point`, `quat_apply_track`, `vec_apply_track` | `anim_path.cc`, `curve_deform.cc`, `math_rotation_c.cc` |
 
 ### Metaballs (`curves.meta`)
