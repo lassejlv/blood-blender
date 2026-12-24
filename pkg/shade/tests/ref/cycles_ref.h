@@ -60,9 +60,9 @@ struct Ref {
     T(ggx_gen_schlick_s);
 #undef T
     /* ShaderManager::compute_thin_film_table for linear Rec.709, Blender's default space. */
-    const float m[3][3] = {{3.2404542f, -1.5371385f, -0.4985314f},
-                           {-0.9692660f, 1.8760108f, 0.0415560f},
-                           {0.0556434f, -0.2040259f, 1.0572252f}};
+    const float m[3][3] = {{3.24097037f, -1.53738463f, -0.49861145f},
+                           {-0.96924353f, 1.87596703f, 0.0415546969f},
+                           {0.0556298792f, -0.203976497f, 1.05697119f}};
     std::vector<float> film(6 * THIN_FILM_TABLE_SIZE);
     for (int ch = 0; ch < 3; ch++) {
       float norm = 1.0f;
