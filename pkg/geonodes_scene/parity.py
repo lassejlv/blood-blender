@@ -159,7 +159,7 @@ def spz(name,version,degree,n=6,fraction=12):
     return binary(name,head(6)+struct.pack('<I12x',32)+b''.join(struct.pack('<QQ',len(z),len(p)) for z,p in zip(raw,parts))+b''.join(raw))
 SPLATS=[spz('v2.spz',2,1),spz('v3.spz',3,3),spz('v3_none.spz',3,0),spz('v4.spz',4,4),spz('v4_two.spz',4,2)]
 check('import spz',G+'ImportSPZ',[from_file('ImportSPZ',f,'Points') for f in SPLATS],T)
-IMAGES={'rgba':{'file':png('rgba.png',7,5,8,4)},'deep':{'file':png('deep.png',5,4,16,4)},'rgb':{'file':png('rgb.png',6,6,8,3)},'grey':{'file':png('grey.png',4,3,8,1)},'targa':{'file':tga('straight.tga',5,3)},'tiff':{'file':tiff('grey.tif',6,4)},'light':{'file':'./../pixels/fixtures/hdr/narrow.hdr'},
+IMAGES={'rgba':{'file':png('rgba.png',7,5,8,4)},'deep':{'file':png('deep.png',5,4,16,4)},'rgb':{'file':png('rgb.png',6,6,8,3)},'grey':{'file':png('grey.png',4,3,8,1)},'targa':{'file':tga('straight.tga',5,3)},'tiff':{'file':tiff('grey.tif',6,4)},'photo':{'file':'./files/small.jpg'},'light':{'file':'./../pixels/fixtures/hdr/narrow.hdr'},
     'plain':{'props':{'generated_width':3,'generated_height':2,'generated_color':[.2,.5,.9,.6]}},'grid':{'props':{'generated_type':'UV_GRID','generated_width':80,'generated_height':70}},'floats':{'props':{'use_generated_float':True,'generated_type':'UV_GRID','generated_width':70,'generated_height':40}},
     'packed':{'file':'./files/rgba.png','props':{'alpha_mode':'CHANNEL_PACKED'}},'opaque':{'file':'./files/rgba.png','props':{'alpha_mode':'NONE'}},'multiplied':{'file':'./files/rgba.png','props':{'alpha_mode':'PREMUL'}}}
 def with_image(name,case): case['scene']={'images':{name:IMAGES[name]}}; return case
@@ -172,10 +172,13 @@ SPOTS=shape('spots',{'points':floats(180,-1.6,1.6),'attributes':{}})
 def lookup(n,how='Linear',past='REPEAT'):
     p={'interpolation':how,'extension':past}
     return with_image(n,table(SPOTS,[N('n',G+'ImageTexture',p,Image=IMG(n))],[('n','Color','FLOAT_COLOR'),('n','Alpha','FLOAT')],'POINT',60,p))
-check('image texture',G+'ImageTexture',[lookup('rgba',h,p) for h in ('Linear','Closest','Cubic') for p in ('REPEAT','EXTEND','CLIP','MIRROR')]+[lookup(n) for n in IMAGES if n!='rgba'],(1e-6,4e-6))
+check('image texture',G+'ImageTexture',[lookup('rgba',h,p) for h in ('Linear','Closest','Cubic') for p in ('REPEAT','EXTEND','CLIP','MIRROR')]+[lookup(n) for n in IMAGES if n not in ('rgba','deep')],(1e-6,4e-6))
+# OpenColorIO converts 16-bit files, with a power function that is only good to about 1e-5.
+check('image texture, 16 bits',G+'ImageTexture',[lookup('deep')],(1e-6,3e-5))
 some=rnd('ids','INT',9,Min=0,Max=6)
 check('merge points',G+'MergePoints',[change('MergePoints',g,[some],[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,SUZ,ALL)]+[change('MergePoints',g,[some,sel],S+[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,ALL)]+[change('MergePoints',ALL,socket='Geometry')],T)
-check('set point cloud type',G+'PointsSetType',[change('PointsSetType',g,socket='Points',Type=t) for g in (PTS,ALL) for t in ('3D Gaussian Splat','Points')],T)
+typed=lambda g,t:(lambda c:(c['inputs'].update(Type=t),c)[1])(change('PointsSetType',g,socket='Points',Type=t))
+check('set point cloud type',G+'PointsSetType',[typed(g,t) for g in (PTS,ALL) for t in ('3D Gaussian Splat','Points')],T)
 # The normals of this file point almost exactly against those of its faces. There the direction of the stored turn is noise, and Blender itself is off by 5e-4.
 turned=from_file('ImportPLY',FM+'ply/cut.ply','Mesh'); turned['nodes']+=[N('nn',G+'InputNormal'),N('st',G+'StoreNamedAttribute',{'data_type':'FLOAT_VECTOR','domain':'CORNER'},Name='normal')]
 turned['links']=[['n','Mesh','st','Geometry'],['nn','Normal','st','Value'],['st','Geometry','Group Output','Geometry']]; turned['attributes']=['normal','sharp_edge','Left side','Right']
