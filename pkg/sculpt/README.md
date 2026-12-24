@@ -37,6 +37,27 @@ holds one position snapshot for the stroke, not one per pointer event. Use
 `.Plane` for Flatten, `.Smooth` for Shift, `.Invert` in `mode` for Ctrl. Clay
 Strips uses a plane offset (e.g. `0.25`); both plane tools need motion.
 
+For ordinary solid meshes, use `renderer.patch_surface(mut view_mesh,
+mesh.positions, surface.normals, surface.face_normals, surface.faces.span(),
+surface.updated)` before drawing. Bump the geometry revision when the stroke
+ends, when patching fails or when `surface.topology_changed` is true.
+
+`sculpt.dynamic_topology_toggle` triangulates the active mesh. Re-run `prepare`
+after toggling. `resolution` in `Settings` and `sculpt.detail_flood_fill` is
+edges per object-space unit. Dyntopo strokes take a full undo snapshot and
+rebuild the spatial index on connectivity changes. Splitting and collapsing
+currently convert a complete BMesh, so they do not have the fixed-topology
+benchmark's latency. A flood is bounded to 24 passes and 250,000 changes.
+For a voxel remesh use the registered `object.voxel_remesh` in Sculpt Mode.
+
+With an active Multires modifier, the joined grid mesh in `surface.grid`
+is the preview target instead of the coarse mesh. `finish` reshapes the
+stored displacement grids only on release. Read `surface.grid.positions`
+when `surface.limit` is nonempty. The Displacement Eraser and Smear brushes
+require a sculpt level. Mask painting and persistent Layer on the grid
+are not supported; mask the base first. Multires and dynamic topology are
+mutually exclusive.
+
 ## Recorded dabs
 
 The operator accepts **already spaced** samples, just as Blender's exec path
@@ -52,6 +73,20 @@ and consume the appended `Dab`s; no document or mesh is required. For custom
 falloffs or tablet response supply initialized `pixels.curve.Mapping`s in
 `sculpt.stroke.Curves`. `sculpt.stroke.symmetry` returns mirror and radial
 passes. The X, Y and Z mirror bits are 1, 2 and 4.
+
+`paintcurve.new`, `paintcurve.add_point`, `paintcurve.select` and
+`paintcurve.delete_point` edit the current curve. `paintcurve.draw` projects
+the curve through `projection` and accepts the same `settings` as a stroke.
+Supply the view's `width`, `height` and object-to-clip `matrix`; screen
+coordinates are measured from the bottom left. The window can edit the
+handles with `paint_curve` and `save_curve`. `curve_dabs` exposes the resampled
+points to other painting modes without requiring an object.
+
+Palettes, stencils and the current paint curve are saved as scene properties
+for undo; they are not standalone `.blend` data-blocks. Set the current
+`brush.color` before `palette.color_add`. `palette.extract_from_image`
+accepts `image_name` and `pixels` (sRGB triples). For `brush.stencil_fit_image_aspect`
+use `set_stencil` to provide the image aspect, texture scale and repeats.
 
 ## Verification
 

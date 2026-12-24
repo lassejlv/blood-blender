@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/{sculpt_filter_mesh,sculpt_smooth}.cc
+namespace sculpt
+
+struct FilterSpace { to: math.Mat3, back: math.Mat3, axes: MeshFilterDeformAxis }
+
+priv fn filter_space(mut c: ops.Context, mode: MeshFilterOrientation, view_matrix: math.Mat4, axes: MeshFilterDeformAxis) -> FilterSpace fails { ops.Error } {
+    if !axes.x && !axes.y && !axes.z { fail .Failed("Enable at least one filter axis") }
+    let basis = math.Mat4.IDENTITY
+    if mode != .Local {
+        c.update()
+        basis = c.graph.matrix_world(c.doc.active())
+        if mode == .View { basis = view_matrix.mul(basis) }
+    }
+    let to = math.Mat3.from_mat4(basis)
+    let .Some(back) = to.try_inverse() else { fail .Failed("A zero-scale object has no inverse orientation") }
+    FilterSpace { to, back, axes }
+}
+
+priv fn restrict(space: FilterSpace, vector: math.Vec3) -> math.Vec3 {
+    if space.axes.x && space.axes.y && space.axes.z { return vector }
+    let v = space.to.mul_vec3(vector)
+    if !space.axes.x { v.x = 0.0 }
+    if !space.axes.y { v.y = 0.0 }
+    if !space.axes.z { v.z = 0.0 }
+    space.back.mul_vec3(v)
+}
+
+priv fn mean_vec(values: [math.Vec3], ids: [u32], v: u64) -> math.Vec3 {
+    if ids.is_empty() { return values[v] }
+    let sum = math.Vec3.ZERO
+    for id in ids { sum = geom.add3(sum, values[id.to_u64()]) }
+    geom.mul3(sum, 1.0 / ids.len().to_f32())
+}
+
+priv fn set_boundary(m: core.Mesh, faces: geom.GroupedSpan, v: u64) -> bool {
+    let group = faces.group(v)
+    if group.len() < 2 { return false }
+    let first = int_at(m, ".sculpt_face_set", group[0].to_u64())
+    for f in group { if int_at(m, ".sculpt_face_set", f.to_u64()) != first { return true } }
+    false
+}
+
+priv fn relax(m: core.Mesh, s: Surface, v: u64, ids: [u32], sets: bool, border: bool) -> math.Vec3 {
+    let faces = s.faces.span()
+    if ids.len() <= 2 || sets && set_boundary(m, faces, v) != border { return math.Vec3.ZERO }
+    let co = m.positions[v]
+    let sum = math.Vec3.ZERO
+    let corners = math.Vec3.ZERO
+    let count: u64 = 0
+    for id in ids {
+        if border && !set_boundary(m, faces, id.to_u64()) { continue }
+        if s.boundary[v] {
+            let keep = for edge in s.edges.span().group(v) {
+                let e = edge.to_u64()
+                if s.boundary_edges[e] && (m.edges[e][0] == id || m.edges[e][1] == id) { break true }
+            } else { false }
+            if !keep { continue }
+        }
+        let p = m.positions[id.to_u64()]
+        sum = geom.add3(sum, p)
+        corners = geom.add3(corners, geom.normalize3(geom.sub3(p, co)))
+        count += 1
+    }
+    if count == 0 { return math.Vec3.ZERO }
+    let normal = if s.boundary[v] && count == 2 { geom.normalize3(corners) } else { s.normals[v] }
+    if geom.len_sq3(normal) == 0.0 { return math.Vec3.ZERO }
+    let delta = geom.sub3(geom.mul3(sum, 1.0 / count.to_f32()), co)
+    geom.madd3(delta, normal, -geom.dot3(normal, delta))
+}
+
+struct Details { direction: Vec<math.Vec3> = [], weights: Vec<f32> = [] }
+
+priv fn curvature(m: core.Mesh, s: Surface, p: MeshFilter) -> Details {
+    let d = Details {}
+    if !(p.type is .Sharpen | .EnhanceDetails) { return d }
+    let ids: Vec<u32> = []
+    let peak: f32 = 0.0
+    for v in 0..m.verts_num() {
+        mask_neighbors(m, s.faces.span(), v.to_u32(), mut ids)
+        let delta = geom.sub3(mean_vec(m.positions, ids, v), m.positions[v])
+        d.direction.push(delta)
+        let weight = geom.len3(delta)
+        d.weights.push(weight)
+        peak = geom.fmax(peak, weight)
+    }
+    if peak <= 0.0 || p.type == .EnhanceDetails { return d }
+    for weight in mut d.weights {
+        let factor = 1.0 - weight / peak
+        weight = 1.0 - factor * factor
+    }
+    for _ in 0..p.sharpen_curvature_smooth_iterations {
+        let old = d.clone()
+        for v in 0..m.verts_num() {
+            mask_neighbors(m, s.faces.span(), v.to_u32(), mut ids)
+            if ids.is_empty() { continue }
+            d.direction[v] = mean_vec(old.direction, ids, v)
+            let sum: f32 = 0.0
+            for id in ids { sum += old.weights[id.to_u64()] }
+            d.weights[v] = sum / ids.len().to_f32()
+        }
+    }
+    d
+}
+
+priv fn mesh_step(mut m: core.Mesh, s: Surface, p: MeshFilter, space: FilterSpace,
+                  original: [math.Vec3], detail: Details, iteration: u64, strength: f32) {
+    let changes = Vec.filled(m.verts_num(), math.Vec3.ZERO)
+    let laplacian: Vec<math.Vec3> = []
+    let ids: Vec<u32> = []
+    for v in 0..m.verts_num() {
+        let co = m.positions[v]
+        let factor = visibility(m, v) * strength
+        if p.type is .Relax | .RelaxFaceSets | .SurfaceSmooth | .Sharpen {
+            mask_neighbors(m, s.faces.span(), v.to_u32(), mut ids)
+        }
+        let delta = match p.type {
+            .Scale => geom.mul3(original[v], factor),
+            .Inflate => geom.mul3(s.normals[v], factor),
+            .Smooth => geom.mul3(geom.sub3(neighbor_mean(s, m, v.to_u32()), co), std.num.clamp(factor, -1.0, 1.0)),
+            .Sphere => geom.mul3(geom.sub3(geom.normalize3(co), co), 0.5 * geom.fabs(factor)),
+            .Random => {
+                let hash = geom.noise.hash_2d(co.x.to_bits(), co.y.to_bits()) ^ geom.noise.hash_2d(co.z.to_bits(), p.seed)
+                geom.mul3(s.normals[v], factor * (hash.to_f32() / 4294967296.0 - 0.5))
+            },
+            .Relax | .RelaxFaceSets => {
+                let sets = p.type == .RelaxFaceSets
+                geom.mul3(relax(m, s, v, ids, sets, sets && iteration % 3 != 0), std.num.clamp(factor, 0.0, 1.0))
+            },
+            .SurfaceSmooth => {
+                let avg = mean_vec(m.positions, ids, v)
+                let ref = geom.interp3(co, original[v], p.surface_smooth_shape_preservation)
+                laplacian.push(geom.sub3(avg, ref))
+                geom.mul3(geom.sub3(avg, co), std.num.clamp(factor, 0.0, 1.0))
+            },
+            .EnhanceDetails => geom.mul3(detail.direction[v], -geom.fabs(factor)),
+            .Sharpen => {
+                let sharpen = math.Vec3.ZERO
+                for id in ids {
+                    let n = id.to_u64()
+                    sharpen = geom.madd3(sharpen, geom.sub3(m.positions[n], co), detail.weights[n])
+                }
+                let w = detail.weights[v]
+                sharpen = geom.mul3(sharpen, 1.0 - w)
+                sharpen = geom.madd3(sharpen, geom.sub3(mean_vec(m.positions, ids, v), co), p.sharpen_smooth_ratio * w * w)
+                sharpen = geom.madd3(sharpen, detail.direction[v], -p.sharpen_intensify_detail_strength * w)
+                geom.mul3(sharpen, std.num.clamp(factor, 0.0, 1.0))
+            },
+            .EraseDisplacement => geom.mul3(geom.sub3(s.limit[v], co), std.num.clamp(factor, 0.0, 1.0)),
+        }
+        changes[v] = restrict(space, delta)
+    }
+    for v in 0..m.verts_num() {
+        let delta = changes[v]
+        if p.type == .SurfaceSmooth {
+            mask_neighbors(m, s.faces.span(), v.to_u32(), mut ids)
+            let correction = geom.interp3(mean_vec(laplacian, ids, v), laplacian[v], p.surface_smooth_current_vertex)
+            delta = geom.madd3(delta, restrict(space, correction), -std.num.clamp(visibility(m, v) * strength, 0.0, 1.0))
+        }
+        m.positions[v] = geom.add3(m.positions[v], delta)
+    }
+}
+
+priv fn filter_positions(mut m: core.Mesh, s: Surface, p: MeshFilter, space: FilterSpace) {
+    let detail = curvature(m, s, p)
+    let original = m.positions.clone()
+    for i in 0..p.iteration_count {
+        if p.event_history.is_empty() { mesh_step(mut m, s, p, space, original, detail, i.to_u64(), p.strength) }
+        else {
+            for event in p.event_history {
+                let amount = (event.mouse.x - p.start_mouse[0].to_f32()) * 0.001 * p.strength
+                mesh_step(mut m, s, p, space, original, detail, i.to_u64(), amount)
+            }
+        }
+    }
+}
+
+priv fn filter_geometry(mut c: ops.Context, p: MeshFilter) -> ops.Status fails { ops.Error } {
+    let space = filter_space(mut c, p.orientation, p.view_matrix, p.deform_axis)?
+    let id = c.doc.main.objects.at(c.doc.active()).data
+    let s = prepare(c)?
+    if !s.limit.is_empty() {
+        let grid = std.mem.replace(mut s.grid, core.Mesh {})
+        filter_positions(mut grid, s, p, space)
+        let _ = store_grid(mut c.doc, id, grid.positions)?
+        return .Finished
+    }
+    if p.type == .EraseDisplacement { fail .Failed("Use Erase Displacement on a Multires sculpt level") }
+    let mesh = c.doc.main.meshes.edit_part(id, .Positions)
+    filter_positions(mut mesh[0], s, p, space)
+    .Finished
+}

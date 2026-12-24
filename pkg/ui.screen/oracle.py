@@ -92,6 +92,8 @@ def apply(case):
     _, group, name = case["feature"].split(".")
     op = getattr(getattr(bpy.ops, group), name)
     props = case.get("props", {}).copy()
+    if name == "append_activate":
+        props["filepath"] = str(Path(__file__).resolve().parents[1] / "blend_ops" / "fixtures" / props["filepath"])
     ox, oy, _, _ = bounds(ctx.screen)
     for key in ("cursor", "source_xy", "target_xy"):
         if key in props:
@@ -153,7 +155,17 @@ def event_loop(case, output):
                 before = snapshot(case.get("screens", False))
                 apply(step)
                 return 0.15
-            after = snapshot(case.get("screens", False))
+            if case.get("temp"):
+                windows = bpy.context.window_manager.windows
+                areas = [a for w in list(windows)[1:] for a in w.screen.areas]
+                names = [s for a in areas for s in (a.type, a.ui_type)]
+                if case.get("props", {}).get("section") and case["feature"] == "op.screen.userpref_show":
+                    names.append(bpy.context.preferences.active_section)
+                after = {"editors":{"kind":"text", "text":names},
+                         "layout":{"kind":"values", "size":1, "values":[len(windows), len(areas),
+                              *[int(a.spaces.active.show_region_header) for a in areas]]}}
+            else:
+                after = snapshot(case.get("screens", False))
             output.write_text(json.dumps({"out": after, "changed": before != after}))
             bpy.ops.wm.quit_blender()
         except Exception:

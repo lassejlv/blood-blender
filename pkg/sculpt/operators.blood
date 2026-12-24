@@ -26,12 +26,29 @@ impl ops.Operator for Toggle {
     }
 }
 
+@derive(Copy, Eq, core.Rna, std.Default)
+pub enum BrushToggle {
+    @std.Default(default)
+    @core.Rna(id: "None")
+    Off,
+    Smooth, Erase, Mask,
+}
+
 /// Apply a recorded sequence of object-space brush dabs, without resampling
 @derive(core.Rna, std.Default, ops.Op)
 @ops.Op(id: "sculpt.brush_stroke", name: "Sculpt Stroke")
 pub struct BrushStroke {
     settings: Settings = Settings {},
     stroke: Vec<sculpt.stroke.Sample> = [],
+    mode: Direction = .Normal,
+    brush_toggle: BrushToggle = .Off,
+    pen_flip: bool = false,
+}
+
+priv fn changed_part(p: Settings) -> core.Part {
+    if p.tool == .Mask { return .Attributes }
+    if p.tool == .Layer && p.persistent { return .Whole }
+    .Positions
 }
 
 priv fn validate(p: Settings) fails { ops.Error } {
@@ -44,10 +61,25 @@ impl ops.Operator for BrushStroke {
     fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
         validate(p.settings)?
         if p.stroke.is_empty() { fail .Failed("Supply at least one dab with an object-space location") }
+        let settings = p.settings.clone()
+        if settings.resolution == 0.0 { settings.resolution = detail_resolution(c) }
+        if p.mode != .Normal { settings.mode = p.mode }
+        if p.pen_flip { settings.mode = .Invert }
+        if p.brush_toggle == .Smooth {
+            settings.tool = .Smooth
+            settings.brush = sculpt.stroke.Brush { size: p.settings.brush.size, strength: 0.7 }
+        } else if p.brush_toggle == .Mask && settings.tool != .Mask {
+            settings.tool = .Mask
+            settings.brush = sculpt.stroke.Brush { size: p.settings.brush.size, strength: 1.0, hardness: 0.5 }
+        }
         let data = c.doc.main.objects.at(c.doc.active()).data
-        let m = c.doc.main.meshes.edit_part(data, .Positions)
+        check_grid(c.doc, settings)?
+        if active_multires(c.doc)? is .Some(modifier) { return grid_stroke(mut c, data, modifier, settings, p.stroke)? }
+        let dynamic = dynamic_topology(c.doc, data)
+        let m = c.doc.main.meshes.edit_part(data, if dynamic { .Whole } else { changed_part(settings) })
         let surface = Surface.build(m[0])
-        let stroke = Stroke.new(p.settings)
+        surface.dynamic = dynamic
+        let stroke = Stroke.new(settings)
         if stroke.replay(mut surface, mut m[0], p.stroke) { .Finished } else { .Cancelled }
     }
 }
@@ -56,7 +88,10 @@ impl ops.Operator for BrushStroke {
 pub fn prepare(c: ops.Context) -> Surface fails { ops.Error } {
     if check_mesh(c, true) is .Some(why) { fail .Failed(why) }
     let data = c.doc.main.objects.at(c.doc.active()).data
-    Surface.build(c.doc.main.meshes.at(data))
+    if active_multires(c.doc)? is .Some(modifier) { return grid_surface(c.doc, data, modifier)? }
+    let surface = Surface.build(c.doc.main.meshes.at(data))
+    surface.dynamic = dynamic_topology(c.doc, data)
+    surface
 }
 
 pub struct Drag {
@@ -67,38 +102,70 @@ pub struct Drag {
 pub fn begin(mut c: ops.Context, settings: Settings) -> Drag fails { ops.Error } {
     if check_mesh(c, true) is .Some(why) { fail .Failed(why) }
     validate(settings)?
+    check_grid(c.doc, settings)?
     let data = c.doc.main.objects.at(c.doc.active()).data
     let stroke = Stroke.new(settings)
-    if stroke.settings.tool == .Grab { stroke.settings.brush.spacing = 0.0 }
+    if settings.resolution == 0.0 { stroke.settings.resolution = detail_resolution(c) }
+    if stroke.settings.tool is .Grab | .Thumb { stroke.settings.brush.spacing = 0.0 }
     c.doc.begin("Sculpt Stroke")
     Drag { data, stroke }
 }
 
 /// One pointer event. The complete set of dirty vertex IDs for drawing is in `surface.updated`.
 pub fn drag(mut c: ops.Context, mut surface: Surface, mut live: Drag, sample: sculpt.stroke.Sample) -> bool {
+    if c.editor.values.any({ e => e.0 == "sculpt.optimize" }) {
+        surface.tree = if surface.limit.is_empty() { Tree.build(c.doc.main.meshes.at(live.data).positions) }
+            else { Tree.build(surface.grid.positions) }
+        c.editor.values.retain { e => e.0 != "sculpt.optimize" }
+    }
     live.dabs.clear()
     let p = live.stroke.settings
     live.input.feed(p.brush, live.stroke.curves, sample, p.radius, mut live.dabs)
     if live.dabs.is_empty() { surface.updated.clear(); surface.updated_faces.clear(); return false }
-    let mesh = c.doc.main.meshes.edit_part(live.data, .Positions)
+    if !surface.limit.is_empty() {
+        let grid = std.mem.replace(mut surface.grid, core.Mesh {})
+        let changed = apply_event(mut live, mut surface, mut grid)
+        surface.grid = move grid
+        return changed
+    }
+    let mesh = c.doc.main.meshes.edit_part(live.data, if surface.dynamic { .Whole } else { changed_part(p) })
+    apply_event(mut live, mut surface, mut mesh[0])
+}
+
+priv fn apply_event(mut live: Drag, mut surface: Surface, mut mesh: core.Mesh) -> bool {
     let changed: Vec<u32> = []
+    let rebuilt = false
     for d in live.dabs {
-        live.stroke.apply(mut surface, mut mesh[0], d)
+        live.stroke.apply(mut surface, mut mesh, d)
+        if surface.topology_changed { rebuilt = true; changed.clear() }
         if live.dabs.len() > 1 { for v in surface.moved { changed.push(v) } }
     }
     if live.dabs.len() > 1 {
         surface.moved = move changed
-        refresh(mut surface, mesh[0])
+        if live.stroke.settings.tool == .Mask { surface.updated = surface.moved.clone(); surface.updated_faces.clear() }
+        else { refresh(mut surface, mesh) }
     }
-    if surface.moved.is_empty() { return false }
+    surface.topology_changed = rebuilt
+    if surface.moved.is_empty() && !rebuilt { return false }
     live.changed = true
     true
 }
 
 pub fn finish(mut c: ops.Context, mut surface: Surface, move live: Drag, cancel: bool) -> bool {
-    if cancel || !live.changed {
+    let keep = live.changed && !cancel
+    if keep && !surface.limit.is_empty() {
+        let rebuild = store_grid(mut c.doc, live.data, surface.grid.positions) catch {
+            e => { c.warn("$e"); keep = false; false }
+        }
+        if rebuild {
+            surface = prepare(c) catch {
+                e => { c.warn("$e"); keep = false; Surface.build(c.doc.main.meshes.at(live.data)) }
+            }
+        }
+    }
+    if !keep {
         c.doc.rollback()
-        if live.changed { surface = Surface.build(c.doc.main.meshes.at(live.data)) }
+        if live.changed { surface = prepare(c) ?? Surface.build(c.doc.main.meshes.at(live.data)) }
         return false
     }
     c.doc.commit()
