@@ -3,6 +3,8 @@
 
 ## Orrery: an operator-only scene
 
+`material.new` and `world.new` make standalone data-blocks with the standard Principled or Background shader graphs. Give `source` to duplicate a named data-block with a separate tree. `material.copy` snapshots the active material and its graph in the session; `material.paste` replaces the target slot's material contents, keeping its identity. `cycles.use_shading_nodes` supplies an emission graph for an active light without one. Material slot operations use the active object, with assign, select and deselect in Edit Mode.
+
 From a fresh startup scene, run `out/blood-blender script pkg/render/examples/orrery.jsonl`. The same lines are operator calls for MCP. The last one writes `orrery.png` in the current directory at 1280×800 and 96 samples. For a draft, set `render.resolution_percentage` to 25 and `samples` to 4. For the reference, run `blender -b --python-exit-code 1 -P pkg/render/tools/orrery.py -- orrery-cycles.png`. The Blender script reads the same commands, not the Blood render.
 
 `data.new_shader` creates a reusable `NodeTree`. Give each node a name and a Blender `type`, optional `inputs` and `outputs` keyed by socket identifier, and `settings` for properties like `distribution`. Each link is `[source, output, destination, input]`. `data.new` or `data.set` binds the result with `"node_tree":"NodeTree/Name"` on a material, world or light. For a new mesh use `object.material_slot_add`, then set `material_slots[0].link` to `OBJECT` and `material_slots[0].material` to `Material/Name`. The authoring operator checks node and socket identifiers before inserting the tree. Shading options and external image names are resolved at render time.
