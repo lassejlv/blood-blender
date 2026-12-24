@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/editors/physics/physics_fluid.cc
+namespace physics
+
+priv const PAUSE_FLUID: str = "physics.fluid.pause"
+
+priv fn domain_of(d: core.Doc) -> (core.Ptr, u64, Fluid) fails { ops.Error } {
+    let p = d.active()
+    let .Some(o) = d.main.objects.get(p) else { fail .Failed("Select a fluid domain") }
+    for i in 0..o.modifiers.len() {
+        let mod = o.modifiers[i]
+        if mod.type == "FLUID" && mod.show_viewport {
+            let f = mod.settings.open<Fluid>() catch { e => fail .Failed("$e") }
+            if f.fluid_type == .Domain { return (p, i, move f) }
+        }
+    }
+    fail .Failed("Select a mesh with a fluid domain")
+}
+
+priv fn FluidDomainSettings.mark(mut s: FluidDomainSettings, baked: bool, guides: bool, frame: i32) {
+    s.has_cache_baked_data = baked
+    s.has_cache_baked_noise = baked
+    s.has_cache_baked_particles = baked
+    s.has_cache_baked_mesh = baked
+    s.has_cache_baked_guide = guides
+    s.has_cache_baked_any = baked || guides
+    s.cache_frame_pause_data = frame
+}
+
+/// Step one frame at a time in the editor. The blocking operator runs the same job to completion.
+pub struct FluidJob {
+    object: core.Ptr,
+    modifier: str,
+    original: i32,
+    next: i32,
+    end: i32,
+    samples: Vec<(i32, Vec<u8>)> = [],
+    done: bool = false,
+}
+
+pub fn FluidJob.start(mut c: ops.Context) -> FluidJob fails { ops.Error } {
+    let (p, i, fluid) = domain_of(c.doc)?
+    let s = fluid.domain_settings
+    if s.cache_frame_end < s.cache_frame_start { fail .Failed("Invalid fluid cache range") }
+    if s.domain_type != .Gas { fail .Failed("Liquid baking is not supported yet") }
+    c.editor.values.retain { item => item.0 != PAUSE_FLUID }
+    c.update()
+    let name = c.doc.main.objects.at(p).modifiers[i].name.clone()
+    let job = FluidJob { object: p, modifier: name.clone(), original: c.doc.active_scene().frame_current, next: s.cache_frame_start, end: s.cache_frame_end }
+    let resume = core.SimulationCache {}
+    if s.cache_resumable && s.cache_frame_pause_data < s.cache_frame_end && c.graph.cache(p, name) is .Some(previous) && previous.baked && !previous.samples.is_empty() {
+        job.samples = previous.samples.clone()
+        let last = job.samples[job.samples.len() - 1]
+        resume.frame = last.0
+        resume.state = last.1.clone()
+        job.next = last.0 + 1
+    }
+    if !c.graph.set_cache(p, name, move resume) { fail .Failed("The fluid domain has not been evaluated") }
+    job
+}
+
+pub fn FluidJob.step(mut job: FluidJob, mut c: ops.Context) fails { ops.Error } {
+    if job.done { return }
+    let pause = c.editor.values.any({ item => item.0 == PAUSE_FLUID })
+    if !pause || job.samples.is_empty() {
+        set_time(mut c, job.next)
+        for problem in c.graph.problems(job.object) {
+            if problem.modifier == job.modifier { fail .Failed(problem.why.clone()) }
+        }
+        let .Some(cache) = c.graph.cache(job.object, job.modifier) else { fail .Failed("Fluid domain disappeared while baking") }
+        if cache.state.is_empty() || cache.frame != job.next { fail .Failed("Fluid solver did not produce frame ${job.next}") }
+        job.samples.push((job.next, cache.state.clone()))
+        if !pause && job.next < job.end { job.next += 1; return }
+    }
+    let last = job.samples[job.samples.len()-1].0
+    let .Some(i) = c.doc.main.objects.at(job.object).modifiers.find_index({ m => m.name == job.modifier && m.type == "FLUID" }) else { fail .Failed("Fluid modifier was removed") }
+    let o = c.doc.main.objects.edit(job.object)
+    let f = o[0].modifiers[i].settings.open<Fluid>() catch { e => fail .Failed("$e") }
+    f.domain_settings.mark(true, true, last)
+    o[0].modifiers[i].settings = core.Bag.of(f)
+    let baked = core.SimulationCache { baked: true, frame: last, samples: std.mem.take(mut job.samples) }
+    if !c.graph.set_cache(job.object, job.modifier, move baked) { fail .Failed("Cannot store fluid bake") }
+    c.editor.values.retain { item => item.0 != PAUSE_FLUID }
+    job.done = true
+    set_time(mut c, if pause { last } else { job.original })
+}
+
+priv fn free_fluid(mut c: ops.Context, all: bool) -> ops.Status fails { ops.Error } {
+    let (p, i, f) = domain_of(c.doc)?
+    let guides = !all && f.domain_settings.has_cache_baked_guide
+    f.domain_settings.mark(false, guides, 0)
+    let o = c.doc.main.objects.edit(p)
+    o[0].modifiers[i].settings = core.Bag.of(f)
+    let name = o[0].modifiers[i].name.clone()
+    let _ = c.graph.set_cache(p, name, core.SimulationCache {})
+    c.update()
+    .Finished
+}
+
+/// Bake the entire fluid simulation
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "fluid.bake_all", name: "Bake All")
+pub struct FluidBake {}
+impl ops.Operator for FluidBake {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let job = FluidJob.start(mut c)?
+        while !job.done { job.step(mut c)? }
+        .Finished
+    }
+}
+
+/// Release all baked fluid layers
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "fluid.free_all", name: "Free All")
+pub struct FluidFreeAll {}
+impl ops.Operator for FluidFreeAll {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } { free_fluid(mut c, true)? }
+}
+
+/// Release fluid data while keeping guides
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "fluid.free_data", name: "Free Data")
+pub struct FluidFreeData {}
+impl ops.Operator for FluidFreeData {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } { free_fluid(mut c, false)? }
+}
+
+/// Interrupt the running bake at the last complete frame
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "fluid.pause_bake", name: "Pause Bake")
+pub struct FluidPause {}
+impl ops.Operator for FluidPause {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let _ = domain_of(c.doc)?
+        c.editor.values.retain { item => item.0 != PAUSE_FLUID }
+        c.editor.values.push((PAUSE_FLUID, .Bool(true)))
+        .Finished
+    }
+}
