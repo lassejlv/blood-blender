@@ -78,6 +78,70 @@ static void bench_noise(const char *name, NoiseArgs args)
   });
 }
 
+/* Runs a whole node: the point is in slots 0 to 2 of the stack, x in slot 3 again as w, and the
+ * outputs go to the slots from 10 on. */
+constexpr SVMStackOffset W = 3, OUT = 10;
+
+static SVMInputFloat in(const float v)
+{
+  return {__float_as_uint(v)};
+}
+static SVMInputFloat3 in(const float x, const float y, const float z)
+{
+  return {in(x), in(y), in(z)};
+}
+template<typename Node, typename F>
+static void bench_node(const char *name, Node node, const int outputs, F f)
+{
+  node = opaque(node);
+  bench(name, [&](float x) {
+    float stack[32];
+    stack[0] = x;
+    stack[1] = x * 0.7f;
+    stack[2] = x * 1.3f;
+    stack[W] = x;
+    f(stack, node);
+    float sum = 0.0f;
+    for (int i = 0; i < outputs; i++) {
+      sum += stack[OUT + i];
+    }
+    return sum;
+  });
+}
+
+struct Voronoi {
+  uint dimensions = 3;
+  NodeVoronoiFeature feature = NODE_VORONOI_F1;
+  NodeVoronoiDistanceMetric metric = NODE_VORONOI_EUCLIDEAN;
+  float detail = 0.0f;
+  bool normalize = false;
+};
+static void bench_voronoi(const char *name, const Voronoi v)
+{
+  SVMNodeTexVoronoi n = {};
+  n.dimensions = v.dimensions;
+  n.feature = v.feature;
+  n.metric = v.metric;
+  n.w = {SVM_INPUT_STACK_OFFSET_MASK | W};
+  n.scale = in(5.0f);
+  n.detail = in(v.detail);
+  n.roughness = in(0.5f);
+  n.lacunarity = in(2.0f);
+  n.smoothness = in(1.0f);
+  n.exponent = in(0.5f);
+  n.randomness = in(1.0f);
+  n.normalize = v.normalize;
+  n.coord = 0;
+  n.distance_offset = OUT;
+  n.color_offset = OUT + 1;
+  n.position_offset = OUT + 4;
+  n.w_out_offset = OUT + 7;
+  n.radius_offset = OUT + 8;
+  bench_node(name, n, 9, [](float *stack, const SVMNodeTexVoronoi &node) {
+    svm_node_tex_voronoi<~uint64_t(0)>(stack, node);
+  });
+}
+
 int main()
 {
   bench("perlin_1d", [](float x) { return perlin_1d(x); });
@@ -90,4 +154,18 @@ int main()
   bench_noise("noise_fbm_4d", {4});
   bench_noise("noise_ridged_3d", {3, NODE_NOISE_RIDGED_MULTIFRACTAL, 1.0f});
   bench_noise("noise_color_3d", {.distortion = 0.5f, .color = true});
+  bench_voronoi("voronoi_f1_1d", {1});
+  bench_voronoi("voronoi_f1_2d", {2});
+  bench_voronoi("voronoi_f1_3d", {3});
+  bench_voronoi("voronoi_f1_4d", {4});
+  bench_voronoi("voronoi_f2_3d", {3, NODE_VORONOI_F2});
+  bench_voronoi("voronoi_smooth_2d", {2, NODE_VORONOI_SMOOTH_F1});
+  bench_voronoi("voronoi_smooth_3d", {3, NODE_VORONOI_SMOOTH_F1});
+  bench_voronoi("voronoi_smooth_4d", {4, NODE_VORONOI_SMOOTH_F1});
+  bench_voronoi("voronoi_edge_2d", {2, NODE_VORONOI_DISTANCE_TO_EDGE});
+  bench_voronoi("voronoi_edge_3d", {3, NODE_VORONOI_DISTANCE_TO_EDGE});
+  bench_voronoi("voronoi_radius_3d", {3, NODE_VORONOI_N_SPHERE_RADIUS});
+  bench_voronoi("voronoi_chebychev_3d", {3, NODE_VORONOI_F1, NODE_VORONOI_CHEBYCHEV});
+  bench_voronoi("voronoi_minkowski_3d", {3, NODE_VORONOI_F1, NODE_VORONOI_MINKOWSKI});
+  bench_voronoi("voronoi_fractal_3d", {.detail = 2.5f, .normalize = true});
 }
