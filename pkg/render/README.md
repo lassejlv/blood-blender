@@ -1,6 +1,12 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Rendering
 
+## Orrery: an operator-only scene
+
+From a fresh startup scene, run `out/blood-blender script pkg/render/examples/orrery.jsonl`. The same lines are operator calls for MCP. The last one writes `orrery.png` in the current directory at 1280×800 and 96 samples. For a draft, set `render.resolution_percentage` to 25 and `samples` to 4. For the reference, run `blender -b --python-exit-code 1 -P pkg/render/tools/orrery.py -- orrery-cycles.png`. The Blender script reads the same commands, not the Blood render.
+
+`data.new_shader` creates a reusable `NodeTree`. Give each node a name and a Blender `type`, optional `inputs` and `outputs` keyed by socket identifier, and `settings` for properties like `distribution`. Each link is `[source, output, destination, input]`. `data.new` or `data.set` binds the result with `"node_tree":"NodeTree/Name"` on a material, world or light. For a new mesh use `object.material_slot_add`, then set `material_slots[0].link` to `OBJECT` and `material_slots[0].material` to `Material/Name`. The authoring operator checks node and socket identifiers before inserting the tree. Shading options and external image names are resolved at render time.
+
 ## Window and MCP
 
 Call `render.register(mut registry)` once before constructing `ops.Session`. With an active camera, `session.run(ops.Call { id: "render.render" })` renders the active view layer at its document resolution. Use `run_with_files` for `images` (paths matching the Image Texture nodes) or `write_still: true` plus `filepath`. `render.result(context)` borrows a `core.Value` with `width`, `height`, `samples`, `mime_type` and base64 `data`. `render.result_png(context)` returns the PNG bytes. Render Result is editor state, not a change to the document or undo stack.
@@ -8,6 +14,8 @@ Call `render.register(mut registry)` once before constructing `ops.Session`. Wit
 For interactive rendering use `render.Job.start(mut context, request, move images)` under `std.tasks.PoolTasks`, then `job.step(1)` between events. `job.progress()` reports samples, total, fraction and state. `job.preview()` gives bottom-up RGBA8, `job.image()` gives scene-linear RGBA, and `job.cancel()` stops further sampling. `job.publish(mut context)` replaces the last Render Result only on success. The synchronous operator uses Blood's deterministic scheduler because the registry accepts only service-free functions.
 
 `prepare` updates the dependency graph and snapshots evaluated meshes, material slots, parenting, camera, lights and world. This is a still-frame operator. It does not yet gather motion steps, collection instances or curves from the document. Cycles options absent from the document are operator properties. Default: 16 samples, blue noise, Standard display. The working limit is 16 megapixels. `tools/document.py` builds the Blender reference for the operator test.
+
+`render.render` accepts Cycles bounce limits, `blur_glossy`, sample clamps, `pixel_filter_type`, `filter_width`, `film_exposure`, glass transparency and fast GI. `film_exposure` scales the linear film; `exposure` is a display adjustment in stops. Glass transparency also needs `render.film_transparent` on the scene. Use `world` for `sampling_method` (`NONE`, `AUTOMATIC`, or `MANUAL`), `sample_map_resolution`, `use_shadows` and `max_bounces`. The default is a manual 512-wide map. Set `lights` by light data name, e.g. `{"Point":{"max_bounces":0,"use_multiple_importance_sampling":false},"Area":{"is_portal":true}}`. These options apply to one render, not the document.
 
 `Render.passes` takes view-layer property names such as `use_pass_normal` and `use_pass_z`. `Job.read_pass` returns the matching bottom-up float buffer. Published `render.result.passes` uses Blender's pass names, with `channels` and base64 little-endian f32 `data` per entry. Layer sample counts can override the scene limit, be bounded by it, or be ignored. `render.swap_dimensions` swaps X and Y. The generated registry picks up both operators through `tools/wire/wire`.
 
