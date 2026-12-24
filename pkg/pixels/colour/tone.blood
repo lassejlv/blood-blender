@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND BSD-3-Clause
+// The tonal grading controls: blacks, shadows, midtones, highlights, whites and S-contrast.
+// Ported from OpenColorIO 2.5.0: src/OpenColorIO/ops/gradingtone/GradingTone.cpp,
+// GradingToneOpData.cpp, GradingToneOpCPU.cpp. Copyright Contributors to the OpenColorIO Project.
+
+namespace pixels.colour
+
+/// One control: red, green, blue and master, where it starts (or its centre) and how wide it is
+/// (or its pivot).
+@derive(Copy)
+pub struct Zone { v: [f64; 4], start: f64, width: f64 }
+
+@derive(Copy)
+pub struct Tone { style: Style, inverse: bool, blacks: Zone, shadows: Zone, midtones: Zone, highlights: Zone, whites: Zone, contrast: f64 }
+
+priv fn zone(start: f64, width: f64) -> Zone { Zone { v: [1.0; 4], start, width } }
+
+pub fn Tone.new(style: Style) -> Tone {
+    let t = Tone {
+        style, inverse: false, blacks: zone(0.4, 0.4), shadows: zone(0.5, 0.0), midtones: zone(0.4, 0.6),
+        highlights: zone(0.3, 1.0), whites: zone(0.4, 0.5), contrast: 1.0,
+    }
+    if style == .Linear {
+        t.blacks = zone(0.0, 4.0)
+        t.shadows = zone(2.0, -7.0)
+        t.midtones = zone(0.0, 8.0)
+        t.highlights = zone(-2.0, 9.0)
+        t.whites = zone(0.0, 8.0)
+    }
+    if style == .Video {
+        t.shadows = zone(0.6, 0.0)
+        t.midtones = zone(0.4, 0.7)
+        t.highlights = zone(0.2, 1.0)
+        t.whites = zone(0.5, 0.5)
+    }
+    t
+}
+
+priv fn within(z: Zone, low: f64, high: f64) -> bool {
+    for v in z.v { if !(v >= low - 1.0e-6 && v <= high + 1.0e-6) { return false } }
+    true
+}
+
+pub fn Tone.validate(t: Tone) fails { Error } {
+    let e = 1.0e-6
+    if !within(t.blacks, 0.1, 1.9) || !within(t.midtones, 0.1, 1.9) || !within(t.whites, 0.1, 1.9) {
+        fail .BadParameter("grading blacks, midtones or whites outside 0.1 to 1.9")
+    }
+    if !(t.blacks.width >= 0.01 - e && t.midtones.width >= 0.01 - e && t.whites.width >= 0.01 - e) {
+        fail .BadParameter("a grading width below 0.01")
+    }
+    if !within(t.shadows, 0.2, 1.8) || !within(t.highlights, 0.2, 1.8) {
+        fail .BadParameter("grading shadows or highlights outside 0.2 to 1.8")
+    }
+    if !(t.shadows.start >= t.shadows.width + 0.01 - e) { fail .BadParameter("grading shadows that start below their pivot") }
+    if !(t.highlights.start <= t.highlights.width - 0.01 + e) { fail .BadParameter("grading highlights that start above their pivot") }
+    if !(t.contrast >= 0.01 - e && t.contrast <= 1.99 - e) { fail .BadParameter("a grading S-contrast outside 0.01 to 1.99") }
+}
+
+pub fn Tone.is_identity(t: Tone) -> bool {
+    all4(t.blacks.v, 1.0) && all4(t.shadows.v, 1.0) && all4(t.midtones.v, 1.0) && all4(t.highlights.v, 1.0)
+        && all4(t.whites.v, 1.0) && t.contrast == 1.0
+}
+
+priv fn same_zone(a: Zone, b: Zone) -> bool { same4(a.v, b.v) && a.start == b.start && a.width == b.width }
+
+pub fn Tone.is_inverse(a: Tone, b: Tone) -> bool {
+    a.style == b.style && a.inverse != b.inverse && same_zone(a.blacks, b.blacks) && same_zone(a.shadows, b.shadows)
+        && same_zone(a.midtones, b.midtones) && same_zone(a.highlights, b.highlights) && same_zone(a.whites, b.whites)
+        && a.contrast == b.contrast
+}
+
+/// Up to six knots of a curve, with values and slopes there. `gain` belongs to blacks and whites.
+@derive(Copy)
+struct Knots { on: bool, val: f32, x: [f32; 6], y: [f32; 6], m: [f32; 6], gain: f32 }
+
+priv fn no_knots(val: f32) -> Knots { Knots { on: false, val, x: [0.0; 6], y: [0.0; 6], m: [0.0; 6], gain: 0.0 } }
+
+struct ToneStep {
+    linear: bool,
+    inverse: bool,
+    bypass: bool,
+    mids: [Knots; 4],
+    /// Index 0 is highlights, 1 shadows; then the channel.
+    hs: [[Knots; 4]; 2],
+    /// Index 0 is whites, 1 blacks; then the channel.
+    wb: [[Knots; 4]; 2],
+    contrast: f32,
+    pivot: f32,
+    /// The upper and the lower part of the S.
+    s: [Knots; 2],
+}
+
+priv fn faux_cubic(t: f64, x0: f64, x2: f64, y0: f64, y2: f64, m0: f64, m2: f64, x1: f64) -> f64 {
+    let y1 = (0.5 / ((x2 - x1) + (x1 - x0))) * ((2.0 * y0 + m0 * (x1 - x0)) * (x2 - x1) + (2.0 * y2 - m2 * (x2 - x1)) * (x1 - x0))
+    let tl = (t - x0) / (x1 - x0)
+    let tr = (t - x1) / (x2 - x1)
+    let fl = y0 * (1.0 - tl * tl) + y1 * tl * tl + m0 * (1.0 - tl) * tl * (x1 - x0)
+    let fr = y1 * (1.0 - tr) * (1.0 - tr) + y2 * (2.0 - tr) * tr + m2 * (tr - 1.0) * tr * (x2 - x1)
+    if t > x2 { return y2 + (t - x2) * m2 }
+    if t < x0 { return y0 + (t - x0) * m0 }
+    if t < x1 { fl } else { fr }
+}
+
+priv fn faux_cubic_inverse(t: f64, x0: f64, x2: f64, y0: f64, y2: f64, m0: f64, m2: f64, x1: f64) -> f64 {
+    let y1 = (0.5 / ((x2 - x1) + (x1 - x0))) * ((2.0 * y0 + m0 * (x1 - x0)) * (x2 - x1) + (2.0 * y2 - m2 * (x2 - x1)) * (x1 - x0))
+    let cl = y0 - t
+    let bl = m0 * (x1 - x0)
+    let al = y1 - y0 - m0 * (x1 - x0)
+    let dl = (bl * bl - 4.0 * al * cl).sqrt()
+    let outl = (2.0 * cl) / (-dl - bl) * (x1 - x0) + x0
+    let cr = y1 - t
+    let br = 2.0 * y2 - 2.0 * y1 - m2 * (x2 - x1)
+    let ar = y1 - y2 + m2 * (x2 - x1)
+    let dr = (br * br - 4.0 * ar * cr).sqrt()
+    let outr = (2.0 * cr) / (-dr - br) * (x2 - x1) + x1
+    if t > y2 { return x2 + (t - y2) / m2 }
+    if t < y0 { return x0 + (t - y0) / m0 }
+    if t < y1 { outl } else { outr }
+}
+
+priv fn at_least_f64(v: f64) -> f64 { if v < 0.01 { 0.01 } else { v } }
+
+priv fn highlight_at(t: f64, start: f64, pivot: f64, value: f64) -> f64 {
+    let x1 = start + (pivot - start) * 0.5
+    let v = 2.0 - value
+    if v <= 1.0 { faux_cubic(t, start, pivot, start, pivot, 1.0, at_least_f64(v), x1) }
+    else { faux_cubic_inverse(t, start, pivot, start, pivot, 1.0, at_least_f64(2.0 - v), x1) }
+}
+
+priv fn shadow_at(t: f64, start: f64, pivot: f64, v: f64) -> f64 {
+    let x1 = start + (pivot - start) * 0.5
+    if v <= 1.0 { faux_cubic(t, start, pivot, start, pivot, at_least_f64(v), 1.0, x1) }
+    else { faux_cubic_inverse(t, start, pivot, start, pivot, at_least_f64(2.0 - v), 1.0, x1) }
+}
+
+priv fn floor01(v: f32) -> f32 { std.f32.max(0.01, v) }
+
+priv fn mid_knots(z: Zone, channel: u64, top: f32, bottom: f32) -> Knots {
+    let adjust = clamp_low_first(z.v[channel].to_f32(), 0.01, 1.99)
+    let k = no_knots(adjust)
+    if adjust == 1.0 { return k }
+    k.on = true
+    let halo: f32 = 0.4
+    let x0 = bottom
+    let x5 = top
+    let width = clamp_low_first(z.width.to_f32(), 0.01, (x5 - x0) * 0.95)
+    let center = clamp_low_first(z.start.to_f32(), x0 + width * 0.51, x5 - width * 0.51)
+    let x1 = center - width * 0.5
+    let x4 = x1 + width
+    let x2 = x1 + (x4 - x1) * 0.25
+    let x3 = x1 + (x4 - x1) * 0.75
+    let least: f32 = 0.1
+    let mid = (adjust - 1.0) * (1.0 - least)
+    let m0: f32 = 1.0
+    let m5: f32 = 1.0
+    let m2 = 1.0 + mid
+    let m3 = 1.0 - mid
+    let m1 = 1.0 + mid * halo
+    let m4 = 1.0 - mid * halo
+    if center <= (x5 + x0) * 0.5 {
+        let area = (x1 - x0) * (m1 - m0) * 0.5 + (x2 - x1) * ((m1 - m0) + (m2 - m1) * 0.5) + (center - x2) * (m2 - m0) * 0.5
+        m4 = (-0.5 * (x5 - x4) * m5 + (x4 - x3) * (0.5 * m3 - m5) + (x3 - center) * (m3 - m5) * 0.5 + area) / (-0.5 * (x5 - x3))
+    } else {
+        let area = (x5 - x4) * (m4 - m5) * 0.5 + (x4 - x3) * ((m4 - m5) + (m3 - m4) * 0.5) + (x3 - center) * (m3 - m5) * 0.5
+        m1 = (-0.5 * (x1 - x0) * m0 + (x2 - x1) * (0.5 * m2 - m0) + (center - x2) * (m2 - m0) * 0.5 + area) / (-0.5 * (x2 - x0))
+    }
+    let y0 = x0
+    let y1 = y0 + (m0 + m1) * (x1 - x0) * 0.5
+    let y2 = y1 + (m1 + m2) * (x2 - x1) * 0.5
+    let y3 = y2 + (m2 + m3) * (x3 - x2) * 0.5
+    let y4 = y3 + (m3 + m4) * (x4 - x3) * 0.5
+    let y5 = y4 + (m4 + m5) * (x5 - x4) * 0.5
+    k.x = [x0, x1, x2, x3, x4, x5]
+    k.y = [y0, y1, y2, y3, y4, y5]
+    k.m = [m0, m1, m2, m3, m4, m5]
+    k
+}
+
+priv fn hs_knots(z: Zone, channel: u64, is_shadow: bool, start: f32, pivot: f32) -> Knots {
+    let val = z.v[channel].to_f32()
+    if !is_shadow { val = 2.0 - val }
+    let k = no_knots(val)
+    if val == 1.0 { return k }
+    k.on = true
+    let x0 = if is_shadow { pivot } else { start }
+    let x2 = if is_shadow { start } else { pivot }
+    let y0 = x0
+    let y2 = x2
+    let x1 = x0 + (x2 - x0) * 0.5
+    let slope = floor01(if val < 1.0 { val } else { 2.0 - val })
+    let m0: f32 = if is_shadow { slope } else { 1.0 }
+    let m2: f32 = if is_shadow { 1.0 } else { slope }
+    let whole = if val < 1.0 { x2 - x0 } else { (x2 - x1) + (x1 - x0) }
+    let y1 = (0.5 / whole) * ((2.0 * y0 + m0 * (x1 - x0)) * (x2 - x1) + (2.0 * y2 - m2 * (x2 - x1)) * (x1 - x0))
+    k.x = [x0, x1, x2, 0.0, 0.0, 0.0]
+    k.y = [y0, y1, y2, 0.0, 0.0, 0.0]
+    k.m = [m0, 0.0, m2, 0.0, 0.0, 0.0]
+    k
+}
+
+priv fn wb_knots(z: Zone, channel: u64, is_black: bool, start: f32, width: f32) -> Knots {
+    let val = z.v[channel].to_f32()
+    let test = if is_black { 2.0 - val } else { val }
+    let k = no_knots(test)
+    k.on = test != 1.0
+    if !k.on { return k }
+    let x0 = if is_black { start - width } else { start }
+    let x1 = if is_black { start } else { x0 + width }
+    let y0: f32 = 0.0
+    let y1: f32 = 0.0
+    let m0: f32 = 1.0
+    let m1: f32 = 1.0
+    if is_black {
+        m0 = floor01(if test < 1.0 { 2.0 - val } else { val })
+        y1 = x1
+        y0 = y1 - (m0 + m1) * (x1 - x0) * 0.5
+    } else {
+        m1 = floor01(if test < 1.0 { val } else { 2.0 - val })
+        y0 = x0
+        if test < 1.0 { y1 = y0 + (m0 + m1) * (x1 - x0) * 0.5 }
+    }
+    k.gain = (m0 + m1) * 0.5
+    k.x = [x0, x1, 0.0, 0.0, 0.0, 0.0]
+    k.y = [y0, y1, 0.0, 0.0, 0.0, 0.0]
+    k.m = [m0, m1, 0.0, 0.0, 0.0, 0.0]
+    k
+}
+
+priv fn contrast_slope(c: f32) -> f32 {
+    if c > 1.0 { 1.0 / (1.8125 - 0.8125 * std.f32.min(c, 1.99)) } else { 0.28125 + 0.71875 * std.f32.max(c, 0.01) }
+}
+
+priv fn s_knots(contrast: f32, top: f32, bottom: f32, pivot: f32) -> [Knots; 2] {
+    let up = no_knots(contrast)
+    let down = no_knots(contrast)
+    {
+        let x3 = top
+        let y3 = top
+        let y0 = pivot + (y3 - pivot) * 0.25
+        let m0 = contrast
+        let x0 = pivot + (y0 - pivot) / m0
+        let least = (x3 - x0) * 0.3
+        let m3 = 1.0 / m0
+        let center = (y3 - y0 - m3 * x3 + m0 * x0) / (m0 - m3)
+        let x1 = x0
+        let x2 = 2.0 * center - x1
+        if x2 > x3 {
+            x2 = x3
+            x1 = 2.0 * center - x2
+        } else if (x2 - x1) < least {
+            x2 = x1 + least
+            let c = (x2 + x1) * 0.5
+            m3 = (y3 - y0 + m0 * x0 - c * m0) / (x3 - c)
+        }
+        let y1 = y0
+        let y2 = y1 + (m0 + m3) * (x2 - x1) * 0.5
+        up.x = [x0, x1, x2, x3, 0.0, 0.0]
+        up.y = [y0, y1, y2, y3, 0.0, 0.0]
+        up.m = [m0, 0.0, 0.0, m3, 0.0, 0.0]
+    }
+    {
+        let x0 = bottom
+        let y0 = bottom
+        let y3 = pivot - (pivot - y0) * 0.25
+        let m3 = contrast
+        let x3 = pivot - (pivot - y3) / m3
+        let least = (x3 - x0) * 0.3
+        let m0 = 1.0 / m3
+        let center = (y3 - y0 - m3 * x3 + m0 * x0) / (m0 - m3)
+        let x2 = x3
+        let x1 = 2.0 * center - x2
+        if x1 < x0 {
+            x1 = x0
+            x2 = 2.0 * center - x1
+        } else if (x2 - x1) < least {
+            x1 = x2 - least
+            let c = (x2 + x1) * 0.5
+            m0 = (y3 - y0 - m3 * x3 + c * m3) / (c - x0)
+        }
+        let y2 = y3
+        let y1 = y2 - (m0 + m3) * (x2 - x1) * 0.5
+        down.x = [x0, x1, x2, x3, 0.0, 0.0]
+        down.y = [y0, y1, y2, y3, 0.0, 0.0]
+        down.m = [m0, 0.0, 0.0, m3, 0.0, 0.0]
+    }
+    [up, down]
+}
+
+priv fn tone_step(t: Tone) -> ToneStep {
+    let none = no_knots(1.0)
+    let s = ToneStep {
+        linear: t.style == .Linear, inverse: t.inverse, bypass: t.is_identity(), mids: [none; 4],
+        hs: [[none; 4]; 2], wb: [[none; 4]; 2], contrast: t.contrast.to_f32(), pivot: 0.4, s: [none; 2],
+    }
+    if s.bypass { return s }
+    let top: f32 = 1.0
+    let top_s: f32 = 1.0
+    let bottom: f32 = 0.0
+    if s.linear {
+        top = 7.5
+        top_s = 6.5
+        bottom = -5.5
+        s.pivot = 0.0
+    }
+    let h = t.highlights
+    let h_start = if h.start > h.width - 0.01 { h.width - 0.01 } else { h.start }
+    let w_start = highlight_at(t.whites.start, h_start, h.width, h.v[3])
+    let w_end = highlight_at(t.whites.start + t.whites.width, h_start, h.width, h.v[3])
+    let d = t.shadows
+    let d_start = if d.start < d.width + 0.01 { d.width + 0.01 } else { d.start }
+    let b_start = shadow_at(t.blacks.start, d.width, d_start, d.v[3])
+    let b_end = shadow_at(t.blacks.start - t.blacks.width, d.width, d_start, d.v[3])
+    for c in 0u64..4 {
+        s.mids[c] = mid_knots(t.midtones, c, top, bottom)
+        s.hs[0][c] = hs_knots(h, c, false, h_start.to_f32(), h.width.to_f32())
+        s.hs[1][c] = hs_knots(d, c, true, d_start.to_f32(), d.width.to_f32())
+        s.wb[0][c] = wb_knots(t.whites, c, false, w_start.to_f32(), (w_end - w_start).to_f32())
+        s.wb[1][c] = wb_knots(t.blacks, c, true, b_start.to_f32(), (b_start - b_end).to_f32())
+    }
+    if s.contrast != 1.0 { s.s = s_knots(contrast_slope(s.contrast), top_s, bottom, s.pivot) }
+    s
+}
+
+/// The value of a segment whose slope runs from `m0` to `m1`.
+@inline(always)
+priv fn segment(t: f32, x0: f32, x1: f32, y0: f32, m0: f32, m1: f32) -> f32 {
+    let u = (t - x0) / (x1 - x0)
+    u * (x1 - x0) * (u * 0.5 * (m1 - m0) + m0) + y0
+}
+
+@inline(never)
+priv fn mids_forward(mut c: [f32; 256], k: Knots, master: bool) {
+    let x = k.x
+    let y = k.y
+    let m = k.m
+    for i in 0..TILE {
+        let t = c[i]
+        let f0 = segment(t, x[0], x[1], y[0], m[0], m[1])
+        let f1 = segment(t, x[1], x[2], y[1], m[1], m[2])
+        let f2 = segment(t, x[2], x[3], y[2], m[2], m[3])
+        let f3 = segment(t, x[3], x[4], y[3], m[3], m[4])
+        let f4 = segment(t, x[4], x[5], y[4], m[4], m[5])
+        let below = y[0] + (t - x[0]) * m[0]
+        let above = y[5] + (t - x[5]) * m[5]
+        let r = if t < x[1] { f0 } else { f1 }
+        if master {
+            r = if t < x[2] { r } else { f2 }
+            r = if t < x[3] { r } else { f3 }
+            r = if t < x[4] { r } else { f4 }
+            r = if t < x[0] { below } else { r }
+            r = if t < x[5] { r } else { above }
+        } else {
+            r = if t > x[2] { f2 } else { r }
+            r = if t > x[3] { f3 } else { r }
+            r = if t > x[4] { f4 } else { r }
+            r = if t < x[0] { below } else { r }
+            r = if t > x[5] { above } else { r }
+        }
+        c[i] = r
+    }
+}
+
+@inline(always)
+priv fn segment_inverse(t: f32, x0: f32, x1: f32, y0: f32, m0: f32, m1: f32) -> f32 {
+    let c = y0 - t
+    let b = m0 * (x1 - x0)
+    let a = 0.5 * (m1 - m0) * (x1 - x0)
+    let d = (b * b - 4.0 * a * c).sqrt()
+    (2.0 * c) / (-d - b) * (x1 - x0) + x0
+}
+
+@inline(never)
+priv fn mids_inverse(mut c: [f32; 256], k: Knots, master: bool) {
+    let x = k.x
+    let y = k.y
+    let m = k.m
+    for i in 0..TILE {
+        let t = c[i]
+        let below = x[0] + (t - y[0]) / m[0]
+        // OpenColorIO continues a single channel above the top with the line from the bottom.
+        let above = if master { x[5] + (t - y[5]) / m[5] } else { below }
+        let r = segment_inverse(t, x[0], x[1], y[0], m[0], m[1])
+        r = if t < y[1] { r } else { segment_inverse(t, x[1], x[2], y[1], m[1], m[2]) }
+        r = if t < y[2] { r } else { segment_inverse(t, x[2], x[3], y[2], m[2], m[3]) }
+        r = if t < y[3] { r } else { segment_inverse(t, x[3], x[4], y[3], m[3], m[4]) }
+        r = if t < y[4] { r } else { segment_inverse(t, x[4], x[5], y[4], m[4], m[5]) }
+        r = if t < y[0] { below } else { r }
+        c[i] = if t < y[5] { r } else { above }
+    }
+}
+
+@inline(never)
+priv fn hs_forward(mut c: [f32; 256], k: Knots) {
+    let x0 = k.x[0]
+    let x1 = k.x[1]
+    let x2 = k.x[2]
+    let y0 = k.y[0]
+    let y1 = k.y[1]
+    let y2 = k.y[2]
+    let m0 = k.m[0]
+    let m2 = k.m[2]
+    for i in 0..TILE {
+        let t = c[i]
+        let l = (t - x0) / (x1 - x0)
+        let r = (t - x1) / (x2 - x1)
+        let fl = y0 * (1.0 - l * l) + y1 * l * l + m0 * (1.0 - l) * l * (x1 - x0)
+        let fr = y1 * (1.0 - r) * (1.0 - r) + y2 * (2.0 - r) * r + m2 * (r - 1.0) * r * (x2 - x1)
+        let v = if t < x1 { fl } else { fr }
+        v = if t < x0 { (t - x0) * m0 + y0 } else { v }
+        c[i] = if t < x2 { v } else { (t - x2) * m2 + y2 }
+    }
+}
+
+@inline(never)
+priv fn hs_inverse(mut c: [f32; 256], k: Knots) {
+    let x0 = k.x[0]
+    let x1 = k.x[1]
+    let x2 = k.x[2]
+    let y0 = k.y[0]
+    let y1 = k.y[1]
+    let y2 = k.y[2]
+    let m0 = k.m[0]
+    let m2 = k.m[2]
+    let bl = m0 * (x1 - x0)
+    let al = y1 - y0 - m0 * (x1 - x0)
+    let br = 2.0 * y2 - 2.0 * y1 - m2 * (x2 - x1)
+    let ar = y1 - y2 + m2 * (x2 - x1)
+    for i in 0..TILE {
+        let t = c[i]
+        let cl = y0 - t
+        let dl = (bl * bl - 4.0 * al * cl).sqrt()
+        let outl = (-2.0 * cl) / (dl + bl) * (x1 - x0) + x0
+        let cr = y1 - t
+        let dr = (br * br - 4.0 * ar * cr).sqrt()
+        let outr = (-2.0 * cr) / (dr + br) * (x2 - x1) + x1
+        let v = if t < y1 { outl } else { outr }
+        v = if t < y0 { (t - y0) / m0 + x0 } else { v }
+        c[i] = if t < y2 { v } else { (t - y2) / m2 + x2 }
+    }
+}
+
+/// The parabola that continues the whites above their upper knot: its three coefficients.
+priv fn white_tail(k: Knots) -> (f32, f32, f32) {
+    let x0 = k.x[0]
+    let x1 = k.x[1]
+    let m0 = k.m[0]
+    let m1 = k.m[1]
+    let top = (x1 - x0) / k.gain + x0
+    let xd = x0 + (x1 - x0) * 0.99
+    let md = m0 + (xd - x0) * (m1 - m0) / (x1 - x0)
+    md = 1.0 / md
+    let a = 0.5 * (1.0 / m1 - md) / (x1 - xd)
+    let b = 1.0 / m1 - 2.0 * a * x1
+    let c = top - b * x1 - a * x1 * x1
+    (a, b, c)
+}
+
+@inline(never)
+priv fn wb_forward(mut c: [f32; 256], k: Knots, is_black: bool) {
+    let x0 = k.x[0]
+    let x1 = k.x[1]
+    let y0 = k.y[0]
+    let y1 = k.y[1]
+    let m0 = k.m[0]
+    let m1 = k.m[1]
+    let gain = k.gain
+    if k.val < 1.0 {
+        for i in 0..TILE {
+            let t = c[i]
+            let v = segment(t, x0, x1, y0, m0, m1)
+            v = if t < x0 { y0 + (t - x0) * m0 } else { v }
+            c[i] = if t < x1 { v } else { y1 + (t - x1) * m1 }
+        }
+        return
+    }
+    let a = 0.5 * (m1 - m0) * (x1 - x0)
+    let b = m0 * (x1 - x0)
+    let (aa, bb, cc) = if is_black { (0.0, 0.0, 0.0) } else { white_tail(k) }
+    for i in 0..TILE {
+        let t = if is_black { (c[i] - x1) * gain + x1 } else { (c[i] - x0) * gain + x0 }
+        let q = y0 - t
+        let d = (b * b - 4.0 * a * q).sqrt()
+        let v = (-2.0 * q) / (d + b) * (x1 - x0) + x0
+        v = if t < y0 { x0 + (t - y0) / m0 } else { v }
+        if is_black {
+            v = if t < y1 { v } else { x1 + (t - y1) / m1 }
+            c[i] = (v - x1) / gain + x1
+        } else {
+            v = (v - x0) / gain + x0
+            let u = (t - x0) / gain + x0
+            c[i] = if u < x1 { v } else { (aa * u + bb) * u + cc }
+        }
+    }
+}
+
+@inline(never)
+priv fn wb_inverse(mut c: [f32; 256], k: Knots, is_black: bool) {
+    let x0 = k.x[0]
+    let x1 = k.x[1]
+    let y0 = k.y[0]
+    let y1 = k.y[1]
+    let m0 = k.m[0]
+    let m1 = k.m[1]
+    let gain = k.gain
+    if k.val < 1.0 {
+        let a = 0.5 * (m1 - m0) * (x1 - x0)
+        let b = m0 * (x1 - x0)
+        for i in 0..TILE {
+            let t = c[i]
+            let q = y0 - t
+            let d = (b * b - 4.0 * a * q).sqrt()
+            let v = (-2.0 * q) / (d + b) * (x1 - x0) + x0
+            v = if t < y0 { x0 + (t - y0) / m0 } else { v }
+            c[i] = if t < y1 { v } else { x1 + (t - y1) / m1 }
+        }
+        return
+    }
+    let (aa, bb, cc) = if is_black { (0.0, 0.0, 0.0) } else { white_tail(k) }
+    let limit = (aa * x1 + bb) * x1 + cc
+    for i in 0..TILE {
+        let t = if is_black { (c[i] - x1) * gain + x1 } else { (c[i] - x0) * gain + x0 }
+        let v = segment(t, x0, x1, y0, m0, m1)
+        v = if t < x0 { y0 + (t - x0) * m0 } else { v }
+        if is_black {
+            v = if t < x1 { v } else { y1 + (t - x1) * m1 }
+            c[i] = (v - x1) / gain + x1
+        } else {
+            v = (v - x0) / gain + x0
+            let u = (t - x0) / gain + x0
+            let q = cc - u
+            let d = (bb * bb - 4.0 * aa * q).sqrt()
+            c[i] = if u < limit { v } else { (-2.0 * q) / (d + bb) }
+        }
+    }
+}
+
+@inline(never)
+priv fn s_forward(mut c: [f32; 256], up: Knots, down: Knots, contrast: f32, pivot: f32) {
+    for i in 0..TILE {
+        let t = c[i]
+        let v = (t - pivot) * contrast + pivot
+        let r = segment(t, up.x[1], up.x[2], up.y[1], up.m[0], up.m[3])
+        v = if t < up.x[1] { v } else { r }
+        v = if t < up.x[2] { v } else { up.y[2] + (t - up.x[2]) * up.m[3] }
+        let l = segment(t, down.x[1], down.x[2], down.y[1], down.m[0], down.m[3])
+        v = if t < down.x[2] { l } else { v }
+        c[i] = if t < down.x[1] { down.y[1] + (t - down.x[1]) * down.m[0] } else { v }
+    }
+}
+
+@inline(always)
+priv fn s_root(t: f32, k: Knots) -> f32 {
+    let w = k.x[2] - k.x[1]
+    let b = k.m[0] * w
+    let a = (k.m[3] - k.m[0]) * 0.5 * w
+    let q = k.y[1] - t
+    let d = (b * b - 4.0 * a * q).sqrt()
+    w * (-2.0 * q) / (d + b) + k.x[1]
+}
+
+@inline(never)
+priv fn s_inverse(mut c: [f32; 256], up: Knots, down: Knots, contrast: f32, pivot: f32) {
+    for i in 0..TILE {
+        let t = c[i]
+        let v = (t - pivot) / contrast + pivot
+        v = if t < up.y[1] { v } else { s_root(t, up) }
+        v = if t < up.y[2] { v } else { up.x[2] + (t - up.y[2]) / up.m[3] }
+        v = if t < down.y[2] { s_root(t, down) } else { v }
+        c[i] = if t < down.y[1] { down.x[1] + (t - down.y[1]) / down.m[0] } else { v }
+    }
+}
+
+const LIN_BREAK: f32 = 0.004_131_837_473_948_394_6
+const LIN_SHIFT: f32 = -0.000_157_849_851_665_374
+const LIN_GAIN: f32 = 363.034_608_563
+
+@inline(never)
+priv fn tone_to_log(mut c: [f32; 256]) {
+    let k = 1.0 / (0.18 + LIN_SHIFT)
+    for i in 0..TILE {
+        let x = c[i]
+        let line = x * LIN_GAIN + -7.0
+        let curve = fast_log2((x + LIN_SHIFT) * k)
+        c[i] = if x > LIN_BREAK { curve } else { line }
+    }
+}
+
+@inline(never)
+priv fn tone_to_linear(mut c: [f32; 256]) {
+    let g: f32 = 1.0 / LIN_GAIN
+    let k: f32 = LIN_SHIFT + 0.18
+    for i in 0..TILE {
+        let x = c[i]
+        let line = (x - -7.0) * g
+        let curve = fast_pow(2.0, x) * k - LIN_SHIFT
+        c[i] = if x > -5.5 { curve } else { line }
+    }
+}
+
+/// One channel through every control that is not neutral: its own values and the master's.
+priv fn tone_channel(s: ToneStep, mut c: [f32; 256], n: u64) {
+    if s.linear { tone_to_log(mut c) }
+    if !s.inverse {
+        if s.mids[n].on { mids_forward(mut c, s.mids[n], false) }
+        if s.mids[3].on { mids_forward(mut c, s.mids[3], true) }
+        for z in 0u64..2 {
+            for i in [n, 3] {
+                let k = s.hs[z][i]
+                if k.on { if k.val < 1.0 { hs_forward(mut c, k) } else { hs_inverse(mut c, k) } }
+            }
+            for i in [n, 3] { if s.wb[z][i].on { wb_forward(mut c, s.wb[z][i], z == 1) } }
+        }
+        if s.contrast != 1.0 { s_forward(mut c, s.s[0], s.s[1], contrast_slope(s.contrast), s.pivot) }
+    } else {
+        if s.contrast != 1.0 { s_inverse(mut c, s.s[0], s.s[1], contrast_slope(s.contrast), s.pivot) }
+        for y in 0u64..2 {
+            let z = 1 - y
+            for i in [3, n] { if s.wb[z][i].on { wb_inverse(mut c, s.wb[z][i], z == 1) } }
+            for i in [3, n] {
+                let k = s.hs[z][i]
+                if k.on { if k.val < 1.0 { hs_inverse(mut c, k) } else { hs_forward(mut c, k) } }
+            }
+        }
+        if s.mids[3].on { mids_inverse(mut c, s.mids[3], true) }
+        if s.mids[n].on { mids_inverse(mut c, s.mids[n], false) }
+    }
+    if s.linear { tone_to_linear(mut c) }
+    for i in 0..TILE { c[i] = if 65504.0 < c[i] { 65504.0 } else { c[i] } }
+}
+
+priv fn run_tone(s: ToneStep, mut t: Tile) {
+    if s.bypass { return }
+    tone_channel(s, mut t.r, 0)
+    tone_channel(s, mut t.g, 1)
+    tone_channel(s, mut t.b, 2)
+    // The linear style takes alpha to the logarithm and back as well.
+    if s.linear { tone_to_log(mut t.a); tone_to_linear(mut t.a) }
+}
