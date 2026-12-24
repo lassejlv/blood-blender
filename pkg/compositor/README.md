@@ -23,7 +23,7 @@ let out = compositor.run(c.types, c.doc, c.graph, state)   // needs std.tasks.Ta
 Declare the struct with `core.IsNode` and `core.NodeKind`, as everywhere. What it does is a function beside it, because neither a trait nor a stored function can need `Tasks`:
 
 ```blood
-fn CompositorNodeFlip.run(_p: CompositorNodeFlip, mut e: Exec) needs { std.tasks.Tasks } fails { core.NodeError } {
+fn CompositorNodeFlip.run(_p: CompositorNodeFlip, mut e: Exec) needs { std.tasks.Tasks } {
     let (x, y) = (e.flag("Flip X"), e.flag("Flip Y"))
     let image = e.image("Image")
     let out = pixels.comp.flip(image, x, y)
