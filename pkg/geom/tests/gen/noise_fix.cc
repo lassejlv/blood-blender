@@ -153,6 +153,13 @@ static void legacy(const std::string &dir)
   Fixture f((dir + "/noise_legacy.txt").c_str(), "The noise of BLI_noise_c.hh with every basis", GEN);
   Rng r{15};
   const int bases[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 14};
+  f.tag("powf"); f.i(600);
+  for (int n = 0; n < 600; n++) {
+    const float s[] = {0.0f, -0.0f, 1.0f, -1.0f, 2.0f, -3.0f, 0.5f, -0.5f, INFINITY, -INFINITY, NAN, 1.0e-42f, -1.0e-42f, FLT_MAX, FLT_MIN, 3.0e7f};
+    volatile float x = n < 256 ? s[n / 16] : n < 400 ? r.range(0.0f, 5.0f) : std::exp(r.range(-80.0f, 80.0f));
+    volatile float y = n < 256 ? s[n % 16] : r.range(-4.0f, 4.0f);
+    f.v(x); f.v(y); f.v(powf(x, y));
+  }
   f.tag("simple"); f.i(300);
   for (int n = 0; n < 300; n++) {
     float3 p = point<3>(r, n % 3 == 0); float size = n % 20 == 0 ? 0.0f : r.range(0.1f, 3.0f); int nr = r.below(7) - 1;
