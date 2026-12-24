@@ -287,11 +287,11 @@ def layers_file(rng):
         f.write("\n")
 
 
-def with_layers(name, seed, count, props, edit=0.5, need=()):
+def with_layers(name, seed, count, props, edit=0.5, need=(), mode="w"):
     """Cases with a few attributes in any order. need: groups of names of which one has to be there."""
     rng = random.Random(seed)
     size = shape(PATCH)
-    with open(os.path.join(HERE, name + ".jsonl"), "w", encoding="utf-8", newline="\n") as f:
+    with open(os.path.join(HERE, name + ".jsonl"), mode, encoding="utf-8", newline="\n") as f:
         for _ in range(count):
             have = set(rng.sample(PLAIN, rng.randint(1, 7)))
             for names in need:
@@ -324,6 +324,23 @@ def new_layer(rng, case):
             "data_type": rng.choice([*TYPES, "STRING", "FLOAT2", "FLOAT_COLOR"])}
 
 
+def elsewhere(rng, case):
+    """Domains of curves, instances and grease pencil: a mesh refuses them."""
+    case["may_cancel"] = True
+    return {"domain": rng.choice(("CURVE", "INSTANCE", "LAYER")), "data_type": "FLOAT"}
+
+
+def turned(rng, case):
+    """Conversions through sines and arc tangents, on which C libraries differ in the last bit."""
+    name = rng.choice(("a_quat", "a_quat", "a_matrix", "a_vector", "a_float", "uv_one", "a_quat"))
+    if name not in case["layers"]:
+        case["layers"].append(name)
+    case["active"] = name
+    if name == "uv_one":
+        case["active_uv"] = case["render_uv"] = name
+    return {"domain": rng.choice(DOMAINS), "data_type": rng.choice(("FLOAT2", "FLOAT_VECTOR", "FLOAT4", "QUATERNION")) if name == "a_quat" else "QUATERNION"}
+
+
 def new_color(rng, case):
     case["may_cancel"] = True
     return {"name": rng.choice(("Color", "", "sharp_edge", rng.choice(case["layers"]))), "domain": rng.choice(("POINT", "CORNER")), "data_type": rng.choice(("FLOAT_COLOR", "BYTE_COLOR")),
@@ -332,9 +349,17 @@ def new_color(rng, case):
 
 def converted(rng, case):
     if rng.random() < 0.2:
-        case["groups"] = ["a_float", "Mass"]
+        case["groups"] = ["Attribute", "Mass"]
         return {"mode": "VERTEX_GROUP"}
-    return {"domain": rng.choice(DOMAINS), "data_type": rng.choice(TYPES)}
+    domain, kind = rng.choice(DOMAINS), rng.choice(TYPES)
+    # Those are in "turned", which has a tolerance.
+    if KINDS_OF[case["active"]][0] == "QUATERNION" and kind in ("FLOAT2", "FLOAT_VECTOR"):
+        kind = "FLOAT4"
+    if case["active"] == "a_quat" and domain in ("EDGE", "FACE"):
+        domain = "CORNER"
+    if kind == "QUATERNION" and KINDS_OF[case["active"]][0] in ("FLOAT4X4", "FLOAT_VECTOR", "FLOAT", "FLOAT2"):
+        kind = "FLOAT"
+    return {"domain": domain, "data_type": kind}
 
 
 def converted_color(rng, case):
@@ -367,9 +392,19 @@ def new_uv(rng, case):
     return {}
 
 
-def extra(names, share=1.0):
-    """Adds layers that the operator is about."""
+def extra(names, share=1.0, alone=None):
+    """Adds layers that the operator is about. alone: the domain on which edit mode has nothing else,
+    because Blender frees the layer there without moving the ones after it, which then hold garbage."""
     def props(rng, case):
+        if alone and case["edit"]:
+            case["layers"] = [n for n in case["layers"] if KINDS_OF[n][1] != alone] or ["a_short2"]
+            case["active"] = rng.choice(case["layers"])
+            for key, group in (("color", COLORS), ("uv", UVS)):
+                have = [n for n in case["layers"] if n in group]
+                for k in ("active_" + key, "render_" + key):
+                    case.pop(k, None)
+                    if have:
+                        case[k] = rng.choice(have)
         for n in names:
             if rng.random() < share:
                 case["layers"].insert(rng.randint(0, len(case["layers"])), n)
@@ -411,6 +446,9 @@ if __name__ == "__main__":
     with_layers("layer_add", 29, 90, new_layer)
     with_layers("layer_remove", 30, 80, nothing)
     with_layers("layer_convert", 31, 160, converted, edit=0)
+    with_layers("layer_turn", 44, 40, turned, edit=0)
+    for name in "layer_add", "layer_convert":
+        with_layers(name, 45, 12, elsewhere, edit=0, mode="a")
     with_layers("color_add", 32, 60, new_color)
     with_layers("color_remove", 33, 60, nothing, need=[COLORS])
     with_layers("color_copy", 34, 30, nothing, edit=0, need=[COLORS])
@@ -419,6 +457,7 @@ if __name__ == "__main__":
     with_layers("layer_set", 37, 120, filled, edit=1)
     with_layers("uv_add", 38, 50, new_uv)
     with_layers("uv_remove", 39, 40, nothing, need=[UVS])
-    with_layers("sculpt", 40, 30, extra([".sculpt_mask", ".sculpt_face_set"], 0.8))
+    with_layers("mask", 40, 30, extra([".sculpt_mask", ".sculpt_face_set"], 0.8, "point"))
+    with_layers("face_sets", 43, 30, extra([".sculpt_mask", ".sculpt_face_set"], 0.8, "face"))
     with_layers("skin", 41, 30, extra(["skin_modifier_radius", "skin_modifier_root"], 0.5))
     with_layers("normals", 42, 30, extra(["custom_normal"], 0.5))

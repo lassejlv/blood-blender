@@ -52,9 +52,11 @@ def add(name, spec):
 def names(ob):
     me = ob.data
     uv = me.uv_layers.active
+    # Without a rendered one it is the active one: the port has no name for "none of them".
+    shown_uv = next((u.name for u in me.uv_layers if u.active_render), uv.name if uv else "")
     return ["active %s" % (me.attributes.active.name if me.attributes.active else ""),
             "color %s, rendered %s" % (me.color_attributes.active_color_name, me.color_attributes.default_color_name),
-            "UV map %s, rendered %s" % (uv.name if uv else "", next((u.name for u in me.uv_layers if u.active_render), ""))]
+            "UV map %s, rendered %s" % (uv.name if uv else "", shown_uv)]
 
 
 def shown(me):
@@ -125,7 +127,8 @@ def run(case, w):
         named = [names(ob) for ob in obs]
         try:
             result = getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **case.get("props", {}))
-        except RuntimeError:
+        except (RuntimeError, TypeError):
+            # A TypeError is a domain that a mesh does not have.
             if not case.get("may_cancel"):
                 raise
             result = {"CANCELLED"}
