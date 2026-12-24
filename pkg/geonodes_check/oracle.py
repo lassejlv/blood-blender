@@ -22,7 +22,9 @@ A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one
 
 "scene" is what is there before the nodes: {"objects": {"a": {"geometry": .., "props": {"location": [1, 2, 3]}},
 "eye": {"camera": {"lens": 35}}}, "collections": {"c": {"objects": ["a"], "children": [], "props": {}}},
-"props": {"render.resolution_x": 640}}. A collection comes after those inside it.
+"images": {"i": {"file": "./a.png"}, "g": {"props": {"generated_type": "UV_GRID"}}}, "props": {"render.resolution_x": 640}}. A collection comes after those inside it.
+
+`tool`: the group runs as a node tool instead, see there.
 
 "inputs" and "props" are those of the group. What the group has no input for says which modes of the
 nodes inside it the case goes through, for the score.
@@ -96,6 +98,10 @@ def make_scene(case):
                 value = data_block(value["data"], value["name"])
             setattr(at, last, value)
 
+    for name, w in (spec.get("images") or {}).items():
+        made = bpy.data.images.load(w["file"]) if "file" in w else bpy.data.images.new(name, 4, 4, alpha=True)
+        made.name = name
+        put(made, w.get("props") or {})
     for name, w in (spec.get("objects") or {}).items():
         if "camera" in w:
             data = bpy.data.cameras.new(name)
@@ -165,6 +171,8 @@ def make_group(case):
 
 def add_attributes(owner, spec):
     for name, a in (spec.get("attributes") or {}).items():
+        if name in owner.attributes:  # A new mesh has everything selected.
+            owner.attributes.remove(owner.attributes[name])
         items.add_attribute(owner, name, a)
 
 
@@ -185,6 +193,7 @@ def make_data(spec):
     """The data of an object that holds one kind of geometry."""
     if "mesh" in spec:
         data = items.make_mesh(spec["mesh"])
+        add_attributes(data, spec)
     elif "points" in spec:
         data = bpy.data.pointclouds.new("points")
         data.resize(len(spec["points"]) // 3)
@@ -324,3 +333,146 @@ def modifier(case, w):
     out = items.geometry(drivers.evaluated(ob), w)
     changed = "mesh" not in out or ob.type != "MESH" or not drivers.same(ob.data, drivers.evaluated(ob).data)
     return {"out": out, "changed": changed}
+
+
+def tool(case, w):
+    """The group of the case as a node tool, run on an object that holds "geometry".
+
+    "tool" has the "mode" and what the operator is told about the viewport, such as "cursor_position";
+    "active" the active "VERT", "EDGE" and "FACE" by index; "object" properties of the object.
+    """
+    make_scene(case)
+    group = make_group(case)
+    group.is_tool, group.is_modifier = True, False
+    for p in group.bl_rna.properties:
+        if p.identifier.startswith(("is_type_", "is_mode_")):
+            setattr(group, p.identifier, True)
+    # A name of its own, because Blender keeps an operator that seems the same with the group it had.
+    name = "checked_tool_%d" % group.session_uid
+    group.node_tool_idname = "geometry." + name
+    ob = drivers.add_object("subject", make_data(described(case["geometry"])))
+    for k, v in (case.get("object") or {}).items():
+        setattr(ob, k, v)
+    bpy.context.view_layer.objects.active = ob
+    bpy.context.view_layer.update()
+    for other in bpy.context.view_layer.objects:
+        other.select_set(other == ob)
+    given = dict(case.get("tool") or {})
+    mode = given.pop("mode", "OBJECT")
+    if mode == "SCULPT":  # Its result goes through the undo of sculpting, which crashes without a step before it.
+        bpy.context.preferences.edit.use_global_undo = True
+        bpy.ops.ed.undo_push()
+    if mode != "OBJECT":
+        bpy.ops.object.mode_set(mode=mode)
+    active = case.get("active") or {}
+    if active:
+        import bmesh
+        bm = bmesh.from_edit_mesh(ob.data)
+        for kind, all_of in (("FACE", bm.faces), ("EDGE", bm.edges), ("VERT", bm.verts)):
+            if kind in active:
+                all_of.ensure_lookup_table()
+                all_of[active[kind]].select_set(True)
+                bm.select_history.add(all_of[active[kind]])
+                if kind == "FACE":
+                    bm.faces.active = all_of[active[kind]]
+    bpy.context.window_manager.register_node_group_operators()
+    window = bpy.context.window_manager.windows[0]
+    area = next(a for a in window.screen.areas if a.type == "VIEW_3D")
+    # Outside object mode, the objects to change come from a viewport.
+    with bpy.context.temp_override(window=window, area=area, region=next(r for r in area.regions if r.type == "WINDOW")):
+        done = getattr(bpy.ops.geometry, name)(**given)
+    if done != {"FINISHED"}:
+        raise RuntimeError("the tool did not finish")
+    if mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.preferences.edit.use_global_undo = False
+    out = items.geometry(drivers.evaluated(ob), w)
+    return {"out": out, "changed": True}
+
+
+def told(value):
+    """A setting as text, numbers to six digits."""
+    if isinstance(value, (bool, int, str)):
+        return str(value)
+    if isinstance(value, float):
+        return "%.6g" % value
+    return " ".join("%.6g" % x for x in value) if hasattr(value, "__len__") else str(value)
+
+
+def trees_as_text():
+    """Every node group: its nodes, their settings that matter here, and its links."""
+    out = []
+    for t in sorted(bpy.data.node_groups, key=lambda t: t.name):
+        out.append("group " + t.name)
+        for n in sorted(t.nodes, key=lambda n: n.name):
+            inside = getattr(n, "node_tree", None)
+            out.append("node %s %s %s" % (n.name, n.bl_idname, inside.name if inside else ""))
+        out += sorted("link %s:%s %s:%s" % (k.from_node.name, k.from_socket.name, k.to_node.name, k.to_socket.name) for k in t.links)
+    return out
+
+
+def operator(case, w):
+    """An operator on the objects of "scene", or those objects as they are when the feature is not an operator.
+
+    "active" and "selected" name objects, "mode" is that of the selected ones. "modifiers" gives objects Geometry
+    Nodes modifiers with the group of the case: {"a": [{"name": "m", "values": {}}]}, "values" as in `modifier`.
+    "props" may have {"input": "NAME"}, the identifier of an input of the group. "attributes" says which attributes
+    count.
+    """
+    make_scene(case)
+    group = make_group(case) if "nodes" in case else None
+    ids = {(s.in_out, s.name): s.identifier for s in group.interface.items_tree} if group else {}
+    layer = bpy.context.view_layer
+    for ob in bpy.data.objects:
+        if ob.data:
+            ob.data.name = ob.name
+    for name, stack in (case.get("modifiers") or {}).items():
+        for spec in stack:
+            m = bpy.data.objects[name].modifiers.new(spec["name"], "NODES")
+            m.node_group = group
+            for key, value in (spec.get("values") or {}).items():
+                s = getattr(m.properties.inputs, ids["INPUT", key])
+                if isinstance(value, dict):
+                    s.type, s.attribute_name = "ATTRIBUTE", value["attribute"]
+                else:
+                    s.value = value
+    for name, attribute in (case.get("active_attribute") or {}).items():
+        at = bpy.data.objects[name].data.attributes
+        at.active = at[attribute]
+    layer.update()
+    if case.get("active"):
+        layer.objects.active = bpy.data.objects[case["active"]]
+    for ob in layer.objects:
+        ob.select_set(ob.name in case.get("selected", [case.get("active")]))
+    props = {k: ids["INPUT", v["input"]] if isinstance(v, dict) else v for k, v in (case.get("props") or {}).items()}
+    runs = case["feature"].startswith("op.")
+    module, name = case["feature"].split(".")[1:] if runs else ("", "")
+    with drivers.window_override():
+        if case.get("mode"):
+            bpy.ops.object.mode_set(mode=case["mode"])
+        done = getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **props) if runs else {"FINISHED"}
+        if done != {"FINISHED"}:
+            raise RuntimeError("the operator answered %s" % sorted(done))
+    layer.update()
+    out, only = {}, case.get("attributes")
+    for ob in sorted(bpy.context.scene.objects, key=lambda o: o.name):
+        out["matrix " + ob.name] = items.transforms([ob.matrix_world], w)
+        lines = [ob.data.name if ob.data else "", ob.mode, "selected" if ob.select_get() else "", "active" if ob == layer.objects.active else ""]
+        for m in ob.modifiers:
+            lines.append("modifier %s %s" % (m.name, m.node_group.name if m.node_group else ""))
+            for s in m.node_group.interface.items_tree if m.node_group else ():
+                p = getattr(m.properties.inputs, s.identifier, None) if s.in_out == "INPUT" else None
+                if p is not None and hasattr(p, "value"):
+                    by_name = getattr(p, "type", "VALUE") == "ATTRIBUTE"
+                    lines.append("%s %s" % (s.name, "attribute " + p.attribute_name if by_name else told(p.value)))
+        out["object " + ob.name] = items.text(lines)
+        if ob.type == "POINTCLOUD":
+            out["data " + ob.name] = items.points(ob.data, w, only)
+        if len(ob.modifiers):
+            for key, item in items.geometry(drivers.evaluated(ob), w, only).items():
+                out["%s %s" % (ob.name, key)] = item
+    if group:
+        out["trees"] = items.text(trees_as_text())
+    if bpy.context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    return {"out": out, "changed": True}
