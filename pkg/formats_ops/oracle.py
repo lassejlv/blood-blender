@@ -60,6 +60,9 @@ def load(case, w):
                     del item["attributes"][flag]
     for name in case.get("leave_out", ()):
         del out[name]
+    if "part" in case:
+        # Normals are checked on their own, since Blender packs them in 16 bits.
+        out = {k: v for k, v in out.items() if k.startswith("normals ") == (case["part"] == "normals")}
     return out
 
 
