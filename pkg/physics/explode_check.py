@@ -5,6 +5,46 @@ import drivers
 import items
 
 
+def quick(case, w):
+    bpy.context.scene.frame_set(0)
+    bpy.data.batch_remove(list(bpy.data.particles))
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=3)
+    first = bpy.context.object
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=3, location=(2, 0, 0))
+    active = bpy.context.object
+    first.select_set(True)
+    assert "FINISHED" in bpy.ops.object.quick_explode(**case["props"])
+    out, labels, values = {}, [], []
+    for ob in (active, first):
+        ps = ob.particle_systems[0]
+        s = ps.settings
+        mod = ob.modifiers[-1]
+        labels.extend([s.name, s.render_type, s.physics_type, s.rotation_mode, mod.name, mod.particle_uv])
+        values.extend([s.count, s.frame_start, s.frame_end, s.lifetime, s.normal_factor, s.factor_random,
+                       s.angular_velocity_factor, s.use_emit_random, mod.use_edge_cut, mod.show_unborn,
+                       mod.show_alive, mod.show_dead, len(ps.targets), ps.active_particle_target_index])
+        for t in ps.targets:
+            values.extend([0 if not t.object else (1 if t.object == first else 2), t.system])
+        if mod.particle_uv:
+            mat = ob.active_material
+            tree = mat.node_tree
+            labels.extend([mat.name, tree.nodes[6].uv_map])
+            for node in tree.nodes:
+                labels.append(node.bl_idname)
+                values.extend(node.location)
+            for link in tree.links:
+                labels.extend([link.from_node.name, link.from_socket.identifier, link.to_node.name, link.to_socket.identifier])
+            for e in tree.nodes[4].color_ramp.elements:
+                values.extend([e.position, *e.color])
+    if case["props"]["style"] == "EXPLODE":
+        for t in range(1, 5):
+            bpy.context.scene.frame_set(t)
+        out["mesh"] = items.mesh(drivers.evaluated(active).data, w)
+    out["settings"] = items.values(values, w)
+    out["scene"] = items.text(labels)
+    return {"changed": all(len(o.particle_systems) == 1 for o in (first, active)), "out": out}
+
+
 def explode(case, w):
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=5, y_subdivisions=4)
     ob = bpy.context.object
