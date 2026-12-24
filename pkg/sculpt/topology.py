@@ -33,10 +33,24 @@ def run(case, writer):
         bpy.ops.sculpt.dynamic_topology_toggle()
         states = [int(ob.use_dynamic_topology_sculpting)]
         flood = case["feature"] == "op.sculpt.detail_flood_fill"
+        simplify = case["feature"] == "brush.sculpt.SIMPLIFY"
         if flood:
             bpy.ops.sculpt.detail_flood_fill()
+        elif simplify:
+            brush = settings.brush
+            brush.sculpt_brush_type = "SIMPLIFY"
+            brush.use_unified_size = False
+            brush.use_locked_size = "SCENE"
+            brush.unprojected_size = 4.0
+            region = bpy.context.region
+            mouse = (region.width / 2, region.height / 2)
+            status = bpy.ops.sculpt.brush_stroke(stroke=[dict(
+                name="", mouse=mouse, mouse_event=mouse, location=(0, 0, 0),
+                pressure=1, time=0, is_start=True, size=70, x_tilt=0, y_tilt=0)])
+            if status != {"FINISHED"}:
+                raise RuntimeError(str(status))
         bpy.ops.sculpt.dynamic_topology_toggle()
         states.append(int(ob.use_dynamic_topology_sculpting))
         output = {"mesh": items.mesh(mesh, writer, set(mesh.attributes.keys())),
                   "enabled": items.values(states, writer)}
-        return {"out": output, "changed": len(mesh.vertices) != before if flood else states[0] != states[1]}
+        return {"out": output, "changed": len(mesh.vertices) != before if flood or simplify else states[0] != states[1]}
