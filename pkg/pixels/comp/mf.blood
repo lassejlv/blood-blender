@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/compositor/intern/multi_function_procedure_operation.cc,
+// which runs the nodes shared with the shader and function trees, and the conversions of
+// source/blender/blenkernel/intern/type_conversions.cc.
+
+namespace pixels.comp
+
+/// One input of a pixel operation and the kind its node declares for it.
+///
+/// The order in the list given to `mf_run` is the domain priority: the first image decides the
+/// size and place of the output.
+@derive(Copy)
+pub struct MfIn { r: view Result, kind: Kind }
+
+/// A node as a function of rows. `rows.get(i)` is input `i`, interleaved, in its declared kind; an
+/// Int is there as the bits of an i32, and an Int output is written that way too.
+pub trait MfKernel {
+    fn mf_row(k: Self, rows: MfRows, y: u64, mut dst: [f32])
+}
+
+pub const MF_MAX: u64 = 12
+
+pub struct MfRows { data: Vec<f32>, starts: [u64; 13] }
+
+@inline(always)
+pub fn MfRows.get(r: MfRows, i: u64) -> [f32] { r.data.view_of()[r.starts[i]..r.starts[i + 1]] }
+
+/// int32_t(x) as x86 does it: everything that does not fit, NaN too, is the smallest i32.
+@inline(always)
+pub fn mf_i32(x: f32) -> i32 {
+    if x >= -2147483648.0 && x < 2147483648.0 { x.to_i32() } else { std.i32.MIN }
+}
+
+@inline(always)
+pub fn mf_bits(x: i32) -> f32 { std.f32.from_bits(x.cast_unsigned()) }
+
+@inline(always)
+pub fn mf_int(x: f32) -> i32 { x.to_bits().cast_signed() }
+
+/// A pixel operation: brings every input to the common domain in its own kind, converts it row by
+/// row (in that order, unlike `prepare`), and lets the node write each row of the output.
+///
+/// With `bits`, Int results hold the bits of their i32 in the f32 instead of its value, on both
+/// sides, so that numbers above 2^24 pass from node to node unharmed.
+pub fn mf_run<K: MfKernel + std.Shareable>(k: K, ins: [MfIn], out: Kind, bits: bool) -> Result needs { std.tasks.Tasks } {
+    let on = Common.new()
+    for i in 0..ins.len() { on.add(ins[i].r, i.to_i64()) }
+    let domain = on.domain()
+    let own: Vec<Option<Result>> = []
+    for i in 0..ins.len() {
+        let r = ins[i].r
+        own.push(if r.single || r.domain.near(domain) { .None } else { .Some(r.realize(domain)) })
+    }
+    let res = Result.new(out, domain, on.single())
+    let w = res.w().to_u64()
+    let row = res.stride()
+    let d = res.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let rows = mf_load(ins, own, y, w, bits)
+        MfKernel.mf_row(k, rows, y, mut dst)
+        if out is .Int && !bits { for v in mut dst { v = mf_int(v).to_f32() } }
+    }
+    res
+}
+
+priv fn mf_load(ins: [MfIn], own: [Option<Result>], y: u64, w: u64, bits: bool) -> MfRows {
+    let starts: [u64; 13] = [0; 13]
+    for i in 0..ins.len() { starts[i + 1] = starts[i] + w * ins[i].kind.channels() }
+    let rows = MfRows { data: Vec.filled(starts[ins.len()], 0.0), starts }
+    for i in 0..ins.len() {
+        let dst = rows.data.slice_mut(starts[i], starts[i + 1])
+        mf_convert(pick(own[i], ins[i].r), y, w, ins[i].kind, bits, mut dst)
+    }
+    rows
+}
+
+/// Row `y` of `r` as `to`. Ints come out as bits.
+priv fn mf_convert(r: Result, y: u64, w: u64, to: Kind, bits: bool, mut dst: [f32]) {
+    let n = to.channels()
+    let from = r.kind
+    if r.single {
+        let v = mf_convert_px(load_px(r.data, from.channels(), 0), from, to, bits)
+        let a = std.simd.f32x4.to_array(v)
+        for x in 0..w { for c in 0..n { dst[x * n + c] = a[c] } }
+        return
+    }
+    let m = from.channels()
+    let src: [f32] = r.data.view_of()[y * w * m..(y + 1) * w * m]
+    if from == to && (bits || !(to is .Int | .Int2)) {
+        for i in 0..dst.len() { dst[i] = src[i] }
+        return
+    }
+    if from is .Color && to is .Float {
+        for x in 0..w { dst[x] = luminance(std.simd.f32x4.load_slice(src, x * 4)) }
+        return
+    }
+    if from is .Color && to is .Float3 {
+        for x in 0..w { for c in 0..3 { dst[x * 3 + c] = src[x * 4 + c] } }
+        return
+    }
+    if from is .Float && to is .Float3 {
+        for x in 0..w { for c in 0..3 { dst[x * 3 + c] = src[x] } }
+        return
+    }
+    for x in 0..w { store_px(mut dst, n, x.to_i64(), mf_convert_px(load_px(src, m, x * m), from, to, bits)) }
+}
+
+/// `convert_px` with whole numbers at their full 32 bits. An Int that comes out is always bits; one
+/// that goes in is bits when `bits` says so.
+pub fn mf_convert_px(v: simd<f32, 4>, from: Kind, to: Kind, bits: bool) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    let i0: i32 = 0
+    let i1: i32 = 0
+    if from is .Int | .Int2 {
+        i0 = if bits { mf_int(a[0]) } else { mf_i32(a[0]) }
+        i1 = if bits { mf_int(a[1]) } else { mf_i32(a[1]) }
+        a[0] = i0.to_f32()
+        a[1] = i1.to_f32()
+    }
+    let f = std.simd.f32x4.from_array(a)
+    if to is .Int {
+        let i = match from {
+            .Int => i0,
+            .Int2 => mf_midpoint(i0, i1),
+            _ => mf_i32(std.simd.f32x4.lane(convert_px(f, from, .Float), 0)),
+        }
+        return std.simd.f32x4.from_array([mf_bits(i), 0.0, 0.0, 0.0])
+    }
+    if to is .Int2 {
+        let (x, y) = match from {
+            .Int => (i0, i0),
+            .Int2 => (i0, i1),
+            .Float | .Bool => (mf_i32(a[0]), mf_i32(a[0])),
+            _ => (mf_i32(a[0]), mf_i32(a[1])),
+        }
+        return std.simd.f32x4.from_array([mf_bits(x), mf_bits(y), 0.0, 0.0])
+    }
+    convert_px(f, from, to)
+}
+
+/// math::midpoint: rounds towards the first.
+priv fn mf_midpoint(a: i32, b: i32) -> i32 {
+    let (x, y) = (a.to_i64(), b.to_i64())
+    if x > y { (x - (x - y) / 2).to_i32() } else { (x + (y - x) / 2).to_i32() }
+}
+
+@inline(always)
+pub fn mf_map1(a: [f32], mut d: [f32], f: f32 -> f32) {
+    let n = d.len()
+    let x = a[0..n]
+    for i in 0..n { d[i] = f(x[i]) }
+}
+
+@inline(always)
+pub fn mf_map2(a: [f32], b: [f32], mut d: [f32], f: (f32, f32) -> f32) {
+    let n = d.len()
+    let x = a[0..n]
+    let y = b[0..n]
+    for i in 0..n { d[i] = f(x[i], y[i]) }
+}
+
+@inline(always)
+pub fn mf_map3(a: [f32], b: [f32], c: [f32], mut d: [f32], f: (f32, f32, f32) -> f32) {
+    let n = d.len()
+    let x = a[0..n]
+    let y = b[0..n]
+    let z = c[0..n]
+    for i in 0..n { d[i] = f(x[i], y[i], z[i]) }
+}
