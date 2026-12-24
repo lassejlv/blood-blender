@@ -38,6 +38,22 @@ let map = t.uvs(mesh, s, 0)
 
 A *ptex face* is a coarse quad, or one corner of any other coarse face. Places on it are `u` and `v` from 0 to 1.
 
+Functions that end in `_par` (`positions_par`, `uvs_par`, `attribute_par`, `corner_normals_par`, `normals_par`, `displace_par`, `displaced_grids_par`, `displacement_to_par`, `Subdiv.set_positions_par`, `Grids.update_normals_par`) use many threads and give the same bits; `threads_tests.blood` holds them to that.
+
+## How fast it is
+
+Milliseconds after the vertices moved, release build, 1 and 4 threads of a 4-core AMD EPYC, one run. Blender's time is the modifier's alone. It numbers the new mesh again every time, which this keeps, and neither side counts normals.
+
+| Mesh | Faces out | Blender, 1 / 4 | This, 1 / 4 |
+|---|--:|--:|--:|
+| monkey, level 5, a UV map | 503,808 | 319 / 98 | 21 / 9 |
+| torus, level 2 | 1,048,576 | 241 / 109 | 29 / 10 |
+| icosphere, level 2 | 245,760 | 244 / 189 | 96 / 39 |
+| torus, level 2, 43 attributes, 3 groups | 262,144 | 489 / 174 | 165 / 80 |
+| torus, multires level 4 | 1,048,576 | 438 / 167 | 147 / 80 |
+
+The work kept between moves (`Subdiv.new` and `MeshTopology.new`) takes 18 to 78 ms on these on one thread, and 758 ms on the icosphere. `make.py bench` and `SUBDIV_BENCH` repeat this.
+
 ## How close it is
 
 `fixtures/make.py` runs in Blender and writes what went in and what came out. The tests compare every number: topology exactly, positions within 2e-6 of the size of the mesh, UVs within 4e-6. The largest differences seen are 5.4e-7 and 2.4e-6, over 49 cases kept here and 616 made on demand:
@@ -89,8 +105,9 @@ The cases cover levels 1 to 5, quality 1 to 6, both boundary modes, all six UV m
 ## Not ported yet
 
 - Original coordinates (orco)
-- Storing custom normals as Blender does, with the sharp edges that come with it
+- Storing custom normals as Blender does, with the sharp edges that come with it: `geom.normals_corner_custom_set` does that, and nothing joins the two yet
 - Multires: "Unsubdivide" and "Rebuild Lower Levels" (`multires_unsubdivide.cc`), sculpt masks carried to finer levels, moving only the coarse vertices (`subdiv_deform.cc`), reading old files (`multires_versioning.cc`)
-- Threads, and compute shaders for the GPU
+- Compute shaders for the GPU
+- Threads in `Subdiv.new`, `MeshTopology.new`, `vertex_groups`, and in `reshape` and `subdivide` below the top level
 
 Left out on purpose, because Blender never reaches it: Loop and bilinear schemes, triangle patches, B-spline end caps, single-crease patches, holes, varying data.
