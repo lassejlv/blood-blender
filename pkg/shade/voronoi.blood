@@ -1,0 +1,708 @@
+// SPDX-FileCopyrightText: 2013 Inigo Quilez
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0 AND MIT
+//
+// Ported from intern/cycles/kernel/svm/voronoi.h (Blender 5.3.1). 2D, 3D and 4D are one body with
+// the number of dimensions as a constant: `dims` is a literal at every outer call and everything
+// up to there is inlined, so each dimension becomes a loop of its own.
+namespace shade
+
+/// What a Voronoi Texture measures, in the order of `NodeVoronoiFeature`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum VoronoiFeature { F1, F2, SmoothF1, DistanceToEdge, NSphereRadius }
+
+/// How a Voronoi Texture measures it, in the order of `NodeVoronoiDistanceMetric`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum VoronoiMetric { Euclidean, Manhattan, Chebychev, Minkowski }
+
+/// Voronoi Texture, with the defaults of the node. 1D reads only `w`, 2D and 3D only the point.
+@derive(Copy)
+pub struct VoronoiTexture {
+    dimensions: u32 = 3,
+    feature: VoronoiFeature = .F1,
+    metric: VoronoiMetric = .Euclidean,
+    normalize: bool = false,
+    w: f32 = 0.0,
+    scale: f32 = 5.0,
+    detail: f32 = 0.0,
+    roughness: f32 = 0.5,
+    lacunarity: f32 = 2.0,
+    smoothness: f32 = 1.0,
+    exponent: f32 = 0.5,
+    randomness: f32 = 1.0,
+}
+
+/// The outputs of the node; those that a feature does not have are zero.
+@derive(Copy)
+pub struct VoronoiResult {
+    distance: f32 = 0.0,
+    color: math.Vec3 = math.Vec3.ZERO,
+    position: math.Vec3 = math.Vec3.ZERO,
+    w: f32 = 0.0,
+    radius: f32 = 0.0,
+}
+
+/// One octave, or the sum of them.
+@derive(Copy)
+priv struct VoronoiOutput { distance: f32, color: math.Vec3, position: math.Vec4 }
+
+@inline(always)
+priv fn voronoi_add4(a: math.Vec4, b: math.Vec4) -> math.Vec4 { v4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w) }
+@inline(always)
+priv fn voronoi_sub4(a: math.Vec4, b: math.Vec4) -> math.Vec4 { v4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w) }
+@inline(always)
+priv fn voronoi_scale4(a: math.Vec4, s: f32) -> math.Vec4 { v4(a.x * s, a.y * s, a.z * s, a.w * s) }
+@inline(always)
+priv fn voronoi_mix4(a: math.Vec4, b: math.Vec4, t: f32) -> math.Vec4 {
+    v4(mixf(a.x, b.x, t), mixf(a.y, b.y, t), mixf(a.z, b.z, t), mixf(a.w, b.w, t))
+}
+@inline(always)
+priv fn voronoi_dot(dims: u32, a: math.Vec4, b: math.Vec4) -> f32 {
+    if dims == 2 { return noise_fma(a.x, b.x, a.y * b.y) }
+    let xy = a.x * b.x + a.y * b.y
+    if dims == 3 { xy + a.z * b.z } else { xy + (a.z * b.z + a.w * b.w) }
+}
+@inline(always)
+priv fn voronoi_len(dims: u32, a: math.Vec4) -> f32 { sqrtf(voronoi_dot(dims, a, a)) }
+@inline(always)
+priv fn voronoi_normalize(dims: u32, a: math.Vec4) -> math.Vec4 {
+    let l = voronoi_len(dims, a)
+    if dims == 3 { v4(a.x / l, a.y / l, a.z / l, 0.0) } else { voronoi_scale4(a, 1.0 / l) }
+}
+@inline(always)
+priv fn voronoi_sum(dims: u32, x: f32, y: f32, z: f32, w: f32) -> f32 {
+    if dims == 2 { x + y } else if dims == 3 { x + y + z } else { (x + y) + (z + w) }
+}
+
+/// The length of `d` as a Minkowski sum, before the root.
+@inline
+priv fn voronoi_minkowski(dims: u32, d: math.Vec4, e: f32) -> f32 {
+    let x = libm_powf(fabsf(d.x), e)
+    let y = libm_powf(fabsf(d.y), e)
+    let z: f32 = if dims >= 3 { libm_powf(fabsf(d.z), e) } else { 0.0 }
+    let w: f32 = if dims == 4 { libm_powf(fabsf(d.w), e) } else { 0.0 }
+    voronoi_sum(dims, x, y, z, w)
+}
+/// `voronoi_distance` for the difference of two points.
+@inline(always)
+priv fn voronoi_distance(m: VoronoiMetric, e: f32, dims: u32, d: math.Vec4) -> f32 {
+    match m {
+        .Euclidean => voronoi_len(dims, d),
+        .Manhattan => voronoi_sum(dims, fabsf(d.x), fabsf(d.y), fabsf(d.z), fabsf(d.w)),
+        .Chebychev => maxf(maxf(fabsf(d.x), fabsf(d.y)), maxf(fabsf(d.z), fabsf(d.w))),
+        .Minkowski => libm_powf(voronoi_minkowski(dims, d, e), 1.0 / e),
+    }
+}
+/// A cheaper distance with the same order.
+@inline(always)
+priv fn voronoi_distance_bound(m: VoronoiMetric, e: f32, dims: u32, d: math.Vec4) -> f32 {
+    match m {
+        .Euclidean => voronoi_dot(dims, d, d),
+        .Minkowski => voronoi_minkowski(dims, d, e),
+        _ => voronoi_distance(m, e, dims, d),
+    }
+}
+
+// One dimension.
+
+@inline(always)
+priv fn voronoi_point_1d(cell: f32, offset: f32, randomness: f32) -> f32 {
+    noise_fma(hash_float_to_float(cell + offset), randomness, offset)
+}
+
+priv fn voronoi_f1_1d(r: f32, coord: f32) -> VoronoiOutput {
+    let cell = floorf(coord)
+    let local = coord - cell
+    let nearest = FLT_MAX
+    let offset: f32 = 0.0
+    let target: f32 = 0.0
+    for i in 0..3 {
+        let o = i.to_f32() - 1.0
+        let p = voronoi_point_1d(cell, o, r)
+        let d = fabsf(local - p)
+        if d < nearest {
+            nearest = d
+            offset = o
+            target = p
+        }
+    }
+    VoronoiOutput { distance: nearest, color: hash_float_to_float3(cell + offset), position: v4(0.0, 0.0, 0.0, target + cell) }
+}
+
+priv fn voronoi_f2_1d(r: f32, coord: f32) -> VoronoiOutput {
+    let cell = floorf(coord)
+    let local = coord - cell
+    let d1 = FLT_MAX
+    let d2 = FLT_MAX
+    let o1: f32 = 0.0
+    let o2: f32 = 0.0
+    let p1: f32 = 0.0
+    let p2: f32 = 0.0
+    for i in 0..3 {
+        let o = i.to_f32() - 1.0
+        let p = voronoi_point_1d(cell, o, r)
+        let d = fabsf(local - p)
+        if d < d1 {
+            d2 = d1
+            d1 = d
+            o2 = o1
+            o1 = o
+            p2 = p1
+            p1 = p
+        } else if d < d2 {
+            d2 = d
+            o2 = o
+            p2 = p
+        }
+    }
+    VoronoiOutput { distance: d2, color: hash_float_to_float3(cell + o2), position: v4(0.0, 0.0, 0.0, p2 + cell) }
+}
+
+/// How far the running minimum moves towards a point at `distance`.
+@inline(always)
+priv fn voronoi_blend(smooth: f32, distance: f32, smoothness: f32) -> f32 {
+    let x = 0.5 + 0.5 * (smooth - distance) / smoothness
+    let c = clampf(x, 0.0, 1.0)
+    noise_fma(-2.0, c, 3.0) * (c * c)
+}
+@inline(always)
+priv fn voronoi_mix_less(a: math.Vec3, b: math.Vec3, t: f32, c: f32) -> math.Vec3 {
+    v3(mixf(a.x, b.x, t) - c, mixf(a.y, b.y, t) - c, mixf(a.z, b.z, t) - c)
+}
+
+priv fn voronoi_smooth_f1_1d(r: f32, coord: f32, smoothness: f32) -> VoronoiOutput {
+    let cell = floorf(coord)
+    let local = coord - cell
+    let smooth: f32 = 0.0
+    let position: f32 = 0.0
+    let color = zero3()
+    for i in 0..5 {
+        let o = i.to_f32() - 2.0
+        let p = voronoi_point_1d(cell, o, r)
+        let d = fabsf(local - p)
+        let h: f32 = if i == 0 { 1.0 } else { voronoi_blend(smooth, d, smoothness) }
+        let correction = smoothness * h * (1.0 - h)
+        smooth = noise_mix(smooth, d, h) - correction
+        correction /= noise_fma(3.0, smoothness, 1.0)
+        color = voronoi_mix_less(color, hash_float_to_float3(cell + o), h, correction)
+        position = noise_mix(position, p, h) - correction
+    }
+    VoronoiOutput { distance: smooth, color, position: v4(0.0, 0.0, 0.0, cell + position) }
+}
+
+priv fn voronoi_edge_1d(r: f32, coord: f32) -> f32 {
+    let cell = floorf(coord)
+    let local = coord - cell
+    let mid = hash_float_to_float(cell) * r
+    let left = noise_fma(hash_float_to_float(cell - 1.0), r, -1.0)
+    let right = noise_fma(hash_float_to_float(cell + 1.0), r, 1.0)
+    minf(fabsf((mid + left) / 2.0 - local), fabsf((mid + right) / 2.0 - local))
+}
+
+priv fn voronoi_radius_1d(r: f32, coord: f32) -> f32 {
+    let cell = floorf(coord)
+    let local = coord - cell
+    let nearest = FLT_MAX
+    let closest: f32 = 0.0
+    let offset: f32 = 0.0
+    for i in 0..3 {
+        let o = i.to_f32() - 1.0
+        let p = voronoi_point_1d(cell, o, r)
+        let d = fabsf(p - local)
+        if d < nearest {
+            nearest = d
+            closest = p
+            offset = o
+        }
+    }
+    let a = voronoi_point_1d(cell, offset - 1.0, r)
+    let b = voronoi_point_1d(cell, offset + 1.0, r)
+    let da = fabsf(closest - a)
+    let db = fabsf(closest - b)
+    (if db < da { db } else { da }) / 2.0
+}
+
+// Two to four dimensions.
+
+/// The cell a point is in, and where it is inside.
+@derive(Copy)
+priv struct VoronoiCell { base: math.Vec4, local: math.Vec4, x: i32, y: i32, z: i32, w: i32 }
+
+@inline(always)
+priv fn voronoi_cell(p: math.Vec4) -> VoronoiCell {
+    let base = v4(floorf(p.x), floorf(p.y), floorf(p.z), floorf(p.w))
+    VoronoiCell {
+        base, local: voronoi_sub4(p, base)
+        x: noise_int(base.x), y: noise_int(base.y), z: noise_int(base.z), w: noise_int(base.w)
+    }
+}
+/// The random numbers of the cell `i j k u` steps away.
+@inline(always)
+@overflow(wrap)
+priv fn voronoi_hash(dims: u32, c: VoronoiCell, i: i32, j: i32, k: i32, u: i32) -> math.Vec4 {
+    if dims == 2 {
+        let h = hash_int2_to_float2(c.x + i, c.y + j)
+        return v4(h.x, h.y, 0.0, 0.0)
+    }
+    if dims == 3 {
+        let h = hash_int3_to_float3(c.x + i, c.y + j, c.z + k)
+        return v4(h.x, h.y, h.z, 0.0)
+    }
+    hash_int4_to_float4(c.x + i, c.y + j, c.z + k, c.w + u)
+}
+@inline(always)
+@overflow(wrap)
+priv fn voronoi_color(dims: u32, c: VoronoiCell, i: i32, j: i32, k: i32, u: i32) -> math.Vec3 {
+    if dims == 2 { return hash_int2_to_float3(c.x + i, c.y + j) }
+    if dims == 3 { return hash_int3_to_float3(c.x + i, c.y + j, c.z + k) }
+    hash_int4_to_float3(c.x + i, c.y + j, c.z + k, c.w + u)
+}
+/// The feature point of a cell, relative to the cell of `c`.
+@inline(always)
+priv fn voronoi_point(r: f32, dims: u32, c: VoronoiCell, i: i32, j: i32, k: i32, u: i32) -> math.Vec4 {
+    let h = voronoi_hash(dims, c, i, j, k, u)
+    v4(
+        i.to_f32() + h.x * r, j.to_f32() + h.y * r,
+        if dims >= 3 { k.to_f32() + h.z * r } else { 0.0 },
+        if dims == 4 { u.to_f32() + h.w * r } else { 0.0 },
+    )
+}
+/// How far a scan of `n` cells to each side goes along the third and fourth axis.
+@inline(always)
+priv fn voronoi_reach(dims: u32, axis: u32, n: i32) -> i32 { if dims >= axis { n } else { 0 } }
+
+@inline(always)
+priv fn voronoi_f1(m: VoronoiMetric, e: f32, r: f32, dims: u32, coord: math.Vec4) -> VoronoiOutput {
+    let c = voronoi_cell(coord)
+    let nearest = FLT_MAX
+    let oi: i32 = 0
+    let oj: i32 = 0
+    let ok: i32 = 0
+    let ou: i32 = 0
+    let target = v4(0.0, 0.0, 0.0, 0.0)
+    let rk = voronoi_reach(dims, 3, 1)
+    let ru = voronoi_reach(dims, 4, 1)
+    for u in -ru..=ru {
+        for k in -rk..=rk {
+            for j in -1i32..=1 {
+                for i in -1i32..=1 {
+                    let p = voronoi_point(r, dims, c, i, j, k, u)
+                    let d = voronoi_distance_bound(m, e, dims, voronoi_sub4(p, c.local))
+                    if d < nearest {
+                        nearest = d
+                        target = p
+                        oi = i
+                        oj = j
+                        ok = k
+                        ou = u
+                    }
+                }
+            }
+        }
+    }
+    VoronoiOutput {
+        distance: voronoi_distance(m, e, dims, voronoi_sub4(target, c.local))
+        color: voronoi_color(dims, c, oi, oj, ok, ou)
+        position: voronoi_add4(target, c.base)
+    }
+}
+
+@inline(always)
+priv fn voronoi_f2(m: VoronoiMetric, e: f32, r: f32, dims: u32, coord: math.Vec4) -> VoronoiOutput {
+    let c = voronoi_cell(coord)
+    let d1 = FLT_MAX
+    let d2 = FLT_MAX
+    let p1 = v4(0.0, 0.0, 0.0, 0.0)
+    let p2 = p1
+    // offsets packed as a number: the scan order
+    let o1: i32 = 40
+    let o2: i32 = 40
+    let rk = voronoi_reach(dims, 3, 1)
+    let ru = voronoi_reach(dims, 4, 1)
+    for u in -ru..=ru {
+        for k in -rk..=rk {
+            for j in -1i32..=1 {
+                for i in -1i32..=1 {
+                    let p = voronoi_point(r, dims, c, i, j, k, u)
+                    let d = voronoi_distance(m, e, dims, voronoi_sub4(p, c.local))
+                    let o = ((u + 1) * 3 + k + 1) * 9 + (j + 1) * 3 + i + 1
+                    if d < d1 {
+                        d2 = d1
+                        d1 = d
+                        o2 = o1
+                        o1 = o
+                        p2 = p1
+                        p1 = p
+                    } else if d < d2 {
+                        d2 = d
+                        o2 = o
+                        p2 = p
+                    }
+                }
+            }
+        }
+    }
+    VoronoiOutput {
+        distance: d2
+        color: voronoi_color(dims, c, o2 % 3 - 1, o2 / 3 % 3 - 1, o2 / 9 % 3 - 1, o2 / 27 - 1)
+        position: voronoi_add4(p2, c.base)
+    }
+}
+
+@inline(always)
+priv fn voronoi_smooth_f1(m: VoronoiMetric, e: f32, r: f32, dims: u32, coord: math.Vec4, smoothness: f32) -> VoronoiOutput {
+    let c = voronoi_cell(coord)
+    let smooth: f32 = 0.0
+    let color = std.simd.f32x4.splat(0.0)
+    let position = std.simd.f32x4.splat(0.0)
+    let first = true
+    let shrink = noise_fma(3.0, smoothness, 1.0)
+    let rk = voronoi_reach(dims, 3, 2)
+    let ru = voronoi_reach(dims, 4, 2)
+    for u in -ru..=ru {
+        for k in -rk..=rk {
+            for j in -2i32..=2 {
+                for i in -2i32..=2 {
+                    let p = voronoi_point(r, dims, c, i, j, k, u)
+                    let d = voronoi_distance(m, e, dims, voronoi_sub4(p, c.local))
+                    let h: f32 = if first { 1.0 } else { voronoi_blend(smooth, d, smoothness) }
+                    first = false
+                    let correction = smoothness * h * (1.0 - h)
+                    smooth = noise_mix(smooth, d, h) - correction
+                    correction /= shrink
+                    let q = voronoi_color(dims, c, i, j, k, u)
+                    let ch = std.simd.f32x4.splat(h)
+                    let less = std.simd.f32x4.splat(correction)
+                    color = color + ch * (std.simd.f32x4.from_array([q.x, q.y, q.z, 0.0]) - color) - less
+                    position = position + ch * (std.simd.f32x4.from_array([p.x, p.y, p.z, p.w]) - position) - less
+                }
+            }
+        }
+    }
+    let q = std.simd.f32x4.to_array(color)
+    let p = std.simd.f32x4.to_array(position)
+    let at = v4(p[0], p[1], if dims >= 3 { p[2] } else { 0.0 }, if dims == 4 { p[3] } else { 0.0 })
+    VoronoiOutput { distance: smooth, color: v3(q[0], q[1], q[2]), position: voronoi_add4(c.base, at) }
+}
+
+/// `points` keeps the feature points between the two scans; it holds the 3^dims of them.
+@inline(always)
+priv fn voronoi_edge(r: f32, dims: u32, coord: math.Vec4, mut points: [math.Vec4]) -> f32 {
+    let c = voronoi_cell(coord)
+    let nearest = FLT_MAX
+    let closest = v4(0.0, 0.0, 0.0, 0.0)
+    let n: u64 = 0
+    let rk = voronoi_reach(dims, 3, 1)
+    let ru = voronoi_reach(dims, 4, 1)
+    for u in -ru..=ru {
+        for k in -rk..=rk {
+            for j in -1i32..=1 {
+                for i in -1i32..=1 {
+                    let v = voronoi_sub4(voronoi_point(r, dims, c, i, j, k, u), c.local)
+                    points[n] = v
+                    n += 1
+                    let d = voronoi_dot(dims, v, v)
+                    if d < nearest {
+                        nearest = d
+                        closest = v
+                    }
+                }
+            }
+        }
+    }
+    let edge = FLT_MAX
+    for i in 0..points.len() {
+        let v = points[i]
+        let across = voronoi_sub4(v, closest)
+        if voronoi_dot(dims, across, across) > 0.0001 {
+            let middle = voronoi_scale4(voronoi_add4(closest, v), 0.5)
+            edge = minf(edge, voronoi_dot(dims, middle, voronoi_normalize(dims, across)))
+        }
+    }
+    edge
+}
+
+@inline(always)
+priv fn voronoi_radius(r: f32, dims: u32, coord: math.Vec4) -> f32 {
+    let c = voronoi_cell(coord)
+    let nearest = FLT_MAX
+    let closest = v4(0.0, 0.0, 0.0, 0.0)
+    let oi: i32 = 0
+    let oj: i32 = 0
+    let ok: i32 = 0
+    let ou: i32 = 0
+    let rk = voronoi_reach(dims, 3, 1)
+    let ru = voronoi_reach(dims, 4, 1)
+    for u in -ru..=ru {
+        for k in -rk..=rk {
+            for j in -1i32..=1 {
+                for i in -1i32..=1 {
+                    let p = voronoi_point(r, dims, c, i, j, k, u)
+                    let v = voronoi_sub4(p, c.local)
+                    let d = voronoi_dot(dims, v, v)
+                    if d < nearest {
+                        nearest = d
+                        closest = p
+                        oi = i
+                        oj = j
+                        ok = k
+                        ou = u
+                    }
+                }
+            }
+        }
+    }
+    nearest = FLT_MAX
+    let other = v4(0.0, 0.0, 0.0, 0.0)
+    for u in -ru..=ru {
+        for k in -rk..=rk {
+            for j in -1i32..=1 {
+                for i in -1i32..=1 {
+                    if i == 0 && j == 0 && k == 0 && u == 0 { continue }
+                    let p = voronoi_point(r, dims, c, i + oi, j + oj, k + ok, u + ou)
+                    let v = voronoi_sub4(closest, p)
+                    let d = voronoi_dot(dims, v, v)
+                    if d < nearest {
+                        nearest = d
+                        other = p
+                    }
+                }
+            }
+        }
+    }
+    voronoi_len(dims, voronoi_sub4(other, closest)) / 2.0
+}
+
+// One function for each loop, which gets its settings in registers and all of them for itself.
+
+@inline(never)
+priv fn voronoi_f1_2d(m: VoronoiMetric, e: f32, r: f32, x: f32, y: f32) -> VoronoiOutput {
+    voronoi_f1(m, e, r, 2, v4(x, y, 0.0, 0.0))
+}
+@inline(never)
+priv fn voronoi_f2_2d(m: VoronoiMetric, e: f32, r: f32, x: f32, y: f32) -> VoronoiOutput {
+    voronoi_f2(m, e, r, 2, v4(x, y, 0.0, 0.0))
+}
+@inline(never)
+priv fn voronoi_smooth_f1_2d(m: VoronoiMetric, e: f32, r: f32, x: f32, y: f32, smoothness: f32) -> VoronoiOutput {
+    voronoi_smooth_f1(m, e, r, 2, v4(x, y, 0.0, 0.0), smoothness)
+}
+@inline(never)
+priv fn voronoi_edge_2d(r: f32, x: f32, y: f32) -> f32 {
+    let points: [math.Vec4; 9] = [v4(0.0, 0.0, 0.0, 0.0); 9]
+    voronoi_edge(r, 2, v4(x, y, 0.0, 0.0), mut points)
+}
+@inline(never)
+priv fn voronoi_radius_2d(r: f32, x: f32, y: f32) -> f32 { voronoi_radius(r, 2, v4(x, y, 0.0, 0.0)) }
+@inline(never)
+priv fn voronoi_f1_3d(m: VoronoiMetric, e: f32, r: f32, x: f32, y: f32, z: f32) -> VoronoiOutput {
+    voronoi_f1(m, e, r, 3, v4(x, y, z, 0.0))
+}
+@inline(never)
+priv fn voronoi_f2_3d(m: VoronoiMetric, e: f32, r: f32, x: f32, y: f32, z: f32) -> VoronoiOutput {
+    voronoi_f2(m, e, r, 3, v4(x, y, z, 0.0))
+}
+@inline(never)
+priv fn voronoi_smooth_f1_3d(m: VoronoiMetric, e: f32, r: f32, x: f32, y: f32, z: f32, smoothness: f32) -> VoronoiOutput {
+    voronoi_smooth_f1(m, e, r, 3, v4(x, y, z, 0.0), smoothness)
+}
+@inline(never)
+priv fn voronoi_edge_3d(r: f32, x: f32, y: f32, z: f32) -> f32 {
+    let points: [math.Vec4; 27] = [v4(0.0, 0.0, 0.0, 0.0); 27]
+    voronoi_edge(r, 3, v4(x, y, z, 0.0), mut points)
+}
+@inline(never)
+priv fn voronoi_radius_3d(r: f32, x: f32, y: f32, z: f32) -> f32 { voronoi_radius(r, 3, v4(x, y, z, 0.0)) }
+@inline(never)
+priv fn voronoi_f1_4d(m: VoronoiMetric, e: f32, r: f32, x: f32, y: f32, z: f32, w: f32) -> VoronoiOutput {
+    voronoi_f1(m, e, r, 4, v4(x, y, z, w))
+}
+@inline(never)
+priv fn voronoi_f2_4d(m: VoronoiMetric, e: f32, r: f32, x: f32, y: f32, z: f32, w: f32) -> VoronoiOutput {
+    voronoi_f2(m, e, r, 4, v4(x, y, z, w))
+}
+@inline(never)
+priv fn voronoi_smooth_f1_4d(m: VoronoiMetric, e: f32, r: f32, x: f32, y: f32, z: f32, w: f32, smoothness: f32) -> VoronoiOutput {
+    voronoi_smooth_f1(m, e, r, 4, v4(x, y, z, w), smoothness)
+}
+@inline(never)
+priv fn voronoi_edge_4d(r: f32, x: f32, y: f32, z: f32, w: f32) -> f32 {
+    let points: [math.Vec4; 81] = [v4(0.0, 0.0, 0.0, 0.0); 81]
+    voronoi_edge(r, 4, v4(x, y, z, w), mut points)
+}
+@inline(never)
+priv fn voronoi_radius_4d(r: f32, x: f32, y: f32, z: f32, w: f32) -> f32 { voronoi_radius(r, 4, v4(x, y, z, w)) }
+
+// Fractal.
+
+/// One octave of the distance features.
+@inline(always)
+priv fn voronoi_octave(t: VoronoiTexture, dims: u32, p: math.Vec4) -> VoronoiOutput {
+    let m = t.metric
+    let e = t.exponent
+    let r = t.randomness
+    if t.feature == .F2 {
+        return match dims {
+            1 => voronoi_f2_1d(r, p.w),
+            2 => voronoi_f2_2d(m, e, r, p.x, p.y),
+            3 => voronoi_f2_3d(m, e, r, p.x, p.y, p.z),
+            _ => voronoi_f2_4d(m, e, r, p.x, p.y, p.z, p.w),
+        }
+    }
+    if t.feature == .SmoothF1 && t.smoothness != 0.0 {
+        return match dims {
+            1 => voronoi_smooth_f1_1d(r, p.w, t.smoothness),
+            2 => voronoi_smooth_f1_2d(m, e, r, p.x, p.y, t.smoothness),
+            3 => voronoi_smooth_f1_3d(m, e, r, p.x, p.y, p.z, t.smoothness),
+            _ => voronoi_smooth_f1_4d(m, e, r, p.x, p.y, p.z, p.w, t.smoothness),
+        }
+    }
+    match dims {
+        1 => voronoi_f1_1d(r, p.w),
+        2 => voronoi_f1_2d(m, e, r, p.x, p.y),
+        3 => voronoi_f1_3d(m, e, r, p.x, p.y, p.z),
+        _ => voronoi_f1_4d(m, e, r, p.x, p.y, p.z, p.w),
+    }
+}
+@inline(always)
+priv fn voronoi_octave_edge(r: f32, dims: u32, p: math.Vec4) -> f32 {
+    match dims {
+        1 => voronoi_edge_1d(r, p.w),
+        2 => voronoi_edge_2d(r, p.x, p.y),
+        3 => voronoi_edge_3d(r, p.x, p.y, p.z),
+        _ => voronoi_edge_4d(r, p.x, p.y, p.z, p.w),
+    }
+}
+@inline(always)
+priv fn voronoi_radius_any(r: f32, dims: u32, p: math.Vec4) -> f32 {
+    match dims {
+        1 => voronoi_radius_1d(r, p.w),
+        2 => voronoi_radius_2d(r, p.x, p.y),
+        3 => voronoi_radius_3d(r, p.x, p.y, p.z),
+        _ => voronoi_radius_4d(r, p.x, p.y, p.z, p.w),
+    }
+}
+
+/// `fractal_voronoi_x_fx`; `reach` is the largest distance one octave can have.
+@inline(always)
+priv fn voronoi_fractal(t: VoronoiTexture, dims: u32, p: math.Vec4, reach: f32) -> VoronoiOutput {
+    let amplitude: f32 = 1.0
+    let total: f32 = 0.0
+    let scale: f32 = 1.0
+    let out = VoronoiOutput { distance: 0.0, color: zero3(), position: v4(0.0, 0.0, 0.0, 0.0) }
+    let single = t.detail == 0.0 || t.roughness == 0.0
+    let last = std.f32.ceil(t.detail)
+    let i: f32 = 0.0
+    while i <= last {
+        let o = voronoi_octave(t, dims, voronoi_scale4(p, scale))
+        if single {
+            total = 1.0
+            out = o
+            break
+        }
+        let position = voronoi_scale4(o.position, 1.0 / scale)
+        if i <= t.detail {
+            total += amplitude
+            out.distance = noise_fma(o.distance, amplitude, out.distance)
+            out.color = madd3(o.color, amplitude, out.color)
+            out.position = voronoi_mix4(out.position, position, amplitude)
+            scale *= t.lacunarity
+            amplitude *= t.roughness
+        } else {
+            let r = t.detail - floorf(t.detail)
+            if r != 0.0 {
+                total = noise_mix(total, total + amplitude, r)
+                out.distance = noise_mix(out.distance, noise_fma(o.distance, amplitude, out.distance), r)
+                out.color = mix3(out.color, madd3(o.color, amplitude, out.color), r)
+                out.position = voronoi_mix4(out.position, voronoi_mix4(out.position, position, amplitude), r)
+            }
+        }
+        i += 1.0
+    }
+    if t.normalize {
+        out.distance /= total * reach
+        out.color = out.color.scale(1.0 / total)
+    }
+    out.position = if t.scale != 0.0 { voronoi_scale4(out.position, 1.0 / t.scale) } else { v4(0.0, 0.0, 0.0, 0.0) }
+    out
+}
+
+/// `fractal_voronoi_distance_to_edge`
+@inline(always)
+priv fn voronoi_fractal_edge(t: VoronoiTexture, dims: u32, p: math.Vec4, reach: f32) -> f32 {
+    let amplitude: f32 = 1.0
+    let total = reach
+    let scale: f32 = 1.0
+    let distance: f32 = 8.0
+    let single = t.detail == 0.0 || t.roughness == 0.0
+    let last = std.f32.ceil(t.detail)
+    let i: f32 = 0.0
+    while i <= last {
+        let at = voronoi_scale4(p, scale)
+        let o = voronoi_octave_edge(t.randomness, dims, at)
+        if single {
+            distance = o
+            break
+        }
+        if i <= t.detail {
+            total = noise_mix(total, reach / scale, amplitude)
+            distance = noise_mix(distance, minf(distance, o / scale), amplitude)
+            scale *= t.lacunarity
+            amplitude *= t.roughness
+        } else {
+            let r = t.detail - floorf(t.detail)
+            if r != 0.0 {
+                total = noise_mix(total, noise_mix(total, reach / scale, amplitude), r)
+                let d = noise_mix(distance, minf(distance, o / scale), amplitude)
+                distance = noise_mix(distance, minf(distance, d), r)
+            }
+        }
+        i += 1.0
+    }
+    if t.normalize { distance / total } else { distance }
+}
+
+/// `svm_node_tex_voronoi` for a clamped texture and a scaled point. `dims` is a literal.
+@inline(always)
+priv fn voronoi_node(t: VoronoiTexture, dims: u32, p: math.Vec4) -> VoronoiResult {
+    let half = noise_fma(0.5, t.randomness, 0.5)
+    if t.feature == .DistanceToEdge {
+        return VoronoiResult { distance: voronoi_fractal_edge(t, dims, p, half) }
+    }
+    if t.feature == .NSphereRadius {
+        return VoronoiResult { radius: voronoi_radius_any(t.randomness, dims, p) }
+    }
+    let reach = if dims == 1 {
+        half
+    } else {
+        voronoi_distance(t.metric, t.exponent, dims, v4(-half, -half, if dims >= 3 { -half } else { 0.0 }, if dims == 4 { -half } else { 0.0 }))
+    }
+    if t.feature == .F2 { reach *= 2.0 }
+    let o = voronoi_fractal(t, dims, p, reach)
+    VoronoiResult { distance: o.distance, color: o.color, position: v3(o.position.x, o.position.y, o.position.z), w: o.position.w }
+}
+
+/// Takes the point and `w` as floats, so that they arrive in registers: read from memory right
+/// after they were stored one by one, they cost more than a 1D texture.
+priv fn voronoi_eval(node: VoronoiTexture, x: f32, y: f32, z: f32, w: f32) -> VoronoiResult {
+    let t = VoronoiTexture {
+        w: 0.0
+        detail: clampf(node.detail, 0.0, 15.0)
+        roughness: saturate(node.roughness)
+        randomness: saturate(node.randomness)
+        smoothness: clampf(node.smoothness / 2.0, 0.0, 0.5)
+        ..node
+    }
+    let s = t.scale
+    match t.dimensions {
+        1 => voronoi_node(t, 1, v4(0.0, 0.0, 0.0, w * s)),
+        2 => voronoi_node(t, 2, v4(x * s, y * s, 0.0, 0.0)),
+        3 => voronoi_node(t, 3, v4(x * s, y * s, z * s, 0.0)),
+        _ => voronoi_node(t, 4, v4(x * s, y * s, z * s, w * s)),
+    }
+}
+
+/// Every output of the node.
+@inline(always)
+pub fn VoronoiTexture.eval(t: VoronoiTexture, p: math.Vec3) -> VoronoiResult { voronoi_eval(t, p.x, p.y, p.z, t.w) }
