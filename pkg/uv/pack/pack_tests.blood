@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+namespace uv.pack
+
+const COLUMNS: u64 = 9
+
+/// The options of a row of `cases`, as `tests/oracle/pack.py` writes them.
+priv fn options_of(row: [i32], margin: f32) -> Options {
+    Options {
+        rotate: row[1] != 0
+        rotate_method: match row[1] { 1 => .AxisAligned, 2 => .AxisAlignedX, 3 => .AxisAlignedY, 4 => .Cardinal, _ => .Any }
+        scale: row[2] != 0
+        merge_overlap: row[3] != 0
+        margin_method: match row[4] { 0 => .Scaled, 1 => .Add, _ => .Fraction }
+        margin
+        pin: row[5] != 0
+        pin_method: match row[5] { 1 => .Ignore, 2 => .LockRotation, 3 => .LockRotationScale, 4 => .LockScale, _ => .LockAll }
+        shape_method: match row[6] { 0 => .Aabb, 1 => .Convex, _ => .Concave }
+        aspect_y: row[8].to_f32()
+    }
+}
+
+priv fn target_of(n: i32) -> Target {
+    let editor = Editor { grid: [3, 2], cursor: math.Vec2 { x: 2.4, y: 1.3 } }
+    match n {
+        0 => .Square,
+        1 => .ClosestUdim(move editor),
+        2 => .ActiveUdim(move editor),
+        3 => .OriginalBox,
+        _ => .Region { min: ZERO, max: math.Vec2 { x: 1.0, y: 1.0 } },
+    }
+}
+
+priv fn set_name(group: str, i: i32) -> str {
+    let names: Vec<str> = match group {
+        "pack_options" => ["mixed"],
+        "pack_sets" => ["few", "one", "thin", "monkey", "star", "cylinder", "squares11", "squares18", "squares19", "squares26", "squares37", "overlap"],
+        "pack_many" => ["small200", "sizes130"],
+        _ => ["boxes1200"],
+    }
+    names[i.to_u64()].clone()
+}
+
+/// The triangles of each island of a layout.
+priv fn shapes(m: uv.Mesh, uvs: [math.Vec2], islands: uv.islands.Islands) -> Vec<Vec<math.Vec2>> {
+    let filler = uv.polyfill.Filler.new()
+    let out: Vec<Vec<math.Vec2>> = []
+    for i in 0..islands.len() {
+        let s = Island.new()
+        for f in islands.at(i) { s.add_polygon(uvs[m.first(f.to_u64())..m.end(f.to_u64())], mut filler) }
+        out.push(std.mem.take(mut s.triangles))
+    }
+    out
+}
+
+@derive(Copy)
+struct Grid { x: i64, y: i64 }
+
+/// A point in steps of 2^-28, 4e-9: exact for floats above 1/16, and for the others the step is a
+/// ten thousandth of the smallest margin.
+priv fn on_grid(p: math.Vec2) -> Grid {
+    Grid { x: std.f64.round(p.x.to_f64() * 268435456.0).to_i64(), y: std.f64.round(p.y.to_f64() * 268435456.0).to_i64() }
+}
+
+/// Whether the boxes around two triangles are apart. If not, their corners are near enough for the
+/// products in `turn` to fit.
+priv fn apart(a: [Grid; 3], b: [Grid; 3]) -> bool { all_below(a, b) || all_below(b, a) }
+
+priv fn all_below(a: [Grid; 3], b: [Grid; 3]) -> bool {
+    std.num.max(a[0].x, std.num.max(a[1].x, a[2].x)) <= std.num.min(b[0].x, std.num.min(b[1].x, b[2].x))
+        || std.num.max(a[0].y, std.num.max(a[1].y, a[2].y)) <= std.num.min(b[0].y, std.num.min(b[1].y, b[2].y))
+}
+
+priv fn turn(a: Grid, b: Grid, p: Grid) -> i64 { (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) }
+
+/// Whether a side of `a` has all of `b` on its outer side, or on it. In whole numbers.
+priv fn separates(a: [Grid; 3], b: [Grid; 3]) -> bool {
+    let wind = turn(a[0], a[1], a[2])
+    if wind == 0 { return true }
+    for i in 0..3 {
+        let out: u64 = 0
+        for q in b {
+            let t = turn(a[i], a[(i + 1) % 3], q)
+            if (if wind > 0 { t <= 0 } else { t >= 0 }) { out += 1 }
+        }
+        if out == 3 { return true }
+    }
+    false
+}
+
+priv fn to_segment(p: math.Vec2, a: math.Vec2, b: math.Vec2) -> f32 {
+    let d = b.sub(a)
+    let l = d.dot(d)
+    if l == 0.0 { return p.distance(a) }
+    p.distance(a.add(d.scale(uv.vec.clamp(p.sub(a).dot(d) / l, 0.0, 1.0))))
+}
+
+/// What a layout is worth: pairs of triangles of different islands that overlap, the smallest
+/// distance between two islands, and the share of the box around all that they fill.
+@derive(Copy)
+struct Score { overlaps: u64, gap: f32, filled: f32 }
+
+priv fn score(all: Vec<Vec<math.Vec2>>) -> Score {
+    let r = Score { overlaps: 0, gap: 1.0e9, filled: 0.0 }
+    let whole_box = uv.vec.Box2.EMPTY
+    let boxes = [bounds(s) for s in all]
+    for b in boxes {
+        whole_box.add(b.min)
+        whole_box.add(b.max)
+    }
+    for s in all {
+        let i: u64 = 0
+        while i < s.len() {
+            r.filled += std.f32.abs(uv.vec.cross_tri2(s[i], s[i + 1], s[i + 2])) * 0.5
+            i += 3
+        }
+    }
+    let size = whole_box.size()
+    // The square around the layout: that is what packing makes small.
+    let side = uv.vec.max(size.x, size.y)
+    r.filled /= side * side
+    for i in 0..all.len() {
+        for j in 0..i {
+            let dx = uv.vec.max(boxes[i].min.x - boxes[j].max.x, boxes[j].min.x - boxes[i].max.x)
+            let dy = uv.vec.max(boxes[i].min.y - boxes[j].max.y, boxes[j].min.y - boxes[i].max.y)
+            if uv.vec.max(dx, dy) >= r.gap { continue }
+            compare(all[i], all[j], mut r)
+        }
+    }
+    r
+}
+
+/// The room there should be between two islands: a margin around each.
+priv fn wanted_gap(m: uv.Mesh, before: [math.Vec2], after: [math.Vec2], pins: [bool], islands: uv.islands.Islands, o: Options) -> f32 {
+    if o.margin_method is .Fraction { return 2.0 * o.margin }
+    let filler = uv.polyfill.Filler.new()
+    let all: Vec<Island> = []
+    let scale: f32 = 0.0
+    for i in 0..islands.len() {
+        let s = Island { aspect_y: o.aspect_y, pinned: o.pin && has_pins(m, islands.at(i), Marks { seams: [], pins, faces: [], corners: [] }, o.params()) }
+        for f in islands.at(i) { s.add_polygon(before[m.first(f.to_u64())..m.end(f.to_u64())], mut filler) }
+        finalize(mut s, o.params(), mut filler)
+        if s.can_scale(o.params()) && scale == 0.0 {
+            // How the first of these islands grew, from its longest side.
+            let c0 = m.first(islands.at(i)[0].to_u64())
+            let a = before[c0].sub(before[c0 + 1])
+            let b = after[c0].sub(after[c0 + 1])
+            scale = std.f32.sqrt((b.x * b.x * o.aspect_y * o.aspect_y + b.y * b.y) / (a.x * a.x * o.aspect_y * o.aspect_y + a.y * a.y))
+        }
+        all.push(move s)
+    }
+    if !o.scale { scale = 1.0 }
+    2.0 * scale * (if o.margin_method is .Scaled { scaled_margin(all, o.params()) } else { o.margin })
+}
+
+priv fn compare(p: [math.Vec2], q: [math.Vec2], mut r: Score) {
+    let i: u64 = 0
+    while i < p.len() {
+        let a = [on_grid(p[i]), on_grid(p[i + 1]), on_grid(p[i + 2])]
+        let j: u64 = 0
+        while j < q.len() {
+            let b = [on_grid(q[j]), on_grid(q[j + 1]), on_grid(q[j + 2])]
+            if !apart(a, b) && !separates(a, b) && !separates(b, a) { r.overlaps += 1 }
+            for k in 0..3 {
+                for l in 0..3 {
+                    r.gap = uv.vec.min(r.gap, to_segment(p[i + k], q[j + l], q[j + (l + 1) % 3]))
+                    r.gap = uv.vec.min(r.gap, to_segment(q[j + k], p[i + l], p[i + (l + 1) % 3]))
+                }
+            }
+            j += 3
+        }
+        i += 3
+    }
+}
+
+/// The options that ran, as bits, so that a test can say that none was left out.
+@derive(Copy)
+struct Seen { rotate: u32, margin: u32, pin: u32, shape: u32, target: u32, count: u64 }
+
+/// Packs the cases of a group and compares each with what Blender made of it: every corner, that
+/// no two islands overlap, the room between them, and how much of the square they fill. Slow ones
+/// (Blender took `limit` seconds or more) only run when `UV_PACK_ALL` is set, best with
+/// `--release`. `part` takes every fourth case, so that four tests can share the work.
+priv fn check_group(group: str, part: u64, limit: f32) -> Seen needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let f = uv.fixture.load(group)?
+    let cases = f.i32s("cases")?
+    let margins = f.f32s("margins")?
+    let seconds = f.f32s("seconds")?
+    let all = std.sys.Env.var("UV_PACK_ALL").is_some()
+    let seen = Seen { rotate: 0, margin: 0, pin: 0, shape: 0, target: 0, count: 0 }
+    for k in 0..margins.len() {
+        if k % 4 != part || (seconds[k] >= limit && !all) { continue }
+        let row = cases.view_of()[k * COLUMNS..(k + 1) * COLUMNS]
+        let name = set_name(group, row[0])
+        let own = f.mesh(name)?
+        let m = own.view()
+        let pins = f.bools("$name.pins")?
+        let theirs = f.vec2s("after$k")?
+        let mine = own.uvs.clone()
+        let o = options_of(row, margins[k])
+        assert pack_mesh(m, mut mine, Marks { seams: [], pins, faces: [], corners: [] }, target_of(row[7]), o)
+
+        // UVs up to 58 in size, turned by an angle whose arc tangent comes from another library.
+        assert (k, uv.fixture.max_distance(mine, theirs) < 1.2e-6) == (k, true)
+
+        let parts = uv.islands.find(m, own.uvs, [], [])
+        let a = score(shapes(m, mine, parts))
+        let b = score(shapes(m, theirs, parts))
+        assert (k, a.filled >= b.filled * 0.99999) == (k, true)
+        if o.merge_overlap {
+            // Islands that overlapped before still do, and no others.
+            assert (k, a.overlaps) == (k, b.overlaps)
+        } else {
+            assert (k, a.overlaps) == (k, 0)
+            // Boxes keep the margin up to rounding: UVs up to 60 come in steps of 4e-6. The bitmap has at most 800 pixels for the
+            // layout, and thin corners may reach half a pixel further, in Blender too.
+            let slack: f32 = if o.shape_method is .Aabb { 2.0e-5 } else { 1.0 / 1600.0 }
+            assert (k, a.gap >= wanted_gap(m, own.uvs, mine, pins, parts, o) - slack) == (k, true)
+        }
+        seen.rotate |= 1u32 << row[1].to_u32()
+        seen.margin |= 1u32 << row[4].to_u32()
+        seen.pin |= 1u32 << row[5].to_u32()
+        seen.shape |= 1u32 << row[6].to_u32()
+        seen.target |= 1u32 << row[7].to_u32()
+        seen.count += 1
+    }
+    seen
+}
+
+/// Six ways to turn, three margins, four ways to hold pins (and none), three shapes, five targets.
+priv fn check_all_seen(parts: [Seen]) {
+    let s = parts[0]
+    for p in parts {
+        s.rotate |= p.rotate
+        s.margin |= p.margin
+        s.pin |= p.pin
+        s.shape |= p.shape
+        s.target |= p.target
+    }
+    assert (s.rotate, s.margin, s.pin) == (0b111111, 0b111, 0b111101) && (s.shape, s.target) == (0b111, 0b11111)
+}
+
+test "no option goes untested" {
+    provide { std.sys.Host } {
+        let f = uv.fixture.load("pack_options")?
+        let cases = f.i32s("cases")?
+        let seconds = f.f32s("seconds")?
+        let parts: Vec<Seen> = []
+        for k in 0..seconds.len() {
+            if seconds[k] >= QUICK { continue }
+            let at = k * COLUMNS
+            parts.push(Seen {
+                rotate: 1u32 << cases[at + 1].to_u32(), margin: 1u32 << cases[at + 4].to_u32(), pin: 1u32 << cases[at + 5].to_u32()
+                shape: 1u32 << cases[at + 6].to_u32(), target: 1u32 << cases[at + 7].to_u32(), count: 1
+            })
+        }
+        check_all_seen(parts)
+    }
+}
+
+const QUICK: f32 = 1.5
+
+test "options as in Blender, 1 of 4" { provide { std.sys.Host } { assert check_group("pack_options", 0, QUICK)?.count > 10 } }
+test "options as in Blender, 2 of 4" { provide { std.sys.Host } { assert check_group("pack_options", 1, QUICK)?.count > 10 } }
+test "options as in Blender, 3 of 4" { provide { std.sys.Host } { assert check_group("pack_options", 2, QUICK)?.count > 10 } }
+test "options as in Blender, 4 of 4" { provide { std.sys.Host } { assert check_group("pack_options", 3, QUICK)?.count > 10 } }
+test "shapes as in Blender, 1 of 4" { provide { std.sys.Host } { assert check_group("pack_sets", 0, QUICK)?.count > 10 } }
+test "shapes as in Blender, 2 of 4" { provide { std.sys.Host } { assert check_group("pack_sets", 1, QUICK)?.count > 10 } }
+test "shapes as in Blender, 3 of 4" { provide { std.sys.Host } { assert check_group("pack_sets", 2, QUICK)?.count > 10 } }
+test "shapes as in Blender, 4 of 4" { provide { std.sys.Host } { assert check_group("pack_sets", 3, QUICK)?.count > 10 } }
+test "many islands as in Blender, 1 of 4" { provide { std.sys.Host } { assert check_group("pack_many", 0, QUICK)?.count > 0 } }
+test "many islands as in Blender, 2 of 4" { provide { std.sys.Host } { assert check_group("pack_many", 1, QUICK)?.count > 0 } }
+test "many islands as in Blender, 3 of 4" { provide { std.sys.Host } { assert check_group("pack_many", 2, 2.5)?.count > 0 } }
+test "many islands as in Blender, 4 of 4" { provide { std.sys.Host } { assert check_group("pack_many", 3, QUICK)?.count > 0 } }
+test "1200 islands as in Blender, turned" { provide { std.sys.Host } { assert check_group("pack_boxes", 0, QUICK)?.count == 1 } }
+test "1200 islands as in Blender, upright" { provide { std.sys.Host } { assert check_group("pack_boxes", 1, QUICK)?.count == 1 } }
+
+test "islands go to the tile that Blender picks" {
+    provide { std.sys.Host } {
+        let f = uv.fixture.load("pack_tiles")?
+        let own = f.mesh("two")?
+        let n = own.corner_verts.len()
+        let cases = f.i32s("cases")?
+        let cursors = f.vec2s("cursors")?
+        let before = f.vec2s("before")?
+        let after = f.vec2s("after")?
+        for k in 0..cursors.len() {
+            let image: Image = match cases[k * 3] {
+                0 => .None,
+                1 => .Single,
+                _ => .Tiled { tiles: f.i32s("tiles")?, active: cases[k * 3 + 2].to_u64() },
+            }
+            let editor = Editor { grid: [3, 2], cursor: cursors[k], image: move image }
+            let target: Target = if cases[k * 3 + 1] == 1 { .ClosestUdim(move editor) } else { .ActiveUdim(move editor) }
+            let mine: Vec<math.Vec2> = [p for p in before.view_of()[k * n..(k + 1) * n]]
+            assert pack_mesh(own.view(), mut mine, Marks { seams: [], pins: [], faces: [], corners: [] }, target, Options { rotate: false, shape_method: .Aabb })
+            assert (k, uv.fixture.max_distance(mine, after.view_of()[k * n..(k + 1) * n])) == (k, 0.0)
+        }
+    }
+}
+
+test "only selected islands move, as in Blender" {
+    provide { std.sys.Host } {
+        let f = uv.fixture.load("islands")?
+        let names = ["cube", "cube_cut", "sphere", "cylinder", "torus", "hills", "holes", "monkey", "star", "fan"]
+        for k in 0..names.len() {
+            let name = names[k]
+            let own = f.mesh(name)?
+            let corners = f.bools("$name.select")?
+            let mine = own.uvs.clone()
+            let o = Options { rotate: false, scale: false, margin_method: .Add, margin: 0.01 }
+            assert pack_mesh(own.view(), mut mine, Marks { seams: [], pins: [], faces: [], corners }, .Square, o)
+            assert (k, uv.fixture.max_distance(mine, f.vec2s("$name.after")?) < 1.0e-6) == (k, true)
+        }
+    }
+}
+
+test "two meshes share a square as in Blender" {
+    provide { std.sys.Host } {
+        let f = uv.fixture.load("pack_multi")?
+        let names = ["cylinder", "star"]
+        let job = Job.new(Options { rotate_method: .Cardinal, shape_method: .Convex, margin: 0.01 }.params())
+        let meshes: Vec<uv.fixture.OwnedMesh> = []
+        for i in f.u32s("order")? {
+            let own = f.mesh(names[i.to_u64()])?
+            job.add(own.view(), own.uvs, Marks { seams: [], pins: [], faces: [], corners: [] }, 1.0)
+            meshes.push(move own)
+        }
+        assert job.run(.Square)
+        let order = f.u32s("order")?
+        for i in 0..order.len() {
+            let mine = meshes[i].uvs.clone()
+            job.apply(i, meshes[i].view(), mut mine)
+            let name = names[order[i].to_u64()]
+            assert uv.fixture.max_distance(mine, f.vec2s("$name.after")?) < 1.0e-6
+        }
+    }
+}
+
+test "ignored islands with pins stay where they are" {
+    provide { std.sys.Host } {
+        let f = uv.fixture.load("pack_options")?
+        let own = f.mesh("mixed")?
+        let m = own.view()
+        let pins = f.bools("mixed.pins")?
+        let mine = own.uvs.clone()
+        assert pack_uvs(m, mut mine, Marks { seams: [], pins, faces: [], corners: [] }, .Square, 1.0, Params { pin_method: .Ignore })
+        let parts = uv.islands.find(m, own.uvs, [], [])
+        for i in 0..parts.len() {
+            let held = false
+            let moved = false
+            for face in parts.at(i) {
+                for c in m.first(face.to_u64())..m.end(face.to_u64()) {
+                    if pins[c] { held = true }
+                    if mine[c] != own.uvs[c] { moved = true }
+                }
+            }
+            assert (i, moved) == (i, !held)
+        }
+    }
+}
+
+test "nothing to pack" {
+    let none: Vec<Island> = []
+    assert pack_islands(mut none, Params {}) == 1.0
+    let pinned: Vec<Island> = [Island { pinned: true }]
+    pinned[0].add_triangle(ZERO, math.Vec2 { x: 1.0, y: 0.0 }, math.Vec2 { x: 0.0, y: 1.0 })
+    assert pack_islands(mut pinned, Params { pin_method: .LockAll }) == 1.0
+}
