@@ -6,7 +6,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fluid_manta import INFLOW, OUTFLOW, Fix, Sim, keep, m, pack, smooth  # noqa: E402
+from fluid_manta import INFLOW, OUTFLOW, STRIDE, Fix, Sim, keep, m, pack, smooth  # noqa: E402
 
 X, Y, Z = 14, 12, 11
 rng = np.random.default_rng(5)
@@ -151,7 +151,7 @@ for name, f, fixing in (("open", F2, False), ("closed", C, True)):
     p = sim.real()
     m.solvePressure(flags=fl, vel=g, pressure=p, preconditioner=3, zeroPressureFixing=fixing)
     keep(fix, f"pressure_{name}_kept", sim.get(p))
-fix.add("stride", "i", [int(os.environ.get("FLUID_STRIDE", "29"))])
+fix.add("stride", "i", [STRIDE])
 fix.save("tests/data/fluid_smoke.fix")
 sys.stdout.flush()
 os._exit(0)
