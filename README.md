@@ -11,13 +11,13 @@ One cube with a Subdivision Surface and an Array modifier.
 A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
 
 <!-- status: written by tools/parity/parity readme -->
-**1,544 of 4,156 features done (37.2%)**, counted on 24 December 2026.
+**1,545 of 4,156 features done (37.2%)**, counted on 24 December 2026.
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
 | Function nodes | 53 | 54 | 98.1% |
 | Transform | 30 | 31 | 96.8% |
-| Physics | 107 | 114 | 93.9% |
+| Physics | 108 | 114 | 94.7% |
 | Modifiers | 45 | 49 | 91.8% |
 | Animation | 211 | 230 | 91.7% |
 | Shared nodes | 13 | 15 | 86.7% |
