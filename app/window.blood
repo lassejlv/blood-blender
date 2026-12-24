@@ -20,7 +20,9 @@ enum Msg {
     Begin { action: transform.GizmoAction, before: str },
     TransformKey(str),
     BoxSelect,
+    CircleSelect,
     Close,
+    ViewResult,
     MeshMode { name: str, extend: bool, expand: bool },
     EdgeAction { id: str, extend: bool },
     Type(str),
@@ -40,6 +42,7 @@ struct Desktop {
     menu: str = "", query: str = "", items: Vec<Item> = [], index: u64 = 0,
     file_request: Option<FileRequest> = .None,
     title: str = "Blood Blender",
+    result: ResultView = ResultView {},
     frame: i32 = 1, start: i32 = 1, end: i32 = 250, count: u64 = 0,
     status: str = "", tree: panels.Outliner = panels.Outliner {}, active: str = "", object: core.Object = core.Object {},
     properties: panels.Properties = panels.Properties {},
@@ -52,6 +55,11 @@ struct Desktop {
     transforming: Option<Transform> = .None,
     box_select: bool = false,
     box_drag: Option<RubberBand> = .None,
+    circle: bool = false,
+    radius: i32 = 25,
+    lasso: bool = false,
+    subtract: bool = false,
+    stroke: Vec<ui.view3d.MousePoint> = [],
     editing: bool = false,
     selection: u32 = 1,
     initialized: bool = false,
@@ -155,6 +163,10 @@ fn execute(mut a: Desktop, mut s: ops.Session, call: ops.Call) needs { std.sys.F
     a.menu = ""
     a.status = ""
     if file_request(call.id) is .Some(request) { a.file_request = .Some(request); return }
+    if call.id == "render.render" {
+        a.result.start = true
+        return
+    }
     let out = s.run_with_files([call.clone()], "Window") catch { e => { a.status = "$e"; return } }
     for report in out.reports { a.status = report.text.clone() }
     if out.status is .Finished { a.dirty = true }
@@ -183,6 +195,10 @@ fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.Input
     a.mouse = .Some(mouse)
     if a.transforming is .Some(_) { move_transform(mut a, mut s, e, mouse); return }
     if a.box_select { box_input(mut a, mut s, mouse, e); return }
+    if a.circle || a.lasso || (e.kind is .Down { button: .Right, .. } && (e.mods.cmd || e.mods.ctrl)) {
+        stroke_input(mut a, mut s, mouse, e)
+        return
+    }
     match e.kind {
         .Down { button: .Middle, .. } => a.drag = .Some(Drag { x, y, mods: e.mods, reversed: ui.view3d.current(s.context).view(s.context).upside_down() }),
         .Down { button: .Left, .. } => {
@@ -237,6 +253,10 @@ fn handle(mut a: Desktop, mut s: ops.Session, renderers: [viewport.Renderer], mo
             a.dirty = true
         },
         .Close => a.file_request = .Some(.Close),
+        .ViewResult => {
+            if a.result.visible { a.result.visible = false }
+            else { a.result.load = true }
+        },
         .Pointer { area, event } => {
             let n = view_slot(workspace(a), area)
             if n >= renderers.len() || area >= workspace(a).areas.len() { return }
@@ -253,6 +273,7 @@ fn handle(mut a: Desktop, mut s: ops.Session, renderers: [viewport.Renderer], mo
         .Begin { action, before } => begin_transform(mut a, mut s.context, action, before, .None),
         .TransformKey(key) => transform_key(mut a, mut s, key),
         .BoxSelect => { a.box_select = true; a.dirty = true; a.status = "Box Select      Drag to select      Shift   Add      Ctrl   Subtract" },
+        .CircleSelect => { a.circle = true; a.dirty = true; a.status = "Circle Select      Wheel   Radius      MMB   Subtract      Esc   Finish" },
         .Run(call) => execute(mut a, mut s, call),
         .Pick { uid, toggle } => pick(mut a, mut s, uid, toggle),
         .Edge { vertical, event } => adjust_edge(mut a, mut s, event, vertical),
@@ -267,9 +288,11 @@ fn handle(mut a: Desktop, mut s: ops.Session, renderers: [viewport.Renderer], mo
             open_menu(mut a, s.registry, "Area")
         },
         .Escape => {
+            if a.result.visible { a.result.visible = false; a.result.cancel = true; return }
             a.menu = ""; a.drag = .None
             if a.transforming is .Some(_) { transform_key(mut a, mut s, "Esc") }
             if a.box_select { a.box_select = false; a.box_drag = .None; a.dirty = true; a.status = "" }
+            if a.circle || a.lasso { end_stroke(mut a) }
         },
         .Type(text) => { a.query.push(text); search(mut a, s.registry) },
         .Backspace => {
@@ -318,6 +341,7 @@ fn time_input(mut a: Desktop, mut s: ops.Session, e: ui.InputEvent) needs { std.
 }
 
 struct Display {
+    job: Option<render.Job> = .None,
     scene: viewport.Scene = viewport.Scene {},
     rev: u64 = 0,
     editor: core.Bag = core.Bag { values: [] },
@@ -328,13 +352,14 @@ struct Display {
 }
 
 fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.app.Main, Msg>, mut cache: Display) -> bool
-    needs { ui.WindowHost, ui.LinuxGpuHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, viewport.gpu.Driver, std.sys.Host } fails { viewport.gpu.Error } {
+    needs { ui.WindowHost, ui.LinuxGpuHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, viewport.gpu.Driver, std.sys.Host, std.tasks.Tasks } fails { viewport.gpu.Error } {
     let messages = std.mem.take(mut a.pending)
     for msg in messages { handle(mut a, mut server.session, cache.renderers, msg.clone())? }
     if std.mem.take(mut a.file_request) is .Some(request) {
         a.menu = ""
         if handle_file(mut a, mut server.session, request) { return false }
     }
+    advance_render(mut a, mut cache, mut server.session, mut runner)
     if a.properties.clipboard != "" {
         let path = std.mem.take(mut a.properties.clipboard)
         let _ = runner.with_window(ui.app.MAIN) { mut sh =>
@@ -371,13 +396,14 @@ fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.
 
 fn turn(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut a: Desktop) -> bool needs { ui.WindowHost } {
     runner.next(mut a, { state, mut sh =>
+        if state.result.running { sh.frame() }
         sh.window_with(ui.app.MAIN, state.title, ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1360.0, h: 840.0 }, close: .Ask }, capacity: 1024 })
         sh.on_close(Msg.Close)
         sh.on_change({ info => Msg.Size { w: info.w, h: info.h, scale: info.scale, left: if std.os.macos() && !info.full_screen { std.f32.max(80.0, info.left) } else { info.left } } })
     }, { _, state, mut v => draw(state, mut v) }, { mut state, _, move msg, mut _cmd => state.pending.push(move msg) })
 }
 
-fn launch(mut s: mcp.Server) -> i32 needs { ui.WindowHost, ui.LinuxGpuHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, viewport.gpu.Driver, std.sys.Host } fails { viewport.gpu.Error } {
+fn launch(mut s: mcp.Server) -> i32 needs { ui.WindowHost, ui.LinuxGpuHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, viewport.gpu.Driver, std.sys.Host, std.tasks.Tasks } fails { viewport.gpu.Error } {
     ui.want_gpu()
     let a = Desktop {}
     if s.session.context.source.rev == 0 { s.session.context.source.rev = s.session.context.doc.rev }
@@ -405,6 +431,6 @@ fn launch(mut s: mcp.Server) -> i32 needs { ui.WindowHost, ui.LinuxGpuHost, ui.M
     0
 }
 
-pub fn window(mut s: mcp.Server) -> i32 needs { std.sys.Host, ui.WindowHost, ui.LinuxGpuHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, viewport.gpu.Driver } {
+pub fn window(mut s: mcp.Server) -> i32 needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, ui.LinuxGpuHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, viewport.gpu.Driver } {
     launch(mut s) catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
 }

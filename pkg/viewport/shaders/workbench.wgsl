@@ -44,6 +44,7 @@ struct V {
     @location(2) @interpolate(flat) surface: vec3f, // alpha, roughness, metallic
     @location(3) @interpolate(flat) id: u32,
     @location(4) @interpolate(flat) mirrored: u32,
+    @location(5) world_pos: vec3f,
 }
 
 fn position(v: u32) -> vec3f { return vec3f(positions[3u * v], positions[3u * v + 1u], positions[3u * v + 2u]); }
@@ -52,7 +53,8 @@ fn position(v: u32) -> vec3f { return vec3f(positions[3u * v], positions[3u * v 
     let ob = objects[o];
     let c = corners[i];
     var out: V;
-    out.pos = clip(view.winmat * vec4f(to_view(ob.model, position(c.x)), 1.0));
+    out.world_pos = (ob.model * vec4f(position(c.x), 1.0)).xyz;
+    out.pos = clip(view.winmat * (view.viewmat * vec4f(out.world_pos, 1.0)));
     out.normal = normalize(world_to_view_dir(normal_to_world(ob, unpack_normal(c.y))));
     let m = materials[ob.info.z + min(c.z, ob.info.w - 1u)];
     out.color = m.rgb;
@@ -80,6 +82,7 @@ struct GBuffer { @location(0) material: vec4f, @location(1) normal: vec2f, @loca
 
 fn faces_us(v: V, front: bool) -> bool { return front == (v.mirrored == 0u); }
 @fragment fn fs_opaque(v: V, @builtin(front_facing) facing: bool) -> GBuffer {
+    if (clipped(v.world_pos)) { discard; }
     let front = faces_us(v, facing);
     if (world.options.x != 0.0 && !front) { discard; }
     var out: GBuffer;
@@ -90,6 +93,7 @@ fn faces_us(v: V, front: bool) -> bool { return front == (v.mirrored == 0u); }
     return out;
 }
 @fragment fn fs_id(v: V, @builtin(front_facing) facing: bool) -> @location(0) u32 {
+    if (clipped(v.world_pos)) { discard; }
     if (world.options.x != 0.0 && !faces_us(v, facing)) { discard; }
     return v.id;
 }
@@ -176,6 +180,7 @@ fn weight(z: f32) -> f32 {
 }
 struct Accum { @location(0) accum: vec4f, @location(1) weight: vec4f }
 @fragment fn fs_transparent(v: V, @builtin(front_facing) facing: bool) -> Accum {
+    if (clipped(v.world_pos)) { discard; }
     if (world.options.x != 0.0 && !faces_us(v, facing)) { discard; }
     let color = shade(v.color, v.surface.y, v.surface.z, normalize(v.normal), incident(px(v.pos) * view.size.zw));
     let alpha = v.surface.x * world.mode.w;
