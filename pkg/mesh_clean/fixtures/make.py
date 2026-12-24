@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Writes the mesh and the cases of the parity checks: python3 make.py
 
-painted.json has two UV maps and two color attributes. The other meshes are those of ../mesh_select/fixtures and tools/parity/fixtures. The cases are random but
+painted.json has two UV maps and two color attributes, layers.json attributes of every type that has
+numbers. The other meshes are those of ../mesh_select/fixtures and tools/parity/fixtures. The cases are random but
 the same on every run.
 """
 import json
+import math
 import os
 import random
 
@@ -249,8 +251,175 @@ def link(rng, case, size):
     return {}
 
 
+LAYERS = "./fixtures/layers.json"
+SIZES = {"FLOAT": 1, "INT": 1, "BOOLEAN": 1, "INT8": 1, "FLOAT_VECTOR": 3, "QUATERNION": 4, "FLOAT4X4": 16, "INT16_2D": 2, "INT32_2D": 2, "FLOAT4": 4, "FLOAT_COLOR": 4,
+         "BYTE_COLOR": 4, "FLOAT2": 2}
+KINDS_OF = {
+    "a_float": ("FLOAT", "point"), "a_int": ("INT", "face"), "a_bool": ("BOOLEAN", "edge"), "a_vector": ("FLOAT_VECTOR", "point"), "a_quat": ("QUATERNION", "point"),
+    "a_matrix": ("FLOAT4X4", "face"), "a_int8": ("INT8", "edge"), "a_short2": ("INT16_2D", "corner"), "a_int2": ("INT32_2D", "corner"), "a_float4": ("FLOAT4", "edge"),
+    "c_point": ("FLOAT_COLOR", "point"), "c_corner": ("BYTE_COLOR", "corner"), "c_byte": ("BYTE_COLOR", "point"), "c_float": ("FLOAT_COLOR", "corner"),
+    "uv_one": ("FLOAT2", "corner"), "uv_two": ("FLOAT2", "corner"), ".sculpt_mask": ("FLOAT", "point"), ".sculpt_face_set": ("INT", "face"),
+    "skin_modifier_radius": ("FLOAT2", "point"), "skin_modifier_root": ("BOOLEAN", "point"), "custom_normal": ("INT16_2D", "corner")}
+PLAIN = [n for n in KINDS_OF if n[:2] in ("a_", "c_", "uv")]
+COLORS, UVS = [n for n in PLAIN if n[0] == "c"], [n for n in PLAIN if n[0] == "u"]
+
+
+def layers_file(rng):
+    with open(path(PATCH), encoding="utf-8") as f:
+        m = json.load(f)
+    count = {"point": len(m["positions"]) // 3, "edge": len(m["edges"]) // 2, "face": len(m["face_offsets"]) - 1, "corner": m["face_offsets"][-1]}
+    one = {"INT": lambda: rng.randint(-300, 300), "BOOLEAN": lambda: rng.randint(0, 1), "INT8": lambda: rng.randint(-128, 127), "INT16_2D": lambda: rng.randint(-3000, 3000),
+           "INT32_2D": lambda: rng.randint(-300, 300), "BYTE_COLOR": lambda: rng.randint(0, 255), "FLOAT_COLOR": lambda: round(rng.random(), 4)}
+
+    def quat():
+        q = [rng.gauss(0, 1) for _ in range(4)]
+        n = math.sqrt(sum(x * x for x in q))
+        return [round(x / n, 6) for x in q]
+
+    m["attributes"] = {}
+    for name, (kind, domain) in KINDS_OF.items():
+        n = count[domain]
+        make_one = one.get(kind, lambda: round(rng.uniform(-3, 3), 4))
+        data = [x for _ in range(n) for x in quat()] if kind == "QUATERNION" else [make_one() for _ in range(n * SIZES[kind])]
+        m["attributes"][name] = {"domain": domain, "size": SIZES[kind], "type": kind, "data": data}
+    with open(path(LAYERS), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(m, f, separators=(",", ":"))
+        f.write("\n")
+
+
+def with_layers(name, seed, count, props, edit=0.5, need=(), mode="w"):
+    """Cases with a few attributes in any order. need: groups of names of which one has to be there."""
+    rng = random.Random(seed)
+    size = shape(PATCH)
+    with open(os.path.join(HERE, name + ".jsonl"), mode, encoding="utf-8", newline="\n") as f:
+        for _ in range(count):
+            have = set(rng.sample(PLAIN, rng.randint(1, 7)))
+            for names in need:
+                have.add(rng.choice(names))
+            have = sorted(have)
+            rng.shuffle(have)
+            case = {"mesh": LAYERS, "layers": have, "edit": rng.random() < edit}
+            keys = rng.choice(MODES)
+            case["select"] = {k: some(rng, size[k]) if k == keys[0] else [] for k in keys}
+            case["active"] = rng.choice(have)
+            colors, uvs = [n for n in have if n in COLORS], [n for n in have if n in UVS]
+            if colors:
+                case["active_color"], case["render_color"] = rng.choice(colors), rng.choice(colors)
+            if uvs:
+                case["active_uv"], case["render_uv"] = rng.choice(uvs), rng.choice(uvs)
+            case["props"] = props(rng, case)
+            json.dump(case, f, separators=(",", ":"))
+            f.write("\n")
+
+
+TYPES = ["FLOAT", "INT", "BOOLEAN", "FLOAT_VECTOR", "FLOAT_COLOR", "QUATERNION", "FLOAT4X4", "INT8", "INT16_2D", "INT32_2D", "FLOAT2", "FLOAT4", "BYTE_COLOR"]
+DOMAINS = ["POINT", "EDGE", "FACE", "CORNER"]
+
+
+def new_layer(rng, case):
+    if rng.random() < 0.3:
+        case["groups"] = ["Mass", "Attribute"]
+    case["may_cancel"] = True
+    return {"name": rng.choice(("", "Mass", "Mass.007", "position", "sharp_face", "material_index", rng.choice(case["layers"]))), "domain": rng.choice(DOMAINS),
+            "data_type": rng.choice([*TYPES, "STRING", "FLOAT2", "FLOAT_COLOR"])}
+
+
+def elsewhere(rng, case):
+    """Domains of curves, instances and grease pencil, which a mesh refuses, and text, which nothing turns into."""
+    case["may_cancel"] = True
+    if rng.random() < 0.25:
+        return {"domain": "POINT", "data_type": "STRING"}
+    return {"domain": rng.choice(("CURVE", "INSTANCE", "LAYER")), "data_type": "FLOAT"}
+
+
+def turned(rng, case):
+    """Conversions through sines and arc tangents, on which C libraries differ in the last bit."""
+    name = rng.choice(("a_quat", "a_quat", "a_matrix", "a_vector", "a_float", "uv_one", "a_quat"))
+    if name not in case["layers"]:
+        case["layers"].append(name)
+    case["active"] = name
+    if name == "uv_one":
+        case["active_uv"] = case["render_uv"] = name
+    # Mixing whole matrices goes through more angles than the tolerance is for.
+    return {"domain": rng.choice(("FACE", "CORNER") if name == "a_matrix" else DOMAINS), "data_type": rng.choice(("FLOAT2", "FLOAT_VECTOR", "FLOAT4", "QUATERNION")) if name == "a_quat" else "QUATERNION"}
+
+
+def new_color(rng, case):
+    case["may_cancel"] = True
+    return {"name": rng.choice(("Color", "", "sharp_edge", rng.choice(case["layers"]))), "domain": rng.choice(("POINT", "CORNER")), "data_type": rng.choice(("FLOAT_COLOR", "BYTE_COLOR")),
+            "color": [round(rng.random(), 3) for _ in range(4)]}
+
+
+def converted(rng, case):
+    if rng.random() < 0.2:
+        case["groups"] = ["Attribute", "Mass"]
+        return {"mode": "VERTEX_GROUP"}
+    domain, kind = rng.choice(DOMAINS), rng.choice(TYPES)
+    # Those are in "turned", which has a tolerance.
+    if KINDS_OF[case["active"]][0] == "QUATERNION" and kind in ("FLOAT2", "FLOAT_VECTOR"):
+        kind = "FLOAT4"
+    if case["active"] == "a_quat" and domain in ("EDGE", "FACE"):
+        domain = "CORNER"
+    if kind == "QUATERNION" and KINDS_OF[case["active"]][0] in ("FLOAT4X4", "FLOAT_VECTOR", "FLOAT", "FLOAT2"):
+        kind = "FLOAT"
+    return {"domain": domain, "data_type": kind}
+
+
+def converted_color(rng, case):
+    return {"domain": rng.choice(("POINT", "CORNER")), "data_type": rng.choice(("FLOAT_COLOR", "BYTE_COLOR"))}
+
+
+def rendered(rng, case):
+    case["may_cancel"] = True
+    return {"name": rng.choice([*case["layers"], *COLORS, *[n for n in case["layers"] if n in COLORS]])}
+
+
+def filled(rng, case):
+    case["may_cancel"] = True
+    number = lambda: round(rng.uniform(-2, 2), 3)
+    case["props"] = {}
+    if rng.random() < 0.4:
+        keys = list(case["select"])
+        # Rotations are left to "turned".
+        case["others"] = [{"mesh": LAYERS, "layers": ["%s=%s" % (case["active"], rng.choice([n for n in PLAIN if n != "a_quat"]))], "select": {k: some(rng, 60) if k == keys[0] else [] for k in keys}}]
+    return {"value_float": number(), "value_float_vector_2d": [number(), number()], "value_float_vector_3d": [number() for _ in range(3)],
+            "value_float_vector_4d": [number() for _ in range(4)], "value_int": rng.randint(-100, 100), "value_int_vector_2d": [rng.randint(-100, 100) for _ in range(2)],
+            "value_color": [round(rng.random(), 3) for _ in range(4)], "value_bool": rng.random() < 0.5}
+
+
+def new_uv(rng, case):
+    if rng.random() < 0.4:
+        case["layers"] = [n for n in case["layers"] if n not in UVS] or ["a_float"]
+        case.pop("active_uv", None)
+        case.pop("render_uv", None)
+        case["active"] = rng.choice(case["layers"])
+    return {}
+
+
+def extra(names, share=1.0, alone=None):
+    """Adds layers that the operator is about. alone: the domain on which edit mode has nothing else,
+    because Blender frees the layer there without moving the ones after it, which then hold garbage."""
+    def props(rng, case):
+        if alone and case["edit"]:
+            case["layers"] = [n for n in case["layers"] if KINDS_OF[n][1] != alone] or ["a_short2"]
+            case["active"] = rng.choice(case["layers"])
+            for key, group in (("color", COLORS), ("uv", UVS)):
+                have = [n for n in case["layers"] if n in group]
+                for k in ("active_" + key, "render_" + key):
+                    case.pop(k, None)
+                    if have:
+                        case[k] = rng.choice(have)
+        for n in names:
+            if rng.random() < share:
+                case["layers"].insert(rng.randint(0, len(case["layers"])), n)
+        case["may_cancel"] = True
+        return {}
+    return props
+
+
 if __name__ == "__main__":
     painted(random.Random(19))
+    layers_file(random.Random(28))
     make("clear", 1, 40, MIXED, MODES, clear, FLAGS)
     make("sharp", 2, 50, MIXED, MODES, lambda rng, *_: {"clear": rng.random() < 0.5, "use_verts": rng.random() < 0.5}, FLAGS)
     make("shade", 3, 40, [*MIXED, MARKS, MARKS, MARKS], MODES, nothing, FLAGS)
@@ -278,3 +447,21 @@ if __name__ == "__main__":
     make("link", 25, 200, [*MIXED, "fixture:grid", "fixture:uv_sphere", "fixture:concave"], [V, ("verts", "edges")], link)
     make("concave", 26, 40, [PATCH, MARKS, "fixture:concave", CELLS], [F, V], nothing)
     make("bent", 27, 50, [*MIXED, "fixture:concave"], [F, ("edges", "faces")], lambda rng, *_: {"angle_limit": rng.choice((0.02, 0.0873, 0.3, 1.0))})
+    with_layers("layer_add", 29, 90, new_layer)
+    with_layers("layer_remove", 30, 80, nothing)
+    with_layers("layer_convert", 31, 160, converted, edit=0)
+    with_layers("layer_turn", 44, 40, turned, edit=0)
+    for name in "layer_add", "layer_convert":
+        with_layers(name, 45, 12, elsewhere, edit=0, mode="a")
+    with_layers("color_add", 32, 60, new_color)
+    with_layers("color_remove", 33, 60, nothing, need=[COLORS])
+    with_layers("color_copy", 34, 30, nothing, edit=0, need=[COLORS])
+    with_layers("color_convert", 35, 50, converted_color, edit=0, need=[COLORS])
+    with_layers("color_render", 36, 40, rendered, need=[COLORS])
+    with_layers("layer_set", 37, 120, filled, edit=1)
+    with_layers("uv_add", 38, 50, new_uv)
+    with_layers("uv_remove", 39, 40, nothing, need=[UVS])
+    with_layers("mask", 40, 30, extra([".sculpt_mask", ".sculpt_face_set"], 0.8, "point"))
+    with_layers("face_sets", 43, 30, extra([".sculpt_mask", ".sculpt_face_set"], 0.8, "face"))
+    with_layers("skin", 41, 30, extra(["skin_modifier_radius", "skin_modifier_root"], 0.5))
+    with_layers("normals", 42, 30, extra(["custom_normal"], 0.5))

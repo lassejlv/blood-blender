@@ -12,6 +12,8 @@ fields.SKIP.update({
     ("Bone", "bbone_custom_handle_end"), ("BoneCollection", "parent"), ("Armature", "active_collection_index"),
     ("Bone", "select"), ("Bone", "select_head"), ("Bone", "select_tail"),
     ("PoseBone", "select_head"), ("PoseBone", "select_tail"),
+    ("PoseBone", "motion_path"), ("PoseBone", "custom_shape_transform"),
+    ("PoseBone", "color"), ("Bone", "color"),
 })
 for prop, _ in fields.FIELDS["PoseBone"]:
     if prop.startswith("bbone_"):

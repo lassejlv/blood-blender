@@ -10,6 +10,8 @@ enum Msg {
     Size { w: f32, h: f32, scale: f32, left: f32 },
     Pointer { area: u64, part: u64, event: ui.InputEvent },
     ViewCommand { area: u64, call: ops.Call },
+    Brush(sculpt.Tool),
+    Radial(bool),
     Properties(panels.Msg),
     CloseEditor(ui.screen.WindowId),
     RefreshProject,
@@ -53,6 +55,7 @@ struct Desktop {
     properties: panels.Properties = panels.Properties {},
     auxiliary: Auxiliary = Auxiliary {},
     preferences: panels.PreferencesView = panels.PreferencesView {},
+    preference_file: panels.PreferenceFile = panels.PreferenceFile { directory: "" },
     screen: ui.screen.State = ui.screen.State {},
     edge: Option<EdgeDrag> = .None,
     timeline: ui.view2d.Timeline = ui.view2d.Timeline {},
@@ -72,6 +75,8 @@ struct Desktop {
     subtract: bool = false,
     stroke: Vec<ui.view3d.MousePoint> = [],
     editing: bool = false,
+    paint: Paint = Paint {},
+    workspace_modes: Map<str, core.ObjectMode> = Map.new(),
     selection: u32 = 1,
     initialized: bool = false,
     dirty: bool = true
@@ -120,6 +125,7 @@ fn refresh(mut a: Desktop, c: ops.Context) {
     a.count = d.selected().len()
     let p = d.active()
     a.active = ""
+    a.object = core.Object {}
     a.editing = false
     a.selection = ui.view3d.select_mode(c)
     if d.main.objects.get(p) is .Some(o) {
@@ -127,8 +133,9 @@ fn refresh(mut a: Desktop, c: ops.Context) {
         a.object = o.to_owned()
         a.editing = o.mode is .Edit && o.data.kind is .Mesh
     }
+    sync_paint(mut a, c)
     a.properties.sync_editor(c)
-    a.preferences.prefs = panels.preferences(c)
+    a.preferences.sync_editor(c)
     let sc = d.active_scene()
     a.frame = sc.frame_current
     a.start = sc.frame_start
@@ -200,6 +207,9 @@ fn execute(mut a: Desktop, mut s: ops.Session, call: ops.Call) needs { std.sys.F
         return
     }
     let out = s.run_with_files([call.clone()], "Window") catch { e => { a.status = "$e"; log_line(mut a, "${call.id}: $e"); return } }
+    if out.status is .Finished && (call.id == "workspace.activate" || call.id == "screen.workspace_cycle") {
+        workspace_mode(mut a, mut s)
+    }
     if out.status is .Finished { log_line(mut a, call.id) }
     for report in out.reports { a.status = report.text.clone(); log_line(mut a, report.text) }
     if out.status is .Finished { a.dirty = true }
@@ -214,7 +224,8 @@ fn navigate(mut a: Desktop, mut s: ops.Session, dx: f32, dy: f32, mods: ui.Mods,
     if (mods.ctrl || mods.cmd) && mods.shift {
         execute(mut a, mut s, one("view3d.dolly", "distance", .Single(dy * 0.01)))
     } else if mods.ctrl || mods.cmd {
-        let f = std.f32.clamp(std.f32.exp(-dy * 0.01), 0.01, 100.0)
+        let direction = if a.preferences.prefs.settings.invert_mouse_zoom { dy } else { -dy }
+        let f = std.f32.clamp(std.f32.exp(direction * 0.01), 0.01, 100.0)
         execute(mut a, mut s, one("view3d.zoom", "factor", .Single(f)))
     } else {
         let fields: Vec<(str, core.Value)> = [("dx", .Single(dx)), ("dy", .Single(dy))]
@@ -230,12 +241,16 @@ fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.Input
     a.mouse = .Some(mouse)
     if a.transforming is .Some(_) { move_transform(mut a, mut s, e, mouse); return }
     if a.box_select { box_input(mut a, mut s, mouse, e); return }
+    if a.object.mode == .Sculpt && paint_input(mut a, mut s.context, mouse, e) { return }
     if a.circle || a.lasso || (e.kind is .Down { button: .Right, .. } && (e.mods.cmd || e.mods.ctrl)) {
         stroke_input(mut a, mut s, mouse, e)
         return
     }
     match e.kind {
         .Down { button: .Middle, .. } => a.drag = .Some(Drag { x, y, mods: e.mods, reversed: ui.view3d.current(s.context).view(s.context).upside_down() }),
+        .Down { button: .Left, .. } if e.mods.opt && a.preferences.prefs.settings.use_mouse_emulate_3_button => {
+            a.drag = .Some(Drag { x, y, mods: e.mods, reversed: ui.view3d.current(s.context).view(s.context).upside_down() })
+        },
         .Down { button: .Left, .. } => {
             if x < 0.0 || x >= width(a) || y < 0.0 || y > height(a) { return }
             if e.mods.opt && !a.editing {
@@ -286,14 +301,24 @@ fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.Input
         .Up { .. } | .Cancel | .Blur => a.drag = .None,
         .Wheel { dx, dy, precise } => {
             if precise { navigate(mut a, mut s, -dx, dy, e.mods, false) }
-            else if dy != 0.0 { execute(mut a, mut s, one("view3d.zoom", "delta", .Int(if dy > 0.0 { -1 } else { 1 }))) }
+            else if dy != 0.0 {
+                let away = (dy > 0.0) != a.preferences.prefs.settings.invert_zoom_wheel
+                execute(mut a, mut s, one("view3d.zoom", "delta", .Int(if away { -1 } else { 1 })))
+            }
         },
         _ => {}
     }
 }
 
 fn handle(mut a: Desktop, mut s: ops.Session, renderers: [viewport.Renderer], move msg: Msg) needs { viewport.gpu.Driver, std.sys.Fs } fails { viewport.gpu.Error } {
+    if a.paint.drag is .Some(_) || a.paint.radial is .Some(_) {
+        if msg is .Accept && a.paint.radial is .Some(_) { finish_paint(mut a, mut s.context, false); return }
+        if msg is .Escape | .Close { finish_paint(mut a, mut s.context, true) }
+        if !(msg is .Pointer { .. } | .Size { .. } | .Close) { return }
+    }
     match move msg {
+        .Brush(tool) => { a.paint.tool = tool; a.menu = ""; a.dirty = true },
+        .Radial(strength) => start_radial(mut a, mut s.context, strength),
         .Size { w, h, scale, left } => {
             if w < a.width || h < a.height { a.initialized = false }
             a.width = w; a.height = h; a.scale = scale
@@ -443,6 +468,12 @@ fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.
     needs { ui.WindowHost, ui.LinuxGpuHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, viewport.gpu.Driver, std.sys.Host, std.tasks.Tasks } fails { viewport.gpu.Error } {
     let messages = std.mem.take(mut a.pending)
     for msg in messages { handle(mut a, mut server.session, cache.renderers, msg.clone())? }
+    let changed_settings = cache.editor != server.session.context.editor || a.preferences.prefs.is_dirty
+    if changed_settings && !a.preference_file.blocked && (!a.preferences.focused || a.file_request.is_some()) {
+        let error = a.preference_file.flush(mut server.session.context)
+        if error != "" { a.status = error; a.preference_file.blocked = true }
+        a.preferences.sync_editor(server.session.context)
+    }
     if panels.take_popup(mut server.session.context) is .Some(request) {
         open_popup(mut a, server.session, request)
         runner.invalidate_all()
@@ -450,6 +481,15 @@ fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.
     if std.mem.take(mut a.file_request) is .Some(request) {
         a.menu = ""
         if handle_file(mut a, mut server.session, request) { return false }
+    }
+    if a.paint.drag is .Some(_) {
+        if a.dirty {
+            patch_paint(mut a, mut cache, server.session.context)
+            draw_views(mut cache, a, server.session.context, mut runner)?
+            a.dirty = false
+            runner.invalidate_all()
+        }
+        return turn(mut runner, mut a)
     }
     tick(mut a, mut server.session, std.sys.Clock.now())
     advance_render(mut a, mut cache, mut server.session, mut runner)
@@ -518,6 +558,9 @@ fn turn(mut runner: ui.app.Runner<ui.screen.WindowId, Msg>, mut a: Desktop) -> b
 fn launch(mut s: mcp.Server) -> i32 needs { ui.WindowHost, ui.LinuxGpuHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, viewport.gpu.Driver, std.sys.Host, std.tasks.Tasks } fails { viewport.gpu.Error } {
     ui.want_gpu()
     let a = Desktop {}
+    a.preference_file.directory = panels.preference_directory()
+    a.status = a.preference_file.load(mut s.session.context)
+    a.preferences.sync_editor(s.session.context)
     if s.session.context.source.rev == 0 { s.session.context.source.rev = s.session.context.doc.rev }
     a.title = document_title(s.session.context)
     a.screen = ui.screen.startup()
@@ -537,7 +580,7 @@ fn launch(mut s: mcp.Server) -> i32 needs { ui.WindowHost, ui.LinuxGpuHost, ui.M
     defer socket.close()
     runner.set_idle_wait_ms(32)
     loop {
-        socket.poll(mut s)
+        if a.paint.drag is .None { socket.poll(mut s) }
         if !display(mut a, mut s, mut runner, mut cache)? { break }
     }
     0
