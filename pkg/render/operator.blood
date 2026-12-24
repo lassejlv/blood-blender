@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender source/blender/editors/render/render_internal.cc and intern/cycles/session/session.cpp.
+
+namespace render
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum LayerSamples {
+    @std.Default(default)
+    Use,
+    Bounded,
+    Ignore,
+}
+
+/// Render the active scene from its camera.
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "render.render", name: "Render", no_undo: true)
+pub struct Render {
+    /// Save a PNG as well as publishing Render Result.
+    write_still: bool = false,
+    filepath: str = "",
+    /// Texture paths to read before invoking the operator. The Image Texture setting uses the same name.
+    images: Vec<str> = [],
+    /// Additional view-layer pass switches, e.g. use_pass_normal and use_pass_z.
+    passes: Vec<str> = [],
+    @core.Rna(min: "1", max: "16777216")
+    samples: i32 = 16,
+    use_layer_samples: LayerSamples = LayerSamples.Use,
+    @core.Rna(min: "0", max: "2147483647")
+    seed: i32 = 0,
+    @core.Rna(min: "0", max: "1024")
+    max_bounces: i32 = 12,
+    use_light_tree: bool = true,
+    use_adaptive_sampling: bool = false,
+    @core.Rna(min: "0.0", max: "1.0")
+    adaptive_threshold: f32 = 0.01,
+    view_transform: View = View.Standard,
+    @core.Rna(min: "-32.0", max: "32.0")
+    exposure: f32 = 0.0,
+}
+
+pub fn register(mut registry: ops.Registry) {
+    registry.add(Render.op_type())
+    registry.add(SwapDimensions.op_type())
+}
+
+/// Flip the X and Y resolutions, as in scripts/startup/bl_operators/render.py.
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "render.swap_dimensions", name: "Swap Dimensions", no_undo: true)
+pub struct SwapDimensions {}
+
+impl ops.Operator for SwapDimensions {
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let scene = c.doc.scene
+        let rows = c.doc.main.scenes.edit(scene)
+        let x = rows[0].render.resolution_x
+        rows[0].render.resolution_x = rows[0].render.resolution_y
+        rows[0].render.resolution_y = x
+        .Finished
+    }
+}
+
+pub fn Render.settings(r: Render) -> trace.Settings {
+    trace.Settings {
+        samples: r.samples.to_u32(), seed: r.seed.to_u32(), max_bounces: r.max_bounces.to_u32(),
+        pattern: .BlueNoisePure, light_tree: r.use_light_tree, adaptive: r.use_adaptive_sampling, adaptive_threshold: r.adaptive_threshold,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Running, Finished, Cancelled }
+
+@derive(Copy, Show)
+pub struct Progress { state: State, samples: u32, total: u32, fraction: f32 }
+
+/// One snapshot. Advance it between events, and publish only a completed image.
+pub struct Job {
+    session: trace.Session
+    library: Library
+    state: State
+    view_transform: View
+    exposure: f32
+    filepath: Option<str>
+    passes: Vec<Pass>
+}
+
+pub fn Job.start(mut c: ops.Context, r: Render, move images: Vec<Image>) -> Job needs { std.tasks.Tasks } fails { ops.Error } {
+    if r.samples < 1 || r.samples > 16777216 || r.seed < 0 || r.max_bounces < 0 || r.max_bounces > 1024 {
+        fail .Failed("Invalid sample, seed or bounce count")
+    }
+    if r.write_still && r.filepath.is_empty() { fail .Failed("Specify a PNG filepath when write_still is enabled") }
+    let snapshot = prepare(mut c, r.settings(), move images)?
+    if r.use_layer_samples is .Ignore || (r.use_layer_samples is .Bounded && snapshot.scene.settings.samples > r.samples.to_u32()) {
+        snapshot.scene.settings.samples = r.samples.to_u32()
+    }
+    if snapshot.scene.settings.samples > 16777216 { fail .Failed("View layer sample limit exceeded") }
+    let film = trace.FilmSettings {}
+    let passes: Vec<Pass> = []
+    for name in r.passes {
+        let .Some(pass) = pass_info(name) else { fail .Failed("Unknown render pass: $name") }
+        if !film.passes.contains(pass.id) { film.passes.push(pass.id); passes.push(pass.clone()) }
+    }
+    let camera: view trace.Camera = snapshot.scene.camera
+    if camera.width.to_u64() * camera.height.to_u64() * (5 + (film.passes.len() - 1) * 3) > 134217728 {
+        fail .Failed("Requested passes exceed the render working limit; reduce resolution or pass count")
+    }
+    let session = trace.Session.new(snapshot.scene, snapshot.library, film)
+    Job {
+        session, library: snapshot.library, state: .Running, view_transform: r.view_transform, exposure: r.exposure, passes,
+        filepath: if r.write_still { .Some(r.filepath.clone()) } else { .None },
+    }
+}
+
+pub fn Job.progress(j: Job) -> Progress {
+    let total = j.session.kernel.settings.samples
+    let samples = j.session.samples
+    Progress { state: j.state, samples, total, fraction: if j.state is .Finished { 1.0 } else { samples.to_f32() / total.to_f32() } }
+}
+
+pub fn Job.step(mut j: Job, samples: u32) -> Progress needs { std.tasks.Tasks } {
+    if j.state is .Running {
+        j.session.step(j.library, samples)
+        if j.session.is_done() { j.state = .Finished }
+    }
+    j.progress()
+}
+
+pub fn Job.cancel(mut j: Job) {
+    if j.state is .Running { j.state = .Cancelled }
+}
+
+pub fn Job.image(j: Job) -> pixels.Buffer { combined(j.session.image) }
+
+pub fn Job.read_pass(j: Job, name: str) -> Option<pixels.Buffer> {
+    let .Some(pass) = pass_info(name) else { return .None }
+    let image: view trace.Image = j.session.image
+    if !image.film.wanted.contains(pass.id) { return .None }
+    .Some(pixels.Buffer.from_data(image.width.to_u64(), image.height.to_u64(), image.channels(pass.id).to_u64(), image.read(pass.id)))
+}
+
+pub fn Job.preview(j: Job) -> pixels.raster.Bytes { display(j.image(), j.view_transform, j.exposure) }
+
+pub fn Job.publish(j: Job, mut c: ops.Context) -> ops.Status fails { ops.Error } {
+    if j.state is .Cancelled { return .Cancelled }
+    if j.state is .Running { fail .Failed("The render is not finished") }
+    let image = j.image()
+    let data = png(image, j.view_transform, j.exposure) catch { e => fail .Failed("Cannot encode Render Result: $e") }
+    let passes: Vec<(str, core.Value)> = []
+    for pass in j.passes {
+        let channels = j.session.image.channels(pass.id)
+        let numbers = j.session.image.read(pass.id)
+        let bytes: Vec<u8> = Vec.with_capacity(numbers.len() * 4)
+        for x in numbers {
+            let n = x.to_bits()
+            for i in 0u32..4 { bytes.push(((n >> (8 * i)) & 255).to_u8()) }
+        }
+        passes.push((pass.name.clone(), core.Value.Struct([
+            ("channels", core.Value.Int(channels.to_i64())), ("data", core.Value.Str(std.enc.base64_str(bytes, .Standard))),
+        ])))
+    }
+    let result = core.Value.Struct([
+        ("width", core.Value.Int(image.w.to_i64())), ("height", core.Value.Int(image.h.to_i64())),
+        ("samples", core.Value.Int(j.session.samples.to_i64())), ("mime_type", core.Value.Str("image/png")),
+        ("data", core.Value.Str(std.enc.base64_str(data, .Standard))), ("passes", core.Value.Struct(move passes)),
+    ])
+    c.editor.values.retain { pair => pair.0 != "render.result" }
+    c.editor.values.push(("render.result", move result))
+    if j.filepath is .Some(path) { c.write_file(path, move data) }
+    c.info("Rendered ${image.w}×${image.h}, ${j.session.samples} samples")
+    .Finished
+}
+
+/// Last completed render as a PNG, for an MCP image block or the window's image editor.
+pub fn result(c: ops.Context) -> Option<view core.Value> {
+    for i in 0..c.editor.values.len() {
+        if c.editor.values[i].0 == "render.result" { return .Some(c.editor.values[i].1) }
+    }
+    .None
+}
+
+pub fn result_png(c: ops.Context) -> Option<Vec<u8>> {
+    let .Some(info) = result(c) else { return .None }
+    let .Some(data) = info.field("data") else { return .None }
+    if data is .Str(text) { return (try std.enc.base64_decode_vec(text, .Standard)).ok() }
+    .None
+}
+
+impl ops.Operator for Render {
+    fn op_poll(c: ops.Context) -> Option<str> {
+        let d: view core.Doc = c.doc
+        if !d.main.scenes.has(d.scene) { return .Some("No active scene") }
+        let id = d.active_scene().camera
+        let .Some(o) = d.main.objects.get(id) else { return .Some("No active camera") }
+        if !d.main.cameras.has(o.data) { return .Some("The active camera has no camera data") }
+        .None
+    }
+    fn op_reads(p: Self) -> Vec<str> { p.images.clone() }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let images: Vec<Image> = []
+        for path in p.images {
+            let data = c.file(path)?
+            let image = Image.png(path, data, true) catch { e => fail .Failed("Cannot load $path: $e") }
+            images.push(move image)
+        }
+        provide { std.tasks.Tasks.Deterministic } {
+            let j = Job.start(mut c, p, move images)?
+            let _ = j.step(j.progress().total)
+            j.publish(mut c)?
+        }
+    }
+}

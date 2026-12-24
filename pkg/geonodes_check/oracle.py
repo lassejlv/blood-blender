@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Drivers for checks of geometry nodes that need more than one node.
 
+`node`: what the driver `node` of tools/parity does, with every kind of geometry as input and a "frame".
+
 `tree`: a case has "interface" {"in": [["Name", "NodeSocketFloat"], ..], "out": [..]}, "nodes" and
 "links". They become a node group, and the group node is read as the driver `node` reads any other,
 with the same "inputs" and "outputs".
@@ -9,6 +11,17 @@ with the same "inputs" and "outputs".
     "links": [["Group Input", "Geometry", "set", "Geometry"], ["set", "Geometry", "Group Output", "Geometry"]]
 
 An input can be a data-block: {"data": "OBJECT", "name": "a"} makes it, or takes the one of that name.
+
+A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one of them:
+
+    "fixture:cube", or any file with a mesh or one of the following
+    {"points": [x, y, z, ..], "attributes": {"NAME": {"type": "INT", "domain": "point", "data": [..]}}}
+    {"curves": [x, y, z, ..], "offsets": [0, 4, ..], "attributes": {}}
+    {"layers": [{"name": "a", "strokes": [x, y, z, ..], "offsets": [0, 4, ..], "attributes": {}}, ..], "attributes": {}}
+    {"instances": [geometry, ..], "handles": [0, 1, ..], "matrices": [[16 numbers, row by row], ..]}
+
+"inputs" and "props" are those of the group. What the group has no input for says which modes of the
+nodes inside it the case goes through, for the score.
 
 A property that is a collection of items takes a list of {"name", "socket_type"}; "paired_output" names
 the node that ends a zone.
@@ -71,7 +84,7 @@ def make_group(case):
         for name, kind in sides.get(side, ()):
             group.interface.new_socket(name, in_out=in_out, socket_type=kind)
     nodes = {"Group Input": group.nodes.new("NodeGroupInput"), "Group Output": group.nodes.new("NodeGroupOutput")}
-    pairs = []
+    pairs, menus = [], []
     for spec in case["nodes"]:
         node = group.nodes.new(spec["type"])
         node.name = spec["name"]
@@ -80,6 +93,8 @@ def make_group(case):
         for k, v in (spec.get("props") or {}).items():
             if k == "paired_output":
                 pairs.append((node, v))
+            elif node.bl_idname == "FunctionNodeInputMenu":
+                menus.append((node, "value", v))
             elif node.bl_rna.properties[k].type == "COLLECTION":
                 add_items(getattr(node, k), v)
             else:
@@ -90,10 +105,104 @@ def make_group(case):
         for name, value in (spec.get("inputs") or {}).items():
             if isinstance(value, dict):
                 value = data_block(value["data"], value["name"])
-            drivers.find_socket(nodes[spec["name"]].inputs, name).default_value = value
+            s = drivers.find_socket(nodes[spec["name"]].inputs, name)
+            if s.bl_idname == "NodeSocketMenu":
+                menus.append((s, "default_value", value))
+            else:
+                s.default_value = value
     for a, out, b, into in case["links"]:
         group.links.new(drivers.find_socket(nodes[a].outputs, out), drivers.find_socket(nodes[b].inputs, into))
+    if menus:  # What a menu can be is only known once it is linked to the node that has the items.
+        group.interface_update(bpy.context)
+        for owner, name, value in menus:
+            setattr(owner, name, value)
     return group
+
+
+def add_attributes(owner, spec):
+    for name, a in (spec.get("attributes") or {}).items():
+        items.add_attribute(owner, name, a)
+
+
+def fill_strokes(owner, spec, key, add):
+    offsets = spec["offsets"]
+    add([b - a for a, b in zip(offsets, offsets[1:])])
+    at = owner.attributes.get("position") or owner.attributes.new("position", "FLOAT_VECTOR", "POINT")
+    at.data.foreach_set("vector", spec[key])
+    add_attributes(owner, spec)
+
+
+def geometry_socket(tree, spec):
+    """The output of nodes that make this geometry."""
+    if isinstance(spec, str):  # A file: a mesh, or anything else described here.
+        inner = items.read(spec)
+        spec = {"mesh": spec} if "positions" in inner else inner
+    if "join" in spec or "instances" in spec:
+        join = tree.nodes.new("GeometryNodeJoinGeometry")
+        for part in reversed(spec.get("join") or spec["instances"]):  # The newest link comes first.
+            out = geometry_socket(tree, part)
+            if "instances" in spec:
+                one = tree.nodes.new("GeometryNodeGeometryToInstance")
+                tree.links.new(out, one.inputs[0])
+                out = one.outputs[0]
+            tree.links.new(out, join.inputs[0])
+        if "join" in spec:
+            return join.outputs[0]
+        flat = [m[r * 4 + c] for m in spec["matrices"] for c in range(4) for r in range(4)]
+        places = {"points": [0] * 3 * len(spec["handles"]), "attributes": {
+            "which": {"type": "INT", "domain": "point", "data": spec["handles"]},
+            "where": {"type": "FLOAT4X4", "domain": "point", "data": flat}}}
+        put = tree.nodes.new("GeometryNodeInstanceOnPoints")
+        tree.links.new(geometry_socket(tree, places), put.inputs["Points"])
+        tree.links.new(join.outputs[0], put.inputs["Instance"])
+        put.inputs["Pick Instance"].default_value = True
+        place = tree.nodes.new("GeometryNodeSetInstanceTransform")
+        for name, kind, socket in (("which", "INT", put.inputs["Instance Index"]), ("where", "FLOAT4X4", place.inputs["Transform"])):
+            read = tree.nodes.new("GeometryNodeInputNamedAttribute")
+            read.data_type = kind
+            read.inputs["Name"].default_value = name
+            tree.links.new(next(o for o in read.outputs if o.enabled), socket)
+        tree.links.new(put.outputs[0], place.inputs[0])
+        out = place.outputs[0]
+        for name in ("which", "where"):
+            forget = tree.nodes.new("GeometryNodeRemoveAttribute")
+            forget.inputs["Name"].default_value = name
+            tree.links.new(out, forget.inputs[0])
+            out = forget.outputs[0]
+        return out
+    if "mesh" in spec:
+        data = items.make_mesh(spec["mesh"])
+    elif "points" in spec:
+        data = bpy.data.pointclouds.new("points")
+        data.resize(len(spec["points"]) // 3)
+        data.attributes["position"].data.foreach_set("vector", spec["points"])
+        add_attributes(data, spec)
+    elif "curves" in spec:
+        data = bpy.data.hair_curves.new("curves")
+        fill_strokes(data, spec, "curves", data.add_curves)
+    else:
+        data = bpy.data.grease_pencils.new("pencil")
+        for layer in spec["layers"]:
+            drawing = data.layers.new(layer["name"]).frames.new(1).drawing
+            fill_strokes(drawing, layer, "strokes", drawing.add_strokes)
+        add_attributes(data, spec)
+    info = tree.nodes.new("GeometryNodeObjectInfo")
+    info.inputs["Object"].default_value = drivers.add_object("input", data)
+    return info.outputs["Geometry"]
+
+
+fill_plain_inputs = drivers.fill_inputs
+
+
+def fill_inputs(tree, node, inputs, given):
+    rest = {}
+    for name, value in (inputs or {}).items():
+        s = drivers.find_socket(node.inputs, name)
+        if s is not None and s.bl_idname == "NodeSocketGeometry" and (isinstance(value, str) or isinstance(value, dict) and "node" not in value):
+            tree.links.new(geometry_socket(tree, value), s)
+        else:
+            rest[name] = value
+    fill_plain_inputs(tree, node, rest, given)
 
 
 def tree(case, w):
@@ -107,7 +216,22 @@ def tree(case, w):
             old(owner, props, objects)
 
     items.set_props = set_props
+    drivers.fill_inputs = fill_inputs
     try:
+        # The other inputs only say which modes of the nodes inside the case goes through.
+        have = {name for name, _ in (case.get("interface") or {}).get("in", ())}
+        case = {**case, "inputs": {k: v for k, v in (case.get("inputs") or {}).items() if k in have}}
         return drivers.geometry_node({**case, "feature": "node.GeometryNodeGroup", "props": {"node_tree": "@"}}, w)
     finally:
         items.set_props = old
+        drivers.fill_inputs = fill_plain_inputs
+
+
+def node(case, w):
+    """The driver `node`, with the geometries described above."""
+    drivers.fill_inputs = fill_inputs
+    bpy.context.scene.frame_set(case.get("frame", 1))
+    try:
+        return drivers.node(case, w)
+    finally:
+        drivers.fill_inputs = fill_plain_inputs
