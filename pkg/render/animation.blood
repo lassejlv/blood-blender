@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports RE_RenderAnim of source/blender/render/intern/pipeline.cc, for the active scene: every frame
+// goes into one movie, or into an image file of its own.
+
+namespace render
+
+/// A render of many frames. `next` renders one; the window calls it between events, the operator
+/// one after the other.
+pub struct Animation {
+    settings: Render
+    /// The frames that are left, the next one last.
+    left: Vec<i32>
+    total: u64
+    reel: Option<video.Reel> = .None
+    path: str
+    first: i32
+    last: i32
+}
+
+/// Whether the scene renders into a movie file.
+priv fn is_movie(r: core.RenderSettings) -> bool { r.image_settings.file_format == .Ffmpeg }
+
+/// The output path of a scene, "//" being the folder of its file.
+pub fn output_path(c: ops.Context, path: str) -> str {
+    if !path.starts_with("//") { return path.clone() }
+    let folder = std.path.parent(c.source.path) catch { std.NotFound {} => "" }
+    if folder.is_empty() { path[2..].clone() } else { std.path.join(folder, path[2..].clone()) }
+}
+
+/// The path of one image: the frame number stands where the # are, or behind the name.
+pub fn image_path(path: str, r: core.RenderSettings, frame: i32) -> str {
+    let ending = match r.image_settings.file_format { .Png => ".png", .Tiff => ".tif", .Targa | .TargaRaw => ".tga", .Hdr => ".hdr", .Iris => ".rgb", _ => "" }
+    let name = path.clone()
+    if r.use_file_extension && std.text.ascii_lower_str(name).ends_with(ending) { name = name[..name.len() - ending.len()].clone() }
+    let file = name.rfind("/") catch { std.NotFound {} => 0 }
+    let end = name.len()
+    while end > file && name.byte(end - 1) != '#' { end -= 1 }
+    let from = end
+    while from > file && name.byte(from - 1) == '#' { from -= 1 }
+    let numbered = if from == end { "$name${video.digits(frame, 4)}" } else { "${name[..from]}${video.digits(frame, end - from)}${name[end..]}" }
+    if r.use_file_extension { "$numbered$ending" } else { numbered }
+}
+
+/// A finished picture as the file wants it. Without an alpha channel it lies over black.
+priv fn over_black(b: pixels.Buffer) -> pixels.Buffer {
+    let out = b.clone()
+    for i in 0..b.w * b.h { out.data[i * 4 + 3] = 1.0 }
+    out
+}
+
+/// Scene-linear to display colors in floats, with alpha still multiplied in.
+priv fn display_floats(b: pixels.Buffer, view: View, exposure: f32) -> pixels.Buffer {
+    let out = pixels.Buffer.new(b.w, b.h, 4)
+    let scale = exposure.exp2()
+    for i in 0..b.w * b.h {
+        let a = b.data[i * 4 + 3]
+        for k in 0u64..3 {
+            let x = b.data[i * 4 + k] * scale
+            if a > 0.0 && a < 1.0 { x = x / a }
+            if view == .Standard { x = if x < 0.0031308 { 12.92 * x } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 } }
+            out.data[i * 4 + k] = if a > 0.0 && a < 1.0 { x * a } else { x }
+        }
+        out.data[i * 4 + 3] = a
+    }
+    out
+}
+
+/// The image of a frame as the bytes of a file.
+pub fn image_file(b: pixels.Buffer, r: core.RenderSettings, view: View, exposure: f32) -> Vec<u8> fails { ops.Error } {
+    let how = r.image_settings
+    let flat = if how.color_mode == .Rgba { b.clone() } else { over_black(b) }
+    let bytes = display(flat, view, exposure)
+    let kept: pixels.raster.Bytes = if how.color_mode == .Rgba { bytes.clone() } else {
+        let out = pixels.raster.Bytes.new(b.w, b.h, 3)
+        for i in 0..b.w * b.h { for k in 0u64..3 { out.data[i * 3 + k] = bytes.data[i * 4 + k] } }
+        out
+    }
+    if !(how.file_format is .Png | .Tiff | .Targa | .TargaRaw | .Iris | .Hdr) {
+        fail .Failed("Animations are not written in this image format yet: choose PNG, TIFF, Targa, Iris or Radiance HDR, or a movie")
+    }
+    try {
+        match how.file_format {
+            .Tiff => pixels.tiff.write(.Byte(kept), pixels.tiff.Options {})?,
+            .Targa => pixels.targa.write(kept, pixels.targa.Options {})?,
+            .TargaRaw => pixels.targa.write(kept, pixels.targa.Options { rle: false })?,
+            .Iris => pixels.iris.write(kept, "render")?,
+            .Hdr => pixels.hdr.write(flat),
+            _ => pixels.png.write(.Byte(kept), pixels.png.Options { compression: how.compression.to_u8() })?,
+        }
+    } catch { e => fail .Failed("Cannot write the image: $e") }
+}
+
+/// The movie that a scene asks for.
+pub fn movie_spec(c: ops.Context) -> video.Spec fails { ops.Error } {
+    let s = c.doc.active_scene()
+    let r = s.render
+    let w = std.num.max(1u64, r.resolution_x.to_u64() * r.resolution_percentage.to_u64() / 100)
+    let h = std.num.max(1u64, r.resolution_y.to_u64() * r.resolution_percentage.to_u64() / 100)
+    let codec = video.codec_in(r.ffmpeg.format, r.ffmpeg.codec)
+    if codec is .H264 | .H265 | .Mpeg4 | .Mpeg1 | .Mpeg2 | .Theora | .Webm | .Av1 && (w % 2 != 0 || h % 2 != 0) && r.ffmpeg.constant_rate_factor != .Lossless {
+        fail .Failed("This video codec needs an even width and height, and the render has $w x $h pixels: change the resolution")
+    }
+    let notes: Vec<(str, str)> = [("Scene", c.doc.main.id(c.doc.scene).name.clone())]
+    if c.doc.main.objects.has(s.camera) { notes.push(("Camera", c.doc.main.id(s.camera).name.clone())) }
+    if !c.source.path.is_empty() { notes.push(("File", c.source.path.clone())) }
+    let depth = if video.supports_depth(codec, r.image_settings.color_depth) { r.image_settings.color_depth } else { core.ColorDepth.Bits8 }
+    let alpha = r.image_settings.color_mode == .Rgba && video.supports_alpha(codec, r.ffmpeg.ffmpeg_prores_profile)
+    video.Spec {
+        width: w, height: h, fps: r.fps, fps_base: r.fps_base, pixel_aspect_x: r.pixel_aspect_x, pixel_aspect_y: r.pixel_aspect_y,
+        color_mode: if alpha { core.ColorMode.Rgba } else if r.image_settings.color_mode == .Bw { core.ColorMode.Bw } else { core.ColorMode.Rgb }, color_depth: depth, ffmpeg: r.ffmpeg.clone(), notes,
+    }
+}
+
+/// A rendered picture for a movie.
+pub fn movie_picture(b: pixels.Buffer, spec: video.Spec, view: View, exposure: f32) -> video.Picture {
+    let flat = if spec.color_mode == .Rgba { b.clone() } else { over_black(b) }
+    if spec.color_depth == .Bits8 { .Bytes(display(flat, view, exposure)) } else { .Floats(display_floats(flat, view, exposure)) }
+}
+
+/// Gets ready: checks the path and the settings of the scene, and that the movie can be written.
+pub fn Animation.start(c: ops.Context, p: Render) -> Animation fails { ops.Error } {
+    let s = c.doc.active_scene()
+    let first = p.frame_start
+    let last = p.frame_end
+    if first == 0 && last == 0 { first = s.frame_start; last = s.frame_end }
+    if last < first { fail .Failed("The animation ends at frame $last, before it starts at $first: set the frame range of the scene") }
+    let r = s.render
+    let path = if p.filepath.is_empty() { output_path(c, r.filepath) } else { output_path(c, p.filepath) }
+    if path.is_empty() { fail .Failed("Set an output path first, in render.filepath of the scene or in filepath") }
+    let left: Vec<i32> = []
+    let at = first
+    while at <= last { left.push(at); at += std.num.max(1i32, s.frame_step) }
+    left.reverse()
+    let settings = p.clone()
+    settings.write_still = false
+    let a = Animation { settings, total: left.len(), left, path: path.clone(), first, last }
+    if is_movie(r) {
+        let spec = movie_spec(c)?
+        let answer = c.file(video.writer_request(spec))?
+        video.answered_writer(answer) catch { e => fail .Failed(e.text()) }
+        a.reel = .Some(video.Reel.new(spec))
+        a.path = video.movie_path(path, r, first, last, 0)
+    }
+    a
+}
+
+/// Renders the next frame. Answers false when there was none left.
+pub fn Animation.next(mut a: Animation, mut c: ops.Context, images: [Image]) -> bool needs { std.tasks.Tasks } fails { ops.Error } {
+    if a.left.is_empty() { return false }
+    let frame = a.left.pop() ?? 0
+    show_frame(mut c, frame)
+    let copies: Vec<Image> = [i.clone() for i in images]
+    let job = Job.start(mut c, a.settings, copies)?
+    let _ = job.step(job.progress().total)
+    a.keep(mut c, frame, job.image())?
+    true
+}
+
+priv fn show_frame(mut c: ops.Context, frame: i32) {
+    c.doc.tick()
+    let scene = c.doc.main.scenes.edit(c.doc.scene)
+    scene[0].frame_current = frame
+    scene[0].frame_subframe = 0.0
+    c.update()
+}
+
+/// Puts a finished frame into the movie or its file.
+pub fn Animation.keep(mut a: Animation, mut c: ops.Context, frame: i32, image: pixels.Buffer) fails { ops.Error } {
+    let r = c.doc.active_scene().render.clone()
+    if std.mem.take(mut a.reel) is .Some(reel) {
+        if image.w != reel.spec.width || image.h != reel.spec.height {
+            fail .Failed("The render has ${image.w} x ${image.h} pixels and the movie ${reel.spec.width} x ${reel.spec.height}: turn off crop to border")
+        }
+        reel.add(movie_picture(image, reel.spec, a.settings.view_transform, a.settings.exposure))
+        a.reel = .Some(move reel)
+        return
+    }
+    c.write_file(image_path(a.path, r, frame), image_file(image, r, a.settings.view_transform, a.settings.exposure)?)
+}
+
+/// Hands the movie on to be written, and says what was made.
+pub fn Animation.finish(move a: Animation, mut c: ops.Context) {
+    let Animation { reel, path, total, .. } = move a
+    if move reel is .Some(reel) { c.write_file(path, reel.bytes()) }
+    c.info("Rendered $total frames to $path")
+}
+
+/// The whole animation at once, for the operator.
+priv fn render_animation(mut c: ops.Context, p: Render, move images: Vec<Image>) -> ops.Status needs { std.tasks.Tasks } fails { ops.Error } {
+    let before = (c.doc.active_scene().frame_current, c.doc.active_scene().frame_subframe)
+    let a = Animation.start(c, p)?
+    while a.next(mut c, images)? {}
+    a.finish(mut c)
+    show_frame(mut c, before.0)
+    let scene = c.doc.main.scenes.edit(c.doc.scene)
+    scene[0].frame_subframe = before.1
+    c.update()
+    .Finished
+}
