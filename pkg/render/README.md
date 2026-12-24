@@ -17,6 +17,8 @@ The live `setting.cycles.bake_type` sweep compares all twelve types at one and f
 
 ## Window and MCP
 
+To link lights or shadows, make the emitter active, select the receiving or blocking geometry and run `object.light_linking_receivers_link` or `object.light_linking_blockers_link` with `link_state` set to `INCLUDE` or `EXCLUDE`. The corresponding `_select` operators select the linked members. Unlink with `object.light_linking_unlink_from_collection` using `collection` and `on`. Linking collections stay outside the scene hierarchy. As in Cycles, each distinct combination of emitters takes one of 64 light or shadow sets.
+
 For simplification culling, enable `use_simplify` and `use_camera_cull` or `use_distance_cull` on the request and opt each object in via `objects`. Camera margins are fractions of the frame; distance margins are in scene units. If both are active, both must reject the object. `use_pixel_jitter` replaces the per-sample reconstruction filter with a Halton offset per render batch.
 
 Shader AOV outputs write the named active view-layer pass. Color passes have four channels including coverage; Value passes have one. The render request also accepts additional `aov_colors` and `aov_values` lists. Read them by name via `Job.read_pass` or the published result's `passes`, like named light groups.
