@@ -205,7 +205,7 @@ def camera(w, scene):
         s = F(cam.ortho_scale) / (ratio * F(2))
         aspect = [a * s for a in aspect]
         ratio = F(cam.ortho_scale) / F(2)
-    fov = F(2) * F(math.atan(F(0.5) * sensor / F(cam.lens) / ratio))
+    fov = F(2) * F(math.atan(F(0.5) * sensor * (F(1) / F(cam.lens)) * (F(1) / ratio)))
     shift = [F(cam.shift_x), F(cam.shift_y)]
     if cam.type == "PANO":
         plane = [shift[0], F(1) + shift[0], shift[1], F(1) + shift[1]]
