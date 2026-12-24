@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Subdivides test meshes with the real Blender and writes what went in and what came out.
 
-    blender --background --python make.py -- OUT_DIR [small|sweep|bench]
+    blender --background --python make.py -- OUT_DIR [small|sweep|bench|parity]
+    xvfb-run -a blender -t 1 --factory-startup --gpu-backend opengl --python make.py -- OUT_DIR [multires|multires_sweep]
 
 `small` makes the cases in this folder; `sweep` makes several hundred bigger ones that are not kept
-in the repository; `bench` makes a few large ones and prints how long Blender takes. A case is a list of arrays: name length u8, name, kind u8 (0 i32, 1 f32), count
+in the repository; `bench` makes a few large ones and prints how long Blender takes. The multires
+sets go through sculpt mode, which needs a window, and one thread, because Blender's threads race
+for points that several faces share. A case is a list of arrays: name length u8, name, kind u8 (0 i32, 1 f32), count
 u32, data, all little-endian.
 """
+import json
 import math
 import os
 import random
 import struct
 import sys
+import traceback
 
 import bmesh
 import bpy
@@ -214,7 +219,7 @@ TYPES = {"FLOAT": ("value", 1, "f4"), "FLOAT2": ("vector", 2, "f4"), "FLOAT_VECT
          "BOOLEAN": ("value", 1, "i4")}
 
 
-def add_attributes(me, seed):
+def add_attributes(me, seed, normals=True):
     """One attribute of every type on every domain, two vertex groups, and custom normals."""
     rnd = random.Random(seed)
     for domain in ("POINT", "EDGE", "FACE", "CORNER"):
@@ -238,6 +243,8 @@ def add_attributes(me, seed):
             else:
                 data = [rnd.uniform(-2, 2) for _ in range(n)]
             a.data.foreach_set(prop, data)
+    if not normals:
+        return me
     normals = []
     for loop in me.loops:
         x, y, z = me.corner_normals[loop.index].vector
@@ -397,27 +404,239 @@ def torus(n, m):
 def bench():
     """Times the modifier alone. A Triangulate that skips quads keeps it from being the last one,
     which Blender would put off, and a Cast in front moves the vertices without a new topology."""
-    for name, me, level in [("monkey", add_uv(SHAPES["monkey"](), 1, 0), 5), ("torus", torus(256, 256), 2),
-                            ("ico", bm_mesh(lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=6, radius=1)), 2)]:
-        run(name, me, level=1)
-        ob = bpy.data.objects.new("o", me)
-        bpy.context.scene.collection.objects.link(ob)
+    def time(name, ob, m):
         cast = ob.modifiers.new("c", "CAST")
-        m = ob.modifiers.new("s", "SUBSURF")
-        m.levels = level
+        ob.modifiers.move(len(ob.modifiers) - 1, 0)
         ob.modifiers.new("t", "TRIANGULATE").min_vertices = 5
         times = []
         for i in range(12):
             cast.factor = .1 + .01 * i
             bpy.context.view_layer.update()
             dg = bpy.context.evaluated_depsgraph_get()
-            times.append(ob.evaluated_get(dg).modifiers["s"].execution_time * 1000)
+            times.append(ob.evaluated_get(dg).modifiers[m.name].execution_time * 1000)
         faces = len(ob.evaluated_get(dg).data.polygons)
-        print(f"{name}: {len(me.polygons)} faces, level {level}, {faces} out: first {times[0]:.1f} ms, moved {sorted(times[1:])[len(times) // 2 - 1]:.1f} ms")
+        print(f"{name}: {len(ob.data.polygons)} faces, {faces} out: first {times[0]:.1f} ms, moved {sorted(times[1:])[len(times) // 2 - 1]:.1f} ms")
         ob.modifiers.clear()
 
+    for name, me, level, attributes in [
+            ("monkey", add_uv(SHAPES["monkey"](), 1, 0), 5, None), ("torus", torus(256, 256), 2, None),
+            ("ico", bm_mesh(lambda bm: bmesh.ops.create_icosphere(bm, subdivisions=6, radius=1)), 2, None),
+            ("attributes", torus(128, 128), 2, 1)]:
+        run(name, me, level=1, attributes=attributes)
+        ob = bpy.data.objects.new("o", me)
+        bpy.context.scene.collection.objects.link(ob)
+        if attributes is not None:
+            for g in range(3):
+                ob.vertex_groups.new(name=f"g{g}")
+        m = ob.modifiers.new("s", "SUBSURF")
+        m.levels = level
+        time(name, ob, m)
 
-bpy.ops.wm.read_factory_settings(use_empty=True)
+    me = torus(64, 64)
+    ob = bpy.data.objects.new("o", me)
+    bpy.context.scene.collection.objects.link(ob)
+    activate(ob)
+    m = ob.modifiers.new("M", "MULTIRES")
+    for _ in range(4):
+        bpy.ops.object.multires_subdivide(modifier="M", mode="CATMULL_CLARK")
+    smooth = shape_of(ob, 4)
+    reshape(ob, 4, smooth + np.random.default_rng(1).uniform(-.02, .02, smooth.size).astype("f4"))
+    arrays = [("settings", np.array([4, 4, 1, 0, 0, 2, 1], "i4"))] + topology(me, "")
+    activate(ob)
+    dump(os.path.join(OUT, "multires.bin"), arrays + [("disps", grids(twin(ob)))])
+    m.levels = 4
+    time("multires", ob, m)
+
+
+def evaluated(ob):
+    dg = bpy.context.evaluated_depsgraph_get()
+    return bpy.data.meshes.new_from_object(ob.evaluated_get(dg), depsgraph=dg)
+
+
+def shape_of(ob, level):
+    """The mesh the multires modifier makes at a level."""
+    ob.modifiers["M"].levels = level
+    me = evaluated(ob)
+    co = get(me.vertices, "co", 3, "f4")
+    bpy.data.meshes.remove(me)
+    return co
+
+
+def activate(ob):
+    bpy.context.view_layer.update()
+    for o in bpy.context.scene.objects:
+        o.select_set(o == ob)
+    bpy.context.view_layer.objects.active = ob
+
+
+def twin(ob):
+    """A copy to work on, displacement included."""
+    new = ob.copy()
+    new.data = ob.data.copy()
+    bpy.context.scene.collection.objects.link(new)
+    activate(new)
+    return new
+
+
+def grids(ob):
+    """The displacement grids of a multires object, by way of an external file. Spoils the object."""
+    path = os.path.join(OUT, "grids.btx")
+    activate(ob)
+    bpy.ops.object.multires_external_save(filepath=path, modifier="M")
+    with open(path, "rb") as f:
+        data = f.read()
+    os.remove(path)
+    corners = len(ob.data.loops)
+    area = (2 ** (ob.modifiers["M"].total_levels - 1) + 1) ** 2
+    return np.frombuffer(data[-corners * area * 12:], "<f4").copy()
+
+
+def reshape(ob, level, co):
+    """Moves the vertices a level has to `co`."""
+    ob.modifiers["M"].levels = level
+    other = bpy.data.objects.new("t", evaluated(ob))
+    other.data.vertices.foreach_set("co", co)
+    bpy.context.scene.collection.objects.link(other)
+    activate(ob)
+    other.select_set(True)
+    bpy.ops.object.multires_reshape(modifier="M")
+    bpy.data.objects.remove(other)
+
+
+def run_multires(name, me, seed, top=3, quality=3, corners=False, creases=True):
+    noise = np.random.default_rng(seed)
+    ob = bpy.data.objects.new("o", me)
+    bpy.context.scene.collection.objects.link(ob)
+    activate(ob)
+    m = ob.modifiers.new("M", "MULTIRES")
+    m.quality, m.use_creases = quality, creases
+    m.boundary_smooth = "PRESERVE_CORNERS" if corners else "ALL"
+    low = max(top - 1, 1)
+    arrays = [("settings", np.array([top, quality, 1, 0, corners, 2, creases], "i4")), ("low", np.array([low], "i4"))]
+    arrays += topology(me, "") + [("edge_creases", values(me, "crease_edge")), ("vert_creases", values(me, "crease_vert"))]
+
+    # From nothing to one level, straight and smooth.
+    for mode in ("SIMPLE", "LINEAR"):
+        t = twin(ob)
+        bpy.ops.object.multires_subdivide(modifier="M", mode=mode)
+        arrays.append((f"first_{mode.lower()}", grids(t)))
+        bpy.data.objects.remove(t)
+    activate(ob)
+    for _ in range(top):
+        bpy.ops.object.multires_subdivide(modifier="M", mode="CATMULL_CLARK")
+
+    # Random displacement, and the meshes it gives.
+    smooth = shape_of(ob, top)
+    size = np.abs(get(me.vertices, "co", 3, "f4")).max()
+    target = smooth + noise.uniform(-.03, .03, smooth.size).astype("f4") * size
+    reshape(ob, top, target)
+    arrays += [("target", target), ("disps", grids(twin(ob)))]
+    arrays += [(f"out{level}", shape_of(ob, level)) for level in range(1, top + 1)]
+
+    # Sculpt mode turns the grids into a mesh and back; Inflate moves along the normals of the grids.
+    for level in {low, top}:
+        t = twin(ob)
+        before = shape_of(t, level)
+        t.modifiers["M"].sculpt_levels = level
+        bpy.ops.object.mode_set(mode="SCULPT")
+        bpy.ops.sculpt.mesh_filter(type="INFLATE", strength=.25, iteration_count=1)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        after = shape_of(t, level)
+        arrays += [(f"inflate{level}", (after - before) * 4), (f"inflated{level}", after), (f"inflated_disps{level}", grids(t))]
+        bpy.data.objects.remove(t)
+
+    # New positions for a lower level carry the details of the levels above along.
+    t = twin(ob)
+    lower = shape_of(t, low) + noise.uniform(-.1, .1, len(shape_of(t, low))).astype("f4") * size
+    reshape(t, low, lower)
+    arrays += [("lower", lower), ("lower_disps", grids(t))]
+    bpy.data.objects.remove(t)
+
+    for mode in ("CATMULL_CLARK", "SIMPLE", "LINEAR"):
+        t = twin(ob)
+        bpy.ops.object.multires_subdivide(modifier="M", mode=mode)
+        arrays.append((f"finer_{mode.lower()}", grids(t)))
+        bpy.data.objects.remove(t)
+
+    for refit in (False, True):
+        t = twin(ob)
+        t.modifiers["M"].levels = top
+        bpy.ops.object.multires_base_apply(modifier="M", apply_heuristic=refit)
+        arrays.append((f"base{int(refit)}", get(t.data.vertices, "co", 3, "f4")))
+        arrays.append((f"base{int(refit)}_disps", grids(t)))
+        bpy.data.objects.remove(t)
+    dump(os.path.join(OUT, name + ".bin"), arrays)
+    bpy.data.objects.remove(ob)
+
+
+def multires():
+    run_multires("multires_cube", CUBE(), 1, top=2)
+    run_multires("multires_mixed", crease(SHAPES["mixed"](), 3), 2, top=2)
+    run_multires("multires_prism", SHAPES["prism5"](), 3, top=1)
+    run_multires("multires_loose", SHAPES["loose"](), 4, top=2, corners=True)
+    run_multires("multires_fins", SHAPES["fins3"](), 5, top=2)
+
+
+def multires_sweep():
+    rnd = random.Random(7)
+    makers = [x for x in SHAPES.items() if x[0] not in ("wire", "monkey")] + [(f"blob{i}", lambda i=i: blob(i)) for i in range(4)]
+    for n, (name, make) in enumerate(makers):
+        for k in range(3):
+            me = make()
+            if k:
+                crease(me, n * 3 + k, .4, .3)
+            run_multires(f"{name}_{k}", me, n * 3 + k, top=rnd.choice([1, 2, 3, 4]) if len(me.polygons) < 40 else rnd.choice([1, 2]),
+                         quality=rnd.choice([1, 2, 3, 3, 4, 6]), corners=rnd.random() < .4, creases=k < 2 or rnd.random() < .5)
+
+
+def parity():
+    """The input meshes of ../parity.json. Only the shapes and random values come from here."""
+    for name, me, attributes in [("mixed", crease(SHAPES["mixed"](), 1), 1), ("loose", crease(SHAPES["loose"](), 2), 2),
+                                 ("fins", crease(SHAPES["fins3"](), 3), None), ("soup", crease(soup(4), 4), None),
+                                 ("flipped", SHAPES["flipped"](), None)]:
+        add_uv(me, 3, .4)
+        if attributes is not None:
+            add_attributes(me, attributes, normals=False)
+        data = {k: a.tolist() for k, a in topology(me, "")}
+        data["attributes"] = {}
+        for a in me.attributes:
+            head = a.name.split("_")[0]
+            if head not in ("POINT", "EDGE", "FACE", "CORNER", "crease", "UVMap"):
+                continue
+            prop, width, dtype = TYPES[a.data_type]
+            values = get(a.data, "color" if a.data_type == "BYTE_COLOR" else prop, width, "?" if a.data_type == "BOOLEAN" else dtype)
+            data["attributes"][a.name] = {"domain": a.domain.lower(), "size": width, "type": a.data_type,
+                                          "data": [int(x) if values.dtype.kind in "ib" else round(float(x), 9) for x in values]}
+        with open(os.path.join(OUT, name + ".json"), "w") as f:
+            json.dump(data, f, separators=(",", ":"))
+            f.write("\n")
+
+
+def in_window(work):
+    """Runs `work` with the context the operators need, once Blender has its window."""
+    def go():
+        code = 1
+        try:
+            window = bpy.context.window_manager.windows[0]
+            area = next(a for a in window.screen.areas if a.type == "VIEW_3D")
+            with bpy.context.temp_override(window=window, area=area, region=next(r for r in area.regions if r.type == "WINDOW")):
+                for ob in list(bpy.data.objects):
+                    bpy.data.objects.remove(ob)
+                work()
+            print("cases written to", OUT)
+            code = 0
+        except Exception:
+            traceback.print_exc()
+        sys.stdout.flush()
+        os._exit(code)
+    bpy.app.timers.register(go, first_interval=.5)
+
+
+OUT = os.path.abspath(OUT)
 os.makedirs(OUT, exist_ok=True)
-{"small": small, "sweep": sweep, "bench": bench}[SET]()
-print("cases written to", OUT)
+if SET.startswith("multires"):
+    in_window({"multires": multires, "multires_sweep": multires_sweep}[SET])
+else:
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    {"small": small, "sweep": sweep, "bench": bench, "parity": parity}[SET]()
+    print("cases written to", OUT)
