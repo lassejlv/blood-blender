@@ -1,0 +1,732 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+//
+// Runs a compiled shader. The nodes that read the point are ported from intern/cycles/kernel/svm:
+// svm.h, geometry.h, tex_coord.h, attribute.h, displace.h, camera.h, light_path.h, wireframe.h,
+// vector_transform.h, convert.h and closure.h (Blender 5.3.1).
+namespace shade
+
+/// Everything about the point that a program may read.
+pub struct ShadeInput {
+    point: ShadePoint,
+    object: ShadeObject = ShadeObject {},
+    view: ShadeView = ShadeView {},
+    /// values for `Program.attributes`, in that order
+    attributes: Vec<Attribute> = [],
+}
+pub fn ShadeInput.new(point: ShadePoint) -> ShadeInput { ShadeInput { point } }
+
+/// The registers one step reads.
+priv struct Args { regs: [math.Vec3], args: [u64] }
+@inline(always)
+priv fn Args.v(a: Args, k: u64) -> math.Vec3 { a.regs[a.args[k]] }
+@inline(always)
+priv fn Args.f(a: Args, k: u64) -> f32 { a.regs[a.args[k]].x }
+@inline(always)
+priv fn Args.i(a: Args, k: u64) -> i32 { a.regs[a.args[k]].x.to_bits().to_i32() }
+
+@inline(always)
+priv fn put(mut regs: [math.Vec3], at: u64, v: math.Vec3) { regs[at] = v }
+@inline(always)
+priv fn putf(mut regs: [math.Vec3], at: u64, x: f32) { regs[at] = v3(x, x, x) }
+@inline(always)
+priv fn puti(mut regs: [math.Vec3], at: u64, i: i32) { regs[at] = v3(int_value(i), 0.0, 0.0) }
+
+const MISSING: Attribute = Attribute {}
+@inline
+priv fn ShadeInput.attribute(s: ShadeInput, i: u32) -> Attribute {
+    if i.to_u64() < s.attributes.len() { s.attributes[i.to_u64()] } else { MISSING }
+}
+/// The attribute's value at the pixel offset of a bump sample.
+@inline
+priv fn Attribute.at(a: Attribute, c: Instr) -> math.Vec4 {
+    if c.bump == 0 { return a.value }
+    let d = if c.bump == 1 { a.dx } else { a.dy }
+    v4(a.value.x + d.x * c.width, a.value.y + d.y * c.width, a.value.z + d.z * c.width, a.value.w + d.w * c.width)
+}
+/// The attribute as a colour or a vector.
+priv fn Attribute.triple(a: Attribute, v: math.Vec4) -> math.Vec3 {
+    match a.kind { .Missing => zero3(), .Float => splat(v.x), .Vector2 => v3(v.x, v.y, 0.0), .Vector | .Color => xyz(v) }
+}
+/// The attribute as a number.
+priv fn Attribute.scalar(a: Attribute, v: math.Vec4) -> f32 {
+    match a.kind { .Missing => 0.0, .Float | .Vector2 => v.x, .Vector | .Color => average(xyz(v)) }
+}
+
+/// Position at the pixel offset of a bump sample.
+@inline
+priv fn ShadePoint.moved(s: ShadePoint, c: Instr) -> math.Vec3 {
+    if c.bump == 0 { return s.p }
+    let f = s.footprint()
+    madd3(if c.bump == 1 { f.t } else { f.b }, c.width, s.p)
+}
+
+@inline
+priv fn ShadeInput.background(s: ShadeInput) -> bool { s.point.primitive is .Background }
+
+/// `cross(N, normalize(cross(t, N)))`: a direction in the surface, from one near it.
+@inline
+priv fn tangent_in_surface(t: math.Vec3, n: math.Vec3) -> math.Vec3 { cross(n, safe_normalize(cross(t, n))) }
+
+priv fn geometry_node(s: ShadeInput, c: Instr, mut regs: [math.Vec3]) {
+    let pt = s.point
+    let o = c.out
+    if c.used & 1 != 0 { put(mut regs, o, pt.moved(c)) }
+    if c.used & 2 != 0 { put(mut regs, o + 1, pt.n) }
+    if c.used & 4 != 0 {
+        let g = s.attribute(c.m0)
+        let t = if g.kind is .Missing || pt.primitive is .Curve | .PointCloud {
+            normalize(pt.dpdu)
+        } else {
+            tangent_in_surface(s.object.normal_to_world(v3(-(g.value.y - 0.5), g.value.x - 0.5, 0.0)), pt.n)
+        }
+        put(mut regs, o + 2, t)
+    }
+    if c.used & 8 != 0 { put(mut regs, o + 3, pt.ng) }
+    if c.used & 16 != 0 { put(mut regs, o + 4, pt.wi) }
+    if c.used & 32 != 0 {
+        let u = pt.u
+        let v = pt.v
+        if c.bump != 0 {
+            let f = pt.footprint()
+            let d = surface_dudv(pt.dpdu, pt.dpdv, if c.bump == 1 { f.t } else { f.b }, pt.ng)
+            u += d.x * c.width
+            v += d.y * c.width
+        }
+        put(mut regs, o + 5, v3(1.0 - u - v, u, 0.0))
+    }
+    if c.used & 64 != 0 { putf(mut regs, o + 6, if pt.backfacing { 1.0 } else { 0.0 }) }
+    if c.used & 128 != 0 { let a = s.attribute(c.m1); putf(mut regs, o + 7, a.scalar(a.at(c))) }
+    if c.used & 256 != 0 { let a = s.attribute(c.m2); putf(mut regs, o + 8, a.scalar(a.value)) }
+}
+
+/// `camera_world_to_ndc`
+priv fn window_position(s: ShadeInput) -> math.Vec3 {
+    let p = s.point.p
+    if s.background() { p = if s.view.orthographic { s.point.ray_p } else { p.add(s.view.camera_to_world.translation) } }
+    let h = s.view.world_to_window.mul_vec4(v4(p.x, p.y, p.z, 1.0))
+    if h.w == 0.0 { zero3() } else { v3(h.x / h.w, h.y / h.w, 0.0) }
+}
+
+priv fn tex_coord_node(p: Program, s: ShadeInput, c: Instr, mut regs: [math.Vec3]) {
+    let pt = s.point
+    let o = c.out
+    if c.used & 1 != 0 {
+        let v = pt.moved(c)
+        if s.background() {
+            // the background's generated coordinate is its direction
+        } else if c.m3 != 0 {
+            v = s.object.dupli_generated
+        } else if pt.primitive is .Volume {
+            v = point_by(s.object.volume_space, point_by(s.object.to_object, v))
+        } else {
+            let a = s.attribute(c.m0)
+            v = if a.kind is .Missing { point_by(s.object.to_object, v) } else { a.triple(a.at(c)) }
+        }
+        put(mut regs, o, v)
+    }
+    if c.used & 2 != 0 {
+        let n = if s.background() { pt.n } else { s.object.normal_to_object(pt.n) }
+        if c.bump != 0 {
+            if pt.smooth { n = comb2(n, 1.0, (if c.bump == 1 { pt.n_dx } else { pt.n_dy }).sub(n), c.width) }
+            n = safe_normalize(n)
+        }
+        put(mut regs, o + 1, n)
+    }
+    if c.used & 4 != 0 {
+        let a = s.attribute(c.m1)
+        put(mut regs, o + 2, if c.m3 != 0 { s.object.dupli_uv } else { a.triple(a.at(c)) })
+    }
+    if c.used & 8 != 0 {
+        let v = pt.moved(c)
+        if c.data_len == 12 {
+            let d = c.data
+            v = v3(
+                p.floats[d] * v.x + p.floats[d + 1] * v.y + p.floats[d + 2] * v.z + p.floats[d + 3],
+                p.floats[d + 4] * v.x + p.floats[d + 5] * v.y + p.floats[d + 6] * v.z + p.floats[d + 7],
+                p.floats[d + 8] * v.x + p.floats[d + 9] * v.y + p.floats[d + 10] * v.z + p.floats[d + 11],
+            )
+        } else if !s.background() {
+            v = point_by(s.object.to_object, v)
+        }
+        put(mut regs, o + 3, v)
+    }
+    if c.used & 16 != 0 {
+        let v = pt.moved(c)
+        if s.background() { v = v.add(s.view.camera_to_world.translation) }
+        put(mut regs, o + 4, point_by(s.view.world_to_camera, v))
+    }
+    if c.used & 32 != 0 {
+        let w = window_position(s)
+        if c.bump == 1 { w.x += c.width / s.view.width }
+        if c.bump == 2 { w.y += c.width / s.view.height }
+        put(mut regs, o + 5, w)
+    }
+    if c.used & 64 != 0 { put(mut regs, o + 6, if s.background() { pt.wi } else { reflect(pt.wi, pt.n).neg() }) }
+}
+
+@inline
+priv fn camera_normal(m: math.Transform, v: math.Vec3) -> math.Vec3 { safe_normalize(rotate_back(m, v)) }
+
+/// Vector Transform. `kind` is 0 for points, 1 for vectors, 2 for normals; spaces are 0 world,
+/// 1 object, 2 camera, and 3 light, which leaves the vector alone.
+priv fn vector_transform(s: ShadeInput, kind: u32, from: u32, to: u32, v: math.Vec3) -> math.Vec3 {
+    if from == to || from == 3 || to == 3 { return v }
+    let has_object = !s.background()
+    let r = v
+    // to world space first
+    if from == 2 {
+        r = match kind {
+            0 => point_by(s.view.camera_to_world, r),
+            1 => rotate_by(s.view.camera_to_world, r),
+            _ => camera_normal(s.view.world_to_camera, r),
+        }
+    }
+    if from == 1 && has_object {
+        r = match kind {
+            0 => point_by(s.object.to_world, r),
+            1 => rotate_by(s.object.to_world, r),
+            _ => s.object.normal_to_world(r),
+        }
+    }
+    if to == 1 && has_object {
+        r = match kind {
+            0 => point_by(s.object.to_object, r),
+            1 => rotate_by(s.object.to_object, r),
+            _ => s.object.normal_to_object(r),
+        }
+    }
+    if to == 2 {
+        r = match kind {
+            0 => point_by(s.view.world_to_camera, r),
+            1 => rotate_by(s.view.world_to_camera, r),
+            _ => camera_normal(s.view.camera_to_world, r),
+        }
+    }
+    r
+}
+
+/// `svm_node_normal_map`
+priv fn normal_map(s: ShadeInput, c: Instr, strength: f32, color: math.Vec3) -> math.Vec3 {
+    let pt = s.point
+    let d = v3(2.0 * (color.x - 0.5), 2.0 * (color.y - 0.5), 2.0 * (color.z - 0.5))
+    if c.m1 == 1 { d.y = -d.y }
+    let space: NormalSpace = std.arena.Ordinal.of(c.m0.to_u64())
+    let linear = true
+    let n = d
+    if space is .Tangent {
+        let t = s.attribute(c.m2)
+        let sign = s.attribute(c.m3)
+        if !(pt.primitive is .Triangle) || t.kind is .Missing || sign.kind is .Missing { return pt.n }
+        let normal = s.object.normal_to_object(if pt.backfacing { pt.ng.neg() } else { pt.ng })
+        linear = false
+        if pt.smooth {
+            let base = if c.data_len == 1 { s.attribute(c.data.to_u32()) } else { MISSING }
+            if base.kind is .Missing {
+                normal = s.object.normal_to_object(if pt.backfacing { pt.n.neg() } else { pt.n })
+            } else {
+                normal = xyz(base.value)
+                linear = true
+            }
+        }
+        if !linear { d = v3(d.x * strength, d.y * strength, mixf(1.0, d.z, saturate(strength))) }
+        let tangent = xyz(t.value)
+        let b = cross(normal, tangent).scale(sign.value.x)
+        n = s.object.normal_to_world(safe_normalize(to_global(d, tangent, b, normal)))
+    } else {
+        if space is .BlenderObject | .BlenderWorld { n = v3(n.x, -n.y, -n.z) }
+        n = if space is .Object | .BlenderObject { s.object.normal_to_world(n) } else { safe_normalize(n) }
+    }
+    if pt.backfacing { n = n.neg() }
+    if linear && strength != 1.0 { n = safe_normalize(madd3(n.sub(pt.n), maxf(strength, 0.0), pt.n)) }
+    if is_zero(n) || !is_finite3(n) { pt.n } else { n }
+}
+
+/// `svm_node_set_bump`: a normal from three heights, one pixel's `width` apart.
+pub fn bump_normal(pt: ShadePoint, normal: math.Vec3, strength: f32, distance: f32, invert: bool, width: f32, heights: math.Vec3) -> math.Vec3 {
+    let f = pt.footprint()
+    let rx = cross(f.b, normal)
+    let ry = cross(normal, f.t)
+    let det = dot(f.t, rx)
+    let gradient = comb2(rx, heights.y - heights.x, ry, heights.z - heights.x)
+    let scale = if invert { -distance } else { distance }
+    let n = safe_normalize(comb2(normal, width * fabsf(det), gradient, -scale * signf(det)))
+    if is_zero(n) { return normal }
+    let k = maxf(strength, 0.0)
+    normalize(comb2(n, k, normal, 1.0 - k))
+}
+
+/// `wireframe`
+priv fn wireframe(pt: ShadePoint, p: math.Vec3, size: f32, pixels: bool) -> f32 {
+    if !(pt.primitive is .Triangle) { return 0.0 }
+    let w: f32 = 1.0
+    if pixels {
+        let f = pt.footprint()
+        w = (len(madd3(pt.wi, -dot(f.t, pt.wi), f.t)) + len(madd3(pt.wi, -dot(f.b, pt.wi), f.b))) * 0.5
+    }
+    w *= 0.5 * size
+    w *= w
+    for i in 0..3u64 {
+        let a = pt.corners[i]
+        let edge = a.sub(pt.corners[if i > 0 { i - 1 } else { 2 }])
+        let k = cross(edge, p.sub(a))
+        if dot(k, k) < dot(edge, edge) * w { return 1.0 }
+    }
+    0.0
+}
+
+/// Light Falloff: `strength` is multiplied by the ray's length for Linear and Constant.
+priv fn light_falloff(strength: f32, power: u32, smooth: f32, ray_length: f32) -> f32 {
+    if ray_length >= FLT_MAX { return strength }
+    let r = strength
+    for _ in 0..power { r *= ray_length }
+    if smooth > 0.0 {
+        let q = ray_length * ray_length
+        r *= q / (smooth + q)
+    }
+    r
+}
+
+priv fn value_node(p: Program, s: ShadeInput, c: Instr, mut regs: [math.Vec3]) {
+    let a = Args { regs, args: p.args.view_of()[c.args..] }
+    let o = c.out
+    match c.kind {
+        .Math => {
+            let r = math_op(std.arena.Ordinal.of(c.m0.to_u64()), a.f(0), a.f(1), a.f(2))
+            putf(mut regs, o, if c.m1 != 0 { saturate(r) } else { r })
+        },
+        .VectorMath => {
+            let r = vector_math(std.arena.Ordinal.of(c.m0.to_u64()), a.v(0), a.v(1), a.v(2), a.f(3))
+            put(mut regs, o, r.vector)
+            putf(mut regs, o + 1, r.value)
+        },
+        .IntegerMath => puti(mut regs, o, integer_op(std.arena.Ordinal.of(c.m0.to_u64()), a.i(0), a.i(1), a.i(2))),
+        .BooleanMath => puti(mut regs, o, bit(boolean_op(std.arena.Ordinal.of(c.m0.to_u64()), a.i(0) > 0, a.i(1) > 0)).to_i32()),
+        .Mix => {
+            if c.m1 == 3 {
+                let t = a.v(1)
+                put(mut regs, o + 1, mix_vector_non_uniform(if c.m2 != 0 { saturate3(t) } else { t }, a.v(4), a.v(5)))
+                return
+            }
+            let t = if c.m2 != 0 { saturate(a.f(0)) } else { a.f(0) }
+            match c.m1 {
+                0 => putf(mut regs, o, mix_float(t, a.f(2), a.f(3))),
+                1 => put(mut regs, o + 1, mix_vector(t, a.v(4), a.v(5))),
+                _ => {
+                    let r = mix_color(std.arena.Ordinal.of(c.m0.to_u64()), t, a.v(6), a.v(7))
+                    put(mut regs, o + 2, if c.m3 != 0 { saturate3(r) } else { r })
+                },
+            }
+        },
+        .MixRgb => {
+            let r = mix_color(std.arena.Ordinal.of(c.m0.to_u64()), saturate(a.f(0)), a.v(1), a.v(2))
+            put(mut regs, o, if c.m3 != 0 { saturate3(r) } else { r })
+        },
+        .SeparateColor => {
+            let r = separate_color(std.arena.Ordinal.of(c.m0.to_u64()), a.v(0))
+            putf(mut regs, o, r.x)
+            putf(mut regs, o + 1, r.y)
+            putf(mut regs, o + 2, r.z)
+        },
+        .CombineColor => put(mut regs, o, combine_color(std.arena.Ordinal.of(c.m0.to_u64()), v3(a.f(0), a.f(1), a.f(2)))),
+        .SeparateXyz => {
+            let v = a.v(0)
+            putf(mut regs, o, v.x)
+            putf(mut regs, o + 1, v.y)
+            putf(mut regs, o + 2, v.z)
+        },
+        .CombineXyz => put(mut regs, o, v3(a.f(0), a.f(1), a.f(2))),
+        .GetVectorComponent => {
+            let v = a.v(0)
+            putf(mut regs, o, match a.i(1) { 0 => v.x, 1 => v.y, 2 => v.z, _ => 0.0 })
+        },
+        .HueSaturation => put(mut regs, o, hue_saturation(a.f(3), a.f(0), a.f(1), a.f(2), a.v(4))),
+        .RgbToBw => putf(mut regs, o, linear_rgb_to_gray(a.v(0))),
+        .Invert => put(mut regs, o, invert_color(a.f(0), a.v(1))),
+        .Gamma => put(mut regs, o, gamma_color(a.v(0), a.f(1))),
+        .BrightContrast => put(mut regs, o, bright_contrast(a.v(0), a.f(1), a.f(2))),
+        .MapRange => {
+            let kind: RangeKind = std.arena.Ordinal.of(c.m0.to_u64())
+            if c.m2 == 1 {
+                put(mut regs, o + 1, map_range_vector(kind, c.m1 != 0, a.v(6), a.v(7), a.v(8), a.v(9), a.v(10), a.v(11)))
+                return
+            }
+            let r = map_range(kind, a.f(0), a.f(1), a.f(2), a.f(3), a.f(4), a.f(5))
+            putf(mut regs, o, if c.m1 != 0 { clamp_value(r, a.f(3), a.f(4), true) } else { r })
+        },
+        .Clamp => putf(mut regs, o, clamp_value(a.f(0), a.f(1), a.f(2), c.m0 == 1)),
+        .Mapping => put(mut regs, o, mapping(std.arena.Ordinal.of(c.m0.to_u64()), a.v(0), a.v(1), a.v(2), a.v(3))),
+        .VectorRotate => put(mut regs, o, vector_rotate(std.arena.Ordinal.of(c.m0.to_u64()), c.m1 != 0, a.v(0), a.v(1), a.v(2), a.f(3), a.v(4))),
+        .VectorTransform => put(mut regs, o, vector_transform(s, c.m0, c.m1, c.m2, a.v(0))),
+        .Value | .Rgb | .InputVector | .InputBool | .InputInt => put(mut regs, o, v3(c.x0, c.x1, c.x2)),
+        .Normal => {
+            let r = normal_node(v3(c.x0, c.x1, c.x2), a.v(0))
+            put(mut regs, o, r.vector)
+            putf(mut regs, o + 1, r.value)
+        },
+        .ValToRgb => {
+            let r = color_ramp(p.ramps.view_of()[c.data..c.data + c.data_len], a.f(0), c.m0 != 0)
+            put(mut regs, o, xyz(r))
+            putf(mut regs, o + 1, r.w)
+        },
+        .RgbCurve | .VectorCurve => {
+            put(mut regs, o, color_curves(p.floats.view_of()[c.data..c.data + c.data_len], a.f(0), a.v(1), c.x0, c.x1, c.m0 != 0))
+        },
+        .FloatCurve => {
+            let v = curve_lookup(p.floats.view_of()[c.data..c.data + c.data_len], a.f(1), c.x0, c.x1, c.m0 != 0)
+            putf(mut regs, o, mix_float(a.f(0), a.f(1), v))
+        },
+        .Fresnel => putf(mut regs, o, fresnel_node(a.f(0), dot(s.point.wi, a.v(1)), s.point.backfacing)),
+        .LayerWeight => {
+            let k = dot(s.point.wi, a.v(1))
+            let blend = a.f(0)
+            if c.used & 1 != 0 { putf(mut regs, o, layer_weight_fresnel(blend, k, s.point.backfacing)) }
+            if c.used & 2 != 0 { putf(mut regs, o + 1, layer_weight_facing(blend, k)) }
+        },
+        .NewGeometry => geometry_node(s, c, mut regs),
+        .TexCoord => tex_coord_node(p, s, c, mut regs),
+        .UvMap => {
+            let t = s.attribute(c.m0)
+            put(mut regs, o, if c.m3 != 0 { s.object.dupli_uv } else { t.triple(t.at(c)) })
+        },
+        .Attribute => {
+            let t = s.attribute(c.m0)
+            let v = t.at(c)
+            put(mut regs, o, t.triple(v))
+            put(mut regs, o + 1, t.triple(v))
+            putf(mut regs, o + 2, t.scalar(v))
+            putf(mut regs, o + 3, if t.kind is .Color { v.w } else { 1.0 })
+        },
+        .VertexColor => {
+            let t = s.attribute(c.m0)
+            let v = t.at(c)
+            put(mut regs, o, t.triple(v))
+            putf(mut regs, o + 1, match t.kind { .Missing => 0.0, .Color => v.w, _ => 1.0 })
+        },
+        .VolumeInfo => {
+            let k = s.attribute(c.m0)
+            put(mut regs, o, k.triple(k.value))
+            let d = s.attribute(c.m1)
+            putf(mut regs, o + 1, d.scalar(d.value))
+            let f = s.attribute(c.m2)
+            putf(mut regs, o + 2, f.scalar(f.value))
+            let t = s.attribute(c.m3)
+            putf(mut regs, o + 3, t.scalar(t.value))
+        },
+        .ObjectInfo => {
+            put(mut regs, o, s.object.location)
+            put(mut regs, o + 1, xyz(s.object.color))
+            putf(mut regs, o + 2, s.object.color.w)
+            putf(mut regs, o + 3, s.object.index)
+            putf(mut regs, o + 4, s.object.material_index)
+            putf(mut regs, o + 5, s.object.random)
+        },
+        .ParticleInfo => {
+            let q = s.object.particle
+            putf(mut regs, o, q.index)
+            putf(mut regs, o + 1, hash_uint2_to_float(q.index.to_u32(), 0))
+            putf(mut regs, o + 2, q.age)
+            putf(mut regs, o + 3, q.lifetime)
+            put(mut regs, o + 4, q.location)
+            putf(mut regs, o + 5, q.size)
+            put(mut regs, o + 6, q.velocity)
+            put(mut regs, o + 7, q.angular_velocity)
+        },
+        .HairInfo => {
+            putf(mut regs, o, if s.point.primitive is .Curve { 1.0 } else { 0.0 })
+            let i = s.attribute(c.m0)
+            putf(mut regs, o + 1, i.scalar(i.value))
+            let l = s.attribute(c.m1)
+            putf(mut regs, o + 2, l.scalar(l.value))
+            putf(mut regs, o + 3, s.object.hair.thickness)
+            put(mut regs, o + 4, s.object.hair.tangent_normal)
+            let r = s.attribute(c.m2)
+            putf(mut regs, o + 5, r.scalar(r.value))
+        },
+        .PointInfo => {
+            put(mut regs, o, s.object.point_position)
+            putf(mut regs, o + 1, s.object.point_radius)
+            let r = s.attribute(c.m0)
+            putf(mut regs, o + 2, r.scalar(r.value))
+        },
+        .CameraData => {
+            let v = point_by(s.view.world_to_camera, s.point.p)
+            put(mut regs, o, normalize(v))
+            putf(mut regs, o + 1, v.z)
+            putf(mut regs, o + 2, len(v))
+        },
+        .SceneTime => {
+            putf(mut regs, o, s.view.seconds)
+            putf(mut regs, o + 1, s.view.frame)
+        },
+        .LightPath => {
+            let r = s.view.ray
+            putf(mut regs, o, flag(r.camera))
+            putf(mut regs, o + 1, flag(r.shadow))
+            putf(mut regs, o + 2, flag(r.diffuse))
+            putf(mut regs, o + 3, flag(r.glossy))
+            putf(mut regs, o + 4, flag(r.singular))
+            putf(mut regs, o + 5, flag(r.reflection))
+            putf(mut regs, o + 6, flag(r.transmission))
+            putf(mut regs, o + 7, flag(r.volume_scatter))
+            putf(mut regs, o + 8, s.point.ray_length)
+            putf(mut regs, o + 9, r.depth)
+            putf(mut regs, o + 10, r.diffuse_depth)
+            putf(mut regs, o + 11, r.glossy_depth)
+            putf(mut regs, o + 12, r.transparent_depth)
+            putf(mut regs, o + 13, r.transmission_depth)
+            putf(mut regs, o + 14, r.portal_depth)
+        },
+        .LightFalloff => {
+            let strength = a.f(0)
+            let smooth = a.f(1)
+            for i in 0..3u64 { putf(mut regs, o + i, light_falloff(strength, i.to_u32(), smooth, s.point.ray_length)) }
+        },
+        .Tangent => put(mut regs, o, tangent_node(s, c)),
+        .NormalMap => put(mut regs, o, normal_map(s, c, a.f(0), a.v(1))),
+        .Bump => put(mut regs, o, bump_normal(s.point, a.v(4), a.f(0), a.f(1), c.m0 != 0, c.x0, v3(a.f(3), a.f(5), a.f(6)))),
+        .Wireframe => putf(mut regs, o, wireframe(s.point, s.point.moved(c), a.f(0), c.m0 != 0)),
+        .Displacement => {
+            let k = (a.f(0) - a.f(1)) * a.f(2)
+            put(mut regs, o, if c.m0 == 0 { rotate_by(s.object.to_world, s.object.normal_to_object(a.v(3)).scale(k)) } else { a.v(3).scale(k) })
+        },
+        .VectorDisplacement => {
+            let d = add_scalar(a.v(0), -a.f(1)).scale(a.f(2))
+            if c.m0 == 0 {
+                let n = s.object.normal_to_object(s.point.n)
+                let t = s.attribute(c.m2)
+                let sign = s.attribute(c.m3)
+                let tangent = if t.kind is .Missing { normalize(s.point.dpdu) } else { xyz(t.value) }
+                let b = safe_normalize(cross(n, tangent)).scale(if sign.kind is .Missing { 1.0 } else { sign.value.x })
+                d = to_global(v3(d.x, d.z, d.y), tangent, b, n)
+            }
+            put(mut regs, o, if c.m0 == 2 { d } else { rotate_by(s.object.to_world, d) })
+        },
+        .TexWhiteNoise => {
+            let r = tex_white_noise(c.m0, a.v(0), a.f(1))
+            putf(mut regs, o, r.fac)
+            put(mut regs, o + 1, r.color)
+        },
+        _ => {},
+    }
+}
+@inline(always)
+priv fn flag(on: bool) -> f32 { if on { 1.0 } else { 0.0 } }
+
+priv fn tangent_node(s: ShadeInput, c: Instr) -> math.Vec3 {
+    let a = s.attribute(c.m2)
+    let t = zero3()
+    if c.m0 == 1 {
+        if a.kind is .Missing { return t }
+        t = a.triple(a.at(c))
+    } else {
+        let g = if a.kind is .Missing { s.point.moved(c) } else { a.triple(a.at(c)) }
+        t = match c.m1 {
+            0 => v3(0.0, -(g.z - 0.5), g.y - 0.5),
+            1 => v3(-(g.z - 0.5), 0.0, g.x - 0.5),
+            _ => v3(-(g.y - 0.5), g.x - 0.5, 0.0),
+        }
+    }
+    tangent_in_surface(s.object.normal_to_world(t), s.point.n)
+}
+
+// Closure nodes. The last argument is the share of the closure in the material.
+
+/// Roughness along and across the tangent, for Glossy and Glass.
+@derive(Copy)
+priv struct Anisotropy { t: math.Vec3, x: f32, y: f32 }
+priv fn anisotropy(roughness: f32, amount: f32, rotation: f32, tangent: math.Vec3, n: math.Vec3) -> Anisotropy {
+    let r = sqr(saturate(roughness))
+    let k = clampf(amount, -0.99, 0.99)
+    if is_zero(tangent) || fabsf(k) <= 1e-4 { return Anisotropy { t: zero3(), x: r, y: r } }
+    let t = if rotation != 0.0 { rotate_around_axis(tangent, n, rotation * TWO_PI) } else { tangent }
+    if k < 0.0 { Anisotropy { t, x: r / (1.0 + k), y: r * (1.0 + k) } } else { Anisotropy { t, x: r * (1.0 - k), y: r / (1.0 - k) } }
+}
+
+priv fn closure_node(p: Program, s: ShadeInput, c: Instr, regs: [math.Vec3], mut out: Shading) {
+    let a = Args { regs, args: p.args.view_of()[c.args..] }
+    let pt = s.point
+    let ray = s.view.ray
+    match c.kind {
+        .Emission | .Background => out.add_emission(a.v(0).scale(a.f(1) * a.f(3))),
+        .Holdout => out.holdout = out.holdout.add(splat(a.f(1))),
+        .BsdfDiffuse => {
+            let w = a.f(4)
+            if w != 0.0 { out.add_diffuse(pt, a.v(0).scale(w), pt.shading_normal(a.v(2)), a.f(1), saturate3(a.v(0))) }
+        },
+        .BsdfTranslucent => {
+            let w = a.f(3)
+            if w != 0.0 { out.add(a.v(0).scale(w), .Translucent { n: pt.reflecting_normal(pt.shading_normal(a.v(1))) }) }
+        },
+        .BsdfTransparent => out.add_transparent(pt.n, a.v(0).scale(a.f(2))),
+        .BsdfRayPortal => out.add_portal(pt, a.v(0).scale(a.f(4)), a.v(1), a.v(2)),
+        .BsdfAnisotropic => {
+            let color = a.v(0)
+            let weight = color.scale(a.f(7))
+            let w = out.admit(weight)
+            if !ray.reflects() || !(w > 0.0) { return }
+            let n = pt.reflecting_normal(pt.shading_normal(a.v(4)))
+            let r = anisotropy(a.f(1), a.f(2), a.f(3), a.v(5), n)
+            let m = Microfacet.new(.Reflection, c.m0 == 0, n, r.t, r.x, r.y, 1.0)
+            let k = if c.m0 == 3 { m.set_constant(pt.wi, max3(color, zero3())) } else { Rescale {} }
+            out.add_microfacet(weight, w, m, k)
+        },
+        .BsdfRefraction => {
+            let weight = a.v(0).scale(a.f(5))
+            let w = out.admit(weight)
+            if !ray.refracts() || !(w > 0.0) { return }
+            let eta = maxf(a.f(2), 1e-5)
+            let r = sqr(a.f(1))
+            let n = pt.reflecting_normal(pt.shading_normal(a.v(3)))
+            let m = Microfacet.new(.Refraction, c.m0 == 0, n, zero3(), r, r, if pt.backfacing { 1.0 / eta } else { eta })
+            out.add_microfacet(weight, w, m, Rescale {})
+        },
+        .BsdfGlass => {
+            let weight = splat(a.f(10))
+            let w = out.admit(weight)
+            if !(ray.reflects() || ray.refracts()) || !(w > 0.0) { return }
+            let n = pt.reflecting_normal(pt.shading_normal(a.v(5)))
+            let r = anisotropy(a.f(1), a.f(2), a.f(3), a.v(6), n)
+            let ior = maxf(a.f(4), 1e-5)
+            let film_ior = maxf(a.f(9), 1e-5)
+            let m = Microfacet.new(.Glass, c.m0 == 0, n, r.t, r.x, r.y, if pt.backfacing { 1.0 / ior } else { ior })
+            let color = max3(a.v(0), zero3())
+            let fresnel = Fresnel {
+                film: ThinFilm { thickness: a.f(8), ior: if pt.backfacing { film_ior / ior } else { film_ior } }
+                a: splat(f0_from_ior(ior))
+                b: splat(1.0)
+                tint_reflect: if ray.reflects() { color } else { zero3() }
+                tint_transmit: if ray.refracts() { color } else { zero3() }
+                exponent: -ior
+            }
+            let k = m.set_schlick(pt.wi, fresnel, c.m0 == 3)
+            out.add_microfacet(weight, w, m, k)
+        },
+        .BsdfMetallic => {
+            let weight = splat(a.f(12))
+            let w = out.admit(weight)
+            if !ray.reflects() || !(w > 0.0) { return }
+            let n = pt.shading_normal(a.v(7))
+            let k = saturate(a.f(5))
+            let ax = sqr(saturate(a.f(4)))
+            let ay = ax
+            let t = zero3()
+            if k > 0.0 && !is_zero(a.v(8)) {
+                t = a.v(8)
+                let aspect = sqrtf(1.0 - k * 0.9)
+                ax /= aspect
+                ay *= aspect
+                if a.f(6) != 0.0 { t = rotate_around_axis(t, n, a.f(6) * TWO_PI) }
+            }
+            let film = ThinFilm { thickness: maxf(a.f(10), 1e-5), ior: maxf(a.f(11), 1e-5) }
+            let m = Microfacet.new(.Reflection, c.m0 == 0, pt.reflecting_normal(n), t, ax, ay, 1.0)
+            let r = if c.m1 == 0 {
+                m.set_conductor(pt.wi, film, max3(a.v(2), zero3()), max3(a.v(3), zero3()), c.m0 == 3)
+            } else {
+                m.set_f82(pt.wi, film, saturate3(a.v(0)), saturate3(a.v(1)), c.m0 == 3)
+            }
+            out.add_microfacet(weight, w, m, r)
+        },
+        .BsdfPrincipled => {
+            if a.f(34) == 0.0 { return }
+            out.add_principled(pt, ray, Principled {
+                base_color: a.v(0)
+                metallic: a.f(1)
+                roughness: a.f(2)
+                ior: a.f(3)
+                alpha: a.f(4)
+                thin_wall: a.i(5) != 0
+                normal: a.v(6)
+                diffuse_roughness: a.f(8)
+                subsurface_weight: a.f(9)
+                subsurface_radius: a.v(10)
+                subsurface_scale: a.f(11)
+                subsurface_ior: a.f(12)
+                subsurface_anisotropy: a.f(13)
+                subsurface_method: std.arena.Ordinal.of(c.m1.to_u64())
+                specular_ior_level: a.f(14)
+                specular_tint: a.v(15)
+                anisotropic: a.f(16)
+                anisotropic_rotation: a.f(17)
+                tangent: a.v(18)
+                transmission_weight: a.f(19)
+                dispersion_scale: a.f(20)
+                dispersion_abbe: a.f(21)
+                coat_weight: a.f(22)
+                coat_roughness: a.f(23)
+                coat_ior: a.f(24)
+                coat_tint: a.v(25)
+                coat_normal: a.v(26)
+                sheen_weight: a.f(27)
+                sheen_roughness: a.f(28)
+                sheen_tint: a.v(29)
+                emission_color: a.v(30)
+                emission_strength: a.f(31)
+                film: ThinFilm { thickness: a.f(32), ior: a.f(33) }
+                multi_ggx: c.m0 == 1
+            }, a.f(34))
+        },
+        _ => {},
+    }
+}
+
+@inline
+priv fn is_closure(kind: NodeKind) -> bool {
+    kind is .Emission | .Background | .Holdout | .BsdfDiffuse | .BsdfTranslucent | .BsdfTransparent | .BsdfRayPortal
+        | .BsdfAnisotropic | .BsdfRefraction | .BsdfGlass | .BsdfMetallic | .BsdfPrincipled
+}
+
+/// Evaluates the shader at a point. `out` is cleared first; nothing is allocated once `scratch`
+/// and `out` have grown to size.
+pub fn Program.eval(p: Program, input: ShadeInput, mut scratch: Scratch, mut out: Shading) {
+    out.clear()
+    out.volume = p.stage is .Volume
+    if scratch.loaded != p.id || scratch.regs.len() < p.registers {
+        scratch.regs.clear()
+        for c in p.consts { scratch.regs.push(c) }
+        while scratch.regs.len() < p.registers { scratch.regs.push(zero3()) }
+        scratch.loaded = p.id
+    }
+    p.run(input, mut scratch, mut out, 0)
+}
+
+priv fn Program.run(p: Program, s: ShadeInput, mut scratch: Scratch, mut out: Shading, from: u64) {
+    let regs = scratch.regs.slice_mut(0, p.registers)
+    for i in from..p.code.len() {
+        let c = p.code[i]
+        match c.step {
+            .Node => {
+                if c.kind is .OutputAov {
+                    out.aovs.push(v4_of(regs[p.args[c.args]], regs[p.args[c.args + 1]].x))
+                } else if is_closure(c.kind) {
+                    closure_node(p, s, c, regs, mut out)
+                } else {
+                    value_node(p, s, c, mut regs)
+                }
+            },
+            .Convert => put(mut regs, c.out, convert_value(regs[p.args[c.args]], c.m0, c.m1)),
+            .MixWeights => {
+                let t = saturate(regs[p.args[c.args]].x)
+                let w = regs[p.args[c.args + 1]].x
+                putf(mut regs, c.out, w * (1.0 - t))
+                putf(mut regs, c.out + 1, w * t)
+            },
+            .SetDisplacement => out.displacement = regs[p.args[c.args]],
+            .SetNormal => {
+                // The rest of the program sees the bumped normal.
+                let bumped = ShadeInput { point: ShadePoint { n: regs[p.args[c.args]], ..s.point }, object: s.object, view: s.view, attributes: s.attributes.clone() }
+                p.run(bumped, mut scratch, mut out, i + 1)
+                return
+            },
+        }
+    }
+}
+@inline
+priv fn v4_of(v: math.Vec3, w: f32) -> math.Vec4 { v4(v.x, v.y, v.z, w) }
+
+/// Kinds: 0 number, 1 whole number, 2 colour, and 3 or (as a target) 2 vector.
+priv fn convert_value(v: math.Vec3, have: u32, want: u32) -> math.Vec3 {
+    let x = match have { 0 => v.x, 1 => v.x.to_bits().to_i32().to_f32(), 2 => linear_rgb_to_gray(v), _ => average(v) }
+    match want { 1 => v3(int_value(x.to_i32()), 0.0, 0.0), _ => splat(x) }
+}
