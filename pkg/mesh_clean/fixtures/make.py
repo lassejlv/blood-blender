@@ -421,7 +421,7 @@ BENT, FREE, TURNED, EVEN, LEVEL = ("./fixtures/%s.json" % n for n in ("bent", "f
 NORMALS = ["custom_normal", "sharp_edge", "sharp_face", "__mod_weightednormals_faceweight"]
 
 
-def normals_files(rng):
+def normals_files(rng, other):
     """bent.json is the mesh with marks and custom normals, free.json has them as vectors, and turned.json
     is a torus with a hole and custom normals where some faces look the wrong way. In even.json and level.json, otherwise like bent.json and turned.json,
     the corners of a vertex agree, as they do in a mesh that edit mode has seen before."""
@@ -433,7 +433,7 @@ def normals_files(rng):
     def custom(m, agree=False):
         # Most are near the normal the corner has by itself.
         if agree:
-            pairs = [[rng.randint(0, 9000), rng.randint(-32767, 32767)] for _ in range(len(m["positions"]) // 3)]
+            pairs = [[other.randint(0, 9000), other.randint(-32767, 32767)] for _ in range(len(m["positions"]) // 3)]
             m["attributes"]["custom_normal"]["data"] = [x for v in m["corner_verts"] for x in pairs[v]]
             return
         data = [rng.randint(-32767, 32767) if rng.random() < 0.3 else rng.randint(0, 9000) for _ in range(2 * len(m["corner_verts"]))]
@@ -583,7 +583,7 @@ if __name__ == "__main__":
     make("link", 25, 200, [*MIXED, "fixture:grid", "fixture:uv_sphere", "fixture:concave"], [V, ("verts", "edges")], link)
     make("concave", 26, 40, [PATCH, MARKS, "fixture:concave", CELLS], [F, V], nothing)
     make("bent", 27, 50, [*MIXED, "fixture:concave"], [F, ("edges", "faces")], lambda rng, *_: {"angle_limit": rng.choice((0.02, 0.0873, 0.3, 1.0))})
-    normals_files(random.Random(46))
+    normals_files(random.Random(46), random.Random(68))
     WITH = [BENT, BENT, TURNED, PATCH, "fixture:cylinder"]
     make("outward", 47, 80, [TURNED, TURNED, BENT, CELLS, MARKS, "fixture:suzanne"], [F, ("edges", "faces")], with_faces(lambda rng, *_: {"inside": rng.random() < 0.5}), NORMALS)
     make("flip", 48, 80, WITH, [F, ("verts", "faces"), V], on_corners(lambda rng, case, _: {"only_clnors": "faces" not in case["select"] or rng.random() < 0.5}), NORMALS)
