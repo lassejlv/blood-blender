@@ -7,6 +7,11 @@ namespace core
 /// Rigid bodies share one simulation per scene, before parenting and modifier evaluation.
 pub struct RigidEvaluator { evaluate: fn(Doc, mut RigidEvaluation) }
 
+/// Turns the data of a curve, surface, text or metaball object into geometry, before its modifiers.
+/// `as_mesh` is set when a modifier needs a mesh. The objects the data points at are evaluated already.
+/// `None` when there is nothing to show, as for a metaball that melts into another one.
+pub struct ShapeEvaluator { evaluate: fn(Doc, Depsgraph, Ptr, bool) -> Option<GeometrySet> }
+
 pub struct RigidEvaluation {
     matrices: Map<Ptr, math.Mat4> = Map.new(),
     state: Vec<u8> = [],
@@ -24,6 +29,7 @@ pub struct Depsgraph {
     priv seen: u64 = 0,
     priv frame: f32 = 0.0,
     priv actions: Vec<PlayingAction> = [],
+    priv nla: Vec<PlayingTracks> = [],
     /// By uid, less one.
     priv objects: Vec<Evaluated> = [],
     /// Every object, after the ones it depends on.
@@ -94,8 +100,10 @@ pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
         g.rigid = RigidEvaluation {}
     }
 
+    // Metaballs melt together by name, so any change to one can change what the others need.
+    let balls = types.shapes is .Some(_) && metaballs_changed(g, d, since)
     let sort = false
-    for i in 0..count { if g.find_needs(d, types, i, since) { sort = true } }
+    for i in 0..count { if g.find_needs(d, types, i, since, balls) { sort = true } }
     if sort { g.sort(d); g.stats.sorted = true }
 
     // What became different in this update, so that whatever depends on it follows.
@@ -137,14 +145,16 @@ pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
         }
 
         let other = g.objects[i].reshaped_at == 0 || o.data != g.objects[i].data || changed && o.modifiers != g.objects[i].modifiers
-        if d.main.meshes.has(o.data) && d.main.meshes.rev(o.data) > since { other = true }
+        let shaped = types.shapes is .Some(_) && o.data.kind is .Curve | .MetaBall
+        if balls && o.data.kind == .MetaBall { other = true }
+        if (o.data.kind == .Mesh || shaped) && d.main.has(o.data) && d.main.rev_of(o.data) > since { other = true }
         let reset = other
         if !g.objects[i].caches.is_empty() && (moved[i] || d.main.scenes.has(d.scene) && d.main.scenes.rev(d.scene) > since && !new_frame) { other = true }
         // A modifier that looks at another object works in its own object's space.
         let looks = false
         let has_animation_targets = !o.constraints.is_empty() || !d.main.objects.id(p).animation_data.drivers.is_empty()
         for n in g.objects[i].needs {
-            if (n == o.parent || has_animation_targets && g.objects[i].caches.is_empty()) && !in_modifiers(o, n) { continue }
+            if (n == o.parent || has_animation_targets && g.objects[i].caches.is_empty()) && !in_modifiers(o, n) && !(shaped && shape_needs(d, p).0.contains(n)) { continue }
             looks = true
             if moved[n.uid.to_u64() - 1] || reshaped[n.uid.to_u64() - 1] { other = true }
         }
@@ -166,7 +176,7 @@ priv fn in_modifiers(o: Object, p: Ptr) -> bool {
 }
 
 /// Finds what object `i` depends on. Answers whether that, or the object being there, is new.
-priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, since: u64) -> bool {
+priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, since: u64, balls: bool) -> bool {
     let alive = d.main.objects.slots[i].alive
     if !alive {
         if !g.objects[i].alive { return false }
@@ -175,9 +185,11 @@ priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, sin
     }
     let stale = !g.objects[i].alive || d.main.objects.slots[i].rev > since
     for r in g.objects[i].reads { if !d.main.has(r) || d.main.rev_of(r) > since { stale = true } }
-    if !stale && g.objects[i].caches.is_empty() { return false }
     let p = Ptr { kind: .Object, uid: i.to_u32() + 1 }
     let o = d.main.objects.at(p)
+    let shaped = types.shapes is .Some(_) && o.data.kind is .Curve | .MetaBall
+    if shaped && (balls && o.data.kind == .MetaBall || d.main.has(o.data) && d.main.rev_of(o.data) > since) { stale = true }
+    if !stale && g.objects[i].caches.is_empty() { return false }
     let (needs, reads): (Vec<Ptr>, Vec<Ptr>) = ([], [])
     let todo: Vec<Ptr> = []
     Rna.rna_refs(o.modifiers, mut todo)
@@ -197,6 +209,11 @@ priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, sin
         }
     }
     if !o.parent.is_none() { todo.push(o.parent) }
+    if shaped {
+        let (first, fonts) = shape_needs(d, p)
+        for n in first { if n != p && !needs.contains(n) { needs.push(n) } }
+        for f in fonts { if !reads.contains(f) { reads.push(f) } }
+    }
     // Node groups and collections point at objects in turn.
     while todo.try_pop() is .Some(r) {
         if !d.main.has(r) { continue }
@@ -214,6 +231,67 @@ priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, sin
     g.objects[i].needs = needs
     g.objects[i].reads = reads
     new
+}
+
+/// The objects and fonts that the shape of a curve or metaball object is made from.
+priv fn shape_needs(d: Doc, p: Ptr) -> (Vec<Ptr>, Vec<Ptr>) {
+    let (first, fonts): (Vec<Ptr>, Vec<Ptr>) = ([], [])
+    let data = d.main.objects.at(p).data
+    if d.main.curves.get(data) is .Some(cu) {
+        if cu.bevel_mode == .Object && d.main.objects.has(cu.bevel_object) { first.push(cu.bevel_object) }
+        if d.main.objects.has(cu.taper_object) { first.push(cu.taper_object) }
+        if cu.kind == .Font {
+            if d.main.objects.has(cu.text.follow_curve) { first.push(cu.text.follow_curve) }
+            for f in [cu.text.font, cu.text.font_bold, cu.text.font_italic, cu.text.font_bold_italic] { if d.main.fonts.has(f) { fonts.push(f) } }
+        }
+    }
+    if data.kind == .MetaBall && d.main.has(data) {
+        let family = d.ball_family(p)
+        // The first one shows them all, and the others show nothing.
+        if family[0] == p { for x in family { if x != p { first.push(x) } } }
+    }
+    (first, fonts)
+}
+
+/// A name without the number after its last point, and that number: 0 when there is none.
+priv fn split_number(name: str) -> (str, u64) {
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) >= '0' && name.byte(at - 1) <= '9' { at -= 1 }
+    if at == name.len() || at == 0 || name.byte(at - 1) != '.' || name.len() - at > 10 { return (name.clone(), 0) }
+    let n: u64 = 0
+    for i in at..name.len() { n = n * 10 + (name.byte(i) - '0').to_u64() }
+    if n > 2147483647 { return (name.clone(), 0) }
+    (name[..at - 1].clone(), n)
+}
+
+/// The metaball objects that flow together with `p`, by name: `Meta`, `Meta.001` and so on. The one
+/// that shows the surface of them all comes first, the rest in the order of the scene.
+pub fn Doc.ball_family(d: Doc, p: Ptr) -> Vec<Ptr> {
+    let own = d.main.objects.name(p).to_owned()
+    let (base, least) = split_number(own)
+    let first = p
+    let all: Vec<Ptr> = []
+    for v in d.visibility() {
+        let o = v.object
+        if d.main.objects.at(o).data.kind != .MetaBall || d.main.objects.at(o).data.is_none() { continue }
+        let its = d.main.objects.name(o).to_owned()
+        let (name, n) = split_number(its)
+        if name != base { continue }
+        all.push(o)
+        if n < least { least = n; first = o }
+    }
+    let out = [first].to_vec()
+    for o in all { if o != first { out.push(o) } }
+    out
+}
+
+priv fn metaballs_changed(g: Depsgraph, d: Doc, since: u64) -> bool {
+    for i in 0..d.main.objects.slots.len() {
+        if d.main.objects.slots[i].rev <= since { continue }
+        if g.objects[i].alive && g.objects[i].data.kind == .MetaBall { return true }
+        if d.main.objects.slots[i].alive && d.main.objects.data[i].data.kind == .MetaBall { return true }
+    }
+    false
 }
 
 /// Orders the objects so that each comes after the ones it needs, and otherwise by age.
@@ -253,10 +331,21 @@ priv fn Depsgraph.reshape(mut g: Depsgraph, d: Doc, types: Types, i: u64, p: Ptr
     let caches: Vec<SlotCache> = []
     let problems: Vec<Problem> = []
     let uses_time = false
-    if o.modifiers.any({ m => m.show_viewport }) && d.main.meshes.get(o.data) is .Some(source) {
+    let shown = o.modifiers.find_index({ m => m.show_viewport })
+    if types.shapes is .Some(shapes) && o.data.kind is .Curve | .MetaBall && d.main.has(o.data) {
+        g.stats.geometry += 1
+        made = true
+        // Only node trees work on curves. Any other modifier before them wants a mesh.
+        let as_mesh = shown is .Some(first) && o.modifiers[first].type != "NODES"
+        let evaluate = shapes.evaluate
+        if evaluate(d, g, p, as_mesh) is .Some(made) { geometry = made.clone() }
+    } else if shown is .Some(_) && d.main.meshes.get(o.data) is .Some(source) {
         g.stats.geometry += 1
         made = true
         geometry.mesh = .Some(source.to_owned())
+    }
+    // Blender leaves the modifiers of metaballs alone.
+    if made && shown is .Some(_) && o.data.kind != .MetaBall {
         for mod in o.modifiers {
             if !mod.show_viewport { continue }
             let .Some(type) = types.modifier(mod.type) else {

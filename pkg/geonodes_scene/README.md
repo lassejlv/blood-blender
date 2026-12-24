@@ -7,6 +7,10 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 | `nodes/instances.blood` | `node_geo_{geometry_to_instance,translate_instances,rotate_instances,scale_instances,set_instance_transform}.cc`, `node_geo_input_instance_*.cc` |
 | `nodes/points.blood` | `node_geo_{points,instances_to_points,points_to_vertices,index_of_nearest}.cc` |
 | `nodes/groups.blood` | `node_geo_split_to_instances.cc`; the groups come in the order of Blender's hash table |
+| `nodes/realize.blood` | `realize_instances.cc`; the joining itself is `geonodes.join_geometries` |
+| `nodes/scene.blood`, `nodes/camera.blood`, `names.blood` | `node_geo_{object_info,collection_info,collection_children,self_object,input_*,camera_info}.cc`, `camera.cc`, `BLI_strcasecmp_natural` |
 | `bounds.blood` | `geometry_set.cc`, `node_geo_input_instance_bounds.cc` |
 
-`python3 pkg/geonodes_scene/parity.py` writes `parity.json`, which compares them with the real Blender.
+`python3 pkg/geonodes_scene/parity.py` writes `parity.json`, which compares them with the real Blender. A case can have a "scene" with objects, collections and render settings; `pkg/geonodes_check/oracle.py` describes it at its top. Render settings stay from one case to the next, so a case that needs some says all of them.
+
+Realize Instances leaves the strokes of Grease Pencils where they are, because layers in `pkg/core` have no transform. Volumes and gizmos are not there to be realized.

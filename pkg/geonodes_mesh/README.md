@@ -12,6 +12,12 @@ Geometry nodes over meshes, ported from Blender 5.3.1 for the evaluator in [geon
 | `measures.blood` | Edge Angle, Edge, Face and Vertex Neighbors, Edge Vertices, Face Area, Is Face Planar, Mesh Island, Is Edge and Face Smooth, Material Index |
 | `groups.blood` | Face Group Boundaries, Edges to Face Groups, Shortest Edge Paths, Edge Paths to Selection, Cluster by Connected and by Distance |
 | `edits.blood` | Flip Faces, Triangulate, Split Edges, Merge by Distance, Subdivide Mesh, Subdivision Surface |
+| `extrude.blood` | Extrude Mesh |
+| `boolean.blood` | Mesh Boolean, with the solvers Exact and Float |
+| `sample.blood`, `weigh.blood` | Proximity, Raycast, Sample Nearest Surface, Sample UV Surface |
+| `scatter.blood` | Distribute Points on Faces, Instance on Points |
+| `scale.blood` | Scale Elements, Set Mesh Normal |
+| `unwrap.blood` | UV Unwrap, Pack UV Islands, UV Tangent |
 | `dual.blood` | Dual Mesh |
 | `shapes.blood` | Bounding Box, Convex Hull, Mesh to Points, Edge Paths to Curves |
 | `shading.blood` | Material, Set Material, Set Material Index, Replace Material, Material Selection, Set Shade Smooth |
