@@ -139,6 +139,45 @@ case("op.pose.select_grouped", alternatives=[
     {"props": {"type": mode}, "before": chain + [extra, pose, pick("Bone.001" if mode == "PARENT" else "Bone")] +
      ([["keying", {}]] if mode == "KEYINGSET" else [])}
     for mode in ("COLLECTION", "COLOR", "KEYINGSET", "CHILDREN", "CHILDREN_IMMEDIATE", "PARENT", "SIBLINGS")])
+def stack(op, bone, seed=None, props=None, options=None):
+    common = {"fields": "./parity/constraints.json", "stack": True, "bone": bone}
+    if seed:
+        common["seed"] = seed
+    if props:
+        common["props"] = props
+    checks.append({"name": op + (" bones" if bone else " objects"), "feature": "op." + op,
+                   "driver": "./parity/stack.py:run", "tolerance": {"abs": 5e-6, "rel": 2e-6},
+                   "case": common, "cases": options or [{}]})
+
+
+types = json.loads(Path(__file__).with_name("constraints.json").read_text())
+for bone in (False, True):
+    prefix = "pose." if bone else "object."
+    options = [{"props": {"type": t}} for t in types if bone or t not in ("IK", "SPLINE_IK")]
+    for op in ("constraint_add", "constraint_add_with_targets"):
+        stack(prefix + op, bone, options=options)
+    seeds = [{"type": t} for t in ("LIMIT_ROTATION", "COPY_SCALE", "COPY_LOCATION")]
+    stack(prefix + "constraints_clear", bone, seeds)
+    stack(prefix + "constraints_copy", bone, seeds)
+    owner = {"owner": "BONE" if bone else "OBJECT"}
+    for op in ("move_up", "move_down", "move_to_index", "delete", "copy", "copy_to_selected"):
+        props = dict(owner, constraint="Copy Scale")
+        if op == "move_to_index":
+            props["index"] = 2
+        stack("constraint." + op, bone, seeds, props)
+    for op, t, name, values in (
+        ("apply", "COPY_LOCATION", "Copy Location", {"target": "Other", "influence": .5}),
+        ("limitdistance_reset", "LIMIT_DISTANCE", "Limit Distance", {"distance": 3.25}),
+        ("stretchto_reset", "STRETCH_TO", "Stretch To", {"rest_length": 2.25}),
+        ("childof_set_inverse", "CHILD_OF", "Child Of", {"target": "Other", "set_inverse_pending": False}),
+        ("childof_clear_inverse", "CHILD_OF", "Child Of", {"target": "Other"}),
+    ):
+        stack("constraint." + op, bone, [dict(type=t, **values)], dict(owner, constraint=name))
+for op in ("add_target", "remove_target", "normalize_target_weights"):
+    stack("constraint." + op, False, [{"type": "ARMATURE", "targets": [.2, .3]}])
+stack("constraint.disable_keep_transform", False, [{"type": "COPY_LOCATION", "target": "Other", "influence": .5}])
+stack("constraint.followpath_path_animate", False, [{"type": "FOLLOW_PATH"}],
+      {"constraint": "Follow Path", "owner": "OBJECT", "frame_start": 3, "length": 28})
 rows = ",\n".join("    " + json.dumps(check) for check in checks)
 Path(__file__).parents[1].joinpath("parity.json").write_text(
     '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
