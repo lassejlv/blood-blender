@@ -15,6 +15,8 @@ For interactive rendering use `render.Job.start(mut context, request, move image
 
 `prepare` updates the dependency graph and snapshots evaluated meshes, material slots, parenting, camera, lights and world. This is a still-frame operator. It does not yet gather motion steps, collection instances or curves from the document. Cycles options absent from the document are operator properties. Default: 16 samples, blue noise, Standard display. The working limit is 16 megapixels. `tools/document.py` builds the Blender reference for the operator test.
 
+`render.render` accepts Cycles bounce limits, `blur_glossy`, sample clamps, `pixel_filter_type`, `filter_width`, `film_exposure`, glass transparency and fast GI. `film_exposure` scales the linear film; `exposure` is a display adjustment in stops. Glass transparency also needs `render.film_transparent` on the scene. Use `world` for `sampling_method` (`NONE`, `AUTOMATIC`, or `MANUAL`), `sample_map_resolution`, `use_shadows` and `max_bounces`. The default is a manual 512-wide map. Set `lights` by light data name, e.g. `{"Point":{"max_bounces":0,"use_multiple_importance_sampling":false},"Area":{"is_portal":true}}`. These options apply to one render, not the document.
+
 `Render.passes` takes view-layer property names such as `use_pass_normal` and `use_pass_z`. `Job.read_pass` returns the matching bottom-up float buffer. Published `render.result.passes` uses Blender's pass names, with `channels` and base64 little-endian f32 `data` per entry. Layer sample counts can override the scene limit, be bounded by it, or be ignored. `render.swap_dimensions` swaps X and Y. The generated registry picks up both operators through `tools/wire/wire`.
 
 ## Materials
