@@ -124,6 +124,81 @@ def melt_loop(rng, case, size):
     return {"use_face_split": melt(rng, case, size)["use_face_split"]}
 
 
+def close(rng, size, mesh):
+    """Vertices near one of them, some of which merge."""
+    with open(path(mesh), encoding="utf-8") as f:
+        m = json.load(f)["positions"]
+    at = [m[i:i + 3] for i in range(0, len(m), 3)]
+    a = at[rng.randrange(len(at))]
+    order = sorted(range(len(at)), key=lambda i: sum((x - y) ** 2 for x, y in zip(at[i], a)))
+    return sorted(order[:rng.randint(2, 30)])
+
+
+def join(rng, case, size):
+    key = next(iter(case["select"]))
+    if key == "verts":
+        case["select"][key] = close(rng, size, case["mesh"])[:rng.choice((3, 30))]
+        kinds = ["CENTER", "CURSOR", "COLLAPSE", "COLLAPSE", "FIRST", "LAST"]
+    else:
+        kinds = ["CENTER", "COLLAPSE", "COLLAPSE"]
+        if key == "edges" and rng.random() < 0.6:
+            case["select"][key] = run(rng, size, case["mesh"])
+            case.pop("hide", None)
+    kind = rng.choice(kinds)
+    if kind in ("FIRST", "LAST") or key == "verts" and rng.random() < 0.3:
+        on = case["select"][key]
+        case["history"] = [[key, i] for i in rng.sample(on, min(3, len(on)))]
+    if rng.random() < 0.3:
+        case["matrix"] = [1, 0, 0, 0.5, 0, 0, -2, 0.25, 0, 1, 0, 1, 0, 0, 0, 1]
+    return {"type": kind, "uvs": rng.random() < 0.5}
+
+
+def doubles(rng, case, size):
+    key = next(iter(case["select"]))
+    if rng.random() < 0.6:
+        case["select"][key] = close(rng, size, case["mesh"]) if key == "verts" else list(range(size[key]))
+        case.pop("hide", None)
+    return {"threshold": rng.choice((0.0001, 0.1, 0.3, 0.5, 0.9)), "use_centroid": rng.random() < 0.5, "use_unselected": rng.random() < 0.4}
+
+
+def fold(rng, case, size):
+    key = next(iter(case["select"]))
+    if key == "edges" and rng.random() < 0.6:
+        case["select"][key] = run(rng, size, case["mesh"])
+        case.pop("hide", None)
+    return {}
+
+
+def turn(rng, case, size):
+    if rng.random() < 0.4:
+        case["select"]["edges"] = [rng.randrange(size["edges"])]
+    elif rng.random() < 0.5:
+        case["select"]["edges"] = run(rng, size, case["mesh"])
+    return {"use_ccw": rng.random() < 0.5}
+
+
+def split(rng, case, size):
+    fold(rng, case, size)
+    return {"type": rng.choice(("EDGE", "VERT"))}
+
+
+def limited(rng, case, size):
+    key = next(iter(case["select"]))
+    if rng.random() < 0.6:
+        case["select"][key] = list(range(size[key]))
+        case.pop("hide", None)
+    return {"angle_limit": rng.choice((0.0873, 0.3, 0.7, 1.5)), "use_dissolve_boundaries": rng.random() < 0.3,
+            "delimit": [n for n in ("NORMAL", "MATERIAL", "SEAM", "SHARP", "UV") if rng.random() < 0.3]}
+
+
+def thin(rng, case, size):
+    key = next(iter(case["select"]))
+    if rng.random() < 0.7:
+        case["select"][key] = list(range(size[key]))
+        case.pop("hide", None)
+    return {"threshold": rng.choice((0.0001, 0.05, 0.15, 0.3))}
+
+
 if __name__ == "__main__":
     make("clear", 1, 40, MIXED, MODES, clear, FLAGS)
     make("sharp", 2, 50, MIXED, MODES, lambda rng, *_: {"clear": rng.random() < 0.5, "use_verts": rng.random() < 0.5}, FLAGS)
@@ -136,3 +211,10 @@ if __name__ == "__main__":
     make("melt_faces", 9, 80, MIXED, [F], melt)
     make("melt_mode", 10, 80, MIXED, [V, E, F], melt_mode)
     make("melt_loop", 11, 80, MIXED, [E], melt_loop)
+    make("collapse", 12, 80, [*MIXED, RODS], [V, E, F], fold)
+    make("join", 13, 160, [*MIXED, RODS], [V, V, E, F], join)
+    make("doubles", 14, 120, [*MIXED, RODS], [V, V, E, F], doubles)
+    make("turn", 15, 100, [PATCH, MARKS, "fixture:suzanne", "fixture:ico_sphere", "fixture:torus", "fixture:cylinder"], [E], turn)
+    make("split", 16, 100, [*MIXED, RODS], [V, E, F], split)
+    make("limited", 17, 140, [*MIXED, "fixture:grid", "fixture:ico_sphere"], [V, E, F, ("edges", "faces")], limited)
+    make("thin", 18, 80, [*MIXED, "fixture:three_fins"], [V, E, F], thin)

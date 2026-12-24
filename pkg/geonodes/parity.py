@@ -568,6 +568,9 @@ C.append({'name':'geometry nodes modifier','driver':'./../geonodes_check/oracle.
 
 pn,pl,po=noise('FLOAT_VECTOR','push',3); on,ol,oo=noise('BOOLEAN','sel',4)
 check('set position on other geometry',G+'SetPosition',[geo_node('SetPosition',g,None,pn+on,pl+ol+[po+['n','Offset'],oo+['n','Selection']]+more) for g in (CRV,KINDSC,PTS,INS,PEN,ALL) for more in ([],[po+['n','Position']])],T,driver=TREE)
+# A domain that only some of the components have, and booleans of corners on vertices that only have edges
+check('store on a missing domain',G+'StoreNamedAttribute',[{'interface':{'in':GEO,'out':GEO},'nodes':on+[N('n',G+'StoreNamedAttribute',{'data_type':'BOOLEAN','domain':d},Name='here')],'links':ol+[oo+['n','Value'],['Group Input','Geometry','n','Geometry'],['n','Geometry','Group Output','Geometry']],'inputs':{'Geometry':ALL},'props':{'data_type':'BOOLEAN','domain':d}} for d in ('FACE','CURVE','EDGE')],driver=TREE)
+check('corners of loose edges',G+'CaptureAttribute',[{'interface':{'in':GEO,'out':GEO},'nodes':on+[N('n',G+'StoreNamedAttribute',{'data_type':'BOOLEAN','domain':'CORNER'},Name='c'),N('rd',G+'InputNamedAttribute',{'data_type':'BOOLEAN'},Name='c'),N('m',G+'CaptureAttribute',{'domain':'POINT','capture_items':[{'name':'v','data_type':'BOOLEAN'}]}),N('st',G+'StoreNamedAttribute',{'data_type':'BOOLEAN','domain':'POINT'},Name='seen')],'links':ol+[oo+['n','Value'],['Group Input','Geometry','n','Geometry'],['n','Geometry','m','Geometry'],['rd','Attribute','m','v'],['m','Geometry','st','Geometry'],['m','v','st','Value'],['st','Geometry','Group Output','Geometry']],'inputs':{'Geometry':'fixture:loose_parts'},'props':{'domain':'POINT'}}],driver=TREE)
 # Nodes that materials have as well, from pkg/value_nodes
 S='ShaderNode'; V6=(2e-6,4e-6)
 xa=floats(26,-3,3)+[0,1,-1,2,.5,-.5,2,-2,0,3]; xb=floats(26,-3,3)+[0,1,-1,0,.5,2,2,3,-2,0]; xc=floats(26,-2,2)+[0,1,1,0,.5,1,-1,0,2,0]
