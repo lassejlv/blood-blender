@@ -3270,7 +3270,7 @@ static uint64_t blood_ui_poll_impl(
                                 tl_live_poll.in_appkit_send = false;
                             }
                         }
-                    } else if (t == NSEventTypeScrollWheel) {
+                    } else if (t == NSEventTypeScrollWheel || t == NSEventTypeMagnify) {
                         if (has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow))) {
                             end_shell_borrow(dst);
                             dst = NULL;
@@ -3285,14 +3285,16 @@ static uint64_t blood_ui_poll_impl(
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
                                 inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
-                            bool precise = e.hasPreciseScrollingDeltas;
+                            bool magnify = t == NSEventTypeMagnify;
+                            bool precise = magnify || e.hasPreciseScrollingDeltas;
                             // 640.0 (40 pt * 16) for discrete wheel steps (40 pt per notch at 1/16 pt fixed-point).
                             double unit = precise ? 16.0 : 640.0;
                             inbox_push(dst, (HostEvent){
                                 .kind = 6u,
-                                .mods = pack_wheel_mods(e.modifierFlags, e.phase, e.momentumPhase, precise),
-                                .a = (int32_t)lround(e.scrollingDeltaX * unit),
-                                .b = (int32_t)lround(e.scrollingDeltaY * unit),
+                                .mods = pack_wheel_mods(magnify ? NSEventModifierFlagControl : e.modifierFlags,
+                                                        e.phase, magnify ? NSEventPhaseNone : e.momentumPhase, precise),
+                                .a = magnify ? 0 : (int32_t)lround(e.scrollingDeltaX * unit),
+                                .b = (int32_t)lround((magnify ? -100.0 * e.magnification : e.scrollingDeltaY) * unit),
                                 .t_ns = ts,
                             });
                         }
