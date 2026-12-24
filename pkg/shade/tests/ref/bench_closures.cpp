@@ -5,8 +5,8 @@
 #include <chrono>
 
 #define VC(x) ((ShaderVolumeClosure *)&(x))
-static const float3 N = make_float3(0.0f, 0.6f, 0.8f), T = make_float3(1.0f, 0.0f, 0.0f);
-static const float3 WI = make_float3(0.36f, 0.48f, 0.8f), SIGMA = make_float3(0.3f, 0.6f, 1.4f);
+static float3 N = make_float3(0.0f, 0.6f, 0.8f), T = make_float3(1.0f, 0.0f, 0.0f);
+static float3 WI = make_float3(0.36f, 0.48f, 0.8f), SIGMA = make_float3(0.3f, 0.6f, 1.4f);
 
 struct Data {
   std::vector<float3> wo, rand;
@@ -30,6 +30,13 @@ struct Data {
     }
   }
 };
+
+/* Hides a closure from the compiler, which would otherwise move what depends on it and the viewer
+ * alone out of the loop. */
+template<typename T> static void opaque(T &x)
+{
+  asm volatile("" : : "r"(&x) : "memory");
+}
 
 /* The median of 30 runs of at least 2 ms. */
 template<typename F> static void bench(const char *name, F call)
@@ -62,31 +69,36 @@ template<typename F> static void bench(const char *name, F call)
 int main()
 {
   ClosureRef r;
-  const Data d;
+  Data d;
+  opaque(N);
+  opaque(WI);
+  opaque(d);
   {
     auto sd = r.surface(N, N, WI);
     bsdf_sheen_setup(r.kg, sd.get(), one_spectrum(), N, 0.4f);
     ShaderClosure *sc = &sd->closure[0];
-    bench("sheen_eval", [&](int i) {
+    bench("sheen_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_sheen_eval(sc, WI, d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
     auto sd = r.surface(N, N, WI);
     bsdf_sheen_setup(r.kg, sd.get(), one_spectrum(), N, 0.4f);
     ShaderClosure *sc = &sd->closure[0];
-    bench("sheen_sample", [&](int i) {
+    bench("sheen_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_sheen_sample(sc, N, WI, d.rand2[i], &f, &wo, &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -94,13 +106,14 @@ int main()
     b.N = N;
     b.sigma = 0.4f;
     bsdf_ashikhmin_velvet_setup(&b);
-    bench("velvet_eval", [&](int i) {
+    bench("velvet_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_ashikhmin_velvet_eval(SC(b), WI, d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -108,13 +121,14 @@ int main()
     b.N = N;
     b.sigma = 0.4f;
     bsdf_ashikhmin_velvet_setup(&b);
-    bench("velvet_sample", [&](int i) {
+    bench("velvet_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_ashikhmin_velvet_sample(SC(b), N, WI, d.rand2[i], &f, &wo, &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -124,13 +138,14 @@ int main()
     b.alpha_x = 0.3f;
     b.alpha_y = 0.1f;
     bsdf_ashikhmin_shirley_setup(&b);
-    bench("shirley_eval", [&](int i) {
+    bench("shirley_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_ashikhmin_shirley_eval(SC(b), WI, d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -140,13 +155,14 @@ int main()
     b.alpha_x = 0.3f;
     b.alpha_y = 0.1f;
     bsdf_ashikhmin_shirley_setup(&b);
-    bench("shirley_sample", [&](int i) {
+    bench("shirley_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_ashikhmin_shirley_sample(SC(b), N, WI, d.rand2[i], &f, &wo, &pdf, &rough);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -155,13 +171,14 @@ int main()
     b.size = 0.4f;
     b.smooth = 0.2f;
     bsdf_glossy_toon_setup(&b);
-    bench("toon_eval", [&](int i) {
+    bench("toon_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_glossy_toon_eval(SC(b), WI, d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -170,39 +187,42 @@ int main()
     b.size = 0.4f;
     b.smooth = 0.2f;
     bsdf_glossy_toon_setup(&b);
-    bench("toon_sample", [&](int i) {
+    bench("toon_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_glossy_toon_sample(SC(b), N, WI, d.rand2[i], &f, &wo, &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
     BurleyBsdf b;
     b.N = N;
     bsdf_burley_setup(&b, 0.4f);
-    bench("burley_eval", [&](int i) {
+    bench("burley_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_burley_eval(SC(b), WI, d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
     BurleyBsdf b;
     b.N = N;
     bsdf_burley_setup(&b, 0.4f);
-    bench("burley_sample", [&](int i) {
+    bench("burley_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_burley_sample(SC(b), N, WI, d.rand2[i], &f, &wo, &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -213,13 +233,14 @@ int main()
     b.roughness2 = 0.4f;
     b.offset = 0.05f;
     bsdf_hair_reflection_setup(&b);
-    bench("hair_reflection_eval", [&](int i) {
+    bench("hair_reflection_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_hair_reflection_eval(SC(b), WI, d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -230,13 +251,14 @@ int main()
     b.roughness2 = 0.4f;
     b.offset = 0.05f;
     bsdf_hair_reflection_setup(&b);
-    bench("hair_reflection_sample", [&](int i) {
+    bench("hair_reflection_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_hair_reflection_sample(SC(b), N, WI, d.rand2[i], &f, &wo, &pdf, &rough);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -247,13 +269,14 @@ int main()
     b.roughness2 = 0.4f;
     b.offset = 0.05f;
     bsdf_hair_reflection_setup(&b);
-    bench("hair_transmission_eval", [&](int i) {
+    bench("hair_transmission_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_hair_transmission_eval(SC(b), WI, d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -264,13 +287,14 @@ int main()
     b.roughness2 = 0.4f;
     b.offset = 0.05f;
     bsdf_hair_reflection_setup(&b);
-    bench("hair_transmission_sample", [&](int i) {
+    bench("hair_transmission_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_hair_transmission_sample(SC(b), N, WI, d.rand2[i], &f, &wo, &pdf, &rough);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -285,13 +309,14 @@ int main()
     b.alpha = 0.035f;
     b.eta = 1.55f;
     bsdf_hair_chiang_setup(sd.get(), &b);
-    bench("chiang_eval", [&](int i) {
+    bench("chiang_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_hair_chiang_eval(r.kg, sd.get(), SC(b), d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -306,13 +331,14 @@ int main()
     b.alpha = 0.035f;
     b.eta = 1.55f;
     bsdf_hair_chiang_setup(sd.get(), &b);
-    bench("chiang_sample", [&](int i) {
+    bench("chiang_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_hair_chiang_sample(r.kg, SC(b), sd.get(), d.rand[i], &f, &wo, &pdf, &rough);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -336,13 +362,14 @@ int main()
     sd->num_closure = 1;
     sd->lcg_state = 5;
     bsdf_hair_huang_setup(sd.get(), &b, 0);
-    bench("huang_eval", [&](int i) {
+    bench("huang_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_hair_huang_eval(r.kg, sd.get(), SC(b), d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -366,13 +393,14 @@ int main()
     sd->num_closure = 1;
     sd->lcg_state = 5;
     bsdf_hair_huang_setup(sd.get(), &b, 0);
-    bench("huang_sample", [&](int i) {
+    bench("huang_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_hair_huang_sample(r.kg, SC(b), sd.get(), d.rand[i], &f, &wo, &pdf, &rough);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -396,13 +424,14 @@ int main()
     sd->num_closure = 1;
     sd->lcg_state = 5;
     bsdf_hair_huang_setup(sd.get(), &b, 0);
-    bench("huang_ellipse_eval", [&](int i) {
+    bench("huang_ellipse_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = bsdf_hair_huang_eval(r.kg, sd.get(), SC(b), d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -426,13 +455,14 @@ int main()
     sd->num_closure = 1;
     sd->lcg_state = 5;
     bsdf_hair_huang_setup(sd.get(), &b, 0);
-    bench("huang_ellipse_sample", [&](int i) {
+    bench("huang_ellipse_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       bsdf_hair_huang_sample(r.kg, SC(b), sd.get(), d.rand[i], &f, &wo, &pdf, &rough);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -440,13 +470,14 @@ int main()
     HenyeyGreensteinVolume b;
     b.g = 0.7f;
     volume_henyey_greenstein_setup(&b);
-    bench("hg_eval", [&](int i) {
+    bench("hg_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = volume_henyey_greenstein_eval(sd.get(), VC(b), d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -454,13 +485,14 @@ int main()
     HenyeyGreensteinVolume b;
     b.g = 0.7f;
     volume_henyey_greenstein_setup(&b);
-    bench("hg_sample", [&](int i) {
+    bench("hg_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       volume_henyey_greenstein_sample(sd.get(), VC(b), d.rand2[i], &f, &wo, &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -469,13 +501,14 @@ int main()
     b.g = 0.6f;
     b.alpha = 5.0f;
     volume_draine_setup(&b);
-    bench("draine_eval", [&](int i) {
+    bench("draine_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = volume_draine_eval(sd.get(), VC(b), d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
@@ -484,58 +517,62 @@ int main()
     b.g = 0.6f;
     b.alpha = 5.0f;
     volume_draine_setup(&b);
-    bench("draine_sample", [&](int i) {
+    bench("draine_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       volume_draine_sample(sd.get(), VC(b), d.rand2[i], &f, &wo, &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
     auto sd = r.surface(N, N, WI);
     FournierForandVolume b;
     volume_fournier_forand_setup(&b, 0.1f, 1.33f);
-    bench("fournier_forand_eval", [&](int i) {
+    bench("fournier_forand_eval", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       f = volume_fournier_forand_eval(sd.get(), VC(b), d.wo[i], &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
     auto sd = r.surface(N, N, WI);
     FournierForandVolume b;
     volume_fournier_forand_setup(&b, 0.1f, 1.33f);
-    bench("fournier_forand_sample", [&](int i) {
+    bench("fournier_forand_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       volume_fournier_forand_sample(sd.get(), VC(b), d.rand2[i], &f, &wo, &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
   {
     auto sd = r.surface(N, N, WI);
-    bench("rayleigh_sample", [&](int i) {
+    bench("rayleigh_sample", [&](int i) __attribute__((noinline)) {
+      asm volatile("" : : : "memory");
       Spectrum f = zero_spectrum();
       float3 wo = zero_float3();
       float2 rough = zero_float2();
       float pdf = 0.0f;
       volume_rayleigh_sample(sd.get(), d.rand2[i], &f, &wo, &pdf);
-      return f.y + pdf;
+      return f.y + pdf + wo.x;
     });
   }
-  bench("bssrdf_sample", [&](int i) {
+  bench("bssrdf_sample", [&](int i) __attribute__((noinline)) {
     float radius, height;
     bssrdf_sample(SIGMA, d.rand[i].x, &radius, &height);
     return radius;
   });
-  bench("bssrdf_setup_skin", [&](int i) {
+  bench("bssrdf_setup_skin", [&](int i) __attribute__((noinline)) {
     ShaderData sd;
     sd.num_closure = 0;
     Bssrdf b;
