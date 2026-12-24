@@ -254,7 +254,7 @@ def nodes():
     return out
 
 
-def typed(base, type_enum, make=None):
+def typed(base, type_enum, make=None, inspect_live=None):
     """One record for each value of a type enum, with the properties of its RNA struct.
 
     make(type) returns a live object of that type, which is how Blender says which struct it is.
@@ -271,12 +271,52 @@ def typed(base, type_enum, make=None):
         if live is not None:
             rec["rna"] = type(live).__name__
             rec["props"] = props(type(live).bl_rna, base_t)
+            if inspect_live:
+                inspect_live(live, rec["props"])
         out.append(rec)
     return out
 
 
 def by_struct(struct_names, base=None):
     return {n: props(getattr(bpy.types, n).bl_rna, base) for n in struct_names if hasattr(bpy.types, n)}
+
+
+def modifier_menus(modifier, properties):
+    """Intersect documentation with selectable items, not names of scene data.
+
+    A menu can expand when a data type is enabled. Probe every flag in isolation
+    and retain the documented list if Blender cannot enumerate the live menu.
+    """
+    menus = {}
+    flags = []
+    for p in properties:
+        if p["type"] != "ENUM" or p.get("readonly") or p.get("hidden"):
+            continue
+        if p.get("many"):
+            flags.append(p)
+            continue
+        offered = set(live_enum(modifier, p["id"]))
+        if offered and offered < set(p["items"]):
+            menus[p["id"]] = offered
+    if not menus:
+        return
+    for flag in flags:
+        name = flag["id"]
+        original = getattr(modifier, name)
+        try:
+            for item in flag["items"]:
+                if not item:
+                    continue
+                setattr(modifier, name, {item})
+                for key, offered in menus.items():
+                    offered.update(live_enum(modifier, key))
+        except (TypeError, ValueError, RuntimeError):
+            return
+        finally:
+            setattr(modifier, name, original)
+    for p in properties:
+        if p["id"] in menus and p["default"] in menus[p["id"]]:
+            p["items"] = [item for item in p["items"] if item in menus[p["id"]]]
 
 
 def modifiers():
@@ -295,7 +335,7 @@ def modifiers():
             if m:
                 return m
         return next((m for m in mesh.modifiers if m.type == t), None)
-    return typed("Modifier", "type", make)
+    return typed("Modifier", "type", make, modifier_menus)
 
 
 def constraints():
