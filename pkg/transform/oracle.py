@@ -26,6 +26,7 @@ def channels(objects):
 
 def objects(case, w):
     scene = bpy.context.scene
+    scene.transform_orientation_slots[0].type = "GLOBAL"
     props = case["props"].copy()
     name = case["feature"].split(".")[-1]
     if name == "pivot":
