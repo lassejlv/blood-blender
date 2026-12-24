@@ -34,6 +34,39 @@ def build():
     return s
 
 
+def setting_scene(s, key):
+    lamp = next(o for o in s.objects if o.type == "LIGHT")
+    if key.startswith("setting.cycles_world.") or key == "setting.cycles_light.is_portal":
+        tree = s.world.node_tree
+        background = next(n for n in tree.nodes if n.type == "BACKGROUND")
+        gradient = tree.nodes.new("ShaderNodeTexGradient")
+        tree.links.new(gradient.outputs["Color"], background.inputs["Color"])
+        s.world.cycles.sampling_method = "MANUAL"
+        s.world.cycles.sample_map_resolution = 64
+    if key == "setting.cycles_light.is_portal":
+        lamp.data.type = "AREA"
+        lamp.data.size = 1.5
+    if key == "setting.cycles.light_sampling_threshold":
+        s.cycles.use_light_tree = False
+    if key in {"setting.cycles.fast_gi_method", "setting.cycles.ao_bounces_render"}:
+        s.cycles.use_fast_gi = True
+    if key in {"setting.cycles.use_fast_gi", "setting.cycles.fast_gi_method", "setting.cycles.ao_bounces_render"}:
+        s.world.light_settings.ao_factor = 0.65
+        s.world.light_settings.distance = 0.85
+    if key.startswith("setting.cycles.film_transparent_") or key == "setting.cycles.transmission_bounces":
+        def glass(t, out):
+            n = x.node(t, "ShaderNodeBsdfGlass", Color=(0.91, 0.75, 0.65, 1), Roughness=0.07, IOR=1.45)
+            n.distribution = "GGX"
+            t.links.new(n.outputs[0], out.inputs["Surface"])
+        s.objects["Cube"].data.materials[0] = x.new_material("glass", "diffuse 0 0 0", glass)
+        if "film_transparent" in key:
+            s.objects["Plane"].hide_render = True
+            s.render.film_transparent = True
+            s.cycles.film_transparent_glass = key.endswith("roughness")
+    if key == "setting.cycles.blur_glossy":
+        s.objects["Cube"].data.materials[0] = x.mirror((0.85, 0.64, 0.48))
+
+
 def variant(s, case):
     key = case["feature"]
     lamp = next(o for o in s.objects if o.type == "LIGHT")
@@ -57,6 +90,10 @@ def variant(s, case):
     if key.startswith("setting.render."):
         prop = key.split(".")[-1]
         setattr(s.render, prop, case["props"][prop])
+    if key.startswith(("setting.cycles_light.", "setting.cycles_world.", "setting.cycles.")):
+        group, prop = key.split(".")[1:]
+        target = {"cycles": s, "cycles_light": lamp.data, "cycles_world": s.world}[group]
+        setattr(target.cycles, prop, case["props"][prop])
     if key == "setting.layer.samples":
         s.view_layers[0].samples = case["props"]["samples"]
     if key == "setting.cycles.use_layer_samples":
@@ -102,6 +139,7 @@ def check(case, writer):
             out = inp.read_image(oiio.FLOAT)[::-1]
             inp.close()
             return {"Render Result": items.image(out.ravel().tolist(), out.shape[1], out.shape[0], 4, writer)}
+    setting_scene(s, key)
     before, _ = x.render()
     variant(s, case)
     passes, _ = x.render()
