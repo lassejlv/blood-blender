@@ -13,8 +13,9 @@ struct View {
     wininv: mat4x4f,
     size: vec4f,  // width, height and one over each
     misc: vec4f,  // pixel_fac, ndc_offset_factor, pixel size of the interface, 1 in perspective
-    clipd: vec4f, // near, far, smooth wires, 0
+    clipd: vec4f, // near, far, smooth wires, user clipping enabled
     theme: array<vec4f, 40>,
+    planes: array<vec4f, 6>,
 }
 @group(0) @binding(0) var<uniform> view: View;
 
@@ -41,6 +42,13 @@ const OB_SELECTED = 1u; const OB_ACTIVE = 2u; const OB_TRANSFORM = 4u;
 const OB_MIRRORED = 8u; // its matrix turns faces around
 
 fn is_persp() -> bool { return view.misc.w != 0.0; }
+fn clipped(world: vec3f) -> bool {
+    if (view.clipd.w == 0.0) { return false; }
+    for (var i = 0u; i < 6u; i++) {
+        if (dot(view.planes[i], vec4f(world, 1.0)) < 0.0) { return true; }
+    }
+    return false;
+}
 fn clip(p: vec4f) -> vec4f { return vec4f(p.xy, (p.z + p.w) * 0.5, p.w); }
 fn to_view(ob: mat4x4f, p: vec3f) -> vec3f { return (view.viewmat * (ob * vec4f(p, 1.0))).xyz; }
 fn normal_to_world(ob: Object, n: vec3f) -> vec3f { return ob.normal0.xyz * n.x + ob.normal1.xyz * n.y + ob.normal2.xyz * n.z; }
