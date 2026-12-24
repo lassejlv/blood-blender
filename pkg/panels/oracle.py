@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise the real Transform buttons. Background Blender has no hovered button."""
+"""Exercise the real Properties buttons. Background Blender has no hovered button."""
 import json
 import os
 from pathlib import Path
@@ -32,9 +32,19 @@ def run(case, output):
     ctx = bpy.context
     ctx.preferences.view.show_splash = False
     ready = False
-    offset = 90
+    tab = case.get("tab", "OBJECT")
+    offset = 250 if tab == "MATERIAL" else 90
+
+    def shader():
+        if tab == "WORLD":
+            return ctx.scene.world.node_tree.nodes["Background"]
+        return ctx.object.active_material.node_tree.nodes["Principled BSDF"]
 
     def transform():
+        if tab != "OBJECT":
+            node = shader()
+            return [*node.inputs[0].default_value, node.inputs[1].default_value,
+                    *([node.inputs[2].default_value] if tab == "MATERIAL" else [])]
         objects = [ctx.object] + [bpy.data.objects[name] for name in case.get("others", {})]
         return [x for ob in objects for vector in (ob.location, ob.rotation_euler, ob.scale) for x in vector]
 
@@ -45,7 +55,9 @@ def run(case, output):
             region = next(r for r in area.regions if r.type == "WINDOW")
             with ctx.temp_override(area=area, region=region):
                 if not ready:
-                    area.spaces.active.context = "OBJECT"
+                    area.spaces.active.context = tab
+                    if tab != "OBJECT":
+                        shader().inputs[1].default_value = case["start"]
                     for k, v in case.get("initial", {}).items():
                         setattr(ctx.object, k, v)
                     for name, props in case.get("others", {}).items():
@@ -70,7 +82,7 @@ def run(case, output):
                         bpy.ops.wm.quit_blender()
                         return None
                 if offset >= region.height:
-                    raise RuntimeError(f"No Transform button at {case['path']}")
+                    raise RuntimeError(f"No {tab} button at {case['path']}")
                 ctx.window.cursor_warp(region.x + int(region.width * 0.62), region.y + region.height - offset)
                 offset += 10
             return 0.10
