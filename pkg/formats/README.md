@@ -18,8 +18,9 @@ A file that makes no sense fails with `formats.Bad { format, at, why }`. What a 
 | Format | Functions | From Blender |
 |---|---|---|
 | OBJ, MTL | `formats.obj`: `read`, `parse`, `build`, `parse_mtl`, `save`, `write`, `put_library` | `source/blender/io/wavefront_obj` |
+| FBX 7+, binary and text | `formats.fbx`: `read`, `parse` | `source/blender/io/fbx/importer`, `extern/ufbx/ufbx.c` |
 
-Not ported yet: STL, PLY, glTF, FBX, USD, SVG, BVH, Alembic.
+Not ported yet: STL, PLY, glTF, FBX export, USD, SVG, BVH, Alembic.
 
 ## Shared parts
 
@@ -42,10 +43,12 @@ Not ported yet: STL, PLY, glTF, FBX, USD, SVG, BVH, Alembic.
 | | Blender reads | formats reads | Blender writes | formats writes |
 |---|---|---|---|---|
 | OBJ, 149 MB | 970 ms | 580 ms | 570 ms | 600 ms |
+| FBX, 40 MB | 869 ms | 474 ms | 1374 ms | — |
 
 ## Where it differs from Blender
 
 - OBJ: Blender writes the mapping of a material's first image node for all its maps. This keeps each map's own.
 - OBJ: a face whose edges cross each other is cut along its own corners. Blender adds the crossing points and then drops them again.
+- FBX: numeric object IDs only. Phong, Lambert and Blender's Phong mapping, not vendor shader graphs. External image alpha detection is PNG only. No subdivision modifiers, mixed non-bone intermediates, geometry helpers for instanced transforms or automatic pivot relocation. Animation layers become separate clips, not an NLA mix.
 - Custom normals keep their full precision. Blender stores them in 16 bits, as angles against the faces around them, so they also turn when an exporter cuts the faces into triangles.
 - Above a thousand faces Blender numbers new edges by a hash that depends on the number of processors. Here they always follow the corners.
