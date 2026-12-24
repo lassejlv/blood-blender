@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A direct solver for the symmetric systems of the unwrappers. It stands in for the Eigen
+// factorisations behind intern/eigen/intern/linear_solver.cc (`SparseLU`) and
+// intern/slim/intern/slim.cpp (`SimplicialLDLT`). It is not a translation of Eigen: it is a
+// supernodal multifrontal LDL^T that knows the unknowns come in pairs, two for each vertex, and
+// that every entry comes from a triangle.
+// `pkg/geom` has a general sparse solver; the two can be merged later.
+
+namespace uv.sparse
+
+/// "No vertex": a corner of a triangle whose position is known.
+pub const NONE: u32 = 0xffff_ffff
+
+/// A run of columns with the same rows below them.
+@derive(Copy)
+struct Front {
+    /// The first vertex and how many there are, in elimination order.
+    col: u32, cols: u32
+    /// Its rows in `System.rows`, the own columns first.
+    row: u64, rows: u32
+    parent: u32
+    /// Its part of the factor in `System.l`: a dense block of `2 rows` by `2 cols`, by columns.
+    at: u64
+}
+
+/// The system `K x = b` for the vertices of a triangle mesh, two unknowns for each.
+pub struct System {
+    /// How many vertices are unknown.
+    pub n: u64
+    place: Vec<u32>
+    a_start: Vec<u64>
+    a_row: Vec<u32>
+    a: Vec<[f64; 4]>
+    slots: Vec<[u32; 6]>
+    fronts: Vec<Front>
+    rows: Vec<u32>
+    l: Vec<f64> = []
+    d: Vec<f64> = []
+    front: Vec<f64> = []
+    work: Vec<f64> = []
+    /// What the fronts leave for their parents, packed, up to `top`.
+    stack: Vec<f64> = []
+    top: u64 = 0
+    local: Vec<u32>
+    x: Vec<f64> = []
+}
+
+/// Finds an elimination order and the shape of the factor for vertices `0..n` joined by `tris`.
+/// A corner that is `NONE` takes no part. The numbers come later, and can come many times.
+pub fn System.new(n: u64, tris: [[u32; 3]]) -> System {
+    let (start, adj) = neighbours(n, tris)
+    let order = min_degree(start, adj.clone())
+    let place: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n { place[order[i].to_u64()] = i.to_u32() }
+    let post = postorder(parents(start, adj, order, place))
+    order = [order[p.to_u64()] for p in post]
+    for i in 0..n { place[order[i].to_u64()] = i.to_u32() }
+    let parent = parents(start, adj, order, place)
+
+    // The entries of K at and below the diagonal, by column, sorted.
+    let a_start: Vec<u64> = [0]
+    let a_row: Vec<u32> = []
+    let tmp: Vec<u32> = []
+    for j in 0..n {
+        let v = order[j].to_u64()
+        tmp.clear()
+        tmp.push(j.to_u32())
+        for q in start[v].to_u64()..start[v + 1].to_u64() {
+            let r = place[adj[q].to_u64()]
+            if r.to_u64() > j { tmp.push(r) }
+        }
+        tmp.sort()
+        for r in tmp { a_row.push(r) }
+        a_start.push(a_row.len())
+    }
+    let (fronts, rows) = shape(n, parent, a_start, a_row)
+
+    let s = System { n, place: move place, a_start: move a_start, a_row: move a_row, a: [], slots: [], fronts: move fronts, rows: move rows, local: Vec.filled(n, 0) }
+    s.a = Vec.filled(s.a_row.len(), [0.0, 0.0, 0.0, 0.0])
+    s.slots.reserve(tris.len())
+    for t in tris {
+        s.slots.push([s.slot(t[0], t[0]), s.slot(t[1], t[1]), s.slot(t[2], t[2]), s.slot(t[1], t[0]), s.slot(t[2], t[0]), s.slot(t[2], t[1])])
+    }
+    s
+}
+
+/// Where the 2 by 2 block of two vertices is, shifted left by one. The lowest bit says that the
+/// second vertex is eliminated last, so the block has to be stored transposed.
+priv fn System.slot(s: System, a: u32, b: u32) -> u32 {
+    if a == NONE || b == NONE { return NONE }
+    let pa = s.place[a.to_u64()]
+    let pb = s.place[b.to_u64()]
+    let col = std.num.min(pa, pb).to_u64()
+    let row = std.num.max(pa, pb)
+    let lo = s.a_start[col]
+    let hi = s.a_start[col + 1]
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.a_row[mid] <= row { lo = mid } else { hi = mid }
+    }
+    lo.to_u32() * 2 + (if pa < pb { 1u32 } else { 0 })
+}
+
+priv fn neighbours(n: u64, tris: [[u32; 3]]) -> (Vec<u32>, Vec<i32>) {
+    let count: Vec<u32> = Vec.filled(n + 1, 0)
+    for t in tris {
+        for i in 0..3 {
+            let a = t[i]
+            if a == NONE { continue }
+            for j in 0..3 { if t[j] != NONE && t[j] != a { count[a.to_u64()] += 1 } }
+        }
+    }
+    let at: Vec<u32> = [0]
+    for i in 0..n { at.push(at[i] + count[i]) }
+    let all: Vec<u32> = Vec.filled(at[n].to_u64(), 0)
+    let fill = at.clone()
+    for t in tris {
+        for i in 0..3 {
+            let a = t[i]
+            if a == NONE { continue }
+            for j in 0..3 {
+                if t[j] != NONE && t[j] != a {
+                    all[fill[a.to_u64()].to_u64()] = t[j]
+                    fill[a.to_u64()] += 1
+                }
+            }
+        }
+    }
+    let start: Vec<u32> = [0]
+    let adj: Vec<i32> = Vec.with_capacity(all.len() / 2 + n)
+    let seen: Vec<u32> = Vec.filled(n, NONE)
+    for i in 0..n {
+        for q in at[i].to_u64()..at[i + 1].to_u64() {
+            let b = all[q]
+            if seen[b.to_u64()] != i.to_u32() {
+                seen[b.to_u64()] = i.to_u32()
+                adj.push(b.to_i32())
+            }
+        }
+        start.push(adj.len().to_u32())
+    }
+    (move start, move adj)
+}
+
+/// The elimination tree: the first later column that each column changes, or `NONE`.
+priv fn parents(start: [u32], adj: [i32], order: [u32], place: [u32]) -> Vec<u32> {
+    let n = order.len()
+    let parent: Vec<u32> = Vec.filled(n, NONE)
+    let up: Vec<u32> = Vec.filled(n, NONE)
+    for j in 0..n {
+        let v = order[j].to_u64()
+        for q in start[v].to_u64()..start[v + 1].to_u64() {
+            let i = place[adj[q].to_u64()]
+            while i.to_u64() < j {
+                let next = up[i.to_u64()]
+                up[i.to_u64()] = j.to_u32()
+                if next == NONE {
+                    parent[i.to_u64()] = j.to_u32()
+                    break
+                }
+                i = next
+            }
+        }
+    }
+    parent
+}
+
+priv fn postorder(parent: Vec<u32>) -> Vec<u32> {
+    let n = parent.len()
+    let head: Vec<u32> = Vec.filled(n, NONE)
+    let next: Vec<u32> = Vec.filled(n, NONE)
+    for r in 0..n {
+        let j = n - 1 - r
+        let p = parent[j]
+        if p != NONE {
+            next[j] = head[p.to_u64()]
+            head[p.to_u64()] = j.to_u32()
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let stack: Vec<u32> = []
+    for root in 0..n {
+        if parent[root] != NONE { continue }
+        stack.push(root.to_u32())
+        while !stack.is_empty() {
+            let top = stack[stack.len() - 1].to_u64()
+            let child = head[top]
+            if child == NONE {
+                stack.truncate(stack.len() - 1)
+                out.push(top.to_u32())
+            } else {
+                head[top] = next[child.to_u64()]
+                stack.push(child)
+            }
+        }
+    }
+    out
+}
+
+/// Groups the columns into fronts, merging small ones when that adds few zeros.
+priv fn shape(n: u64, parent: Vec<u32>, a_start: Vec<u64>, a_row: Vec<u32>) -> (Vec<Front>, Vec<u32>) {
+    // The rows below the diagonal of every column of the factor.
+    let start: Vec<u64> = [0]
+    let below: Vec<u32> = []
+    let head: Vec<u32> = Vec.filled(n, NONE)
+    let next: Vec<u32> = Vec.filled(n, NONE)
+    let kids: Vec<u32> = Vec.filled(n, 0)
+    let seen: Vec<u32> = Vec.filled(n, NONE)
+    let tmp: Vec<u32> = []
+    for j in 0..n {
+        tmp.clear()
+        seen[j] = j.to_u32()
+        for q in a_start[j]..a_start[j + 1] {
+            let r = a_row[q]
+            if seen[r.to_u64()] != j.to_u32() {
+                seen[r.to_u64()] = j.to_u32()
+                tmp.push(r)
+            }
+        }
+        let c = head[j]
+        while c != NONE {
+            for q in start[c.to_u64()]..start[c.to_u64() + 1] {
+                let r = below[q]
+                if seen[r.to_u64()] != j.to_u32() {
+                    seen[r.to_u64()] = j.to_u32()
+                    tmp.push(r)
+                }
+            }
+            c = next[c.to_u64()]
+        }
+        for r in tmp { below.push(r) }
+        start.push(below.len())
+        let p = parent[j]
+        if p != NONE {
+            next[j] = head[p.to_u64()]
+            head[p.to_u64()] = j.to_u32()
+            kids[p.to_u64()] += 1
+        }
+    }
+    // Merge a front into the next when its last column's parent starts it.
+    let first: Vec<u32> = []
+    let zeros: Vec<u64> = []
+    for j in 0..n {
+        first.push(j.to_u32())
+        zeros.push(0)
+        while first.len() > 1 {
+            let k = first.len() - 1
+            let b = first[k].to_u64()
+            let a = first[k - 1].to_u64()
+            let end = j + 1
+            if parent[b - 1] != b.to_u32() { break }
+            // Rows of the merged front: those of its last column, plus its own columns.
+            let tail = start[end] - start[end - 1]
+            let wa = b - a
+            let wb = end - b
+            let old_tail = start[b] - start[b - 1]
+            // A front that is not finished yet grows downwards first.
+            if wb == 1 && old_tail == tail + 1 {
+                zeros[k - 1] += zeros[k]
+            } else {
+                let z = zeros[k - 1] + zeros[k] + wa * (wb + tail - old_tail)
+                let w = wa + wb
+                let size = w * (w + 1) / 2 + w * tail
+                let share = z.to_f64() / size.to_f64()
+                if !(w <= 2 || (w <= 8 && share < 0.5) || (w <= 24 && share < 0.15) || share < 0.04) { break }
+                zeros[k - 1] = z
+            }
+            first.truncate(k)
+            zeros.truncate(k)
+        }
+    }
+    let of: Vec<u32> = Vec.filled(n, 0)
+    let fronts: Vec<Front> = Vec.with_capacity(first.len())
+    let rows: Vec<u32> = []
+    let at: u64 = 0
+    for k in 0..first.len() {
+        let col = first[k].to_u64()
+        let end = if k + 1 < first.len() { first[k + 1].to_u64() } else { n }
+        let row = rows.len()
+        for j in col..end {
+            of[j] = k.to_u32()
+            rows.push(j.to_u32())
+        }
+        tmp.clear()
+        for q in start[end - 1]..start[end] { tmp.push(below[q]) }
+        tmp.sort()
+        for r in tmp { rows.push(r) }
+        let count = rows.len() - row
+        fronts.push(Front { col: col.to_u32(), cols: (end - col).to_u32(), row, rows: count.to_u32(), parent: NONE, at })
+        at += 4 * count * (end - col)
+    }
+    for k in 0..fronts.len() {
+        let f = fronts[k]
+        let p = parent[(f.col + f.cols - 1).to_u64()]
+        if p != NONE { fronts[k].parent = of[p.to_u64()] }
+    }
+    (move fronts, move rows)
+}
+
+/// Forgets the numbers, for a new round of `add`.
+pub fn System.clear(mut s: System) { for x in mut s.a { x = [0.0, 0.0, 0.0, 0.0] } }
+
+@inline(always)
+priv fn System.put(mut s: System, slot: u32, uu: f64, cross: f64, vu: f64, vv: f64) {
+    let i = (slot >> 1).to_u64()
+    s.a[i][0] += uu
+    s.a[i][3] += vv
+    if slot & 1 == 0 {
+        s.a[i][1] += vu
+        s.a[i][2] += cross
+    } else {
+        s.a[i][1] += cross
+        s.a[i][2] += vu
+    }
+}
+
+/// Adds the pull of triangle `t` of those given to `new`. `k` is read on and below the diagonal.
+pub fn System.add(mut s: System, t: u64, k: [[f64; 6]; 6]) {
+    let at = s.slots[t]
+    if at[0] != NONE { s.put(at[0], k[0][0], k[1][0], k[1][0], k[1][1]) }
+    if at[1] != NONE { s.put(at[1], k[2][2], k[3][2], k[3][2], k[3][3]) }
+    if at[2] != NONE { s.put(at[2], k[4][4], k[5][4], k[5][4], k[5][5]) }
+    if at[3] != NONE { s.put(at[3], k[2][0], k[2][1], k[3][0], k[3][1]) }
+    if at[4] != NONE { s.put(at[4], k[4][0], k[4][1], k[5][0], k[5][1]) }
+    if at[5] != NONE { s.put(at[5], k[4][2], k[4][3], k[5][2], k[5][3]) }
+}
+
+/// Adds `x` to both diagonal entries of a vertex, which must be a corner of some triangle.
+pub fn System.add_diagonal(mut s: System, vertex: u32, x: f64) {
+    let i = s.a_start[s.place[vertex.to_u64()].to_u64()]
+    s.a[i][0] += x
+    s.a[i][3] += x
+}
+
+/// Factorises what was added. False when the system is singular or holds something not finite.
+pub fn System.factor(mut s: System) -> bool {
+    let last = s.fronts.len()
+    if last == 0 { return true }
+    let f = s.fronts[last - 1]
+    let size = f.at + 4 * f.rows.to_u64() * f.cols.to_u64()
+    if s.l.len() != size { s.l = Vec.filled(size, 0.0) }
+    if s.d.len() != 2 * s.n { s.d = Vec.filled(2 * s.n, 0.0) }
+    s.top = 0
+    // The fronts whose part for the parent is on the stack, oldest first.
+    let waiting: Vec<u32> = []
+    for k in 0..last {
+        let f = s.fronts[k]
+        let m = 2 * f.rows.to_u64()
+        let w = 2 * f.cols.to_u64()
+        if s.front.len() < m * m { s.front = Vec.filled(m * m, 0.0) }
+        for j in 0..m {
+            let col = s.front.slice_mut(j * m + j, j * m + m)
+            for x in mut col { x = 0.0 }
+        }
+        for i in 0..f.rows.to_u64() { s.local[s.rows[f.row + i].to_u64()] = i.to_u32() }
+        for j in 0..f.cols.to_u64() {
+            let c = f.col.to_u64() + j
+            for q in s.a_start[c]..s.a_start[c + 1] {
+                let i = 2 * s.local[s.a_row[q].to_u64()].to_u64()
+                let b = s.a[q]
+                s.front[2 * j * m + i] += b[0]
+                s.front[2 * j * m + i + 1] += b[1]
+                if i > 2 * j { s.front[(2 * j + 1) * m + i] += b[2] }
+                s.front[(2 * j + 1) * m + i + 1] += b[3]
+            }
+        }
+        while !waiting.is_empty() && s.fronts[waiting[waiting.len() - 1].to_u64()].parent == k.to_u32() {
+            s.extend_add(s.fronts[waiting[waiting.len() - 1].to_u64()], m)
+            waiting.truncate(waiting.len() - 1)
+        }
+        if s.work.len() < m * 32 { s.work = Vec.filled(m * 32, 0.0) }
+        if !uv.dense.eliminate(mut s.front, mut s.work, mut s.d, 2 * f.col.to_u64(), m, w) { return false }
+        for j in 0..w {
+            let to = f.at + j * m
+            let from: [f64] = s.front.view_of()[j * m + j..j * m + m]
+            let dst = s.l.slice_mut(to + j, to + m)
+            for i in 0..dst.len() { dst[i] = from[i] }
+        }
+        if m > w {
+            let size = (m - w) * (m - w + 1) / 2
+            if s.stack.len() < s.top + size {
+                s.stack.reserve(s.top + size - s.stack.len())
+                while s.stack.len() < s.top + size { s.stack.push(0.0) }
+            }
+            for j in w..m {
+                let from: [f64] = s.front.view_of()[j * m + j..j * m + m]
+                let dst = s.stack.slice_mut(s.top, s.top + from.len())
+                for i in 0..dst.len() { dst[i] = from[i] }
+                s.top += m - j
+            }
+            waiting.push(k.to_u32())
+        }
+    }
+    true
+}
+
+/// Adds the packed triangle on top of the stack to the front, and takes it off.
+priv fn System.extend_add(mut s: System, c: Front, m: u64) {
+    let from = c.cols.to_u64()
+    let count = c.rows.to_u64() - from
+    let size = count * (2 * count + 1)
+    let at = s.top - size
+    let q = at
+    for j in 0..2 * count {
+        let col = (2 * s.local[s.rows[c.row + from + j / 2].to_u64()].to_u64() + j % 2) * m
+        let i = j
+        if i % 2 == 1 {
+            s.front[col + 2 * s.local[s.rows[c.row + from + i / 2].to_u64()].to_u64() + 1] += s.stack[q]
+            q += 1
+            i += 1
+        }
+        while i < 2 * count {
+            let to = col + 2 * s.local[s.rows[c.row + from + i / 2].to_u64()].to_u64()
+            s.front[to] += s.stack[q]
+            s.front[to + 1] += s.stack[q + 1]
+            q += 2
+            i += 2
+        }
+    }
+    s.top = at
+}
+
+/// Solves for one right-hand side after `factor`. `b` holds `u, v` of vertex 0, then of vertex 1
+/// and so on, and is replaced by the answer.
+pub fn System.solve(mut s: System, mut b: Vec<f64>) {
+    let n = s.n
+    if s.x.len() != 2 * n { s.x = Vec.filled(2 * n, 0.0) }
+    for v in 0..n {
+        let p = 2 * s.place[v].to_u64()
+        s.x[p] = b[2 * v]
+        s.x[p + 1] = b[2 * v + 1]
+    }
+    for f in s.fronts {
+        let m = 2 * f.rows.to_u64()
+        let first = 2 * f.col.to_u64()
+        let w = 2 * f.cols.to_u64()
+        for j in 0..w {
+            let y = s.x[first + j]
+            if y == 0.0 { continue }
+            let col: [f64] = s.l.view_of()[f.at + j * m..f.at + j * m + m]
+            for i in j + 1..w { s.x[first + i] -= col[i] * y }
+            let i = w
+            let r = f.row + w / 2
+            while i < m {
+                let to = 2 * s.rows[r].to_u64()
+                s.x[to] -= col[i] * y
+                s.x[to + 1] -= col[i + 1] * y
+                i += 2
+                r += 1
+            }
+        }
+    }
+    for i in 0..2 * n { s.x[i] /= s.d[i] }
+    for k in 0..s.fronts.len() {
+        let f = s.fronts[s.fronts.len() - 1 - k]
+        let m = 2 * f.rows.to_u64()
+        let first = 2 * f.col.to_u64()
+        let w = 2 * f.cols.to_u64()
+        for back in 0..w {
+            let j = w - 1 - back
+            let col: [f64] = s.l.view_of()[f.at + j * m..f.at + j * m + m]
+            let sum = s.x[first + j]
+            for i in j + 1..w { sum -= col[i] * s.x[first + i] }
+            let i = w
+            let r = f.row + w / 2
+            while i < m {
+                let from = 2 * s.rows[r].to_u64()
+                sum -= col[i] * s.x[from] + col[i + 1] * s.x[from + 1]
+                i += 2
+                r += 1
+            }
+            s.x[first + j] = sum
+        }
+    }
+    for v in 0..n {
+        let p = 2 * s.place[v].to_u64()
+        b[2 * v] = s.x[p]
+        b[2 * v + 1] = s.x[p + 1]
+    }
+}

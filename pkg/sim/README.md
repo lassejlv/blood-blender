@@ -10,6 +10,7 @@ The physics of Blender 5.3.1 on flat arrays, one solver at a time. A leaf packag
 
 - Positions are `[math.Vec3]`, f32 where Blender uses `float`, f64 where it uses `double`. A `math.Mat4` holds Blender's `object_to_world`: `mat[0]` is `x_axis`, `mat[3]` is `w_axis`. A `math.Quat` names its parts: Blender's `q[0]` is `w`.
 - A solver is a struct with its settings, its state, `step` and `save`/`load`. `save` gives bytes that keep every float exact, so a loaded state continues as if the run had never stopped.
+- `sin`, `cos`, `acos`, `atan2`, `exp`, `ln`, `pow` and `tanh` on f32 come from `sim.cmath`, which is the C library Blender runs on. Blood's own differ in the last bit in up to one result in six.
 - Same input, same output, with any number of threads. Random numbers take a seed.
 - Settings carry Blender's names and defaults.
 
