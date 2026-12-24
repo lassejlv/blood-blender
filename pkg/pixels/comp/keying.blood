@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/nodes/composite/nodes/node_composite_keying.cc.
+
+namespace pixels.comp
+
+@derive(Show)
+pub struct KeyingOptions {
+    pub preprocess_blur_size: i64 = 0
+    pub key_balance: f32 = 0.5
+    pub black_level: f32 = 0.0
+    pub white_level: f32 = 1.0
+    pub edge_search_size: i64 = 3
+    pub edge_tolerance: f32 = 0.1
+    pub postprocess_blur_size: i64 = 0
+    pub dilate_size: i64 = 0
+    pub feather_size: i64 = 0
+    pub feather_falloff: Falloff = .Smooth
+    pub despill_strength: f32 = 1.0
+    pub despill_balance: f32 = 0.5
+}
+
+pub struct KeyingResult {
+    pub image: Result
+    pub matte: Result
+    pub edges: Result
+}
+
+/// Keying. The two extra matte inputs default to Result.float(0). Edges are measured on the
+/// raw key, before levels, garbage/core masks, and the postprocessing filters.
+pub fn keying(source: Result, key_color: Result, garbage: Result, core: Result, o: KeyingOptions) -> KeyingResult needs { std.tasks.Tasks } {
+    let domain = source.domain.realized(false)
+    let image_own = prepare(source, .Color, domain)
+    let image = pick(image_own, source)
+    if image.single {
+        return KeyingResult { image: image.to_owned(), matte: Result.float(0.0), edges: Result.float(0.0) }
+    }
+    let key_own = prepare(key_color, .Color, domain)
+    let key = pick(key_own, key_color)
+    let garbage_own = prepare(garbage, .Float, domain)
+    let core_own = prepare(core, .Float, domain)
+    let raw = keying_matte(image, key, o)
+    let edges = keying_edges(raw, std.num.max(0, o.edge_search_size), key_clamp(o.edge_tolerance, 0.0, 1.0))
+    let matte = tweak_matte(move raw, edges, pick(garbage_own, garbage), pick(core_own, core), o)
+    if o.postprocess_blur_size > 0 {
+        let radius = o.postprocess_blur_size.to_f32() / 2.0
+        matte = symmetric_separable_blur(matte, radius, radius, .Box, false)
+    }
+    if o.dilate_size != 0 { matte = morphological_distance(matte, o.dilate_size) }
+    if o.feather_size != 0 { matte = morphological_distance_feather(matte, o.feather_size, o.feather_falloff) }
+    let result = despill(image, key, matte, key_max(0.0, o.despill_strength), key_clamp(o.despill_balance, 0.0, 1.0))
+    KeyingResult { image: move result, matte: move matte, edges: move edges }
+}
+
+/// Only Cb and Cr are blurred. Y and alpha always come from the original image.
+priv fn keying_chroma(image: Result, radius: f32) -> Result needs { std.tasks.Tasks } {
+    let chroma = Result.new(.Float2, image.domain, false)
+    let row = chroma.stride()
+    let dst = chroma.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut dst, row) { y, mut out =>
+        for x in 0..row / 2 {
+            let i = 2 * y * row + x * 4
+            let ycc = key_rgb_to_ycc(image.data[i], image.data[i + 1], image.data[i + 2])
+            out[x * 2] = ycc[1] / 255.0
+            out[x * 2 + 1] = ycc[2] / 255.0
+        }
+    }
+    symmetric_separable_blur(chroma, radius, radius, .Box, false)
+}
+
+/// The last channel wins ties for the screen's primary colour. The two remaining channels
+/// are always in descending index order regardless of their values.
+@inline(always)
+priv fn primary(c: [f32; 4]) -> u64 {
+    if c[0] > c[1] { if c[0] > c[2] { 0 } else { 2 } }
+    else if c[1] > c[2] { 1 } else { 2 }
+}
+
+@inline(always)
+priv fn secondary(c: [f32; 4], p: u64, balance: f32) -> f32 {
+    let a = if p == 2 { c[1] } else { c[2] }
+    let b = if p == 0 { c[1] } else { c[0] }
+    a * (1.0 - balance) + b * balance
+}
+
+@inline(always)
+priv fn key_saturation(c: [f32; 4], p: u64, balance: f32) -> f32 {
+    let average = secondary(c, p, balance)
+    (c[p] - average) * (1.0 - average).abs()
+}
+
+priv fn keying_matte(image: Result, key: Result, o: KeyingOptions) -> Result needs { std.tasks.Tasks } {
+    let blur = o.preprocess_blur_size > 0
+    let chroma = if blur { keying_chroma(image, o.preprocess_blur_size.to_f32() / 2.0) } else { Result.float(0.0) }
+    let balance = key_clamp(o.key_balance, 0.0, 1.0)
+    let out = Result.new(.Float, image.domain, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        for x in 0..row {
+            let color = std.simd.f32x4.to_array(image.load(x.to_i64(), y.to_i64()))
+            if blur {
+                let at = (y * row + x) * 2
+                let luma = key_rgb_to_ycc(color[0], color[1], color[2])[0]
+                let rgb = key_ycc_to_rgb(luma, chroma.data[at] * 255.0, chroma.data[at + 1] * 255.0)
+                color = [rgb[0], rgb[1], rgb[2], color[3]]
+            }
+            if color[0] > 1.0 && color[1] > 1.0 && color[2] > 1.0 && color[3] > 1.0 {
+                dst[x] = 1.0
+                continue
+            }
+            let screen = std.simd.f32x4.to_array(key.load(x.to_i64(), y.to_i64()))
+            let p = primary(screen)
+            let a = key_saturation(color, p, balance)
+            let b = key_saturation(screen, p, balance)
+            dst[x] = if a < 0.0 { 1.0 } else if a >= b { 0.0 } else { 1.0 - key_clamp(a / b, 0.0, 1.0) }
+        }
+    }
+    out
+}
+
+priv fn keying_edges(matte: Result, radius: i64, tolerance: f32) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Float, matte.domain, false)
+    let width = radius * 2 + 1
+    let total = width * width
+    let limit = total.to_f32() * 0.9
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        for x in 0..row {
+            let center = matte.data[y * row + x]
+            let remaining = total
+            for j in -radius..radius + 1 {
+                let sy = std.num.clamp(y.to_i64() + j, 0, matte.h() - 1)
+                for i in -radius..radius + 1 {
+                    let sx = std.num.clamp(x.to_i64() + i, 0, matte.w() - 1)
+                    if !((center - matte.load1(sx, sy)).abs() < tolerance) { remaining -= 1 }
+                }
+                if remaining.to_f32() < limit { break }
+            }
+            dst[x] = if remaining.to_f32() < limit { 1.0 } else { 0.0 }
+        }
+    }
+    out
+}
+
+priv fn tweak_matte(move matte: Result, edges: Result, garbage: Result, core: Result, o: KeyingOptions) -> Result needs { std.tasks.Tasks } {
+    let black = key_clamp(o.black_level, 0.0, 1.0)
+    let white = key_clamp(o.white_level, 0.0, 1.0)
+    let row = matte.stride()
+    let d = matte.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        for x in 0..row {
+            let m = dst[x]
+            if edges.data[y * row + x] == 0.0 && white != black { m = key_clamp((m - black) / (white - black), 0.0, 1.0) }
+            m = key_min(m, 1.0 - garbage.load1(x.to_i64(), y.to_i64()))
+            dst[x] = key_max(m, core.load1(x.to_i64(), y.to_i64()))
+        }
+    }
+    matte
+}
+
+priv fn despill(image: Result, key: Result, matte: Result, strength: f32, balance: f32) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Color, image.domain, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        for x in 0..image.w() {
+            let p = primary(std.simd.f32x4.to_array(key.load(x, y.to_i64())))
+            let color = std.simd.f32x4.to_array(image.load(x, y.to_i64()) * std.simd.f32x4.splat(matte.load1(x, y.to_i64())))
+            let average = secondary(color, p, balance)
+            color[p] -= key_max(0.0, (color[p] - average) * strength)
+            store_px(mut dst, 4, x, std.simd.f32x4.from_array(color))
+        }
+    }
+    out
+}
