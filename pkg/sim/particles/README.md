@@ -61,9 +61,15 @@ Ported but not compared with Blender: `Texture`, the taper of a guide, paths wit
 
 Frame 1 has a trap. When Blender takes it from the point cache, unborn particles have a time, and Verlet skips its first step of Euler for those born before frame 2. This port behaves as if frame 1 was worked out, not read.
 
+## Boids
+
+Use `physics_type: .Boids, boids: .Some(sim.particles.Boids {})`. The default rules separate and flock; replace `System.rules` to change their order. `World.objects` supplies targets, `World.flocks` supplies the other systems and `System.wound` transfers damage after a fight. Boid settings and rules come from `boids.cc` and `rna_boid.cc`.
+
+Regenerate `tests/oracle/particles_boids.py` with Blender 5.3.1 `--background --factory-startup --debug-depsgraph-no-threads`. The dormant distance limit makes the animated goal's transform a dependency, and the explicit update after editing rules prevents a stale evaluated state. The fixtures check moving targets, both signs of the boid field, and actual contact on a stationary surface. Climbing a moving attractive surface still diverges from Blender.
+
 ## Not ported yet
 
-`step` or `new` refuses these: boid and fluid physics. Also missing: hair dynamics (the cloth solver), adaptive subframes (which only fluids use; the setting has no effect), force fields with a texture, lattices, faces with more than four corners, and an emitter whose modifiers change the topology (hand in the final mesh, as with "Use Modifier Stack").
+`new` refuses fluid physics and boid systems with no boid settings. Also missing: hair dynamics (the cloth solver), adaptive subframes (which only fluids use; the setting has no effect), force fields with a texture, lattices, faces with more than four corners, and an emitter whose modifiers change the topology (hand in the final mesh, as with "Use Modifier Stack").
 
 ## Speed
 
