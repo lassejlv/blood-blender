@@ -13,7 +13,9 @@ From a fresh startup scene, run `out/blood-blender script pkg/render/examples/or
 
 With a visible mesh active, run `{"op":"object.bake","args":{"type":"EMIT","width":512,"height":512,"samples":4,"filepath":"emission.png"}}`. A camera is not required. `uv_layer` chooses a corner UV map; by default the active one is used. `render.bake` in editor state holds the PNG independently of Render Result. `render.bake(mut context, request, images)` returns the float RGBA buffer including values outside the PNG range. Use one sample for POSITION: Blender accumulates that pass rather than averaging it.
 
-The live `setting.cycles.bake_type` sweep compares all twelve types at one and four samples against the float target of Blender's `object.bake`. The test uses an unwrapped plane under a parented cube and its instance. This is the active-mesh image path, not full operator parity: no multires, projection from selected objects, cages, vertex-color target, in-place image data-block edits, pass filters or adjacent-face margins. Margins extend filled texels. Tangent normals use the triangle UV basis rather than MikkTSpace, so smooth seams can differ. The rasterizer does not yet conservatively fill subpixel UV islands.
+The live `setting.cycles.bake_type` sweep compares all twelve types at one and four samples against the float target of Blender's `object.bake`. The test uses an unwrapped plane under a parented cube and its instance. Use `view_from: "ACTIVE_CAMERA"` to derive the viewing direction from the scene camera. The `use_pass_` switches control color, direct and indirect contributions, diffuse, glossy, transmission and emission. Normal maps support object and tangent space with independent signed axes per channel.
+
+This is the active-mesh image path, not full operator parity: no multires, projection from selected objects, cages, vertex-color target, in-place image data-block edits or adjacent-face margins. Margins extend filled texels. Tangent normals use the triangle UV basis rather than MikkTSpace, so smooth seams can differ. The rasterizer does not yet conservatively fill subpixel UV islands.
 
 ## Window and MCP
 
