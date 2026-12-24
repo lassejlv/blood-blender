@@ -3,7 +3,7 @@
 
 python3 tools/gen_constants.py ~/blender-src
 
-Every name in versions_*.blood and upgrade*.blood that is written like a constant of Blender and is not defined
+Every name in versions_*.blood, upgrade*.blood and settle.blood that is written like a constant of Blender and is not defined
 there is looked up by a C++ program that includes Blender's headers. A name of an `enum class` is
 written with underscores: GeometryNodesInputType_Layer is GeometryNodesInputType::Layer.
 """
@@ -24,10 +24,10 @@ FLAGS = ["-std=c++20", "-funsigned-char", "-w", "-ferror-limit=0", "-I" + dna_di
 HEADERS = sorted(h for h in os.listdir(dna_dir) if re.match(r"DNA_\w+\.hh?$", h) and h not in
                  ("DNA_documentation.h", "DNA_sdna_types.h", "DNA_genfile.h", "DNA_print.hh", "DNA_sdna_pointers.hh",
                   "DNA_sdna_type_ids.hh", "DNA_array_utils.hh"))
-HEADERS += ["BKE_node_legacy_types.hh", "BLI_string_utf8.hh"]
+HEADERS += ["BKE_node_legacy_types.hh", "BLI_string_utf8.hh", "BKE_attribute_enums.hh", "RNA_types.hh"]
 # Defined in files that cannot be included here, copied by name from where they are.
 FROM_TEXT = ["source/blender/nodes/NOD_geometry_nodes_srna.hh", "source/blender/blenkernel/BKE_paint_types.hh",
-             "source/blender/blenkernel/BKE_attribute.hh", "source/blender/blenkernel/BKE_paint.hh"]
+             "source/blender/blenkernel/BKE_node.hh", "source/blender/blenkernel/BKE_attribute.hh", "source/blender/blenkernel/BKE_paint.hh"]
 
 used, defined = set(), set()
 for path in glob.glob(here + "/*.blood"):
@@ -36,7 +36,7 @@ for path in glob.glob(here + "/*.blood"):
     text = re.sub(r"//.*", "", open(path).read())
     text = re.sub(r'"(?:[^"\\]|\\.)*"', '""', text)
     defined |= set(re.findall(r"\bconst (\w+)", text))
-    if re.match(r"(versions_|upgrade)", os.path.basename(path)):
+    if re.match(r"(versions_|upgrade|settle)", os.path.basename(path)):
         used |= set(re.findall(r"(?<![.\w])(e?[A-Z][A-Za-z0-9]*_[A-Za-z0-9_]+)\b", text))
 names = sorted(used - defined)
 
@@ -73,6 +73,8 @@ for n in list(missing):
     head, _, tail = n.partition("_")
     for path in FROM_TEXT:
         text = re.sub(r"/\*.*?\*/|//[^\n]*", "", open(os.path.join(src, path)).read(), flags=re.S)
+        for m in re.finditer(rf"#define {n} \(?(-?\w+)\)?\s*$", text, re.M):
+            values[n] = int(m.group(1), 0)
         for m in re.finditer(r"enum (?:class )?(\w*)[^{;]*\{(.*?)\}", text, re.S):
             at, found = -1, None
             for item in m.group(2).split(","):
