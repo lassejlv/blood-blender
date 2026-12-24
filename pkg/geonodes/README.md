@@ -5,7 +5,7 @@ The evaluator of geometry nodes, ported from Blender 5.3.1. A `NODES` modifier r
 
 ## Writing a node
 
-A node is one struct for its settings and one function. `~/blender/blender -b --factory-startup -P tools/scaffold/scaffold.py -- node GeometryNodeSetPosition` prints the struct, its enums and its sockets as Blender has them. Then run `blood run wire.main`, which registers it.
+A node is one struct for its settings and one function. `~/blender/blender -b --factory-startup -P tools/scaffold/scaffold.py -- node GeometryNodeSetPosition` prints the struct, its enums and its sockets as Blender has them. Then run `tools/wire/wire`, which registers it.
 
 **Values in, values out** (Math, Combine Matrix, String Length): implement `core.NodeKind`. `compute` works on whole columns and never sees geometry. It does not matter whether the inputs are single values, fields or lists: the evaluator sorts that out.
 
