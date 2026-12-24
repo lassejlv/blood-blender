@@ -298,7 +298,30 @@ def layers(b):
     return b.node("ShaderNodeBsdfPrincipled", {}, p).outputs[0], []
 
 
+def textures(b):
+    out = []
+    for kind, props, sockets in (
+        ("Noise", {"noise_dimensions": "4D", "noise_type": "HYBRID_MULTIFRACTAL"}, {"W": "fb", "Detail": 1.5, "Gain": "fa"}),
+        ("Voronoi", {"feature": "SMOOTH_F1", "distance": "MANHATTAN", "normalize": True}, {"Smoothness": "fa"}),
+        ("Gabor", {"gabor_type": "3D"}, {"Orientation 3D": "Cb", "Anisotropy": "fa"}),
+        ("Brick", {"squash": 0.8, "offset_frequency": 3}, {"Bias": "fb", "Color1": "Cb"}),
+        ("Gradient", {"gradient_type": "RADIAL"}, {}),
+        ("Wave", {"wave_type": "RINGS", "rings_direction": "SPHERICAL", "wave_profile": "TRI"}, {"Distortion": "fb"}),
+        ("Magic", {"turbulence_depth": 6}, {"Distortion": "fa"}),
+        ("Checker", {}, {"Color2": "Cb"}),
+        ("WhiteNoise", {"noise_dimensions": "2D"}, {"Vector": "Cb"}),
+    ):
+        node = b.node("ShaderNodeTex" + kind, props, sockets)
+        out.extend(s for s in node.outputs if s.enabled)
+    out.extend(b.node("ShaderNodeRadialTiling", {"normalize": True}, {"Vector": "Cb", "Roundness": "fa"}).outputs)
+    out.append(b.node("ShaderNodeBlackbody", {}, {"Temperature": 3100.0}).outputs[0])
+    out.append(b.node("ShaderNodeWavelength", {}, {"Wavelength": 570.0}).outputs[0])
+    out.append(b.node("ShaderNodeTexSky", {"sky_type": "HOSEK_WILKIE", "sun_direction": (0.6, 0, 0.8)}, {"Vector": "Cb"}).outputs[0])
+    return None, out
+
+
 render("inputs", inputs)
+render("textures", textures)
 render("transforms", transforms)
 render("conversions", conversions)
 render("closures", closures)
