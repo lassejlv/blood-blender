@@ -143,6 +143,6 @@ for twist in ("Z_UP", "MINIMUM", "TANGENT"):
         w.case(f"convert_{twist}_{k}".lower())
         write_curve(w, ob)
         geometry = bpy.types.GeometrySet.from_evaluated_object(evaluated(ob))
-        write_curves(w, geometry.curves, "n_")
+        write_curves(w, geometry.curves, "n_", mask_unused=False)
         w.f("m_co", np.array([v.co for v in evaluated(ob).to_mesh().vertices]))
 w.close()
