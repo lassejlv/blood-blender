@@ -1,11 +1,12 @@
 # sim
 
-The physics of Blender 5.3.1 on flat arrays, one solver at a time. A leaf package: it knows nothing about scenes, objects or files, and depends only on Blood's standard library and `math`.
+The physics of Blender 5.3.1 on flat arrays, one solver at a time. The solvers know nothing about scenes, objects or files, and use only Blood's standard library and `math`. The `score/` entry point also uses the workspace parity runner.
 
 | Folder | What it is | Blender source |
 |---|---|---|
 | `base/` | force fields (`sim.effect`), colliders, BVH, kd-tree, triangle queries, noise, random numbers, saving a state, test fixtures | `blenkernel/intern/effect.cc`, `collision.cc` (its start), `bvh.cc`; `blenlib/intern/BLI_kdopbvh.cc`, `BLI_kdtree.hh`, `noise_c.cc`, `rand.cc`, `math_*.cc` |
 | `softbody/` | [soft bodies](softbody/README.md) | `blenkernel/intern/softbody.cc` |
+| `cloth/` | [cloth, collision and hair dynamics](cloth/README.md) | `blenkernel/intern/cloth.cc`, `collision.cc`, `physics/intern/BPH_mass_spring.cc`, `implicit_blender.cc` |
 | `dpaint/` | [dynamic paint](dpaint/README.md) | `blenkernel/intern/dynamicpaint.cc` |
 | `ocean/` | [ocean waves, foam, spray and baking](ocean/README.md) | `blenkernel/intern/ocean.cc`, `ocean_spectrum.cc`, `modifiers/intern/MOD_ocean.cc` |
 | `particles/` | [particles](particles/README.md) | `blenkernel/intern/particle*.cc` |
