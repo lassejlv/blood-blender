@@ -1,6 +1,6 @@
 # subdiv
 
-Subdivision surfaces from Blender 5.3.1 on flat arrays: what the Subdivision Surface modifier computes, with the parts of OpenSubdiv 3.7.0 behind it. A leaf package: it knows nothing about scenes, objects or files, and depends only on Blood's standard library and `math`.
+Subdivision surfaces from Blender 5.3.1 on flat arrays: what the Subdivision Surface modifier computes, with the parts of OpenSubdiv 3.7.0 behind it. A leaf package: it knows nothing about scenes, objects or files, and depends only on Blood's standard library and `math`. The one exception is `parity.blood`, which answers the checks of `parity.json` and needs `tools/parity`.
 
 ## Use
 
@@ -74,6 +74,15 @@ SUBDIV_MULTIRES=/tmp/multires blood test pkg/subdiv -k multires --release --show
 Displacement is stored along axes taken from the derivatives of the surface. Where those almost vanish or almost line up, the last digit of the input decides the result, in Blender as here. So a vector may differ by 1e-5 of the size of the mesh, plus 8 times as far as our own result moves when its input moves by 5e-7. All but 18,580 vectors (1.4%) are within the plain 1e-5; the most any needs is 6.3 times. The 8 is the worst case of rounding in the 20 control points a point blends, against a typical one: √(3 · 20) = 7.7. Six was tried first, and one vector missed it. Where the axes lie exactly in a plane Blender stores no displacement, and so does this.
 
 Functions Blender cannot be asked about from outside (`grids` without displacement, `neighbors`, `stitch_faces`, `set_masks`) are held against the subdivided mesh instead.
+
+`parity.json` declares the features this package answers for: the Subdivision Surface and Multires modifiers, the geometry nodes Subdivision Surface and Subdivide Mesh, and the operators Multires Subdivide, Reshape, Apply Base and Delete Higher Levels.
+
+```sh
+tools/parity/parity --from pkg/subdiv
+~/blender/blender --background --python pkg/subdiv/fixtures/make.py -- pkg/subdiv/parity parity   # its input meshes
+```
+
+One case there is allowed 4e-5 instead of 1e-5: vertex 8 of `mixed.json`, a corner between two creases. Blender's own answer for it moves by 2.2e-5 when the input moves by 5e-7. "Custom Normals" of the Subdivision Surface modifier is not among the cases, because storing them is not ported.
 
 The cases cover levels 1 to 5, quality 1 to 6, both boundary modes, all six UV modes, creases, Simple, the surface without limit, loose geometry and non-manifold input.
 
