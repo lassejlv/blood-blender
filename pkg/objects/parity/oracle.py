@@ -218,6 +218,8 @@ PARTS = {"Armature": [("bones", "Bone"), ("collections_all", "BoneCollection")],
 
 
 def parts(kind, b, name, w, out, lines, table):
+    if kind == "Lattice" and b.is_editmode:
+        return  # The points shown then are numbers from anywhere.
     for where, what in PARTS.get(kind, ()):
         for i, x in enumerate(getattr(b, where)):
             fields(out, w, "%s %s %d" % (name, what, i), x, table[what], lines)
@@ -347,7 +349,7 @@ def scene(case, w):
         before = state(w, table)
         try:
             result = run(case.get("call") or case["feature"][3:], case.get("props", {}))
-        except RuntimeError:
+        except (RuntimeError, TypeError):
             if not case.get("refused"):
                 raise
             result = {"REFUSED"}

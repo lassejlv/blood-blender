@@ -134,6 +134,11 @@ SCENES["all kinds"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [
     {"kind": "Armature", "name": "Bones"}, {"kind": "Lattice", "name": "Cage"}, {"kind": "MetaBall", "name": "Drop"}, {"kind": "Speaker", "name": "Horn"}, {"kind": "LightProbe", "name": "Probe", "type": "SPHERE"},
     {"kind": "Curves", "name": "Hair"}, {"kind": "PointCloud", "name": "Dust"}, {"kind": "Volume", "name": "Fog"}, {"kind": "GreasePencil", "name": "Ink"}]}
 
+# An object of every kind that has modes, two of those that go into them together.
+OF_KIND = {"Bones": "Armature", "Bones 2": "Armature", "Cage": "Lattice", "Drop": "MetaBall", "Hair": "Curves", "Dust": "PointCloud", "Ink": "GreasePencil", "Ink 2": "GreasePencil", "Fog": "Volume"}
+SCENES["every mode"] = {**SCENES["all kinds"], "data": SCENES["all kinds"]["data"] + [{"kind": "Armature", "name": "Bones 2"}, {"kind": "GreasePencil", "name": "Ink 2"}], "objects": SCENES["yard"]["objects"] + [{"name": n, "data": k + "/" + n, "props": at(i, 12, 0)} for i, (n, k) in enumerate(OF_KIND.items())],
+                        "scenes": [{**SCENES["yard"]["scenes"][0], "objects": SCENES["yard"]["scenes"][0]["objects"] + list(OF_KIND)}]}
+
 SOME = {"select": ["Door.L", "Shed"], "active": "Door.L"}
 HIDDEN = {"select": ["Knob"], "active": "Knob", "hide": ["Sun", "Shed", "House"]}
 AWAY = {"exclude": ["Garden"], "select": ["Shed"], "active": "Shed"}
@@ -341,6 +346,30 @@ op("object.armature_add", *[{"radius": r, **p} for r, p in zip((1, 0.3, 2.5, 4),
 op("object.metaball_add", *[{"type": t, "radius": r, **PLACES[i % len(PLACES)]} for i, t in enumerate(("BALL", "CAPSULE", "PLANE", "ELLIPSOID", "CUBE")) for r in (2, 0.7)])
 op("object.text_add", *[{"size": z, **p} for z, p in zip((1, 0.3, 2.5, 4), PLACES)])
 op("object.speaker_add", *PLACES)
+
+
+# --- modes ------------------------------------------------------------------------------------
+
+MODES = {"House": ("EDIT", "SCULPT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"), "Bones": ("EDIT", "POSE"), "Hair": ("EDIT", "SCULPT_CURVES"),
+         "Ink": ("EDIT", "PAINT_GREASE_PENCIL", "SCULPT_GREASE_PENCIL", "WEIGHT_GREASE_PENCIL", "VERTEX_GREASE_PENCIL"),
+         "Fence": ("EDIT",), "Roof": ("EDIT",), "Sign": ("EDIT",), "Drop": ("EDIT",), "Cage": ("EDIT",), "Dust": ("EDIT",)}
+
+
+def go(*modes):
+    return [["object.mode_set", {"mode": m, "toggle": t}] for m, t in modes]
+
+
+with_others = lambda n: {"select": [n, "House", "Shed", "Door.L", "Bones 2", "Ink 2", "Fence", "Lamp.L"], "active": n}
+op("object.mode_set", *[{"props": {"mode": m, "toggle": t}, "layer": with_others(n)} for n, all in MODES.items() for m in all for t in (False, True)],
+   # From each mode to the next, and back out.
+   *[{"props": {"mode": b, "toggle": t}, "layer": with_others(n), "before": go((a, False))} for n, all in MODES.items() for a, b in zip(all, all[1:] + ("OBJECT",)) for t in (False, True)],
+   # Toggling twice goes back to the mode before.
+   *[{"props": {"mode": m, "toggle": True}, "layer": with_others(n), "before": go(*steps)} for n, m, steps in (
+       ("House", "EDIT", (("SCULPT", False), ("EDIT", True))), ("House", "OBJECT", (("SCULPT", False), ("OBJECT", True))), ("Bones", "POSE", (("EDIT", False), ("POSE", True))), ("Bones", "OBJECT", (("POSE", False), ("OBJECT", False))),
+       ("Bones", "EDIT", (("POSE", True), ("EDIT", True))), ("Ink", "EDIT", (("PAINT_GREASE_PENCIL", False), ("EDIT", True))), ("Ink", "PAINT_GREASE_PENCIL", (("PAINT_GREASE_PENCIL", False),)))],
+   *[{"props": {"mode": m}, "layer": {"select": [n], "active": n}, "refused": True} for n, m in (("Fog", "EDIT"), ("Lamp.L", "EDIT"), ("Handle", "EDIT"), ("House", "POSE"), ("House", "PARTICLE_EDIT"), ("Bones", "SCULPT"), ("Ink", "EDIT_GPENCIL"))], scene="every mode")
+op("object.editmode_toggle", *[{"layer": with_others(n)} for n in MODES], *[{"layer": with_others(n), "before": go(("EDIT", False))} for n in MODES], {"layer": with_others("House"), "before": go(("SCULPT", False))},
+   {"layer": {"select": ["Lamp.L"], "active": "Lamp.L"}, "refused": True}, scene="every mode")
 
 
 def main():

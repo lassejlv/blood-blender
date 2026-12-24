@@ -5,7 +5,8 @@ Blender's operators for objects, collections, scenes and markers, on the documen
 | File | What |
 |---|---|
 | `select.blood`, `select_more.blood` | selecting and hiding |
-| `add.blood`, `edit.blood` | adding, deleting, duplicating, joining, shading |
+| `add.blood`, `add_kinds.blood`, `edit.blood` | adding, deleting, duplicating, joining, shading |
+| `modes.blood` | object, edit, pose, sculpt and paint modes |
 | `apply.blood` | applying and clearing transforms, moving origins |
 | `relations.blood` | parents, collections, single users, material slots |
 | `links.blood` | linking data and scenes, tracks, parent inverses, adding what is there |
@@ -31,6 +32,8 @@ Left out of the comparison: node trees inside materials and lights, and texture 
 Not in a check, because the two differ on purpose or for now:
 
 - `object.track_set` adds the same constraints, but nothing evaluates constraints yet, so the objects do not turn.
+- `object.speaker_add`: Blender also makes an animation track with a sound strip, and there is no animation data here yet.
+- The points of a lattice in edit mode: Blender shows numbers from anywhere.
 - `object.make_links_data` over an instanced collection: Blender forgets to count one user less for the collection it replaces.
 - `object.parent_no_inverse_set` with a loop among the selected objects: Blender sets the others and reports an error, here nothing changes.
 
