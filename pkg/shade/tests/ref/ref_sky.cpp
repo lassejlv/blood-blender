@@ -7,6 +7,7 @@
 #include "util/projection.h"
 #include "sky_hosek.h"
 #include "sky_nishita.h"
+#include <algorithm>
 #include <chrono>
 
 struct Scene;
@@ -93,10 +94,11 @@ struct Sky {
   }
 };
 
+/* The median, which is what `blood bench` prints. */
 template<typename F> void bench(const char *name, const int n, F f)
 {
-  double best = 1e30;
-  for (int k = 0; k < 7; k++) {
+  std::vector<double> times;
+  for (int k = 0; k < (n > 1 ? 101 : 9); k++) {
     const auto a = std::chrono::steady_clock::now();
     float sum = 0.0f;
     for (int i = 0; i < n; i++) {
@@ -104,9 +106,10 @@ template<typename F> void bench(const char *name, const int n, F f)
     }
     const auto b = std::chrono::steady_clock::now();
     volatile float keep = sum;
-    best = std::min(best, std::chrono::duration<double, std::nano>(b - a).count() / n);
+    times.push_back(std::chrono::duration<double, std::nano>(b - a).count() / n);
   }
-  printf("%-28s %12.1f ns\n", name, best);
+  std::sort(times.begin(), times.end());
+  printf("%-28s %12.1f ns\n", name, times[times.size() / 2]);
 }
 
 void benches(Ref &r)
@@ -123,10 +126,10 @@ void benches(Ref &r)
     n.sun_direction = normalize(make_float3(0.3f, 0.5f, 0.4f));
     bench((std::string("sky_new ") + names[t]).c_str(), t < 2 ? 1000 : 1, [&](int) { return Sky(r, n).s.radiance_x; });
     Sky s(r, n);
-    bench((std::string("sky_eval ") + names[t]).c_str(), 1 << 18, [&](int i) { return s.eval(dirs[i], 0).x; });
+    bench((std::string("sky_eval ") + names[t]).c_str(), 1 << 16, [&](int i) { return s.eval(dirs[i], 0).x; });
   }
-  bench("blackbody", 1 << 20, [&](int i) { return max(svm_math_blackbody_color_rec709(700.0f + 12.0f * i), zero_float3()).x; });
-  bench("wavelength", 1 << 20, [&](int i) {
+  bench("blackbody", 1 << 17, [&](int i) { return max(svm_math_blackbody_color_rec709(700.0f + 12.0f * i), zero_float3()).x; });
+  bench("wavelength", 1 << 17, [&](int i) {
     return max(xyz_to_rgb(r.kg, svm_math_wavelength_color_xyz(370.0f + 0.4f * i)) * (1.0f / 2.52f), zero_float3()).x;
   });
   std::vector<float> ies{__int_as_float(1), __int_as_float(9), __int_as_float(13)};
@@ -141,7 +144,7 @@ void benches(Ref &r)
   }
   r.kg->ies.data = ies.data();
   r.kg->ies.width = ies.size();
-  bench("ies", 1 << 19, [&](int i) {
+  bench("ies", 1 << 16, [&](int i) {
     const float3 v = normalize(dirs[i]);
     return kernel_ies_interp(r.kg, 0, atan2f(v.x, v.y) + M_PI_F, safe_acosf(-v.z));
   });
