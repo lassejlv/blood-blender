@@ -36,6 +36,41 @@ def build():
 
 def setting_scene(s, key):
     lamp = next(o for o in s.objects if o.type == "LIGHT")
+    if "cull" in key or key == "setting.render.use_simplify":
+        camera = "camera_cull" in key
+        switch = "use_camera_cull" if camera else "use_distance_cull"
+        cube = s.objects["Cube"]
+        s.render.use_simplify = key != "setting.render.use_simplify"
+        setattr(cube.cycles, switch, not key.startswith("setting.cycles_object."))
+        setattr(s.cycles, switch, key != f"setting.cycles.{switch}")
+        if camera:
+            cube.location = (3.5, -0.25, 1.85)
+            lamp.location = (3.8, 0.0, 3.3)
+        elif key != "setting.cycles.distance_cull_margin":
+            s.cycles.distance_cull_margin = 4.0
+    if key in {"op.render.shutter_curve_preset", "setting.render.motion_blur_position", "setting.render.motion_blur_shutter", "setting.layer.use_motion_blur",
+               "setting.cycles_object.motion_steps", "setting.cycles_object.use_motion_blur", "setting.render.frame_map_old", "setting.render.frame_map_new"}:
+        cube = s.objects["Cube"]
+        for frame, x_pos in ((1, -0.71), (3, 0.71)):
+            cube.location.x = x_pos
+            cube.keyframe_insert("location", index=0, frame=frame)
+        s.render.use_motion_blur = "frame_map" not in key
+        s.render.motion_blur_shutter = 1.5
+        s.frame_set(2)
+    if key in {"node.ShaderNodeOutputAOV", "setting.layer.active_aov_index"}:
+        layer = s.view_layers[0]
+        for name, kind in (("Tint", "COLOR"), ("Gain", "VALUE")):
+            aov = layer.aovs.add()
+            aov.name = name
+            aov.type = kind
+        layer.active_aov_index = 0
+    if key == "setting.layer.active_lightgroup_index":
+        layer = s.view_layers[0]
+        layer.lightgroups.add(name="Lamp")
+        layer.lightgroups.add(name="Daylight")
+        layer.active_lightgroup_index = 0
+        lamp.lightgroup = "Lamp"
+        s.world.lightgroup = "Daylight"
     if key in {"setting.render.use_border", "setting.render.use_crop_to_border"}:
         s.render.border_min_x, s.render.border_max_x = 0.19, 0.79
         s.render.border_min_y, s.render.border_max_y = 0.26, 0.84
@@ -111,12 +146,36 @@ def variant(s, case):
     if key.startswith("setting.render."):
         prop = key.split(".")[-1]
         setattr(s.render, prop, case["props"][prop])
+        if prop in {"frame_map_new", "frame_map_old"}:
+            s.frame_set(2)
+    if key.startswith("setting.cycles_object."):
+        prop = key.split(".")[-1]
+        setattr(cube.cycles, prop, case["props"][prop])
+    if key == "setting.layer.use_motion_blur":
+        s.view_layers[0].use_motion_blur = case["props"]["use_motion_blur"]
     if key.startswith(("setting.cycles_light.", "setting.cycles_world.", "setting.cycles.")):
         group, prop = key.split(".")[1:]
         target = {"cycles": s, "cycles_light": lamp.data, "cycles_world": s.world}[group]
         setattr(target.cycles, prop, case["props"][prop])
     if key == "setting.layer.samples":
         s.view_layers[0].samples = case["props"]["samples"]
+    if key == "setting.layer.active_lightgroup_index":
+        layer = s.view_layers[0]
+        layer.active_lightgroup_index = case["props"]["active_lightgroup_index"]
+        lamp.lightgroup = layer.active_lightgroup.name
+    if key in {"node.ShaderNodeOutputAOV", "setting.layer.active_aov_index"}:
+        layer = s.view_layers[0]
+        t = cube.data.materials[0].node_tree
+        if key == "setting.layer.active_aov_index":
+            layer.active_aov_index = case["props"]["active_aov_index"]
+            names = [layer.active_aov.name]
+        else:
+            names = ["Tint", "Gain"]
+        for name in names:
+            aov = t.nodes.new("ShaderNodeOutputAOV")
+            aov.aov_name = name
+            aov.inputs["Color"].default_value = (0.13, 0.42, 0.86, 1.0)
+            aov.inputs["Value"].default_value = 0.31
     if key in {"setting.layer.use_sky", "setting.layer.use_solid", "setting.layer.pass_alpha_threshold"}:
         prop = key.split(".")[-1]
         setattr(s.view_layers[0], prop, case["props"][prop])
@@ -127,6 +186,8 @@ def variant(s, case):
         s.cycles.use_layer_samples = case["props"]["use_layer_samples"]
     if key == "op.render.swap_dimensions":
         bpy.ops.render.swap_dimensions()
+    if key == "op.render.shutter_curve_preset":
+        bpy.ops.render.shutter_curve_preset(shape=case["props"]["shape"])
     if key == "setting.layer.use_pass_object_index":
         cube.pass_index = 17
     if key == "setting.layer.use_pass_material_index":
@@ -178,6 +239,10 @@ def check(case, writer):
             a = a[:, :, 1::2]
         result[n] = items.image(a.ravel().tolist(), a.shape[1], a.shape[0], a.shape[2], writer)
     changed = any(not np.array_equal(before.get(n), a) for n, a in passes.items())
+    if key == "op.render.shutter_curve_preset":
+        curve = s.render.motion_blur_shutter_curve
+        curve.update()
+        result["Shutter"] = items.values([curve.evaluate(curve.curves[0], i / 256) for i in range(257)], writer)
     return {"out": result, "changed": changed}
 
 
