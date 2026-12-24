@@ -50,6 +50,14 @@ currently convert a complete BMesh, so they do not have the fixed-topology
 benchmark's latency. A flood is bounded to 24 passes and 250,000 changes.
 For a voxel remesh use the registered `object.voxel_remesh` in Sculpt Mode.
 
+With an active Multires modifier, the joined grid mesh in `surface.grid`
+is the preview target instead of the coarse mesh. `finish` reshapes the
+stored displacement grids only on release. Read `surface.grid.positions`
+when `surface.limit` is nonempty. The Displacement Eraser and Smear brushes
+require a sculpt level. Mask painting and persistent Layer on the grid
+are not supported; mask the base first. Multires and dynamic topology are
+mutually exclusive.
+
 ## Recorded dabs
 
 The operator accepts **already spaced** samples, just as Blender's exec path
