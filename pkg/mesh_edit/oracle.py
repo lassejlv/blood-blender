@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Runs an operator in edit mode in the real Blender: the operator driver of tools/parity, plus the
-selection, modifiers on the subject, and the meshes of all other objects."""
+selection, modifiers and material slots on the subject, and the meshes of all other objects."""
 import bpy
 
 import drivers
@@ -15,6 +15,8 @@ def edit(case, w):
         ob = plain(name, data)
         for m in case.get("modifiers", ()) if name == "subject" else ():
             items.set_props(ob.modifiers.new(m["type"], m["type"]), m["props"])
+        for _ in range(case.get("slots", 0) if name == "subject" else 0):
+            data.materials.append(None)
         return ob
 
     drivers.add_object = add_object
