@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/softbody.cc: the settings, and making points and springs from a
+// mesh, a lattice or curves.
+
+namespace sim.softbody
+
+/// How the self collision ball of a point follows from its edges (`collision_type`).
+@derive(Copy, Eq, Show)
+pub enum BallSize { Manual, Average, Minimal, Maximal, MinMax }
+
+/// `SoftBody`, with the names of `SoftBodySettings` in Python and the values of a new modifier.
+pub struct Settings {
+    friction: f32 = 0.5
+    mass: f32 = 1.0
+    speed: f32 = 1.0
+    use_goal: bool = true
+    goal_default: f32 = 0.7
+    goal_spring: f32 = 0.5
+    goal_friction: f32 = 0.0
+    goal_min: f32 = 0.0
+    goal_max: f32 = 1.0
+    use_edges: bool = true
+    use_stiff_quads: bool = false
+    pull: f32 = 0.5
+    push: f32 = 0.5
+    damping: f32 = 0.5
+    bend: f32 = 0.0
+    shear: f32 = 1.0
+    /// Percent of the rest length, 0 for no change.
+    spring_length: i32 = 0
+    plastic: i32 = 0
+    aero: i32 = 0
+    /// `aerodynamics_type == 'LIFT_FORCE'`.
+    lift_force: bool = false
+    use_edge_collision: bool = false
+    use_face_collision: bool = false
+    use_self_collision: bool = false
+    collision_type: BallSize = .Average
+    ball_size: f32 = 0.49
+    ball_stiff: f32 = 1.0
+    ball_damp: f32 = 0.5
+    error_threshold: f32 = 0.1
+    step_min: i32 = 10
+    step_max: i32 = 300
+    choke: i32 = 3
+    fuzzy: i32 = 1
+    use_auto_step: bool = true
+    weights: sim.effect.Weights = sim.effect.Weights {}
+}
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum SpringKind { Edge, Bend, StiffQuad, Handle }
+
+@derive(Copy)
+pub struct Spring {
+    v1: u32
+    v2: u32
+    len: f32 = 0.0
+    kind: SpringKind = .Edge
+    /// Set again in each step.
+    ext_force: math.Vec3 = math.Vec3.ZERO
+    choke: f32 = 0.0
+    crosses: bool = false
+}
+
+/// `BodyPoint`: one vertex, in world space.
+@derive(Copy)
+pub struct Node {
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    force: math.Vec3 = math.Vec3.ZERO
+    /// Where the goal is at the start of the frame, at its end, and now.
+    goal_from: math.Vec3 = math.Vec3.ZERO
+    goal_to: math.Vec3 = math.Vec3.ZERO
+    goal_now: math.Vec3 = math.Vec3.ZERO
+    prev_pos: math.Vec3 = math.Vec3.ZERO
+    prev_vel: math.Vec3 = math.Vec3.ZERO
+    prev_dx: math.Vec3 = math.Vec3.ZERO
+    prev_dv: math.Vec3 = math.Vec3.ZERO
+    goal: f32 = 0.0
+    mass: f32 = 1.0
+    spring_weight: f32 = 1.0
+    ball: f32 = 0.0
+    choke: f32 = 0.0
+    choke2: f32 = 0.0
+    fuzzy: bool = false
+    /// Curve handles do not collide.
+    no_collision: bool = false
+}
+
+/// The collision object as the solver last saw it (`ccd_Mesh`).
+pub struct Target {
+    verts: Vec<math.Vec3>
+    prev: Vec<math.Vec3>
+    tris: Vec<[u32; 3]>
+    boxes: Vec<math.Aabb>
+    bounds: math.Aabb
+}
+
+/// A soft body. Make it with `from_mesh`, `from_lattice` or `from_curves`, then call `step` once
+/// a frame.
+pub struct Body {
+    settings: Settings
+    nodes: Vec<Node>
+    springs: Vec<Spring>
+    /// The springs of node `i` are `node_springs[starts[i]..starts[i + 1]]`.
+    starts: Vec<u32>
+    node_springs: Vec<u32>
+    faces: Vec<[u32; 3]>
+    targets: Vec<Target>
+    bounds: math.Aabb = math.Aabb.new(math.Vec3.splat(-1.0e30), math.Vec3.splat(1.0e30))
+    fuzzy: bool = false
+    /// Where every point was at the start, for `estimate`.
+    rest: Vec<math.Vec3>
+}
+
+/// Weights of vertex groups, one a vertex, or empty for a group that is not set.
+pub struct Groups { goal: Vec<f32> = [], mass: Vec<f32> = [], spring: Vec<f32> = [] }
+
+priv fn Body.empty(move settings: Settings, count: u64, groups: Groups) -> Body {
+    let goal: f32 = if settings.use_goal { settings.goal_default } else { 0.0 }
+    let nodes: Vec<Node> = Vec.filled(count, Node { goal })
+    for i in 0..count {
+        if settings.use_goal && !groups.goal.is_empty() { nodes[i].goal *= groups.goal[i] }
+        if !groups.mass.is_empty() { nodes[i].mass *= groups.mass[i] }
+        if !groups.spring.is_empty() { nodes[i].spring_weight *= groups.spring[i] }
+    }
+    Body { settings: move settings, nodes, springs: [], starts: [], node_springs: [], faces: [], targets: [], rest: [] }
+}
+
+/// `build_bps_springlist`.
+pub fn Body.link(mut b: Body) {
+    let n = b.nodes.len()
+    let starts: Vec<u32> = Vec.filled(n + 1, 0)
+    for s in b.springs {
+        starts[s.v1.to_u64() + 1] += 1
+        starts[s.v2.to_u64() + 1] += 1
+    }
+    for i in 0..n { starts[i + 1] += starts[i] }
+    let at = starts.clone()
+    let ids: Vec<u32> = Vec.filled(starts[n].to_u64(), 0)
+    for k in 0..b.springs.len() {
+        for v in [b.springs[k].v1.to_u64(), b.springs[k].v2.to_u64()] {
+            ids[at[v].to_u64()] = k.to_u32()
+            at[v] += 1
+        }
+    }
+    b.starts = move starts
+    b.node_springs = move ids
+}
+
+/// `add_2nd_order_springs`: from each point to the neighbours of its neighbours.
+priv fn Body.add_bending(mut b: Body) {
+    let extra: Vec<Spring> = []
+    for i in 0..b.nodes.len() {
+        let me = i.to_u32()
+        let j = b.starts[i + 1].to_u64()
+        while j > b.starts[i].to_u64() {
+            j -= 1
+            let s = b.springs[b.node_springs[j].to_u64()]
+            let other = if s.v1 == me { s.v2 } else { s.v1 }
+            let o = other.to_u64()
+            let k = b.starts[o + 1].to_u64()
+            while k > b.starts[o].to_u64() {
+                k -= 1
+                let t = b.springs[b.node_springs[k].to_u64()]
+                if t.v1 != other && t.v1 > me { extra.push(Spring { v1: me, v2: t.v1, kind: .Bend }) }
+                if t.v2 != other && t.v2 > me { extra.push(Spring { v1: me, v2: t.v2, kind: .Bend }) }
+            }
+        }
+    }
+    for s in extra { b.springs.push(s) }
+}
+
+/// `calculate_collision_balls`.
+priv fn Body.size_balls(mut b: Body) {
+    let ball = b.settings.ball_size
+    for i in 0..b.nodes.len() {
+        let least: f32 = 1.0e22
+        let most: f32 = -1.0e22
+        let sum: f32 = 0.0
+        let count: u64 = 0
+        let k = b.starts[i + 1].to_u64()
+        while k > b.starts[i].to_u64() {
+            k -= 1
+            let s = b.springs[b.node_springs[k].to_u64()]
+            if s.kind == .Edge {
+                sum += s.len
+                count += 1
+                least = sim.vec.min(s.len, least)
+                most = sim.vec.max(s.len, most)
+            }
+        }
+        b.nodes[i].ball = if count == 0 { 0.0 } else {
+            match b.settings.collision_type {
+                .Manual => ball,
+                .Average => sum / count.to_f32() * ball,
+                .Minimal => least * ball,
+                .Maximal => most * ball,
+                .MinMax => (least + most) / 2.0 * ball,
+            }
+        }
+    }
+}
+
+/// `softbody_reset`: at rest, in its place.
+priv fn Body.place(mut b: Body, positions: [math.Vec3], matrix: math.Mat4) {
+    b.rest = []
+    for i in 0..b.nodes.len() {
+        let p = matrix.transform_point3(positions[i])
+        b.nodes[i].pos = p
+        b.nodes[i].goal_from = p
+        b.nodes[i].goal_to = p
+        b.nodes[i].goal_now = p
+        b.nodes[i].prev_pos = p
+        b.rest.push(p)
+    }
+}
+
+/// `mesh_to_softbody`. `rest` are the vertices of the mesh itself and `start` those the modifiers
+/// before this one give on the first frame, both in object space; they may be the same. `tris` are
+/// the triangles of the faces, for `use_face_collision`.
+pub fn Body.from_mesh(
+    move settings: Settings,
+    rest: [math.Vec3],
+    start: [math.Vec3],
+    edges: [[u32; 2]],
+    face_offsets: [u32],
+    corner_verts: [u32],
+    tris: [[u32; 3]],
+    groups: Groups,
+    matrix: math.Mat4,
+) -> Body requires start.len() == rest.len() {
+    let b = Body.empty(move settings, rest.len(), groups)
+    if b.settings.use_edges && edges.len() > 0 {
+        for e in edges { b.springs.push(Spring { v1: e[0], v2: e[1] }) }
+        if b.settings.use_stiff_quads && face_offsets.len() > 0 {
+            for f in 0..face_offsets.len() - 1 {
+                let c = face_offsets[f].to_u64()
+                if face_offsets[f + 1].to_u64() - c == 4 {
+                    b.springs.push(Spring { v1: corner_verts[c], v2: corner_verts[c + 2], kind: .StiffQuad })
+                    b.springs.push(Spring { v1: corner_verts[c + 1], v2: corner_verts[c + 3], kind: .StiffQuad })
+                }
+            }
+        }
+        b.link()
+        if b.settings.bend > 0.0000001 {
+            b.add_bending()
+            b.link()
+        }
+        let scale: f32 = if b.settings.spring_length != 0 { b.settings.spring_length.to_f32() / 100.0 } else { 1.0 }
+        for k in 0..b.springs.len() {
+            let p = matrix.transform_point3(rest[b.springs[k].v1.to_u64()])
+            let q = matrix.transform_point3(rest[b.springs[k].v2.to_u64()])
+            b.springs[k].len = scale * p.distance(q)
+        }
+        if b.settings.use_self_collision { b.size_balls() }
+    } else {
+        b.link()
+    }
+    if b.settings.use_face_collision { for t in tris { b.faces.push(t) } }
+    b.place(start, matrix)
+    b
+}
+
+/// `lattice_to_softbody`: `u * v * w` points, `u` running fastest. `point_weights` are the weights
+/// of the lattice's own points, or empty; a goal group replaces them.
+pub fn Body.from_lattice(
+    move settings: Settings,
+    res: [u64; 3],
+    positions: [math.Vec3],
+    point_weights: [f32],
+    groups: Groups,
+    matrix: math.Mat4,
+) -> Body requires positions.len() == res[0] * res[1] * res[2] {
+    let b = Body.empty(move settings, positions.len(), groups)
+    if !(b.settings.use_goal && !groups.goal.is_empty()) && !point_weights.is_empty() {
+        for i in 0..positions.len() { b.nodes[i].goal *= point_weights[i] }
+    }
+    if b.settings.use_edges {
+        let world = [matrix.transform_point3(p) for p in positions]
+        let du = res[0]
+        let dw = res[0] * res[1]
+        let at: u64 = 0
+        for w in 0..res[2] {
+            for v in 0..res[1] {
+                for u in 0..res[0] {
+                    if w > 0 { b.tie(world, at, at - dw, .Edge) }
+                    if v > 0 { b.tie(world, at, at - du, .Edge) }
+                    if u > 0 { b.tie(world, at - 1, at, .Edge) }
+                    if b.settings.use_stiff_quads && u > 0 {
+                        if w > 0 {
+                            if v > 0 { b.tie(world, at, at - dw - du - 1, .Bend) }
+                            if v + 1 < res[1] { b.tie(world, at, at - dw + du - 1, .Bend) }
+                        }
+                        if w + 1 < res[2] {
+                            if v > 0 { b.tie(world, at, at + dw - du - 1, .Bend) }
+                            if v + 1 < res[1] { b.tie(world, at, at + dw + du - 1, .Bend) }
+                        }
+                    }
+                    at += 1
+                }
+            }
+        }
+    }
+    b.link()
+    if b.settings.use_edges && b.settings.use_self_collision { b.size_balls() }
+    b.place(positions, matrix)
+    b
+}
+
+priv fn Body.tie(mut b: Body, world: [math.Vec3], v1: u64, v2: u64, kind: SpringKind) {
+    b.springs.push(Spring { v1: v1.to_u32(), v2: v2.to_u32(), kind, len: world[v1].distance(world[v2]) })
+}
+
+/// One spline of a curve or surface object: how many points it has.
+@derive(Copy)
+pub struct Spline { count: u64, bezier: bool }
+
+/// `curve_surf_to_softbody`. A Bezier point stands for three positions: left handle, point, right
+/// handle. `point_weights` has one weight for each point of the curve. `springs` is false for a surface.
+pub fn Body.from_curves(
+    move settings: Settings,
+    splines: [Spline],
+    positions: [math.Vec3],
+    point_weights: [f32],
+    springs: bool,
+    matrix: math.Mat4,
+) -> Body {
+    let b = Body.empty(move settings, positions.len(), Groups {})
+    let world = [matrix.transform_point3(p) for p in positions]
+    let tie = springs && b.settings.use_edges
+    let at: u64 = 0
+    let point: u64 = 0
+    for s in splines {
+        for a in 0..s.count {
+            if b.settings.use_goal { b.nodes[at].goal *= point_weights[point] }
+            point += 1
+            if s.bezier {
+                if b.settings.use_goal {
+                    for h in at + 1..at + 3 {
+                        b.nodes[h].goal = b.nodes[at].goal
+                        b.nodes[h].no_collision = true
+                    }
+                }
+                if tie {
+                    if a > 0 { b.tie(world, at - 3, at, .Handle) }
+                    b.tie(world, at, at + 1, .Handle)
+                    b.tie(world, at + 1, at + 2, .Handle)
+                }
+                at += 3
+            } else {
+                if tie && a > 0 { b.tie(world, at - 1, at, .Edge) }
+                at += 1
+            }
+        }
+    }
+    b.link()
+    if tie && b.settings.use_self_collision { b.size_balls() }
+    b.place(positions, matrix)
+    b
+}
