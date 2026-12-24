@@ -752,8 +752,9 @@ def primary():
     s.world = x.world((0.4, 0.5, 0.6))
 
 
-names = sys.argv[sys.argv.index("--") + 1:]
-folder, names = names[0], names[1:]
-for n in names or SCENES:
-    (SCENES | DEMOS)[n]()
-    x.finish(folder, n)
+if __name__ == "__main__":
+    names = sys.argv[sys.argv.index("--") + 1:]
+    folder, names = names[0], names[1:]
+    for n in names or SCENES:
+        (SCENES | DEMOS)[n]()
+        x.finish(folder, n)
