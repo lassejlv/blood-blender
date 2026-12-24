@@ -32,6 +32,18 @@ with linear RGBA in bottom-up order and an empty array for absent highlights.
 after unloading a scene to evict meshes absent from the latest draw. Release
 the renderer once, with `close`, before closing its window.
 
+## Handles and annotations
+
+`Gizmo { pivot, translate: XYZ, rotate: XYZ, scale: XYZ }.handles(view.matrices())`
+projects the tools for the given pivot and orientation. Draw `handles.ink` as the
+last argument to `draw`; `handles.hit(pointer)` returns a tool and constraint
+mask from that same geometry. Set masked axes to zero to hide or lock them.
+
+Set `look.overlay.labels` to `Labels { names: true, verts: true }` (or `edges`,
+`faces`, `only_selected`). The small built-in ASCII font draws up to 1024
+on-screen labels; unsupported glyphs show `?`. The separate `labels` function
+returns the original UTF-8 strings and projected anchors for the interface.
+
 The Linux driver uses wgpu-native 29 over Vulkan. Run the included GPU tests
 with `VIEWPORT_GPU_TEST=1 BLOOD_CC=clang-19 blood test pkg/viewport` on a
 machine with the driver installed. Pure tests do not require a display.
