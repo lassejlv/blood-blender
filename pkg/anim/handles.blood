@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Placing the handles of F-curve keys: automatic, clamped, vector and aligned, and the smoothing
+//! pass that removes jumps in acceleration.
+//! Ported from blenkernel `fcurve.cc`, the F-curve half of `curve.cc`, and blenlib `math_solvers.cc`.
+namespace anim
+
+@inline priv fn is_auto(h: Handle) -> bool { h == .Auto || h == .AutoClamped }
+@inline priv fn is_align(h: Handle) -> bool { h == .Align || h == .AlignDoubleside }
+/// `BEZT_IS_AUTOH`
+@inline priv fn both_auto(k: Keyframe) -> bool { is_auto(k.left_type) && is_auto(k.right_type) }
+@inline priv fn free_auto(k: Keyframe) -> bool { both_auto(k) && !k.auto_locked }
+@inline priv fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let x = b[0] - a[0]
+    let y = b[1] - a[1]
+    sqrtf(x * x + y * y)
+}
+
+/// How the first Cycles modifier repeats a curve (`eFCU_Cycle_Type`).
+@derive(Copy, Eq, Show)
+pub enum CycleType { None, Perfect, Offset }
+
+/// `BKE_fcurve_get_cycle_type`
+pub fn Fcurve.cycle_type(f: Fcurve) -> CycleType {
+    if f.modifiers.is_empty() { return .None }
+    let m = f.modifiers.view_of()[0]
+    if m.mute || m.use_range || m.use_influence { return .None }
+    match m.kind {
+        .Cycles { before, after, before_count, after_count } => {
+            if before_count != 0 || after_count != 0 { return .None }
+            if before == .Repeat && after == .Repeat { return .Perfect }
+            if (before == .Repeat || before == .RepeatOffset) && (after == .Repeat || after == .RepeatOffset) { return .Offset }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn next_down(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return x }
+    if x > 0.0 { std.f32.from_bits(x.to_bits() - 1) } else if x < 0.0 { std.f32.from_bits(x.to_bits() + 1) } else { std.f32.from_bits(0x8000_0001) }
+}
+priv fn next_up(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return x }
+    if x > 0.0 { std.f32.from_bits(x.to_bits() + 1) } else if x < 0.0 { std.f32.from_bits(x.to_bits() - 1) } else { std.f32.from_bits(1) }
+}
+
+/// Works out every handle again. `BKE_fcurve_handles_recalc`
+pub fn Fcurve.update_handles(mut f: Fcurve) { place_all(mut f, .Selected) }
+
+/// Which left handles count as held while handles are placed: of two aligned handles a held left one
+/// leads, otherwise the right one does (the `eBezTriple_Flag` of Blender's functions).
+@derive(Copy, Eq, Show)
+pub enum HeldHandles {
+    None,
+    Selected,
+    /// Those that move in a drag: the selected ones, and both of a selected key.
+    Dragged,
+    /// Those that move while handles are hidden: both of a selected key.
+    DraggedKeys,
+}
+@inline priv fn holds_left(held: HeldHandles, k: Keyframe) -> bool {
+    match held {
+        .None => false,
+        .Selected => k.select_left,
+        .Dragged => k.select || k.select_left,
+        .DraggedKeys => k.select,
+    }
+}
+
+/// `BKE_fcurve_handles_recalc_ex`
+priv fn place_all(mut f: Fcurve, held: HeldHandles) {
+    let n = f.keys.len()
+    if n < 2 { return }
+    let cycle = f.cycle_type() != .None && both_auto(f.keys[0]) && both_auto(f.keys[n - 1])
+    for i in 0..n {
+        let k = f.keys[i]
+        let prev: Option<[f32; 2]> = if i > 0 { .Some(f.keys[i - 1].co) }
+            else if cycle { .Some(shift(f.keys[n - 2].co, f.keys[n - 1].co, f.keys[0].co)) } else { .None }
+        let next: Option<[f32; 2]> = if i + 1 < n { .Some(f.keys[i + 1].co) }
+            else if cycle { .Some(shift(f.keys[1].co, f.keys[0].co, f.keys[n - 1].co)) } else { .None }
+        let low = next_down(k.co[0] - 0.001)
+        let high = next_up(k.co[0] + 0.001)
+        if k.handle_left[0] > low { k.handle_left[0] = low }
+        if k.handle_right[0] < high { k.handle_right[0] = high }
+        place_handles(mut k, prev, next, f.smooth, holds_left(held, k))
+        if both_auto(k) && !cycle && (i == 0 || i + 1 == n) && f.extend == .Constant {
+            k.handle_left[1] = k.co[1]
+            k.handle_right[1] = k.co[1]
+            k.auto_locked = true
+        }
+        if prev is .Some(p) && p[0] >= k.co[0] {
+            if i > 0 { f.keys[i - 1].auto_locked = true }
+            k.auto_locked = true
+        }
+        f.keys[i] = k
+    }
+    if cycle && (f.keys[0].auto_locked || f.keys[n - 1].auto_locked) {
+        for i in [0u64, n - 1] {
+            let y = f.keys[i].co[1]
+            f.keys[i].handle_left[1] = y
+            f.keys[i].handle_right[1] = y
+            f.keys[i].auto_locked = true
+        }
+    }
+    if f.smooth { smooth_handles(mut f.keys, cycle) }
+}
+
+/// `cycle_offset_triple`: `p` moved by one length of the loop.
+priv fn shift(p: [f32; 2], from: [f32; 2], to: [f32; 2]) -> [f32; 2] { [p[0] + (to[0] - from[0]), p[1] + (to[1] - from[1])] }
+
+/// `calchandleNurb_intern` for an F-curve.
+priv fn place_handles(mut k: Keyframe, prev: Option<[f32; 2]>, next: Option<[f32; 2]>, smooth: bool, left_leads: bool) {
+    k.auto_locked = false
+    if k.left_type == .Free && k.right_type == .Free { return }
+    if prev is .None && next is .None { return }
+    let p2 = k.co
+    let inner = prev is .Some(_) && next is .Some(_)
+    let p1: [f32; 2] = p2
+    let p3: [f32; 2] = p2
+    if prev is .Some(p) { p1 = p } else if next is .Some(q) { p1 = [2.0 * p2[0] - q[0], 2.0 * p2[1] - q[1]] }
+    if next is .Some(q) { p3 = q } else { p3 = [2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1]] }
+    let da: [f32; 2] = [p2[0] - p1[0], p2[1] - p1[1]]
+    let db: [f32; 2] = [p3[0] - p2[0], p3[1] - p2[1]]
+    let len_a = if da[0] == 0.0 { 1.0 } else { da[0] }
+    let len_b = if db[0] == 0.0 { 1.0 } else { db[0] }
+    if is_auto(k.left_type) || is_auto(k.right_type) {
+        let t: [f32; 2] = [db[0] / len_b + da[0] / len_a, db[1] / len_b + da[1] / len_a]
+        let len = (if smooth { 6.0f32 / 2.5614 } else { t[0] }) * 2.5614
+        if len != 0.0 {
+            if !smooth {
+                len_a = minf(len_a, 5.0 * len_b)
+                len_b = minf(len_b, 5.0 * len_a)
+            }
+            let left_out = false
+            let right_out = false
+            let y1 = p1[1] - p2[1]
+            let y2 = p3[1] - p2[1]
+            let extreme = (y1 <= 0.0 && y2 <= 0.0) || (y1 >= 0.0 && y2 >= 0.0)
+            if is_auto(k.left_type) {
+                len_a /= len
+                k.handle_left = [p2[0] + t[0] * -len_a, p2[1] + t[1] * -len_a]
+                if k.left_type == .AutoClamped && inner {
+                    if extreme {
+                        k.handle_left[1] = p2[1]
+                        k.auto_locked = true
+                    } else if (y1 <= 0.0 && p1[1] > k.handle_left[1]) || (y1 > 0.0 && p1[1] < k.handle_left[1]) {
+                        k.handle_left[1] = p1[1]
+                        left_out = true
+                    }
+                }
+            }
+            if is_auto(k.right_type) {
+                len_b /= len
+                k.handle_right = [p2[0] + t[0] * len_b, p2[1] + t[1] * len_b]
+                if k.right_type == .AutoClamped && inner {
+                    if extreme {
+                        k.handle_right[1] = p2[1]
+                        k.auto_locked = true
+                    } else if (y1 <= 0.0 && p3[1] < k.handle_right[1]) || (y1 > 0.0 && p3[1] > k.handle_right[1]) {
+                        k.handle_right[1] = p3[1]
+                        right_out = true
+                    }
+                }
+            }
+            if left_out || right_out {
+                let h1 = k.handle_left[0] - p2[0]
+                let h2 = p2[0] - k.handle_right[0]
+                if left_out { k.handle_right[1] = p2[1] + ((p2[1] - k.handle_left[1]) / h1) * h2 }
+                else { k.handle_left[1] = p2[1] + ((p2[1] - k.handle_right[1]) / h2) * h1 }
+            }
+        }
+    }
+    let third: f32 = 1.0f32 / 3.0
+    if k.left_type == .Vector { k.handle_left = [p2[0] + da[0] * -third, p2[1] + da[1] * -third] }
+    if k.right_type == .Vector { k.handle_right = [p2[0] + db[0] * third, p2[1] + db[1] * third] }
+    if k.left_type == .Free || k.right_type == .Free || (!is_align(k.left_type) && !is_align(k.right_type)) { return }
+    let la = dist2(p2, k.handle_left)
+    let lb = dist2(p2, k.handle_right)
+    if la == 0.0 { la = 1.0 }
+    if lb == 0.0 { lb = 1.0 }
+    let ratio = la / lb
+    if left_leads {
+        align_right(mut k, la, ratio)
+        align_left(mut k, lb, ratio)
+    } else {
+        align_left(mut k, lb, ratio)
+        align_right(mut k, la, ratio)
+    }
+}
+priv fn align_right(mut k: Keyframe, la: f32, ratio: f32) {
+    if !is_align(k.right_type) || la <= 1e-5 { return }
+    let len = 1.0 / ratio
+    k.handle_right = [k.co[0] + len * (k.co[0] - k.handle_left[0]), k.co[1] + len * (k.co[1] - k.handle_left[1])]
+}
+priv fn align_left(mut k: Keyframe, lb: f32, ratio: f32) {
+    if !is_align(k.left_type) || lb <= 1e-5 { return }
+    k.handle_left = [k.co[0] + ratio * (k.co[0] - k.handle_right[0]), k.co[1] + ratio * (k.co[1] - k.handle_right[1])]
+}
+
+/// `BKE_nurb_handle_smooth_fcurve`: solves each run of free automatic keys as one system.
+priv fn smooth_handles(mut keys: Vec<Keyframe>, cyclic_in: bool) {
+    let total = keys.len()
+    let cyclic = cyclic_in && free_auto(keys[0]) && free_auto(keys[total - 1])
+    let base: u64 = 0
+    if cyclic {
+        for i in 1..total - 1 {
+            if !free_auto(keys[i]) {
+                base = i
+                break
+            }
+        }
+        if base == 0 {
+            smooth_run(mut keys, 0, total, true)
+            return
+        }
+    }
+    let start = base
+    let count: u64 = 1
+    let j = start + 1
+    for _ in 1..total {
+        if j == total - 1 && cyclic { j = 0 }
+        if !free_auto(keys[j]) {
+            smooth_run(mut keys, start, count + 1, cyclic)
+            start = j
+            count = 1
+        } else {
+            count += 1
+        }
+        j += 1
+    }
+    if count > 1 { smooth_run(mut keys, start, count, cyclic) }
+}
+
+priv fn solve_end(k: Keyframe, h: Handle, end: bool) -> bool { h == .Vector || (end && is_auto(h) && !k.auto_locked) }
+
+/// A row `a h[i-1] + b h[i] + c h[i+1] = d`, with the range the solution may take.
+@derive(Copy)
+priv struct SmoothRow { a: f32 = 0.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 0.0, min: f32 = std.f32.MIN, max: f32 = std.f32.MAX }
+
+priv fn row_continuous(mut r: SmoothRow, dy: f32, dy_next: f32, l: f32, l_next: f32) {
+    r.a = l * l
+    r.b = 2.0 * (l + 1.0)
+    r.c = 1.0 / l_next
+    r.d = dy * l * l + dy_next
+}
+priv fn row_lock(mut r: SmoothRow, value: f32) {
+    r.a = 0.0
+    r.c = 0.0
+    r.b = 1.0
+    r.d = value
+}
+/// `bezier_clamp` with both limits.
+priv fn row_clamp(mut r: SmoothRow, dy: f32, on: bool) {
+    if !on { return }
+    if dy > 0.0 {
+        r.max = minf(r.max, dy)
+        r.min = 0.0
+    } else if dy < 0.0 {
+        r.max = 0.0
+        r.min = maxf(r.min, dy)
+    } else {
+        r.max = 0.0
+        r.min = 0.0
+    }
+}
+/// `bezier_calc_handle_adj`: the height of a fixed handle, and the correction for its length.
+priv fn handle_adjust(x: f32, y: f32, dx: f32) -> (f32, f32) {
+    let fac = dx / (x + dx / 3.0)
+    if fac < 1.0 { (y * fac, 1.0 - 3.0 * (x * fac) / dx) } else { (y, 1.0 - 3.0 * x / dx) }
+}
+
+/// `bezier_handle_calc_smooth_fcurve`
+priv fn smooth_run(mut keys: Vec<Keyframe>, start: u64, count: u64, cycle: bool) {
+    let total = keys.len()
+    if count < 2 { return }
+    let full = start == 0 && count == total && cycle
+    let last_at = if start + count > total { start + count - total } else { start + count - 1 }
+    let first = keys[start]
+    let last = keys[last_at]
+    let solve_first = solve_end(first, first.right_type, start == 0)
+    let solve_last = solve_end(last, last.left_type, start + count == total)
+    if count == 2 && !full && solve_first == solve_last { return }
+
+    let dx: Vec<f32> = Vec.filled(count, std.f32.NAN)
+    let dy: Vec<f32> = Vec.filled(count, std.f32.NAN)
+    let l: Vec<f32> = Vec.filled(count, 1.0)
+    let rows: Vec<SmoothRow> = Vec.filled(count, SmoothRow {})
+    let j = start + 1
+    for i in 1..count {
+        dx[i] = keys[j].co[0] - keys[j - 1].co[0]
+        dy[i] = keys[j].co[1] - keys[j - 1].co[1]
+        if cycle && j == total - 1 { j = 0 }
+        j += 1
+    }
+    if full {
+        dx[0] = dx[count - 1]
+        dy[0] = dy[count - 1]
+        l[0] = dx[1] / dx[0]
+        l[count - 1] = l[0]
+    }
+    for i in 1..count - 1 { l[i] = dx[i + 1] / dx[i] }
+
+    let clamped = first.left_type == .AutoClamped || first.right_type == .AutoClamped
+    j = start + 1
+    for i in 1..count {
+        let before = clamped
+        clamped = keys[j].left_type == .AutoClamped || keys[j].right_type == .AutoClamped
+        if cycle && j == total - 1 {
+            j = 0
+            clamped = clamped || keys[0].left_type == .AutoClamped || keys[0].right_type == .AutoClamped
+        }
+        row_clamp(mut rows[i - 1], dy[i], before)
+        row_clamp(mut rows[i], dy[i] * l[i], clamped)
+        j += 1
+    }
+
+    let solve_count = count
+    let first_adj: f32 = 0.0
+    let last_adj: f32 = 0.0
+    if full {
+        solve_count = count - 1
+        rows[0].min = maxf(rows[0].min, rows[count - 1].min)
+        rows[0].max = minf(rows[0].max, rows[count - 1].max)
+        solve_first = true
+        solve_last = true
+        row_continuous(mut rows[0], dy[0], dy[1], l[0], l[1])
+    } else {
+        if !solve_first {
+            let h = handle_adjust(first.handle_right[0] - first.co[0], first.handle_right[1] - first.co[1], dx[1])
+            first_adj = h.1
+            row_lock(mut rows[0], h.0)
+        } else {
+            rows[0].a = 0.0
+            rows[0].b = 2.0
+            rows[0].c = 1.0 / l[1]
+            rows[0].d = dy[1]
+        }
+        let e = count - 1
+        if !solve_last {
+            let h = handle_adjust(last.co[0] - last.handle_left[0], last.co[1] - last.handle_left[1], dx[e])
+            last_adj = h.1
+            row_lock(mut rows[e], h.0)
+        } else {
+            rows[e].a = l[e] * l[e]
+            rows[e].b = 2.0 * l[e]
+            rows[e].c = 0.0
+            rows[e].d = dy[e] * l[e] * l[e]
+        }
+    }
+    for i in 1..count - 1 { row_continuous(mut rows[i], dy[i], dy[i + 1], l[i], l[i + 1]) }
+    if !full {
+        if count > 2 || solve_last { rows[1].b += l[1] * first_adj }
+        if count > 2 || solve_first { rows[count - 2].b += last_adj }
+    }
+
+    let h: Vec<f32> = Vec.filled(count, 0.0)
+    if !solve_limited(rows, solve_count, mut h) { return }
+    if full { h[count - 1] = h[0] }
+    j = start + 1
+    for i in 1..count - 1 {
+        let end = j == total - 1
+        write_handle(mut keys[j], false, -h[i] / l[i], end)
+        if end { j = 0 }
+        write_handle(mut keys[j], true, h[i], end)
+        j += 1
+    }
+    if solve_first { write_handle(mut keys[start], true, h[0], start == 0) }
+    if solve_last { write_handle(mut keys[last_at], false, -h[count - 1] / l[count - 1], start + count == total) }
+}
+
+/// `bezier_output_handle`
+priv fn write_handle(mut k: Keyframe, right: bool, dy: f32, endpoint: bool) {
+    let kind = if right { k.right_type } else { k.left_type }
+    let other = if right { k.left_type } else { k.right_type }
+    if !(is_auto(kind) || kind == .Vector) { return }
+    let p: [f32; 2] = [if right { k.handle_right[0] } else { k.handle_left[0] }, k.co[1] + dy]
+    if right { k.handle_right = p } else { k.handle_left = p }
+    let q = if right { k.handle_left } else { k.handle_right }
+    if is_align(other) {
+        let f = dist2(k.co, q) / dist2(k.co, p)
+        q = [k.co[0] + (k.co[0] - p[0]) * f, k.co[1] + (k.co[1] - p[1]) * f]
+    } else if endpoint && (is_auto(other) || other == .Vector) {
+        q = [k.co[0] + (k.co[0] - p[0]), k.co[1] + (k.co[1] - p[1])]
+    } else {
+        return
+    }
+    if right { k.handle_left = q } else { k.handle_right = q }
+}
+
+/// `tridiagonal_solve_with_limits`
+priv fn solve_limited(original: [SmoothRow], n: u64, mut h: [f32]) -> bool {
+    let rows: Vec<SmoothRow> = [r for r in original[0..n]]
+    let locked: Vec<bool> = Vec.filled(n, false)
+    let unlocks: Vec<u8> = Vec.filled(n, 0)
+    loop {
+        if !solve_cyclic(rows, mut h) { return false }
+        let all = false
+        let any_locked = false
+        let overshoot = false
+        let unlocked = false
+        loop {
+            for i in 0..n {
+                if h[i] >= rows[i].min && h[i] <= rows[i].max { continue }
+                overshoot = true
+                let target = if h[i] > rows[i].max { rows[i].max } else { rows[i].min }
+                if target != 0.0 || all {
+                    locked[i] = true
+                    row_lock(mut rows[i], target)
+                    any_locked = true
+                }
+            }
+            all = true
+            if !(overshoot && !any_locked) { break }
+        }
+        if !any_locked {
+            for i in 0..n {
+                if !locked[i] || unlocks[i] >= 2 { continue }
+                let o = original[i]
+                let state = o.a * h[(i + n - 1) % n] + o.b * h[i] + o.c * h[(i + 1) % n] - o.d
+                let relax = -state * o.b
+                if (relax > 0.0 && h[i] < o.max) || (relax < 0.0 && h[i] > o.min) {
+                    rows[i] = o
+                    locked[i] = false
+                    unlocks[i] += 1
+                    unlocked = true
+                }
+            }
+        }
+        if !(overshoot || unlocked) { break }
+    }
+    true
+}
+
+/// `BLI_tridiagonal_solve`, with the right side in `x`.
+priv fn solve_tridiagonal(rows: [SmoothRow], first_b: f32, last_b: f32, mut x: [f32]) -> bool {
+    let n = rows.len()
+    let c1: Vec<f64> = Vec.filled(n, 0.0)
+    let d1: Vec<f64> = Vec.filled(n, 0.0)
+    let c_prev = rows[0].c.to_f64() / first_b.to_f64()
+    let d_prev = x[0].to_f64() / first_b.to_f64()
+    c1[0] = c_prev
+    d1[0] = d_prev
+    for i in 1..n {
+        let b = if i == n - 1 { last_b } else { rows[i].b }
+        let a = rows[i].a.to_f64()
+        let den = b.to_f64() - a * c_prev
+        d_prev = (x[i].to_f64() - a * d_prev) / den
+        c_prev = rows[i].c.to_f64() / den
+        c1[i] = c_prev
+        d1[i] = d_prev
+    }
+    let v = d_prev
+    x[n - 1] = v.to_f32()
+    for k in 1..n {
+        let i = n - 1 - k
+        v = d1[i] - c1[i] * v
+        x[i] = v.to_f32()
+    }
+    std.f64.is_finite(v)
+}
+
+/// `BLI_tridiagonal_solve_cyclic`
+priv fn solve_cyclic(rows: [SmoothRow], mut x: [f32]) -> bool {
+    let n = rows.len()
+    if n < 1 { return false }
+    if n == 1 {
+        x[0] = rows[0].d / (rows[0].a + rows[0].b + rows[0].c)
+        return std.f32.is_finite(x[0])
+    }
+    for i in 0..n { x[i] = rows[i].d }
+    if n == 2 {
+        let two: [SmoothRow; 2] = [rows[0], rows[1]]
+        two[0].c = rows[0].a + rows[0].c
+        two[0].a = 0.0
+        two[1].a = rows[1].a + rows[1].c
+        two[1].c = 0.0
+        return solve_tridiagonal(two, two[0].b, two[1].b, mut x)
+    }
+    let a0 = rows[0].a
+    let cn = rows[n - 1].c
+    if a0 == 0.0 && cn == 0.0 { return solve_tridiagonal(rows, rows[0].b, rows[n - 1].b, mut x) }
+    let b0 = rows[0].b - a0
+    let bn = rows[n - 1].b - cn
+    let t: Vec<f32> = Vec.filled(n, 0.0)
+    t[0] = a0
+    t[n - 1] = cn
+    if !solve_tridiagonal(rows, b0, bn, mut t) || !solve_tridiagonal(rows, b0, bn, mut x) { return false }
+    let f = (x[0] + x[n - 1]) / (1.0 + t[0] + t[n - 1])
+    for i in 0..n { x[i] -= f * t[i] }
+    true
+}

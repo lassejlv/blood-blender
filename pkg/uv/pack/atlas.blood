@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from geometry/intern/uv_pack.cc: the packer of irregular shapes (`pack_island_xatlas`,
+// after xatlas by Jonathan Young), its bitmap (`Occupancy`), and the search for the angle at
+// which a layout fits the smallest square (`rotate_inside_square`).
+
+namespace uv.pack
+
+/// The width and height of the bitmap.
+const RADIX: i32 = 800
+const WIDTH: u64 = 800
+/// The distance in a pixel that no island is near.
+const FREE: f32 = 1048576.0
+
+/// `Occupancy`: for each pixel, the distance to the nearest island that has its place.
+struct Atlas {
+    pixels: Vec<f32>
+    /// Pixels for each unit.
+    density: f32
+    /// A pixel that was taken when last asked, and the distance in it.
+    witness: math.Vec2
+    witness_distance: f32
+    /// The triangle that ran into something last.
+    hint: u64
+}
+
+priv fn Atlas.new(size: f32) -> Atlas {
+    Atlas { pixels: Vec.filled(WIDTH * WIDTH, FREE), density: RADIX.to_f32() / size, witness: math.Vec2 { x: -1.0, y: -1.0 }, witness_distance: 0.0, hint: 0 }
+}
+
+priv fn Atlas.clear(mut a: Atlas) {
+    for p in mut a.pixels { p = FREE }
+    a.witness = math.Vec2 { x: -1.0, y: -1.0 }
+    a.witness_distance = 0.0
+    a.hint = 0
+}
+
+/// A `float` to `int` as x86 converts it: too large gives the lowest number.
+@inline(always)
+priv fn whole(x: f32) -> i32 { if x >= -2147483648.0 && x < 2147483648.0 { x.to_i32() } else { -2147483648 } }
+
+/// One side of a triangle, for `dist_signed_squared_to_edge` on eight points at a time.
+@derive(Copy)
+struct Side { a: math.Vec2, edge: math.Vec2, len2: f32 }
+
+@inline(always)
+priv fn Side.new(a: math.Vec2, b: math.Vec2) -> Side {
+    let edge = b.sub(a)
+    Side { a, edge, len2: edge.x * edge.x + edge.y * edge.y }
+}
+
+@inline(always)
+priv fn Side.distance(s: Side, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let dx = x - std.simd.f32x8.splat(s.a.x)
+    let dy = y - std.simd.f32x8.splat(s.a.y)
+    if s.len2 < 1.0e-40 { return dx * dx + dy * dy }
+    let n = std.simd.f32x8.splat(s.edge.x) * dy - std.simd.f32x8.splat(s.edge.y) * dx
+    let n2 = n * n
+    let zero = std.simd.f32x8.splat(0.0)
+    std.simd.f32x8.select(n >= zero, n2, std.simd.f32x8.neg(n2)) / std.simd.f32x8.splat(s.len2)
+}
+
+@inline(always)
+priv fn apart2(x: simd<f32, 8>, y: simd<f32, 8>, p: math.Vec2) -> simd<f32, 8> {
+    let dx = x - std.simd.f32x8.splat(p.x)
+    let dy = y - std.simd.f32x8.splat(p.y)
+    dx * dx + dy * dy
+}
+
+@inline(always)
+priv fn larger8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, b, a) }
+@inline(always)
+priv fn smaller8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(b < a, b, a) }
+
+/// A triangle in pixels.
+struct Shape { a: math.Vec2, b: math.Vec2, c: math.Vec2, ab: Side, bc: Side, ca: Side }
+
+/// `signed_distance_fat_triangle`, below zero inside.
+@inline(always)
+priv fn Shape.distance8(t: Shape, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let r = larger8(larger8(t.ab.distance(x, y), t.bc.distance(x, y)), t.ca.distance(x, y))
+    let out = smaller8(smaller8(smaller8(r, apart2(x, y, t.a)), apart2(x, y, t.b)), apart2(x, y, t.c))
+    let inside = r < zero
+    let root = std.simd.f32x8.sqrt(std.simd.f32x8.select(inside, std.simd.f32x8.neg(r), out))
+    std.simd.f32x8.select(inside, std.simd.f32x8.neg(root), root)
+}
+
+/// The same for one point.
+priv fn Shape.distance(t: Shape, p: math.Vec2) -> f32 {
+    let r = uv.vec.max(uv.vec.max(edge_distance(p, t.a, t.b), edge_distance(p, t.b, t.c)), edge_distance(p, t.c, t.a))
+    if r < 0.0 { return -std.f32.sqrt(-r) }
+    for q in [t.a, t.b, t.c] {
+        let d = p.sub(q)
+        r = uv.vec.min(r, d.x * d.x + d.y * d.y)
+    }
+    std.f32.sqrt(r)
+}
+
+const RAMP: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+/// `Occupancy::trace_triangle`. With `write` it draws the triangle; without, it answers how far
+/// the triangle reaches into another one, in pixels, or -1 when the place is free.
+priv fn Atlas.trace(mut a: Atlas, p: math.Vec2, q: math.Vec2, r: math.Vec2, margin: f32, write: bool) -> f32 {
+    let d = a.density
+    let spread: f32 = if write { margin * 2.0 } else { 0.0 }
+    let x0 = std.num.max(whole(std.f32.floor((uv.vec.min(uv.vec.min(p.x, q.x), r.x) - spread) * d)), 0)
+    let y0 = std.num.max(whole(std.f32.floor((uv.vec.min(uv.vec.min(p.y, q.y), r.y) - spread) * d)), 0)
+    let x1 = std.num.min(whole(std.f32.floor((uv.vec.max(uv.vec.max(p.x, q.x), r.x) + spread) * d + 2.0)), RADIX)
+    let y1 = std.num.min(whole(std.f32.floor((uv.vec.max(uv.vec.max(p.y, q.y), r.y) + spread) * d + 2.0)), RADIX)
+    let u = p.scale(d)
+    let v = q.scale(d)
+    let w = r.scale(d)
+    let t = Shape { a: u, b: v, c: w, ab: Side.new(u, v), bc: Side.new(v, w), ca: Side.new(w, u) }
+    let eps = uv.vec.max(0.7071, 2.0 * margin * d)
+    if !write {
+        let s = a.witness
+        if x0.to_f32() <= s.x && s.x < x1.to_f32() && y0.to_f32() <= s.y && s.y < y1.to_f32() {
+            let extent = eps - t.distance(s) - a.witness_distance
+            if extent > -0.1 { return uv.vec.max(0.0, extent) }
+        }
+    }
+    if x0 >= x1 || y0 >= y1 { return -1.0 }
+    let ramp = std.simd.f32x8.from_array(RAMP)
+    let eps8 = std.simd.f32x8.splat(eps)
+    let left = x0.to_u64()
+    let first = std.simd.f32x8.splat(x0.to_f32())
+    let y = y1.to_u64()
+    while y > y0.to_u64() {
+        y -= 1
+        let probe_y = std.simd.f32x8.splat(y.to_f32())
+        let row = y * WIDTH
+        // From the right, eight pixels at a time; the last eight may hang over on both sides.
+        let end = x1.to_u64()
+        while end > left {
+            let start = if end >= left + 8 { end - 8 } else { std.num.min(left, WIDTH - 8) }
+            let near = std.simd.f32x8.load_slice(a.pixels, row + start)
+            let probe_x = std.simd.f32x8.splat(start.to_f32()) + ramp
+            let within = (probe_x >= first) & (probe_x < std.simd.f32x8.splat(end.to_f32()))
+            if write {
+                let far = t.distance8(probe_x, probe_y)
+                std.simd.f32x8.store_slice(std.simd.f32x8.select(within & (far < near), far, near), mut a.pixels, row + start)
+            } else {
+                let ask = within & (near <= eps8)
+                if std.simd.boolx8.bitmask(ask) != 0 {
+                    let extent = eps8 - t.distance8(probe_x, probe_y) - near
+                    let hits = std.simd.boolx8.bitmask(ask & (extent > std.simd.f32x8.splat(0.0)))
+                    if hits != 0 {
+                        let lane: u64 = 7
+                        while (hits >> lane.to_u32()) & 1 == 0 { lane -= 1 }
+                        a.witness = math.Vec2 { x: (start + lane).to_f32(), y: y.to_f32() }
+                        a.witness_distance = std.simd.f32x8.lane(near, lane)
+                        return std.simd.f32x8.lane(extent, lane)
+                    }
+                }
+            }
+            end = std.num.max(start, left)
+        }
+    }
+    -1.0
+}
+
+/// `PackIsland::get_diagonal_support`: half the size of the box around a turned island. Exact for
+/// quarter turns, otherwise an upper bound.
+priv fn Island.support(s: Island, scale: f32, rotation: f32, margin: f32) -> math.Vec2 {
+    let h = s.half_diagonal
+    if rotation == radians(-180.0) || rotation == 0.0 || rotation == radians(180.0) {
+        return math.Vec2 { x: h.x * scale + margin, y: h.y * scale + margin }
+    }
+    if rotation == radians(-90.0) || rotation == radians(90.0) || rotation == radians(270.0) {
+        return math.Vec2 { x: h.y / s.aspect_y * scale + margin, y: h.x * s.aspect_y * scale + margin }
+    }
+    let d = s.transformation(scale, rotation.to_f64()).apply(h)
+    let x = std.f32.abs(d.x)
+    let y = std.f32.abs(d.y)
+    math.Vec2 { x: x + y * 0.7071 + margin, y: x * 0.7071 + y + margin }
+}
+
+/// An island turned and scaled, but not moved yet, so that many places can be tried.
+struct Pose { rotation: f32, points: Vec<math.Vec2>, pivot: math.Vec2, support: math.Vec2, reach: math.Vec2 }
+
+priv fn Pose.new(s: Island, scale: f32, rotation: f32, margin: f32) -> Pose {
+    let m = s.transformation(scale, rotation.to_f64())
+    Pose {
+        rotation
+        points: [m.apply(p) for p in s.triangles]
+        pivot: m.apply(s.pivot)
+        support: s.support(scale, rotation, 0.0)
+        reach: s.support(scale, rotation, margin)
+    }
+}
+
+/// `Occupancy::trace_island`.
+priv fn Atlas.trace_island(mut a: Atlas, pose: Pose, at: math.Vec2, margin: f32, write: bool) -> f32 {
+    if !write && (at.x < pose.reach.x || at.y < pose.reach.y) { return FREE }
+    let delta = at.sub(pose.pivot)
+    let points = pose.points.view_of()
+    let n = points.len()
+    let j = a.hint % n
+    for _ in 0..n / 3 {
+        let extent = a.trace(points[j].add(delta), points[j + 1].add(delta), points[j + 2].add(delta), margin, write)
+        if !write && extent >= 0.0 {
+            a.hint = j
+            return extent
+        }
+        j += 3
+        if j == n { j = 0 }
+    }
+    -1.0
+}
+
+/// `find_best_fit_for_island`: looks for a place with the upper right corner on the scan line,
+/// first along its top, then along its right side.
+priv fn Atlas.find_fit(mut a: Atlas, pose: Pose, scan: i32, margin: f32, aspect: f32) -> Phi {
+    let unit: f32 = 1.0 / a.density
+    let root = std.f32.sqrt(aspect)
+    let scan_x = whole(scan.to_f32() * root)
+    let scan_y = whole(scan.to_f32() / root)
+    let t = whole(std.f32.ceil((2.0 * pose.support.x + margin) * a.density))
+    while t < scan_x {
+        let at = math.Vec2 { x: t.to_f32() * unit - pose.support.x, y: scan_y.to_f32() * unit - pose.support.y }
+        let extent = a.trace_island(pose, at, margin, false)
+        if extent < 0.0 { return Phi { translation: at, rotation: pose.rotation } }
+        t += std.num.max(1, whole(extent))
+    }
+    t = whole(std.f32.ceil((2.0 * pose.support.y + margin) * a.density))
+    while t <= scan_y {
+        let at = math.Vec2 { x: scan_x.to_f32() * unit - pose.support.x, y: t.to_f32() * unit - pose.support.y }
+        let extent = a.trace_island(pose, at, margin, false)
+        if extent < 0.0 { return Phi { translation: at, rotation: pose.rotation } }
+        t += std.num.max(1, whole(extent))
+    }
+    NO_PHI
+}
+
+/// `guess_initial_scale`.
+priv fn first_size(islands: [Island], scale: f32, margin: f32) -> f32 {
+    let sum: f32 = 1.0e-40
+    for s in islands {
+        sum += s.half_diagonal.x * 2.0 * scale + 2.0 * margin
+        sum += s.half_diagonal.y * 2.0 * scale + 2.0 * margin
+    }
+    std.f32.sqrt(sum) / 6.0
+}
+
+/// `UVMinimumEnclosingSquareFinder`.
+struct Finder { hull: Vec<math.Vec2>, margin: f32, params: Params, best: f32, angle: f32, bounds: Rect }
+
+/// How large a square the points need when turned by `angle`. Keeps the best.
+priv fn Finder.update(mut f: Finder, angle: f32) -> f32 {
+    let c = std.f64.cos(angle.to_f64()).to_f32()
+    let s = std.f64.sin(angle.to_f64()).to_f32()
+    let r = Rect { x0: uv.vec.FLT_MAX, x1: -uv.vec.FLT_MAX, y0: uv.vec.FLT_MAX, y1: -uv.vec.FLT_MAX }
+    for p in f.hull {
+        let x = p.x * c + p.y * s
+        let y = -p.x * s + p.y * c
+        r.x0 = uv.vec.min(r.x0, x)
+        r.x1 = uv.vec.max(r.x1, x)
+        r.y0 = uv.vec.min(r.y0, y)
+        r.y1 = uv.vec.max(r.y1, y)
+    }
+    r.x0 -= f.margin
+    r.y0 -= f.margin
+    r.x1 += f.margin
+    r.y1 += f.margin
+    let size = extent_of(r, f.params)
+    if f.best > size {
+        f.best = size
+        f.angle = angle
+        f.bounds = r
+    }
+    size
+}
+
+/// `update_recursive`.
+priv fn Finder.search(mut f: Finder, a: f32, size_a: f32, b: f32, size_b: f32) {
+    let mid = (a + b) * 0.5
+    let size = f.update(mid)
+    let gap = b - a
+    if gap < radians(0.002) { return }
+    let all = radians(10.0) < gap
+    if all || size_a <= size_b { f.search(a, size_a, mid, size) }
+    if all || size_b <= size_a { f.search(mid, size, b, size_b) }
+}
+
+/// `rotate_inside_square`: turns a whole layout if that makes the square around it smaller.
+priv fn rotate_inside_square(items: [Item], islands: [Island], params: Params, scale: f32, margin: f32, mut phis: Vec<Phi>, mut extent: Rect) -> bool {
+    if items.is_empty() || !(params.rotate_method is .Any) { return false }
+    if params.shape_method is .Aabb && items.len() > 1 { return false }
+    let points: Vec<math.Vec2> = []
+    for item in items {
+        let s = islands[item.index].triangles.view_of()
+        if islands[item.index].aspect_y != 1.0 { return false }
+        let phi = phis[item.index]
+        let m = islands[item.index].transformation(if islands[item.index].can_scale(params) { scale } else { 1.0 }, phi.rotation.to_f64())
+        let delta = phi.translation.sub(m.apply(islands[item.index].pivot))
+        for p in s { points.push(m.apply(p).add(delta)) }
+    }
+    let f = Finder {
+        hull: [points[i.to_u64()] for i in uv.hull.convex(points)]
+        margin, params, best: extent_of(extent, params) * 0.999, angle: 0.0, bounds: EMPTY
+    }
+    let size = f.update(radians(-180.0))
+    f.search(radians(-180.0), size, radians(180.0), size)
+    if f.angle == 0.0 { return false }
+    for item in items {
+        let m = islands[item.index].transformation(1.0, f.angle.to_f64())
+        let phi = phis[item.index]
+        let at = m.apply(phi.translation)
+        phis[item.index] = Phi {
+            translation: math.Vec2 { x: at.x - f.bounds.x0, y: at.y - f.bounds.y0 }
+            rotation: phi.rotation + f.angle
+        }
+    }
+    extent = Rect { x0: 0.0, x1: f.bounds.x1 - f.bounds.x0, y0: 0.0, y1: f.bounds.y1 - f.bounds.y0 }
+    true
+}
+
+/// `pack_island_xatlas`: places islands of any shape one after the other where they first fit.
+/// Changes `phis` and `best` only for a better layout, and gives the number of islands it placed.
+priv fn pack_atlas(items: [Item], islands: [Island], scale: f32, margin: f32, params: Params, mut phis: Vec<Phi>, mut best: Rect) -> u64 {
+    if params.shape_method is .Aabb { return 0 }
+    let mine: Vec<Phi> = Vec.filled(phis.len(), NO_PHI)
+    let atlas = Atlas.new(first_size(islands, scale, margin))
+    let extent = EMPTY
+    // Half way it may turn everything to fit the square better.
+    let milestone = (std.f64.sqrt(items.len().to_f64()) / 4.0 + 2.0).to_u64()
+    let lines = RADIX.to_f32() * std.f32.sqrt(uv.vec.min(params.target_aspect_y, 1.0 / params.target_aspect_y))
+    let scan: i32 = 0
+    let traced: u64 = 0
+    let turnable = true
+    let enlargements: u64 = 32
+    // The poses of the island at hand, one for each quarter turn.
+    let poses: Vec<Pose> = []
+    let posed: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        while traced < i {
+            let done = items[traced].index
+            let phi = mine[done]
+            let pose = Pose.new(islands[done], if islands[done].can_scale(params) { scale } else { 1.0 }, phi.rotation, margin)
+            let _ = atlas.trace_island(pose, phi.translation, margin, true)
+            traced += 1
+        }
+        let at = items[i].index
+        if !islands[at].can_translate(params) {
+            mine[at] = Phi { translation: islands[at].pivot.sub(params.udim_base_offset), rotation: 0.0 }
+            i += 1
+            turnable = false
+            continue
+        }
+        let island_scale: f32 = if islands[at].can_scale(params) { scale } else { 1.0 }
+        let turns: u64 = 1
+        if islands[at].can_rotate(params) {
+            if i > 0 && i < 50 { turns = 4 }
+        } else {
+            turnable = false
+        }
+        if posed != i { poses.clear() }
+        posed = i
+        let phi = NO_PHI
+        for quarter in 0..turns {
+            if poses.len() == quarter { poses.push(Pose.new(islands[at], island_scale, radians((quarter * 90).to_f32()), margin)) }
+            phi = atlas.find_fit(poses[quarter], scan, margin, params.target_aspect_y)
+            if is_valid(phi) { break }
+        }
+        if !is_valid(phi) {
+            scan += if i < 10 { 1 } else { 2 }
+            if scan.to_f32() < lines { continue }
+            if enlargements == 0 { return 0 }
+            enlargements -= 1
+            scan = 0
+            atlas.density *= 0.5
+            atlas.clear()
+            traced = 0
+            continue
+        }
+        mine[at] = phi
+        i += 1
+        if i == milestone && turnable && rotate_inside_square(items[..i], islands, params, scale, margin, mut mine, mut extent) {
+            scan = 0
+            traced = 0
+            atlas.clear()
+            continue
+        }
+        let corner = islands[at].support(island_scale, phi.rotation, margin).add(phi.translation)
+        extent.x1 = uv.vec.max(corner.x, extent.x1)
+        extent.y1 = uv.vec.max(corner.y, extent.y1)
+        if !is_larger(best, extent, params) && i >= milestone { return 0 }
+        scan = if i < 128 || i % 32 == 16 { 0 } else { std.num.max(0, scan - 25) }
+    }
+    if !is_larger(best, extent, params) { return 0 }
+    best = extent
+    for item in items { phis[item.index] = mine[item.index] }
+    i
+}
