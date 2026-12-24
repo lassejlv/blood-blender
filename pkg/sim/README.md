@@ -4,7 +4,7 @@ The physics of Blender 5.3.1 on flat arrays, one solver at a time. A leaf packag
 
 | Folder | What it is | Blender source |
 |---|---|---|
-| `base/` | vector helpers, random numbers, noise, saving a state, test fixtures | `blenlib/intern/math_*.cc`, `rand.cc`, `noise_c.cc` |
+| `base/` | force fields (`sim.effect`), colliders, BVH, kd-tree, triangle queries, noise, random numbers, saving a state, test fixtures | `blenkernel/intern/effect.cc`, `collision.cc` (its start), `bvh.cc`; `blenlib/intern/BLI_kdopbvh.cc`, `BLI_kdtree.hh`, `noise_c.cc`, `rand.cc`, `math_*.cc` |
 
 ## Conventions
 
