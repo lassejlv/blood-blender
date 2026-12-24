@@ -51,7 +51,7 @@ PY
 </dict></plist>
 PLIST
     plutil -lint "$app/Contents/Info.plist"
-    lipo -verify_arch arm64 "$exe"
+    lipo "$exe" -verify_arch arm64
     otool -L "$exe" | tee "$proof/libraries.txt"
     codesign --force --sign - --timestamp=none "$app"
     codesign --verify --deep --strict --verbose=2 "$app"
