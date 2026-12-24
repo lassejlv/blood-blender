@@ -213,6 +213,30 @@ for op in ("create_pose_asset", "apply_pose_asset", "blend_pose_asset", "pose_as
     checks.append({"name": op, "feature": "op.poselib." + op, "driver": "./parity/assets.py:check",
                    "tolerance": {"abs": 5e-6, "rel": 2e-6},
                    "case": {"props": props}, "cases": [{}, {"props": {"flipped": True}}] if "pose_asset" in op and "blend" in op else [{}]})
+def target(kind, cases, sweep=()):
+    checks.append({"name": kind, "feature": "constraint." + kind, "driver": "./parity/targets.py:run",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6}, "case": {"target_data": True},
+                   "sweep": sweep, "cases": cases})
+
+
+target("ARMATURE", [{"props": {"use_deform_preserve_volume": dq, "use_current_location": current}}
+                    for dq in (False, True) for current in (False, True)])
+target("ACTION", [{"props": {"frame_start": 1, "frame_end": 13, "min": 0, "max": 1.7 if channel != "ROTATION" else 20,
+                             "transform_channel": channel + "_" + axis}} for channel in ("LOCATION", "SCALE", "ROTATION") for axis in "XYZ"],
+       ["mix_mode"])
+shrink = []
+for i, axis in enumerate("XYZ"):
+    for sign in (1, -1):
+        pos = [.1, .2, .3]
+        pos[i] = sign * -2
+        shrink.append({"position": pos, "props": {"shrinkwrap_type": "PROJECT", "project_axis": ("POS_" if sign == 1 else "NEG_") + axis,
+                      "project_axis_space": ("WORLD", "POSE", "LOCAL_WITH_PARENT", "LOCAL", "CUSTOM", "WORLD")[len(shrink)],
+                      "distance": .2, "cull_face": ("OFF", "FRONT", "BACK")[i]}})
+for i, axis in enumerate(("TRACK_X", "TRACK_Y", "TRACK_Z", "TRACK_NEGATIVE_X", "TRACK_NEGATIVE_Y", "TRACK_NEGATIVE_Z")):
+    shrink.append({"position": [.2, .3, 1.75], "props": {"shrinkwrap_type": ("NEAREST_SURFACE", "NEAREST_VERTEX", "TARGET_PROJECT")[i % 3],
+                   "use_track_normal": True, "distance": .125, "track_axis": axis,
+                   "wrap_mode": ("ON_SURFACE", "INSIDE", "OUTSIDE", "OUTSIDE_SURFACE", "ABOVE_SURFACE", "ON_SURFACE")[i]}})
+target("SHRINKWRAP", shrink)
 rows = ",\n".join("    " + json.dumps(check) for check in checks)
 Path(__file__).parents[1].joinpath("parity.json").write_text(
     '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
