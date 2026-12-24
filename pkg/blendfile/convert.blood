@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the struct conversion of makesdna/intern/dna_genfile.cc: DNA_struct_get_compareflags,
+// DNA_reconstruct_info_create and DNA_struct_reconstruct, and read_struct of readfile.cc.
+namespace blendfile
+
+/// The bytes of the `DNA1` block that Blender 5.3.1 writes.
+pub fn current_dna_bytes() -> Vec<u8> fails { BlendError } {
+    let packed = std.enc.base64_decode_vec(CURRENT_DNA, .Standard) catch { std.Malformed { .. } => fail .BadDna("the built-in catalogue") }
+    unpack(packed, 1 << 24)?
+}
+
+/// The struct catalogue of Blender 5.3.1.
+pub fn current_dna() -> Dna fails { BlendError } { read_dna(current_dna_bytes()?, VERSION, SUBVERSION)? }
+
+/// One thing to do for a field of the new struct. What has no step is zero.
+@derive(Copy, Eq, Show)
+priv enum Step {
+    Copy { from: u64, to: u64, size: u64 },
+    Cast { from: u64, to: u64, count: u64, old: Number, new: Number },
+    /// 32 bit pointers to 64 bit.
+    Widen { from: u64, to: u64, count: u64 },
+    Inner { from: u64, to: u64, count: u64, old: u32, new: u32 },
+}
+
+/// How to get from the structs of one catalogue to those of another.
+priv struct Plan {
+    /// For each old struct the new one of the same name.
+    target: Vec<Option<u32>>,
+    /// For each old struct whether the new one is the same.
+    equal: Vec<bool>,
+    /// For each new struct what to do.
+    steps: Vec<Vec<Step>>,
+}
+
+/// `elem_streq`: the same name when the array size is left out. A name with an array size is not the
+/// same as one without.
+priv fn same_member(a: str, b: str) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(i) != b.byte(i) { return false }
+        if a.byte(i) == '[' { return true }
+    }
+    a.len() == b.len()
+}
+
+/// Whether two structs are the same down to the last field, the ones inside included.
+priv fn compare(old: Dna, new: Dna, s: u64, target: [Option<u32>], mut state: Vec<u8>) -> bool {
+    if state[s] != 0 { return state[s] == 1 }
+    let same = same_struct(old, new, s, target, mut state)
+    state[s] = if same { 1 } else { 2 }
+    same
+}
+
+priv fn same_struct(old: Dna, new: Dna, s: u64, target: [Option<u32>], mut state: Vec<u8>) -> bool {
+    let .Some(t) = target[s] else { return false }
+    let n = t.to_u64()
+    if old.structs[s].fields.len() != new.structs[n].fields.len() || old.structs[s].size != new.structs[n].size { return false }
+    for i in 0..old.structs[s].fields.len() {
+        if old.structs[s].fields[i].stored != new.structs[n].fields[i].stored { return false }
+        let a = old.structs[s].fields[i].type_index.to_u64()
+        let b = new.structs[n].fields[i].type_index.to_u64()
+        if old.types[a].stored != new.types[b].stored { return false }
+        let kind = old.structs[s].fields[i].kind
+        if kind is .Pointer && old.pointer_size != new.pointer_size { return false }
+        if kind is .Struct(inner) && !compare(old, new, inner.to_u64(), target, mut state) { return false }
+    }
+    true
+}
+
+priv fn make_plan(old: Dna, new: Dna) -> Plan {
+    let target: Vec<Option<u32>> = [new.by_stored.lookup(old.structs[s].stored) for s in 0..old.structs.len()]
+    let state: Vec<u8> = Vec.filled(old.structs.len(), 0)
+    let equal: Vec<bool> = Vec.with_capacity(old.structs.len())
+    for s in 0..old.structs.len() { equal.push(compare(old, new, s, target, mut state)) }
+    let steps: Vec<Vec<Step>> = Vec.with_capacity(new.structs.len())
+    for n in 0..new.structs.len() {
+        steps.push(match old.by_stored.lookup(new.structs[n].stored) {
+            .Some(s) => steps_for(old, new, s.to_u64(), n, equal),
+            .None => [],
+        })
+    }
+    Plan { target: move target, equal: move equal, steps: move steps }
+}
+
+priv fn steps_for(old: Dna, new: Dna, s: u64, n: u64, equal: [bool]) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 0..new.structs[n].fields.len() {
+        let found: Option<u64> = .None
+        for k in 0..old.structs[s].fields.len() {
+            if same_member(new.structs[n].fields[i].stored, old.structs[s].fields[k].stored) { found = .Some(k); break }
+        }
+        let .Some(k) = found else { continue }
+        let .Some(step) = step_for(old, new, old.structs[s].fields[k], new.structs[n].fields[i], equal) else { continue }
+        // Neighbours that are only copied become one step.
+        let last = out.len()
+        if step is .Copy { from, to, size } && last > 0 && out[last - 1] is .Copy { from: a, to: b, size: c } && a + c == from && b + c == to {
+            out[last - 1] = .Copy { from: a, to: b, size: c + size }
+            continue
+        }
+        out.push(step)
+    }
+    out
+}
+
+priv fn step_for(old: Dna, new: Dna, a: Field, b: Field, equal: [bool]) -> Option<Step> {
+    let count = std.num.min(a.count, b.count)
+    let same_type = old.types[a.type_index.to_u64()].stored == new.types[b.type_index.to_u64()].stored
+    match b.kind {
+        .Pointer => {
+            if !(a.kind is .Pointer) { return .None }
+            if a.each == b.each { return .Some(.Copy { from: a.offset, to: b.offset, size: count * b.each }) }
+            if a.each == 4 { .Some(.Widen { from: a.offset, to: b.offset, count }) } else { .None }
+        }
+        .Struct(t) => {
+            let .Struct(s) = a.kind else { return .None }
+            if !same_type { return .None }
+            if equal[s.to_u64()] { return .Some(.Copy { from: a.offset, to: b.offset, size: count * b.each }) }
+            .Some(.Inner { from: a.offset, to: b.offset, count, old: s, new: t })
+        }
+        .Number(q) => {
+            let .Number(p) = a.kind else { return .None }
+            if same_type { return .Some(.Copy { from: a.offset, to: b.offset, size: count * b.each }) }
+            // `long` has no conversion in Blender: such a field starts at zero.
+            let t = old.types[a.type_index.to_u64()].stored.clone()
+            if t == "long" || t == "ulong" { return .None }
+            .Some(.Cast { from: a.offset, to: b.offset, count, old: p, new: q })
+        }
+        .Unknown => .None,
+    }
+}
+
+/// `cast_primitive_type`. Chars become a fraction of 255 when the new field is a float.
+priv fn cast(d: [u8], from: u64, mut out: Vec<u8>, to: u64, old: Number, new: Number) {
+    if new.is_float() {
+        let x = load_float(d, from, old)
+        if old is .Char | .UChar { x /= 255.0 }
+        store_float(mut out, to, new, x)
+    } else {
+        store_int(mut out, to, new, load_int(d, from, old))
+    }
+}
+
+priv fn run_steps(old: Dna, new: Dna, plan: Plan, n: u64, d: [u8], from: u64, mut out: Vec<u8>, to: u64) {
+    for step in plan.steps[n] {
+        match step {
+            .Copy { from: a, to: b, size } => out.copy_from_slice(to + b, d, from + a, size),
+            .Cast { from: a, to: b, count, old: p, new: q } => {
+                for i in 0..count { cast(d, from + a + i * p.size(), mut out, to + b + i * q.size(), p, q) }
+            }
+            .Widen { from: a, to: b, count } => {
+                for i in 0..count { out.put_u64_le(to + b + i * 8, std.bytes.load_u32_le(d, from + a + i * 4).to_u64()) }
+            }
+            .Inner { from: a, to: b, count, old: s, new: t } => {
+                let p = old.structs[s.to_u64()].size
+                let q = new.structs[t.to_u64()].size
+                for i in 0..count { run_steps(old, new, plan, t.to_u64(), d, from + a + i * p, mut out, to + b + i * q) }
+            }
+        }
+    }
+}
+
+/// Converts every struct to the layout of 5.3.1, as Blender does when it reads an older file. New
+/// fields are zero and removed ones are gone; the upgrades that give them a meaning are another
+/// matter. Gives back the catalogue the file came with.
+pub fn File.convert(mut f: File) -> Dna fails { BlendError } {
+    let bytes = current_dna_bytes()?
+    let new = read_dna(bytes, VERSION, SUBVERSION)?
+    let plan = make_plan(f.dna, new)
+    let arrays: Vec<bool> = if f.dna.pointer_size == 4 { f.pointer_arrays()? } else { [] }
+    let out: Vec<u8> = Vec.with_capacity(f.data.len() + bytes.len())
+    // A damaged catalogue can make tiny structs that become large ones.
+    let most = f.data.len() * 16 + (1 << 28)
+    let old_blocks = std.mem.take(mut f.blocks)
+    let blocks: Vec<Block> = Vec.with_capacity(old_blocks.len())
+    let groups: Vec<Group> = Vec.with_capacity(f.groups.len())
+    for g in f.groups {
+        let head = old_blocks[g.head.to_u64()]
+        let group = groups.len().to_u32()
+        let first = blocks.len().to_u32()
+        if head.code == DNA1 {
+            blocks.push(Block { at: out.len(), len: bytes.len(), struct_index: 0, group, ..head })
+            out.push_bytes(bytes)
+        } else {
+            if out.len() > most { fail .TooLarge { limit: most } }
+            if !convert_block(f.dna, new, plan, f.data, head, false, group, mut out, mut blocks) { continue }
+        }
+        for b in g.data {
+            if out.len() > most { fail .TooLarge { limit: most } }
+            let wide = !arrays.is_empty() && arrays[b.to_u64()]
+            let _ = convert_block(f.dna, new, plan, f.data, old_blocks[b.to_u64()], wide, group, mut out, mut blocks)
+        }
+        groups.push(Group { head: first, data: [b for b in first + 1..blocks.len().to_u32()], sorted: [] })
+    }
+    f.data = move out
+    f.blocks = move blocks
+    f.groups = move groups
+    f.heads.clear()
+    f.header.pointer_size = 8
+    f.header.format = 1
+    index_all(mut f)
+    std.mem.replace(mut f.dna, move new)
+}
+
+/// Converts one block. False when 5.3.1 does not know its struct any more, so that it is left out.
+priv fn convert_block(
+    old: Dna, new: Dna, plan: Plan, d: [u8], b: Block, wide: bool, group: u32, mut out: Vec<u8>, mut blocks: Vec<Block>,
+) -> bool {
+    let at = out.len()
+    if b.struct_index == 0 || b.code == ENDB || b.code == TEST || b.code == REND || b.len == 0 {
+        if wide {
+            for i in 0..b.len / 4 { out.push_u64_le(std.bytes.load_u32_le(d, b.at + i * 4).to_u64()) }
+        } else { out.push_bytes(d[b.at..b.at + b.len]) }
+        blocks.push(Block { at, len: out.len() - at, struct_index: 0, group, ..b })
+        return true
+    }
+    let s = b.struct_index.to_u64()
+    let .Some(t) = plan.target[s] else { return false }
+    if plan.equal[s] {
+        out.push_bytes(d[b.at..b.at + b.len])
+    } else {
+        let p = old.structs[s].size
+        let q = new.structs[t.to_u64()].size
+        out.resize_u8(at + q * b.count, 0)
+        for i in 0..b.count { run_steps(old, new, plan, t.to_u64(), d, b.at + i * p, mut out, at + i * q) }
+    }
+    blocks.push(Block { at, len: out.len() - at, struct_index: t.to_i32(), group, ..b })
+    true
+}
+
+test "the built-in catalogue is the one of 5.3.1" {
+    let dna = current_dna()?
+    assert dna.pointer_size == 8 && dna.structs.len() == 999
+    let ob = dna.find("Object").get()?
+    assert dna.slot(ob, "loc[1]")? == Slot { offset: dna.slot(ob, "loc")?.offset + 4, kind: .Number(.Float), count: 1, each: 4, type_index: dna.slot(ob, "loc")?.type_index }
+}
+
+test "names with and without array size" {
+    assert same_member("mat[4][4]", "mat[3][3]") && same_member("*next", "*next") && !same_member("*next", "next")
+    assert !same_member("col[4]", "col") && !same_member("co", "cof") && same_member("name[24]", "name[64]")
+}

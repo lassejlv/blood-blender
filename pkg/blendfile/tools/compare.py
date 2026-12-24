@@ -63,6 +63,8 @@ def walk(item, path, out, seen):
         try:
             for k in item.keys():
                 v = item[k]
+                if isinstance(v, (list, tuple)):
+                    v = [x.to_dict() if hasattr(x, "to_dict") else x for x in v]
                 out[f"{path}[{k!r}]"] = str(v.to_dict() if hasattr(v, "to_dict") else v.to_list() if hasattr(v, "to_list") else v)
         except TypeError:
             pass
