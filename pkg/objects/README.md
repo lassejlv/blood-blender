@@ -15,6 +15,7 @@ Blender's operators for objects, collections, scenes and markers, on the documen
 | `curve.blood` | joining curves |
 | `collections.blood` | collections, their instances and hiding them |
 | `scenes.blood` | scenes, view layers, light groups, AOVs and render views |
+| `convert.blood` | meshes, curves, metaballs and point clouds into one another |
 | `markers.blood` | timeline markers |
 
 ## Checks
