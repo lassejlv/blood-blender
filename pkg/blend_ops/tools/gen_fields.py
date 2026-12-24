@@ -72,6 +72,16 @@ def rows():
     return out
 
 
+def structs():
+    """Which struct of the file each RNA type stands for."""
+    out = []
+    for path in glob.glob(SRC + "/source/blender/makesrna/intern/rna_*.cc"):
+        for rna, rest in re.findall(r"RNA_def_struct\(\s*brna,\s*\"(\w+)\"(.*?)(?=RNA_def_struct\(\s*brna|\Z)", open(path).read(), flags=re.S):
+            m = re.search(r"RNA_def_struct_sdna\(srna,\s*\"(\w+)\"\)", rest)
+            out.append({"rna": rna, "struct": m.group(1) if m else rna})
+    return out
+
+
 def declared():
     """The fields of the structs of the document: struct, field, type."""
     out = {}
@@ -81,7 +91,7 @@ def declared():
     return out
 
 
-CONST, ROWS, FIELDS = constants(), rows(), declared()
+CONST, ROWS, FIELDS, STRUCTS = constants(), rows(), declared(), structs()
 
 # What the sources do not say in a way that can be read here: struct and field, places in the file.
 BY_HAND = {("Object", "rotation_axis_angle"): "rotAngle rotAxis[0] rotAxis[1] rotAxis[2]", ("Cursor", "rotation_axis_angle"): "rotation_angle rotation_axis[0] rotation_axis[1] rotation_axis[2]",
@@ -108,12 +118,14 @@ def find(rna, name):
 
 
 missing, tables = [], []
-for core, rna, dna in TYPES:
+
+
+def table(core, rna, const, fields):
     props = {}
     for r in reversed(rna.split()):
         props.update({p.identifier: p for p in getattr(bpy.types, r).bl_rna.properties})
     lines = []
-    for name, kind in FIELDS[core]:
+    for name, kind in fields:
         if (core, name) in SKIP or NOT_FIELDS.match(kind):
             continue
         r, p = find(rna, name), props.get(name)
@@ -128,9 +140,11 @@ for core, rna, dna in TYPES:
             how = ".Three(%d)" % number(args[2])
         elif kind == "math.Mat4":
             how = ".Matrix"
+        elif (core, name) == ("Curve", "offset"):
+            how = ".Width"
         elif name == "active_material_index":
             how = ".FromOne"
-        elif kind == "Ptr":
+        elif kind in ("Ptr", "core.Ptr"):
             how = ".Pointer"
         elif kind == "str":
             how = ".Text"
@@ -142,7 +156,35 @@ for core, rna, dna in TYPES:
                     mask |= v
             how = ".Choice(%d, %s)" % (mask, text(" ".join("%s=%d" % i for i in items)))
         lines.append("    Field { id: %s, at: %s, how: %s }," % (text(name), text(where), how))
-    tables.append("priv const %s: [Field; %d] = [\n%s\n]\n" % (re.sub(r"(?<!^)(?=[A-Z])", "_", core).upper(), len(lines), "\n".join(lines)))
+    tables.append("priv const %s: [Field; %d] = [\n%s\n]\n" % (const, len(lines), "\n".join(lines)))
+
+
+    return const
+
+
+for core, rna, dna in TYPES:
+    table(core, rna, re.sub(r"(?<!^)(?=[A-Z])", "_", core).upper(), FIELDS[core])
+
+# The modifiers this program has, found by their mark, with Blender's type and struct for each.
+bpy.ops.mesh.primitive_cube_add()
+known = []
+for path in sorted(glob.glob(TOP + "/pkg/*/*.blood") + glob.glob(TOP + "/pkg/*/*/*.blood")):
+    if path.endswith("_tests.blood"):
+        continue
+    source = open(path).read()
+    for id, name, fields in re.findall(r"^@core\.IsModifier\(id: \"(\w+)\".*?^(?:pub )?struct (\w+) \{\n(.*?)^\}", source, flags=re.S | re.M):
+        md = bpy.context.object.modifiers.new("x", id)
+        rna = md.bl_rna.identifier
+        fields = re.findall(r"^    (?:pub )?(\w+): ([^=]+?)(?: = .*)?,$", fields, flags=re.M)
+        const = "M_" + id
+        table(id, rna, const, fields)
+        struct = next(r["struct"] for r in STRUCTS if r["rna"] == rna)
+        known.append((id, struct, const))
+tables.append("/// The settings of a modifier this program has.\npriv fn read_modifier(f: blendfile.File, at: blendfile.At, id: str, links: Links) -> Vec<(str, core.Value)> fails { blendfile.BlendError } {\n    match id {\n%s\n        _ => [],\n    }\n}\n" % "\n".join('        "%s" => read_fields(f, at, %s, links)?,' % (k[0], k[2]) for k in known))
+tables.append("priv fn write_modifier(mut f: blendfile.File, at: blendfile.At, id: str, settings: core.Bag, links: Links) fails { blendfile.BlendError } {\n    match id {\n%s\n        _ => {},\n    }\n}\n" % "\n".join('        "%s" => write_struct(mut f, at, %s, settings, links)?,' % (k[0], k[2]) for k in known))
+tables.append("/// The struct of a modifier in a file. Empty for one this program does not have.\npriv fn modifier_struct(id: str) -> str {\n    match id {\n%s\n        _ => \"\",\n    }\n}\n" % "\n".join('        "%s" => "%s",' % k[:2] for k in known))
+items = [(i.identifier, i.value) for i in bpy.types.Modifier.bl_rna.properties["type"].enum_items]
+tables.append('/// All modifiers of Blender with their numbers.\npriv const MODIFIER_IDS: str = "%s"\n' % " ".join("%s=%d" % i for i in items))
 
 with open(os.path.join(HERE, "..", "fields.blood"), "w") as f:
     f.write("// SPDX-License-Identifier: GPL-3.0-or-later\n// Written by tools/gen_fields.py from makesrna and the real Blender 5.3.1. Do not edit.\n\nnamespace blend_ops\n\n" + "\n".join(tables))

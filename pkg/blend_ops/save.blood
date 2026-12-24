@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports what the document needs of the write functions in source/blender/blenkernel/intern
+// (object.cc, collection.cc, layer.cc, scene.cc, curve.cc).
+
+namespace blend_ops
+
+/// A document in the form of a file.
+pub struct Saved {
+    file: blendfile.File,
+    /// The data-blocks and where they are in the file now.
+    ids: Vec<(core.Ptr, u64)>,
+    /// What could not be stored.
+    left: Vec<str>,
+}
+
+/// Brings a file in line with the document. `ids` says which data-block is which; those that did not
+/// change since revision `since` are not touched.
+pub fn save(d: core.Doc, move f: blendfile.File, ids: Vec<(core.Ptr, u64)>, since: u64) -> Saved fails { ops.Error } {
+    let out = Saved { file: f, ids: [], left: [] }
+    write_document(d, mut out, ids, since) catch { e => fail .Failed("the file cannot be written: ${e.text()}") }
+    out
+}
+
+/// The file a document goes into that did not come from one: Blender's empty startup file. Its scene
+/// becomes the scene of the document.
+pub fn empty_file(d: core.Doc) -> (blendfile.File, Vec<(core.Ptr, u64)>) fails { ops.Error } {
+    let bytes = std.enc.base64_decode_vec(EMPTY_BLEND, .Standard) catch { std.Malformed { .. } => fail .Failed("the built-in startup file is damaged") }
+    let f = open_file(bytes)?
+    let scene = f.first(blendfile.code("SC"))
+    let ids: Vec<(core.Ptr, u64)> = []
+    if scene is .Some(at) { ids.push((d.scene, f.address_of(at))) }
+    (f, ids)
+}
+
+priv fn write_document(d: core.Doc, mut out: Saved, ids: Vec<(core.Ptr, u64)>, since: u64) fails { blendfile.BlendError } {
+    let links = Links {}
+    let known: Set<core.Ptr> = Set.new()
+    for (p, address) in ids {
+        let .Some(at) = out.file.head_at(address) else { continue }
+        if !d.main.has(p) { out.file.remove_id(at); continue }
+        link(mut links, address, p)
+        known.insert(p)
+        out.ids.push((p, address))
+    }
+    let changed: Vec<core.Ptr> = []
+    for (kind, letters, name) in KINDS {
+        for p in d.main.all(kind) {
+            if known.contains(p) { if d.main.rev_of(p) > since { changed.push(p) }; continue }
+            changed.push(p)
+            let title = d.main.id(p).name
+            let at = if kind == .Scene {
+                let .Some(first) = out.file.first(blendfile.code("SC")) else { fail .Refused("it has no scene") }
+                out.file.copy_id(first, title)?
+            } else {
+                let new = out.file.add_id(letters, name, title)?
+                out.file.set_defaults(new)?
+                out.file.set_text(new, "id.name", "$letters$title")?
+                new
+            }
+            let address = out.file.address_of(at)
+            link(mut links, address, p)
+            out.ids.push((p, address))
+        }
+    }
+    for p in changed {
+        let .Some(at) = out.file.head_at(address_for(links, p)) else { continue }
+        write_id(d, mut out.file, at, p, links)?
+        match p.kind {
+            .Scene => write_scene(d, mut out.file, at, p, links)?,
+            .Collection => { let c = d.main.collections.at(p); write_struct(mut out.file, at, COLLECTION, c, links)?; write_members(mut out.file, at, c, links)? },
+            .Object => write_object(d, mut out, at, p, links)?,
+            .Mesh => write_mesh(mut out.file, at, d.main.meshes.at(p), links)?,
+            .Curve => write_curve(mut out.file, at, d.main.curves.at(p), links)?,
+            .Light => write_struct(mut out.file, at, LIGHT, d.main.lights.at(p), links)?,
+            .Camera => {
+                let c = d.main.cameras.at(p)
+                write_struct(mut out.file, at, CAMERA, c, links)?
+                let dof = out.file.inside(at, "dof")?
+                write_struct(mut out.file, dof, DEPTH_OF_FIELD, c.dof, links)?
+            },
+            .Material => write_struct(mut out.file, at, MATERIAL, d.main.materials.at(p), links)?,
+            .World => write_struct(mut out.file, at, WORLD, d.main.worlds.at(p), links)?,
+            _ => {},
+        }
+    }
+    if out.file.first(blendfile.GLOB) is .Some(g) {
+        out.file.set_address(g, "curscene", address_for(links, d.scene))?
+        if out.file.head_at(address_for(links, d.scene)) is .Some(s) {
+            for l in out.file.list(s, "view_layers")? { if out.file.text(l, "name")? == d.layer().name { out.file.set_address(g, "cur_view_layer", out.file.address_of(l))? } }
+        }
+    }
+}
+
+/// The name, the fake user and the custom properties.
+priv fn write_id(d: core.Doc, mut f: blendfile.File, at: blendfile.At, p: core.Ptr, links: Links) fails { blendfile.BlendError } {
+    let id = d.main.id(p)
+    let whole = f.id_name(at)?
+    if whole.len() >= 2 && whole[2..] != id.name { f.set_text(at, "id.name", "${whole[..2]}${id.name}")? }
+    set_bits(mut f, at, "id.flag", FAKE_USER, if id.use_fake_user { FAKE_USER } else { 0 })?
+    write_properties(mut f, at, id.properties, links)?
+}
+
+/// What a list points at, brought in line with `want`. Items for something the document does not
+/// have stay, behind the others.
+priv fn write_pointers(mut f: blendfile.File, owner: blendfile.At, path: str, item: str, field: str, want: Vec<core.Ptr>, links: Links) fails { blendfile.BlendError } {
+    let had: Map<core.Ptr, blendfile.At> = Map.new()
+    let foreign: Vec<blendfile.At> = []
+    let gone: Vec<blendfile.At> = []
+    let now: Vec<core.Ptr> = []
+    for i in f.list(owner, path)? {
+        let p = linked(links, f.address(i, field)?)
+        if p.is_none() { foreign.push(i); continue }
+        now.push(p)
+        if want.contains(p) { had.insert(p, i) } else { gone.push(i) }
+    }
+    if now == want { return }
+    let items: Vec<blendfile.At> = []
+    for p in want {
+        if had.get_cloned(p) is .Some(i) { items.push(i); continue }
+        let i = f.add_new(owner.block, item)?
+        f.set_address(i, field, address_for(links, p))?
+        items.push(i)
+    }
+    items.append_move(foreign)
+    f.set_list(owner, path, items)?
+    for i in gone { f.remove(i.block)? }
+}
+
+priv fn write_members(mut f: blendfile.File, at: blendfile.At, c: core.Collection, links: Links) fails { blendfile.BlendError } {
+    write_pointers(mut f, at, "gobject", "CollectionObject", "ob", c.objects, links)?
+    write_pointers(mut f, at, "children", "CollectionChild", "collection", c.children, links)?
+}
+
+priv fn write_scene(d: core.Doc, mut f: blendfile.File, at: blendfile.At, p: core.Ptr, links: Links) fails { blendfile.BlendError } {
+    let s = d.main.scenes.at(p)
+    write_struct(mut f, at, SCENE, s, links)?
+    let render = f.inside(at, "r")?
+    write_struct(mut f, render, RENDER_SETTINGS, s.render, links)?
+    let unit = f.inside(at, "unit")?
+    write_struct(mut f, unit, UNIT_SETTINGS, s.unit_settings, links)?
+    let cursor = f.inside(at, "cursor")?
+    write_struct(mut f, cursor, CURSOR, s.cursor, links)?
+    if f.follow(at, "toolsettings")? is .Some(t) { write_struct(mut f, t, TOOL_SETTINGS, s.tool_settings, links)? }
+    if f.follow(at, "master_collection")? is .Some(m) {
+        write_members(mut f, m, s.collection, links)?
+        // A copied scene still names the first one here.
+        f.set_address(m, "owner_id", f.address_of(at))?
+    }
+
+    let markers = f.list(at, "markers")?
+    while markers.len() > s.timeline_markers.len() { if markers.try_pop() is .Some(m) { f.remove(m.block)? } }
+    while markers.len() < s.timeline_markers.len() { markers.push(f.add_new(at.block, "TimeMarker")?) }
+    for i in 0..markers.len() { write_struct(mut f, markers[i], TIMELINE_MARKER, s.timeline_markers[i], links)? }
+    f.set_list(at, "markers", markers)?
+
+    let layers: Vec<blendfile.At> = []
+    let had = f.list(at, "view_layers")?
+    for i in 0..s.view_layers.len() {
+        let hit: Option<blendfile.At> = .None
+        for l in had { if !layers.contains(l) && f.text(l, "name")? == s.view_layers[i].name { hit = .Some(l) } }
+        // One that was renamed is still in its place.
+        if hit is .None && i < had.len() && !layers.contains(had[i]) { hit = .Some(had[i]) }
+        let l = match hit { .Some(l) => l, .None => f.add_new(at.block, "ViewLayer")? }
+        layers.push(l)
+        write_view_layer(d, mut f, l, p, s.view_layers[i], links)?
+    }
+    f.set_list(at, "view_layers", layers)?
+    for l in had { if !layers.contains(l) { f.remove(l.block)? } }
+}
+
+priv fn write_view_layer(d: core.Doc, mut f: blendfile.File, at: blendfile.At, scene: core.Ptr, l: core.ViewLayer, links: Links) fails { blendfile.BlendError } {
+    write_struct(mut f, at, VIEW_LAYER, l, links)?
+    write_pointers(mut f, at, "object_bases", "Base", "object", [b.object for b in l.bases], links)?
+    let bases: Map<core.Ptr, blendfile.At> = Map.new()
+    for b in f.list(at, "object_bases")? { bases.insert(linked(links, f.address(b, "object")?), b) }
+    for b in l.bases {
+        let .Some(own) = bases.get_cloned(b.object) else { continue }
+        set_bits(mut f, own, "flag", BASE_SELECTED | BASE_HIDDEN, (if b.select { BASE_SELECTED } else { 0 }) | if b.hide_viewport { BASE_HIDDEN } else { 0 })?
+    }
+    f.point(at, "basact", if l.active.is_none() { Option.None } else { bases.get_cloned(l.active) })?
+
+    let tops = f.list(at, "layer_collections")?
+    if tops.is_empty() {
+        let top = f.add_new(at.block, "LayerCollection")?
+        if f.follow(at, "layer_collections.first_")? is .None { f.set_list(at, "layer_collections", [top])? }
+        tops.push(top)
+    }
+    if links.outward.contains(scene) && f.address(tops[0], "collection")? == 0 {
+        if f.head_at(address_for(links, scene)) is .Some(s) { f.set_address(tops[0], "collection", f.address(s, "master_collection")?)? }
+    }
+    if l.active_collection.is_none() || l.active_collection == scene { f.point(at, "active_collection", .Some(tops[0]))? }
+    write_layer_collections(d, mut f, at, tops[0], scene, l, links, 0)?
+}
+
+priv fn write_layer_collections(d: core.Doc, mut f: blendfile.File, layer: blendfile.At, at: blendfile.At, of: core.Ptr, l: core.ViewLayer, links: Links, depth: u64) fails { blendfile.BlendError } {
+    if depth > 1000 { return }
+    let children = if of.kind == .Scene { d.main.scenes.at(of).collection.children.clone() } else { d.main.collections.at(of).children.clone() }
+    write_pointers(mut f, at, "layer_collections", "LayerCollection", "collection", children, links)?
+    for own in f.list(at, "layer_collections")? {
+        let c = linked(links, f.address(own, "collection")?)
+        if c.is_none() { continue }
+        for x in l.collections { if x.collection == c { write_struct(mut f, own, LAYER_COLLECTION, x, links)? } }
+        if l.active_collection == c { f.point(layer, "active_collection", .Some(own))? }
+        write_layer_collections(d, mut f, layer, own, c, l, links, depth + 1)?
+    }
+}
+
+/// The material pointers of an object, mesh or curve.
+priv fn write_materials(mut f: blendfile.File, at: blendfile.At, want: Vec<core.Ptr>, links: Links) fails { blendfile.BlendError } {
+    let had = addresses(f, at, "mat")?
+    let same = had.len() == want.len()
+    if same { for i in 0..had.len() { if linked(links, had[i]) != want[i] { same = false } } }
+    if same { return }
+    let bytes: Vec<u8> = []
+    for i in 0..want.len() {
+        // One the document does not have stays where it was.
+        let keep = i < had.len() && want[i].is_none() && linked(links, had[i]).is_none()
+        bytes.push_u64_le(if keep { had[i] } else { address_for(links, want[i]) })
+    }
+    f.set_block(at, "mat", bytes)?
+    f.set_int(at, "totcol", want.len().to_i64())?
+}
+
+priv fn write_object(d: core.Doc, mut out: Saved, at: blendfile.At, p: core.Ptr, links: Links) fails { blendfile.BlendError } {
+    let o = d.main.objects.at(p)
+    let data = linked(links, out.file.address(at, "data")?)
+    write_struct(mut out.file, at, OBJECT, o, links)?
+    if data != o.data {
+        out.file.set_int(at, "type", match o.data.kind {
+            _ if o.data.is_none() => 0,
+            .Mesh => 1,
+            .Curve => match d.main.curves.at(o.data).kind { .Curve => 2, .Surface => 3, .Font => 4 },
+            .Light => 10,
+            .Camera => 11,
+            _ => 0,
+        })?
+    }
+    let links_now: Vec<u8> = [if s.link == .Object { 1 } else { 0 } for s in o.material_slots]
+    let had: Vec<u8> = if out.file.follow_block(at, "matbits")? is .Some(b) { out.file.bytes(b).to_vec() } else { [] }
+    write_materials(mut out.file, at, [s.material for s in o.material_slots], links)?
+    if had != links_now { out.file.set_block(at, "matbits", links_now)? }
+    if o.material_slots.is_empty() { out.file.set_int(at, "actcol", 0)? }
+
+    let left: Vec<str> = []
+    write_modifiers(mut out.file, at, o.modifiers, links, mut left)?
+    for id in left { out.left.push("the modifier $id of \"${d.main.objects.name(p)}\"") }
+}
+
+priv fn write_modifiers(mut f: blendfile.File, at: blendfile.At, want: Vec<core.Modifier>, links: Links, mut left: Vec<str>) fails { blendfile.BlendError } {
+    let had = f.list(at, "modifiers")?
+    let top: i64 = 0
+    for m in had { top = std.num.max(top, f.int(f.link_of(m)?, "persistent_uid")?) }
+    let items: Vec<blendfile.At> = []
+    for w in want {
+        let hit: Option<blendfile.At> = .None
+        for pass in 0..2 {
+            // By name first, then by type, for one that was renamed.
+            for m in had {
+                if !(hit is .None) || items.contains(m) { continue }
+                let base = f.link_of(m)?
+                if modifier_id(f.int(base, "type")?) != w.type { continue }
+                let name = f.text(base, "name")?
+                if name == w.name || pass == 1 && !want.any({ x => x.name == name }) { hit = .Some(m) }
+            }
+        }
+        let new = hit is .None
+        let m = match hit {
+            .Some(m) => m,
+            .None => {
+                let kind = modifier_struct(w.type)
+                if kind == "" { left.push("${w.name}"); continue }
+                f.add_new(at.block, kind)?
+            },
+        }
+        let base = f.link_of(m)?
+        if new {
+            f.set_int(base, "type", modifier_number(w.type))?
+            f.set_int(base, "ui_expand_flag", 1)?
+            top += 1
+            f.set_int(base, "persistent_uid", top)?
+        }
+        write_struct(mut f, base, MODIFIER, w, links)?
+        write_modifier(mut f, m, w.type, w.settings, links)?
+        items.push(m)
+    }
+    if items == had { return }
+    f.set_list(at, "modifiers", items)?
+    for m in had { if !items.contains(m) { f.remove(m.block)? } }
+}
+
+priv fn write_curve(mut f: blendfile.File, at: blendfile.At, cu: core.Curve, links: Links) fails { blendfile.BlendError } {
+    write_struct(mut f, at, CURVE, cu, links)?
+    write_struct(mut f, at, TEXT_SETTINGS, cu.text, links)?
+    f.set_int(at, "ob_type", match cu.kind { .Curve => 2, .Surface => 3, .Font => 4 })?
+    write_materials(mut f, at, cu.materials, links)?
+    if cu.kind == .Font {
+        if f.string(at, "str")? != cu.text.body || f.follow_block(at, "strinfo")? is .None {
+            f.set_string(at, "str", cu.text.body)?
+            let count: u64 = 0
+            for _ in std.text.chars(cu.text.body) { count += 1 }
+            f.drop_pointed(at, "strinfo")?
+            let info = f.add(at.block, "CharInfo", count + 1)?
+            f.point(at, "strinfo", .Some(info))?
+            f.set_int(at, "len", cu.text.body.len().to_i64())?
+            f.set_int(at, "len_char32", count.to_i64())?
+            f.set_int(at, "pos", count.to_i64())?
+        }
+        return
+    }
+    let had = f.list(at, "nurb")?
+    let items: Vec<blendfile.At> = []
+    for i in 0..cu.splines.len() {
+        let n = if i < had.len() { had[i] } else { f.add_new(at.block, "Nurb")? }
+        write_spline(mut f, n, cu.splines[i], links)?
+        items.push(n)
+    }
+    f.set_list(at, "nurb", items)?
+    for n in had { if !items.contains(n) { f.remove(n.block)? } }
+}
+
+priv fn write_spline(mut f: blendfile.File, n: blendfile.At, s: core.Spline, links: Links) fails { blendfile.BlendError } {
+    let shape = [f.int(n, "type")?, f.int(n, "pntsu")?, f.int(n, "pntsv")?, f.int(n, "orderu")?, f.int(n, "orderv")?, f.int(n, "flagu")?, f.int(n, "flagv")?]
+    write_struct(mut f, n, SPLINE, s, links)?
+    let bezier = s.type == .Bezier
+    let count = if bezier { s.bezier_points.len() } else { s.points.len() }
+    let (u, v): (i64, i64) = if bezier || s.point_count_v < 1 || s.point_count_u.to_i64() * s.point_count_v.to_i64() != count.to_i64() { (count.to_i64(), if bezier { 0 } else { 1 }) } else { (s.point_count_u.to_i64(), s.point_count_v.to_i64()) }
+    f.set_int(n, "pntsu", u)?
+    if !bezier || f.int(n, "pntsv")? > 1 { f.set_int(n, "pntsv", v)? }
+    if bezier {
+        f.drop_pointed(n, "bp")?
+        let old = f.follow_block(n, "bezt")?
+        if old is .None || f.blocks[(old ?? 0).to_u64()].count != count { f.drop_pointed(n, "bezt")?; if count > 0 { let b = f.add(n.block, "BezTriple", count)?; f.point(n, "bezt", .Some(b))? } }
+        let .Some(first) = f.follow(n, "bezt")? else { return }
+        for i in 0..count { if f.nth(first, i) is .Some(b) { write_bezier(mut f, b, s.bezier_points[i])? } }
+    } else {
+        f.drop_pointed(n, "bezt")?
+        let old = f.follow_block(n, "bp")?
+        if old is .None || f.blocks[(old ?? 0).to_u64()].count != count { f.drop_pointed(n, "bp")?; if count > 0 { let b = f.add(n.block, "BPoint", count)?; f.point(n, "bp", .Some(b))? } }
+        if f.follow(n, "bp")? is .Some(first) { for i in 0..count { if f.nth(first, i) is .Some(b) { write_point(mut f, b, s.points[i])? } } }
+    }
+    let now = [f.int(n, "type")?, f.int(n, "pntsu")?, f.int(n, "pntsv")?, f.int(n, "orderu")?, f.int(n, "orderv")?, f.int(n, "flagu")?, f.int(n, "flagv")?]
+    if s.type == .Nurbs && now == shape { return }
+    for (knots, points, order, flag) in [("knotsu", now[1], now[3], now[5]), ("knotsv", now[2], now[4], now[6])] {
+        if s.type != .Nurbs || order < 2 || points < order { f.drop_pointed(n, knots)?; continue }
+        let bytes: Vec<u8> = []
+        for k in curves.legacy.calc_knots(points.to_u64(), order.to_u64(), curves.legacy.Knots { cyclic: flag & 1 != 0, endpoint: flag & 2 != 0, bezier: flag & 4 != 0 }) { push(mut bytes, k) }
+        f.set_block(n, knots, bytes)?
+    }
+}
+
+priv fn write_bezier(mut f: blendfile.File, at: blendfile.At, b: core.BezierPoint) fails { blendfile.BlendError } {
+    let (l, c, r) = (b.handle_left, b.co, b.handle_right)
+    f.set_floats(at, "vec", [l.x.to_f64(), l.y.to_f64(), l.z.to_f64(), c.x.to_f64(), c.y.to_f64(), c.z.to_f64(), r.x.to_f64(), r.y.to_f64(), r.z.to_f64()])?
+    f.set_float(at, "tilt", b.tilt.to_f64())?
+    f.set_float(at, "weight", b.weight_softbody.to_f64())?
+    f.set_float(at, "radius", b.radius.to_f64())?
+    set_bits(mut f, at, "f1", 1, if b.select_left_handle { 1 } else { 0 })?
+    set_bits(mut f, at, "f2", 1, if b.select_control_point { 1 } else { 0 })?
+    set_bits(mut f, at, "f3", 1, if b.select_right_handle { 1 } else { 0 })?
+    f.set_int(at, "hide", if b.hide { 1 } else { 0 })?
+    write_handle(mut f, at, "h1", b.handle_left_type)?
+    write_handle(mut f, at, "h2", b.handle_right_type)?
+}
+
+priv fn write_handle(mut f: blendfile.File, at: blendfile.At, path: str, t: core.HandleType) fails { blendfile.BlendError } {
+    if HANDLES[std.num.clamp(f.int(at, path)?, 0, 6).to_u64()] == t { return }
+    f.set_int(at, path, match t { .Free => 0, .Auto => 1, .Vector => 2, .Aligned => 3 })?
+}
+
+priv fn write_point(mut f: blendfile.File, at: blendfile.At, p: core.SplinePoint) fails { blendfile.BlendError } {
+    f.set_floats(at, "vec", [p.co.x.to_f64(), p.co.y.to_f64(), p.co.z.to_f64(), p.co.w.to_f64()])?
+    f.set_float(at, "tilt", p.tilt.to_f64())?
+    f.set_float(at, "weight", p.weight_softbody.to_f64())?
+    f.set_float(at, "radius", p.radius.to_f64())?
+    set_bits(mut f, at, "f1", 1, if p.select { 1 } else { 0 })?
+    f.set_int(at, "hide", if p.hide { 1 } else { 0 })?
+}
+
+// Custom properties.
+
+priv fn write_properties(mut f: blendfile.File, at: blendfile.At, want: Vec<(str, core.Value)>, links: Links) fails { blendfile.BlendError } {
+    if want.is_empty() && f.follow(at, "id.properties")? is .None { return }
+    if f.follow(at, "id.properties")? is .None {
+        let top = f.add_new(at.block, "IDProperty")?
+        f.set_int(top, "type", 6)?
+        f.point(at, "id.properties", .Some(top))?
+    }
+    let .Some(top) = f.follow(at, "id.properties")? else { return }
+    write_group(mut f, top, want, links, 0)?
+}
+
+priv fn write_group(mut f: blendfile.File, group: blendfile.At, want: Vec<(str, core.Value)>, links: Links, depth: u64) fails { blendfile.BlendError } {
+    if depth > 64 { return }
+    let items: Vec<blendfile.At> = []
+    let had: Vec<str> = []
+    for p in f.list(group, "data.group")? {
+        let name = f.text(p, "name")?
+        had.push(name.clone())
+        let old = read_property(f, p, links, depth)?
+        let new: Option<core.Value> = .None
+        for (k, v) in want { if k == name { new = .Some(v.clone()) } }
+        if old is .None || old == new { items.push(p); continue }
+        if new is .Some(.Struct(fields)) && f.int(p, "type")? == 6 { write_group(mut f, p, fields, links, depth + 1)?; items.push(p); continue }
+        if new is .Some(v) && add_property(mut f, group, name, v, links, depth)? is .Some(q) { items.push(q) }
+    }
+    for (k, v) in want { if !had.contains(k) && add_property(mut f, group, k, v, links, depth)? is .Some(q) { items.push(q) } }
+    f.set_list(group, "data.group", items)?
+    f.set_int(group, "len", items.len().to_i64())?
+}
+
+/// `None` for a value a custom property cannot hold.
+priv fn add_property(mut f: blendfile.File, group: blendfile.At, name: str, v: core.Value, links: Links, depth: u64) -> Option<blendfile.At> fails { blendfile.BlendError } {
+    let bytes: Vec<u8> = []
+    let (type, subtype, len): (i64, i64, u64) = match v {
+        .Str(s) => { bytes.push_bytes(s); bytes.push(0); (0, 0, s.len() + 1) },
+        .Bool(_) => (10, 0, 0),
+        .Int(_) => (1, 0, 0),
+        .Single(_) => (2, 0, 0),
+        .Float(_) => (8, 0, 0),
+        .Ptr(_) => (7, 0, 0),
+        .Struct(_) => (6, 0, 0),
+        .List(items) => {
+            if items.is_empty() { return .None }
+            let whole = items.all({ x => x is .Int(_) })
+            let on = items.all({ x => x is .Bool(_) })
+            for x in items {
+                if on { bytes.push(if x == .Bool(true) { 1 } else { 0 }); continue }
+                let .Some(n) = x.as_f64() else { return .None }
+                if whole { bytes.push_u32_le((x.as_i64() ?? 0).to_i32().to_u32()) } else { bytes.push_u64_le(n.to_bits()) }
+            }
+            (5, if on { 10 } else if whole { 1 } else { 8 }, items.len())
+        },
+        _ => return .None,
+    }
+    let p = f.add_new(group.block, "IDProperty")?
+    f.set_int(p, "type", type)?
+    f.set_int(p, "subtype", subtype)?
+    f.set_text(p, "name", name)?
+    f.set_int(p, "len", len.to_i64())?
+    f.set_int(p, "totallen", len.to_i64())?
+    if !bytes.is_empty() { f.set_block(p, "data.pointer", bytes)? }
+    match v {
+        .Bool(b) => f.set_int(p, "data.val", if b { 1 } else { 0 })?,
+        .Int(n) => f.set_int(p, "data.val", n)?,
+        .Single(x) => f.set_int(p, "data.val", x.to_bits().to_i32().to_i64())?,
+        .Float(x) => { let n = x.to_bits(); f.set_int(p, "data.val", (n & 0xffff_ffff).to_u32().to_i32().to_i64())?; f.set_int(p, "data.val2", (n >> 32).to_u32().to_i32().to_i64())? },
+        .Ptr(q) => f.set_address(p, "data.pointer", address_for(links, q))?,
+        .Struct(fields) => write_group(mut f, p, fields, links, depth + 1)?,
+        _ => {},
+    }
+    .Some(p)
+}
