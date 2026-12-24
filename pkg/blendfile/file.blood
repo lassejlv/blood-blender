@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the block reading of blenloader/intern/readfile.cc and the block writing of writefile.cc.
+namespace blendfile
+
+/// One block: a run of structs, or raw bytes, that had an address in the Blender that wrote it.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    /// `DATA`, or what kind of block it is: see `code`.
+    code: u32,
+    /// The struct it is made of, a number into `Dna.structs`. 0 is raw bytes.
+    struct_index: i32,
+    /// What pointers to this block hold. Unique among the blocks of one owner, not in the file.
+    address: u64,
+    /// How many structs.
+    count: u64,
+    /// Where its bytes lie in `File.data`.
+    at: u64,
+    len: u64,
+    /// The number of its group in `File.groups`.
+    group: u32,
+}
+
+/// A block that is not `DATA`, with the `DATA` blocks behind it: mostly a data-block (an ID) and all
+/// it owns.
+pub struct Group {
+    head: u32,
+    /// Its `DATA` blocks in file order, without `head`.
+    data: Vec<u32>,
+    /// The same by address, for looking up pointers.
+    priv sorted: Vec<Place>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct Place { address: u64, block: u32 }
+
+/// A .blend file in memory. All of it is kept, so that writing gives back what was read.
+pub struct File {
+    header: Header,
+    compression: Compression = .None,
+    /// Counts up when a new kind of struct is added; 0.31 is 31.
+    subversion: u32 = 0,
+    dna: Dna,
+    /// The unpacked file. Changed and new blocks lie behind it.
+    data: Vec<u8>,
+    blocks: Vec<Block>,
+    groups: Vec<Group>,
+    /// Things that are wrong but do not stop Blender either.
+    warnings: Vec<str> = [],
+    /// Groups by the address of their head.
+    priv heads: Vec<Place> = [],
+    /// Bytes behind the `ENDB` block.
+    priv tail: Vec<u8> = [],
+    /// The next address to try for a new block.
+    priv next_address: u64 = 0x1000,
+}
+
+@derive(Copy)
+pub struct ReadOptions {
+    /// The largest unpacked size allowed.
+    limit: u64 = 68_719_476_736,
+    /// Refuse files that ask for a newer Blender than 5.3.1, as Blender does.
+    check_version: bool = true,
+}
+
+/// The version this package knows: 5.3, sub-version 31, in the words of `BKE_blender_version.h`.
+pub const VERSION: u32 = 503
+pub const SUBVERSION: u32 = 31
+/// The oldest version that can read what 5.3.1 writes.
+pub const MIN_VERSION: u32 = 405
+pub const MIN_SUBVERSION: u32 = 85
+
+/// Reads a whole file from its bytes, packed or not.
+pub fn read(bytes: [u8]) -> File fails { BlendError } { read_with(bytes, ReadOptions {})? }
+
+pub fn read_with(bytes: [u8], options: ReadOptions) -> File fails { BlendError } {
+    let compression = compression_of(bytes)
+    let f = read_unpacked(unpack(bytes, options.limit)?)?
+    f.compression = compression
+    if options.check_version { f.check_version()? }
+    f
+}
+
+/// Reads a file from disk.
+pub fn load(path: str) -> File needs { std.sys.Fs } fails { std.sys.IoError, BlendError } {
+    let bytes = std.sys.Fs.read(path)?
+    // What is not packed is kept as it is, without a copy.
+    if compression_of(bytes) != .None { return read(bytes)? }
+    let f = read_unpacked(move bytes)?
+    f.check_version()?
+    f
+}
+
+/// Reads a file that is not packed, and keeps its bytes.
+pub fn read_unpacked(move data: Vec<u8>) -> File fails { BlendError } {
+    let header = read_header(data)?
+    let kind = header.head_kind()
+    let blocks: Vec<Block> = []
+    let groups: Vec<Group> = []
+    let warnings: Vec<str> = []
+    let at = header.size()
+    let dna_block: Option<u64> = .None
+    let subversion: u32 = 0
+    let ended = false
+    while !ended {
+        if at + kind.size() > data.len() {
+            // Without its last block a file still opens, when the rest is there.
+            if at < data.len() && at + 4 <= data.len() && std.bytes.load_u32_le(data, at) == ENDB { break }
+            if dna_block is .None { if at < data.len() { fail .Truncated { at } } else { fail .MissingDna } }
+            if at < data.len() { fail .Truncated { at } }
+            warnings.push("no end block")
+            break
+        }
+        let h = read_head(data, at, kind)
+        let from = at + kind.size()
+        let n = blocks.len()
+        if n >= 0xffff_ffff { fail .BadBlock { block: n, why: "too many blocks" } }
+        if h.len < 0 { fail .BadBlock { block: n, why: "a negative length" } }
+        if h.len.to_u64() > data.len() - from { fail .Truncated { at } }
+        if h.count < 0 { fail .BadBlock { block: n, why: "a negative count" } }
+        if h.code != DATA || groups.is_empty() { groups.push(Group { head: n.to_u32(), data: [], sorted: [] }) }
+        let group = groups.len() - 1
+        if h.code == DATA && groups[group].head.to_u64() != n { groups[group].data.push(n.to_u32()) }
+        blocks.push(Block {
+            code: h.code,
+            struct_index: h.struct_index,
+            address: h.address,
+            count: h.count.to_u64(),
+            at: from,
+            len: h.len.to_u64(),
+            group: group.to_u32(),
+        })
+        if h.code == GLOB && header.version > 242 { subversion = subversion_text(data[from..from + h.len.to_u64()]) }
+        if h.code == DNA1 && dna_block is .None { dna_block = .Some(n) }
+        at = from + h.len.to_u64()
+        ended = h.code == ENDB
+    }
+    let .Some(d) = dna_block else { fail .MissingDna }
+    let dna = read_dna(data[blocks[d].at..blocks[d].at + blocks[d].len], header.version, subversion)?
+    if dna.pointer_size != header.pointer_size { fail .BadDna("another pointer size than the header") }
+    let tail: Vec<u8> = []
+    if ended && at < data.len() {
+        tail.push_bytes(data[at..data.len()])
+        warnings.push("${tail.len()} bytes behind the end block")
+    }
+    let f = File { header, subversion, dna: move dna, data: move data, blocks: move blocks, groups: move groups, warnings: move warnings, tail: move tail }
+    f.check_blocks()?
+    index_all(mut f)
+    f
+}
+
+/// The four characters at the start of the `GLOB` block, as `atoi` reads them.
+priv fn subversion_text(d: [u8]) -> u32 {
+    let n: u32 = 0
+    let any = false
+    for i in 0..std.num.min(d.len(), 4) {
+        if d[i] >= '0' && d[i] <= '9' { n = n * 10 + (d[i] - '0').to_u32(); any = true }
+        else if any || d[i] != ' ' { break }
+    }
+    n
+}
+
+/// Every block of structs must be as long as its structs.
+priv fn File.check_blocks(f: File) fails { BlendError } {
+    for i in 0..f.blocks.len() {
+        let b = f.blocks[i]
+        if b.code == ENDB || b.code == DNA1 || b.len == 0 { continue }
+        if b.struct_index < 0 || b.struct_index.to_u64() >= f.dna.structs.len() {
+            fail .BadBlock { block: i, why: "struct number ${b.struct_index} does not exist" }
+        }
+        if b.struct_index == 0 || b.code == TEST || b.code == REND { continue }
+        let size = f.dna.structs[b.struct_index.to_u64()].size
+        if size > 0 && (b.count == 0 || b.count > b.len / size) {
+            fail .BadBlock { block: i, why: "too short for ${b.count} of ${f.dna.structs[b.struct_index.to_u64()].name}" }
+        }
+    }
+}
+
+priv fn place_order(a: Place, b: Place) -> Ordering { a.address.cmp(b.address).then(a.block.cmp(b.block)) }
+
+priv fn sort_places(mut v: Vec<Place>) {
+    for i in 1..v.len() {
+        if v[i].address < v[i - 1].address { v.sort_unstable_by { a, b => place_order(a, b) }; return }
+    }
+}
+
+priv fn index_all(mut f: File) {
+    let doubles: u64 = 0
+    for g in 0..f.groups.len() {
+        let sorted: Vec<Place> = Vec.with_capacity(f.groups[g].data.len())
+        for b in f.groups[g].data { sorted.push(Place { address: f.blocks[b.to_u64()].address, block: b }) }
+        sort_places(mut sorted)
+        for i in 1..sorted.len() { if sorted[i].address == sorted[i - 1].address { doubles += 1 } }
+        f.groups[g].sorted = move sorted
+        let head = f.groups[g].head
+        f.heads.push(Place { address: f.blocks[head.to_u64()].address, block: head })
+    }
+    sort_places(mut f.heads)
+    if doubles > 0 { f.warnings.push("$doubles blocks have the address of another block of the same data-block") }
+}
+
+/// The first place at or behind `address`.
+priv fn lower_bound(v: [Place], address: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v[mid].address < address { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn find_place(v: [Place], address: u64) -> Option<u32> {
+    let i = lower_bound(v, address)
+    if i < v.len() && v[i].address == address { .Some(v[i].block) } else { .None }
+}
+
+/// `is_minversion_older_than_blender`.
+priv fn File.check_version(f: File) fails { BlendError } {
+    let .Some(at) = f.first(GLOB) else { return }
+    if !f.has(at, "minversion") || !f.has(at, "minsubversion") { return }
+    let version = f.int(at, "minversion")?
+    let subversion = f.int(at, "minsubversion")?
+    if version > VERSION.to_i64() || version == VERSION.to_i64() && subversion > SUBVERSION.to_i64() {
+        fail .TooNew { version: version.to_u32(), subversion: subversion.to_u32() }
+    }
+}
+
+/// The bytes of a block.
+pub fn File.bytes(f: File, block: u32) -> [u8] {
+    let b = f.blocks[block.to_u64()]
+    f.data.view_of()[b.at..b.at + b.len]
+}
+
+/// The file as Blender lays it out, not packed. A file that was not changed gives the bytes it was
+/// read from.
+pub fn File.to_bytes(f: File) -> Vec<u8> {
+    let kind = f.header.head_kind()
+    let size = f.header.size() + f.tail.len()
+    for g in f.groups {
+        size += kind.size() * (g.data.len() + 1) + f.blocks[g.head.to_u64()].len
+        for b in g.data { size += f.blocks[b.to_u64()].len }
+    }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    push_header(mut out, f.header)
+    for g in f.groups {
+        f.push_block(mut out, g.head, kind)
+        for b in g.data { f.push_block(mut out, b, kind) }
+    }
+    out.push_bytes(f.tail)
+    out
+}
+
+priv fn File.push_block(f: File, mut out: Vec<u8>, block: u32, kind: HeadKind) {
+    let b = f.blocks[block.to_u64()]
+    push_head(mut out, Head { code: b.code, struct_index: b.struct_index, address: b.address, len: b.len.to_i64(), count: b.count.to_i64() }, kind)
+    out.push_bytes(f.data.view_of()[b.at..b.at + b.len])
+}
+
+/// The file as it goes to disk, packed as `compression` says.
+pub fn File.write(f: File, compression: Compression) -> Vec<u8> {
+    match compression {
+        .None => f.to_bytes(),
+        .Gzip => pack_gzip(f.to_bytes()),
+        .Zstd => pack_zstd(f.to_bytes()),
+    }
+}
+
+/// Writes the file to disk, whole or not at all.
+pub fn File.save(f: File, path: str, compression: Compression) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, f.write(compression))?
+}
