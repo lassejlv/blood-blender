@@ -24,6 +24,8 @@ A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one
 "eye": {"camera": {"lens": 35}}}, "collections": {"c": {"objects": ["a"], "children": [], "props": {}}},
 "images": {"i": {"file": "./a.png"}, "g": {"props": {"generated_type": "UV_GRID"}}}, "props": {"render.resolution_x": 640}}. A collection comes after those inside it.
 
+`tool`: the group runs as a node tool instead, see there.
+
 "inputs" and "props" are those of the group. What the group has no input for says which modes of the
 nodes inside it the case goes through, for the score.
 
@@ -169,6 +171,8 @@ def make_group(case):
 
 def add_attributes(owner, spec):
     for name, a in (spec.get("attributes") or {}).items():
+        if name in owner.attributes:  # A new mesh has everything selected.
+            owner.attributes.remove(owner.attributes[name])
         items.add_attribute(owner, name, a)
 
 
@@ -189,6 +193,7 @@ def make_data(spec):
     """The data of an object that holds one kind of geometry."""
     if "mesh" in spec:
         data = items.make_mesh(spec["mesh"])
+        add_attributes(data, spec)
     elif "points" in spec:
         data = bpy.data.pointclouds.new("points")
         data.resize(len(spec["points"]) // 3)
@@ -328,3 +333,58 @@ def modifier(case, w):
     out = items.geometry(drivers.evaluated(ob), w)
     changed = "mesh" not in out or ob.type != "MESH" or not drivers.same(ob.data, drivers.evaluated(ob).data)
     return {"out": out, "changed": changed}
+
+
+def tool(case, w):
+    """The group of the case as a node tool, run on an object that holds "geometry".
+
+    "tool" has the "mode" and what the operator is told about the viewport, such as "cursor_position";
+    "active" the active "VERT", "EDGE" and "FACE" by index; "object" properties of the object.
+    """
+    make_scene(case)
+    group = make_group(case)
+    group.is_tool, group.is_modifier = True, False
+    for p in group.bl_rna.properties:
+        if p.identifier.startswith(("is_type_", "is_mode_")):
+            setattr(group, p.identifier, True)
+    # A name of its own, because Blender keeps an operator that seems the same with the group it had.
+    name = "checked_tool_%d" % group.session_uid
+    group.node_tool_idname = "geometry." + name
+    ob = drivers.add_object("subject", make_data(described(case["geometry"])))
+    for k, v in (case.get("object") or {}).items():
+        setattr(ob, k, v)
+    bpy.context.view_layer.objects.active = ob
+    bpy.context.view_layer.update()
+    for other in bpy.context.view_layer.objects:
+        other.select_set(other == ob)
+    given = dict(case.get("tool") or {})
+    mode = given.pop("mode", "OBJECT")
+    if mode == "SCULPT":  # Its result goes through the undo of sculpting, which crashes without a step before it.
+        bpy.context.preferences.edit.use_global_undo = True
+        bpy.ops.ed.undo_push()
+    if mode != "OBJECT":
+        bpy.ops.object.mode_set(mode=mode)
+    active = case.get("active") or {}
+    if active:
+        import bmesh
+        bm = bmesh.from_edit_mesh(ob.data)
+        for kind, all_of in (("FACE", bm.faces), ("EDGE", bm.edges), ("VERT", bm.verts)):
+            if kind in active:
+                all_of.ensure_lookup_table()
+                all_of[active[kind]].select_set(True)
+                bm.select_history.add(all_of[active[kind]])
+                if kind == "FACE":
+                    bm.faces.active = all_of[active[kind]]
+    bpy.context.window_manager.register_node_group_operators()
+    window = bpy.context.window_manager.windows[0]
+    area = next(a for a in window.screen.areas if a.type == "VIEW_3D")
+    # Outside object mode, the objects to change come from a viewport.
+    with bpy.context.temp_override(window=window, area=area, region=next(r for r in area.regions if r.type == "WINDOW")):
+        done = getattr(bpy.ops.geometry, name)(**given)
+    if done != {"FINISHED"}:
+        raise RuntimeError("the tool did not finish")
+    if mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.preferences.edit.use_global_undo = False
+    out = items.geometry(drivers.evaluated(ob), w)
+    return {"out": out, "changed": True}

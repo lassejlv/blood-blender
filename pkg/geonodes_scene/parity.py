@@ -179,6 +179,44 @@ some=rnd('ids','INT',9,Min=0,Max=6)
 check('merge points',G+'MergePoints',[change('MergePoints',g,[some],[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,SUZ,ALL)]+[change('MergePoints',g,[some,sel],S+[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,ALL)]+[change('MergePoints',ALL,socket='Geometry')],T)
 typed=lambda g,t:(lambda c:(c['inputs'].update(Type=t),c)[1])(change('PointsSetType',g,socket='Points',Type=t))
 check('set point cloud type',G+'PointsSetType',[typed(g,t) for g in (PTS,ALL) for t in ('3D Gaussian Splat','Points')],T)
+# Node tools. What a node says is stored in an attribute, because a tool only leaves geometry.
+TOOL='./../geonodes_check/oracle.py:tool'
+def chain(nodes,links,stores,first='Group Input'):
+    """Stores outputs one after the other, as (node, output, type, domain)."""
+    ns=list(nodes); ls=list(links); last=(first,'Geometry')
+    for i,(a,o,t,d) in enumerate(stores):
+        ns.append(N('w%d'%i,G+'StoreNamedAttribute',{'data_type':t,'domain':d},Name='got%d'%i)); ls+=[[last[0],last[1],'w%d'%i,'Geometry'],[a,o,'w%d'%i,'Value']]; last=('w%d'%i,'Geometry')
+    return ns,ls+[[last[0],last[1],'Group Output','Geometry']]
+def tooled(geo,nodes,links,stores,tool=None,first='Group Input',**k):
+    ns,ls=chain(nodes,links,stores,first); return dict({'interface':{'in':GEO,'out':GEO},'nodes':ns,'links':ls,'geometry':geo,'tool':tool or {'mode':'OBJECT'},'inputs':{},'props':{}},**k)
+def marked(verts):
+    """The cube with these vertices selected, and the edges and faces between them, as edit mode keeps them."""
+    m=json.load(open('tools/parity/fixtures/cube_uv.json')); e=m['edges']; f=m['face_offsets']; c=m['corner_verts']
+    sets=(('.select_vert','point',[[i] for i in range(8)]),('.select_edge','edge',[e[i:i+2] for i in range(0,len(e),2)]),('.select_poly','face',[c[x:y] for x,y in zip(f,f[1:])]))
+    return {'mesh':CUBE,'attributes':{n:A('BOOLEAN',d,[all(v in verts for v in x) for x in xs]) for n,d,xs in sets}}
+MARKED=marked([0,1,2,3,5]); NONE=marked([]); EVERY=marked(range(8))
+PLACE={'location':[1,-2,.5],'rotation_euler':[.3,.7,-1.1],'scale':[2,2,2]}
+quat=unit([.4,-.2,.7,.3])
+check('3d cursor',G+'Tool3DCursor',[tooled(CUBE,[N('n',G+'Tool3DCursor')],[],[('n','Location','FLOAT_VECTOR','POINT'),('n','Rotation','QUATERNION','POINT')],dict(mode=m,cursor_position=[1,2,3],cursor_rotation=quat),object=o) for m,o in (('OBJECT',{}),('OBJECT',PLACE),('EDIT',PLACE))],(2e-6,2e-6),TOOL)
+check('mouse position',G+'ToolMousePosition',[tooled(CUBE,[N('n',G+'ToolMousePosition')],[],[('n',o,'INT','POINT') for o in ('Mouse X','Mouse Y','Region Width','Region Height')],dict(mode='OBJECT',mouse_position=[120,45],region_size=[800,600]))],(0,0),TOOL)
+check('viewport transform',G+'ViewportTransform',[tooled(CUBE,[N('n',G+'ViewportTransform')],[],[('n','Projection','FLOAT4X4','POINT'),('n','View','FLOAT4X4','POINT'),('n','Is Orthographic','BOOLEAN','POINT')],dict(mode='OBJECT',viewport_projection_matrix=floats(16),viewport_view_matrix=floats(16),viewport_is_perspective=p),object=PLACE) for p in (True,False)],(4e-6,4e-6),TOOL)
+check('active element',G+'ToolActiveElement',[tooled(NONE,[N('n',G+'ToolActiveElement',{'domain':d})],[],[('n','Index','INT','POINT'),('n','Exists','BOOLEAN','POINT')],{'mode':m},active=a,props={'domain':d}) for d in ('POINT','EDGE','FACE','LAYER') for m,a in (('EDIT',{'VERT':3}),('EDIT',{'EDGE':5}),('EDIT',{'FACE':2}),('EDIT',{}),('OBJECT',{}))],(0,0),TOOL)
+SOFT={'mesh':CUBE,'attributes':{'.sculpt_mask':A('FLOAT','point',[0,.25,.5,1,1,.75,0,.1])}}
+PICKED=dict(json.load(open(HERE+PTS[2:]))); PICKED['attributes']=dict(PICKED['attributes'],**{'.selection':A('BOOLEAN','point',[i%3==0 for i in range(14)])})
+STRANDS=dict(json.load(open(HERE+CRV[2:]))); STRANDS['attributes']=dict(STRANDS['attributes'],**{'.selection':A('FLOAT','point',[round(i%5/4,2) for i in range(14)])})
+seen=lambda ds:[('s',o,t,d) for d in ds for o,t in (('Selection','BOOLEAN'),('Float','FLOAT'))]
+MESHY=('POINT','EDGE','FACE'); LINEAR=('POINT','CURVE')
+check('selection',G+'ToolSelection',[tooled(g,[N('s',G+'ToolSelection')],[],seen(d),{'mode':m}) for g,d,m in ((MARKED,MESHY,'EDIT'),(MARKED,MESHY,'OBJECT'),(SOFT,MESHY,'SCULPT'),(CUBE,MESHY,'SCULPT'),(EVERY,MESHY,'EDIT'),(PICKED,('POINT',),'EDIT'),(STRANDS,LINEAR,'EDIT'),(STRANDS,LINEAR,'SCULPT_CURVES'),(STRANDS,LINEAR,'OBJECT'))],T,TOOL)
+def chosen(g,seeing,mode,domain,type):
+    p={'domain':domain,'selection_type':type}; by=rnd('by','BOOLEAN' if type=='BOOLEAN' else 'FLOAT',4,**({'Probability':.6} if type=='BOOLEAN' else {'Min':-.5,'Max':1.5}))
+    return tooled(g,[N('n',G+'ToolSetSelection',p),by,N('s',G+'ToolSelection')],[['Group Input','Geometry','n','Geometry'],['by','Value','n','Selection']],seen(seeing),{'mode':mode},'n',props=p)
+check('set selection',G+'ToolSetSelection',[chosen(g,s,m,d,t) for t in ('BOOLEAN','FLOAT') for g,s,m,ds in ((EVERY,MESHY,'EDIT',MESHY),(MARKED,MESHY,'EDIT',MESHY),(CUBE,MESHY,'SCULPT',MESHY),(CUBE,MESHY,'OBJECT',('POINT',)),(PICKED,('POINT',),'EDIT',('POINT',)),(STRANDS,LINEAR,'EDIT',LINEAR)) for d in ds],T,TOOL)
+def gizmo(kind,props,value,**i): return {'interface':{'in':GEO,'out':GEO},'nodes':[N('n',G+kind,props,**i),N('j',G+'JoinGeometry')]+value,'links':[['n','Transform','j','Geometry'],['Group Input','Geometry','j','Geometry'],['j','Geometry','Group Output','Geometry']]+([['v','Value','n','Value']] if value else []),'inputs':{'Geometry':CUBE},'props':props}
+GV=[N('v','ShaderNodeMath')]
+check('dial gizmo',G+'GizmoDial',[gizmo('GizmoDial',{'color_id':c},GV) for c in ('PRIMARY','SECONDARY','X','Y','Z')])
+check('linear gizmo',G+'GizmoLinear',[gizmo('GizmoLinear',{'color_id':c,'draw_style':d},GV) for c,d in (('PRIMARY','ARROW'),('SECONDARY','CROSS'),('X','BOX'),('Y','ARROW'),('Z','ARROW'))])
+flags=['use_%s_%s'%(a,b) for a in ('translation','rotation','scale') for b in 'xyz']
+check('transform gizmo',G+'GizmoTransform',[gizmo('GizmoTransform',{},[]),gizmo('GizmoTransform',{f:False for f in flags},[])])
 # The normals of this file point almost exactly against those of its faces. There the direction of the stored turn is noise, and Blender itself is off by 5e-4.
 turned=from_file('ImportPLY',FM+'ply/cut.ply','Mesh'); turned['nodes']+=[N('nn',G+'InputNormal'),N('st',G+'StoreNamedAttribute',{'data_type':'FLOAT_VECTOR','domain':'CORNER'},Name='normal')]
 turned['links']=[['n','Mesh','st','Geometry'],['nn','Normal','st','Value'],['st','Geometry','Group Output','Geometry']]; turned['attributes']=['normal','sharp_edge','Left side','Right']
