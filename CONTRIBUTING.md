@@ -57,7 +57,7 @@ Then run `blood run wire.main` and commit `pkg/wired`: it lists every operator, 
 
 ## Add a modifier
 
-The struct holds the settings. `modify` changes the mesh, or fails before changing anything; the message is then shown on the object.
+The struct holds the settings. `modify` changes the mesh, or fails before changing anything; the message is then shown on the object. One that makes or reads more than a mesh has `modify_geometry` instead.
 
 ```blood
 // pkg/ops/data_tests.blood
@@ -89,14 +89,13 @@ impl NodeKind for TestMath {
     fn sockets(p: Self) -> Sockets {
         Sockets { inputs: [socket("A", .Value, .Single(1.0)), socket("B", .Value, .Single(if p.multiply { 2.0 } else { 1.0 }))], outputs: [socket("Value", .Value, .None)] }
     }
-    fn run(p: Self, mut c: NodeContext) fails { NodeError } {
-        let (a, b) = (c.number("A")?, c.number("B")?)
-        c.set("Value", .Value(.Float(if p.multiply { a * b } else { a + b })))
+    fn compute(p: Self, mut c: Columns) fails { NodeError } {
+        if p.multiply { c.map2("A", "B", "Value") { a: f32, b: f32 => a * b }? } else { c.map2("A", "B", "Value") { a: f32, b: f32 => a + b }? }
     }
 }
 ```
 
-Run `blood run wire.main` here too. `sockets` may depend on the settings.
+Run `blood run wire.main` here too. `sockets` may depend on the settings. `compute` works on many elements at once, and is for nodes whose outputs are values that follow from their inputs; a node that needs geometry implements `geonodes.GeoNode` instead.
 
 ## Add a kind of data-block
 
