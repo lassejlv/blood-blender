@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/intern/bmesh_walkers.cc and bmesh_walkers_impl.cc.
+
+namespace mesh_select
+
+/// Where a loop or ring stops (`BMWDelimitFlag`).
+@derive(Copy, Eq, Show, std.Default)
+pub struct Delimit {
+    seam: bool = false,
+    sharp: bool = false,
+    material: bool = false,
+    ngons: bool = false,
+    inner_corners: bool = false,
+    outer_corners: bool = false,
+}
+
+/// Elements in the order a walk met them, without repeats.
+priv struct Seen { order: Vec<u32>, on: Vec<bool> }
+
+priv fn Seen.new(count: u64) -> Seen { Seen { order: [], on: Vec.filled(count, false) } }
+
+/// Adds `i` and says whether it is new.
+priv fn Seen.add(mut s: Seen, i: u64) -> bool {
+    if s.on[i] { return false }
+    s.on[i] = true
+    s.order.push(i.to_u32())
+    true
+}
+
+/// How deep in the walk each element of `order` was met, for walks that go outwards in rings.
+pub struct Reached { order: Vec<u32>, depth: Vec<u32> }
+
+// Shells.
+
+/// `BMW_VERT_SHELL` from an edge: every edge connected to it, over vertices. `mask` holds the
+/// edges that may be walked. Hidden ones are left out when `skip_hidden` is set.
+pub fn Edit.shell_edges(m: Edit, starts: [u32], mask: [bool], skip_hidden: bool) -> Reached {
+    let seen = Seen.new(m.edges_num())
+    let depth: Vec<u32> = []
+    let ok = [(mask.is_empty() || mask[e]) && !(skip_hidden && m.e.hide[e]) for e in 0..m.edges_num()]
+    for e in starts { if ok[e.to_u64()] && seen.add(e.to_u64()) { depth.push(0) } }
+    let at: u64 = 0
+    while at < seen.order.len() {
+        let e = seen.order[at].to_u64()
+        for v in [m.v1(e), m.v2(e)] {
+            for i in m.disk_from(v)..m.disk_to(v) {
+                let next = m.disk[i].to_u64()
+                if ok[next] && seen.add(next) { depth.push(depth[at] + 1) }
+            }
+        }
+        at += 1
+    }
+    Reached { order: seen.order, depth }
+}
+
+/// `BMW_FACE_SHELL`: from edge to edge over the faces between them.
+pub fn Edit.shell_edges_over_faces(m: Edit, start: u64, mask: [bool]) -> Reached {
+    let seen = Seen.new(m.edges_num())
+    let depth: Vec<u32> = [0]
+    let _ = seen.add(start)
+    let at: u64 = 0
+    while at < seen.order.len() {
+        let e = seen.order[at].to_u64()
+        let first = m.first(e)
+        if first != NONE {
+            let c = first
+            while true {
+                let f = m.face(c)
+                for k in m.face_from(f)..m.face_to(f) {
+                    let next = m.edge(k)
+                    if mask[next] && seen.add(next) { depth.push(depth[at] + 1) }
+                }
+                c = m.radial(c)
+                if c == first { break }
+            }
+        }
+        at += 1
+    }
+    Reached { order: seen.order, depth }
+}
+
+/// `BMW_CONNECTED_VERTEX`
+pub fn Edit.connected_verts(m: Edit, start: u64, mask: [bool]) -> Reached {
+    let seen = Seen.new(m.verts_num())
+    let depth: Vec<u32> = [0]
+    let _ = seen.add(start)
+    let at: u64 = 0
+    while at < seen.order.len() {
+        let v = seen.order[at].to_u64()
+        for i in m.disk_from(v)..m.disk_to(v) {
+            let next = m.other_vert(m.disk[i].to_u64(), v)
+            if mask[next] && seen.add(next) { depth.push(depth[at] + 1) }
+        }
+        at += 1
+    }
+    Reached { order: seen.order, depth }
+}
+
+/// `BMW_ISLAND`: from face to face over the edges in `edge_mask`, on the faces in `face_mask`. An
+/// empty mask allows everything.
+pub fn Edit.island(m: Edit, starts: [u32], edge_mask: [bool], face_mask: [bool], skip_hidden: bool) -> Reached {
+    let seen = Seen.new(m.faces_num())
+    let depth: Vec<u32> = []
+    let ok = [(face_mask.is_empty() || face_mask[f]) && !(skip_hidden && m.f.hide[f]) for f in 0..m.faces_num()]
+    for f in starts { if ok[f.to_u64()] && seen.add(f.to_u64()) { depth.push(0) } }
+    let at: u64 = 0
+    while at < seen.order.len() {
+        let f = seen.order[at].to_u64()
+        for c in m.face_from(f)..m.face_to(f) {
+            let e = m.edge(c)
+            if (!edge_mask.is_empty() && !edge_mask[e]) || (skip_hidden && m.e.hide[e]) { continue }
+            // Only one new face is taken over each edge.
+            let other = m.radial(c)
+            while other != c {
+                let next = m.face(other)
+                if ok[next] && seen.add(next) { depth.push(depth[at] + 1); break }
+                other = m.radial(other)
+            }
+        }
+        at += 1
+    }
+    Reached { order: seen.order, depth }
+}
+
+/// What a walk over corners and wire edges met (`BMW_LOOP_SHELL_WIRE`).
+pub struct Shell { corners: Vec<u32>, edges: Vec<u32> }
+
+priv struct ShellWalk {
+    corners: Seen,
+    wires: Seen,
+    verts: Vec<bool>,
+    /// Corners and wire edges in the order to visit them; an edge has the top bit set.
+    queue: Vec<u32>,
+    around: Vec<u32>,
+}
+
+priv const IS_EDGE: u32 = 0x8000_0000
+
+priv fn ShellWalk.corner(mut w: ShellWalk, m: Edit, c: u64) {
+    if !m.f.hide[m.face(c)] && w.corners.add(c) { w.queue.push(c.to_u32()) }
+}
+
+/// `bmw_edge_is_wire`: no faces, or none that shows.
+priv fn wire_or_hidden(m: Edit, e: u64) -> bool {
+    let start = m.first(e)
+    if start == NONE { return true }
+    let c = start
+    while true {
+        if !m.f.hide[m.face(c)] { return false }
+        c = m.radial(c)
+        if c == start { return true }
+    }
+    true
+}
+
+/// `bmw_LoopShellWireWalker_visitVert`
+priv fn ShellWalk.vert(mut w: ShellWalk, m: Edit, walk: [bool], v: u64, from: u64) {
+    if w.verts[v] || m.v.hide[v] { return }
+    for i in m.disk_from(v)..m.disk_to(v) {
+        let e = m.disk[i].to_u64()
+        if e == from || !wire_or_hidden(m, e) { continue }
+        if walk[e] && !m.e.hide[e] && w.wires.add(e) { w.queue.push(e.to_u32() | IS_EDGE) }
+        let around = std.mem.take(mut w.around)
+        m.corners_at(m.other_vert(e, v), mut around)
+        for c in around { w.corner(m, c.to_u64()) }
+        w.around = around
+    }
+    w.verts[v] = true
+}
+
+/// `BMW_LOOP_SHELL_WIRE` from one vertex or edge, over the edges in `walk`.
+pub fn Edit.loop_shell(m: Edit, start: core.SelectElem, walk: [bool]) -> Shell {
+    let w = ShellWalk { corners: Seen.new(m.corner_verts.len()), wires: Seen.new(m.edges_num()), verts: Vec.filled(m.verts_num(), false), queue: [], around: [] }
+    let i = start.index.to_u64()
+    if start.domain == .Point {
+        let around: Vec<u32> = []
+        m.corners_at(i, mut around)
+        for c in around { w.corner(m, c.to_u64()) }
+        w.vert(m, walk, i, NONE)
+    } else {
+        let first = m.first(i)
+        if first != NONE {
+            let c = first
+            while true {
+                w.corner(m, c)
+                c = m.radial(c)
+                if c == first { break }
+            }
+        }
+        if walk[i] && !m.e.hide[i] {
+            w.vert(m, walk, m.v1(i), NONE)
+            w.vert(m, walk, m.v2(i), NONE)
+        } else if first != NONE {
+            let c = first
+            while true {
+                w.corner(m, c)
+                w.corner(m, m.next(c))
+                c = m.radial(c)
+                if c == first { break }
+            }
+        }
+    }
+    let at: u64 = 0
+    while at < w.queue.len() {
+        let x = w.queue[at]
+        at += 1
+        if x & IS_EDGE != 0 {
+            let e = (x ^ IS_EDGE).to_u64()
+            w.vert(m, walk, m.v1(e), e)
+            w.vert(m, walk, m.v2(e), e)
+            continue
+        }
+        // `bmw_LoopShellWalker_step_impl`
+        let c = x.to_u64()
+        w.corner(m, m.next(c))
+        w.corner(m, m.prev(c))
+        for e in [m.edge(c), m.edge(m.prev(c))] {
+            if !walk[e] || m.e.hide[e] { continue }
+            let first = m.first(e)
+            let k = first
+            while true {
+                let same = if m.vert(k) == m.vert(c) { k } else { m.next(k) }
+                if same != c { w.corner(m, same) }
+                k = m.radial(k)
+                if k == first { break }
+            }
+        }
+        w.vert(m, walk, m.vert(c), NONE)
+    }
+    Shell { corners: w.corners.order, edges: w.wires.order }
+}
+
+// Edge loops.
+
+@derive(Copy)
+priv struct LoopStep { edge: u64, from: u64, boundary: bool, single: bool, hub: u64 }
+
+/// `bm_edge_is_single`: part of the open side of an n-gon.
+priv fn is_single(m: Edit, e: u64) -> bool {
+    if !m.is_boundary(e) { return false }
+    let c = m.first(e)
+    m.face_len(m.face(c)) > 4 && (m.is_boundary(m.edge(m.next(c))) || m.is_boundary(m.edge(m.prev(c))))
+}
+
+/// `bmw_EdgeLoopWalker_delimit_by_mark`
+priv fn stops_at_mark(m: Edit, marks: Vec<bool>, v: u64, e: u64, next: u64) -> bool {
+    if marks[e] { return !marks[next] && !m.e.hide[next] && !m.is_wire(next) }
+    for i in m.disk_from(v)..m.disk_to(v) {
+        let other = m.disk[i].to_u64()
+        if marks[other] && !m.e.hide[other] && !m.is_wire(other) { return true }
+    }
+    false
+}
+
+/// `bmw_EdgeLoopWalker_step`: the steps that follow from `s`, onto `stack`.
+priv fn loop_step(m: Edit, s: LoopStep, delimit: Delimit, mut visited: Set<u64>, mut stack: Vec<LoopStep>) {
+    let e = s.edge
+    let v = m.other_vert(e, s.from)
+    if s.hub != NONE {
+        if m.vert_edges_nonwire(v) != 3 { return }
+        // `BM_face_other_vert_loop`
+        let next = NONE
+        for c in m.face_from(s.hub)..m.face_to(s.hub) {
+            if m.vert(c) != v { continue }
+            next = if m.vert(m.prev(c)) == s.from { m.vert(m.next(c)) } else { m.vert(m.prev(c)) }
+            break
+        }
+        if next == NONE { return }
+        let to = m.edge_between(v, next)
+        if to != NONE && !m.e.hide[to] && !visited.contains(to) && !m.is_boundary(to) {
+            let _ = visited.insert(to)
+            stack.push(LoopStep { edge: to, from: v, ..s })
+        }
+        return
+    }
+    if m.is_wire(e) {
+        for at in [m.v1(e), m.v2(e)] {
+            for i in m.disk_from(at)..m.disk_to(at) {
+                let to = m.disk[i].to_u64()
+                if m.is_wire(to) && !m.e.hide[to] && visited.insert(to) { stack.push(LoopStep { edge: to, from: at, ..s }) }
+            }
+        }
+        return
+    }
+    let around = m.vert_edges_nonwire(v)
+    let c = m.first(e)
+    if !s.boundary {
+        if around != 4 && around != 2 { return }
+        for _ in 0..around / 2 {
+            c = m.other_edge_corner(c, v)
+            if !m.is_manifold(m.edge(c)) { return }
+            c = m.radial(c)
+        }
+    } else {
+        if delimit.inner_corners && around > 3 { return }
+        if delimit.outer_corners && around == 2 && !is_single(m, e) { return }
+        while true {
+            c = m.other_edge_corner(c, v)
+            if m.is_manifold(m.edge(c)) { c = m.radial(c); continue }
+            if m.is_boundary(m.edge(c)) { break }
+            return
+        }
+    }
+    let to = m.edge(c)
+    if delimit.seam && stops_at_mark(m, m.seam, v, e, to) { return }
+    if delimit.sharp && stops_at_mark(m, m.sharp, v, e, to) { return }
+    if s.boundary && delimit.ngons && s.single != is_single(m, to) { return }
+    if c != m.first(e) && !m.e.hide[to] && visited.insert(to) { stack.push(LoopStep { edge: to, from: v, ..s }) }
+}
+
+/// `BMW_EDGELOOP`: the edge loop through `e`, `e` or an end of the loop first.
+pub fn Edit.edge_loop(m: Edit, e: u64, delimit: Delimit) -> Vec<u32> {
+    let boundary = m.is_boundary(e)
+    let hub = NONE
+    let at_corner = (m.vert_edges_nonwire(m.v1(e)) == 3 && m.vert_faces(m.v1(e)) == 3) || (m.vert_edges_nonwire(m.v2(e)) == 3 && m.vert_faces(m.v2(e)) == 3)
+    // The edge runs along an n-gon, with a row of faces on its other side.
+    if !boundary && at_corner && !m.is_wire(e) {
+        let first = m.first(e)
+        let c = first
+        while true {
+            if hub == NONE || m.face_len(hub) < m.face_len(m.face(c)) { hub = m.face(c) }
+            c = m.radial(c)
+            if c == first { break }
+        }
+        if m.face_len(hub) <= 4 { hub = NONE }
+    }
+    // First to one end of the loop, then from there to the other.
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(e)
+    let stack = [LoopStep { edge: e, from: m.v1(e), boundary, single: boundary && is_single(m, e), hub }]
+    let last = stack[0]
+    let steps: Vec<LoopStep> = [last]
+    while steps.try_pop() is .Some(s) {
+        last = s
+        loop_step(m, s, delimit, mut visited, mut steps)
+    }
+    visited.clear()
+    let _ = visited.insert(last.edge)
+    steps.push(LoopStep { from: m.other_vert(last.edge, last.from), ..last })
+    let out: Vec<u32> = []
+    while steps.try_pop() is .Some(s) {
+        loop_step(m, s, delimit, mut visited, mut steps)
+        out.push(s.edge.to_u32())
+    }
+    out
+}
+
+/// `BMW_EDGEBOUNDARY`: the whole boundary that `e` is part of.
+pub fn Edit.edge_boundary(m: Edit, e: u64) -> Vec<u32> {
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(e)
+    let stack: Vec<u64> = [e]
+    let out: Vec<u32> = []
+    while stack.try_pop() is .Some(at) {
+        out.push(at.to_u32())
+        if m.e.hide[at] { continue }
+        for v in [m.v1(at), m.v2(at)] {
+            for i in m.disk_from(v)..m.disk_to(v) {
+                let to = m.disk[i].to_u64()
+                if to != at && m.is_boundary(to) && !m.e.hide[to] && visited.insert(to) { stack.push(to) }
+            }
+        }
+    }
+    out
+}
+
+/// `bmw_NonManifoldLoop_find_next_around_vertex`
+priv fn next_nonmanifold(m: Edit, c: u64, v: u64, faces: u64) -> u64 {
+    let c = c
+    while true {
+        c = m.other_edge_corner(c, v)
+        if m.is_manifold(m.edge(c)) { c = m.radial(c); continue }
+        return if m.edge_faces(m.edge(c)) == faces { c } else { NONE }
+    }
+    NONE
+}
+
+/// `BMW_EDGELOOP_NONMANIFOLD`: along edges that have as many faces as `e`, more than two.
+pub fn Edit.edge_loop_nonmanifold(m: Edit, e: u64) -> Vec<u32> {
+    let faces = m.edge_faces(e)
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(e)
+    let out: Vec<u32> = []
+    let (start, start_from) = (e, m.v1(e))
+    let (at, from) = (e, start_from)
+    while true {
+        out.push(at.to_u32())
+        let found = NONE
+        let v = NONE
+        for pass in 0u64..2 {
+            let edge = if pass == 0 { at } else { start }
+            v = if pass == 0 { m.other_vert(at, from) } else { start_from }
+            let first = m.first(edge)
+            let c = first
+            while true {
+                let next = next_nonmanifold(m, c, v, faces)
+                if next != NONE && !visited.contains(m.edge(next)) {
+                    if found == NONE { found = m.edge(next) } else if found != m.edge(next) { found = NONE; break }
+                }
+                c = m.radial(c)
+                if c == first { break }
+            }
+            if found != NONE { break }
+        }
+        if found == NONE { return out }
+        let _ = visited.insert(found)
+        // Blender does not carry the start along: a step back can only come right after the first edge.
+        at = found
+        from = v
+    }
+    out
+}
+
+// Face loops.
+
+@derive(Copy)
+priv struct CornerStep { corner: u64, stop: bool }
+
+/// `bmw_FaceLoopWalker_include_face`
+priv fn takes_face(m: Edit, c: u64, faces: Set<u64>, edges: Set<u64>) -> bool {
+    m.face_len(m.face(c)) == 4 && !m.f.hide[m.face(c)] && !(faces.contains(m.face(c)) && edges.contains(m.edge(c)))
+}
+
+/// `bmw_FaceLoopWalker_delimit_check`
+priv fn stops_between(m: Edit, a: u64, e: u64, b: u64, delimit: Delimit) -> bool {
+    (delimit.seam && m.seam[e]) || (delimit.sharp && m.sharp[e]) || (delimit.material && m.material[a] != m.material[b])
+}
+
+/// `bmw_FaceLoopWalker_step`
+priv fn face_step(m: Edit, s: CornerStep, delimit: Delimit, mut faces: Set<u64>, mut edges: Set<u64>, mut stack: Vec<CornerStep>) {
+    if s.stop { return }
+    let f = m.face(s.corner)
+    let c = m.radial(s.corner)
+    if !takes_face(m, c, faces, edges) {
+        c = m.next(m.next(s.corner))
+        if !m.is_manifold(m.edge(c)) { c = m.prev(m.prev(c)) }
+        c = m.radial(c)
+    }
+    if !takes_face(m, c, faces, edges) { return }
+    let stop = stops_between(m, f, m.edge(c), m.face(c), delimit)
+    stack.push(CornerStep { corner: if stop { s.corner } else { c }, stop })
+    let _ = edges.insert(m.edge(c))
+    let _ = faces.insert(m.face(c))
+}
+
+/// `BMW_FACELOOP`: the row of quads that `e` lies across.
+pub fn Edit.face_loop(m: Edit, e: u64, delimit: Delimit) -> Vec<u32> {
+    let faces: Set<u64> = Set.new()
+    let edges: Set<u64> = Set.new()
+    let out: Vec<u32> = []
+    if !m.is_manifold(e) { return out }
+    let steps = [CornerStep { corner: m.first(e), stop: false }]
+    let stack: Vec<CornerStep> = []
+    stack.push(steps[0])
+    let _ = faces.insert(m.face(m.first(e)))
+    let last = steps[0]
+    while stack.try_pop() is .Some(s) {
+        last = s
+        face_step(m, s, delimit, mut faces, mut edges, mut stack)
+    }
+    faces.clear()
+    edges.clear()
+    let c = last.corner
+    stack.push(CornerStep { corner: c, stop: false })
+    let _ = edges.insert(m.edge(c))
+    let _ = faces.insert(m.face(c))
+    let over = m.radial(c)
+    if stops_between(m, m.face(c), m.edge(c), m.face(over), delimit) {
+        stack.push(CornerStep { corner: over, stop: false })
+        let _ = faces.insert(m.face(over))
+    }
+    while stack.try_pop() is .Some(s) {
+        face_step(m, s, delimit, mut faces, mut edges, mut stack)
+        out.push(m.face(s.corner).to_u32())
+    }
+    out
+}
+
+// Edge rings.
+
+/// `bmw_EdgeringWalker_delimit_check`
+priv fn ring_stops(m: Edit, e: u64, delimit: Delimit) -> bool {
+    m.is_manifold(e) && stops_between(m, m.face(m.first(e)), e, m.face(m.radial(m.first(e))), delimit)
+}
+
+/// `EDGE_CHECK` of `bmw_EdgeringWalker_step`
+priv fn ring_takes(m: Edit, e: u64) -> bool { !m.e.hide[e] && (m.is_boundary(e) || m.is_manifold(e)) }
+
+/// The corner across the face of `c`.
+priv fn opposite(m: Edit, c: u64) -> u64 {
+    let len = m.face_len(m.face(c))
+    let from = m.face_from(m.face(c))
+    from + (c - from + (len + 1) / 2) % len
+}
+
+/// Whether a ring goes through a face with this many sides.
+priv fn ring_face(len: u64, delimit: Delimit) -> bool { if delimit.ngons { len == 4 } else { len % 2 == 0 } }
+
+/// `bmw_EdgeringWalker_step`
+priv fn ring_step(m: Edit, s: CornerStep, delimit: Delimit, mut visited: Set<u64>, mut stack: Vec<CornerStep>) {
+    if !ring_takes(m, m.edge(s.corner)) || s.stop { return }
+    let c = m.radial(s.corner)
+    let len = m.face_len(m.face(c))
+    if delimit.ngons {
+        c = m.next(m.next(c))
+        if m.face_len(m.face(c)) != 4 || !ring_takes(m, m.edge(c)) || m.f.hide[m.face(c)] { c = m.next(m.next(s.corner)) }
+    } else {
+        c = opposite(m, c)
+        if len % 2 != 0 || !ring_takes(m, m.edge(c)) || m.f.hide[m.face(c)] {
+            // As in Blender, this goes on by half the sides of the other face.
+            c = s.corner
+            for _ in 0..(len + 1) / 2 { c = m.next(c) }
+        }
+    }
+    if ring_face(m.face_len(m.face(c)), delimit) && ring_takes(m, m.edge(c)) && visited.insert(m.edge(c)) {
+        stack.push(CornerStep { corner: c, stop: ring_stops(m, m.edge(c), delimit) })
+    }
+}
+
+/// `BMW_EDGERING`: the edges side by side with `e`, across faces.
+pub fn Edit.edge_ring(m: Edit, e: u64, delimit: Delimit) -> Vec<u32> {
+    if m.is_wire(e) || ring_stops(m, e, delimit) { return [e.to_u32()] }
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(e)
+    let last = CornerStep { corner: m.first(e), stop: false }
+    let stack = [last]
+    let steps: Vec<CornerStep> = []
+    steps.push(stack[0])
+    while steps.try_pop() is .Some(s) {
+        last = s
+        ring_step(m, s, delimit, mut visited, mut steps)
+    }
+    let s = last
+    if !ring_face(m.face_len(m.face(s.corner)), delimit) { s.corner = m.radial(s.corner) }
+    visited.clear()
+    let _ = visited.insert(m.edge(s.corner))
+    steps.push(s)
+    if m.radial(s.corner) != s.corner && (s.stop || !ring_face(m.face_len(m.face(s.corner)), delimit)) {
+        steps.push(CornerStep { corner: m.radial(s.corner), stop: false })
+    }
+    let out: Vec<u32> = []
+    while steps.try_pop() is .Some(s) {
+        ring_step(m, s, delimit, mut visited, mut steps)
+        out.push(m.edge(s.corner).to_u32())
+    }
+    out
+}
