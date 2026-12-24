@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/io/{wavefront_obj,stl,ply}/importer and blenkernel/intern/mesh.cc.
+
+namespace formats_ops
+
+priv fn attribute(move a: formats.Attribute) -> core.Attribute {
+    let formats.Attribute { name, domain, values } = move a
+    let where: core.Domain = match domain { .Point => .Point, .Edge => .Edge, .Face => .Face, .Corner => .Corner }
+    let data: core.AttrData = match move values {
+        .Float(xs) => .Float(move xs),
+        .Int(xs) => .Int(move xs),
+        .Int8(xs) => .Int8(move xs),
+        .Bool(xs) => .Boolean(move xs),
+        .Vec2(xs) => .Float2(move xs),
+        .Vec3(xs) => .FloatVector(move xs),
+        .Color(xs) => .FloatColor(move xs),
+        .Quat(xs) => .Quaternion(move xs),
+        .ByteColor(xs) => .ByteColor([[x.to_u8(), (x >> 8).to_u8(), (x >> 16).to_u8(), (x >> 24).to_u8()] for x in xs]),
+        .Int2(xs) => .Int32x2([[xs[2 * i], xs[2 * i + 1]] for i in 0..xs.len() / 2]),
+    }
+    core.Attribute { name, domain: where, data }
+}
+
+priv fn slots(list: [Option<u32>], materials: [core.Ptr]) -> Vec<core.Ptr> {
+    [if p is .Some(i) && i.to_u64() < materials.len() { materials[i.to_u64()] } else { core.Ptr.NONE } for p in list]
+}
+
+pub fn into_mesh(mut m: formats.Mesh, materials: [core.Ptr]) -> core.Mesh fails { ops.Error } {
+    if m.first_fault() is .Some(why) { fail .Failed("${m.name}: $why") }
+    if m.corner_edges.len() != m.corner_verts.len() { m.calc_edges() }
+    let out = core.Mesh {
+        positions: std.mem.take(mut m.positions), edges: std.mem.take(mut m.edges),
+        face_offsets: std.mem.take(mut m.face_offsets), corner_verts: std.mem.take(mut m.corner_verts),
+        corner_edges: std.mem.take(mut m.corner_edges), materials: slots(m.materials, materials),
+        vertex_groups: [core.VertexGroup { name: name.clone() } for name in m.groups],
+        weight_offsets: std.mem.take(mut m.weight_offsets), weights: [core.Weight { group: w.group, weight: w.weight } for w in m.weights],
+        active_uv: m.active_uv.clone(), active_color: m.active_color.clone(),
+    }
+    if out.face_offsets.is_empty() { out.face_offsets.push(0) }
+    let attrs = std.mem.take(mut m.attributes)
+    attrs.reverse()
+    while (try attrs.pop()).ok() is .Some(a) { out.attributes.push(attribute(move a)) }
+    if !m.material_index.is_empty() { out.put<i32>("material_index", .Face, [i.to_i32() for i in m.material_index]) }
+    if !m.sharp_faces.is_empty() { out.put<bool>("sharp_face", .Face, std.mem.take(mut m.sharp_faces)) }
+    if !m.sharp_edges.is_empty() { out.put<bool>("sharp_edge", .Edge, std.mem.take(mut m.sharp_edges)) }
+    if !m.corner_normals.is_empty() { out.put<math.Vec3>("custom_normal", .Corner, std.mem.take(mut m.corner_normals)) }
+    if out.broken() is .Some(why) { fail .Failed("${m.name}: $why") }
+    out
+}
+
+priv fn handle(h: formats.Handle) -> core.HandleType { match h { .Free => .Free, .Auto => .Auto, .Vector => .Vector, .Aligned => .Aligned } }
+
+priv fn curve(a: formats.Curves, materials: [core.Ptr]) -> core.Curve {
+    let out = core.Curve { dimensions: if a.flat { .N2d } else { .N3d }, bevel_depth: a.bevel_depth, resolution_u: a.resolution.to_i32(), materials: slots(a.materials, materials) }
+    for i in 0..a.kinds.len() {
+        let k = a.knots.get(i) ?? formats.Knots.Normal
+        let sp = core.Spline {
+            type: match a.kinds[i] { .Bezier => .Bezier, .Nurbs => .Nurbs, _ => .Poly },
+            point_count_u: (a.offsets[i + 1] - a.offsets[i]).to_i32(),
+            order_u: (a.orders.get(i) ?? 4).to_i32(), use_cyclic_u: a.cyclic.get(i) ?? false,
+            use_endpoint_u: k is .Endpoint | .EndpointBezier, use_bezier_u: k is .Bezier | .EndpointBezier,
+            material_index: (a.material_index.get(i) ?? 0).to_i32(), resolution_u: a.resolution.to_i32(),
+        }
+        for j in a.offsets[i].to_u64()..a.offsets[i + 1].to_u64() {
+            let p = a.positions[j]
+            let radius = a.radii.get(j) ?? 1.0
+            let tilt = a.tilts.get(j) ?? 0.0
+            if sp.type == .Bezier {
+                sp.bezier_points.push(core.BezierPoint { co: p, radius, tilt,
+                    handle_left: a.handles_left.get(j) ?? p, handle_right: a.handles_right.get(j) ?? p,
+                    handle_left_type: handle(a.handle_types_left.get(j) ?? .Free), handle_right_type: handle(a.handle_types_right.get(j) ?? .Free) })
+            } else {
+                let weight = a.nurbs_weights.get(j) ?? 1.0
+                sp.points.push(core.SplinePoint { co: math.Vec4.new(p.x, p.y, p.z, weight), radius, tilt, weight })
+            }
+        }
+        out.splines.push(move sp)
+    }
+    out
+}
+
+priv fn collection(mut d: core.Doc, path: str, mut seen: Map<str, core.Ptr>) -> core.Ptr {
+    let p = d.layer().active_collection
+    if p.is_none() { p = d.scene }
+    let key = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        key.push("/"); key.push(part)
+        if seen.lookup(key) is .Some(found) { p = found; continue }
+        let existing = for child in d.collection(p).children {
+            if d.main.collections.name(child) == part { break Option.Some(child) }
+        } else { Option.None }
+        p = existing ?? d.add_collection(part, p)
+        seen.insert(key.clone(), p)
+    }
+    p
+}
+
+priv fn at(links: [core.Ptr], i: u32) -> core.Ptr fails { ops.Error } {
+    if i.to_u64() >= links.len() { fail .Failed("missing data-block $i") }
+    links[i.to_u64()]
+}
+
+/// Appends a decoded scene to the session's current undo step.
+pub fn append(mut c: ops.Context, move s: formats.Scene, reuse: bool) -> ops.Status fails { ops.Error } {
+    if s.nodes.is_empty() { return .Cancelled }
+    for w in s.warnings { c.warn(w) }
+    let materials: Vec<core.Ptr> = []
+    for m in s.materials { materials.push(add_material(mut c.doc, s, m, reuse)) }
+    let meshes: Vec<core.Ptr> = []
+    for i in 0..s.meshes.len() {
+        let m = into_mesh(mut s.meshes[i], materials)?
+        meshes.push(c.doc.main.meshes.add(s.meshes[i].name, move m))
+    }
+    let curves: Vec<core.Ptr> = []
+    for a in s.curves { curves.push(c.doc.main.curves.add(a.name, curve(a, materials))) }
+    let points: Vec<core.Ptr> = []
+    for i in 0..s.points.len() {
+        let p = formats.Mesh { name: s.points[i].name.clone(), positions: std.mem.take(mut s.points[i].positions), attributes: std.mem.take(mut s.points[i].attributes) }
+        if !s.points[i].radii.is_empty() { p.attributes.push(formats.Attribute { name: "radius", domain: .Point, values: .Float(std.mem.take(mut s.points[i].radii)) }) }
+        let m = into_mesh(mut p, materials)?
+        points.push(c.doc.main.meshes.add(p.name, move m))
+        c.warn("Point cloud ${p.name} stored as a vertex-only mesh")
+    }
+    let objects: Vec<core.Ptr> = []
+    let paths: Map<str, core.Ptr> = Map.new()
+    for n in s.nodes {
+        let data = match n.data {
+            .Mesh(i) => at(meshes, i)?,
+            .Curves(i) => at(curves, i)?,
+            .Points(i) => at(points, i)?,
+            .Empty => core.Ptr.NONE,
+            _ => fail .Failed("unsupported object data for ${n.name}"),
+        }
+        let obj = core.Object { data, location: n.translation, rotation_mode: .Quaternion, rotation_quaternion: n.rotation, scale: n.scale,
+            matrix_parent_inverse: n.offset ?? math.Mat4.IDENTITY, hide_viewport: !n.visible }
+        if n.euler is .Some(e) {
+            obj.rotation_mode = match e.order { .Xyz => .Xyz, .Xzy => .Xzy, .Yzx => .Yzx, .Yxz => .Yxz, .Zxy => .Zxy, .Zyx => .Zyx }
+            obj.rotation_euler = math.Vec3.new(e.x, e.y, e.z)
+        }
+        let ptr = c.doc.main.objects.add(n.name, move obj)
+        let into = collection(mut c.doc, n.collection, mut paths)
+        c.doc.link(ptr, into)
+        objects.push(ptr)
+    }
+    for i in 0..objects.len() {
+        if s.nodes[i].parent is .Some(k) {
+            let parent = at(objects, k)?
+            let edit = c.doc.main.objects.edit(objects[i])
+            edit[0].parent = parent
+        }
+    }
+    c.doc.deselect_all()
+    c.doc.select(objects, true)
+    c.doc.set_active(objects[0])
+    .Finished
+}

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/io/common/intern/mesh_utils.cc and the IO exporters' depsgraph walks.
+
+namespace formats_ops
+
+priv fn column(a: core.AttrData) -> Option<formats.Column> {
+    match a {
+        .Float(v) => .Some(.Float(v.clone())), .Int(v) => .Some(.Int(v.clone())), .Int8(v) => .Some(.Int8(v.clone())),
+        .Boolean(v) => .Some(.Bool(v.clone())), .Float2(v) => .Some(.Vec2(v.clone())), .FloatVector(v) => .Some(.Vec3(v.clone())),
+        .FloatColor(v) => .Some(.Color(v.clone())), .Quaternion(v) => .Some(.Quat(v.clone())),
+        .ByteColor(v) => .Some(.ByteColor([b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | b[3].to_u32() << 24 for b in v])),
+        .Int32x2(v) => .Some(.Int2([v[i / 2][i % 2] for i in 0..v.len() * 2])),
+        .Int16x2(v) => .Some(.Int2([v[i / 2][i % 2].to_i32() for i in 0..v.len() * 2])),
+        _ => .None,
+    }
+}
+
+priv fn from_mesh(name: str, m: core.Mesh) -> formats.Mesh {
+    let out = formats.Mesh {
+        name: name.clone(), positions: m.positions.clone(), edges: m.edges.clone(), face_offsets: m.face_offsets.clone(),
+        corner_verts: m.corner_verts.clone(), corner_edges: m.corner_edges.clone(),
+        active_uv: m.active_uv.clone(), active_color: m.active_color.clone(),
+        groups: [g.name.clone() for g in m.vertex_groups], weight_offsets: m.weight_offsets.clone(),
+        weights: [formats.Weight { group: w.group, weight: w.weight } for w in m.weights],
+    }
+    for a in m.attributes {
+        if a.name == "material_index" && a.domain == .Face && a.data is .Int(v) { out.material_index = [x.to_u32() for x in v]; continue }
+        if a.name == "sharp_face" && a.domain == .Face && a.data is .Boolean(v) { out.sharp_faces = v.clone(); continue }
+        if a.name == "sharp_edge" && a.domain == .Edge && a.data is .Boolean(v) { out.sharp_edges = v.clone(); continue }
+        if a.name == "custom_normal" && a.domain == .Corner && a.data is .FloatVector(v) { out.corner_normals = v.clone(); continue }
+        let .Some(values) = column(a.data) else { continue }
+        let domain: formats.Domain = match a.domain { .Point => .Point, .Edge => .Edge, .Face => .Face, .Corner => .Corner }
+        out.attributes.push(formats.Attribute { name: a.name.clone(), domain, values })
+    }
+    out
+}
+
+priv fn handle_type(h: core.HandleType) -> formats.Handle { match h { .Free => .Free, .Auto => .Auto, .Vector => .Vector, .Aligned => .Aligned } }
+
+priv fn from_curve(name: str, c: core.Curve) -> formats.Curves {
+    let a = formats.Curves { name: name.clone(), flat: c.dimensions == .N2d, bevel_depth: c.bevel_depth, resolution: c.resolution_u.to_u32() }
+    for sp in c.splines {
+        a.kinds.push(match sp.type { .Bezier => .Bezier, .Nurbs => .Nurbs, .Poly => .Poly })
+        a.cyclic.push(sp.use_cyclic_u)
+        a.orders.push(sp.order_u.to_u32())
+        a.material_index.push(sp.material_index.to_u32())
+        a.knots.push(if sp.use_bezier_u { if sp.use_endpoint_u { .EndpointBezier } else { .Bezier } } else if sp.use_endpoint_u { .Endpoint } else { .Normal })
+        if sp.type == .Bezier {
+            for p in sp.bezier_points {
+                a.positions.push(p.co); a.radii.push(p.radius); a.tilts.push(p.tilt); a.nurbs_weights.push(1.0)
+                a.handles_left.push(p.handle_left); a.handles_right.push(p.handle_right)
+                a.handle_types_left.push(handle_type(p.handle_left_type)); a.handle_types_right.push(handle_type(p.handle_right_type))
+            }
+        } else {
+            for p in sp.points {
+                let v = math.Vec3.new(p.co.x, p.co.y, p.co.z)
+                a.positions.push(v); a.radii.push(p.radius); a.tilts.push(p.tilt); a.nurbs_weights.push(p.weight)
+                a.handles_left.push(v); a.handles_right.push(v)
+                a.handle_types_left.push(.Free); a.handle_types_right.push(.Free)
+            }
+        }
+        a.offsets.push(a.positions.len().to_u32())
+    }
+    a
+}
+
+priv fn material_slots(d: core.Doc, list: [core.Ptr], obj: core.Object, mut seen: Map<core.Ptr, u32>, mut s: formats.Scene) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = []
+    for i in 0..list.len() {
+        let p = if i < obj.material_slots.len() && obj.material_slots[i].link == .Object { obj.material_slots[i].material } else { list[i] }
+        if !d.main.materials.has(p) { out.push(.None); continue }
+        if !seen.contains(p) {
+            let m = from_material(d, p, mut s.images)
+            seen.insert(p, s.materials.len().to_u32())
+            s.materials.push(move m)
+        }
+        out.push(seen.lookup(p))
+    }
+    out
+}
+
+/// A snapshot of geometry for exporters that bake the world matrix. Keeps shear, including that
+/// inherited from parents. The graph has to be up to date.
+pub fn snapshot(c: ops.Context, apply: bool, render: bool, selected_only: bool, collection_name: str) -> formats.Scene fails { ops.Error } {
+    let d: view core.Doc = c.doc
+    let s = formats.Scene.new()
+    let seen: Map<core.Ptr, u32> = Map.new()
+    let members: Set<core.Ptr> = Set.new()
+    if !collection_name.is_empty() {
+        let .Some(p) = d.main.collections.find(collection_name) else { fail .Failed("no collection named $collection_name") }
+        for member in d.all_objects(p) { members.insert(member) }
+    }
+    for state in d.visibility() {
+        let p = state.object
+        if !collection_name.is_empty() && !members.contains(p) { continue }
+        if selected_only && !state.selected { continue }
+        if (render && !state.rendered) || (!render && !state.visible) { continue }
+        let obj = d.main.objects.at(p)
+        let n = formats.Node { name: d.main.objects.name(p).to_owned(), selected: state.selected, offset: .Some(c.graph.matrix_world(p)) }
+        if d.main.meshes.has(obj.data) {
+            let .Some(m) = (if apply { c.graph.mesh(d, p) } else { d.main.meshes.get(obj.data) }) else { continue }
+            let x = from_mesh(d.main.meshes.name(obj.data).to_owned(), m)
+            x.materials = material_slots(d, m.materials, obj, mut seen, mut s)
+            n.data = .Mesh(s.meshes.len().to_u32())
+            s.meshes.push(move x)
+        } else if d.main.curves.get(obj.data) is .Some(a) {
+            let x = from_curve(d.main.curves.name(obj.data).to_owned(), a)
+            x.materials = material_slots(d, a.materials, obj, mut seen, mut s)
+            n.data = .Curves(s.curves.len().to_u32())
+            s.curves.push(move x)
+        } else { continue }
+        s.nodes.push(move n)
+    }
+    s
+}
