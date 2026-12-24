@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: blenkernel/intern/mesh_convert.cc (mesh_nurbs_displist_to_mesh),
+// mesh_calc_edges.cc, curve_legacy_convert.cc, displist.cc (do_curve_implicit_mesh_conversion)
+
+namespace curves.legacy
+
+/// `mesh_nurbs_displist_to_mesh`: vertices, faces and edges in Blender's order. The attributes are
+/// `material_index` and `sharp_face` on faces and `UVMap` on corners.
+pub fn Curve.mesh_from(c: Curve, disps: [Disp]) -> curves.Mesh {
+    let with_lines = !c.fills_2d() || c.surface
+    let m = curves.Mesh { face_offsets: [0] }
+    let material: Vec<i32> = []
+    let sharp: Vec<bool> = []
+    let uv: Vec<math.Vec2> = []
+    for d in 0..disps.len() {
+        let kind = disps[d].kind
+        if kind == .Poly && !with_lines { continue }
+        let nr = disps[d].nr
+        let parts = disps[d].parts
+        let first = m.positions.len().to_u32()
+        for p in disps[d].points { m.positions.push(p) }
+        match kind {
+            .Segment | .Poly => {
+                for a in 0..parts {
+                    let at = first + (a * nr).to_u32()
+                    for b in 1..nr { m.edges.push([at + b.to_u32() - 1, at + b.to_u32()]) }
+                    if kind == .Poly && nr > 0 { m.edges.push([at + nr.to_u32() - 1, at]) }
+                }
+            },
+            .Triangles => {
+                let last = (nr.to_i64() - 1).to_f32()
+                for t in 0..parts {
+                    for k in [0u64, 2, 1] {
+                        let v = disps[d].index[t * 3 + k]
+                        m.corner_verts.push(first + v)
+                        uv.push(curves.v2(v.to_f32() / last, 0.0))
+                    }
+                    m.face_offsets.push(m.corner_verts.len().to_u32())
+                    material.push(disps[d].material)
+                    sharp.push(!disps[d].smooth)
+                }
+            },
+            .Surface => {
+                let cyclic_u = disps[d].cyclic_u
+                let cyclic_v = disps[d].cyclic_v
+                let size_u = (nr.to_i64() - if cyclic_u { 0 } else { 1 }).to_f32()
+                let size_v = (parts.to_i64() - if cyclic_v { 0 } else { 1 }).to_f32()
+                for a in 0..(if cyclic_v { parts } else { parts.saturating_sub(1) }) {
+                    let row = a * nr
+                    let next = if a + 1 == parts { 0 } else { row + nr }
+                    let before: u64 = if cyclic_u { nr - 1 } else { 0 }
+                    for b in (if cyclic_u { 0u64 } else { 1 })..nr {
+                        push_quad([row + b, next + b, next + before, row + before], nr, size_u, size_v, first, mut m, mut uv)
+                        material.push(disps[d].material)
+                        sharp.push(!disps[d].smooth)
+                        before = b
+                    }
+                }
+            },
+        }
+    }
+    if m.positions.is_empty() { return curves.Mesh {} }
+    if m.faces_num() > 0 { calc_edges(mut m) }
+    m.attributes.push(curves.Attribute { name: "material_index", domain: .Face, values: .Int(material) })
+    m.attributes.push(curves.Attribute { name: "sharp_face", domain: .Face, values: .Bool(sharp) })
+    m.attributes.push(curves.Attribute { name: "UVMap", domain: .Corner, values: .Float2(uv) })
+    m
+}
+
+@inline(always)
+priv fn push_quad(v: [u64; 4], nr: u64, size_u: f32, size_v: f32, first: u32, mut m: curves.Mesh, mut uv: Vec<math.Vec2>) {
+    for i in 0..4u64 {
+        m.corner_verts.push(first + v[i].to_u32())
+        let x = (v[i] / nr).to_f32() / size_v
+        let y = (v[i] % nr).to_f32() / size_u
+        // where the surface closes, the texture goes on to 1 and not back to 0
+        if (i == 1 || i == 2) && x == 0.0 { x = 1.0 }
+        if i < 2 && y == 0.0 { y = 1.0 }
+        uv.push(curves.v2(x, y))
+    }
+    m.face_offsets.push(m.corner_verts.len().to_u32())
+}
+
+/// `mesh_calc_edges` with `keep_existing_edges`: adds the edges of the faces and fills `corner_edges`. From
+/// 1000 faces on Blender's order depends on the number of threads; this is its order with one.
+pub fn calc_edges(mut m: curves.Mesh) {
+    let slots: u64 = 16
+    while slots < (m.edges.len() + m.corner_verts.len()) * 2 { slots *= 2 }
+    let table: Vec<u32> = Vec.filled(slots, 0xffff_ffff)
+    let old = std.mem.replace(mut m.edges, [])
+    m.edges = Vec.with_capacity(old.len() + m.corner_verts.len() / 2)
+    for e in old { let _ = edge_index(mut m.edges, mut table, e[0], e[1], false) }
+    m.corner_edges = Vec.filled(m.corner_verts.len(), 0)
+    for f in 0..m.faces_num() {
+        let from = m.face_offsets[f].to_u64()
+        let to = m.face_offsets[f + 1].to_u64()
+        // Blender adds the edge that leads to a corner, and stores with a corner the edge that leaves it
+        let prev = to - 1
+        for c in from..to {
+            m.corner_edges[prev] = edge_index(mut m.edges, mut table, m.corner_verts[prev], m.corner_verts[c], true)
+            prev = c
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edge_index(mut edges: Vec<[u32; 2]>, mut table: Vec<u32>, a: u32, b: u32, ordered: bool) -> u32 {
+    let low = std.num.min(a, b)
+    let high = std.num.max(a, b)
+    let mask = table.len() - 1
+    let slot = ((low.to_u64() * 0x9E37_79B9_7F4A_7C15) ^ (high.to_u64() * 0xC2B2_AE3D_27D4_EB4F)) >> 20 & mask
+    loop {
+        let i = table[slot]
+        if i == 0xffff_ffff { break }
+        let e = edges[i.to_u64()]
+        if (e[0] == low && e[1] == high) || (e[0] == high && e[1] == low) { return i }
+        slot = (slot + 1) & mask
+    }
+    let i = edges.len().to_u32()
+    table[slot] = i
+    edges.push(if ordered { [low, high] } else { [a, b] })
+    i
+}
+
+/// Whether the object becomes a mesh. A curve without bevel, extrusion and fill stays a curve: see
+/// `Curve.to_curves`. Modifiers are not looked at.
+pub fn Curve.becomes_mesh(c: Curve) -> bool {
+    c.surface || (c.bevel_mode == .Object && !(c.bevel_object is .None)) || c.fills_2d() || c.extrude != 0.0 || c.bevel_radius != 0.0
+}
+
+/// `knots_mode_from_legacy`
+priv fn knots_mode(k: Knots) -> curves.KnotsMode {
+    if k.custom { return .Custom }
+    if k.endpoint && k.bezier { return .EndpointBezier }
+    if k.endpoint { return .Endpoint }
+    if k.bezier { .Bezier } else { .Normal }
+}
+
+priv fn handle_type(h: Handle) -> curves.HandleType {
+    match h {
+        .Free => .Free,
+        .Auto | .AutoClamped => .Auto,
+        .Vector => .Vector,
+        .Align | .AlignDoubleSide => .Align,
+    }
+}
+
+/// `curve_legacy_to_curves`: the splines as the newer curves, handles as they are.
+pub fn Curve.to_curves(c: Curve) -> curves.Curves {
+    let out = curves.Curves {}
+    let bezier = c.nurbs.any { n => n.kind == .Bezier }
+    let nurbs = c.nurbs.any { n => n.kind == .Nurbs }
+    let mode: curves.NormalMode = if c.twist_mode == .Minimum { .MinimumTwist } else { .ZUp }
+    out.offsets.push(0)
+    for i in 0..c.nurbs.len() {
+        let kind = c.nurbs[i].kind
+        out.types.push(match kind { .Poly => .Poly, .Bezier => .Bezier, .Nurbs => .Nurbs })
+        out.cyclic.push(c.nurbs[i].u.cyclic)
+        out.normal_mode.push(mode)
+        if bezier || nurbs { out.resolution.push(if kind == .Poly { 12 } else { c.nurbs[i].resolution_u.to_u32() }) }
+        if nurbs {
+            out.nurbs_order.push(if kind == .Nurbs { c.nurbs[i].order_u.to_u8() } else { 4 })
+            out.knots_mode.push(if kind == .Nurbs { knots_mode(c.nurbs[i].u) } else { .Normal })
+            if kind == .Nurbs && c.nurbs[i].u.custom {
+                for k in 0..c.nurbs[i].points_u + c.nurbs[i].order_u { out.custom_knots.push(c.nurbs[i].knots_u[k]) }
+            }
+        }
+        if kind == .Bezier {
+            for b in c.nurbs[i].bezier {
+                out.positions.push(b.co)
+                out.radius.push(b.radius)
+                out.tilt.push(b.tilt)
+                out.handle_left.push(b.left)
+                out.handle_right.push(b.right)
+                out.handle_type_left.push(handle_type(b.left_type))
+                out.handle_type_right.push(handle_type(b.right_type))
+                if nurbs { out.nurbs_weight.push(1.0) }
+            }
+        } else {
+            for k in 0..c.nurbs[i].points_u {
+                let p = c.nurbs[i].points[k]
+                out.positions.push(p.co)
+                out.radius.push(p.radius)
+                out.tilt.push(p.tilt)
+                if nurbs { out.nurbs_weight.push(if kind == .Nurbs { p.w } else { 1.0 }) }
+                if bezier {
+                    out.handle_left.push(curves.V3_ZERO)
+                    out.handle_right.push(curves.V3_ZERO)
+                    out.handle_type_left.push(.Free)
+                    out.handle_type_right.push(.Free)
+                }
+            }
+        }
+        out.offsets.push(out.positions.len().to_u32())
+    }
+    out
+}
