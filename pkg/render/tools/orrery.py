@@ -54,7 +54,7 @@ def run(commands, output):
     s.cycles.use_denoising = False
     s.cycles.use_adaptive_sampling = False
     s.cycles.sampling_pattern = "BLUE_NOISE"
-    s.cycles.blur_glossy = 0
+    s.cycles.blur_glossy = 1
     trees = {}
     for command in commands:
         op = command["op"]
