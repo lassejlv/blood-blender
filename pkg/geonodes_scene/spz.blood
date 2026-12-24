@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/io/spz/intern/{spz_header,spz_read,spz_read_common,spz_read_gzip,spz_read_ngsp}.cc.
+
+namespace geonodes_scene
+
+const SPZ_MAGIC: u32 = 0x5053_474e
+/// The largest file that is unpacked.
+const SPZ_LIMIT: u64 = 1 << 34
+/// `M_SQRT1_2`.
+const HALF_ROOT: f64 = 0.707_106_781_186_547_524_4
+const SPZ_NAMES: [str; 6] = ["positions", "alphas", "colors", "scales", "rotations", "spherical harmonics"]
+
+/// Reads compressed Gaussian splats, of version 2 and 3 in gzip or version 4 in zstd. The failure is what Blender
+/// reports; it is empty where Blender says nothing.
+pub fn read_spz(b: [u8]) -> Result<core.PointCloud, str> {
+    if b.len() < 4 { return .Err("SPZ Read: Error reading magic value from file") }
+    if u32_at(b, 0) == SPZ_MAGIC { return read_ngsp(b) }
+    if b[0] != 0x1f || b[1] != 0x8b { return .Err("SPZ Read: Unrecognized file format") }
+    let r: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(b, SPZ_LIMIT)
+    let .Ok(d) = r else { return .Err("SPZ Read: Error reading header from GZip stream") }
+    if d.len() < 16 { return .Err("SPZ Read: Error reading header from GZip stream") }
+    if header_error(d, 2, 3) is .Some(why) { return .Err(why) }
+    let (version, count, coefficients) = (u32_at(d, 4), u32_at(d, 8).to_u64(), harmonics(d[12]))
+    let sizes = part_sizes(version, count, coefficients)
+    let parts: Vec<Vec<u8>> = []
+    let from: u64 = 16
+    for n in sizes {
+        if from + n > d.len() { return .Err("") }
+        parts.push(d.view_of()[from..from + n].to_vec())
+        from += n
+    }
+    .Ok(splats(parts, version, d[13], count, coefficients))
+}
+
+priv fn read_ngsp(b: [u8]) -> Result<core.PointCloud, str> {
+    if b.len() < 32 { return .Err("SPZ Read: Error reading NGSP header") }
+    if header_error(b, 4, 4) is .Some(why) { return .Err(why) }
+    let (count, coefficients, streams, toc) = (u32_at(b, 8).to_u64(), harmonics(b[12]), b[15].to_u64(), u32_at(b, 16).to_u64())
+    if toc < 32 { return .Err("SPZ Read: TOC byte offset is less than the size of the header") }
+    if streams < 6 { return .Err("SPZ Read: Unexpected number of Zstd streams") }
+    let from = toc + 16 * streams
+    if from > b.len() { return .Err("") }
+    let sizes = part_sizes(4, count, coefficients)
+    let parts: Vec<Vec<u8>> = []
+    for i in 0u64..6 {
+        let packed = std.bytes.load_u64_le(b, toc + 16 * i)
+        let bad = "SPZ Read: Error reading ${SPZ_NAMES[i]}"
+        if sizes[i] == 0 { parts.push([]); from += packed; continue }
+        if packed > b.len() - from { return .Err(bad) }
+        let r: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(b[from..from + packed], SPZ_LIMIT)
+        let .Ok(d) = r else { return .Err(bad) }
+        if d.len() < sizes[i] { return .Err(bad) }
+        parts.push(d)
+        from += packed
+    }
+    .Ok(splats(parts, 4, b[13], count, coefficients))
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+
+/// Coefficients of each channel, without the first, up to this degree.
+priv fn harmonics(degree: u8) -> u64 { (degree.to_u64() + 1) * (degree.to_u64() + 1) - 1 }
+
+priv fn part_sizes(version: u32, count: u64, coefficients: u64) -> [u64; 6] {
+    [count * 9, count, count * 3, count * 3, count * (if version == 2 { 3 } else { 4 }), count * coefficients * 3]
+}
+
+priv fn header_error(b: [u8], low: u32, high: u32) -> Option<str> {
+    let (magic, version) = (u32_at(b, 0), u32_at(b, 4))
+    if magic != SPZ_MAGIC { return .Some("SPZ Read: Unexpected SPZ header magic") }
+    if version < low || version > high { return .Some("SPZ Read: Unsupported SPZ version $version") }
+    if u32_at(b, 8) > 0x7fff_ffff { return .Some("SPZ Read: Too many points") }
+    if b[12] > 4 { return .Some("SPZ Read: Unsupported SH degree ${b[12]}") }
+    if b[13] >= 24 { return .Some("SPZ Read: Unsupported number of position fractional bits ${b[13]}") }
+    .None
+}
+
+priv fn splats(parts: Vec<Vec<u8>>, version: u32, fraction: u8, count: u64, coefficients: u64) -> core.PointCloud {
+    let out = core.PointCloud { type: .GaussianSplat }
+    let step = 1.0 / (1u32 << fraction.to_u32()).to_f32()
+    let (base, scale, turn): (Vec<[f32; 4]>, Vec<math.Vec3>, Vec<math.Quat>) = ([], [], [])
+    for i in 0..count {
+        let p = [fixed(parts[0].view_of(), i * 9 + k * 3) * step for k in 0u64..3]
+        // The file has y up and z towards the viewer.
+        out.positions.push(math.Vec3 { x: p[0], y: -p[2], z: p[1] })
+        let c = [((parts[2][i * 3 + k].to_f32() / 255.0) - 0.5) * (1.0 / 0.15) for k in 0u64..3]
+        base.push([c[0], c[1], c[2], parts[1][i].to_f32() / 255.0])
+        let s = [std.f32.exp(parts[3][i * 3 + k].to_f32() / 16.0 - 10.0) for k in 0u64..3]
+        scale.push(math.Vec3 { x: s[0], y: s[1], z: s[2] })
+        turn.push(turned(if version == 2 { rotation_of_three(parts[4].view_of(), i * 3) } else { rotation_of_four(u32_at(parts[4].view_of(), i * 4)) }))
+    }
+    out.attributes.push(core.Attribute { name: "radiance:base", domain: .Point, data: .Float4(base) })
+    out.attributes.push(core.Attribute { name: "scale", domain: .Point, data: .FloatVector(scale) })
+    out.attributes.push(core.Attribute { name: "rotation", domain: .Point, data: .Quaternion(turn) })
+    let all: Vec<Vec<math.Vec3>> = [Vec.with_capacity(count) for _ in 0..coefficients]
+    for i in 0..count {
+        let one = [harmonic(parts[5].view_of(), (i * coefficients + k) * 3) for k in 0..coefficients]
+        turn_harmonics(mut one)
+        for k in 0..coefficients { all[k].push(one[k]) }
+    }
+    for k in 0..coefficients { let v = std.mem.take(mut all[k]); out.attributes.push(core.Attribute { name: "radiance:sh_$k", domain: .Point, data: .FloatVector(v) }) }
+    out
+}
+
+/// A 24-bit number with a sign.
+priv fn fixed(b: [u8], at: u64) -> f32 {
+    let x = b[at].to_i32() | b[at + 1].to_i32() << 8 | b[at + 2].to_i32() << 16
+    (if x >= 0x80_0000 { x - 0x100_0000 } else { x }).to_f32()
+}
+
+priv fn harmonic(b: [u8], at: u64) -> math.Vec3 {
+    math.Vec3 { x: (b[at].to_f32() - 128.0) / 128.0, y: (b[at + 1].to_f32() - 128.0) / 128.0, z: (b[at + 2].to_f32() - 128.0) / 128.0 }
+}
+
+priv fn rotation_of_three(b: [u8], at: u64) -> math.Quat {
+    let (x, y, z) = (b[at].to_f32() / 127.5 - 1.0, b[at + 1].to_f32() / 127.5 - 1.0, b[at + 2].to_f32() / 127.5 - 1.0)
+    math.Quat { w: std.num.max(0.0, 1.0 - (x * x + y * y + z * z)).sqrt(), x, y, z }
+}
+
+/// Three components of ten bits; two more bits say which one is left out, the largest.
+priv fn rotation_of_four(packed: u32) -> math.Quat {
+    let bits = packed
+    let largest = (bits >> 30).to_u64()
+    let q: [f32; 4] = [0.0; 4]
+    let rest: f32 = 0.0
+    for k in 0u64..4 {
+        let i = 3 - k
+        if i == largest { continue }
+        let sign: f64 = if bits >> 9 & 1 == 1 { -1.0 } else { 1.0 }
+        q[i] = (HALF_ROOT * (bits & 511).to_f64() / 511.0 * sign).to_f32()
+        rest += q[i] * q[i]
+        bits = bits >> 10
+    }
+    q[largest] = std.num.max(1.0 - rest, 0.0).sqrt()
+    math.Quat { w: q[3], x: q[0], y: q[1], z: q[2] }
+}
+
+/// A quarter turn about x, from y up to z up.
+priv fn turned(q: math.Quat) -> math.Quat {
+    let h = HALF_ROOT
+    math.Quat { w: (h * (q.w - q.x).to_f64()).to_f32(), x: (h * (q.x + q.w).to_f64()).to_f32(), y: (h * (q.y - q.z).to_f64()).to_f32(), z: (h * (q.z + q.y).to_f64()).to_f32() }
+}
+
+/// The same quarter turn for the bands of spherical harmonics, one after the other: `s` is what a band was.
+priv fn turn_harmonics(mut p: Vec<math.Vec3>) {
+    if p.len() >= 3 {
+        let s = p.clone()
+        p[0] = s[1]
+        p[1] = s[0].scale(-1.0)
+    }
+    if p.len() >= 8 {
+        let s = p.view_of()[3..8].to_vec()
+        let half = root(3.0) / 2.0
+        p[3] = s[3]
+        p[4] = s[1].scale(-1.0)
+        p[5] = two(s[2], -0.5, s[4], -half)
+        p[6] = s[0].scale(-1.0)
+        p[7] = two(s[2], -half, s[4], 0.5)
+    }
+    if p.len() >= 15 {
+        let s = p.view_of()[8..15].to_vec()
+        let (a, b, c) = (root(5.0 / 8.0), root(3.0 / 8.0), root(15.0) / 4.0)
+        p[8] = two(s[3], -a, s[5], b)
+        p[9] = s[1].scale(-1.0)
+        p[10] = two(s[3], -b, s[5], -a)
+        p[11] = two(s[0], a, s[2], b)
+        p[12] = two(s[4], -0.25, s[6], -c)
+        p[13] = two(s[0], -b, s[2], a)
+        p[14] = two(s[4], -c, s[6], 0.25)
+    }
+    if p.len() >= 24 {
+        let s = p.view_of()[15..24].to_vec()
+        let (a, b, c, d, f) = (root(14.0) / 4.0, root(2.0) / 4.0, root(7.0) / 4.0, root(5.0) / 4.0, root(35.0) / 8.0)
+        p[15] = two(s[5], -a, s[7], b)
+        p[16] = two(s[1], -0.75, s[3], c)
+        p[17] = two(s[5], -b, s[7], -a)
+        p[18] = two(s[1], c, s[3], 0.75)
+        p[19] = two(s[4], 3.0 / 8.0, s[6], d).add(s[8].scale(f))
+        p[20] = two(s[0], a, s[2], b)
+        p[21] = two(s[4], d, s[6], 0.5).add(s[8].scale(-c))
+        p[22] = two(s[0], -b, s[2], a)
+        p[23] = two(s[4], f, s[6], -c).add(s[8].scale(0.125))
+    }
+}
+
+priv fn root(x: f32) -> f32 { x.sqrt() }
+priv fn two(a: math.Vec3, x: f32, b: math.Vec3, y: f32) -> math.Vec3 { a.scale(x).add(b.scale(y)) }

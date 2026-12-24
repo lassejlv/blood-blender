@@ -30,6 +30,11 @@ def run(case, writer):
             return ([x for v in mesh.vertices for x in v.co],
                     [x for v in mesh.color_attributes["Paint"].data for x in v.color])
 
+        paint = bpy.context.tool_settings.sculpt
+        for settings in (paint.mesh_automasking_settings, paint.brush.mesh_automasking_settings):
+            if any(getattr(settings, name) for name in dir(settings) if name.startswith("use_automasking")):
+                raise RuntimeError("An earlier case left automasking on")
+
         props = dict(case["props"])
         if "deform_axis" in props:
             props["deform_axis"] = set(props["deform_axis"])

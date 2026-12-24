@@ -11,6 +11,9 @@ enum Msg {
     Pointer { area: u64, part: u64, event: ui.InputEvent },
     ViewCommand { area: u64, call: ops.Call },
     Sidebar(panels.Msg),
+    Brush(sculpt.Tool),
+    Radial(bool),
+    LinkedBone,
     Properties(panels.Msg),
     CloseEditor(ui.screen.WindowId),
     RefreshProject,
@@ -75,6 +78,11 @@ struct Desktop {
     subtract: bool = false,
     stroke: Vec<ui.view3d.MousePoint> = [],
     editing: bool = false,
+    kind: Kind = .Objects,
+    bones: Vec<ui.view3d.BoneShape> = [],
+    world: math.Mat4 = math.Mat4.IDENTITY,
+    paint: Paint = Paint {},
+    workspace_modes: Map<str, core.ObjectMode> = Map.new(),
     selection: u32 = 1,
     initialized: bool = false,
     dirty: bool = true
@@ -123,13 +131,19 @@ fn refresh(mut a: Desktop, c: ops.Context) {
     a.count = d.selected().len()
     let p = d.active()
     a.active = ""
+    a.object = core.Object {}
     a.editing = false
+    a.kind = .Objects
     a.selection = ui.view3d.select_mode(c)
     if d.main.objects.get(p) is .Some(o) {
         a.active = d.main.objects.name(p).to_owned()
         a.object = o.to_owned()
-        a.editing = o.mode is .Edit && o.data.kind is .Mesh
+        a.kind = kind_of(o)
+        a.editing = a.kind == .Mesh
     }
+    a.bones = if a.kind is .Bones | .Pose { ui.view3d.bone_shapes(c, p) } else { [] }
+    a.world = if a.kind == .Objects { math.Mat4.IDENTITY } else { c.graph.matrix_world(p) }
+    sync_paint(mut a, c)
     a.properties.sync_editor(c)
     a.sidebar.sync_sidebar(c)
     a.preferences.sync_editor(c)
@@ -203,7 +217,11 @@ fn execute(mut a: Desktop, mut s: ops.Session, call: ops.Call) needs { std.sys.F
         a.result.start = true
         return
     }
+    if a.kind is .Bones | .Pose { rig.set_view(mut s.context, math.Mat3.from_mat4(ui.view3d.current(s.context).view(s.context).matrices().view_inv)) }
     let out = s.run_with_files([call.clone()], "Window") catch { e => { a.status = "$e"; log_line(mut a, "${call.id}: $e"); return } }
+    if out.status is .Finished && (call.id == "workspace.activate" || call.id == "screen.workspace_cycle") {
+        workspace_mode(mut a, mut s)
+    }
     if out.status is .Finished { log_line(mut a, call.id) }
     for report in out.reports { a.status = report.text.clone(); log_line(mut a, report.text) }
     if out.status is .Finished { a.dirty = true }
@@ -235,6 +253,7 @@ fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.Input
     a.mouse = .Some(mouse)
     if a.transforming is .Some(_) { move_transform(mut a, mut s, e, mouse); return }
     if a.box_select { box_input(mut a, mut s, mouse, e); return }
+    if a.object.mode == .Sculpt && paint_input(mut a, mut s.context, mouse, e) { return }
     if a.circle || a.lasso || (e.kind is .Down { button: .Right, .. } && (e.mods.cmd || e.mods.ctrl)) {
         stroke_input(mut a, mut s, mouse, e)
         return
@@ -270,9 +289,10 @@ fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.Input
                 edge_action(mut a, mut s, id, e.mods.shift)
                 return
             }
+            if a.kind == .Bones && (e.mods.cmd || e.mods.ctrl) { pick_linked_bone(mut a, mut s, "armature.shortest_path_pick"); return }
             let px = (x * a.scale).to_u32()
             let py = std.f32.max(0.0, y * a.scale - 1.0).to_u32()
-            let hit: Option<u32> = if a.editing { .None } else { r.object_at(px, py)? }
+            let hit: Option<u32> = if a.kind != .Objects { .None } else { r.object_at(px, py)? }
             if hit is .Some(uid) { pick(mut a, mut s, uid, e.mods.shift) }
             else {
                 execute(mut a, mut s, ops.Call { id: "view3d.select", args: .Struct([
@@ -284,7 +304,7 @@ fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.Input
         .Down { button: .Right, .. } => {
             if e.mods.shift {
                 execute(mut a, mut s, ops.Call { id: "view3d.cursor3d", args: .Struct([("x", .Single(x)), ("y", .Single(y))]) })
-            } else { open_menu(mut a, s.registry, if a.editing { "Mesh" } else { "Object" }) }
+            } else { open_menu(mut a, s.registry, a.kind.menu()) }
         },
         .Move => if a.drag is .Some(d) {
             let (dx, dy, mods, rev) = (x - d.x, y - d.y, d.mods, d.reversed)
@@ -304,7 +324,15 @@ fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.Input
 }
 
 fn handle(mut a: Desktop, mut s: ops.Session, renderers: [viewport.Renderer], move msg: Msg) needs { viewport.gpu.Driver, std.sys.Fs } fails { viewport.gpu.Error } {
+    if a.paint.drag is .Some(_) || a.paint.radial is .Some(_) {
+        if msg is .Accept && a.paint.radial is .Some(_) { finish_paint(mut a, mut s.context, false); return }
+        if msg is .Escape | .Close { finish_paint(mut a, mut s.context, true) }
+        if !(msg is .Pointer { .. } | .Size { .. } | .Close) { return }
+    }
     match move msg {
+        .Brush(tool) => { a.paint.tool = tool; a.menu = ""; a.dirty = true },
+        .Radial(strength) => start_radial(mut a, mut s.context, strength),
+        .LinkedBone => pick_linked_bone(mut a, mut s, if a.kind == .Bones { "armature.select_linked_pick" } else { "pose.select_linked_pick" }),
         .Size { w, h, scale, left } => {
             if w < a.width || h < a.height { a.initialized = false }
             a.width = w; a.height = h; a.scale = scale
@@ -469,6 +497,15 @@ fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.
         a.menu = ""
         if handle_file(mut a, mut server.session, request) { return false }
     }
+    if a.paint.drag is .Some(_) {
+        if a.dirty {
+            patch_paint(mut a, mut cache, server.session.context)
+            draw_views(mut cache, a, server.session.context, mut runner)?
+            a.dirty = false
+            runner.invalidate_all()
+        }
+        return turn(mut runner, mut a)
+    }
     tick(mut a, mut server.session, std.sys.Clock.now())
     advance_render(mut a, mut cache, mut server.session, mut runner)
     if a.sidebar.clipboard != "" { a.properties.clipboard = std.mem.take(mut a.sidebar.clipboard) }
@@ -559,7 +596,7 @@ fn launch(mut s: mcp.Server) -> i32 needs { ui.WindowHost, ui.LinuxGpuHost, ui.M
     defer socket.close()
     runner.set_idle_wait_ms(32)
     loop {
-        socket.poll(mut s)
+        if a.paint.drag is .None { socket.poll(mut s) }
         if !display(mut a, mut s, mut runner, mut cache)? { break }
     }
     0
