@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports editors/animation/anim_channels_edit.cc and space_graph/graph_edit.cc.
+namespace anim_edit
+
+priv enum ChannelEdit {
+    Setting(ChannelSettingType, ChannelSettingMode), Select(ChannelsSelectAllAction),
+    Group(str), Ungroup, Move(ChannelsMoveDirection), Expand(bool, bool), Delete,
+    CleanEmpty, Enable, Bake(ChannelsBake), Hide(bool), Reveal(bool),
+}
+
+priv fn channel_edit(mut c: ops.Context, op: ChannelEdit) -> ops.Status fails { ops.Error } {
+    if op is .CleanEmpty {
+        for id in c.doc.selected() {
+            let data = c.doc.main.id(id).animation_data
+            let empty = if c.doc.main.actions.get(data.action) is .Some(a) && a.data.bag(data.action_slot_handle) is .Some(b) { b.curves.is_empty() } else { true }
+            if empty && data.drivers.is_empty() && !data.nla_tracks.any({ t => !t.strips.is_empty() }) {
+                if !data.action.is_none() || !data.nla_tracks.is_empty() { c.doc.main.set_animation(id, core.AnimData {}) }
+            }
+        }
+        return .Finished
+    }
+    let scene = c.doc.active_scene()
+    let range = [scene.frame_start, scene.frame_end]
+    let slots = edit_slots(c.doc)
+    if slots.is_empty() { return .Cancelled }
+    for (action, slot) in slots {
+        let a = c.doc.main.actions.edit(action)
+        if op is .Expand(on, all) && a[0].data.slot_index(slot) is .Some(i) {
+            if all || a[0].data.slots[i].selected { a[0].data.slots[i].expanded = on }
+        }
+        for layer in mut a[0].data.layers {
+            for strip in mut layer.strips {
+                for b in mut strip.bags {
+                    if b.slot == slot { change_channels(mut b, op, range)? }
+                }
+            }
+        }
+    }
+    .Finished
+}
+
+priv fn setting(old: bool, mode: ChannelSettingMode, any: bool) -> bool {
+    match mode { .Enable => true, .Disable => false, .Toggle => !any, .Invert => !old }
+}
+
+priv fn selected_channel(old: bool, action: ChannelsSelectAllAction, any: bool) -> bool {
+    match action { .Select => true, .Deselect => false, .Toggle => !any, .Invert => !old }
+}
+
+priv fn change_channels(mut b: anim.Channelbag, op: ChannelEdit, range: [i32; 2]) fails { ops.Error } {
+    match op {
+        .Select(action) => {
+            let any = b.curves.any({ f => f.selected }) || b.groups.any({ g => g.selected })
+            for f in mut b.curves {
+                f.selected = selected_channel(f.selected, action, any)
+                if !f.selected { f.active = false }
+            }
+            for g in mut b.groups {
+                g.selected = selected_channel(g.selected, action, any)
+                if !g.selected { g.active = false }
+            }
+        },
+        .Setting(kind, mode) => {
+            let mute = kind == .Mute
+            let any = b.curves.any({ f => f.selected && if mute { f.mute } else { f.lock } })
+            for g in mut b.groups {
+                if !g.selected { continue }
+                if mute { g.mute = setting(g.mute, mode, any) } else { g.lock = setting(g.lock, mode, any) }
+            }
+            for i in 0..b.curves.len() {
+                let group = b.group_of(i)
+                if !b.curves[i].selected && !(group is .Some(g) && b.groups[g].selected) { continue }
+                if mute { b.curves[i].mute = setting(b.curves[i].mute, mode, any) }
+                else { b.curves[i].lock = setting(b.curves[i].lock, mode, any) }
+            }
+        },
+        .Enable => { for f in mut b.curves { f.disabled = false } },
+        .Expand(on, all) => { for g in mut b.groups { if all || g.selected { g.expanded = on } } },
+        .Group(_) | .Ungroup => {
+            let group = if op is .Group(name) {
+                anim.unique_name(if name.is_empty() { "Group" } else { name.clone() }, ".", [g.name.clone() for g in b.groups])
+            } else { "" }
+            let selected = [(f.path.clone(), f.index) for f in b.curves if f.selected]
+            for (path, index) in selected {
+                let .Some(i) = b.find(path, index) else { continue }
+                if group.is_empty() { let _ = b.ungroup(i) } else { let _ = b.assign_group(i, group) }
+            }
+        },
+        .Move(direction) => move_channels(mut b, direction),
+        .Delete => {
+            let i = b.curves.len()
+            while i > 0 {
+                i -= 1
+                if b.curves[i].lock || b.group_of(i) is .Some(g) && b.groups[g].lock { continue }
+                if b.curves[i].selected || b.group_of(i) is .Some(g) && b.groups[g].selected { let _ = b.take_curve(i) }
+            }
+        },
+        .Hide(invert) => {
+            for f in mut b.curves {
+                if f.selected != invert { f.visible = false; f.selected = false; f.active = false }
+            }
+        },
+        .Reveal(select) => {
+            for f in mut b.curves {
+                if !f.visible { f.visible = true; f.selected = select }
+            }
+        },
+        .Bake(settings) => {
+            if !settings.use_scene_range && settings.range.len() != 2 { fail .Failed("Provide start and end frames") }
+            let frames = if settings.use_scene_range { range } else { [settings.range[0], settings.range[1]] }
+            let span = frames[1].to_i64() - frames[0].to_i64()
+            if span < 0 || span > 2097148 || settings.step < 0.01 || span.to_f32() / settings.step > 16777216.0 {
+                fail .Failed("Choose a valid range with no more than 16 million samples per channel")
+            }
+            for f in mut b.curves { if f.selected && !f.lock && !f.keys.is_empty() { bake_channel(mut f, settings, frames) } }
+        },
+        .CleanEmpty => {},
+    }
+}
+
+priv fn move_channels(mut b: anim.Channelbag, direction: ChannelsMoveDirection) {
+    let up = direction is .Top | .Up
+    let step = direction is .Up | .Down
+    let n = b.curves.len()
+    for offset in 0..n {
+        let i = if up { offset } else { n - offset - 1 }
+        if !b.curves[i].selected { continue }
+        let group = b.group_of(i)
+        if group is .Some(g) && b.groups[g].selected { continue }
+        let j = i
+        while if up { j > 0 } else { j + 1 < n } {
+            let next = if up { j - 1 } else { j + 1 }
+            if b.group_of(next) != group || b.curves[next].selected { break }
+            b.curves.swap(j, next)
+            if step { break }
+            j = next
+        }
+    }
+}
+
+priv fn bake_channel(mut f: anim.Fcurve, settings: ChannelsBake, range: [i32; 2]) {
+    let index = anim.find_key(f.keys, range[1].to_f32(), anim.SAME_FRAME).0
+    let following = f.keys[std.num.min(index, f.keys.len() - 1)].interp
+    let muted = [m.mute for m in f.modifiers]
+    if !settings.bake_modifiers { for m in mut f.modifiers { m.mute = true } }
+    f.bake(range[0], range[1], settings.step, if settings.remove_outside_range { .All } else { .InRange }, anim.KeySettings {})
+    if settings.bake_modifiers { f.modifiers.clear() }
+    else { for i in 0..muted.len() { f.modifiers[i].mute = muted[i] } }
+    for i in 0..f.keys.len() {
+        if f.keys[i].co[0] < range[0].to_f32() { continue }
+        if f.keys[i].co[0] > range[1].to_f32() {
+            if i > 0 { f.keys[i - 1].interp = following }
+            break
+        }
+        f.keys[i].interp = match settings.interpolation_type { .Bezier => .Bezier, .Lin => .Linear, .Const => .Constant }
+    }
+}

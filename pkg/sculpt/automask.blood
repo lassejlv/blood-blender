@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/sculpt_{automasking,ops,mask_init}.cc
+namespace sculpt
+
+@derive(Copy, core.Rna, std.Default)
+pub struct Automasking {
+    boundary_edges: bool = false, boundary_face_sets: bool = false,
+    propagation_steps: i32 = 1, cavity_factor: f32 = 0.5,
+    cavity_blur_steps: i32 = 0, cavity_inverted: bool = false,
+}
+
+pub fn set_automasking(mut c: ops.Context, source: SettingsSource, p: Automasking) {
+    let key = if source == .Brush { "sculpt.brush.automask" } else { "sculpt.scene.automask" }
+    c.editor.values.retain { e => e.0 != key }
+    c.editor.values.push((key.clone(), core.read_all(p, std.u64.MAX)))
+}
+
+priv fn automasking(c: ops.Context, source: SettingsSource) -> Automasking {
+    let key = if source == .Brush { "sculpt.brush.automask" } else { "sculpt.scene.automask" }
+    for item in c.editor.values {
+        if item.0 == key { return core.from_value<Automasking>(item.1) ?? Automasking {} }
+    }
+    Automasking { cavity_factor: if source == .Brush { 1.0 } else { 0.5 } }
+}
+
+priv fn blend_mask(old: f32, value: f32, mode: MaskMix, factor: f32) -> f32 {
+    let mixed = match mode {
+        .Mix => value, .Multiply => old * value, .Divide => if value > 1.0e-5 { old / value } else { 0.0 },
+        .Add => old + value, .Subtract => old - value,
+    }
+    old + (unit(mixed) - old) * factor
+}
+
+priv fn boundary_weights(m: core.Mesh, s: Surface, face_sets: bool, steps: u64, mut weights: Vec<f32>) {
+    let distances = Vec.filled(m.verts_num(), std.u64.MAX)
+    let queue: Vec<u32> = []
+    for v in 0..m.verts_num() {
+        let boundary = if face_sets { set_boundary(m, s.faces.span(), v) } else { s.boundary[v] }
+        if boundary { distances[v] = 0; queue.push(v.to_u32()) }
+    }
+    let ids: Vec<u32> = []
+    let next: u64 = 0
+    while next < queue.len() {
+        let id = queue[next]
+        next += 1
+        let v = id.to_u64()
+        let depth = distances[v]
+        let factor = 1.0 - depth.to_f32() / steps.to_f32()
+        weights[v] *= 1.0 - factor * factor
+        if depth + 1 >= steps { continue }
+        mask_neighbors(m, s.faces.span(), id, mut ids)
+        for other in ids {
+            if distances[other.to_u64()] != std.u64.MAX { continue }
+            distances[other.to_u64()] = depth + 1
+            queue.push(other)
+        }
+    }
+}
+
+priv fn apply_boundary(mut m: core.Mesh, cfg: Automasking, p: MaskFromBoundary) {
+    let s = Surface.build(m)
+    let steps = std.num.max(1, cfg.propagation_steps).to_u64()
+    let weights = Vec.filled(m.verts_num(), 1.0f32)
+    if cfg.boundary_edges { boundary_weights(m, s, false, steps, mut weights) }
+    if cfg.boundary_face_sets { boundary_weights(m, s, true, steps, mut weights) }
+    let masks = m.take<f32>(".sculpt_mask", .Point)
+    for v in 0..masks.len() {
+        if !hidden(m, v) { masks[v] = blend_mask(masks[v], 1.0 - weights[v], p.mix_mode, p.mix_factor) }
+    }
+    m.put(".sculpt_mask", .Point, move masks)
+}
+
+priv fn mask_from_boundary(mut c: ops.Context, p: MaskFromBoundary) -> ops.Status {
+    let cfg = if p.settings_source == .Operator {
+        Automasking { boundary_edges: p.boundary_mode == .Mesh, boundary_face_sets: p.boundary_mode == .FaceSets, propagation_steps: p.propagation_steps }
+    } else { automasking(c, p.settings_source) }
+    if !cfg.boundary_edges && !cfg.boundary_face_sets { return .Cancelled }
+    let m = edit_attributes(mut c)
+    apply_boundary(mut m[0], cfg, p)
+    .Finished
+}
+
+struct Frontier { queue: Vec<u32> = [], seen: Vec<u64>, neighbors: Vec<u32> = [] }
+
+priv fn cavity(m: core.Mesh, s: Surface, v: u64, cfg: Automasking, mut work: Frontier) -> f32 {
+    work.queue.clear()
+    work.queue.push(v.to_u32())
+    work.seen[v] = v
+    let inner = math.Vec3.ZERO
+    let all = math.Vec3.ZERO
+    let normal = math.Vec3.ZERO
+    let dist: f32 = 0.0
+    let start: u64 = 0
+    let count: u64 = 0
+    let steps = std.num.clamp(cfg.cavity_blur_steps, 0, 25).to_u64() + 1
+    for depth in 0..steps + 1 {
+        let end = work.queue.len()
+        if start == end { break }
+        for i in start..end {
+            let id = work.queue[i]
+            let n = id.to_u64()
+            let co = m.positions[n]
+            all = geom.add3(all, co)
+            dist += geom.dist3(co, m.positions[v])
+            if depth >= steps { continue }
+            inner = geom.add3(inner, co)
+            normal = geom.add3(normal, s.normals[n])
+            count += 1
+            mask_neighbors(m, s.faces.span(), id, mut work.neighbors)
+            for j in work.neighbors {
+                if work.seen[j.to_u64()] == v { continue }
+                work.seen[j.to_u64()] = v
+                work.queue.push(j)
+            }
+        }
+        start = end
+    }
+    let total = work.queue.len().to_f32()
+    let vec = geom.sub3(geom.mul3(all, 1.0 / total), geom.mul3(inner, 1.0 / count.to_f32()))
+    normal = geom.normalize_div3(normal)
+    if normal == math.Vec3.ZERO { normal = s.normals[v] }
+    let value = if dist > 0.0 { geom.dot3(vec, normal) / (dist / total) } else { 0.0 }
+    let raw = unit(value * cfg.cavity_factor * 25.0 + 0.5)
+    if cfg.cavity_inverted { raw } else { 1.0 - raw }
+}
+
+priv fn apply_cavity(mut m: core.Mesh, cfg: Automasking, p: MaskFromCavity) {
+    let s = Surface.build(m)
+    let work = Frontier { seen: Vec.filled(m.verts_num(), std.u64.MAX) }
+    let masks = m.take<f32>(".sculpt_mask", .Point)
+    for v in 0..m.verts_num() {
+        if hidden(m, v) { continue }
+        let value = cavity(m, s, v, cfg, mut work)
+        masks[v] = blend_mask(masks[v], value, p.mix_mode, p.mix_factor)
+    }
+    m.put(".sculpt_mask", .Point, move masks)
+}
+
+priv fn mask_from_cavity(mut c: ops.Context, p: MaskFromCavity) -> ops.Status {
+    let cfg = if p.settings_source == .Operator {
+        Automasking { cavity_factor: p.factor, cavity_blur_steps: p.blur_steps, cavity_inverted: p.invert }
+    } else { automasking(c, p.settings_source) }
+    let m = edit_attributes(mut c)
+    apply_cavity(mut m[0], cfg, p)
+    .Finished
+}
+
+priv fn initialize_mask(mut m: core.Mesh, p: MaskInit) {
+    let src = m.take<f32>(".sculpt_mask", .Point)
+    let faces = geom.build_vert_to_face_map(m.face_offsets, m.corner_verts, m.verts_num())
+    let islands = geom.DisjointSet.new(m.verts_num())
+    let groups: Map<i32, u32> = Map.new()
+    if p.mode == .RandomPerLoosePart {
+        for e in m.edges { let _ = islands.join(e[0].to_i32(), e[1].to_i32()) }
+    }
+    for v in 0..m.verts_num() {
+        let key = v.to_u32()
+        if p.mode == .RandomPerLoosePart {
+            let root = islands.find_root(v.to_i32())
+            let count = groups.len().to_u32()
+            let at = groups.ensure(root, count)
+            key = groups.values_view()[at]
+        } else if p.mode == .RandomPerFaceSet {
+            key = 1
+            for f in faces.span().group(v) { key = std.num.max(key, int_at(m, ".sculpt_face_set", f.to_u64()).to_u32()) }
+        }
+        if !hidden(m, v) { src[v] = geom.noise.hash_to_float_2d(key.wrapping_add(p.seed), 0) }
+    }
+    m.put(".sculpt_mask", .Point, move src)
+}
+
+priv fn mask_init(mut c: ops.Context, p: MaskInit) -> ops.Status {
+    let m = edit_attributes(mut c)
+    initialize_mask(mut m[0], p)
+    .Finished
+}
+
+priv fn mask_delta(colors: [math.Vec4], point: u64, v: u64) -> f32 {
+    geom.dist3(colors[v].truncate(), colors[point].truncate()) / 1.73205080757
+}
+
+priv fn color_mask(mut m: core.Mesh, point: u64, p: MaskByColor) fails { ops.Error } {
+    let data = colors_of(m)?
+    let masks = m.take<f32>(".sculpt_mask", .Point)
+    let active = Vec.filled(m.verts_num(), !p.contiguous)
+    if p.contiguous {
+        let faces = geom.build_vert_to_face_map(m.face_offsets, m.corner_verts, m.verts_num())
+        let queue: Vec<u32> = [point.to_u32()]
+        let neighbors: Vec<u32> = []
+        active[point] = true
+        while queue.try_pop() is .Some(id) {
+            mask_neighbors(m, faces.span(), id, mut neighbors)
+            for v in neighbors {
+                if active[v.to_u64()] || mask_delta(data.colors, point, v.to_u64()) > p.threshold { continue }
+                active[v.to_u64()] = true
+                queue.push(v)
+            }
+        }
+    }
+    for v in 0..masks.len() {
+        if hidden(m, v) { continue }
+        let value = if active[v] { unit((p.threshold - mask_delta(data.colors, point, v)) / 0.25) } else { 0.0 }
+        if p.invert { value = 1.0 - value }
+        if p.preserve_previous_mask {
+            value = if p.invert { geom.fmin(value, masks[v]) } else { geom.fmax(value, masks[v]) }
+        }
+        masks[v] = value
+    }
+    m.put(".sculpt_mask", .Point, move masks)
+}
+
+priv fn mask_by_color(mut c: ops.Context, p: MaskByColor) -> ops.Status fails { ops.Error } {
+    let m = edit_attributes(mut c)
+    let .Some(hit) = sample_hit(m[0], p.projection, geom.v2(p.location[0].to_f32(), p.location[1].to_f32())) else { return .Cancelled }
+    color_mask(mut m[0], hit.vert, p)?
+    .Finished
+}
