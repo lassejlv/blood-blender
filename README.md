@@ -11,7 +11,7 @@ One cube with a Subdivision Surface and an Array modifier.
 A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
 
 <!-- status: written by tools/parity/parity readme -->
-**599 of 4,156 features done (14.4%)**, counted on 24 December 2026.
+**667 of 4,156 features done (16.0%)**, counted on 24 December 2026.
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
@@ -19,20 +19,22 @@ A feature counts as done when its result matches the real Blender 5.3.1 on the s
 | Function nodes | 51 | 54 | 94.4% |
 | Modifiers | 40 | 49 | 81.6% |
 | Object | 157 | 270 | 58.1% |
+| Mesh | 71 | 162 | 43.8% |
+| Shader nodes | 43 | 101 | 42.6% |
+| Constraint | 19 | 47 | 40.4% |
 | Shared nodes | 6 | 15 | 40.0% |
-| Shader nodes | 39 | 101 | 38.6% |
 | Geometry | 8 | 21 | 38.1% |
-| Mesh | 59 | 162 | 36.4% |
 | UV | 13 | 53 | 24.5% |
-| 3D view | 15 | 71 | 21.1% |
+| 3D view | 17 | 71 | 23.9% |
+| Physics | 22 | 114 | 19.3% |
 | Geometry nodes | 47 | 279 | 16.8% |
 | Render | 21 | 140 | 15.0% |
-| Interface | 51 | 357 | 14.3% |
+| Interface | 52 | 357 | 14.6% |
 | Render settings | 53 | 470 | 11.3% |
-| Animation | 9 | 230 | 3.9% |
+| Animation | 17 | 230 | 7.4% |
 
 <details>
-<summary>18 areas with nothing done yet</summary>
+<summary>16 areas with nothing done yet</summary>
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
@@ -42,7 +44,6 @@ A feature counts as done when its result matches the real Blender 5.3.1 on the s
 | Files and assets | 0 | 138 | 0.0% |
 | Tools | 0 | 131 | 0.0% |
 | Tracking and masks | 0 | 124 | 0.0% |
-| Physics | 0 | 114 | 0.0% |
 | Curve | 0 | 107 | 0.0% |
 | Armature | 0 | 106 | 0.0% |
 | Node editor | 0 | 103 | 0.0% |
@@ -51,7 +52,6 @@ A feature counts as done when its result matches the real Blender 5.3.1 on the s
 | Formats | 0 | 86 | 0.0% |
 | Python | 0 | 57 | 0.0% |
 | Image editor | 0 | 49 | 0.0% |
-| Constraint | 0 | 47 | 0.0% |
 | Editors | 0 | 46 | 0.0% |
 | Texture nodes | 0 | 45 | 0.0% |
 
