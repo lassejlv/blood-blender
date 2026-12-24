@@ -37,6 +37,27 @@ holds one position snapshot for the stroke, not one per pointer event. Use
 `.Plane` for Flatten, `.Smooth` for Shift, `.Invert` in `mode` for Ctrl. Clay
 Strips uses a plane offset (e.g. `0.25`); both plane tools need motion.
 
+For ordinary solid meshes, use `renderer.patch_surface(mut view_mesh,
+mesh.positions, surface.normals, surface.face_normals, surface.faces.span(),
+surface.updated)` before drawing. Bump the geometry revision when the stroke
+ends, when patching fails or when `surface.topology_changed` is true.
+
+`sculpt.dynamic_topology_toggle` triangulates the active mesh. Re-run `prepare`
+after toggling. `resolution` in `Settings` and `sculpt.detail_flood_fill` is
+edges per object-space unit. Dyntopo strokes take a full undo snapshot and
+rebuild the spatial index on connectivity changes. Splitting and collapsing
+currently convert a complete BMesh, so they do not have the fixed-topology
+benchmark's latency. A flood is bounded to 24 passes and 250,000 changes.
+For a voxel remesh use the registered `object.voxel_remesh` in Sculpt Mode.
+
+With an active Multires modifier, the joined grid mesh in `surface.grid`
+is the preview target instead of the coarse mesh. `finish` reshapes the
+stored displacement grids only on release. Read `surface.grid.positions`
+when `surface.limit` is nonempty. The Displacement Eraser and Smear brushes
+require a sculpt level. Mask painting and persistent Layer on the grid
+are not supported; mask the base first. Multires and dynamic topology are
+mutually exclusive.
+
 ## Recorded dabs
 
 The operator accepts **already spaced** samples, just as Blender's exec path

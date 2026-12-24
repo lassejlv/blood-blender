@@ -11,45 +11,45 @@ One cube with a Subdivision Surface and an Array modifier.
 A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
 
 <!-- status: written by tools/parity/parity readme -->
-**996 of 4,156 features done (24.0%)**, counted on 24 December 2026.
+**1,203 of 4,156 features done (28.9%)**, counted on 24 December 2026.
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
 | Function nodes | 53 | 54 | 98.1% |
 | Transform | 30 | 31 | 96.8% |
+| Physics | 103 | 114 | 90.4% |
 | Modifiers | 44 | 49 | 89.8% |
 | Shared nodes | 13 | 15 | 86.7% |
-| Object | 177 | 270 | 65.6% |
-| Mesh | 105 | 162 | 64.8% |
+| Mesh | 115 | 162 | 71.0% |
+| Animation | 157 | 230 | 68.3% |
+| Object | 184 | 270 | 68.1% |
+| Geometry nodes | 153 | 279 | 54.8% |
 | 3D view | 36 | 71 | 50.7% |
 | Shader nodes | 51 | 101 | 50.5% |
-| Geometry nodes | 132 | 279 | 47.3% |
-| Animation | 102 | 230 | 44.3% |
-| Physics | 49 | 114 | 43.0% |
 | Constraint | 19 | 47 | 40.4% |
 | Geometry | 8 | 21 | 38.1% |
 | UV | 13 | 53 | 24.5% |
-| Interface | 63 | 357 | 17.6% |
-| Render settings | 79 | 470 | 16.8% |
+| Interface | 77 | 357 | 21.6% |
+| Render settings | 89 | 470 | 18.9% |
 | Render | 22 | 140 | 15.7% |
+| Paint and sculpt | 20 | 181 | 11.0% |
+| Curve | 11 | 107 | 10.3% |
+| Files and assets | 4 | 138 | 2.9% |
+| Formats | 1 | 86 | 1.2% |
 
 <details>
-<summary>16 areas with nothing done yet</summary>
+<summary>12 areas with nothing done yet</summary>
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
 | Grease pencil | 0 | 185 | 0.0% |
-| Paint and sculpt | 0 | 181 | 0.0% |
 | Sequencer | 0 | 149 | 0.0% |
-| Files and assets | 0 | 138 | 0.0% |
 | Tools | 0 | 131 | 0.0% |
 | Tracking and masks | 0 | 124 | 0.0% |
-| Curve | 0 | 107 | 0.0% |
 | Armature | 0 | 106 | 0.0% |
 | Node editor | 0 | 103 | 0.0% |
 | Add-ons | 0 | 99 | 0.0% |
 | Compositor nodes | 0 | 86 | 0.0% |
-| Formats | 0 | 86 | 0.0% |
 | Python | 0 | 57 | 0.0% |
 | Image editor | 0 | 49 | 0.0% |
 | Editors | 0 | 46 | 0.0% |
@@ -61,7 +61,7 @@ A feature counts as done when its result matches the real Blender 5.3.1 on the s
 What you can do today:
 
 - **In the window:** turn, move and zoom the view, select objects, move, rotate and scale them, add meshes, search all operators with F3, undo, scrub the timeline, and split, resize and switch the editors.
-- **From the command line, or with an agent over MCP:** all operators there are so far. They add and edit meshes, select, move and rotate, stack modifiers, and render with a port of Cycles that runs on the processor.
+- **From the command line, or with an agent over MCP:** all operators there are so far. They add and edit meshes, select, move and rotate, stack modifiers, and render with a port of Cycles that runs on the processor. An agent can also look at the scene, from the camera or any side.
 - **Files:** open and save .blend files of Blender 5.0 and later, not from the window yet. What this program has no place for stays in the file.
 
 What is missing: sculpting, painting, UV editing, the node editors, playing an animation, simulations, compositing, video editing and Python scripts. For some of these the calculations are ported and wait for their operators.
