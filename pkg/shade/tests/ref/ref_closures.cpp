@@ -393,6 +393,63 @@ static void huang_node(ClosureRef &r)
   }
 }
 
+/* The light Huang's model gives back, by integrating the value and by sampling: they differ, so
+ * the port has to differ alike. Mean and standard error of each. */
+static void huang_energy(ClosureRef &r)
+{
+  Table t("hair_huang_energy");
+  const float3 n = make_float3(0.0f, 0.6f, 0.8f);
+  for (int i = 0; i < 24; i++) {
+    const float3 wi = normalize(i & 1 ? make_float3(-0.9659f, 0.1553f, 0.2071f) :
+                                        make_float3(0.4226f, 0.5438f, 0.7250f));
+    HuangHairExtra extra;
+    HuangHairBSDF b;
+    memset((void *)&extra, 0, sizeof(extra));
+    memset((void *)&b, 0, sizeof(b));
+    b.extra = &extra;
+    extra.R = extra.TT = extra.TRT = 1.0f;
+    extra.pixel_coverage = i & 16 ? 0.3f : 1.0f;
+    const float sigma = i & 8 ? 1.0f : 0.0f;
+    b.sigma = make_float3(sigma);
+    b.roughness = i & 2 ? 0.6f : 0.3f;
+    b.tilt = 0.03f;
+    b.eta = 1.55f;
+    b.aspect_ratio = i & 4 ? 0.6f : 1.0f;
+    b.N = n;
+    b.weight = one_spectrum();
+    auto sd = r.surface(n, n, wi);
+    sd->type = PRIMITIVE_CURVE_RIBBON;
+    sd->v = 0.2f;
+    sd->dPdu = make_float3(1.0f, 0.0f, 0.0f);
+    sd->num_closure = 1;
+    sd->lcg_state = 5;
+    t << wi << n << b.sigma.x << b.roughness << b.tilt << b.eta << b.aspect_ratio << sd->v;
+    t << extra.pixel_coverage;
+    bsdf_hair_huang_setup(sd.get(), &b, 0);
+    double sum[2] = {}, sum2[2] = {};
+    const int count = 400000;
+    for (int j = 0; j < count; j++) {
+      float pdf;
+      const float x = average(bsdf_hair_huang_eval(r.kg, sd.get(), SC(b), r.sphere(), &pdf)) *
+                      M_4PI_F;
+      sum[0] += x;
+      sum2[0] += double(x) * x;
+      Result s;
+      const float3 rand = r.cube();
+      if (bsdf_hair_huang_sample(r.kg, SC(b), sd.get(), rand, &s.f, &s.wo, &s.pdf, &s.rough)) {
+        const float y = average(s.f) / s.pdf;
+        sum[1] += y;
+        sum2[1] += double(y) * y;
+      }
+    }
+    for (int k = 0; k < 2; k++) {
+      const double mean = sum[k] / count;
+      t << float(mean) << float(sqrt((sum2[k] / count - mean * mean) / count));
+    }
+    t.end_row();
+  }
+}
+
 static void subsurface(ClosureRef &r)
 {
   Table t("bssrdf");
@@ -589,4 +646,5 @@ int main()
   subsurface(r);
   phase(r);
   volume_nodes(r);
+  huang_energy(r);
 }
