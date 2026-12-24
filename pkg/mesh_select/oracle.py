@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Runs a selection operator in edit mode in the real Blender.
+
+A case has what the operator driver of tools/parity takes, and also: hide (as select), history (a
+list of ["verts", index], oldest first), active_face, times (how often to run the operator), and
+others: more objects in edit mode, each with mesh, select, hide, history, active_face and matrix.
+"""
+import bmesh
+import bpy
+
+import drivers
+import items
+
+KINDS = ("verts", "edges", "faces")
+DOMAINS = ("point", "edge", "face")
+
+
+def add(name, spec):
+    me = items.make_mesh(spec["mesh"], name)
+    ob = drivers.add_object(name, me)
+    if "matrix" in spec:
+        ob.matrix_world = drivers.matrix(spec["matrix"])
+    for key, elems in zip(KINDS, (me.vertices, me.edges, me.polygons)):
+        elems.foreach_set("select", [False] * len(elems))
+    for key, elems in zip(KINDS, (me.vertices, me.edges, me.polygons)):
+        for i in spec.get("select", {}).get(key, ()):
+            elems[i].select = True
+        for i in spec.get("hide", {}).get(key, ()):
+            elems[i].hide = True
+    for group, weights in spec.get("groups", {}).items():
+        g = ob.vertex_groups.new(name=group)
+        for i, x in weights:
+            g.add([i], x, "REPLACE")
+    if "active_attribute" in spec:
+        me.attributes.active = me.attributes[spec["active_attribute"]]
+    ob.select_set(True)
+    return ob
+
+
+def state(ob):
+    """Everything an operator that selects can change."""
+    bm = bmesh.from_edit_mesh(ob.data)
+    seqs = [bm.verts, bm.edges, bm.faces]
+    for s in seqs:
+        s.index_update()
+    kind = {bmesh.types.BMVert: 0, bmesh.types.BMEdge: 1, bmesh.types.BMFace: 2}
+    return {
+        "select": [[e.select for e in s] for s in seqs], "hide": [[e.hide for e in s] for s in seqs],
+        "history": [x for e in bm.select_history for x in (kind[type(e)], e.index)],
+        "active": [bm.faces.active.index if bm.faces.active else -1],
+        "co": [x for v in bm.verts for x in v.co],
+        "marks": [[e.seam for e in bm.edges], [e.smooth for e in bm.edges]],
+    }
+
+
+def run(case, w):
+    specs = [case, *case.get("others", ())]
+    obs = [add("subject" if i == 0 else "other %d" % i, s) for i, s in enumerate(specs)]
+    bpy.context.view_layer.objects.active = obs[0]
+    mode = [k in case["select"] for k in KINDS]
+    module, name = case["feature"].split(".")[1:]
+    with drivers.window_override():
+        bpy.context.tool_settings.mesh_select_mode = mode
+        bpy.ops.object.mode_set(mode="EDIT")
+        for ob, spec in zip(obs, specs):
+            bm = bmesh.from_edit_mesh(ob.data)
+            for s in (bm.verts, bm.edges, bm.faces):
+                s.ensure_lookup_table()
+            for key, i in spec.get("history", ()):
+                bm.select_history.add(getattr(bm, key)[i])
+            # A mesh made by a script starts with its first face active.
+            bm.faces.active = bm.faces[spec["active_face"]] if "active_face" in spec else None
+        before = [state(ob) for ob in obs], mode
+        props = {k: set(v) if isinstance(v, list) and (not v or isinstance(v[0], str)) else v for k, v in case.get("props", {}).items()}
+        for _ in range(case.get("times", 1)):
+            result = getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **props)
+            if "FINISHED" not in result:
+                raise RuntimeError("the operator answered %s" % sorted(result))
+        after = [state(ob) for ob in obs], list(bpy.context.tool_settings.mesh_select_mode)
+        bpy.ops.object.mode_set(mode="OBJECT")
+    out = {"mode": items.values(after[1], w, 3)}
+    for ob, s in zip(obs, after[0]):
+        out[ob.name] = items.mesh(ob.data, w, case.get("attributes", []))
+        for flag in ("select", "hide"):
+            for key, domain, on in zip(KINDS, DOMAINS, s[flag]):
+                out[ob.name]["attributes"]["%s_%s" % (flag, key)] = {"domain": domain, "size": 1, "data": w.array(on, "u8")}
+        out[ob.name + " history"] = items.values(s["history"], w, 2)
+        out[ob.name + " active face"] = items.values(s["active"], w)
+    return {"out": out, "changed": before != after}
