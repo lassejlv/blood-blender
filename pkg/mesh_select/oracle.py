@@ -2,7 +2,7 @@
 """Runs a selection operator in edit mode in the real Blender.
 
 A case has what the operator driver of tools/parity takes, and also: hide (as select), history (a
-list of ["verts", index], oldest first), active_face, times (how often to run the operator), and
+list of ["verts", index], oldest first), active_face, times (how often to run the operator, at most until it cancels), and
 others: more objects in edit mode, each with mesh, select, hide, history, active_face, groups (name: [[vertex, weight]]),
 materials (names, or null for an empty slot), active_attribute and matrix. view and cursor are rotations as w, x, y, z.
 """
@@ -87,8 +87,10 @@ def run(case, w):
             bm.faces.active = bm.faces[spec["active_face"]] if "active_face" in spec else None
         before = [state(ob) for ob in obs], mode
         props = {k: set(v) if isinstance(v, list) and (not v or isinstance(v[0], str)) else v for k, v in case.get("props", {}).items()}
-        for _ in range(case.get("times", 1)):
+        for i in range(case.get("times", 1)):
             result = getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **props)
+            if i and "CANCELLED" in result:
+                break
             if "FINISHED" not in result:
                 raise RuntimeError("the operator answered %s" % sorted(result))
         after = [state(ob) for ob in obs], list(bpy.context.tool_settings.mesh_select_mode)

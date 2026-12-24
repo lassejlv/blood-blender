@@ -496,7 +496,10 @@ def border(rng, case, size):
 
 
 def regions(rng, case, size):
-    case["select"] = {k: patch_of(rng, case["mesh"], 9) if k == "faces" else [] for k in case["select"]}
+    faces = []
+    while len(faces) < 2:
+        faces = patch_of(rng, case["mesh"], 9)
+    case["select"] = {k: faces if k == "faces" else [] for k in case["select"]}
     if rng.random() < 0.3:
         case["select"]["faces"] = sorted({*case["select"]["faces"], *patch_of(rng, case["mesh"], 4)})
     if "hide" in case:
@@ -510,11 +513,15 @@ def by_attribute(rng, case, size):
 
 
 KIND_OF = {"verts": "VERT", "edges": "EDGE", "faces": "FACE"}
+# With a threshold of 0 the others compare how matrices and normals were rounded.
+EXACT = ("VERT_CREASE", "EDGE_CREASE", "EDGE_BEVEL")
 ALIKE = [x.identifier for x in bpy.ops.mesh.select_similar.get_rna_type().properties["type"].enum_items]
 
 
 def alike(rng, case, size):
     key = next(iter(case["select"]))
+    if not size["faces"]:
+        case["mesh"], size = MARKS, shape(MARKS)
     kind = rng.choice([x for x in ALIKE if x.startswith(KIND_OF[key])])
     if rng.random() < 0.7:
         case["select"][key] = some(rng, size[key], 3)
@@ -539,9 +546,10 @@ def alike(rng, case, size):
             case["others"][0]["materials"] = ["blue", "red", "green"]
         if kind == "VERT_GROUPS":
             case["others"][0]["groups"] = {"c": [[0, 1], [3, 0.5]], "b": [[1, 1], [2, 0.2]]}
+    case["select"][key] = case["select"][key] or [0]
     if any(set(case["select"][key]) & set(case.get("hide", {}).get(key, ())) for key in case["select"]):
         case.pop("hide")
-    return {"type": kind, "compare": rng.choice(("EQUAL", "EQUAL", "GREATER", "LESS")), "threshold": rng.choice((0.0, 0.0001, 0.01, 0.1, 0.4))}
+    return {"type": kind, "compare": rng.choice(("EQUAL", "EQUAL", "GREATER", "LESS")), "threshold": rng.choice((0.0 if kind in EXACT else 0.001, 0.0001, 0.01, 0.1, 0.4))}
 
 
 TAGS = ["uv_seam", "sharp_edge", "crease_edge", "bevel_weight_edge", "freestyle_edge"]
