@@ -33,6 +33,9 @@ def measure(case):
         b.use_unified_strength = False
         b.use_locked_size = "SCENE"
         b.unprojected_size = 2 * case.get("radius", 0.5)
+        unified = c.tool_settings.sculpt.unified_paint_settings
+        unified.use_locked_size = "SCENE"
+        unified.unprojected_size = b.unprojected_size
         b.strength = case.get("strength", 0.5)
         b.use_pressure_strength = True
         b.use_pressure_size = False
@@ -42,6 +45,7 @@ def measure(case):
         b.area_radius_factor = 0.5
         b.hardness = case.get("hardness", 0.0)
         b.crease_pinch_factor = 0.5
+        b.height = case.get("height", 0.5)
         b.curve_distance_falloff_preset = case.get("falloff", "SMOOTH")
         b.plane_offset = case.get("offset", 0.0)
         b.plane_height = 1.0
@@ -60,12 +64,16 @@ def measure(case):
             samples.append(dict(name="", mouse=mouse, mouse_event=mouse, location=(x, y, z),
                                 pressure=pressure, time=i / 60, is_start=i == 0, size=70,
                                 x_tilt=0, y_tilt=0))
-        status = bpy.ops.sculpt.brush_stroke(stroke=samples, override_location=False,
-                                             mode=case.get("mode", "NORMAL"))
+        props = case.get("props", {"mode": case.get("mode", "NORMAL")})
+        status = bpy.ops.sculpt.brush_stroke(stroke=samples, override_location=False, **props)
         if status != {"FINISHED"}:
             raise RuntimeError(str(status))
         after = positions()
-        return {"positions": after, "changed": before != after}
+        data = {"positions": after, "changed": before != after}
+        if ".sculpt_mask" in mesh.attributes:
+            data["mask"] = [x.value for x in mesh.attributes[".sculpt_mask"].data]
+            data["changed"] |= any(data["mask"])
+        return data
 
 
 def run(case, writer):
@@ -81,7 +89,10 @@ def run(case, writer):
         if proc.returncode or not result.exists():
             raise RuntimeError(proc.stdout.decode(errors="replace")[-800:])
         data = json.loads(result.read_text())
-    return {"out": {"positions": items.values(data["positions"], writer, 3)}, "changed": data["changed"]}
+    output = {"positions": items.values(data["positions"], writer, 3)}
+    if "mask" in data:
+        output["mask"] = items.values(data["mask"], writer)
+    return {"out": output, "changed": data["changed"]}
 
 
 if __name__ == "__main__":
