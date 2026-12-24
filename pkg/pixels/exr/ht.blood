@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// OpenEXR 3.4.10 src/lib/OpenEXRCore/{internal_ht.cpp,internal_ht_common.cpp}.
+// Copyright (c) Contributors to the OpenEXR Project. BSD-3-Clause.
+// OpenJPH src/core/codestream/{ojph_params.cpp,ojph_tile.cpp,ojph_codestream_local.cpp}.
+// Copyright (c) 2019, Aous Naman, Kakadu Software Pty Ltd, Australia, and
+// The University of New South Wales, Sydney, Australia. BSD-2-Clause; see HT-LICENSES.txt.
+
+namespace pixels.exr
+
+const HT_CHUNK_LIMIT: u64 = 67_108_864
+
+/// OpenEXR uses a single tile-part, RPCL, one layer, 128 x 32 blocks and five reversible
+/// decompositions. HTJ2K32 and HTJ2K256 differ only in the scan lines assigned to the chunk.
+priv fn ht_order(l: Layout) -> (Vec<u64>, bool) {
+    let n = l.channels.len()
+    for full in [false, true] {
+        let rgb = [n, n, n]
+        let prefix: str = ""
+        let started = false
+        for i in 0..n {
+            let name: view str = l.channels[i].name
+            let start = token_start(name, name.len())
+            let base = name[..start.saturating_sub(1)].clone()
+            if started && prefix != base { continue }
+            let suffix = name[start..].clone()
+            let component: u64 = if same_word(suffix, if full { "red" } else { "r" }) {
+                0
+            } else if same_word(suffix, if full { "green" } else { "g" }) {
+                1
+            } else if same_word(suffix, if full { "blue" } else { "b" }) {
+                2
+            } else {
+                continue
+            }
+            if rgb[component] == n {
+                rgb[component] = i
+                prefix = move base
+                started = true
+            }
+        }
+        if rgb[0] == n || rgb[1] == n || rgb[2] == n { continue }
+        let a: view Plan = l.channels[rgb[0]]
+        let b: view Plan = l.channels[rgb[1]]
+        let c: view Plan = l.channels[rgb[2]]
+        if a.kind != b.kind || a.kind != c.kind || a.xs != b.xs || a.xs != c.xs || a.ys != b.ys || a.ys != c.ys {
+            continue
+        }
+        let order: Vec<u64> = [rgb[0], rgb[1], rgb[2]]
+        for i in 0..n {
+            if i != rgb[0] && i != rgb[1] && i != rgb[2] { order.push(i) }
+        }
+        return (move order, !l.sampled)
+    }
+    (indices(n), false)
+}
+
+priv fn ht_quant(d: [u8]) -> Option<[u64; 16]> {
+    if d.len() != 17 || d[0] & 31 != 0 { return .None }
+    let guard = (d[0] >> 5).to_u64()
+    let out: [u64; 16] = [0; 16]
+    for i in 0..16u64 {
+        let bits = (d[i + 1] >> 3).to_u64() + guard
+        if bits < 2 { return .None }
+        out[i] = bits - 2
+    }
+    .Some(out)
+}
+
+/// The gain bounds for OpenJPH's five 5/3 stages are two bits for LL and the finest bands,
+/// three bits for the other detail bands.
+priv fn ht_write_quant(mut out: Vec<u8>, mut plane: HtPlane, color: bool) {
+    let depth: u64 = if plane.precision == 0x8f { 16 } else { 32 }
+    let base = if color { depth + 1 } else { depth }
+    let guard = std.num.max(1, (base + 3).saturating_sub(31))
+    out.push((guard << 5).to_u8())
+    for i in 0..16u64 {
+        let bits = if i == 0 || i >= 13 { base + 2 } else { base + 3 }
+        plane.missing[i] = bits - 2
+        out.push(((bits - guard) << 3).to_u8())
+    }
+}
+
+priv fn ht_write_header(p: Place, mut planes: Vec<HtPlane>, color: bool, mut out: Vec<u8>) {
+    let n = planes.len()
+    out.push_bytes(b"HT")
+    out.push_u32_be((2 + 2 * n).to_u32())
+    out.push_u16_be(n.to_u16())
+    for c in planes { out.push_u16_be(c.channel.to_u16()) }
+    out.push_bytes(b"\xff\x4f\xff\x51")
+    out.push_u16_be((38 + 3 * n).to_u16())
+    let signed = false
+    let wide = false
+    for c in planes {
+        if c.precision & 128 != 0 { signed = true }
+        if c.precision != 0x8f { wide = true }
+    }
+    out.push_u16_be(if signed { 0xc200 } else { 0x4000 })
+    for _ in 0..2u64 {
+        out.push_u32_be(p.w.to_u32())
+        out.push_u32_be(p.h.to_u32())
+        out.push_u64_be(0)
+    }
+    out.push_u16_be(n.to_u16())
+    for c in planes {
+        out.push(c.precision)
+        out.push(c.xs.to_u8())
+        out.push(c.ys.to_u8())
+    }
+    out.push_bytes(b"\xff\x50\x00\x08\x00\x02\x00\x00")
+    out.push_u16_be(if wide { 21 } else if color { 11 } else { 10 })
+    out.push_bytes(b"\xff\x52\x00\x0c\x00\x02\x00\x01")
+    out.push(if color { 1 } else { 0 })
+    out.push_bytes(b"\x05\x05\x03\x40\x01\xff\x5c\x00\x13")
+    ht_write_quant(mut out, mut planes[0], color)
+    let default_bits = planes[0].missing
+    for i in 1..n {
+        if planes[i].precision == planes[0].precision {
+            planes[i].missing = default_bits
+        } else {
+            out.push_u16_be(0xff5d)
+            if n < 257 {
+                out.push_u16_be(20)
+                out.push(i.to_u8())
+            } else {
+                out.push_u16_be(21)
+                out.push_u16_be(i.to_u16())
+            }
+            ht_write_quant(mut out, mut planes[i], false)
+        }
+    }
+    for i in 0..n {
+        if planes[i].precision & 128 != 0 {
+            out.push_bytes(b"\xff\x76\x00\x06")
+            out.push_u16_be(i.to_u16())
+            out.push(planes[i].precision)
+            out.push(3)
+        }
+    }
+}
+
+priv fn ht_read_header(l: Layout, p: Place, src: [u8]) -> Option<(Vec<HtPlane>, bool, u64)> {
+    let n = l.channels.len()
+    if src.len() < 10 || !src.starts_with(b"HT") || std.bytes.load_u16_be(src, 6) != n { return .None }
+    let end = 6 + std.bytes.load_u32_be(src, 2).to_u64()
+    if end < 8 + 2 * n || end + 2 > src.len() || std.bytes.load_u16_be(src, end) != 0xff4f { return .None }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    for i in 0..n {
+        let c = std.bytes.load_u16_be(src, 8 + 2 * i).to_u64()
+        if c >= n || seen[c] { return .None }
+        seen[c] = true
+        order.push(c)
+    }
+    let planes = ht_planes(l, p, order)
+    let at = end + 2
+    let color = false
+    let siz = false
+    let cod = false
+    let qcd = false
+    let cap = false
+    while at + 4 <= src.len() {
+        let mark = std.bytes.load_u16_be(src, at)
+        let size = std.bytes.load_u16_be(src, at + 2).to_u64()
+        if size < 2 || at + 2 + size > src.len() { return .None }
+        let d: [u8] = src[at + 4..at + 2 + size]
+        at += 2 + size
+        match mark {
+            0xff51 => {
+                if siz || size != 38 + 3 * n || std.bytes.load_u16_be(d, 34) != n { return .None }
+                for k in [2u64, 18] {
+                    if std.bytes.load_u32_be(d, k) != p.w || std.bytes.load_u32_be(d, k + 4) != p.h
+                        || std.bytes.load_u64_be(d, k + 8) != 0 { return .None }
+                }
+                for i in 0..n {
+                    let j = 36 + 3 * i
+                    if d[j] != planes[i].precision || d[j + 1] != planes[i].xs || d[j + 2] != planes[i].ys { return .None }
+                }
+                siz = true
+            }
+            0xff50 => {
+                if cap || size != 8 || std.bytes.load_u32_be(d, 0) != 0x20000 { return .None }
+                cap = true
+            }
+            0xff52 => {
+                if cod || size != 12 || !std.bytes.eq(d[..4], b"\x00\x02\x00\x01") || d[4] > 1
+                    || !std.bytes.eq(d[5..], b"\x05\x05\x03\x40\x01") { return .None }
+                color = d[4] == 1
+                if color && (n < 3 || l.sampled || planes[0].precision != planes[1].precision || planes[0].precision != planes[2].precision) {
+                    return .None
+                }
+                cod = true
+            }
+            0xff5c => {
+                if qcd { return .None }
+                let .Some(bits) = ht_quant(d) else { return .None }
+                for c in mut planes { c.missing = bits }
+                qcd = true
+            }
+            0xff5d => {
+                let prefix: u64 = if n < 257 { 1 } else { 2 }
+                if !qcd || d.len() != prefix + 17 { return .None }
+                let i = if prefix == 1 { d[0].to_u64() } else { std.bytes.load_u16_be(d, 0).to_u64() }
+                if i >= n { return .None }
+                let .Some(bits) = ht_quant(d[prefix..]) else { return .None }
+                planes[i].missing = bits
+            }
+            0xff76 => {
+                if d.len() != 4 || d[3] != 3 { return .None }
+                let i = std.bytes.load_u16_be(d, 0).to_u64()
+                if i >= n || d[2] != planes[i].precision || d[2] & 128 == 0 { return .None }
+                planes[i].nlt = true
+            }
+            0xff64 => {}
+            0xff90 => {
+                if !siz || !cod || !cap || !qcd || size != 10 || std.bytes.load_u16_be(d, 0) != 0
+                    || d[6] != 0 || d[7] != 1 || at + 4 > src.len() || std.bytes.load_u16_be(src, at) != 0xff93
+                    || std.bytes.load_u32_be(d, 2).to_u64() != src.len() - at + 10
+                    || std.bytes.load_u16_be(src, src.len() - 2) != 0xffd9 { return .None }
+                return .Some((move planes, color, at + 2))
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+struct HtPacket { res: u64, c: u64, x: u64, y: u64, px: u64, py: u64 }
+
+priv fn ht_packets(planes: Vec<HtPlane>) -> Vec<HtPacket> {
+    let packets: Vec<HtPacket> = []
+    for res in 0..6u64 {
+        for c in 0..planes.len() {
+            let w = ht_extent(planes[c].w, res)
+            let h = ht_extent(planes[c].h, res)
+            for y in 0..(h + 32767) / 32768 {
+                for x in 0..(w + 32767) / 32768 {
+                    packets.push(HtPacket { res, c, x, y, px: x * planes[c].xs, py: y * planes[c].ys })
+                }
+            }
+        }
+    }
+    if packets.len() > planes.len() * 6 {
+        packets.sort_by { a, b => a.res.cmp(b.res).then(a.py.cmp(b.py)).then(a.px.cmp(b.px)).then(a.c.cmp(b.c)) }
+    }
+    packets
+}
+
+priv fn ht_encode(l: Layout, p: Place, src: [u8]) -> Vec<u8> {
+    if src.len() < 100 || src.len() > HT_CHUNK_LIMIT || l.channels.len() > 16384 { return src.to_vec() }
+    let (order, color) = ht_order(l)
+    let planes = ht_planes(l, p, order)
+    for c in mut planes {
+        if c.xs > 255 || c.ys > 255 || c.h != (p.h + c.ys - 1) / c.ys { return src.to_vec() }
+        ht_load_plane(l, p, src, mut c)
+    }
+    if color { ht_color(mut planes, false) }
+    for c in mut planes { ht_transform(mut c, false) }
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    ht_write_header(p, mut planes, color, mut out)
+    let start = out.len()
+    out.push_bytes(b"\xff\x90\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x01\xff\x93")
+    for packet in ht_packets(planes) {
+        let bands = ht_bands(planes[packet.c], packet.res, packet.x, packet.y)
+        if !ht_encode_packet(planes[packet.c].data, bands, mut out) || out.len() >= src.len() { return src.to_vec() }
+    }
+    out.put_u32_be(start + 6, (out.len() - start).to_u32())
+    out.push_u16_be(0xffd9)
+    out
+}
+
+priv fn ht_decode(l: Layout, p: Place, src: [u8], want: u64) -> Option<Vec<u8>> {
+    let .Some((planes, color, at)) = ht_read_header(l, p, src) else { return .None }
+    // A flat image can legitimately consist almost entirely of empty packets. Bound the scratch
+    // allocation independently of the compression ratio and never trust dimensions from SIZ.
+    if want > HT_CHUNK_LIMIT { return .None }
+    for c in mut planes {
+        if c.h != (p.h + c.ys - 1) / c.ys { return .None }
+        c.data = Vec.filled(c.w * c.h, 0)
+    }
+    for packet in ht_packets(planes) {
+        let bands = ht_bands(planes[packet.c], packet.res, packet.x, packet.y)
+        let .Some(n) = ht_decode_packet(src[at..src.len() - 2], bands, mut planes[packet.c].data) else { return .None }
+        at += n
+    }
+    if at != src.len() - 2 { return .None }
+    for c in mut planes { ht_transform(mut c, true) }
+    if color { ht_color(mut planes, true) }
+    let out: Vec<u8> = Vec.filled(want, 0)
+    for c in planes { ht_store_plane(l, p, c, mut out) }
+    .Some(move out)
+}
