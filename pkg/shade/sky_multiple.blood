@@ -1,0 +1,262 @@
+// SPDX-FileCopyrightText: 2022 Fernando García Liñán
+// SPDX-FileCopyrightText: 2011-2025 Blender Authors
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND MIT
+//
+// Ported from intern/sky/source/sky_multiple_scattering.cpp and sky_math.h (Blender 5.3.1): the
+// Nishita sky with a fit for multiple scattering, on four wavelengths. Lengths are in kilometres.
+namespace shade
+
+const SKY2_G: f32 = 0.8
+const SKY2_SQR_G: f32 = SKY2_G * SKY2_G
+const SKY2_EARTH_RADIUS: f32 = 6371.0
+const SKY2_THICKNESS: f32 = 100.0
+const SKY2_ATMOSPHERE_RADIUS: f32 = SKY2_EARTH_RADIUS + SKY2_THICKNESS
+const SKY2_STEPS: u64 = 64
+const SKY2_LUT_X: u64 = 256
+const SKY2_LUT_Y: u64 = 64
+
+/// Sun irradiance and cross sections at 630, 560, 490 and 430 nm for an urban area.
+const SKY2_SUN: [f32; 4] = [1.679, 1.828, 1.986, 1.307]
+const SKY2_MOLECULAR_SCATTERING: [f32; 4] = [6.605e-3, 1.067e-2, 1.842e-2, 3.156e-2]
+const SKY2_OZONE_ABSORPTION: [f32; 4] = [3.472e-25, 3.914e-25, 1.349e-25, 11.03e-27]
+const SKY2_OZONE_DOBSON: f32 = 334.5
+const SKY2_AEROSOL_ABSORPTION: [f32; 4] = [2.8722e-24, 4.6168e-24, 7.9706e-24, 1.3578e-23]
+const SKY2_AEROSOL_SCATTERING: [f32; 4] = [1.5908e-22, 1.7711e-22, 2.0942e-22, 2.4033e-22]
+const SKY2_AEROSOL_BASE: f32 = 1.3681e20
+const SKY2_AEROSOL_BACKGROUND: f32 = 2e6
+
+@inline(always)
+priv fn sky2_mix(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> { a + std.simd.f32x4.splat(t) * (b - a) }
+
+@inline(always)
+priv fn sky2_exp(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = v.to_array()
+    std.simd.f32x4.from_array([sky_exp(a[0]), sky_exp(a[1]), sky_exp(a[2]), sky_exp(a[3])])
+}
+
+@inline
+priv fn sky2_to_xyz(l: simd<f32, 4>) -> math.Vec3 {
+    let a = l.to_array()
+    v3(
+        53.386917738564668023 * a[0] + 43.904844466369358263 * a[1] + 1.6137278251608962005 * a[2] + 20.762668673810577145 * a[3],
+        22.981337506691024754 * a[0] + 71.347795700053393866 * a[1] + 18.422960591455485011 * a[2] + 2.3614213523314368527 * a[3],
+        0.102506867965741307 * a[1] + 31.742921188390805758 * a[2] + 110.48009643252140334 * a[3],
+    )
+}
+
+@inline
+priv fn sky2_sun_direction(cos_theta: f32) -> math.Vec3 { v3(-sqrtf(1.0 - cos_theta * cos_theta), 0.0, cos_theta) }
+
+/// Distance to a sphere around the origin, or -1.
+@inline
+priv fn sky2_ray_sphere(pos: math.Vec3, dir: math.Vec3, radius: f32) -> f32 {
+    let b = dot(pos, dir)
+    let c = dot(pos, pos) - radius * radius
+    if c > 0.0 && b > 0.0 { return -1.0 }
+    let d = b * b - c
+    if d < 0.0 { return -1.0 }
+    if d >= b * b { -b + sqrtf(d) } else { -b - sqrtf(d) }
+}
+
+/// The densities at the middle of every step of a ray, before the cross sections.
+@derive(Copy)
+priv struct Sky2Densities { aerosol: [f32; 64], ozone: [f32; 64], molecular: [f32; 64] }
+
+@inline(always)
+priv fn sky2_densities(altitude: [f32; 64], air: SkyAir) -> Sky2Densities {
+    let aerosol: [f32; 64] = [0.0; 64]
+    let ozone: [f32; 64] = [0.0; 64]
+    let molecular: [f32; 64] = [0.0; 64]
+    let ln: [f64; 64] = [0.0; 64]
+    let background = SKY2_AEROSOL_BACKGROUND / SKY2_AEROSOL_BASE
+    for i in 0..SKY2_STEPS {
+        aerosol[i] = SKY2_AEROSOL_BASE * (sky_exp(-altitude[i] / 0.73) + background) * air.aerosol
+    }
+    for i in 0..SKY2_STEPS {
+        let h = altitude[i]
+        ln[i] = sky_ln64(if h > 1e-30 { h } else { 1e-30f32 })
+    }
+    for i in 0..SKY2_STEPS {
+        let power = sky_exp64(ln[i] * 1.16364243f32.to_f64()).to_f32()
+        molecular[i] = sky_exp(-0.07771971 * power)
+    }
+    for i in 0..SKY2_STEPS {
+        let l = ln[i].to_f32()
+        let log_h = if l > -9.2103403 { l } else { -9.2103403f32 }
+        ozone[i] = 3.78547397e20 * sky_exp(-sqr(log_h - 3.22261) * 5.55555555 - log_h)
+    }
+    Sky2Densities { aerosol, ozone, molecular }
+}
+
+/// Aerosol absorption, aerosol scattering, ozone absorption and molecular scattering of a step.
+@derive(Copy)
+priv struct Sky2Medium { aa: simd<f32, 4>, asc: simd<f32, 4>, ma: simd<f32, 4>, msc: simd<f32, 4> }
+
+@inline(always)
+priv fn sky2_medium(d: Sky2Densities, i: u64, air: SkyAir) -> Sky2Medium {
+    let s = std.simd.f32x4.splat(d.aerosol[i])
+    Sky2Medium {
+        aa: std.simd.f32x4.from_array(SKY2_AEROSOL_ABSORPTION) * s
+        asc: std.simd.f32x4.from_array(SKY2_AEROSOL_SCATTERING) * s
+        ma: std.simd.f32x4.from_array(SKY2_OZONE_ABSORPTION) * std.simd.f32x4.splat(SKY2_OZONE_DOBSON) * std.simd.f32x4.splat(d.ozone[i]) * std.simd.f32x4.splat(air.ozone)
+        msc: std.simd.f32x4.from_array(SKY2_MOLECULAR_SCATTERING) * std.simd.f32x4.splat(d.molecular[i]) * std.simd.f32x4.splat(air.air)
+    }
+}
+
+/// `get_transmittance`: what is left of sunlight at a given altitude.
+priv fn sky2_transmittance(cos_theta: f32, normalized_altitude: f32, air: SkyAir) -> simd<f32, 4> {
+    let dir = sky2_sun_direction(cos_theta)
+    let r = SKY2_EARTH_RADIUS + normalized_altitude * (SKY2_ATMOSPHERE_RADIUS - SKY2_EARTH_RADIUS)
+    let step = sky2_ray_sphere(v3(0.0, 0.0, r), dir, SKY2_ATMOSPHERE_RADIUS) / SKY2_STEPS.to_f32()
+    let altitude: [f32; 64] = [0.0; 64]
+    for i in 0..SKY2_STEPS {
+        let t = (i.to_f32() + 0.5) * step
+        altitude[i] = maxf(len(madd3(dir, t, v3(0.0, 0.0, r))) - SKY2_EARTH_RADIUS, 0.0)
+    }
+    let d = sky2_densities(altitude, air)
+    let sum = std.simd.f32x4.splat(0.0)
+    for i in 0..SKY2_STEPS {
+        let m = sky2_medium(d, i, air)
+        sum = sum + (m.aa + m.asc + m.ma + m.msc) * std.simd.f32x4.splat(step)
+    }
+    sky2_exp(sum.neg())
+}
+
+/// Two neighbours in a table, with the weight of the second.
+@derive(Copy)
+priv struct Sky2Slot { lo: u64, hi: u64, t: f32 }
+
+@inline(always)
+priv fn sky2_slot(u: f32, size: u64) -> Sky2Slot {
+    let x = (size - 1).to_f32() * u
+    let lo = x.to_i32()
+    let i = lo.to_u32().to_u64()
+    Sky2Slot { lo: i, hi: std.num.min(i + 1, size - 1), t: x - lo.to_f32() }
+}
+
+/// Transmittance to the sun by altitude (rows) and by the cosine of the sun's zenith angle.
+priv struct Sky2Lut { data: Vec<f32>, air: SkyAir }
+
+@inline(always)
+priv fn sky2_at(lut: Sky2Lut, x: u64, y: u64) -> simd<f32, 4> {
+    std.simd.f32x4.load_slice(lut.data, (y * SKY2_LUT_X + x) * 4)
+}
+
+priv fn sky2_lut_row(mut row: [f32], y: u64, air: SkyAir) {
+    for x in 0..SKY2_LUT_X {
+        let u = x.to_f32() / (SKY2_LUT_X - 1).to_f32()
+        let v = y.to_f32() / (SKY2_LUT_Y - 1).to_f32()
+        let t = sky2_transmittance(u * 2.0 - 1.0, v, air)
+        t.store_slice(mut row, x * 4)
+    }
+}
+
+priv fn sky2_lut(air: SkyAir) -> Sky2Lut needs { std.tasks.Tasks } {
+    let data: Vec<f32> = Vec.filled(SKY2_LUT_X * SKY2_LUT_Y * 4, 0.0)
+    let all = data.slice_mut(0, SKY2_LUT_X * SKY2_LUT_Y * 4)
+    std.tasks.par_for_chunks_mut(mut all, SKY2_LUT_X * 4) { y, mut row => sky2_lut_row(mut row, y, air) }
+    Sky2Lut { data, air }
+}
+
+/// `get_inscattering`: light scattered into a ray of length `t_d`.
+priv fn sky2_inscattering(lut: Sky2Lut, sun_dir: math.Vec3, origin: math.Vec3, dir: math.Vec3, t_d: f32) -> simd<f32, 4> {
+    let cos_theta = dot(dir.neg(), sun_dir)
+    let molecular_phase = std.simd.f32x4.splat((3.0 / 16.0) * INV_PI * (1.0 + sqr(cos_theta)))
+    let den = 1.0 + SKY2_SQR_G + 2.0 * SKY2_G * cos_theta
+    let aerosol_phase = std.simd.f32x4.splat(INV_4PI * (1.0 - SKY2_SQR_G) / (den * sqrtf(den)))
+    let dt = t_d / SKY2_STEPS.to_f32()
+
+    let altitude: [f32; 64] = [0.0; 64]
+    let cosine: [f32; 64] = [0.0; 64]
+    let omega: [f32; 64] = [0.0; 64]
+    let fit: [f32; 64] = [0.0; 64]
+    for i in 0..SKY2_STEPS {
+        let x = madd3(dir, (i.to_f32() + 0.5) * dt, origin)
+        let d = len(x)
+        altitude[i] = maxf(d - SKY2_EARTH_RADIUS, 0.0)
+        cosine[i] = x.x / d * sun_dir.x + x.y / d * sun_dir.y + x.z / d * sun_dir.z
+        omega[i] = TWO_PI * (1.0 - sqrtf(maxf(1.0 - sqr(SKY2_EARTH_RADIUS / d), 0.0)))
+    }
+    for i in 0..SKY2_STEPS { fit[i] = 1.0 / (1.0 + 5.0 * sky_exp(-17.92 * cosine[i])) }
+    let dens = sky2_densities(altitude, lut.air)
+
+    let sun = std.simd.f32x4.from_array(SKY2_SUN)
+    let base_fit = std.simd.f32x4.splat(0.02) * std.simd.f32x4.from_array([0.217, 0.347, 0.594, 1.0])
+    let ground_to_top = sky2_at(lut, SKY2_LUT_X - 1, 0)
+    let albedo = std.simd.f32x4.splat(0.3 * INV_PI)
+    let light = std.simd.f32x4.splat(0.0)
+    let transmittance = std.simd.f32x4.splat(1.0)
+    for i in 0..SKY2_STEPS {
+        let m = sky2_medium(dens, i, lut.air)
+        let c = cosine[i]
+        let sx = sky2_slot(saturate(c * 0.5 + 0.5), SKY2_LUT_X)
+        let sy = sky2_slot(saturate(altitude[i] / SKY2_THICKNESS), SKY2_LUT_Y)
+        let low = sky2_mix(sky2_at(lut, sx.lo, sy.lo), sky2_at(lut, sx.hi, sy.lo), sx.t)
+        let high = sky2_mix(sky2_at(lut, sx.lo, sy.hi), sky2_at(lut, sx.hi, sy.hi), sx.t)
+        let to_sun = sky2_mix(low, high, sy.t)
+
+        let at_ground = sky2_mix(sky2_at(lut, sx.lo, 0), sky2_at(lut, sx.hi, 0), sx.t)
+        let sample_to_top = sky2_mix(sky2_at(lut, SKY2_LUT_X - 1, sy.lo), sky2_at(lut, SKY2_LUT_X - 1, sy.hi), sy.t)
+        let ground = std.simd.f32x4.splat(INV_4PI * omega[i]) * albedo * at_ground * (ground_to_top / sample_to_top) * std.simd.f32x4.splat(c)
+        let ms = base_fit * std.simd.f32x4.splat(fit[i]) + ground
+
+        let s = sun * (m.msc * (molecular_phase * to_sun + ms) + m.asc * (aerosol_phase * to_sun + ms))
+        let extinction = m.aa + m.asc + m.ma + m.msc
+        let step_t = sky2_exp(std.simd.f32x4.splat(-dt) * extinction)
+        let cut = extinction.max(std.simd.f32x4.splat(1e-7))
+        light = light + transmittance * ((s - s * step_t) / cut)
+        transmittance = transmittance * step_t
+    }
+    light
+}
+
+/// Writes one row of the left half and its mirror image.
+priv fn sky2_row(mut row: [f32], y: u64, lut: Sky2Lut, sun_dir: math.Vec3, origin: math.Vec3) {
+    let l = (y.to_f32() + 0.5) / SKY_HEIGHT.to_f32() * 2.0 - 1.0
+    let elevation = std.f32.copysign(sqr(l), l) * PI_2
+    let cos_e = sky_cos(elevation)
+    let sin_e = sky_sin(elevation)
+    for x in 0..SKY_WIDTH / 2 {
+        let azimuth = TWO_PI * ((x.to_f32() + 0.5) / SKY_WIDTH.to_f32())
+        let dir = v3(cos_e * sky_cos(azimuth), cos_e * sky_sin(azimuth), sin_e)
+        let ground = sky2_ray_sphere(origin, dir, SKY2_EARTH_RADIUS)
+        let t_d = if ground < 0.0 { sky2_ray_sphere(origin, dir, SKY2_ATMOSPHERE_RADIUS) } else { ground }
+        let xyz = sky_finite(sky2_to_xyz(sky2_inscattering(lut, sun_dir, origin, dir, t_d)))
+        sky_row_put(mut row, x, xyz)
+        sky_row_put(mut row, SKY_WIDTH - x - 1, xyz)
+    }
+}
+
+/// `SKY_multiple_scattering_precompute_texture`
+priv fn sky2_image(sun_elevation: f32, altitude: f32, air: SkyAir) -> Vec<f32> needs { std.tasks.Tasks } {
+    let lut = sky2_lut(air)
+    let origin = v3(0.0, 0.0, SKY2_EARTH_RADIUS + clampf(altitude, 1.0, 99999.0) / 1000.0)
+    let sun_dir = sky2_sun_direction(sky_cos(PI_2 - sun_elevation))
+    let stride = SKY_WIDTH * 4
+    let image: Vec<f32> = Vec.filled(SKY_HEIGHT * stride, 0.0)
+    let all = image.slice_mut(0, SKY_HEIGHT * stride)
+    std.tasks.par_for_chunks_mut(mut all, stride) { y, mut row => sky2_row(mut row, y, lut, sun_dir, origin) }
+    image
+}
+
+priv fn sky2_sun_end(elevation: f32, normalized_altitude: f32, solid_angle: f32, air: SkyAir) -> math.Vec3 {
+    let t = sky2_transmittance(sky_cos(PI_2 - elevation), normalized_altitude, air)
+    sky2_to_xyz(std.simd.f32x4.from_array(SKY2_SUN) * t / std.simd.f32x4.splat(solid_angle))
+}
+
+/// `SKY_multiple_scattering_precompute_sun`: XYZ at the lowest and the highest point of the disc.
+priv fn sky2_sun(sun_elevation: f32, angular_diameter: f32, altitude: f32, air: SkyAir) -> SkySunEnds {
+    let height = clampf(altitude, 1.0, 99999.0) / 1000.0 / SKY2_THICKNESS
+    let half = angular_diameter / 2.0
+    let solid_angle = TWO_PI * (1.0 - sky_cos(half))
+    SkySunEnds {
+        bottom: sky2_sun_end(sun_elevation - half, height, solid_angle, air)
+        top: sky2_sun_end(sun_elevation + half, height, solid_angle, air)
+    }
+}
+
+/// `SKY_earth_intersection_angle`
+priv fn sky2_earth_intersection_angle(altitude: f32) -> f32 {
+    PI_2 - std.f32.asin(SKY2_EARTH_RADIUS / (SKY2_EARTH_RADIUS + altitude / 1000.0))
+}
