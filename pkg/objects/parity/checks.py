@@ -134,7 +134,7 @@ SCENES["all kinds"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [
     {"kind": "Armature", "name": "Bones"}, {"kind": "Lattice", "name": "Cage"}, {"kind": "MetaBall", "name": "Drop"}, {"kind": "Speaker", "name": "Horn"}, {"kind": "LightProbe", "name": "Probe", "type": "SPHERE"},
     {"kind": "Curves", "name": "Hair"}, {"kind": "PointCloud", "name": "Dust"}, {"kind": "Volume", "name": "Fog"}, {"kind": "GreasePencil", "name": "Ink"}]}
 
-SCENES["pictures"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [{"kind": "Image", "name": "Photo"}, {"kind": "Speaker", "name": "Horn"}], "objects": SCENES["yard"]["objects"] + [{"name": "Horn", "data": "Speaker/Horn"}],
+SCENES["pictures"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [{"kind": "Image", "name": "Photo", "props": {"source": "GENERATED", "generated_type": "BLANK"}}, {"kind": "Speaker", "name": "Horn"}], "objects": SCENES["yard"]["objects"] + [{"name": "Horn", "data": "Speaker/Horn"}],
                       "scenes": [{**SCENES["yard"]["scenes"][0], "objects": SCENES["yard"]["scenes"][0]["objects"] + ["Horn"]}]}
 
 # An object of every kind that has modes, two of those that go into them together.
@@ -405,6 +405,7 @@ kind("EMPTY", "Object/Handle", *[{"empty_display_type": t, "empty_display_size":
        for d, s in (("DEFAULT", "DOUBLE_SIDED"), ("FRONT", "FRONT"), ("BACK", "BACK"))],
      {"instance_type": "COLLECTION", "instance_collection": "@Collection/Far"})
 op("object.empty_image_add", *[{"name": "Photo", **p} for p in PLACES], {"props": {"name": "Nothing"}, "refused": True}, {"props": {}, "refused": True}, scene="pictures")
+op("object.duplicate", *[{"props": {"linked": l}, "layer": {"select": EVERYTHING + list(OF_KIND)}} for l in (False, True)], name="object duplicate every kind", scene="every mode")
 
 
 def main():

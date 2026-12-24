@@ -6,6 +6,7 @@ Blender's operators for objects, collections, scenes and markers, on the documen
 |---|---|
 | `select.blood`, `select_more.blood` | selecting and hiding |
 | `add.blood`, `add_kinds.blood`, `edit.blood` | adding, deleting, duplicating, joining, shading |
+| `visual.blood` | applying what is seen, image empties |
 | `modes.blood` | object, edit, pose, sculpt and paint modes |
 | `apply.blood` | applying and clearing transforms, moving origins |
 | `relations.blood` | parents, collections, single users, material slots |
