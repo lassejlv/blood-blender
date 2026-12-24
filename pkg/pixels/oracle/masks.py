@@ -56,4 +56,19 @@ source = c.image(image)
 for size in [0, 1, 4, 16]:
     c.want(f"inpaint_{size}", c.node("CompositorNodeInpaint", {"Size": size}, {0: source}).outputs[0])
 
+transparent = c.image(image[:4, :5] * np.float32([1, 1, 1, 0]))
+c.want("in_transparent", transparent)
+c.want("inpaint_transparent", c.node("CompositorNodeInpaint", {"Size": 3}, {0: transparent}).outputs[0])
+
+
+def single(name, socket):
+    c.want(name, c.node("CompositorNodeBlankImage", {"Size": (1, 1)}, {"Color": socket}).outputs[0])
+
+
+sdf = c.node("CompositorNodeMaskToSDF", {0: True})
+single("sdf_single", sdf.outputs[0])
+single("nearest_single", sdf.outputs[1])
+single("double_single", c.node("CompositorNodeDoubleEdgeMask", links={0: outer}).outputs[0])
+single("threshold_single", c.node("CompositorNodeDilateErode", {0: 0.3, 1: 2, 2: "Threshold"}).outputs[0])
+single("inpaint_single", c.node("CompositorNodeInpaint", {0: (0.12, 0.3, 0.4, 0.5), 1: 7}).outputs[0])
 c.run("masks")
