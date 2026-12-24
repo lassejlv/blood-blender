@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Dynamic paint slots, layer types and corner bytes in Blender 5.3.1."""
 import bpy
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "parity" / "oracle"))
 import drivers
 import items
 
@@ -45,3 +52,50 @@ def paint(case, w):
             for pixel in layer.data:
                 values.extend(round(x * 255) for x in pixel.color_srgb)
     return {"changed": changed, "out": {"names": items.text(labels), "surface": items.values(values, w)}}
+
+
+def sequence(case, w):
+    """A background Blender has no window timer to finish the previous WM_JOB_TYPE_DPAINT_BAKE."""
+    out = {}
+    with tempfile.TemporaryDirectory() as folder:
+        fmt = "PNG" if case.get("png") else "OPENEXR"
+        subprocess.run([bpy.app.binary_path, "--background", "--factory-startup", "--python-exit-code", "1",
+                        "--python", __file__, "--", folder, fmt], check=True)
+        for path in sorted(Path(folder).iterdir()):
+            image = bpy.data.images.load(str(path))
+            image.colorspace_settings.name = "Non-Color"
+            out[path.name] = items.image(image.pixels[:], *image.size, 4, w)
+            bpy.data.images.remove(image)
+    assert len(out) == 6, sorted(out)
+    return {"changed": bool(out), "out": out}
+
+
+def bake_scene(folder, fmt):
+    drivers.start()
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8)
+    canvas = bpy.context.object
+    bpy.ops.object.modifier_add(type="DYNAMIC_PAINT")
+    bpy.ops.dpaint.type_toggle(type="CANVAS")
+    s = canvas.modifiers[0].canvas_settings.canvas_surfaces.active
+    s.surface_format = "IMAGE"
+    s.image_fileformat = fmt
+    s.image_resolution = 16
+    s.frame_end = 3
+    s.use_output_b = True
+    bpy.ops.mesh.primitive_cube_add(size=0.9)
+    bpy.ops.object.modifier_add(type="DYNAMIC_PAINT")
+    bpy.context.object.modifiers[0].ui_type = "BRUSH"
+    bpy.ops.dpaint.type_toggle(type="BRUSH")
+    bpy.context.view_layer.objects.active = canvas
+    s.image_output_path = folder + "/"
+    canvas.update_tag()
+    bpy.context.view_layer.update()
+    assert "FINISHED" in bpy.ops.dpaint.bake()
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and len(list(Path(folder).iterdir())) < 6:
+        time.sleep(0.02)
+    time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    bake_scene(*sys.argv[-2:])

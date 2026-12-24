@@ -47,8 +47,8 @@ class Checks:
             offsets.append(offsets[-1] + k)
         return self.shape(name, {'curves': self.numbers(3 * offsets[-1], -size, size), 'offsets': offsets, 'attributes': attributes})
 
-    def check(self, name, feature, cases, tolerance=(0, 0), driver=TREE, **more):
-        self.checks.append({'name': name, 'driver': driver, 'feature': 'node.' + feature, 'tolerance': {'abs': tolerance[0], 'rel': tolerance[1]}, **more, 'cases': cases})
+    def check(self, name, feature, cases, tolerance=(0, 0), driver=TREE, any_order=False, **more):
+        self.checks.append({'name': name, 'driver': driver, 'feature': 'node.' + feature, 'tolerance': {'abs': tolerance[0], 'rel': tolerance[1], **({'any_order': True} if any_order else {})}, **more, 'cases': cases})
 
     def write(self):
         parts = []
@@ -101,11 +101,12 @@ def _core(type, props, inputs):
             ns, ls, o = v.make('f%d' % len(nodes))
             nodes += [n for n in ns if n not in nodes]
             links += [l for l in ls if l not in links] + [o + ['n', k]]
-        elif is_geometry(v):
-            name = 'G%d' % len(sides)
-            sides.append([name, KIND['GEOMETRY']])
-            given[name] = v
-            links.append(['Group Input', name, 'n', k])
+        elif is_geometry(v) or isinstance(v, tuple):  # Several go to an input that takes many.
+            for g in v if isinstance(v, tuple) else (v,):
+                name = 'G%d' % len(sides)
+                sides.append([name, KIND['GEOMETRY']])
+                given[name] = g
+                links.append(['Group Input', name, 'n', k])
         else:
             plain[k] = v
     return nodes + [node('n', type, props, plain)], links, sides, given

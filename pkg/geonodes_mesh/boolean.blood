@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/nodes/geometry/nodes/node_geo_boolean.cc and what it needs of
+// source/blender/geometry/intern/mesh_boolean.cc. The solvers are in `exact` and `bmesh`.
+
+namespace geonodes_mesh
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum GeometryNodeMeshBooleanOperation {
+    /// Keep the part of the mesh that is common between all operands
+    Intersect,
+    /// Combine meshes in an additive way
+    Union,
+    /// Combine meshes in a subtractive way
+    @std.Default(default)
+    Difference,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum GeometryNodeMeshBooleanSolver {
+    /// Slower solver with the best results for coplanar faces
+    Exact,
+    /// Simple solver with good performance, without support for overlapping geometry
+    @std.Default(default)
+    Float,
+    /// Fastest solver that works only on manifold meshes but gives better results
+    Manifold,
+}
+
+/// Cut, subtract, or join multiple mesh inputs
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeMeshBoolean", name: "Mesh Boolean")
+pub struct GeometryNodeMeshBoolean {
+    operation: GeometryNodeMeshBooleanOperation = .Difference,
+    solver: GeometryNodeMeshBooleanSolver = .Float,
+}
+
+/// One mesh that takes part, where it is, and the slots of the result that its materials go to.
+priv struct Part { mesh: core.Mesh, at: math.Mat4, slots: Vec<i32> }
+
+priv fn slots_for(m: core.Mesh, mut all: Vec<core.Ptr>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for x in m.materials {
+        if x.is_none() { out.push(-1); continue }
+        if !all.contains(x) { all.push(x) }
+        out.push((all.find_index({ y => y == x }) ?? 0).to_i32())
+    }
+    out
+}
+
+impl geonodes.GeoNode for GeometryNodeMeshBoolean {
+    fn sockets(p: Self) -> core.Sockets {
+        let exact = p.solver == .Exact
+        let minus = p.operation == .Difference
+        core.Sockets {
+            inputs: [
+                geonodes.only(minus, core.socket("Mesh 1", .Geometry, .None)),
+                core.Socket { name: if minus { "Mesh 2" } else { "Mesh" }, identifier: "Mesh 2", type: .Geometry },
+                geonodes.only(exact, core.socket("Self Intersection", .Boolean, .Bool(false))),
+                geonodes.only(exact, core.socket("Hole Tolerant", .Boolean, .Bool(false))),
+            ],
+            outputs: [core.socket("Mesh", .Geometry, .None), geonodes.only(p.solver != .Float, core.socket("Intersecting Edges", .Boolean, .Bool(false)))],
+        }
+    }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let (use_self, holes) = (false, false)
+        if p.solver == .Exact { use_self = e.value("Self Intersection")?; holes = e.value("Hole Tolerant")? }
+        let (parts, slots): (Vec<Part>, Vec<core.Ptr>) = ([], [])
+        let name = ""
+        if p.operation == .Difference {
+            let g = e.geometry("Mesh 1")?
+            name = g.name.clone()
+            if g.mesh is .Some(m) {
+                if m.materials.is_empty() { slots.push(core.Ptr.NONE) }
+                for x in m.materials { if !slots.contains(x) { slots.push(x) } }
+                parts.push(Part { mesh: m.clone(), at: math.Mat4.IDENTITY, slots: [] })
+            }
+        }
+        for v in e.inputs("Mesh 2")? {
+            let g = geonodes.geometry_of(v.clone())
+            if g.mesh is .Some(m) { parts.push(Part { mesh: m.clone(), at: math.Mat4.IDENTITY, slots: slots_for(m, mut slots) }) }
+            if g.instances is .Some(x) {
+                for i in 0..x.handles.len() {
+                    if x.references[x.handles[i].to_u64()] is .Geometry(inner) && inner.mesh is .Some(m) { parts.push(Part { mesh: m.clone(), at: x.transforms[i], slots: slots_for(m, mut slots) }) }
+                }
+            }
+        }
+        if p.solver == .Manifold { e.warn(.Error, "Boolean solver not available (compiled without it)") }
+        if p.solver == .Manifold || parts.is_empty() { e.set_geometry("Mesh", core.GeometrySet {}); return }
+        let crossing: Vec<u32> = []
+        let m = if p.solver == .Float { cut_fast(parts, p.operation, slots) } else { cut_exactly(parts, p.operation, use_self, holes, mut crossing)? }
+        m.materials = slots
+        if p.solver == .Exact { let on = marks(crossing.view_of(), m.edges.len()); offer(mut e, "Intersecting Edges", .Boolean, mut m, .Edge, .Boolean(on)) }
+        let g = core.GeometrySet.from_mesh(m)
+        g.name = name
+        e.set_geometry("Mesh", move g)
+    }
+}
+
+/// `join_meshes_with_transforms`.
+priv fn joined(parts: Vec<Part>) -> core.Mesh {
+    let sets: Vec<core.GeometrySet> = []
+    for x in parts {
+        let m = x.mesh.clone()
+        sets.push(core.GeometrySet { mesh: .Some(m) })
+    }
+    geonodes.join_geometries(move sets).mesh ?? core.Mesh {}
+}
+
+/// The mesh with rotations as four plain numbers, except on corners. The solver gives a new vertex no
+/// rotation, but Blender gives it four zeros.
+priv fn as_numbers(m: core.Mesh, parts: Vec<Part>) -> core.Mesh {
+    let out = m.clone()
+    out.attributes = []
+    for a in m.attributes {
+        let data: core.AttrData = if a.domain != .Corner && a.data is .Quaternion(v) { .Float4([[q.w, q.x, q.y, q.z] for q in v]) } else { a.data.clone() }
+        out.attributes.push(core.Attribute { name: a.name.clone(), domain: a.domain, data })
+    }
+    // What only another mesh has is no rotation here.
+    for x in parts {
+        for a in x.mesh.attributes {
+            if a.domain == .Corner || !(a.data is .Quaternion(_)) || out.attributes.any({ y => y.name == a.name }) { continue }
+            out.attributes.push(core.Attribute { name: a.name.clone(), domain: a.domain, data: .Float4(Vec.filled(m.domain_size(a.domain), [1.0, 0.0, 0.0, 0.0])) })
+        }
+    }
+    out
+}
+
+priv fn turned_back(a: core.Attribute, all: core.Mesh) -> core.Attribute {
+    if a.data is .Float4(v) && all.attributes.any({ x => x.name == a.name && x.data is .Quaternion(_) }) {
+        return core.Attribute { name: a.name.clone(), domain: a.domain, data: .Quaternion([math.Quat { w: q[0], x: q[1], y: q[2], z: q[3] } for q in v]) }
+    }
+    a.clone()
+}
+
+priv struct Ready { mesh: exact.Mesh, at: math.Mat4 }
+
+priv fn solve(inputs: [Ready], how: exact.Options) -> exact.Output {
+    let all: Vec<exact.Operand> = []
+    let same: Vec<i32> = []
+    for x in inputs { all.push(exact.Operand { mesh: x.mesh, transform: x.at, materials: same }) }
+    provide { std.tasks.Tasks.Deterministic } { exact.solid.boolean(all, how) }
+}
+
+/// `mesh_boolean_mesh_arr`.
+priv fn cut_exactly(parts: Vec<Part>, op: GeometryNodeMeshBooleanOperation, use_self: bool, holes: bool, mut crossing: Vec<u32>) -> core.Mesh fails { core.NodeError } {
+    let inputs: Vec<Ready> = []
+    for x in parts { let plain = as_numbers(x.mesh, parts); inputs.push(Ready { mesh: modifiers.boolean_mesh(plain) catch { why => fail core.NodeError { why: why.why } }, at: x.at }) }
+    let r = solve(inputs.view_of(), exact.Options { op: match op { .Intersect => .Intersect, .Union => .Union, .Difference => .Difference }, self_intersection: use_self, hole_tolerant: holes })
+    crossing = r.intersecting_edges.clone()
+    let all = joined(parts)
+    let m = core.Mesh {
+        positions: r.mesh.positions.clone(), edges: r.mesh.edges.clone(), corner_verts: r.mesh.corner_verts.clone(), corner_edges: r.mesh.corner_edges.clone()
+        face_offsets: if r.mesh.face_offsets.is_empty() { [0] } else { r.mesh.face_offsets.clone() }
+        attributes: [turned_back(modifiers.boolean_attribute(a), all) for a in r.mesh.attributes]
+    }
+    m.attributes.retain { a => a.name != "material_index" }
+    if all.attribute<i32>("material_index") is .Some(v) {
+        m.attributes.push(core.Attribute { name: "material_index", domain: .Face, data: .Int([if f >= 0 { v[f.to_u64()] } else { 0 } for f in r.face_from]) })
+    }
+    if !all.weight_offsets.is_empty() {
+        m.weight_offsets.push(0)
+        for v in r.vert_from {
+            if v >= 0 { for k in all.weight_offsets[v.to_u64()]..all.weight_offsets[v.to_u64() + 1] { m.weights.push(all.weights[k.to_u64()]) } }
+            m.weight_offsets.push(m.weights.len().to_u32())
+        }
+    }
+    m
+}
+
+/// `mesh_boolean_float`: one operand after the other.
+priv fn cut_fast(parts: Vec<Part>, op: GeometryNodeMeshBooleanOperation, slots_all: Vec<core.Ptr>) -> core.Mesh {
+    let how = bmesh.Intersect { boolean: .Some(match op { .Intersect => .Intersect, .Union => .Union, .Difference => .Difference }) }
+    let done = parts[0].mesh.clone()
+    for i in 1..parts.len() {
+        let two: Vec<Part> = [Part { mesh: move done, at: if i == 1 { parts[0].at } else { math.Mat4.IDENTITY }, slots: if i == 1 { parts[0].slots.clone() } else { [] } }, Part { mesh: parts[i].mesh.clone(), at: parts[i].at, slots: parts[i].slots.clone() }]
+        if exact.solid.is_mirrored(two[0].at) != exact.solid.is_mirrored(two[1].at) { let n = two[1].mesh.faces_num(); flip_faces(mut two[1].mesh, [f.to_u32() for f in 0..n]) }
+        for x in mut two {
+            let slots = x.slots.clone()
+            // Without the attribute all faces are in slot 0, and that can lead elsewhere too.
+            let had: Vec<i32> = if x.mesh.attribute<i32>("material_index") is .Some(v) { v.to_vec() } else if slots.len() > 0 && slots[0] > 0 { Vec.filled(x.mesh.faces_num(), 0) } else { [] }
+            if !had.is_empty() {
+                x.mesh.attributes.retain { a => a.name != "material_index" }
+                x.mesh.attributes.push(core.Attribute { name: "material_index", domain: .Face, data: .Int([if s >= 0 && s.to_u64() < slots.len() && slots[s.to_u64()] >= 0 { slots[s.to_u64()] } else { s } for s in had]) })
+            }
+            x.mesh.materials = slots_all.clone()
+        }
+        // What only one of them has is blank on the other, and blank colours are white.
+        for k in 0..2 {
+            let more: Vec<core.Attribute> = []
+            for a in two[1 - k].mesh.attributes {
+                if !two[k].mesh.attributes.any({ x => x.name == a.name }) { more.push(core.Attribute { name: a.name.clone(), domain: a.domain, data: unset(a.data, two[k].mesh.domain_size(a.domain)) }) }
+            }
+            for a in more { two[k].mesh.attributes.push(a.clone()) }
+        }
+        let first = two[0].mesh.faces_num()
+        let both = joined(two)
+        let bm = bmesh.from_mesh(both, 1)
+        // The triangles are those of the shapes before they move.
+        let tris = bm.corner_tris_beauty()
+        let verts = two[0].mesh.positions.len()
+        for v in 0..both.positions.len() { let at = two[if v < verts { 0 } else { 1 }].at; if at != math.Mat4.IDENTITY { bm.v[v].co = exact.solid.transform(at, bm.v[v].co) } }
+        bm.normals_update()
+        let side: Vec<i32> = [if f < first { 0 } else { 1 } for f in 0..bm.f.len()]
+        let _ = bm.intersect_tris(side.view_of(), how, tris)
+        bm.to_mesh(mut both)
+        done = both
+    }
+    done
+}
