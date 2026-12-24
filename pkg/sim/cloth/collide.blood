@@ -1,7 +1,402 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from blenkernel/intern/collision.cc.
+// Ported from blenkernel/intern/collision.cc and `cloth_solve_collisions` in SIM_mass_spring.cc.
 
 namespace sim.cloth
 
-/// `cloth_solve_collisions`.
-pub fn Cloth.answer_collisions(mut c: Cloth, at: f32, dt: f32, scale: f32, mut colliders: [sim.collider.Collider]) {}
+/// `CollPair`: the corners on both sides, their weights at the points that touch, and the way out.
+/// A hair has two corners on its side.
+@derive(Copy)
+priv struct Contact { a: [u32; 3], b: [u32; 3], wa: [f32; 3], wb: [f32; 3], normal: math.Vec3, distance: f32 }
+
+/// What one round of contacts is answered with.
+@derive(Copy)
+priv struct Terms {
+    /// The distance to keep, the friction, and the largest impulse squared.
+    margin: f32
+    friction: f32
+    clamp: f32
+    /// `time_multiplier`: steps a frame.
+    rate: f32
+}
+
+/// `cloth_solve_collisions`: finds where the step ends in something, and changes the velocities.
+pub fn Cloth.answer_collisions(mut c: Cloth, at: f32, dt: f32, scale: f32, mut colliders: [sim.collider.Collider]) {
+    if !(c.collision.use_collision || c.collision.use_self_collision) || c.tree.len() == 0 { return }
+    c.solver.solve_positions(dt)
+    for i in 0..c.verts.len() {
+        let x = c.solver.outward(i, c.solver.xnew[i])
+        c.verts[i].tx = x
+        c.verts[i].tv = x.sub(c.verts[i].txold)
+        c.verts[i].push = math.Vec3.ZERO
+    }
+    let rate: f32 = 1.0 / (c.dt * scale)
+    if !c.collide(at / scale, dt / scale, rate, mut colliders) { return }
+    let pins = !c.groups.pin.is_empty()
+    for i in 0..c.verts.len() {
+        if pins && c.verts[i].flags & PINNED != 0 { continue }
+        let v = sim.vec.madd(c.solver.outward(i, c.solver.vnew[i]), c.verts[i].push, rate)
+        c.solver.vnew[i] = c.solver.inward(i, v)
+    }
+}
+
+/// `cloth_bvh_collision`, for the part of the frame from `at` to `at + dt`.
+priv fn Cloth.collide(mut c: Cloth, at: f32, dt: f32, rate: f32, mut colliders: [sim.collider.Collider]) -> bool {
+    let hair = !c.roots.is_empty()
+    let k = c.collision
+    let near: Vec<Vec<sim.bvh.Pair>> = []
+    if k.use_collision {
+        refit(mut c.tree, c.verts, c.tris, c.edges)
+        for i in 0..colliders.len() {
+            colliders[i].move_to(at, at + dt, false)
+            near.push(sim.bvh.overlap(c.tree, colliders[i].tree) { a, _ => hair || meets_objects(c.verts, c.tris[a.to_u64()]) })
+        }
+    }
+    let own: Vec<sim.bvh.Pair> = []
+    if k.use_self_collision && !hair {
+        let sew = c.settings.use_sewing_springs
+        // Blender keeps one tree when the distances are the same.
+        if std.f32.abs(c.margins[0] - c.margins[1]) <= 1.0e-6 {
+            if !k.use_collision { refit(mut c.tree, c.verts, c.tris, []) }
+            own = c.tree.overlap_self() { a, b => meets_itself(c.verts, c.sewn, sew, c.tris[a.to_u64()], c.tris[b.to_u64()]) }
+        } else {
+            refit(mut c.self_tree, c.verts, c.tris, [])
+            own = c.self_tree.overlap_self() { a, b => meets_itself(c.verts, c.sewn, sew, c.tris[a.to_u64()], c.tris[b.to_u64()]) }
+        }
+    }
+    let step = dt
+    let changed: u64 = 0
+    let round: u32 = 0
+    let pins = !c.groups.pin.is_empty()
+    loop {
+        if k.use_collision && !colliders.is_empty() {
+            let found: Vec<Vec<Contact>> = []
+            let any = false
+            for i in 0..colliders.len() {
+                let hits = if hair { c.hair_contacts(near[i], colliders[i]) } else { c.contacts(near[i], colliders[i]) }
+                any = any || !hits.is_empty()
+                found.push(move hits)
+            }
+            if any { changed += c.leave_objects(found, colliders, step, rate) }
+        }
+        if !own.is_empty() {
+            let hits = c.self_contacts(own)
+            if !hits.is_empty() { changed += c.leave_itself(hits, step, rate) }
+        }
+        if changed == 0 { break }
+        for i in 0..c.verts.len() {
+            if pins && c.verts[i].flags & PINNED != 0 { continue }
+            c.verts[i].tx = c.verts[i].txold.add(c.verts[i].tv)
+        }
+        round += 1
+        if k.collision_quality <= round { break }
+    }
+    changed > 0
+}
+
+/// `bvhtree_update_from_cloth`.
+priv fn refit(mut t: sim.bvh.Bvh, verts: [Vert], tris: [[u32; 3]], edges: [[u32; 2]]) {
+    for i in 0..tris.len() {
+        let c = tris[i]
+        t.update_leaf(i, [verts[c[0].to_u64()].tx, verts[c[1].to_u64()].tx, verts[c[2].to_u64()].tx], [])
+    }
+    for i in 0..edges.len() { t.update_leaf(i, [verts[edges[i][0].to_u64()].tx, verts[edges[i][1].to_u64()].tx], []) }
+    t.refit()
+}
+
+@inline(always)
+priv fn shared_flags(verts: [Vert], t: [u32; 3]) -> u32 {
+    verts[t[0].to_u64()].flags & verts[t[1].to_u64()].flags & verts[t[2].to_u64()].flags
+}
+
+/// `cloth_bvh_collision_is_active`.
+priv fn meets_objects(verts: [Vert], t: [u32; 3]) -> bool { shared_flags(verts, t) & (PINNED | NO_OBJECT) == 0 }
+
+/// `cloth_bvh_selfcollision_is_active`.
+priv fn meets_itself(verts: [Vert], sewn: Set<u64>, sew: bool, a: [u32; 3], b: [u32; 3]) -> bool {
+    let fa = shared_flags(verts, a)
+    let fb = shared_flags(verts, b)
+    if (fa | fb) & NO_SELF != 0 || fa & fb & PINNED != 0 { return false }
+    for i in a { for j in b { if i == j || (sew && sewn.contains(pair(i, j))) { return false } } }
+    true
+}
+
+@inline(always)
+priv fn ends(verts: [Vert], t: [u32; 3]) -> [math.Vec3; 3] {
+    [verts[t[0].to_u64()].tx, verts[t[1].to_u64()].tx, verts[t[2].to_u64()].tx]
+}
+
+@inline(always)
+priv fn places(x: [math.Vec3], t: [u32; 3]) -> [math.Vec3; 3] {
+    [x[t[0].to_u64()], x[t[1].to_u64()], x[t[2].to_u64()]]
+}
+
+/// Whether a pair counts as touching.
+@inline(always)
+priv fn touches(n: sim.cloth.contact.Near, margin: f32) -> bool {
+    n.dist <= margin + sim.vec.FLT_EPSILON && n.way.length_sq() > sim.vec.FLT_EPSILON
+}
+
+/// `cloth_bvh_objcollisions_nearcheck` with `cloth_collision`.
+pub fn Cloth.contacts(c: Cloth, near: [sim.bvh.Pair], o: sim.collider.Collider) -> Vec<Contact> {
+    let margin = c.collision.distance_min + o.tree.epsilon
+    let out: Vec<Contact> = []
+    for p in near {
+        let ta = c.tris[p.a.to_u64()]
+        let tb = o.tris[p.b.to_u64()]
+        let a = ends(c.verts, ta)
+        let b = places(o.current_xnew, tb)
+        let n = sim.cloth.contact.triangles(a, b, o.settings.use_culling, o.settings.use_normal)
+        if !touches(n, margin) { continue }
+        out.push(Contact {
+            a: ta
+            b: tb
+            wa: sim.cloth.contact.weights(n.a, a[0], a[1], a[2])
+            wb: sim.cloth.contact.weights(n.b, b[0], b[1], b[2])
+            normal: sim.vec.unit(n.way)
+            distance: n.dist
+        })
+    }
+    out
+}
+
+/// `hair_collision`. It looks for contacts where the collider was at the start of the step.
+pub fn Cloth.hair_contacts(c: Cloth, near: [sim.bvh.Pair], o: sim.collider.Collider) -> Vec<Contact> {
+    let margin = c.collision.distance_min + o.tree.epsilon
+    let out: Vec<Contact> = []
+    for p in near {
+        let e = c.edges[p.a.to_u64()]
+        let tb = o.tris[p.b.to_u64()]
+        let x = c.verts[e[0].to_u64()].tx
+        let y = c.verts[e[1].to_u64()].tx
+        let n = sim.cloth.contact.edge_triangle(x, y, places(o.current_x, tb), o.settings.use_culling, o.settings.use_normal)
+        if !touches(n, margin) { continue }
+        let w = sim.cloth.contact.along_line(n.a, x, y)
+        let b = places(o.current_xnew, tb)
+        out.push(Contact {
+            a: [e[0], e[1], e[1]]
+            b: tb
+            wa: [1.0 - w, w, 0.0]
+            wb: sim.cloth.contact.weights(n.b, b[0], b[1], b[2])
+            normal: sim.vec.unit(n.way)
+            distance: n.dist
+        })
+    }
+    out
+}
+
+/// `cloth_bvh_selfcollisions_nearcheck`.
+pub fn Cloth.self_contacts(c: Cloth, near: [sim.bvh.Pair]) -> Vec<Contact> {
+    let margin: f32 = c.collision.self_distance_min * 2.0
+    let out: Vec<Contact> = []
+    for p in near {
+        // The test is not symmetric, so the order is fixed.
+        let ta = c.tris[std.num.min(p.a, p.b).to_u64()]
+        let tb = c.tris[std.num.max(p.a, p.b).to_u64()]
+        let a = ends(c.verts, ta)
+        let b = ends(c.verts, tb)
+        let n = sim.cloth.contact.triangles(a, b, false, false)
+        if !touches(n, margin) { continue }
+        out.push(Contact {
+            a: ta
+            b: tb
+            wa: sim.cloth.contact.weights(n.a, a[0], a[1], a[2])
+            wb: sim.cloth.contact.weights(n.b, b[0], b[1], b[2])
+            normal: sim.vec.unit(n.way)
+            distance: n.dist
+        })
+    }
+    out
+}
+
+/// `VECADDMUL` with a double: `to += (v * w) * k`, rounded once at the end.
+@inline(always)
+priv fn put2(mut to: math.Vec3, v: math.Vec3, w: f64, k: f64) {
+    to.x = (to.x.to_f64() + v.x.to_f64() * w * k).to_f32()
+    to.y = (to.y.to_f64() + v.y.to_f64() * w * k).to_f32()
+    to.z = (to.z.to_f64() + v.z.to_f64() * w * k).to_f32()
+}
+
+@inline(always)
+priv fn put1(mut to: math.Vec3, v: math.Vec3, k: f64) {
+    to.x = (to.x.to_f64() + v.x.to_f64() * k).to_f32()
+    to.y = (to.y.to_f64() + v.y.to_f64() * k).to_f32()
+    to.z = (to.z.to_f64() + v.z.to_f64() * k).to_f32()
+}
+
+/// The same with floats only.
+@inline(always)
+priv fn put0(mut to: math.Vec3, v: math.Vec3, w: f32, k: f32) {
+    to.x += v.x * w * k
+    to.y += v.y * w * k
+    to.z += v.z * w * k
+}
+
+/// `collision_interpolateOnTriangle`.
+@inline(always)
+priv fn blend(a: math.Vec3, b: math.Vec3, c: math.Vec3, w: [f32; 3]) -> math.Vec3 {
+    let r = math.Vec3.ZERO
+    put1(mut r, a, w[0].to_f64())
+    put1(mut r, b, w[1].to_f64())
+    put1(mut r, c, w[2].to_f64())
+    r
+}
+
+/// How two sides move against each other at a contact.
+@derive(Copy)
+priv struct Meeting {
+    /// The speed towards each other, positive when they meet, and how much too near they are.
+    speed: f32
+    depth: f32
+    /// The direction of the sideways motion, and what friction takes from it.
+    side: math.Vec3
+    drag: f32
+}
+
+@inline(always)
+priv fn meeting(rel: math.Vec3, h: Contact, t: Terms) -> Meeting {
+    let speed = rel.dot(h.normal)
+    let depth = t.margin - h.distance
+    if !(speed > 0.0) { return Meeting { speed, depth, side: math.Vec3.ZERO, drag: 0.0 } }
+    let side = rel.sub(h.normal.scale(speed))
+    let drag = sim.vec.min(side.length(), t.friction * 0.01 * speed)
+    Meeting { speed, depth, side: if drag > sim.vec.FLT_EPSILON { sim.vec.unit(side) } else { side }, drag }
+}
+
+/// The extra push for sides that are too near and hardly part, or a negative number.
+@inline(always)
+priv fn repulsion(m: Meeting, rate: f32, impulse: f64) -> f32 {
+    if !(m.speed < 0.1 * m.depth * rate && m.depth > sim.vec.FLT_EPSILON) { return -1.0 }
+    let r = sim.vec.min(m.depth / rate, 0.1 * m.depth * rate - m.speed)
+    if impulse > sim.vec.FLT_EPSILON.to_f64() { r = sim.vec.min(r, (5.0 * impulse).to_f32()) }
+    sim.vec.max(impulse.to_f32(), r)
+}
+
+/// `cloth_collision_impulse_vert`: a vertex keeps the largest impulse along each axis.
+@inline(always)
+priv fn hit(mut v: Vert, impulse: math.Vec3, clamp: f32) {
+    if clamp > 0.0 && impulse.length_sq() > clamp { return }
+    if std.f32.abs(v.impulse.x) < std.f32.abs(impulse.x) { v.impulse.x = impulse.x }
+    if std.f32.abs(v.impulse.y) < std.f32.abs(impulse.y) { v.impulse.y = impulse.y }
+    if std.f32.abs(v.impulse.z) < std.f32.abs(impulse.z) { v.impulse.z = impulse.z }
+    v.hits += 1
+}
+
+/// `cloth_collision_response_static`.
+pub fn Cloth.answer_object(mut c: Cloth, hits: [Contact], o: sim.collider.Collider, t: Terms) -> bool {
+    let hair = !c.roots.is_empty()
+    let sides: u64 = if hair { 2 } else { 3 }
+    let any = false
+    for h in hits {
+        let a0 = c.verts[h.a[0].to_u64()].tv
+        let a1 = c.verts[h.a[1].to_u64()].tv
+        let v1 = if hair { sim.vec.interp(a0, a1, h.wa[1]) } else { blend(a0, a1, c.verts[h.a[2].to_u64()].tv, h.wa) }
+        let v2 = blend(o.current_v[h.b[0].to_u64()], o.current_v[h.b[1].to_u64()], o.current_v[h.b[2].to_u64()], h.wb)
+        let m = meeting(v2.sub(v1), h, t)
+        let out: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+        if m.speed > 0.0 {
+            if m.drag > sim.vec.FLT_EPSILON {
+                let k: f64 = m.drag.to_f64() / 1.5
+                for i in 0..sides { put2(mut out[i], m.side, h.wa[i].to_f64(), k) }
+            }
+            let stop: f64 = (m.speed / 1.5).to_f64()
+            for i in 0..sides { put2(mut out[i], h.normal, h.wa[i].to_f64(), stop) }
+            let r = repulsion(m, t.rate, stop)
+            if r >= 0.0 { for i in 0..sides { put1(mut out[i], h.normal, (r / 1.5).to_f64()) } }
+            any = true
+        } else if m.depth > sim.vec.FLT_EPSILON {
+            let k: f32 = m.depth / t.rate / 4.5
+            for i in 0..sides { put0(mut out[i], h.normal, h.wa[i], k) }
+            any = true
+        }
+        // Blender's flag outlives the contact that set it.
+        if any { for i in 0..sides { hit(mut c.verts[h.a[i].to_u64()], out[i], t.clamp) } }
+    }
+    any
+}
+
+/// `cloth_selfcollision_response_static`.
+pub fn Cloth.answer_self(mut c: Cloth, hits: [Contact], t: Terms) -> bool {
+    let any = false
+    for h in hits {
+        let v1 = blend(c.verts[h.a[0].to_u64()].tv, c.verts[h.a[1].to_u64()].tv, c.verts[h.a[2].to_u64()].tv, h.wa)
+        let v2 = blend(c.verts[h.b[0].to_u64()].tv, c.verts[h.b[1].to_u64()].tv, c.verts[h.b[2].to_u64()].tv, h.wb)
+        let m = meeting(v2.sub(v1), h, t)
+        let ia: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+        let ib: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+        if m.speed > 0.0 {
+            if m.drag > sim.vec.FLT_EPSILON {
+                let k: f64 = m.drag.to_f64() / 1.5
+                for i in 0..3u64 { put2(mut ia[i], m.side, h.wa[i].to_f64(), k); put2(mut ib[i], m.side, h.wb[i].to_f64(), -k) }
+            }
+            let stop: f64 = (m.speed / 3.0).to_f64()
+            for i in 0..3u64 { put2(mut ia[i], h.normal, h.wa[i].to_f64(), stop); put2(mut ib[i], h.normal, h.wb[i].to_f64(), -stop) }
+            let r = repulsion(m, t.rate, stop)
+            if r >= 0.0 {
+                let k: f64 = (r / 1.5).to_f64()
+                for i in 0..3u64 { put2(mut ia[i], h.normal, h.wa[i].to_f64(), k); put2(mut ib[i], h.normal, h.wb[i].to_f64(), -k) }
+            }
+            any = true
+        } else if m.depth > sim.vec.FLT_EPSILON {
+            let k: f32 = m.depth * 1.0 / t.rate / 9.0
+            for i in 0..3u64 { put0(mut ia[i], h.normal, h.wa[i], k); put0(mut ib[i], h.normal, h.wb[i], -k) }
+            any = true
+        }
+        if any {
+            for i in 0..3u64 { hit(mut c.verts[h.a[i].to_u64()], ia[i], t.clamp) }
+            for i in 0..3u64 { hit(mut c.verts[h.b[i].to_u64()], ib[i], t.clamp) }
+        }
+    }
+    any
+}
+
+/// The impulses become velocities. Says how many vertices changed.
+pub fn Cloth.apply_impulses(mut c: Cloth) -> u64 {
+    let n: u64 = 0
+    for v in mut c.verts {
+        if v.hits == 0 { continue }
+        v.tv = v.tv.add(v.impulse)
+        v.push = v.push.add(v.impulse)
+        v.impulse = math.Vec3.ZERO
+        v.hits = 0
+        n += 1
+    }
+    n
+}
+
+/// `cloth_bvh_objcollisions_resolve`.
+pub fn Cloth.leave_objects(mut c: Cloth, hits: [Vec<Contact>], colliders: [sim.collider.Collider], dt: f32, rate: f32) -> u64 {
+    let n: u64 = 0
+    let clamp = c.collision.impulse_clamp * dt
+    for _ in 0..2u64 {
+        let any = false
+        for i in 0..colliders.len() {
+            let t = Terms {
+                margin: (c.collision.distance_min + colliders[i].tree.epsilon) * (8.0 / 9.0)
+                friction: colliders[i].settings.cloth_friction
+                clamp: clamp * clamp
+                rate
+            }
+            if c.answer_object(hits[i], colliders[i], t) { any = true }
+        }
+        if !any { break }
+        n += c.apply_impulses()
+    }
+    n
+}
+
+/// `cloth_bvh_selfcollisions_resolve`.
+pub fn Cloth.leave_itself(mut c: Cloth, hits: [Contact], dt: f32, rate: f32) -> u64 {
+    let n: u64 = 0
+    let clamp = c.collision.self_impulse_clamp * dt
+    let t = Terms {
+        margin: (2.0 * c.collision.self_distance_min) * (8.0 / 9.0)
+        friction: c.collision.self_friction
+        clamp: clamp * clamp
+        rate
+    }
+    for _ in 0..2u64 {
+        if !c.answer_self(hits, t) { break }
+        n += c.apply_impulses()
+    }
+    n
+}
