@@ -22,7 +22,7 @@ A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one
 
 "scene" is what is there before the nodes: {"objects": {"a": {"geometry": .., "props": {"location": [1, 2, 3]}},
 "eye": {"camera": {"lens": 35}}}, "collections": {"c": {"objects": ["a"], "children": [], "props": {}}},
-"props": {"render.resolution_x": 640}}. A collection comes after those inside it.
+"images": {"i": {"file": "./a.png"}, "g": {"props": {"generated_type": "UV_GRID"}}}, "props": {"render.resolution_x": 640}}. A collection comes after those inside it.
 
 "inputs" and "props" are those of the group. What the group has no input for says which modes of the
 nodes inside it the case goes through, for the score.
@@ -96,6 +96,10 @@ def make_scene(case):
                 value = data_block(value["data"], value["name"])
             setattr(at, last, value)
 
+    for name, w in (spec.get("images") or {}).items():
+        made = bpy.data.images.load(w["file"]) if "file" in w else bpy.data.images.new(name, 4, 4, alpha=True)
+        made.name = name
+        put(made, w.get("props") or {})
     for name, w in (spec.get("objects") or {}).items():
         if "camera" in w:
             data = bpy.data.cameras.new(name)

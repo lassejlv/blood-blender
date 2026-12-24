@@ -3,7 +3,7 @@
 
     python3 pkg/geonodes_scene/parity.py     from the root of the repository
 """
-import json,os,random
+import gzip,json,os,random,struct,zlib
 R=random.Random(11); HERE='pkg/geonodes_scene/'; G='GeometryNode'; F='FunctionNode'
 TREE='./../geonodes_check/oracle.py:tree'; NODE='./../geonodes_check/oracle.py:node'; T=(1e-6,2e-6); C=[]
 r=lambda a,b:round(R.uniform(a,b),4)
@@ -39,7 +39,7 @@ def change(node,geo,nodes=(),links=(),socket='Instances',out=None,props=None,**i
     return {'interface':{'in':GEO,'out':GEO},'nodes':[N('n',G+node,props,**i)]+list(nodes),'links':[['Group Input','Geometry','n',socket],['n',out or socket,'Group Output','Geometry']]+list(links),'inputs':{'Geometry':geo},'props':props or {}}
 def table(geo,nodes,outs,domain,n=24,feature_props=None,links=()):
     """Reads fields element by element with Sample Index."""
-    K={'FLOAT':'NodeSocketFloat','INT':'NodeSocketInt','BOOLEAN':'NodeSocketBool','FLOAT_VECTOR':'NodeSocketVector','QUATERNION':'NodeSocketRotation','FLOAT4X4':'NodeSocketMatrix'}
+    K={'FLOAT':'NodeSocketFloat','INT':'NodeSocketInt','BOOLEAN':'NodeSocketBool','FLOAT_VECTOR':'NodeSocketVector','FLOAT_COLOR':'NodeSocketColor','QUATERNION':'NodeSocketRotation','FLOAT4X4':'NodeSocketMatrix'}
     ns=list(nodes); ls=list(links); o=[]
     for i,(a,b,t) in enumerate(outs):
         ns.append(N('s%d'%i,G+'SampleIndex',{'data_type':t,'domain':domain})); o.append(['R%d'%i,K[t]])
@@ -141,6 +141,41 @@ check('import csv',G+'ImportCSV',[from_file('ImportCSV','./files/table.csv','Poi
 check('import ply',G+'ImportPLY',[from_file('ImportPLY',FM+'ply/'+f,'Mesh') for f in ('text.ply','bent.ply','in/words.ply','in/points.ply','in/strips.ply','both.ply','uvs.ply','in/big.ply','in/splat.ply')],T)
 check('import stl',G+'ImportSTL',[from_file('ImportSTL',FM+'stl/'+f,'Mesh') for f in ('text.stl','in/odd.stl','plain.stl')],T)
 check('import obj',G+'ImportOBJ',[from_file('ImportOBJ',FM+'obj/'+f,'Instances') for f in ('plain.obj','full.obj','splines.obj','bits.obj','triangles.obj','in/colors.obj','in/curves.obj','in/names.obj','in/points.obj','in/materials.obj')],T)
+# Images, and Gaussian splats in SPZ.
+W=random.Random(5)
+def binary(name,data): open(HERE+'files/'+name,'wb').write(data); return './files/'+name
+def png(name,w,h,bits,channels):
+    chunk=lambda t,d: struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d))
+    rows=b''.join(b'\0'+W.randbytes(w*channels*bits//8) for _ in range(h))
+    return binary(name,b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,bits,{1:0,3:2,4:6}[channels],0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b''))
+def tga(name,w,h): return binary(name,struct.pack('<BBBHHBHHHHBB',0,0,2,0,0,0,0,0,w,h,32,8)+W.randbytes(w*h*4))
+def tiff(name,w,h):
+    tags=[(256,3,w),(257,3,h),(258,3,8),(259,3,1),(262,3,1),(273,4,8+2+12*9+4),(277,3,1),(278,3,h),(279,4,w*h)]
+    return binary(name,struct.pack('<2sHIH',b'II',42,8,len(tags))+b''.join(struct.pack('<HHII',t,k,1,v) for t,k,v in tags)+bytes(4)+W.randbytes(w*h))
+def spz(name,version,degree,n=6,fraction=12):
+    sh=(degree+1)**2-1; parts=[W.randbytes(n*k) for k in (9,1,3,3,3 if version==2 else 4,sh*3)]; head=lambda streams:struct.pack('<4sIIBBBB',b'NGSP',version,n,degree,fraction,0,streams)
+    if version<4: return binary(name,gzip.compress(head(0)+b''.join(parts),mtime=0))
+    raw=[b'\x28\xb5\x2f\xfd\xa0'+struct.pack('<I',len(p))+struct.pack('<I',1|len(p)<<3)[:3]+p for p in parts]
+    return binary(name,head(6)+struct.pack('<I12x',32)+b''.join(struct.pack('<QQ',len(z),len(p)) for z,p in zip(raw,parts))+b''.join(raw))
+SPLATS=[spz('v2.spz',2,1),spz('v3.spz',3,3),spz('v3_none.spz',3,0),spz('v4.spz',4,4),spz('v4_two.spz',4,2)]
+check('import spz',G+'ImportSPZ',[from_file('ImportSPZ',f,'Points') for f in SPLATS],T)
+IMAGES={'rgba':{'file':png('rgba.png',7,5,8,4)},'deep':{'file':png('deep.png',5,4,16,4)},'rgb':{'file':png('rgb.png',6,6,8,3)},'grey':{'file':png('grey.png',4,3,8,1)},'targa':{'file':tga('straight.tga',5,3)},'tiff':{'file':tiff('grey.tif',6,4)},'light':{'file':'./../pixels/fixtures/hdr/narrow.hdr'},
+    'plain':{'props':{'generated_width':3,'generated_height':2,'generated_color':[.2,.5,.9,.6]}},'grid':{'props':{'generated_type':'UV_GRID','generated_width':80,'generated_height':70}},'floats':{'props':{'use_generated_float':True,'generated_type':'UV_GRID','generated_width':70,'generated_height':40}},
+    'packed':{'file':'./files/rgba.png','props':{'alpha_mode':'CHANNEL_PACKED'}},'opaque':{'file':'./files/rgba.png','props':{'alpha_mode':'NONE'}},'multiplied':{'file':'./files/rgba.png','props':{'alpha_mode':'PREMUL'}}}
+def with_image(name,case): case['scene']={'images':{name:IMAGES[name]}}; return case
+IMG=lambda n:{'data':'IMAGE','name':n}
+OUT=[['Width','NodeSocketInt'],['Height','NodeSocketInt'],['Has Alpha','NodeSocketBool'],['Frame Count','NodeSocketInt'],['FPS','NodeSocketFloat']]
+info=lambda n,nodes,links:with_image(n,{'interface':{'in':[],'out':OUT},'nodes':nodes,'links':links+[['n',o,'Group Output',o] for o,_ in OUT],'inputs':{}})
+check('image info',G+'ImageInfo',[info(n,[N('n',G+'ImageInfo',Image=IMG(n))],[]) for n in IMAGES])
+check('image',G+'InputImage',[info(n,[N('i',G+'InputImage',{'image':IMG(n)}),N('n',G+'ImageInfo')],[['i','Image','n','Image']]) for n in ('rgba','light')])
+SPOTS=shape('spots',{'points':floats(180,-1.6,1.6),'attributes':{}})
+def lookup(n,how='Linear',past='REPEAT'):
+    p={'interpolation':how,'extension':past}
+    return with_image(n,table(SPOTS,[N('n',G+'ImageTexture',p,Image=IMG(n))],[('n','Color','FLOAT_COLOR'),('n','Alpha','FLOAT')],'POINT',60,p))
+check('image texture',G+'ImageTexture',[lookup('rgba',h,p) for h in ('Linear','Closest','Cubic') for p in ('REPEAT','EXTEND','CLIP','MIRROR')]+[lookup(n) for n in IMAGES if n!='rgba'],(1e-6,4e-6))
+some=rnd('ids','INT',9,Min=0,Max=6)
+check('merge points',G+'MergePoints',[change('MergePoints',g,[some],[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,SUZ,ALL)]+[change('MergePoints',g,[some,sel],S+[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,ALL)]+[change('MergePoints',ALL,socket='Geometry')],T)
+check('set point cloud type',G+'PointsSetType',[change('PointsSetType',g,socket='Points',Type=t) for g in (PTS,ALL) for t in ('3D Gaussian Splat','Points')],T)
 # The normals of this file point almost exactly against those of its faces. There the direction of the stored turn is noise, and Blender itself is off by 5e-4.
 turned=from_file('ImportPLY',FM+'ply/cut.ply','Mesh'); turned['nodes']+=[N('nn',G+'InputNormal'),N('st',G+'StoreNamedAttribute',{'data_type':'FLOAT_VECTOR','domain':'CORNER'},Name='normal')]
 turned['links']=[['n','Mesh','st','Geometry'],['nn','Normal','st','Value'],['st','Geometry','Group Output','Geometry']]; turned['attributes']=['normal','sharp_edge','Left side','Right']
