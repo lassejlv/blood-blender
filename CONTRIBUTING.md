@@ -27,7 +27,7 @@ blood check && blood test && blood lint && blood build app.main -o out/blood-ble
 A struct holds the properties. Its doc comment is the description, and `@core.Rna(..)` sets labels, limits and units.
 
 ```blood
-// pkg/ops/modifier.blood
+// pkg/modifiers/stack.blood
 /// Move modifier up in the stack
 @derive(core.Rna, std.Default, ops.Op)
 @ops.Op(id: "object.modifier_move_up", name: "Move Up Modifier")
@@ -36,13 +36,13 @@ pub struct ModifierMoveUp {
     @core.Rna(hidden: true)
     modifier: str = "",
 }
-impl Operator for ModifierMoveUp {
-    fn op_poll(c: Context) -> Option<str> { needs_active(c) }
-    fn op_exec(mut c: Context, p: Self) -> Status fails { Error } {
+impl ops.Operator for ModifierMoveUp {
+    fn op_poll(c: ops.Context) -> Option<str> { stack_poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
         let i = active_modifier(c, p.modifier)?
         if i == 0 { return .Cancelled }
-        move_modifier(mut c, i, i - 1)
-        .Finished
+        let ob = c.doc.active()
+        if stack_move(mut c, ob, i, i - 1) { .Finished } else { .Cancelled }
     }
 }
 ```
