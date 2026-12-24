@@ -21,9 +21,10 @@ def add(name, spec):
     for layer in spec["layers"]:
         to, _, source = layer.partition("=")
         a = raw["attributes"][source or to]
-        if a["type"] == "BYTE_COLOR":
+        if a["type"] in ("BYTE_COLOR", "FLOAT4"):
             new = me.attributes.new(to, a["type"], a["domain"].upper())
-            new.data.foreach_set("color_srgb", [x / 255 for x in a["data"]])
+            byte = a["type"] == "BYTE_COLOR"
+            new.data.foreach_set("color_srgb" if byte else "vector", [x / 255 if byte else x for x in a["data"]])
         else:
             items.add_attribute(me, to, a)
     elems = me.vertices, me.edges, me.polygons
@@ -63,10 +64,11 @@ def shown(me):
 def values(a, w):
     if a.data_type == "STRING":
         return None
-    if a.data_type == "BYTE_COLOR":
+    if a.data_type in ("BYTE_COLOR", "FLOAT4"):
+        byte = a.data_type == "BYTE_COLOR"
         data = numpy.empty(len(a.data) * 4, numpy.float32)
-        a.data.foreach_get("color_srgb", data)
-        return {"domain": a.domain.lower(), "size": 4, "data": w.array(numpy.rint(data * 255))}
+        a.data.foreach_get("color_srgb" if byte else "vector", data)
+        return {"domain": a.domain.lower(), "size": 4, "data": w.array(numpy.rint(data * 255) if byte else data)}
     data, size, kind = items.attribute_array(a, len(a.data))
     return {"domain": a.domain.lower(), "size": size, "data": w.array(data, kind)}
 
