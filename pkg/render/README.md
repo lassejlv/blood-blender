@@ -9,6 +9,8 @@ For interactive rendering use `render.Job.start(mut context, request, move image
 
 `prepare` updates the dependency graph and snapshots evaluated meshes, material slots, parenting, camera, lights and world. This is a still-frame operator. It does not yet gather motion steps, collection instances or curves from the document. Cycles options absent from the document are operator properties. Default: 16 samples, blue noise, Standard display. The working limit is 16 megapixels. `tools/document.py` builds the Blender reference for the operator test.
 
+`Render.passes` takes view-layer property names such as `use_pass_normal` and `use_pass_z`. `Job.read_pass` returns the matching bottom-up float buffer. Published `render.result.passes` uses Blender's pass names, with `channels` and base64 little-endian f32 `data` per entry. Layer sample counts can override the scene limit, be bounded by it, or be ignored. `render.swap_dimensions` swaps X and Y. The generated registry picks up both operators through `tools/wire/wire`.
+
 ## Materials
 
 `render.Library` implements `trace.Materials` with `shade` programs. Build a material with `Library.tree` for a `core.NodeTree`, or `Library.compile` for a `shade.Graph`. Add materials in shader-slot order, then assign `scene.shaders = library.shaders()`. `combined` returns scene-linear premultiplied RGBA in a `pixels.Buffer`. `display` and `png` produce straight display pixels, Standard or Raw, with exposure in stops.
@@ -24,3 +26,5 @@ blood build render.main -o /tmp/render
 ```
 
 The exporter creates `still.blend`, evaluates the geometry, writes the shader graphs, and renders `cycles.png` and `cycles.f32` in Blender 5.3.1. The Blood executable reads only the scene, graphs and textures, not Blender's result. It writes a PNG and a scene-linear `.f32` sidecar. The fixture is the same script at its default 48×30, 16 samples. `blood test pkg/render` compares all RGBA channels against the EXR values (RMS <2e-5, maximum <1e-3 for accumulated glossy paths). The exported folder is a trusted test input, not a `.blend` reader.
+
+`tools/parity/parity --from pkg/render` checks the document and shader paths. Run `blender -b -P pkg/render/tools/shaders.py` to regenerate the shader **inputs** under `inputs/`. The oracle rebuilds each graph in Blender, checks that its serialized inputs still agree, and compares the render against the unmodified scene for effect. Linear passes allow 1e-4 absolute plus 2e-5 relative error per channel and 2e-5 RMS; byte output allows one code value. The checks retain known discrepancies on refraction at shared triangle edges and on glass touching the floor.
