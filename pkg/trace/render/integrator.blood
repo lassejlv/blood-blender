@@ -299,7 +299,7 @@ priv fn after_surface<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut
     p.phase = .Intersect
     let label = shade_surface(k, m, f, mut w, mut row, mut p)
     if label == LABEL_NONE { return false }
-    if k.use_shadow_linking && label & LABEL_TRANSPARENT == 0 { shade_linked_light(k, m, f, mut w, mut row, p) }
+    if k.use_shadow_linking && label & (LABEL_TRANSPARENT | LABEL_SUBSURFACE) == 0 { shade_linked_light(k, m, f, mut w, mut row, p) }
     true
 }
 
@@ -481,7 +481,7 @@ priv fn write_data<M: Materials>(k: Kernel, m: M, f: Film, mut row: [f32], mut p
             f.add_id(mut row, p.at, PASS_CRYPTO_ASSET, ob.crypto_asset, weight)
         }
     }
-    if f.has(PASS_DIFFUSE_COLOR) { f.add3(mut row, p.at, PASS_DIFFUSE_COLOR, mul3(s.color_of(k, m, LOBE_DIFFUSE, true, true), p.throughput)) }
+    if f.has(PASS_DIFFUSE_COLOR) { f.add3(mut row, p.at, PASS_DIFFUSE_COLOR, mul3(s.color_of(k, m, LOBE_DIFFUSE | LOBE_SUBSURFACE, true, true), p.throughput)) }
     if f.has(PASS_GLOSSY_COLOR) { f.add3(mut row, p.at, PASS_GLOSSY_COLOR, mul3(s.color_of(k, m, LOBE_GLOSSY | LOBE_GLASS, true, false), p.throughput)) }
     if f.has(PASS_TRANSMISSION_COLOR) {
         f.add3(mut row, p.at, PASS_TRANSMISSION_COLOR, mul3(s.color_of(k, m, LOBE_TRANSMISSION | LOBE_GLASS, false, true), p.throughput))
@@ -494,27 +494,43 @@ priv fn write_data<M: Materials>(k: Kernel, m: M, f: Film, mut row: [f32], mut p
     }
 }
 
+/// The part of `integrate_surface` that a way out from under a surface skips. False ends the path.
+priv fn surface_before_light<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut p: Path, flag: u32) -> bool {
+    if k.settings.bake_filter is .Some(filter) { w.main.filter_bake(filter, p.visibility & VISIBLE_CAMERA != 0) }
+    w.main.blur_lobes(k, m, p.min_pdf)
+    let hole = (w.main.flag & SR_HOLDOUT != 0 || w.main.object_flag & OB_HOLDOUT != 0) && flag & PATH_TRANSPARENT_BACKGROUND != 0
+    if hole {
+        let cut = w.main.holdout()
+        f.add_clear(k, mut row, p.at, flag, average3(mul3(cut, p.throughput)))
+        if cut.x == 1.0 && cut.y == 1.0 && cut.z == 1.0 { return false }
+    }
+    if w.main.flag & SR_EMISSION != 0 { surface_emission(k, f, mut row, p, w.main) }
+    if !p.pay_for_survival() { return false }
+    write_data(k, m, f, mut row, mut p, w.main)
+    true
+}
+
 /// `integrate_surface`: what a surface adds, and where the path goes from it. `LABEL_NONE` ends the path.
 priv fn shade_surface<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut p: Path) -> u32 {
     w.main.from_hit(k, p.ray, p.hit)
     let flag = p.flag
     let label = LABEL_NONE
     if w.main.shader_flag & SD_ONLY_VOLUME == 0 {
-        w.main.evaluate(k, m, p.info(), if flag & PATH_END != 0 { 0 } else { MAX_LOBES })
-        if k.settings.bake_filter is .Some(filter) { w.main.filter_bake(filter, p.visibility & VISIBLE_CAMERA != 0) }
-        w.main.blur_lobes(k, m, p.min_pdf)
-        let hole = (w.main.flag & SR_HOLDOUT != 0 || w.main.object_flag & OB_HOLDOUT != 0) && flag & PATH_TRANSPARENT_BACKGROUND != 0
-        if hole {
-            let cut = w.main.holdout()
-            f.add_clear(k, mut row, p.at, flag, average3(mul3(cut, p.throughput)))
-            if cut.x == 1.0 && cut.y == 1.0 && cut.z == 1.0 { return LABEL_NONE }
+        let leaving = flag & PATH_SUBSURFACE != 0
+        if !leaving || w.main.shader_flag & SD_SUBSURFACE_BUMP != 0 {
+            w.main.evaluate(k, m, p.info(), if flag & PATH_END != 0 { 0 } else { MAX_LOBES })
         }
-        if w.main.flag & SR_EMISSION != 0 { surface_emission(k, f, mut row, p, w.main) }
-        if !p.pay_for_survival() { return LABEL_NONE }
-        write_data(k, m, f, mut row, mut p, w.main)
+        if w.main.flag & SR_DISPERSION != 0 && p.flag & PATH_SPECTRAL == 0 {
+            p.throughput = mul3(p.throughput, Materials.dispersion(m, p.rng.wavelength(k.sampler)))
+            p.flag |= PATH_SPECTRAL
+        }
+        if leaving {
+            w.main.way_out(m, w.main.shader_flag & SD_SUBSURFACE_BUMP != 0)
+            p.flag &= ~PATH_SUBSURFACE
+        } else if !surface_before_light(k, m, f, mut w, mut row, mut p, flag) { return LABEL_NONE }
         direct_light(k, m, f, mut w, mut row, p)
         if f.has(PASS_AO) || k.settings.ao_additive != 0.0 { ambient_occlusion(k, m, f, mut w, mut row, p) }
-        label = bounce(k, m, w.main, mut p)
+        label = bounce(k, m, w.main, mut w.stack, mut p)
     } else {
         if !p.pay_for_survival() || !p.next_volume() { return LABEL_NONE }
         p.ray.tmin = t_offset(w.main.ray_length)
@@ -607,9 +623,12 @@ priv fn ambient_occlusion<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker,
 }
 
 /// `integrate_surface_bsdf_bssrdf_bounce`
-priv fn bounce<M: Materials>(k: Kernel, m: M, s: Shading, mut p: Path) -> u32 {
-    if s.flag & SR_BSDF == 0 { return LABEL_NONE }
-    let b = s.sample_one(k, m, p.rng.d3(k.sampler, DIM_BSDF))
+priv fn bounce<M: Materials>(k: Kernel, m: M, s: Shading, mut st: Stack, mut p: Path) -> u32 {
+    if s.flag & (SR_BSDF | SR_BSSRDF) == 0 || s.lobes.is_empty() { return LABEL_NONE }
+    let r = p.rng.d3(k.sampler, DIM_BSDF)
+    let at = s.pick_lobe(mut r.z)
+    if s.lobes[at].class == LOBE_SUBSURFACE { return under_surface(k, m, s, mut st, mut p, at) }
+    let b = s.sample_one(k, m, at, r)
     if b.pdf == 0.0 || is_zero3(b.eval.sum) { return LABEL_NONE }
     if b.label & LABEL_PORTAL != 0 {
         let delta = s.p.sub(b.origin)

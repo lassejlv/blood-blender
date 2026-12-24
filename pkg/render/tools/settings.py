@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Render the scene of document.py twice, without and with one setting.
+"""Render the scene of document.py twice, without and with one setting, or one graph for a node.
 
 A case can replace the shader graph of "paint" (the cubes), "ground" or "sky", and set what the setting
 needs in "cycles", "cycles_object", "cycles_material", "cycles_light", "cycles_world", "render" and "layer".
@@ -43,6 +43,9 @@ def images(passes, writer):
 def check(case, writer):
     s = document.build()
     cube = s.objects["Cube"]
+    node = case["feature"].startswith("node.")
+    if node:
+        before, _ = document.x.render()
     for word, tree in (("paint", cube.data.materials[0].node_tree), ("ground", s.objects["Plane"].data.materials[0].node_tree),
                        ("sky", s.world.node_tree)):
         if word in case:
@@ -57,7 +60,8 @@ def check(case, writer):
             setattr(target, key, value)
     if "gi" in case:
         s.world.light_settings.ao_factor, s.world.light_settings.distance = case["gi"]
-    before, _ = document.x.render()
+    if not node:
+        before, _ = document.x.render()
     if case["feature"].startswith("setting."):
         for key, value in case.get("props", {}).items():
             setattr(own[case["feature"].split(".")[1]], key, value)
