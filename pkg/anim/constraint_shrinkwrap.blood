@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The Shrinkwrap constraint: moves the owner to a mesh, and can turn it along the surface.
-//! The search looks at every triangle; there is no tree to build or keep.
+//! The nearest surface is found with Blender's own tree, because where faces meet the first one met
+//! gives the normal. The other searches look at every triangle.
 //! Ported from blenkernel `constraint.cc` and the parts of `shrinkwrap.cc` it calls, blenlib
-//! `math_geom.cc` (closest point, ray, barycentric weights) and `math_solvers.cc`.
+//! `math_geom.cc` (closest point, ray, barycentric weights), `math_solvers.cc` and
+//! `BLI_kdopbvh.cc` (the tree).
 namespace anim
 
-/// An evaluated triangulated mesh, in Blender's flat arrays.
+/// An evaluated triangulated mesh, in Blender's flat arrays. Call `constraint_mesh_prepare` on it
+/// once before using it.
 @derive(Eq)
 pub struct ConstraintMesh {
     positions: Vec<[f32; 3]> = [],
@@ -23,9 +26,16 @@ pub struct ConstraintMesh {
     edges: Vec<[u32; 2]> = [],
     corner_edges: Vec<u32> = [],
     boundary: ConstraintMeshBoundary = ConstraintMeshBoundary {},
+    tree: ConstraintMeshTree = ConstraintMeshTree {},
+}
+/// Fills in `tree`, and with the edges given, `boundary`. Without a tree the nearest surface is
+/// still found, by looking at every triangle; where several faces are as near, another one may win.
+pub fn constraint_mesh_prepare(mut m: ConstraintMesh) {
+    if !m.corner_edges.is_empty() { m.boundary = constraint_mesh_boundary(m) }
+    m.tree = constraint_mesh_tree(m)
 }
 
-/// The open edges of a mesh: `ShrinkwrapBoundaryData`. Made by `constraint_mesh_boundary`.
+/// The open edges of a mesh: `ShrinkwrapBoundaryData`.
 @derive(Eq)
 pub struct ConstraintMeshBoundary {
     /// All empty when there are none.
@@ -59,9 +69,10 @@ priv fn constraint_tri_edges(m: ConstraintMesh, tri: u64) -> [i64; 3] {
     r
 }
 
-/// `shrinkwrap_build_boundary_data`. Target Normal Project reads it from `mesh.boundary`; without
-/// it, points beyond an open edge find the nearest surface instead of the edge.
-pub fn constraint_mesh_boundary(m: ConstraintMesh) -> ConstraintMeshBoundary {
+/// `shrinkwrap_build_boundary_data`, for Target Normal Project. Blender 5.3 forgets to clear the
+/// memory it adds the directions up in, so near open edges its own result changes from run to run;
+/// this is what it gives when that memory happens to be zero.
+priv fn constraint_mesh_boundary(m: ConstraintMesh) -> ConstraintMeshBoundary {
     let uses: Vec<u8> = Vec.filled(m.edges.len(), 0)
     for e in m.corner_edges { if uses[e.to_u64()] < 2 { uses[e.to_u64()] += 1 } }
     let r = ConstraintMeshBoundary {}
@@ -162,14 +173,176 @@ priv fn constraint_tri_weights(t: [[f32; 3]; 3], co: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// The nearest point of the surface: `mesh_corner_tris_nearest_point` over all triangles.
+/// The triangles of a mesh in nested boxes: the `BVHTree` of `Mesh::bvh_corner_tris`, with two
+/// children to a node.
+@derive(Eq)
+pub struct ConstraintMeshTree {
+    /// Node 0 is not used, node 1 is the root.
+    nodes: Vec<ConstraintMeshNode> = [],
+    /// The box of each triangle: low and high along X, Y and Z.
+    leaf_boxes: Vec<[f32; 6]> = [],
+}
+@derive(Copy, Eq, Show)
+pub struct ConstraintMeshNode {
+    bounds: [f32; 6] = [0.0; 6],
+    axis: u64 = 0,
+    /// A node, or a triangle when `leaf` is on. The second is -1 when there is only one.
+    children: [i64; 2] = [-1, -1],
+    leaf: [bool; 2] = [false, false],
+}
+
+priv const CONSTRAINT_EMPTY_BOX: [f32; 6] =
+    [3.402_823_5e38, -3.402_823_5e38, 3.402_823_5e38, -3.402_823_5e38, 3.402_823_5e38, -3.402_823_5e38]
+
+/// `implicit_leafs_index` for two children: the first leaf under the `child`th node at a depth.
+priv fn constraint_tree_first(leafs: i64, remain: i64, per_child: [i64; 34], depth: u64, child: i64) -> i64 {
+    let first = child * per_child[depth - 1]
+    if first <= remain { return first }
+    if per_child[depth] != 0 { return leafs - ((1i64 << (depth - 1).to_i64()) - child) * per_child[depth] }
+    remain
+}
+
+/// `partition_nth_element`: puts the leaf that belongs at `n` there, by the high side of its box.
+priv fn constraint_tree_split(mut order: [u32], boxes: [[f32; 6]], from: i64, to: i64, n: i64, side: u64) {
+    let begin = from
+    let end = to
+    while end - begin > 3 {
+        let lo = boxes[order[begin.to_u64()].to_u64()][side]
+        let mid = boxes[order[((begin + end) / 2).to_u64()].to_u64()][side]
+        let hi = boxes[order[(end - 1).to_u64()].to_u64()][side]
+        let x = if mid < lo { if hi < mid { mid } else if hi < lo { hi } else { lo } } else if hi < mid { if hi < lo { lo } else { hi } } else { mid }
+        let i = begin
+        let j = end
+        loop {
+            while boxes[order[i.to_u64()].to_u64()][side] < x { i += 1 }
+            j -= 1
+            while x < boxes[order[j.to_u64()].to_u64()][side] { j -= 1 }
+            if !(i < j) { break }
+            let t = order[i.to_u64()]
+            order[i.to_u64()] = order[j.to_u64()]
+            order[j.to_u64()] = t
+            i += 1
+        }
+        if i <= n { begin = i } else { end = i }
+    }
+    for i in begin..end {
+        let j = i
+        let t = order[i.to_u64()]
+        while j != begin && boxes[t.to_u64()][side] < boxes[order[(j - 1).to_u64()].to_u64()][side] {
+            order[j.to_u64()] = order[(j - 1).to_u64()]
+            j -= 1
+        }
+        order[j.to_u64()] = t
+    }
+}
+
+/// `BLI_bvhtree_insert` for each triangle and `BLI_bvhtree_balance`.
+priv fn constraint_mesh_tree(m: ConstraintMesh) -> ConstraintMeshTree {
+    let r = ConstraintMeshTree {}
+    let count = m.corner_tris.len()
+    if count == 0 { return r }
+    let order: Vec<u32> = Vec.with_capacity(count)
+    r.leaf_boxes = Vec.with_capacity(count)
+    for i in 0..count {
+        let b = CONSTRAINT_EMPTY_BOX
+        for p in constraint_tri_co(m, i) {
+            for k in 0..3u64 {
+                b[k * 2] = minf(p[k], b[k * 2])
+                b[k * 2 + 1] = maxf(p[k], b[k * 2 + 1])
+            }
+        }
+        for k in 0..3u64 {
+            b[k * 2] -= FLT_EPSILON
+            b[k * 2 + 1] += FLT_EPSILON
+        }
+        r.leaf_boxes.push(b)
+        order.push(i.to_u32())
+    }
+    let leafs = count.to_i64()
+    let per_child: [i64; 34] = [0; 34]
+    per_child[0] = 1
+    while per_child[0] < leafs { per_child[0] *= 2 }
+    for d in 1..33u64 { per_child[d] = per_child[d - 1] / 2 }
+    let remain = 2 * (leafs - per_child[1])
+    let branches = std.num.max(1, leafs - 1)
+    r.nodes = Vec.filled(branches.to_u64() + 1, ConstraintMeshNode {})
+    let level: i64 = 1
+    let depth: u64 = 1
+    while level <= branches {
+        for j in level..std.num.min(level * 2, branches + 1) {
+            let begin = if leafs == 1 { 0 } else { constraint_tree_first(leafs, remain, per_child, depth, j - level) }
+            let end = if leafs == 1 { 1 } else { constraint_tree_first(leafs, remain, per_child, depth, j - level + 1) }
+            let node = ConstraintMeshNode { bounds: CONSTRAINT_EMPTY_BOX }
+            for i in begin..end {
+                let b = r.leaf_boxes[order[i.to_u64()].to_u64()]
+                for k in 0..3u64 {
+                    node.bounds[k * 2] = minf(b[k * 2], node.bounds[k * 2])
+                    node.bounds[k * 2 + 1] = maxf(b[k * 2 + 1], node.bounds[k * 2 + 1])
+                }
+            }
+            let b = node.bounds
+            let x = b[1] - b[0]
+            let y = b[3] - b[2]
+            let z = b[5] - b[4]
+            node.axis = if x > y { if x > z { 0 } else { 2 } } else if y > z { 1 } else { 2 }
+            if leafs == 1 {
+                node.children[0] = 0
+                node.leaf[0] = true
+            } else {
+                let middle = constraint_tree_first(leafs, remain, per_child, depth + 1, (j - level) * 2 + 1)
+                constraint_tree_split(mut order, r.leaf_boxes, begin, end, middle, node.axis * 2 + 1)
+                for k in 0..2u64 {
+                    let first = if k == 0 { begin } else { middle }
+                    let size = (if k == 0 { middle } else { end }) - first
+                    if size == 1 { node.children[k] = order[first.to_u64()].to_i64() } else if size > 1 { node.children[k] = j * 2 + k.to_i64() }
+                    node.leaf[k] = size == 1
+                }
+            }
+            r.nodes[j.to_u64()] = node
+        }
+        level *= 2
+        depth += 1
+    }
+    r
+}
+
+/// `calc_nearest_point_squared`
+priv fn constraint_box_distance(b: [f32; 6], co: [f32; 3]) -> f32 {
+    lensq3([
+        co[0] - minf(b[1], maxf(b[0], co[0])), co[1] - minf(b[3], maxf(b[2], co[1])), co[2] - minf(b[5], maxf(b[4], co[2])),
+    ])
+}
+
+/// `dfs_find_nearest_dfs`
+priv fn constraint_nearest_below(m: ConstraintMesh, node: u64, co: [f32; 3], mut r: ConstraintHit) {
+    let n = m.tree.nodes[node]
+    let first = if n.leaf[0] { m.tree.leaf_boxes[n.children[0].to_u64()] } else { m.tree.nodes[n.children[0].to_u64()].bounds }
+    let forward = co[n.axis] <= first[n.axis * 2 + 1]
+    for step in 0..2u64 {
+        let k = if forward { step } else { 1 - step }
+        if n.children[k] < 0 { continue }
+        let i = n.children[k].to_u64()
+        if n.leaf[k] {
+            if constraint_box_distance(m.tree.leaf_boxes[i], co) < r.dist { constraint_nearer_tri(m, i, co, mut r) }
+        } else if constraint_box_distance(m.tree.nodes[i].bounds, co) < r.dist {
+            constraint_nearest_below(m, i, co, mut r)
+        }
+    }
+}
+/// `mesh_corner_tris_nearest_point`
+priv fn constraint_nearer_tri(m: ConstraintMesh, tri: u64, co: [f32; 3], mut r: ConstraintHit) {
+    let p = constraint_closest_on_tri(co, constraint_tri_co(m, tri))
+    let d = lensq3(sub3(p, co))
+    if d < r.dist { r = ConstraintHit { tri: tri.to_i64(), dist: d, co: p, no: ZERO3 } }
+}
+
+/// The nearest point of the surface: `BLI_bvhtree_find_nearest`.
 priv fn constraint_nearest_surface(m: ConstraintMesh, co: [f32; 3]) -> ConstraintHit {
     let r = ConstraintHit { tri: -1, dist: std.f32.MAX, co: ZERO3, no: ZERO3 }
-    for i in 0..m.corner_tris.len() {
-        let t = constraint_tri_co(m, i)
-        let p = constraint_closest_on_tri(co, t)
-        let d = lensq3(sub3(p, co))
-        if d < r.dist { r = ConstraintHit { tri: i.to_i64(), dist: d, co: p, no: ZERO3 } }
+    if m.tree.nodes.is_empty() {
+        for i in 0..m.corner_tris.len() { constraint_nearer_tri(m, i, co, mut r) }
+    } else {
+        constraint_nearest_below(m, 1, co, mut r)
     }
     if r.tri >= 0 {
         let t = constraint_tri_co(m, r.tri.to_u64())

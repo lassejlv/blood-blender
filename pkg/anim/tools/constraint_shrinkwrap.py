@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Records Shrinkwrap on small meshes: closed and open, smooth, flat and with custom normals."""
+"""Records Shrinkwrap on small meshes: closed and open, smooth, flat and with custom normals.
+
+Near the open edges of a mesh, Target Normal Project in Blender 5.3.1 gives another result on each
+run: `shrinkwrap_build_boundary_data` (shrinkwrap.cc) sums directions into an `Array` that it never
+clears. The recorded numbers are those with cleared memory. To get them, run Blender with a library
+in LD_PRELOAD whose malloc, memalign, aligned_alloc and posix_memalign fill what they return with
+zeros."""
 import os
 import random
 import sys
@@ -74,7 +80,7 @@ def describe(ob):
 
 learn_defaults(custom)
 KINDS = ["NEAREST_SURFACE", "PROJECT", "NEAREST_VERTEX", "TARGET_PROJECT"]
-scenes, cases, missed = [], [], 0
+scenes, cases = [], []
 for n, frame in enumerate([3, 14, 26, 37]):
     bpy.context.scene.frame_set(frame)
     scene = Scene()
@@ -85,7 +91,8 @@ for n, frame in enumerate([3, 14, 26, 37]):
         ob = meshes[i % 5]
         con = item.constraints.new("SHRINKWRAP")
         con.target = ob
-        shuffle(con, {"distance": (-0.4, 0.8), "project_limit": (0.5, 6)})
+        shuffle(con, {"distance": (-0.4, 0.8), "project_limit": (0.5, 6)}, ("project_axis_space",))
+        con.project_axis_space = random.choice(["WORLD", "CUSTOM", "LOCAL"] + (["POSE", "LOCAL_WITH_PARENT"] if name else []))
         con.shrinkwrap_type = KINDS[(i + n + i // 4) % 4]
         con.owner_space = random.choice(["WORLD", "WORLD", "LOCAL", "CUSTOM"])
         con.space_object = custom
@@ -95,8 +102,6 @@ for n, frame in enumerate([3, 14, 26, 37]):
             con.project_limit = 0
         if i % 6 == 0:
             con.influence = 0.6
-        if not name and con.project_axis_space in ("POSE", "LOCAL_WITH_PARENT"):
-            con.project_axis_space = "WORLD"
         if con.shrinkwrap_type == "PROJECT" and i % 5 < 3:
             con.use_project_opposite, con.cull_face = True, random.choice(["OFF", "OFF", "FRONT", "BACK"])
         twin = scene.target(hero[1], name) if name else scene.target(pair[1])
