@@ -325,8 +325,10 @@ def new_layer(rng, case):
 
 
 def elsewhere(rng, case):
-    """Domains of curves, instances and grease pencil: a mesh refuses them."""
+    """Domains of curves, instances and grease pencil, which a mesh refuses, and text, which nothing turns into."""
     case["may_cancel"] = True
+    if rng.random() < 0.25:
+        return {"domain": "POINT", "data_type": "STRING"}
     return {"domain": rng.choice(("CURVE", "INSTANCE", "LAYER")), "data_type": "FLOAT"}
 
 
