@@ -32,6 +32,13 @@ def measure(case):
         else:
             mesh.vertices[144].co.z = case.get("peak", 0.0)
         mesh.update()
+        color_tool = case["tool"] in ("PAINT", "BLUR", "SMEAR")
+        if color_tool:
+            layer = mesh.color_attributes.new(name="Paint", type="FLOAT_COLOR", domain="POINT")
+            for i, v in enumerate(layer.data):
+                v.color = (i % 5 / 4, (i // 5) % 5 / 4, i % 3 / 2, 1.0)
+            mesh.color_attributes.active_color = layer
+            original = [x for v in layer.data for x in v.color]
         positions = lambda: [x for v in mesh.vertices for x in v.co]
         before = positions()
         bpy.ops.sculpt.sculptmode_toggle()
@@ -60,6 +67,16 @@ def measure(case):
         b.plane_depth = 1.0
         b.tip_scale_x = 1.0
         b.tip_roundness = 1.0
+        if color_tool:
+            b.use_unified_color = False
+            b.color = (0.625, 0.125, 0.25)
+            b.flow = b.density = 1.0
+            b.wet_mix = 0.0
+        if case["tool"] == "MULTIPLANE_SCRAPE":
+            b.use_multiplane_scrape_dynamic = False
+            b.multiplane_scrape_angle = case.get("angle", 0.0)
+        if "elastic" in case:
+            b.elastic_deform_type = case["elastic"]
         rv = c.region_data
         rv.view_rotation = (1, 0, 0, 0)
         rv.view_location = (0, 0, 0)
@@ -98,6 +115,12 @@ def measure(case):
             return {"positions": after, "base": positions(), "changed": before != after}
         after = positions()
         data = {"positions": after, "changed": before != after}
+        if color_tool:
+            data["rgba"] = [x for v in mesh.color_attributes["Paint"].data for x in v.color]
+            data["changed"] |= data["rgba"] != original
+        if ".sculpt_face_set" in mesh.attributes:
+            data["sets"] = [v.value for v in mesh.attributes[".sculpt_face_set"].data]
+            data["changed"] |= any(value != 1 for value in data["sets"])
         if ".sculpt_mask" in mesh.attributes:
             data["mask"] = [x.value for x in mesh.attributes[".sculpt_mask"].data]
             data["changed"] |= any(data["mask"])
@@ -120,6 +143,10 @@ def run(case, writer):
     output = {"positions": items.values(data["positions"], writer, 3)}
     if "mask" in data:
         output["mask"] = items.values(data["mask"], writer)
+    if "sets" in data:
+        output["sets"] = items.values(data["sets"], writer)
+    if "rgba" in data:
+        output["rgba"] = items.values(data["rgba"], writer, 4)
     if "base" in data:
         output["base"] = items.values(data["base"], writer, 3)
     return {"out": output, "changed": data["changed"]}
