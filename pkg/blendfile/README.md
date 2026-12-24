@@ -34,7 +34,7 @@ Every way a file can be broken is a `BlendError`; `.text()` says it in a sentenc
 
 - `fixtures/everything.blend` is made by the real 5.3.1 (`tools/make_fixtures.py`). Its own Python writes down 7,378 values with their place in the file, and the tests compare them exactly, without a tolerance.
 - All 2,155 `.blend` files of Blender's own tests were tried. 2,114 (2.55 to 5.4) read, with every field of every struct, and give the same bytes when written. The other 41 are 31 big endian files, which 5.3.1 does not read either, and 10 that are damaged on purpose.
-- After `renumber` every address in a file is another. `tools/compare.py` lets the real Blender open both files and compares all its Python can see: 302,168 values of `everything.blend`, none differ.
+- After `renumber` every address in a file is another. `tools/compare.py` lets the real Blender open both files and compares all its Python can see: 302,168 values of `everything.blend`, none differ. The same for 298 of 300 files picked at random from Blender's tests; one of the others is big endian, and one makes Blender itself crash under that script.
 - Damaged bytes and files that are cut off fail and never trap (`damaged bytes never trap`, run with 3,000 seeds).
 
 One mesh of 2.25 million vertices and 3,000 objects, 222 MB, on a shared cloud machine with four cores. Blender's time includes building its scene, so this only says that reading is not the slow part:
