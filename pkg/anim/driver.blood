@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Drivers: the values their variables read from transforms, and how a driver joins them.
+//! The document resolves targets to numbers and matrices; everything after that is here.
+//! Ported from blenkernel `fcurve_driver.cc` and `evaluate_fcurve_driver` in `fcurve.cc`.
+namespace anim
+
+/// `eDriver_Types`
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum DriverType { Average, Scripted, Sum, Min, Max }
+
+/// What a Transform Channel variable reads (`eDriverTarget_TransformChannels`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum TransformChannel { LocX, LocY, LocZ, RotX, RotY, RotZ, ScaleX, ScaleY, ScaleZ, ScaleAverage, RotW }
+
+/// How a rotation channel is read (`eDriverTarget_RotationMode`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum DriverRotation { Auto, Xyz, Xzy, Yxz, Yzx, Zxy, Zyx, Quaternion, SwingTwistX, SwingTwistY, SwingTwistZ }
+
+/// The angle between two rotations, 0 to pi. `dvar_eval_rotDiff`
+pub fn rotation_difference(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> f32 {
+    let q = mul_qt(conj_qt(m4_to_qt(a)), m4_to_qt(b))
+    let angle = absf(2.0 * acos_safe(q[0]))
+    if angle > PI { 2.0 * PI - angle } else { angle }
+}
+
+/// The distance between two places. `dvar_eval_locDiff`
+pub fn location_difference(a: [f32; 3], b: [f32; 3]) -> f32 { dist3(a, b) }
+
+/// One channel of a transform. `mat` is the target's matrix in the space the variable asks for.
+/// With a target that turns by Euler angles, `euler` is its own rotation and mode: an automatic
+/// read then stays near it instead of jumping by a turn. `dvar_eval_transChan`
+pub fn transform_channel(mat: [[f32; 4]; 4], channel: TransformChannel, rotation: DriverRotation, euler: Option<([f32; 3], i16)>) -> f32 {
+    match channel {
+        .LocX => mat[3][0],
+        .LocY => mat[3][1],
+        .LocZ => mat[3][2],
+        .ScaleX => len3(col(mat, 0)),
+        .ScaleY => len3(col(mat, 1)),
+        .ScaleZ => len3(col(mat, 2)),
+        .ScaleAverage => std.f32.cbrt(det_m3(m3(mat))),
+        .RotW => rotation_channel(mat, 0, rotation, euler),
+        .RotX => rotation_channel(mat, 1, rotation, euler),
+        .RotY => rotation_channel(mat, 2, rotation, euler),
+        .RotZ => rotation_channel(mat, 3, rotation, euler),
+    }
+}
+
+/// `BKE_driver_target_matrix_to_rot_channels` for one channel: 0 is W, then X, Y and Z.
+priv fn rotation_channel(mat: [[f32; 4]; 4], channel: u64, rotation: DriverRotation, euler: Option<([f32; 3], i16)>) -> f32 {
+    let mode = std.arena.Ordinal.index(rotation)
+    if rotation == .Auto {
+        if channel == 0 { return 0.0 }
+        if euler is .Some(e) && e.1 > 0 { return compatible_euler(m3_to_euler(m3(mat), e.1), e.0)[channel - 1] }
+        return m3_to_euler(m3(mat), ROT_XYZ)[channel - 1]
+    }
+    if mode <= 6 { return if channel == 0 { 0.0 } else { m3_to_euler(m3(mat), mode.to_i16())[channel - 1] } }
+    let q = m4_to_qt(mat)
+    if rotation == .Quaternion { return q[channel] }
+    let axis = mode - 8
+    let s = split_swing_twist(q, axis)
+    if channel == axis + 1 { return s.0 }
+    2.0 * (if channel == 0 { acos_safe(s.1[0]) } else { asin_safe(s.1[channel]) })
+}
+
+pub struct DriverVariable {
+    name: str = "var",
+    /// Filled in by the document before the driver runs.
+    value: f32 = 0.0,
+}
+
+pub struct Driver {
+    type: DriverType = .Scripted,
+    expression: str = "",
+    variables: Vec<DriverVariable> = [],
+    /// The parsed expression. `Driver.compile` fills it; clear it when a name or the text changes.
+    compiled: Option<Expression> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DriverError {
+    /// Only full Python could evaluate the expression.
+    NeedsPython,
+    /// The expression parsed but has no value for these variables.
+    Failed(ExprError),
+}
+
+/// Parses the expression once. False when only full Python could evaluate it.
+pub fn Driver.compile(mut d: Driver) -> bool {
+    let names: Vec<str> = ["frame"]
+    for v in d.variables { names.push(v.name.clone()) }
+    d.compiled = Expression.parse(d.expression, names)
+    d.compiled is .Some(_)
+}
+
+/// Whether the value changes by itself as time goes on. `BKE_driver_expression_depends_on_time`
+pub fn Driver.depends_on_time(d: Driver) -> bool {
+    if d.type != .Scripted { return false }
+    if d.compiled is .Some(e) { return e.uses(0) }
+    d.expression.contains("(") || d.expression.contains("frame")
+}
+
+/// The value of the driver itself from the values of its variables. `evaluate_driver`
+pub fn Driver.evaluate(d: Driver, frame: f32) -> f32 fails { DriverError } {
+    let n = d.variables.len()
+    match d.type {
+        .Average | .Sum => {
+            if n == 0 { return 0.0 }
+            if n == 1 { return d.variables[0].value }
+            let sum: f32 = 0.0
+            for v in d.variables { sum += v.value }
+            if d.type == .Average { sum / n.to_f32() } else { sum }
+        },
+        .Min | .Max => {
+            if n == 0 { return 0.0 }
+            let best = d.variables[0].value
+            for i in 1..n {
+                let x = d.variables[i].value
+                if (if d.type == .Max { x < best } else { best < x }) { continue }
+                best = x
+            }
+            best
+        },
+        .Scripted => {
+            if d.expression.is_empty() { return 0.0 }
+            let small: [f64; 9] = [0.0; 9]
+            let large: Vec<f64> = if n > 8 { Vec.filled(n + 1, 0.0) } else { [] }
+            small[0] = frame.to_f64()
+            if n > 8 { large[0] = frame.to_f64() }
+            for i in 0..n { if n > 8 { large[i + 1] = d.variables[i].value.to_f64() } else { small[i + 1] = d.variables[i].value.to_f64() } }
+            let values: [f64] = if n > 8 { large.view_of() } else { small[0..n + 1] }
+            if d.compiled is .Some(e) { return run_driver(e, values)? }
+            let names: Vec<str> = ["frame"]
+            for v in d.variables { names.push(v.name.clone()) }
+            let .Some(e) = Expression.parse(d.expression, names) else { fail .NeedsPython }
+            run_driver(e, values)?
+        },
+    }
+}
+priv fn run_driver(e: Expression, values: [f64]) -> f32 fails { DriverError } {
+    let r = e.evaluate(values) catch { why => fail .Failed(why) }
+    if std.f64.is_finite(r) { r.to_f32() } else { 0.0 }
+}
+
+/// The value of a driven property: the driver's value read through its curve. A curve without keys
+/// passes it on, unless a modifier is limited to a range it is outside of. `evaluate_fcurve_driver`
+pub fn Fcurve.evaluate_driven(f: Fcurve, driver_value: f32) -> f32 {
+    let through = true
+    if f.keys.is_empty() && f.samples.is_empty() {
+        for m in f.modifiers { if m.use_range && !(m.start <= driver_value && m.end >= driver_value) { through = false } }
+    } else {
+        through = false
+    }
+    eval_from(f, driver_value, if through { driver_value } else { 0.0 })
+}
+
+/// Whether a name can stand in an expression. `driver_variable_name_validate`
+pub fn is_driver_name(name: str) -> bool {
+    if name.is_empty() || is_digit(name.byte(0)) || name.byte(0) == '_' { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= 32 || (c < 128 && !is_name(c) && !(c == '(' || c == ')' || c == ',' || c == '"' || c == 39 || c == 127)) { return false }
+    }
+    match name {
+        "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break" | "class" | "continue" | "def" | "del"
+            | "elif" | "else" | "except" | "finally" | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda"
+            | "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield" => false,
+        _ => true,
+    }
+}

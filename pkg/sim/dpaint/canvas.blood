@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/dynamicpaint.cc: surface data, adjacency, the grid that sorts
+// points into cells, and what a frame prepares (`dynamicPaint_generateBakeData`).
+
+namespace sim.dpaint
+
+pub const MIN_WETNESS: f32 = 0.001
+pub const MAX_WETNESS: f32 = 5.0
+/// The canvas counts as this large.
+const REL_SIZE: f32 = 5.0
+
+/// How fresh the paint of a point is.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Wet { Dry, Wet, New }
+
+/// Paint has a wet layer that moves and a dry one below it. Alpha is the fourth number.
+@derive(Copy)
+pub struct PaintPoint { wet: [f32; 4] = [0.0; 4], wetness: f32 = 0.0, state: Wet = .Dry, dry: [f32; 4] = [0.0; 4] }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Touch { Changed, None, Obstacle, Reflect }
+
+@derive(Copy)
+pub struct WavePoint { height: f32 = 0.0, velocity: f32 = 0.0, brush: f32 = 0.0, state: Touch = .None }
+
+/// Who is next to whom. The neighbours of point `i` are `target[index[i]..index[i] + count[i]]`.
+pub struct Adjacency {
+    index: Vec<u32> = []
+    count: Vec<u32> = []
+    target: Vec<u32> = []
+    /// The size Blender divides by, which can be more than there are neighbours.
+    total: u64 = 0
+    on_edge: Vec<bool> = []
+    /// Pixels just outside a UV island, which take the mean of their neighbours.
+    border: Vec<u32> = []
+    is_border: Vec<bool> = []
+}
+
+@derive(Copy)
+pub struct Box { min: [f32; 3] = [0.0; 3], max: [f32; 3] = [0.0; 3], valid: bool = false }
+
+/// `boundInsert`.
+@inline
+pub fn Box.insert(mut b: Box, p: math.Vec3) {
+    let v: [f32; 3] = [p.x, p.y, p.z]
+    if !b.valid {
+        b = Box { min: v, max: v, valid: true }
+        return
+    }
+    for i in 0..3u64 {
+        b.min[i] = sim.vec.min(b.min[i], v[i])
+        b.max[i] = sim.vec.max(b.max[i], v[i])
+    }
+}
+
+/// `boundsIntersectDist`: along x and y only, as in Blender.
+pub fn Box.meets(a: Box, b: Box, reach: f32) -> bool {
+    if !a.valid || !b.valid { return false }
+    for i in 0..2u64 {
+        if !(a.min[i] <= b.max[i] + reach && a.max[i] >= b.min[i] - reach) { return false }
+    }
+    true
+}
+
+/// `boundIntersectPoint`.
+pub fn Box.near(b: Box, p: math.Vec3, radius: f32) -> bool {
+    b.valid && b.min[1] <= p.y + radius && b.max[1] >= p.y - radius && b.min[0] <= p.x + radius && b.max[0] >= p.x - radius
+}
+
+/// `DynamicPaintVolumeGrid`.
+pub struct Grid { bounds: Box = Box {}, cells: Vec<Box> = [], start: Vec<u32> = [], points: Vec<u32> = [] }
+
+/// A canvas and everything on it.
+pub struct Canvas {
+    settings: Settings
+    count: u64
+    paint: Vec<PaintPoint>
+    /// Depths of a displace surface or weights of a weight surface.
+    values: Vec<f32>
+    waves: Vec<WavePoint>
+    adjacency: Adjacency
+    /// Pixels of an image surface, empty for vertices.
+    pixels: Vec<Pixel>
+    /// Width and height of the image, 0 for vertices.
+    resolution: u32 = 0
+    /// The dry colour of each point before any paint, if they are not all the same.
+    start_colors: Vec<[f32; 4]> = []
+    /// The rest is made anew when the canvas moves.
+    ready: bool = false
+    clear: bool = false
+    prev_verts: Vec<math.Vec3> = []
+    prev_matrix: math.Mat4 = math.Mat4.ZERO
+    coords: Vec<math.Vec3> = []
+    sample_start: Vec<u32> = []
+    sample_count: Vec<u32> = []
+    /// World normals, turned inwards, and how much local depth a world unit is.
+    inward: Vec<math.Vec3> = []
+    normal_scale: Vec<f32> = []
+    size: f32 = 0.0
+    neighbour_dir: Vec<math.Vec3> = []
+    neighbour_dist: Vec<f32> = []
+    average_dist: f64 = 0.0
+    grid: Grid = Grid {}
+    has_grid: bool = false
+    velocity: Vec<math.Vec3> = []
+    prev_velocity: Vec<math.Vec3> = []
+    /// Where a smudging brush drags each point, and how fast. Only while it paints.
+    smudge: Vec<sim.vec.Unit> = []
+}
+
+/// A pixel of an image surface: the triangle it lies on and the weights of its samples.
+pub struct Pixel {
+    tri: u32
+    verts: [u32; 3]
+    /// Row by row from the lower left.
+    at: u32
+    /// The pixel it copies when it is just outside its island.
+    neighbour: Option<u32>
+    weights: [math.Vec3; 5]
+}
+
+pub fn Settings.effects(s: Settings) -> bool { s.kind == .Paint && (s.use_spread || s.use_drip || s.use_shrink) }
+
+/// `surface_usesAdjDistance`.
+pub fn Settings.needs_distances(s: Settings) -> bool { s.effects() || s.kind == .Wave }
+
+fn Canvas.empty(move settings: Settings, count: u64) -> Canvas {
+    let color: [f32; 4] = settings.init_color ?? [0.0; 4]
+    let kind = settings.kind
+    Canvas {
+        settings: move settings
+        count
+        paint: if kind == .Paint { Vec.filled(count, PaintPoint { dry: color }) } else { [] }
+        values: if kind == .Displace || kind == .Weight { Vec.filled(count, 0.0) } else { [] }
+        waves: if kind == .Wave { Vec.filled(count, WavePoint {}) } else { [] }
+        adjacency: Adjacency {}
+        pixels: []
+    }
+}
+
+/// A canvas on the vertices of a mesh (`MOD_DPAINT_SURFACE_F_VERTEX`).
+pub fn Canvas.on_vertices(move settings: Settings, count: u64, edges: [[u32; 2]], corner_verts: [u32]) -> Canvas {
+    let c = Canvas.empty(move settings, count)
+    // Blender makes this only when it needs it, which a smudging brush can decide later.
+    c.adjacency = vertex_adjacency(count, edges, corner_verts)
+    c
+}
+
+/// `dynamicPaint_initAdjacencyData` for vertices.
+pub fn vertex_adjacency(count: u64, edges: [[u32; 2]], corner_verts: [u32]) -> Adjacency {
+    if edges.is_empty() { return Adjacency {} }
+    let a = Adjacency {
+        index: Vec.filled(count, 0)
+        count: Vec.filled(count, 0)
+        target: Vec.filled(2 * edges.len(), 0)
+        total: 2 * edges.len()
+        on_edge: Vec.filled(count, false)
+        is_border: Vec.filled(count, false)
+    }
+    let around: Vec<u32> = Vec.filled(count, 0)
+    for e in edges {
+        for v in e {
+            a.count[v.to_u64()] += 1
+            around[v.to_u64()] += 1
+        }
+    }
+    for v in corner_verts { around[v.to_u64()] += 1 }
+    let at: u32 = 0
+    for i in 0..count {
+        a.on_edge[i] = around[i] % 2 != 0 || around[i] < 4
+        a.index[i] = at
+        at += a.count[i]
+        around[i] = 0
+    }
+    for e in edges {
+        for k in 0..2u64 {
+            let v = e[k].to_u64()
+            a.target[(a.index[v] + around[v]).to_u64()] = e[1 - k]
+            around[v] += 1
+        }
+    }
+    a
+}
+
+/// The canvas mesh of a frame, in object space.
+pub struct Mesh {
+    verts: Vec<math.Vec3>
+    normals: Vec<math.Vec3>
+    matrix: math.Mat4
+    /// `Object.scale`.
+    scale: math.Vec3 = math.Vec3.ONE
+}
+
+/// `dynamicPaint_generateBakeData`.
+pub fn Canvas.prepare(mut c: Canvas, mesh: Mesh, brush_velocity: bool) {
+    let accel = c.settings.use_drip
+    let moves = accel || brush_velocity
+    let fresh = !c.ready
+    if c.ready {
+        let still = c.prev_matrix == mesh.matrix && c.prev_verts == mesh.verts
+        if accel && !c.prev_velocity.is_empty() && !c.velocity.is_empty() { c.prev_velocity = c.velocity.clone() }
+        if moves && !c.velocity.is_empty() && (c.clear || still) { c.velocity = Vec.filled(c.count, math.Vec3.ZERO) }
+        if still { return }
+    }
+    if moves && c.velocity.is_empty() { c.velocity = Vec.filled(c.count, math.Vec3.ZERO) }
+    if accel && c.prev_velocity.is_empty() { c.prev_velocity = c.velocity.clone() }
+
+    let world: Vec<math.Vec3> = [mesh.matrix.transform_point3(v) for v in mesh.verts]
+    let box = Box {}
+    for v in world { box.insert(v) }
+    c.size = sim.vec.max(sim.vec.max(box.max[0] - box.min[0], box.max[1] - box.min[1]), box.max[2] - box.min[2])
+
+    let samples = c.settings.use_antialiasing && !c.adjacency.target.is_empty()
+    let was: Vec<math.Vec3> = []
+    if moves && !fresh { for i in 0..c.count { was.push(c.coords[c.sample_start[i].to_u64()]) } }
+    c.coords.clear()
+    c.sample_start.clear()
+    c.sample_count.clear()
+    c.inward.clear()
+    c.normal_scale.clear()
+    for i in 0..c.count {
+        c.sample_start.push(c.coords.len().to_u32())
+        let no = math.Vec3.ZERO
+        if c.pixels.is_empty() {
+            c.coords.push(world[i])
+            if samples {
+                // A third of the way to each neighbour.
+                for k in 0..c.adjacency.count[i].to_u64() {
+                    let t = c.adjacency.target[c.adjacency.index[i].to_u64() + k].to_u64()
+                    c.coords.push(sim.vec.madd(world[i].scale(2.0 / 3.0), world[t], 1.0 / 3.0))
+                }
+            }
+            no = mesh.normals[i]
+        } else {
+            let v = c.pixels[i].verts
+            let w = c.pixels[i].weights
+            for k in 0..(if c.settings.use_antialiasing { 5u64 } else { 1 }) {
+                c.coords.push(sim.vec.interp3(world[v[0].to_u64()], world[v[1].to_u64()], world[v[2].to_u64()], w[k]))
+            }
+            let n = [mesh.normals[v[0].to_u64()], mesh.normals[v[1].to_u64()], mesh.normals[v[2].to_u64()]]
+            no = sim.vec.unit(sim.vec.interp3(n[0], n[1], n[2], w[0]))
+        }
+        c.sample_count.push((c.coords.len() - c.sample_start[i].to_u64()).to_u32())
+        c.normal_scale.push(no.mul(mesh.scale).length())
+        c.inward.push(sim.vec.unit(mesh.matrix.transform_vector3(no)).neg())
+        if moves && !fresh && !c.clear { c.velocity[i] = c.coords[c.sample_start[i].to_u64()].sub(was[i]) }
+    }
+    c.make_grid()
+    if c.settings.needs_distances() { c.measure_neighbours() }
+    c.prev_matrix = mesh.matrix
+    c.prev_verts = mesh.verts.clone()
+    c.ready = true
+    c.clear = false
+}
+
+/// `dynamicPaint_prepareAdjacencyData`.
+pub fn Canvas.measure_neighbours(mut c: Canvas) {
+    if c.adjacency.total == 0 { return }
+    let n = c.adjacency.target.len()
+    c.neighbour_dir = Vec.filled(n, math.Vec3.ZERO)
+    c.neighbour_dist = Vec.filled(n, 0.0)
+    let sum: f64 = 0.0
+    for i in 0..c.count {
+        let from = c.coords[c.sample_start[i].to_u64()]
+        for k in c.adjacency.index[i].to_u64()..(c.adjacency.index[i] + c.adjacency.count[i]).to_u64() {
+            let u = sim.vec.normalize(c.coords[c.sample_start[c.adjacency.target[k].to_u64()].to_u64()].sub(from))
+            c.neighbour_dir[k] = u.dir
+            c.neighbour_dist[k] = u.len
+            sum += u.len.to_f64()
+        }
+    }
+    c.average_dist = sum / c.adjacency.total.to_f64()
+}
+
+/// `surfaceGenerateGrid`. The cells decide which points a brush looks at, so they are Blender's.
+pub fn Canvas.make_grid(mut c: Canvas) {
+    c.has_grid = false
+    let g = Grid {}
+    let co: Vec<math.Vec3> = [c.coords[s.to_u64()] for s in c.sample_start]
+    for p in co { g.bounds.insert(p) }
+    let dim: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 { dim[i] = g.bounds.max[i] - g.bounds.min[i] }
+    let least: f32 = sim.vec.max(sim.vec.max(dim[0], dim[1]), dim[2]) / 1000.0
+    let td = dim
+    let axes: u32 = 3
+    for i in 0..3u64 {
+        if td[i] < least {
+            td[i] = 1.0
+            axes -= 1
+        }
+    }
+    if axes == 0 || sim.vec.max(sim.vec.max(td[0], td[1]), td[2]) < 0.0001 { return }
+    let volume = td[0] * td[1] * td[2]
+    let factor = std.f64.pow(volume.to_f64() / (c.count.to_f64() / 10000.0), 1.0 / axes.to_f64()).to_f32()
+    let n: [i64; 3] = [0; 3]
+    for i in 0..3u64 {
+        let low: i64 = if dim[i] >= least { 3 } else { 1 }
+        n[i] = std.num.clamp(std.f32.floor(td[i] / factor).to_i64(), low, 100)
+    }
+    let cells = (n[0] * n[1] * n[2]).to_u64()
+    let cell_of: Vec<u32> = []
+    g.start = Vec.filled(cells + 1, 0)
+    for p in co {
+        let v: [f32; 3] = [p.x, p.y, p.z]
+        let at: [i64; 3] = [0; 3]
+        for j in 0..3u64 {
+            let x = (v[j] - g.bounds.min[j]) / dim[j] * n[j].to_f32()
+            // Flat along this axis: 0 / 0, which C turns into the lowest cell.
+            at[j] = if std.f32.is_nan(x) { 0 } else { std.num.clamp(std.f32.floor(x).to_i64(), 0, n[j] - 1) }
+        }
+        let k = (at[0] + at[1] * n[0] + at[2] * n[0] * n[1]).to_u32()
+        cell_of.push(k)
+        g.start[k.to_u64() + 1] += 1
+    }
+    for k in 0..cells { g.start[k + 1] += g.start[k] }
+    let next = g.start.clone()
+    g.points = Vec.filled(c.count, 0)
+    for i in 0..c.count {
+        let k = cell_of[i].to_u64()
+        g.points[next[k].to_u64()] = i.to_u32()
+        next[k] += 1
+    }
+    for z in 0..n[2] {
+        for y in 0..n[1] {
+            for x in 0..n[0] {
+                let b = Box { valid: true }
+                let s: [i64; 3] = [x, y, z]
+                for j in 0..3u64 {
+                    let wide = dim[j] / n[j].to_f32()
+                    b.min[j] = g.bounds.min[j] + wide * s[j].to_f32()
+                    b.max[j] = g.bounds.min[j] + wide * (s[j] + 1).to_f32()
+                }
+                g.cells.push(b)
+            }
+        }
+    }
+    c.grid = move g
+    c.has_grid = true
+}
+
+/// The points in the cells that `box` comes within `reach` of; all of them without a `reach`.
+pub fn Canvas.points_near(c: Canvas, box: Box, reach: Option<f32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !c.has_grid { return out }
+    if reach is .Some(r) && !c.grid.bounds.meets(box, r) { return out }
+    for k in 0..c.grid.cells.len() {
+        if c.grid.start[k] == c.grid.start[k + 1] { continue }
+        if reach is .Some(r) && !c.grid.cells[k].meets(box, r) { continue }
+        for i in c.grid.start[k].to_u64()..c.grid.start[k + 1].to_u64() { out.push(c.grid.points[i]) }
+    }
+    out
+}
+
+/// `dynamicPaint_clearSurface`: an empty canvas again.
+pub fn Canvas.reset(mut c: Canvas) {
+    let color: [f32; 4] = c.settings.init_color ?? [0.0; 4]
+    for p in mut c.paint { p = PaintPoint { dry: color } }
+    c.apply_start_colors()
+    for v in mut c.values { v = 0.0 }
+    for w in mut c.waves { w = WavePoint {} }
+    c.clear = true
+}
+
+/// The canvas with its dents or waves (`dynamicPaint_Modifier_apply`).
+pub fn Canvas.displaced(c: Canvas, verts: [math.Vec3], normals: [math.Vec3]) -> Vec<math.Vec3> {
+    if c.resolution != 0 { return [v for v in verts] }
+    if c.settings.kind == .Displace { return [sim.vec.madd(verts[i], normals[i], -(c.values[i] * c.settings.displace_factor)) for i in 0..verts.len()] }
+    if c.settings.kind == .Wave { return [sim.vec.madd(verts[i], normals[i], c.waves[i].height) for i in 0..verts.len()] }
+    [v for v in verts]
+}
+
+/// The colour of each point, wet paint over dry.
+pub fn Canvas.colors(c: Canvas) -> Vec<[f32; 4]> { [over(p.dry, p.dry[3], p.wet, p.wet[3]) for p in c.paint] }
+
+/// `blendColors`: `b` over `a`, with alphas of their own.
+pub fn over(a: [f32; 4], a_alpha: f32, b: [f32; 4], b_alpha: f32) -> [f32; 4] {
+    let i: f32 = 1.0 - b_alpha
+    let f = a_alpha * i + b_alpha
+    let out = a
+    if f != 0.0 { for k in 0..3u64 { out[k] = (a[k] * a_alpha * i + b[k] * b_alpha) / f } }
+    out[3] = f
+    out
+}
+
+/// `unit_float_to_uchar_clamp`, for the byte colours that Blender stores.
+pub fn byte(x: f32) -> u8 {
+    if !(x > 0.0) { return 0 }
+    if x > 1.0 - 0.5 / 255.0 { 255 } else { (255.0 * x + 0.5).to_u8() }
+}

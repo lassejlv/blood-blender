@@ -25,7 +25,8 @@ enum {
     VP_BLEND_ALPHA = 1,         // straight colour over a premultiplied target
     VP_BLEND_PREMUL = 2,        // premultiplied colour over
     VP_BLEND_ADD = 3,           // one, one
-    VP_BLEND_REVEAL = 4,        // zero, one minus source: how much of the background is left
+    VP_BLEND_OIT = 4,           // colour added, alpha times one minus source alpha
+    VP_BLEND_MUL = 5,           // times the target
 };
 enum { VP_CMP_ALWAYS = 0, VP_CMP_LESS_EQUAL = 1, VP_CMP_LESS = 2, VP_CMP_EQUAL = 3, VP_CMP_GREATER = 4, VP_CMP_GREATER_EQUAL = 5 };
 enum { VP_TOPO_TRIANGLES = 0, VP_TOPO_LINES = 1, VP_TOPO_POINTS = 2 };
@@ -41,6 +42,7 @@ uint64_t vp_gpu_error(uint64_t gpu, uint8_t *out, size_t cap);
 
 uint64_t vp_buffer_new(uint64_t gpu, uint64_t size, uint32_t usage);
 uint32_t vp_buffer_write(uint64_t gpu, uint64_t buf, uint64_t offset, const uint8_t *bytes, size_t len);
+uint64_t vp_buffer_size(uint64_t buf);
 void     vp_buffer_free(uint64_t gpu, uint64_t buf);
 
 uint64_t vp_texture_new(uint64_t gpu, uint32_t w, uint32_t h, uint32_t layers, uint32_t format, uint32_t usage);
@@ -48,6 +50,10 @@ uint32_t vp_texture_write(uint64_t gpu, uint64_t tex, uint32_t layer, const uint
 void     vp_texture_free(uint64_t gpu, uint64_t tex);
 // The WGPUTexture or MTLTexture itself, for a window on the same device to show.
 uint64_t vp_texture_native(uint64_t tex);
+
+// Tables built into the program, by their place in vp_shaders.h: how many bytes, of which at most `cap`
+// are copied to `out`.
+uint64_t vp_data(uint32_t index, uint8_t *out, size_t cap);
 
 // A shader file by its place in the table in vp_shaders.h.
 uint64_t vp_shader_new(uint64_t gpu, uint32_t index);
