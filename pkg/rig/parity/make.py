@@ -98,6 +98,47 @@ case("op.armature.calculate_roll", before=chain_all, alternatives=[
     {"props": {"type": roll}} for roll in ("POS_X", "POS_Z", "GLOBAL_POS_X", "GLOBAL_POS_Y", "GLOBAL_POS_Z",
                                            "NEG_X", "NEG_Z", "GLOBAL_NEG_X", "GLOBAL_NEG_Y", "GLOBAL_NEG_Z",
                                            "ACTIVE", "CURSOR")] + [{"view": rotation, "props": {"type": "VIEW"}}])
+edited = ["channels", {"name": "Bone", "location": [.25, .1, -.6], "scale": [1.2, .9, 1.4],
+                       "rotation_quaternion": [.8, 0, .6, 0], "bbone_curveinx": .16, "bbone_rollin": -.125, "bbone_easeout": .34}]
+turned = [pose, pick(), edited]
+for op in ("loc_clear", "rot_clear", "scale_clear", "transforms_clear", "quaternions_flip", "user_transforms_clear"):
+    case("op.pose." + op, before=turned)
+case("op.pose.rotation_mode_set", before=turned, sweep=["type"])
+case("op.pose.visual_transform_apply", before=selected + [["pose.ik_add", {}]])
+clear = ["pose.transforms_clear", {}]
+case("op.pose.copy", before=turned, alternatives=[{"after": [clear, ["pose.paste", {"factor": .5}]]}])
+case("op.pose.paste", before=turned + [["pose.copy", {}], clear], alternatives=[
+    {}, {"props": {"factor": .5, "selected_mask": True}}, {"props": {"flipped": True}}])
+new = ["pose.selection_set_add", {}]
+assign = ["pose.selection_set_add_and_assign", {}]
+groups = selected + [assign]
+for name, before in {
+    "add": groups,
+    "add_and_assign": selected,
+    "remove": groups + [new],
+    "delete_all": groups,
+    "assign": selected + [new],
+    "unassign": groups + [pick()],
+    "remove_bones": groups + [assign, pick()],
+    "select": groups + [["pose.select_all", {"action": "DESELECT"}]],
+    "deselect": groups,
+    "move": groups + [new],
+    "copy": groups,
+    "paste": groups + [["pose.selection_set_copy", {}]],
+}.items():
+    case("op.pose.selection_set_" + name, before=before)
+case("op.armature.copy_bone_color_to_selected", alternatives=[
+    {"props": {"bone_type": mode}, "before": start + [["palette", {}]]} for mode, start in [("EDIT", both), ("POSE", selected)]])
+case("op.armature.duplicate_rename", before=both, props={"search": "Bone", "replace": "Foot"})
+case("op.armature.separate", before=single)
+case("op.armature.select_similar", alternatives=[
+    {"props": {"type": mode}, "before": chain + [extra, leave, ["object.mode_set", {"mode": "EDIT"}], pick()]}
+    for mode in ("CHILDREN", "CHILDREN_IMMEDIATE", "SIBLINGS", "LENGTH", "DIRECTION", "PREFIX", "SUFFIX",
+                 "BONE_COLLECTION", "COLOR", "SHAPE")])
+case("op.pose.select_grouped", alternatives=[
+    {"props": {"type": mode}, "before": chain + [extra, pose, pick("Bone.001" if mode == "PARENT" else "Bone")] +
+     ([["keying", {}]] if mode == "KEYINGSET" else [])}
+    for mode in ("COLLECTION", "COLOR", "KEYINGSET", "CHILDREN", "CHILDREN_IMMEDIATE", "PARENT", "SIBLINGS")])
 rows = ",\n".join("    " + json.dumps(check) for check in checks)
 Path(__file__).parents[1].joinpath("parity.json").write_text(
     '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
