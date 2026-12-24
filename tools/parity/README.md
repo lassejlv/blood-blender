@@ -4,6 +4,7 @@ How much of Blender 5.3.1 the port covers, counted feature by feature against th
 
 ```sh
 tools/parity/parity                                  # the score
+tools/parity/parity readme                           # the score, written into the top README.md
 tools/parity/parity --json                           # the same as JSON; also in out/parity/score.json
 tools/parity/parity next --unit mesh-build           # what is not done, most needed first
 tools/parity/parity next --area modifiers --headless --size S

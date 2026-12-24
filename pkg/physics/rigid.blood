@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/blenkernel/intern/rigidbody.cc
+namespace physics
+
+priv fn world_matrix(d: core.Doc, p: core.Ptr) -> math.Mat4 {
+    let o = d.main.objects.at(p)
+    let matrix = o.matrix_basis()
+    let parent = o.parent
+    let inverse = o.matrix_parent_inverse
+    for _ in 0..d.main.objects.len() {
+        if !d.main.objects.has(parent) || parent == p { break }
+        let ancestor = d.main.objects.at(parent)
+        matrix = ancestor.matrix_basis().mul(inverse).mul(matrix)
+        parent = ancestor.parent
+        inverse = ancestor.matrix_parent_inverse
+    }
+    matrix
+}
+
+priv fn body_input(d: core.Doc, p: core.Ptr, matrix: math.Mat4, indices: Map<core.Ptr, u64>) -> sim.rigid.BodyInput fails { core.RnaError } {
+    let o = d.main.objects.at(p)
+    let s = o.rigid_body.open<RigidBodyObject>()?
+    let mesh = d.main.meshes.at(o.data)
+    let tris: Vec<u32> = []
+    if s.collision_shape == .Mesh {
+        for t in triangles(mesh) { tris.push(t[0]); tris.push(t[1]); tris.push(t[2]) }
+    }
+    let mask: u32 = 0
+    for i in 0..std.num.min(20, s.collision_collections.len()) {
+        if s.collision_collections[i] { mask |= 1 << i.to_u32() }
+    }
+    sim.rigid.BodyInput {
+        passive: s.type == .Passive, shape: s.collision_shape.solver(), positions: mesh.positions.clone(), tris, matrix,
+        parent: indices.get_cloned(o.parent), matrix_local: o.matrix_parent_inverse.mul(o.matrix_basis()),
+        mass: s.mass, friction: s.friction, restitution: s.restitution, margin: s.collision_margin, use_margin: s.use_margin,
+        linear_damping: s.linear_damping, angular_damping: s.angular_damping,
+        use_deactivation: s.use_deactivation, use_start_deactivated: s.use_start_deactivated,
+        linear_sleep: s.deactivate_linear_velocity, angular_sleep: s.deactivate_angular_velocity,
+        kinematic: s.kinematic, disabled: !s.enabled, use_deform: s.use_deform, collections: mask,
+        lock_location: o.lock_location, lock_rotation: o.lock_rotation,
+    }
+}
+
+priv fn signature(d: core.Doc, settings: sim.rigid.Settings, start: i32, objects: [core.Ptr], constraints: [core.Ptr]) -> Vec<u8> {
+    let w = sim.wire.Writer.new("world", 1)
+    w.u32(d.scene.uid)
+    w.i32(start)
+    w.vec3(settings.gravity)
+    w.f32(settings.fps)
+    w.f32(settings.time_scale)
+    w.u32(settings.substeps_per_frame)
+    w.i32(settings.solver_iterations)
+    w.bool(settings.use_split_impulse)
+    w.u64(objects.len())
+    w.u64(constraints.len())
+    for p in objects {
+        w.u32(p.uid); w.u64(d.main.objects.rev(p))
+        w.u64(d.main.meshes.rev(d.main.objects.at(p).data))
+        let m = world_matrix(d, p)
+        w.vec3(m.x_axis.truncate()); w.vec3(m.y_axis.truncate()); w.vec3(m.z_axis.truncate()); w.vec3(m.w_axis.truncate())
+    }
+    for p in constraints { w.u32(p.uid); w.u64(d.main.objects.rev(p)) }
+    sim.wire.Writer.finish(move w)
+}
+
+priv fn resume(state: [u8], key: [u8], target: i32) -> Option<(i32, sim.rigid.Rigid)> {
+    if state.len() < key.len() + 4 { return .None }
+    for i in 0..key.len() { if state[i] != key[i] { return .None } }
+    let r = sim.wire.Reader { data: state[key.len()..key.len() + 4].to_vec() }
+    let frame = r.i32() ?? target
+    if frame > target { return .None }
+    let .Ok(solver) = (try sim.rigid.Rigid.load(state[key.len()+4..].to_vec())) else { return .None }
+    .Some((frame, solver))
+}
+
+priv fn run_world(d: core.Doc, mut out: core.RigidEvaluation) fails { core.RnaError, sim.rigid.Refused } {
+    let scene = d.active_scene()
+    let w = scene.rigidbody_world.open<RigidBodyWorld>()?
+    let start = w.point_cache.frame_start
+    let end = std.num.min(w.point_cache.frame_end, scene.frame_current)
+    if !w.enabled || end <= start || !d.main.collections.has(w.collection) { out.state.clear(); return }
+    let objects: Vec<core.Ptr> = []
+    let indices: Map<core.Ptr, u64> = Map.new()
+    let matrices: Vec<math.Mat4> = []
+    for p in d.all_objects(w.collection) {
+        let o = d.main.objects.at(p)
+        if o.rigid_body.values.is_empty() || !d.main.meshes.has(o.data) { continue }
+        indices.insert(p, objects.len())
+        objects.push(p)
+        matrices.push(world_matrix(d, p))
+    }
+    if objects.is_empty() { out.state.clear(); return }
+    let constraints: Vec<core.Ptr> = if d.main.collections.has(w.constraints) { d.all_objects(w.constraints) } else { [] }
+    let settings = sim.rigid.Settings {
+        gravity: if scene.use_gravity { scene.gravity } else { math.Vec3.ZERO },
+        fps: scene.render.fps.to_f32() / scene.render.fps_base,
+        time_scale: w.time_scale, substeps_per_frame: w.substeps_per_frame.to_u32(),
+        solver_iterations: w.solver_iterations, use_split_impulse: w.use_split_impulse,
+    }
+    let key = signature(d, settings, start, objects, constraints)
+    let (at, solver) = match move resume(out.state, key, end) {
+        .Some(pair) => move pair,
+        .None => {
+            let bodies: Vec<sim.rigid.BodyInput> = []
+            for i in 0..objects.len() { bodies.push(body_input(d, objects[i], matrices[i], indices)?) }
+            let joints: Vec<sim.rigid.ConstraintInput> = []
+            for p in constraints {
+                let o = d.main.objects.at(p)
+                if o.rigid_body_constraint.values.is_empty() { continue }
+                let joint = o.rigid_body_constraint.open<RigidBodyConstraint>()?
+                let .Some(a) = indices.get_cloned(joint.object1) else { continue }
+                let .Some(b) = indices.get_cloned(joint.object2) else { continue }
+                if a != b { joints.push(joint.input(a, b, world_matrix(d, p))) }
+            }
+            (start, sim.rigid.Rigid.new(settings, move bodies, joints)?)
+        },
+    }
+    while at < end {
+        solver.step(sim.rigid.Frame { matrices, deformed: [] }) { _, _, _ => math.Vec3.ZERO }?
+        at += 1
+    }
+    for i in 0..objects.len() {
+        if solver.is_moved(i) { out.matrices.insert(objects[i], solver.pose(i).matrix(matrices[i])) }
+    }
+    let saved = sim.wire.Writer { out: std.bytes.Bytes.new() }
+    saved.out.push_bytes(key)
+    saved.i32(end)
+    saved.out.push_bytes(solver.save())
+    out.state = sim.wire.Writer.finish(move saved)
+}
+
+pub fn evaluate_rigid(d: core.Doc, mut out: core.RigidEvaluation) {
+    run_world(d, mut out) catch {
+        core.RnaError { at, problem, expected } => { out.problem = "$at: $problem ($expected)" },
+        sim.rigid.Refused.Body(index) => { out.problem = "Invalid rigid body at index $index" },
+        sim.rigid.Refused.Parent(index) => { out.problem = "Invalid rigid body parent at index $index" },
+        sim.rigid.Refused.Constraint(index) => { out.problem = "Invalid rigid body constraint at index $index" },
+        sim.rigid.Refused.Settings => { out.problem = "Invalid rigid body world settings" },
+        sim.rigid.Refused.Frame => { out.problem = "Rigid body frame and body list do not agree" },
+    }
+}

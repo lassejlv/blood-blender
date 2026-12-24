@@ -11,7 +11,7 @@ def navigation(case, writer):
     with drivers.window_override():
         r = bpy.context.region
         view = bpy.context.space_data.region_3d
-        if case.get("projection") == "CAMERA":
+        if case.get("projection") == "CAMERA" or case["feature"] == "op.view3d.view_camera":
             bpy.ops.object.camera_add()
             bpy.context.scene.camera = bpy.context.object
             bpy.context.space_data.camera = bpy.context.object
