@@ -1,0 +1,237 @@
+// SPDX-FileCopyrightText: 2018-2022 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+//
+// Ported from intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h (Blender 5.3.1): "A
+// practical and controllable hair and fur model for production path tracing", Chiang et al.
+namespace shade
+
+/// The Chiang model of the Principled Hair node, in the frame `x` along the hair, `y`, `z`.
+@derive(Copy)
+pub struct ChiangHair {
+    x: math.Vec3,
+    y: math.Vec3,
+    z: math.Vec3,
+    sigma: math.Vec3,
+    /// variance of the longitudinal logistic distribution
+    v: f32,
+    /// scale of the azimuthal one
+    s: f32,
+    /// tilt of the cuticle, negated
+    alpha: f32,
+    eta: f32,
+    /// variance of the first reflection
+    m0_roughness: f32,
+    /// where the ray meets the hair, -1 to 1 across
+    h: f32,
+}
+
+@inline(always)
+priv fn chiang_pow20(a: f32) -> f32 { sqr(sqr(sqr(sqr(a)) * a)) }
+@inline(always)
+priv fn chiang_pow22(a: f32) -> f32 { sqr(a * sqr(sqr(sqr(a)) * a)) }
+@inline(always)
+priv fn chiang_variance(r: f32) -> f32 { sqr(0.726 * r + 0.812 * sqr(r) + 3.7 * chiang_pow20(r)) }
+
+/// `bsdf_hair_chiang_setup`: `m0_roughness` is the factor on `v` for the first reflection.
+pub fn ChiangHair.new(at: HairPoint, sigma: math.Vec3, v: f32, s: f32, m0_roughness: f32, alpha: f32, eta: f32) -> ChiangHair {
+    let rv = clampf(v, 0.001, 1.0)
+    let rs = clampf(s, 0.001, 1.0)
+    let x = safe_normalize(at.dpdu)
+    let y = safe_normalize(cross(x, at.wi))
+    let z = safe_normalize(cross(x, y))
+    ChiangHair {
+        x
+        y
+        z
+        sigma
+        v: chiang_variance(rv)
+        s: (0.265 * rs + 1.194 * sqr(rs) + 5.372 * chiang_pow22(rs)) * SQRT_PI_8
+        alpha: -alpha
+        eta
+        m0_roughness: chiang_variance(clampf(m0_roughness * rv, 0.001, 1.0))
+        h: if at.shape == .Ribbon { -at.v } else { dot(cross(at.ng, x), z) }
+    }
+}
+/// The closure of a Principled Hair node.
+pub fn ChiangHair.from_node(node: HairNode, at: HairPoint) -> ChiangHair {
+    let k = hair_random_factor(node.random, node.random_roughness)
+    let radial = node.radial_roughness * k
+    ChiangHair.new(at, node.sigma(radial), node.roughness * k, radial, 1.0 - clampf(node.coat, 0.0, 1.0), node.offset, node.ior)
+}
+/// Filter Glossy: no variance below `roughness`.
+pub fn ChiangHair.blur(b: ChiangHair, roughness: f32) -> ChiangHair {
+    ChiangHair { v: maxf(roughness, b.v), s: maxf(roughness, b.s), m0_roughness: maxf(roughness, b.m0_roughness), ..b }
+}
+/// `bsdf_hair_chiang_albedo`
+pub fn ChiangHair.albedo(b: ChiangHair, wi: math.Vec3) -> math.Vec3 {
+    let cos_theta_o = cos_from_sin(dot(wi, b.x))
+    let f = fresnel_dielectric_cos(cos_theta_o * cos_from_sin(b.h), b.eta)
+    add_scalar(quick_exp3(sqrt3(b.sigma).scale(-hair_albedo_roughness_scale(b.v))), f)
+}
+
+/// The angle around the hair. A hair without a tangent has no frame, and then a negative zero
+/// must not turn it by pi: Cycles' dot product never gives one.
+@inline(always)
+priv fn chiang_phi(w: math.Vec3) -> f32 { quick_atan2(w.z + 0.0, w.y + 0.0) }
+@inline(always)
+priv fn chiang_delta_phi(p: f32, gamma_o: f32, gamma_t: f32) -> f32 { 2.0 * p * gamma_t - 2.0 * gamma_o + p * PI }
+@inline(always)
+priv fn chiang_wrap_angle(a: f32) -> f32 { a + PI - TWO_PI * floorf((a + PI) / TWO_PI) - PI }
+
+@inline(always)
+priv fn chiang_logistic_cdf(x: f32, s: f32) -> f32 {
+    let arg = -x / s
+    if arg > 88.0 { 0.0 } else { 1.0 / (1.0 + quick_exp(arg)) }
+}
+
+/// `4^i (i!)^2` for i from 2 to 9.
+const BESSEL_DIVISORS: [f32; 8] = [
+    64.0, 2304.0, 147456.0, 14745600.0, 2123366400.0, 416179814400.0, 106542032486400.0, 34519618525593600.0,
+]
+@inline
+priv fn chiang_bessel_i0(x: f32) -> f32 {
+    let x2 = sqr(x)
+    let val = 1.0 + 0.25 * x2
+    let power = sqr(x2)
+    for i in 0..8u64 {
+        let next = val + power / BESSEL_DIVISORS[i]
+        if val == next { return val }
+        val = next
+        power *= x2
+    }
+    val
+}
+@inline
+priv fn chiang_log_bessel_i0(x: f32) -> f32 {
+    if x > 12.0 { return x + 0.5 * (1.0 / (8.0 * x) - LN_2PI - quick_ln(x)) }
+    quick_ln(chiang_bessel_i0(x))
+}
+
+/// `longitudinal_scattering`: how light spreads along the hair.
+@inline
+priv fn hair_longitudinal(sin_i: f32, cos_i: f32, sin_o: f32, cos_o: f32, v: f32) -> f32 {
+    let inv_v = 1.0 / v
+    let cos_arg = cos_i * cos_o * inv_v
+    let sin_arg = sin_i * sin_o * inv_v
+    if v <= 0.1 {
+        return quick_exp(chiang_log_bessel_i0(cos_arg) - sin_arg - inv_v + 0.6931 + quick_ln(0.5 * inv_v))
+    }
+    quick_exp(-sin_arg) * chiang_bessel_i0(cos_arg) / (std.f32.sinh(inv_v) * 2.0 * v)
+}
+
+/// What the lobes R, TT, TRT and the rest share for one viewing direction.
+@derive(Copy)
+priv struct ChiangLobes {
+    sin_o: f32,
+    cos_o: f32,
+    phi_o: f32,
+    gamma_o: f32,
+    gamma_t: f32,
+    /// attenuation of each lobe, and its share of the energy
+    a: [math.Vec3; 4],
+    energy: [f32; 4],
+    /// sine and cosine of the angle to the viewer after the tilt of the cuticle
+    tilt_sin: [f32; 3],
+    tilt_cos: [f32; 3],
+    /// density of the logistic distribution outside [-pi, pi]
+    trim: f32,
+}
+
+@inline
+priv fn chiang_lobes(b: ChiangHair, wi: math.Vec3) -> ChiangLobes {
+    let o = to_local(wi, b.x, b.y, b.z)
+    let sin_o = o.x
+    let cos_o = cos_from_sin(sin_o)
+    let cos_theta_t = cos_from_sin(sin_o / b.eta)
+    let cos_gamma_o = cos_from_sin(b.h)
+    let sin_gamma_t = b.h * cos_o / sqrtf(sqr(b.eta) - sqr(sin_o))
+    let cos_gamma_t = cos_from_sin(sin_gamma_t)
+
+    let t = quick_exp3(b.sigma.scale(-(2.0 * cos_gamma_t / cos_theta_t)))
+    let f = fresnel_dielectric_cos(cos_o * cos_gamma_o, b.eta)
+    let tf = t.scale(f)
+    let a1 = t.scale(sqr(1.0 - f))
+    let a2 = a1.mul(tf)
+    let a3 = a2.mul(safe_divide3(tf, one_minus(tf)))
+    let e1 = linear_rgb_to_gray(a1)
+    let e2 = linear_rgb_to_gray(a2)
+    let e3 = linear_rgb_to_gray(a3)
+    let k = safe_divide(1.0, f + e1 + e2 + e3)
+
+    let sin1 = quick_sin(b.alpha)
+    let cos1 = cos_from_sin(sin1)
+    let sin2 = 2.0 * sin1 * cos1
+    let cos2 = sqr(cos1) - sqr(sin1)
+    let sin4 = 2.0 * sin2 * cos2
+    let cos4 = sqr(cos2) - sqr(sin2)
+    ChiangLobes {
+        sin_o
+        cos_o
+        phi_o: chiang_phi(o)
+        gamma_o: quick_safe_asin(b.h)
+        gamma_t: quick_safe_asin(sin_gamma_t)
+        a: [splat(f), a1, a2, a3]
+        energy: [f * k, e1 * k, e2 * k, e3 * k]
+        tilt_sin: [sin_o * cos2 - cos_o * sin2, sin_o * cos1 + cos_o * sin1, sin_o * cos4 + cos_o * sin4]
+        tilt_cos: [fabsf(cos_o * cos2 + sin_o * sin2), fabsf(cos_o * cos1 - sin_o * sin1), fabsf(cos_o * cos4 - sin_o * sin4)]
+        trim: chiang_logistic_cdf(-PI, b.s)
+    }
+}
+
+@inline
+priv fn chiang_value(b: ChiangHair, l: ChiangLobes, sin_i: f32, cos_i: f32, phi: f32) -> Eval {
+    let f = zero3()
+    let energy: f32 = 0.0
+    let variance: [f32; 3] = [b.m0_roughness, 0.25 * b.v, 4.0 * b.v]
+    for i in 0..3u64 {
+        let m = hair_longitudinal(sin_i, cos_i, l.tilt_sin[i], l.tilt_cos[i], variance[i])
+        let x = chiang_wrap_angle(phi - chiang_delta_phi(i.to_f32(), l.gamma_o, l.gamma_t))
+        let e = quick_exp(-fabsf(x) / b.s)
+        let n = safe_divide(e / (b.s * sqr(1.0 + e)), 1.0 - 2.0 * l.trim)
+        f = f.add(l.a[i].scale(m).scale(n))
+        energy += l.energy[i] * m * n
+    }
+    let m = hair_longitudinal(sin_i, cos_i, l.sin_o, l.cos_o, 4.0 * b.v)
+    Eval { f: f.add(l.a[3].scale(m).scale(INV_2PI)), pdf: energy + l.energy[3] * m * INV_2PI }
+}
+
+pub fn ChiangHair.eval(b: ChiangHair, wi: math.Vec3, wo: math.Vec3) -> Eval {
+    let l = chiang_lobes(b, wi)
+    let i = to_local(wo, b.x, b.y, b.z)
+    chiang_value(b, l, i.x, cos_from_sin(i.x), chiang_phi(i) - l.phi_o)
+}
+
+pub fn ChiangHair.sample(b: ChiangHair, ng: math.Vec3, wi: math.Vec3, rand: math.Vec3) -> Sample {
+    let l = chiang_lobes(b, wi)
+    let rz = rand.z
+    let p: u64 = 0
+    while p < 3 && !(rz < l.energy[p]) {
+        rz -= l.energy[p]
+        p += 1
+    }
+    rz = maxf(rz / l.energy[p], 1e-5)
+    let v = b.v
+    if p == 1 { v *= 0.25 }
+    if p >= 2 { v *= 4.0 }
+    let sin_o = if p < 3 { l.tilt_sin[p] } else { l.sin_o }
+    let cos_o = if p < 3 { l.tilt_cos[p] } else { l.cos_o }
+    let k = 1.0 + v * quick_ln(rz + (1.0 - rz) * quick_exp(-2.0 / v))
+    let sin_i = -k * sin_o + sin_from_cos(k) * quick_cos(TWO_PI * rand.y) * cos_o
+    let phi: f32 = 0.0
+    if p < 3 {
+        let x = -b.s * quick_ln(1.0 / (rand.x * (1.0 - 2.0 * l.trim) + l.trim) - 1.0)
+        phi = chiang_delta_phi(p.to_f32(), l.gamma_o, l.gamma_t) + clampf(x, -PI, PI)
+    } else {
+        phi = TWO_PI * rand.x
+    }
+    let e = chiang_value(b, l, sin_i, cos_from_sin(sin_i), phi)
+    Sample {
+        label: LABEL_GLOSSY | (if p == 0 { LABEL_REFLECT } else { LABEL_TRANSMIT })
+        f: e.f
+        wo: to_global(cos_to_direction(sin_i, l.phi_o + phi), b.y, b.z, b.x)
+        pdf: e.pdf
+        roughness: v2(b.m0_roughness, b.m0_roughness)
+        eta: 1.0
+    }
+}

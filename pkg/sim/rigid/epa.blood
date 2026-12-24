@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND Zlib
+// Ported from extern/bullet2/src/BulletCollision/NarrowPhaseCollision: btGjkEpa2.cpp,
+// btGjkEpaPenetrationDepthSolver.cpp.
+// Copyright (c) 2003-2008 Erwin Coumans  https://bulletphysics.org
+// GJK-EPA collision solver by Nathanael Presson, 2008.
+// This is an altered version of that software: see rigid/LICENSE-BULLET.
+
+/// How deep two convex shapes overlap.
+namespace sim.rigid
+
+/// `MinkowskiDiff`: the difference of two shapes, in the frame of the first.
+struct Difference { a: Convex, b: Convex, to_b: M3, from_b: Xf, margins: bool }
+
+@inline(always)
+fn Difference.first(s: Difference, d: V3) -> V3 { if s.margins { s.a.support_margin(d) } else { s.a.support(d) } }
+@inline(always)
+fn Difference.second(s: Difference, d: V3) -> V3 {
+    let v = s.to_b.mulv(d)
+    s.from_b.point(if s.margins { s.b.support_margin(v) } else { s.b.support(v) })
+}
+
+/// `sSV`: a direction and the point of the difference farthest along it.
+@derive(Copy)
+struct Vertex { d: V3, w: V3 }
+
+const NO_VERTEX: Vertex = Vertex { d: V3 { x: 0.0, y: 0.0, z: 0.0 }, w: V3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+/// `sSimplex`: places in the store of vertices, with weights.
+@derive(Copy)
+struct Simplex { c: [u32; 4], p: [f64; 4], rank: u64 }
+
+const NO_SIMPLEX: Simplex = Simplex { c: [0; 4], p: [0.0; 4], rank: 0 }
+
+@derive(Copy, Eq)
+enum Found { Valid, Inside, Failed }
+
+/// A face of the growing hull. `prev` and `next` chain the hull's faces, -1 ends the chain.
+@derive(Copy)
+struct Face { n: V3, d: f64, c: [u32; 3], f: [u32; 3], e: [u8; 3], pass: u8, prev: i32, next: i32 }
+
+const NO_FACE: Face = Face {
+    n: V3 { x: 0.0, y: 0.0, z: 0.0 }, d: 0.0, c: [0; 3], f: [0; 3], e: [0; 3], pass: 0, prev: -1, next: -1
+}
+
+@derive(Copy)
+struct Horizon { cf: i32, ff: i32, nf: u64 }
+
+const MAX_VERTICES: u64 = 128
+const MAX_FACES: u64 = 256
+const EPA_ACCURACY: f64 = 1.0e-12
+const EPA_PLANE: f64 = 1.0e-14
+
+/// The work space of both searches. The first four vertices belong to GJK, the rest to EPA.
+struct Epa {
+    store: Vec<Vertex>
+    free: [u32; 4]
+    nfree: u64 = 0
+    simplex: Simplex
+    ray: V3
+    faces: Vec<Face>
+    spare: Vec<u32>
+    fresh: u64 = 0
+    root: i32 = -1
+    count: u64 = 0
+    next: u64 = 0
+    result: Simplex
+    normal: V3
+    depth: f64 = 0.0
+}
+
+fn Epa.new() -> Epa {
+    Epa {
+        store: Vec.filled(4 + MAX_VERTICES, NO_VERTEX), free: [0; 4], simplex: NO_SIMPLEX, ray: ZERO
+        faces: Vec.filled(MAX_FACES, NO_FACE), spare: [], result: NO_SIMPLEX, normal: ZERO
+    }
+}
+
+fn Epa.support_at(mut s: Epa, shape: Difference, d: V3, at: u64) {
+    let n = d.over(d.len())
+    s.store[at] = Vertex { d: n, w: shape.first(n).minus(shape.second(n.flip())) }
+}
+
+fn Epa.push(mut s: Epa, shape: Difference, mut x: Simplex, v: V3) {
+    x.p[x.rank] = 0.0
+    s.nfree -= 1
+    let at = s.free[s.nfree]
+    x.c[x.rank] = at
+    x.rank += 1
+    s.support_at(shape, v, at.to_u64())
+}
+
+fn Epa.pull(mut s: Epa, mut x: Simplex) {
+    x.rank -= 1
+    s.free[s.nfree] = x.c[x.rank]
+    s.nfree += 1
+}
+
+/// Where on a corner, edge, triangle or tetrahedron the origin projects to: the squared distance
+/// (below zero for a flat one), the weights, and a bit for each corner that counts.
+@derive(Copy)
+struct Projection { d2: f64, w: [f64; 4], mask: u32 }
+
+fn det3(a: V3, b: V3, c: V3) -> f64 {
+    a.y * b.z * c.x + a.z * b.x * c.y - a.x * b.z * c.y - a.y * b.x * c.z + a.x * b.y * c.z - a.z * b.y * c.x
+}
+
+fn project2(a: V3, b: V3, before: Projection) -> Projection {
+    let d = b.minus(a)
+    let l = d.len2()
+    if l > 0.0 {
+        let t = -a.dot(d) / l
+        if t >= 1.0 { return Projection { d2: b.len2(), w: [0.0, 1.0, 0.0, 0.0], mask: 2 } }
+        if t <= 0.0 { return Projection { d2: a.len2(), w: [1.0, 0.0, 0.0, 0.0], mask: 1 } }
+        return Projection { d2: a.plus(d.times(t)).len2(), w: [1.0 - t, t, 0.0, 0.0], mask: 3 }
+    }
+    Projection { d2: -1.0, ..before }
+}
+
+const NEXT3: [u64; 3] = [1, 2, 0]
+
+fn project3(a: V3, b: V3, c: V3, before: Projection) -> Projection {
+    let vt = [a, b, c]
+    let dl = [a.minus(b), b.minus(c), c.minus(a)]
+    let n = dl[0].cross(dl[1])
+    let l = n.len2()
+    if !(l > 0.0) { return Projection { d2: -1.0, ..before } }
+    let r = Projection { d2: -1.0, ..before }
+    let sub = Projection { d2: 0.0, w: [0.0; 4], mask: 0 }
+    for i in 0..3u64 {
+        if vt[i].dot(dl[i].cross(n)) > 0.0 {
+            let j = NEXT3[i]
+            sub = project2(vt[i], vt[j], sub)
+            if r.d2 < 0.0 || sub.d2 < r.d2 {
+                r.d2 = sub.d2
+                r.mask = (if sub.mask & 1 != 0 { 1u32 << i.to_u32() } else { 0 })
+                    + (if sub.mask & 2 != 0 { 1u32 << j.to_u32() } else { 0 })
+                r.w[i] = sub.w[0]
+                r.w[j] = sub.w[1]
+                r.w[NEXT3[j]] = 0.0
+            }
+        }
+    }
+    if r.d2 < 0.0 {
+        let d = a.dot(n)
+        let s = root(l)
+        let p = n.times(d / l)
+        r.d2 = p.len2()
+        r.mask = 7
+        r.w[0] = dl[1].cross(b.minus(p)).len() / s
+        r.w[1] = dl[2].cross(c.minus(p)).len() / s
+        r.w[2] = 1.0 - (r.w[0] + r.w[1])
+    }
+    r
+}
+
+fn project4(a: V3, b: V3, c: V3, d: V3, before: Projection) -> Projection {
+    let vt = [a, b, c, d]
+    let dl = [a.minus(d), b.minus(d), c.minus(d)]
+    let vl = det3(dl[0], dl[1], dl[2])
+    let ng = vl * a.dot(b.minus(c).cross(a.minus(b))) <= 0.0
+    if !(ng && fabs(vl) > 0.0) { return Projection { d2: -1.0, ..before } }
+    let r = Projection { d2: -1.0, ..before }
+    let sub = Projection { d2: 0.0, w: [0.0; 4], mask: 0 }
+    for i in 0..3u64 {
+        let j = NEXT3[i]
+        if vl * d.dot(dl[i].cross(dl[j])) > 0.0 {
+            sub = project3(vt[i], vt[j], d, sub)
+            if r.d2 < 0.0 || sub.d2 < r.d2 {
+                r.d2 = sub.d2
+                r.mask = (if sub.mask & 1 != 0 { 1u32 << i.to_u32() } else { 0 })
+                    + (if sub.mask & 2 != 0 { 1u32 << j.to_u32() } else { 0 })
+                    + (if sub.mask & 4 != 0 { 8 } else { 0 })
+                r.w[i] = sub.w[0]
+                r.w[j] = sub.w[1]
+                r.w[NEXT3[j]] = 0.0
+                r.w[3] = sub.w[2]
+            }
+        }
+    }
+    if r.d2 < 0.0 {
+        r.d2 = 0.0
+        r.mask = 15
+        r.w[0] = det3(c, b, d) / vl
+        r.w[1] = det3(a, c, d) / vl
+        r.w[2] = det3(b, a, d) / vl
+        r.w[3] = 1.0 - (r.w[0] + r.w[1] + r.w[2])
+    }
+    r
+}
+
+@inline(always)
+fn Epa.at(s: Epa, x: Simplex, i: u64) -> V3 { s.store[x.c[i].to_u64()].w }
+
+/// `GJK::Evaluate`. Leaves the simplex in `simplex` and its closest point in `ray`.
+fn Epa.search(mut s: Epa, shape: Difference, guess: V3) -> Found {
+    s.free = [0, 1, 2, 3]
+    s.nfree = 4
+    let cs = NO_SIMPLEX
+    let sqrl = guess.len2()
+    s.push(shape, mut cs, if sqrl > 0.0 { guess.flip() } else { V3 { x: 1.0, y: 0.0, z: 0.0 } })
+    cs.p[0] = 1.0
+    s.ray = s.at(cs, 0)
+    let last = [s.ray, s.ray, s.ray, s.ray]
+    let clast: u64 = 0
+    let alpha: f64 = 0.0
+    let iterations: u64 = 0
+    let status = Found.Valid
+    let pr = Projection { d2: sqrl, w: [0.0; 4], mask: 0 }
+    while status == .Valid {
+        let rl = s.ray.len()
+        if rl < 1.0e-12 { status = .Inside; break }
+        s.push(shape, mut cs, s.ray.flip())
+        let w = s.at(cs, cs.rank - 1)
+        let found = false
+        for i in 0..4u64 {
+            if w.minus(last[i]).len2() < 1.0e-12 { found = true; break }
+        }
+        if found { s.pull(mut cs); break }
+        clast = (clast + 1) & 3
+        last[clast] = w
+        let omega = s.ray.dot(w) / rl
+        alpha = max2(omega, alpha)
+        if (rl - alpha) - 1.0e-12 * rl <= 0.0 { s.pull(mut cs); break }
+        let none = Projection { d2: pr.d2, w: [0.0; 4], mask: 0 }
+        if cs.rank == 2 { pr = project2(s.at(cs, 0), s.at(cs, 1), none) }
+        else if cs.rank == 3 { pr = project3(s.at(cs, 0), s.at(cs, 1), s.at(cs, 2), none) }
+        else if cs.rank == 4 { pr = project4(s.at(cs, 0), s.at(cs, 1), s.at(cs, 2), s.at(cs, 3), none) }
+        else { pr = none }
+        if !(pr.d2 >= 0.0) { s.pull(mut cs); break }
+        let ns = NO_SIMPLEX
+        s.ray = ZERO
+        for i in 0..cs.rank {
+            if pr.mask & (1u32 << i.to_u32()) != 0 {
+                ns.c[ns.rank] = cs.c[i]
+                ns.p[ns.rank] = pr.w[i]
+                ns.rank += 1
+                s.ray = s.ray.plus(s.at(cs, i).times(pr.w[i]))
+            } else {
+                s.free[s.nfree] = cs.c[i]
+                s.nfree += 1
+            }
+        }
+        cs = ns
+        if pr.mask == 15 { status = .Inside }
+        iterations += 1
+        if iterations >= 128 { status = .Failed }
+    }
+    s.simplex = cs
+    status
+}
+
+/// `EncloseOrigin`: grows the simplex to a tetrahedron around the origin.
+fn Epa.enclose(mut s: Epa, shape: Difference) -> bool {
+    let x = s.simplex
+    if x.rank == 1 {
+        for i in 0..3u64 {
+            let axis = ZERO
+            axis.put(i, 1.0)
+            if s.enclose_with(shape, axis) { return true }
+        }
+    } else if x.rank == 2 {
+        let d = s.at(x, 1).minus(s.at(x, 0))
+        for i in 0..3u64 {
+            let axis = ZERO
+            axis.put(i, 1.0)
+            let p = d.cross(axis)
+            if p.len2() > 0.0 && s.enclose_with(shape, p) { return true }
+        }
+    } else if x.rank == 3 {
+        let n = s.at(x, 1).minus(s.at(x, 0)).cross(s.at(x, 2).minus(s.at(x, 0)))
+        if n.len2() > 0.0 && s.enclose_with(shape, n) { return true }
+    } else if x.rank == 4 {
+        let d = s.at(x, 3)
+        return fabs(det3(s.at(x, 0).minus(d), s.at(x, 1).minus(d), s.at(x, 2).minus(d))) > 0.0
+    }
+    false
+}
+
+fn Epa.enclose_with(mut s: Epa, shape: Difference, axis: V3) -> bool {
+    for v in [axis, axis.flip()] {
+        let x = s.simplex
+        s.push(shape, mut x, v)
+        s.simplex = x
+        if s.enclose(shape) { return true }
+        x = s.simplex
+        s.pull(mut x)
+        s.simplex = x
+    }
+    false
+}
+
+fn Epa.link(mut s: Epa, f: u64) {
+    s.faces[f].prev = -1
+    s.faces[f].next = s.root
+    if s.root >= 0 { s.faces[s.root.to_u64()].prev = f.to_i32() }
+    s.root = f.to_i32()
+    s.count += 1
+}
+
+fn Epa.unlink(mut s: Epa, f: u64) {
+    let prev = s.faces[f].prev
+    let next = s.faces[f].next
+    if next >= 0 { s.faces[next.to_u64()].prev = prev }
+    if prev >= 0 { s.faces[prev.to_u64()].next = next }
+    if s.root == f.to_i32() { s.root = next }
+    s.count -= 1
+    s.spare.push(f.to_u32())
+}
+
+fn Epa.bind(mut s: Epa, a: u64, ea: u64, b: u64, eb: u64) {
+    s.faces[a].e[ea] = eb.to_u8()
+    s.faces[a].f[ea] = b.to_u32()
+    s.faces[b].e[eb] = ea.to_u8()
+    s.faces[b].f[eb] = a.to_u32()
+}
+
+/// `getedgedist`: the distance to the edge from `a` to `b`, when the origin lies beyond it.
+fn edge_distance(n: V3, a: V3, b: V3) -> f64 {
+    let ba = b.minus(a)
+    if a.dot(ba.cross(n)) < 0.0 {
+        let l2 = ba.len2()
+        if a.dot(ba) > 0.0 { return a.len() }
+        if b.dot(ba) < 0.0 { return b.len() }
+        let ab = a.dot(b)
+        return root(max2((a.len2() * b.len2() - ab * ab) / l2, 0.0))
+    }
+    -1.0
+}
+
+fn Epa.new_face(mut s: Epa, a: u32, b: u32, c: u32, forced: bool) -> i32 {
+    let at = if s.spare.try_pop() is .Some(x) { x.to_u64() } else {
+        if s.fresh == MAX_FACES { return -1 }
+        s.fresh += 1
+        s.fresh - 1
+    }
+    let wa = s.store[a.to_u64()].w
+    let wb = s.store[b.to_u64()].w
+    let wc = s.store[c.to_u64()].w
+    let n = wb.minus(wa).cross(wc.minus(wa))
+    let l = n.len()
+    let ok = l > EPA_ACCURACY
+    let d: f64 = 0.0
+    if ok {
+        d = edge_distance(n, wa, wb)
+        if d < 0.0 { d = edge_distance(n, wb, wc) }
+        if d < 0.0 { d = edge_distance(n, wc, wa) }
+        if d < 0.0 { d = wa.dot(n) / l }
+        n = n.over(l)
+        ok = forced || d >= -EPA_PLANE
+    }
+    s.faces[at] = Face { n, d, c: [a, b, c], ..NO_FACE }
+    s.link(at)
+    if ok { return at.to_i32() }
+    s.unlink(at)
+    -1
+}
+
+fn Epa.best(s: Epa) -> u64 {
+    let at = s.root.to_u64()
+    let min = s.faces[at].d * s.faces[at].d
+    let f = s.faces[at].next
+    while f >= 0 {
+        let d2 = s.faces[f.to_u64()].d * s.faces[f.to_u64()].d
+        if d2 < min {
+            at = f.to_u64()
+            min = d2
+        }
+        f = s.faces[f.to_u64()].next
+    }
+    at
+}
+
+fn Epa.expand(mut s: Epa, pass: u8, w: u32, f: u64, e: u64, mut h: Horizon) -> bool {
+    if s.faces[f].pass == pass { return false }
+    let e1 = NEXT3[e]
+    if s.faces[f].n.dot(s.store[w.to_u64()].w) - s.faces[f].d < -EPA_PLANE {
+        let nf = s.new_face(s.faces[f].c[e1], s.faces[f].c[e], w, false)
+        if nf < 0 { return false }
+        s.bind(nf.to_u64(), 0, f, e)
+        if h.cf >= 0 { s.bind(h.cf.to_u64(), 1, nf.to_u64(), 2) } else { h.ff = nf }
+        h.cf = nf
+        h.nf += 1
+        return true
+    }
+    let e2 = NEXT3[e1]
+    s.faces[f].pass = pass
+    let f1 = s.faces[f].f[e1].to_u64()
+    let g1 = s.faces[f].e[e1].to_u64()
+    if !s.expand(pass, w, f1, g1, mut h) { return false }
+    let f2 = s.faces[f].f[e2].to_u64()
+    let g2 = s.faces[f].e[e2].to_u64()
+    if !s.expand(pass, w, f2, g2, mut h) { return false }
+    s.unlink(f)
+    true
+}
+
+/// `EPA::Evaluate`: leaves the way out in `normal` and `depth`, and three weighted vertices in
+/// `result`. It always finds something, if only the guess.
+fn Epa.evaluate(mut s: Epa, shape: Difference, guess: V3) {
+    s.root = -1
+    s.count = 0
+    s.fresh = 0
+    s.spare.clear()
+    if s.simplex.rank > 1 && s.enclose(shape) {
+        let x = s.simplex
+        s.next = 0
+        let d = s.at(x, 3)
+        if det3(s.at(x, 0).minus(d), s.at(x, 1).minus(d), s.at(x, 2).minus(d)) < 0.0 {
+            let t = x.c[0]
+            x.c[0] = x.c[1]
+            x.c[1] = t
+            s.simplex = x
+        }
+        let t0 = s.new_face(x.c[0], x.c[1], x.c[2], true)
+        let t1 = s.new_face(x.c[1], x.c[0], x.c[3], true)
+        let t2 = s.new_face(x.c[2], x.c[1], x.c[3], true)
+        let t3 = s.new_face(x.c[0], x.c[2], x.c[3], true)
+        if s.count == 4 {
+            s.bind(t0.to_u64(), 0, t1.to_u64(), 0)
+            s.bind(t0.to_u64(), 1, t2.to_u64(), 0)
+            s.bind(t0.to_u64(), 2, t3.to_u64(), 0)
+            s.bind(t1.to_u64(), 1, t3.to_u64(), 2)
+            s.bind(t1.to_u64(), 2, t2.to_u64(), 1)
+            s.bind(t2.to_u64(), 2, t3.to_u64(), 1)
+            s.grow(shape)
+            return
+        }
+    }
+    let n = guess.flip()
+    let l = n.len()
+    s.normal = if l > 0.0 { n.over(l) } else { V3 { x: 1.0, y: 0.0, z: 0.0 } }
+    s.depth = 0.0
+    s.result = NO_SIMPLEX
+    s.result.rank = 1
+    s.result.c[0] = s.simplex.c[0]
+    s.result.p[0] = 1.0
+}
+
+fn Epa.grow(mut s: Epa, shape: Difference) {
+    let best = s.best()
+    let outer = s.faces[best]
+    let pass: u8 = 0
+    for _ in 0..255u64 {
+        if s.next >= MAX_VERTICES { break }
+        let w = 4 + s.next
+        s.next += 1
+        pass = pass.wrapping_add(1)
+        s.faces[best].pass = pass
+        s.support_at(shape, s.faces[best].n, w)
+        if !(s.faces[best].n.dot(s.store[w].w) - s.faces[best].d > EPA_ACCURACY) { break }
+        let h = Horizon { cf: -1, ff: -1, nf: 0 }
+        let valid = true
+        for j in 0..3u64 {
+            if !valid { break }
+            let f = s.faces[best].f[j].to_u64()
+            let e = s.faces[best].e[j].to_u64()
+            valid = s.expand(pass, w.to_u32(), f, e, mut h)
+        }
+        if !valid || h.nf < 3 { break }
+        s.bind(h.cf.to_u64(), 1, h.ff.to_u64(), 2)
+        s.unlink(best)
+        best = s.best()
+        outer = s.faces[best]
+    }
+    let p = outer.n.times(outer.d)
+    s.normal = outer.n
+    s.depth = outer.d
+    let a = s.store[outer.c[0].to_u64()].w.minus(p)
+    let b = s.store[outer.c[1].to_u64()].w.minus(p)
+    let c = s.store[outer.c[2].to_u64()].w.minus(p)
+    let pa = b.cross(c).len()
+    let pb = c.cross(a).len()
+    let pc = a.cross(b).len()
+    let sum = pa + pb + pc
+    s.result = Simplex { c: [outer.c[0], outer.c[1], outer.c[2], 0], p: [pa / sum, pb / sum, pc / sum, 0.0], rank: 3 }
+}
+
+/// What `calcPenDepth` answers: points on both shapes and the direction between them. `overlap`
+/// is false when they turned out to be apart.
+@derive(Copy)
+struct Depth { overlap: bool, p: V3, q: V3, v: V3 }
+
+const GUESSES: [V3; 7] = [
+    V3 { x: 0.0, y: 0.0, z: 1.0 }, V3 { x: 0.0, y: 1.0, z: 0.0 }, V3 { x: 1.0, y: 0.0, z: 0.0 }
+    V3 { x: 1.0, y: 1.0, z: 0.0 }, V3 { x: 1.0, y: 1.0, z: 1.0 }, V3 { x: 0.0, y: 1.0, z: 1.0 }
+    V3 { x: 1.0, y: 0.0, z: 1.0 }
+]
+
+fn Epa.penetration_depth(mut s: Epa, a: Convex, ta: Xf, b: Convex, tb: Xf) -> Depth {
+    let shape = Difference { a, b, to_b: tb.b.tmul(ta.b), from_b: ta.tmul(tb), margins: true }
+    for i in 0..9u64 {
+        let guess = if i == 0 { tb.o.minus(ta.o).safe_normal() }
+            else if i == 1 { ta.o.minus(tb.o).safe_normal() }
+            else { GUESSES[i - 2] }
+        shape.margins = true
+        if s.search(shape, guess.flip()) == .Inside {
+            s.evaluate(shape, guess.flip())
+            let w0 = ZERO
+            for k in 0..s.result.rank {
+                w0 = w0.plus(shape.first(s.store[s.result.c[k].to_u64()].d).times(s.result.p[k]))
+            }
+            return Depth {
+                overlap: true, p: ta.point(w0), q: ta.point(w0.minus(s.normal.times(s.depth))), v: s.normal.flip()
+            }
+        }
+        shape.margins = false
+        if s.search(shape, guess) == .Valid {
+            let w0 = ZERO
+            let w1 = ZERO
+            for k in 0..s.simplex.rank {
+                let p = s.simplex.p[k]
+                let d = s.store[s.simplex.c[k].to_u64()].d
+                w0 = w0.plus(shape.first(d).times(p))
+                w1 = w1.plus(shape.second(d.flip()).times(p))
+            }
+            let n = w0.minus(w1)
+            let l = n.len()
+            return Depth { overlap: false, p: ta.point(w0), q: ta.point(w1), v: n.over(if l > 1.0e-12 { l } else { 1.0 }) }
+        }
+    }
+    Depth { overlap: false, p: ZERO, q: ZERO, v: ZERO }
+}
