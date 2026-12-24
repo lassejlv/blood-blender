@@ -16,6 +16,9 @@ Blender's operators for objects, collections, scenes and markers, on the documen
 | `collections.blood` | collections, their instances and hiding them |
 | `scenes.blood` | scenes, view layers, light groups, AOVs and render views |
 | `convert.blood` | meshes, curves, metaballs and point clouds into one another |
+| `geometry.blood` | what is seen as new objects, lattice cages |
+| `auto_smooth.blood` | the "Smooth by Angle" modifier and its node group |
+| `clipboard.blood` | copying and pasting transforms |
 | `markers.blood` | timeline markers |
 
 ## Checks
@@ -33,6 +36,11 @@ Left out of the comparison: node trees inside materials and lights, and texture 
 
 Not in a check, because the two differ on purpose or for now:
 
+- `object.visual_geometry_to_objects` refuses objects whose modifiers make instances, and texts.
+- `object.make_local`: no operator here links data from another file, so there is nothing to make local. `ALL` deselects, as in Blender.
+- `object.shade_auto_smooth` adds Blender's modifier and node group, but some of its nodes are not ported, so the shading stays as it was.
+- `object.paste_transform` pastes onto the object. Onto keys it refuses, as Blender does without auto-keying, and it cannot mirror over a bone.
+- The clipboard: Blender has none without a window, so `oracle.py` puts a stand-in under Blender's own script.
 - `object.track_set` adds the same constraints, but nothing evaluates constraints yet, so the objects do not turn.
 - `object.speaker_add`: Blender also makes an animation track with a sound strip, and there is no animation data here yet.
 - The points of a lattice in edit mode: Blender shows numbers from anywhere.
