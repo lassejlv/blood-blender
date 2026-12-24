@@ -314,6 +314,40 @@ tracked("constraint.OBJECT_SOLVER", [moment | {"own": own, "props": {"object": "
 for op in ("set", "clear"):
     tracked("op.constraint.objectsolver_%s_inverse" % op, [{"frame": 7, "bone": bone, "own": own, "props": {"object": "thing"}}
                                                            for bone in (False, True) for own in (False, True)])
+
+def recorded(feature, cases):
+    checks.append({"name": feature.split(".")[-1], "feature": feature, "driver": "./parity/window.py:run",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6}, "case": {"fields": "./parity/fields.json"},
+                   "cases": [{"record": "%s %d" % (feature, i), "before": before, "props": props}
+                             for i, (before, props) in enumerate(cases)]})
+
+
+every = ["armature.select_all", {"action": "SELECT"}]
+none = ["armature.select_all", {"action": "DESELECT"}]
+chained = [extra, pick(), ["armature.click_extrude", {}]]
+forked = chained + [pick("Target"), pick("Bone", True), ["armature.parent_set", {"type": "CONNECTED"}]]
+recorded("op.armature.select_linked_pick", [
+    (chained + [none], {"name": "Bone.001"}), (chained + [every], {"name": "Bone", "deselect": True}), (chained + [none], {"name": "Target"}),
+    (forked + [none], {"name": "Bone.001"}), (forked + [none], {"name": "Bone.001", "all_forks": True}),
+    (forked + [every], {"name": "Target", "all_forks": True, "deselect": True})])
+recorded("op.pose.select_linked_pick", [
+    (chained + [pose, pick("Target")], {"name": "Bone.001"}), (chained + [every, pose, ["pose.select_all", {"action": "SELECT"}]], {"name": "Bone", "extend": True}),
+    (forked + [pose, pick("Target")], {"name": "Bone.001"})])
+split = [every, ["armature.subdivide", {"number_cuts": 2}]]
+recorded("op.armature.shortest_path_pick", [
+    (split + [pick("Bone")], {"name": "Bone.002"}), (split + [pick("Bone.002")], {"name": "Bone"}),
+    (forked + [pick("Target")], {"name": "Bone.001"})])
+lift = [["channels", {"name": "Bone", "location": [.25, -.5, .75], "scale": [1.1, 1.25, .8], "bbone_rollin": .34}],
+        ["channels", {"name": "Target", "location": [.1, .2, .3]}]]
+moved = [["channels", {"name": "Bone", "location": [-.4, .6, .15], "rotation_quaternion": [.8, 0, .6, 0]}],
+         ["channels", {"name": "Target", "location": [.7, -.2, .4], "bbone_curveinx": -.125}]]
+create = [["poselib.create_pose_asset", {"pose_name": "Lift"}]]
+two = [pick(), pick("Target", True)]
+recorded("op.poselib.asset_modify", [
+    ([extra, pose] + lift + made + create + moved + selected_now, {"asset": "Lift", "mode": mode})
+    for mode in ("ADJUST", "REPLACE", "ADD", "REMOVE")
+    for made, selected_now in (([pick()], two), (two, [pick("Target")]))])
+recorded("op.poselib.asset_delete", [([extra, pose] + lift + two + create, {"asset": "Lift"})])
 rows = ",\n".join("    " + json.dumps(check) for check in checks)
 Path(__file__).parents[1].joinpath("parity.json").write_text(
     '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
