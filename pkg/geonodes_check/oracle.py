@@ -388,3 +388,91 @@ def tool(case, w):
     bpy.context.preferences.edit.use_global_undo = False
     out = items.geometry(drivers.evaluated(ob), w)
     return {"out": out, "changed": True}
+
+
+def told(value):
+    """A setting as text, numbers to six digits."""
+    if isinstance(value, (bool, int, str)):
+        return str(value)
+    if isinstance(value, float):
+        return "%.6g" % value
+    return " ".join("%.6g" % x for x in value) if hasattr(value, "__len__") else str(value)
+
+
+def trees_as_text():
+    """Every node group: its nodes, their settings that matter here, and its links."""
+    out = []
+    for t in sorted(bpy.data.node_groups, key=lambda t: t.name):
+        out.append("group " + t.name)
+        for n in sorted(t.nodes, key=lambda n: n.name):
+            inside = getattr(n, "node_tree", None)
+            out.append("node %s %s %s" % (n.name, n.bl_idname, inside.name if inside else ""))
+        out += sorted("link %s:%s %s:%s" % (k.from_node.name, k.from_socket.name, k.to_node.name, k.to_socket.name) for k in t.links)
+    return out
+
+
+def operator(case, w):
+    """An operator on the objects of "scene", or those objects as they are when the feature is not an operator.
+
+    "active" and "selected" name objects, "mode" is that of the selected ones. "modifiers" gives objects Geometry
+    Nodes modifiers with the group of the case: {"a": [{"name": "m", "values": {}}]}, "values" as in `modifier`.
+    "props" may have {"input": "NAME"}, the identifier of an input of the group. "attributes" says which attributes
+    count.
+    """
+    make_scene(case)
+    group = make_group(case) if "nodes" in case else None
+    ids = {(s.in_out, s.name): s.identifier for s in group.interface.items_tree} if group else {}
+    layer = bpy.context.view_layer
+    for ob in bpy.data.objects:
+        if ob.data:
+            ob.data.name = ob.name
+    for name, stack in (case.get("modifiers") or {}).items():
+        for spec in stack:
+            m = bpy.data.objects[name].modifiers.new(spec["name"], "NODES")
+            m.node_group = group
+            for key, value in (spec.get("values") or {}).items():
+                s = getattr(m.properties.inputs, ids["INPUT", key])
+                if isinstance(value, dict):
+                    s.type, s.attribute_name = "ATTRIBUTE", value["attribute"]
+                else:
+                    s.value = value
+    for name, attribute in (case.get("active_attribute") or {}).items():
+        at = bpy.data.objects[name].data.attributes
+        at.active = at[attribute]
+    layer.update()
+    if case.get("active"):
+        layer.objects.active = bpy.data.objects[case["active"]]
+    for ob in layer.objects:
+        ob.select_set(ob.name in case.get("selected", [case.get("active")]))
+    props = {k: ids["INPUT", v["input"]] if isinstance(v, dict) else v for k, v in (case.get("props") or {}).items()}
+    runs = case["feature"].startswith("op.")
+    module, name = case["feature"].split(".")[1:] if runs else ("", "")
+    with drivers.window_override():
+        if case.get("mode"):
+            bpy.ops.object.mode_set(mode=case["mode"])
+        done = getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **props) if runs else {"FINISHED"}
+        if done != {"FINISHED"}:
+            raise RuntimeError("the operator answered %s" % sorted(done))
+    layer.update()
+    out, only = {}, case.get("attributes")
+    for ob in sorted(bpy.context.scene.objects, key=lambda o: o.name):
+        out["matrix " + ob.name] = items.transforms([ob.matrix_world], w)
+        lines = [ob.data.name if ob.data else "", ob.mode, "selected" if ob.select_get() else "", "active" if ob == layer.objects.active else ""]
+        for m in ob.modifiers:
+            lines.append("modifier %s %s" % (m.name, m.node_group.name if m.node_group else ""))
+            for s in m.node_group.interface.items_tree if m.node_group else ():
+                p = getattr(m.properties.inputs, s.identifier, None) if s.in_out == "INPUT" else None
+                if p is not None and hasattr(p, "value"):
+                    by_name = getattr(p, "type", "VALUE") == "ATTRIBUTE"
+                    lines.append("%s %s" % (s.name, "attribute " + p.attribute_name if by_name else told(p.value)))
+        out["object " + ob.name] = items.text(lines)
+        if ob.type == "POINTCLOUD":
+            out["data " + ob.name] = items.points(ob.data, w, only)
+        if len(ob.modifiers):
+            for key, item in items.geometry(drivers.evaluated(ob), w, only).items():
+                out["%s %s" % (ob.name, key)] = item
+    if group:
+        out["trees"] = items.text(trees_as_text())
+    if bpy.context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    return {"out": out, "changed": True}

@@ -222,6 +222,43 @@ turned=from_file('ImportPLY',FM+'ply/cut.ply','Mesh'); turned['nodes']+=[N('nn',
 turned['links']=[['n','Mesh','st','Geometry'],['nn','Normal','st','Value'],['st','Geometry','Group Output','Geometry']]; turned['attributes']=['normal','sharp_edge','Left side','Right']
 check('normals of a ply',G+'ImportPLY',[turned],(1e-3,0))
 
+# Operators.
+OPER='./../geonodes_check/oracle.py:operator'
+def cloud(n,select=None):
+    p=pts(n,id=A('INT','point',ints(n,0,99)),tint=A('FLOAT_COLOR','point',floats(4*n,0,1)),on=A('BOOLEAN','point',[R.random()<.5 for _ in range(n)]),far=A('FLOAT_VECTOR','point',floats(3*n)),flat=A('FLOAT2','point',floats(2*n)))
+    if select is not None: p['attributes']['.selection']=select
+    return p
+half=lambda n:A('BOOLEAN','point',[i%3!=1 for i in range(n)]); none=lambda n:A('BOOLEAN','point',[False]*n); soft=lambda n:A('FLOAT','point',[round(i%4/3,3) for i in range(n)])
+NAMES=['radius','id','tint','on','far','flat','.selection']
+def points_op(first,second=None,props=None,**k):
+    o={'a':{'geometry':first,'props':{'location':[1,2,3]}}}
+    if second: o['b']={'geometry':second,'props':{'location':[-1,0,0]}}
+    return dict({'scene':{'objects':o},'active':'a','selected':sorted(o),'mode':'EDIT','props':props or {},'attributes':NAMES},**k)
+CL=[shape('cloud_%d'%i,c) for i,c in enumerate((cloud(12),cloud(12,half(12)),cloud(9,none(9)),cloud(9,soft(9)),cloud(7,A('BOOLEAN','point',[True]*7))))]
+check('select all points','op.pointcloud.select_all',[points_op(a,b,{'action':t}) for t in ('TOGGLE','SELECT','DESELECT','INVERT') for a,b in ((CL[0],None),(CL[1],CL[2]),(CL[2],None),(CL[3],CL[4]))],driver=OPER)
+check('select random points','op.pointcloud.select_random',[points_op(a,b,{'seed':q,'probability':p}) for a,b,q,p in ((CL[0],None,0,.5),(CL[1],CL[2],7,.3),(CL[3],None,-5,.8),(CL[2],None,3,1),(CL[4],None,3,0))],driver=OPER)
+check('delete points','op.pointcloud.delete',[points_op(a,b) for a,b in ((CL[0],None),(CL[1],CL[2]),(CL[3],None),(CL[2],CL[4]))],driver=OPER)
+check('duplicate points','op.pointcloud.duplicate',[points_op(a,b) for a,b in ((CL[0],None),(CL[1],CL[2]),(CL[3],None),(CL[2],CL[4]))],driver=OPER)
+check('separate points','op.pointcloud.separate',[points_op(a,b) for a,b in ((CL[0],None),(CL[1],CL[2]),(CL[3],CL[4]))],driver=OPER)
+VAL={'value_float':.7,'value_float_vector_2d':[.1,-.2],'value_float_vector_3d':[1,2,-3],'value_int':42,'value_color':[.1,.4,.9,.5],'value_bool':True}
+check('set point attribute','op.pointcloud.attribute_set',[points_op(a,b,{t:VAL[t]},active_attribute={'a':n}) for n,t in (('radius','value_float'),('id','value_int'),('tint','value_color'),('on','value_bool'),('far','value_float_vector_3d'),('flat','value_float_vector_2d'),('position','value_float_vector_3d')) for a,b in ((CL[1],CL[3]),(CL[0],None))]+[points_op(CL[1],None,{},active_attribute={'a':'radius'})],driver=OPER)
+check('add random points','op.object.pointcloud_random_add',[{'scene':{},'props':p} for p in ({},{'location':[1,2,3],'rotation':[.1,.2,.3]})],driver=OPER)
+# A group with an input of each kind, on objects that are set up differently.
+KINDS=[['Geometry','NodeSocketGeometry'],['Offset','NodeSocketVector'],['Pick','NodeSocketBool'],['Size','NodeSocketFloat'],['Count','NodeSocketInt']]
+def modified(stacks,props=None):
+    return {'interface':{'in':KINDS,'out':GEO},'nodes':[N('p',G+'SetPosition'),N('r',G+'StoreNamedAttribute',{'data_type':'FLOAT','domain':'POINT'},Name='size'),N('q',G+'StoreNamedAttribute',{'data_type':'INT','domain':'POINT'},Name='count')],
+        'links':[['Group Input','Geometry','p','Geometry'],['Group Input','Offset','p','Offset'],['Group Input','Pick','p','Selection'],['p','Geometry','r','Geometry'],['Group Input','Size','r','Value'],['r','Geometry','q','Geometry'],['Group Input','Count','q','Value'],['q','Geometry','Group Output','Geometry']],
+        'scene':{'objects':{n:{'geometry':CL[0]} for n in stacks}},'modifiers':stacks,'active':sorted(stacks)[0],'selected':sorted(stacks),'props':props or {},'attributes':NAMES+['size','count']}
+SET={'Offset':[1,.5,-.25],'Pick':True,'Size':.25,'Count':3}
+FROM={'Offset':{'attribute':'far'},'Pick':{'attribute':'on'},'Size':{'attribute':'radius'},'Count':5}
+stack=lambda v:[{'name':'m','values':v}]
+check('copy node group','op.object.geometry_node_tree_copy_assign',[modified({'a':stack(SET)}),modified({'a':stack(FROM),'b':stack(SET)})],T,OPER)
+check('toggle attribute input','op.object.geometry_nodes_input_attribute_toggle',[modified({'a':stack(v)},{'modifier_name':'m','input_name':{'input':n}}) for v,n in ((SET,'Size'),(FROM,'Size'),(FROM,'Offset'),({},'Pick'),(FROM,'Count'))],T,OPER)
+check('move to nodes','op.object.geometry_nodes_move_to_nodes',[modified({'a':stack(v),'b':stack(SET)},{'use_selected_objects':u}) for v in (SET,FROM,{}) for u in (False,True)],T,OPER)
+# The object itself: its data, where it is, and node trees on it.
+still=lambda c:dict(c,mode='OBJECT')
+check('point cloud objects','object.POINTCLOUD',[still(points_op(CL[0],CL[1])),still(points_op(CL[3]))]+[modified({'a':stack(v)}) for v in (SET,FROM,{})],T,OPER)
+
 def dump(checks):
     parts=[]
     for c in checks:

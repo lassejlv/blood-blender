@@ -15,6 +15,8 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 | `nodes/scene.blood`, `nodes/camera.blood`, `names.blood` | `node_geo_{object_info,collection_info,collection_children,self_object,input_*,camera_info}.cc`, `camera.cc`, `BLI_strcasecmp_natural` |
 | `nodes/tools.blood` | `node_geo_tool_{3d_cursor,active_element,selection,set_selection}.cc`, `node_geo_{mouse_position,viewport_transform}.cc`, `mesh_select_*_flush` |
 | `nodes/gizmos.blood` | `node_geo_gizmo_{dial,linear,transform}.cc`, evaluation only: nothing draws or drags them yet |
+| `operators/points.blood` | `editors/pointcloud/intern/*.cc`, `object_pointcloud_add_exec` |
+| `operators/modifier.blood` | `geometry_node_tree_copy_assign` and `geometry_nodes_input_attribute_toggle` of `object_modifier.cc`, `MoveModifierToNodes` of `geometry_nodes.py` |
 | `bounds.blood` | `geometry_set.cc`, `node_geo_input_instance_bounds.cc` |
 
 `python3 pkg/geonodes_scene/parity.py` writes `parity.json`, which compares them with the real Blender. A case can have a "scene" with objects, collections and render settings; `pkg/geonodes_check/oracle.py` describes it at its top. Render settings stay from one case to the next, so a case that needs some says all of them.
