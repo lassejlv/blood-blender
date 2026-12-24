@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/kernel/light/tree.h and the *_light_tree_parameters functions of point.h,
+// spot.h, area.h, sun.h, background.h, triangle.h (Apache-2.0, Blender Foundation).
+//
+// Importance Sampling of Many Lights with Adaptive Tree Splitting, Conty Estevez and Kulla, 2018, as Cycles
+// changed it: at each node one side is picked by the mean of its most and least possible contribution.
+
+namespace trace
+
+/// What a shading point looks like to the tree: a point with a normal, or a ray segment in a volume.
+@derive(Copy)
+struct View {
+    p: math.Vec3
+    /// The normal, or the direction of the segment.
+    n: math.Vec3
+    /// The segment's length.
+    t: f32
+    transmits: bool
+    volume: bool
+}
+
+/// The most and the least a light can contribute.
+@derive(Copy)
+struct Weight { max: f32, min: f32 }
+
+const NO_WEIGHT: Weight = Weight { max: 0.0, min: 0.0 }
+
+/// `compute_v`: the direction from a cluster to the segment that comes nearest its axis.
+priv fn toward_segment(center: math.Vec3, v: View, axis_: math.Vec3) -> math.Vec3 {
+    let u0 = v.p.sub(center)
+    let v0 = normalize(u0)
+    let v1 = normalize(madd(u0, v.n, fmin(v.t, 1000000000000.0)))
+    let f = orthonormals_tangent(v0, v1)
+    let a0 = v0.dot(axis_)
+    let a1 = f.t.dot(axis_)
+    let inv = 1.0 / (a0 * a0 + a1 * a1).sqrt()
+    let cos_phi0 = a0 * inv
+    if a1 < 0.0 || v0.dot(v1) > cos_phi0 { return if a0 > v1.dot(axis_) { v0 } else { v1 } }
+    v0.scale(cos_phi0).add(f.t.scale(a1 * inv))
+}
+
+/// How a cluster or a light is seen: direction to it, the cosine of the angle it covers, distances.
+@derive(Copy)
+struct Seen { to: math.Vec3, cos_u: f32, far: f32, near: f32, theta_d: f32, visible: bool }
+
+/// `light_tree_importance`
+priv fn weigh(v: View, s: Seen, cone: Cone, energy: f32) -> Weight {
+    let cos_u = s.cos_u
+    let sin_u = sin_from_cos(cos_u)
+    let min_in: f32 = 1.0
+    let max_in: f32 = 1.0
+    if !v.volume {
+        let c = s.to.dot(v.n)
+        if v.transmits { c = c.abs() }
+        let si = sin_from_cos(c)
+        min_in = if c >= cos_u { 1.0 } else { c * cos_u + si * sin_u }
+        if !v.transmits && min_in < 0.0 { return NO_WEIGHT }
+        max_in = fmax(c * cos_u - si * sin_u, 0.0)
+    }
+    let back = s.to.neg()
+    let cos_t: f32 = 1.0
+    let sin_t: f32 = 0.0
+    if !(cone.axis.x == back.x && cone.axis.y == back.y && cone.axis.z == back.z) {
+        cos_t = cone.axis.dot(back)
+        sin_t = sin_from_cos(cos_t)
+    }
+    let cos_minus = cos_t * cos_u + sin_t * sin_u
+    let o = fast_sincos(cone.theta_o)
+    let min_out: f32 = 1.0
+    if !(cos_t >= cos_u || cos_minus >= o.c) {
+        if !(cone.theta_o + cone.theta_e > PI || cos_minus > (cone.theta_o + cone.theta_e).cos()) { return NO_WEIGHT }
+        min_out = cos_minus * o.c + sin_from_cos(cos_minus) * o.s
+    }
+    let max = (min_in * energy * min_out * (if v.volume { s.theta_d / s.near } else { 1.0 / (s.near * s.near) })).abs()
+    if v.volume { return Weight { max, min: 0.0 } }
+    let cos_plus = cos_t * cos_u - sin_t * sin_u
+    let spread = cone.theta_e - cone.theta_o
+    if spread < 0.0 || cos_t < 0.0 || cos_u < 0.0 || cos_plus < fast_cos(spread) { return Weight { max, min: 0.0 } }
+    let max_out = cos_plus * o.c - sin_from_cos(cos_plus) * o.s
+    Weight { max, min: (max_in * energy * max_out / (s.far * s.far)).abs() }
+}
+
+/// The angle a distance along the segment covers, seen from a light `d` away from the ray.
+@inline(always)
+priv fn segment_angle(v: View, closest: f32, d: f32) -> f32 {
+    if v.t == FLT_MAX { return fast_atan2(closest, d) + PI_2 }
+    v.t.atan2(d - closest * safe_div(v.t - closest, d))
+}
+
+/// `light_tree_node_importance`
+priv fn weigh_node(v: View, n: TreeNode) -> Weight {
+    if n.kind == NODE_DISTANT {
+        let theta_d = if v.t == FLT_MAX { 1.0 } else { v.t }
+        let s = Seen { to: n.cone.axis.neg(), cos_u: fast_cos(n.cone.theta_o + n.cone.theta_e), far: 1.0, near: 1.0, theta_d, visible: true }
+        return weigh(v, s, n.cone, n.energy)
+    }
+    let center = n.lo.add(n.hi).scale(0.5)
+    let half = n.hi.sub(center)
+    let to = center.sub(v.p)
+    let dist: f32 = 0.0
+    let from = v.p
+    let s = Seen { to: ZERO3, cos_u: -1.0, far: 0.0, near: 0.0, theta_d: 1.0, visible: true }
+    if v.volume {
+        let closest = to.dot(v.n)
+        dist = len3(madd(to, v.n, -closest))
+        s.theta_d = segment_angle(v, closest, dist)
+        s.to = toward_segment(center, v, n.cone.axis).neg()
+        from = madd(v.p, v.n, fclamp(closest, 0.0, v.t))
+    } else {
+        if !v.transmits && !(v.n.dot(to) + abs3(v.n).dot(abs3(half)) > 0.0) { return NO_WEIGHT }
+        dist = len3(to)
+        s.to = v3(to.x / dist, to.y / dist, to.z / dist)
+    }
+    let off = from.sub(center)
+    let d_sq = off.dot(off)
+    let r_sq = half.dot(half)
+    if d_sq > r_sq { s.cos_u = safe_sqrt(1.0 - r_sq / d_sq) }
+    s.near = fmax(0.5 * len3(half), dist)
+    s.far = s.near
+    weigh(v, s, n.cone, n.energy)
+}
+
+/// `light_tree_emitter_importance` for the lamps.
+priv fn see_lamp(l: KLight, v: View, p: math.Vec3, center: math.Vec3, mut cone: Cone, mut energy: f32, theta_d: f32) -> Seen {
+    let s = Seen { to: ZERO3, cos_u: 1.0, far: 1.0, near: 1.0, theta_d, visible: true }
+    if l.kind == LIGHT_BACKGROUND || l.kind == LIGHT_SUN {
+        if v.volume { s.theta_d = if v.t == FLT_MAX { 1.0 } else { v.t } }
+        s.to = center.neg()
+        if l.kind == LIGHT_BACKGROUND { s.cos_u = -1.0 } else { s.cos_u = fast_cos(cone.theta_e); s.far = 1.0 / s.cos_u }
+        return s
+    }
+    let to = normalize_len(center.sub(p))
+    s.to = to.d
+    s.near = to.t
+    s.far = to.t
+    if l.kind == LIGHT_AREA {
+        s.cos_u = FLT_MAX
+        let eu = l.axis_u.scale(l.len_u)
+        let ev = l.axis_v.scale(l.len_v)
+        for i in 0u32..4 {
+            let corner = center.add(eu.scale(if i & 1 != 0 { 0.5 } else { -0.5 })).add(ev.scale(if i & 2 != 0 { 0.5 } else { -0.5 }))
+            let c = normalize_len(corner.sub(p))
+            s.cos_u = fmin(s.cos_u, to.d.dot(c.d))
+            if !v.volume { s.far = fmax(s.far, c.t) }
+        }
+        s.visible = cone.axis.dot(to.d) < 0.0 && v.n.dot(center.sub(p)) + v.n.dot(eu).abs() + v.n.dot(ev).abs() > 0.0
+        return s
+    }
+    let spot = l.kind == LIGHT_SPOT
+    if !spot {
+        cone.theta_o = 0.0
+        if v.volume { return s }
+    }
+    if l.is_sphere {
+        let outside = to.t > l.radius
+        s.cos_u = if outside { cos_from_sin(l.radius / to.t) } else { -1.0 }
+        if v.volume { return s }
+        if outside { s.far = to.t / s.cos_u } else { s.far = l.radius / SQRT2; s.near = s.far }
+    } else {
+        let h = (l.radius * l.radius + to.t * to.t).sqrt()
+        s.cos_u = to.t / h
+        if v.volume { return s }
+        s.far = h
+    }
+    if spot {
+        let out = fmax(0.0, fast_acos(cone.axis.dot(to.d.neg())) - fast_acos(s.cos_u)).cos()
+        energy *= smoothstep((out - cone.theta_e.cos()) * l.spot_smooth)
+    }
+    s
+}
+
+/// `light_tree_emitter_importance`
+priv fn Kernel.weigh_emitter(k: Kernel, v: View, index: u32) -> Weight {
+    let e = k.lights.tree.emitters[index.to_u64()]
+    if e.node >= 0 { return weigh_node(v, k.lights.tree.nodes[e.node.to_u64()]) }
+    let cone = Cone { axis: ZERO3, theta_o: e.theta_o, theta_e: e.theta_e }
+    let energy = e.energy
+    let center = ZERO3
+    let lamp = LIGHT_TRIANGLE
+    let tri = Tri { a: ZERO3, b: ZERO3, c: ZERO3 }
+    if e.prim < 0 {
+        let l: view KLight = k.lights.lights[(-1 - e.prim).to_u64()]
+        lamp = l.kind
+        center = l.co
+        if lamp == LIGHT_POINT { cone.axis = safe_normalize(v.p.sub(center)) }
+        else if lamp == LIGHT_SUN { cone.axis = center }
+        else if lamp == LIGHT_BACKGROUND { center = v3(0.0, 0.0, 1.0); cone.axis = v3(0.0, 0.0, -1.0) }
+        else { cone.axis = l.dir }
+    } else {
+        tri = k.triangle_center(e.object, e.prim.to_u32())
+        let sum = tri.a.add(tri.b).add(tri.c)
+        center = v3(sum.x / 3.0, sum.y / 3.0, sum.z / 3.0)
+        if e.sampling is .Front | .Back {
+            cone.axis = safe_normalize(tri.b.sub(tri.a).cross(tri.c.sub(tri.a)))
+            if e.sampling is .Back { cone.axis = cone.axis.neg() }
+            let f = k.object(e.object).flag
+            if f & OB_APPLIED != 0 && f & OB_NEGATIVE != 0 { cone.axis = cone.axis.neg() }
+        } else { cone.axis = safe_normalize(tri.a.sub(tri.b)) }
+    }
+    let p = v.p
+    let theta_d: f32 = 1.0
+    if v.volume {
+        let to = center.sub(v.p)
+        let closest = to.dot(v.n)
+        p = madd(v.p, v.n, fclamp(closest, 0.0, v.t))
+        theta_d = segment_angle(v, closest, len3(madd(to, v.n, -closest)))
+    }
+    let s = Seen { to: ZERO3, cos_u: FLT_MAX, far: 0.0, near: 0.0, theta_d, visible: false }
+    if e.prim < 0 { s = see_lamp(k.lights.lights[(-1 - e.prim).to_u64()], v, p, center, mut cone, mut energy, theta_d) } else {
+        let to = normalize_len(center.sub(p))
+        s.to = to.d
+        s.near = to.t
+        s.far = to.t
+        let above = false
+        for c in [tri.a, tri.b, tri.c] {
+            let w = normalize_len(c.sub(p))
+            s.cos_u = fmin(s.cos_u, to.d.dot(w.d))
+            if w.d.dot(v.n) > 0.0 { above = true }
+            if !v.volume { s.far = fmax(s.far, w.t) }
+        }
+        s.visible = (cone.theta_o != 0.0 || cone.axis.dot(to.d) < 0.0) && above
+    }
+    if !s.visible && !v.transmits { return NO_WEIGHT }
+    if v.volume { s.to = if lamp == LIGHT_SUN { cone.axis.neg() } else { toward_segment(center, v, cone.axis).neg() } }
+    weigh(v, s, cone, energy)
+}
+
+/// `light_tree_child_importance`
+priv fn Kernel.weigh_child(k: Kernel, v: View, node: i32) -> Weight {
+    let n: view TreeNode = k.lights.tree.nodes[node.to_u64()]
+    if n.count == 1 { return k.weigh_emitter(v, n.first.to_u32()) }
+    if n.count == 0 { NO_WEIGHT } else { weigh_node(v, n) }
+}
+
+/// `get_left_probability`; negative when neither side can contribute.
+priv fn Kernel.left_share(k: Kernel, v: View, left: i32, right: i32) -> f32 {
+    let l = k.weigh_child(v, left)
+    let r = k.weigh_child(v, right)
+    let max = l.max + r.max
+    if max == 0.0 { return -1.0 }
+    let min = l.min + r.min
+    let least = if min > 0.0 { l.min / min } else { 0.5 * ((if l.max > 0.0 { 1.0 } else { 0.0 }) + (if r.max == 0.0 { 1.0 } else { 0.0 })) }
+    0.5 * (l.max / max + least)
+}
+
+/// `sample_reservoir`: keeps one of the things offered, by weight, and reuses the random number.
+struct Reservoir { index: i32 = -1, weight: f32 = 0.0, total: f32 = 0.0, r: f32 }
+
+priv fn Reservoir.offer(mut q: Reservoir, index: i32, weight: f32) {
+    if !(weight > 0.0) { return }
+    q.total += weight
+    if q.index == -1 {
+        q.index = index
+        q.weight = weight
+        return
+    }
+    let threshold = weight / q.total
+    if q.r <= threshold {
+        q.index = index
+        q.weight = weight
+        q.r = q.r / threshold
+    } else { q.r = (q.r - threshold) / (1.0 - threshold) }
+    q.r = saturate(q.r)
+}
+
+/// `light_tree_to_local_space`
+priv fn Kernel.view_into(k: Kernel, object: u32, mut v: View) {
+    let ob = k.object(object)
+    if ob.flag & OB_APPLIED != 0 { return }
+    let tfm = if ob.flag & OB_MOTION != 0 { k.transform_at(object, 0.5) } else { ob.tfm }
+    let itfm = if ob.flag & OB_MOTION != 0 { tfm.inverse() } else { ob.itfm }
+    v.p = itfm.point(v.p)
+    if v.volume {
+        let d = normalize_len(itfm.dir(v.n))
+        v.n = d.d
+        v.t *= d.t
+    } else if !is_zero3(v.n) { v.n = normalize(ob.tfm.dir_transposed(v.n)) }
+}
+
+/// `light_tree_cluster_select_emitter`: picks one light of a leaf. Returns it, or -1.
+priv fn Kernel.pick_emitter(k: Kernel, mut r: f32, mut v: View, mut node: i32, mut pdf: f32) -> i32 {
+    let n = k.lights.tree.nodes[node.to_u64()]
+    node = -1
+    let by_max = r > 0.5
+    if n.count > 1 { r = r * 2.0 - (if by_max { 1.0 } else { 0.0 }) }
+    let q = Reservoir { r }
+    // The other of the two weights, summed the same way.
+    let other: f32 = 0.0
+    let other_total: f32 = 0.0
+    let some: u32 = 0
+    for i in 0..n.count {
+        let index = n.first + i
+        let w = k.weigh_emitter(v, index.to_u32())
+        q.offer(index, if by_max { w.max } else { w.min })
+        let o = if by_max { w.min } else { w.max }
+        if q.index == index { other = o }
+        other_total += o
+        if w.max > 0.0 { some |= 1u32 << i.to_u32() }
+    }
+    r = q.r
+    if some == 0 { return -1 }
+    let sel_max = if by_max { q.weight } else { other }
+    let tot_max = if by_max { q.total } else { other_total }
+    let sel_min = if by_max { other } else { q.weight }
+    let tot_min = if by_max { other_total } else { q.total }
+    let picked = q.index
+    if tot_min == 0.0 {
+        // No light has a sure contribution: any that may contribute is as good as the others.
+        if by_max {
+            sel_min = 1.0
+            tot_min = some.popcount().to_f32()
+        } else {
+            let u = Reservoir { r }
+            for i in 0..n.count { u.offer(n.first + i, ((some >> i.to_u32()) & 1).to_f32()) }
+            picked = u.index
+            sel_min = u.weight
+            tot_min = u.total
+            r = u.r
+            sel_max = k.weigh_emitter(v, picked.to_u32()).max
+        }
+    }
+    pdf *= 0.5 * (sel_max / tot_max + sel_min / tot_min)
+    let e = k.lights.tree.emitters[picked.to_u64()]
+    if e.node >= 0 {
+        k.view_into(e.mesh_object, mut v)
+        node = e.node
+        let m: view TreeNode = k.lights.tree.nodes[node.to_u64()]
+        if m.kind == NODE_INSTANCE { node = m.reference }
+    }
+    picked
+}
+
+priv fn Kernel.tree_root(k: Kernel, receiver: u32) -> i32 {
+    if !k.use_light_linking || k.lights.tree.roots.len() < 64 { return 0 }
+    let set = if receiver == NONE { 0u32 } else { k.object(receiver).receiver_light_set }
+    k.lights.tree.roots[set.to_u64()].to_i32()
+}
+
+/// `light_tree_sample`: picks a light for a shading point and says how likely it was.
+fn Kernel.pick_from_tree(k: Kernel, rand: f32, p: math.Vec3, n: math.Vec3, t: f32, receiver: u32, transmits: bool, in_volume: bool, mut ls: LightSample) -> bool {
+    let v = View { p, n, t, transmits, volume: in_volume }
+    let pdf_leaf: f32 = 1.0
+    let pdf: f32 = 1.0
+    let r = rand
+    let node = k.tree_root(receiver)
+    loop {
+        let at = k.lights.tree.nodes[node.to_u64()]
+        if at.kind >= NODE_LEAF {
+            let e = k.pick_emitter(mut r, mut v, mut node, mut pdf)
+            if e < 0 { return false }
+            ls.emitter = e.to_u32()
+            if node < 0 { break }
+            ls.object = k.lights.tree.emitters[e.to_u64()].mesh_object
+            continue
+        }
+        let left = k.left_share(v, at.left, at.right)
+        if left < 0.0 { return false }
+        let q = Reservoir { index: at.left, weight: left, total: left, r }
+        q.offer(at.right, 1.0 - left)
+        node = q.index
+        r = q.r
+        pdf_leaf *= if node == at.left { left } else { 1.0 - left }
+    }
+    ls.pdf_selection = pdf * pdf_leaf
+    true
+}
+
+/// `light_tree_pdf`: how likely the tree picks emitter `index` from here. `object` is the mesh when it is a triangle.
+priv fn Kernel.tree_pdf(k: Kernel, view_: View, object: u32, index: u32, receiver: u32) -> f32 {
+    let tree: view LightTree = k.lights.tree
+    let v = view_
+    let e = tree.emitters[index.to_u64()]
+    let subtree: i32 = -1
+    let trail = e.trail
+    let target = index
+    if e.prim >= 0 && e.node < 0 {
+        target = tree.object_emitter[object.to_u64()]
+        subtree = tree.emitters[target.to_u64()].node
+        let top: view TreeNode = tree.nodes[subtree.to_u64()]
+        trail = top.trail
+        if top.kind == NODE_INSTANCE { subtree = top.reference }
+    }
+    let pdf: f32 = 1.0
+    let node = k.tree_root(receiver)
+    loop {
+        let n = tree.nodes[node.to_u64()]
+        if n.kind >= NODE_LEAF {
+            let mine = NO_WEIGHT
+            let max: f32 = 0.0
+            let min: f32 = 0.0
+            let count: f32 = 0.0
+            for i in 0..n.count {
+                let at = (n.first + i).to_u32()
+                let w = k.weigh_emitter(v, at)
+                if w.max > 0.0 { count += 1.0 }
+                if at == target { mine = w }
+                max += w.max
+                min += w.min
+            }
+            if !(mine.max > 0.0) { return 0.0 }
+            pdf *= 0.5 * (mine.max / max + (if min > 0.0 { mine.min / min } else { 1.0 / count }))
+            if subtree == -1 { return pdf }
+            k.view_into(object, mut v)
+            node = subtree
+            subtree = -1
+            target = index
+            trail = e.trail
+            continue
+        }
+        let left = k.left_share(v, n.left, n.right)
+        if left < 0.0 { return 0.0 }
+        trail = trail >> n.skip
+        let go_left = trail & 1 == 0
+        trail = trail >> 1
+        node = if go_left { n.left } else { n.right }
+        pdf *= if go_left { left } else { 1.0 - left }
+        if pdf == 0.0 { return 0.0 }
+    }
+}
+
+/// `light_tree_pdf` as the integrator calls it: from the last surface, or from the last volume segment, which
+/// is stored as its direction times its length.
+pub fn Kernel.tree_pdf_from(k: Kernel, p: math.Vec3, n: math.Vec3, dt: f32, visibility: u32, flag: u32, object: u32, index: u32, receiver: u32) -> f32 {
+    let transmits = flag & PATH_HAD_TRANSMISSION != 0
+    if visibility & VISIBLE_SCATTER != 0 {
+        return k.tree_pdf(View { p: p.sub(n), n: normalize(n), t: dt, transmits, volume: true }, object, index, receiver)
+    }
+    k.tree_pdf(View { p, n, t: 0.0, transmits, volume: false }, object, index, receiver)
+}

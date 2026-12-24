@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+//
+// Ported from intern/cycles/kernel/closure/bssrdf.h and the remapping of albedo in
+// kernel/integrator/subsurface_random_walk.h (Blender 5.3.1). Burley's profile is "Approximate
+// Reflectance Profiles", Christensen and Burley.
+namespace shade
+
+const BSSRDF_MIN_RADIUS: f32 = 1e-8
+const BURLEY_TRUNCATE: f32 = 16.0
+/// the cumulative density at `BURLEY_TRUNCATE`
+const BURLEY_TRUNCATE_CDF: f32 = 0.9963790093708328
+
+@derive(Copy, Eq)
+pub enum BssrdfMethod { Burley, RandomWalk, RandomWalkLegacy, RandomWalkSkin }
+
+/// Subsurface scattering. A channel with radius 0 does not scatter.
+@derive(Copy)
+pub struct Bssrdf {
+    method: BssrdfMethod,
+    n: math.Vec3,
+    radius: math.Vec3,
+    albedo: math.Vec3,
+    anisotropy: f32,
+    ior: f32,
+    /// roughness of the refraction into the surface, squared
+    alpha: f32,
+}
+
+/// A closure and how the weight splits: channels with too small a radius become a diffuse closure
+/// with weight `diffuse_weight`. There is no subsurface closure when `channels` is 0. Cycles
+/// picks the closure with weight `abs(average(weight)) * channels`.
+@derive(Copy)
+pub struct BssrdfSetup { bssrdf: Bssrdf, weight: math.Vec3, diffuse_weight: math.Vec3, channels: u32 }
+
+/// `bssrdf_setup`: `b` as the node gives it. `after_diffuse` is `PATH_RAY_DIFFUSE_ANCESTOR`: after
+/// a diffuse bounce, Burley's method falls back to diffuse.
+pub fn Bssrdf.new(b: Bssrdf, weight: math.Vec3, after_diffuse: bool) -> BssrdfSetup {
+    let s = b
+    s.anisotropy = clampf(b.anisotropy, -0.99, if b.method == .RandomWalk { 0.99 } else { 0.9 })
+    s.ior = clampf(b.ior, 1.01, 3.8)
+    if b.method == .RandomWalkSkin { s.alpha = 1.0 }
+    if b.method == .Burley && after_diffuse {
+        return BssrdfSetup { bssrdf: s, weight, diffuse_weight: weight, channels: 0 }
+    }
+    let small = v3(bssrdf_small(b.radius.x), bssrdf_small(b.radius.y), bssrdf_small(b.radius.z))
+    let large = one_minus(small)
+    let channels = reduce_add(large).to_u32()
+    s.radius = v3(large.x * b.radius.x, large.y * b.radius.y, large.z * b.radius.z)
+    if channels > 0 { s.radius = bssrdf_scaled_radius(s) }
+    BssrdfSetup { bssrdf: s, weight: weight.mul(large), diffuse_weight: weight.mul(small), channels }
+}
+@inline(always)
+priv fn bssrdf_small(radius: f32) -> f32 { if radius < BSSRDF_MIN_RADIUS { 1.0 } else { 0.0 } }
+
+/// `bssrdf_setup_radius`
+priv fn bssrdf_scaled_radius(b: Bssrdf) -> math.Vec3 {
+    match b.method {
+        .Burley | .RandomWalkLegacy => b.radius.scale(0.25 * INV_PI),
+        .RandomWalk => b.radius,
+        .RandomWalkSkin => {
+            let inv_eta = 1.0 / b.ior
+            let f_dr = inv_eta * (-1.44 * inv_eta + 0.71) + 0.668 + 0.0636 * b.ior
+            let a = (4.0 / 3.0) * (1.0 + f_dr) / (1.0 - f_dr)
+            v3(
+                b.radius.x * sqrtf(3.0 * (1.0 - bssrdf_dipole_alpha(b.albedo.x, a))),
+                b.radius.y * sqrtf(3.0 * (1.0 - bssrdf_dipole_alpha(b.albedo.y, a))),
+                b.radius.z * sqrtf(3.0 * (1.0 - bssrdf_dipole_alpha(b.albedo.z, a))),
+            )
+        },
+    }
+}
+
+/// Reflectance of Jensen's dipole for a reduced albedo.
+@inline
+priv fn bssrdf_dipole_rd(alpha: f32, a: f32) -> f32 {
+    let s = sqrtf(3.0 * (1.0 - alpha))
+    0.5 * alpha * (1.0 + quick_exp(-a * s)) * quick_exp(-s)
+}
+/// The reduced albedo that gives reflectance `rd`, by bisection.
+priv fn bssrdf_dipole_alpha(rd: f32, a: f32) -> f32 {
+    if rd < 1e-4 { return 0.0 }
+    if rd >= 0.995 { return 0.999999 }
+    let x0: f32 = 0.0
+    let x1: f32 = 1.0
+    let mid: f32 = 0.0
+    for _ in 0..12u64 {
+        mid = 0.5 * (x0 + x1)
+        if bssrdf_dipole_rd(mid, a) < rd { x0 = mid } else { x1 = mid }
+    }
+    mid
+}
+
+/// `bssrdf_burley_setup`: the radius that fits the surface albedo. Cycles 5.3.1 has it and does not
+/// call it.
+pub fn bssrdf_burley_radius(radius: math.Vec3, albedo: math.Vec3) -> math.Vec3 {
+    radius.scale(0.25 * INV_PI).div(v3(bssrdf_burley_fit(albedo.x), bssrdf_burley_fit(albedo.y), bssrdf_burley_fit(albedo.z)))
+}
+@inline(always)
+priv fn bssrdf_burley_fit(a: f32) -> f32 { 1.9 - a + 3.5 * (a - 0.8) * (a - 0.8) }
+
+/// Burley's reflectance at distance `r`, times `2 pi r`, for a mean free path `d`.
+@inline
+pub fn bssrdf_burley_eval(d: f32, r: f32) -> f32 {
+    if r >= BURLEY_TRUNCATE * d { return 0.0 }
+    let e3 = quick_exp(-r / (3.0 * d))
+    (e3 * e3 * e3 + e3) / (4.0 * d)
+}
+@inline
+pub fn bssrdf_burley_pdf(d: f32, r: f32) -> f32 {
+    if r == 0.0 { 0.0 } else { bssrdf_burley_eval(d, r) * (1.0 / BURLEY_TRUNCATE_CDF) }
+}
+/// The distance, in mean free paths, below which the share `xi` of the profile lies.
+@inline
+priv fn bssrdf_burley_root(xi: f32) -> f32 {
+    let r: f32 = if xi <= 0.9 { quick_exp(xi * xi * 2.4) - 1.0 } else { 15.0 }
+    for _ in 0..10u64 {
+        let e3 = quick_exp(-r / 3.0)
+        let e = e3 * e3 * e3
+        let f = 1.0 - 0.25 * e - 0.75 * e3 - xi
+        let slope = 0.25 * e + 0.25 * e3
+        if fabsf(f) < 1e-6 || slope == 0.0 { break }
+        r = maxf(r - f / slope, 0.0)
+    }
+    r
+}
+
+/// The value of the profile per channel at distance `r`, for `Bssrdf.radius`.
+@inline
+pub fn bssrdf_eval(radius: math.Vec3, r: f32) -> math.Vec3 {
+    v3(bssrdf_burley_pdf(radius.x, r), bssrdf_burley_pdf(radius.y, r), bssrdf_burley_pdf(radius.z, r))
+}
+/// The density with which `bssrdf_sample` picks distance `r`.
+@inline
+pub fn bssrdf_pdf(radius: math.Vec3, r: f32) -> f32 { reduce_add(bssrdf_eval(radius, r)) / bssrdf_num_channels(radius) }
+
+@inline(always)
+priv fn bssrdf_num_channels(radius: math.Vec3) -> f32 {
+    select(radius.x > 0.0, 1.0, 0.0) + select(radius.y > 0.0, 1.0, 0.0) + select(radius.z > 0.0, 1.0, 0.0)
+}
+
+/// A distance `r` on the disk around a point, and half the length `h` of the ray to shoot there.
+@derive(Copy)
+pub struct BssrdfSample { r: f32, h: f32 }
+
+/// `bssrdf_sample`: picks a channel, then a distance in its profile.
+pub fn bssrdf_sample(radius: math.Vec3, xi: f32) -> BssrdfSample {
+    let x = xi * bssrdf_num_channels(radius)
+    let d: f32 = 0.0
+    let sum: f32 = 0.0
+    for c in [radius.x, radius.y, radius.z] {
+        if c > 0.0 {
+            if x < sum + 1.0 {
+                x -= sum
+                d = c
+                break
+            }
+            sum += 1.0
+        }
+    }
+    let far = BURLEY_TRUNCATE * d
+    let r = bssrdf_burley_root(x * BURLEY_TRUNCATE_CDF) * d
+    BssrdfSample { r, h: safe_sqrtf(far * far - r * r) }
+}
+
+/// The medium a random walk goes through. `throughput` is the factor on the path's throughput.
+@derive(Copy)
+pub struct BssrdfMedium { sigma_t: math.Vec3, alpha: math.Vec3, throughput: math.Vec3 }
+
+/// `subsurface_random_walk_coefficients`: from the colour of the surface to the albedo of a single
+/// scattering. `RandomWalk` uses Van de Hulst's formula, the other methods the older fit.
+pub fn Bssrdf.medium(b: Bssrdf, throughput: math.Vec3) -> BssrdfMedium {
+    let a = b.albedo
+    let rx = bssrdf_remap(b.method, a.x, b.radius.x, b.anisotropy)
+    let ry = bssrdf_remap(b.method, a.y, b.radius.y, b.anisotropy)
+    let rz = bssrdf_remap(b.method, a.z, b.radius.z, b.anisotropy)
+    let t = safe_divide_color(throughput, a, 0.0)
+    BssrdfMedium {
+        sigma_t: v3(rx.x, ry.x, rz.x)
+        alpha: v3(maxf(rx.y, 0.2), maxf(ry.y, 0.2), maxf(rz.y, 0.2))
+        throughput: v3(bssrdf_low_albedo(t.x, rx.y), bssrdf_low_albedo(t.y, ry.y), bssrdf_low_albedo(t.z, rz.y))
+    }
+}
+/// A low albedo is raised to 0.2 and the throughput pays for it.
+@inline(always)
+priv fn bssrdf_low_albedo(t: f32, alpha: f32) -> f32 { if alpha < 0.2 { t * (alpha / 0.2) } else { t } }
+
+/// `subsurface_random_walk_remap` for one channel: `sigma_t` and `alpha`.
+priv fn bssrdf_remap(method: BssrdfMethod, color: f32, radius: f32, g: f32) -> math.Vec2 {
+    if method == .RandomWalk {
+        let s = sqr(4.20863 * color - sqrtf(9.59217 + 41.6808 * color + 17.7126 * sqr(color)) + 4.09712)
+        return v2(1.0 / maxf(radius, 1e-16), clampf(safe_divide(1.0 - s, 1.0 - g * s), 0.0, 0.999999))
+    }
+    let g2 = g * g
+    let g3 = g2 * g
+    let g4 = g3 * g
+    let g5 = g4 * g
+    let g6 = g5 * g
+    let g7 = g6 * g
+    let a = 1.8260523782 - 1.28451056436 * g - 1.79904629312 * g2 + 9.19393289202 * g3 - 22.8215585862 * g4 + 32.0234874259 * g5 - 23.6264803333 * g6 + 7.21067002658 * g7
+    let b = 4.98511194385 + 0.127355959438 * quick_exp(31.1491581433 * g - 201.847017512 * g2 + 841.576016723 * g3 - 2018.09288505 * g4 + 2731.71560286 * g5 - 1935.41424244 * g6 + 559.009054474 * g7)
+    let c = 1.09686102424 - 0.394704063468 * g + 1.05258115941 * g2 - 8.83963712726 * g3 + 28.8643230661 * g4 - 46.8802913581 * g5 + 38.5402837518 * g6 - 12.7181042538 * g7
+    let d = 0.496310210422 + 0.360146581622 * g - 2.15139309747 * g2 + 17.8896899217 * g3 - 55.2984010333 * g4 + 82.065982243 * g5 - 58.5106008578 * g6 + 15.8478295021 * g7
+    let e = 4.23190299701 + 0.00310603949088 * quick_exp(76.7316253952 * g - 594.356773233 * g2 + 2448.8834203 * g3 - 5576.68528998 * g4 + 7116.60171912 * g5 - 4763.54467887 * g6 + 1303.5318055 * g7)
+    let f = 2.40602999408 - 2.51814844609 * g + 9.18494908356 * g2 - 79.2191708682 * g3 + 259.082868209 * g4 - 403.613804597 * g5 + 302.85712436 * g6 - 87.4370473567 * g7
+    let blend = quick_pow(color, 0.25)
+    let alpha = (1.0 - blend) * a * quick_pow(quick_atan(b * color), c) + blend * d * quick_pow(quick_atan(e * color), f)
+    v2(1.0 / maxf(radius, 1e-16) / (1.0 - g), clampf(alpha, 0.0, 0.999999))
+}

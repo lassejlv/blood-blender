@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/kernel/light/background.h, kernel/bake/bake.h (kernel_background_evaluate),
+// scene/light.cpp (background_cdf, device_update_background) (Apache-2.0, Blender Foundation).
+
+namespace trace
+
+/// The world's colour over one row of the importance map.
+priv fn world_row<M: Materials>(k: Kernel, m: M, y: u32, width: u32, height: u32) -> Vec<math.Vec3> {
+    let s = Shading {}
+    let out: Vec<math.Vec3> = Vec.with_capacity(width.to_u64())
+    let v = (y.to_f32() + 0.5) / height.to_f32()
+    let du = 1.0 / width.to_f32()
+    let dv = 1.0 / height.to_f32()
+    for x in 0..width {
+        let u = (x.to_f32() + 0.5) / width.to_f32()
+        let d = equirectangular_to_direction(u, v)
+        let dd = 0.5 * (len3(equirectangular_to_direction(u + du, v).sub(d)) + len3(equirectangular_to_direction(u, v + dv).sub(d)))
+        s.from_background(k, ZERO3, d, dd, 0.5)
+        s.evaluate(k, m, PathInfo { flag: PATH_EMISSION | PATH_IMPORTANCE_BAKE, rng: Rng { pixel: 0, offset: 0, sample: 0 } }, 0)
+        out.push(ensure_finite3(if s.flag & SR_EMISSION != 0 { s.emission } else { ZERO3 }))
+    }
+    out
+}
+
+/// `background_cdf` for one row: value and running sum of each pixel, the total at the end.
+priv fn row_cdf(row: [math.Vec3], sin_theta: f32, mut out: Vec<math.Vec2>) -> f32 {
+    let n = row.len()
+    let nf = n.to_f32()
+    let sum: f32 = 0.0
+    let from = out.len()
+    let last: f32 = 0.0
+    for i in 0..n {
+        if i > 0 { sum = sum + last / nf }
+        last = average3(abs3(row[i])) * sin_theta
+        out.push(v2(last, sum))
+    }
+    let total = sum + last / nf
+    out.push(v2(total, 1.0))
+    if total > 0.0 { let inv = 1.0 / total; for i in from + 1..from + n { out[i].y *= inv } }
+    total
+}
+
+/// Builds the importance map and returns the world's average radiance.
+fn LightData.build_map<M: Materials>(mut d: LightData, k: Kernel, m: M, resolution: u32) -> f32 needs { std.tasks.Tasks } {
+    let width = resolution
+    let height = std.num.max(resolution / 2, 1)
+    d.map_x = width
+    d.map_y = height
+    d.map_dd = if d.map_weight > 0.0 { fmin(PI / height.to_f32(), TWO_PI / width.to_f32()) } else { FLT_MAX }
+    let rows: Vec<u32> = [y for y in 0..height]
+    let pixels = std.tasks.par_map_dynamic(rows, 8) { y => world_row(k, m, y, width, height) }
+    d.conditional = Vec.with_capacity(((width + 1) * height).to_u64())
+    let h = height.to_f32()
+    let sum: f32 = 0.0
+    let last: f32 = 0.0
+    for y in 0..height.to_u64() {
+        let total = row_cdf(pixels[y], (PI * (y.to_f32() + 0.5) / h).sin(), mut d.conditional)
+        if y > 0 { sum = sum + last / h }
+        d.marginal.push(v2(total, sum))
+        last = total
+    }
+    let total = sum + last / h
+    if total > 0.0 { for y in 1..height.to_u64() { d.marginal[y].y /= total } }
+    d.marginal.push(v2(total, 1.0))
+    total * PI_2
+}
+
+/// `std::lower_bound` on the running sums: the last entry below `x`.
+priv fn find_cdf(v: [math.Vec2], from: u64, n: u64, x: f32) -> u64 {
+    let first: u64 = 0
+    let count = n
+    while count > 0 {
+        let step = count / 2
+        if v[from + first + step].y < x { first += step + 1; count -= step + 1 } else { count = step }
+    }
+    if first == 0 { 0 } else { first - 1 }
+}
+
+/// `background_map_sample`
+priv fn LightData.sample_map(d: LightData, r: math.Vec2) -> Drawn {
+    let nx = d.map_x.to_u64()
+    let ny = d.map_y.to_u64()
+    let iv = find_cdf(d.marginal, 0, ny, r.y)
+    let cv = d.marginal[iv]
+    let v = (iv.to_f32() + inverse_lerp(cv.y, d.marginal[iv + 1].y, r.y)) / ny.to_f32()
+    let row = iv * (nx + 1)
+    let iu = find_cdf(d.conditional, row, nx, r.x)
+    let cu = d.conditional[row + iu]
+    let u = (iu.to_f32() + inverse_lerp(cu.y, d.conditional[row + iu + 1].y, r.x)) / nx.to_f32()
+    let s = (PI * v).sin()
+    let den = TWO_PI * PI * s * d.conditional[row + nx].x * d.marginal[ny].x
+    Drawn { d: equirectangular_to_direction(u, v), pdf: if s == 0.0 || den == 0.0 { 0.0 } else { cu.x * cv.x / den } }
+}
+
+/// `background_map_pdf`
+priv fn LightData.map_pdf(d: LightData, dir: math.Vec3) -> f32 {
+    let uv = direction_to_equirectangular(dir)
+    let s = (uv.y * PI).sin()
+    if s == 0.0 { return 0.0 }
+    let nx = d.map_x.to_i32()
+    let ny = d.map_y.to_i32()
+    let iu = std.num.clamp((uv.x * nx.to_f32()).to_i32(), 0, nx - 1).to_u64()
+    let iv = std.num.clamp((uv.y * ny.to_f32()).to_i32(), 0, ny - 1).to_u64()
+    let row = iv * (d.map_x.to_u64() + 1)
+    let den = TWO_PI * PI * s * d.conditional[row + d.map_x.to_u64()].x * d.marginal[d.map_y.to_u64()].x
+    if den == 0.0 { 0.0 } else { d.conditional[row + iu].x * d.marginal[iv].x / den }
+}
+
+/// `background_portal_data_fetch_and_check_side`
+@inline(always)
+priv fn faces_portal(l: KLight, p: math.Vec3) -> bool { l.dir.dot(p.sub(l.co)) > 0.0001 }
+
+@derive(Copy)
+struct PortalPdf { pdf: f32, possible: bool }
+
+/// `background_portal_pdf`; `skip` leaves out a portal that was sampled already.
+priv fn LightData.portal_pdf(d: LightData, p: math.Vec3, dir: math.Vec3, skip: u32) -> PortalPdf {
+    let sum: f32 = 0.0
+    let n: u32 = 0
+    for i in 0..d.num_portals {
+        if i == skip { continue }
+        let l = d.lights[(d.num_lights + i).to_u64()]
+        if !faces_portal(l, p) { continue }
+        n += 1
+        if hit_quad(p, dir, 0.0001, FLT_MAX, l) < 0.0 { continue }
+        if l.invarea < 0.0 {
+            let to = normalize_len(l.co.sub(p))
+            sum += l.invarea.abs() * area_to_solid_angle(l.dir, to.d.neg(), to.t)
+        } else { sum += rect_sample(p, l.co, l.axis_u, l.len_u, l.axis_v, l.len_v, ZERO2, false).pdf }
+    }
+    let possible = n > 0
+    if skip != NONE { n += 1 }
+    PortalPdf { pdf: if n > 0 { sum / n.to_f32() } else { 0.0 }, possible }
+}
+
+@derive(Copy)
+struct PortalDraw { s: Drawn, portal: u32 }
+
+/// `background_portal_sample`
+priv fn LightData.sample_portal(d: LightData, p: math.Vec3, r: math.Vec2, possible: u32) -> PortalDraw {
+    let y = r.y * possible.to_f32()
+    let left = y.to_u32()
+    let uv = v2(r.x, y - left.to_f32())
+    for i in 0..d.num_portals {
+        let l = d.lights[(d.num_lights + i).to_u64()]
+        if !faces_portal(l, p) { continue }
+        if left > 0 { left -= 1; continue }
+        if l.invarea < 0.0 {
+            let at = l.co.add(on_ellipse(l.axis_u.scale(l.len_u * 0.5), l.axis_v.scale(l.len_v * 0.5), uv))
+            let to = normalize_len(at.sub(p))
+            let pdf = l.invarea.abs() * area_to_solid_angle(l.dir, to.d.neg(), to.t) / possible.to_f32()
+            return PortalDraw { s: Drawn { d: to.d, pdf }, portal: i }
+        }
+        let s = rect_sample(p, l.co, l.axis_u, l.len_u, l.axis_v, l.len_v, uv, true)
+        return PortalDraw { s: Drawn { d: normalize(s.p.sub(p)), pdf: s.pdf / possible.to_f32() }, portal: i }
+    }
+    PortalDraw { s: Drawn { d: ZERO3, pdf: 0.0 }, portal: NONE }
+}
+
+/// `background_light_sample`
+fn Kernel.sample_background(k: Kernel, p: math.Vec3, rand: math.Vec2) -> Drawn {
+    let d: view LightData = k.lights
+    let r = rand
+    let portals: u32 = 0
+    if d.portal_weight > 0.0 { for i in 0..d.num_portals { if faces_portal(d.lights[(d.num_lights + i).to_u64()], p) { portals += 1 } } }
+    let pw = if portals == 0 { 0.0 } else { d.portal_weight }
+    let sw = if k.world.sun is .Some(_) { 4.0 } else { 0.0 }
+    let sum = pw + sw + d.map_weight
+    if sum == 0.0 { return Drawn { d: sample_sphere(r), pdf: 1.0 / FOUR_PI } }
+    let inv = 1.0 / sum
+    pw *= inv
+    sw *= inv
+    let mw = d.map_weight * inv
+    let out = Drawn { d: ZERO3, pdf: 0.0 }
+    let method: u32 = 2
+    if r.x < pw {
+        method = 0
+        if pw != 1.0 { r.x /= pw }
+        let s = d.sample_portal(p, r, portals)
+        out = s.s
+        if portals > 1 { out.pdf += d.portal_pdf(p, out.d, s.portal).pdf }
+        if pw == 1.0 { return out }
+        out.pdf *= pw
+    } else if r.x < pw + sw {
+        method = 1
+        if sw != 1.0 { r.x = (r.x - pw) / sw }
+        if k.world.sun is .Some(sun) { out = sample_cone(sun.direction, one_minus_cos(sun.half_angle), r) }
+        if sw == 1.0 { return out }
+        out.pdf *= sw
+    } else {
+        if mw != 1.0 { r.x = (r.x - (pw + sw)) / mw }
+        out = d.sample_map(r)
+        if mw == 1.0 { return out }
+        out.pdf *= mw
+    }
+    if method != 0 && pw != 0.0 { out.pdf += pw * d.portal_pdf(p, out.d, NONE).pdf }
+    if method != 1 && k.world.sun is .Some(sun) { out.pdf += sw * pdf_cone(sun.direction, out.d, sun.half_angle) }
+    if method != 2 && mw != 0.0 { out.pdf += mw * d.map_pdf(out.d) }
+    out
+}
+
+/// `background_light_pdf`
+pub fn Kernel.background_pdf(k: Kernel, p: math.Vec3, dir: math.Vec3) -> f32 {
+    let d: view LightData = k.lights
+    let pw = d.portal_weight
+    let portal: f32 = 0.0
+    if pw > 0.0 {
+        let t = d.portal_pdf(p, dir, NONE)
+        portal = t.pdf
+        if !t.possible { pw = 0.0 }
+    }
+    let sw = if k.world.sun is .Some(_) { 4.0 } else { 0.0 }
+    let sum = pw + sw + d.map_weight
+    if sum == 0.0 { return 1.0 / FOUR_PI }
+    let inv = 1.0 / sum
+    let pdf = portal * (pw * inv)
+    if k.world.sun is .Some(sun) { pdf += pdf_cone(sun.direction, dir, sun.half_angle) * (sw * inv) }
+    if d.map_weight != 0.0 { pdf += d.map_pdf(dir) * (d.map_weight * inv) }
+    pdf
+}
