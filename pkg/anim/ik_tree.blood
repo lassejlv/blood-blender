@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Inverse kinematics on a pose: which bones each constraint moves, the solve, and the result
+//! written back into the pose channels.
+//!
+//! The order Blender works in: `ik_trees` once per frame. Then, for each bone in order, if trees
+//! start at it, evaluate every bone of a tree that is not done yet with its own constraints
+//! (`pose_bone_start`, the constraints, `pose_bone_finish`), and `solve_ik_tree`. Those bones are
+//! done. Any other bone that is not done is evaluated as usual.
+//! `pose_with_ik` does all of that for a pose without other constraints.
+//! Ported from ikplugin `iksolver_plugin.cc` and blenkernel `armature.cc` (`BKE_pose_where_is`).
+namespace anim
+
+@derive(Copy, Eq, Show)
+pub struct IkTarget {
+    /// Index into the constraints.
+    constraint: u64,
+    /// Index into the bones of the tree.
+    tip: u64,
+}
+
+/// Bones that are solved together (`PoseTree`).
+pub struct IkTree {
+    /// Indices into the pose, parents before children. The first one is the root.
+    bones: Vec<u64>,
+    /// For each of them the index of its parent in `bones`, -1 for the root.
+    parents: Vec<i32>,
+    targets: Vec<IkTarget>,
+    iterations: i32,
+    stretch: bool,
+}
+
+/// `iksolver_initialize_tree`: the trees of a pose, in the order they are solved. Trees that start at
+/// the same bone follow each other in that order.
+pub fn ik_trees(bones: [Bone], constraints: [IkConstraint]) -> Vec<IkTree> {
+    let trees: Vec<IkTree> = []
+    let in_chain: Vec<bool> = Vec.filled(bones.len(), false)
+    for b in 0..bones.len() { ik_trees_of_bone(bones, constraints, b, mut in_chain, mut trees) }
+    trees
+}
+
+/// `initialize_posetree`. The marks in `in_chain` outlive the call, as `POSE_CHAIN` does, and the
+/// tip moves up once more with each constraint that does not use the tail.
+priv fn ik_trees_of_bone(bones: [Bone], constraints: [IkConstraint], owner: u64, mut in_chain: Vec<bool>, mut trees: Vec<IkTree>) {
+    let tip = owner
+    for c in 0..constraints.len() {
+        if constraints[c].bone != owner || !(constraints[c].has_target || constraints[c].auto) { continue }
+        if !constraints[c].use_tail && bones[tip].parent >= 0 { tip = bones[tip].parent.to_u64() }
+        let chain: Vec<u64> = []
+        let at = tip.to_i32()
+        while at >= 0 {
+            in_chain[at.to_u64()] = true
+            chain.push(at.to_u64())
+            if chain.len().to_i32() == constraints[c].chain_count || chain.len() > 255 { break }
+            at = bones[at.to_u64()].parent
+        }
+        let root = chain[chain.len() - 1]
+        let found = ik_tree_to_extend(trees, root, mut in_chain)
+        in_chain[tip] = false
+        if found < 0 {
+            let tree = IkTree { bones: [], parents: [], targets: [], iterations: constraints[c].iterations, stretch: constraints[c].use_stretch }
+            for i in 0..chain.len() {
+                tree.bones.push(chain[chain.len() - 1 - i])
+                tree.parents.push(i.to_i32() - 1)
+            }
+            tree.targets.push(IkTarget { constraint: c, tip: chain.len() - 1 })
+            trees.push(move tree)
+        } else {
+            let tree = trees.remove(found.to_u64()) catch { std.NotFound {} => return }
+            tree.iterations = std.num.max(constraints[c].iterations, tree.iterations)
+            tree.stretch = tree.stretch && !constraints[c].use_stretch
+            let end = ik_join_chain(bones, mut tree, chain)
+            tree.targets.push(IkTarget { constraint: c, tip: end })
+            trees.push(move tree)
+        }
+        if ik_has_influence(constraints[c]) { return }
+    }
+}
+
+/// A tree from the same root with a target outside the new chain, -1 for none.
+priv fn ik_tree_to_extend(trees: [IkTree], root: u64, mut in_chain: Vec<bool>) -> i32 {
+    for t in 0..trees.len() {
+        if trees[t].bones[0] != root { continue }
+        for g in trees[t].targets {
+            let b = trees[t].bones[g.tip]
+            if !in_chain[b] { return t.to_i32() }
+            in_chain[b] = false
+        }
+    }
+    -1
+}
+
+/// Adds the bones of a chain (tip first) that the tree does not have yet, and answers which one is the tip.
+priv fn ik_join_chain(bones: [Bone], mut tree: IkTree, chain: [u64]) -> u64 {
+    let total = tree.bones.len()
+    let n = chain.len()
+    let size = std.num.min(n, total)
+    let a: u64 = 0
+    let t: u64 = 0
+    while a < size && t < total {
+        while t < total && tree.bones[t] != chain[n - a - 1] { t += 1 }
+        if t >= total { break }
+        while a < size && t < total && tree.bones[t] == chain[n - a - 1] {
+            a += 1
+            t += 1
+        }
+    }
+    let more = n - a
+    if more > 0 {
+        let above = bones[chain[more - 1]].parent
+        let parent = a.to_i32() - 1
+        let found = false
+        while parent < total.to_i32() {
+            if parent >= 0 && tree.bones[parent.to_u64()].to_i32() == above {
+                found = true
+                break
+            }
+            parent += 1
+        }
+        if !found { parent = a.to_i32() - 1 }
+        for i in 0..more {
+            tree.bones.push(chain[more - i - 1])
+            tree.parents.push(if i == 0 { parent } else { (total + i).to_i32() - 1 })
+        }
+    }
+    total + more - 1
+}
+
+/// What a solve gives beside the pose.
+@derive(Copy, Eq, Show)
+pub struct IkResult {
+    /// Whether the solver came to rest within its iterations.
+    converged: bool = false,
+    /// The angle worked out for the constraint with `get_pole_angle`, to be stored in `pole_angle`.
+    pole_constraint: i32 = -1,
+    pole_angle: f32 = 0.0,
+}
+
+/// `iksolver_execute_tree` for one tree: solves it and writes `pose_mat`, `pose_head` and `pose_tail`
+/// of its bones. They have to hold the pose before IK. `chan_mat` is used on the way.
+pub fn solve_ik_tree(bones: [Bone], mut pose: Vec<PoseChannel>, constraints: [IkConstraint], tree: IkTree) -> IkResult {
+    let active = false
+    for t in tree.targets { if ik_has_influence(constraints[t.constraint]) { active = true } }
+    if !active || tree.bones.is_empty() { return IkResult {} }
+
+    let solver = IkSolver {}
+    let segments: Vec<u64> = Vec.with_capacity(tree.bones.len())
+    let any_stretch = false
+    for a in 0..tree.bones.len() {
+        let b = tree.bones[a]
+        let stretch = tree.stretch && pose[b].ikstretch > 0.0
+        if stretch { any_stretch = true }
+        let flag = ik_free_axes(pose[b].ikflag) | (if stretch { IK_TRANS_YDOF } else { 0 })
+        let seg = ik_add_segment(mut solver.segs, flag)
+        segments.push(seg)
+        if a > 0 { ik_set_parent(mut solver.segs, seg, segments[tree.parents[a].to_u64()].to_i32()) }
+
+        let parent = bones[b].parent
+        let bone_m = m3(pose[b].pose_mat)
+        let parent_m = if parent >= 0 { m3(pose[parent.to_u64()].pose_mat) } else { UNIT_M3 }
+        let start = if parent >= 0 && a > 0 { sub3(pose[b].pose_head, pose[parent.to_u64()].pose_tail) } else { ZERO3 }
+        let length = bones[b].length * len3(bone_m[1])
+        let from_parent = invert_m3(normalize_m3(parent_m))
+        let basis = mul_m3(transpose_m3(bones[b].bone_mat), mul_m3(from_parent, normalize_m3(bone_m)))
+        ik_set_transform(mut solver.segs, seg, mul_m3_v3(from_parent, start), bones[b].bone_mat, basis, length)
+        for i in 0..3u64 {
+            if pose[b].ikflag & (IK_XLIMIT << i.to_u16()) != 0 { ik_set_limit(mut solver.segs[seg], i, pose[b].limitmin[i], pose[b].limitmax[i]) }
+        }
+        for i in 0..3u64 { ik_set_stiffness(mut solver.segs[seg], i, pose[b].stiffness[i]) }
+        if stretch {
+            let slide = ik_slide_of(solver.segs, seg).to_u64()
+            ik_set_stiffness(mut solver.segs[slide], 1, 1.0 - pose[b].ikstretch * pose[b].ikstretch)
+            ik_set_limit(mut solver.segs[slide], 1, 0.001, 1e10)
+        }
+    }
+
+    let first = tree.bones[0]
+    let root = if bones[first].parent >= 0 { normalize_m4(pose[bones[first].parent.to_u64()].pose_mat) } else { UNIT_M4 }
+    set_col(mut root, 3, pose[first].pose_head)
+    let to_root = invert_m4(root)
+    let result = IkResult {}
+    let blend_result = false
+    let influence: f32 = 0.0
+    for t in tree.targets {
+        let c = constraints[t.constraint]
+        let goal = mul_m4(to_root, c.target)
+        let goal_pos = col(goal, 3)
+        let goal_rot = normalize_m3(m3(goal))
+        let fac: f32 = if c.enabled { c.influence } else { 0.0 }
+        if c.has_pole {
+            if c.set_pole_angle { break }
+            blend_result = true
+            influence = fac
+            if c.get_pole_angle { result.pole_constraint = t.constraint.to_i32() }
+        }
+        if !blend_result && fac != 1.0 {
+            let b = tree.bones[t.tip]
+            let end = pose[b].pose_mat
+            set_col(mut end, 3, pose[b].pose_tail)
+            let here = mul_m4(to_root, end)
+            let keep = 1.0 - fac
+            for i in 0..3u64 { goal_pos[i] = fac * goal_pos[i] + keep * here[3][i] }
+            goal_rot = qt_to_m3(slerp_qt(m3_to_qt(goal_rot), m4_to_qt(here), keep))
+        }
+        let seg = segments[t.tip]
+        if c.use_location && c.weight != 0.0 {
+            if c.has_pole { ik_set_pole(mut solver, seg, goal_pos, col(mul_m4(to_root, loc_m4(c.pole)), 3), c.pole_angle, result.pole_constraint == t.constraint.to_i32()) }
+            ik_add_goal(mut solver, seg, goal_pos, c.weight)
+        }
+        if c.use_rotation && c.orient_weight != 0.0 && !c.auto { ik_add_goal_orientation(mut solver, seg, goal_rot, c.orient_weight) }
+    }
+
+    result.converged = ik_solve(mut solver, tree.iterations)
+    if result.pole_constraint >= 0 { if solver.pole is .Some(p) { result.pole_angle = p.angle } }
+
+    let changes: Vec<[[f32; 3]; 3]> = Vec.with_capacity(tree.bones.len())
+    let stretches: Vec<f32> = Vec.with_capacity(tree.bones.len())
+    for a in 0..tree.bones.len() {
+        let b = tree.bones[a]
+        let change = ik_basis_change(solver.segs[segments[a]])
+        if any_stretch {
+            let above: f32 = if tree.parents[a] >= 0 { stretches[tree.parents[a].to_u64()] } else { 1.0 }
+            let own: f32 = 1.0
+            if tree.stretch && pose[b].ikstretch > 0.0 {
+                let length = bones[b].length * len3(col(pose[b].pose_mat, 1))
+                if length != 0.0 { own = (ik_slide_change(solver.segs, segments[a]) + length) / length }
+            }
+            stretches.push(own)
+            change = scale_m3(change, if above == 0.0 { 1.0 } else { own / above })
+        }
+        if blend_result && influence != 1.0 { change = m3(blend_m4(UNIT_M4, m4(change), influence)) }
+        changes.push(change)
+    }
+    for b in tree.bones {
+        let parent = bones[b].parent
+        pose[b].chan_mat = if parent >= 0 { mul_m4(invert_m4(pose[parent.to_u64()].pose_mat), pose[b].pose_mat) } else { pose[b].pose_mat }
+    }
+    for a in 0..tree.bones.len() { ik_apply_change(bones, mut pose, tree.bones[a], changes[a]) }
+    result
+}
+
+/// The axes a bone may turn around, as `IK_XDOF` and so on.
+priv fn ik_free_axes(ikflag: u16) -> u32 {
+    let free: u32 = 0
+    for i in 0..3u16 { if ikflag & ((IK_NO_XDOF | IK_NO_XDOF_TEMP) << i) == 0 { free |= IK_XDOF << i } }
+    free
+}
+
+/// `where_is_ik_bone`: turns a bone as if its scale was uniform, which is all the solver knows about.
+priv fn ik_apply_change(bones: [Bone], mut pose: Vec<PoseChannel>, b: u64, change: [[f32; 3]; 3]) {
+    let parent = bones[b].parent
+    let m = if parent >= 0 { mul_m4(pose[parent.to_u64()].pose_mat, pose[b].chan_mat) } else { pose[b].chan_mat }
+    let scale = size_of_m4(m)
+    set_col(mut m, 0, normalize3_to(col(m, 0), scale[1]).0)
+    set_col(mut m, 2, normalize3_to(col(m, 2), scale[1]).0)
+    m = mul_m4(m, m4(change))
+    let more = size_of_m3(change)
+    set_col(mut m, 0, normalize3_to(col(m, 0), scale[0] * more[0]).0)
+    set_col(mut m, 2, normalize3_to(col(m, 2), scale[2] * more[2]).0)
+    pose[b].pose_mat = m
+    pose_bone_finish(bones[b], mut pose[b])
+}
+
+/// `BKE_pose_where_is` for a pose whose only constraints are these: every `pose_mat`, `pose_head` and
+/// `pose_tail` from the channels. Pole angles that were asked for are stored and the request cleared,
+/// and splines without joint bindings get them. `armature` is the matrix of the armature object.
+pub fn pose_with_ik(bones: [Bone], mut pose: Vec<PoseChannel>, mut constraints: Vec<IkConstraint>, mut splines: Vec<SplineIkConstraint>, curves: [SplineIkCurve], armature: [[f32; 4]; 4]) {
+    let trees = ik_trees(bones, constraints)
+    let chains = spline_ik_trees(bones, mut splines, curves)
+    let done: Vec<bool> = Vec.filled(bones.len(), false)
+    for b in 0..bones.len() {
+        let solved = false
+        for t in trees {
+            if t.bones[0] != b { continue }
+            solved = true
+            for x in t.bones {
+                if !done[x] { ik_pose_bone(bones, mut pose, x) }
+                done[x] = true
+            }
+            let r = solve_ik_tree(bones, mut pose, constraints, t)
+            if r.pole_constraint >= 0 {
+                constraints[r.pole_constraint.to_u64()].pole_angle = r.pole_angle
+                constraints[r.pole_constraint.to_u64()].get_pole_angle = false
+            }
+        }
+        for s in chains {
+            if solved || s.root() != b { continue }
+            for i in 0..s.bones.len() { ik_pose_bone(bones, mut pose, s.bones[s.bones.len() - 1 - i]) }
+            solve_spline_ik(bones, mut pose, splines[s.constraint], curves[splines[s.constraint].curve.to_u64()], s, armature)
+            for x in s.bones { done[x] = true }
+        }
+        if !done[b] {
+            ik_pose_bone(bones, mut pose, b)
+            done[b] = true
+        }
+    }
+}
+
+/// `BKE_pose_where_is_bone` of a bone without other constraints.
+priv fn ik_pose_bone(bones: [Bone], mut pose: Vec<PoseChannel>, b: u64) {
+    pose_bone_start(bones, mut pose, b, ZERO3)
+    pose_bone_finish(bones[b], mut pose[b])
+}

@@ -156,7 +156,11 @@ fn srgb(c: vec3f) -> vec3f { return select(1.055 * pow(max(c, vec3f(0.0)), vec3f
     let mixed = c * (1.0 - o.a) + o.rgb;
     let a = select(1.0, r.a * (1.0 - o.a) + o.a, p.b.y != 0.0);
     var rgb = pow(max(mixed / max(a, 1e-6), vec3f(0.0)), vec3f(1.0 / 2.2));
-    if (p.b.z > 0.0 && (any(frag.xy < p.a.xy) || any(frag.xy > p.a.zw))) { rgb *= pow(1.0 - p.b.z, 1.0 / 2.2); }
+    if (p.b.z > 0.0) {
+        let d = (frag.xy - p.c.xy) * vec2f(p.b.w, 1.0);
+        let point = p.c.xy + vec2f(d.x * p.c.z - d.y * p.c.w, d.x * p.c.w + d.y * p.c.z);
+        if (any(point < p.a.xy) || any(point > p.a.zw)) { rgb *= pow(1.0 - p.b.z, 1.0 / 2.2); }
+    }
     return vec4f(rgb, a);
 }
 
