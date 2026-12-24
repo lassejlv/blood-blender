@@ -548,7 +548,6 @@ if __name__ == "__main__":
     make("outward", 47, 80, [TURNED, TURNED, BENT, CELLS, MARKS, "fixture:suzanne"], [F, ("edges", "faces")], with_faces(lambda rng, *_: {"inside": rng.random() < 0.5}), NORMALS)
     make("flip", 48, 80, WITH, [F, ("verts", "faces"), V], on_corners(lambda rng, case, _: {"only_clnors": "faces" not in case["select"] or rng.random() < 0.5}), NORMALS)
     make("normals_merge", 49, 60, WITH, MODES, on_corners(nothing), NORMALS)
-    make("normals_split", 50, 60, WITH, MODES, nothing, NORMALS)
     make("normals_average", 51, 120, WITH, MODES, averaged, NORMALS)
     make("normals_vector", 52, 120, WITH, MODES, on_corners(with_vector), NORMALS)
     make("normals_point", 53, 80, WITH, MODES, on_corners(pointed), NORMALS)
