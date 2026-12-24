@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ported from modifiers/intern/MOD_ocean.cc: what the Ocean modifier makes of a mesh.
+
+namespace sim.ocean
+
+/// What the modifier gives back.
+pub struct Mesh {
+    positions: Vec<math.Vec3>
+    /// Faces, corners and uv of the generated grid; empty when a given mesh was displaced.
+    face_offsets: Vec<i32>
+    corner_verts: Vec<i32>
+    uv: Vec<[f32; 2]>
+    /// A byte colour for each corner; empty without foam, or without spray.
+    foam: Vec<[u8; 4]>
+    spray: Vec<[u8; 4]>
+}
+
+/// Where the modifier reads the sea.
+pub enum Source { Live(Ocean), Baked(Frame) }
+
+@derive(Copy)
+struct Vert { co: math.Vec3, foam: u8, spray: [u8; 4] }
+
+/// C's `uchar(x)` on x86: towards zero, then the low byte. Not a number gives 0.
+@inline(always)
+priv fn c_byte(x: f32) -> u8 { x.to_i32().to_u8() }
+
+priv fn wet(s: Settings, source: Source, inv: f32, co: math.Vec3) -> Vert {
+    // Read by position, so a displaced mesh of any shape works.
+    let u: f32 = co.x * inv + 0.5
+    let v: f32 = co.y * inv + 0.5
+    let r = match source { .Live(o) => o.eval_uv(u, v), .Baked(f) => f.eval_uv(u, v) }
+    let out = Vert { co, foam: 0, spray: [0; 4] }
+    if s.use_foam {
+        let foam = match source {
+            .Live(_) => jminus_to_foam(r.jminus, s.foam_coverage),
+            .Baked(_) => sim.vec.clamp(r.foam, 0.0, 1.0),
+        }
+        out.foam = c_byte(foam * 255.0)
+        let e = if s.invert_spray { r.eminus } else { r.eplus }
+        out.spray = [c_byte(e.x * 255.0), 0, c_byte(e.z * 255.0), 255]
+    }
+    out.co.z += r.disp.y
+    if s.chop_amount > 0.0 {
+        out.co.x += r.disp.x
+        out.co.y += r.disp.z
+    }
+    out
+}
+
+/// `doOcean` on `positions`. The faces are only read for the colours: corners `face_offsets[i]` up to
+/// `face_offsets[i + 1]` of `corner_verts` belong to face `i`.
+pub fn displace(s: Settings, source: Source, positions: [math.Vec3], face_offsets: [i32], corner_verts: [i32]) -> Mesh
+    needs { std.tasks.Tasks }
+    fails { Refused }
+{
+    s.check()?
+    for c in corner_verts { if c < 0 || c.to_u64() >= positions.len() { fail .Setting("corner_verts") } }
+    let last: i32 = 0
+    for o in face_offsets {
+        if o < last || o.to_u64() > corner_verts.len() { fail .Setting("face_offsets") }
+        last = o
+    }
+    let inv: f32 = 1.0 / (s.size * s.spatial_size.to_f32())
+    if !std.f32.is_finite(inv) { fail .Setting("size") }
+    let verts: Vec<Vert> = Vec.filled(positions.len(), Vert { co: math.Vec3.ZERO, foam: 0, spray: [0; 4] })
+    std.tasks.par_for_chunks_mut(mut verts, 1024) { b, mut part =>
+        for i in 0..part.len() { part[i] = wet(s, source, inv, positions[b * 1024 + i]) }
+    }
+    let foam: Vec<[u8; 4]> = []
+    let spray: Vec<[u8; 4]> = []
+    if s.use_foam {
+        for c in corner_verts {
+            let f = verts[c.to_u64()].foam
+            foam.push([f, f, f, 255])
+        }
+        if s.use_spray {
+            // Blender never moves on to the next corner here, so the first corner of a face ends up with
+            // the colour of the last, and the others stay white.
+            spray = Vec.filled(corner_verts.len(), [255; 4])
+            for i in 1..face_offsets.len() {
+                let (from, to) = (face_offsets[i - 1].to_u64(), face_offsets[i].to_u64())
+                if to > from { spray[from] = verts[corner_verts[to - 1].to_u64()].spray }
+            }
+        }
+    }
+    Mesh { positions: [v.co for v in verts], face_offsets: [], corner_verts: [], uv: [], foam: move foam, spray: move spray }
+}
+
+/// `generate_ocean_geometry`: the flat grid, `resolution * resolution` faces a tile.
+pub fn grid(s: Settings) -> Mesh fails { Refused } {
+    s.check()?
+    let r = s.resolution.to_u64() * s.resolution.to_u64()
+    let res_x = r * s.repeat_x.to_u64()
+    let res_y = r * s.repeat_y.to_u64()
+    if (res_x + 1) * (res_y + 1) > MAX_POINTS { fail .TooLarge }
+    let side = s.size * s.spatial_size.to_f32()
+    let origin = -side / 2.0
+    let step = side / r.to_f32()
+    let positions: Vec<math.Vec3> = Vec.with_capacity((res_x + 1) * (res_y + 1))
+    for y in 0..res_y + 1 {
+        for x in 0..res_x + 1 {
+            positions.push(math.Vec3 { x: origin + x.to_f32() * step, y: origin + y.to_f32() * step, z: 0.0 })
+        }
+    }
+    let face_offsets: Vec<i32> = Vec.with_capacity(res_x * res_y + 1)
+    let corner_verts: Vec<i32> = Vec.with_capacity(res_x * res_y * 4)
+    let uv: Vec<[f32; 2]> = Vec.with_capacity(res_x * res_y * 4)
+    let unit = (1.0 / r.to_f64()).to_f32()
+    for y in 0..res_y {
+        for x in 0..res_x {
+            face_offsets.push(corner_verts.len().to_i32())
+            let v = y * (res_x + 1) + x
+            for c in [v, v + 1, v + res_x + 2, v + res_x + 1] { corner_verts.push(c.to_i32()) }
+            let (u0, u1) = (x.to_f32() * unit, (x + 1).to_f32() * unit)
+            let (v0, v1) = (y.to_f32() * unit, (y + 1).to_f32() * unit)
+            uv.push([u0, v0])
+            uv.push([u1, v0])
+            uv.push([u1, v1])
+            uv.push([u0, v1])
+        }
+    }
+    face_offsets.push(corner_verts.len().to_i32())
+    Mesh { positions: move positions, face_offsets: move face_offsets, corner_verts: move corner_verts, uv: move uv, foam: [], spray: [] }
+}
+
+/// The modifier in its `Generate` mode: the grid, displaced.
+pub fn generate(s: Settings, source: Source) -> Mesh needs { std.tasks.Tasks } fails { Refused } {
+    let flat = grid(s)?
+    let out = displace(s, source, flat.positions, flat.face_offsets, flat.corner_verts)?
+    out.face_offsets = std.mem.take(mut flat.face_offsets)
+    out.corner_verts = std.mem.take(mut flat.corner_verts)
+    out.uv = std.mem.take(mut flat.uv)
+    out
+}
