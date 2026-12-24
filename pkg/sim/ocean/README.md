@@ -9,7 +9,7 @@ Blender's Ocean modifier: waves of a chosen wind, on a generated grid or on a me
 | `modifier.blood` | `modifiers/intern/MOD_ocean.cc` |
 | `bake.blood` | `BKE_ocean_bake`, `BKE_ocean_cache_eval_uv` |
 | `fft.blood` | in place of FFTW: complex to real in two dimensions, any size |
-| `cmath.blood` | `sinf`, `cosf`, `expf`, `logf`, `powf`, `tanhf` of the GNU C Library 2.39, which Blender calls |
+| `../base/cmath.blood` | `sinf`, `cosf`, `expf`, `logf`, `powf`, `tanhf` of the GNU C Library 2.39, which Blender calls |
 
 ## Use
 
