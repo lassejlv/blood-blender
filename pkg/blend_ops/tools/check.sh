@@ -56,6 +56,16 @@ echo "{\"op\": \"wm.save_as_mainfile\", \"args\": {\"filepath\": \"$work/mods.bl
 out/blood-blender script "$work/steps" > /dev/null
 "$BLENDER" -b "$work/mods.blend" -P pkg/blend_ops/tools/modifiers.py 2>&1 | sed -n '/^==/,/^--/p'
 
+mkdir "$work/changed"
+SAVING_OUTPUT="$work/changed" BLOOD_NO_VERDICT_CACHE=1 blood test app/saving_tests.blood > "$work/log" 2>&1 || { tail -40 "$work/log"; exit 1; }
+echo "== every setting of every modifier, changed: nothing"
+for file in "$work"/changed/*.blend; do
+    "$BLENDER" -b "$file" -P pkg/blend_ops/tools/changed.py -- "${file%.blend}.json" > "$work/log" 2>&1 || true
+    grep -o 'DIFFERS .*' "$work/log" || true
+    grep -q '^READ' "$work/log" || echo "BLENDER CRASHES on $(basename "$file" .blend)"
+done
+echo "$(ls "$work"/changed/*.blend | wc -l) modifiers"
+
 echo "{\"op\": \"wm.save_as_mainfile\", \"args\": {\"filepath\": \"$work/new.blend\"}}" | out/blood-blender script - > /dev/null
 "$BLENDER" -b --factory-startup --python-expr "import bpy; bpy.ops.wm.save_as_mainfile(filepath='$work/theirs.blend')" > /dev/null 2>&1
 facts "$work/theirs.blend" "$work/theirs.json"

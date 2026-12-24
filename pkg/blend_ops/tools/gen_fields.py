@@ -92,7 +92,18 @@ def declared():
     return out
 
 
+def number(word):
+    v = CONST.get(word)
+    return v if v is not None else eval(word, {})
+
+
 CONST, ROWS, FIELDS, STRUCTS = constants(), rows(), declared(), structs()
+
+# Whether a panel is open: rna_def_modifier_panel_open_prop.
+for owner, body in re.findall(r"^static void (\w+)\([^)]*\)\n\{\n(.*?)^\}", open(SRC + "/source/blender/makesrna/intern/rna_modifier.cc").read(), flags=re.S | re.M):
+    for rna in re.findall(r"RNA_def_struct\(brna, \"(\w+)\"", body)[:1]:
+        for name, bit in re.findall(r"rna_def_modifier_panel_open_prop\(srna, \"(\w+)\", (\w+)\)", body):
+            ROWS[rna, name] = {"sdna": ("boolean_sdna", ["nullptr", "modifier.layout_panel_open_flag", str(1 << number(bit))]), "funcs": None, "file": ""}
 
 # The function that defines this one gets the field and the flag as arguments.
 for name, field in (("Edit", "edit_flags"), ("Mix", "flag"), ("Proximity", "proximity_flags")):
@@ -106,11 +117,6 @@ NOT_FIELDS = re.compile(r"^(Vec<|RenderSettings|UnitSettings|ToolSettings|Cursor
 
 def text(s):
     return '"' + s + '"'
-
-
-def number(word):
-    v = CONST.get(word)
-    return v if v is not None else eval(word, {})
 
 
 def find(rna, name):
@@ -167,7 +173,8 @@ def table(core, rna, const, fields, struct):
         elif p.type == "ENUM":
             items = [(i.identifier, i.value) for i in p.enum_items]
             mask = 0
-            if "bitflag" in call:
+            # A function picks this one out of the flags.
+            if "bitflag" in call or (core, name) == ("SHRINKWRAP", "cull_face"):
                 for _, v in items:
                     mask |= v
             how = ".Choice(%d, %s)" % (mask, text(" ".join("%s=%d" % i for i in items)))
