@@ -208,6 +208,68 @@ def comeback():
     return me
 
 
+TYPES = {"FLOAT": ("value", 1, "f4"), "FLOAT2": ("vector", 2, "f4"), "FLOAT_VECTOR": ("vector", 3, "f4"),
+         "FLOAT_COLOR": ("color", 4, "f4"), "BYTE_COLOR": ("color_srgb", 4, "f4"), "QUATERNION": ("value", 4, "f4"),
+         "INT": ("value", 1, "i4"), "INT32_2D": ("value", 2, "i4"), "INT16_2D": ("value", 2, "i4"), "INT8": ("value", 1, "i4"),
+         "BOOLEAN": ("value", 1, "i4")}
+
+
+def add_attributes(me, seed):
+    """One attribute of every type on every domain, two vertex groups, and custom normals."""
+    rnd = random.Random(seed)
+    for domain in ("POINT", "EDGE", "FACE", "CORNER"):
+        for kind, (prop, width, dtype) in TYPES.items():
+            if kind == "FLOAT2" and domain == "CORNER":
+                continue  # that is a UV map
+            a = me.attributes.new(f"{domain}_{kind}", kind, domain)
+            n = len(a.data) * width
+            if kind == "BYTE_COLOR":
+                data = [rnd.randrange(256) / 255 for _ in range(n)]
+            elif kind == "BOOLEAN":
+                data = [rnd.random() < .4 for _ in range(n)]
+            elif kind == "QUATERNION":
+                data = []
+                for _ in a.data:
+                    q = [rnd.gauss(0, 1) for _ in range(4)]
+                    data += [x / math.sqrt(sum(y * y for y in q)) for x in q]
+            elif dtype == "i4":
+                top = 120 if kind == "INT8" else 30000 if kind == "INT16_2D" else 1000000
+                data = [rnd.randint(-top, top) for _ in range(n)]
+            else:
+                data = [rnd.uniform(-2, 2) for _ in range(n)]
+            a.data.foreach_set(prop, data)
+    normals = []
+    for loop in me.loops:
+        x, y, z = me.corner_normals[loop.index].vector
+        v = (x + rnd.uniform(-.4, .4), y + rnd.uniform(-.4, .4), z + rnd.uniform(-.4, .4))
+        k = math.sqrt(sum(c * c for c in v))
+        normals.append([c / k for c in v])
+    me.normals_split_custom_set(normals)
+    return me
+
+
+def attribute_arrays(me, p):
+    out = []
+    for a in me.attributes:
+        head = a.name.split("_")[0]
+        if head in ("POINT", "EDGE", "FACE", "CORNER"):
+            prop, width, dtype = TYPES[a.data_type]
+            if a.data_type == "BYTE_COLOR":
+                out.append((p + a.name, np.round(get(a.data, prop, width, "f4") * 255).astype("i4")))
+            elif a.data_type == "BOOLEAN":
+                out.append((p + a.name, get(a.data, prop, width, "?").astype("i4")))
+            else:
+                out.append((p + a.name, get(a.data, prop, width, dtype)))
+    return out
+
+
+def group_arrays(me, p):
+    groups = [sorted((g.group, g.weight) for g in v.groups) for v in me.vertices]
+    return [(p + "group_offsets", np.append(0, np.cumsum([len(g) for g in groups])).astype("i4")),
+            (p + "groups", np.array([i for g in groups for i, _ in g], "i4")),
+            (p + "group_weights", np.array([w for g in groups for _, w in g], "f4"))]
+
+
 def dump(path, arrays):
     with open(path, "wb") as f:
         for name, data in arrays:
@@ -236,14 +298,23 @@ def values(me, name):
     return get(a.data, "value", 1, "f4") if a else np.zeros(0, "f4")
 
 
-def run(name, me, level=2, quality=3, limit=True, simple=False, corners=False, uv="PRESERVE_CORNERS_AND_JUNCTIONS", creases=True):
+def run(name, me, level=2, quality=3, limit=True, simple=False, corners=False, uv="PRESERVE_CORNERS_AND_JUNCTIONS", creases=True, attributes=None):
     ob = bpy.data.objects.new("o", me)
+    if attributes is not None:
+        add_attributes(me, attributes)
+        rnd = random.Random(attributes)
+        for g in range(3):
+            vg = ob.vertex_groups.new(name=f"g{g}")
+            for v in range(len(me.vertices)):
+                if rnd.random() < .5:
+                    vg.add([v], rnd.random(), "REPLACE")
     bpy.context.scene.collection.objects.link(ob)
     m = ob.modifiers.new("s", "SUBSURF")
     m.subdivision_type = "SIMPLE" if simple else "CATMULL_CLARK"
     m.levels, m.quality, m.use_limit_surface, m.use_creases = level, quality, limit, creases
     m.boundary_smooth = "PRESERVE_CORNERS" if corners else "ALL"
     m.uv_smooth = uv
+    m.use_custom_normals = attributes is not None
     dg = bpy.context.evaluated_depsgraph_get()
     out = bpy.data.meshes.new_from_object(ob.evaluated_get(dg), depsgraph=dg)
     arrays = [("settings", np.array([level, quality, limit, simple, corners, UV.index(uv), creases], "i4"))]
@@ -251,6 +322,11 @@ def run(name, me, level=2, quality=3, limit=True, simple=False, corners=False, u
     arrays += topology(out, "out_")
     for i, layer in enumerate(me.uv_layers):
         arrays += [(f"uv{i}", get(layer.data, "uv", 2, "f4")), (f"out_uv{i}", get(out.uv_layers[layer.name].data, "uv", 2, "f4"))]
+    arrays.append(("out_vert_normals", get(out.vertex_normals, "vector", 3, "f4")))
+    arrays.append(("out_face_normals", get(out.polygon_normals, "vector", 3, "f4")))
+    if attributes is not None:
+        arrays += attribute_arrays(me, "") + attribute_arrays(out, "out_") + group_arrays(me, "") + group_arrays(out, "out_")
+        arrays += [("corner_normals", get(me.corner_normals, "vector", 3, "f4")), ("out_corner_normals", get(out.corner_normals, "vector", 3, "f4"))]
     dump(os.path.join(OUT, name + ".bin"), arrays)
     bpy.data.meshes.remove(out)
     bpy.data.objects.remove(ob)
@@ -285,6 +361,9 @@ def small():
     run("recursive1", add_uv(crease(SHAPES["mixed"](), 5), 5), limit=False, level=1)
     run("recursive3", add_uv(crease(CUBE(), 5), 5), limit=False, level=3)
     run("soup", add_uv(soup(4), 4))
+    run("attributes_mixed", SHAPES["mixed"](), attributes=1)
+    run("attributes_loose", SHAPES["loose"](), level=1, attributes=2)
+    run("attributes_prism", SHAPES["prism5"](), level=1, attributes=3)
     run("comeback", comeback(), uv="SMOOTH_ALL")
 
 
@@ -303,7 +382,7 @@ def sweep():
                     add_uv(me, n + 1, .3, "Second")
             level = rnd.choice([1, 2, 2, 3, 3, 4, 5]) if len(me.polygons) < 60 else rnd.choice([1, 2, 3])
             run(f"{name}_{k}", me, level=level, quality=rnd.choice([1, 2, 3, 3, 3, 4, 5, 6]), limit=rnd.random() < .8,
-                simple=rnd.random() < .1, corners=rnd.random() < .4, uv=rnd.choice(UV), creases=rnd.random() < .9)
+                attributes=n if k == 7 and len(me.vertices) < 60 else None, simple=rnd.random() < .1, corners=rnd.random() < .4, uv=rnd.choice(UV), creases=rnd.random() < .9)
             n += 1
 
 
