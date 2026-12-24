@@ -425,14 +425,14 @@ op("object.duplicates_make_real", *[{"props": {"use_base_parent": b, "use_hierar
 BALLS = [["object.metaball_add", {"location": [0, 0, 20]}], ["object.metaball_add", {"type": "CUBE", "radius": 1.5, "location": [1.5, 0, 20], "rotation": [0.3, 0.2, 0]}], ["object.select_by_type", {"type": "META"}]]
 SHAPED = {"Curve/Cone": {"taper_object": "@Fence"}, "Curve/Rail": {"bevel_object": "@Fence"}}
 op("object.convert", *[{"props": {"target": t, "keep_original": k}, "layer": {"select": s, "active": s[0]}, "set": SHAPED} for t in ("MESH", "CURVE", "POINTCLOUD") for k in (False, True) for s in (
-       ["House", "Shed", "Camera"], ["Pieces", "Knob"], ["Line", "Tube", "Strip"], ["Tube", "Tube 2", "House"], ["Cone", "Rail"], ["Fence", "Roof", "Handle"])],
+       ["House", "Shed", "Camera"], ["Pieces", "Knob"], ["Line", "Tube", "Strip"], ["Tube", "Tube 2", "House"], ["Cone", "Rail"], ["Fence", "Roof", "Handle"], ["Sign"])],
    *[{"props": {"target": "MESH", "keep_original": k}, "before": BALLS, "set": SHAPED} for k in (False, True)], {"props": {}, "layer": {"select": []}, "refused": True}, scene="to convert")
 
 
 # --- the last of the unit ---------------------------------------------------------------------
 
 op("object.visual_geometry_to_objects", *[{"layer": {"select": s, "active": s[0]}, "set": SHAPED} for s in (
-    ["House", "Shed", "Camera"], ["Door.L", "Door.R", "Knob"], ["Line", "Fence", "Roof"], ["Tube", "Tube 2", "Strip"], ["Pieces", "Handle"], ["Shed", "Rail", "Cone"])], scene="to convert")
+    ["House", "Shed", "Camera"], ["Door.L", "Door.R", "Knob"], ["Line", "Fence", "Roof"], ["Tube", "Tube 2", "Strip"], ["Pieces", "Handle"], ["Shed", "Rail", "Cone"], ["Sign", "House"])], scene="to convert")
 op("object.visual_geometry_to_objects", *[{"layer": {"select": s, "active": s[0]}} for s in (["Dust", "Hair", "House"], ["Fog", "Lamp.L"])], name="object visual_geometry_to_objects of new kinds", scene="every mode")
 op("object.lattice_add_to_selected", *[{"props": p, "layer": {"select": s, "active": s[0]}} for s in (["House", "Door.L", "Camera"], ["Shed", "Tube"], ["Fence", "Roof"], ["Camera"]) for p in (
     {}, {"margin": 0.5, "resolution_u": 3, "resolution_v": 1, "resolution_w": 4}, {"fit_to_selected": False, "radius": 2, "location": [1, 2, 3], "rotation": [0.1, 0.2, 0.3]}, {"add_modifiers": False})], scene="to convert")
