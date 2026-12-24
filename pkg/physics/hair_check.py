@@ -20,6 +20,10 @@ def setup():
 def run(case, apply):
     ob = setup()
     op = case["feature"].split(".")[-1]
+    shape = case.get("shape", False)
+    if op == "unify_length":
+        ob.particle_systems.active.settings.factor_random = 0.15
+        bpy.context.scene.frame_set(1)
     if op != "particle_edit_toggle":
         bpy.ops.particle.particle_edit_toggle()
         bpy.context.scene.tool_settings.particle_edit.select_mode = "POINT"
@@ -32,13 +36,32 @@ def run(case, apply):
             bpy.ops.particle.select_random(seed=12)
         if op == "reveal":
             bpy.ops.particle.hide()
+        if shape:
+            if op == "delete":
+                bpy.ops.particle.select_tips()
+            else:
+                bpy.ops.particle.select_all(action="SELECT")
+            if op == "connect_hair":
+                with bpy.context.temp_override(particle_system=ob.particle_systems.active):
+                    bpy.ops.particle.disconnect_hair()
+            if op == "edited_clear":
+                bpy.ops.particle.subdivide()
+                with bpy.context.temp_override(particle_system=ob.particle_systems.active):
+                    bpy.ops.particle.disconnect_hair()
+                bpy.ops.particle.particle_edit_toggle()
     if apply:
-        assert "FINISHED" in getattr(bpy.ops.particle, op)(**case.get("props", {}))
+        with drivers.window_override(), bpy.context.temp_override(particle_system=ob.particle_systems.active):
+            assert "FINISHED" in getattr(bpy.ops.particle, op)(**case.get("props", {}))
+    if op == "edited_clear":
+        bpy.context.scene.frame_set(1)
+        bpy.ops.particle.particle_edit_toggle()
     if op == "hide":
         bpy.ops.particle.select_all(action="SELECT")
-    if op not in ("weight_set", "particle_edit_toggle"):
+    if not shape and op not in ("weight_set", "particle_edit_toggle"):
         bpy.ops.particle.weight_set()
     data = [int(ob.mode == "PARTICLE_EDIT")]
+    if shape:
+        data.append(int(ob.particle_systems.active.is_global_hair))
     for particle in ob.particle_systems.active.particles:
         data.append(len(particle.hair_keys))
         for key in particle.hair_keys:
