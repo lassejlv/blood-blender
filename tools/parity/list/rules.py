@@ -180,9 +180,12 @@ def nodes(out, raw, src):
                 if len(s.get("items", ())) > 1:
                     modes["in:" + s["id"]] = s["items"]
             # The compositor runs the same function as geometry nodes, so one of the two is enough.
-            # Cycles has code of its own for the shader tree.
-            trees = [t for t in n["trees"] if t != "compositor" or "geometry" not in n["trees"]]
-            if len(trees) > 1:
+            # Cycles has code of its own for the shader tree, except for nodes that are worked out
+            # before it sees them, such as text.
+            same = {"compositor"} | (set() if src.in_cycles(n["id"]) else {"shader"})
+            trees = [t for t in n["trees"] if t not in same or "geometry" not in n["trees"]]
+            # Frames, reroutes and group ends ("Node...") are part of every tree and compute nothing.
+            if len(trees) > 1 and not n["id"].startswith("Node"):
                 modes["tree"] = trees
             area = next((a for p, a in (("Shader", "shader nodes"), ("Geometry", "geometry nodes"),
                                         ("Compositor", "compositor nodes"), ("Function", "function nodes"),

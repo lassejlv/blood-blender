@@ -112,6 +112,9 @@ class Source:
     def node_deprecated(self, idname):
         return idname in self.notices
 
+    def in_cycles(self, idname):
+        return 'is_type("%s"_ustr)' % idname in self.read("intern/cycles/blender/shader.cpp")
+
     def op_id(self, rna):
         return self.ops.get(rna) or "%s.%s" % (rna.split("_OT_")[0].lower(), rna.split("_OT_")[1])
 
