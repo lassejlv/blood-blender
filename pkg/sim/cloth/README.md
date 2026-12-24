@@ -23,7 +23,7 @@ let out = c.local_positions(inverse)
 
 ## How close it is
 
-Every coordinate of every stored frame has Blender's bits, in 47 scenes of 20 to 60 frames (every third to sixth frame is stored; of the presets, the first and the last). Two more, on objects that move and turn, are within 9.4e-8 and 1.7e-7: Blender goes back to object space with Eigen's inverse matrix, and the tests with Blood's. With Eigen's inverse, all their stored frames after the first are equal as well, and in the first Blender returns the mesh untouched.
+Every coordinate of every stored frame has Blender's bits, in 47 scenes of 20 to 60 frames (every third to sixth frame is stored; of the large one every thirteenth, and of the presets the first and the last). Two more, on objects that move and turn, are within 9.4e-8 and 1.7e-7: Blender goes back to object space with Eigen's inverse matrix, and the tests with Blood's. With Eigen's inverse, all their stored frames after the first are equal as well, and in the first Blender returns the mesh untouched.
 
 | Scenes | What |
 |---|---|
@@ -59,7 +59,7 @@ One frame of 10,000 vertices at quality 5, on a 4-core cloud machine. Blood is t
 
 | | Blood, 1 thread | Blender, 1 thread | Blender, 4 threads |
 |---|---|---|---|
-| hanging | 137 ms | 241 ms | 223 to 264 ms |
+| hanging | 117 to 137 ms | 241 ms | 223 to 264 ms |
 | on a ball | 722 ms | 1015 ms | 494 to 642 ms |
 | on a ball, with self collision | 974 to 994 ms | 1323 ms | 607 to 608 ms |
 
