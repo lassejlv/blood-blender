@@ -126,9 +126,14 @@ def find(rna, name):
 
 
 missing, tables = [], []
+HEADER = "".join(re.sub(r"/\*.*?\*/|//[^\n]*", "", open(p).read(), flags=re.S) for p in sorted(glob.glob(SRC + "/source/blender/makesdna/DNA_*.h")))
 
 
-def table(core, rna, const, fields):
+def struct_body(struct):
+    return re.search(r"^struct %s (?::[^{]*)?\{\n(.*?)^\};" % struct, HEADER, flags=re.S | re.M).group(1)
+
+
+def table(core, rna, const, fields, struct):
     props = {}
     for r in reversed(rna.split()):
         props.update({p.identifier: p for p in getattr(bpy.types, r).bl_rna.properties})
@@ -166,6 +171,13 @@ def table(core, rna, const, fields):
                 for _, v in items:
                     mask |= v
             how = ".Choice(%d, %s)" % (mask, text(" ".join("%s=%d" % i for i in items)))
+        # Without a call the names should be the same. When they are not, a function works it out.
+        if not all(re.search(r"\b%s\b" % re.match(r"\w+", w).group(0), struct_body(struct)) for w in where.split()):
+            missing.append("%s.%s: no %s in %s" % (core, name, where, struct))
+            continue
+        if how == ".Text" and "." not in where and not re.search(r"\bchar %s\[" % where, struct_body(struct)):
+            missing.append("%s.%s: %s is not text in %s" % (core, name, where, struct))
+            continue
         lines.append("    Field { id: %s, at: %s, how: %s }," % (text(name), text(where), how))
     tables.append("priv const %s: [Field; %d] = [\n%s\n]\n" % (const, len(lines), "\n".join(lines)))
 
@@ -174,17 +186,16 @@ def table(core, rna, const, fields):
 
 
 for core, rna, dna in TYPES:
-    table(core, rna, re.sub(r"(?<!^)(?=[A-Z])", "_", core).upper(), FIELDS[core])
+    table(core, rna, re.sub(r"(?<!^)(?=[A-Z])", "_", core).upper(), FIELDS[core], dna)
 
 # Every modifier a mesh can have, with Blender's type and struct for each, also those this program
 # does not have yet: porting one must not need a change here.
-HEADER = re.sub(r"/\*.*?\*/|//[^\n]*", "", open(SRC + "/source/blender/makesdna/DNA_modifier_types.h").read(), flags=re.S)
 
 
 def modifier_fields(id, rna, struct):
     """The properties the struct has a place for, with the type the document would give them."""
     base = {p.identifier for p in bpy.types.Modifier.bl_rna.properties}
-    body = re.search(r"^struct %s \{\n(.*?)^\};" % struct, HEADER, flags=re.S | re.M).group(1)
+    body = struct_body(struct)
     out = []
     for p in getattr(bpy.types, rna).bl_rna.properties:
         r = find(rna, p.identifier)
@@ -225,7 +236,7 @@ for item in bpy.types.Modifier.bl_rna.properties["type"].enum_items:
         continue
     bpy.context.object.modifiers.clear()
     struct = next(r["struct"] for r in STRUCTS if r["rna"] == rna)
-    table(id, rna, "M_" + id, modifier_fields(id, rna, struct))
+    table(id, rna, "M_" + id, modifier_fields(id, rna, struct), struct)
     known.append((id, struct, "M_" + id))
 known.sort()
 tables.append("/// The settings of a modifier.\npriv fn read_modifier(f: blendfile.File, at: blendfile.At, id: str, links: Links) -> Vec<(str, core.Value)> fails { blendfile.BlendError } {\n    match id {\n%s\n        _ => [],\n    }\n}\n" % "\n".join('        "%s" => read_fields(f, at, %s, links)?,' % (k[0], k[2]) for k in known))

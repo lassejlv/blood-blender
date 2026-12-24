@@ -9,7 +9,7 @@ base = {p.identifier for p in bpy.types.Modifier.bl_rna.properties} - {"show_vie
 for m in mods:
     want = bpy.data.objects.new("x", m.id_data.data).modifiers.new("x", m.type)
     for p in m.bl_rna.properties:
-        if p.identifier in base or p.type in {"POINTER", "COLLECTION"}:
+        if p.identifier in base or p.is_readonly or p.type in {"POINTER", "COLLECTION"}:
             continue
         a, b = getattr(want, p.identifier), getattr(m, p.identifier)
         if getattr(p, "is_array", False):
@@ -23,7 +23,7 @@ for m in mods:
             setattr(m, p, v)
     if m.type in {"HOOK", "WARP"} or m.type.startswith("VERTEX_WEIGHT"):
         m.id_data.vertex_groups.new(name="Group").add(range(8), 0.5, "REPLACE")
-        m.vertex_group = "Group"
+        setattr(m, "vertex_group_a" if hasattr(m, "vertex_group_a") else "vertex_group", "Group")
     for p in ("object", "object_from", "object_to", "target"):
         if m.type in {"HOOK", "WARP", "VERTEX_WEIGHT_PROXIMITY"} and hasattr(m, p):
             setattr(m, p, bpy.data.objects["Camera" if p == "object_to" else "Cube"])
