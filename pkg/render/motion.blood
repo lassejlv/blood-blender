@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender intern/cycles/blender/{object,camera,sync}.cpp, util.h and makesrna/intern/rna_scene.cc.
+namespace render
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ShutterPosition { Start, @std.Default(default) Center, End }
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum RollingShutter { @std.Default(default) None, Top }
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ShutterShape { Sharp, @std.Default(default) Smooth, Max, Line, Round, Root }
+
+const SHUTTER_CURVE: str = "_cycles_shutter_curve"
+
+/// Blender editors/render/render_internal.cc: both sides of a shutter exposure curve.
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "render.shutter_curve_preset", name: "Shutter Curve Preset")
+pub struct ShutterCurvePreset { shape: ShutterShape = .Smooth }
+
+impl ops.Operator for ShutterCurvePreset {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let preset: pixels.curve.Preset = match p.shape {
+            .Sharp => .Sharp, .Smooth => .Smooth, .Max => .Max, .Line => .Line, .Round => .Round, .Root => .Root,
+        }
+        let mapping = pixels.curve.Mapping.value()
+        mapping.extend = .Horizontal
+        mapping.reset(0, preset, .Both)
+        mapping.update()
+        let samples: Vec<core.Value> = [.Single(mapping.evaluate(0, i.to_f32() / 256.0)) for i in 0u64..257]
+        c.doc.main.scenes.set_custom(c.doc.scene, SHUTTER_CURVE, .List(move samples))
+        .Finished
+    }
+}
+
+pub fn shutter_curve(d: core.Doc) -> Vec<f32> {
+    for (name, value) in d.main.scenes.id(d.scene).properties {
+        if name == SHUTTER_CURVE && value is .List(samples) && samples.len() == 257 {
+            return [(sample.as_f64() ?? 0.0).to_f32() for sample in samples]
+        }
+    }
+    []
+}
+
+@derive(Copy, core.Rna, std.Default)
+pub struct ObjectSettings {
+    use_camera_cull: bool = false,
+    use_distance_cull: bool = false,
+    use_motion_blur: bool = true,
+    use_deform_motion: bool = true,
+    @core.Rna(min: "1", max: "7")
+    motion_steps: i32 = 1,
+    @core.Rna(min: "0.0")
+    ao_distance: f32 = 0.0,
+    @core.Rna(min: "0.0", max: "1.0")
+    shadow_terminator_geometry_offset: f32 = 0.0,
+}
+
+priv fn frame_at(mut c: ops.Context, time: f32) {
+    let scenes = c.doc.main.scenes.edit(c.doc.scene)
+    scenes[0].frame_current = time.floor().to_i32()
+    scenes[0].frame_subframe = time - time.floor()
+    c.update()
+}
+
+priv fn object_settings(d: core.Doc, r: Render) -> Map<core.Ptr, ObjectSettings> fails { ops.Error } {
+    let settings: Map<core.Ptr, ObjectSettings> = Map.new()
+    if r.objects is .Struct(overrides) {
+        for (name, values) in overrides {
+            let .Some(id) = d.main.objects.find(name) else { fail .Failed("Unknown object: $name") }
+            let param = core.from_value<ObjectSettings>(values) catch { e => fail .Failed("Object $name: $e") }
+            settings.insert(id, param)
+        }
+    } else if !(r.objects is .None) { fail .Failed("Specify object settings by object name") }
+    settings
+}
+
+priv fn steps(s: ObjectSettings) -> u32 {
+    if !s.use_motion_blur { 0 } else { 1u32 << s.motion_steps.to_u32() }
+}
+
+priv fn mesh_step(mut m: trace.Mesh, source: core.Mesh) fails { ops.Error } {
+    if source.positions.len() != m.positions.len() { fail .Failed("Deforming mesh changed vertex count during the shutter") }
+    let sample = mesh(source)?
+    if sample.corner_verts != m.corner_verts { fail .Failed("Deforming mesh changed topology during the shutter") }
+    m.motion.push(move sample.positions)
+    if !m.corner_normals.is_empty() { m.motion_normals.push(move sample.corner_normals) }
+    else if !m.vertex_normals.is_empty() { m.motion_normals.push(move sample.vertex_normals) }
+}
+
+priv fn sample_motion(mut c: ops.Context, mut p: Prepared, r: Render, settings: Map<core.Ptr, ObjectSettings>, center: f32, span: f32) fails { ops.Error } {
+    let eye = c.doc.active_scene().camera
+    let cam_steps = steps(settings.lookup(eye) ?? ObjectSettings {})
+    let counts: Vec<u32> = []
+    let highest = cam_steps
+    for id in p.sources {
+        let count = steps(settings.lookup(id) ?? ObjectSettings {})
+        counts.push(count)
+        highest = std.num.max(highest, count)
+    }
+    p.scene.camera.shutter = r.motion_blur_shutter
+    p.scene.camera.shutter_curve = shutter_curve(c.doc)
+    if r.rolling_shutter_type is .Top { p.scene.camera.rolling_shutter = .Some(r.rolling_shutter_duration) }
+    if highest == 0 { return }
+    let first_lens = 0.0f32
+    for step in 0u32..(highest + 1) {
+        let middle = step == highest / 2
+        frame_at(mut c, center + span * (step.to_f32() / highest.to_f32() - 0.5))
+        if cam_steps > 0 && step % (highest / cam_steps) == 0 {
+            let data = c.doc.main.objects.at(eye).data
+            let lens = c.doc.main.cameras.at(data)
+            let sampled = camera(lens, affine(c.graph.matrix_world(eye)), c.graph, c.doc.active_scene().render)?
+            p.scene.camera.motion.push(sampled.transform)
+            if sampled.lens is .Perspective { fov } {
+                if step == 0 { first_lens = fov }
+                if step == highest && fov != first_lens { p.scene.camera.fov_motion = .Some((first_lens, fov)) }
+            }
+        }
+        for i in 0..counts.len() {
+            if counts[i] == 0 || step % (highest / counts[i]) != 0 { continue }
+            let id = p.sources[i]
+            p.scene.objects[i].motion.push(affine(c.graph.matrix_world(id)))
+            if middle || c.graph.geometry(id) is .None { continue }
+            let v = settings.lookup(id) ?? ObjectSettings {}
+            if !v.use_deform_motion { continue }
+            if p.scene.objects[i].geometry is .Mesh(index) {
+                let .Some(source) = c.graph.mesh(c.doc, id) else { fail .Failed("Mesh disappeared during the shutter") }
+                mesh_step(mut p.scene.meshes[index.to_u64()], source)?
+            }
+        }
+    }
+}
+
+fn prepare_frame(mut c: ops.Context, r: Render, move images: Vec<Image>) -> Prepared fails { ops.Error } {
+    if r.frame_map_old < 1 || r.frame_map_new < 1 || r.motion_blur_shutter < 0.0 { fail .Failed("Invalid frame mapping or shutter time") }
+    let blur = r.use_motion_blur && r.layer_motion_blur
+    let settings = object_settings(c.doc, r)?
+    let ratio = r.frame_map_old.to_f32() / r.frame_map_new.to_f32()
+    let p = if blur || ratio != 1.0 {
+        let sample = ops.Context.new(c.doc.clone(), c.types.clone())
+        sample.files = c.files.clone()
+        let shift: f32 = if !blur { 0.0 } else { match r.motion_blur_position { .Center => 0.0, .Start => 0.5, .End => -0.5 } }
+        let center = (c.doc.active_scene().time() + r.motion_blur_shutter * shift) * ratio
+        frame_at(mut sample, center)
+        let prepared = prepare_with_settings(mut sample, r.settings(), move images, r)?
+        if blur { sample_motion(mut sample, mut prepared, r, settings, center, ratio * r.motion_blur_shutter)? }
+        move prepared
+    } else { prepare_with_settings(mut c, r.settings(), move images, r)? }
+    for i in 0..p.sources.len() {
+        if settings.lookup(p.sources[i]) is .Some(v) {
+            p.scene.objects[i].ao_distance = v.ao_distance
+            p.scene.objects[i].shadow_terminator_geometry_offset = v.shadow_terminator_geometry_offset
+        }
+    }
+    if r.use_simplify && (r.use_camera_cull || r.use_distance_cull) && !c.doc.active_scene().render.use_multiview {
+        cull(mut p, r, settings)
+    }
+    move p
+}
