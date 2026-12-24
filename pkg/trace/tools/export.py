@@ -277,8 +277,7 @@ def write_mesh(w, me):
     me.loop_triangles.foreach_get("material_index", mats)
     if mats.any():
         w.line("face_material", nums(mats))
-    smooth = [not t.use_smooth for t in me.loop_triangles]
-    smooth = [not s for s in smooth]
+    smooth = [t.use_smooth for t in me.loop_triangles]
     if any(smooth):
         w.line("smooth", nums(smooth))
         if me.normals_domain == "CORNER":
@@ -528,11 +527,13 @@ def render():
     import OpenImageIO as oiio
     scene = bpy.context.scene
     r = scene.render
-    r.image_settings.media_type = "MULTI_LAYER_IMAGE" if hasattr(r.image_settings, "media_type") else None
+    if hasattr(r.image_settings, "media_type"):
+        r.image_settings.media_type = "MULTI_LAYER_IMAGE"
     r.image_settings.file_format = "OPEN_EXR_MULTILAYER"
     r.image_settings.color_depth = "32"
     r.image_settings.exr_codec = "NONE"
-    tmp = os.path.join(tempfile.mkdtemp(), "out.exr")
+    folder = tempfile.TemporaryDirectory()
+    tmp = os.path.join(folder.name, "out.exr")
     r.filepath = tmp
     begin = time.time()
     bpy.ops.render.render(write_still=True)
@@ -553,6 +554,8 @@ def render():
                 order = ["U", "V", "A"]
             out[name] = np.ascontiguousarray(px[:, :, [chans[c] for c in order]], F)
         part += 1
+    inp.close()
+    folder.cleanup()
     return out, took
 
 
