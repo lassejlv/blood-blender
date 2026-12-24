@@ -1,0 +1,26 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Rendering
+
+## Window and MCP
+
+Call `render.register(mut registry)` once before constructing `ops.Session`. With an active camera, `session.run(ops.Call { id: "render.render" })` renders the active view layer at its document resolution. Use `run_with_files` for `images` (paths matching the Image Texture nodes) or `write_still: true` plus `filepath`. `render.result(context)` borrows a `core.Value` with `width`, `height`, `samples`, `mime_type` and base64 `data`. `render.result_png(context)` returns the PNG bytes. Render Result is editor state, not a change to the document or undo stack.
+
+For interactive rendering use `render.Job.start(mut context, request, move images)` under `std.tasks.PoolTasks`, then `job.step(1)` between events. `job.progress()` reports samples, total, fraction and state. `job.preview()` gives bottom-up RGBA8, `job.image()` gives scene-linear RGBA, and `job.cancel()` stops further sampling. `job.publish(mut context)` replaces the last Render Result only on success. The synchronous operator uses Blood's deterministic scheduler because the registry accepts only service-free functions.
+
+`prepare` updates the dependency graph and snapshots evaluated meshes, material slots, parenting, camera, lights and world. This is a still-frame operator. It does not yet gather motion steps, collection instances or curves from the document. Cycles options absent from the document are operator properties. Default: 16 samples, blue noise, Standard display. The working limit is 16 megapixels. `tools/document.py` builds the Blender reference for the operator test.
+
+## Materials
+
+`render.Library` implements `trace.Materials` with `shade` programs. Build a material with `Library.tree` for a `core.NodeTree`, or `Library.compile` for a `shade.Graph`. Add materials in shader-slot order, then assign `scene.shaders = library.shaders()`. `combined` returns scene-linear premultiplied RGBA in a `pixels.Buffer`. `display` and `png` produce straight display pixels, Standard or Raw, with exposure in stops.
+
+`Image.png` decodes a texture with `pixels.png`. Add the image to `Library.images` under the name in the image node's `image` setting, before compiling. Flat image and equirectangular environment lookups use `pixels.interp`; byte sRGB textures are decoded after interpolation, as in Cycles. No UDIM, texture mipmaps, OSL, or nested image-driven coordinates. Subsurface is approximated as diffuse; ray portals and legacy OSL ramps are unsupported.
+
+## Compare an actual Blender scene
+
+```sh
+blood build render.main -o /tmp/render
+~/blender/blender -b --python-exit-code 3 -P pkg/render/tools/scene.py -- /tmp/still 640 48
+/tmp/render /tmp/still /tmp/still/blood.png
+```
+
+The exporter creates `still.blend`, evaluates the geometry, writes the shader graphs, and renders `cycles.png` and `cycles.f32` in Blender 5.3.1. The Blood executable reads only the scene, graphs and textures, not Blender's result. It writes a PNG and a scene-linear `.f32` sidecar. The fixture is the same script at its default 48×30, 16 samples. `blood test pkg/render` compares all RGBA channels against the EXR values (RMS <2e-5, maximum <1e-3 for accumulated glossy paths). The exported folder is a trusted test input, not a `.blend` reader.
