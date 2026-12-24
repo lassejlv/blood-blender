@@ -62,7 +62,7 @@ Then run `tools/wire/wire`. Outside `pkg/ops`, write `ops.Operator`, `ops.Contex
 The struct holds the settings. `modify` changes the mesh, or fails before changing anything; the message is then shown on the object. One that makes or reads more than a mesh has `modify_geometry` instead.
 
 ```blood
-// pkg/ops/data_tests.blood
+// pkg/modifiers/stack_session_tests.blood
 /// Move the vertices up
 @derive(core.Rna, std.Default, core.IsModifier)
 @core.IsModifier(id: "TEST_LIFT", name: "Lift")
