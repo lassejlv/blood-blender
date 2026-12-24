@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/{sculpt_detail,sculpt_dyntopo}.cc
+// and blenkernel/intern/pbvh_bmesh.cc
+namespace sculpt
+
+const DYNTOPO: str = ".sculpt_dynamic_topology"
+
+pub fn dynamic_topology(doc: core.Doc, data: core.Ptr) -> bool {
+    for item in doc.main.meshes.id(data).properties {
+        if item.0 == DYNTOPO { return item.1 == .Bool(true) }
+    }
+    false
+}
+
+priv fn triangulate(mut m: core.Mesh) {
+    m.select_history.clear()
+    if m.corners_num() != 3 * m.faces_num() {
+        let bm = bmesh.from_mesh(m, bmesh.SELECT_VERTEX)
+        let faces = bm.faces()
+        let _ = bm.triangulate(faces, .Beauty, .EarClip)
+        bm.to_mesh(mut m)
+    }
+    if m.attribute_index(".sculpt_mask") is .None {
+        let mask = Vec.filled(m.verts_num(), 0.0f32)
+        m.put(".sculpt_mask", .Point, move mask)
+    }
+}
+
+/// Toggle triangle-based dynamic topology on the sculpt mesh
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sculpt.dynamic_topology_toggle", name: "Dynamic Topology Toggle")
+pub struct DynamicTopologyToggle {}
+
+impl ops.Operator for DynamicTopologyToggle {
+    fn op_poll(c: ops.Context) -> Option<str> { check_mesh(c, true) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let id = c.doc.main.objects.at(c.doc.active()).data
+        if dynamic_topology(c.doc, id) { c.doc.main.meshes.set_custom(id, DYNTOPO, .None) }
+        else {
+            if active_multires(c.doc)? is .Some(_) { fail .Failed("Disable Multires before enabling dynamic topology") }
+            let mesh = c.doc.main.meshes.edit(id)
+            if mesh[0].faces_num() == 0 { fail .Failed("Select a mesh with faces") }
+            triangulate(mut mesh[0])
+            c.doc.main.meshes.set_custom(id, DYNTOPO, .Bool(true))
+        }
+        .Finished
+    }
+}
+
+@derive(Copy)
+struct Region { center: math.Vec3, radius: f32, max_edge: f32 }
+
+priv fn needs_detail(mut s: Surface, m: core.Mesh, area: Region) -> bool {
+    s.tree.query(m.positions, area.center, area.radius, mut s.hits)
+    for v in s.hits {
+        for id in s.edges.span().group(v.to_u64()) {
+            let e = m.edges[id.to_u64()]
+            let length = geom.dist3(m.positions[e[0].to_u64()], m.positions[e[1].to_u64()])
+            if length > area.max_edge || length < 0.4 * area.max_edge { return true }
+        }
+    }
+    false
+}
+
+priv fn eligible(bm: bmesh.BMesh, edge: bmesh.Edge, area: Region) -> bool {
+    if !edge.alive(bm) || edge.is_wire(bm) || edge.has(bm, bmesh.HIDDEN) { return false }
+    let a = edge.v1(bm)
+    let b = edge.v2(bm)
+    if a.has(bm, bmesh.HIDDEN) || b.has(bm, bmesh.HIDDEN) { return false }
+    if bmesh.find_column(bm.vdata.float, ".sculpt_mask") is .Some(i) &&
+       bm.vdata.float[i].data[a.at()] >= 1.0 && bm.vdata.float[i].data[b.at()] >= 1.0 { return false }
+    if area.radius <= 0.0 { return true }
+    let limit = area.radius * area.radius
+    geom.dist_sq3(a.co(bm), area.center) <= limit || geom.dist_sq3(b.co(bm), area.center) <= limit
+}
+
+priv fn split_long(mut bm: bmesh.BMesh, e: bmesh.Edge) {
+    let a = e.v1(bm)
+    let (mid, _) = bm.edge_split(e, a, 0.5)
+    let around = mid.loops(bm)
+    for corner in around {
+        let f = corner.f(bm)
+        let opposite = corner.next(bm).next(bm)
+        let _ = bm.face_split(f, corner, opposite, bmesh.Edge.NIL, true)
+    }
+}
+
+priv fn collapse_short(mut bm: bmesh.BMesh, e: bmesh.Edge) -> bool {
+    if !e.is_contiguous(bm) { return false }
+    let a = e.v1(bm)
+    let b = e.v2(bm)
+    if a.is_boundary(bm) || b.is_boundary(bm) { return false }
+    if a.edges(bm).len() <= 3 || b.edges(bm).len() <= 3 { return false }
+    let shared: u64 = 0
+    for neighbor in a.edges(bm) {
+        let other = neighbor.other_vert(bm, a)
+        if other != b && !bm.edge_exists(other, b).is_nil() { shared += 1 }
+    }
+    if shared != 2 { return false }
+    let mid = geom.mul3(geom.add3(a.co(bm), b.co(bm)), 0.5)
+    let keep = bm.edge_collapse(e, a, true, true)
+    if keep.is_nil() { return false }
+    bm.v[keep.at()].co = mid
+    true
+}
+
+priv fn adapt(mut m: core.Mesh, area: Region, passes: u64) -> bool {
+    let bm = bmesh.from_mesh(m, bmesh.SELECT_VERTEX)
+    let low = area.max_edge * 0.4
+    let changed = false
+    let budget: u64 = 250000
+    for _ in 0..passes {
+        let queue = geom.heapsimple_new()
+        let before = budget
+        for e in bm.edges() {
+            if !eligible(bm, e, area) { continue }
+            let len = e.calc_length_squared(bm)
+            if len < low * low { geom.heapsimple_insert(mut queue, len, e.i) }
+        }
+        while !geom.heapsimple_is_empty(queue) && budget > 0 {
+            let e = bmesh.Edge { i: geom.heapsimple_pop_min(mut queue) }
+            if eligible(bm, e, area) && e.calc_length_squared(bm) < low * low && collapse_short(mut bm, e) { budget -= 1 }
+        }
+        geom.heapsimple_clear(mut queue)
+        for e in bm.edges() {
+            if !eligible(bm, e, area) { continue }
+            let len = e.calc_length_squared(bm)
+            if len > area.max_edge * area.max_edge { geom.heapsimple_insert(mut queue, -len, e.i) }
+        }
+        while !geom.heapsimple_is_empty(queue) && budget > 0 {
+            let e = bmesh.Edge { i: geom.heapsimple_pop_min(mut queue) }
+            if !eligible(bm, e, area) || e.calc_length_squared(bm) <= area.max_edge * area.max_edge { continue }
+            split_long(mut bm, e)
+            budget -= 1
+        }
+        if before == budget { break }
+        changed = true
+        if budget == 0 { break }
+    }
+    if changed {
+        bm.selected.clear()
+        bm.normals_update()
+        bm.to_mesh(mut m)
+    }
+    changed
+}
+
+/// Equalize triangle detail over the whole mesh, in edges per object-space unit
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sculpt.detail_flood_fill", name: "Detail Flood Fill")
+pub struct DetailFloodFill {
+    @core.Rna(min: "0", max: "1000")
+    resolution: f32 = 0.0,
+}
+
+impl ops.Operator for DetailFloodFill {
+    fn op_poll(c: ops.Context) -> Option<str> {
+        if check_mesh(c, true) is .Some(why) { return .Some(why) }
+        let id = c.doc.main.objects.at(c.doc.active()).data
+        if !dynamic_topology(c.doc, id) { return .Some("Enable dynamic topology first") }
+        .None
+    }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let id = c.doc.main.objects.at(c.doc.active()).data
+        let resolution = if p.resolution > 0.0 { p.resolution } else { detail_resolution(c) }
+        let m = c.doc.main.meshes.edit(id)
+        let area = Region { center: math.Vec3.ZERO, radius: 0.0, max_edge: 1.0 / resolution }
+        let _ = adapt(mut m[0], area, 24)
+        .Finished
+    }
+}

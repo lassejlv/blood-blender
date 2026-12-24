@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/modifiers/intern/MOD_explode.cc
+namespace physics
+
+/// Split a mesh into pieces driven by the preceding particle system
+@derive(core.Rna, std.Default, core.IsModifier)
+@core.IsModifier(id: "EXPLODE", name: "Explode")
+pub struct Explode {
+    vertex_group: str = "",
+    invert_vertex_group: bool = false,
+    @core.Rna(min: "0.0", max: "1.0")
+    protect: f32 = 0.0,
+    use_edge_cut: bool = false,
+    show_unborn: bool = true,
+    show_alive: bool = true,
+    show_dead: bool = true,
+    use_size: bool = false,
+    particle_uv: str = "",
+}
+
+priv fn preceding(c: core.ModifierContext) -> Option<sim.particles.System> {
+    let stack = c.doc.main.objects.at(c.object).modifiers
+    for j in 0..stack.len() {
+        let m = stack[stack.len()-1-j]
+        if m.type != "PARTICLE_SYSTEM" || !m.show_viewport { continue }
+        let .Some(cache) = c.graph.cache(c.object, m.name) else { continue }
+        let .Ok(mod) = (try m.settings.open<ParticleModifier>()) else { continue }
+        let settings = mod.particle_system.settings.solver(mod.particle_system)
+        let loaded: Option<sim.particles.System> = try sim.particles.System.load(move settings, cache.state.clone())
+        return loaded
+    }
+    .None
+}
+
+priv fn Explode.owners(p: Explode, m: core.Mesh, s: sim.particles.System, mesh: sim.particles.Mesh) -> Vec<u64> {
+    let count = s.particles.len()
+    let protected = Vec.filled(m.verts_num(), false)
+    let group = weights(m, p.vertex_group, 0.0)
+    let rng = sim.rand.Rng.scrambled(s.settings.seed)
+    for i in 0..group.len() {
+        let value = (1.0 - p.protect) * rng.float() + p.protect * 0.5
+        protected[i] = !p.vertex_group.is_empty() && !m.weight_offsets.is_empty() && value < (if p.invert_vertex_group { 1.0 - group[i] } else { group[i] })
+    }
+    let tree = sim.kdtree.Tree.empty()
+    for i in 0..count {
+        let seat = s.particles[i].seat
+        let pos = mesh.spot(s.settings.emit_from, seat.num, seat.w, seat.offset)
+        tree.insert(i.to_i32(), pos.co)
+    }
+    tree.balance()
+    let owners = Vec.filled(m.faces_num(), count)
+    for f in 0..m.faces_num() {
+        let verts = m.face_verts(f)
+        let center = math.Vec3.ZERO
+        let fixed = false
+        for v in verts {
+            center = center.add(m.positions[v.to_u64()])
+            if protected[v.to_u64()] { fixed = true }
+        }
+        if !fixed && tree.nearest(center.scale(1.0 / verts.len().to_f32())) is .Some(hit) { owners[f] = hit.index.to_u64() }
+    }
+    owners
+}
+
+priv fn Explode.visible(p: Explode, state: sim.particles.Alive) -> bool {
+    match state { .Unborn => p.show_unborn, .Alive => p.show_alive, .Dead => p.show_dead, .Dying => true }
+}
+
+priv fn saved_owners(move state: Vec<u8>, faces: u64, count: u64) -> Vec<u64> fails { std.Malformed } {
+    let r = sim.wire.Reader.open(move state, "explode", 1)?
+    if r.u64()? != faces || r.u64()? != count { fail std.Malformed { at: r.at } }
+    let result: Vec<u64> = []
+    for _ in 0..faces {
+        let id = r.u64()?
+        if id > count { fail std.Malformed { at: r.at } }
+        result.push(id)
+    }
+    result
+}
+
+priv fn Explode.shatter(p: Explode, c: core.ModifierContext, m: core.Mesh, move s: sim.particles.System, mut cache: core.SimulationCache) -> core.Mesh fails { core.ModifierError } {
+    let matrix = c.graph.matrix_world(c.object)
+    let back = sim.particles.invert(matrix)
+    let frame = c.doc.active_scene().time()
+    let source = emitter(m) catch { e => fail core.ModifierError { why: "$e" } }
+    let count = s.particles.len()
+    let owners = saved_owners(cache.state.clone(), m.faces_num(), count) catch {
+        std.Malformed { .. } => {
+            let ids = p.owners(m, s, source)
+            let w = sim.wire.Writer.new("explode", 1)
+            w.u64(ids.len())
+            w.u64(count)
+            for id in ids { w.u64(id) }
+            cache.state = w.finish()
+            ids
+        },
+    }
+    let pieces = fragments(m, owners, p.use_edge_cut)
+    let fps = c.doc.active_scene().render.fps.to_f32()
+    let states: Vec<sim.particles.Key> = []
+    for i in 0..count {
+        if s.keyed_count > 0 {
+            states.push(s.keyed_at(i, -std.f32.min(frame, s.particles[i].die_time)))
+        } else {
+            states.push(s.simulated(i, frame, frame, fps))
+        }
+        s.birth(i, source, matrix, 0.0)
+    }
+    let result = core.Mesh {
+        materials: m.materials.clone(), active_uv: m.active_uv.clone(), active_color: m.active_color.clone(),
+        vertex_groups: m.vertex_groups.clone(),
+    }
+    let duplicates: Map<u64, u32> = Map.new()
+    let verts: Vec<u32> = []
+    let corners: Vec<u32> = []
+    let other: Vec<u32> = []
+    let faces: Vec<u32> = []
+    let ages: Vec<math.Vec2> = []
+    for f in 0..pieces.faces.len() {
+        let owner = pieces.owners[f]
+        if owner < count && !p.visible(s.particles[owner].alive) { continue }
+        let group = if owner < count && frame >= s.particles[owner].birth_time { owner } else { count }
+        let age: f32 = if owner < count { (frame - s.particles[owner].birth_time) / s.particles[owner].lifetime } else { 0.0 }
+        faces.push(pieces.faces[f])
+        let start = corners.len()
+        for k in pieces.offsets[f]..pieces.offsets[f+1] {
+            let vertex = pieces.verts[k]
+            let key = (group << 32) | vertex.to_u64()
+            let index = duplicates.ensure(key, verts.len().to_u32())
+            let output = duplicates.values_view()[index]
+            if output.to_u64() == verts.len() {
+                let co = pieces.positions[vertex.to_u64()]
+                if group < count {
+                    let birth = s.particles[group].state
+                    let relative = matrix.transform_point3(co).sub(birth.co)
+                    let rotation = sim.vec.mul_quat(states[group].rot, math.Quat { w: -birth.rot.w, x: birth.rot.x, y: birth.rot.y, z: birth.rot.z })
+                    let offset = sim.vec.rotate(rotation, relative)
+                    if p.use_size { offset = offset.scale(s.particles[group].size) }
+                    co = back.transform_point3(offset.add(states[group].co))
+                }
+                verts.push(pieces.sources[vertex.to_u64()])
+                result.positions.push(co)
+            }
+            corners.push(pieces.first[k])
+            other.push(pieces.second[k])
+            result.corner_verts.push(output)
+            if !p.particle_uv.is_empty() { ages.push(math.Vec2 { x: std.f32.clamp(age, 0.001, 0.999), y: 0.5 }) }
+        }
+        let shift = face_rotation(result.corner_verts[start..])
+        if shift != 0 {
+            for i in 0..2u64 {
+                let a = start + i
+                result.corner_verts.swap(a, a+shift)
+                corners.swap(a, a+shift)
+                other.swap(a, a+shift)
+            }
+        }
+        result.face_offsets.push(corners.len().to_u32())
+    }
+    result.calc_edges()
+    let edges: Vec<u32> = Vec.filled(result.edges.len(), 0)
+    for k in 0..corners.len() { edges[result.corner_edges[k].to_u64()] = m.corner_edges[corners[k].to_u64()] }
+    for a in m.attributes {
+        if p.use_edge_cut && a.domain == .Corner && a.data is .Float2(uv) {
+            let values: Vec<math.Vec2> = []
+            for k in 0..corners.len() {
+                values.push(uv[corners[k].to_u64()].add(uv[other[k].to_u64()]).scale(0.5))
+            }
+            result.put(a.name, .Corner, move values)
+            continue
+        }
+        let data = match a.domain {
+            .Point => a.data.gather(verts), .Corner => a.data.gather(corners),
+            .Face => a.data.gather(faces), .Edge => a.data.gather(edges), _ => continue,
+        }
+        result.attributes.push(core.Attribute { name: a.name.clone(), domain: a.domain, data })
+    }
+    if !ages.is_empty() && result.attribute_index(p.particle_uv) is .Some(_) { result.put(p.particle_uv, .Corner, move ages) }
+    if result.attribute_index("sharp_face") is .None { result.put("sharp_face", .Face, Vec.filled(faces.len(), false)) }
+    if result.attribute_index("material_index") is .None { result.put("material_index", .Face, Vec.filled(faces.len(), 0i32)) }
+    if !m.weight_offsets.is_empty() {
+        let rows = deform.groups.rows(m)
+        deform.groups.store_rows(mut result, [rows[v.to_u64()].clone() for v in verts])
+    }
+    result
+}
+
+impl core.ModifierKind for Explode {
+    fn simulation() -> Option<core.Simulation> { .Some(core.Simulation { dependencies: no_sources }) }
+    fn uses_time(_p: Self) -> bool { true }
+    fn modify_geometry(p: Self, c: core.ModifierContext, mut g: core.GeometrySet) fails { core.ModifierError } {
+        let .Some(s) = preceding(c) else { return }
+        let .Some(m) = g.mesh else { return }
+        if s.particles.is_empty() || m.faces_num() == 0 { return }
+        let cache = std.mem.take(mut g.cache) ?? core.SimulationCache {}
+        let result = p.shatter(c, m, move s, mut cache)?
+        g.mesh = .Some(move result)
+        g.cache = .Some(move cache)
+    }
+}
+
+/// Recalculate the assignment of faces to particles
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.explode_refresh", name: "Refresh Explode")
+pub struct ExplodeRefresh { modifier: str = "" }
+
+impl ops.Operator for ExplodeRefresh {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let ob = c.doc.active()
+        for mod in c.doc.main.objects.at(ob).modifiers {
+            if mod.type != "EXPLODE" || !p.modifier.is_empty() && mod.name != p.modifier { continue }
+            let _ = c.graph.set_cache(ob, mod.name, core.SimulationCache {})
+            return .Finished
+        }
+        .Cancelled
+    }
+}
