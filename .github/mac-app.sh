@@ -19,6 +19,8 @@ PY
     )
     export DEVELOPER_DIR
     export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+    # The newest SDK decides how the window looks, this how old a macOS can still open the app.
+    export MACOSX_DEPLOYMENT_TARGET=14.0
     if [[ ! -x "$(brew --prefix llvm)/bin/clang" ]]; then brew install llvm; fi
     export BLOOD_CC="$(brew --prefix llvm)/bin/clang"
     printf 'BLOOD_CC=%s\nSDKROOT=%s\nDEVELOPER_DIR=%s\n' "$BLOOD_CC" "$SDKROOT" "$DEVELOPER_DIR" >> "$GITHUB_ENV"
@@ -65,6 +67,7 @@ PLIST
     plutil -lint "$app/Contents/Info.plist"
     lipo "$exe" -verify_arch arm64
     otool -L "$exe" | tee "$proof/libraries.txt"
+    vtool -show-build "$exe" | tee "$proof/sdk.txt"
     codesign --force --sign - --timestamp=none "$app"
     codesign --verify --deep --strict --verbose=2 "$app"
     ditto -c -k --keepParent --sequesterRsrc "$app" "$app.zip"

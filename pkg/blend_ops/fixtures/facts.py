@@ -77,6 +77,7 @@ def facts():
                 continue
             if kind == "Object":
                 f = props(x, "OBJECT")
+                f["light_linking"] = {k: plain(getattr(x.light_linking, k)) for k in ("receiver_collection", "blocker_collection")}
                 f["matrix_world"] = plain(x.matrix_world)
                 f["slots"] = [{"link": s.link, "material": s.material.name if s.material else None} for s in x.material_slots]
                 f["modifiers"] = [{"name": m.name, "type": m.type, **props(m, "MODIFIER"), **(props(m, "M_" + m.type) if "M_" + m.type in TABLE else {})} for m in x.modifiers]
