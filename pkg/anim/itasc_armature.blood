@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The kinematic tree of the iTaSC solver: joints, forward kinematics, Jacobians, and moving the
+//! joints within their limits.
+//! Ported from intern/itasc `Armature.cpp`, `ControlledObject.cpp`, `kdl/joint.cpp`,
+//! `kdl/segment.cpp`, `kdl/tree.cpp`, `kdl/treefksolverpos_recursive.cpp`,
+//! `kdl/treejnttojacsolver.cpp` and `kdl/jacobian.cpp`.
+namespace anim
+
+/// `KDL::Joint::JointType`
+@derive(Copy, Eq, Show)
+priv enum ItascJoint { None, RotX, RotY, RotZ, TransY, Sphere, Swing }
+
+@inline priv fn itasc_ndof(j: ItascJoint) -> u64 {
+    match j {
+        .None => 0,
+        .RotX | .RotY | .RotZ | .TransY => 1,
+        .Swing => 2,
+        .Sphere => 3,
+    }
+}
+
+/// `KDL::Segment` with its place in the tree.
+@derive(Copy)
+priv struct ItascSegment {
+    /// -1 for the root of the tree.
+    parent: i32,
+    joint: ItascJoint,
+    /// Index of its first joint angle.
+    q: u64,
+    tip: ItascFrame,
+}
+
+/// `Joint::pose`
+priv fn itasc_joint_pose(j: ItascJoint, q: [f64], at: u64) -> ItascFrame {
+    match j {
+        .None => ItascFrame {},
+        .RotX => ItascFrame { m: ik_turn(q[at], 0) },
+        .RotY => ItascFrame { m: ik_turn(q[at], 1) },
+        .RotZ => ItascFrame { m: ik_turn(q[at], 2) },
+        .TransY => ItascFrame { p: [0.0, q[at], 0.0] },
+        .Sphere => ItascFrame { m: itasc_turn([q[at], q[at + 1], q[at + 2]], 1e-10) },
+        .Swing => ItascFrame { m: itasc_turn([q[at], 0.0, q[at + 1]], 1e-10) },
+    }
+}
+/// `Joint::twist` at unit speed.
+priv fn itasc_joint_twist(j: ItascJoint, dof: u64) -> ItascTwist {
+    match j {
+        .None => ItascTwist {},
+        .RotX => ItascTwist { rot: [1.0, 0.0, 0.0] },
+        .RotY => ItascTwist { rot: [0.0, 1.0, 0.0] },
+        .RotZ => ItascTwist { rot: [0.0, 0.0, 1.0] },
+        .TransY => ItascTwist { vel: [0.0, 1.0, 0.0] },
+        .Sphere => ItascTwist { rot: IK_UNIT3[dof] },
+        .Swing => ItascTwist { rot: IK_UNIT3[dof * 2] },
+    }
+}
+
+/// The pose of a segment as seen from another one above it, -1 for the root (`JntToCart`).
+priv fn itasc_pose_from(segments: [ItascSegment], q: [f64], at: i32, base: i32) -> ItascFrame {
+    if at == base || at < 0 { return ItascFrame {} }
+    let s = segments[at.to_u64()]
+    itasc_join(itasc_pose_from(segments, q, s.parent, base), itasc_join(itasc_joint_pose(s.joint, q, s.q), s.tip))
+}
+
+/// `JntToJac` and the change of its reference point to the base: how the end of a segment moves with
+/// each joint, six numbers a joint.
+priv fn itasc_jacobian(segments: [ItascSegment], q: [f64], end: i32, base_to_end: [f64; 3], mut out: [f64]) {
+    for i in 0..out.len() { out[i] = 0.0 }
+    let total = ItascFrame {}
+    let at = end
+    while at >= 0 {
+        let s = segments[at.to_u64()]
+        let joint = itasc_joint_pose(s.joint, q, s.q)
+        let local = itasc_join(joint, s.tip)
+        total = itasc_join(local, total)
+        for d in 0..itasc_ndof(s.joint) {
+            let t = itasc_joint_twist(s.joint, d)
+            t = itasc_ref_point(ItascTwist { vel: itasc_mul_v(joint.m, t.vel), rot: itasc_mul_v(joint.m, t.rot) }, local.p)
+            t = itasc_ref_point(t, ik_sub(total.p, local.p))
+            itasc_put_twist(mut out, s.q + d, ItascTwist { vel: itasc_tmul_v(total.m, t.vel), rot: itasc_tmul_v(total.m, t.rot) })
+        }
+        at = s.parent
+    }
+    for j in 0..out.len() / 6 {
+        let t = itasc_get_twist(out, j)
+        itasc_put_twist(mut out, j, itasc_ref_point(ItascTwist { vel: itasc_mul_v(total.m, t.vel), rot: itasc_mul_v(total.m, t.rot) }, ik_neg(base_to_end)))
+    }
+}
+@inline priv fn itasc_get_twist(m: [f64], col: u64) -> ItascTwist {
+    let c = col * 6
+    ItascTwist { vel: [m[c], m[c + 1], m[c + 2]], rot: [m[c + 3], m[c + 4], m[c + 5]] }
+}
+@inline priv fn itasc_put_twist(mut m: [f64], col: u64, t: ItascTwist) {
+    for i in 0..3u64 {
+        m[col * 6 + i] = t.vel[i]
+        m[col * 6 + 3 + i] = t.rot[i]
+    }
+}
+
+/// `Joint_struct`: one joint angle.
+@derive(Copy)
+priv struct ItascAngle {
+    joint: ItascJoint,
+    rest: f64,
+    limited: bool = false,
+    locked: bool = false,
+    lo: f64 = 0.0,
+    hi: f64 = 0.0,
+}
+
+/// `JointConstraint_struct`: a joint held at the angles its bone is animated to.
+@derive(Copy)
+priv struct ItascHold {
+    /// First angle, and how many there are.
+    q: u64,
+    n: u64,
+    /// The bone in the scene, and where in the angles of the bone these start.
+    channel: u64,
+    first: u64,
+    alpha: f64 = 0.0,
+    feedback: f64 = 20.0,
+}
+
+priv struct ItascEffector {
+    segment: i32,
+    pose: ItascFrame = ItascFrame {},
+    old: ItascFrame = ItascFrame {},
+    /// Six numbers a joint.
+    jacobian: Vec<f64> = [],
+}
+
+priv struct ItascArmature {
+    segments: Vec<ItascSegment> = [],
+    angles: Vec<ItascAngle> = [],
+    weights: Vec<f64> = [],
+    holds: Vec<ItascHold> = [],
+    /// Number of held angles, the first rows of the problem.
+    held: u64 = 0,
+    effectors: Vec<ItascEffector> = [],
+    q: Vec<f64> = [],
+    old_q: Vec<f64> = [],
+    new_q: Vec<f64> = [],
+    /// Speed of the joints, and room to change it.
+    qdot: Vec<f64> = [],
+    step: Vec<f64> = [],
+    length: f64 = 0.0,
+    updated: bool = false,
+    cache: ItascChannel = ItascChannel {},
+    cached_at: u32 = 0,
+}
+
+/// `addSegment`
+priv fn itasc_add_segment(mut a: ItascArmature, parent: i32, joint: ItascJoint, rest: [f64; 3], tip: ItascFrame) -> i32 {
+    a.segments.push(ItascSegment { parent, joint, q: a.angles.len(), tip })
+    for d in 0..itasc_ndof(joint) { a.angles.push(ItascAngle { joint, rest: rest[d] }) }
+    a.segments.len().to_i32() - 1
+}
+/// `addEndEffector`
+priv fn itasc_add_effector(mut a: ItascArmature, segment: i32) -> u64 {
+    for i in 0..a.effectors.len() { if a.effectors[i].segment == segment { return i } }
+    a.effectors.push(ItascEffector { segment })
+    a.effectors.len() - 1
+}
+/// `finalize`. False without joints.
+priv fn itasc_finalize(mut a: ItascArmature) -> bool {
+    let n = a.angles.len()
+    if n == 0 { return false }
+    for j in a.angles { a.q.push(j.rest) }
+    a.old_q = a.q.clone()
+    a.new_q = a.q.clone()
+    a.qdot = Vec.filled(n, 0.0)
+    a.step = Vec.filled(n, 0.0)
+    for e in mut a.effectors { e.jacobian = Vec.filled(n * 6, 0.0) }
+    itasc_update_armature(mut a)
+    for i in 0..a.effectors.len() {
+        let length: f64 = 0.0
+        let at = a.effectors[i].segment
+        while at >= 0 {
+            let s = a.segments[at.to_u64()]
+            length += itasc_norm(itasc_join(itasc_joint_pose(s.joint, a.q, s.q), s.tip).p)
+            at = s.parent
+        }
+        a.length = ik_max(a.length, length)
+    }
+    a.length = ik_max(a.length, ITASC_EPSILON)
+    true
+}
+/// `updateJacobian`: poses and Jacobians of the end effectors from the angles.
+priv fn itasc_update_armature(mut a: ItascArmature) {
+    for i in 0..a.effectors.len() {
+        let pose = itasc_pose_from(a.segments, a.q, a.effectors[i].segment, -1)
+        a.effectors[i].pose = pose
+        itasc_jacobian(a.segments, a.q, a.effectors[i].segment, pose.p, mut a.effectors[i].jacobian)
+    }
+    a.updated = true
+}
+
+/// `getMaxJointChange`
+priv fn itasc_joint_change(a: ItascArmature) -> f64 {
+    let m: f64 = 0.0
+    for i in 0..a.q.len() { m = ik_max(m, ik_abs(a.old_q[i] - a.q[i])) }
+    m
+}
+/// `getMaxEndEffectorChange`
+priv fn itasc_effector_change(a: ItascArmature) -> f64 {
+    let m: f64 = 0.0
+    for i in 0..a.effectors.len() {
+        let t = itasc_diff(a.effectors[i].pose, a.effectors[i].old, 1.0)
+        m = ik_max(m, ik_max(itasc_norm(t.rot), itasc_norm(t.vel)))
+    }
+    m
+}
+
+/// What moving the joints came to.
+@derive(Copy, Eq, Show)
+priv enum ItascMove {
+    /// Every joint is where it was sent.
+    Done,
+    /// Joints ran into limits. They no longer move, and the solver has to run again.
+    Again,
+}
+
+/// `updateJoint` with `SceneLock`: the angles after `dt`. A joint at its limit gives up its weight, and
+/// when it moved on the way there, `ydot` is told and the others wait for the next try. `matrix` has a
+/// row for each output and a column for each joint.
+priv fn itasc_move_joints(mut a: ItascArmature, dt: f64, matrix: [f64], mut ydot: [f64], mut weights: [f64]) -> ItascMove {
+    let n = a.q.len()
+    let rows = ydot.len()
+    for i in 0..n { a.step[i] = a.qdot[i] }
+    let any = false
+    let free: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let nd = itasc_ndof(a.angles[at].joint)
+        if !a.angles[at].locked {
+            match a.angles[at].joint {
+                .Swing => itasc_move_swing(mut a, at, dt),
+                .Sphere => {
+                    let q = itasc_turn([a.q[at], a.q[at + 1], a.q[at + 2]], 1e-10)
+                    let s = itasc_turn([a.step[at] * dt, a.step[at + 1] * dt, a.step[at + 2] * dt], 1e-10)
+                    let r = itasc_rotation_vector(itasc_mul(q, s))
+                    for i in 0..3u64 { a.new_q[at + i] = r[i] }
+                },
+                .None | .RotX | .RotY | .RotZ | .TransY => {
+                    let x = a.q[at] + a.step[at] * dt
+                    if a.angles[at].limited {
+                        let h = ik_hold(x, a.angles[at].lo, a.angles[at].hi)
+                        x = h.0
+                        if h.1 { a.angles[at].locked = true }
+                    }
+                    a.new_q[at] = x
+                },
+            }
+            if a.angles[at].locked {
+                any = true
+                let moved: f64 = 0.0
+                for i in 0..nd {
+                    let d = a.new_q[at + i] - a.q[at + i]
+                    moved += d * d
+                    weights[at + i] = 0.0
+                }
+                if moved >= ITASC_EPSILON2 {
+                    let d: [f64; 2] = [a.new_q[at] - a.q[at], 0.0]
+                    if a.angles[at].joint == .Swing {
+                        let from = itasc_turn([a.q[at], 0.0, a.q[at + 1]], 1e-10)
+                        d = itasc_xz_vector(ik_tmul(from, itasc_turn([a.new_q[at], 0.0, a.new_q[at + 1]], 1e-10)))
+                    }
+                    for i in 0..nd {
+                        let v = d[i] / dt
+                        for r in 0..rows { ydot[r] -= matrix[(at + i) * rows + r] * v }
+                    }
+                    break
+                }
+            } else {
+                free += 1
+            }
+        }
+        at += nd
+    }
+    while at < n {
+        if !a.angles[at].locked { free += 1 }
+        at += itasc_ndof(a.angles[at].joint)
+    }
+    if free > 0 && any { .Again } else { .Done }
+}
+
+/// The swing case of `updateJoint`: two limits make an ellipse. The lower Z limit is taken from X when
+/// X is positive, as Blender does.
+priv fn itasc_move_swing(mut a: ItascArmature, at: u64, dt: f64) {
+    let base = itasc_turn([a.q[at], 0.0, a.q[at + 1]], 1e-10)
+    let r = itasc_xz_vector(itasc_mul(base, itasc_turn([a.step[at] * dt, 0.0, a.step[at + 1] * dt], 1e-10)))
+    let x = a.angles[at]
+    let z = a.angles[at + 1]
+    let lock = false
+    if x.limited && z.limited {
+        let qx = ik_abs(r[0])
+        let qz = ik_abs(r[1])
+        let sx: f64 = if r[0] > 0.0 { 1.0 } else { -1.0 }
+        let sz: f64 = if r[1] > 0.0 { 1.0 } else { -1.0 }
+        let cx = if sx > 0.0 { x.hi } else { -x.lo }
+        let cz = if sz > 0.0 { z.hi } else if sx > 0.0 { -x.lo } else { -z.lo }
+        if cx < ITASC_EPSILON || cz < ITASC_EPSILON {
+            if qx > cx {
+                r[0] = cx * sx
+                lock = true
+            }
+            if qz > cz {
+                r[1] = cz * sz
+                lock = true
+            }
+        } else {
+            qx /= cx
+            qz /= cz
+            let n = std.f64.sqrt(qx * qx + qz * qz)
+            if n > 1.0 {
+                n = 1.0 / n
+                r = [qx * n * cx * sx, qz * n * cz * sz]
+                lock = true
+            }
+        }
+    } else if x.limited {
+        let h = ik_hold(r[0], x.lo, x.hi)
+        r[0] = h.0
+        lock = h.1
+    } else if z.limited {
+        let h = ik_hold(r[1], z.lo, z.hi)
+        r[1] = h.0
+        lock = h.1
+    }
+    a.new_q[at] = r[0]
+    a.new_q[at + 1] = r[1]
+    if lock { a.angles[at].locked = true }
+}
