@@ -158,6 +158,8 @@ def geometry_set(g, w, only=None):
         out["curves"] = curves(g.curves, w, only)
     if g.pointcloud is not None:
         out["points"] = points(g.pointcloud, w, only)
+        if g.pointcloud.type != "POINTS":
+            out["points type"] = text([g.pointcloud.type])
     if g.volume is not None:
         out.update(volume(g.volume, w))
     if g.grease_pencil is not None:
