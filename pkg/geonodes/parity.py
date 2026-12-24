@@ -575,11 +575,13 @@ check('vector math',S+'VectorMath',[{'inputs':{'Vector':va,'Vector_001':vb,'Vect
 ff=floats(20,-.5,1.5)+[0,1,.5,.25]; cc=lambda:[c+[1.0] for c in vecs(20,0,1)]+[[0,0,0,1],[1,1,1,1],[.5,.5,.5,1],[.2,.2,.9,1]]
 mixes=[{'props':{'data_type':'FLOAT'},'inputs':{'Factor_Float':ff,'A_Float':floats(24),'B_Float':floats(24)}},{'props':{'data_type':'VECTOR'},'inputs':{'Factor_Float':ff,'A_Vector':vecs(24),'B_Vector':vecs(24)}},{'props':{'data_type':'VECTOR','factor_mode':'NON_UNIFORM'},'inputs':{'Factor_Vector':vecs(24,-.5,1.5),'A_Vector':vecs(24),'B_Vector':vecs(24)}}]
 check('mix',S+'Mix',[dict(m,props=dict(m['props'],clamp_factor=h)) for m in mixes for h in (True,False)],V6,sweep=['tree'])
-check('mix rotations',S+'Mix',[{'props':{'data_type':'ROTATION'},'inputs':{'Factor_Float':ff,'A_Rotation':quats(24),'B_Rotation':quats(24)}}],V6)
+check('mix rotations',S+'Mix',[{'tree':'geometry','props':{'data_type':'ROTATION'},'inputs':{'Factor_Float':ff,'A_Rotation':quats(24),'B_Rotation':quats(24)}}],V6)
 check('mix colors',S+'Mix',[{'props':{'data_type':'RGBA','clamp_result':h},'inputs':{'Factor_Float':ff,'A_Color':cc(),'B_Color':cc()}} for h in (False,True)],(3e-6,3e-6),sweep=['blend_type','tree'])
-mr={'Value':floats(24,-1,3)+[0,1,2],'From Min':floats(24,-1,1)+[0,1,2],'From Max':floats(24,1,2)+[1,0,2],'To Min':floats(27,-2,2),'To Max':floats(27,-2,2)}
-check('map range',S+'MapRange',[{'props':{'clamp':h},'inputs':dict(mr,**({'Steps':[4.0]*20+[3,2.5,0,1,2,4,6]} if t=='STEPPED' else {}))|{},'interp':t} for t in ('LINEAR','STEPPED','SMOOTHSTEP','SMOOTHERSTEP') for h in (True,False)],V6,sweep=['tree'])
+mr={'Value':floats(24,-1,3)+[0,1],'From Min':floats(24,-1,1)+[0,1],'From Max':floats(24,1,2)+[1,0],'To Min':floats(26,-2,2),'To Max':floats(26,-2,2)}
+check('map range',S+'MapRange',[{'props':{'clamp':h},'inputs':dict(mr,**({'Steps':[4.0]*20+[3,2.5,0,1,2,4]} if t=='STEPPED' else {}))|{},'interp':t} for t in ('LINEAR','STEPPED','SMOOTHSTEP','SMOOTHERSTEP') for h in (True,False)],V6,sweep=['tree'])
 for c in C[-1]['cases']: c['props']['interpolation_type']=c.pop('interp')
+# An empty range, where the answer jumps. Every sample has the same values, because Cycles rounds what it reads from different ones, and then the ends are not equal.
+check('map range from nothing',S+'MapRange',[{'props':{'clamp':False,'interpolation_type':t},'inputs':dict({'Value':[v]*4,'From Min':[2.0]*4,'From Max':[2.0]*4,'To Min':[1.5]*4,'To Max':[.25]*4},**({'Steps':[4.0]*4} if t=='STEPPED' else {}))} for t in ('LINEAR','STEPPED','SMOOTHSTEP','SMOOTHERSTEP') for v in (2.0,3.0)],V6,sweep=['tree'])
 mv={'Vector':vecs(26,-1,3),'From_Min_FLOAT3':vecs(26,-1,1),'From_Max_FLOAT3':vecs(25,1,2)+[[0,1,2]],'To_Min_FLOAT3':vecs(26),'To_Max_FLOAT3':vecs(26)}
 check('map range of vectors',S+'MapRange',[{'props':{'clamp':h,'data_type':'FLOAT_VECTOR','interpolation_type':t},'inputs':dict(mv,**({'Steps_FLOAT3':vecs(25,1,6)+[[0,1,4]]} if t=='STEPPED' else {}))} for t in ('LINEAR','STEPPED','SMOOTHSTEP','SMOOTHERSTEP') for h in (True,False)],V6,sweep=['tree'])
 check('clamp',S+'Clamp',[{'inputs':{'Value':floats(24),'Min':floats(24,-2,1),'Max':floats(24,-1,2)}}],V6,sweep=['clamp_type','tree'])
