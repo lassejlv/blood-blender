@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The OpenEXR files Blender writes: single images, layers with passes and views, render results.
+// Ported from Blender 5.3.1: source/blender/imbuf/intern/openexr/openexr_api.cpp and
+// source/blender/blenkernel/intern/image_save.cc (BKE_image_render_write_exr).
+
+namespace pixels.exr
+
+/// ACES 2065-1, from ampas/aces_container.
+const ACES: Chromaticities = Chromaticities {
+    red: [0.7347, 0.2653],
+    green: [0.0, 1.0],
+    blue: [0.0001, -0.077],
+    white: [0.32168, 0.33767],
+}
+
+const HALF_MAX: f32 = 65504.0
+
+/// What Blender's colour configuration knows of the space the pixels are in.
+@derive(Eq)
+pub struct ColorSpace {
+    pub interop_id: str = ""
+    /// The space is ACES 2065-1.
+    pub aces: bool = false
+    /// The values are not colours. They are never written as halves, nor by a lossy codec when each
+    /// pass has a part of its own.
+    pub data: bool = false
+}
+
+/// The settings Blender takes from its output properties.
+@derive(Eq)
+pub struct SaveOptions {
+    pub codec: Compression = .Zip
+    /// 0 to 100, for DWAA and DWAB: 90 gives the level 45 that OpenEXR takes by default.
+    pub quality: i32 = 90
+    pub half: bool = false
+    /// Pixels a metre. Left out of the file when it is 0.
+    pub ppm: [f64; 2]
+    /// What the attribute `Software` says after "Blender ".
+    pub version: str = "5.3.1"
+    /// String attributes. The ones Blender sets itself are skipped.
+    pub metadata: Vec<(str, str)>
+}
+
+pub fn SaveOptions.new(codec: Compression) -> SaveOptions { SaveOptions { codec, ppm: [0.0, 0.0], metadata: [] } }
+
+/// Blender's quality as the level DWA takes.
+pub fn dwa_level(quality: i32) -> f32 { ((std.num.clamp(quality, 0, 100) - 100) * 45 / -10).to_f32() }
+
+/// The largest value to write as a half. DWA overshoots, so that infinity needs a margin.
+priv fn half_limit(o: SaveOptions) -> f32 {
+    if !(o.codec is .Dwaa | .Dwab) { return HALF_MAX }
+    let level = dwa_level(o.quality)
+    HALF_MAX - (if level <= 50.0 { 2048.0 + 32.0 * level } else { 3624.0 + 128.0 * (level - 50.0) })
+}
+
+/// Every `step`th float from `from` as a half, between `-limit` and `limit`. NaN becomes 0.
+pub fn halves_of(src: [f32], from: u64, step: u64, limit: f32, mut out: [u16]) {
+    for i in 0..out.len() {
+        let v = src[from + i * step]
+        if v != v { v = 0.0 }
+        out[i] = half_of(std.f32.min(std.f32.max(v, -limit), limit))
+    }
+}
+
+/// Component `c` of the image, top row first.
+priv fn plane_of(b: pixels.Buffer, c: u64, half: bool, limit: f32) -> Samples needs { std.tasks.Tasks } {
+    let n = b.w * b.h
+    if n == 0 { return if half { Samples.Half([]) } else { Samples.Float([]) } }
+    let rows = std.num.max(1, 32768 / b.w)
+    if half {
+        let out: Vec<u16> = Vec.filled(n, 0)
+        std.tasks.par_for_chunks_mut(mut out, rows * b.w, { i, mut part => half_rows(b, c, i * rows, limit, mut part) })
+        return .Half(move out)
+    }
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, rows * b.w, { i, mut part => float_rows(b, c, i * rows, mut part) })
+    .Float(move out)
+}
+
+priv fn half_rows(b: pixels.Buffer, c: u64, first: u64, limit: f32, mut out: [u16]) {
+    for r in 0..out.len() / b.w {
+        let from: [f32] = b.row(b.h - 1 - first - r)
+        for x in 0..b.w {
+            let v = from[x * b.channels + c]
+            if v != v { v = 0.0 }
+            out[r * b.w + x] = half_of(std.f32.min(std.f32.max(v, -limit), limit))
+        }
+    }
+}
+
+priv fn float_rows(b: pixels.Buffer, c: u64, first: u64, mut out: [f32]) {
+    for r in 0..out.len() / b.w {
+        let from: [f32] = b.row(b.h - 1 - first - r)
+        for x in 0..b.w { out[r * b.w + x] = from[x * b.channels + c] }
+    }
+}
+
+priv fn skip_metadata(name: str, multilayer: bool) -> bool {
+    match name {
+        "compression" | "colorInteropID" | "Software" | "BlenderMultiChannel" | "type" => true,
+        "name" | "view" => multilayer,
+        // OpenEXR refuses a string there, and Blender then writes nothing at all.
+        _ => is_required(name) || name.is_empty(),
+    }
+}
+
+priv fn set_common(mut h: Header, o: SaveOptions) {
+    if o.ppm[0] > 0.0 && o.ppm[1] > 0.0 {
+        h.set("xDensity", .Float((o.ppm[0] * 0.0254).to_f32()))
+        h.pixel_aspect_ratio = (o.ppm[1] / o.ppm[0]).to_f32()
+    }
+}
+
+priv fn set_metadata(mut h: Header, o: SaveOptions, multilayer: bool) {
+    h.set("Software", .String("Blender ${o.version}"))
+    for m in o.metadata {
+        if !m.1.is_empty() && !skip_metadata(m.0, multilayer) { h.set(m.0, .String(m.1.clone())) }
+    }
+}
+
+priv fn set_color(mut h: Header, c: ColorSpace) {
+    if c.aces {
+        h.set("chromaticities", .Chromaticities(ACES))
+        h.set("adoptedNeutral", .V2f(ACES.white))
+    }
+    if !c.interop_id.is_empty() { h.set("colorInteropID", .String(c.interop_id.clone())) }
+}
+
+/// An image as Blender's "OpenEXR" format saves it: RGB, and A when `alpha` and the image has it.
+pub fn write_image(b: pixels.Buffer, alpha: bool, color: ColorSpace, o: SaveOptions) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Error }
+{
+    let kind: PixelType = if o.half { .Half } else { .Float }
+    let names: Vec<str> = ["R", "G", "B"]
+    if alpha && b.channels >= 4 { names.push("A") }
+    let channels: Vec<Channel> = [Channel { name: n.clone(), kind } for n in names]
+    let h = Header.new(b.w, b.h, move channels, o.codec)
+    set_metadata(mut h, o, false)
+    set_common(mut h, o)
+    set_color(mut h, color)
+    let planes: Vec<Samples> = []
+    for c in 0..names.len() { planes.push(plane_of(b, if c < b.channels { c } else { 0 }, o.half, half_limit(o))) }
+    let level = Level { w: b.w, h: b.h, planes: move planes, counts: [] }
+    let f = File { parts: [Part { header: move h, levels: [move level] }] }
+    encode(f, EncodeOptions { dwa_level: dwa_level(o.quality) })?
+}
+
+/// An sRGB image of 8 bits a component, RGBA with the bottom row first, as halves in linear light.
+pub fn write_byte_image(w: u64, h: u64, rgba: [u8], alpha: bool, color: ColorSpace, o: SaveOptions) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Error }
+{
+    if rgba.len() != w * h * 4 { fail .Invalid("the image needs four bytes a pixel") }
+    let linear: [f32; 256] = [0.0; 256]
+    for i in 0..256u64 {
+        let v = i.to_f32() * (1.0f32 / 255.0)
+        linear[i] = if v < 0.04045 {
+            v * (1.0f32 / 12.92)
+        } else {
+            std.f64.pow(((v + 0.055) * (1.0f32 / 1.055)).to_f64(), 2.4).to_f32()
+        }
+    }
+    let data: Vec<f32> = Vec.with_capacity(rgba.len())
+    for i in 0..rgba.len() { data.push(if i % 4 == 3 { rgba[i].to_f32() / 255.0 } else { linear[rgba[i].to_u64()] }) }
+    write_image(pixels.Buffer.from_data(w, h, 4, move data), alpha, color, SaveOptions { half: true, ..o.clone() })?
+}
+
+/// Channels to write under one name, such as `ViewLayer.Combined`. `channels` has a letter for each
+/// component of `pixels` that is written.
+@derive(Eq)
+pub struct SavePass {
+    pub name: str
+    pub channels: str
+    pub view: str = ""
+    pub color: ColorSpace
+    pub half: bool = false
+    pub pixels: pixels.Buffer
+}
+
+/// Passes as Blender's multilayer format writes them. `views` names the views when there are
+/// several. With `multipart` each pass of each view gets a part of its own, else the views are in
+/// the channel names.
+pub fn write_passes(passes: Vec<SavePass>, views: Vec<str>, multipart: bool, o: SaveOptions) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Error }
+{
+    if passes.is_empty() { fail .Invalid("a file needs a pass") }
+    let w = passes[0].pixels.w
+    let h = passes[0].pixels.h
+    let named = false
+    for p in passes {
+        if p.pixels.w != w || p.pixels.h != h || p.channels.is_empty() || p.channels.len() > p.pixels.channels {
+            fail .Invalid("the pass ${p.name} has another size or fewer channels than it names")
+        }
+        if !p.name.is_empty() { named = true }
+    }
+    let parts: Vec<Part> = []
+    let limit = half_limit(o)
+    let last: str = ""
+    for p in passes {
+        let part_name: str = ""
+        let prefix = p.name.clone()
+        if !p.view.is_empty() {
+            let joined = if multipart { "-" } else { "." }
+            let with_view = if p.name.is_empty() { p.view.clone() } else { "${p.name}$joined${p.view}" }
+            if multipart { part_name = with_view.clone() } else { prefix = move with_view }
+        } else if multipart {
+            part_name = p.name.clone()
+        }
+        if parts.is_empty() || last != part_name {
+            let head = Header.new(w, h, [], o.codec)
+            set_common(mut head, o)
+            if !multipart {
+                let which: u64 = 0
+                for i in 0..passes.len() {
+                    if !passes[i].color.data {
+                        which = i
+                        break
+                    }
+                }
+                set_color(mut head, passes[which].color)
+            }
+            if parts.is_empty() {
+                set_metadata(mut head, o, true)
+                if named { head.set("BlenderMultiChannel", .String("Blender V2.55.1 and newer")) }
+                if !multipart && !views.is_empty() && !views[0].is_empty() { head.set("multiView", .StringVector(views.clone())) }
+            }
+            if multipart {
+                head.set("name", .String(part_name.clone()))
+                if !p.view.is_empty() { head.set("view", .String(p.view.clone())) }
+                head.set("type", .String("scanlineimage"))
+                head.set("chunkCount", .Int(((h + o.codec.lines() - 1) / o.codec.lines()).to_i32()))
+                set_color(mut head, p.color)
+                if p.color.data && o.codec is .Dwaa | .Dwab {
+                    head.compression = .Zip
+                    head.set("chunkCount", .Int(((h + 15) / 16).to_i32()))
+                }
+            }
+            parts.push(Part { header: move head, levels: [Level { w, h, planes: [], counts: [] }] })
+            last = move part_name
+        }
+        let half = p.half && !p.color.data
+        let at = parts.len() - 1
+        for c in 0..p.channels.len() {
+            let letter = p.channels[c..c + 1].clone()
+            let name = if prefix.is_empty() { move letter } else { "$prefix.$letter" }
+            let kind: PixelType = if half { .Half } else { .Float }
+            let samples = plane_of(p.pixels, c, half, limit)
+            if channel_named(parts[at].header, name) is .Some(i) {
+                parts[at].header.channels[i].kind = kind
+                parts[at].levels[0].planes[i] = move samples
+            } else {
+                parts[at].header.channels.push(Channel { name: move name, kind })
+                parts[at].levels[0].planes.push(move samples)
+            }
+        }
+    }
+    encode(File { parts: move parts }, EncodeOptions { dwa_level: dwa_level(o.quality) })?
+}
+
+/// A pass of a render layer, with as many letters in `chan_id` as its pixels have channels.
+@derive(Eq)
+pub struct RenderPass { pub name: str, pub view: str = "", pub chan_id: str, pub pixels: pixels.Buffer }
+
+@derive(Eq)
+pub struct RenderLayer { pub name: str, pub passes: Vec<RenderPass> }
+
+/// What a render leaves behind: the composite of each view, RGBA, and the passes of each layer.
+@derive(Eq)
+pub struct Render {
+    pub views: Vec<str>
+    pub composite: Vec<RenderPass>
+    pub layers: Vec<RenderLayer>
+}
+
+/// The channel letters Blender takes for a colour. Only those passes are written as halves.
+pub fn is_color(chan_id: str) -> bool {
+    match chan_id { "RGB" | "RGBA" | "RA" | "BA" | "GA" | "R" | "G" | "B" | "A" => true, _ => false }
+}
+
+/// The passes of a render, named as "OpenEXR MultiLayer" names them. `color` is the space of the
+/// colour passes, `data` that of the others.
+pub fn render_passes(r: Render, half: bool, color: ColorSpace, data: ColorSpace) -> Vec<SavePass> {
+    let out: Vec<SavePass> = []
+    for c in r.composite {
+        out.push(SavePass {
+            name: "Composite.Combined",
+            channels: "RGBA",
+            view: c.view.clone(),
+            color: color.clone(),
+            half,
+            pixels: c.pixels.clone(),
+        })
+    }
+    for l in r.layers {
+        for p in l.passes {
+            let shows = is_color(p.chan_id)
+            out.push(SavePass {
+                name: if r.layers.len() > 1 || !l.name.is_empty() { "${l.name}.${p.name}" } else { p.name.clone() },
+                channels: p.chan_id.clone(),
+                view: p.view.clone(),
+                color: if shows { color.clone() } else { data.clone() },
+                half: half && shows,
+                pixels: p.pixels.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// A whole render in one file, as Blender's "OpenEXR MultiLayer" saves it.
+pub fn write_render(r: Render, multipart: bool, color: ColorSpace, data: ColorSpace, o: SaveOptions) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Error }
+{
+    let views: Vec<str> = if r.views.len() > 1 || (r.views.len() == 1 && !r.views[0].is_empty()) { r.views.clone() } else { [] }
+    write_passes(render_passes(r, o.half, color, data), views, multipart, o)?
+}
