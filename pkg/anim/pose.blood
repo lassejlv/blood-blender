@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Evaluating a pose: channel matrices, what a bone takes from its parent, and the conversions
+//! between bone, pose and world space.
+//! Ported from blenkernel `armature.cc`, `armature_update.cc` and `object.cc` (`ob_parbone`).
+//!
+//! A rig without constraints is `pose_evaluate`. With them, for every bone from the roots on:
+//! `pose_bone_start`, solve the constraints on `pose_mat`, `pose_bone_finish`; and when the last solver that
+//! changes a bone is through, `pose_bone_done`.
+namespace anim
+
+/// `bPoseChannel.protectflag`
+pub const LOCK_LOC_X: u16 = 1
+pub const LOCK_LOC_Y: u16 = 2
+pub const LOCK_LOC_Z: u16 = 4
+pub const LOCK_ROT_X: u16 = 8
+pub const LOCK_ROT_Y: u16 = 16
+pub const LOCK_ROT_Z: u16 = 32
+pub const LOCK_SCALE_X: u16 = 64
+pub const LOCK_SCALE_Y: u16 = 128
+pub const LOCK_SCALE_Z: u16 = 256
+pub const LOCK_ROT_W: u16 = 512
+
+/// Channels for the bones of an armature, at rest: the part of `BKE_pose_rebuild` that evaluation needs.
+pub fn pose_channels(bones: [Bone]) -> Vec<PoseChannel> {
+    let r: Vec<PoseChannel> = []
+    for _ in 0..bones.len() { r.push(PoseChannel {}) }
+    pose_link_children(bones, mut r)
+    r
+}
+/// Sets `child`, the connected bone a B-Bone bends towards; the last one when there are several.
+pub fn pose_link_children(bones: [Bone], mut channels: [PoseChannel]) {
+    for i in 0..channels.len() { channels[i].child = -1 }
+    for i in 0..bones.len() {
+        if bones[i].connected && bones[i].parent >= 0 { channels[bones[i].parent.to_u64()].child = i.to_i32() }
+    }
+}
+
+// The channel matrix.
+
+/// `BKE_pchan_rot_to_mat3`
+pub fn channel_rotation(p: PoseChannel) -> [[f32; 3]; 3] {
+    if p.rotmode > 0 {
+        euler_to_m3(p.eul, p.rotmode)
+    } else if p.rotmode == ROT_AXIS_ANGLE {
+        axis_angle_to_m3(p.rot_axis, p.rot_angle)
+    } else {
+        qt_to_m3(unit_qt(p.quat))
+    }
+}
+/// `BKE_pchan_rot_to_quat`
+pub fn channel_quaternion(p: PoseChannel) -> [f32; 4] {
+    if p.rotmode > 0 {
+        euler_to_qt(p.eul, p.rotmode)
+    } else if p.rotmode == ROT_AXIS_ANGLE {
+        axis_angle_to_qt(p.rot_axis, p.rot_angle)
+    } else {
+        unit_qt(p.quat)
+    }
+}
+/// `BKE_pchan_to_mat4`: location, rotation and scale as a matrix. A connected bone has no location.
+pub fn channel_matrix(p: PoseChannel, connected: bool) -> [[f32; 4]; 4] {
+    let r = m4(mul_m3(channel_rotation(p), size_m3(p.scale)))
+    if !connected { set_col(mut r, 3, p.loc) }
+    r
+}
+
+// What a bone takes from its parent.
+
+/// `BoneParentTransform`: from bone space to pose space.
+@derive(Copy, Eq, Show)
+pub struct ParentTransform {
+    rotscale: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    loc: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    post_scale: [f32; 3] = [1.0, 1.0, 1.0],
+}
+
+/// The parent matrix with the scale taken out as the bone asks, and the scale to put on afterwards.
+priv fn parent_basis(bone: Bone, parent_arm: [[f32; 4]; 4], parent_pose: [[f32; 4]; 4]) -> ([[f32; 4]; 4], [f32; 3]) {
+    let one: [f32; 3] = [1.0, 1.0, 1.0]
+    let mode = bone.inherit_scale
+    let r = (parent_pose, one)
+    if bone.inherit_rotation {
+        match mode {
+            INHERIT_SCALE_NONE | INHERIT_SCALE_AVERAGE => r.0 = orthogonalize_stable(parent_pose, 1, true),
+            INHERIT_SCALE_ALIGNED => {
+                let t = orthogonalize_stable(parent_pose, 1, false)
+                r = (normalize_m4(t), size_of_m4(t))
+            },
+            INHERIT_SCALE_NONE_LEGACY => r.0 = normalize_m4(parent_pose),
+            _ => {},
+        }
+    } else {
+        r.0 = parent_arm
+        match mode {
+            INHERIT_SCALE_FULL => r.0 = rescale_m4(parent_arm, size_of_m4(parent_pose)),
+            INHERIT_SCALE_FIX_SHEAR => r.0 = rescale_m4(parent_arm, size_fix_shear(parent_pose)),
+            INHERIT_SCALE_ALIGNED => r.1 = size_fix_shear(parent_pose),
+            _ => {},
+        }
+    }
+    if mode == INHERIT_SCALE_AVERAGE {
+        let f = std.f32.cbrt(absf(det_m3(m3(parent_pose))))
+        r.0 = rescale_m4(r.0, [f, f, f])
+    }
+    r
+}
+
+/// `BKE_bone_parent_transform_calc_from_matrices` for a bone with a parent. `offset` is the bone at rest
+/// from the parent's head.
+pub fn parent_transform_from(bone: Bone, offset: [[f32; 4]; 4], parent_arm: [[f32; 4]; 4], parent_pose: [[f32; 4]; 4]) -> ParentTransform {
+    let full = bone.inherit_rotation && bone.inherit_scale == INHERIT_SCALE_FULL
+    let plain = mul_m4(parent_pose, offset)
+    let r = ParentTransform { rotscale: plain, loc: plain }
+    if !full {
+        let basis = parent_basis(bone, parent_arm, parent_pose)
+        r.rotscale = mul_m4(basis.0, offset)
+        r.post_scale = basis.1
+        if bone.inherit_scale == INHERIT_SCALE_FIX_SHEAR { r.rotscale = orthogonalize_stable(r.rotscale, 1, false) }
+    }
+    if !bone.local_location {
+        r.loc = m4(m3(parent_pose))
+        set_col(mut r.loc, 3, mul_point(parent_pose, col(offset, 3)))
+    }
+    r
+}
+/// `BKE_bone_parent_transform_calc_from_matrices` for a root.
+pub fn root_transform(bone: Bone, arm_mat: [[f32; 4]; 4]) -> ParentTransform {
+    ParentTransform { rotscale: arm_mat, loc: if bone.local_location { arm_mat } else { loc_m4(col(arm_mat, 3)) } }
+}
+/// `BKE_bone_parent_transform_calc_from_pchan`: uses the `pose_mat` of the parent, which must be up to date.
+pub fn parent_transform(bones: [Bone], channels: [PoseChannel], i: u64) -> ParentTransform {
+    if bones[i].parent < 0 { return root_transform(bones[i], bones[i].arm_mat) }
+    let p = bones[i].parent.to_u64()
+    parent_transform_from(bones[i], bone_offset_matrix(bones[i], bones[p].length), bones[p].arm_mat, channels[p].pose_mat)
+}
+@inline priv fn invert_or_zero(x: f32) -> f32 { if x != 0.0 { 1.0 / x } else { 0.0 } }
+/// `BKE_bone_parent_transform_invert`
+pub fn invert_parent_transform(t: ParentTransform) -> ParentTransform {
+    let s = t.post_scale
+    ParentTransform {
+        rotscale: invert_m4(t.rotscale), loc: invert_m4(t.loc), post_scale: [invert_or_zero(s[0]), invert_or_zero(s[1]), invert_or_zero(s[2])],
+    }
+}
+/// `BKE_bone_parent_transform_combine`
+pub fn combine_parent_transforms(a: ParentTransform, b: ParentTransform) -> ParentTransform {
+    ParentTransform { rotscale: mul_m4(a.rotscale, b.rotscale), loc: mul_m4(a.loc, b.loc), post_scale: mul3(a.post_scale, b.post_scale) }
+}
+/// `BKE_bone_parent_transform_apply`
+pub fn apply_parent_transform(t: ParentTransform, m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let r = mul_m4(t.rotscale, m)
+    set_col(mut r, 3, mul_point(t.loc, col(m, 3)))
+    rescale_m4(r, t.post_scale)
+}
+
+// Spaces.
+
+/// `BKE_armature_mat_bone_to_pose`
+pub fn bone_to_pose(bones: [Bone], channels: [PoseChannel], i: u64, m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    apply_parent_transform(parent_transform(bones, channels, i), m)
+}
+/// `BKE_armature_mat_pose_to_bone`: the channel matrix that puts the bone at `m`.
+pub fn pose_to_bone(bones: [Bone], channels: [PoseChannel], i: u64, m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    apply_parent_transform(invert_parent_transform(parent_transform(bones, channels, i)), m)
+}
+/// `BKE_armature_loc_pose_to_bone`
+pub fn pose_to_bone_point(bones: [Bone], channels: [PoseChannel], i: u64, p: [f32; 3]) -> [f32; 3] {
+    col(pose_to_bone(bones, channels, i, loc_m4(p)), 3)
+}
+/// `BKE_armature_mat_pose_to_delta`
+pub fn pose_to_delta(pose_mat: [[f32; 4]; 4], arm_mat: [[f32; 4]; 4]) -> [[f32; 4]; 4] { mul_m4(invert_m4(arm_mat), pose_mat) }
+/// `BKE_armature_mat_world_to_pose`, which multiplies in this order, and so is only the world matrix seen from
+/// the armature when one of the two has no rotation or scale. `world_to_pose_point` is right for a turned armature.
+pub fn world_to_pose(object_to_world: [[f32; 4]; 4], m: [[f32; 4]; 4]) -> [[f32; 4]; 4] { mul_m4(m, invert_m4(object_to_world)) }
+/// A place in the world as the armature object sees it.
+pub fn world_to_pose_point(object_to_world: [[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] { mul_point(invert_m4(object_to_world), p) }
+/// `ob_parbone`: the space an object parented to a bone lives in. `along` is where on the bone, 1 for the tail.
+pub fn bone_parent_space(bone: Bone, p: PoseChannel, along: f32) -> [[f32; 4]; 4] {
+    if bone.relative_parenting { return p.chan_mat }
+    let r = p.pose_mat
+    set_col(mut r, 3, add3(col(r, 3), scale3(col(r, 1), bone.length * along)))
+    r
+}
+
+// Setting a channel.
+
+/// `BKE_pchan_mat3_to_rot`: `m` is a pure rotation. `compatible` keeps an Euler near the one it has.
+pub fn set_channel_rotation(mut p: PoseChannel, m: [[f32; 3]; 3], compatible: bool) {
+    if p.rotmode == ROT_QUATERNION {
+        p.quat = unit_m3_to_qt(m)
+    } else if p.rotmode == ROT_AXIS_ANGLE {
+        let r = qt_to_axis_angle(unit_m3_to_qt(m))
+        p.rot_axis = r.0
+        p.rot_angle = r.1
+    } else {
+        p.eul = if compatible { unit_m3_to_compatible_euler(m, p.eul, p.rotmode) } else { unit_m3_to_euler(m, p.rotmode) }
+    }
+}
+/// `BKE_pchan_quat_to_rot`
+pub fn set_channel_quaternion(mut p: PoseChannel, q: [f32; 4]) {
+    if p.rotmode == ROT_QUATERNION {
+        p.quat = unit_qt(q)
+    } else if p.rotmode == ROT_AXIS_ANGLE {
+        let r = qt_to_axis_angle(q)
+        p.rot_axis = r.0
+        p.rot_angle = r.1
+    } else {
+        p.eul = qt_to_euler(q, p.rotmode)
+    }
+}
+/// `BKE_pchan_apply_mat4`: location, rotation and scale from a matrix in bone space.
+pub fn set_channel_matrix(mut p: PoseChannel, m: [[f32; 4]; 4], compatible: bool) {
+    let r = rot_size(m3(m))
+    p.loc = col(m, 3)
+    p.scale = r.1
+    set_channel_rotation(mut p, r.0, compatible)
+}
+/// Puts a bone at a matrix in armature space, as setting `PoseBone.matrix` does (`BKE_armature_mat_pose_to_bone_ex`).
+pub fn set_pose_matrix(bones: [Bone], mut channels: [PoseChannel], i: u64, m: [[f32; 4]; 4]) {
+    let local = pose_to_bone(bones, channels, i, m)
+    set_channel_matrix(mut channels[i], local, false)
+}
+
+/// `BKE_rotMode_change_values`: another rotation mode, with the rotation carried over.
+pub fn change_rotation_mode(mut p: PoseChannel, mode: i16) {
+    let old = p.rotmode
+    p.rotmode = mode
+    if mode > 0 {
+        if old == ROT_AXIS_ANGLE {
+            p.eul = qt_to_euler(axis_angle_to_qt(p.rot_axis, p.rot_angle), mode)
+        } else if old == ROT_QUATERNION {
+            p.quat = unit_qt(p.quat)
+            p.eul = qt_to_euler(p.quat, mode)
+        }
+    } else if mode == ROT_QUATERNION {
+        if old == ROT_AXIS_ANGLE { p.quat = axis_angle_to_qt(p.rot_axis, p.rot_angle) }
+        if old > 0 { p.quat = euler_to_qt(p.eul, old) }
+    } else if mode == ROT_AXIS_ANGLE {
+        if old > 0 || old == ROT_QUATERNION {
+            if old == ROT_QUATERNION { p.quat = unit_qt(p.quat) }
+            let r = qt_to_axis_angle(if old > 0 { euler_to_qt(p.eul, old) } else { p.quat })
+            p.rot_axis = r.0
+            p.rot_angle = r.1
+        }
+        let a = p.rot_axis
+        if absf(a[0] - a[1]) < FLT_EPSILON && absf(a[1] - a[2]) < FLT_EPSILON { p.rot_axis[1] = 1.0 }
+    }
+}
+
+@inline priv fn unlocked(locks: u16, flag: u16, old: f32, new: f32) -> f32 { if locks & flag == 0 { new } else { old } }
+priv fn unlocked3(locks: u16, first: u16, old: [f32; 3], new: [f32; 3]) -> [f32; 3] {
+    [unlocked(locks, first, old[0], new[0]), unlocked(locks, first * 2, old[1], new[1]), unlocked(locks, first * 4, old[2], new[2])]
+}
+/// `BKE_pchan_protected_location_set`: leaves the locked axes alone. `locks` is made of `LOCK_*`.
+pub fn set_unlocked_location(mut p: PoseChannel, locks: u16, loc: [f32; 3]) { p.loc = unlocked3(locks, LOCK_LOC_X, p.loc, loc) }
+/// `BKE_pchan_protected_scale_set`
+pub fn set_unlocked_scale(mut p: PoseChannel, locks: u16, scale: [f32; 3]) { p.scale = unlocked3(locks, LOCK_SCALE_X, p.scale, scale) }
+/// `BKE_pchan_protected_rotation_quaternion_set`
+pub fn set_unlocked_quaternion(mut p: PoseChannel, locks: u16, q: [f32; 4]) {
+    let v = unlocked3(locks, LOCK_ROT_X, [p.quat[1], p.quat[2], p.quat[3]], [q[1], q[2], q[3]])
+    p.quat = [unlocked(locks, LOCK_ROT_W, p.quat[0], q[0]), v[0], v[1], v[2]]
+}
+/// `BKE_pchan_protected_rotation_euler_set`
+pub fn set_unlocked_euler(mut p: PoseChannel, locks: u16, e: [f32; 3]) { p.eul = unlocked3(locks, LOCK_ROT_X, p.eul, e) }
+/// `BKE_pchan_protected_rotation_axisangle_set`
+pub fn set_unlocked_axis_angle(mut p: PoseChannel, locks: u16, axis: [f32; 3], angle: f32) {
+    p.rot_axis = unlocked3(locks, LOCK_ROT_X, p.rot_axis, axis)
+    p.rot_angle = unlocked(locks, LOCK_ROT_W, p.rot_angle, angle)
+}
+/// `BKE_pchan_protected_rotation_set`
+pub fn set_unlocked_rotation(mut p: PoseChannel, locks: u16, m: [[f32; 3]; 3]) {
+    if p.rotmode == ROT_QUATERNION {
+        set_unlocked_quaternion(mut p, locks, m3_to_qt(m))
+    } else if p.rotmode == ROT_AXIS_ANGLE {
+        let r = qt_to_axis_angle(m3_to_qt(m))
+        set_unlocked_axis_angle(mut p, locks, r.0, r.1)
+    } else {
+        set_unlocked_euler(mut p, locks, m3_to_compatible_euler(m, p.eul, p.rotmode))
+    }
+}
+
+// Evaluating.
+
+/// The first half of `BKE_pose_where_is_bone`: `chan_mat` from the channel, `pose_mat` from the parent. Solve
+/// the constraints on `pose_mat` next. `cyclic_offset` moves the roots (`bPose.cyclic_offset`, zero in new files).
+pub fn pose_bone_start(bones: [Bone], mut channels: [PoseChannel], i: u64, cyclic_offset: [f32; 3]) {
+    let chan = channel_matrix(channels[i], bones[i].connected)
+    let pose = bone_to_pose(bones, channels, i, chan)
+    if bones[i].parent < 0 && !bones[i].no_cyclic_offset { set_col(mut pose, 3, add3(col(pose, 3), cyclic_offset)) }
+    channels[i].chan_mat = chan
+    channels[i].pose_mat = pose
+}
+/// `BKE_pose_where_is_bone` without `do_extra`: where the parent alone puts the bone.
+pub fn pose_bone_from_parent(bones: [Bone], mut channels: [PoseChannel], i: u64, cyclic_offset: [f32; 3]) {
+    let pose = bone_to_pose(bones, channels, i, UNIT_M4)
+    if bones[i].parent < 0 && !bones[i].no_cyclic_offset { set_col(mut pose, 3, add3(col(pose, 3), cyclic_offset)) }
+    channels[i].chan_mat = UNIT_M4
+    channels[i].pose_mat = pose
+    pose_bone_finish(bones[i], mut channels[i])
+}
+/// After constraints a connected bone goes back to the place it had before them, `before`.
+pub fn pose_bone_keep_joint(bone: Bone, mut p: PoseChannel, before: [f32; 3]) {
+    if bone.connected { set_col(mut p.pose_mat, 3, before) }
+}
+/// The end of `BKE_pose_where_is_bone`: head and tail from `pose_mat` (`BKE_pose_where_is_bone_tail`).
+pub fn pose_bone_finish(bone: Bone, mut p: PoseChannel) {
+    p.pose_head = col(p.pose_mat, 3)
+    p.pose_tail = add3(p.pose_head, scale3(col(p.pose_mat, 1), bone.length))
+}
+/// `BKE_pose_bone_done`: `chan_mat` becomes the change from the rest pose, which deforms a mesh.
+pub fn pose_bone_done(bone: Bone, mut p: PoseChannel) { p.chan_mat = mul_m4(p.pose_mat, invert_m4(bone.arm_mat)) }
+
+/// Evaluates the pose of a rig without constraints. Parents come before their children.
+pub fn pose_evaluate(bones: [Bone], mut channels: [PoseChannel]) {
+    for i in 0..bones.len() {
+        pose_bone_start(bones, mut channels, i, ZERO3)
+        pose_bone_finish(bones[i], mut channels[i])
+        pose_bone_done(bones[i], mut channels[i])
+    }
+}
+/// The rest pose in the channels, as Blender shows an armature in Rest Position.
+pub fn pose_at_rest(bones: [Bone], mut channels: [PoseChannel]) {
+    for i in 0..bones.len() {
+        channels[i].pose_mat = bones[i].arm_mat
+        channels[i].pose_head = bones[i].arm_head
+        channels[i].pose_tail = bones[i].arm_tail
+        pose_bone_done(bones[i], mut channels[i])
+    }
+}
