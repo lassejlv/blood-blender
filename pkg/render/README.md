@@ -9,6 +9,8 @@ For interactive rendering use `render.Job.start(mut context, request, move image
 
 `prepare` updates the dependency graph and snapshots evaluated meshes, material slots, parenting, camera, lights and world. This is a still-frame operator. It does not yet gather motion steps, collection instances or curves from the document. Cycles options absent from the document are operator properties. Default: 16 samples, blue noise, Standard display. The working limit is 16 megapixels. `tools/document.py` builds the Blender reference for the operator test.
 
+`Render.passes` takes view-layer property names such as `use_pass_normal` and `use_pass_z`. `Job.read_pass` returns the matching bottom-up float buffer. Published `render.result.passes` uses Blender's pass names, with `channels` and base64 little-endian f32 `data` per entry. Layer sample counts can override the scene limit, be bounded by it, or be ignored. `render.swap_dimensions` swaps X and Y. The generated registry picks up both operators through `tools/wire/wire`.
+
 ## Materials
 
 `render.Library` implements `trace.Materials` with `shade` programs. Build a material with `Library.tree` for a `core.NodeTree`, or `Library.compile` for a `shade.Graph`. Add materials in shader-slot order, then assign `scene.shaders = library.shaders()`. `combined` returns scene-linear premultiplied RGBA in a `pixels.Buffer`. `display` and `png` produce straight display pixels, Standard or Raw, with exposure in stops.
