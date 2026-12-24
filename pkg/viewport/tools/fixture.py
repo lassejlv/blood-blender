@@ -2,6 +2,7 @@
 """blender -b --factory-startup -P pkg/viewport/tools/fixture.py"""
 
 from pathlib import Path
+import json
 
 import bpy
 from bpy_extras.object_utils import world_to_camera_view
@@ -72,3 +73,14 @@ test "the factory view has Blender's eye and pivot" {{
 }}
 """
 Path(__file__).resolve().parents[1].joinpath("fixture_tests.blood").write_text(out)
+
+# The background Layout keeps a saved projection that differs slightly from
+# the one obtained after a redraw. Use the actual matrix as the input on both sides.
+area = next(a for a in bpy.context.screen.areas if a.type == "VIEW_3D")
+region = next(r for r in area.regions if r.type == "WINDOW")
+clip = dict(size=[region.width, region.height], matrix=[x for c in rv.perspective_matrix.transposed() for x in c],
+            distance=rv.view_distance)
+with Path(__file__).with_name("clip_cases.jsonl").open("w") as f:
+    for box in [(100, 300, 800, 700), (350, 45, 1390, 820), (0, 0, region.width, region.height)]:
+        clip["props"] = dict(zip(("xmin", "ymin", "xmax", "ymax"), box))
+        print(json.dumps(clip), file=f)

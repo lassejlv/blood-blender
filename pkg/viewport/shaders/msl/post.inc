@@ -15,6 +15,9 @@ struct DefaultConstructible {
 struct type_2 {
     metal::float4 inner[40];
 };
+struct type_3 {
+    metal::float4 inner[6];
+};
 struct View {
     metal::float4x4 winmat;
     metal::float4x4 viewmat;
@@ -24,6 +27,7 @@ struct View {
     metal::float4 misc;
     metal::float4 clipd;
     type_2 theme;
+    type_3 planes;
 };
 struct Object {
     metal::float4x4 model;
@@ -40,7 +44,7 @@ struct Pass {
     metal::float4 c;
     metal::float4 d;
 };
-struct type_15 {
+struct type_16 {
     float inner[9];
 };
 struct Line {
@@ -55,7 +59,7 @@ struct Texel {
     Line line;
     char _pad3[8];
 };
-struct type_16 {
+struct type_17 {
     float inner[16];
 };
 struct Ends {
@@ -66,7 +70,7 @@ struct Outlined {
     metal::float4 color;
     metal::float4 line;
 };
-struct type_19 {
+struct type_20 {
     metal::float2 inner[4];
 };
 constant uint WIRE = 0u;
@@ -123,6 +127,41 @@ bool is_persp(
     return _e3 != 0.0;
 }
 
+bool clipped(
+    metal::float3 world,
+    constant View& view
+) {
+    uint i_1 = 0u;
+    float _e4 = view.clipd.w;
+    if (_e4 == 0.0) {
+        return false;
+    }
+    uint2 loop_bound = uint2(4294967295u);
+    bool loop_init = true;
+    while(true) {
+        if (metal::all(loop_bound == uint2(0u))) { break; }
+        loop_bound -= uint2(loop_bound.y == 0u, 1u);
+        if (!loop_init) {
+            uint _e25 = i_1;
+            i_1 = _e25 + 1u;
+        }
+        loop_init = false;
+        uint _e10 = i_1;
+        if (_e10 < 6u) {
+        } else {
+            break;
+        }
+        {
+            uint _e15 = i_1;
+            metal::float4 _e17 = uint(_e15) < 6 ? view.planes.inner[_e15] : DefaultConstructible();
+            if (metal::dot(_e17, metal::float4(world, 1.0)) < 0.0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 metal::float4 clip(
     metal::float4 p
 ) {
@@ -177,8 +216,8 @@ metal::float4 no_vertex(
 metal::float3 unpack_normal(
     uint v
 ) {
-    metal::int3 i_2 = metal::int3(static_cast<int>(v << 22u) >> 22u, static_cast<int>(v << 12u) >> 22u, static_cast<int>(v << 2u) >> 22u);
-    return metal::max(static_cast<metal::float3>(i_2) / metal::float3(511.0), metal::float3(-1.0));
+    metal::int3 i_3 = metal::int3(static_cast<int>(v << 22u) >> 22u, static_cast<int>(v << 12u) >> 22u, static_cast<int>(v << 2u) >> 22u);
+    return metal::max(static_cast<metal::float3>(i_3) / metal::float3(511.0), metal::float3(-1.0));
 }
 
 metal::float4 pack_line(
@@ -210,9 +249,9 @@ metal::float4 pack_line(
 }
 
 metal::float4 fullscreen(
-    uint i_1
+    uint i_2
 ) {
-    return metal::float4(static_cast<float>((i_1 & 1u) << 2u) - 1.0, static_cast<float>((i_1 & 2u) << 1u) - 1.0, 0.0, 1.0);
+    return metal::float4(static_cast<float>((i_2 & 1u) << 2u) - 1.0, static_cast<float>((i_2 & 2u) << 1u) - 1.0, 0.0, 1.0);
 }
 
 metal::int2 naga_f2i32(metal::float2 value) {
@@ -420,7 +459,7 @@ metal::uint2 naga_mod(metal::uint2 lhs, metal::uint2 rhs) {
 float dither(
     metal::float2 frag_9
 ) {
-    type_16 m = type_16 {{0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0}};
+    type_17 m = type_17 {{0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0}};
     metal::uint2 c_3 = naga_mod(naga_f2u32(frag_9), metal::uint2(4u));
     uint _e27 = (c_3.x * 4u) + c_3.y;
     float _e29 = uint(_e27) < 16 ? m.inner[_e27] : DefaultConstructible();
@@ -593,7 +632,7 @@ fragment fs_accumulateOutput fs_accumulate(
 , constant Pass& p_3 [[buffer(1)]]
 , metal::texture2d<float, metal::access::sample> color_tx [[texture(8)]]
 ) {
-    type_15 w = {};
+    type_16 w = {};
     metal::float4 sum = metal::float4(0.0);
     int x = -1;
     int y = {};
@@ -606,17 +645,17 @@ fragment fs_accumulateOutput fs_accumulate(
     float _e28 = p_3.b.z;
     float _e32 = p_3.b.w;
     float _e36 = p_3.c.x;
-    w = type_15 {{_e4, _e8, _e12, _e16, _e20, _e24, _e28, _e32, _e36}};
-    uint2 loop_bound = uint2(4294967295u);
-    bool loop_init = true;
+    w = type_16 {{_e4, _e8, _e12, _e16, _e20, _e24, _e28, _e32, _e36}};
+    uint2 loop_bound_1 = uint2(4294967295u);
+    bool loop_init_1 = true;
     while(true) {
-        if (metal::all(loop_bound == uint2(0u))) { break; }
-        loop_bound -= uint2(loop_bound.y == 0u, 1u);
-        if (!loop_init) {
+        if (metal::all(loop_bound_1 == uint2(0u))) { break; }
+        loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
+        if (!loop_init_1) {
             int _e93 = x;
             x = as_type<int>(as_type<uint>(_e93) + as_type<uint>(1));
         }
-        loop_init = false;
+        loop_init_1 = false;
         int _e44 = x;
         if (_e44 <= 1) {
         } else {
@@ -624,16 +663,16 @@ fragment fs_accumulateOutput fs_accumulate(
         }
         {
             y = -1;
-            uint2 loop_bound_1 = uint2(4294967295u);
-            bool loop_init_1 = true;
+            uint2 loop_bound_2 = uint2(4294967295u);
+            bool loop_init_2 = true;
             while(true) {
-                if (metal::all(loop_bound_1 == uint2(0u))) { break; }
-                loop_bound_1 -= uint2(loop_bound_1.y == 0u, 1u);
-                if (!loop_init_1) {
+                if (metal::all(loop_bound_2 == uint2(0u))) { break; }
+                loop_bound_2 -= uint2(loop_bound_2.y == 0u, 1u);
+                if (!loop_init_2) {
                     int _e90 = y;
                     y = as_type<int>(as_type<uint>(_e90) + as_type<uint>(1));
                 }
-                loop_init_1 = false;
+                loop_init_2 = false;
                 int _e49 = y;
                 if (_e49 <= 1) {
                 } else {
@@ -890,17 +929,17 @@ fragment fs_outlineOutput fs_outline(
     uint _e2 = id_at(_e1, view, id_tx);
     ref_id = _e2;
     at = _e1;
-    type_19 sides = type_19 {{metal::float2(1.0, 0.0), metal::float2(-1.0, 0.0), metal::float2(0.0, 1.0), metal::float2(0.0, -1.0)}};
-    uint2 loop_bound_2 = uint2(4294967295u);
-    bool loop_init_2 = true;
+    type_20 sides = type_20 {{metal::float2(1.0, 0.0), metal::float2(-1.0, 0.0), metal::float2(0.0, 1.0), metal::float2(0.0, -1.0)}};
+    uint2 loop_bound_3 = uint2(4294967295u);
+    bool loop_init_3 = true;
     while(true) {
-        if (metal::all(loop_bound_2 == uint2(0u))) { break; }
-        loop_bound_2 -= uint2(loop_bound_2.y == 0u, 1u);
-        if (!loop_init_2) {
+        if (metal::all(loop_bound_3 == uint2(0u))) { break; }
+        loop_bound_3 -= uint2(loop_bound_3.y == 0u, 1u);
+        if (!loop_init_3) {
             float _e53 = reach;
             reach = _e53 + 1.0;
         }
-        loop_init_2 = false;
+        loop_init_3 = false;
         float _e23 = reach;
         float _e27 = p_3.a.y;
         if (_e23 <= (1.0 + _e27)) {
@@ -909,16 +948,16 @@ fragment fs_outlineOutput fs_outline(
         }
         {
             k = 0u;
-            uint2 loop_bound_3 = uint2(4294967295u);
-            bool loop_init_3 = true;
+            uint2 loop_bound_4 = uint2(4294967295u);
+            bool loop_init_4 = true;
             while(true) {
-                if (metal::all(loop_bound_3 == uint2(0u))) { break; }
-                loop_bound_3 -= uint2(loop_bound_3.y == 0u, 1u);
-                if (!loop_init_3) {
+                if (metal::all(loop_bound_4 == uint2(0u))) { break; }
+                loop_bound_4 -= uint2(loop_bound_4.y == 0u, 1u);
+                if (!loop_init_4) {
                     uint _e49 = k;
                     k = _e49 + 1u;
                 }
-                loop_init_3 = false;
+                loop_init_4 = false;
                 uint _e33 = k;
                 if (_e33 < 4u) {
                 } else {
