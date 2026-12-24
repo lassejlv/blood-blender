@@ -8,6 +8,7 @@ namespace shade
 
 const SKY_WIDTH: u64 = 512
 const SKY_HEIGHT: u64 = 256
+const SKY_IMAGE: u64 = SKY_WIDTH * SKY_HEIGHT * 4
 
 @derive(Copy, Eq, Show)
 pub enum SkyType { SingleScattering, MultipleScattering, Preetham, HosekWilkie }
@@ -39,7 +40,6 @@ pub struct SkyParams {
 priv struct SkySunEnds { bottom: math.Vec3, top: math.Vec3 }
 
 /// The coefficients of the two analytic models, per channel.
-@derive(Copy)
 priv struct SkyConfig { radiance: math.Vec3, x: [f32; 9], y: [f32; 9], z: [f32; 9] }
 
 /// The sun of a sky, for a renderer that samples it on its own.
@@ -58,7 +58,8 @@ pub struct SkySun {
 /// A sky ready to be looked at from any direction.
 pub struct Sky {
     priv kind: SkyType,
-    priv sun_theta: f32 = 0.0,
+    /// sine and cosine of the sun's zenith angle
+    priv sun_sin_cos: math.Vec2 = math.Vec2.ZERO,
     priv sun_phi: f32 = 0.0,
     priv config: SkyConfig = SKY_NO_CONFIG,
     priv ends: SkySunEnds = SKY_NO_SUN,
@@ -100,8 +101,8 @@ priv fn sky_sun_angles(elevation: f32, rotation: f32) -> math.Vec2 {
 
 @inline
 priv fn sky_perez(lam: [f32; 9], cos_theta: f32, gamma: f32, cos_gamma: f32) -> f32 {
-    (1.0 + lam[0] * std.f32.exp(lam[1] / cos_theta))
-        * (1.0 + lam[2] * std.f32.exp(lam[3] * gamma) + lam[4] * cos_gamma * cos_gamma)
+    (1.0 + lam[0] * sky_exp(lam[1] / cos_theta))
+        * (1.0 + lam[2] * sky_exp(lam[3] * gamma) + lam[4] * cos_gamma * cos_gamma)
 }
 
 /// `sky_texture_precompute_preetham`
@@ -136,11 +137,11 @@ priv fn sky_preetham_state(theta: f32, t: f32) -> SkyConfig {
 /// `sky_radiance_internal` of the Hosek-Wilkie model
 @inline
 priv fn sky_hosek_radiance(c: [f32; 9], cos_theta: f32, gamma: f32, cos_gamma: f32) -> f32 {
-    let exp_m = std.f32.exp(c[4] * gamma)
+    let exp_m = sky_exp(c[4] * gamma)
     let ray_m = cos_gamma * cos_gamma
-    let mie_m = (1.0 + ray_m) / std.f32.pow(1.0 + c[8] * c[8] - 2.0 * c[8] * cos_gamma, 1.5)
+    let mie_m = (1.0 + ray_m) / sky_pow_3_2(1.0 + c[8] * c[8] - 2.0 * c[8] * cos_gamma)
     let zenith = sqrtf(cos_theta)
-    (1.0 + c[0] * std.f32.exp(c[1] / (cos_theta + 0.01)))
+    (1.0 + c[0] * sky_exp(c[1] / (cos_theta + 0.01)))
         * (c[2] + c[3] * exp_m + c[5] * ray_m + c[6] * mie_m + c[7] * zenith)
 }
 
@@ -153,33 +154,118 @@ priv fn sky_xyy_to_xyz(x: f32, y: f32, big_y: f32) -> math.Vec3 {
     )
 }
 
-/// Prepares a sky. The scattering types compute their 512 x 256 image, one task per row.
+/// What fills an image, row by row and in any order.
+priv enum SkyJob {
+    Single { sun_dir: math.Vec3, origin: math.Vec3, air: SkyAir },
+    Transmittance { air: SkyAir },
+    Multiple { sun_dir: math.Vec3, origin: math.Vec3, lut: Sky2Lut },
+}
+
+priv fn sky_job_row(job: SkyJob, mut row: [f32], y: u64) {
+    if job is .Transmittance { air } { return sky2_lut_row(mut row, y, air) }
+    for x in 0..SKY_WIDTH / 2 { sky_put_mirrored(mut row, x, sky_job_pixel(job, x, y)) }
+}
+priv fn sky_job_pixel(job: SkyJob, x: u64, y: u64) -> math.Vec3 {
+    match job {
+        .Single { sun_dir, origin, air } => sky1_pixel(x, SKY_HEIGHT / 2 + y, sun_dir, origin, air),
+        .Multiple { sun_dir, origin, lut } => sky2_pixel(x, y, lut, sun_dir, origin),
+        .Transmittance { .. } => zero3(),
+    }
+}
+/// The sky is the same on both sides of the sun, so the right half of a row mirrors the left.
+priv fn sky_put_mirrored(mut row: [f32], x: u64, c: math.Vec3) {
+    for at in [x * 4, (SKY_WIDTH - x - 1) * 4] {
+        row[at] = c.x
+        row[at + 1] = c.y
+        row[at + 2] = c.z
+    }
+}
+
+priv fn sky_fill(mut image: [f32], stride: u64, job: SkyJob) {
+    for y in 0..image.len() / stride { sky_job_row(job, mut image[y * stride..(y + 1) * stride], y) }
+}
+priv fn sky_fill_parallel(mut image: [f32], stride: u64, job: SkyJob) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut image, stride) { y, mut row => sky_job_row(job, mut row, y) }
+}
+
+/// Prepares a sky. The scattering types compute an image of 512 x 256, one task per row; the result
+/// does not depend on the number of threads.
 pub fn Sky.new(p: SkyParams) -> Sky needs { std.tasks.Tasks } {
+    let s = sky_start(p)
+    let air = SkyAir { air: p.air_density, aerosol: p.aerosol_density, ozone: p.ozone_density }
+    match p.sky_type {
+        .Preetham | .HosekWilkie => {},
+        .SingleScattering => {
+            let upper = s.image.slice_mut(SKY_IMAGE / 2, SKY_IMAGE)
+            sky_fill_parallel(mut upper, SKY_WIDTH * 4, sky_job_single(p, s.sun_elevation, air))
+            let all = s.image.slice_mut(0, SKY_IMAGE)
+            sky1_fade_down(mut all)
+        },
+        .MultipleScattering => {
+            let data: Vec<f32> = Vec.filled(SKY2_LUT_X * SKY2_LUT_Y * 4, 0.0)
+            let lut = data.slice_mut(0, SKY2_LUT_X * SKY2_LUT_Y * 4)
+            sky_fill_parallel(mut lut, SKY2_LUT_X * 4, .Transmittance { air })
+            let all = s.image.slice_mut(0, SKY_IMAGE)
+            sky_fill_parallel(mut all, SKY_WIDTH * 4, sky_job_multiple(p, s.sun_elevation, Sky2Lut { data: move data, air }))
+        },
+    }
+    s
+}
+
+/// `Sky.new` on the calling thread alone.
+pub fn Sky.new_serial(p: SkyParams) -> Sky {
+    let s = sky_start(p)
+    let air = SkyAir { air: p.air_density, aerosol: p.aerosol_density, ozone: p.ozone_density }
+    match p.sky_type {
+        .Preetham | .HosekWilkie => {},
+        .SingleScattering => {
+            let upper = s.image.slice_mut(SKY_IMAGE / 2, SKY_IMAGE)
+            sky_fill(mut upper, SKY_WIDTH * 4, sky_job_single(p, s.sun_elevation, air))
+            let all = s.image.slice_mut(0, SKY_IMAGE)
+            sky1_fade_down(mut all)
+        },
+        .MultipleScattering => {
+            let data: Vec<f32> = Vec.filled(SKY2_LUT_X * SKY2_LUT_Y * 4, 0.0)
+            let lut = data.slice_mut(0, SKY2_LUT_X * SKY2_LUT_Y * 4)
+            sky_fill(mut lut, SKY2_LUT_X * 4, .Transmittance { air })
+            let all = s.image.slice_mut(0, SKY_IMAGE)
+            sky_fill(mut all, SKY_WIDTH * 4, sky_job_multiple(p, s.sun_elevation, Sky2Lut { data: move data, air }))
+        },
+    }
+    s
+}
+
+priv fn sky_job_single(p: SkyParams, sun_elevation: f32, air: SkyAir) -> SkyJob {
+    .Single { sun_dir: sky_geo_direction(sun_elevation, 0.0), origin: sky1_origin(p.altitude), air }
+}
+priv fn sky_job_multiple(p: SkyParams, sun_elevation: f32, move lut: Sky2Lut) -> SkyJob {
+    .Multiple { sun_dir: sky2_sun_direction(sky_cos(PI_2 - sun_elevation)), origin: sky2_origin(p.altitude), lut: move lut }
+}
+
+/// Everything but the image, which is still black.
+priv fn sky_start(p: SkyParams) -> Sky {
+    let air = SkyAir { air: p.air_density, aerosol: p.aerosol_density, ozone: p.ozone_density }
     match p.sky_type {
         .Preetham => {
             let d = sky_unit(p.sun_direction)
             let theta = std.f32.acos(d.z)
-            Sky { kind: p.sky_type, sun_theta: theta, sun_phi: std.f32.atan2(d.x, d.y), config: sky_preetham_state(theta, p.turbidity) }
+            Sky { kind: p.sky_type, sun_sin_cos: v2(sky_sin(theta), sky_cos(theta)), sun_phi: std.f32.atan2(d.x, d.y), config: sky_preetham_state(theta, p.turbidity) }
         },
         .HosekWilkie => {
             let d = sky_unit(p.sun_direction)
             let theta = clampf(std.f32.acos(d.z), 0.0, PI_2)
             Sky {
                 kind: p.sky_type
-                sun_theta: theta
+                sun_sin_cos: v2(sky_sin(theta), sky_cos(theta))
                 sun_phi: std.f32.atan2(d.x, d.y)
                 config: sky_hosek_state(clampf(p.turbidity, 0.0, 10.0), p.ground_albedo, PI_2 - theta)
             }
         },
-        .SingleScattering => {
+        .SingleScattering | .MultipleScattering => {
             let a = sky_sun_angles(p.sun_elevation, p.sun_rotation)
-            let air = SkyAir { air: p.air_density, aerosol: p.aerosol_density, ozone: p.ozone_density }
-            sky_nishita(p, a, sky1_sun(a.x, sky_sun_size(p), p.altitude, air), move sky1_image(a.x, p.altitude, air))
-        },
-        .MultipleScattering => {
-            let a = sky_sun_angles(p.sun_elevation, p.sun_rotation)
-            let air = SkyAir { air: p.air_density, aerosol: p.aerosol_density, ozone: p.ozone_density }
-            sky_nishita(p, a, sky2_sun(a.x, sky_sun_size(p), p.altitude, air), move sky2_image(a.x, p.altitude, air))
+            let size = sky_sun_size(p)
+            let single = p.sky_type is .SingleScattering
+            sky_nishita(p, a, if single { sky1_sun(a.x, size, p.altitude, air) } else { sky2_sun(a.x, size, p.altitude, air) })
         },
     }
 }
@@ -192,7 +278,7 @@ priv fn sky_unit(d: math.Vec3) -> math.Vec3 {
 @inline
 priv fn sky_sun_size(p: SkyParams) -> f32 { maxf(p.sun_size, 0.0005) }
 
-priv fn sky_nishita(p: SkyParams, angles: math.Vec2, ends: SkySunEnds, move image: Vec<f32>) -> Sky {
+priv fn sky_nishita(p: SkyParams, angles: math.Vec2, ends: SkySunEnds) -> Sky {
     let theta = angles.x - PI_2
     let phi = angles.y - PI_2
     let s = sky_sin(theta)
@@ -206,7 +292,7 @@ priv fn sky_nishita(p: SkyParams, angles: math.Vec2, ends: SkySunEnds, move imag
         sun_rotation: angles.y
         earth_angle: -sky2_earth_intersection_angle(p.altitude)
         sun_dir: v3(s * sky_cos(phi), s * sky_sin(phi), sky_cos(theta))
-        image: move image
+        image: Vec.filled(SKY_IMAGE, 0.0)
     }
 }
 
@@ -230,8 +316,7 @@ priv fn sky_eval(s: Sky, dir: math.Vec3, with_sun: bool) -> math.Vec3 {
 priv fn sky_eval_analytic(s: Sky, dir: math.Vec3) -> math.Vec3 {
     let theta = safe_acosf(dir.z)
     let phi = -std.f32.atan2(dir.y, dir.x) + PI_2
-    let cos_psi = std.f32.sin(theta) * std.f32.sin(s.sun_theta) * std.f32.cos(s.sun_phi - phi)
-        + std.f32.cos(theta) * std.f32.cos(s.sun_theta)
+    let cos_psi = std.f32.sin(theta) * s.sun_sin_cos.x * std.f32.cos(s.sun_phi - phi) + std.f32.cos(theta) * s.sun_sin_cos.y
     let gamma = safe_acosf(cos_psi)
     let cos_theta = std.f32.cos(minf(theta, PI_2 - 0.001))
     let cos_gamma = std.f32.cos(gamma)
@@ -263,28 +348,41 @@ priv fn sky_eval_nishita(s: Sky, dir: math.Vec3, with_sun: bool) -> math.Vec3 {
             xyz = mix3(s.ends.bottom, s.ends.top, y).scale(s.sun_intensity).scale(limb)
         }
     }
-    let x = fractf((-azimuth - PI_2 + s.sun_rotation) * INV_2PI)
-    let y = std.f32.copysign(sqrtf(fabsf(elevation) * 0.6366197723675814), elevation) * 0.5 + 0.5
-    sky_xyz_to_rgb(xyz.add(sky_image_at(s.image, x, y)))
+    sky_xyz_to_rgb(xyz.add(sky_image_at(s.image, sky_texel(azimuth, elevation, s.sun_rotation))))
 }
 
-/// Bilinear interpolation, extended past the edges: `ImageInterpolator::interp_linear`.
+/// The four pixels around a direction and where it lies between them.
+@derive(Copy)
+priv struct SkyTexel { x0: u64, x1: u64, y0: u64, y1: u64, tx: f32, ty: f32 }
+
+/// The image has more rows towards the horizon.
 @inline
-priv fn sky_image_at(image: [f32], u: f32, v: f32) -> math.Vec3 {
+priv fn sky_texel(azimuth: f32, elevation: f32, sun_rotation: f32) -> SkyTexel {
+    let u = fractf((-azimuth - PI_2 + sun_rotation) * INV_2PI)
+    let v = std.f32.copysign(sqrtf(fabsf(elevation) * 0.6366197723675814), elevation) * 0.5 + 0.5
     let x = u * SKY_WIDTH.to_f32() - 0.5
     let y = v * SKY_HEIGHT.to_f32() - 0.5
     let ix = x.to_i32() - (if x < 0.0 { 1i32 } else { 0i32 })
     let iy = y.to_i32() - (if y < 0.0 { 1i32 } else { 0i32 })
-    let tx = x - ix.to_f32()
-    let ty = y - iy.to_f32()
-    let x0 = clampi(ix, 0, 511).to_u32().to_u64()
-    let x1 = clampi(ix + 1, 0, 511).to_u32().to_u64()
-    let y0 = clampi(iy, 0, 255).to_u32().to_u64() * SKY_WIDTH
-    let y1 = clampi(iy + 1, 0, 255).to_u32().to_u64() * SKY_WIDTH
-    let c = std.simd.f32x4.splat((1.0 - ty) * (1.0 - tx)) * std.simd.f32x4.load_slice(image, (y0 + x0) * 4)
-        + std.simd.f32x4.splat((1.0 - ty) * tx) * std.simd.f32x4.load_slice(image, (y0 + x1) * 4)
-        + std.simd.f32x4.splat(ty * (1.0 - tx)) * std.simd.f32x4.load_slice(image, (y1 + x0) * 4)
-        + std.simd.f32x4.splat(ty * tx) * std.simd.f32x4.load_slice(image, (y1 + x1) * 4)
+    SkyTexel {
+        x0: clampi(ix, 0, 511).to_u32().to_u64()
+        x1: clampi(ix + 1, 0, 511).to_u32().to_u64()
+        y0: clampi(iy, 0, 255).to_u32().to_u64()
+        y1: clampi(iy + 1, 0, 255).to_u32().to_u64()
+        tx: x - ix.to_f32()
+        ty: y - iy.to_f32()
+    }
+}
+
+/// Bilinear interpolation, extended past the edges: `ImageInterpolator::interp_linear`.
+@inline
+priv fn sky_image_at(image: [f32], t: SkyTexel) -> math.Vec3 {
+    let row0 = t.y0 * SKY_WIDTH
+    let row1 = t.y1 * SKY_WIDTH
+    let c = std.simd.f32x4.splat((1.0 - t.ty) * (1.0 - t.tx)) * std.simd.f32x4.load_slice(image, (row0 + t.x0) * 4)
+        + std.simd.f32x4.splat((1.0 - t.ty) * t.tx) * std.simd.f32x4.load_slice(image, (row0 + t.x1) * 4)
+        + std.simd.f32x4.splat(t.ty * (1.0 - t.tx)) * std.simd.f32x4.load_slice(image, (row1 + t.x0) * 4)
+        + std.simd.f32x4.splat(t.ty * t.tx) * std.simd.f32x4.load_slice(image, (row1 + t.x1) * 4)
     v3(c.lane(0), c.lane(1), c.lane(2))
 }
 
