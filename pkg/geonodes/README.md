@@ -58,6 +58,10 @@ Two things that surprise:
 {"driver": "./../geonodes_check/oracle.py:tree", "feature": "node.GeometryNodeGroup"}
 ```
 
+## Not here yet
+
+Repeat, simulation, for-each and closure zones: `tree.blood` finds them, but nothing runs them. Lists, bundles and closures have a place in `SocketValue` and no nodes. Curve normals are zero, and joining, domain changes and type conversions have no checks against Blender of their own yet.
+
 ## What is here
 
 | File | From |
