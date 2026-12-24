@@ -83,6 +83,10 @@ def handles(n, r):
 
 
 write(w, "poly", variants("POLY"), True)
+write(w, "large_tilt", [
+    dict(type="POLY", points=spread(90, 8), normal_mode=0,
+         tilt=[120, -127.125, 1e8, -1e12, 1e18, -1e25, 1e30, -3e38]),
+])
 write(w, "catmull", variants("CATMULL_ROM"), True)
 write(w, "bezier_mixed", variants("BEZIER", handles) + variants("BEZIER", handles), True)
 write(w, "bezier_auto", variants("BEZIER", lambda n, r: dict(tl=[1] * n, tr=[1] * n)))
