@@ -36,6 +36,15 @@ def build():
 
 def setting_scene(s, key):
     lamp = next(o for o in s.objects if o.type == "LIGHT")
+    if key in {"op.render.shutter_curve_preset", "setting.render.motion_blur_position", "setting.render.motion_blur_shutter", "setting.layer.use_motion_blur",
+               "setting.cycles_object.motion_steps", "setting.cycles_object.use_motion_blur", "setting.render.frame_map_old", "setting.render.frame_map_new"}:
+        cube = s.objects["Cube"]
+        for frame, x_pos in ((1, -0.71), (3, 0.71)):
+            cube.location.x = x_pos
+            cube.keyframe_insert("location", index=0, frame=frame)
+        s.render.use_motion_blur = "frame_map" not in key
+        s.render.motion_blur_shutter = 1.5
+        s.frame_set(2)
     if key in {"node.ShaderNodeOutputAOV", "setting.layer.active_aov_index"}:
         layer = s.view_layers[0]
         for name, kind in (("Tint", "COLOR"), ("Gain", "VALUE")):
@@ -125,6 +134,13 @@ def variant(s, case):
     if key.startswith("setting.render."):
         prop = key.split(".")[-1]
         setattr(s.render, prop, case["props"][prop])
+        if prop in {"frame_map_new", "frame_map_old"}:
+            s.frame_set(2)
+    if key.startswith("setting.cycles_object."):
+        prop = key.split(".")[-1]
+        setattr(cube.cycles, prop, case["props"][prop])
+    if key == "setting.layer.use_motion_blur":
+        s.view_layers[0].use_motion_blur = case["props"]["use_motion_blur"]
     if key.startswith(("setting.cycles_light.", "setting.cycles_world.", "setting.cycles.")):
         group, prop = key.split(".")[1:]
         target = {"cycles": s, "cycles_light": lamp.data, "cycles_world": s.world}[group]
@@ -158,6 +174,8 @@ def variant(s, case):
         s.cycles.use_layer_samples = case["props"]["use_layer_samples"]
     if key == "op.render.swap_dimensions":
         bpy.ops.render.swap_dimensions()
+    if key == "op.render.shutter_curve_preset":
+        bpy.ops.render.shutter_curve_preset(shape=case["props"]["shape"])
     if key == "setting.layer.use_pass_object_index":
         cube.pass_index = 17
     if key == "setting.layer.use_pass_material_index":
@@ -209,6 +227,10 @@ def check(case, writer):
             a = a[:, :, 1::2]
         result[n] = items.image(a.ravel().tolist(), a.shape[1], a.shape[0], a.shape[2], writer)
     changed = any(not np.array_equal(before.get(n), a) for n, a in passes.items())
+    if key == "op.render.shutter_curve_preset":
+        curve = s.render.motion_blur_shutter_curve
+        curve.update()
+        result["Shutter"] = items.values([curve.evaluate(curve.curves[0], i / 256) for i in range(257)], writer)
     return {"out": result, "changed": changed}
 
 
