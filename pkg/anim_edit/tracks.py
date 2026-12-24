@@ -6,10 +6,14 @@ import items
 
 
 def prepare(case):
-    obj = drivers.add_object("Subject", None)
+    obj = drivers.add_object("Subject", bpy.data.speakers.new("Receiver") if case.get("speaker") else None)
     bpy.context.view_layer.objects.active = obj
     obj.select_set(True)
     ad = obj.animation_data_create()
+    if case.get("speaker"):
+        ad.nla_tracks.new().select = True
+        bpy.context.scene.frame_set(5)
+        return obj
     for i, name in enumerate(("Base", "Jump")):
         a = bpy.data.actions.new(name)
         ad.action = a
@@ -24,6 +28,12 @@ def prepare(case):
             track.name = "B" if i else "A"
         strip = track.strips.new(name, 1 + 12 * i, a)
         strip.action_slot = a.slots[0]
+        if case.get("shared") and i == 1:
+            strip.action = bpy.data.actions["Base"]
+            strip.action_slot = strip.action.slots[0]
+        if case.get("fractional"):
+            strip.frame_end_raw += .25
+            strip.frame_start_raw += .25
         if case.get("scaled"):
             strip.scale = 1.25
         if case.get("trim"):
@@ -60,8 +70,12 @@ def status(obj):
 
 def edit(case, w):
     obj = prepare(case)
+    if case.get("fractional"):
+        bpy.context.scene.timeline_markers.clear()
+        bpy.context.scene.timeline_markers.new("Tick", frame=3)
     editor, op = case["feature"].split(".")[1:]
-    with drivers.window_override("DOPESHEET" if editor == "action" else "NLA_EDITOR"):
+    area = "VIEW_3D" if op == "bake" else "DOPESHEET" if editor == "action" else "NLA_EDITOR"
+    with drivers.window_override(area):
         if editor == "action":
             bpy.context.space_data.mode = "ACTION"
         if case.get("meta"):
@@ -69,10 +83,24 @@ def edit(case, w):
         if case.get("tweak"):
             bpy.ops.nla.tweakmode_enter()
         before = status(obj)
-        result = getattr(getattr(bpy.ops, editor), op)(**case.get("props", {}))
-        if "FINISHED" not in result:
+        props = case.get("props", {}).copy()
+        for key in ("bake_types", "channel_types"):
+            if key in props:
+                props[key] = set(props[key])
+        result = getattr(getattr(bpy.ops, editor), op)(**props)
+        if "FINISHED" not in result and not (case.get("strip_tools") and "CANCELLED" in result):
             raise ValueError(f"{op}: {result}")
         after = status(obj)
+        changed = after != before
+        if case.get("strip_tools"):
+            after[0].extend(sorted(result))
+        extra = {}
+        if op == "bake":
+            import runpy
+            from pathlib import Path
+            curves = runpy.run_path(str(Path(__file__).with_name("oracle.py")))["curves"]
+            names, points = curves(obj)
+            extra = {"channels": items.text(names), "keys": items.values([bpy.context.scene.frame_current, *points], w)}
         obj.update_tag(refresh={"OBJECT"})
         values = []
         for t in case["at"]:
@@ -80,5 +108,7 @@ def edit(case, w):
             values.append(drivers.evaluated(obj).location.x)
         if obj.animation_data.use_tweak_mode:
             bpy.ops.nla.tweakmode_exit()
-    return {"changed": after != before, "out": {
+    if case.get("fractional"):
+        bpy.context.scene.timeline_markers.clear()
+    return {"changed": changed, "out": {**extra,
         "tracks": items.text(after[0]), "settings": items.values(after[1], w), "playback": items.values(values, w)}}
