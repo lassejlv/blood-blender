@@ -195,3 +195,30 @@ def record(f, name, ob, frames, colliders=(), source=None, keep=1, digits=None):
     move = float(np.abs(out[-1] - out[0]).max())
     print(f"{name}: {len(me.vertices)} vertices, moved {move:.3f}, finite {np.isfinite(out[-1]).all()}")
     return np.array(out)
+
+
+KINDS = ["NONE", "FORCE", "VORTEX", "MAGNET", "WIND", "GUIDE", "TEXTURE", "HARMONIC", "CHARGE", "LENNARDJ", "BOID",
+         "TURBULENCE", "DRAG"]
+SHAPES = ["POINT", "PLANE", "SURFACE", "POINTS", "LINE"]
+FIELD = ["strength", "flow", "wind_factor", "size", "falloff_power", "noise"]
+
+
+def field(kind, at, turn=(0, 0, 0), **props):
+    ob = bpy.data.objects.new("field", None)
+    bpy.context.scene.collection.objects.link(ob)
+    ob.location, ob.rotation_euler = at, turn
+    bpy.context.view_layer.objects.active = ob
+    bpy.ops.object.forcefield_toggle()
+    ob.field.type = kind
+    ob.field.seed = 7
+    for k, v in props.items():
+        setattr(ob.field, k, v)
+    return ob
+
+
+def dump_fields(f, name, obs):
+    bpy.context.view_layer.update()
+    f.add(name + ".fields", "i", [[KINDS.index(o.field.type), SHAPES.index(o.field.shape), o.field.use_absorption]
+                                  for o in obs])
+    f.add(name + ".field_floats", "f", [[getattr(o.field, k) for k in FIELD] for o in obs])
+    f.add(name + ".field_matrix", "f", [matrix(o) for o in obs])

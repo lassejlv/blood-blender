@@ -129,4 +129,9 @@ reset()
 g = collider(mesh_object("globe", *ball(2, 0.35, (0.1, 0.05, -0.1))), cloth_friction=15)
 record_hair("hair_ball", 12, 30, gap=0.6, collide={"collision_quality": 3}, colliders=[g])
 
+# Gusts of wind on hair, whose vertices each have a frame of their own.
+reset()
+dump_fields(f, "hair_wind", [field("WIND", (0, -2, 0), (-1.3, 0.2, 0), strength=40, noise=10)])
+record_hair("hair_wind", 8, 25)
+
 f.save("tests/data/cloth_hair.fix")
