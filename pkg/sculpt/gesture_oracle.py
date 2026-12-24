@@ -63,7 +63,19 @@ def measure(case):
         for co in ((0, 0, 0), (1, 1, 0)):
             p = location_3d_to_region_2d(region, rv, Vector(co))
             assert (p - Vector((200 + co[0] * 200, 200 + co[1] * 200))).length < 0.001
-        props = case["props"]
+        props = case.get("props", {})
+        if case["feature"] == "op.paintcurve.draw":
+            brush = c.tool_settings.sculpt.brush
+            brush.stroke_method = "CURVE"
+            brush.use_unified_strength = False
+            brush.use_unified_size = False
+            brush.strength = 0.5
+            brush.size = 80
+            brush.spacing = case["spacing"]
+            brush.use_pressure_size = False
+            brush.use_pressure_strength = False
+            for point in case["points"]:
+                bpy.ops.paintcurve.add_point(location=point)
         if props.get("action") == "SHOW":
             bpy.ops.paint.hide_show_all(action="HIDE")
 
