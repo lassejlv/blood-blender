@@ -37,14 +37,15 @@ Not ported yet: STL, PLY, glTF, FBX, USD, SVG, BVH, Alembic.
 
 `testdata/FORMAT/make.py` runs inside Blender 5.3.1 and writes the fixtures: files Blender exported, and `testdata/dump.py` dumps of what Blender holds after an import. The tests compare text exports byte for byte and imports field by field (`check_tests.blood`), with the tolerance stated in each test. `blood test formats -k damaged --seeds 0:3000` fuzzes the readers.
 
-`testdata/bench.py` and `bench.blood` time a grid of a million quads (149 MB of OBJ), 4 cores:
+`testdata/bench.py` and `bench.blood` time a grid of a million quads, 4 cores, release build:
 
 | | Blender reads | formats reads | Blender writes | formats writes |
 |---|---|---|---|---|
-| OBJ | 970 ms | 750 ms | 570 ms | 550 ms |
+| OBJ, 149 MB | 970 ms | 580 ms | 570 ms | 600 ms |
 
 ## Where it differs from Blender
 
 - OBJ: Blender writes the mapping of a material's first image node for all its maps. This keeps each map's own.
 - OBJ: a face whose edges cross each other is cut along its own corners. Blender adds the crossing points and then drops them again.
+- Custom normals keep their full precision. Blender stores them in 16 bits, as angles against the faces around them, so they also turn when an exporter cuts the faces into triangles.
 - Above a thousand faces Blender numbers new edges by a hash that depends on the number of processors. Here they always follow the corners.

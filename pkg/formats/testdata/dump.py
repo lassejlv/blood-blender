@@ -48,6 +48,7 @@ ATTRIBUTES = {
     "FLOAT2": ("Vec2", "vector", 2, np.float32),
     "FLOAT_VECTOR": ("Vec3", "vector", 3, np.float32),
     "FLOAT_COLOR": ("Color", "color", 4, np.float32),
+    "FLOAT4": ("Color", "vector", 4, np.float32),
     "QUATERNION": ("Quat", "value", 4, np.float32),
     "INT": ("Int", "value", 1, np.int32),
     "INT8": ("Int8", "value", 1, np.int32),
