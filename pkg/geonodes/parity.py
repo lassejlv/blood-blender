@@ -103,7 +103,7 @@ cases+=cmp('RGBA',vecs(12,0,1,4)+[[.1,.2,.3,1]],vecs(12,0,1,4)+[[.1,.2,.3,0]],['
 cases+=cmp('STRING','abc','abc',OPS[4:])+cmp('STRING','abc','abd',OPS[4:])
 check('compare',F+'Compare',cases)
 cases=[]
-HAVE=['OBJECT','COLLECTION','MATERIAL']  # The kinds of data-blocks that pkg/core has.
+HAVE=['OBJECT','COLLECTION','MATERIAL','IMAGE','FONT','SOUND']
 for t in HAVE:
     for o in OPS[4:]:
         for b in 'ab': cases.append(tree([{'name':'c','type':F+'Compare','props':{'data_type':t,'operation':o},'inputs':{'A':{'data':t,'name':'a'},'B':{'data':t,'name':b}}}],[['c','Result','Group Output','R']],[['R','NodeSocketBool']]))
@@ -510,6 +510,84 @@ check('closure to list',G+'ClosureToList',[shown('INT',ci_+[N('g%d'%k,G+'ListGet
 bn,bl,bo=noise('FLOAT','v')
 check('bake',G+'Bake',[{'interface':{'in':GEO+[['At','NodeSocketInt']],'out':GEO+[['F','NodeSocketFloat']]},'nodes':bn+[N('n',G+'Bake',{'bake_items':[{'name':'Geometry','socket_type':'GEOMETRY'},{'name':'f','socket_type':'FLOAT','attribute_domain':'POINT'}]}),N('mv',G+'SetPosition',Offset=[1,1,1]),N('s',G+'SampleIndex',{'data_type':'FLOAT','domain':'EDGE'})],
  'links':bl+[['Group Input','Geometry','n','Geometry'],bo+['n','f'],['n','Geometry','mv','Geometry'],['mv','Geometry','Group Output','Geometry'],['n','Geometry','s','Geometry'],['n','f','s','Value'],['Group Input','At','s','Index'],['s','Value','Group Output','F']],'inputs':{'Geometry':CUBE,'At':list(range(12))}}],T,driver=TREE)
+
+# Fields on their own
+ii=lambda d,g:table(g,[N('v',G+'InputIndex')],[],[(['v','Index'],'INT')],d,None,None)
+check('index',G+'InputIndex',[ii(d,ON[d]) for d in DOM],driver=TREE)
+KINDSC=shape('curve_kinds',{**crv([4,5,3,4,2]),'attributes':{'curve_type':{'type':'INT8','domain':'curve','data':[0,1,2,3,1]},'cyclic':{'type':'BOOLEAN','domain':'curve','data':[0,1,1,0,0]},'normal_mode':{'type':'INT8','domain':'curve','data':[0,1,0,1,0]},'resolution':{'type':'INT','domain':'curve','data':[4,12,5,3,2]},'tilt':{'type':'FLOAT','domain':'point','data':floats(18,-1,1)},
+ 'handle_type_left':{'type':'INT8','domain':'point','data':[0]*18},'handle_type_right':{'type':'INT8','domain':'point','data':[0]*18},'handle_left':{'type':'FLOAT_VECTOR','domain':'point','data':[x for v in vecs(18) for x in v]},'handle_right':{'type':'FLOAT_VECTOR','domain':'point','data':[x for v in vecs(18) for x in v]}}})
+nn=lambda g,d,l:table(g,[N('v',G+'InputNormal',{'legacy_corner_normals':l})],[],[(['v','Normal'],'FLOAT_VECTOR'),(['v','True Normal'],'FLOAT_VECTOR')],d,None,{'legacy_corner_normals':l})
+check('normal',G+'InputNormal',[nn(g,d,l) for g,d in ((SUZ,'POINT'),(SUZ,'FACE'),(SUZ,'EDGE'),(CUBE,'POINT'),(CUBE,'CORNER'),(CUBE,'EDGE'),(CRV,'POINT'),(CRV,'CURVE'),(KINDSC,'POINT'),(KINDSC,'CURVE'),(PEN,'POINT'),(PTS,'POINT')) for l in (False,True)],(3e-6,3e-6),driver=TREE)
+# The nodes of the tree itself
+S6=[('F','NodeSocketFloat',2.5),('I','NodeSocketInt',-7),('B','NodeSocketBool',True),('V','NodeSocketVector',[1,2,-3]),('S','NodeSocketString','letters'),('G','NodeSocketGeometry',CUBE)]
+passing={'interface':{'in':[[n,t] for n,t,_ in S6],'out':[[n,t] for n,t,_ in S6]},'inputs':{n:v for n,_,v in S6}}
+check('group input','NodeGroupInput',[dict(passing,nodes=[],links=[['Group Input',n,'Group Output',n] for n,_,_ in S6])],driver=TREE)
+check('group output','NodeGroupOutput',[dict(passing,nodes=[],links=[['Group Input',n,'Group Output',n] for n,_,_ in S6 if n!='I'])],driver=TREE)
+check('reroute','NodeReroute',[dict(passing,nodes=[N('r'+n,'NodeReroute',{'socket_idname':t}) for n,t,_ in S6]+[N('again','NodeReroute',{'socket_idname':'NodeSocketFloat'})],links=[['Group Input',n,'r'+n,'Input'] for n,_,_ in S6]+[['r'+n,'Output','Group Output',n] for n,_,_ in S6 if n!='F']+[['rF','Output','again','Input'],['again','Output','Group Output','F']])],driver=TREE)
+check('menu value',F+'InputMenu',[shown('INT',[N('m',F+'InputMenu',{'value':v}),N('k',G+'MenuSwitch',{'data_type':'INT'},A=11,B=22)],[['m','Menu','k','Menu']],[['k','Output']],{}) for v in 'AB'],driver=TREE)
+# Copies
+WITH={'POINT':(SUZ,PTS,CRV,PEN2,ALL),'EDGE':(SUZ,CUBE,CRV),'FACE':(CUBE,SUZ,PTS),'CURVE':(CRV,PEN2,KINDSC,CUBE),'INSTANCE':(INS,ALL,CUBE),'LAYER':(PEN,SUZ)}
+sel,sl,so=noise('BOOLEAN','sel',5); sel[0]['inputs']['Probability']=.7
+am=N('am',F+'RandomValue',{'data_type':'INT'},Seed=9,Min=-1,Max=3); iv,il,io=noise('INT','id',2)
+def copies(d,g,ids,amount=None):
+    dd='SPLINE' if d=='CURVE' else d; ns=[N('n',G+'DuplicateElements',{'domain':dd}),N('st',G+'StoreNamedAttribute',{'data_type':'INT','domain':d},Name='nth')]+sel; ls=sl+[so+['n','Selection'],['n','Geometry','st','Geometry'],['n','Duplicate Index','st','Value'],['st','Geometry','Group Output','Geometry']]
+    if amount is None: ns.append(am); ls.append(['am','Value','n','Amount'])
+    else: ns[0]['inputs']['Amount']=amount
+    if ids: ns+=iv+[N('si',G+'SetID')]; ls+=il+[io+['si','ID'],['Group Input','Geometry','si','Geometry'],['si','Geometry','n','Geometry']]
+    else: ls.append(['Group Input','Geometry','n','Geometry'])
+    return {'interface':{'in':GEO,'out':GEO},'nodes':ns,'links':ls,'inputs':{'Geometry':g},'props':{'domain':dd}}
+# Blender 5.3.1 can crash when a curve with ids is copied 0 times: copy_stable_id_curves reads past the end.
+check('duplicate elements',G+'DuplicateElements',[copies(d,g,i,3 if i and d=='CURVE' else None) for d,gs in WITH.items() for g in gs for i in ((False,) if g==SUZ else (False,True))]+[copies(d,gs[0],False,a) for d,gs in WITH.items() for a in (0,2) if a or d!='CURVE'],T,driver=TREE)
+MA=lambda g,*m:({**{'boxes':{'mesh':CUBE},'dots':pts(3),'lines':crv([2,3]),'drawn':{'layers':[layer('A',[3])],'attributes':{}}}[g],'materials':list(m)})
+def mats_of(k,g,count):
+    ns=[N('n',G+'GeometryMaterials',Component__Type=k),N('len',G+'ListLength',{'data_type':'MATERIAL'})]; ls=[['Group Input','Geometry','n','Geometry'],['n','Materials','len','List'],['len','Length','Group Output','L']]; out=[['L','NodeSocketInt']]
+    for i in range(count):
+        a,b,c=item('MATERIAL',['n','Materials'],i,'g%d'%i); x,y,z=probe('MATERIAL',c,'p%d'%i,'M%d'%i); ns+=a+x; ls+=b+y; out.append(z)
+    return {'interface':{'in':GEO,'out':out},'nodes':ns,'links':ls,'inputs':{'Geometry':g,'Component Type':k}}
+check('geometry materials',G+'GeometryMaterials',[mats_of(k,g,n) for k,g,n in (('Mesh',MA('boxes','b','a'),2),('Point Cloud',MA('dots','a'),1),('Curve',MA('lines','b','b','a'),3),('Grease Pencil',MA('drawn','a','b'),2),('Mesh',MA('dots','a'),0),('Mesh',CUBE,0))],driver=TREE)
+RADII=shape('named_too',crv([2,3],{'weight_a':{'type':'FLOAT','domain':'point','data':floats(5)},'other':{'type':'INT','domain':'curve','data':[4,9]},'spin':{'type':'FLOAT_VECTOR','domain':'curve','data':floats(6)}}))
+def moved(a,b,names,mode='Wildcard',ids=False,**k):
+    ns=[N('n',G+'TransferAttributes',Pattern__Mode=mode,**k)]; ls=[['Group Input','Target','n','Target'],['Group Input','Source','n','Source'],['n','Target','Group Output','Geometry'],['n','Transferred Names','Group Output','Names']]
+    if isinstance(names,str): ns[0]['inputs']['Attribute Names']=names
+    else: ns+=[N('t%d'%i,F+'InputString',{'string':s}) for i,s in enumerate(names)]+[N('l',G+'CombineList',{'data_type':'STRING','combine_list_items':[{}]*len(names)})]; ls+=[['t%d'%i,'String','l',str(i)] for i in range(len(names))]+[['l','List','n','Attribute Names']]
+    if ids:
+        ns+=[N('ix',G+'InputIndex')]
+        for i,(s,o,v) in enumerate((('Target Point ID','MULTIPLY',2),('Source Point ID','ADD',1),('Target Curve ID','SUBTRACT',1))): ns.append(N('m%d'%i,F+'IntegerMath',{'operation':o},Value_001=v)); ls+=[['ix','Index','m%d'%i,'Value'],['m%d'%i,'Value','n',s]]
+    return {'interface':{'in':[['Target','NodeSocketGeometry'],['Source','NodeSocketGeometry']],'out':GEO+[['Names','NodeSocketString']]},'nodes':ns,'links':ls,'inputs':{'Target':a,'Source':b,'Pattern Mode':mode}}
+check('transfer attributes',G+'TransferAttributes',[moved(a,b,n,m,i,**k) for a,b in ((MANY,RADII),(RADII,MANY),(KINDSC,CRV),(CUBE,SUZ),(CUBE,'fixture:grid'),(ALL,INS),(PEN,PEN2)) for n,m,i,k in ((['*'],'Wildcard',False,{}),(['weight_*','oth*','nothing'],'Wildcard',True,{}),(['weight_a','other'],'Exact',False,{}),(['weight_a'],'Exact',True,{'Exclude__Names':True}),('*','Wildcard',False,{}))],T,driver=TREE)
+
+# The modifier
+nv,lv,ov=noise('FLOAT_VECTOR','push',3); nf,lf_,of_=noise('FLOAT','val',6); nb,lb,ob_=noise('BOOLEAN','flag',7)
+def on_object(g,values,store,dom='FACE',target='PACKED'):
+    ns=[N('p',G+'SetPosition'),N('mul',F+'CombineTransform'),N('tp',F+'TransformPoint')]+nv+nf+nb; ls=lv+lf_+lb+[ov+['tp','Vector'],['Group Input','Scale','mul','Scale'],['mul','Transform','tp','Transform'],['tp','Vector','p','Offset'],['Group Input','On','p','Selection'],['Group Input','Geometry','p','Geometry'],['p','Geometry','Group Output','Geometry'],of_+['Group Output','A'],ob_+['Group Output','B'],['Group Input','Scale','Group Output','C']]
+    return {'interface':{'in':GEO+[['Scale','NodeSocketVector'],['On','NodeSocketBool']],'out':GEO+[['A','NodeSocketFloat',dom],['B','NodeSocketBool'],['C','NodeSocketVector']]},'nodes':ns,'links':ls,'geometry':g,'values':values,'store':store,'props':{'bake_target':target}}
+C.append({'name':'geometry nodes modifier','driver':'./../geonodes_check/oracle.py:modifier','feature':'modifier.NODES','tolerance':{'abs':1e-6,'rel':2e-6},'cases':[
+ on_object(SUZ,{'Scale':[1,.5,2],'On':True},{'A':'fresh','C':'scale'}),on_object(CUBE,{'Scale':[.1,.1,.1],'On':True},{'A':'on edges','B':'flag','C':'UVMap'},'EDGE','DISK'),
+ on_object(CUBE,{'Scale':[1,1,1],'On':False},{}),on_object(MANY,{'Scale':[1,2,3],'On':{'attribute':'cyclic'}},{'A':'weight_a','B':'weight_b'},'POINT'),
+ on_object(MANY,{'Scale':{'attribute':'position'},'On':True},{'A':'other','B':'cyclic'},'CURVE','DISK'),on_object(PTS,{'Scale':{'attribute':'radius'},'On':True},{'A':'radius','C':'position'},'POINT')]})
+
+pn,pl,po=noise('FLOAT_VECTOR','push',3); on,ol,oo=noise('BOOLEAN','sel',4)
+check('set position on other geometry',G+'SetPosition',[geo_node('SetPosition',g,None,pn+on,pl+ol+[po+['n','Offset'],oo+['n','Selection']]+more) for g in (CRV,KINDSC,PTS,INS,PEN,ALL) for more in ([],[po+['n','Position']])],T,driver=TREE)
+# Nodes that materials have as well, from pkg/value_nodes
+S='ShaderNode'; V6=(2e-6,4e-6)
+xa=floats(26,-3,3)+[0,1,-1,2,.5,-.5,2,-2,0,3]; xb=floats(26,-3,3)+[0,1,-1,0,.5,2,2,3,-2,0]; xc=floats(26,-2,2)+[0,1,1,0,.5,1,-1,0,2,0]
+check('math',S+'Math',[{'inputs':{'Value':xa,'Value_001':xb,'Value_002':xc}},{'inputs':{'Value':xa,'Value_001':xb,'Value_002':xc},'props':{'use_clamp':True}}],V6,sweep=['operation','tree'])
+va=vecs(24)+AX; vb=vecs(24)+AX[::-1]; vc=vecs(32)
+check('vector math',S+'VectorMath',[{'inputs':{'Vector':va,'Vector_001':vb,'Vector_002':vc,'Scale':floats(32,-1,2)}}],V6,sweep=['operation','tree'])
+ff=floats(20,-.5,1.5)+[0,1,.5,.25]; cc=lambda:[c+[1.0] for c in vecs(20,0,1)]+[[0,0,0,1],[1,1,1,1],[.5,.5,.5,1],[.2,.2,.9,1]]
+mixes=[{'props':{'data_type':'FLOAT'},'inputs':{'Factor_Float':ff,'A_Float':floats(24),'B_Float':floats(24)}},{'props':{'data_type':'VECTOR'},'inputs':{'Factor_Float':ff,'A_Vector':vecs(24),'B_Vector':vecs(24)}},{'props':{'data_type':'VECTOR','factor_mode':'NON_UNIFORM'},'inputs':{'Factor_Vector':vecs(24,-.5,1.5),'A_Vector':vecs(24),'B_Vector':vecs(24)}}]
+check('mix',S+'Mix',[dict(m,props=dict(m['props'],clamp_factor=h)) for m in mixes for h in (True,False)],V6,sweep=['tree'])
+check('mix rotations',S+'Mix',[{'tree':'geometry','props':{'data_type':'ROTATION'},'inputs':{'Factor_Float':ff,'A_Rotation':quats(24),'B_Rotation':quats(24)}}],V6)
+check('mix colors',S+'Mix',[{'props':{'data_type':'RGBA','clamp_result':h},'inputs':{'Factor_Float':ff,'A_Color':cc(),'B_Color':cc()}} for h in (False,True)],(3e-6,3e-6),sweep=['blend_type','tree'])
+mr={'Value':floats(24,-1,3)+[0,1],'From Min':floats(24,-1,1)+[0,1],'From Max':floats(24,1,2)+[1,0],'To Min':floats(26,-2,2),'To Max':floats(26,-2,2)}
+check('map range',S+'MapRange',[{'props':{'clamp':h},'inputs':dict(mr,**({'Steps':[4.0]*20+[3,2.5,0,1,2,4]} if t=='STEPPED' else {}))|{},'interp':t} for t in ('LINEAR','STEPPED','SMOOTHSTEP','SMOOTHERSTEP') for h in (True,False)],V6,sweep=['tree'])
+for c in C[-1]['cases']: c['props']['interpolation_type']=c.pop('interp')
+# An empty range, where the answer jumps. Every sample has the same values, because Cycles rounds what it reads from different ones, and then the ends are not equal.
+check('map range from nothing',S+'MapRange',[{'props':{'clamp':False,'interpolation_type':t},'inputs':dict({'Value':[v]*4,'From Min':[2.0]*4,'From Max':[2.0]*4,'To Min':[1.5]*4,'To Max':[.25]*4},**({'Steps':[4.0]*4} if t=='STEPPED' else {}))} for t in ('LINEAR','STEPPED','SMOOTHSTEP','SMOOTHERSTEP') for v in (2.0,3.0)],V6,sweep=['tree'])
+mv={'Vector':vecs(26,-1,3),'From_Min_FLOAT3':vecs(26,-1,1),'From_Max_FLOAT3':vecs(25,1,2)+[[0,1,2]],'To_Min_FLOAT3':vecs(26),'To_Max_FLOAT3':vecs(26)}
+check('map range of vectors',S+'MapRange',[{'props':{'clamp':h,'data_type':'FLOAT_VECTOR','interpolation_type':t},'inputs':dict(mv,**({'Steps_FLOAT3':vecs(25,1,6)+[[0,1,4]]} if t=='STEPPED' else {}))} for t in ('LINEAR','STEPPED','SMOOTHSTEP','SMOOTHERSTEP') for h in (True,False)],V6,sweep=['tree'])
+check('clamp',S+'Clamp',[{'inputs':{'Value':floats(24),'Min':floats(24,-2,1),'Max':floats(24,-1,2)}}],V6,sweep=['clamp_type','tree'])
+check('combine xyz',S+'CombineXYZ',[{'inputs':{'X':floats(20),'Y':floats(20),'Z':floats(20)}}],V6,sweep=['tree']); check('separate xyz',S+'SeparateXYZ',[{'inputs':{'Vector':vecs(20)}}],V6,sweep=['tree'])
 
 old=json.load(open(P)); mine={c['name'] for c in C}
 FIRST=[c for c in old['checks'] if c['name'] in ('set position','fields on their own','node group')]

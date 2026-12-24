@@ -4,15 +4,26 @@
 
 namespace core
 
+/// Rigid bodies share one simulation per scene, before parenting and modifier evaluation.
+pub struct RigidEvaluator { evaluate: fn(Doc, mut RigidEvaluation) }
+
+pub struct RigidEvaluation {
+    matrices: Map<Ptr, math.Mat4> = Map.new(),
+    state: Vec<u8> = [],
+    problem: str = "",
+}
+
 /// The evaluated state of a document. Call `update` after changing it.
 ///
 /// Nothing has to be tagged: every data-block knows the revision that last changed it. An object
 /// whose own matrix comes out as it was does not disturb its children, and one whose shape comes
 /// out of the same data and settings is left alone.
 pub struct Depsgraph {
+    rigid: RigidEvaluation = RigidEvaluation {},
     /// Everything up to this revision has been looked at.
     priv seen: u64 = 0,
-    priv frame: i32 = 0,
+    priv frame: f32 = 0.0,
+    priv actions: Vec<PlayingAction> = [],
     /// By uid, less one.
     priv objects: Vec<Evaluated> = [],
     /// Every object, after the ones it depends on.
@@ -32,6 +43,8 @@ pub struct Stats {
 }
 
 priv struct Evaluated {
+    caches: Vec<SlotCache> = [],
+    dirty: bool = false,
     alive: bool = false,
     world: math.Mat4 = math.Mat4.IDENTITY,
     /// Only when modifiers ran; without them the object shows its data.
@@ -44,6 +57,7 @@ priv struct Evaluated {
     needs: Vec<Ptr> = [],
     reads: Vec<Ptr> = [],
     parent: Ptr = Ptr.NONE,
+    constraints: ConstraintStack = ConstraintStack {},
     uses_time: bool = false,
     /// In a circle of dependencies, evaluated with what was there.
     cyclic: bool = false,
@@ -62,18 +76,26 @@ pub fn Depsgraph.new() -> Depsgraph { Depsgraph {} }
 /// Brings the evaluated state up to date with the document.
 pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
     let since = g.seen
+    let frame = if d.main.scenes.has(d.scene) { d.active_scene().time() } else { 0.0 }
+    let new_frame = frame != g.frame
+    g.frame = frame
+    let driven = evaluate_actions(mut g, mut d, new_frame)
     g.seen = d.rev
     g.stats = Stats {}
-    d.tick()
     let count = d.main.objects.slots.len()
     while g.objects.len() < count { g.objects.push(Evaluated {}) }
 
-    let frame = if d.main.scenes.has(d.scene) { d.active_scene().frame_current } else { 0 }
-    let new_frame = frame != g.frame
-    g.frame = frame
+    let previous = std.mem.replace(mut g.rigid.matrices, Map.new())
+    if types.rigid_body is .Some(evaluator) && d.main.scenes.has(d.scene) && !d.active_scene().rigidbody_world.values.is_empty() {
+        let run = evaluator.evaluate
+        g.rigid.problem = ""
+        run(d, mut g.rigid)
+    } else {
+        g.rigid = RigidEvaluation {}
+    }
 
     let sort = false
-    for i in 0..count { if g.find_needs(d, i, since) { sort = true } }
+    for i in 0..count { if g.find_needs(d, types, i, since) { sort = true } }
     if sort { g.sort(d); g.stats.sorted = true }
 
     // What became different in this update, so that whatever depends on it follows.
@@ -82,14 +104,31 @@ pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
     for at in 0..g.order.len() {
         let i = g.order[at].to_u64() - 1
         let p = Ptr { kind: .Object, uid: g.order[at] }
+        if !d.main.objects.id(p).animation_data.drivers.is_empty() { evaluate_drivers(g, mut d, p) }
         let o = d.main.objects.at(p)
         let changed = d.main.objects.slots[i].rev > since
 
         let parent = if o.parent.is_none() { 0 } else { o.parent.uid.to_u64() }
         let follow = parent > 0 && (moved[parent - 1] || o.parent_type is .Vertex | .Vertex3 && reshaped[parent - 1])
-        if changed || follow {
+        let constrained = false
+        if !o.constraints.is_empty() {
+            for n in g.objects[i].needs {
+                let j = n.uid.to_u64() - 1
+                if moved[j] || reshaped[j] || d.main.objects.rev(n) > since { constrained = true }
+                let data = d.main.objects.at(n).data
+                if d.main.has(data) && d.main.rev_of(data) > since { constrained = true }
+            }
+        }
+        if changed || follow || constrained || previous.contains(p) || g.rigid.matrices.contains(p) {
             g.stats.transforms += 1
-            let world = world_matrix(g, d, o)
+            let world = g.rigid.matrices.get_cloned(p) ?? world_matrix(g, d, o)
+            if !o.constraints.is_empty() {
+                let stack = std.mem.take(mut g.objects[i].constraints)
+                world = constrained_world(g, d, p, world, mut stack)
+                g.objects[i].constraints = move stack
+            } else if !g.objects[i].constraints.settings.is_empty() {
+                g.objects[i].constraints = ConstraintStack {}
+            }
             if world != g.objects[i].world || g.objects[i].moved_at == 0 {
                 g.objects[i].world = world
                 g.objects[i].moved_at = g.seen
@@ -99,21 +138,25 @@ pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
 
         let other = g.objects[i].reshaped_at == 0 || o.data != g.objects[i].data || changed && o.modifiers != g.objects[i].modifiers
         if d.main.meshes.has(o.data) && d.main.meshes.rev(o.data) > since { other = true }
-        if new_frame && g.objects[i].uses_time { other = true }
+        let reset = other
+        if !g.objects[i].caches.is_empty() && (moved[i] || d.main.scenes.has(d.scene) && d.main.scenes.rev(d.scene) > since && !new_frame) { other = true }
         // A modifier that looks at another object works in its own object's space.
         let looks = false
+        let has_animation_targets = !o.constraints.is_empty() || !d.main.objects.id(p).animation_data.drivers.is_empty()
         for n in g.objects[i].needs {
-            if n == o.parent && !in_modifiers(o, n) { continue }
+            if (n == o.parent || has_animation_targets && g.objects[i].caches.is_empty()) && !in_modifiers(o, n) { continue }
             looks = true
             if moved[n.uid.to_u64() - 1] || reshaped[n.uid.to_u64() - 1] { other = true }
         }
         if looks && moved[i] { other = true }
         for r in g.objects[i].reads { if d.main.has(r) && d.main.rev_of(r) > since { other = true } }
-        if other {
-            g.reshape(d, types, i, p)
+        if other || g.objects[i].dirty || new_frame && g.objects[i].uses_time {
+            g.reshape(d, types, i, p, reset || other && !new_frame)
             reshaped[i] = true
         }
     }
+    for p in driven { evaluate_drivers(g, mut d, p) }
+    d.tick()
 }
 
 priv fn in_modifiers(o: Object, p: Ptr) -> bool {
@@ -123,7 +166,7 @@ priv fn in_modifiers(o: Object, p: Ptr) -> bool {
 }
 
 /// Finds what object `i` depends on. Answers whether that, or the object being there, is new.
-priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, i: u64, since: u64) -> bool {
+priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, since: u64) -> bool {
     let alive = d.main.objects.slots[i].alive
     if !alive {
         if !g.objects[i].alive { return false }
@@ -132,12 +175,27 @@ priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, i: u64, since: u64) -> bo
     }
     let stale = !g.objects[i].alive || d.main.objects.slots[i].rev > since
     for r in g.objects[i].reads { if !d.main.has(r) || d.main.rev_of(r) > since { stale = true } }
-    if !stale { return false }
+    if !stale && g.objects[i].caches.is_empty() { return false }
     let p = Ptr { kind: .Object, uid: i.to_u32() + 1 }
     let o = d.main.objects.at(p)
     let (needs, reads): (Vec<Ptr>, Vec<Ptr>) = ([], [])
     let todo: Vec<Ptr> = []
     Rna.rna_refs(o.modifiers, mut todo)
+    for mod in o.modifiers {
+        if !mod.show_viewport { continue }
+        let .Some(kind) = types.modifier(mod.type) else { continue }
+        if kind.simulation is .Some(sim) {
+            let dependencies = sim.dependencies
+            for dep in dependencies(d, p, mod.settings) { todo.push(dep) }
+        }
+    }
+    Rna.rna_refs(o.constraints, mut todo)
+    for f in d.main.objects.id(p).animation_data.drivers {
+        if f.mute { continue }
+        for variable in f.driver.variables {
+            for t in variable.targets { if t.id.kind == .Object { todo.push(t.id) } }
+        }
+    }
     if !o.parent.is_none() { todo.push(o.parent) }
     // Node groups and collections point at objects in turn.
     while todo.try_pop() is .Some(r) {
@@ -148,6 +206,10 @@ priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, i: u64, since: u64) -> bo
         d.main.refs(r, mut todo)
     }
     let new = !g.objects[i].alive || needs != g.objects[i].needs
+    if new && !g.objects[i].caches.is_empty() {
+        g.objects[i].dirty = true
+        g.objects[i].caches.retain { slot => slot.cache.baked }
+    }
     g.objects[i].alive = true
     g.objects[i].needs = needs
     g.objects[i].reads = reads
@@ -183,10 +245,12 @@ priv fn Depsgraph.sort(mut g: Depsgraph, d: Doc) {
 }
 
 /// Runs the modifiers of an object.
-priv fn Depsgraph.reshape(mut g: Depsgraph, d: Doc, types: Types, i: u64, p: Ptr) {
+priv fn Depsgraph.reshape(mut g: Depsgraph, d: Doc, types: Types, i: u64, p: Ptr, invalidate: bool) {
     let o = d.main.objects.at(p)
     let made = false
     let geometry = GeometrySet {}
+    let old = std.mem.take(mut g.objects[i].caches)
+    let caches: Vec<SlotCache> = []
     let problems: Vec<Problem> = []
     let uses_time = false
     if o.modifiers.any({ m => m.show_viewport }) && d.main.meshes.get(o.data) is .Some(source) {
@@ -202,10 +266,16 @@ priv fn Depsgraph.reshape(mut g: Depsgraph, d: Doc, types: Types, i: u64, p: Ptr
             let time = type.uses_time
             if time(mod.settings) { uses_time = true }
             let modify = type.modify
+            if type.simulation is .Some(_) { geometry.cache = .Some(take_cache(mut old, mod, invalidate)) }
             let r: Result<(), ModifierError> = modify(mod.settings, d, g, types, p, mut geometry).clone()
+            if std.mem.take(mut geometry.cache) is .Some(cache) {
+                caches.push(SlotCache { name: mod.name.clone(), kind: mod.type.clone(), cache: move cache })
+            }
             if r is .Err(e) { problems.push(Problem { modifier: mod.name.clone(), why: e.why.clone() }) }
         }
     }
+    g.objects[i].caches = move caches
+    g.objects[i].dirty = false
     g.objects[i].has_geometry = made
     g.objects[i].geometry = geometry
     g.objects[i].problems = problems
@@ -294,7 +364,8 @@ pub fn Depsgraph.geometry(g: Depsgraph, p: Ptr) -> Option<view GeometrySet> {
 pub fn Depsgraph.problems(g: Depsgraph, p: Ptr) -> Vec<Problem> {
     let e = g.objects[p.uid.to_u64() - 1]
     let out = e.problems.clone()
-    if e.cyclic { out.push(Problem { modifier: "", why: "the object depends on itself through its parent or a modifier" }) }
+    for problem in e.constraints.problems { out.push(problem.clone()) }
+    if e.cyclic { out.push(Problem { modifier: "", why: "the object depends on itself through its parent, a modifier or a constraint" }) }
     out
 }
 

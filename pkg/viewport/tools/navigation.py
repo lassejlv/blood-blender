@@ -7,11 +7,14 @@ from mathutils import Quaternion
 
 
 def navigation(case, writer):
+    # The parity runner reuses a window. Switching its largest area to UV and
+    # back changes both the region dimensions and the saved view inverse.
+    drivers.start()
     bpy.context.preferences.view.smooth_view = 0
     with drivers.window_override():
         r = bpy.context.region
         view = bpy.context.space_data.region_3d
-        if case.get("projection") == "CAMERA":
+        if case.get("projection") == "CAMERA" or case["feature"] == "op.view3d.view_camera":
             bpy.ops.object.camera_add()
             bpy.context.scene.camera = bpy.context.object
             bpy.context.space_data.camera = bpy.context.object
@@ -20,7 +23,7 @@ def navigation(case, writer):
             settings.resolution_percentage = case.get("percentage", 100)
             bpy.context.view_layer.update()
         if "size" in case:
-            assert (r.width, r.height) == tuple(case["size"])
+            assert (r.width, r.height) == tuple(case["size"]), (r.width, r.height, case["size"])
         view.view_perspective = case.get("projection", "PERSP")
         view.view_camera_offset = case.get("offset", (0, 0))
         view.view_camera_zoom = case.get("zoom", 0)
@@ -49,6 +52,7 @@ def navigation(case, writer):
 
         before = state()
         op = getattr(bpy.ops.view3d, case["feature"].split(".")[-1])
-        assert "FINISHED" in op(**case.get("props", {}))
+        result = op(**case.get("props", {}))
+        assert "FINISHED" in result, (case["feature"], result)
         after = state()
         return {"out": {"view": items.values(after, writer)}, "changed": before != after}
