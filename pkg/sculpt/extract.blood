@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/sculpt_{mask_extract,face_set}.cc
+namespace sculpt
+
+priv fn change_boundary(mut m: core.Mesh, p: FaceSetEdit) {
+    let map = geom.build_vert_to_face_map(m.face_offsets, m.corner_verts, m.verts_num())
+    let old = take_sets(mut m)
+    let sets = old.clone()
+    for f in 0..m.faces_num() {
+        if !p.modify_hidden && bool_at(m, ".hide_poly", f) { continue }
+        if p.mode == .Shrink && old[f] != p.active_face_set { continue }
+        for v in m.face_verts(f) {
+            for other in map.span().group(v.to_u64()) {
+                let id = old[other.to_u64()]
+                if other.to_u64() == f { continue }
+                if (p.mode == .Grow) == (id == p.active_face_set) { sets[f] = id }
+            }
+        }
+    }
+    m.put(".sculpt_face_set", .Face, move sets)
+}
+
+priv fn fair_set(mut m: core.Mesh, p: FaceSetEdit) {
+    let s = Surface.build(m)
+    let active = Vec.filled(m.verts_num(), false)
+    for v in 0..m.verts_num() {
+        if s.boundary[v] || set_boundary(m, s.faces.span(), v) { continue }
+        let faces = s.faces.span().group(v)
+        if faces.is_empty() || int_at(m, ".sculpt_face_set", faces[0].to_u64()) != p.active_face_set { continue }
+        active[v] = true
+        for f in faces { if bool_at(m, ".hide_poly", f.to_u64()) { active[v] = false } }
+    }
+    let target = m.positions.clone()
+    let _ = geom.mesh_prefair_and_fair_verts(mut target, m.edges, m.face_offsets, m.corner_verts,
+        m.corner_edges, active, if p.mode == .FairPositions { 1 } else { 2 })
+    for v in 0..m.verts_num() { m.positions[v] = geom.interp3(m.positions[v], target[v], p.strength) }
+}
+
+priv fn edit_set(mut c: ops.Context, p: FaceSetEdit) -> ops.Status fails { ops.Error } {
+    let id = c.doc.main.objects.at(c.doc.active()).data
+    if c.doc.main.meshes.at(id).attribute_index(".sculpt_face_set") is .None { return .Cancelled }
+    if p.mode == .DeleteGeometry && active_multires(c.doc)? is .Some(_) { fail .Failed("Remove Multires before deleting faces") }
+    let m = c.doc.main.meshes.edit(id)
+    match p.mode {
+        .Grow | .Shrink => change_boundary(mut m[0], p),
+        .FairPositions | .FairTangency => fair_set(mut m[0], p),
+        .DeleteGeometry => {
+            let bm = bmesh.from_mesh(m[0], bmesh.SELECT_VERTEX)
+            let keep = false
+            for f in bm.faces() {
+                let selected = int_at(m[0], ".sculpt_face_set", f.at()) == p.active_face_set
+                let remove = selected && (p.modify_hidden || !f.has(bm, bmesh.HIDDEN))
+                f.put(mut bm, bmesh.TAG, remove)
+                if !remove { keep = true }
+            }
+            if !keep { fail .Failed("Cannot delete the only face set") }
+            bm.delete_with(bmesh.TAG, .Faces)
+            bm.to_mesh(mut m[0])
+        },
+    }
+    .Finished
+}
+
+priv fn selected_patch(m: core.Mesh, threshold: f32, face_set: Option<i32>, keep: bool) -> bmesh.BMesh {
+    let bm = bmesh.from_mesh(m, bmesh.SELECT_VERTEX)
+    for f in bm.faces() {
+        let selected = !f.has(bm, bmesh.HIDDEN)
+        if face_set is .Some(id) { selected = selected && int_at(m, ".sculpt_face_set", f.at()) == id }
+        else {
+            for v in m.face_verts(f.at()) {
+                if float_at(m, ".sculpt_mask", v.to_u64()) < threshold { selected = false; break }
+            }
+        }
+        f.put(mut bm, bmesh.TAG, selected != keep)
+    }
+    bm.delete_with(bmesh.TAG, .Faces)
+    bm.flag_off_all(bmesh.ALL_NOLOOP, bmesh.TAG, false)
+    bm
+}
+
+priv fn new_patch(mut doc: core.Doc, source: core.Ptr, move mesh: core.Mesh, solidify: bool) {
+    let o = doc.main.objects.at(source)
+    let object = core.Object { location: o.location, rotation_euler: o.rotation_euler }
+    if solidify {
+        object.modifiers.push(core.Modifier { name: "geometry_extract_solidify", type: "SOLIDIFY", settings: core.Bag.of(modifiers.Solidify {}) })
+    }
+    object.data = doc.main.meshes.add("Mesh", move mesh)
+    let _ = doc.add_object("Mesh", move object)
+}
+
+priv fn wrap_patch(mut m: core.Mesh, source: core.Mesh, scale: math.Vec3) {
+    let positions = [co.mul(scale) for co in source.positions]
+    let tris = geom.corner_tris_calc(positions, source.face_offsets, source.corner_verts)
+    let bvh = geom.bvhtree_from_corner_tris(positions, source.corner_verts, tris, 0.0, 2)
+    for v in mut m.positions {
+        let closest = bvh.nearest_on_corner_tris(positions, source.corner_verts, tris, v, geom.bvh_nearest_none(geom.F32_MAX))
+        if closest.index >= 0 { v = closest.co }
+    }
+}
+
+priv fn extract_mask(mut c: ops.Context, p: PaintMaskExtract, set: Option<i32>) -> ops.Status fails { ops.Error } {
+    if active_multires(c.doc)? is .Some(_) { fail .Failed("Extract from the base mesh without Multires") }
+    let source = c.doc.active()
+    let id = c.doc.main.objects.at(source).data
+    let scale = c.doc.main.objects.at(source).scale
+    let m = c.doc.main.meshes.at(id)
+    if set is .None && m.attribute_index(".sculpt_mask") is .None { return .Cancelled }
+    let bm = selected_patch(m, p.mask_threshold, set, true)
+    if bm.faces().is_empty() { return .Cancelled }
+    for v in bm.verts() { bm.v[v.at()].co = v.co(bm).mul(scale) }
+    if p.add_boundary_loop {
+        let edges = [e for e in bm.edges() if e.is_boundary(bm)]
+        let _ = bm.extrude_edge_only(edges, false, false)
+        let inside = [v for v in bm.verts() if !v.is_boundary(bm)]
+        let boundary = [v for v in bm.verts() if v.is_boundary(bm)]
+        for _ in 0..p.smooth_iterations {
+            for _ in 0..3 { mesh_clean.smooth_verts(mut bm, inside, 1.0, [true, true, true]) }
+            mesh_clean.smooth_verts(mut bm, boundary, 1.0, [true, true, true])
+        }
+    }
+    bm.deselect_all()
+    let patch = m.to_owned()
+    bm.to_mesh(mut patch)
+    patch.remove_attribute(".sculpt_face_set")
+    patch.remove_attribute(".sculpt_mask")
+    if p.apply_shrinkwrap { wrap_patch(mut patch, m, scale) }
+    let orig = c.doc.main.objects.edit(source)
+    orig[0].mode = .Object
+    new_patch(mut c.doc, source, move patch, p.add_solidify)
+    .Finished
+}
+
+priv fn sliced(m: core.Mesh, p: PaintMaskSlice, keep: bool) -> core.Mesh {
+    let bm = selected_patch(m, p.mask_threshold, .None, keep)
+    if p.fill_holes {
+        for e in bm.edges() { e.on(mut bm, bmesh.TAG) }
+        bm.edgenet()
+        bm.normals_update()
+        let fill = bm.faces_with(bmesh.TAG)
+        let _ = bm.triangulate(fill, .Beauty, .Beauty)
+        let all = bm.faces()
+        bm.recalc_face_normals(all)
+    }
+    let result = m.clone()
+    bm.to_mesh(mut result)
+    if keep { result.remove_attribute(".sculpt_mask") }
+    else if result.attribute_index(".sculpt_face_set") is .Some(_) {
+        let sets = take_sets(mut result)
+        let max: i32 = 1
+        for i in sets { max = std.num.max(max, i) }
+        for i in mut sets { if i == 0 { i = max.saturating_add(1) } }
+        result.put(".sculpt_face_set", .Face, move sets)
+    }
+    result
+}
+
+priv fn slice_mask(mut c: ops.Context, p: PaintMaskSlice) -> ops.Status fails { ops.Error } {
+    if active_multires(c.doc)? is .Some(_) { fail .Failed("Disable Multires before slicing the base mesh") }
+    let source = c.doc.active()
+    let id = c.doc.main.objects.at(source).data
+    let mesh = c.doc.main.meshes.at(id)
+    if mesh.attribute_index(".sculpt_mask") is .None { return .Cancelled }
+    let base = sliced(mesh, p, false)
+    if p.new_object {
+        let patch = sliced(mesh, p, true)
+        if patch.faces_num() == 0 { return .Cancelled }
+        new_patch(mut c.doc, source, move patch, false)
+    }
+    c.doc.main.meshes.replace(id, move base)
+    .Finished
+}
