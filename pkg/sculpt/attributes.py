@@ -84,9 +84,13 @@ def run(case, writer):
         if case.get("hidden"):
             bpy.ops.paint.hide_show_masked(action="HIDE")
         src = case.get("props", {}).get("settings_source", "OPERATOR")
+        settings, kept = None, {}
         if src != "OPERATOR":
             paint = bpy.context.tool_settings.sculpt
             settings = (paint if src == "SCENE" else paint.brush).mesh_automasking_settings
+            kept = {name: getattr(settings, name) for name in (
+                "use_automasking_boundary_edges", "use_automasking_boundary_face_sets",
+                "boundary_edges_propagation_steps", "cavity_factor", "cavity_blur_steps", "use_automasking_cavity")}
             settings.use_automasking_boundary_edges = src == "SCENE"
             settings.use_automasking_boundary_face_sets = src == "BRUSH"
             settings.boundary_edges_propagation_steps = 2
@@ -98,6 +102,9 @@ def run(case, writer):
             before["colors"] = set_colors()
         _, group, name = case["feature"].split(".")
         status = getattr(getattr(bpy.ops, group), name)(**case.get("props", {}))
+        # Tool settings outlive a case, and the next one runs in the same Blender.
+        for field, value in kept.items():
+            setattr(settings, field, value)
         if status != {"FINISHED"}:
             raise RuntimeError(str(status))
         after = snapshot(m)
