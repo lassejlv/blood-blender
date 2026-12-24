@@ -46,6 +46,9 @@ def value(v):
 
 def assign(owner, props):
     for path, v in (props or {}).items():
+        if path.startswith('["'):
+            owner[path[2:-2]] = value(v)
+            continue
         at, _, last = path.rpartition(".")
         to = owner.path_resolve(at) if at else owner
         p = to.bl_rna.properties[last]
@@ -213,6 +216,11 @@ def fields(out, w, name, owner, paths, lines):
             out["%s %s" % (name, path)] = items.values(flatten(x, []), w)
 
 
+def plain(v):
+    """A setting as text: numbers in hundred thousandths."""
+    return str(round(v * 100000)) if isinstance(v, (int, float)) else str(v)
+
+
 # The lists inside a data-block that are compared item by item, and the table of what is in an item.
 PARTS = {"Armature": [("bones", "Bone"), ("collections_all", "BoneCollection")], "MetaBall": [("elements", "MetaElement")], "Lattice": [("points", "LatticePoint")]}
 
@@ -227,6 +235,26 @@ def parts(kind, b, name, w, out, lines, table):
                 lines.append("in %s" % (x.parent.name if x.parent else ""))
             if what == "BoneCollection":
                 lines.append("in %s: %s" % (x.parent.name if x.parent else "", ", ".join(o.name for o in x.bones)))
+    if kind in {"Object", "Mesh"}:
+        for key, v in sorted(b.items()):
+            if isinstance(v, (int, float, str)):
+                lines.append("custom %s = %s, else %s" % (key, plain(v), plain(b.id_properties_ui(key).as_dict().get("default", ""))))
+    if kind == "Curves":
+        lines.append("materials = " + ", ".join(shown(m) for m in b.materials))
+        lines.append("lengths = " + " ".join(str(c.points_length) for c in b.curves))
+        for a in sorted((a for a in b.attributes if a.name[0] != "."), key=lambda a: a.name):
+            lines.append("attribute %s %s %s" % (a.name, a.data_type, a.domain))
+            if len(a.data):
+                out["%s attribute %s" % (name, a.name)] = items.values(flatten([shown(x.vector if a.data_type == "FLOAT_VECTOR" else x.value) for x in a.data], []), w)
+    if kind == "NodeTree":
+        for n in b.nodes:
+            settings = ["%s=%s" % (k, getattr(n, k)) for k in ("data_type", "domain", "mode", "operation") if hasattr(n, k)]
+            lines.append("node %s %s %s" % (n.name, n.bl_idname, " ".join(settings)))
+            out["%s node %s location" % (name, n.name)] = items.values(list(n.location), w)
+            for way in (n.inputs, n.outputs):
+                lines += ["  %s %s %s hide %d, %s" % (x.name, x.identifier, x.type, x.hide, plain(getattr(x, "default_value", ""))) for x in way if x.identifier != "__extend__"]
+        lines += ["link %s.%s to %s.%s" % (x.from_node.name, x.from_socket.identifier, x.to_node.name, x.to_socket.identifier) for x in b.links]
+        lines += ["%s %s %s, %s" % (x.in_out, x.name, x.identifier, plain(getattr(x, "default_value", ""))) for x in b.interface.items_tree]
     if kind == "PointCloud":
         lines.append("materials = " + ", ".join(shown(m) for m in b.materials))
         for a in sorted((a for a in b.attributes if a.name[0] != "."), key=lambda a: a.name):
@@ -317,6 +345,10 @@ def state(w, table):
                 for m in b.modifiers:
                     lines.append("modifier %s %s" % (m.name, m.type))
                     fields(out, w, "%s modifier %s" % (name, m.name), m, table.get("modifier " + m.type, []), lines)
+                    if m.type == "NODES" and m.node_group:
+                        for x in m.node_group.interface.items_tree:
+                            if x.in_out == "INPUT" and hasattr(x, "default_value"):
+                                lines.append("input %s = %s" % (x.identifier, plain(getattr(m.properties.inputs, x.identifier).value)))
                 for c in b.constraints:
                     lines.append("constraint %s %s" % (c.name, c.type))
                     fields(out, w, "%s constraint %s" % (name, c.name), c, table.get("constraint " + c.type, []), lines)

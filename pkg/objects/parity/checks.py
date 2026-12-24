@@ -429,6 +429,22 @@ op("object.convert", *[{"props": {"target": t, "keep_original": k}, "layer": {"s
    *[{"props": {"target": "MESH", "keep_original": k}, "before": BALLS, "set": SHAPED} for k in (False, True)], {"props": {}, "layer": {"select": []}, "refused": True}, scene="to convert")
 
 
+# --- the last of the unit ---------------------------------------------------------------------
+
+op("object.visual_geometry_to_objects", *[{"layer": {"select": s, "active": s[0]}, "set": SHAPED} for s in (
+    ["House", "Shed", "Camera"], ["Door.L", "Door.R", "Knob"], ["Line", "Fence", "Roof"], ["Tube", "Tube 2", "Strip"], ["Pieces", "Handle"], ["Shed", "Rail", "Cone"])], scene="to convert")
+op("object.visual_geometry_to_objects", *[{"layer": {"select": s, "active": s[0]}} for s in (["Dust", "Hair", "House"], ["Fog", "Lamp.L"])], name="object visual_geometry_to_objects of new kinds", scene="every mode")
+op("object.lattice_add_to_selected", *[{"props": p, "layer": {"select": s, "active": s[0]}} for s in (["House", "Door.L", "Camera"], ["Shed", "Tube"], ["Fence", "Roof"], ["Camera"]) for p in (
+    {}, {"margin": 0.5, "resolution_u": 3, "resolution_v": 1, "resolution_w": 4}, {"fit_to_selected": False, "radius": 2, "location": [1, 2, 3], "rotation": [0.1, 0.2, 0.3]}, {"add_modifiers": False})], scene="to convert")
+op("object.make_local", *[{"props": {"type": t}, "layer": MIXED} for t in ("SELECT_OBJECT", "SELECT_OBDATA", "SELECT_OBDATA_MATERIAL", "ALL")])
+AUTO = [["object.shade_auto_smooth", {"angle": 0.3}]]
+op("object.shade_auto_smooth", *[{"props": p, "layer": {"select": ["House", "Fence", "Camera", "Door.L"], "active": "House"}, "before": b} for p in ({}, {"angle": 1.0}, {"use_auto_smooth": False}) for b in ([], AUTO)], scene="linked")
+OWN = {"House": {'["weight"]': 2.5, '["count"]': 3, '["title"]': "Home"}, "Mesh/Box": {'["size"]': 0.25}, "Shed": {'["weight"]': 1.5}, "Handle": {'["count"]': 7}}
+op("object.assign_property_defaults", *[{"props": {"process_data": d}, "set": OWN, "layer": {"select": [], "active": a}} for d in (True, False) for a in ("House", "Handle")],
+   {"props": {}, "set": OWN, "before": go(("POSE", False)), "layer": {"active": "Bones"}}, {"props": {}, "before": go(("EDIT", False)), "layer": {"active": "House"}, "refused": True}, scene="every mode")
+op("scene.drop_scene_asset", {"session_uid": "#Scene/Other"}, {"props": {}, "refused": True}, scene="two scenes")
+
+
 def main():
     folder = os.path.join(HERE, "scenes")
     os.makedirs(folder, exist_ok=True)
