@@ -2,7 +2,9 @@
 
 A port of [Blender](https://www.blender.org) 5.3.1 to [Blood](https://github.com/anomalyco/blood), for Linux and macOS, with an MCP server that lets an agent do everything a person can do in the window.
 
-![The window with a cube and a selected Suzanne, the outliner, the object's transform and the timeline](.github/window.png)
+![The window: four subdivided cubes in the 3D view, and the modifiers that make them in the panel at the right](.github/pictures/modifiers.png)
+
+One cube with a Subdivision Surface and an Array modifier.
 
 ## Status
 
@@ -58,11 +60,25 @@ A feature counts as done when its result matches the real Blender 5.3.1 on the s
 
 What you can do today:
 
-- **In the window:** turn, move and zoom the view, select objects, add meshes, search all operators with F3, undo, scrub the timeline, and split, resize and switch the editors.
+- **In the window:** turn, move and zoom the view, select objects, move, rotate and scale them, add meshes, search all operators with F3, undo, scrub the timeline, and split, resize and switch the editors.
 - **From the command line, or with an agent over MCP:** all operators there are so far. They add and edit meshes, select, move and rotate, stack modifiers, and render with a port of Cycles that runs on the processor.
-- **Files:** open and save .blend files of Blender 5.0 and later. What this program has no place for stays in the file.
+- **Files:** open and save .blend files of Blender 5.0 and later, not from the window yet. What this program has no place for stays in the file.
 
 What is missing: sculpting, painting, UV editing, the node editors, playing an animation, simulations, compositing, video editing and Python scripts. For some of these the calculations are ported and wait for their operators.
+
+## Pictures
+
+| ![Two boxes, one of them with the coloured rings for rotating it](.github/pictures/rotate.png) | ![The same window with macOS window buttons](.github/pictures/mac.png) |
+|---|---|
+| Turning an object with the rotate gizmo, on Linux. | The same app on macOS. |
+
+![Two pictures of a marble ball, a golden ring and a striped ball on a chequered floor, which look the same](.github/pictures/cycles-and-blood.jpg)
+
+One scene in Blender's Cycles on the left, and in our path tracer on the right.
+
+![The word Blood inside a knot of red ribbons](.github/pictures/curves.jpg)
+
+Curves and text turned into meshes by our code. Blender rendered the picture.
 
 ## Try it
 
