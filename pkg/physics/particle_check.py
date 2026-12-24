@@ -13,7 +13,8 @@ def particles(case, w):
     ob = bpy.context.object
     for _ in range(case.get("systems", 1)):
         bpy.ops.object.particle_system_add()
-    _, module, name = case["feature"].split(".")
+    guide = case["feature"] == "force.GUIDE"
+    _, module, name = ("op.object.particle_system_add" if guide else case["feature"]).split(".")
 
     def snapshot():
         numbers = [len(ob.particle_systems)]
@@ -41,6 +42,8 @@ def particles(case, w):
     if labels:
         out["names"] = items.text(labels)
     if name == "particle_system_add" and len(ob.particle_systems) == 1:
+        if guide:
+            bpy.ops.object.effector_add(type="GUIDE")
         s = ob.particle_systems.active.settings
         s.count = 12
         s.frame_end = 1
@@ -50,4 +53,7 @@ def particles(case, w):
                 data = drivers.evaluated(ob).particle_systems[0].particles
                 out[f"positions {frame}"] = items.values([p.location[:] for p in data], w, 3)
                 out[f"velocity {frame}"] = items.values([p.velocity[:] for p in data], w, 3)
-    return {"changed": before != (numbers, labels), "out": out}
+    changed = before != (numbers, labels)
+    if guide:
+        changed = any(abs(p.velocity.x) > 0.001 for p in data)
+    return {"changed": changed, "out": out}
