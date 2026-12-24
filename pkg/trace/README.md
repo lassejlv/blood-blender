@@ -20,6 +20,7 @@ From the repository root:
 
 ```sh
 blood test -k trace.
+tools/parity/parity --from pkg/trace
 blood build trace.compare.main -o /tmp/trace
 ~/blender/blender -b --python-exit-code 3 -P pkg/trace/tools/scenes.py -- /tmp/frames point_light garden primary
 /tmp/trace /tmp/frames point_light garden primary
@@ -29,6 +30,8 @@ python3 pkg/trace/tools/show.py /tmp/frames /tmp/pair.png garden
 The last step needs NumPy. The columns are Cycles, Blood and 10× absolute difference, with sRGB display conversion. Omit the scene names in the Blender command to regenerate the small fixtures. Each `.trace` stores the scene and its 32-bit multilayer EXR passes, compressed. This is a test format for trusted inputs only.
 
 `tests/fixtures_tests.blood` compares all pixels at equal sample counts. Default absolute RGB RMS limit: 0.00002. Hair, instances and edge-sensitive scenes have separate limits (up to 0.01 for ribbons). The adaptive sample-count pass must match exactly. Tests also compare serial versus pooled execution and full frames versus progressive tiles.
+
+`parity.json` checks individual settings against a fresh Blender render, including every enabled pass. `tools/oracle.py` exports the text scenes under `inputs/` when run directly with Blender. These inputs contain no reference pixels. The live checks allow 1e-4 absolute plus 2e-5 relative error per channel for accumulated float operations, no outlying pixels, and at most 2e-5 RMS over the image.
 
 ## Limits
 
