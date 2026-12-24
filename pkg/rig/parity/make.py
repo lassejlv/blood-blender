@@ -178,6 +178,30 @@ for op in ("add_target", "remove_target", "normalize_target_weights"):
 stack("constraint.disable_keep_transform", False, [{"type": "COPY_LOCATION", "target": "Other", "influence": .5}])
 stack("constraint.followpath_path_animate", False, [{"type": "FOLLOW_PATH"}],
       {"constraint": "Follow Path", "owner": "OBJECT", "frame_start": 3, "length": 28})
+def motion(id, sweep=(), props=None):
+    checks.append({"name": id, "feature": "op." + id, "driver": "./parity/animation.py:run",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6}, "case": {"motion": True, "props": props or {}},
+                   "sweep": sweep, "cases": [{}]})
+
+
+for op in ("blend_to_neighbor", "breakdown", "push", "relax", "blend_with_rest"):
+    motion("pose." + op, ["channels", "axis_lock"], {"factor": .3, "prev_frame": 2, "next_frame": 8})
+motion("pose.propagate", ["mode"], {"end_frame": 11})
+for owner in ("pose", "object"):
+    motion(owner + ".paths_calculate", ["display_type", "range"] + (["bake_location"] if owner == "pose" else []))
+    motion(owner + ".paths_update")
+    motion(owner + ".paths_clear")
+motion("object.paths_update_visible")
+motion("pose.paths_range_update")
+case("op.pose.armature_apply", before=turned)
+for kind, sweep, props in [
+    ("IK", ["reference_axis", "ik_type", "limit_mode"], {"chain_count": 2, "distance": .35}),
+    ("SPLINE_IK", ["xz_scale_mode", "y_scale_mode"], {"chain_count": 2}),
+]:
+    checks.append({"name": kind, "feature": "constraint." + kind, "driver": "./parity/chains.py:run",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6}, "sweep": sweep, "cases": [{}],
+                   "case": {"props": props, "location": [-.4, .2, 1.2] if kind == "IK" else [.2, -.1, .05],
+                            "points": [[0, 0, 0], [.3, .2, 1], [.8, .5, 1.6], [.9, 0, 2.2]]}})
 rows = ",\n".join("    " + json.dumps(check) for check in checks)
 Path(__file__).parents[1].joinpath("parity.json").write_text(
     '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
