@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/kernel/closure/bsdf_diffuse.h, bsdf_microfacet.h (the mirror case), bsdf_util.h,
+// volume_henyey_greenstein.h (Apache-2.0, Blender Foundation).
+//
+// A few materials of the renderer's own, so it can be used and tested without a material library.
+
+namespace trace
+
+@derive(Copy)
+pub enum Basic {
+    Diffuse(math.Vec3),
+    /// Blender's Glossy with no roughness.
+    Mirror(math.Vec3),
+    /// Emission or Background: colour times strength.
+    Emission(math.Vec3),
+    Transparent(math.Vec3),
+    Holdout,
+    /// `a` with `1 - factor` of the light, `b` with the rest.
+    DiffuseMirror { diffuse: math.Vec3, mirror: math.Vec3, factor: f32 },
+    /// `fac` of the surface is there; light passes the rest.
+    DiffuseCutout { color: math.Vec3, factor: f32 },
+    /// A world that is bright towards `towards`: colour times the cosine to a power.
+    Beam { color: math.Vec3, towards: math.Vec3, power: f32 },
+    /// Principled Volume's parts, the same everywhere.
+    Fog { scatter: math.Vec3, absorb: math.Vec3, glow: math.Vec3, anisotropy: f32 },
+    HeightFog { scatter: f32, absorb: f32 },
+}
+
+const KIND_DIFFUSE: u32 = 1
+const KIND_MIRROR: u32 = 2
+const KIND_FOG: u32 = 3
+
+pub struct BasicMaterials { list: Vec<Basic> }
+
+/// What the renderer should know about a basic material: the entry for `Scene.shaders`.
+pub fn Basic.shader(b: Basic) -> Shader {
+    match b {
+        .Emission(c) => Shader { constant_emission: true, emission: c, sampling: Shader.auto_sampling(c) },
+        .Transparent(_) => Shader { transparent_shadow: true },
+        .DiffuseCutout { .. } => Shader { transparent_shadow: true },
+        .Beam { color, .. } => Shader { emission: color, spatial_varying: true },
+        .Fog { .. } => Shader { has_surface: false, has_volume: true, transparent_shadow: true },
+        .HeightFog { .. } => Shader { has_surface: false, has_volume: true, volume_varies: true },
+        _ => Shader {},
+    }
+}
+
+priv fn add_diffuse(mut s: Shading, weight: math.Vec3) {
+    if s.accepts(weight) is .Some(w) { s.add_lobe(Lobe { weight, sample_weight: w, class: LOBE_DIFFUSE, kind: KIND_DIFFUSE, n: s.n }, false) }
+}
+
+/// `ensure_valid_specular_reflection`: turns a smooth normal just enough that the reflection leaves the surface.
+priv fn mirror_normal(s: Shading) -> math.Vec3 {
+    let n = s.n
+    if s.shader_flag & SD_BUMP_CORRECTION == 0 || s.kind & PRIM_CURVE != 0 || (s.ng.x == n.x && s.ng.y == n.y && s.ng.z == n.z) { return n }
+    let iz = s.wi.dot(s.ng)
+    let limit = fmin(0.9 * iz, 0.01)
+    if s.ng.dot(n.scale(2.0 * n.dot(s.wi)).sub(s.wi)) >= limit { return n }
+    let side = madd(n, s.ng, -n.dot(s.ng))
+    let x = if is_zero3(side) { n } else { normalize(side) }
+    let ix = s.wi.dot(x)
+    let a = sqr(ix) + sqr(iz)
+    let b = 2.0 * (a + iz * limit)
+    let root = safe_sqrt(sqr(b) - 4.0 * a * sqr(limit + iz))
+    let nz2 = 0.25 * (if ix < 0.0 { b + root } else { b - root }) / a
+    x.scale(safe_sqrt(1.0 - nz2)).add(s.ng.scale(safe_sqrt(nz2)))
+}
+
+priv fn add_mirror(mut s: Shading, weight: math.Vec3) {
+    if s.accepts(weight) is .Some(w) { s.add_lobe(Lobe { weight, sample_weight: w, class: LOBE_GLOSSY, kind: KIND_MIRROR, n: mirror_normal(s) }, true) }
+}
+
+/// `henyey_greenstein`
+priv fn hg(cos: f32, g: f32) -> f32 {
+    if g.abs() < 0.001 { return INV_PI * 0.25 }
+    let f = 1.0 + g * (g - 2.0 * cos)
+    (1.0 - g * g) / (FOUR_PI * f * f.sqrt())
+}
+
+impl Materials for BasicMaterials {
+    fn surface(m: Self, k: Kernel, mut s: Shading, path: PathInfo) {
+        match m.list[(s.shader & SHADER_MASK).to_u64()] {
+            .Diffuse(c) => { add_diffuse(mut s, c) }
+            .Mirror(c) => { add_mirror(mut s, c) }
+            .Emission(c) => { s.add_emission(c) }
+            .Transparent(c) => { s.add_transparent(c) }
+            .Holdout => { s.add_holdout(ONE3) }
+            .DiffuseMirror { diffuse, mirror, factor } => {
+                add_diffuse(mut s, diffuse.scale(1.0 - factor))
+                add_mirror(mut s, mirror.scale(factor))
+            }
+            .DiffuseCutout { color, factor } => {
+                s.add_transparent(v3(1.0 - factor, 1.0 - factor, 1.0 - factor))
+                add_diffuse(mut s, color.scale(factor))
+            }
+            .Beam { color, towards, power } => { s.add_emission(color.scale(fmax(s.p.dot(towards), 0.0).pow(power))) }
+            .Fog { .. } | .HeightFog { .. } => {}
+        }
+    }
+
+    fn eval(m: Self, k: Kernel, s: Shading, lobe: Lobe, wo: math.Vec3, mut _lcg: u32) -> LobeEval {
+        if lobe.kind != KIND_DIFFUSE { return LobeEval { eval: ZERO3, pdf: 0.0 } }
+        let p = pdf_cos_hemisphere(lobe.n, wo)
+        LobeEval { eval: v3(p, p, p), pdf: p }
+    }
+
+    fn sample(m: Self, k: Kernel, s: Shading, lobe: Lobe, r: math.Vec3, mut _lcg: u32) -> LobeSample {
+        let ng = if s.kind & PRIM_CURVE != 0 { lobe.n } else { s.ng }
+        if lobe.kind == KIND_DIFFUSE {
+            let d = sample_cos_hemisphere(lobe.n, v2(r.x, r.y))
+            if !(ng.dot(d.d) > 0.0) { return EMPTY_SAMPLE }
+            return LobeSample { label: LABEL_REFLECT | LABEL_DIFFUSE, wo: d.d, eval: v3(d.pdf, d.pdf, d.pdf), pdf: d.pdf }
+        }
+        let c = lobe.n.dot(s.wi)
+        let wo = madd(s.wi.neg(), lobe.n, 2.0 * c)
+        if c <= 0.0 || ng.dot(wo) <= 0.0 { return EMPTY_SAMPLE }
+        LobeSample { label: LABEL_REFLECT | LABEL_SINGULAR, wo, eval: v3(1000000.0, 1000000.0, 1000000.0), pdf: 1000000.0 }
+    }
+
+    fn roughness_squared(m: Self, lobe: Lobe) -> f32 { if lobe.kind == KIND_MIRROR { 0.0 } else { 1.0 } }
+
+    fn volume(m: Self, k: Kernel, mut s: Shading, path: PathInfo) {
+        let (scatter, absorb, glow, anisotropy) = match m.list[(s.shader & SHADER_MASK).to_u64()] {
+            .Fog { scatter, absorb, glow, anisotropy } => (scatter, absorb, glow, anisotropy),
+            .HeightFog { scatter, absorb } => (ONE3.scale(fmax(s.p.z, 0.0) * scatter), ONE3.scale(absorb), ZERO3, 0.0f32),
+            _ => return,
+        }
+        s.add_extinction(scatter.add(absorb))
+        if !is_zero3(glow) { s.add_emission(glow) }
+        if s.accepts(scatter) is .Some(w) {
+            let l = Lobe { weight: scatter, sample_weight: w, class: LOBE_PHASE, kind: KIND_FOG, n: s.n }
+            l.data[0] = anisotropy
+            s.add_phase(l)
+        } else if !is_zero3(scatter) { s.flag |= SR_SCATTER }
+    }
+
+    fn phase_eval(m: Self, lobe: Lobe, wi: math.Vec3, wo: math.Vec3) -> LobeEval {
+        // `wi` points back along the ray, so going straight on is a cosine of one with its opposite.
+        let p = hg(-wi.dot(wo), lobe.data[0])
+        LobeEval { eval: v3(p, p, p), pdf: p }
+    }
+
+    fn phase_sample(m: Self, lobe: Lobe, wi: math.Vec3, r: math.Vec2) -> LobeSample {
+        let g = lobe.data[0]
+        let c = 1.0 - 2.0 * r.x
+        if g.abs() >= 0.001 {
+            let t = (1.0 - g * g) / (1.0 - g * c)
+            c = (1.0 + g * g - t * t) / (2.0 * g)
+        }
+        let axis = wi.neg()
+        let f = orthonormals(axis)
+        let sin = sin_from_cos(c)
+        let phi = TWO_PI * r.y
+        let p = hg(c, g)
+        LobeSample { label: LABEL_VOLUME_SCATTER, wo: blend3(f.t, sin * phi.cos(), f.b, sin * phi.sin(), axis, c), eval: v3(p, p, p), pdf: p }
+    }
+}

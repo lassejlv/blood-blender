@@ -1,0 +1,287 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+//
+// Ported from svm_node_closure_bsdf and principled_bsdf_emission in
+// intern/cycles/kernel/svm/closure.h, and bsdf_coat_setup, bsdf_glass_ior and
+// bsdf_thin_glass_setup in kernel/closure/bsdf_microfacet.h (Blender 5.3.1).
+namespace shade
+
+@derive(Copy, Eq, Show)
+pub enum Distribution { Beckmann, Ggx, AshikhminShirley, MultiGgx }
+
+/// The inputs of the Principled BSDF, with Blender's defaults.
+@derive(Copy)
+pub struct Principled {
+    base_color: math.Vec3 = GREY_80,
+    metallic: f32 = 0.0,
+    roughness: f32 = 0.5,
+    ior: f32 = 1.5,
+    alpha: f32 = 1.0,
+    thin_wall: bool = false,
+    /// `ZERO` stands for the point's normal
+    normal: math.Vec3 = math.Vec3.ZERO,
+    diffuse_roughness: f32 = 0.0,
+    subsurface_weight: f32 = 0.0,
+    subsurface_radius: math.Vec3 = SKIN_RADIUS,
+    subsurface_scale: f32 = 0.005,
+    subsurface_ior: f32 = 1.4,
+    subsurface_anisotropy: f32 = 0.0,
+    subsurface_method: BssrdfMethod = BssrdfMethod.RandomWalk,
+    specular_ior_level: f32 = 0.5,
+    specular_tint: math.Vec3 = math.Vec3.ONE,
+    anisotropic: f32 = 0.0,
+    anisotropic_rotation: f32 = 0.0,
+    tangent: math.Vec3 = math.Vec3.ZERO,
+    transmission_weight: f32 = 0.0,
+    dispersion_scale: f32 = 0.0,
+    dispersion_abbe: f32 = 20.0,
+    coat_weight: f32 = 0.0,
+    coat_roughness: f32 = 0.03,
+    coat_ior: f32 = 1.5,
+    coat_tint: math.Vec3 = math.Vec3.ONE,
+    coat_normal: math.Vec3 = math.Vec3.ZERO,
+    sheen_weight: f32 = 0.0,
+    sheen_roughness: f32 = 0.5,
+    sheen_tint: math.Vec3 = math.Vec3.ONE,
+    emission_color: math.Vec3 = math.Vec3.ONE,
+    emission_strength: f32 = 0.0,
+    film: ThinFilm = ThinFilm {},
+    /// multiple scattering between microfacets ("Multiscatter GGX")
+    multi_ggx: bool = true,
+}
+const GREY_80: math.Vec3 = math.Vec3 { x: 0.8, y: 0.8, z: 0.8 }
+const SKIN_RADIUS: math.Vec3 = math.Vec3 { x: 1.0, y: 0.2, z: 0.1 }
+
+@inline
+pub fn ShadePoint.shading_normal(pt: ShadePoint, n: math.Vec3) -> math.Vec3 { safe_normalize_fallback(n, pt.n) }
+/// The normal bent so that reflections leave the surface, for glossy closures.
+pub fn ShadePoint.reflecting_normal(pt: ShadePoint, n: math.Vec3) -> math.Vec3 {
+    if !pt.bump_correction || pt.primitive is .Curve || pt.ng == n { return n }
+    ensure_valid_specular_reflection(pt.ng, pt.wi, n)
+}
+
+@inline
+pub fn RayInfo.reflects(r: RayInfo) -> bool { r.reflective_caustics || !r.diffuse }
+@inline
+pub fn RayInfo.refracts(r: RayInfo) -> bool { r.refractive_caustics || !r.diffuse }
+
+/// `bsdf_glass_ior`: the index of a dispersive glass at a randomly picked wavelength, by the
+/// Cauchy formula of OpenPBR. The given index holds at 587.6 nm.
+priv fn dispersed_ior(ior: f32, inv_abbe: f32, backfacing: bool, rand: f32) -> f32 {
+    if inv_abbe == 0.0 { return ior }
+    let n = if backfacing { 1.0 / ior } else { ior }
+    let fac: f32 = 1.0 / (1.0 / (0.4861 * 0.4861) - 1.0 / (0.6563 * 0.6563))
+    let b = (n - 1.0) * inv_abbe * fac
+    let a = n - b * (1.0 / (0.5876 * 0.5876))
+    let r = a + b / sqr(sample_wavelength(rand))
+    if backfacing { 1.0 / r } else { r }
+}
+/// A wavelength in micrometres, picked by how bright it looks.
+pub fn sample_wavelength(rand: f32) -> f32 {
+    let r = 0.9707633294863183 * rand + 0.021659159132699574
+    clampf(-fast_logf(1.0 / r - 1.0) / 21.71348444564851 + 0.5554867905834258, 0.38, 0.78)
+}
+
+/// Reflecting and transmitting closures of an infinitely thin sheet.
+priv fn Shading.add_thin_glass(mut s: Shading, pt: ShadePoint, ray: RayInfo, tint: Split, weight: math.Vec3, n: math.Vec3, alpha: f32, ior: f32, film: ThinFilm) {
+    let f = thin_glass_fresnel(ray.reflects(), ray.refracts(), tint, film, ior, dot(n, pt.wi))
+    let front = f.reflect.mul(weight)
+    let w = s.admit(front)
+    if w > 0.0 {
+        let m = Microfacet.new(.Reflection, false, n, zero3(), alpha, alpha, 1.0)
+        let r = m.set_constant(pt.wi, tint.reflect)
+        s.add_microfacet(front, w, m, r)
+    }
+    let through = f.transmit.mul(weight)
+    let a = thin_glass_alpha(alpha, ior)
+    if !ray.camera && alpha_is_specular(a, a) {
+        s.add_transparent(pt.n, through)
+        return
+    }
+    let wt = s.admit(through)
+    if wt > 0.0 {
+        let m = Microfacet.new(.ThinTransmission, false, n.neg(), zero3(), a, a, 1.0)
+        let r = m.set_constant(reflect(pt.wi, n), splat(1.0))
+        s.add_microfacet(through, wt, m, r)
+    }
+}
+
+/// Adds the coat and returns its albedo with the light its tint absorbs.
+priv fn Shading.add_coat(mut s: Shading, pt: ShadePoint, ray: RayInfo, p: Principled, n: math.Vec3, weight: math.Vec3) -> math.Vec3 {
+    let nc = pt.reflecting_normal(n)
+    let ior = maxf(p.coat_ior, 1.0)
+    let tint = max3(p.coat_tint, zero3())
+    if !(tint.x == 1.0 && tint.y == 1.0 && tint.z == 1.0) { tint = slab_color_at_angle(tint, dot(pt.wi, nc), ior) }
+    let albedo = zero3()
+    let w = s.admit(weight)
+    if ray.reflects() && w > 0.0 {
+        let a = sqr(saturate(p.coat_roughness))
+        let m = Microfacet.new(.Reflection, false, nc, zero3(), a, a, ior)
+        let r = m.set_dielectric(pt.wi)
+        s.add_microfacet(weight, w, m, r)
+        albedo = m.albedo(pt.wi, true, false)
+    }
+    one_minus(tint.mul(one_minus(albedo))).mul(weight)
+}
+
+/// Adds the closures and the emission of a Principled BSDF.
+pub fn Shading.add_principled(mut s: Shading, pt: ShadePoint, ray: RayInfo, p: Principled, mix_weight: f32) {
+    let n = pt.shading_normal(p.normal)
+    let weight = splat(mix_weight)
+
+    let alpha = saturate(p.alpha)
+    if alpha < 1.0 {
+        s.add_transparent(pt.n, weight.scale(1.0 - alpha))
+        weight = weight.scale(alpha)
+    }
+    let coat_weight = maxf(p.coat_weight, 0.0)
+    let sheen_weight = maxf(p.sheen_weight, 0.0)
+    if sheen_weight > WEIGHT_CUTOFF {
+        let nc = safe_normalize_fallback(if is_zero(p.coat_normal) { n } else { p.coat_normal }, pt.n)
+        let ns = safe_normalize(mix3(n, nc, saturate(coat_weight)))
+        let albedo = s.add_sheen(pt, max3(p.sheen_tint, zero3()).scale(sheen_weight).mul(weight), ns, saturate(p.sheen_roughness))
+        weight = layering_weight(albedo, weight)
+    }
+    if coat_weight > WEIGHT_CUTOFF {
+        let nc = safe_normalize_fallback(if is_zero(p.coat_normal) { n } else { p.coat_normal }, pt.n)
+        let albedo = s.add_coat(pt, ray, p, nc, weight.scale(coat_weight))
+        weight = layering_weight(albedo, weight)
+    }
+    let emission = p.emission_color.scale(p.emission_strength)
+    if !is_zero(emission) { s.add_emission(emission.mul(weight)) }
+
+    let base = max3(p.base_color, zero3())
+    let color = min3(base, splat(1.0))
+    let ior = maxf(p.ior, 1e-5)
+    let roughness = saturate(p.roughness)
+    let nr = pt.reflecting_normal(n)
+    let tint = max3(p.specular_tint, zero3())
+    let film = ThinFilm { thickness: p.film.thickness, ior: if p.film.thickness > THIN_FILM_CUTOFF { maxf(p.film.ior, 1e-5) } else { 0.0 } }
+    let ax = sqr(roughness)
+    let ay = ax
+    let t = zero3()
+    let anisotropic = saturate(p.anisotropic)
+    if anisotropic > 0.0 && !is_zero(p.tangent) {
+        t = p.tangent
+        let aspect = sqrtf(1.0 - anisotropic * 0.9)
+        ax /= aspect
+        ay *= aspect
+        if p.anisotropic_rotation != 0.0 { t = rotate_around_axis(t, n, p.anisotropic_rotation * TWO_PI) }
+    }
+
+    let metallic = saturate(p.metallic)
+    if metallic > WEIGHT_CUTOFF {
+        let mw = weight.scale(metallic)
+        let w = s.admit(mw)
+        if ray.reflects() && w > 0.0 {
+            let m = Microfacet.new(.Reflection, false, nr, t, ax, ay, 1.0)
+            let r = m.set_f82(pt.wi, film, color, min3(tint, splat(1.0)), p.multi_ggx)
+            s.add_microfacet(mw, w, m, r)
+        }
+        weight = weight.scale(1.0 - metallic)
+    }
+
+    let transmission = saturate(p.transmission_weight)
+    if transmission > WEIGHT_CUTOFF {
+        let tw = weight.scale(transmission)
+        if ray.reflects() || ray.refracts() {
+            if p.thin_wall {
+                s.add_thin_glass(pt, ray, Split { reflect: tint, transmit: color }, tw, nr, sqr(roughness), ior, film)
+            } else {
+                let w = s.admit(tw)
+                if w > 0.0 {
+                    let inv_abbe = safe_divide(saturate(p.dispersion_scale), maxf(p.dispersion_abbe, 0.0))
+                    let eta = dispersed_ior(if pt.backfacing { 1.0 / ior } else { ior }, inv_abbe, pt.backfacing, ray.rand_wavelength)
+                    let inner = if pt.backfacing { ThinFilm { thickness: film.thickness, ior: film.ior * eta } } else { film }
+                    let m = Microfacet.new(.Glass, false, nr, t, ax, ay, eta)
+                    let sides = Split { reflect: tint, transmit: sqrt3(color) }
+                    let r = m.set_schlick(pt.wi, generalized_schlick(ior, ray.reflects(), ray.refracts(), sides, inner), p.multi_ggx)
+                    s.add_microfacet(tw, w, m, r)
+                }
+            }
+        }
+        weight = weight.scale(1.0 - transmission)
+    }
+
+    let level = maxf(p.specular_ior_level, 0.0)
+    let eta = ior
+    let f0 = f0_from_ior(eta)
+    if level != 0.5 {
+        f0 *= 2.0 * level
+        eta = ior_from_f0(f0)
+        if ior < 1.0 { eta = 1.0 / eta }
+    }
+    if ray.reflects() && (eta != 1.0 || p.film.thickness > 0.1) {
+        let w = s.admit(weight)
+        if w > 0.0 {
+            let m = Microfacet.new(.Reflection, false, nr, t, ax, ay, eta)
+            let fr = Fresnel { film, a: tint.scale(f0), b: splat(1.0), tint_reflect: splat(1.0), tint_transmit: zero3(), exponent: -eta }
+            let r = m.set_schlick(pt.wi, fr, p.multi_ggx)
+            s.add_microfacet(weight, w, m, r)
+            let albedo = r.weight.mul(weight).scale(reduce_max(m.albedo(pt.wi, true, false)))
+            weight = layering_weight(albedo, weight)
+        }
+    }
+
+    let subsurface = saturate(p.subsurface_weight)
+    let diffuse_roughness = saturate(p.diffuse_roughness)
+    if subsurface > WEIGHT_CUTOFF {
+        let sw = color.scale(subsurface).mul(weight)
+        if p.thin_wall {
+            s.add_thin_subsurface(pt, sw, n, p.subsurface_anisotropy, diffuse_roughness, color)
+        } else {
+            s.add_subsurface(sw, Bssrdf {
+                method: p.subsurface_method, n: nr, albedo: color
+                radius: max3(p.subsurface_radius.scale(p.subsurface_scale), zero3())
+                ior: if p.subsurface_method == .RandomWalkSkin { p.subsurface_ior } else { eta }
+                anisotropy: p.subsurface_anisotropy, alpha: sqr(roughness)
+            }, ray.diffuse_ancestor)
+        }
+    }
+    let dw = base.scale(1.0 - subsurface).mul(weight)
+    s.add_diffuse(pt, dw, n, diffuse_roughness, base)
+}
+
+/// Lambert, or Oren-Nayar when rough.
+pub fn Shading.add_diffuse(mut s: Shading, pt: ShadePoint, weight: math.Vec3, n: math.Vec3, roughness: f32, color: math.Vec3) {
+    let w = s.admit(weight)
+    if !(w > 0.0) { return }
+    if diffuse_is_smooth(roughness) {
+        s.push(weight, w, .Diffuse { n })
+    } else {
+        s.push(weight, w, .OrenNayar(OrenNayar.new(n, pt.wi, roughness, color)))
+    }
+}
+/// Scattering in a thin sheet: diffuse to both sides, shared out by the anisotropy.
+priv fn Shading.add_thin_subsurface(mut s: Shading, pt: ShadePoint, weight: math.Vec3, n: math.Vec3, anisotropy: f32, roughness: f32, color: math.Vec3) {
+    let front = weight.scale(saturate(0.5 * (1.0 - anisotropy)))
+    let back = weight.scale(saturate(0.5 * (1.0 + anisotropy)))
+    if diffuse_is_smooth(roughness) {
+        s.add(front, .Diffuse { n })
+        s.add(back, .Translucent { n })
+        return
+    }
+    let o = OrenNayar.new(n, pt.wi, roughness, color)
+    s.add(front, .OrenNayar(o))
+    s.add(back, .OrenNayar(o.transmitted()))
+}
+
+pub fn Shading.add_sheen(mut s: Shading, pt: ShadePoint, weight: math.Vec3, n: math.Vec3, roughness: f32) -> math.Vec3 {
+    let w = s.admit(weight)
+    if w == 0.0 { return zero3() }
+    let setup = Sheen.new(n, pt.wi, roughness)
+    if setup.albedo == 0.0 { return zero3() }
+    let scaled = max3(weight, zero3()).scale(setup.albedo)
+    s.push(scaled, w * setup.albedo, .Sheen(setup.bsdf))
+    splat(reduce_max(scaled))
+}
+
+pub fn Shading.add_subsurface(mut s: Shading, weight: math.Vec3, b: Bssrdf, after_diffuse: bool) {
+    if s.admit(weight) == 0.0 { return }
+    let setup = Bssrdf.new(b, weight, after_diffuse)
+    if setup.channels > 0 {
+        s.push(setup.weight, fabsf(average(setup.weight)) * setup.channels.to_f32(), .Subsurface(setup.bssrdf))
+    }
+    s.add(setup.diffuse_weight, .Diffuse { n: b.n })
+}

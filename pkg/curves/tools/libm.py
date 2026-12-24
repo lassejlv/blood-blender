@@ -24,6 +24,8 @@ for name, lo, hi in (("sinf", -20, 20), ("cosf", -20, 20), ("tanf", -20, 20), ("
     else:
         xs += [float(np.float32(x)) for x in (0, 1, -1, 0.5, math.pi / 4) if lo <= x <= hi]
     xs = xs[:len(xs) // 2 * 2]
+    if name in ("sinf", "cosf", "tanf"):
+        xs += [sign * math.ldexp(1.375, e) for e in range(7, 128) for sign in (1, -1)]
     w.case(name)
     w.f("x", xs)
     w.f("y", [f(a, b) for a, b in zip(xs[::2], xs[1::2])] if two else [f(x) for x in xs])

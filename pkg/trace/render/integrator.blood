@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/kernel/integrator/path_state.h, init_from_camera.h, intersect_closest.h,
+// shade_surface.h, shade_background.h, shade_light.h, shadow_catcher.h, volume_stack.h, kernel/film/data_passes.h,
+// kernel/light/sample.h (Apache-2.0, Blender Foundation).
+//
+// Follows one path from the camera until it ends. Cycles queues each step as a kernel; here a step calls the
+// next one, in the order its CPU loop runs them.
+
+namespace trace
+
+const VOLUME_STACK: u64 = 32
+const VOLUME_BOUNDS_MAX: u32 = 1024
+const ALL_SETS: u64 = 0xffff_ffff_ffff_ffff
+
+/// The volumes a ray is inside of.
+@derive(Copy)
+struct Inside { object: [u32; 32], shader: [u32; 32], count: u64 = 0 }
+
+const OUTSIDE: Inside = Inside { object: [0; 32], shader: [0; 32], count: 0 }
+
+/// `volume_stack_enter_exit`
+fn Inside.cross(mut v: Inside, s: Shading) {
+    if s.shader_flag & SD_HAS_VOLUME == 0 { return }
+    let shader = s.shader & SHADER_MASK
+    for i in 0..v.count {
+        if v.object[i] != s.object || v.shader[i] != shader { continue }
+        if s.flag & SR_BACKFACING != 0 {
+            v.count -= 1
+            v.object[i] = v.object[v.count]
+            v.shader[i] = v.shader[v.count]
+        }
+        return
+    }
+    if s.flag & SR_BACKFACING != 0 || v.count >= VOLUME_STACK - 1 { return }
+    v.object[v.count] = s.object
+    v.shader[v.count] = shader
+    v.count += 1
+}
+
+/// Which step comes next.
+@derive(Copy, Eq)
+enum Phase { FindVolumes, Intersect, Background, Surface }
+
+/// `IntegratorStateCPU`, the part for the path itself.
+@derive(Copy)
+struct Path {
+    phase: Phase
+    ray: Ray
+    /// The last thing hit, which the next ray must not hit again.
+    hit: Hit
+    /// Where the path's pixel starts in the row.
+    at: u64
+    rng: Rng
+    visibility: u32
+    flag: u32
+    bounce: u32
+    diffuse_bounce: u32
+    glossy_bounce: u32
+    transmission_bounce: u32
+    transparent_bounce: u32
+    portal_bounce: u32 = 0
+    volume_bounce: u32
+    volume_bounds: u32
+    throughput: math.Vec3
+    continuation: f32
+    mis_pdf: f32
+    min_pdf: f32
+    mis_n: math.Vec3
+    mis_object: u32
+    /// Length of the volume segment a scattered ray came from.
+    previous_dt: f32
+    diffuse: math.Vec3
+    glossy: math.Vec3
+    optical_depth: f32
+    inside: Inside
+}
+
+/// The same for a shadow ray.
+@derive(Copy)
+struct ShadowPath {
+    ray: Ray
+    at: u64
+    rng: Rng
+    visibility: u32
+    flag: u32
+    bounce: i32
+    glossy_bounce: u32
+    transparent_bounce: u32
+    volume_bounds: u32
+    info: PathInfo
+    throughput: math.Vec3
+    /// Ambient occlusion's own colour, for adding it to the picture.
+    unshadowed: math.Vec3
+    diffuse: math.Vec3
+    glossy: math.Vec3
+    lightgroup: i32
+    inside: Inside
+}
+
+/// What a thread needs while it renders, kept so nothing is allocated for a path.
+struct Worker { stack: Stack, main: Shading, other: Shading, hits: Vec<Hit>, split: Vec<Path> }
+
+fn Worker.new() -> Worker { Worker { stack: Stack.new(), main: Shading {}, other: Shading {}, hits: [], split: [] } }
+
+fn Path.info(p: Path) -> PathInfo {
+    PathInfo {
+        visibility: p.visibility, flag: p.flag, bounce: p.bounce, diffuse_bounce: p.diffuse_bounce, glossy_bounce: p.glossy_bounce,
+        transmission_bounce: p.transmission_bounce, transparent_bounce: p.transparent_bounce, portal_bounce: p.portal_bounce,
+        volume_bounce: p.volume_bounce, rng: p.rng, min_pdf: p.min_pdf,
+    }
+}
+
+priv fn Path.arrival(p: Path) -> Arrival {
+    Arrival { at: p.at, sample: p.rng.sample, visibility: p.visibility, flag: p.flag, direct: p.bounce == 1, diffuse: p.diffuse, glossy: p.glossy }
+}
+
+/// `film_write_surface_emission` and `film_write_volume_emission`; `l` has the throughput in it.
+fn Path.add_emission(p: Path, k: Kernel, f: Film, mut row: [f32], l: math.Vec3, group: i32) {
+    let v = k.clamp_light(l, p.bounce.to_i32() - 1)
+    let a = p.arrival()
+    f.add_combined(k, mut row, a, v, 0.0)
+    f.add_light(mut row, a, v, PASS_EMISSION, group)
+}
+
+/// `path_state_next`
+fn Path.next(mut p: Path, k: Kernel, label: u32, facts: u32) {
+    p.rng.offset += DIM_BOUNCE
+    if label & (LABEL_TRANSPARENT | LABEL_PORTAL) != 0 {
+        if facts & SR_PORTAL != 0 { p.portal_bounce += 1; p.flag |= PATH_MIS_SKIP }
+        p.flag |= PATH_TRANSPARENT
+        p.transparent_bounce += 1
+        if p.transparent_bounce >= k.settings.transparent_bounces { p.flag |= PATH_END_ON_SURFACE }
+        return
+    }
+    p.bounce += 1
+    let end = p.bounce >= k.settings.max_bounces + 1
+    p.visibility = 0
+    p.flag &= ~(PATH_REFLECT | PATH_SINGULAR | PATH_TRANSPARENT | PATH_IMPORTANCE_BAKE | PATH_MIS_SKIP | PATH_HAD_TRANSMISSION)
+    if label & LABEL_VOLUME_SCATTER != 0 {
+        p.visibility = VISIBLE_SCATTER
+        p.flag = (p.flag | PATH_HAD_TRANSMISSION) & ~PATH_TRANSPARENT_BACKGROUND
+        if p.flag & PATH_ANY_PASS == 0 { p.flag |= PATH_VOLUME_PASS }
+        p.volume_bounce += 1
+        if p.volume_bounce >= k.settings.volume_bounces + 1 { end = true }
+        if p.bounce == 1 { p.flag &= ~PATH_VOLUME_PRIMARY_TRANSMIT }
+    } else {
+        if label & LABEL_REFLECT != 0 {
+            p.flag = (p.flag | PATH_REFLECT) & ~PATH_TRANSPARENT_BACKGROUND
+            if label & LABEL_DIFFUSE != 0 {
+                p.diffuse_bounce += 1
+                if p.diffuse_bounce >= k.settings.diffuse_bounces + 1 { end = true }
+            } else {
+                p.glossy_bounce += 1
+                if p.glossy_bounce >= k.settings.glossy_bounces + 1 { end = true }
+            }
+        } else {
+            p.visibility |= VISIBLE_TRANSMIT
+            if label & LABEL_TRANSMIT_TRANSPARENT == 0 { p.flag &= ~PATH_TRANSPARENT_BACKGROUND }
+            p.transmission_bounce += 1
+            if p.transmission_bounce >= k.settings.transmission_bounces + 1 { end = true }
+        }
+        if label & LABEL_DIFFUSE != 0 {
+            p.visibility |= VISIBLE_DIFFUSE
+            p.flag |= PATH_DIFFUSE_ANCESTOR
+        } else {
+            p.visibility |= VISIBLE_GLOSSY
+            if label & LABEL_GLOSSY == 0 { p.flag |= PATH_SINGULAR | PATH_MIS_SKIP }
+        }
+        if facts & SR_HAS_TRANSMISSION != 0 { p.flag |= PATH_HAD_TRANSMISSION }
+        if p.flag & (PATH_ANY_PASS | PATH_TRANSPARENT_BACKGROUND) == 0 { p.flag |= PATH_SURFACE_PASS }
+    }
+    if end { p.flag |= PATH_END_AFTER_TRANSPARENT }
+}
+
+/// `path_state_volume_next`: through the skin of a volume, which is no bounce.
+priv fn Path.next_volume(mut p: Path) -> bool {
+    p.volume_bounds += 1
+    if p.volume_bounds > VOLUME_BOUNDS_MAX { return false }
+    p.rng.offset += DIM_BOUNCE
+    true
+}
+
+/// `path_state_ray_visibility`
+fn Path.sees(p: Path) -> u32 {
+    let v = p.visibility
+    if v & VISIBLE_TRANSMIT != 0 { v &= ~(VISIBLE_DIFFUSE | VISIBLE_GLOSSY) }
+    if p.flag & PATH_CATCHER_PASS != 0 { v << 16 } else { v }
+}
+
+/// `path_state_continuation_probability`
+priv fn Path.survival(p: Path, k: Kernel) -> f32 {
+    let early = if p.flag & PATH_TRANSPARENT != 0 { p.transparent_bounce <= k.settings.transparent_min_bounces + 1 }
+        else { p.bounce <= k.settings.min_bounces + 1 }
+    if early { 1.0 } else { fmin(max3(abs3(p.throughput)).sqrt(), 1.0) }
+}
+
+/// `path_state_ao_bounce`: late enough in the path to fake the rest with ambient occlusion.
+priv fn Path.is_late(p: Path, k: Kernel) -> bool {
+    if k.settings.ao_bounces == 0 || k.settings.ao_factor == 0.0 { return false }
+    let b = p.bounce.to_i32() - p.transmission_bounce.to_i32() - (if p.glossy_bounce > 0 { 1 } else { 0 }) + 1
+    b > k.settings.ao_bounces.to_i32()
+}
+
+/// `integrator_intersect_terminate`: Russian roulette. A path that lost still shades what may glow in front of it.
+fn Path.ends_here(mut p: Path, k: Kernel, shader: u32) -> bool {
+    if p.is_late(k) {
+        if shader & (SD_TRANSPARENT_SHADOW | SD_HAS_EMISSION) != 0 { p.flag |= PATH_END_AFTER_TRANSPARENT }
+        else if p.inside.count > 0 { p.flag |= PATH_END_AFTER_VOLUME }
+        else { return true }
+    }
+    p.continuation = p.survival(k)
+    if p.continuation != 1.0 {
+        let r = p.rng.d1(k.sampler, DIM_TERMINATE)
+        if p.continuation == 0.0 || r >= p.continuation {
+            if shader & SD_HAS_EMISSION != 0 { p.flag |= PATH_END_ON_SURFACE }
+            else if p.inside.count > 0 { p.flag |= PATH_END_IN_VOLUME }
+            else { return true }
+        }
+    }
+    false
+}
+
+/// `integrator_init_from_camera`: the path of one sample of a pixel; none where a panorama has no picture.
+fn Path.start(k: Kernel, x: u32, y: u32, sample: u32, at: u64) -> Option<Path> {
+    let pixel = k.sampler.pixel(x, y)
+    let filter = if sample == 0 { v2(0.5, 0.5) } else { k.sampler.d2(pixel, sample, DIM_FILTER) }
+    let lens = if k.camera.shutter >= 0.0 || k.camera.aperture > 0.0 { k.sampler.d3(pixel, sample, DIM_LENS_TIME) } else { ZERO3 }
+    let .Some(ray) = k.camera.sample(k.filter_table, x, y, filter, lens.x, v2(lens.y, lens.z)) else { return .None }
+    let p = Path.initial(k, ray, pixel, sample, at)
+    if k.has_volume { p.phase = .FindVolumes }
+    .Some(p)
+}
+
+fn Path.initial(k: Kernel, ray: Ray, pixel: u32, sample: u32, at: u64) -> Path {
+    Path {
+        phase: .Intersect, ray, hit: Hit {}, at, rng: Rng { pixel, offset: DIM_BOUNCE, sample }, visibility: VISIBLE_CAMERA,
+        flag: PATH_MIS_SKIP | PATH_TRANSPARENT_BACKGROUND, bounce: 0, diffuse_bounce: 0, glossy_bounce: 0, transmission_bounce: 0,
+        transparent_bounce: 0, volume_bounce: 0, volume_bounds: 0, throughput: ONE3, continuation: 1.0, mis_pdf: 0.0, min_pdf: FLT_MAX,
+        mis_n: ZERO3, mis_object: k.background_object, previous_dt: 0.0, diffuse: ZERO3, glossy: ZERO3, optical_depth: 0.0, inside: OUTSIDE,
+    }
+}
+
+/// `integrator_megakernel`: runs a path and the shadow catcher path that may split off it.
+fn trace_path<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], first: Path) {
+    let p = first
+    w.split.clear()
+    if p.phase is .Surface { split_catcher(k, f, mut w, mut row, mut p) }
+    loop {
+        while step(k, m, f, mut w, mut row, mut p) {}
+        if p.flag & PATH_VOLUME_PRIMARY_TRANSMIT != 0 {
+            f.add1(mut row, p.at, PASS_VOLUME_MAJORANT, p.optical_depth)
+            f.add1(mut row, p.at, PASS_VOLUME_MAJORANT_COUNT, 1.0)
+        }
+        if w.split.is_empty() { return }
+        p = w.split[0]
+        w.split.clear()
+    }
+}
+
+/// One step of a path. Returns false when it ended.
+priv fn step<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut p: Path) -> bool {
+    match p.phase {
+        .FindVolumes => {
+            k.find_volumes(mut w, mut p)
+            p.phase = if p.flag & PATH_CATCHER_PASS != 0 { .Surface } else { .Intersect }
+            return true
+        }
+        .Background => {
+            shade_background(k, m, f, mut w, mut row, p)
+            p.flag &= ~PATH_CATCHER_BACKGROUND
+            p.phase = if p.inside.count > 0 { .FindVolumes } else { .Surface }
+            return true
+        }
+        .Surface => { return after_surface(k, m, f, mut w, mut row, mut p) }
+        .Intersect => {}
+    }
+    intersect(k, mut w, mut p)
+    let hit = p.hit.prim != NONE
+    let lamp = hit && p.hit.kind == PRIM_LAMP
+    let shader = if hit && !lamp { k.flags_of(k.hit_shader(p.hit)) } else { 0 }
+    if p.inside.count > 0 {
+        if p.ends_here(k, shader) { return false }
+        match shade_volume(k, m, f, mut w, mut row, mut p) {
+            .Ended => { return false }
+            .Scattered => { return true }
+            .Passed => {}
+        }
+    } else if hit && !lamp && p.ends_here(k, shader) { return false }
+    if !hit {
+        shade_background(k, m, f, mut w, mut row, p)
+        return false
+    }
+    if lamp { return shade_lamp(k, m, f, mut w, mut row, mut p) }
+    split_catcher(k, f, mut w, mut row, mut p)
+    after_surface(k, m, f, mut w, mut row, mut p)
+}
+
+priv fn after_surface<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut p: Path) -> bool {
+    p.phase = .Intersect
+    let label = shade_surface(k, m, f, mut w, mut row, mut p)
+    if label == LABEL_NONE { return false }
+    if k.use_shadow_linking && label & LABEL_TRANSPARENT == 0 { shade_linked_light(k, m, f, mut w, mut row, p) }
+    true
+}
+
+/// `integrator_intersect_closest`
+priv fn intersect(k: Kernel, mut w: Worker, mut p: Path) {
+    let ray = p.ray
+    ray.self_prim = p.hit.prim
+    ray.self_object = p.hit.object
+    ray.light_prim = NONE
+    ray.light_object = NONE
+    if p.is_late(k) {
+        ray.tmax = k.settings.ao_distance
+        if p.hit.object != NONE {
+            let d = k.object(p.hit.object).ao_distance
+            if d != 0.0 { ray.tmax = d }
+        }
+    }
+    let h = k.nearest(ray, p.sees(), mut w.stack)
+    if k.lights.hittable { k.hit_lamps(ray, p.visibility, p.flag, p.hit, p.mis_object, mut h) }
+    p.hit = h
+}
+
+/// `integrator_split_shadow_catcher`: at the first shadow catcher the path goes on twice, once in the whole
+/// scene and once with nothing but catchers.
+priv fn split_catcher(k: Kernel, f: Film, mut w: Worker, mut row: [f32], mut p: Path) {
+    if !k.has_catcher { return }
+    let flag = k.object(p.hit.object).flag
+    if flag & OB_CATCHER == 0 || flag & OB_HOLDOUT != 0 || p.flag & PATH_TRANSPARENT_BACKGROUND == 0 || p.flag & PATH_CATCHER_HIT != 0 { return }
+    f.add1(mut row, p.at, PASS_CATCHER_COUNT, 1.0)
+    // From here the sample adds nothing to the matte, so it counts as a hole there.
+    row[p.at + f.offset[PASS_SHADOW_CATCHER_MATTE.to_u64()].to_u64() + 3] += average3(p.throughput)
+    p.flag |= PATH_CATCHER_HIT
+    let q = p
+    q.flag |= PATH_CATCHER_PASS
+    if f.fill_background {
+        q.flag |= PATH_CATCHER_BACKGROUND
+        q.phase = .Background
+    } else { q.phase = if q.inside.count > 0 { .FindVolumes } else { .Surface } }
+    w.split.push(q)
+}
+
+/// The colour of the world, the background shader, for a ray that left the scene.
+priv fn world_light<M: Materials>(k: Kernel, m: M, mut s: Shading, p: Path) -> math.Vec3 {
+    if !light_visible(k.lights.world_shader, p.visibility, p.flag) { return ZERO3 }
+    let shader: view Shader = k.shaders[k.world.shader.to_u64()]
+    if shader.constant_emission { return shader.emission }
+    let dd = if p.visibility & VISIBLE_CAMERA != 0 { p.ray.dd } else { fmin(p.ray.dd, k.lights.map_dd) }
+    s.from_background(k, p.ray.p, p.ray.d, dd, p.ray.time)
+    let info = p.info()
+    info.flag |= PATH_EMISSION
+    s.evaluate(k, m, info, 0)
+    s.emission
+}
+
+/// How likely the light tree or the flat list picks a lamp, times how likely it gives the point.
+fn Path.lamp_weight(p: Path, k: Kernel, object: u32, pdf: f32) -> f32 {
+    if p.flag & PATH_MIS_SKIP != 0 { return 1.0 }
+    let picked = if k.settings.light_tree {
+        k.tree_pdf_from(p.ray.p, p.mis_n, p.previous_dt, p.visibility, p.flag, 0, k.lights.tree.object_emitter[object.to_u64()], p.mis_object)
+    } else { k.lights.pdf_lights }
+    power_heuristic(p.mis_pdf, pdf * picked)
+}
+
+/// `light_sample_mis_weight_forward_surface`
+fn Path.surface_weight(p: Path, k: Kernel, s: Shading) -> f32 {
+    let side = if s.flag & SR_BACKFACING != 0 { SD_MIS_BACK } else { SD_MIS_FRONT }
+    if p.flag & PATH_MIS_SKIP != 0 || s.shader_flag & side == 0 || s.kind & PRIM_TRIANGLE == 0 { return 1.0 }
+    let pdf = k.triangle_pdf(s, s.ray_length)
+    if k.settings.light_tree {
+        let t: view LightTree = k.lights.tree
+        let at = t.triangle_offset[s.object.to_u64()] + s.prim - k.object(s.object).prim_offset
+        pdf *= k.tree_pdf_from(p.ray.p, p.mis_n, p.previous_dt, p.visibility, p.flag, s.object, t.triangle_emitter[at.to_u64()], p.mis_object)
+    }
+    power_heuristic(p.mis_pdf, pdf)
+}
+
+/// `light_sample_shader_eval_forward`: a lamp's colour at a point on it.
+fn Kernel.lamp_light<M: Materials>(k: Kernel, m: M, mut s: Shading, lamp: u32, ray: Ray, t: f32, info: PathInfo) -> math.Vec3 {
+    let l = k.lights.lights[lamp.to_u64()]
+    let shader: view Shader = k.shaders[(l.shader & SHADER_MASK).to_u64()]
+    if shader.constant_emission { return mul3(shader.emission, l.strength) }
+    let p = if t == FLT_MAX { ray.d.neg() } else { madd(ray.p, ray.d, t) }
+    let at = k.lamp_point(lamp, p, ray.d)
+    s.from_light(k, p, at.ng, ray.d.neg(), l.shader, l.object, lamp, at.uv, t, ray.time)
+    s.evaluate(k, m, PathInfo { flag: PATH_EMISSION, rng: info.rng, bounce: info.bounce, transparent_bounce: info.transparent_bounce }, 0)
+    mul3(s.emitted(), l.strength)
+}
+
+/// `integrator_shade_background`: suns the ray happens to point at, then the world.
+priv fn shade_background<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], p: Path) {
+    if k.lights.has_sun {
+        for i in 0..k.lights.num_lights {
+            let l = k.lights.lights[i.to_u64()]
+            if l.kind != LIGHT_SUN || l.shader & SHADER_USE_MIS == 0 { continue }
+            let e = eval_sun(l, p.ray.d)
+            if e.eval_fac == 0.0 || !light_visible(l.shader, p.visibility, p.flag) { continue }
+            if p.visibility & VISIBLE_CAMERA == 0 && !k.linked(p.mis_object, l.object) { continue }
+            if k.object(l.object).shadow_set_membership != ALL_SETS { continue }
+            let c = k.lamp_light(m, mut w.other, i, p.ray, FLT_MAX, p.info()).scale(e.eval_fac)
+            if is_zero3(c) { continue }
+            p.add_emission(k, f, mut row, mul3(p.throughput, c.scale(p.lamp_weight(k, l.object, e.pdf))), k.object(l.object).lightgroup)
+        }
+    }
+    let hole = k.world.transparent && p.flag & PATH_TRANSPARENT_BACKGROUND != 0
+    let l = ZERO3
+    if !hole || f.has(PASS_BACKGROUND) {
+        l = world_light(k, m, mut w.other, p)
+        if p.is_late(k) { l = l.scale(k.settings.ao_factor) }
+        if k.lights.use_background_mis && p.flag & PATH_MIS_SKIP == 0 {
+            l = l.scale(p.lamp_weight(k, k.background_object, k.background_pdf(p.ray.p, p.ray.d)))
+        }
+    }
+    l = k.clamp_light(mul3(p.throughput, l), p.bounce.to_i32() - 1)
+    let a = p.arrival()
+    if hole { f.add_clear(k, mut row, p.at, p.flag, average3(p.throughput)) }
+    else if p.flag & PATH_CATCHER_BACKGROUND == 0 { f.add_combined(k, mut row, a, l, 0.0) }
+    f.add_light(mut row, a, l, PASS_BACKGROUND, k.world.lightgroup)
+    if f.data && p.rng.sample == 0 && p.flag & (PATH_TRANSPARENT_BACKGROUND | PATH_SINGLE_PASS_DONE | PATH_CATCHER_PASS) == PATH_TRANSPARENT_BACKGROUND {
+        f.set1(mut row, p.at, PASS_DEPTH, 0.0)
+        f.set1(mut row, p.at, PASS_OBJECT_ID, 0.0)
+        f.set1(mut row, p.at, PASS_MATERIAL_ID, 0.0)
+        f.set3(mut row, p.at, PASS_POSITION, ZERO3)
+    }
+}
+
+/// `integrator_shade_light_forward`: a lamp the ray ran into. Lamps are see-through.
+priv fn shade_lamp<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut p: Path) -> bool {
+    let h = p.hit
+    let from = p.ray
+    p.ray.tmin = t_offset(h.t)
+    let e = k.eval_lamp(h.prim, from.p, from.d, h.t, p.mis_n, p.flag)
+    let l = k.lights.lights[h.prim.to_u64()]
+    if e.eval_fac != 0.0 && light_visible(l.shader, p.visibility, p.flag) {
+        let c = k.lamp_light(m, mut w.other, h.prim, from, h.t, p.info()).scale(e.eval_fac)
+        if !is_zero3(c) {
+            p.add_emission(k, f, mut row, mul3(p.throughput, c.scale(p.lamp_weight(k, h.object, e.pdf))), k.object(l.object).lightgroup)
+        }
+    }
+    p.transparent_bounce += 1
+    p.transparent_bounce < k.settings.transparent_bounces
+}
+
+/// `film_write_data_passes`
+priv fn write_data<M: Materials>(k: Kernel, m: M, f: Film, mut row: [f32], mut p: Path, s: Shading) {
+    if !f.data || p.flag & PATH_TRANSPARENT_BACKGROUND == 0 || p.flag & PATH_CATCHER_PASS != 0 { return }
+    if p.flag & PATH_SINGLE_PASS_DONE == 0 {
+        for a in s.aovs {
+            if a.color && f.has(PASS_AOV_COLOR) && a.plane < f.aov_colors {
+                let i = p.at + f.offset[PASS_AOV_COLOR.to_u64()].to_u64() + 4 * a.plane.to_u64()
+                row[i] += a.value.x
+                row[i + 1] += a.value.y
+                row[i + 2] += a.value.z
+                row[i + 3] += 1.0
+            } else if !a.color && f.has(PASS_AOV_VALUE) && a.plane < f.aov_values {
+                row[p.at + f.offset[PASS_AOV_VALUE.to_u64()].to_u64() + a.plane.to_u64()] += a.value.w
+            }
+        }
+        if p.rng.sample == 0 {
+            f.set1(mut row, p.at, PASS_DEPTH, k.camera.depth(s.p))
+            f.set1(mut row, p.at, PASS_OBJECT_ID, k.object(s.object).pass_id)
+            f.set1(mut row, p.at, PASS_MATERIAL_ID, k.shaders[(s.shader & SHADER_MASK).to_u64()].pass_id)
+            f.set3(mut row, p.at, PASS_POSITION, s.p)
+        }
+        let limit = k.settings.pass_alpha_threshold
+        if s.flag & SR_TRANSPARENT == 0 || limit == 0.0 || average3(s.opacity()) >= limit {
+            if f.has(PASS_NORMAL) { f.add3(mut row, p.at, PASS_NORMAL, s.mean_normal()) }
+            if f.has(PASS_ROUGHNESS) { f.add1(mut row, p.at, PASS_ROUGHNESS, s.mean_roughness(m)) }
+            if f.has(PASS_UV) && k.attribute(s, k.uv_name) is .Some(uv) { f.add3(mut row, p.at, PASS_UV, v3(uv[0], uv[1], 1.0)) }
+            p.flag |= PATH_SINGLE_PASS_DONE
+        }
+    }
+    if f.crypto {
+        let weight = average3(p.throughput) * (1.0 - average3(s.transparency()))
+        if weight > 0.0 {
+            let ob = k.object(s.object)
+            f.add_id(mut row, p.at, PASS_CRYPTO_OBJECT, ob.crypto_object, weight)
+            f.add_id(mut row, p.at, PASS_CRYPTO_MATERIAL, k.shaders[(s.shader & SHADER_MASK).to_u64()].crypto_id, weight)
+            f.add_id(mut row, p.at, PASS_CRYPTO_ASSET, ob.crypto_asset, weight)
+        }
+    }
+    if f.has(PASS_DIFFUSE_COLOR) { f.add3(mut row, p.at, PASS_DIFFUSE_COLOR, mul3(s.color_of(k, m, LOBE_DIFFUSE, true, true), p.throughput)) }
+    if f.has(PASS_GLOSSY_COLOR) { f.add3(mut row, p.at, PASS_GLOSSY_COLOR, mul3(s.color_of(k, m, LOBE_GLOSSY | LOBE_GLASS, true, false), p.throughput)) }
+    if f.has(PASS_TRANSMISSION_COLOR) {
+        f.add3(mut row, p.at, PASS_TRANSMISSION_COLOR, mul3(s.color_of(k, m, LOBE_TRANSMISSION | LOBE_GLASS, false, true), p.throughput))
+    }
+    if f.has(PASS_MIST) {
+        let set = k.settings
+        let fog = saturate((k.camera.distance(s.p) - set.mist_start) * (if set.mist_depth > 0.0 { 1.0 / set.mist_depth } else { 0.0 }))
+        if set.mist_falloff == 2.0 { fog *= fog } else if set.mist_falloff == 0.5 { fog = fog.sqrt() } else if set.mist_falloff != 1.0 { fog = fog.pow(set.mist_falloff) }
+        f.add1(mut row, p.at, PASS_MIST, (1.0 - fog) * average3(mul3(p.throughput, s.opacity())))
+    }
+}
+
+/// `integrate_surface`: what a surface adds, and where the path goes from it. `LABEL_NONE` ends the path.
+priv fn shade_surface<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut p: Path) -> u32 {
+    w.main.from_hit(k, p.ray, p.hit)
+    let flag = p.flag
+    let label = LABEL_NONE
+    if w.main.shader_flag & SD_ONLY_VOLUME == 0 {
+        w.main.evaluate(k, m, p.info(), if flag & PATH_END != 0 { 0 } else { MAX_LOBES })
+        w.main.blur_lobes(k, m, p.min_pdf)
+        let hole = (w.main.flag & SR_HOLDOUT != 0 || w.main.object_flag & OB_HOLDOUT != 0) && flag & PATH_TRANSPARENT_BACKGROUND != 0
+        if hole {
+            let cut = w.main.holdout()
+            f.add_clear(k, mut row, p.at, flag, average3(mul3(cut, p.throughput)))
+            if cut.x == 1.0 && cut.y == 1.0 && cut.z == 1.0 { return LABEL_NONE }
+        }
+        if w.main.flag & SR_EMISSION != 0 { surface_emission(k, f, mut row, p, w.main) }
+        if !p.pay_for_survival() { return LABEL_NONE }
+        write_data(k, m, f, mut row, mut p, w.main)
+        direct_light(k, m, f, mut w, mut row, p)
+        if f.has(PASS_AO) || k.settings.ao_additive != 0.0 { ambient_occlusion(k, m, f, mut w, mut row, p) }
+        label = bounce(k, m, w.main, mut p)
+    } else {
+        if !p.pay_for_survival() || !p.next_volume() { return LABEL_NONE }
+        p.ray.tmin = t_offset(w.main.ray_length)
+        label = LABEL_TRANSMIT | LABEL_TRANSPARENT
+    }
+    if k.has_volume && label & LABEL_TRANSMIT != 0 { p.inside.cross(w.main) }
+    label
+}
+
+/// `integrate_surface_terminate`: false when the path ends, else its light counts for those that did not make it.
+priv fn Path.pay_for_survival(mut p: Path) -> bool {
+    if p.flag & PATH_END_ON_SURFACE != 0 || p.continuation == 0.0 { return false }
+    if p.continuation != 1.0 { p.throughput = p.throughput.scale(1.0 / p.continuation) }
+    true
+}
+
+/// `integrate_surface_emission`
+priv fn surface_emission(k: Kernel, f: Film, mut row: [f32], p: Path, s: Shading) {
+    let ob = k.object(s.object)
+    if p.visibility & VISIBLE_CAMERA == 0 {
+        if !k.linked(p.mis_object, s.object) { return }
+        if k.use_shadow_linking && ob.shadow_set_membership != ALL_SETS { return }
+    }
+    p.add_emission(k, f, mut row, mul3(p.throughput, s.emitted()).scale(p.surface_weight(k, s)), ob.lightgroup)
+}
+
+/// `integrate_surface_direct_light`: picks a light, a point on it, and sends a shadow ray there.
+priv fn direct_light<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], p: Path) {
+    if !k.lights.use_direct_light || w.main.flag & SR_BSDF_HAS_EVAL == 0 { return }
+    let r = p.rng.d3(k.sampler, DIM_LIGHT)
+    let transmits = w.main.flag & SR_HAS_TRANSMISSION != 0
+    let .Some(ls) = k.sample_light(r, w.main.time, w.main.p, w.main.n, 0.0, w.main.object, transmits, p.bounce, p.flag, false) else { return }
+    let through = ls.d.dot(w.main.n) < 0.0
+    if ls.prim == w.main.prim && ls.object == w.main.object && ls.kind == LIGHT_TRIANGLE {
+        if ls.d.dot(if through { w.main.ng.neg() } else { w.main.ng }) > 0.0 { return }
+    }
+    let e = w.main.eval_all(k, m, ls.d, ls.shader)
+    w.main.lcg.state = e.lcg
+    let shader: view Shader = k.shaders[(ls.shader & SHADER_MASK).to_u64()]
+    let known = if shader.constant_emission { shader.emission } else { ONE3 }
+    if ls.kind != LIGHT_TRIANGLE { known = mul3(known, k.lights.lights[ls.prim.to_u64()].strength) }
+    let v = e.eval.times(known.scale(ls.eval_fac / ls.pdf * power_heuristic(ls.pdf, e.pdf)))
+    if is_zero3(v.sum) { return }
+    if shader.constant_emission {
+        let keep = k.keep_light(p.rng, v.sum)
+        if keep == 0.0 { return }
+        v = v.times(v3(keep, keep, keep))
+    }
+    let skip_self = true
+    let ray = shadow_ray(k, w.main, ls, w.main.leave_towards(k, ls.d, mut skip_self), skip_self)
+    ray.dd = k.widen(p.ray.dd, e.roughness_sq)
+    if skip_self { ray.p = k.offset_ray(w.main, ray.p, ray.d, SHADOW_EPSILON) }
+    let q = p.shadow(ray, v.sum, ls.group)
+    if through { q.inside.cross(w.main) }
+    q.flag = p.flag
+    if p.flag & PATH_ANY_PASS == 0 {
+        q.flag |= PATH_SURFACE_PASS
+        q.diffuse = safe_div3(v.diffuse, v.sum)
+        q.glossy = safe_div3(v.glossy, v.sum)
+    }
+    light_shadow(k, m, f, mut w, mut row, mut q, shader.constant_emission, average3(v.sum), .None)
+}
+
+/// `integrate_direct_light_shadow_init_common`
+fn Path.shadow(p: Path, ray: Ray, by: math.Vec3, group: i32) -> ShadowPath {
+    ShadowPath {
+        ray, at: p.at, rng: p.rng, visibility: p.visibility, flag: p.flag, bounce: p.bounce.to_i32(), glossy_bounce: p.glossy_bounce,
+        transparent_bounce: p.transparent_bounce, volume_bounds: p.volume_bounds, info: p.info(), throughput: mul3(p.throughput, by),
+        unshadowed: ONE3, diffuse: p.diffuse, glossy: p.glossy, lightgroup: group, inside: p.inside,
+    }
+}
+
+/// `integrate_surface_ao`
+priv fn ambient_occlusion<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], p: Path) {
+    if (k.settings.ao_additive == 0.0 && p.visibility & VISIBLE_CAMERA == 0) || p.flag & PATH_CATCHER_PASS != 0 { return }
+    let r = p.rng.d2(k.sampler, DIM_BSDF)
+    let ao = w.main.occlusion(k.settings.ao_additive)
+    let d = sample_cos_hemisphere(ao.n, r).d
+    let skip_self = true
+    let from = w.main.leave_towards(k, d, mut skip_self)
+    if skip_self { from = k.offset_ray(w.main, from, d, SHADOW_EPSILON) }
+    let ray = Ray {
+        p: from, d, tmax: k.settings.ao_distance, time: w.main.time,
+        self_prim: if skip_self { w.main.prim } else { NONE }, self_object: if skip_self { w.main.object } else { NONE },
+    }
+    let q = p.shadow(ray, w.main.opacity(), -1)
+    q.flag |= PATH_SHADOW_FOR_AO
+    q.unshadowed = ao.weight
+    cast_shadow(k, m, f, mut w, mut row, mut q)
+}
+
+/// `integrate_surface_bsdf_bssrdf_bounce`
+priv fn bounce<M: Materials>(k: Kernel, m: M, s: Shading, mut p: Path) -> u32 {
+    if s.flag & SR_BSDF == 0 { return LABEL_NONE }
+    let b = s.sample_one(k, m, p.rng.d3(k.sampler, DIM_BSDF))
+    if b.pdf == 0.0 || is_zero3(b.eval.sum) { return LABEL_NONE }
+    if b.label & LABEL_PORTAL != 0 {
+        let delta = s.p.sub(b.origin)
+        let origin = b.origin
+        if delta.dot(delta) > 0.000000001 { p.hit.object = NONE } else { origin = k.offset_ray(s, origin, b.wo) }
+        p.ray = Ray { p: origin, d: b.wo, time: p.ray.time, dp: s.dp, dd: p.ray.dd }
+        p.throughput = mul3(p.throughput, b.eval.sum.scale(1.0 / b.pdf))
+        p.next(k, b.label, s.flag)
+        return b.label
+    }
+    if b.label & LABEL_TRANSPARENT != 0 { p.ray.tmin = t_offset(s.ray_length) } else {
+        let d = normalize(b.wo)
+        p.ray = Ray { p: k.offset_ray(s, s.p, d), d, time: p.ray.time, dp: s.dp, dd: k.widen(p.ray.dd, b.roughness_sq) }
+        p.mis_pdf = b.pdf
+        p.mis_n = s.n
+        p.min_pdf = fmin(b.pdf, p.min_pdf)
+        p.mis_object = s.object
+    }
+    p.throughput = mul3(p.throughput, b.eval.sum.scale(1.0 / b.pdf))
+    if p.bounce == 0 {
+        p.diffuse = safe_div3(b.eval.diffuse, b.eval.sum)
+        p.glossy = safe_div3(b.eval.glossy, b.eval.sum)
+    }
+    p.next(k, b.label, s.flag)
+    b.label
+}

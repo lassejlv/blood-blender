@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Generate the rig operator sweeps for tools/parity/parity."""
+import json
+import subprocess
+from pathlib import Path
+
+checks = []
+
+
+def case(feature, *, before=None, call=None, props=None, sweep=(), alternatives=None):
+    shared = {"fields": "./parity/fields.json"}
+    if before:
+        shared["before"] = before
+    if props:
+        shared["props"] = props
+    if call:
+        shared["call"] = call
+    checks.append({"name": feature.replace(".", "_"), "feature": feature, "driver": "./parity/oracle.py:check",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6}, "case": shared, "sweep": sweep,
+                   "cases": alternatives or [{}]})
+
+
+extra = ["armature.bone_primitive_add", {"name": "Target", "length": .75, "align": "AXES"}]
+pose = ["object.mode_set", {"mode": "POSE"}]
+leave = ["object.mode_set", {"mode": "OBJECT"}]
+selected = [extra, pose, ["pose.select_all", {"action": "SELECT"}]]
+case("object.ARMATURE", props={"radius": 1.5})
+case("mode.EDIT_ARMATURE", before=[leave], call="object.mode_set", props={"mode": "EDIT"})
+case("mode.POSE", call="object.mode_set", props={"mode": "POSE"})
+case("op.object.posemode_toggle", before=[leave])
+actions = [{"props": {"action": action}} for action in ("SELECT", "DESELECT", "INVERT", "TOGGLE")]
+case("op.armature.select_all", before=[extra], alternatives=actions)
+case("op.pose.select_all", before=[extra, pose], alternatives=actions)
+case("op.armature.bone_primitive_add", sweep=["space", "align"], props={"name": "Bone", "length": 1.375, "use_deform": False})
+case("op.armature.click_extrude")
+case("op.armature.extrude", alternatives=[{}, {"props": {"forked": True}}])
+case("op.pose.ik_add", before=selected, alternatives=[{}, {"props": {"with_targets": False}}])
+case("op.pose.ik_clear", before=selected + [["pose.ik_add", {}]])
+
+
+def pick(name="Bone", extend=False):
+    return ["rig.select_bone", {"name": name, "extend": extend}]
+
+
+chain = [["armature.click_extrude", {}]]
+chain_all = chain + [["armature.select_all", {"action": "SELECT"}]]
+single = [extra, pick()]
+both = single + [pick("Target", True)]
+for op in ("subdivide", "duplicate", "roll_clear", "switch_direction", "align"):
+    options = {"subdivide": {"number_cuts": 3}, "roll_clear": {"roll": .52}, "duplicate": {"do_flip_names": True}}
+    case("op.armature." + op, before=chain_all, props=options.get(op))
+for op in ("delete", "split", "select_linked", "select_less"):
+    case("op.armature." + op, before=chain + [pick()])
+case("op.armature.dissolve", before=chain_all)
+case("op.armature.select_more", before=chain)
+case("op.armature.fill")
+case("op.armature.parent_set", before=both, sweep=["type"])
+case("op.armature.parent_clear", before=chain + [pick("Bone.001")], sweep=["type"])
+case("op.pose.select_parent", before=chain + [pose, pick("Bone.001")])
+case("op.pose.select_constraint_target", before=selected + [["pose.ik_add", {}], pick()])
+case("op.pose.select_linked", before=chain + [pose, pick()])
+for group, enter in (("armature", []), ("pose", [pose])):
+    case("op." + group + ".select_hierarchy", alternatives=[
+        {"before": chain + enter + [pick(name)], "props": {"direction": direction, "extend": extend}}
+        for direction, name in (("PARENT", "Bone.001"), ("CHILD", "Bone")) for extend in (True, False)])
+    case("op." + group + ".hide", before=[extra] + enter + [pick()],
+         alternatives=[{"props": {"unselected": x}} for x in (True, False)])
+    case("op." + group + ".reveal", before=[extra] + enter + [pick(), [group + ".hide", {}]],
+         alternatives=[{"props": {"select": x}} for x in (True, False)])
+add_col = ["armature.collection_add", {}]
+case("op.armature.collection_add")
+case("op.armature.collection_remove", before=[add_col])
+case("op.armature.collection_move", before=[add_col], props={"direction": "UP"})
+case("op.armature.collection_assign", before=single + [add_col])
+case("op.armature.collection_unassign", before=single)
+case("op.armature.collection_unassign_named", before=single, props={"name": "Bones", "bone_name": "Bone"})
+case("op.armature.collection_create_and_assign", before=both, props={"name": "Guides"})
+case("op.armature.collection_select", before=[extra])
+case("op.armature.collection_deselect", before=both)
+case("op.armature.collection_show_all", before=[["collection", {"is_visible": False}]])
+case("op.armature.collection_unsolo_all", before=[["collection", {"is_solo": True}]])
+case("op.armature.collection_remove_unused", before=[add_col])
+for op in ("assign_to_collection", "move_to_collection"):
+    case("op.armature." + op, before=single, props={"new_collection_name": "Helpers"})
+side = ["armature.bone_primitive_add", {"name": "Hand.L"}]
+other = ["armature.bone_primitive_add", {"name": "Hand.R"}]
+for group, enter, axis in (("armature", [], "type"), ("pose", [pose], "axis")):
+    case("op." + group + ".flip_names", before=[side] + enter + [pick("Hand.L")])
+    case("op." + group + ".autoside_names", before=[extra] + enter + [pick("Target")], sweep=[axis])
+    case("op." + group + ".select_mirror", before=[side, other] + enter + [pick("Hand.L")],
+         alternatives=[{}, {"props": {"extend": True, "only_active": True}}])
+case("op.armature.symmetrize", before=[side, pick("Hand.L")], sweep=["direction"])
+view_query = ("import bpy,json; v=next(a for a in bpy.context.screen.areas if a.type=='VIEW_3D').spaces.active.region_3d;"
+              "print('VIEW:',json.dumps(list(v.view_rotation)))")
+startup = subprocess.check_output([Path.home() / "blender/blender", "-b", "--factory-startup", "--python-expr", view_query], text=True)
+rotation = json.loads(startup.split("VIEW: ", 1)[1].splitlines()[0])
+case("op.armature.calculate_roll", before=chain_all, alternatives=[
+    {"props": {"type": roll}} for roll in ("POS_X", "POS_Z", "GLOBAL_POS_X", "GLOBAL_POS_Y", "GLOBAL_POS_Z",
+                                           "NEG_X", "NEG_Z", "GLOBAL_NEG_X", "GLOBAL_NEG_Y", "GLOBAL_NEG_Z",
+                                           "ACTIVE", "CURSOR")] + [{"view": rotation, "props": {"type": "VIEW"}}])
+edited = ["channels", {"name": "Bone", "location": [.25, .1, -.6], "scale": [1.2, .9, 1.4],
+                       "rotation_quaternion": [.8, 0, .6, 0], "bbone_curveinx": .16, "bbone_rollin": -.125, "bbone_easeout": .34}]
+turned = [pose, pick(), edited]
+for op in ("loc_clear", "rot_clear", "scale_clear", "transforms_clear", "quaternions_flip", "user_transforms_clear"):
+    case("op.pose." + op, before=turned)
+case("op.pose.rotation_mode_set", before=turned, sweep=["type"])
+case("op.pose.visual_transform_apply", before=selected + [["pose.ik_add", {}]])
+clear = ["pose.transforms_clear", {}]
+case("op.pose.copy", before=turned, alternatives=[{"after": [clear, ["pose.paste", {"factor": .5}]]}])
+case("op.pose.paste", before=turned + [["pose.copy", {}], clear], alternatives=[
+    {}, {"props": {"factor": .5, "selected_mask": True}}, {"props": {"flipped": True}}])
+new = ["pose.selection_set_add", {}]
+assign = ["pose.selection_set_add_and_assign", {}]
+groups = selected + [assign]
+for name, before in {
+    "add": groups,
+    "add_and_assign": selected,
+    "remove": groups + [new],
+    "delete_all": groups,
+    "assign": selected + [new],
+    "unassign": groups + [pick()],
+    "remove_bones": groups + [assign, pick()],
+    "select": groups + [["pose.select_all", {"action": "DESELECT"}]],
+    "deselect": groups,
+    "move": groups + [new],
+    "copy": groups,
+    "paste": groups + [["pose.selection_set_copy", {}]],
+}.items():
+    case("op.pose.selection_set_" + name, before=before)
+case("op.armature.copy_bone_color_to_selected", alternatives=[
+    {"props": {"bone_type": mode}, "before": start + [["palette", {}]]} for mode, start in [("EDIT", both), ("POSE", selected)]])
+case("op.armature.duplicate_rename", before=both, props={"search": "Bone", "replace": "Foot"})
+case("op.armature.separate", before=single)
+case("op.armature.select_similar", alternatives=[
+    {"props": {"type": mode}, "before": chain + [extra, leave, ["object.mode_set", {"mode": "EDIT"}], pick()]}
+    for mode in ("CHILDREN", "CHILDREN_IMMEDIATE", "SIBLINGS", "LENGTH", "DIRECTION", "PREFIX", "SUFFIX",
+                 "BONE_COLLECTION", "COLOR", "SHAPE")])
+case("op.pose.select_grouped", alternatives=[
+    {"props": {"type": mode}, "before": chain + [extra, pose, pick("Bone.001" if mode == "PARENT" else "Bone")] +
+     ([["keying", {}]] if mode == "KEYINGSET" else [])}
+    for mode in ("COLLECTION", "COLOR", "KEYINGSET", "CHILDREN", "CHILDREN_IMMEDIATE", "PARENT", "SIBLINGS")])
+def stack(op, bone, seed=None, props=None, options=None):
+    common = {"fields": "./parity/constraints.json", "stack": True, "bone": bone}
+    if seed:
+        common["seed"] = seed
+    if props:
+        common["props"] = props
+    checks.append({"name": op + (" bones" if bone else " objects"), "feature": "op." + op,
+                   "driver": "./parity/stack.py:run", "tolerance": {"abs": 5e-6, "rel": 2e-6},
+                   "case": common, "cases": options or [{}]})
+
+
+types = json.loads(Path(__file__).with_name("constraints.json").read_text())
+for bone in (False, True):
+    prefix = "pose." if bone else "object."
+    options = [{"props": {"type": t}} for t in types if bone or t not in ("IK", "SPLINE_IK")]
+    for op in ("constraint_add", "constraint_add_with_targets"):
+        stack(prefix + op, bone, options=options)
+    seeds = [{"type": t} for t in ("LIMIT_ROTATION", "COPY_SCALE", "COPY_LOCATION")]
+    stack(prefix + "constraints_clear", bone, seeds)
+    stack(prefix + "constraints_copy", bone, seeds)
+    owner = {"owner": "BONE" if bone else "OBJECT"}
+    for op in ("move_up", "move_down", "move_to_index", "delete", "copy", "copy_to_selected"):
+        props = dict(owner, constraint="Copy Scale")
+        if op == "move_to_index":
+            props["index"] = 2
+        stack("constraint." + op, bone, seeds, props)
+    for op, t, name, values in (
+        ("apply", "COPY_LOCATION", "Copy Location", {"target": "Other", "influence": .5}),
+        ("limitdistance_reset", "LIMIT_DISTANCE", "Limit Distance", {"distance": 3.25}),
+        ("stretchto_reset", "STRETCH_TO", "Stretch To", {"rest_length": 2.25}),
+        ("childof_set_inverse", "CHILD_OF", "Child Of", {"target": "Other", "set_inverse_pending": False}),
+        ("childof_clear_inverse", "CHILD_OF", "Child Of", {"target": "Other"}),
+    ):
+        stack("constraint." + op, bone, [dict(type=t, **values)], dict(owner, constraint=name))
+for op in ("add_target", "remove_target", "normalize_target_weights"):
+    stack("constraint." + op, False, [{"type": "ARMATURE", "targets": [.2, .3]}])
+stack("constraint.disable_keep_transform", False, [{"type": "COPY_LOCATION", "target": "Other", "influence": .5}])
+stack("constraint.followpath_path_animate", False, [{"type": "FOLLOW_PATH"}],
+      {"constraint": "Follow Path", "owner": "OBJECT", "frame_start": 3, "length": 28})
+def motion(id, sweep=(), props=None):
+    checks.append({"name": id, "feature": "op." + id, "driver": "./parity/animation.py:run",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6}, "case": {"motion": True, "props": props or {}},
+                   "sweep": sweep, "cases": [{}]})
+
+
+for op in ("blend_to_neighbor", "breakdown", "push", "relax", "blend_with_rest"):
+    motion("pose." + op, ["channels", "axis_lock"], {"factor": .3, "prev_frame": 2, "next_frame": 8})
+motion("pose.propagate", ["mode"], {"end_frame": 11})
+for owner in ("pose", "object"):
+    motion(owner + ".paths_calculate", ["display_type", "range"] + (["bake_location"] if owner == "pose" else []))
+    motion(owner + ".paths_update")
+    motion(owner + ".paths_clear")
+motion("object.paths_update_visible")
+motion("pose.paths_range_update")
+case("op.pose.armature_apply", before=turned)
+for kind, sweep, props in [
+    ("IK", ["reference_axis", "ik_type", "limit_mode"], {"chain_count": 2, "distance": .35}),
+    ("SPLINE_IK", ["xz_scale_mode", "y_scale_mode"], {"chain_count": 2}),
+]:
+    checks.append({"name": kind, "feature": "constraint." + kind, "driver": "./parity/chains.py:run",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6}, "sweep": sweep, "cases": [{}],
+                   "case": {"props": props, "location": [-.4, .2, 1.2] if kind == "IK" else [.2, -.1, .05],
+                            "points": [[0, 0, 0], [.3, .2, 1], [.8, .5, 1.6], [.9, 0, 2.2]]}})
+for op in ("create_pose_asset", "apply_pose_asset", "blend_pose_asset", "pose_asset_select_bones", "restore_previous_action",
+           "copy_as_asset", "paste_asset"):
+    props = {}
+    if op == "create_pose_asset":
+        props["pose_name"] = "Lift"
+    if op in ("apply_pose_asset", "blend_pose_asset"):
+        props.update(asset_library_type="LOCAL", asset_library_identifier="", relative_asset_identifier="Action/Lift",
+                     blend_factor=.375 if op == "blend_pose_asset" else 1.0)
+    checks.append({"name": op, "feature": "op.poselib." + op, "driver": "./parity/assets.py:check",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6},
+                   "case": {"props": props}, "cases": [{}, {"props": {"flipped": True}}] if "pose_asset" in op and "blend" in op else [{}]})
+rows = ",\n".join("    " + json.dumps(check) for check in checks)
+Path(__file__).parents[1].joinpath("parity.json").write_text(
+    '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")

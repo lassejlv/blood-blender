@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/scene/film.cpp, scene/pass.cpp, kernel/film/write.h, read.h, light_passes.h,
+// adaptive_sampling.h, cryptomatte_passes.h (Apache-2.0, Blender Foundation).
+//
+// Where light ends up. Each pixel is a run of floats, one stretch for each pass that is wanted.
+
+namespace trace
+
+// Render passes: `PassType`.
+pub const PASS_COMBINED: u32 = 0
+pub const PASS_DEPTH: u32 = 1
+pub const PASS_POSITION: u32 = 2
+pub const PASS_NORMAL: u32 = 3
+pub const PASS_ROUGHNESS: u32 = 4
+pub const PASS_UV: u32 = 5
+pub const PASS_OBJECT_ID: u32 = 6
+pub const PASS_MATERIAL_ID: u32 = 7
+pub const PASS_MIST: u32 = 8
+pub const PASS_EMISSION: u32 = 9
+pub const PASS_BACKGROUND: u32 = 10
+pub const PASS_AO: u32 = 11
+pub const PASS_DIFFUSE_COLOR: u32 = 12
+pub const PASS_GLOSSY_COLOR: u32 = 13
+pub const PASS_TRANSMISSION_COLOR: u32 = 14
+pub const PASS_DIFFUSE_DIRECT: u32 = 15
+pub const PASS_DIFFUSE_INDIRECT: u32 = 16
+pub const PASS_GLOSSY_DIRECT: u32 = 17
+pub const PASS_GLOSSY_INDIRECT: u32 = 18
+pub const PASS_TRANSMISSION_DIRECT: u32 = 19
+pub const PASS_TRANSMISSION_INDIRECT: u32 = 20
+pub const PASS_VOLUME_DIRECT: u32 = 21
+pub const PASS_VOLUME_INDIRECT: u32 = 22
+/// How shadows and light change a real floor: multiply the backdrop by it.
+pub const PASS_SHADOW_CATCHER: u32 = 23
+/// The picture without shadow catchers, to lay over that backdrop.
+pub const PASS_SHADOW_CATCHER_MATTE: u32 = 24
+pub const PASS_SAMPLE_COUNT: u32 = 25
+/// One colour pass for each light group.
+pub const PASS_LIGHTGROUPS: u32 = 26
+pub const PASS_CRYPTO_OBJECT: u32 = 27
+pub const PASS_CRYPTO_MATERIAL: u32 = 28
+pub const PASS_CRYPTO_ASSET: u32 = 29
+pub const PASS_VOLUME_SCATTER: u32 = 30
+pub const PASS_VOLUME_TRANSMIT: u32 = 31
+// Kept for the renderer itself.
+const PASS_CATCHER_COUNT: u32 = 32
+const PASS_HALF: u32 = 33
+pub const PASS_VOLUME_MAJORANT: u32 = 34
+const PASS_VOLUME_MAJORANT_COUNT: u32 = 35
+const PASS_GUIDE_SCATTER: u32 = 36
+const PASS_GUIDE_TRANSMIT: u32 = 37
+pub const PASS_AOV_COLOR: u32 = 38
+pub const PASS_AOV_VALUE: u32 = 39
+const PASS_KINDS: u64 = 40
+
+const NO_PASS: u32 = 0xffff_ffff
+
+/// What a render should keep.
+pub struct FilmSettings {
+    passes: Vec<u32> = [PASS_COMBINED]
+    lightgroups: u32 = 0
+    aov_colors: u32 = 0
+    aov_values: u32 = 0
+    /// Pairs of name and coverage kept for each cryptomatte.
+    cryptomatte_depth: u32 = 3
+}
+
+/// Where each pass sits in a pixel: `KernelFilm`.
+pub struct Film {
+    offset: [u32; 40]
+    stride: u32
+    wanted: Vec<u32>
+    lightgroups: u32
+    aov_colors: u32
+    aov_values: u32
+    crypto_slots: u32
+    /// Any pass that splits light by what it bounced off.
+    light_passes: bool
+    crypto: bool
+    data: bool
+    /// `use_approximate_shadow_catcher`: nobody asked for the catcher pass, so its shadow goes into the picture.
+    shadow_in_alpha: bool
+    /// The world is laid under the picture too.
+    fill_background: bool
+}
+
+priv fn pass_size(pass: u32, set: FilmSettings) -> u32 {
+    match pass {
+        PASS_COMBINED | PASS_SHADOW_CATCHER_MATTE | PASS_HALF => 4,
+        PASS_DEPTH | PASS_ROUGHNESS | PASS_OBJECT_ID | PASS_MATERIAL_ID | PASS_MIST | PASS_SAMPLE_COUNT | PASS_CATCHER_COUNT
+            | PASS_VOLUME_MAJORANT | PASS_VOLUME_MAJORANT_COUNT => 1,
+        PASS_LIGHTGROUPS => 3 * set.lightgroups,
+        PASS_AOV_COLOR => 4 * set.aov_colors,
+        PASS_AOV_VALUE => set.aov_values,
+        PASS_CRYPTO_OBJECT | PASS_CRYPTO_MATERIAL | PASS_CRYPTO_ASSET => 4 * ((set.cryptomatte_depth + 1) / 2),
+        _ => 3,
+    }
+}
+
+pub fn Film.new(k: Kernel, set: FilmSettings) -> Film {
+    let f = Film {
+        offset: [NO_PASS; 40], stride: 0, wanted: set.passes.clone(), lightgroups: set.lightgroups,
+        aov_colors: set.aov_colors, aov_values: set.aov_values,
+        crypto_slots: 2 * ((set.cryptomatte_depth + 1) / 2), light_passes: false, crypto: false, data: false,
+        shadow_in_alpha: k.has_catcher, fill_background: k.has_catcher && !k.world.transparent,
+    }
+    for p in set.passes { if p == PASS_SHADOW_CATCHER { f.shadow_in_alpha = false; f.fill_background = false } }
+    let all: Vec<u32> = [PASS_COMBINED, PASS_SAMPLE_COUNT]
+    if k.settings.adaptive { all.push(PASS_HALF) }
+    if k.has_catcher { for p in [PASS_SHADOW_CATCHER, PASS_CATCHER_COUNT, PASS_SHADOW_CATCHER_MATTE] { all.push(p) } }
+    if f.fill_background { all.push(PASS_BACKGROUND) }
+    for p in set.passes {
+        all.push(p)
+        let color = if p == PASS_DIFFUSE_DIRECT || p == PASS_DIFFUSE_INDIRECT { PASS_DIFFUSE_COLOR }
+            else if p == PASS_GLOSSY_DIRECT || p == PASS_GLOSSY_INDIRECT { PASS_GLOSSY_COLOR }
+            else if p == PASS_TRANSMISSION_DIRECT || p == PASS_TRANSMISSION_INDIRECT { PASS_TRANSMISSION_COLOR }
+            else { NO_PASS }
+        if color != NO_PASS { all.push(color) }
+    }
+    if k.has_volume { for p in [PASS_VOLUME_SCATTER, PASS_VOLUME_TRANSMIT, PASS_VOLUME_MAJORANT, PASS_VOLUME_MAJORANT_COUNT] { all.push(p) } }
+    if k.has_volume && (!k.settings.volume_biased || set.passes.contains(PASS_VOLUME_SCATTER) || set.passes.contains(PASS_VOLUME_TRANSMIT)) {
+        all.push(PASS_GUIDE_SCATTER)
+        all.push(PASS_GUIDE_TRANSMIT)
+    }
+    for p in all {
+        let at = p.to_u64()
+        if at >= PASS_KINDS || f.offset[at] != NO_PASS { continue }
+        f.offset[at] = f.stride
+        f.stride += pass_size(p, set)
+        if p >= PASS_DIFFUSE_DIRECT && p <= PASS_VOLUME_INDIRECT { f.light_passes = true }
+        if p >= PASS_CRYPTO_OBJECT && p <= PASS_CRYPTO_ASSET { f.crypto = true }
+        if (p >= PASS_DEPTH && p <= PASS_MIST) || (p >= PASS_DIFFUSE_COLOR && p <= PASS_TRANSMISSION_COLOR) || f.crypto ||
+            p == PASS_AOV_COLOR || p == PASS_AOV_VALUE { f.data = true }
+    }
+    f
+}
+
+@inline(always)
+fn Film.has(f: Film, pass: u32) -> bool { pass.to_u64() < PASS_KINDS && f.offset[pass.to_u64()] != NO_PASS }
+
+/// The pixel a path belongs to, inside the row its thread renders.
+@inline(always)
+fn Film.add1(f: Film, mut row: [f32], at: u64, pass: u32, v: f32) {
+    let o = f.offset[pass.to_u64()]
+    if o != NO_PASS { row[at + o.to_u64()] += v }
+}
+
+@inline(always)
+fn Film.add3(f: Film, mut row: [f32], at: u64, pass: u32, v: math.Vec3) {
+    let o = f.offset[pass.to_u64()]
+    if o != NO_PASS { put3(mut row, at + o.to_u64(), v) }
+}
+
+@inline(always)
+priv fn put3(mut row: [f32], i: u64, v: math.Vec3) {
+    row[i] += v.x
+    row[i + 1] += v.y
+    row[i + 2] += v.z
+}
+
+/// `film_overwrite_pass_float` and `_float3`
+fn Film.set1(f: Film, mut row: [f32], at: u64, pass: u32, v: f32) {
+    let o = f.offset[pass.to_u64()]
+    if o != NO_PASS { row[at + o.to_u64()] = v }
+}
+
+fn Film.set3(f: Film, mut row: [f32], at: u64, pass: u32, v: math.Vec3) {
+    let o = f.offset[pass.to_u64()]
+    if o == NO_PASS { return }
+    let i = at + o.to_u64()
+    row[i] = v.x
+    row[i + 1] = v.y
+    row[i + 2] = v.z
+}
+
+/// `film_write_cryptomatte_slots`
+fn Film.add_id(f: Film, mut row: [f32], at: u64, pass: u32, id: f32, weight: f32) {
+    let o = f.offset[pass.to_u64()]
+    if o == NO_PASS || weight == 0.0 { return }
+    let n = f.crypto_slots.to_u64()
+    for i in 0..n {
+        let j = at + o.to_u64() + i * 2
+        if row[j] == 0.0 { row[j] = id; row[j + 1] = weight; return }
+        if row[j] == id || i == n - 1 { row[j + 1] += weight; return }
+    }
+}
+
+/// `film_clamp_light`
+fn Kernel.clamp_light(k: Kernel, l: math.Vec3, bounce: i32) -> math.Vec3 {
+    let v = ensure_finite3(l)
+    let clamp = if bounce > 0 { k.settings.clamp_indirect } else { k.settings.clamp_direct }
+    if clamp == 0.0 { return v }
+    let sum = v.x.abs() + v.y.abs() + v.z.abs()
+    if sum > clamp * 3.0 { v.scale(clamp * 3.0 / sum) } else { v }
+}
+
+/// What the film has to know about the path that brings light.
+@derive(Copy)
+struct Arrival {
+    at: u64
+    sample: u32
+    visibility: u32
+    flag: u32
+    /// Whether this is the first bounce, for the direct and indirect passes.
+    direct: bool
+    diffuse: math.Vec3
+    glossy: math.Vec3
+}
+
+/// `film_write_combined_pass`, and `film_write_combined_transparent_pass` with a hole of `clear`.
+fn Film.add_combined(f: Film, k: Kernel, mut row: [f32], a: Arrival, l: math.Vec3, clear: f32) {
+    if k.has_catcher {
+        if a.flag & PATH_CATCHER_HIT == 0 {
+            f.add3(mut row, a.at, PASS_SHADOW_CATCHER_MATTE, l)
+            if clear != 0.0 { row[a.at + f.offset[PASS_SHADOW_CATCHER_MATTE.to_u64()].to_u64() + 3] += clear }
+        }
+        if a.flag & PATH_CATCHER_PASS != 0 { f.add3(mut row, a.at, PASS_SHADOW_CATCHER, l); return }
+    }
+    let i = a.at + f.offset[0].to_u64()
+    put3(mut row, i, l)
+    row[i + 3] += clear
+    if f.has(PASS_HALF) && is_class_a(a.sample) { f.add3(mut row, a.at, PASS_HALF, l.scale(2.0)) }
+    if a.flag & PATH_VOLUME_PRIMARY_TRANSMIT != 0 { f.add3(mut row, a.at, PASS_VOLUME_TRANSMIT, l) }
+    else if a.visibility & VISIBLE_SCATTER != 0 { f.add3(mut row, a.at, PASS_VOLUME_SCATTER, l) }
+}
+
+/// `film_write_transparent`
+fn Film.add_clear(f: Film, k: Kernel, mut row: [f32], at: u64, flag: u32, clear: f32) {
+    row[at + f.offset[0].to_u64() + 3] += clear
+    if k.has_catcher && flag & PATH_CATCHER_HIT == 0 { row[at + f.offset[PASS_SHADOW_CATCHER_MATTE.to_u64()].to_u64() + 3] += clear }
+    if flag & PATH_VOLUME_PRIMARY_TRANSMIT != 0 { f.add3(mut row, at, PASS_VOLUME_TRANSMIT, v3(clear, clear, clear)) }
+}
+
+/// The light passes a bounce adds to: the second half of `film_write_direct_light` and of
+/// `film_write_emission_or_background_pass`. `seen` is the pass for light seen without a bounce.
+fn Film.add_light(f: Film, mut row: [f32], a: Arrival, l: math.Vec3, seen: u32, group: i32) {
+    if a.flag & PATH_CATCHER_HIT == 0 && group >= 0 && f.has(PASS_LIGHTGROUPS) && group.to_u32() < f.lightgroups {
+        put3(mut row, a.at + f.offset[PASS_LIGHTGROUPS.to_u64()].to_u64() + 3 * group.to_u64(), l)
+    }
+    if a.flag & PATH_ANY_PASS == 0 {
+        if seen != NO_PASS { f.add3(mut row, a.at, seen, l) }
+        return
+    }
+    if a.flag & PATH_CATCHER_HIT != 0 || !f.light_passes { return }
+    let later: u32 = if a.direct { 0 } else { 1 }
+    if a.flag & PATH_SURFACE_PASS != 0 {
+        f.add3(mut row, a.at, PASS_GLOSSY_DIRECT + later, mul3(a.glossy, l))
+        f.add3(mut row, a.at, PASS_TRANSMISSION_DIRECT + later, mul3(ONE3.sub(a.diffuse).sub(a.glossy), l))
+        f.add3(mut row, a.at, PASS_DIFFUSE_DIRECT + later, mul3(a.diffuse, l))
+    } else if a.flag & PATH_VOLUME_PASS != 0 { f.add3(mut row, a.at, PASS_VOLUME_DIRECT + later, l) }
+}
+
+/// A finished or running picture. Rows go from bottom to top, as Blender keeps them.
+pub struct Image {
+    width: u32
+    height: u32
+    film: Film
+    exposure: f32
+    /// The most samples a pixel can get; the sample count pass is a part of it.
+    samples: u32
+    data: Vec<f32>
+}
+
+/// Numbers a pixel of a pass that `Image.read` returns.
+pub fn Image.channels(m: Image, pass: u32) -> u32 {
+    match pass {
+        PASS_LIGHTGROUPS => 3 * m.film.lightgroups,
+        PASS_AOV_COLOR => 4 * m.film.aov_colors,
+        PASS_AOV_VALUE => m.film.aov_values,
+        PASS_CRYPTO_OBJECT | PASS_CRYPTO_MATERIAL | PASS_CRYPTO_ASSET => 2 * m.film.crypto_slots,
+        PASS_COMBINED | PASS_SHADOW_CATCHER_MATTE => 4,
+        PASS_DEPTH | PASS_ROUGHNESS | PASS_OBJECT_ID | PASS_MATERIAL_ID | PASS_MIST | PASS_SAMPLE_COUNT | PASS_VOLUME_MAJORANT => 1,
+        _ => 3,
+    }
+}
+
+priv fn divide_even(a: f32, b: f32) -> f32 { if b != 0.0 { a / b } else { 0.0 } }
+
+/// `safe_divide_even_color`: where one channel cannot be divided, it takes the mean of the others.
+priv fn divide_color(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let x = divide_even(a.x, b.x)
+    let y = divide_even(a.y, b.y)
+    let z = divide_even(a.z, b.z)
+    if b.x == 0.0 {
+        if b.y == 0.0 { x = z; y = z } else if b.z == 0.0 { x = y; z = y } else { x = 0.5 * (y + z) }
+    } else if b.y == 0.0 {
+        if b.z == 0.0 { y = x; z = x } else { y = 0.5 * (x + z) }
+    } else if b.z == 0.0 { z = 0.5 * (x + y) }
+    v3(x, y, z)
+}
+
+priv fn read3(v: [f32], i: u64) -> math.Vec3 { v3(v[i], v[i + 1], v[i + 2]) }
+
+/// `film_calculate_shadow_catcher`
+priv fn Image.catcher(m: Image, at: u64, scale: f32) -> math.Vec3 {
+    let o = m.film.offset
+    if !m.film.has(PASS_CATCHER_COUNT) || m.data[at + o[PASS_CATCHER_COUNT.to_u64()].to_u64()] == 0.0 { return ONE3 }
+    let c = read3(m.data, at + o[PASS_SHADOW_CATCHER.to_u64()].to_u64())
+    let all = read3(m.data, at + o[0].to_u64()).sub(read3(m.data, at + o[PASS_SHADOW_CATCHER_MATTE.to_u64()].to_u64()))
+    let d = v3(if c.x != 0.0 { all.x / c.x } else { 1.0 }, if c.y != 0.0 { all.y / c.y } else { 1.0 }, if c.z != 0.0 { all.z / c.z } else { 1.0 })
+    let alpha = saturate(1.0 - m.data[at + o[0].to_u64() + 3] * scale)
+    madd(v3(1.0 - alpha, 1.0 - alpha, 1.0 - alpha), d, alpha)
+}
+
+/// One pass as plain numbers, `Image.channels` to a pixel; empty when the render did not keep it. In a scene
+/// with shadow catchers the combined picture leaves them out, as Blender's does.
+pub fn Image.read(m: Image, wanted: u32, plane: u32 = NONE) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let pass = if wanted == PASS_COMBINED && m.film.has(PASS_SHADOW_CATCHER_MATTE) { PASS_SHADOW_CATCHER_MATTE } else { wanted }
+    if !m.film.has(pass) && pass != PASS_SHADOW_CATCHER { return out }
+    let n = m.channels(pass).to_u64()
+    let stride = m.film.stride.to_u64()
+    let color = if pass >= PASS_DIFFUSE_DIRECT && pass <= PASS_TRANSMISSION_INDIRECT { PASS_DIFFUSE_COLOR + (pass - PASS_DIFFUSE_DIRECT) / 2 } else { NO_PASS }
+    let exposed = pass == PASS_COMBINED || pass == PASS_EMISSION || pass == PASS_BACKGROUND || pass == PASS_SHADOW_CATCHER_MATTE
+        || pass == PASS_LIGHTGROUPS || (pass >= PASS_DIFFUSE_DIRECT && pass <= PASS_VOLUME_INDIRECT)
+    let once = pass == PASS_DEPTH || pass == PASS_POSITION || pass == PASS_OBJECT_ID || pass == PASS_MATERIAL_ID
+    let crypto = pass >= PASS_CRYPTO_OBJECT && pass <= PASS_CRYPTO_ASSET
+    let first = 0u64
+    let end = n
+    if plane != NONE {
+        let width = if crypto || pass == PASS_AOV_COLOR { 4u64 } else if pass == PASS_LIGHTGROUPS { 3u64 }
+            else if pass == PASS_AOV_VALUE { 1u64 } else { return out }
+        first = width * plane.to_u64()
+        end = first + width
+        if end > n { return out }
+    }
+    for p in 0..(m.width * m.height).to_u64() {
+        let at = p * stride
+        let count = m.data[at + m.film.offset[PASS_SAMPLE_COUNT.to_u64()].to_u64()]
+        let scale = if once { 1.0 } else if pass == PASS_SAMPLE_COUNT { 1.0 / m.samples.to_f32() } else if count > 0.0 { 1.0 / count } else { 0.0 }
+        if pass == PASS_SHADOW_CATCHER {
+            let c = m.catcher(at, scale)
+            out.push(c.x)
+            out.push(c.y)
+            out.push(c.z)
+            continue
+        }
+        let from = at + m.film.offset[pass.to_u64()].to_u64()
+        if pass == PASS_VOLUME_MAJORANT {
+            let samples = if m.film.has(PASS_VOLUME_MAJORANT_COUNT) { m.data[at + m.film.offset[PASS_VOLUME_MAJORANT_COUNT.to_u64()].to_u64()] } else { 0.0 }
+            out.push(if samples == 0.0 { 0.0 } else { (-m.data[from] / samples).exp() })
+            continue
+        }
+        if (pass == PASS_VOLUME_SCATTER || pass == PASS_VOLUME_TRANSMIT) && m.film.has(PASS_GUIDE_SCATTER) {
+            let guide = at + m.film.offset[(PASS_GUIDE_SCATTER + (pass - PASS_VOLUME_SCATTER)).to_u64()].to_u64()
+            for i in 0u64..3 { out.push(m.data[guide + i]) }
+            continue
+        }
+        if color != NO_PASS {
+            let c = divide_color(read3(m.data, from), read3(m.data, at + m.film.offset[color.to_u64()].to_u64())).scale(m.exposure)
+            out.push(c.x)
+            out.push(c.y)
+            out.push(c.z)
+            continue
+        }
+        for i in first..end {
+            let v = m.data[from + i]
+            out.push(
+                if pass == PASS_DEPTH { if v == 0.0 { 10000000000.0 } else { v } }
+                else if pass == PASS_MIST { saturate(1.0 - v * scale) }
+                else if crypto { if i % 2 == 0 { v } else { v * scale } }
+                else if pass == PASS_AOV_COLOR || pass == PASS_AOV_VALUE { v * scale }
+                else if n == 4 && i == 3 {
+                    if pass == PASS_COMBINED && count == 0.0 { 0.0 } else { saturate(1.0 - v * scale) }
+                } else { v * scale * (if exposed { m.exposure } else { 1.0 }) },
+            )
+        }
+        if pass == PASS_SHADOW_CATCHER_MATTE && m.film.shadow_in_alpha {
+            // `film_calculate_shadow_catcher_matte_with_shadow`
+            let last = out.len() - 1
+            let alpha = out[last]
+            out[last] = (1.0 - alpha) * (1.0 - saturate(average3(m.catcher(at, scale)))) + alpha
+            if m.film.fill_background {
+                let under = (1.0 - out[last]) * scale * m.exposure
+                let b = at + m.film.offset[PASS_BACKGROUND.to_u64()].to_u64()
+                for i in 0u64..3 { out[last - 3 + i] += m.data[b + i] * under }
+                out[last] = 1.0
+            }
+        }
+    }
+    out
+}
+
+/// `film_adaptive_sampling_convergence_check`: marks a pixel whose two halves agree. Returns true when done.
+priv fn Image.settle(mut m: Image, pixel: u64, threshold: f32) -> bool {
+    let at = pixel * m.film.stride.to_u64()
+    let h = at + m.film.offset[PASS_HALF.to_u64()].to_u64()
+    if m.data[h + 3] != 0.0 { return true }
+    let c = at + m.film.offset[0].to_u64()
+    let scale = m.exposure / m.data[at + m.film.offset[PASS_SAMPLE_COUNT.to_u64()].to_u64()]
+    let difference = ((m.data[c] - m.data[h]).abs() + (m.data[c + 1] - m.data[h + 1]).abs() + (m.data[c + 2] - m.data[h + 2]).abs()) * scale
+    let intensity = (m.data[c] + m.data[c + 1] + m.data[c + 2]) * scale
+    let done = difference / (0.0001 + (if intensity < 1.0 { intensity.sqrt() } else { intensity })) < threshold
+    m.data[h + 3] = if done { 1.0 } else { 0.0 }
+    done
+}
+
+/// `film_adaptive_sampling_filter_x` and `_y`: a pixel that needs more samples takes its neighbours along.
+priv fn Image.spread(mut m: Image, from: u64, step: u64, count: u64) {
+    let w = m.film.offset[PASS_HALF.to_u64()].to_u64() + 3
+    let stride = m.film.stride.to_u64()
+    let before = false
+    for i in 0..count {
+        let at = (from + i * step) * stride + w
+        if m.data[at] == 0.0 {
+            if i > 0 && !before { m.data[at - step * stride] = 0.0 }
+            before = true
+        } else {
+            if before { m.data[at] = 0.0 }
+            before = false
+        }
+    }
+}
+
+/// Checks every pixel and returns how many still need samples.
+fn Image.adapt(mut m: Image, threshold: f32) -> u64 {
+    let width = m.width.to_u64()
+    let height = m.height.to_u64()
+    let left: u64 = 0
+    for p in 0..width * height { if !m.settle(p, threshold) { left += 1 } }
+    if left > 0 {
+        for y in 0..height { m.spread(y * width, 1, width) }
+        for x in 0..width { m.spread(x, width, height) }
+    }
+    left
+}
+
+/// `film_cryptomatte_post`: names with the most coverage first.
+fn Image.sort_ids(mut m: Image) {
+    for pass in [PASS_CRYPTO_OBJECT, PASS_CRYPTO_MATERIAL, PASS_CRYPTO_ASSET] {
+        if !m.film.has(pass) { continue }
+        for p in 0..(m.width * m.height).to_u64() {
+            let at = p * m.film.stride.to_u64() + m.film.offset[pass.to_u64()].to_u64()
+            for slot in 1..m.film.crypto_slots.to_u64() {
+                if m.data[at + slot * 2] == 0.0 { break }
+                let i = slot
+                while i > 0 && m.data[at + i * 2 + 1] > m.data[at + i * 2 - 1] {
+                    for c in 0u64..2 {
+                        let a = m.data[at + i * 2 + c]
+                        m.data[at + i * 2 + c] = m.data[at + i * 2 - 2 + c]
+                        m.data[at + i * 2 - 2 + c] = a
+                    }
+                    i -= 1
+                }
+            }
+        }
+    }
+}

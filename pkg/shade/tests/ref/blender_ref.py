@@ -12,6 +12,7 @@ import struct
 import tempfile
 
 import bpy
+import mathutils
 import numpy as np
 import OpenImageIO as oiio
 
@@ -36,8 +37,7 @@ def reset():
     s.display_settings.display_device = "sRGB"
     s.view_settings.view_transform = "Raw"
     s.render.film_transparent = False
-    w = bpy.data.worlds.new("w")
-    s.world = w
+    s.world = None
     return s
 
 
@@ -134,12 +134,76 @@ def render_layers(scene):
     return {k: np.stack([c for _, c in sorted(v, key=lambda e: order.index(e[0]) if e[0] in order else 99)], -1) for k, v in out.items()}
 
 
+def tilted_mesh(n, normals, flip, columns):
+    """One quad per pixel, tilted to face `normals`, that seen from above still fills just its
+    pixel. Where `flip` is set its front faces away from the camera."""
+    f = n * n
+    x, y = np.meshgrid(np.arange(n) + 0.5, np.arange(n) + 0.5)
+    c = np.stack([x.ravel(), y.ravel()], 1)
+    nn = np.tile([0.0, 0.0, 1.0], (f, 1))
+    nn[: len(normals)] = normals
+    co = np.zeros((f, 4, 3))
+    for k, d in enumerate(((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))):
+        co[:, k, :2] = c + d
+        co[:, k, 2] = -(nn[:, 0] * d[0] + nn[:, 1] * d[1]) / nn[:, 2]
+    idx = np.arange(f * 4).reshape(f, 4)
+    idx[: len(flip)][flip] = idx[: len(flip)][flip][:, ::-1]
+    me = bpy.data.meshes.new("tilted")
+    me.from_pydata(co.reshape(-1, 3).tolist(), [], idx.tolist())
+    add_attributes(me, f, columns)
+    return me
+
+
+def lit(columns, normals, flip, to_light, build, geometry=True):
+    """Renders the shader `build(b)` returns, lit by one sun of irradiance 1 from `to_light` and
+    nothing else, on tilted quads seen from +Z. Returns (inputs, geometry, radiance), where
+    geometry is normal, true normal, tangent, position and backfacing."""
+    columns = {k: np.asarray(v, np.float32) for k, v in columns.items()}
+    count = len(normals)
+    n = int(np.ceil(np.sqrt(count)))
+    s = reset()
+    c = s.cycles
+    c.max_bounces = 0
+    c.light_sampling_threshold = 0
+    c.blur_glossy = 0
+    c.use_light_tree = False
+    b = Builder()
+    b.mat.cycles.emission_sampling = "NONE"
+    b.columns = columns
+    shader = build(b)
+    g = b.nt.nodes.new("ShaderNodeNewGeometry")
+    outs = [b.attr(k) for k in columns] + [g.outputs[k] for k in ("Normal", "True Normal", "Tangent", "Position", "Backfacing")]
+    widths = [b.aov("o%02d" % i, o) for i, o in enumerate(outs)]
+    m = b.nt.nodes.new("ShaderNodeOutputMaterial")
+    b.nt.links.new(shader, m.inputs["Surface"])
+    me = tilted_mesh(n, normals, flip, columns)
+    me.materials.append(b.mat)
+    ob = bpy.data.objects.new("q", me)
+    for ray in ("shadow", "diffuse", "glossy", "transmission", "volume_scatter"):
+        setattr(ob, "visible_" + ray, False)
+    s.collection.objects.link(ob)
+    sun = bpy.data.lights.new("s", "SUN")
+    sun.angle = 0
+    sun.energy = 1
+    so = bpy.data.objects.new("s", sun)
+    so.rotation_mode = "QUATERNION"
+    so.rotation_quaternion = mathutils.Vector(to_light).to_track_quat("Z", "Y")
+    s.collection.objects.link(so)
+    ortho_camera(s, n)
+    layers = render_layers(s)
+    res = [layers["o%02d" % i].reshape(n * n, -1)[:count, :w] for i, w in enumerate(widths)]
+    k = len(columns)
+    return np.concatenate(res[:k], 1), np.concatenate(res[k:], 1), layers["Combined"].reshape(n * n, -1)[:count, :3]
+
+
 def ortho_camera(scene, n):
     cam = bpy.data.cameras.new("c")
     cam.type = "ORTHO"
     cam.ortho_scale = n
+    cam.clip_end = 1e4
     ob = bpy.data.objects.new("c", cam)
-    ob.location = (n / 2, n / 2, 10)
+    # Off the diagonal of each quad, where a ray may count both triangles.
+    ob.location = (n / 2 + 0.2, n / 2 + 0.1, 100)
     scene.collection.objects.link(ob)
     scene.camera = ob
     scene.render.resolution_x = scene.render.resolution_y = n

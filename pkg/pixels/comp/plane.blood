@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1: nodes/composite/nodes/node_composite_corner_pin.cc and
+// node_composite_plane_track_deform.cc, blenkernel/intern/tracking.cc and tracking_plane_tracker.cc,
+// blenlib/intern/math_geom.cc, intern/libmv/libmv/multiview/homography.cc and conditioning.cc.
+
+namespace pixels.comp
+
+/// Normalized coordinates in Blender plane-marker order: lower left, lower right, upper right, upper left.
+@derive(Copy)
+pub struct PlaneQuad { pub corners: [(f32, f32); 4] }
+
+@derive(Copy)
+pub struct PlaneMarker { pub frame: i64, pub quad: PlaneQuad }
+
+@derive(Copy)
+pub struct PlaneBlur { pub enabled: bool = false, pub samples: i64 = 16, pub shutter: f32 = 0.5 }
+
+pub struct PlaneOutput { pub image: Result, pub plane: Result }
+
+/// is_quad_convex_v2: the two diagonals must intersect.
+priv fn convex_quad(q: PlaneQuad) -> bool {
+    let p = q.corners
+    let ax = p[2].0 - p[0].0
+    let ay = p[2].1 - p[0].1
+    let bx = p[3].0 - p[1].0
+    let by = p[3].1 - p[1].1
+    let dx = p[0].0 - p[1].0
+    let dy = p[0].1 - p[1].1
+    let div = ax * by - ay * bx
+    if div == 0.0 { return false }
+    let t = (dy * bx - dx * by) / div
+    let u = (dy * ax - dx * ay) / div
+    t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0
+}
+
+/// BKE_tracking_homography_between_two_quads specialized to four exact correspondences to the
+/// unit square. Solve the forward map, then take its adjugate. libmv normalizes around the mean
+/// of the input points: the denominator there must equal one before rounding the matrix to f32.
+priv fn plane_homography(q: PlaneQuad) -> Mat3 {
+    let p = q.corners
+    let x = p[0].0.to_f64()
+    let y = p[0].1.to_f64()
+    let x1 = p[1].0.to_f64()
+    let y1 = p[1].1.to_f64()
+    let x2 = p[2].0.to_f64()
+    let y2 = p[2].1.to_f64()
+    let x3 = p[3].0.to_f64()
+    let y3 = p[3].1.to_f64()
+    let rx = x1 - x2
+    let ry = y1 - y2
+    let tx = x3 - x2
+    let ty = y3 - y2
+    let dx = x - x1 + x2 - x3
+    let dy = y - y1 + y2 - y3
+    let det = rx * ty - tx * ry
+    if det == 0.0 { return Mat3.IDENTITY }
+    let g = (dx * ty - tx * dy) / det
+    let h = (rx * dy - dx * ry) / det
+    let a = x1 - x + g * x1
+    let b = x3 - x + h * x3
+    let d = y1 - y + g * y1
+    let e = y3 - y + h * y3
+    let m = [e - y * h, y * g - d, d * h - e * g,
+        x * h - b, a - x * g, b * g - a * h,
+        b * y - x * e, x * d - a * y, a * e - b * d]
+    let norm = (m[2] * (x + x1 + x2 + x3) + m[5] * (y + y1 + y2 + y3)) * 0.25 + m[8]
+    if norm == 0.0 { return Mat3.IDENTITY }
+    let out = Mat3.IDENTITY
+    for i in 0..9 { out.m[i] = (m[i] / norm).to_f32() }
+    out
+}
+
+/// BKE_tracking_plane_marker_get_subframe_corners interpolates adjacent markers only. A gap
+/// holds the previous corners rather than blending all the way to the next key.
+priv fn plane_corners(markers: [PlaneMarker], frame: f32) -> PlaneQuad {
+    let whole = frame.to_i64()
+    let lo: u64 = 0
+    let hi = markers.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if markers[mid].frame <= whole { lo = mid } else { hi = mid }
+    }
+    let quad = markers[lo].quad
+    if hi == markers.len() || markers[hi].frame != markers[lo].frame + 1 { return quad }
+    let t = frame - whole.to_f32()
+    for i in 0..4 {
+        let a = quad.corners[i]
+        let b = markers[hi].quad.corners[i]
+        quad.corners[i] = ((1.0 - t) * a.0 + t * b.0, (1.0 - t) * a.1 + t * b.1)
+    }
+    quad
+}
+
+priv fn plane_passthrough(input: Result) -> PlaneOutput {
+    PlaneOutput { image: input.clone(), plane: Result.float(1.0) }
+}
+
+/// Corner Pin, including the anti-aliased Plane output. Nonconvex pins leave the image alone.
+pub fn corner_pin(image: Result, quad: PlaneQuad, how: Sampling) -> PlaneOutput needs { std.tasks.Tasks } {
+    let domain = image.domain.realized(true)
+    let own = prepare(image, .Color, domain)
+    let input = pick(own, image)
+    if input.single || !convex_quad(quad) { return plane_passthrough(input) }
+    let m = plane_homography(quad)
+    if m == Mat3.IDENTITY { return plane_passthrough(input) }
+    deform_plane(input, domain, [m], how)
+}
+
+/// Plane Track Deform. Markers are in increasing clip-frame order; an empty slice means no track.
+/// The output covers the clip, even when the source image has a different resolution.
+pub fn plane_track_deform(image: Result, markers: [PlaneMarker], clip: TrackClip, scene_frame: i64, blur: PlaneBlur)
+    -> PlaneOutput needs { std.tasks.Tasks }
+{
+    let own = prepare(image, .Color, image.domain.realized(true))
+    let input = pick(own, image)
+    if input.single || markers.is_empty() { return plane_passthrough(input) }
+    let samples = if blur.enabled { std.num.clamp(blur.samples, 1, 64) } else { 1 }
+    let shutter = if samples == 1 { 0.0 } else { std.f32.min(1.0, std.f32.max(0.0, blur.shutter)) }
+    let start = scene_frame.to_f32() - shutter
+    let step = shutter * 2.0 / samples.to_f32()
+    let matrices: Vec<Mat3> = []
+    for i in 0..samples {
+        let frame = start + step * i.to_f32() - clip.start.to_f32() + 1.0
+        matrices.push(plane_homography(plane_corners(markers, frame)))
+    }
+    deform_plane(input, Domain.of(clip.size), matrices, Sampling { interpolation: .Anisotropic })
+}
+
+priv fn deform_plane(input: Result, domain: Domain, matrices: [Mat3], how: Sampling) -> PlaneOutput needs { std.tasks.Tasks } {
+    let mask = Result.new(.Float, domain, false)
+    let size = domain.data
+    let raw = mask.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut raw, size.x.to_u64()) { y, mut row =>
+        plane_mask_row(matrices, size, how, y, mut row)
+    }
+    let plane = smaa(mask, 0.1, 2.0, 25)
+    let image = Result.new(.Color, domain, false)
+    let dst = image.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut dst, size.x.to_u64() * 4) { y, mut row =>
+        plane_color_row(input, matrices, plane, how, y.to_i64(), mut row)
+    }
+    PlaneOutput { image: move image, plane: move plane }
+}
+
+priv fn plane_mask_row(matrices: [Mat3], size: Size, how: Sampling, row: u64, mut dst: [f32]) {
+    let clip_x = (how.interpolation is .Anisotropic) || (how.extension_x is .Clip)
+    let clip_y = (how.interpolation is .Anisotropic) || (how.extension_y is .Clip)
+    let y = (row.to_f32() + 0.5) / size.y.to_f32()
+    for col in 0..dst.len() {
+        let x = (col.to_f32() + 0.5) / size.x.to_f32()
+        let sum: f32 = 0.0
+        for m in matrices {
+            let z = m.m[2] * x + m.m[5] * y + m.m[8]
+            if z == 0.0 { continue }
+            let (u, v) = m.point(x, y)
+            if clip_x && (u / z < 0.0 || u / z > 1.0) { continue }
+            if clip_y && (v / z < 0.0 || v / z > 1.0) { continue }
+            sum += 1.0
+        }
+        dst[col] = sum / matrices.len().to_f32()
+    }
+}
+
+priv fn plane_color_row(input: Result, matrices: [Mat3], plane: Result, how: Sampling, row: i64, mut dst: [f32]) {
+    let w = plane.w().to_f32()
+    let h = plane.h().to_f32()
+    let y = (row.to_f32() + 0.5) / h
+    for col in 0..plane.w() {
+        let alpha = plane.load1(col, row)
+        if alpha == 0.0 { continue }
+        let x = (col.to_f32() + 0.5) / w
+        let sum = std.simd.f32x4.splat(0.0)
+        for m in matrices {
+            let z = m.m[2] * x + m.m[5] * y + m.m[8]
+            if z == 0.0 { continue }
+            let (u, v) = m.point(x, y)
+            if how.interpolation is .Anisotropic {
+                let j = Jacobian {
+                    xx: (m.m[0] * z - u * m.m[2]) / (z * z * w),
+                    xy: (m.m[1] * z - v * m.m[2]) / (z * z * w),
+                    yx: (m.m[3] * z - u * m.m[5]) / (z * z * h),
+                    yy: (m.m[4] * z - v * m.m[5]) / (z * z * h),
+                }
+                sum = sum + input.ewa(u / z, v / z, j, .Extend, .Extend)
+            } else {
+                sum = sum + input.sample(u / z, v / z, how.interpolation, how.extension_x, how.extension_y)
+            }
+        }
+        let average = sum / std.simd.f32x4.splat(matrices.len().to_f32())
+        store_px(mut dst, 4, col, average * std.simd.f32x4.splat(alpha))
+    }
+}

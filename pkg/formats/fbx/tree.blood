@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The two containers of FBX, as read by blender/extern/ufbx/ufbx.c (ufbxi_binary_parse_node,
+// ufbxi_ascii_next_token, ufbxi_ascii_parse_node) and written by
+// blender/scripts/addons_core/io_scene_fbx/encode_bin.py.
+
+namespace formats.fbx
+
+const MAGIC: [u8; 21] = b"Kaydara FBX Binary  \x00"
+const DEEPEST: u32 = 64
+/// No node.
+const NIL: u32 = 0xffff_ffff
+
+/// A value of a node. Arrays and strings stay where they are in the file until someone asks for them.
+@derive(Copy)
+enum Value {
+    Int(i64)
+    Real(f64)
+    /// In the file, or in `Tree.text` when `own`.
+    Text { from: u64, to: u64, own: bool }
+    /// `kind` is that of the elements: i l f d b c, or t for numbers as text.
+    Array { kind: u8, count: u64, packed: bool, from: u64, to: u64 }
+}
+
+struct Node { name: str, from: u32, to: u32, first: u32 = 0xffff_ffff, next: u32 = 0xffff_ffff }
+
+/// Node 0 is the file itself.
+struct Tree { nodes: Vec<Node> = [], values: Vec<Value> = [], text: Vec<u8> = [], version: u32 = 0, ascii: bool = false, big: bool = false }
+
+priv fn no(at: u64, why: str) -> formats.Bad { formats.bad("FBX", at, why) }
+
+priv fn word(d: [u8], at: u64, big: bool) -> u32 {
+    let (a, b, c, e) = (d[at].to_u32(), d[at + 1].to_u32(), d[at + 2].to_u32(), d[at + 3].to_u32())
+    if big { a << 24 | b << 16 | c << 8 | e } else { a | b << 8 | c << 16 | e << 24 }
+}
+
+priv fn long(d: [u8], at: u64, big: bool) -> u64 {
+    let a = word(d, at, big).to_u64()
+    let b = word(d, at + 4, big).to_u64()
+    if big { a << 32 | b } else { a | b << 32 }
+}
+
+pub fn parse_tree(d: [u8]) -> Tree fails { formats.Bad } {
+    let t = Tree {}
+    t.nodes.push(Node { name: "", from: 0, to: 0 })
+    if d.len() >= 27 && d[0..21] == MAGIC {
+        t.big = d[22] != 0
+        t.version = word(d, 23, t.big)
+        let _ = binary_nodes(d, 27, d.len(), 0, 0, mut t)?
+        return t
+    }
+    if !looks_like_text(d) { fail no(0, "not an FBX file") }
+    t.ascii = true
+    t.version = text_version(d)
+    let at: u64 = 0
+    let last = NIL
+    loop {
+        at = skip_blank(d, at)
+        if at >= d.len() { break }
+        let (n, next) = text_node(d, at, 0, mut t)?
+        link(mut t, 0, mut last, n)
+        at = next
+    }
+    if t.version == 0 { t.version = 7400 }
+    t
+}
+
+priv fn link(mut t: Tree, parent: u32, mut last: u32, n: u32) {
+    if last == NIL { t.nodes[parent.to_u64()].first = n } else { t.nodes[last.to_u64()].next = n }
+    last = n
+}
+
+priv fn binary_nodes(d: [u8], from: u64, limit: u64, parent: u32, depth: u32, mut t: Tree) -> u64 fails { formats.Bad } {
+    if depth > DEEPEST { fail no(from, "nodes are nested too deep") }
+    let at = from
+    let last = NIL
+    let wide = t.version >= 7500
+    let head: u64 = if wide { 25 } else { 13 }
+    loop {
+        if limit - at < head {
+            fail no(at, "the file ends inside of a node")
+        }
+        let end = if wide { long(d, at, t.big) } else { word(d, at, t.big).to_u64() }
+        let count = if wide { long(d, at + 8, t.big) } else { word(d, at + 4, t.big).to_u64() }
+        let name_len = d[at + head - 1].to_u64()
+        if end == 0 && name_len == 0 {
+            if parent != 0 && at + head != limit { fail no(at, "a block ends before its declared length") }
+            return at + head
+        }
+        if end < at + head || end > limit || name_len > end - at - head { fail no(at, "a node ends outside of its block") }
+        let name = formats.text_of(d[at + head..at + head + name_len])
+        let n = t.nodes.len().to_u32()
+        let first = t.values.len().to_u32()
+        let p = at + head + name_len
+        for _ in 0..count { p = binary_value(d, p, end, mut t)? }
+        t.nodes.push(Node { name, from: first, to: t.values.len().to_u32() })
+        link(mut t, parent, mut last, n)
+        if p < end { let _ = binary_nodes(d, p, end, n, depth + 1, mut t)? }
+        at = end
+    }
+}
+
+priv fn binary_value(d: [u8], from: u64, end: u64, mut t: Tree) -> u64 fails { formats.Bad } {
+    if from >= end { fail no(from, "a node has fewer values than it says") }
+    let kind = d[from]
+    let at = from + 1
+    let size: u64 = match kind { 'C' | 'B' | 'Z' => 1, 'Y' => 2, 'I' | 'F' => 4, 'D' | 'L' => 8, 'S' | 'R' => 4, 'i' | 'l' | 'f' | 'd' | 'b' | 'c' => 12, _ => 0 }
+    if size == 0 { fail no(from, "unknown type of value ${kind}") }
+    if size > end - at { fail no(at, "a value ends outside of its node") }
+    let after = at + size
+    match kind {
+        'C' | 'B' | 'Z' => t.values.push(.Int(d[at].to_i64())),
+        'Y' => {
+            let v = if t.big { d[at].to_u16() << 8 | d[at + 1].to_u16() } else { d[at].to_u16() | d[at + 1].to_u16() << 8 }
+            t.values.push(.Int(v.to_i16().to_i64()))
+        },
+        'I' => t.values.push(.Int(word(d, at, t.big).to_i32().to_i64())),
+        'L' => t.values.push(.Int(long(d, at, t.big).to_i64())),
+        'F' => t.values.push(.Real(std.f32.from_bits(word(d, at, t.big)).to_f64())),
+        'D' => t.values.push(.Real(std.f64.from_bits(long(d, at, t.big)))),
+        'S' | 'R' => {
+            let n = word(d, at, t.big).to_u64()
+            if n > end - after { fail no(at, "a string ends outside of its node") }
+            t.values.push(.Text { from: after, to: after + n, own: false })
+            after += n
+        },
+        _ => {
+            let count = word(d, at, t.big).to_u64()
+            let packed = word(d, at + 4, t.big)
+            let n = word(d, at + 8, t.big).to_u64()
+            if packed > 1 { fail no(at, "an array has the unknown encoding $packed") }
+            if packed == 0 { n = count * element_size(kind) }
+            if n > end - after { fail no(at, "an array ends outside of its node") }
+            // Deflate cannot shrink data more than about a thousandfold.
+            if packed == 1 && count * element_size(kind) > (n + 16) * 1040 { fail no(at, "an array says it has $count elements in $n bytes") }
+            t.values.push(.Array { kind, count, packed: packed == 1, from: after, to: after + n })
+            after += n
+        },
+    }
+    after
+}
+
+priv fn element_size(kind: u8) -> u64 { match kind { 'i' | 'f' => 4, 'l' | 'd' => 8, _ => 1 } }
+
+/// A line `; FBX 7.4.0 project file` or a header node near the start.
+priv fn looks_like_text(d: [u8]) -> bool {
+    let end = std.num.min(d.len(), 16384)
+    for i in 0..end {
+        if d[i] != 'F' { continue }
+        if starts(d, i, "FBXHeaderExtension:") { return true }
+        if starts(d, i, "FBX ") && i > 0 && (d[i - 1] == ' ' || d[i - 1] == ';') { return true }
+    }
+    false
+}
+
+priv fn starts(d: [u8], at: u64, word: str) -> bool {
+    if d.len() - at < word.len() { return false }
+    for i in 0..word.len() { if d[at + i] != word.byte(i) { return false } }
+    true
+}
+
+/// Version 7400 out of `; FBX 7.4.0`.
+priv fn text_version(d: [u8]) -> u32 {
+    let end = std.num.min(d.len(), 16384)
+    for i in 0..end {
+        if d[i] != ';' { continue }
+        let at = i + 1
+        while at < d.len() && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+        if !starts(d, at, "FBX ") || d.len() - at < 9 { continue }
+        let (a, b, c) = (d[at + 4], d[at + 6], d[at + 8])
+        if is_digit(a) && is_digit(b) && is_digit(c) && d[at + 5] == '.' && d[at + 7] == '.' { return (a - '0').to_u32() * 1000 + (b - '0').to_u32() * 100 + (c - '0').to_u32() * 10 }
+    }
+    0
+}
+
+@inline(always)
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline(always)
+priv fn is_letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
+
+/// Skips white space and comments.
+@inline
+priv fn skip_blank(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() {
+        if d[at] == ';' { while at < d.len() && d[at] != '\n' { at += 1 } }
+        else if d[at] == ' ' || d[at] == '\t' || d[at] == '\r' || d[at] == '\n' { at += 1 }
+        else { break }
+    }
+    at
+}
+
+priv fn text_node(d: [u8], from: u64, depth: u32, mut t: Tree) -> (u32, u64) fails { formats.Bad } {
+    if depth > DEEPEST { fail no(from, "nodes are nested too deep") }
+    let at = from
+    while at < d.len() && (is_letter(d[at]) || is_digit(d[at]) || d[at] == '-' || d[at] == '(' || d[at] == ')') { at += 1 }
+    let name = formats.text_of(d[from..at])
+    at = skip_blank(d, at)
+    if name.is_empty() || at >= d.len() || d[at] != ':' { fail no(from, "expected a node") }
+    at = skip_blank(d, at + 1)
+    let n = t.nodes.len().to_u32()
+    let first = t.values.len().to_u32()
+    let is_array = false
+    loop {
+        if at >= d.len() { break }
+        let c = d[at]
+        if c == ',' {
+            at = skip_blank(d, at + 1)
+            continue
+        }
+        if c == '"' { at = text_string(d, at, mut t)? }
+        else if c == '*' {
+            at = text_array(d, at, mut t)?
+            is_array = true
+            break
+        } else if is_digit(c) || c == '-' || c == '+' || c == '.' { at = text_number(d, at, mut t)? }
+        else if is_letter(c) {
+            let p = at
+            while p < d.len() && (is_letter(d[p]) || is_digit(d[p]) || d[p] == '-' || d[p] == '(' || d[p] == ')') { p += 1 }
+            let q = skip_blank(d, p)
+            // The next node starts here: this one has no more values.
+            if q < d.len() && d[q] == ':' { break }
+            t.values.push(.Int(c.to_i64()))
+            at = p
+        } else { break }
+        at = skip_blank(d, at)
+        if at >= d.len() || d[at] != ',' { break }
+    }
+    t.nodes.push(Node { name, from: first, to: t.values.len().to_u32() })
+    at = skip_blank(d, at)
+    if is_array || at >= d.len() || d[at] != '{' { return (n, at) }
+    at = skip_blank(d, at + 1)
+    let last = NIL
+    loop {
+        if at >= d.len() { fail no(from, "the file ends inside of a node") }
+        if d[at] == '}' { return (n, skip_blank(d, at + 1)) }
+        let (child, next) = text_node(d, at, depth + 1, mut t)?
+        link(mut t, n, mut last, child)
+        at = next
+    }
+}
+
+priv fn text_number(d: [u8], from: u64, mut t: Tree) -> u64 fails { formats.Bad } {
+    let at = from
+    let whole = true
+    while at < d.len() && (is_digit(d[at]) || is_letter(d[at]) || d[at] == '-' || d[at] == '+' || d[at] == '.' || d[at] == '#' || d[at] == '(' || d[at] == ')') {
+        if !is_digit(d[at]) && !(at == from) { whole = false }
+        at += 1
+    }
+    let start = if d[from] == '+' { from + 1 } else { from }
+    if whole && d[from] != '.' {
+        let r = formats.scan_i64(d, start, at)
+        if r.ok && r.next == at {
+            t.values.push(.Int(r.value))
+            return at
+        }
+    }
+    t.values.push(.Real(number_as_text(d, start, at)))
+    at
+}
+
+/// A number, or what C libraries print for those that are none: `1.#INF`, `-1.#IND`, `nan(ind)`.
+priv fn number_as_text(d: [u8], from: u64, to: u64) -> f64 {
+    for i in from..to {
+        if d[i] == '#' || d[i] == 'n' || d[i] == 'N' {
+            let k = if d[i] == '#' { i + 1 } else { i }
+            if k + 2 < to && (d[k] == 'I' || d[k] == 'i') && (d[k + 2] == 'F' || d[k + 2] == 'f') { return if d[from] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+            if d[i] != '#' && i > from && (d[i - 1] == 'i' || d[i - 1] == 'I') { return if d[from] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+            return std.f64.NAN
+        }
+    }
+    let r = formats.scan_f64(d, from, to)
+    if r.ok { r.value } else { 0.0 }
+}
+
+priv fn text_string(d: [u8], from: u64, mut t: Tree) -> u64 fails { formats.Bad } {
+    let at = from + 1
+    let plain = true
+    while at < d.len() && d[at] != '"' {
+        if d[at] == '&' { plain = false }
+        at += 1
+    }
+    if at >= d.len() { fail no(from, "a string has no end") }
+    if plain {
+        t.values.push(.Text { from: from + 1, to: at, own: false })
+        return at + 1
+    }
+    let start = t.text.len()
+    let i = from + 1
+    while i < at {
+        if starts(d, i, "&quot;") {
+            t.text.push('"')
+            i += 6
+        } else if starts(d, i, "&cr;") {
+            t.text.push('\r')
+            i += 4
+        } else if starts(d, i, "&lf;") {
+            t.text.push('\n')
+            i += 4
+        } else {
+            t.text.push(d[i])
+            i += 1
+        }
+    }
+    t.values.push(.Text { from: start, to: t.text.len(), own: true })
+    at + 1
+}
+
+/// `*12 { a: 1,2,3 }`.
+priv fn text_array(d: [u8], from: u64, mut t: Tree) -> u64 fails { formats.Bad } {
+    let r = formats.scan_i64(d, from + 1, d.len())
+    if !r.ok || r.value < 0 { fail no(from, "an array has no length") }
+    let at = skip_blank(d, r.next)
+    if at >= d.len() || d[at] != '{' { fail no(at, "an array has no contents") }
+    at = skip_blank(d, at + 1)
+    while at < d.len() && is_letter(d[at]) { at += 1 }
+    at = skip_blank(d, at)
+    if at < d.len() && d[at] == ':' { at += 1 }
+    let end = std.bytes.find_byte(d, at, d.len(), '}')
+    if end >= d.len() { fail no(from, "the file ends inside of an array") }
+    t.values.push(.Array { kind: 't', count: r.value.to_u64(), packed: false, from: at, to: end })
+    end + 1
+}
+
+/// Goes through the children of a node: `let c = t.first(n); while c != NIL { ..; c = t.next(c) }`.
+@inline(always)
+pub fn Tree.first(t: Tree, n: u32) -> u32 { t.nodes[n.to_u64()].first }
+
+@inline(always)
+pub fn Tree.next(t: Tree, n: u32) -> u32 { t.nodes[n.to_u64()].next }
+
+pub fn Tree.name(t: Tree, n: u32) -> view str { t.nodes[n.to_u64()].name }
+
+/// The first child by that name, or NIL.
+pub fn Tree.child(t: Tree, n: u32, name: str) -> u32 {
+    if n == NIL { return NIL }
+    let c = t.first(n)
+    while c != NIL {
+        if t.nodes[c.to_u64()].name == name { return c }
+        c = t.next(c)
+    }
+    NIL
+}
+
+pub fn Tree.count(t: Tree, n: u32) -> u64 { if n == NIL { 0 } else { (t.nodes[n.to_u64()].to - t.nodes[n.to_u64()].from).to_u64() } }
+
+pub fn Tree.value(t: Tree, n: u32, i: u64) -> Option<Value> {
+    if i >= t.count(n) { return .None }
+    .Some(t.values[t.nodes[n.to_u64()].from.to_u64() + i])
+}
+
+pub fn whole(x: f64) -> i64 {
+    if x.is_nan() { return 0 }
+    if x >= 9.2e18 { return std.i64.MAX }
+    if x <= -9.2e18 { return std.i64.MIN }
+    x.to_i64()
+}
+
+pub fn Tree.int(t: Tree, n: u32, i: u64) -> Option<i64> {
+    match t.value(n, i) {
+        .Some(.Int(x)) => .Some(x),
+        .Some(.Real(x)) => .Some(whole(x)),
+        _ => .None,
+    }
+}
+
+pub fn Tree.real(t: Tree, n: u32, i: u64) -> Option<f64> {
+    match t.value(n, i) {
+        .Some(.Int(x)) => .Some(x.to_f64()),
+        .Some(.Real(x)) => .Some(x),
+        _ => .None,
+    }
+}
+
+pub fn Tree.bytes(t: Tree, d: [u8], n: u32, i: u64) -> Option<Vec<u8>> {
+    match t.value(n, i) {
+        .Some(.Text { from, to, own }) => {
+            let out: Vec<u8> = Vec.with_capacity(to - from)
+            if own { out.push_bytes(t.text.view_of()[from..to]) } else { out.push_bytes(d[from..to]) }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn Tree.string(t: Tree, d: [u8], n: u32, i: u64) -> Option<str> {
+    match t.value(n, i) {
+        .Some(.Text { from, to, own }) => .Some(formats.text_of(if own { t.text.view_of()[from..to] } else { d[from..to] })),
+        _ => .None,
+    }
+}
+
+/// All numbers of a node, from an array or from single values.
+pub fn Tree.reals(t: Tree, d: [u8], n: u32) -> Vec<f64> fails { formats.Bad } {
+    let out: Vec<f64> = []
+    if n == NIL { return out }
+    let at = t.nodes[n.to_u64()].from.to_u64()
+    if t.count(n) == 1 {
+        if t.values[at] is .Array { kind, count, packed, from, to } {
+            if kind == 't' { return text_reals(d, count, from, to) }
+            let raw: Vec<u8> = []
+            if packed { raw = unpack(d, from, to, count * element_size(kind))? }
+            let b: [u8] = if packed { raw } else { d[from..to] }
+            out.reserve(count)
+            for i in 0..count { out.push(element_real(b, i, kind, t.big)) }
+            return out
+        }
+    }
+    for i in 0..t.count(n) { out.push(t.real(n, i) ?? 0.0) }
+    out
+}
+
+pub fn Tree.ints(t: Tree, d: [u8], n: u32) -> Vec<i64> fails { formats.Bad } {
+    let out: Vec<i64> = []
+    if n == NIL { return out }
+    let at = t.nodes[n.to_u64()].from.to_u64()
+    if t.count(n) == 1 {
+        if t.values[at] is .Array { kind, count, packed, from, to } {
+            if kind == 't' { return text_ints(d, count, from, to) }
+            let raw: Vec<u8> = []
+            if packed { raw = unpack(d, from, to, count * element_size(kind))? }
+            let b: [u8] = if packed { raw } else { d[from..to] }
+            out.reserve(count)
+            for i in 0..count { out.push(element_int(b, i, kind, t.big)) }
+            return out
+        }
+    }
+    for i in 0..t.count(n) { out.push(t.int(n, i) ?? 0) }
+    out
+}
+
+/// Numbers cut to 32 bits, as C casts them.
+pub fn Tree.words(t: Tree, d: [u8], n: u32) -> Vec<u32> fails { formats.Bad } { [x.to_u32() for x in t.ints(d, n)?] }
+
+priv fn unpack(d: [u8], from: u64, to: u64, size: u64) -> Vec<u8> fails { formats.Bad } {
+    let out: Vec<u8> = []
+    let r = try std.compress.deflate.inflate_zlib_into(d[from..to], std.compress.deflate.Options { max_out: size, size_hint: std.num.min(size, 4_194_304) }, mut out)
+    if r is .Err(_) || out.len() != size { fail no(from, "an array cannot be decompressed") }
+    out
+}
+
+@inline
+priv fn element_real(b: [u8], i: u64, kind: u8, big: bool) -> f64 {
+    match kind {
+        'd' => std.f64.from_bits(long(b, i * 8, big)),
+        'f' => std.f32.from_bits(word(b, i * 4, big)).to_f64(),
+        'i' => word(b, i * 4, big).to_i32().to_f64(),
+        'l' => long(b, i * 8, big).to_i64().to_f64(),
+        _ => b[i].to_f64(),
+    }
+}
+
+@inline
+priv fn element_int(b: [u8], i: u64, kind: u8, big: bool) -> i64 {
+    match kind {
+        'i' => word(b, i * 4, big).to_i32().to_i64(),
+        'l' => long(b, i * 8, big).to_i64(),
+        'd' => whole(std.f64.from_bits(long(b, i * 8, big))),
+        'f' => whole(std.f32.from_bits(word(b, i * 4, big)).to_f64()),
+        _ => b[i].to_i64(),
+    }
+}
+
+priv fn number_end(d: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && d[at] != ',' && d[at] > ' ' { at += 1 }
+    at
+}
+
+priv fn skip_commas(d: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && (d[at] == ',' || d[at] <= ' ') { at += 1 }
+    at
+}
+
+priv fn text_reals(d: [u8], count: u64, from: u64, to: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(std.num.min(count, to - from))
+    let at = skip_commas(d, from, to)
+    while at < to {
+        let r = formats.scan_f64(d, at, to)
+        let end = r.next
+        if r.ok && (end == to || d[end] == ',' || d[end] <= ' ') { out.push(r.value) } else {
+            end = number_end(d, at, to)
+            out.push(number_as_text(d, at, end))
+        }
+        at = skip_commas(d, end, to)
+    }
+    out
+}
+
+priv fn text_ints(d: [u8], count: u64, from: u64, to: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(std.num.min(count, to - from))
+    let at = skip_commas(d, from, to)
+    while at < to {
+        let r = formats.scan_i64(d, at, to)
+        let end = r.next
+        if r.ok && (end == to || d[end] == ',' || d[end] <= ' ') { out.push(r.value) } else {
+            end = number_end(d, at, to)
+            out.push(if is_letter(d[at]) && end == at + 1 { d[at].to_i64() } else { whole(number_as_text(d, at, end)) })
+        }
+        at = skip_commas(d, end, to)
+    }
+    out
+}
