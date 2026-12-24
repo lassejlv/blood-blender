@@ -54,6 +54,8 @@ def attribute_array(attribute, count):
     field, size, kind = ATTRIBUTE[attribute.data_type]
     a = numpy.empty(count * size, dtype={"u8": bool}.get(kind, TYPES[kind]))
     attribute.data.foreach_get(field, a)
+    if size == 16:  # Blender stores matrices column by column; results are row by row.
+        a = a.reshape(-1, 4, 4).transpose(0, 2, 1).ravel()
     return a, size, kind
 
 
@@ -103,16 +105,78 @@ def points(pc, w, only=None):
             "attributes": attributes(pc, w, only)}
 
 
+def volume(vol, w):
+    """Every grid as the box of its active voxels: where the box starts, how big it is, the values in it."""
+    import openvdb
+    path = os.path.join(w.folder, "%s.vdb" % w.case)
+    vol.grids.save(filepath=path)
+    out = {}
+    for grid in sorted(openvdb.readAll(path)[0], key=lambda g: g.name):
+        low, high = grid.evalActiveVoxelBoundingBox()
+        size = [b - a + 1 for a, b in zip(low, high)] if grid.activeVoxelCount() else [0, 0, 0]
+        wide = 3 if isinstance(grid.background, tuple) else 1
+        a = numpy.zeros(size + ([3] if wide == 3 else []), numpy.float32)
+        if a.size:
+            grid.copyToArray(a, ijk=low)
+        out["grid %s box" % grid.name] = values([*low, *size], w, 6, "i32")
+        out["grid %s" % grid.name] = values(a, w, wide)
+        out["grid %s transform" % grid.name] = transforms([list(zip(*grid.transform_matrix()))], w) if hasattr(
+            grid, "transform_matrix") else values([x for i in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1))
+                                                   for x in grid.transform.indexToWorld(i)], w, 3)
+    os.remove(path)
+    return out
+
+
+def grease_pencil(gp, w, only=None):
+    """The strokes each layer shows, as curves."""
+    out = {}
+    for layer in gp.layers:
+        frame = layer.current_frame()
+        if frame is None:
+            continue
+        d = frame.drawing
+        offsets = numpy.empty(len(d.curve_offsets), numpy.int32)
+        d.curve_offsets.foreach_get("value", offsets)
+        at = d.attributes.get("position")
+        positions = attribute_array(at, len(at.data))[0] if at else []
+        out["layer " + layer.name] = {
+            "kind": "curves", "offsets": w.array(offsets if len(offsets) else [0], "i32"),
+            "positions": w.array(positions), "attributes": attributes(d, w, only)}
+    return out
+
+
 def geometry(ob, w, only=None):
     """Whatever an evaluated object holds, by component."""
+    return geometry_set(ob.evaluated_geometry(), w, only)
+
+
+def geometry_set(g, w, only=None):
     out = {}
-    g = ob.evaluated_geometry()
     if g.mesh is not None:
         out["mesh"] = mesh(g.mesh, w, only)
     if g.curves is not None:
         out["curves"] = curves(g.curves, w, only)
     if g.pointcloud is not None:
         out["points"] = points(g.pointcloud, w, only)
+    if g.volume is not None:
+        out.update(volume(g.volume, w))
+    if g.grease_pencil is not None:
+        out.update(grease_pencil(g.grease_pencil, w, only))
+    places = g.instances_pointcloud()
+    if places is not None and len(places.points):
+        at = places.attributes
+        out["instances"] = {"kind": "transforms", "matrices": w.array(attribute_array(at["instance_transform"], len(places.points))[0])}
+        refs = attribute_array(at[".reference_index"], len(places.points))[0]
+        out["instances reference"] = values(refs, w, 1, "i32")
+        for i, r in enumerate(g.instance_references()):
+            if isinstance(r, bpy.types.GeometrySet):
+                for name, item in geometry_set(r, w, only).items():
+                    out["instance %d %s" % (i, name)] = item
+            else:
+                out["instance %d" % i] = text([getattr(r, "name", "")])
+    # An object always has a mesh. Without a vertex, and with something beside it, it says nothing.
+    if len(out) > 1 and "mesh" in out and not len(g.mesh.vertices):
+        del out["mesh"]
     return out
 
 

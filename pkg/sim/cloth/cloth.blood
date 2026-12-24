@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/cloth.cc and simulation/intern/SIM_mass_spring.cc.
+
+/// Cloth, and hair, which Blender runs as a cloth made of loose edges.
+namespace sim.cloth
+
+const PINNED: u32 = 1
+const NO_SELF: u32 = 2
+const NO_OBJECT: u32 = 4
+
+const VERSION: u32 = 1
+
+/// `ClothVertex`, in world space.
+@derive(Copy)
+pub struct Vert {
+    x: math.Vec3
+    v: math.Vec3
+    /// Where the mesh had it at the last frame, and has it now.
+    xold: math.Vec3
+    xconst: math.Vec3
+    xrest: math.Vec3
+    /// Collisions: the place at the end and the start of a step, and the way between.
+    tx: math.Vec3
+    txold: math.Vec3
+    tv: math.Vec3
+    impulse: math.Vec3 = math.Vec3.ZERO
+    /// What collisions add to `tv`.
+    push: math.Vec3 = math.Vec3.ZERO
+    hits: u32 = 0
+    flags: u32 = 0
+    goal: f32 = 0.0
+    shrink: f32 = 0.0
+    structural: f32 = 0.0
+    shear: f32 = 0.0
+    bending: f32 = 0.0
+    internal: f32 = 0.0
+    pressure: f32 = 0.0
+}
+
+/// `ClothHairData`: the root of the hair a vertex belongs to, and how stiff that hair is.
+@derive(Copy)
+pub struct Root {
+    /// The axes of the root in the world, unit length: `z_axis` points along the hair.
+    rot: math.Mat3
+    stiffness: f32 = 1.0
+    /// Which way the segment after this vertex rests, in the frame of the hair. Set by `new_hair`.
+    rest: math.Vec3 = math.Vec3.ZERO
+}
+
+@derive(Copy, Eq, Show)
+pub enum Bad {
+    /// The mesh has no edges, or an index points outside it.
+    Mesh,
+    /// An array has another length than the mesh has vertices.
+    Length,
+    /// A setting that cannot be: no steps, or a number that is not one.
+    Setting,
+}
+
+/// What a frame needs beside the cloth.
+@derive(Copy)
+pub struct World {
+    gravity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -9.81 }
+    use_gravity: bool = true
+    weights: sim.effect.Weights = sim.effect.Weights {}
+    /// `render.fps`.
+    fps: f32 = 24.0
+    /// How many frames of time pass, 1 unless time is remapped.
+    frames: f32 = 1.0
+}
+
+/// `ClothSolverResult` of the last frame.
+@derive(Copy)
+pub struct Report {
+    converged: bool = true
+    steps: u32 = 0
+    max_iterations: u32 = 0
+    min_iterations: u32 = 0
+    avg_iterations: f32 = 0.0
+    max_error: f32 = 0.0
+    min_error: f32 = 0.0
+    avg_error: f32 = 0.0
+}
+
+/// A cloth in motion. `settings`, `collision` and `groups` may change between frames.
+pub struct Cloth {
+    settings: Settings
+    collision: Collision
+    groups: Groups
+    verts: Vec<Vert>
+    springs: Vec<Spring>
+    corners: Vec<u32>
+    tris: Vec<[u32; 3]>
+    /// Kept for hair, whose edges collide.
+    edges: Vec<[u32; 2]>
+    /// One for each vertex of a hair, empty for cloth.
+    roots: Vec<Root>
+    sewn: Set<u64>
+    /// `avg_spring_len`.
+    average: f32
+    /// The step, in frames. The quality counts when the cloth is made.
+    dt: f32
+    volume: f32 = 0.0
+    acceleration: math.Vec3 = math.Vec3.ZERO
+    solver: sim.cloth.solver.Solver
+    /// Where the vertices were when the trees were built, and the distances built into them.
+    first: Vec<math.Vec3>
+    tree: sim.bvh.Bvh
+    self_tree: sim.bvh.Bvh
+    margins: [f32; 2]
+    report: Report = Report {}
+}
+
+/// Makes a cloth from a mesh in its place at the first frame. `matrix` is `matrix_world`.
+pub fn Cloth.new(m: Mesh, matrix: math.Mat4, settings: Settings, collision: Collision, move groups: Groups) -> Cloth fails { Bad } {
+    make(m, matrix, settings, collision, move groups, [])?
+}
+
+/// Makes hair: loose edges, each hair a run of edges from the root up, and a `Root` a vertex. See
+/// `strands`, which builds such a mesh as Blender's particle hair does.
+pub fn Cloth.new_hair(m: Mesh, matrix: math.Mat4, settings: Settings, collision: Collision, move groups: Groups, roots: [Root]) -> Cloth fails { Bad } {
+    if roots.len() != m.verts.len() { fail .Length }
+    if m.faces() > 0 || !m.tris.is_empty() { fail .Mesh }
+    make(m, matrix, settings, collision, move groups, roots)?
+}
+
+priv fn finite(xs: [f32]) -> bool {
+    for x in xs { if !std.f32.is_finite(x) { return false } }
+    true
+}
+
+pub fn Settings.sound(s: Settings) -> bool {
+    if s.quality == 0 || s.quality > 1_000_000 { return false }
+    if s.time_scale < 0.0 || s.time_scale > 1.0e6 || s.voxel_cell_size < 0.0 { return false }
+    finite([
+        s.time_scale, s.mass, s.air_damping, s.tension_stiffness, s.tension_stiffness_max, s.compression_stiffness,
+        s.compression_stiffness_max, s.shear_stiffness, s.shear_stiffness_max, s.bending_stiffness, s.bending_stiffness_max,
+        s.tension_damping, s.compression_damping, s.shear_damping, s.bending_damping, s.pin_stiffness, s.goal_friction,
+        s.goal_default, s.shrink_min, s.shrink_max, s.sewing_force_max, s.internal_spring_max_length,
+        s.internal_spring_max_diversion, s.internal_tension_stiffness, s.internal_tension_stiffness_max,
+        s.internal_compression_stiffness, s.internal_compression_stiffness_max, s.uniform_pressure_force, s.target_volume,
+        s.pressure_factor, s.fluid_density, s.internal_friction, s.voxel_cell_size, s.density_target, s.density_strength,
+    ])
+}
+
+pub fn Collision.sound(c: Collision) -> bool {
+    finite([c.distance_min, c.impulse_clamp, c.self_distance_min, c.self_friction, c.self_impulse_clamp])
+}
+
+pub fn Groups.fit(g: Groups, n: u64) -> bool {
+    for k in [
+        g.pin.len(), g.structural.len(), g.shear.len(), g.bending.len(), g.shrink.len(), g.internal.len(), g.pressure.len(),
+        g.self_collisions.len(), g.object_collisions.len(),
+    ] {
+        if k != 0 && k != n { return false }
+    }
+    true
+}
+
+/// `cloth_from_object` and `do_init_cloth`.
+priv fn make(m: Mesh, matrix: math.Mat4, settings: Settings, collision: Collision, move groups: Groups, roots: [Root]) -> Cloth fails { Bad } {
+    let n = m.verts.len()
+    if !m.sound() { fail .Mesh }
+    if !groups.fit(n) { fail .Length }
+    if !settings.sound() || !collision.sound() { fail .Setting }
+    let verts: Vec<Vert> = Vec.with_capacity(n)
+    let resting = !m.rest.is_empty() && !settings.use_dynamic_mesh
+    for i in 0..n {
+        let x = sim.cloth.linear.point(matrix, m.verts[i])
+        if !x.is_finite() { fail .Mesh }
+        let xrest = if resting { sim.cloth.linear.point(matrix, m.rest[i]) } else { x }
+        verts.push(Vert { x, v: math.Vec3.ZERO, xold: x, xconst: x, xrest, tx: x, txold: x, tv: math.Vec3.ZERO })
+    }
+    let hair = !roots.is_empty()
+    weigh(mut verts, settings, collision, groups)
+    let net = build(settings, m, verts)
+    let solver = sim.cloth.solver.Solver.new(n)
+    if hair { solver.frame = [r.rot for r in roots] }
+    for i in 0..n {
+        solver.mass[i] = settings.mass
+        solver.set_motion(i, verts[i].x, verts[i].v)
+    }
+    let first: Vec<math.Vec3> = [v.x for v in verts]
+    let tris: Vec<[u32; 3]> = [t for t in m.tris]
+    let edges: Vec<[u32; 2]> = if hair { [e for e in m.edges] } else { [] }
+    let Net { springs, corners, sewn, average } = move net
+    let c = Cloth {
+        settings
+        collision
+        groups: move groups
+        verts: move verts
+        springs: move springs
+        corners: move corners
+        tree: sprout(first, tris, edges, collision.distance_min)
+        self_tree: sprout(first, tris, [], collision.self_distance_min)
+        tris: move tris
+        edges: move edges
+        roots: [r for r in roots]
+        sewn: move sewn
+        average
+        dt: 1.0 / settings.quality.to_f32()
+        solver: move solver
+        first: move first
+        margins: [collision.distance_min, collision.self_distance_min]
+    }
+    if hair { c.comb_rest() }
+    if settings.use_pressure && !settings.use_pressure_volume { c.volume = c.rest_volume() }
+    c
+}
+
+/// `bvhtree_build_from_cloth`.
+priv fn sprout(x: [math.Vec3], tris: [[u32; 3]], edges: [[u32; 2]], margin: f32) -> sim.bvh.Bvh {
+    let t = sim.bvh.Bvh.new(std.num.max(tris.len(), edges.len()), margin, 4, 26)
+    for i in 0..tris.len() {
+        let c = tris[i]
+        t.insert(i.to_i32(), [x[c[0].to_u64()], x[c[1].to_u64()], x[c[2].to_u64()]])
+    }
+    for i in 0..edges.len() { t.insert(i.to_i32(), [x[edges[i][0].to_u64()], x[edges[i][1].to_u64()]]) }
+    t.balance()
+    t
+}
+
+/// `cloth_apply_vgroup`.
+priv fn weigh(mut verts: [Vert], s: Settings, c: Collision, g: Groups) {
+    let any = (c.use_self_collision && !g.self_collisions.is_empty()) || (c.use_collision && !g.object_collisions.is_empty())
+        || !g.pressure.is_empty() || !g.structural.is_empty() || !g.bending.is_empty() || !g.shrink.is_empty()
+        || !g.internal.is_empty() || !g.pin.is_empty() || !g.shear.is_empty()
+    if !any { return }
+    for i in 0..verts.len() {
+        let v = verts[i]
+        v.goal = 0.0
+        v.flags = 0
+        if !g.pin.is_empty() {
+            let w = g.pin[i]
+            if w < 0.0 {
+                v.goal = s.goal_default
+            } else {
+                v.goal = (w * w) * (w * w)
+                if v.goal >= 0.999 { v.flags |= PINNED }
+            }
+        }
+        if !g.structural.is_empty() { v.structural = g.structural[i] }
+        if !g.shear.is_empty() { v.shear = g.shear[i] }
+        if !g.bending.is_empty() { v.bending = g.bending[i] }
+        if !g.self_collisions.is_empty() && g.self_collisions[i] > 0.0 { v.flags |= NO_SELF }
+        if !g.object_collisions.is_empty() && g.object_collisions[i] > 0.0 { v.flags |= NO_OBJECT }
+        v.shrink = if g.shrink.is_empty() { 0.0 } else { g.shrink[i] }
+        if !g.internal.is_empty() { v.internal = g.internal[i] }
+        if !g.pressure.is_empty() { v.pressure = g.pressure[i] }
+        verts[i] = v
+    }
+}
+
+/// `cloth_update_springs`: the weights of the ends.
+priv fn Cloth.stiffen(mut c: Cloth) {
+    let angular = c.settings.bending_model == .Angular
+    for s in mut c.springs {
+        let a = c.verts[s.i.to_u64()]
+        let b = c.verts[s.j.to_u64()]
+        s.linear = 0.0
+        if angular && s.kind & BENDING != 0 { s.angular = (b.bending + a.bending) / 2.0 }
+        if s.kind & STRUCTURAL != 0 {
+            s.linear = (b.structural + a.structural) / 2.0
+        } else if s.kind & SHEAR != 0 {
+            s.linear = (b.shear + a.shear) / 2.0
+        } else if s.kind == BENDING {
+            s.linear = (b.bending + a.bending) / 2.0
+        } else if s.kind & INTERNAL != 0 {
+            s.linear = (b.internal + a.internal) / 2.0
+        } else if s.kind == BENDING_HAIR {
+            s.linear = if c.roots.is_empty() {
+                (a.bending + b.bending) / 2.0
+            } else {
+                (c.roots[s.i.to_u64()].stiffness + c.roots[s.j.to_u64()].stiffness) / 2.0
+            }
+        }
+    }
+    c.comb()
+}
+
+/// `cloth_update_spring_lengths`.
+priv fn Cloth.measure(mut c: Cloth) {
+    let sum: f32 = 0.0
+    let count: u64 = 0
+    for s in mut c.springs {
+        if s.kind != SEWING {
+            let shrink: f32 = if s.kind & (STRUCTURAL | SHEAR | BENDING | INTERNAL) != 0 { shrinking(c.settings, c.verts, s.i, s.j) } else { 1.0 }
+            s.rest = c.verts[s.j.to_u64()].xrest.distance(c.verts[s.i.to_u64()].xrest) * shrink
+            if s.kind & BENDING != 0 && s.a_len > 0 { s.angle = rest_angle(c.verts, s, c.corners) }
+        }
+        if s.kind & STRUCTURAL != 0 {
+            sum += s.rest
+            count += 1
+        }
+    }
+    c.average = if count > 0 { sum / count.to_f32() } else { sum }
+}
+
+/// `cloth_get_pressure_weights`: nothing for a face that feels no pressure.
+@inline(always)
+priv fn Cloth.pressing(c: Cloth, t: [u32; 3]) -> Option<[f32; 3]> {
+    if c.groups.pressure.is_empty() { return .Some([1.0; 3]) }
+    let w: [f32; 3] = [c.verts[t[0].to_u64()].pressure, c.verts[t[1].to_u64()].pressure, c.verts[t[2].to_u64()].pressure]
+    if w[0] == 0.0 || w[1] == 0.0 || w[2] == 0.0 { .None } else { .Some(w) }
+}
+
+/// `cloth_calc_rest_volume`.
+priv fn Cloth.rest_volume(c: Cloth) -> f32 {
+    let sum: f32 = 0.0
+    for t in c.tris {
+        if c.pressing(t) is .Some(_) {
+            sum += c.verts[t[0].to_u64()].xrest.cross(c.verts[t[1].to_u64()].xrest).dot(c.verts[t[2].to_u64()].xrest)
+        }
+    }
+    sum / 6.0
+}
+
+/// The part of `cloth_calc_force` about pressure.
+priv fn Cloth.press(mut c: Cloth, gravity: math.Vec3) {
+    let s = c.settings
+    let difference: f32 = 0.0
+    let factor: f32 = 1.0
+    let rest = if s.use_pressure_volume { s.target_volume } else { c.volume }
+    if rest > 1.0e-6 {
+        let sum: f32 = 0.0
+        for t in c.tris { if c.pressing(t) is .Some(_) { sum += c.solver.volume6(t) } }
+        factor = rest / (sum / 6.0)
+        difference = factor - 1.0
+        let most: f32 = std.f32.abs(s.uniform_pressure_force) + 200.0
+        if difference > most { difference = most }
+    }
+    difference += s.uniform_pressure_force
+    difference *= s.pressure_factor
+    let density: f32 = s.fluid_density * 1000.0
+    let local: Vec<f32> = []
+    if std.f32.abs(density) > 1.0e-6 {
+        let up = gravity
+        if density > 0.0 {
+            up = up.sub(c.acceleration)
+            density *= factor
+        }
+        up = up.scale(density)
+        for x in c.solver.x { local.push(x.dot(up)) }
+        let force: f32 = 0.0
+        let area: f32 = 0.0
+        for t in c.tris {
+            if c.pressing(t) is .Some(_) {
+                let a = c.solver.area(t)
+                force += (local[t[0].to_u64()] + local[t[1].to_u64()] + local[t[2].to_u64()]) * a / 3.0
+                area += a
+            }
+        }
+        difference -= force / area
+    }
+    if local.is_empty() && !(std.f32.abs(difference) > 1.0e-6) { return }
+    for k in 0..c.tris.len() {
+        let t = c.tris[k]
+        if c.pressing(t) is .Some(w) { c.solver.pressure(t, difference, local, w) }
+    }
+}
+
+/// `cloth_calc_spring_force` for every spring.
+priv fn Cloth.pull(mut c: Cloth) {
+    let s = c.settings
+    let angular = s.bending_model == .Angular
+    let resist = s.resist_compress && !angular
+    let per = c.average + sim.vec.FLT_EPSILON
+    let corners = c.corners.view_of()
+    for k in 0..c.springs.len() {
+        let e = c.springs[k]
+        let i = e.i.to_u64()
+        let j = e.j.to_u64()
+        if angular && e.kind & BENDING != 0 && e.a_len > 0 {
+            let stiff = s.bending_stiffness + e.angular * std.f32.abs(s.bending_stiffness_max - s.bending_stiffness)
+            let a = corners[e.a.to_u64()..(e.a + e.a_len).to_u64()]
+            let b = corners[e.b.to_u64()..(e.b + e.b_len).to_u64()]
+            c.solver.hinge(i, j, a, b, e.angle, stiff * e.rest * 0.1, s.bending_damping)
+        }
+        if e.kind & (STRUCTURAL | SEWING | INTERNAL) != 0 {
+            let p = sim.cloth.solver.Linear { rest: e.rest, tension: 0.0, tension_damp: s.tension_damping }
+            if e.kind & INTERNAL != 0 {
+                let t = s.internal_tension_stiffness
+                    + e.linear * std.f32.abs(s.internal_tension_stiffness_max - s.internal_tension_stiffness)
+                let q = s.internal_compression_stiffness
+                    + e.linear * std.f32.abs(s.internal_compression_stiffness_max - s.internal_compression_stiffness)
+                p.tension = t / per
+                p.compression = q / per
+                p.compression_damp = s.compression_damping
+                if p.tension == 0.0 { p.tension_damp = 0.0 }
+                if p.compression == 0.0 { p.compression_damp = 0.0 }
+            } else {
+                let t = s.tension_stiffness + e.linear * std.f32.abs(s.tension_stiffness_max - s.tension_stiffness)
+                p.tension = t / per
+            }
+            if e.kind & SEWING != 0 {
+                p.clamp = s.sewing_force_max
+            } else {
+                if e.kind & STRUCTURAL != 0 {
+                    let q = s.compression_stiffness
+                        + e.linear * std.f32.abs(s.compression_stiffness_max - s.compression_stiffness)
+                    p.compression = q / per
+                    p.compression_damp = s.compression_damping
+                }
+                p.resist_compress = resist
+                p.buckles = angular
+            }
+            c.solver.spring(i, j, p)
+        } else if e.kind & SHEAR != 0 {
+            let t = s.shear_stiffness + e.linear * std.f32.abs(s.shear_stiffness_max - s.shear_stiffness)
+            let p = sim.cloth.solver.Linear { rest: e.rest, tension: t / per, tension_damp: s.shear_damping, resist_compress: resist }
+            c.solver.spring(i, j, p)
+        } else if e.kind & BENDING != 0 {
+            let stiff = s.bending_stiffness + e.linear * std.f32.abs(s.bending_stiffness_max - s.bending_stiffness)
+            let kb: f32 = stiff / (20.0 * per)
+            c.solver.bend(i, j, e.rest, kb, kb * s.bending_damping)
+        } else if e.kind & BENDING_HAIR != 0 {
+            let kb: f32 = (e.linear * s.bending_stiffness) / (20.0 * per)
+            c.solver.strand(j, e.k.to_u64(), e.target, kb, kb * s.bending_damping)
+        }
+    }
+}
+
+/// `cloth_calc_force`.
+priv fn Cloth.forces(
+    mut c: Cloth,
+    time: f32,
+    w: World,
+    mut effectors: [sim.effect.Effector],
+    mut colliders: [sim.collider.Collider],
+    tex: (u64, math.Vec3) -> sim.effect.Texel,
+) {
+    let s = c.settings
+    let gravity = if w.use_gravity { w.gravity.scale(0.001 * w.weights.gravity) } else { math.Vec3.ZERO }
+    for i in 0..c.verts.len() {
+        c.solver.gravity(i, s.mass, gravity)
+        let v = c.verts[i]
+        if v.flags & PINNED == 0 && v.goal > sim.vec.FLT_EPSILON {
+            let x = sim.vec.interp(v.xold, v.xconst, time / s.time_scale)
+            let k = v.goal * s.pin_stiffness / (c.average + sim.vec.FLT_EPSILON)
+            c.solver.goal(i, x, v.xconst.sub(v.xold), k, s.goal_friction * 0.01)
+        }
+    }
+    c.solver.drag(s.air_damping * 0.01)
+    if s.use_pressure && c.roots.is_empty() { c.press(gravity) }
+    if !effectors.is_empty() { c.blow(w, mut effectors, mut colliders, tex) }
+    c.pull()
+}
+
+/// The part of `cloth_calc_force` about force fields.
+priv fn Cloth.blow(
+    mut c: Cloth,
+    w: World,
+    mut effectors: [sim.effect.Effector],
+    mut colliders: [sim.collider.Collider],
+    tex: (u64, math.Vec3) -> sim.effect.Texel,
+) {
+    let n = c.verts.len()
+    let faces = c.roots.is_empty() && !c.tris.is_empty()
+    let hides = false
+    for e in effectors { hides = hides || e.field.use_absorption }
+    if hides { for k in 0..colliders.len() { colliders[k].move_to(0.0, 1.0, true) } }
+    let wind: Vec<math.Vec3> = Vec.with_capacity(n)
+    let force: Vec<math.Vec3> = Vec.with_capacity(n)
+    let has_wind = false
+    let has_force = false
+    for i in 0..n {
+        let x = c.solver.outward(i, c.solver.x[i])
+        let v = c.solver.outward(i, c.solver.v[i])
+        let p = sim.effect.Point.from_location(x, v, i.to_i64(), w.fps)
+        let push = sim.effect.Push {}
+        sim.effect.apply_textured(mut effectors, colliders, .Some(w.weights), true, mut p, mut push, tex)
+        wind.push(push.wind)
+        force.push(push.force)
+        has_wind = has_wind || !sim.vec.is_zero(push.wind)
+        has_force = has_force || !sim.vec.is_zero(push.force)
+    }
+    if !faces {
+        // Blender adds both into one sum as it goes, so with several fields the last bit can differ.
+        for i in 0..n { c.solver.vertex_wind(i, wind[i].add(force[i])) }
+        return
+    }
+    for k in 0..c.tris.len() {
+        let t = c.tris[k]
+        if has_wind { c.solver.face_wind(t, wind) }
+        if has_force { c.solver.face_force(t, force) }
+    }
+}
+
+/// One frame, without textured force fields. `mesh` is the mesh below the cloth in object space at
+/// the new frame: pinned vertices go there. `colliders` have been told to `advance` to the same
+/// frame. The effectors are those of the frame, without what `sim.effect.relevant` leaves out.
+pub fn Cloth.step(
+    mut c: Cloth,
+    mesh: [math.Vec3],
+    matrix: math.Mat4,
+    w: World,
+    mut effectors: [sim.effect.Effector],
+    mut colliders: [sim.collider.Collider],
+) fails { Bad } {
+    c.step_textured(mesh, matrix, w, mut effectors, mut colliders) { _, _ =>
+        sim.effect.Texel { intensity: 0.0, r: 0.0, g: 0.0, b: 0.0, has_rgb: false }
+    }?
+}
+
+/// `step` with textures for `.Texture` fields: `tex(number of the effector, place)`.
+pub fn Cloth.step_textured(
+    mut c: Cloth,
+    mesh: [math.Vec3],
+    matrix: math.Mat4,
+    w: World,
+    mut effectors: [sim.effect.Effector],
+    mut colliders: [sim.collider.Collider],
+    tex: (u64, math.Vec3) -> sim.effect.Texel,
+) fails { Bad } {
+    let n = c.verts.len()
+    if mesh.len() != n || !c.groups.fit(n) || (!c.roots.is_empty() && c.roots.len() != n) { fail .Length }
+    if !c.settings.sound() || !c.collision.sound() || !std.f32.is_finite(w.frames) || w.frames < 0.0 || w.frames > 1.0e6 { fail .Setting }
+    let s = c.settings
+    for i in 0..n {
+        let v = c.verts[i]
+        v.xold = v.xconst
+        v.txold = v.x
+        v.xconst = sim.cloth.linear.point(matrix, mesh[i])
+        if s.use_dynamic_mesh { v.xrest = v.xconst }
+        c.verts[i] = v
+        c.solver.mass[i] = s.mass
+    }
+    weigh(mut c.verts, s, c.collision, c.groups)
+    if s.use_dynamic_mesh || !c.groups.shrink.is_empty() || s.shrink_min != 0.0 { c.measure() }
+    c.stiffen()
+    c.solve(w, mut effectors, mut colliders, tex)
+}
+
+/// `SIM_cloth_solve`.
+priv fn Cloth.solve(
+    mut c: Cloth,
+    w: World,
+    mut effectors: [sim.effect.Effector],
+    mut colliders: [sim.collider.Collider],
+    tex: (u64, math.Vec3) -> sim.effect.Texel,
+) {
+    let n = c.verts.len()
+    let s = c.settings
+    let scale = w.frames * s.time_scale
+    let dt = c.dt * scale
+    let pins = !c.groups.pin.is_empty()
+    let sloshes = s.use_pressure && s.fluid_density > 0.0
+    c.report = Report {}
+    if pins {
+        for i in 0..n {
+            let v = c.verts[i]
+            if v.flags & PINNED != 0 { c.solver.v[i] = c.solver.inward(i, v.xconst.sub(v.xold).scale(1.0 / s.time_scale)) }
+        }
+    }
+    if !sloshes { c.acceleration = math.Vec3.ZERO }
+    let at: f32 = 0.0
+    while at < scale {
+        c.solver.clear_constraints()
+        for i in 0..n {
+            if c.verts[i].flags & PINNED != 0 { c.solver.pin(i, math.Vec3.ZERO) }
+            c.verts[i].hits = 0
+        }
+        c.solver.clear_forces()
+        c.forces(at, w, mut effectors, mut colliders, tex)
+        let out = c.solver.solve_velocities(dt)
+        c.report.add(out, dt)
+        c.answer_collisions(at, dt, scale, mut colliders)
+        if !c.roots.is_empty() { c.share_motion() }
+        if sloshes { c.feel_acceleration(dt) }
+        c.solver.solve_positions(dt)
+        c.solver.accept()
+        for i in 0..n {
+            let v = c.verts[i]
+            if pins && v.flags & PINNED != 0 {
+                c.solver.x[i] = c.solver.inward(i, sim.vec.interp(v.xold, v.xconst, (at + dt) / s.time_scale))
+            }
+            c.verts[i].txold = c.solver.outward(i, c.solver.x[i])
+        }
+        let next = at + dt
+        if next == at { break }
+        at = next
+    }
+    for i in 0..n {
+        c.verts[i].x = c.solver.outward(i, c.solver.x[i])
+        c.verts[i].v = c.solver.outward(i, c.solver.v[i])
+        c.verts[i].txold = c.verts[i].x
+    }
+}
+
+/// `cloth_record_result`.
+priv fn Report.add(mut r: Report, o: sim.cloth.solver.Outcome, dt: f32) {
+    let good = o.status == .Success
+    if good {
+        r.min_error = if r.steps > 0 { sim.vec.min(r.min_error, o.error) } else { o.error }
+        r.max_error = if r.steps > 0 { sim.vec.max(r.max_error, o.error) } else { o.error }
+        r.avg_error += o.error * dt
+    }
+    r.min_iterations = if r.steps > 0 { std.num.min(r.min_iterations, o.iterations) } else { o.iterations }
+    r.max_iterations = std.num.max(r.max_iterations, o.iterations)
+    r.avg_iterations += o.iterations.to_f32() * dt
+    r.converged = r.converged && good
+    r.steps += 1
+}
+
+/// `cloth_calc_average_acceleration`.
+priv fn Cloth.feel_acceleration(mut c: Cloth, dt: f32) {
+    let total = math.Vec3.ZERO
+    for i in 0..c.verts.len() { total = total.add(c.solver.vnew[i].sub(c.solver.v[i])) }
+    total = total.scale(1.0 / dt / c.verts.len().to_f32())
+    c.acceleration = sim.vec.interp(total, c.acceleration, sim.cmath.pow(0.25, dt))
+}
+
+/// Where the vertices are, in world space.
+pub fn Cloth.positions(c: Cloth) -> Vec<math.Vec3> { [v.x for v in c.verts] }
+
+/// Where the vertices are in the space of the object, as the modifier returns them.
+/// `inverse` is the inverse of the object's matrix.
+pub fn Cloth.local_positions(c: Cloth, inverse: math.Mat4) -> Vec<math.Vec3> {
+    [sim.cloth.linear.point(inverse, v.x) for v in c.verts]
+}
