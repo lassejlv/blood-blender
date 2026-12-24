@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports editors/space_nla/nla_edit.cc, nla_select.cc and blenkernel/intern/nla.cc.
+namespace anim_edit
+
+priv enum StripTool { ApplyScale, SingleUser, Duplicate(bool), Side(StripSide, bool), Snap(StripSnap), Clip(str), Sound }
+
+priv fn strip_tool(mut c: ops.Context, op: StripTool) -> ops.Status fails { ops.Error } {
+    if op is .Side(.Check, _) { return .Cancelled }
+    let changed = false
+    let time = c.doc.active_scene().frame_current.to_f32()
+    for p in c.doc.selected() {
+        let data = c.doc.main.id(p).animation_data
+        if data.tweak.is_some() { continue }
+        let touched = match op {
+            .Clip(name) => {
+                let .Some(action) = c.doc.main.actions.find(name) else { fail .Failed("No action named $name") }
+                let a = c.doc.main.actions.at(action)
+                let slot = a.data.slot_to_assign("OB", c.doc.main.objects.name(p), data.last_slot_identifier) ?? 0
+                let s = new_clip(c.doc, action, slot)
+                s.frame_end += time - s.frame_start
+                s.frame_start = time
+                add_to_tracks(mut data.nla_tracks, s)
+            },
+            .Sound => {
+                if !c.doc.main.speakers.has(c.doc.main.objects.at(p).data) { continue }
+                add_to_tracks(mut data.nla_tracks, core.NlaStrip {
+                    name: "NLA Strip", type: .Sound, frame_start: time, frame_end: time + 10.0, select: true,
+                    extrapolation: .Nothing, use_sync_length: false,
+                })
+            },
+            .Side(mode, extend) => {
+                for track in mut data.nla_tracks {
+                    for strip in mut track.strips {
+                        if strip.depth > 0 { continue }
+                        let hit = if mode == .Left { strip.frame_start < time + 0.1 } else { strip.frame_end > time - 0.1 }
+                        if hit || !extend { strip.select = hit && (!extend || !strip.select); if !strip.select { strip.active = false } }
+                    }
+                }
+                true
+            },
+            .Snap(mode) => snap_strips(mut data.nla_tracks, c.doc.active_scene(), mode),
+            .Duplicate(linked) => duplicate_strips(mut c.doc, mut data.nla_tracks, linked),
+            .SingleUser | .ApplyScale => scale_or_duplicate(mut c.doc, mut data.nla_tracks, op is .ApplyScale),
+        }
+        if touched { c.doc.main.set_animation(p, data); changed = true }
+    }
+    if changed { .Finished } else { .Cancelled }
+}
+
+priv fn insert_track(mut tracks: Vec<core.NlaTrack>, pos: u64, move clip: core.NlaStrip) {
+    let name = anim.unique_name("NlaTrack", ".", [t.name.clone() for t in tracks])
+    for t in mut tracks { t.active = false }
+    let track = core.NlaTrack { name, active: true, select: true, strips: [move clip] }
+    tracks.insert(pos, move track) catch { std.NotFound { .. } => return }
+}
+
+priv fn add_to_tracks(mut tracks: Vec<core.NlaTrack>, source: core.NlaStrip) -> bool {
+    let changed = false
+    let n = tracks.len()
+    for i in 0..n {
+        if tracks[i].lock || !tracks[i].select { continue }
+        let s = source.clone()
+        s.name = anim.unique_name(source.name, ".", strip_names(tracks))
+        if !has_children(tracks[i].strips) && fits(tracks[i].strips, s) {
+            tracks[i].strips.push(move s)
+            sort_clips(mut tracks[i].strips)
+        } else {
+            let at = tracks.len()
+            insert_track(mut tracks, at, move s)
+        }
+        changed = true
+    }
+    changed
+}
+
+priv fn duplicate_action(mut d: core.Doc, a: core.Ptr) -> core.Ptr {
+    let name = d.main.actions.name(a).to_owned()
+    d.main.duplicate(a, name)
+}
+
+priv fn duplicate_strips(mut d: core.Doc, mut tracks: Vec<core.NlaTrack>, linked: bool) -> bool {
+    let changed = false
+    let original = [t.name.clone() for t in tracks]
+    let names = strip_names(tracks)
+    for step in 0..original.len() {
+        let name = original[original.len() - step - 1].clone()
+        let .Some(i) = tracks.find_index({ t => t.name == name }) else { continue }
+        if tracks[i].lock || has_children(tracks[i].strips) { continue }
+        let copies: Vec<core.NlaStrip> = []
+        for strip in mut tracks[i].strips {
+            if !strip.select { continue }
+            let dupe = strip.clone()
+            strip.select = false
+            strip.active = false
+            if !linked && d.main.actions.has(dupe.action) { dupe.action = duplicate_action(mut d, dupe.action) }
+            dupe.name = anim.unique_name(dupe.name, ".", names)
+            names.push(dupe.name.clone())
+            copies.push(move dupe)
+        }
+        for copy in copies {
+            let .Some(at) = tracks.find_index({ t => t.name == name }) else { continue }
+            if at + 1 < tracks.len() && !tracks[at + 1].lock && !has_children(tracks[at + 1].strips) && fits(tracks[at + 1].strips, copy) {
+                tracks[at + 1].strips.push(copy.clone())
+                sort_clips(mut tracks[at + 1].strips)
+            } else {
+                let pos = if at + 1 < tracks.len() { at + 2 } else { 0 }
+                insert_track(mut tracks, pos, copy.clone())
+            }
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn scale_or_duplicate(mut d: core.Doc, mut tracks: Vec<core.NlaTrack>, scale: bool) -> bool {
+    let changed = false
+    let copied: Map<core.Ptr, u64> = Map.new()
+    for track in mut tracks {
+        if track.lock { continue }
+        if !scale { track.strips.reverse() }
+        for s in mut track.strips {
+            if !s.select || s.depth > 0 || s.type != .Clip || !d.main.actions.has(s.action) { continue }
+            let users = if scale { d.users(s.action) } else { d.real_users(s.action) }
+            let prev = copied.get_cloned(s.action) ?? 0
+            if users > prev + 1 {
+                copied.insert(s.action, prev + 1)
+                s.action = duplicate_action(mut d, s.action)
+                changed = true
+            }
+            if !scale { continue }
+            let mapping = anim.NlaStrip {
+                start: s.frame_start, end: s.frame_end, action_start: s.action_frame_start, action_end: s.action_frame_end,
+                scale: s.scale, repeat: s.repeat, reverse: s.use_reverse,
+            }
+            let a = d.main.actions.edit(s.action)
+            for layer in mut a[0].data.layers {
+                for strip in mut layer.strips {
+                    for b in mut strip.bags {
+                        if b.slot != s.action_slot_handle { continue }
+                        for f in mut b.curves {
+                            for k in mut f.keys {
+                                k.handle_left[0] = mapping.to_strip_time(k.handle_left[0], .Map)
+                                k.co[0] = mapping.to_strip_time(k.co[0], .Map)
+                                k.handle_right[0] = mapping.to_strip_time(k.handle_right[0], .Map)
+                            }
+                            f.sort()
+                            f.update_handles()
+                        }
+                    }
+                }
+            }
+            if a[0].data.range is .Some(r) { a[0].data.range = .Some([mapping.to_strip_time(r[0], .Map), mapping.to_strip_time(r[1], .Map)]) }
+            s.action_frame_start = mapping.to_strip_time(s.action_frame_start, .Map)
+            s.action_frame_end = mapping.to_strip_time(s.action_frame_end, .Map)
+            s.scale = 1.0
+            changed = true
+        }
+        if !scale { track.strips.reverse() }
+    }
+    changed
+}
+
+priv fn snap_strips(mut tracks: Vec<core.NlaTrack>, scene: core.Scene, mode: StripSnap) -> bool {
+    let changed = false
+    let fps = scene.render.fps.to_f32() / scene.render.fps_base
+    let count = tracks.len()
+    for i in 0..count {
+        if tracks[i].lock || has_children(tracks[i].strips) { continue }
+        let old = std.mem.take(mut tracks[i].strips)
+        let group = false
+        let delta: f32 = 0.0
+        for clip in old {
+            let s = clip.clone()
+            if s.select {
+                if !group {
+                    let start = s.frame_start
+                    let to = match mode {
+                        .Cfra => scene.frame_current.to_f32(),
+                        .NearestFrame => std.f32.floor(start + 0.5),
+                        .NearestSecond => if fps > 0.0 { std.f32.floor(start / fps + 0.5) * fps } else { start },
+                        .NearestMarker => {
+                            let frame = std.f32.floor(start + 0.5)
+                            let distance = std.f32.INFINITY
+                            for marker in scene.timeline_markers {
+                                let diff = (marker.frame.to_f32() - start).abs()
+                                if diff < distance { distance = diff; frame = marker.frame.to_f32() }
+                            }
+                            frame
+                        },
+                    }
+                    delta = to - start
+                }
+                s.frame_start += delta
+                s.frame_end += delta
+                changed = true
+            }
+            group = s.select
+            tracks[i].strips.push(move s)
+        }
+        sort_clips(mut tracks[i].strips)
+    }
+    changed
+}
