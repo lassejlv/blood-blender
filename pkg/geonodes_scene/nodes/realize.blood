@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/geometry/intern/realize_instances.cc and node_geo_realize_instances.cc. The joining
+// itself is `geonodes.join_geometries`.
+
+namespace geonodes_scene
+
+/// Convert instances into real geometry data
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeRealizeInstances", name: "Realize Instances")
+pub struct GeometryNodeRealizeInstances {
+    /// Propagate instance attributes to the point domain rather than the curve domain. This property exists for compatibility with 5.0 and earlier.
+    @core.Rna(name: "Realize to Point Domain")
+    realize_to_point_domain: bool = false,
+}
+impl geonodes.GeoNode for GeometryNodeRealizeInstances {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [geonodes.plain_socket("Geometry", .Geometry), core.socket("Selection", .Boolean, .Bool(true)), core.socket("Realize All", .Boolean, .Bool(true)), geonodes.plain_socket("Depth", .Int), geonodes.plain_socket("Preserve Normals", .Boolean)],
+            outputs: [geonodes.plain_socket("Geometry", .Geometry)],
+        }
+    }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let g = e.geometry("Geometry")?
+        let count = if g.instances is .Some(x) { x.transforms.len() } else { 0 }
+        if g.instances is .None { e.set_geometry("Geometry", move g); return }
+        let fields: [geonodes.Field; 3] = [e.field("Selection")?, e.field("Realize All")?, e.field("Depth")?]
+        let how = Realize { to_points: p.realize_to_point_domain, keep_normals: e.value("Preserve Normals")? }
+        let h = e.hold(move g)
+        if count > 0 {
+            let at = e.on(h, geonodes.Part.of(.Instances), .Instance)
+            let got = e.evaluate(at, fields)?
+            let (.Boolean(all), .Int(depth)) = (geonodes.spread(got[1].clone(), count), geonodes.spread(got[2].clone(), count)) else { return }
+            how.depths = Vec.filled(count, 0)
+            for i in geonodes.selected(got[0], count) { let k = i.to_u64(); how.depths[k] = if all[k] { -1 } else if depth[k] > 0 { depth[k] } else { 0 } }
+        }
+        let g = e.release(h)
+        let out = realize(e.doc, e.graph, g, how)
+        e.set_geometry("Geometry", move out)
+    }
+}
+
+pub struct Realize {
+    /// Attributes of instances go to the points of curves and not to the curves.
+    to_points: bool = false,
+    /// Turns the faces of mirrored instances around.
+    keep_normals: bool = false,
+    /// How deep each instance at the top is realized: -1 for all the way, 0 for not at all.
+    depths: Vec<i32> = [],
+}
+
+/// One geometry that is instanced, where it goes and what it inherits.
+struct Piece { set: core.GeometrySet, place: math.Mat4, id: u32, inherited: Vec<core.Attribute> }
+
+/// What was found so far, in Blender's order: meshes and points come before what their instances
+/// show, curves and Grease Pencils after it.
+struct Found {
+    meshes: Vec<Piece> = [], points: Vec<Piece> = [], curves: Vec<Piece> = [], pencils: Vec<Piece> = [],
+    /// Instances that stay instances.
+    kept: Vec<core.Instances> = [],
+    /// For each of `kept` a number that is the same when it is the same instances met again.
+    origins: Vec<u32> = [],
+    /// Whether meshes, points and curves get ids: when any of them or any instance has some.
+    ids: [bool; 3] = [false; 3],
+}
+
+/// What a reference stands for, a collection as an instance for each thing in it.
+pub fn reference_geometry(d: core.Doc, graph: core.Depsgraph, r: core.InstanceReference) -> core.GeometrySet {
+    match r {
+        .Geometry(g) => g.clone(),
+        .Object(p) => object_shape(d, graph, p),
+        .Collection(p) => if d.main.collections.has(p) { core.GeometrySet.from_instances(in_order(d, graph, p)) } else { core.GeometrySet {} },
+        .None => core.GeometrySet {},
+    }
+}
+
+/// `convert_collection_to_instances`.
+priv fn in_order(d: core.Doc, graph: core.Depsgraph, from: core.Ptr) -> core.Instances {
+    let c = d.main.collections.at(from)
+    let back = math.Mat4.from_translation(c.instance_offset.scale(-1.0))
+    let out = core.Instances {}
+    for p in c.children {
+        out.handles.push(out.references.len().to_i32())
+        out.references.push(.Collection(p))
+        out.transforms.push(math.Mat4.from_translation(d.main.collections.at(p).instance_offset.sub(c.instance_offset)))
+    }
+    for p in c.objects {
+        out.handles.push(out.references.len().to_i32())
+        out.references.push(.Object(p))
+        out.transforms.push(geonodes.mat_mul(back, graph.matrix_world(p)))
+    }
+    out
+}
+
+/// `realize_instances`.
+pub fn realize(d: core.Doc, graph: core.Depsgraph, g: core.GeometrySet, how: Realize) -> core.GeometrySet {
+    let found = Found {}
+    let top = if g.instances is .Some(x) { x.clone() } else { return g.clone() }
+    let stay: Vec<u32> = [i.to_u32() for i in 0..how.depths.len() if how.depths[i] == 0]
+    if !stay.is_empty() { let k = geonodes.pick_instances(top, stay.view_of()); geonodes.drop_unused_references(mut k); found.kept.push(k); found.origins.push(0) }
+    gather(d, graph, g, math.Mat4.IDENTITY, [], 0, 1, 0, -1, how, mut found)
+    let ids = found.ids
+    let out = core.GeometrySet { name: g.name.clone(), bundle: g.bundle }
+    let m = joined(std.mem.take(mut found.meshes), .Mesh, ids[0], how)
+    let p = joined(std.mem.take(mut found.points), .Points, ids[1], how)
+    let c = joined(std.mem.take(mut found.curves), .Curves, ids[2], how)
+    let s = joined(std.mem.take(mut found.pencils), .GreasePencil, false, how)
+    out.mesh = std.mem.take(mut m.mesh)
+    out.points = std.mem.take(mut p.points)
+    out.curves = std.mem.take(mut c.curves)
+    out.grease_pencil = std.mem.take(mut s.grease_pencil)
+    if !found.kept.is_empty() {
+        let x = merged(std.mem.take(mut found.kept), found.origins)
+        x.attributes.retain { a => a.name != "id" }
+        out.instances = .Some(x)
+    }
+    out
+}
+
+/// Joins instances. Blender keeps one reference for the same thing, and a geometry is only the same when it
+/// is the same one in memory: here, when it was reached by the same way.
+priv fn merged(move all: Vec<core.Instances>, origins: Vec<u32>) -> core.Instances {
+    let keys: Vec<(u32, u32)> = []
+    for k in 0..all.len() { for i in 0..all[k].references.len() { keys.push((origins[k], i.to_u32())) } }
+    let x = geonodes.join_instances(move all, false)
+    let new: Vec<i32> = []
+    let (kept, from): (Vec<core.InstanceReference>, Vec<u64>) = ([], [])
+    for i in 0..x.references.len() {
+        let at = from.len()
+        for j in 0..from.len() {
+            let same = match (x.references[i], x.references[from[j]]) { (.Object(a), .Object(b)) => a == b, (.Collection(a), .Collection(b)) => a == b, _ => keys[i].0 == keys[from[j]].0 && keys[i].1 == keys[from[j]].1 }
+            if same { at = j; break }
+        }
+        if at == from.len() { kept.push(x.references[i].clone()); from.push(i) }
+        new.push(at.to_i32())
+    }
+    x.references = kept
+    for h in mut x.handles { if h >= 0 { h = new[h.to_u64()] } }
+    x
+}
+
+priv fn has_ids(list: Vec<core.Attribute>) -> bool { list.any({ a => a.name == "id" }) }
+
+/// `gather_realize_tasks_recursive`.
+priv fn gather(d: core.Doc, graph: core.Depsgraph, g: core.GeometrySet, place: math.Mat4, inherited: Vec<core.Attribute>, id: u32, origin: u32, depth: i32, target: i32, how: Realize, mut out: Found) {
+    if g.mesh is .Some(m) && m.positions.len() > 0 {
+        if has_ids(m.attributes) { out.ids[0] = true }
+        out.meshes.push(Piece { set: core.GeometrySet.from_mesh(m.clone()), place, id, inherited: inherited.clone() })
+    }
+    if g.points is .Some(x) {
+        if has_ids(x.attributes) { out.ids[1] = true }
+        out.points.push(Piece { set: core.GeometrySet.from_points(x.clone()), place, id, inherited: inherited.clone() })
+    }
+    if g.instances is .Some(x) {
+        if depth == target {
+            let k = x.clone()
+            for t in mut k.transforms { t = geonodes.mat_mul(place, t) }
+            for a in inherited { if !k.attributes.any({ b => b.name == a.name }) { k.attributes.push(core.Attribute { name: a.name.clone(), domain: .Instance, data: spread_one(a.data, k.transforms.len()) }) } }
+            out.kept.push(k)
+            out.origins.push(origin)
+        } else { gather_instances(d, graph, x, place, inherited, id, origin, depth, target, how, mut out) }
+    }
+    if g.curves is .Some(c) && c.curves_num() > 0 {
+        if has_ids(c.attributes) { out.ids[2] = true }
+        out.curves.push(Piece { set: core.GeometrySet.from_curves(c.clone()), place, id, inherited: inherited.clone() })
+    }
+    if g.grease_pencil is .Some(x) && x.layers.len() > 0 {
+        out.pencils.push(Piece { set: core.GeometrySet { grease_pencil: .Some(x.clone()) }, place, id, inherited: inherited.clone() })
+    }
+}
+
+priv fn spread_one(d: core.AttrData, count: u64) -> core.AttrData { geonodes.spread(core.Column { data: d.clone(), single: true }, count) }
+
+priv fn gather_instances(d: core.Doc, graph: core.Depsgraph, x: core.Instances, place: math.Mat4, inherited: Vec<core.Attribute>, id: u32, origin: u32, depth: i32, target: i32, how: Realize, mut out: Found) {
+    let count = x.transforms.len()
+    let top = depth == 0
+    if top && !how.depths.any({ x => x != 0 }) { return }
+    let own: Vec<i32> = []
+    for a in x.attributes { if a.name == "id" && a.data is .Int(v) { own = v.clone(); out.ids = [true; 3] } }
+    let shown: Vec<core.GeometrySet> = [reference_geometry(d, graph, r) for r in x.references]
+    for i in 0..count {
+        let to = if top { how.depths[i] } else { target }
+        if top && to == 0 { continue }
+        let h = x.handles[i]
+        if h < 0 || h.to_u64() >= shown.len() { continue }
+        // The attributes of an instance hide those of the instances it is in.
+        let all: Vec<core.Attribute> = []
+        for a in inherited { if !x.attributes.any({ b => b.name == a.name }) { all.push(a.clone()) } }
+        for a in x.attributes { if a.name != "id" && !(a.data is .String(_)) { all.push(core.Attribute { name: a.name.clone(), domain: .Instance, data: a.data.gather([i.to_u32()]) }) } }
+        let local = if own.is_empty() { i.to_u32() } else { own[i].to_u32() }
+        gather(d, graph, shown[h.to_u64()], geonodes.mat_mul(place, x.transforms[i]), all, shade.hash_uint2(id, local), shade.hash_uint2(origin, h.to_u32()), depth + 1, to, how, mut out)
+    }
+}
+
+/// Puts the pieces of one kind in their places and joins them.
+priv fn joined(move pieces: Vec<Piece>, c: geonodes.Component, ids: bool, how: Realize) -> core.GeometrySet {
+    let all = move pieces
+    let one = all.len() == 1
+    let part = geonodes.Part.of(c)
+    let domain: core.Domain = match c { .GreasePencil => .Layer, .Curves => if how.to_points { .Point } else { .Curve }, _ => .Point }
+    let sets: Vec<core.GeometrySet> = []
+    for k in 0..all.len() {
+        let g = std.mem.take(mut all[k].set)
+        if all[k].place != math.Mat4.IDENTITY { geonodes.transform_geometry(mut g, all[k].place) }
+        if c == .Mesh && how.keep_normals && geonodes.is_negative3(math.Mat3.from_mat4(all[k].place)) { if std.mem.take(mut g.mesh) is .Some(m) { g.mesh = .Some(turned_around(m)) } }
+        for a in all[k].inherited {
+            if geonodes.attribute_info(g, part, a.name) is .Some(_) { continue }
+            let _ = geonodes.write_attribute(mut g, part, a.name, domain, spread_one(a.data, geonodes.domain_size(g, part, domain)))
+        }
+        // A geometry that is realized only once keeps its ids.
+        if ids && !one {
+            let count = geonodes.domain_size(g, part, .Point)
+            let had: Vec<i32> = if geonodes.read_attribute(g, part, "id") is .Some(v) && geonodes.spread(v.clone(), count) is .Int(v) { v.clone() } else { [i.to_i32() for i in 0..count] }
+            let id = all[k].id
+            let _ = geonodes.write_attribute(mut g, part, "id", .Point, .Int([shade.hash_uint2(id, v.to_u32()).to_i32() for v in had]))
+        }
+        sets.push(g)
+    }
+    geonodes.join_geometries(move sets)
+}
+
+/// `mesh_flip_faces` for a whole mesh: every face starts at the same corner and goes the other way.
+pub fn turned_around(m: core.Mesh) -> core.Mesh {
+    let out = m.clone()
+    let picks: Vec<u32> = []
+    for f in 0..m.faces_num() {
+        let (start, end) = (m.face_offsets[f], m.face_offsets[f + 1])
+        for i in start..end { picks.push(if i == start { start } else { start + end - i }) }
+        for i in start..end { out.corner_edges[i.to_u64()] = m.corner_edges[(start + end - 1 - i).to_u64()] }
+    }
+    out.corner_verts = core.gather(m.corner_verts.view_of(), picks.view_of())
+    for a in mut out.attributes { if a.domain == .Corner { a.data = a.data.gather(picks.view_of()) } }
+    out
+}

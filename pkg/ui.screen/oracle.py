@@ -71,7 +71,7 @@ def generate():
     Path(__file__).with_name("startup.blood").write_text("\n".join(lines))
 
 
-def snapshot():
+def snapshot(screens=False):
     ctx = bpy.context
     tabs = sorted(bpy.data.workspaces, key=order)
     names = [ctx.workspace.name] + [w.name for w in tabs]
@@ -80,8 +80,11 @@ def snapshot():
     for a in ctx.screen.areas:
         names.extend([a.type, a.ui_type, ",".join(s.type for s in a.spaces)])
         attrs.extend([*rectangle(a, box), int(a.show_menus)])
-    return {"editors": {"kind": "text", "text": names},
-            "layout": {"kind": "values", "size": 1, "values": attrs}}
+    result = {"editors": {"kind": "text", "text": names},
+              "layout": {"kind": "values", "size": 1, "values": attrs}}
+    if screens:
+        result["screens"] = {"kind": "text", "text": [ctx.screen.name] + [s.name for s in ctx.workspace.screens]}
+    return result
 
 
 def apply(case):
@@ -147,10 +150,10 @@ def event_loop(case, output):
                 return 0.2
             step = next(steps, None)
             if step is not None:
-                before = snapshot()
+                before = snapshot(case.get("screens", False))
                 apply(step)
                 return 0.15
-            after = snapshot()
+            after = snapshot(case.get("screens", False))
             output.write_text(json.dumps({"out": after, "changed": before != after}))
             bpy.ops.wm.quit_blender()
         except Exception:
