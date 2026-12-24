@@ -48,31 +48,71 @@ priv fn set_string(mut f: File, at: At, path: str, text: str) fails { BlendError
     f.set_address(at, path, address)?
 }
 
-/// A copy of a block with everything it owns: what its pointers lead to, but not its neighbours in a
-/// list, and not data-blocks.
-priv fn clone_owned(mut f: File, owner: u32, block: u32) -> u32 fails { BlendError } { clone_deep(mut f, owner, block, 0)? }
+/// Blocks taken out of a file, to be put into the same or another one.
+priv struct Parcel {
+    /// Struct, count and bytes of each block. The first is the one that was asked for.
+    blocks: Vec<(i32, u64, Vec<u8>)> = [],
+    /// Pointers between them: in which block, where, and to which.
+    links: Vec<(u64, u64, u64)> = [],
+}
 
-priv fn clone_deep(mut f: File, owner: u32, block: u32, depth: u64) -> u32 fails { BlendError } {
-    if depth > 32 { fail .Endless("a tree of blocks") }
-    let b = f.blocks[block.to_u64()]
-    let n = add_block(mut f, owner, if b.struct_index > 0 { b.struct_index.to_u32() } else { 0 }, b.count, b.len)
-    let to = f.blocks[n.to_u64()].at
-    f.data.copy_within(to, b.at, b.len)
-    let .Some(first) = f.at(block) else { return n }
-    let size = f.struct_at(first).size
-    let slots = f.dna.pointers(first.struct_index)
-    for i in 0..b.len / size {
-        for s in slots {
-            let old = load_address(f, b.at + i * size + s.offset)
-            if s.offset < 2 * f.dna.pointer_size && is_link(f, first.struct_index) { store_address(mut f, to + i * size + s.offset, 0); continue }
-            let .Some(t) = f.find_block(block, old) else { continue }
-            if f.blocks[t.to_u64()].code != DATA { continue }
-            let c = clone_deep(mut f, owner, t, depth + 1)?
-            let address = f.blocks[c.to_u64()].address
-            store_address(mut f, to + i * size + s.offset, address)
+/// A block and everything it owns: what its pointers lead to, but not its neighbours in a list, and not
+/// data-blocks. Pointers to those stay when `same` says that the parcel stays in this file.
+priv fn pack_owned(f: File, block: u32, same: bool) -> Parcel fails { BlendError } {
+    let p = Parcel {}
+    let place: Map<u32, u64> = Map.new()
+    let todo: Vec<u32> = [block]
+    place.insert(block, 0)
+    let i: u64 = 0
+    while i < todo.len() {
+        let b = f.blocks[todo[i].to_u64()]
+        let bytes = f.bytes(todo[i]).to_vec()
+        if f.at(todo[i]) is .Some(first) {
+            let size = f.struct_at(first).size
+            let slots = f.dna.pointers(first.struct_index)
+            let listed = is_link(f, first.struct_index)
+            for n in 0..b.len / size {
+                for s in slots {
+                    let at = n * size + s.offset
+                    let target = f.find_block(todo[i], load_address(f, b.at + at))
+                    let inside = false
+                    if target is .Some(t) && f.blocks[t.to_u64()].code == DATA && !(i == 0 && listed && s.offset < 2 * f.dna.pointer_size) {
+                        inside = true
+                        if !place.contains(t) { place.insert(t, todo.len()); todo.push(t) }
+                        p.links.push((i, at, place.lookup(t) ?? 0))
+                    }
+                    if inside || i == 0 && listed && s.offset < 2 * f.dna.pointer_size || !same { for k in 0..f.dna.pointer_size { bytes[at + k] = 0 } }
+                }
+            }
         }
+        p.blocks.push((b.struct_index, b.count, move bytes))
+        i += 1
     }
-    n
+    p
+}
+
+/// Puts a parcel into the data-block that `owner` is part of. Gives its first block.
+priv fn unpack_owned(mut f: File, owner: u32, p: Parcel) -> u32 {
+    let made: Vec<u32> = []
+    for i in 0..p.blocks.len() {
+        let n = add_block(mut f, owner, 0, p.blocks[i].1, p.blocks[i].2.len())
+        f.blocks[n.to_u64()].struct_index = p.blocks[i].0
+        let at = f.blocks[n.to_u64()].at
+        f.data.copy_from_slice(at, p.blocks[i].2, 0, p.blocks[i].2.len())
+        made.push(n)
+    }
+    for l in p.links {
+        let at = f.blocks[made[l.0].to_u64()].at + l.1
+        let address = f.blocks[made[l.2].to_u64()].address
+        store_address(mut f, at, address)
+    }
+    made[0]
+}
+
+/// A copy of a block with everything it owns.
+priv fn clone_owned(mut f: File, owner: u32, block: u32) -> u32 fails { BlendError } {
+    let p = pack_owned(f, block, true)?
+    unpack_owned(mut f, owner, p)
 }
 
 /// Whether a struct starts with `next` and `prev`.
@@ -416,6 +456,56 @@ priv fn new_colorband(mut f: File, owner: u32, opaque: bool) -> At fails { Blend
 
 // Attributes.
 
+/// `CustomData_free_layer`: takes a layer out. Gives its data.
+priv fn take_layer(mut f: File, owner: At, path: str, i: u64) -> Option<u32> fails { BlendError } {
+    let all = layers(f, owner, path)?
+    if i >= all.len() { return .None }
+    let data = f.follow_block(all[i], "data")?
+    let kind = f.int(all[i], "type")?
+    let first = i
+    while first > 0 && f.int(all[first - 1], "type")? == kind { first -= 1 }
+    let least = std.num.max((i - first).to_i64(), 1)
+    for k in 0..all.len() {
+        if k == i || f.int(all[k], "type")? != kind { continue }
+        for field in ["active", "active_rnd"] {
+            let x = f.int(all[k], field)?
+            if x >= least { f.set_int(all[k], field, x - 1)? }
+        }
+    }
+    keep_layers(mut f, owner, path, [k != i for k in 0..all.len()])?
+    data
+}
+
+/// `CustomData_add_layer_named_with_data`: layers are in the order of their types.
+priv fn add_layer(mut f: File, owner: At, path: str, kind: i64, name: str, data: Option<u32>) fails { BlendError } {
+    let all = layers(f, owner, path)?
+    let place = all.len()
+    while place > 0 && f.int(all[place - 1], "type")? > kind { place -= 1 }
+    let l = f.add_new(owner.block, "CustomDataLayer")?
+    f.set_int(l, "type", kind)?
+    f.set_text(l, "name", name)?
+    if data is .Some(b) {
+        let address = f.blocks[b.to_u64()].address
+        f.set_address(l, "data", address)?
+    }
+    if place > 0 && f.int(all[place - 1], "type")? == kind {
+        for field in ["active", "active_rnd"] { f.copy_field(all[place - 1], field, l, field)? }
+    }
+    if all.is_empty() { f.point(owner, "$path.layers", .Some(l))? } else {
+        let size = f.struct_at(l).size
+        let old = f.bytes(all[0].block)[0..all.len() * size].to_vec()
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(old.view_of()[0..place * size])
+        bytes.push_bytes(f.bytes(l.block))
+        bytes.push_bytes(old.view_of()[place * size..old.len()])
+        f.set_bytes(all[0].block, bytes)
+        f.remove(l.block)?
+    }
+    f.set_int(owner, "$path.totlayer", all.len().to_i64() + 1)?
+    f.set_int(owner, "$path.maxlayer", all.len().to_i64() + 1)?
+    keep_layers(mut f, owner, path, [])?
+}
+
 /// The attributes in an `AttributeStorage`.
 priv fn attributes(f: File, storage: At) -> Vec<At> fails { BlendError } {
     items(f, storage, "dna_attributes", f.int(storage, "dna_attributes_num")?)?
@@ -528,22 +618,29 @@ priv fn remove_attribute(mut f: File, storage: At, name: str) fails { BlendError
 // The way through all versions.
 
 /// The oldest version this package can upgrade from. Older files are converted, not upgraded.
-pub const OLDEST: (u32, u32) = (500, 117)
+pub const OLDEST: (u32, u32) = (500, 0)
 
 /// Brings a file to 5.3.1, as Blender does while it opens it: `convert`, then every upgrade from its
 /// version on. False when the file is older than `OLDEST`: it is converted then, and has a warning.
 pub fn File.upgrade(mut f: File) -> bool fails { BlendError } {
-    let _ = f.convert()?
+    let old = f.convert()?
+    // Two steps ask whether the file knows a struct already.
+    let had = (old.find("SpaceClipOverlay") is .Some(_), old.find("SpaceActionOverlays") is .Some(_))
+    let kit = open_kit()?
     let whole = atleast(f, OLDEST.0, OLDEST.1)
     if !whole { f.warnings.push("version ${f.header.version}.${f.subversion} is older than what can be upgraded") }
     // A scene that has a node group for compositing keeps its old tree only for older versions.
     for sc in f.all(code("SC")) { if f.address(sc, "compositing_node_group")? != 0 { unset(mut f, sc, "nodetree")? } }
+    system_properties_500(mut f)?
+    versions_500(mut f, kit, had)?
     versions_501(mut f)?
     versions_502(mut f)?
     versions_503(mut f)?
+    after_500(mut f, kit)?
     after_501(mut f)?
     after_502(mut f)?
     after_503(mut f)?
+    setup_500(mut f)?
     settle(mut f)?
     stamp(mut f)?
     whole

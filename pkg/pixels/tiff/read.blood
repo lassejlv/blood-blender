@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 imbuf/intern/format_tiff.cc; OpenImageIO 3.1.16 src/tiff.imageio/tiffinput.cpp.
+// Copyright Contributors to the OpenImageIO project. Apache-2.0.
+// libtiff 4.7.1 tif_predict.c, libtiff licence (LICENSE.libtiff).
+// Copyright (c) 1988-1997 Sam Leffler, 1991-1997 Silicon Graphics, Inc.
+
+namespace pixels.tiff
+
+pub struct Picture {
+    pub image: pixels.raster.Image
+    /// ExtraSamples, independent of the alpha mode Blender detects for the ImBuf.
+    pub associated: Option<bool>
+    pub orientation: u64
+}
+
+priv fn block(b: [u8], dir: Directory, tiled: bool, index: u64) -> [u8] fails { pixels.raster.Error } {
+    let start = item(b, dir, if tiled { 324 } else { 273 }, index)?
+    let size = item(b, dir, if tiled { 325 } else { 279 }, index)?
+    if start > b.len() || size > b.len() - start { fail .Truncated }
+    b[start..start + size]
+}
+
+@inline(always)
+priv fn sample_at(data: [u8], at: u64, i: u64, bits: u64, be: bool) -> u32 {
+    if bits == 8 { return data[at + i].to_u32() }
+    if bits == 16 { return short(data, at + i * 2, be).to_u32() }
+    if bits == 32 { return long(data, at + i * 4, be) }
+    let bit = i * bits
+    let shift = (8 - bits - bit % 8).to_u8()
+    (data[at + bit / 8] >> shift).to_u32() & ((1u32 << bits.to_u8()) - 1)
+}
+
+priv fn scatter(mut data: [u8], mut dst: [u32], spec: Layout, be: bool, plane: u64, x0: u64, y0: u64, stride: u64) {
+    let channels: u64 = if spec.planar { 1 } else { spec.channels }
+    let width = std.num.min(spec.tile_w, spec.w - x0)
+    let height = std.num.min(spec.tile_h, spec.h - y0)
+    let mask = ((1u64 << spec.bits.to_u8()) - 1).to_u32()
+    for row in 0..height {
+        let at = row * stride
+        let base = ((spec.h - 1 - y0 - row) * spec.w + x0) * spec.channels + plane
+        if spec.predictor == 3 {
+            for i in at + channels..at + stride { data[i] = data[i].wrapping_add(data[i - channels]) }
+        }
+        for x in 0..width {
+            for c in 0..channels {
+                let i = x * channels + c
+                let to = base + x * spec.channels + c
+                let value: u32 = 0
+                if spec.predictor == 3 {
+                    for k in 0..spec.bits / 8 {
+                        value = value << 8 | data[at + k * spec.tile_w * channels + i].to_u32()
+                    }
+                } else {
+                    value = sample_at(data, at, i, spec.bits, be)
+                    if spec.predictor == 2 && x != 0 { value = value.wrapping_add(dst[to - spec.channels]) & mask }
+                }
+                dst[to] = value
+            }
+        }
+    }
+}
+
+priv fn read_blocks(b: [u8], dir: Directory, s: Layout) -> Vec<u32> fails { pixels.raster.Error } {
+    let across = (s.w + s.tile_w - 1) / s.tile_w
+    let down = (s.h + s.tile_h - 1) / s.tile_h
+    let planes: u64 = if s.planar { s.channels } else { 1 }
+    let stride = (s.tile_w * (s.channels / planes) * s.bits + 7) / 8
+    let n = planes * across * down
+    if n > 4194304 || dir.fields[if s.tiled { 324u64 } else { 273 }].count < n || dir.fields[if s.tiled { 325u64 } else { 279 }].count < n {
+        fail .Malformed("TIFF strip or tile count")
+    }
+    if stride * s.tile_h > 268435456 || s.w * s.h * s.channels / 32768 > b.len() { fail .TooLarge }
+    let out: Vec<u32> = []
+    for index in 0..n {
+        let plane = index / (across * down)
+        let x = (index % across) * s.tile_w
+        let y = (index / across % down) * s.tile_h
+        let height = if s.tiled { s.tile_h } else { std.num.min(s.tile_h, s.h - y) }
+        let src = block(b, dir, s.tiled, index)?
+        let reverse: Vec<u8> = []
+        if s.reverse {
+            reverse.reserve(src.len())
+            for v in src { reverse.push(v.reverse_bits()) }
+        }
+        let stream = if s.reverse { reverse.view_of() } else { src }
+        let data = if s.codec is 2 | 3 | 4 {
+            fax(stream, s.tile_w, height, s.codec, s.fax)?
+        } else {
+            decompress(stream, s.codec, height * stride)?
+        }
+        if out.is_empty() { out = Vec.filled(s.w * s.h * s.channels, 0) }
+        scatter(mut data, mut out, s, dir.be, plane, x, y, stride)
+    }
+    out
+}
+
+priv fn convert(b: [u8], dir: Directory, s: Layout, values: [u32]) -> pixels.raster.Samples {
+    let n = s.w * s.h
+    if s.photo == 3 {
+        let table = dir.fields[320].at
+        let length = 1u64 << s.bits.to_u8()
+        let out = pixels.raster.Bytes.new(s.w, s.h, 3)
+        for i in 0..n {
+            for c in 0u64..3 {
+                let at = table + (c * length + values[i].to_u64()) * 2
+                out.data[i * 3 + c] = (short(b, at, dir.be) / 257).to_u8()
+            }
+        }
+        return .Byte(move out)
+    }
+    if s.photo == 5 {
+        let max: f32 = if s.bits == 8 { 255.0 } else { 65535.0 }
+        let scale = 1.0 / max
+        let rgb = pixels.raster.Words.new(s.w, s.h, 3)
+        for i in 0..n {
+            let factor = 1.0 - values[i * 4 + 3].to_f32() * scale
+            for c in 0u64..3 {
+                let v = (1.0 - values[i * 4 + c].to_f32() * scale) * factor
+                rgb.data[i * 3 + c] = (v * max + 0.5).to_u16()
+            }
+        }
+        if s.bits == 16 { return .Word(move rgb) }
+        return .Byte(pixels.raster.Bytes.from_data(s.w, s.h, 3, [v.to_u8() for v in rgb.data]))
+    }
+    if s.bits <= 8 {
+        let out = pixels.raster.Bytes.new(s.w, s.h, s.channels)
+        let max = (1u32 << s.bits.to_u8()) - 1
+        for i in 0..values.len() {
+            let v = (values[i] * 255 / max).to_u8()
+            if s.sample == 2 {
+                let signed = v.to_i8().to_f32() * (255.0 / 127.0)
+                v = signed.max(0.0).round().to_u8()
+            } else if s.photo == 0 {
+                v = 255 - v
+            }
+            out.data[i] = v
+        }
+        return .Byte(move out)
+    }
+    if s.bits == 16 && s.sample == 1 {
+        return .Word(pixels.raster.Words.from_data(s.w, s.h, s.channels, [v.to_u16() for v in values]))
+    }
+    let out = pixels.Buffer.new(s.w, s.h, s.channels)
+    for i in 0..values.len() {
+        let v = values[i]
+        out.data[i] = if s.sample == 3 {
+            if s.bits == 16 { std.f16.from_bits(v.to_u16()).to_f32() } else { std.f32.from_bits(v) }
+        } else if s.sample == 2 {
+            if s.bits == 16 { v.to_i16().to_f32() * (1.0 / 32767.0) } else { v.to_i32().to_f32() * (1.0 / 2147483647.0) }
+        } else {
+            v.to_f32() * (1.0 / 4294967295.0)
+        }
+    }
+    .Float(move out)
+}
+
+/// First image, bottom row first, in file colour space (default sRGB). Keep associated and
+/// unassociated samples as stored, as Blender's Non-Color loader does. Blender detects premultiplied
+/// alpha only on four-channel unsigned 16-bit TIFF; `associated` reports the actual ExtraSamples tag.
+pub fn read(b: [u8]) -> Picture fails { pixels.raster.Error } {
+    let dir = directory(b)?
+    let spec = layout(b, dir)?
+    let values = read_blocks(b, dir, spec)?
+    let samples = convert(b, dir, spec, values)
+    let unit = scalar(b, dir, 296, 2)?
+    let mode: Option<bool> = match scalar(b, dir, 338, 0)? { 1 => .Some(true), 2 => .Some(false), _ => .None }
+    let text: Vec<pixels.raster.Text> = []
+    for t in [(269u64, "DocumentName"), (270, "ImageDescription"), (271, "Make"), (272, "Model"), (305, "Software"), (306, "DateTime"), (315, "Artist")] {
+        let f = dir.fields[t.0]
+        if f.kind == 2 && f.count <= 1048576 {
+            text.push(pixels.raster.Text { name: t.1.clone(), value: pixels.raster.fixed_text(b[f.at..f.at + f.count]) })
+        }
+    }
+    let image = pixels.raster.Image {
+        samples, premultiplied: spec.bits == 16 && spec.sample == 1 && spec.channels == 4 && spec.photo != 5,
+        ppm_x: resolution(b, dir, 282, unit), ppm_y: resolution(b, dir, 283, unit), text: move text,
+    }
+    Picture { image, associated: mode, orientation: scalar(b, dir, 274, 1)? }
+}

@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// OpenJPH src/core/transform/{ojph_transform.cpp,ojph_colour.cpp} and
+// src/core/codestream/{ojph_resolution.cpp,ojph_tile.cpp}. Copyright (c) 2019, Aous Naman,
+// Kakadu Software Pty Ltd, Australia, and The University of New South Wales, Sydney, Australia.
+// BSD-2-Clause; see HT-LICENSES.txt.
+
+namespace pixels.exr
+
+struct HtPlane {
+    w: u64, h: u64, xs: u64, ys: u64, channel: u64, precision: u8,
+    data: Vec<i64>, missing: [u64; 16], nlt: bool = false,
+}
+
+priv fn ht_planes(l: Layout, p: Place, order: [u64]) -> Vec<HtPlane> {
+    let out: Vec<HtPlane> = []
+    for i in order {
+        let c: view Plan = l.channels[i]
+        let precision: u8 = match c.kind { .Half => 0x8f, .Float => 0x9f, .Uint => 0x1f }
+        out.push(HtPlane {
+            w: p.w / c.xs, h: rows_in(c.ys, p.y, p.h), xs: c.xs, ys: c.ys, channel: i, precision,
+            data: [], missing: [0; 16],
+        })
+    }
+    out
+}
+
+// A binary-complement nonlinearity maps the bits of a negative float into a negative integer.
+@inline(always)
+priv fn ht_nlt(v: i64, half: bool) -> i64 {
+    if v >= 0 { return v }
+    -v - (if half { 32769 } else { 2147483649 })
+}
+
+priv fn ht_load_plane(l: Layout, p: Place, src: [u8], mut plane: HtPlane) {
+    let half = plane.precision == 0x8f
+    let n = plane.w
+    let d: Vec<i64> = Vec.with_capacity(n * plane.h)
+    for y in p.y..p.y + p.h {
+        if y % plane.ys != 0 { continue }
+        let at = row_offset(l, p, y, plane.channel)
+        if half {
+            for x in 0..n { d.push(ht_nlt(std.bytes.load_i16_le(src, at + 2 * x).to_i64(), true)) }
+        } else if plane.precision == 0x9f {
+            for x in 0..n { d.push(ht_nlt(std.bytes.load_i32_le(src, at + 4 * x).to_i64(), false)) }
+        } else {
+            for x in 0..n { d.push(std.bytes.load_i32_le(src, at + 4 * x).to_i64() - 2147483648) }
+        }
+    }
+    plane.data = move d
+}
+
+priv fn ht_store_plane(l: Layout, p: Place, plane: HtPlane, mut out: Vec<u8>) {
+    let i: u64 = 0
+    for y in p.y..p.y + p.h {
+        if y % plane.ys != 0 { continue }
+        let at = row_offset(l, p, y, plane.channel)
+        for x in 0..plane.w {
+            let v = plane.data[i]
+            if plane.nlt { v = ht_nlt(v, plane.precision == 0x8f) }
+            if plane.precision == 0x8f {
+                out.put_u16_le(at + 2 * x, v.to_u16())
+            } else {
+                if plane.precision == 0x1f { v += 2147483648 }
+                out.put_u32_le(at + 4 * x, v.to_u32())
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn ht_color(mut planes: Vec<HtPlane>, inverse: bool) {
+    let r = std.mem.take(mut planes[0].data)
+    let g = std.mem.take(mut planes[1].data)
+    let b = std.mem.take(mut planes[2].data)
+    for i in 0..r.len() {
+        let a = r[i]
+        let y = g[i]
+        let z = b[i]
+        if inverse {
+            let green = a - ((y + z) >> 2)
+            r[i] = z + green
+            g[i] = green
+            b[i] = y + green
+        } else {
+            r[i] = (a + 2 * y + z) >> 2
+            g[i] = z - y
+            b[i] = a - y
+        }
+    }
+    planes[0].data = move r
+    planes[1].data = move g
+    planes[2].data = move b
+}
+
+/// Reversible 5/3 lifting, with reflection about the first and last samples of the line.
+priv fn ht_lift(mut d: Vec<i64>, mut tmp: Vec<i64>, at: u64, step: u64, n: u64, inverse: bool) {
+    if n < 2 { return }
+    let lo = (n + 1) / 2
+    let hi = n / 2
+    if inverse {
+        for i in 0..lo {
+            let a = d[at + (lo + i.saturating_sub(1)) * step]
+            let b = d[at + (lo + std.num.min(i, hi - 1)) * step]
+            tmp[2 * i] = d[at + i * step] - ((a + b + 2) >> 2)
+        }
+        for i in 0..hi {
+            let a = tmp[2 * i]
+            let b = tmp[2 * std.num.min(i + 1, lo - 1)]
+            tmp[2 * i + 1] = d[at + (lo + i) * step] + ((a + b) >> 1)
+        }
+    } else {
+        for i in 0..hi {
+            let a = d[at + 2 * i * step]
+            let b = d[at + 2 * std.num.min(i + 1, lo - 1) * step]
+            tmp[lo + i] = d[at + (2 * i + 1) * step] - ((a + b) >> 1)
+        }
+        for i in 0..lo {
+            let a = tmp[lo + i.saturating_sub(1)]
+            let b = tmp[lo + std.num.min(i, hi - 1)]
+            tmp[i] = d[at + 2 * i * step] + ((a + b + 2) >> 2)
+        }
+    }
+    for i in 0..n { d[at + i * step] = tmp[i] }
+}
+
+@inline(always)
+priv fn ht_extent(n: u64, res: u64) -> u64 {
+    let scale = 1u64 << (5 - res)
+    (n + scale - 1) / scale
+}
+
+priv fn ht_transform(mut plane: HtPlane, inverse: bool) {
+    let stride = plane.w
+    let tmp: Vec<i64> = Vec.filled(std.num.max(plane.w, plane.h), 0)
+    for i in 0..5u64 {
+        let res = if inverse { i + 1 } else { 5 - i }
+        let w = ht_extent(plane.w, res)
+        let h = ht_extent(plane.h, res)
+        if !inverse { for x in 0..w { ht_lift(mut plane.data, mut tmp, x, stride, h, false) } }
+        for y in 0..h { ht_lift(mut plane.data, mut tmp, y * stride, 1, w, inverse) }
+        if inverse { for x in 0..w { ht_lift(mut plane.data, mut tmp, x, stride, h, true) } }
+    }
+}
+
+/// The LL band at resolution zero, then HL, LH and HH at each finer resolution.
+priv fn ht_bands(plane: HtPlane, res: u64, x: u64, y: u64) -> Vec<HtBand> {
+    let w = ht_extent(plane.w, res)
+    let h = ht_extent(plane.h, res)
+    let out: Vec<HtBand> = []
+    let side: u64 = if res == 0 { 32768 } else { 16384 }
+    let lx = (w + 1) / 2
+    let ly = (h + 1) / 2
+    let first: u64 = if res == 0 { 0 } else { 1 }
+    let end: u64 = if res == 0 { 1 } else { 4 }
+    for band in first..end {
+        let start_x: u64 = if band & 1 == 0 { 0 } else { lx }
+        let start_y: u64 = if band & 2 == 0 { 0 } else { ly }
+        let bw = if res == 0 { w } else if band & 1 == 0 { lx } else { w - lx }
+        let bh = if res == 0 { h } else if band & 2 == 0 { ly } else { h - ly }
+        if x * side >= bw || y * side >= bh { continue }
+        let base = (start_y + y * side) * plane.w + start_x + x * side
+        let rect = HtRect {
+            base, stride: plane.w, w: std.num.min(side, bw - x * side), h: std.num.min(side, bh - y * side),
+        }
+        let index: u64 = if res == 0 { 0 } else { (res - 1) * 3 + band }
+        out.push(HtBand { rect, missing: plane.missing[index] })
+    }
+    out
+}

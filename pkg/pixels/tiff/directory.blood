@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 imbuf/intern/format_tiff.cc, OpenImageIO 3.1.16 src/tiff.imageio/tiffinput.cpp
+// and libtiff 4.7.1 doc/specification/bigtiff.rst, TIFFGetField and TIFFReadEncodedStrip.
+// Copyright Contributors to the OpenImageIO project. Apache-2.0.
+
+namespace pixels.tiff
+
+pub fn is_tiff(b: [u8]) -> bool {
+    if b.len() < 4 { return false }
+    if b[0..2] == b"II" { return b[3] == 0 && (b[2] == 42 || b[2] == 43) }
+    b[0..2] == b"MM" && b[2] == 0 && (b[3] == 42 || b[3] == 43)
+}
+
+@inline(always)
+priv fn short(b: [u8], at: u64, be: bool) -> u16 {
+    if be { pixels.raster.u16_be(b, at) } else { pixels.raster.u16_le(b, at) }
+}
+
+@inline(always)
+priv fn long(b: [u8], at: u64, be: bool) -> u32 {
+    if be { pixels.raster.u32_be(b, at) } else { pixels.raster.u32_le(b, at) }
+}
+
+@inline(always)
+priv fn number(b: [u8], at: u64, size: u64, be: bool) -> u64 {
+    if size == 1 { return b[at].to_u64() }
+    if size == 2 { return short(b, at, be).to_u64() }
+    let x = long(b, at, be).to_u64()
+    if size == 4 { return x }
+    let y = long(b, at + 4, be).to_u64()
+    if be { x << 32 | y } else { y << 32 | x }
+}
+
+@derive(Copy)
+priv struct Field {
+    at: u64 = 0
+    count: u64 = 0
+    size: u64 = 0
+    kind: u16 = 0
+}
+
+priv struct Directory {
+    be: bool
+    fields: Vec<Field>
+}
+
+priv fn directory(b: [u8]) -> Directory fails { pixels.raster.Error } {
+    if !is_tiff(b) { fail .NotThisFormat }
+    let be = b[0] == 'M'
+    let big = short(b, 2, be) == 43
+    let size: u64 = if big { 8 } else { 4 }
+    let count_size: u64 = if big { 8 } else { 2 }
+    if b.len() < size * 2 { fail .Truncated }
+    if big && (short(b, 4, be) != 8 || short(b, 6, be) != 0) { fail .Malformed("BigTIFF offsets") }
+    let offset = number(b, size, size, be)
+    if offset < size * 2 || offset > b.len() - count_size { fail .Malformed("TIFF directory offset") }
+    let count = number(b, offset, count_size, be)
+    let stride = 4 + size * 2
+    let start = offset + count_size
+    if count > 65535 || count > (b.len() - start) / stride { fail .Malformed("TIFF directory length") }
+    let fields: Vec<Field> = Vec.filled(340, Field {})
+    for i in 0..count {
+        let pos = start + i * stride
+        let tag = short(b, pos, be).to_u64()
+        if tag >= fields.len() || tag < 256 { continue }
+        let kind = short(b, pos + 2, be)
+        let bytes: u64 = match kind {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 | 16 | 17 | 18 => 8,
+            _ => continue,
+        }
+        let n = number(b, pos + 4, size, be)
+        if n == 0 || n > b.len() / bytes { fail .Malformed("TIFF tag length") }
+        let at = pos + 4 + size
+        if n * bytes > size { at = number(b, at, size, be) }
+        if at > b.len() - n * bytes { fail .Malformed("TIFF tag data") }
+        fields[tag] = Field { at, count: n, size: bytes, kind }
+    }
+    Directory { be, fields }
+}
+
+priv fn item(b: [u8], dir: Directory, tag: u64, i: u64) -> u64 fails { pixels.raster.Error } {
+    let f = dir.fields[tag]
+    if i >= f.count || !(f.kind is 1 | 3 | 4 | 16) { fail .Malformed("TIFF integer field") }
+    number(b, f.at + i * f.size, f.size, dir.be)
+}
+
+priv fn scalar(b: [u8], dir: Directory, tag: u64, fallback: u64) -> u64 fails { pixels.raster.Error } {
+    if dir.fields[tag].count == 0 { return fallback }
+    let v = item(b, dir, tag, 0)?
+    if v > 0xffff_ffff { fail .TooLarge }
+    v
+}
+
+priv fn resolution(b: [u8], dir: Directory, tag: u64, unit: u64) -> f64 {
+    let f = dir.fields[tag]
+    if f.kind != 5 { return 0.0 }
+    let den = long(b, f.at + 4, dir.be)
+    if den == 0 { return 0.0 }
+    let v = long(b, f.at, dir.be).to_f64() / den.to_f64()
+    match unit { 2 => v * (100.0 / 2.54), 3 => v * 100.0, _ => v }
+}
+
+priv struct Layout {
+    w: u64
+    h: u64
+    channels: u64
+    bits: u64
+    sample: u64
+    photo: u64
+    predictor: u64
+    codec: u64
+    tile_w: u64
+    tile_h: u64
+    tiled: bool
+    reverse: bool
+    planar: bool
+    fax: u64
+}
+
+priv fn layout(b: [u8], dir: Directory) -> Layout fails { pixels.raster.Error } {
+    let w = scalar(b, dir, 256, 0)?
+    let h = scalar(b, dir, 257, 0)?
+    let channels = scalar(b, dir, 277, 1)?
+    if channels == 0 || channels > 4 { fail .Unsupported("TIFF channels") }
+    let bits = scalar(b, dir, 258, 1)?
+    let sample = scalar(b, dir, 339, 1)?
+    if !(bits is 1 | 2 | 4 | 8 | 16 | 32) || !(sample is 1 | 2 | 3) || (sample == 3 && bits < 16) {
+        fail .Unsupported("TIFF sample format")
+    }
+    for tag in [258u64, 339] {
+        let n = dir.fields[tag].count
+        if n > 1 {
+            if n != channels { fail .Malformed("TIFF sample count") }
+            for i in 1..n {
+                if item(b, dir, tag, i)? != item(b, dir, tag, 0)? { fail .Unsupported("mixed sample types") }
+            }
+        }
+    }
+    let count = pixels.raster.sample_count(w, h, channels, 4)?
+    if count > 134217728 { fail .TooLarge }
+    let photo = scalar(b, dir, 262, if channels == 1 { 1 } else { 2 })?
+    if !(photo is 0 | 1 | 2 | 3 | 5) { fail .Unsupported("TIFF photometric") }
+    if photo == 3 && (channels != 1 || bits > 16 || dir.fields[320].kind != 3 || dir.fields[320].count < (3u64 << bits.to_u8())) {
+        fail .Malformed("TIFF colour map")
+    }
+    if photo == 5 && (channels != 4 || sample != 1 || !(bits is 8 | 16)) { fail .Unsupported("TIFF ink set") }
+    let codec = scalar(b, dir, 259, 1)?
+    if !(codec is 1 | 2 | 3 | 4 | 5 | 8 | 32946 | 32773) { fail .Unsupported("TIFF compression") }
+    if (codec is 2 | 3 | 4) && (bits != 1 || channels != 1) { fail .Malformed("TIFF fax samples") }
+    let predictor = scalar(b, dir, 317, 1)?
+    if !(predictor is 1 | 2 | 3) || (predictor == 2 && bits < 8) || (predictor == 3 && sample != 3) {
+        fail .Unsupported("TIFF predictor")
+    }
+    let tiled = dir.fields[324].count != 0
+    let tw = if tiled { scalar(b, dir, 322, 0)? } else { w }
+    let th = if tiled { scalar(b, dir, 323, 0)? } else { std.num.min(h, scalar(b, dir, 278, h)?) }
+    let planar = scalar(b, dir, 284, 1)?
+    let fill = scalar(b, dir, 266, 1)?
+    if !(planar is 1 | 2) || !(fill is 1 | 2) || tw == 0 || th == 0 { fail .Malformed("TIFF layout") }
+    if tw > 134217728 || th > 134217728 || tw * th > 134217728 { fail .TooLarge }
+    Layout {
+        w, h, channels, bits, sample, photo, predictor, codec, tile_w: tw, tile_h: th, tiled,
+        planar: planar == 2, reverse: fill == 2, fax: scalar(b, dir, 292, 0)?,
+    }
+}
