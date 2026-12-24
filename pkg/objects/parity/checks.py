@@ -134,6 +134,9 @@ SCENES["all kinds"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [
     {"kind": "Armature", "name": "Bones"}, {"kind": "Lattice", "name": "Cage"}, {"kind": "MetaBall", "name": "Drop"}, {"kind": "Speaker", "name": "Horn"}, {"kind": "LightProbe", "name": "Probe", "type": "SPHERE"},
     {"kind": "Curves", "name": "Hair"}, {"kind": "PointCloud", "name": "Dust"}, {"kind": "Volume", "name": "Fog"}, {"kind": "GreasePencil", "name": "Ink"}]}
 
+SCENES["pictures"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [{"kind": "Image", "name": "Photo"}, {"kind": "Speaker", "name": "Horn"}], "objects": SCENES["yard"]["objects"] + [{"name": "Horn", "data": "Speaker/Horn"}],
+                      "scenes": [{**SCENES["yard"]["scenes"][0], "objects": SCENES["yard"]["scenes"][0]["objects"] + ["Horn"]}]}
+
 # An object of every kind that has modes, two of those that go into them together.
 OF_KIND = {"Bones": "Armature", "Bones 2": "Armature", "Cage": "Lattice", "Drop": "MetaBall", "Hair": "Curves", "Dust": "PointCloud", "Ink": "GreasePencil", "Ink 2": "GreasePencil", "Fog": "Volume"}
 SCENES["every mode"] = {**SCENES["all kinds"], "data": SCENES["all kinds"]["data"] + [{"kind": "Armature", "name": "Bones 2"}, {"kind": "GreasePencil", "name": "Ink 2"}], "objects": SCENES["yard"]["objects"] + [{"name": n, "data": k + "/" + n, "props": at(i, 12, 0)} for i, (n, k) in enumerate(OF_KIND.items())],
@@ -370,6 +373,38 @@ op("object.mode_set", *[{"props": {"mode": m, "toggle": t}, "layer": with_others
    *[{"props": {"mode": m}, "layer": {"select": [n], "active": n}, "refused": True} for n, m in (("Fog", "EDIT"), ("Lamp.L", "EDIT"), ("Handle", "EDIT"), ("House", "POSE"), ("House", "PARTICLE_EDIT"), ("Bones", "SCULPT"), ("Ink", "EDIT_GPENCIL"))], scene="every mode")
 op("object.editmode_toggle", *[{"layer": with_others(n)} for n in MODES], *[{"layer": with_others(n), "before": go(("EDIT", False))} for n in MODES], {"layer": with_others("House"), "before": go(("SCULPT", False))},
    {"layer": {"select": ["Lamp.L"], "active": "Lamp.L"}, "refused": True}, scene="every mode")
+
+
+# --- parents ----------------------------------------------------------------------------------
+
+GRAFTS = ((["Shed", "Camera", "House"], "House", {}), (["Door.L", "Lamp.R", "Door.R"], "Door.R", {}), (["Shed", "House"], "House", SWING[0]), (["House", "Knob"], "Shed", TURNED))
+op("object.parent_set", *[{"props": {"type": t, "keep_transform": k}, "layer": {"select": s, "active": a}, "set": x} for t in ("OBJECT", "VERTEX", "VERTEX_TRI") for k in (False, True) for s, a, x in GRAFTS],
+   {"props": {}, "layer": {"select": ["House", "Knob"], "active": "Knob"}, "refused": True}, {"props": {"type": "VERTEX"}, "layer": {"select": ["House", "Camera"], "active": "Camera"}, "refused": True})
+op("object.parent_clear", *[{"props": {"type": t}, "layer": {"select": s}, "set": x} for t in ("CLEAR", "CLEAR_KEEP_TRANSFORM", "CLEAR_INVERSE") for s, x in ((["Door.L", "Shed", "Knob"], {}), (["Door.L", "Knob"], TURNED), (["Knob"], SWING[1]), (["Shed"], {}))])
+op("object.visual_transform_apply", *[{"layer": {"select": ["House", "Door.L", "Camera"], "active": "House"}, "set": {**s, **t}} for s in SWING for t in ({}, TURNED)], {"layer": {"select": []}, "refused": True}, scene="linked")
+
+
+# --- kinds of objects -------------------------------------------------------------------------
+
+def kind(name, block, *settings):
+    """A kind of object: each of its settings in a copy that Blender makes of the object and its data."""
+    check("object " + name, "object." + name, [{"set": {block: s}, "layer": {"select": [block.split("/")[-1] if name == "SPEAKER" else OWNERS[name]]}} for s in ({}, *settings)], scene="pictures", call="object.duplicate")
+
+
+OWNERS = {"CAMERA": "Camera", "LIGHT": "Lamp.L", "MESH": "House", "EMPTY": "Handle"}
+kind("SPEAKER", "Speaker/Horn", {"muted": True, "volume": 0.5, "pitch": 2, "volume_min": 0.1, "volume_max": 0.9}, {"distance_max": 50, "distance_reference": 3, "attenuation": 0.7}, {"cone_angle_outer": 300, "cone_angle_inner": 100, "cone_volume_outer": 0.25})
+kind("CAMERA", "Camera/Lens", *[{"type": t, "ortho_scale": 3, "lens": 35} for t in ("PERSP", "ORTHO", "PANO")], *[{"sensor_fit": f, "sensor_width": 24, "sensor_height": 18} for f in ("AUTO", "HORIZONTAL", "VERTICAL")],
+     *[{"type": "PANO", "panorama_type": p, "fisheye_fov": 2, "fisheye_lens": 8} for p in ("EQUIRECTANGULAR", "EQUIANGULAR_CUBEMAP_FACE", "MIRRORBALL", "FISHEYE_EQUIDISTANT", "FISHEYE_EQUISOLID", "FISHEYE_LENS_POLYNOMIAL", "CENTRAL_CYLINDRICAL")],
+     {"lens_unit": "FOV", "clip_start": 0.5, "clip_end": 20, "shift_x": 0.1, "shift_y": -0.2, "display_size": 2, "passepartout_alpha": 0.9}, {"show_limits": True, "show_mist": True, "show_passepartout": False, "show_name": True, "show_sensor": True},
+     {"dof.use_dof": True, "dof.focus_object": "@House", "dof.focus_distance": 3, "dof.aperture_fstop": 1.4, "dof.aperture_blades": 5, "dof.aperture_rotation": 0.3, "dof.aperture_ratio": 1.5})
+kind("LIGHT", "Light/Bulb", {"color": [0.1, 0.5, 1], "energy": 250, "specular_factor": 0.5, "diffuse_factor": 0.4, "transmission_factor": 0.3, "volume_factor": 0.2}, {"use_temperature": True, "temperature": 3200, "exposure": 1.5, "normalize": False, "use_shadow": False},
+     {"shadow_soft_size": 0.7, "use_soft_falloff": True, "use_custom_distance": True, "cutoff_distance": 12})
+kind("MESH", "Mesh/Box", {"remesh_mode": "QUAD", "remesh_voxel_size": 0.3, "remesh_voxel_adaptivity": 0.2}, {"use_mirror_x": True, "use_mirror_y": True, "use_mirror_z": True, "use_auto_texspace": False})
+kind("EMPTY", "Object/Handle", *[{"empty_display_type": t, "empty_display_size": 3} for t in ("PLAIN_AXES", "ARROWS", "SINGLE_ARROW", "CIRCLE", "CUBE", "SPHERE", "CONE", "IMAGE")],
+     *[{"empty_display_type": "IMAGE", "data": "@Image/Photo", "empty_image_offset": [0.1, -0.3], "empty_image_depth": d, "empty_image_side": s, "show_empty_image_perspective": d == "BACK", "show_empty_image_orthographic": d != "BACK", "show_empty_image_only_axis_aligned": d == "FRONT", "use_empty_image_alpha": True}
+       for d, s in (("DEFAULT", "DOUBLE_SIDED"), ("FRONT", "FRONT"), ("BACK", "BACK"))],
+     {"instance_type": "COLLECTION", "instance_collection": "@Collection/Far"})
+op("object.empty_image_add", *[{"name": "Photo", **p} for p in PLACES], {"props": {"name": "Nothing"}, "refused": True}, {"props": {}, "refused": True}, scene="pictures")
 
 
 def main():
