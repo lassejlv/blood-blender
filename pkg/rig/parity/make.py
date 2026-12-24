@@ -202,6 +202,17 @@ for kind, sweep, props in [
                    "tolerance": {"abs": 5e-6, "rel": 2e-6}, "sweep": sweep, "cases": [{}],
                    "case": {"props": props, "location": [-.4, .2, 1.2] if kind == "IK" else [.2, -.1, .05],
                             "points": [[0, 0, 0], [.3, .2, 1], [.8, .5, 1.6], [.9, 0, 2.2]]}})
+for op in ("create_pose_asset", "apply_pose_asset", "blend_pose_asset", "pose_asset_select_bones", "restore_previous_action",
+           "copy_as_asset", "paste_asset"):
+    props = {}
+    if op == "create_pose_asset":
+        props["pose_name"] = "Lift"
+    if op in ("apply_pose_asset", "blend_pose_asset"):
+        props.update(asset_library_type="LOCAL", asset_library_identifier="", relative_asset_identifier="Action/Lift",
+                     blend_factor=.375 if op == "blend_pose_asset" else 1.0)
+    checks.append({"name": op, "feature": "op.poselib." + op, "driver": "./parity/assets.py:check",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6},
+                   "case": {"props": props}, "cases": [{}, {"props": {"flipped": True}}] if "pose_asset" in op and "blend" in op else [{}]})
 rows = ",\n".join("    " + json.dumps(check) for check in checks)
 Path(__file__).parents[1].joinpath("parity.json").write_text(
     '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
