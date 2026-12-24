@@ -36,6 +36,16 @@ def build():
 
 def setting_scene(s, key):
     lamp = next(o for o in s.objects if o.type == "LIGHT")
+    if key in {"setting.render.use_border", "setting.render.use_crop_to_border"}:
+        s.render.border_min_x, s.render.border_max_x = 0.19, 0.79
+        s.render.border_min_y, s.render.border_max_y = 0.26, 0.84
+        s.render.use_border = key.endswith("crop_to_border")
+        s.view_layers[0].use_pass_normal = True
+    if key in {"setting.cycles.sample_offset", "setting.cycles.sample_subset_length", "setting.cycles.use_sample_subset"}:
+        s.cycles.use_sample_subset = not key.endswith("use_sample_subset")
+        s.cycles.sample_subset_length = 5
+    if key == "setting.cycles.use_animated_seed":
+        s.frame_set(19, subframe=0.25)
     if "cryptomatte" in key:
         floor = s.objects["Plane"]
         floor.name = "Floor"
