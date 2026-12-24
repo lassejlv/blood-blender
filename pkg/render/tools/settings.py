@@ -4,6 +4,7 @@
 A case can replace the shader graph of "paint" (the cubes), "ground" or "sky", and set what the setting
 needs in "cycles", "cycles_object", "cycles_material", "cycles_light", "cycles_world", "render" and "layer".
 "groups" are node groups by name, inner ones first.
+"properties" are custom ones by owner.
 "raise" lifts the cube off the ground: where the two touch, the last bit of a hit decides what is seen. settings.blood reads the same words."""
 from pathlib import Path
 import sys
@@ -71,6 +72,10 @@ def check(case, writer):
         for f in cube.data.polygons:
             f.use_smooth = True
     cube.location.z += case.get("raise", 0.0)
+    for name, values in case.get("properties", {}).items():
+        owner = {"Scene": s, "World": s.world, "Box": cube.data}.get(name) or s.objects[name]
+        for key, value in values.items():
+            owner[key] = value
     own = targets(s)
     for word, target in own.items():
         for key, value in case.get(word, {}).items():
