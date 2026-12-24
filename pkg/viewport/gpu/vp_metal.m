@@ -444,7 +444,7 @@ void vp_set_pipeline(uint64_t h, uint64_t pipeline) {
     g->dirty |= p->mask;
     [g->pass setRenderPipelineState:p->state];
     [g->pass setCullMode:p->cull];
-    [g->pass setDepthStencilState:p->depth];
+    if (p->depth) [g->pass setDepthStencilState:p->depth];
     [g->pass setDepthBias:p->bias slopeScale:p->slope clamp:0];
 }
 

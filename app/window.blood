@@ -17,6 +17,9 @@ enum Msg {
     Edge { vertical: bool, event: ui.InputEvent },
     Tree(panels.TreeMsg),
     Time(ui.InputEvent),
+    Begin { action: transform.GizmoAction, before: str },
+    TransformKey(str),
+    BoxSelect,
     Type(str),
     Backspace, Next, Previous, Accept, Escape,
     Pick { uid: u32, toggle: bool },
@@ -41,6 +44,11 @@ struct Desktop {
     timeline: ui.view2d.Timeline = ui.view2d.Timeline {},
     scrub: bool = false,
     pan_time: Option<f32> = .None,
+    mouse: Option<math.Vec2> = .None,
+    transforming: Option<Transform> = .None,
+    box_select: bool = false,
+    box_drag: Option<RubberBand> = .None,
+    tools: ui.view3d.Tools = ui.view3d.Tools {},
     dirty: bool = true
 }
 
@@ -74,6 +82,7 @@ fn refresh(mut a: Desktop, c: ops.Context) {
     let r = ui.view3d.current(c)
     a.wire = r.wire
     a.xray = r.xray
+    a.tools = r.tools
     let v = r.view(c)
     let name = match v.axis { .User => "User", .Top => "Top", .Bottom => "Bottom", .Left => "Left", .Right => "Right", .Front => "Front", .Back => "Back" }
     a.mode = match v.projection { .Orthographic => "$name Orthographic", .Camera => "Camera Perspective", .Perspective => "$name Perspective" }
@@ -144,10 +153,20 @@ fn navigate(mut a: Desktop, mut s: ops.Session, dx: f32, dy: f32, mods: ui.Mods,
 fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.InputEvent) needs { viewport.gpu.Driver, std.sys.Fs } fails { viewport.gpu.Error } {
     let x = e.x
     let y = height(a) - e.y
+    let mouse = math.Vec2.new(x, y)
+    a.mouse = .Some(mouse)
+    if a.transforming is .Some(_) { move_transform(mut a, mut s, e, mouse); return }
+    if a.box_select { box_input(mut a, mut s, mouse, e); return }
     match e.kind {
         .Down { button: .Middle, .. } => a.drag = .Some(Drag { x, y, mods: e.mods, reversed: ui.view3d.current(s.context).view(s.context).upside_down() }),
         .Down { button: .Left, .. } => {
             if x < 0.0 || x >= width(a) || y < 0.0 || y > height(a) { return }
+            let view = ui.view3d.current(s.context).view(s.context)
+            if handles(s.context, view, 1.0).hit(mouse) is .Some(g) {
+                let action: transform.GizmoAction = match g.tool { .Move => .Translate, .Scale => .Scale, .Rotate | .Trackball => .Rotate }
+                begin_transform(mut a, mut s.context, action, "", .Some(g))
+                return
+            }
             let px = (x * a.scale).to_u32()
             let py = std.f32.max(0.0, y * a.scale - 1.0).to_u32()
             let hit = r.object_at(px, py)?
@@ -187,6 +206,9 @@ fn handle(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, move msg: Ms
         },
         .Pointer(e) => pointer(mut a, mut s, r, e)?,
         .Properties(edit) => a.status = panels.handle_properties(mut a.properties, mut s, move edit),
+        .Begin { action, before } => begin_transform(mut a, mut s.context, action, before, .None),
+        .TransformKey(key) => transform_key(mut a, mut s, key),
+        .BoxSelect => { a.box_select = true; a.dirty = true; a.status = "Box Select      Drag to select      Shift   Add      Ctrl   Subtract" },
         .Run(call) => execute(mut a, mut s, call),
         .Pick { uid, toggle } => pick(mut a, mut s, uid, toggle),
         .Edge { vertical, event } => adjust_edge(mut a, mut s, event, vertical),
@@ -200,7 +222,11 @@ fn handle(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, move msg: Ms
             a.screen = ui.screen.state(s.context)
             open_menu(mut a, s.registry, "Area")
         },
-        .Escape => { a.menu = ""; a.drag = .None },
+        .Escape => {
+            a.menu = ""; a.drag = .None
+            if a.transforming is .Some(_) { transform_key(mut a, mut s, "Esc") }
+            if a.box_select { a.box_select = false; a.box_drag = .None; a.dirty = true; a.status = "" }
+        },
         .Type(text) => { a.query.push(text); search(mut a, s.registry) },
         .Backspace => {
             if a.query.len() > 0 { a.query = a.query[..a.query.len() - 1].clone() }
@@ -252,6 +278,8 @@ struct Display {
     rev: u64 = 0,
     editor: core.Bag = core.Bag { values: [] },
     shared: bool
+    preview: Option<core.Doc> = .None,
+    frame: u64 = 0,
 }
 
 fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.app.Main, Msg>, mut renderer: viewport.Renderer, mut cache: Display) -> bool
@@ -267,7 +295,12 @@ fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.
     if a.dirty || cache.rev != server.session.context.doc.rev || cache.editor != server.session.context.editor {
         ui.screen.resize(mut server.session.context, a.width.to_i32(), (a.height - TOP - STATUS).to_i32())
         a.screen = ui.screen.state(server.session.context)
-        if cache.rev != server.session.context.doc.rev {
+        if a.transforming is .Some(t) && changed(t, server.session.context) {
+            a.transforming = .None
+            a.status = "Scene changed; transform cancelled"
+        }
+        if cache.rev != server.session.context.doc.rev || (a.transforming is .None && cache.preview is .Some(_)) {
+            cache.preview = .None
             server.session.context.update()
             cache.scene = ui.view3d.scene(server.session.context)
             cache.rev = server.session.context.doc.rev
@@ -278,7 +311,12 @@ fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.
         cache.editor = server.session.context.editor.clone()
         let view = r.view(server.session.context)
         view.width = (view.width * a.scale).round(); view.height = (view.height * a.scale).round()
-        let _ = renderer.draw(cache.scene, view, r.look(), viewport.Frame { quality: .Moving })?
+        let over = overlay(a, server.session.context, view)
+        if a.transforming is .Some(t) {
+            let modal = t.clone()
+            preview(mut cache, mut a, mut server.session, modal)
+        } else { refresh(mut a, server.session.context) }
+        let _ = renderer.draw(cache.scene, view, r.look(), viewport.Frame { quality: .Moving }, over)?
         let shared = cache.shared
         let texture = renderer.texture()
         let pixels: Vec<u8> = if shared { [] } else { renderer.pixels()? }
@@ -286,7 +324,6 @@ fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.
             if shared { let _ = sh.show_texture(SLOT, texture) }
             else { let _ = sh.upload_external(SLOT, pixels, view.width.to_u64(), view.height.to_u64(), .Rgba8) }
         }
-        refresh(mut a, server.session.context)
         a.dirty = false
         runner.invalidate_all()
     } else if !messages.is_empty() { runner.invalidate_all() }
