@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/blenkernel/intern/cryptomatte.cc,
+// source/blender/blenkernel/BKE_cryptomatte.hh, source/blender/blenlib/intern/hash_mm3.cc, the choice of
+// layers in source/blender/nodes/composite/nodes/node_composite_cryptomatte.cc, and the slot order of
+// source/blender/blenlib/BLI_map.hh.
+
+namespace pixels.comp
+
+/// BLI_hash_mm3: MurmurHash3, x86, 32 bits.
+@overflow(wrap)
+pub fn murmur3(data: [u8], seed: u32) -> u32 {
+    let h = seed
+    let blocks = data.len() / 4
+    for i in 0..blocks {
+        let at = i * 4
+        h = murmur3_mix(h, data[at].to_u32() | data[at + 1].to_u32() << 8 | data[at + 2].to_u32() << 16
+            | data[at + 3].to_u32() << 24)
+        h = (h << 13 | h >> 19) * 5 + 0xe654_6b64
+    }
+    let rest: u32 = 0
+    for i in blocks * 4..data.len() { rest = rest | data[i].to_u32() << ((i % 4) * 8).to_u32() }
+    if data.len() % 4 != 0 { h = murmur3_mix(h, rest) }
+    h = h ^ data.len().to_u32()
+    h = (h ^ h >> 16) * 0x85eb_ca6b
+    h = (h ^ h >> 13) * 0xc2b2_ae35
+    h ^ h >> 16
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn murmur3_mix(h: u32, block: u32) -> u32 {
+    let k = block * 0xcc9e_2d51
+    h ^ (k << 15 | k >> 17) * 0x1b87_3593
+}
+
+/// BKE_cryptomatte_hash: the identifier of an object, material or layer name.
+pub fn crypto_hash(name: str) -> u32 { murmur3(name, 0) }
+
+/// BKE_cryptomatte_hash_to_float: the identifier as it is stored in images. Its exponent is kept away
+/// from infinity, NaN and zero.
+pub fn crypto_to_float(hash: u32) -> f32 {
+    let exponent = std.num.clamp(hash >> 23 & 0xff, 1u32, 254u32)
+    std.f32.from_bits(hash & 0x807f_ffff | exponent << 23)
+}
+
+/// hex_encoded: eight lower case digits.
+pub fn crypto_hex(hash: u32) -> str {
+    let s = ""
+    s.push_hex_u64(hash.to_u64(), 8)
+    s
+}
+
+/// from_hex_encoded: as many leading digits as there are; too many give the largest number.
+priv fn crypto_from_hex(s: [u8]) -> u32 {
+    let n: u64 = 0
+    let at: u64 = if s.len() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') { 2 } else { 0 }
+    while at < s.len() {
+        let c = s[at]
+        let digit: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+            else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+            else { break }
+        n = n * 16 + digit
+        if n > 0xffff_ffff { return 0xffff_ffff }
+        at += 1
+    }
+    n.to_u32()
+}
+
+const CRYPTO_FREE: u64 = 0xffff_ffff_ffff_ffff
+
+/// The order in which Blender's Map visits these names, all different and added in this order. It
+/// decides the order of the manifest.
+@overflow(wrap)
+priv fn crypto_order(names: [str]) -> Vec<u64> {
+    let hashes: Vec<u64> = Vec.with_capacity(names.len())
+    for name in names {
+        let h: u64 = 5381
+        for i in 0..name.len() { h = h * 33 + name.byte(i).to_i8().to_i64().to_u64() }
+        hashes.push(h)
+    }
+    let slots: Vec<u64> = Vec.filled(8, CRYPTO_FREE)
+    for i in 0..names.len() {
+        if i >= slots.len() / 2 {
+            let old = move slots
+            slots = Vec.filled(old.len() * 2, CRYPTO_FREE)
+            for name in old { if name != CRYPTO_FREE { crypto_occupy(mut slots, hashes[name], name) } }
+        }
+        crypto_occupy(mut slots, hashes[i], i)
+    }
+    let out: Vec<u64> = Vec.with_capacity(names.len())
+    for name in slots { if name != CRYPTO_FREE { out.push(name) } }
+    out
+}
+
+/// PythonProbingStrategy
+@overflow(wrap)
+priv fn crypto_occupy(mut slots: Vec<u64>, hash: u64, name: u64) {
+    let at = hash
+    let perturb = hash
+    let mask = slots.len() - 1
+    while slots[at & mask] != CRYPTO_FREE {
+        perturb = perturb >> 5
+        at = 5 * at + 1 + perturb
+    }
+    slots[at & mask] = name
+}
+
+/// A Cryptomatte layer such as `ViewLayer.CryptoObject`, and the names in it with their hashes.
+@derive(Eq)
+pub struct CryptoLayer {
+    pub name: str
+    pub names: Vec<str>
+    pub hashes: Vec<u32>
+}
+
+pub fn CryptoLayer.new(name: str) -> CryptoLayer { CryptoLayer { name: name.clone(), names: [], hashes: [] } }
+
+/// add_ID: the name of an object or material, of which Blender takes 62 bytes. Gives its hash.
+pub fn CryptoLayer.add(mut l: CryptoLayer, name: str) -> u32 {
+    let end = if name.len() > 62 { name.floor_char_boundary(62) } else { name.len() }
+    let used = name[..end].clone()
+    let hash = crypto_hash(used)
+    l.add_hash(used, hash)
+    hash
+}
+
+/// add_hash: a name that is there already gets the new hash.
+pub fn CryptoLayer.add_hash(mut l: CryptoLayer, name: str, hash: u32) {
+    for i in 0..l.names.len() {
+        if l.names[i] == name {
+            l.hashes[i] = hash
+            return
+        }
+    }
+    l.names.push(name.clone())
+    l.hashes.push(hash)
+}
+
+/// The name whose identifier is `encoded`.
+pub fn CryptoLayer.find(l: CryptoLayer, encoded: f32) -> Option<str> {
+    for i in crypto_order(l.names) {
+        if crypto_to_float(l.hashes[i]) == encoded { return .Some(l.names[i].clone()) }
+    }
+    .None
+}
+
+/// The manifest: a JSON object from names to hashes.
+pub fn CryptoLayer.manifest(l: CryptoLayer) -> str {
+    let out: Vec<u8> = ['{']
+    let first = true
+    for i in crypto_order(l.names) {
+        if !first { out.push(',') }
+        first = false
+        out.push('"')
+        let name = l.names[i].clone()
+        for k in 0..name.len() {
+            let c = name.byte(k)
+            if c == '"' || c == '\\' { out.push('\\') }
+            out.push(c)
+        }
+        out.push_bytes("\":\"")
+        out.push_bytes(crypto_hex(l.hashes[i]))
+        out.push('"')
+    }
+    out.push('}')
+    std.text.from_utf8(out) ?? ""
+}
+
+@inline
+priv fn crypto_skip(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() && (s[at] == ' ' || s[at] >= 9 && s[at] <= 13) { at += 1 }
+    // Blender leaves a rest of nothing but spaces as it is.
+    if at == s.len() { from } else { at }
+}
+
+/// quoted_string_len_: where the text that starts with a quote at `from` ends.
+priv fn crypto_quoted(s: [u8], from: u64) -> u64 {
+    let at = from + 1
+    let escaped = false
+    while at < s.len() {
+        if escaped { escaped = false }
+        else if s[at] == '\\' { escaped = true }
+        else if s[at] == '"' { return at + 1 }
+        at += 1
+    }
+    at
+}
+
+/// from_manifest: adds what can be read, and gives false when the text is not whole.
+pub fn CryptoLayer.read_manifest(mut l: CryptoLayer, text: str) -> bool {
+    let s = std.bytes.of_str(text)
+    let at = crypto_skip(s, 0)
+    if at >= s.len() || s[at] != '{' { return false }
+    at += 1
+    while at < s.len() {
+        if s[at] == '"' {
+            let end = crypto_quoted(s, at)
+            let name = crypto_unquoted(s, at + 1, end)
+            at = crypto_skip(s, end)
+            if at >= s.len() || s[at] != ':' { return false }
+            at = crypto_skip(s, at + 1)
+            if at >= s.len() || s[at] != '"' { return false }
+            let end = crypto_quoted(s, at)
+            if end - at < 2 { return false }
+            let hash = crypto_from_hex(s.view_of()[at + 1..end - 1])
+            at = end
+            l.add_hash(name, hash)
+        } else if s[at] == ',' {
+            at += 1
+        } else if s[at] == '}' {
+            return crypto_skip(s, at + 1) == s.len()
+        } else {
+            let next = crypto_skip(s, at)
+            // Blender never comes back from here.
+            if next == at { return false }
+        }
+        at = crypto_skip(s, at)
+    }
+    true
+}
+
+/// unquote_: what lies between the quotes, without any backslash.
+priv fn crypto_unquoted(s: [u8], from: u64, end: u64) -> str {
+    let out: Vec<u8> = []
+    let i = from
+    while i + 1 < end {
+        if s[i] != '\\' { out.push(s[i]) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// BKE_cryptomatte_meta_data_key: `cryptomatte/` and seven digits of the hash of the layer's name.
+pub fn crypto_key(layer: str, key: str) -> str {
+    let digits = crypto_hex(crypto_hash(layer))
+    "cryptomatte/${digits[..7]}/$key"
+}
+
+/// extract_layer_hash: the part of a key between its first and its last slash.
+priv fn crypto_key_hash(key: str) -> str {
+    let first: u64 = key.len()
+    let last: u64 = 0
+    for i in 0..key.len() {
+        if key.byte(i) == '/' {
+            if first == key.len() { first = i }
+            last = i
+        }
+    }
+    if last <= first { return "" }
+    key[first + 1..last].clone()
+}
+
+/// BKE_cryptomatte_extract_layer_name: `ViewLayer.CryptoObject` out of `ViewLayer.CryptoObject00`.
+pub fn crypto_layer_name(pass: str) -> str {
+    let end = pass.len()
+    while end > 0 && pass.byte(end - 1) >= '0' && pass.byte(end - 1) <= '9' { end -= 1 }
+    pass[..end].clone()
+}
+
+/// The layers of a render or an image, in the order in which they were made.
+pub struct CryptoSession { pub layers: Vec<CryptoLayer> }
+
+pub fn CryptoSession.new() -> CryptoSession { CryptoSession { layers: [] } }
+
+/// add_layer: the index of the layer with this name, made when it is not there.
+pub fn CryptoSession.layer(mut s: CryptoSession, name: str) -> u64 {
+    for i in 0..s.layers.len() { if s.layers[i].name == name { return i } }
+    s.layers.push(CryptoLayer.new(name))
+    s.layers.len() - 1
+}
+
+/// Reads the metadata of an image: pairs of key and text.
+pub fn CryptoSession.from_metadata(fields: [(str, str)]) -> CryptoSession {
+    let s = CryptoSession.new()
+    let known: Map<str, str> = Map.new()
+    for i in 0..fields.len() {
+        if fields[i].0.starts_with("cryptomatte/") && fields[i].0.ends_with("/name") && !fields[i].1.is_empty() {
+            let hash = crypto_key_hash(fields[i].0)
+            if !known.contains(hash) { known.insert(move hash, fields[i].1.clone()) }
+        }
+    }
+    for i in 0..fields.len() {
+        if fields[i].0.starts_with("cryptomatte/") && fields[i].0.ends_with("/manifest") && !fields[i].1.is_empty() {
+            if known.lookup(crypto_key_hash(fields[i].0)) is .Some(name) {
+                let at = s.layer(name)
+                let _ = s.layers[at].read_manifest(fields[i].1)
+            }
+        }
+    }
+    s
+}
+
+/// BKE_cryptomatte_store_metadata: what goes in the header of the image.
+pub fn CryptoSession.metadata(s: CryptoSession) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in crypto_order([l.name.clone() for l in s.layers]) {
+        let name = s.layers[i].name.clone()
+        out.push((crypto_key(name, "name"), name.clone()))
+        out.push((crypto_key(name, "hash"), "MurmurHash3_32"))
+        out.push((crypto_key(name, "conversion"), "uint32_to_float32"))
+        out.push((crypto_key(name, "manifest"), s.layers[i].manifest()))
+    }
+    out
+}
+
+/// BKE_cryptomatte_find_name, in all layers.
+pub fn CryptoSession.find(s: CryptoSession, encoded: f32) -> Option<str> {
+    for i in crypto_order([l.name.clone() for l in s.layers]) {
+        if s.layers[i].find(encoded) is .Some(name) { return .Some(name) }
+    }
+    .None
+}
+
+/// ntreeCompositCryptomatteLayerPrefix: the layer the node names, or the first one when it is not there.
+pub fn CryptoSession.chosen(s: CryptoSession, wanted: str) -> str {
+    for l in s.layers { if l.name == wanted { return l.name.clone() } }
+    if s.layers.is_empty() { "" } else { s.layers[0].name.clone() }
+}
+
+/// One object or material that the node keeps. The name is empty when it is not known.
+@derive(Eq, Show)
+pub struct CryptoEntry {
+    pub hash: f32
+    pub name: str
+}
+
+/// What picking a colour adds to the node.
+pub fn CryptoSession.entry(s: CryptoSession, encoded: f32) -> CryptoEntry {
+    CryptoEntry { hash: encoded, name: s.find(encoded) ?? "" }
+}
+
+/// BKE_cryptomatte_matte_id_to_entries: names, or identifiers as `<number>`, between commas.
+pub fn crypto_entries(matte_id: str) -> Vec<CryptoEntry> {
+    let out: Vec<CryptoEntry> = []
+    for token in matte_id.split(",") {
+        if token.is_empty() { continue }
+        let from: u64 = 0
+        let end = token.len()
+        while from < end && token.byte(from) == ' ' { from += 1 }
+        if from == end { break }
+        while token.byte(end - 1) == ' ' { end -= 1 }
+        let name = token[from..end].clone()
+        if name.starts_with("<") && name.ends_with(">") {
+            let number = if name.len() > 1 { name[1..name.len() - 1] } else { "" }
+            out.push(CryptoEntry { hash: (std.num.parse_f64(number.trim()) ?? 0.0).to_f32(), name: "" })
+        } else {
+            let hash = crypto_to_float(crypto_hash(name))
+            let kept = if name.len() > 63 { name[..name.floor_char_boundary(63)].clone() } else { name.clone() }
+            out.push(CryptoEntry { hash, name: move kept })
+        }
+    }
+    out
+}
+
+/// BKE_cryptomatte_entries_to_matte_id
+pub fn crypto_matte_id(entries: [CryptoEntry]) -> str {
+    let out = ""
+    for i in 0..entries.len() {
+        if i > 0 { out.push(",") }
+        if entries[i].name.is_empty() {
+            out.push("<")
+            out.push(crypto_number(entries[i].hash))
+            out.push(">")
+        } else {
+            out.push(entries[i].name)
+        }
+    }
+    out
+}
+
+/// printf's %.9g, which gives back every f32 exactly.
+fn crypto_number(v: f32) -> str {
+    let bits = v.to_bits()
+    let sign = if bits >> 31 == 1 { "-" } else { "" }
+    let exponent = (bits >> 23 & 0xff).to_i64()
+    let mantissa = bits & 0x7f_ffff
+    if exponent == 255 { return if mantissa == 0 { "${sign}inf" } else { "${sign}nan" } }
+    if exponent > 0 { mantissa += 0x80_0000 }
+    if mantissa == 0 { return "${sign}0" }
+    let power = std.num.max(exponent, 1) - 150
+    // All decimal digits, lowest first: m * 2^p, or m * 5^-p with the point moved -p places.
+    let digits: Vec<u8> = []
+    while mantissa > 0 {
+        digits.push((mantissa % 10).to_u8())
+        mantissa = mantissa / 10
+    }
+    let factor: u32 = if power > 0 { 2 } else { 5 }
+    for _ in 0..power.abs() {
+        let carry: u32 = 0
+        for i in 0..digits.len() {
+            let n = digits[i].to_u32() * factor + carry
+            digits[i] = (n % 10).to_u8()
+            carry = n / 10
+        }
+        if carry > 0 { digits.push(carry.to_u8()) }
+    }
+    let point = digits.len().to_i64() - 1 + std.num.min(power, 0)
+    let kept: Vec<u8> = []
+    for i in 0..9 { kept.push(if i < digits.len() { digits[digits.len() - 1 - i] } else { 0u8 }) }
+    if crypto_rounds_up(digits) {
+        let i: u64 = 9
+        while i > 0 && kept[i - 1] == 9 {
+            kept[i - 1] = 0
+            i -= 1
+        }
+        if i > 0 {
+            kept[i - 1] = kept[i - 1] + 1
+        } else {
+            kept[0] = 1
+            point += 1
+        }
+    }
+    let used: u64 = 9
+    while used > 1 && kept[used - 1] == 0 { used -= 1 }
+    let out: Vec<u8> = []
+    out.push_bytes(sign)
+    if point < -4 || point >= 9 {
+        out.push(kept[0] + '0')
+        if used > 1 { out.push('.') }
+        for i in 1..used { out.push(kept[i] + '0') }
+        out.push('e')
+        out.push(if point < 0 { '-' } else { '+' })
+        let e = point.abs().to_u64()
+        out.push((e / 10).to_u8() + '0')
+        out.push((e % 10).to_u8() + '0')
+    } else {
+        if point < 0 {
+            out.push_bytes("0.")
+            for _ in point + 1..0 { out.push('0') }
+        }
+        let whole = point + 1
+        for i in 0..std.num.max(used.to_i64(), whole) {
+            if i == whole && i > 0 { out.push('.') }
+            out.push(kept[i.to_u64()] + '0')
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Half to even, on the digits after the ninth.
+priv fn crypto_rounds_up(digits: [u8]) -> bool {
+    if digits.len() < 10 { return false }
+    let next = digits.len() - 10
+    if digits[next] != 5 { return digits[next] > 5 }
+    for i in 0..next { if digits[i] != 0 { return true } }
+    digits[next + 1] % 2 == 1
+}
+
+/// A render layer of an image, and the names of its passes.
+pub struct CryptoSource {
+    pub name: str
+    pub passes: Vec<str>
+}
+
+/// get_layers_from_image: which render layer, and which of its passes, belong to `kind`
+/// (`CryptoSession.chosen`).
+pub fn crypto_image_passes(sources: [CryptoSource], kind: str) -> (u64, Vec<str>) {
+    for i in 0..sources.len() {
+        if !sources[i].name.is_empty() && !kind.starts_with(sources[i].name) { continue }
+        let out: Vec<str> = []
+        for pass in sources[i].passes {
+            let full = if sources[i].name.is_empty() { pass.clone() } else { "${sources[i].name}.$pass" }
+            if full != kind && full.starts_with(kind) { out.push(pass.clone()) }
+        }
+        if !out.is_empty() { return (i, move out) }
+    }
+    (sources.len(), [])
+}
+
+/// get_layers_from_render: which view layer `kind` belongs to, and its passes for this many levels
+/// (Blender starts at 6). The passes after one that was not rendered are not used.
+pub fn crypto_render_passes(view_layers: [str], levels: [u32], kind: str) -> Option<(u64, Vec<str>)> {
+    for i in 0..view_layers.len() {
+        for pass in ["CryptoObject", "CryptoAsset", "CryptoMaterial"] {
+            if kind == "${view_layers[i]}.$pass" {
+                let out: Vec<str> = []
+                for n in 0..(levels[i] + 1) / 2 { out.push(if n < 10 { "${pass}0$n" } else { "$pass$n" }) }
+                return .Some((i, move out))
+            }
+        }
+    }
+    .None
+}
