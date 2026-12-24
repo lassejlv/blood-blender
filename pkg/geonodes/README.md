@@ -72,9 +72,9 @@ The driver `node` reads back only the letters from space to `~`. Compare other t
 
 ## Not here yet
 
-Compare has no check on data-blocks, because `pkg/core` has no images, fonts and sounds yet; `{"data": "OBJECT", "name": "a"}` as an input is ready for it. Integer Vector (`FunctionNodeInputIntVector`) has no check, because nothing in a geometry tree takes its output.
+`pkg/core` has no fonts and sounds yet, so the nodes that take any type (Compare, the switches, most list and bundle nodes) are checked on every type but those and images. Integer Vector (`FunctionNodeInputIntVector`) has no check, because nothing in a geometry tree takes its output.
 
-Repeat, simulation, for-each and closure zones: `tree.blood` finds them, but nothing runs them. Lists, bundles and closures have a place in `SocketValue` and no nodes. Curve normals are zero. Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. The switches have no checks on data-blocks, menus, bundles and closures.
+Curve normals are zero. Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. Viewer, Duplicate Elements, Transfer Attributes, Geometry Materials and Field to Grid are not written.
 
 ## What is here
 
@@ -87,6 +87,8 @@ Repeat, simulation, for-each and closure zones: `tree.blood` finds them, but not
 | `convert.blood` | `type_conversions.cc` |
 | `format.blood`, `letters.blood` | `node_fn_format_string.cc`, `path_templates.cc`, fmt 12.1, `string_utf8.cc` |
 | `nodes/rotation.blood`, `matrix.blood`, `numbers.blood`, `text.blood` | `nodes/function/nodes/*.cc` |
+| `zones.blood`, `nodes/zones.blood` | `geometry_nodes_{repeat,foreach_geometry_element,closure}_zone.cc`, `extract_elements.cc`, `node_geo_simulation.cc` |
+| `nodes/lists.blood`, `nodes/bundles.blood` | `node_geo_*list*.cc`, `node_geo_*bundle*.cc`, `node_geo_closure.cc`, `geometry_nodes_bundle.cc` |
 | `join.blood` | `join_geometries.cc` |
 | `elements.blood` | `mesh_copy_selection.cc`, `separate_geometry.cc`, `reorder.cc` |
 | `normals.blood` | `mesh_normals.cc` |

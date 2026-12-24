@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/operators/bmo_inset.cc.
+
+namespace bmesh
+
+const INSET_NEW: u16 = 1
+
+/// How to inset. See `BMesh.inset_individual` and `BMesh.inset_region`.
+@derive(Copy, std.Default)
+pub struct Inset {
+    thickness: f32 = 0.0,
+    depth: f32 = 0.0,
+    even_offset: bool = false,
+    relative_offset: bool = false,
+    /// Give the new corners the attributes the faces have there.
+    interpolate: bool = false,
+    /// Regions only: also inset from edges with a single face.
+    boundary: bool = false,
+    /// Regions only: leave these faces, and inset the ones around them.
+    outset: bool = false,
+    /// Regions only: move along the edges between the faces.
+    edge_rail: bool = false,
+}
+
+priv fn tag_faces(mut bm: BMesh, faces: [Face], on: bool) {
+    for f in bm.faces() { f.put(mut bm, TAG, !on) }
+    for f in faces { f.put(mut bm, TAG, on) }
+}
+
+/// Insets each face by itself. Answers the faces around them.
+pub fn BMesh.inset_individual(mut bm: BMesh, faces: [Face], how: Inset) -> Vec<Face> {
+    bm.push()
+    tag_faces(mut bm, faces, true)
+    for f in faces { inset_one(mut bm, f, how) }
+    let out = bm.faces_flagged(INSET_NEW)
+    bm.pop(After.NORMALS)
+    out
+}
+
+/// `bmo_face_inset_individual`.
+priv fn inset_one(mut bm: BMesh, f: Face, how: Inset) {
+    let loops = f.loops(bm)
+    let n = loops.len()
+    let outer: Vec<Vert> = []
+    let nos: Vec<math.Vec3> = []
+    for l in loops {
+        let v = l.v(bm)
+        let v_sep = bm.face_loop_separate(l)
+        if v_sep == v { v = bm.vert_create(v.co(bm), v) }
+        outer.push(v)
+        nos.push(l.calc_edge_tangent(bm))
+    }
+    for i in 0..n {
+        let l = loops[i]
+        let next = l.next(bm)
+        let (a, b) = (outer[i], outer[(i + 1) % n])
+        if bm.edge_exists(a, b).is_nil() { let _ = bm.edge_create(a, b, l.e(bm)) }
+        let wall = bm.face_create_verts([a, b, next.v(bm), l.v(bm)], f)
+        wall.o_on(mut bm, INSET_NEW)
+        let other = l.radial_next(bm)
+        bm.loop_attrs_copy(next, other.prev(bm))
+        bm.loop_attrs_copy(l, other.next(bm).next(bm))
+        if !how.interpolate {
+            bm.loop_attrs_copy(next, other)
+            bm.loop_attrs_copy(l, other.next(bm))
+        }
+    }
+    let kept: Option<FaceCopy> = if how.interpolate { .Some(f.copied(bm)) } else { .None }
+    let cos: Vec<math.Vec3> = []
+    let no = f.no(bm)
+    for i in 0..n {
+        let (prev, next) = (nos[if i > 0 { i - 1 } else { n - 1 }], nos[i])
+        let mean = (loops[i].e(bm).calc_length(bm) + loops[i].prev(bm).e(bm).calc_length(bm)) / 2.0
+        let t = geom.normalize3(geom.add3(prev, next))
+        if how.even_offset { t = geom.mul3(t, geom.shell_v3v3_mid_normalized_to_dist(prev, next)) }
+        if how.relative_offset { t = geom.mul3(t, mean) }
+        let co = geom.madd3(loops[i].co(bm), t, how.thickness)
+        if how.depth != 0.0 { co = geom.madd3(co, no, how.depth * if how.relative_offset { mean } else { 1.0 }) }
+        cos.push(co)
+    }
+    for i in 0..n { bm.v[loops[i].v(bm).at()].co = cos[i] }
+    if move kept is .Some(copied) {
+        bm.face_interp_from_copy(f, mut copied)
+        for l in loops {
+            let other = l.radial_next(bm)
+            bm.loop_attrs_copy(l.next(bm), other)
+            bm.loop_attrs_copy(l, other.next(bm))
+        }
+    }
+}
+
+/// An edge at the border of what is inset, taken apart in two.
+@derive(Copy)
+priv struct SplitEdge { no: math.Vec3, length: f32, old: Edge, new: Edge, l: Loop }
+
+/// The corner on the one tagged face at an edge that has others too. `bm_edge_is_mixed_face_tag`.
+priv fn mixed_face_tag(bm: BMesh, e: Edge) -> Loop {
+    let found = Loop.NIL
+    let others = false
+    for l in e.loops(bm) {
+        if l.f(bm).has(bm, TAG) { if !found.is_nil() { return Loop.NIL }; found = l } else { others = true }
+    }
+    if others { found } else { Loop.NIL }
+}
+
+/// Which split edge an edge is, -1 for none.
+priv fn split_of(at: Vec<i32>, e: Edge) -> i32 { if e.at() < at.len() { at[e.at()] } else { -1 } }
+
+priv fn set_split(mut at: Vec<i32>, e: Edge, i: i32) {
+    while at.len() <= e.at() { at.push(-1) }
+    at[e.at()] = i
+}
+
+priv fn average_length(bm: BMesh, v: Vert, splits: Vec<SplitEdge>, at: Vec<i32>) -> f32 {
+    let len: f32 = 0.0
+    let n: f32 = 0.0
+    for e in v.edges(bm) { let i = split_of(at, e); if i >= 0 { len += splits[i.to_u64()].length; n += 1.0 } }
+    if n > 0.0 { len / n } else { -1.0 }
+}
+
+/// Lengths for the vertices inside, carried on from the border. `bm_edge_info_average_length_fallback`.
+priv fn spread_lengths(bm: BMesh, splits: Vec<SplitEdge>, at: Vec<i32>) -> Vec<f32> {
+    let sum: Vec<f32> = Vec.filled(bm.v.len(), 0.0)
+    let count: Vec<i32> = Vec.filled(bm.v.len(), 0)
+    let stack: Vec<Vert> = []
+    for e in bm.edges() {
+        if split_of(at, e) < 0 { continue }
+        for v in e.verts(bm) {
+            if v.has(bm, TAG) && count[v.at()] == 0 { stack.push(v); count[v.at()] = 1; sum[v.at()] = average_length(bm, v, splits, at) }
+        }
+    }
+    while !stack.is_empty() {
+        let k = stack.len()
+        while k > 0 {
+            k -= 1
+            let v = stack[k]
+            // The last one takes its place.
+            let last = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if k < stack.len() { stack[k] = last }
+            sum[v.at()] /= count[v.at()].to_f32()
+            count[v.at()] = -1
+            for e in v.edges(bm) {
+                if !e.has(bm, TAG) { continue }
+                let other = e.other_vert(bm, v)
+                if !other.has(bm, TAG) || count[other.at()] < 0 { continue }
+                if count[other.at()] == 0 { stack.push(other) }
+                count[other.at()] += 1
+                sum[other.at()] += sum[v.at()]
+            }
+        }
+    }
+    sum
+}
+
+/// Where one side of a split vertex goes: the direction, as long as a thickness of 1 is.
+priv fn inset_direction(bm: BMesh, v: Vert, pair: Vec<i32>, splits: Vec<SplitEdge>, rails: Map<Vert, math.Vec3>, how: Inset) -> math.Vec3 {
+    let a = splits[pair[0].to_u64()]
+    if pair.len() >= 2 {
+        let b = splits[pair[1].to_u64()]
+        let t = geom.add3(a.no, b.no)
+        let mid = true
+        if how.edge_rail && a.l.f(bm) != b.l.f(bm) {
+            let (la, lb) = (a.l.other_vert_loop(bm, v), b.l.other_vert_loop(bm, v))
+            if la.v(bm) == lb.v(bm) { t = geom.sub3(rails.get_cloned(la.v(bm)) ?? la.co(bm), v.co(bm)); mid = false }
+        }
+        t = geom.normalize3(t)
+        if how.even_offset {
+            t = geom.mul3(t, if mid { geom.shell_v3v3_mid_normalized_to_dist(a.no, b.no) } else {
+                let (da, db) = (geom.sub3(t, a.no), geom.sub3(t, b.no))
+                geom.shell_v3v3_normalized_to_dist(t, if geom.len_sq3(da) > geom.len_sq3(db) { a.no } else { b.no })
+            })
+        }
+        return if how.relative_offset { geom.mul3(t, (a.length + b.length) / 2.0) } else { t }
+    }
+    // The end of an open border: go along the edge that is not split.
+    let t = a.no
+    if how.even_offset {
+        let l = v.e(bm).l(bm)
+        if l.prev(bm).v(bm) == v { l = l.prev(bm) } else if l.next(bm).v(bm) == v { l = l.next(bm) }
+        let e = if !l.e(bm).has(bm, TAG) { l.e(bm) } else { l.prev(bm).e(bm) }
+        t = geom.normalize3(geom.sub3(e.other_vert(bm, v).co(bm), v.co(bm)))
+        t = geom.mul3(t, geom.shell_v3v3_normalized_to_dist(a.no, t))
+    }
+    if how.relative_offset { geom.mul3(t, a.length) } else { t }
+}
+
+/// Insets faces together, as regions. Answers the faces around them. With `outset`, faces in
+/// `exclude` do not take part.
+pub fn BMesh.inset_region(mut bm: BMesh, faces: [Face], exclude: [Face], how: Inset) -> Vec<Face> {
+    bm.push()
+    let boundary = how.boundary && !how.outset
+    tag_faces(mut bm, faces, !how.outset)
+    if how.outset { for f in exclude { f.off(mut bm, TAG) } }
+
+    let split_edges: Vec<Edge> = []
+    for e in bm.edges() {
+        let on = boundary && e.is_boundary(bm) && e.l(bm).f(bm).has(bm, TAG) || !mixed_face_tag(bm, e).is_nil()
+        for v in e.verts(bm) { v.put(mut bm, TAG, on) }
+        e.put(mut bm, TAG, on)
+        if on { split_edges.push(e) }
+    }
+    let at: Vec<i32> = Vec.filled(bm.e.len(), -1)
+    for i in 0..split_edges.len() { at[split_edges[i].at()] = i.to_i32() }
+    let lengths = [e.calc_length(bm) for e in split_edges]
+
+    // Faces near the border, as they were.
+    let table = bm.faces()
+    let copy_of: Vec<i32> = Vec.filled(bm.f.len(), -1)
+    let copies: Vec<FaceCopy> = []
+    let splits: Vec<SplitEdge> = []
+    for i in 0..split_edges.len() {
+        let old = split_edges[i]
+        let l = mixed_face_tag(bm, old)
+        if l.is_nil() { l = old.l(bm) }
+        if !old.is_boundary(bm) { bm.edge_separate(old, l, false) }
+        let new = l.e(bm)
+        let no = l.calc_edge_tangent(bm)
+        if new == old { old = bm.edge_create(new.v1(bm), new.v2(bm), new); set_split(mut at, old, -1) }
+        set_split(mut at, new, i.to_i32())
+        new.on(mut bm, TAG)
+        for v in new.verts(bm) { v.on(mut bm, TAG) }
+        splits.push(SplitEdge { no, length: lengths[i], old, new, l })
+        if how.interpolate {
+            for v in new.verts(bm) {
+                for f in v.faces(bm) { if copy_of[f.at()] < 0 { copy_of[f.at()] = copies.len().to_i32(); copies.push(f.copied(bm)) } }
+            }
+        }
+    }
+
+    let rails: Map<Vert, math.Vec3> = Map.new()
+    for i in 0..splits.len() {
+        for end in 0..2 {
+            let v = if end == 0 { splits[i].new.v1(bm) } else { splits[i].new.v2(bm) }
+            if !v.has(bm, TAG) { continue }
+            v.off(mut bm, TAG)
+            let parts = kernel_vert_separate(mut bm, v, false)
+            if parts.len() == 1 { if how.edge_rail { rails.insert(v, v.co(bm)) }; continue }
+            let glue = Vert.NIL
+            for x in parts {
+                if how.edge_rail { rails.insert(x, x.co(bm)) }
+                let pair: Vec<i32> = []
+                for e in x.edges(bm) { if e.has(bm, TAG) && !e.l(bm).is_nil() && e.l(bm).f(bm).has(bm, TAG) { pair.push(split_of(at, e)) } }
+                if !pair.is_empty() { bm.v[x.at()].co = geom.madd3(x.co(bm), inset_direction(bm, x, pair, splits, rails, how), how.thickness) }
+                // Sides that nothing is inset at stay one vertex.
+                if parts.len() > 2 && count_with(bm, x.faces(bm), TAG) == 0 {
+                    if glue.is_nil() { glue = x } else if bm.vert_splice(glue, x) { let _ = rails.remove(x) }
+                }
+            }
+        }
+    }
+    for f in table { let k = copy_of[f.at()]; if k >= 0 { bm.face_interp_from_copy(f, mut copies[k.to_u64()]) } }
+
+    for s in splits {
+        let (a, b) = (s.l.next(bm).v(bm), s.l.v(bm))
+        let ring: Vec<Vert> = [a, b].to_vec()
+        let (o1, o2, n1, n2) = (s.old.v1(bm), s.old.v2(bm), s.new.v1(bm), s.new.v2(bm))
+        if a == n1 {
+            if o2 != n2 { ring.push(o2) }
+            if o1 != n1 { ring.push(o1) }
+        } else {
+            if o1 != n1 { ring.push(o1) }
+            if o2 != n2 { ring.push(o2) }
+        }
+        if ring.len() == 2 { continue }
+        let f = bm.face_create_verts(ring, s.l.f(bm))
+        f.o_on(mut bm, INSET_NEW)
+        let la = f.first(bm)
+        let lb = la.next(bm)
+        let (la_other, lb_other) = (bm.edge_other_loop(la.e(bm), la), bm.edge_other_loop(la.e(bm), lb))
+        bm.loop_attrs_copy(la_other, la)
+        bm.loop_attrs_copy(lb_other, lb)
+        la = lb.next(bm)
+        lb = la.next(bm)
+        if !how.interpolate {
+            bm.loop_attrs_copy(la_other, lb)
+            bm.loop_attrs_copy(lb_other, la)
+            continue
+        }
+        let k = copy_of[s.l.f(bm).at()].to_u64()
+        copies[k].restore(mut bm, la_other, lb)
+        copies[k].restore(mut bm, lb_other, la)
+        let across = la.prev(bm).e(bm)
+        if across.is_manifold(bm) { corners_merge(mut bm, la, bm.edge_other_loop(across, la), la.prev(bm), bm.edge_other_loop(across, la.prev(bm))) }
+        across = lb.e(bm)
+        if across.is_manifold(bm) { corners_merge(mut bm, lb, bm.edge_other_loop(across, lb), lb.next(bm), bm.edge_other_loop(across, lb.next(bm))) }
+    }
+    let out = bm.faces_flagged(INSET_NEW)
+    if how.depth != 0.0 { inset_depth(mut bm, faces, splits, at, how) }
+    bm.pop(After.FLUSH)
+    out
+}
+
+/// Moves the inset faces along their normals.
+priv fn inset_depth(mut bm: BMesh, faces: [Face], splits: Vec<SplitEdge>, at: Vec<i32>, how: Inset) {
+    for s in splits { for v in s.new.verts(bm) { bm.v[v.at()].no = math.Vec3.ZERO } }
+    for s in splits { let no = s.l.f(bm).no(bm); for v in s.new.verts(bm) { bm.v[v.at()].no = geom.add3(v.no(bm), no) } }
+    for s in splits { for v in s.new.verts(bm) { if geom.len_sq3(v.no(bm)) != 1.0 { bm.v[v.at()].no = geom.normalize3(v.no(bm)) } } }
+    for v in bm.verts() { v.off(mut bm, TAG) }
+    for f in faces { for l in f.loops(bm) { l.v(bm).on(mut bm, TAG); l.e(bm).on(mut bm, TAG) } }
+    let moved = bm.verts_with(TAG)
+    let spread: Vec<f32> = []
+    let cos: Vec<math.Vec3> = []
+    for v in moved {
+        let fac = how.depth
+        if how.relative_offset {
+            let len = average_length(bm, v, splits, at)
+            if len == -1.0 { if spread.is_empty() { spread = spread_lengths(bm, splits, at) }; len = spread[v.at()] }
+            fac *= len
+        }
+        if how.even_offset { fac *= v.calc_shell_factor(bm) }
+        cos.push(geom.madd3(v.co(bm), v.no(bm), fac))
+    }
+    for i in 0..moved.len() { bm.v[moved[i].at()].co = cos[i] }
+}
+
+// Two walls that meet: where the corners outside agree, the ones inside are made to agree too.
+
+/// Whether two values count as the same: `CustomData_data_equals`.
+trait Agrees { fn agrees(a: Self, b: Self) -> bool }
+
+impl Agrees for math.Vec2 {
+    fn agrees(a: Self, b: Self) -> bool { let (x, y) = (a.x - b.x, a.y - b.y); x * x + y * y < 0.00001 }
+}
+
+impl Agrees for math.Vec4 {
+    fn agrees(a: Self, b: Self) -> bool {
+        let (x, y, z, w) = (a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w)
+        x * x + y * y + z * z + w * w < 0.001
+    }
+}
+
+impl Agrees for [u8; 4] { fn agrees(a: Self, b: Self) -> bool { a == b } }
+
+priv fn math_corners_merge<T: Agrees + std.Clone>(bm: BMesh, mut col: Vec<T>, a_outer: Loop, b_outer: Loop, a_inner: Loop, b_inner: Loop, a: Loop, b: Loop, flip: bool) {
+    if !Agrees.agrees(col[a_outer.at()], col[b_outer.at()]) { return }
+    // Blender mixes the two into `b`, and then writes `a` over it.
+    let value = col[a.at()].clone()
+    col[b.at()] = value.clone()
+    let joined = if flip { b.e(bm) == a.prev(bm).e(bm) } else { a.e(bm) == b.prev(bm).e(bm) }
+    if !joined {
+        for l in a.v(bm).loops(bm) {
+            if !l.f(bm).has(bm, TAG) || l == a_inner || l == b_inner || l == a || l == b { continue }
+            if Agrees.agrees(col[l.at()], col[b_inner.at()]) || Agrees.agrees(col[l.at()], col[a_inner.at()]) { col[l.at()] = value.clone() }
+        }
+    }
+    col[b_inner.at()] = value.clone()
+    col[a_inner.at()] = value.clone()
+}
+
+/// `bm_loop_customdata_merge`.
+priv fn corners_merge(mut bm: BMesh, a_outer: Loop, b_outer: Loop, a_inner: Loop, b_inner: Loop) {
+    let flip = a_inner.next(bm) == a_outer
+    let ea = if flip { a_inner.prev(bm).e(bm) } else { a_inner.e(bm) }
+    let eb = if flip { b_inner.e(bm) } else { b_inner.prev(bm).e(bm) }
+    if !ea.is_manifold(bm) || !eb.is_manifold(bm) { return }
+    let (a, b) = (bm.edge_other_loop(ea, a_inner), bm.edge_other_loop(eb, b_inner))
+    if a.f(bm) == b.f(bm) { return }
+    for k in 0..bm.ldata.float2.len() {
+        let col = std.mem.take(mut bm.ldata.float2[k].data)
+        math_corners_merge(bm, mut col, a_outer, b_outer, a_inner, b_inner, a, b, flip)
+        bm.ldata.float2[k].data = col
+    }
+    for k in 0..bm.ldata.color.len() {
+        let col = std.mem.take(mut bm.ldata.color[k].data)
+        math_corners_merge(bm, mut col, a_outer, b_outer, a_inner, b_inner, a, b, flip)
+        bm.ldata.color[k].data = col
+    }
+    for k in 0..bm.ldata.byte_color.len() {
+        let col = std.mem.take(mut bm.ldata.byte_color[k].data)
+        math_corners_merge(bm, mut col, a_outer, b_outer, a_inner, b_inner, a, b, flip)
+        bm.ldata.byte_color[k].data = col
+    }
+}
