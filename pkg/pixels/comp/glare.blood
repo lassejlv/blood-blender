@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/nodes/composite/nodes/node_composite_glare.cc. This
+// file has the node itself, its highlights and its outputs; the kinds of glare are in the
+// glare_*.blood files beside it.
+
+namespace pixels.comp
+
+@derive(Copy, Eq, Show)
+pub enum GlareType { Bloom, Ghosts, Streaks, FogGlow, SimpleStar, SunBeams, Kernel }
+
+/// The size the glare is computed at: that of the image, a half or a quarter.
+@derive(Copy, Eq, Show)
+pub enum GlareQuality { High, Medium, Low }
+
+/// CMPNodeGlareQuality as get_quality_factor uses it.
+pub fn GlareQuality.factor(q: GlareQuality) -> i64 {
+    match q { .High => 1, .Medium => 2, .Low => 4 }
+}
+
+pub struct GlareOptions {
+    pub kind: GlareType = .Streaks
+    pub quality: GlareQuality = .Medium
+    pub threshold: f32 = 1.0
+    pub smoothness: f32 = 0.1
+    pub clamp: bool = false
+    pub maximum: f32 = 10.0
+    pub strength: f32 = 1.0
+    pub saturation: f32 = 1.0
+    /// Red, green and blue.
+    pub tint: [f32; 3] = [1.0, 1.0, 1.0]
+    pub size: f32 = 0.5
+    pub streaks: i64 = 4
+    /// Radians.
+    pub streaks_angle: f32 = 0.0
+    pub iterations: i64 = 3
+    pub fade: f32 = 0.9
+    pub color_modulation: f32 = 0.25
+    pub diagonal: bool = true
+    pub sun_x: f32 = 0.5
+    pub sun_y: f32 = 0.5
+    pub jitter: f32 = 0.0
+    pub kernel_type: KernelType = .Float
+    /// Which outputs to make. One that is not made is a single zero.
+    pub want_image: bool = true
+    pub want_glare: bool = true
+    pub want_highlights: bool = true
+}
+
+pub struct GlareOutputs { pub image: Result, pub glare: Result, pub highlights: Result }
+
+/// The Glare node. Only the Kernel type looks at `kernel`.
+pub fn glare(image: Result, kernel: Result, o: GlareOptions) -> GlareOutputs needs { std.tasks.Tasks } {
+    let on = Common.new()
+    on.add(image, 0)
+    let image_own = prepare(image, .Color, on.domain())
+    let image = pick(image_own, image)
+    if image.single { return GlareOutputs { image: image.to_owned(), glare: glare_nothing(), highlights: glare_nothing() } }
+
+    let highlights = glare_highlights(image, o)
+    let flare = if o.want_image || o.want_glare { glare_compute(highlights, kernel, o) } else { glare_nothing() }
+    let tint = glare_tint(highlights, o)
+    let saturation = glare_max(0.0, o.saturation)
+    let mixed = if o.want_image { glare_mix(image, flare, saturation, tint) } else { glare_nothing() }
+    let flare_out = if o.want_glare { glare_write(image, flare, saturation, tint) } else { glare_nothing() }
+    let highlights_out = if !o.want_highlights { glare_nothing() }
+        else if highlights.domain.data == image.domain.data { move highlights }
+        else { glare_upsample(image, highlights) }
+    GlareOutputs { image: move mixed, glare: move flare_out, highlights: move highlights_out }
+}
+
+priv fn glare_nothing() -> Result { Result.new(.Color, Domain.identity(), true) }
+
+/// std::max, which gives the first when they are equal or unordered.
+@inline(always)
+pub fn glare_max(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// std::min
+@inline(always)
+pub fn glare_min(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+@inline(always)
+pub fn glare_clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if hi < x { hi } else { x } }
+
+/// float4(rgb, alpha)
+@inline(always)
+pub fn glare_with_alpha(v: simd<f32, 4>, alpha: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([std.simd.f32x4.lane(v, 0), std.simd.f32x4.lane(v, 1), std.simd.f32x4.lane(v, 2), alpha])
+}
+
+/// Hue, saturation and value of the first three channels: rgb_to_hsv.
+@inline(always)
+pub fn glare_rgb_to_hsv(v: simd<f32, 4>) -> (f32, f32, f32) {
+    let r = std.simd.f32x4.lane(v, 0)
+    let g = std.simd.f32x4.lane(v, 1)
+    let b = std.simd.f32x4.lane(v, 2)
+    let k: f32 = 0.0
+    if g < b {
+        let t = g
+        g = b
+        b = t
+        k = -1.0
+    }
+    let least = b
+    if r < g {
+        let t = r
+        r = g
+        g = t
+        k = -2.0 / 6.0 - k
+        least = glare_min(g, b)
+    }
+    let chroma = r - least
+    ((k + (g - b) / (6.0 * chroma + 1e-20)).abs(), chroma / (r + 1e-20), r)
+}
+
+/// hsv_to_rgb
+@inline(always)
+pub fn glare_hsv_to_rgb(h: f32, s: f32, v: f32, alpha: f32) -> simd<f32, 4> {
+    let r = glare_clamp((h * 6.0 - 3.0).abs() - 1.0, 0.0, 1.0)
+    let g = glare_clamp(2.0 - (h * 6.0 - 2.0).abs(), 0.0, 1.0)
+    let b = glare_clamp(2.0 - (h * 6.0 - 4.0).abs(), 0.0, 1.0)
+    std.simd.f32x4.from_array([((r - 1.0) * s + 1.0) * v, ((g - 1.0) * s + 1.0) * v, ((b - 1.0) * s + 1.0) * v, alpha])
+}
+
+/// get_glare_image_domain
+priv fn glare_domain(d: Domain, factor: i64) -> Domain {
+    Domain {
+        data: Size { x: (d.data.x + factor - 1) / factor, y: (d.data.y + factor - 1) / factor },
+        display: Size { x: (d.display.x + factor - 1) / factor, y: (d.display.y + factor - 1) / factor },
+        offset: Size { x: d.offset.x / factor, y: d.offset.y / factor }, ..d
+    }
+}
+
+@derive(Copy)
+priv struct GlareClamp { low: f32, high: f32, soft_low: f32, soft_high: f32 }
+
+/// The limits of adaptive_smooth_clamp, which do not depend on the pixel.
+priv fn GlareClamp.new(o: GlareOptions) -> GlareClamp {
+    let low = glare_max(0.0, o.threshold)
+    let high = if o.clamp { low + glare_max(0.0, o.maximum) } else { std.f32.MAX }
+    let soft = glare_max(0.0, o.smoothness)
+    let range = (low - high).abs()
+    GlareClamp { low, high, soft_low: glare_min(soft, glare_min(low, range)), soft_high: glare_min(soft, glare_min(high, range)) }
+}
+
+/// A quadratic polynomial minimum, without normalization.
+@inline(always)
+priv fn glare_smooth_min(a: f32, b: f32, soft: f32) -> f32 {
+    if soft == 0.0 { return glare_min(a, b) }
+    let h = glare_max(soft - (a - b).abs(), 0.0) / soft
+    glare_min(a, b) - h * h * soft * (1.0 / 4.0)
+}
+
+@inline(always)
+priv fn GlareClamp.of(c: GlareClamp, x: f32) -> f32 {
+    let above = 0.0 - glare_smooth_min(0.0 - c.low, 0.0 - x, c.soft_low)
+    glare_smooth_min(c.high, above, c.soft_high)
+}
+
+/// What is brighter than the threshold, at the size the glare is computed at.
+priv fn glare_highlights(image: Result, o: GlareOptions) -> Result needs { std.tasks.Tasks } {
+    let limits = GlareClamp.new(o)
+    let out = Result.new(.Color, glare_domain(image.domain, o.quality.factor()), false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    let quality = o.quality
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => glare_highlights_row(image, quality, limits, y.to_f32(), mut dst) }
+    out
+}
+
+priv fn glare_highlights_row(image: Result, quality: GlareQuality, limits: GlareClamp, y: f32, mut dst: [f32]) {
+    let w = image.w().to_f32()
+    let h = image.h().to_f32()
+    for i in 0..dst.len() / 4 {
+        let x = i.to_f32()
+        let color = match quality {
+            .High => image.load(i.to_i64(), y.to_i64()),
+            .Medium => image.sample_bilinear_extended((x * 2.0 + 1.0) / w, (y * 2.0 + 1.0) / h),
+            .Low => {
+                let x0 = (x * 4.0 + 1.0) / w
+                let x1 = (x * 4.0 + 3.0) / w
+                let y0 = (y * 4.0 + 1.0) / h
+                let y1 = (y * 4.0 + 3.0) / h
+                let sum = image.sample_bilinear_extended(x0, y1) + image.sample_bilinear_extended(x1, y1)
+                    + image.sample_bilinear_extended(x0, y0) + image.sample_bilinear_extended(x1, y0)
+                sum / std.simd.f32x4.splat(4.0)
+            },
+        }
+        let (hue, saturation, value) = glare_rgb_to_hsv(color)
+        store_px(mut dst, 4, i.to_i64(), glare_hsv_to_rgb(hue, saturation, limits.of(value) - limits.low, 1.0))
+    }
+}
+
+priv fn glare_compute(highlights: Result, kernel: Result, o: GlareOptions) -> Result needs { std.tasks.Tasks } {
+    match o.kind {
+        .SimpleStar => glare_simple_star(highlights, o),
+        .FogGlow => glare_fog_glow(highlights, glare_size(o)),
+        .Streaks => glare_streaks(highlights, o),
+        .Ghosts => glare_ghosts(highlights, o),
+        .Bloom => glare_bloom(highlights, glare_size(o)),
+        .SunBeams => glare_sun_beams(highlights, o),
+        .Kernel => glare_kernel(highlights, kernel, o),
+    }
+}
+
+priv fn glare_size(o: GlareOptions) -> f32 { glare_clamp(o.size, 0.0, 1.0) }
+
+pub fn glare_iterations(o: GlareOptions) -> i64 { std.num.clamp(o.iterations, 2, 5) }
+
+pub fn glare_fade(o: GlareOptions) -> f32 { glare_clamp(o.fade, 0.75, 1.0) }
+
+pub fn glare_modulation(o: GlareOptions) -> f32 { glare_clamp(o.color_modulation, 0.0, 1.0) }
+
+/// get_corrected_tint: the tint with the strength and the glare's own scale in it.
+priv fn glare_tint(highlights: Result, o: GlareOptions) -> simd<f32, 4> {
+    let norm: f32 = if o.kind is .Bloom { std.num.max(1, glare_bloom_length(highlights, glare_size(o))).to_f32() } else { 1.0 }
+    let strength = glare_max(0.0, o.strength)
+    let t = std.simd.f32x4.from_array([o.tint[0], o.tint[1], o.tint[2], 0.0])
+    t * std.simd.f32x4.splat(strength) / std.simd.f32x4.splat(norm)
+}
+
+/// The glare at one pixel of the output, with its saturation and tint applied. Alpha is zero.
+@inline(always)
+priv fn glare_adjusted(flare: Result, x: f32, y: f32, saturation: f32, tint: simd<f32, 4>) -> simd<f32, 4> {
+    let (h, s, v) = glare_rgb_to_hsv(flare.sample_bilinear_extended(x, y))
+    glare_hsv_to_rgb(h, glare_clamp(s * saturation, 0.0, 1.0), v, 0.0) * tint
+}
+
+/// execute_mix_cpu
+priv fn glare_mix(image: Result, flare: Result, saturation: f32, tint: simd<f32, 4>) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Color, image.domain, false)
+    let row = out.stride()
+    let (w, h) = (image.w(), image.h())
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let v = (y.to_f32() + 0.5) / h.to_f32()
+        for x in 0..w {
+            let base = std.simd.f32x4.max(std.simd.f32x4.splat(0.0), image.load(x, y.to_i64()))
+            store_px(mut dst, 4, x, base + glare_adjusted(flare, (x.to_f32() + 0.5) / w.to_f32(), v, saturation, tint))
+        }
+    }
+    out
+}
+
+/// write_glare_output_cpu
+priv fn glare_write(image: Result, flare: Result, saturation: f32, tint: simd<f32, 4>) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Color, image.domain, false)
+    let row = out.stride()
+    let (w, h) = (image.w(), image.h())
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let v = (y.to_f32() + 0.5) / h.to_f32()
+        for x in 0..w {
+            store_px(mut dst, 4, x, glare_with_alpha(glare_adjusted(flare, (x.to_f32() + 0.5) / w.to_f32(), v, saturation, tint), 1.0))
+        }
+    }
+    out
+}
+
+/// write_highlights_output_cpu
+priv fn glare_upsample(image: Result, highlights: Result) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Color, image.domain, false)
+    let row = out.stride()
+    let (w, h) = (image.w(), image.h())
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let v = (y.to_f32() + 0.5) / h.to_f32()
+        for x in 0..w { store_px(mut dst, 4, x, highlights.sample_bilinear_extended((x.to_f32() + 0.5) / w.to_f32(), v)) }
+    }
+    out
+}
+
+/// execute_kernel
+priv fn glare_kernel(highlights: Result, kernel: Result, o: GlareOptions) -> Result needs { std.tasks.Tasks } {
+    if kernel.single { return highlights.clone() }
+    let k = convolve_kernel(kernel, o.kernel_type)
+    let factor = o.quality.factor()
+    if factor == 1 { return convolve_image(highlights, k, true) }
+    let size = Size { x: std.num.max(1, k.w() / factor), y: std.num.max(1, k.h() / factor) }
+    let small = glare_shrunk(k, size)
+    convolve_image(highlights, small, true)
+}
+
+/// downsample_kernel_cpu
+priv fn glare_shrunk(k: Result, size: Size) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(k.kind, Domain.of(size), false)
+    let row = out.stride()
+    let n = k.kind.channels()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let v = (y.to_f32() + 0.5) / size.y.to_f32()
+        for x in 0..size.x { store_px(mut dst, n, x, k.sample_bilinear_extended((x.to_f32() + 0.5) / size.x.to_f32(), v)) }
+    }
+    out
+}
