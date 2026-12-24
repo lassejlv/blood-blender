@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """font/names.blood: Adobe's list of glyph names, and the standard encoding.
 
-    python3 pkg/curves/tools/glyph_names.py FOLDER
+    python3 pkg/curves/tools/glyph_names.py FOLDER       (with fonttools installed)
 
 FOLDER holds glyphlist.txt and zapfdingbats.txt from https://github.com/adobe-type-tools/agl-aglfn.
 FreeType puts both in one table and leaves out the names of more than one character.
 """
 import os
 import sys
+
+from fontTools.ttLib.standardGlyphOrder import standardGlyphOrder
 
 STANDARD = """space exclam quotedbl numbersign dollar percent ampersand quoteright parenleft parenright asterisk plus
 comma hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater question
@@ -48,6 +50,8 @@ out += ["", "namespace curves.font", "",
         "/// The glyph names of Adobe's standard encoding in the order of their codes, which is also the order of",
         "/// the first 149 strings that every CFF font shares.",
         'const STANDARD_NAMES: str = "%s"' % " ".join(standard[c] for c in sorted(standard)), "",
+        "/// The 258 names that a `post` table knows by number.",
+        'const MAC_NAMES: str = "%s"' % " ".join(standardGlyphOrder), "",
         "const STANDARD_CODES: [u8; 149] = [%s]" % ", ".join(str(c) for c in sorted(standard)), ""]
 path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "font", "names.blood")
 open(path, "w").write("\n".join(out))
