@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/blenlib/intern/BLI_kdopbvh.cc.
+// The same implicit tree and the same partitions, so the tree has Blender's shape and every
+// search meets the leaves in Blender's order.
+//
+// Two things differ inside. The leaves are partitioned as records that move, not as pointers,
+// and each branch holds the boxes of its children side by side: a search reads one place in
+// memory for each branch. An 18-DOP is not supported: Blender's own picks its split axes from
+// memory that belongs to other nodes, and nothing there uses it.
+namespace geom
+
+/// `bvhtree_kdop_axes`.
+pub const BVH_KDOP_AXES: [math.Vec3; 13] = [
+    math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, math.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+    math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }, math.Vec3 { x: 1.0, y: -1.0, z: 1.0 }, math.Vec3 { x: 1.0, y: 1.0, z: -1.0 },
+    math.Vec3 { x: 1.0, y: -1.0, z: -1.0 }, math.Vec3 { x: 1.0, y: 1.0, z: 0.0 }, math.Vec3 { x: 1.0, y: 0.0, z: 1.0 },
+    math.Vec3 { x: 0.0, y: 1.0, z: 1.0 }, math.Vec3 { x: 1.0, y: -1.0, z: 0.0 }, math.Vec3 { x: 1.0, y: 0.0, z: -1.0 },
+    math.Vec3 { x: 0.0, y: 1.0, z: -1.0 },
+]
+
+/// The box of a node and the node itself: leaves first, in the order they were inserted.
+@derive(Copy)
+struct BvhSlot { x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32, node: u32 }
+
+@derive(Copy)
+struct BvhBranch { num: u32, axis: u32 }
+
+const BVH_NO_SLOT: BvhSlot = BvhSlot { x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0, z0: 0.0, z1: 0.0, node: 0 }
+
+/// A bounding volume tree: insert the elements, `balance`, then search.
+///
+/// Each element is a set of points with an index of the caller's. `tree_type` is the number of
+/// children of a branch and `axis` the kind of volume: 6 is a box, and 8, 14 and 26 cut its
+/// corners and edges as well, which only makes overlap tests sharper.
+pub struct BvhTree {
+    epsilon: f32
+    tree_type: u64
+    /// Slabs per node: 3, 4, 7 or 13, each a minimum and a maximum in `bv`.
+    slabs: u64
+    /// The volumes of the leaves and then of the branches. Branch 0 is the root.
+    bv: Vec<f32>
+    index: Vec<i32>
+    branches: Vec<BvhBranch>
+    /// `tree_type` places for each branch.
+    slots: Vec<BvhSlot>
+}
+
+/// `BLI_bvhtree_new`. `epsilon` grows every volume, by `FLT_EPSILON` at least.
+pub fn bvhtree_new(capacity: u64, epsilon: f32, tree_type: u64, axis: u64) -> BvhTree {
+    assert tree_type >= 2 && tree_type <= 32
+    assert axis == 6 || axis == 8 || axis == 14 || axis == 26
+    let slabs = axis / 2
+    BvhTree {
+        epsilon: fmax(F32_EPSILON, epsilon), tree_type, slabs,
+        bv: Vec.with_capacity(capacity * 2 * axis), index: Vec.with_capacity(capacity), branches: [], slots: [],
+    }
+}
+
+/// `BLI_bvhtree_get_len`: how many elements the tree holds.
+pub fn BvhTree.len(tree: BvhTree) -> u64 { tree.index.len() }
+/// `BLI_bvhtree_get_epsilon`.
+pub fn BvhTree.get_epsilon(tree: BvhTree) -> f32 { tree.epsilon }
+/// `BLI_bvhtree_get_tree_type`.
+pub fn BvhTree.get_tree_type(tree: BvhTree) -> u64 { tree.tree_type }
+
+/// `BLI_bvhtree_get_bounding_box`, zero for an empty tree.
+pub fn BvhTree.get_bounding_box(tree: BvhTree) -> (math.Vec3, math.Vec3) {
+    if tree.branches.is_empty() { return (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)) }
+    let s = bvh_box(tree, tree.index.len())
+    (v3(s.x0, s.y0, s.z0), v3(s.x1, s.y1, s.z1))
+}
+
+/// `BLI_bvhtree_insert`. Only before `balance`.
+pub fn BvhTree.insert(mut tree: BvhTree, index: i32, co: [math.Vec3]) {
+    assert tree.branches.is_empty()
+    tree.index.push(index)
+    let at = tree.bv.len()
+    for _ in 0..tree.slabs {
+        tree.bv.push(F32_MAX)
+        tree.bv.push(-F32_MAX)
+    }
+    bvh_grow(mut tree.bv, at, tree.slabs, co)
+    bvh_inflate(mut tree.bv, at, tree.slabs, tree.epsilon)
+}
+
+/// `BLI_bvhtree_update_node`: new points for the element inserted as number `leaf`, whatever its
+/// index. `co_moving`, which may be empty, holds the points at the end of a movement. False when
+/// there is no such element. Call `update_tree` when all are done.
+pub fn BvhTree.update_node(mut tree: BvhTree, leaf: u64, co: [math.Vec3], co_moving: [math.Vec3]) -> bool {
+    if leaf >= tree.index.len() { return false }
+    let at = leaf * tree.slabs * 2
+    for k in 0..tree.slabs {
+        tree.bv[at + 2 * k] = F32_MAX
+        tree.bv[at + 2 * k + 1] = -F32_MAX
+    }
+    bvh_grow(mut tree.bv, at, tree.slabs, co)
+    bvh_grow(mut tree.bv, at, tree.slabs, co_moving)
+    bvh_inflate(mut tree.bv, at, tree.slabs, tree.epsilon)
+    true
+}
+
+/// `BLI_bvhtree_update_tree`: the volumes of the branches again, from the leaves up. The shape
+/// of the tree stays.
+pub fn BvhTree.update_tree(mut tree: BvhTree) {
+    let b = tree.branches.len()
+    while b > 0 {
+        b -= 1
+        bvh_join(mut tree, b)
+    }
+}
+
+/// `create_kdop_hull` without its start.
+priv fn bvh_grow(mut bv: Vec<f32>, at: u64, slabs: u64, co: [math.Vec3]) {
+    let v = bv.slice_mut(at, at + slabs * 2)
+    for p in co {
+        // The first three axes are the coordinates. Blender adds the zero products to them, which
+        // changes a -0.0 and infinite points only.
+        v[0] = fmin(p.x, v[0])
+        v[1] = fmax(p.x, v[1])
+        v[2] = fmin(p.y, v[2])
+        v[3] = fmax(p.y, v[3])
+        v[4] = fmin(p.z, v[4])
+        v[5] = fmax(p.z, v[5])
+        for k in 3..slabs {
+            let d = dot3(p, BVH_KDOP_AXES[k])
+            v[2 * k] = fmin(d, v[2 * k])
+            v[2 * k + 1] = fmax(d, v[2 * k + 1])
+        }
+    }
+}
+
+/// `bvhtree_node_inflate` with `bvhtree_kdop_axes_length`.
+priv fn bvh_inflate(mut bv: Vec<f32>, at: u64, slabs: u64, dist: f32) {
+    for k in 0..slabs {
+        let d = if k < 3 { dist } else if k < 7 { dist * 1.732_050_8 } else { dist * 1.414_213_5 }
+        bv[at + 2 * k] -= d
+        bv[at + 2 * k + 1] += d
+    }
+}
+
+/// `node_join` for branch `b`, with its children's slots.
+priv fn bvh_join(mut tree: BvhTree, b: u64) {
+    let wide = tree.slabs * 2
+    let at = (tree.index.len() + b) * wide
+    for k in 0..tree.slabs {
+        tree.bv[at + 2 * k] = F32_MAX
+        tree.bv[at + 2 * k + 1] = -F32_MAX
+    }
+    for i in 0..tree.branches[b].num.to_u64() {
+        let slot = b * tree.tree_type + i
+        let child = tree.slots[slot].node.to_u64()
+        for k in 0..tree.slabs {
+            tree.bv[at + 2 * k] = fmin(tree.bv[child * wide + 2 * k], tree.bv[at + 2 * k])
+            tree.bv[at + 2 * k + 1] = fmax(tree.bv[child * wide + 2 * k + 1], tree.bv[at + 2 * k + 1])
+        }
+        tree.slots[slot] = bvh_box(tree, child)
+    }
+}
+
+/// The box of a node, from its volume.
+@inline(always)
+priv fn bvh_box(tree: BvhTree, node: u64) -> BvhSlot {
+    let at = node * tree.slabs * 2
+    let v = tree.bv.view_of()[at..at + 6]
+    BvhSlot { x0: v[0], x1: v[1], y0: v[2], y1: v[3], z0: v[4], z1: v[5], node: node.to_u32() }
+}
+
+/// `BVHBuildHelper`.
+struct BvhShape {
+    tree_type: i64
+    leafs_num: i64
+    leafs_per_child: [i64; 33]
+    branches_on_level: [i64; 33]
+    remain_leafs: i64
+}
+
+/// `build_implicit_tree_helper`.
+priv fn bvh_shape(tree_type: i64, leafs_num: i64) -> BvhShape {
+    let s = BvhShape { tree_type, leafs_num, leafs_per_child: [0; 33], branches_on_level: [0; 33], remain_leafs: 0 }
+    let top: i64 = 1
+    while top < leafs_num { top *= tree_type }
+    s.leafs_per_child[0] = top
+    s.branches_on_level[0] = 1
+    let depth: u64 = 1
+    while depth < 32 && s.leafs_per_child[depth - 1] != 0 {
+        s.branches_on_level[depth] = s.branches_on_level[depth - 1] * tree_type
+        s.leafs_per_child[depth] = s.leafs_per_child[depth - 1] / tree_type
+        depth += 1
+    }
+    let remain = leafs_num - s.leafs_per_child[1]
+    s.remain_leafs = remain + (remain + tree_type - 2) / (tree_type - 1)
+    s
+}
+
+/// `implicit_leafs_index`: the first leaf below a branch.
+priv fn bvh_first_leaf(s: BvhShape, depth: u64, child: i64) -> i64 {
+    let first = child * s.leafs_per_child[depth - 1]
+    if first <= s.remain_leafs { return first }
+    if s.leafs_per_child[depth] != 0 {
+        return s.leafs_num - (s.branches_on_level[depth - 1] - child) * s.leafs_per_child[depth]
+    }
+    s.remain_leafs
+}
+
+/// `BLI_bvhtree_balance`: builds the branches. Once per tree; an empty tree stays empty.
+pub fn BvhTree.balance(mut tree: BvhTree) {
+    assert tree.branches.is_empty()
+    let leafs = tree.index.len()
+    if leafs == 0 { return }
+    let kind = tree.tree_type
+    // `implicit_needed_branches`
+    let count = if leafs + kind < 4 { 1 } else { std.num.max(1, (leafs + kind - 3) / (kind - 1)) }
+    tree.branches = Vec.filled(count, BvhBranch { num: 0, axis: 0 })
+    tree.slots = Vec.filled(count * kind, BVH_NO_SLOT)
+    let order: Vec<BvhSlot> = Vec.with_capacity(leafs)
+    for i in 0..leafs { order.push(bvh_box(tree, i)) }
+    let wide = tree.slabs * 2
+    tree.bv.reserve(count * wide)
+    for _ in 0..count * wide { tree.bv.push(0.0) }
+    if leafs == 1 {
+        tree.branches[0] = BvhBranch { num: 1, axis: bvh_largest_axis(order, 0, 1) }
+        tree.slots[0].node = 0
+    } else {
+        let shape = bvh_shape(kind.to_i64(), leafs.to_i64())
+        let leaves = order.slice_mut(0, leafs)
+        bvh_divide(mut tree, mut leaves, shape, 1, 1, 1)
+    }
+    tree.update_tree()
+}
+
+/// `non_recursive_bvh_div_nodes_task_cb` for branch `j`, counted from 1, and then for the
+/// branches below it. Blender goes level by level; the branches of a level share nothing, so the
+/// order makes no difference, and this one stays in the cache.
+priv fn bvh_divide(mut tree: BvhTree, mut leaves: [BvhSlot], s: BvhShape, j: i64, depth: u64, first_of_level: i64) {
+    let level_index = j - first_of_level
+    let offset = 2 - s.tree_type
+    let next_level = first_of_level * s.tree_type + offset
+    let begin = bvh_first_leaf(s, depth, level_index).to_u64()
+    let end = bvh_first_leaf(s, depth, level_index + 1).to_u64()
+    let axis = bvh_largest_axis(leaves, begin, end)
+    let kind = tree.tree_type
+    let first_child = j * s.tree_type + offset
+
+    let nth: [u64; 33] = [0; 33]
+    nth[0] = begin
+    for k in 1..kind { nth[k] = bvh_first_leaf(s, depth + 1, first_child + k.to_i64() - next_level).to_u64() }
+    nth[kind] = end
+    // `split_leafs`
+    for k in 0..kind - 1 {
+        if nth[k] >= end { break }
+        match axis {
+            0 => bvh_nth_element(mut leaves, nth[k], end, nth[k + 1], 0),
+            1 => bvh_nth_element(mut leaves, nth[k], end, nth[k + 1], 1),
+            _ => bvh_nth_element(mut leaves, nth[k], end, nth[k + 1], 2),
+        }
+    }
+
+    let b = (j - 1).to_u64()
+    let num: u32 = 0
+    for k in 0..kind {
+        let child = first_child + k.to_i64()
+        let from = bvh_first_leaf(s, depth + 1, child - next_level)
+        let to = bvh_first_leaf(s, depth + 1, child - next_level + 1)
+        if to - from > 1 {
+            tree.slots[b * kind + k].node = (tree.index.len().to_i64() + child - 1).to_u32()
+            bvh_divide(mut tree, mut leaves, s, child, depth + 1, next_level)
+        } else if to - from == 1 {
+            tree.slots[b * kind + k].node = leaves[from.to_u64()].node
+        } else {
+            break
+        }
+        num += 1
+    }
+    tree.branches[b] = BvhBranch { num, axis }
+}
+
+/// `refit_kdop_hull` and `get_largest_axis`: 0, 1 or 2.
+priv fn bvh_largest_axis(leaves: [BvhSlot], begin: u64, end: u64) -> u32 {
+    let x0 = F32_MAX
+    let y0 = F32_MAX
+    let z0 = F32_MAX
+    let x1 = -F32_MAX
+    let y1 = -F32_MAX
+    let z1 = -F32_MAX
+    for s in leaves[begin..end] {
+        x0 = fmin(s.x0, x0)
+        y0 = fmin(s.y0, y0)
+        z0 = fmin(s.z0, z0)
+        x1 = fmax(s.x1, x1)
+        y1 = fmax(s.y1, y1)
+        z1 = fmax(s.z1, z1)
+    }
+    let x = x1 - x0
+    let y = y1 - y0
+    let z = z1 - z0
+    if x > y { if x > z { 0 } else { 2 } } else if y > z { 1 } else { 2 }
+}
+
+/// Leaves are ordered by the maximum along the axis.
+@inline(always)
+priv fn bvh_key(s: BvhSlot, axis: u32) -> f32 { if axis == 0 { s.x1 } else if axis == 1 { s.y1 } else { s.z1 } }
+
+/// `partition_nth_element`
+@inline(always)
+priv fn bvh_nth_element(mut a: [BvhSlot], from: u64, to: u64, n: u64, axis: u32) {
+    let begin = from
+    let end = to
+    while end - begin > 3 {
+        let lo = bvh_key(a[begin], axis)
+        let mid = bvh_key(a[(begin + end) / 2], axis)
+        let hi = bvh_key(a[end - 1], axis)
+        // `bvh_medianof3`
+        let x = if mid < lo {
+            if hi < mid { mid } else if hi < lo { hi } else { lo }
+        } else if hi < mid {
+            if hi < lo { lo } else { hi }
+        } else { mid }
+        // `bvh_partition`
+        let i = begin
+        let j = end
+        loop {
+            while bvh_key(a[i], axis) < x { i += 1 }
+            j -= 1
+            while x < bvh_key(a[j], axis) { j -= 1 }
+            if i >= j { break }
+            let t = a[i]
+            a[i] = a[j]
+            a[j] = t
+            i += 1
+        }
+        if i <= n { begin = i } else { end = i }
+    }
+    // `bvh_insertionsort`
+    for i in begin..end {
+        let j = i
+        let t = a[i]
+        while j != begin && bvh_key(t, axis) < bvh_key(a[j - 1], axis) {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = t
+    }
+}
