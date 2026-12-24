@@ -1,0 +1,562 @@
+// SPDX-FileCopyrightText: 2023 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+//
+// Ported from intern/cycles/kernel/closure/bsdf_principled_hair_huang.h (Blender 5.3.1): "A
+// Microfacet-based Hair Scattering Model", Huang, Hullin and Hanika.
+//
+// The model integrates over the width of the hair with random microfacets, so evaluating it
+// takes random numbers too: `lcg` is the state Cycles keeps in ShaderData.lcg_state. C++ leaves
+// open which component of a pair is drawn first; here it is x, as clang does.
+namespace shade
+
+/// The Huang model of the Principled Hair node, in the frame `x` across the hair (the major axis
+/// of an elliptical one), `y` along it, `z`.
+@derive(Copy)
+pub struct HuangHair {
+    x: math.Vec3,
+    y: math.Vec3,
+    z: math.Vec3,
+    sigma: math.Vec3,
+    /// the direction to the viewer in the frame
+    wi: math.Vec3,
+    roughness: f32,
+    /// tilt of the cuticle, negated
+    tilt: f32,
+    eta: f32,
+    /// minor axis over major axis
+    aspect_ratio: f32,
+    /// where the ray meets the hair, -1 to 1 across
+    h: f32,
+    r: f32,
+    tt: f32,
+    trt: f32,
+    /// half the width of the hair as the viewer sees it
+    radius: f32,
+    /// squared eccentricity
+    e2: f32,
+    /// half a pixel, in units of the hair's radius
+    pixel_coverage: f32,
+}
+
+/// What a Principled Hair node becomes: nothing when all its lobes are off, and a transparent
+/// closure with the full weight where the ray misses the ellipse.
+@derive(Copy)
+pub enum HuangSetup { Nothing, Transparent, Hair(HuangHair) }
+
+/// The closure of a Principled Hair node. `normal` is the curve's normal, which the major axis
+/// follows when the aspect ratio is not 1. `pixel_coverage` is half a pixel over the radius of
+/// the hair for a camera ray that hits a curve, and 1 otherwise.
+pub fn HuangHair.from_node(node: HairNode, at: HairPoint, normal: math.Vec3, pixel_coverage: f32) -> HuangSetup {
+    if node.reflection <= 0.0 && node.transmission <= 0.0 && node.secondary_reflection <= 0.0 { return .Nothing }
+    let roughness = node.roughness * hair_random_factor(node.random, node.random_roughness)
+    HuangHair.new(at, normal, HuangHair {
+        x: zero3()
+        y: zero3()
+        z: zero3()
+        sigma: node.sigma(roughness)
+        wi: zero3()
+        roughness
+        tilt: node.offset
+        eta: node.ior
+        aspect_ratio: node.aspect_ratio
+        h: 0.0
+        r: maxf(0.0, node.reflection)
+        tt: maxf(0.0, node.transmission)
+        trt: maxf(0.0, node.secondary_reflection)
+        radius: 1.0
+        e2: 0.0
+        pixel_coverage
+    })
+}
+
+/// `bsdf_hair_huang_setup`: takes the parameters in `b` as the node has them and fills in the rest.
+pub fn HuangHair.new(at: HairPoint, normal: math.Vec3, b: HuangHair) -> HuangSetup {
+    let y = safe_normalize(at.dpdu)
+    let across = safe_normalize(cross(at.dpdu, at.wi))
+    let h = if at.shape == .Ribbon { -at.v } else { -dot(across, at.n) }
+    let aspect = b.aspect_ratio
+    let x = across
+    if aspect != 1.0 && at.shape != .Mesh {
+        x = safe_normalize(cross(at.dpdu, safe_normalize(cross(normal, at.dpdu))))
+        if aspect > 1.0 {
+            aspect = 1.0 / aspect
+            let minor_axis = safe_normalize(cross(at.dpdu, x))
+            x = safe_normalize(cross(minor_axis, at.dpdu))
+        }
+    }
+    let z = zero3()
+    if is_zero(x) || !is_finite3(x) {
+        let f = orthonormals(y)
+        z = f.t
+        x = f.b
+    } else {
+        z = safe_normalize(cross(x, at.dpdu))
+    }
+    let wi = to_local(at.wi, x, y, z)
+    let e2 = 1.0 - sqr(aspect)
+    let radius: f32 = if e2 == 0.0 { 1.0 } else { sqrtf(1.0 - e2 * sqr(wi.x) / (sqr(wi.x) + sqr(wi.z))) }
+    if fabsf(h) >= radius { return .Transparent }
+    .Hair(HuangHair { x, y, z, wi, roughness: clampf(b.roughness, 0.001, 1.0), tilt: -b.tilt, aspect_ratio: aspect, h, radius, e2, ..b })
+}
+/// Filter Glossy: no roughness below `roughness`.
+pub fn HuangHair.blur(b: HuangHair, roughness: f32) -> HuangHair { HuangHair { roughness: maxf(roughness, b.roughness), ..b } }
+
+/// `bsdf_hair_huang_albedo`: the geometric series for a circular hair and mirror reflection.
+pub fn HuangHair.albedo(b: HuangHair) -> math.Vec3 {
+    let wmi = v3(b.h, 0.0, cos_from_sin(b.h))
+    let d = dielectric_polarized(dot(wmi, b.wi), b.eta)
+    // Cycles leaves `cos_t` unset here; every value but 0 makes the series 1.
+    if d.tir { return splat(1.0) }
+    let f = huang_average(d)
+    let wt = huang_refract(b.wi, wmi, d.cos_t, 1.0 / b.eta)
+    let a = exp3(b.sigma.scale(2.0 * d.cos_t / (1.0 - sqr(wt.y))))
+    safe_divide3(add_scalar(a.sub(a.scale(2.0 * f)), f), one_minus(a.scale(f)))
+}
+
+// Angles. `theta` is measured from the plane across the hair, `phi` around it from the viewer,
+// and `gamma` is the parameter of the ellipse (sin(gamma), b cos(gamma)).
+
+@inline(always)
+priv fn huang_cos_theta(w: math.Vec3) -> f32 { safe_sqrtf(sqr(w.x) + sqr(w.z)) }
+@inline(always)
+priv fn huang_tan_theta(w: math.Vec3) -> f32 { w.y / huang_cos_theta(w) }
+@inline(always)
+priv fn huang_phi(w: math.Vec3) -> f32 { std.f32.atan2(w.x, w.z) }
+
+@inline
+priv fn huang_to_phi(gamma: f32, b: f32) -> f32 {
+    if b == 1.0 { return gamma }
+    let s = fast_sincosf(gamma)
+    std.f32.atan2(b * s.x, s.y)
+}
+@inline
+priv fn huang_to_gamma(phi: f32, b: f32) -> f32 {
+    if b == 1.0 { return phi }
+    let s = fast_sincosf(phi)
+    std.f32.atan2(s.x, b * s.y)
+}
+@inline
+priv fn huang_phi_to_h(phi: f32, b: f32, wi: math.Vec3) -> f32 {
+    if b == 1.0 { return -fast_sinf(phi) }
+    let g = fast_sincosf(huang_to_gamma(phi, b))
+    let c = huang_cos_theta(wi)
+    -(wi.z / c) * g.x + b * (wi.x / c) * g.y
+}
+@inline
+priv fn huang_h_to_gamma(h_div_r: f32, b: f32, wi: math.Vec3) -> f32 {
+    if b == 1.0 { -std.f32.asin(h_div_r) } else { std.f32.atan2(wi.z, -b * wi.x) - std.f32.acos(-h_div_r) }
+}
+/// `|d_gamma / d_h|`, with the sine and cosine of the viewer's `phi`.
+@inline
+priv fn huang_d_gamma_d_h(sincos_phi_i: math.Vec2, gamma: f32, b: f32) -> f32 {
+    if b == 1.0 { return safe_divide(1.0, fast_cosf(gamma)) }
+    let g = fast_sincosf(gamma)
+    safe_divide(1.0, sincos_phi_i.y * g.y + b * sincos_phi_i.x * g.x)
+}
+/// The distance between two points of the ellipse.
+@inline
+priv fn huang_chord(gamma1: f32, gamma2: f32, b: f32) -> f32 {
+    let p = fast_sincosf(gamma1)
+    let q = fast_sincosf(gamma2)
+    sqrtf(sqr(p.x - q.x) + sqr(b * p.y - b * q.y))
+}
+/// The normal at `gamma`, tilted: `t` holds the sine and cosine of the tilt.
+@inline
+priv fn huang_normal(t: math.Vec2, gamma: f32, b: f32) -> math.Vec3 {
+    let g = fast_sincosf(gamma)
+    if b == 1.0 || fabsf(g.y) < 1e-6 { return v3(g.x * t.y, t.x, g.y * t.y) }
+    let tan_phi = b * (g.x / g.y)
+    let cos_phi = signf(g.y) * inversesqrtf(sqr(tan_phi) + 1.0)
+    v3(cos_phi * tan_phi * t.y, t.x, cos_phi * t.y)
+}
+@inline
+priv fn huang_arc_length(e2: f32, gamma: f32) -> f32 {
+    if e2 == 0.0 { 1.0 } else { sqrtf(1.0 - e2 * sqr(std.f32.sin(gamma))) }
+}
+
+// Microfacets, GGX.
+
+@inline(always)
+priv fn huang_lambda(alpha2: f32, cos_n: f32) -> f32 {
+    0.5 * (sqrtf(1.0 + alpha2 * maxf(1.0 / sqr(cos_n) - 1.0, 0.0)) - 1.0)
+}
+@inline(always)
+priv fn huang_g(alpha2: f32, cos_i: f32, cos_o: f32) -> f32 {
+    1.0 / (1.0 + huang_lambda(alpha2, cos_i) + huang_lambda(alpha2, cos_o))
+}
+/// Shadowing and masking over the masking of the incoming direction.
+@inline(always)
+priv fn huang_go(alpha2: f32, cos_i: f32, cos_o: f32) -> f32 {
+    let i = huang_lambda(alpha2, cos_i)
+    (1.0 + i) / (1.0 + i + huang_lambda(alpha2, cos_o))
+}
+@inline(always)
+priv fn huang_d(alpha2: f32, cos_nh: f32) -> f32 {
+    let c2 = minf(sqr(cos_nh), 1.0)
+    alpha2 / (PI * sqr(1.0 - c2 + alpha2 * c2))
+}
+@inline(always)
+priv fn huang_average(d: Dielectric) -> f32 { (d.rs + d.rp) * 0.5 }
+/// `refract_angle`
+@inline(always)
+priv fn huang_refract(incident: math.Vec3, n: math.Vec3, cos_t: f32, inv_eta: f32) -> math.Vec3 {
+    comb2(n, inv_eta * dot(n, incident) + cos_t, incident, -inv_eta)
+}
+@inline(always)
+priv fn huang_visible(v: math.Vec3, m: math.Vec3, h: math.Vec3) -> bool { dot(v, h) > 0.0 && dot(v, m) > 0.0 }
+
+/// `bsdf_hair_huang_energy_scale` for one side of the surface; `rough` is the root of the roughness.
+@inline
+priv fn huang_energy_scale(mu: f32, rough: f32, z: f32, inside: bool) -> f32 {
+    let y = safe_sqrtf(mu)
+    if inside { return 1.0 / table_3d(TABLE_GGX_GLASS_INV_E, rough, y, z, 32, 32, 32) }
+    1.0 / table_3d(TABLE_GGX_GLASS_E, rough, y, z, 32, 32, 32)
+}
+
+/// `sample_wh`: a visible microfacet normal around `wm`, seen from `wi`.
+@inline
+priv fn huang_sample_wh(alpha: f32, wi: math.Vec3, wm: math.Vec3, rand: math.Vec2) -> math.Vec3 {
+    let f = orthonormals(wm)
+    let i = to_local(wi, f.t, f.b, wm)
+    let s = normalize(v3(alpha * i.x, alpha * i.y, i.z))
+    let len2 = sqr(s.x) + sqr(s.y)
+    let t1 = v3(1.0, 0.0, 0.0)
+    let t2 = v3(0.0, 1.0, 0.0)
+    if len2 > 1e-7 {
+        let k = inversesqrtf(len2)
+        t1 = v3(-s.y * k, s.x * k, 0.0)
+        t2 = cross(s, t1)
+    }
+    let d = sample_uniform_disk(rand)
+    d.y = mixf(safe_sqrtf(1.0 - sqr(d.x)), d.y, 0.5 * (1.0 + s.z))
+    let h = to_global(v3(d.x, d.y, safe_sqrtf(1.0 - (d.x * d.x + d.y * d.y))), t1, t2, s)
+    to_global(normalize(v3(alpha * h.x, alpha * h.y, maxf(0.0, h.z))), f.t, f.b, wm)
+}
+@inline
+priv fn huang_rand2(mut lcg: u32) -> math.Vec2 {
+    let x = hair_lcg(mut lcg)
+    v2(x, hair_lcg(mut lcg))
+}
+
+/// The steps of Simpson's rule over `lo..hi`.
+@derive(Copy)
+priv struct HuangSteps { lo: f32, step: f32, count: u64 }
+@inline
+priv fn huang_steps(lo: f32, hi: f32, resolution: f32) -> HuangSteps {
+    let range = hi - lo
+    let count = 2 * std.f32.ceil(range / resolution * 0.5).to_u64()
+    HuangSteps { lo, step: range / count.to_f32(), count }
+}
+@inline(always)
+priv fn huang_simpson(i: u64, count: u64) -> f32 { if i == 0 || i == count { 0.5 } else { (i % 2 + 1).to_f32() } }
+
+priv fn huang_eval_r(b: HuangHair, wo: math.Vec3, lo: f32, hi: f32) -> f32 {
+    if b.r <= 0.0 { return 0.0 }
+    let wi = b.wi
+    let wh = normalize(wi.add(wo))
+    let alpha2 = sqr(b.roughness)
+    let rough = sqrtf(b.roughness)
+    let c = huang_cos_theta(wi)
+    let sincos_phi_i = v2(wi.x / c, wi.z / c)
+    let tilt = fast_sincosf(b.tilt)
+    let z = sqrtf(fabsf((b.eta - 1.0) / (b.eta + 1.0)))
+    let steps = huang_steps(lo, hi, b.roughness * 0.7)
+    let integral: f32 = 0.0
+    for i in 0..steps.count + 1 {
+        let gamma = huang_h_to_gamma(steps.lo + i.to_f32() * steps.step, b.aspect_ratio, wi)
+        let wm = huang_normal(tilt, gamma, b.aspect_ratio)
+        let macro_n = v3(wm.x, 0.0, wm.z)
+        if huang_visible(wi, macro_n, wh) && huang_visible(wo, macro_n, wh) {
+            let weight = huang_simpson(i, steps.count) * huang_d_gamma_d_h(sincos_phi_i, gamma, b.aspect_ratio)
+            let cos_mi = dot(wm, wi)
+            integral += weight * huang_d(alpha2, dot(wm, wh)) * huang_g(alpha2, cos_mi, dot(wm, wo)) *
+                huang_arc_length(b.e2, gamma) * huang_energy_scale(cos_mi, rough, z, b.eta < 1.0)
+        }
+    }
+    b.r * 0.25 * fresnel_dielectric_cos(dot(wi, wh), b.eta) * (integral * (2.0 / 3.0 * steps.step))
+}
+
+/// The components beyond TRT, as a geometric series.
+@inline
+priv fn huang_eval_trrt(t: f32, r: f32, a: math.Vec3) -> math.Vec3 {
+    let t_avg = maxf(1.0 - r, 1e-5)
+    let k = t * sqr(r) * t_avg
+    let g = 1.0 - t_avg
+    v3(
+        k * a.x * a.x * a.x / (1.0 - a.x * g),
+        k * a.y * a.y * a.y / (1.0 - a.y * g),
+        k * a.z * a.z * a.z / (1.0 - a.z * g),
+    )
+}
+
+/// Everything beyond the first reflection.
+priv fn huang_eval_residual(b: HuangHair, wo: math.Vec3, lo: f32, hi: f32, mut lcg: u32) -> math.Vec3 {
+    if b.tt <= 0.0 && b.trt <= 0.0 { return zero3() }
+    let wi = b.wi
+    let aspect = b.aspect_ratio
+    let circular = aspect == 1.0
+    let eta = b.eta
+    let inv_eta = 1.0 / eta
+    let alpha = b.roughness
+    let alpha2 = sqr(alpha)
+    let rough = sqrtf(alpha)
+    let c = huang_cos_theta(wi)
+    let sincos_phi_i = v2(wi.x / c, wi.z / c)
+    let up = fast_sincosf(b.tilt)
+    let down = fast_sincosf(-b.tilt)
+    let flat = fast_sincosf(0.0)
+    let z_in = sqrtf(fabsf((eta - 1.0) / (eta + 1.0)))
+    let z_out = sqrtf(fabsf((inv_eta - 1.0) / (inv_eta + 1.0)))
+    let inside = eta < 1.0
+    let steps = huang_steps(lo, hi, alpha * 0.8)
+    let s_tt = zero3()
+    let s_trt = zero3()
+    let s_trrt = zero3()
+    for i in 0..steps.count + 1 {
+        let gamma_mi = huang_h_to_gamma(steps.lo + i.to_f32() * steps.step, aspect, wi)
+        let wmi = huang_normal(up, gamma_mi, aspect)
+        let wh1 = huang_sample_wh(alpha, wi, wmi, huang_rand2(mut lcg))
+        let cos_hi1 = dot(wi, wh1)
+        if !(cos_hi1 > 0.0) { continue }
+
+        let cos_mi1 = dot(wi, wmi)
+        let first = dielectric_polarized(cos_hi1, eta)
+        let t1 = 1.0 - huang_average(first)
+        let scale1 = huang_energy_scale(cos_mi1, rough, z_in, inside)
+        let wt = huang_refract(wi, wh1, first.cos_t, inv_eta)
+        let back = wt.neg()
+        let phi_t = huang_phi(wt)
+        let gamma_mt = 2.0 * huang_to_phi(phi_t, aspect) - gamma_mi
+        let wmt = huang_normal(down, gamma_mt, aspect)
+        let cos_mo1 = dot(back, wmi)
+        let cos_mi2 = dot(back, wmt)
+        let g1o = huang_go(alpha2, cos_mi1, cos_mo1)
+        let wmi_flat = huang_normal(flat, gamma_mi, aspect)
+        if !(huang_visible(wi, wmi, wh1) && huang_visible(back, wmi, wh1)) || !(huang_visible(wi, wmi_flat, wh1) && huang_visible(back, wmi_flat, wh1)) { continue }
+
+        let weight = huang_simpson(i, steps.count) * huang_d_gamma_d_h(sincos_phi_i, gamma_mi, aspect)
+        let path: f32 = if circular { 2.0 * std.f32.cos(gamma_mi - phi_t) } else { -huang_chord(gamma_mi, gamma_mt + PI, aspect) }
+        let a_t = exp3(b.sigma.scale(1.0 / huang_cos_theta(wt)).scale(path))
+        let scale2 = huang_energy_scale(cos_mi2, rough, z_out, !inside)
+
+        // Below the critical angle the light cannot leave.
+        if b.tt > 0.0 && dot(wo, wt) >= inv_eta - 1e-5 {
+            let wh2 = madd3(wo, inv_eta, back)
+            let rcp = 1.0 / len(wh2)
+            wh2 = wh2.scale(rcp)
+            let cos_mh2 = dot(wmt, wh2)
+            if cos_mh2 >= 0.0 {
+                let cos_hi2 = dot(back, wh2)
+                let cos_ho2 = -dot(wo, wh2)
+                let cos_mo2 = -dot(wo, wmt)
+                let t2 = (1.0 - fresnel_dielectric_cos(cos_hi2, inv_eta)) * scale2
+                let d2 = huang_d(alpha2, cos_mh2)
+                let g2 = huang_g(alpha2, cos_mi2, cos_mo2)
+                let k = weight * t1 * scale1 * t2 * d2 * g1o * g2
+                let result = a_t.scale(k).scale(1.0 / cos_mo1).scale(cos_mi1 * cos_hi2 * cos_ho2 * sqr(rcp))
+                if is_finite3(result) { s_tt = s_tt.add(result.scale(b.tt * huang_arc_length(b.e2, gamma_mt))) }
+            }
+        }
+
+        if b.trt > 0.0 {
+            let wh2 = huang_sample_wh(alpha, back, wmt, huang_rand2(mut lcg))
+            let cos_hi2 = dot(back, wh2)
+            if !(cos_hi2 > 0.0) { continue }
+            let r2 = fresnel_dielectric_cos(cos_hi2, inv_eta)
+            let wtr = reflect(wt, wh2).neg()
+            if -dot(wtr, wo) < inv_eta - 1e-5 {
+                s_trrt = s_trrt.add(huang_eval_trrt(t1, r2, a_t).scale(weight))
+                continue
+            }
+            let back2 = wtr.neg()
+            let wmt_flat = huang_normal(flat, gamma_mt, aspect)
+            if !(huang_visible(back, wmt, wh2) && huang_visible(back2, wmt, wh2)) || !(huang_visible(back, wmt_flat, wh2) && huang_visible(back2, wmt_flat, wh2)) { continue }
+
+            let phi_tr = huang_phi(wtr)
+            let gamma_mtr = gamma_mi - 2.0 * (huang_to_phi(phi_t, aspect) - huang_to_phi(phi_tr, aspect)) + PI
+            let wmtr = huang_normal(down, gamma_mtr, aspect)
+            let wmtr_flat = huang_normal(flat, gamma_mtr, aspect)
+            let wh3 = madd3(wo, inv_eta, wtr)
+            let rcp = 1.0 / len(wh3)
+            wh3 = wh3.scale(rcp)
+            let cos_mh3 = dot(wmtr, wh3)
+            let out = wo.neg()
+            if cos_mh3 < 0.0 || !(huang_visible(wtr, wmtr, wh3) && huang_visible(out, wmtr, wh3)) || !(huang_visible(wtr, wmtr_flat, wh3) && huang_visible(out, wmtr_flat, wh3)) {
+                s_trrt = s_trrt.add(huang_eval_trrt(t1, r2, a_t).scale(weight))
+                continue
+            }
+            let cos_hi3 = dot(wh3, wtr)
+            let cos_ho3 = dot(wh3, out)
+            let cos_mi3 = dot(wmtr, wtr)
+            let t3 = (1.0 - fresnel_dielectric_cos(cos_hi3, inv_eta)) * huang_energy_scale(cos_mi3, rough, z_out, !inside)
+            let d3 = huang_d(alpha2, cos_mh3)
+            let path2: f32 = if circular { 2.0 * fabsf(std.f32.cos(phi_tr - gamma_mt)) } else { huang_chord(gamma_mtr, gamma_mt, aspect) }
+            let a_tr = exp3(b.sigma.scale(1.0 / huang_cos_theta(wtr)).scale(-path2))
+            let cos_mo2 = dot(wmt, back2)
+            let g2o = huang_go(alpha2, cos_mi2, cos_mo2)
+            let g3 = huang_g(alpha2, cos_mi3, dot(wmtr, out))
+            let k = weight * t1 * scale1 * r2 * scale2 * t3 * d3 * g1o * g2o * g3
+            let result = a_t.scale(k).mul(a_tr).scale(1.0 / (cos_mo1 * cos_mo2)).scale(cos_mi1 * cos_mi2 * cos_hi3 * cos_ho3 * sqr(rcp))
+            if is_finite3(result) { s_trt = s_trt.add(result.scale(b.trt * huang_arc_length(b.e2, gamma_mtr))) }
+            s_trrt = s_trrt.add(huang_eval_trrt(t1, r2, a_t).scale(weight))
+        }
+    }
+
+    // What is left spreads as in Chiang's model.
+    let m = hair_longitudinal(wi.y, c, wo.y, huang_cos_theta(wo), 4.0 * alpha)
+    s_tt.add(s_trt).scale(sqr(inv_eta)).add(s_trrt.scale(m * INV_2PI * (2.0 * INV_PI))).scale(2.0 / 3.0 * steps.step)
+}
+
+/// `bsdf_hair_huang_eval`. The density is always 1: the value already carries it.
+pub fn HuangHair.eval(b: HuangHair, wi: math.Vec3, wo: math.Vec3, mut lcg: u32) -> Eval {
+    let nothing = Eval { f: zero3(), pdf: 1.0 }
+    let o = to_local(wo, b.x, b.y, b.z)
+    let tan_tilt = std.f32.tan(b.tilt)
+    if tan_tilt * huang_tan_theta(o) < -1.0 { return nothing }
+    let cos_span = maxf(-tan_tilt * huang_tan_theta(b.wi), 0.0)
+    if cos_span > 1.0 { return nothing }
+    let half_span = std.f32.acos(cos_span)
+
+    let aspect = b.aspect_ratio
+    let phi_i: f32 = if aspect == 1.0 { 0.0 } else { huang_phi(b.wi) }
+    let lo = huang_phi_to_h(phi_i + half_span, aspect, b.wi)
+    let hi = huang_phi_to_h(phi_i - half_span, aspect, b.wi)
+    let dh: f32 = 2.0
+    if b.radius > b.pixel_coverage {
+        // Only the part of the hair that this pixel sees.
+        let near_lo = maxf(-b.radius, b.h - b.pixel_coverage)
+        let near_hi = minf(b.radius, b.h + b.pixel_coverage)
+        dh = (near_hi - near_lo) / b.radius
+        lo = maxf(lo, near_lo)
+        hi = minf(hi, near_hi)
+    }
+    lo = maxf(lo / b.radius, -0.999)
+    hi = minf(hi / b.radius, 0.999)
+    if !(lo < hi) { return nothing }
+    let area = huang_cos_theta(b.wi) * dh
+    let r = huang_eval_r(b, o, lo, hi)
+    let rest = huang_eval_residual(b, o, lo, hi, mut lcg)
+    Eval { f: v3((r + rest.x) / area, (r + rest.y) / area, (r + rest.z) / area), pdf: 1.0 }
+}
+
+/// `bsdf_hair_huang_sample`
+pub fn HuangHair.sample(b: HuangHair, ng: math.Vec3, wi_global: math.Vec3, rand: math.Vec3, mut lcg: u32) -> Sample {
+    let alpha = b.roughness
+    let rand1 = v2(rand.z, hair_lcg(mut lcg))
+    let rand2 = huang_rand2(mut lcg)
+    let rand3 = huang_rand2(mut lcg)
+    let wi = b.wi
+    let aspect = b.aspect_ratio
+    let circular = aspect == 1.0
+    let h_div_r: f32 = if b.radius > b.pixel_coverage { b.h / b.radius } else { rand.y * 2.0 - 1.0 }
+    let gamma_mi = huang_h_to_gamma(h_div_r, aspect, wi)
+    let up = fast_sincosf(b.tilt)
+    let down = fast_sincosf(-b.tilt)
+    let flat = fast_sincosf(0.0)
+    let wmi_flat = huang_normal(flat, gamma_mi, aspect)
+    let wmi = v3(wmi_flat.x * up.y, up.x, wmi_flat.z * up.y)
+    let cos_mi1 = dot(wmi, wi)
+    if cos_mi1 < 0.0 || dot(wmi_flat, wi) < 0.0 { return sample_none() }
+
+    // R
+    let alpha2 = sqr(alpha)
+    let rough = sqrtf(alpha)
+    let wh1 = huang_sample_wh(alpha, wi, wmi, rand1)
+    let wr = reflect(wi, wh1).neg()
+    if !huang_visible(wi, wmi_flat, wh1) { return sample_none() }
+    let eta = b.eta
+    let inv_eta = 1.0 / eta
+    let inside = eta < 1.0
+    let z_in = sqrtf(fabsf((eta - 1.0) / (eta + 1.0)))
+    let z_out = sqrtf(fabsf((inv_eta - 1.0) / (inv_eta + 1.0)))
+    let first = dielectric_polarized(dot(wi, wh1), eta)
+    let r1 = huang_average(first)
+    let scale1 = huang_energy_scale(cos_mi1, rough, z_in, inside)
+    let r: f32 = if huang_visible(wr, wmi_flat, wh1) { b.r * r1 * scale1 * huang_go(alpha2, cos_mi1, dot(wmi, wr)) } else { 0.0 }
+
+    // TT
+    let wt = huang_refract(wi, wh1, first.cos_t, inv_eta)
+    let back = wt.neg()
+    let phi_t = huang_phi(wt)
+    let gamma_mt = 2.0 * huang_to_phi(phi_t, aspect) - gamma_mi
+    let wmt = huang_normal(down, gamma_mt, aspect)
+    let wmt_flat = huang_normal(flat, gamma_mt, aspect)
+    let wh2 = huang_sample_wh(alpha, back, wmt, rand2)
+    let wtr = reflect(wt, wh2).neg()
+    let wtt = zero3()
+    let wtrt = zero3()
+    let wtrrt = zero3()
+    let tt = zero3()
+    let trt = zero3()
+    let trrt = zero3()
+    let cos_mi2 = dot(back, wmt)
+    if cos_mi2 > 0.0 && huang_visible(back, wmi_flat, wh1) && huang_visible(back, wmt_flat, wh2) {
+        let path: f32 = if circular { 2.0 * std.f32.cos(phi_t - gamma_mi) } else { -huang_chord(gamma_mi, gamma_mt + PI, aspect) }
+        let a_t = exp3(b.sigma.scale(1.0 / huang_cos_theta(wt)).scale(path))
+        let second = dielectric_polarized(dot(back, wh2), inv_eta)
+        let r2 = huang_average(second)
+        let t1 = (1.0 - r1) * scale1 * huang_go(alpha2, cos_mi1, dot(wmi, back))
+        let t2 = 1.0 - r2
+        let scale2 = huang_energy_scale(cos_mi2, rough, z_out, !inside)
+        wtt = huang_refract(back, wh2, second.cos_t, eta)
+        let out = wtt.neg()
+        if dot(wmt, out) > 0.0 && t2 > 0.0 && huang_visible(out, wmt_flat, wh2) {
+            tt = a_t.scale(b.tt * t1).scale(t2 * scale2 * huang_go(alpha2, cos_mi2, dot(wmt, out)))
+        }
+
+        // TRT
+        let phi_tr = huang_phi(wtr)
+        let gamma_mtr = gamma_mi - 2.0 * (huang_to_phi(phi_t, aspect) - huang_to_phi(phi_tr, aspect)) + PI
+        let wmtr = huang_normal(down, gamma_mtr, aspect)
+        let wh3 = huang_sample_wh(alpha, wtr, wmtr, rand3)
+        let third = dielectric_polarized(dot(wtr, wh3), inv_eta)
+        let r3 = huang_average(third)
+        wtrt = huang_refract(wtr, wh3, third.cos_t, eta)
+        let cos_mi3 = dot(wmtr, wtr)
+        if cos_mi3 > 0.0 {
+            let path2: f32 = if circular { 2.0 * fabsf(std.f32.cos(phi_tr - gamma_mt)) } else { huang_chord(gamma_mt, gamma_mtr, aspect) }
+            let a_tr = exp3(b.sigma.scale(1.0 / huang_cos_theta(wtr)).scale(-path2))
+            let k = huang_energy_scale(cos_mi3, rough, z_out, !inside) * huang_go(alpha2, cos_mi2, dot(wmt, wtr.neg()))
+            let tr = a_t.scale(t1 * r2 * scale2).mul(a_tr).scale(k)
+            let t3 = 1.0 - r3
+            let out3 = wtrt.neg()
+            let macro_n = v3(wmtr.x, 0.0, wmtr.z)
+            if t3 > 0.0 && huang_visible(wtr, macro_n, wh3) && huang_visible(out3, macro_n, wh3) {
+                trt = tr.scale(b.trt).scale(t3).scale(huang_go(alpha2, cos_mi3, dot(wmtr, out3)))
+            }
+
+            // The rest, as in Chiang's model.
+            let rand_theta = maxf(hair_lcg(mut lcg), 1e-5)
+            let fac = 1.0 + 4.0 * alpha * std.f32.ln(rand_theta + (1.0 - rand_theta) * std.f32.exp(-0.5 / alpha))
+            let sin_o = -fac * wi.y + cos_from_sin(fac) * std.f32.cos(TWO_PI * hair_lcg(mut lcg)) * huang_cos_theta(wi)
+            let cos_o = cos_from_sin(sin_o)
+            let phi_o = fast_sincosf(TWO_PI * hair_lcg(mut lcg))
+            wtrrt = v3(phi_o.x * cos_o, sin_o, phi_o.y * cos_o)
+            let a_avg = sqrt3(a_t.mul(a_tr))
+            let t_avg = maxf(0.5 * (t2 + t3), 1e-5)
+            let a_res = a_avg.scale(t_avg).div(one_minus(a_avg.scale(1.0 - t_avg)))
+            trrt = tr.scale(r3).mul(a_res).scale(huang_go(alpha2, cos_mi3, dot(wmtr, reflect(wtr, wh3).neg())))
+        }
+    }
+
+    let e_tt = average(tt)
+    let e_trt = average(trt)
+    let e_trrt = average(trrt)
+    let total = r + e_tt + e_trt + e_trrt
+    if total == 0.0 { return sample_none() }
+    let lobe = rand.x * total
+    let o = wtrrt
+    let f = trrt.scale(1.0 / e_trrt).scale(total)
+    if lobe < r {
+        o = wr
+        f = splat(total)
+    } else if lobe < r + e_tt {
+        o = wtt
+        f = tt.scale(1.0 / e_tt).scale(total)
+    } else if lobe < r + e_tt + e_trt {
+        o = wtrt
+        f = trt.scale(1.0 / e_trt).scale(total)
+    }
+    Sample { label: LABEL_GLOSSY | LABEL_REFLECT, f, wo: to_global(o, b.x, b.y, b.z), pdf: 1.0, roughness: v2(alpha, alpha), eta: 1.0 }
+}
