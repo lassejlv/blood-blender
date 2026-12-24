@@ -240,7 +240,8 @@ for i, (kind, points, cyclic, scale, turn) in enumerate([
              matrix=Matrix.Rotation(-0.4, 4, "Z") @ Matrix.Scale(1.5, 4) if i == 7 else None)
 
 
-# before the conversion to a curve object, which moves handles by a rounding step
+# Before the conversion to a curve object, which moves handles by a rounding step. Only characters the font has:
+# for others this node reads a box that `BKE_vfont_char_build` has already left the scope of, and gives garbage.
 def raw(name, body, f):
     ob = bpy.data.objects.new("raw", bpy.data.meshes.new("raw"))
     scene.objects.link(ob)
@@ -257,7 +258,7 @@ def raw(name, body, f):
     w.i("raw", [fnv(data)])
 
 
-raw("plain", "".join(map(chr, range(33, 127))) + "éåøüßæ", "plain.ttf")
+raw("plain", "".join(map(chr, range(33, 127))) + "éåøüßÆ", "plain.ttf")
 raw("names", "abcABCéÅgQ&@ß1", "names.otf")
 raw("made", "ABaáЖ", "made.pfb")
 w.close()
