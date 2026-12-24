@@ -9,6 +9,7 @@
 | `Sampler.new`, `pixel`, `d1/d2/d3`, `KCamera.new`, `sample`, `filter_table` | `scene/{integrator,tabulated_sobol,camera,film}.cpp`, `kernel/{sample,camera}` |
 | `Kernel.sample_light`, `tree_pdf_from`, `background_pdf`, `triangle_pdf` | `scene/{light,light_tree}.cpp`, `kernel/light` |
 | `render`, `Session.new`, `Session.area`, `step`, `move_to`, `is_done`, `tiles` | `session/session.cpp`, `integrator/{path_trace_work_cpu,adaptive_sampling}.cpp`, `kernel/integrator` |
+| `Materials.volume`, `phase_sample`, `phase_eval`, `Shading.add_phase`, `add_extinction` | `kernel/integrator/{shade_volume,volume_stack,volume_shader}.h`, `kernel/film/volume_guiding_denoise.h` |
 | `FilmSettings`, `Image.channels`, `Image.read` | `scene/pass.cpp`, `kernel/film/{data_passes,light_passes,read,adaptive_sampling}.h` |
 
 Provide `std.tasks.PoolTasks` at the caller. `session.step(materials, 4)` adds up to four samples per pixel. Read `session.image` between steps. `Session.area` uses full-frame pixel coordinates; adaptive filtering only sees neighbors within that area. Supply valid, aligned arrays and in-range indices. Motion steps omit the center for geometry and include it for transforms.
@@ -31,4 +32,4 @@ The last step needs NumPy. The columns are Cycles, Blood and 10× absolute diffe
 
 ## Limits
 
-The built-in materials are for exercising the integrator, not a node graph. The mirror stays sharp when Filter Glossy is on. This slice handles absorption and emission in uniform media, not volume scattering or spatially varying density. No subsurface, MNEE, path guiding, spectral dispersion, custom cameras, baking, motion-vector or arbitrary shader-output passes. Cryptomatte takes supplied IDs; no manifest. No GPU or denoising.
+The built-in materials are for exercising the integrator, not a node graph. The mirror stays sharp when Filter Glossy is on. Uniform media support analytical scattering with probability guiding and ray marching; varying fields use ray marching, not Cycles' octree null scattering. No VDB loader or velocity advection. Avoid coincident volume boundaries and opaque faces: tie breaking differs from Embree. No subsurface, MNEE, surface path guiding, spectral dispersion, custom cameras, baking, motion-vector or arbitrary shader-output passes. Cryptomatte takes supplied IDs; no manifest. No GPU or final-image denoising.
