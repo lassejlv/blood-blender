@@ -2,6 +2,7 @@
 """Compare editable bone state and evaluated poses with Blender 5.3.1."""
 import bpy
 import items
+import drivers
 
 
 def state(ob, table):
@@ -48,6 +49,29 @@ def state(ob, table):
 
 
 def invoke(id, props):
+    if id == "collection":
+        for name, value in props.items():
+            setattr(bpy.context.object.data.collections.active, name, value)
+        return
+    if id == "rig.select_bone":
+        ob = bpy.context.object
+        edit = ob.mode == "EDIT"
+        if not props.get("extend"):
+            (bpy.ops.armature if edit else bpy.ops.pose).select_all(action="DESELECT")
+        bones = ob.data.edit_bones if edit else ob.data.bones
+        b = bones[props["name"]]
+        bones.active = b
+        if edit:
+            b.select = b.select_head = b.select_tail = True
+            if b.use_connect:
+                b.parent.select_tail = True
+            for other in bones:
+                if other.use_connect:
+                    other.select_head = other.parent.select_tail
+                other.select = other.select_head and other.select_tail
+        else:
+            ob.pose.bones[b.name].select = True
+        return
     group, op = id.split(".")
     getattr(getattr(bpy.ops, group), op)(**props)
     bpy.context.view_layer.update()
@@ -66,6 +90,11 @@ def check(case, w):
         bpy.ops.object.mode_set(mode="OBJECT")
         invoke("object.armature_add", case.get("props", {}))
         ob = bpy.context.object
+    elif "view" in case:
+        with drivers.window_override():
+            region = bpy.context.space_data.region_3d
+            assert max(abs(a - b) for a, b in zip(region.view_rotation, case["view"])) < 1e-6
+            invoke(case["feature"].removeprefix("op."), case.get("props", {}))
     else:
         invoke(case.get("call", case["feature"].removeprefix("op.")), case.get("props", {}))
     names, numbers = state(ob, table)
