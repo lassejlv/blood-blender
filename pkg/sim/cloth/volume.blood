@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND MPL-2.0
+// Ported from simulation/intern/hair_volume.cc. `Poisson.solve` and the sums under it follow Eigen
+// (IterativeLinearSolvers/ConjugateGradient.h, Core/InnerProduct.h, Core/Redux.h with SSE), which
+// is under the MPL-2.0 and which Blender uses here: a float sum depends on its order.
+// Blender's `SIM_hair_volume_add_vertex` and `_vertex_grid_forces` have no callers and are not here.
+
+/// Hair as a fluid: neighbours share their motion through a grid, and dense places push apart.
+/// After Petrovic et al., "Volumetric Methods for Simulation and Rendering of Hair", and McAdams et
+/// al., "Detail Preserving Continuum Simulation of Straight Hair".
+namespace sim.cloth.volume
+
+const O: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+/// `MAX_HAIR_GRID_RES`.
+const MOST: i64 = 256
+/// `density_threshold`: cells below this are empty.
+const EMPTY: f32 = 0.001
+
+/// `HairGridVert`.
+@derive(Copy)
+pub struct Cell { velocity: math.Vec3, smooth: math.Vec3, density: f32 }
+
+/// `HairGrid`.
+pub struct Grid { cells: Vec<Cell>, res: [u64; 3], min: math.Vec3, size: f32, inverse: f32 }
+
+/// `floor_int`, which takes whole numbers of zero and below one too far.
+@inline(always)
+priv fn floor_int(x: f32) -> i64 { if x > 0.0 { sim.vec.trunc_int(x) } else { sim.vec.trunc_int(x) - 1 } }
+
+@inline(always)
+priv fn along(v: math.Vec3, axis: u64) -> f32 { sim.cloth.linear.at(v, axis) }
+
+/// `SIM_hair_volume_create_vertex_grid`: cells of `size` around the box from `lo` to `hi`.
+pub fn Grid.new(size: f32, lo: math.Vec3, hi: math.Vec3) -> Grid {
+    let cell: f32 = if size <= 0.0 { 1.0 } else { size }
+    let scale: f32 = 1.0 / cell
+    let res: [u64; 3] = [0; 3]
+    let min: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let from = floor_int(along(lo, i) * scale) - 1
+        let to = floor_int(along(hi, i) * scale) + 2
+        res[i] = std.num.clamp(to - from + 1, 4, MOST).to_u64()
+        min[i] = from.to_f32() * cell
+    }
+    Grid {
+        cells: Vec.filled(res[0] * res[1] * res[2], Cell { velocity: O, smooth: O, density: 0.0 })
+        res
+        min: math.Vec3 { x: min[0], y: min[1], z: min[2] }
+        size: cell
+        inverse: scale
+    }
+}
+
+/// `SIM_hair_volume_add_segment`: ten samples along the way from `x2` to `x3`, in cell units.
+pub fn Grid.add_segment(mut g: Grid, x2: math.Vec3, v2: math.Vec3, x3: math.Vec3, v3: math.Vec3) {
+    for s in 0..10u64 {
+        let f: f32 = s.to_f32() / 9.0
+        let x = sim.vec.interp(x2, x3, f)
+        let v = sim.vec.interp(v2, v3, f)
+        let lo: [u64; 3] = [0; 3]
+        let hi: [u64; 3] = [0; 3]
+        for i in 0..3u64 {
+            let at = floor_int(along(x, i))
+            let end = std.num.min(at + 2, g.res[i].to_i64() - 1)
+            let start = std.num.max(at - 2, 0)
+            if end < start { return }
+            lo[i] = start.to_u64()
+            hi[i] = end.to_u64() + 1
+        }
+        for k in lo[2]..hi[2] {
+            for j in lo[1]..hi[1] {
+                for i in lo[0]..hi[0] {
+                    let d = math.Vec3 { x: i.to_f32(), y: j.to_f32(), z: k.to_f32() }.sub(x).length()
+                    let weight: f32 = (1.5 - d) * g.inverse
+                    if weight > 0.0 {
+                        let c = i + (j + k * g.res[1]) * g.res[0]
+                        sim.cloth.linear.grow(mut g.cells[c].velocity, v, weight)
+                        g.cells[c].density += weight
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `SIM_hair_volume_normalize_vertex_grid`.
+pub fn Grid.normalize(mut g: Grid) {
+    for c in mut g.cells { if c.density > 0.0 { c.velocity = c.velocity.scale(1.0 / c.density) } }
+}
+
+/// `hair_volume_density_divergence`.
+priv fn crowding(density: f32, target: f32, strength: f32) -> f32 {
+    if density > EMPTY && density > target { strength * sim.cloth.libm.ln(target / density) } else { 0.0 }
+}
+
+/// The matrix of the pressure equation: 6 on the diagonal of a filled cell, 1 elsewhere, and -1
+/// between filled neighbours. `links` has a bit for the next cell along x, y and z.
+priv struct Poisson { filled: Vec<bool>, links: Vec<u8>, strides: [u64; 3] }
+
+/// `sparse_selfadjoint_time_dense_product`, one column after the other.
+priv fn Poisson.product(m: Poisson, mut to: [f32], v: [f32]) {
+    let n = to.len()
+    if v.len() != n || m.filled.len() != n || m.links.len() != n { return }
+    for i in 0..n { to[i] = 0.0 }
+    for j in 0..n {
+        let x = v[j]
+        to[j] += if m.filled[j] { 6.0 * x } else { x }
+        if m.links[j] == 0 { continue }
+        let sum: f32 = 0.0
+        for a in 0..3u64 {
+            if m.links[j] & (1u8 << a.to_u8()) == 0 { continue }
+            let i = j + m.strides[a]
+            sum += -1.0 * v[i]
+            to[i] += -1.0 * x
+        }
+        to[j] += sum
+    }
+}
+
+/// The four lanes of an SSE register added up as Eigen's `predux` does.
+@inline(always)
+priv fn lanes(a: [f32; 4]) -> f32 { (a[0] + a[2]) + (a[1] + a[3]) }
+
+/// Eigen's `dot`: four registers side by side.
+priv fn dot(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    if n < 4 {
+        let sum: f32 = if n == 0 { 0.0 } else { a[0] * b[0] }
+        for i in 1..std.num.max(n, 1) { sum = sum + a[i] * b[i] }
+        return sum
+    }
+    let r: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    let packets = n / 4
+    for p in 0..std.num.min(packets, 4) { for l in 0..4u64 { r[p][l] = a[p * 4 + l] * b[p * 4 + l] } }
+    for p in 4..std.num.max(packets, 4) {
+        let to = p % 4
+        for l in 0..4u64 { r[to][l] = r[to][l] + a[p * 4 + l] * b[p * 4 + l] }
+    }
+    for l in 0..4u64 {
+        if packets >= 4 { r[2][l] = r[2][l] + r[3][l] }
+        if packets >= 3 { r[1][l] = r[1][l] + r[2][l] }
+        if packets >= 2 { r[0][l] = r[0][l] + r[1][l] }
+    }
+    let sum = lanes(r[0])
+    for i in packets * 4..n { sum = sum + a[i] * b[i] }
+    sum
+}
+
+/// Eigen's `squaredNorm`: two registers side by side.
+priv fn norm2(a: [f32]) -> f32 {
+    let n = a.len()
+    if n < 4 {
+        let sum: f32 = if n == 0 { 0.0 } else { a[0] * a[0] }
+        for i in 1..std.num.max(n, 1) { sum = sum + a[i] * a[i] }
+        return sum
+    }
+    let r: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    let packets = n / 4
+    let twos = packets / 2 * 2
+    for l in 0..4u64 { r[0][l] = a[l] * a[l] }
+    if packets > 1 {
+        for l in 0..4u64 { r[1][l] = a[4 + l] * a[4 + l] }
+        for p in 2..std.num.max(twos, 2) { for l in 0..4u64 { r[p % 2][l] = r[p % 2][l] + a[p * 4 + l] * a[p * 4 + l] } }
+        for l in 0..4u64 { r[0][l] = r[0][l] + r[1][l] }
+        if packets > twos { for l in 0..4u64 { r[0][l] = r[0][l] + a[twos * 4 + l] * a[twos * 4 + l] } }
+    }
+    let sum = lanes(r[0])
+    for i in packets * 4..n { sum = sum + a[i] * a[i] }
+    sum
+}
+
+/// `Eigen::ConjugateGradient` with its diagonal preconditioner, 100 iterations and a tolerance of
+/// 0.01. Empty when it does not get there.
+priv fn Poisson.solve(m: Poisson, b: [f32]) -> Vec<f32> {
+    let n = b.len()
+    let x: Vec<f32> = Vec.filled(n, 0.0)
+    let bb = norm2(b)
+    if bb == 0.0 { return x }
+    let tolerance: f32 = 0.01
+    let enough = sim.vec.max(tolerance * tolerance * bb, 1.1754944e-38)
+    let r: Vec<f32> = [v for v in b]
+    let rr = norm2(r)
+    if rr < enough { return x }
+    let inv: Vec<f32> = [if f { 1.0 / 6.0 } else { 1.0 } for f in m.filled]
+    let p: Vec<f32> = [inv[i] * r[i] for i in 0..n]
+    let z: Vec<f32> = Vec.filled(n, 0.0)
+    let t: Vec<f32> = Vec.filled(n, 0.0)
+    let now = dot(r, p)
+    for _ in 0..100u64 {
+        m.product(mut t, p)
+        let alpha = now / dot(p, t)
+        for i in 0..n {
+            x[i] += alpha * p[i]
+            r[i] -= alpha * t[i]
+        }
+        rr = norm2(r)
+        if rr < enough { break }
+        for i in 0..n { z[i] = inv[i] * r[i] }
+        let before = now
+        now = dot(r, z)
+        let beta = now / before
+        for i in 0..n { p[i] = z[i] + beta * p[i] }
+    }
+    if std.f32.sqrt(rr / bb) <= tolerance { x } else { [] }
+}
+
+/// `SIM_hair_volume_solve_divergence`: `smooth` becomes the velocity without its sources and sinks.
+pub fn Grid.solve(mut g: Grid, target: f32, strength: f32) {
+    let r = g.res
+    // One more cell on each side.
+    let ra: [u64; 3] = [r[0] + 2, r[1] + 2, r[2] + 2]
+    let sa: [u64; 3] = [1, ra[0], ra[0] * ra[1]]
+    let s: [u64; 3] = [1, r[0], r[0] * r[1]]
+    let n = ra[0] * ra[1] * ra[2]
+    let b: Vec<f32> = Vec.filled(n, 0.0)
+    let m = Poisson { filled: Vec.filled(n, false), links: Vec.filled(n, 0), strides: sa }
+    for k in 0..r[2] {
+        for j in 0..r[1] {
+            for i in 0..r[0] {
+                let c = i + j * s[1] + k * s[2]
+                let u = (i + 1) + (j + 1) * sa[1] + (k + 1) * sa[2]
+                let at: [u64; 3] = [i, j, k]
+                let full = g.cells[c].density > EMPTY
+                let links: u8 = 0
+                let d: [f32; 3] = [0.0; 3]
+                for a in 0..3u64 {
+                    let v0 = along(g.cells[c].velocity, a)
+                    if at[a] > 0 { d[a] += v0 - along(g.cells[c - s[a]].velocity, a) }
+                    if at[a] + 1 < r[a] {
+                        d[a] += along(g.cells[c + s[a]].velocity, a) - v0
+                        if full && g.cells[c + s[a]].density > EMPTY { links |= 1u8 << a.to_u8() }
+                    }
+                }
+                let divergence: f32 = -0.5 * g.size * (d[0] + d[1] + d[2])
+                b[u] = divergence - crowding(g.cells[c].density, target, strength)
+                m.filled[u] = full
+                m.links[u] = links
+            }
+        }
+    }
+    let p = m.solve(b)
+    let k0: f32 = -0.5 * (1.0 / g.size)
+    for k in 0..r[2] {
+        for j in 0..r[1] {
+            for i in 0..r[0] {
+                let c = i + j * s[1] + k * s[2]
+                if p.is_empty() || !(g.cells[c].density > EMPTY) { g.cells[c].smooth = O; continue }
+                let u = (i + 1) + (j + 1) * sa[1] + (k + 1) * sa[2]
+                let slope = math.Vec3 { x: p[u + 1] - p[u - 1], y: p[u + sa[1]] - p[u - sa[1]], z: p[u + sa[2]] - p[u - sa[2]] }
+                g.cells[c].smooth = g.cells[c].velocity.add(slope.scale(k0))
+            }
+        }
+    }
+}
+
+/// `SIM_hair_volume_grid_velocity`: the velocity a point takes from the grid. `fluid` is the part
+/// that only takes the change (FLIP) and not the whole (PIC).
+pub fn Grid.velocity(g: Grid, x: math.Vec3, v: math.Vec3, fluid: f32) -> math.Vec3 {
+    let at: [u64; 3] = [0; 3]
+    let w: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let f = (along(x, i) - along(g.min, i)) * g.inverse
+        let c = std.num.min(std.num.max(sim.vec.trunc_int(f), 0), g.res[i].to_i64() - 2)
+        at[i] = c.to_u64()
+        w[i] = f - c.to_f32()
+    }
+    let o = at[0] + (at[1] + at[2] * g.res[1]) * g.res[0]
+    let sy = g.res[0]
+    let sz = g.res[0] * g.res[1]
+    let c: [Cell; 8] = [
+        g.cells[o], g.cells[o + 1], g.cells[o + sy], g.cells[o + sy + 1], g.cells[o + sz], g.cells[o + sz + 1],
+        g.cells[o + sz + sy], g.cells[o + sz + sy + 1],
+    ]
+    let raw: [math.Vec3; 8] = [c[0].velocity, c[1].velocity, c[2].velocity, c[3].velocity, c[4].velocity, c[5].velocity, c[6].velocity, c[7].velocity]
+    let even: [math.Vec3; 8] = [c[0].smooth, c[1].smooth, c[2].smooth, c[3].smooth, c[4].smooth, c[5].smooth, c[6].smooth, c[7].smooth]
+    let pic = mix(even, w)
+    let flip = pic.sub(mix(raw, w)).add(v)
+    sim.vec.interp(pic, flip, fluid)
+}
+
+/// The part of `hair_grid_interpolate` for one vector.
+priv fn mix(d: [math.Vec3; 8], w: [f32; 3]) -> math.Vec3 {
+    let r: [f32; 3] = [0.0; 3]
+    let u: f32 = 1.0 - w[0]
+    let v: f32 = 1.0 - w[1]
+    let t: f32 = 1.0 - w[2]
+    for k in 0..3u64 {
+        r[k] = t * (v * (u * along(d[0], k) + w[0] * along(d[1], k)) + w[1] * (u * along(d[2], k) + w[0] * along(d[3], k)))
+            + w[2] * (v * (u * along(d[4], k) + w[0] * along(d[5], k)) + w[1] * (u * along(d[6], k) + w[0] * along(d[7], k)))
+    }
+    math.Vec3 { x: r[0], y: r[1], z: r[2] }
+}

@@ -75,11 +75,26 @@ record(f, "rope_wind", ob, 25, keep=3)
 
 f.save("tests/data/cloth_wind.fix")
 
+
+def fix_edges(ob):
+    """Blender numbers the edges of a large mesh by thread, and springs follow that order. Sorting
+    them makes the scene the same with any number of threads."""
+    me = ob.data
+    order = sorted(range(len(me.edges)), key=lambda i: tuple(sorted(me.edges[i].vertices)))
+    pairs = [tuple(sorted(me.edges[i].vertices)) for i in order]
+    new = {old: i for i, old in enumerate(order)}
+    corners = [new[l.edge_index] for l in me.loops]
+    me.attributes[".edge_verts"].data.foreach_set("value", [i for p in pairs for i in p])
+    me.attributes[".corner_edge"].data.foreach_set("value", corners)
+    me.update()
+
+
 # More than 1024 vertices and triangles: the solver and the trees use threads.
 f = Fix()
 reset()
 v, q = sheet(36, 36, size=2.0, z=0.7, wave=0.01)
 ob = mesh_object("c", v, q)
+fix_edges(ob)
 cloth(ob, {"bending_stiffness": 0.05}, {"use_self_collision": True, "self_distance_min": 0.02})
 g = collider(mesh_object("globe", *ball(4, 0.5, (0.05, 0.02, 0.0))))
 record(f, "large", ob, 40, [g], keep=13)
