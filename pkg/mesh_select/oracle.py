@@ -55,8 +55,8 @@ def state(ob):
         "history": [x for e in bm.select_history for x in (kind[type(e)], e.index)],
         "active": [bm.faces.active.index if bm.faces.active else -1],
         "co": [x for v in bm.verts for x in v.co],
-        "numbers": [[e[layer] for e in s] for s in seqs[:2] for kind in (s.layers.float, s.layers.bool) for layer in kind.values()],
-        "marks": [[e.seam for e in bm.edges], [e.smooth for e in bm.edges]],
+        "numbers": [[e[layer] for e in s] for s in seqs for kind in (s.layers.float, s.layers.bool) for layer in kind.values()],
+        "marks": [[e.seam for e in bm.edges], [e.smooth for e in bm.edges], [f.smooth for f in bm.faces]],
     }
 
 
