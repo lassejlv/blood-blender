@@ -1,0 +1,23 @@
+# sim
+
+The physics of Blender 5.3.1 on flat arrays, one solver at a time. A leaf package: it knows nothing about scenes, objects or files, and depends only on Blood's standard library and `math`.
+
+| Folder | What it is | Blender source |
+|---|---|---|
+| `base/` | vector helpers, random numbers, noise, saving a state, test fixtures | `blenlib/intern/math_*.cc`, `rand.cc`, `noise_c.cc` |
+
+## Conventions
+
+- Positions are `[math.Vec3]`, f32 where Blender uses `float`, f64 where it uses `double`. A `math.Mat4` holds Blender's `object_to_world`: `mat[0]` is `x_axis`, `mat[3]` is `w_axis`. A `math.Quat` names its parts: Blender's `q[0]` is `w`.
+- A solver is a struct with its settings, its state, `step` and `save`/`load`. `save` gives bytes that keep every float exact, so a loaded state continues as if the run had never stopped.
+- Same input, same output, with any number of threads. Random numbers take a seed.
+- Settings carry Blender's names and defaults.
+
+## Tests
+
+The expected numbers come from the real Blender. `tests/oracle/NAME.py` runs in Blender 5.3.1 and writes `tests/data/NAME.fix`; the tests read those files with `sim.fixture`. To make them again:
+
+```sh
+~/blender/blender --background --factory-startup --python pkg/sim/tests/oracle/NAME.py
+blood test pkg/sim
+```
