@@ -93,16 +93,21 @@ for name, make in tapers.items():
             spline(ob.data, "POLY", ring(seed, 4), True, radius=rnd(4, 0.5, 2))
             write_object(w, f"taper_{name}_{mode}_{mapped}".lower(), ob)
 
-for preset in ("LINE", "CORNICE", "CROWN", "SUPPORTS", "STEPS"):
+# The points of a profile come from Blender here; legacy_edit.py checks how they are made.
+for shape in range(5):
     for res in (0, 3, 8):
         for straight, even in ((False, False), (True, False), (False, True)):
             seed += 1
             ob = curve(bevel_mode="PROFILE", bevel_depth=0.2, bevel_resolution=res, extrude=0.1 * (seed % 2), fill_mode=("FULL", "HALF", "FRONT", "BACK")[seed % 4])
             p = ob.data.bevel_profile
-            p.preset = preset
+            for i in range(shape):
+                p.points.add(1 - (i + 1) / (shape + 1), (i + 1) / (shape + 1))
+            for q in list(p.points)[1:-1]:
+                q.location = rnd(2, 0, 1)
             p.use_sample_straight_edges = straight
             p.use_sample_even_lengths = even
+            p.initialize(res + 1)
             bpy.context.view_layer.update()
             spline(ob.data, "POLY", wave(seed, 2))
-            write_object(w, f"profile_{preset}_{res}_{straight}_{even}".lower(), ob)
+            write_object(w, f"profile_{shape}_{res}_{straight}_{even}".lower(), ob)
 w.close()
