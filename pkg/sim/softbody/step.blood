@@ -77,6 +77,18 @@ priv fn Body.push_edges(mut b: Body, scene: Scene, mut fields: [sim.effect.Effec
     }
 }
 
+/// What painted weights and the kind of spring make of its stiffness.
+priv fn Body.spring_factor(b: Body, s: Spring, i: u64, j: u64) -> f32 {
+    let w: f32 = (b.nodes[i].spring_weight + b.nodes[j].spring_weight) / 2.0
+    w = w * w
+    w = w * w
+    match s.kind {
+        .Edge | .Handle => w,
+        .Bend => b.settings.bend * w,
+        .StiffQuad => b.settings.shear * b.settings.shear * w,
+    }
+}
+
 /// `sb_spring_force` on node `i`.
 @inline
 priv fn Body.pull(b: Body, i: u64, s: Spring, mut force: math.Vec3) {
@@ -84,14 +96,7 @@ priv fn Body.pull(b: Body, i: u64, s: Spring, mut force: math.Vec3) {
     let d = sim.vec.normalize(b.nodes[i].pos.sub(b.nodes[j].pos))
     let k = stiff(if s.len < d.len { b.settings.pull } else { b.settings.push })
     if s.len > 0.0 { k = k / s.len }
-    let w: f32 = (b.nodes[i].spring_weight + b.nodes[j].spring_weight) / 2.0
-    w = w * w
-    w = w * w
-    match s.kind {
-        .Edge | .Handle => { k *= w },
-        .Bend => { k *= b.settings.bend * w },
-        .StiffQuad => { k *= b.settings.shear * b.settings.shear * w },
-    }
+    k *= b.spring_factor(s, i, j)
     force = sim.vec.madd(force, d.dir, (s.len - d.len) * k)
     let v = sim.vec.normalize(b.nodes[i].vel.sub(b.nodes[j].vel))
     let kd = b.settings.damping * FRICTION_SCALE
@@ -99,23 +104,150 @@ priv fn Body.pull(b: Body, i: u64, s: Spring, mut force: math.Vec3) {
     force = sim.vec.madd(force, d.dir, -kd)
 }
 
-/// The self collision of `_softbody_calc_forces_slice_in_a_thread`.
-priv fn Body.push_balls(b: Body, i: u64) -> math.Vec3 {
-    let force = math.Vec3.ZERO
-    let me = b.nodes[i]
-    let tune = b.settings.ball_stiff
-    for j in 0..b.nodes.len() {
-        let reach = b.nodes[j].ball + me.ball
-        let d = me.pos.sub(b.nodes[j].pos)
-        if std.f32.abs(d.x) > reach || std.f32.abs(d.y) > reach || std.f32.abs(d.z) > reach { continue }
-        let u = sim.vec.normalize(d)
-        if !(u.len < reach) || b.joined(j, i) { continue }
-        let f: f32 = tune / u.len + tune / (reach * reach) * u.len - 2.0 * tune / reach
-        let dv = middle(me.vel, b.nodes[j].vel).sub(me.vel).scale(me.mass * b.settings.mass)
-        force = sim.vec.madd(force, u.dir, f * (1.0 - b.settings.ball_damp))
-        force = sim.vec.madd(force, dv, b.settings.ball_damp)
+/// The springs of every node side by side, for one frame: what `pull` works out anew each time and
+/// what stays. Node `i` has `starts[i]..starts[i + 1]`, in the order Blender visits them.
+priv struct Links { other: Vec<u32>, len: Vec<f32>, pull: Vec<f32>, push: Vec<f32>, pos: Vec<math.Vec3>, vel: Vec<math.Vec3>, x: Vec<f32>, y: Vec<f32>, z: Vec<f32>, ball: Vec<f32> }
+
+priv fn Body.links(b: Body) -> Links {
+    let n = b.node_springs.len()
+    let l = Links { other: Vec.with_capacity(n), len: Vec.with_capacity(n), pull: Vec.with_capacity(n), push: Vec.with_capacity(n), pos: [], vel: [], x: [], y: [], z: [], ball: [n.ball for n in b.nodes] }
+    for i in 0..b.nodes.len() {
+        let k = b.starts[i + 1].to_u64()
+        while k > b.starts[i].to_u64() {
+            k -= 1
+            let s = b.springs[b.node_springs[k].to_u64()]
+            let j = if s.v1.to_u64() == i { s.v2 } else { s.v1 }
+            let per: f32 = if s.len > 0.0 { s.len } else { 1.0 }
+            let w = b.spring_factor(s, i, j.to_u64())
+            l.other.push(j)
+            l.len.push(s.len)
+            l.pull.push(stiff(b.settings.pull) / per * w)
+            l.push.push(stiff(b.settings.push) / per * w)
+        }
+    }
+    l
+}
+
+/// Eight springs at a time, as `pull` does them one by one. The additions keep their order, so the
+/// sum has the same bits.
+priv fn Body.pull_all(b: Body, l: Links, i: u64, start: math.Vec3) -> math.Vec3 {
+    let force = start
+    let at = b.starts[i].to_u64()
+    let end = b.starts[i + 1].to_u64()
+    let p = l.pos[i]
+    let v = l.vel[i]
+    let damp = b.settings.damping * FRICTION_SCALE
+    let px = std.simd.f32x8.splat(p.x)
+    let py = std.simd.f32x8.splat(p.y)
+    let pz = std.simd.f32x8.splat(p.z)
+    let vx = std.simd.f32x8.splat(v.x)
+    let vy = std.simd.f32x8.splat(v.y)
+    let vz = std.simd.f32x8.splat(v.z)
+    let one = std.simd.f32x8.splat(1.0)
+    let none = std.simd.f32x8.splat(0.0)
+    let least = std.simd.f32x8.splat(1.0e-35)
+    while at + 8 <= end {
+        let q: [f32; 8] = [0.0; 8]
+        let qy: [f32; 8] = [0.0; 8]
+        let qz: [f32; 8] = [0.0; 8]
+        let u: [f32; 8] = [0.0; 8]
+        let uy: [f32; 8] = [0.0; 8]
+        let uz: [f32; 8] = [0.0; 8]
+        for k in 0..8u64 {
+            let j = l.other[at + k].to_u64()
+            let a = l.pos[j]
+            let c = l.vel[j]
+            q[k] = a.x
+            qy[k] = a.y
+            qz[k] = a.z
+            u[k] = c.x
+            uy[k] = c.y
+            uz[k] = c.z
+        }
+        let dx = px - std.simd.f32x8.from_array(q)
+        let dy = py - std.simd.f32x8.from_array(qy)
+        let dz = pz - std.simd.f32x8.from_array(qz)
+        let dd = dx * dx + dy * dy + dz * dz
+        let some = dd > least
+        let dl = std.simd.f32x8.select(some, std.simd.f32x8.sqrt(dd), none)
+        let di = std.simd.f32x8.select(some, one / std.simd.f32x8.sqrt(dd), none)
+        dx = dx * di
+        dy = dy * di
+        dz = dz * di
+        let len = std.simd.f32x8.load_slice(l.len, at)
+        let k1 = std.simd.f32x8.select(len < dl, std.simd.f32x8.load_slice(l.pull, at), std.simd.f32x8.load_slice(l.push, at))
+        let a = (len - dl) * k1
+        let ex = vx - std.simd.f32x8.from_array(u)
+        let ey = vy - std.simd.f32x8.from_array(uy)
+        let ez = vz - std.simd.f32x8.from_array(uz)
+        let ee = ex * ex + ey * ey + ez * ez
+        let moves = ee > least
+        let el = std.simd.f32x8.select(moves, std.simd.f32x8.sqrt(ee), none)
+        let ei = std.simd.f32x8.select(moves, one / std.simd.f32x8.sqrt(ee), none)
+        let along = dx * (ex * ei) + dy * (ey * ei) + dz * (ez * ei)
+        let c = std.simd.f32x8.neg(std.simd.f32x8.splat(damp) * (el * along))
+        let x1 = std.simd.f32x8.to_array(dx * a)
+        let y1 = std.simd.f32x8.to_array(dy * a)
+        let z1 = std.simd.f32x8.to_array(dz * a)
+        let x2 = std.simd.f32x8.to_array(dx * c)
+        let y2 = std.simd.f32x8.to_array(dy * c)
+        let z2 = std.simd.f32x8.to_array(dz * c)
+        for k in 0..8u64 {
+            force.x = force.x + x1[k] + x2[k]
+            force.y = force.y + y1[k] + y2[k]
+            force.z = force.z + z1[k] + z2[k]
+        }
+        at += 8
+    }
+    while at < end {
+        let j = l.other[at].to_u64()
+        let d = sim.vec.normalize(p.sub(l.pos[j]))
+        let k = if l.len[at] < d.len { l.pull[at] } else { l.push[at] }
+        force = sim.vec.madd(force, d.dir, (l.len[at] - d.len) * k)
+        let e = sim.vec.normalize(v.sub(l.vel[j]))
+        force = sim.vec.madd(force, d.dir, -(damp * (e.len * d.dir.dot(e.dir))))
+        at += 1
     }
     force
+}
+
+/// The self collision of `_softbody_calc_forces_slice_in_a_thread`.
+priv fn Body.push_balls(b: Body, l: Links, i: u64) -> math.Vec3 {
+    let force = math.Vec3.ZERO
+    let me = b.nodes[i]
+    let n = b.nodes.len()
+    let px = std.simd.f32x8.splat(me.pos.x)
+    let py = std.simd.f32x8.splat(me.pos.y)
+    let pz = std.simd.f32x8.splat(me.pos.z)
+    let ball = std.simd.f32x8.splat(me.ball)
+    let j: u64 = 0
+    while j + 8 <= n {
+        let reach = std.simd.f32x8.load_slice(l.ball, j) + ball
+        let x = std.simd.f32x8.abs(px - std.simd.f32x8.load_slice(l.x, j))
+        let y = std.simd.f32x8.abs(py - std.simd.f32x8.load_slice(l.y, j))
+        let z = std.simd.f32x8.abs(pz - std.simd.f32x8.load_slice(l.z, j))
+        let far = std.simd.boolx8.bitmask(x > reach) | std.simd.boolx8.bitmask(y > reach) | std.simd.boolx8.bitmask(z > reach)
+        if far != 255 {
+            for k in 0..8u64 { if (far >> k.to_u32()) & 1 == 0 { b.push_ball(me, i, j + k, mut force) } }
+        }
+        j += 8
+    }
+    for k in j..n { b.push_ball(me, i, k, mut force) }
+    force
+}
+
+@inline(never)
+priv fn Body.push_ball(b: Body, me: Node, i: u64, j: u64, mut force: math.Vec3) {
+    let tune = b.settings.ball_stiff
+    let reach = b.nodes[j].ball + me.ball
+    let d = me.pos.sub(b.nodes[j].pos)
+    if std.f32.abs(d.x) > reach || std.f32.abs(d.y) > reach || std.f32.abs(d.z) > reach { return }
+    let u = sim.vec.normalize(d)
+    if !(u.len < reach) || b.joined(j, i) { return }
+    let f: f32 = tune / u.len + tune / (reach * reach) * u.len - 2.0 * tune / reach
+    let dv = middle(me.vel, b.nodes[j].vel).sub(me.vel).scale(me.mass * b.settings.mass)
+    force = sim.vec.madd(force, u.dir, f * (1.0 - b.settings.ball_damp))
+    force = sim.vec.madd(force, dv, b.settings.ball_damp)
 }
 
 priv fn Body.joined(b: Body, j: u64, i: u64) -> bool {
@@ -127,7 +259,7 @@ priv fn Body.joined(b: Body, j: u64, i: u64) -> bool {
 }
 
 /// `softbody_calc_forces`. `time` is 0 to 1 of the frame.
-priv fn Body.gather(mut b: Body, scene: Scene, colliders: [sim.collider.Collider], mut fields: [sim.effect.Effector], start: [sim.rand.Rng], time: f32) {
+priv fn Body.gather(mut b: Body, scene: Scene, colliders: [sim.collider.Collider], mut fields: [sim.effect.Effector], start: [sim.rand.Rng], mut links: Links, time: f32) {
     let edges = b.settings.use_edges
     let edge_collision = colliders.len() > 0 && edges && b.settings.use_edge_collision
     let aero = b.settings.aero != 0 && edges
@@ -142,9 +274,27 @@ priv fn Body.gather(mut b: Body, scene: Scene, colliders: [sim.collider.Collider
     let self_collision = edges && b.springs.len() > 0 && b.settings.use_self_collision
     let weights = b.settings.weights
     let drag = b.settings.friction * FRICTION_SCALE
+    if self_collision {
+        links.x.clear()
+        links.y.clear()
+        links.z.clear()
+        for n in b.nodes {
+            links.x.push(n.pos.x)
+            links.y.push(n.pos.y)
+            links.z.push(n.pos.z)
+        }
+    }
+    if edges && !use_ext {
+        links.pos.clear()
+        links.vel.clear()
+        for n in b.nodes {
+            links.pos.push(n.pos)
+            links.vel.push(n.vel)
+        }
+    }
     let goal_drag = b.settings.goal_friction * FRICTION_SCALE
     for i in 0..b.nodes.len() {
-        let force = if self_collision { b.push_balls(i) } else { math.Vec3.ZERO }
+        let force = if self_collision { b.push_balls(links, i) } else { math.Vec3.ZERO }
         let hold = b.hold(i)
         if !(hold < GOAL_SNAP) {
             b.nodes[i].force = force
@@ -185,15 +335,15 @@ priv fn Body.gather(mut b: Body, scene: Scene, colliders: [sim.collider.Collider
                 force = force.add(h.force)
             }
         }
-        if edges {
+        if edges && !use_ext {
+            force = b.pull_all(links, i, force)
+        } else if edges {
             let k = b.starts[i + 1].to_u64()
             while k > b.starts[i].to_u64() {
                 k -= 1
                 let s = b.springs[b.node_springs[k].to_u64()]
-                if use_ext {
-                    force = force.add(s.ext_force)
-                    if s.crosses { b.nodes[i].choke = s.choke }
-                }
+                force = force.add(s.ext_force)
+                if s.crosses { b.nodes[i].choke = s.choke }
                 b.pull(i, s, mut force)
             }
         }
@@ -290,15 +440,16 @@ pub fn Body.step(mut b: Body, scene: Scene, goals: [math.Vec3], matrix: math.Mat
     let start: Vec<sim.rand.Rng> = [f.rng for f in fields]
     let longest: f32 = if b.settings.step_min > 0 { total / b.settings.step_min.to_f32() } else { 1.0 }
     let shortest: f32 = if b.settings.step_max > 0 { total / b.settings.step_max.to_f32() } else { 0.01 }
+    let links = b.links()
     let done: f32 = 0.0
     let dt = longest
     let loops: u64 = 0
     while std.f32.abs(done) < std.f32.abs(total) && loops < 2000 {
         b.move_goals(sim.vec.trunc_int(200.0 * (done / total)).to_f32() / 200.0)
         b.fuzzy = false
-        b.gather(scene, colliders, mut fields, start, done / total)
+        b.gather(scene, colliders, mut fields, start, mut links, done / total)
         let _ = b.advance(dt, false)
-        b.gather(scene, colliders, mut fields, start, done / total)
+        b.gather(scene, colliders, mut fields, start, mut links, done / total)
         let err = b.advance(dt, true)
         b.snap()
         if err > b.settings.error_threshold {
