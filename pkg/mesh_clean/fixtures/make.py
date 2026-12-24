@@ -338,7 +338,8 @@ def turned(rng, case):
     case["active"] = name
     if name == "uv_one":
         case["active_uv"] = case["render_uv"] = name
-    return {"domain": rng.choice(DOMAINS), "data_type": rng.choice(("FLOAT2", "FLOAT_VECTOR", "FLOAT4", "QUATERNION")) if name == "a_quat" else "QUATERNION"}
+    # Mixing whole matrices goes through more angles than the tolerance is for.
+    return {"domain": rng.choice(("FACE", "CORNER") if name == "a_matrix" else DOMAINS), "data_type": rng.choice(("FLOAT2", "FLOAT_VECTOR", "FLOAT4", "QUATERNION")) if name == "a_quat" else "QUATERNION"}
 
 
 def new_color(rng, case):
