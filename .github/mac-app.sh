@@ -25,6 +25,7 @@ PY
     xcodebuild -version
     xcrun --sdk macosx --show-sdk-version
     "$BLOOD_CC" --version
+    tools/wire/wire
     blood pkg fetch
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     manifest=tools/viewport_window/package.blood
