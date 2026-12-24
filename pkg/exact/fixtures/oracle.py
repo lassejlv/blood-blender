@@ -20,7 +20,7 @@ The file, little-endian:
             f32[3] positions, u32[2] edges, u32 face_offsets[faces + 1], u32 corner_verts, u32 corner_edges
             u32 attributes, each: u8 len, name, u8 domain, u8 type, values
     domain: 0 point, 1 edge, 2 face, 3 corner
-    type:   0 f32, 1 f32[2], 2 f32[3], 3 f32[4] colour, 4 i32, 5 i8, 6 bool, 7 i32[2], 8 u8[4] colour, 9 quaternion
+    type:   0 f32, 1 f32[2], 2 f32[3], 3 f32[4] colour, 4 i32, 5 i8, 6 bool, 7 i32[2], 8 u8[4] colour, 9 quaternion, 10 i16[2]
 """
 import struct
 
@@ -42,6 +42,7 @@ TYPES = {
     "INT32_2D": (7, "value", 2, np.int32),
     "BYTE_COLOR": (8, "color", 4, np.uint8),
     "QUATERNION": (9, "value", 4, np.float32),
+    "INT16_2D": (10, "value", 2, np.int16),
 }
 
 
@@ -109,6 +110,21 @@ def tag_attrs(me, rng, base=0):
     add("f_id", "INT", "FACE", np.arange(nf, dtype=np.int32) + 1000 * base)
     add("c_uv", "FLOAT2", "CORNER", rng.random(nc * 2, dtype=np.float32))
     add("c_v", "FLOAT_VECTOR", "CORNER", rng.random(nc * 3, dtype=np.float32))
+    add("p_b", "BOOLEAN", "POINT", rng.random(nv) < 0.4)
+    add("c_i", "INT", "CORNER", rng.integers(-1000, 1000, nc).astype(np.int32))
+    add("c_b", "BOOLEAN", "CORNER", rng.random(nc) < 0.4)
+    add("c_i8", "INT8", "CORNER", rng.integers(-100, 100, nc).astype(np.int32))
+    add("c_i2", "INT32_2D", "CORNER", rng.integers(-1000, 1000, nc * 2).astype(np.int32))
+    add("c_col", "BYTE_COLOR", "CORNER", rng.random(nc * 4, dtype=np.float32))
+    add("c_fcol", "FLOAT_COLOR", "CORNER", rng.random(nc * 4, dtype=np.float32))
+    q = rng.normal(size=(nc, 4))
+    add("c_q", "QUATERNION", "CORNER", (q / np.linalg.norm(q, axis=1, keepdims=True)).astype(np.float32) if nc else [])
+    if base != 2:
+        add("one_only", "FLOAT", "POINT", rng.random(nv, dtype=np.float32))
+    # One name, another domain and type in every operand.
+    kinds = [("BOOLEAN", "FACE", nf, 1), ("INT", "EDGE", ne, 1), ("FLOAT", "POINT", nv, 1), ("FLOAT_VECTOR", "CORNER", nc, 3), ("BOOLEAN", "EDGE", ne, 1), ("INT8", "FACE", nf, 1)]
+    kind, domain, n, w = kinds[int(rng.integers(len(kinds)))]
+    add("odd", kind, domain, rng.random(n) < 0.5 if kind == "BOOLEAN" else rng.integers(-9, 9, n * w).astype(np.float32 if "FLOAT" in kind else np.int32))
     if nf:
         me.polygons.foreach_set("material_index", rng.integers(0, 3, nf).astype(np.int32))
 
