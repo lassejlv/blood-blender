@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports what the document needs of the read functions in source/blender/blenkernel/intern
+// (object.cc, collection.cc, layer.cc, scene.cc, curve.cc, material.cc).
+
+namespace blend_ops
+
+/// The kinds of data-block the document has, with their two letters and struct in a file.
+priv const KINDS: [(core.Kind, str, str); 9] = [
+    (.Scene, "SC", "Scene"), (.Collection, "GR", "Collection"), (.Object, "OB", "Object"), (.Mesh, "ME", "Mesh"), (.Curve, "CU", "Curve"),
+    (.Light, "LA", "Light"), (.Camera, "CA", "Camera"), (.Material, "MA", "Material"), (.World, "WO", "World"),
+]
+
+/// A document read from a file, and what is needed to save it again.
+pub struct Loaded {
+    doc: core.Doc,
+    /// The data-blocks and where they are in the file.
+    ids: Vec<(core.Ptr, u64)>,
+    /// What the document does not hold, for whoever opened the file. It stays in the file.
+    left: Vec<str>,
+}
+
+/// Reads a file and brings it to the layout and the meaning of 5.3.1.
+pub fn open_file(bytes: [u8]) -> blendfile.File fails { ops.Error } {
+    let f = blendfile.read(bytes) catch { e => fail .Failed("this is not a file Blender 5.3 can read: ${e.text()}") }
+    let done = f.upgrade() catch { e => fail .Failed("the file is damaged: ${e.text()}") }
+    if !done { fail .Failed("the file is from Blender ${f.header.version / 100}.${f.header.version % 100}, and files older than 5.0 are not ported yet: open it in Blender 5.x and save it there first") }
+    f
+}
+
+/// Makes the document from a file. Its revisions go on after `rev`.
+pub fn load(f: blendfile.File, rev: u64) -> Loaded fails { ops.Error } {
+    read_document(f, rev) catch { e => fail .Failed("the file is damaged: ${e.text()}") }
+}
+
+priv fn read_document(f: blendfile.File, rev: u64) -> Loaded fails { blendfile.BlendError } {
+    let d = core.Doc.empty_after(rev)
+    let links = Links {}
+    let ids: Vec<(core.Ptr, u64)> = []
+    // First all of them, so that pointers in any direction can be found.
+    for (kind, letters, _) in KINDS {
+        for at in f.all(blendfile.code(letters)) {
+            if f.address(at, "id.lib")? != 0 { continue }
+            let p = d.main.create(kind, f.text(at, "id.name[2]")?)
+            let address = f.address_of(at)
+            links.add(address, p)
+            ids.push((p, address))
+        }
+    }
+    let left: Vec<str> = []
+    for (p, address) in ids {
+        let .Some(at) = f.head_at(address) else { continue }
+        match p.kind {
+            .Scene => read_scene(f, at, p, links, mut d)?,
+            .Collection => { let c = d.main.collections.edit(p); c[0] = read_collection(f, at, links)? },
+            .Object => { let o = read_object(f, at, links, mut left)?; let x = d.main.objects.edit(p); x[0] = o },
+            .Mesh => { let m = read_mesh(f, at, links)?; let x = d.main.meshes.edit(p); x[0] = m },
+            .Curve => { let cu = read_curve(f, at, links)?; let x = d.main.curves.edit(p); x[0] = cu },
+            .Light => { let l = read_struct<core.Light>(f, at, LIGHT, links)?; let x = d.main.lights.edit(p); x[0] = l },
+            .Camera => {
+                let c = read_struct<core.Camera>(f, at, CAMERA, links)?
+                c.dof = read_struct<core.DepthOfField>(f, f.inside(at, "dof")?, DEPTH_OF_FIELD, links)?
+                let x = d.main.cameras.edit(p)
+                x[0] = c
+            },
+            .Material => { let m = read_struct<core.Material>(f, at, MATERIAL, links)?; let x = d.main.materials.edit(p); x[0] = m },
+            .World => { let w = read_struct<core.World>(f, at, WORLD, links)?; let x = d.main.worlds.edit(p); x[0] = w },
+            _ => {},
+        }
+        if f.int(at, "id.flag")? & FAKE_USER != 0 { d.main.set_fake_user(p, true) }
+        for (name, v) in read_properties(f, at, links)? { d.main.set_custom(p, name, v) }
+    }
+    let scenes = d.main.scenes.all()
+    if scenes.is_empty() { fail .Refused("it has no scene") }
+    d.scene = scenes[0]
+    if f.first(blendfile.GLOB) is .Some(g) { let s = links.find(f.address(g, "curscene")?); if s.kind == .Scene && !s.is_none() { d.scene = s } }
+    d.sync_layers()
+    Loaded { doc: d, ids, left: tell_left(f, left)? }
+}
+
+priv const FAKE_USER: i64 = 512
+
+/// What is in the file and not in the document, in words.
+priv fn tell_left(f: blendfile.File, move left: Vec<str>) -> Vec<str> fails { blendfile.BlendError } {
+    let out = move left
+    for (letters, what) in [
+        ("AR", "armatures"), ("LT", "lattices"), ("MB", "metaballs"), ("SK", "speakers"), ("LP", "light probes"), ("CV", "hair curves"), ("PT", "point clouds"), ("VO", "volumes"), ("GP", "grease pencil drawings"),
+        ("AC", "actions"), ("KE", "shape keys"), ("PA", "particle settings"), ("NT", "node groups"), ("IM", "images"), ("LI", "linked files"),
+    ] { let n = f.all(blendfile.code(letters)).len(); if n > 0 { out.push("$n $what") } }
+    out
+}
+
+priv fn read_collection(f: blendfile.File, at: blendfile.At, links: Links) -> core.Collection fails { blendfile.BlendError } {
+    let c: core.Collection = read_struct(f, at, COLLECTION, links)?
+    c.objects = [p for p in pointers(f, f.list(at, "gobject")?, "ob", links)? if !p.is_none()]
+    c.children = [p for p in pointers(f, f.list(at, "children")?, "collection", links)? if !p.is_none()]
+    c
+}
+
+/// What the items of a list point at.
+priv fn pointers(f: blendfile.File, items: Vec<blendfile.At>, path: str, links: Links) -> Vec<core.Ptr> fails { blendfile.BlendError } {
+    let out: Vec<core.Ptr> = Vec.with_capacity(items.len())
+    for i in items { out.push(links.find(f.address(i, path)?)) }
+    out
+}
+
+priv fn read_scene(f: blendfile.File, at: blendfile.At, p: core.Ptr, links: Links, mut d: core.Doc) fails { blendfile.BlendError } {
+    let s: core.Scene = read_struct(f, at, SCENE, links)?
+    s.render = read_struct(f, f.inside(at, "r")?, RENDER_SETTINGS, links)?
+    s.unit_settings = read_struct(f, f.inside(at, "unit")?, UNIT_SETTINGS, links)?
+    s.cursor = read_struct(f, f.inside(at, "cursor")?, CURSOR, links)?
+    if f.follow(at, "toolsettings")? is .Some(t) { s.tool_settings = read_struct(f, t, TOOL_SETTINGS, links)? }
+    if f.follow(at, "master_collection")? is .Some(m) { s.collection = read_collection(f, m, links)? }
+    for m in f.list(at, "markers")? { s.timeline_markers.push(read_struct<core.TimelineMarker>(f, m, TIMELINE_MARKER, links)?) }
+    for l in f.list(at, "view_layers")? { s.view_layers.push(read_view_layer(f, l, p, links)?) }
+    if s.view_layers.is_empty() { s.view_layers.push(core.ViewLayer { active_collection: p }) }
+    let x = d.main.scenes.edit(p)
+    x[0] = s
+}
+
+priv fn read_view_layer(f: blendfile.File, at: blendfile.At, scene: core.Ptr, links: Links) -> core.ViewLayer fails { blendfile.BlendError } {
+    let l: core.ViewLayer = read_struct(f, at, VIEW_LAYER, links)?
+    let (active, active_layer) = (f.address(at, "basact")?, f.address(at, "active_collection")?)
+    for b in f.list(at, "object_bases")? {
+        let object = links.find(f.address(b, "object")?)
+        if object.is_none() { continue }
+        let flag = f.int(b, "flag")?
+        l.bases.push(core.Base { object, select: flag & BASE_SELECTED != 0, hide_viewport: flag & BASE_HIDDEN != 0 })
+        if f.address_of(b) == active { l.active = object }
+    }
+    l.active_collection = scene
+    // The first is the scene's own collection, and the others are below it.
+    let todo: Vec<blendfile.At> = []
+    for top in f.list(at, "layer_collections")? { todo.append_move(f.list(top, "layer_collections")?) }
+    let i: u64 = 0
+    while i < todo.len() {
+        let c: core.LayerCollection = read_struct(f, todo[i], LAYER_COLLECTION, links)?
+        if !c.collection.is_none() {
+            if f.address_of(todo[i]) == active_layer { l.active_collection = c.collection }
+            l.collections.push(c)
+        }
+        todo.append_move(f.list(todo[i], "layer_collections")?)
+        i += 1
+    }
+    l
+}
+
+priv const BASE_SELECTED: i64 = 1
+priv const BASE_HIDDEN: i64 = 256
+
+/// The addresses in a block that a pointer to pointers leads to.
+priv fn addresses(f: blendfile.File, at: blendfile.At, path: str) -> Vec<u64> fails { blendfile.BlendError } {
+    let .Some(b) = f.follow_block(at, path)? else { return [] }
+    let d = f.bytes(b)
+    [std.bytes.load_u64_le(d, 8 * i) for i in 0..d.len() / 8]
+}
+
+priv fn read_object(f: blendfile.File, at: blendfile.At, links: Links, mut left: Vec<str>) -> core.Object fails { blendfile.BlendError } {
+    let o: core.Object = read_struct(f, at, OBJECT, links)?
+    let own = addresses(f, at, "mat")?
+    let by_object: Vec<u8> = if f.follow_block(at, "matbits")? is .Some(b) { f.bytes(b).to_vec() } else { [] }
+    for i in 0..f.int(at, "totcol")?.to_u64() {
+        o.material_slots.push(core.MaterialSlot {
+            link: if i < by_object.len() && by_object[i] != 0 { .Object } else { .Data }, material: if i < own.len() { links.find(own[i]) } else { core.Ptr.NONE },
+        })
+    }
+    for m in f.list(at, "modifiers")? {
+        let base = f.link_of(m)?
+        let mod: core.Modifier = read_struct(f, base, MODIFIER, links)?
+        mod.type = modifier_id(f.int(base, "type")?)
+        mod.settings = core.Bag { values: read_modifier(f, m, mod.type, links)? }
+        o.modifiers.push(mod)
+    }
+    if o.data.is_none() && f.address(at, "data")? != 0 { left.push("the data of ${f.text(at, "id.name[2]")?}, which is shown as an empty") }
+    o
+}
+
+priv fn read_curve(f: blendfile.File, at: blendfile.At, links: Links) -> core.Curve fails { blendfile.BlendError } {
+    let cu: core.Curve = read_struct(f, at, CURVE, links)?
+    cu.kind = match f.int(at, "ob_type")? { 3 => .Surface, 4 => .Font, _ => .Curve }
+    cu.text = read_struct(f, at, TEXT_SETTINGS, links)?
+    cu.text.body = if cu.kind == .Font { f.string(at, "str")? } else { "" }
+    cu.materials = [links.find(a) for a in addresses(f, at, "mat")?]
+    for n in f.list(at, "nurb")? {
+        let s: core.Spline = read_struct(f, n, SPLINE, links)?
+        if f.follow(n, "bezt")? is .Some(first) {
+            for i in 0..std.num.max(s.point_count_u, 0).to_u64() { if f.nth(first, i) is .Some(b) { s.bezier_points.push(read_bezier(f, b)?) } }
+        }
+        if f.follow(n, "bp")? is .Some(first) {
+            for i in 0..std.num.max(s.point_count_u * s.point_count_v, 0).to_u64() { if f.nth(first, i) is .Some(b) { s.points.push(read_point(f, b)?) } }
+        }
+        cu.splines.push(s)
+    }
+    cu
+}
+
+priv fn vec3(xs: Vec<f64>, from: u64) -> math.Vec3 { math.Vec3 { x: xs[from].to_f32(), y: xs[from + 1].to_f32(), z: xs[from + 2].to_f32() } }
+
+priv const HANDLES: [core.HandleType; 7] = [.Free, .Auto, .Vector, .Aligned, .Auto, .Aligned, .Aligned]
+
+priv fn read_bezier(f: blendfile.File, b: blendfile.At) -> core.BezierPoint fails { blendfile.BlendError } {
+    let v = f.floats(b, "vec")?
+    core.BezierPoint {
+        select_left_handle: f.int(b, "f1")? & 1 != 0, select_control_point: f.int(b, "f2")? & 1 != 0, select_right_handle: f.int(b, "f3")? & 1 != 0,
+        hide: f.int(b, "hide")? != 0,
+        handle_left_type: HANDLES[std.num.clamp(f.int(b, "h1")?, 0, 6).to_u64()], handle_right_type: HANDLES[std.num.clamp(f.int(b, "h2")?, 0, 6).to_u64()],
+        handle_left: vec3(v, 0), co: vec3(v, 3), handle_right: vec3(v, 6),
+        tilt: f.float(b, "tilt")?.to_f32(), weight_softbody: f.float(b, "weight")?.to_f32(), radius: f.float(b, "radius")?.to_f32(),
+    }
+}
+
+priv fn read_point(f: blendfile.File, b: blendfile.At) -> core.SplinePoint fails { blendfile.BlendError } {
+    let v = f.floats(b, "vec")?
+    core.SplinePoint {
+        select: f.int(b, "f1")? & 1 != 0, hide: f.int(b, "hide")? != 0,
+        co: math.Vec4 { x: v[0].to_f32(), y: v[1].to_f32(), z: v[2].to_f32(), w: v[3].to_f32() },
+        tilt: f.float(b, "tilt")?.to_f32(), weight_softbody: f.float(b, "weight")?.to_f32(), radius: f.float(b, "radius")?.to_f32(),
+    }
+}
+
+// Custom properties.
+
+priv fn read_properties(f: blendfile.File, at: blendfile.At, links: Links) -> Vec<(str, core.Value)> fails { blendfile.BlendError } {
+    let .Some(top) = f.follow(at, "id.properties")? else { return [] }
+    read_group(f, top, links, 0)?
+}
+
+priv fn read_group(f: blendfile.File, group: blendfile.At, links: Links, depth: u64) -> Vec<(str, core.Value)> fails { blendfile.BlendError } {
+    let out: Vec<(str, core.Value)> = []
+    if depth > 64 { return out }
+    for p in f.list(group, "data.group")? { if read_property(f, p, links, depth)? is .Some(v) { out.push((f.text(p, "name")?, v)) } }
+    out
+}
+
+/// `None` for the kinds the document has no value for.
+priv fn read_property(f: blendfile.File, p: blendfile.At, links: Links, depth: u64) -> Option<core.Value> fails { blendfile.BlendError } {
+    match f.int(p, "type")? {
+        0 => .Some(.Str(f.string(p, "data.pointer")?)),
+        1 => .Some(.Int(f.int(p, "data.val")?)),
+        2 => .Some(.Single(std.f32.from_bits(f.int(p, "data.val")?.to_i32().to_u32()))),
+        5 => match f.int(p, "subtype")? {
+            1 => .Some(.List([.Int(n) for n in f.raw_ints(p, "data.pointer", .Int)?])),
+            2 => .Some(.List([.Single(x.to_f32()) for x in f.raw_floats(p, "data.pointer", .Float)?])),
+            8 => .Some(.List([.Float(x) for x in f.raw_floats(p, "data.pointer", .Double)?])),
+            10 => .Some(.List([.Bool(n != 0) for n in f.raw_ints(p, "data.pointer", .Char)?])),
+            _ => .None,
+        },
+        6 => .Some(.Struct(read_group(f, p, links, depth + 1)?)),
+        7 => .Some(.Ptr(links.find(f.address(p, "data.pointer")?))),
+        8 => {
+            // Two halves, stored as whole numbers.
+            let (low, high) = (f.int(p, "data.val")?.to_i32().to_u32().to_u64(), f.int(p, "data.val2")?.to_i32().to_u32().to_u64())
+            .Some(.Float(std.f64.from_bits(high << 32 | low)))
+        },
+        10 => .Some(.Bool(f.int(p, "data.val")? != 0)),
+        _ => .None,
+    }
+}
