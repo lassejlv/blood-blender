@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The Shrinkwrap constraint: moves the owner to a mesh, and can turn it along the surface.
+//! The search looks at every triangle; there is no tree to build or keep.
+//! Ported from blenkernel `constraint.cc` and the parts of `shrinkwrap.cc` it calls, blenlib
+//! `math_geom.cc` (closest point, ray, barycentric weights) and `math_solvers.cc`.
+namespace anim
+
+/// An evaluated triangulated mesh, in Blender's flat arrays.
+@derive(Eq)
+pub struct ConstraintMesh {
+    positions: Vec<[f32; 3]> = [],
+    vert_normals: Vec<[f32; 3]> = [],
+    corner_verts: Vec<u32> = [],
+    /// Three corners for each triangle, and the face it is part of.
+    corner_tris: Vec<[u32; 3]> = [],
+    tri_faces: Vec<u32> = [],
+    face_normals: Vec<[f32; 3]> = [],
+    /// Empty when the mesh has no `sharp_face` attribute.
+    sharp_faces: Vec<bool> = [],
+    /// Empty unless the mesh has its normals on corners (`MeshNormalDomain::Corner`).
+    corner_normals: Vec<[f32; 3]> = [],
+    /// Target Normal Project also needs the edges, to find where the mesh is open.
+    edges: Vec<[u32; 2]> = [],
+    corner_edges: Vec<u32> = [],
+    boundary: ConstraintMeshBoundary = ConstraintMeshBoundary {},
+}
+
+/// The open edges of a mesh: `ShrinkwrapBoundaryData`. Made by `constraint_mesh_boundary`.
+@derive(Eq)
+pub struct ConstraintMeshBoundary {
+    /// All empty when there are none.
+    edge_open: Vec<bool> = [],
+    tri_open: Vec<bool> = [],
+    /// For each vertex on an open edge, the average way of its open edges, and across them.
+    directions: Vec<[f32; 3]> = [],
+    planes: Vec<[f32; 3]> = [],
+}
+
+/// A place on the mesh: `BVHTreeNearest` and `BVHTreeRayHit`. No triangle is `tri < 0`.
+@derive(Copy)
+struct ConstraintHit { tri: i64, dist: f32, co: [f32; 3], no: [f32; 3] }
+
+priv fn constraint_tri_vert(m: ConstraintMesh, tri: u64, i: u64) -> u64 { m.corner_verts[m.corner_tris[tri][i].to_u64()].to_u64() }
+priv fn constraint_tri_co(m: ConstraintMesh, tri: u64) -> [[f32; 3]; 3] {
+    [m.positions[constraint_tri_vert(m, tri, 0)], m.positions[constraint_tri_vert(m, tri, 1)], m.positions[constraint_tri_vert(m, tri, 2)]]
+}
+
+/// `corner_tri_get_real_edges`: the edges of a triangle that are edges of the mesh, else -1.
+priv fn constraint_tri_edges(m: ConstraintMesh, tri: u64) -> [i64; 3] {
+    let r: [i64; 3] = [-1, -1, -1]
+    for i in 0..3u64 {
+        let corner = m.corner_tris[tri][i].to_u64()
+        let a = m.corner_verts[corner]
+        let b = m.corner_verts[m.corner_tris[tri][(i + 1) % 3].to_u64()]
+        let e = m.corner_edges[corner]
+        let ends = m.edges[e.to_u64()]
+        if (ends[0] == a && ends[1] == b) || (ends[0] == b && ends[1] == a) { r[i] = e.to_i64() }
+    }
+    r
+}
+
+/// `shrinkwrap_build_boundary_data`. Target Normal Project reads it from `mesh.boundary`; without
+/// it, points beyond an open edge find the nearest surface instead of the edge.
+pub fn constraint_mesh_boundary(m: ConstraintMesh) -> ConstraintMeshBoundary {
+    let uses: Vec<u8> = Vec.filled(m.edges.len(), 0)
+    for e in m.corner_edges { if uses[e.to_u64()] < 2 { uses[e.to_u64()] += 1 } }
+    let r = ConstraintMeshBoundary {}
+    let any = false
+    for u in uses {
+        r.edge_open.push(u == 1)
+        if u == 1 { any = true }
+    }
+    if !any { return ConstraintMeshBoundary {} }
+    for t in 0..m.corner_tris.len() {
+        let real = constraint_tri_edges(m, t)
+        let open = false
+        for e in real { if e >= 0 && r.edge_open[e.to_u64()] { open = true } }
+        r.tri_open.push(open)
+    }
+    r.directions = Vec.filled(m.positions.len(), ZERO3)
+    r.planes = Vec.filled(m.positions.len(), ZERO3)
+    let sides: Vec<i8> = Vec.filled(m.positions.len(), 0)
+    for e in 0..m.edges.len() {
+        if !r.edge_open[e] { continue }
+        let way = unit3(sub3(m.positions[m.edges[e][1].to_u64()], m.positions[m.edges[e][0].to_u64()]))
+        for k in 0..2u64 {
+            let v = m.edges[e][k].to_u64()
+            let side: i8 = if k == 0 { 1 } else { 2 }
+            let against = if sides[v] >= 0 { sides[v] == side } else { dot3(r.directions[v], way) < 0.0 }
+            r.directions[v] = if against { sub3(r.directions[v], way) } else { add3(r.directions[v], way) }
+            sides[v] = if sides[v] == 0 { side } else { -1 }
+        }
+    }
+    for v in 0..m.positions.len() {
+        if sides[v] != 0 {
+            let d = unit3(r.directions[v])
+            r.directions[v] = d
+            r.planes[v] = unit3(cross3(cross3(m.vert_normals[v], d), m.vert_normals[v]))
+        }
+    }
+    r
+}
+
+/// `closest_on_tri_to_point_v3`
+priv fn constraint_closest_on_tri(p: [f32; 3], t: [[f32; 3]; 3]) -> [f32; 3] {
+    let ab = sub3(t[1], t[0])
+    let ac = sub3(t[2], t[0])
+    let ap = sub3(p, t[0])
+    let d1 = dot3(ab, ap)
+    let d2 = dot3(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return t[0] }
+    let bp = sub3(p, t[1])
+    let d3 = dot3(ab, bp)
+    let d4 = dot3(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return t[1] }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let all = d1 - d3
+        return if all == 0.0 { t[0] } else { madd3(t[0], ab, d1 / all) }
+    }
+    let cp = sub3(p, t[2])
+    let d5 = dot3(ab, cp)
+    let d6 = dot3(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return t[2] }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let all = d2 - d6
+        return if all == 0.0 { t[0] } else { madd3(t[0], ac, d2 / all) }
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let all = (d4 - d3) + (d5 - d6)
+        return if all == 0.0 { t[1] } else { add3(scale3(sub3(t[2], t[1]), (d4 - d3) / all), t[1]) }
+    }
+    let f = 1.0 / (va + vb + vc)
+    add3(madd3(t[0], ab, vb * f), scale3(ac, vc * f))
+}
+
+/// `interp_weights_tri_v3`
+priv fn constraint_tri_weights(t: [[f32; 3]; 3], co: [f32; 3]) -> [f32; 3] {
+    let n = constraint_triangle_normal(t[0], t[1], t[2])
+    let x = absf(n[0])
+    let y = absf(n[1])
+    let z = absf(n[2])
+    let i: u64 = if (z >= x && z >= y) || (y >= x && y >= z) { 0 } else { 1 }
+    let j: u64 = if z >= x && z >= y { 1 } else { 2 }
+    let w = ZERO3
+    for k in 0..3u64 {
+        let a = t[(k + 1) % 3]
+        let b = t[(k + 2) % 3]
+        w[k] = 0.5 * ((a[i] - b[i]) * (b[j] - co[j]) + (a[j] - b[j]) * (co[i] - b[i]))
+    }
+    w = scale3(w, 1.0 / (w[0] + w[1] + w[2]))
+    if std.f32.is_finite(w[0]) && std.f32.is_finite(w[1]) && std.f32.is_finite(w[2]) { return w }
+    [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+}
+@inline priv fn constraint_tri_mix(t: [[f32; 3]; 3], w: [f32; 3]) -> [f32; 3] {
+    [
+        t[0][0] * w[0] + t[1][0] * w[1] + t[2][0] * w[2],
+        t[0][1] * w[0] + t[1][1] * w[1] + t[2][1] * w[2],
+        t[0][2] * w[0] + t[1][2] * w[1] + t[2][2] * w[2],
+    ]
+}
+
+/// The nearest point of the surface: `mesh_corner_tris_nearest_point` over all triangles.
+priv fn constraint_nearest_surface(m: ConstraintMesh, co: [f32; 3]) -> ConstraintHit {
+    let r = ConstraintHit { tri: -1, dist: std.f32.MAX, co: ZERO3, no: ZERO3 }
+    for i in 0..m.corner_tris.len() {
+        let t = constraint_tri_co(m, i)
+        let p = constraint_closest_on_tri(co, t)
+        let d = lensq3(sub3(p, co))
+        if d < r.dist { r = ConstraintHit { tri: i.to_i64(), dist: d, co: p, no: ZERO3 } }
+    }
+    if r.tri >= 0 {
+        let t = constraint_tri_co(m, r.tri.to_u64())
+        r.no = constraint_triangle_normal(t[0], t[1], t[2])
+    }
+    r
+}
+
+/// Where a ray first meets a mesh within a distance, `isect_ray_tri_watertight_v3` over all
+/// triangles.
+priv fn constraint_ray_cast(m: ConstraintMesh, from: [f32; 3], way: [f32; 3], limit: f32) -> ConstraintHit {
+    let r = ConstraintHit { tri: -1, dist: limit, co: ZERO3, no: ZERO3 }
+    let x = absf(way[0])
+    let y = absf(way[1])
+    let z = absf(way[2])
+    let kz: u64 = if x > y { if x > z { 0 } else { 2 } } else if y > z { 1 } else { 2 }
+    let kx = (kz + 1) % 3
+    let ky = (kz + 2) % 3
+    if way[kz] < 0.0 {
+        let k = kx
+        kx = ky
+        ky = k
+    }
+    let sz = 1.0 / way[kz]
+    let sx = way[kx] * sz
+    let sy = way[ky] * sz
+    for i in 0..m.corner_tris.len() {
+        let t = constraint_tri_co(m, i)
+        let a = sub3(t[0], from)
+        let b = sub3(t[1], from)
+        let c = sub3(t[2], from)
+        let ax = a[kx] - sx * a[kz]
+        let ay = a[ky] - sy * a[kz]
+        let bx = b[kx] - sx * b[kz]
+        let by = b[ky] - sy * b[kz]
+        let cx = c[kx] - sx * c[kz]
+        let cy = c[ky] - sy * c[kz]
+        let u = cx * by - cy * bx
+        let v = ax * cy - ay * cx
+        let w = bx * ay - by * ax
+        if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) { continue }
+        let det = u + v + w
+        if det == 0.0 || !std.f32.is_finite(det) { continue }
+        let far = (u * a[kz] + v * b[kz] + w * c[kz]) * sz
+        if (if det < 0.0 { -far } else { far }) < 0.0 { continue }
+        let d = far * (1.0 / det)
+        if d >= 0.0 && d < r.dist { r = ConstraintHit { tri: i.to_i64(), dist: d, co: madd3(from, way, d), no: ZERO3 } }
+    }
+    if r.tri >= 0 {
+        let t = constraint_tri_co(m, r.tri.to_u64())
+        r.no = constraint_triangle_normal(t[0], t[1], t[2])
+    }
+    r
+}
+
+/// `target_project_tri_clamp`
+priv fn constraint_project_clamp(mut x: [f32; 3]) {
+    x[0] = maxf(x[0], 0.0)
+    x[1] = maxf(x[1], 0.0)
+    if x[0] + x[1] > 1.0 {
+        x[0] = x[0] / (x[0] + x[1])
+        x[1] = 1.0 - x[0]
+    }
+}
+/// `target_project_tri_correct`: keeps a step inside the triangle. False gives the triangle up.
+priv fn constraint_project_correct(x: [f32; 3], mut step: [f32; 3], mut next: [f32; 3]) -> bool {
+    let eps: f32 = 1e-5
+    let root2: f32 = 1.414_213_5
+    let fixed = false
+    let locked = false
+    let sum = x[0] + x[1]
+    let ahead = -(step[0] + step[1])
+    if sum + ahead > 1.0 {
+        let left = 1.0 - sum
+        fixed = true
+        if left < eps * root2 {
+            let len = sqrtf(step[0] * step[0] + step[1] * step[1])
+            if len > eps && ahead > len * 0.5 * root2 { return false }
+            let back = (sum + ahead - 1.0) * 0.5
+            step[0] += back
+            step[1] += back
+            locked = true
+        } else {
+            step = scale3(step, left / ahead)
+        }
+    }
+    for i in 0..2u64 {
+        if step[i] > x[i] {
+            fixed = true
+            if x[i] < eps {
+                let len = sqrtf(step[0] * step[0] + step[1] * step[1])
+                if len > eps && (locked || step[i] > len * 0.5) { return false }
+                step[i] = x[i]
+            } else {
+                step = scale3(step, x[i] / step[i])
+            }
+        }
+    }
+    if fixed {
+        next = sub3(x, step)
+        constraint_project_clamp(mut next)
+    }
+    true
+}
+
+/// `target_project_solve_point_tri` with `BLI_newton3d_solve`: the place on a triangle whose
+/// smooth normal points at `co`, with that normal.
+priv fn constraint_project_on_tri(
+    t: [[f32; 3]; 3], no: [[f32; 3]; 3], co: [f32; 3], hit: [f32; 3], dist_sq: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    let dist = sqrtf(dist_sq)
+    let size = dist + sum_abs3(t[0]) + sum_abs3(t[1]) + sum_abs3(t[2])
+    let eps = size * 1.0e-6
+    eps *= eps
+    let x = constraint_tri_weights(t, hit)
+    x[2] = if dot3(sub3(co, hit), constraint_tri_mix(no, x)) < 0.0 { -dist } else { dist }
+    constraint_project_clamp(mut x)
+    let at = ZERO3
+    let normal = ZERO3
+    let off = constraint_project_miss(t, no, co, x, mut at, mut normal)
+    let err = lensq3(off)
+    let round: u64 = 0
+    while round == 0 || (round < 20 && err > eps) {
+        round += 1
+        let n02 = sub3(no[0], no[2])
+        let n12 = sub3(no[1], no[2])
+        let j = invert_m3_checked([
+            madd3(sub3(t[0], t[2]), n02, x[2]),
+            madd3(sub3(t[1], t[2]), n12, x[2]),
+            madd3(madd3(no[2], n02, x[0]), n12, x[1]),
+        ])
+        if !j.1 { return .None }
+        let step = mul_m3_v3(j.0, off)
+        let next = sub3(x, step)
+        if !constraint_project_correct(x, mut step, mut next) { return .None }
+        off = constraint_project_miss(t, no, co, next, mut at, mut normal)
+        let new = lensq3(off)
+        while new > err && new > eps {
+            let g0 = sqrtf(err)
+            let g1 = sqrtf(new)
+            let g01 = -g0 / len3(step)
+            let det = 2.0 * (g1 - g0 - g01)
+            let l = if det == 0.0 { 0.1 } else { -g01 / det }
+            if l < 0.1 { l = 0.1 }
+            step = scale3(step, l)
+            next = sub3(x, step)
+            off = constraint_project_miss(t, no, co, next, mut at, mut normal)
+            new = lensq3(off)
+        }
+        x = next
+        err = new
+    }
+    if err <= eps { .Some((at, normal)) } else { .None }
+}
+/// `target_project_tri_deviation`
+priv fn constraint_project_miss(
+    t: [[f32; 3]; 3], no: [[f32; 3]; 3], co: [f32; 3], x: [f32; 3], mut at: [f32; 3], mut normal: [f32; 3],
+) -> [f32; 3] {
+    let w: [f32; 3] = [x[0], x[1], 1.0 - x[0] - x[1]]
+    at = constraint_tri_mix(t, w)
+    normal = constraint_tri_mix(no, w)
+    sub3(madd3(at, normal, x[2]), co)
+}
+
+/// `update_hit`
+priv fn constraint_better_hit(mut r: ConstraintHit, tri: u64, co: [f32; 3], at: [f32; 3], no: [f32; 3]) {
+    let d = lensq3(sub3(at, co))
+    if d < r.dist { r = ConstraintHit { tri: tri.to_i64(), dist: d, co: at, no: unit3(no) } }
+}
+
+/// `target_project_edge`: an open edge as an infinitely thin cylinder.
+priv fn constraint_project_on_edge(m: ConstraintMesh, mut r: ConstraintHit, tri: u64, co: [f32; 3], edge: u64) {
+    let e0 = m.edges[edge][0].to_u64()
+    let e1 = m.edges[edge][1].to_u64()
+    let v0 = m.positions[e0]
+    let v1 = m.positions[e1]
+    let way = sub3(v1, v0)
+    let d0 = m.boundary.planes[e0]
+    let d1 = m.boundary.planes[e1]
+    if dot3(m.boundary.directions[e0], way) < 0.0 { d0 = neg3(d0) }
+    if dot3(m.boundary.directions[e1], way) < 0.0 { d1 = neg3(d1) }
+    let d0v0 = dot3(d0, v0)
+    let d0v1 = dot3(d0, v1)
+    let d1v0 = dot3(d1, v0)
+    let d1v1 = dot3(d1, v1)
+    let d0co = dot3(d0, co)
+    let a = d0v1 - d0v0 + d1v0 - d1v1
+    if a == 0.0 { return }
+    let b = 2.0 * d0v0 - d0v1 - d0co - d1v0 + dot3(d1, co)
+    let c = d0co - d0v0
+    let det = b * b - 4.0 * a * c
+    if !(det >= 0.0) { return }
+    let root = sqrtf(det)
+    for k in 0..2u64 {
+        if k == 1 && !(det > 0.0) { return }
+        // Blender starts at the larger root, and with a single one uses the formula of the smaller.
+        let sign: f32 = if k == 0 && det > 0.0 { 1.0 } else { -1.0 }
+        let x = (-b + sign * root) / (2.0 * a)
+        if x >= -1e-6 && x <= 1.0 + 1e-6 {
+            x = clampf(x, 0.0, 1.0)
+            constraint_better_hit(mut r, tri, co, lerp3(v0, v1, x), lerp3(m.vert_normals[e0], m.vert_normals[e1], x))
+        }
+    }
+}
+
+/// `mesh_corner_tris_target_project` over all triangles, or the nearest surface when none has it.
+priv fn constraint_nearest_project(m: ConstraintMesh, co: [f32; 3]) -> ConstraintHit {
+    let r = ConstraintHit { tri: -1, dist: std.f32.MAX, co: ZERO3, no: ZERO3 }
+    for i in 0..m.corner_tris.len() {
+        let t = constraint_tri_co(m, i)
+        let raw = constraint_closest_on_tri(co, t)
+        let d = lensq3(sub3(raw, co))
+        if d >= r.dist { continue }
+        let no: [[f32; 3]; 3] = [
+            m.vert_normals[constraint_tri_vert(m, i, 0)], m.vert_normals[constraint_tri_vert(m, i, 1)], m.vert_normals[constraint_tri_vert(m, i, 2)],
+        ]
+        if constraint_project_on_tri(t, no, co, raw, d) is .Some(hit) {
+            constraint_better_hit(mut r, i, co, hit.0, hit.1)
+        } else if !m.boundary.tri_open.is_empty() && m.boundary.tri_open[i] {
+            for e in constraint_tri_edges(m, i) {
+                if e >= 0 && m.boundary.edge_open[e.to_u64()] { constraint_project_on_edge(m, mut r, i, co, e.to_u64()) }
+            }
+        }
+    }
+    if r.tri < 0 { constraint_nearest_surface(m, co) } else { r }
+}
+
+/// `BLI_space_transform_apply_normal`
+priv fn constraint_to_mesh_normal(to_mesh: [[f32; 4]; 4], no: [f32; 3]) -> [f32; 3] { unit3(mul_dir(to_mesh, no)) }
+/// `BLI_space_transform_invert_normal`
+priv fn constraint_from_mesh_normal(to_mesh: [[f32; 4]; 4], no: [f32; 3]) -> [f32; 3] { unit3(mul_tm3_v3(m3(to_mesh), no)) }
+
+/// `BKE_shrinkwrap_compute_smooth_normal`. With `to_mesh`, the point and the result are in the
+/// space of the owner.
+priv fn constraint_smooth_normal(m: ConstraintMesh, to_mesh: Option<[[f32; 4]; 4]>, hit: ConstraintHit) -> [f32; 3] {
+    let tri = hit.tri.to_u64()
+    let face = m.tri_faces[tri].to_u64()
+    let no = m.face_normals[face]
+    // Blender 5.3 reads `sharp_face` the wrong way round here, and rigs look the way that makes them.
+    if m.sharp_faces.is_empty() || m.sharp_faces[face] {
+        let n: [[f32; 3]; 3] = [ZERO3, ZERO3, ZERO3]
+        for i in 0..3u64 {
+            n[i] = if m.corner_normals.is_empty() { m.vert_normals[constraint_tri_vert(m, tri, i)] } else {
+                m.corner_normals[m.corner_tris[tri][i].to_u64()]
+            }
+        }
+        let co = if to_mesh is .Some(t) { mul_point(t, hit.co) } else { hit.co }
+        no = constraint_tri_mix(n, constraint_tri_weights(constraint_tri_co(m, tri), co))
+        if to_mesh.is_none() { return unit3(no) }
+    }
+    if to_mesh is .Some(t) { constraint_from_mesh_normal(t, no) } else { no }
+}
+
+/// `shrinkwrap_snap_with_side`
+priv fn constraint_snap_side(point: [f32; 3], hit: ConstraintHit, goal: f32, side: f32, always: bool) -> [f32; 3] {
+    let delta = sub3(point, hit.co)
+    let dist = len3(delta)
+    if dist < FLT_EPSILON {
+        return if always || goal > 0.0 { madd3(hit.co, hit.no, goal * side) } else { hit.co }
+    }
+    let own: f32 = if dot3(delta, hit.no) < 0.0 { -1.0 } else { 1.0 }
+    let s = if side == 0.0 { own } else { side }
+    if !(always || own * dist * s < goal) { return point }
+    delta = scale3(delta, own / dist)
+    let small = (absf(goal) + sum_abs3(hit.co)) * 1e-4
+    if dist < small { delta = lerp3(hit.no, delta, dist / small) }
+    madd3(hit.co, delta, goal * s)
+}
+
+/// `BKE_shrinkwrap_snap_point_to_surface`
+priv fn constraint_snap(
+    m: ConstraintMesh, to_mesh: Option<[[f32; 4]; 4]>, mode: ShrinkwrapMode, hit: ConstraintHit, goal: f32, point: [f32; 3],
+) -> [f32; 3] {
+    match mode {
+        .OnSurface => if goal != 0.0 { constraint_snap_side(point, hit, goal, 0.0, true) } else { hit.co },
+        .Inside => constraint_snap_side(point, hit, goal, -1.0, false),
+        .Outside => constraint_snap_side(point, hit, goal, 1.0, false),
+        .OutsideSurface => if goal != 0.0 { constraint_snap_side(point, hit, goal, 1.0, true) } else { hit.co },
+        .AboveSurface => if goal != 0.0 { madd3(hit.co, constraint_smooth_normal(m, to_mesh, hit), goal) } else { hit.co },
+    }
+}
+
+/// `BKE_shrinkwrap_project_normal`: the ray from the origin of the owner along `way`. Keeps `hit`
+/// unless it finds a nearer one; the distance is in the space of the mesh.
+priv fn constraint_project(
+    m: ConstraintMesh, to_mesh: [[f32; 4]; 4], from_mesh: [[f32; 4]; 4], cull: ShrinkwrapCull, way: [f32; 3], mut hit: ConstraintHit,
+) {
+    let new = constraint_ray_cast(m, mul_point(to_mesh, ZERO3), constraint_to_mesh_normal(to_mesh, way), hit.dist)
+    if new.tri < 0 { return }
+    new.no = constraint_from_mesh_normal(to_mesh, new.no)
+    let d = dot3(way, new.no)
+    match cull {
+        .Off => {},
+        .Front => { if d <= 0.0 { return } },
+        .Back => { if d >= 0.0 { return } },
+    }
+    new.co = mul_point(from_mesh, new.co)
+    hit = new
+}
+
+/// `shrinkwrap_get_tarmat` and `shrinkwrap_evaluate`. `m` is the owner in the space of the
+/// constraint; `mesh_world` places the mesh. `owner` and `spaces` turn the projection axis into
+/// `project_axis_space`.
+pub fn shrinkwrap_constraint(
+    c: ShrinkwrapConstraint, m: [[f32; 4]; 4], mesh: ConstraintMesh, mesh_world: [[f32; 4]; 4], owner: ConstraintTarget,
+    spaces: ConstraintSpaces,
+) -> [[f32; 4]; 4] {
+    if mesh.positions.is_empty() || (mesh.corner_tris.is_empty() && c.shrinkwrap_type != ShrinkwrapType.NearestVertex) { return m }
+    let to_mesh = mul_m4(invert_m4(mesh_world), m)
+    let from_mesh = invert_m4(to_mesh)
+    let co = ZERO3
+    let normal: Option<[f32; 3]> = .None
+    if c.shrinkwrap_type == ShrinkwrapType.Project {
+        let axis = constraint_convert_space(owner, spaces, UNIT_M4, .Local, c.project_axis_space, true)
+        let n = normalize3(mul_dir(invert_m4(axis), constraint_direction_vector(c.project_axis)))
+        if n.1 < FLT_EPSILON { return m }
+        let limit = if c.project_limit == 0.0 { std.f32.MAX / 2.0 } else { c.project_limit }
+        let hit = ConstraintHit { tri: -1, dist: limit, co: ZERO3, no: ZERO3 }
+        constraint_project(mesh, to_mesh, from_mesh, c.cull_face, n.0, mut hit)
+        if c.use_project_opposite {
+            let cull = c.cull_face
+            if c.use_invert_cull {
+                cull = match cull {
+                    .Off => .Off,
+                    .Front => .Back,
+                    .Back => .Front,
+                }
+            }
+            constraint_project(mesh, to_mesh, from_mesh, cull, neg3(n.0), mut hit)
+        }
+        if hit.tri < 0 { return m }
+        if c.use_track_normal { normal = .Some(constraint_smooth_normal(mesh, .Some(to_mesh), hit)) }
+        co = constraint_snap(mesh, .Some(to_mesh), c.wrap_mode, hit, c.distance, co)
+    } else {
+        co = mul_point(to_mesh, co)
+        if c.shrinkwrap_type == ShrinkwrapType.NearestVertex {
+            let best: u64 = 0
+            for i in 1..mesh.positions.len() {
+                if lensq3(sub3(co, mesh.positions[i])) < lensq3(sub3(co, mesh.positions[best])) { best = i }
+            }
+            let dist = dist3(co, mesh.positions[best])
+            if dist != 0.0 { co = lerp3(co, mesh.positions[best], (dist - c.distance) / dist) }
+        } else {
+            let hit = if c.shrinkwrap_type == ShrinkwrapType.TargetProject { constraint_nearest_project(mesh, co) } else {
+                constraint_nearest_surface(mesh, co)
+            }
+            if hit.tri < 0 { return m }
+            if c.use_track_normal { normal = .Some(constraint_from_mesh_normal(to_mesh, constraint_smooth_normal(mesh, .None, hit))) }
+            co = constraint_snap(mesh, .None, c.wrap_mode, hit, c.distance, co)
+        }
+        co = mul_point(from_mesh, co)
+    }
+    let r = m
+    set_col(mut r, 3, mul_point(m, co))
+    if normal is .Some(n) { constraint_damped_turn(r, mul_dir(m, n), c.track_axis) } else { r }
+}

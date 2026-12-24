@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The stack: runs the constraints of an object or a bone one after the other, each in its own
+//! space, and blends each result in by its influence.
+//! Ported from `BKE_constraints_solve`, `BKE_constraints_make_evalob`,
+//! `BKE_constraints_clear_evalob` and the "apply" functions of blenkernel `constraint.cc`, with
+//! `BKE_object_apply_mat4_ex` (`object.cc`) and `BKE_pchan_apply_mat4` (`armature.cc`).
+namespace anim
+
+/// What a constraint reads that is not a transform. Each type takes the one named after it.
+@derive(Eq)
+pub enum ConstraintData {
+    None,
+    /// Clamp To and Follow Path; the target is the curve object.
+    Path(ConstraintPath),
+    /// Shrinkwrap; the target is the mesh object.
+    Mesh(ConstraintMesh),
+    /// Action: the transformation the action gives at `action_constraint_time`. Geometry Attribute:
+    /// the attribute, from `attribute_vector_matrix` and the like. Camera Solver: the solved camera.
+    /// Object Solver: the solved object, with the camera as the target. Transform Cache: the matrix
+    /// in the file, before the parent of the owner.
+    Matrix([[f32; 4]; 4]),
+    /// Follow Track
+    Track(ConstraintTrack),
+}
+
+/// Everything a constraint reads. Without a target, one that needs it does nothing.
+@derive(Eq)
+pub struct ConstraintInput {
+    /// One, or for the Armature constraint any number.
+    targets: Vec<ConstraintTarget> = [],
+    /// The object, bone or vertex group of the custom space: `space_object`.
+    space: Option<ConstraintTarget> = .None,
+    data: ConstraintData = .None,
+}
+
+@derive(Eq, Show)
+pub struct ConstraintResult {
+    /// In the world, or for a bone in armature space.
+    matrix: [[f32; 4]; 4],
+    /// `constinv`: undoes what the constraints did.
+    inverse: [[f32; 4]; 4],
+}
+
+/// What an evaluation leaves in the settings for the next one.
+@derive(Copy)
+enum ConstraintLearned { None, Inverse([[f32; 4]; 4]), Length(f32) }
+
+struct ConstraintStep {
+    matrix: [[f32; 4]; 4],
+    /// `CONSTRAINT_SPACEONCE`: the matrix is in the world already.
+    in_world: bool = false,
+    learned: ConstraintLearned = .None,
+}
+
+/// `BKE_constraint_has_influence`
+pub fn constraint_has_influence(c: Constraint) -> bool {
+    if c.mute || c.influence == 0.0 { return false }
+    if !c.invalid { return true }
+    c.kind is .Kinematic(k) && (k.auto_ik || k.temporary)
+}
+
+/// The owner in the world, before its constraints.
+pub fn constraint_owner_matrix(owner: ConstraintTarget) -> [[f32; 4]; 4] {
+    if owner.bone is .Some(b) { mul_m4(owner.object.world, b.pose_mat) } else { owner.object.world }
+}
+
+/// `BKE_constraints_solve`: the owner in the world after its constraints. `inputs` has one for each
+/// constraint. IK and Spline IK do nothing here. Child Of, Limit Distance, Stretch To and Object
+/// Solver may write into their settings what they learn the first time.
+pub fn solve_constraints(mut stack: [Constraint], inputs: [ConstraintInput], owner: ConstraintTarget) -> [[f32; 4]; 4] {
+    solve_constraints_from(mut stack, inputs, owner, constraint_owner_matrix(owner))
+}
+/// The same, for an owner that is at `start` in the world.
+pub fn solve_constraints_from(
+    mut stack: [Constraint], inputs: [ConstraintInput], owner: ConstraintTarget, start: [[f32; 4]; 4],
+) -> [[f32; 4]; 4] {
+    let m = start
+    for i in 0..stack.len() {
+        if !constraint_has_influence(stack[i]) { continue }
+        if stack[i].kind is .Kinematic(_) | .SplineIk(_) { continue }
+        let spaces = constraint_spaces(stack[i], inputs[i], owner)
+        let space = stack[i].owner_space
+        let own = constraint_convert_space(owner, spaces, m, .World, space, false)
+        let step = constraint_step(stack[i], inputs[i], owner, spaces, own)
+        constraint_learn(mut stack[i], step.learned)
+        let r = if step.in_world { step.matrix } else { constraint_convert_space(owner, spaces, step.matrix, space, .World, false) }
+        m = if stack[i].influence < 1.0 { lerp_m4(m, r, stack[i].influence) } else { r }
+    }
+    m
+}
+
+/// `BKE_constraint_custom_object_space_init`
+priv fn constraint_spaces(c: Constraint, input: ConstraintInput, owner: ConstraintTarget) -> ConstraintSpaces {
+    let custom = UNIT_M4
+    if c.owner_space == ConstraintSpace.Custom || c.target_space == ConstraintSpace.Custom {
+        if input.space is .Some(s) { custom = constraint_target_matrix(s, ConstraintSpaces {}, .World, 0.0, .Straight) }
+    }
+    ConstraintSpaces { custom, owner_arm_mat: if owner.bone is .Some(b) { .Some(b.arm_mat) } else { .None } }
+}
+
+/// Where the target of a constraint is, in its target space. The document needs it to sample an
+/// action: `action_constraint_time`.
+pub fn constraint_input_matrix(c: Constraint, input: ConstraintInput, owner: ConstraintTarget) -> [[f32; 4]; 4] {
+    if input.targets.is_empty() { return UNIT_M4 }
+    constraint_first_target(c, input, constraint_spaces(c, input, owner))
+}
+priv fn constraint_first_target(c: Constraint, input: ConstraintInput, spaces: ConstraintSpaces) -> [[f32; 4]; 4] {
+    let shape: ConstraintBboneShape = if !c.use_bbone_shape { .Straight } else if c.kind is .CopyTransforms(_) { .Full } else { .Location }
+    constraint_target_matrix(input.targets[0], spaces, c.target_space, c.head_tail, shape)
+}
+
+/// One `evaluate_constraint`, with `m` the owner in the owner space.
+priv fn constraint_step(
+    c: Constraint, input: ConstraintInput, owner: ConstraintTarget, spaces: ConstraintSpaces, m: [[f32; 4]; 4],
+) -> ConstraintStep {
+    let order = constraint_euler_order(if owner.bone is .Some(b) { b.rotmode } else { owner.object.rotmode })
+    let has_target = !input.targets.is_empty()
+    match c.kind {
+        .LimitLocation(k) => return ConstraintStep { matrix: limit_location_constraint(k, m) },
+        .LimitRotation(k) => return ConstraintStep { matrix: limit_rotation_constraint(k, m, order) },
+        .LimitScale(k) => return ConstraintStep { matrix: limit_scale_constraint(k, m) },
+        .MaintainVolume(k) => return ConstraintStep { matrix: maintain_volume_constraint(k, m) },
+        .Pivot(k) => {
+            let target: Option<[[f32; 4]; 4]> = if has_target { .Some(constraint_first_target(c, input, spaces)) } else { .None }
+            return ConstraintStep { matrix: pivot_constraint(k, m, target, order) }
+        },
+        .Action(k) => {
+            if !has_target && !k.use_eval_time { return ConstraintStep { matrix: m } }
+            return ConstraintStep { matrix: action_constraint(k, m, if input.data is .Matrix(sampled) { sampled } else { UNIT_M4 }) }
+        },
+        .CameraSolver(_) => {
+            if input.data is .Matrix(solved) { return ConstraintStep { matrix: camera_solver_constraint(m, solved) } }
+            return ConstraintStep { matrix: m }
+        },
+        .FollowTrack(k) => {
+            if input.data is .Track(t) { return ConstraintStep { matrix: follow_track_constraint(k, m, t) } }
+            return ConstraintStep { matrix: m }
+        },
+        .TransformCache(_) => {
+            let .Matrix(local) = input.data else { return ConstraintStep { matrix: m } }
+            return ConstraintStep { matrix: if owner.object.parent is .Some(p) { mul_m4(p, local) } else { local } }
+        },
+        .Kinematic(_) | .SplineIk(_) => return ConstraintStep { matrix: m },
+        _ => {},
+    }
+    if !has_target { return ConstraintStep { matrix: m } }
+    let world = input.targets[0].object.world
+    let r = m
+    match c.kind {
+        .Armature(k) => {
+            let rest: Option<[f32; 3]> = if owner.bone is .Some(b) { .Some(mul_point(owner.object.world, b.arm_head)) } else { .None }
+            r = armature_constraint(k, m, input.targets, rest)
+        },
+        .FollowPath(k) => { if input.data is .Path(p) { r = follow_path_constraint(k, m, follow_path_target(k, p, world)) } },
+        .ClampTo(k) => { if input.data is .Path(p) { r = clamp_to_constraint(k, m, p, world) } },
+        .Shrinkwrap(k) => { if input.data is .Mesh(mesh) { r = shrinkwrap_constraint(k, m, mesh, world, owner, spaces) } },
+        .GeometryAttribute(k) => {
+            r = geometry_attribute_constraint(k, m, if input.data is .Matrix(value) { value } else { UNIT_M4 }, world)
+        },
+        .ObjectSolver(k) => {
+            let .Matrix(solved) = input.data else { return ConstraintStep { matrix: m } }
+            let s = object_solver_constraint(k, m, solved, world)
+            return ConstraintStep { matrix: s.0, learned: if s.1 is .Some(inverse) { .Inverse(inverse) } else { .None } }
+        },
+        _ => { return constraint_step_target(c, input.targets[0], owner, m, constraint_first_target(c, input, spaces), order) },
+    }
+    ConstraintStep { matrix: r }
+}
+
+/// The types that only look at the matrix of one target.
+priv fn constraint_step_target(
+    c: Constraint, from: ConstraintTarget, owner: ConstraintTarget, m: [[f32; 4]; 4], target: [[f32; 4]; 4], order: i16,
+) -> ConstraintStep {
+    match c.kind {
+        .ChildOf(k) => {
+            let target_order = if from.vertex_group.is_some() { ROT_XYZ } else if from.bone is .Some(b) { b.rotmode } else { from.object.rotmode }
+            let world: Option<[[f32; 4]; 4]> = if owner.bone.is_some() { .Some(owner.object.world) } else { .None }
+            let s = child_of_constraint(k, m, target, order, target_order, world)
+            ConstraintStep { matrix: s.0, in_world: true, learned: if s.1 is .Some(inverse) { .Inverse(inverse) } else { .None } }
+        },
+        .LimitDistance(k) => {
+            let s = limit_distance_constraint(k, m, target)
+            ConstraintStep { matrix: s.0, learned: if s.1 is .Some(length) { .Length(length) } else { .None } }
+        },
+        .StretchTo(k) => {
+            let s = stretch_to_constraint(k, m, target)
+            ConstraintStep { matrix: s.0, learned: if s.1 is .Some(length) { .Length(length) } else { .None } }
+        },
+        .CopyLocation(k) => ConstraintStep { matrix: copy_location_constraint(k, m, target) },
+        .CopyRotation(k) => ConstraintStep { matrix: copy_rotation_constraint(k, m, target, order) },
+        .CopyScale(k) => ConstraintStep { matrix: copy_scale_constraint(k, m, target) },
+        .CopyTransforms(k) => ConstraintStep { matrix: copy_transforms_constraint(k, m, target) },
+        .Transformation(k) => ConstraintStep { matrix: transformation_constraint(k, m, target, order) },
+        .DampedTrack(k) => ConstraintStep { matrix: damped_track_constraint(k, m, target) },
+        .LockedTrack(k) => ConstraintStep { matrix: locked_track_constraint(k, m, target) },
+        .TrackTo(k) => ConstraintStep { matrix: track_to_constraint(k, m, target) },
+        .Floor(k) => ConstraintStep { matrix: floor_constraint(k, m, target) },
+        _ => ConstraintStep { matrix: m },
+    }
+}
+
+priv fn constraint_learn(mut c: Constraint, learned: ConstraintLearned) {
+    match learned {
+        .None => {},
+        .Inverse(inverse) => {
+            if c.kind is .ChildOf(k) { c.kind = .ChildOf(ChildOfConstraint { inverse, set_inverse_pending: false, ..k.clone() }) }
+            if c.kind is .ObjectSolver(k) {
+                c.kind = .ObjectSolver(ObjectSolverConstraint { inverse, set_inverse_pending: false, ..k.clone() })
+            }
+        },
+        .Length(length) => {
+            if c.kind is .LimitDistance(k) { c.kind = .LimitDistance(LimitDistanceConstraint { distance: length, ..k }) }
+            if c.kind is .StretchTo(k) { c.kind = .StretchTo(StretchToConstraint { rest_length: length, ..k }) }
+        },
+    }
+}
+
+/// The constraints of an object, as `object_where_is_calc_ex` runs them.
+pub fn solve_object_constraints(mut stack: [Constraint], inputs: [ConstraintInput], owner: ConstraintTarget) -> ConstraintResult {
+    let start = owner.object.world
+    let m = solve_constraints_from(mut stack, inputs, owner, start)
+    ConstraintResult { matrix: m, inverse: invert_m4(mul_m4(m, invert_m4(start))) }
+}
+/// The constraints of a bone, as `BKE_pose_where_is_bone` runs them: the result is a `pose_mat`, and
+/// a connected bone stays at the tail of its parent.
+pub fn solve_bone_constraints(mut stack: [Constraint], inputs: [ConstraintInput], owner: ConstraintTarget) -> ConstraintResult {
+    let start = constraint_owner_matrix(owner)
+    let m = solve_constraints_from(mut stack, inputs, owner, start)
+    let pose = mul_m4(invert_m4(owner.object.world), m)
+    if owner.bone is .Some(b) && b.connected { set_col(mut pose, 3, col(b.pose_mat, 3)) }
+    ConstraintResult { matrix: pose, inverse: invert_m4(mul_m4(m, invert_m4(start))) }
+}
+
+/// Location, rotation and scale, with the rotation in all the forms an object or a bone keeps it.
+/// Only the one `rotmode` names is in use.
+@derive(Eq, Show)
+pub struct ConstraintChannels {
+    loc: [f32; 3] = [0.0, 0.0, 0.0],
+    scale: [f32; 3] = [1.0, 1.0, 1.0],
+    quat: [f32; 4] = [1.0, 0.0, 0.0, 0.0],
+    eul: [f32; 3] = [0.0, 0.0, 0.0],
+    rot_axis: [f32; 3] = [0.0, 1.0, 0.0],
+    rot_angle: f32 = 0.0,
+}
+
+/// `BKE_object_apply_mat4_ex`: the channels that put an object at `world` without its constraints,
+/// for Apply Visual Transform and baking. `old` has the channels it had, `delta` its delta
+/// transform. `compatible` keeps an Euler near the old one.
+pub fn visual_object_channels(
+    world: [[f32; 4]; 4], object: ConstraintObject, old: ConstraintChannels, delta: ConstraintChannels, compatible: bool,
+) -> ConstraintChannels {
+    let local = if object.parent is .Some(p) { mul_m4(invert_m4(p), world) } else { world }
+    let rs = rot_size(m3(local))
+    let r = old.clone()
+    r.loc = sub3(col(local, 3), delta.loc)
+    r.scale = rs.1
+    for i in 0..3u64 { if delta.scale[i] != 0.0 { r.scale[i] /= delta.scale[i] } }
+    let q = unit_m3_to_qt(rs.0)
+    if object.rotmode == ROT_QUATERNION {
+        r.quat = mul_qt(conj_qt(unit_qt(delta.quat)), q)
+    } else if object.rotmode == ROT_AXIS_ANGLE {
+        let a = qt_to_axis_angle(mul_qt(conj_qt(axis_angle_to_qt(delta.rot_axis, delta.rot_angle)), q))
+        r.rot_axis = a.0
+        r.rot_angle = a.1
+    } else {
+        q = mul_qt(conj_qt(euler_to_qt(delta.eul, object.rotmode)), q)
+        r.eul = if compatible { m3_to_compatible_euler(qt_to_m3(q), old.eul, object.rotmode) } else { qt_to_euler(q, object.rotmode) }
+    }
+    r
+}
+
+/// `BKE_armature_mat_pose_to_bone` with `BKE_pchan_apply_mat4`: the channels that put a bone at
+/// `pose_mat` without its constraints.
+pub fn visual_bone_channels(pose_mat: [[f32; 4]; 4], bone: ConstraintBone, old: ConstraintChannels, compatible: bool) -> ConstraintChannels {
+    let local = constraint_pose_to_bone(bone, pose_mat)
+    let rs = rot_size(m3(local))
+    let r = old.clone()
+    r.loc = col(local, 3)
+    r.scale = rs.1
+    if bone.rotmode == ROT_QUATERNION {
+        r.quat = unit_m3_to_qt(rs.0)
+    } else if bone.rotmode == ROT_AXIS_ANGLE {
+        let a = qt_to_axis_angle(unit_m3_to_qt(rs.0))
+        r.rot_axis = a.0
+        r.rot_angle = a.1
+    } else {
+        r.eul = if compatible { unit_m3_to_compatible_euler(rs.0, old.eul, bone.rotmode) } else { unit_m3_to_euler(rs.0, bone.rotmode) }
+    }
+    r
+}
+
+/// `BKE_constraint_apply_for_object` and `BKE_constraint_apply_for_pose`: the owner with only the
+/// constraint at `index`, from where it is with all of them. `result` is what the whole stack gave.
+pub fn apply_constraint(
+    mut stack: [Constraint], inputs: [ConstraintInput], index: u64, owner: ConstraintTarget, result: ConstraintResult,
+) -> [[f32; 4]; 4] {
+    let now = if owner.bone.is_some() { mul_m4(owner.object.world, result.matrix) } else { result.matrix }
+    let start = mul_m4(result.inverse, now)
+    let only: Vec<Constraint> = [stack[index].clone()]
+    let m = solve_constraints_from(mut only, inputs[index..index + 1], owner, start)
+    if owner.bone is .Some(b) {
+        let pose = mul_m4(invert_m4(owner.object.world), m)
+        if b.connected { set_col(mut pose, 3, col(result.matrix, 3)) }
+        return pose
+    }
+    m
+}
