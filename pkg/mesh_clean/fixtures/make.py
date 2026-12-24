@@ -417,20 +417,25 @@ def extra(names, share=1.0, alone=None):
     return props
 
 
-BENT, FREE, TURNED = ("./fixtures/%s.json" % n for n in ("bent", "free", "turned"))
+BENT, FREE, TURNED, EVEN, LEVEL = ("./fixtures/%s.json" % n for n in ("bent", "free", "turned", "even", "level"))
 NORMALS = ["custom_normal", "sharp_edge", "sharp_face", "__mod_weightednormals_faceweight"]
 
 
 def normals_files(rng):
     """bent.json is the mesh with marks and custom normals, free.json has them as vectors, and turned.json
-    is a torus with a hole and custom normals where some faces look the wrong way."""
+    is a torus with a hole and custom normals where some faces look the wrong way. In even.json and level.json, otherwise like bent.json and turned.json,
+    the corners of a vertex agree, as they do in a mesh that edit mode has seen before."""
     def write(name, m):
         with open(path(name), "w", encoding="utf-8", newline="\n") as f:
             json.dump(m, f, separators=(",", ":"))
             f.write("\n")
 
-    def custom(m):
+    def custom(m, agree=False):
         # Most are near the normal the corner has by itself.
+        if agree:
+            pairs = [[rng.randint(0, 9000), rng.randint(-32767, 32767)] for _ in range(len(m["positions"]) // 3)]
+            m["attributes"]["custom_normal"]["data"] = [x for v in m["corner_verts"] for x in pairs[v]]
+            return
         data = [rng.randint(-32767, 32767) if rng.random() < 0.3 else rng.randint(0, 9000) for _ in range(2 * len(m["corner_verts"]))]
         m["attributes"]["custom_normal"] = {"domain": "corner", "size": 2, "type": "INT16_2D", "data": data}
 
@@ -441,6 +446,10 @@ def normals_files(rng):
     write(BENT, m)
     m["attributes"]["custom_normal"] = {"domain": "point", "size": 3, "type": "FLOAT_VECTOR", "data": [round(rng.uniform(-1, 1), 4) for _ in m["positions"]]}
     write(FREE, m)
+    with open(path(BENT), encoding="utf-8") as f:
+        m = json.load(f)
+    custom(m, True)
+    write(EVEN, m)
     with open(path("fixture:torus"), encoding="utf-8") as f:
         m = json.load(f)
     m = {k: m[k] for k in ("positions", "edges", "face_offsets", "corner_verts", "corner_edges")}
@@ -451,6 +460,8 @@ def normals_files(rng):
             m["corner_edges"][a:b] = m["corner_edges"][a:b][::-1]
     custom(m)
     write(TURNED, m)
+    custom(m, True)
+    write(LEVEL, m)
 
 
 def corner_of(rng, case):
@@ -483,6 +494,35 @@ def with_faces(props):
         case["select"] = {k: some(rng, size[k], 30) if k == "faces" else [] for k in case["select"]}
         return props(rng, case, size)
     return inner
+
+
+def edges_apart(rng, case, size):
+    """Not at vertices: with custom normals Blender opens many that are not selected too."""
+    case["select"] = {k: some(rng, size[k]) if k == next(iter(case["select"])) else [] for k in case["select"]}
+    return {"type": "EDGE"}
+
+
+def across(rng, case, _):
+    """Two corners of a face that are not neighbours, or one each of two faces at an edge."""
+    with open(path(case["mesh"]), encoding="utf-8") as f:
+        m = json.load(f)
+    ends = m["face_offsets"]
+    faces = [m["corner_verts"][a:b] for a, b in zip(ends, ends[1:])]
+    case.pop("hide", None)
+    while True:
+        a = rng.choice(faces)
+        b = rng.choice([f for f in faces if len(set(f) & set(a)) == 2] or [a])
+        one, two = [v for v in a if v not in b], [v for v in b if v not in a]
+        if rng.random() < 0.5 and len(a) > 3:
+            i = rng.randrange(len(a))
+            pair = [a[i], a[(i + 2) % len(a)]]
+        elif one and two:
+            pair = [rng.choice(one), rng.choice(two)]
+        else:
+            continue
+        case["select"]["verts"] = sorted(pair)
+        case["may_cancel"] = True
+        return {}
 
 
 def averaged(rng, *_):
@@ -555,6 +595,18 @@ if __name__ == "__main__":
     make("normals_faces", 54, 60, WITH, [F, ("edges", "faces")], with_faces(lambda rng, *_: {"keep_sharp": rng.random() < 0.5}), NORMALS)
     make("normals_smooth", 55, 60, [*WITH, FREE], MODES, on_corners(lambda rng, *_: {"factor": round(rng.random(), 3)}), NORMALS)
     make("strength", 56, 40, WITH, [F, ("edges", "faces")], with_faces(strength), NORMALS)
+    KEEP = [EVEN, EVEN, LEVEL]
+    make("keep_delete", 57, 80, KEEP, [V, E, F], erase, NORMALS)
+    make("keep_verts", 58, 60, KEEP, [V], melt, NORMALS)
+    make("keep_edges", 59, 80, KEEP, [E], melt, NORMALS)
+    make("keep_faces", 60, 50, KEEP, [F], melt, NORMALS)
+    make("keep_mode", 61, 40, KEEP, [V, E, F], melt_mode, NORMALS)
+    make("keep_collapse", 62, 40, KEEP, [V, E, F], fold, NORMALS)
+    make("keep_merge", 63, 80, KEEP, [V, V, E, F], join, NORMALS)
+    make("keep_doubles", 64, 80, KEEP, [V, V, E, F], lambda rng, case, size: {**doubles(rng, case, size), "use_sharp_edge_from_normals": rng.random() < 0.6}, NORMALS)
+    make("keep_split", 65, 60, KEEP, [E, F, ("edges", "faces")], edges_apart, NORMALS)
+    make("keep_limited", 66, 80, KEEP, [V, E, F, ("edges", "faces")], limited, NORMALS)
+    make("keep_connect", 67, 80, KEEP, [V, ("verts", "edges")], across, NORMALS)
     with_layers("layer_add", 29, 90, new_layer)
     with_layers("layer_remove", 30, 80, nothing)
     with_layers("layer_convert", 31, 160, converted, edit=0)
