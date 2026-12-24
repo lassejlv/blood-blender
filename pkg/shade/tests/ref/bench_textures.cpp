@@ -177,4 +177,76 @@ int main(int argc, char **argv)
   bench_voronoi("voronoi_chebychev_3d", {3, NODE_VORONOI_F1, NODE_VORONOI_CHEBYCHEV});
   bench_voronoi("voronoi_minkowski_3d", {3, NODE_VORONOI_F1, NODE_VORONOI_MINKOWSKI});
   bench_voronoi("voronoi_fractal_3d", {.detail = 2.5f, .normalize = true});
+
+  SVMNodeTexWave wave = {};
+  wave.scale = in(5.0f);
+  wave.detail = in(2.0f);
+  wave.dscale = in(1.0f);
+  wave.droughness = in(0.5f);
+  wave.distortion = wave.phase = in(0.0f);
+  wave.fac_offset = OUT;
+  wave.color_offset = OUT + 1;
+  bench_node("wave_bands", wave, 4, svm_node_tex_wave);
+  wave.wave_type = NODE_WAVE_RINGS;
+  wave.rings_direction = NODE_WAVE_RINGS_DIRECTION_SPHERICAL;
+  wave.distortion = in(2.0f);
+  bench_node("wave_distorted", wave, 4, svm_node_tex_wave);
+
+  SVMNodeTexMagic magic = {in(5.0f), in(1.0f), 5, 0, OUT + 1, OUT};
+  bench_node("magic", magic, 4, svm_node_tex_magic);
+
+  SVMNodeTexBrick brick = {};
+  brick.color1 = in(0.8f, 0.8f, 0.8f);
+  brick.color2 = in(0.2f, 0.2f, 0.2f);
+  brick.mortar = in(0.0f, 0.0f, 0.0f);
+  brick.scale = in(5.0f);
+  brick.mortar_size = in(0.02f);
+  brick.mortar_smooth = in(0.1f);
+  brick.bias = in(0.0f);
+  brick.brick_width = in(0.5f);
+  brick.row_height = in(0.25f);
+  brick.offset_amount = 0.5f;
+  brick.squash_amount = 1.0f;
+  brick.offset_frequency = brick.squash_frequency = 2;
+  brick.fac_offset = OUT;
+  brick.color_offset = OUT + 1;
+  bench_node("brick", brick, 4, svm_node_tex_brick);
+
+  SVMNodeTexChecker checker = {brick.color1, brick.color2, in(5.0f), 0, OUT + 1, OUT};
+  bench_node("checker", checker, 4, svm_node_tex_checker);
+
+  SVMNodeTexGradient gradient = {NODE_BLEND_RADIAL, 0, OUT, OUT + 1};
+  bench_node("gradient_radial", gradient, 4, svm_node_tex_gradient);
+  gradient.gradient_type = NODE_BLEND_SPHERICAL;
+  bench_node("gradient_spherical", gradient, 4, svm_node_tex_gradient);
+
+  SVMNodeTexGabor gabor = {};
+  gabor.orientation_3d = in(M_SQRT2_F, M_SQRT2_F, 0.0f);
+  gabor.scale = in(5.0f);
+  gabor.frequency = in(2.0f);
+  gabor.anisotropy = in(1.0f);
+  gabor.orientation_2d = in(M_PI_4_F);
+  gabor.value_offset = OUT;
+  gabor.phase_offset = OUT + 1;
+  gabor.intensity_offset = OUT + 2;
+  bench_node("gabor_2d", gabor, 3, svm_node_tex_gabor);
+  gabor.gabor_type = NODE_GABOR_TYPE_3D;
+  bench_node("gabor_3d", gabor, 3, svm_node_tex_gabor);
+  gabor.anisotropy = in(0.0f);
+  bench_node("gabor_3d_isotropic", gabor, 3, svm_node_tex_gabor);
+
+  SVMNodeRadialTiling radial = {};
+  radial.vector = {{SVM_INPUT_STACK_OFFSET_MASK | 0}};
+  radial.r_gon_sides = in(5.0f);
+  radial.r_gon_roundness = in(0.0f);
+  radial.normalize_r_gon_parameter = true;
+  radial.segment_coordinates_offset = OUT;
+  radial.segment_id_offset = OUT + 3;
+  radial.max_unit_parameter_offset = OUT + 4;
+  radial.x_axis_A_angle_bisector_offset = OUT + 5;
+  bench_node("radial_regular", radial, 6, svm_node_radial_tiling<~uint64_t(0)>);
+  radial.r_gon_roundness = in(0.3f);
+  bench_node("radial_rounded", radial, 6, svm_node_radial_tiling<~uint64_t(0)>);
+  radial.r_gon_sides = in(5.4f);
+  bench_node("radial_irregular", radial, 6, svm_node_radial_tiling<~uint64_t(0)>);
 }
