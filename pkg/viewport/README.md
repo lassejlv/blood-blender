@@ -48,6 +48,14 @@ The Linux driver uses wgpu-native 29 over Vulkan. Run the included GPU tests
 with `VIEWPORT_GPU_TEST=1 BLOOD_CC=clang-19 blood test pkg/viewport` on a
 machine with the driver installed. Pure tests do not require a display.
 
+On macOS `Renderer.open()` uses the system default Metal device, just like
+the UI. The window can present `r.texture()` without lending a command queue;
+the renderer waits for the texture's last writer before handing it over.
+After editing WGSL, run `cargo run --locked --manifest-path pkg/viewport/tools/metal/Cargo.toml`
+to refresh the checked-in MSL. This is a build-time Naga adapter, not a runtime
+dependency: it preserves explicit binding indices and emits the ordered table
+of storage-buffer sizes used by Metal's bounds checks.
+
 ## Picking
 
 `Picker.new(scene, view, .Edge).pick(.Click(point))` returns zero or one
