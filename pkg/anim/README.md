@@ -27,6 +27,8 @@ Matrices are `[[f32; 4]; 4]`, `m[column][row]`: the bytes of `float[4][4]` in Bl
 | `deform.blood`, `dualquat.blood` | blenkernel `armature_deform.cc`, dual quaternions in blenlib |
 | `shapekey.blood` | blenkernel `key.cc` |
 | `heat.blood`, `heat_cage.blood`, `heat_solver.blood` | editors `meshlaplacian.cc`, `armature_skinning.cc`, `MOD_meshdeform.cc`; the solver stands in for Eigen's SparseLU |
+| `constraint.blood`, `constraint_solve.blood`, `constraint_space.blood`, `constraint_eval.blood` | blenkernel `constraint.cc`, makesdna `DNA_constraint_types.h` |
+| `constraint_path.blood`, `constraint_shrinkwrap.blood`, `constraint_track.blood` | what those constraints use of blenkernel `anim_path.cc`, `shrinkwrap.cc`, `tracking.cc` |
 
 ## F-curves
 
@@ -88,7 +90,7 @@ A rig is a `[Bone]` and a `[PoseChannel]` with the same indices, parents before 
 anim.bones_from_edit(mut bones)            // from arm_head, arm_tail and arm_roll
 let channels = anim.pose_channels(bones)
 anim.pose_evaluate(bones, mut channels)
-let d = anim.armature_deform_new(bones, channels, caches, group_names, target, armature, anim.DeformOptions {})
+let d = anim.armature_deform_new(bones, channels, caches, group_names, armature_to_world, target_to_world, anim.DeformOptions {})
 anim.armature_deform(d, groups, [], mut co)
 ```
 
@@ -108,6 +110,27 @@ Two places differ from Blender on purpose. A part of a mesh that no bone can see
 
 `blood build anim.timing.main` and `tools/armature_timing.py` time the same rigs here and in Blender.
 
+## Constraints
+
+All 29 types. A constraint is plain settings; what it reads comes in beside it as matrices, paths and meshes.
+
+```blood
+let c = anim.new_constraint(.CopyLocation(anim.CopyLocationConstraint {}), false)
+c.influence = 0.5
+let input = anim.ConstraintInput { targets: [anim.ConstraintTarget { object: anim.ConstraintObject { world } }] }
+let stack = [c]
+let r = anim.solve_object_constraints(mut stack, [input], owner)   // r.matrix, r.inverse
+```
+
+| Function | What it does |
+|---|---|
+| `new_constraint`, `constraint_kinds` | constraints with Blender's defaults |
+| `solve_object_constraints`, `solve_bone_constraints` | a whole stack; IK and Spline IK are left to their solvers |
+| `apply_constraint`, `visual_object_channels`, `visual_bone_channels` | Apply Constraint and Apply Visual Transform |
+| `constraint_bone`, `constraint_path`, `constraint_mesh_prepare`, `constraint_vertex_group_matrix` | make the inputs |
+
+`set_inverse_pending` makes Child Of and Object Solver store their inverse at the next solve. Shrinkwrap reads marked-sharp faces the wrong way round, as Blender 5.3.1 does. The document undistorts tracking markers and reads the cache, attribute and action data itself.
+
 ## Not ported
 
 - Driver expressions that need Python.
@@ -119,7 +142,7 @@ Two places differ from Blender on purpose. A part of a mesh that no bone can see
 The numbers in `fixtures/` come from the real Blender 5.3.1. To record them again:
 
 ```sh
-~/blender/blender --background --factory-startup --python pkg/anim/tools/math.py   # and curves.py, drivers.py, actions.py, nla.py, armature.py, pose.py, bbone.py, deform.py, dualquat.py, shapekey.py, heat.py, heat_cage.py
+~/blender/blender --background --factory-startup --python pkg/anim/tools/math.py   # and curves.py, drivers.py, actions.py, nla.py, armature.py, pose.py, bbone.py, deform.py, dualquat.py, shapekey.py, heat.py, heat_cage.py, and one constraint_*.py for each group of constraints
 ```
 
 `blood bench pkg/anim` runs the timings.
