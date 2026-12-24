@@ -21,7 +21,7 @@ NODES = (
     "BrightContrast HueSaturation Invert RGBToBW RGB Wavelength Normal Fresnel LayerWeight "
     "NewGeometry CameraData LightPath ObjectInfo TexCoord UVMap Mapping CombineColor SeparateColor "
     "Bump Wireframe LightFalloff VolumeAbsorption VolumeScatter VolumeCoefficients VolumePrincipled "
-    "TexImage TexEnvironment AmbientOcclusion Bevel"
+    "TexImage TexEnvironment AmbientOcclusion Bevel Raycast"
 ).split()
 
 TEXELS = [
@@ -40,7 +40,7 @@ def setup(kind):
         bpy.context.view_layer.update()
         return s.world
     volume = kind.startswith("Volume")
-    probe = kind in {"AmbientOcclusion", "Bevel"}
+    probe = kind in {"AmbientOcclusion", "Bevel", "Raycast"}
     plane = x.add("cube" if volume or probe else "plane", x.diffuse((0.4, 0.25, 0.15)), size=1.75)
     if probe:
         x.add("cube", x.diffuse((0.0, 0.0, 0.0)), at=(-0.31, 0.24, 1.12), size=0.44)
@@ -57,7 +57,7 @@ def setup(kind):
     return s.world if kind == "Background" else plane.data.materials[0]
 
 
-def configure(owner, kind, props, texels=None):
+def configure(owner, kind, props, texels=None, socket=None):
     t = owner.node_tree
     t.nodes.clear()
     world = kind in {"Background", "TexEnvironment"}
@@ -83,6 +83,11 @@ def configure(owner, kind, props, texels=None):
         n.inputs["Distance"].default_value = 0.9
     if kind == "Bevel":
         n.inputs["Radius"].default_value = 0.4
+    if kind == "Raycast":
+        d = t.nodes.new("ShaderNodeCombineXYZ")
+        d.inputs["Z"].default_value = -1.0 if n.only_local else 1.0
+        t.links.new(d.outputs[0], n.inputs["Direction"])
+        n.inputs["Length"].default_value = 2.5
     if kind.startswith("Volume"):
         if kind == "VolumeCoefficients":
             n.inputs["Absorption Coefficients"].default_value = (0.1, 0.15, 0.2)
@@ -112,6 +117,8 @@ def configure(owner, kind, props, texels=None):
         if kind == "MixShader":
             n.inputs[0].default_value = 0.28
     result = n.outputs[0]
+    if socket is not None:
+        result = n.outputs[socket]
     if kind == "AmbientOcclusion" and n.inside:
         result = n.outputs["AO"]
     if result.type != "SHADER":
@@ -170,7 +177,7 @@ def check(case, writer):
     kind = case["feature"].removeprefix("node.ShaderNode")
     owner = setup(kind)
     before, _ = x.render()
-    graph = configure(owner, kind, case.get("props", {}), case.get("texels"))
+    graph = configure(owner, kind, case.get("props", {}), case.get("texels"), case.get("socket"))
     if graph != case["graph"]:
         raise ValueError("Blender graph changed; regenerate the inputs with tools/shaders.py")
     after, _ = x.render()
@@ -194,12 +201,18 @@ if __name__ == "__main__":
             scene = "medium" if kind.startswith("Volume") else "shader"
             if kind in {"TexImage", "TexEnvironment"}:
                 scene = kind.lower()
-            if kind in {"AmbientOcclusion", "Bevel"}:
+            if kind in {"AmbientOcclusion", "Bevel", "Raycast"}:
                 scene = "probes"
             if scene not in scenes:
                 (inputs / f"{scene}.scene").write_text(x.scene_text())
                 scenes.add(scene)
             props = dict(zip(modes, values))
+            if kind == "Raycast":
+                for socket in ("Is Hit", "Self Hit", "Hit Distance", "Hit Position", "Hit Normal"):
+                    props = {"only_local": socket in {"Self Hit", "Hit Normal"}}
+                    graph = configure(owner, kind, props, socket=socket)
+                    cases.append(dict(feature=key, props=props, graph=graph, scene=f"./inputs/{scene}.scene", socket=socket))
+                continue
             extra = {"texels": TEXELS} if kind in {"TexImage", "TexEnvironment"} else {}
             graph = configure(owner, kind, props, **extra)
             cases.append(dict(feature=key, props=props, graph=graph, scene=f"./inputs/{scene}.scene", **extra))

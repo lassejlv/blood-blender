@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports editors/animation/keyframes_edit.cc, keyframes_general.cc and the shared
+// F-curve operations of space_graph/graph_edit.cc and space_action/action_edit.cc.
+namespace anim_edit
+
+@derive(Copy)
+priv enum Edit {
+    InterpolationType(KeyInterpolation), HandleType(KeyHandle), EasingType(KeyEasing), ExtrapolationType(KeyExtrapolation),
+    KeyframeType(KeyClassification), Delete, BakeKeys, Clean(f32, bool), Smooth, KeysToSamples, SamplesToKeys,
+    SelectMore, SelectLess, SelectLinked, SelectAll(SelectAllAction), FrameJump(bool),
+}
+
+priv fn edit_poll(c: ops.Context) -> Option<str> {
+    for p in c.doc.selected() {
+        let data = c.doc.main.id(p).animation_data
+        if c.doc.main.actions.has(data.action) && data.action_slot_handle != 0 { return .None }
+    }
+    .Some("Select an object with an assigned action slot")
+}
+
+priv fn edit_slots(d: core.Doc) -> Vec<(core.Ptr, i32)> {
+    let slots: Vec<(core.Ptr, i32)> = []
+    for p in d.selected() {
+        let data = d.main.id(p).animation_data
+        if !d.main.actions.has(data.action) || data.action_slot_handle == 0 { continue }
+        let pair = (data.action, data.action_slot_handle)
+        if !slots.contains(pair) { slots.push(pair) }
+    }
+    slots
+}
+
+priv fn selected(k: anim.Keyframe) -> bool { k.select || k.select_left || k.select_right }
+
+priv fn select_key(mut k: anim.Keyframe, on: bool) {
+    k.select = on
+    k.select_left = on
+    k.select_right = on
+}
+
+priv fn key_totals(d: core.Doc, slots: [(core.Ptr, i32)]) -> (f32, f32, u64) {
+    let time: f32 = 0.0
+    let value: f32 = 0.0
+    let count: u64 = 0
+    for (p, slot) in slots {
+        let .Some(bag) = d.main.actions.at(p).data.bag(slot) else { continue }
+        for curve in bag.curves {
+            for k in curve.keys {
+                if !k.select { continue }
+                time += k.co[0]
+                value += k.co[1]
+                count += 1
+            }
+        }
+    }
+    (time, value, count)
+}
+
+priv fn edit_keys(mut c: ops.Context, command: Edit) -> ops.Status {
+    let slots = edit_slots(c.doc)
+    let op = command
+    if op is .FrameJump(graph) {
+        let (time, value, count) = key_totals(c.doc, slots)
+        if count == 0 { return .Cancelled }
+        let scene = c.doc.main.scenes.edit(c.doc.scene)
+        scene[0].frame_current = std.f32.round(time / count.to_f32()).to_i32()
+        scene[0].frame_subframe = 0.0
+        if graph {
+            c.editor.values.retain { item => item.0 != "graph.cursor_value" }
+            c.editor.values.push(("graph.cursor_value", .Single(value / count.to_f32())))
+        }
+        c.update()
+        return .Finished
+    }
+    if op is .SelectAll(.Toggle) { op = .SelectAll(if key_totals(c.doc, slots).2 > 0 { .Deselect } else { .Select }) }
+    let start = c.doc.active_scene().frame_start
+    let end = c.doc.active_scene().frame_end
+    let changed = false
+    let selection = op is .SelectAll(_) | .SelectMore | .SelectLess | .SelectLinked
+    for (p, slot) in slots {
+        let a = c.doc.main.actions.edit(p)
+        for layer in mut a[0].data.layers {
+            for strip in mut layer.strips {
+                for bag in mut strip.bags {
+                    if bag.slot != slot { continue }
+                    let i = bag.curves.len()
+                    while i > 0 {
+                        i -= 1
+                        if !selection && (bag.curves[i].lock || bag.group_of(i) is .Some(g) && bag.groups[g].lock) { continue }
+                        if !edit_curve(mut bag.curves[i], op, start, end) { continue }
+                        changed = true
+                        if op is .Delete && !bag.curves[i].has_value() { let _ = bag.take_curve(i) }
+                    }
+                }
+            }
+        }
+    }
+    if changed { .Finished } else { .Cancelled }
+}
+
+priv fn edit_curve(mut f: anim.Fcurve, op: Edit, start: i32, end: i32) -> bool {
+    if op is .SamplesToKeys {
+        if f.samples.is_empty() { return false }
+        f.samples_to_keys(start, end)
+        return true
+    }
+    if f.keys.is_empty() { return false }
+    match op {
+        .SelectAll(action) => {
+            for k in mut f.keys {
+                let on = if action == .Invert { !selected(k) } else { action == .Select }
+                select_key(mut k, on)
+            }
+        },
+        .SelectMore | .SelectLess | .SelectLinked => {
+            let was = [selected(k) for k in f.keys]
+            if !was.contains(true) { return false }
+            for i in 0..was.len() {
+                let prev = i > 0 && was[i - 1]
+                let next = i + 1 < was.len() && was[i + 1]
+                let on = if op is .SelectMore { prev || was[i] || next } else if op is .SelectLess { prev && was[i] && next } else { true }
+                select_key(mut f.keys[i], on)
+            }
+        },
+        .ExtrapolationType(mode) => {
+            match mode {
+                .Constant => f.extend = .Constant,
+                .Linear => f.extend = .Linear,
+                .MakeCyclic => {
+                    if !f.modifiers.any({ m => m.kind is .Cycles { .. } }) && anim.Fmodifier.new("CYCLES") is .Some(m) {
+                        f.modifiers.insert(0, m) catch { std.NotFound { .. } => return false }
+                    }
+                },
+                .ClearCyclic => f.modifiers.retain { m => !(m.kind is .Cycles { .. }) },
+            }
+            f.update_handles()
+        },
+        .Delete => {
+            if !f.delete_selected() { return false }
+            f.update_handles()
+        },
+        .BakeKeys => f.bake_segments(),
+        .Clean(threshold, channels) => { f.clean(threshold, !channels); f.update_handles() },
+        .Smooth => smooth(mut f),
+        .KeysToSamples => f.store_samples(start, end),
+        .InterpolationType(_) | .KeyframeType(_) | .HandleType(_) | .EasingType(_) => {
+            for k in mut f.keys { if selected(k) { set_key(mut k, op) } }
+            f.update_handles()
+        },
+        .SamplesToKeys | .FrameJump(_) => return false,
+    }
+    true
+}
+
+priv fn set_key(mut k: anim.Keyframe, op: Edit) {
+    if op is .HandleType(h) {
+        let handle: anim.Handle = match h {
+            .Free => .Free, .Aligned => .Align, .Vector => .Vector, .Auto => .Auto, .AutoClamped => .AutoClamped,
+        }
+        let both = k.select || h == .Auto || h == .AutoClamped
+        if both || k.select_left { k.left_type = handle }
+        if both || k.select_right { k.right_type = handle }
+        if !both && !k.select_left { k.left_type = opposite(handle, k.left_type) }
+        if !both && !k.select_right { k.right_type = opposite(handle, k.right_type) }
+    }
+    if op is .InterpolationType(t) {
+        k.interp = match t {
+            .Constant => .Constant, .Linear => .Linear, .Bezier => .Bezier, .Sine => .Sine,
+            .Quad => .Quad, .Cubic => .Cubic, .Quart => .Quart, .Quint => .Quint, .Expo => .Expo,
+            .Circ => .Circ, .Back => .Back, .Bounce => .Bounce, .Elastic => .Elastic,
+        }
+    }
+    if op is .EasingType(t) {
+        k.easing = match t { .Auto => .Auto, .EaseIn => .In, .EaseOut => .Out, .EaseInOut => .InOut }
+    }
+    if op is .KeyframeType(t) {
+        k.key_type = match t {
+            .Keyframe => .Keyframe, .Breakdown => .Breakdown, .MovingHold => .MovingHold,
+            .Extreme => .Extreme, .Jitter => .Jitter, .Generated => .Generated,
+        }
+    }
+}
+
+priv fn opposite(source: anim.Handle, target: anim.Handle) -> anim.Handle {
+    if target == .Vector { return target }
+    if source == .Vector { return if target == .Align { .Align } else { .Free } }
+    source
+}
+
+priv fn smooth(mut f: anim.Fcurve) {
+    let indices = [i for i in 0..f.keys.len() if selected(f.keys[i])]
+    if indices.len() < 3 { return }
+    let v = [f.keys[i].co[1] for i in indices]
+    for i in 1..indices.len() - 1 {
+        let left = v[i - 1]
+        let prev = if i > 2 { v[i - 2] } else { left }
+        let right = v[i + 1]
+        let next = if i + 2 < v.len() { v[i + 2] } else { right }
+        let a = (3.0 * prev + 5.0 * left + 2.0 * v[i] + right + next) / 12.0
+        let b = (prev + left + 2.0 * v[i] + 5.0 * right + 3.0 * next) / 12.0
+        let j = indices[i]
+        f.keys[j].co[1] = (a + b) * 0.5
+        f.keys[j].handle_left[1] = f.keys[j].handle_left[1] * 0.7 + a * 0.3
+        f.keys[j].handle_right[1] = f.keys[j].handle_right[1] * 0.7 + b * 0.3
+    }
+    f.update_handles()
+}
