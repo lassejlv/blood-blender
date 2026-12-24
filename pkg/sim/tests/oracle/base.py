@@ -78,6 +78,10 @@ for name, sub in (("small", 2), ("large", 4)):
         d = -q / np.linalg.norm(q, axis=1)[:, None]
         rays = [a.ray_cast(Vector(map(float, x)), Vector(map(float, y))) for x, y in zip(q, d)]
         f.add("bvh.dirs", "f", d)  # not unit length in f32: `ray_cast` normalizes them
+        hits = [mesh.ray_cast(Vector(map(float, x)), Vector(map(float, y))) for x, y in zip(q, d)]
+        f.add("bvh.cast_tri", "i", [h[3] for h in hits])
+        f.add("bvh.cast_co", "f", [h[1][:] for h in hits])
+        f.add("bvh.cast_no", "f", [h[2][:] for h in hits])
         f.add("bvh.ray_tri", "i", [-1 if h[2] is None else h[2] for h in rays])
         f.add("bvh.ray_dist", "f", [0 if h[3] is None else h[3] for h in rays])
         f.add("bvh.overlap", "i", a.overlap(b))
