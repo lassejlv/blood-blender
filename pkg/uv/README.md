@@ -5,7 +5,56 @@ UV mapping from Blender 5.3.1 on flat arrays: unwrapping, packing, projections a
 | Folder | What it is | Blender source |
 |---|---|---|
 | `mesh.blood` | `uv.Mesh`, the mesh every function reads | `makesdna/DNA_mesh_types.h` |
+| `unwrap.blood` | what the unwrap, live unwrap, minimise stretch and average island scale operators do to a mesh, before packing | `editors/uvedit/uvedit_unwrap_ops.cc` |
+| `param/` | charts from faces and seams, hole filling, LSCM, ABF++, minimise stretch, original bounds, average scale, the bridge to SLIM | `geometry/intern/uv_parametrizer.cc` |
+| `project/` | cube, sphere, cylinder, view and camera projection, reset, aspect, clip and scale to bounds, follow active quads | `uvedit_unwrap_ops.cc`, `blenkernel/intern/uvproject.cc`, `uvcalc_follow_active.py` |
+| `pack/` | convex hull and best box, box packing, islands of a UV map | `blenlib/intern/convexhull_2d.cc`, `boxpack_2d.cc`, `editors/uvedit/uvedit_islands.cc` |
+| `slim/` | the types of the minimum stretch solver; the solver itself is on its way | `intern/slim` |
 | `base/` | vector helpers, heap, random numbers, polygon filling, the sparse solver, test fixtures | `blenlib/intern/math_*.cc`, `BLI_heap.cc`, `polyfill_2d*.cc`; the solver replaces `intern/eigen` |
+
+## Functions
+
+| Function | What it does | Blender |
+|---|---|---|
+| `uv.unwrap` | unwraps the islands between seams: angle based or conformal, with pins, hole filling, image aspect, original bounds | `uvedit_unwrap` |
+| `uv.LiveUnwrap.begin`, `.solve`, `.cancel` | an unwrap that follows dragged pins | `ED_uvedit_live_unwrap_*` |
+| `uv.minimize_stretch` | small random moves towards less stretch | `uv.minimize_stretch` |
+| `uv.average_islands_scale` | the same UV area for the same area in space; can even out U and V, and shear | `uv.average_islands_scale` |
+| `uv.project.cube`, `.sphere`, `.cylinder` | projections, with every direction, align, pole and seam option | `uv.cube_project`, `uv.sphere_project`, `uv.cylinder_project` |
+| `uv.project.from_view`, `.from_view_ortho`, `.from_camera` | the UVs as a view or a camera sees the mesh | `uv.project_from_view`, `BKE_uvproject_*` |
+| `uv.project.reset` | every face over the whole square | `uv.reset` |
+| `uv.project.correct_aspect`, `.correct_aspect_per_face`, `.clip_to_bounds`, `.scale_to_bounds` | the last step of the projection operators | `uv_map_clip_correct` |
+| `uv.project.follow_active_quads` | unrolls quads from one that is placed | `uv.follow_active_quads` |
+| `uv.charts` | the charts of a mesh, for the steps in `uv.param` one at a time | `construct_param_handle` |
+
+```blood
+let marks = uv.Marks { seams: move seams }
+let uvs: Vec<math.Vec2> = Vec.filled(mesh.corner_verts.len(), math.Vec2.ZERO)
+let count = uv.unwrap(mesh, mut uvs, marks, uv.UnwrapOptions { method: .AngleBased, fill_holes: true })
+```
+
+## Against Blender 5.3.1
+
+Nine meshes: cubes, sphere, tube, torus, hills, hills with holes, Suzanne, a star.
+
+- Unwraps equal Blender's to 2e-6 of the size of an island, after taking out the move that packing adds. Pinned islands, original bounds and live unwrap are not packed, and equal it directly to 2e-6.
+- Average island scale is equal to the bit. Minimise stretch is equal to the bit on most meshes, and to 1e-4 after eight rounds on the rest.
+- Suzanne, angle based, with her eye holes filled, is the exception. The ABF++ steps jump about there before they settle, so the last bits of the matrix decide the result. Blender itself gives stretches from 7.2 to 8.4 for that mesh when it is scaled by less than a millionth. The port lands on one of those results.
+- Cube, sphere, cylinder, view and camera projections and reset equal Blender's to 1e-6. Follow active quads does so to 1e-6 of the size of the map.
+
+Time on one machine with four cores, for a sheet of 90,000 vertices. Ours is `blood bench -k 90k`, the median. Blender's is `tests/oracle/time.py`, the best of three; its operators also read and write the edit mesh, and unwrap packs its one island, which takes about 0.08 s.
+
+| | Blood | Blender |
+|---|---|---|
+| unwrap, conformal | 0.89 s | 5.97 s |
+| unwrap, angle based | 1.96 s | 13.79 s |
+| minimise stretch, 1 round | 0.33 s | 0.48 s |
+
+## Not ported yet
+
+- The packers and the pack operator, the minimum stretch solver, smart project, lightmap pack, stitching.
+- Unwrapping on the shape after a Subdivision Surface modifier: it needs the subdivided mesh.
+- "Original Bounds" stitches selected islands together first; that waits for stitching.
 
 ## Conventions
 

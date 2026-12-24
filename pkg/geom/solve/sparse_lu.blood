@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: MPL-2.0
+// Sparse LU factorisation with partial pivoting, in supernodes and panels, ported from
+// Eigen/src/SparseLU (the version Blender 5.3.1 is built with, 8a1083e9):
+//   Copyright (C) 2012 Désiré Nuentsa-Wakam <desire.nuentsa_wakam@inria.fr>
+//   Copyright (C) 2012-2014 Gael Guennebaud <gael.guennebaud@inria.fr>
+// The column elimination tree is Eigen/src/SparseCore/SparseColEtree.h. Those files are based on
+// SuperLU:
+//   Copyright (c) 1994 by Xerox Corporation. All rights reserved.
+//   THIS MATERIAL IS PROVIDED AS IS, WITH ABSOLUTELY NO WARRANTY EXPRESSED OR IMPLIED. ANY USE
+//   IS AT YOUR OWN RISK. Permission is hereby granted to use or copy this program for any
+//   purpose, provided the above notices are retained on all copies. Permission to modify the
+//   code and to distribute modified code is granted, provided the above notices are retained,
+//   and a notice that the code was modified is included with the above copyright notice.
+// This Source Code Form is subject to the terms of the Mozilla Public License v. 2.0. If a copy
+// of the MPL was not distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+// Modified: rewritten in Blood on index arrays, with kernels of its own (dense.blood).
+namespace geom
+
+const LU_EMPTY: i32 = -1
+const LU_PANEL: u64 = 16
+const LU_MAX_SUPER: u64 = 128
+
+/// `P_r A P_c' = L U`.
+pub struct SparseLu {
+    n: u64,
+    /// New place of each column and each row.
+    perm_c: Vec<i32>,
+    perm_r: Vec<i32>,
+    /// First column of each supernode, and the supernode of each column.
+    xsup: Vec<i32>,
+    supno: Vec<i32>,
+    /// Rows of the supernodes, by their first column.
+    xlsub: Vec<i32>,
+    lsub: Vec<i32>,
+    /// Columns of the supernodes: `L` below the diagonal, and `U` in the diagonal block.
+    xlusup: Vec<u64>,
+    lusup: Vec<f64>,
+    /// The rest of `U` by columns.
+    xusub: Vec<u64>,
+    usub: Vec<i32>,
+    ucol: Vec<f64>,
+}
+
+pub fn SparseLu.nonzeros(f: SparseLu) -> u64 { f.lusup.len() + f.ucol.len() }
+
+struct LuWork {
+    m: u64,
+    segrep: Vec<i32>,
+    parent: Vec<i32>,
+    xplore: Vec<i32>,
+    repfnz: Vec<i32>,
+    panel_lsub: Vec<i32>,
+    xprune: Vec<i32>,
+    marker: Vec<i32>,
+    dense: Vec<f64>,
+    temp: Vec<f64>,
+    product: Vec<f64>,
+}
+
+priv fn lu_find(i: i32, mut pp: Vec<i32>) -> i32 {
+    let at = i
+    let p = pp[idx(at)]
+    let gp = pp[idx(p)]
+    while gp != p {
+        pp[idx(at)] = gp
+        at = gp
+        p = pp[idx(at)]
+        gp = pp[idx(p)]
+    }
+    p
+}
+
+/// `coletree`: the elimination tree of `A' A`, with `n` as the root.
+priv fn lu_column_etree(m: SparseMatrix, column_at: [i32]) -> Vec<i32> {
+    let n = m.cols
+    let root: Vec<i32> = Vec.filled(n, 0)
+    let pp: Vec<i32> = Vec.filled(n, 0)
+    let parent: Vec<i32> = Vec.filled(n + 1, 0)
+    let first: Vec<i32> = Vec.from_fn(m.rows, { r => if r < n { r.to_i32() } else { n.to_i32() } })
+    for c in 0..n {
+        let old = idx(column_at[c])
+        for p in idx(m.outer[old])..idx(m.outer[old + 1]) {
+            let r = idx(m.inner[p])
+            first[r] = std.num.min(first[r], c.to_i32())
+        }
+    }
+    for c in 0..n {
+        let ci = c.to_i32()
+        pp[c] = ci
+        let set = ci
+        root[c] = ci
+        parent[c] = n.to_i32()
+        // The diagonal entry, present or not, never adds anything: its row starts here at most.
+        let old = idx(column_at[c])
+        for p in idx(m.outer[old])..idx(m.outer[old + 1]) + 1 {
+            let i = if p < idx(m.outer[old + 1]) { idx(m.inner[p]) } else { c }
+            let row = first[i]
+            if row >= ci { continue }
+            let rset = lu_find(row, mut pp)
+            let rroot = root[idx(rset)]
+            if rroot != ci {
+                parent[idx(rroot)] = ci
+                pp[idx(set)] = rset
+                set = rset
+                root[idx(set)] = ci
+            }
+        }
+    }
+    parent
+}
+
+/// `treePostorder`: the number of each node, the root `n` included.
+priv fn lu_postorder(n: u64, parent: [i32]) -> Vec<i32> {
+    let kid: Vec<i32> = Vec.filled(n + 1, -1)
+    let next: Vec<i32> = Vec.filled(n + 1, 0)
+    for back in 0..n {
+        let v = n - 1 - back
+        let dad = idx(parent[v])
+        next[v] = kid[dad]
+        kid[dad] = v.to_i32()
+    }
+    let post: Vec<i32> = Vec.filled(n + 1, 0)
+    let count: i32 = 0
+    let at = n
+    while true {
+        if kid[at] != -1 {
+            at = idx(kid[at])
+            continue
+        }
+        post[at] = count
+        count += 1
+        while at != n && next[at] == -1 {
+            at = idx(parent[at])
+            post[at] = count
+            count += 1
+        }
+        if at == n { break }
+        at = idx(next[at])
+    }
+    post
+}
+
+/// Factors a square matrix. `.None` when a column has no pivot: the matrix is singular.
+pub fn SparseLu.factor(a: SparseMatrix) -> Option<SparseLu> {
+    assert a.rows == a.cols
+    let n = a.cols
+    let perm_c = colamd_order(a.rows, a.outer, a.inner)
+    let column_at: Vec<i32> = Vec.filled(n, 0)
+    for c in 0..n { column_at[idx(perm_c[c])] = c.to_i32() }
+    let parent = lu_column_etree(a, column_at)
+    let post = lu_postorder(n, parent)
+    // A panel ends before a leaf of the tree, as `relax_snode` arranges it.
+    let leaf: Vec<bool> = Vec.filled(n + 1, true)
+    for c in 0..n { leaf[idx(post[idx(parent[c])])] = false }
+    for c in 0..n { perm_c[c] = post[idx(perm_c[c])] }
+    for c in 0..n { column_at[idx(perm_c[c])] = c.to_i32() }
+
+    let f = SparseLu {
+        n,
+        perm_c,
+        perm_r: Vec.filled(n, LU_EMPTY),
+        xsup: Vec.filled(n + 2, 0),
+        supno: Vec.filled(n + 1, 0),
+        xlsub: Vec.filled(n + 1, 0),
+        lsub: Vec.with_capacity(a.nonzeros() * 4),
+        xlusup: Vec.filled(n + 1, 0),
+        lusup: Vec.with_capacity(a.nonzeros() * 6),
+        xusub: Vec.filled(n + 1, 0),
+        usub: Vec.with_capacity(a.nonzeros() * 4),
+        ucol: Vec.with_capacity(a.nonzeros() * 4),
+    }
+    f.supno[0] = LU_EMPTY
+    let w = LuWork {
+        m: n,
+        segrep: Vec.filled(n, 0),
+        parent: Vec.filled(n, 0),
+        xplore: Vec.filled(n, 0),
+        repfnz: Vec.filled(n * LU_PANEL, LU_EMPTY),
+        panel_lsub: Vec.filled(n * LU_PANEL, LU_EMPTY),
+        xprune: Vec.filled(n, 0),
+        marker: Vec.filled(n * 3, LU_EMPTY),
+        dense: Vec.filled(n * LU_PANEL, 0.0),
+        temp: Vec.filled(LU_PANEL * LU_MAX_SUPER + LU_PANEL * 8, 0.0),
+        product: [],
+    }
+    let jcol: u64 = 0
+    while jcol < n {
+        let size: u64 = 1
+        while size < LU_PANEL && jcol + size < n && !leaf[jcol + size] { size += 1 }
+        let nseg1 = lu_panel_dfs(mut f, mut w, a, column_at, jcol, size)
+        lu_panel_bmod(mut f, mut w, jcol, size, nseg1)
+        for jj in jcol..jcol + size {
+            let k = (jj - jcol) * n
+            let nseg = lu_column_dfs(mut f, mut w, jj, k, nseg1)
+            lu_column_bmod(mut f, mut w, jj, k, nseg1, nseg, jcol)
+            lu_copy_to_ucol(mut f, mut w, jj, k, nseg)
+            let pivot = lu_pivot(mut f, jj, column_at[jj])
+            if pivot == LU_EMPTY { return .None }
+            lu_prune(mut f, mut w, jj, pivot, k, nseg)
+            for i in 0..nseg { w.repfnz[k + idx(w.segrep[i])] = LU_EMPTY }
+        }
+        jcol += size
+    }
+    lu_fixup(mut f)
+    .Some(f)
+}
+
+priv fn lu_last_column(f: SparseLu, kperm: i32) -> i32 { f.xsup[idx(f.supno[idx(kperm)]) + 1] - 1 }
+
+priv struct LuDfs { next: u64, nseg: u64, jsuper: i32 }
+
+/// Appends a row of `L` to the list being built: that of a panel column, or `lsub` itself.
+priv fn lu_dfs_row(mut f: SparseLu, mut w: LuWork, mut d: LuDfs, row: i32, mark: i32, jj: i32, panel: bool) {
+    if panel {
+        w.panel_lsub[d.next] = row
+    } else {
+        if d.next < f.lsub.len() { f.lsub[d.next] = row } else { f.lsub.push(row) }
+        if mark != jj - 1 { d.jsuper = LU_EMPTY }
+    }
+    d.next += 1
+}
+
+/// `dfs_kernel`: follows the graph of `L` from row `krow`. `marks` is where the markers of this
+/// search start, `k` where the columns of `repfnz` do, `jcol` the first column of the panel.
+priv fn lu_dfs(mut f: SparseLu, mut w: LuWork, mut d: LuDfs, jj: i32, k: u64, krow: i32, marks: u64, jcol: i32, panel: bool) {
+    let mark = w.marker[marks + idx(krow)]
+    w.marker[marks + idx(krow)] = jj
+    let kperm = f.perm_r[idx(krow)]
+    if kperm == LU_EMPTY {
+        lu_dfs_row(mut f, mut w, mut d, krow, mark, jj, panel)
+        return
+    }
+    let krep = lu_last_column(f, kperm)
+    let fnz = w.repfnz[k + idx(krep)]
+    if fnz != LU_EMPTY {
+        if fnz > kperm { w.repfnz[k + idx(krep)] = kperm }
+        return
+    }
+    w.parent[idx(krep)] = LU_EMPTY
+    w.repfnz[k + idx(krep)] = kperm
+    let x = idx(f.xlsub[idx(krep)])
+    let end = idx(w.xprune[idx(krep)])
+    while true {
+        while x < end {
+            let kid = f.lsub[x]
+            x += 1
+            let kid_mark = w.marker[marks + idx(kid)]
+            if kid_mark == jj { continue }
+            w.marker[marks + idx(kid)] = jj
+            let kid_perm = f.perm_r[idx(kid)]
+            if kid_perm == LU_EMPTY {
+                lu_dfs_row(mut f, mut w, mut d, kid, kid_mark, jj, panel)
+                continue
+            }
+            let kid_rep = lu_last_column(f, kid_perm)
+            let kid_fnz = w.repfnz[k + idx(kid_rep)]
+            if kid_fnz != LU_EMPTY {
+                if kid_fnz > kid_perm { w.repfnz[k + idx(kid_rep)] = kid_perm }
+                continue
+            }
+            w.xplore[idx(krep)] = x.to_i32()
+            w.parent[idx(kid_rep)] = krep
+            krep = kid_rep
+            w.repfnz[k + idx(krep)] = kid_perm
+            x = idx(f.xlsub[idx(krep)])
+            end = idx(w.xprune[idx(krep)])
+        }
+        // A panel lists each supernode once.
+        let fresh = !panel || w.marker[w.m + idx(krep)] < jcol
+        if fresh {
+            if panel { w.marker[w.m + idx(krep)] = jj }
+            w.segrep[d.nseg] = krep
+            d.nseg += 1
+        }
+        let up = w.parent[idx(krep)]
+        if up == LU_EMPTY { return }
+        krep = up
+        x = idx(w.xplore[idx(krep)])
+        end = idx(w.xprune[idx(krep)])
+    }
+}
+
+priv fn lu_panel_dfs(mut f: SparseLu, mut w: LuWork, a: SparseMatrix, column_at: [i32], jcol: u64, size: u64) -> u64 {
+    let d = LuDfs { next: 0, nseg: 0, jsuper: 0 }
+    for jj in jcol..jcol + size {
+        let k = (jj - jcol) * w.m
+        d.next = k
+        let old = idx(column_at[jj])
+        for p in idx(a.outer[old])..idx(a.outer[old + 1]) {
+            let row = a.inner[p]
+            w.dense[k + idx(row)] = a.values[p]
+            if w.marker[idx(row)] == jj.to_i32() { continue }
+            lu_dfs(mut f, mut w, mut d, jj.to_i32(), k, row, 0, jcol.to_i32(), true)
+        }
+    }
+    d.nseg
+}
+
+/// Applies the finished supernodes to a whole panel.
+priv fn lu_panel_bmod(mut f: SparseLu, mut w: LuWork, jcol: u64, size: u64, nseg: u64) {
+    for back in 0..nseg {
+        let krep = idx(w.segrep[nseg - 1 - back])
+        let fsupc = idx(f.xsup[idx(f.supno[krep])])
+        let nsupc = krep - fsupc + 1
+        let lptr = idx(f.xlsub[fsupc])
+        let nsupr = idx(f.xlsub[fsupc + 1]) - lptr
+        let nrow = nsupr - nsupc
+        let lda = f.xlusup[fsupc + 1] - f.xlusup[fsupc]
+        let u_rows: u64 = 0
+        let u_cols: u64 = 0
+        for c in 0..size {
+            let kfnz = w.repfnz[c * w.m + krep]
+            if kfnz == LU_EMPTY { continue }
+            u_cols += 1
+            u_rows = std.num.max(u_rows, krep - idx(kfnz) + 1)
+        }
+        if u_cols == 0 { continue }
+        if u_rows == 1 {
+            for c in 0..size {
+                let k = c * w.m
+                if w.repfnz[k + krep] == LU_EMPTY { continue }
+                lu_single(f, mut w, k, f.xlusup[fsupc] + lda * (nsupc - 1) + nsupc - 1, lptr + nsupc - 1, nrow)
+            }
+            continue
+        }
+        let ldu = (u_rows + 3) / 4 * 4
+        let u_col: u64 = 0
+        for c in 0..size {
+            let k = c * w.m
+            let kfnz = w.repfnz[k + krep]
+            if kfnz == LU_EMPTY { continue }
+            let segsize = krep - idx(kfnz) + 1
+            let off = u_rows - segsize
+            let at = u_col * ldu
+            for i in 0..off { w.temp[at + i] = 0.0 }
+            let isub = lptr + idx(kfnz) - fsupc
+            for i in 0..segsize { w.temp[at + off + i] = w.dense[k + idx(f.lsub[isub + i])] }
+            u_col += 1
+        }
+        let no_zeros = nsupc - u_rows
+        let luptr = f.xlusup[fsupc] + lda * no_zeros + no_zeros
+        let u = w.temp.view_of_mut()
+        dense_solve_unit_lower(f.lusup, luptr, lda, mut u, 0, ldu, u_rows, u_cols)
+        if w.product.len() < nrow * u_cols { w.product = Vec.filled(nrow * u_cols * 2, 0.0) }
+        let l = w.product.view_of_mut()
+        dense_mul(mut l, 0, nrow, f.lusup, luptr + u_rows, lda, w.temp, 0, ldu, nrow, u_cols, u_rows)
+        u_col = 0
+        for c in 0..size {
+            let k = c * w.m
+            let kfnz = w.repfnz[k + krep]
+            if kfnz == LU_EMPTY { continue }
+            let segsize = krep - idx(kfnz) + 1
+            let off = u_rows - segsize
+            let isub = lptr + idx(kfnz) - fsupc
+            for i in 0..segsize { w.dense[k + idx(f.lsub[isub + i])] = w.temp[u_col * ldu + off + i] }
+            lu_subtract(mut w.dense, k, w.m, f.lsub.view_of()[isub + segsize..isub + segsize + nrow],
+                w.product.view_of()[u_col * nrow..(u_col + 1) * nrow])
+            u_col += 1
+        }
+    }
+}
+
+@inline(always)
+priv fn lu_subtract(mut dense: Vec<f64>, k: u64, m: u64, rows: [i32], x: [f64]) {
+    let d = dense.slice_mut(k, k + m)
+    let n = std.num.min(rows.len(), x.len())
+    for i in 0..n { d[idx(rows[i])] -= x[i] }
+}
+
+/// `LU_kernel_bmod<1>`: one column of a supernode, its diagonal entry at `luptr`.
+priv fn lu_single(f: SparseLu, mut w: LuWork, k: u64, luptr: u64, lptr: u64, nrow: u64) {
+    let d = w.dense.slice_mut(k, k + w.m)
+    let x = d[idx(f.lsub[lptr])]
+    let a = f.lusup.view_of()[luptr + 1..luptr + 1 + nrow]
+    let rows = f.lsub.view_of()[lptr + 1..lptr + 1 + nrow]
+    for i in 0..nrow { d[idx(rows[i])] -= x * a[i] }
+}
+
+/// Finds the rows of column `jcol` and whether it joins the supernode before it.
+priv fn lu_column_dfs(mut f: SparseLu, mut w: LuWork, jcol: u64, k: u64, nseg1: u64) -> u64 {
+    let j = jcol.to_i32()
+    let d = LuDfs { next: idx(f.xlsub[jcol]), nseg: nseg1, jsuper: f.supno[jcol] }
+    for i in 0..w.m {
+        let row = w.panel_lsub[k + i]
+        if row == LU_EMPTY { break }
+        w.panel_lsub[k + i] = LU_EMPTY
+        if w.marker[2 * w.m + idx(row)] == j { continue }
+        lu_dfs(mut f, mut w, mut d, j, k, row, 2 * w.m, j, false)
+    }
+    let nsuper = f.supno[jcol]
+    if jcol == 0 {
+        nsuper = 0
+        f.supno[0] = 0
+    } else {
+        let fsupc = idx(f.xsup[idx(nsuper)])
+        let jptr = f.xlsub[jcol]
+        let jm1ptr = f.xlsub[jcol - 1]
+        if d.next.to_i32() - jptr != jptr - jm1ptr - 1 { d.jsuper = LU_EMPTY }
+        if jcol - fsupc >= LU_MAX_SUPER { d.jsuper = LU_EMPTY }
+        if d.jsuper == LU_EMPTY {
+            // The rows of the last supernode are kept twice: for its first and its last column.
+            if fsupc + 2 < jcol {
+                let to = idx(f.xlsub[fsupc + 1])
+                f.xlsub[jcol - 1] = to.to_i32()
+                let stop = to.to_i32() + jptr - jm1ptr
+                w.xprune[jcol - 1] = stop
+                f.xlsub[jcol] = stop
+                for from in idx(jm1ptr)..d.next {
+                    f.lsub[to] = f.lsub[from]
+                    to += 1
+                }
+                d.next = to
+            }
+            nsuper += 1
+            f.supno[jcol] = nsuper
+        }
+    }
+    f.xsup[idx(nsuper) + 1] = j + 1
+    f.supno[jcol + 1] = nsuper
+    w.xprune[jcol] = d.next.to_i32()
+    f.xlsub[jcol + 1] = d.next.to_i32()
+    d.nseg
+}
+
+/// Applies the supernodes inside the panel to column `jcol` and stores it.
+priv fn lu_column_bmod(mut f: SparseLu, mut w: LuWork, jcol: u64, k: u64, nseg1: u64, nseg: u64, fpanelc: u64) {
+    let jsupno = f.supno[jcol]
+    for back in 0..nseg - nseg1 {
+        let krep = idx(w.segrep[nseg - 1 - back])
+        let ksupno = f.supno[krep]
+        if ksupno == jsupno { continue }
+        let fsupc = idx(f.xsup[idx(ksupno)])
+        let fst = std.num.max(fsupc, fpanelc)
+        let d_fsupc = fst - fsupc
+        let lda = f.xlusup[fst + 1] - f.xlusup[fst]
+        let kfnz = std.num.max(idx(w.repfnz[k + krep]), fpanelc)
+        let segsize = krep - kfnz + 1
+        let nsupr = idx(f.xlsub[fsupc + 1]) - idx(f.xlsub[fsupc])
+        let nrow = nsupr - d_fsupc - (krep - fst + 1)
+        let no_zeros = kfnz - fst
+        let lptr = idx(f.xlsub[fsupc]) + d_fsupc + no_zeros
+        let luptr = f.xlusup[fst] + d_fsupc + lda * no_zeros + no_zeros
+        if segsize == 1 {
+            lu_single(f, mut w, k, luptr, lptr, nrow)
+            continue
+        }
+        for i in 0..segsize { w.temp[i] = w.dense[k + idx(f.lsub[lptr + i])] }
+        let u = w.temp.view_of_mut()
+        dense_solve_unit_lower(f.lusup, luptr, lda, mut u, 0, segsize, segsize, 1)
+        if w.product.len() < nrow { w.product = Vec.filled(nrow * 2, 0.0) }
+        let l = w.product.view_of_mut()
+        dense_mul_vector(mut l, 0, f.lusup, luptr + segsize, lda, w.temp, 0, nrow, segsize)
+        for i in 0..segsize { w.dense[k + idx(f.lsub[lptr + i])] = w.temp[i] }
+        lu_subtract(mut w.dense, k, w.m, f.lsub.view_of()[lptr + segsize..lptr + segsize + nrow], w.product)
+    }
+
+    let fsupc = idx(f.xsup[idx(jsupno)])
+    let at = f.xlusup[jcol]
+    for p in idx(f.xlsub[fsupc])..idx(f.xlsub[fsupc + 1]) {
+        let row = k + idx(f.lsub[p])
+        f.lusup.push(w.dense[row])
+        w.dense[row] = 0.0
+    }
+    f.xlusup[jcol + 1] = f.lusup.len()
+
+    // The columns of this supernode inside the panel.
+    let fst = std.num.max(fsupc, fpanelc)
+    if fst < jcol {
+        let d_fsupc = fst - fsupc
+        let nsupr = idx(f.xlsub[fsupc + 1]) - idx(f.xlsub[fsupc])
+        let nsupc = jcol - fst
+        let nrow = nsupr - d_fsupc - nsupc
+        let luptr = f.xlusup[fst] + d_fsupc
+        let lda = f.lusup.len() - at
+        for i in 0..nsupc { w.temp[i] = f.lusup[at + d_fsupc + i] }
+        let u = w.temp.view_of_mut()
+        dense_solve_unit_lower(f.lusup, luptr, lda, mut u, 0, nsupc, nsupc, 1)
+        if w.product.len() < nrow { w.product = Vec.filled(nrow * 2, 0.0) }
+        let l = w.product.view_of_mut()
+        dense_mul_vector(mut l, 0, f.lusup, luptr + nsupc, lda, w.temp, 0, nrow, nsupc)
+        for i in 0..nsupc { f.lusup[at + d_fsupc + i] = w.temp[i] }
+        let dst = f.lusup.slice_mut(at + d_fsupc + nsupc, at + d_fsupc + nsupc + nrow)
+        let src = w.product.view_of()[0..nrow]
+        for i in 0..nrow { dst[i] = dst[i] - src[i] }
+    }
+}
+
+priv fn lu_copy_to_ucol(mut f: SparseLu, mut w: LuWork, jcol: u64, k: u64, nseg: u64) {
+    let jsupno = f.supno[jcol]
+    for back in 0..nseg {
+        let krep = idx(w.segrep[nseg - 1 - back])
+        let ksupno = f.supno[krep]
+        if ksupno == jsupno { continue }
+        let kfnz = w.repfnz[k + krep]
+        if kfnz == LU_EMPTY { continue }
+        let fsupc = idx(f.xsup[idx(ksupno)])
+        let isub = idx(f.xlsub[fsupc]) + idx(kfnz) - fsupc
+        for i in isub..isub + krep - idx(kfnz) + 1 {
+            let row = idx(f.lsub[i])
+            f.usub.push(f.perm_r[row])
+            f.ucol.push(w.dense[k + row])
+            w.dense[k + row] = 0.0
+        }
+    }
+    f.xusub[jcol + 1] = f.usub.len()
+}
+
+/// `pivotL`: the largest entry, the diagonal one when it is as large. Returns the row, or
+/// `LU_EMPTY` when all are zero or NaN.
+priv fn lu_pivot(mut f: SparseLu, jcol: u64, diagonal: i32) -> i32 {
+    let fsupc = idx(f.xsup[idx(f.supno[jcol])])
+    let nsupc = jcol - fsupc
+    let lptr = idx(f.xlsub[fsupc])
+    let nsupr = idx(f.xlsub[fsupc + 1]) - lptr
+    let lda = f.xlusup[fsupc + 1] - f.xlusup[fsupc]
+    let sup = f.xlusup[fsupc]
+    let col = f.xlusup[jcol]
+    let largest: f64 = 0.0
+    let at = nsupc
+    let diag: i64 = -1
+    for i in nsupc..nsupr {
+        let x = f.lusup[col + i].abs()
+        if x > largest {
+            largest = x
+            at = i
+        }
+        if f.lsub[lptr + i] == diagonal { diag = i.to_i64() }
+    }
+    if !(largest > 0.0) { return LU_EMPTY }
+    if diag >= 0 {
+        let x = f.lusup[col + diag.to_u64()].abs()
+        if x != 0.0 && x >= largest { at = diag.to_u64() }
+    }
+    let pivot = f.lsub[lptr + at]
+    f.perm_r[idx(pivot)] = jcol.to_i32()
+    if at != nsupc {
+        f.lsub.swap(lptr + at, lptr + nsupc)
+        for c in 0..nsupc + 1 { f.lusup.swap(sup + at + c * lda, sup + nsupc + c * lda) }
+    }
+    let scale = 1.0 / f.lusup[col + nsupc]
+    for i in nsupc + 1..nsupr { f.lusup[col + i] = f.lusup[col + i] * scale }
+    pivot
+}
+
+/// `pruneL`: shortens the row lists the searches walk, by symmetric reduction.
+priv fn lu_prune(mut f: SparseLu, mut w: LuWork, jcol: u64, pivot: i32, k: u64, nseg: u64) {
+    let jsupno = f.supno[jcol]
+    for i in 0..nseg {
+        let irep = idx(w.segrep[i])
+        if w.repfnz[k + irep] == LU_EMPTY { continue }
+        if f.supno[irep] == f.supno[irep + 1] || f.supno[irep] == jsupno { continue }
+        if w.xprune[irep] < f.xlsub[irep + 1] { continue }
+        let kmin = f.xlsub[irep]
+        let kmax = f.xlsub[irep + 1] - 1
+        let found = false
+        for p in idx(kmin)..idx(kmax + 1) {
+            if f.lsub[p] == pivot {
+                found = true
+                break
+            }
+        }
+        if !found { continue }
+        let alone = irep == idx(f.xsup[idx(f.supno[irep])])
+        let base = f.xlsub[irep]
+        while kmin <= kmax {
+            if f.perm_r[idx(f.lsub[idx(kmax)])] == LU_EMPTY { kmax -= 1 }
+            else if f.perm_r[idx(f.lsub[idx(kmin)])] != LU_EMPTY { kmin += 1 }
+            else {
+                f.lsub.swap(idx(kmin), idx(kmax))
+                if alone { f.lusup.swap(f.xlusup[irep] + idx(kmin - base), f.xlusup[irep] + idx(kmax - base)) }
+                kmin += 1
+                kmax -= 1
+            }
+        }
+        w.xprune[irep] = kmin
+    }
+}
+
+/// `fixupL`: drops the spare row lists and numbers the rows by their pivots.
+priv fn lu_fixup(mut f: SparseLu) {
+    if f.n == 0 { return }
+    let next: u64 = 0
+    for s in 0..idx(f.supno[f.n]) + 1 {
+        let fsupc = idx(f.xsup[s])
+        let from = idx(f.xlsub[fsupc])
+        let to = idx(f.xlsub[fsupc + 1])
+        f.xlsub[fsupc] = next.to_i32()
+        for p in from..to {
+            f.lsub[next] = f.perm_r[idx(f.lsub[p])]
+            next += 1
+        }
+        for c in fsupc + 1..idx(f.xsup[s + 1]) { f.xlsub[c] = next.to_i32() }
+    }
+    f.xlsub[f.n] = next.to_i32()
+    f.lsub.truncate(next)
+}
+
+/// Solves `A x = b` in place for `b.len() / n` right-hand sides, one after the other in `b`.
+pub fn SparseLu.solve(f: SparseLu, mut b: [f64]) {
+    let n = f.n
+    if n == 0 { return }
+    let sides = b.len() / n
+    assert b.len() == sides * n
+    let x: Vec<f64> = Vec.filled(b.len(), 0.0)
+    for r in 0..sides { for i in 0..n { x[r * n + idx(f.perm_r[i])] = b[r * n + i] } }
+    let work: Vec<f64> = Vec.filled(n, 0.0)
+    let ns = idx(f.supno[n]) + 1
+    for s in 0..ns {
+        let fsupc = idx(f.xsup[s])
+        let nsupc = idx(f.xsup[s + 1]) - fsupc
+        let r0 = idx(f.xlsub[fsupc])
+        let nsupr = idx(f.xlsub[fsupc + 1]) - r0
+        let nrow = nsupr - nsupc
+        let luptr = f.xlusup[fsupc]
+        for r in 0..sides {
+            let v = x.slice_mut(r * n, (r + 1) * n)
+            dense_solve_unit_lower(f.lusup, luptr, nsupr, mut v, fsupc, nsupc, nsupc, 1)
+            let w = work.view_of_mut()
+            dense_mul_vector(mut w, 0, f.lusup, luptr + nsupc, nsupr, v, fsupc, nrow, nsupc)
+            for i in 0..nrow { v[idx(f.lsub[r0 + nsupc + i])] -= w[i] }
+        }
+    }
+    for back in 0..ns {
+        let s = ns - 1 - back
+        let fsupc = idx(f.xsup[s])
+        let end = idx(f.xsup[s + 1])
+        let lda = idx(f.xlsub[fsupc + 1]) - idx(f.xlsub[fsupc])
+        for r in 0..sides {
+            let v = x.slice_mut(r * n, (r + 1) * n)
+            let c = end
+            while c > fsupc {
+                c -= 1
+                let col = f.lusup.view_of()[f.xlusup[fsupc] + (c - fsupc) * lda..f.xlusup[fsupc] + (c - fsupc + 1) * lda]
+                let y = v[c] / col[c - fsupc]
+                v[c] = y
+                for i in fsupc..c { v[i] = v[i] - col[i - fsupc] * y }
+            }
+            for c in fsupc..end {
+                let y = v[c]
+                for p in f.xusub[c]..f.xusub[c + 1] { v[idx(f.usub[p])] -= y * f.ucol[p] }
+            }
+        }
+    }
+    for r in 0..sides { for i in 0..n { b[r * n + i] = x[r * n + idx(f.perm_c[i])] } }
+}

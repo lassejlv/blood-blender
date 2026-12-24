@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// The one transform `blenkernel/intern/ocean.cc` asks FFTW for: `fftw_plan_dft_c2r_2d`, from half a
+/// spectrum in doubles to a real grid, unscaled. Written for Blood, not ported from FFTW, so results
+/// agree to rounding (some 1e-16 of the largest value) and not bit for bit.
+///
+/// Any size works: an ocean is `resolution * resolution` points wide, so 49 by default. Factors of 4
+/// go first, then 2, 3, 5, 7, then larger primes at a cost of `n * p`.
+namespace sim.ocean.fft
+
+@derive(Copy)
+struct Stage { radix: u64, done: u64, twiddles: u64 }
+
+/// How to transform `n` numbers, with every sine and cosine it needs.
+pub struct Plan { n: u64, stages: Vec<Stage>, re: Vec<f64>, im: Vec<f64> }
+
+/// cos and sin of `2 pi k / n`, from an angle of at most an eighth of a turn.
+priv fn turn(k: u64, n: u64) -> (f64, f64) {
+    let k8 = (k % n) * 8
+    let octant = k8 / n
+    let rest = k8 - octant * n
+    let odd = octant & 1 == 1
+    let part = if odd { n - rest } else { rest }
+    let (s, c) = std.f64.sin_cos(std.f64.PI * part.to_f64() / (4 * n).to_f64())
+    let (x, y) = if odd { (s, c) } else { (c, s) }
+    match octant >> 1 {
+        0 => (x, y),
+        1 => (-y, x),
+        2 => (-x, -y),
+        _ => (y, -x),
+    }
+}
+
+pub fn Plan.new(n: u64) -> Plan requires n > 0 {
+    let p = Plan { n, stages: [], re: [], im: [] }
+    let rest = n
+    let done: u64 = 1
+    let radix: u64 = 4
+    while rest > 1 {
+        while rest % radix != 0 {
+            radix = if radix == 4 { 2 } else if radix == 2 { 3 } else { radix + 2 }
+            if radix > 7 && radix * radix > rest { radix = rest }
+        }
+        p.stages.push(Stage { radix, done, twiddles: p.re.len() })
+        let span = done * radix
+        for k in 0..done {
+            for q in 1..radix {
+                let (c, s) = turn(q * k, span)
+                p.re.push(c)
+                p.im.push(s)
+            }
+        }
+        if radix > 7 {
+            for k in 0..radix {
+                let (c, s) = turn(k, radix)
+                p.re.push(c)
+                p.im.push(s)
+            }
+        }
+        rest /= radix
+        done = span
+    }
+    p
+}
+
+/// Four transforms side by side, and the room to work in.
+struct Lanes { re: Vec<simd<f64, 4>>, im: Vec<simd<f64, 4>>, to_re: Vec<simd<f64, 4>>, to_im: Vec<simd<f64, 4>> }
+
+priv fn Lanes.new(n: u64) -> Lanes {
+    let zero = std.simd.f64x4.splat(0.0)
+    Lanes { re: Vec.filled(n, zero), im: Vec.filled(n, zero), to_re: Vec.filled(n, zero), to_im: Vec.filled(n, zero) }
+}
+
+@derive(Copy)
+struct C { re: simd<f64, 4>, im: simd<f64, 4> }
+
+@inline(always)
+priv fn add(a: C, b: C) -> C { C { re: a.re + b.re, im: a.im + b.im } }
+@inline(always)
+priv fn sub(a: C, b: C) -> C { C { re: a.re - b.re, im: a.im - b.im } }
+/// `a + i b`
+@inline(always)
+priv fn add_i(a: C, b: C) -> C { C { re: a.re - b.im, im: a.im + b.re } }
+/// `a - i b`
+@inline(always)
+priv fn sub_i(a: C, b: C) -> C { C { re: a.re + b.im, im: a.im - b.re } }
+@inline(always)
+priv fn scale(a: C, s: f64) -> C {
+    let v = std.simd.f64x4.splat(s)
+    C { re: a.re * v, im: a.im * v }
+}
+@inline(always)
+priv fn put(mut re: [simd<f64, 4>], mut im: [simd<f64, 4>], at: u64, x: C) { re[at] = x.re; im[at] = x.im }
+
+@inline(always)
+priv fn get(l: Lanes, at: u64) -> C { C { re: l.re[at], im: l.im[at] } }
+
+@inline(always)
+priv fn twist(l: Lanes, at: u64, c: f64, s: f64) -> C {
+    let x = l.re[at]
+    let y = l.im[at]
+    let vc = std.simd.f64x4.splat(c)
+    let vs = std.simd.f64x4.splat(s)
+    C { re: x * vc - y * vs, im: x * vs + y * vc }
+}
+
+/// Backward transform (`+i` in the exponent) of the four lanes, in order (Stockham).
+priv fn Plan.run(p: Plan, mut l: Lanes) {
+    for s in p.stages {
+        match s.radix {
+            4 => p.by4(s, mut l),
+            2 => p.by2(s, mut l),
+            3 => p.by3(s, mut l),
+            5 => p.by5(s, mut l),
+            7 => p.by7(s, mut l),
+            _ => p.by_prime(s, mut l),
+        }
+        std.mem.swap(mut l.re, mut l.to_re)
+        std.mem.swap(mut l.im, mut l.to_im)
+    }
+}
+
+priv fn Plan.by2(p: Plan, s: Stage, mut l: Lanes) {
+    let step = p.n / 2
+    for g in 0..step / s.done {
+        for k in 0..s.done {
+            let j = g * s.done + k
+            let t = s.twiddles + k
+            let a = get(l, j)
+            let b = twist(l, j + step, p.re[t], p.im[t])
+            let out = g * s.done * 2 + k
+            put(mut l.to_re, mut l.to_im, out, add(a, b))
+            put(mut l.to_re, mut l.to_im, out + s.done, sub(a, b))
+        }
+    }
+}
+
+priv fn Plan.by3(p: Plan, s: Stage, mut l: Lanes) {
+    let step = p.n / 3
+    for g in 0..step / s.done {
+        for k in 0..s.done {
+            let j = g * s.done + k
+            let t = s.twiddles + k * 2
+            let x0 = get(l, j)
+            let x1 = twist(l, j + step, p.re[t], p.im[t])
+            let x2 = twist(l, j + 2 * step, p.re[t + 1], p.im[t + 1])
+            let a = add(x1, x2)
+            let b = scale(sub(x1, x2), 0.8660254037844386)
+            let m = add(x0, scale(a, -0.5))
+            let out = g * s.done * 3 + k
+            put(mut l.to_re, mut l.to_im, out, add(x0, a))
+            put(mut l.to_re, mut l.to_im, out + s.done, add_i(m, b))
+            put(mut l.to_re, mut l.to_im, out + 2 * s.done, sub_i(m, b))
+        }
+    }
+}
+
+priv fn Plan.by4(p: Plan, s: Stage, mut l: Lanes) {
+    let step = p.n / 4
+    for g in 0..step / s.done {
+        for k in 0..s.done {
+            let j = g * s.done + k
+            let t = s.twiddles + k * 3
+            let x0 = get(l, j)
+            let x1 = twist(l, j + step, p.re[t], p.im[t])
+            let x2 = twist(l, j + 2 * step, p.re[t + 1], p.im[t + 1])
+            let x3 = twist(l, j + 3 * step, p.re[t + 2], p.im[t + 2])
+            let a = add(x0, x2)
+            let b = sub(x0, x2)
+            let c = add(x1, x3)
+            let d = sub(x1, x3)
+            let out = g * s.done * 4 + k
+            put(mut l.to_re, mut l.to_im, out, add(a, c))
+            put(mut l.to_re, mut l.to_im, out + s.done, add_i(b, d))
+            put(mut l.to_re, mut l.to_im, out + 2 * s.done, sub(a, c))
+            put(mut l.to_re, mut l.to_im, out + 3 * s.done, sub_i(b, d))
+        }
+    }
+}
+
+const C51: f64 = 0.30901699437494745
+const C52: f64 = -0.8090169943749475
+const S51: f64 = 0.9510565162951535
+const S52: f64 = 0.5877852522924731
+
+priv fn Plan.by5(p: Plan, s: Stage, mut l: Lanes) {
+    let step = p.n / 5
+    for g in 0..step / s.done {
+        for k in 0..s.done {
+            let j = g * s.done + k
+            let t = s.twiddles + k * 4
+            let x0 = get(l, j)
+            let x1 = twist(l, j + step, p.re[t], p.im[t])
+            let x2 = twist(l, j + 2 * step, p.re[t + 1], p.im[t + 1])
+            let x3 = twist(l, j + 3 * step, p.re[t + 2], p.im[t + 2])
+            let x4 = twist(l, j + 4 * step, p.re[t + 3], p.im[t + 3])
+            let a1 = add(x1, x4)
+            let b1 = sub(x1, x4)
+            let a2 = add(x2, x3)
+            let b2 = sub(x2, x3)
+            let m1 = add(x0, add(scale(a1, C51), scale(a2, C52)))
+            let m2 = add(x0, add(scale(a1, C52), scale(a2, C51)))
+            let n1 = add(scale(b1, S51), scale(b2, S52))
+            let n2 = sub(scale(b1, S52), scale(b2, S51))
+            let out = g * s.done * 5 + k
+            put(mut l.to_re, mut l.to_im, out, add(x0, add(a1, a2)))
+            put(mut l.to_re, mut l.to_im, out + s.done, add_i(m1, n1))
+            put(mut l.to_re, mut l.to_im, out + 2 * s.done, add_i(m2, n2))
+            put(mut l.to_re, mut l.to_im, out + 3 * s.done, sub_i(m2, n2))
+            put(mut l.to_re, mut l.to_im, out + 4 * s.done, sub_i(m1, n1))
+        }
+    }
+}
+
+const C71: f64 = 0.6234898018587336
+const C72: f64 = -0.2225209339563144
+const C73: f64 = -0.9009688679024191
+const S71: f64 = 0.7818314824680298
+const S72: f64 = 0.9749279121818236
+const S73: f64 = 0.4338837391175582
+
+@inline(always)
+priv fn sum3(a: C, x: f64, b: C, y: f64, c: C, z: f64) -> C { add(scale(a, x), add(scale(b, y), scale(c, z))) }
+
+priv fn Plan.by7(p: Plan, s: Stage, mut l: Lanes) {
+    let step = p.n / 7
+    for g in 0..step / s.done {
+        for k in 0..s.done {
+            let j = g * s.done + k
+            let t = s.twiddles + k * 6
+            let x0 = get(l, j)
+            let x1 = twist(l, j + step, p.re[t], p.im[t])
+            let x2 = twist(l, j + 2 * step, p.re[t + 1], p.im[t + 1])
+            let x3 = twist(l, j + 3 * step, p.re[t + 2], p.im[t + 2])
+            let x4 = twist(l, j + 4 * step, p.re[t + 3], p.im[t + 3])
+            let x5 = twist(l, j + 5 * step, p.re[t + 4], p.im[t + 4])
+            let x6 = twist(l, j + 6 * step, p.re[t + 5], p.im[t + 5])
+            let a1 = add(x1, x6)
+            let b1 = sub(x1, x6)
+            let a2 = add(x2, x5)
+            let b2 = sub(x2, x5)
+            let a3 = add(x3, x4)
+            let b3 = sub(x3, x4)
+            let m1 = add(x0, sum3(a1, C71, a2, C72, a3, C73))
+            let m2 = add(x0, sum3(a1, C72, a2, C73, a3, C71))
+            let m3 = add(x0, sum3(a1, C73, a2, C71, a3, C72))
+            let n1 = sum3(b1, S71, b2, S72, b3, S73)
+            let n2 = sum3(b1, S72, b2, -S73, b3, -S71)
+            let n3 = sum3(b1, S73, b2, -S71, b3, S72)
+            let out = g * s.done * 7 + k
+            put(mut l.to_re, mut l.to_im, out, add(x0, add(a1, add(a2, a3))))
+            put(mut l.to_re, mut l.to_im, out + s.done, add_i(m1, n1))
+            put(mut l.to_re, mut l.to_im, out + 2 * s.done, add_i(m2, n2))
+            put(mut l.to_re, mut l.to_im, out + 3 * s.done, add_i(m3, n3))
+            put(mut l.to_re, mut l.to_im, out + 4 * s.done, sub_i(m3, n3))
+            put(mut l.to_re, mut l.to_im, out + 5 * s.done, sub_i(m2, n2))
+            put(mut l.to_re, mut l.to_im, out + 6 * s.done, sub_i(m1, n1))
+        }
+    }
+}
+
+priv fn Plan.by_prime(p: Plan, s: Stage, mut l: Lanes) {
+    let r = s.radix
+    let step = p.n / r
+    let roots = s.twiddles + s.done * (r - 1)
+    let half = (r - 1) / 2
+    let zero = std.simd.f64x4.splat(0.0)
+    let a: Vec<C> = Vec.filled(half, C { re: zero, im: zero })
+    let b: Vec<C> = Vec.filled(half, C { re: zero, im: zero })
+    for g in 0..step / s.done {
+        for k in 0..s.done {
+            let j = g * s.done + k
+            let t = s.twiddles + k * (r - 1)
+            let x0 = get(l, j)
+            let all = x0
+            for q in 1..half + 1 {
+                let x = twist(l, j + q * step, p.re[t + q - 1], p.im[t + q - 1])
+                let y = twist(l, j + (r - q) * step, p.re[t + r - q - 1], p.im[t + r - q - 1])
+                a[q - 1] = add(x, y)
+                b[q - 1] = sub(x, y)
+                all = add(all, a[q - 1])
+            }
+            let out = g * s.done * r + k
+            put(mut l.to_re, mut l.to_im, out, all)
+            for h in 1..half + 1 {
+                let m = x0
+                let n = C { re: zero, im: zero }
+                let w: u64 = 0
+                for q in 0..half {
+                    w += h
+                    if w >= r { w -= r }
+                    m = add(m, scale(a[q], p.re[roots + w]))
+                    n = add(n, scale(b[q], p.im[roots + w]))
+                }
+                put(mut l.to_re, mut l.to_im, out + h * s.done, add_i(m, n))
+                put(mut l.to_re, mut l.to_im, out + (r - h) * s.done, sub_i(m, n))
+            }
+        }
+    }
+}
+
+/// Four columns of the spectrum, transformed along them, as four real then four imaginary parts a row.
+priv fn columns(p: Plan, half: [f64], width: u64, first: u64, mut out: [f64]) {
+    let l = Lanes.new(p.n)
+    if first + 4 <= width {
+        for i in 0..p.n {
+            l.re[i] = std.simd.f64x4.load_slice(half, 2 * i * width + first)
+            l.im[i] = std.simd.f64x4.load_slice(half, (2 * i + 1) * width + first)
+        }
+    } else {
+        for i in 0..p.n {
+            let x: [f64; 4] = [0.0; 4]
+            let y: [f64; 4] = [0.0; 4]
+            for c in 0..width - first {
+                x[c] = half[2 * i * width + first + c]
+                y[c] = half[(2 * i + 1) * width + first + c]
+            }
+            l.re[i] = std.simd.f64x4.from_array(x)
+            l.im[i] = std.simd.f64x4.from_array(y)
+        }
+    }
+    p.run(mut l)
+    for i in 0..p.n {
+        std.simd.f64x4.store_slice(l.re[i], mut out, i * 8)
+        std.simd.f64x4.store_slice(l.im[i], mut out, i * 8 + 4)
+    }
+}
+
+/// Up to eight rows. Two real rows make one complex transform: `a + i b` of their spectra gives the
+/// first in the real part and the second in the imaginary part.
+priv fn rows(p: Plan, mid: [f64], rows_all: u64, first: u64, plus: f64, mut out: [f32]) {
+    let l = Lanes.new(p.n)
+    let n = p.n
+    let count = out.len() / n
+    for k in 0..n / 2 + 1 {
+        let at = (k / 4) * rows_all * 8 + (k & 3)
+        // FFTW never reads the imaginary part of a number that has to be real.
+        let real = k == 0 || 2 * k == n
+        let r0: [f64; 4] = [0.0; 4]
+        let i0: [f64; 4] = [0.0; 4]
+        let r1: [f64; 4] = [0.0; 4]
+        let i1: [f64; 4] = [0.0; 4]
+        for c in 0..4 {
+            let a = 2 * c
+            if a < count {
+                r0[c] = mid[at + (first + a) * 8]
+                if !real { i0[c] = mid[at + (first + a) * 8 + 4] }
+            }
+            if a + 1 < count {
+                r1[c] = mid[at + (first + a + 1) * 8]
+                if !real { i1[c] = mid[at + (first + a + 1) * 8 + 4] }
+            }
+        }
+        let ar = std.simd.f64x4.from_array(r0)
+        let ai = std.simd.f64x4.from_array(i0)
+        let br = std.simd.f64x4.from_array(r1)
+        let bi = std.simd.f64x4.from_array(i1)
+        l.re[k] = ar - bi
+        l.im[k] = ai + br
+        if !real {
+            l.re[n - k] = ar + bi
+            l.im[n - k] = br - ai
+        }
+    }
+    p.run(mut l)
+    for k in 0..n {
+        let x = std.simd.f64x4.to_array(l.re[k])
+        let y = std.simd.f64x4.to_array(l.im[k])
+        for c in 0..4 {
+            if 2 * c < count { out[2 * c * n + k] = (x[c] + plus).to_f32() }
+            if 2 * c + 1 < count { out[(2 * c + 1) * n + k] = (y[c] + plus).to_f32() }
+        }
+    }
+}
+
+/// `half` holds `along.n` times a row of `across.n / 2 + 1` real parts and one of imaginary parts;
+/// `out` gets `along.n` rows of `across.n`, after adding `plus`. Blender keeps doubles there and turns
+/// them into floats each time it reads one. `mid` is only room to work in.
+pub fn to_real(along: Plan, across: Plan, half: [f64], mut mid: Vec<f64>, plus: f64, mut out: [f32])
+    needs { std.tasks.Tasks }
+{
+    let width = across.n / 2 + 1
+    let m = along.n
+    let room = (width + 3) / 4 * m * 8
+    if mid.len() != room { mid = Vec.filled(room, 0.0) }
+    std.tasks.par_for_chunks_mut(mut mid, m * 8) { b, mut part => columns(along, half, width, b * 4, mut part) }
+    let done: [f64] = mid
+    std.tasks.par_for_chunks_mut(mut out, across.n * 8) { b, mut part => rows(across, done, m, b * 8, plus, mut part) }
+}

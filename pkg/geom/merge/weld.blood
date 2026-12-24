@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/geometry/intern/mesh_merge_verts.cc and
+// point_merge.cc, with find_duplicate_faces from blenkernel/intern/mesh_validate.cc.
+// What is left of a mesh when vertices merge: Merge by Distance, the Weld, Mirror, Array and
+// Screw modifiers, and PLY import.
+namespace geom
+
+/// `OUT_OF_CONTEXT`: a face, or a face of the result, that stays.
+const WELD_KEPT: i32 = -1
+/// `ELEM_COLLAPSED`: nothing is left of it.
+const WELD_COLLAPSED: i32 = -2
+/// `ELEM_DUPLICATE`: another face has the same vertices.
+const WELD_DUPLICATE: i32 = -3
+const WELD_NONE: u32 = 0xffff_ffff
+
+/// Where the elements of a result come from, to carry their attributes over.
+///
+/// `dst_to_src` has the element to copy for each one in the result. The elements in `mixed` came
+/// from several: group `i` of them is `mixed_indices[mixed_offsets[i]..mixed_offsets[i + 1]]`,
+/// the copied one first for vertices and edges. `mix_*` does both at once.
+pub struct MergeMap {
+    dst_to_src: Vec<u32>
+    mixed: Vec<u32>
+    mixed_offsets: Vec<u32>
+    mixed_indices: Vec<u32>
+}
+
+/// What `mesh_merge_verts` makes: the topology, and maps to fill in the rest.
+pub struct MergedMesh {
+    edges: Vec<[u32; 2]>
+    face_offsets: Vec<u32>
+    corner_verts: Vec<u32>
+    corner_edges: Vec<u32>
+    verts: MergeMap
+    edge_map: MergeMap
+    corners: MergeMap
+    /// The face each one was, or -1 for a face that a split made: those take default values.
+    face_src: Vec<i32>
+}
+
+/// `mesh_merge_by_distance_all`, its first step: the vertex each one merges into, itself when it
+/// stays. `.None` when nothing merges. `selection` holds rising indices; the earliest vertex of a
+/// cluster in that order is the target.
+pub fn merge_targets_by_distance(positions: [math.Vec3], selection: [u32], distance: f32) -> Option<Vec<u32>> {
+    let chosen: Vec<i32> = [i.to_i32() for i in selection]
+    let tree = kdtree_new_build_indices(positions, chosen, KD_LEAF_SIZE)
+    let duplicates: Vec<i32> = Vec.filled(positions.len(), -1)
+    if tree.calc_duplicates_ordered(positions, distance, chosen, mut duplicates) == 0 { return .None }
+    .Some([if duplicates[i] == -1 { i.to_u32() } else { duplicates[i].to_u32() } for i in 0..duplicates.len()])
+}
+
+struct WeldCluster { co: math.Vec3, merged: u32 }
+
+/// `mesh_merge_by_distance_connected`, its first step: collapses edges no longer than `distance`,
+/// one after the other, each between the middles of what its ends stand for by then. `selection`
+/// is empty or has a value for each vertex, and `edge_indices` names the edges to look at.
+pub fn merge_targets_connected(
+    positions: [math.Vec3], edges: [[u32; 2]], edge_indices: [u32], selection: [bool], distance: f32,
+) -> Option<Vec<u32>> {
+    let clusters: Vec<WeldCluster> = [WeldCluster { co: positions[i], merged: 0 } for i in 0..positions.len()]
+    let target: Vec<u32> = [i.to_u32() for i in 0..positions.len()]
+    let merged: u64 = 0
+    for e in edge_indices {
+        let a = weld_root(target, edges[e.to_u64()][0])
+        let b = weld_root(target, edges[e.to_u64()][1])
+        if a == b { continue }
+        if !selection.is_empty() && (!selection[a.to_u64()] || !selection[b.to_u64()]) { continue }
+        let i = std.num.min(a, b).to_u64()
+        let j = std.num.max(a, b).to_u64()
+        let dir = sub3(clusters[j].co, clusters[i].co)
+        if dot3(dir, dir) <= distance * distance {
+            let n = clusters[j].merged
+            let influence = (n + 1).to_f32() / (clusters[i].merged + n + 2).to_f32()
+            clusters[i].co = madd3(clusters[i].co, dir, influence)
+            clusters[i].merged += n + 1
+            target[j] = i.to_u32()
+            merged += 1
+        }
+    }
+    if merged == 0 { return .None }
+    for i in 0..target.len() { target[i] = weld_root(target, i.to_u32()) }
+    .Some(move target)
+}
+
+@inline
+priv fn weld_root(target: [u32], vert: u32) -> u32 {
+    let v = vert
+    while target[v.to_u64()] != v { v = target[v.to_u64()] }
+    v
+}
+
+/// `WeldFace`: a face with a merged vertex, as a ring of corners.
+@derive(Copy)
+struct WeldFace { dst: i32, src: u32, start: u32, end: u32, corners: u32 }
+
+struct WeldRings { faces: Vec<WeldFace>, next: Vec<u32> }
+
+/// `mesh_merge_verts` (`create_merged_mesh`): merges each vertex into `vert_target[i]`, which is
+/// `i` for those that stay. A target must be its own target.
+///
+/// Edges whose ends merge disappear, and so do double edges and faces, of which the first stays.
+/// Faces lose the corners of collapsed edges, and one that then passes a vertex twice is cut in
+/// two there; the new faces come last. With `mix` the maps say how to average what merged, and
+/// without it an element takes the values of its target.
+pub fn mesh_merge_verts(
+    edges: [[u32; 2]], face_offsets: [u32], corner_verts: [u32], corner_edges: [u32], vert_target: [u32], mix: bool,
+) -> MergedMesh {
+    let affected: Vec<bool> = Vec.filled(vert_target.len(), false)
+    for i in 0..vert_target.len() {
+        let t = vert_target[i].to_u64()
+        if t != i {
+            assert vert_target[t] == vert_target[i]
+            affected[i] = true
+            affected[t] = true
+        }
+    }
+    let (edge_target, live_edges) = weld_edges(edges, vert_target, affected)
+    let (face_to_ring, rings) = weld_rings(face_offsets, corner_verts, affected)
+    let faces_num = rings.faces.len()
+    if live_edges == 0 {
+        for f in mut rings.faces { f.dst = WELD_COLLAPSED }
+    } else {
+        for i in 0..faces_num { weld_collapse(mut rings, i, corner_edges, edge_target) }
+        // Blender splits small faces first, which only leaves less to do here: they make no new
+        // faces.
+        for i in 0..faces_num {
+            if rings.faces[i].dst == WELD_KEPT { weld_split(mut rings, i, rings.faces[i].corners, corner_verts, vert_target, affected) }
+        }
+        weld_drop_doubles(mut rings, corner_verts, vert_target)
+    }
+
+    let (vert_dst, verts) = weld_map([t.to_i32() for t in vert_target], mix)
+    let (edge_dst, edge_map) = weld_map(edge_target, mix)
+    let out = MergedMesh {
+        edges: [[vert_dst[edges[e.to_u64()][0].to_u64()], vert_dst[edges[e.to_u64()][1].to_u64()]] for e in edge_map.dst_to_src],
+        face_offsets: [0], corner_verts: [], corner_edges: [],
+        verts: move verts, edge_map: move edge_map,
+        corners: MergeMap { dst_to_src: [], mixed: [], mixed_offsets: [0], mixed_indices: [] },
+        face_src: [],
+    }
+    out.corner_verts.reserve(corner_verts.len())
+    out.corner_edges.reserve(corner_verts.len())
+    out.corners.dst_to_src.reserve(corner_verts.len())
+    for f in 0..face_to_ring.len() {
+        let ring = face_to_ring[f]
+        if ring == WELD_NONE {
+            for c in face_offsets[f].to_u64()..face_offsets[f + 1].to_u64() {
+                out.corner_verts.push(vert_dst[corner_verts[c].to_u64()])
+                out.corner_edges.push(edge_dst[corner_edges[c].to_u64()])
+                out.corners.dst_to_src.push(c.to_u32())
+            }
+        } else {
+            if rings.faces[ring.to_u64()].dst != WELD_KEPT { continue }
+            weld_add_face(mut out, rings, ring.to_u64(), face_offsets, corner_verts, corner_edges, vert_target, affected, edge_target, vert_dst, edge_dst, mix)
+        }
+        out.face_offsets.push(out.corner_verts.len().to_u32())
+        out.face_src.push(f.to_i32())
+    }
+    for r in faces_num..rings.faces.len() {
+        if rings.faces[r].dst != WELD_KEPT { continue }
+        weld_add_face(mut out, rings, r, face_offsets, corner_verts, corner_edges, vert_target, affected, edge_target, vert_dst, edge_dst, mix)
+        out.face_offsets.push(out.corner_verts.len().to_u32())
+        out.face_src.push(-1)
+    }
+    out
+}
+
+/// `find_collapsed_and_weld_edges` and `find_duplicate_edges`: the edge each one becomes, or
+/// `WELD_COLLAPSED`, and how many edges with a merged end are left.
+priv fn weld_edges(edges: [[u32; 2]], vert_target: [u32], affected: [bool]) -> (Vec<i32>, u64) {
+    let target: Vec<i32> = Vec.with_capacity(edges.len())
+    let welded: Vec<u32> = []
+    for e in 0..edges.len() {
+        let a = edges[e][0].to_u64()
+        let b = edges[e][1].to_u64()
+        target.push(e.to_i32())
+        if affected[a] || affected[b] {
+            if vert_target[a] == vert_target[b] { target[e] = WELD_COLLAPSED } else { welded.push(e.to_u32()) }
+        }
+    }
+    // Edges by their lower vertex, then by the higher one.
+    let low: Vec<u32> = Vec.with_capacity(welded.len())
+    let high: Vec<u32> = Vec.with_capacity(welded.len())
+    for e in welded {
+        let a = vert_target[edges[e.to_u64()][0].to_u64()]
+        let b = vert_target[edges[e.to_u64()][1].to_u64()]
+        low.push(std.num.min(a, b))
+        high.push(std.num.max(a, b))
+    }
+    let (offsets, order) = weld_groups(low, vert_target.len())
+    let live = welded.len()
+    for g in 0..offsets.len() - 1 {
+        let from = offsets[g].to_u64()
+        let to = offsets[g + 1].to_u64()
+        if to - from < 2 { continue }
+        let group = order.slice_mut(from, to)
+        group.sort_unstable_by { x, y => high[x.to_u64()].cmp(high[y.to_u64()]).then(x.cmp(y)) }
+        let first = order[from].to_u64()
+        for k in from + 1..to {
+            let w = order[k].to_u64()
+            if high[w] != high[first] { first = w; continue }
+            target[welded[w].to_u64()] = welded[first].to_i32()
+            live -= 1
+        }
+    }
+    (target, live)
+}
+
+/// `offset_indices::build_groups_from_indices`: the positions in `groups` that name each group.
+priv fn weld_groups(groups: [u32], groups_num: u64) -> (Vec<u32>, Vec<u32>) {
+    let offsets: Vec<u32> = Vec.filled(groups_num + 1, 0)
+    for g in groups { offsets[g.to_u64() + 1] += 1 }
+    for g in 0..groups_num { offsets[g + 1] += offsets[g] }
+    let at = offsets.clone()
+    let order: Vec<u32> = Vec.filled(groups.len(), 0)
+    for i in 0..groups.len() {
+        let g = groups[i].to_u64()
+        order[at[g].to_u64()] = i.to_u32()
+        at[g] += 1
+    }
+    (offsets, order)
+}
+
+/// `weld_face_corner_ctx_alloc`: the faces with a merged vertex, and which one each face is.
+priv fn weld_rings(face_offsets: [u32], corner_verts: [u32], affected: [bool]) -> (Vec<u32>, WeldRings) {
+    let faces = if face_offsets.is_empty() { 0 } else { face_offsets.len() - 1 }
+    let face_to_ring: Vec<u32> = Vec.filled(faces, WELD_NONE)
+    let rings = WeldRings { faces: [], next: Vec.filled(corner_verts.len(), 0) }
+    for f in 0..faces {
+        let start = face_offsets[f]
+        let end = face_offsets[f + 1]
+        let any = false
+        for c in start.to_u64()..end.to_u64() { if affected[corner_verts[c].to_u64()] { any = true; break } }
+        if !any { continue }
+        for c in start..end { rings.next[c.to_u64()] = if c + 1 == end { start } else { c + 1 } }
+        face_to_ring[f] = rings.faces.len().to_u32()
+        rings.faces.push(WeldFace { dst: WELD_KEPT, src: f.to_u32(), start, end: end - 1, corners: end - start })
+    }
+    (face_to_ring, rings)
+}
+
+/// `collapse_weld_face`: takes the corners of collapsed edges out of the ring.
+priv fn weld_collapse(mut rings: WeldRings, i: u64, corner_edges: [u32], edge_target: [i32]) {
+    let f = rings.faces[i]
+    let size = f.corners
+    let previous = WELD_NONE
+    let start = WELD_NONE
+    for c in f.start..f.end + 1 {
+        if edge_target[corner_edges[c.to_u64()].to_u64()] == WELD_COLLAPSED {
+            if size == 3 { rings.faces[i].dst = WELD_COLLAPSED; return }
+            size -= 1
+        } else {
+            if start == WELD_NONE { start = c }
+            if previous != WELD_NONE { rings.next[previous.to_u64()] = c }
+            previous = c
+        }
+    }
+    // A face with two corners or fewer, which is not a face, can lose them all.
+    if previous == WELD_NONE { rings.faces[i].dst = WELD_COLLAPSED; return }
+    rings.next[previous.to_u64()] = start
+    rings.faces[i].start = start
+    rings.faces[i].end = previous
+    rings.faces[i].corners = size
+}
+
+/// `weld_face_split_recursive`: cuts a ring that passes a vertex twice into two.
+priv fn weld_split(mut rings: WeldRings, i: u64, ring_size: u32, corner_verts: [u32], vert_target: [u32], affected: [bool]) {
+    let size = ring_size
+    if size < 3 { return }
+    let end = rings.faces[i].end
+    let a_prev = end
+    let a = rings.faces[i].start
+    loop {
+        let vert_a = vert_target[corner_verts[a.to_u64()].to_u64()]
+        if !affected[vert_a.to_u64()] {
+            a_prev = a
+            a = rings.next[a.to_u64()]
+            if a == end { break }
+            continue
+        }
+        let dist_a: u32 = 1
+        let b_prev = a
+        let b = rings.next[a.to_u64()]
+        loop {
+            if vert_target[corner_verts[b.to_u64()].to_u64()] != vert_a {
+                dist_a += 1
+                b_prev = b
+                b = rings.next[b.to_u64()]
+                if b_prev == end { break }
+                continue
+            }
+            let dist_b = if dist_a < size { size - dist_a } else { 0 }
+            if dist_a == 1 || dist_b == 1 {
+                // The same vertex twice in a row: its edge has collapsed or is about to.
+            } else if dist_a == 2 && dist_b == 2 {
+                rings.faces[i].dst = WELD_COLLAPSED
+                return
+            } else {
+                rings.next[a_prev.to_u64()] = b
+                rings.next[b_prev.to_u64()] = a
+                if rings.faces[i].start == a { rings.faces[i].start = b }
+                if dist_a == 2 {
+                    // Two corners make no face: they are left out.
+                } else if dist_b == 2 {
+                    rings.faces[i].start = a
+                    rings.faces[i].end = b_prev
+                    end = b_prev
+                    size = dist_a
+                    break
+                } else {
+                    rings.faces.push(WeldFace { dst: WELD_KEPT, src: rings.faces[i].src, start: a, end: b_prev, corners: dist_a })
+                    weld_split(mut rings, rings.faces.len() - 1, dist_a, corner_verts, vert_target, affected)
+                }
+                a = b
+                size = dist_b
+                dist_a = 1
+            }
+            b_prev = b
+            b = rings.next[b.to_u64()]
+            if b_prev == end { break }
+        }
+        a_prev = a
+        if a == end { break }
+        a = rings.next[a.to_u64()]
+        if a == end { break }
+    }
+    rings.faces[i].corners = size
+}
+
+/// `weld_face_find_doubles` with `find_duplicate_faces`: of the faces with the same vertices and
+/// edges, whichever way round, the first stays.
+priv fn weld_drop_doubles(mut rings: WeldRings, corner_verts: [u32], vert_target: [u32]) {
+    let offsets: Vec<u32> = Vec.with_capacity(rings.faces.len() + 1)
+    let ordered: Vec<u32> = []
+    let kept: Vec<u32> = []
+    let first_vert: Vec<u32> = []
+    let verts: Vec<u32> = []
+    for i in 0..rings.faces.len() {
+        offsets.push(ordered.len().to_u32())
+        let f = rings.faces[i]
+        if f.dst != WELD_KEPT { continue }
+        verts.clear()
+        let c = f.start
+        loop {
+            verts.push(vert_target[corner_verts[c.to_u64()].to_u64()])
+            c = rings.next[c.to_u64()]
+            if c == f.start { break }
+        }
+        // From the lowest vertex towards its lower neighbour.
+        let n = verts.len()
+        let low: u64 = 0
+        for k in 1..n { if verts[k] < verts[low] { low = k } }
+        let forward = verts[(low + 1) % n] < verts[(low + n - 1) % n]
+        for k in 0..n { ordered.push(verts[if forward { (low + k) % n } else { (low + n - k) % n }]) }
+        kept.push(i.to_u32())
+        first_vert.push(verts[low])
+    }
+    offsets.push(ordered.len().to_u32())
+    let (groups, order) = weld_groups(first_vert, vert_target.len())
+    for g in 0..groups.len() - 1 {
+        let from = groups[g].to_u64()
+        let to = groups[g + 1].to_u64()
+        if to - from < 2 { continue }
+        let group = order.slice_mut(from, to)
+        group.sort_unstable_by { x, y =>
+            weld_face_order(ordered, offsets, kept[x.to_u64()].to_u64(), kept[y.to_u64()].to_u64()).then(x.cmp(y))
+        }
+        let first = kept[order[from].to_u64()].to_u64()
+        for k in from + 1..to {
+            let i = kept[order[k].to_u64()].to_u64()
+            if weld_face_order(ordered, offsets, first, i) == Ordering.Equal { rings.faces[i].dst = WELD_DUPLICATE } else { first = i }
+        }
+    }
+}
+
+/// `std::ranges::lexicographical_compare` of the vertices of two faces.
+priv fn weld_face_order(verts: [u32], offsets: [u32], a: u64, b: u64) -> Ordering {
+    let x = verts[offsets[a].to_u64()..offsets[a + 1].to_u64()]
+    let y = verts[offsets[b].to_u64()..offsets[b + 1].to_u64()]
+    let n = std.num.min(x.len(), y.len())
+    for k in 0..n { if x[k] != y[k] { return x[k].cmp(y[k]) } }
+    x.len().cmp(y.len())
+}
+
+/// `merge_src_to_dst_map` and `merge_propagation_map`: the element of the result that each one
+/// becomes, and the way back. Targets below 0 are elements that disappear.
+priv fn weld_map(target: Vec<i32>, mix: bool) -> (Vec<u32>, MergeMap) {
+    let n = target.len()
+    let dst: Vec<u32> = Vec.filled(n, 0)
+    let map = MergeMap { dst_to_src: [], mixed: [], mixed_offsets: [0], mixed_indices: [] }
+    let more: Vec<u32> = []
+    for i in 0..n {
+        if target[i] == i.to_i32() {
+            dst[i] = map.dst_to_src.len().to_u32()
+            map.dst_to_src.push(i.to_u32())
+        } else if target[i] >= 0 {
+            more.push(i.to_u32())
+        }
+    }
+    let more_dst: Vec<u32> = Vec.with_capacity(more.len())
+    for i in more {
+        dst[i.to_u64()] = dst[target[i.to_u64()].to_u64()]
+        more_dst.push(dst[i.to_u64()])
+    }
+    if !mix || more.is_empty() { return (dst, map) }
+    let (offsets, order) = weld_groups(more_dst, map.dst_to_src.len())
+    for d in 0..map.dst_to_src.len() {
+        if offsets[d] == offsets[d + 1] { continue }
+        map.mixed.push(d.to_u32())
+        map.mixed_indices.push(map.dst_to_src[d])
+        for k in offsets[d].to_u64()..offsets[d + 1].to_u64() { map.mixed_indices.push(more[order[k].to_u64()]) }
+        map.mixed_offsets.push(map.mixed_indices.len().to_u32())
+    }
+    (dst, map)
+}
+
+/// `fill_weld_face`: a ring's corners. A corner stands for every corner of the source face with
+/// the same vertex.
+priv fn weld_add_face(
+    mut out: MergedMesh, rings: WeldRings, ring: u64, face_offsets: [u32], corner_verts: [u32], corner_edges: [u32],
+    vert_target: [u32], affected: [bool], edge_target: [i32], vert_dst: [u32], edge_dst: [u32], mix: bool,
+) {
+    let f = rings.faces[ring]
+    let c = f.start
+    loop {
+        let vert = vert_target[corner_verts[c.to_u64()].to_u64()]
+        let edge = edge_target[corner_edges[c.to_u64()].to_u64()]
+        let at = out.corner_verts.len().to_u32()
+        out.corner_verts.push(vert_dst[vert.to_u64()])
+        out.corner_edges.push(edge_dst[edge.to_u64()])
+        let source = c
+        if affected[vert.to_u64()] {
+            let from = out.corners.mixed_indices.len()
+            for k in face_offsets[f.src.to_u64()]..face_offsets[f.src.to_u64() + 1] {
+                if vert_target[corner_verts[k.to_u64()].to_u64()] == vert { out.corners.mixed_indices.push(k) }
+            }
+            source = out.corners.mixed_indices[from]
+            if mix && out.corners.mixed_indices.len() - from > 1 {
+                out.corners.mixed.push(at)
+                out.corners.mixed_offsets.push(out.corners.mixed_indices.len().to_u32())
+            } else {
+                out.corners.mixed_indices.truncate(from)
+            }
+        }
+        out.corners.dst_to_src.push(source)
+        c = rings.next[c.to_u64()]
+        if c == f.start { break }
+    }
+}
+
+/// `point_merge_by_distance`: merges the points of `selection` that lie within `distance` of each
+/// other. Points outside the selection come first in the result.
+pub fn point_merge_by_distance(positions: [math.Vec3], selection: [u32], distance: f32) -> MergeMap {
+    let tree = kdtree_new_build_indices(positions, [i.to_i32() for i in selection], KD_LEAF_SIZE)
+    let duplicates: Vec<i32> = Vec.filled(positions.len(), -1)
+    let _ = tree.calc_duplicates(distance, mut duplicates)
+    merge_points(positions.len(), selection, [if duplicates[i] == -1 { i.to_i32() } else { duplicates[i] } for i in 0..duplicates.len()])
+}
+
+/// `merge_points`: points of `selection` with the same id become one. The groups follow the
+/// points outside the selection, in the order their ids first appear.
+pub fn merge_points(points_num: u64, selection: [u32], ids: [i32]) -> MergeMap {
+    let selected: Vec<bool> = Vec.filled(points_num, false)
+    for i in selection { selected[i.to_u64()] = true }
+    let map = MergeMap { dst_to_src: [], mixed: [], mixed_offsets: [0], mixed_indices: [] }
+    for i in 0..points_num { if !selected[i] { map.dst_to_src.push(i.to_u32()) } }
+    let kept = map.dst_to_src.len()
+    let group_of: Map<i32, u32> = Map.new()
+    let groups: Vec<u32> = Vec.with_capacity(selection.len())
+    for i in selection {
+        let id = ids[i.to_u64()]
+        if group_of.get_view(id) is .Some(g) {
+            groups.push(g.to_owned())
+        } else {
+            let g = group_of.len().to_u32()
+            group_of.insert(id, g)
+            groups.push(g)
+            map.dst_to_src.push(i)
+        }
+    }
+    let (offsets, order) = weld_groups(groups, group_of.len())
+    for g in 0..group_of.len() {
+        if offsets[g + 1] - offsets[g] < 2 { continue }
+        map.mixed.push((kept + g).to_u32())
+        for k in offsets[g].to_u64()..offsets[g + 1].to_u64() { map.mixed_indices.push(selection[order[k].to_u64()]) }
+        map.mixed_offsets.push(map.mixed_indices.len().to_u32())
+    }
+    map
+}
+
+/// The sources of the `i`-th element of `mixed`.
+@inline(always)
+priv fn MergeMap.group(m: MergeMap, i: u64) -> [u32] {
+    m.mixed_indices.view_of()[m.mixed_offsets[i].to_u64()..m.mixed_offsets[i + 1].to_u64()]
+}
+
+/// The attribute of the result: copies, and the mean where several elements merged, as
+/// `attribute_math::mix_groups` takes it.
+pub fn MergeMap.mix_f32(m: MergeMap, src: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = [src[i.to_u64()] for i in m.dst_to_src]
+    for g in 0..m.mixed.len() {
+        let weight = 1.0 / m.group(g).len().to_f32()
+        let sum: f32 = 0.0
+        for i in m.group(g) { sum += src[i.to_u64()] * weight }
+        out[m.mixed[g].to_u64()] = sum
+    }
+    out
+}
+
+/// `mix_f32` for 2D vectors, such as UV maps.
+pub fn MergeMap.mix_vec2(m: MergeMap, src: [math.Vec2]) -> Vec<math.Vec2> {
+    let out: Vec<math.Vec2> = [src[i.to_u64()] for i in m.dst_to_src]
+    for g in 0..m.mixed.len() {
+        let weight = 1.0 / m.group(g).len().to_f32()
+        let sum = v2(0.0, 0.0)
+        for i in m.group(g) { sum = add2(sum, mul2(src[i.to_u64()], weight)) }
+        out[m.mixed[g].to_u64()] = sum
+    }
+    out
+}
+
+/// `mix_f32` for 3D vectors, such as positions.
+pub fn MergeMap.mix_vec3(m: MergeMap, src: [math.Vec3]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = [src[i.to_u64()] for i in m.dst_to_src]
+    for g in 0..m.mixed.len() {
+        let weight = 1.0 / m.group(g).len().to_f32()
+        let sum = v3(0.0, 0.0, 0.0)
+        for i in m.group(g) { sum = add3(sum, mul3(src[i.to_u64()], weight)) }
+        out[m.mixed[g].to_u64()] = sum
+    }
+    out
+}
+
+/// `mix_f32` for 4D vectors and float colours.
+pub fn MergeMap.mix_vec4(m: MergeMap, src: [math.Vec4]) -> Vec<math.Vec4> {
+    let out: Vec<math.Vec4> = [src[i.to_u64()] for i in m.dst_to_src]
+    for g in 0..m.mixed.len() {
+        let weight = 1.0 / m.group(g).len().to_f32()
+        let sum = v4(0.0, 0.0, 0.0, 0.0)
+        for i in m.group(g) {
+            let v = src[i.to_u64()]
+            sum = v4(sum.x + v.x * weight, sum.y + v.y * weight, sum.z + v.z * weight, sum.w + v.w * weight)
+        }
+        out[m.mixed[g].to_u64()] = sum
+    }
+    out
+}
+
+/// `mix_f32` for integers: the mean, rounded away from zero at a half.
+pub fn MergeMap.mix_i32(m: MergeMap, src: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = [src[i.to_u64()] for i in m.dst_to_src]
+    for g in 0..m.mixed.len() {
+        let weight = (1.0f32 / m.group(g).len().to_f32()).to_f64()
+        let sum: f64 = 0.0
+        for i in m.group(g) { sum += src[i.to_u64()].to_f64() * weight }
+        out[m.mixed[g].to_u64()] = sum.round().to_i32()
+    }
+    out
+}
+
+/// `mix_f32` for flags: true when any of them is.
+pub fn MergeMap.mix_bool(m: MergeMap, src: [bool]) -> Vec<bool> {
+    let out: Vec<bool> = [src[i.to_u64()] for i in m.dst_to_src]
+    for g in 0..m.mixed.len() {
+        for i in m.group(g) { if src[i.to_u64()] { out[m.mixed[g].to_u64()] = true } }
+    }
+    out
+}

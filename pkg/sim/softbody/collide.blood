@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/softbody.cc: "collider caching and dicing" and the detection of
+// faces, edges and points that touch a collision object.
+
+namespace sim.softbody
+
+const BIG: f32 = 1.0e30
+
+priv fn outside() -> math.Aabb { math.Aabb { min: math.Vec3.splat(BIG), max: math.Vec3.splat(-BIG) } }
+
+@inline
+priv fn around(b: math.Aabb, p: math.Vec3, r: f32) -> math.Aabb {
+    math.Aabb {
+        min: math.Vec3 { x: sim.vec.min(b.min.x, p.x - r), y: sim.vec.min(b.min.y, p.y - r), z: sim.vec.min(b.min.z, p.z - r) }
+        max: math.Vec3 { x: sim.vec.max(b.max.x, p.x + r), y: sim.vec.max(b.max.y, p.y + r), z: sim.vec.max(b.max.z, p.z + r) }
+    }
+}
+
+@inline
+priv fn apart(a: math.Aabb, b: math.Aabb) -> bool {
+    a.max.x < b.min.x || a.max.y < b.min.y || a.max.z < b.min.z || a.min.x > b.max.x || a.min.y > b.max.y || a.min.z > b.max.z
+}
+
+/// `ccd_mesh_make` and `ccd_mesh_update`: the collider as it is at the end of this frame.
+pub fn Body.watch(mut b: Body, colliders: [sim.collider.Collider]) {
+    let fresh = b.targets.len() != colliders.len()
+    if fresh { b.targets.clear() }
+    for i in 0..colliders.len() {
+        let c = colliders[i]
+        if fresh || b.targets[i].verts.len() != c.xnew.len() || b.targets[i].tris.len() != c.tris.len() {
+            let t = Target { verts: c.xnew.clone(), prev: [], tris: c.tris.clone(), boxes: [], bounds: outside() }
+            if fresh { b.targets.push(move t) } else { b.targets[i] = move t }
+        } else {
+            let was = std.mem.replace(mut b.targets[i].verts, c.xnew.clone())
+            b.targets[i].prev = move was
+        }
+        // The hull is the larger thickness, whatever side it is on.
+        b.targets[i].measure(sim.vec.max(c.settings.thickness_inner, c.settings.thickness_outer))
+    }
+}
+
+pub fn Target.measure(mut t: Target, hull: f32) {
+    let all = outside()
+    for v in t.verts { all = around(all, v, hull) }
+    for v in t.prev { all = around(all, v, hull) }
+    t.bounds = all
+    t.boxes.clear()
+    for i in 0..t.tris.len() {
+        let box = outside()
+        for v in t.tris[i] {
+            box = around(box, t.verts[v.to_u64()], hull)
+            if !t.prev.is_empty() { box = around(box, t.prev[v.to_u64()], hull) }
+        }
+        t.boxes.push(box)
+    }
+}
+
+/// Where a vertex is at `time`, 0 to 1 of the frame.
+@inline
+pub fn Target.at(t: Target, v: u32, time: f32) -> math.Vec3 {
+    let p = t.verts[v.to_u64()]
+    if t.prev.is_empty() { p } else { sim.vec.madd(p.scale(time), t.prev[v.to_u64()], 1.0 - time) }
+}
+
+@derive(Copy)
+priv struct Tri { a: math.Vec3, b: math.Vec3, c: math.Vec3, no: math.Vec3 }
+
+pub fn Target.tri(t: Target, i: u64, time: f32) -> Tri {
+    let v = t.tris[i]
+    let a = t.at(v[0], time)
+    let b = t.at(v[1], time)
+    let c = t.at(v[2], time)
+    Tri { a, b, c, no: sim.vec.unit(c.sub(b).cross(a.sub(b))) }
+}
+
+/// `point_in_slice`.
+priv fn in_slice(p: math.Vec3, v: math.Vec3, l1: math.Vec3, l2: math.Vec3) -> bool {
+    let u = l2.sub(l1)
+    let on = l1
+    if !sim.vec.is_zero(u) { on = sim.vec.madd(l1, u, u.dot(v.sub(l1)) / u.dot(u)) }
+    let q = on.sub(v)
+    let len = q.dot(q)
+    if len == 0.0 { return false }
+    let h = q.dot(p.sub(v)) / len
+    h >= 0.0 && h <= 1.0
+}
+
+/// `isect_point_tri_prism_v3`.
+priv fn in_prism(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> bool {
+    in_slice(p, a, b, c) && in_slice(p, b, c, a) && in_slice(p, c, a, b)
+}
+
+/// `isect_line_segment_tri_v3`.
+priv fn segment_hits(p1: math.Vec3, p2: math.Vec3, v0: math.Vec3, v1: math.Vec3, v2: math.Vec3) -> bool {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let d = p2.sub(p1)
+    let p = d.cross(e2)
+    let a = e1.dot(p)
+    if a == 0.0 { return false }
+    let f: f32 = 1.0 / a
+    let s = p1.sub(v0)
+    let u = f * s.dot(p)
+    if u < 0.0 || u > 1.0 { return false }
+    let q = s.cross(e1)
+    let v = f * d.dot(q)
+    if v < 0.0 || u + v > 1.0 { return false }
+    let t = f * e2.dot(q)
+    !(t < 0.0 || t > 1.0)
+}
+
+/// What a collider does to a face or an edge.
+@derive(Copy)
+priv struct Contact { hit: bool = false, damp: f32, force: math.Vec3 = math.Vec3.ZERO }
+
+/// `sb_detect_face_collisionCached`: an edge of a collider goes through the face.
+priv fn face_crossed(b: Body, colliders: [sim.collider.Collider], v1: math.Vec3, v2: math.Vec3, v3: math.Vec3, damp: f32, time: f32) -> Contact {
+    let out = Contact { damp }
+    let box = around(around(around(outside(), v1, 0.0), v2, 0.0), v3, 0.0)
+    for c in 0..b.targets.len() {
+        if apart(box, b.targets[c].bounds) { continue }
+        for i in 0..b.targets[c].tris.len() {
+            if apart(box, b.targets[c].boxes[i]) { continue }
+            let t = b.targets[c].tri(i, time)
+            if segment_hits(t.a, t.b, v1, v2, v3) || segment_hits(t.b, t.c, v1, v2, v3) || segment_hits(t.c, t.a, v1, v2, v3) {
+                out.force = sim.vec.madd(out.force, t.no, -0.5)
+                out.damp = 10.0 * colliders[c].settings.soft_damping
+                out.hit = true
+            }
+        }
+    }
+    out
+}
+
+/// `sb_detect_face_pointCached`: a vertex of a collider is close to the face.
+priv fn face_near_point(b: Body, colliders: [sim.collider.Collider], v1: math.Vec3, v2: math.Vec3, v3: math.Vec3, damp: f32, time: f32) -> Contact {
+    let out = Contact { damp }
+    let box = around(around(around(outside(), v1, 0.0), v2, 0.0), v3, 0.0)
+    let no = sim.vec.unit(v3.sub(v2).cross(v1.sub(v2)))
+    for c in 0..b.targets.len() {
+        if apart(box, b.targets[c].bounds) { continue }
+        let reach = colliders[c].settings.thickness_outer
+        let k = b.targets[c].verts.len()
+        while k > 0 {
+            k -= 1
+            // Blender tests this offset, not the point itself, against the face.
+            let p = b.targets[c].at(k.to_u32(), time).sub(v2)
+            let d = p.dot(no)
+            if std.f32.abs(d) < reach && in_prism(p, v1, v2, v3) {
+                let df = if d > 0.0 { (reach - d) / reach } else { (reach + d) / reach }
+                out.damp = df * 10.0 * colliders[c].settings.soft_damping
+                out.force = sim.vec.madd(out.force, no, -(0.01 * sim.cmath.exp(-100.0 * df)))
+                out.hit = true
+            }
+        }
+    }
+    out
+}
+
+/// `scan_for_ext_face_forces`.
+pub fn Body.push_faces(mut b: Body, colliders: [sim.collider.Collider], time: f32) {
+    let damp: f32 = 0.0
+    let choke: f32 = 1.0
+    // Blender sets this once a face is not crossed, and never sets it back.
+    let tune: f32 = -10.0
+    let touched: Vec<bool> = Vec.filled(b.faces.len(), false)
+    for i in 0..b.faces.len() {
+        let f = b.faces[i]
+        let p = [b.nodes[f[0].to_u64()].pos, b.nodes[f[1].to_u64()].pos, b.nodes[f[2].to_u64()].pos]
+        let r = face_crossed(b, colliders, p[0], p[1], p[2], damp, time)
+        damp = r.damp
+        if !r.hit {
+            tune = -1.0
+            r = face_near_point(b, colliders, p[0], p[1], p[2], damp, time)
+            damp = r.damp
+        }
+        if r.hit {
+            for v in f { b.nodes[v.to_u64()].force = sim.vec.madd(b.nodes[v.to_u64()].force, r.force, tune) }
+            touched[i] = true
+            choke = sim.vec.min(sim.vec.max(damp, choke), 1.0)
+        }
+    }
+    for i in 0..b.faces.len() {
+        if touched[i] {
+            for v in b.faces[i] { b.nodes[v.to_u64()].choke2 = sim.vec.max(b.nodes[v.to_u64()].choke2, choke) }
+        }
+    }
+}
+
+/// `sb_detect_edge_collisionCached`.
+priv fn edge_crossed(b: Body, p: math.Vec3, q: math.Vec3, time: f32) -> Option<math.Vec3> {
+    let force = math.Vec3.ZERO
+    let hit = false
+    let box = around(around(outside(), p, 0.0), q, 0.0)
+    let len = p.distance(q)
+    for c in 0..b.targets.len() {
+        if apart(box, b.targets[c].bounds) { continue }
+        for i in 0..b.targets[c].tris.len() {
+            if apart(box, b.targets[c].boxes[i]) { continue }
+            let t = b.targets[c].tri(i, time)
+            if segment_hits(p, q, t.a, t.b, t.c) {
+                let i1 = p.sub(t.b).dot(t.no)
+                let i2 = q.sub(t.b).dot(t.no)
+                force = sim.vec.madd(force, t.no, -sim.vec.min(i1, i2) / len)
+                hit = true
+            }
+        }
+    }
+    if hit { .Some(force) } else { .None }
+}
+
+/// What a collider does to a point.
+@derive(Copy)
+priv struct Bump { damp: f32, force: math.Vec3, vel: math.Vec3, intrusion: f32 }
+
+/// `sb_detect_vertex_collisionCached`.
+priv fn point_near(b: Body, colliders: [sim.collider.Collider], p: math.Vec3, time: f32) -> Option<Bump> {
+    let outer = math.Vec3.ZERO
+    let inner = math.Vec3.ZERO
+    let vel = math.Vec3.ZERO
+    let damp: f32 = 1.0
+    let depth: f32 = 0.0
+    let faces: u64 = 0
+    let moving: u64 = 0
+    let side: u32 = 0
+    for c in 0..b.targets.len() {
+        let t = b.targets[c].bounds
+        if p.x < t.min.x || p.y < t.min.y || p.z < t.min.z || p.x > t.max.x || p.y > t.max.y || p.z > t.max.z { continue }
+        let s = colliders[c].settings
+        let reach = s.thickness_outer
+        let fa: f32 = 0.1 * reach - reach
+        fa = 1.0 / (fa * fa)
+        vel = math.Vec3.ZERO
+        let has_prev = !b.targets[c].prev.is_empty()
+        for i in 0..b.targets[c].tris.len() {
+            let k = b.targets[c].boxes[i]
+            if p.x < k.min.x || p.x > k.max.x || p.y < k.min.y || p.y > k.max.y || p.z < k.min.z || p.z > k.max.z { continue }
+            let f = b.targets[c].tri(i, time)
+            let d = p.sub(f.b).dot(f.no)
+            if !(d > -s.thickness_inner && d < reach && in_prism(p, f.a, f.b, f.c)) { continue }
+            let mag = std.f64.exp((-5.0 * d).to_f64()).to_f32()
+            if d > reach * 0.1 { mag = mag * fa * (d - reach) * (d - reach) }
+            damp = s.soft_damping
+            if d > 0.0 {
+                damp *= 1.0 - d / reach
+                outer = sim.vec.madd(outer, f.no, mag)
+                side = 3
+            } else {
+                inner = sim.vec.madd(inner, f.no, mag)
+                if side < 2 { side = 2 }
+            }
+            if has_prev && damp > 0.0 {
+                vel = vel.add(farthest_speed(b.targets[c], i, p, f))
+                moving += 1
+            }
+            depth += d
+            faces += 1
+        }
+    }
+    if side == 0 { return .None }
+    if moving > 0 { vel = vel.scale(1.0 / moving.to_f32()) }
+    .Some(Bump { damp, force: if side == 3 { outer } else { inner }, vel, intrusion: depth / faces.to_f32() })
+}
+
+/// `choose_winner`: how far one corner of the triangle moved in the frame.
+priv fn farthest_speed(t: Target, i: u64, p: math.Vec3, f: Tri) -> math.Vec3 {
+    let best: u64 = 0
+    let most = std.f32.abs(p.dot(f.a))
+    let second = std.f32.abs(p.dot(f.b))
+    if most < second {
+        most = second
+        best = 1
+    }
+    if most < std.f32.abs(p.dot(f.c)) { best = 2 }
+    let v = t.tris[i][best].to_u64()
+    t.verts[v].sub(t.prev[v])
+}
