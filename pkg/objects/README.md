@@ -6,7 +6,7 @@ Blender's operators for objects, collections, scenes and markers, on the documen
 |---|---|
 | `select.blood`, `select_more.blood` | selecting and hiding |
 | `add.blood`, `add_kinds.blood`, `edit.blood` | adding, deleting, duplicating, joining, shading |
-| `visual.blood` | applying what is seen, image empties |
+| `visual.blood` | applying what is seen, image empties, instances as real objects |
 | `modes.blood` | object, edit, pose, sculpt and paint modes |
 | `apply.blood` | applying and clearing transforms, moving origins |
 | `relations.blood` | parents, collections, single users, material slots |
@@ -35,7 +35,7 @@ Not in a check, because the two differ on purpose or for now:
 - `object.track_set` adds the same constraints, but nothing evaluates constraints yet, so the objects do not turn.
 - `object.speaker_add`: Blender also makes an animation track with a sound strip, and there is no animation data here yet.
 - The points of a lattice in edit mode: Blender shows numbers from anywhere.
-- `object.make_links_data` over an instanced collection: Blender forgets to count one user less for the collection it replaces.
+- The users of a collection after `object.make_links_data` or `object.duplicates_make_real` takes it from an instancer: Blender forgets to count one user less. Such a case names it in `miscounted`, and its count is left out.
 - `object.parent_no_inverse_set` with a loop among the selected objects: Blender sets the others and reports an error, here nothing changes.
 
 Copied although it looks like a mistake in Blender: `object.transforms_to_deltas` with reset leaves the rotation order on XYZ.

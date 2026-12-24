@@ -30,7 +30,7 @@ def check(name, feature, cases, scene="yard", tolerance=TOLERANCE, sweep=(), **s
 
 def op(id, *cases, name=None, **shared):
     """An operator: each case is its properties, or a whole case when it has a key of one."""
-    whole = ("props", "set", "layer", "before", "refused", "call", "context")
+    whole = ("miscounted", "props", "set", "layer", "before", "refused", "call", "context")
     full = [c if any(k in c for k in whole) else {"props": c} for c in cases or [{}]]
     check(name or id.replace(".", " "), "op." + id, full, **shared)
 
@@ -134,6 +134,11 @@ SCENES["all kinds"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [
     {"kind": "Armature", "name": "Bones"}, {"kind": "Lattice", "name": "Cage"}, {"kind": "MetaBall", "name": "Drop"}, {"kind": "Speaker", "name": "Horn"}, {"kind": "LightProbe", "name": "Probe", "type": "SPHERE"},
     {"kind": "Curves", "name": "Hair"}, {"kind": "PointCloud", "name": "Dust"}, {"kind": "Volume", "name": "Fog"}, {"kind": "GreasePencil", "name": "Ink"}]}
 
+# Instancers of every kind, one inside another.
+SCENES["instancers"] = {**SCENES["yard"], "objects": [{**o, "props": {**o["props"], **({"instance_collection": "@Collection/Garden"} if o["name"] == "Copies 2" else {}), **({"instance_type": "FACES"} if o["name"] == "House" else {})}} for o in SCENES["yard"]["objects"]] + [
+    {"name": "Nest", "props": at(1, 1, 1, (0.2, 0, 0.4), (2, 2, 2), instance_type="COLLECTION", instance_collection="@Collection/Crates")}],
+    "collections": SCENES["yard"]["collections"] + [{"name": "Crates", "in": "", "objects": ["Shed", "Copies"], "props": {"instance_offset": [1, 0, 2]}}],
+    "scenes": [{**SCENES["yard"]["scenes"][0], "objects": SCENES["yard"]["scenes"][0]["objects"] + ["Nest"]}]}
 SCENES["pictures"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [{"kind": "Image", "name": "Photo", "props": {"source": "GENERATED", "generated_type": "BLANK"}}, {"kind": "Speaker", "name": "Horn"}], "objects": SCENES["yard"]["objects"] + [{"name": "Horn", "data": "Speaker/Horn"}],
                       "scenes": [{**SCENES["yard"]["scenes"][0], "objects": SCENES["yard"]["scenes"][0]["objects"] + ["Horn"]}]}
 
@@ -326,9 +331,8 @@ op("object.parent_no_inverse_set", *[{"props": {"keep_transform": k}, "layer": {
 op("object.track_clear", *[{"props": {"type": t}, "layer": {"select": ["House", "Sun", "Shed"], "active": "Shed"}} for t in ("CLEAR", "CLEAR_KEEP_TRANSFORM")], scene="linked")
 op("object.make_links_data", *[{"props": {"type": t}, "layer": {"select": EVERYTHING, "active": a}}
                                for t in ("OBDATA", "MATERIAL", "GROUPS", "MODIFIERS", "CONSTRAINTS", "LIGHT_LINKING", "SHADOW_LINKING") for a in ("House", "Copies", "Door.L", "Sun", "Sign")],
-   # Blender forgets to count one user less for the collection that is replaced, so here none is.
-   {"props": {"type": "DUPLICOLLECTION"}, "layer": {"select": ["Handle", "Camera", "Copies"], "active": "Copies"}}, {"props": {"type": "DUPLICOLLECTION"}, "layer": {"select": ["Handle", "Shed"], "active": "House"}},
-   scene="linked")
+   # Blender forgets to count one user less for the collection that is replaced.
+   *[{"props": {"type": "DUPLICOLLECTION"}, "miscounted": ["Lights"], "layer": {"select": EVERYTHING, "active": a}} for a in ("House", "Copies", "Sun")], scene="linked")
 op("object.make_links_scene", {"props": {"scene": "Other"}, "layer": {"select": ["House", "Lamp.L", "Handle"]}}, {"props": {"scene": "Other"}, "layer": {"select": []}}, {"props": {"scene": "Scene"}, "refused": True}, scene="two scenes")
 op("object.data_instance_add", *[{"props": {"type": t, "name": n, **more}} for t, n, more in (
     ("MESH", "Sheet", {}), ("MESH", "Tin", {"location": [1, 2, 3], "rotation": [0.1, 0.2, 0.3]}), ("CURVE", "Wire", {"align": "CURSOR"}), ("CURVE", "Words", {}), ("CURVE", "Skin", {}), ("LIGHT", "Day", {"scale": [2, 2, 2]}), ("CAMERA", "Lens", {}))],
@@ -406,6 +410,10 @@ kind("EMPTY", "Object/Handle", *[{"empty_display_type": t, "empty_display_size":
      {"instance_type": "COLLECTION", "instance_collection": "@Collection/Far"})
 op("object.empty_image_add", *[{"name": "Photo", **p} for p in PLACES], {"props": {"name": "Nothing"}, "refused": True}, {"props": {}, "refused": True}, scene="pictures")
 op("object.duplicate", *[{"props": {"linked": l}, "layer": {"select": EVERYTHING + list(OF_KIND)}} for l in (False, True)], name="object duplicate every kind", scene="every mode")
+HOUSE = lambda **k: {"House": {"instance_type": "FACES", **k}}
+op("object.duplicates_make_real", *[{"props": {"use_base_parent": b, "use_hierarchy": h}, "miscounted": ["Lights", "Garden", "Crates"], "layer": {"select": s}, "set": x} for b in (False, True) for h in (False, True) for s, x in (
+    (["Copies", "Shed"], {}), (["Copies 2"], HOUSE(instance_type="NONE")), (["Nest"], {}), (["House"], HOUSE()), (["House"], HOUSE(use_instance_faces_scale=True, instance_faces_scale=0.5)),
+    (["House", "Copies"], HOUSE(instance_type="VERTS", use_instance_vertices_rotation=True)))], {"layer": {"select": ["Shed"]}}, scene="instancers")
 
 
 def main():

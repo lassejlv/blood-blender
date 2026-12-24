@@ -263,6 +263,9 @@ def tree(top, vl, depth, lines):
         tree(child, vl, depth + 1, lines)
 
 
+MISCOUNTED = set()  # Blocks of this case whose users Blender itself loses count of.
+
+
 def state(w, table):
     vl = bpy.context.view_layer
     vl.update()
@@ -296,7 +299,7 @@ def state(w, table):
             blocks = [b for b in blocks if b.type not in {"RENDER_RESULT", "COMPOSITING"}]
         if not blocks:
             continue
-        out[kind] = items.text(["%s, %d users%s" % (b.name, b.users, ", fake" if b.use_fake_user else "") for b in blocks])
+        out[kind] = items.text(["%s, %d users%s" % (b.name, b.users, ", fake" if b.use_fake_user else "") if b.name not in MISCOUNTED else b.name for b in blocks])
         for b in blocks:
             name, lines = "%s %s" % (kind, b.name), []
             paths = [p for p in table[kind] if hasattr(b, p.split("|")[-1].split(".")[0])]
@@ -337,6 +340,8 @@ def run(name, props):
 
 
 def scene(case, w):
+    MISCOUNTED.clear()
+    MISCOUNTED.update(case.get("miscounted", ()))
     build(items.read(case["scene"]), case.get("meshes", {}))
     table = items.read(case["fields"])
     for name, props in case.get("set", {}).items():
