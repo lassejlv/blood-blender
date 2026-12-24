@@ -40,12 +40,29 @@ pub fn into_mesh(mut m: formats.Mesh, materials: [core.Ptr]) -> core.Mesh fails 
     let attrs = std.mem.take(mut m.attributes)
     attrs.reverse()
     while (try attrs.pop()).ok() is .Some(a) { out.attributes.push(attribute(move a)) }
-    if !m.material_index.is_empty() { out.put<i32>("material_index", .Face, [i.to_i32() for i in m.material_index]) }
-    if !m.sharp_faces.is_empty() { out.put<bool>("sharp_face", .Face, std.mem.take(mut m.sharp_faces)) }
+    if m.all_faces || !m.material_index.is_empty() { out.put<i32>("material_index", .Face, [i.to_i32() for i in m.material_index]) }
+    if m.all_faces || !m.sharp_faces.is_empty() { out.put<bool>("sharp_face", .Face, std.mem.take(mut m.sharp_faces)) }
     if !m.sharp_edges.is_empty() { out.put<bool>("sharp_edge", .Edge, std.mem.take(mut m.sharp_edges)) }
-    if !m.corner_normals.is_empty() { out.put<math.Vec3>("custom_normal", .Corner, std.mem.take(mut m.corner_normals)) }
     if out.broken() is .Some(why) { fail .Failed("${m.name}: $why") }
+    if m.corner_normals.len() == out.corners_num() && out.corners_num() > 0 { set_normals(mut out, m) }
     out
+}
+
+/// `mesh_set_custom_normals` and `mesh_set_custom_normals_from_verts`.
+priv fn set_normals(mut out: core.Mesh, m: formats.Mesh) {
+    if !m.vertex_normals { geonodes_mesh.set_corner_normals(mut out, m.corner_normals.clone()); return }
+    let want: Vec<math.Vec3> = Vec.filled(out.verts_num(), math.Vec3.ZERO)
+    for c in 0..out.corners_num() { want[out.corner_verts[c].to_u64()] = m.corner_normals[c] }
+    geom.normals_normalize(mut want)
+    let edges: Vec<bool> = if out.attribute<bool>("sharp_edge") is .Some(v) { v.to_vec() } else { Vec.filled(out.edges_num(), false) }
+    let faces: Vec<bool> = if out.attribute<bool>("sharp_face") is .Some(v) { v.to_vec() } else { [] }
+    let data: Vec<geom.Short2> = Vec.filled(out.corners_num(), geom.Short2 { x: 0, y: 0 })
+    let map = geom.build_vert_to_face_map(out.face_offsets.view_of(), out.corner_verts.view_of(), out.verts_num())
+    let (verts, flat) = (geonodes.vert_normals_true(out), geonodes.face_normals_true(out))
+    geom.normals_corner_custom_set_from_verts(out.positions.view_of(), out.face_offsets.view_of(), out.corner_verts.view_of(), out.corner_edges.view_of(),
+        map.span(), verts.view_of(), flat.view_of(), faces.view_of(), edges.view_of(), mut want, mut data)
+    out.put("sharp_edge", .Edge, move edges)
+    out.put("custom_normal", .Corner, [[d.x, d.y] for d in data])
 }
 
 priv fn handle(h: formats.Handle) -> core.HandleType { match h { .Free => .Free, .Auto => .Auto, .Vector => .Vector, .Aligned => .Aligned } }
@@ -101,12 +118,21 @@ priv fn at(links: [core.Ptr], i: u32) -> core.Ptr fails { ops.Error } {
     links[i.to_u64()]
 }
 
-/// Appends a decoded scene to the session's current undo step.
-pub fn append(mut c: ops.Context, move s: formats.Scene, reuse: bool) -> ops.Status fails { ops.Error } {
-    if s.nodes.is_empty() { return .Cancelled }
+/// How a scene becomes part of the document.
+@derive(Copy)
+pub struct Taken {
+    /// Take materials that are there already, by their names.
+    reuse: bool = false,
+    /// Turns stay quaternions. Otherwise they become Euler angles.
+    quaternions: bool = false,
+}
+
+/// Adds a decoded scene to the document, selected. What was selected before stays so.
+pub fn append(mut c: ops.Context, move s: formats.Scene, how: Taken) fails { ops.Error } {
     for w in s.warnings { c.warn(w) }
+    if s.nodes.is_empty() { return }
     let materials: Vec<core.Ptr> = []
-    for m in s.materials { materials.push(add_material(mut c.doc, s, m, reuse)) }
+    for m in s.materials { materials.push(add_material(mut c.doc, s, m, how.reuse)) }
     let meshes: Vec<core.Ptr> = []
     for i in 0..s.meshes.len() {
         let m = into_mesh(mut s.meshes[i], materials)?
@@ -116,11 +142,18 @@ pub fn append(mut c: ops.Context, move s: formats.Scene, reuse: bool) -> ops.Sta
     for a in s.curves { curves.push(c.doc.main.curves.add(a.name, curve(a, materials))) }
     let points: Vec<core.Ptr> = []
     for i in 0..s.points.len() {
-        let p = formats.Mesh { name: s.points[i].name.clone(), positions: std.mem.take(mut s.points[i].positions), attributes: std.mem.take(mut s.points[i].attributes) }
-        if !s.points[i].radii.is_empty() { p.attributes.push(formats.Attribute { name: "radius", domain: .Point, values: .Float(std.mem.take(mut s.points[i].radii)) }) }
-        let m = into_mesh(mut p, materials)?
-        points.push(c.doc.main.meshes.add(p.name, move m))
-        c.warn("Point cloud ${p.name} stored as a vertex-only mesh")
+        let cloud = core.PointCloud { positions: std.mem.take(mut s.points[i].positions), materials: slots(s.points[i].materials, materials),
+            type: if s.points[i].splats { .GaussianSplat } else { .Points } }
+        if !s.points[i].radii.is_empty() { cloud.attributes.push(core.Attribute { name: "radius", domain: .Point, data: .Float(std.mem.take(mut s.points[i].radii)) }) }
+        let more = std.mem.take(mut s.points[i].attributes)
+        more.reverse()
+        while (try more.pop()).ok() is .Some(a) {
+            let made = attribute(move a)
+            // Blender keeps the colour and opacity of splats as four plain numbers.
+            if s.points[i].splats && made.name == "radiance:base" && made.data is .FloatColor(v) { made.data = .Float4([[x.x, x.y, x.z, x.w] for x in v]) }
+            cloud.attributes.push(move made)
+        }
+        points.push(c.doc.main.point_clouds.add(s.points[i].name, move cloud))
     }
     let objects: Vec<core.Ptr> = []
     let paths: Map<str, core.Ptr> = Map.new()
@@ -134,7 +167,9 @@ pub fn append(mut c: ops.Context, move s: formats.Scene, reuse: bool) -> ops.Sta
         }
         let obj = core.Object { data, location: n.translation, rotation_mode: .Quaternion, rotation_quaternion: n.rotation, scale: n.scale,
             matrix_parent_inverse: n.offset ?? math.Mat4.IDENTITY, hide_viewport: !n.visible }
-        if n.euler is .Some(e) {
+        let euler = n.euler
+        if euler is .None && !how.quaternions { euler = .Some(formats.euler_of(formats.quat_matrix(n.rotation), .Xyz)) }
+        if euler is .Some(e) {
             obj.rotation_mode = match e.order { .Xyz => .Xyz, .Xzy => .Xzy, .Yzx => .Yzx, .Yxz => .Yxz, .Zxy => .Zxy, .Zyx => .Zyx }
             obj.rotation_euler = math.Vec3.new(e.x, e.y, e.z)
         }
@@ -150,8 +185,6 @@ pub fn append(mut c: ops.Context, move s: formats.Scene, reuse: bool) -> ops.Sta
             edit[0].parent = parent
         }
     }
-    c.doc.deselect_all()
     c.doc.select(objects, true)
-    c.doc.set_active(objects[0])
-    .Finished
+    c.doc.set_active(objects[objects.len() - 1])
 }
