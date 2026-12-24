@@ -22,6 +22,7 @@ bm.to_mesh(mut mesh)
 
 - **Order.** A new element takes the slot that was freed last, as in Blender's memory pools, and the cycles around vertices and edges are kept the same way. So the vertices, edges, faces and corners of the result come in Blender's order.
 - **Edit mode** has no BMesh of its own: `core.Mesh` holds the selection as attributes, and an operator builds a BMesh for as long as it runs.
+- **Operators** of `bmesh/operators/` are in `operators/`, as methods that return what they made: `bm.extrude_face_region(geom, how)`. Modifiers call them too. The edit mode operators in `pkg/mesh_edit` add the selection around them.
 - **Left out:** multires displacement, shape keys and custom normals in edit mode. Walkers and paths that only read a mesh are in `pkg/mesh_select`.
 
 `fixtures/edits.py` makes random edits with Blender's own `bmesh` module, and the test repeats them. `SEEDS=12` makes more of them.
