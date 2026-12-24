@@ -44,9 +44,12 @@ def snapshot(ctx):
     for child in layer.layer_collection.children:
         visit(child, "")
     for obj in sorted(ctx.scene.objects, key=lambda o: o.name):
-        names.append(obj.name)
+        kids = obj.instance_collection
+        names.extend([obj.name, obj.data.name if obj.data else "", kids.name if kids else ""])
         exists = obj.name in layer.objects
         flags.extend([exists, exists and obj.hide_get(), exists and obj.visible_get(), exists and obj.select_get()])
+    home = layer.active_layer_collection.collection
+    names.extend(["" if home == ctx.scene.collection else home.name, layer.objects.active.name if layer.objects.active else ""])
     return names, list(map(int, flags))
 
 
@@ -71,6 +74,10 @@ def run(case, output):
                     collection.children.link(nested)
                     nested.objects.link(bpy.data.objects["Light"])
                     collection.objects.unlink(bpy.data.objects["Light"])
+                    if case.get("sibling"):
+                        other = bpy.data.collections.new("Other")
+                        ctx.scene.collection.children.link(other)
+                        other.objects.link(bpy.data.objects["Camera"])
                     ctx.window.cursor_warp(r.x + 89, r.y + r.height - 33)
                 elif step == 1:
                     bpy.ops.outliner.item_activate("INVOKE_DEFAULT")
@@ -81,6 +88,8 @@ def run(case, output):
                         result = getattr(bpy.ops.outliner, op)()
                         if "FINISHED" not in result:
                             raise RuntimeError((op, result))
+                    if "active" in case:
+                        ctx.view_layer.active_layer_collection = ctx.view_layer.layer_collection.children[case["active"]]
                     step = 3
                     # Object selection sync replaces the Outliner selection on the next redraw.
                     if "collection_objects_select" not in case.get("setup", []):
