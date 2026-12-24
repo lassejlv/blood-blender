@@ -1,4 +1,4 @@
-/* Cross-platform stub for `pkg/ui_desktop` on Linux and Windows. */
+/* Desktop stubs, with a native single-file picker on Linux. */
 #include "desktop_abi.h"
 
 #include <stddef.h>
@@ -7,6 +7,10 @@ static void stub_clear_out(uint64_t *out_token, uint64_t *out_len) {
     if (out_token != NULL) *out_token = 0;
     if (out_len != NULL) *out_len = 0;
 }
+
+#ifdef __linux__
+#include "dialog_linux.h"
+#endif
 
 int32_t blood_ui_desktop_open_files(
     const uint8_t *title, uint64_t title_len,
@@ -17,6 +21,11 @@ int32_t blood_ui_desktop_open_files(
     uint64_t *out_token,
     uint64_t *out_len
 ) {
+#ifdef __linux__
+    if (flags == BLOOD_DESKTOP_OPEN_FILES)
+        return choose_path(0, title, title_len, prompt, prompt_len, dir, dir_len, NULL, 0,
+                           exts_nl, exts_nl_len, out_token, out_len);
+#endif
     (void)title; (void)title_len;
     (void)prompt; (void)prompt_len;
     (void)dir; (void)dir_len;
@@ -35,6 +44,10 @@ int32_t blood_ui_desktop_save_file(
     uint64_t *out_token,
     uint64_t *out_len
 ) {
+#ifdef __linux__
+    return choose_path(1, title, title_len, prompt, prompt_len, dir, dir_len, default_name, default_name_len,
+                       exts_nl, exts_nl_len, out_token, out_len);
+#else
     (void)title; (void)title_len;
     (void)prompt; (void)prompt_len;
     (void)dir; (void)dir_len;
@@ -42,9 +55,17 @@ int32_t blood_ui_desktop_save_file(
     (void)exts_nl; (void)exts_nl_len;
     stub_clear_out(out_token, out_len);
     return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+#endif
 }
 
 uint64_t blood_ui_desktop_result_copy(uint64_t token, uint8_t *out, uint64_t out_cap) {
+#ifdef __linux__
+    if (desktop_path && token == desktop_token && out && out_cap >= strlen(desktop_path)) {
+        uint64_t n = strlen(desktop_path);
+        memcpy(out, desktop_path, n);
+        return n;
+    }
+#endif
     (void)token;
     (void)out;
     (void)out_cap;
@@ -52,6 +73,12 @@ uint64_t blood_ui_desktop_result_copy(uint64_t token, uint8_t *out, uint64_t out
 }
 
 void blood_ui_desktop_result_free(uint64_t token) {
+#ifdef __linux__
+    if (token == desktop_token) {
+        free(desktop_path);
+        desktop_path = NULL;
+    }
+#endif
     (void)token;
 }
 
