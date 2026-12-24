@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Port of source/blender/bmesh/tools/bmesh_beautify.cc and operators/bmo_beautify.cc of Blender
+// 5.3.1: turns edges between two triangles of a mesh until no turn makes them better.
+//
+// What a turn leaves behind follows from BM_edge_rotate, BM_faces_join and BM_face_split: which
+// corner a triangle starts at, which of its two faces an edge lists first (that decides which way
+// it turns next), and which places in the mesh the new edge and triangles take.
+namespace geom
+
+@derive(Copy, Eq, Show)
+pub enum BeautifyMethod {
+    /// Area against perimeter, seen from above the two triangles.
+    Area
+    /// The flatter angle between the triangles.
+    Angle
+}
+
+/// A mesh after `beautify_fill`. Vertices stay as they are.
+pub struct BeautifiedMesh {
+    face_offsets: Vec<u32>
+    corner_verts: Vec<u32>
+    corner_edges: Vec<u32>
+    edges: Vec<[u32; 2]>
+    /// For each face, corner and edge the one of the source to take attributes from.
+    face_src: Vec<u32>
+    corner_src: Vec<u32>
+    edge_src: Vec<u32>
+    /// The faces and edges that a turn made, `geom.out` of the operator.
+    face_new: Vec<bool>
+    edge_new: Vec<bool>
+}
+
+/// A face with three corners: edge `k` runs from vertex `k` to the next. `src` are corners of
+/// the source.
+@derive(Copy)
+struct BmTri { v: [u32; 3], e: [u32; 3], src: [u32; 3], face: u32, state: u8 }
+
+const BM_FREE: u8 = 0
+/// A face of the source that is not a triangle.
+const BM_OTHER: u8 = 1
+const BM_OLD: u8 = 2
+const BM_NEW: u8 = 3
+
+/// `f0` is the face of `e->l`, `f1` the other one, both only right when two faces use the edge.
+/// `at` is the place in the list of edges that may turn.
+@derive(Copy)
+struct BmEdge { v0: u32, v1: u32, f0: u32, f1: u32, users: u32, at: u32, src: u32, state: u8 }
+
+struct BmBeautify {
+    tris: Vec<BmTri>
+    edges: Vec<BmEdge>
+    /// The place that the next new face or edge takes, `PF_UNSET` for one at the end.
+    free_face: u32
+    free_edge: u32
+    pairs: TriEdgeSet
+    /// How many edges join each pair of vertices.
+    pair_users: Vec<u32>
+    /// Edge by place in the list.
+    list: Vec<u32>
+    heap: Heap
+    table: Vec<HeapNode>
+    /// The states each edge has been in: its place, its vertices, and the two across.
+    seen: TriSet<[u32; 5]>
+}
+
+@inline(always)
+priv fn bm_next(k: u64) -> u64 { if k == 2 { 0 } else { k + 1 } }
+
+/// Which edge of the triangle `e` is.
+@inline(always)
+priv fn bm_side(t: BmTri, e: u32) -> u64 { if t.e[0] == e { 0 } else if t.e[1] == e { 1 } else { 2 } }
+
+/// The corner across from the edge.
+@inline(always)
+priv fn bm_across(t: BmTri, e: u32) -> u64 { bm_next(bm_next(bm_side(t, e))) }
+
+/// `angle_normalized_v3v3`.
+priv fn bm_angle(a: math.Vec3, b: math.Vec3) -> f32 {
+    if dot3(a, b) >= 0.0 { return 2.0 * safe_asinf(dist3(a, b) / 2.0) }
+    PRIM_PI - 2.0 * safe_asinf(dist3(a, neg3(b)) / 2.0)
+}
+
+/// `BM_verts_calc_rotate_beauty` on positions: below zero when the edge 1-3 is better than 2-4,
+/// `F32_MAX` when it cannot be used.
+pub fn verts_calc_rotate_beauty(
+    v1: math.Vec3, v2: math.Vec3, v3: math.Vec3, v4: math.Vec3, lock_degenerate: bool, method: BeautifyMethod,
+) -> f32 {
+    if method == .Area { return polyfill_edge_calc_rotate_beauty__area(v1, v2, v3, v4, lock_degenerate) }
+    let angle_24 = bm_angle(normal_tri_v3(v2, v3, v4), normal_tri_v3(v2, v4, v1))
+    let (no_a, len_a) = normal_tri_len_v3(v1, v2, v3)
+    let (no_b, len_b) = normal_tri_len_v3(v1, v3, v4)
+    if len_a == 0.0 || len_b == 0.0 { return F32_MAX }
+    bm_angle(no_a, no_b) - angle_24
+}
+
+/// `bm_edge_calc_rotate_beauty`.
+priv fn bm_edge_cost(m: BmBeautify, positions: [math.Vec3], vert_tag: [bool], method: BeautifyMethod, e: u32) -> f32 {
+    let edge = m.edges[e.to_u64()]
+    let a = m.tris[edge.f0.to_u64()]
+    let b = m.tris[edge.f1.to_u64()]
+    let k = bm_side(a, e)
+    let v1 = a.v[bm_across(a, e)].to_u64()
+    let v3 = b.v[bm_across(b, e)].to_u64()
+    if !vert_tag.is_empty() && vert_tag[v1] == vert_tag[v3] { return F32_MAX }
+    if v1 == v3 { return F32_MAX }
+    verts_calc_rotate_beauty(
+        positions[v1], positions[a.v[k].to_u64()], positions[v3], positions[a.v[bm_next(k)].to_u64()], true, method,
+    )
+}
+
+/// The edge with its place in the list, as it is or, with `turned`, as it would be after a turn.
+priv fn bm_edge_state(m: BmBeautify, e: u32, turned: bool) -> [u32; 5] {
+    let edge = m.edges[e.to_u64()]
+    let a = m.tris[edge.f0.to_u64()]
+    let b = m.tris[edge.f1.to_u64()]
+    let x = a.v[bm_across(a, e)]
+    let y = b.v[bm_across(b, e)]
+    let f0 = std.num.min(x, y)
+    let f1 = std.num.max(x, y)
+    let v0 = std.num.min(edge.v0, edge.v1)
+    let v1 = std.num.max(edge.v0, edge.v1)
+    if turned { [edge.at, f0, f1, v0, v1] } else { [edge.at, v0, v1, f0, f1] }
+}
+
+@inline(always)
+priv fn bm_state_slot(s: TriSet<[u32; 5]>, k: [u32; 5]) -> u64 {
+    tri_set_slot(
+        s, k, k[0].to_u64() * 3 + k[1].to_u64() + k[2].to_u64(),
+        k[3].to_u64() ^ (k[4].to_u64() << 12u8) ^ (k[2].to_u64() << 20u8),
+    )
+}
+
+priv fn bm_state_add(mut s: TriSet<[u32; 5]>, key: [u32; 5]) {
+    let at = bm_state_slot(s, key)
+    if s.slots[at] != PF_UNSET { return }
+    s.slots[at] = s.keys.len().to_u32()
+    s.keys.push(key)
+    if s.keys.len() * 2 <= s.slots.len() { return }
+    s.slots = Vec.filled(s.slots.len() * 2, PF_UNSET)
+    for i in 0..s.keys.len() {
+        let k = s.keys[i]
+        let to = bm_state_slot(s, k)
+        s.slots[to] = i.to_u32()
+    }
+}
+
+priv fn bm_pair_add(mut m: BmBeautify, a: u32, b: u32) {
+    let id = tri_edge_add(mut m.pairs, a, b).to_u64()
+    if id == m.pair_users.len() { m.pair_users.push(0) }
+    m.pair_users[id] += 1
+}
+
+/// A triangle in place of `old` for one of the edges around the quad, first in the edge's list.
+@inline(always)
+priv fn bm_edge_face(mut m: BmBeautify, e: u32, old: u32, now: u32) {
+    let i = e.to_u64()
+    if m.edges[i].f0 == old { m.edges[i].f0 = now }
+    else if m.edges[i].f1 == old {
+        m.edges[i].f1 = m.edges[i].f0
+        m.edges[i].f0 = now
+    }
+}
+
+/// `BM_edge_rotate` with `BM_EDGEROT_CHECK_EXISTS`: the new edge, `PF_UNSET` when its vertices
+/// have one already.
+priv fn bm_edge_rotate(mut m: BmBeautify, e: u32) -> u32 {
+    let edge = m.edges[e.to_u64()]
+    let a = m.tris[edge.f0.to_u64()]
+    let b = m.tris[edge.f1.to_u64()]
+    // The first face is p, q, r and the second one q, p, t.
+    let ka = bm_side(a, e)
+    let kr = bm_across(a, e)
+    let kq = bm_next(ka)
+    let p = a.v[ka]
+    let q = a.v[kq]
+    let r = a.v[kr]
+    let kb = bm_side(b, e)
+    let kt = bm_across(b, e)
+    let t = b.v[kt]
+    if r == t { return PF_UNSET }
+    let pair = tri_edge_find(m.pairs, r, t)
+    if pair != PF_UNSET && m.pair_users[pair.to_u64()] > 0 { return PF_UNSET }
+    // Both run from p to q when the faces disagree about their side; the second one is then
+    // turned over, and one of the new ones turned back.
+    let flipped = b.v[kb] == p
+    let kp = if flipped { kb } else { bm_next(kb) }
+    // Edge p-t is the one after the corner p, or before it in a face that runs the other way.
+    let e_pt = if flipped { b.e[kt] } else { b.e[kp] }
+    let e_tq = if flipped { b.e[bm_next(kb)] } else { b.e[kt] }
+    let e_qr = a.e[kq]
+    let e_rp = a.e[kr]
+
+    let en = m.free_edge
+    if en == PF_UNSET {
+        en = m.edges.len().to_u32()
+        m.edges.push(edge)
+    }
+    let f1 = m.free_face
+    if f1 == PF_UNSET {
+        f1 = m.tris.len().to_u32()
+        m.tris.push(a)
+    }
+    let f2 = edge.f1
+    m.free_edge = e
+    m.free_face = edge.f0
+    m.edges[e.to_u64()].state = BM_FREE
+    m.tris[edge.f0.to_u64()].state = BM_FREE
+    let old = tri_edge_find(m.pairs, p, q).to_u64()
+    m.pair_users[old] -= 1
+    bm_pair_add(mut m, r, t)
+
+    m.tris[f1.to_u64()] = if flipped {
+        BmTri { v: [r, t, p], e: [en, e_pt, e_rp], src: [a.src[kr], b.src[kt], b.src[kp]], face: a.face, state: BM_NEW }
+    } else {
+        BmTri { v: [r, p, t], e: [e_rp, e_pt, en], src: [a.src[kr], b.src[kp], b.src[kt]], face: a.face, state: BM_NEW }
+    }
+    m.tris[f2.to_u64()] = BmTri {
+        v: [q, r, t], e: [e_qr, en, e_tq], src: [a.src[kq], a.src[kr], b.src[kt]], face: a.face, state: BM_NEW,
+    }
+    m.edges[en.to_u64()] = BmEdge { v0: r, v1: t, f0: f2, f1, users: 2, at: edge.at, src: edge.src, state: BM_NEW }
+    bm_edge_face(mut m, e_qr, edge.f0, f2)
+    bm_edge_face(mut m, e_rp, edge.f0, f1)
+    bm_edge_face(mut m, e_pt, edge.f1, f1)
+    bm_edge_face(mut m, e_tq, edge.f1, f2)
+    en
+}
+
+/// `bmesh.ops.beautify_fill`. `rotate` lists the edges that may turn, in the order they are
+/// looked at, which matters when two are equally bad; those that two triangles do not share are
+/// left out. `faces` says which faces may change, and empty means all. With `vert_tag` an edge
+/// only turns when one of the two vertices it would join is tagged; empty means no such rule.
+pub fn bm_beautify_fill(
+    positions: [math.Vec3], edges: [[u32; 2]], face_offsets: [u32], corner_verts: [u32], corner_edges: [u32],
+    rotate: [u32], faces: [bool], vert_tag: [bool], method: BeautifyMethod,
+) -> BeautifiedMesh {
+    let faces_num = if face_offsets.is_empty() { 0 } else { face_offsets.len() - 1 }
+    let m = BmBeautify {
+        tris: Vec.with_capacity(faces_num + 1), edges: Vec.with_capacity(edges.len() + 1), free_face: PF_UNSET,
+        free_edge: PF_UNSET, pairs: tri_edge_set_new(edges.len() + rotate.len()), pair_users: [], list: [],
+        heap: heap_new_ex(rotate.len()), table: [], seen: tri_set_new(rotate.len()),
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        m.edges.push(BmEdge {
+            v0: e[0], v1: e[1], f0: PF_UNSET, f1: PF_UNSET, users: 0, at: PF_UNSET, src: i.to_u32(), state: BM_OLD,
+        })
+        bm_pair_add(mut m, e[0], e[1])
+    }
+    for f in 0..faces_num {
+        let start = face_offsets[f]
+        let end = face_offsets[f + 1]
+        for c in start..end {
+            // The last face to use an edge is the first in its list.
+            let e = corner_edges[c.to_u64()].to_u64()
+            m.edges[e].f1 = m.edges[e].f0
+            m.edges[e].f0 = f.to_u32()
+            m.edges[e].users += 1
+        }
+        let t = BmTri { v: [0; 3], e: [0; 3], src: [0; 3], face: f.to_u32(), state: BM_OTHER }
+        if tess_face_tris(face_offsets, f) == 1 {
+            for k in 0..3u64 {
+                let c = start.to_u64() + k
+                t.v[k] = corner_verts[c]
+                t.e[k] = corner_edges[c]
+                t.src[k] = c.to_u32()
+            }
+            t.state = BM_OLD
+        }
+        m.tris.push(t)
+    }
+    for e in rotate {
+        let edge = m.edges[e.to_u64()]
+        if edge.users != 2 || edge.f0 == edge.f1 || edge.at != PF_UNSET { continue }
+        let a = m.tris[edge.f0.to_u64()]
+        let b = m.tris[edge.f1.to_u64()]
+        if a.state != BM_OLD || b.state != BM_OLD { continue }
+        if !faces.is_empty() && !(faces[edge.f0.to_u64()] && faces[edge.f1.to_u64()]) { continue }
+        if a.v[bm_across(a, e)] == b.v[bm_across(b, e)] { continue }
+        m.edges[e.to_u64()].at = m.list.len().to_u32()
+        m.list.push(e)
+    }
+    for i in 0..m.list.len() {
+        let cost = bm_edge_cost(m, positions, vert_tag, method, m.list[i])
+        m.table.push(if cost < 0.0 { heap_insert(mut m.heap, cost, i.to_u32()) } else { HEAP_NODE_NONE })
+    }
+
+    while !heap_is_empty(m.heap) {
+        let i = heap_pop_min(mut m.heap).to_u64()
+        m.table[i] = HEAP_NODE_NONE
+        let e = bm_edge_rotate(mut m, m.list[i])
+        if e == PF_UNSET { continue }
+        m.list[i] = e
+        let state = bm_edge_state(m, e, false)
+        bm_state_add(mut m.seen, state)
+        let edge = m.edges[e.to_u64()]
+        let a = m.tris[edge.f0.to_u64()]
+        let b = m.tris[edge.f1.to_u64()]
+        let ka = bm_next(bm_side(a, e))
+        let kb = bm_next(bm_side(b, e))
+        bm_cost_update(mut m, positions, vert_tag, method, a.e[ka])
+        bm_cost_update(mut m, positions, vert_tag, method, a.e[bm_next(ka)])
+        bm_cost_update(mut m, positions, vert_tag, method, b.e[kb])
+        bm_cost_update(mut m, positions, vert_tag, method, b.e[bm_next(kb)])
+    }
+    bm_beautify_result(m, face_offsets, corner_verts, corner_edges)
+}
+
+/// `bm_edge_update_beauty_cost_single`.
+priv fn bm_cost_update(mut m: BmBeautify, positions: [math.Vec3], vert_tag: [bool], method: BeautifyMethod, e: u32) {
+    if m.edges[e.to_u64()].at == PF_UNSET { return }
+    let i = m.edges[e.to_u64()].at.to_u64()
+    if m.table[i] != HEAP_NODE_NONE {
+        let node = m.table[i]
+        heap_remove(mut m.heap, node)
+        m.table[i] = HEAP_NODE_NONE
+    }
+    // Never back into a state it has been in, or edges could turn for ever.
+    if m.seen.slots[bm_state_slot(m.seen, bm_edge_state(m, e, true))] != PF_UNSET { return }
+    let cost = bm_edge_cost(m, positions, vert_tag, method, e)
+    if cost < 0.0 { m.table[i] = heap_insert(mut m.heap, cost, i.to_u32()) }
+}
+
+priv fn bm_beautify_result(m: BmBeautify, face_offsets: [u32], corner_verts: [u32], corner_edges: [u32]) -> BeautifiedMesh {
+    let out = BeautifiedMesh {
+        face_offsets: [0], corner_verts: Vec.with_capacity(corner_verts.len()),
+        corner_edges: Vec.with_capacity(corner_verts.len()), edges: [], face_src: [],
+        corner_src: Vec.with_capacity(corner_verts.len()), edge_src: [], face_new: [], edge_new: [],
+    }
+    let place: Vec<u32> = []
+    for e in m.edges {
+        place.push(out.edges.len().to_u32())
+        if e.state == BM_FREE { continue }
+        out.edges.push([e.v0, e.v1])
+        out.edge_src.push(e.src)
+        out.edge_new.push(e.state == BM_NEW)
+    }
+    for t in m.tris {
+        if t.state == BM_FREE { continue }
+        if t.state == BM_OTHER {
+            for c in face_offsets[t.face.to_u64()]..face_offsets[t.face.to_u64() + 1] {
+                out.corner_verts.push(corner_verts[c.to_u64()])
+                out.corner_edges.push(place[corner_edges[c.to_u64()].to_u64()])
+                out.corner_src.push(c)
+            }
+        } else {
+            for k in 0..3 {
+                out.corner_verts.push(t.v[k])
+                out.corner_edges.push(place[t.e[k].to_u64()])
+                out.corner_src.push(t.src[k])
+            }
+        }
+        out.face_offsets.push(out.corner_verts.len().to_u32())
+        out.face_src.push(t.face)
+        out.face_new.push(t.state == BM_NEW)
+    }
+    out
+}
