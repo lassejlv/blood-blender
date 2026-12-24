@@ -15,6 +15,8 @@ The live `setting.cycles.bake_type` sweep compares all twelve types at one and f
 
 ## Window and MCP
 
+`use_solid` and `use_sky` control the mesh and world contributions independently. For volumes use `volume_bounces`, `volume_biased`, `volume_step_rate` and `volume_max_steps`. The `world` object accepts `volume_sampling` and `volume_step_size`. The `materials` map accepts `volume_sampling`, `volume_step_rate`, `emission_sampling` and `use_bump_map_correction` by material data name. The five `use_pass_volume_` switches are `direct`, `indirect`, `scatter`, `transmit` and `majorant`. Scatter and transmit expose the RGBE-filtered path guiding buffers, not the raw accumulated radiance.
+
 `render.render` can render a region: set `use_border` and normalized `border_min_x`, `border_max_x`, `border_min_y`, `border_max_y` measured from the lower left. Outside the region the full image and its passes are zero. `use_crop_to_border` instead returns only the rectangle. These are request options, independent of window viewport borders. `use_sample_subset` restricts the full sequence to `sample_offset` and `sample_subset_length`; `use_animated_seed` mixes the frame and subframe into `seed`.
 
 Call `render.register(mut registry)` once before constructing `ops.Session`. With an active camera, `session.run(ops.Call { id: "render.render" })` renders the active view layer at its document resolution. Use `run_with_files` for `images` (paths matching the Image Texture nodes) or `write_still: true` plus `filepath`. `render.result(context)` borrows a `core.Value` with `width`, `height`, `samples`, `mime_type` and base64 `data`. `render.result_png(context)` returns the PNG bytes. Render Result is editor state, not a change to the document or undo stack.
