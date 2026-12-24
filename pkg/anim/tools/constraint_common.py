@@ -90,10 +90,13 @@ def rig(name, bones, mode="XYZ", parent=None, twins=1):
         e.tail_radius = u(0.1, 0.8)
         if b.get("parent"):
             e.parent = arm.edit_bones[b["parent"]]
+            if b.get("connect"):
+                e.head = e.parent.tail
+                e.use_connect = True
     bpy.ops.object.mode_set(mode="OBJECT")
     for b in bones:
         for k, v in b.items():
-            if k not in ("name", "parent", "mode"):
+            if k not in ("name", "parent", "mode", "connect"):
                 setattr(arm.bones[b["name"]], k, v)
         for ob in obs:
             ob.pose.bones[b["name"]].rotation_mode = b.get("mode", "QUATERNION")
