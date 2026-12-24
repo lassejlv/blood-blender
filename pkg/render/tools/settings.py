@@ -88,5 +88,7 @@ def check(case, writer):
         for key, value in case.get("props", {}).items():
             setattr(own[case["feature"].split(".")[1]], key, value)
     passes, _ = document.x.render()
+    if case["feature"].startswith("engine."):
+        before = {n: np.zeros_like(a) for n, a in passes.items()}
     changed = any(n not in before or not np.array_equal(before[n], a) for n, a in passes.items())
     return {"changed": changed, "out": images(passes, writer)}
