@@ -282,6 +282,38 @@ attribute += [sampled("CURVES", "", "", "POINT", "VECTOR", 4), sampled("CURVES",
               sampled("POINTS", "", "", "POINT", "VECTOR", 1), sampled("POINTS", "FLOAT4X4", "POINT", "POINT", "FLOAT4X4", 2),
               sampled("POINTS", "", "", "INSTANCE", "VECTOR", 0)]
 target("GEOMETRY_ATTRIBUTE", attribute)
+
+solved = json.loads(Path(__file__).with_name("solved.json").read_text())
+
+
+def tracked(feature, cases, **tolerance):
+    checks.append({"name": feature.split(".")[-1], "feature": feature, "driver": "./parity/tracking.py:run",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6} | tolerance, "case": {"clip": solved, "props": {}}, "cases": cases})
+
+
+moments = [{"frame": 5}, {"frame": 7, "subframe": .5}, {"frame": 2}, {"frame": 40}]
+tracked("constraint.CAMERA_SOLVER", [moment | {"own": own} for moment in moments for own in (False, True)] + [{"frame": 9, "bone": True}])
+follow = [moment | {"props": {"track": track, "object": ob, "use_3d_position": True}, "solved_camera": ob == ""}
+          for moment in moments for track, ob in (("T00", ""), ("T02", "thing"))]
+follow += [moment | {"props": {"track": track, "object": ob}} for moment in moments for track, ob in (("T01", ""), ("T02", ""), ("T00", "thing"))]
+for i, method in enumerate(("STRETCH", "FIT", "CROP")):
+    for render in ([1920, 1080, 1, 1], [800, 1000, 1, 1.5], [1000, 300, 1.25, 1]):
+        follow.append({"frame": 8, "render": render, "display_aspect": [1.25, 1] if i % 2 else [1, 2], "own": i == 1,
+                       "view": {"type": "ORTHO" if i == 2 else "PERSP", "lens": 35, "ortho_scale": 4.5, "sensor_width": 30, "shift_x": .1, "shift_y": -.15},
+                       "props": {"track": "T00", "frame_method": method}})
+lenses = [{"distortion_model": "POLYNOMIAL", "k1": -.12, "k2": .03, "k3": .01}, {"distortion_model": "DIVISION", "division_k1": .15, "division_k2": -.04},
+          {"distortion_model": "NUKE", "nuke_k1": .1, "nuke_k2": -.03, "nuke_p1": .05, "nuke_p2": -.02},
+          {"distortion_model": "BROWN", "brown_k1": .1, "brown_k2": -.05, "brown_k3": .02, "brown_k4": .01, "brown_p1": .01, "brown_p2": -.02}]
+follow += [{"frame": 6, "lens": lens | {"principal_point": [.1, -.05], "pixel_aspect": 1.25}, "props": {"track": "T01", "use_undistorted_position": True}}
+           for lens in lenses]
+follow += [{"frame": 6, "wall": True, "props": {"track": "T00"}}, {"frame": 6, "bone": True, "props": {"track": "T01"}},
+           {"frame": 6, "bone": True, "props": {"track": "T01", "object": "thing", "use_3d_position": True}}, {"frame": 6, "props": {"track": "T00", "influence": .4}}]
+tracked("constraint.FOLLOW_TRACK", follow)
+tracked("constraint.OBJECT_SOLVER", [moment | {"own": own, "props": {"object": "thing"}} for moment in moments for own in (False, True)]
+        + [{"frame": 9, "bone": True, "props": {"object": "thing"}}, {"frame": 9, "solved_camera": True, "props": {"object": "thing"}}])
+for op in ("set", "clear"):
+    tracked("op.constraint.objectsolver_%s_inverse" % op, [{"frame": 7, "bone": bone, "own": own, "props": {"object": "thing"}}
+                                                           for bone in (False, True) for own in (False, True)])
 rows = ",\n".join("    " + json.dumps(check) for check in checks)
 Path(__file__).parents[1].joinpath("parity.json").write_text(
     '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
