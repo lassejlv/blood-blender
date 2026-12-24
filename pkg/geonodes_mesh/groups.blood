@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/nodes/geometry/nodes/node_geo_mesh_face_group_boundaries.cc,
+// node_geo_edges_to_face_groups.cc, node_geo_input_shortest_edge_paths.cc, node_geo_edge_paths_to_*.cc and
+// node_geo_cluster_by_*.cc.
+
+namespace geonodes_mesh
+
+/// Find edges on the boundaries between groups of faces with the same ID value
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeMeshFaceSetBoundaries", name: "Face Group Boundaries")
+pub struct GeometryNodeMeshFaceSetBoundaries {}
+impl geonodes.GeoNode for GeometryNodeMeshFaceSetBoundaries {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets { inputs: [core.Socket { name: "Face Group ID", identifier: "Face Set", type: .Int, default_value: .Int(0) }], outputs: [core.socket("Boundary Edges", .Boolean, .Bool(false))] }
+    }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let group = e.field("Face Set")?
+        let f = e.field_here(core.Bag.of(p), [("Group", group)], .Boolean)
+        e.set_field("Boundary Edges", f)
+    }
+    fn field(_p: Self, mut e: geonodes.Exec) -> core.Column fails { core.NodeError } {
+        if !on_mesh(e) { return geonodes.DataType.Boolean.zero() }
+        let group: Vec<i32> = all_on(mut e, .Face, "Group")?
+        let .Some(m) = here(e).mesh else { return geonodes.DataType.Boolean.zero() }
+        let out: Vec<bool> = Vec.filled(m.edges.len(), false)
+        let first: Vec<u32> = Vec.filled(m.edges.len(), 0xffff_ffff)
+        for f in 0..m.faces_num() {
+            for c in m.face_offsets[f]..m.face_offsets[f + 1] {
+                let x = m.corner_edges[c.to_u64()].to_u64()
+                if first[x] == 0xffff_ffff { first[x] = f.to_u32() } else if group[first[x].to_u64()] != group[f] { out[x] = true }
+            }
+        }
+        seen(e, .Edge, .Boolean(out))
+    }
+}
+
+/// Group faces into regions surrounded by the selected boundary edges
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeEdgesToFaceGroups", name: "Edges to Face Groups")
+pub struct GeometryNodeEdgesToFaceGroups {}
+impl geonodes.GeoNode for GeometryNodeEdgesToFaceGroups {
+    fn sockets(_p: Self) -> core.Sockets { core.Sockets { inputs: [core.socket("Boundary Edges", .Boolean, .Bool(true))], outputs: [core.socket("Face Group ID", .Int, .Int(0))] } }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let edges = e.field("Boundary Edges")?
+        let f = e.field_here(core.Bag.of(p), [("Edges", edges)], .Int)
+        e.set_field("Face Group ID", f)
+    }
+    fn field(_p: Self, mut e: geonodes.Exec) -> core.Column fails { core.NodeError } {
+        if !on_mesh(e) { return geonodes.DataType.Int.zero() }
+        let border: Vec<bool> = all_on(mut e, .Edge, "Edges")?
+        let .Some(m) = here(e).mesh else { return geonodes.DataType.Int.zero() }
+        let map = geom.build_edge_to_face_map(m.face_offsets.view_of(), m.corner_edges.view_of(), m.edges.len())
+        let sets = geom.AtomicDisjointSet.new(m.faces_num())
+        for x in 0..m.edges.len() {
+            if border[x] { continue }
+            let faces = map.span().group(x)
+            for i in 1..faces.len() { sets.join(faces[i - 1].to_i32(), faces[i].to_i32()) }
+        }
+        seen(e, .Face, .Int(sets.calc_reduced_ids().0))
+    }
+}
+
+/// A queue that gives the cheapest place first, and of equal ones the lowest number.
+priv struct Queue { items: Vec<(f32, u32)> = [] }
+priv fn sooner(a: (f32, u32), b: (f32, u32)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
+priv fn Queue.add(mut q: Queue, x: (f32, u32)) {
+    q.items.push(x)
+    let i = q.items.len() - 1
+    while i > 0 && sooner(q.items[i], q.items[(i - 1) / 2]) {
+        let (a, b) = (q.items[i], q.items[(i - 1) / 2])
+        q.items[i] = b
+        q.items[(i - 1) / 2] = a
+        i = (i - 1) / 2
+    }
+}
+priv fn Queue.next(mut q: Queue) -> Option<(f32, u32)> {
+    let .Some(last) = q.items.try_pop() else { return .None }
+    if q.items.is_empty() { return .Some(last) }
+    let top = q.items[0]
+    q.items[0] = last
+    let i: u64 = 0
+    loop {
+        let c = 2 * i + 1
+        if c >= q.items.len() { break }
+        if c + 1 < q.items.len() && sooner(q.items[c + 1], q.items[c]) { c += 1 }
+        if !sooner(q.items[c], q.items[i]) { break }
+        let (a, b) = (q.items[i], q.items[c])
+        q.items[i] = b
+        q.items[c] = a
+        i = c
+    }
+    .Some(top)
+}
+
+/// Dijkstra from the selected vertices: the next vertex on the way to one, and what the way costs.
+/// Without a way a vertex leads to itself.
+pub fn shortest_paths(m: core.Mesh, ends: [bool], cost: [f32]) -> (Vec<i32>, Vec<f32>) {
+    let n = m.positions.len()
+    let map = geom.build_vert_to_edge_map(m.edges.view_of(), n)
+    let next: Vec<i32> = [i.to_i32() for i in 0..n]
+    let total: Vec<f32> = Vec.filled(n, std.f32.MAX)
+    let done: Vec<bool> = Vec.filled(n, false)
+    let q = Queue {}
+    for v in 0..n { if ends[v] { total[v] = 0.0; q.add((0.0, v.to_u32())) } }
+    while q.next() is .Some(at) {
+        let v = at.1.to_u64()
+        if done[v] { continue }
+        done[v] = true
+        for x in map.span().group(v) {
+            let to = geom.edge_other_vert(m.edges[x.to_u64()], at.1).to_u64()
+            if done[to] { continue }
+            let c = at.0 + geom.fmax(0.0, cost[x.to_u64()])
+            if c < total[to] { total[to] = c; next[to] = v.to_i32(); q.add((c, to.to_u32())) }
+        }
+    }
+    for v in 0..n { if total[v] == std.f32.MAX { total[v] = 0.0 } }
+    (next, total)
+}
+
+/// Find the shortest paths along mesh edges to selected end vertices, with customizable cost per edge
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeInputShortestEdgePaths", name: "Shortest Edge Paths")
+pub struct GeometryNodeInputShortestEdgePaths {}
+impl geonodes.GeoNode for GeometryNodeInputShortestEdgePaths {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets { inputs: [core.socket("End Vertex", .Boolean, .Bool(false)), core.socket("Edge Cost", .Value, .Single(1.0))], outputs: [core.socket("Next Vertex Index", .Int, .Int(0)), core.socket("Total Cost", .Value, .Single(0.0))] }
+    }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let (ends, cost) = (e.field("End Vertex")?, e.field("Edge Cost")?)
+        let next: Vec<(str, geonodes.Field)> = [("Ends", ends), ("Cost", cost), which(mut e, 0)]
+        let f = e.field_here(core.Bag { values: [] }, next, .Int)
+        e.set_field("Next Vertex Index", f)
+        let total: Vec<(str, geonodes.Field)> = [("Ends", ends), ("Cost", cost), which(mut e, 1)]
+        let f = e.field_here(core.Bag { values: [] }, total, .Float)
+        e.set_field("Total Cost", f)
+    }
+    fn field(_p: Self, mut e: geonodes.Exec) -> core.Column fails { core.NodeError } {
+        let which: i32 = e.arg_value("Out")?
+        let zero = (if which == 0 { geonodes.DataType.Int } else { geonodes.DataType.Float }).zero()
+        if !on_mesh(e) { return zero }
+        let cost: Vec<f32> = all_on(mut e, .Edge, "Cost")?
+        let ends: Vec<bool> = all_on(mut e, .Point, "Ends")?
+        let .Some(m) = here(e).mesh else { return zero }
+        let (next, total) = shortest_paths(m, ends.view_of(), cost.view_of())
+        seen(e, .Point, if which == 0 { core.AttrData.Int(next) } else { core.AttrData.Float(total) })
+    }
+}
+
+/// Output a selection of edges by following paths across mesh edges
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeEdgePathsToSelection", name: "Edge Paths to Selection")
+pub struct GeometryNodeEdgePathsToSelection {}
+impl geonodes.GeoNode for GeometryNodeEdgePathsToSelection {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets { inputs: [core.socket("Start Vertices", .Boolean, .Bool(true)), core.socket("Next Vertex Index", .Int, .Int(-1))], outputs: [core.socket("Selection", .Boolean, .Bool(false))] }
+    }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let (start, next) = (e.field("Start Vertices")?, e.field("Next Vertex Index")?)
+        let f = e.field_here(core.Bag.of(p), [("Start", start), ("Next", next)], .Boolean)
+        e.set_field("Selection", f)
+    }
+    fn field(_p: Self, mut e: geonodes.Exec) -> core.Column fails { core.NodeError } {
+        if !on_mesh(e) { return geonodes.DataType.Boolean.zero() }
+        let next: Vec<i32> = all_on(mut e, .Point, "Next")?
+        let start: Vec<bool> = all_on(mut e, .Point, "Start")?
+        let .Some(m) = here(e).mesh else { return geonodes.DataType.Boolean.zero() }
+        let n = m.positions.len().to_i32()
+        let on: Vec<bool> = Vec.filled(m.positions.len(), false)
+        for v in 0..on.len() {
+            if !start[v] { continue }
+            let at = v.to_i32()
+            while at >= 0 && at < n && !on[at.to_u64()] { on[at.to_u64()] = true; at = next[at.to_u64()] }
+        }
+        seen(e, .Edge, .Boolean([on[x[0].to_u64()] && on[x[1].to_u64()] && (x[0].to_i32() == next[x[1].to_u64()] || x[1].to_i32() == next[x[0].to_u64()]) for x in m.edges]))
+    }
+}
+
+/// Group mesh vertices connected by edges when they are within a specified distance
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeClusterByConnected", name: "Cluster by Connected")
+pub struct GeometryNodeClusterByConnected {}
+impl geonodes.GeoNode for GeometryNodeClusterByConnected {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets { inputs: [core.socket("Selection", .Boolean, .Bool(true)), at_position("Position"), core.socket("Distance", .Value, .Single(0.001))], outputs: [core.socket("Cluster ID", .Int, .Int(0))] }
+    }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let (on, at) = (e.field("Selection")?, e.field("Position")?)
+        let distance: f32 = e.value("Distance")?
+        let distance = e.constant(core.Column.one(distance))
+        let f = e.field_here(core.Bag.of(p), [("Selection", on), ("Position", at), ("Distance", distance)], .Int)
+        e.set_field("Cluster ID", f)
+    }
+    fn field(_p: Self, mut e: geonodes.Exec) -> core.Column fails { core.NodeError } {
+        let own = geonodes.index_column(e.context().count)
+        if !on_mesh(e) { return own }
+        let limit: f32 = e.arg_value("Distance")?
+        let on: Vec<bool> = all_on(mut e, .Edge, "Selection")?
+        if !on.any({ x => x }) { return own }
+        let center: Vec<math.Vec3> = all_on(mut e, .Point, "Position")?
+        if !on_mesh(e) { return own }
+        let .Some(m) = here(e).mesh else { return own }
+        let sets = geom.DisjointSet.new(m.positions.len())
+        let size: Vec<i32> = Vec.filled(m.positions.len(), 1)
+        for x in 0..m.edges.len() {
+            if !on[x] { continue }
+            let (a, b) = (sets.find_root(m.edges[x][0].to_i32()).to_u64(), sets.find_root(m.edges[x][1].to_i32()).to_u64())
+            if a == b || geom.dist3(center[a], center[b]) >= limit { continue }
+            let to = sets.join(m.edges[x][0].to_i32(), m.edges[x][1].to_i32()).to_u64()
+            let both = size[a] + size[b]
+            let mid = geonodes.lerp3(center[a], center[b], size[b].to_f32() / both.to_f32())
+            center[to] = mid
+            size[to] = both
+        }
+        seen(e, .Point, .Int([sets.root(v.to_i32()) for v in 0..m.positions.len()]))
+    }
+}
+
+/// Group elements into integer IDs based on proximity of vector values
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeClusterByDistance", name: "Cluster by Distance")
+pub struct GeometryNodeClusterByDistance {}
+impl geonodes.GeoNode for GeometryNodeClusterByDistance {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets { inputs: [core.socket("Selection", .Boolean, .Bool(true)), core.socket("Group ID", .Int, .Int(0)), at_position("Position"), core.socket("Distance", .Value, .Single(0.001))], outputs: [core.socket("Cluster ID", .Int, .Int(0))] }
+    }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let (on, group, at) = (e.field("Selection")?, e.field("Group ID")?, e.field("Position")?)
+        let distance: f32 = e.value("Distance")?
+        let distance = e.constant(core.Column.one(distance))
+        let f = e.field_here(core.Bag.of(p), [("Selection", on), ("Group", group), ("Position", at), ("Distance", distance)], .Int)
+        e.set_field("Cluster ID", f)
+    }
+    fn field(_p: Self, mut e: geonodes.Exec) -> core.Column fails { core.NodeError } {
+        let at = e.context()
+        if !at.has_geometry() { return geonodes.DataType.Int.zero() }
+        let limit: f32 = e.arg_value("Distance")?
+        let on: Vec<bool> = all_on(mut e, at.domain, "Selection")?
+        let group: Vec<i32> = all_on(mut e, at.domain, "Group")?
+        let places: Vec<math.Vec3> = all_on(mut e, at.domain, "Position")?
+        let members: Map<i32, u64> = Map.new()
+        let groups: Vec<Vec<i32>> = []
+        for i in 0..at.count {
+            if !on[i] { continue }
+            let g = if members.contains(group[i]) { members.get(group[i]) ?? 0 } else { members.insert(group[i], groups.len()); groups.push([]); groups.len() - 1 }
+            groups[g].push(i.to_i32())
+        }
+        let out: Vec<i32> = Vec.filled(at.count, -1)
+        for g in groups {
+            let tree = geom.kdtree_new_build_indices(places.view_of(), g.view_of(), 8)
+            let _ = tree.calc_duplicates_ordered(places.view_of(), limit, g.view_of(), mut out)
+        }
+        core.Column { data: .Int([if out[i] < 0 { i.to_i32() } else { out[i] } for i in 0..at.count]) }
+    }
+}
