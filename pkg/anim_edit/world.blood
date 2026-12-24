@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports editors/animation/world_space_copy.cc. The clipboard belongs to the operator session.
+namespace anim_edit
+
+@derive(Copy, Eq, core.Rna, std.Default)
+pub enum WorldRange { Custom, @std.Default(default) Playback }
+
+@derive(Copy, Eq, core.Rna, std.Default)
+pub enum WorldOffset { @std.Default(default) None, Start }
+
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "anim.world_space_copy", name: "Copy World Space Range", no_undo: true)
+pub struct WorldSpaceCopy {
+    range_mode: WorldRange = .Playback,
+    start: i32 = 0,
+    end: i32 = 250,
+}
+
+impl ops.Operator for WorldSpaceCopy {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, settings: Self) -> ops.Status fails { ops.Error } {
+        let scene = c.doc.active_scene()
+        let (start, end) = if settings.range_mode == .Custom { (settings.start, settings.end) } else { scene.playback_range() }
+        let (time, sub) = (scene.frame_current, scene.frame_subframe)
+        let ids = c.doc.selected()
+        if ids.is_empty() { return .Cancelled }
+        if start > end || start < -1048574 || end > 1048574 || (end - start + 1).to_u64() * ids.len() > 1000000 {
+            fail .Failed("Choose a valid range with at most a million object samples")
+        }
+        let tracks: Vec<Vec<core.Value>> = Vec.from_fn(ids.len()) { _ => [] }
+        for frame in start..=end {
+            world_frame(mut c, frame, 0.0)
+            for i in 0..ids.len() { tracks[i].push(core.read_all(c.graph.matrix_world(ids[i]), 4)) }
+        }
+        world_frame(mut c, time, sub)
+        let channels: Vec<(str, core.Value)> = []
+        for i in 0..ids.len() {
+            let samples = std.mem.take(mut tracks[i])
+            channels.push((c.doc.main.objects.name(ids[i]).to_owned(), .List(move samples)))
+        }
+        c.editor.values.retain { v => v.0 != "animation.world" }
+        c.editor.values.push(("animation.world", .List([.Int(start.to_i64()), .Struct(move channels)])))
+        .Finished
+    }
+}
+
+priv fn world_frame(mut c: ops.Context, t: i32, sub: f32) {
+    c.doc.tick()
+    let scene = c.doc.main.scenes.edit(c.doc.scene)
+    scene[0].frame_current = t
+    scene[0].frame_subframe = sub
+    c.update()
+}
+
+priv struct WorldTrack {
+    owner: core.Ptr,
+    matrices: Vec<math.Mat4> = [],
+    curves: anim.Channelbag = anim.Channelbag { slot: 0 },
+    pose: core.Object,
+}
+
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "anim.world_space_paste", name: "Paste World Space")
+pub struct WorldSpacePaste { offset: WorldOffset = .None }
+
+impl ops.Operator for WorldSpacePaste {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, settings: Self) -> ops.Status fails { ops.Error } {
+        let (original, tracks) = copied_world(c)?
+        let scene = c.doc.active_scene()
+        let (time, sub) = (scene.frame_current, scene.frame_subframe)
+        let start = if settings.offset == .Start { time } else { original }
+        let count = tracks[0].matrices.len()
+        let indices: Map<core.Ptr, u64> = Map.new()
+        for i in 0..tracks.len() { indices.insert(tracks[i].owner, i) }
+        for j in 0..count {
+            let t = start + j.to_i32()
+            world_frame(mut c, t, 0.0)
+            for i in 0..tracks.len() {
+                let parent = tracks[i].pose.parent
+                let space = if indices.lookup(parent) is .Some(pi) {
+                    c.graph.parent_matrix_at(c.doc, tracks[i].pose, tracks[pi].matrices[j]).mul(tracks[i].pose.matrix_parent_inverse)
+                } else { c.graph.parent_space(c.doc, tracks[i].owner) }
+                let matrix = core.invert_safe(space).mul(tracks[i].matrices[j])
+                add_world_sample(mut tracks[i], t, matrix, j > 0)
+            }
+        }
+        world_frame(mut c, time, sub)
+        for track in tracks { paste_track(mut c.doc, track, start, start + count.to_i32() - 1)? }
+        c.update()
+        .Finished
+    }
+}
+
+priv fn copied_world(c: ops.Context) -> (i32, Vec<WorldTrack>) fails { ops.Error } {
+    let result: Vec<WorldTrack> = []
+    for (key, value) in c.editor.values {
+        if key != "animation.world" { continue }
+        let .List(parts) = value else { continue }
+        if parts.len() != 2 { continue }
+        let .Int(first) = parts[0] else { continue }
+        let .Struct(entries) = parts[1] else { continue }
+        for p in c.doc.selected() {
+            let o = c.doc.main.objects.at(p)
+            if !o.constraints.is_empty() { continue }
+            for (name, v) in entries {
+                if entries.len() != 1 && name != c.doc.main.objects.name(p) { continue }
+                let .List(samples) = v else { continue }
+                if samples.is_empty() || !result.is_empty() && samples.len() != result[0].matrices.len() { continue }
+                let track = WorldTrack { owner: p, pose: o.to_owned() }
+                for sample in samples {
+                    let m = math.Mat4.IDENTITY
+                    core.Rna.rna_write(mut m, [], sample) catch { e => fail .Property { id: "", error: e } }
+                    track.matrices.push(m)
+                }
+                result.push(move track)
+                break
+            }
+        }
+        if !result.is_empty() { return (first.to_i32(), move result) }
+    }
+    fail .Failed("No matching world-space animation; copy an object and select an unconstrained destination")
+}
+
+priv fn add_world_sample(mut t: WorldTrack, frame: i32, matrix: math.Mat4, near: bool) {
+    t.pose.set_matrix_basis(matrix, near)
+    for path in ["location", rotation_path(t.pose), "scale"] {
+        let value = core.Rna.rna_read(t.pose, [.Name(path.clone())], 4) ?? .None
+        let .List(numbers) = value else { continue }
+        for i in 0..numbers.len() {
+            let n = t.curves.ensure_curve(path, i.to_i32(), "")
+            let y = (numbers[i].as_f64() ?? 0.0).to_f32()
+            t.curves.curves[n].keys.push(anim.Keyframe.new(frame.to_f32(), y))
+        }
+    }
+}
+
+priv fn paste_track(mut d: core.Doc, track: WorldTrack, start: i32, end: i32) fails { ops.Error } {
+    let (a, slot) = ensure_slot(mut d, track.owner)?
+    for f in track.curves.curves {
+        let first = f.keys[0].co[1]
+        let flat = !f.keys.any({ key => (key.co[1] - first).abs() > 0.0001 })
+        let known = d.main.actions.at(a).data.bag(slot) is .Some(b) && b.find(f.path, f.index).is_some()
+        if flat && !known {
+            d.set(track.owner, "${f.path}[${f.index}]", .Single(first)) catch { e => fail .Property { id: "", error: e } }
+            continue
+        }
+        let action = d.main.actions.edit(a)
+        let bi = action[0].data.ensure_bag(slot)
+        let bag = action[0].data.layers[0].strips[0].bags.slice_mut(bi, bi + 1)
+        let index = bag[0].ensure_curve(f.path, f.index, "Object Transforms")
+        replace_samples(mut bag[0].curves[index], f, start, end)
+    }
+}
+
+priv fn replace_samples(mut dest: anim.Fcurve, source: anim.Fcurve, start: i32, end: i32) {
+    if dest.lock || !dest.samples.is_empty() { return }
+    dest.keys.retain { k => k.co[0] < start.to_f32() || k.co[0] > end.to_f32() }
+    dest.keys = anim.merge_keys(source.keys, dest.keys)
+    dest.update_handles()
+}
