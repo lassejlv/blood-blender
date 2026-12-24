@@ -14,7 +14,7 @@ An input can be a data-block: {"data": "OBJECT", "name": "a"} makes it, or takes
 
 A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one of them:
 
-    {"mesh": "fixture:cube"}
+    "fixture:cube", or any file with a mesh or one of the following
     {"points": [x, y, z, ..], "attributes": {"NAME": {"type": "INT", "domain": "point", "data": [..]}}}
     {"curves": [x, y, z, ..], "offsets": [0, 4, ..], "attributes": {}}
     {"layers": [{"name": "a", "strokes": [x, y, z, ..], "offsets": [0, 4, ..], "attributes": {}}, ..], "attributes": {}}
@@ -121,6 +121,9 @@ def fill_strokes(owner, spec, key, add):
 
 def geometry_socket(tree, spec):
     """The output of nodes that make this geometry."""
+    if isinstance(spec, str):  # A file: a mesh, or anything else described here.
+        inner = items.read(spec)
+        spec = {"mesh": spec} if "positions" in inner else inner
     if "join" in spec or "instances" in spec:
         join = tree.nodes.new("GeometryNodeJoinGeometry")
         for part in reversed(spec.get("join") or spec["instances"]):  # The newest link comes first.
@@ -182,7 +185,7 @@ def fill_inputs(tree, node, inputs, given):
     rest = {}
     for name, value in (inputs or {}).items():
         s = drivers.find_socket(node.inputs, name)
-        if s is not None and s.bl_idname == "NodeSocketGeometry" and isinstance(value, dict) and "node" not in value:
+        if s is not None and s.bl_idname == "NodeSocketGeometry" and (isinstance(value, str) or isinstance(value, dict) and "node" not in value):
             tree.links.new(geometry_socket(tree, value), s)
         else:
             rest[name] = value
