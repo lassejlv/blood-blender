@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/// From source/blender/editors/space_view3d/view3d_select.cc, editors/mesh/editmesh_select.cc,
+/// blenlib/intern/{lasso_2d,math_geom,array_utils_c}.cc, draw/intern/draw_select_buffer.cc
+/// and draw/engines/select/select_engine.cc. Selection uses its own IDs, not outline colours.
+namespace viewport
+
+@derive(Copy, Eq, Show)
+pub enum PickDomain { Object, Vertex, Edge, Face }
+
+/// Device pixels from the bottom left. A lasso closes itself.
+pub enum Gesture {
+    Click(math.Vec2)
+    Box(math.Vec2, math.Vec2)
+    Circle(math.Vec2, f32)
+    Lasso(Vec<math.Vec2>)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    /// Object.id (not the index in Scene.objects).
+    object: u32
+    /// Mesh index in the requested domain, zero for object picks.
+    index: u64
+}
+
+@derive(Copy)
+pub struct PickOptions {
+    /// X-ray: test projected points, face dots and segments, without a depth test.
+    through: bool = false
+    /// By default Blender boxes all touched objects and tests origins for circle and lasso.
+    /// Use actual geometry for all three and respect `through` also in object mode.
+    object_geometry: bool = false
+    /// Include non-editing meshes in the depth test, as in retopology mode.
+    occlude_others: bool = false
+    pixel: f32 = 1.0
+    vertex_size: f32 = 3.0
+}
+
+@derive(Copy)
+struct PickItem {
+    hit: Hit
+    selected: bool
+    a: math.Vec2
+    b: math.Vec2
+    clipped: bool
+}
+@derive(Copy)
+struct PickTri { a: math.Vec3, b: math.Vec3, c: math.Vec3, id: u32 }
+@derive(Copy)
+struct PickLine { a: math.Vec3, b: math.Vec3, id: u32 }
+@derive(Copy)
+struct PickDot { at: math.Vec3, id: u32 }
+
+/// Snapshot in screen space. Reuse for a stroke or repeated queries, rebuild after a view,
+/// geometry, visibility or selection change. No GPU, uploads, readback or Scene mutations.
+pub struct Picker {
+    domain: PickDomain
+    options: PickOptions
+    m: Matrices
+    items: Vec<PickItem> = []
+    tris: Vec<PickTri> = []
+    lines: Vec<PickLine> = []
+    dots: Vec<PickDot> = []
+}
+
+/// Mesh picks address objects marked `editing`. With none marked, address all visible meshes.
+pub fn Picker.new(s: Scene, v: View, domain: PickDomain, options: PickOptions = PickOptions {}) -> Picker {
+    let p = Picker { domain, options, m: v.matrices() }
+    let edit = s.objects.any({ o => o.editing && !o.hidden })
+    let offset = polygon_offset(v, p.m)
+    for i in 0..s.objects.len() {
+        if s.objects[i].hidden { continue }
+        if domain is .Object {
+            let id = p.item(s.objects[i], 0, s.objects[i].selected && s.objects[i].active, p.m.pers.mul_vec4(s.objects[i].matrix.w_axis))
+            p.extras(s, i, v, id)
+            if s.objects[i].display is .Bounds { continue }
+            if s.objects[i].kind is .Mesh(k) { p.mesh(s.objects[i], s.meshes[k], offset, id, true) }
+        } else if s.objects[i].kind is .Mesh(k) {
+            let pick = !edit || s.objects[i].editing
+            if pick || (options.occlude_others && !options.through && s.objects[i].display is .Solid) {
+                p.mesh(s.objects[i], s.meshes[k], offset, 0, pick)
+            }
+        }
+    }
+    p
+}
+
+fn pick_state(flags: [u32], i: u64) -> u32 { if flags.is_empty() { 0 } else { flags[i] } }
+fn pick_xy(v: math.Vec3) -> math.Vec2 { math.Vec2.new(v.x, v.y) }
+fn pick_clipped(a: math.Vec4) -> bool { a.w <= 0.0 || a.z < -a.w || a.z > a.w }
+fn Picker.item(mut p: Picker, o: Object, index: u64, selected: bool, a: math.Vec4) -> u32 {
+    let clipped = pick_clipped(a) || a.x.abs() > a.w || a.y.abs() > a.w
+    let xy = if clipped { math.Vec2.ZERO } else { p.m.pixel_at(a) }
+    p.items.push(PickItem { hit: Hit { object: o.id, index }, selected, a: xy, b: xy, clipped })
+    p.items.len().to_u32()
+}
+
+fn Picker.mesh(mut p: Picker, o: Object, mesh: Mesh, offset: f32, object_id: u32, pick: bool) {
+    let matrix = p.m.pers.mul(o.matrix)
+    let clip = [matrix.mul_vec4(x.extend(1.0)) for x in mesh.positions]
+    let object = p.domain is .Object
+    let raster = object || !p.options.through
+    let surface = raster && (!object || o.display is .Solid)
+    let depth: f32 = if o.in_front { -2.0 } else { 0.0 }
+    if surface || (pick && p.domain is .Face) {
+        let generated: Vec<u32> = []
+        if surface && mesh.corner_tris.is_empty() && mesh.face_count() != 0 {
+            let normals = geom.normals_calc_faces(mesh.positions, mesh.face_offsets, mesh.corner_verts)
+            generated = triangulate(mesh, normals)
+        }
+        let tris = if mesh.corner_tris.is_empty() { generated.view_of() } else { mesh.corner_tris.view_of() }
+        for f in 0..mesh.face_count() {
+            let state = pick_state(mesh.face_flags, f)
+            if state & HIDE != 0 { continue }
+            let a = mesh.face_offsets[f].to_u64()
+            let b = mesh.face_offsets[f + 1].to_u64()
+            let id = object_id
+            if pick && p.domain is .Face {
+                let center = math.Vec3.ZERO
+                if !raster {
+                    for c in a..b { center = center.add(mesh.positions[mesh.corner_verts[c].to_u64()]) }
+                    center = center.scale(1.0 / (b - a).to_f32())
+                }
+                id = p.item(o, f, state & SELECT != 0, matrix.mul_vec4(center.extend(1.0)))
+            }
+            if !surface { continue }
+            for t in (a - 2 * f)..(b - 2 * (f + 1)) {
+                let i = t * 3
+                p.triangle(clip[mesh.corner_verts[tris[i].to_u64()].to_u64()], clip[mesh.corner_verts[tris[i + 1].to_u64()].to_u64()],
+                    clip[mesh.corner_verts[tris[i + 2].to_u64()].to_u64()], depth, id)
+            }
+        }
+    }
+    if !pick { return }
+    if object || p.domain is .Edge {
+        for i in 0..mesh.edge_count() {
+            let flags = pick_state(mesh.edge_flags, i)
+            if flags & HIDE != 0 { continue }
+            let a = clip[mesh.edges[2 * i].to_u64()]
+            let b = clip[mesh.edges[2 * i + 1].to_u64()]
+            let .Some(ends) = pick_clip_line(a, b) else { continue }
+            let id = object_id
+            if !object {
+                p.items.push(PickItem { hit: Hit { object: o.id, index: i }, selected: flags & SELECT != 0,
+                    a: p.m.pixel_at(ends.0), b: p.m.pixel_at(ends.1), clipped: pick_clipped(a) || pick_clipped(b) })
+                id = p.items.len().to_u32()
+            }
+            if raster { p.segment(ends.0, ends.1, id, depth, if object { 0.0 } else { offset }) }
+        }
+    }
+    if p.domain is .Vertex || (object && mesh.edge_count() == 0 && mesh.face_count() == 0) {
+        for i in 0..clip.len() {
+            let flags = pick_state(mesh.vert_flags, i)
+            if flags & HIDE != 0 || pick_clipped(clip[i]) { continue }
+            let id = if object { object_id } else { p.item(o, i, flags & SELECT != 0, clip[i]) }
+            if raster { p.dots.push(PickDot { at: p.screen(clip[i], depth, offset * 1.1), id }) }
+        }
+    }
+}
+
+fn Picker.extras(mut p: Picker, s: Scene, i: u64, v: View, id: u32) {
+    let pen = Pen { m: p.m, ob: s.objects[i].matrix, color: WHITE, ui: p.options.pixel }
+    let e = Extras {}
+    match s.objects[i].kind {
+        .Mesh(_) => {
+            if !(s.objects[i].display is .Bounds) && !s.objects[i].show_bounds { return }
+            let b = s.local_bounds(s.objects[i])
+            if !b.is_empty() { pen.cube(mut e.lines, b.center(), b.extents().scale(0.5)) }
+        }
+        .Empty { shape, size } => pen.empty(mut e.lines, shape, size),
+        .Light(l) => pen.light(mut e, l, Theme {}),
+        .Camera(c) => {
+            let takes = s.camera is .Some(k) && i == k
+            pen.camera(mut e, c, takes, takes && v.projection is .Camera)
+        }
+    }
+    let depth: f32 = if s.objects[i].in_front { -2.0 } else { 0.0 }
+    for n in 0..e.lines.count() / 2 {
+        let a = p.mark(e.lines, 2 * n)
+        let b = p.mark(e.lines, 2 * n + 1)
+        if pick_clip_line(a, b) is .Some(ends) { p.segment(ends.0, ends.1, id, depth, 0.0) }
+    }
+    for n in 0..e.fills.count() / 3 {
+        let a = p.mark(e.fills, 3 * n)
+        let b = p.mark(e.fills, 3 * n + 1)
+        let c = p.mark(e.fills, 3 * n + 2)
+        p.triangle(a, b, c, depth, id)
+    }
+}
+
+fn Picker.mark(p: Picker, marks: Marks, i: u64) -> math.Vec4 {
+    let k = i * 8
+    p.m.pers.mul_vec4(math.Vec4.new(marks.v[k], marks.v[k + 1], marks.v[k + 2], 1.0))
+}
+
+fn pick_clip_line(a: math.Vec4, b: math.Vec4) -> Option<(math.Vec4, math.Vec4)> {
+    let (x, y) = (a, b)
+    for sign in [1.0f32, -1.0] {
+        let (u, v) = (x.w + sign * x.z, y.w + sign * y.z)
+        if u < 0.0 && v < 0.0 { return .None }
+        if u < 0.0 { x = x.lerp(y, u / (u - v)) }
+        else if v < 0.0 { y = y.lerp(x, v / (v - u)) }
+    }
+    if x.w <= 0.0 || y.w <= 0.0 { return .None }
+    .Some((x, y))
+}
+
+fn Picker.screen(p: Picker, a: math.Vec4, depth: f32, offset: f32) -> math.Vec3 {
+    let xy = p.m.pixel_at(a)
+    math.Vec3.new(xy.x, xy.y, (a.z - offset) / a.w * 0.5 + 0.5 + depth)
+}
+fn Picker.segment(mut p: Picker, a: math.Vec4, b: math.Vec4, id: u32, depth: f32, offset: f32) {
+    let line = PickLine { a: p.screen(a, depth, offset), b: p.screen(b, depth, offset), id }
+    p.lines.push(line)
+}
+
+fn Picker.triangle(mut p: Picker, a: math.Vec4, b: math.Vec4, c: math.Vec4, depth: f32, id: u32) {
+    let points = [a, b, c, a, a]
+    let len: u64 = 3
+    if pick_clipped(a) || pick_clipped(b) || pick_clipped(c) {
+        for sign in [1.0f32, -1.0] {
+            let old = points
+            let n = len
+            len = 0
+            let x = old[n - 1]
+            for i in 0..n {
+                let y = old[i]
+                let (u, v) = (x.w + sign * x.z, y.w + sign * y.z)
+                if (u < 0.0) != (v < 0.0) { points[len] = x.lerp(y, u / (u - v)); len += 1 }
+                if v >= 0.0 { points[len] = y; len += 1 }
+                x = y
+            }
+            if len < 3 { return }
+        }
+    }
+    let origin = p.screen(points[0], depth, 0.0)
+    for i in 2..len {
+        let tri = PickTri { a: origin, b: p.screen(points[i - 1], depth, 0.0), c: p.screen(points[i], depth, 0.0), id }
+        p.tris.push(tri)
+    }
+}
+
+@derive(Copy)
+struct PickRect { lo: math.Vec2, hi: math.Vec2 }
+fn PickRect.between(a: math.Vec2, b: math.Vec2) -> PickRect {
+    PickRect { lo: math.Vec2.new(std.f32.min(a.x, b.x), std.f32.min(a.y, b.y)), hi: math.Vec2.new(std.f32.max(a.x, b.x), std.f32.max(a.y, b.y)) }
+}
+fn PickRect.around(a: math.Vec2, r: f32) -> PickRect {
+    let d = math.Vec2.new(r, r)
+    PickRect { lo: a.sub(d), hi: a.add(d) }
+}
+fn PickRect.contains(r: PickRect, p: math.Vec2) -> bool { p.x >= r.lo.x && p.x <= r.hi.x && p.y >= r.lo.y && p.y <= r.hi.y }
+fn Gesture.bounds(g: Gesture, radius: f32) -> Option<PickRect> {
+    match g {
+        .Click(at) => .Some(PickRect.around(at, radius)),
+        .Box(a, b) => .Some(PickRect.between(a, b)),
+        .Circle(at, r) => if r > 0.0 { .Some(PickRect.around(at, r + 1.0)) } else { .None },
+        .Lasso(path) => {
+            if path.len() < 3 { return .None }
+            let rect = PickRect.between(path[0], path[0])
+            for v in path {
+                rect.lo = PickRect.between(rect.lo, v).lo
+                rect.hi = PickRect.between(rect.hi, v).hi
+            }
+            .Some(rect)
+        }
+    }
+}
+
+fn pick_int(p: math.Vec2) -> math.Vec2 { math.Vec2.new(std.f32.trunc(p.x), std.f32.trunc(p.y)) }
+fn pick_in_lasso(path: [math.Vec2], xy: math.Vec2) -> bool {
+    let p = pick_int(xy)
+    let b = pick_int(path[path.len() - 1])
+    let hit = false
+    for v in path {
+        let a = pick_int(v)
+        if (a.y > p.y) != (b.y > p.y) && p.x < std.f32.trunc((b.x - a.x) * (p.y - a.y) / (b.y - a.y)) + a.x { hit = !hit }
+        b = a
+    }
+    hit
+}
+fn Gesture.contains(g: Gesture, rect: PickRect, p: math.Vec2, raster: bool) -> bool {
+    if !rect.contains(p) { return false }
+    match g {
+        .Circle(at, r) => if raster { p.distance_sq(at) < (r + 1.0) * (r + 1.0) } else { p.distance_sq(at) <= r * r },
+        .Lasso(path) => pick_in_lasso(path, p),
+        _ => true,
+    }
+}
+fn pick_crosses(a: math.Vec2, b: math.Vec2, c: math.Vec2, d: math.Vec2) -> bool {
+    let u = b.sub(a)
+    let v = d.sub(c)
+    let div = geom.cross2(u, v)
+    if div == 0.0 { return false }
+    let s = geom.cross2(c.sub(a), v) / div
+    let t = geom.cross2(c.sub(a), u) / div
+    s >= 0.0 && s <= 1.0 && t >= 0.0 && t <= 1.0
+}
+fn pick_closest(a: math.Vec2, b: math.Vec2, at: math.Vec2) -> math.Vec2 {
+    let v = b.sub(a)
+    if v.length_sq() == 0.0 { return a }
+    a.add(v.scale(std.f32.clamp(at.sub(a).dot(v) / v.length_sq(), 0.0, 1.0)))
+}
+fn Gesture.touches(g: Gesture, rect: PickRect, a: math.Vec2, b: math.Vec2) -> bool {
+    if g is .Circle(at, r) { return pick_closest(a, b, at).distance_sq(at) < r * r }
+    if g.contains(rect, a, false) || g.contains(rect, b, false) { return true }
+    if g is .Lasso(path) {
+        let prev = pick_int(path[path.len() - 1])
+        for v in path {
+            let next = pick_int(v)
+            if pick_crosses(pick_int(a), pick_int(b), prev, next) { return true }
+            prev = next
+        }
+        return false
+    }
+    let c = math.Vec2.new(rect.lo.x, rect.hi.y)
+    let d = math.Vec2.new(rect.hi.x, rect.lo.y)
+    pick_crosses(a, b, rect.lo, c) || pick_crosses(a, b, rect.lo, d) || pick_crosses(a, b, rect.hi, c) || pick_crosses(a, b, rect.hi, d)
+}
+
+fn Picker.nearest(p: Picker, at: math.Vec2, radius: f32) -> Vec<Hit> {
+    let best: Vec<Hit> = []
+    let dist = radius
+    for item in p.items {
+        if item.clipped && !(p.domain is .Edge) { continue }
+        let q = if p.domain is .Edge { pick_closest(item.a, item.b, at) } else { item.a }
+        let d = (q.x - at.x).abs() + (q.y - at.y).abs() + (if item.selected { 5.0 } else { 0.0 })
+        if d < dist { best.clear(); best.push(item.hit); dist = d }
+    }
+    best
+}
+
+/// Box/lasso selects fully enclosed edges first, per mesh, and falls back to intersections
+/// only where that first pass found nothing. A circle always takes all touched edges.
+fn Picker.collect(p: Picker, g: Gesture, rect: PickRect, seen: [bool]) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let edge = p.domain is .Edge
+    let full = false
+    let start: u64 = 0
+    for i in 0..p.items.len() {
+        let item = p.items[i]
+        if i == 0 || p.items[i - 1].hit.object != item.hit.object { full = false; start = hits.len() }
+        if !seen.is_empty() && !seen[i + 1] { continue }
+        if !edge || g is .Circle(_, _) {
+            if !seen.is_empty() || (if edge { g.touches(rect, item.a, item.b) } else { !item.clipped && g.contains(rect, item.a, false) }) {
+                hits.push(item.hit)
+            }
+        } else if !item.clipped && g.contains(rect, item.a, false) && g.contains(rect, item.b, false) {
+            if !full { hits.truncate(start); full = true }
+            hits.push(item.hit)
+        } else if !full && g.touches(rect, item.a, item.b) { hits.push(item.hit) }
+    }
+    hits
+}
+
+/// A click returns at most one hit. Area results are in scene order, then mesh index order.
+/// Example: `Picker.new(scene, view, .Edge).pick(.Circle(math.Vec2.new(300.0, 200.0), 25.0))`.
+pub fn Picker.pick(p: Picker, g: Gesture) -> Vec<Hit> {
+    if p.items.is_empty() { return [] }
+    let object = p.domain is .Object
+    let radius = if object { 14.0 } else if p.domain is .Face && !p.options.through { 0.0 } else { 75.0 * p.options.pixel }
+    let .Some(rect) = g.bounds(radius) else { return [] }
+    if !object && p.options.through {
+        if g is .Click(at) { return p.nearest(at, radius) }
+        return p.collect(g, rect, [])
+    }
+    if object && !p.options.object_geometry && (g is .Circle(_, _) | .Lasso(_)) { return p.collect(g, rect, []) }
+    p.sample(g, rect, radius)
+}
+
+/// A cropped ID buffer. Zero is the depth-only pass. Mesh IDs are local to the snapshot;
+/// allocating them densely keeps a region's bitmap independent of the caller's Object.id.
+struct PickBuffer {
+    x0: i64, x1: i64, y0: i64, y1: i64
+    ids: Vec<u32>
+    depth: Vec<f32>
+    all: bool
+    seen: Vec<bool>
+    click: Option<math.Vec2>
+    ranks: Vec<f32>
+}
+
+fn Picker.sample(p: Picker, g: Gesture, rect: PickRect, radius: f32) -> Vec<Hit> {
+    let x0 = std.f32.max(0.0, std.f32.ceil(rect.lo.x)).to_i64()
+    let y0 = std.f32.max(0.0, std.f32.ceil(rect.lo.y)).to_i64()
+    let x1 = std.f32.min(p.m.width, std.f32.floor(rect.hi.x) + 1.0).to_i64()
+    let y1 = std.f32.min(p.m.height, std.f32.floor(rect.hi.y) + 1.0).to_i64()
+    if x0 >= x1 || y0 >= y1 { return [] }
+    let n = ((x1 - x0) * (y1 - y0)).to_u64()
+    let click: Option<math.Vec2> = .None
+    if p.domain is .Object && g is .Click(at) { click = .Some(at) }
+    let all = p.domain is .Object && (p.options.through || (!p.options.object_geometry && g is .Box(_, _)))
+    let buf = PickBuffer { x0, x1, y0, y1, ids: Vec.filled(n, 0), depth: Vec.filled(n, 2.0), all,
+        seen: Vec.filled(p.items.len() + 1, false), click, ranks: if click is .Some(_) { Vec.filled(p.items.len() + 1, 16.0) } else { [] } }
+    if g is .Lasso(_) | .Circle(_, _) {
+        for y in y0..y1 { for x in x0..x1 {
+            if !g.contains(rect, math.Vec2.new(x.to_f32(), y.to_f32()), true) {
+                let i = buf.index(x, y)
+                buf.depth[i] = -10.0
+            }
+        } }
+    }
+    for t in p.tris { buf.fill(t) }
+    for line in p.lines { buf.stroke(line) }
+    let size = std.f32.max(1.0, p.options.vertex_size * 0.70710678) * p.options.pixel
+    for dot in p.dots { buf.point(dot, size) }
+    if g is .Click(at) {
+        if p.domain is .Object { return p.object_click(buf) }
+        let id = buf.spiral(at, radius)
+        if id == 0 { return [] }
+        return [p.items[id.to_u64() - 1].hit]
+    }
+    if !all { for id in buf.ids { buf.seen[id.to_u64()] = true } }
+    p.collect(g, rect, buf.seen)
+}
+
+fn Picker.object_click(p: Picker, buf: PickBuffer) -> Vec<Hit> {
+    let best: Vec<Hit> = []
+    let rank: f32 = 16.0
+    for i in 0..p.items.len() {
+        let value = buf.ranks[i + 1]
+        if value < rank { best.clear(); best.push(p.items[i].hit); rank = value }
+    }
+    best
+}
+
+fn PickBuffer.index(buf: PickBuffer, x: i64, y: i64) -> u64 { ((y - buf.y0) * (buf.x1 - buf.x0) + x - buf.x0).to_u64() }
+fn PickBuffer.plot(mut buf: PickBuffer, x: i64, y: i64, z: f32, id: u32) {
+    let i = buf.index(x, y)
+    if buf.depth[i] < z { return }
+    if !buf.all { buf.depth[i] = z; buf.ids[i] = id }
+    else { buf.seen[id.to_u64()] = true }
+    if buf.click is .Some(at) {
+        let d = std.f32.max((at.x - x.to_f32()).abs(), (at.y - y.to_f32()).abs())
+        let rank = z + (if d <= 5.0 { 0.0 } else if d <= 9.0 { 4.0 } else { 8.0 })
+        if rank < buf.ranks[id.to_u64()] { buf.ranks[id.to_u64()] = rank }
+    }
+}
+
+fn PickBuffer.point(mut buf: PickBuffer, dot: PickDot, size: f32) {
+    let x0 = std.num.max(buf.x0, std.f32.ceil(dot.at.x - size - 0.5).to_i64())
+    let x1 = std.num.min(buf.x1, std.f32.ceil(dot.at.x + size - 0.5).to_i64())
+    let y0 = std.num.max(buf.y0, std.f32.ceil(dot.at.y - size - 0.5).to_i64())
+    let y1 = std.num.min(buf.y1, std.f32.ceil(dot.at.y + size - 0.5).to_i64())
+    for y in y0..y1 { for x in x0..x1 { buf.plot(x, y, dot.at.z, dot.id) } }
+}
+
+fn pick_line_bound(p: math.Vec3, a: f32, forward: bool) -> i64 {
+    let dx = (p.x - std.f32.floor(p.x) - 0.5).abs()
+    let dy = (p.y - std.f32.floor(p.y) - 0.5).abs()
+    if dx + dy < 0.5 { return std.f32.floor(a).to_i64() + (if forward { 0 } else { 1 }) }
+    std.f32.ceil(a - 0.5).to_i64()
+}
+
+fn PickBuffer.stroke(mut buf: PickBuffer, l: PickLine) {
+    let v = l.b.sub(l.a)
+    let horizontal = v.x.abs() >= v.y.abs()
+    let (a, b, lo, hi) = if horizontal { (l.a.x, l.b.x, buf.x0, buf.x1) } else { (l.a.y, l.b.y, buf.y0, buf.y1) }
+    if a == b { return }
+    let i = pick_line_bound(l.a, a, a < b)
+    let j = pick_line_bound(l.b, b, a < b)
+    let start = std.num.max(lo, std.num.min(i, j))
+    let end = std.num.min(hi, std.num.max(i, j))
+    for k in start..end {
+        let t = std.f32.clamp((k.to_f32() + 0.5 - a) / (b - a), 0.0, 1.0)
+        let q = l.a.add(v.scale(t))
+        let (x, y) = if horizontal { (k, std.f32.floor(q.y).to_i64()) } else { (std.f32.floor(q.x).to_i64(), k) }
+        if x >= buf.x0 && x < buf.x1 && y >= buf.y0 && y < buf.y1 { buf.plot(x, y, q.z, l.id) }
+    }
+}
+
+fn PickBuffer.fill(mut buf: PickBuffer, t: PickTri) {
+    let a = pick_xy(t.a)
+    let b = pick_xy(t.b)
+    let c = pick_xy(t.c)
+    let u = b.sub(a)
+    let v = c.sub(a)
+    let area = geom.cross2(u, v)
+    if area == 0.0 { return }
+    let r = PickRect.between(a, b)
+    let x0 = std.num.max(buf.x0, std.f32.ceil(std.f32.min(r.lo.x, c.x) - 0.5).to_i64())
+    let x1 = std.num.min(buf.x1, std.f32.floor(std.f32.max(r.hi.x, c.x) + 0.5).to_i64())
+    let y0 = std.num.max(buf.y0, std.f32.ceil(std.f32.min(r.lo.y, c.y) - 0.5).to_i64())
+    let y1 = std.num.min(buf.y1, std.f32.floor(std.f32.max(r.hi.y, c.y) + 0.5).to_i64())
+    if x0 >= x1 || y0 >= y1 { return }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let d = math.Vec2.new(x.to_f32() + 0.5 - a.x, y.to_f32() + 0.5 - a.y)
+            let s = geom.cross2(d, v) / area
+            let h = geom.cross2(u, d) / area
+            if s < 0.0 || h < 0.0 || s + h > 1.0 { continue }
+            buf.plot(x, y, t.a.z + s * (t.b.z - t.a.z) + h * (t.c.z - t.a.z), t.id)
+        }
+    }
+}
+
+/// BLI_array_iter_spiral_square visits the bottom row first on each successive ring.
+fn PickBuffer.spiral(buf: PickBuffer, at: math.Vec2, radius: f32) -> u32 {
+    let (cx, cy) = (at.x.to_i64(), at.y.to_i64())
+    if cx >= buf.x0 && cx < buf.x1 && cy >= buf.y0 && cy < buf.y1 {
+        let id = buf.ids[buf.index(cx, cy)]
+        if id != 0 { return id }
+    }
+    for r in 1..(radius.to_i64() + 1) {
+        let (x, y) = (cx - r, cy - r)
+        for (dx, dy) in [(1i64, 0i64), (0, 1), (-1, 0), (0, -1)] {
+            for _ in 0..(2 * r) {
+                x += dx; y += dy
+                if x < buf.x0 || x >= buf.x1 || y < buf.y0 || y >= buf.y1 { continue }
+                let id = buf.ids[buf.index(x, y)]
+                if id != 0 {
+                    if (x - cx).abs() + (y - cy).abs() >= radius.to_i64() { return 0 }
+                    return id
+                }
+            }
+        }
+    }
+    0
+}
