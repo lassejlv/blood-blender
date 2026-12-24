@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: blenkernel/intern/displist.cc
+
+namespace curves.legacy
+
+/// What a curve or surface object evaluates to.
+@derive(Eq)
+pub struct Evaluated {
+    disps: Vec<Disp> = [],
+    /// Empty for a surface.
+    lists: Vec<BevList> = [],
+}
+
+/// `BKE_displist_make_curveTypes` without modifiers. `render` takes the render resolution.
+pub fn Curve.evaluate(c: Curve, render: bool) -> Evaluated {
+    if c.surface { return Evaluated { disps: evaluate_surface(c, render) } }
+    let lists = c.bevel_lists(render)
+    let shape = c.bevel_shape()
+    let disps: Vec<Disp> = []
+    if shape.is_empty() && 1.0 + c.offset == 1.0 {
+        disps = plain_lines(c, render)
+    } else {
+        for i in 0..lists.len() {
+            if lists[i].points.is_empty() { continue }
+            if shape.is_empty() { disps.push(widened_line(c, lists[i], c.nurbs[i])) } else { sweep_bevel(c, lists[i], c.nurbs[i], shape, mut disps) }
+        }
+    }
+    fill_2d(c, mut disps)
+    Evaluated { disps, lists }
+}
+
+/// This object as the bevel object of another. Blender takes no outline from one that has a bevel itself.
+pub fn Curve.as_bevel_object(c: Curve, scale_x: f32, scale_y: f32) -> BevelObject {
+    if c.extrude != 0.0 || c.bevel_radius != 0.0 { return BevelObject { disps: [], scale_x, scale_y } }
+    BevelObject { disps: c.evaluate(false).disps, scale_x, scale_y }
+}
+
+/// This object as the taper object of another: the first line it evaluates to.
+pub fn Curve.as_taper(c: Curve) -> Vec<math.Vec3> {
+    let disps = c.evaluate(false).disps
+    if disps.is_empty() { return [] }
+    disps[0].points.slice(0, disps[0].nr)
+}
+
+/// `curve_to_displist`: the splines themselves.
+priv fn plain_lines(c: Curve, render: bool) -> Vec<Disp> {
+    let out: Vec<Disp> = Vec.with_capacity(c.nurbs.len())
+    for k in 0..c.nurbs.len() {
+        if !c.nurbs[k].valid_u() { continue }
+        let resolution = c.resolution_u_of(k, render)
+        let cyclic = c.nurbs[k].u.cyclic
+        let n = c.nurbs[k].points_u
+        let points: Vec<math.Vec3> = []
+        let closed = cyclic
+        match c.nurbs[k].kind {
+            .Poly => {
+                points = [p.co for p in c.nurbs[k].points]
+                closed = cyclic && n != 2
+            },
+            .Nurbs => { points = [p.co for p in c.nurbs[k].make_curve(resolution)] },
+            .Bezier => {
+                for i in 0..(if cyclic { n } else { n - 1 }) {
+                    let a = c.nurbs[k].bezier[i]
+                    let b = c.nurbs[k].bezier[if i + 1 < n { i + 1 } else { 0 }]
+                    if a.right_type == .Vector && b.left_type == .Vector {
+                        points.push(a.co)
+                    } else {
+                        bezier_points(a, b, resolution, mut points)
+                        points.truncate(points.len() - 1)
+                    }
+                }
+                if !cyclic { points.push(c.nurbs[k].bezier[n - 1].co) }
+                closed = cyclic && points.len() != 2
+            },
+        }
+        out.push(Disp {
+            kind: if closed { .Poly } else { .Segment }, nr: points.len(), points,
+            material: c.nurbs[k].material, char_index: c.nurbs[k].char_index,
+        })
+    }
+    out
+}
+
+/// A spline without bevel but with an offset.
+priv fn widened_line(c: Curve, list: BevList, nu: Nurb) -> Disp {
+    let width = (1.0 + c.offset) - 1.0
+    Disp {
+        kind: if list.cyclic { .Poly } else { .Segment }, nr: list.points.len(),
+        points: [curves.v3(p.co.x + width * p.sina, p.co.y + width * p.cosa, p.co.z) for p in list.points],
+        material: nu.material, char_index: nu.char_index, smooth: nu.smooth,
+        front: !list.cyclic, back: !list.cyclic, reversed: list.reversed,
+    }
+}
+
+/// Where the bevel starts and ends: the first of `steps` points, and how far the first and the last one are
+/// from the points beside them.
+@derive(Copy, Eq, Show)
+pub struct BevelRange { start: u64, steps: u64, first_blend: f32, last_blend: f32 }
+
+/// `calc_bevfac_segment_mapping`
+priv fn segment_mapping(list: BevList, factor: f32, total: f32, blend: f32) -> (i64, f32) {
+    let last = list.points.len() - 1
+    let sum: f32 = 0.0
+    let count: i64 = 0
+    let k: u64 = 0
+    while count < last.to_i64() && k < list.segment_lengths.len() {
+        let part = list.segment_lengths[k] / total
+        if sum + part > factor {
+            let at = count.to_f32() + (factor - sum) / part * list.segment_counts[k].to_f32()
+            let i = at.to_i32_sat()
+            return (i.to_i64(), at - i.to_f32())
+        }
+        sum += part
+        count += list.segment_counts[k].to_i64()
+        k += 1
+    }
+    ((factor * last.to_f32()).to_i32_sat().to_i64(), blend)
+}
+
+/// `calc_bevfac_spline_mapping`. Blender reads the offset of one point too many when the factor is 1; it is
+/// taken for 0 here, which leaves the blend to the clamp in `Curve.bevel_range`.
+priv fn spline_mapping(list: BevList, factor: f32, total: f32) -> (i64, f32) {
+    let want = factor * total
+    let n = list.points.len()
+    let length: f32 = 0.0
+    let i: u64 = 0
+    let offset: f32 = 0.0
+    for _ in 0..n {
+        offset = if i + 1 < n { list.points[i + 1].offset } else { 0.0 }
+        if length + offset > want { break }
+        length = length + offset
+        i += 1
+    }
+    (i.to_i64(), (want - length) / offset)
+}
+
+/// `calc_bevfac_mapping`
+pub fn Curve.bevel_range(c: Curve, list: BevList, nu: Nurb) -> BevelRange {
+    let n = list.points.len()
+    let all = BevelRange { start: 0, steps: n, first_blend: 1.0, last_blend: 1.0 }
+    if nu.u.cyclic || (curves.min32(c.bevel_start, c.bevel_end) == 0.0 && curves.max32(c.bevel_start, c.bevel_end) == 1.0) { return all }
+    let total: f32 = 0.0
+    if c.start_mapping != .Resolution || c.end_mapping != .Resolution {
+        for l in list.segment_lengths { total += l }
+    }
+    let start: i64 = 0
+    let first: f32 = 0.0
+    match c.start_mapping {
+        .Resolution => {
+            let at = c.bevel_start * (n - 1).to_f32()
+            start = at.to_i32_sat().to_i64()
+            first = 1.0 - (at - start.to_f32())
+        },
+        .Segments => {
+            let (i, f) = segment_mapping(list, c.bevel_start, total, 0.0)
+            start = i
+            first = 1.0 - f
+        },
+        .Spline => {
+            let (i, f) = spline_mapping(list, c.bevel_start, total)
+            start = i
+            first = 1.0 - f
+        },
+    }
+    let end: i64 = 0
+    let last: f32 = 0.0
+    match c.end_mapping {
+        .Resolution => {
+            let at = c.bevel_end * (n - 1).to_f32()
+            end = at.to_i32_sat().to_i64()
+            last = at - end.to_f32()
+        },
+        .Segments => {
+            let (i, f) = segment_mapping(list, c.bevel_end, total, 0.0)
+            end = i
+            last = f
+        },
+        .Spline => {
+            let (i, f) = spline_mapping(list, c.bevel_end, total)
+            end = i
+            last = f
+        },
+    }
+    let steps = 2 + end - start
+    if end < start || (end == start && last < 1.0 - first) {
+        let kept = start
+        start = end
+        end = kept
+        let f = last
+        last = 1.0 - first
+        first = 1.0 - f
+        steps = end - start + 2
+    }
+    if start + steps > n.to_i64() {
+        steps = n.to_i64() - start
+        last = 1.0
+    }
+    BevelRange { start: start.to_u64(), steps: std.num.max(0, steps).to_u64(), first_blend: first, last_blend: last }
+}
+
+/// `displist_calc_taper`: the height of the taper curve at a part of its width.
+pub fn taper_at(taper: [math.Vec3], factor: f32) -> f32 {
+    if taper.is_empty() { return 1.0 }
+    let min = taper[0].x
+    let width = taper[taper.len() - 1].x - min
+    if !(width > 0.0) { return 1.0 }
+    for i in 0..taper.len() {
+        let f2 = (taper[i].x - min) / width
+        if f2 >= factor {
+            if i > 0 {
+                let f1 = (taper[i - 1].x - min) / width
+                if f1 != f2 {
+                    return taper[i].y * (f1 - factor) / (f1 - f2) + taper[i - 1].y * (factor - f2) / (f1 - f2)
+                }
+            }
+            return taper[i].y
+        }
+    }
+    taper[taper.len() - 1].y
+}
+
+/// The radius of the bevel at step `a`, which is point `i` of the spline.
+priv fn radius_at(c: Curve, r: BevelRange, n: u64, a: u64, i: u64, radius: f32) -> f32 {
+    let .Some(taper) = c.taper else { return radius }
+    let part: f32 = 0.0
+    if c.map_taper {
+        let len = (r.steps.to_i64() - 3).to_f32() + r.first_blend + r.last_blend
+        part = if a == 0 { 0.0 } else if a == r.steps - 1 { 1.0 } else { (a.to_f32() - (1.0 - r.first_blend)) / len }
+    } else {
+        let len = (n - 1).to_f32()
+        part = i.to_f32() / len
+        if a == 0 {
+            part += (1.0 - r.first_blend) / len
+        } else if a == r.steps - 1 {
+            part -= (1.0 - r.last_blend) / len
+        }
+    }
+    let f = taper_at(taper, part)
+    match c.taper_radius {
+        .Override => f,
+        .Multiply => f * radius,
+        .Add => f + radius,
+    }
+}
+
+/// `rotateBevelPiece`: the outline `shape` at one point, or between it and `next`.
+priv fn place_shape(c: Curve, p: BevPoint, next: Option<BevPoint>, shape: [math.Vec3], blend: f32, width: f32, radius: f32, mut out: Vec<math.Vec3>) {
+    let co = p.co
+    if c.is_3d {
+        let quat = p.quat
+        if next is .Some(q) {
+            co = interp3(p.co, q.co, blend)
+            quat = p.quat.slerp(q.quat, blend)
+        }
+        for s in shape {
+            let v = quat.apply(curves.v3(s.y + width, s.z, 0.0))
+            out.push(curves.v3(co.x + radius * v.x, co.y + radius * v.y, co.z + radius * v.z))
+        }
+        return
+    }
+    let sina = p.sina
+    let cosa = p.cosa
+    if next is .Some(q) {
+        co = interp3(p.co, q.co, blend)
+        sina = q.sina * blend + p.sina * (1.0 - blend)
+        cosa = q.cosa * blend + p.cosa * (1.0 - blend)
+    }
+    for s in shape {
+        out.push(curves.v3(co.x + radius * (width + s.y) * sina, co.y + radius * (width + s.y) * cosa, co.z + radius * s.z))
+    }
+}
+
+/// The bevel of one spline: a surface for each outline of the shape, and the caps at the ends in front of
+/// everything made so far.
+priv fn sweep_bevel(c: Curve, list: BevList, nu: Nurb, shape: [Disp], mut out: Vec<Disp>) {
+    if !nu.u.cyclic && (c.bevel_end - c.bevel_start).abs() < std.f32.EPSILON { return }
+    let r = c.bevel_range(list, nu)
+    let n = list.points.len()
+    let width = (1.0 + c.offset) - 1.0
+    let caps = c.caps && !nu.u.cyclic
+    let bottom: Vec<Disp> = []
+    let top: Vec<Disp> = []
+    let bottom_normal = curves.V3_ZERO
+    let top_normal = curves.V3_ZERO
+    for k in 0..shape.len() {
+        let nr = shape[k].nr
+        let points: Vec<math.Vec3> = Vec.with_capacity(nr * r.steps)
+        for a in 0..r.steps {
+            let i = r.start + a
+            let p = list.points[i]
+            let radius = radius_at(c, r, n, a, i, p.radius)
+            if a == 0 && i != n - 1 {
+                place_shape(c, p, .Some(list.points[i + 1]), shape[k].points, 1.0 - r.first_blend, width, radius, mut points)
+            } else if a == r.steps - 1 && i != 0 {
+                place_shape(c, p, .Some(list.points[i - 1]), shape[k].points, 1.0 - r.last_blend, width, radius, mut points)
+            } else {
+                place_shape(c, p, .None, shape[k].points, 0.0, width, radius, mut points)
+            }
+            if !caps || !(curves.dot3(p.dir, p.dir) > 0.0) { continue }
+            if a == 1 {
+                bottom.push(cap_outline(nu, points.slice(0, nr)))
+                bottom_normal = p.dir
+            }
+            if a == r.steps - 1 {
+                top.push(cap_outline(nu, points.slice(a * nr, (a + 1) * nr)))
+                top_normal = curves.neg3(p.dir)
+            }
+        }
+        out.push(Disp {
+            kind: .Surface, parts: r.steps, nr, points, material: nu.material, char_index: nu.char_index, smooth: nu.smooth,
+            cyclic_u: shape[k].kind == .Poly, cyclic_v: list.cyclic && r.steps > 2, front: shape[k].front, back: shape[k].back,
+            reversed: list.reversed,
+        })
+    }
+    if !bottom.is_empty() { put_in_front(mut out, c.fill_outlines(bottom, bottom_normal, false)) }
+    if !top.is_empty() { put_in_front(mut out, c.fill_outlines(top, top_normal, false)) }
+}
+
+priv fn cap_outline(nu: Nurb, move points: Vec<math.Vec3>) -> Disp {
+    Disp { kind: .Poly, nr: points.len(), points, material: nu.material, char_index: nu.char_index, smooth: nu.smooth }
+}
+
+priv fn put_in_front(mut list: Vec<Disp>, move first: Vec<Disp>) {
+    if first.is_empty() { return }
+    let rest = std.mem.replace(mut list, move first)
+    Vec.append_move(mut list, move rest)
+}
+
+/// `curve_to_filledpoly`: the flat sides of a 2D curve.
+priv fn fill_2d(c: Curve, mut disps: Vec<Disp>) {
+    if !c.fills_2d() || disps.is_empty() { return }
+    let down = curves.v3(0.0, 0.0, -1.0)
+    if disps[0].kind == .Surface {
+        let backs: Vec<Disp> = []
+        let fronts: Vec<Disp> = []
+        for i in 0..disps.len() {
+            if disps[i].kind != .Surface || !disps[i].cyclic_v || disps[i].cyclic_u { continue }
+            if c.back && disps[i].back { backs.push(side_outline(disps[i], 0)) }
+            if c.front && disps[i].front { fronts.push(side_outline(disps[i], disps[i].nr - 1)) }
+        }
+        put_in_front(mut disps, c.fill_outlines(backs, down, true))
+        put_in_front(mut disps, c.fill_outlines(fronts, down, false))
+    }
+    let made = c.fill_outlines(disps, down, false)
+    put_in_front(mut disps, move made)
+}
+
+/// The line along a surface through point `at` of each row.
+priv fn side_outline(d: Disp, at: u64) -> Disp {
+    Disp {
+        kind: .Poly, nr: d.parts, points: [d.points[i * d.nr + at] for i in 0..d.parts], material: d.material,
+        char_index: d.char_index, back: at == 0, front: at != 0, reversed: d.reversed,
+    }
+}
+
+/// `evaluate_surface_object`
+priv fn evaluate_surface(c: Curve, render: bool) -> Vec<Disp> {
+    let out: Vec<Disp> = []
+    for i in 0..c.nurbs.len() {
+        if !c.nurbs[i].valid_uv() || (c.nurbs[i].hide && !render) { continue }
+        let res_u = c.resolution_u_of(i, render)
+        let res_v = c.resolution_v_of(i, render)
+        let look = Disp { kind: .Surface, material: c.nurbs[i].material, char_index: c.nurbs[i].char_index, smooth: c.nurbs[i].smooth }
+        if c.nurbs[i].points_v == 1 {
+            let points: Vec<math.Vec3> = [p.co for p in c.nurbs[i].make_curve(res_u)]
+            out.push(Disp { kind: if c.nurbs[i].u.cyclic { .Poly } else { .Segment }, nr: points.len(), points, ..look })
+            continue
+        }
+        out.push(Disp {
+            parts: c.nurbs[i].points_u * res_u, nr: c.nurbs[i].points_v * res_v, points: c.nurbs[i].make_faces(res_u, res_v),
+            cyclic_u: c.nurbs[i].v.cyclic, cyclic_v: c.nurbs[i].u.cyclic, ..look
+        })
+    }
+    fill_2d(c, mut out)
+    out
+}
