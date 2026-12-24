@@ -111,10 +111,25 @@ Delete never removes an external file.
 
 ## Verification
 
-Run `tools/parity/parity --from pkg/sculpt`. The brush oracle uses Blender
+Run `tools/parity/parity --from pkg/sculpt` on Linux with Blender 5.3.1,
+`xvfb-run`, `faketime` and `libfaketime`. The asset, metadata and paint
+curve oracles read Blender's DNA with the official v5.3.1
+`tools/modules/blendfile.py`. The loader looks under `~/blender-src` first,
+then `~/blender` (the status workflow verifies and installs just that module).
+
+Only the mask initialization oracle sets a child process's clock. Blender
+seeds `mask_init` with integer `steady_clock` seconds, and exposes no seed
+argument. The child checks that `time.monotonic()` equals the case seed
+before calling the operator. Both disconnected grids, all mask elements
+and both seeds are compared exactly for all three modes. `sculpt.optimize`
+is checked via Blender's geometry-update notification and the single-use
+tree invalidation in `rebuild_if_tagged`, with unchanged positions.
+
+The brush oracle uses Blender
 5.3.1 on a virtual display because `RegionView3D.update()` for the top-down
 view crashes in background mode. It compares all three coordinates of every vertex, including
 those outside the brush. The f32 comparisons allow `1e-6` absolute and relative
-for interpolation, normalization and screen-to-object conversion. Mode and
+for interpolation, normalization and screen-to-object conversion; some
+checks allow `2e-6` absolute for repeated conversions or integration. Mode and
 diameter comparisons are exact. To time one dab including the normal update
 and tree refit, run `blood bench pkg/sculpt/brush_bench.blood`.
