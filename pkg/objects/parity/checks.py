@@ -139,6 +139,13 @@ SCENES["instancers"] = {**SCENES["yard"], "objects": [{**o, "props": {**o["props
     {"name": "Nest", "props": at(1, 1, 1, (0.2, 0, 0.4), (2, 2, 2), instance_type="COLLECTION", instance_collection="@Collection/Crates")}],
     "collections": SCENES["yard"]["collections"] + [{"name": "Crates", "in": "", "objects": ["Shed", "Copies"], "props": {"instance_offset": [1, 0, 2]}}],
     "scenes": [{**SCENES["yard"]["scenes"][0], "objects": SCENES["yard"]["scenes"][0]["objects"] + ["Nest"]}]}
+# Curves of every thickness, beside meshes with loose edges and with modifiers.
+SCENES["to convert"] = {**SCENES["linked"], "data": SCENES["yard"]["data"] + [{"kind": "Mesh", "name": "Pieces", "mesh": "loose_parts", "materials": ["Red"]}] + [
+    {"kind": "Curve", "name": n, "materials": ["Blue", "Red"], "splines": SCENES["odd shapes"]["data"][7]["splines"], "props": p} for n, p in (
+        ("Line", {}), ("Tube", {"bevel_depth": 0.2, "bevel_resolution": 2, "use_fill_caps": True}), ("Strip", {"extrude": 0.3, "offset": 0.1}), ("Cone", {"bevel_depth": 0.1}), ("Rail", {"bevel_mode": "OBJECT"}))],
+    "objects": SCENES["linked"]["objects"] + [{"name": n, "data": "Curve/" + n, "props": at(i, 15, 1, (0, 0, i))} for i, n in enumerate(("Line", "Tube", "Strip", "Cone", "Rail"))] + [
+        {"name": "Tube 2", "data": "Curve/Tube", "props": at(9, 15, 1)}, {"name": "Pieces", "data": "Mesh/Pieces", "props": at(4, 4, 4)}],
+    "scenes": [{**SCENES["yard"]["scenes"][0], "objects": SCENES["yard"]["scenes"][0]["objects"] + ["Line", "Tube", "Strip", "Cone", "Rail", "Tube 2", "Pieces"]}]}
 SCENES["pictures"] = {**SCENES["yard"], "data": SCENES["yard"]["data"] + [{"kind": "Image", "name": "Photo", "props": {"source": "GENERATED", "generated_type": "BLANK"}}, {"kind": "Speaker", "name": "Horn"}], "objects": SCENES["yard"]["objects"] + [{"name": "Horn", "data": "Speaker/Horn"}],
                       "scenes": [{**SCENES["yard"]["scenes"][0], "objects": SCENES["yard"]["scenes"][0]["objects"] + ["Horn"]}]}
 
@@ -414,6 +421,12 @@ HOUSE = lambda **k: {"House": {"instance_type": "FACES", **k}}
 op("object.duplicates_make_real", *[{"props": {"use_base_parent": b, "use_hierarchy": h}, "miscounted": ["Lights", "Garden", "Crates"], "layer": {"select": s}, "set": x} for b in (False, True) for h in (False, True) for s, x in (
     (["Copies", "Shed"], {}), (["Copies 2"], HOUSE(instance_type="NONE")), (["Nest"], {}), (["House"], HOUSE()), (["House"], HOUSE(use_instance_faces_scale=True, instance_faces_scale=0.5)),
     (["House", "Copies"], HOUSE(instance_type="VERTS", use_instance_vertices_rotation=True)))], {"layer": {"select": ["Shed"]}}, scene="instancers")
+
+BALLS = [["object.metaball_add", {"location": [0, 0, 20]}], ["object.metaball_add", {"type": "CUBE", "radius": 1.5, "location": [1.5, 0, 20], "rotation": [0.3, 0.2, 0]}], ["object.select_by_type", {"type": "META"}]]
+SHAPED = {"Curve/Cone": {"taper_object": "@Fence"}, "Curve/Rail": {"bevel_object": "@Fence"}}
+op("object.convert", *[{"props": {"target": t, "keep_original": k}, "layer": {"select": s, "active": s[0]}, "set": SHAPED} for t in ("MESH", "CURVE", "POINTCLOUD") for k in (False, True) for s in (
+       ["House", "Shed", "Camera"], ["Pieces", "Knob"], ["Line", "Tube", "Strip"], ["Tube", "Tube 2", "House"], ["Cone", "Rail"], ["Fence", "Roof", "Handle"])],
+   *[{"props": {"target": "MESH", "keep_original": k}, "before": BALLS, "set": SHAPED} for k in (False, True)], {"props": {}, "layer": {"select": []}, "refused": True}, scene="to convert")
 
 
 def main():

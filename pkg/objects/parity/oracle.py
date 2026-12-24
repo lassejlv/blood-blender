@@ -227,6 +227,12 @@ def parts(kind, b, name, w, out, lines, table):
                 lines.append("in %s" % (x.parent.name if x.parent else ""))
             if what == "BoneCollection":
                 lines.append("in %s: %s" % (x.parent.name if x.parent else "", ", ".join(o.name for o in x.bones)))
+    if kind == "PointCloud":
+        lines.append("materials = " + ", ".join(shown(m) for m in b.materials))
+        for a in sorted(b.attributes, key=lambda a: a.name):
+            lines.append("attribute %s %s" % (a.name, a.data_type))
+        if len(b.points):
+            out[name + " points"] = items.values([x for p in b.points for x in p.co], w)
     if kind == "Armature":
         lines.append("active collection = %d" % b.collections.active_index)
 
