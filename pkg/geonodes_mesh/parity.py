@@ -106,7 +106,7 @@ edit('Triangulate', [(g, {'Quad Method': q, 'N-gon Method': n}) for q in QUADS f
 tops = {'VERTICES': ('POINT', 'EDGE'), 'EDGES': ('EDGE', 'FACE'), 'FACES': ('FACE', 'FACE')}
 pull = lambda m, g, **i: result(G + 'ExtrudeMesh', {'Mesh': g, **{k.replace('_', ' '): v for k, v in i.items()}}, {'mode': m}, store=[('Top', 'BOOLEAN', tops[m][0]), ('Side', 'BOOLEAN', tops[m][1])])
 AWAY = {'Offset': Field('FLOAT_VECTOR', 6), 'Offset_Scale': Field('FLOAT', 7)}
-check('extrude mesh', G + 'ExtrudeMesh', [pull(m, g, **w, **k, **({'Selection': some(4, p)} if p else {})) for m, k in (('VERTICES', {}), ('EDGES', {}), ('FACES', {'Individual': True}), ('FACES', {'Individual': False})) for g, w, p in [(g, {'Offset_Scale': .3}, 0) for g in RICHES] + [(g, AWAY, .5) for g in RICHES] + [(RICH, AWAY, .1), (RICH_GRID, AWAY, .8), (ALL, {'Offset_Scale': .3}, .6), (CRV, {}, 0), (SUZ, {}, -1)]], (2e-6, 2e-6))
+check('extrude mesh', G + 'ExtrudeMesh', [pull(m, g, **w, **k, **({'Selection': some(4, p)} if p else {})) for m, k in (('VERTICES', {}), ('EDGES', {}), ('FACES', {'Individual': True}), ('FACES', {'Individual': False})) for g, w, p in [(g, {'Offset_Scale': .3}, 0) for g in RICHES] + [(g, AWAY, .5) for g in RICHES] + [(RICH, AWAY, .1), (RICH_GRID, AWAY, .8), (SUZ, {}, -1)]] + [result(G + 'ExtrudeMesh', {'Mesh': g, 'Offset Scale': .3, 'Selection': some(4, .6)}, {'mode': m}) for m in tops for g in (ALL, CRV)], (2e-6, 2e-6))
 edit('SplitEdges', [(g, {}) for g in RICHES] + [(g, {'Selection': some(k, p)}) for g in RICHES for k, p in ((3, .5), (4, .2), (5, .8))] + [(ALL, {'Selection': some(6)})])
 edit('MergeByDistance', [(g, {'Distance': d, 'Mode': m}) for g in (RICH, RICH_FINS, RICH_CYL) for m in ('All', 'Connected') for d in (.05, .15, .6)] + [(RICH, {'Distance': .2, 'Mode': m, 'Selection': some(3)}) for m in ('All', 'Connected')] + [(ALL, {'Distance': .7}), (C.points('id_points', 40, 1, id={'type': 'INT', 'domain': 'point', 'data': C.ints(40, 0, 9)}, w={'type': 'FLOAT', 'domain': 'point', 'data': C.numbers(40)}), {'Distance': .4, 'Selection': some(5)})], out='Geometry', into='Geometry', menus=('Mode',))
 edit('DualMesh', [(g, {'Keep Boundaries': k}) for g in RICHES + (RICH_GRID, 'fixture:torus', ALL) for k in (False, True)], out='Dual Mesh')
@@ -176,6 +176,22 @@ KIT = {'instances': [CUBE, './shapes/few.json', 'fixture:plane'], 'handles': [2,
 turned = {'Rotation': Field('QUATERNION', 8), 'Scale': Field('FLOAT_VECTOR', 9)}
 check('instance on points', onto, [result(onto, {'Points': g, 'Instance': x, **i}, None, 'Instances') for g in (RICH_CYL, SIZED, CRV, PEN) for x, i in ((CUBE, turned), (KIT, {'Pick Instance': True, **turned}), (KIT, {'Pick Instance': some(4), 'Instance Index': Field(I, 5, Min=-9, Max=9), 'Selection': some(6)}))]
     + [result(onto, {'Points': ALL, 'Instance': CUBE}, None, 'Instances'), result(onto, {'Points': PTS, 'Instance': {'join': [KIT, CUBE]}, 'Pick Instance': True}, None, 'Instances'), result(onto, {'Points': PTS, 'Instance': CUBE, 'Pick Instance': True}, None, 'Instances')], (2e-6, 2e-6))
+
+# --- boolean --------------------------------------------------------------------------------------
+def placed(shape, *at):
+    """A shape moved and turned a little, as an instance."""
+    a, b, x, y, z = at
+    return {'instances': [shape], 'handles': [0], 'matrices': [[a, -b, 0, x, b, a, 0, y, 0, 0, 1, z, 0, 0, 0, 1]]}
+BLOCK, BLOCKS = dressed('rich_cube', 'cube', KINDS), {'instances': ['fixture:cube', RICH_CYL], 'handles': [0, 1, 0], 'matrices': [[.8, -.6, 0, k - 1.13, .6, .8, 0, .37 - .19 * k, 0, 0, 1.3, .41 + .23 * k * k, 0, 0, 0, 1] for k in range(3)]}
+NEXT, MIRROR = placed(RICH_CYL, .8, .6, .53, .31, .47), {'instances': [RICH_CYL], 'handles': [0], 'matrices': [[-.8, .6, 0, .53, .6, .8, 0, .31, 0, 0, 1, .47, 0, 0, 0, 1]]}
+def cut(op, solver, a, *b, **i):
+    first = {'Mesh 1': a} if op == 'DIFFERENCE' else {}
+    return result(G + 'MeshBoolean', {**first, 'Mesh 2': b if first else (a,) + b, **{k.replace('_', ' '): v for k, v in i.items()}}, {'operation': op, 'solver': solver}, store=[] if solver == 'FLOAT' else [('Intersecting Edges', 'BOOLEAN', 'EDGE')])
+OPS = ('INTERSECT', 'UNION', 'DIFFERENCE')
+cuts = lambda s: [cut(o, s, a, *b) for o in OPS for a, b in ((BLOCK, [NEXT]), (BLOCK, [MIRROR]), (BLOCK, [NEXT, placed('fixture:cube', .6, .8, -.9, -.3, .2)]), (BLOCK, [BLOCKS]), (coloured(BLOCK, 'a', 'b'), [placed(coloured(RICH_CYL, 'b', 'c'), .8, .6, .53, .31, .47), placed(coloured(BLOCK, 'd'), .6, .8, -.9, -.3, .2)]), (BLOCK, []), (CRV, []))]
+# The order of edges that Float gives hangs on addresses in memory: Blender itself gives another one each time.
+check('mesh boolean, float', G + 'MeshBoolean', cuts('FLOAT'), (1e-5, 1e-5), any_order=True)
+check('mesh boolean, exact', G + 'MeshBoolean', cuts('EXACT') + [cut(o, 'EXACT', BLOCK, NEXT, BLOCKS, Self_Intersection=a, Hole_Tolerant=b) for o in OPS for a, b in ((True, False), (False, True))], (2e-6, 2e-6))
 
 # --- scaling, normals and UV maps ------------------------------------------------------------------
 grow = G + 'ScaleElements'
