@@ -59,7 +59,7 @@ def rows():
     for path in glob.glob(SRC + "/source/blender/makesrna/intern/rna_*.cc"):
         text = re.sub(r"/\*.*?\*/|//[^\n]*", "", open(path).read(), flags=re.S)
         struct, prop = "?", None
-        for m in re.finditer(r"RNA_def_struct\(\s*brna,\s*\"(\w+)\"|RNA_def_property\(\s*srna,\s*\"(\w+)\"|RNA_def_property_(\w+?_sdna)\((.*?)\);|^(?:static )?void (\w+)\(|RNA_def_property_(\w+)_funcs\((.*?)\);", text, flags=re.S | re.M):
+        for m in re.finditer(r"RNA_def_struct\(\s*brna,\s*\"(\w+)\"|RNA_def_(?:property|boolean|enum|enum_flag|int|float|string)(?:_vector|_array|_factor|_distance|_rotation|_color|_matrix|_translation|_file_path)?\(\s*srna,\s*\"(\w+)\"|RNA_def_property_(\w+?_sdna)\((.*?)\);|^(?:static )?void (\w+)\(|RNA_def_property_(\w+)_funcs\((.*?)\);", text, flags=re.S | re.M):
             if m.group(1):
                 struct = m.group(1)
             elif m.group(5):
@@ -92,36 +92,54 @@ def declared():
     return out
 
 
+def number(word):
+    v = CONST.get(word)
+    return v if v is not None else eval(word, {})
+
+
 CONST, ROWS, FIELDS, STRUCTS = constants(), rows(), declared(), structs()
+
+# Whether a panel is open: rna_def_modifier_panel_open_prop.
+for owner, body in re.findall(r"^static void (\w+)\([^)]*\)\n\{\n(.*?)^\}", open(SRC + "/source/blender/makesrna/intern/rna_modifier.cc").read(), flags=re.S | re.M):
+    for rna in re.findall(r"RNA_def_struct\(brna, \"(\w+)\"", body)[:1]:
+        for name, bit in re.findall(r"rna_def_modifier_panel_open_prop\(srna, \"(\w+)\", (\w+)\)", body):
+            ROWS[rna, name] = {"sdna": ("boolean_sdna", ["nullptr", "modifier.layout_panel_open_flag", str(1 << number(bit))]), "funcs": None, "file": ""}
+
+# The function that defines this one gets the field and the flag as arguments.
+for name, field in (("Edit", "edit_flags"), ("Mix", "flag"), ("Proximity", "proximity_flags")):
+    ROWS["VertexWeight%sModifier" % name, "invert_mask_vertex_group"] = {"sdna": ("boolean_sdna", ["nullptr", field, "MOD_WVG_%s_INVERT_VGROUP_MASK" % name.upper()]), "funcs": None, "file": ""}
 
 # What the sources do not say in a way that can be read here: struct and field, places in the file.
 BY_HAND = {("Object", "rotation_axis_angle"): "rotAngle rotAxis[0] rotAxis[1] rotAxis[2]", ("Cursor", "rotation_axis_angle"): "rotation_angle rotation_axis[0] rotation_axis[1] rotation_axis[2]",
            ("Object", "parent_vertices"): "par1 par2 par3", ("Light", "color"): "r g b", ("Material", "diffuse_color"): "r g b a", ("Material", "specular_color"): "specr specg specb", ("World", "color"): "horr horg horb"}
-NOT_FIELDS = re.compile(r"^(Vec<|RenderSettings|UnitSettings|ToolSettings|Cursor|Collection|DepthOfField|TextSettings|Bag|Modifier)")
+NOT_FIELDS = re.compile(r"^(Vec<|RenderSettings|UnitSettings|ToolSettings|Cursor|Collection|DepthOfField|TextSettings|TextCharacterFormat|LightLinking|Bag|Modifier)")
 
 
 def text(s):
     return '"' + s + '"'
 
 
-def number(word):
-    v = CONST.get(word)
-    return v if v is not None else eval(word, {})
-
-
 def find(rna, name):
     for r in rna.split():
         if (r, name) in ROWS:
             return ROWS[r, name]
+    if rna.endswith("Modifier"):
+        # Several modifiers have the same mask, texture and subdivision settings.
+        return next((v for (owner, prop), v in ROWS.items() if prop == name and owner.startswith("?") and v["file"] == "rna_modifier.cc"), None)
     # A property that several types share is defined in a function of its own.
     shared = [v for (owner, prop), v in ROWS.items() if prop == name and owner.startswith("?") and any(r.lower()[:5] in owner.replace("_", "") or r.lower()[:5] in v["file"].replace("_", "") for r in rna.split())]
     return shared[0] if shared else None
 
 
 missing, tables = [], []
+HEADER = "".join(re.sub(r"/\*.*?\*/|//[^\n]*", "", open(p).read(), flags=re.S) for p in sorted(glob.glob(SRC + "/source/blender/makesdna/DNA_*.h")))
 
 
-def table(core, rna, const, fields):
+def struct_body(struct):
+    return re.search(r"^struct %s (?::[^{]*)?\{\n(.*?)^\};" % struct, HEADER, flags=re.S | re.M).group(1)
+
+
+def table(core, rna, const, fields, struct):
     props = {}
     for r in reversed(rna.split()):
         props.update({p.identifier: p for p in getattr(bpy.types, r).bl_rna.properties})
@@ -130,11 +148,12 @@ def table(core, rna, const, fields):
         if (core, name) in SKIP or NOT_FIELDS.match(kind):
             continue
         r, p = find(rna, name), props.get(name)
-        if r is None or p is None:
+        if r is None or p is None or p.type == "POINTER" and kind not in ("Ptr", "core.Ptr"):
             missing.append("%s.%s: %s" % (core, name, kind))
             continue
         call, args = r["sdna"] or ("", ["nullptr", name])
         where, how = BY_HAND.get((core, name), args[1]), ".Number"
+        where = re.sub(r"\[([A-Z]\w+)\]", lambda m: "[%d]" % number(m.group(1)), where)
         if kind == "bool":
             how = (".Clear(%d)" if "negative" in call else ".Set(%d)") % number(args[2]) if len(args) > 2 and args[2] != "0" else ".Truth"
         elif kind == "[bool; 3]":
@@ -149,13 +168,23 @@ def table(core, rna, const, fields):
             how = ".Pointer"
         elif kind == "str":
             how = ".Text"
+        elif p.type == "ENUM" and p.is_enum_flag:
+            how = ".Flags(%s)" % text(" ".join("%s=%d" % (i.identifier, i.value) for i in p.enum_items))
         elif p.type == "ENUM":
             items = [(i.identifier, i.value) for i in p.enum_items]
             mask = 0
-            if "bitflag" in call:
+            # A function picks this one out of the flags.
+            if "bitflag" in call or (core, name) == ("SHRINKWRAP", "cull_face"):
                 for _, v in items:
                     mask |= v
             how = ".Choice(%d, %s)" % (mask, text(" ".join("%s=%d" % i for i in items)))
+        # Without a call the names should be the same. When they are not, a function works it out.
+        if not all(re.search(r"\b%s\b" % re.match(r"\w+", w).group(0), struct_body(struct)) for w in where.split()):
+            missing.append("%s.%s: no %s in %s" % (core, name, where, struct))
+            continue
+        if how == ".Text" and "." not in where and not re.search(r"\bchar %s\[" % where, struct_body(struct)):
+            missing.append("%s.%s: %s is not text in %s" % (core, name, where, struct))
+            continue
         lines.append("    Field { id: %s, at: %s, how: %s }," % (text(name), text(where), how))
     tables.append("priv const %s: [Field; %d] = [\n%s\n]\n" % (const, len(lines), "\n".join(lines)))
 
@@ -165,17 +194,16 @@ def table(core, rna, const, fields):
 
 # Every modifier a mesh can have, with Blender's type and struct for each, also those this program
 # does not have yet: porting one must not need a change here.
-HEADER = re.sub(r"/\*.*?\*/|//[^\n]*", "", open(SRC + "/source/blender/makesdna/DNA_modifier_types.h").read(), flags=re.S)
 
 
-def modifier_fields(id, rna, struct, base_type=bpy.types.Modifier, header=HEADER):
+def modifier_fields(id, rna, struct, base_type=bpy.types.Modifier):
     """The properties the struct has a place for, with the type the document would give them."""
     base = {p.identifier for p in base_type.bl_rna.properties}
-    body = re.search(r"^struct %s \{\n(.*?)^\};" % struct, header, flags=re.S | re.M).group(1)
+    body = struct_body(struct)
     out = []
     for p in getattr(bpy.types, rna).bl_rna.properties:
         r = find(rna, p.identifier)
-        if p.identifier in base or r is None or p.type == "COLLECTION" or p.type == "ENUM" and p.is_enum_flag:
+        if p.identifier in base or r is None or p.type == "COLLECTION":
             continue
         call, args = r["sdna"] or ("", ["nullptr", p.identifier])
         # A call that belongs to a property defined in another way after this one.
@@ -204,7 +232,7 @@ def modifier_fields(id, rna, struct, base_type=bpy.types.Modifier, header=HEADER
 
 def generate():
     for core, rna, dna in TYPES:
-        table(core, rna, re.sub(r"(?<!^)(?=[A-Z])", "_", core).upper(), FIELDS[core])
+        table(core, rna, re.sub(r"(?<!^)(?=[A-Z])", "_", core).upper(), FIELDS[core], dna)
     bpy.ops.mesh.primitive_cube_add()
     known = []
     for item in bpy.types.Modifier.bl_rna.properties["type"].enum_items:
@@ -215,7 +243,7 @@ def generate():
             continue
         bpy.context.object.modifiers.clear()
         struct = next(r["struct"] for r in STRUCTS if r["rna"] == rna)
-        table(id, rna, "M_" + id, modifier_fields(id, rna, struct))
+        table(id, rna, "M_" + id, modifier_fields(id, rna, struct), struct)
         known.append((id, struct, "M_" + id))
     known.sort()
     tables.append("/// The settings of a modifier.\npriv fn read_modifier(f: blendfile.File, at: blendfile.At, id: str, links: Links) -> Vec<(str, core.Value)> fails { blendfile.BlendError } {\n    match id {\n%s\n        _ => [],\n    }\n}\n" % "\n".join('        "%s" => read_fields(f, at, %s, links)?,' % (k[0], k[2]) for k in known))
