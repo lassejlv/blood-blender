@@ -242,6 +242,7 @@ uint32_t vp_buffer_write(uint64_t h, uint64_t buf, uint64_t offset, const uint8_
     }
     return 1;
 }
+uint64_t vp_buffer_size(uint64_t buf) { return buf ? PTR(Buffer, buf)->size : 0; }
 void vp_buffer_free(uint64_t h, uint64_t buf) {
     Buffer *b = PTR(Buffer, buf);
     if (!h || !b) return;
@@ -295,10 +296,17 @@ void vp_texture_free(uint64_t h, uint64_t tex) {
 }
 uint64_t vp_texture_native(uint64_t tex) { return tex ? HANDLE(PTR(Texture, tex)->tex) : 0; }
 
+uint64_t vp_data(uint32_t index, uint8_t *out, size_t cap) {
+    if (index >= VP_DATA_COUNT) return 0;
+    size_t n = vp_data_files[index].len;
+    memcpy(out, vp_data_files[index].bytes, n < cap ? n : cap);
+    return n;
+}
+
 uint64_t vp_shader_new(uint64_t h, uint32_t index) {
     Gpu *g = at(h);
     if (!g || index >= VP_SHADER_COUNT) return 0;
-    size_t a = strlen(vp_common), b = strlen(vp_shader_files[index]);
+    size_t a = index == 0 ? 0 : strlen(vp_common), b = strlen(vp_shader_files[index]);
     char *all = malloc(a + b + 1);
     if (!all) return 0;
     memcpy(all, vp_common, a);
@@ -353,7 +361,11 @@ uint64_t vp_pipeline_new(uint64_t h, uint64_t shader, const uint8_t *vs, size_t 
             case VP_BLEND_ALPHA:  bs[i].color = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha }; break;
             case VP_BLEND_PREMUL: bs[i].color = over; break;
             case VP_BLEND_ADD:    bs[i].color = bs[i].alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One }; break;
-            case VP_BLEND_REVEAL: bs[i].color = bs[i].alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_OneMinusSrc }; break;
+            case VP_BLEND_OIT:
+                bs[i].color = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One };
+                bs[i].alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_OneMinusSrcAlpha };
+                break;
+            case VP_BLEND_MUL:    bs[i].color = bs[i].alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_Dst, WGPUBlendFactor_Zero }; break;
             default: continue;
         }
         ct[i].blend = &bs[i];
@@ -621,11 +633,13 @@ uint64_t vp_gpu_describe(uint64_t g, uint8_t *o, size_t c) { (void)g; (void)o; (
 uint64_t vp_gpu_error(uint64_t g, uint8_t *o, size_t c) { (void)g; (void)o; (void)c; return 0; }
 uint64_t vp_buffer_new(uint64_t g, uint64_t s, uint32_t u) { (void)g; (void)s; (void)u; return 0; }
 uint32_t vp_buffer_write(uint64_t g, uint64_t b, uint64_t o, const uint8_t *p, size_t n) { (void)g; (void)b; (void)o; (void)p; (void)n; return 0; }
+uint64_t vp_buffer_size(uint64_t b) { (void)b; return 0; }
 void     vp_buffer_free(uint64_t g, uint64_t b) { (void)g; (void)b; }
 uint64_t vp_texture_new(uint64_t g, uint32_t w, uint32_t h, uint32_t l, uint32_t f, uint32_t u) { (void)g; (void)w; (void)h; (void)l; (void)f; (void)u; return 0; }
 uint32_t vp_texture_write(uint64_t g, uint64_t t, uint32_t l, const uint8_t *p, size_t n) { (void)g; (void)t; (void)l; (void)p; (void)n; return 0; }
 void     vp_texture_free(uint64_t g, uint64_t t) { (void)g; (void)t; }
 uint64_t vp_texture_native(uint64_t t) { (void)t; return 0; }
+uint64_t vp_data(uint32_t i, uint8_t *o, size_t c) { (void)i; (void)o; (void)c; return 0; }
 uint64_t vp_shader_new(uint64_t g, uint32_t i) { (void)g; (void)i; return 0; }
 void     vp_shader_free(uint64_t g, uint64_t s) { (void)g; (void)s; }
 uint64_t vp_pipeline_new(uint64_t g, uint64_t s, const uint8_t *v, size_t vn, const uint8_t *f, size_t fn, const uint32_t *d, size_t dn) { (void)g; (void)s; (void)v; (void)vn; (void)f; (void)fn; (void)d; (void)dn; return 0; }

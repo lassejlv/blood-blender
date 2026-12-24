@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The Mesh Deform modifier: binding points to a cage with harmonic coordinates, and moving them with it.
+//! Ported from editors `armature/meshlaplacian.cc` ("Harmonic Coordinates"), modifiers `MOD_meshdeform.cc`
+//! and blenlib `math_geom.cc` (`interp_weights_poly_v3`).
+//!
+//! From Joshi, Meyer, DeRose, Green and Sanocki, "Harmonic Coordinates for Character Articulation" (2007): the
+//! inside of the cage is cut into cells, and the influence of each cage point is the heat that would settle
+//! there if that point were kept at 1.
+//!
+//! One difference is meant. Blender compares a distance with a share of the ray when it looks for the nearest
+//! hit, and in a cage with dents and rays longer than 1 can take a hit behind it, depending on its tree.
+//! Here it is always the nearest.
+namespace anim
+
+priv const CAGE_EPSILON: f32 = 1e-6
+/// `MESHDEFORM_MIN_INFLUENCE`, which `meshlaplacian.cc` has for cells and `MOD_meshdeform.cc` for points.
+priv const CAGE_MIN_CELL: f32 = 0.0005
+priv const CAGE_MIN_POINT: f32 = 0.00001
+priv const CAGE_UNTYPED: u8 = 0
+priv const CAGE_BOUNDARY: u8 = 1
+priv const CAGE_INTERIOR: u8 = 2
+priv const CAGE_EXTERIOR: u8 = 3
+
+/// The cage as it is when binding, in its own space. `tris` name points, `tri_faces` the face of each.
+pub struct CageMesh { co: Vec<math.Vec3>, face_offsets: Vec<u32>, corner_verts: Vec<u32>, tris: Vec<[u32; 3]>, tri_faces: Vec<u32> }
+
+/// What binding found, the bind part of `MeshDeformModifierData`.
+pub struct CageBind {
+    dynamic: bool = false,
+    /// The cage points that move each point, or with `dynamic` each cell.
+    influences: VertexGroups = VertexGroups {},
+    /// Which points were in the cage.
+    inside: Vec<bool> = [],
+    /// The cage object when binding, and its points in world space.
+    to_world: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    cage: Vec<[f32; 3]> = [],
+    size: u64 = 0,
+    min: [f32; 3] = [0.0, 0.0, 0.0],
+    width: [f32; 3] = [0.0, 0.0, 0.0],
+}
+
+/// `MDefBoundIsect`: where a ray meets the cage. The weights of the corners of the face are at `first`.
+@derive(Copy)
+priv struct CageHit { facing: bool, face: u32, len: f32, first: u64 }
+priv struct CageHits { hits: Vec<CageHit>, weights: Vec<f32>, cells: Vec<i32> }
+priv struct CageShape { co: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, tree: HeatTree }
+@derive(Copy)
+priv struct CageGrid { size: u64, min: [f32; 3], width: [f32; 3], half: [f32; 3] }
+
+priv fn CageGrid.neighbour(g: CageGrid, cell: u64, side: u64) -> i64 {
+    let n = g.size
+    match side {
+        0 => if cell % n + 1 < n { (cell + 1).to_i64() } else { -1 },
+        1 => if cell % n > 0 { cell.to_i64() - 1 } else { -1 },
+        2 => if cell / n % n + 1 < n { (cell + n).to_i64() } else { -1 },
+        3 => if cell / n % n > 0 { (cell - n).to_i64() } else { -1 },
+        4 => if cell / (n * n) + 1 < n { (cell + n * n).to_i64() } else { -1 },
+        _ => if cell / (n * n) > 0 { (cell - n * n).to_i64() } else { -1 },
+    }
+}
+priv fn CageGrid.center(g: CageGrid, cell: u64) -> [f32; 3] {
+    let n = g.size
+    [
+        g.min[0] + (cell % n).to_f32() * g.width[0] + g.half[0],
+        g.min[1] + (cell / n % n).to_f32() * g.width[1] + g.half[1],
+        g.min[2] + (cell / (n * n)).to_f32() * g.width[2] + g.half[2],
+    ]
+}
+/// The eight cells around a point and their shares.
+priv fn cage_cells(size: u64, at: [f32; 3]) -> ([u64; 8], [f32; 8]) {
+    let cells: [u64; 8] = [0; 8]
+    let shares: [f32; 8] = [0.0; 8]
+    let last = size.to_i64() - 1
+    for i in 0..8u64 {
+        let share: f32 = 1.0
+        let cell: u64 = 0
+        let stride: u64 = 1
+        for a in 0..3u64 {
+            let low = std.f32.trunc(at[a])
+            let d = at[a] - low
+            let k = low.to_i64()
+            if i >> a.to_u8() & 1 == 1 {
+                k += 1
+                share *= d
+            } else {
+                share *= 1.0 - d
+            }
+            k = if k < 0 { 0 } else if k > last { last } else { k }
+            cell += k.to_u64() * stride
+            stride *= size
+        }
+        cells[i] = cell
+        shares[i] = share
+    }
+    (cells, shares)
+}
+
+/// `mean_value_half_tan_v3`
+priv fn cage_half_tan(a: [f32; 3], a_len: f32, b: [f32; 3], b_len: f32) -> f32 {
+    let area = len3(cross3(a, b))
+    if area == 0.0 { return 0.0 }
+    let r = (a_len * b_len - dot3(a, b)) / area
+    if std.f32.is_finite(r) { r } else { 0.0 }
+}
+/// `interp_weights_poly_v3`: mean value weights of the corners of a face for a point on it, added to `out`.
+priv fn cage_face_weights(shape: CageShape, corners: [u32], co: [f32; 3], mut out: Vec<f32>) {
+    let n = corners.len()
+    let first = out.len()
+    for _ in 0..n { out.push(0.0) }
+    let largest: f32 = 0.0
+    for c in corners {
+        let d = sub3(shape.co[c.to_u64()], co)
+        for a in 0..3u64 { largest = maxf(largest, absf(d[a])) }
+    }
+    let eps = 16.0 * FLT_EPSILON * largest
+    let cur = n - 1
+    let v_cur = shape.co[corners[cur].to_u64()]
+    let d_cur = sub3(shape.co[corners[n - 2].to_u64()], co)
+    let d_next = sub3(v_cur, co)
+    let len_next = len3(d_next)
+    let ht_prev = cage_half_tan(d_cur, len3(d_cur), d_next, len_next)
+    let total: f32 = 0.0
+    for next in 0..n {
+        let v_next = shape.co[corners[next].to_u64()]
+        let edge = SkinSource { bone: 0, root: v_cur, tip: v_next }
+        let on_point = len_next < eps
+        if on_point || lensq3(sub3(co, heat_closest(co, edge))) < eps * eps {
+            for k in 0..n { out[first + k] = 0.0 }
+            let u = sub3(v_next, v_cur)
+            let dd = dot3(u, u)
+            let fac = if on_point || !(dd > 0.0) { 0.0 } else { clampf(dot3(u, sub3(co, v_cur)) / dd, 0.0, 1.0) }
+            out[first + cur] = 1.0 - fac
+            if !on_point { out[first + next] = fac }
+            return
+        }
+        d_cur = d_next
+        let len_cur = len_next
+        d_next = sub3(v_next, co)
+        len_next = len3(d_next)
+        let ht = cage_half_tan(d_cur, len_cur, d_next, len_next)
+        let w = (ht_prev + ht) / len_cur
+        out[first + cur] = w
+        total += w
+        cur = next
+        v_cur = v_next
+        ht_prev = ht
+    }
+    if total != 0.0 { for k in 0..n { out[first + k] /= total } }
+}
+
+/// The nearest triangle on the way from `a` to `b` and how much of the way it is, or -1.
+priv fn cage_nearest(tree: HeatTree, a: [f32; 3], b: [f32; 3]) -> (i64, f32, [f32; 3]) {
+    let n = normalize3(sub3(b, a))
+    let ray = heat_ray(a, n.0)
+    let best: i64 = -1
+    let limit = n.1
+    let stack: [u32; 64] = [0; 64]
+    let depth: u64 = 1
+    while depth > 0 {
+        depth -= 1
+        let box = tree.boxes[stack[depth].to_u64()]
+        if !heat_ray_enters(ray, box, limit) { continue }
+        if box.count == 0 {
+            stack[depth] = box.first
+            stack[depth + 1] = box.first + 1
+            depth += 2
+            continue
+        }
+        for k in box.first.to_u64()..(box.first + box.count).to_u64() {
+            let t = heat_ray_hits(ray, tree.corners[tree.order[k].to_u64()])
+            if t < 0.0 || t > limit || (best >= 0 && t == limit) { continue }
+            best = tree.order[k].to_i64()
+            limit = t
+        }
+    }
+    (best, limit / n.1, n.0)
+}
+/// `meshdeform_inside_cage`
+priv fn cage_holds(cage: CageMesh, shape: CageShape, reach: [f32; 3], co: [f32; 3]) -> bool {
+    for side in 0..6u64 {
+        let there = co
+        let a = side / 2
+        there[a] += if side % 2 == 0 { reach[a] } else { -reach[a] }
+        let hit = cage_nearest(shape.tree, co, there)
+        if hit.0 >= 0 && dot3(shape.normals[cage.tri_faces[hit.0.to_u64()].to_u64()], hit.2) > 0.0 { return true }
+    }
+    false
+}
+/// `meshdeform_add_intersections` for one layer of cells
+priv fn cage_layer(cage: CageMesh, shape: CageShape, g: CageGrid, z: u64) -> CageHits {
+    let n = g.size
+    let r = CageHits { hits: [], weights: [], cells: Vec.filled(n * n * 6, -1) }
+    for k in 0..n * n {
+        let cell = z * n * n + k
+        let from = g.center(cell)
+        for side in 0..6u64 {
+            let there = g.neighbour(cell, side)
+            if there < 0 { continue }
+            let to = g.center(there.to_u64())
+            let hit = cage_nearest(shape.tree, from, to)
+            if hit.0 < 0 { continue }
+            let face = cage.tri_faces[hit.0.to_u64()]
+            let at = madd3(from, sub3(to, from), hit.1)
+            r.cells[k * 6 + side] = r.hits.len().to_i32()
+            r.hits.push(CageHit {
+                facing: dot3(shape.normals[face.to_u64()], hit.2) <= 0.0, face, len: maxf(dist3(from, at), CAGE_EPSILON), first: r.weights.len(),
+            })
+            let corners = cage.corner_verts.view_of()[cage.face_offsets[face.to_u64()].to_u64()..cage.face_offsets[face.to_u64() + 1].to_u64()]
+            cage_face_weights(shape, corners, at, mut r.weights)
+        }
+    }
+    r
+}
+
+/// `meshdeform_bind_floodfill`: what is outside, starting from the corner, and what is left inside.
+priv fn cage_tags(g: CageGrid, hits: [i32]) -> Vec<u8> {
+    let count = g.size * g.size * g.size
+    let tags: Vec<u8> = Vec.filled(count, CAGE_UNTYPED)
+    for c in 0..count { for side in 0..6u64 { if hits[c * 6 + side] >= 0 { tags[c] = CAGE_BOUNDARY } } }
+    tags[0] = CAGE_EXTERIOR
+    let todo: Vec<u32> = [0]
+    while !todo.is_empty() {
+        let a = todo[todo.len() - 1].to_u64()
+        todo.truncate(todo.len() - 1)
+        for side in 0..6u64 {
+            let b = g.neighbour(a, side)
+            if b < 0 { continue }
+            let tag = tags[b.to_u64()]
+            if tag == CAGE_UNTYPED || (tag == CAGE_BOUNDARY && hits[a * 6 + side] < 0) {
+                tags[b.to_u64()] = CAGE_EXTERIOR
+                todo.push(b.to_u32())
+            }
+        }
+    }
+    for c in 0..count { if tags[c] == CAGE_UNTYPED { tags[c] = CAGE_INTERIOR } }
+    tags
+}
+
+/// Everything the influence of one cage point is worked out from.
+priv struct CageSystem {
+    grid: CageGrid,
+    /// The number of a cell in the equations, -1 outside.
+    index: Vec<i32>,
+    semibound: Vec<bool>,
+    /// What each cage point gives to cells beside the cage: `offsets` by cage point, then cell and share.
+    offsets: Vec<u64>,
+    cells: Vec<u32>,
+    shares: Vec<f32>,
+    equations: HeatSystem,
+    unknowns: u64,
+}
+
+/// `meshdeform_boundary_total_weight`, `meshdeform_matrix_add_cell` and `meshdeform_matrix_add_rhs`
+priv fn cage_system(cage: CageMesh, g: CageGrid, tags: [u8], hits: CageHits) -> Option<CageSystem> {
+    let count = tags.len()
+    let index: Vec<i32> = Vec.filled(count, -1)
+    let semibound: Vec<bool> = Vec.filled(count, false)
+    let n: u64 = 0
+    for c in 0..count {
+        if tags[c] != CAGE_EXTERIOR {
+            index[c] = n.to_i32()
+            n += 1
+        } else {
+            for side in 0..6u64 { if hits.cells[c * 6 + side] >= 0 { semibound[c] = true } }
+        }
+    }
+    if n == 0 { return .None }
+    let step = 1.0 / g.width[0]
+    let gives: Vec<(u32, u32, f32)> = []
+    let ends: Vec<u64> = Vec.filled(cage.co.len() + 1, 0)
+    let plain = SymmetricMatrix {}
+    let values: Vec<f64> = []
+    let scale: Vec<f64> = []
+    for c in 0..count {
+        if index[c] < 0 && !semibound[c] { continue }
+        let total: f32 = 0.0
+        for side in 0..6u64 {
+            if g.neighbour(c, side) < 0 { continue }
+            let hit = hits.cells[c * 6 + side]
+            if hit >= 0 { total += 1.0 / hits.hits[hit.to_u64()].len } else if !semibound[c] { total += step }
+        }
+        for side in 0..6u64 {
+            let hit = hits.cells[c * 6 + side]
+            if hit >= 0 {
+                let w = (1.0 / hits.hits[hit.to_u64()].len) / total
+                let face = hits.hits[hit.to_u64()].face.to_u64()
+                let first = cage.face_offsets[face].to_u64()
+                for k in first..cage.face_offsets[face + 1].to_u64() {
+                    gives.push((cage.corner_verts[k], c.to_u32(), w * hits.weights[hits.hits[hit.to_u64()].first + k - first]))
+                    ends[cage.corner_verts[k].to_u64() + 1] += 1
+                }
+                continue
+            }
+            let there = g.neighbour(c, side)
+            if index[c] < 0 || there < 0 || index[there.to_u64()] < 0 { continue }
+            let j = index[there.to_u64()]
+            plain.columns.push(j.to_u32())
+            // A ray can meet the cage one way and miss it on the way back. The equation keeps that; the matrix
+            // that is factored has to be symmetric, and leaves such a pair out.
+            plain.values.push(if hits.cells[there.to_u64() * 6 + (side ^ 1)] < 0 { -step.to_f64() } else { 0.0 })
+            values.push(-(step / total).to_f64())
+        }
+        if index[c] >= 0 {
+            plain.diagonal.push(total.to_f64())
+            plain.offsets.push(plain.columns.len())
+            scale.push(1.0 / total.to_f64())
+        }
+    }
+    // Both rows of a pair have to hold it for the matrix to be symmetric.
+    let lists = cage_symmetric(plain)
+    let .Some(factor) = factor_symmetric(lists) else { return .None }
+    for i in 0..cage.co.len() { ends[i + 1] += ends[i] }
+    let fill = [ends[i] for i in 0..cage.co.len()]
+    let cells: Vec<u32> = Vec.filled(gives.len(), 0)
+    let shares: Vec<f32> = Vec.filled(gives.len(), 0.0)
+    for s in gives {
+        let at = fill[s.0.to_u64()]
+        cells[at] = s.1
+        shares[at] = s.2
+        fill[s.0.to_u64()] = at + 1
+    }
+    .Some(CageSystem {
+        grid: g, index, semibound, offsets: ends, cells, shares, unknowns: n,
+        equations: HeatSystem { diagonal: Vec.filled(n, 1.0), offsets: plain.offsets.clone(), columns: plain.columns.clone(), values, scale, factor },
+    })
+}
+/// The matrix without the entries that are zero.
+priv fn cage_symmetric(m: SymmetricMatrix) -> SymmetricMatrix {
+    let r = SymmetricMatrix { diagonal: m.diagonal.clone() }
+    for i in 0..m.diagonal.len() {
+        for e in m.offsets[i]..m.offsets[i + 1] {
+            if m.values[e] == 0.0 { continue }
+            r.columns.push(m.columns[e])
+            r.values.push(m.values[e])
+        }
+        r.offsets.push(r.columns.len())
+    }
+    r
+}
+
+/// The influence of one cage point on every cell (`meshdeform_matrix_solve`, the body of its loop).
+priv fn cage_heat(s: CageSystem, vertex: u64) -> Vec<f32> {
+    let phi: Vec<f32> = Vec.filled(s.index.len(), 0.0)
+    let b: Vec<f64> = Vec.filled(s.unknowns, 0.0)
+    for k in s.offsets[vertex]..s.offsets[vertex + 1] {
+        let c = s.cells[k].to_u64()
+        if s.index[c] >= 0 { b[s.index[c].to_u64()] += s.shares[k].to_f64() } else { phi[c] += s.shares[k] }
+    }
+    let x = heat_solve(s.equations, b)
+    for c in 0..phi.len() {
+        if s.index[c] >= 0 {
+            phi[c] = x[s.index[c].to_u64()].to_f32()
+        } else if !s.semibound[c] {
+            let sum: f32 = 0.0
+            let beside: f32 = 0.0
+            for side in 0..6u64 {
+                let there = s.grid.neighbour(c, side)
+                if there < 0 || !s.semibound[there.to_u64()] { continue }
+                sum += phi[there.to_u64()]
+                beside += 1.0
+            }
+            if beside != 0.0 { phi[c] = sum / beside }
+        }
+    }
+    phi
+}
+
+/// What one cage point moves: points, or cells when the binding is dynamic, and how strongly.
+priv struct CageColumn { targets: Vec<u32>, weights: Vec<f32> }
+priv fn cage_column(s: CageSystem, co: [[f32; 3]], inside: [bool], dynamic: bool, vertex: u64) -> CageColumn {
+    let phi = cage_heat(s, vertex)
+    let r = CageColumn { targets: [], weights: [] }
+    if dynamic {
+        for c in 0..phi.len() {
+            if phi[c] >= CAGE_MIN_CELL {
+                r.targets.push(c.to_u32())
+                r.weights.push(phi[c])
+            }
+        }
+        return r
+    }
+    let g = s.grid
+    for i in 0..co.len() {
+        if !inside[i] { continue }
+        let at: [f32; 3] = [
+            (co[i][0] - g.min[0] - g.half[0]) / g.width[0], (co[i][1] - g.min[1] - g.half[1]) / g.width[1], (co[i][2] - g.min[2] - g.half[2]) / g.width[2],
+        ]
+        let around = cage_cells(g.size, at)
+        let sum: f32 = 0.0
+        let total: f32 = 0.0
+        for k in 0..8u64 {
+            sum += around.1[k] * phi[around.0[k]]
+            total += around.1[k]
+        }
+        if total > 0.0 { sum /= total }
+        if sum > CAGE_MIN_POINT {
+            r.targets.push(i.to_u32())
+            r.weights.push(sum)
+        }
+    }
+    r
+}
+
+/// `ED_mesh_deform_bind_callback`: binds points, in the space of their object, to a cage. `precision` is that of the
+/// modifier: the cage is cut into 2 to the power of it cells each way. `dynamic` keeps the influences by cell, so
+/// that points may still be moved by modifiers in front.
+pub fn mesh_deform_bind(
+    cage: CageMesh, co: [math.Vec3], cage_to_world: [[f32; 4]; 4], to_world: [[f32; 4]; 4], precision: u8, dynamic: bool,
+) -> CageBind needs { std.tasks.Tasks } fails { SkinError } {
+    let to_cage = mul_m4(invert_m4(cage_to_world), to_world)
+    let local: Vec<[f32; 3]> = [mul_point(to_cage, v3(p)) for p in co]
+    let shape = CageShape { co: [v3(p) for p in cage.co], normals: [], tree: heat_tree(cage.co, cage.tris) }
+    for f in 0..cage.face_offsets.len() - 1 {
+        // Twice the area, by Newell's method, from the first corner to stay small.
+        let first = cage.face_offsets[f].to_u64()
+        let last = cage.face_offsets[f + 1].to_u64()
+        let origin = shape.co[cage.corner_verts[first].to_u64()]
+        let sum = ZERO3
+        for k in first + 1..last - 1 {
+            sum = add3(sum, cross3(sub3(shape.co[cage.corner_verts[k].to_u64()], origin), sub3(shape.co[cage.corner_verts[k + 1].to_u64()], origin)))
+        }
+        shape.normals.push(unit3(sum))
+    }
+
+    let size = (2u64 << (precision - 1)) + 2
+    let min: [f32; 3] = [1e30, 1e30, 1e30]
+    let max: [f32; 3] = [-1e30, -1e30, -1e30]
+    for p in shape.co {
+        for a in 0..3u64 {
+            min[a] = minf(min[a], p[a])
+            max[a] = maxf(max[a], p[a])
+        }
+    }
+    let widest = maxf(max[0] - min[0], maxf(max[1] - min[1], max[2] - min[2]))
+    let g = CageGrid { size, min, width: ZERO3, half: ZERO3 }
+    for a in 0..3u64 {
+        let center = (min[a] + max[a]) * 0.5
+        min[a] = center - widest * 0.5
+        max[a] = center + widest * 0.5
+        let w = (max[a] - min[a]) / (size - 4).to_f32()
+        min[a] -= 2.1 * w
+        max[a] += 2.1 * w
+        g.min[a] = min[a]
+        g.width[a] = (max[a] - min[a]) / size.to_f32()
+        g.half[a] = g.width[a] * 0.5
+    }
+
+    let reach = add3(sub3(max, min), [1.0, 1.0, 1.0])
+    let inside = std.tasks.par_map_dynamic(local, 256) { p => cage_holds(cage, shape, reach, p) }
+    let layers: Vec<u64> = [z for z in 0..size]
+    let parts = std.tasks.par_map_dynamic(layers, 1) { z => cage_layer(cage, shape, g, z) }
+    let hits = CageHits { hits: [], weights: [], cells: [] }
+    for p in parts {
+        let base = hits.hits.len().to_i32()
+        let first = hits.weights.len()
+        for h in p.hits { hits.hits.push(CageHit { first: h.first + first, ..h }) }
+        for w in p.weights { hits.weights.push(w) }
+        for c in p.cells { hits.cells.push(if c < 0 { -1 } else { c + base }) }
+    }
+    let r = CageBind { dynamic, to_world: cage_to_world, size, min: g.min, width: g.width, cage: [mul_point(cage_to_world, p) for p in shape.co] }
+    let targets = if dynamic { size * size * size } else { co.len() }
+    let tags = cage_tags(g, hits.cells)
+    if !tags.any({ t => t != CAGE_EXTERIOR }) {
+        r.influences.offsets = Vec.filled(targets + 1, 0)
+        r.inside = inside
+        return r
+    }
+    let .Some(system) = cage_system(cage, g, tags, hits) else { fail SkinError.NoSolution }
+    let vertices: Vec<u64> = [i for i in 0..cage.co.len()]
+    let columns = std.tasks.par_map_dynamic(vertices, 1) { a => cage_column(system, local, inside, dynamic, a) }
+    r.influences = cage_rows(columns, targets, dynamic)
+    r.inside = inside
+    r
+}
+/// `BKE_modifier_mdef_compact_influences`: by point instead of by cage point, each adding up to 1. Cells list their
+/// cage points from the last to the first.
+priv fn cage_rows(columns: [CageColumn], targets: u64, backwards: bool) -> VertexGroups {
+    let offsets: Vec<u32> = Vec.filled(targets + 1, 0)
+    for c in columns { for t in c.targets { offsets[t.to_u64() + 1] += 1 } }
+    for i in 0..targets { offsets[i + 1] += offsets[i] }
+    let n = offsets[targets].to_u64()
+    let r = VertexGroups { offsets: offsets.clone(), groups: Vec.filled(n, 0), weights: Vec.filled(n, 0.0) }
+    for k in 0..columns.len() {
+        let a = if backwards { columns.len() - 1 - k } else { k }
+        for i in 0..columns[a].targets.len() {
+            let t = columns[a].targets[i].to_u64()
+            r.groups[offsets[t].to_u64()] = a.to_u32()
+            r.weights[offsets[t].to_u64()] = columns[a].weights[i]
+            offsets[t] += 1
+        }
+    }
+    for i in 0..targets {
+        let total: f32 = 0.0
+        for k in r.offsets[i].to_u64()..r.offsets[i + 1].to_u64() { total += r.weights[k] }
+        if total > 0.0 { for k in r.offsets[i].to_u64()..r.offsets[i + 1].to_u64() { r.weights[k] /= total } }
+    }
+    r
+}
+
+/// How far the cage has moved, ready to move points.
+pub struct CageMove {
+    priv moved: Vec<[f32; 3]>,
+    priv to_cage: [[f32; 4]; 4],
+    priv from_bind: [[f32; 3]; 3],
+}
+/// Compares the cage now with the cage when binding. `.None` when it has another number of points.
+pub fn mesh_deform_move(bind: CageBind, cage: [math.Vec3], cage_to_world: [[f32; 4]; 4], to_world: [[f32; 4]; 4]) -> Option<CageMove> {
+    if cage.len() != bind.cage.len() { return .None }
+    let to_cage = mul_m4(invert_m4(cage_to_world), to_world)
+    .Some(CageMove {
+        moved: [sub3(mul_point(bind.to_world, v3(cage[i])), bind.cage[i]) for i in 0..cage.len()], to_cage,
+        from_bind: m3(invert_m4(mul_m4(bind.to_world, to_cage))),
+    })
+}
+/// `meshdeform_vert_task` for part of the points, in place. `first` is the number of the first one of `co`, and `mask` the
+/// vertex group that limits the modifier: weights for all points, or empty.
+pub fn mesh_deform_chunk(bind: CageBind, by: CageMove, mask: [f32], invert_mask: bool, first: u64, mut co: [math.Vec3]) {
+    for i in 0..co.len() {
+        let n = first + i
+        if n >= bind.inside.len() || (bind.dynamic && !bind.inside[n]) { continue }
+        let fac: f32 = 1.0
+        if !mask.is_empty() {
+            fac = if invert_mask { 1.0 - mask[n] } else { mask[n] }
+            if fac <= 0.0 { continue }
+        }
+        let sum = ZERO3
+        let total: f32 = 0.0
+        if bind.dynamic {
+            let p = mul_point(by.to_cage, v3(co[i]))
+            let w = bind.width[0]
+            let around = cage_cells(bind.size, [(p[0] - bind.min[0] - w * 0.5) / w, (p[1] - bind.min[1] - w * 0.5) / w, (p[2] - bind.min[2] - w * 0.5) / w])
+            for k in 0..8u64 { cage_add(bind, by, around.0[k], around.1[k], mut sum, mut total) }
+        } else {
+            cage_add(bind, by, n, 1.0, mut sum, mut total)
+        }
+        if total > 0.0 { co[i] = to_vec3(add3(v3(co[i]), mul_m3_v3(by.from_bind, scale3(sum, fac / total)))) }
+    }
+}
+priv fn cage_add(bind: CageBind, by: CageMove, target: u64, share: f32, mut sum: [f32; 3], mut total: f32) {
+    for k in bind.influences.offsets[target].to_u64()..bind.influences.offsets[target + 1].to_u64() {
+        let w = share * bind.influences.weights[k]
+        sum = madd3(sum, by.moved[bind.influences.groups[k].to_u64()], w)
+        total += w
+    }
+}
+/// Moves all points with the cage, on the threads of `Tasks`.
+pub fn mesh_deform(bind: CageBind, by: CageMove, mask: [f32], invert_mask: bool, mut co: [math.Vec3]) needs { std.tasks.Tasks } {
+    let size: u64 = 1024
+    std.tasks.par_for_chunks_mut(mut co, size) { n, mut part => mesh_deform_chunk(bind, by, mask, invert_mask, n * size, mut part) }
+}

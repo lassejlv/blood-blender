@@ -68,4 +68,6 @@ for i, f in enumerate(("Smooth", "Sphere", "Root", "Inverse Square", "Sharp", "L
     dilate("mask_feather_" + f.lower().replace(" ", "_"), 5 if i % 2 else -4, "Feather", Falloff=f)
 dilate("wild_feather", 11, "Feather")
 dilate("mask_threshold", 2, "Threshold", Falloff_Size=9)
+for size in (3, 40):
+    c.want("inpaint_%d" % size, c.node("CompositorNodeInpaint", {"Size": size}, {"Image": img["photo"]}).outputs[0])
 c.run("blur")

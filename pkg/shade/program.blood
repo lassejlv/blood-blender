@@ -1,0 +1,709 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+//
+// Turns a node graph into a list of steps. Follows intern/cycles/scene/shader_graph.cpp,
+// scene/shader_nodes.cpp, scene/svm.cpp and blender/shader.cpp (Blender 5.3.1); the encoding is
+// this package's own.
+namespace shade
+
+/// The part of a material a program computes.
+@derive(Copy, Eq, Show)
+pub enum Stage { Surface, Volume, Displacement }
+
+/// Where an attribute comes from. `Geometry` to `ViewLayer` go by name; the others are derived
+/// from the mesh. `Tangent` and `TangentSign` belong to the named UV map, or to the active one.
+@derive(Copy, Eq, Show)
+pub enum AttributeSource {
+    Geometry, Object, Instancer, ViewLayer,
+    Generated, Uv, Tangent, TangentSign, UndisplacedTangent, UndisplacedTangentSign, UndisplacedNormal,
+    ActiveColor, Pointiness, RandomPerIsland,
+    HairIntercept, HairLength, HairRandom, PointRandom,
+}
+/// An attribute a program reads. `Program.eval` takes their values in the order of
+/// `Program.attributes`.
+@derive(Eq, Show)
+pub struct AttributeRequest { source: AttributeSource, name: str }
+
+@derive(Copy, Eq, Show)
+priv enum Step { Node, Convert, MixWeights, SetNormal, SetDisplacement }
+
+/// One step. Arguments are register numbers, in the order of the node's inputs; results go to
+/// consecutive registers from `out`, in the order of its outputs.
+@derive(Copy)
+priv struct Instr {
+    step: Step,
+    kind: NodeKind,
+    args: u64,
+    out: u64,
+    /// which outputs anything reads
+    used: u32 = 0,
+    /// 1 or 2 while computing the height one pixel across or up, `width` pixels away
+    bump: u32 = 0,
+    width: f32 = 0.0,
+    m0: u32 = 0,
+    m1: u32 = 0,
+    m2: u32 = 0,
+    m3: u32 = 0,
+    x0: f32 = 0.0,
+    x1: f32 = 0.0,
+    x2: f32 = 0.0,
+    data: u64 = 0,
+    data_len: u64 = 0,
+}
+
+/// A compiled shader. It is only read while evaluating, so threads can share one.
+pub struct Program {
+    stage: Stage,
+    code: Vec<Instr>,
+    args: Vec<u64>,
+    /// the first registers hold these
+    consts: Vec<math.Vec3>,
+    registers: u64,
+    attributes: Vec<AttributeRequest>,
+    floats: Vec<f32>,
+    ramps: Vec<math.Vec4>,
+    skies: Vec<Sky>,
+    profiles: Vec<Ies>,
+    /// the names of the AOV outputs, in the order of `Shading.aovs`
+    aovs: Vec<str>,
+    /// told apart by `Scratch`, so that one can serve many programs
+    id: u64,
+}
+
+/// Registers for evaluating programs; one per thread.
+pub struct Scratch { regs: Vec<math.Vec3> = [], loaded: u64 = 0 }
+pub fn Scratch.new() -> Scratch { Scratch {} }
+
+@derive(Copy)
+priv struct Bump { tag: u32 = 0, width: f32 = 0.0 }
+@derive(Copy)
+priv struct Memo { tag: u32, width: f32, out: u64 }
+
+priv struct Build {
+    code: Vec<Instr> = [],
+    args: Vec<u64> = [],
+    consts: Vec<math.Vec3> = [],
+    regs: u64 = 0,
+    attributes: Vec<AttributeRequest> = [],
+    floats: Vec<f32> = [],
+    ramps: Vec<math.Vec4> = [],
+    skies: Vec<Sky> = [],
+    profiles: Vec<Ies> = [],
+    aovs: Vec<str> = [],
+    memo: Vec<Vec<Memo>>,
+    visiting: Vec<bool>,
+    /// whether a node's result changes with the pixel offset: 0 unknown, 1 no, 2 yes
+    moves: Vec<u8>,
+    /// the hidden geometry, texture coordinate and normal nodes for unconnected inputs
+    hidden: Vec<HiddenNode> = [],
+}
+@derive(Copy)
+priv struct HiddenNode { kind: NodeKind, bump: Bump, out: u64 }
+
+/// Registers of constants, until the real numbers are known.
+const CONST: u64 = 1 << 40
+
+priv fn Build.constant(mut b: Build, v: math.Vec3) -> u64 {
+    for i in 0..b.consts.len() {
+        let c = b.consts[i]
+        if c.x.to_bits() == v.x.to_bits() && c.y.to_bits() == v.y.to_bits() && c.z.to_bits() == v.z.to_bits() { return CONST + i }
+    }
+    b.consts.push(v)
+    CONST + b.consts.len() - 1
+}
+priv fn Build.push(mut b: Build, step: Step, kind: NodeKind, args: [u64], outputs: u64) -> u64 {
+    let at = b.args.len()
+    for a in args { b.args.push(a) }
+    let out = b.regs
+    b.regs += outputs
+    b.code.push(Instr { step, kind, args: at, out })
+    out
+}
+priv fn Build.attribute(mut b: Build, source: AttributeSource, name: str) -> u32 {
+    for i in 0..b.attributes.len() {
+        if b.attributes[i].source == source && b.attributes[i].name == name { return i.to_u32() }
+    }
+    b.attributes.push(AttributeRequest { source, name: name.clone() })
+    (b.attributes.len() - 1).to_u32()
+}
+
+@inline
+priv fn int_value(i: i32) -> f32 { std.f32.from_bits(i.to_u32()) }
+
+/// What a node type is called, for errors.
+priv fn node_name(g: Graph, node: u64) -> str { NODES[g.nodes[node].def].id() }
+
+/// Whether the node, or anything it reads, depends on where in the pixel it is evaluated.
+priv fn Build.is_moved(mut b: Build, g: Graph, node: u64) -> bool {
+    if b.moves[node] != 0 { return b.moves[node] == 2 }
+    b.moves[node] = 1
+    let kind = g.nodes[node].kind
+    let yes = kind is .NewGeometry | .TexCoord | .UvMap | .Attribute | .VertexColor | .Wireframe
+    for i in 0..g.nodes[node].inputs.len() {
+        let v = g.nodes[node].inputs[i]
+        if v.linked {
+            if b.is_moved(g, v.from) { yes = true }
+        } else if SOCKETS[NODES[g.nodes[node].def].inputs + i].auto is .Generated | .Uv | .Position {
+            yes = true
+        }
+    }
+    b.moves[node] = if yes { 2 } else { 1 }
+    yes
+}
+
+/// The register of an output of a node that is not in the graph.
+priv fn Build.hidden_node(mut b: Build, kind: NodeKind, bump: Bump, output: u64) -> u64 {
+    for i in 0..b.hidden.len() {
+        let h = b.hidden[i]
+        if h.kind == kind && h.bump.tag == bump.tag && h.bump.width == bump.width { return h.out + output }
+    }
+    let def = NODES[def_of(kind)]
+    let out = b.push(.Node, kind, [], def.output_count)
+    let at = b.code.len() - 1
+    b.code[at].bump = bump.tag
+    b.code[at].width = bump.width
+    b.geometry_attributes(kind, at)
+    b.hidden.push(HiddenNode { kind, bump, out })
+    out + output
+}
+priv fn Build.geometry_attributes(mut b: Build, kind: NodeKind, at: u64) {
+    if kind is .NewGeometry {
+        b.code[at].m0 = b.attribute(.Generated, "")
+        b.code[at].m1 = b.attribute(.Pointiness, "")
+        b.code[at].m2 = b.attribute(.RandomPerIsland, "")
+    }
+    if kind is .TexCoord {
+        b.code[at].m0 = b.attribute(.Generated, "")
+        b.code[at].m1 = b.attribute(.Uv, "")
+    }
+}
+
+priv fn Build.auto_register(mut b: Build, auto: AutoLink, bump: Bump) -> u64 {
+    match auto {
+        .Nothing => b.constant(zero3()),
+        .Position => b.hidden_node(.NewGeometry, bump, 0),
+        .Normal => b.hidden_node(.NewGeometry, Bump {}, 1),
+        .Tangent => b.hidden_node(.NewGeometry, Bump {}, 2),
+        .Generated => b.hidden_node(.TexCoord, bump, 0),
+        .Uv => b.hidden_node(.TexCoord, bump, 2),
+        .Incoming => {
+            // Geometry's Incoming, as a normal, from world to object space.
+            let i = b.hidden_node(.NewGeometry, Bump {}, 4)
+            let zero = b.constant(zero3())
+            let out = b.push(.Node, .VectorTransform, [i, zero], 1)
+            let at = b.code.len() - 1
+            b.code[at].m0 = 2
+            b.code[at].m2 = 1
+            out
+        },
+    }
+}
+
+priv fn source(g: Graph, node: u64, k: u64) -> InputValue fails { GraphError } {
+    let v = g.nodes[node].inputs[k]
+    let left = g.nodes.len()
+    while v.linked && g.nodes[v.from].kind is .Reroute {
+        if left == 0 { fail .Cycle { node: node_name(g, v.from) } }
+        left -= 1
+        v = g.nodes[v.from].inputs[0]
+    }
+    v
+}
+
+/// The register an input reads, after converting between numbers, vectors and colours.
+priv fn Build.input(mut b: Build, g: Graph, node: u64, k: u64, bump: Bump) -> u64 fails { GraphError } {
+    let want = SOCKETS[NODES[g.nodes[node].def].inputs + k]
+    if want.kind is .Shader | .Text { return b.constant(zero3()) }
+    let v = source(g, node, k)?
+    if !v.linked {
+        if !(want.auto is .Nothing) { return b.auto_register(want.auto, bump) }
+        return b.constant(if want.kind is .Int { v3(int_value(v.value.x.to_i32()), 0.0, 0.0) } else { v.value })
+    }
+    let have = SOCKETS[NODES[g.nodes[v.from].def].outputs + v.output].kind
+    if have is .Shader | .Text { fail .WrongKind { node: node_name(g, node), input: want.id() } }
+    let r = b.node(g, v.from, bump)? + v.output
+    b.convert(r, have, want.kind)
+}
+
+priv fn Build.convert(mut b: Build, r: u64, have: SocketKind, want: SocketKind) -> u64 {
+    if have == want || (have is .Color | .Vector) && (want is .Color | .Vector) { return r }
+    let out = b.push(.Convert, .Reroute, [r], 1)
+    let at = b.code.len() - 1
+    b.code[at].m0 = match have { .Float => 0, .Int => 1, .Color => 2, _ => 3 }
+    b.code[at].m1 = match want { .Float => 0, .Int => 1, _ => 2 }
+    out
+}
+
+/// Compiles a value node once for every pixel offset it is needed at; returns its first register.
+priv fn Build.node(mut b: Build, g: Graph, node: u64, offset: Bump) -> u64 fails { GraphError } {
+    let bump = if offset.tag != 0 && b.is_moved(g, node) { offset } else { Bump {} }
+    for i in 0..b.memo[node].len() {
+        let m = b.memo[node][i]
+        if m.tag == bump.tag && m.width == bump.width { return m.out }
+    }
+    if b.visiting[node] { fail .Cycle { node: node_name(g, node) } }
+    b.visiting[node] = true
+    let kind = g.nodes[node].kind
+    let def = NODES[g.nodes[node].def]
+    let args: Vec<u64> = []
+    if kind is .Bump {
+        let width = g.nodes[node].inputs[2].value.x
+        for k in 0..5u64 { args.push(b.input(g, node, k, if k == 3 { Bump {} } else { bump })?) }
+        args.push(b.input(g, node, 3, Bump { tag: 1, width })?)
+        args.push(b.input(g, node, 3, Bump { tag: 2, width })?)
+    } else if kind is .TexSky && g.nodes[node].option_flag("sun_disc", true) && g.nodes[node].option_text("sky_type", "MULTIPLE_SCATTERING").ends_with("_SCATTERING") {
+        args.push(b.auto_register(.Generated, bump))
+    } else {
+        for k in 0..def.input_count { args.push(b.input(g, node, k, bump)?) }
+    }
+    let out = b.push(.Node, kind, args, def.output_count)
+    let at = b.code.len() - 1
+    b.code[at].bump = bump.tag
+    b.code[at].width = bump.width
+    b.options(g, node, at)?
+    b.visiting[node] = false
+    b.memo[node].push(Memo { tag: bump.tag, width: bump.width, out })
+    out
+}
+
+/// Which of `ids` an option names.
+priv fn choice(g: Graph, node: u64, name: str, fallback: str, ids: [str]) -> u32 fails { GraphError } {
+    let t = g.nodes[node].option_text(name, fallback)
+    for i in 0..ids.len() { if ids[i] == t { return i.to_u32() } }
+    fail .BadOption { node: node_name(g, node), option: name.clone(), value: t }
+}
+priv fn bad_option(g: Graph, node: u64, name: str) -> GraphError {
+    .BadOption { node: node_name(g, node), option: name.clone(), value: g.nodes[node].option_text(name, "") }
+}
+@inline
+priv fn bit(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+const DIMENSIONS: [str; 4] = ["1D", "2D", "3D", "4D"]
+
+/// Reads a node's options into the step at `at`.
+priv fn Build.options(mut b: Build, g: Graph, node: u64, at: u64) fails { GraphError } {
+    let kind = g.nodes[node].kind
+    match kind {
+        .Math => {
+            let .Some(op) = MathOp.parse(g.nodes[node].option_text("operation", "ADD")) else { fail bad_option(g, node, "operation") }
+            b.code[at].m0 = std.arena.Ordinal.index(op).to_u32()
+            b.code[at].m1 = bit(g.nodes[node].option_flag("use_clamp", false))
+        },
+        .VectorMath => {
+            let .Some(op) = VectorOp.parse(g.nodes[node].option_text("operation", "ADD")) else { fail bad_option(g, node, "operation") }
+            b.code[at].m0 = std.arena.Ordinal.index(op).to_u32()
+        },
+        .IntegerMath => {
+            let .Some(op) = IntegerOp.parse(g.nodes[node].option_text("operation", "ADD")) else { fail bad_option(g, node, "operation") }
+            b.code[at].m0 = std.arena.Ordinal.index(op).to_u32()
+        },
+        .BooleanMath => {
+            let .Some(op) = BooleanOp.parse(g.nodes[node].option_text("operation", "AND")) else { fail bad_option(g, node, "operation") }
+            b.code[at].m0 = std.arena.Ordinal.index(op).to_u32()
+        },
+        .Mix | .MixRgb => {
+            let .Some(mode) = BlendMode.parse(g.nodes[node].option_text("blend_type", "MIX")) else { fail bad_option(g, node, "blend_type") }
+            b.code[at].m0 = std.arena.Ordinal.index(mode).to_u32()
+            if kind is .MixRgb {
+                b.code[at].m3 = bit(g.nodes[node].option_flag("use_clamp", false))
+            } else {
+                b.code[at].m1 = choice(g, node, "data_type", "FLOAT", ["FLOAT", "VECTOR", "RGBA"])?
+                if b.code[at].m1 == 1 && choice(g, node, "factor_mode", "UNIFORM", ["UNIFORM", "NON_UNIFORM"])? == 1 { b.code[at].m1 = 3 }
+                b.code[at].m2 = bit(g.nodes[node].option_flag("clamp_factor", true))
+                b.code[at].m3 = bit(g.nodes[node].option_flag("clamp_result", false))
+            }
+        },
+        .SeparateColor | .CombineColor => b.code[at].m0 = choice(g, node, "mode", "RGB", ["RGB", "HSV", "HSL"])?,
+        .MapRange => {
+            let .Some(k) = RangeKind.parse(g.nodes[node].option_text("interpolation_type", "LINEAR")) else { fail bad_option(g, node, "interpolation_type") }
+            b.code[at].m0 = std.arena.Ordinal.index(k).to_u32()
+            b.code[at].m1 = bit(g.nodes[node].option_flag("clamp", true))
+            b.code[at].m2 = choice(g, node, "data_type", "FLOAT", ["FLOAT", "FLOAT_VECTOR"])?
+        },
+        .Clamp => b.code[at].m0 = choice(g, node, "clamp_type", "MINMAX", ["MINMAX", "RANGE"])?,
+        .Mapping => {
+            let .Some(k) = MappingKind.parse(g.nodes[node].option_text("vector_type", "POINT")) else { fail bad_option(g, node, "vector_type") }
+            b.code[at].m0 = std.arena.Ordinal.index(k).to_u32()
+        },
+        .VectorRotate => {
+            let .Some(k) = RotateKind.parse(g.nodes[node].option_text("rotation_type", "AXIS_ANGLE")) else { fail bad_option(g, node, "rotation_type") }
+            b.code[at].m0 = std.arena.Ordinal.index(k).to_u32()
+            b.code[at].m1 = bit(g.nodes[node].option_flag("invert", false))
+        },
+        .VectorTransform => {
+            b.code[at].m0 = choice(g, node, "vector_type", "VECTOR", ["POINT", "VECTOR", "NORMAL"])?
+            b.code[at].m1 = choice(g, node, "convert_from", "WORLD", ["WORLD", "OBJECT", "CAMERA", "LIGHT"])?
+            b.code[at].m2 = choice(g, node, "convert_to", "OBJECT", ["WORLD", "OBJECT", "CAMERA", "LIGHT"])?
+        },
+        .Value | .Rgb | .InputVector | .InputBool | .InputInt | .Normal => {
+            let v = g.nodes[node].value
+            if kind is .InputBool | .InputInt { v.x = int_value(v.x.to_i32()) }
+            b.code[at].x0 = v.x
+            b.code[at].x1 = v.y
+            b.code[at].x2 = v.z
+        },
+        .ValToRgb => {
+            let t = g.nodes[node].table.view_of()
+            b.code[at].data = b.ramps.len()
+            b.code[at].data_len = t.len() / 4
+            if t.len() < 8 { fail .BadOption { node: node_name(g, node), option: "color_ramp", value: "a table of at least two RGBA rows is needed" } }
+            for i in 0..t.len() / 4 { b.ramps.push(v4(t[i * 4], t[i * 4 + 1], t[i * 4 + 2], t[i * 4 + 3])) }
+            b.code[at].m0 = bit(g.nodes[node].option_text("interpolation", "LINEAR") != "CONSTANT")
+        },
+        .RgbCurve | .VectorCurve | .FloatCurve => {
+            let t = g.nodes[node].table.view_of()
+            let channels: u64 = if kind is .FloatCurve { 1 } else { 3 }
+            if t.len() < 2 * channels { fail .BadOption { node: node_name(g, node), option: "mapping", value: "a table of at least two entries per channel is needed" } }
+            b.code[at].data = b.floats.len()
+            b.code[at].data_len = t.len()
+            for x in t { b.floats.push(x) }
+            b.code[at].x0 = g.nodes[node].option_number("min_x", 0.0)
+            b.code[at].x1 = g.nodes[node].option_number("max_x", 1.0)
+            b.code[at].m0 = bit(g.nodes[node].option_text("extend", "EXTRAPOLATED") == "EXTRAPOLATED")
+        },
+        .NewGeometry | .TexCoord => {
+            b.geometry_attributes(kind, at)
+            b.code[at].m3 = bit(g.nodes[node].option_flag("from_instancer", false))
+            // The inverse matrix of the Object option, three rows of four.
+            let t = g.nodes[node].table.view_of()
+            if t.len() == 12 {
+                b.code[at].data = b.floats.len()
+                b.code[at].data_len = 12
+                for x in t { b.floats.push(x) }
+            }
+        },
+        .UvMap => {
+            b.code[at].m0 = b.attribute(.Uv, g.nodes[node].option_text("uv_map", ""))
+            b.code[at].m3 = bit(g.nodes[node].option_flag("from_instancer", false))
+        },
+        .Attribute => {
+            let k = choice(g, node, "attribute_type", "GEOMETRY", ["GEOMETRY", "OBJECT", "INSTANCER", "VIEW_LAYER"])?
+            let source = match k { 0 => AttributeSource.Geometry, 1 => AttributeSource.Object, 2 => AttributeSource.Instancer, _ => AttributeSource.ViewLayer }
+            b.code[at].m0 = b.attribute(source, g.nodes[node].option_text("attribute_name", ""))
+        },
+        .VertexColor => {
+            let name = g.nodes[node].option_text("layer_name", "")
+            b.code[at].m0 = if name.is_empty() { b.attribute(.ActiveColor, "") } else { b.attribute(.Geometry, name) }
+        },
+        .VolumeInfo => {
+            b.code[at].m0 = b.attribute(.Geometry, "color")
+            b.code[at].m1 = b.attribute(.Geometry, "density")
+            b.code[at].m2 = b.attribute(.Geometry, "flame")
+            b.code[at].m3 = b.attribute(.Geometry, "temperature")
+        },
+        .HairInfo => {
+            b.code[at].m0 = b.attribute(.HairIntercept, "")
+            b.code[at].m1 = b.attribute(.HairLength, "")
+            b.code[at].m2 = b.attribute(.HairRandom, "")
+        },
+        .PointInfo => b.code[at].m0 = b.attribute(.PointRandom, ""),
+        .Tangent => {
+            b.code[at].m0 = choice(g, node, "direction_type", "RADIAL", ["RADIAL", "UV_MAP"])?
+            b.code[at].m1 = choice(g, node, "axis", "Z", ["X", "Y", "Z"])?
+            b.code[at].m2 = if b.code[at].m0 == 1 { b.attribute(.Tangent, g.nodes[node].option_text("uv_map", "")) } else { b.attribute(.Generated, "") }
+        },
+        .NormalMap => {
+            let .Some(space) = NormalSpace.parse(g.nodes[node].option_text("space", "TANGENT")) else { fail bad_option(g, node, "space") }
+            b.code[at].m0 = std.arena.Ordinal.index(space).to_u32()
+            b.code[at].m1 = choice(g, node, "convention", "OPENGL", ["OPENGL", "DIRECTX"])?
+            let original = choice(g, node, "base", "DISPLACED", ["ORIGINAL", "DISPLACED"])? == 0
+            if space is .Tangent {
+                let uv = g.nodes[node].option_text("uv_map", "")
+                b.code[at].m2 = b.attribute(if original { .UndisplacedTangent } else { .Tangent }, uv)
+                b.code[at].m3 = b.attribute(if original { .UndisplacedTangentSign } else { .TangentSign }, uv)
+                b.code[at].data = b.attribute(.UndisplacedNormal, "").to_u64()
+                b.code[at].data_len = if original { 1 } else { 0 }
+            }
+        },
+        .Bump => {
+            b.code[at].m0 = bit(g.nodes[node].option_flag("invert", false))
+            b.code[at].x0 = g.nodes[node].inputs[2].value.x
+        },
+        .Wireframe => b.code[at].m0 = bit(g.nodes[node].option_flag("use_pixel_size", false)),
+        .Displacement => b.code[at].m0 = choice(g, node, "space", "OBJECT", ["OBJECT", "WORLD"])?,
+        .VectorDisplacement => {
+            b.code[at].m0 = choice(g, node, "space", "TANGENT", ["TANGENT", "OBJECT", "WORLD"])?
+            if b.code[at].m0 == 0 {
+                b.code[at].m2 = b.attribute(.UndisplacedTangent, "")
+                b.code[at].m3 = b.attribute(.UndisplacedTangentSign, "")
+            }
+        },
+        .TexWhiteNoise => b.code[at].m0 = 1 + choice(g, node, "noise_dimensions", "3D", DIMENSIONS)?,
+        .TexNoise => {
+            b.code[at].m0 = 1 + choice(g, node, "noise_dimensions", "3D", DIMENSIONS)?
+            b.code[at].m1 = choice(g, node, "noise_type", "FBM", ["MULTIFRACTAL", "FBM", "HYBRID_MULTIFRACTAL", "RIDGED_MULTIFRACTAL", "HETERO_TERRAIN"])?
+            b.code[at].m2 = bit(g.nodes[node].option_flag("normalize", true))
+        },
+        .TexVoronoi => {
+            b.code[at].m0 = 1 + choice(g, node, "voronoi_dimensions", "3D", DIMENSIONS)?
+            b.code[at].m1 = choice(g, node, "feature", "F1", ["F1", "F2", "SMOOTH_F1", "DISTANCE_TO_EDGE", "N_SPHERE_RADIUS"])?
+            b.code[at].m2 = choice(g, node, "distance", "EUCLIDEAN", ["EUCLIDEAN", "MANHATTAN", "CHEBYCHEV", "MINKOWSKI"])?
+            b.code[at].m3 = bit(g.nodes[node].option_flag("normalize", false))
+        },
+        .TexWave => {
+            b.code[at].m0 = choice(g, node, "wave_type", "BANDS", ["BANDS", "RINGS"])?
+            b.code[at].m1 = choice(g, node, "bands_direction", "X", ["X", "Y", "Z", "DIAGONAL"])?
+            b.code[at].m2 = choice(g, node, "rings_direction", "X", ["X", "Y", "Z", "SPHERICAL"])?
+            b.code[at].m3 = choice(g, node, "wave_profile", "SIN", ["SIN", "SAW", "TRI"])?
+        },
+        .TexBrick => {
+            b.code[at].m0 = g.nodes[node].option_number("offset_frequency", 2.0).to_u32()
+            b.code[at].m1 = g.nodes[node].option_number("squash_frequency", 2.0).to_u32()
+            b.code[at].x0 = g.nodes[node].option_number("offset", 0.5)
+            b.code[at].x1 = g.nodes[node].option_number("squash", 1.0)
+        },
+        .TexGradient => b.code[at].m0 = choice(g, node, "gradient_type", "LINEAR", ["LINEAR", "QUADRATIC", "EASING", "DIAGONAL", "RADIAL", "QUADRATIC_SPHERE", "SPHERICAL"])?,
+        .TexMagic => b.code[at].m0 = g.nodes[node].option_number("turbulence_depth", 2.0).to_u32(),
+        .TexGabor => b.code[at].m0 = choice(g, node, "gabor_type", "2D", ["2D", "3D"])?,
+        .RadialTiling => b.code[at].m0 = bit(g.nodes[node].option_flag("normalize", false)),
+        .TexSky => {
+            b.code[at].data = b.skies.len()
+            let model = choice(g, node, "sky_type", "MULTIPLE_SCATTERING", ["SINGLE_SCATTERING", "MULTIPLE_SCATTERING", "PREETHAM", "HOSEK_WILKIE"])?
+            let n = g.nodes[node]
+            b.skies.push(Sky.new_serial(SkyParams {
+                sky_type: match model { 0 => .SingleScattering, 1 => .MultipleScattering, 2 => .Preetham, _ => .HosekWilkie }
+                sun_disc: n.option_flag("sun_disc", true)
+                sun_size: n.option_number("sun_size", 0.009512044)
+                sun_intensity: n.option_number("sun_intensity", 1.0)
+                sun_elevation: n.option_number("sun_elevation", 0.2617994)
+                sun_rotation: n.option_number("sun_rotation", 0.0)
+                altitude: n.option_number("altitude", 100.0)
+                air_density: n.option_number("air_density", 1.0)
+                aerosol_density: n.option_number("aerosol_density", 1.0)
+                ozone_density: n.option_number("ozone_density", 1.0)
+                sun_direction: triple(floats(n.option_text("sun_direction", "0 0 1")))
+                turbidity: n.option_number("turbidity", 2.2)
+                ground_albedo: n.option_number("ground_albedo", 0.3)
+            }))
+        },
+        .TexIes => {
+            b.code[at].data = b.profiles.len()
+            let text = g.nodes[node].option_text("profile", "")
+            let bytes: Vec<u8> = [text.byte(i) for i in 0..text.len()]
+            b.profiles.push(Ies.parse(bytes) ?? Ies.missing())
+        },
+        .TexChecker | .Blackbody | .Wavelength => {},
+        .BsdfSheen => b.code[at].m0 = choice(g, node, "distribution", "MICROFIBER", ["MICROFIBER", "ASHIKHMIN"])?,
+        .BsdfToon => b.code[at].m0 = choice(g, node, "component", "DIFFUSE", ["DIFFUSE", "GLOSSY"])?,
+        .BsdfHair => {
+            b.code[at].m0 = choice(g, node, "component", "Reflection", ["Reflection", "Transmission"])?
+            b.code[at].m1 = bit(g.nodes[node].inputs[4].linked)
+        },
+        .BsdfHairPrincipled => {
+            b.code[at].m0 = choice(g, node, "model", "CHIANG", ["CHIANG", "HUANG"])?
+            b.code[at].m1 = choice(g, node, "parametrization", "COLOR", ["COLOR", "MELANIN", "ABSORPTION"])?
+            b.code[at].m2 = if g.nodes[node].inputs[13].linked { NO_ATTRIBUTE } else { b.attribute(.HairRandom, "") }
+        },
+        .SubsurfaceScattering => b.code[at].m0 = choice(g, node, "falloff", "RANDOM_WALK", SUBSURFACE_METHODS)?,
+        .VolumeScatter | .VolumeCoefficients => b.code[at].m0 = choice(g, node, "phase", "HENYEY_GREENSTEIN", ["HENYEY_GREENSTEIN", "FOURNIER_FORAND", "DRAINE", "RAYLEIGH", "MIE"])?,
+        .VolumeAbsorption => {},
+        .VolumePrincipled => {
+            b.code[at].m0 = b.attribute(.Geometry, g.nodes[node].option_text("Color Attribute", ""))
+            b.code[at].m1 = b.attribute(.Geometry, g.nodes[node].option_text("Density Attribute", "density"))
+            b.code[at].m2 = b.attribute(.Geometry, g.nodes[node].option_text("Temperature Attribute", "temperature"))
+        },
+        .BsdfPrincipled => {
+            b.code[at].m0 = choice(g, node, "distribution", "MULTI_GGX", ["GGX", "MULTI_GGX"])?
+            b.code[at].m1 = choice(g, node, "subsurface_method", "RANDOM_WALK", SUBSURFACE_METHODS)?
+        },
+        .BsdfAnisotropic | .BsdfGlass | .BsdfMetallic => {
+            b.code[at].m0 = choice(g, node, "distribution", "MULTI_GGX", ["BECKMANN", "GGX", "ASHIKHMIN_SHIRLEY", "MULTI_GGX"])?
+            if kind is .BsdfMetallic { b.code[at].m1 = choice(g, node, "fresnel_type", "F82", ["PHYSICAL_CONDUCTOR", "F82"])? }
+        },
+        .BsdfRefraction => b.code[at].m0 = choice(g, node, "distribution", "BECKMANN", ["BECKMANN", "GGX"])?,
+        .RgbToBw | .CameraData | .Invert | .Gamma | .BrightContrast | .SeparateXyz | .CombineXyz | .GetVectorComponent
+        | .HueSaturation | .Fresnel | .LayerWeight | .LightPath | .LightFalloff | .ObjectInfo | .ParticleInfo | .SceneTime
+        | .Background | .Emission | .Holdout | .BsdfDiffuse | .BsdfTranslucent | .BsdfTransparent | .BsdfRayPortal => {},
+        _ => fail .NotPorted { node: node_name(g, node) },
+    }
+}
+const SUBSURFACE_METHODS: [str; 4] = ["BURLEY", "RANDOM_WALK", "RANDOM_WALK_SKIN", "RANDOM_WALK_LEGACY"]
+
+/// Compiles the shader an input is connected to, scaled by the register `weight`.
+priv fn Build.shader(mut b: Build, g: Graph, node: u64, k: u64, weight: u64) fails { GraphError } {
+    let v = source(g, node, k)?
+    if !v.linked { return }
+    let n = v.from
+    let def = NODES[g.nodes[n].def]
+    if !(SOCKETS[def.outputs + v.output].kind is .Shader) {
+        // A colour in a shader socket glows.
+        let r = b.node(g, n, Bump {})? + v.output
+        let c = b.convert(r, SOCKETS[def.outputs + v.output].kind, .Color)
+        let one = b.constant(v3(1.0, 0.0, 0.0))
+        b.push(.Node, .Emission, [c, one, one, weight], 0)
+        return
+    }
+    if b.visiting[n] { fail .Cycle { node: node_name(g, n) } }
+    b.visiting[n] = true
+    if g.nodes[n].kind is .AddShader {
+        b.shader(g, n, 0, weight)?
+        b.shader(g, n, 1, weight)?
+    } else if g.nodes[n].kind is .MixShader {
+        let fac = b.input(g, n, 0, Bump {})?
+        let w = b.push(.MixWeights, .MixShader, [fac, weight], 2)
+        b.shader(g, n, 1, w)?
+        b.shader(g, n, 2, w + 1)?
+    } else {
+        let args: Vec<u64> = []
+        for i in 0..def.input_count { args.push(b.input(g, n, i, Bump {})?) }
+        args.push(weight)
+        b.push(.Node, g.nodes[n].kind, args, 0)
+        b.options(g, n, b.code.len() - 1)?
+    }
+    b.visiting[n] = false
+}
+
+/// Compiles one stage of the material whose output node is `output`. `bump_from_displacement`
+/// turns the displacement into a bump map for the surface (Displacement: Bump Only, or Both).
+pub fn Graph.compile(g: Graph, output: u64, stage: Stage, bump_from_displacement: bool) -> Program fails { GraphError } {
+    if output >= g.nodes.len() { fail .NoSuchNode { index: output } }
+    let kind = g.nodes[output].kind
+    if !(kind is .OutputMaterial | .OutputWorld | .OutputLight) || (kind is .OutputLight && stage is .Volume) {
+        fail .WrongKind { node: node_name(g, output), input: std.text.show(stage) }
+    }
+    let n = g.nodes.len()
+    let b = Build { memo: [[] for _ in 0..n], visiting: Vec.filled(n, false), moves: Vec.filled(n, 0) }
+    let one = b.constant(v3(1.0, 0.0, 0.0))
+    let displaced = g.nodes[output].inputs.len() > 2 && g.nodes[output].inputs[2].linked
+    match stage {
+        .Surface => {
+            if bump_from_displacement && displaced { b.displacement_bump(g, output)? }
+            for i in 0..n {
+                if !(g.nodes[i].kind is .OutputAov) { continue }
+                let c = b.input(g, i, 0, Bump {})?
+                let v = b.input(g, i, 1, Bump {})?
+                b.push(.Node, .OutputAov, [c, v], 0)
+                b.aovs.push(g.nodes[i].option_text("aov_name", ""))
+            }
+            b.shader(g, output, 0, one)?
+        },
+        .Volume => b.shader(g, output, 1, one)?,
+        .Displacement => {
+            if displaced {
+                let d = b.input(g, output, 2, Bump {})?
+                b.push(.SetDisplacement, .Displacement, [d], 0)
+            }
+        },
+    }
+    b.finish(stage)
+}
+
+/// The height is the displacement along the normal; the bumped normal replaces the point's.
+priv fn Build.displacement_bump(mut b: Build, g: Graph, output: u64) fails { GraphError } {
+    let width: f32 = 0.1
+    let normal = b.auto_register(.Normal, Bump {})
+    let heights: Vec<u64> = []
+    for tag in 0..3u32 {
+        let d = b.input(g, output, 2, Bump { tag, width })?
+        let zero = b.constant(zero3())
+        let out = b.push(.Node, .VectorMath, [d, normal, zero, zero], 2)
+        let at = b.code.len() - 1
+        b.code[at].m0 = std.arena.Ordinal.index(VectorOp.DotProduct).to_u32()
+        heights.push(out + 1)
+    }
+    let one = b.constant(v3(1.0, 0.0, 0.0))
+    let bumped = b.push(.Node, .Bump, [one, one, one, heights[0], normal, heights[1], heights[2]], 1)
+    let at = b.code.len() - 1
+    b.code[at].x0 = width
+    b.push(.SetNormal, .Bump, [bumped], 0)
+    // Everything that read the old normal is computed again.
+    b.hidden.clear()
+    for i in 0..b.memo.len() { b.memo[i].clear() }
+}
+
+/// Stands for an attribute nothing reads.
+const NO_ATTRIBUTE: u32 = 0xffff_ffff
+
+/// Drops the attributes that only unread outputs would need.
+priv fn Build.prune_attributes(mut b: Build) {
+    let wanted: Vec<bool> = Vec.filled(b.attributes.len(), false)
+    for i in 0..b.code.len() {
+        let c = b.code[i]
+        if !(c.step is .Node) { continue }
+        let slots: [u32; 4] = match c.kind {
+            .NewGeometry => [c.used & 4, c.used & 128, c.used & 256, 0],
+            .TexCoord => [c.used & 1, c.used & 4, 0, 0],
+            .HairInfo => [c.used & 2, c.used & 4, c.used & 32, 0],
+            .PointInfo => [c.used & 4, 0, 0, 0],
+            .VolumeInfo => [c.used & 1, c.used & 2, c.used & 4, c.used & 8],
+            .VolumePrincipled => [1, 1, 1, 0],
+            .BsdfHairPrincipled => [0, 0, bit(c.m2 != NO_ATTRIBUTE), 0],
+            .Attribute | .VertexColor | .UvMap => [1, 0, 0, 0],
+            .Tangent => [0, 0, 1, 0],
+            .NormalMap => if c.m0 == 0 { [0, 0, 1, 1] } else { [0, 0, 0, 0] },
+            .VectorDisplacement => if c.m0 == 0 { [0, 0, 1, 1] } else { [0, 0, 0, 0] },
+            _ => continue,
+        }
+        let reads = c.kind is .NewGeometry | .TexCoord | .HairInfo | .PointInfo | .VolumeInfo
+        if slots[0] != 0 { wanted[c.m0.to_u64()] = true } else if reads { b.code[i].m0 = NO_ATTRIBUTE }
+        if slots[1] != 0 { wanted[c.m1.to_u64()] = true } else if reads { b.code[i].m1 = NO_ATTRIBUTE }
+        if slots[2] != 0 { wanted[c.m2.to_u64()] = true } else if reads { b.code[i].m2 = NO_ATTRIBUTE }
+        if slots[3] != 0 { wanted[c.m3.to_u64()] = true }
+        if c.kind is .NormalMap && c.m0 == 0 && c.data_len == 1 { wanted[c.data] = true }
+    }
+    let renumber: Vec<u32> = []
+    let kept: Vec<AttributeRequest> = []
+    for i in 0..b.attributes.len() {
+        renumber.push(if wanted[i] { kept.len().to_u32() } else { NO_ATTRIBUTE })
+        if wanted[i] { kept.push(AttributeRequest { source: b.attributes[i].source, name: b.attributes[i].name.clone() }) }
+    }
+    b.attributes = move kept
+    for i in 0..b.code.len() {
+        let c = b.code[i]
+        if !(c.step is .Node) { continue }
+        let mask: [bool; 4] = match c.kind {
+            .NewGeometry | .HairInfo | .VolumePrincipled => [true, true, true, false],
+            .BsdfHairPrincipled => [false, false, true, false],
+            .TexCoord => [true, true, false, false],
+            .Attribute | .VertexColor | .UvMap | .PointInfo => [true, false, false, false],
+            .VolumeInfo => [true, true, true, true],
+            .Tangent => [false, false, true, false],
+            .NormalMap | .VectorDisplacement => [false, false, c.m0 == 0, c.m0 == 0],
+            _ => continue,
+        }
+        if mask[0] && c.m0 != NO_ATTRIBUTE { b.code[i].m0 = renumber[c.m0.to_u64()] }
+        if mask[1] && c.m1 != NO_ATTRIBUTE { b.code[i].m1 = renumber[c.m1.to_u64()] }
+        if mask[2] && c.m2 != NO_ATTRIBUTE { b.code[i].m2 = renumber[c.m2.to_u64()] }
+        if mask[3] && c.m3 != NO_ATTRIBUTE { b.code[i].m3 = renumber[c.m3.to_u64()] }
+        if c.kind is .NormalMap && c.m0 == 0 && c.data_len == 1 { b.code[i].data = renumber[c.data].to_u64() }
+    }
+}
+
+/// Numbers the registers, constants first, and notes which results are read.
+priv fn Build.finish(mut b: Build, stage: Stage) -> Program {
+    let shift = b.consts.len()
+    let read: Vec<bool> = Vec.filled(b.regs, false)
+    for i in 0..b.args.len() {
+        let a = b.args[i]
+        if a >= CONST { b.args[i] = a - CONST } else { read[a] = true; b.args[i] = a + shift }
+    }
+    let id: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..b.code.len() {
+        let count = if b.code[i].step is .MixWeights { 2 } else if b.code[i].step is .Convert { 1 } else { NODES[def_of(b.code[i].kind)].output_count }
+        let used: u32 = 0
+        for k in 0..count {
+            let r = b.code[i].out + k
+            if k < 32 && r < b.regs && read[r] { used = used | (1u32 << k.to_u32()) }
+        }
+        b.code[i].used = used
+        b.code[i].out += shift
+        id = (id ^ (b.code[i].args * 31 + b.code[i].out * 7 + b.code[i].m0.to_u64())).wrapping_mul(0x100_0000_01b3)
+    }
+    b.prune_attributes()
+    for c in b.consts { id = (id ^ (c.x.to_bits().to_u64() | (c.y.to_bits().to_u64() << 32u64)) ^ c.z.to_bits().to_u64().wrapping_mul(0x9e37_79b9)).wrapping_mul(0x100_0000_01b3) }
+    Program {
+        stage
+        code: std.mem.take(mut b.code)
+        args: std.mem.take(mut b.args)
+        consts: std.mem.take(mut b.consts)
+        registers: b.regs + shift
+        attributes: std.mem.take(mut b.attributes)
+        floats: std.mem.take(mut b.floats)
+        ramps: std.mem.take(mut b.ramps)
+        skies: std.mem.take(mut b.skies)
+        profiles: std.mem.take(mut b.profiles)
+        aovs: std.mem.take(mut b.aovs)
+        id: id | 1
+    }
+}
