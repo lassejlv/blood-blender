@@ -25,16 +25,35 @@ def alike(a, b):
     return a == b
 
 
-ob = bpy.data.objects["Cube"]
-for m in ob.modifiers:
-    for key, want in json.load(open(sys.argv[sys.argv.index("--") + 1])).items():
-        if key not in m.bl_rna.properties or m.bl_rna.properties[key].is_readonly:
+# Follow from other settings, or stand for the same number.
+FOLLOW = {"has_cache_baked_any", "hair_length", "point_caches", "edit", "active_index"}
+
+
+def compare(x, settings, at):
+    for key, want in settings.items():
+        p = x.bl_rna.properties.get(key)
+        if p is None or key in FOLLOW:
             continue
-        now = plain(getattr(m, key))
+        if isinstance(want, dict):
+            compare(getattr(x, key), want, at + "." + key)
+            continue
+        if isinstance(want, list) and want and isinstance(want[0], dict):
+            for i, item in enumerate(want):
+                compare(getattr(x, key)[i], item, "%s.%s[%d]" % (at, key, i))
+            continue
+        if p.is_readonly:
+            continue
+        now = plain(getattr(x, key))
         if key.startswith("layers_") and now == "":
             # The value for the active layer, which Blender stores but does not offer here.
             continue
         if not alike(now, set(want) if isinstance(now, set) else want):
-            print("DIFFERS %s.%s: %s in Blender, %s here" % (m.type, key, now, want))
+            print("DIFFERS %s.%s: %s in Blender, %s here" % (at, key, now, want))
+
+
+ob = bpy.data.objects["Cube"]
+for m in ob.modifiers:
+    compare(m, json.load(open(sys.argv[sys.argv.index("--") + 1])), m.type)
+print("COMPARED")
 ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
 print("READ")
