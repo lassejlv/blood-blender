@@ -547,11 +547,13 @@ def render():
         groups = {}
         for i, ch in enumerate(spec.channelnames):
             bits = ch.split(".")
-            groups.setdefault(bits[-2], {})[bits[-1]] = i
+            groups.setdefault(bits[-2], {})[bits[-1].upper()] = i
         for name, chans in groups.items():
             order = [c for c in "RGBA" if c in chans] if "R" in chans else [c for c in "XYZWUVA" if c in chans]
             if set(chans) == {"U", "V", "A"}:
                 order = ["U", "V", "A"]
+            if len(order) != len(chans):
+                raise ValueError(f"Unrecognized EXR channels: {name} {chans}")
             out[name] = np.ascontiguousarray(px[:, :, [chans[c] for c in order]], F)
         part += 1
     inp.close()
