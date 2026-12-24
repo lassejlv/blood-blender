@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Writes an OpenEXR file.
+// Ported from OpenEXR 3.4.10: src/lib/OpenEXRCore/{encoding.c,pack.c,chunk.c,write_header.c} and
+// src/lib/OpenEXR/{ImfOutputFile.cpp,ImfTiledOutputFile.cpp,ImfMultiPartOutputFile.cpp}.
+// Copyright (c) Contributors to the OpenEXR Project. BSD-3-Clause.
+
+namespace pixels.exr
+
+@derive(Copy)
+pub struct EncodeOptions {
+    /// The deflate level of ZIP and ZIPS, 1 to 9. PXR24 and DWA always use 4, as OpenEXR does.
+    pub zip_level: u8 = 4
+    /// How much DWAA and DWAB may lose. 45 is taken for lossless to the eye, 0 keeps the most.
+    pub dwa_level: f32 = 45.0
+}
+
+/// The bytes of the file. Parts and chunks are packed in parallel, and the result does not depend
+/// on how many threads there are.
+pub fn encode(f: File, options: EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    if f.parts.is_empty() { fail .Invalid("a file needs a part") }
+    let multipart = f.parts.len() > 1
+    let deep = false
+    let long = false
+    let out: Vec<u8> = []
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(0)
+    let layouts: Vec<Layout> = []
+    for i in 0..f.parts.len() {
+        let p: view Part = f.parts[i]
+        let h = p.header.clone()
+        h.channels.sort_by { x, y => x.name.cmp(y.name) }
+        check_header(h, i)?
+        if h.line_order is .Random && !h.kind.is_tiled() { fail .BadAttribute { part: i, name: "lineOrder" } }
+        let l = layout_of(h, 1 << 31) catch { _ => fail .TooLarge }
+        check_levels(p, l, i)?
+        if h.kind.is_deep() { deep = true }
+        if multipart || h.kind.is_deep() {
+            if multipart {
+                let .Some(name) = h.text("name") else { fail .MissingAttribute { part: i, name: "name" } }
+                for k in 0..i {
+                    if f.parts[k].header.text("name") is .Some(other) && other == name {
+                        fail .Invalid("two parts are named $name")
+                    }
+                }
+            }
+            h.set("type", .String(h.kind.name()))
+            h.set("chunkCount", .Int(l.chunks.to_i32()))
+            if h.kind.is_deep() && h.find("version") is .None { h.set("version", .Int(1)) }
+        }
+        if write_header(h, mut out)? { long = true }
+        layouts.push(move l)
+    }
+    add_tables(mut layouts, true)
+    if multipart { out.push(0) }
+    let flags: u32 = 2
+    if long { flags |= FLAG_LONG_NAMES }
+    if deep { flags |= FLAG_DEEP }
+    if multipart { flags |= FLAG_MULTIPART }
+    if !multipart && f.parts[0].header.kind is .Tiled { flags |= FLAG_TILED }
+    out.put_u32_le(4, flags)
+    let table = out.len()
+    let at = table
+    for l in layouts { at += l.chunks * 8 }
+    out.resize_u8(at, 0)
+    for i in 0..f.parts.len() {
+        write_part(f.parts[i], layouts[i], i, multipart, options, table, mut out)
+        table += layouts[i].chunks * 8
+    }
+    out
+}
+
+/// The samples given must be those the header asks for.
+priv fn check_levels(p: Part, l: Layout, part: u64) fails { Error } {
+    if p.levels.len() != l.levels.len() {
+        fail .Invalid("part $part has ${p.levels.len()} levels, its header asks for ${l.levels.len()}")
+    }
+    for k in 0..l.levels.len() {
+        let v = l.levels[k]
+        let have: view Level = p.levels[k]
+        if have.w != v.w || have.h != v.h || have.x.to_u64() != v.x || have.y.to_u64() != v.y {
+            fail .Invalid("level $k of part $part is ${have.w}x${have.h}, its header asks for ${v.w}x${v.h}")
+        }
+        if have.planes.len() != p.header.channels.len() {
+            fail .Invalid("level $k of part $part has ${have.planes.len()} planes for ${p.header.channels.len()} channels")
+        }
+        let deep: u64 = 0
+        if l.deep {
+            if have.counts.len() != v.w * v.h { fail .Invalid("part $part needs a sample count for every pixel") }
+            for n in have.counts { deep += n.to_u64() }
+        }
+        for c in 0..have.planes.len() {
+            let ch: view Channel = p.header.channels[c]
+            let want = if l.deep { deep } else { (v.w / ch.x_sampling.to_u64()) * (v.h / ch.y_sampling.to_u64()) }
+            if have.planes[c].len() != want || have.planes[c].kind() != ch.kind {
+                fail .Invalid("channel ${ch.name} of part $part needs $want samples of its type")
+            }
+        }
+    }
+}
+
+/// The plane that belongs to each sorted channel.
+priv fn plane_order(p: Part, l: Layout) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in l.channels {
+        for i in 0..p.header.channels.len() {
+            if p.header.channels[i].name == c.name { out.push(i) }
+        }
+    }
+    out
+}
+
+struct Packed { table: Vec<u8>, data: Vec<u8>, unpacked: u64 }
+
+priv fn write_part(p: Part, l: Layout, part: u64, multipart: bool, options: EncodeOptions, table: u64, mut out: Vec<u8>)
+    needs { std.tasks.Tasks }
+{
+    let order = plane_order(p, l)
+    let starts: Vec<Vec<u64>> = []
+    if l.deep { for v in p.levels { starts.push(starts_of(v.counts)) } }
+    let all = indices(l.chunks)
+    let packed = std.tasks.par_map_dynamic(all, grain(l.chunks), { i => close_chunk(p, l, order, starts, options, i) })
+    let size: u64 = 0
+    for c in packed { size += c.data.len() + c.table.len() + 48 }
+    out.reserve(size)
+    for v in l.levels {
+        for row in 0..v.ny {
+            let ty = if p.header.line_order is .Decreasing { v.ny - 1 - row } else { row }
+            for tx in 0..v.nx {
+                let i = v.first + ty * v.nx + tx
+                out.put_u64_le(table + i * 8, out.len())
+                if multipart { out.push_u32_le(part.to_u32()) }
+                if l.tiled {
+                    out.push_u32_le(tx.to_u32())
+                    out.push_u32_le(ty.to_u32())
+                    out.push_u32_le(v.x.to_u32())
+                    out.push_u32_le(v.y.to_u32())
+                } else {
+                    out.push_u32_le((l.min_y + (ty * l.tile_h).to_i64()).to_u32())
+                }
+                let c: view Packed = packed[i]
+                if l.deep {
+                    out.push_u64_le(c.table.len())
+                    out.push_u64_le(c.data.len())
+                    out.push_u64_le(c.unpacked)
+                    out.push_bytes(c.table)
+                } else {
+                    out.push_u32_le(c.data.len().to_u32())
+                }
+                out.push_bytes(c.data)
+            }
+        }
+    }
+}
+
+priv fn close_chunk(p: Part, l: Layout, order: Vec<u64>, starts: Vec<Vec<u64>>, options: EncodeOptions, i: u64) -> Packed {
+    let at = place_of(l, i)
+    if l.deep { return close_deep(p, l, order, starts[at.level], options, at) }
+    let raw = gather(p.levels[at.level], l, order, at)
+    Packed { table: [], data: shorter(l, at, move raw, options), unpacked: 0 }
+}
+
+/// `raw` packed, or as it is when packing does not make it shorter.
+priv fn shorter(l: Layout, at: Place, move raw: Vec<u8>, options: EncodeOptions) -> Vec<u8> {
+    if l.compression is .None { return move raw }
+    let packed = pack_chunk(l, at, raw, options)
+    if packed.len() < raw.len() { move packed } else { move raw }
+}
+
+priv fn gather(v: Level, l: Layout, order: Vec<u64>, at: Place) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(unpacked_size(l, at), 0)
+    let to: u64 = 0
+    for y in at.y..at.y + at.h {
+        for c in 0..l.channels.len() {
+            let q: view Plan = l.channels[c]
+            if y % q.ys != 0 { continue }
+            let n = at.w / q.xs
+            let from = y / q.ys * (v.w / q.xs) + at.x / q.xs
+            put_samples(v.planes[order[c]], from, n, mut out, to)
+            to += n * q.bytes
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn put_samples(s: Samples, from: u64, n: u64, mut out: Vec<u8>, to: u64) {
+    match s {
+        .Uint(d) => Stored.append_samples(d, from, n, mut out, to),
+        .Half(d) => Stored.append_samples(d, from, n, mut out, to),
+        .Float(d) => Stored.append_samples(d, from, n, mut out, to),
+    }
+}
+
+priv fn close_deep(p: Part, l: Layout, order: Vec<u64>, starts: Vec<u64>, options: EncodeOptions, at: Place) -> Packed {
+    let v: view Level = p.levels[at.level]
+    let table: Vec<u8> = Vec.with_capacity(at.w * at.h * 4)
+    let total: u64 = 0
+    for y in at.y..at.y + at.h {
+        let first = starts[y * v.w + at.x]
+        for x in at.x..at.x + at.w { table.push_u32_le((starts[y * v.w + x + 1] - first).to_u32()) }
+        total += starts[y * v.w + at.x + at.w] - first
+    }
+    let raw: Vec<u8> = Vec.filled(total * l.pixel, 0)
+    let to: u64 = 0
+    for y in at.y..at.y + at.h {
+        let from = starts[y * v.w + at.x]
+        let n = starts[y * v.w + at.x + at.w] - from
+        for c in 0..l.channels.len() {
+            put_samples(v.planes[order[c]], from, n, mut raw, to)
+            to += n * l.channels[c].bytes
+        }
+    }
+    let unpacked = raw.len()
+    Packed { table: close_table(l, at, move table, options), data: shorter(l, at, move raw, options), unpacked }
+}
+
+/// OpenEXR pads the plain table of a tile at the edge to the size of a whole tile.
+priv fn close_table(l: Layout, at: Place, move table: Vec<u8>, options: EncodeOptions) -> Vec<u8> {
+    if l.tiled && l.compression is .None {
+        table.resize_u8(l.tile_w * l.tile_h * 4, 0)
+        return move table
+    }
+    shorter(l, at, move table, options)
+}

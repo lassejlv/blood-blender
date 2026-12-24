@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// DWAA and DWAB: colours through a cosine transform with loss, alpha by run lengths, the rest by
+// deflate.
+// Ported from OpenEXR 3.4.10: src/lib/OpenEXRCore/{internal_dwa.c,internal_dwa_compressor.h,
+// internal_dwa_decoder.h,internal_dwa_encoder.h,internal_dwa_classifier.h,internal_dwa_table_init.c}.
+// Copyright (c) DreamWorks Animation LLC and Contributors of the OpenEXR Project. BSD-3-Clause.
+
+namespace pixels.exr
+
+@derive(Copy, Eq)
+enum Scheme { Zip, Lossy, Rle }
+
+/// How channels with a given last name are packed. `csc` is 1, 2 or 3 for red, green and blue.
+struct Rule { suffix: str, scheme: Scheme, kind: PixelType, csc: u64, any_case: bool }
+
+const DWA_HEAD: u64 = 88
+
+/// Values up to 1 through a gamma of 2.2, larger ones through a logarithm.
+priv fn dwa_nonlinear(x: u16) -> u16 {
+    if x == 0 || x & 0x7c00 == 0x7c00 { return 0 }
+    let f = float_of(x & 0x7fff)
+    let z = if f <= 1.0 {
+        std.f64.pow(f.to_f64(), (1.0f32 / 2.2f32).to_f64()).to_f32()
+    } else {
+        std.f64.ln(f.to_f64()).to_f32() / 2.2 + 1.0
+    }
+    half_of(if x & 0x8000 != 0 && f > 0.0 { -z } else { z })
+}
+
+/// The way back.
+priv fn dwa_linear(x: u16) -> u16 {
+    if x == 0 || x & 0x7c00 == 0x7c00 { return 0 }
+    let f = float_of(x & 0x7fff)
+    let z = if f <= 1.0 {
+        std.f64.pow(f.to_f64(), 2.2f32.to_f64()).to_f32()
+    } else {
+        std.f64.pow(9.02501329156f32.to_f64(), (f - 1.0).to_f64()).to_f32()
+    }
+    half_of(if x & 0x8000 != 0 && f > 0.0 { -z } else { z })
+}
+
+priv fn add_rules(mut out: Vec<Rule>, name: str, scheme: Scheme, csc: u64, any_case: bool) {
+    if scheme is .Rle { out.push(Rule { suffix: name.clone(), scheme, kind: .Uint, csc, any_case }) }
+    out.push(Rule { suffix: name.clone(), scheme, kind: .Half, csc, any_case })
+    out.push(Rule { suffix: name.clone(), scheme, kind: .Float, csc, any_case })
+}
+
+priv fn default_rules() -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    add_rules(mut out, "R", .Lossy, 1, false)
+    add_rules(mut out, "G", .Lossy, 2, false)
+    add_rules(mut out, "B", .Lossy, 3, false)
+    add_rules(mut out, "Y", .Lossy, 0, false)
+    add_rules(mut out, "BY", .Lossy, 0, false)
+    add_rules(mut out, "RY", .Lossy, 0, false)
+    add_rules(mut out, "A", .Rle, 0, false)
+    out
+}
+
+/// The rules of files from before the rules were stored in them.
+priv fn legacy_rules() -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for n in ["r", "red"] { add_rules(mut out, n, .Lossy, 1, true) }
+    for n in ["g", "grn", "green"] { add_rules(mut out, n, .Lossy, 2, true) }
+    for n in ["b", "blu", "blue"] { add_rules(mut out, n, .Lossy, 3, true) }
+    for n in ["y", "by", "ry"] { add_rules(mut out, n, .Lossy, 0, true) }
+    add_rules(mut out, "a", .Rle, 0, true)
+    out
+}
+
+priv fn rule_fits(r: Rule, suffix: str, kind: PixelType) -> bool {
+    r.kind == kind && (if r.any_case { same_word(r.suffix, suffix) } else { r.suffix == suffix })
+}
+
+/// What happens to each channel, and the sets of red, green and blue that are packed together.
+struct Classes { schemes: Vec<Scheme>, sets: Vec<[u64; 3]> }
+
+priv fn classify(l: Layout, rules: Vec<Rule>) -> Classes {
+    let out = Classes { schemes: [], sets: [] }
+    let prefixes: Vec<str> = []
+    let found: Vec<[u64; 3]> = []
+    let none = std.u64.MAX
+    for c in 0..l.channels.len() {
+        let name: view str = l.channels[c].name
+        let cut = token_start(name, name.len())
+        let prefix = name[..cut].clone()
+        let suffix = name[cut..].clone()
+        let at = prefixes.len()
+        for i in 0..prefixes.len() { if prefixes[i] == prefix { at = i } }
+        if at == prefixes.len() {
+            prefixes.push(move prefix)
+            found.push([none, none, none])
+        }
+        let scheme: Scheme = .Zip
+        for r in rules {
+            if !rule_fits(r, suffix, l.channels[c].kind) { continue }
+            scheme = r.scheme
+            if r.csc > 0 { found[at][r.csc - 1] = c }
+        }
+        out.schemes.push(scheme)
+    }
+    for s in found {
+        if s[0] == none || s[1] == none || s[2] == none { continue }
+        let xs = l.channels[s[0]].xs
+        let ys = l.channels[s[0]].ys
+        if l.channels[s[1]].xs == xs && l.channels[s[2]].xs == xs && l.channels[s[1]].ys == ys && l.channels[s[2]].ys == ys {
+            out.sets.push(s)
+        }
+    }
+    out
+}
+
+/// The groups of lossy channels in the order they are packed: the sets, then the others one by one.
+priv fn lossy_groups(k: Classes) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let done: Vec<bool> = Vec.filled(k.schemes.len(), false)
+    for s in k.sets {
+        out.push([s[0], s[1], s[2]])
+        for c in s { done[c] = true }
+    }
+    for c in 0..k.schemes.len() { if k.schemes[c] is .Lossy && !done[c] { out.push([c]) } }
+    out
+}
+
+priv fn read_rules(d: [u8]) -> Option<Vec<Rule>> {
+    let out: Vec<Rule> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = at
+        while end < d.len() && d[end] != 0 { end += 1 }
+        if end - at > 128 || d.len() - end < 3 { return .None }
+        let v = d[end + 1]
+        let kind = d[end + 2]
+        let csc = (v >> 4).to_u64()
+        let scheme = (v >> 2 & 3).to_u64()
+        if csc > 3 || scheme > 2 || kind > 2 { return .None }
+        out.push(Rule {
+            suffix: text_of(d[at..end]),
+            scheme: if scheme == 1 { Scheme.Lossy } else if scheme == 2 { Scheme.Rle } else { Scheme.Zip },
+            kind: std.arena.Ordinal.of(kind.to_u64()),
+            csc,
+            any_case: v & 1 != 0,
+        })
+        at = end + 3
+    }
+    .Some(move out)
+}
+
+priv fn write_rules(l: Layout, rules: Vec<Rule>, mut out: Vec<u8>) {
+    let start = out.len()
+    out.push_u16_le(0)
+    for r in rules {
+        let used = false
+        for c in l.channels {
+            let cut = token_start(c.name, c.name.len())
+            let suffix = c.name[cut..].clone()
+            if rule_fits(r, suffix, c.kind) { used = true }
+        }
+        if !used { continue }
+        out.push_bytes(r.suffix)
+        out.push(0)
+        let scheme: u8 = if r.scheme is .Lossy { 1 } else if r.scheme is .Rle { 2 } else { 0 }
+        out.push(r.csc.to_u8() << 4 | scheme << 2 | (if r.any_case { 1 } else { 0 }))
+        out.push(std.arena.Ordinal.index(r.kind).to_u8())
+    }
+    out.put_u16_le(start, (out.len() - start).to_u16())
+}
+
+/// Reads one block of coefficients behind its first, which the caller has put there. Answers where
+/// the next block starts and the last place that is not zero.
+@inline(always)
+priv fn read_block(ac: [u16], from: u64, mut block: [u16]) -> Option<(u64, u64)> {
+    let at = from
+    let i: u64 = 1
+    let last: u64 = 0
+    while i < 64 {
+        if at >= ac.len() { return .None }
+        let v = ac[at]
+        at += 1
+        if v & 0xff00 == 0xff00 {
+            let n = (v & 0xff).to_u64()
+            i += if n == 0 { 64 } else { n }
+        } else {
+            last = i
+            block[i] = v
+            i += 1
+        }
+    }
+    .Some((at, last))
+}
+
+/// Coefficients in the first `rows` rows only, when the last one in zigzag order is at `last`.
+@inline(always)
+priv fn rows_up_to(last: u64) -> u64 {
+    if last < 2 {
+        1
+    } else if last < 3 {
+        2
+    } else if last < 9 {
+        3
+    } else if last < 10 {
+        4
+    } else if last < 20 {
+        5
+    } else if last < 21 {
+        6
+    } else if last < 35 {
+        7
+    } else {
+        8
+    }
+}
+
+/// Decodes the channels of `group` into `out`. Answers how much of `ac` and `dc` that took.
+priv fn lossy_decode(l: Layout, areas: Vec<Area>, group: [u64], ac: [u16], dc: [u16], mut out: Vec<u16>) -> Option<(u64, u64)> {
+    let n = group.len()
+    let w = areas[group[0]].w
+    let h = areas[group[0]].h
+    let bx = (w + 7) / 8
+    let by = (h + 7) / 8
+    if n * bx * by > dc.len() { return .None }
+    let planes: [[f32; 64]; 3] = [[0.0; 64]; 3]
+    let ac_at: u64 = 0
+    for y in 0..by {
+        let rows = std.num.min(8, h - y * 8)
+        for x in 0..bx {
+            let columns = std.num.min(8, w - x * 8)
+            for c in 0..n {
+                let block: [u16; 64] = [0; 64]
+                block[0] = dc[c * bx * by + y * bx + x]
+                let .Some((next, last)) = read_block(ac, ac_at, mut block) else { return .None }
+                ac_at = next
+                if last == 0 {
+                    planes[c] = [float_of(block[0]) * DCT_A * DCT_A; 64]
+                } else {
+                    let sorted: [u16; 64] = [0; 64]
+                    for i in 0..64u64 { sorted[i] = block[ZIGZAG[i].to_u64()] }
+                    let to: [f32; 64] = [0.0; 64]
+                    for r in 0..8u64 { std.simd.f32x8.store_slice(floats8(sorted, r * 8), mut to, r * 8) }
+                    inverse_dct(mut to, rows_up_to(last))
+                    planes[c] = to
+                }
+            }
+            for r in 0..rows {
+                let v: [simd<f32, 8>; 3] = [v8(0.0); 3]
+                for c in 0..n { v[c] = row8(planes[c], r) }
+                if n == 3 {
+                    let a = v[0]
+                    let b = v[1]
+                    let c = v[2]
+                    v[0] = add8(a, mul8(1.5747, c))
+                    v[1] = add8(add8(mul8(-0.1873, b), a), mul8(-0.4682, c))
+                    v[2] = add8(mul8(1.8556, b), a)
+                }
+                for c in 0..n {
+                    let area = areas[group[c]]
+                    let linear = l.channels[group[c]].linear && n == 1
+                    let line = area.at + ((y * 8 + r) * w + x * 8) * area.words
+                    let halves = halves8(v[c])
+                    if !linear { for i in 0..8u64 { halves[i] = l.dwa_linear[halves[i].to_u64()] } }
+                    if area.words == 1 {
+                        let to = out.slice_mut(line, line + columns)
+                        for i in 0..columns { to[i] = halves[i] }
+                    } else {
+                        let to = out.slice_mut(line, line + 2 * columns)
+                        for i in 0..columns {
+                            let bits = float_of(halves[i]).to_bits()
+                            to[2 * i] = bits.to_u16()
+                            to[2 * i + 1] = (bits >> 16).to_u16()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some((ac_at, n * bx * by))
+}
+
+/// Halves out of a deflated stream of exactly `count`.
+priv fn words_of(d: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(d.len() / 2, 0)
+    let n = out.len()
+    Stored.read_samples(d, 0, mut out, 0, n)
+    out
+}
+
+priv fn dwa_decode(l: Layout, p: Place, src: [u8], want: u64) -> Option<Vec<u8>> {
+    if src.len() < DWA_HEAD { return .None }
+    let head: [u64; 11] = [0; 11]
+    for i in 0..11u64 {
+        head[i] = std.bytes.load_u64_le(src, i * 8)
+        if head[i] > 1 << 40 { return .None }
+    }
+    let version = head[0]
+    let zip_raw = head[1]
+    let zip_size = head[2]
+    let ac_size = head[3]
+    let dc_size = head[4]
+    let rle_size = head[5]
+    let rle_packed = head[6]
+    let rle_raw = head[7]
+    let ac_count = head[8]
+    let dc_count = head[9]
+    let ac_kind = head[10]
+    if version > 2 { return .None }
+    let at = DWA_HEAD
+    let rules = legacy_rules()
+    if version == 2 {
+        if src.len() < at + 2 { return .None }
+        let n = std.bytes.load_u16_le(src, at).to_u64()
+        if n < 2 || n > src.len() - at { return .None }
+        let .Some(own) = read_rules(src[at + 2..at + n]) else { return .None }
+        rules = move own
+        at += n
+    }
+    if zip_size + ac_size + dc_size + rle_size > src.len() - at { return .None }
+    let zip_src: [u8] = src[at..at + zip_size]
+    let ac_src: [u8] = src[at + zip_size..at + zip_size + ac_size]
+    let dc_src: [u8] = src[at + zip_size + ac_size..at + zip_size + ac_size + dc_size]
+    let rle_src: [u8] = src[at + zip_size + ac_size + dc_size..at + zip_size + ac_size + dc_size + rle_size]
+
+    let areas = areas_of(l, p)
+    let classes = classify(l, rules)
+    let zip_want: u64 = 0
+    let rle_want: u64 = 0
+    let blocks: u64 = 0
+    for c in 0..areas.len() {
+        let a = areas[c]
+        let bytes = a.w * a.h * a.words * 2
+        match classes.schemes[c] {
+            .Zip => zip_want += bytes,
+            .Rle => rle_want += bytes,
+            .Lossy => blocks += ((a.w + 7) / 8) * ((a.h + 7) / 8),
+        }
+    }
+    // A set is only one when all of its channels are packed with loss.
+    for s in classes.sets { for c in s { if !(classes.schemes[c] is .Lossy) { return .None } } }
+    if zip_raw != zip_want || rle_raw != rle_want || dc_count < blocks || dc_count > blocks * 2 + 64 || ac_count > blocks * 63 {
+        return .None
+    }
+
+    let ac: Vec<u16> = []
+    if ac_count > 0 {
+        if ac_kind == 0 {
+            let .Some(v) = huffman_decode(ac_src, ac_count) else { return .None }
+            ac = move v
+        } else if ac_kind == 1 {
+            let .Some(v) = inflate(ac_src, ac_count * 2) else { return .None }
+            if v.len() != ac_count * 2 { return .None }
+            ac = words_of(v)
+        } else {
+            return .None
+        }
+    }
+    let dc: Vec<u16> = []
+    if dc_count > 0 {
+        let .Some(v) = inflate(dc_src, dc_count * 2) else { return .None }
+        if v.len() != dc_count * 2 { return .None }
+        dc = words_of(unpredict(mut v))
+    }
+    let zipped: Vec<u8> = []
+    if zip_want > 0 {
+        let .Some(v) = inflate(zip_src, zip_want) else { return .None }
+        if v.len() != zip_want { return .None }
+        zipped = move v
+    }
+    let runs: Vec<u8> = []
+    if rle_want > 0 {
+        let .Some(v) = inflate(rle_src, rle_packed) else { return .None }
+        if v.len() != rle_packed { return .None }
+        let .Some(r) = rle_unpack(v, rle_want) else { return .None }
+        runs = move r
+    }
+
+    let out: Vec<u16> = Vec.filled(want / 2, 0)
+    let ac_at: u64 = 0
+    let dc_at: u64 = 0
+    for g in lossy_groups(classes) {
+        if areas[g[0]].w == 0 || areas[g[0]].h == 0 { continue }
+        let .Some((a, d)) = lossy_decode(l, areas, g, ac.view_of()[ac_at..], dc.view_of()[dc_at..], mut out) else { return .None }
+        ac_at += a
+        dc_at += d
+    }
+    let zip_at: u64 = 0
+    let rle_at: u64 = 0
+    for c in 0..areas.len() {
+        let a = areas[c]
+        let n = a.w * a.h
+        if classes.schemes[c] is .Zip {
+            Stored.read_samples(zipped, zip_at, mut out, a.at, n * a.words)
+            zip_at += n * a.words * 2
+        }
+        if classes.schemes[c] is .Rle {
+            for k in 0..a.words {
+                let low = rle_at + 2 * k * n
+                for i in 0..n { out[a.at + i * a.words + k] = runs[low + i].to_u16() | runs[low + n + i].to_u16() << 8 }
+            }
+            rle_at += n * a.words * 2
+        }
+    }
+    .Some(join_channels(l, p, areas, out))
+}
+
+const JPEG_Y: [u8; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+]
+const JPEG_C: [u8; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+]
+
+/// The error each coefficient may have: for brightness, then for the two colour differences.
+priv fn tolerances(level: f32) -> [f32; 128] {
+    let base = std.f32.max(level / 100000.0, 0.0)
+    let out: [f32; 128] = [0.0; 128]
+    for i in 0..64u64 {
+        out[i] = base * JPEG_Y[i].to_f32() / 10.0
+        out[64 + i] = base * JPEG_C[i].to_f32() / 17.0
+    }
+    out
+}
+
+/// The row or column to read for `i`, mirrored beyond the edge.
+@inline(always)
+priv fn mirrored(i: u64, n: u64) -> u64 {
+    if i < n { return i }
+    let back = i - (n - 1)
+    if back > n { n - 1 } else { n - back }
+}
+
+/// Appends the coefficients behind the first of a block, with runs of zeros as `0xff00 | length` and
+/// `0xff00` for zeros up to the end.
+priv fn write_block(block: [u16], mut ac: Vec<u16>) {
+    let i: u64 = 1
+    while i < 64 {
+        if block[i] != 0 {
+            ac.push(block[i])
+            i += 1
+            continue
+        }
+        let n: u64 = 1
+        while i + n < 64 && block[i + n] == 0 { n += 1 }
+        ac.push(if n == 1 { 0 } else if i + n == 64 { 0xff00 } else { 0xff00 | n.to_u16() })
+        i += n
+    }
+}
+
+/// A sample as the half that DWA works on, inside the range of halves.
+@inline(always)
+priv fn lossy_sample(d: Vec<u16>, a: Area, i: u64) -> u16 {
+    if a.words == 1 { return d[a.at + i] }
+    let v = std.f32.from_bits(d[a.at + 2 * i].to_u32() | d[a.at + 2 * i + 1].to_u32() << 16)
+    if v > 65504.0 { v = 65504.0 } else if v < -65504.0 { v = -65504.0 }
+    half_of(v)
+}
+
+priv fn lossy_encode(l: Layout, areas: Vec<Area>, group: [u64], d: Vec<u16>, most: [f32; 128], mut ac: Vec<u16>, mut dc: Vec<u16>) {
+    let n = group.len()
+    let w = areas[group[0]].w
+    let h = areas[group[0]].h
+    let bx = (w + 7) / 8
+    let by = (h + 7) / 8
+    let half_most: [u32; 128] = [0; 128]
+    for i in 0..128u64 { half_most[i] = half_of(most[i]).to_u32() }
+    let dc_from = dc.len()
+    for _ in 0..n * bx * by { dc.push(0) }
+    let data: [f32; 192] = [0.0; 192]
+    for y in 0..by {
+        for x in 0..bx {
+            for c in 0..n {
+                let area = areas[group[c]]
+                let linear = l.channels[group[c]].linear && n == 1
+                for r in 0..8u64 {
+                    let line = mirrored(y * 8 + r, h) * w
+                    for i in 0..8u64 {
+                        let v = lossy_sample(d, area, line + mirrored(x * 8 + i, w))
+                        data[c * 64 + r * 8 + i] = float_of(if linear { v } else { l.dwa_nonlinear[v.to_u64()] })
+                    }
+                }
+            }
+            if n == 3 {
+                for i in 0..64u64 {
+                    let r = data[i]
+                    let g = data[64 + i]
+                    let b = data[128 + i]
+                    data[i] = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    data[64 + i] = -0.1146 * r - 0.3854 * g + 0.5 * b
+                    data[128 + i] = 0.5 * r - 0.4542 * g - 0.0458 * b
+                }
+            }
+            for c in 0..n {
+                let block: [f32; 64] = [0.0; 64]
+                for i in 0..64u64 { block[i] = data[c * 64 + i] }
+                forward_dct(mut block)
+                let packed: [u16; 64] = [0; 64]
+                let table: u64 = if c == 0 { 0 } else { 64 }
+                for i in 0..64u64 { packed[ZIGZAG[i].to_u64()] = quantize(half_of(block[i]), half_most[table + i], most[table + i]) }
+                dc[dc_from + c * bx * by + y * bx + x] = packed[0]
+                write_block(packed, mut ac)
+            }
+        }
+    }
+}
+
+priv fn bytes_of(d: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(d.len() * 2, 0)
+    Stored.append_samples(d, 0, d.len(), mut out, 0)
+    out
+}
+
+priv fn dwa_encode(l: Layout, p: Place, src: [u8], options: EncodeOptions) -> Vec<u8> {
+    let areas = areas_of(l, p)
+    let d = split_channels(l, p, areas, src)
+    let rules = default_rules()
+    let classes = classify(l, rules)
+    let ac: Vec<u16> = []
+    let dc: Vec<u16> = []
+    let most = tolerances(options.dwa_level)
+    for g in lossy_groups(classes) {
+        if areas[g[0]].w > 0 && areas[g[0]].h > 0 { lossy_encode(l, areas, g, d, most, mut ac, mut dc) }
+    }
+    let zipped: Vec<u8> = []
+    let raw: Vec<u8> = []
+    for c in 0..areas.len() {
+        let a = areas[c]
+        let n = a.w * a.h
+        if classes.schemes[c] is .Zip { zipped.push_bytes(bytes_of(d.view_of()[a.at..a.at + n * a.words])) }
+        if classes.schemes[c] is .Rle {
+            for k in 0..a.words {
+                for i in 0..n { raw.push(d[a.at + i * a.words + k].to_u8()) }
+                for i in 0..n { raw.push((d[a.at + i * a.words + k] >> 8).to_u8()) }
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.filled(DWA_HEAD, 0)
+    let deflate_ac = l.tiled && l.compression is .Dwaa
+    out.put_u64_le(0, 2)
+    out.put_u64_le(8, zipped.len())
+    out.put_u64_le(56, raw.len())
+    out.put_u64_le(64, ac.len())
+    out.put_u64_le(72, dc.len())
+    out.put_u64_le(80, if deflate_ac { 1 } else { 0 })
+    write_rules(l, rules, mut out)
+    if !zipped.is_empty() { append_part(mut out, 16, std.compress.deflate.deflate_zlib_level(zipped, 9)) }
+    if !ac.is_empty() {
+        append_part(mut out, 24, if deflate_ac { std.compress.deflate.deflate_zlib_level(bytes_of(ac), 9) } else { huffman_encode(ac) })
+    }
+    if !dc.is_empty() { append_part(mut out, 32, zip_encode(bytes_of(dc), options.zip_level)) }
+    if !raw.is_empty() {
+        let runs = rle_pack(raw)
+        out.put_u64_le(48, runs.len())
+        append_part(mut out, 40, std.compress.deflate.deflate_zlib_level(runs, 9))
+    }
+    out
+}
+
+/// Appends `part` and notes its size at `slot` of the head.
+priv fn append_part(mut out: Vec<u8>, slot: u64, part: Vec<u8>) {
+    out.put_u64_le(slot, part.len())
+    out.push_bytes(part)
+}
