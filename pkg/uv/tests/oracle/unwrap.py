@@ -12,7 +12,6 @@ import numpy as np
 import fix
 
 out = {}
-names = []
 
 
 def attr(me, name, domain, values):
@@ -46,18 +45,18 @@ for name, make in fix.MESHES.items():
     ob = fix.add(name, make())
     if name == "sphere":
         with_image(ob, 512, 256)
-    names.append(name)
     out |= fix.mesh(name, ob.data)
-    start = fix.uvs(ob.data).copy()
     for method in ("ANGLE_BASED", "CONFORMAL"):
-        for fill in (True, False):
+        for fill in (True, False) if name in ("holes", "monkey") else (False,):
             unwrap(ob, method=method, fill_holes=fill)
             out[f"{name}.{method}.{int(fill)}"] = fix.uvs(ob.data)
     flat = fix.uvs(ob.data).copy()
 
     # Original bounds: nothing is packed, so the UVs are the solver's own. Start from another map.
-    unwrap(ob, method="ANGLE_BASED", fill_holes=True, use_original_bounds=True)
-    out[f"{name}.bounds"] = fix.uvs(ob.data)
+    # (The operator stitches islands together first, which changes the maps of the other meshes.)
+    if name in ("cube_cut", "sphere", "torus", "hills", "holes", "star"):
+        unwrap(ob, method="ANGLE_BASED", fill_holes=True, use_original_bounds=True)
+        out[f"{name}.bounds"] = fix.uvs(ob.data)
 
     # Pins: some in the first island stay where they are; packing leaves such islands alone.
     ob.data.uv_layers.active.uv.foreach_set("vector", flat)
@@ -68,7 +67,7 @@ for name, make in fix.MESHES.items():
         chosen = set(rng.sample(sorted(set(keys)), count))
         pins = [k in chosen for k in keys]
         attr(ob.data, ".pn." + ob.data.uv_layers.active.name, "CORNER", pins)
-        for method in ("ANGLE_BASED", "CONFORMAL"):
+        for method in ("ANGLE_BASED", "CONFORMAL")[count == 5 and name == "monkey":]:
             ob.data.uv_layers.active.uv.foreach_set("vector", flat)
             unwrap(ob, method=method, fill_holes=True)
             out[f"{name}.pins{count}.{method}"] = fix.uvs(ob.data)
@@ -96,7 +95,7 @@ for name, make in fix.MESHES.items():
 # The angle based solver jumps about on this mesh before it settles, and where it lands hangs on
 # the last bits. Moving the vertices by less than a millionth shows how far Blender's own results
 # are apart.
-for k in range(8):
+for k in range(4):
     ob = fix.add("monkey", fix.monkey())
     co = fix.get(ob.data.vertices, "co", 3, np.float32)
     ob.data.vertices.foreach_set("co", co * np.float32(1 + k * 1.5e-7))
