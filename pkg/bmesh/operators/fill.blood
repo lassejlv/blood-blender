@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/tools/bmesh_edgenet.cc and, from operators/, bmo_edgenet.cc,
+// bmo_fill_attribute.cc, bmo_fill_edgeloop.cc, bmo_fill_holes.cc, bmo_create.cc, the triangle fill
+// of bmo_triangulate.cc, bmo_dissolve_faces_exec and bmo_recalc_face_normals_exec.
+
+namespace bmesh
+
+// Edge nets: faces in the holes of a net of edges.
+
+/// What the search knows of a vertex. One side of it has `pass`, the other `-pass`.
+@derive(Copy)
+struct NetVert { prev: Vert = Vert.NIL, pass: i64 = 0, face: Face = Face.NIL, mixed: bool = false }
+
+struct Net { v: Vec<NetVert>, pass: i64 }
+
+/// A path around a hole and how many steps it took to find.
+struct NetPath { verts: Vec<Vert>, cost: u64 }
+
+/// Whether an edge can take one more face.
+fn net_open(bm: BMesh, e: Edge) -> bool { e.has(bm, TAG) && (e.l(bm).is_nil() || e.l(bm).radial_next(bm) == e.l(bm)) }
+
+fn net_face(bm: BMesh, e: Edge) -> Face { if e.l(bm).is_nil() { Face.NIL } else { e.l(bm).f(bm) } }
+
+/// From a vertex back to where its side of the search began.
+fn Net.back(net: Net, from: Vert, mut out: Vec<Vert>) {
+    let pass = net.v[from.at()].pass
+    let v = from
+    while true {
+        out.push(v)
+        v = net.v[v.at()].prev
+        if net.v[v.at()].pass != pass { break }
+    }
+}
+
+/// Walks on from a vertex, and answers the edge where the two sides meet.
+fn Net.step(mut net: Net, bm: BMesh, from: Vert, mut next: Vec<Vert>) -> Edge {
+    let v = from
+    while true {
+        let (seen, added) = (0u32, 0u32)
+        let here = net.v[v.at()]
+        for e in v.edges(bm) {
+            let w = e.other_vert(bm, v)
+            if w == here.prev { continue }
+            seen += 1
+            if !net_open(bm, e) { continue }
+            let there = net.v[w.at()]
+            if here.pass == -there.pass {
+                if here.mixed || there.mixed {
+                    let all: Vec<Vert> = []
+                    net.back(v, mut all)
+                    net.back(w, mut all)
+                    if !bm.face_exists_overlap_subset(all) { return e }
+                }
+            } else if here.pass != there.pass {
+                let f = net_face(bm, e)
+                net.v[w.at()] = NetVert { prev: v, pass: here.pass, face: f, mixed: here.mixed || f.is_nil() || f != here.face }
+                next.push(w)
+                added += 1
+            }
+        }
+        if added != 1 || seen != 1 { return Edge.NIL }
+        let .Some(only) = next.try_pop() else { return Edge.NIL }
+        v = only
+    }
+    Edge.NIL
+}
+
+/// The shortest way around from one end of an edge to the other, in fewer steps than `most`.
+fn Net.path(mut net: Net, mut bm: BMesh, e: Edge, most: u64) -> Option<NetPath> {
+    let (a, b) = (e.v1(bm), e.v2(bm))
+    let f = net_face(bm, e)
+    let pass = net.pass
+    net.pass += 1
+    net.v[a.at()] = NetVert { prev: b, pass, face: f, mixed: f.is_nil() }
+    net.v[b.at()] = NetVert { prev: a, pass: -pass, face: f, mixed: f.is_nil() }
+    let now: Vec<Vert> = [a, b]
+    let cost: u64 = 0
+    while true {
+        if cost >= most { return .None }
+        let next: Vec<Vert> = []
+        let found = false
+        while now.try_pop() is .Some(v) {
+            let before = next.len()
+            let met = net.step(bm, v, mut next)
+            if !met.is_nil() {
+                let verts: Vec<Vert> = []
+                net.back(met.v2(bm), mut verts)
+                verts.reverse()
+                net.back(met.v1(bm), mut verts)
+                return .Some(NetPath { verts, cost })
+            }
+            if next.len() > before { found = true }
+        }
+        if !found { break }
+        cost += 1
+        now = next
+    }
+    e.off(mut bm, TAG)
+    .None
+}
+
+/// The best way around that uses an edge, or one of those that its own way around uses.
+fn Net.best(mut net: Net, mut bm: BMesh, e: Edge) -> Option<NetPath> {
+    let .Some(best) = net.path(mut bm, e, 0xffff_ffff) else { return .None }
+    if best.cost < 1 { return .Some(best) }
+    let first = best.verts.clone()
+    let prev = first.len() - 1
+    for i in 0..first.len() {
+        let other = bm.edge_exists(first[i], first[prev])
+        prev = i
+        if other != e { if net.path(mut bm, other, best.cost) is .Some(p) { best = p } }
+    }
+    .Some(best)
+}
+
+/// Makes faces in the holes of the net that the edges with `TAG` form. The new ones get `TAG`.
+pub fn BMesh.edgenet(mut bm: BMesh) {
+    let net = Net { v: Vec.filled(bm.v.len(), NetVert {}), pass: 1 }
+    let edges = bm.edges()
+    let queue: Vec<Edge> = []
+    // An edge that is closed stays closed, so the search for the next one never starts over.
+    let at: u64 = 0
+    while true {
+        let e = Edge.NIL
+        while queue.try_pop() is .Some(x) { if net_open(bm, x) { e = x; break } }
+        if e.is_nil() {
+            while at < edges.len() && !net_open(bm, edges[at]) { at += 1 }
+            if at == edges.len() { break }
+            e = edges[at]
+        }
+        let .Some(path) = net.best(mut bm, e) else { continue }
+        let f = bm.face_create_verts(path.verts, Face.NIL)
+        for l in f.loops(bm) { if net_open(bm, l.e(bm)) { queue.push(l.e(bm)) } }
+        f.on(mut bm, TAG)
+    }
+}
+
+// What new faces take from the faces beside them.
+
+/// Gives faces the attributes of the faces around them, and turns them to face the same way.
+/// Answers those that have no face beside them to take after.
+pub fn BMesh.face_attribute_fill(mut bm: BMesh, faces: [Face], use_normals: bool, use_data: bool) -> Vec<Face> {
+    for f in bm.faces() { f.off(mut bm, TAG) }
+    for f in faces { f.on(mut bm, TAG) }
+    let now: Vec<Loop> = []
+    for f in bm.faces_with(TAG) {
+        for l in f.loops(bm) { for x in l.radials(bm) { if !x.f(bm).has(bm, TAG) { now.push(l); break } } }
+    }
+    while now.len() > 0 {
+        let next: Vec<Loop> = []
+        while now.try_pop() is .Some(l) {
+            let f = l.f(bm)
+            if !f.has(bm, TAG) { continue }
+            f.off(mut bm, TAG)
+            let x = l.next(bm)
+            while true {
+                for r in x.radials(bm) { if r.f(bm).has(bm, TAG) { next.push(r) } }
+                if x == l { break }
+                x = x.next(bm)
+            }
+            let other = l.radial_next(bm)
+            while other.f(bm).has(bm, TAG) { other = other.radial_next(bm) }
+            if use_data {
+                bm.face_attrs_copy(other.f(bm), f)
+                let from: Set<Loop> = Set.new()
+                for y in f.loops(bm) {
+                    let r = y.radial_next(bm)
+                    if !r.f(bm).has(bm, TAG) { from.insert(r); from.insert(r.next(bm)) }
+                }
+                bm.face_copy_shared_if(f) { y => from.contains(y) }
+            }
+            if use_normals && l.v(bm) == other.v(bm) { bm.face_normal_flip(f) }
+        }
+        now = next
+    }
+    bm.faces_with(TAG)
+}
+
+/// The face furthest out, and whether it faces inwards. `recalc_face_normals_find_index`.
+fn outermost(bm: BMesh, faces: [Face]) -> (u64, bool) {
+    let eps: f32 = 1.1920929e-07
+    let cent = math.Vec3.ZERO
+    let total: f32 = 0.0
+    let fac = 1.0 / faces.len().to_f32()
+    for f in faces {
+        let area = f.calc_area(bm)
+        cent = geom.madd3(cent, f.center_median_weighted(bm), fac * area)
+        total += area
+    }
+    if total != 0.0 { cent = geom.mul3(cent, 1.0 / total) }
+    let (far, along, across) = (eps, -3.4028235e38f32, -3.4028235e38f32)
+    let (out, flip) = (0u64, false)
+    for i in 0..faces.len() {
+        for l in faces[i].loops(bm) {
+            let co = l.co(bm)
+            let dir = geom.sub3(co, cent)
+            let dist = geom.dot3(dir, dir)
+            let further = dist > far
+            if !further && dist != far { continue }
+            dir = geom.mul3(dir, 1.0 / dist.sqrt())
+            let (to_next, n_len) = geom.normalize_len3(geom.sub3(l.next(bm).co(bm), co))
+            let (to_prev, p_len) = geom.normalize_len3(geom.sub3(l.prev(bm).co(bm), co))
+            if !(n_len > eps) || !(p_len > eps) { continue }
+            let edge_dot = std.f32.max(geom.dot3(dir, to_next), geom.dot3(dir, to_prev))
+            let steeper = edge_dot > along
+            if !further && !steeper && edge_dot != along { continue }
+            let (no, len) = geom.normalize_len3(geom.cross3(to_next, to_prev))
+            if !(len > eps) { continue }
+            if geom.dot3(no, faces[i].no(bm)) < 0.0 { no = geom.neg3(no) }
+            let d = geom.dot3(dir, no)
+            if further || steeper || geom.fabs(d) > across {
+                far = dist
+                along = edge_dot
+                across = geom.fabs(d)
+                out = i
+                flip = d < 0.0
+            }
+        }
+    }
+    (out, flip)
+}
+
+/// Turns faces so that those that hang together agree, and face outwards.
+pub fn BMesh.recalc_face_normals(mut bm: BMesh, faces: [Face]) {
+    let wanted: Vec<bool> = Vec.filled(bm.f.len(), false)
+    for f in faces { wanted[f.at()] = true }
+    let joins: Vec<bool> = Vec.filled(bm.l.len(), false)
+    for e in bm.edges() { if e.is_manifold(bm) { for l in e.loops(bm) { joins[l.at()] = true } } }
+    let groups = bm.calc_face_groups(0, EDGE) { l, _x => joins[l.at()] }
+    let seen: Vec<bool> = Vec.filled(bm.f.len(), false)
+    let flips: Vec<bool> = Vec.filled(bm.f.len(), false)
+    for group in groups {
+        let any = false
+        for f in group { if wanted[f.at()] { any = true; break } }
+        if !any { continue }
+        let (start, flip) = outermost(bm, group)
+        flips[group[start].at()] = flip
+        seen[group[start].at()] = true
+        let stack: Vec<Face> = [group[start]]
+        while stack.try_pop() is .Some(f) {
+            for l in f.loops(bm) {
+                let other = l.radial_next(bm)
+                if other == l || !joins[l.at()] || seen[other.f(bm).at()] { continue }
+                let g = other.f(bm)
+                seen[g.at()] = true
+                flips[g.at()] = (other.v(bm) == l.v(bm)) != flips[f.at()]
+                stack.push(g)
+            }
+        }
+        for f in group { if wanted[f.at()] && flips[f.at()] { bm.face_normal_flip(f) } }
+    }
+}
+
+// Fills.
+
+/// Fits new faces in with those around them.
+fn settle_faces(mut bm: BMesh, faces: [Face]) {
+    let lone = bm.face_attribute_fill(faces, true, true)
+    if lone.is_empty() { return }
+    for f in lone { bm.face_normal_update(f) }
+    bm.recalc_face_normals(lone)
+}
+
+fn tag_edges_only(mut bm: BMesh, edges: [Edge]) {
+    for e in bm.edges() { e.off(mut bm, TAG) }
+    for f in bm.faces() { f.off(mut bm, TAG) }
+    for e in edges { e.on(mut bm, TAG) }
+}
+
+/// Makes faces in the holes between edges. Answers the new faces.
+pub fn BMesh.edgenet_fill(mut bm: BMesh, edges: [Edge], mat_nr: i32, use_smooth: bool) -> Vec<Face> {
+    bm.push()
+    tag_edges_only(mut bm, edges)
+    bm.edgenet()
+    let out = bm.faces_with(TAG)
+    for f in out {
+        bm.f[f.at()].mat_nr = mat_nr
+        if use_smooth { f.on(mut bm, SMOOTH) }
+        bm.face_normal_update(f)
+    }
+    settle_faces(mut bm, out)
+    bm.pop(After.FLUSH)
+    out
+}
+
+/// Fills holes that have at most `sides` sides, or all with 0. Answers the new faces.
+pub fn BMesh.holes_fill(mut bm: BMesh, edges: [Edge], sides: u32) -> Vec<Face> {
+    bm.push()
+    tag_edges_only(mut bm, edges)
+    bm.edgenet()
+    if sides != 0 { for f in bm.faces_with(TAG) { if f.len(bm) > sides { bm.face_kill(f) } } }
+    let out = bm.faces_with(TAG)
+    settle_faces(mut bm, out)
+    bm.pop(After.FLUSH)
+    out
+}
+
+/// Makes a face in each ring of edges. All of the edges must belong to one.
+pub fn BMesh.edgeloop_fill(mut bm: BMesh, edges: [Edge], mat_nr: i32, use_smooth: bool) -> Vec<Face> {
+    bm.push()
+    let out: Vec<Face> = []
+    let verts: Vec<Vert> = []
+    for e in edges {
+        e.o_on(mut bm, 2)
+        for v in e.verts(bm) { if !v.o_has(bm, 1) { v.o_on(mut bm, 1); verts.push(v) } }
+    }
+    let rings = verts.len() == edges.len()
+    for v in verts { if flagged_count(bm, v, 2) != 2 { rings = false } }
+    if rings {
+        for start in verts {
+            if !start.o_has(bm, 1) { continue }
+            let ring: Vec<Vert> = []
+            let (v, last) = (start, Edge.NIL)
+            while true {
+                for e in v.edges(bm) { if e.o_has(bm, 2) && e != last { last = e; break } }
+                ring.push(v)
+                v.o_off(mut bm, 1)
+                v = last.other_vert(bm, v)
+                if v == start { break }
+            }
+            if !bm.face_exists(ring).is_nil() { continue }
+            let f = bm.face_create_ngon_verts(ring, Face.NIL, true, false)
+            bm.f[f.at()].mat_nr = mat_nr
+            if use_smooth { f.on(mut bm, SMOOTH) }
+            f.o_on(mut bm, 4)
+        }
+        out = bm.faces_flagged(4)
+    }
+    bm.pop(After.FLUSH)
+    out
+}
+
+fn flagged_count(bm: BMesh, v: Vert, f: u16) -> u32 {
+    let n: u32 = 0
+    for e in v.edges(bm) { if e.o_has(bm, f) { n += 1 } }
+    n
+}
+
+fn free_end(bm: BMesh, e: Edge, beside: Edge) -> Vert { if beside.has_vert(bm, e.v1(bm)) { e.v2(bm) } else { e.v1(bm) } }
+
+/// The two ends of a chain of edges.
+fn chain_ends(bm: BMesh, chain: [Edge]) -> (Vert, Vert) {
+    let n = chain.len()
+    if n == 1 { return (chain[0].v1(bm), chain[0].v2(bm)) }
+    (free_end(bm, chain[0], chain[1]), free_end(bm, chain[n - 1], chain[n - 2]))
+}
+
+/// Closes a chain of edges, or two chains to one ring. Answers the edges that takes.
+pub fn BMesh.edgenet_prepare(mut bm: BMesh, edges: [Edge]) -> Vec<Edge> {
+    bm.push()
+    for e in edges { e.o_on(mut bm, 1) }
+    let ok = true
+    for e in edges { for v in e.verts(bm) { if flagged_count(bm, v, 1) > 2 { ok = false } } }
+    if ok { close_chains(mut bm, edges) }
+    let out = bm.edges_flagged(4)
+    bm.pop(After {})
+    out
+}
+
+/// How well the two halves of a quad agree.
+fn flatness(bm: BMesh, a: Vert, b: Vert, c: Vert, d: Vert) -> f32 {
+    geom.dot3(geom.normal_tri_v3(a.co(bm), b.co(bm), c.co(bm)), geom.normal_tri_v3(a.co(bm), c.co(bm), d.co(bm)))
+}
+
+fn close_chains(mut bm: BMesh, edges: [Edge]) {
+    let chains: Vec<Vec<Edge>> = []
+    for start in edges {
+        if chains.len() == 2 { break }
+        if start.o_has(bm, 2) || flagged_count(bm, start.v1(bm), 1) != 1 && flagged_count(bm, start.v2(bm), 1) != 1 { continue }
+        let chain: Vec<Edge> = []
+        let e = start
+        while !e.is_nil() {
+            e.o_on(mut bm, 2)
+            chain.push(e)
+            let next = Edge.NIL
+            for v in e.verts(bm) {
+                for x in v.edges(bm) { if x.o_has(bm, 1) && !x.o_has(bm, 2) && x != e { next = x; break } }
+                if !next.is_nil() { break }
+            }
+            e = next
+        }
+        chains.push(move chain)
+    }
+    let open: Vec<Vec<Edge>> = []
+    for c in chains { if c.len() <= 2 || c[0].share_vert(bm, c[c.len() - 1]).is_nil() { open.push(c.clone()) } }
+    if open.len() == 2 {
+        let (v1, v2) = chain_ends(bm, open[0])
+        let (v3, v4) = chain_ends(bm, open[1])
+        if flatness(bm, v1, v2, v4, v3) < flatness(bm, v1, v2, v3, v4) { let v = v3; v3 = v4; v4 = v }
+        bm.edge_ensure(v1, v3, Edge.NIL).o_on(mut bm, 4)
+        bm.edge_ensure(v2, v4, Edge.NIL).o_on(mut bm, 4)
+    } else if open.len() == 1 && open[0].len() > 1 {
+        let (v1, v2) = chain_ends(bm, open[0])
+        bm.edge_ensure(v1, v2, Edge.NIL).o_on(mut bm, 4)
+    }
+}
+
+/// Joins faces that hang together over edges that only two of them use. Answers the new faces.
+/// Without the option to remove vertices that are left between two edges.
+pub fn BMesh.dissolve_faces(mut bm: BMesh, faces: [Face]) -> Vec<Face> {
+    bm.push()
+    for f in faces { f.o_on(mut bm, 1 | 8) }
+    let regions: Vec<Vec<Face>> = []
+    for start in faces {
+        if !start.o_has(bm, 8) { continue }
+        let found: Vec<Face> = [start]
+        let seen: Set<Face> = Set.new()
+        seen.insert(start)
+        let i: u64 = 0
+        while i < found.len() {
+            let f = found[i]
+            i += 1
+            for l in f.loops(bm) {
+                let users: u32 = 1
+                for x in l.radials(bm) { if x.f(bm).o_has(bm, 1) { users += 1 } }
+                if users != 2 { continue }
+                for x in l.radials(bm) { if x.f(bm).o_has(bm, 1) && x.f(bm) != f && seen.insert(x.f(bm)) { found.push(x.f(bm)); break } }
+            }
+        }
+        if found.len() < 2 { continue }
+        for f in found { f.o_off(mut bm, 8); f.o_on(mut bm, 2) }
+        regions.push(move found)
+    }
+    for group in regions {
+        let joined = bm.faces_join(group, true, true)
+        let f = joined.face
+        if f.is_nil() { for x in group { x.o_off(mut bm, 2) }; continue }
+        if !joined.double.is_nil() { bm.face_kill(f); f = joined.double }
+        f.o_off(mut bm, 2)
+        f.o_on(mut bm, 4)
+    }
+    if bm.faces_flagged(2).len() > 0 { bm.delete_flagged(2, .Faces) }
+    let out = bm.faces_flagged(4)
+    bm.pop(After.ALL)
+    out
+}
+
+/// Makes the edge or face that fits what is given, or joins the faces. Answers the new edges and
+/// faces.
+pub fn BMesh.contextual_create(mut bm: BMesh, g: Geom, mat_nr: i32, use_smooth: bool) -> Geom {
+    bm.push()
+    let out = create_fitting(mut bm, g, mat_nr, use_smooth)
+    bm.pop(After.ALL)
+    out
+}
+
+fn create_fitting(mut bm: BMesh, g: Geom, mat_nr: i32, use_smooth: bool) -> Geom {
+    bm.geom_o_on(g, 1)
+    let (totv, tote, totf) = (g.verts.len(), g.edges.len(), g.faces.len())
+    if totv == 2 && tote == 0 && totf == 0 { return Geom { edges: [bm.edge_ensure(g.verts[0], g.verts[1], Edge.NIL)] } }
+    // A chain of edges and one loose vertex: that vertex closes the chain.
+    if totf == 0 && totv >= 4 && totv == tote + 2 {
+        let (loose, ends): (Vec<Vert>, Vec<Vert>) = ([], [])
+        let ok = true
+        for v in g.verts {
+            match flagged_count(bm, v, 1) { 0 => loose.push(v), 1 => ends.push(v), 2 => {}, _ => { ok = false } }
+        }
+        if ok && loose.len() == 1 && ends.len() == 2 {
+            for v in ends { bm.edge_ensure(loose[0], v, Edge.NIL).o_on(mut bm, 1) }
+            tote += 2
+        }
+    }
+    if tote != 0 {
+        for e in bm.edgenet_prepare(bm.edges_flagged(1)) { e.o_on(mut bm, 1) }
+        let faces = bm.edgenet_fill(bm.edges_flagged(1), mat_nr, use_smooth)
+        if faces.len() > 0 { return Geom { faces } }
+    }
+    if totf != 0 {
+        let faces = bm.dissolve_faces(bm.faces_flagged(1))
+        if faces.len() > 0 { return Geom { faces } }
+    }
+    if tote > 2 {
+        let faces = bm.edgeloop_fill(bm.edges_flagged(1), 0, false)
+        if faces.len() > 0 { return Geom { faces } }
+    }
+    if totv <= 2 { return Geom {} }
+    let verts = g.verts.clone()
+    bm.verts_sort_radial_plane(mut verts)
+    let f = bm.face_exists(verts)
+    if f.is_nil() { f = bm.face_create_ngon_verts(verts, Face.NIL, true, true) }
+    if f.is_nil() { return Geom {} }
+    bm.f[f.at()].mat_nr = mat_nr
+    if use_smooth { f.on(mut bm, SMOOTH) }
+    bm.face_copy_shared(f)
+    Geom { faces: [f] }
+}
+
+/// The way a fill between edges should face when nothing says so.
+fn fill_normal(bm: BMesh, verts: [Vert]) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    let sides: Vec<(f32, math.Vec3)> = []
+    let known = false
+    for v in verts {
+        sum = geom.add3(sum, v.no(bm))
+        let pair = [e for e in v.edges(bm) if e.o_has(bm, 2)]
+        if pair.len() != 2 { sides.push((-1.0, math.Vec3.ZERO)); continue }
+        known = true
+        let a = geom.sub3(v.co(bm), pair[0].other_vert(bm, v).co(bm))
+        let b = geom.sub3(v.co(bm), pair[1].other_vert(bm, v).co(bm))
+        let no = geom.cross3(a, b)
+        sides.push((geom.dot3(no, no), if geom.dot3(a, a) > geom.dot3(b, b) { geom.neg3(no) } else { no }))
+    }
+    if !known { return sum }
+    sides.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let out = sides[0].1
+    for s in sides {
+        if s.0 == -1.0 { break }
+        out = geom.add3(out, if geom.dot3(out, s.1) < 0.0 { geom.neg3(s.1) } else { s.1 })
+    }
+    geom.normalize3(out)
+}
+
+/// What to do with the triangles of a fill.
+@derive(Copy, Eq, Show)
+pub enum TriangleFill {
+    Keep,
+    /// Turn edges between them to get better ones.
+    Beauty,
+    /// Join them to one face where they can be.
+    Dissolve,
+}
+
+/// Fills loops of edges with triangles, holes in them left open. A `normal` of zero means to work
+/// it out. Answers the new edges and faces.
+pub fn BMesh.triangle_fill(mut bm: BMesh, edges: [Edge], normal: math.Vec3, finish: TriangleFill) -> Geom {
+    bm.push()
+    let sf = geom.scanfill_begin()
+    let verts: Vec<Vert> = []
+    let at: Map<Vert, u32> = Map.new()
+    let wind = false
+    for e in edges {
+        e.o_on(mut bm, 2)
+        if e.is_boundary(bm) { wind = true }
+        let ends: [u32; 2] = [0, 0]
+        for i in 0..2 {
+            let v = if i == 0 { e.v1(bm) } else { e.v2(bm) }
+            if at.contains(v) { ends[i] = at.get(v) ?? 0; continue }
+            ends[i] = geom.scanfill_vert_add(mut sf, v.co(bm))
+            at.insert(v, ends[i])
+            verts.push(v)
+        }
+        let _ = geom.scanfill_edge_add(mut sf, ends[0], ends[1])
+    }
+    let no = normal
+    if no == math.Vec3.ZERO { no = fill_normal(bm, verts) } else { wind = false }
+    let (unit, len) = geom.normalize_len3(no)
+    if len == 0.0 { unit = math.Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+    let _ = geom.scanfill_calc_ex(mut sf, geom.SCANFILL_CALC_HOLES | geom.SCANFILL_CALC_POLYS | geom.SCANFILL_CALC_LOOSE, .Some(unit))
+    let tris: Vec<[Vert; 3]> = [[verts[t[0].to_u64()], verts[t[1].to_u64()], verts[t[2].to_u64()]] for t in sf.faces]
+    if wind {
+        let votes: i64 = 0
+        for t in tris {
+            for i in 0..3 {
+                let e = bm.edge_exists(t[i], t[(i + 2) % 3])
+                if !e.is_nil() && e.is_boundary(bm) && e.o_has(bm, 2) { votes += if e.l(bm).v(bm) == t[i] { 1 } else { -1 } }
+            }
+        }
+        if votes < 0 { for t in mut tris { t = [t[0], t[2], t[1]] } }
+    }
+    for t in tris {
+        let f = bm.face_exists(t)
+        if f.is_nil() { f = bm.face_create_verts(t, Face.NIL) }
+        f.o_on(mut bm, 1)
+        for e in f.edges(bm) { if !e.o_has(bm, 2) { e.o_on(mut bm, 1) } }
+    }
+    if finish == .Beauty {
+        let turned = bm.beautify_fill(bm.faces_flagged(1), [e for e in bm.edges() if !e.o_has(bm, 2)], Beautify {})
+        bm.geom_o_on(turned, 1)
+    }
+    if finish == .Dissolve { for e in bm.edges_flagged(1) { dissolve_filled(mut bm, e) } }
+    let out = bm.geom_flagged(EDGE | FACE, 1)
+    bm.pop(After.FLUSH)
+    out
+}
+
+/// Joins the two new faces at a new edge.
+fn dissolve_filled(mut bm: BMesh, e: Edge) {
+    let l = e.l(bm)
+    if l.is_nil() { bm.edge_kill(e); return }
+    let .Some((a, b)) = e.face_pair(bm) else { return }
+    if !a.o_has(bm, 1) || !b.o_has(bm, 1) { return }
+    let joined = bm.faces_join_pair(l, l.radial_next(bm), false, true)
+    if joined.face.is_nil() && joined.double.is_nil() { return }
+    if !joined.double.is_nil() { if !joined.face.is_nil() { bm.face_kill(joined.face) } } else { joined.face.o_on(mut bm, 1) }
+    bm.edge_kill(e)
+}

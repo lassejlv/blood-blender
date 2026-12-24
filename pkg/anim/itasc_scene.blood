@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! An iTaSC scene: one armature on a moving base, targets that move by themselves, and constraints
+//! between end effectors and targets. Each step closes the loops, asks the solver for joint speeds
+//! and integrates them, with as many substeps as the change needs.
+//! What the plugin never uses is left out: fixed objects, several armatures in one scene.
+//! Ported from intern/itasc `Scene.cpp`, `Cache.cpp`, `MovingFrame.cpp`, `CopyPose.cpp`,
+//! `Distance.cpp`, `ConstraintSet.cpp`, `UncontrolledObject.cpp`, `kdl/chainjnttojacsolver.cpp` and
+//! `kdl/chainfksolverpos_recursive.cpp`.
+namespace anim
+
+// The cache of simulation mode.
+
+/// A channel of the `Cache`: vectors by time in milliseconds, oldest first. Time 0 holds the start.
+priv struct ItascChannel {
+    on: bool = false,
+    has_start: bool = false,
+    width: u64 = 0,
+    start: Vec<f64> = [],
+    times: Vec<u32> = [],
+    values: Vec<f64> = [],
+}
+priv fn itasc_channel_new(width: u64) -> ItascChannel { ItascChannel { on: true, width } }
+
+/// `addCacheItem`: writing at a time drops everything after it.
+priv fn itasc_store(mut c: ItascChannel, time: u32, v: [f64]) {
+    if !c.on { return }
+    let keep = if time == 0 { 0 } else { itasc_before(c, time) }
+    c.times.truncate(keep)
+    c.values.truncate(keep * c.width)
+    if time == 0 {
+        c.has_start = true
+        c.start.clear()
+        for x in v { c.start.push(x) }
+        return
+    }
+    c.times.push(time)
+    for x in v { c.values.push(x) }
+}
+/// `addCacheVectorIfDifferent`: keeps what comes later when the values are what is there already.
+priv fn itasc_store_changed(mut c: ItascChannel, time: u32, v: [f64]) {
+    if !c.on { return }
+    if time == 0 {
+        itasc_store(mut c, 0, v)
+        return
+    }
+    let at = itasc_before(c, time)
+    if at < c.times.len() && c.times[at] == time {
+        let same = true
+        for i in 0..c.width { if ik_abs(v[i] - c.values[at * c.width + i]) > ITASC_EPSILON { same = false } }
+        if same {
+            for i in 0..c.width { c.values[at * c.width + i] = v[i] }
+            return
+        }
+    }
+    itasc_store(mut c, time, v)
+}
+/// How many items are older than `time`.
+priv fn itasc_before(c: ItascChannel, time: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = c.times.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.times[mid] < time { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+/// `getPreviousCacheItem`: the time of the last item before `time`, 0 for the start.
+priv fn itasc_previous(c: ItascChannel, time: u32) -> Option<u32> {
+    if time == 0 { return .None }
+    let n = itasc_before(c, time)
+    if n > 0 { return .Some(c.times[n - 1]) }
+    if c.has_start { .Some(0) } else { .None }
+}
+priv fn itasc_cached(c: ItascChannel, time: u32) -> [f64] {
+    if time == 0 { return c.start.view_of()[0..c.width] }
+    let at = itasc_before(c, time)
+    c.values.view_of()[at * c.width..(at + 1) * c.width]
+}
+/// `clearCacheFrom` time 1.
+priv fn itasc_forget(mut c: ItascChannel) {
+    c.times.clear()
+    c.values.clear()
+}
+
+/// `Timestamp`
+@derive(Copy)
+priv struct ItascTime {
+    step: f64,
+    cache_time: u32,
+    substep: bool = false,
+    reiterate: bool = false,
+    cache: bool = false,
+    interpolate: bool = false,
+}
+
+// Frames that move by themselves.
+
+/// `MovingFrame`
+priv struct ItascMover {
+    pose: ItascFrame,
+    next: ItascFrame,
+    velocity: ItascTwist = ItascTwist {},
+    updated: bool = true,
+    cache: ItascChannel = ItascChannel {},
+    cached_at: u32 = 0,
+}
+priv fn itasc_mover_new(f: ItascFrame, simulation: bool) -> ItascMover {
+    ItascMover { pose: f, next: f, cache: if simulation { itasc_channel_new(12) } else { ItascChannel {} } }
+}
+/// `popInternalFrame`: back to the pose before `time`. False when there is none.
+priv fn itasc_mover_pop(mut m: ItascMover, time: u32) -> bool {
+    if !m.cache.on { return true }
+    let .Some(t) = itasc_previous(m.cache, time) else { return false }
+    if t != m.cached_at {
+        let v = itasc_cached(m.cache, t)
+        let f = ItascFrame { p: [v[0], v[1], v[2]], m: [[v[3], v[6], v[9]], [v[4], v[7], v[10]], [v[5], v[8], v[11]]] }
+        m.pose = f
+        m.cached_at = t
+        m.updated = true
+    }
+    true
+}
+priv fn itasc_mover_push(mut m: ItascMover, time: ItascTime) {
+    if time.substep || !time.cache || !m.cache.on { return }
+    let p = m.pose.p
+    let r = m.pose.m
+    itasc_store_changed(mut m.cache, time.cache_time, [p[0], p[1], p[2], r[0][0], r[1][0], r[2][0], r[0][1], r[1][1], r[2][1], r[0][2], r[1][2], r[2][2]])
+    m.cached_at = time.cache_time
+}
+/// `updateCoordinates` once `next` is known and `itasc_mover_pop` gave `found`.
+priv fn itasc_mover_aim(mut m: ItascMover, time: ItascTime, found: bool) {
+    if found && time.interpolate {
+        m.velocity = itasc_diff(m.pose, m.next, time.step)
+    } else if !time.reiterate {
+        m.pose = m.next
+        m.velocity = ItascTwist {}
+        m.updated = true
+    }
+}
+/// `updateKinematics`
+priv fn itasc_mover_step(mut m: ItascMover, time: ItascTime) {
+    if time.interpolate {
+        if time.substep {
+            let v = ItascTwist { vel: itasc_tmul_v(m.pose.m, m.velocity.vel), rot: itasc_tmul_v(m.pose.m, m.velocity.rot) }
+            m.pose = itasc_integrate(m.pose, v, 1.0 / time.step)
+        } else {
+            m.pose = m.next
+        }
+    }
+    itasc_mover_push(mut m, time)
+    m.updated = false
+}
+/// How the world point under the origin moves with the frame, times the velocity of the frame, put
+/// through one row of the inverse Jacobian of a constraint.
+priv fn itasc_mover_effect(m: ItascMover, row: [f64], sign: f64, start: f64) -> f64 {
+    let p = m.pose.p
+    let v = m.velocity
+    let y = start
+    for i in 0..3u64 { y += row[i] * sign * v.vel[i] }
+    let c: [[f64; 3]; 3] = [[0.0, p[2], -p[1]], [-p[2], 0.0, p[0]], [p[1], -p[0], 0.0]]
+    for i in 0..3u64 {
+        let b: f64 = 0.0
+        for k in 0..3u64 { b += row[k] * (sign * c[i][k]) }
+        b += row[3 + i] * sign
+        y += b * v.rot[i]
+    }
+    y
+}
+/// The twist of the world caused by the frame, added to `t`.
+priv fn itasc_mover_twist(m: ItascMover, sign: f64) -> ItascTwist {
+    let p = m.pose.p
+    let r = m.velocity.rot
+    let v = m.velocity.vel
+    ItascTwist {
+        vel: ik_scale([v[0] - p[2] * r[1] + p[1] * r[2], v[1] + p[2] * r[0] - p[0] * r[2], v[2] - p[1] * r[0] + p[0] * r[1]], sign),
+        rot: ik_scale(r, sign),
+    }
+}
+
+// Constraints.
+
+/// A `CopyPose` or `Distance` constraint between an end effector and a target.
+priv struct ItascTask {
+    kind: IkConstraintType,
+    target: u64,
+    effector: u64,
+    /// The target comes first: the pose is measured in its axes.
+    from_target: bool,
+    /// Which of the six numbers of the relative pose are outputs, X Y Z and the rotation vector.
+    outputs: Vec<u64>,
+    /// First row in the problem.
+    row: u64,
+    alpha: [f64; 2] = [1.0, 1.0],
+    feedback: [f64; 2] = [20.0, 20.0],
+    max_error: f64,
+    /// Relative pose of the two ends.
+    pose: ItascFrame = ItascFrame {},
+    ydot: [f64; 6] = [0.0; 6],
+    chidot: [f64; 6] = [0.0; 6],
+    /// `Jf_inv`, column after column.
+    inverse: Vec<f64>,
+    /// How the constraint moves with each joint, in world axes.
+    jq: Vec<f64>,
+
+    /// The distance constraint sees the relative pose as six joints, and moves its goal.
+    chi: [f64; 6] = [0.0; 6],
+    yd: f64 = 0.0,
+    yddot: f64 = 0.0,
+    next_yd: f64 = 0.0,
+    cache: ItascChannel = ItascChannel {},
+    cached_at: u32 = 0,
+
+    jf: Vec<f64>,
+    sv: Vec<f64>,
+    vv: Vec<f64>,
+    room: Vec<f64>,
+}
+
+/// `Distance::computeChi`: turns around Z and X that aim Y along the pose, the distance, and the
+/// Euler angles left over.
+priv fn itasc_distance_chi(f: ItascFrame) -> [f64; 6] {
+    let dist = itasc_norm(f.p)
+    let alpha: f64 = 0.0
+    let gamma: f64 = 0.0
+    let basis = IK_UNIT3
+    if dist >= ITASC_EPSILON {
+        let axis = itasc_div(f.p, dist)
+        if ik_abs(axis[2]) > 1.0 - ITASC_EPSILON {
+            gamma = (if axis[2] < 0.0 { -1.0 } else { 1.0 }) * IK_PI / 2.0
+        } else {
+            alpha = -std.f64.atan2(axis[0], axis[1])
+            gamma = std.f64.atan2(axis[2], std.f64.sqrt(axis[0] * axis[0] + axis[1] * axis[1]))
+        }
+        basis = itasc_from_rpy(gamma, 0.0, alpha)
+    }
+    let r = itasc_to_rpy(ik_tmul(basis, f.m))
+    [alpha, gamma, dist, r[2], r[1], r[0]]
+}
+priv const ITASC_DISTANCE_JOINTS: [ItascJoint; 6] = [.RotZ, .RotX, .TransY, .RotZ, .RotY, .RotX]
+/// `Distance::updateJacobian`
+priv fn itasc_distance_update(mut t: ItascTask) {
+    let pose = ItascFrame {}
+    for i in 0..6u64 { pose = itasc_join(pose, itasc_joint_pose(ITASC_DISTANCE_JOINTS[i], t.chi, i)) }
+    let total = ItascFrame {}
+    for r in 0..6u64 {
+        let i = 5 - r
+        let local = itasc_joint_pose(ITASC_DISTANCE_JOINTS[i], t.chi, i)
+        total = itasc_join(local, total)
+        let w = itasc_joint_twist(ITASC_DISTANCE_JOINTS[i], 0)
+        w = itasc_ref_point(ItascTwist { vel: itasc_mul_v(local.m, w.vel), rot: itasc_mul_v(local.m, w.rot) }, local.p)
+        w = itasc_ref_point(w, ik_sub(total.p, local.p))
+        itasc_put_twist(mut t.jf, i, ItascTwist { vel: itasc_tmul_v(total.m, w.vel), rot: itasc_tmul_v(total.m, w.rot) })
+    }
+    for i in 0..6u64 {
+        let w = itasc_get_twist(t.jf, i)
+        itasc_put_twist(mut t.jf, i, itasc_ref_point(ItascTwist { vel: itasc_mul_v(total.m, w.vel), rot: itasc_mul_v(total.m, w.rot) }, ik_neg(pose.p)))
+    }
+    t.pose = pose
+}
+
+/// `initialise` with the relative pose of the ends.
+priv fn itasc_task_start(mut t: ItascTask, pose: ItascFrame) {
+    t.pose = pose
+    if t.kind == .Distance {
+        t.chi = itasc_distance_chi(pose)
+        itasc_distance_update(mut t)
+    }
+}
+/// `modelUpdate`: moves the constraint along, and closes the loop where it opened.
+priv fn itasc_task_follow(mut t: ItascTask, pose: ItascFrame, dt: f64) {
+    if t.kind == .CopyPose {
+        t.pose = pose
+        return
+    }
+    for i in 0..6u64 { t.chi[i] += t.chidot[i] * dt }
+    itasc_distance_update(mut t)
+    let d = itasc_join(itasc_invert(t.pose), pose)
+    let close = true
+    for i in 0..3u64 {
+        if !(ik_abs(d.p[i]) < ITASC_EPSILON) { close = false }
+        for k in 0..3u64 { if !(ik_abs(d.m[i][k] - IK_UNIT3[i][k]) < ITASC_EPSILON) { close = false } }
+    }
+    if !close { itasc_task_start(mut t, pose) }
+}
+priv fn itasc_task_push(mut t: ItascTask, time: u32) {
+    if !t.cache.on { return }
+    let c = t.chi
+    itasc_store(mut t.cache, time, [t.yd, t.yddot, c[0], c[1], c[2], c[3], c[4], c[5]])
+    t.cached_at = time
+}
+/// `popDist`
+priv fn itasc_task_pop(mut t: ItascTask, time: u32) -> bool {
+    if !t.cache.on { return true }
+    let .Some(at) = itasc_previous(t.cache, time) else { return false }
+    if at != t.cached_at {
+        let v = itasc_cached(t.cache, at)
+        let yd = v[0]
+        let yddot = v[1]
+        let chi: [f64; 6] = [v[2], v[3], v[4], v[5], v[6], v[7]]
+        t.yd = yd
+        t.yddot = yddot
+        t.chi = chi
+        t.cached_at = at
+        itasc_distance_update(mut t)
+    }
+    true
+}
+
+/// `updateControlOutput` with the callbacks of the plugin: weights and wanted speeds of the outputs.
+/// `distance_callback` flags its feedback in the wrong record, so a distance keeps the 20 it starts with.
+priv fn itasc_task_control(mut t: ItascTask, c: IkConstraint, feedback: f64, time: ItascTime) {
+    if t.kind == .Distance {
+        let found = time.substep || time.reiterate || itasc_task_pop(mut t, time.cache_time)
+        let y = t.chi[2]
+        let dist = c.distance.to_f64()
+        t.alpha[0] = 0.0
+        if c.enabled {
+            let on = match c.distance_mode {
+                .Inside => y > dist,
+                .Outside => y < dist,
+                .OnSurface => true,
+            }
+            if on { t.alpha[0] = c.weight.to_f64() }
+            if !time.substep {
+                let yd = ik_max(match c.distance_mode {
+                    .Inside => dist * 0.95,
+                    .Outside => dist * 1.05,
+                    .OnSurface => dist,
+                }, ITASC_EPSILON)
+                t.next_yd = yd
+                if time.step > 0.0 { t.yddot = (yd - t.yd) / time.step } else {
+                    t.yddot = 0.0
+                    t.yd = yd
+                }
+            }
+        }
+        if !found || !time.interpolate {
+            t.yd = t.next_yd
+            t.yddot = 0.0
+        }
+        let error = t.yd - t.chi[2]
+        if ik_abs(error) > t.max_error { error = if error < 0.0 { -t.max_error } else { t.max_error } }
+        t.ydot[0] = t.yddot + t.feedback[0] * error
+        return
+    }
+    if !time.reiterate && !time.substep {
+        if c.enabled {
+            t.alpha = [c.weight.to_f64(), c.orient_weight.to_f64()]
+            if feedback > ITASC_EPSILON { t.feedback = [feedback, feedback] }
+        } else {
+            t.alpha = [0.0, 0.0]
+        }
+    }
+    let y = itasc_diff(ItascFrame {}, t.pose, 1.0)
+    let length: f64 = 0.0
+    for o in t.outputs { if o < 3 { length += (0.0 - y.vel[o]) * (0.0 - y.vel[o]) } }
+    length = std.f64.sqrt(length)
+    let hold = if length > t.max_error { t.max_error / length } else { 1.0 }
+    for i in 0..t.outputs.len() {
+        let o = t.outputs[i]
+        t.ydot[i] = if o < 3 { t.feedback[0] * hold * (0.0 - y.vel[o]) } else { t.feedback[1] * (0.0 - y.rot[o - 3]) }
+    }
+}
+
+/// The inverse of the constraint's Jacobian, taken to world axes at `at`.
+priv fn itasc_task_invert(mut t: ItascTask, at: ItascFrame) {
+    let u: [f64; 36] = [0.0; 36]
+    for i in 0..6u64 {
+        let w = if t.kind == .Distance { itasc_get_twist(t.jf, i) }
+            else if i < 3 { ItascTwist { vel: IK_UNIT3[i] } } else { ItascTwist { rot: IK_UNIT3[i - 3] } }
+        itasc_put_twist(mut u, i, itasc_move_twist(at, w))
+    }
+    let _ = itasc_svd(mut u, mut t.sv, mut t.vv, mut t.room, 6, 6)
+    for i in 0..6u64 {
+        let f = if t.sv[i] < ITASC_EPSILON { 0.0 } else { 1.0 / t.sv[i] }
+        for k in 0..6u64 { u[i * 6 + k] *= f }
+    }
+    for c in 0..6u64 {
+        for r in 0..6u64 {
+            let x: f64 = 0.0
+            for k in 0..6u64 { x += t.vv[k * 6 + r] * u[k * 6 + c] }
+            t.inverse[c * 6 + r] = x
+        }
+    }
+}

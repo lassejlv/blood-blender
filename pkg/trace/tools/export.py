@@ -205,7 +205,7 @@ def camera(w, scene):
         s = F(cam.ortho_scale) / (ratio * F(2))
         aspect = [a * s for a in aspect]
         ratio = F(cam.ortho_scale) / F(2)
-    fov = F(2) * F(math.atan(F(0.5) * sensor / F(cam.lens) / ratio))
+    fov = F(2) * F(math.atan(F(0.5) * sensor * (F(1) / F(cam.lens)) * (F(1) / ratio)))
     shift = [F(cam.shift_x), F(cam.shift_y)]
     if cam.type == "PANO":
         plane = [shift[0], F(1) + shift[0], shift[1], F(1) + shift[1]]
@@ -547,11 +547,13 @@ def render():
         groups = {}
         for i, ch in enumerate(spec.channelnames):
             bits = ch.split(".")
-            groups.setdefault(bits[-2], {})[bits[-1]] = i
+            groups.setdefault(bits[-2], {})[bits[-1].upper()] = i
         for name, chans in groups.items():
             order = [c for c in "RGBA" if c in chans] if "R" in chans else [c for c in "XYZWUVA" if c in chans]
             if set(chans) == {"U", "V", "A"}:
                 order = ["U", "V", "A"]
+            if len(order) != len(chans):
+                raise ValueError(f"Unrecognized EXR channels: {name} {chans}")
             out[name] = np.ascontiguousarray(px[:, :, [chans[c] for c in order]], F)
         part += 1
     inp.close()
