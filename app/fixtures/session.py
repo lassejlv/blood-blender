@@ -78,7 +78,8 @@ async def session():
             await use("run", wrong=True, op="mesh.primitive_cube_add", args={"sizes": 3})
             await use("run", wrong=True, steps=[{"op": "mesh.primitive_plane_add"}, {"op": "data.set", "args": {"on": "Nobody", "values": {}}}])
             await use("read", wrong=True, on="Hat", paths="locatoin")
-            await use("look", wrong=True)
+            await use("look", wrong=True, on="Nobody")
+            await use("look", wrong=True, **{"from": "above"})
             assert "Plane" not in await use("scene")
 
 

@@ -103,6 +103,10 @@ def edit(n, cases, tolerance=NEAR, out='Mesh', props=None, menus=(), into='Mesh'
 edit('FlipFaces', [(g, {}) for g in RICHES] + [(RICH, {'Selection': some(3)}), (ALL, {'Selection': some(4)})])
 QUADS, NGONS = ('Beauty', 'Fixed', 'Fixed Alternate', 'Shortest Diagonal', 'Longest Diagonal'), ('Beauty', 'Clip')
 edit('Triangulate', [(g, {'Quad Method': q, 'N-gon Method': n}) for q in QUADS for n in NGONS for g in (RICH, RICH_CYL, RICH_CONCAVE)] + [(RICH, {'Selection': some(3)}), (RICH_FINS, {}), (ALL, {})], menus=('Quad Method', 'N-gon Method'))
+tops = {'VERTICES': ('POINT', 'EDGE'), 'EDGES': ('EDGE', 'FACE'), 'FACES': ('FACE', 'FACE')}
+pull = lambda m, g, **i: result(G + 'ExtrudeMesh', {'Mesh': g, **{k.replace('_', ' '): v for k, v in i.items()}}, {'mode': m}, store=[('Top', 'BOOLEAN', tops[m][0]), ('Side', 'BOOLEAN', tops[m][1])])
+AWAY = {'Offset': Field('FLOAT_VECTOR', 6), 'Offset_Scale': Field('FLOAT', 7)}
+check('extrude mesh', G + 'ExtrudeMesh', [pull(m, g, **w, **k, **({'Selection': some(4, p)} if p else {})) for m, k in (('VERTICES', {}), ('EDGES', {}), ('FACES', {'Individual': True}), ('FACES', {'Individual': False})) for g, w, p in [(g, {'Offset_Scale': .3}, 0) for g in RICHES] + [(g, AWAY, .5) for g in RICHES] + [(RICH, AWAY, .1), (RICH_GRID, AWAY, .8), (SUZ, {}, -1)]] + [result(G + 'ExtrudeMesh', {'Mesh': g, 'Offset Scale': .3, 'Selection': some(4, .6)}, {'mode': m}) for m in tops for g in (ALL, CRV)], (2e-6, 2e-6))
 edit('SplitEdges', [(g, {}) for g in RICHES] + [(g, {'Selection': some(k, p)}) for g in RICHES for k, p in ((3, .5), (4, .2), (5, .8))] + [(ALL, {'Selection': some(6)})])
 edit('MergeByDistance', [(g, {'Distance': d, 'Mode': m}) for g in (RICH, RICH_FINS, RICH_CYL) for m in ('All', 'Connected') for d in (.05, .15, .6)] + [(RICH, {'Distance': .2, 'Mode': m, 'Selection': some(3)}) for m in ('All', 'Connected')] + [(ALL, {'Distance': .7}), (C.points('id_points', 40, 1, id={'type': 'INT', 'domain': 'point', 'data': C.ints(40, 0, 9)}, w={'type': 'FLOAT', 'domain': 'point', 'data': C.numbers(40)}), {'Distance': .4, 'Selection': some(5)})], out='Geometry', into='Geometry', menus=('Mode',))
 edit('DualMesh', [(g, {'Keep Boundaries': k}) for g in RICHES + (RICH_GRID, 'fixture:torus', ALL) for k in (False, True)], out='Dual Mesh')
@@ -147,5 +151,71 @@ mat = G + 'InputMaterial'
 check('material', mat, [table(pick, TWO, 'FACE', [('Selection', 'BOOLEAN')], {'Material': Field('MATERIAL', nodes=[node('m', mat, {'material': block(n)})], out=['m', 'Material'])}) for n in 'abd'])
 edit('SetMaterialIndex', [(g, {'Material Index': Field(I, 3, Min=-3, Max=9), **s}) for g in (RICH, CRV, PEN, ALL) for s in ({}, {'Selection': some(4)})] + [(RICH, {'Material Index': 2})], out='Geometry', into='Geometry')
 edit('SetShadeSmooth', [(g, {'Shade Smooth': v, **s}, {'domain': d}) for d in ('FACE', 'EDGE') for g in (SHARP_FACE, SHARP_EDGE) for v in (True, False, some(5)) for s in ({}, {'Selection': some(4)}, {'Selection': False})] + [(ALL, {'Shade Smooth': False}, {'domain': 'FACE'})], out='Geometry', into='Geometry')
+
+# --- sampling a surface --------------------------------------------------------------------------
+PLACES = C.points('places', 90, 1.4)
+def sampling(n, cases, tolerance, outs, count=90, menus=()):
+    check(n, G + n, [table(G + n, PLACES, 'POINT', [o if len(o) == 2 else (o[0], p.get('data_type', 'FLOAT')) for o in outs], i, p, count, menus) for i, p in cases], tolerance)
+IDS, WHERE = Field(I, 6, Min=0, Max=2), Field('FLOAT_VECTOR', 9, Min=[-1.5] * 3, Max=[1.5] * 3)
+PAIR = {'join': [RICH, C.points('few', 12, 1.2)]}
+sampling('Proximity', [({'Target': g, **i}, {'target_element': t}) for t in ('POINTS', 'EDGES', 'FACES') for g in (RICH, RICH_CYL, PAIR) for i in ({}, {'Group ID': IDS, 'Sample Group ID': Field(I, 7, Min=0, Max=3), 'Source Position': WHERE})], (2e-6, 2e-6), [('Position', 'FLOAT_VECTOR'), ('Distance', 'FLOAT'), ('Is Valid', 'BOOLEAN')])
+value = lambda t: Field(t, 11)
+sampling('SampleNearestSurface', [({'Mesh': g, 'Value': value(t), **i}, {'data_type': t}) for t in VALUES for g, i in ((RICH, {}), (RICH_CYL, {'Group ID': IDS, 'Sample Group ID': Field(I, 7, Min=0, Max=3), 'Sample Position': WHERE}))] + [({'Mesh': RICH, 'Value': attribute(a, t)}, {'data_type': t}) for a, t in (('f float', 'FLOAT'), ('p quat', 'QUATERNION'), ('c vector', 'FLOAT_VECTOR'), ('e int', I), ('p bool', 'BOOLEAN'), ('f color', 'FLOAT_COLOR'))], (1e-5, 1e-5), [('Value',), ('Is Valid', 'BOOLEAN')])
+sampling('SampleUVSurface', [({'Mesh': g, 'Value': value(t), 'Source UV Map': attribute(u, 'FLOAT_VECTOR'), 'Sample UV': Field('FLOAT_VECTOR', 9, Min=[-.1] * 3, Max=[1.1] * 3)}, {'data_type': t}) for t in VALUES for g, u in (('fixture:suzanne_uv', 'UVMap'), (CUBE, 'UVMap'))], (1e-5, 1e-5), [('Value',), ('Is Valid', 'BOOLEAN')])
+rays = {'Ray Direction': Field('FLOAT_VECTOR', 21, Min=[-1] * 3, Max=[1] * 3)}
+sampling('Raycast', [({'Target Geometry': g, 'Attribute': value(t), 'Interpolation': m, **rays}, {'data_type': t}) for t in VALUES for m in ('Interpolated', 'Nearest') for g in (RICH, RICH_CYL)] + [({'Target Geometry': RICH, 'Ray Length': Field('FLOAT', 4, Min=0, Max=1), 'Source Position': WHERE, **rays}, {}), ({'Target Geometry': 'fixture:grid'}, {})], (1e-5, 1e-5), [('Is Hit', 'BOOLEAN'), ('Hit Position', 'FLOAT_VECTOR'), ('Hit Normal', 'FLOAT_VECTOR'), ('Hit Distance', 'FLOAT'), ('Attribute',)], menus=('Interpolation',))
+
+# --- points on a surface, and things on points ---------------------------------------------------
+spread = G + 'DistributePointsOnFaces'
+turns = [('Normal', 'FLOAT_VECTOR', 'POINT'), ('Rotation', 'QUATERNION', 'POINT')]
+MIXED = dressed('mixed_shading', 'suzanne', [('sharp_face', 'BOOLEAN', 'face')])
+check('distribute points on faces', spread, [result(spread, {'Mesh': g, 'Density': d, 'Seed': s, **i}, {'distribute_method': 'RANDOM', 'use_legacy_normal': l}, 'Points', turns) for g, d, s, l, i in ((RICH, 10, 0, False, {}), (RICH, Field('FLOAT', 3, Min=-3, Max=30), 7, False, {}), (RICH_CYL, 20, -3, True, {'Selection': some(4)}), (MIXED, 15, 2, False, {}), (SHARP_FACE, 5, 1, False, {}), (CUBE, 40, 1, False, {}), (ALL, 8, 0, False, {}), (SUZ, 10, 0, False, {'Selection': False}))]
+    + [result(spread, {'Mesh': g, 'Distance Min': a, 'Density Max': d, 'Density Factor': f, 'Seed': s, **i}, {'distribute_method': 'POISSON', 'use_legacy_normal': False}, 'Points', turns) for g, a, d, f, s, i in ((RICH, .15, 60, 1, 0, {}), (RICH_CYL, .3, 30, Field('FLOAT', 5), 4, {}), (MIXED, 0, 20, .5, 1, {'Selection': some(4)}), (SUZ, .1, 0, 1, 0, {}), (ALL, .2, 20, 1, 3, {}), (CRV, .1, 10, 1, 0, {}))], (2e-6, 2e-6))
+onto = G + 'InstanceOnPoints'
+KIT = {'instances': [CUBE, './shapes/few.json', 'fixture:plane'], 'handles': [2, 0, 1, 0], 'matrices': [[1, 0, 0, k, 0, 0, -1, 0, 0, 1, 0, 2, 0, 0, 0, 1] for k in range(4)]}
+turned = {'Rotation': Field('QUATERNION', 8), 'Scale': Field('FLOAT_VECTOR', 9)}
+check('instance on points', onto, [result(onto, {'Points': g, 'Instance': x, **i}, None, 'Instances') for g in (RICH_CYL, SIZED, CRV, PEN) for x, i in ((CUBE, turned), (KIT, {'Pick Instance': True, **turned}), (KIT, {'Pick Instance': some(4), 'Instance Index': Field(I, 5, Min=-9, Max=9), 'Selection': some(6)}))]
+    + [result(onto, {'Points': ALL, 'Instance': CUBE}, None, 'Instances'), result(onto, {'Points': PTS, 'Instance': {'join': [KIT, CUBE]}, 'Pick Instance': True}, None, 'Instances'), result(onto, {'Points': PTS, 'Instance': CUBE, 'Pick Instance': True}, None, 'Instances')], (2e-6, 2e-6))
+
+# --- boolean --------------------------------------------------------------------------------------
+def placed(shape, *at):
+    """A shape moved and turned a little, as an instance."""
+    a, b, x, y, z = at
+    return {'instances': [shape], 'handles': [0], 'matrices': [[a, -b, 0, x, b, a, 0, y, 0, 0, 1, z, 0, 0, 0, 1]]}
+BLOCK, BLOCKS = dressed('rich_cube', 'cube', KINDS), {'instances': ['fixture:cube', RICH_CYL], 'handles': [0, 1, 0], 'matrices': [[.8, -.6, 0, k - 1.13, .6, .8, 0, .37 - .19 * k, 0, 0, 1.3, .41 + .23 * k * k, 0, 0, 0, 1] for k in range(3)]}
+NEXT, MIRROR = placed(RICH_CYL, .8, .6, .53, .31, .47), {'instances': [RICH_CYL], 'handles': [0], 'matrices': [[-.8, .6, 0, .53, .6, .8, 0, .31, 0, 0, 1, .47, 0, 0, 0, 1]]}
+def cut(op, solver, a, *b, **i):
+    first = {'Mesh 1': a} if op == 'DIFFERENCE' else {}
+    return result(G + 'MeshBoolean', {**first, 'Mesh 2': b if first else (a,) + b, **{k.replace('_', ' '): v for k, v in i.items()}}, {'operation': op, 'solver': solver}, store=[] if solver == 'FLOAT' else [('Intersecting Edges', 'BOOLEAN', 'EDGE')])
+OPS = ('INTERSECT', 'UNION', 'DIFFERENCE')
+cuts = lambda s: [cut(o, s, a, *b) for o in OPS for a, b in ((BLOCK, [NEXT]), (BLOCK, [MIRROR]), (BLOCK, [NEXT, placed('fixture:cube', .6, .8, -.9, -.3, .2)]), (BLOCK, [BLOCKS]), (coloured(BLOCK, 'a', 'b'), [placed(coloured(RICH_CYL, 'b', 'c'), .8, .6, .53, .31, .47), placed(coloured(BLOCK, 'd'), .6, .8, -.9, -.3, .2)]), (BLOCK, []), (CRV, []))]
+# The order of edges that Float gives hangs on addresses in memory: Blender itself gives another one each time.
+check('mesh boolean, float', G + 'MeshBoolean', cuts('FLOAT'), (1e-5, 1e-5), any_order=True)
+check('mesh boolean, exact', G + 'MeshBoolean', cuts('EXACT') + [cut(o, 'EXACT', BLOCK, NEXT, BLOCKS, Self_Intersection=a, Hole_Tolerant=b) for o in OPS for a, b in ((True, False), (False, True))], (2e-6, 2e-6))
+
+# --- scaling, normals and UV maps ------------------------------------------------------------------
+grow = G + 'ScaleElements'
+check('scale elements', grow, [result(grow, {'Geometry': g, 'Scale': Field('FLOAT', 3), 'Scale Mode': m, 'Selection': some(k, p), **i}, {'domain': d}, 'Geometry', menus=('Scale Mode',)) for d in ('FACE', 'EDGE') for m in ('Uniform', 'Single Axis') for g in (RICH, RICH_PARTS) for k, p, i in ((4, .15, {}), (5, .5, {'Center': Field('FLOAT_VECTOR', 6), 'Axis': Field('FLOAT_VECTOR', 7)}))] + [result(grow, {'Geometry': ALL, 'Scale': .5}, {'domain': 'FACE'}, 'Geometry')], (3e-6, 3e-6))
+shade = G + 'SetMeshNormal'
+sharp = lambda g, **i: result(shade, {'Mesh': g, **{k.replace('_', ' '): v for k, v in i.items()}}, {'mode': 'SHARPNESS', 'domain': 'POINT'})
+def normal_seen(case):
+    """Keeps the normals that come out too."""
+    end = case['links'].pop()
+    case['nodes'] += [node('normal', G + 'InputNormal'), node('keep', G + 'StoreNamedAttribute', {'data_type': 'FLOAT_VECTOR', 'domain': 'CORNER'}, {'Name': 'the normal'})]
+    case['links'] += [end[:2] + ['keep', 'Geometry'], ['normal', 'Normal', 'keep', 'Value'], ['keep', 'Geometry'] + end[2:]]
+    return case
+check('set mesh normal', shade, [sharp(g, Edge_Sharpness=a, Face_Sharpness=b, Remove_Custom=c) for g in (RICH, SHARP_EDGE, SHARP_FACE) for a, b, c in ((some(3), some(4), True), (True, False, False), (False, True, True))]
+    + [normal_seen(result(shade, {'Mesh': g, 'Custom Normal': n}, {'mode': 'FREE', 'domain': d})) for d in ('POINT', 'FACE', 'CORNER') for g, n in ((SUZ, Field('FLOAT_VECTOR', 5)), (CUBE, [0, 0, 1]))]
+    + [normal_seen(result(shade, {'Mesh': g, 'Custom Normal': n}, {'mode': 'TANGENT_SPACE', 'domain': 'POINT'})) for g, n in ((SUZ, attribute('position', 'FLOAT_VECTOR')), (RICH_CYL, [0, 0, 1]), (CUBE, attribute('position', 'FLOAT_VECTOR')))], (1e-5, 1e-5))
+SUZUV = 'fixture:suzanne_uv'
+unfold = G + 'UVUnwrap'
+seams = lambda p: some(12, p)
+def uv_table(n, g, i, out, menus, count=80):
+    return table(n, g, 'CORNER', [(out, 'FLOAT_VECTOR')], i, count=count, menus=menus)
+check('uv unwrap', unfold, [uv_table(unfold, g, {'Method': m, 'Seam': s, **i}, 'UV', ('Method',)) for m in ('Angle Based', 'Conformal', 'Minimum Stretch') for g, s, i in ((CUBE, seams(.5), {}), ('fixture:cylinder', seams(.6), {'Margin': .02}), ('fixture:grid', False, {'Fill Holes': False}))] + [uv_table(unfold, SUZ, {'Method': 'Conformal', 'Seam': seams(.9), 'Selection': False}, 'UV', ('Method',))], (1e-5, 1e-5))
+tight = G + 'UVPackIslands'
+check('uv pack islands', tight, [uv_table(tight, g, {'UV': attribute('UVMap', 'FLOAT_VECTOR'), 'Method': m, **i}, 'UV', ('Method',)) for m in ('Bounding Box', 'Convex Hull', 'Exact Shape') for g, i in ((SUZUV, {}), (CUBE, {'Rotate': False, 'Margin': .05}), (SUZUV, {'Selection': some(5), 'Bottom Left': [1, 2], 'Top Right': [3, 3]}))], (1e-5, 1e-5))
+lean = G + 'UVTangent'
+check('uv tangent', lean, [table(lean, g, d, [('Tangent', 'FLOAT_VECTOR')], {'UV': attribute('UVMap', 'FLOAT_VECTOR'), 'Method': m}, count=300, menus=('Method',)) for m in ('Exact', 'Fast') for g in (SUZUV, CUBE) for d in ('CORNER', 'POINT')], (4e-6, 4e-6))
 
 C.write()

@@ -4,6 +4,16 @@ import bpy
 import items
 
 
+def toggle(case, writer):
+    bpy.ops.mesh.primitive_cube_add()
+    before = bpy.context.object.mode
+    modes = []
+    for _ in range(2):
+        bpy.ops.sculpt.sculptmode_toggle()
+        modes.append(bpy.context.object.mode)
+    return {"out": {"mode": items.text(modes)}, "changed": modes[0] != before}
+
+
 def scale(case, writer):
     bpy.ops.mesh.primitive_cube_add()
     bpy.ops.sculpt.sculptmode_toggle()
