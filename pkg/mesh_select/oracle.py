@@ -2,9 +2,10 @@
 """Runs a selection operator in edit mode in the real Blender.
 
 A case has what the operator driver of tools/parity takes, and also: hide (as select), history (a
-list of ["verts", index], oldest first), active_face, times (how often to run the operator, at most until it cancels), and
+list of ["verts", index], oldest first), active_face, times (how often to run the operator, at most until it cancels), may_cancel
+(true when the operator may refuse: then whether it finished is compared), and
 others: more objects in edit mode, each with mesh, select, hide, history, active_face, groups (name: [[vertex, weight]]),
-materials (names, or null for an empty slot), active_attribute and matrix. view and cursor are rotations as w, x, y, z.
+materials (names, or null for an empty slot), active_attribute, active_color, active_uv and matrix. view and cursor are rotations as w, x, y, z.
 """
 import ctypes
 
@@ -37,6 +38,10 @@ def add(name, spec):
             g.add([i], x, "REPLACE")
     if "active_attribute" in spec:
         me.attributes.active = me.attributes[spec["active_attribute"]]
+    if "active_color" in spec:
+        me.color_attributes.active_color_name = spec["active_color"]
+    if "active_uv" in spec:
+        me.uv_layers.active = me.uv_layers[spec["active_uv"]]
     for m in spec.get("materials", ()):
         me.materials.append(bpy.data.materials.get(m) or bpy.data.materials.new(m) if m else None)
     ob.select_set(True)
@@ -55,8 +60,10 @@ def state(ob):
         "history": [x for e in bm.select_history for x in (kind[type(e)], e.index)],
         "active": [bm.faces.active.index if bm.faces.active else -1],
         "co": [x for v in bm.verts for x in v.co],
-        "numbers": [[e[layer] for e in s] for s in seqs[:2] for kind in (s.layers.float, s.layers.bool) for layer in kind.values()],
-        "marks": [[e.seam for e in bm.edges], [e.smooth for e in bm.edges]],
+        "numbers": [[e[layer] for e in s] for s in seqs for kind in (s.layers.float, s.layers.bool) for layer in kind.values()],
+        "corners": [x for f in bm.faces for l in f.loops for x in (l.vert.index, *(x for m in bm.loops.layers.uv.values() for x in l[m].uv),
+                                                                  *(x for m in bm.loops.layers.float_color.values() for x in l[m]))],
+        "marks": [[e.seam for e in bm.edges], [e.smooth for e in bm.edges], [f.smooth for f in bm.faces]],
     }
 
 
@@ -91,11 +98,14 @@ def run(case, w):
             result = getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **props)
             if i and "CANCELLED" in result:
                 break
-            if "FINISHED" not in result:
+            finished = "FINISHED" in result
+            if not finished and not case.get("may_cancel"):
                 raise RuntimeError("the operator answered %s" % sorted(result))
         after = [state(ob) for ob in obs], list(bpy.context.tool_settings.mesh_select_mode)
         bpy.ops.object.mode_set(mode="OBJECT")
     out = {"mode": items.values(after[1], w, 3)}
+    if case.get("may_cancel"):
+        out["finished"] = items.values([finished], w)
     for ob, s in zip(obs, after[0]):
         out[ob.name] = items.mesh(ob.data, w, case.get("attributes", []))
         for flag in ("select", "hide"):
