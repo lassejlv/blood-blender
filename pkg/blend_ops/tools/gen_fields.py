@@ -20,8 +20,12 @@ TYPES = [("Object", "Object", "Object"), ("Light", "Light AreaLight SpotLight Su
          ("Material", "Material", "Material"), ("World", "World", "World"), ("Collection", "Collection", "Collection"), ("Mesh", "Mesh", "Mesh"), ("Curve", "Curve TextCurve", "Curve"),
          ("TextSettings", "TextCurve Curve", "Curve"), ("Spline", "Spline", "Nurb"), ("Scene", "Scene", "Scene"), ("RenderSettings", "RenderSettings", "RenderData"),
          ("UnitSettings", "UnitSettings", "UnitSettings"), ("ToolSettings", "ToolSettings", "ToolSettings"), ("Cursor", "View3DCursor", "View3DCursor"),
-         ("TimelineMarker", "TimelineMarker", "TimeMarker"), ("ViewLayer", "ViewLayer", "ViewLayer"), ("LayerCollection", "LayerCollection", "LayerCollection"), ("Modifier", "Modifier", "ModifierData")]
-SKIP = {("Object", "modifiers"), ("Object", "material_slots"), ("Mesh", "attributes"), ("Mesh", "materials"), ("Curve", "splines"), ("Curve", "materials"), ("Curve", "text"), ("Curve", "kind"), ("TextSettings", "body"), ("Modifier", "type"), ("Object", "mode")}
+         ("TimelineMarker", "TimelineMarker", "TimeMarker"), ("ViewLayer", "ViewLayer", "ViewLayer"), ("LayerCollection", "LayerCollection", "LayerCollection"), ("Modifier", "Modifier", "ModifierData"),
+         ("GreasePencilData", "GreasePencil", "GreasePencil"), ("GreasePencilDataLayer", "GreasePencilLayer", "GreasePencilLayer"), ("GreasePencilMaterial", "MaterialGPencilStyle", "MaterialGPencilStyle")]
+NODE = ("hide", "lock", "select", "use_onion_skinning", "use_masks", "channel_color")
+SKIP = {("Object", "modifiers"), ("Object", "material_slots"), ("Mesh", "attributes"), ("Mesh", "materials"), ("Curve", "splines"), ("Curve", "materials"), ("Curve", "text"), ("Curve", "kind"), ("TextSettings", "body"), ("Modifier", "type"), ("Object", "mode"), ("Material", "is_grease_pencil"),
+        # Layers and groups share these; they are in a table of their own.
+        *(("GreasePencilDataLayer", id) for id in NODE)}
 
 
 def constants():
@@ -113,7 +117,7 @@ for name, field in (("Edit", "edit_flags"), ("Mix", "flag"), ("Proximity", "prox
 # What the sources do not say in a way that can be read here: struct and field, places in the file.
 BY_HAND = {("Object", "rotation_axis_angle"): "rotAngle rotAxis[0] rotAxis[1] rotAxis[2]", ("Cursor", "rotation_axis_angle"): "rotation_angle rotation_axis[0] rotation_axis[1] rotation_axis[2]",
            ("Object", "parent_vertices"): "par1 par2 par3", ("Light", "color"): "r g b", ("Material", "diffuse_color"): "r g b a", ("Material", "specular_color"): "specr specg specb", ("World", "color"): "horr horg horb"}
-NOT_FIELDS = re.compile(r"^(Vec<|RenderSettings|UnitSettings|ToolSettings|Cursor|Collection|DepthOfField|TextSettings|TextCharacterFormat|LightLinking|Bag|Modifier)")
+NOT_FIELDS = re.compile(r"^(Vec<|RenderSettings|UnitSettings|ToolSettings|Cursor|Collection|DepthOfField|TextSettings|TextCharacterFormat|LightLinking|Bag|Modifier|GreasePencilMaterial$)")
 
 
 def text(s):
@@ -234,6 +238,7 @@ def modifier_fields(id, rna, struct, base_type=bpy.types.Modifier):
 def generate():
     for core, rna, dna in TYPES:
         table(core, rna, re.sub(r"(?<!^)(?=[A-Z])", "_", core).upper(), FIELDS[core], dna)
+    table("GreasePencilLayerGroup", "GreasePencilTreeNode", "GREASE_PENCIL_NODE", [f for f in FIELDS["GreasePencilLayerGroup"] if f[0] in NODE], "GreasePencilLayerTreeNode")
     bpy.ops.mesh.primitive_cube_add()
     known = []
     for item in bpy.types.Modifier.bl_rna.properties["type"].enum_items:

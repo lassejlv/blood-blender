@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND BSD-3-Clause
+// One-dimensional tables: over 0..1, or with one entry for every half float. Their exact inverse,
+// and the table that stands in for it.
+// Ported from OpenColorIO 2.5.0: src/OpenColorIO/ops/lut1d/Lut1DOpData.cpp, Lut1DOpCPU.cpp,
+// Lut1DOpCPU_AVX2.cpp. Copyright Contributors to the OpenColorIO Project.
+
+namespace pixels.colour
+
+const HALF_ENTRIES: u64 = 65536
+const MAX_1D: u64 = 1048576
+
+/// The part of a table between its flat ends; the second pair is for negative half floats.
+@derive(Copy)
+struct Domain { increasing: bool, start: u64, end: u64, neg_start: u64, neg_end: u64 }
+
+pub struct Lut1d {
+    /// One entry for each half float, in the order of their bits.
+    half_domain: bool,
+    /// Red, green and blue of each entry.
+    values: Vec<f32>,
+    inverse: bool,
+    /// Read from a file of floats; other tables get a coarser stand-in for their inverse.
+    from_file: bool,
+    domain: [Domain; 3],
+}
+
+priv fn no_domain() -> Domain { Domain { increasing: false, start: 0, end: 0, neg_start: 0, neg_end: 0 } }
+
+pub fn Lut1d.new(move values: Vec<f32>, half_domain: bool, from_file: bool) -> Lut1d fails { Error } {
+    let n = values.len() / 3
+    if values.len() % 3 != 0 || n < 2 || n > MAX_1D || (half_domain && n != HALF_ENTRIES) { fail .BadParameter("the length of a 1D table") }
+    Lut1d { half_domain, values: move values, inverse: false, from_file, domain: [no_domain(); 3] }
+}
+
+pub fn Lut1d.len(l: Lut1d) -> u64 { l.values.len() / 3 }
+
+/// The table that maps every input to itself. Entries for NaN hold zero.
+pub fn Lut1d.identity(half_domain: bool, n: u64) -> Lut1d fails { Error } {
+    let count = if half_domain { HALF_ENTRIES } else { n }
+    let step = 1.0 / (count.to_f32() - 1.0)
+    let v: Vec<f32> = Vec.with_capacity(count * 3)
+    for i in 0..count {
+        let x = if half_domain { half_value(i.to_u16()) } else { i.to_f32() * step }
+        if x != x { x = 0.0 }
+        v.push(x)
+        v.push(x)
+        v.push(x)
+    }
+    Lut1d.new(move v, half_domain, false)?
+}
+
+/// A table over the half floats, filled by a function. Infinities use the largest finite half.
+priv fn half_table(f: (f64) -> f64) -> Lut1d fails { Error } {
+    let v: Vec<f32> = Vec.with_capacity(HALF_ENTRIES * 3)
+    for i in 0..HALF_ENTRIES {
+        let x = half_value(i.to_u16())
+        if x != x { x = 0.0 }
+        x = std.f32.min(65504.0, std.f32.max(-65504.0, x))
+        let y = f(x.to_f64()).to_f32()
+        v.push(y)
+        v.push(y)
+        v.push(y)
+    }
+    Lut1d.new(move v, true, false)?
+}
+
+/// A table of `n` entries over 0..1, filled by a function.
+priv fn unit_table(n: u64, f: (f64) -> f64) -> Lut1d fails { Error } {
+    let v: Vec<f32> = Vec.with_capacity(n * 3)
+    for i in 0..n {
+        let y = f(i.to_f64() / (n.to_f64() - 1.0)).to_f32()
+        v.push(y)
+        v.push(y)
+        v.push(y)
+    }
+    Lut1d.new(move v, false, false)?
+}
+
+pub fn Lut1d.turned(l: Lut1d) -> Lut1d {
+    let out = l.clone()
+    out.inverse = !l.inverse
+    if out.inverse { find_domains(mut out) }
+    out
+}
+
+pub fn Lut1d.is_inverse(a: Lut1d, b: Lut1d) -> bool {
+    a.inverse != b.inverse && a.half_domain == b.half_domain && same_values(a.values, b.values)
+}
+
+/// Equal as floats, so that a table with a NaN equals no other.
+priv fn same_values(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    let bad: u64 = 0
+    for i in 0..a.len() { if a[i] != b[i] { bad += 1 } }
+    bad == 0
+}
+
+/// The order of half floats as integers, so that neighbours differ by one.
+priv fn half_order(bits: u16) -> i32 {
+    let v = bits.to_i32()
+    if v >= 0x8000 { 0x8000 - v } else { v }
+}
+
+pub fn Lut1d.is_identity(l: Lut1d) -> bool {
+    let n = l.len()
+    if l.half_domain {
+        for i in 0..n {
+            for c in 0u64..3 {
+                let got = l.values[i * 3 + c].to_f16()
+                let want = std.f16.from_bits(i.to_u16())
+                let g = got.to_f32()
+                let w = want.to_f32()
+                if w != w || g != g {
+                    if !(w != w && g != g) { return false }
+                } else if (half_order(got.to_bits()) - half_order(want.to_bits())).abs() > 1 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    let step = 1.0 / (n.to_f32() - 1.0)
+    for i in 0..n {
+        for c in 0u64..3 { if (l.values[i * 3 + c] - i.to_f32() * step).abs() > 1.0e-5 { return false } }
+    }
+    true
+}
+
+/// True when the table leaves 0..1.
+priv fn Lut1d.extends(l: Lut1d) -> bool {
+    for v in l.values { if v < 0.0 - 1.0e-5 || v > 1.0 + 1.0e-5 { return true } }
+    false
+}
+
+/// Makes each channel monotonic and finds where its flat ends stop, which an exact inverse needs.
+priv fn find_domains(mut l: Lut1d) {
+    let n = l.len()
+    for c in 0u64..3 {
+        let high = if l.half_domain { 15360 } else { n - 1 }
+        let up = l.values[c] < l.values[high * 3 + c]
+        let d = no_domain()
+        let first = l.values[c]
+        d.increasing = up
+        if !l.half_domain {
+            flatten(mut l.values, c, 1, n - 1, first, up)
+            let (start, end) = flat_ends(l.values, c, 0, n - 1)
+            d.start = start
+            d.end = end
+        } else {
+            // OpenColorIO's loops reach the entry of infinity for red only.
+            let last = if c == 0 { 0 } else { 1 }
+            flatten(mut l.values, c, 1, 31744 - last, first, up)
+            flatten(mut l.values, c, 32768, 64512 - last, first, !up)
+            let (start, end) = flat_ends(l.values, c, 0, 31743)
+            d.start = start
+            d.end = end
+            let (neg_start, neg_end) = flat_ends(l.values, c, 32768, 64511)
+            d.neg_start = neg_start
+            d.neg_end = neg_end
+        }
+        l.domain[c] = d
+    }
+}
+
+priv fn flatten(mut v: [f32], c: u64, from: u64, to: u64, first: f32, up: bool) {
+    let last = first
+    for i in from..to + 1 {
+        let x = v[i * 3 + c]
+        if up != (x > last) { v[i * 3 + c] = last } else { last = x }
+    }
+}
+
+priv fn flat_ends(v: [f32], c: u64, first: u64, last: u64) -> (u64, u64) {
+    let end = last
+    let e = v[end * 3 + c]
+    while end > first && v[(end - 1) * 3 + c] == e { end -= 1 }
+    let start = first
+    let s = v[start * 3 + c]
+    while start < end && v[(start + 1) * 3 + c] == s { start += 1 }
+    (start, end)
+}
+
+/// What is left of a table and its inverse in a row: the clamping they did together.
+priv fn pair_replacement(a: Lut1d, b: Lut1d) -> Op fails { Error } {
+    if a.half_domain { return .Matrix(Matrix.identity()) }
+    let last = (a.len() - 1).to_f64()
+    if !a.inverse {
+        let d = b.domain[0]
+        let low = d.start.to_f64() / last
+        let high = d.end.to_f64() / last
+        return .Range(Range.new(.Some(low), .Some(high), .Some(low), .Some(high))?)
+    }
+    let first = a.values[0].to_f64()
+    let end = a.values[(a.len() - 1) * 3].to_f64()
+    let (low, high) = if a.domain[0].increasing { (first, end) } else { (end, first) }
+    .Range(Range.new(.Some(low), .Some(high), .Some(low), .Some(high))?)
+}
+
+/// Two tables in a row as one table.
+priv fn compose_1d(a: Lut1d, b: Lut1d, resample: bool) -> Lut1d fails { Error } {
+    if a.inverse && b.inverse {
+        let first = b.clone()
+        let second = a.clone()
+        first.inverse = false
+        second.inverse = false
+        let out = compose_1d(first, second, resample)?
+        out.inverse = true
+        find_domains(mut out)
+        return out
+    }
+    let steps: Vec<Step> = []
+    let good = a.half_domain || a.len() >= HALF_ENTRIES || !resample
+    let out = if !good || a.inverse {
+        steps.push(.Lut1d(lut1d_step(a)))
+        if a.inverse || !resample { Lut1d.identity(true, 0)? } else { Lut1d.identity(false, HALF_ENTRIES)? }
+    } else {
+        a.clone()
+    }
+    steps.push(.Lut1d(lut1d_step(b)))
+    // A table that was read from a file and is large enough keeps its kind.
+    out.from_file = good && !a.inverse && a.from_file
+    eval_rgb(steps, mut out.values)
+    out
+}
+
+/// A forward table that stands in for an inverse one.
+priv fn fast_inverse_1d(l: Lut1d) -> Lut1d fails { Error } {
+    let domain = Lut1d.identity(l.from_file || l.extends(), 4096)?
+    compose_1d(domain, l, false)?
+}
+
+/// Channels apart: `n` entries of red, then green, then blue. Kinds: 0 over 0..1, 1 over the half
+/// floats, 2 and 3 their exact inverses.
+struct Lut1dStep { kind: u8, n: u64, table: Vec<f32>, domain: [Domain; 3], split: [f32; 3] }
+
+priv fn lut1d_step(l: Lut1d) -> Lut1dStep {
+    let n = l.len()
+    let kind: u8 = (if l.half_domain { 1 } else { 0 }) + if l.inverse { 2 } else { 0 }
+    let table: Vec<f32> = Vec.with_capacity(n * 3)
+    for c in 0u64..3 {
+        let up = l.domain[c].increasing
+        for i in 0..n {
+            let v = l.values[i * 3 + c]
+            if !l.inverse {
+                table.push(sanitize(v))
+            } else {
+                let flip = if l.half_domain && i >= 32768 { up } else { !up }
+                table.push(if flip { -v } else { v })
+            }
+        }
+    }
+    Lut1dStep { kind, n, table: move table, domain: l.domain, split: [l.values[0], l.values[1], l.values[2]] }
+}
+
+@inline(never)
+priv fn unit_lookup(mut c: [f32; 256], table: [f32]) {
+    let top = (table.len() - 1).to_f32()
+    for i in 0..TILE {
+        let x = min_ps(max_ps(c[i] * top, 0.0), top)
+        let p = x.floor()
+        let d = x - p
+        let q = min_ps(p + 1.0, top)
+        let a = table[p.to_i32().to_u64()]
+        let b = table[q.to_i32().to_u64()]
+        c[i] = std.f32.fma(b - a, d, a)
+    }
+}
+
+@inline(never)
+priv fn unit_lookup_single(mut c: [f32; 256], table: [f32]) {
+    let top = (table.len() - 1).to_f32()
+    for i in 0..TILE {
+        let x = clamp_low_first(c[i] * top, 0.0, top)
+        let h = x.ceil()
+        let a = table[x.floor().to_u64()]
+        let b = table[h.to_u64()]
+        c[i] = (a - b) * (h - x) + b
+    }
+}
+
+/// The two half floats around `x` and how far it lies between them.
+@inline(always)
+@overflow(wrap)
+priv fn half_pair(x: f32) -> (u16, u16, f32) {
+    let v = x
+    let h = v.to_f16()
+    if (h.to_bits() & 0x7fff) == 0x7c00 {
+        h = std.f16.from_bits((h.to_bits() & 0x8000) | 0x7bff)
+        v = h.to_f32()
+    }
+    let a = h.to_bits()
+    let b = a
+    if h.to_f32().abs() > v.abs() {
+        a = b - 1
+    } else {
+        b = a + 1
+        if (b & 0x7fff) == 0x7c00 {
+            b = (b & 0x8000) | 0x7bff
+            v = half_value(b)
+        }
+    }
+    let fa = half_value(a)
+    let fb = half_value(b)
+    let f = (v - fa) / (fb - fa)
+    (a, b, if f != f { 0.0 } else { f })
+}
+
+@inline(never)
+priv fn half_lookup(mut c: [f32; 256], table: [f32]) {
+    for i in 0..TILE {
+        let (a, b, f) = half_pair(c[i])
+        let va = table[a.to_u64()]
+        let vb = table[b.to_u64()]
+        c[i] = (va - vb) * (1.0 - f) + vb
+    }
+}
+
+/// The place of `x` in the rising values `t[start..=end]`: the entry below, counted from `start`,
+/// and the fraction to the next.
+priv fn find_rising(t: [f32], start: u64, end: u64, x: f32) -> (u64, f32) {
+    let v = clamp_low_first(x, t[start], t[end])
+    // The first entry in start..end that is not below v, as std::lower_bound finds it.
+    let low = start
+    let count = end - start
+    while count > 0 {
+        let half = count / 2
+        if t[low + half] < v { low += half + 1; count -= half + 1 } else { count = half }
+    }
+    if low > start { low -= 1 }
+    let high = if low < end { low + 1 } else { low }
+    let d: f32 = 0.0
+    if t[high] > t[low] { d = (v - t[low]) / (t[high] - t[low]) }
+    (low - start, d)
+}
+
+@inline(never)
+priv fn unit_inverse(mut c: [f32; 256], table: [f32], d: Domain) {
+    let scale = 1.0 / (table.len() - 1).to_f32()
+    let sign: f32 = if d.increasing { 1.0 } else { -1.0 }
+    for i in 0..TILE {
+        let (at, f) = find_rising(table, d.start, d.end, c[i] * sign)
+        c[i] = (at.to_f32() + d.start.to_f32() + f) * scale
+    }
+}
+
+/// `blue_sign` is the sign of the channel, except for negative blue values, where OpenColorIO
+/// uses the sign of red.
+@inline(never)
+priv fn half_inverse(mut c: [f32; 256], table: [f32], d: Domain, split: f32, negative_sign: f32) {
+    let sign: f32 = if d.increasing { 1.0 } else { -1.0 }
+    for i in 0..TILE {
+        let x = c[i]
+        let positive = d.increasing == (x >= split)
+        let start = if positive { d.start } else { d.neg_start }
+        let end = if positive { d.end } else { d.neg_end }
+        let (at, f) = find_rising(table, start, end, x * if positive { sign } else { negative_sign })
+        let k = at + start
+        let a = half_value(k.to_u16())
+        let b = half_value((k + 1).to_u16())
+        c[i] = a + f * (b - a)
+    }
+}
+
+priv fn lut1d_channel(s: Lut1dStep, mut c: [f32; 256], n: u64, single: bool) {
+    let table: [f32] = s.table.view_of()[n * s.n..(n + 1) * s.n]
+    let d = s.domain[n]
+    if s.kind == 0 {
+        if single { unit_lookup_single(mut c, table) } else { unit_lookup(mut c, table) }
+    } else if s.kind == 1 {
+        half_lookup(mut c, table)
+    } else if s.kind == 2 {
+        unit_inverse(mut c, table, d)
+    } else {
+        let from = if n == 2 { s.domain[0].increasing } else { d.increasing }
+        half_inverse(mut c, table, d, s.split[n], if from { -1.0 } else { 1.0 })
+    }
+}
+
+priv fn run_lut1d(s: Lut1dStep, mut t: Tile, single: bool) {
+    lut1d_channel(s, mut t.r, 0, single)
+    lut1d_channel(s, mut t.g, 1, single)
+    lut1d_channel(s, mut t.b, 2, single)
+}
