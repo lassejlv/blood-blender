@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """What the gate has to run for a change. Writes to out/gate:
 
-  packages   the folders of the packages to test
+  packages   the folders of the packages to test, without those that have no tests
   entries    the programs to build
 
 usage: .github/affected.py [BASE]
@@ -45,8 +45,14 @@ if len(sys.argv) > 1:
         while more := {n for n in uses if n not in hit and uses[n] & hit}:
             hit |= more
 
+
+def has_tests(folder):
+    return any(re.search(r'^test "', open(f).read(), re.M) for f in glob.glob(folder + "/**/*.blood", recursive=True))
+
+
+# `blood test` fails when none of the packages it is given has a test.
 os.makedirs("out/gate", exist_ok=True)
-for name, lines in ("packages", [f for f, n in folders.items() if n in hit]), ("entries", [e for n in hit for e in entries[n]]):
+for name, lines in ("packages", [f for f, n in folders.items() if n in hit and has_tests(f)]), ("entries", [e for n in hit for e in entries[n]]):
     with open("out/gate/" + name, "w") as f:
         f.writelines(line + "\n" for line in sorted(lines))
     print(len(lines), name + ":", " ".join(sorted(lines)))
