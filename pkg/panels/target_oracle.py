@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import webbrowser
 
 import bpy
 
@@ -23,8 +24,8 @@ def target(case, writer):
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=75)
         if result.returncode or not out.exists():
             raise RuntimeError(result.stdout.decode(errors="replace")[-800:])
-        before, after = json.loads(out.read_text())
-    return {"changed": before != after, "out": {"scene": items.text(after)}}
+        before, after, links = json.loads(out.read_text())
+    return {"changed": before != after or bool(links), "out": {"scene": items.text(after), "links": items.text(links)}}
 
 
 def furnish(case):
@@ -69,9 +70,11 @@ def run(case, output):
     ctx.preferences.view.show_splash = False
     offset = 40
     ready = False
+    links = []
+    webbrowser.open = links.append
     if case["tab"] == "OBJECT":
         for name in dir(bpy.types):
-            if name.startswith("OBJECT_PT_") and name not in {"OBJECT_PT_context_object", "OBJECT_PT_custom_props"}:
+            if name.startswith("OBJECT_PT_") and name not in {"OBJECT_PT_context_object", "OBJECT_PT_custom_props", "OBJECT_PT_transform"}:
                 bpy.utils.unregister_class(getattr(bpy.types, name))
         panel = bpy.types.OBJECT_PT_custom_props
         bpy.utils.unregister_class(panel)
@@ -93,12 +96,13 @@ def run(case, output):
                     bpy.ops.ui.copy_data_path_button()
                     if ctx.window_manager.clipboard == case["path"]:
                         before = describe()
-                        status = getattr(bpy.ops.ui, case["feature"].split(".")[-1])()
+                        _, area_name, name = case["feature"].split(".")
+                        status = getattr(getattr(bpy.ops, area_name), name)()
                         if status != {"FINISHED"}:
                             raise RuntimeError(status)
 
                         def finish():
-                            output.write_text(json.dumps([before, describe()]))
+                            output.write_text(json.dumps([before, describe(), links]))
                             bpy.ops.wm.quit_blender()
                         bpy.app.timers.register(finish, first_interval=0.3)
                         return None
