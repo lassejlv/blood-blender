@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What the glTF exporter takes from the document: scripts/addons_core/io_scene_gltf2/blender/exp/tree.py
+// (which objects, below which) and the parts of nodes.py that choose the data of an object.
+
+namespace formats_ops
+
+/// The scene for the writer while it grows.
+priv struct Gather {
+    s: formats.Scene = formats.Scene.new()
+    at: formats.gltf.Placed = formats.gltf.Placed { world: [], poses: [] }
+    scenes: Vec<formats.gltf.SceneOut> = []
+    /// The object of each node, or none for a collection.
+    objects: Vec<core.Ptr> = []
+    warnings: Vec<str> = []
+    /// Name of the scene that is being walked over.
+    scene: str = ""
+    material_of: Map<core.Ptr, u32>
+    /// Meshes by their data-block and materials. Evaluated ones are not shared.
+    mesh_of: Map<str, u32>
+    camera_of: Map<core.Ptr, u32>
+    light_of: Map<core.Ptr, u32>
+    /// Objects by their parent.
+    children: Map<core.Ptr, Vec<core.Ptr>>
+    /// The collections an object is in.
+    users: Map<core.Ptr, Vec<core.Ptr>>
+    /// What the view layer says of the objects of the scene.
+    seen: Map<core.Ptr, core.Visibility>
+    /// The nodes of the scene that skins need: which object each is, and the armature it wants.
+    rigged: Vec<(u32, core.Ptr)> = []
+    node_of: Map<core.Ptr, u32>
+    /// The objects of the collection that is asked for.
+    members: Option<Set<core.Ptr>> = .None
+}
+
+/// Where a node goes.
+@derive(Copy)
+priv struct Place {
+    parent: Option<u32> = .None
+    bone: Option<u32> = .None
+    /// The space of the collection instance it is part of.
+    space: math.Mat4 = math.Mat4.IDENTITY
+    /// Part of an instance, which is chosen with its instancer.
+    inside: bool = false
+    kept: bool = true
+    depth: u64 = 0
+}
+
+priv fn plain_value(d: core.Doc, v: core.Value) -> Option<formats.Value> {
+    match v {
+        .Bool(b) => .Some(.Bool(b)),
+        .Int(i) => .Some(.Int(i)),
+        .Single(x) => .Some(.Float(x.to_f64())),
+        .Float(x) => .Some(.Float(x)),
+        .Str(s) => .Some(.Text(s.clone())),
+        .Ptr(p) => if p.is_none() { .None } else { .Some(.Json("{\"name\":${std.json.encode(name_of(d, p))},\"type\":${std.json.encode("${p.kind}")}}")) },
+        .List(xs) => {
+            if !xs.is_empty() && !xs.any({ x => !(x is .Int(_)) }) { return .Some(.Ints([if x is .Int(i) { i } else { 0 } for x in xs])) }
+            if !xs.is_empty() && !xs.any({ x => !(x is .Single(_) | .Float(_)) }) { return .Some(.Floats([x.as_f64() ?? 0.0 for x in xs])) }
+            .Some(.Json(json_text(v)))
+        },
+        .Struct(_) => .Some(.Json(json_text(v))),
+        _ => .None,
+    }
+}
+
+/// A value as JSON, without what JSON has no words for.
+priv fn json_text(v: core.Value) -> str {
+    match v {
+        .Bool(b) => "$b",
+        .Int(i) => "$i",
+        .Single(x) => if x.is_finite() { "${x.to_f64()}" } else { "null" },
+        .Float(x) => if x.is_finite() { "$x" } else { "null" },
+        .Str(s) => std.json.encode(s),
+        .Set(xs) => std.json.encode(xs),
+        .List(xs) => "[${std.text.join([json_text(x) for x in xs], ",")}]",
+        .Struct(fs) => "{${std.text.join(["${std.json.encode(f.0)}:${json_text(f.1)}" for f in fs], ",")}}",
+        _ => "null",
+    }
+}
+
+/// Custom properties. Those that start with a dot are this program's own.
+priv fn plain_props(d: core.Doc, p: core.Ptr) -> Vec<formats.Prop> { if p.is_none() { [] } else { plain_list(d, d.main.id(p).properties) } }
+
+priv fn plain_list(d: core.Doc, list: [(str, core.Value)]) -> Vec<formats.Prop> {
+    let out: Vec<formats.Prop> = []
+    for (name, v) in list {
+        if name.starts_with(".") { continue }
+        if plain_value(d, v) is .Some(value) { out.push(formats.Prop { name: name.clone(), value }) }
+    }
+    out
+}
+
+priv fn to_camera(d: core.Doc, p: core.Ptr) -> formats.Camera {
+    let a = d.main.cameras.at(p)
+    formats.Camera {
+        name: name_of(d, p), kind: match a.type { .Persp => .Perspective, .Ortho => .Orthographic, _ => .Panoramic },
+        lens: a.lens, sensor_width: a.sensor_width, sensor_height: a.sensor_height,
+        sensor_fit: match a.sensor_fit { .Auto => .Auto, .Horizontal => .Horizontal, .Vertical => .Vertical },
+        shift_x: a.shift_x, shift_y: a.shift_y, clip_start: a.clip_start, clip_end: a.clip_end, ortho_scale: a.ortho_scale,
+        use_dof: a.dof.use_dof, focus_distance: a.dof.focus_distance, fstop: a.dof.aperture_fstop, props: plain_props(d, p),
+    }
+}
+
+priv fn to_light(d: core.Doc, p: core.Ptr) -> formats.Light {
+    let a = d.main.lights.at(p)
+    let color = a.color
+    if a.use_temperature {
+        let t = shade.blackbody(a.temperature)
+        color = math.Vec3.new(color.x * t.x, color.y * t.y, color.z * t.z)
+    }
+    formats.Light {
+        name: name_of(d, p), kind: match a.type { .Point => .Point, .Sun => .Sun, .Spot => .Spot, .Area => .Area },
+        color, energy: a.energy, exposure: a.exposure, radius: a.shadow_soft_size, spot_size: a.spot_size, spot_blend: a.spot_blend,
+        shape: match a.shape { .Square => .Square, .Rectangle => .Rectangle, .Disk => .Disk, .Ellipse => .Ellipse },
+        size: a.size, size_y: a.size_y, angle: a.angle, shadow: a.use_shadow,
+        cutoff: if a.use_custom_distance { .Some(a.cutoff_distance) } else { .None }, props: plain_props(d, p),
+    }
+}
+
+priv fn to_skeleton(d: core.Doc, p: core.Ptr) -> formats.Skeleton {
+    let a = d.main.armatures.at(p)
+    let out = formats.Skeleton { name: name_of(d, p) }
+    for b in a.bones {
+        let parent: Option<u32> = .None
+        for i in 0..out.bones.len() { if out.bones[i].name == b.parent { parent = .Some(i.to_u32()) } }
+        out.bones.push(formats.Bone { name: b.name.clone(), parent, rest: b.matrix_local, length: b.tail_local.sub(b.head_local).length(), connected: b.use_connect, deform: b.use_deform })
+    }
+    out
+}
+
+/// The own transform and the properties of a bone.
+priv fn rested(mut b: formats.Bone, d: core.Doc, p: core.PoseBone) {
+    b.props = plain_list(d, p.properties)
+    b.translation = p.location
+    b.scale = p.scale
+    b.rotation = if p.rotation_mode == .Quaternion { p.rotation_quaternion } else { formats.Euler { x: p.rotation_euler.x, y: p.rotation_euler.y, z: p.rotation_euler.z }.quat() }
+}
+
+/// The matrices of the posed bones, in the order of the armature.
+priv fn posed(g: core.Depsgraph, p: core.Ptr, s: formats.Skeleton) -> Vec<math.Mat4> {
+    let out = [b.rest for b in s.bones]
+    let .Some(pose) = g.pose(p) else { return out }
+    for i in 0..out.len() {
+        let .Some(k) = pose.index(s.bones[i].name) else { continue }
+        if k >= pose.channels.len() { continue }
+        let m = pose.channels[k].pose_mat
+        out[i] = math.Mat4.from_cols(math.Vec4.new(m[0][0], m[0][1], m[0][2], m[0][3]), math.Vec4.new(m[1][0], m[1][1], m[1][2], m[1][3]), math.Vec4.new(m[2][0], m[2][1], m[2][2], m[2][3]), math.Vec4.new(m[3][0], m[3][1], m[3][2], m[3][3]))
+    }
+    out
+}
+
+/// The armature that the last Armature modifier of an object names.
+priv fn rig_of(d: core.Doc, p: core.Ptr) -> core.Ptr {
+    let out = core.Ptr.NONE
+    for m in d.main.objects.at(p).modifiers {
+        if m.type != "ARMATURE" { continue }
+        for x in m.settings.values { if x.0 == "object" && x.1 is .Ptr(q) { out = q } }
+    }
+    out
+}
+
+priv fn Gather.material(mut a: Gather, d: core.Doc, p: core.Ptr, o: GltfExport) -> Option<u32> {
+    if !d.main.materials.has(p) { return .None }
+    if a.material_of.lookup(p) is .Some(i) { return .Some(i) }
+    let m = if o.export_materials == .Viewport {
+        let own = d.main.materials.at(p)
+        let v = own.diffuse_color
+        formats.Material { name: name_of(d, p), base_color: math.Vec3.new(v.x, v.y, v.z), alpha: v.w, metallic: own.metallic, roughness: own.roughness }
+    } else { from_material(d, p, mut a.s.images, true) }
+    if o.export_image_format == .None && d.main.node_trees.get(d.main.materials.at(p).node_tree) is .Some(tree) {
+        for n in tree.nodes { if n.bl_idname == "ShaderNodeBsdfPrincipled" { m.base_color = as_vector(input_value(n, "Base Color"), m.base_color) } }
+    }
+    m.props = plain_props(d, p)
+    a.s.materials.push(move m)
+    let made = (a.s.materials.len() - 1).to_u32()
+    a.material_of.insert(p, made)
+    .Some(made)
+}
+
+/// The materials an object shows on data with these.
+priv fn shown_materials(d: core.Doc, p: core.Ptr, list: [core.Ptr]) -> Vec<core.Ptr> {
+    let out = list.to_vec()
+    let obj = d.main.objects.at(p)
+    for i in 0..std.num.min(out.len(), obj.material_slots.len()) { if obj.material_slots[i].link == .Object { out[i] = obj.material_slots[i].material } }
+    out
+}
+
+priv fn Gather.mesh(mut a: Gather, d: core.Doc, g: core.Depsgraph, p: core.Ptr, o: GltfExport) -> Option<u32> {
+    let obj = d.main.objects.at(p)
+    let stored = d.main.meshes.has(obj.data)
+    let own = stored && (!o.export_apply || obj.modifiers.is_empty())
+    let made: Option<core.Mesh> = if own { .Some(d.main.meshes.at(obj.data).to_owned()) } else { shown_mesh(d, g, p, Wanted { wires: true }) }
+    let .Some(m) = move made else { return .None }
+    let materials = shown_materials(d, p, m.materials)
+    // Text and curves lose their empty slots.
+    if !stored { materials.retain { x => !x.is_none() } }
+    let key = if own { "${obj.data.uid}" } else { "${obj.data.uid} ${p.uid}" }
+    for x in materials { key.push(" ${x.uid}") }
+    if a.mesh_of.lookup(key) is .Some(i) { return .Some(i) }
+    let x = from_mesh(name_of(d, obj.data), m)
+    x.materials = [a.material(d, q, o) for q in materials]
+    x.props = plain_props(d, obj.data)
+    for (name, v) in d.main.id(obj.data).properties {
+        if name != VARIANTS || !(v is .List(_)) { continue }
+        if v is .List(all) {
+            for one in all {
+                let title = text(field(one, "variant"))
+                let n = a.s.variants.find_index({ y => y == title }) ?? a.s.variants.len()
+                if n == a.s.variants.len() { a.s.variants.push(title) }
+                let to: Option<u32> = if field(one, "material") is .Ptr(q) { a.material(d, q, o) } else { .None }
+                x.variants.push(formats.SlotVariant { slot: number(field(one, "slot")).to_u32(), variant: n.to_u32(), material: to })
+            }
+        }
+    }
+    if own && o.export_morph {
+        let keys = deform.shapes.shape_keys(d, p)
+        for i in 1..keys.blocks.len() {
+            let k: view deform.shapes.KeyBlock = keys.blocks[i]
+            if k.mute || k.relative.to_u64() == i { continue }
+            x.shapes.push(formats.Shape { name: k.name.clone(), positions: k.points.clone(), value: k.value, min: k.slider_min, max: k.slider_max })
+        }
+        if !x.shapes.is_empty() { x.positions = keys.blocks[0].points.clone() }
+    }
+    a.s.meshes.push(move x)
+    let n = (a.s.meshes.len() - 1).to_u32()
+    a.mesh_of.insert(key, n)
+    .Some(n)
+}
+
+priv fn Gather.points(mut a: Gather, d: core.Doc, p: core.Ptr, o: GltfExport) -> u32 {
+    let data = d.main.objects.at(p).data
+    let materials = shown_materials(d, p, d.main.point_clouds.at(data).materials)
+    let key = "cloud ${data.uid}"
+    for x in materials { key.push(" ${x.uid}") }
+    if a.mesh_of.lookup(key) is .Some(i) { return i }
+    let c = d.main.point_clouds.at(data)
+    let x = formats.Points { name: name_of(d, data), positions: c.positions.clone(), splats: c.type == .GaussianSplat }
+    for t in c.attributes {
+        if t.name == "radius" && t.data is .Float(v) { x.radii = v.clone(); continue }
+        let .Some(values) = column(t.data) else { continue }
+        x.attributes.push(formats.Attribute { name: t.name.clone(), domain: .Point, values })
+    }
+    x.materials = [a.material(d, q, o) for q in materials]
+    a.s.points.push(move x)
+    let n = (a.s.points.len() - 1).to_u32()
+    a.mesh_of.insert(key, n)
+    n
+}
+
+priv fn Gather.data(mut a: Gather, d: core.Doc, g: core.Depsgraph, p: core.Ptr, o: GltfExport) -> formats.Data {
+    let obj = d.main.objects.at(p)
+    let data = obj.data
+    match data.kind {
+        _ if data.is_none() => .Empty,
+        .Mesh | .Curve => if a.mesh(d, g, p, o) is .Some(i) { .Mesh(i) } else { .Empty },
+        .PointCloud if d.main.point_clouds.has(data) => if o.export_pointclouds { .Points(a.points(d, p, o)) } else { .Empty },
+        .Camera => {
+            if a.camera_of.lookup(data) is .Some(i) { return .Camera(i) }
+            a.s.cameras.push(to_camera(d, data))
+            let n = (a.s.cameras.len() - 1).to_u32()
+            a.camera_of.insert(data, n)
+            .Camera(n)
+        },
+        .Light => {
+            if a.light_of.lookup(data) is .Some(i) { return .Light(i) }
+            a.s.lights.push(to_light(d, data))
+            let n = (a.s.lights.len() - 1).to_u32()
+            a.light_of.insert(data, n)
+            .Light(n)
+        },
+        .Armature => {
+            let s = to_skeleton(d, data)
+            for b in mut s.bones { if obj.pose.index(b.name) is .Some(i) { rested(mut b, d, obj.pose.bones[i]) } }
+            a.at.poses.push(posed(g, p, s))
+            a.s.skeletons.push(move s)
+            .Skeleton((a.s.skeletons.len() - 1).to_u32())
+        },
+        _ => .Empty,
+    }
+}
+
+/// `node_filter_inheritable_is_kept`.
+priv fn Gather.keeps(a: Gather, d: core.Doc, p: core.Ptr, inside: bool, o: GltfExport) -> bool {
+    let obj = d.main.objects.at(p)
+    let state = a.seen.lookup(p)
+    let users: Vec<core.Ptr> = a.users.lookup(p) ?? []
+    if o.use_selection && !inside && !(state is .Some(v) && v.selected) { return false }
+    if o.use_visible {
+        if !inside && !(state is .Some(v) && v.visible) { return false }
+        if obj.hide_viewport || !users.any({ c => !d.collection(c).hide_viewport }) { return false }
+    }
+    if o.use_renderable && (obj.hide_render || !users.any({ c => !d.collection(c).hide_render })) { return false }
+    if a.members is .Some(set) && !set.contains(p) { return false }
+    true
+}
+
+priv fn sorted_objects(d: core.Doc, list: [core.Ptr]) -> Vec<core.Ptr> {
+    let out = list.to_vec()
+    out.sort_by { x, y => formats.gltf.name_before(name_of(d, x), name_of(d, y)) }
+    out
+}
+
+/// The first collection of an object, which decides under which its children go.
+priv fn Gather.home(a: Gather, p: core.Ptr) -> core.Ptr {
+    let list: Vec<core.Ptr> = a.users.lookup(p) ?? []
+    if list.is_empty() { core.Ptr.NONE } else { list[0] }
+}
+
+/// Whether the parent of an object is written in the same collection, so that it comes with it.
+priv fn Gather.follows_parent(a: Gather, d: core.Doc, p: core.Ptr) -> bool {
+    let up = d.main.objects.at(p).parent
+    !up.is_none() && !a.home(up).is_none() && a.home(p) == a.home(up)
+}
+
+priv fn Gather.add(mut a: Gather, move n: formats.Node, world: math.Mat4, shift: math.Vec3, p: core.Ptr) -> u32 {
+    a.objects.push(p)
+    a.at.instancer.push(false)
+    a.s.nodes.push(move n)
+    a.at.world.push(world)
+    a.at.shift.push(shift)
+    (a.s.nodes.len() - 1).to_u32()
+}
+
+/// `recursive_node_traverse` for an object.
+priv fn Gather.object(mut a: Gather, d: core.Doc, g: core.Depsgraph, p: core.Ptr, at: Place, given: Option<math.Mat4>, o: GltfExport) fails { ops.Error } {
+    if at.depth > 1000 { fail .Failed("${name_of(d, p)} is nested too deeply") }
+    let obj = d.main.objects.at(p)
+    let world = given ?? at.space.mul(g.matrix_world(p))
+    let kept = at.kept && a.keeps(d, p, at.inside, o)
+    let n = formats.Node { name: name_of(d, p), parent: at.parent, parent_bone: at.bone, scene: a.scene.clone(), selected: kept, props: plain_props(d, p),
+        translation: obj.location, rotation: obj.rotation_quaternion, scale: obj.scale, offset: .Some(obj.matrix_parent_inverse),
+        euler: .Some(formats.Euler { x: obj.rotation_euler.x, y: obj.rotation_euler.y, z: obj.rotation_euler.z }) }
+    let instancer = obj.instance_type is .Verts | .Faces | .Collection
+    let shift = math.Vec3.ZERO
+    if obj.instance_type == .Collection && d.main.collections.has(obj.instance_collection) { shift = d.main.collections.at(obj.instance_collection).instance_offset }
+    // Data nobody will see is not worth evaluating; an armature still holds what hangs from its bones.
+    if (kept || obj.data.kind == .Armature) && !(instancer && !obj.show_instancer_for_render) { n.data = a.data(d, g, p, o) }
+    let skeleton = n.data
+    let me = a.add(move n, world, shift, p)
+    a.at.instancer[me.to_u64()] = obj.instance_type == .Collection && d.main.collections.has(obj.instance_collection)
+    if !a.node_of.contains(p) { a.node_of.insert(p, me) }
+    let rig = rig_of(d, p)
+    if !rig.is_none() { a.rigged.push((me, rig)) }
+    let next = Place { parent: .Some(me), space: at.space, inside: at.inside, kept: at.kept, depth: at.depth + 1 }
+    let children = sorted_objects(d, a.children.lookup(p) ?? [])
+    if obj.instance_type == .Collection && d.main.collections.has(obj.instance_collection) {
+        let c = obj.instance_collection
+        let within = Place { parent: .Some(me), space: world, inside: true, kept, depth: at.depth + 1 }
+        let list = if o.export_hierarchy_full_collections { d.main.collections.at(c).objects.clone() } else { d.all_objects(c) }
+        for x in sorted_objects(d, list) {
+            if a.follows_parent(d, x) || (d.main.objects.at(x).parent.is_none() && !o.export_hierarchy_full_collections && a.home(x) != c) { continue }
+            a.object(d, g, x, within, .None, o)?
+        }
+        for x in children { a.object(d, g, x, next, .None, o)? }
+        for x in d.main.collections.at(c).children.clone() { a.collection(d, g, x, within, o)? }
+        return
+    }
+    if instancer {
+        let copies = transform.scene.instances(d, g, p)
+        for x in copies { a.object(d, g, x.object, next, .Some(x.matrix_world), o)? }
+        if !copies.is_empty() { return }
+    }
+    for x in children {
+        let own = d.main.objects.at(x)
+        if own.parent_type == .Bone && !own.parent_bone.is_empty() { continue }
+        if o.export_hierarchy_full_collections && !a.follows_parent(d, x) { continue }
+        a.object(d, g, x, next, .None, o)?
+    }
+    let .Skeleton(k) = skeleton else { return }
+    for x in children {
+        let own = d.main.objects.at(x)
+        if own.parent_type != .Bone { continue }
+        let bone: Option<u32> = .None
+        for i in 0..a.s.skeletons[k.to_u64()].bones.len() { if a.s.skeletons[k.to_u64()].bones[i].name == own.parent_bone { bone = .Some(i.to_u32()) } }
+        if bone is .None { continue }
+        next.bone = bone
+        a.object(d, g, x, next, .None, o)?
+    }
+}
+
+/// A collection is a node of its own when the whole hierarchy is asked for. Otherwise its objects go
+/// where it would be.
+priv fn Gather.collection(mut a: Gather, d: core.Doc, g: core.Depsgraph, c: core.Ptr, at: Place, o: GltfExport) fails { ops.Error } {
+    if at.depth > 1000 { fail .Failed("collections are nested too deeply") }
+    let next = at
+    next.depth += 1
+    let full = o.export_hierarchy_full_collections
+    if full {
+        if !holds_objects(d, c, 0) { return }
+        let name = if c.kind == .Scene { "Scene Collection" } else { name_of(d, c) }
+        next.parent = .Some(a.add(formats.Node { name, parent: at.parent, scene: a.scene.clone(), selected: at.kept }, at.space, math.Vec3.ZERO, core.Ptr.NONE))
+    }
+    for x in sorted_objects(d, d.collection(c).objects) {
+        if a.follows_parent(d, x) { continue }
+        a.object(d, g, x, next, .None, o)?
+    }
+    for x in sorted_objects(d, d.collection(c).children) { a.collection(d, g, x, next, o)? }
+}
+
+priv fn set_of(list: [core.Ptr]) -> Set<core.Ptr> {
+    let out: Set<core.Ptr> = Set.new()
+    for p in list { out.insert(p) }
+    out
+}
+
+priv fn holds_objects(d: core.Doc, c: core.Ptr, depth: u64) -> bool {
+    if depth > 1000 { return false }
+    let own = d.collection(c)
+    !own.objects.is_empty() || own.children.any({ x => holds_objects(d, x, depth + 1) })
+}
+
+/// `construct`: the nodes of the scene that is active.
+priv fn Gather.walk(mut a: Gather, d: core.Doc, g: core.Depsgraph, o: GltfExport) fails { ops.Error } {
+    a.scene = "${d.scene.uid}"
+    a.seen = Map.new()
+    a.node_of = Map.new()
+    a.rigged = []
+    for v in d.visibility() { a.seen.insert(v.object, v) }
+    let name = name_of(d, d.scene)
+    let from = d.scene
+    a.members = .None
+    if !o.collection.is_empty() {
+        name = o.collection.clone()
+        from = d.main.collections.find(o.collection) ?? core.Ptr.NONE
+        if from.is_none() { fail .Failed("there is no collection called ${o.collection}") }
+        a.members = .Some(set_of(d.all_objects(from)))
+    } else if o.use_active_collection {
+        from = d.layer().active_collection
+        a.members = .Some(set_of(if o.use_active_collection_with_nested { d.all_objects(from) } else { d.collection(from).objects.clone() }))
+    }
+    a.scenes.push(formats.gltf.SceneOut { name: a.scene.clone(), title: name, props: plain_props(d, if o.collection.is_empty() { d.scene } else { from }) })
+    if o.export_hierarchy_full_collections { a.collection(d, g, from, Place {}, o)? }
+    else { for p in sorted_objects(d, d.all_objects(d.scene)) { if d.main.objects.at(p).parent.is_none() { a.object(d, g, p, Place {}, .None, o)? } } }
+    for (i, rig) in a.rigged { a.s.nodes[i.to_u64()].armature = a.node_of.lookup(rig) }
+}
+
+/// The scenes that are written, with their objects as they are at one frame.
+priv fn gather_gltf(mut c: ops.Context, o: GltfExport, options: formats.gltf.Export) -> (Gather, u32) fails { ops.Error } {
+    let a = Gather { material_of: Map.new(), mesh_of: Map.new(), camera_of: Map.new(), light_of: Map.new(), children: Map.new(), users: Map.new(), seen: Map.new(), node_of: Map.new() }
+    for p in c.doc.main.objects.all() {
+        let up = c.doc.main.objects.at(p).parent
+        if up.is_none() { continue }
+        let list: Vec<core.Ptr> = a.children.lookup(up) ?? []
+        list.push(p)
+        a.children.insert(up, list)
+    }
+    let active = c.doc.scene
+    let homes = sorted_objects(c.doc, c.doc.main.collections.all())
+    homes.append_move(c.doc.main.scenes.all())
+    for x in homes {
+        for p in c.doc.collection(x).objects {
+            let list: Vec<core.Ptr> = a.users.lookup(p) ?? []
+            list.push(x)
+            a.users.insert(p, list)
+        }
+    }
+    let list: Vec<core.Ptr> = if o.use_active_scene || !o.collection.is_empty() { [active] } else { sorted_objects(c.doc, c.doc.main.scenes.all()) }
+    let which: u32 = 0
+    for i in 0..list.len() {
+        if list[i] == active { which = i.to_u32() }
+        c.doc.scene = list[i]
+        let g = core.Depsgraph.new()
+        g.update(mut c.doc, c.types)
+        let done = try a.walk(c.doc, g, o)
+        if done is .Ok(_) && o.export_animations {
+            let warnings: Vec<str> = []
+            let playing = animations(mut c, mut g, a, o, options, mut warnings) catch { e => { c.doc.scene = active; fail e } }
+            a.scenes[i].animations = move playing
+            for w in warnings { if !a.warnings.contains(w) { a.warnings.push(w.clone()) } }
+        }
+        c.doc.scene = active
+        if done is .Err(e) { fail e }
+    }
+    (a, which)
+}
+
+/// Modifiers of armatures are left out of what is applied: the file has the skin.
+priv fn quiet_rigs(mut d: core.Doc) -> Vec<(core.Ptr, u64)> {
+    let out: Vec<(core.Ptr, u64)> = []
+    for p in d.main.objects.all() {
+        for i in 0..d.main.objects.at(p).modifiers.len() {
+            let m: view core.Modifier = d.main.objects.at(p).modifiers[i]
+            if m.type != "ARMATURE" || !m.show_viewport { continue }
+            out.push((p, i))
+            let edit = d.main.objects.edit(p)
+            edit[0].modifiers[i].show_viewport = false
+        }
+    }
+    out
+}
+
+/// The images that materials show, as they are in files or in the document.
+priv fn image_files(mut c: ops.Context, mut s: formats.Scene) -> Vec<Vec<u8>> fails { ops.Error } {
+    let out: Vec<Vec<u8>> = []
+    for x in mut s.images {
+        if image_block(c.doc, x.path) is .Some(p) {
+            let block = c.doc.main.images.at(p)
+            x.name = name_of(c.doc, p)
+            x.path = block.filepath.clone()
+            if !block.packed_file.is_empty() { x.bytes = block.packed_file.clone(); out.push([]); continue }
+        }
+        let from = formats.path_reference(x.path, formats.folder_of(c.source.path), "", .Absolute)
+        if c.file_if_there(from)? is .Some(bytes) { out.push(bytes.to_vec()) } else { out.push([]); c.warn("cannot read the image $from: it is left out") }
+    }
+    out
+}

@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/scripts/addons_core/io_scene_gltf2/blender/exp: gather.py, exporter.py, nodes.py,
+// joints.py, skins.py, obj_data.py, cameras.py, lights.py and light_spots.py. Things are made first and
+// numbered afterwards, in the order Blender's exporter walks over them.
+
+namespace formats.gltf
+
+struct NodeOut {
+    name: str
+    children: Vec<u32> = []
+    object: u32
+    /// None for objects.
+    bone: u32 = 0xffff_ffff
+    /// Numbers in the lists of the scene.
+    camera: u32 = 0xffff_ffff
+    light: u32 = 0xffff_ffff
+    /// Index of a `MeshOut` and a `SkinOut`.
+    mesh: u32 = 0xffff_ffff
+    skin: u32 = 0xffff_ffff
+    at: Option<math.Vec3> = .None
+    turn: Option<math.Quat> = .None
+    size: Option<math.Vec3> = .None
+    number: u32 = 0xffff_ffff
+}
+
+struct SkinOut { armature: u32, joints: Vec<u32>, matrices: Vec<math.Mat4>, number: u32 = 0xffff_ffff }
+
+struct MeshOut {
+    /// A mesh or a point cloud of the scene.
+    data: u32
+    cloud: bool
+    /// The object, when the vertices are bound to its armature.
+    skinned: u32
+    binding: Option<Binding> = .None
+    /// Which skin it follows.
+    skin: u32 = 0xffff_ffff
+    /// The material made for each slot that the mesh uses.
+    looks: Vec<(u32, u32)> = []
+    /// The materials of slots for variants: slot, variants, and the material or none.
+    others: Vec<(u32, Vec<u32>, u32)> = []
+    made: Extract
+    number: u32 = 0xffff_ffff
+}
+
+/// The document while it grows.
+struct Packer {
+    s: view formats.Scene
+    o: view Export
+    world: view Vec<math.Mat4>
+    shift: view Vec<math.Vec3>
+    center: math.Vec3
+    t: view OutTree
+    paint: view Painter
+}
+
+/// What was made so far.
+struct Draft {
+    nodes: Vec<NodeOut> = []
+    skins: Vec<SkinOut> = []
+    meshes: Vec<MeshOut> = []
+    /// By data, whether it is a cloud, and the object if bound.
+    mesh_of: Map<(u32, bool, u32), u32>
+    skin_of: Map<u32, u32>
+    /// By entry of the tree.
+    joint_of: Map<u32, u32>
+    node_of: Map<u32, u32>
+    looks: Looks
+    warnings: Vec<str> = []
+}
+
+priv fn near(x: f32, to: f32) -> f32 { if (x.to_f64() - to.to_f64()).abs() > 2.0e-6 { x } else { to } }
+
+/// `__gather_trans_rot_scale`; bones and what hangs from them are not `rounded`.
+priv fn set_place(mut n: NodeOut, m: math.Mat4, rounded: bool, yup: bool) {
+    let p = parts(m)
+    let turn = if rounded { unit_quat(p.turn) } else { p.turn }
+    let a = yup_place(p.at, yup)
+    let q = yup_turn(turn, yup)
+    let z = yup_size(p.size, yup)
+    if rounded {
+        a = math.Vec3 { x: near(a.x, 0.0), y: near(a.y, 0.0), z: near(a.z, 0.0) }
+        q = math.Quat { w: near(q.w, 1.0), x: near(q.x, 0.0), y: near(q.y, 0.0), z: near(q.z, 0.0) }
+        z = math.Vec3 { x: near(z.x, 1.0), y: near(z.y, 1.0), z: near(z.z, 1.0) }
+    }
+    n.at = if a.x != 0.0 || a.y != 0.0 || a.z != 0.0 { .Some(a) } else { .None }
+    n.turn = if q.w != 1.0 || q.x != 0.0 || q.y != 0.0 || q.z != 0.0 { .Some(q) } else { .None }
+    n.size = if z.x != 1.0 || z.y != 1.0 || z.z != 1.0 { .Some(z) } else { .None }
+}
+
+/// `gather_skin` of nodes.py: whether the mesh of an object follows joints.
+priv fn follows(s: formats.Scene, o: Export, e: Entry) -> bool {
+    if !o.skins || e.armature == NONE { return false }
+    let n: view formats.Node = s.nodes[e.object.to_u64()]
+    if n.armature is .None { return false }
+    let .Mesh(m) = n.data else { return false }
+    let mesh: view formats.Mesh = s.meshes[m.to_u64()]
+    if mesh.groups.is_empty() || mesh.weights.is_empty() { return false }
+    // Something that hangs from a bone of the same armature moves with it already.
+    let up = e.object
+    for _ in 0..s.nodes.len() {
+        let parent = s.nodes[up.to_u64()].parent
+        if bone_above(s, up.to_u64()) is .Some(_) && parent == n.armature { return false }
+        if parent is .Some(x) && x.to_u64() < s.nodes.len() { up = x } else { break }
+    }
+    true
+}
+
+fn Packer.node(p: Packer, i: u32, mut k: Draft) -> u32 fails { formats.Bad } {
+    let e: view Entry = p.t.list[i.to_u64()]
+    let n: view formats.Node = p.s.nodes[e.object.to_u64()]
+    let out = NodeOut { name: n.name.clone(), object: e.object }
+    if follows(p.s, p.o, e) { out.skin = p.skin(e.armature, mut k) }
+    match n.data {
+        .Mesh(m) => {
+            if m.to_u64() >= p.s.meshes.len() { fail formats.bad("glTF", e.object.to_u64(), "node ${n.name} names a mesh that does not exist") }
+            out.mesh = p.mesh(m, false, e, out.skin, mut k)?
+        },
+        .Points(m) => {
+            if m.to_u64() >= p.s.points.len() { fail formats.bad("glTF", e.object.to_u64(), "node ${n.name} names a point cloud that does not exist") }
+            if p.o.point_clouds { out.mesh = p.mesh(m, true, e, NONE, mut k)? }
+        },
+        .Curves(_) => k.warnings.push("curve object ${n.name} is written without its shape"),
+        .Camera(c) if c.to_u64() < p.s.cameras.len() => if p.o.cameras && p.s.cameras[c.to_u64()].kind != .Panoramic { out.camera = c },
+        .Light(l) if l.to_u64() < p.s.lights.len() => {
+            if p.s.lights[l.to_u64()].kind == .Area { k.warnings.push("glTF has no area lights, ${n.name} is written without") } else if p.o.lights { out.light = l }
+        },
+        _ => {},
+    }
+    let children: Vec<u32> = []
+    if p.o.remove_armatures {
+        for c in e.children { children.push(if p.t.list[c.to_u64()].bone == NONE { p.node(c, mut k)? } else { p.joint(c, mut k) }) }
+    } else {
+        for c in e.children { if p.t.list[c.to_u64()].bone == NONE { children.push(p.node(c, mut k)?) } }
+        if skeleton_of(p.s, e.object) is .Some(_) {
+            for c in e.children { if p.t.list[c.to_u64()].bone != NONE { children.push(p.joint(c, mut k)) } }
+            p.hang(i, mut k)?
+        }
+    }
+    out.children = move children
+    let own = e.world
+    if e.parent != NONE {
+        let up: view Entry = p.t.list[e.parent.to_u64()]
+        // Below a skinned mesh, whose own place does not count, things are placed in the space above it.
+        if up.bone != NONE || !follows(p.s, p.o, up) { own = at4(inverted(up.world), own) }
+        else if up.parent != NONE && skeleton_of(p.s, p.t.list[up.parent.to_u64()].object) is .Some(_) { own = at4(inverted(p.t.list[up.armature.to_u64()].world), own) }
+    }
+    if e.parent == NONE && (p.center.x != 0.0 || p.center.y != 0.0 || p.center.z != 0.0) {
+        own.w_axis = math.Vec4.new(own.w_axis.x - p.center.x, own.w_axis.y - p.center.y, own.w_axis.z - p.center.z, own.w_axis.w)
+    }
+    let shift = if e.object.to_u64() < p.shift.len() { p.shift[e.object.to_u64()] } else { math.Vec3.ZERO }
+    if shift.x != 0.0 || shift.y != 0.0 || shift.z != 0.0 { own = at4(own, math.Mat4.from_translation(math.Vec3.new(-shift.x, -shift.y, -shift.z))) }
+    set_place(mut out, own, true, p.o.yup)
+    k.nodes.push(move out)
+    let made = (k.nodes.len() - 1).to_u32()
+    k.node_of.insert(i, made)
+    made
+}
+
+/// `get_objects_parented_to_bones`.
+fn Packer.hang(p: Packer, armature: u32, mut k: Draft) fails { formats.Bad } {
+    for b in all_bones(p.t, armature) {
+        for c in p.t.list[b.to_u64()].children {
+            if p.t.list[c.to_u64()].bone != NONE { continue }
+            let made = p.node(c, mut k)?
+            set_place(mut k.nodes[made.to_u64()], at4(inverted(p.t.list[b.to_u64()].world), p.t.list[c.to_u64()].world), false, p.o.yup)
+            let holder = p.joint(b, mut k)
+            k.nodes[holder.to_u64()].children.push(made)
+        }
+    }
+}
+
+priv fn joint_name(p: Packer, i: u32) -> str {
+    let e: view Entry = p.t.list[i.to_u64()]
+    let k = skeleton_of(p.s, e.object) ?? 0
+    let name = p.s.skeletons[k].bones[e.bone.to_u64()].name.clone()
+    if e.leaf { "${name}_leaf" } else { name }
+}
+
+/// `gather_joint_vnode`. A bone is made once.
+fn Packer.joint(p: Packer, i: u32, mut k: Draft) -> u32 {
+    if k.joint_of.lookup(i) is .Some(n) { return n }
+    let e: view Entry = p.t.list[i.to_u64()]
+    let out = NodeOut { name: joint_name(p, i), object: e.object, bone: e.bone }
+    for c in e.children { if p.t.list[c.to_u64()].bone != NONE { out.children.push(p.joint(c, mut k)) } }
+    set_place(mut out, if e.parent != NONE { at4(inverted(p.t.list[e.parent.to_u64()].world), e.world) } else { e.world }, false, p.o.yup)
+    k.nodes.push(move out)
+    let made = (k.nodes.len() - 1).to_u32()
+    k.joint_of.insert(i, made)
+    made
+}
+
+/// `gather_skin` of skins.py: the joints of an armature with the inverses of their rest matrices.
+fn Packer.skin(p: Packer, armature: u32, mut k: Draft) -> u32 {
+    if k.skin_of.lookup(armature) is .Some(n) { return n }
+    let e: view Entry = p.t.list[armature.to_u64()]
+    let skeleton = skeleton_of(p.s, e.object) ?? 0
+    let world = p.world[e.object.to_u64()]
+    let out = SkinOut { armature, joints: [], matrices: [] }
+    let axes = change_of_axes(p.o.yup)
+    for b in all_bones(p.t, armature) {
+        let x: view Entry = p.t.list[b.to_u64()]
+        let place = if x.leaf { p.t.list[x.parent.to_u64()].tail } else { p.s.skeletons[skeleton].bones[x.bone.to_u64()].rest }
+        out.matrices.push(inverted(at4(axes, at4(world, place))))
+        out.joints.push(p.joint(b, mut k))
+    }
+    let made = NONE
+    if !out.joints.is_empty() {
+        made = k.skins.len().to_u32()
+        k.skins.push(move out)
+    }
+    k.skin_of.insert(armature, made)
+    made
+}
+
+/// One mesh for each data block, or for each object when the vertices follow joints.
+fn Packer.mesh(p: Packer, m: u32, cloud: bool, e: Entry, skin: u32, mut k: Draft) -> u32 fails { formats.Bad } {
+    let skinned = if skin != NONE { e.object } else { NONE }
+    if k.mesh_of.lookup((m, cloud, skinned)) is .Some(n) { return n }
+    let out = MeshOut { data: m, cloud, skinned, skin, made: Extract {} }
+    if !cloud {
+        let mesh: view formats.Mesh = p.s.meshes[m.to_u64()]
+        if mesh.first_fault() is .Some(why) { fail formats.bad("glTF", m.to_u64(), "mesh ${mesh.name}: $why") }
+        if skin != NONE {
+            let joint: Map<str, u32> = Map.new()
+            for i in 0..k.skins[skin.to_u64()].joints.len() { joint.insert(k.nodes[k.skins[skin.to_u64()].joints[i].to_u64()].name.clone(), i.to_u32()) }
+            out.binding = .Some(Binding {
+                joint_of: [joint.get(g) ?? NONE for g in mesh.groups], joints: k.skins[skin.to_u64()].joints.len().to_u32()
+                world: p.world[e.object.to_u64()], armature: p.world[p.t.list[e.armature.to_u64()].object.to_u64()]
+            })
+        }
+    }
+    if cloud {
+        let c: view formats.Points = p.s.points[m.to_u64()]
+        let needs = p.looks_of(c.materials, [0], mut out, mut k)
+        out.made = extract_points(c, needs, p.o)
+    } else {
+        let mesh: view formats.Mesh = p.s.meshes[m.to_u64()]
+        let needs = p.looks_of(mesh.materials, slots_in_use(mesh, p.o), mut out, mut k)
+        out.made = extract(mesh, needs, out.binding, p.o)
+        if p.o.materials != .None { p.variants_of(mesh, mut out, mut k) }
+    }
+    k.warnings.append_move(out.made.warnings.clone())
+    let made = NONE
+    if out.made.primitives.is_empty() { k.warnings.push("mesh ${if cloud { p.s.points[m.to_u64()].name } else { p.s.meshes[m.to_u64()].name }} has nothing to write and is left out") }
+    else {
+        made = k.meshes.len().to_u32()
+        k.meshes.push(move out)
+    }
+    k.mesh_of.insert((m, cloud, skinned), made)
+    made
+}
+
+/// The slots that primitives are made for, in their order.
+priv fn slots_in_use(m: formats.Mesh, o: Export) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if m.material_index.is_empty() || o.loose_edges || o.loose_points { out.push(0) }
+    for i in m.material_index { if !out.contains(i) { out.push(i) } }
+    out.sort()
+    out
+}
+
+/// Variants that share a material come together.
+priv fn Packer.variants_of(p: Packer, m: formats.Mesh, mut out: MeshOut, mut k: Draft) {
+    for v in m.variants {
+        let look = if v.material is .Some(i) && i.to_u64() < p.s.materials.len() { p.paint.look(i, mut k.looks) } else { NONE }
+        let last = out.others.len()
+        if last > 0 && out.others[last - 1].0 == v.slot && out.others[last - 1].2 == look { out.others[last - 1].1.push(v.variant) }
+        else { out.others.push((v.slot, [v.variant], look)) }
+    }
+}
+
+/// `get_base_material` for each slot: makes the materials and tells what they want from the mesh.
+priv fn Packer.looks_of(p: Packer, materials: [Option<u32>], slots: [u32], mut out: MeshOut, mut k: Draft) -> Vec<SlotNeeds> {
+    let needs: Vec<SlotNeeds> = [SlotNeeds {} for _ in materials]
+    if materials.is_empty() || (p.o.materials != .Export && p.o.materials != .Viewport) { return needs }
+    for s in slots {
+        let i = std.num.min(s.to_u64(), materials.len() - 1)
+        let .Some(m) = materials[i] else { continue }
+        if m.to_u64() >= p.s.materials.len() { continue }
+        let look = p.paint.look(m, mut k.looks)
+        let n: view SlotNeeds = k.looks.list[look.to_u64()].needs
+        needs[i] = SlotNeeds { material: true, color: copy_paint(n.color), alpha: copy_paint(n.alpha), opaque: n.opaque }
+        out.looks.push((s, look))
+    }
+    needs
+}
+
+/// `gather_point_cloud`. Clouds are turned to Y up whatever the option says, as in Blender.
+priv fn extract_points(c: formats.Points, needs: [SlotNeeds], o: Export) -> Extract {
+    let out = Extract {}
+    let p = PrimitiveOut { slot: 0, mode: .Some(0) }
+    let every: Vec<u32> = [i.to_u32() for i in 0..c.positions.len()]
+    if o.attributes {
+        for a in c.attributes {
+            if a.domain != .Point || !a.name.starts_with("_") { continue }
+            let .Some((width, data, short)) = column_values(a.values) else { continue }
+            p.attributes.push((a.name.clone(), column_blob(Column4 { name: "", width, data, per_vertex: true, short }, every, false)))
+        }
+    }
+    p.attributes.push(("POSITION", real_blob(flat3([yup_place(v, true) for v in c.positions], every), 3, true)))
+    if c.radii.len() == c.positions.len() { p.attributes.push(("_RADIUS", real_blob(c.radii, 1, false))) }
+    if !needs.is_empty() && needs[0].color is .Named(n) && formats.find_attribute(c.attributes, n) is .Some(i) && column_values(c.attributes[i].values) is .Some((width, data, _)) && width == 4 {
+        p.attributes.push(("COLOR_0", real_blob(data, 4, false)))
+    }
+    out.primitives.push(move p)
+    out
+}
+
+/// `add_neutral_bones`: vertices without weights follow a joint that stands still.
+priv fn add_neutral(p: Packer, mut k: Draft) {
+    let done: Vec<u32> = []
+    for i in 0..k.nodes.len() {
+        let m = k.nodes[i].mesh
+        let s = k.nodes[i].skin
+        if m == NONE || s == NONE || !k.meshes[m.to_u64()].made.needs_neutral || done.contains(s) { continue }
+        done.push(s)
+        let armature = k.skins[s.to_u64()].armature
+        let axes = change_of_axes(p.o.yup)
+        let n = NodeOut { name: "neutral_bone", object: NONE }
+        let own = parts(axes)
+        if p.o.yup { n.turn = .Some(own.turn) }
+        k.nodes.push(move n)
+        let made = (k.nodes.len() - 1).to_u32()
+        let .Some(holder) = k.node_of.lookup(armature) else { continue }
+        k.nodes[holder.to_u64()].children.push(made)
+        k.skins[s.to_u64()].joints.push(made)
+        k.skins[s.to_u64()].matrices.push(inverted(at4(axes, p.world[p.t.list[armature.to_u64()].object.to_u64()])))
+    }
+}
