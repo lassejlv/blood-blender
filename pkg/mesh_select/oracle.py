@@ -3,9 +3,9 @@
 
 A case has what the operator driver of tools/parity takes, and also: hide (as select), history (a
 list of ["verts", index], oldest first), active_face, times (how often to run the operator, at most until it cancels), may_cancel
-(true when the operator may refuse: then whether it finished is compared), normal_vector (that of the tool settings, compared too), and
+(true when the operator may refuse: then whether it finished is compared), normal_vector (that of the tool settings, compared too), cursor_at (its place), and
 others: more objects in edit mode, each with mesh, select, hide, history, active_face, groups (name: [[vertex, weight]]),
-materials (names, or null for an empty slot), active_attribute, active_color, active_uv and matrix. view and cursor are rotations as w, x, y, z.
+materials (names, or null for an empty slot), mirror (a modifier: its axes, and whether it merges), active_attribute, active_color, active_uv and matrix. view and cursor are rotations as w, x, y, z.
 """
 import ctypes
 
@@ -33,6 +33,10 @@ def add(name, spec):
             elems[i].select = True
         for i in spec.get("hide", {}).get(key, ()):
             elems[i].hide = True
+    if "mirror" in spec:
+        m = ob.modifiers.new("Mirror", "MIRROR")
+        m.use_axis = spec["mirror"]["axes"]
+        m.use_mirror_merge = spec["mirror"]["merge"]
     for group, weights in spec.get("groups", {}).items():
         g = ob.vertex_groups.new(name=group)
         for i, x in weights:
@@ -87,11 +91,13 @@ def run(case, w):
     scene = bpy.context.scene
     scene.cursor.rotation_mode = "QUATERNION"
     scene.cursor.rotation_quaternion = case.get("cursor", (1, 0, 0, 0))
+    scene.cursor.location = case.get("cursor_at", (0, 0, 0))
     with drivers.window_override():
         if "view" in case:
             # Without a window Blender crashes when it updates a view. DNA_view3d_types.h: RegionView3D
             # starts with winmat, viewmat and viewinv, 16 numbers each, column by column.
             numbers = (ctypes.c_float * 48).from_address(bpy.context.region_data.as_pointer())
+            numbers[16:32] = [x for column in Quaternion(case["view"]).inverted().to_matrix().to_4x4().col for x in column]
             numbers[32:48] = [x for column in Quaternion(case["view"]).to_matrix().to_4x4().col for x in column]
         settings = bpy.context.tool_settings
         settings.mesh_select_mode = mode
@@ -109,7 +115,13 @@ def run(case, w):
         before = [state(ob) for ob in obs], mode
         props = {k: set(v) if isinstance(v, list) and (not v or isinstance(v[0], str)) else v for k, v in case.get("props", {}).items()}
         for i in range(case.get("times", 1)):
-            result = getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **props)
+            try:
+                result = getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **props)
+            except RuntimeError:
+                # An operator that reports an error.
+                if not case.get("may_cancel"):
+                    raise
+                result = {"CANCELLED"}
             if i and "CANCELLED" in result:
                 break
             finished = "FINISHED" in result

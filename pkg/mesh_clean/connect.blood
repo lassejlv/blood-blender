@@ -287,10 +287,12 @@ priv fn connect_selected(mut bm: bmesh.BMesh) -> bool {
     let share = false
     for f in verts[0].faces(bm) { if !f.has(bm, bmesh.HIDDEN) && f.has_vert(bm, verts[1]) { share = true; break } }
     let pair = verts.len() == 2 && !share
+    keep_normals(mut bm)
     let made = if pair { connect_pair(mut bm, verts[0], verts[1]) } else { connect_verts(mut bm, verts, !share) }
     if made.failed || made.edges.is_empty() { return false }
     if pair { bm.select_edges(made.edges) }
     bm.select_mode_flush()
+    restore_normals(mut bm, false)
     true
 }
 
@@ -440,6 +442,115 @@ impl ops.Operator for VertConnectNonplanar {
     fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
     fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
         each_selected(mut c, bmesh.FACE) { mut bm => bm.select_faces(connect_nonplanar(mut bm, bm.faces_with(bmesh.SELECT), p.angle_limit)) }
+        .Finished
+    }
+}
+
+/// `bm_vert_connect_pair`: answers whether there is a new edge. The new ones get selected.
+priv fn join_pair(mut bm: bmesh.BMesh, a: bmesh.Vert, b: bmesh.Vert, normals: bool) -> bool {
+    let old = bm.totedge()
+    if normals { bm.vert_normal_update(a); bm.vert_normal_update(b) }
+    bm.select_edges(connect_pair(mut bm, a, b).edges)
+    bm.totedge() != old
+}
+
+/// `bm_vert_connect_select_history_edge_to_vert_path`: edges selected one by one as two rows of
+/// vertices, which the first edge joins.
+priv fn path_of_edges(bm: bmesh.BMesh, edges: [bmesh.Edge]) -> Vec<bmesh.Vert> {
+    let out: Vec<bmesh.Vert> = []
+    let side = false
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if i > 0 {
+            let old = edges[i - 1]
+            let best: Option<(bmesh.Loop, bmesh.Loop)> = .None
+            for l in e.loops(bm) {
+                if best is .Some(b) && l.f(bm).len(bm) >= b.0.f(bm).len(bm) { continue }
+                let other = l.f(bm).edge_loop(bm, old)
+                if !other.is_nil() { best = .Some((l, other)) }
+            }
+            if best is .Some(b) { if (e.v1(bm) != b.0.v(bm)) == (old.v1(bm) != b.1.v(bm)) { side = !side } }
+            else if geom.is_quad_flip_v3(e.v1(bm).co(bm), e.v2(bm).co(bm), old.v2(bm).co(bm), old.v1(bm).co(bm)) != 0 { side = !side }
+        }
+        let (a, b) = if side { (e.v2(bm), e.v1(bm)) } else { (e.v1(bm), e.v2(bm)) }
+        if out.is_empty() || out[out.len() - 1] != a { out.push(a) }
+        if out[0] != b { let had = out; out = [b]; for v in had { out.push(v) } }
+    }
+    out
+}
+
+/// `bm_vert_is_select_history_open`: whether one selected edge ends at each.
+priv fn is_open(bm: bmesh.BMesh, a: bmesh.Vert, b: bmesh.Vert) -> bool {
+    bmesh.count_with(bm, a.edges(bm), bmesh.SELECT) == 1 && bmesh.count_with(bm, b.edges(bm), bmesh.SELECT) == 1
+}
+
+/// `bm_vert_connect_select_history`: connects vertices one after the other, over the faces between them
+/// or, when one has no faces, with new edges. When all are connected already, the last with the first.
+pub fn connect_path(mut bm: bmesh.BMesh, path: [bmesh.Vert]) -> bool {
+    let n = path.len()
+    if n < 2 || bm.totvertsel <= 2 { return false }
+    let (a, b) = (path[0], path[n - 1])
+    let changed = false
+    if path.any({ v => v.e(bm).is_nil() || v.is_wire(bm) }) {
+        for i in 1..n {
+            if !bm.edge_exists(path[i - 1], path[i]).is_nil() { continue }
+            let e = bm.edge_create(path[i - 1], path[i], bmesh.Edge.NIL)
+            bm.edge_select_set(e, true)
+            changed = true
+        }
+        if !changed && is_open(bm, a, b) { let e = bm.edge_create(a, b, bmesh.Edge.NIL); bm.edge_select_set(e, true) }
+        return true
+    }
+    if n == bm.totvertsel.to_u64() {
+        // The normals from before, or the first cuts would turn the next ones.
+        for v in path { bm.vert_normal_update(v) }
+        let normals = [v.no(bm) for v in path]
+        for i in 1..n {
+            if !bm.edge_exists(path[i - 1], path[i]).is_nil() { continue }
+            bm.v[path[i - 1].at()].no = normals[i - 1]
+            bm.v[path[i].at()].no = normals[i]
+            if join_pair(mut bm, path[i - 1], path[i], false) { changed = true }
+        }
+        if changed { return true }
+    }
+    is_open(bm, a, b) && join_pair(mut bm, a, b, true)
+}
+
+/// Connect vertices by their selection order, creating edges, splitting faces
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.vert_connect_path", name: "Vertex Connect Path")
+pub struct VertConnectPath {
+}
+
+impl ops.Operator for VertConnectPath {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let (pair, faces, mixed) = (false, false, false)
+        let n = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            let (verts, edges, any_face): (Vec<bmesh.Vert>, Vec<bmesh.Edge>, bool) = ([], [], false)
+            for x in bm.selected { match x { .Vert(v) => verts.push(v), .Edge(e) => edges.push(e), .Face(_) => any_face = true } }
+            if bm.totvertsel == 0 { false }
+            // The order does not matter for two.
+            else if bm.totvertsel == 2 { pair = true; connect_selected(mut bm) }
+            else if any_face || !verts.is_empty() && !edges.is_empty() {
+                if any_face && verts.is_empty() && edges.is_empty() { faces = true } else { mixed = true }
+                false
+            } else {
+                if !edges.is_empty() && edges.len() == bm.totedgesel.to_u64() { verts = path_of_edges(bm, edges) }
+                keep_normals(mut bm)
+                if connect_path(mut bm, verts) {
+                    bm.select_mode_flush()
+                    restore_normals(mut bm, false)
+                    true
+                } else { false }
+            }
+        }
+        if n == 0 {
+            fail .Failed(if mixed { "Could not connect mixed selection types: select only vertices or only edges, one by one" }
+                else if faces { "Could not connect a face selection: select vertices or edges one by one" }
+                else if pair { "Could not connect vertices" }
+                else { "Invalid selection order: select vertices or edges one by one" })
+        }
         .Finished
     }
 }
