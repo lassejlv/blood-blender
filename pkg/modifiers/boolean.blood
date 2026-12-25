@@ -85,6 +85,7 @@ impl core.ModifierKind for Boolean {
             ids.push(p.object)
         } else {
             if p.collection.is_none() && p.solver != .Exact { return }
+            // Blender says so, though Manifold can do it too.
             if p.solver == .Float && p.operation == .Intersect {
                 fail core.ModifierError { why: "Cannot execute, intersect only available using exact solver" }
             }
@@ -94,7 +95,9 @@ impl core.ModifierKind for Boolean {
             }
         }
         let world_to_object = core.invert(c.graph.matrix_world(c.object))
-        if p.solver != .Exact { fail core.ModifierError { why: "Only the Exact Boolean solver is installed" } }
+        if p.solver == .Float { float_boolean(p, c, mut m, ids, world_to_object)?; return }
+        let names: Vec<str> = []
+        names.push(c.doc.main.objects.name(c.object).to_owned())
         let inputs: Vec<BooleanInput> = [BooleanInput { mesh: boolean_mesh(m)?, transform: math.Mat4.IDENTITY, materials: [] }]
         let slots = m.materials.clone()
         if p.material_mode == .Transfer && slots.is_empty() { slots.push(core.Ptr.NONE) }
@@ -107,8 +110,9 @@ impl core.ModifierKind for Boolean {
             let transform = world_to_object.mul(c.graph.matrix_world(id))
             let remap = boolean_materials(p, mut slots, other)
             inputs.push(BooleanInput { mesh: boolean_mesh(other)?, transform, materials: move remap })
+            names.push(c.doc.main.objects.name(id).to_owned())
         }
-        let result = solve_boolean(inputs,p)
+        let result = solve_boolean(inputs, p) catch { why => fail core.ModifierError { why: refusal(why, names) } }
         let original_count = m.verts_num()
         let weights: Vec<core.Weight> = []
         let offsets: Vec<u32> = []
@@ -139,14 +143,122 @@ impl core.ModifierKind for Boolean {
 
 struct BooleanInput { mesh: exact.Mesh, transform: math.Mat4, materials: Vec<i32> }
 
-priv fn solve_boolean(inputs: [BooleanInput], p: Boolean) -> exact.Output {
+priv fn solve_boolean(inputs: [BooleanInput], p: Boolean) -> exact.Output fails { exact.BooleanError } {
     let ops: Vec<exact.Operand> = []
     for input in inputs { ops.push(exact.Operand { mesh: input.mesh, transform: input.transform, materials: input.materials }) }
     let options = exact.Options {
+        solver: if p.solver == .Manifold { .Manifold } else { .Exact },
         op: match p.operation { .Intersect => .Intersect, .Difference => .Difference, .Union => .Union },
         self_intersection: p.use_self || inputs.len() == 1, hole_tolerant: p.use_hole_tolerant, threshold: p.double_threshold,
     }
-    provide { std.tasks.Tasks.Deterministic } { exact.solid.boolean(ops, options) }
+    provide { std.tasks.Tasks.Deterministic } { exact.boolean(ops, options)? }
+}
+
+priv fn refusal(x: exact.BooleanError, names: Vec<str>) -> str {
+    match x {
+        .NonManifold { operands } => if operands.is_empty() { "Cannot execute, non-manifold inputs" } else {
+            let which = std.text.join(["'${names[i.to_u64()]}'" for i in operands], ", ")
+            "Cannot execute, object(s) $which have non-manifold geometry"
+        },
+        .TooBig => "Cannot execute, the result is too big",
+        .Unknown => "Cannot execute, unknown error",
+    }
+}
+
+/// The Float solver, one operand after the other. `modify_mesh` of MOD_boolean.cc.
+priv fn float_boolean(p: Boolean, c: core.ModifierContext, mut m: core.Mesh, ids: Vec<core.Ptr>, world_to_object: math.Mat4) fails { core.ModifierError } {
+    let slots = m.materials.clone()
+    let home = exact.solid.is_mirrored(c.graph.matrix_world(c.object))
+    for id in ids {
+        if id == c.object { continue }
+        let .Some(other) = c.graph.mesh(c.doc, id) else {
+            if p.operand_type == .Object { return }
+            fail core.ModifierError { why: "Cannot execute, the selected collection contains non mesh objects" }
+        }
+        let at = world_to_object.mul(c.graph.matrix_world(id))
+        // `get_quick_mesh`, for a single object only.
+        if p.operand_type == .Object && (m.faces_num() == 0 || other.faces_num() == 0) {
+            if p.operation == .Intersect { m = core.Mesh { materials: m.materials.clone(), vertex_groups: m.vertex_groups.clone() } }
+            else if p.operation == .Union && m.faces_num() == 0 { m = other.to_owned(); for v in mut m.positions { v = exact.solid.transform(at, v) } }
+            return
+        }
+        cut_with(p, mut m, other, at, exact.solid.is_mirrored(c.graph.matrix_world(id)) != home, boolean_materials(Boolean { material_mode: .Index }, mut slots, other))
+    }
+}
+
+/// `BMD_mesh_bm_create` and `BMD_mesh_intersection`: the operand comes first, and its normals are turned
+/// with it instead of worked out again.
+priv fn cut_with(p: Boolean, mut m: core.Mesh, other: core.Mesh, at: math.Mat4, flip: bool, remap: Vec<i32>) {
+    let (verts, faces) = (other.verts_num(), other.faces_num())
+    let bm = bmesh.from_mesh(both_meshes(other, m), bmesh.SELECT_VERTEX)
+    if flip { bm.reverse_faces([bmesh.Face { i: i.to_u32() } for i in 0..faces]) }
+    let tris = bm.corner_tris_beauty()
+    for i in 0..verts { bm.v[i].co = exact.solid.transform(at, bm.v[i].co) }
+    let back = math.Mat3.from_mat4(at).try_inverse() ?? math.Mat3.IDENTITY
+    let sign: f32 = if flip { -1.0 } else { 1.0 }
+    for i in 0..faces {
+        let no = bm.f[i].no
+        bm.f[i].no = geom.normalize3(geom.v3(geom.dot3(back.x_axis, no) * sign, geom.dot3(back.y_axis, no) * sign, geom.dot3(back.z_axis, no) * sign))
+        let slot = bm.f[i].mat_nr
+        bm.f[i].mat_nr = if slot >= 0 && slot.to_u64() < other.materials.len() { remap[slot.to_u64()] } else { 0 }
+    }
+    let how = bmesh.Intersect { boolean: .Some(match p.operation { .Intersect => .Intersect, .Union => .Union, .Difference => .Difference }), eps: p.double_threshold }
+    let _ = bm.intersect_tris([if i < faces { 1i32 } else { 0 } for i in 0..bm.f.len()], how, tris)
+    bm.to_mesh(mut m)
+}
+
+/// `a` and `b` in one mesh, `a` first. Attributes that only one has are blank on the other, and blank
+/// colours are white. Weights keep the number of their group. The rest is that of `b`.
+priv fn both_meshes(a: core.Mesh, b: core.Mesh) -> core.Mesh {
+    let out = b.clone()
+    let (nv, ne, nc) = (a.verts_num().to_u32(), a.edges_num().to_u32(), a.corners_num().to_u32())
+    out.positions = a.positions.clone()
+    for v in b.positions { out.positions.push(v) }
+    out.edges = a.edges.clone()
+    for e in b.edges { out.edges.push([e[0] + nv, e[1] + nv]) }
+    out.face_offsets = a.face_offsets.clone()
+    for i in 1..b.face_offsets.len() { out.face_offsets.push(b.face_offsets[i] + nc) }
+    out.corner_verts = a.corner_verts.clone()
+    for v in b.corner_verts { out.corner_verts.push(v + nv) }
+    out.corner_edges = a.corner_edges.clone()
+    for e in b.corner_edges { out.corner_edges.push(e + ne) }
+    out.attributes = []
+    for x in b.attributes {
+        let first = blank_like(x.data, a.domain_size(x.domain))
+        for y in a.attributes { if y.name == x.name && y.domain == x.domain && y.data.type_name() == x.data.type_name() { first = y.data.clone() } }
+        first.append(x.data.clone())
+        out.attributes.push(core.Attribute { name: x.name.clone(), domain: x.domain, data: first })
+    }
+    for y in a.attributes {
+        if b.attributes.any({ x => x.name == y.name }) { continue }
+        let data = y.data.clone()
+        data.append(blank_like(y.data, b.domain_size(y.domain)))
+        out.attributes.push(core.Attribute { name: y.name.clone(), domain: y.domain, data })
+    }
+    if !a.weight_offsets.is_empty() || !b.weight_offsets.is_empty() {
+        out.weight_offsets = [0]
+        out.weights = []
+        add_weights(mut out, a)
+        add_weights(mut out, b)
+    }
+    out.select_history.clear()
+    out.active_face = -1
+    out
+}
+
+priv fn add_weights(mut out: core.Mesh, m: core.Mesh) {
+    for v in 0..m.verts_num() {
+        if !m.weight_offsets.is_empty() { for k in m.weight_offsets[v].to_u64()..m.weight_offsets[v + 1].to_u64() { out.weights.push(m.weights[k]) } }
+        out.weight_offsets.push(out.weights.len().to_u32())
+    }
+}
+
+priv fn blank_like(d: core.AttrData, count: u64) -> core.AttrData {
+    match d {
+        .FloatColor(_) => .FloatColor(Vec.filled(count, math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 })),
+        .ByteColor(_) => .ByteColor(Vec.filled(count, [255, 255, 255, 255])),
+        _ => d.zeros(count),
+    }
 }
 
 priv fn boolean_materials(p: Boolean, mut slots: Vec<core.Ptr>, src: core.Mesh) -> Vec<i32> {
