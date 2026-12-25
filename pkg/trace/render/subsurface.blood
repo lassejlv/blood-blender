@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender intern/cycles/kernel/integrator/{subsurface,subsurface_disk,subsurface_random_walk}.h
+// (Apache-2.0, Blender Foundation).
+//
+// Light that enters a surface and leaves it somewhere else. The colour and size of the medium come from
+// the material library; this file only walks.
+
+namespace trace
+
+const WALK_MOST: u32 = 256
+/// After this many steps anisotropic scattering is replaced by a similar isotropic one.
+const WALK_SIMILAR: u32 = 9
+const WALK_FAINT: f32 = 0.000001
+
+const DIM_WALK_DIRECTION: u32 = 0
+const DIM_WALK_CHANNEL: u32 = 1
+const DIM_WALK_DISTANCE: u32 = 2
+const DIM_WALK_STRATEGY: u32 = 3
+const DIM_WALK_SIDE: u32 = 4
+const DIM_DISK: u32 = 0
+const DIM_DISK_RESAMPLE: u32 = 1
+
+@inline(always)
+priv fn mix3(a: math.Vec3, b: math.Vec3, t: f32) -> math.Vec3 { a.add(b.sub(a).scale(t)) }
+
+/// `direction_from_cosine`
+priv fn around(axis: math.Vec3, cos: f32, r: f32) -> math.Vec3 {
+    let f = orthonormals(axis)
+    let sin = sin_from_cos(cos)
+    let phi = TWO_PI * r
+    blend3(f.t, sin * phi.cos(), f.b, sin * phi.sin(), axis, cos)
+}
+
+priv fn hg_cos(g: f32, r: f32) -> f32 {
+    let c = 1.0 - 2.0 * r
+    if g.abs() < 0.001 { return c }
+    let t = (1.0 - g * g) / (1.0 - g * c)
+    (1.0 + g * g - t * t) / (2.0 * g)
+}
+
+/// `subsurface_random_walk_pdf`
+priv fn walk_pdf(sigma: math.Vec3, t: f32, hit: bool) -> math.Vec3 {
+    let through = transmission(sigma, t)
+    if hit { through } else { mul3(sigma, through) }
+}
+
+/// `subsurface_random_walk`: leaves the ray at the way out, still pointing outwards.
+priv fn walk_under<M: Materials>(k: Kernel, m: M, mut st: Stack, mut p: Path, lobe: Lobe, n: math.Vec3, object: u32, prim: u32) -> Option<Hit> {
+    let start = p.ray.p
+    let ray = Ray { p: start, d: p.ray.d, time: p.ray.time, dp: p.ray.dp }
+    let medium = Materials.scatter_medium(m, lobe, p.throughput)
+    let throughput = medium.throughput
+    let first = Medium { sigma_t: medium.sigma_t, sigma_s: mul3(medium.sigma_t, medium.albedo), g: medium.g }
+    let highest = max3(medium.albedo)
+    // `diffusion_length_dwivedi`
+    let reach = 1.0 / (1.0 - highest.pow(2.44294 - 0.0215813 * highest + 0.578637 / highest)).sqrt()
+    if reach == 1.0 { return .None }
+    let phase_log = ((reach + 1.0) / (reach - 1.0)).ln()
+    let reduced = first.sigma_s.scale(1.0 - first.g)
+    let later = Medium { sigma_t: first.sigma_t.sub(first.sigma_s).add(reduced), sigma_s: reduced, g: 0.0 }
+    let first_guided = 1.0 - fmax(0.5, first.g.abs().pow(0.125))
+    let rng = p.rng.scrambled(0xdead_beef)
+    let opposite: Option<f32> = .None
+    let q = LocalHits { object, closest: true, skip: prim }
+    for step in 0u32..WALK_MOST {
+        rng.offset += DIM_BOUNCE
+        let near = step <= WALK_SIMILAR
+        let v = if near { first } else { later }
+        let guided_share: f32 = if near { first_guided } else { 0.75 }
+        let r_channel = rng.d1(k.sampler, DIM_WALK_CHANNEL)
+        let channels = channel_pdf(mul3(throughput, medium.albedo))
+        let sigma = axis(v.sigma_t, choose_channel(channels, mut r_channel))
+        let r_distance = rng.d1(k.sampler, DIM_WALK_DISTANCE)
+        let back_share: f32 = 0.0
+        let ahead: f32 = 0.0
+        let behind: f32 = 0.0
+        let ahead_stretch: f32 = 1.0
+        let behind_stretch: f32 = 1.0
+        if step > 0 {
+            let guided = rng.d1(k.sampler, DIM_WALK_STRATEGY) < guided_share
+            let backward = false
+            if opposite is .Some(depth) {
+                let x = fclamp(ray.p.sub(start).dot(n.neg()), 0.0, depth)
+                back_share = 1.0 / (1.0 + ((depth - 2.0 * x) / reach).exp())
+                backward = rng.d1(k.sampler, DIM_WALK_SIDE) < back_share
+            }
+            let r = rng.d2(k.sampler, DIM_WALK_DIRECTION)
+            let cos: f32 = 0.0
+            let pdf: f32 = 0.0
+            if guided {
+                cos = reach - (reach + 1.0) * (-r.x * phase_log).exp()
+                if backward { cos = -cos }
+                let d = around(n, cos, r.y)
+                pdf = hg(ray.d.dot(d), v.g)
+                ray.d = d
+            } else {
+                let c = hg_cos(v.g, r.x)
+                pdf = hg(c, v.g)
+                ray.d = around(ray.d, c, r.y)
+                cos = ray.d.dot(n)
+            }
+            ahead = 0.5 * INV_PI * (1.0 / ((reach - cos) * phase_log)) / pdf
+            behind = 0.5 * INV_PI * (1.0 / ((reach + cos) * phase_log)) / pdf
+            ahead_stretch = 1.0 - cos / reach
+            behind_stretch = 1.0 + cos / reach
+            if guided { sigma *= if backward { behind_stretch } else { ahead_stretch } }
+        }
+        let t = -(1.0 - r_distance).ln() / sigma
+        ray.tmax = if step == 0 { fmax(t, 10.0 / fmin(v.sigma_t.x, fmin(v.sigma_t.y, v.sigma_t.z))) } else { t }
+        if step > 0 { q.skip = NONE }
+        let _ = q.trace(k, ray, mut st)
+        let hit = q.count > 0
+        if hit { ray.tmax = q.hits[0].t }
+        if step == 0 {
+            if hit { opposite = .Some(madd(ray.p, ray.d, ray.tmax).sub(start).dot(n.neg())) }
+            hit = ray.tmax < t
+        }
+        if hit { t = ray.tmax }
+        ray.p = madd(ray.p, ray.d, t)
+        let through = transmission(v.sigma_t, t)
+        let pdf = if hit { through } else { mul3(v.sigma_t, through) }
+        if step > 0 {
+            let guided = walk_pdf(v.sigma_t.scale(ahead_stretch), t, hit)
+            guided = if opposite is .Some(_) {
+                mix3(guided.scale(ahead), walk_pdf(v.sigma_t.scale(behind_stretch), t, hit).scale(behind), back_share)
+            } else { guided.scale(ahead) }
+            pdf = mix3(pdf, guided, guided_share)
+        }
+        let gain = if hit { through } else { mul3(v.sigma_s, through) }
+        let den = channels.dot(pdf)
+        throughput = mul3(throughput, v3(gain.x / den, gain.y / den, gain.z / den))
+        if hit {
+            p.throughput = throughput
+            p.ray = ray
+            return .Some(q.hits[0])
+        }
+        if max3(throughput) < WALK_FAINT { break }
+    }
+    .None
+}
+
+@derive(Copy)
+struct Medium { sigma_t: math.Vec3, sigma_s: math.Vec3, g: f32 }
+
+/// `subsurface_disk`: looks for a way out on a disk around the entry.
+priv fn probe_disk<M: Materials>(k: Kernel, m: M, mut st: Stack, mut p: Path, lobe: Lobe, n: math.Vec3, object: u32, back: bool) -> Option<Hit> {
+    let r = p.rng.d2(k.sampler, DIM_DISK)
+    let start = p.ray.p
+    let frame = orthonormals(n)
+    let (up, t, b, pick, angle) = if r.y < 0.5 {
+        (n, frame.t, frame.b, v3(0.5, 0.25, 0.25), r.y * 2.0)
+    } else if r.y < 0.75 {
+        (frame.t, n, frame.b, v3(0.25, 0.5, 0.25), (r.y - 0.5) * 4.0)
+    } else {
+        (frame.b, frame.t, n, v3(0.25, 0.25, 0.5), (r.y - 0.75) * 4.0)
+    }
+    let phi = TWO_PI * angle
+    let (distance, height) = Materials.disk_sample(m, lobe, r.x)
+    let ray = Ray {
+        p: madd(start, up, height).add(t.scale(distance * phi.cos()).add(b.scale(distance * phi.sin()))), d: up.neg(),
+        tmax: 2.0 * height, dp: p.ray.dp, time: p.ray.time,
+    }
+    let q = LocalHits { object, random: Lcg.new(p.rng, 0x68bc_21eb) }
+    let _ = q.trace(k, ray, mut st)
+    let count = std.num.min(q.count, 4).to_u64()
+    if count == 0 { return .None }
+    for i in 1..count {
+        let at = i
+        while at > 0 && q.hits[at - 1].t > q.hits[at].t {
+            let h = q.hits[at]
+            q.hits[at] = q.hits[at - 1]
+            q.hits[at - 1] = h
+            at -= 1
+        }
+    }
+    let (_, density) = Materials.disk_profile(m, lobe, distance)
+    let weights: [math.Vec3; 4] = [ZERO3; 4]
+    let normals: [math.Vec3; 4] = [ZERO3; 4]
+    let sum: f32 = 0.0
+    let other = Shading {}
+    for i in 0..count {
+        other.from_hit(k, ray, q.hits[i])
+        let outward = (other.flag & SR_BACKFACING != 0) == back
+        normals[i] = if outward { other.ng } else { other.ng.neg() }
+        let pdf = pick.mul(abs3(v3(up.dot(other.ng), t.dot(other.ng), b.dot(other.ng))))
+        let w = pdf.x / (sqr(pdf.x) + sqr(pdf.y) + sqr(pdf.z))
+        if q.count > 4 { w *= q.count.to_f32() / 4.0 }
+        let (value, _) = Materials.disk_profile(m, lobe, len3(madd(ray.p, ray.d, q.hits[i].t).sub(start)))
+        weights[i] = if density > 0.0 { v3(value.x / density, value.y / density, value.z / density).scale(w) } else { ZERO3 }
+        sum += average3(abs3(weights[i]))
+    }
+    if sum == 0.0 { return .None }
+    let chosen = p.rng.d1(k.sampler, DIM_DISK_RESAMPLE) * sum
+    let before: f32 = 0.0
+    for i in 0..count {
+        let share = average3(abs3(weights[i]))
+        if chosen < before + share {
+            p.throughput = mul3(p.throughput, weights[i].scale(sum).scale(1.0 / share))
+            p.ray = ray
+            p.ray.p = madd(ray.p, ray.d, q.hits[i].t)
+            p.ray.d = normals[i]
+            p.ray.tmax = 1.0
+            return .Some(q.hits[i])
+        }
+        before += share
+    }
+    .None
+}
+
+/// `subsurface_bounce` and `subsurface_scatter`: into the object and out again. The next step of the path shades
+/// the way out as a white diffuse surface.
+fn under_surface<M: Materials>(k: Kernel, m: M, s: Shading, mut st: Stack, mut p: Path, at: u64) -> u32 {
+    let lobe = s.lobes[at]
+    p.ray = Ray { p: s.p, d: p.ray.d, time: p.ray.time, dp: s.dp }
+    p.rng.offset += DIM_BOUNCE
+    let weight = lobe.weight
+    if s.lobes.len() > 1 {
+        let sum: f32 = 0.0
+        for l in s.lobes { if l.class & LOBE_SURFACE != 0 { sum += l.sample_weight } }
+        weight = weight.scale(sum / lobe.sample_weight)
+    }
+    p.throughput = mul3(p.throughput, weight)
+    p.visibility &= ~VISIBLE_CAMERA
+    if p.bounce == 0 {
+        p.diffuse = ONE3
+        p.glossy = ZERO3
+    }
+    let found = if Materials.is_disk(m, lobe) { probe_disk(k, m, mut st, mut p, lobe, s.ng, s.object, s.flag & SR_BACKFACING != 0) } else {
+        let .Some(d) = Materials.enter(m, s, lobe, p.rng.d2(k.sampler, DIM_WALK_DIRECTION)) else { return LABEL_NONE }
+        if s.ng.dot(d) >= 0.0 { return LABEL_NONE }
+        p.ray.d = d
+        walk_under(k, m, mut st, mut p, lobe, s.n, s.object, s.prim)
+    }
+    let .Some(hit) = found else { return LABEL_NONE }
+    p.ray.p = p.ray.p.add(p.ray.d.scale(p.ray.tmax).scale(2.0))
+    p.ray.d = p.ray.d.neg()
+    p.hit = hit
+    p.rng.offset += DIM_BOUNCE
+    p.flag |= PATH_SUBSURFACE
+    p.phase = .Surface
+    LABEL_SUBSURFACE
+}
+
+/// `subsurface_shader_data_setup`
+fn Shading.way_out<M: Materials>(mut s: Shading, m: M, evaluated: bool) {
+    let n = ZERO3
+    if evaluated { for l in s.lobes { if l.class == LOBE_SUBSURFACE { n = madd(n, l.n, average3(l.weight).abs()) } } }
+    s.flag &= ~SR_CLOSURES
+    s.lobes.clear()
+    s.max_lobes = MAX_LOBES
+    s.add_lobe(Materials.white(m, if is_zero3(n) { s.n } else { normalize(n) }), false)
+}
