@@ -316,6 +316,29 @@ CHECKS[-1]["cases"] = [growing(k, 10 + k, {**ALIKE, "minimum_distance": 0.12}, s
     growing(1, 25, {"density_mode": "ADD", "minimum_distance": 0.6}, stroke=SPOTS, brush={"size": 300}, toggle="INVERT"),
     one_triangle(growing(0, 26, {"density_mode": "ADD", "minimum_distance": 0.1}, stroke=SPOTS, brush={"size": 240}), 3),
     one_triangle(growing(1, 27, {**ALIKE, "minimum_distance": 0.15}, stroke=SPOTS, brush={"size": 300, "strength": 0.6}), 3)]
+
+
+def by_mouse(op, cases, area="sculpt_curves", mode="SCULPT_CURVES"):
+    CHECKS.append({"name": op, "feature": "op.%s.%s" % (area, op), "driver": "./window.py:run", "tolerance": {"abs": 2e-5, "rel": 2e-5},
+                   "case": {"shapes": "./shapes.json", "views": "./views.json", "mode": mode}, "cases": cases})
+
+
+by_mouse("brush_stroke", [{**STROKES[0], "tool": "COMB"}, {**STROKES[4], "tool": "SMOOTH"}, {**STROKES[5], "tool": "SELECTION_PAINT", "toggle": "SMOOTH"},
+                          {**STROKES[1], "tool": "PINCH", "toggle": "INVERT"}, {**STROKES[2], "tool": "COMB", "toggle": "SMOOTH"}, {**rooted(3), "tool": "PUFF"}])
+FEW = {".selection": ["POINT", "BOOLEAN", points("lawn", 50, 0.06)]}
+MOST = {".selection": ["POINT", "BOOLEAN", points("lawn", 51, 0.9)]}
+RIGHT, LEFT = drag((0, 0), (20, 0), (45, 3)), drag((0, 0), (-15, 0), (-38, 3))
+by_mouse("select_grow", [{"objects": [{**GRASS, "attributes": a}], "view": v, "stroke": s} for a in (FEW, MOST) for v in ("front", "deep") for s in (RIGHT, LEFT)] +
+         [{"objects": [{**GRASS, "attributes": SOME, "data": {"selection_domain": "CURVE"}}], "view": "side", "stroke": s} for s in (RIGHT, LEFT)] +
+         [{"objects": [plain("lawn", attributes=FEW, matrix=MOVED)], "view": "side", "stroke": RIGHT}])
+by_mouse("min_distance_edit", [{**rooted(3, stroke=drag((0, 0), (30, 0), (x, 10))), "tool": "DENSITY", "brush": {"settings": {"minimum_distance": d}}}
+                               for x, d in ((90, 0.1), (-170, 0.3), (240, 0.02))])
+PICKS = [drag(p) for p in ((-60, 60), (150, 10), (10, -100), (-200, 90))]
+# Where both find no curve close enough to the mouse.
+MISSES = [("bezier", PICKS[0]), ("bezier", PICKS[3]), ("loops", PICKS[0])]
+by_mouse("select_linked_pick", [{"objects": [o], "view": v, "stroke": p, "props": {"deselect": d}} for o, v, d in (
+    (picked("lawn", 60, 0.3), "front", False), (picked("mixed", 61, 0.5), "side", True), (picked("bezier", 62, 0.3), "deep", False), (whole("mixed", 63), "side", False),
+    (plain("loops"), "front", True)) for p in PICKS if (o["shape"], p) not in MISSES], area="curves", mode="EDIT")
 merged = {}
 for c in CHECKS:
     key = json.dumps({k: v for k, v in c.items() if k != "cases"})

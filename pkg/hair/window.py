@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Paints with a brush of hair sculpt mode in the real Blender, on a screen that only exists in memory.
+"""Runs the brushes of hair sculpt mode, and operators that follow the mouse, in the real Blender, on a screen that only
+exists in memory.
 
 A case holds what oracle.py says, and:
     view     a name in views.json, which has the size of the region and the matrices of the view
     brush    properties of the brush, those of curves_sculpt_settings under "settings"
-    stroke   where the brush paints, in pixels of the region from the lower left corner
+    tool     the brush, when the feature does not name it
+    stroke   where the mouse goes and the brush paints, in pixels of the region from the lower left corner
     before   operators that run first, with their properties
     random   the number that Blender gets where it asks for a random one, see fixed_random.c. The port gets seed, which is
              what Blender makes of it: the first number of a Mersenne Twister.
@@ -84,32 +86,7 @@ def write_views():
     return out
 
 
-def paint(case):
-    """What happens in the window. Each yield lets Blender handle its events."""
-    import bpy
-    import oracle
-    context = bpy.context
-    for ob in list(bpy.data.objects):
-        bpy.data.objects.remove(ob)
-    at = look(context, case["view"])
-    with context.temp_override(**at):
-        with open(case["shapes"]) as f:
-            shapes = json.load(f)
-        for spec in case.get("meshes", ()):
-            oracle.add_mesh(spec)
-        obs = [oracle.add(spec, shapes) for spec in case["objects"]]
-        context.view_layer.objects.active = obs[0]
-        obs[0].select_set(True)
-        bpy.ops.object.mode_set(mode="SCULPT_CURVES")
-        for op, props in case.get("before", ()):
-            module, name = op.split(".")
-            getattr(getattr(bpy.ops, module), name)(**props)
-    yield
-    yield
-    with open(case["views"]) as f:
-        want = json.load(f)[case["view"]]
-    if matrices(at["region"], at["area"].spaces.active.region_3d) != want:
-        raise RuntimeError("the view is not that of views.json")
+def the_brush(context, case):
     brush = context.tool_settings.curves_sculpt.brush
     # Otherwise they come from the settings that all brushes share.
     brush.use_unified_size = brush.use_unified_strength = False
@@ -123,13 +100,46 @@ def paint(case):
     for k, v in own.items():
         setattr(brush.curves_sculpt_settings, k, v)
     brush.use_frontface = False
-    brush.curves_sculpt_brush_type = case["feature"].split(".")[-1]
+    brush.curves_sculpt_brush_type = case.get("tool", "COMB") if case["feature"].startswith("op.") else case["feature"].split(".")[-1]
     for key, value in case.get("brush", {}).items():
         if key == "settings":
             for k, v in value.items():
                 setattr(brush.curves_sculpt_settings, k, v)
         else:
             setattr(brush, key, value)
+    return brush
+
+
+def paint(case):
+    """What happens in the window. Each yield lets Blender handle its events."""
+    import bpy
+    import items
+    import oracle
+    context = bpy.context
+    for ob in list(bpy.data.objects):
+        bpy.data.objects.remove(ob)
+    at = look(context, case["view"])
+    with context.temp_override(**at):
+        with open(case["shapes"]) as f:
+            shapes = json.load(f)
+        for spec in case.get("meshes", ()):
+            oracle.add_mesh(spec)
+        obs = [oracle.add(spec, shapes) for spec in case["objects"]]
+        context.view_layer.objects.active = obs[0]
+        obs[0].select_set(True)
+        bpy.ops.object.mode_set(mode=case["mode"])
+        for op, props in case.get("before", ()):
+            module, name = op.split(".")
+            getattr(getattr(bpy.ops, module), name)(**props)
+    yield
+    yield
+    with open(case["views"]) as f:
+        want = json.load(f)[case["view"]]
+    if matrices(at["region"], at["area"].spaces.active.region_3d) != want:
+        raise RuntimeError("the view is not that of views.json")
+    feature = case["feature"]
+    if case["mode"] == "SCULPT_CURVES":
+        brush = the_brush(context, case)
     yield
     before = oracle.everything(oracle.Plain())
     places = [(at["region"].x + x, at["region"].y + y) for x, y in case["stroke"]]
@@ -138,19 +148,33 @@ def paint(case):
     yield
     yield
     with context.temp_override(**at):
+        painting = feature.startswith("brush.") or feature.endswith("brush_stroke")
+        if not painting:
+            module, name = feature[3:].split(".")
+            answer = getattr(getattr(bpy.ops, module), name)("INVOKE_DEFAULT", **case.get("props", {}))
         toggle = case.get("toggle")
-        answer = bpy.ops.sculpt_curves.brush_stroke("INVOKE_DEFAULT", mode="INVERT" if toggle == "INVERT" else "NORMAL", brush_toggle="SMOOTH" if toggle == "SMOOTH" else "None")
-    if "RUNNING_MODAL" not in answer:
+        if painting:
+            answer = bpy.ops.sculpt_curves.brush_stroke("INVOKE_DEFAULT", mode="INVERT" if toggle == "INVERT" else "NORMAL", brush_toggle="SMOOTH" if toggle == "SMOOTH" else "None")
+    if not answer & {"RUNNING_MODAL", "FINISHED"}:
         raise RuntimeError("the operator answered %s" % sorted(answer))
     yield
     for p in places[1:]:
         mouse("MOUSEMOVE", "NOTHING", p)
         yield
-    mouse("LEFTMOUSE", "RELEASE", places[-1])
+    if "RUNNING_MODAL" in answer:
+        if not painting:
+            mouse("LEFTMOUSE", "PRESS", places[-1])
+            yield
+        mouse("LEFTMOUSE", "RELEASE", places[-1])
     yield
     yield
     out = oracle.everything(oracle.Plain())
-    return {"out": out, "changed": out != before}
+    changed = out != before
+    if feature.endswith("min_distance_edit"):
+        distance = brush.curves_sculpt_settings.minimum_distance
+        out["minimum distance"] = items.values([distance], oracle.Plain(), 1)
+        changed = distance != case["brush"]["settings"]["minimum_distance"]
+    return {"out": out, "changed": changed}
 
 
 def main():
