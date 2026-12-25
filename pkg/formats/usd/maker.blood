@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Builds a layer the way an exporter talks to the USD library: prims, attributes, relationships and samples over
+// time. `sparse` follows pxr/usd/usdUtils/sparseValueWriter.cpp.
+
+namespace formats.usd
+
+/// What the sparse writer remembers of an attribute.
+struct Trail { last: Value, at: Option<f64> = .None, wrote: bool = true, times: Vec<f64> = [], values: Vec<u32> = [] }
+
+pub struct Maker { l: Layer, tracks: std.Map<str, Trail>, order: Vec<str> }
+
+pub fn Maker.new() -> Maker { Maker { l: new_layer(), tracks: std.Map.new(), order: [] } }
+
+pub fn vector(kind: Kind, v: Vec<f32>) -> Value { .Number { kind, array: false, data: .F32(v.clone()) } }
+pub fn floats(kind: Kind, v: Vec<f32>) -> Value { .Number { kind, array: true, data: .F32(v.clone()) } }
+pub fn wide(kind: Kind, array: bool, v: Vec<f64>) -> Value { .Number { kind, array, data: .F64(v.clone()) } }
+pub fn whole_numbers(v: Vec<i32>) -> Value { .Number { kind: .Int, array: true, data: .I32(v.clone()) } }
+pub fn asset(path: str) -> Value { .Word { kind: .Asset, array: false, items: [path.clone()] } }
+pub fn points_of(v: [math.Vec3]) -> Value {
+    let out: Vec<f32> = Vec.with_capacity(v.len() * 3)
+    for p in v { out.push(p.x); out.push(p.y); out.push(p.z) }
+    .Number { kind: .Vec3f, array: true, data: .F32(out) }
+}
+
+/// Something for the whole file.
+pub fn Maker.about(mut m: Maker, name: str, move v: Value) { m.l.set(0, name, v) }
+
+pub fn Maker.has(m: Maker, path: str) -> bool { m.l.find(path) is .Some(_) }
+
+priv fn Maker.listed(mut m: Maker, spec: u64, list: str, name: str) {
+    let names = m.l.names(spec, list)
+    if names.contains(name) { return }
+    names.push(name.clone())
+    m.l.set(spec, list, .Tokens(names))
+}
+
+/// `Define`: a prim, and plain ones above it where there are none.
+pub fn Maker.prim(mut m: Maker, path: str, kind: str) -> u64 {
+    if m.l.find(path) is .Some(i) {
+        if !kind.is_empty() { m.l.set(i, "typeName", token(kind)) }
+        m.l.set(i, "specifier", .Specifier(0))
+        return i
+    }
+    let up = parent_path(path)
+    let above = if up == "/" { 0u64 } else if m.l.find(up) is .Some(i) { i } else { m.prim(up, "") }
+    m.listed(above, "primChildren", name_of(path))
+    let i = m.l.add(path, .Prim)
+    m.l.set(i, "specifier", .Specifier(0))
+    if !kind.is_empty() { m.l.set(i, "typeName", token(kind)) }
+    i
+}
+
+/// A field of a prim or a property.
+pub fn Maker.mark(mut m: Maker, path: str, name: str, move v: Value) { if m.l.find(path) is .Some(i) { m.l.set(i, name, v) } }
+
+/// Applies a schema, after those that are applied.
+pub fn Maker.api(mut m: Maker, path: str, name: str) {
+    let .Some(i) = m.l.find(path) else { return }
+    let list: ListOp<str> = ListOp {}
+    if m.l.get(i, "apiSchemas") is .Some(v) { if v is .TokenList(had) { list.prepended = had.prepended.clone() } }
+    if list.prepended.contains(name) { return }
+    list.prepended.push(name.clone())
+    m.l.set(i, "apiSchemas", .TokenList(list))
+}
+
+pub fn Maker.kind_of(m: Maker, path: str) -> str {
+    let .Some(i) = m.l.find(path) else { return "" }
+    if m.l.get(i, "typeName") is .Some(v) { v.word() ?? "" } else { "" }
+}
+
+pub fn Maker.has_api(m: Maker, path: str, name: str) -> bool {
+    let .Some(i) = m.l.find(path) else { return false }
+    if m.l.get(i, "apiSchemas") is .Some(v) { if v is .TokenList(had) { return had.prepended.contains(name) } }
+    false
+}
+
+pub fn Maker.children(m: Maker, path: str) -> Vec<str> {
+    let .Some(i) = m.l.find(path) else { return [] }
+    [child_path(path, n) for n in m.l.names(i, "primChildren")]
+}
+
+/// How an attribute is declared.
+@derive(Copy, Eq)
+pub enum Says { Varying, Uniform, Custom }
+
+/// The spec of an attribute, made when there is none.
+pub fn Maker.attribute(mut m: Maker, prim: str, name: str, type: str, says: Says) -> u64 {
+    let path = "$prim.$name"
+    if m.l.find(path) is .Some(i) { return i }
+    if m.l.find(prim) is .Some(p) { m.listed(p, "properties", name) }
+    let i = m.l.add(path, .Attribute)
+    if says == .Custom { m.l.set(i, "custom", flag(true)) }
+    m.l.set(i, "typeName", token(type))
+    if says == .Uniform { m.l.set(i, "variability", .Variability(1)) }
+    i
+}
+
+/// A value that does not change.
+pub fn Maker.put(mut m: Maker, prim: str, name: str, type: str, says: Says, move v: Value) {
+    let i = m.attribute(prim, name, type, says)
+    m.l.set(i, "default", v)
+}
+
+/// The value of an attribute that does not change, when there is one.
+pub fn Maker.value(m: Maker, prim: str, name: str) -> Option<view Value> {
+    let .Some(i) = m.l.find("$prim.$name") else { return .None }
+    m.l.get(i, "default")
+}
+
+/// `set_attribute` and `UsdUtilsSparseValueWriter`: a value at a time, or for all times. What the schema says
+/// anyway, `usual`, is not written, and neither is a sample that says what the one before says.
+pub fn Maker.sparse(mut m: Maker, prim: str, name: str, type: str, says: Says, move v: Value, usual: Option<Value>, time: Option<f64>) {
+    let key = "$prim.$name"
+    let track: Trail = if m.tracks.remove(key) is .Some(t) { t } else {
+        m.order.push(key.clone())
+        // The first value holds where no time is given.
+        let first = if usual is .Some(u) { u.clone() } else {
+            let i = m.attribute(prim, name, type, says)
+            m.l.set(i, "default", v.clone())
+            v.clone()
+        }
+        Trail { last: first }
+    }
+    let same = close(track.last, v)
+    let .Some(t) = time else {
+        if !same {
+            let i = m.attribute(prim, name, type, says)
+            m.l.set(i, "default", v.clone())
+            track.last = v
+        }
+        m.tracks.insert(key, move track)
+        return
+    }
+    if same { track.wrote = false } else {
+        let _ = m.attribute(prim, name, type, says)
+        if !track.wrote && track.at is .Some(before) {
+            track.times.push(before)
+            track.values.push(m.l.values.len().to_u32())
+            m.l.values.push(track.last.clone())
+        }
+        track.times.push(t)
+        track.values.push(m.l.values.len().to_u32())
+        m.l.values.push(v.clone())
+        track.last = v
+        track.wrote = true
+    }
+    track.at = .Some(t)
+    m.tracks.insert(key, move track)
+}
+
+/// The same for an attribute without a value in its schema.
+pub fn Maker.sparse_time(mut m: Maker, prim: str, name: str, type: str, move v: Value, time: Option<f64>) { m.sparse(prim, name, type, .Varying, v, .None, time) }
+
+/// A sample that is written whatever came before.
+pub fn Maker.sample(mut m: Maker, prim: str, name: str, type: str, says: Says, move v: Value, time: Option<f64>) {
+    let i = m.attribute(prim, name, type, says)
+    let .Some(t) = time else { m.l.set(i, "default", v); return }
+    let key = "$prim.$name"
+    let track: Trail = if m.tracks.remove(key) is .Some(x) { x } else { m.order.push(key.clone()); Trail { last: v.clone() } }
+    track.times.push(t)
+    track.values.push(m.l.values.len().to_u32())
+    m.l.values.push(v)
+    m.tracks.insert(key, move track)
+}
+
+/// The samples of an attribute so far.
+pub fn Maker.samples(m: Maker, prim: str, name: str) -> Vec<(f64, Value)> {
+    let out: Vec<(f64, Value)> = []
+    let .Some(t) = m.tracks.lookup("$prim.$name") else { return out }
+    for i in 0..t.times.len() { out.push((t.times[i], m.l.values[t.values[i].to_u64()].clone())) }
+    out
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-6 }
+
+priv fn close(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Number { kind: k, array: x, data: p }, .Number { kind: l, array: y, data: q }) => {
+            if k != l || x != y || p.len() != q.len() { return false }
+            match (p, q) {
+                (.F32(u), .F32(v)) => { for i in 0..u.len() { if !near(u[i].to_f64(), v[i].to_f64()) { return false } }; true },
+                (.F64(u), .F64(v)) => { for i in 0..u.len() { if !near(u[i], v[i]) { return false } }; true },
+                (.I32(u), .I32(v)) => u == v,
+                (.I64(u), .I64(v)) => u == v,
+                (.Byte(u), .Byte(v)) => u == v,
+                _ => false,
+            }
+        },
+        (.Word { items: x, .. }, .Word { items: y, .. }) => x == y,
+        _ => false,
+    }
+}
+
+/// Points a relationship at prims. `add` puts them after those that are there.
+pub fn Maker.relate(mut m: Maker, prim: str, name: str, targets: [str], add: bool) {
+    let path = "$prim.$name"
+    let i: u64 = if m.l.find(path) is .Some(x) { x } else {
+        if m.l.find(prim) is .Some(p) { m.listed(p, "properties", name) }
+        let x = m.l.add(path, .Relationship)
+        m.l.set(x, "variability", .Variability(1))
+        x
+    }
+    let list: ListOp<str> = ListOp { is_explicit: !add }
+    if add { list.prepended = targets.to_vec_cloned() } else { list.items = targets.to_vec_cloned() }
+    m.l.set(i, "targetPaths", .PathList(list))
+}
+
+pub fn Maker.targets(m: Maker, prim: str, name: str) -> Vec<str> {
+    let .Some(i) = m.l.find("$prim.$name") else { return [] }
+    if m.l.get(i, "targetPaths") is .Some(v) { if v is .PathList(list) { let out = list.items.clone(); for x in list.prepended { out.push(x.clone()) }; return out } }
+    []
+}
+
+/// Lets an attribute take its value from another.
+pub fn Maker.connect(mut m: Maker, prim: str, name: str, type: str, source: str) {
+    let i = m.attribute(prim, name, type, .Varying)
+    m.l.set(i, "connectionPaths", .PathList(ListOp { is_explicit: true, items: [source.clone()] }))
+}
+
+pub fn Maker.refer(mut m: Maker, prim: str, target: str) {
+    let .Some(i) = m.l.find(prim) else { return }
+    m.l.set(i, "references", .References(ListOp { prepended: [Reference { path: target.clone() }] }))
+}
+
+/// Takes an attribute away again.
+pub fn Maker.forget(mut m: Maker, prim: str, name: str) {
+    let key = "$prim.$name"
+    let _ = m.tracks.remove(key)
+    m.order.retain { x => x != key }
+    let .Some(p) = m.l.find(prim) else { return }
+    let names = m.l.names(p, "properties")
+    names.retain { x => x != name }
+    m.l.set(p, "properties", .Tokens(names))
+}
+
+/// The layer, with its samples in place.
+pub fn Maker.finish(move m: Maker) -> Layer {
+    for key in m.order.clone() {
+        let .Some(t) = m.tracks.remove(key) else { continue }
+        if t.times.is_empty() { continue }
+        if m.l.find(key) is .Some(i) { m.l.set(i, "timeSamples", .Samples { times: t.times.clone(), values: t.values.clone() }) }
+    }
+    let Maker { l, .. } = move m
+    l
+}
+
+/// `make_safe_name`: letters, digits and underscores, and what is beyond ASCII when that is allowed.
+pub fn safe_name(name: str, unicode: bool) -> str {
+    if name.is_empty() { return "_" }
+    let out: Vec<u8> = []
+    if name.byte(0) >= '0' && name.byte(0) <= '9' { out.push_byte('_') }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 128 {
+            // One underscore for a whole character.
+            if unicode { out.push_byte(c) } else if c >= 192 { out.push_byte('_') }
+        } else if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { out.push_byte(c) } else { out.push_byte('_') }
+    }
+    formats.text_of(out)
+}
+
+/// `make_safe_primvar_name`: the same for each part of a name with colons.
+pub fn safe_parts(name: str, unicode: bool) -> str { std.text.join([safe_name(x, unicode) for x in name.split(":")], ":") }
+
+test "samples are written where something changes" {
+    let m = Maker.new()
+    let _ = m.prim("/A/B", "Xform")
+    for (t, x) in [(1.0f64, 1.0f32), (2.0, 1.0), (3.0, 1.0), (4.0, 2.0), (5.0, 2.0)] { m.sparse("/A/B", "size", "float", .Varying, float(x), .None, .Some(t)) }
+    let l = m.finish()
+    let .Some(i) = l.find("/A/B.size") else { assert false; return }
+    let .Some(v) = l.get(i, "timeSamples") else { assert false; return }
+    let .Samples { times, .. } = v else { assert false; return }
+    assert times == [3.0, 4.0] && l.names(0, "primChildren") == ["A"]
+    assert safe_name("1 a-b", true) == "_1_a_b" && safe_parts("a b:c", false) == "a_b:c"
+}
