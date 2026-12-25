@@ -42,12 +42,27 @@ def ramp(band, spec):
         stop.position, stop.color = e["position"], e["color"]
 
 
+def curves(mapping, spec):
+    for curve, points in zip(mapping.curves, spec["curves"]):
+        while len(curve.points) > 2:
+            curve.points.remove(curve.points[1])
+        while len(curve.points) < len(points["points"]):
+            curve.points.new(0.5, 0.5)
+        for p, new in zip(curve.points, points["points"]):
+            p.location, p.handle_type = new["location"], new.get("handle_type", "AUTO")
+    mapping.extend = spec.get("extend", "EXTRAPOLATED")
+    mapping.update()
+
+
 def graph(tree, spec):
     tree.nodes.clear()
     for name, kind, props, inputs in spec["nodes"]:
         n = tree.nodes.new(kind)
         n.name = name
         for key, value in props.items():
+            if key == "mapping":
+                curves(n.mapping, value)
+                continue
             if key == "color_ramp":
                 ramp(n.color_ramp, value)
                 continue
