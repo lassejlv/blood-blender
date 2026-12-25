@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the rest of source/blender/editors/object/object_relations.cc, with parts of
+// object_transform.cc (origins and parent inverses) and object_add.cc (adding what is there).
+
+namespace objects
+
+/// Clear the object's origin
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.origin_clear", name: "Clear Origin")
+pub struct OriginClear {
+}
+impl ops.Operator for OriginClear {
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        for o in c.doc.selected() {
+            if c.doc.main.objects.at(o).parent.is_none() { continue }
+            let x = c.doc.main.objects.edit(o)
+            let inverse = x[0].matrix_parent_inverse
+            let at = math.Mat3.from_mat4(inverse).mul_vec3(x[0].location.scale(-1.0))
+            x[0].matrix_parent_inverse = math.Mat4.from_mat3_translation(math.Mat3.from_mat4(inverse), at)
+        }
+        .Finished
+    }
+}
+
+/// Set the object's parenting without setting the inverse parent correction
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.parent_no_inverse_set", name: "Make Parent without Inverse")
+pub struct ParentNoInverseSet {
+    /// Preserve the world transform throughout parenting
+    keep_transform: bool = false,
+}
+impl ops.Operator for ParentNoInverseSet {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        c.update()
+        let parent = c.doc.active()
+        for o in c.doc.selected() { if o != parent && c.doc.is_below(parent, o) { fail .Failed("Loop in parents: \"${c.doc.main.objects.name(o)}\" is above \"${c.doc.main.objects.name(parent)}\"") } }
+        for o in c.doc.selected() {
+            if o == parent { continue }
+            let x = c.doc.main.objects.edit(o)
+            x[0].parent = parent
+            x[0].parent_type = .Object
+            if p.keep_transform { take_parent_place(mut c, o); continue }
+            x[0].matrix_parent_inverse = math.Mat4.IDENTITY
+            x[0].location = math.Vec3.ZERO
+        }
+        .Finished
+    }
+}
+
+/// Apply the object's parent inverse to its data
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.parent_inverse_apply", name: "Apply Parent Inverse")
+pub struct ParentInverseApply {
+}
+impl ops.Operator for ParentInverseApply {
+    fn op_poll(c: ops.Context) -> Option<str> { in_object_mode(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        c.update()
+        for o in c.doc.selected() { if !c.doc.main.objects.at(o).parent.is_none() { take_parent_place(mut c, o) } }
+        .Finished
+    }
+}
+
+/// Makes the parent's own place, without its scale, where the child's transform starts from, and
+/// leaves the child where it is: Blender's `BKE_object_apply_parent_inverse`.
+priv fn take_parent_place(mut c: ops.Context, o: core.Ptr) {
+    let x = c.doc.main.objects.at(o).to_owned()
+    let parent = c.graph.parent_matrix_at(c.doc, x, c.graph.matrix_world(x.parent))
+    let undo = core.invert(parent)
+    let inverse = undo.mul(orthogonal(parent))
+    let own = core.invert(inverse).mul(undo).mul(c.graph.matrix_world(o))
+    let x = c.doc.main.objects.edit(o)
+    x[0].matrix_parent_inverse = inverse
+    x[0].set_matrix_basis(own, false)
+}
+
+/// `orthogonalize_m4_stable` on the X axis, to axes of length one.
+priv fn orthogonal(m: math.Mat4) -> math.Mat4 {
+    let (x, y, z) = (m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate())
+    let len = x.dot(x)
+    if len > 0.0 {
+        y = y.add(x.scale(-y.dot(x) / len))
+        z = z.add(x.scale(-z.dot(x) / len))
+        x = x.scale(1.0 / std.f32.sqrt(len))
+    }
+    y = unit(y)
+    z = unit(z)
+    let cos = y.dot(z)
+    if cos.abs() > 0.0001 && cos.abs() < 1.0 - 1.1920929e-7 {
+        let angle = std.f32.acos(cos)
+        let target = angle + (1.5707964 - angle) / 2.0
+        y = y.add(z.scale(-cos))
+        y = y.scale(std.f32.sin(target) / y.length())
+        y = y.add(z.scale(std.f32.cos(target)))
+        z = unit(y.cross(z).cross(y))
+    }
+    math.Mat4.from_mat3_translation(math.Mat3 { x_axis: x, y_axis: y, z_axis: z }, m.w_axis.truncate())
+}
+
+priv fn unit(v: math.Vec3) -> math.Vec3 { let len = v.length(); if len > 0.0 { v.scale(1.0 / len) } else { math.Vec3.ZERO } }
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum TrackSetType {
+    @core.Rna(name: "Damped Track Constraint")
+    @std.Default(default)
+    Damptrack,
+    @core.Rna(name: "Track to Constraint")
+    Trackto,
+    @core.Rna(name: "Lock Track Constraint")
+    Locktrack,
+}
+
+/// Make the object track another object, using various methods/constraints
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.track_set", name: "Make Track")
+pub struct TrackSet {
+    type: TrackSetType = .Damptrack,
+}
+impl ops.Operator for TrackSet {
+    fn op_poll(c: ops.Context) -> Option<str> { in_object_mode(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let target = c.doc.active()
+        let type = match p.type { .Damptrack => "DAMPED_TRACK", .Trackto => "TRACK_TO", .Locktrack => "LOCKED_TRACK" }
+        for o in c.doc.selected() {
+            if o == target { continue }
+            let looks = c.doc.main.objects.at(o).data.kind is .Light | .Camera | .Speaker && !c.doc.main.objects.at(o).data.is_none()
+            let had = [k.name.clone() for k in c.doc.main.objects.at(o).constraints]
+            let .Some(made) = new_constraint(type, scene.unique_name(had, "AutoTrack", ".")) else { fail .Failed("there is no constraint $type") }
+            for v in mut made.settings.values {
+                match v.0 {
+                    "target" => v.1 = .Ptr(target),
+                    "track_axis" if looks => v.1 = .Str("TRACK_NEGATIVE_Z"),
+                    "lock_axis" if looks => v.1 = .Str("LOCK_Y"),
+                    _ => {},
+                }
+            }
+            let x = c.doc.main.objects.edit(o)
+            x[0].constraints.push(made)
+        }
+        .Finished
+    }
+}
+
+/// A constraint with the settings Blender starts it with. `None` for the kinds that are not here yet.
+pub fn new_constraint(type: str, name: str) -> Option<core.Constraint> {
+    let values: Vec<(str, core.Value)> = [("target", .Ptr(core.Ptr.NONE)), ("subtarget", .Str("")), ("head_tail", .Single(0.0)), ("use_bbone_shape", .Bool(false))]
+    let own: Vec<(str, core.Value)> = match type {
+        "DAMPED_TRACK" => [("track_axis", .Str("TRACK_Y"))],
+        "TRACK_TO" => [("track_axis", .Str("TRACK_NEGATIVE_Z")), ("up_axis", .Str("UP_Y")), ("use_target_z", .Bool(false))],
+        "LOCKED_TRACK" => [("track_axis", .Str("TRACK_Y")), ("lock_axis", .Str("LOCK_Z"))],
+        _ => return .None,
+    }
+    values.append_move(own)
+    .Some(core.Constraint { name: name.clone(), type: type.clone(), settings: core.Bag { values } })
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum TrackClearType {
+    @core.Rna(name: "Clear Track")
+    @std.Default(default)
+    Clear,
+    @core.Rna(name: "Clear and Keep Transformation (Clear Track)")
+    ClearKeepTransform,
+}
+
+/// Clear tracking constraint or flag from object
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.track_clear", name: "Clear Track")
+pub struct TrackClear {
+    type: TrackClearType = .Clear,
+}
+impl ops.Operator for TrackClear {
+    fn op_poll(c: ops.Context) -> Option<str> { in_object_mode(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        c.update()
+        for o in c.doc.selected() {
+            let world = c.graph.matrix_world(o)
+            let undo = core.invert(c.graph.parent_space(c.doc, o))
+            let left = [k.clone() for k in c.doc.main.objects.at(o).constraints if !(k.type is "TRACK_TO" | "LOCKED_TRACK" | "DAMPED_TRACK")]
+            let x = c.doc.main.objects.edit(o)
+            x[0].constraints = left
+            if p.type == .ClearKeepTransform { x[0].set_matrix_basis(undo.mul(world), true) }
+        }
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum MakeLinksDataType {
+    /// Replace assigned Object Data
+    @core.Rna(name: "Link Object Data")
+    @std.Default(default)
+    Obdata,
+    /// Replace assigned Materials
+    @core.Rna(name: "Link Materials")
+    Material,
+    /// Replace assigned Animation Data
+    @core.Rna(name: "Link Animation Data")
+    Animation,
+    /// Replace assigned Collections
+    @core.Rna(name: "Link Collections")
+    Groups,
+    /// Replace assigned Collection Instance
+    @core.Rna(name: "Link Instance Collection")
+    Duplicollection,
+    /// Replace Text object Fonts
+    @core.Rna(name: "Link Fonts to Text")
+    Fonts,
+    /// Replace Modifiers
+    @core.Rna(name: "Copy Modifiers")
+    Modifiers,
+    /// Replace Constraints
+    @core.Rna(name: "Copy Constraints")
+    Constraints,
+    /// Replace Grease Pencil Effects
+    @core.Rna(name: "Copy Grease Pencil Effects")
+    Effects,
+    /// Replace assigned Light Linking collection
+    @core.Rna(name: "Copy Light Linking")
+    LightLinking,
+    /// Replace assigned Shadow Linking collection
+    @core.Rna(name: "Copy Shadow Linking")
+    ShadowLinking,
+}
+
+/// Transfer data from active object to selected objects
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.make_links_data", name: "Link/Transfer Data")
+pub struct MakeLinksData {
+    type: MakeLinksDataType = .Obdata,
+}
+impl ops.Operator for MakeLinksData {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        if p.type is .Animation | .Fonts | .Effects { fail .Failed("the document has no animation data, fonts or grease pencil effects yet, so there is nothing to link") }
+        let from = c.doc.active()
+        let x = c.doc.main.objects.at(from).to_owned()
+        let homes = homes_here(c.doc, from)
+        let skipped = false
+        let picked = c.doc.selected()
+        for o in c.doc.selected() {
+            if o == from || !can_link(c.doc, p.type, from, o) { continue }
+            match p.type {
+                .Obdata => { { let y = c.doc.main.objects.edit(o); y[0].data = x.data }; fit_slots(mut c.doc, o) },
+                .Material => for i in 0..x.material_slots.len() { let m = c.doc.slot_material(from, i); assign_material(mut c.doc, o, i, m) },
+                .Groups => {
+                    for home in homes_here(c.doc, o) { c.doc.unlink(o, home) }
+                    for home in homes { if c.doc.main.objects.at(o).instance_collection == home { skipped = true } else { c.doc.link(o, home) } }
+                },
+                .Duplicollection => {
+                    let y = c.doc.main.objects.edit(o)
+                    y[0].instance_collection = x.instance_collection
+                    if !x.instance_collection.is_none() { y[0].instance_type = .Collection }
+                },
+                .Modifiers => {
+                    let type = object_type(c.doc, o)
+                    let all = [m.clone() for m in x.modifiers if !(m.type is "HOOK" | "COLLISION") && takes_modifier(type, m.type)]
+                    let y = c.doc.main.objects.edit(o)
+                    y[0].modifiers = all
+                },
+                .Constraints => { let y = c.doc.main.objects.edit(o); y[0].constraints = x.constraints.clone() },
+                .Animation | .Fonts | .Effects => {},
+                .LightLinking => { let y = c.doc.main.objects.edit(o); y[0].light_linking.receiver_collection = x.light_linking.receiver_collection },
+                .ShadowLinking => { let y = c.doc.main.objects.edit(o); y[0].light_linking.blocker_collection = x.light_linking.blocker_collection },
+            }
+        }
+        // An object that leaves its last collection for a moment stays selected.
+        if p.type == .Groups { c.doc.sync_layers(); c.doc.select(picked, true) }
+        if skipped { c.warn("Skipped some collections because of cycle detected") }
+        .Finished
+    }
+}
+
+/// The collections an object is in, seen from this scene: Blender's `BKE_object_groups`.
+priv fn homes_here(d: core.Doc, o: core.Ptr) -> Vec<core.Ptr> { [x for x in d.collections_of(o) if x.kind == .Collection || x == d.scene] }
+
+/// Whether objects of these types can share what is linked.
+priv fn can_link(d: core.Doc, what: MakeLinksDataType, from: core.Ptr, to: core.Ptr) -> bool {
+    let (a, b) = (object_type(d, from), object_type(d, to))
+    let (x, y) = (d.main.objects.at(from), d.main.objects.at(to))
+    match what {
+        .Obdata => a == b && !x.data.is_none(),
+        .Material => x.data.kind.has_materials() && y.data.kind.has_materials() && !x.data.is_none() && !y.data.is_none() && (x.data.kind == .GreasePencil) == (y.data.kind == .GreasePencil),
+        .Duplicollection => y.data.is_none(),
+        .Animation | .Groups | .Constraints => true,
+        .Fonts => x.data != y.data && a is .Some(.Font) && b is .Some(.Font),
+        .Modifiers => has_modifiers(x.data) && has_modifiers(y.data),
+        .Effects => !x.data.is_none() && !y.data.is_none() && x.data.kind == .GreasePencil && y.data.kind == .GreasePencil,
+        .LightLinking | .ShadowLinking => seen_by_light(d, from) && seen_by_light(d, to),
+    }
+}
+
+priv fn has_modifiers(data: core.Ptr) -> bool { data.is_none() || data.kind is .Mesh | .Curves | .Curve | .Lattice | .PointCloud | .Volume | .GreasePencil }
+
+priv fn seen_by_light(d: core.Doc, o: core.Ptr) -> bool {
+    let data = d.main.objects.at(o).data
+    if data.is_none() { !shown_collection(d, o).is_none() } else { data.kind is .Mesh | .Curve | .MetaBall | .Light | .Volume | .PointCloud | .Curves }
+}
+
+/// Whether an object of this type can have a modifier: Blender's `BKE_object_support_modifier_type_check`.
+pub fn takes_modifier(type: Option<SelectByTypeType>, modifier: str) -> bool {
+    let whole = modifier is "LINEART" | "MESH_TO_VOLUME" | "MESH_SEQUENCE_CACHE" | "NODES" | "VOLUME_DISPLACE"
+    let points = modifier is "ARMATURE" | "CAST" | "CURVE" | "HOOK" | "LATTICE" | "MESH_CACHE" | "MESH_DEFORM" | "SHRINKWRAP" | "SIMPLE_DEFORM" | "SOFT_BODY" | "WARP" | "WAVE"
+    let shape = points || modifier is "ARRAY" | "BEVEL" | "BUILD" | "DECIMATE" | "EDGE_SPLIT" | "MESH_SEQUENCE_CACHE" | "MIRROR" | "NODES" | "REMESH" | "SCREW" | "SMOOTH" | "SOLIDIFY" | "SUBSURF" | "SURFACE" | "TRIANGULATE" | "WELD"
+    let pencil = modifier.starts_with("GREASE_PENCIL") || modifier == "LINEART"
+    match type {
+        .Some(.Empty) => modifier == "NODES",
+        .Some(.Pointcloud | .Curves) => modifier is "NODES" | "MESH_SEQUENCE_CACHE",
+        .Some(.Volume) => whole,
+        .Some(.Lattice) => points && !whole,
+        .Some(.Surface) => shape && !whole,
+        .Some(.Curve | .Font) => shape,
+        .Some(.Mesh) => !pencil,
+        .Some(.Greasepencil) => pencil || modifier == "NODES",
+        _ => false,
+    }
+}
+
+/// Puts a material in a slot and adds the slots that are missing. Where it is kept follows the
+/// active slot, as in Blender.
+pub fn assign_material(mut d: core.Doc, o: core.Ptr, slot: u64, material: core.Ptr) {
+    let data = d.main.objects.at(o).data
+    let materials = d.data_materials(data)
+    let grown = materials.len() <= slot
+    while materials.len() <= slot { materials.push(core.Ptr.NONE) }
+    if grown { d.set_data_materials(data, materials.clone()) }
+    let x = d.main.objects.edit(o)
+    let active = x[0].active_material_index
+    let link = if active >= 0 && active.to_u64() < x[0].material_slots.len() { x[0].material_slots[active.to_u64()].link } else { core.SlotLink.Data }
+    x[0].material_slots[slot].link = link
+    d.set_slot_material(o, slot, material)
+}
+
+/// Link selection to another scene
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.make_links_scene", name: "Link Objects to Scene")
+pub struct MakeLinksScene {
+    scene: str = "",
+}
+impl ops.Operator for MakeLinksScene {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let .Some(to) = c.doc.main.scenes.find(p.scene) else { fail .Failed("Could not find scene \"${p.scene}\"; there are ${std.text.join([c.doc.main.scenes.name(s).to_owned() for s in c.doc.main.scenes.all()], ", ")}") }
+        if to == c.doc.scene { fail .Failed("Cannot link objects into the same scene") }
+        let new = [o for o in c.doc.selected() if !c.doc.collections_of(o).contains(to)]
+        for o in new { c.doc.link(o, to) }
+        c.doc.sync_layers()
+        // What was not in that scene yet arrives selected.
+        let scene = c.doc.main.scenes.edit(to)
+        for l in mut scene[0].view_layers { for b in mut l.bases { if new.contains(b.object) { b.select = true } } }
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum DataInstanceAddType {
+    @std.Default(default)
+    Action,
+    Armature,
+    Brush,
+    @core.Rna(name: "Cache File")
+    Cachefile,
+    Camera,
+    Collection,
+    Curve,
+    Curves,
+    Font,
+    @core.Rna(name: "Grease Pencil")
+    Greasepencil,
+    @core.Rna(name: "Grease Pencil v3")
+    GreasepencilV3,
+    Image,
+    Key,
+    Lattice,
+    Library,
+    Light,
+    LightProbe,
+    @core.Rna(name: "Line Style")
+    Linestyle,
+    Mask,
+    Material,
+    Mesh,
+    @core.Rna(name: "Metaball")
+    Meta,
+    @core.Rna(name: "Movie Clip")
+    Movieclip,
+    @core.Rna(name: "Node Tree")
+    Nodetree,
+    Object,
+    @core.Rna(name: "Paint Curve")
+    Paintcurve,
+    Palette,
+    Particle,
+    @core.Rna(name: "Point Cloud")
+    Pointcloud,
+    Scene,
+    Screen,
+    Sound,
+    Speaker,
+    Text,
+    Texture,
+    Volume,
+    @core.Rna(name: "Window Manager")
+    Windowmanager,
+    Workspace,
+    World,
+}
+
+/// Add an object data instance
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.data_instance_add", name: "Add Object Data Instance")
+pub struct DataInstanceAdd {
+    /// Name of the data-block to use by the operator
+    @core.Rna(hidden: true)
+    name: str = "",
+    /// Session UID of the data-block to use by the operator
+    @core.Rna(name: "Session UID", hidden: true)
+    session_uid: i32 = 0,
+    type: DataInstanceAddType = .Action,
+    /// X-coordinate (screen space) to place the new object under
+    @core.Rna(hidden: true)
+    drop_x: i32 = 0,
+    /// Y-coordinate (screen space) to place the new object under
+    @core.Rna(hidden: true)
+    drop_y: i32 = 0,
+    @core.Rna(flatten: true)
+    place: ops.Placement = ops.Placement {},
+}
+impl ops.Operator for DataInstanceAdd {
+    fn op_poll(c: ops.Context) -> Option<str> { in_object_mode(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let kind: core.Kind = match p.type {
+            .Mesh => .Mesh, .Curve => .Curve, .Meta => .MetaBall, .Light => .Light, .Speaker => .Speaker, .Camera => .Camera, .Lattice => .Lattice, .Armature => .Armature,
+            .LightProbe => .LightProbe, .Curves => .Curves, .Pointcloud => .PointCloud, .Volume => .Volume, .GreasepencilV3 => .GreasePencil,
+            _ => fail .Failed("an object cannot show this type of data: use MESH, CURVE, META, LIGHT, SPEAKER, CAMERA, LATTICE, ARMATURE, LIGHT_PROBE, CURVES, POINTCLOUD, VOLUME or GREASEPENCIL_V3"),
+        }
+        let data = by_name_or_uid(c.doc, kind, p.name, p.session_uid)
+        if data.is_none() { fail .Failed("there is no $kind called \"${p.name}\"") }
+        let o = p.place.add(mut c, c.doc.main.id(data).name.clone(), data)
+        fit_slots(mut c.doc, o)
+        .Finished
+    }
+}
+
+/// The data-block with this uid, or else with this name; none when neither is there.
+pub fn by_name_or_uid(d: core.Doc, kind: core.Kind, name: str, uid: i32) -> core.Ptr {
+    if uid > 0 { let p = core.Ptr { kind, uid: uid.to_u32() }; return if d.main.has(p) { p } else { core.Ptr.NONE } }
+    if name == "" { core.Ptr.NONE } else { d.main.find(kind, name) ?? core.Ptr.NONE }
+}
+
+/// Add named object
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.add_named", name: "Add Object")
+pub struct AddNamed {
+    /// Duplicate object but not object data, linking to the original data
+    linked: bool = false,
+    /// Name of the data-block to use by the operator
+    @core.Rna(hidden: true)
+    name: str = "",
+    /// Session UID of the data-block to use by the operator
+    @core.Rna(name: "Session UID", hidden: true)
+    session_uid: i32 = 0,
+    @core.Rna(hidden: true)
+    matrix: Option<math.Mat4> = .None,
+    /// X-coordinate (screen space) to place the new object under
+    @core.Rna(hidden: true)
+    drop_x: i32 = 0,
+    /// Y-coordinate (screen space) to place the new object under
+    @core.Rna(hidden: true)
+    drop_y: i32 = 0,
+}
+impl ops.Operator for AddNamed {
+    fn op_poll(c: ops.Context) -> Option<str> { in_object_mode(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let from = by_name_or_uid(c.doc, .Object, p.name, p.session_uid)
+        if from.is_none() { fail .Failed("Object not found: \"${p.name}\"") }
+        c.update()
+        let made: Map<core.Ptr, core.Ptr> = Map.new()
+        let o = copy_object(mut c, from, p.linked, mut made)
+        relink(mut c, made)
+        link_beside(mut c, from, o)
+        let x = c.doc.main.objects.edit(o)
+        x[0].hide_viewport = false
+        c.doc.sync_layers()
+        c.doc.deselect_all()
+        c.doc.select([o], true)
+        c.doc.set_active(o)
+        if p.matrix is .Some(m) {
+            let undo = core.invert(c.graph.parent_space(c.doc, o))
+            let x = c.doc.main.objects.edit(o)
+            x[0].set_matrix_basis(undo.mul(m), true)
+        }
+        .Finished
+    }
+}
+
+/// Snap selected item(s) to the mouse location
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.transform_to_mouse", name: "Place Object Under Mouse")
+pub struct TransformToMouse {
+    /// Object name to place (uses the active object when this and 'session_uid' are unset)
+    @core.Rna(hidden: true)
+    name: str = "",
+    /// Session UUID of the object to place (uses the active object when this and 'name' are unset)
+    @core.Rna(name: "Session UUID", hidden: true)
+    session_uid: i32 = 0,
+    @core.Rna(hidden: true)
+    matrix: Option<math.Mat4> = .None,
+    /// X-coordinate (screen space) to place the new object under
+    @core.Rna(hidden: true)
+    drop_x: i32 = 0,
+    /// Y-coordinate (screen space) to place the new object under
+    @core.Rna(hidden: true)
+    drop_y: i32 = 0,
+}
+impl ops.Operator for TransformToMouse {
+    fn op_poll(c: ops.Context) -> Option<str> { in_object_mode(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let o = by_name_or_uid(c.doc, .Object, p.name, p.session_uid)
+        if o.is_none() { o = c.doc.active() }
+        if o.is_none() { fail .Failed("Object not found: give its name, or make one active") }
+        let .Some(to) = p.matrix else { c.info("nothing moved: say where with matrix, as there is no mouse here"); return .Finished }
+        c.update()
+        let by = unit_axes(to).mul(core.invert(unit_axes(c.graph.matrix_world(o))))
+        transform_objects(mut c, c.doc.selected(), by)
+        .Finished
+    }
+}
+
+priv fn unit_axes(m: math.Mat4) -> math.Mat4 {
+    math.Mat4.from_mat3_translation(math.Mat3 { x_axis: unit(m.x_axis.truncate()), y_axis: unit(m.y_axis.truncate()), z_axis: unit(m.z_axis.truncate()) }, m.w_axis.truncate())
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum MakeLocalType {
+    @core.Rna(name: "Selected Objects")
+    @std.Default(default)
+    SelectObject,
+    @core.Rna(name: "Selected Objects and Data")
+    SelectObdata,
+    @core.Rna(name: "Selected Objects, Data and Materials")
+    SelectObdataMaterial,
+    All,
+}
+
+/// Make library linked data-blocks local to this file
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.make_local", name: "Make Local")
+pub struct MakeLocal {
+    type: MakeLocalType = .SelectObject,
+}
+impl ops.Operator for MakeLocal {
+    fn op_poll(c: ops.Context) -> Option<str> { in_object_mode(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        // Nothing here is linked from another file: there is no operator that links.
+        if p.type == .All { c.doc.deselect_all() }
+        .Finished
+    }
+}
+
+/// Assign the current values of custom properties as their defaults, for use as part of the rest pose state in NLA track mixing
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.assign_property_defaults", name: "Assign Custom Property Values as Default")
+pub struct AssignPropertyDefaults {
+    @core.Rna(name: "Process data properties")
+    process_data: bool = true,
+    @core.Rna(name: "Process bone properties")
+    process_bones: bool = true,
+}
+impl ops.Operator for AssignPropertyDefaults {
+    fn op_poll(c: ops.Context) -> Option<str> { poses_or_objects(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let o = c.doc.active()
+        let all = [o].to_vec()
+        let data = c.doc.main.objects.at(o).data
+        if p.process_data && !data.is_none() { all.push(data) }
+        for x in all {
+            let own = c.doc.main.id(x).properties.clone()
+            for (key, v) in own { if !(v is .Struct(_) | .Ptr(_)) { c.doc.main.set_custom_default(x, key, v) } }
+        }
+        .Finished
+    }
+}
+
+priv fn poses_or_objects(c: ops.Context) -> Option<str> {
+    if ops.needs_active(c) is .Some(why) { return .Some(why) }
+    if c.doc.main.objects.at(c.doc.active()).mode is .Object | .Pose { .None } else { .Some("\"${c.doc.main.objects.name(c.doc.active())}\" has to be in object or pose mode") }
+}

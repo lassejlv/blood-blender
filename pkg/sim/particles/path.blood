@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from "Path Cache" and "Path interpolation" in blenkernel/intern/particle.cc and
+// `key_curve_position_weights` in key.cc.
+
+namespace sim.particles
+
+/// `ParticleCacheKey`: a point on a path in the world. `vel` is the way from the point before.
+@derive(Copy, Eq)
+pub struct PathKey {
+    co: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    /// The first is how the emitting face lies; the others turn on from there.
+    rot: math.Quat = math.Quat.ZERO
+    time: f32 = 0.0
+}
+
+/// Paths of parents or of children, all with room for the same number of points.
+pub struct Paths {
+    keys: Vec<PathKey>
+    /// Points kept a path.
+    stride: u64
+    /// Segments a path, one less than its points; -1 for none.
+    segments: Vec<i32>
+}
+
+pub fn Paths.len(p: Paths) -> u64 { p.segments.len() }
+
+/// The points of path `i`, or none when it is hidden or does not exist.
+pub fn Paths.path(p: Paths, i: u64) -> [PathKey] {
+    let at = i * p.stride
+    p.keys.view_of()[at..at + (p.segments[i] + 1).to_u64()]
+}
+
+/// `key_curve_position_weights` for `KEY_CARDINAL` and `KEY_BSPLINE`.
+priv fn curve_weights(t: f32, bspline: bool) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    if bspline {
+        return [
+            -0.16666666 * t3 + 0.5 * t2 - 0.5 * t + 0.16666666
+            0.5 * t3 - t2 + 0.66666666
+            -0.5 * t3 + 0.5 * t2 + 0.5 * t + 0.16666666
+            0.16666666 * t3
+        ]
+    }
+    let fc: f32 = 0.71
+    [
+        -fc * t3 + 2.0 * fc * t2 - fc * t
+        (2.0 - fc) * t3 + (fc - 3.0) * t2 + 1.0
+        (fc - 2.0) * t3 + (3.0 - 2.0 * fc) * t2 + fc * t
+        fc * t3 - fc * t2
+    ]
+}
+
+/// `do_particle_interpolation` through hair keys. `at` is the key after the time of the last call,
+/// 1 at first; times must not go down.
+pub fn hair_at(keys: [HairKey], time: f32, bspline: bool, mut at: u64) -> Key {
+    while at + 1 < keys.len() && keys[at].time < time { at += 1 }
+    let a = keys[at - 1]
+    let b = keys[at]
+    let before = if at > 1 { keys[at - 2] } else { a }
+    let after = if at + 1 < keys.len() { keys[at + 1] } else { b }
+    let t = (time - a.time) / (b.time - a.time)
+    let co = interp4(before.co, a.co, b.co, after.co, curve_weights(t, bspline))
+    // The velocity is a small step ahead, or back from the end.
+    let near = interp4(before.co, a.co, b.co, after.co, curve_weights(if t > 0.999 { t - 0.001 } else { t + 0.001 }, bspline))
+    Key { co, vel: if t > 0.999 { co.sub(near) } else { near.sub(co) }, time }
+}
+
+/// `cache_key_incremental_rotation` and the end of `psys_cache_paths`: rotations, velocities and
+/// times of a path whose places are known. `rot` is the rotation of the face.
+priv fn finish_path(mut keys: [PathKey], segments: u64, rot: math.Quat) {
+    let tangent = math.Vec3.ZERO
+    for k in 1..segments + 1 {
+        let way = sim.vec.unit(keys[k].co.sub(keys[k - 1].co))
+        if k == 1 {
+            keys[0].rot = math.Quat.IDENTITY
+        } else {
+            let cos = way.dot(tangent)
+            keys[k - 1].rot = if cos > 0.999999 {
+                keys[k - 2].rot
+            } else {
+                sim.vec.mul_quat(axis_angle(tangent.cross(way), sim.cmath.safe_acos(cos)), keys[k - 2].rot)
+            }
+        }
+        tangent = way
+        if k == segments { keys[k].rot = keys[k - 1].rot }
+        keys[k].vel = keys[k].co.sub(keys[k - 1].co)
+        if k == 1 { keys[0].vel = keys[1].vel }
+        keys[k].time = k.to_f32() / segments.to_f32()
+    }
+    keys[0].rot = rot
+}
+
+/// `do_path_effectors` over a whole path: the fields bend it, and every piece keeps its length.
+/// Without fields it still rounds the points.
+pub fn System.bend(s: System, mut w: World, p: u64, mut keys: [PathKey], segments: u64, effector: f32) {
+    let set = s.settings.motion()
+    let steps = segments.to_f32()
+    let vec = keys[1].co.sub(keys[0].co)
+    let length = vec.length()
+    for k in 1..segments + 1 {
+        let before = keys[k - 1]
+        let push = sim.effect.Push {}
+        if !w.effectors.is_empty() {
+            let state = Key { co: before.co, vel: before.vel, rot: before.rot }
+            let point = point_of(set, s.settings, s.particles[p], p, state, w.system)
+            sim.effect.apply(mut w.effectors, [], .Some(s.settings.weights), false, mut point, mut push)
+        }
+        let force = push.force.scale(effector * sim.cmath.pow(k.to_f32() / steps, 100.0 * s.settings.effect_hair) / steps)
+        let dir = sim.vec.unit(force.add(vec))
+        if k < segments { vec = keys[k + 1].co.sub(keys[k].co) }
+        keys[k].co = sim.vec.madd(before.co, dir, length)
+        if k < segments { length = vec.length() }
+    }
+}
+
+/// `psys_particle_value_from_verts`: a vertex group at the seat of a particle.
+pub fn Mesh.value_at(m: Mesh, from: From, num: i32, w: [f32; 4], values: [f32]) -> f32 {
+    if num < 0 { return 0.0 }
+    let i = num.to_u64()
+    if from == .Vert { return if i < values.len() { values[i] } else { 0.0 } }
+    if i >= m.faces.len() { return 0.0 }
+    let f = m.faces[i]
+    let v = w[0] * values[f.v[0].to_u64()] + w[1] * values[f.v[1].to_u64()] + w[2] * values[f.v[2].to_u64()]
+    if f.quad { v += w[3] * values[f.v[3].to_u64()] }
+    sim.vec.clamp(v, 0.0, 1.0)
+}
+
+/// The number of segments of a path: 2 to the power of `display_step`, or `render_step` for a
+/// final render.
+pub fn Settings.segments(s: Settings, render: bool) -> u64 {
+    1u64 << (if render { s.render_step } else { s.display_step })
+}
+
+/// `psys_cache_paths`: the paths of the parents. Hair has to be grown first.
+pub fn System.paths(s: System, mut w: World, render: bool) -> Paths fails { Refused } {
+    s.groups.check(w.emitter)?
+    s.curves.check()?
+    w.check()?
+    let n = s.particles.len()
+    let segments = s.settings.segments(render)
+    let stride = segments + 1
+    let out = Paths { keys: Vec.filled(n * stride, PathKey {}), stride, segments: Vec.filled(n, segments.to_i32()) }
+    let per = s.settings.hair_step.to_u64() + 1
+    if s.hair.len() != n * per || per < 2 { fail Refused.Setting("the hair has not grown") }
+    let rngs = [e.rng for e in w.effectors]
+    let alone = s.children.is_empty()
+    let guides = s.guide_data(w)
+    for p in 0..n {
+        let seat = s.particles[p].seat
+        let length: f32 = 1.0
+        if alone {
+            length = s.texture(p).length * (1.0 - s.settings.length_random * frand(s.settings.seed, s.settings.seed.wrapping_add(p.to_u32())))
+            if !s.groups.length.is_empty() { length *= w.emitter.value_at(s.settings.emit_from, seat.num, seat.w, s.groups.length) }
+        }
+        let data = s.hair.view_of()[p * per..(p + 1) * per]
+        let mat = s.hair_matrix(w, p)
+        let birth = data[0].time
+        let die = data[per - 1].time
+        if s.settings.use_absolute_path_time {
+            birth = sim.vec.max(birth, s.settings.path_start)
+            die = sim.vec.min(die, s.settings.path_end)
+        } else {
+            let from = birth
+            let span = die - from
+            birth = from + s.settings.path_start * span
+            die = from + s.settings.path_end * span
+        }
+        if birth >= die {
+            out.segments[p] = -1
+            continue
+        }
+        die = birth + length * (die - birth)
+        let keys = out.keys.slice_mut(p * stride, (p + 1) * stride)
+        let at: u64 = 1
+        for k in 0..stride {
+            let t = birth + (k.to_f32() / segments.to_f32()) * (die - birth)
+            keys[k].co = place(mat, hair_at(data, t, s.settings.use_hair_bspline, mut at).co)
+        }
+        if !s.settings.apply_effector_to_children {
+            let effector: f32 = if s.groups.field.is_empty() { 1.0 } else { w.emitter.value_at(s.settings.emit_from, seat.num, seat.w, s.groups.field) }
+            s.bend(mut w, p, mut keys, segments, effector)
+            for k in 0..(if guides.is_empty() { 0 } else { stride }) {
+                let co = keys[k].co
+                let vel = keys[k].vel
+                let _ = follow_guides(s.settings, s.curves.clump, w.guides, guides, p, mut co, mut vel, k.to_f32() / segments.to_f32())
+                keys[k].co = co
+            }
+        }
+        let rot = mat3_to_quat_legacy(math.Mat3 { x_axis: mat.z_axis.truncate(), y_axis: mat.y_axis.truncate(), z_axis: mat.x_axis.truncate() })
+        finish_path(mut keys, segments, rot)
+    }
+    for i in 0..rngs.len() { w.effectors[i].rng = rngs[i] }
+    out
+}
+
+/// `interpolate_pathcache`: a point anywhere on a path, `t` from 0 to 1.
+pub fn on_path(keys: [PathKey], t: f32) -> PathKey {
+    if keys.is_empty() { return PathKey {} }
+    let last = keys.len() - 1
+    let time = t * keys[last].time
+    let i: u64 = 0
+    while i < last && keys[i].time < time { i += 1 }
+    let r = keys[i]
+    if r.time != time && i > 0 {
+        let a = keys[i - 1]
+        let dt = (time - a.time) / (r.time - a.time)
+        r = PathKey { co: sim.vec.interp(a.co, r.co, dt), vel: sim.vec.interp(a.vel, r.vel, dt), rot: slerp(a.rot, r.rot, dt), time }
+    }
+    r.rot = if i <= 1 { keys[0].rot } else { sim.vec.mul_quat(keys[0].rot, r.rot) }
+    r
+}

@@ -1,0 +1,641 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+// SPDX-FileCopyrightText: 2026 Blood Blender authors
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+//
+// Ported from intern/cycles/kernel/closure/bsdf_microfacet.h (Blender 5.3.1).
+namespace shade
+
+/// Weights for the reflected and the transmitted part of a surface.
+@derive(Copy)
+pub struct Split { reflect: math.Vec3, transmit: math.Vec3 }
+
+@inline(always)
+priv fn Split.sum(s: Split) -> math.Vec3 { s.reflect.add(s.transmit) }
+@inline(always)
+priv fn Split.is_zero(s: Split) -> bool { is_zero(s.reflect) && is_zero(s.transmit) }
+@inline(always)
+priv fn Split.times(a: Split, b: Split) -> Split {
+    Split { reflect: a.reflect.mul(b.reflect), transmit: a.transmit.mul(b.transmit) }
+}
+/// Reflects the share `f` and transmits the rest.
+@inline(always)
+priv fn Split.by(s: Split, f: math.Vec3) -> Split {
+    Split { reflect: s.reflect.mul(f), transmit: s.transmit.mul(one_minus(f)) }
+}
+@inline(always)
+priv fn split_of(reflect: bool, transmit: bool) -> Split {
+    Split { reflect: splat(if reflect { 1.0 } else { 0.0 }), transmit: splat(if transmit { 1.0 } else { 0.0 }) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FresnelKind { None, Dielectric, DielectricTint, Conductor, Schlick, F82 }
+
+/// A Fresnel model with its data. `a` and `b` are F0 and F90 for `Schlick`, n and k for
+/// `Conductor`, F0 and the precomputed edge term for `F82`.
+@derive(Copy)
+pub struct Fresnel {
+    kind: FresnelKind = FresnelKind.None,
+    film: ThinFilm = ThinFilm {},
+    a: math.Vec3 = math.Vec3.ZERO,
+    b: math.Vec3 = math.Vec3.ZERO,
+    tint_reflect: math.Vec3 = math.Vec3.ONE,
+    tint_transmit: math.Vec3 = math.Vec3.ONE,
+    /// for `Schlick`; negative remaps the real Fresnel curve to F0..F90
+    exponent: f32 = 5.0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Lobes { Reflection, Refraction, Glass, ThinTransmission }
+
+/// A GGX or Beckmann microfacet closure.
+@derive(Copy)
+pub struct Microfacet {
+    lobes: Lobes,
+    beckmann: bool = false,
+    n: math.Vec3,
+    /// tangent, read only when the two roughnesses differ
+    t: math.Vec3 = math.Vec3.ZERO,
+    alpha_x: f32,
+    alpha_y: f32,
+    ior: f32 = 1.0,
+    energy_scale: f32 = 1.0,
+    fresnel: Fresnel = Fresnel {},
+}
+
+/// What setting up a Fresnel model does to the closure's colour weight and to the weight used
+/// for picking it.
+@derive(Copy)
+pub struct Rescale { weight: math.Vec3 = math.Vec3.ONE, sample: f32 = 1.0 }
+
+@inline(always)
+pub fn Microfacet.has_reflection(m: Microfacet) -> bool { m.lobes != Lobes.Refraction }
+@inline(always)
+pub fn Microfacet.has_transmission(m: Microfacet) -> bool { m.lobes == Lobes.Refraction || m.lobes == Lobes.Glass }
+
+@inline(always)
+priv fn alpha_is_specular(x: f32, y: f32) -> bool { x * y <= 2e-10 }
+/// A sharp closure can be sampled but not evaluated.
+@inline
+pub fn Microfacet.is_sharp(m: Microfacet) -> bool { alpha_is_specular(m.alpha_x, m.alpha_y) }
+
+/// Clamps the roughness, as every `bsdf_microfacet_*_setup` does. Glass starts out dielectric.
+pub fn Microfacet.new(lobes: Lobes, beckmann: bool, n: math.Vec3, t: math.Vec3, alpha_x: f32, alpha_y: f32, ior: f32) -> Microfacet {
+    let kind = if lobes == Lobes.Glass { FresnelKind.Dielectric } else { FresnelKind.None }
+    Microfacet {
+        lobes, beckmann, n, t, ior
+        alpha_x: saturate(alpha_x)
+        alpha_y: saturate(alpha_y)
+        fresnel: Fresnel { kind }
+    }
+}
+
+// Fresnel.
+
+@derive(Copy)
+priv struct FresnelResult { split: Split, cos_t: f32 }
+
+priv fn iridescent(film: ThinFilm, cos_i: f32, ior: f32) -> FilmResult3 {
+    let r = iridescence_channel(0, film, .Dielectric(ior), cos_i)
+    let g = iridescence_channel(1, film, .Dielectric(ior), cos_i)
+    let b = iridescence_channel(2, film, .Dielectric(ior), cos_i)
+    FilmResult3 { f: v3(r.f, g.f, b.f), cos_t: b.cos_t }
+}
+@derive(Copy)
+priv struct FilmResult3 { f: math.Vec3, cos_t: f32 }
+
+@inline
+priv fn iridescent_f0_scale(f: f32, f0: f32, f0_real: f32) -> f32 {
+    let s = saturate(inverse_lerp(1.0, f0_real, f))
+    f * mixf(1.0, f0 / f0_real, s)
+}
+
+/// The generalized Schlick model, or the real curve remapped to F0..F90.
+priv fn schlick_split(fr: Fresnel, ior: f32, cos_i: f32) -> FresnelResult {
+    let tint = Split { reflect: fr.tint_reflect, transmit: fr.tint_transmit }
+    if fr.film.thickness > THIN_FILM_CUTOFF {
+        let r = iridescent(fr.film, cos_i, ior)
+        let f0_real = f0_from_ior(ior)
+        let f = r.f
+        if f0_real > 1e-5 && !(f.x == 1.0 && f.y == 1.0 && f.z == 1.0) {
+            f = v3(
+                iridescent_f0_scale(f.x, fr.a.x, f0_real),
+                iridescent_f0_scale(f.y, fr.a.y, f0_real),
+                iridescent_f0_scale(f.z, fr.a.z, f0_real),
+            )
+        }
+        return FresnelResult { split: tint.by(f), cos_t: r.cos_t }
+    }
+    if fr.exponent < 0.0 {
+        let d = dielectric_polarized(cos_i, ior)
+        let s = saturate(inverse_lerp(f0_from_ior(ior), 1.0, (d.rs + d.rp) * 0.5))
+        return FresnelResult { split: tint.by(mix3(fr.a, fr.b, s)), cos_t: d.cos_t }
+    }
+    let cos_t_sq = 1.0 - (1.0 - sqr(cos_i)) / sqr(ior)
+    if cos_t_sq <= 0.0 { return FresnelResult { split: Split { reflect: tint.reflect, transmit: zero3() }, cos_t: 0.0 } }
+    let cos_t = sqrtf(cos_t_sq)
+    let s = std.f32.pow(1.0 - (if ior < 1.0 { cos_t } else { cos_i }), fr.exponent)
+    FresnelResult { split: tint.by(mix3(fr.a, fr.b, s)), cos_t }
+}
+
+@inline
+priv fn f82_film_channel(channel: u64, fr: Fresnel, f0: f32, b: f32, cos_i: f32) -> f32 {
+    // n and k by reading F0 and F82 as r and g of "Artist Friendly Metallic Fresnel".
+    let r = minf(f0, 0.999)
+    let g = fresnel_f82_channel(1.0 / 7.0, f0, b)
+    let sr = sqrtf(r)
+    let n = mixf((1.0 + sr) / (1.0 - sr), (1.0 - r) / (1.0 + r), g)
+    let k = safe_sqrtf((r * sqr(n + 1.0) - sqr(n - 1.0)) / (1.0 - r))
+    iridescence_channel(channel, fr.film, .Conductor { n, k, f82: g }, cos_i).f
+}
+
+priv fn Microfacet.fresnel_at(m: Microfacet, cos_i: f32) -> FresnelResult {
+    let all = split_of(m.has_reflection(), m.has_transmission())
+    let film = m.fresnel.film.thickness > THIN_FILM_CUTOFF
+    match m.fresnel.kind {
+        .None => {
+            if !m.has_transmission() { return FresnelResult { split: all, cos_t: 0.0 } }
+            let d = dielectric_polarized(cos_i, m.ior)
+            if (d.rs + d.rp) * 0.5 == 1.0 { all.transmit = zero3() }
+            FresnelResult { split: all, cos_t: d.cos_t }
+        },
+        .Dielectric => {
+            let d = dielectric_polarized(cos_i, m.ior)
+            FresnelResult { split: all.by(splat((d.rs + d.rp) * 0.5)), cos_t: d.cos_t }
+        },
+        .DielectricTint => {
+            let tint = Split { reflect: m.fresnel.tint_reflect, transmit: m.fresnel.tint_transmit }
+            if film {
+                let r = iridescent(m.fresnel.film, cos_i, m.ior)
+                return FresnelResult { split: all.by(r.f).times(tint), cos_t: r.cos_t }
+            }
+            let d = dielectric_polarized(cos_i, m.ior)
+            FresnelResult { split: all.by(splat((d.rs + d.rp) * 0.5)).times(tint), cos_t: d.cos_t }
+        },
+        .Schlick => {
+            let r = schlick_split(m.fresnel, m.ior, cos_i)
+            FresnelResult { split: all.times(r.split), cos_t: r.cos_t }
+        },
+        .Conductor => {
+            if !m.has_reflection() { return FresnelResult { split: split_of(false, false), cos_t: 0.0 } }
+            let n = m.fresnel.a
+            let k = m.fresnel.b
+            if film {
+                all.reflect = v3(
+                    iridescence_channel(0, m.fresnel.film, .Conductor { n: n.x, k: k.x, f82: -1.0 }, cos_i).f,
+                    iridescence_channel(1, m.fresnel.film, .Conductor { n: n.y, k: k.y, f82: -1.0 }, cos_i).f,
+                    iridescence_channel(2, m.fresnel.film, .Conductor { n: n.z, k: k.z, f82: -1.0 }, cos_i).f,
+                )
+            } else {
+                all.reflect = fresnel_conductor(cos_i, n, k)
+            }
+            FresnelResult { split: all, cos_t: 0.0 }
+        },
+        .F82 => {
+            if !m.has_reflection() { return FresnelResult { split: split_of(false, false), cos_t: 0.0 } }
+            let f = m.fresnel
+            if film {
+                all.reflect = v3(
+                    f82_film_channel(0, f, f.a.x, f.b.x, cos_i),
+                    f82_film_channel(1, f, f.a.y, f.b.y, cos_i),
+                    f82_film_channel(2, f, f.a.z, f.b.z, cos_i),
+                )
+            } else {
+                all.reflect = fresnel_f82(cos_i, f.a, f.b)
+            }
+            FresnelResult { split: all, cos_t: 0.0 }
+        },
+    }
+}
+
+// Energy: tables of the albedo of single-scattering GGX.
+
+const GGX_RES: u64 = 32
+
+@inline(always)
+priv fn Microfacet.rough_index(m: Microfacet) -> f32 { sqrtf(sqrtf(m.alpha_x * m.alpha_y)) }
+@inline(always)
+priv fn ior_index(ior: f32) -> f32 { sqrtf(fabsf((ior - 1.0) / (ior + 1.0))) }
+
+/// Scales the closure up to the energy GGX loses by ignoring light that bounces more than once,
+/// and returns how those bounces, off a surface of average reflectance `fss`, tint it.
+priv fn Microfacet.preserve_energy(mut m: Microfacet, wi: math.Vec3, fss: math.Vec3) -> math.Vec3 {
+    let y = safe_sqrtf(dot(wi, m.n))
+    let rough = m.rough_index()
+    let e: f32 = 1.0
+    let e_avg: f32 = 1.0
+    match m.lobes {
+        .Reflection | .ThinTransmission => {
+            e = table_2d(TABLE_GGX_E, 0, rough, y, GGX_RES, GGX_RES)
+            e_avg = table_1d(TABLE_GGX_EAVG, 0, rough, GGX_RES)
+        },
+        .Glass => {
+            if m.ior < 1.0 {
+                let z = ior_index(1.0 / m.ior)
+                e = table_3d(TABLE_GGX_GLASS_INV_E, rough, y, z, GGX_RES, GGX_RES, GGX_RES)
+                e_avg = table_2d(TABLE_GGX_GLASS_INV_EAVG, 0, rough, z, GGX_RES, GGX_RES)
+            } else {
+                let z = ior_index(m.ior)
+                e = table_3d(TABLE_GGX_GLASS_E, rough, y, z, GGX_RES, GGX_RES, GGX_RES)
+                e_avg = table_2d(TABLE_GGX_GLASS_EAVG, 0, rough, z, GGX_RES, GGX_RES)
+            }
+        },
+        .Refraction => {},
+    }
+    let missing = (1.0 - e) / e
+    m.energy_scale = 1.0 + missing
+    if fss.x == 1.0 && fss.y == 1.0 && fss.z == 1.0 { return splat(1.0) }
+    let fms = fss.scale(e_avg).div(one_minus(fss.scale(1.0 - e_avg)))
+    add_scalar(fms.scale(missing), 1.0).scale(1.0 / m.energy_scale)
+}
+
+/// The share of light this closure reflects or transmits in total, seen from `wi`, without the
+/// closure's weight. Cycles uses it for picking closures, for layering and for the albedo passes.
+pub fn Microfacet.albedo(m: Microfacet, wi: math.Vec3, reflection: bool, transmission: bool) -> math.Vec3 {
+    let cos_ni = dot(wi, m.n)
+    let all = split_of(reflection, transmission)
+    let f = m.fresnel
+    let film = f.film.thickness > THIN_FILM_CUTOFF
+    let y = safe_sqrtf(cos_ni)
+    match f.kind {
+        .Schlick if !film => {
+            let s = if f.exponent < 0.0 {
+                table_3d(TABLE_GGX_GEN_SCHLICK_IOR_S, m.rough_index(), y, ior_index(m.ior), GGX_RES, GGX_RES, GGX_RES)
+            } else {
+                table_3d(TABLE_GGX_GEN_SCHLICK_S, m.rough_index(), y, 1.0 / (0.2 * f.exponent + 1.0), GGX_RES, GGX_RES, GGX_RES)
+            }
+            let tint = Split { reflect: f.tint_reflect, transmit: f.tint_transmit }
+            return all.times(tint.by(mix3(f.a, f.b, s))).sum()
+        },
+        .F82 if !film => {
+            let s = table_3d(TABLE_GGX_GEN_SCHLICK_S, m.rough_index(), y, 0.5, GGX_RES, GGX_RES, GGX_RES)
+            return if reflection { mix3(f.a, splat(1.0), s) } else { zero3() }
+        },
+        .Dielectric | .DielectricTint if m.ior > 1.0 && !(film && f.kind == FresnelKind.DielectricTint) => {
+            let s = table_3d(TABLE_GGX_GEN_SCHLICK_IOR_S, m.rough_index(), y, ior_index(m.ior), GGX_RES, GGX_RES, GGX_RES)
+            let c = all.by(splat(mixf(f0_from_ior(m.ior), 1.0, s)))
+            if f.kind == FresnelKind.DielectricTint {
+                return c.times(Split { reflect: f.tint_reflect, transmit: f.tint_transmit }).sum()
+            }
+            return if m.lobes == Lobes.Glass { c.sum() } else { c.reflect }
+        },
+        _ => {},
+    }
+    if m.lobes == Lobes.ThinTransmission { return if transmission { splat(1.0) } else { zero3() } }
+    all.times(m.fresnel_at(cos_ni).split).sum()
+}
+
+// Setting up the Fresnel models. `preserve` turns multiple scattering on.
+
+priv fn Microfacet.finish(mut m: Microfacet, wi: math.Vec3, fss: math.Vec3, preserve: bool) -> Rescale {
+    let sample = average(m.albedo(wi, true, true))
+    if !preserve { return Rescale { sample } }
+    let dark = m.preserve_energy(wi, fss)
+    Rescale { weight: dark, sample: sample * average(dark) }
+}
+/// Multiple scattering for a colour that is already in the closure's weight.
+pub fn Microfacet.set_constant(mut m: Microfacet, wi: math.Vec3, color: math.Vec3) -> Rescale {
+    let dark = m.preserve_energy(wi, color)
+    Rescale { weight: dark, sample: average(dark) }
+}
+pub fn Microfacet.set_dielectric(mut m: Microfacet, wi: math.Vec3) -> Rescale {
+    m.fresnel = Fresnel { kind: .Dielectric }
+    m.finish(wi, splat(fresnel_dielectric_fss(m.ior)), true)
+}
+/// Physical conductor with index `n + ik`.
+pub fn Microfacet.set_conductor(mut m: Microfacet, wi: math.Vec3, film: ThinFilm, n: math.Vec3, k: math.Vec3, preserve: bool) -> Rescale {
+    m.fresnel = Fresnel { kind: .Conductor, film, a: n, b: k }
+    m.finish(wi, if preserve { fresnel_conductor_fss(n, k) } else { zero3() }, preserve)
+}
+/// Metal described by its colour head on and its tint at the edge.
+pub fn Microfacet.set_f82(mut m: Microfacet, wi: math.Vec3, film: ThinFilm, f0: math.Vec3, tint: math.Vec3, preserve: bool) -> Rescale {
+    let b = if tint.x == 1.0 && tint.y == 1.0 && tint.z == 1.0 { zero3() } else { fresnel_f82_tint_b(f0, tint) }
+    m.fresnel = Fresnel { kind: .F82, film, a: f0, b }
+    m.finish(wi, fresnel_f82_fss(f0, b), preserve)
+}
+/// Generalized Schlick: `f0`, `f90` and an exponent, with separate tints for both lobes.
+pub fn Microfacet.set_schlick(mut m: Microfacet, wi: math.Vec3, fresnel: Fresnel, preserve: bool) -> Rescale {
+    m.fresnel = Fresnel { kind: .Schlick, a: saturate3(fresnel.a), ..fresnel }
+    let fss = fresnel.tint_transmit
+    if is_zero(fss) {
+        let s = if fresnel.exponent < 0.0 {
+            saturate(inverse_lerp(f0_from_ior(m.ior), 1.0, fresnel_dielectric_fss(m.ior)))
+        } else {
+            2.0 / ((fresnel.exponent + 3.0) * fresnel.exponent + 2.0)
+        }
+        fss = fresnel.tint_reflect.mul(mix3(m.fresnel.a, m.fresnel.b, s))
+    }
+    m.finish(wi, fss, preserve)
+}
+/// Dielectric with separate tints (MaterialX). The tints decide which lobes there are.
+pub fn microfacet_dielectric_tint(beckmann: bool, n: math.Vec3, t: math.Vec3, alpha_x: f32, alpha_y: f32, ior: f32, film: ThinFilm, tint: Split) -> Microfacet {
+    let reflects = !is_zero(tint.reflect)
+    let transmits = !is_zero(tint.transmit)
+    let lobes = if reflects && transmits { Lobes.Glass } else if transmits { Lobes.Refraction } else { Lobes.Reflection }
+    let m = Microfacet.new(lobes, beckmann, n, t, alpha_x, alpha_y, ior)
+    m.fresnel = Fresnel { kind: .DielectricTint, film, tint_reflect: tint.reflect, tint_transmit: tint.transmit }
+    m
+}
+pub fn Microfacet.rescale_dielectric_tint(mut m: Microfacet, wi: math.Vec3, preserve: bool) -> Rescale {
+    let fss = if m.has_transmission() { m.fresnel.tint_transmit } else { m.fresnel.tint_reflect.scale(fresnel_dielectric_fss(m.ior)) }
+    m.finish(wi, fss, preserve)
+}
+
+// Distributions and shadowing.
+
+@inline(always)
+priv fn lambda_from_tan(beckmann: bool, a2t2: f32) -> f32 {
+    if !beckmann { return 0.5 * (sqrtf(1.0 + a2t2) - 1.0) }
+    if a2t2 < 0.39 { return 0.0 }
+    let a = inversesqrtf(a2t2)
+    ((0.396 * a - 1.259) * a + 1.0) / ((2.181 * a + 3.535) * a)
+}
+@inline(always)
+priv fn lambda_iso(beckmann: bool, alpha2: f32, cos_n: f32) -> f32 {
+    lambda_from_tan(beckmann, alpha2 * maxf(1.0 / sqr(cos_n) - 1.0, 0.0))
+}
+@inline(always)
+priv fn lambda_aniso(beckmann: bool, ax: f32, ay: f32, v: math.Vec3) -> f32 {
+    lambda_from_tan(beckmann, (sqr(ax * v.x) + sqr(ay * v.y)) / sqr(v.z))
+}
+@inline(always)
+priv fn distribution_iso(beckmann: bool, alpha2: f32, cos_nh: f32) -> f32 {
+    let c2 = minf(sqr(cos_nh), 1.0)
+    let s2 = 1.0 - c2
+    if beckmann { return 1.0 / (std.f32.exp(s2 / (c2 * alpha2)) * PI * alpha2 * sqr(c2)) }
+    alpha2 / (PI * sqr(s2 + alpha2 * c2))
+}
+@inline(always)
+priv fn distribution_aniso(beckmann: bool, ax: f32, ay: f32, h: math.Vec3) -> f32 {
+    let x = h.x / ax
+    let y = h.y / ay
+    let c2 = sqr(h.z)
+    let alpha2 = ax * ay
+    if beckmann { return std.f32.exp(-(sqr(x) + sqr(y)) / c2) / (PI * alpha2 * sqr(c2)) }
+    INV_PI / (alpha2 * sqr(x * x + y * y + c2))
+}
+/// GGX masking for one direction; the bump shadowing term uses it too.
+@inline
+priv fn ggx_g1(alpha2: f32, cos_n: f32) -> f32 { 1.0 / (1.0 + lambda_iso(false, alpha2, cos_n)) }
+
+/// "Sampling the GGX Distribution of Visible Normals", Eric Heitz, JCGT 2018.
+pub fn ggx_sample_vndf(wi: math.Vec3, ax: f32, ay: f32, rand: math.Vec2) -> math.Vec3 {
+    let w = normalize(v3(ax * wi.x, ay * wi.y, wi.z))
+    let lensq = sqr(w.x) + sqr(w.y)
+    let t1 = v3(1.0, 0.0, 0.0)
+    let t2 = v3(0.0, 1.0, 0.0)
+    if lensq > 1e-7 {
+        let k = inversesqrtf(lensq)
+        t1 = v3(-w.y * k, w.x * k, 0.0)
+        t2 = cross(w, t1)
+    }
+    let t = sample_uniform_disk(rand)
+    t.y = mixf(safe_sqrtf(1.0 - sqr(t.x)), t.y, 0.5 * (1.0 + w.z))
+    let h = to_global(v3(t.x, t.y, safe_sqrtf(1.0 - (t.x * t.x + t.y * t.y))), t1, t2, w)
+    normalize(v3(ax * h.x, ay * h.y, maxf(0.0, h.z)))
+}
+
+/// "Importance Sampling Microfacet-Based BSDFs using the Distribution of Visible Normals",
+/// Heitz and d'Eon, with Wenzel Jakob's improved slope sampling.
+priv fn beckmann_sample_vndf(wi: math.Vec3, ax: f32, ay: f32, rand: math.Vec2) -> math.Vec3 {
+    let w = normalize(v3(ax * wi.x, ay * wi.y, wi.z))
+    let slope = v2(0.0, 0.0)
+    let cos_phi: f32 = 1.0
+    let sin_phi: f32 = 0.0
+    if w.z >= 0.99999 {
+        slope = polar_to_cartesian(sqrtf(-std.f32.ln(rand.x)), TWO_PI * rand.y)
+    } else {
+        let sin_theta = sin_from_cos(w.z)
+        let tan_theta = sin_theta / w.z
+        let cot_theta = 1.0 / tan_theta
+        let erf_a = fast_erff(cot_theta)
+        let exp_a2 = std.f32.exp(-cot_theta * cot_theta)
+        cos_phi = w.x / sin_theta
+        sin_phi = w.y / sin_theta
+        let k = tan_theta * 0.56418958354
+        let y_approx = rand.x * (1.0 + erf_a + k * (1.0 - erf_a * erf_a))
+        let y_exact = rand.x * (1.0 + erf_a + k * exp_a2)
+        let b = if k > 0.0 { (0.5 - sqrtf(k * (k - y_approx + 1.0) + 0.25)) / k } else { y_approx - 1.0 }
+        let inv_erf = fast_ierff(b)
+        let lo = v2(-1.0, -y_exact)
+        let hi = erf_a
+        let at = v2(b, 1.0 + b + k * std.f32.exp(-sqr(inv_erf)) - y_exact)
+        for _ in 0..3u32 {
+            if !(fabsf(at.y) > 1e-6) { break }
+            if signf(lo.y) == signf(at.y) { lo = at } else { hi = at.x }
+            let newton = at.x - at.y / (1.0 - inv_erf * tan_theta)
+            at.x = if newton >= lo.x && newton <= hi { newton } else { 0.5 * (lo.x + hi) }
+            inv_erf = fast_ierff(at.x)
+            at.y = 1.0 + at.x + k * std.f32.exp(-sqr(inv_erf)) - y_exact
+        }
+        slope = v2(inv_erf, fast_ierff(2.0 * rand.y - 1.0))
+    }
+    normalize(v3(-(cos_phi * slope.x - sin_phi * slope.y) * ax, -(sin_phi * slope.x + cos_phi * slope.y) * ay, 1.0))
+}
+
+/// Value times cosine, and density, without `energy_scale`.
+priv fn Microfacet.eval_base(m: Microfacet, wi: math.Vec3, wo: math.Vec3) -> Eval {
+    let cos_ni = dot(m.n, wi)
+    let cos_no = dot(m.n, wo)
+    let through = cos_no < 0.0
+    if cos_ni <= 0.0 || m.is_sharp() || (through && !m.has_transmission()) || (!through && !m.has_reflection()) {
+        return Eval {}
+    }
+    let h = if through { v3(-(m.ior * wo.x + wi.x), -(m.ior * wo.y + wi.y), -(m.ior * wo.z + wi.z)) } else { wi.add(wo) }
+    let inv_len = safe_divide(1.0, len(h))
+    h = h.scale(inv_len)
+    let cos_hi = dot(h, wi)
+    let split = m.fresnel_at(cos_hi).split
+    if split.is_zero() { return Eval {} }
+    let cos_nh = dot(m.n, h)
+    let d: f32 = 0.0
+    let lambda_i: f32 = 0.0
+    let lambda_o: f32 = 0.0
+    if m.alpha_x == m.alpha_y {
+        let alpha2 = m.alpha_x * m.alpha_y
+        d = distribution_iso(m.beckmann, alpha2, cos_nh)
+        lambda_i = lambda_iso(m.beckmann, alpha2, cos_ni)
+        lambda_o = lambda_iso(m.beckmann, alpha2, cos_no)
+    } else {
+        let f = orthonormals_tangent(m.n, m.t)
+        d = distribution_aniso(m.beckmann, m.alpha_x, m.alpha_y, v3(dot(f.t, h), dot(f.b, h), cos_nh))
+        lambda_i = lambda_aniso(m.beckmann, m.alpha_x, m.alpha_y, v3(dot(f.t, wi), dot(f.b, wi), cos_ni))
+        lambda_o = lambda_aniso(m.beckmann, m.alpha_x, m.alpha_y, v3(dot(f.t, wo), dot(f.b, wo), cos_no))
+    }
+    let jacobian: f32 = if through { sqr(m.ior * inv_len) * fabsf(cos_hi * dot(h, wo)) } else { 0.25 }
+    let common = d / cos_ni * jacobian
+    let p_reflect = average(split.reflect) / average(split.sum())
+    let p = if through { 1.0 - p_reflect } else { p_reflect }
+    Eval {
+        f: (if through { split.transmit } else { split.reflect }).scale(common / (1.0 + lambda_o + lambda_i))
+        pdf: common * p / (1.0 + lambda_i)
+    }
+}
+
+priv fn Microfacet.sample_base(m: Microfacet, ng: math.Vec3, wi: math.Vec3, rand: math.Vec3) -> Sample {
+    let cos_ni = dot(m.n, wi)
+    if cos_ni <= 0.0 { return sample_none() }
+    let inv_eta = safe_divide(1.0, m.ior)
+    let singular = m.is_sharp()
+    let iso = m.alpha_x == m.alpha_y
+    let h = m.n
+    let local_h = v3(0.0, 0.0, 1.0)
+    let local_i = local_h
+    let f = Tangents { t: zero3(), b: zero3() }
+    if !singular {
+        f = if iso { orthonormals(m.n) } else { orthonormals_tangent(m.n, m.t) }
+        local_i = v3(dot(f.t, wi), dot(f.b, wi), cos_ni)
+        let r = v2(rand.x, rand.y)
+        local_h = if m.beckmann {
+            beckmann_sample_vndf(local_i, m.alpha_x, m.alpha_y, r)
+        } else {
+            ggx_sample_vndf(local_i, m.alpha_x, m.alpha_y, r)
+        }
+        h = to_global(local_h, f.t, f.b, m.n)
+    }
+    let cos_hi = dot(h, wi)
+    let fr = m.fresnel_at(cos_hi)
+    if fr.split.is_zero() { return sample_none() }
+    let p_reflect = average(fr.split.reflect) / average(fr.split.sum())
+    let through = rand.z >= p_reflect
+    let wo = if through {
+        comb2(h, std.f32.fma(inv_eta, cos_hi, fr.cos_t), wi, -inv_eta)
+    } else {
+        madd3(h, 2.0 * cos_hi, wi.neg())
+    }
+    let cos_no = dot(m.n, wo)
+    if (dot(ng, wo) < 0.0) != through || (cos_no < 0.0) != through { return sample_none() }
+    let value = if through { fr.split.transmit } else { fr.split.reflect }
+    let pdf = if through { 1.0 - p_reflect } else { p_reflect }
+    if through && fabsf(m.ior - 1.0) < 1e-4 { singular = true }
+    if singular {
+        pdf *= 1e6
+        value = value.scale(1e6)
+    } else {
+        let d: f32 = 0.0
+        let lambda_i: f32 = 0.0
+        let lambda_o: f32 = 0.0
+        if iso {
+            let alpha2 = m.alpha_x * m.alpha_y
+            d = distribution_iso(m.beckmann, alpha2, local_h.z)
+            lambda_i = lambda_iso(m.beckmann, alpha2, cos_ni)
+            lambda_o = lambda_iso(m.beckmann, alpha2, cos_no)
+        } else {
+            d = distribution_aniso(m.beckmann, m.alpha_x, m.alpha_y, local_h)
+            lambda_i = lambda_aniso(m.beckmann, m.alpha_x, m.alpha_y, local_i)
+            lambda_o = lambda_aniso(m.beckmann, m.alpha_x, m.alpha_y, v3(dot(f.t, wo), dot(f.b, wo), cos_no))
+        }
+        let jacobian: f32 = if through { fabsf(cos_hi * fr.cos_t) / sqr(fr.cos_t + cos_hi * inv_eta) } else { 0.25 }
+        let common = d / cos_ni * jacobian
+        pdf *= common / (1.0 + lambda_i)
+        value = value.scale(common / (1.0 + lambda_i + lambda_o))
+    }
+    Sample {
+        label: (if through { LABEL_TRANSMIT } else { LABEL_REFLECT }) | (if singular { LABEL_SINGULAR } else { LABEL_GLOSSY })
+        f: value
+        wo
+        pdf
+        roughness: v2(m.alpha_x, m.alpha_y)
+        eta: if through { m.ior } else { 1.0 }
+    }
+}
+
+@inline
+priv fn Microfacet.scaled(m: Microfacet, f: math.Vec3) -> math.Vec3 { if m.beckmann { f } else { f.scale(m.energy_scale) } }
+
+pub fn Microfacet.eval(m: Microfacet, wi: math.Vec3, wo: math.Vec3) -> Eval {
+    let e = m.eval_base(if m.lobes == Lobes.ThinTransmission { reflect(wi, m.n) } else { wi }, wo)
+    Eval { f: m.scaled(e.f), pdf: e.pdf }
+}
+
+/// `mnee_eval_bsdf_contribution`: what a surface on a manifold walk lets through, over the chance of the tilt that
+/// was drawn for it. Only pure refraction keeps its Beckmann masking.
+pub fn Microfacet.bend(m: Microfacet, wi: math.Vec3, wo: math.Vec3) -> math.Vec3 {
+    let cos_ni = dot(m.n, wi)
+    let h = normalize(v3(-(m.ior * wo.x + wi.x), -(m.ior * wo.y + wi.y), -(m.ior * wo.z + wi.z)))
+    let cos_hi = dot(h, wi)
+    let alpha2 = m.alpha_x * m.alpha_y
+    let beckmann = m.beckmann && m.lobes == Lobes.Refraction
+    let g = 1.0 / (1.0 + lambda_iso(beckmann, alpha2, cos_ni) + lambda_iso(beckmann, alpha2, dot(m.n, wo)))
+    m.fresnel_at(cos_hi).split.transmit.scale(g * fabsf(cos_hi / (cos_ni * sqr(dot(m.n, h)))))
+}
+
+/// Restrict Cycles' value to directions the visible-normal sampler can produce. The kernel's
+/// `bsdf_microfacet_eval` leaves the refraction validity check as a TODO; `eval` preserves it.
+pub fn Microfacet.eval_sampleable(m: Microfacet, wi: math.Vec3, wo: math.Vec3) -> Eval {
+    if m.has_transmission() && dot(m.n, wo) < 0.0 {
+        let h = wi.add(wo.scale(m.ior)).scale(if m.ior > 1.0 { -1.0 } else { 1.0 })
+        if dot(m.n, h) <= 0.0 || dot(wi, h) <= 0.0 || dot(wo, h) >= 0.0 { return Eval {} }
+    }
+    m.eval(wi, wo)
+}
+
+pub fn Microfacet.sample(m: Microfacet, ng: math.Vec3, wi: math.Vec3, rand: math.Vec3) -> Sample {
+    if m.lobes != Lobes.ThinTransmission {
+        let s = m.sample_base(ng, wi, rand)
+        s.f = m.scaled(s.f)
+        return s
+    }
+    if m.is_sharp() {
+        return Sample {
+            label: LABEL_TRANSMIT | LABEL_SINGULAR
+            f: splat(1e6)
+            wo: wi.neg()
+            pdf: 1e6
+            roughness: v2(0.0, 0.0)
+            eta: 1.0
+        }
+    }
+    let s = m.sample_base(ng.neg(), reflect(wi, m.n), rand)
+    if s.label == LABEL_NONE { return s }
+    s.label = LABEL_TRANSMIT | LABEL_GLOSSY
+    s.f = m.scaled(s.f)
+    s
+}
+
+/// Widens the closure to at least `roughness` (Filter Glossy).
+pub fn Microfacet.blur(mut m: Microfacet, roughness: f32) {
+    m.alpha_x = maxf(roughness, m.alpha_x)
+    m.alpha_y = maxf(roughness, m.alpha_y)
+}
+
+// An infinitely thin sheet of dielectric, OpenPBR's thin-walled case.
+
+/// The Fresnel data Principled uses: the real curve, with F0 tinted.
+priv fn generalized_schlick(ior: f32, reflective: bool, refractive: bool, tint: Split, film: ThinFilm) -> Fresnel {
+    Fresnel {
+        kind: .Schlick
+        film
+        a: tint.reflect.scale(f0_from_ior(ior))
+        b: splat(1.0)
+        tint_reflect: splat(if reflective { 1.0 } else { 0.0 })
+        tint_transmit: if refractive { tint.transmit } else { zero3() }
+        exponent: -ior
+    }
+}
+
+/// How much a sheet reflects and lets through, after all bounces inside it.
+pub fn thin_glass_fresnel(reflective: bool, refractive: bool, tint: Split, film: ThinFilm, ior: f32, cos_i: f32) -> Split {
+    let clear = Split { reflect: tint.reflect, transmit: splat(1.0) }
+    let front = schlick_split(generalized_schlick(ior, reflective, refractive, clear, film), ior, cos_i)
+    if front.split.is_zero() { return front.split }
+    let color = if front.cos_t == 0.0 { zero3() } else { pow3(tint.transmit, -1.0 / front.cos_t) }
+    let back = front.split
+    if film.thickness > THIN_FILM_CUTOFF {
+        let inv = 1.0 / ior
+        let inner = ThinFilm { thickness: film.thickness, ior: film.ior * inv }
+        back = schlick_split(generalized_schlick(ior, reflective, refractive, clear, inner), inv, -front.cos_t).split
+    }
+    let through = safe_divide3(color.mul(front.split.transmit).mul(back.transmit), one_minus(sqr3(back.reflect.mul(color))))
+    Split { reflect: front.split.reflect.add(through.mul(back.reflect).mul(color)), transmit: through }
+}
+/// Light that crosses a rough sheet is bent twice; this is the roughness of the result.
+@inline
+pub fn thin_glass_alpha(alpha: f32, eta: f32) -> f32 {
+    saturate(alpha * 3.4 * (eta - 1.0) * sqr(eta - 0.5) / (sqr(eta) * eta))
+}
+
+/// Transmittance of an absorbing slab at an angle, from its colour head on.
+@inline
+priv fn slab_color_at_angle(color: math.Vec3, cos_i: f32, ior: f32) -> math.Vec3 {
+    pow3(color, ior * inversesqrtf(sqr(ior) - (1.0 - sqr(cos_i))))
+}

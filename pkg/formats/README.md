@@ -18,8 +18,11 @@ A file that makes no sense fails with `formats.Bad { format, at, why }`. What a 
 | Format | Functions | From Blender |
 |---|---|---|
 | OBJ, MTL | `formats.obj`: `read`, `parse`, `build`, `parse_mtl`, `save`, `write`, `put_library` | `source/blender/io/wavefront_obj` |
+| STL, binary and text | `formats.stl`: `read`, `parse`, `save`, `write`, `batch_path` | `source/blender/io/stl` |
+| PLY, binary of both byte orders and text; Gaussian splats | `formats.ply`: `read`, `parse`, `save`, `write` | `source/blender/io/ply` |
+| FBX 7+, binary and text | `formats.fbx`: `read`, `parse` | `source/blender/io/fbx/importer`, `extern/ufbx/ufbx.c` |
 
-Not ported yet: STL, PLY, glTF, FBX, USD, SVG, BVH, Alembic.
+Not ported yet: glTF, FBX export, USD, SVG, BVH, Alembic.
 
 ## Shared parts
 
@@ -37,14 +40,20 @@ Not ported yet: STL, PLY, glTF, FBX, USD, SVG, BVH, Alembic.
 
 `testdata/FORMAT/make.py` runs inside Blender 5.3.1 and writes the fixtures: files Blender exported, and `testdata/dump.py` dumps of what Blender holds after an import. The tests compare text exports byte for byte and imports field by field (`check_tests.blood`), with the tolerance stated in each test. `blood test formats -k damaged --seeds 0:3000` fuzzes the readers.
 
-`testdata/bench.py` and `bench.blood` time a grid of a million quads (149 MB of OBJ), 4 cores:
+`testdata/bench.py` and `bench.blood` time a grid of a million quads, 4 cores, release build:
 
 | | Blender reads | formats reads | Blender writes | formats writes |
 |---|---|---|---|---|
-| OBJ | 970 ms | 750 ms | 570 ms | 550 ms |
+| OBJ, 149 MB | 970 ms | 580 ms | 570 ms | 600 ms |
+| STL, 100 MB | 770 ms | 690 ms | 220 ms | 200 ms |
+| PLY, 37 MB | 160 ms | 180 ms | 200 ms | 90 ms |
+| FBX, 40 MB | 869 ms | 474 ms | 1374 ms | — |
 
 ## Where it differs from Blender
 
 - OBJ: Blender writes the mapping of a material's first image node for all its maps. This keeps each map's own.
 - OBJ: a face whose edges cross each other is cut along its own corners. Blender adds the crossing points and then drops them again.
+- PLY: Blender writes loose edges without the vertex offset of their object, so in a file of several objects they join vertices of the first. Here they join their own.
+- FBX: numeric object IDs only. Phong, Lambert and Blender's Phong mapping, not vendor shader graphs. External image alpha detection is PNG only. No subdivision modifiers, mixed non-bone intermediates, geometry helpers for instanced transforms or automatic pivot relocation. Animation layers become separate clips, not an NLA mix.
+- Custom normals keep their full precision. Blender stores them in 16 bits, as angles against the faces around them, so they also turn when an exporter cuts the faces into triangles.
 - Above a thousand faces Blender numbers new edges by a hash that depends on the number of processors. Here they always follow the corners.

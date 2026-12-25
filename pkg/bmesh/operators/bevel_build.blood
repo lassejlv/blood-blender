@@ -1,0 +1,1480 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/tools/bmesh_bevel.cc: the faces a bevel makes. bevel.blood has the
+// widths and profiles.
+
+namespace bmesh
+
+// The grid that fills a corner.
+
+fn Beveler.new_mesh(_b: Beveler, count: u64, seg: u64, start: Bound) -> VMesh {
+    let n = count * (seg / 2 + 1) * (seg + 1)
+    VMesh { v: Vec.filled(n, Vert.NIL), co: Vec.filled(n, math.Vec3.ZERO), start, count, seg, kind: .Grid }
+}
+
+fn VMesh.at(m: VMesh, i: u64, j: u64, k: u64) -> u64 { (i * (m.seg / 2 + 1) + j) * (m.seg + 1) + k }
+
+/// The place that stands for this one: rows of a sector run on into the next sectors.
+fn VMesh.canon(m: VMesh, i: u64, j: u64, k: u64) -> u64 {
+    let (n, ns, ns2, odd) = (m.count, m.seg, m.seg / 2, m.seg % 2)
+    if odd == 0 && j == ns2 && k == ns2 { return m.at(0, j, k) }
+    if j + 1 <= ns2 + odd && k <= ns2 { return m.at(i, j, k) }
+    if k <= ns2 { return m.at((i + n - 1) % n, k, ns - j) }
+    m.at((i + 1) % n, ns - k, j)
+}
+
+fn VMesh.is_canon(m: VMesh, i: u64, j: u64, k: u64) -> bool {
+    let ns2 = m.seg / 2
+    if m.seg % 2 == 1 { j <= ns2 && k <= ns2 } else { j < ns2 && k <= ns2 || j == ns2 && k == ns2 && i == 0 }
+}
+
+fn VMesh.point(m: VMesh, i: u64, j: u64, k: u64) -> math.Vec3 { m.co[m.at(i, j, k)] }
+fn VMesh.canon_point(m: VMesh, i: u64, j: u64, k: u64) -> math.Vec3 { m.co[m.canon(i, j, k)] }
+fn VMesh.vert(m: VMesh, i: u64, j: u64, k: u64) -> Vert { m.v[m.at(i, j, k)] }
+fn VMesh.set(mut m: VMesh, i: u64, j: u64, k: u64, co: math.Vec3) { let x = m.at(i, j, k); m.co[x] = co }
+fn VMesh.set_canon(mut m: VMesh, i: u64, j: u64, k: u64, co: math.Vec3) { let x = m.canon(i, j, k); m.co[x] = co }
+
+fn VMesh.copy_equivalent(mut m: VMesh) {
+    for i in 0..m.count { for j in 0..m.seg / 2 + 1 { for k in 0..m.seg + 1 {
+        if m.is_canon(i, j, k) { continue }
+        let (to, from) = (m.at(i, j, k), m.canon(i, j, k))
+        m.co[to] = m.co[from]
+        m.v[to] = m.v[from]
+    } } }
+}
+
+fn avg4(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> math.Vec3 { geom.mul3(geom.add3(geom.add3(geom.add3(a, b), c), d), 0.25) }
+
+/// The weight of the middle where `n` sectors meet. `sabin_gamma`.
+fn sabin_gamma(n: u64) -> f32 {
+    if n < 3 { return 0.0 }
+    if n == 3 { return 0.065247584 }
+    if n == 4 { return 0.25 }
+    if n == 5 { return 0.401983447 }
+    if n == 6 { return 0.523423277 }
+    let k = std.f64.cos(3.141592653589793 / n.to_f64())
+    let k2 = k * k
+    let k4 = k2 * k2
+    let y = std.f64.pow(1.7320508075688772 * std.f64.sqrt(64.0 * (k4 * k2) - 144.0 * k4 + 135.0 * k2 - 27.0) + 9.0 * k, 1.0 / 3.0)
+    let x = 0.480749856769136 * y - (0.231120424783545 * (12.0 * k2 - 9.0)) / y
+    ((k * x + 2.0 * k2 - 1.0) / (x * x * (k * x + 1.0))).to_f32()
+}
+
+/// How far along a line of points each one is, from 0 to 1.
+fn fractions(points: Vec<math.Vec3>) -> Vec<f32> {
+    let out: Vec<f32> = [0.0f32].to_vec()
+    let total: f32 = 0.0
+    for i in 1..points.len() { total += geom.dist3(points[i - 1], points[i]); out.push(total) }
+    let last = out.len() - 1
+    if total > 0.0 { for i in 1..last + 1 { out[i] /= total } } else { out[last] = 1.0 }
+    out
+}
+
+/// Which step of `frac` a fraction is in, and how far into it.
+fn interp_range(frac: Vec<f32>, f: f32) -> (u64, f32) {
+    let n = frac.len() - 1
+    for i in 0..n {
+        if f <= frac[i + 1] {
+            let rest = f - frac[i]
+            if rest != 0.0 { rest = rest / (frac[i + 1] - frac[i]) }
+            return if i == n - 1 && rest == 1.0 { (n, 0.0) } else { (i, rest) }
+        }
+    }
+    (n, 0.0)
+}
+
+/// The same surface with another number of segments. `interp_vmesh`.
+fn Beveler.interp_mesh(b: Beveler, m: VMesh, seg: u64) -> VMesh {
+    let (n, ns, ns2, odd) = (m.count, m.seg, seg / 2, seg % 2)
+    let out = b.new_mesh(n, seg, m.start)
+    let bounds = b.bounds(m.start)
+    let old_frac = [fractions([m.point(i, 0, k) for k in 0..ns + 1]) for i in 0..n]
+    let new_frac: Vec<Vec<f32>> = []
+    for i in 0..n {
+        let line = [b.bd[bounds[i].at()].co].to_vec()
+        for k in 1..seg + 1 { line.push(b.profile_point(bounds[i], k, seg)) }
+        new_frac.push(fractions(line))
+    }
+    for i in 0..n {
+        let prev = (i + n - 1) % n
+        for j in 0..ns2 + odd {
+            for k in 0..ns2 + 1 {
+                let (k_in, restk) = interp_range(old_frac[i], new_frac[i][k])
+                let (k_prev, rest_prev) = interp_range(old_frac[prev], new_frac[prev][seg - j])
+                let j_in = ns - k_prev
+                let restj = -rest_prev
+                if restj > -BEV_EPS { restj = 0.0 } else { j_in -= 1; restj = 1.0 + restj }
+                if restj < BEV_EPS && restk < BEV_EPS { out.set(i, j, k, m.canon_point(i, j_in, k_in)); continue }
+                let j1 = if restj < BEV_EPS || j_in == ns { j_in } else { j_in + 1 }
+                let k1 = if restk < BEV_EPS || k_in == ns { k_in } else { k_in + 1 }
+                let quad = [m.canon_point(i, j_in, k_in), m.canon_point(i, j_in, k1), m.canon_point(i, j1, k1), m.canon_point(i, j1, k_in)]
+                out.set(i, j, k, geom.interp_bilinear_quad_v3(quad, restk, restj))
+            }
+        }
+    }
+    if odd == 0 {
+        let center = m.point(0, ns / 2, ns / 2)
+        if ns % 2 == 1 {
+            center = math.Vec3.ZERO
+            for i in 0..n { center = geom.add3(center, m.point(i, ns / 2, ns / 2)) }
+            center = geom.mul3(center, 1.0 / n.to_f32())
+        }
+        out.set(0, ns2, ns2, center)
+    }
+    out.copy_equivalent()
+    out
+}
+
+/// Pushes a point out, so that the curve smoothed from it goes through it.
+fn sharpen(co: math.Vec3, a: math.Vec3, c: math.Vec3) -> math.Vec3 { geom.madd3(co, geom.madd3(geom.add3(a, c), co, -2.0), -1.0 / 6.0) }
+
+/// One step of Catmull-Clark subdivision with the profiles as the border. `cubic_subdiv`, after
+/// Levin 1999.
+fn Beveler.cubic_subdiv(b: Beveler, mut m: VMesh) -> VMesh {
+    let (n, ns, ns2) = (m.count, m.seg, m.seg / 2)
+    let ns_out = 2 * ns
+    let out = b.new_mesh(n, ns_out, m.start)
+    let bounds = b.bounds(m.start)
+    let smooth = !b.is_custom()
+    for i in 0..n {
+        out.set(i, 0, 0, m.point(i, 0, 0))
+        for k in 1..ns {
+            let co = m.point(i, 0, k)
+            if smooth { co = sharpen(co, m.point(i, 0, k - 1), m.point(i, 0, k + 1)) }
+            out.set_canon(i, 0, 2 * k, co)
+        }
+    }
+    for i in 0..n {
+        let k: u64 = 1
+        while k < ns_out {
+            let co = b.profile_point(bounds[i], k, ns_out)
+            if smooth { co = sharpen(co, out.canon_point(i, 0, k - 1), out.canon_point(i, 0, k + 1)) }
+            out.set_canon(i, 0, k, co)
+            k += 2
+        }
+    }
+    out.copy_equivalent()
+    for i in 0..n { for k in 0..ns { m.set(i, 0, k, out.point(i, 0, 2 * k)) } }
+    m.copy_equivalent()
+    for i in 0..n { for j in 0..ns2 { for k in 0..ns2 {
+        out.set(i, 2 * j + 1, 2 * k + 1, avg4(m.point(i, j, k), m.point(i, j, k + 1), m.point(i, j + 1, k), m.point(i, j + 1, k + 1)))
+    } } }
+    for i in 0..n { for j in 0..ns2 { for k in 1..ns2 + 1 {
+        out.set(i, 2 * j + 1, 2 * k, avg4(m.point(i, j, k), m.point(i, j + 1, k), out.canon_point(i, 2 * j + 1, 2 * k - 1), out.canon_point(i, 2 * j + 1, 2 * k + 1)))
+    } } }
+    for i in 0..n { for j in 1..ns2 { for k in 0..ns2 {
+        out.set(i, 2 * j, 2 * k + 1, avg4(m.point(i, j, k), m.point(i, j, k + 1), out.canon_point(i, 2 * j - 1, 2 * k + 1), out.canon_point(i, 2 * j + 1, 2 * k + 1)))
+    } } }
+    for i in 0..n { for j in 1..ns2 { for k in 1..ns2 + 1 {
+        let a = avg4(out.canon_point(i, 2 * j, 2 * k - 1), out.canon_point(i, 2 * j, 2 * k + 1), out.canon_point(i, 2 * j - 1, 2 * k), out.canon_point(i, 2 * j + 1, 2 * k))
+        let c = avg4(out.canon_point(i, 2 * j - 1, 2 * k - 1), out.canon_point(i, 2 * j + 1, 2 * k - 1), out.canon_point(i, 2 * j - 1, 2 * k + 1), out.canon_point(i, 2 * j + 1, 2 * k + 1))
+        out.set(i, 2 * j, 2 * k, geom.madd3(geom.madd3(a, c, -0.25), m.point(i, j, k), 0.25))
+    } } }
+    out.copy_equivalent()
+    let gamma = sabin_gamma(n)
+    let (a, c) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    for i in 0..n {
+        a = geom.add3(a, out.point(i, ns, ns - 1))
+        c = geom.add3(c, out.point(i, ns - 1, ns - 1))
+        c = geom.add3(c, out.point(i, ns - 1, ns + 1))
+    }
+    let co = geom.mul3(a, 1.0 / n.to_f32())
+    co = geom.madd3(co, c, -gamma / (2.0 * n.to_f32()))
+    co = geom.madd3(co, m.point(0, ns2, ns2), gamma)
+    for i in 0..n { out.set(i, ns, ns, co) }
+    for i in 0..n {
+        for k in 0..ns_out + 1 {
+            let co = b.profile_point(bounds[i], k, ns_out)
+            out.set(i, 0, k, co)
+            if k >= ns && k < ns_out { out.set((i + 1) % n, ns_out - k, 0, co) }
+        }
+    }
+    out
+}
+
+/// The point of a superellipsoid in the same direction. `midline` keeps ridges sharp.
+fn snap_to_superellipsoid(co: math.Vec3, r: f32, midline: bool) -> math.Vec3 {
+    if r == BEV_CIRCLE { return geom.normalize3(co) }
+    let (a, b, c) = (std.f32.max(0.0, co.x), std.f32.max(0.0, co.y), std.f32.max(0.0, co.z))
+    if r == BEV_SQUARE || r == BEV_SQUARE_IN {
+        let (x, y) = (std.f32.min(1.0, a), std.f32.min(1.0, b))
+        if r == BEV_SQUARE {
+            if 1.0 - x < 1.0 - y { x = 1.0; if midline { y = 1.0 } } else { y = 1.0; if midline { x = 1.0 } }
+        } else if x < y { x = 0.0; if midline { y = 0.0 } } else { y = 0.0; if midline { x = 0.0 } }
+        return math.Vec3 { x, y, z: 0.0 }
+    }
+    let rinv = 1.0 / r
+    if a == 0.0 {
+        if b == 0.0 { return math.Vec3 { x: 0.0, y: 0.0, z: powf(c, rinv) } }
+        let y = powf(1.0 / (1.0 + powf(c / b, r)), rinv)
+        return math.Vec3 { x: 0.0, y, z: c * y / b }
+    }
+    let x = powf(1.0 / (1.0 + powf(b / a, r) + powf(c / a, r)), rinv)
+    math.Vec3 { x, y: b * x / a, z: c * x / a }
+}
+
+fn powf(x: f32, y: f32) -> f32 { std.f64.pow(x.to_f64(), y.to_f64()).to_f32() }
+
+fn on_axis(i: u64, a: f32, b: f32, c: f32) -> math.Vec3 {
+    if i == 0 { math.Vec3 { x: a, y: b, z: c } } else if i == 1 { math.Vec3 { x: c, y: a, z: b } } else { math.Vec3 { x: b, y: c, z: a } }
+}
+
+/// The rounded corner of a unit cube, the same for every vertex. `make_cube_corner_adj_vmesh`.
+fn Beveler.cube_corner(mut b: Beveler) -> VMesh {
+    if b.cube is .Some(m) { return VMesh { v: m.v.clone(), co: m.co.clone(), start: m.start, count: m.count, seg: m.seg, kind: m.kind } }
+    let (seg, r, ns2) = (b.seg, b.super_r, b.seg / 2)
+    let dummy = VMesh { seg: 2 }
+    let bounds: Vec<Bound> = []
+    for i in 0..3 { bounds.push(b.add_bound(mut dummy, on_axis(i, 1.0, 0.0, 0.0))) }
+    let m = b.new_mesh(3, if r == BEV_SQUARE || r == BEV_SQUARE_IN { seg } else { 2 }, dummy.start)
+    if r == BEV_SQUARE {
+        for i in 0..3 { for j in 0..ns2 + 1 { for k in 0..ns2 + 1 {
+            if m.is_canon(i, j, k) { m.set(i, j, k, on_axis(i, 1.0, k.to_f32() * 2.0 / seg.to_f32(), j.to_f32() * 2.0 / seg.to_f32())) }
+        } } }
+        m.copy_equivalent()
+    } else if r == BEV_SQUARE_IN {
+        let step: f32 = if seg % 2 == 1 { 2.0 / (2.0 * ns2.to_f32() + 1.4142135) } else { 2.0 / seg.to_f32() }
+        for i in 0..3 { for k in 0..ns2 + 1 {
+            m.set(i, 0, k, on_axis(i, 1.0 - k.to_f32() * step, 0.0, 0.0))
+            m.set(i, 0, seg - k, on_axis(i, 0.0, 1.0 - k.to_f32() * step, 0.0))
+        } }
+    } else {
+        for i in 0..3 {
+            let x = bounds[i]
+            let (start, end) = (b.bd[x.at()].co, b.bd[bounds[(i + 1) % 3].at()].co)
+            let no = geom.cross3(start, end)
+            b.bd[x.at()].shape = Shape { super_r: r, start, end, middle: on_axis(i, 1.0, 1.0, 0.0), plane_co: start, plane_no: no, proj_dir: no }
+            b.calc_profile(x, false, false)
+            m.set(i, 0, 0, start)
+            m.set(i, 0, 1, b.profile_point(x, 1, 2))
+        }
+        let f: f32 = 0.57735026
+        if seg > 2 { if r > 1.5 { f *= 1.4 } else if r < 0.75 { f *= 0.6 } }
+        m.set(0, 1, 1, math.Vec3 { x: f, y: f, z: f })
+        m.copy_equivalent()
+        while m.seg < seg { m = b.cubic_subdiv(mut m) }
+        if m.seg != seg { m = b.interp_mesh(m, seg) }
+        for i in 0..m.co.len() { m.co[i] = snap_to_superellipsoid(m.co[i], r, false) }
+    }
+    b.cube = .Some(VMesh { v: m.v.clone(), co: m.co.clone(), start: m.start, count: m.count, seg: m.seg, kind: m.kind })
+    m
+}
+
+/// 1 when a vertex is like the corner of a cube, 0 when it nearly is, -1 when it is not.
+fn Beveler.corner_like_cube(b: Beveler, bm: BMesh, k: u64) -> i32 {
+    if b.how.vertices || b.is_custom() { return -1 }
+    if b.verts[k].vm.count != 3 { return 0 }
+    let all = b.halves(k)
+    let offset = b.h[all[0].at()].offset_l
+    let total: f32 = 0.0
+    let flat: u64 = 0
+    for x in all {
+        let d = b.h[x.at()]
+        let ang = if b.by_arrays { b.signed_angle(bm, d, b.verts[k].v) } else { d.e.calc_face_angle_signed(bm, 0.0) }
+        if geom.fabs(ang).to_f64() <= 0.7853981633974483 { flat += 1 } else if geom.fabs(ang) >= 3.0 * 0.7853982 { return -1 }
+        if d.is_bev && geom.fabs(d.offset_l - offset) > BEV_EPS { return -1 }
+        total += ang
+    }
+    if flat + 3 != all.len() { return -1 }
+    let diff = geom.fabs(geom.fabs(total) - 3.0 * 1.5707964)
+    if b.super_r == BEV_SQUARE && diff > PI / 16.0 || diff > 0.7853982 { return -1 }
+    if all.len() != 3 || b.verts[k].selcount != 3 { 0 } else { 1 }
+}
+
+/// The angle between the faces of an edge, below zero where they fold inwards.
+fn Beveler.signed_angle(b: Beveler, bm: BMesh, d: HalfData, v: Vert) -> f32 {
+    if d.fprev.is_nil() || d.fnext.is_nil() { return 0.0 }
+    let (p, n) = (d.fprev.no(bm), d.fnext.no(bm))
+    let ang = angle_normalized(p, n)
+    if geom.dot3(geom.cross3(p, n), geom.sub3(v.co(bm), b.centers[d.fprev.at()])) < 0.0 { -ang } else { ang }
+}
+
+/// A cube's corner, stretched to fit. `tri_corner_adj_vmesh`.
+fn Beveler.fit_cube_corner(mut b: Beveler, bm: BMesh, k: u64) -> VMesh {
+    let x = b.bounds(b.verts[k].vm.start)
+    let (p, q, r, s) = (b.bd[x[0].at()].co, b.bd[x[1].at()].co, b.bd[x[2].at()].co, b.verts[k].v.co(bm))
+    let col = [cube_axis(p, q, r, s), cube_axis(q, p, r, s), cube_axis(r, p, q, s)]
+    let o = geom.mul3(geom.sub3(geom.add3(geom.add3(p, q), r), s), 0.5)
+    let map = math.Mat4 {
+        x_axis: math.Vec4 { x: col[0].x, y: col[0].y, z: col[0].z, w: 0.0 }, y_axis: math.Vec4 { x: col[1].x, y: col[1].y, z: col[1].z, w: 0.0 },
+        z_axis: math.Vec4 { x: col[2].x, y: col[2].y, z: col[2].z, w: 0.0 }, w_axis: math.Vec4 { x: o.x, y: o.y, z: o.z, w: 1.0 },
+    }
+    let m = b.cube_corner()
+    for i in 0..m.co.len() { m.co[i] = map_point(map, m.co[i]) }
+    m
+}
+
+fn cube_axis(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> math.Vec3 { geom.mul3(geom.add3(geom.sub3(geom.sub3(a, b), c), d), 0.5) }
+
+/// `adj_vmesh`.
+fn Beveler.corner_mesh(mut b: Beveler, bm: BMesh, k: u64) -> VMesh {
+    let n = b.verts[k].vm.count
+    if n == 3 && b.corner_like_cube(bm, k) != -1 && b.super_r != BEV_SQUARE_IN { return b.fit_cube_corner(bm, k) }
+    let m = b.new_mesh(n, 2, b.verts[k].vm.start)
+    let center = math.Vec3.ZERO
+    let bounds = b.bounds(m.start)
+    for i in 0..n {
+        let co = b.bd[bounds[i].at()].co
+        m.set(i, 0, 0, co)
+        m.set(i, 0, 1, b.profile_point(bounds[i], 1, 2))
+        center = geom.add3(center, co)
+    }
+    center = geom.mul3(center, 1.0 / n.to_f32())
+    let v = b.verts[k].v.co(bm)
+    let dir = geom.sub3(v, center)
+    let middle = center
+    if geom.len_sq3(dir) > 1.0e-12 {
+        middle = if b.is_custom() && !b.by_arrays { geom.madd3(geom.add3(geom.sub3(center, v), center), dir, b.fullness * 2.0) } else { geom.madd3(center, dir, b.fullness) }
+    }
+    m.set(0, 1, 1, middle)
+    m.copy_equivalent()
+    while true { m = b.cubic_subdiv(mut m); if m.seg >= b.seg { break } }
+    if m.seg != b.seg { m = b.interp_mesh(m, b.seg) }
+    m
+}
+
+/// Two opposite edges in one line make a pipe: its first border vertex. `pipe_test`.
+fn Beveler.find_pipe(b: Beveler, bm: BMesh, k: u64) -> Bound {
+    let n = b.verts[k].vm.count
+    if n < 3 || n > 4 || b.verts[k].selcount < 3 || b.verts[k].selcount > 4 { return Bound.NIL }
+    let v = b.verts[k].v
+    for x1 in b.bounds(b.verts[k].vm.start) {
+        let x2 = b.bd[x1.at()].next
+        let x3 = b.bd[x2.at()].next
+        let (e1, e3) = (b.bd[x1.at()].ebev, b.bd[x3.at()].ebev)
+        if e1.is_nil() || b.bd[x2.at()].ebev.is_nil() || e3.is_nil() { continue }
+        let d1 = toward(v.co(bm), b.h[e1.at()].e.other_vert(bm, v).co(bm))
+        let d3 = toward(b.h[e3.at()].e.other_vert(bm, v).co(bm), v.co(bm))
+        if angle_normalized(d1, d3) >= BEV_ANG { continue }
+        for x in b.halves(k) {
+            let f = b.h[x.at()].fnext
+            if !f.is_nil() && geom.fabs(geom.dot3(d1, f.no(bm))) > BEV_EPS_BIG { return Bound.NIL }
+        }
+        return x1
+    }
+    Bound.NIL
+}
+
+fn Beveler.snap_to_pipe(b: Beveler, bm: BMesh, pipe: Bound, midline: bool, co: math.Vec3) -> math.Vec3 {
+    let p = b.bd[pipe.at()].shape
+    let same = geom.sub3(p.start, p.end)
+    if geom.fabs(same.x) <= BEV_EPS && geom.fabs(same.y) <= BEV_EPS && geom.fabs(same.z) <= BEV_EPS { return p.start }
+    let e = b.h[b.bd[pipe.at()].ebev.at()].e
+    let plane = geom.plane_from_point_normal_v3(co, geom.sub3(e.v1(bm).co(bm), e.v2(bm).co(bm)))
+    let (start, mid, end) = (geom.closest_to_plane_v3(plane, p.start), geom.closest_to_plane_v3(plane, p.middle), geom.closest_to_plane_v3(plane, p.end))
+    if unit_square_map(start, mid, end) is .Some(map) && map.try_inverse() is .Some(back) {
+        return map_point(map, snap_to_superellipsoid(map_point(back, co), p.super_r, midline))
+    }
+    geom.closest_to_line_segment_v3(co, start, end).0
+}
+
+/// `pipe_adj_vmesh`.
+fn Beveler.pipe_mesh(mut b: Beveler, bm: BMesh, k: u64, pipe: Bound) -> VMesh {
+    let m = b.corner_mesh(bm, k)
+    let (n, ns, half) = (m.count, m.seg, m.seg / 2)
+    let one = b.bd[pipe.at()].index
+    let two = b.bd[b.bd[b.bd[pipe.at()].next.at()].next.at()].index
+    for i in 0..n { for j in 1..half + 1 { for c in 0..half + 1 {
+        if !m.is_canon(i, j, c) { continue }
+        let on_pipe = i == one || i == two
+        if !b.is_custom() {
+            let midline = ns % 2 == 0 && c == half && (i == 0 && j == half || on_pipe)
+            m.set(i, j, c, b.snap_to_pipe(bm, pipe, midline, m.point(i, j, c)))
+        } else if on_pipe && n == 3 && i == one {
+            let ring = std.num.max(j, c)
+            let f = (if c < j { std.num.min(j, c) } else { 2 * ring - j }).to_f32() / (2.0 * ring.to_f32())
+            m.set(i, j, c, mix3(m.point(i, ring, 0), m.point(i, 0, ring), f))
+        } else if on_pipe {
+            m.set(i, j, c, mix3(m.point(i, 0, c), m.point(if i == one { two } else { one }, 0, ns - c), j.to_f32() / ns.to_f32()))
+        } else { m.set(i, j, c, mix3(m.point(i, j, 0), m.point(i, j, ns), c.to_f32() / ns.to_f32())) }
+    } } }
+    m
+}
+
+/// A square profile with an even number of segments: straight lines. `square_out_adj_vmesh`.
+fn Beveler.square_mesh(b: Beveler, bm: BMesh, k: u64) -> VMesh {
+    let (n, ns) = (b.verts[k].vm.count, b.verts[k].vm.seg)
+    let ns2 = ns / 2
+    let step = 1.0 / ns2.to_f32()
+    let m = b.new_mesh(n, ns, b.verts[k].vm.start)
+    let bounds = b.bounds(m.start)
+    let v = b.verts[k].v.co(bm)
+    // Where the middle of each side starts, on or near its edge.
+    let on_edge: Vec<Option<math.Vec3>> = Vec.filled(n, Option<math.Vec3>.None)
+    let i: u64 = 0
+    while i < n {
+        let x = bounds[i]
+        let co = b.bd[x.at()].co
+        let (e1, e2) = (b.bd[x.at()].efirst, b.bd[x.at()].elast)
+        if b.bd[x.at()].is_patch_start {
+            for _ in 0..2 {
+                on_edge[i % n] = .Some(middle3(b.bd[bounds[i % n].at()].co, b.bd[bounds[(i + 1) % n].at()].co))
+                i += 1
+            }
+        } else if b.bd[x.at()].is_arc_start {
+            on_edge[i] = .Some(b.bd[x.at()].shape.middle)
+            i += 1
+        } else if !e1.is_nil() && !e2.is_nil() && b.angle_kind(bm, e1, e2, b.verts[k].v) == .Smaller {
+            let (h1, h2) = (b.h[e1.at()].e, b.h[e2.at()].e)
+            let (a1, a2, c1, c2) = (h1.v1(bm).co(bm), h1.v2(bm).co(bm), h2.v1(bm).co(bm), h2.v2(bm).co(bm))
+            let hit1 = geom.isect_line_line_v3(a1, a2, co, geom.add3(co, geom.sub3(c1, c2)))
+            let hit2 = geom.isect_line_line_v3(c1, c2, co, geom.add3(co, geom.sub3(a1, a2)))
+            let prev = (i + n - 1) % n
+            if hit2.count != 0 { on_edge[i] = .Some(closer(on_edge[i], hit2.p1, v)) }
+            if hit1.count != 0 { on_edge[prev] = .Some(closer(on_edge[prev], hit1.p1, v)) }
+        }
+        i += 1
+    }
+    let line: Vec<Vec<math.Vec3>> = []
+    for i in 0..n {
+        let (x, next) = (bounds[i], bounds[(i + 1) % n])
+        let (co1, co2) = (b.bd[x.at()].co, b.bd[next.at()].co)
+        let at = middle3(co1, co2)
+        if on_edge[i] is .Some(p) { at = p } else if !b.bd[next.at()].efirst.is_nil() {
+            let e = b.h[b.bd[next.at()].efirst.at()].e
+            let (a, c) = (e.v1(bm).co(bm), e.v2(bm).co(bm))
+            let before = b.bd[b.bd[x.at()].prev.at()].is_arc_start
+            if before && b.bd[next.at()].is_arc_start {
+                let hit = geom.isect_line_line_v3(a, c, co1, co2)
+                if hit.count != 0 { at = hit.p1 }
+            } else { at = geom.closest_to_line_segment_v3(if before { co1 } else { co2 }, a, c).0 }
+        }
+        line.push([if j == 0 { at } else { mix3(at, v, j.to_f32() * step) } for j in 0..ns2 + 1])
+    }
+    for i in 0..n {
+        let co = b.bd[bounds[i].at()].co
+        for j in 0..ns2 { m.set(i, j, 0, mix3(co, line[(i + n - 1) % n][0], j.to_f32() * step)) }
+        for c in 1..ns2 + 1 { m.set(i, 0, c, mix3(co, line[i][0], c.to_f32() * step)) }
+    }
+    m.set(0, ns2, ns2, v)
+    m.copy_equivalent()
+    for i in 0..n {
+        let before = (i + n - 1) % n
+        for j in 1..ns2 { for c in 1..ns2 + 1 {
+            let hit = geom.isect_line_line_v3(m.point(i, 0, c), line[before][c], m.point(i, j, 0), line[i][j])
+            m.set(i, j, c, if hit.count == 0 { mix3(m.point(i, 0, c), line[before][c], j.to_f32() * step) } else if hit.count == 1 { hit.p1 } else { middle3(hit.p1, hit.p2) })
+        } }
+    }
+    m.copy_equivalent()
+    m
+}
+
+fn closer(had: Option<math.Vec3>, p: math.Vec3, v: math.Vec3) -> math.Vec3 {
+    if had is .Some(q) && geom.dist_sq3(q, v) <= geom.dist_sq3(p, v) { q } else { p }
+}
+
+// Which face new ones take after.
+
+/// `math_layer_info_init`: numbers the parts of the faces that hang together by their UVs, so that a
+/// choice between two sides is the same everywhere.
+fn Beveler.find_components(mut b: Beveler, bm: BMesh) {
+    b.has_uvs = !bm.ldata.float2.is_empty()
+    if !b.has_uvs || b.seg % 2 == 0 { return }
+    let comp: Vec<i32> = Vec.filled(bm.f.len(), -1)
+    let faces = bm.faces()
+    let n: i32 = 0
+    for start in faces {
+        if comp[start.at()] != -1 { continue }
+        comp[start.at()] = n
+        let stack = [start].to_vec()
+        while !stack.is_empty() {
+            let f = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            for e in f.edges(bm) {
+                for other in e.faces(bm) { if comp[other.at()] == -1 && agree_across_edge(bm, e, f, other) { comp[other.at()] = n; stack.push(other) } }
+            }
+        }
+        n += 1
+    }
+    if n > 1 {
+        // The ones with the highest and the lowest face come first.
+        let (top, bottom) = (faces[0], faces[0])
+        let (top_z, bottom_z): (f32, f32) = (-1.0e30, 1.0e30)
+        for f in faces {
+            let z = f.center_bounds(bm).z
+            if z > top_z { top_z = z; top = f }
+            if z < bottom_z { bottom_z = z; bottom = f }
+        }
+        let (ct, cb) = (comp[top.at()], comp[bottom.at()])
+        swap_numbers(mut comp, comp[faces[0].at()], ct)
+        if cb != ct { swap_numbers(mut comp, comp[faces[1].at()], if cb == 0 { ct } else { cb }) }
+    }
+    b.face_component = comp
+}
+
+fn swap_numbers(mut xs: Vec<i32>, a: i32, b: i32) {
+    if a == b { return }
+    for i in 0..xs.len() { if xs[i] == a { xs[i] = b } else if xs[i] == b { xs[i] = a } }
+}
+
+/// The face to take UVs from, of several: a choice that does not depend on their order.
+fn Beveler.choose_face(b: Beveler, bm: BMesh, faces: Vec<Face>) -> Face {
+    let viable = [!f.is_nil() for f in faces]
+    let left: u64 = 0
+    for x in viable { if x { left += 1 } }
+    let values = [if f.is_nil() { [0.0f32; 6] } else { b.face_values(bm, f) } for f in faces]
+    let best = faces.len()
+    for k in 0..6 {
+        if left <= 1 { break }
+        for f in 0..faces.len() {
+            if !viable[f] || f == best { continue }
+            if best == faces.len() { best = f; continue }
+            if values[f][k] < values[best][k] {
+                best = f
+                for i in 0..f { if viable[i] { viable[i] = false; left -= 1 } }
+            } else if values[f][k] > values[best][k] { viable[f] = false; left -= 1 }
+        }
+    }
+    faces[if best == faces.len() { 0 } else { best }]
+}
+
+fn Beveler.face_values(b: Beveler, bm: BMesh, f: Face) -> [f32; 6] {
+    let c = f.center_bounds(bm)
+    [if f.at() < b.face_component.len() { b.face_component[f.at()].to_f32() } else { 0.0 }, if f.has(bm, SELECT) { 0.0 } else { 1.0 },
+        if f.mat_nr(bm) >= 0 { f.mat_nr(bm).to_f32() } else { 0.0 }, c.z, c.x, c.y]
+}
+
+/// The face beside a border vertex. `boundvert_rep_face`.
+fn Beveler.rep_face(b: Beveler, x: Bound) -> Face {
+    let (ebev, first, last) = (b.bd[x.at()].ebev, b.bd[x.at()].efirst, b.bd[x.at()].elast)
+    if !ebev.is_nil() { return b.h[ebev.at()].fprev }
+    if !first.is_nil() {
+        let f = b.h[first.at()]
+        if !f.fprev.is_nil() { return f.fprev }
+        return if !f.fnext.is_nil() { f.fnext } else { b.h[last.at()].fprev }
+    }
+    let before = b.bd[b.bd[x.at()].prev.at()].elast
+    if before.is_nil() { return Face.NIL }
+    let after = b.bd[b.bd[x.at()].next.at()].efirst
+    let f = b.h[before.at()].fnext
+    if f.is_nil() && !after.is_nil() { b.h[after.at()].fprev } else { f }
+}
+
+fn edges_at(bm: BMesh, f: Face, v: Vert) -> (Edge, Edge) {
+    let found: Vec<Edge> = []
+    if !f.is_nil() { for e in f.edges(bm) { if e.has_vert(bm, v) { found.push(e) } } }
+    (if found.len() > 0 { found[0] } else { Edge.NIL }, if found.len() > 1 { found[1] } else { Edge.NIL })
+}
+
+/// The closer of two edges.
+fn closer_edge(bm: BMesh, co: math.Vec3, pair: (Edge, Edge)) -> Edge {
+    if pair.0.is_nil() || pair.1.is_nil() { return pair.0 }
+    let a = geom.dist_squared_to_line_segment_v3(co, pair.0.v1(bm).co(bm), pair.0.v2(bm).co(bm))
+    if a < geom.dist_squared_to_line_segment_v3(co, pair.1.v1(bm).co(bm), pair.1.v2(bm).co(bm)) { pair.0 } else { pair.1 }
+}
+
+/// Up to three border vertices that lie inside a face.
+fn Beveler.bounds_inside(b: Beveler, bm: BMesh, k: u64, f: Face) -> Vec<Bound> {
+    let out: Vec<Bound> = []
+    if f.is_nil() { return out }
+    for x in b.bounds(b.verts[k].vm.start) { if f.point_inside(bm, b.bd[x.at()].co) { out.push(x); if out.len() == 3 { break } } }
+    out
+}
+
+/// Whether the border, pushed onto a face, covers next to nothing of it. `is_bad_uv_poly`.
+fn Beveler.covers_nothing(b: Beveler, bm: BMesh, k: u64, f: Face) -> bool {
+    let m = geom.axis_dominant_v3_to_m3(f.no(bm))
+    let pair = edges_at(bm, f, b.verts[k].v)
+    let inside = b.bounds_inside(bm, k, f)
+    let flat: Vec<math.Vec2> = []
+    for x in b.bounds(b.verts[k].vm.start) {
+        let co = b.bd[x.at()].v.co(bm)
+        if !inside.contains(x) {
+            let p = geom.closest_to_line_segment_v3(co, pair.0.v1(bm).co(bm), pair.0.v2(bm).co(bm)).0
+            let q = geom.closest_to_line_segment_v3(co, pair.1.v1(bm).co(bm), pair.1.v2(bm).co(bm)).0
+            co = if geom.dist_sq3(p, co) <= geom.dist_sq3(q, co) { p } else { q }
+        }
+        flat.push(project2(m, co))
+    }
+    geom.area_poly_v2(flat) < BEV_EPS_BIG
+}
+
+/// `frep_for_center_poly`.
+fn Beveler.center_face(b: Beveler, bm: BMesh, k: u64) -> Face {
+    let all = b.verts[k].selcount == 1 || b.odd_vertices
+    let any = Face.NIL
+    let choices: Vec<Face> = []
+    for x in b.halves(k) {
+        let d = b.h[x.at()]
+        if !d.is_bev && !all { continue }
+        let f = b.choose_face(bm, [d.fprev, d.fnext].to_vec())
+        if f.is_nil() { continue }
+        if any.is_nil() { any = f }
+        if choices.contains(f) || b.has_uvs && b.covers_nothing(bm, k, f) { continue }
+        choices.push(f)
+    }
+    if choices.is_empty() { any } else { b.choose_face(bm, choices) }
+}
+
+// Faces.
+
+fn Beveler.set_kind(mut b: Beveler, f: Face, kind: FaceKind) {
+    while b.kinds.len() <= f.at() { b.kinds.push(.Orig) }
+    b.kinds[f.at()] = kind
+}
+
+fn Beveler.kind_of(b: Beveler, f: Face) -> FaceKind { if f.at() < b.kinds.len() { b.kinds[f.at()] } else { .Orig } }
+
+/// Which old vertex each new one comes from: all from `one`, or each as `each` says.
+struct Origins { one: Vert = Vert.NIL, each: Vec<(Vert, Vert)> = [] }
+
+fn Origins.of(o: Origins, v: Vert) -> Vert {
+    for x in o.each { if x.0 == v { return x.1 } }
+    o.one
+}
+
+/// `register_uv_face` and `update_uv_vert_map`: keeps track of which corners share a UV, as they
+/// did before.
+fn Beveler.group_uvs(mut b: Beveler, bm: BMesh, f: Face, rep: Face, origins: Origins) {
+    while b.uv_rep.len() <= f.at() { b.uv_rep.push(Face.NIL) }
+    b.uv_rep[f.at()] = rep
+    if rep.is_nil() { return }
+    for layer in 0..b.uv_groups.len() {
+        for l in f.loops(bm) {
+            let v = l.v(bm)
+            if !b.uv_groups[layer].contains(v) { b.uv_groups[layer].insert(v, [[l].to_vec()].to_vec()); continue }
+            let old = origins.of(v)
+            let old_l = rep.vert_loop(bm, old)
+            let found = false
+            for l2 in v.loops(bm) {
+                if l2 == l { continue }
+                let f2 = l2.f(bm)
+                let rep2 = if f2.at() < b.uv_rep.len() { b.uv_rep[f2.at()] } else { Face.NIL }
+                if rep2.is_nil() { continue }
+                let joined = rep == rep2
+                if !joined {
+                    let old_l2 = rep2.vert_loop(bm, old)
+                    if b.uv_groups[layer].get_view(old) is .Some(groups) {
+                        for i in 0..groups.len() { if groups[i].contains(old_l) && groups[i].contains(old_l2) { joined = true; break } }
+                    }
+                }
+                if joined {
+                    let groups = b.uv_groups[layer].get_cloned(v) ?? []
+                    for i in 0..groups.len() { if groups[i].contains(l2) { groups[i].push(l); found = true; break } }
+                    if found { b.uv_groups[layer].insert(v, groups) }
+                }
+                if found { break }
+            }
+            if !found {
+                let groups = b.uv_groups[layer].get_cloned(v) ?? []
+                groups.push([l].to_vec())
+                b.uv_groups[layer].insert(v, groups)
+            }
+        }
+    }
+}
+
+/// `determine_uv_vert_connectivity`.
+fn Beveler.group_old_uvs(mut b: Beveler, bm: BMesh, v: Vert) {
+    for layer in 0..b.uv_groups.len() {
+        let groups: Vec<Vec<Loop>> = []
+        for l in v.loops(bm) {
+            let uv = bm.ldata.float2[layer].data[l.at()]
+            let found = false
+            for i in 0..groups.len() {
+                for l2 in groups[i].clone() {
+                    let other = bm.ldata.float2[layer].data[l2.at()]
+                    if geom.fabs(uv.x - other.x) <= 0.0001 && geom.fabs(uv.y - other.y) <= 0.0001 { found = true; break }
+                }
+                if found { groups[i].push(l); break }
+            }
+            if !found { groups.push([l].to_vec()) }
+        }
+        b.uv_groups[layer].insert(v, groups)
+    }
+}
+
+/// `bevel_merge_uvs`.
+fn Beveler.merge_uvs(b: Beveler, mut bm: BMesh, gone: Vec<Vert>) {
+    let skip: Set<Vert> = Set.new()
+    for v in gone { skip.insert(v) }
+    for layer in 0..b.uv_groups.len() {
+        for v in b.uv_groups[layer].keys() {
+            if skip.contains(v) { continue }
+            let groups = b.uv_groups[layer].get_cloned(v) ?? []
+            for g in groups {
+                if g.len() <= 1 { continue }
+                let (x, y): (f32, f32) = (0.0, 0.0)
+                for l in g { let uv = bm.ldata.float2[layer].data[l.at()]; x += uv.x; y += uv.y }
+                let f = 1.0 / g.len().to_f32()
+                for l in g { bm.ldata.float2[layer].data[l.at()] = math.Vec2 { x: x * f, y: y * f } }
+            }
+        }
+    }
+}
+
+/// Gives a corner the attributes a face has there.
+fn Beveler.take_from(mut b: Beveler, mut bm: BMesh, l: Loop, f: Face) {
+    if b.source_at[f.at()] < 0 { b.source_at[f.at()] = b.sources.len().to_i32(); b.sources.push(f.source(bm)) }
+    let i = b.source_at[f.at()].to_u64()
+    bm.loop_interp_from_source(l, b.sources[i], true)
+}
+
+/// Makes a face. Every corner takes its attributes from the face in `from`, or from `rep`, as if it
+/// was on the edge in `snap`. `bev_create_ngon`.
+fn Beveler.make_face(mut b: Beveler, mut bm: BMesh, verts: Vec<Vert>, from: Vec<Face>, rep: Face, snap: Vec<Edge>, origins: Origins, mat_nr: i32) -> Face {
+    let f = bm.face_create_verts(verts, rep)
+    let first = if !rep.is_nil() { rep } else if from.len() > 0 { from[0] } else { Face.NIL }
+    if !first.is_nil() {
+        bm.face_attrs_copy(first, f)
+        let loops = f.loops(bm)
+        for i in 0..loops.len() {
+            let source = if from.len() > 0 { from[i] } else { rep }
+            if source.is_nil() { continue }
+            let v = loops[i].v(bm)
+            let co = v.co(bm)
+            let e = if snap.len() > 0 { snap[i] } else { Edge.NIL }
+            if !e.is_nil() { bm.v[v.at()].co = geom.closest_to_line_segment_v3(co, e.v1(bm).co(bm), e.v2(bm).co(bm)).0 }
+            b.take_from(mut bm, loops[i], source)
+            bm.v[v.at()].co = co
+        }
+    }
+    f.on(mut bm, TAG)
+    for e in f.edges(bm) { e.o_on(mut bm, BEV_EDGE_OUT) }
+    if mat_nr >= 0 { bm.f[f.at()].mat_nr = mat_nr }
+    let attached = if from.len() > 0 && !from[0].is_nil() { from[0] } else { rep }
+    b.group_uvs(bm, f, attached, origins)
+    f
+}
+
+/// Makes the vertex of a place in the corner of vertex `k`.
+fn Beveler.make_vert(mut b: Beveler, mut bm: BMesh, k: u64, i: u64, j: u64, c: u64) {
+    let at = b.verts[k].vm.at(i, j, c)
+    let v = bm.vert_create(b.verts[k].vm.co[at], b.verts[k].v)
+    v.off(mut bm, TAG)
+    v.o_on(mut bm, BEV_VERT_OUT)
+    b.verts[k].vm.v[at] = v
+}
+
+fn Beveler.vert(b: Beveler, k: u64, i: u64, j: u64, c: u64) -> Vert { b.verts[k].vm.vert(i, j, c) }
+
+/// What the face in the middle of a corner takes its attributes from, with an edge to snap to for
+/// each vertex.
+struct Middle { face: Face, pair: (Edge, Edge), inside: Vec<Bound> }
+
+fn Beveler.middle(b: Beveler, bm: BMesh, k: u64) -> Middle {
+    if !b.verts[k].any_seam { return Middle { face: Face.NIL, pair: (Edge.NIL, Edge.NIL), inside: [] } }
+    let face = b.center_face(bm, k)
+    Middle { face, pair: edges_at(bm, face, b.verts[k].v), inside: b.bounds_inside(bm, k, face) }
+}
+
+/// `build_center_ngon`.
+fn Beveler.build_center(mut b: Beveler, mut bm: BMesh, k: u64) {
+    let ns2 = b.verts[k].vm.seg / 2
+    let mid = b.middle(bm, k)
+    let (verts, from, snap): (Vec<Vert>, Vec<Face>, Vec<Edge>) = ([], [], [])
+    for x in b.bounds(b.verts[k].vm.start) {
+        let v = b.vert(k, b.bd[x.at()].index, ns2, ns2)
+        verts.push(v)
+        from.push(if mid.face.is_nil() { b.rep_face(x) } else { mid.face })
+        snap.push(if mid.face.is_nil() || mid.inside.contains(x) { Edge.NIL } else { closer_edge(bm, v.co(bm), mid.pair) })
+    }
+    let v = b.verts[k].v
+    let mat = b.how.material
+    let f = b.make_face(mut bm, verts, from, mid.face, snap, Origins { one: v }, mat)
+    b.set_kind(f, .Vert)
+}
+
+/// A square profile that goes inwards needs no grid. `build_square_in_vmesh`.
+fn Beveler.build_square_in(mut b: Beveler, mut bm: BMesh, k: u64, m: VMesh) {
+    let (n, ns) = (b.verts[k].vm.count, b.verts[k].vm.seg)
+    let ns2 = ns / 2
+    for i in 0..n { for c in 1..ns {
+        b.verts[k].vm.set(i, 0, c, m.point(i, 0, c))
+        let at = b.verts[k].vm.at(i, 0, c)
+        if i > 0 && c <= ns2 { let v = b.vert(k, i - 1, 0, ns - c); b.verts[k].vm.v[at] = v }
+        else if i == n - 1 && c > ns2 { let v = b.vert(k, 0, 0, ns - c); b.verts[k].vm.v[at] = v }
+        else { b.make_vert(mut bm, k, i, 0, c) }
+    } }
+    if ns % 2 == 1 {
+        for i in 0..n { let v = b.vert(k, i, 0, ns2); let at = b.verts[k].vm.at(i, ns2, ns2); b.verts[k].vm.v[at] = v }
+        b.build_center(mut bm, k)
+    }
+}
+
+fn snap_center(i: u64, n: u64, prev: Edge, next: Edge, reps: Vec<Face>, center: Face, wins: Vec<bool>) -> Edge {
+    let (before, after) = ((i + n - 1) % n, (i + 1) % n)
+    if wins[before] && reps[before] == center { return prev }
+    if !wins[i] && reps[after] == center { return next }
+    Edge.NIL
+}
+
+/// `bevel_build_rings`.
+fn Beveler.build_rings(mut b: Beveler, mut bm: BMesh, k: u64, pipe: Bound) {
+    let (n, ns) = (b.verts[k].vm.count, b.verts[k].vm.seg)
+    let (ns2, odd) = (ns / 2, ns % 2 == 1)
+    let mat = b.how.material
+    let v = b.verts[k].v
+    let vertices = b.how.vertices
+    let m = if b.super_r == BEV_SQUARE && b.verts[k].selcount >= 3 && !odd && !b.is_custom() { b.square_mesh(bm, k) }
+        else if !pipe.is_nil() { b.pipe_mesh(bm, k, pipe) }
+        else if b.corner_like_cube(bm, k) == 1 { b.fit_cube_corner(bm, k) }
+        else { b.corner_mesh(bm, k) }
+    if pipe.is_nil() && b.super_r == BEV_SQUARE_IN && !b.is_custom() && b.corner_like_cube(bm, k) == 1 { b.build_square_in(mut bm, k, m); return }
+    for i in 0..n { for j in 0..ns2 + 1 { for c in 0..ns + 1 {
+        if j == 0 && (c == 0 || c == ns) || !b.verts[k].vm.is_canon(i, j, c) { continue }
+        b.verts[k].vm.set(i, j, c, m.point(i, j, c))
+        b.make_vert(mut bm, k, i, j, c)
+    } } }
+    b.verts[k].vm.copy_equivalent()
+    let bounds = b.bounds(b.verts[k].vm.start)
+    let reps = [b.rep_face(x) for x in bounds]
+    let (center_verts, center_snap, center_from) = (Vec.filled(n, Vert.NIL), Vec.filled(n, Edge.NIL), Vec.filled(n, Face.NIL))
+    let wins: Vec<bool> = []
+    let center = Face.NIL
+    if odd && !vertices {
+        center = b.center_face(bm, k)
+        for i in 0..n { let w = b.choose_face(bm, [reps[i], reps[(i + 1) % n]].to_vec()); wins.push(w == reps[i]) }
+    }
+    for i in 0..n {
+        let (f, f2) = (reps[i], reps[(i + 1) % n])
+        let edge_of = [if vertices { b.bd[x.at()].efirst } else { b.bd[x.at()].ebev } for x in [bounds[(i + n - 1) % n], bounds[i], bounds[(i + 1) % n]]]
+        let edges = [if h.is_nil() { Edge.NIL } else { b.h[h.at()].e } for h in edge_of]
+        let seams = [!h.is_nil() && b.h[h.at()].is_seam for h in edge_of]
+        let snaps = [if seams[a] { edges[a] } else { Edge.NIL } for a in 0..3]
+        let e = edges[1]
+        for j in 0..ns2 {
+            for c in 0..ns2 + if odd { 1 } else { 0 } {
+                let verts = [b.vert(k, i, j, c), b.vert(k, i, j, c + 1), b.vert(k, i, j + 1, c + 1), b.vert(k, i, j + 1, c)].to_vec()
+                let se = Vec.filled(4, Edge.NIL)
+                let fr = Vec.filled(4, if vertices { f2 } else { f })
+                if vertices {
+                    if j < c { if c == ns2 && j + 1 == ns2 { se[2] = edges[2]; se[3] = e } }
+                    else if j == c {
+                        se[0] = e
+                        se[2] = e
+                        if !seams[1] { fr[3] = f }
+                    }
+                } else if odd {
+                    for corner in 0..4 {
+                        let jj = if corner < 2 { j } else { j + 1 }
+                        let cc = if corner == 0 || corner == 3 { c } else { c + 1 }
+                        if jj < ns2 && cc == ns2 { if !wins[i] { se[corner] = snaps[1] } }
+                        else if jj < ns2 && cc == ns2 + 1 { if wins[i] { se[corner] = snaps[1] } }
+                        else if jj == ns2 && cc < ns2 { if wins[(i + n - 1) % n] { se[corner] = snaps[0] } }
+                        else if jj == ns2 && cc == ns2 { se[corner] = snap_center(i, n, snaps[0], snaps[1], reps, center, wins) }
+                        else if jj == ns2 && cc == ns2 + 1 { se[corner] = snap_center((i + 1) % n, n, snaps[1], snaps[2], reps, center, wins) }
+                    }
+                    if c == ns2 {
+                        if e.is_nil() || seams[1] { let w = if wins[i] { f } else { f2 }; fr = Vec.filled(4, w) } else { fr[1] = f2; fr[2] = f2 }
+                        if j + 1 == ns2 {
+                            center_verts[i] = verts[3]
+                            center_snap[i] = se[3]
+                            center_from[i] = if b.verts[k].any_seam { center } else { f }
+                        }
+                    }
+                } else {
+                    if c + 1 == ns2 { se[1] = e }
+                    if j + 1 == ns2 && !b.bd[bounds[(i + n - 1) % n].at()].ebev.is_nil() { se[3] = edges[0] }
+                    se[2] = if se[1].is_nil() { se[3] } else { se[1] }
+                }
+                let made = b.make_face(mut bm, verts, fr, Face.NIL, se, Origins { one: v }, mat)
+                b.set_kind(made, .Vert)
+            }
+        }
+    }
+    if !odd { return }
+    if vertices { b.build_center(mut bm, k); return }
+    let rep = if b.verts[k].any_seam { b.center_face(bm, k) } else { Face.NIL }
+    let made = b.make_face(mut bm, center_verts, center_from, rep, center_snap, Origins { one: v }, mat)
+    b.set_kind(made, .Vert)
+}
+
+/// `bevel_build_cutoff`.
+fn Beveler.build_cutoff(mut b: Beveler, mut bm: BMesh, k: u64) {
+    let v = b.verts[k].v
+    let mat = b.how.material
+    let bounds = b.bounds(b.verts[k].vm.start)
+    let n = bounds.len()
+    for i in 0..n {
+        let before = (i + n - 1) % n
+        let (p, q) = (b.bd[bounds[i].at()].shape, b.bd[bounds[before].at()].shape)
+        let down = geom.cross3(p.plane_no, q.plane_no)
+        if geom.dot3(down, v.no(bm)) > 0.0 { down = geom.neg3(down) }
+        let root2 = 2.0f32.sqrt()
+        let co = geom.madd3(b.bd[bounds[i].at()].co, down, (p.height / root2 + q.height / root2) / 2.0)
+        b.verts[k].vm.set(i, 1, 0, co)
+        b.verts[k].vm.set(before, 1, 1, co)
+    }
+    let corners = [b.verts[k].vm.point(i, 1, 0) for i in 0..n]
+    let center = n != 3 || geom.dist_sq3(corners[0], corners[1]) > BEV_EPS && geom.dist_sq3(corners[0], corners[2]) > BEV_EPS && geom.dist_sq3(corners[1], corners[2]) > BEV_EPS
+    for i in 0..if center { n } else { 1 } { b.make_vert(mut bm, k, i, 1, 0) }
+    for i in 0..n {
+        let (at, to) = (b.verts[k].vm.at(i, 1, 0), b.verts[k].vm.at((i + n - 1) % n, 1, 1))
+        if center { b.verts[k].vm.v[to] = b.verts[k].vm.v[at] } else { let x = b.vert(k, 0, 1, 0); b.verts[k].vm.v[at] = x }
+    }
+    for i in 0..n {
+        let verts = [b.vert(k, i, 1, 0)].to_vec()
+        for c in 0..b.seg + 1 { verts.push(b.vert(k, i, 0, c)) }
+        if center { verts.push(b.vert(k, i, 1, 1)) }
+        let _ = b.make_face(mut bm, verts, [], Face.NIL, [], Origins { one: v }, mat)
+    }
+    if center {
+        let verts = [b.vert(k, i, 1, 0) for i in 0..n]
+        let _ = b.make_face(mut bm, verts, [], Face.NIL, [], Origins { one: v }, mat)
+    }
+}
+
+/// `bevel_build_poly`.
+fn Beveler.build_poly(mut b: Beveler, mut bm: BMesh, k: u64) -> Face {
+    let mid = b.middle(bm, k)
+    let (verts, from, snap): (Vec<Vert>, Vec<Face>, Vec<Edge>) = ([], [], [])
+    for x in b.bounds(b.verts[k].vm.start) {
+        let v = b.bd[x.at()].v
+        let source = if mid.face.is_nil() { b.rep_face(x) } else { mid.face }
+        verts.push(v)
+        from.push(source)
+        snap.push(if mid.face.is_nil() || mid.inside.contains(x) { Edge.NIL } else { closer_edge(bm, v.co(bm), mid.pair) })
+        let ebev = b.bd[x.at()].ebev
+        if ebev.is_nil() { continue }
+        let seg = b.h[ebev.at()].seg
+        for c in 1..std.num.max(seg, 1) {
+            let v = b.vert(k, b.bd[x.at()].index, 0, c)
+            verts.push(v)
+            from.push(source)
+            snap.push(if mid.face.is_nil() || c < seg / 2 { Edge.NIL } else { closer_edge(bm, v.co(bm), mid.pair) })
+        }
+    }
+    if verts.len() <= 2 { return Face.NIL }
+    let v = b.verts[k].v
+    let mat = b.how.material
+    let f = b.make_face(mut bm, verts, from, mid.face, snap, Origins { one: v }, mat)
+    b.set_kind(f, .Vert)
+    f
+}
+
+/// `bevel_build_trifan`.
+fn Beveler.build_trifan(mut b: Beveler, mut bm: BMesh, k: u64) {
+    let f = b.build_poly(mut bm, k)
+    if f.is_nil() { return }
+    let fan = f.first(bm).prev(bm)
+    let v = fan.v(bm)
+    while f.len(bm) > 3 {
+        let (made, l_new) = bm.face_split(f, fan, fan.next(bm).next(bm), Edge.NIL, false)
+        if made.is_nil() { return }
+        l_new.e(bm).o_on(mut bm, BEV_EDGE_OUT)
+        if made.len(bm) > f.len(bm) { f = made; fan = l_new }
+        if fan.v(bm) != v { fan = if fan.next(bm).v(bm) == v { fan.next(bm) } else { fan.prev(bm) } }
+        b.set_kind(made, .Vert)
+    }
+}
+
+/// `bevel_vert_two_edges`: a vertex on a line, or between two faces.
+fn Beveler.build_two_edges(mut b: Beveler, mut bm: BMesh, k: u64) {
+    let ns = b.verts[k].vm.seg
+    let start = b.verts[k].vm.start
+    if ns > 1 {
+        for c in 1..ns {
+            let co = b.profile_point(start, c, ns)
+            b.verts[k].vm.set(0, 0, c, co)
+            b.make_vert(mut bm, k, 0, 0, c)
+        }
+        for c in 1..ns { b.copy_place(k, (1, ns - c), (0, c)) }
+    }
+    if !b.verts[k].v.first_loop(bm).is_nil() { return }
+    let example = b.h[b.verts[k].first.to_u64()].e
+    for c in 0..ns { bm.edge_ensure(b.vert(k, 0, 0, c), b.vert(k, 0, 0, c + 1), example).o_on(mut bm, BEV_EDGE_OUT) }
+}
+
+/// Copies a place on the border: sector and step.
+fn Beveler.copy_place(mut b: Beveler, k: u64, to: (u64, u64), from: (u64, u64)) {
+    let (x, y) = (b.verts[k].vm.at(to.0, 0, to.1), b.verts[k].vm.at(from.0, 0, from.1))
+    b.verts[k].vm.v[x] = b.verts[k].vm.v[y]
+    b.verts[k].vm.co[x] = b.verts[k].vm.co[y]
+}
+
+/// Makes the vertices and faces that take the place of a vertex. `build_vmesh`.
+fn Beveler.build_corner(mut b: Beveler, mut bm: BMesh, k: u64) {
+    let (n, ns, kind, start) = (b.verts[k].vm.count, b.verts[k].vm.seg, b.verts[k].vm.kind, b.verts[k].vm.start)
+    let v = b.verts[k].v
+    b.verts[k].vm = b.new_mesh(n, ns, start)
+    b.verts[k].vm.kind = kind
+    let bounds = b.bounds(start)
+    // Two beveled edges that go on into each other.
+    let weld = b.verts[k].selcount == 2 && n == 2
+    let ends: Vec<Bound> = []
+    for x in bounds {
+        let i = b.bd[x.at()].index
+        let co = b.bd[x.at()].co
+        b.verts[k].vm.set(i, 0, 0, co)
+        b.make_vert(mut bm, k, i, 0, 0)
+        b.bd[x.at()].v = b.vert(k, i, 0, 0)
+        if weld && !b.bd[x.at()].ebev.is_nil() { ends.push(x) }
+    }
+    if ends.len() == 2 {
+        b.set_shape(bm, k, ends[0])
+        b.set_shape(bm, k, ends[1])
+        b.move_weld_planes(v.co(bm), ends[0], ends[1])
+    }
+    b.calc_profiles(bm, k)
+    for x in bounds {
+        let i = b.bd[x.at()].index
+        b.copy_place(k, (i, ns), (b.bd[b.bd[x.at()].next.at()].index, 0))
+        if kind == .Grid { continue }
+        for c in 1..ns {
+            if !b.bd[x.at()].ebev.is_nil() {
+                let co = b.profile_point(x, c, ns)
+                b.verts[k].vm.set(i, 0, c, co)
+                if !weld { b.make_vert(mut bm, k, i, 0, c) }
+            } else if n == 2 { b.copy_place(k, (i, c), (1 - i, ns - c)) }
+        }
+    }
+    if weld {
+        kind = .None
+        if ends.len() == 2 {
+            let (a, z) = (b.bd[ends[0].at()].index, b.bd[ends[1].at()].index)
+            let (flat_a, flat_z) = (b.bd[ends[0].at()].shape.super_r == BEV_LINE, b.bd[ends[1].at()].shape.super_r == BEV_LINE)
+            for c in 1..ns {
+                let (p, q) = (b.verts[k].vm.point(a, 0, c), b.verts[k].vm.point(z, 0, ns - c))
+                let co = if b.is_custom() || flat_a == flat_z { middle3(p, q) } else if flat_a { q } else { p }
+                b.verts[k].vm.set(a, 0, c, co)
+                b.make_vert(mut bm, k, a, 0, c)
+            }
+            for c in 1..ns { b.copy_place(k, (z, ns - c), (a, c)) }
+        }
+    }
+    let pipe = Bound.NIL
+    if (n == 3 || n == 4) && b.seg > 1 {
+        pipe = b.find_pipe(bm, k)
+        if !pipe.is_nil() { kind = .Grid }
+    }
+    b.verts[k].vm.kind = kind
+    match kind {
+        .None => if n == 2 && b.how.vertices { b.build_two_edges(mut bm, k) },
+        .Poly => { let _ = b.build_poly(mut bm, k) },
+        .Grid => b.build_rings(mut bm, k, pipe),
+        .TriFan => b.build_trifan(mut bm, k),
+        .Cutoff => b.build_cutoff(mut bm, k),
+    }
+}
+
+// Finding out what is there.
+
+/// Edges that share a face corner at one of their ends.
+fn meet_in_face(bm: BMesh, a: Edge, b: Edge) -> bool {
+    for l in a.loops(bm) { if l.prev(bm).e(bm) == b || l.next(bm).e(bm) == b { return true } }
+    false
+}
+
+/// Goes on around the vertex as far as faces lead. `bevel_edge_order_extend`.
+fn extend_order(bm: BMesh, v: Vert, mut order: Vec<Edge>, mut used: Vec<Edge>) {
+    let start = order.len()
+    let e = order[start - 1]
+    let next: Vec<Edge> = []
+    for l in e.loops(bm) {
+        let x = if l.v(bm) == v { l.prev(bm).e(bm) } else { l.next(bm).e(bm) }
+        if !used.contains(x) { next.push(x) }
+    }
+    let best: Vec<Edge> = []
+    for x in next {
+        order.push(x)
+        used.push(x)
+        extend_order(bm, v, mut order, mut used)
+        let len = order.len() - start
+        if len > best.len() || len == best.len() && meet_in_face(bm, order[order.len() - 1], order[0]) { best = order[start..].to_vec() }
+        let tried = order[start..].to_vec()
+        used.retain { y => !tried.contains(y) }
+        order.truncate(start)
+    }
+    for x in best { order.push(x); used.push(x) }
+}
+
+/// The edges around a vertex in order, when every step is clear. `fast_bevel_edge_order`.
+fn clear_order(bm: BMesh, v: Vert, first: Edge, n: u64, used: Vec<Edge>) -> Vec<Edge> {
+    if first.l(bm).is_nil() { return [] }
+    let out: Vec<Edge> = [first].to_vec()
+    let around = v.edges(bm)
+    for i in 1..n {
+        let e = out[i - 1]
+        let shared: u64 = 0
+        let next = Edge.NIL
+        for x in around {
+            if used.contains(x) || out.contains(x) { continue }
+            for f in x.faces(bm) { if e.in_face(bm, f) { shared += 1; if next.is_nil() { next = x } } }
+            if shared >= 3 { break }
+        }
+        if shared == 1 || i == 1 && shared == 2 { out.push(next) } else { return [] }
+    }
+    out
+}
+
+/// `find_bevel_edge_order`.
+fn edge_order(bm: BMesh, v: Vert, first: Edge, n: u64, skip: Vec<Edge>) -> Vec<Edge> {
+    let order = clear_order(bm, v, first, n, skip)
+    if order.len() == n { return order }
+    order = []
+    let used = skip.clone()
+    let e = first
+    while true {
+        let part: Vec<Edge> = order.clone()
+        part.push(e)
+        used.push(e)
+        extend_order(bm, v, mut part, mut used)
+        order = part
+        if order.len() >= n { break }
+        e = Edge.NIL
+        for x in v.edges(bm) {
+            if used.contains(x) { continue }
+            if e.is_nil() { e = x }
+            if x.face_count(bm) == 1 { e = x; break }
+        }
+        if e.is_nil() { break }
+    }
+    order
+}
+
+/// `bevel_vert_construct`.
+fn Beveler.add_vert(mut b: Beveler, mut bm: BMesh, v: Vert) {
+    let vertices = b.how.vertices
+    let around = v.edges(bm)
+    let (nsel, n): (u64, u64) = (0, 0)
+    let first = Edge.NIL
+    let wires = [e for e in around if e.is_wire(bm)]
+    for e in around {
+        let faces = e.face_count(bm)
+        if e.has(bm, TAG) && !vertices { nsel += 1; if first.is_nil() { first = e } }
+        if faces == 1 { first = e }
+        if faces > 0 || vertices { n += 1 }
+    }
+    if first.is_nil() { first = v.e(bm) }
+    if nsel == 0 && !vertices || n < 2 && vertices { v.off(mut bm, TAG); return }
+    let order = edge_order(bm, v, first, n, if vertices { [] } else { wires.clone() })
+    let halves = [HalfData { e } for e in order]
+    n = halves.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        if !halves[i].fnext.is_nil() || !halves[j].fprev.is_nil() { continue }
+        let best = Face.NIL
+        for l in halves[i].e.loops(bm) {
+            if (l.prev(bm).e(bm) == halves[j].e || l.next(bm).e(bm) == halves[j].e) && (best.is_nil() || l.v(bm) == v) { best = l.f(bm) }
+        }
+        if !best.is_nil() { halves[i].fnext = best; halves[j].fprev = best }
+    }
+    // Go around counterclockwise.
+    let turn: i32 = 0
+    if n > 1 {
+        for i in 0..n {
+            let f = halves[i].fnext
+            if f.is_nil() { continue }
+            let (la, lb) = (f.edge_loop(bm, halves[i].e), f.edge_loop(bm, halves[(i + 1) % n].e))
+            if la.is_nil() || lb.is_nil() { continue }
+            turn += if lb.next(bm) == la { 1 } else { -1 }
+        }
+    }
+    if turn < 0 {
+        halves.reverse()
+        for x in mut halves { let f = x.fprev; x.fprev = x.fnext; x.fnext = f }
+    }
+
+    let offset = b.offset
+    let axis = math.Vec3.ZERO
+    if vertices {
+        if b.how.use_weights { offset *= if find_column(bm.vdata.float, "bevel_weight_vert") is .Some(i) { bm.vdata.float[i].data[v.at()] } else { 0.0 } }
+        if b.how.width == .Width || b.how.width == .Depth { for x in halves { axis = geom.add3(axis, toward(v.co(bm), x.e.other_vert(bm, v).co(bm))) } }
+    }
+    let base = b.h.len().to_u32()
+    for i in 0..n {
+        let e = halves[i].e
+        halves[i].next = Half { i: base + ((i + 1) % n).to_u32() }
+        halves[i].prev = Half { i: base + ((i + n - 1) % n).to_u32() }
+        halves[i].is_rev = e.v2(bm) == v
+        let (left, right): (f32, f32) = (0.0, 0.0)
+        if e.has(bm, TAG) && !vertices {
+            halves[i].is_bev = true
+            halves[i].seg = b.seg
+            let (f, g) = (halves[i].fprev, halves[i].fnext)
+            let ang = if f.is_nil() || g.is_nil() { 0.0 } else { PI - angle_normalized(f.no(bm), g.no(bm)) }
+            left = match b.how.width {
+                .Offset | .Absolute => b.offset,
+                .Width => width_over(b.offset, 2.0 * core.sinf(ang / 2.0)),
+                .Depth => width_over(b.offset, core.cosf(ang / 2.0)),
+                .Percent => halves[(i + n - 1) % n].e.calc_length(bm) * b.offset / 100.0,
+            }
+            right = if b.how.width == .Percent { halves[(i + 1) % n].e.calc_length(bm) * b.offset / 100.0 } else { left }
+            let w = b.edge_weight(bm, e)
+            left *= w
+            right *= w
+        } else if vertices {
+            let dir = geom.sub3(v.co(bm), e.other_vert(bm, v).co(bm))
+            left = match b.how.width {
+                .Offset | .Absolute => offset,
+                .Width => width_over(b.offset, 2.0 * core.sinf(angle_between(axis, dir))),
+                .Depth => width_over(b.offset, core.cosf(angle_between(axis, dir))),
+                .Percent => e.calc_length(bm) * offset / 100.0,
+            }
+            right = left
+        }
+        halves[i].offset_l_spec = left
+        halves[i].offset_r_spec = right
+        halves[i].offset_l = left
+        halves[i].offset_r = right
+        let (f, g) = (halves[i].fprev, halves[i].fnext)
+        halves[i].is_seam = f.is_nil() || g.is_nil() || !agree_across_edge(bm, e, f, g)
+    }
+    for x in halves { b.h.push(x) }
+    while b.vert_at.len() <= v.at() { b.vert_at.push(-1) }
+    b.vert_at[v.at()] = b.verts.len().to_i32()
+    b.verts.push(BevVert { v, first: base, edgecount: n, selcount: nsel, offset, wires, vm: VMesh { seg: b.seg } })
+}
+
+fn width_over(offset: f32, z: f32) -> f32 { if geom.fabs(z) < BEV_EPS { 0.01 * offset } else { offset / geom.fabs(z) } }
+
+// The faces around.
+
+/// How many steps it is from one edge to another.
+fn Beveler.steps_between(b: Beveler, x: Half, y: Half) -> u64 {
+    let n: u64 = 0
+    let e = x
+    while e != y { e = b.h[e.at()].next; n += 1; if e == x { break } }
+    n
+}
+
+/// Makes a face again with the new vertices, `NIL` when none of its vertices was beveled.
+/// `bev_rebuild_polygon`.
+fn Beveler.rebuild(mut b: Beveler, mut bm: BMesh, f: Face) -> Face {
+    let verts: Vec<Vert> = []
+    let edges: Vec<Edge> = []
+    let origins = Origins {}
+    let changed = false
+    for l in f.loops(bm) {
+        let old = l.v(bm)
+        let e = l.e(bm)
+        let found = if old.has(bm, TAG) { b.find(old) } else { Option<u64>.None }
+        let .Some(k) = found else {
+            verts.push(old); edges.push(e); origins.each.push((old, old))
+            continue
+        }
+        changed = true
+        let (x, prev) = (b.find_half(k, e), b.find_half(k, l.prev(bm).e(bm)))
+        let (hx, hp) = (b.h[x.at()], b.h[prev.at()])
+        let ccw = if hx.prev == prev { if hp.prev == x { hx.fnext != f } else { true } } else if hp.prev == x { false }
+            else { b.steps_between(prev, x) < b.steps_between(x, prev) }
+        let seg = b.verts[k].vm.seg
+        let (at, end) = if ccw { (hp.rightv, hx.leftv) } else { (hp.leftv, hx.rightv) }
+        let begin: Option<u64> = .None
+        if ccw && hx.profile_index > 0 { at = b.bd[at.at()].prev; begin = .Some(hx.profile_index) }
+        if !ccw && hp.profile_index > 0 { at = b.bd[at.at()].next; begin = .Some(hp.profile_index) }
+        if begin is .None { let v = b.bd[at.at()].v; verts.push(v); edges.push(e); origins.each.push((v, old)) }
+        while at != end {
+            let steps: Vec<u64> = []
+            let sector: u64 = 0
+            if ccw {
+                sector = b.bd[at.at()].index
+                let last = if hp.rightv == at && hp.profile_index > 0 { hp.profile_index } else { seg }
+                for c in (begin ?? 1)..last + 1 { steps.push(c) }
+                at = b.bd[at.at()].next
+            } else {
+                let before = b.bd[at.at()].prev
+                sector = b.bd[before.at()].index
+                let last = if hx.rightv == before && hx.profile_index > 0 { hx.profile_index } else { 0 }
+                let c = (begin ?? (seg - 1)) + 1
+                while c > last { c -= 1; steps.push(c) }
+                at = before
+            }
+            begin = .None
+            for c in steps { let v = b.vert(k, sector, 0, c); if !v.is_nil() { verts.push(v); edges.push(e); origins.each.push((v, old)) } }
+        }
+    }
+    if !changed { return Face.NIL }
+    let made = b.make_face(mut bm, verts, [], f, [], origins, -1)
+    let n = verts.len()
+    let before = edges[n - 1]
+    for i in 0..n {
+        let e = edges[i]
+        let e_new = bm.edge_exists(verts[i], verts[(i + 1) % n])
+        if e == e_new || e_new.is_nil() { continue }
+        bm.edge_attrs_copy(e, e_new)
+        if i + 1 < n && e == edges[i + 1] {
+            // An edge along the new border: a seam or sharp only when the one before is, too.
+            if e.has(bm, SEAM) && !before.has(bm, SEAM) { e_new.off(mut bm, SEAM) }
+            if !e.has(bm, SMOOTH) && before.has(bm, SMOOTH) { e_new.on(mut bm, SMOOTH) }
+        } else { before = e }
+    }
+    b.set_kind(made, .Recon)
+    made.off(mut bm, TAG)
+    for e in made.edges(bm) { if count_with(bm, e.faces(bm), TAG) == 0 { e.o_off(mut bm, BEV_EDGE_OUT) } }
+    made
+}
+
+/// Hangs loose edges on the closest of the new vertices. `bevel_reattach_wires`.
+fn Beveler.reattach_wires(b: Beveler, mut bm: BMesh, k: u64) {
+    let v = b.verts[k].v
+    if b.verts[k].vm.start.is_nil() { return }
+    for e in b.verts[k].wires {
+        let far = e.other_vert(bm, v)
+        let ends: Vec<Vert> = [far].to_vec()
+        if far.has(bm, TAG) {
+            let .Some(other) = b.find(far) else { return }
+            if b.verts[other].vm.start.is_nil() { return }
+            ends = [b.bd[x.at()].v for x in b.bounds(b.verts[other].vm.start)]
+        }
+        let (near, end, best) = (Vert.NIL, Vert.NIL, 3.4028235e38f32)
+        for x in b.bounds(b.verts[k].vm.start) {
+            for y in ends {
+                let d = geom.dist_sq3(y.co(bm), b.bd[x.at()].co)
+                if d < best { near = b.bd[x.at()].v; end = y; best = d }
+            }
+        }
+        if !near.is_nil() { let _ = bm.edge_ensure(near, end, e) }
+    }
+}
+
+/// Where two beveled edges cross two others: the new edges are like the ones they cross.
+fn Beveler.copy_weld_cross(b: Beveler, mut bm: BMesh, k: u64, sector: u64, x: Half) {
+    let all = b.halves(k)
+    if all.len() != 4 || b.verts[k].selcount != 2 { return }
+    let bev = [b.h[y.at()].is_bev for y in all]
+    if !(bev[0] && bev[2] || bev[1] && bev[3]) { return }
+    let (prev, next) = (b.h[b.h[x.at()].prev.at()].e, b.h[b.h[x.at()].next.at()].e)
+    let (seam, smooth) = (prev.has(bm, SEAM) != next.has(bm, SEAM), prev.has(bm, SMOOTH) != next.has(bm, SMOOTH))
+    for i in 0..b.h[x.at()].seg {
+        let e = bm.edge_exists(b.vert(k, sector, 0, i), b.vert(k, sector, 0, i + 1))
+        if e.is_nil() { continue }
+        bm.edge_attrs_copy(prev, e)
+        if seam { e.off(mut bm, SEAM) }
+        if smooth { e.on(mut bm, SMOOTH) }
+    }
+}
+
+/// The strip of faces that takes the place of an edge. `bevel_build_edge_polygons`.
+fn Beveler.build_edge(mut b: Beveler, mut bm: BMesh, e: Edge) {
+    if !e.is_manifold(bm) { return }
+    let (v1, v2) = (e.v1(bm), e.v2(bm))
+    let .Some(k1) = b.find(v1) else { return }
+    let .Some(k2) = b.find(v2) else { return }
+    let (x1, x2) = (b.find_half(k1, e), b.find_half(k2, e))
+    let (h1, h2) = (b.h[x1.at()], b.h[x2.at()])
+    let n = h1.seg
+    let (f1, f2) = (h1.fprev, h1.fnext)
+    let (i1, i2) = (b.bd[h1.leftv.at()].index, b.bd[h2.leftv.at()].index)
+    let mat = b.how.material
+    let (odd, mid) = (n % 2 == 1, n / 2)
+    let choice = Face.NIL
+    let beside: u64 = 0
+    if odd && h1.is_seam {
+        choice = b.choose_face(bm, [f1, f2].to_vec())
+        if n > 1 { beside = if choice == f1 { mid + 2 } else { mid } }
+    }
+    let none = Edge.NIL
+    let (left, right) = ([e, e, none, none].to_vec(), [none, none, e, e].to_vec())
+    let (a, z) = (b.bd[h1.leftv.at()].v, b.bd[h2.rightv.at()].v)
+    let (first, last) = ((a, z), (b.bd[h1.rightv.at()].v, b.bd[h2.leftv.at()].v))
+    for c in 1..n + 1 {
+        let (d, y) = (b.vert(k1, i1, 0, c), b.vert(k2, i2, 0, n - c))
+        let (from, rep, snap): (Vec<Face>, Face, Vec<Edge>) = ([], if c <= mid { f1 } else { f2 }, [])
+        if odd && c == mid + 1 {
+            rep = choice
+            if h1.is_seam { snap = if choice == f1 { right.clone() } else { left.clone() } } else { from = [f1, f1, f2, f2].to_vec() }
+        } else if odd && h1.is_seam && c == beside {
+            rep = if c == mid { f1 } else { f2 }
+            snap = if c == mid { right.clone() } else { left.clone() }
+        } else if !odd && c == mid { snap = right.clone() } else if !odd && c == mid + 1 { snap = left.clone() }
+        let origins = Origins { each: [(a, v1), (z, v2), (d, v1), (y, v2)].to_vec() }
+        let f = b.make_face(mut bm, [a, z, y, d].to_vec(), from, rep, snap, origins, mat)
+        b.set_kind(f, .Edge)
+        a = d
+        z = y
+    }
+    for pair in [first, last] { let x = bm.edge_exists(pair.0, pair.1); if !x.is_nil() { bm.edge_attrs_copy(e, x) } }
+    b.copy_weld_cross(mut bm, k1, i1, x1)
+    b.copy_weld_cross(mut bm, k2, i2, x2)
+}
+
+/// Leads seams, or sharp edges, on across the corner. `bevel_extend_edge_data_ex`.
+fn Beveler.extend_marks(b: Beveler, mut bm: BMesh, k: u64, seam: bool) {
+    let n = b.verts[k].vm.count
+    let seg = b.verts[k].vm.seg
+    let begin = b.verts[k].vm.start
+    let (x, start) = (begin, begin)
+    while true {
+        let len = if seam { b.bd[x.at()].seam_len } else { b.bd[x.at()].sharp_len }
+        if len > 0 {
+            if b.bd[begin.at()].seam_len == 0 && start == begin { start = x }
+            let from = b.bd[x.at()].index
+            for i in from..from + len {
+                let ring = [b.vert(k, i % n, 0, c) for c in 0..std.num.max(seg, 1)]
+                ring.push(b.vert(k, (i + 1) % n, 0, 0))
+                for c in 1..ring.len() {
+                    let e = if ring[c - 1].is_nil() || ring[c].is_nil() { Edge.NIL } else { bm.edge_exists(ring[c - 1], ring[c]) }
+                    if !e.is_nil() { if seam { e.on(mut bm, SEAM) } else { e.off(mut bm, SMOOTH) } }
+                }
+                x = b.bd[x.at()].next
+            }
+        } else { x = b.bd[x.at()].next }
+        if x == start { break }
+    }
+}
+
+const FACE_WEIGHT: str = "__mod_weightednormals_faceweight"
+
+/// `bevel_set_weighted_normal_face_strength`.
+fn Beveler.set_strength(b: Beveler, mut bm: BMesh) {
+    let at = find_column(bm.pdata.int, FACE_WEIGHT) ?? bm.pdata.int.len()
+    if at == bm.pdata.int.len() { bm.pdata.int.push(Column { name: FACE_WEIGHT.clone(), order: 0xffff_ffff, data: Vec.filled(bm.f.len(), 0) }) }
+    let mode = b.how.face_strength
+    for f in bm.faces() {
+        let (value, on): (i32, bool) = match b.kind_of(f) {
+            .Vert => (-16384, true),
+            .Edge => (0, true),
+            .Recon => (16384, mode != .New),
+            .Orig => (16384, mode == .All),
+        }
+        if on { bm.pdata.int[at].data[f.at()] = value }
+    }
+}
+
+/// Cuts off edges, or vertices. Edges that have not exactly two faces are left out. Answers the new
+/// faces, with their edges and vertices.
+pub fn BMesh.bevel(mut bm: BMesh, g: Geom, move how: Bevel) -> Geom {
+    if how.offset <= 0.0 { return Geom {} }
+    bm.push()
+    for v in bm.verts() { v.off(mut bm, TAG) }
+    for e in bm.edges() { e.off(mut bm, TAG) }
+    for f in bm.faces() { f.off(mut bm, TAG) }
+    for v in g.verts { v.on(mut bm, TAG) }
+    for e in g.edges { if e.is_manifold(bm) { e.on(mut bm, TAG); for v in e.verts(bm) { v.on(mut bm, TAG) } } }
+
+    let (profile, seg, offset, clamp, adjust) = (how.profile, std.num.max(how.segments, 1).to_u64(), how.offset, how.clamp_overlap,
+        !how.vertices && how.width != .Percent && how.width != .Absolute)
+    let r = (-0.6931472 / std.f64.ln(profile.sqrt().to_f64()).to_f32())
+    if profile >= 0.95 { r = BEV_SQUARE } else if geom.fabs(r - BEV_CIRCLE) < 0.0001 { r = BEV_CIRCLE } else if geom.fabs(r - BEV_LINE) < 0.0001 { r = BEV_LINE }
+    else if r < 0.0001 { r = BEV_SQUARE_IN }
+    let b = Beveler {
+        odd_vertices: how.vertices && seg % 2 == 1, how, offset, seg, super_r: r, vert_at: Vec.filled(bm.v.len(), -1), kinds: Vec.filled(bm.f.len(), .Orig),
+        uv_rep: Vec.filled(bm.f.len(), Face.NIL), source_at: Vec.filled(bm.f.len(), -1),
+    }
+    if b.how.cutoff { b.how.miter_outer = .Sharp; b.how.miter_inner = .Sharp }
+    b.set_spacing()
+    b.find_components(bm)
+    for _ in bm.ldata.float2 { b.uv_groups.push(Map.new()) }
+
+    for v in bm.verts_with(TAG) { b.add_vert(mut bm, v) }
+    if clamp { b.limit_offset(bm) }
+    for k in 0..b.verts.len() { b.build_boundary(bm, k, true); let v = b.verts[k].v; b.group_old_uvs(bm, v) }
+    if adjust { b.adjust_offsets(bm) }
+    let edges = bm.edges_with(TAG)
+    if b.is_custom() { for e in edges { b.orient_profiles(bm, e) } }
+    for k in 0..b.verts.len() { b.build_corner(mut bm, k) }
+    if !b.how.vertices { for e in edges { b.build_edge(mut bm, e) } }
+    for k in 0..b.verts.len() {
+        if b.verts[k].vm.kind == .TriFan || b.verts[k].selcount < 2 { continue }
+        b.extend_marks(mut bm, k, true)
+        b.extend_marks(mut bm, k, false)
+    }
+    let rebuilt: Vec<Face> = []
+    let done = Vec.filled(bm.f.len(), false)
+    for k in 0..b.verts.len() {
+        for f in b.verts[k].v.faces(bm) {
+            if done[f.at()] { continue }
+            if !b.rebuild(mut bm, f).is_nil() { done[f.at()] = true; rebuilt.push(f) }
+        }
+        b.reattach_wires(mut bm, k)
+    }
+    for f in rebuilt { bm.face_kill(f) }
+    let gone = [x.v for x in b.verts]
+    for v in gone { bm.vert_kill(v) }
+    b.merge_uvs(mut bm, gone)
+    if b.how.face_strength != .None { b.set_strength(mut bm) }
+    let out = Geom { verts: bm.verts_flagged(BEV_VERT_OUT), edges: bm.edges_flagged(BEV_EDGE_OUT), faces: bm.faces_with(TAG) }
+    bm.pop(After.ALL)
+    out
+}

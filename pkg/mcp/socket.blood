@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+namespace mcp
+
+/// A socket on this machine where agents reach a program that is already open, so that a person and
+/// an agent work in the same scene. Only the same user can connect.
+pub linear struct Socket { path: str, listener: std.os.Fd, clients: Vec<Client> }
+
+/// Someone connected: what came in and is not a whole line yet, and what waits to go out. `ended`
+/// says that nothing more comes in, `gone` that the connection can be closed.
+priv linear struct Client { fd: std.os.Fd, got: std.bytes.Bytes, send: std.bytes.Bytes, ended: bool = false, gone: bool = false }
+
+/// The longest message taken, in bytes.
+priv const MAX_MESSAGE: u64 = 256 * 1024 * 1024
+
+/// Where the program listens unless told otherwise.
+pub fn socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(folder) { return "$folder/blood-blender.sock" }
+    "${std.sys.Env.var_non_empty("HOME") ?? "/tmp"}/.blood-blender.sock"
+}
+
+/// Starts listening. A socket left by a program that is gone is replaced, and one in use is not.
+pub fn Socket.open(path: str) -> Socket needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let other: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
+    match move other {
+        .Ok(fd) => { std.sys.Fs.close_quiet(move fd); fail std.sys.IoError { kind: .Exists, path: path.clone() } },
+        .Err(_) => if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? },
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => { std.sys.Fs.close_quiet(move listener); fail e } }
+    Socket { path: path.clone(), listener, clients: [] }
+}
+
+/// Answers whoever has written since the last call, and never waits: call it once per frame.
+pub fn Socket.poll(mut k: Socket, mut s: Server) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, viewport.gpu.Driver } {
+    while true {
+        let next: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(k.listener)
+        match move next {
+            .Ok(fd) => {
+                let quiet = try std.sys.Net.set_nonblocking(fd, true)
+                k.clients.push(Client { fd, got: std.bytes.Bytes.new(), send: std.bytes.Bytes.new(), gone: quiet is .Err(_) })
+            },
+            .Err(_) => break,
+        }
+    }
+    for i in 0..k.clients.len() { k.clients[i].serve(mut s) }
+    let i = k.clients.len()
+    while i > 0 {
+        i -= 1
+        if k.clients[i].gone { let Some(c) = k.clients.try_remove(i) else { continue }; let Client { fd, .. } = move c; std.sys.Fs.close_quiet(move fd) }
+    }
+}
+
+priv fn Client.serve(mut c: Client, mut s: Server) needs { std.sys.Net, std.sys.Fs, viewport.gpu.Driver } {
+    while !c.ended && !c.gone {
+        let n = std.sys.Net.recv_upto(c.fd, mut c.got, 65536) catch { std.sys.IoError { kind, .. } => { if kind != .WouldBlock { c.ended = true }; break } }
+        if n == 0 { c.ended = true }
+        if c.got.len() > MAX_MESSAGE { c.gone = true }
+    }
+    while std.bytes.find_byte_opt(c.got.view_of(), '\n') is .Some(at) {
+        let line = std.text.from_utf8_lossy(c.got.view_of()[..at])
+        c.got.consume(at + 1)
+        if s.message(line) is .Some(reply) { c.send.push_str(reply); c.send.push_byte('\n') }
+    }
+    while c.send.len() > 0 && !c.gone {
+        let n = std.sys.Net.send_from(c.fd, c.send, 0) catch { std.sys.IoError { kind, .. } => { if kind != .WouldBlock { c.gone = true }; break } }
+        c.send.consume(n)
+    }
+    if c.ended && c.send.len() == 0 { c.gone = true }
+}
+
+/// Joins an agent on standard input and output to the program that listens at `path`.
+pub fn attach(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: MAX_MESSAGE })
+    let got = std.bytes.Bytes.new()
+    while true {
+        let next = lines.next_line()?
+        let .Some(line) = next else { return }
+        std.sys.Net.send(fd, "$line\n")?
+        if !wants_answer(line) { continue }
+        while std.bytes.find_byte_opt(got.view_of(), '\n') is .None {
+            if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: path.clone() } }
+        }
+        std.sys.Stdio.write_out(got.view_of())?
+        got.clear()
+    }
+}
+
+/// Stops listening and lets go of everybody.
+pub fn Socket.close(move k: Socket) needs { std.sys.Fs } {
+    let Socket { path, listener, clients } = move k
+    for c in move clients { let Client { fd, .. } = move c; std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.close_quiet(move listener)
+    let _ = try std.sys.Fs.remove(path)
+}

@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from editors/uvedit/uvedit_smart_stitch.cc: joins islands at the UVs that are selected.
+// The preview of the operator is not kept: stitch a copy of the UVs and draw that.
+
+namespace uv.stitch
+
+const NONE: u32 = 0xffff_ffff
+
+const SELECTED: u32 = 1
+const STITCHABLE: u32 = 2
+const PROCESSED: u32 = 4
+const BOUNDARY: u32 = 8
+const CANDIDATE: u32 = 16
+
+/// `StitchModes`.
+@derive(Copy, Eq, Show)
+pub enum Mode { Vertex, Edge }
+
+/// The options of `uv.stitch`, with its defaults.
+@derive(Copy)
+pub struct Options {
+    pub mode: Mode = .Vertex
+    /// Move whole islands to the stitched UVs, and turn them.
+    pub snap_islands: bool = true
+    /// Meet halfway, and not at the static island.
+    pub midpoint_snap: bool = false
+    /// The island that stays in place. When nothing can be stitched to it, the next one that can.
+    pub static_island: u32 = 0
+    /// Only stitch UVs closer than `limit` on both axes.
+    pub use_limit: bool = false
+    pub limit: f32 = 0.01
+    /// Take away the seams of stitched edges.
+    pub clear_seams: bool = true
+    /// Whether the UV editor selects edges (`uv_selectmode`). Then islands that only touch in a
+    /// point are apart.
+    pub edge_select: bool = false
+    /// The width of the image divided by its height.
+    pub aspect_y: f32 = 1.0
+}
+
+/// What is selected. An empty list means everything, but for `edges`.
+pub struct Selection {
+    pub faces: Vec<bool> = []
+    /// For each corner.
+    pub corners: Vec<bool> = []
+    /// For each corner, the edge from it to the next. Empty takes edges with both ends selected.
+    /// Only `Mode.Edge` looks at it.
+    pub edges: Vec<bool> = []
+}
+
+/// What `stitch` did.
+pub struct Result {
+    /// The island that stayed in place.
+    pub static_island: u32
+    /// Whether there is something to stitch at each island: where the key I of the operator stops.
+    pub islands: Vec<bool>
+    /// The corners that were stitched. The operator selects them.
+    pub stitched: Vec<u32>
+    /// A corner of each selected UV (or edge) that could not be stitched.
+    pub unstitchable: Vec<u32>
+}
+
+/// `UvEdge`.
+@derive(Copy)
+struct Edge { a: u32, b: u32, flag: u32, element: u32, next: u32, first: u32 }
+
+/// `IslandStitchData`.
+@derive(Copy)
+struct IslandData {
+    rotation: f32 = 0.0
+    rotation_neg: f32 = 0.0
+    shift: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    middle: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    count: i32 = 0
+    turns: i32 = 0
+    turns_neg: i32 = 0
+    moves: bool = false
+    candidate: bool = false
+    by_edges: bool = false
+    /// "Original Bounds": the whole boundary is seams.
+    seams_round: bool = false
+}
+
+/// `UVVertAverage`.
+@derive(Copy)
+struct Average { at: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }, count: i32 = 0 }
+
+/// `StitchState` and `StitchStateContainer` for one mesh.
+struct State {
+    o: Options
+    map: uv.elements.Map
+    /// The first element of each UV, and the UV of each element.
+    uvs: Vec<u32> = []
+    of: Vec<u32> = []
+    normals: Vec<math.Vec2> = []
+    edges: Vec<Edge> = []
+    edge_of: Map<(u32, u32), u32> = Map.new()
+    /// UVs' first elements, or edges.
+    selection: Vec<u32> = []
+    static_island: u32 = 0
+    stitchable: Vec<bool> = []
+    original_bounds: bool = false
+    /// "Original Bounds": the islands with a selected edge.
+    has_selected: Vec<bool> = []
+}
+
+/// `uv.stitch`: joins the selected UVs with the others of the same vertices or edges. Changes the
+/// UVs, and with `clear_seams` the seams, one for each edge.
+pub fn stitch(m: uv.Mesh, mut uvs: [math.Vec2], mut seams: [bool], what: Selection, o: Options) -> Result {
+    let s = State.new(m, uvs, seams, what, o, false)
+    s.run(m, mut uvs, mut seams)
+}
+
+/// `uv_stitch_selected_islands_for_original_bounds`: joins islands that are selected and not cut
+/// off by seams, before an unwrap that puts them back into their box.
+pub fn stitch_selected_islands(m: uv.Mesh, mut uvs: [math.Vec2], seams: [bool], what: Selection, o: Options) -> Result {
+    let s = State.new(m, uvs, seams, what, Options { clear_seams: false, ..o }, true)
+    let keep: Vec<bool> = [x for x in seams]
+    s.run(m, mut uvs, mut keep)
+}
+
+/// `BLI_ghashutil_uinthash`.
+@overflow(wrap)
+priv fn hash(x: u32) -> u32 {
+    let k = x
+    k += ~(k << 16)
+    k ^= k >> 5
+    k += k << 3
+    k ^= k >> 13
+    k += ~(k << 9)
+    k ^= k >> 17
+    k
+}
+
+const BUCKETS: [u32; 27] = [
+    5, 11, 17, 37, 67, 131, 257, 521, 1031, 2053, 4099, 8209, 16411, 32771, 65537, 131101, 262147,
+    524309, 1048583, 2097169, 4194319, 8388617, 16777259, 33554467, 67108879, 134217757, 268435459,
+]
+
+/// The order in which a `GHash` gives back what was put in: sums over the edges depend on it.
+priv fn hash_order(edges: Vec<Edge>) -> Vec<u32> {
+    let size: u64 = 0
+    let buckets: Vec<u32> = Vec.filled(5, NONE)
+    let next: Vec<u32> = Vec.filled(edges.len(), NONE)
+    let keys = [hash(x.b).wrapping_add(hash(x.a)) for x in edges]
+    for i in 0..edges.len() {
+        let slot = keys[i].to_u64() % buckets.len()
+        next[i] = buckets[slot]
+        buckets[slot] = i.to_u32()
+        let grown = size
+        while i + 1 > (BUCKETS[grown].to_u64() * 3) / 4 && grown < 26 { grown += 1 }
+        if grown == size { continue }
+        size = grown
+        let count = BUCKETS[size]
+        let more: Vec<u32> = Vec.filled(count.to_u64(), NONE)
+        for b in buckets {
+            let k = b
+            while k != NONE {
+                let after = next[k.to_u64()]
+                let to = (keys[k.to_u64()] % count).to_u64()
+                next[k.to_u64()] = more[to]
+                more[to] = k
+                k = after
+            }
+        }
+        buckets = move more
+    }
+    let out: Vec<u32> = Vec.with_capacity(edges.len())
+    for b in buckets {
+        let k = b
+        while k != NONE {
+            out.push(k)
+            k = next[k.to_u64()]
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn on(marks: [bool], i: u64) -> bool { marks.is_empty() || marks[i] }
+
+@inline(always)
+priv fn State.elem(s: State, i: u32) -> uv.elements.Element { s.map.elements[i.to_u64()] }
+@inline(always)
+priv fn State.at(s: State, uvs: [math.Vec2], i: u32) -> math.Vec2 { uvs[s.map.elements[i.to_u64()].corner.to_u64()] }
+/// The place of UV `i`.
+@inline(always)
+priv fn State.uv_at(s: State, uvs: [math.Vec2], i: u32) -> math.Vec2 { s.at(uvs, s.uvs[i.to_u64()]) }
+@inline(always)
+priv fn State.uv_island(s: State, i: u32) -> u32 { s.elem(s.uvs[i.to_u64()]).island }
+@inline(always)
+priv fn State.edge_island(s: State, e: u32) -> u32 { s.elem(s.edges[e.to_u64()].element).island }
+
+/// `uv_edge_get`: the edge from corner `c` to the next, or `NONE`.
+priv fn State.edge_at(s: State, c: u64) -> u32 {
+    let p = s.map.of_corner[c]
+    let q = s.map.of_corner[s.map.after[c].to_u64()]
+    if p == NONE || q == NONE { return NONE }
+    s.edge_between(s.of[p.to_u64()], s.of[q.to_u64()])
+}
+
+priv fn State.edge_between(s: State, a: u32, b: u32) -> u32 { s.edge_of.lookup((std.num.min(a, b), std.num.max(a, b))) ?? NONE }
+
+/// `stitch_init`.
+priv fn State.new(m: uv.Mesh, uvs: [math.Vec2], seams: [bool], what: Selection, o: Options, original_bounds: bool) -> State {
+    let map = uv.elements.Map.new(m, uvs, uv.elements.How { seams, corners: what.corners, faces: what.faces, by_edge: o.edge_select, edges: [] })
+    let s = State { o, map: move map, static_island: o.static_island, original_bounds }
+    s.stitchable = Vec.filled(s.map.islands(), false)
+    if original_bounds {
+        s.has_selected = Vec.filled(s.map.islands(), false)
+        for c in 0..s.map.of_corner.len() {
+            let i = s.map.of_corner[c]
+            if i != NONE && on(what.corners, c) && on(what.corners, s.map.after[c].to_u64()) { s.has_selected[s.elem(i).island.to_u64()] = true }
+        }
+    }
+    s.of = Vec.filled(s.map.elements.len(), 0)
+    for v in s.map.first {
+        let i = v
+        while i != NONE {
+            if s.elem(i).separate { s.uvs.push(i) }
+            s.of[i.to_u64()] = (s.uvs.len() - 1).to_u32()
+            i = s.elem(i).next
+        }
+    }
+    // Every edge once, in the order of Blender's hash.
+    let all: Vec<Edge> = []
+    let known: Map<(u32, u32), u32> = Map.new()
+    for c in 0..s.map.of_corner.len() {
+        let p = s.map.of_corner[c]
+        if p == NONE { continue }
+        let a = s.of[p.to_u64()]
+        let b = s.of[s.map.of_corner[s.map.after[c].to_u64()].to_u64()]
+        let key = (std.num.min(a, b), std.num.max(a, b))
+        if known.lookup(key) is .Some(k) { all[k.to_u64()].flag = 0 } else {
+            known.insert(key, all.len().to_u32())
+            all.push(Edge { a: key.0, b: key.1, flag: BOUNDARY, element: p, next: NONE, first: NONE })
+        }
+    }
+    for i in hash_order(all) {
+        let x = all[i.to_u64()]
+        s.edge_of.insert((x.a, x.b), s.edges.len().to_u32())
+        s.edges.push(x)
+    }
+    s.link_edges(m)
+    s.normals = Vec.filled(s.uvs.len(), math.Vec2.ZERO)
+    for x in s.edges {
+        if x.flag & BOUNDARY == 0 { continue }
+        let c = s.elem(x.element).corner.to_u64()
+        let along = uvs[s.map.after[c].to_u64()].sub(uvs[c])
+        along.y /= o.aspect_y
+        let n = uv.vec.normalize2(math.Vec2 { x: along.y, y: -along.x }).dir
+        for i in [x.a, x.b] { s.normals[i.to_u64()] = s.normals[i.to_u64()].add(n) }
+        for i in [x.a, x.b] { s.normals[i.to_u64()] = uv.vec.normalize2(s.normals[i.to_u64()]).dir }
+    }
+    s.select(m, what)
+    s
+}
+
+/// `stitch_uv_edge_generate_linked_edges`: chains the boundary edges on the same mesh edge.
+priv fn State.link_edges(mut s: State, m: uv.Mesh) {
+    for i in 0..s.edges.len() {
+        if s.edges[i].first != NONE { continue }
+        let me = i.to_u32()
+        s.edges[i].first = me
+        if s.edges[i].flag & BOUNDARY == 0 { continue }
+        let last = i
+        let other = m.corner_verts[s.elem(s.uvs[s.edges[i].b.to_u64()]).corner.to_u64()]
+        let it = s.map.head(m, s.uvs[s.edges[i].a.to_u64()])
+        while it != NONE {
+            let c = s.elem(it).corner.to_u64()
+            let d = if m.corner_verts[s.map.after[c].to_u64()] == other { s.map.after[c] }
+                else if m.corner_verts[s.map.before[c].to_u64()] == other { s.map.before[c] } else { NONE }
+            if d != NONE {
+                let e = s.edge_between(s.of[it.to_u64()], s.of[s.map.of_corner[d.to_u64()].to_u64()])
+                let k = me
+                while k != NONE && k != e { k = s.edges[k.to_u64()].next }
+                if k == NONE {
+                    s.edges[last].next = e
+                    last = e.to_u64()
+                    s.edges[last].first = me
+                }
+            }
+            it = s.elem(it).next
+        }
+    }
+}
+
+/// "Fill selection stack": everything on the same vertices or edges as what is selected.
+priv fn State.select(mut s: State, m: uv.Mesh, what: Selection) {
+    for c in 0..s.map.of_corner.len() {
+        if s.map.of_corner[c] == NONE { continue }
+        if s.o.mode == .Vertex {
+            if !on(what.corners, c) { continue }
+            let i = s.map.head(m, s.map.of_corner[c])
+            while i != NONE {
+                let x = s.elem(i)
+                if x.separate && x.flag & SELECTED == 0 {
+                    s.map.elements[i.to_u64()].flag |= SELECTED
+                    s.selection.push(i)
+                }
+                i = x.next
+            }
+        } else {
+            let picked = if what.edges.is_empty() { on(what.corners, c) && on(what.corners, s.map.after[c].to_u64()) } else { what.edges[c] }
+            if !picked { continue }
+            let e = s.edges[s.edge_at(c).to_u64()].first
+            while e != NONE {
+                let i = e.to_u64()
+                if s.edges[i].flag & SELECTED == 0 {
+                    s.edges[i].flag |= SELECTED
+                    s.selection.push(e)
+                }
+                e = s.edges[i].next
+            }
+        }
+    }
+}
+
+/// `stitch_check_uvs_stitchable`: whether two UVs of a vertex may be joined.
+priv fn State.near(s: State, uvs: [math.Vec2], i: u32, k: u32) -> bool {
+    if i == k { return false }
+    if !s.o.use_limit { return true }
+    let d = s.at(uvs, i).sub(s.at(uvs, k)).abs()
+    d.x < s.o.limit && d.y < s.o.limit
+}
+
+/// `stitch_check_edges_stitchable`.
+priv fn State.near_edges(s: State, uvs: [math.Vec2], i: u32, k: u32) -> bool {
+    if i == k { return false }
+    if !s.o.use_limit { return true }
+    let x = s.edges[i.to_u64()]
+    let y = s.edges[k.to_u64()]
+    let d = s.uv_at(uvs, x.a).sub(s.uv_at(uvs, y.a)).abs()
+    let e = s.uv_at(uvs, x.b).sub(s.uv_at(uvs, y.b)).abs()
+    d.x < s.o.limit && d.y < s.o.limit && e.x < s.o.limit && e.y < s.o.limit
+}
+
+/// The island part of `stitch_check_uvs_state_stitchable`.
+@inline(always)
+priv fn State.apart(s: State, a: u32, b: u32) -> bool { a != b || (!s.o.snap_islands && s.o.midpoint_snap) }
+
+/// `stitch_check_uvs_state_stitchable`.
+priv fn State.joins(s: State, uvs: [math.Vec2], i: u32, k: u32) -> bool { s.apart(s.elem(i).island, s.elem(k).island) && s.near(uvs, i, k) }
+/// `stitch_check_edges_state_stitchable`.
+priv fn State.joins_edges(s: State, uvs: [math.Vec2], i: u32, k: u32) -> bool { s.apart(s.edge_island(i), s.edge_island(k)) && s.near_edges(uvs, i, k) }
+
+/// `stitch_island_pair_excluded`.
+priv fn State.excluded(s: State, data: Vec<IslandData>, a: u32, b: u32) -> bool {
+    s.original_bounds && (data[a.to_u64()].seams_round || data[b.to_u64()].seams_round || !s.has_selected[a.to_u64()] || !s.has_selected[b.to_u64()])
+}
+
+/// The first half of `stitch_process_data`: marks what could be stitched, and where.
+priv fn State.find_candidates(mut s: State, m: uv.Mesh, uvs: [math.Vec2], seams: [bool]) -> Vec<IslandData> {
+    let data: Vec<IslandData> = Vec.filled(s.map.islands(), IslandData {})
+    if s.original_bounds {
+        for d in mut data { d.seams_round = true }
+        for x in s.edges {
+            if x.flag & BOUNDARY == 0 || (!seams.is_empty() && seams[m.corner_edges[s.elem(x.element).corner.to_u64()].to_u64()]) { continue }
+            data[s.uv_island(x.a).to_u64()].seams_round = false
+            data[s.uv_island(x.b).to_u64()].seams_round = false
+        }
+    }
+    for i in s.selection {
+        if s.o.mode == .Vertex {
+            let mine = s.elem(i).island
+            let k = s.map.head(m, i)
+            while k != NONE {
+                let x = s.elem(k)
+                if x.separate && !s.excluded(data, x.island, mine) && s.near(uvs, i, k) {
+                    data[x.island.to_u64()].candidate = true
+                    data[mine.to_u64()].candidate = true
+                    s.map.elements[i.to_u64()].flag |= CANDIDATE
+                }
+                k = x.next
+            }
+        } else {
+            let mine = s.edge_island(i)
+            let k = s.edges[i.to_u64()].first
+            while k != NONE {
+                let other = s.edge_island(k)
+                if !s.excluded(data, mine, other) && s.near_edges(uvs, i, k) {
+                    data[other.to_u64()].candidate = true
+                    data[mine.to_u64()].candidate = true
+                    s.edges[i.to_u64()].flag |= CANDIDATE
+                }
+                k = s.edges[k.to_u64()].next
+            }
+        }
+    }
+    s.stitchable = [d.candidate for d in data]
+    data
+}
+
+/// Goes on to the next island where something can be stitched, if there is one.
+priv fn State.next_island(mut s: State) {
+    let n = s.stitchable.len().to_u32()
+    for step in 1..=n {
+        let k = (s.static_island + step) % n
+        if s.stitchable[k.to_u64()] {
+            s.static_island = k
+            return
+        }
+    }
+}
+
+/// `stitch_init_all`, then `stitch_process_data` for good.
+priv fn State.run(mut s: State, m: uv.Mesh, mut uvs: [math.Vec2], mut seams: [bool]) -> Result {
+    let out = Result { static_island: 0, islands: [], stitched: [], unstitchable: [] }
+    if s.map.islands() == 0 { return out }
+    let data = s.find_candidates(m, uvs, seams)
+    s.static_island %= s.map.islands().to_u32()
+    if !s.stitchable[s.static_island.to_u64()] { s.next_island() }
+    out.static_island = s.static_island
+    out.islands = s.stitchable.clone()
+
+    // `stitch_validate_uv_stitchability`: something has to reach the static island.
+    for i in s.selection {
+        let ok = if s.o.mode == .Vertex { s.validate(m, uvs, i, mut data) } else { s.validate_edge(uvs, i, mut data) }
+        if !ok { out.unstitchable.push(if s.o.mode == .Vertex { s.elem(i).corner } else { s.elem(s.edges[i.to_u64()].element).corner }) }
+    }
+    let final_at = if s.o.mode == .Vertex { s.target_uvs(m, uvs) } else { s.target_edges(uvs) }
+    if s.o.snap_islands { s.measure(m, uvs, mut seams, final_at, mut data) }
+    for k in 0..s.selection.len() {
+        let i = s.selection[k]
+        if s.o.mode == .Vertex { s.settle(mut uvs, i, final_at[k].at, mut out.stitched) } else {
+            let x = s.edges[i.to_u64()]
+            for p in [x.a, x.b] { s.settle(mut uvs, s.uvs[p.to_u64()], final_at[p.to_u64()].at, mut out.stitched) }
+        }
+    }
+    if s.o.snap_islands { s.move_islands(mut uvs, mut data) }
+    out
+}
+
+/// Marks an island as one that moves (`stitch_setup_face_preview_for_uv_group`).
+priv fn State.wake(s: State, island: u32, mut data: Vec<IslandData>) {
+    if s.o.snap_islands && (s.o.midpoint_snap || s.static_island != island) { data[island.to_u64()].moves = true }
+}
+
+priv fn State.validate(mut s: State, m: uv.Mesh, uvs: [math.Vec2], i: u32, mut data: Vec<IslandData>) -> bool {
+    if s.elem(i).flag & CANDIDATE == 0 { return false }
+    s.map.elements[i.to_u64()].flag &= ~CANDIDATE
+    let mine = s.elem(i).island
+    let k = s.map.head(m, i)
+    while k != NONE {
+        let x = s.elem(k)
+        if x.separate && s.joins(uvs, i, k) && (x.island == s.static_island || mine == s.static_island) {
+            s.map.elements[i.to_u64()].flag |= STITCHABLE
+            s.wake(mine, mut data)
+            return true
+        }
+        k = x.next
+    }
+    false
+}
+
+priv fn State.validate_edge(mut s: State, uvs: [math.Vec2], i: u32, mut data: Vec<IslandData>) -> bool {
+    let e = i.to_u64()
+    if s.edges[e].flag & CANDIDATE == 0 { return false }
+    s.edges[e].flag &= ~CANDIDATE
+    let mine = s.edge_island(i)
+    let k = s.edges[e].first
+    while k != NONE {
+        if k != i && s.joins_edges(uvs, i, k) && (s.edge_island(k) == s.static_island || mine == s.static_island) {
+            s.edges[e].flag |= STITCHABLE
+            s.wake(s.uv_island(s.edges[e].a), mut data)
+            s.wake(s.uv_island(s.edges[e].b), mut data)
+            return true
+        }
+        k = s.edges[k.to_u64()].next
+    }
+    false
+}
+
+/// "First pass" for vertices: where each selected UV goes.
+priv fn State.target_uvs(s: State, m: uv.Mesh, uvs: [math.Vec2]) -> Vec<Average> {
+    let out: Vec<Average> = Vec.filled(s.selection.len(), Average {})
+    for q in 0..s.selection.len() {
+        let i = s.selection[q]
+        if s.elem(i).flag & STITCHABLE == 0 { continue }
+        let sum = s.at(uvs, i)
+        let count: i32 = 1
+        if !s.o.snap_islands || s.elem(i).island != s.static_island || s.o.midpoint_snap {
+            let k = s.map.head(m, i)
+            while k != NONE {
+                let x = s.elem(k)
+                if x.separate && s.joins(uvs, i, k) {
+                    if s.o.midpoint_snap {
+                        sum = sum.add(s.at(uvs, k))
+                        count += 1
+                    } else if x.island == s.static_island { sum = s.at(uvs, k) }
+                }
+                k = x.next
+            }
+        }
+        out[q] = Average { at: if s.o.midpoint_snap { math.Vec2 { x: sum.x / count.to_f32(), y: sum.y / count.to_f32() } } else { sum }, count }
+    }
+    out
+}
+
+/// The same for edges, by UV.
+priv fn State.target_edges(mut s: State, uvs: [math.Vec2]) -> Vec<Average> {
+    let out: Vec<Average> = Vec.filled(s.uvs.len(), Average {})
+    for i in s.selection {
+        let x = s.edges[i.to_u64()]
+        if x.flag & STITCHABLE == 0 { continue }
+        for p in [x.a, x.b] {
+            out[p.to_u64()] = Average { at: s.uv_at(uvs, p), count: 1 }
+            s.map.elements[s.uvs[p.to_u64()].to_u64()].flag |= STITCHABLE
+        }
+        if s.o.snap_islands && s.edge_island(i) == s.static_island && !s.o.midpoint_snap { continue }
+        let k = x.first
+        while k != NONE {
+            let y = s.edges[k.to_u64()]
+            if s.joins_edges(uvs, i, k) {
+                for (p, q) in [(x.a, y.a), (x.b, y.b)] {
+                    let to = s.uv_at(uvs, q)
+                    if s.o.midpoint_snap {
+                        out[p.to_u64()].at = out[p.to_u64()].at.add(to)
+                        out[p.to_u64()].count += 1
+                    } else if s.edge_island(k) == s.static_island { out[p.to_u64()].at = to }
+                }
+            }
+            k = y.next
+        }
+    }
+    if s.o.midpoint_snap {
+        for a in mut out { if a.count > 0 { a.at = math.Vec2 { x: a.at.x / a.count.to_f32(), y: a.at.y / a.count.to_f32() } } }
+    }
+    out
+}
+
+/// "Second pass": how far each island moves and turns.
+priv fn State.measure(s: State, m: uv.Mesh, uvs: [math.Vec2], mut seams: [bool], to: Vec<Average>, mut data: Vec<IslandData>) {
+    let vertex = s.o.mode == .Vertex
+    // The place in `to` of each UV.
+    let slot: Vec<u32> = Vec.filled(s.uvs.len(), 0)
+    let count = if vertex { s.selection.len() } else { s.uvs.len() }
+    for k in 0..count {
+        let i = if vertex { s.selection[k] } else { s.uvs[k] }
+        slot[s.of[i.to_u64()].to_u64()] = k.to_u32()
+    }
+    for k in 0..count {
+        let i = if vertex { s.selection[k] } else { s.uvs[k] }
+        if s.elem(i).flag & STITCHABLE == 0 { continue }
+        let d = s.elem(i).island.to_u64()
+        let p = s.at(uvs, i)
+        data[d].shift = data[d].shift.add(to[k].at.sub(p))
+        data[d].middle = data[d].middle.add(p)
+        data[d].count += 1
+    }
+    let edges: Vec<u32> = if vertex { [i.to_u32() for i in 0..s.edges.len()] } else { s.selection.clone() }
+    for i in edges {
+        let x = s.edges[i.to_u64()]
+        let full = if vertex { s.elem(s.uvs[x.a.to_u64()]).flag & s.elem(s.uvs[x.b.to_u64()]).flag & STITCHABLE != 0 } else { x.flag & STITCHABLE != 0 }
+        if !full { continue }
+        // An edge inside an island does not turn it, but its seam goes as well.
+        if !vertex || x.flag & BOUNDARY != 0 {
+            s.turn_by_edge(uvs, x, to[slot[x.a.to_u64()].to_u64()].at, to[slot[x.b.to_u64()].to_u64()].at, mut data)
+        }
+        if s.o.clear_seams && !seams.is_empty() { seams[m.corner_edges[s.elem(x.element).corner.to_u64()].to_u64()] = false }
+    }
+    if !vertex { return }
+    for i in s.selection {
+        if !data[s.elem(i).island.to_u64()].by_edges && s.elem(i).flag & STITCHABLE != 0 { s.turn_by_normal(m, uvs, i, mut data) }
+    }
+}
+
+@inline(always)
+priv fn angle_between(a: math.Vec2, b: math.Vec2) -> f32 { std.f32.acos(uv.vec.max(-1.0, uv.vec.min(1.0, a.dot(b)))) }
+
+/// `stitch_island_calculate_edge_rotation`.
+priv fn State.turn_by_edge(s: State, uvs: [math.Vec2], x: Edge, a: math.Vec2, b: math.Vec2, mut data: Vec<IslandData>) {
+    let from = s.uv_at(uvs, x.b).sub(s.uv_at(uvs, x.a))
+    let to = b.sub(a)
+    from.y /= s.o.aspect_y
+    to.y /= s.o.aspect_y
+    from = uv.vec.normalize2(from).dir
+    to = uv.vec.normalize2(to).dir
+    let angle = angle_between(from, to)
+    let d = s.uv_island(x.a).to_u64()
+    if from.x * to.y - from.y * to.x > 0.0 {
+        data[d].turns += 1
+        data[d].rotation += angle
+    } else {
+        data[d].turns_neg += 1
+        data[d].rotation_neg += angle
+    }
+    data[d].by_edges = true
+}
+
+/// `stitch_island_calculate_vert_rotation`: with no whole edge to go by, the directions in which
+/// the two islands end at a UV have to become opposite.
+priv fn State.turn_by_normal(s: State, m: uv.Mesh, uvs: [math.Vec2], i: u32, mut data: Vec<IslandData>) {
+    let mine = s.elem(i).island
+    if mine == s.static_island && !s.o.midpoint_snap { return }
+    let sum: f32 = 0.0
+    let sum_neg: f32 = 0.0
+    let d = mine.to_u64()
+    let k = s.map.head(m, i)
+    while k != NONE {
+        let x = s.elem(k)
+        if x.separate && s.joins(uvs, i, k) && (s.o.midpoint_snap || x.island == s.static_island) {
+            let from = s.normals[s.of[i.to_u64()].to_u64()].neg()
+            let to = s.normals[s.of[k.to_u64()].to_u64()]
+            let angle = angle_between(from, to)
+            if from.x * to.y - from.y * to.x > 0.0 {
+                sum += angle
+                data[d].turns += 1
+            } else {
+                sum_neg += angle
+                data[d].turns_neg += 1
+            }
+        }
+        k = x.next
+    }
+    let by: f32 = if s.o.midpoint_snap { 2.0 } else { 1.0 }
+    data[d].rotation += sum / by
+    data[d].rotation_neg += sum_neg / by
+}
+
+/// `stitch_propagate_uv_final_position`: moves a UV with all its corners.
+priv fn State.settle(mut s: State, mut uvs: [math.Vec2], i: u32, to: math.Vec2, mut stitched: Vec<u32>) {
+    if s.elem(i).flag & STITCHABLE == 0 { return }
+    let k = i
+    while k != NONE {
+        let x = s.elem(k)
+        uvs[x.corner.to_u64()] = to
+        if x.flag & PROCESSED == 0 { stitched.push(x.corner) }
+        s.map.elements[k.to_u64()].flag |= PROCESSED
+        if !s.o.snap_islands || (!s.o.midpoint_snap && x.island == s.static_island) { s.map.elements[k.to_u64()].flag &= SELECTED }
+        k = s.map.next_same(k)
+    }
+}
+
+/// `stitch_calculate_island_snapping`: the rest of each island follows.
+priv fn State.move_islands(s: State, mut uvs: [math.Vec2], mut data: Vec<IslandData>) {
+    for i in 0..data.len() {
+        let d = data[i]
+        if !d.moves { continue }
+        if d.turns > 1 { d.rotation /= d.turns.to_f32() }
+        if d.turns_neg > 1 { d.rotation_neg /= d.turns_neg.to_f32() }
+        if d.count > 1 {
+            let n = d.count.to_f32()
+            d.middle = math.Vec2 { x: d.middle.x / n, y: d.middle.y / n }
+            d.shift = math.Vec2 { x: d.shift.x / n, y: d.shift.y / n }
+        }
+        d.middle.y /= s.o.aspect_y
+        let total = (d.turns_neg + d.turns).to_f32()
+        let angle: f32 = if total == 0.0 { 0.0 } else if d.rotation + d.rotation_neg < std.f32.HALF_PI || d.turns == 0 || d.turns_neg == 0 {
+            (d.rotation * d.turns.to_f32() - d.rotation_neg * d.turns_neg.to_f32()) / total
+        } else {
+            (d.rotation * d.turns.to_f32() + (2.0 * std.f32.PI - d.rotation_neg) * d.turns_neg.to_f32()) / total
+        }
+        let (sin, cos) = std.f32.sin_cos(angle)
+        let turn = uv.vec.Mat2 { x: math.Vec2 { x: cos, y: sin }, y: math.Vec2 { x: -sin, y: cos } }
+        for k in s.map.island_start[i].to_u64()..s.map.island_start[i + 1].to_u64() {
+            if s.map.elements[k].flag & PROCESSED != 0 { continue }
+            let c = s.map.elements[k].corner.to_u64()
+            // `stitch_uv_rotate`.
+            let p = turn.apply(math.Vec2 { x: uvs[c].x, y: uvs[c].y / s.o.aspect_y }.sub(d.middle)).add(d.middle)
+            uvs[c] = math.Vec2 { x: p.x, y: p.y * s.o.aspect_y }.add(d.shift)
+        }
+    }
+}

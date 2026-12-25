@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from simulation/intern/implicit_blender.cc. Blender's other solver, implicit_eigen.cc, is
+// switched off in its build and is not ported.
+
+/// The implicit mass and spring solver: forces and their derivatives go in, conjugate gradients
+/// give the new velocities. After Baraff and Witkin, "Large Steps in Cloth Simulation".
+namespace sim.cloth.solver
+
+/// `eMassSpringSolverStatus`.
+@derive(Copy, Eq, Show)
+pub enum Status { Success, NoConvergence }
+
+@derive(Copy)
+pub struct Outcome { status: Status, iterations: u32, error: f32 }
+
+/// `Implicit_Data`. Block `k` off the diagonal couples vertex `row[k]` with `col[k]`; the matrix is
+/// symmetric and holds each pair once.
+pub struct Solver {
+    /// Each vertex's own frame (`tfm`), used by hair. Empty: world space.
+    frame: Vec<math.Mat3>
+    mass: Vec<f32>
+    x: Vec<math.Vec3>
+    xnew: Vec<math.Vec3>
+    v: Vec<math.Vec3>
+    vnew: Vec<math.Vec3>
+    f: Vec<math.Vec3>
+    dfdx: Vec<math.Mat3>
+    dfdv: Vec<math.Mat3>
+    row: Vec<u32> = []
+    col: Vec<u32> = []
+    far_dfdx: Vec<math.Mat3> = []
+    far_dfdv: Vec<math.Mat3> = []
+    /// Constrained vertices, what is left of their freedom (`S`), and their velocity change (`z`).
+    fixed: Vec<u32> = []
+    freedom: Vec<math.Mat3> = []
+    target: Vec<math.Vec3>
+    a: Vec<math.Mat3>
+    far_a: Vec<math.Mat3> = []
+    b: Vec<math.Vec3>
+    dv: Vec<math.Vec3>
+    r: Vec<math.Vec3>
+    c: Vec<math.Vec3>
+    q: Vec<math.Vec3>
+    t: Vec<math.Vec3>
+}
+
+const O: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+pub fn Solver.new(n: u64) -> Solver {
+    Solver {
+        frame: []
+        mass: Vec.filled(n, 0.0)
+        x: Vec.filled(n, O)
+        xnew: Vec.filled(n, O)
+        v: Vec.filled(n, O)
+        vnew: Vec.filled(n, O)
+        f: Vec.filled(n, O)
+        dfdx: Vec.filled(n, math.Mat3.ZERO)
+        dfdv: Vec.filled(n, math.Mat3.ZERO)
+        target: Vec.filled(n, O)
+        a: Vec.filled(n, math.Mat3.ZERO)
+        b: Vec.filled(n, O)
+        dv: Vec.filled(n, O)
+        r: Vec.filled(n, O)
+        c: Vec.filled(n, O)
+        q: Vec.filled(n, O)
+        t: Vec.filled(n, O)
+    }
+}
+
+pub fn Solver.len(s: Solver) -> u64 { s.x.len() }
+
+/// `world_to_root_v3`.
+@inline(always)
+pub fn Solver.inward(s: Solver, i: u64, v: math.Vec3) -> math.Vec3 {
+    if s.frame.is_empty() { return v }
+    rows_xyz(s.frame[i], v)
+}
+
+/// `mul_transposed_m3_v3`.
+@inline(always)
+priv fn rows_xyz(m: math.Mat3, v: math.Vec3) -> math.Vec3 { sim.cloth.linear.rows(m, v) }
+
+/// `root_to_world_v3`.
+@inline(always)
+pub fn Solver.outward(s: Solver, i: u64, v: math.Vec3) -> math.Vec3 {
+    if s.frame.is_empty() { v } else { sim.cloth.linear.cols(s.frame[i], v) }
+}
+
+pub fn Solver.set_motion(mut s: Solver, i: u64, x: math.Vec3, v: math.Vec3) {
+    s.x[i] = s.inward(i, x)
+    s.v[i] = s.inward(i, v)
+}
+
+// Constraints
+
+pub fn Solver.clear_constraints(mut s: Solver) {
+    for i in s.fixed { s.target[i.to_u64()] = O }
+    s.fixed.clear()
+    s.freedom.clear()
+}
+
+priv fn Solver.constrain(mut s: Solver, i: u64, freedom: math.Mat3) {
+    for k in 0..s.fixed.len() {
+        if s.fixed[k].to_u64() == i { s.freedom[k] = freedom; return }
+    }
+    s.fixed.push(i.to_u32())
+    s.freedom.push(freedom)
+}
+
+/// `add_constraint_ndof0`: the vertex changes its velocity by `dv` and nothing else. Call it once
+/// for a vertex after `clear_constraints`.
+pub fn Solver.pin(mut s: Solver, i: u64, dv: math.Vec3) {
+    s.fixed.push(i.to_u32())
+    s.freedom.push(math.Mat3.ZERO)
+    s.target[i] = s.inward(i, dv)
+}
+
+/// `add_constraint_ndof1`: free along the line at a right angle to `c1` and `c2`.
+pub fn Solver.keep_line(mut s: Solver, i: u64, c1: math.Vec3, c2: math.Vec3, dv: math.Vec3) {
+    let p = s.inward(i, c1)
+    let q = s.inward(i, c2)
+    let m = sim.cloth.linear.sub(math.Mat3.IDENTITY, sim.cloth.linear.outer(p, p))
+    s.constrain(i, sim.cloth.linear.sub(m, sim.cloth.linear.outer(q, q)))
+    s.target[i] = s.target[i].add(s.inward(i, dv))
+}
+
+/// `add_constraint_ndof2`: free in the plane at a right angle to `c1`.
+pub fn Solver.keep_plane(mut s: Solver, i: u64, c1: math.Vec3, dv: math.Vec3) {
+    let p = s.inward(i, c1)
+    s.constrain(i, sim.cloth.linear.sub(math.Mat3.IDENTITY, sim.cloth.linear.outer(p, p)))
+    s.target[i] = s.target[i].add(s.inward(i, dv))
+}
+
+// Forces
+
+pub fn Solver.clear_forces(mut s: Solver) {
+    for i in 0..s.f.len() {
+        s.f[i] = O
+        s.dfdx[i] = math.Mat3.ZERO
+        s.dfdv[i] = math.Mat3.ZERO
+    }
+    s.row.clear()
+    s.col.clear()
+    s.far_dfdx.clear()
+    s.far_dfdv.clear()
+}
+
+pub fn Solver.gravity(mut s: Solver, i: u64, mass: f32, g: math.Vec3) {
+    let f = s.inward(i, g).scale(mass)
+    sim.cloth.linear.put(mut s.f[i], f)
+}
+
+/// Air drag on every vertex.
+pub fn Solver.drag(mut s: Solver, drag: f32) {
+    for i in 0..s.f.len() {
+        sim.cloth.linear.grow(mut s.f[i], s.v[i], -drag)
+        s.dfdv[i].x_axis.x += -drag
+        s.dfdv[i].y_axis.y += -drag
+        s.dfdv[i].z_axis.z += -drag
+    }
+}
+
+/// `force_extern`: any force on a vertex, with its derivatives.
+pub fn Solver.external(mut s: Solver, i: u64, f: math.Vec3, dfdx: math.Mat3, dfdv: math.Mat3) {
+    sim.cloth.linear.put(mut s.f[i], s.inward(i, f))
+    let turn = if s.frame.is_empty() { math.Mat3.IDENTITY } else { s.frame[i].transpose() }
+    sim.cloth.linear.put3(mut s.dfdx[i], sim.cloth.linear.mul(turn, dfdx))
+    sim.cloth.linear.put3(mut s.dfdv[i], sim.cloth.linear.mul(turn, dfdv))
+}
+
+/// `cross_v3_identity`.
+priv fn crossing(v: math.Vec3) -> math.Mat3 {
+    math.Mat3 {
+        x_axis: math.Vec3 { x: 0.0, y: -v.z, z: v.y }
+        y_axis: math.Vec3 { x: v.z, y: 0.0, z: -v.x }
+        z_axis: math.Vec3 { x: -v.y, y: v.x, z: 0.0 }
+    }
+}
+
+/// `force_reference_frame`: what a moving and turning frame does to a vertex.
+pub fn Solver.moving_frame(mut s: Solver, i: u64, acceleration: math.Vec3, omega: math.Vec3, domega: math.Vec3, mass: f32) {
+    let acc = s.inward(i, acceleration)
+    let w = s.inward(i, omega)
+    let dw = s.inward(i, domega)
+    let euler = dw.cross(s.x[i])
+    let coriolis = w.cross(s.v[i]).scale(2.0)
+    let centrifugal = w.cross(w.cross(s.x[i]))
+    let f = acc.sub(euler).sub(coriolis).sub(centrifugal).scale(mass)
+    let turn = crossing(w)
+    let pull = math.Mat3 { x_axis: w.cross(turn.x_axis), y_axis: w.cross(turn.y_axis), z_axis: w.cross(turn.z_axis) }
+    let dfdx = sim.cloth.linear.scale(sim.cloth.linear.add(crossing(dw), pull), -1.0)
+    let dfdv = sim.cloth.linear.scale(sim.cloth.linear.scale(turn, 2.0), -1.0)
+    sim.cloth.linear.put(mut s.f[i], f)
+    sim.cloth.linear.put3(mut s.dfdx[i], sim.cloth.linear.scale(dfdx, mass))
+    sim.cloth.linear.put3(mut s.dfdv[i], sim.cloth.linear.scale(dfdv, mass))
+}
+
+/// `calc_nor_area_tri`: the unit normal, with the area in `len`.
+@inline(always)
+priv fn Solver.face(s: Solver, t: [u32; 3]) -> sim.vec.Unit {
+    let u = sim.vec.normal_tri(s.x[t[0].to_u64()], s.x[t[1].to_u64()], s.x[t[2].to_u64()])
+    sim.vec.Unit { dir: u.dir, len: u.len / 2.0 }
+}
+
+pub fn Solver.area(s: Solver, t: [u32; 3]) -> f32 { s.face(t).len }
+
+/// `SIM_tri_tetra_volume_signed_6x`.
+pub fn Solver.volume6(s: Solver, t: [u32; 3]) -> f32 {
+    s.x[t[0].to_u64()].cross(s.x[t[1].to_u64()]).dot(s.x[t[2].to_u64()])
+}
+
+/// `force_face_wind`: only the part across the face pushes.
+pub fn Solver.face_wind(mut s: Solver, t: [u32; 3], wind: [math.Vec3]) {
+    let u = s.face(t)
+    let factor: f32 = 0.02 * u.len / 3.0
+    let k = factor / 4.0
+    let f0 = s.inward(t[0].to_u64(), wind[t[0].to_u64()]).dot(u.dir) * k
+    let f1 = s.inward(t[1].to_u64(), wind[t[1].to_u64()]).dot(u.dir) * k
+    let f2 = s.inward(t[2].to_u64(), wind[t[2].to_u64()]).dot(u.dir) * k
+    let base = f0 + f1 + f2
+    sim.cloth.linear.grow(mut s.f[t[0].to_u64()], u.dir, base + f0)
+    sim.cloth.linear.grow(mut s.f[t[1].to_u64()], u.dir, base + f1)
+    sim.cloth.linear.grow(mut s.f[t[2].to_u64()], u.dir, base + f2)
+}
+
+/// `force_face_extern`: a force per area on a face.
+pub fn Solver.face_force(mut s: Solver, t: [u32; 3], force: [math.Vec3]) {
+    let factor: f32 = 0.02 * s.face(t).len / 3.0
+    let k = factor / 4.0
+    let f0 = s.inward(t[0].to_u64(), force[t[0].to_u64()]).scale(k)
+    let f1 = s.inward(t[1].to_u64(), force[t[1].to_u64()]).scale(k)
+    let f2 = s.inward(t[2].to_u64(), force[t[2].to_u64()]).scale(k)
+    let base = O.add(f0).add(f1).add(f2)
+    sim.cloth.linear.put(mut s.f[t[0].to_u64()], f0.add(base))
+    sim.cloth.linear.put(mut s.f[t[1].to_u64()], f1.add(base))
+    sim.cloth.linear.put(mut s.f[t[2].to_u64()], f2.add(base))
+}
+
+/// `force_pressure`. `local` holds a pressure for each vertex, or nothing.
+pub fn Solver.pressure(mut s: Solver, t: [u32; 3], common: f32, local: [f32], weights: [f32; 3]) {
+    let u = s.face(t)
+    let factor: f32 = u.len / 3.0
+    let base = common * factor
+    let f: [f32; 3] = [0.0; 3]
+    if !local.is_empty() {
+        let k: f32 = factor / 4.0
+        for i in 0..3u64 { f[i] = local[t[i].to_u64()] * k }
+        base += f[0] + f[1] + f[2]
+    }
+    for i in 0..3u64 { sim.cloth.linear.grow(mut s.f[t[i].to_u64()], u.dir, (base + f[i]) * weights[i]) }
+}
+
+/// `edge_wind_vertex`.
+priv fn edge_push(dir: math.Vec3, length: f32, radius: f32, wind: math.Vec3) -> math.Vec3 {
+    let len = wind.length()
+    if len == 0.0 { return O }
+    let c = wind.dot(dir) / len
+    let sin = std.f32.sqrt(1.0 - c * c)
+    let section = radius * (std.f32.PI * radius * sin + length * c)
+    wind.scale(0.01 * section)
+}
+
+/// `force_edge_wind`: wind on a round edge. Blender has it, and uses `vertex_wind` for hair.
+pub fn Solver.edge_wind(mut s: Solver, i: u64, j: u64, radius_i: f32, radius_j: f32, wind: [math.Vec3]) {
+    let u = sim.vec.normalize(s.x[i].sub(s.x[j]))
+    let a = edge_push(u.dir, u.len, radius_i, s.inward(i, wind[i]))
+    let b = edge_push(u.dir, u.len, radius_j, s.inward(j, wind[j]))
+    sim.cloth.linear.put(mut s.f[i], a)
+    sim.cloth.linear.put(mut s.f[j], b)
+}
+
+pub fn Solver.vertex_wind(mut s: Solver, i: u64, wind: math.Vec3) {
+    let f = s.inward(i, wind).scale(0.01)
+    sim.cloth.linear.put(mut s.f[i], f)
+}
+
+/// `dfdx_spring`.
+@inline(always)
+priv fn stretch_dfdx(dir: math.Vec3, length: f32, rest: f32, k: f32) -> math.Mat3 {
+    let m = sim.cloth.linear.sub(math.Mat3.IDENTITY, sim.cloth.linear.outer(dir, dir))
+    let n = sim.cloth.linear.sub(sim.cloth.linear.scale(m, rest / length), math.Mat3.IDENTITY)
+    sim.cloth.linear.scale(n, k)
+}
+
+/// `fb` and `fbderiv`: the buckling curve of Choi and Ko, "Stable but Responsive Cloth".
+@inline(always)
+priv fn buckle(x: f32) -> f32 {
+    let xx = x * x
+    let xxx = xx * x
+    let xxxx = xxx * x
+    -11.541 * xxxx + 34.193 * xxx - 39.083 * xx + 23.116 * x - 9.713
+}
+
+@inline(always)
+priv fn buckle_slope(x: f32) -> f32 {
+    let xx = x * x
+    let xxx = xx * x
+    -46.164 * xxx + 102.579 * xx - 78.166 * x + 23.116
+}
+
+/// `fbstar` and `fbstar_jacobi`.
+@derive(Copy)
+priv struct Bend { force: f32, slope: f32 }
+
+@inline(always)
+priv fn buckling(length: f32, rest: f32, kb: f32, cb: f32) -> Bend {
+    let x = length / rest
+    let curve = kb * buckle(x)
+    let line = cb * (length - rest)
+    if curve < line { Bend { force: line, slope: -cb } } else { Bend { force: curve, slope: -kb * buckle_slope(x) } }
+}
+
+/// `spring_length`.
+@derive(Copy)
+priv struct Pull { dir: math.Vec3, length: f32, vel: math.Vec3 }
+
+@inline(always)
+priv fn Solver.pull(s: Solver, i: u64, j: u64) -> Pull {
+    let extent = s.x[j].sub(s.x[i])
+    let length = extent.length()
+    let dir = if length > sim.vec.FLT_EPSILON { extent.scale(1.0 / length) } else { O }
+    Pull { dir, length, vel: s.v[j].sub(s.v[i]) }
+}
+
+/// `apply_spring`.
+@inline(always)
+priv fn Solver.couple(mut s: Solver, i: u64, j: u64, f: math.Vec3, dfdx: math.Mat3, dfdv: math.Mat3) {
+    s.row.push(i.to_u32())
+    s.col.push(j.to_u32())
+    sim.cloth.linear.put(mut s.f[i], f)
+    sim.cloth.linear.take(mut s.f[j], f)
+    sim.cloth.linear.put3(mut s.dfdx[i], dfdx)
+    sim.cloth.linear.put3(mut s.dfdx[j], dfdx)
+    s.far_dfdx.push(sim.cloth.linear.sub(math.Mat3.ZERO, dfdx))
+    sim.cloth.linear.put3(mut s.dfdv[i], dfdv)
+    sim.cloth.linear.put3(mut s.dfdv[j], dfdv)
+    s.far_dfdv.push(sim.cloth.linear.sub(math.Mat3.ZERO, dfdv))
+}
+
+/// What a straight spring does. `tension` also acts on a compressed spring when `resist_compress`;
+/// with `buckles` a compressed one follows the buckling curve; without either it does nothing.
+@derive(Copy)
+pub struct Linear {
+    rest: f32
+    tension: f32
+    tension_damp: f32
+    compression: f32 = 0.0
+    compression_damp: f32 = 0.0
+    resist_compress: bool = false
+    buckles: bool = false
+    /// The largest force, 0 for no limit.
+    clamp: f32 = 0.0
+}
+
+/// `force_spring_linear`.
+pub fn Solver.spring(mut s: Solver, i: u64, j: u64, p: Linear) {
+    let e = s.pull(i, j)
+    let f = O
+    let dfdx = math.Mat3.ZERO
+    let damping: f32 = 0.0
+    if (e.length >= p.rest && e.length > 0.0) || p.resist_compress {
+        damping = p.tension_damp
+        let force = p.tension * (e.length - p.rest)
+        if p.clamp > 0.0 && force > p.clamp { force = p.clamp }
+        f = e.dir.scale(force)
+        dfdx = stretch_dfdx(e.dir, e.length, p.rest, p.tension)
+    } else if p.buckles {
+        damping = p.compression_damp
+        let b = buckling(e.length, p.rest, p.compression, p.compression)
+        f = e.dir.scale(b.force)
+        dfdx = sim.cloth.linear.scale(sim.cloth.linear.outer(e.dir, e.dir), b.slope)
+    } else {
+        return
+    }
+    f = sim.vec.madd(f, e.dir, damping * e.vel.dot(e.dir))
+    let dfdv = sim.cloth.linear.scale(sim.cloth.linear.outer(e.dir, e.dir), -damping)
+    s.couple(i, j, f, dfdx, dfdv)
+}
+
+/// `force_spring_bending`: pushes the far ends of two edges apart.
+pub fn Solver.bend(mut s: Solver, i: u64, j: u64, rest: f32, kb: f32, cb: f32) {
+    let e = s.pull(i, j)
+    if !(e.length < rest) { return }
+    let b = buckling(e.length, rest, kb, cb)
+    let dfdx = sim.cloth.linear.scale(sim.cloth.linear.outer(e.dir, e.dir), b.slope)
+    s.couple(i, j, e.dir.scale(b.force), dfdx, math.Mat3.ZERO)
+}
+
+/// `poly_avg`.
+@inline(always)
+pub fn average(data: [math.Vec3], at: [u32]) -> math.Vec3 {
+    let k: f32 = 1.0 / at.len().to_f32()
+    let sum = O
+    for i in at { sum = sim.vec.madd(sum, data[i.to_u64()], k) }
+    sum
+}
+
+/// `bend_angle`: the angle between two faces along the unit edge `e`.
+@inline(always)
+pub fn fold(a: math.Vec3, b: math.Vec3, e: math.Vec3) -> f32 {
+    let c = a.dot(b)
+    let sin = a.cross(b).dot(e)
+    sim.cmath.atan2(sin, c)
+}
+
+/// `force_spring_angular`: keeps the faces `a` and `b` on both sides of the edge `i`, `j` at an angle.
+pub fn Solver.hinge(mut s: Solver, i: u64, j: u64, a: [u32], b: [u32], rest: f32, stiffness: f32, damping: f32) {
+    let dir_a = sim.vec.normal_tri(s.x[j], s.x[i], average(s.x, a)).dir
+    let dir_b = sim.vec.normal_tri(s.x[i], s.x[j], average(s.x, b)).dir
+    let e = sim.vec.unit(s.x[i].sub(s.x[j]))
+    let angle = fold(dir_a, dir_b, e)
+    let vel_e = s.v[i].add(s.v[j]).scale(0.5)
+    let vel_a = average(s.v, a).sub(vel_e)
+    let vel_b = average(s.v, b).sub(vel_e)
+    let force = stiffness * (angle - rest)
+    force += -damping * (vel_a.dot(dir_a) + vel_b.dot(dir_b))
+    let f_a = dir_a.scale(force / a.len().to_f32())
+    let f_b = dir_b.scale(force / b.len().to_f32())
+    for k in a { sim.cloth.linear.put(mut s.f[k.to_u64()], f_a) }
+    for k in b { sim.cloth.linear.put(mut s.f[k.to_u64()], f_b) }
+    let f_e = dir_a.scale(force * 0.5).add(dir_b.scale(force * 0.5))
+    sim.cloth.linear.take(mut s.f[i], f_e)
+    sim.cloth.linear.take(mut s.f[j], f_e)
+}
+
+/// The segment from `j` to `k` of a hair and where it wants to point.
+@derive(Copy)
+priv struct Strand { j: u64, k: u64, goal: math.Vec3, stiffness: f32, damping: f32 }
+
+/// `spring_hairbend_forces` on `k`, with vertex `q` moved by `dx` and sped up by `dv`.
+@inline(always)
+priv fn Solver.strand_force(s: Solver, h: Strand, q: u64, dx: math.Vec3, dv: math.Vec3) -> math.Vec3 {
+    let edge = s.x[h.k].sub(s.x[h.j])
+    if q == h.j { edge = edge.sub(dx) }
+    if q == h.k { edge = edge.add(dx) }
+    let dir = sim.vec.unit(edge)
+    let vel = s.v[h.k].sub(s.v[h.j])
+    if q == h.j { vel = vel.sub(dv) }
+    if q == h.k { vel = vel.add(dv) }
+    let bend = O.add(h.goal.sub(edge).scale(h.stiffness))
+    let across = sim.vec.madd(vel, dir, -vel.dot(dir))
+    bend.sub(across.scale(h.damping))
+}
+
+const DELTA: f32 = 0.00001
+
+/// `spring_hairbend_estimate_dfdx` and `_dfdv`: finite differences.
+priv fn Solver.strand_slope(s: Solver, h: Strand, q: u64, by_velocity: bool) -> math.Mat3 {
+    let half: f32 = DELTA * 0.5
+    let m: [math.Vec3; 3] = [O; 3]
+    for a in 0..3u64 {
+        let up = math.Vec3 { x: if a == 0 { half } else { 0.0 }, y: if a == 1 { half } else { 0.0 }, z: if a == 2 { half } else { 0.0 } }
+        let down = up.neg()
+        let d = if by_velocity {
+            s.strand_force(h, q, O, up).sub(s.strand_force(h, q, O, down))
+        } else {
+            s.strand_force(h, q, up, O).sub(s.strand_force(h, q, down, O))
+        }
+        m[a] = math.Vec3 { x: d.x / DELTA, y: d.y / DELTA, z: d.z / DELTA }
+    }
+    math.Mat3 { x_axis: m[0], y_axis: m[1], z_axis: m[2] }
+}
+
+/// `force_spring_bending_hair`: turns the segment from `j` to `k` towards `target`.
+pub fn Solver.strand(mut s: Solver, j: u64, k: u64, target: math.Vec3, stiffness: f32, damping: f32) {
+    let h = Strand { j, k, goal: s.inward(j, target), stiffness, damping }
+    let fk = s.strand_force(h, k, O, O)
+    let xj = s.strand_slope(h, j, false)
+    let xk = s.strand_slope(h, k, false)
+    let vj = s.strand_slope(h, j, true)
+    let vk = s.strand_slope(h, k, true)
+    sim.cloth.linear.put(mut s.f[j], fk.neg())
+    sim.cloth.linear.put(mut s.f[k], fk)
+    sim.cloth.linear.put3(mut s.dfdx[j], sim.cloth.linear.scale(xj, -1.0))
+    sim.cloth.linear.put3(mut s.dfdx[k], xk)
+    sim.cloth.linear.put3(mut s.dfdv[j], sim.cloth.linear.scale(vj, -1.0))
+    sim.cloth.linear.put3(mut s.dfdv[k], vk)
+    // Blender also stores how the force depends on `i`, which is always nothing.
+    s.row.push(j.to_u32())
+    s.col.push(k.to_u32())
+    s.far_dfdx.push(xj)
+    s.far_dfdv.push(vj)
+}
+
+/// `force_spring_goal`: pulls a vertex to a place in the world.
+pub fn Solver.goal(mut s: Solver, i: u64, x: math.Vec3, v: math.Vec3, stiffness: f32, damping: f32) {
+    let u = sim.vec.normalize(s.inward(i, x).sub(s.x[i]))
+    if !(u.len > sim.vec.FLT_EPSILON) { return }
+    let vel = s.inward(i, v).sub(s.v[i])
+    let f = sim.vec.madd(u.dir.scale(stiffness * u.len), u.dir, damping * vel.dot(u.dir))
+    sim.cloth.linear.put(mut s.f[i], f)
+    sim.cloth.linear.put3(mut s.dfdx[i], stretch_dfdx(u.dir, u.len, 0.0, stiffness))
+    sim.cloth.linear.put3(mut s.dfdv[i], sim.cloth.linear.scale(sim.cloth.linear.outer(u.dir, u.dir), -damping))
+}
+
+// Solving
+
+/// `mul_bfmatrix_lfvector`: `to = A v`. The upper half is summed apart in `t`, as Blender's second
+/// thread does.
+priv fn product(mut to: [math.Vec3], mut t: [math.Vec3], a: [math.Mat3], far: [math.Mat3], row: [u32], col: [u32], v: [math.Vec3]) {
+    let n = to.len()
+    if t.len() != n || a.len() != n || v.len() != n { return }
+    for i in 0..n {
+        to[i] = O
+        t[i] = O.add(sim.cloth.linear.rows(a[i], v[i]))
+    }
+    let m = far.len()
+    if row.len() != m || col.len() != m { return }
+    for k in 0..m {
+        let r = row[k].to_u64()
+        let c = col[k].to_u64()
+        let vr = v[r]
+        let vc = v[c]
+        sim.cloth.linear.put(mut to[c], sim.cloth.linear.cols(far[k], vr))
+        sim.cloth.linear.put(mut t[r], sim.cloth.linear.rows(far[k], vc))
+    }
+    for i in 0..n { to[i] = to[i].add(t[i]) }
+}
+
+/// `filter`.
+priv fn filter(mut v: [math.Vec3], fixed: [u32], freedom: [math.Mat3]) {
+    for k in 0..fixed.len() {
+        let i = fixed[k].to_u64()
+        v[i] = sim.cloth.linear.cols(freedom[k], v[i])
+    }
+}
+
+priv fn dot(a: [math.Vec3], b: [math.Vec3]) -> f32 {
+    let sum: f32 = 0.0
+    if a.len() != b.len() { return sum }
+    for i in 0..a.len() { sum += a[i].dot(b[i]) }
+    sum
+}
+
+/// `cg_filtered`: solves `A dv = b` within the constraints.
+priv fn Solver.conjugate(mut s: Solver) -> Outcome {
+    let n = s.x.len()
+    let limit: u32 = 100
+    let epsilon: f32 = 0.01
+    for i in 0..n {
+        s.dv[i] = s.target[i]
+        s.r[i] = s.b[i]
+    }
+    filter(mut s.r, s.fixed, s.freedom)
+    let bnorm2 = dot(s.r, s.r)
+    let enough = epsilon * epsilon * bnorm2
+    product(mut s.q, mut s.t, s.a, s.far_a, s.row, s.col, s.dv)
+    for i in 0..n { s.r[i] = s.b[i].sub(s.q[i]) }
+    filter(mut s.r, s.fixed, s.freedom)
+    for i in 0..n { s.c[i] = s.r[i] }
+    filter(mut s.c, s.fixed, s.freedom)
+    let delta = dot(s.r, s.c)
+    let turns: u32 = 0
+    while delta > enough && turns < limit {
+        product(mut s.q, mut s.t, s.a, s.far_a, s.row, s.col, s.c)
+        filter(mut s.q, s.fixed, s.freedom)
+        let alpha = delta / dot(s.c, s.q)
+        for i in 0..n {
+            sim.cloth.linear.grow(mut s.dv[i], s.c[i], alpha)
+            sim.cloth.linear.grow(mut s.r[i], s.q[i], -alpha)
+        }
+        let before = delta
+        delta = dot(s.r, s.r)
+        let beta = delta / before
+        for i in 0..n { s.c[i] = sim.vec.madd(s.r[i], s.c[i], beta) }
+        filter(mut s.c, s.fixed, s.freedom)
+        turns += 1
+    }
+    Outcome {
+        status: if turns < limit { .Success } else { .NoConvergence }
+        iterations: turns
+        error: if bnorm2 > 0.0 { std.f32.sqrt(delta / bnorm2) } else { 0.0 }
+    }
+}
+
+/// `A = M - dt * dFdV - dt * dt * dFdX` for one block, without `M`.
+@inline(always)
+priv fn step_block(dfdv: math.Mat3, dt: f32, dfdx: math.Mat3, dt2: f32) -> math.Mat3 {
+    sim.cloth.linear.add(sim.cloth.linear.scale(dfdv, dt), sim.cloth.linear.scale(dfdx, dt2))
+}
+
+/// `SIM_mass_spring_solve_velocities`: `vnew` from the forces.
+pub fn Solver.solve_velocities(mut s: Solver, dt: f32) -> Outcome {
+    let n = s.x.len()
+    let dt2 = dt * dt
+    for i in 0..n {
+        s.a[i] = sim.cloth.linear.sub(math.Mat3.from_diagonal(math.Vec3.splat(s.mass[i])), step_block(s.dfdv[i], dt, s.dfdx[i], dt2))
+    }
+    s.far_a.clear()
+    for k in 0..s.far_dfdx.len() {
+        s.far_a.push(sim.cloth.linear.sub(math.Mat3.ZERO, step_block(s.far_dfdv[k], dt, s.far_dfdx[k], dt2)))
+    }
+    product(mut s.q, mut s.t, s.dfdx, s.far_dfdx, s.row, s.col, s.v)
+    for i in 0..n { s.b[i] = s.f[i].scale(dt).add(s.q[i].scale(dt2)) }
+    let out = s.conjugate()
+    for i in 0..n { s.vnew[i] = s.v[i].add(s.dv[i]) }
+    out
+}
+
+/// `SIM_mass_spring_solve_positions`.
+pub fn Solver.solve_positions(mut s: Solver, dt: f32) {
+    for i in 0..s.x.len() { s.xnew[i] = sim.vec.madd(s.x[i], s.vnew[i], dt) }
+}
+
+/// `SIM_mass_spring_apply_result`.
+pub fn Solver.accept(mut s: Solver) {
+    for i in 0..s.x.len() {
+        s.x[i] = s.xnew[i]
+        s.v[i] = s.vnew[i]
+    }
+}

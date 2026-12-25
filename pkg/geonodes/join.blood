@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/geometry/intern/join_geometries.cc and the part of realize_instances.cc that
+// joins components in place.
+
+namespace geonodes
+
+/// The domain that keeps the most when attributes of the same name meet.
+pub fn higher_domain(a: core.Domain, b: core.Domain) -> core.Domain { if domain_rank(b) > domain_rank(a) { b } else { a } }
+priv fn domain_rank(d: core.Domain) -> u32 { match d { .Instance => 0, .Layer => 1, .Curve => 2, .Face => 3, .Edge => 4, .Point => 5, .Corner => 6 } }
+
+/// The type that keeps the most.
+pub fn higher_type(a: DataType, b: DataType) -> DataType { if type_rank(b) > type_rank(a) { b } else { a } }
+priv fn type_rank(d: DataType) -> u32 {
+    match d {
+        .Boolean => 0, .Int8 => 1, .Int => 2, .Float => 3, .Int16x2 => 4, .Int32x2 | .Int32x3 => 5, .Float2 => 6, .FloatVector => 7,
+        .Float4 => 8, .ByteColor => 9, .Quaternion => 10, .FloatColor => 11, .Float4x4 => 12, .String => 13,
+    }
+}
+
+/// The attributes of one component of several sets, one after the other. Where a set lacks an
+/// attribute that another has, it gets zeros.
+pub fn join_attributes(sets: [core.GeometrySet], p: Part, skip: [str]) -> Vec<core.Attribute> {
+    let names: Vec<str> = []
+    let kinds: Vec<AttrInfo> = []
+    for g in sets {
+        let .Some(list) = listed(g, p) else { continue }
+        for i in 0..list.len() {
+            let info = AttrInfo { domain: list[i].domain, type: type_of_data(list[i].data) }
+            if info.type == .String || listed_in(skip, list[i].name) { continue }
+            if names.find_index({ n => n == list[i].name }) is .Some(k) {
+                kinds[k] = AttrInfo { domain: higher_domain(kinds[k].domain, info.domain), type: higher_type(kinds[k].type, info.type) }
+            } else {
+                names.push(list[i].name.clone())
+                kinds.push(info)
+            }
+        }
+    }
+    let out: Vec<core.Attribute> = []
+    for k in 0..names.len() {
+        let d = kinds[k].type.zeros(0)
+        for g in sets {
+            let count = domain_size(g, p, kinds[k].domain)
+            if count == 0 { continue }
+            d.append(spread(lookup(g, p, names[k], kinds[k].domain, kinds[k].type) ?? kinds[k].type.zero(), count))
+        }
+        out.push(core.Attribute { name: names[k].clone(), domain: kinds[k].domain, data: d })
+    }
+    out
+}
+
+priv fn listed_in(names: [str], name: str) -> bool { for n in names { if n == name { return true } }; false }
+
+/// Joins geometries into one, component by component.
+pub fn join_geometries(move sets: Vec<core.GeometrySet>) -> core.GeometrySet {
+    let sets = move sets
+    if sets.len() == 0 { return core.GeometrySet {} }
+    let out = core.GeometrySet { name: sets[0].name.clone(), bundle: sets[0].bundle }
+    let (meshes, curves, points, pencils): (Vec<core.GeometrySet>, Vec<core.GeometrySet>, Vec<core.GeometrySet>, Vec<core.GeometrySet>) = ([], [], [], [])
+    let instances: Vec<core.Instances> = []
+    for i in 0..sets.len() {
+        if std.mem.take(mut sets[i].mesh) is .Some(x) { meshes.push(core.GeometrySet { mesh: .Some(x) }) }
+        if std.mem.take(mut sets[i].curves) is .Some(x) { curves.push(core.GeometrySet { curves: .Some(x) }) }
+        if std.mem.take(mut sets[i].points) is .Some(x) { points.push(core.GeometrySet { points: .Some(x) }) }
+        if std.mem.take(mut sets[i].grease_pencil) is .Some(x) { pencils.push(core.GeometrySet { grease_pencil: .Some(x) }) }
+        if std.mem.take(mut sets[i].instances) is .Some(x) { if x.transforms.len() > 0 { instances.push(x) } }
+    }
+    if meshes.len() == 1 { out.mesh = std.mem.take(mut meshes[0].mesh) } else if meshes.len() > 1 { out.mesh = .Some(join_meshes(meshes.view_of())) }
+    if curves.len() == 1 { out.curves = std.mem.take(mut curves[0].curves) } else if curves.len() > 1 { out.curves = .Some(join_curves(curves.view_of())) }
+    if points.len() == 1 { out.points = std.mem.take(mut points[0].points) } else if points.len() > 1 { out.points = .Some(join_points(points.view_of())) }
+    if pencils.len() == 1 { out.grease_pencil = std.mem.take(mut pencils[0].grease_pencil) } else if pencils.len() > 1 { out.grease_pencil = .Some(join_pencils(pencils.view_of())) }
+    if instances.len() == 1 { out.instances = instances.try_pop() } else if instances.len() > 1 { out.instances = .Some(join_instances(move instances, true)) }
+    out
+}
+
+/// The slots of several geometries in one list, and for each geometry where its slots went.
+priv struct Slots { all: Vec<core.Ptr>, maps: Vec<Vec<i32>> }
+
+priv fn join_slots(lists: [Vec<core.Ptr>]) -> Slots {
+    let s = Slots { all: [], maps: [] }
+    for l in lists {
+        let map: Vec<i32> = []
+        // Without materials a geometry still shows the empty slot 0.
+        let own: Vec<core.Ptr> = if l.is_empty() { [core.Ptr.NONE] } else { l.clone() }
+        for m in own {
+            let at = s.all.find_index({ x => x == m })
+            if at is .Some(k) { map.push(k.to_i32()) } else { map.push(s.all.len().to_i32()); s.all.push(m) }
+        }
+        s.maps.push(map)
+    }
+    s
+}
+
+/// Rewrites `material_index` of joined geometry for the joined slots.
+priv fn remap_slots(mut list: Vec<core.Attribute>, s: Slots, sizes: [u64], domain: core.Domain) {
+    let at = list.find_index({ a => a.name == "material_index" })
+    if s.all.len() <= 1 && at is .None { return }
+    let total: u64 = 0
+    for n in sizes { total += n }
+    let old: Vec<i32> = Vec.filled(total, 0)
+    if at is .Some(k) && core.AttrType.attr_view<i32>(list[k].data) is .Some(v) { old = v.to_vec() }
+    let start: u64 = 0
+    for i in 0..sizes.len() {
+        let map = s.maps[i].clone()
+        for j in start..start + sizes[i] { old[j] = map[std.num.clamp(old[j], 0, map.len().to_i32() - 1).to_u64()] }
+        start += sizes[i]
+    }
+    if at is .Some(k) { list[k].data = .Int(old) } else { list.push(core.Attribute { name: "material_index", domain, data: .Int(old) }) }
+}
+
+priv fn join_meshes(sets: [core.GeometrySet]) -> core.Mesh {
+    let out = core.Mesh {}
+    let slots = join_slots([if g.mesh is .Some(m) { m.materials.clone() } else { [] } for g in sets])
+    let sizes: Vec<u64> = []
+    let grouped = sets.any({ g => g.mesh is .Some(m) && !m.vertex_groups.is_empty() })
+    for g in sets {
+        let .Some(m) = g.mesh else { continue }
+        let (v, e, c) = (out.positions.len().to_u32(), out.edges.len().to_u32(), out.corner_verts.len().to_u32())
+        if grouped { join_weights(mut out, m) }
+        out.positions.append_copy(m.positions)
+        for x in m.edges { out.edges.push([x[0] + v, x[1] + v]) }
+        for x in m.corner_verts { out.corner_verts.push(x + v) }
+        for x in m.corner_edges { out.corner_edges.push(x + e) }
+        for i in 1..m.face_offsets.len() { out.face_offsets.push(m.face_offsets[i] + c) }
+        sizes.push(m.faces_num())
+    }
+    let list = join_attributes(sets, Part.of(.Mesh), [])
+    remap_slots(mut list, slots, sizes.view_of(), .Face)
+    out.attributes = list
+    out.materials = slots.all.clone()
+    if sets[0].mesh is .Some(m) { out.active_uv = m.active_uv.clone(); out.active_color = m.active_color.clone() }
+    out
+}
+
+/// Adds the vertex groups of `m`, whose vertices come next in `out`.
+priv fn join_weights(mut out: core.Mesh, m: core.Mesh) {
+    if out.weight_offsets.is_empty() { out.weight_offsets = Vec.filled(out.positions.len() + 1, 0) }
+    let map: Vec<u32> = []
+    for g in m.vertex_groups {
+        let at = out.vertex_groups.find_index({ x => x.name == g.name })
+        if at is .Some(k) { map.push(k.to_u32()) } else { map.push(out.vertex_groups.len().to_u32()); out.vertex_groups.push(g.clone()) }
+    }
+    for v in 0..m.positions.len() {
+        if !m.weight_offsets.is_empty() {
+            for k in m.weight_offsets[v]..m.weight_offsets[v + 1] { let w = m.weights[k.to_u64()]; out.weights.push(core.Weight { group: map[w.group.to_u64()], weight: w.weight }) }
+        }
+        out.weight_offsets.push(out.weights.len().to_u32())
+    }
+}
+
+priv fn join_curves(sets: [core.GeometrySet]) -> core.Curves {
+    let out = core.Curves {}
+    let slots = join_slots([if g.curves is .Some(m) { m.materials.clone() } else { [] } for g in sets])
+    let sizes: Vec<u64> = []
+    for g in sets {
+        let .Some(m) = g.curves else { continue }
+        let p = out.positions.len().to_u32()
+        out.positions.append_copy(m.positions)
+        for i in 1..m.offsets.len() { out.offsets.push(m.offsets[i] + p) }
+        out.custom_knots.append_copy(m.custom_knots)
+        sizes.push(m.offsets.len() - 1)
+    }
+    let list = join_attributes(sets, Part.of(.Curves), [])
+    // Missing values of these are not zero.
+    for name in ["nurbs_weight", "nurbs_order", "resolution"] { if builtin_default(Part.of(.Curves), name) is .Some(start) { refill(Part.of(.Curves), sets, mut list, name, start) } }
+    refill(Part.of(.Curves), sets, mut list, "radius", core.Column.one(1.0f32))
+    refill(Part.of(.Curves), sets, mut list, "custom_normal", core.Column.one(math.Vec3.Z))
+    if list.find_index({ a => a.name == "fill_id" }) is .Some(k) { list[k] = core.Attribute { name: "fill_id", domain: .Curve, data: .Int(new_fills(sets)) } }
+    remap_slots(mut list, slots, sizes.view_of(), .Curve)
+    out.attributes = list
+    out.materials = slots.all.clone()
+    out
+}
+
+/// Numbers the fills of Grease Pencil strokes anew, so that those of different geometries stay apart. 0 is
+/// for strokes without one.
+priv fn new_fills(sets: [core.GeometrySet]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let start: i32 = 0
+    for g in sets {
+        let count = domain_size(g, Part.of(.Curves), .Curve)
+        let ids: Vec<i32> = if lookup(g, Part.of(.Curves), "fill_id", .Curve, .Int) is .Some(v) && spread(v.clone(), count) is .Int(x) { x.clone() } else { Vec.filled(count, 0) }
+        let seen: Vec<i32> = []
+        for id in ids {
+            if id == 0 { out.push(0); continue }
+            let at = seen.find_index({ s => s == id }) ?? seen.len()
+            if at == seen.len() { seen.push(id) }
+            out.push(start + at.to_i32() + 1)
+        }
+        start += seen.len().to_i32()
+    }
+    out
+}
+
+priv fn refill(p: Part, sets: [core.GeometrySet], mut list: Vec<core.Attribute>, name: str, start: core.Column) {
+    let .Some(k) = list.find_index({ a => a.name == name }) else { return }
+    let (domain, type) = (list[k].domain, type_of_data(list[k].data))
+    let d = type.zeros(0)
+    for g in sets {
+        let count = domain_size(g, p, domain)
+        if count > 0 { d.append(spread(lookup(g, p, name, domain, type) ?? start.clone(), count)) }
+    }
+    list[k].data = d
+}
+
+priv fn join_points(sets: [core.GeometrySet]) -> core.PointCloud {
+    let out = core.PointCloud {}
+    let slots = join_slots([if g.points is .Some(m) { m.materials.clone() } else { [] } for g in sets])
+    let sizes: Vec<u64> = []
+    for g in sets { if g.points is .Some(m) { if sizes.is_empty() { out.type = m.type }; out.positions.append_copy(m.positions); sizes.push(m.positions.len()) } }
+    out.attributes = join_attributes(sets, Part.of(.Points), [])
+    refill(Part.of(.Points), sets, mut out.attributes, "radius", core.Column.one(0.01f32))
+    remap_slots(mut out.attributes, slots, sizes.view_of(), .Point)
+    out.materials = slots.all.clone()
+    out
+}
+
+/// All layers, also those with the same name.
+priv fn join_pencils(sets: [core.GeometrySet]) -> core.GreasePencil {
+    let slots = join_slots([if g.grease_pencil is .Some(m) { m.materials.clone() } else { [] } for g in sets])
+    let out = core.GreasePencil { attributes: join_attributes(sets, Part.of(.GreasePencil), []) }
+    // `BKE_grease_pencil_copy_parameters`: from the first of them.
+    for g in sets { if g.grease_pencil is .Some(m) { out.stroke_depth_order = m.stroke_depth_order; break } }
+    for g in sets {
+        let .Some(m) = g.grease_pencil else { continue }
+        for l in m.layers {
+            let l = l.clone()
+            let n = l.strokes.curves_num()
+            if l.strokes.attributes.find_index({ a => a.name == "material_index" }) is .None { l.strokes.attributes.push(core.Attribute { name: "material_index", domain: .Curve, data: .Int(Vec.filled(n, 0)) }) }
+            out.layers.push(l)
+        }
+    }
+    out.materials = slots.all.clone()
+    out
+}
+
+/// One list of instances after the other. With `merge`, references that show the same object or
+/// collection become one.
+pub fn join_instances(move all: Vec<core.Instances>, merge: bool) -> core.Instances {
+    let sets: Vec<core.GeometrySet> = []
+    for x in all { sets.push(core.GeometrySet { instances: .Some(core.Instances { transforms: x.transforms.clone(), handles: x.handles.clone(), attributes: x.attributes.clone() }) }) }
+    let out = core.Instances { attributes: join_attributes(sets.view_of(), Part.of(.Instances), []) }
+    for x in all {
+        let map: Vec<i32> = []
+        for r in x.references {
+            let known: Option<u64> = if merge { find_reference(out.references.view_of(), r) } else { .None }
+            if known is .Some(k) { map.push(k.to_i32()) } else { map.push(out.references.len().to_i32()); out.references.push(r.clone()) }
+        }
+        for h in x.handles { out.handles.push(if h >= 0 && h.to_u64() < map.len() { map[h.to_u64()] } else { -1 }) }
+        out.transforms.append_copy(x.transforms)
+    }
+    out
+}
+
+priv fn find_reference(all: [core.InstanceReference], r: core.InstanceReference) -> Option<u64> {
+    for i in 0..all.len() {
+        if all[i] is .Object(a) && r is .Object(b) && a == b { return .Some(i) }
+        if all[i] is .Collection(a) && r is .Collection(b) && a == b { return .Some(i) }
+    }
+    .None
+}

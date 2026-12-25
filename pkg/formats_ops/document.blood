@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/io/{wavefront_obj,stl,ply}/importer and blenkernel/intern/mesh.cc.
+
+namespace formats_ops
+
+priv fn attribute(move a: formats.Attribute) -> core.Attribute {
+    let formats.Attribute { name, domain, values } = move a
+    let where: core.Domain = match domain { .Point => .Point, .Edge => .Edge, .Face => .Face, .Corner => .Corner }
+    let data: core.AttrData = match move values {
+        .Float(xs) => .Float(move xs),
+        .Int(xs) => .Int(move xs),
+        .Int8(xs) => .Int8(move xs),
+        .Bool(xs) => .Boolean(move xs),
+        .Vec2(xs) => .Float2(move xs),
+        .Vec3(xs) => .FloatVector(move xs),
+        .Color(xs) => .FloatColor(move xs),
+        .Quat(xs) => .Quaternion(move xs),
+        .ByteColor(xs) => .ByteColor([[x.to_u8(), (x >> 8).to_u8(), (x >> 16).to_u8(), (x >> 24).to_u8()] for x in xs]),
+        .Int2(xs) => .Int32x2([[xs[2 * i], xs[2 * i + 1]] for i in 0..xs.len() / 2]),
+    }
+    core.Attribute { name, domain: where, data }
+}
+
+priv fn slots(list: [Option<u32>], materials: [core.Ptr]) -> Vec<core.Ptr> {
+    [if p is .Some(i) && i.to_u64() < materials.len() { materials[i.to_u64()] } else { core.Ptr.NONE } for p in list]
+}
+
+pub fn into_mesh(mut m: formats.Mesh, materials: [core.Ptr]) -> core.Mesh fails { ops.Error } {
+    if m.first_fault() is .Some(why) { fail .Failed("${m.name}: $why") }
+    if m.corner_edges.len() != m.corner_verts.len() { m.calc_edges() }
+    let out = core.Mesh {
+        positions: std.mem.take(mut m.positions), edges: std.mem.take(mut m.edges),
+        face_offsets: std.mem.take(mut m.face_offsets), corner_verts: std.mem.take(mut m.corner_verts),
+        corner_edges: std.mem.take(mut m.corner_edges), materials: slots(m.materials, materials),
+        vertex_groups: [core.VertexGroup { name: name.clone() } for name in m.groups],
+        weight_offsets: std.mem.take(mut m.weight_offsets), weights: [core.Weight { group: w.group, weight: w.weight } for w in m.weights],
+        active_uv: m.active_uv.clone(), active_color: m.active_color.clone(),
+    }
+    if out.face_offsets.is_empty() { out.face_offsets.push(0) }
+    let attrs = std.mem.take(mut m.attributes)
+    attrs.reverse()
+    while (try attrs.pop()).ok() is .Some(a) { out.attributes.push(attribute(move a)) }
+    if m.all_faces || !m.material_index.is_empty() { out.put<i32>("material_index", .Face, [i.to_i32() for i in m.material_index]) }
+    if m.all_faces || !m.sharp_faces.is_empty() { out.put<bool>("sharp_face", .Face, std.mem.take(mut m.sharp_faces)) }
+    if !m.sharp_edges.is_empty() { out.put<bool>("sharp_edge", .Edge, std.mem.take(mut m.sharp_edges)) }
+    if out.broken() is .Some(why) { fail .Failed("${m.name}: $why") }
+    if m.corner_normals.len() == out.corners_num() && out.corners_num() > 0 { set_normals(mut out, m) }
+    out
+}
+
+/// `mesh_set_custom_normals` and `mesh_set_custom_normals_from_verts`.
+priv fn set_normals(mut out: core.Mesh, m: formats.Mesh) {
+    if !m.vertex_normals { geonodes_mesh.set_corner_normals(mut out, m.corner_normals.clone()); return }
+    let want: Vec<math.Vec3> = Vec.filled(out.verts_num(), math.Vec3.ZERO)
+    for c in 0..out.corners_num() { want[out.corner_verts[c].to_u64()] = m.corner_normals[c] }
+    geom.normals_normalize(mut want)
+    let edges: Vec<bool> = if out.attribute<bool>("sharp_edge") is .Some(v) { v.to_vec() } else { Vec.filled(out.edges_num(), false) }
+    let faces: Vec<bool> = if out.attribute<bool>("sharp_face") is .Some(v) { v.to_vec() } else { [] }
+    let data: Vec<geom.Short2> = Vec.filled(out.corners_num(), geom.Short2 { x: 0, y: 0 })
+    let map = geom.build_vert_to_face_map(out.face_offsets.view_of(), out.corner_verts.view_of(), out.verts_num())
+    let (verts, flat) = (geonodes.vert_normals_true(out), geonodes.face_normals_true(out))
+    geom.normals_corner_custom_set_from_verts(out.positions.view_of(), out.face_offsets.view_of(), out.corner_verts.view_of(), out.corner_edges.view_of(),
+        map.span(), verts.view_of(), flat.view_of(), faces.view_of(), edges.view_of(), mut want, mut data)
+    out.put("sharp_edge", .Edge, move edges)
+    out.put("custom_normal", .Corner, [[d.x, d.y] for d in data])
+}
+
+priv fn handle(h: formats.Handle) -> core.HandleType { match h { .Free => .Free, .Auto => .Auto, .Vector => .Vector, .Aligned => .Aligned } }
+
+priv fn curve(a: formats.Curves, materials: [core.Ptr]) -> core.Curve {
+    let out = core.Curve { dimensions: if a.flat { .N2d } else { .N3d }, bevel_depth: a.bevel_depth, resolution_u: a.resolution.to_i32(), materials: slots(a.materials, materials) }
+    for i in 0..a.kinds.len() {
+        let k = a.knots.get(i) ?? formats.Knots.Normal
+        let sp = core.Spline {
+            type: match a.kinds[i] { .Bezier => .Bezier, .Nurbs => .Nurbs, _ => .Poly },
+            point_count_u: (a.offsets[i + 1] - a.offsets[i]).to_i32(),
+            order_u: (a.orders.get(i) ?? 4).to_i32(), use_cyclic_u: a.cyclic.get(i) ?? false,
+            use_endpoint_u: k is .Endpoint | .EndpointBezier, use_bezier_u: k is .Bezier | .EndpointBezier,
+            material_index: (a.material_index.get(i) ?? 0).to_i32(), resolution_u: a.resolution.to_i32(),
+        }
+        for j in a.offsets[i].to_u64()..a.offsets[i + 1].to_u64() {
+            let p = a.positions[j]
+            let radius = a.radii.get(j) ?? 1.0
+            let tilt = a.tilts.get(j) ?? 0.0
+            if sp.type == .Bezier {
+                sp.bezier_points.push(core.BezierPoint { co: p, radius, tilt,
+                    handle_left: a.handles_left.get(j) ?? p, handle_right: a.handles_right.get(j) ?? p,
+                    handle_left_type: handle(a.handle_types_left.get(j) ?? .Free), handle_right_type: handle(a.handle_types_right.get(j) ?? .Free) })
+            } else {
+                let weight = a.nurbs_weights.get(j) ?? 1.0
+                sp.points.push(core.SplinePoint { co: math.Vec4.new(p.x, p.y, p.z, weight), radius, tilt, weight })
+            }
+        }
+        out.splines.push(move sp)
+    }
+    out
+}
+
+priv fn collection(mut d: core.Doc, path: str, mut seen: Map<str, core.Ptr>) -> core.Ptr {
+    let p = d.layer().active_collection
+    if p.is_none() { p = d.scene }
+    let key = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        key.push("/"); key.push(part)
+        if seen.lookup(key) is .Some(found) { p = found; continue }
+        let existing = for child in d.collection(p).children {
+            if d.main.collections.name(child) == part { break Option.Some(child) }
+        } else { Option.None }
+        p = existing ?? d.add_collection(part, p)
+        seen.insert(key.clone(), p)
+    }
+    p
+}
+
+/// The scene with this name that this import made.
+priv fn scene_named(mut d: core.Doc, name: str, mut seen: Map<str, core.Ptr>) -> core.Ptr {
+    // No path of a collection starts with this.
+    let key = "scene $name"
+    if seen.lookup(key) is .Some(p) { return p }
+    let p = d.add_scene(name)
+    seen.insert(key, p)
+    p
+}
+
+priv fn at(links: [core.Ptr], i: u32) -> core.Ptr fails { ops.Error } {
+    if i.to_u64() >= links.len() { fail .Failed("missing data-block $i") }
+    links[i.to_u64()]
+}
+
+/// How a scene becomes part of the document.
+@derive(Copy)
+pub struct Taken {
+    /// Take materials that are there already, by their names.
+    reuse: bool = false,
+    /// Turns stay quaternions. Otherwise they become Euler angles.
+    quaternions: bool = false,
+    /// Materials say everything glTF can, not only what an MTL file does.
+    pbr: bool = false,
+    /// Select what comes in and make one of it active.
+    choose: bool = true,
+    /// As the FBX importer does it: a modifier is called like the armature it follows, animations play
+    /// without tracks, and nothing is added to a material for its animation.
+    fbx: bool = false,
+}
+
+/// The custom property of a mesh that holds the materials its slots take for a variant of a glTF file.
+priv const VARIANTS: str = ".gltf_variants"
+
+/// Adds a decoded scene to the document, selected. What was selected before stays so.
+pub fn append(mut c: ops.Context, move s: formats.Scene, how: Taken) fails { ops.Error } {
+    for w in s.warnings { c.warn(w) }
+    if s.nodes.is_empty() { return }
+    add_images(mut c.doc, mut s.images, if how.pbr && !how.fbx { .ChannelPacked } else { .Straight })
+    let materials: Vec<core.Ptr> = []
+    for i in 0..s.materials.len() {
+        let moved: Vec<formats.Input> = if how.fbx { [] } else { animated_inputs(s, i.to_u32()) }
+        materials.push(add_material(mut c.doc, s, s.materials[i], moved, how))
+    }
+    let meshes: Vec<core.Ptr> = []
+    for i in 0..s.meshes.len() {
+        let m = into_mesh(mut s.meshes[i], materials)?
+        meshes.push(c.doc.main.meshes.add(s.meshes[i].name, move m))
+    }
+    let curves: Vec<core.Ptr> = []
+    for a in s.curves { curves.push(c.doc.main.curves.add(a.name, curve(a, materials))) }
+    let points: Vec<core.Ptr> = []
+    for i in 0..s.points.len() {
+        let cloud = core.PointCloud { positions: std.mem.take(mut s.points[i].positions), materials: slots(s.points[i].materials, materials),
+            type: if s.points[i].splats { .GaussianSplat } else { .Points } }
+        if !s.points[i].radii.is_empty() { cloud.attributes.push(core.Attribute { name: "radius", domain: .Point, data: .Float(std.mem.take(mut s.points[i].radii)) }) }
+        let more = std.mem.take(mut s.points[i].attributes)
+        more.reverse()
+        while (try more.pop()).ok() is .Some(a) {
+            let made = attribute(move a)
+            // Blender keeps the colour and opacity of splats as four plain numbers.
+            if s.points[i].splats && made.name == "radiance:base" && made.data is .FloatColor(v) { made.data = .Float4([[x.x, x.y, x.z, x.w] for x in v]) }
+            cloud.attributes.push(move made)
+        }
+        points.push(c.doc.main.point_clouds.add(s.points[i].name, move cloud))
+    }
+    let cameras: Vec<core.Ptr> = []
+    for a in s.cameras { cameras.push(c.doc.main.cameras.add(a.name, camera(a))) }
+    let lights: Vec<core.Ptr> = []
+    for a in s.lights { lights.push(c.doc.main.lights.add(a.name, light(a))) }
+    let armatures: Vec<core.Ptr> = []
+    for a in s.skeletons { armatures.push(c.doc.main.armatures.add(a.name, armature(a))) }
+    let objects: Vec<core.Ptr> = []
+    let paths: Map<str, core.Ptr> = Map.new()
+    for name in s.scenes { let _ = scene_named(mut c.doc, name, mut paths) }
+    for n in s.nodes {
+        let data = match n.data {
+            .Mesh(i) => at(meshes, i)?,
+            .Curves(i) => at(curves, i)?,
+            .Points(i) => at(points, i)?,
+            .Camera(i) => at(cameras, i)?,
+            .Light(i) => at(lights, i)?,
+            .Skeleton(i) => at(armatures, i)?,
+            .Empty => core.Ptr.NONE,
+        }
+        let obj = core.Object { data, location: n.translation, rotation_mode: .Quaternion, rotation_quaternion: n.rotation, scale: n.scale,
+            matrix_parent_inverse: n.offset ?? math.Mat4.IDENTITY, hide_viewport: !n.visible && n.scene.is_empty() && !s.excluded.contains(n.collection) }
+        let euler = n.euler
+        if euler is .None && !how.quaternions { euler = .Some(formats.euler_of(formats.quat_matrix(n.rotation), .Xyz)) }
+        if euler is .Some(e) {
+            obj.rotation_mode = mode_of(e.order)
+            obj.rotation_euler = math.Vec3.new(e.x, e.y, e.z)
+        }
+        let ptr = c.doc.main.objects.add(n.name, move obj)
+        let into = if n.scene.is_empty() { collection(mut c.doc, n.collection, mut paths) } else { scene_named(mut c.doc, n.scene, mut paths) }
+        c.doc.link(ptr, into)
+        objects.push(ptr)
+    }
+    for i in 0..objects.len() {
+        if s.nodes[i].parent is .Some(k) {
+            let parent = at(objects, k)?
+            let edit = c.doc.main.objects.edit(objects[i])
+            edit[0].parent = parent
+            if s.nodes[i].parent_bone is .Some(b) && s.nodes[k.to_u64()].data is .Skeleton(a) && b.to_u64() < s.skeletons[a.to_u64()].bones.len() {
+                edit[0].parent_type = .Bone
+                edit[0].parent_bone = s.skeletons[a.to_u64()].bones[b.to_u64()].name.clone()
+            }
+        }
+        if s.nodes[i].data is .Skeleton(k) { pose(mut c.doc, objects[i], s.skeletons[k.to_u64()]) }
+        if s.nodes[i].data is .Mesh(k) { put_shapes(mut c.doc, objects[i], s.meshes[k.to_u64()].shapes, if how.fbx { 0.0 } else { 1.0 })? }
+        if s.nodes[i].armature is .Some(k) {
+            let rig = at(objects, k)?
+            let name = "Armature"
+            if how.fbx { name = "${c.doc.main.objects.name(rig)}" }
+            if c.types.new_modifier("ARMATURE", name) is .Some(m) {
+                let edit = c.doc.main.objects.edit(objects[i])
+                edit[0].modifiers.push(m.clone())
+                c.doc.set(objects[i], "modifiers[${std.json.encode(name)}].object", .Ptr(rig)) catch { core.RnaError { problem, .. } => fail .Failed("${s.nodes[i].name}: $problem") }
+            } else { c.warn("${s.nodes[i].name} is not deformed by its armature: the Armature modifier is missing") }
+        }
+        if s.nodes[i].data is .Mesh(k) && s.meshes[k.to_u64()].subdivision is .Some(x) {
+            if c.types.new_modifier("SUBSURF", "Subdivision") is .Some(m) {
+                let edit = c.doc.main.objects.edit(objects[i])
+                edit[0].modifiers.push(m.clone())
+                for (name, v) in [("levels", core.Value.Int(x.levels.to_i64())), ("render_levels", .Int(x.render_levels.to_i64())), ("boundary_smooth", .Str(if x.keep_corners { "PRESERVE_CORNERS" } else { "ALL" }))] {
+                    c.doc.set(objects[i], "modifiers[\"Subdivision\"].$name", v) catch { core.RnaError { problem, .. } => fail .Failed("${s.nodes[i].name}: $problem") }
+                }
+            } else { c.warn("${s.nodes[i].name} is not subdivided: the Subdivision Surface modifier is missing") }
+        }
+        for p in s.nodes[i].props { c.doc.main.set_custom(objects[i], p.name, prop_value(p.value)) }
+    }
+    for i in 0..s.materials.len() { for p in s.materials[i].props { c.doc.main.set_custom(materials[i], p.name, prop_value(p.value)) } }
+    for i in 0..s.meshes.len() { for p in s.meshes[i].props { c.doc.main.set_custom(meshes[i], p.name, prop_value(p.value)) } }
+    for i in 0..s.meshes.len() {
+        let kept: Vec<core.Value> = []
+        for v in s.meshes[i].variants {
+            if v.variant.to_u64() >= s.variants.len() { continue }
+            let to = if v.material is .Some(m) && m.to_u64() < materials.len() { materials[m.to_u64()] } else { core.Ptr.NONE }
+            kept.push(.Struct([("slot", .Int(v.slot.to_i64())), ("variant", .Str(s.variants[v.variant.to_u64()].clone())), ("material", .Ptr(to))]))
+        }
+        if !kept.is_empty() { c.doc.main.set_custom(meshes[i], VARIANTS, .List(kept)) }
+    }
+    for i in 0..s.cameras.len() { for p in s.cameras[i].props { c.doc.main.set_custom(cameras[i], p.name, prop_value(p.value)) } }
+    for i in 0..s.lights.len() { for p in s.lights[i].props { c.doc.main.set_custom(lights[i], p.name, prop_value(p.value)) } }
+    add_clips(mut c, s, Made { objects: objects.clone(), meshes, cameras, lights, materials }, how.fbx)
+    if how.choose {
+        c.doc.select([objects[i] for i in 0..objects.len() if s.nodes[i].selected], true)
+        c.doc.set_active(if s.active is .Some(i) { at(objects, i)? } else { objects[objects.len() - 1] })
+    }
+    for path in s.excluded {
+        let p = collection(mut c.doc, path, mut paths)
+        let layer = c.doc.edit_layer()
+        layer[0].collections.push(core.LayerCollection { collection: p, exclude: true })
+    }
+    if !s.excluded.is_empty() { c.doc.sync_layers() }
+}

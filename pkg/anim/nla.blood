@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Nonlinear animation: tracks of strips that play actions, blended from the bottom up, and the
+//! way back from a wanted value to the value a key needs under all that.
+//! Ported from the NLA half of blenkernel `anim_sys.cc`; the time mapping from `nla.cc`.
+namespace anim
+
+/// `eNlaStrip_Type`. A sound strip has no values.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum NlaKind { Clip, Transition, Meta, Sound }
+
+/// `eNlaStrip_Blend_Mode`
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum NlaBlend { Replace, Add, Subtract, Multiply, Combine }
+
+/// What a strip does outside its bounds (`eNlaStrip_Extrapolate_Mode`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum NlaExtend { Hold, HoldForward, Nothing }
+
+pub struct NlaStrip {
+    name: str = "",
+    kind: NlaKind = .Clip,
+    /// The action a clip plays: its place in the list given to every function here, -1 for none.
+    action: i32 = -1,
+    slot: i32 = 0,
+    /// What a meta strip holds.
+    strips: Vec<NlaStrip> = [],
+    /// Curves with the path `influence` or `strip_time`, used with the two flags below.
+    curves: Vec<Fcurve> = [],
+    /// Applied on top of every curve of the action.
+    modifiers: Vec<Fmodifier> = [],
+    start: f32 = 0.0,
+    end: f32 = 0.0,
+    action_start: f32 = 0.0,
+    action_end: f32 = 0.0,
+    repeat: f32 = 1.0,
+    scale: f32 = 1.0,
+    blend_in: f32 = 0.0,
+    blend_out: f32 = 0.0,
+    blend: NlaBlend = .Replace,
+    extend: NlaExtend = .Hold,
+    /// Read only with `user_influence` or `user_time`; otherwise worked out from the time.
+    influence: f32 = 0.0,
+    strip_time: f32 = 0.0,
+    user_influence: bool = false,
+    user_time: bool = false,
+    user_time_cyclic: bool = false,
+    /// `NLASTRIP_FLAG_SYNC_LENGTH`: follow the range of the action's keys while tweaking.
+    sync_length: bool = true,
+    auto_blend: bool = false,
+    reverse: bool = false,
+    mute: bool = false,
+    selected: bool = false,
+    /// The time of the strip is the time of the action (`NLASTRIP_FLAG_NO_TIME_MAP`).
+    no_time_map: bool = false,
+}
+
+pub struct NlaTrack {
+    name: str = "NlaTrack",
+    /// In order of time, without overlaps.
+    strips: Vec<NlaStrip> = [],
+    mute: bool = false,
+    /// Only tracks with this play when one has it.
+    solo: bool = false,
+    lock: bool = false,
+    /// Shut off while a strip is tweaked (`NLATRACK_DISABLED`).
+    disabled: bool = false,
+}
+
+/// What a data-block plays: an action, and a stack of tracks under it.
+pub struct NlaData {
+    tracks: Vec<NlaTrack> = [],
+    /// The action being edited, on top of the tracks. While tweaking it is the tweaked strip's.
+    action: i32 = -1,
+    slot: i32 = 0,
+    blend: NlaBlend = .Replace,
+    extend: NlaExtend = .Hold,
+    influence: f32 = 1.0,
+    /// The strip being tweaked, by track and place (`ADT_NLA_EDIT_ON`).
+    tweak: Option<(u64, u64)> = .None,
+    /// The action that waits while a strip is tweaked (`tmpact`).
+    held_action: i32 = -1,
+    held_slot: i32 = 0,
+    /// While tweaking: play the tracks above and the waiting action (`ADT_NLA_EVAL_UPPER_TRACKS`).
+    upper_tracks: bool = false,
+    /// While tweaking: show the action at its own time (`ADT_NLA_EDIT_NOMAP`).
+    tweak_unmapped: bool = false,
+    /// `ADT_NLA_EVAL_OFF`
+    off: bool = false,
+}
+
+/// How Combine joins a property (`NEC_MIX_*`): proportional ones multiply.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum NlaMix { Add, Multiply, Quaternion, AxisAngle }
+
+/// An animated property. `defaults` are what it rests at; Blender takes the property's default,
+/// the unit quaternion for quaternions, zeros for axis and angle, and 1 instead of 0 when it
+/// multiplies. `NlaProperty.new` does the last three.
+pub struct NlaProperty { path: str, defaults: Vec<f32>, mix: NlaMix = .Add }
+
+/// `nlaevalchan_get_default_values`
+pub fn NlaProperty.new(path: str, move defaults: Vec<f32>, mix: NlaMix) -> NlaProperty {
+    let d = move defaults
+    match mix {
+        .Quaternion => d = [1.0, 0.0, 0.0, 0.0],
+        .AxisAngle => d = [0.0, 0.0, 0.0, 0.0],
+        .Multiply => { for i in 0..d.len() { if d[i] == 0.0 { d[i] = 1.0 } } },
+        .Add => {},
+    }
+    NlaProperty { path: path.clone(), defaults: move d, mix }
+}
+
+/// The curves of one slot of one action, and the number each sets, -1 for none.
+priv struct NlaBinding { action: i32, slot: i32, targets: Vec<i32> }
+
+/// Which number every curve sets, worked out once. Make it again when tracks, strips, slots or
+/// curves came, went, or were muted. Values lie one property after another.
+pub struct NlaPlan {
+    properties: Vec<NlaProperty>,
+    /// Where the values of each property begin, and the end.
+    offsets: Vec<u64>,
+    defaults: Vec<f32>,
+    /// The numbers the animation touches at any time: these are written every frame.
+    domain: Vec<bool>,
+    bindings: Vec<NlaBinding>,
+}
+
+/// The paths a document must describe with `NlaProperty` before it makes a plan.
+pub fn NlaData.paths(d: NlaData, actions: [Action]) -> Vec<str> {
+    let r: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let used: Vec<(i32, i32)> = d.used_slots()
+    for u in used {
+        if u.0 < 0 { continue }
+        let .Some(b) = actions[u.0.to_u64()].bag(u.1) else { continue }
+        for f in b.curves { if f.has_value() && seen.insert(f.path.clone()) { r.push(f.path.clone()) } }
+    }
+    r
+}
+/// Each action and slot that can play, once. `animsys_evaluate_nla_domain`
+pub fn NlaData.used_slots(d: NlaData) -> Vec<(i32, i32)> {
+    let r: Vec<(i32, i32)> = []
+    if d.tweak is .None { add_slot(mut r, d.action, d.slot) } else if d.upper_tracks { add_slot(mut r, d.held_action, d.held_slot) }
+    let solo = d.has_solo()
+    for t in d.tracks { if track_enabled(t, solo) { add_strip_slots(mut r, t.strips) } }
+    r
+}
+priv fn add_slot(mut r: Vec<(i32, i32)>, action: i32, slot: i32) {
+    if action < 0 { return }
+    for u in r { if u.0 == action && u.1 == slot { return } }
+    r.push((action, slot))
+}
+priv fn add_strip_slots(mut r: Vec<(i32, i32)>, strips: [NlaStrip]) {
+    for s in strips {
+        add_slot(mut r, s.action, s.slot)
+        add_strip_slots(mut r, s.strips)
+    }
+}
+pub fn NlaData.has_solo(d: NlaData) -> bool {
+    for t in d.tracks { if t.solo { return true } }
+    false
+}
+/// `BKE_nlatrack_is_enabled`
+@inline priv fn track_enabled(t: NlaTrack, solo: bool) -> bool { if solo { t.solo } else { !t.mute } }
+
+pub fn NlaPlan.new(d: NlaData, actions: [Action], move properties: Vec<NlaProperty>) -> NlaPlan {
+    let offsets: Vec<u64> = [0]
+    let defaults: Vec<f32> = []
+    let places: Map<str, u64> = Map.new()
+    for i in 0..properties.len() {
+        places.insert(properties[i].path.clone(), i)
+        for x in properties.view_of()[i].defaults { defaults.push(x) }
+        offsets.push(defaults.len())
+    }
+    let domain: Vec<bool> = Vec.filled(defaults.len(), false)
+    let bindings: Vec<NlaBinding> = []
+    for u in d.used_slots() {
+        let targets: Vec<i32> = []
+        if actions[u.0.to_u64()].bag(u.1) is .Some(b) {
+            for f in b.curves {
+                let t = curve_target(f, places, properties, offsets)
+                targets.push(t)
+                if t < 0 { continue }
+                let p = property_of(offsets, t.to_u64())
+                if properties[p].mix == .Quaternion { for i in 0..4u64 { domain[offsets[p] + i] = true } } else { domain[t.to_u64()] = true }
+            }
+        }
+        bindings.push(NlaBinding { action: u.0, slot: u.1, targets: move targets })
+    }
+    NlaPlan { properties: move properties, offsets: move offsets, defaults: move defaults, domain: move domain, bindings: move bindings }
+}
+priv fn curve_target(f: Fcurve, places: Map<str, u64>, properties: [NlaProperty], offsets: [u64]) -> i32 {
+    if !f.has_value() { return -1 }
+    let known = places.lookup(f.path)
+    let .Some(p) = known else { return -1 }
+    let n = properties[p].defaults.len()
+    if n == 1 { return offsets[p].to_i32() }
+    if f.index < 0 || f.index.to_u64() >= n { return -1 }
+    offsets[p].to_i32() + f.index
+}
+priv fn property_of(offsets: [u64], at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = offsets.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if offsets[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+/// Where the values of a property begin.
+pub fn NlaPlan.offset(p: NlaPlan, path: str) -> Option<u64> {
+    for i in 0..p.properties.len() { if p.properties[i].path == path { return .Some(p.offsets[i]) } }
+    .None
+}
+
+/// The state of the properties after some strips. A value that nothing touched yet holds what lies
+/// below it.
+priv struct NlaSnapshot {
+    values: Vec<f32>,
+    /// By property: something set it.
+    present: Vec<bool>,
+    /// By number: the strip has a curve for it.
+    blend: Vec<bool>,
+    /// By number: the way back still has an answer.
+    remap: Vec<bool>,
+}
+priv fn new_snapshot(p: NlaPlan, base: [f32]) -> NlaSnapshot {
+    let n = base.len()
+    NlaSnapshot { values: [x for x in base], present: Vec.filled(p.properties.len(), false), blend: Vec.filled(n, false), remap: Vec.filled(n, false) }
+}
+
+/// What everything below reads.
+@derive(Copy)
+priv struct NlaWorld { actions: [Action], plan: view NlaPlan }
+
+/// What a strip gives at a time (`NlaEvalStrip`).
+@derive(Copy)
+priv struct NlaPick { at: u64, influence: f32, time: f32 }
+
+@derive(Copy, Eq)
+priv enum NlaMode { Blend, Only, InvertLower }
+
+@inline priv fn is_eqf(a: f32, b: f32) -> bool { absf(a - b) <= FLT_EPSILON }
+
+/// The values at a time, for each number in the plan. Write those in `plan.domain`. False when the
+/// tracks have nothing to say: then the action plays by itself. `animsys_calculate_nla`
+pub fn NlaData.evaluate(d: NlaData, actions: [Action], plan: NlaPlan, time: f32, mut values: Vec<f32>) -> bool {
+    if d.off || d.tracks.is_empty() { return false }
+    let w = NlaWorld { actions, plan }
+    let snap = new_snapshot(plan, plan.defaults)
+    let solo = d.has_solo()
+    let has_strips = false
+    for i in 0..d.tracks.len() {
+        let t = d.tracks.view_of()[i]
+        if !d.track_plays(i, solo) { continue }
+        if !t.strips.is_empty() { has_strips = true }
+        if d.tweaked_track() is .Some(k) && k == i {
+            let one: [NlaStrip; 1] = [d.tweak_strip(actions, false)]
+            play_strips(w, one, time, .Blend, mut snap)
+        } else {
+            play_strips(w, t.strips, time, .Blend, mut snap)
+        }
+    }
+    if d.action >= 0 && !has_strips && !solo && d.tweak is .None { return false }
+    let top: [NlaStrip; 1] = [d.action_strip(actions, false)]
+    play_strips(w, top, time, .Blend, mut snap)
+    std.mem.swap(mut values, mut snap.values)
+    true
+}
+/// `is_nlatrack_evaluatable`
+priv fn NlaData.track_plays(d: NlaData, i: u64, solo: bool) -> bool {
+    let tweaked = false
+    if d.tweak is .Some(t) && t.0 == i { tweaked = true }
+    if d.tracks[i].disabled && !tweaked { return false }
+    track_enabled(d.tracks.view_of()[i], solo)
+}
+/// `nlatrack_find_tweaked`: the first one that is shut off.
+priv fn NlaData.tweaked_track(d: NlaData) -> Option<u64> {
+    for i in 0..d.tracks.len() { if d.tracks[i].disabled { return .Some(i) } }
+    .None
+}
+
+/// `animsys_create_tweak_strip`
+priv fn NlaData.tweak_strip(d: NlaData, actions: [Action], keying: bool) -> NlaStrip {
+    let .Some(t) = d.tweak else { return NlaStrip { mute: true } }
+    let s = d.tracks[t.0].strips[t.1].clone()
+    let user_time = s.user_time
+    if s.sync_length { s.sync_to_action(actions) }
+    if d.tweak_unmapped || user_time {
+        s.extend = .Hold
+        s.no_time_map = true
+    }
+    if keying { s.extend = .Hold }
+    s
+}
+/// `animsys_create_action_track_strip`: the action on top, as a strip.
+priv fn NlaData.action_strip(d: NlaData, actions: [Action], keying: bool) -> NlaStrip {
+    let tweaking = d.tweak is .Some(_)
+    let action = if tweaking { d.held_action } else { d.action }
+    let range: [f32; 2] = if action >= 0 { actions[action.to_u64()].key_range(true) } else { [0.0, 0.0] }
+    if range[1] <= range[0] { range[1] = range[0] + 1.0 }
+    let plays = action >= 0 && !d.has_solo() && (!tweaking || d.upper_tracks)
+    NlaStrip {
+        action, slot: if tweaking { d.held_slot } else { d.slot },
+        action_start: range[0], action_end: range[1], start: range[0], end: range[1],
+        blend: d.blend, extend: if keying { .Hold } else { d.extend }, influence: d.influence,
+        user_influence: true, no_time_map: true, mute: !plays, sync_length: false,
+    }
+}
+
+priv fn play_strips(w: NlaWorld, strips: [NlaStrip], time: f32, mode: NlaMode, mut snap: NlaSnapshot) {
+    if pick_strip(strips, time) is .Some(p) { play_strip(w, strips, p, [], mode, false, mut snap) }
+}
+
+/// The strip that counts at a time, if any. `nlastrips_ctime_get_strip`
+priv fn pick_strip(strips: [NlaStrip], time: f32) -> Option<NlaPick> {
+    let chosen: Option<u64> = .None
+    let at = time
+    for i in 0..strips.len() {
+        let s = strips[i..i + 1]
+        let inside = s[0].start <= time && time <= s[0].end
+        if s[0].no_time_map {
+            match s[0].extend {
+                .Hold => inside = true,
+                .HoldForward => inside = time >= s[0].start,
+                .Nothing => {},
+            }
+        }
+        if inside {
+            chosen = .Some(i)
+            break
+        }
+        if time < s[0].start {
+            if i == 0 {
+                if s[0].extend == .Hold { chosen = .Some(0) }
+                at = s[0].start
+            } else if strips[i - 1].extend != .Nothing {
+                chosen = .Some(i - 1)
+                at = strips[i - 1].end
+            }
+            break
+        }
+        if time > s[0].end && i + 1 == strips.len() {
+            if s[0].extend != .Nothing { chosen = .Some(i) }
+            at = s[0].end
+        }
+    }
+    let .Some(i) = chosen else { return .None }
+    if strips[i].mute { return .None }
+    let c = strip_controls(strips[i..i + 1], at)
+    if c.0 <= 0.0 { return .None }
+    if strips[i].kind == .Clip && strips[i].action < 0 { return .None }
+    if strips[i].kind == .Transition && (i == 0 || i + 1 == strips.len()) { return .None }
+    .Some(NlaPick { at: i, influence: c.0, time: c.1 })
+}
+
+/// The influence and the time inside the strip. `nlastrip_evaluate_controls`
+priv fn strip_controls(one: [NlaStrip], time: f32) -> (f32, f32) {
+    let influence = one[0].influence
+    let inner = one[0].strip_time
+    for f in one[0].curves {
+        if !f.has_value() { continue }
+        if f.path == "influence" { influence = clampf(f.evaluate(time), 0.0, 1.0) }
+        if f.path == "strip_time" { inner = f.evaluate(time) }
+    }
+    if !one[0].user_influence { influence = one[0].influence_at(time) }
+    if one[0].no_time_map { return (influence, time) }
+    if !one[0].user_time { return (influence, one[0].to_strip_time(time, .Evaluate)) }
+    if one[0].user_time_cyclic { inner = (inner - one[0].action_start) % (one[0].action_end - one[0].action_start) }
+    (influence, inner)
+}
+/// `nlastrip_get_influence`
+pub fn NlaStrip.influence_at(s: NlaStrip, time: f32) -> f32 {
+    let i = absf(s.blend_in)
+    let o = absf(s.blend_out)
+    if !is_eqf(i, 0.0) && time <= s.start + i { return absf(time - s.start) / i }
+    if !is_eqf(o, 0.0) && time >= s.end - o { return absf(s.end - time) / o }
+    1.0
+}
+
+/// `eNlaTime_ConvertModes`
+@derive(Copy, Eq, Show)
+pub enum NlaTime {
+    /// Scene time to the time a strip plays, with repeats.
+    Evaluate,
+    /// Scene time to action time, for editing keys.
+    Unmap,
+    /// Action time to scene time.
+    Map,
+}
+
+/// `nlastrip_get_frame`
+pub fn NlaStrip.to_strip_time(s: NlaStrip, time: f32, mode: NlaTime) -> f32 {
+    if s.kind == .Transition || s.kind == .Meta {
+        let length = s.end - s.start
+        if s.reverse { return if mode == .Map { s.end - length * time } else { (s.end - time) / length } }
+        return if mode == .Map { length * time + s.start } else { (time - s.start) / length }
+    }
+    let repeat = if is_eqf(s.repeat, 0.0) { 1.0 } else { s.repeat }
+    let scale = if is_eqf(s.scale, 0.0) { 1.0 } else { absf(s.scale) }
+    let length = s.action_length()
+    let at_end = is_eqf(time, s.end) && is_eqf(repeat, std.f32.floor(repeat))
+    match mode {
+        .Map => if s.reverse { s.end - scale * (time - s.action_start) } else { s.start + scale * (time - s.action_start) },
+        .Unmap => if s.reverse { (s.end + (s.action_start * scale - time)) / scale } else { s.action_start + (time - s.start) / scale },
+        .Evaluate => {
+            if at_end { return if s.reverse { s.action_start } else { s.action_end } }
+            let within = (time - s.start) % (length * scale) / scale
+            if s.reverse { s.action_end - within } else { s.action_start + within }
+        },
+    }
+}
+/// `BKE_nla_clip_length_get_nonzero`
+pub fn NlaStrip.action_length(s: NlaStrip) -> f32 { if s.action_end <= s.action_start { 1.0 } else { s.action_end - s.action_start } }
+
+/// A strip's modifiers stand in front of those of the metas and transitions around it.
+priv struct NlaModifier { m: Fmodifier, at: u64 }
+priv fn join_modifiers(own: [Fmodifier], outer: [NlaModifier]) -> Vec<NlaModifier> {
+    let r: Vec<NlaModifier> = []
+    for i in 0..own.len() { r.push(NlaModifier { m: own[i].clone(), at: i }) }
+    for o in outer { r.push(o.clone()) }
+    r
+}
+
+/// `nlastrip_evaluate`. `strips[p.at]` is the strip; its neighbours matter to a transition, and a
+/// transition next to a transition is left alone.
+priv fn play_strip(w: NlaWorld, strips: [NlaStrip], p: NlaPick, outer: [NlaModifier], mode: NlaMode, beside: bool, mut snap: NlaSnapshot) {
+    let one = strips[p.at..p.at + 1]
+    match one[0].kind {
+        .Clip => {
+            if one[0].action < 0 { return }
+            let mods = join_modifiers(one[0].modifiers, outer)
+            if mode == .Only {
+                read_action(w, mods, one[0].action, one[0].slot, p.time, mut snap)
+                return
+            }
+            let upper = new_snapshot(w.plan, w.plan.defaults)
+            read_action(w, mods, one[0].action, one[0].slot, p.time, mut upper)
+            if mode == .Blend { blend_snapshot(w.plan, mut snap, upper, one[0].blend, p.influence) }
+            else { invert_to_lower(w.plan, mut snap, upper, one[0].blend, p.influence) }
+        },
+        .Meta => {
+            let mods = join_modifiers(one[0].modifiers, outer)
+            let time = p.time * (one[0].end - one[0].start) + one[0].start
+            if pick_strip(one[0].strips, time) is .Some(inner) { play_strip(w, one[0].strips, inner, mods, mode, false, mut snap) }
+        },
+        .Transition => {
+            if beside || p.at == 0 || p.at + 1 >= strips.len() { return }
+            let mods = join_modifiers(one[0].modifiers, outer)
+            let before = strip_controls(strips[p.at - 1..p.at], one[0].start)
+            let after = strip_controls(strips[p.at + 1..p.at + 2], one[0].end)
+            let a = NlaPick { at: p.at - 1, influence: before.0, time: before.1 }
+            let b = NlaPick { at: p.at + 1, influence: after.0, time: after.1 }
+            if one[0].reverse {
+                let t = a
+                a = b
+                b = t
+            }
+            if mode == .Blend {
+                let from = new_snapshot(w.plan, snap.values)
+                play_strip(w, strips, a, mods, .Blend, true, mut from)
+                let to = new_snapshot(w.plan, snap.values)
+                play_strip(w, strips, b, mods, .Blend, true, mut to)
+                for on in mut to.present { on = true }
+                for on in mut to.blend { on = true }
+                blend_snapshot(w.plan, mut from, to, .Replace, p.time)
+                snap.values = move from.values
+                for on in mut snap.present { on = true }
+            } else if mode == .InvertLower {
+                for side in [a, b] {
+                    let only = new_snapshot(w.plan, snap.values)
+                    play_strip(w, strips, side, mods, .Only, true, mut only)
+                    for i in 0..only.blend.len() { if only.blend[i] { snap.remap[i] = false } }
+                }
+            }
+        },
+        .Sound => {},
+    }
+}
+
+/// `nlasnapshot_from_action`
+priv fn read_action(w: NlaWorld, mods: [NlaModifier], action: i32, slot: i32, time: f32, mut snap: NlaSnapshot) {
+    let .Some(bag) = w.actions[action.to_u64()].bag(slot) else { return }
+    let bound: Option<u64> = .None
+    for i in 0..w.plan.bindings.len() { if w.plan.bindings[i].action == action && w.plan.bindings[i].slot == slot { bound = .Some(i) } }
+    let .Some(k) = bound else { return }
+    let t = time
+    for b in 0..mods.len() {
+        let i = mods.len() - 1 - b
+        if !works_at(mods[i].m, mods[i].at, t) { continue }
+        let nt = t
+        match mods[i].m.kind {
+            .Limits(l) => nt = limits_time(l, t),
+            .Stepped { step, offset, start, end } => nt = stepped_time(step, offset, start, end, t),
+            .Cycles { .. } => {},
+            _ => continue,
+        }
+        let f = modifier_influence(mods[i].m, t)
+        t = f * nt + (1.0 - f) * t
+    }
+    for c in 0..bag.curves.len() {
+        let target = w.plan.bindings[k].targets[c]
+        if target < 0 { continue }
+        let at = target.to_u64()
+        let v = bag.curves[c].evaluate(t)
+        if !bag.curves[c].modifiers_off {
+            for m in mods { if works_at(m.m, m.at, time) { v = modify_value(bag.curves[c], m.m, 0.0, v, time) } }
+        }
+        let p = property_of(w.plan.offsets, at)
+        snap.values[at] = v
+        snap.present[p] = true
+        if w.plan.properties[p].mix == .Quaternion { for i in 0..4u64 { snap.blend[w.plan.offsets[p] + i] = true } } else { snap.blend[at] = true }
+    }
+}
+
+priv fn qt_at(v: [f32], at: u64) -> [f32; 4] { [v[at], v[at + 1], v[at + 2], v[at + 3]] }
+priv fn set_qt(mut v: Vec<f32>, at: u64, q: [f32; 4]) { for i in 0..4u64 { v[at + i] = q[i] } }
+
+/// Puts a strip on top of what is there. `nlasnapshot_blend`
+priv fn blend_snapshot(plan: NlaPlan, mut lower: NlaSnapshot, upper: NlaSnapshot, blend: NlaBlend, influence: f32) {
+    for p in 0..plan.properties.len() {
+        if !upper.present[p] { continue }
+        lower.present[p] = true
+        if is_eqf(influence, 0.0) { continue }
+        let from = plan.offsets[p]
+        let mix = plan.properties[p].mix
+        if blend == .Combine && mix == .Quaternion {
+            if !upper.blend[from] { continue }
+            let s = pow_qt(unit_qt(qt_at(upper.values, from)), influence)
+            set_qt(mut lower.values, from, mul_qt(unit_qt(qt_at(lower.values, from)), s))
+            continue
+        }
+        for i in from..plan.offsets[p + 1] {
+            if !upper.blend[i] { continue }
+            lower.values[i] = if blend == .Combine { combine_value(mix, plan.defaults[i], lower.values[i], upper.values[i], influence) }
+                else { blend_value(blend, lower.values[i], upper.values[i], influence) }
+        }
+    }
+}
+/// `nla_blend_value`
+priv fn blend_value(blend: NlaBlend, lower: f32, strip: f32, influence: f32) -> f32 {
+    match blend {
+        .Add => lower + strip * influence,
+        .Subtract => lower - strip * influence,
+        .Multiply => influence * (lower * strip) + (1.0 - influence) * lower,
+        .Replace | .Combine => lower * (1.0 - influence) + strip * influence,
+    }
+}
+/// `nla_combine_value`
+priv fn combine_value(mix: NlaMix, base: f32, lower: f32, strip: f32, influence: f32) -> f32 {
+    if mix != .Multiply { return lower + (strip - base) * influence }
+    lower * std.f32.pow(strip / (if is_eqf(base, 0.0) { 1.0 } else { base }), influence)
+}
+
+/// Takes a strip off again: `snap` is what lies over it, and becomes what must lie under it.
+/// `nlasnapshot_blend_get_inverted_lower_snapshot`
+priv fn invert_to_lower(plan: NlaPlan, mut snap: NlaSnapshot, upper: NlaSnapshot, blend: NlaBlend, influence: f32) {
+    for p in 0..plan.properties.len() {
+        if !snap.present[p] { continue }
+        let from = plan.offsets[p]
+        let mix = plan.properties[p].mix
+        if blend == .Combine && mix == .Quaternion {
+            if !(snap.remap[from] && snap.remap[from + 1] && snap.remap[from + 2] && snap.remap[from + 3]) {
+                for i in 0..4u64 { snap.remap[from + i] = false }
+                continue
+            }
+            if !upper.present[p] || is_eqf(influence, 0.0) || !upper.blend[from] { continue }
+            let s = conj_qt(pow_qt(unit_qt(qt_at(upper.values, from)), influence))
+            set_qt(mut snap.values, from, mul_qt(unit_qt(qt_at(snap.values, from)), s))
+            continue
+        }
+        if !upper.present[p] || is_eqf(influence, 0.0) { continue }
+        for i in from..plan.offsets[p + 1] {
+            if !snap.remap[i] || !upper.blend[i] { continue }
+            let r = if blend == .Combine { uncombine_lower(mix, plan.defaults[i], upper.values[i], snap.values[i], influence) }
+                else { unblend_lower(blend, upper.values[i], snap.values[i], influence) }
+            if r is .Some(v) { snap.values[i] = v } else { snap.remap[i] = false }
+        }
+    }
+}
+/// `nla_blend_get_inverted_lower_value`
+priv fn unblend_lower(blend: NlaBlend, strip: f32, blended: f32, influence: f32) -> Option<f32> {
+    match blend {
+        .Add => .Some(blended - strip * influence),
+        .Subtract => .Some(blended + strip * influence),
+        .Multiply => {
+            let d = influence * strip + (1.0 - influence)
+            if !is_eqf(d, 0.0) { return .Some(blended / d) }
+            if is_eqf(blended, 0.0) { .Some(1.0) } else { .None }
+        },
+        .Replace | .Combine => if is_eqf(influence, 1.0) { .None } else { .Some((blended - strip * influence) / (1.0 - influence)) },
+    }
+}
+/// `nla_combine_get_inverted_lower_value`
+priv fn uncombine_lower(mix: NlaMix, base: f32, strip: f32, blended: f32, influence: f32) -> Option<f32> {
+    if mix != .Multiply { return .Some(blended - (strip - base) * influence) }
+    if is_eqf(strip, 0.0) { return if is_eqf(blended, 0.0) { .Some(1.0) } else { .None } }
+    .Some(blended / std.f32.pow(strip / (if is_eqf(base, 0.0) { 1.0 } else { base }), influence))
+}
+/// `nla_blend_get_inverted_strip_value`
+priv fn unblend_strip(blend: NlaBlend, lower: f32, blended: f32, influence: f32) -> Option<f32> {
+    match blend {
+        .Add => .Some((blended - lower) / influence),
+        .Subtract => .Some((lower - blended) / influence),
+        .Multiply => {
+            if !is_eqf(lower, 0.0) { return .Some((blended - lower) / (influence * lower) + 1.0) }
+            if is_eqf(blended, 0.0) { .Some(1.0) } else { .None }
+        },
+        .Replace | .Combine => .Some((blended - lower * (1.0 - influence)) / influence),
+    }
+}
+/// `nla_combine_get_inverted_strip_value`
+priv fn uncombine_strip(mix: NlaMix, base_in: f32, lower: f32, blended: f32, influence: f32) -> Option<f32> {
+    if mix != .Multiply { return .Some(base_in + (blended - lower) / influence) }
+    let base = if is_eqf(base_in, 0.0) { 1.0 } else { base_in }
+    if is_eqf(lower, 0.0) { return if is_eqf(blended, 0.0) { .Some(base) } else { .None } }
+    .Some(base * std.f32.pow(blended / lower, 1.0 / influence))
+}
+
+/// Which values of a property can be keyed, and whether all four of a quaternion must be.
+pub struct NlaKeying { mask: Vec<bool>, all: bool }
+
+/// Turns the values a property should show into the values the keys of the edited action need.
+/// `property` is its place in the plan, `index` one value of it or -1 for all.
+/// `BKE_animsys_get_nla_keyframing_context` and `BKE_animsys_nla_remap_keyframe_values`
+pub fn NlaData.key_values(d: NlaData, actions: [Action], plan: NlaPlan, time: f32, property: u64, index: i32, mut values: [f32]) -> NlaKeying {
+    let n = values.len()
+    let wanted: Vec<bool> = [index < 0 || index.to_u64() == i for i in 0..n]
+    let plain = NlaKeying { mask: wanted.clone(), all: false }
+    let nothing = NlaKeying { mask: Vec.filled(n, false), all: false }
+    if d.off || d.action < 0 || d.tracks.is_empty() { return move plain }
+    let tweaking = d.tweak is .Some(_)
+    if !tweaking && d.blend == .Replace && d.influence == 1.0 && !d.upper_tracks { return move plain }
+    let solo = d.has_solo()
+    if solo {
+        let allowed = false
+        if d.tweak is .Some(t) && d.tracks[t.0].solo { allowed = true }
+        if !allowed { return move nothing }
+    }
+    let w = NlaWorld { actions, plan }
+    let split = d.tweaked_track() ?? d.tracks.len()
+    let has_strips = false
+    for i in 0..d.tracks.len() { if i != split && d.track_plays(i, solo) && !d.tracks[i].strips.is_empty() { has_strips = true } }
+    if !has_strips && !solo && !tweaking { return move plain }
+    let one: [NlaStrip; 1] = [if tweaking { d.tweak_strip(actions, true) } else { d.action_strip(actions, true) }]
+    let .Some(own) = pick_strip(one, time) else { return move nothing }
+    let blend = one[0].blend
+
+    let above: Vec<u64> = []
+    for i in split + 1..std.num.max(d.tracks.len(), split + 1) { if d.track_plays(i, solo) && pick_strip(d.tracks.view_of()[i].strips, time) is .Some(_) { above.push(i) } }
+    let top: [NlaStrip; 1] = [if tweaking { d.action_strip(actions, false) } else { NlaStrip { mute: true } }]
+    let top_plays = pick_strip(top, time) is .Some(_)
+    if blend == .Replace && own.influence == 1.0 && above.is_empty() && !top_plays { return move plain }
+    if own.influence <= 0.0 { return move nothing }
+
+    let lower = new_snapshot(plan, plan.defaults)
+    if !(blend == .Replace && is_eqf(own.influence, 1.0)) {
+        for i in 0..split { if d.track_plays(i, solo) { play_strips(w, d.tracks.view_of()[i].strips, time, .Blend, mut lower) } }
+    }
+
+    let from = plan.offsets[property]
+    if plan.offsets[property + 1] - from != n { return move nothing }
+    let snap = new_snapshot(plan, plan.defaults)
+    let quaternion = plan.properties[property].mix == .Quaternion
+    let all = quaternion && (blend == .Combine || blend == .Replace)
+    snap.present[property] = true
+    for i in 0..n {
+        snap.values[from + i] = values[i]
+        snap.remap[from + i] = all || wanted[i]
+    }
+    if top_plays { play_strips(w, top, time, .InvertLower, mut snap) }
+    for b in 0..above.len() { play_strips(w, d.tracks.view_of()[above[above.len() - 1 - b]].strips, time, .InvertLower, mut snap) }
+
+    if blend == .Combine && quaternion {
+        let whole = snap.remap[from] && snap.remap[from + 1] && snap.remap[from + 2] && snap.remap[from + 3]
+        for i in 0..4u64 { snap.remap[from + i] = whole }
+        if whole {
+            let q = mul_qt(conj_qt(unit_qt(qt_at(lower.values, from))), unit_qt(qt_at(snap.values, from)))
+            set_qt(mut snap.values, from, pow_qt(q, 1.0 / own.influence))
+        }
+    } else {
+        for i in from..from + n {
+            if !snap.remap[i] { continue }
+            let r = if blend == .Combine { uncombine_strip(plan.properties[property].mix, plan.defaults[i], lower.values[i], snap.values[i], own.influence) }
+                else { unblend_strip(blend, lower.values[i], snap.values[i], own.influence) }
+            if r is .Some(v) { snap.values[i] = v } else { snap.remap[i] = false }
+        }
+    }
+    let mask: Vec<bool> = [snap.remap[from + i] for i in 0..n]
+    for i in 0..n { if mask[i] { values[i] = snap.values[from + i] } }
+    NlaKeying { mask: move mask, all }
+}
+
+/// Scene time to and from the time of the action while a strip is tweaked.
+/// `BKE_nla_tweakedit_remap`
+pub fn NlaData.remap_time(d: NlaData, time: f32, mode: NlaTime) -> f32 {
+    let .Some(t) = d.tweak else { return time }
+    if d.tweak_unmapped { return time }
+    let s = d.tracks.view_of()[t.0].strips.view_of()[t.1]
+    if s.user_time { time } else { s.to_strip_time(time, mode) }
+}

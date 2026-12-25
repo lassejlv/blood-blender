@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// After FreeType 2.13.3: psaux/psintrp.c, psaux/pshints.c, psaux/psft.c, psaux/psobjs.c
+// Outlines without hinting, which is all that Blender's text objects ask for.
+
+namespace curves.font
+
+/// Many byte strings in one block: string `i` is `starts[i]..starts[i + 1]`.
+pub struct Index { starts: Vec<u64> = [] }
+
+pub fn Index.len(x: Index) -> u64 { if x.starts.is_empty() { 0 } else { x.starts.len() - 1 } }
+
+/// What the glyph programs of one part of a font share. A CID-keyed font has many parts.
+pub struct Private {
+    subrs: Index = Index {},
+    default_width: i64 = 0,
+    nominal_width: i64 = 0,
+    vsindex: u64 = 0,
+    /// The matrix of this part, 1 in 16.16 when it has none, and the size of its em.
+    matrix: [i64; 6] = NO_MATRIX,
+    units: i64 = 1000,
+}
+
+const NO_MATRIX: [i64; 6] = [0x10000, 0, 0, 0x10000, 0, 0]
+
+/// The glyph programs of a Type 1, CFF or CFF2 font.
+pub struct Programs {
+    data: Vec<u8> = [],
+    glyphs: Index = Index {},
+    global_subrs: Index = Index {},
+    parts: Vec<Private> = [],
+    /// The part of each glyph, or empty when there is one.
+    part_of: Vec<u8> = [],
+    /// Glyphs by their code in the standard encoding, for accents made of two glyphs. NO_GLYPH for none.
+    standard: Vec<u32> = [],
+    type1: bool = false,
+    cff2: bool = false,
+    /// The size of the em of the whole font.
+    units: i64 = 1000,
+    /// CFF2: how much each region of the design space counts at this instance, by `vsindex`.
+    blends: Vec<Vec<i64>> = [],
+}
+
+pub const NO_GLYPH: u32 = 0xffff_ffff
+
+/// `CF2_GlyphPath` and `PS_Builder` without hints: collects the outline.
+struct Pen {
+    out: Outline = Outline {},
+    /// The first point of the contour being built.
+    first: u64 = 0,
+    begun: bool = false,
+    pending: bool = true,
+    open: bool = false,
+    start_x: i64 = 0,
+    start_y: i64 = 0,
+    x: i64 = 0,
+    y: i64 = 0,
+    /// The last point as it was put out, in 1/1024 units.
+    dx: i64 = 0,
+    dy: i64 = 0,
+}
+
+/// 16.16 font units to the units of the engine, which draws unhinted glyphs at a scale of 1/64.
+@inline(always)
+priv fn device(v: i64) -> i64 { mul_fix(v, 0x400) }
+
+/// `ps_builder_close_contour`
+priv fn Pen.finish_contour(mut p: Pen) {
+    if !p.begun { return }
+    p.begun = false
+    let n = p.out.x.len()
+    let f = p.first
+    if n > 1 && p.out.x[f] == p.out.x[n - 1] && p.out.y[f] == p.out.y[n - 1] && p.out.tags[n - 1] == TAG_ON {
+        let _ = p.out.x.try_pop()
+        let _ = p.out.y.try_pop()
+        let _ = p.out.tags.try_pop()
+        n -= 1
+    }
+    if n == f { return }
+    if n == f + 1 {
+        let _ = p.out.x.try_pop()
+        let _ = p.out.y.try_pop()
+        let _ = p.out.tags.try_pop()
+        return
+    }
+    p.out.ends.push(n)
+}
+
+@inline(always)
+priv fn Pen.put(mut p: Pen, x: i64, y: i64, tag: u8) { p.out.push(x >> 10, y >> 10, tag) }
+
+priv fn Pen.begin(mut p: Pen) {
+    if p.pending {
+        p.finish_contour()
+        p.dx = device(p.x)
+        p.dy = device(p.y)
+        p.pending = false
+        p.open = true
+    }
+}
+
+priv fn Pen.begin_contour(mut p: Pen) {
+    if p.begun { return }
+    p.begun = true
+    p.first = p.out.x.len()
+    p.put(p.dx, p.dy, TAG_ON)
+}
+
+priv fn Pen.line(mut p: Pen, x: i64, y: i64) {
+    if p.x == x && p.y == y { return }
+    p.begin()
+    p.x = x
+    p.y = y
+    let dx = device(x)
+    let dy = device(y)
+    if dx == p.dx && dy == p.dy { return }
+    p.begin_contour()
+    p.put(dx, dy, TAG_ON)
+    p.dx = dx
+    p.dy = dy
+}
+
+priv fn Pen.curve(mut p: Pen, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64) {
+    p.begin()
+    p.begin_contour()
+    p.put(device(x1), device(y1), TAG_CUBIC)
+    p.put(device(x2), device(y2), TAG_CUBIC)
+    p.dx = device(x3)
+    p.dy = device(y3)
+    p.put(p.dx, p.dy, TAG_ON)
+    p.x = x3
+    p.y = y3
+}
+
+priv fn Pen.close(mut p: Pen) {
+    if p.open {
+        p.line(p.start_x, p.start_y)
+        p.pending = true
+        p.open = false
+    }
+}
+
+priv fn Pen.move_to(mut p: Pen, x: i64, y: i64) {
+    p.close()
+    p.x = x
+    p.y = y
+    p.start_x = x
+    p.start_y = y
+    p.pending = true
+}
+
+/// The state of one glyph program. Numbers are 16.16.
+struct Machine {
+    pen: Pen = Pen {},
+    stack: Vec<i64> = [],
+    x: i64 = 0,
+    y: i64 = 0,
+    width: i64 = 0,
+    have_width: bool = false,
+    stems: u64 = 0,
+    part: u64 = 0,
+    /// Steps left, as a program can call itself in circles that do no harm but never end.
+    steps: u64 = 20_000_000,
+    vsindex: u64 = 0,
+    storage: [i64; 32] = NO_STORAGE,
+    // Type 1
+    bearing_x: i64 = 0,
+    bearing_y: i64 = 0,
+    flex: bool = false,
+    flex_points: u64 = 0,
+    flex_xy: [i64; 6] = [0, 0, 0, 0, 0, 0],
+    /// Results of PostScript procedures that `pop` puts on the stack, and how many are there already.
+    results: Vec<i64> = [],
+    known_results: u64 = 0,
+}
+
+const NO_STORAGE: [i64; 32] = [0; 32]
+const STACK_LIMIT: u64 = 513
+
+/// The outline of a glyph and its advance in font units, before the matrix of the font.
+pub fn Programs.run(p: Programs, glyph: u64) -> (Outline, i64) fails { Error } {
+    if glyph >= p.glyphs.len() { fail .Broken("no such glyph") }
+    let part: u64 = if p.part_of.is_empty() { 0 } else { u8_at(p.part_of, glyph) }
+    if part >= p.parts.len() { fail .Broken("a glyph names a part the font does not have") }
+    let m = Machine { part, width: p.parts[part].default_width << 16, have_width: p.cff2, vsindex: p.parts[part].vsindex }
+    p.glyph_program(mut m, glyph, false)?
+    m.pen.finish_contour()
+    let Machine { pen, width, .. } = move m
+    let Pen { out, .. } = move pen
+    (move out, round_fix(width))
+}
+
+priv fn Programs.glyph_program(p: Programs, mut m: Machine, glyph: u64, accent: bool) fails { Error } {
+    if glyph >= p.glyphs.len() { fail .Broken("no such glyph") }
+    let _ = p.execute(mut m, p.glyphs.starts[glyph], p.glyphs.starts[glyph + 1], 0, accent)?
+}
+
+@inline(always)
+priv fn Machine.pop(mut m: Machine) -> i64 fails { Error } {
+    let n = m.stack.len()
+    if n == 0 { fail .Broken("a glyph program takes a number from an empty stack") }
+    let v = m.stack[n - 1]
+    m.stack.truncate(n - 1)
+    v
+}
+
+@inline(always)
+priv fn Machine.pop_int(mut m: Machine) -> i64 fails { Error } { m.pop()? >> 16 }
+
+@inline(always)
+priv fn Machine.push(mut m: Machine, v: i64) fails { Error } {
+    if m.stack.len() >= STACK_LIMIT { fail .Broken("a glyph program puts too many numbers on the stack") }
+    m.stack.push(v)
+}
+
+/// The number at `i` from the bottom of the stack, 0 when there is none.
+@inline(always)
+priv fn Machine.at(m: Machine, i: u64) -> i64 { if i < m.stack.len() { m.stack[i] } else { 0 } }
+
+/// Keeps a coordinate in 32 bits, as the engine does.
+@inline(always)
+priv fn wrap(v: i64) -> i64 { v.to_i32().to_i64() }
+
+/// The width in front of the first drawing operator, when the stack has `extra` on top of its `need`.
+@inline(always)
+priv fn Machine.take_width(mut m: Machine, p: Programs, extra: bool) {
+    if extra && !m.have_width { m.width = m.at(0) + (p.parts[m.part].nominal_width << 16) }
+    m.have_width = true
+}
+
+priv fn Machine.stem_hints(mut m: Machine, p: Programs) {
+    m.take_width(p, m.stack.len() % 2 == 1)
+    m.stems += m.stack.len() / 2
+    m.stack.clear()
+}
+
+/// `cf2_doFlex`: two curves. `given` says which of the twelve steps are on the stack.
+priv fn Machine.flex_curves(mut m: Machine, given: u32, last_by_direction: bool) {
+    let v: [i64; 14] = [0; 14]
+    v[0] = m.x
+    v[1] = m.y
+    let idx: u64 = 0
+    for i in 0..10u64 {
+        v[i + 2] = v[i]
+        if (given >> i.to_u32()) & 1 == 1 {
+            v[i + 2] = wrap(v[i] + m.at(idx))
+            idx += 1
+        }
+    }
+    // the level flex returns to the height it began at
+    if (given >> 9) & 1 == 0 { v[11] = m.y }
+    if last_by_direction {
+        let last_x = (v[10] - m.x).abs() > (v[11] - m.y).abs()
+        let step = m.at(idx)
+        if last_x {
+            v[12] = wrap(v[10] + step)
+            v[13] = m.y
+        } else {
+            v[12] = m.x
+            v[13] = wrap(v[11] + step)
+        }
+    } else {
+        for i in 10..12u64 {
+            if (given >> i.to_u32()) & 1 == 1 {
+                v[i + 2] = wrap(v[i] + m.at(idx))
+                idx += 1
+            } else {
+                v[i + 2] = if i == 10 { v[i] } else { m.y }
+            }
+        }
+    }
+    m.pen.curve(v[2], v[3], v[4], v[5], v[6], v[7])
+    m.pen.curve(v[8], v[9], v[10], v[11], v[12], v[13])
+    m.x = v[12]
+    m.y = v[13]
+    m.stack.clear()
+}
+
+/// Draws the curve of six numbers relative to each other and moves there.
+@inline(always)
+priv fn Machine.curve_by(mut m: Machine, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) {
+    let x1 = wrap(m.x + a)
+    let y1 = wrap(m.y + b)
+    let x2 = wrap(x1 + c)
+    let y2 = wrap(y1 + d)
+    let x3 = wrap(x2 + e)
+    let y3 = wrap(y2 + f)
+    m.pen.curve(x1, y1, x2, y2, x3, y3)
+    m.x = x3
+    m.y = y3
+}
+
+/// Runs bytes `from..to`. True when the glyph has ended.
+priv fn Programs.execute(p: Programs, mut m: Machine, from: u64, to: u64, depth: u64, accent: bool) -> bool fails { Error } {
+    if depth > 16 { fail .Broken("glyph programs call each other too deeply") }
+    let d: [u8] = p.data
+    if to > d.len() { fail .Broken("a glyph program is cut off") }
+    let at = from
+    loop {
+        if at >= to {
+            if depth > 0 { return false }
+            m.pen.close()
+            return true
+        }
+        let op = d[at]
+        at += 1
+        if m.steps == 0 { fail .Broken("a glyph program never ends") }
+        m.steps -= 1
+        if op >= 32 {
+            if op <= 246 {
+                m.push((op.to_i64() - 139) << 16)?
+            } else if op <= 250 {
+                m.push(((op.to_i64() - 247) * 256 + u8_at(d, at).to_i64() + 108) << 16)?
+                at += 1
+            } else if op <= 254 {
+                m.push((-(op.to_i64() - 251) * 256 - u8_at(d, at).to_i64() - 108) << 16)?
+                at += 1
+            } else {
+                let v = i32_at(d, at)
+                m.push(if p.type1 { v << 16 } else { v })?
+                at += 4
+            }
+            continue
+        }
+        let n = m.stack.len()
+        match op {
+            1 | 3 | 18 | 23 => m.stem_hints(p),
+            19 | 20 => {
+                if !p.type1 {
+                    m.stem_hints(p)
+                    at += (m.stems + 7) / 8
+                }
+                m.stack.clear()
+            },
+            4 | 21 | 22 => {
+                m.take_width(p, n > (if op == 21 { 2 } else { 1 }))
+                if op != 22 { m.y = wrap(m.y + m.pop()?) }
+                if op != 4 { m.x = wrap(m.x + m.pop()?) }
+                if !m.flex { m.pen.move_to(m.x, m.y) }
+                m.stack.clear()
+            },
+            5 => {
+                let i: u64 = 0
+                while i < n {
+                    m.x = wrap(m.x + m.at(i))
+                    m.y = wrap(m.y + m.at(i + 1))
+                    m.pen.line(m.x, m.y)
+                    i += 2
+                }
+                m.stack.clear()
+            },
+            6 | 7 => {
+                let horizontal = op == 6
+                for i in 0..n {
+                    if horizontal { m.x = wrap(m.x + m.stack[i]) } else { m.y = wrap(m.y + m.stack[i]) }
+                    horizontal = !horizontal
+                    m.pen.line(m.x, m.y)
+                }
+                m.stack.clear()
+            },
+            8 | 24 => {
+                let i: u64 = 0
+                while i + 6 <= n {
+                    m.curve_by(m.stack[i], m.stack[i + 1], m.stack[i + 2], m.stack[i + 3], m.stack[i + 4], m.stack[i + 5])
+                    i += 6
+                }
+                if op == 24 {
+                    m.x = wrap(m.x + m.at(i))
+                    m.y = wrap(m.y + m.at(i + 1))
+                    m.pen.line(m.x, m.y)
+                }
+                m.stack.clear()
+            },
+            25 => {
+                let i: u64 = 0
+                while i + 6 < n {
+                    m.x = wrap(m.x + m.at(i))
+                    m.y = wrap(m.y + m.at(i + 1))
+                    m.pen.line(m.x, m.y)
+                    i += 2
+                }
+                while i < n {
+                    m.curve_by(m.at(i), m.at(i + 1), m.at(i + 2), m.at(i + 3), m.at(i + 4), m.at(i + 5))
+                    i += 6
+                }
+                m.stack.clear()
+            },
+            26 | 27 => {
+                let count = n & ~2u64
+                let i = n - count
+                while i < count {
+                    let side: i64 = 0
+                    if (count - i) & 1 == 1 {
+                        side = m.at(i)
+                        i += 1
+                    }
+                    if op == 26 {
+                        m.curve_by(side, m.at(i), m.at(i + 1), m.at(i + 2), 0, m.at(i + 3))
+                    } else {
+                        m.curve_by(m.at(i), side, m.at(i + 1), m.at(i + 2), m.at(i + 3), 0)
+                    }
+                    i += 4
+                }
+                m.stack.clear()
+            },
+            30 | 31 => {
+                let count = n & ~2u64
+                let i = n - count
+                let horizontal = op == 31
+                while i < count {
+                    let five = count - i == 5
+                    let side: i64 = if five { m.at(i + 4) } else { 0 }
+                    if horizontal {
+                        m.curve_by(m.at(i), 0, m.at(i + 1), m.at(i + 2), side, m.at(i + 3))
+                    } else {
+                        m.curve_by(0, m.at(i), m.at(i + 1), m.at(i + 2), m.at(i + 3), side)
+                    }
+                    horizontal = !horizontal
+                    i += if five { 5 } else { 4 }
+                }
+                m.stack.clear()
+            },
+            9 => {
+                if p.type1 {
+                    m.pen.close()
+                    m.have_width = true
+                }
+                m.stack.clear()
+            },
+            10 | 29 => {
+                let i = m.pop_int()?
+                let span = p.subr(m.part, op == 29, i)?
+                if p.execute(mut m, span.0, span.1, depth + 1, accent)? { return true }
+            },
+            11 => {
+                if !p.cff2 {
+                    if depth == 0 { fail .Broken("a glyph program returns to nowhere") }
+                    return false
+                }
+                m.stack.clear()
+            },
+            12 => {
+                let op2 = u8_at(d, at)
+                at += 1
+                if p.escape(mut m, op2, accent)? { return true }
+            },
+            13 => {
+                if p.type1 {
+                    m.width = m.pop()?
+                    let lsb = m.pop()?
+                    m.bearing_x = wrap(m.bearing_x + lsb)
+                    m.have_width = true
+                    m.x = wrap(m.x + lsb)
+                }
+                m.stack.clear()
+            },
+            14 => {
+                if p.cff2 {
+                    m.stack.clear()
+                    continue
+                }
+                m.take_width(p, n == 1 || n == 5)
+                m.pen.close()
+                if !p.type1 && n > 1 {
+                    if accent { fail .Broken("an accent is itself made of two glyphs") }
+                    let achar = m.pop_int()?
+                    let bchar = m.pop_int()?
+                    let ady = m.pop()?
+                    let adx = m.pop()?
+                    let width = m.width
+                    p.component(mut m, achar, adx, ady)?
+                    p.component(mut m, bchar, 0, 0)?
+                    m.width = width
+                }
+                return true
+            },
+            15 => {
+                if p.cff2 { m.vsindex = m.pop_int()?.to_u64() }
+                m.stack.clear()
+            },
+            16 => {
+                if p.cff2 { p.blend(mut m)? } else { m.stack.clear() }
+            },
+            28 => {
+                m.push(i16_at(d, at) << 16)?
+                at += 2
+            },
+            _ => m.stack.clear(),
+        }
+    }
+}
+
+/// The bytes of a subroutine. CFF counts from the middle of the list, so that the numbers stay small.
+priv fn Programs.subr(p: Programs, part: u64, global: bool, i: i64) -> (u64, u64) fails { Error } {
+    let list = if global { p.global_subrs.starts.view_of() } else { p.parts[part].subrs.starts.view_of() }
+    let count = if list.is_empty() { 0 } else { list.len() - 1 }
+    let bias: i64 = if p.type1 { 0 } else if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
+    let at = i + bias
+    if at < 0 || at.to_u64() >= count { fail .Broken("a glyph program calls a part that does not exist") }
+    (list[at.to_u64()], list[at.to_u64() + 1])
+}
+
+/// One of the two glyphs of an accented letter.
+priv fn Programs.component(p: Programs, mut m: Machine, code: i64, x: i64, y: i64) fails { Error } {
+    let glyph = if code >= 0 && code < p.standard.len().to_i64() { p.standard[code.to_u64()] } else { NO_GLYPH }
+    if glyph == NO_GLYPH { fail .Broken("an accented letter is made of a glyph the font does not have") }
+    m.x = x
+    m.y = y
+    m.stack.clear()
+    m.stems = 0
+    m.have_width = false
+    // the engine starts each component with a new path
+    m.pen.pending = true
+    m.pen.open = false
+    m.pen.x = 0
+    m.pen.y = 0
+    m.pen.start_x = 0
+    m.pen.start_y = 0
+    if !p.type1 && !p.part_of.is_empty() { m.part = u8_at(p.part_of, glyph.to_u64()) }
+    p.glyph_program(mut m, glyph.to_u64(), true)?
+}
+
+/// `cf2_doBlend`
+priv fn Programs.blend(p: Programs, mut m: Machine) fails { Error } {
+    let count = m.pop_int()?
+    if m.vsindex >= p.blends.len() { fail .Broken("a glyph varies in a way the font does not describe") }
+    let regions = p.blends[m.vsindex].len()
+    let total = count.to_u64().wrapping_mul(regions + 1)
+    let n = m.stack.len()
+    if count < 0 || count > 513 || total > n { fail .Broken("a glyph program blends numbers it does not have") }
+    let base = n - total
+    let delta = base + count.to_u64()
+    for i in 0..count.to_u64() {
+        let sum = m.stack[base + i]
+        for r in 0..regions {
+            sum = wrap(sum + mul_fix(p.blends[m.vsindex][r], m.stack[delta]))
+            delta += 1
+        }
+        m.stack[base + i] = sum
+    }
+    m.stack.truncate(base + count.to_u64())
+}
+
+/// The operators of two bytes. True when the glyph has ended.
+priv fn Programs.escape(p: Programs, mut m: Machine, op: u64, accent: bool) -> bool fails { Error } {
+    match op {
+        34 => m.flex_curves(0b0101_0101_1101, false),
+        35 => m.flex_curves(0b1111_1111_1111, false),
+        36 => m.flex_curves(0b0111_0101_1111, false),
+        37 => m.flex_curves(0b0011_1111_1111, true),
+        _ => {
+            if p.cff2 {
+                m.stack.clear()
+                return false
+            }
+            if p.type1 && !m.results.is_empty() && op != 17 {
+                // every result has been taken by now
+                m.results.clear()
+                m.stack.clear()
+                return false
+            }
+            if p.type1 && op <= 33 && p.type1_escape(mut m, op, accent)? is .Some(ended) { return ended }
+            m.arithmetic(op)?
+        },
+    }
+    false
+}
+
+priv fn Machine.arithmetic(mut m: Machine, op: u64) fails { Error } {
+    let one: i64 = 0x10000
+    match op {
+        3 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            m.push(if a != 0 && b != 0 { one } else { 0 })?
+        },
+        4 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            m.push(if a != 0 || b != 0 { one } else { 0 })?
+        },
+        5 => {
+            let a = m.pop()?
+            m.push(if a == 0 { one } else { 0 })?
+        },
+        9 => {
+            let a = m.pop()?
+            m.push(a.abs())?
+        },
+        10 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            m.push(wrap(a + b))?
+        },
+        11 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            m.push(wrap(a - b))?
+        },
+        12 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            // Type 1 divides whole numbers above 32000 before they become fractions
+            let large: i64 = 32000 << 16
+            m.push(wrap(if a.abs() > large || b.abs() > large { div_fix(a >> 16, b >> 16) } else { div_fix(a, b) }))?
+        },
+        14 => {
+            let a = m.pop()?
+            m.push(-a)?
+        },
+        15 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            m.push(if a == b { one } else { 0 })?
+        },
+        18 => { let _ = m.pop()? },
+        20 => {
+            let i = m.pop_int()?
+            let v = m.pop()?
+            if i >= 0 && i < 32 { m.storage[i.to_u64()] = v }
+        },
+        21 => {
+            let i = m.pop_int()?
+            if i >= 0 && i < 32 { m.push(m.storage[i.to_u64()])? }
+        },
+        22 => {
+            let v2 = m.pop()?
+            let v1 = m.pop()?
+            let b = m.pop()?
+            let a = m.pop()?
+            m.push(if v1 <= v2 { a } else { b })?
+        },
+        23 => m.push(one)?,
+        24 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            m.push(mul_fix(a, b))?
+        },
+        26 => {
+            let a = m.pop()?
+            let root = if a > 0 { std.f64.floor(std.f64.sqrt(a.to_f64() * 65536.0) + 0.5).to_i64() } else { 0 }
+            m.push(root)?
+        },
+        27 => {
+            let a = m.pop()?
+            m.push(a)?
+            m.push(a)?
+        },
+        28 => {
+            let b = m.pop()?
+            let a = m.pop()?
+            m.push(b)?
+            m.push(a)?
+        },
+        29 => {
+            let i = m.pop_int()?
+            let n = m.stack.len()
+            if n > 0 {
+                let from = if i < 0 { n - 1 } else if i.to_u64() >= n { 0 } else { n - 1 - i.to_u64() }
+                m.push(m.stack[from])?
+            }
+        },
+        30 => {
+            let shift = m.pop_int()?
+            let count = m.pop_int()?
+            let n = m.stack.len().to_i64()
+            if count >= 2 {
+                if count > n { fail .Broken("a glyph program rolls numbers it does not have") }
+                let base = (n - count).to_u64()
+                let part = m.stack.slice(base, n.to_u64())
+                for i in 0..count {
+                    let to = (((i + shift) % count) + count) % count
+                    m.stack[base + to.to_u64()] = part[i.to_u64()]
+                }
+            }
+        },
+        _ => m.stack.clear(),
+    }
+}
+
+/// The operators that only Type 1 has. None: not one of them.
+priv fn Programs.type1_escape(p: Programs, mut m: Machine, op: u64, accent: bool) -> Option<bool> fails { Error } {
+    match op {
+        0 | 1 | 2 => m.stack.clear(),
+        6 => {
+            if accent { fail .Broken("an accent is itself made of two glyphs") }
+            let achar = m.pop_int()?
+            let bchar = m.pop_int()?
+            let ady = m.pop()?
+            let adx = m.pop()?
+            let asb = m.pop()?
+            let bearing = m.bearing_x
+            let width = m.width
+            let own_width = m.have_width
+            p.component(mut m, bchar, 0, 0)?
+            if own_width { m.width = width }
+            width = m.width
+            m.bearing_x = 0
+            m.bearing_y = 0
+            p.component(mut m, achar, wrap(adx + bearing - asb), ady)?
+            m.width = width
+            return .Some(true)
+        },
+        7 => {
+            let _ = m.pop()?
+            m.width = m.pop()?
+            let y = m.pop()?
+            let x = m.pop()?
+            m.bearing_x = wrap(m.bearing_x + x)
+            m.bearing_y = wrap(m.bearing_y + y)
+            m.have_width = true
+            m.x = wrap(m.x + x)
+            m.y = wrap(m.y + y)
+            m.stack.clear()
+        },
+        16 => m.other_subr()?,
+        17 => {
+            if m.known_results > 0 {
+                m.known_results -= 1
+            } else {
+                let .Some(v) = m.results.try_pop() else { fail .Broken("a glyph program takes a result that is not there") }
+                m.push(v)?
+            }
+        },
+        33 => {
+            m.y = m.pop()?
+            m.x = m.pop()?
+            m.flex = false
+            m.stack.clear()
+        },
+        _ => return .None,
+    }
+    .Some(false)
+}
+
+/// `callothersubr`: the PostScript procedures that Type 1 programs rely on.
+priv fn Machine.other_subr(mut m: Machine) fails { Error } {
+    let which = m.pop_int()?
+    let args = m.pop_int()?
+    if args < 0 || args.to_u64() > m.stack.len() { fail .Broken("a glyph program calls a procedure without its numbers") }
+    m.known_results = 0
+    m.results.clear()
+    if which == 0 && args == 3 {
+        if !m.flex || m.flex_points != 7 { fail .Broken("a flat curve ends where none was begun") }
+        m.push(m.x)?
+        m.push(m.y)?
+        m.known_results = 2
+    } else if which == 1 && args == 0 {
+        m.flex = true
+        m.flex_points = 0
+    } else if which == 2 && args == 0 {
+        if !m.flex { fail .Broken("a flat curve goes on where none was begun") }
+        let i = m.flex_points
+        m.flex_points += 1
+        if i > 0 && i < 7 {
+            let k = (if i > 3 { i - 3 } else { i }) * 2
+            m.flex_xy[k - 2] = m.x
+            m.flex_xy[k - 1] = m.y
+            if i % 3 == 0 {
+                let v = m.flex_xy
+                m.pen.curve(v[0], v[1], v[2], v[3], v[4], v[5])
+            }
+        }
+    } else if which == 3 && args == 1 {
+        m.known_results = 1
+    } else if which == 12 || which == 13 {
+        m.stack.clear()
+    } else if which >= 0 && which <= 3 {
+        fail .Broken("a glyph program calls a procedure with the wrong numbers")
+    } else if which >= 14 && which <= 19 {
+        fail .Unsupported("Type 1 fonts with several master designs")
+    } else {
+        // kept for `pop`, the last three only
+        let first = m.stack.len() - args.to_u64()
+        let kept: u64 = std.num.min(args.to_u64(), 3)
+        let n = m.stack.len()
+        for i in n - kept..n { m.results.push(m.stack[i]) }
+        m.stack.truncate(std.num.max(first, n - kept))
+    }
+}

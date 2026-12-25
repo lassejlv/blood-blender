@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender blenkernel/intern/armature.cc, action.cc: armature_blend_write/read_data,
+// BKE_pose_blend_write/read_data, BKE_armature_where_is.
+namespace blend_ops
+
+priv fn bone_tree(f: blendfile.File, at: blendfile.At) -> Vec<blendfile.At> fails { blendfile.BlendError } {
+    let order: Vec<blendfile.At> = []
+    let seen: Set<u64> = Set.new()
+    let stack = f.list(at, "bonebase")?
+    stack.reverse()
+    while stack.try_pop() is .Some(bone) {
+        let address = f.address_of(bone)
+        if seen.contains(address) { fail .Refused("cycle in the bone tree") }
+        seen.insert(address)
+        order.push(bone)
+        let children = f.list(bone, "childbase")?
+        for i in 0..children.len() { stack.push(children[children.len() - 1 - i]) }
+    }
+    order
+}
+
+priv fn linked_bone(f: blendfile.File, at: blendfile.At, path: str) -> str fails { blendfile.BlendError } {
+    if f.follow(at, path)? is .Some(bone) { f.text(bone, "name")? } else { "" }
+}
+
+priv fn read_armature(f: blendfile.File, at: blendfile.At, links: Links) -> core.Armature fails { blendfile.BlendError } {
+    let arm: core.Armature = read_struct(f, at, ARMATURE, links)?
+    let active = f.address(at, "act_bone")?
+    for item in bone_tree(f, at)? {
+        let b: core.Bone = read_struct(f, item, BONE, links)?
+        b.color = read_color(f, item)?
+        b.active = f.address_of(item) == active
+        b.parent = linked_bone(f, item, "parent")?
+        b.bbone_custom_handle_start = linked_bone(f, item, "bbone_prev")?
+        b.bbone_custom_handle_end = linked_bone(f, item, "bbone_next")?
+        let flag = f.int(item, "flag")?
+        b.use_connect = flag & 16 != 0
+        b.head_local = vec3(f.floats(item, "arm_head")?, 0)
+        b.tail_local = vec3(f.floats(item, "arm_tail")?, 0)
+        let matrix = read_one(f, item, Field { id: "matrix_local", at: "arm_mat", how: .Matrix }, links)?
+        core.Rna.rna_write(mut b.matrix_local, [], matrix ?? .None) catch { _ => fail .Refused("invalid rest matrix") }
+        b.select = flag & 1 != 0
+        b.select_head = flag & 2 != 0
+        b.select_tail = flag & 4 != 0
+        arm.bones.push(move b)
+    }
+    let name = f.text(at, "active_collection_name")?
+    arm.active_collection_index = -1
+    let collections = f.list(at, "collections_legacy")?
+    for item in collections {
+        let c: core.BoneCollection = read_struct(f, item, BONE_COLLECTION, links)?
+        if name == c.name { arm.active_collection_index = arm.collections.len().to_i32() }
+        for m in f.list(item, "bones")? {
+            let bone = linked_bone(f, m, "bone")?
+            if !bone.is_empty() { c.bones.push(bone) }
+        }
+        arm.collections.push(move c)
+    }
+    for i in 0..collections.len() {
+        let first = f.int(collections[i], "child_index")?
+        let count = f.int(collections[i], "child_count")?
+        if count == 0 { continue }
+        if first <= i.to_i64() || count < 0 || (first + count).to_u64() > collections.len() { fail .Refused("invalid child bone collection range") }
+        let parent = arm.collections[i].name.clone()
+        for j in first.to_u64()..(first + count).to_u64() { arm.collections[j].parent = parent.clone() }
+    }
+    arm
+}
+
+priv fn read_pose(f: blendfile.File, at: blendfile.At, links: Links, mut left: Vec<str>) -> core.Pose fails { blendfile.BlendError } {
+    let pose: core.Pose = read_struct(f, at, POSE, links)?
+    for item in f.list(at, "chanbase")? {
+        let channel: core.PoseBone = read_struct(f, item, POSE_BONE, links)?
+        channel.color = read_color(f, item)?
+        channel.custom_shape_transform = linked_bone(f, item, "custom_tx")?
+        let flag = f.int(item, "flag")?
+        channel.select_head = flag & 128 != 0
+        channel.select_tail = flag & 256 != 0
+        channel.constraints = read_constraints(f, item, links, mut left)?
+        pose.bones.push(move channel)
+    }
+    pose
+}
+
+priv fn named_items(mut f: blendfile.File, owner: blendfile.At, old: [blendfile.At], names: [str], kind: str) -> Map<str, blendfile.At> fails { blendfile.BlendError } {
+    let had: Map<str, blendfile.At> = Map.new()
+    for item in old { had.insert(f.text(item, "name")?, item) }
+    let out: Map<str, blendfile.At> = Map.new()
+    for name in names {
+        if name.is_empty() || out.contains(name) { fail .Refused("missing or duplicate $kind name") }
+        let item = if had.get_cloned(name) is .Some(prev) { prev } else { f.add_new(owner.block, kind)? }
+        out.insert(name.clone(), item)
+    }
+    out
+}
+
+priv fn bone_numbers(v: math.Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+
+priv fn save_bone_tree(mut f: blendfile.File, at: blendfile.At, arm: core.Armature, links: Links,
+    items: Map<str, blendfile.At>) fails { blendfile.BlendError } {
+    let order: Vec<u64> = []
+    let rest: Vec<anim.Bone> = []
+    let parent: i32 = -1
+    let active: Option<blendfile.At> = .None
+    while parent < order.len().to_i32() {
+        let name = if parent < 0 { "" } else { rest[parent.to_u64()].name.clone() }
+        let children: Vec<blendfile.At> = []
+        for i in 0..arm.bones.len() {
+            let b = arm.bones.view_of()[i]
+            if b.parent != name { continue }
+            let item = items.get_cloned(b.name) ?? at
+            children.push(item)
+            order.push(i)
+            rest.push(anim.Bone { name: b.name.clone(), parent, arm_head: bone_numbers(b.head_local), arm_tail: bone_numbers(b.tail_local), arm_roll: b.roll() })
+            if b.active { active = .Some(item) }
+        }
+        if parent < 0 { f.set_list(at, "bonebase", children)? }
+        else { f.set_list(items.get_cloned(name) ?? at, "childbase", children)? }
+        parent += 1
+    }
+    if order.len() != arm.bones.len() { fail .Refused("unresolved bone parent") }
+    f.point(at, "act_bone", active)?
+    anim.bones_from_edit(mut rest)
+    for i in 0..order.len() {
+        let b = arm.bones.view_of()[order[i]]
+        let item = items.get_cloned(b.name) ?? at
+        write_struct(mut f, item, BONE, b, links)?
+        write_color(mut f, item, b.color)?
+        f.point(item, "parent", items.get_cloned(b.parent))?
+        f.point(item, "bbone_prev", items.get_cloned(b.bbone_custom_handle_start))?
+        f.point(item, "bbone_next", items.get_cloned(b.bbone_custom_handle_end))?
+        let selection: i64 = (if b.select { 1 } else { 0 }) + (if b.select_head { 2 } else { 0 }) + (if b.select_tail { 4 } else { 0 })
+        set_bits(mut f, item, "flag", 7, selection)?
+        let r = rest.view_of()[i]
+        f.set_floats(item, "head", [v.to_f64() for v in r.head])?
+        f.set_floats(item, "tail", [v.to_f64() for v in r.tail])?
+        f.set_float(item, "roll", r.roll.to_f64())?
+        f.set_float(item, "arm_roll", r.arm_roll.to_f64())?
+        f.set_float(item, "length", r.length.to_f64())?
+        let matrix: Vec<f64> = []
+        for axis in r.bone_mat { for v in axis { matrix.push(v.to_f64()) } }
+        f.set_floats(item, "bone_mat", matrix)?
+    }
+}
+
+priv fn write_armature(mut f: blendfile.File, at: blendfile.At, arm: core.Armature, links: Links) fails { blendfile.BlendError } {
+    write_struct(mut f, at, ARMATURE, arm, links)?
+    let prev = bone_tree(f, at)?
+    let bones = named_items(mut f, at, prev, [b.name.clone() for b in arm.bones], "Bone")?
+    save_bone_tree(mut f, at, arm, links, bones)?
+    let old = f.list(at, "collections_legacy")?
+    let collections = named_items(mut f, at, old, [c.name.clone() for c in arm.collections], "BoneCollection")?
+    let order: Vec<u64> = []
+    let ordered: Vec<blendfile.At> = []
+    let parent: i32 = -1
+    let active = ""
+    while parent < order.len().to_i32() {
+        let name = if parent < 0 { "" } else { arm.collections[order[parent.to_u64()]].name.clone() }
+        let first = order.len()
+        for i in 0..arm.collections.len() {
+            let c = arm.collections.view_of()[i]
+            if c.parent != name { continue }
+            let item = collections.get_cloned(c.name) ?? at
+            order.push(i)
+            ordered.push(item)
+            write_struct(mut f, item, BONE_COLLECTION, c, links)?
+            if i.to_i32() == arm.active_collection_index { active = c.name.clone() }
+            let had = f.list(item, "bones")?
+            let members: Vec<blendfile.At> = []
+            for bone in c.bones {
+                let .Some(target) = bones.get_cloned(bone) else { continue }
+                let m = if members.len() < had.len() { had[members.len()] } else { f.add(at.block, "BoneCollectionMember", 1)? }
+                f.point(m, "bone", .Some(target))?
+                members.push(m)
+            }
+            f.set_list(item, "bones", members)?
+        }
+        if parent < 0 { f.set_int(at, "collection_root_count", order.len().to_i64())? }
+        else {
+            let item = ordered[parent.to_u64()]
+            f.set_int(item, "child_index", if first == order.len() { 0 } else { first.to_i64() })?
+            f.set_int(item, "child_count", (order.len() - first).to_i64())?
+        }
+        parent += 1
+    }
+    if order.len() != arm.collections.len() { fail .Refused("unresolved bone collection parent") }
+    f.set_list(at, "collections_legacy", ordered)?
+    f.set_int(at, "collection_array_num", order.len().to_i64())?
+    f.set_text(at, "active_collection_name", active)?
+}
+
+priv fn write_pose(mut f: blendfile.File, owner: blendfile.At, arm: core.Armature, pose: core.Pose, links: Links, mut left: Vec<str>) fails { blendfile.BlendError } {
+    let at = if f.follow(owner, "pose")? is .Some(old) { old } else { f.add_new(owner.block, "bPose")? }
+    f.point(owner, "pose", .Some(at))?
+    write_struct(mut f, at, POSE, pose, links)?
+    let had = f.list(at, "chanbase")?
+    let slots = named_items(mut f, owner, had, [b.name.clone() for b in arm.bones], "bPoseChannel")?
+    let ordered: Vec<blendfile.At> = []
+    for b in arm.bones {
+        let item = slots.get_cloned(b.name) ?? at
+        ordered.push(item)
+        let channel = if pose.index(b.name) is .Some(i) { pose.bones[i].clone() } else { core.PoseBone { name: b.name.clone() } }
+        write_struct(mut f, item, POSE_BONE, channel, links)?
+        write_color(mut f, item, channel.color)?
+        f.point(item, "custom_tx", slots.get_cloned(channel.custom_shape_transform))?
+        let endpoints: i64 = (if channel.select_head { 128 } else { 0 }) + (if channel.select_tail { 256 } else { 0 })
+        set_bits(mut f, item, "flag", 384, endpoints)?
+        f.point(item, "parent", slots.get_cloned(b.parent))?
+        f.point(item, "bbone_prev", slots.get_cloned(b.bbone_custom_handle_start))?
+        f.point(item, "bbone_next", slots.get_cloned(b.bbone_custom_handle_end))?
+        let child = for other in arm.bones { if other.parent == b.name && other.use_connect { break slots.get_cloned(other.name) } } else { .None }
+        f.point(item, "child", child)?
+        write_constraints(mut f, item, channel.constraints, links, mut left)?
+    }
+    f.set_list(at, "chanbase", ordered)?
+}

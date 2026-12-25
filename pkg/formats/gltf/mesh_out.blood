@@ -1,0 +1,769 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/scripts/addons_core/io_scene_gltf2/blender: exp/primitive_extract.py,
+// exp/primitives.py, exp/primitive_attributes.py, exp/accessors.py, exp/attribute_utils.py and
+// com/gltf2_blender_utils.py.
+
+namespace formats.gltf
+
+/// Where a material takes its vertex colour from.
+enum Paint { None, Active, Named(str) }
+
+/// What a material asks of the mesh it is on.
+struct SlotNeeds { material: bool = false, color: Paint = .None, alpha: Paint = .None, opaque: bool = true }
+
+/// How the vertices of a skinned mesh follow the joints.
+struct Binding {
+    /// The joint of each vertex group, or none.
+    joint_of: Vec<u32>
+    joints: u32
+    /// World matrices of the mesh and the armature.
+    world: math.Mat4
+    armature: math.Mat4
+}
+
+struct MorphOut { position: Blob, normal: Option<Blob>, tangent: Option<Blob> }
+
+struct PrimitiveOut {
+    /// Index into the materials of the mesh.
+    slot: u32
+    /// None for triangles.
+    mode: Option<u32> = .None
+    indices: Option<Blob> = .None
+    attributes: Vec<(str, Blob)> = []
+    targets: Vec<MorphOut> = []
+    /// Uses the attributes and targets of the first primitive.
+    shares: bool = false
+}
+
+struct Extract { primitives: Vec<PrimitiveOut> = [], needs_neutral: bool = false, warnings: Vec<str> = [] }
+
+/// Values of one attribute, for every corner or every vertex, already without minus zero.
+struct Column4 {
+    name: str
+    width: u64
+    data: Vec<f32>
+    per_vertex: bool
+    /// Goes to the file as 16 bits.
+    short: bool = false
+    /// All 255 and in 8 bits.
+    full: bool = false
+    /// Slots that do not use this colour and get white.
+    white: Vec<u32> = []
+    /// Morph targets are not among the attributes.
+    hidden: bool = false
+}
+
+@inline(always)
+priv fn plain(x: f32) -> f32 { if x == 0.0 { 0.0 } else { x } }
+
+@inline(always)
+priv fn round4(x: f32) -> f32 { std.f32.round_ties_even(x * 10_000.0) / 10_000.0 }
+
+/// The vertices of one primitive: the vertex and a corner that stands for it.
+struct Welded { verts: Vec<u32>, corners: Vec<u32>, indices: Vec<u32> }
+
+priv fn extract(m: formats.Mesh, needs: [SlotNeeds], binding: Option<Binding>, o: Export) -> Extract {
+    let out = Extract {}
+    let lists = corner_lists(m, o)
+    let columns: Vec<Column4> = []
+    if o.attributes { custom_columns(m, mut columns, mut out) }
+    let locs = positions_out(m.positions, binding, o)
+    let moves: Vec<Vec<math.Vec3>> = []
+    if o.morph { for s in m.shapes { if s.positions.len() == m.positions.len() { moves.push(moved(m, s, binding, locs, o)) } } }
+    if o.normals && m.face_count() > 0 { normal_columns(m, moves.len(), binding, o, mut columns) }
+    let uv_count: u64 = 0
+    if o.texcoords {
+        for a in m.attributes {
+            if a.domain != .Corner { continue }
+            let .Vec2(v) = a.values else { continue }
+            let data: Vec<f32> = Vec.with_capacity(v.len() * 2)
+            for p in v {
+                data.push(plain(p.x))
+                data.push(plain(p.y * -1.0 + 1.0))
+            }
+            columns.push(Column4 { name: "TEXCOORD_$uv_count", width: 2, data, per_vertex: false })
+            uv_count += 1
+        }
+    }
+    // Colours come last, also in the order that sorts the vertices.
+    let slots: Vec<u32> = [l.slot for l in lists]
+    color_columns(m, needs, slots, o, mut columns, mut out)
+    let bones: Option<Bones4> = if binding is .Some(b) { .Some(bones_of(m, b)) } else { .None }
+    if bones is .Some(b) { out.needs_neutral = b.neutral }
+    if o.shared_accessors && !lists.is_empty() {
+        for c in mut columns { if !c.white.is_empty() { whiten(m, lists, mut c) } }
+        let all: Vec<u32> = [i.to_u32() for i in 0..m.corner_verts.len()]
+        let w = weld(m, all, columns, NONE)
+        for l in lists {
+            if l.corners.is_empty() { continue }
+            let p = PrimitiveOut { slot: l.slot }
+            p.indices = .Some(index_blob([w.indices[c.to_u64()] for c in l.corners]))
+            if out.primitives.is_empty() { fill(mut p, m, w.verts, w.corners, columns, NONE, locs, moves, bones, o, mut out.warnings) } else { p.shares = true }
+            out.primitives.push(move p)
+        }
+    } else {
+        for l in lists {
+            let w = weld(m, l.corners, columns, l.slot)
+            if w.verts.is_empty() { continue }
+            let p = PrimitiveOut { slot: l.slot }
+            p.indices = .Some(index_blob(w.indices))
+            fill(mut p, m, w.verts, w.corners, columns, l.slot, locs, moves, bones, o, mut out.warnings)
+            out.primitives.push(move p)
+        }
+    }
+    if o.loose_edges { loose_edges(m, columns, locs, moves, bones, o, mut out) }
+    if o.loose_points { loose_points(m, columns, locs, moves, bones, o, mut out) }
+    out
+}
+
+struct CornerList { slot: u32, corners: Vec<u32> }
+
+/// The corners of the triangles of each material, materials in order of their number.
+priv fn corner_lists(m: formats.Mesh, o: Export) -> Vec<CornerList> {
+    let out: Vec<CornerList> = []
+    if m.face_count() == 0 { return out }
+    let triangles = m.corner_triangles()
+    if o.materials == .None || m.material_index.is_empty() {
+        let corners: Vec<u32> = Vec.with_capacity(triangles.len() * 3)
+        for t in triangles { for c in t { corners.push(c) } }
+        out.push(CornerList { slot: if o.materials == .None { NONE } else { 0 }, corners })
+        return out
+    }
+    let used = std.Set<u32>.new()
+    let slots: Vec<u32> = []
+    let last = NONE
+    for i in m.material_index {
+        if i != last && used.insert(i) { slots.push(i) }
+        last = i
+    }
+    slots.sort()
+    let place: Map<u32, u64> = Map.new()
+    for s in slots {
+        place.insert(s, out.len())
+        out.push(CornerList { slot: s, corners: [] })
+    }
+    let at: u64 = 0
+    for f in 0..m.face_count() {
+        let n = m.face_size(f)
+        if n < 3 { continue }
+        let k = place.get(m.material_index[f]) ?? 0
+        for t in at..at + n - 2 { for c in triangles[t] { out[k].corners.push(c) } }
+        at += n - 2
+    }
+    out
+}
+
+/// `apply_mat_to_all`: in f64, as numpy does with a matrix of Python numbers.
+@inline(always)
+priv fn moved_by(m: math.Mat4, v: math.Vec3) -> math.Vec3 {
+    let x = v.x.to_f64()
+    let y = v.y.to_f64()
+    let z = v.z.to_f64()
+    math.Vec3 {
+        x: (x * m.x_axis.x.to_f64() + y * m.y_axis.x.to_f64() + z * m.z_axis.x.to_f64() + m.w_axis.x.to_f64()).to_f32()
+        y: (x * m.x_axis.y.to_f64() + y * m.y_axis.y.to_f64() + z * m.z_axis.y.to_f64() + m.w_axis.y.to_f64()).to_f32()
+        z: (x * m.x_axis.z.to_f64() + y * m.y_axis.z.to_f64() + z * m.z_axis.z.to_f64() + m.w_axis.z.to_f64()).to_f32()
+    }
+}
+
+/// Skinned vertices are written where they are in the world, the others in the space of their object.
+priv fn positions_out(positions: [math.Vec3], binding: Option<Binding>, o: Export) -> Vec<math.Vec3> {
+    if binding is .Some(b) { return [yup_place(moved_by(b.world, p), o.yup) for p in positions] }
+    [yup_place(p, o.yup) for p in positions]
+}
+
+priv fn moved(m: formats.Mesh, s: formats.Shape, binding: Option<Binding>, locs: [math.Vec3], o: Export) -> Vec<math.Vec3> {
+    let to = positions_out(s.positions, binding, o)
+    for i in 0..to.len() {
+        let d = formats.vsub(to[i], locs[i])
+        to[i] = math.Vec3 { x: known(d.x), y: known(d.y), z: known(d.z) }
+    }
+    to
+}
+
+/// `nan_to_num`.
+priv fn known(x: f32) -> f32 { if x.is_nan() { 0.0 } else if x.is_finite() { x } else if x > 0.0 { std.f32.MAX } else { -std.f32.MAX } }
+
+priv fn unit_or_same(v: math.Vec3) -> math.Vec3 {
+    let l = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+    if l == 0.0 { v } else { math.Vec3 { x: v.x / l, y: v.y / l, z: v.z / l } }
+}
+
+/// How normals turn when vertices are written in the world: through the space of the armature.
+priv fn normal_turn(b: Binding) -> math.Mat4 {
+    let own = at4(inverted(b.armature), b.world)
+    own.w_axis = math.Vec4.new(0.0, 0.0, 0.0, 1.0)
+    let back = math.Mat4.transpose(inverted(own))
+    let arm = b.armature
+    arm.w_axis = math.Vec4.new(0.0, 0.0, 0.0, 1.0)
+    at4(arm, back)
+}
+
+priv fn normals_out(n: [math.Vec3], turn: Option<math.Mat4>, base: bool) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity(n.len())
+    for x in n {
+        let v = math.Vec3 { x: round4(x.x), y: round4(x.y), z: round4(x.z) }
+        if base { v = unit_or_same(v) }
+        if turn is .Some(t) { v = unit_or_same(moved_by(t, v)) }
+        if v.x == 0.0 && v.y == 0.0 && v.z == 0.0 { v.z = 1.0 }
+        out.push(v)
+    }
+    out
+}
+
+priv fn put3(mut data: Vec<f32>, v: math.Vec3, yup: bool) {
+    let w = yup_place(v, yup)
+    data.push(plain(w.x))
+    data.push(plain(w.y))
+    data.push(plain(w.z))
+}
+
+priv fn normal_columns(m: formats.Mesh, shapes: u64, binding: Option<Binding>, o: Export, mut columns: Vec<Column4>) {
+    let turn: Option<math.Mat4> = if binding is .Some(b) { .Some(normal_turn(b)) } else { .None }
+    let morphs = shapes > 0 && o.morph_normals
+    let normals = normals_out(if morphs { m.moved_normals(m.positions) } else { m.normals() }, turn, true)
+    let data: Vec<f32> = Vec.with_capacity(normals.len() * 3)
+    for n in normals { put3(mut data, n, o.yup) }
+    // A smooth mesh has one normal for each vertex, which cannot split it.
+    columns.push(Column4 { name: "NORMAL", width: 3, data, per_vertex: false })
+    if !morphs { return }
+    let k: u64 = 0
+    for s in m.shapes {
+        if s.positions.len() != m.positions.len() { continue }
+        let there = normals_out(m.moved_normals(s.positions), turn, false)
+        let delta: Vec<f32> = Vec.with_capacity(there.len() * 3)
+        for i in 0..there.len() { put3(mut delta, formats.vsub(there[i], normals[i]), o.yup) }
+        columns.push(Column4 { name: "MORPH_NORMAL_$k", width: 3, data: delta, per_vertex: false, hidden: true })
+        k += 1
+    }
+}
+
+priv fn column_values(c: formats.Column) -> Option<(u64, Vec<f32>, bool)> {
+    let out: Vec<f32> = []
+    let width: u64 = 1
+    let short = false
+    match c {
+        .Float(v) => for x in v { out.push(plain(x)) },
+        .Vec2(v) => {
+            width = 2
+            for x in v {
+                out.push(plain(x.x))
+                out.push(plain(x.y))
+            }
+        },
+        .Vec3(v) => {
+            width = 3
+            for x in v {
+                out.push(plain(x.x))
+                out.push(plain(x.y))
+                out.push(plain(x.z))
+            }
+        },
+        .Color(v) => {
+            width = 4
+            for x in v { put4(mut out, x) }
+        },
+        .ByteColor(v) => {
+            width = 4
+            short = true
+            for x in v { put4(mut out, formats.linear_color(x)) }
+        },
+        .Quat(v) => {
+            width = 4
+            for x in v { put4(mut out, math.Vec4.new(x.w, x.x, x.y, x.z)) }
+        },
+        .Int(v) => for x in v { out.push(x.to_f32()) },
+        .Int8(v) => for x in v { out.push(x.to_f32()) },
+        .Bool(v) => for x in v { out.push(if x { 1.0 } else { 0.0 }) },
+        .Int2(_) => return .None,
+    }
+    .Some((width, out, short))
+}
+
+priv fn put4(mut out: Vec<f32>, x: math.Vec4) {
+    out.push(plain(x.x))
+    out.push(plain(x.y))
+    out.push(plain(x.z))
+    out.push(plain(x.w))
+}
+
+/// Attributes whose name starts with an underscore.
+priv fn custom_columns(m: formats.Mesh, mut columns: Vec<Column4>, mut out: Extract) {
+    for a in m.attributes {
+        if a.domain == .Edge || !(a.name.starts_with("_") || a.name.starts_with("KHR_")) { continue }
+        let .Some((width, data, short)) = column_values(a.values) else { continue }
+        let name = std.text.upper(a.name)
+        let taken = false
+        for c in columns { if c.name == name { taken = true } }
+        if taken {
+            out.warnings.push("two attributes of mesh ${m.name} are called $name, one is left out")
+            continue
+        }
+        if a.domain == .Face {
+            let wide: Vec<f32> = Vec.with_capacity(m.corner_verts.len() * width)
+            for f in 0..m.face_count() { for _ in 0..m.face_size(f) { for k in 0..width { wide.push(data[f * width + k]) } } }
+            columns.push(Column4 { name, width, data: wide, per_vertex: false, short })
+        } else { columns.push(Column4 { name, width, data, per_vertex: a.domain == .Point, short }) }
+    }
+}
+
+priv fn is_color(a: formats.Attribute) -> bool {
+    if a.domain != .Point && a.domain != .Corner { return false }
+    match a.values { .Color(_) | .ByteColor(_) => true, _ => false }
+}
+
+priv fn find_color(m: formats.Mesh, name: str) -> Option<u64> {
+    if m.attribute(name) is .Some(i) && is_color(m.attributes[i]) { return .Some(i) }
+    .None
+}
+
+priv fn paint_name(m: formats.Mesh, p: Paint) -> Option<str> {
+    match p {
+        .None => .None,
+        .Active => if find_color(m, m.active_color) is .Some(_) { .Some(m.active_color.clone()) } else { .None },
+        .Named(n) => .Some(n.clone()),
+    }
+}
+
+struct Wanted { color: str, alpha: Option<str>, full: bool, users: Vec<u32> }
+
+/// `manage_VC` and `manage_material_info`: which colours are written, in which order, for which slots.
+priv fn wanted_colors(m: formats.Mesh, needs: [SlotNeeds], slots: [u32], o: Export, mut out: Extract) -> Vec<Wanted> {
+    let list: Vec<Wanted> = []
+    if o.vertex_colors == .None { return list }
+    let in_use: Option<str> = .None
+    let warned = false
+    let any_material = false
+    for s in slots {
+        let need = needs_of(needs, s, o)
+        if need.material { any_material = true }
+        let color: Option<str> = .None
+        let alpha: Option<str> = .None
+        let with_alpha = true
+        let asks = !(need.color is .None) || !(need.alpha is .None)
+        if asks && need.color is .None { continue }
+        if o.vertex_colors == .Active && (asks || need.material) {
+            color = paint_name(m, .Active)
+            alpha = paint_name(m, .Active)
+        } else if o.vertex_colors == .Name && (asks || need.material) {
+            if find_color(m, o.vertex_color_name) is .Some(_) {
+                color = .Some(o.vertex_color_name.clone())
+                alpha = .Some(o.vertex_color_name.clone())
+            }
+        } else if asks {
+            color = paint_name(m, need.color)
+            alpha = paint_name(m, need.alpha)
+            with_alpha = !need.opaque
+        }
+        let .Some(name) = color else { continue }
+        let key = "$name${alpha ?? ""}"
+        if in_use is .Some(k) && k != key {
+            if !warned { out.warnings.push("materials of mesh ${m.name} use different vertex colours, only the first is written for them") }
+            warned = true
+            in_use = .Some(key)
+        } else if in_use is .None {
+            in_use = .Some(key)
+            list.push(Wanted { color: name, alpha: if with_alpha { alpha } else { .None }, full: false, users: [s] })
+        } else {
+            let last = list.len() - 1
+            list[last].users.push(s)
+        }
+    }
+    if !o.all_vertex_colors || (!any_material && !o.active_vertex_color_without_material) { return list }
+    let any = false
+    for a in m.attributes { if is_color(a) { any = true } }
+    if any_material && list.is_empty() && any { list.push(Wanted { color: "", alpha: .None, full: true, users: [s for s in slots] }) }
+    for a in m.attributes {
+        if !is_color(a) { continue }
+        let known = false
+        for w in list { if !w.full && w.color == a.name { known = true } }
+        if !known { list.push(Wanted { color: a.name.clone(), alpha: .Some(a.name.clone()), full: false, users: [s for s in slots] }) }
+    }
+    list
+}
+
+/// A slot past the end is the last one; without materials the active colour is used.
+priv fn needs_of(needs: [SlotNeeds], slot: u32, o: Export) -> SlotNeeds {
+    let bare = SlotNeeds {}
+    if o.active_vertex_color_without_material { bare = SlotNeeds { material: false, color: .Active, alpha: .Active, opaque: false } }
+    if needs.is_empty() || slot == NONE { return bare }
+    let i = std.num.min(slot.to_u64(), needs.len() - 1)
+    if !needs[i].material { return bare }
+    SlotNeeds { material: true, color: copy_paint(needs[i].color), alpha: copy_paint(needs[i].alpha), opaque: needs[i].opaque }
+}
+
+priv fn copy_paint(p: Paint) -> Paint { match p { .None => .None, .Active => .Active, .Named(n) => .Named(n.clone()) } }
+
+priv fn color_columns(m: formats.Mesh, needs: [SlotNeeds], slots: [u32], o: Export, mut columns: Vec<Column4>, mut out: Extract) {
+    let list = wanted_colors(m, needs, slots, o, mut out)
+    for i in 0..list.len() {
+        if list[i].full {
+            columns.push(Column4 { name: "COLOR_$i", width: 4, data: [], per_vertex: true, full: true })
+            continue
+        }
+        let .Some(c) = find_color(m, list[i].color) else { continue }
+        let .Some((_, data, _)) = column_values(m.attributes[c].values) else { continue }
+        let per_vertex = m.attributes[c].domain == .Point
+        let white: Vec<u32> = [s for s in slots if !list[i].users.contains(s)]
+        let .Some(alpha) = list[i].alpha.clone() else {
+            let three: Vec<f32> = Vec.with_capacity(data.len() / 4 * 3)
+            for k in 0..data.len() { if k % 4 != 3 { three.push(data[k]) } }
+            columns.push(Column4 { name: "COLOR_$i", width: 3, data: three, per_vertex, white })
+            continue
+        }
+        if alpha != list[i].color && find_color(m, alpha) is .Some(a) && column_values(m.attributes[a].values) is .Some((_, other, _)) {
+            // The two may live on different things; corners can hold both.
+            let apart = m.attributes[a].domain == .Point
+            if per_vertex != apart {
+                let wide: Vec<f32> = Vec.with_capacity(m.corner_verts.len() * 4)
+                for i in 0..m.corner_verts.len() {
+                    for k in 0..3 { wide.push(corner_value(m, data, per_vertex, i, k)) }
+                    wide.push(corner_value(m, other, apart, i, 3))
+                }
+                data = move wide
+                per_vertex = false
+            } else { for k in 0..data.len() { if k % 4 == 3 { data[k] = other[k] } } }
+        }
+        columns.push(Column4 { name: "COLOR_$i", width: 4, data, per_vertex, short: true, white })
+    }
+}
+
+priv fn corner_value(m: formats.Mesh, data: [f32], per_vertex: bool, corner: u64, k: u64) -> f32 {
+    data[(if per_vertex { m.corner_verts[corner].to_u64() } else { corner }) * 4 + k]
+}
+
+/// Puts the white of the slots that do not use a colour into the corners.
+priv fn whiten(m: formats.Mesh, lists: [CornerList], mut c: Column4) {
+    let wide: Vec<f32> = Vec.with_capacity(m.corner_verts.len() * c.width)
+    for i in 0..m.corner_verts.len() {
+        let from = if c.per_vertex { m.corner_verts[i].to_u64() } else { i }
+        for k in 0..c.width { wide.push(c.data[from * c.width + k]) }
+    }
+    for l in lists { if c.white.contains(l.slot) { for i in l.corners { for k in 0..c.width { wide[i.to_u64() * c.width + k] = 1.0 } } } }
+    c.data = move wide
+    c.per_vertex = false
+    c.white = []
+}
+
+/// Order of two corners of a vertex by the bits of their values.
+priv fn order(columns: [Column4], used: [u64], a: u32, b: u32) -> std.Ordering {
+    for u in used {
+        let c: view Column4 = columns[u]
+        let i = a.to_u64() * c.width
+        let j = b.to_u64() * c.width
+        for k in 0..c.width {
+            let x = c.data[i + k].to_bits()
+            let y = c.data[j + k].to_bits()
+            if x != y { return x.cmp(y) }
+        }
+    }
+    .Equal
+}
+
+/// `fast_structured_np_unique`: one vertex for each different corner, sorted by the vertex of the mesh
+/// and then by the bits of the values.
+priv fn weld(m: formats.Mesh, corners: [u32], columns: [Column4], slot: u32) -> Welded {
+    let used: Vec<u64> = []
+    let words: u64 = 1
+    for i in 0..columns.len() {
+        words += if columns[i].full { 1 } else { columns[i].width }
+        if !columns[i].per_vertex && !columns[i].white.contains(slot) { used.push(i) }
+    }
+    let count = m.positions.len()
+    // The different corners of each vertex, as chains in order.
+    let first: Vec<u32> = Vec.filled(count, NONE)
+    let next: Vec<u32> = Vec.filled(m.corner_verts.len(), NONE)
+    let same: Vec<u32> = Vec.filled(m.corner_verts.len(), NONE)
+    for c in corners {
+        if same[c.to_u64()] != NONE { continue }
+        let v = m.corner_verts[c.to_u64()].to_u64()
+        let before = NONE
+        let at = first[v]
+        while at != NONE {
+            match order(columns, used, at, c) {
+                .Equal => break,
+                .Greater => {
+                    at = NONE
+                    break
+                },
+                .Less => {
+                    before = at
+                    at = next[at.to_u64()]
+                },
+            }
+        }
+        if at != NONE {
+            same[c.to_u64()] = at
+            continue
+        }
+        same[c.to_u64()] = c
+        if before == NONE {
+            next[c.to_u64()] = first[v]
+            first[v] = c
+        } else {
+            next[c.to_u64()] = next[before.to_u64()]
+            next[before.to_u64()] = c
+        }
+    }
+    let out = Welded { verts: Vec.with_capacity(count), corners: Vec.with_capacity(count), indices: Vec.with_capacity(corners.len()) }
+    for v in 0..count {
+        let at = first[v]
+        while at != NONE {
+            out.verts.push(v.to_u32())
+            out.corners.push(at)
+            at = next[at.to_u64()]
+        }
+    }
+    if words == 2 && columns.len() == 1 && !columns[0].full { sort_by_value(columns[0], mut out) }
+    // `next` is not needed any more and takes the new numbers.
+    for i in 0..out.corners.len() { next[out.corners[i].to_u64()] = i.to_u32() }
+    for c in corners { out.indices.push(next[same[c.to_u64()].to_u64()]) }
+    out
+}
+
+/// Eight bytes are compared as one number, whose upper half is the value and not the vertex.
+priv fn sort_by_value(c: Column4, mut w: Welded) {
+    let key: Vec<(u32, u32, u32)> = []
+    for i in 0..w.verts.len() { key.push((c.data[(if c.per_vertex { w.verts[i] } else { w.corners[i] }).to_u64()].to_bits(), w.verts[i], w.corners[i])) }
+    key.sort()
+    for i in 0..key.len() {
+        w.verts[i] = key[i].1
+        w.corners[i] = key[i].2
+    }
+}
+
+/// Joints and weights of all vertices, four at a time.
+struct Bones4 { sets: u64, joints: Vec<u32>, weights: Vec<f32>, neutral: bool }
+
+priv fn bones_of(m: formats.Mesh, b: Binding) -> Bones4 {
+    let list: Vec<(u32, f32)> = []
+    let offsets: Vec<u64> = Vec.with_capacity(m.positions.len() + 1)
+    offsets.push(0)
+    let most: u64 = 0
+    let neutral = false
+    let own: Vec<(u32, f32)> = []
+    for v in 0..m.positions.len() {
+        own.clear()
+        if !m.weight_offsets.is_empty() {
+            for i in m.weight_offsets[v]..m.weight_offsets[v + 1] {
+                let w = m.weights[i.to_u64()]
+                if w.weight.to_f64() <= 0.0001 || w.group.to_u64() >= b.joint_of.len() || b.joint_of[w.group.to_u64()] == NONE { continue }
+                own.push((b.joint_of[w.group.to_u64()], w.weight))
+            }
+        }
+        if own.is_empty() {
+            own.push((b.joints, 1.0))
+            neutral = true
+        }
+        // The heaviest first; equal weights keep their order.
+        for i in 1..own.len() {
+            let j = i
+            while j > 0 && own[j - 1].1 < own[j].1 {
+                let t = own[j - 1]
+                own[j - 1] = own[j]
+                own[j] = t
+                j -= 1
+            }
+        }
+        most = std.num.max(most, own.len())
+        for x in own { list.push(x) }
+        offsets.push(list.len())
+    }
+    let sets = (most + 3) / 4
+    let out = Bones4 { sets, joints: Vec.filled(m.positions.len() * sets * 4, 0), weights: Vec.filled(m.positions.len() * sets * 4, 0.0), neutral }
+    for v in 0..m.positions.len() {
+        for i in offsets[v]..offsets[v + 1] {
+            out.joints[v * sets * 4 + i - offsets[v]] = list[i].0
+            out.weights[v * sets * 4 + i - offsets[v]] = list[i].1
+        }
+    }
+    out
+}
+
+priv fn skin_blobs(b: Bones4, verts: [u32], o: Export, mut to: Vec<(str, Blob)>, mut warnings: Vec<str>) {
+    if b.sets == 0 || verts.is_empty() { return }
+    let sets = if o.all_influences { b.sets } else { std.num.min(b.sets, std.num.max((o.influences + 3) / 4, 1)) }
+    let kept = sets * 4
+    if !o.all_influences && o.influences < kept { kept = std.num.max(o.influences, 1) }
+    let lost = false
+    for v in verts { for k in kept..b.sets * 4 { if b.weights[v.to_u64() * b.sets * 4 + k] != 0.0 { lost = true } } }
+    if lost { warnings.push("some vertices follow more than ${o.influences} joints, the heaviest are kept") }
+    for s in 0..sets {
+        let highest: u32 = 0
+        for v in verts { for k in 0..4 { highest = std.num.max(highest, b.joints[v.to_u64() * b.sets * 4 + s * 4 + k]) } }
+        let small = highest < 256
+        let bytes: Vec<u8> = Vec.with_capacity(verts.len() * (if small { 4 } else { 8 }))
+        for v in verts {
+            for k in 0..4 {
+                let j = if s * 4 + k < kept { b.joints[v.to_u64() * b.sets * 4 + s * 4 + k] } else { 0 }
+                if small { bytes.push(j.to_u8()) } else { bytes.push_u16_le(j.to_u16()) }
+            }
+        }
+        to.push(("JOINTS_$s", Blob { bytes, kind: if small { UBYTE } else { USHORT }, width: 4, count: verts.len(), target: ARRAY_BUFFER }))
+    }
+    let totals: Vec<f32> = Vec.filled(verts.len(), 0.0)
+    for s in 0..sets {
+        for i in 0..verts.len() {
+            let from = verts[i].to_u64() * b.sets * 4 + s * 4
+            let sum: f32 = 0.0
+            for k in 0..4 { if s * 4 + k < kept { sum += b.weights[from + k] } }
+            totals[i] += sum
+        }
+    }
+    for s in 0..sets {
+        let data: Vec<f32> = Vec.with_capacity(verts.len() * 4)
+        for i in 0..verts.len() {
+            for k in 0..4 { data.push(if s * 4 + k < kept { b.weights[verts[i].to_u64() * b.sets * 4 + s * 4 + k] / totals[i] } else { 0.0 }) }
+        }
+        to.push(("WEIGHTS_$s", real_blob(data, 4, false)))
+    }
+}
+
+priv fn real_blob(data: [f32], width: u64, limits: bool) -> Blob {
+    let bytes: Vec<u8> = Vec.with_capacity(data.len() * 4)
+    for x in data { bytes.push_u32_le(x.to_bits()) }
+    let out = Blob { bytes, kind: FLOAT, width, count: data.len() / width, target: ARRAY_BUFFER }
+    if limits && !data.is_empty() {
+        let low: Vec<f32> = [data[k] for k in 0..width]
+        let high: Vec<f32> = [data[k] for k in 0..width]
+        for i in 1..data.len() / width {
+            for k in 0..width {
+                let x = data[i * width + k]
+                if x < low[k] { low[k] = x }
+                if x > high[k] { high[k] = x }
+            }
+        }
+        out.low = move low
+        out.high = move high
+    }
+    out
+}
+
+priv fn flat3(v: [math.Vec3], pick: [u32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(pick.len() * 3)
+    for i in pick {
+        let p = v[i.to_u64()]
+        out.push(p.x)
+        out.push(p.y)
+        out.push(p.z)
+    }
+    out
+}
+
+priv fn index_blob(indices: [u32]) -> Blob {
+    let highest: u32 = 0
+    for i in indices { highest = std.num.max(highest, i) }
+    let small = highest < 65535
+    let bytes: Vec<u8> = Vec.with_capacity(indices.len() * (if small { 2 } else { 4 }))
+    if small { for i in indices { bytes.push_u16_le(i.to_u16()) } } else { for i in indices { bytes.push_u32_le(i) } }
+    Blob { bytes, kind: if small { USHORT } else { UINT }, count: indices.len(), target: ELEMENT_BUFFER }
+}
+
+/// `__try_sparse_accessor`: morph targets mostly move few vertices.
+priv fn sparse_blob(data: [f32], limits: bool, o: Export) -> Blob {
+    let out = real_blob(data, 3, limits)
+    if !o.sparse_morphs || out.count == 0 { return out }
+    let some: Vec<u32> = []
+    for i in 0..out.count { if data[i * 3] != 0.0 || data[i * 3 + 1] != 0.0 || data[i * 3 + 2] != 0.0 { some.push(i.to_u32()) } }
+    let still = some.is_empty()
+    if still { some.push(0) }
+    let last = some[some.len() - 1]
+    let size: u64 = if last <= 255 { 1 } else if last <= 65535 { 2 } else { 4 }
+    if (size + 12) * some.len() + 170 + 64 >= out.count * 12 {
+        // Without a view all elements are zero.
+        if still { out.bytes = [] }
+        return out
+    }
+    let indices: Vec<u8> = []
+    let values: Vec<u8> = []
+    for i in some {
+        match size { 1 => indices.push(i.to_u8()), 2 => indices.push_u16_le(i.to_u16()), _ => indices.push_u32_le(i) }
+        for k in 0..3 { values.push_u32_le(data[i.to_u64() * 3 + k].to_bits()) }
+    }
+    out.bytes = []
+    out.sparse = .Some(Few { count: some.len(), index_kind: match size { 1 => UBYTE, 2 => USHORT, _ => UINT }, indices, values })
+    out
+}
+
+priv fn column_blob(c: Column4, pick: [u32], white: bool) -> Blob {
+    let count = pick.len()
+    if c.full { return Blob { bytes: Vec.filled(count * 4, 255), kind: UBYTE, width: 4, count, normalized: true, target: ARRAY_BUFFER } }
+    let bytes: Vec<u8> = Vec.with_capacity(count * c.width * (if c.short { 2 } else { 4 }))
+    for i in pick {
+        let from = i.to_u64() * c.width
+        for k in 0..c.width {
+            let x = if white { 1.0 } else { c.data[from + k] }
+            if c.short { bytes.push_u16_le((std.f32.min(std.f32.max(x, 0.0), 1.0) * 65535.0 + 0.5).to_u16()) } else { bytes.push_u32_le(x.to_bits()) }
+        }
+    }
+    Blob { bytes, kind: if c.short { USHORT } else { FLOAT }, width: c.width, count, normalized: c.short, target: ARRAY_BUFFER }
+}
+
+/// Attributes and morph targets of a primitive, in Blender's order.
+priv fn fill(mut p: PrimitiveOut, m: formats.Mesh, verts: [u32], corners: [u32], columns: [Column4], slot: u32, locs: [math.Vec3], moves: [Vec<math.Vec3>], bones: Option<Bones4>, o: Export, mut warnings: Vec<str>) {
+    let placed = false
+    for c in columns {
+        if c.hidden { continue }
+        if !placed && !(c.name.starts_with("_") || c.name.starts_with("KHR_")) {
+            p.attributes.push(("POSITION", real_blob(flat3(locs, verts), 3, true)))
+            placed = true
+        }
+        p.attributes.push((c.name.clone(), column_blob(c, if c.per_vertex { verts } else { corners }, c.white.contains(slot))))
+    }
+    if !placed { p.attributes.push(("POSITION", real_blob(flat3(locs, verts), 3, true))) }
+    if bones is .Some(b) { skin_blobs(b, verts, o, mut p.attributes, mut warnings) }
+    for k in 0..moves.len() {
+        let normal: Option<Blob> = .None
+        for c in columns {
+            if c.name != "MORPH_NORMAL_$k" { continue }
+            let data: Vec<f32> = Vec.with_capacity(corners.len() * 3)
+            for i in corners { for x in 0..3 { data.push(c.data[i.to_u64() * 3 + x]) } }
+            normal = .Some(sparse_blob(data, false, o))
+        }
+        p.targets.push(MorphOut { position: sparse_blob(flat3(moves[k], verts), true, o), normal, tangent: .None })
+    }
+}
+
+/// Only what belongs to vertices goes with edges and points.
+priv fn fill_loose(mut p: PrimitiveOut, verts: [u32], columns: [Column4], locs: [math.Vec3], moves: [Vec<math.Vec3>], bones: Option<Bones4>, o: Export, mut warnings: Vec<str>) {
+    let placed = false
+    for c in columns {
+        if !placed && !(c.name.starts_with("_") || c.name.starts_with("KHR_")) {
+            p.attributes.push(("POSITION", real_blob(flat3(locs, verts), 3, true)))
+            placed = true
+        }
+        if c.per_vertex { p.attributes.push((c.name.clone(), column_blob(c, verts, false))) }
+    }
+    if !placed { p.attributes.push(("POSITION", real_blob(flat3(locs, verts), 3, true))) }
+    if bones is .Some(b) { skin_blobs(b, verts, o, mut p.attributes, mut warnings) }
+    for k in 0..moves.len() { p.targets.push(MorphOut { position: sparse_blob(flat3(moves[k], verts), true, o), normal: .None, tangent: .None }) }
+}
+
+priv fn loose_edges(m: formats.Mesh, columns: [Column4], locs: [math.Vec3], moves: [Vec<math.Vec3>], bones: Option<Bones4>, o: Export, mut out: Extract) {
+    let ends: Vec<u32> = []
+    for e in m.loose_edges() { for v in m.edges[e.to_u64()] { ends.push(v) } }
+    if ends.is_empty() { return }
+    let number: Vec<u32> = Vec.filled(m.positions.len(), NONE)
+    for v in ends { number[v.to_u64()] = 0 }
+    let verts: Vec<u32> = []
+    for v in 0..number.len() {
+        if number[v] == NONE { continue }
+        number[v] = verts.len().to_u32()
+        verts.push(v.to_u32())
+    }
+    let p = PrimitiveOut { slot: 0, mode: .Some(1) }
+    p.indices = .Some(index_blob([number[v.to_u64()] for v in ends]))
+    fill_loose(mut p, verts, columns, locs, moves, bones, o, mut out.warnings)
+    out.primitives.push(move p)
+}
+
+priv fn loose_points(m: formats.Mesh, columns: [Column4], locs: [math.Vec3], moves: [Vec<math.Vec3>], bones: Option<Bones4>, o: Export, mut out: Extract) {
+    let used: Vec<bool> = Vec.filled(m.positions.len(), false)
+    for e in m.edges { for v in e { used[v.to_u64()] = true } }
+    for v in m.corner_verts { used[v.to_u64()] = true }
+    let verts: Vec<u32> = [v.to_u32() for v in 0..used.len() if !used[v]]
+    if verts.is_empty() { return }
+    let p = PrimitiveOut { slot: 0, mode: .Some(0) }
+    fill_loose(mut p, verts, columns, locs, moves, bones, o, mut out.warnings)
+    out.primitives.push(move p)
+}

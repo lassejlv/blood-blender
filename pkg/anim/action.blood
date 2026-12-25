@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Actions: slots, layers, strips, and one bag of F-curves per strip and slot, with their groups.
+//! Ported from animrig `action.cc` and `evaluation.cc`.
+//!
+//! Blender lets strips share their curves through an index; here a strip owns them.
+namespace anim
+
+/// No slot (`Slot::unassigned`).
+pub const NO_SLOT: i32 = 0
+
+pub struct ActionSlot {
+    /// Unique in the action, never used again.
+    handle: i32,
+    /// Two letters for the kind of data-block (`OB`, `KE`, `XX` for not yet known), then the name.
+    identifier: str,
+    active: bool = false,
+    selected: bool = false,
+    expanded: bool = true,
+}
+/// `Slot::identifier_without_prefix`
+pub fn ActionSlot.name(s: ActionSlot) -> str { if s.identifier.len() > 2 { s.identifier[2..].clone() } else { "" } }
+
+/// How a layer joins the ones below it (`Layer::MixMode`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum LayerMix { Replace, Offset, Add, Subtract, Multiply }
+
+pub struct ActionLayer { name: str = "Layer", influence: f32 = 1.0, mix: LayerMix = .Replace, strips: Vec<ActionStrip> = [] }
+
+/// A stretch of time in a layer; without ends unless they are set.
+pub struct ActionStrip {
+    start: f32 = std.f32.NEG_INFINITY,
+    end: f32 = std.f32.INFINITY,
+    /// Moves the keys to the right.
+    offset: f32 = 0.0,
+    bags: Vec<Channelbag> = [],
+}
+
+/// The curves of one slot in one strip. Grouped curves come first, group after group.
+pub struct Channelbag { slot: i32, curves: Vec<Fcurve> = [], groups: Vec<ChannelGroup> = [] }
+
+/// A run of `count` curves from `first`.
+pub struct ChannelGroup {
+    name: str, first: u64 = 0, count: u64 = 0,
+    mute: bool = false, lock: bool = false, selected: bool = true,
+    active: bool = false, expanded: bool = false, expanded_graph: bool = false,
+}
+
+pub struct Action {
+    name: str = "Action",
+    slots: Vec<ActionSlot> = [],
+    layers: Vec<ActionLayer> = [],
+    /// Starts high, so that no handle is mistaken for a position (`DNA_DEFAULT_ACTION_LAST_SLOT_HANDLE`).
+    last_handle: i32 = 0x37627bf5,
+    /// A range set by hand (`ACT_FRAME_RANGE`), and whether it repeats (`ACT_CYCLIC`).
+    range: Option<[f32; 2]> = .None,
+    cyclic: bool = false,
+}
+
+/// `BLI_uniquename_cb`: the name, or the name with the next free number after `mark`.
+pub fn unique_name(name: str, mark: str, taken: [str]) -> str {
+    let used = false
+    for t in taken { if t == name { used = true } }
+    if !used { return name.clone() }
+    let end = name.len()
+    while end > 0 && is_digit(name.byte(end - 1)) { end -= 1 }
+    let base = name.clone()
+    let number: u64 = 0
+    if end < name.len() && end > 0 && name[end - 1..end] == mark {
+        base = name[..end - 1].clone()
+        number = std.num.parse_u64(name[end..]) ?? 0
+    }
+    loop {
+        number += 1
+        let digits = "$number"
+        while digits.len() < 3 { digits = "0$digits" }
+        let next = "$base$mark$digits"
+        used = false
+        for t in taken { if t == next { used = true } }
+        if !used { return next }
+    }
+}
+
+/// Adds a slot for a kind of data-block and gives its handle. `Action::slot_add_for_id`
+pub fn Action.add_slot(mut a: Action, id_type: str, name: str) -> i32 {
+    a.last_handle += 1
+    let taken: Vec<str> = [s.identifier.clone() for s in a.slots]
+    let handle = a.last_handle
+    let text = "$id_type$name"
+    a.slots.push(ActionSlot { handle, identifier: unique_name(text, ".", taken) })
+    handle
+}
+pub fn Action.slot_index(a: Action, handle: i32) -> Option<u64> {
+    for i in 0..a.slots.len() { if a.slots[i].handle == handle { return .Some(i) } }
+    .None
+}
+/// `Action::slot_find_by_identifier`
+pub fn Action.find_slot(a: Action, identifier: str) -> Option<i32> {
+    for s in a.slots { if s.identifier == identifier { return .Some(s.handle) } }
+    .None
+}
+/// Removes a slot and its curves everywhere. `Action::slot_remove`
+pub fn Action.remove_slot(mut a: Action, handle: i32) -> bool {
+    let before = a.slots.len()
+    a.slots.retain { s => s.handle != handle }
+    for i in 0..a.layers.len() {
+        for j in 0..a.layers[i].strips.len() { a.layers[i].strips[j].bags.retain { b => b.slot != handle } }
+    }
+    a.slots.len() != before
+}
+/// A copy of a slot with a copy of its curves. `duplicate_slot`
+pub fn Action.duplicate_slot(mut a: Action, handle: i32) -> Option<i32> {
+    let .Some(i) = a.slot_index(handle) else { return .None }
+    let id_type = a.slots[i].identifier[..2].clone()
+    let name = a.slots[i].name()
+    let copy = a.add_slot(id_type, name)
+    for l in 0..a.layers.len() {
+        for s in 0..a.layers[l].strips.len() {
+            let .Some(b) = bag_index(a.layers[l].strips[s].bags, handle) else { continue }
+            let bag = a.layers[l].strips[s].bags[b].clone()
+            bag.slot = copy
+            a.layers[l].strips[s].bags.push(move bag)
+        }
+    }
+    .Some(copy)
+}
+
+/// `Slot::is_suitable_for`: whether a slot can animate a data-block of a kind.
+pub fn ActionSlot.fits(s: ActionSlot, id_type: str) -> bool { s.identifier.starts_with("XX") || s.identifier.starts_with(id_type) }
+
+/// The slot Blender takes by itself when an action is assigned: the one used last, by its own name
+/// or with the other prefix, then the one named like the data-block, then the only one there is
+/// when it was made for no kind in particular. `generic_slot_for_autoassign`
+pub fn Action.slot_to_assign(a: Action, id_type: str, name: str, last_identifier: str) -> Option<i32> {
+    if last_identifier.len() > 2 {
+        let rest = last_identifier[2..].clone()
+        let typed = !last_identifier.starts_with("XX")
+        if !typed && a.fitting_slot("$id_type$rest", id_type) is .Some(h) { return .Some(h) }
+        if a.fitting_slot(last_identifier, id_type) is .Some(h) { return .Some(h) }
+        if typed && a.fitting_slot("XX$rest", id_type) is .Some(h) { return .Some(h) }
+    }
+    if a.fitting_slot("$id_type$name", id_type) is .Some(h) { return .Some(h) }
+    if a.slots.len() == 1 && a.slots[0].identifier.starts_with("XX") { return .Some(a.slots[0].handle) }
+    .None
+}
+priv fn Action.fitting_slot(a: Action, identifier: str, id_type: str) -> Option<i32> {
+    for s in a.slots { if s.identifier == identifier && s.fits(id_type) { return .Some(s.handle) } }
+    .None
+}
+
+priv fn bag_index(bags: [Channelbag], slot: i32) -> Option<u64> {
+    for i in 0..bags.len() { if bags[i].slot == slot { return .Some(i) } }
+    .None
+}
+
+/// Makes sure there is a layer with a strip, and a bag for the slot in it, and gives the bag's
+/// index there. `Action::layer_keystrip_ensure`, `StripKeyframeData::channelbag_for_slot_ensure`
+pub fn Action.ensure_bag(mut a: Action, slot: i32) -> u64 {
+    if a.layers.is_empty() { a.layers.push(ActionLayer {}) }
+    if a.layers[0].strips.is_empty() { a.layers[0].strips.push(ActionStrip {}) }
+    if bag_index(a.layers[0].strips[0].bags, slot) is .Some(i) { return i }
+    a.layers[0].strips[0].bags.push(Channelbag { slot })
+    a.layers[0].strips[0].bags.len() - 1
+}
+
+/// The curves of a slot in the first strip of the first layer. `channelbag_for_action_slot`
+pub fn Action.bag(a: Action, slot: i32) -> Option<view Channelbag> {
+    if slot == NO_SLOT || a.layers.is_empty() || a.layers[0].strips.is_empty() { return .None }
+    let .Some(i) = bag_index(a.layers[0].strips[0].bags, slot) else { return .None }
+    .Some(a.layers[0].strips[0].bags[i])
+}
+
+// Curves and groups of a bag.
+
+/// `Channelbag::fcurve_find`
+pub fn Channelbag.find(b: Channelbag, path: str, index: i32) -> Option<u64> {
+    for i in 0..b.curves.len() { if b.curves[i].index == index && b.curves[i].path == path { return .Some(i) } }
+    .None
+}
+/// The group a curve is in. `Channelbag::channel_group_containing_index`
+pub fn Channelbag.group_of(b: Channelbag, curve: u64) -> Option<u64> {
+    for i in 0..b.groups.len() { if curve >= b.groups[i].first && curve < b.groups[i].first + b.groups[i].count { return .Some(i) } }
+    .None
+}
+priv fn Channelbag.settle(mut b: Channelbag) {
+    let at: u64 = 0
+    for g in mut b.groups {
+        g.first = at
+        at += g.count
+    }
+}
+/// Adds a group with a name that is not in use. `Channelbag::channel_group_create`
+pub fn Channelbag.add_group(mut b: Channelbag, name: str) -> u64 {
+    let taken: Vec<str> = [g.name.clone() for g in b.groups]
+    let first: u64 = 0
+    if !b.groups.is_empty() { first = b.groups[b.groups.len() - 1].first + b.groups[b.groups.len() - 1].count }
+    b.groups.push(ChannelGroup { name: unique_name(if name.is_empty() { "Group" } else { name }, ".", taken), first })
+    b.groups.len() - 1
+}
+/// `Channelbag::channel_group_ensure`
+pub fn Channelbag.ensure_group(mut b: Channelbag, name: str) -> u64 {
+    for i in 0..b.groups.len() { if b.groups[i].name == name { return i } }
+    b.add_group(name)
+}
+/// The group new curves go into when none is asked for: the bone's own, or "Object Transforms"; empty
+/// for none. `default_channel_group_for_path`
+pub fn default_group(id_type: str, bone: str, path: str) -> str {
+    if !bone.is_empty() { return bone.clone() }
+    if id_type != "OB" { return "" }
+    if path.contains("location") || path.contains("rotation") || path.contains("scale") { "Object Transforms" } else { "" }
+}
+/// Finds a curve, or adds one, at the end of its group when it has one.
+/// `Channelbag::fcurve_ensure`
+pub fn Channelbag.ensure_curve(mut b: Channelbag, path: str, index: i32, group: str) -> u64 {
+    if b.find(path, index) is .Some(i) { return i }
+    let f = Fcurve { path: path.clone(), index, active: b.curves.is_empty() }
+    b.insert_curve(move f, group)
+}
+/// Adds a curve that is not there yet, at the end of the group or of the bag.
+pub fn Channelbag.insert_curve(mut b: Channelbag, move f: Fcurve, group: str) -> u64 {
+    let at = b.curves.len()
+    if !group.is_empty() {
+        let g = b.ensure_group(group)
+        at = b.groups[g].first + b.groups[g].count
+        b.groups[g].count += 1
+    }
+    b.curves.push(move f)
+    let i = b.curves.len() - 1
+    while i > at {
+        b.curves.swap(i, i - 1)
+        i -= 1
+    }
+    b.settle()
+    at
+}
+/// Takes a curve out, and its group with it when that is left empty. `Channelbag::fcurve_detach`
+pub fn Channelbag.take_curve(mut b: Channelbag, curve: u64) -> Option<Fcurve> {
+    if curve >= b.curves.len() { return .None }
+    if b.group_of(curve) is .Some(g) {
+        b.groups[g].count -= 1
+        if b.groups[g].count == 0 { let _ = b.groups.remove(g) ?? ChannelGroup { name: "" } }
+    }
+    b.settle()
+    let f = b.curves.remove(curve) catch { std.NotFound { .. } => return .None }
+    .Some(move f)
+}
+/// Moves a curve to the end of a group. `Channelbag::fcurve_assign_to_channel_group`
+pub fn Channelbag.assign_group(mut b: Channelbag, curve: u64, group: str) -> Option<u64> {
+    if curve >= b.curves.len() { return .None }
+    if b.group_of(curve) is .Some(g) && b.groups[g].name == group { return .Some(curve) }
+    let _ = b.ensure_group(group)
+    let .Some(f) = b.take_curve(curve) else { return .None }
+    .Some(b.insert_curve(move f, group))
+}
+
+/// Takes a curve out of its group, to the end of the bag. `Channelbag::fcurve_ungroup`
+pub fn Channelbag.ungroup(mut b: Channelbag, curve: u64) -> Option<u64> {
+    if curve >= b.curves.len() { return .None }
+    if b.group_of(curve) is .None { return .Some(curve) }
+    let .Some(f) = b.take_curve(curve) else { return .None }
+    .Some(b.insert_curve(move f, ""))
+}
+
+/// Removes a group. Its curves go behind the ones that are still grouped. `Channelbag::channel_group_remove`
+pub fn Channelbag.remove_group(mut b: Channelbag, group: u64) -> bool {
+    if group >= b.groups.len() { return false }
+    let first = b.groups[group].first
+    let count = b.groups[group].count
+    let last = b.groups[b.groups.len() - 1].first + b.groups[b.groups.len() - 1].count
+    for _ in 0..count { for i in first + 1..last { b.curves.swap(i - 1, i) } }
+    let _ = b.groups.remove(group) ?? ChannelGroup { name: "" }
+    b.settle()
+    true
+}
+
+// Time.
+
+/// `get_frame_range_of_fcurves`: from the first key to the last, 0 to 0 without keys. With
+/// modifiers, the last one of each curve can widen it.
+priv fn widen_range(mut r: [f32; 2], curves: [Fcurve], modifiers: bool) -> bool {
+    let found = false
+    for f in curves {
+        let n = f.keys.len()
+        if n > 0 || !f.samples.is_empty() {
+            r[0] = minf(r[0], if n > 0 { f.keys[0].co[0] } else { f.samples[0][0] })
+            r[1] = maxf(r[1], if n > 0 { f.keys[n - 1].co[0] } else { f.samples[f.samples.len() - 1][0] })
+            found = true
+        }
+        if modifiers && !f.modifiers.is_empty() {
+            found = true
+            match f.modifiers.view_of()[f.modifiers.len() - 1].kind {
+                .Limits(l) => {
+                    if l.min_x is .Some(x) { r[0] = minf(r[0], x) }
+                    if l.max_x is .Some(x) { r[1] = maxf(r[1], x) }
+                },
+                .Cycles { before, after, .. } => {
+                    if before != .None { r[0] = -MAX_FRAME }
+                    if after != .None { r[1] = MAX_FRAME }
+                },
+                _ => r = [-MAX_FRAME, MAX_FRAME],
+            }
+        }
+    }
+    found
+}
+/// `MAXFRAMEF`
+priv const MAX_FRAME: f32 = 1_048_574.0
+priv fn close_range(r: [f32; 2], found: bool) -> [f32; 2] {
+    if found { [maxf(r[0], -MAX_FRAME), minf(r[1], MAX_FRAME)] } else { [0.0, 0.0] }
+}
+/// The range of all keys. `Action::get_frame_range_of_keys`
+pub fn Action.key_range(a: Action, modifiers: bool) -> [f32; 2] {
+    let r: [f32; 2] = [999_999_999.0, -999_999_999.0]
+    let found = false
+    for l in a.layers { for s in l.strips { for b in s.bags { if widen_range(mut r, b.curves, modifiers) { found = true } } } }
+    close_range(r, found)
+}
+/// The range set by hand, or of all keys. `Action::get_frame_range`
+pub fn Action.frame_range(a: Action) -> [f32; 2] { a.range ?? a.key_range(false) }
+/// The range set by hand, or of the keys of one slot. `Action::get_frame_range_of_slot`
+pub fn Action.slot_range(a: Action, slot: i32) -> [f32; 2] {
+    if a.range is .Some(r) { return r }
+    let r: [f32; 2] = [999_999_999.0, -999_999_999.0]
+    let found = false
+    if a.bag(slot) is .Some(b) { found = widen_range(mut r, b.curves, false) }
+    close_range(r, found)
+}
+
+// Keying.
+
+/// Whether keys on the curve do anything to its value. `BKE_fcurve_are_keyframes_usable`
+pub fn Fcurve.keys_matter(f: Fcurve) -> bool {
+    if !f.samples.is_empty() { return false }
+    for m in f.modifiers {
+        if m.mute { continue }
+        match m.kind {
+            .Cycles { .. } | .Stepped { .. } | .Noise(_) => {},
+            .Polynomial { additive, .. } => if !additive { return false },
+            .Factorised { additive, .. } => if !additive { return false },
+            .Function { additive, .. } => if !additive { return false },
+            _ => return false,
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyResult { Key(InsertResult), NoCurve, NotKeyable }
+
+/// Keys one value of a slot. The curve is made when it is missing, unless keys may only be
+/// replaced. With `cycle` the curve is made to repeat over that range, as an action with a manual
+/// cyclic range does. `StripKeyframeData::keyframe_insert`
+pub fn Action.insert_key(
+    mut a: Action, slot: i32, path: str, index: i32, group: str, frame: f32, value: f32, s: KeySettings, o: InsertOptions, cycle: Option<[f32; 2]>,
+) -> KeyResult {
+    let bag: u64 = 0
+    let curve: u64 = 0
+    if o.replace {
+        let .Some(b) = a.bag(slot) else { return .NoCurve }
+        let .Some(c) = b.find(path, index) else { return .NoCurve }
+        curve = c
+        bag = a.ensure_bag(slot)
+    } else {
+        bag = a.ensure_bag(slot)
+        curve = a.layers[0].strips[0].bags[bag].ensure_curve(path, index, group)
+    }
+    let locked = false
+    if a.layers[0].strips[0].bags.view_of()[bag].group_of(curve) is .Some(g) { locked = a.layers[0].strips[0].bags[bag].groups[g].lock }
+    key_curve(mut a.layers[0].strips[0].bags[bag].curves[curve], locked, frame, value, s, o, cycle)
+}
+priv fn key_curve(mut f: Fcurve, locked: bool, frame: f32, value: f32, s: KeySettings, o: InsertOptions, cycle: Option<[f32; 2]>) -> KeyResult {
+    if locked || f.lock || !f.keys_matter() { return .NotKeyable }
+    if cycle is .Some(r) && r[0] < r[1] {
+        if f.modifiers.is_empty() {
+            f.modifiers.push(Fmodifier { kind: .Cycles { before: .Repeat, after: .Repeat, before_count: 0, after_count: 0 }, active: true })
+            f.update_handles()
+        }
+        close_cycle(mut f, r)
+    }
+    .Key(f.insert(frame, value, s, o))
+}
+/// `cyclic_keying_ensure_cycle_range_exists`: the only key of a curve moves into the range and gets
+/// a twin one period later.
+priv fn close_cycle(mut f: Fcurve, r: [f32; 2]) {
+    if f.keys.len() != 1 { return }
+    let period = r[1] - r[0]
+    if period < 0.1 { return }
+    let k = f.keys[0]
+    let fix = std.f32.floor((k.co[0] - r[0]) / period) * period
+    k.handle_left[0] -= fix
+    k.co[0] -= fix
+    k.handle_right[0] -= fix
+    f.keys[0] = k
+    k.handle_left[0] += period
+    k.co[0] += period
+    k.handle_right[0] += period
+    f.keys.push(k)
+}
+
+// Evaluation.
+
+/// Whether a curve gives a value: it is not muted, has a path, and keys or a modifier that makes
+/// values. `is_fcurve_evaluatable`
+pub fn Fcurve.has_value(f: Fcurve) -> bool {
+    if f.mute || f.path.is_empty() { return false }
+    if !f.keys.is_empty() || !f.samples.is_empty() { return true }
+    for m in f.modifiers {
+        if m.kind is .Polynomial { .. } | .Factorised { .. } | .Function { .. } | .Limits(_) | .Stepped { .. } { return true }
+    }
+    false
+}
+
+/// One animated number.
+@derive(Eq, Show)
+pub struct ActionChannel { path: str, index: i32 }
+
+/// Which number each curve of a slot sets, worked out once so that playing back compares no text.
+/// Make it again after curves were added, removed, renamed or muted.
+pub struct ActionPlan {
+    slot: i32,
+    channels: Vec<ActionChannel>,
+    /// For each layer, strip and curve, in order: the channel, or -1 for a curve without a value.
+    targets: Vec<i32>,
+}
+
+pub fn Action.plan(a: Action, slot: i32) -> ActionPlan {
+    let channels: Vec<ActionChannel> = []
+    let targets: Vec<i32> = []
+    let seen: Map<str, u64> = Map.new()
+    for l in a.layers {
+        for s in l.strips {
+            let .Some(b) = bag_index(s.bags, slot) else { continue }
+            for f in s.bags.view_of()[b].curves {
+                if !f.has_value() {
+                    targets.push(-1)
+                    continue
+                }
+                let key = "${f.index} ${f.path}"
+                let known = seen.lookup(key)
+                if known is .Some(i) {
+                    targets.push(i.to_i32())
+                } else {
+                    seen.insert(move key, channels.len())
+                    targets.push(channels.len().to_i32())
+                    channels.push(ActionChannel { path: f.path.clone(), index: f.index })
+                }
+            }
+        }
+    }
+    ActionPlan { slot, channels: move channels, targets: move targets }
+}
+
+/// The values of a slot at a time, one for each channel of the plan, and which of them the action
+/// sets then. Layers mix from the bottom up; of the strips in a layer the first that holds the
+/// time counts, one that ends there only when no other begins. `evaluate_action`
+pub fn Action.evaluate(a: Action, plan: ActionPlan, time: f32, mut values: [f32], mut set: [bool]) {
+    for on in mut set { on = false }
+    let base: u64 = 0
+    let any = false
+    for l in a.layers {
+        let chosen: Option<u64> = .None
+        let chosen_base: u64 = 0
+        let strong = false
+        for si in 0..l.strips.len() {
+            let s = l.strips.view_of()[si]
+            let count: u64 = 0
+            let bag = bag_index(s.bags, plan.slot)
+            if bag is .Some(b) { count = s.bags[b].curves.len() }
+            let gives = false
+            for i in base..base + count { if plan.targets[i] >= 0 { gives = true } }
+            if gives && !strong && s.start <= time && time <= s.end {
+                chosen = .Some(si)
+                chosen_base = base
+                strong = s.end != time
+            }
+            base += count
+        }
+        if l.influence <= 0.0 { continue }
+        let .Some(si) = chosen else { continue }
+        let s = l.strips.view_of()[si]
+        let .Some(b) = bag_index(s.bags, plan.slot) else { continue }
+        evaluate_bag(s.bags[b], plan.targets.view_of()[chosen_base..], time - s.offset, l, any, mut values, mut set)
+        any = true
+    }
+}
+/// `evaluate_keyframe_data` and `blend_layer_results`
+priv fn evaluate_bag(b: Channelbag, targets: [i32], time: f32, l: ActionLayer, blend: bool, mut values: [f32], mut set: [bool]) {
+    for i in 0..b.curves.len() {
+        if targets[i] < 0 { continue }
+        let c = targets[i].to_u64()
+        let v = b.curves[i].evaluate(time)
+        if !blend {
+            values[c] = v
+        } else if !set[c] {
+            values[c] = v * l.influence
+        } else {
+            values[c] = match l.mix {
+                .Replace => v * l.influence,
+                // Blender passes these to its interpolate function in this order.
+                .Offset => l.influence * (1.0 - v) + values[c] * v,
+                .Add => values[c] + v * l.influence,
+                .Subtract => values[c] - v * l.influence,
+                .Multiply => values[c] * (v * l.influence),
+            }
+        }
+        set[c] = true
+    }
+}

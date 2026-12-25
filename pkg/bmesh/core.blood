@@ -1,0 +1,783 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/intern/bmesh_core.cc.
+
+namespace bmesh
+
+// Making.
+
+/// Adds a vertex. With an `example` it gets the flags, normal and attributes of that one, but not
+/// its selection.
+pub fn BMesh.vert_create(mut bm: BMesh, co: math.Vec3, example: Vert) -> Vert {
+    let len = bm.v.len()
+    let i = bm.free_v.take(len)
+    let data = VertData { co, e: Edge.NIL }
+    if i.to_u64() == len { bm.v.push(data) } else { bm.v[i.to_u64()] = data }
+    bm.vdata.set_default(i.to_u64())
+    bm.index_dirty |= VERT
+    let v = Vert { i }
+    if !example.is_nil() { bm.vert_attrs_copy(example, v) }
+    v
+}
+
+/// Adds an edge, even when there is one between the two already.
+pub fn BMesh.edge_create(mut bm: BMesh, v1: Vert, v2: Vert, example: Edge) -> Edge {
+    assert v1 != v2
+    let len = bm.e.len()
+    let i = bm.free_e.take(len)
+    let none = DiskLink { next: Edge.NIL, prev: Edge.NIL }
+    let data = EdgeData { h: Head { hflag: SMOOTH }, v1, v2, l: Loop.NIL, d1: none, d2: none }
+    if i.to_u64() == len { bm.e.push(data) } else { bm.e[i.to_u64()] = data }
+    let e = Edge { i }
+    disk_edge_append(mut bm, e, v1)
+    disk_edge_append(mut bm, e, v2)
+    bm.edata.set_default(i.to_u64())
+    bm.index_dirty |= EDGE
+    if !example.is_nil() { bm.edge_attrs_copy(example, e) }
+    e
+}
+
+/// The edge between two vertices, made when there is none. `BM_CREATE_NO_DOUBLE`.
+pub fn BMesh.edge_ensure(mut bm: BMesh, v1: Vert, v2: Vert, example: Edge) -> Edge {
+    let e = bm.edge_exists(v1, v2)
+    if e.is_nil() { bm.edge_create(v1, v2, example) } else { e }
+}
+
+priv fn loop_create(mut bm: BMesh, v: Vert, e: Edge, f: Face, example: Loop) -> Loop {
+    let len = bm.l.len()
+    let i = bm.free_l.take(len)
+    let data = LoopData { v, e, f, radial_next: Loop.NIL, radial_prev: Loop.NIL, next: Loop.NIL, prev: Loop.NIL }
+    if i.to_u64() == len { bm.l.push(data) } else { bm.l[i.to_u64()] = data }
+    bm.ldata.set_default(i.to_u64())
+    bm.index_dirty |= LOOP
+    if !example.is_nil() { bm.ldata.copy_slot(example.at(), i.to_u64()) }
+    Loop { i }
+}
+
+/// `bm_face_create__internal`.
+priv fn face_alloc(mut bm: BMesh) -> Face {
+    let len = bm.f.len()
+    let i = bm.free_f.take(len)
+    let data = FaceData { l_first: Loop.NIL }
+    if i.to_u64() == len { bm.f.push(data) } else { bm.f[i.to_u64()] = data }
+    bm.pdata.set_default(i.to_u64())
+    bm.index_dirty |= FACE
+    Face { i }
+}
+
+/// Adds a face. `edges[i]` goes from `verts[i]` to the next vertex.
+pub fn BMesh.face_create(mut bm: BMesh, verts: [Vert], edges: [Edge], example: Face) -> Face {
+    let len = verts.len()
+    if len == 0 { return Face.NIL }
+    let f = face_alloc(mut bm)
+    let first = loop_create(mut bm, verts[0], edges[0], f, Loop.NIL)
+    radial_loop_append(mut bm, edges[0], first)
+    bm.f[f.at()].l_first = first
+    let last = first
+    for i in 1..len {
+        let l = loop_create(mut bm, verts[i], edges[i], f, Loop.NIL)
+        radial_loop_append(mut bm, edges[i], l)
+        bm.l[l.at()].prev = last
+        bm.l[last.at()].next = l
+        last = l
+    }
+    bm.l[first.at()].prev = last
+    bm.l[last.at()].next = first
+    bm.f[f.at()].len = len.to_u32()
+    if !example.is_nil() { bm.face_attrs_copy(example, f) }
+    f
+}
+
+/// Adds a face and the edges it lacks.
+pub fn BMesh.face_create_verts(mut bm: BMesh, verts: [Vert], example: Face) -> Face {
+    let edges = bm.edges_from_verts_ensure(verts)
+    bm.face_create(verts, edges, example)
+}
+
+/// Copies a face within the mesh, with its vertices and edges when asked for.
+pub fn BMesh.face_copy(mut bm: BMesh, f: Face, copy_verts: bool, copy_edges: bool) -> Face {
+    let loops = f.loops(bm)
+    let n = loops.len()
+    let verts: Vec<Vert> = Vec.with_capacity(n)
+    for l in loops { let v = l.v(bm); verts.push(if copy_verts { bm.vert_create(v.co(bm), v) } else { v }) }
+    let edges: Vec<Edge> = Vec.with_capacity(n)
+    for i in 0..n {
+        let e = loops[i].e(bm)
+        if !copy_edges { edges.push(e); continue }
+        let (a, b) = (verts[i], verts[(i + 1) % n])
+        edges.push(if e.v1(bm) == a { bm.edge_create(a, b, e) } else { bm.edge_create(b, a, e) })
+    }
+    let copy = bm.face_create(verts, edges, Face.NIL)
+    bm.face_attrs_copy(f, copy)
+    let to = copy.loops(bm)
+    for i in 0..n { bm.loop_attrs_copy(loops[i], to[i]) }
+    copy
+}
+
+// Removing.
+
+priv fn kill_only_vert(mut bm: BMesh, v: Vert) {
+    if bm.selected.len() > 0 { let _ = bm.history_remove(.Vert(v)) }
+    bm.index_dirty |= VERT
+    bm.v[v.at()].h.alive = false
+    bm.free_v.give(v.i, bm.v.len())
+}
+
+priv fn kill_only_edge(mut bm: BMesh, e: Edge) {
+    if bm.selected.len() > 0 { let _ = bm.history_remove(.Edge(e)) }
+    bm.index_dirty |= EDGE
+    bm.e[e.at()].h.alive = false
+    bm.free_e.give(e.i, bm.e.len())
+}
+
+priv fn kill_only_face(mut bm: BMesh, f: Face) {
+    if bm.act_face == f { bm.act_face = Face.NIL }
+    if bm.selected.len() > 0 { let _ = bm.history_remove(.Face(f)) }
+    bm.index_dirty |= FACE
+    bm.f[f.at()].h.alive = false
+    bm.free_f.give(f.i, bm.f.len())
+}
+
+priv fn kill_only_loop(mut bm: BMesh, l: Loop) {
+    bm.index_dirty |= LOOP
+    bm.l[l.at()].h.alive = false
+    bm.free_l.give(l.i, bm.l.len())
+}
+
+/// Removes a face and leaves its edges and vertices.
+pub fn BMesh.face_kill(mut bm: BMesh, f: Face) {
+    let first = f.first(bm)
+    if !first.is_nil() {
+        let l = first
+        while true {
+            let next = l.next(bm)
+            radial_loop_remove(mut bm, l.e(bm), l)
+            kill_only_loop(mut bm, l)
+            l = next
+            if l == first { break }
+        }
+    }
+    kill_only_face(mut bm, f)
+}
+
+/// Removes a face with the edges and vertices only it used.
+pub fn BMesh.face_kill_loose(mut bm: BMesh, f: Face) {
+    let first = f.first(bm)
+    let l = first
+    while true {
+        let next = l.next(bm)
+        let e = l.e(bm)
+        radial_loop_remove(mut bm, e, l)
+        kill_only_loop(mut bm, l)
+        if e.l(bm).is_nil() {
+            let (v1, v2) = (e.v1(bm), e.v2(bm))
+            disk_edge_remove(mut bm, e, v1)
+            disk_edge_remove(mut bm, e, v2)
+            kill_only_edge(mut bm, e)
+            if v1.e(bm).is_nil() { kill_only_vert(mut bm, v1) }
+            if v2.e(bm).is_nil() { kill_only_vert(mut bm, v2) }
+        }
+        l = next
+        if l == first { break }
+    }
+    kill_only_face(mut bm, f)
+}
+
+/// Removes the edges of a face, and with them the face.
+pub fn BMesh.face_edges_kill(mut bm: BMesh, f: Face) { for e in f.edges(bm) { bm.edge_kill(e) } }
+
+/// Removes the vertices of a face, and everything on them.
+pub fn BMesh.face_verts_kill(mut bm: BMesh, f: Face) { for v in f.verts(bm) { bm.vert_kill(v) } }
+
+/// Removes an edge and the faces on it.
+pub fn BMesh.edge_kill(mut bm: BMesh, e: Edge) {
+    while !e.l(bm).is_nil() { bm.face_kill(e.l(bm).f(bm)) }
+    disk_edge_remove(mut bm, e, e.v1(bm))
+    disk_edge_remove(mut bm, e, e.v2(bm))
+    kill_only_edge(mut bm, e)
+}
+
+/// Removes a vertex with its edges and faces.
+pub fn BMesh.vert_kill(mut bm: BMesh, v: Vert) {
+    while !v.e(bm).is_nil() { bm.edge_kill(v.e(bm)) }
+    kill_only_vert(mut bm, v)
+}
+
+// Changing.
+
+/// Turns the winding of a face around. The normal is left as it is: see `face_normal_flip`.
+pub fn BMesh.loop_reverse(mut bm: BMesh, f: Face) {
+    let first = f.first(bm)
+    let last = first.prev(bm)
+    let e_prev = last.e(bm)
+    let (prev_next, prev_prev) = (last.radial_next(bm), last.radial_prev(bm))
+    let prev_boundary = prev_next == prev_next.radial_next(bm)
+    let l = first
+    while true {
+        let e = l.e(bm)
+        let (it_next, it_prev) = (l.radial_next(bm), l.radial_prev(bm))
+        let boundary = it_next == it_next.radial_next(bm)
+        if prev_boundary {
+            bm.l[l.at()].radial_next = l
+            bm.l[l.at()].radial_prev = l
+        } else {
+            bm.l[l.at()].radial_next = prev_next
+            bm.l[l.at()].radial_prev = prev_prev
+            bm.l[prev_next.at()].radial_prev = l
+            bm.l[prev_prev.at()].radial_next = l
+        }
+        if e.l(bm) == l { bm.e[e.at()].l = l.next(bm) }
+        bm.l[l.at()].e = e_prev
+        let (next, prev) = (l.next(bm), l.prev(bm))
+        bm.l[l.at()].next = prev
+        bm.l[l.at()].prev = next
+        e_prev = e
+        prev_next = it_next
+        prev_prev = it_prev
+        prev_boundary = boundary
+        l = next
+        if l == first { break }
+    }
+    bm.index_dirty |= LOOP
+}
+
+priv fn radial_count_api(bm: BMesh, l: Loop, flag: u8) -> u32 {
+    let n: u32 = 0
+    let it = l
+    while true {
+        if it.f(bm).api_has(bm, flag) { n += 1 }
+        it = it.radial_next(bm)
+        if it == l { break }
+    }
+    n
+}
+
+/// Whether all faces around `v` have the flag, with no boundary.
+priv fn vert_is_manifold_flagged(bm: BMesh, v: Vert, flag: u8) -> bool {
+    let first = v.e(bm)
+    if first.is_nil() { return false }
+    let e = first
+    while true {
+        let l_first = e.l(bm)
+        if l_first.is_nil() || e.is_boundary(bm) { return false }
+        let l = l_first
+        while true {
+            if !l.f(bm).api_has(bm, flag) { return false }
+            l = l.radial_next(bm)
+            if l == l_first { break }
+        }
+        e = e.disk_next(bm, v)
+        if e == first { break }
+    }
+    true
+}
+
+/// What `faces_join` made.
+@derive(Copy)
+pub struct Joined {
+    /// The new face, or `NIL` when the faces do not form one region.
+    face: Face,
+    /// A face that was there already with the same corners.
+    double: Face,
+}
+
+/// Joins faces into one. `del` also removes the edges and vertices inside. When the result equals
+/// a face that exists, that one is used, unless `keep_double` asks to have both.
+pub fn BMesh.faces_join(mut bm: BMesh, faces: [Face], del: bool, keep_double: bool) -> Joined {
+    let failed = Joined { face: Face.NIL, double: Face.NIL }
+    if faces.len() == 0 { return failed }
+    if faces.len() == 1 { return Joined { face: faces[0], double: Face.NIL } }
+    let had_active = !bm.act_face.is_nil()
+    for f in faces { f.api_on(mut bm, API_JF) }
+    let edges: Vec<Edge> = []
+    let del_edges: Vec<Edge> = []
+    let del_verts: Vec<Vert> = []
+    let (v1, v2) = (Vert.NIL, Vert.NIL)
+    for f in faces {
+        for l in f.loops(bm) {
+            let e = l.e(bm)
+            let n = radial_count_api(bm, l, API_JF)
+            if n > 2 {
+                for g in faces { g.api_off(mut bm, API_JF) }
+                return failed
+            }
+            if n == 1 {
+                edges.push(e)
+                if v1.is_nil() { v1 = l.v(bm); v2 = e.other_vert(bm, v1) }
+            } else if n == 2 {
+                let (a, b) = (e.v1(bm), e.v2(bm))
+                let (d1, d2) = (vert_is_manifold_flagged(bm, a, API_JF), vert_is_manifold_flagged(bm, b, API_JF))
+                if !d1 && !d2 && !e.api_has(bm, API_JF) {
+                    // An edge that a third face uses stays, else that face would go too.
+                    if !e.face_count_is_over(bm, 2) {
+                        if del { del_edges.push(e) }
+                        e.api_on(mut bm, API_JF)
+                    }
+                } else {
+                    if d1 && !a.api_has(bm, API_JF) { if del { del_verts.push(a) }; a.api_on(mut bm, API_JF) }
+                    if d2 && !b.api_has(bm, API_JF) { if del { del_verts.push(b) }; b.api_on(mut bm, API_JF) }
+                }
+            }
+        }
+    }
+    let f_new = if edges.is_empty() { Face.NIL } else { bm.face_create_ngon(v1, v2, edges, faces[0]) }
+    if f_new.is_nil() {
+        for f in faces { f.api_off(mut bm, API_JF) }
+        return failed
+    }
+    let double = bm.face_find_double(f_new)
+    if !double.is_nil() && !keep_double {
+        bm.face_kill(f_new)
+        f_new = double
+    } else {
+        for l in f_new.loops(bm) {
+            let l2 = l.radial_next(bm)
+            while l2 != l && !l2.f(bm).api_has(bm, API_JF) { l2 = l2.radial_next(bm) }
+            if l2 != l {
+                if l2.v(bm) != l.v(bm) { l2 = l2.next(bm) }
+                bm.loop_attrs_copy(l2, l)
+            }
+        }
+    }
+    for f in faces { f.api_off(mut bm, API_JF) }
+    f_new.api_off(mut bm, API_JF)
+    if del {
+        for e in del_edges { bm.edge_kill(e) }
+        for v in del_verts { bm.vert_kill(v) }
+    } else { for f in faces { bm.face_kill(f) } }
+    if had_active && bm.act_face.is_nil() { bm.act_face = f_new }
+    Joined { face: f_new, double: if keep_double { double } else { Face.NIL } }
+}
+
+/// Splits a face by an edge between two of its corners. Answers the new face and its corner on the
+/// new edge. `bmesh_kernel_split_face_make_edge`.
+priv fn split_face_make_edge(mut bm: BMesh, f: Face, l_v1: Loop, l_v2: Loop, example: Edge, no_double: bool) -> (Face, Loop) {
+    let (v1, v2) = (l_v1.v(bm), l_v2.v(bm))
+    let e = if no_double { bm.edge_ensure(v1, v2, example) } else { bm.edge_create(v1, v2, example) }
+    let f2 = face_alloc(mut bm)
+    bm.face_attrs_copy(f, f2)
+    let l_f1 = loop_create(mut bm, v2, e, f, l_v2)
+    let l_f2 = loop_create(mut bm, v1, e, f2, l_v1)
+    let (p1, p2) = (l_v1.prev(bm), l_v2.prev(bm))
+    bm.l[l_f1.at()].prev = p2
+    bm.l[l_f2.at()].prev = p1
+    bm.l[p2.at()].next = l_f1
+    bm.l[p1.at()].next = l_f2
+    bm.l[l_f1.at()].next = l_v1
+    bm.l[l_f2.at()].next = l_v2
+    bm.l[l_v1.at()].prev = l_f1
+    bm.l[l_v2.at()].prev = l_f2
+    // The first corner stays the first of the face it is in, and the other face starts at a place
+    // as much like it as can be.
+    let first = f.first(bm)
+    let in_f1 = false
+    let l = l_f1
+    while true {
+        if l == first { in_f1 = true }
+        l = l.next(bm)
+        if l == l_f1 { break }
+    }
+    if in_f1 {
+        bm.f[f2.at()].l_first = if first.prev(bm) == l_f1 { l_f2.prev(bm) } else if first.next(bm) == l_f1 { l_f2.next(bm) } else { l_f2 }
+    } else {
+        bm.f[f2.at()].l_first = first
+        bm.f[f.at()].l_first = if first.prev(bm) == l_f2 { l_f1.prev(bm) } else if first.next(bm) == l_f2 { l_f1.next(bm) } else { l_f1 }
+    }
+    let n: u32 = 0
+    let start = f2.first(bm)
+    l = start
+    while true {
+        bm.l[l.at()].f = f2
+        n += 1
+        l = l.next(bm)
+        if l == start { break }
+    }
+    radial_loop_append(mut bm, e, l_f1)
+    radial_loop_append(mut bm, e, l_f2)
+    bm.f[f2.at()].len = n
+    bm.f[f.at()].len = f.len(bm) + 2 - n
+    (f2, l_f2)
+}
+
+/// Splits an edge by a vertex where `tv` is. The new edge is the one at `tv`.
+/// `bmesh_kernel_split_edge_make_vert`.
+priv fn split_edge_make_vert(mut bm: BMesh, tv: Vert, e: Edge) -> (Vert, Edge) {
+    let v_new = bm.vert_create(tv.co(bm), tv)
+    let e_new = bm.edge_create(tv, v_new, e)
+    disk_edge_remove(mut bm, e_new, tv)
+    disk_edge_remove(mut bm, e_new, v_new)
+    disk_vert_replace(mut bm, e, v_new, tv)
+    disk_edge_append(mut bm, e_new, v_new)
+    disk_edge_append(mut bm, e_new, tv)
+    let l_next = e.l(bm)
+    bm.e[e.at()].l = Loop.NIL
+    while !l_next.is_nil() {
+        let l = l_next
+        let f = l.f(bm)
+        bm.f[f.at()].len += 1
+        l_next = if l.radial_next(bm) != l { l.radial_next(bm) } else { Loop.NIL }
+        radial_loop_unlink(mut bm, l)
+        let l_new = loop_create(mut bm, v_new, Edge.NIL, f, l)
+        let after = l.next(bm)
+        bm.l[l_new.at()].prev = l
+        bm.l[l_new.at()].next = after
+        bm.l[l.at()].next = l_new
+        bm.l[after.at()].prev = l_new
+        let (new_on, old_on) = if e.has_verts(bm, v_new, after.v(bm)) { (e, e_new) } else { (e_new, e) }
+        radial_loop_append(mut bm, new_on, l_new)
+        radial_loop_append(mut bm, old_on, l)
+    }
+    (v_new, e_new)
+}
+
+/// What `join_edge_kill_vert` does with what it leaves behind.
+@derive(Copy)
+struct JoinEdge { del: bool, check_exists: bool, kill_degenerate: bool, kill_duplicate: bool }
+
+/// Removes an edge and one of its vertices, which has just one other edge: that one takes its
+/// place. `bmesh_kernel_join_edge_kill_vert`.
+fn join_edge_kill_vert(mut bm: BMesh, e_kill: Edge, v_kill: Vert, how: JoinEdge) -> Edge {
+    if !e_kill.has_vert(bm, v_kill) || v_kill.edge_count_at_most(bm, 3) != 2 { return Edge.NIL }
+    let e_old = e_kill.disk_next(bm, v_kill)
+    let v_target = e_kill.other_vert(bm, v_kill)
+    let v_old = e_old.other_vert(bm, v_kill)
+    if e_old.has_verts(bm, v_kill, v_target) { return Edge.NIL }
+    let degenerate: Vec<Face> = []
+    let duplicates: Vec<Face> = []
+    let e_splice = if how.check_exists { bm.edge_exists(v_target, v_old) } else { Edge.NIL }
+    disk_vert_replace(mut bm, e_old, v_target, v_kill)
+    disk_edge_remove(mut bm, e_kill, v_target)
+    for l in e_kill.loops(bm) {
+        let (next, prev, f) = (l.next(bm), l.prev(bm), l.f(bm))
+        if next.v(bm) == v_kill { bm.l[next.at()].v = v_target }
+        bm.l[next.at()].prev = prev
+        bm.l[prev.at()].next = next
+        if f.first(bm) == l { bm.f[f.at()].l_first = next }
+        bm.f[f.at()].len -= 1
+        if how.kill_degenerate && f.len(bm) < 3 { degenerate.push(f) } else if how.kill_duplicate { duplicates.push(f) }
+        kill_only_loop(mut bm, l)
+    }
+    kill_only_edge(mut bm, e_kill)
+    if how.del { kill_only_vert(mut bm, v_kill) } else { bm.v[v_kill.at()].e = Edge.NIL }
+    if !e_splice.is_nil() { let _ = bm.edge_splice(e_old, e_splice) }
+    while degenerate.try_pop() is .Some(f) { bm.face_kill(f) }
+    while duplicates.try_pop() is .Some(f) { if !bm.face_find_double(f).is_nil() { bm.face_kill(f) } }
+    e_old
+}
+
+/// Joins `v_kill` to the other vertex of the edge, which goes. Answers the vertex that stays.
+/// `bmesh_kernel_join_vert_kill_edge`.
+priv fn join_vert_kill_edge(mut bm: BMesh, e_kill: Edge, v_kill: Vert, del: bool, check_exists: bool, kill_degenerate: bool) -> Vert {
+    let v_target = e_kill.other_vert(bm, v_kill)
+    let degenerate: Vec<Face> = []
+    for l in e_kill.loops(bm) {
+        let (next, prev, f) = (l.next(bm), l.prev(bm), l.f(bm))
+        if next.v(bm) == v_kill { bm.l[next.at()].v = v_target }
+        bm.l[next.at()].prev = prev
+        bm.l[prev.at()].next = next
+        if f.first(bm) == l { bm.f[f.at()].l_first = next }
+        bm.f[f.at()].len -= 1
+        if kill_degenerate && f.len(bm) < 3 { degenerate.push(f) }
+        kill_only_loop(mut bm, l)
+    }
+    bm.e[e_kill.at()].l = Loop.NIL
+    bm.edge_kill(e_kill)
+    if !v_target.e(bm).is_nil() {
+        while !v_kill.e(bm).is_nil() {
+            let e = v_kill.e(bm)
+            let e_target = if check_exists { bm.edge_exists(v_target, e.other_vert(bm, v_kill)) } else { Edge.NIL }
+            edge_vert_swap(mut bm, e, v_target, v_kill)
+            if !e_target.is_nil() { let _ = bm.edge_splice(e_target, e) }
+        }
+    }
+    while degenerate.try_pop() is .Some(f) { bm.face_kill(f) }
+    if del { kill_only_vert(mut bm, v_kill) }
+    v_target
+}
+
+/// Whether joining two vertices would put two edges in one place.
+pub fn BMesh.vert_splice_check_double_edge(bm: BMesh, a: Vert, b: Vert) -> bool {
+    if a.e(bm).is_nil() || b.e(bm).is_nil() { return false }
+    let around = [e.other_vert(bm, a) for e in a.edges(bm)]
+    for e in b.edges(bm) { if around.contains(e.other_vert(bm, b)) { return true } }
+    false
+}
+
+/// Whether the corners from `a` to `a_end` are at the same vertices as those from `b`, going
+/// the same way or, with `swap`, the other way round the second face.
+priv fn overlap_subset(bm: BMesh, a: Loop, a_end: Loop, b: Loop, swap: bool) -> bool {
+    let (x, y) = (a, b)
+    while true {
+        if x.v(bm) != y.v(bm) { return false }
+        if x == a_end { return true }
+        x = x.next(bm)
+        y = if swap { y.prev(bm) } else { y.next(bm) }
+    }
+    true
+}
+
+/// Whether joining two vertices would put two faces in one place.
+pub fn BMesh.vert_splice_check_double_face(bm: BMesh, a: Vert, b: Vert) -> bool {
+    for x in a.loops(bm) {
+        for y in b.loops(bm) {
+            if x.f(bm).len(bm) != y.f(bm).len(bm) { continue }
+            let (xn, xp, yn, yp) = (x.next(bm), x.prev(bm), y.next(bm), y.prev(bm))
+            if xn.v(bm) == yn.v(bm) && xp.v(bm) == yp.v(bm) {
+                if overlap_subset(bm, xn.next(bm), xp.prev(bm), yn.next(bm), false) { return true }
+            } else if xn.v(bm) == yp.v(bm) && xp.v(bm) == yn.v(bm) {
+                if overlap_subset(bm, xn.next(bm), xp.prev(bm), yp.prev(bm), true) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether taking a vertex with two edges out would make a face that exists already.
+pub fn BMesh.vert_collapse_check_double_face(bm: BMesh, v: Vert) -> bool {
+    let first = v.e(bm).l(bm)
+    if first.is_nil() { return false }
+    let e_b = if first.v(bm) == v { first.prev(bm).e(bm) } else { first.next(bm).e(bm) }
+    let e_exists = bm.edge_exists(v.e(bm).other_vert(bm, v), e_b.other_vert(bm, v))
+    if e_exists.is_nil() || e_exists.l(bm).is_nil() { return false }
+    for l in v.e(bm).loops(bm) {
+        if l.f(bm).len(bm) <= 3 { continue }
+        let at_v = if l.v(bm) == v { l } else if l.next(bm).v(bm) == v { l.next(bm) } else { l.prev(bm) }
+        let (beg, end) = (at_v.next(bm), at_v.prev(bm))
+        for x in e_exists.loops(bm) {
+            if l.f(bm).len(bm) - 1 != x.f(bm).len(bm) { continue }
+            let swap = beg.v(bm) == x.v(bm)
+            let x_beg = if swap { x } else { x.next(bm) }
+            if overlap_subset(bm, beg.next(bm), end.prev(bm), if swap { x_beg.prev(bm) } else { x_beg.next(bm) }, swap) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a split from `a` to `b` would make a face that exists already. `len` is the number of
+/// corners from `a` to `b`, both counted.
+pub fn BMesh.face_split_check_double_face(bm: BMesh, a: Loop, b: Loop, len: u32) -> bool {
+    let other = a.f(bm).len(bm) - len + 2
+    !bm.face_exists_subset(a, b, len).is_nil() || !bm.face_exists_subset(b, a, other).is_nil()
+}
+
+/// Moves everything on `src` to `dst` and removes `src`. They must share no edge and no face.
+pub fn BMesh.vert_splice(mut bm: BMesh, dst: Vert, src: Vert) -> bool {
+    if src == dst { return false }
+    while !src.e(bm).is_nil() { let e = src.e(bm); edge_vert_swap(mut bm, e, dst, src) }
+    bm.vert_kill(src)
+    true
+}
+
+/// Whether more than one corner is on the edge.
+priv fn supports_separate(bm: BMesh, e: Edge) -> bool { !e.l(bm).is_nil() && e.l(bm).radial_next(bm) != e.l(bm) }
+
+/// Gives each fan of faces around `v` a vertex of its own. Answers all of them, `v` first.
+/// `bmesh_kernel_vert_separate`.
+priv fn kernel_vert_separate(mut bm: BMesh, v: Vert, copy_select: bool) -> Vec<Vert> {
+    let out: Vec<Vert> = [v]
+    if v.e(bm).is_nil() { return out }
+    let around = v.edges(bm)
+    for e in around { e.api_on(mut bm, API_WALK) }
+    let found: u64 = 0
+    let made: Vec<Vert> = []
+    while true {
+        let fan: Vec<Edge> = []
+        let search: Vec<Edge> = []
+        let e = v.e(bm)
+        e.api_off(mut bm, API_WALK)
+        while true {
+            fan.push(e)
+            found += 1
+            for l in e.loops(bm) {
+                let next = if l.v(bm) == v { l.prev(bm).e(bm) } else { l.next(bm).e(bm) }
+                if next.api_has(bm, API_WALK) { next.api_off(mut bm, API_WALK); search.push(next) }
+            }
+            if search.try_pop() is .Some(more) { e = more } else { break }
+        }
+        if found == around.len() { break }
+        let v_new = bm.vert_create(v.co(bm), v)
+        if copy_select { bm.vert_select_copy(v_new, v) }
+        while fan.try_pop() is .Some(x) { edge_vert_swap(mut bm, x, v_new, v) }
+        made.push(v_new)
+    }
+    // Blender takes the new ones off a stack.
+    while made.try_pop() is .Some(x) { out.push(x) }
+    out
+}
+
+/// Puts edges back together that lie in one place after all.
+priv fn vert_separate_cleanup(mut bm: BMesh, separated: Vec<Vec<Edge>>) {
+    let i = separated.len()
+    while i > 0 {
+        i -= 1
+        let list = separated[i].clone()
+        let a: u64 = 0
+        while a + 1 < list.len() {
+            let b = a + 1
+            while b < list.len() {
+                let (e, orig) = (list[b], list[a])
+                if e.v1(bm) == orig.v1(bm) && e.v2(bm) == orig.v2(bm) && bm.edge_splice(orig, e) { let _ = list.remove(b) ?? e } else { b += 1 }
+            }
+            a += 1
+        }
+    }
+}
+
+/// Splits `edges`, which are at `v`, and then `v` itself into one for each side.
+pub fn BMesh.vert_separate(mut bm: BMesh, v: Vert, edges: [Edge], copy_select: bool) -> Vec<Vert> {
+    let separated: Vec<Vec<Edge>> = []
+    for e in edges {
+        if !supports_separate(bm, e) { continue }
+        let made: Vec<Edge> = []
+        while supports_separate(bm, e) {
+            let l = e.l(bm)
+            bm.edge_separate(e, l, copy_select)
+            made.push(l.e(bm))
+        }
+        made.push(e)
+        made.reverse()
+        separated.push(move made)
+    }
+    let out = kernel_vert_separate(mut bm, v, copy_select)
+    vert_separate_cleanup(mut bm, separated)
+    out
+}
+
+/// Like `vert_separate`, for the edges at `v` with the header flag `f`.
+pub fn BMesh.vert_separate_with(mut bm: BMesh, v: Vert, f: u8, copy_select: bool) -> Vec<Vert> {
+    // New edges go to the end of the cycle, so the edges there now are the ones to look at.
+    let edges = v.edges(bm)
+    edges.retain { e => e.has(bm, f) }
+    bm.vert_separate(v, edges, copy_select)
+}
+
+/// Moves the corners of `src` to `dst`, which has the same vertices, and removes `src`.
+pub fn BMesh.edge_splice(mut bm: BMesh, dst: Edge, src: Edge) -> bool {
+    if !src.has_vert(bm, dst.v1(bm)) || !src.has_vert(bm, dst.v2(bm)) { return false }
+    while !src.l(bm).is_nil() {
+        let l = src.l(bm)
+        radial_loop_remove(mut bm, src, l)
+        radial_loop_append(mut bm, dst, l)
+    }
+    bm.edge_kill(src)
+    true
+}
+
+/// Takes the corner `l` off the edge `e`, onto a new edge in the same place.
+pub fn BMesh.edge_separate(mut bm: BMesh, e: Edge, l: Loop, copy_select: bool) {
+    if e.is_boundary(bm) { return }
+    if l == e.l(bm) { bm.e[e.at()].l = l.radial_next(bm) }
+    let e_new = bm.edge_create(e.v1(bm), e.v2(bm), e)
+    radial_loop_remove(mut bm, e, l)
+    radial_loop_append(mut bm, e_new, l)
+    if copy_select { bm.edge_select_copy(e_new, e) }
+}
+
+/// Gives a corner a vertex of its own, and takes its face off the faces around.
+/// `bmesh_kernel_unglue_region_make_vert`.
+pub fn BMesh.face_loop_separate(mut bm: BMesh, l: Loop) -> Vert {
+    let v = l.v(bm)
+    if !l.e(bm).is_boundary(bm) { bm.edge_separate(l.e(bm), l, false) }
+    let prev = l.prev(bm)
+    if !prev.e(bm).is_boundary(bm) { bm.edge_separate(prev.e(bm), prev, false) }
+    let (a, b) = (l.e(bm), prev.e(bm))
+    let e = v.e(bm)
+    // Blender means to look for an edge the corner does not use, and stops at the first it does. So a
+    // vertex with just these two edges is split all the same, and stays behind alone.
+    while e != a && e != b {
+        e = e.disk_next(bm, v)
+        if e == v.e(bm) { return v }
+    }
+    bm.v[v.at()].e = a
+    let v_new = bm.vert_create(v.co(bm), v)
+    edge_vert_swap(mut bm, a, v_new, v)
+    edge_vert_swap(mut bm, b, v_new, v)
+    v_new
+}
+
+/// Gives several corners at one vertex a vertex of their own, together.
+/// `bmesh_kernel_unglue_region_make_vert_multi`.
+pub fn BMesh.face_loop_separate_multi(mut bm: BMesh, loops: [Loop]) -> Vert {
+    let v = loops[0].v(bm)
+    for l in loops {
+        l.api_on(mut bm, API_WALK)
+        l.next(bm).api_on(mut bm, API_WALK)
+        l.prev(bm).api_on(mut bm, API_WALK)
+        l.e(bm).api_on(mut bm, API_WALK)
+        l.prev(bm).e(bm).api_on(mut bm, API_WALK)
+    }
+    let edges: Vec<Edge> = []
+    let (mixed_edge, mixed_loop) = (false, false)
+    for e in v.edges(bm) {
+        if !e.api_has(bm, API_WALK) { mixed_edge = true; continue }
+        for l in e.loops(bm) {
+            if !l.api_has(bm, API_WALK) {
+                // The cycle starts at a corner that is not ours, which marks the edge as shared.
+                bm.e[e.at()].l = l
+                mixed_loop = true
+                break
+            }
+        }
+        edges.push(e)
+    }
+    let v_new = v
+    if mixed_loop || mixed_edge {
+        v_new = bm.vert_create(v.co(bm), v)
+        for e in edges {
+            e.api_off(mut bm, API_WALK)
+            if e.l(bm).api_has(bm, API_WALK) { disk_vert_replace(mut bm, e, v_new, v); continue }
+            let e_new = if e.v1(bm) == v { bm.edge_create(v_new, e.v2(bm), e) } else { bm.edge_create(e.v1(bm), v_new, e) }
+            for l in e.loops(bm) {
+                if l.api_has(bm, API_WALK) {
+                    radial_loop_remove(mut bm, e, l)
+                    radial_loop_append(mut bm, e_new, l)
+                }
+            }
+        }
+    }
+    for l in loops {
+        bm.l[l.at()].v = v_new
+        l.api_off(mut bm, API_WALK)
+        l.prev(bm).api_off(mut bm, API_WALK)
+        l.next(bm).api_off(mut bm, API_WALK)
+        l.prev(bm).e(bm).api_off(mut bm, API_WALK)
+        l.e(bm).api_off(mut bm, API_WALK)
+    }
+    v_new
+}
+
+/// Gives the fan of faces around the corner `l` a vertex of its own.
+/// `bmesh_kernel_unglue_region_make_vert_multi_isolated`.
+pub fn BMesh.face_loop_separate_multi_isolated(mut bm: BMesh, l: Loop) -> Vert {
+    let v = l.v(bm)
+    let v_new = bm.vert_create(v.co(bm), v)
+    edge_vert_swap_recursive(mut bm, l.e(bm), v_new, v)
+    v_new
+}
+
+priv fn edge_vert_swap_recursive(mut bm: BMesh, e: Edge, dst: Vert, src: Vert) {
+    disk_vert_replace(mut bm, e, dst, src)
+    for l in e.loops(bm) {
+        let next = l.next(bm)
+        if l.v(bm) == src {
+            bm.l[l.at()].v = dst
+            let other = l.prev(bm).e(bm)
+            if other.has_vert(bm, src) { edge_vert_swap_recursive(mut bm, other, dst, src) }
+        } else if next.v(bm) == src {
+            bm.l[next.at()].v = dst
+            let other = next.e(bm)
+            if other.has_vert(bm, src) { edge_vert_swap_recursive(mut bm, other, dst, src) }
+        }
+    }
+}
+
+/// Lets two faces trade corners, normal, material and flags. The attributes stay.
+fn face_swap_data(mut bm: BMesh, a: Face, b: Face) {
+    for l in a.loops(bm) { bm.l[l.at()].f = b }
+    for l in b.loops(bm) { bm.l[l.at()].f = a }
+    let (x, y) = (bm.f[a.at()], bm.f[b.at()])
+    let (i, j) = (x.h.index, y.h.index)
+    x.h.index = j
+    y.h.index = i
+    bm.f[a.at()] = y
+    bm.f[b.at()] = x
+}

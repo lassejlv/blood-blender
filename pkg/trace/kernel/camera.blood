@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/kernel/camera/camera.h, projection.h, scene/camera.cpp, scene/film.cpp,
+// util/math_cdf.h, math_cdf.cpp (Apache-2.0, Blender Foundation; projections from Open Shading Language, BSD-3-Clause).
+
+namespace trace
+
+const FILTER_SIZE: u64 = 1024
+const SHUTTER_SIZE: u64 = 256
+
+@derive(Copy)
+pub struct Ray {
+    p: math.Vec3
+    d: math.Vec3
+    tmin: f32 = 0.0
+    tmax: f32 = FLT_MAX
+    time: f32 = 0.5
+    /// How wide the ray is and how fast it widens: compact ray differentials.
+    dp: f32 = 0.0
+    dd: f32 = 0.0
+    // Primitives the ray must not hit: the one it leaves and the light it goes to.
+    self_prim: u32 = NONE
+    self_object: u32 = NONE
+    light_prim: u32 = NONE
+    light_object: u32 = NONE
+}
+
+/// `KernelCamera`
+pub struct KCamera {
+    lens: Lens
+    width: f32
+    height: f32
+    world: Affine
+    from_world: Affine
+    raster_to_camera: Projection
+    world_to_raster: Projection
+    motion: Vec<Decomposed>
+    /// `perspective_pre` and `perspective_post`, when the lens zooms.
+    zoom: Option<(Projection, Projection)>
+    dx: math.Vec3
+    dy: math.Vec3
+    near: f32
+    clip_length: f32
+    aperture: f32
+    focal_distance: f32
+    blades: f32
+    blades_rotation: f32
+    inv_aperture_ratio: f32
+    sensor_width: f32
+    sensor_height: f32
+    shutter: f32
+    shutter_table: Vec<f32>
+    pixel_jitter: Option<math.Vec2>
+    rolling_shutter: Option<f32>
+    interocular_offset: f32
+    convergence_distance: f32
+    pole_merge: Option<(f32, f32)>
+}
+
+/// `util_cdf_invert` over a cumulative sum of `at(x)` between `from` and `to`.
+priv fn inverted_cdf(values: [f32], from: f32, to: f32, size: u64, symmetric: bool) -> Vec<f32> {
+    let cdf: Vec<f32> = [0.0]
+    for i in 0..values.len() { cdf.push(cdf[i] + values[i].abs()) }
+    let n = cdf.len()
+    let total = cdf[n - 1]
+    let fac = if total == 0.0 { 0.0 } else { 1.0 / total }
+    for i in 0..n { cdf[i] *= fac }
+    cdf[n - 1] = 1.0
+    let range = to - from
+    let out: Vec<f32> = Vec.filled(size, 0.0)
+    if symmetric {
+        let half = (size - 1) / 2
+        for i in 0..half + 1 {
+            let x = i.to_f32() / half.to_f32()
+            let index = upper_bound(cdf, x)
+            let t: f32 = 0.0
+            if index < n - 1 { t = (x - cdf[index]) / (cdf[index + 1] - cdf[index]) } else { index = n - 1 }
+            let y = ((index.to_f32() + t) / (size - 1).to_f32()) * (2.0 * range)
+            out[half + i] = 0.5 * (1.0 + y)
+            out[half - i] = 0.5 * (1.0 - y)
+        }
+        return out
+    }
+    let inv = 1.0 / size.to_f32()
+    for i in 0..size {
+        let x = (i.to_f32() + 0.5) * inv
+        let index = upper_bound(cdf, x) - 1
+        let t: f32 = 0.0
+        if index < n - 1 { t = (x - cdf[index]) / (cdf[index + 1] - cdf[index]) } else { index = size }
+        out[i] = from + range * (index.to_f32() + t) * inv
+    }
+    out
+}
+
+/// `std::upper_bound`: how many values are not above `x`.
+priv fn upper_bound(v: [f32], x: f32) -> u64 {
+    let lo: u64 = 0
+    let len = v.len()
+    while len > 0 {
+        let half = len / 2
+        if x < v[lo + half] { len = half } else { lo += half + 1; len -= half + 1 }
+    }
+    lo
+}
+
+/// `filter_table`: where in the pixel's neighbourhood a random number lands, for a pixel filter.
+pub fn filter_table(filter: Filter, size: f32) -> Vec<f32> {
+    let width = match filter { .Box => size, .Gaussian => size * 3.0, .BlackmanHarris => size * 2.0 }
+    let steps = FILTER_SIZE - 1
+    let values: Vec<f32> = []
+    let to = width * 0.5
+    for i in 0..steps {
+        let x = to * i.to_f32() / (steps - 1).to_f32()
+        values.push(match filter {
+            .Box => 1.0,
+            .Gaussian => { let v = x * (6.0 / width); (-2.0 * v * v).exp() },
+            .BlackmanHarris => {
+                let v = TWO_PI * (x / width + 0.5)
+                0.35875 - 0.48829 * v.cos() + 0.14128 * (2.0 * v).cos() - 0.01168 * (3.0 * v).cos()
+            },
+        })
+    }
+    inverted_cdf(values, 0.0, to, FILTER_SIZE, true)
+}
+
+/// `shutter_curve_eval`
+priv fn shutter_at(x: f32, curve: [f32]) -> f32 {
+    if curve.is_empty() { return 1.0 }
+    let n = curve.len()
+    let at = saturate(x) * n.to_f32() - 1.0
+    let index = at.to_i32()
+    let frac = at - index.to_f32()
+    if index < 0 { return mix(curve[0], curve[0], frac) }
+    let i = index.to_u64()
+    if i + 1 < n { mix(curve[i], curve[i + 1], frac) } else { curve[n - 1] }
+}
+
+priv fn shutter_table(curve: [f32]) -> Vec<f32> {
+    let steps = SHUTTER_SIZE - 1
+    let values: Vec<f32> = [shutter_at(i.to_f32() / (steps - 1).to_f32(), curve) for i in 0..steps]
+    inverted_cdf(values, 0.0, 1.0, SHUTTER_SIZE, false)
+}
+
+/// `lookup_table_read`
+@inline(always)
+priv fn lookup(table: [f32], at: f32) -> f32 {
+    let last = table.len() - 1
+    let x = saturate(at) * last.to_f32()
+    let i = std.num.min(x.to_u64(), last)
+    let t = x - i.to_f32()
+    if t == 0.0 { return table[i] }
+    (1.0 - t) * table[i] + t * table[std.num.min(i + 1, last)]
+}
+
+/// `Camera::update`
+pub fn KCamera.new(c: Camera) -> KCamera {
+    let v = c.viewplane
+    let w = c.width.to_f32()
+    let h = c.height.to_f32()
+    let ndc_to_raster = Affine.scaling(w, h, 1.0)
+    let screen_to_ndc = Affine.scaling(1.0 / (v.right - v.left), 1.0 / (v.top - v.bottom), 1.0).mul(Affine.translation(-v.left, -v.bottom, 0.0))
+    let screen_to_raster = ndc_to_raster.mul(screen_to_ndc)
+    let raster_to_screen = Projection.from_affine(inverse_transform(screen_to_raster, true))
+    let camera_to_screen = match c.lens {
+        .Perspective { fov } => Projection.perspective(fov, c.near, c.far),
+        .Orthographic => Projection.orthographic(c.near, c.far),
+        _ => Projection.from_affine(Affine {}),
+    }
+    let raster_to_camera = camera_to_screen.inverse().mul(raster_to_screen)
+    let dx = ZERO3
+    let dy = ZERO3
+    if c.lens is .Orthographic {
+        dx = raster_to_camera.dir(v3(1.0, 0.0, 0.0))
+        dy = raster_to_camera.dir(v3(0.0, 1.0, 0.0))
+    } else if c.lens is .Perspective { .. } {
+        let o = raster_to_camera.point(ZERO3)
+        dx = raster_to_camera.point(v3(1.0, 0.0, 0.0)).sub(o)
+        dy = raster_to_camera.point(v3(0.0, 1.0, 0.0)).sub(o)
+    }
+    let from_world = c.transform.inverse()
+    let blur = c.shutter >= 0.0
+    let moving = false
+    for m in c.motion { if m != c.transform { moving = true } }
+    let zoom: Option<(Projection, Projection)> = .None
+    if blur && c.fov_motion is .Some(f) && c.lens is .Perspective { .. } {
+        let pre = Projection.perspective(f.0, c.near, c.far).inverse().mul(raster_to_screen)
+        let post = Projection.perspective(f.1, c.near, c.far).inverse().mul(raster_to_screen)
+        zoom = .Some((pre, post))
+    }
+    KCamera {
+        lens: c.lens, width: w, height: h, world: c.transform, from_world, raster_to_camera,
+        world_to_raster: Projection.from_affine(screen_to_raster).mul(camera_to_screen).mul(Projection.from_affine(from_world)),
+        motion: if blur && moving { decompose_motion(c.motion) } else { [] },
+        zoom, dx: c.transform.dir(dx), dy: c.transform.dir(dy), near: c.near,
+        clip_length: if c.far == FLT_MAX { FLT_MAX } else { c.far - c.near },
+        aperture: c.aperture, focal_distance: fmax(c.focal_distance, 0.00001),
+        blades: if c.blades < 3 { 0.0 } else { c.blades.to_f32() }, blades_rotation: c.blades_rotation,
+        inv_aperture_ratio: 1.0 / c.aperture_ratio, sensor_width: c.sensor_width, sensor_height: c.sensor_height,
+        shutter: c.shutter, shutter_table: if blur { shutter_table(c.shutter_curve) } else { [] },
+        pixel_jitter: .None,
+        rolling_shutter: c.rolling_shutter, interocular_offset: c.interocular_offset,
+        convergence_distance: c.convergence_distance, pole_merge: c.pole_merge,
+    }
+}
+
+priv fn KCamera.lens_point(c: KCamera, r: math.Vec2) -> math.Vec2 {
+    let p = if c.blades == 0.0 { sample_disk(r) } else { sample_polygon(c.blades, c.blades_rotation, r) }
+    v2(p.x * c.inv_aperture_ratio * c.aperture, p.y * c.aperture)
+}
+
+priv fn KCamera.world_at(c: KCamera, time: f32) -> Affine {
+    if c.motion.is_empty() { c.world } else { motion_at(c.motion, 0, c.motion.len(), time) }
+}
+
+/// `spherical_stereo_transform`
+priv fn KCamera.stereo(c: KCamera, mut p: math.Vec3, mut d: math.Vec3) {
+    let offset = c.interocular_offset
+    if c.pole_merge is .Some(m) {
+        let altitude = safe_asin(d.z).abs()
+        if altitude > m.1 { offset = 0.0 }
+        else if altitude > m.0 { offset *= ((altitude - m.0) / (m.1 - m.0) * PI_2).cos() }
+    }
+    let side = normalize(d.cross(v3(0.0, 0.0, 1.0)))
+    let by = side.scale(offset)
+    p = p.add(by)
+    if c.convergence_distance != FLT_MAX { d = normalize(d.scale(c.convergence_distance).sub(by)) }
+}
+
+priv fn KCamera.perspective(c: KCamera, x: f32, y: f32, lens: math.Vec2, time: f32) -> Ray {
+    let raster = v3(x, y, 0.0)
+    let at = c.raster_to_camera.point(raster)
+    if c.zoom is .Some(z) {
+        if time < 0.5 { let pre = z.0.point(raster); at = madd(pre, at.sub(pre), time * 2.0) }
+        else { let post = z.1.point(raster); at = madd(at, post.sub(at), (time - 0.5) * 2.0) }
+    }
+    let p = ZERO3
+    let d = at
+    if c.aperture > 0.0 {
+        let uv = c.lens_point(lens)
+        let focus = d.scale(c.focal_distance / d.z)
+        p = v3(uv.x, uv.y, 0.0)
+        d = normalize(focus.sub(p))
+    }
+    let world = c.world_at(time)
+    p = world.point(p)
+    d = normalize_len(world.dir(d)).d
+    let center = world.dir(at)
+    let ray = Ray { p, d, time }
+    if c.interocular_offset == 0.0 {
+        let n = normalize(center)
+        ray.dd = 0.5 * (len3(normalize(center.add(c.dx)).sub(n)) + len3(normalize(center.add(c.dy)).sub(n)))
+    } else {
+        c.stereo(mut p, mut d)
+        ray.p = p
+        ray.d = d
+        let o = world.point(ZERO3)
+        let ps: [math.Vec3; 3] = [o, o, o]
+        let ds: [math.Vec3; 3] = [
+            normalize(center),
+            normalize(world.dir(c.raster_to_camera.point(v3(x + 1.0, y, 0.0)))),
+            normalize(world.dir(c.raster_to_camera.point(v3(x, y + 1.0, 0.0)))),
+        ]
+        for i in 0u64..3 { c.stereo(mut ps[i], mut ds[i]) }
+        ray.dp = 0.5 * (len3(ps[1].sub(ps[0])) + len3(ps[2].sub(ps[0])))
+        ray.dd = 0.5 * (len3(ds[1].sub(ds[0])) + len3(ds[2].sub(ds[0])))
+    }
+    let z_inv = 1.0 / normalize(at).z
+    let near = c.near * z_inv
+    ray.p = madd(ray.p, ray.d, near)
+    ray.dp += near * ray.dd
+    ray.tmax = c.clip_length * z_inv
+    ray
+}
+
+priv fn KCamera.orthographic(c: KCamera, x: f32, y: f32, lens: math.Vec2, time: f32) -> Ray {
+    let at = c.raster_to_camera.point(v3(x, y, 0.0))
+    let d = v3(0.0, 0.0, 1.0)
+    let p = at.add(v3(0.0, 0.0, c.near))
+    if c.aperture > 0.0 {
+        let uv = c.lens_point(lens)
+        let l = v3(uv.x, uv.y, 0.0)
+        d = normalize(d.scale(c.focal_distance).sub(l))
+        p = madd(at.add(l), d, c.near / d.z)
+    }
+    let world = c.world_at(time)
+    Ray { p: world.point(p), d: normalize(world.dir(d)), time, dp: 0.5 * (len3(c.dx) + len3(c.dy)), tmax: c.clip_length }
+}
+
+/// `equirectangular_range_to_direction`
+priv fn equirectangular(u: f32, v: f32, r: [f32; 4]) -> math.Vec3 { spherical_to_direction(r[2] * v + r[3], r[0] * u + r[1]) }
+
+/// `equirectangular_to_direction` for the whole sphere, as world textures use it.
+pub fn equirectangular_to_direction(u: f32, v: f32) -> math.Vec3 { equirectangular(u, v, [-TWO_PI, PI, -PI, PI]) }
+
+/// `direction_to_equirectangular`
+pub fn direction_to_equirectangular(d: math.Vec3) -> math.Vec2 {
+    if is_zero3(d) { return ZERO2 }
+    v2((d.y.atan2(d.x) - PI) / -TWO_PI, ((d.z / len3(d)).acos() - PI) / -PI)
+}
+
+priv fn fisheye(theta: f32, u: f32, v: f32, r: f32) -> math.Vec3 {
+    let phi = safe_acos(safe_div(u, r))
+    if v < 0.0 { phi = -phi }
+    v3(theta.cos(), -phi.cos() * theta.sin(), phi.sin() * theta.sin())
+}
+
+/// `panorama_to_direction`; zero outside the picture circle.
+priv fn KCamera.panorama(c: KCamera, u: f32, v: f32) -> math.Vec3 {
+    let su = (u - 0.5) * c.sensor_width
+    let sv = (v - 0.5) * c.sensor_height
+    match c.lens {
+        .Equirectangular { latitude_min, latitude_max, longitude_min, longitude_max } => equirectangular(u, v, [
+            longitude_min - longitude_max, -longitude_min, latitude_min - latitude_max, -latitude_min + PI_2,
+        ]),
+        .CubemapFace => normalize(v3(1.0, ((0.5 - u) * PI_2).tan(), ((v - 0.5) * PI_2).tan())),
+        .MirrorBall => {
+            let x = 2.0 * u - 1.0
+            let z = 2.0 * v - 1.0
+            if x * x + z * z > 1.0 { return ZERO3 }
+            let dir = v3(x, -fmax(1.0 - x * x - z * z, 0.0).sqrt(), z)
+            let i = v3(0.0, -1.0, 0.0)
+            dir.scale(2.0 * dir.dot(i)).sub(i)
+        },
+        .FisheyeEquidistant { fov } => {
+            let x = (u - 0.5) * 2.0
+            let y = (v - 0.5) * 2.0
+            let r = (x * x + y * y).sqrt()
+            if r > 1.0 { ZERO3 } else { fisheye(r * fov * 0.5, x, y, r) }
+        },
+        .FisheyePolynomial { fov, k0, k1, k2, k3, k4 } => {
+            let r = (su * su + sv * sv).sqrt()
+            let r2 = r * r
+            let theta = -(k0 + (k1 * r + k2 * r2 + k3 * (r2 * r) + k4 * (r2 * r2)))
+            if theta.abs() > 0.5 * fov { ZERO3 } else { fisheye(theta, su, sv, r) }
+        },
+        .CentralCylindrical { u_min, u_max, v_min, v_max } => {
+            let theta = mix(-u_min, -u_max, u)
+            v3(theta.cos(), theta.sin(), mix(v_min, v_max, v))
+        },
+        .FisheyeEquisolid { fov, lens } => {
+            let r = (su * su + sv * sv).sqrt()
+            if r > 2.0 * lens * (fov * 0.25).sin() { ZERO3 } else { fisheye(2.0 * (r / (2.0 * lens)).asin(), su, sv, r) }
+        },
+        _ => ZERO3,
+    }
+}
+
+priv fn KCamera.panorama_at(c: KCamera, x: f32, y: f32) -> math.Vec3 {
+    let p = c.raster_to_camera.point(v3(x, y, 0.0))
+    c.panorama(p.x, p.y)
+}
+
+priv fn KCamera.panoramic(c: KCamera, x: f32, y: f32, lens: math.Vec2, time: f32) -> Option<Ray> {
+    let p = ZERO3
+    let d = c.panorama_at(x, y)
+    if is_zero3(d) { return .None }
+    let ds: [math.Vec3; 3] = [d, c.panorama_at(x + 1.0, y), c.panorama_at(x, y + 1.0)]
+    let ps: [math.Vec3; 3] = [ZERO3, ZERO3, ZERO3]
+    if c.aperture > 0.0 {
+        let uv = c.lens_point(lens)
+        let f = normalize(d)
+        let u = normalize(v3(1.0, 0.0, 0.0).sub(f.scale(f.x)))
+        let v = normalize(f.cross(u))
+        p = u.scale(uv.x).add(v.scale(uv.y))
+        d = normalize(f.scale(c.focal_distance).sub(p))
+    }
+    let world = c.world_at(time)
+    let stereo = c.interocular_offset != 0.0
+    if stereo { c.stereo(mut p, mut d) }
+    let ray = Ray { p: world.point(p), d: normalize(world.dir(d)), time, tmax: c.clip_length }
+    if stereo {
+        for i in 0u64..3 { c.stereo(mut ps[i], mut ds[i]) }
+        let o = world.point(ps[0])
+        ray.dp = 0.5 * (len3(world.point(ps[1]).sub(o)) + len3(world.point(ps[2]).sub(o)))
+    }
+    let n = normalize(world.dir(ds[0]))
+    ray.dd = 0.5 * (len3(normalize(world.dir(ds[1])).sub(n)) + len3(normalize(world.dir(ds[2])).sub(n)))
+    ray.p = madd(ray.p, ray.d, c.near)
+    ray.dp += c.near * ray.dd
+    .Some(ray)
+}
+
+/// `camera_sample`: the ray of a pixel. `None` where a panorama has no picture.
+pub fn KCamera.sample(c: KCamera, filter: [f32], x: u32, y: u32, filter_uv: math.Vec2, time_rand: f32, lens: math.Vec2) -> Option<Ray> {
+    let offset = if c.pixel_jitter is .Some(jitter) { jitter } else { v2(lookup(filter, filter_uv.x), lookup(filter, filter_uv.y)) }
+    let rx = x.to_f32() + offset.x
+    let ry = y.to_f32() + offset.y
+    let time: f32 = 0.5
+    if c.shutter >= 0.0 {
+        time = lookup(c.shutter_table, time_rand)
+        if c.rolling_shutter is .Some(duration) {
+            let row = 1.0 - y.to_f32() / c.height
+            if duration != 0.0 { time = (time - 0.5) * duration + ((row - 0.5) * (1.0 - duration) + 0.5) } else { time = row }
+        }
+    }
+    match c.lens {
+        .Perspective { .. } => .Some(c.perspective(rx, ry, lens, time)),
+        .Orthographic => .Some(c.orthographic(rx, ry, lens, time)),
+        _ => c.panoramic(rx, ry, lens, time),
+    }
+}
+
+/// `Camera::world_to_raster_size`: how much of the world a pixel covers at a point. What the camera does not see counts as
+/// larger, by `offscreen`.
+pub fn KCamera.raster_size(c: KCamera, p: math.Vec3, offscreen: f32) -> f32 {
+    let q = c.from_world.point(p)
+    if !(c.lens is .Perspective { .. } | .Orthographic) {
+        let .Some(ray) = c.panoramic(0.5 * c.width, 0.5 * c.height, v2(0.0, 0.0), 0.5) else { return 1.0 }
+        return ray.dp + len3(q) * ray.dd
+    }
+    let high = c.raster_to_camera.point(v3(c.width, c.height, 0.0))
+    let low = c.raster_to_camera.point(ZERO3)
+    if c.lens is .Orthographic {
+        let size = fmin(len3(c.dx), len3(c.dy))
+        if offscreen <= 1.0 { return size }
+        let near = v3(fmax(low.x, fmin(high.x, q.x)), fmax(low.y, fmin(high.y, q.y)), fmax(0.0, q.z))
+        let far = len3(q.sub(near)) / ((high.x * high.x + high.y * high.y) * 0.5).sqrt()
+        return if far > 0.0 { size + size * far * (offscreen - 1.0) } else { size }
+    }
+    let ahead = c.world.dir(c.raster_to_camera.point(v3(0.5 * c.width, 0.5 * c.height, 0.0)))
+    let dx = if c.dx.dot(c.dx) < c.dy.dot(c.dy) { c.dx } else { c.dy }
+    let d = normalize(ahead)
+    let turn = normalize(ahead.add(dx)).sub(d)
+    let by = turn.scale(len3(q))
+    let size = len3(by.sub(d.scale(by.dot(d))))
+    if offscreen <= 1.0 { return size }
+    let sides: [math.Vec3; 4] = [
+        normalize(v3(high.z, 0.0, -high.x)), normalize(v3(-low.z, 0.0, low.x)), normalize(v3(0.0, high.z, -high.y)), normalize(v3(0.0, -low.z, low.y)),
+    ]
+    let along: [math.Vec3; 4] = [
+        v3(-sides[0].z, 0.0, sides[0].x), v3(sides[1].z, 0.0, -sides[1].x), v3(0.0, -sides[2].z, sides[2].y), v3(0.0, sides[3].z, -sides[3].y),
+    ]
+    let far: f32 = 0.0
+    let out: u32 = 0
+    let behind = false
+    for i in 0u64..4 {
+        let away = q.dot(sides[i])
+        if away <= 0.0 { continue }
+        out += 1
+        if q.dot(along[i]) >= 0.0 { far = fmax(far, away) } else { behind = true }
+    }
+    if out == 4 { far = len3(q) } else if behind { far = if far > 0.0 { fmin(far, len3(q)) } else { len3(q) } }
+    if far > 0.0 { size + len3(turn.sub(d.scale(turn.dot(d)))) * far * (offscreen - 1.0) } else { size }
+}
+
+/// `camera_z_depth`
+pub fn KCamera.depth(c: KCamera, p: math.Vec3) -> f32 {
+    if c.lens is .Perspective { .. } | .Orthographic { c.from_world.point(p).z } else { len3(p.sub(c.world.column(3))) }
+}
+
+/// `camera_distance`
+pub fn KCamera.distance(c: KCamera, p: math.Vec3) -> f32 {
+    let from = p.sub(c.world.column(3))
+    if c.lens is .Orthographic { from.dot(c.world.column(2)).abs() } else { len3(from) }
+}

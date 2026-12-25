@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/operators/bmo_connect.cc, bmo_connect_pair.cc, bmo_connect_concave.cc
+// and bmo_connect_nonplanar.cc, and their operators in source/blender/editors/mesh/editmesh_tools.cc.
+
+namespace mesh_clean
+
+const C_VERT: u16 = 1
+const C_EDGE: u16 = 1
+const C_BESIDE: u16 = 2
+const C_SEEN: u16 = 2
+const C_OUT: u16 = 1
+
+/// `bm_face_connect_verts`: cuts a face between its marked vertices. Answers false when a cut fails.
+priv fn connect_face(mut bm: bmesh.BMesh, start: bmesh.Face, check: bool) -> bool {
+    let f = start
+    let splits: Vec<(bmesh.Loop, bmesh.Loop)> = []
+    let marked: Vec<bmesh.Loop> = []
+    for l in f.loops(bm) {
+        // Not the inner ones of several in a row.
+        if !l.v(bm).o_has(bm, C_VERT) || l.prev(bm).v(bm).o_has(bm, C_VERT) && l.next(bm).v(bm).o_has(bm, C_VERT) { continue }
+        if !marked.is_empty() {
+            let before = marked[marked.len() - 1]
+            if !before.is_adjacent(bm, l) {
+                let e = bm.edge_exists(before.v(bm), l.v(bm))
+                if e.is_nil() || !e.o_has(bm, C_EDGE) { splits.push((before, l)) }
+            }
+        }
+        marked.push(l)
+    }
+    if splits.is_empty() { return true }
+    let (first, last) = (marked[0], marked[marked.len() - 1])
+    if !first.is_adjacent(bm, last) && splits[0] != (first, last) { splits.push((first, last)) }
+    if check { bm.face_splits_check_legal(f, mut splits) }
+    else { splits.retain { s => if bm.vert_pair_share_face_by_angle(s.0.v(bm), s.1.v(bm), false) is .Some((a, _)) { a.f(bm) == f } else { false } } }
+    let pairs = [(s.0.v(bm), s.1.v(bm)) for s in splits]
+    let double: Vec<bmesh.Loop> = []
+    let ok = true
+    for (a, b) in pairs {
+        let there = !bm.edge_exists(a, b).is_nil()
+        let (la, lb) = (f.vert_loop(bm, a), f.vert_loop(bm, b))
+        if la.is_nil() || lb.is_nil() { ok = false; break }
+        let (new, cut) = bm.face_split(f, la, lb, bmesh.Edge.NIL, there)
+        if there { for l in [la, lb] { if !bm.face_find_double(l.f(bm)).is_nil() { double.push(l) } } }
+        if new.is_nil() { ok = false; break }
+        f = new
+        cut.e(bm).o_on(mut bm, C_EDGE)
+    }
+    for l in double { bm.face_kill(l.f(bm)) }
+    ok
+}
+
+/// What `connect_verts` made.
+pub struct Connected { edges: Vec<bmesh.Edge>, failed: bool }
+
+/// `bmo_connect_verts_exec`: cuts the visible faces between these vertices. `check` leaves out cuts
+/// that would cross the outline of a face.
+pub fn connect_verts(mut bm: bmesh.BMesh, verts: [bmesh.Vert], check: bool) -> Connected {
+    bm.push()
+    let faces: Vec<bmesh.Face> = []
+    for v in verts {
+        v.o_on(mut bm, C_VERT)
+        for l in v.loops(bm) {
+            let f = l.f(bm)
+            if !f.has(bm, bmesh.HIDDEN) && !f.o_has(bm, C_SEEN) { f.o_on(mut bm, C_SEEN); if f.len(bm) > 3 { faces.push(f) } }
+            if l.prev(bm).v(bm).o_has(bm, C_VERT) { l.prev(bm).e(bm).o_on(mut bm, C_BESIDE) }
+            if l.next(bm).v(bm).o_has(bm, C_VERT) { l.e(bm).o_on(mut bm, C_BESIDE) }
+        }
+    }
+    let failed = false
+    while faces.try_pop() is .Some(f) { if !connect_face(mut bm, f, check) { failed = true } }
+    let edges = bm.edges_flagged(C_EDGE | C_BESIDE)
+    bm.pop(bmesh.After.FLUSH)
+    Connected { edges, failed }
+}
+
+// The way between two vertices over many faces.
+
+/// A step of a way: a vertex or an edge, and the edge or face it was reached over.
+@derive(Copy)
+priv struct Link { before: Option<u32>, at: bmesh.Ele, over: Option<bmesh.Ele> }
+
+/// A way that is being followed: its last step, its length, and the place it got to.
+@derive(Copy)
+priv struct Way { last: Option<u32>, dist: f32, co: math.Vec3 }
+
+/// The search along the plane through both vertices.
+priv struct Cut { m: math.Mat3, at: f32, links: Vec<Link>, ways: Vec<Way>, heap: geom.HeapSimple, seen_v: Vec<bool>, seen_e: Vec<bool> }
+
+const CUT_EPS: f32 = 0.0001
+
+/// How far a place is from the plane.
+priv fn Cut.off(c: Cut, co: math.Vec3) -> f32 { c.m.x_axis.x * co.x + c.m.y_axis.x * co.y + c.m.z_axis.x * co.z - c.at }
+
+priv fn Cut.crosses(c: Cut, a: math.Vec3, b: math.Vec3) -> bool {
+    let (x, y) = (c.off(a), c.off(b))
+    x.abs() >= CUT_EPS && y.abs() >= CUT_EPS && (x < 0.0) != (y < 0.0)
+}
+
+priv fn Cut.factor(c: Cut, a: math.Vec3, b: math.Vec3) -> f32 {
+    let (x, y) = (c.off(a).abs(), c.off(b).abs())
+    if x + y > geom.F32_EPSILON { x / (x + y) } else { 0.5 }
+}
+
+priv fn Cut.meets(c: Cut, a: math.Vec3, b: math.Vec3) -> math.Vec3 { geom.interp3(a, b, c.factor(a, b)) }
+
+/// `state_link_add`
+priv fn Cut.step(mut c: Cut, bm: bmesh.BMesh, mut w: Way, at: bmesh.Ele, over: Option<bmesh.Ele>) {
+    let co = w.co
+    match at {
+        .Vert(v) => { c.seen_v[v.at()] = true; co = v.co(bm) },
+        .Edge(e) => { c.seen_e[e.at()] = true; co = c.meets(e.v1(bm).co(bm), e.v2(bm).co(bm)) },
+        .Face(_) => {},
+    }
+    if over is .Some(_) { w.dist += geom.dist3(w.co, co) }
+    w.co = co
+    c.links.push(Link { before: w.last, at, over })
+    w.last = .Some((c.links.len() - 1).to_u32())
+}
+
+/// `state_link_add_test`: the first step goes on with the way, any other starts a new one.
+priv fn Cut.branch(mut c: Cut, bm: bmesh.BMesh, i: u32, from: Way, at: bmesh.Ele, over: bmesh.Ele) {
+    let w = from
+    if c.ways[i.to_u64()].last == from.last {
+        c.step(bm, mut w, at, .Some(over))
+        c.ways[i.to_u64()] = w
+        return
+    }
+    c.step(bm, mut w, at, .Some(over))
+    c.ways.push(w)
+    geom.heapsimple_insert(mut c.heap, w.dist, (c.ways.len() - 1).to_u32())
+}
+
+/// The nearest places met so far in both directions. `MinDistDir`.
+priv struct Near { dist: [f32; 2], dir: math.Vec3 }
+
+/// Which of the two a place is better than. The first one found says what is ahead.
+priv fn Near.side(n: Near, dir: math.Vec3, dist: f32) -> Option<u64> {
+    if n.dist[0] == geom.F32_MAX { return .Some(0) }
+    let i: u64 = if geom.dot3(dir, n.dir) > 0.0 { 0 } else { 1 }
+    if dist < n.dist[i] { .Some(i) } else { .None }
+}
+
+/// `state_step__face_edges` and `state_step__face_verts`: goes on over the corners from `from` up to
+/// `end`, to edges that cross the plane or to vertices on it.
+priv fn Cut.over_face(mut c: Cut, bm: bmesh.BMesh, i: u32, w: Way, from: bmesh.Loop, end: bmesh.Loop, verts: bool, mut near: Near) {
+    let best: [Option<bmesh.Loop>; 2] = [.None, .None]
+    let l = from
+    while true {
+        let (a, b) = (l.co(bm), l.next(bm).co(bm))
+        let hit = if verts { c.off(a).abs() <= CUT_EPS } else { c.crosses(a, b) }
+        if hit {
+            let dir = geom.sub3(if verts { a } else { c.meets(a, b) }, w.co)
+            let dist = geom.dot3(dir, dir)
+            if near.side(dir, dist) is .Some(k) && !(if verts { c.seen_v[l.v(bm).at()] } else { c.seen_e[l.e(bm).at()] }) {
+                if near.dist[0] == geom.F32_MAX { near.dir = dir }
+                near.dist[k] = dist
+                best[k] = .Some(l)
+            }
+        }
+        l = l.next(bm)
+        if l == end { break }
+    }
+    for x in best { if x is .Some(l) { c.branch(bm, i, w, if verts { .Vert(l.v(bm)) } else { .Edge(l.e(bm)) }, .Face(l.f(bm))) } }
+}
+
+/// `state_step`: goes on from the end of a way in all directions. Answers whether there was one.
+priv fn Cut.go_on(mut c: Cut, bm: bmesh.BMesh, i: u32) -> bool {
+    let w = c.ways[i.to_u64()]
+    let link = c.links[(w.last ?? 0).to_u64()]
+    match link.at {
+        .Edge(e) => {
+            for l in e.loops(bm) {
+                if link.over == .Some(bmesh.Ele.Face(l.f(bm))) || l.f(bm).has(bm, bmesh.HIDDEN) { continue }
+                let near = Near { dist: [geom.F32_MAX, geom.F32_MAX], dir: math.Vec3.ZERO }
+                c.over_face(bm, i, w, l.next(bm), l, false, mut near)
+                c.over_face(bm, i, w, l.next(bm).next(bm), l, true, mut near)
+            }
+        },
+        .Vert(v) => {
+            for l in v.loops(bm) {
+                if link.over == .Some(bmesh.Ele.Face(l.f(bm))) || l.f(bm).has(bm, bmesh.HIDDEN) { continue }
+                let near = Near { dist: [geom.F32_MAX, geom.F32_MAX], dir: math.Vec3.ZERO }
+                c.over_face(bm, i, w, l.next(bm), l.prev(bm), false, mut near)
+                if l.f(bm).len(bm) > 3 { c.over_face(bm, i, w, l.next(bm).next(bm), l.prev(bm), true, mut near) }
+            }
+            for e in v.edges(bm) {
+                let x = e.other_vert(bm, v)
+                if link.over == .Some(bmesh.Ele.Edge(e)) || x.has(bm, bmesh.HIDDEN) || c.off(x.co(bm)).abs() > CUT_EPS || c.seen_v[x.at()] { continue }
+                c.branch(bm, i, w, .Vert(x), .Edge(e))
+            }
+        },
+        .Face(_) => {},
+    }
+    c.ways[i.to_u64()].last != w.last
+}
+
+/// `bm_vert_pair_to_matrix`: across the way, along it, and up.
+priv fn cut_matrix(bm: bmesh.BMesh, a: bmesh.Vert, b: bmesh.Vert) -> math.Mat3 {
+    let eps: f32 = 1.0e-8
+    let dir = geom.normalize3(geom.sub3(a.co(bm), b.co(bm)))
+    let (na, nb) = (bmesh.project_plane_normalized(a.no(bm), dir), bmesh.project_plane_normalized(b.no(bm), dir))
+    // For faces that look the other way.
+    if geom.dot3(na, nb) < 0.0 { nb = geom.neg3(nb) }
+    let up = geom.normalize3(geom.add3(na, nb))
+    let (across, len) = geom.normalize_len3(geom.cross3(dir, up))
+    if len < eps {
+        // The normals say nothing, so the face that goes the most in this direction does.
+        let best = [(math.Vec3.ZERO, -geom.F32_MAX), (math.Vec3.ZERO, -geom.F32_MAX)]
+        for i in 0u64..2 {
+            for l in (if i == 0 { a } else { b }).loops(bm) {
+                let (flat, n) = geom.normalize_len3(bmesh.project_plane_normalized(dir, l.f(bm).no(bm)))
+                if n > eps && geom.dot3(flat, dir) > best[i].1 { best[i] = (flat, geom.dot3(flat, dir)) }
+            }
+        }
+        up = bmesh.project_plane_normalized(if best[0].1 < best[1].1 { best[1].0 } else { best[0].0 }, dir)
+        let (x, n) = geom.normalize_len3(geom.cross3(dir, up))
+        across = x
+        if n < eps {
+            up = geom.normalize3(across_any(dir))
+            across = geom.normalize3(geom.cross3(dir, up))
+        }
+    }
+    inverse3(math.Mat3 { x_axis: across, y_axis: dir, z_axis: up })
+}
+
+/// Some direction at a right angle. `ortho_v3_v3`.
+priv fn across_any(v: math.Vec3) -> math.Vec3 {
+    let (x, y, z) = (v.x.abs(), v.y.abs(), v.z.abs())
+    if x > y && x > z { geom.v3(-v.y - v.z, v.x, v.x) } else if (x > y && x <= z) || (x <= y && y <= z) { geom.v3(v.z, v.z, -v.x - v.y) } else { geom.v3(v.y, -v.x - v.z, v.y) }
+}
+
+/// `invert_m3_m3`, in its order of sums. The matrix itself when it has no inverse.
+priv fn inverse3(m: math.Mat3) -> math.Mat3 {
+    let (a, b, c) = (m.x_axis, m.y_axis, m.z_axis)
+    let det = a.x * (b.y * c.z - b.z * c.y) - b.x * (a.y * c.z - a.z * c.y) + c.x * (a.y * b.z - a.z * b.y)
+    if det == 0.0 { return math.Mat3.IDENTITY }
+    let s = 1.0 / det
+    math.Mat3 {
+        x_axis: geom.v3((b.y * c.z - b.z * c.y) * s, (-a.y * c.z + a.z * c.y) * s, (a.y * b.z - a.z * b.y) * s),
+        y_axis: geom.v3((-b.x * c.z + b.z * c.x) * s, (a.x * c.z - a.z * c.x) * s, (-a.x * b.z + a.z * b.x) * s),
+        z_axis: geom.v3((b.x * c.y - b.y * c.x) * s, (-a.x * c.y + a.y * c.x) * s, (a.x * b.y - a.y * b.x) * s),
+    }
+}
+
+/// `bmo_connect_vert_pair_exec`: cuts all faces on the shortest straight way between two vertices.
+pub fn connect_pair(mut bm: bmesh.BMesh, a: bmesh.Vert, b: bmesh.Vert) -> Connected {
+    let m = cut_matrix(bm, a, b)
+    let c = Cut { m, at: 0.0, links: [], ways: [], heap: geom.heapsimple_new(), seen_v: Vec.filled(bm.v.len(), false), seen_e: Vec.filled(bm.e.len(), false) }
+    c.at = c.off(a.co(bm))
+    let first = Way { last: .None, dist: 0.0, co: math.Vec3.ZERO }
+    c.step(bm, mut first, .Vert(a), .None)
+    c.ways.push(first)
+    geom.heapsimple_insert(mut c.heap, 0.0, 0)
+    let found: Option<u32> = .None
+    while !geom.heapsimple_is_empty(c.heap) {
+        let i = geom.heapsimple_pop_min(mut c.heap)
+        let last = c.ways[i.to_u64()].last ?? 0
+        if c.links[last.to_u64()].at == .Vert(b) { found = .Some(last); break }
+        if c.go_on(bm, i) { geom.heapsimple_insert(mut c.heap, c.ways[i.to_u64()].dist, i) }
+    }
+    if found is .None { return Connected { edges: [], failed: false } }
+    let on: Vec<bool> = Vec.filled(bm.v.len(), false)
+    on[a.at()] = true
+    on[b.at()] = true
+    while found is .Some(i) {
+        let link = c.links[i.to_u64()]
+        match link.at {
+            .Vert(v) => { on[v.at()] = true },
+            .Edge(e) => {
+                let (v, _) = bm.edge_split(e, e.v1(bm), c.factor(e.v1(bm).co(bm), e.v2(bm).co(bm)))
+                // The next step projects onto the faces.
+                for f in e.faces(bm) { bm.face_normal_update(f) }
+                while on.len() <= v.at() { on.push(false) }
+                on[v.at()] = true
+            },
+            .Face(_) => {},
+        }
+        found = link.before
+    }
+    connect_verts(mut bm, [v for v in bm.verts() if v.at() < on.len() && on[v.at()]], true)
+}
+
+/// `edbm_connect_vert_pair`: connects the selected vertices. Answers whether there is a new edge.
+priv fn connect_selected(mut bm: bmesh.BMesh) -> bool {
+    let verts = bm.verts_with(bmesh.SELECT)
+    if verts.len() < 2 { return false }
+    let share = false
+    for f in verts[0].faces(bm) { if !f.has(bm, bmesh.HIDDEN) && f.has_vert(bm, verts[1]) { share = true; break } }
+    let pair = verts.len() == 2 && !share
+    keep_normals(mut bm)
+    let made = if pair { connect_pair(mut bm, verts[0], verts[1]) } else { connect_verts(mut bm, verts, !share) }
+    if made.failed || made.edges.is_empty() { return false }
+    if pair { bm.select_edges(made.edges) }
+    bm.select_mode_flush()
+    restore_normals(mut bm, false)
+    true
+}
+
+/// Connect selected vertices of faces, splitting the face
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.vert_connect", name: "Vertex Connect")
+pub struct VertConnect {
+}
+
+impl ops.Operator for VertConnect {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let n = mesh_edit.each_edit(mut c) { mut bm, _world => connect_selected(mut bm) }
+        if n == 0 { fail .Failed("could not connect vertices: select two or more with faces between them") }
+        .Finished
+    }
+}
+
+/// `bmo_connect_verts_concave_exec`: cuts faces until no corner points inward. Answers all parts.
+pub fn connect_concave(mut bm: bmesh.BMesh, faces: [bmesh.Face]) -> Vec<bmesh.Face> {
+    bm.push()
+    for f in faces {
+        if f.len(bm) <= 3 { continue }
+        let inward: Vec<bool> = Vec.filled(bm.v.len(), false)
+        let any = false
+        for l in f.loops(bm) { if !l.is_convex(bm) { inward[l.v(bm).at()] = true; any = true } }
+        if any { cut_concave(mut bm, f, inward) }
+    }
+    let out = bm.faces_flagged(C_OUT)
+    bm.pop(bmesh.After.FLUSH)
+    out
+}
+
+/// `bm_face_split_by_concave`: cuts the face into triangles and joins those it can.
+priv fn cut_concave(mut bm: bmesh.BMesh, f: bmesh.Face, inward: Vec<bool>) {
+    let no = f.no(bm)
+    let parts = bm.face_triangulate(f, .Beauty, .Beauty, false)
+    for x in parts.faces { x.o_on(mut bm, C_OUT) }
+    f.o_on(mut bm, C_OUT)
+    let order = [(inward[e.v1(bm).at()] && inward[e.v2(bm).at()], e.calc_length_squared(bm), e) for e in parts.edges]
+    // The ones between two inward corners last, otherwise the longest first.
+    order.sort_by { a, b =>
+        if a.0 != b.0 { if b.0 { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a.1 > b.1 { std.Ordering.Less } else if a.1 < b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let double = parts.doubles.clone()
+    for (_, _, e) in order {
+        if !e.is_contiguous(bm) { continue }
+        let .Some((a, b)) = e.loop_pair(bm) else { continue }
+        let ok = true
+        for l in [a, b] {
+            let x = geom.cross_tri_v3(l.co(bm), l.radial_next(bm).next(bm).next(bm).co(bm), l.prev(bm).co(bm))
+            if geom.dot3(x, no) <= geom.F32_EPSILON { ok = false; break }
+        }
+        if !ok { continue }
+        let joined = bm.faces_join([a.f(bm), b.f(bm)], true, true)
+        if joined.face.is_nil() { continue }
+        if joined.double.is_nil() { joined.face.o_on(mut bm, C_OUT) } else { double.push(joined.face) }
+    }
+    for x in double { if x.alive(bm) { bm.face_kill(x) } }
+}
+
+/// Split concave faces by connecting vertices to make them convex
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.vert_connect_concave", name: "Split Concave Faces")
+pub struct VertConnectConcave {
+}
+
+impl ops.Operator for VertConnectConcave {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        each_selected(mut c, bmesh.FACE) { mut bm => bm.select_faces(connect_concave(mut bm, bm.faces_with(bmesh.SELECT))) }
+        .Finished
+    }
+}
+
+/// `bm_face_subset_calc_planar`: how far the corners from `a` to `b` are from flat.
+priv fn bumps(bm: bmesh.BMesh, a: bmesh.Loop, b: bmesh.Loop, no: math.Vec3) -> f32 {
+    let m = geom.axis_dominant_v3_to_m3(no)
+    let before = height(m, b.co(bm))
+    let sum: f32 = 0.0
+    let l = a
+    while true {
+        let z = height(m, l.co(bm))
+        sum += (z - before).abs()
+        before = z
+        if l == b { return sum }
+        l = l.next(bm)
+    }
+    sum
+}
+
+priv fn height(m: math.Mat3, p: math.Vec3) -> f32 { m.x_axis.z * p.x + m.y_axis.z * p.y + m.z_axis.z * p.z }
+
+/// `bmo_connect_verts_nonplanar_exec`: cuts faces where they bend by more than `limit`. Answers the
+/// parts.
+pub fn connect_nonplanar(mut bm: bmesh.BMesh, faces: [bmesh.Face], limit: f32) -> Vec<bmesh.Face> {
+    bm.push()
+    let stack = [f for f in faces if f.len(bm) > 3]
+    while stack.try_pop() is .Some(f) {
+        let loops = f.loops(bm)
+        let least: f32 = geom.F32_MAX
+        let best: Option<(bmesh.Loop, bmesh.Loop)> = .None
+        let cos: f32 = -geom.F32_MAX
+        for i in 0..loops.len() {
+            for j in i + 2..loops.len() {
+                let (a, b) = (loops[i], loops[j])
+                if a.is_adjacent(bm, b) { continue }
+                let (no_a, len_a) = bm.calc_normal_subset(a, b)
+                let (no_b, len_b) = bm.calc_normal_subset(b, a)
+                if len_a == 0.0 || len_b == 0.0 { continue }
+                let off = bumps(bm, a, b, no_a) + bumps(bm, b, a, no_b)
+                if off >= least { continue }
+                let split: Vec<(bmesh.Loop, bmesh.Loop)> = [(a, b)]
+                bm.face_splits_check_legal(f, mut split)
+                if split.is_empty() { continue }
+                least = off
+                best = .Some((a, b))
+                cos = geom.dot3(no_a, no_b)
+            }
+        }
+        let .Some((a, b)) = best else { continue }
+        if cos >= limit.cos() { continue }
+        let (new, _) = bm.face_split(f, a, b, bmesh.Edge.NIL, false)
+        if new.is_nil() { continue }
+        for x in [f, new] {
+            x.o_on(mut bm, C_OUT)
+            bm.face_normal_update(x)
+            if x.len(bm) > 3 { stack.push(x) }
+        }
+    }
+    let out = bm.faces_flagged(C_OUT)
+    bm.pop(bmesh.After.FLUSH)
+    out
+}
+
+/// Split non-planar faces that exceed the angle threshold
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.vert_connect_nonplanar", name: "Split Non-Planar Faces")
+pub struct VertConnectNonplanar {
+    /// Angle limit
+    @core.Rna(name: "Max Angle", min: "0.0", max: "3.1415927", unit: "angle")
+    angle_limit: f32 = 0.08726646,
+}
+
+impl ops.Operator for VertConnectNonplanar {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        each_selected(mut c, bmesh.FACE) { mut bm => bm.select_faces(connect_nonplanar(mut bm, bm.faces_with(bmesh.SELECT), p.angle_limit)) }
+        .Finished
+    }
+}
+
+/// `bm_vert_connect_pair`: answers whether there is a new edge. The new ones get selected.
+priv fn join_pair(mut bm: bmesh.BMesh, a: bmesh.Vert, b: bmesh.Vert, normals: bool) -> bool {
+    let old = bm.totedge()
+    if normals { bm.vert_normal_update(a); bm.vert_normal_update(b) }
+    bm.select_edges(connect_pair(mut bm, a, b).edges)
+    bm.totedge() != old
+}
+
+/// `bm_vert_connect_select_history_edge_to_vert_path`: edges selected one by one as two rows of
+/// vertices, which the first edge joins.
+priv fn path_of_edges(bm: bmesh.BMesh, edges: [bmesh.Edge]) -> Vec<bmesh.Vert> {
+    let out: Vec<bmesh.Vert> = []
+    let side = false
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if i > 0 {
+            let old = edges[i - 1]
+            let best: Option<(bmesh.Loop, bmesh.Loop)> = .None
+            for l in e.loops(bm) {
+                if best is .Some(b) && l.f(bm).len(bm) >= b.0.f(bm).len(bm) { continue }
+                let other = l.f(bm).edge_loop(bm, old)
+                if !other.is_nil() { best = .Some((l, other)) }
+            }
+            if best is .Some(b) { if (e.v1(bm) != b.0.v(bm)) == (old.v1(bm) != b.1.v(bm)) { side = !side } }
+            else if geom.is_quad_flip_v3(e.v1(bm).co(bm), e.v2(bm).co(bm), old.v2(bm).co(bm), old.v1(bm).co(bm)) != 0 { side = !side }
+        }
+        let (a, b) = if side { (e.v2(bm), e.v1(bm)) } else { (e.v1(bm), e.v2(bm)) }
+        if out.is_empty() || out[out.len() - 1] != a { out.push(a) }
+        if out[0] != b { let had = out; out = [b]; for v in had { out.push(v) } }
+    }
+    out
+}
+
+/// `bm_vert_is_select_history_open`: whether one selected edge ends at each.
+priv fn is_open(bm: bmesh.BMesh, a: bmesh.Vert, b: bmesh.Vert) -> bool {
+    bmesh.count_with(bm, a.edges(bm), bmesh.SELECT) == 1 && bmesh.count_with(bm, b.edges(bm), bmesh.SELECT) == 1
+}
+
+/// `bm_vert_connect_select_history`: connects vertices one after the other, over the faces between them
+/// or, when one has no faces, with new edges. When all are connected already, the last with the first.
+pub fn connect_path(mut bm: bmesh.BMesh, path: [bmesh.Vert]) -> bool {
+    let n = path.len()
+    if n < 2 || bm.totvertsel <= 2 { return false }
+    let (a, b) = (path[0], path[n - 1])
+    let changed = false
+    if path.any({ v => v.e(bm).is_nil() || v.is_wire(bm) }) {
+        for i in 1..n {
+            if !bm.edge_exists(path[i - 1], path[i]).is_nil() { continue }
+            let e = bm.edge_create(path[i - 1], path[i], bmesh.Edge.NIL)
+            bm.edge_select_set(e, true)
+            changed = true
+        }
+        if !changed && is_open(bm, a, b) { let e = bm.edge_create(a, b, bmesh.Edge.NIL); bm.edge_select_set(e, true) }
+        return true
+    }
+    if n == bm.totvertsel.to_u64() {
+        // The normals from before, or the first cuts would turn the next ones.
+        for v in path { bm.vert_normal_update(v) }
+        let normals = [v.no(bm) for v in path]
+        for i in 1..n {
+            if !bm.edge_exists(path[i - 1], path[i]).is_nil() { continue }
+            bm.v[path[i - 1].at()].no = normals[i - 1]
+            bm.v[path[i].at()].no = normals[i]
+            if join_pair(mut bm, path[i - 1], path[i], false) { changed = true }
+        }
+        if changed { return true }
+    }
+    is_open(bm, a, b) && join_pair(mut bm, a, b, true)
+}
+
+/// Connect vertices by their selection order, creating edges, splitting faces
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.vert_connect_path", name: "Vertex Connect Path")
+pub struct VertConnectPath {
+}
+
+impl ops.Operator for VertConnectPath {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let (pair, faces, mixed) = (false, false, false)
+        let n = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            let (verts, edges, any_face): (Vec<bmesh.Vert>, Vec<bmesh.Edge>, bool) = ([], [], false)
+            for x in bm.selected { match x { .Vert(v) => verts.push(v), .Edge(e) => edges.push(e), .Face(_) => any_face = true } }
+            if bm.totvertsel == 0 { false }
+            // The order does not matter for two.
+            else if bm.totvertsel == 2 { pair = true; connect_selected(mut bm) }
+            else if any_face || !verts.is_empty() && !edges.is_empty() {
+                if any_face && verts.is_empty() && edges.is_empty() { faces = true } else { mixed = true }
+                false
+            } else {
+                if !edges.is_empty() && edges.len() == bm.totedgesel.to_u64() { verts = path_of_edges(bm, edges) }
+                keep_normals(mut bm)
+                if connect_path(mut bm, verts) {
+                    bm.select_mode_flush()
+                    restore_normals(mut bm, false)
+                    true
+                } else { false }
+            }
+        }
+        if n == 0 {
+            fail .Failed(if mixed { "Could not connect mixed selection types: select only vertices or only edges, one by one" }
+                else if faces { "Could not connect a face selection: select vertices or edges one by one" }
+                else if pair { "Could not connect vertices" }
+                else { "Invalid selection order: select vertices or edges one by one" })
+        }
+        .Finished
+    }
+}

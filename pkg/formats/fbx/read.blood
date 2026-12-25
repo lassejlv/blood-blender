@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// blender/source/blender/io/fbx/importer/fbx_import.cc and fbx_import_material.cc
+
+namespace formats.fbx
+
+pub fn read(path: str, o: Import) -> formats.Scene needs { std.sys.Fs } fails { std.sys.IoError, formats.Bad } {
+    let s = formats.with_file<formats.Scene, formats.Bad>(path) { bytes => parse(bytes, path, o)? }?
+    for i in 0..s.images.len() {
+        if !s.images[i].bytes.is_empty() || !std.text.lower(s.images[i].path).ends_with(".png") { continue }
+        let file = s.images[i].path.clone()
+        let mapped = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file)) catch { std.sys.IoError { .. } => continue }
+        let alpha = has_alpha(mapped.view_of())
+        let _ = try std.ReadMap.close(move mapped)
+        if alpha { connect_alpha(mut s, i.to_u32()) }
+    }
+    s
+}
+
+/// Connects the alpha of an image, once its file has been read.
+pub fn see_alpha(mut s: formats.Scene, image: u32, file: [u8]) { if has_alpha(file) { connect_alpha(mut s, image) } }
+
+priv fn has_alpha(b: [u8]) -> bool { b.len() >= 26 && b[0..8] == b"\x89PNG\r\n\x1a\n" && (b[25] == 4 || b[25] == 6) }
+
+priv fn connect_alpha(mut s: formats.Scene, image: u32) {
+    for i in 0..s.materials.len() {
+        let linked = false
+        let base: Option<u64> = .None
+        for k in 0..s.materials[i].textures.len() {
+            if s.materials[i].textures[k].input == .Alpha { linked = true }
+            if s.materials[i].textures[k].input == .BaseColor && s.materials[i].textures[k].image == image { base = .Some(k) }
+        }
+        if !linked && base is .Some(k) {
+            let tex = s.materials[i].textures[k].clone()
+            tex.input = .Alpha
+            tex.channel = .Alpha
+            s.materials[i].textures.push(move tex)
+        }
+    }
+}
+
+pub fn parse(d: [u8], path: str, o: Import) -> formats.Scene fails { formats.Bad } {
+    let g = graph(d, o)?
+    let s = formats.Scene { fps: g.fps }
+    let refs: Vec<Option<u32>> = Vec.filled(g.items.len(), .None)
+    let models: Vec<Option<u32>> = Vec.filled(g.items.len(), .None)
+    for i in 1..g.items.len() {
+        if g.items[i].kind != "Material" { continue }
+        refs[i] = .Some(s.materials.len().to_u32())
+        let m = material(g, d, i, formats.folder_of(path), o, mut s.images)?
+        s.materials.push(move m)
+    }
+    let rig = armatures(g, d, o, mut s, mut models)?
+    let shapes: Vec<Option<formats.Target>> = Vec.filled(g.items.len(), .None)
+    for i in g.order {
+        if rig.bones[i] || models[i] is .Some(_) { continue }
+        let e: view Element = g.items[i]
+        let obj = formats.Node { name: named(e.name, "Untitled"), visible: scalar(g.tree, e, "Visibility", 1.0) != 0.0, props: custom(g.tree, d, e, o) }
+        obj.parent = models[e.parent]
+        obj.set_matrix(e.local.matrix().to_mat4())
+        if rig.targets[e.parent] is .Some(.Bone { skeleton_node, bone }) {
+            obj.parent = .Some(skeleton_node)
+            obj.parent_bone = .Some(bone)
+            obj.translation.y -= rig.lengths[e.parent]
+        }
+        if connected(g, i, "Geometry", "Mesh") is .Some(k) {
+            if refs[k] is .None {
+                let slots: Vec<Option<u32>> = []
+                for l in e.incoming { if g.items[l.index].kind == "Material" { slots.push(refs[l.index]) } }
+                refs[k] = .Some(s.meshes.len().to_u32())
+                let m = mesh(g, d, k, i, slots, o)?
+                deform(g, d, k, s.meshes.len().to_u32(), rig, mut m, mut shapes)?
+                s.meshes.push(move m)
+            }
+            obj.data = .Mesh(refs[k] ?? 0)
+            attach(g, k, i, rig, mut obj)
+        } else if connected(g, i, "NodeAttribute", "Camera") is .Some(k) {
+            if refs[k] is .None {
+                refs[k] = .Some(s.cameras.len().to_u32())
+                s.cameras.push(camera(g, d, k, o))
+            }
+            obj.data = .Camera(refs[k] ?? 0)
+        } else if connected(g, i, "NodeAttribute", "Light") is .Some(k) {
+            if refs[k] is .None {
+                refs[k] = .Some(s.lights.len().to_u32())
+                s.lights.push(light(g, d, k, o))
+            }
+            obj.data = .Light(refs[k] ?? 0)
+        }
+        models[i] = .Some(s.nodes.len().to_u32())
+        s.nodes.push(move obj)
+    }
+    for i in g.order {
+        if models[i] is .Some(k) && s.nodes[k.to_u64()].parent is .None {
+            s.nodes[k.to_u64()].parent = models[g.items[i].parent]
+        }
+    }
+    if o.animate { animation(g, d, rig, models, refs, shapes, o, mut s)? }
+    for i in 0..s.images.len() { if has_alpha(s.images[i].bytes) { connect_alpha(mut s, i.to_u32()) } }
+    s.make_names_unique()
+    s
+}
+
+priv fn camera(g: Graph, d: [u8], i: u64, o: Import) -> formats.Camera {
+    let e: view Element = g.items[i]
+    let t: view Tree = g.tree
+    let x = scalar(t, e, "FilmWidth", 1.0)
+    let y = scalar(t, e, "FilmHeight", 1.0) * scalar(t, e, "FilmSqueezeRatio", 1.0)
+    let scale = g.root.s.x
+    formats.Camera {
+        name: named(e.name, "Camera"),
+        kind: if scalar(t, e, "CameraProjectionType", 0.0) == 1.0 { .Orthographic } else { .Perspective },
+        lens: scalar(t, e, "FocalLength", 0.0).to_f32(),
+        sensor_width: (x * 25.4).to_f32(), sensor_height: (y * 25.4).to_f32(),
+        shift_x: (scalar(t, e, "FilmOffsetX", 0.0) / x).to_f32(),
+        shift_y: (scalar(t, e, "FilmOffsetY", 0.0) / x).to_f32(),
+        clip_start: (scale * scalar(t, e, "NearPlane", 0.0)).to_f32(),
+        clip_end: (scale * scalar(t, e, "FarPlane", 0.0)).to_f32(),
+        ortho_scale: scalar(t, e, "OrthoZoom", 1.0).to_f32(),
+        use_dof: scalar(t, e, "UseDepthOfField", 0.0) != 0.0,
+        focus_distance: (scale * scalar(t, e, "FocusDistance", 10.0)).to_f32(),
+        props: custom(t, d, e, o),
+    }
+}
+
+priv fn light(g: Graph, d: [u8], i: u64, o: Import) -> formats.Light {
+    let e: view Element = g.items[i]
+    let t: view Tree = g.tree
+    let outer = scalar(t, e, "OuterAngle", scalar(t, e, "ConeAngle", 0.0))
+    let inner = scalar(t, e, "InnerAngle", scalar(t, e, "HotSpot", 0.0))
+    formats.Light {
+        name: named(e.name, "Light"),
+        kind: match whole(scalar(t, e, "LightType", 0.0)) { 1 => .Sun, 2 => .Spot, _ => .Point },
+        color: triple(t, e, "Color", V3.ONE).to_vec(),
+        energy: (scalar(t, e, "Intensity", 100.0) * 0.01).to_f32(),
+        exposure: scalar(t, e, "Exposure", 0.0).to_f32(),
+        shadow: scalar(t, e, "CastShadows", 0.0) != 0.0,
+        spot_size: (outer * RADIAN).to_f32(),
+        spot_blend: if outer != 0.0 { (1.0 - inner / outer).to_f32() } else { 0.0 },
+        props: custom(t, d, e, o),
+    }
+}
+
+priv fn rgb(v: V3) -> math.Vec3 { math.Vec3.new(sat(v.x), sat(v.y), sat(v.z)) }
+priv fn sat(v: f64) -> f32 { std.f32.clamp(v.to_f32(), 0.0, 1.0) }
+
+priv fn material(g: Graph, d: [u8], i: u64, folder: str, o: Import, mut images: Vec<formats.Image>) -> formats.Material fails { formats.Bad } {
+    let e: view Element = g.items[i]
+    let t: view Tree = g.tree
+    let m = formats.Material { name: named(e.name, "Material"), props: custom(t, d, e, o) }
+    let lambert = std.text.lower(string_at(t, d, e.node, "ShadingModel")) == "lambert"
+    m.base_color = rgb(triple(t, e, "DiffuseColor", triple(t, e, "Diffuse", times(V3.ONE, 0.8))))
+    m.emission = triple(t, e, "EmissiveColor", triple(t, e, "Emissive", V3.ONE)).to_vec()
+    m.emission_strength = scalar(t, e, "EmissiveFactor", 0.0).to_f32()
+    if !lambert {
+        let shine = scalar(t, e, "ShininessExponent", scalar(t, e, "Shininess", 25.0))
+        m.roughness = sat(1.0 - std.f64.max(0.0, shine).sqrt() * 0.1)
+    }
+    if g.blender {
+        m.alpha = sat(1.0 - scalar(t, e, "TransparencyFactor", 0.0))
+        m.metallic = sat(scalar(t, e, "ReflectionFactor", 0.0))
+    } else if !lambert {
+        m.specular = sat(2.0 * scalar(t, e, "SpecularFactor", 0.25))
+        m.specular_tint = rgb(triple(t, e, "SpecularColor", V3.ONE))
+    }
+    for link in e.incoming {
+        let k = link.index
+        if g.items[k].kind != "Texture" { continue }
+        let input: formats.Input = match link.prop {
+            "DiffuseColor" | "Diffuse" => .BaseColor,
+            "NormalMap" | "Bump" => .Normal,
+            "ReflectionFactor" => .Metallic,
+            "Shininess" | "ShininessExponent" => .Roughness,
+            "TransparentColor" | "TransparencyFactor" => .Alpha,
+            "EmissiveColor" => .Emission,
+            "EmissiveFactor" => .EmissionStrength,
+            "SpecularColor" => .SpecularTint,
+            "SpecularFactor" => .Specular,
+            _ => continue,
+        }
+        let mut_used = false
+        for x in m.textures { if x.input == input { mut_used = true } }
+        if mut_used { continue }
+        let tex = texture(g, d, k, input, folder, mut images)?
+        if input == .Normal { m.normal_strength = scalar(t, e, "BumpFactor", 1.0).to_f32() }
+        m.textures.push(move tex)
+    }
+    m
+}
+
+priv fn texture(g: Graph, d: [u8], i: u64, input: formats.Input, folder: str, mut images: Vec<formats.Image>) -> formats.Texture fails { formats.Bad } {
+    let e: view Element = g.items[i]
+    let t: view Tree = g.tree
+    let rel = named(string_at(t, d, e.node, "RelativeFilename"), string_at(t, d, e.node, "RelativeFileName"))
+    let abs = named(string_at(t, d, e.node, "FileName"), string_at(t, d, e.node, "Filename"))
+    let path = std.path.normalize((if rel.is_empty() || formats.is_absolute(rel) { named(rel, abs) } else { "$folder$rel" }).replace("\\", "/"))
+    let raw = !(input is .BaseColor | .SpecularTint | .Emission)
+    let idx = images.len()
+    for k in 0..images.len() { if images[k].path == path { idx = k; break } }
+    if idx == images.len() {
+        let image = formats.Image { name: formats.base_name(path), path, raw }
+        if connected(g, i, "Video", "") is .Some(k) {
+            let n = t.child(g.items[k].node, "Content")
+            for j in 0..t.count(n) {
+                let .Some(b) = t.bytes(d, n, j) else { continue }
+                if t.ascii {
+                    let part = std.enc.base64_decode_vec(b, .Standard) catch { std.Malformed { .. } => fail no(0, "bad embedded image data") }
+                    image.bytes.push_bytes(part)
+                } else { image.bytes.push_bytes(b) }
+            }
+        }
+        images.push(move image)
+    }
+    if raw { images[idx].raw = true }
+    let wrap: formats.Wrap = if scalar(t, e, "WrapModeU", 0.0) == 1.0 || scalar(t, e, "WrapModeV", 0.0) == 1.0 { .Extend } else { .Repeat }
+    let scale = triple(t, e, "Scaling", V3.ONE)
+    formats.Texture {
+        input, image: idx.to_u32(), wrap_x: wrap, wrap_y: wrap,
+        location: triple(t, e, "Translation", V3.ZERO).to_vec(),
+        rotation: times(triple(t, e, "Rotation", V3.ZERO), -1.0).to_vec(),
+        scale: math.Vec3.new((1.0 / scale.x).to_f32(), (1.0 / scale.y).to_f32(), (1.0 / scale.z).to_f32()),
+    }
+}

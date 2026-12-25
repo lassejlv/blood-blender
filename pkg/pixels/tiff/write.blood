@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 imbuf/intern/format_tiff.cc and oiio/openimageio_support.cc.
+// OpenImageIO 3.1.16 src/tiff.imageio/tiffoutput.cpp. Copyright Contributors to the
+// OpenImageIO project. Apache-2.0.
+
+namespace pixels.tiff
+
+@derive(Copy, Eq, Show)
+pub enum Compression { None, Lzw, Deflate, PackBits }
+
+pub struct Options {
+    pub compression: Compression = .Deflate
+    pub ppm_x: f64 = 2834.645751953125
+    pub ppm_y: f64 = 2834.645751953125
+    /// Optional local timestamp, YYYY:MM:DD HH:MM:SS. OIIO supplies the current time.
+    pub date: str = ""
+    /// ICC bytes, omitted for grey data. Use pixels.raster.profile for Blender's profiles.
+    pub icc: Vec<u8> = []
+}
+
+priv fn entry(mut entries: Vec<u8>, tag: u16, kind: u16, count: u64, field: u32) {
+    entries.push_u16_le(tag)
+    entries.push_u16_le(kind)
+    entries.push_u32_le(count.to_u32())
+    entries.push_u32_le(field)
+}
+
+priv fn align(mut file: Vec<u8>) -> u32 {
+    if file.len() & 1 != 0 { file.push(0) }
+    file.len().to_u32()
+}
+
+priv fn array(mut file: Vec<u8>, mut entries: Vec<u8>, tag: u16, values: [u32]) {
+    if values.len() == 1 {
+        entry(mut entries, tag, 4, 1, values[0])
+    } else {
+        entry(mut entries, tag, 4, values.len(), align(mut file))
+        for x in values { file.push_u32_le(x) }
+    }
+}
+
+priv fn repeated(mut file: Vec<u8>, mut entries: Vec<u8>, tag: u16, n: u64, value: u16) {
+    if n <= 2 {
+        let v = value.to_u32()
+        entry(mut entries, tag, 3, n, if n == 1 { v } else { v | v << 16 })
+    } else {
+        entry(mut entries, tag, 3, n, align(mut file))
+        for _ in 0..n { file.push_u16_le(value) }
+    }
+}
+
+priv fn dpi(mut file: Vec<u8>, mut entries: Vec<u8>, tag: u16, ppm: f64) fails { pixels.raster.Error } {
+    let v = (ppm * 0.0254).to_f32()
+    if !(v > 0.0 && v < 1e8) { fail .Malformed("TIFF resolution") }
+    let den: u32 = 1
+    while v.floor() != v && v < 429496720.0 && den < 1000000 {
+        den *= 10
+        v *= 10.0
+    }
+    entry(mut entries, tag, 5, 1, align(mut file))
+    file.push_u32_le(v.to_u32())
+    file.push_u32_le(den)
+}
+
+priv fn strip(image: pixels.raster.Samples, start: u64, rows: u64, predict: bool) -> Vec<u8> {
+    let (w, h, n) = image.size()
+    let raw: Vec<u8> = Vec.with_capacity(w * n * rows * 2)
+    for y in start..start + rows {
+        let from = (h - 1 - y) * w * n
+        match image {
+            .Byte(b) => {
+                let d = b.row(h - 1 - y)
+                if predict {
+                    raw.push_bytes(d[0..n])
+                    for i in n..d.len() { raw.push(d[i].wrapping_sub(d[i - n])) }
+                } else {
+                    raw.push_bytes(d)
+                }
+            },
+            .Word(b) => {
+                for i in from..from + w * n {
+                    let v = b.data[i]
+                    if predict && i >= from + n { v = v.wrapping_sub(b.data[i - n]) }
+                    raw.push_u16_le(v)
+                }
+            },
+            .Float(b) => {
+                let last: [u16; 4] = [0; 4]
+                for x in 0..w {
+                    for c in 0..n {
+                        let v = pixels.raster.quantize(b.data[from + x * n + c], 65535.0).to_u16()
+                        raw.push_u16_le(if predict { v.wrapping_sub(last[c]) } else { v })
+                        last[c] = v
+                    }
+                }
+            },
+        }
+    }
+    raw
+}
+
+/// Classic little-endian TIFF, 32-row strips, Blender's four codecs and horizontal differencing
+/// with LZW/Deflate. Bytes are stored straight at 8 bits. Words or floats are stored at 16 bits;
+/// supply associated colours for RGBA, which Blender tags as premultiplied without changing them.
+pub fn write(image: pixels.raster.Samples, options: Options) -> Vec<u8> fails { pixels.raster.Error } {
+    let (w, h, n) = image.size()
+    if n < 1 || n > 4 { fail .Unsupported("TIFF channels") }
+    let count = pixels.raster.sample_count(w, h, n, 4)?
+    if count > 134217728 || h > 4194304 || options.icc.len() > 16777216 { fail .TooLarge }
+    let length = match image { .Byte(b) => b.data.len(), .Word(b) => b.data.len(), .Float(b) => b.data.len() }
+    if length != count { fail .Malformed("TIFF buffer length") }
+    let bits: u16 = if image is .Byte(_) { 8 } else { 16 }
+    let codec: u32 = match options.compression { .None => 1, .Lzw => 5, .Deflate => 8, .PackBits => 32773 }
+    let predict = codec == 5 || codec == 8
+    let file: Vec<u8> = ['I', 'I', 42, 0, 0, 0, 0, 0]
+    let offsets: Vec<u32> = []
+    let sizes: Vec<u32> = []
+    for i in 0..(h + 31) / 32 {
+        let rows = std.num.min(h - i * 32, 32)
+        let data = strip(image, i * 32, rows, predict)
+        let at = file.len()
+        offsets.push(at.to_u32())
+        match options.compression {
+            .None => file.push_bytes(data),
+            .Lzw => file.push_bytes(lzw(data)),
+            .Deflate => file.push_bytes(pixels.zlib.compress(data, 6, false, 15)),
+            .PackBits => {
+                let stride = data.len() / rows
+                for row in 0..rows { pack_row(data.view_of()[row * stride..(row + 1) * stride], mut file) }
+            },
+        }
+        sizes.push((file.len() - at).to_u32())
+    }
+    let entries: Vec<u8> = []
+    entry(mut entries, 256, 4, 1, w.to_u32())
+    entry(mut entries, 257, 4, 1, h.to_u32())
+    repeated(mut file, mut entries, 258, n, bits)
+    entry(mut entries, 259, 3, 1, codec)
+    entry(mut entries, 262, 3, 1, if n < 3 { 1 } else { 2 })
+    array(mut file, mut entries, 273, offsets)
+    entry(mut entries, 274, 3, 1, 1)
+    entry(mut entries, 277, 3, 1, n.to_u32())
+    entry(mut entries, 278, 4, 1, 32)
+    array(mut file, mut entries, 279, sizes)
+    if options.ppm_x > 0.0 && options.ppm_y > 0.0 {
+        dpi(mut file, mut entries, 282, options.ppm_x)?
+        dpi(mut file, mut entries, 283, options.ppm_y)?
+    }
+    entry(mut entries, 284, 3, 1, 1)
+    entry(mut entries, 296, 3, 1, 2)
+    if options.date.len() == 19 {
+        entry(mut entries, 306, 2, 20, align(mut file))
+        file.push_str(options.date)
+        file.push(0)
+    }
+    if predict { entry(mut entries, 317, 3, 1, 2) }
+    if n % 2 == 0 { entry(mut entries, 338, 3, 1, if n == 4 && bits == 16 { 1 } else { 2 }) }
+    repeated(mut file, mut entries, 339, n, 1)
+    if n >= 3 && !options.icc.is_empty() {
+        if options.icc.len() < 128 { fail .Malformed("TIFF ICC profile") }
+        entry(mut entries, 34675, 7, options.icc.len(), align(mut file))
+        file.push_bytes(options.icc)
+    }
+    let ifd = align(mut file)
+    file.put_u32_le(4, ifd)
+    file.push_u16_le((entries.len() / 12).to_u16())
+    file.push_bytes(entries)
+    file.push_u32_le(0)
+    file
+}

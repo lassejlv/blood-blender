@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The queries follow Blender's intern/cycles/kernel/bvh/bvh.h, intersect_filter.h, util.h and
+// kernel/device/cpu/bvh.h; the triangle test is the Pluecker test of util/math_intersect.h, which matches
+// Embree's (Apache-2.0, Blender Foundation and Intel). The walk itself is written for this port.
+// Stable triangle normals: Intel Embree 4.4.1, common/math/vec3.h and
+// kernels/geometry/triangle_intersector_pluecker.h (Apache-2.0).
+
+namespace trace
+
+const STACK: u64 = 512
+
+/// Nodes still to visit. Kept by each thread so it is not cleared for each ray.
+pub struct Stack { node: [u32; 512], count: [u32; 512], t: [f32; 512] }
+
+pub fn Stack.new() -> Stack { Stack { node: [0; 512], count: [0; 512], t: [0.0; 512] } }
+
+/// What a ray is looking for. `offer` gets each hit nearer than `far` and says whether to stop.
+trait Query {
+    fn far(q: Self) -> f32
+    fn edge_epsilon(q: Self) -> f32
+    fn offer(mut q: Self, k: Kernel, h: Hit) -> bool
+}
+
+/// A ray made ready for eight boxes at a time.
+@derive(Copy)
+struct Lane {
+    p: math.Vec3
+    d: math.Vec3
+    px: simd<f32, 8>, py: simd<f32, 8>, pz: simd<f32, 8>
+    dx: simd<f32, 8>, dy: simd<f32, 8>, dz: simd<f32, 8>
+    ix: simd<f32, 8>, iy: simd<f32, 8>, iz: simd<f32, 8>
+    // Which box side is met first on each axis: 0 or 3.
+    sx: u64, sy: u64, sz: u64
+}
+
+@inline(always)
+priv fn safe_inverse(x: f32) -> f32 {
+    let tiny: f32 = 0.000000000000000001
+    1.0 / (if x.abs() < tiny { std.f32.copysign(tiny, x) } else { x })
+}
+
+priv fn Lane.new(p: math.Vec3, d: math.Vec3) -> Lane {
+    let ix = safe_inverse(d.x)
+    let iy = safe_inverse(d.y)
+    let iz = safe_inverse(d.z)
+    Lane {
+        p, d,
+        px: std.simd.f32x8.splat(p.x), py: std.simd.f32x8.splat(p.y), pz: std.simd.f32x8.splat(p.z),
+        dx: std.simd.f32x8.splat(d.x), dy: std.simd.f32x8.splat(d.y), dz: std.simd.f32x8.splat(d.z),
+        ix: std.simd.f32x8.splat(ix), iy: std.simd.f32x8.splat(iy), iz: std.simd.f32x8.splat(iz),
+        sx: if ix < 0.0 { 3 } else { 0 }, sy: if iy < 0.0 { 3 } else { 0 }, sz: if iz < 0.0 { 3 } else { 0 },
+    }
+}
+
+@derive(Copy)
+struct Cross8 { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8> }
+
+@inline(always)
+priv fn sub8(a: Cross8, b: Cross8) -> Cross8 { Cross8 { x: a.x.sub(b.x), y: a.y.sub(b.y), z: a.z.sub(b.z) } }
+
+@inline(always)
+priv fn add8(a: Cross8, b: Cross8) -> Cross8 { Cross8 { x: a.x.add(b.x), y: a.y.add(b.y), z: a.z.add(b.z) } }
+
+/// `ray_triangle_cross`: one rounding for each difference, as Embree computes it.
+@inline(always)
+priv fn cross8(a: Cross8, b: Cross8) -> Cross8 {
+    Cross8 {
+        x: std.simd.f32x8.fma(a.y, b.z, a.z.mul(b.y).neg()),
+        y: std.simd.f32x8.fma(a.z, b.x, a.x.mul(b.z).neg()),
+        z: std.simd.f32x8.fma(a.x, b.y, a.y.mul(b.x).neg()),
+    }
+}
+
+/// `ray_triangle_dot`
+@inline(always)
+priv fn dot8(a: Cross8, b: Cross8) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a.x, b.x, std.simd.f32x8.fma(a.y, b.y, a.z.mul(b.z)))
+}
+
+/// `ray_triangle_intersect` on eight triangles. Returns true when the query is done.
+@inline(always)
+priv fn test_triangles<Q: Query>(k: Kernel, tri: Tri8, r: Lane, tmin: f32, mut q: Q, object: u32) -> bool {
+    let p = Cross8 { x: r.px, y: r.py, z: r.pz }
+    let d = Cross8 { x: r.dx, y: r.dy, z: r.dz }
+    let v0 = sub8(Cross8 { x: tri.v[0], y: tri.v[1], z: tri.v[2] }, p)
+    let v1 = sub8(Cross8 { x: tri.v[3], y: tri.v[4], z: tri.v[5] }, p)
+    let v2_ = sub8(Cross8 { x: tri.v[6], y: tri.v[7], z: tri.v[8] }, p)
+    let e0 = sub8(v2_, v0)
+    let e1 = sub8(v0, v1)
+    let e2 = sub8(v1, v2_)
+    let u = dot8(cross8(e0, add8(v2_, v0)), d)
+    let v = dot8(cross8(e1, add8(v0, v1)), d)
+    let w = dot8(cross8(e2, add8(v1, v2_)), d)
+    let uvw = u.add(v).add(w)
+    let eps = uvw.abs().mul(std.simd.f32x8.splat(Query.edge_epsilon(q)))
+    let lo = u.min(v).min(w)
+    let hi = u.max(v).max(w)
+    let inside = std.simd.boolx8.bitmask(lo >= eps.neg()) | std.simd.boolx8.bitmask(hi <= eps)
+    if inside == 0 { return false }
+    let ab = cross8(e0, e1)
+    let bc = cross8(e1, e2)
+    let ng = Cross8 {
+        x: std.simd.f32x8.select(e0.z.mul(e1.y).abs() < e1.z.mul(e2.y).abs(), ab.x, bc.x),
+        y: std.simd.f32x8.select(e0.x.mul(e1.z).abs() < e1.x.mul(e2.z).abs(), ab.y, bc.y),
+        z: std.simd.f32x8.select(e0.y.mul(e1.x).abs() < e1.y.mul(e2.x).abs(), ab.z, bc.z),
+    }
+    let den = dot8(ng, d)
+    let numerator = dot8(v0, ng)
+    let t = std.simd.f32x8.splat(1.0).div(den).mul(numerator)
+    let mask = inside & std.simd.boolx8.bitmask(t >= std.simd.f32x8.splat(tmin)) & std.simd.boolx8.bitmask(t <= std.simd.f32x8.splat(Query.far(q)))
+    if mask == 0 { return false }
+    let ts = t.to_array()
+    let us = u.to_array()
+    let vs = v.to_array()
+    let sums = uvw.to_array()
+    while mask != 0 {
+        let i = mask.trailing_zeros().to_u64()
+        mask &= mask - 1
+        let prim = tri.prim[i]
+        if prim == NONE || !(ts[i] <= Query.far(q)) { continue }
+        let s = if sums[i].abs() < 0.000000000000000001 { 0.0 } else { 1.0 / sums[i] }
+        let ob = if object == NONE { tri.object[i] } else { object }
+        let h = Hit { t: ts[i], u: fmin(us[i] * s, 1.0), v: fmin(vs[i] * s, 1.0), prim, object: ob, kind: PRIM_TRIANGLE }
+        if Query.offer(mut q, k, h) { return true }
+    }
+    false
+}
+
+@inline(never)
+priv fn test_items<Q: Query>(k: Kernel, from: u32, count: u32, r: Lane, tmin: f32, time: f32, mut q: Q, object: u32, mut st: Stack, top: u64) -> bool {
+    for i in from.to_u64()..(from + count).to_u64() {
+        let it = k.bvh.items[i]
+        if it.kind == 0 {
+            let ob = k.object(it.object)
+            let inv = if ob.flag & OB_MOTION != 0 { k.transform_at(it.object, time).inverse() } else { ob.itfm }
+            if walk(k, it.prim, Lane.new(inv.point(r.p), inv.dir(r.d)), tmin, time, mut q, it.object, mut st, top) { return true }
+            continue
+        }
+        let ob = if object == NONE { it.object } else { object }
+        let far = Query.far(q)
+        let h = Hit { prim: it.prim, object: ob, kind: it.kind }
+        if it.kind & PRIM_TRIANGLE != 0 {
+            let t = test_triangle(r.p, r.d, tmin, far, k.triangle(ob, it.prim, time), Query.edge_epsilon(q))
+            if !t.hit { continue }
+            h.t = t.t
+            h.u = t.u
+            h.v = t.v
+        } else {
+            let c = if it.kind & PRIM_CURVE != 0 {
+                let keys = k.segment(ob, it.prim, it.kind, time)
+                let shape = it.kind & PRIM_CURVE
+                if shape == PRIM_CURVE_RIBBON {
+                    let rate = (1u64 << std.num.min(k.settings.curve_subdivisions, 4).to_u64()) + 1
+                    hit_ribbon(r.p, r.d, tmin, far, rate, keys)
+                }
+                else if shape == PRIM_CURVE_THICK { hit_thick_curve(r.p, r.d, tmin, far, keys) }
+                else { hit_linear_curve(r.p, r.d, tmin, far, keys) }
+            } else { hit_point(r.p, r.d, tmin, far, k.point(ob, it.prim, time)) }
+            if !c.hit { continue }
+            h.t = c.t
+            h.u = c.u
+            h.v = c.v
+        }
+        if Query.offer(mut q, k, h) { return true }
+    }
+    false
+}
+
+/// Walks a tree from `root`, nearest boxes first. Returns true when the query stopped early.
+/// Distances are along `r.d`, which keeps its length inside an instance so they stay comparable.
+priv fn walk<Q: Query>(k: Kernel, root: u32, r: Lane, tmin: f32, time: f32, mut q: Q, object: u32, mut st: Stack, bottom: u64) -> bool {
+    let near_min = std.simd.f32x8.splat(tmin)
+    let round_up = std.simd.f32x8.splat(1.0 + 4.0 * FLT_EPSILON)
+    let top = bottom
+    let node = root
+    let count: u32 = 0
+    loop {
+        if node & LEAF == 0 {
+            let n: view Node8 = k.bvh.nodes[node.to_u64()]
+            let nx = n.b[r.sx].sub(r.px).mul(r.ix)
+            let ny = n.b[1 + r.sy].sub(r.py).mul(r.iy)
+            let nz = n.b[2 + r.sz].sub(r.pz).mul(r.iz)
+            let fx = n.b[3 - r.sx].sub(r.px).mul(r.ix)
+            let fy = n.b[4 - r.sy].sub(r.py).mul(r.iy)
+            let fz = n.b[5 - r.sz].sub(r.pz).mul(r.iz)
+            let near = nx.max(ny).max(nz).max(near_min)
+            let far = fx.min(fy).min(fz).mul(round_up).min(std.simd.f32x8.splat(Query.far(q)))
+            let mask = std.simd.boolx8.bitmask(near <= far)
+            if mask != 0 {
+                let i = mask.trailing_zeros().to_u64()
+                mask &= mask - 1
+                if mask == 0 {
+                    node = n.child[i]
+                    count = n.count[i]
+                    continue
+                }
+                // Keep the nearest in hand and put the others on the stack, farthest at the bottom.
+                let ts = near.to_array()
+                let base = top
+                st.node[top] = n.child[i]
+                st.count[top] = n.count[i]
+                st.t[top] = ts[i]
+                top += 1
+                while mask != 0 {
+                    let j = mask.trailing_zeros().to_u64()
+                    mask &= mask - 1
+                    let t = ts[j]
+                    let at = top
+                    while at > base && st.t[at - 1] < t {
+                        st.node[at] = st.node[at - 1]
+                        st.count[at] = st.count[at - 1]
+                        st.t[at] = st.t[at - 1]
+                        at -= 1
+                    }
+                    st.node[at] = n.child[j]
+                    st.count[at] = n.count[j]
+                    st.t[at] = t
+                    top += 1
+                }
+                top -= 1
+                node = st.node[top]
+                count = st.count[top]
+                continue
+            }
+        } else if node & LEAF_ITEMS == 0 {
+            if test_triangles(k, k.bvh.tris[(node & LEAF_INDEX).to_u64()], r, tmin, mut q, object) { return true }
+        } else if test_items(k, node & LEAF_INDEX, count, r, tmin, time, mut q, object, mut st, top) { return true }
+        loop {
+            if top == bottom { return false }
+            top -= 1
+            if st.t[top] <= Query.far(q) { break }
+        }
+        node = st.node[top]
+        count = st.count[top]
+    }
+}
+
+@inline(always)
+priv fn same(h: Hit, prim: u32, object: u32) -> bool { h.prim == prim && h.object == object }
+
+/// `scene_intersect`
+struct Nearest { best: Hit, visibility: u32, self_prim: u32, self_object: u32 }
+
+impl Query for Nearest {
+    fn edge_epsilon(q: Self) -> f32 { FLT_EPSILON }
+    @inline(always)
+    fn far(q: Self) -> f32 { q.best.t }
+    @inline(always)
+    fn offer(mut q: Self, k: Kernel, h: Hit) -> bool {
+        if same(h, q.self_prim, q.self_object) || k.object(h.object).visibility & q.visibility == 0 { return false }
+        if h.t == q.best.t && q.best.prim != NONE && q.best.object == q.self_object && h.object != q.self_object { return false }
+        q.best = h
+        false
+    }
+}
+
+fn query_ray<Q: Query>(k: Kernel, ray: Ray, mut q: Q, mut st: Stack) -> bool {
+    k.bvh.root != NONE && ray.tmin < ray.tmax && walk(k, k.bvh.root, Lane.new(ray.p, ray.d), ray.tmin, ray.time, mut q, NONE, mut st, 0)
+}
+
+/// The first thing a ray hits. `prim` is `NONE` when it hits nothing; `t` is then the ray's end.
+pub fn Kernel.nearest(k: Kernel, ray: Ray, visibility: u32, mut st: Stack) -> Hit {
+    let q = Nearest { best: Hit { t: ray.tmax }, visibility, self_prim: ray.self_prim, self_object: ray.self_object }
+    let _ = query_ray(k, ray, mut q, mut st)
+    q.best
+}
+
+/// `scene_intersect_shadow` and `scene_intersect_shadow_all`
+struct Shadow {
+    far: f32
+    visibility: u32
+    self_prim: u32, self_object: u32, light_prim: u32, light_object: u32
+    blockers: u64
+    most: u32
+    passed: u32
+    blocked: bool
+    hits: Vec<Hit>
+}
+
+impl Query for Shadow {
+    /// Allow one more rounding at the origin reconstructed from the previous hit.
+    fn edge_epsilon(q: Self) -> f32 { SHADOW_EPSILON }
+    @inline(always)
+    fn far(q: Self) -> f32 { q.far }
+    fn offer(mut q: Self, k: Kernel, h: Hit) -> bool {
+        if same(h, q.self_prim, q.self_object) || same(h, q.light_prim, q.light_object) { return false }
+        if h.t == 0.0 && h.object == q.self_object && h.kind & PRIM_TRIANGLE != 0 &&
+            (h.u < -FLT_EPSILON || h.v < -FLT_EPSILON || h.u + h.v > 1.0 + FLT_EPSILON) { return false }
+        let ob = k.object(h.object)
+        if ob.visibility & q.visibility == 0 { return false }
+        if (q.blockers >> ob.blocker_shadow_set.to_u64()) & 1 == 0 { return false }
+        let f = k.flags_of(k.hit_shader(h))
+        if f & SD_TRANSPARENT_SHADOW == 0 { q.blocked = true; return true }
+        if f & SD_ONLY_VOLUME == 0 {
+            q.passed += 1
+            if q.passed > q.most { q.blocked = true; return true }
+        }
+        q.hits.push(h)
+        false
+    }
+}
+
+/// Whether a shadow ray is blocked. Surfaces that may let light through are written to `hits`, nearest
+/// first; more than `most` of them block the ray.
+pub fn Kernel.blocked(k: Kernel, ray: Ray, visibility: u32, most: u32, mut hits: Vec<Hit>, mut st: Stack) -> bool {
+    hits.clear()
+    if k.bvh.root == NONE || !(ray.tmin < ray.tmax) { return false }
+    let blockers = if k.use_shadow_linking && ray.light_object != NONE { k.object(ray.light_object).shadow_set_membership } else { 0xffff_ffff_ffff_ffff }
+    let q = Shadow {
+        far: ray.tmax, visibility, self_prim: ray.self_prim, self_object: ray.self_object, light_prim: ray.light_prim,
+        light_object: ray.light_object, blockers, most, passed: 0, blocked: false, hits: std.mem.take(mut hits),
+    }
+    let _ = walk(k, k.bvh.root, Lane.new(ray.p, ray.d), ray.tmin, ray.time, mut q, NONE, mut st, 0)
+    let blocked = q.blocked
+    hits = std.mem.take(mut q.hits)
+    if hits.len() > 1 { sort_hits(mut hits) }
+    blocked
+}
+
+priv fn sort_hits(mut v: Vec<Hit>) {
+    for i in 1..v.len() {
+        let h = v[i]
+        let j = i
+        while j > 0 && v[j - 1].t > h.t { v[j] = v[j - 1]; j -= 1 }
+        v[j] = h
+    }
+}

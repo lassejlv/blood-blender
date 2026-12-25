@@ -1,0 +1,1069 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Constrained Delaunay triangulation in the plane, ported from Blender's
+//! `blenlib/intern/delaunay_2d.cc`. Links between elements are indexes instead of pointers, and
+//! edge `e` owns the two directed edges `2 e` and `2 e + 1`.
+//!
+//! The first triangulation is the divide and conquer of Guibas and Stolfi; constraints go in one by one
+//! after Anglada, "An Improved Incremental Algorithm for Constructing Restricted Delaunay
+//! Triangulations". Element order is the same as Blender's.
+namespace exact.cdt
+
+/// What to keep of the triangulation (`CDT_output_type`).
+@derive(Copy, Eq, Show)
+pub enum Keep {
+    /// Every triangle out to the convex hull.
+    Full,
+    /// Triangles enclosed by constraints.
+    Inside,
+    /// Like `Inside`, without holes, by the even-odd rule.
+    InsideWithHoles,
+    /// Like `Inside`, without holes, by the non-zero winding rule.
+    InsideWithHolesNonzero,
+    /// Only the constraints and where they cross.
+    Constraints,
+    /// Like `Constraints`, with enough edges left that no face has a hole or a vertex twice.
+    ConstraintsValidBmesh,
+    ConstraintsValidBmeshWithHoles,
+    ConstraintsValidBmeshWithHolesNonzero,
+}
+
+/// Which links back to the input are wanted (`CDT_ids_needed_type`).
+@derive(Copy, Eq, Show)
+pub struct Needs {
+    verts: bool = false,
+    /// For a vertex where two edges cross: which two.
+    crossed_edges: bool = false,
+    edges: bool = false,
+    faces: bool = false,
+    /// Clockwise faces get face links as well, on what lies outside them.
+    clockwise_faces: bool = false,
+}
+
+const NIL: u32 = std.u32.MAX
+/// Region numbers for faces not reached yet and for the outer face.
+const UNSEEN: u32 = std.u32.MAX
+const OUTSIDE: u32 = std.u32.MAX - 1
+
+@derive(Copy)
+priv struct Sym { next: u32 = NIL, rot: u32 = NIL, vert: u32 = NIL, face: u32 = NIL }
+
+/// A set of input numbers in the order they came, in `Net.links`.
+@derive(Copy)
+priv struct Ids { head: u32 = NIL, tail: u32 = NIL, len: u32 = 0 }
+@derive(Copy)
+priv struct Link { value: u32, next: u32 }
+
+@derive(Copy)
+priv struct Vert { sym: u32 = NIL, merged_to: u32 = NIL, visit: u32 = 0, ids: Ids = Ids {}, crossed: [i32; 2] = [-1, -1] }
+@derive(Copy)
+priv struct Face { sym: u32 = NIL, visit: u32 = 0, ids: Ids = Ids {}, deleted: bool = false, hole: bool = false }
+
+/// The arrangement and the state of building it (`CDTArrangement`, `CDT_state`).
+pub struct Net {
+    priv verts: Vec<Vert> = [],
+    priv syms: Vec<Sym> = [],
+    priv edge_ids: Vec<Ids> = [],
+    priv faces: Vec<Face> = [],
+    priv links: Vec<Link> = [],
+    priv outer: u32 = 0,
+    priv visit: u32 = 0,
+    priv input_verts: u32 = 0,
+    priv face_edge_offset: u32 = 0,
+    priv needs: Needs = Needs {},
+    /// Per edge, only while a fill rule wants them: signed crossings, and how many outlines run here.
+    priv winding: Vec<i32> = [],
+    priv outlines: Vec<i32> = [],
+    priv use_winding: bool = false,
+    priv use_outlines: bool = false,
+    priv path: Vec<Cross> = [],
+    priv stack: Vec<u32> = [],
+    priv made: Vec<u32> = [],
+}
+
+pub fn Net.new() -> Net { Net {} }
+
+/// Lists of numbers, one per element: list `i` is `items[offsets[i]..offsets[i + 1]]`.
+pub struct Lists { offsets: Vec<u32> = [], items: Vec<u32> = [] }
+
+@inline(always)
+pub fn Lists.of(l: Lists, i: u64) -> [u32] { l.items.view_of()[l.offsets[i].to_u64()..l.offsets[i + 1].to_u64()] }
+
+/// The outcome (`CDT_result`). Vertex `i` is point `points[i]` of the store that was triangulated.
+///
+/// `edge_from` holds input edges as their index, and side `j` of face `f` as
+/// `(f + 1) * face_edge_offset + j`.
+pub struct Triangulation {
+    points: Vec<u32> = [],
+    edges: Vec<[u32; 2]> = [],
+    faces: Lists = Lists {},
+    /// The edge along each side in `faces`.
+    face_edges: Vec<u32> = [],
+    vert_from: Lists = Lists {},
+    edge_from: Lists = Lists {},
+    face_from: Lists = Lists {},
+    crossed: Vec<[i32; 2]> = [],
+    face_edge_offset: u32 = 0,
+}
+
+/// The constraints. Edges and faces with a vertex that does not exist are left out, as are faces of
+/// fewer than three. Faces run counter-clockwise where face links or a winding rule are asked for.
+@derive(Copy)
+pub struct Constraints { edges: [[u32; 2]], face_offsets: [u32], face_verts: [u32] }
+
+/// A step on the way from one end of a constraint to the other. `at` is 0 for a vertex, -1 once the
+/// step is dropped, else the fraction along `into`.
+@derive(Copy)
+priv struct Cross { at: f64 = 0.0, vert: u32 = NIL, into: u32 = NIL, out: u32 = NIL }
+
+@inline(always)
+priv fn Net.sym(n: Net, s: u32) -> u32 { s ^ 1 }
+@inline(always)
+priv fn Net.next(n: Net, s: u32) -> u32 { n.syms[s.to_u64()].next }
+@inline(always)
+priv fn Net.rot(n: Net, s: u32) -> u32 { n.syms[s.to_u64()].rot }
+@inline(always)
+priv fn Net.prev(n: Net, s: u32) -> u32 { n.syms[s.to_u64()].rot ^ 1 }
+@inline(always)
+priv fn Net.vert(n: Net, s: u32) -> u32 { n.syms[s.to_u64()].vert }
+@inline(always)
+priv fn Net.head(n: Net, s: u32) -> u32 { n.syms[(s ^ 1).to_u64()].vert }
+@inline(always)
+priv fn Net.face(n: Net, s: u32) -> u32 { n.syms[s.to_u64()].face }
+@inline(always)
+priv fn Net.constrained(n: Net, s: u32) -> bool { n.edge_ids[(s >> 1).to_u64()].len > 0 }
+@inline(always)
+priv fn Net.edge_deleted(n: Net, e: u64) -> bool { n.syms[2 * e].next == NIL }
+
+/// `VectorSet::add`
+priv fn include(mut links: Vec<Link>, mut ids: Ids, value: u32) {
+    let at = ids.head
+    while at != NIL {
+        let l = links[at.to_u64()]
+        if l.value == value { return }
+        at = l.next
+    }
+    let new = links.len().to_u32()
+    links.push(Link { value, next: NIL })
+    if ids.head == NIL { ids.head = new } else { links[ids.tail.to_u64()].next = new }
+    ids.tail = new
+    ids.len += 1
+}
+
+priv fn include_all(mut links: Vec<Link>, mut ids: Ids, from: Ids) {
+    let at = from.head
+    while at != NIL {
+        let l = links[at.to_u64()]
+        include(mut links, mut ids, l.value)
+        at = l.next
+    }
+}
+
+priv fn Net.any_id_in(n: Net, ids: Ids, from: u32, to: u32) -> bool {
+    let at = ids.head
+    while at != NIL {
+        let l = n.links[at.to_u64()]
+        if l.value >= from && l.value <= to { return true }
+        at = l.next
+    }
+    false
+}
+
+priv fn Net.add_edge(mut n: Net, v1: u32, v2: u32, left: u32, right: u32) -> u32 {
+    let s = n.syms.len().to_u32()
+    n.syms.push(Sym { vert: v1, face: left })
+    n.syms.push(Sym { vert: v2, face: right })
+    n.edge_ids.push(Ids {})
+    if n.use_winding { n.winding.push(0) }
+    if n.use_outlines { n.outlines.push(0) }
+    if n.verts[v1.to_u64()].sym == NIL { n.verts[v1.to_u64()].sym = s }
+    if n.verts[v2.to_u64()].sym == NIL { n.verts[v2.to_u64()].sym = s + 1 }
+    s
+}
+
+/// A new edge from the vertex of `s1` to the vertex of `s2` through the face they share. The part on
+/// the side of `s2` becomes a new face.
+priv fn Net.add_diagonal(mut n: Net, s1: u32, s2: u32) -> u32 {
+    let old = n.face(s1)
+    let new = n.faces.len().to_u32()
+    n.faces.push(Face {})
+    let prev1 = n.prev(s1)
+    let prev2 = n.prev(s2)
+    let d = n.add_edge(n.vert(s1), n.vert(s2), new, old)
+    n.syms[d.to_u64()].next = s2
+    n.syms[d.to_u64() + 1].next = s1
+    n.syms[prev2.to_u64()].next = d + 1
+    n.syms[prev1.to_u64()].next = d
+    n.syms[s1.to_u64()].rot = d
+    n.syms[d.to_u64()].rot = prev1 ^ 1
+    n.syms[s2.to_u64()].rot = d + 1
+    n.syms[d.to_u64() + 1].rot = prev2 ^ 1
+    let s = s2
+    while s != d {
+        n.syms[s.to_u64()].face = new
+        s = n.next(s)
+    }
+    let ids = n.faces[old.to_u64()].ids
+    include_all(mut n.links, mut n.faces[new.to_u64()].ids, ids)
+    d
+}
+
+/// A new edge from `v` to the vertex of `s`.
+priv fn Net.add_spike(mut n: Net, v: u32, s: u32) -> u32 {
+    let rot = n.rot(s)
+    let f = n.face(s)
+    let d = n.add_edge(v, n.vert(s), f, f)
+    n.syms[d.to_u64()].next = s
+    n.syms[d.to_u64() + 1].next = d
+    n.syms[d.to_u64()].rot = d
+    n.syms[d.to_u64() + 1].rot = rot
+    n.syms[s.to_u64()].rot = d + 1
+    n.syms[(rot ^ 1).to_u64()].next = d + 1
+    d
+}
+
+/// A new edge between two parts that only share the outer face.
+priv fn Net.connect(mut n: Net, s1: u32, s2: u32) -> u32 {
+    let rot1 = n.rot(s1)
+    let rot2 = n.rot(s2)
+    let d = n.add_edge(n.vert(s1), n.vert(s2), n.outer, n.outer)
+    n.syms[d.to_u64()].next = s2
+    n.syms[d.to_u64() + 1].next = s1
+    n.syms[d.to_u64()].rot = rot1
+    n.syms[d.to_u64() + 1].rot = rot2
+    n.syms[s1.to_u64()].rot = d
+    n.syms[s2.to_u64()].rot = d + 1
+    n.syms[(rot1 ^ 1).to_u64()].next = d
+    n.syms[(rot2 ^ 1).to_u64()].next = d + 1
+    d
+}
+
+/// Split the edge of `s` at vertex `v`. The new edge is the second half, seen along `s`.
+priv fn Net.split_edge(mut n: Net, s: u32, v: u32) -> u32 {
+    let back = s ^ 1
+    let back_prev = n.prev(back)
+    let next = n.next(s)
+    let d = n.add_edge(v, n.head(s), n.face(s), n.face(back))
+    n.syms[back.to_u64()].vert = v
+    n.syms[s.to_u64()].next = d
+    n.syms[d.to_u64() + 1].next = back
+    n.syms[d.to_u64()].next = next
+    n.syms[d.to_u64()].rot = back
+    n.syms[back.to_u64()].rot = d
+    n.syms[next.to_u64()].rot = d + 1
+    n.syms[d.to_u64() + 1].rot = back_prev ^ 1
+    n.syms[back_prev.to_u64()].next = d + 1
+    let far = n.vert(d + 1).to_u64()
+    if n.verts[far].sym == back { n.verts[far].sym = d + 1 }
+    let old = (s >> 1).to_u64()
+    let ids = n.edge_ids[old]
+    include_all(mut n.links, mut n.edge_ids[(d >> 1).to_u64()], ids)
+    if n.use_outlines { n.outlines[(d >> 1).to_u64()] = n.outlines[old] }
+    if n.use_winding { n.winding[(d >> 1).to_u64()] = if s & 1 == 1 { -n.winding[old] } else { n.winding[old] } }
+    d
+}
+
+/// Remove an edge. The two faces become the one on its left.
+priv fn Net.delete_edge(mut n: Net, s: u32) {
+    let back = s ^ 1
+    let v1 = n.vert(s).to_u64()
+    let v2 = n.vert(back).to_u64()
+    let left = n.face(s)
+    let right = n.face(back)
+    let f = n.next(s)
+    let h = n.prev(s)
+    let i = n.next(back)
+    let j = n.prev(back)
+    let alone1 = i == s
+    let alone2 = f == back
+    if !alone1 {
+        n.syms[h.to_u64()].next = i
+        n.syms[i.to_u64()].rot = h ^ 1
+    }
+    if !alone2 {
+        n.syms[j.to_u64()].next = f
+        n.syms[f.to_u64()].rot = j ^ 1
+    }
+    if !alone1 && !alone2 && left != right {
+        let k = i
+        while k != f {
+            n.syms[k.to_u64()].face = left
+            k = n.next(k)
+        }
+    }
+    if alone1 { n.verts[v1].sym = NIL } else if n.verts[v1].sym == s { n.verts[v1].sym = i }
+    if alone2 { n.verts[v2].sym = NIL } else if n.verts[v2].sym == back { n.verts[v2].sym = f }
+    n.syms[s.to_u64()].next = NIL
+    n.syms[s.to_u64()].rot = NIL
+    n.syms[back.to_u64()].next = NIL
+    n.syms[back.to_u64()].rot = NIL
+    if !alone1 && !alone2 && left != right {
+        n.faces[right.to_u64()].deleted = true
+        if n.outer == right { n.outer = left }
+    } else if alone1 && alone2 {
+        if left == n.outer {
+            let at = n.faces[left.to_u64()].sym
+            if at == s || at == back { n.faces[left.to_u64()].sym = NIL }
+        } else {
+            n.faces[left.to_u64()].deleted = true
+        }
+    }
+}
+
+@inline
+priv fn left_of<G: Points>(n: Net, mut g: G, v: u32, s: u32) -> bool { Points.turn(mut g, v, n.vert(s), n.head(s)) > 0 }
+@inline
+priv fn right_of<G: Points>(n: Net, mut g: G, v: u32, s: u32) -> bool { Points.turn(mut g, v, n.head(s), n.vert(s)) > 0 }
+/// Is the far end of `s` above the base?
+@inline
+priv fn above<G: Points>(n: Net, mut g: G, s: u32, base: u32) -> bool {
+    Points.turn(mut g, n.head(s), n.vert(base ^ 1), n.vert(base)) > 0
+}
+
+/// Triangulate a run of sorted points. Answers the counter-clockwise hull edge at the leftmost point
+/// and the clockwise one at the rightmost.
+priv fn triangulate<G: Points>(mut n: Net, mut g: G, sites: [u32]) -> (u32, u32) {
+    let count = sites.len()
+    if count <= 1 { return (NIL, NIL) }
+    if count <= 3 {
+        let v1 = sites[0]
+        let v2 = sites[1]
+        let a = n.add_edge(v1, v2, n.outer, n.outer)
+        n.syms[a.to_u64()].next = a + 1
+        n.syms[a.to_u64() + 1].next = a
+        n.syms[a.to_u64()].rot = a
+        n.syms[a.to_u64() + 1].rot = a + 1
+        if count == 2 { return (a, a + 1) }
+        let v3 = sites[2]
+        let b = n.add_spike(v3, a + 1)
+        let turn = Points.turn(mut g, v1, v2, v3)
+        if turn > 0 {
+            let _ = n.add_diagonal(b, a)
+            return (a, b)
+        }
+        if turn < 0 {
+            let _ = n.add_diagonal(a, b)
+            return (n.rot(a), n.rot(b))
+        }
+        return (a, b)
+    }
+    let half = count / 2
+    let (ldo, ldi) = triangulate(mut n, mut g, sites[..half])
+    let (rdi, rdo) = triangulate(mut n, mut g, sites[half..])
+    // The lower common tangent.
+    loop {
+        if left_of(n, mut g, n.vert(rdi), ldi) { ldi = n.next(ldi) }
+        else if right_of(n, mut g, n.vert(ldi), rdi) { rdi = n.rot(rdi ^ 1) }
+        else { break }
+        continue()
+    }
+    let base = n.connect(n.next(rdi ^ 1), ldi)
+    if n.vert(ldi) == n.vert(ldo) { ldo = base + 1 }
+    if n.vert(rdi) == n.vert(rdo) { rdo = base }
+    loop {
+        let back = base ^ 1
+        let l = n.rot(back)
+        let r = n.next(back)
+        if above(n, mut g, l, base) {
+            while Points.in_circle(mut g, n.vert(back), n.vert(base), n.head(l), n.head(n.rot(l))) > 0 {
+                let t = n.rot(l)
+                n.delete_edge(l ^ 1)
+                l = t
+            }
+        }
+        if above(n, mut g, r, base) {
+            while Points.in_circle(mut g, n.vert(back), n.vert(base), n.head(r), n.head(n.next(r ^ 1))) > 0 {
+                let t = n.next(r ^ 1)
+                n.delete_edge(r)
+                r = t
+            }
+        }
+        let l_ok = above(n, mut g, l, base)
+        let r_ok = above(n, mut g, r, base)
+        if !l_ok && !r_ok { break }
+        if !l_ok || r_ok && Points.in_circle(mut g, n.head(l), n.vert(l), n.vert(r), n.head(r)) > 0 {
+            base = n.add_diagonal(n.next(r), back)
+        } else {
+            base = n.add_diagonal(n.next(back), l ^ 1)
+        }
+        continue()
+    }
+    (ldo, rdo)
+}
+
+priv fn first_triangulation<G: Points>(mut n: Net, mut g: G) {
+    if n.verts.len() <= 1 { return }
+    let sites = Points.sorted(mut g)
+    let kept: u64 = 1
+    for i in 1..sites.len() {
+        let first = sites[kept - 1]
+        if Points.coincide(mut g, first, sites[i]) { n.verts[sites[i].to_u64()].merged_to = first } else {
+            sites[kept] = sites[i]
+            kept += 1
+        }
+    }
+    let _ = triangulate(mut n, mut g, sites.view_of()[..kept])
+}
+
+/// The directed edge from `v1` to `v2`, or NIL.
+priv fn Net.find(n: Net, v1: u32, v2: u32) -> u32 {
+    let start = n.verts[v1.to_u64()].sym
+    if start == NIL { return NIL }
+    let s = start
+    loop {
+        if n.head(s) == v2 { break s }
+        s = n.rot(s)
+        if s == start || s == NIL { break NIL }
+        continue()
+    }
+}
+
+/// The directed edge out of `v` with face `f` on its left, or NIL.
+priv fn Net.find_in_face(n: Net, v: u32, f: u32) -> u32 {
+    let start = n.verts[v.to_u64()].sym
+    if start == NIL { return NIL }
+    let s = start
+    loop {
+        if n.face(s) == f { break s }
+        s = n.rot(s)
+        if s == start || s == NIL { break NIL }
+        continue()
+    }
+}
+
+/// Restore the Delaunay condition in the polygon left of `s`, whose base `s` is.
+priv fn refill<G: Points>(mut n: Net, mut g: G, s: u32) {
+    n.stack.clear()
+    n.stack.push(s)
+    while n.stack.try_pop() is .Some(s) {
+        if n.face(s) == n.outer || n.face(s ^ 1) == n.outer { continue }
+        let first = n.next(n.next(s))
+        // Three edges or fewer need nothing.
+        if first == s || n.next(first) == s { continue }
+        let a = n.vert(s)
+        let b = n.head(s)
+        let c = n.vert(first)
+        let at = first
+        let t = n.next(first)
+        while t != s {
+            let v = n.vert(t)
+            if Points.in_circle(mut g, a, b, c, v) > 0 {
+                c = v
+                at = t
+            }
+            t = n.next(t)
+        }
+        let bc = NIL
+        let ca = NIL
+        if n.find(b, c) == NIL { bc = n.add_diagonal(n.next(s), at) }
+        if n.find(c, a) == NIL { ca = n.add_diagonal(at, s) }
+        if ca != NIL { n.stack.push(ca + 1) }
+        if bc != NIL { n.stack.push(bc + 1) }
+    }
+}
+
+/// The next step goes through vertex `v`; `out` leads there when the last step was a vertex.
+priv fn Net.step_to_vert(mut n: Net, v: u32, out: u32) {
+    let last = n.path.len() - 1
+    let step = Cross { vert: v }
+    if n.path[last].at == 0.0 { n.path[last].out = out } else {
+        let s = n.path[last].into ^ 1
+        if n.vert(s) != v { s = n.next(s) }
+        if n.vert(s) != v { s = n.next(s) }
+        step.into = s
+    }
+    n.path.push(step)
+}
+
+/// The next step crosses the edge of `t`, or turns out to go through one of its ends.
+priv fn Net.step_to_edge(mut n: Net, t: u32, cut: Cut) {
+    let vcvb = n.next(t) ^ 1
+    let vcva = n.next(n.next(t))
+    match cut {
+        .First => n.step_to_vert(n.vert(t), vcva),
+        .Second => n.step_to_vert(n.head(t), vcvb),
+        .At(lambda) => {
+            let last = n.path.len() - 1
+            if n.path[last].at == 0.0 { n.path[last].out = vcva }
+            n.path.push(Cross { at: lambda, into: t })
+        }
+    }
+}
+
+priv fn step_from_vert<G: Points>(mut n: Net, mut g: G, v1: u32, v2: u32) -> bool {
+    let cur = n.path[n.path.len() - 1].vert
+    let start = n.verts[cur.to_u64()].sym
+    if start == NIL { return false }
+    let t = start
+    loop {
+        let va = n.head(t)
+        let turn1 = Points.turn(mut g, n.vert(t), va, v2)
+        if turn1 == 0 && Points.between(mut g, cur, va, v2) {
+            n.step_to_vert(va, t)
+            break true
+        }
+        if n.face(t) != n.outer {
+            let vb = n.head(n.next(t))
+            if turn1 > 0 && Points.turn(mut g, cur, vb, v2) < 0 {
+                let e = n.next(t)
+                let cut = Points.cut_from_vert(mut g, n.vert(e), n.head(e), cur, v1, v2)
+                n.step_to_edge(e, cut)
+                break true
+            }
+        }
+        t = n.rot(t)
+        if t == start { break false }
+        continue()
+    }
+}
+
+priv fn step_from_edge<G: Points>(mut n: Net, mut g: G, v1: u32, v2: u32) {
+    let last = n.path[n.path.len() - 1]
+    let p = n.vert(last.into)
+    let q = n.head(last.into)
+    let ac = n.next(last.into ^ 1)
+    let c = n.head(ac)
+    let turn = Points.turn_from_edge(mut g, p, q, last.at, v1, v2, c)
+    if turn == 0 {
+        n.path.push(Cross { vert: c, into: n.next(ac) })
+        return
+    }
+    let e = if turn < 0 { n.next(ac) } else { ac }
+    let cut = Points.cut_from_edge(mut g, n.vert(e), n.head(e), p, q, last.at, v1, v2)
+    n.step_to_edge(e, cut)
+}
+
+/// Make a path of edges from `v1` to `v2` that carry `id`. They are left in `made`, in order.
+priv fn add_constraint<G: Points>(mut n: Net, mut g: G, v1: u32, v2: u32, id: u32) {
+    n.made.clear()
+    if v1 == v2 { return }
+    let there = n.find(v1, v2)
+    if there != NIL {
+        include(mut n.links, mut n.edge_ids[(there >> 1).to_u64()], id)
+        n.made.push(there >> 1)
+        return
+    }
+    n.visit += 1
+    let visit = n.visit
+    n.path.clear()
+    n.path.push(Cross { vert: v1 })
+    while n.path[n.path.len() - 1].vert != v2 {
+        if n.path[n.path.len() - 1].at == 0.0 {
+            if !step_from_vert(mut n, mut g, v1, v2) { return }
+        } else { step_from_edge(mut n, mut g, v1, v2) }
+        // Neither should happen. Blender gives up here as well.
+        if n.path.len() == 100000 { return }
+        let step = n.path[n.path.len() - 1]
+        if step.at == 0.0 {
+            if n.verts[step.vert.to_u64()].visit == visit { return }
+            n.verts[step.vert.to_u64()].visit = visit
+        }
+    }
+    if !n.tidy_path() { return }
+    let steps = n.path.len()
+    for i in 0..steps {
+        let c = n.path[i]
+        if c.at != 0.0 && c.at != -1.0 && n.constrained(c.into) {
+            Points.add_cut(mut g, n.vert(c.into), n.head(c.into), c.at, v1, v2)
+            let v = n.verts.len().to_u32()
+            n.verts.push(Vert {})
+            if n.needs.crossed_edges {
+                let first = n.links[n.edge_ids[(c.into >> 1).to_u64()].head.to_u64()].value
+                n.verts[v.to_u64()].crossed = [first.to_i32(), id.to_i32()]
+            }
+            let _ = n.split_edge(c.into, v)
+            n.path[i].vert = v
+        }
+    }
+    for i in 0..steps {
+        let c = n.path[i]
+        if c.at != 0.0 && c.at != -1.0 && !n.constrained(c.into) && n.next(c.into) != NIL { n.delete_edge(c.into) }
+    }
+    let start = n.path[0].out
+    for i in 1..steps {
+        let c = n.path[i]
+        if c.at == -1.0 { continue }
+        let t = NIL
+        let after = NIL
+        if c.at != 0.0 {
+            if c.vert != NIL {
+                t = n.verts[c.vert.to_u64()].sym
+                after = n.next(t ^ 1)
+            }
+        } else {
+            t = c.into
+            after = c.out
+            if t == NIL {
+                // The step before was a vertex too, and the edge between them is there already.
+                let j = i - 1
+                while j > 0 && n.path[j].at == -1.0 { j -= 1 }
+                let out = n.path[j].out
+                if out == NIL { return }
+                include(mut n.links, mut n.edge_ids[(out >> 1).to_u64()], id)
+                n.made.push(out >> 1)
+            }
+        }
+        if t != NIL {
+            if start == NIL || n.next(start) == NIL || n.next(t) == NIL { return }
+            let e = if n.head(start) == n.vert(t) { start >> 1 } else { n.add_diagonal(start, t) >> 1 }
+            include(mut n.links, mut n.edge_ids[e.to_u64()], id)
+            n.made.push(e)
+            refill(mut n, mut g, 2 * e)
+            refill(mut n, mut g, 2 * e + 1)
+        }
+        if i + 1 < steps && after != NIL { start = after }
+    }
+}
+
+/// Where the path crosses an edge and then goes through an end of that edge, go to the end at once.
+priv fn Net.tidy_path(mut n: Net) -> bool {
+    for i in 2..n.path.len() {
+        if n.path[i].at != 0.0 { continue }
+        let v = n.path[i].vert
+        let j = i - 1
+        while j > 0 {
+            let c = n.path[j]
+            if c.at == 0.0 && c.vert != v { break }
+            if c.at != 0.0 && n.vert(c.into) != v && n.head(c.into) != v { break }
+            n.path[j].at = -1.0
+            j -= 1
+        }
+        if j < i - 1 {
+            let c = n.path[j]
+            if c.at == 0.0 {
+                let s = n.find(c.vert, v)
+                if s == NIL { return false }
+                n.path[j].out = s
+                n.path[i].into = NIL
+            } else {
+                let s = n.find_in_face(v, n.face(c.into ^ 1))
+                if s == NIL { return false }
+                n.path[i].into = s
+            }
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn Net.resolve(n: Net, v: u32) -> u32 {
+    let to = n.verts[v.to_u64()].merged_to
+    if to == NIL { v } else { to }
+}
+
+/// Mark what lies left of `s`, up to edges numbered `from` to `to`, as part of input face `id`.
+priv fn Net.flood_face(mut n: Net, s: u32, id: u32, from: u32, to: u32) {
+    n.visit += 1
+    let visit = n.visit
+    n.stack.clear()
+    n.stack.push(s)
+    while n.stack.try_pop() is .Some(s) {
+        let f = n.face(s).to_u64()
+        if n.faces[f].visit == visit { continue }
+        n.faces[f].visit = visit
+        include(mut n.links, mut n.faces[f].ids, id)
+        let t = n.next(s)
+        while t != s {
+            let other = n.face(t ^ 1)
+            if n.faces[other.to_u64()].visit != visit && !n.any_id_in(n.edge_ids[(t >> 1).to_u64()], from, to) { n.stack.push(t ^ 1) }
+            t = n.next(t)
+        }
+    }
+}
+
+priv fn add_faces<G: Points>(mut n: Net, mut g: G, c: Constraints, keep: Keep) -> bool {
+    let count: u64 = if c.face_offsets.is_empty() { 0 } else { c.face_offsets.len() - 1 }
+    let longest: u32 = 0
+    for f in 0..count { longest = std.num.max(longest, c.face_offsets[f + 1] - c.face_offsets[f]) }
+    n.face_edge_offset = std.num.max(longest, n.face_edge_offset)
+    let flood = n.needs.faces || keep is .ConstraintsValidBmesh
+    let bmesh = keep is .ConstraintsValidBmesh | .ConstraintsValidBmeshWithHoles | .ConstraintsValidBmeshWithHolesNonzero
+    let skip_clockwise = flood && !n.needs.clockwise_faces && !bmesh
+    let nv = n.input_verts
+    let any = false
+    let side: u32 = NIL
+    for f in 0..count {
+        let from = c.face_offsets[f].to_u64()
+        let len = c.face_offsets[f + 1].to_u64() - from
+        if len <= 2 { continue }
+        let area: f64 = 0.0
+        let first = (f + 1).to_u32().wrapping_mul(n.face_edge_offset)
+        for i in 0..len {
+            let i1 = c.face_verts[from + i]
+            let i2 = c.face_verts[from + (if i + 1 == len { 0 } else { i + 1 })]
+            if i1 >= nv || i2 >= nv { continue }
+            any = true
+            let v1 = n.resolve(i1)
+            let v2 = n.resolve(i2)
+            if skip_clockwise {
+                let p = Points.near(g, v1)
+                let q = Points.near(g, v2)
+                area += p.x * q.y - p.y * q.x
+            }
+            add_constraint(mut n, mut g, v1, v2, first.wrapping_add(i.to_u32()))
+            if n.made.is_empty() { continue }
+            side = 2 * n.made[0]
+            if n.vert(side) != v1 { side += 1 }
+            if n.use_outlines || n.use_winding { n.count_outline(v1) }
+        }
+        if side != NIL && flood && (!skip_clockwise || area >= 0.0) {
+            n.flood_face(side, if n.needs.faces { f.to_u32() } else { 0 }, first, first.wrapping_add(len.to_u32() - 1))
+        }
+    }
+    any
+}
+
+/// The edges in `made` run from `v` along the outline of a face: count them for the fill rules.
+priv fn Net.count_outline(mut n: Net, v: u32) {
+    let at = v
+    for i in 0..n.made.len() {
+        let e = n.made[i].to_u64()
+        let along = n.syms[2 * e].vert == at
+        at = if along { n.syms[2 * e + 1].vert } else { n.syms[2 * e].vert }
+        if n.use_outlines { n.outlines[e] += 1 }
+        if n.use_winding { n.winding[e] += if along { 1 } else { -1 } }
+    }
+}
+
+/// Delete an edge once faces hold on to one of theirs.
+priv fn Net.dissolve(mut n: Net, s: u32) {
+    let s = if n.face(s ^ 1) == n.outer { s ^ 1 } else { s }
+    let back = s ^ 1
+    let outer = n.outer.to_u64()
+    if n.faces[outer].sym == s || n.faces[outer].sym == back {
+        let on = n.next(n.next(s))
+        n.faces[outer].sym = if on == s { NIL } else { on }
+    } else {
+        let alone1 = n.next(back) == s
+        let alone2 = n.next(s) == back
+        let f = n.face(s).to_u64()
+        if n.faces[f].sym == s { n.faces[f].sym = if alone2 { n.prev(s) } else { n.next(s) } }
+        let f = n.face(back).to_u64()
+        if n.faces[f].sym == back { n.faces[f].sym = if alone1 { n.prev(back) } else { n.next(back) } }
+    }
+    n.delete_edge(s)
+}
+
+priv fn Net.keep_constraints_only(mut n: Net) {
+    for e in 0..n.edge_ids.len() {
+        if !n.edge_deleted(e) && n.edge_ids[e].len == 0 { n.dissolve((2 * e).to_u32()) }
+    }
+}
+
+@derive(Copy)
+priv struct Loose { len: f64, a: u32, b: u32, e: u32 }
+
+/// Remove edges that are no constraint, shortest first, as long as every face that will be kept has no
+/// hole and no vertex twice.
+priv fn keep_valid_faces<G: Points>(mut n: Net, g: G, by_hole: bool) {
+    let loose: Vec<Loose> = []
+    for e in 0..n.edge_ids.len() {
+        if n.edge_deleted(e) || n.edge_ids[e].len != 0 { continue }
+        let a = n.syms[2 * e].vert
+        let b = n.syms[2 * e + 1].vert
+        let p = Points.near(g, a)
+        let q = Points.near(g, b)
+        let len = (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
+        loose.push(Loose { len, a: std.num.min(a, b), b: std.num.max(a, b), e: e.to_u32() })
+    }
+    loose.sort_unstable_by { x, y =>
+        if x.len < y.len { .Less } else if x.len > y.len { .Greater } else { x.a.cmp(y.a).then(x.b.cmp(y.b)) }
+    }
+    for l in loose {
+        let s = 2 * l.e
+        let left = n.face(s)
+        let right = n.face(s ^ 1)
+        let ok = true
+        if left != n.outer && right != n.outer && (n.shows(left, by_hole) || n.shows(right, by_hole)) {
+            let far = n.head(s)
+            let t = n.next(s)
+            while ok && t != s {
+                if n.face(t ^ 1) == right || n.vert(t) != far && n.find_in_face(n.vert(t), right) != NIL { ok = false }
+                t = n.next(t)
+            }
+        }
+        if ok { n.dissolve(s) }
+    }
+}
+
+@inline(always)
+priv fn Net.shows(n: Net, f: u32, by_hole: bool) -> bool {
+    if by_hole { !n.faces[f.to_u64()].hole } else { n.faces[f.to_u64()].ids.len > 0 }
+}
+
+/// Eat the triangles from the convex hull in to the first constraints.
+priv fn Net.strip_outside(mut n: Net) {
+    n.visit += 1
+    let visit = n.visit
+    n.faces[n.outer.to_u64()].visit = visit
+    let start = n.faces[n.outer.to_u64()].sym
+    if start == NIL { return }
+    let stack: Vec<u32> = []
+    let s = start
+    loop {
+        if !n.constrained(s) {
+            let f = n.face(s ^ 1)
+            if n.faces[f.to_u64()].visit != visit { stack.push(f) }
+        }
+        s = n.next(s)
+        if s == start { break }
+        continue()
+    }
+    let drop: Vec<u32> = []
+    while stack.try_pop() is .Some(f) {
+        if n.faces[f.to_u64()].visit == visit { continue }
+        n.faces[f.to_u64()].visit = visit
+        let start = n.faces[f.to_u64()].sym
+        if start == NIL { continue }
+        drop.clear()
+        let s = start
+        loop {
+            if !n.constrained(s) {
+                let f = n.face(s ^ 1)
+                if n.faces[f.to_u64()].visit != visit { stack.push(f) } else { drop.push(s) }
+            }
+            s = n.next(s)
+            if s == start { break }
+            continue()
+        }
+        while drop.try_pop() is .Some(s) { if n.next(s) != NIL { n.dissolve(s) } }
+    }
+}
+
+priv fn Net.drop_holes(mut n: Net) {
+    for f in 0..n.faces.len() {
+        if n.faces[f].deleted || !n.faces[f].hole { continue }
+        n.faces[f].deleted = true
+        let start = n.faces[f].sym
+        if start == NIL { continue }
+        let s = start
+        loop {
+            let on = n.next(s)
+            // Half of an edge here; the neighbour is part of the same hole and has the other half.
+            if !n.constrained(s) { n.syms[s.to_u64()].next = NIL }
+            s = on
+            if s == start || s == NIL { break }
+            continue()
+        }
+    }
+}
+
+/// Number the faces by region (what no constraint separates) and mark the regions that are holes: by
+/// the even-odd rule, or by the winding number when `nonzero`.
+priv fn Net.find_holes(mut n: Net, nonzero: bool) {
+    for i in 0..n.faces.len() { n.faces[i].visit = UNSEEN }
+    n.faces[n.outer.to_u64()].visit = OUTSIDE
+    // The value of each region once known: parity 0 or 1, or the winding number.
+    let value: Vec<i32> = []
+    let known: Vec<bool> = []
+    let stack: Vec<u32> = []
+    for first in 0..n.faces.len() {
+        let f = n.faces[first]
+        if f.deleted || f.sym == NIL || f.visit != UNSEEN { continue }
+        let zone = value.len().to_u32()
+        n.faces[first].visit = zone
+        stack.push(first.to_u32())
+        let parity: i32 = -1
+        let through = false
+        let touches = false
+        let turns: i32 = 0
+        while stack.try_pop() is .Some(f) {
+            let start = n.faces[f.to_u64()].sym
+            let s = start
+            loop {
+                let other = n.face(s ^ 1)
+                let e = (s >> 1).to_u64()
+                if n.constrained(s) {
+                    if other == n.outer {
+                        if nonzero {
+                            if !through {
+                                through = true
+                                touches = true
+                                turns = if s & 1 == 0 { n.winding[e] } else { -n.winding[e] }
+                            }
+                        } else { parity = std.num.max(parity, n.outlines[e] & 1) }
+                    }
+                } else if other == n.outer {
+                    touches = true
+                    parity = std.num.max(parity, 0)
+                } else if !n.faces[other.to_u64()].deleted && n.faces[other.to_u64()].visit == UNSEEN {
+                    n.faces[other.to_u64()].visit = zone
+                    stack.push(other)
+                }
+                s = n.next(s)
+                if s == start { break }
+                continue()
+            }
+        }
+        if nonzero {
+            value.push(turns)
+            known.push(touches)
+        } else {
+            value.push(std.num.max(parity, 0))
+            known.push(parity >= 0)
+        }
+    }
+    let regions = value.len()
+    n.visit = regions.to_u32()
+    if regions == 0 { return }
+    // One crossing for each ordered pair of neighbours: the first edge found speaks for all.
+    let pairs = exact.order.PairMap.new(6 * regions)
+    for e in 0..n.edge_ids.len() {
+        if n.edge_deleted(e) || n.edge_ids[e].len == 0 { continue }
+        let r0 = n.faces[n.syms[2 * e].face.to_u64()].visit
+        let r1 = n.faces[n.syms[2 * e + 1].face.to_u64()].visit
+        if r0 == r1 || r0 >= OUTSIDE || r1 >= OUTSIDE { continue }
+        let w = if nonzero { n.winding[e] } else { n.outlines[e] & 1 }
+        pairs.add(r0, r1, if nonzero { -w } else { w })
+        pairs.add(r1, r0, w)
+    }
+    let order = pairs.in_order()
+    let offsets: Vec<u32> = Vec.filled(regions + 1, 0)
+    for i in order { offsets[pairs.a[i.to_u64()].to_u64() + 1] += 1 }
+    for r in 0..regions { offsets[r + 1] += offsets[r] }
+    let fill: Vec<u32> = offsets.clone()
+    let near: Vec<u32> = Vec.filled(order.len(), 0)
+    for i in order {
+        let r = pairs.a[i.to_u64()].to_u64()
+        near[fill[r].to_u64()] = i
+        fill[r] += 1
+    }
+    for r in 0..regions { if known[r] { stack.push(r.to_u32()) } }
+    while stack.try_pop() is .Some(r) {
+        for i in offsets[r.to_u64()]..offsets[r.to_u64() + 1] {
+            let k = near[i.to_u64()].to_u64()
+            let to = pairs.b[k].to_u64()
+            if known[to] { continue }
+            known[to] = true
+            value[to] = if nonzero { value[r.to_u64()].wrapping_add(pairs.value[k]) } else { value[r.to_u64()] ^ pairs.value[k] }
+            stack.push(to.to_u32())
+        }
+    }
+    for i in 0..n.faces.len() {
+        let r = n.faces[i].visit
+        if r < OUTSIDE { n.faces[i].hole = !known[r.to_u64()] || value[r.to_u64()] == 0 }
+    }
+}
+
+priv fn prepare_output<G: Points>(mut n: Net, g: G, keep: Keep) {
+    if n.edge_ids.is_empty() { return }
+    for s in 0..n.syms.len() {
+        if n.syms[s & ~1].next == NIL { continue }
+        let f = n.syms[s].face.to_u64()
+        if n.faces[f].sym == NIL { n.faces[f].sym = s.to_u32() }
+    }
+    if n.use_outlines { n.find_holes(false) } else if n.use_winding { n.find_holes(true) }
+    match keep {
+        .Full => {}
+        .Constraints => n.keep_constraints_only(),
+        .ConstraintsValidBmesh => keep_valid_faces(mut n, g, false),
+        .Inside => n.strip_outside(),
+        .InsideWithHoles | .InsideWithHolesNonzero => {
+            n.strip_outside()
+            n.drop_holes()
+        }
+        .ConstraintsValidBmeshWithHoles | .ConstraintsValidBmeshWithHolesNonzero => {
+            n.strip_outside()
+            keep_valid_faces(mut n, g, true)
+            n.drop_holes()
+        }
+    }
+}
+
+priv fn Net.push_ids(n: Net, ids: Ids, mut to: Lists) {
+    let at = ids.head
+    while at != NIL {
+        let l = n.links[at.to_u64()]
+        to.items.push(l.value)
+        at = l.next
+    }
+}
+
+priv fn Net.output(mut n: Net) -> Triangulation {
+    let out = Triangulation { face_edge_offset: n.face_edge_offset }
+    let index: Vec<u32> = Vec.filled(n.verts.len(), 0)
+    for i in 0..n.verts.len() {
+        if n.verts[i].merged_to == NIL {
+            index[i] = out.points.len().to_u32()
+            out.points.push(i.to_u32())
+        }
+    }
+    for i in 0..n.verts.len() {
+        let to = n.verts[i].merged_to
+        if to == NIL { continue }
+        if n.needs.verts && i < n.input_verts.to_u64() { include(mut n.links, mut n.verts[to.to_u64()].ids, i.to_u32()) }
+        index[i] = index[to.to_u64()]
+    }
+    if n.needs.verts {
+        out.vert_from.offsets.push(0)
+        for i in out.points {
+            if i < n.input_verts { out.vert_from.items.push(i) }
+            n.push_ids(n.verts[i.to_u64()].ids, mut out.vert_from)
+            out.vert_from.offsets.push(out.vert_from.items.len().to_u32())
+        }
+    }
+    if n.needs.crossed_edges { for i in out.points { out.crossed.push(n.verts[i.to_u64()].crossed) } }
+    if n.needs.edges { out.edge_from.offsets.push(0) }
+    let edge_index: Vec<u32> = Vec.filled(n.edge_ids.len(), 0)
+    for e in 0..n.edge_ids.len() {
+        if n.edge_deleted(e) { continue }
+        edge_index[e] = out.edges.len().to_u32()
+        out.edges.push([index[n.syms[2 * e].vert.to_u64()], index[n.syms[2 * e + 1].vert.to_u64()]])
+        if n.needs.edges {
+            n.push_ids(n.edge_ids[e], mut out.edge_from)
+            out.edge_from.offsets.push(out.edge_from.items.len().to_u32())
+        }
+    }
+    out.faces.offsets.push(0)
+    if n.needs.faces { out.face_from.offsets.push(0) }
+    for i in 0..n.faces.len() {
+        let f = n.faces[i]
+        if f.deleted || i == n.outer.to_u64() || f.sym == NIL { continue }
+        let s = f.sym
+        loop {
+            out.faces.items.push(index[n.vert(s).to_u64()])
+            out.face_edges.push(edge_index[(s >> 1).to_u64()])
+            s = n.next(s)
+            if s == f.sym || s == NIL { break }
+            continue()
+        }
+        out.faces.offsets.push(out.faces.items.len().to_u32())
+        if n.needs.faces {
+            n.push_ids(f.ids, mut out.face_from)
+            out.face_from.offsets.push(out.face_from.items.len().to_u32())
+        }
+    }
+    out
+}
+
+/// Triangulate the points of `g` so that every constraint is an edge or a chain of edges
+/// (`delaunay_2d_calc`). Points where constraints cross are added to `g`. Pass the same `Net` again to
+/// reuse its memory.
+pub fn delaunay<G: Points>(mut n: Net, mut g: G, c: Constraints, keep: Keep, needs: Needs) -> Triangulation {
+    n.verts.clear()
+    n.syms.clear()
+    n.edge_ids.clear()
+    n.faces.clear()
+    n.links.clear()
+    n.winding.clear()
+    n.outlines.clear()
+    n.visit = 0
+    n.outer = 0
+    n.needs = needs
+    n.use_winding = keep is .InsideWithHolesNonzero | .ConstraintsValidBmeshWithHolesNonzero
+    n.use_outlines = keep is .InsideWithHoles | .ConstraintsValidBmeshWithHoles
+    Points.clean(mut g)
+    n.input_verts = Points.count(g).to_u32()
+    for _ in 0..n.input_verts { n.verts.push(Vert {}) }
+    n.faces.push(Face {})
+    first_triangulation(mut n, mut g)
+    for i in 0..c.edges.len() {
+        let e = c.edges[i]
+        if e[0] >= n.input_verts || e[1] >= n.input_verts { continue }
+        add_constraint(mut n, mut g, n.resolve(e[0]), n.resolve(e[1]), if needs.edges || needs.crossed_edges { i.to_u32() } else { 0 })
+    }
+    n.face_edge_offset = c.edges.len().to_u32()
+    let any = add_faces(mut n, mut g, c, keep)
+    let keep: Keep = if any || keep is .Full | .Inside | .Constraints { keep } else { .Inside }
+    prepare_output(mut n, g, keep)
+    n.output()
+}

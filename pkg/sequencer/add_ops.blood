@@ -1,0 +1,1337 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/space_sequencer/sequencer_add.cc, the operators for files and scenes of
+// sequencer_edit.cc and scripts/startup/bl_operators/sequencer.py.
+
+namespace sequencer
+
+/// A number with four digits, as %.4g writes it.
+priv fn four(x: f32) -> str {
+    let whole = if x >= 100.0 { 1u64 } else if x >= 10.0 { 2u64 } else { 3u64 }
+    let out = std.text.fmt_f64_fixed(x.to_f64(), whole)
+    while out.ends_with("0") { out = out[..out.len() - 1].clone() }
+    if out.ends_with(".") { out[..out.len() - 1].clone() } else { out }
+}
+
+/// A frame as the time in a SubRip file. BLI_timecode_string_from_time
+priv fn subrip(frame: i32, fps: f32) -> str {
+    let time = (frame.to_f64() / fps.to_f64()).to_f32()
+    let hours = time.to_i32() / 3600
+    if time >= 3600.0 { time = time - (hours * 3600).to_f32() }
+    let minutes = time.to_i32() / 60
+    if time >= 60.0 { time = time - (minutes * 60).to_f32() }
+    let seconds = time.to_i32()
+    "${video.digits(hours, 2)}:${video.digits(minutes, 2)}:${video.digits(seconds, 2)},${video.digits(((time - seconds.to_f32()) * 1000.0 + 0.5).floor().to_i32(), 3)}"
+}
+
+/// _animated_properties_get
+priv fn fading(t: core.StripType) -> Vec<str> { if t is .Sound | .Meta | .Scene { ["volume", "blend_alpha"] } else { ["blend_alpha"] } }
+
+/// The class Fade: a line between nothing and full.
+@derive(Copy)
+priv struct Ramp { from: i32, to: i32, low: f32, high: f32 }
+
+/// calculate_max_value: what the curve has behind a fade in or before a fade out.
+priv fn Ramp.of(f: anim.Fcurve, own: f32, from: i32, to: i32, is_in: bool) -> Ramp {
+    let top: f32 = 0.0
+    if f.keys.is_empty() { top = own } else if is_in {
+        for n in 0..f.keys.len() { if f.keys[n].co[0] >= to.to_f32() { top = f.keys[n].co[1]; break } }
+    } else {
+        for n in 0..f.keys.len() { if f.keys[n].co[0] <= from.to_f32() { top = f.keys[n].co[1] } }
+    }
+    if top <= 0.0 { top = 1.0 }
+    Ramp { from, to, low: if is_in { 0.0 } else { top }, high: if is_in { top } else { 0.0 } }
+}
+
+/// fade_animation_clear. Python goes on to the next place after it takes a key out, so of two keys that
+/// follow each other the second stays.
+priv fn Ramp.clear(r: Ramp, mut f: anim.Fcurve) {
+    let at: u64 = 0
+    while at < f.keys.len() {
+        if f.keys[at].co[0] > r.from.to_f32() && f.keys[at].co[0] <= r.to.to_f32() { let _ = f.keys.remove(at) catch { std.NotFound {} => return } }
+        at += 1
+    }
+    f.update()
+}
+
+priv fn Ramp.draw(r: Ramp, mut f: anim.Fcurve) {
+    let _ = f.insert(r.from.to_f32(), r.low, anim.KeySettings {}, anim.InsertOptions { fast: true })
+    let _ = f.insert(r.to.to_f32(), r.high, anim.KeySettings {}, anim.InsertOptions { fast: true })
+}
+
+/// The curve of a strip's property, a new one when there is none.
+pub fn Cut.have_curve(mut c: Cut, i: u64, prop: str) -> u64 {
+    if c.curve(i, prop) is .Some(k) { return k }
+    c.curves.push(anim.Fcurve { path: strip_path(c.ed.strips_all[i].name, prop), active: c.curves.is_empty() })
+    c.curves.len() - 1
+}
+
+/// Strip.keyframe_insert
+pub fn Cut.key(mut c: Cut, i: u64, prop: str, frame: i32, value: f32) {
+    let k = c.have_curve(i, prop)
+    let _ = c.curves[k].insert(frame.to_f32(), value, anim.KeySettings {}, anim.InsertOptions {})
+}
+
+/// Add an effect to the sequencer, most are applied on top of existing strips
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.effect_strip_add", name: "Add Effect Strip")
+pub struct EffectStripAdd {
+    /// Sequencer effect type
+    type: core.StripType = .Cross,
+    /// Automatically begin translating strips with the mouse after adding them to the timeline
+    @core.Rna(hidden: true)
+    move_strips_after_add: bool = true,
+    /// Start frame of the strip
+    @core.Rna(name: "Start Frame", soft_min: "-1048574", soft_max: "1048574")
+    frame_start: i32 = 0,
+    /// Length of the strip in frames, or the length of each strip if multiple are added
+    @core.Rna(min: "1", soft_max: "1048574")
+    length: i32 = 0,
+    /// Channel to place this strip into
+    @core.Rna(min: "1", max: "128")
+    channel: Option<i32> = .None,
+    /// Deselect previously selected strips after add operation completes
+    @core.Rna(name: "Replace Selection")
+    replace_sel: bool = true,
+    /// Don't correct overlap on new strips
+    @core.Rna(name: "Allow Overlap", hidden: true)
+    overlap: bool = false,
+    /// How to resolve overlap with existing strips. If unset, fallback to the overlap mode from the tool settings, but shuffle vertically instead of horizontally
+    @core.Rna(hidden: true)
+    overlap_mode: Option<core.SequencerOverlap> = .None,
+    /// Make strips occupy nearest unmuted and unlocked channels
+    @core.Rna(name: "Skip Locked/Muted Channels")
+    skip_locked_or_muted_channels: bool = true,
+    /// Width of the color strip in pixels
+    @core.Rna(min: "1")
+    width: Option<i32> = .None,
+    /// Height of the color strip in pixels
+    @core.Rna(min: "1", max: "32767")
+    height: Option<i32> = .None,
+    /// Initialize the strip with this color
+    @core.Rna(min: "0.0", max: "1.0", unit: "color_gamma")
+    color: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+}
+
+impl ops.Operator for EffectStripAdd {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let to = Adding { start: p.frame_start, channel: p.channel ?? 1, replace: p.replace_sel, overlap: p.overlap, mode: p.overlap_mode }
+        let need = inputs_needed(p.type)
+        let on: Vec<u64> = []
+        if need != 0 || p.type == .Compositor {
+            on = e.new_inputs(p.type, false)
+            if why_not_inputs(on.len(), if p.type == .Compositor { std.num.min(on.len(), 2) } else { need }) is .Some(why) { fail .Failed(why) }
+        }
+        let row = to.channel
+        if p.channel is .Some(x) { row = x } else {
+            if !on.is_empty() {
+                let top = 0i32
+                for i in on { top = std.num.max(top, e.ed.strips_all[i].channel) }
+                row = top
+            }
+        }
+        e.ready(to, 1)?
+        let one = if on.is_empty() { "" } else { e.ed.strips_all[on[0]].name.clone() }
+        let two = if on.len() == 2 { e.ed.strips_all[on[1]].name.clone() } else { "" }
+        let i = e.add_effect(Spot { channel: row, start: to.start, length: p.length }, p.type, one, two)
+        e.place([i], to)
+        if p.type == .Color {
+            e.ed.strips_all[i].settings = core.Bag.of(ColorStrip { color: p.color, width: p.width ?? e.width, height: p.height ?? e.height })
+        }
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ImageStripAddDisplayType {
+    /// Automatically determine display type for files
+    @std.Default(default)
+    Default,
+    /// Display files as short list
+    @core.Rna(name: "Short List")
+    ListVertical,
+    /// Display files as a detailed list
+    @core.Rna(name: "Long List")
+    ListHorizontal,
+    /// Display files as thumbnails
+    @core.Rna(name: "Thumbnails")
+    Thumbnail,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ImageStripAddSortMethod {
+    /// Automatically determine sort method for files
+    @std.Default(default)
+    Default,
+    /// Sort the file list alphabetically
+    @core.Rna(name: "Name")
+    FileSortAlpha,
+    /// Sort the file list by extension/type
+    @core.Rna(name: "Extension")
+    FileSortExtension,
+    /// Sort files by modification time
+    @core.Rna(name: "Modified Date")
+    FileSortTime,
+    /// Sort files by size
+    @core.Rna(name: "Size")
+    FileSortSize,
+    /// Sort the asset list so that assets in the same catalog are kept together. Within a single catalog, assets are ordered by name. The catalogs are in order of the flattened catalog hierarchy.
+    AssetCatalog,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ImageStripAddImageImportType {
+    /// Add images as individual strips, unless their filenames match Blender's numbered sequence pattern, in which case they are grouped into a single image sequence
+    @core.Rna(name: "Auto Detect")
+    @std.Default(default)
+    Detect,
+    /// Import all selected images as a single image sequence. The sequence of images does not have to match Blender's numbered sequence pattern, so placeholders cannot be inferred
+    @core.Rna(name: "Image Sequence")
+    Sequence,
+    /// Add each selected image as an individual strip
+    @core.Rna(name: "Individual Images")
+    Individual,
+}
+
+/// Add an image or image sequence to the sequencer
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.image_strip_add", name: "Add Image Strip")
+pub struct ImageStripAdd {
+    /// Directory of the file
+    @core.Rna(unit: "dir_path")
+    directory: str = "",
+    files: Vec<FileName> = [],
+    /// Check and warn on overwriting existing files
+    @core.Rna(hidden: true)
+    check_existing: bool = false,
+    @core.Rna(name: "Filter .blend files", hidden: true)
+    filter_blender: bool = false,
+    @core.Rna(name: "Filter backup .blend files", hidden: true)
+    filter_backup: bool = false,
+    @core.Rna(name: "Filter image files", hidden: true)
+    filter_image: bool = true,
+    @core.Rna(name: "Filter movie files", hidden: true)
+    filter_movie: bool = false,
+    @core.Rna(name: "Filter Python files", hidden: true)
+    filter_python: bool = false,
+    @core.Rna(name: "Filter font files", hidden: true)
+    filter_font: bool = false,
+    @core.Rna(name: "Filter sound files", hidden: true)
+    filter_sound: bool = false,
+    @core.Rna(name: "Filter text files", hidden: true)
+    filter_text: bool = false,
+    @core.Rna(name: "Filter archive files", hidden: true)
+    filter_archive: bool = false,
+    @core.Rna(name: "Filter btx files", hidden: true)
+    filter_btx: bool = false,
+    @core.Rna(name: "Filter Alembic files", hidden: true)
+    filter_alembic: bool = false,
+    @core.Rna(name: "Filter USD files", hidden: true)
+    filter_usd: bool = false,
+    @core.Rna(name: "Filter OBJ files", hidden: true)
+    filter_obj: bool = false,
+    @core.Rna(name: "Filter OpenVDB volume files", hidden: true)
+    filter_volume: bool = false,
+    @core.Rna(name: "Filter folders", hidden: true)
+    filter_folder: bool = true,
+    @core.Rna(name: "Filter Blender IDs", hidden: true)
+    filter_blenlib: bool = false,
+    /// The setting for the file browser mode to load a .blend file, a library or a special file
+    @core.Rna(name: "File Browser Mode", min: "1", max: "9", hidden: true)
+    filemode: i32 = 9,
+    /// Select the file relative to the blend file
+    relative_path: bool = true,
+    @core.Rna(name: "Enable Multi-View", hidden: true)
+    show_multiview: bool = false,
+    @core.Rna(name: "Use Multi-View", hidden: true)
+    use_multiview: bool = false,
+    @core.Rna(hidden: true)
+    display_type: ImageStripAddDisplayType = .Default,
+    @core.Rna(name: "File sorting mode", hidden: true)
+    sort_method: ImageStripAddSortMethod = .Default,
+    /// Automatically begin translating strips with the mouse after adding them to the timeline
+    @core.Rna(hidden: true)
+    move_strips_after_add: bool = true,
+    /// Start frame of the strip
+    @core.Rna(name: "Start Frame", soft_min: "-1048574", soft_max: "1048574")
+    frame_start: i32 = 0,
+    /// Length of the strip in frames, or the length of each strip if multiple are added
+    @core.Rna(min: "1", soft_max: "1048574")
+    length: i32 = 0,
+    /// Channel to place this strip into
+    @core.Rna(min: "1", max: "128")
+    channel: i32 = 1,
+    /// Deselect previously selected strips after add operation completes
+    @core.Rna(name: "Replace Selection")
+    replace_sel: bool = true,
+    /// Don't correct overlap on new strips
+    @core.Rna(name: "Allow Overlap", hidden: true)
+    overlap: bool = false,
+    /// How to resolve overlap with existing strips. If unset, fallback to the overlap mode from the tool settings, but shuffle vertically instead of horizontally
+    @core.Rna(hidden: true)
+    overlap_mode: Option<core.SequencerOverlap> = .None,
+    /// Make strips occupy nearest unmuted and unlocked channels
+    @core.Rna(name: "Skip Locked/Muted Channels")
+    skip_locked_or_muted_channels: bool = true,
+    /// Mode for fitting the image to the canvas
+    fit_method: core.SequencerFit = .Fit,
+    /// Set appropriate view transform based on media color space
+    set_view_transform: bool = true,
+    /// Mode for importing selected images
+    @core.Rna(name: "Import As")
+    image_import_type: ImageStripAddImageImportType = .Detect,
+    /// Automatically detect animated sequences in selected images (based on file names)
+    @core.Rna(name: "Detect Sequences")
+    use_sequence_detection: bool = true,
+    /// Reserve placeholder frames for missing frames of the image sequence
+    use_placeholders: bool = false,
+}
+
+impl ops.Operator for ImageStripAdd {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let scene = c.doc.main.scenes.edit(c.doc.scene)
+        scene[0].tool_settings.sequencer_tool_settings.fit_method = p.fit_method
+        let e = Cut.of(c.doc, c.doc.scene)
+        let to = Adding { start: p.frame_start, channel: p.channel, replace: p.replace_sel, overlap: p.overlap, mode: p.overlap_mode }
+        if p.files.is_empty() { return .Cancelled }
+        let folder = from_file(if p.relative_path { c.source.path.clone() } else { "" }, as_folder(p.directory))
+        let all = runs(p.files, p.image_import_type == .Detect, p.use_placeholders)
+        if p.image_import_type == .Sequence { all = [Run { first: p.files[0].name.clone(), files: [f.name.clone() for f in p.files] }] }
+        let sizes: Vec<(i32, i32)> = []
+        for r in all { sizes.push(picture_size(c, "$folder${r.first}")? ?? (0i32, 0i32)) }
+        e.ready(to, 1)?
+        let made: Vec<u64> = []
+        let start = to.start
+        for n in 0..all.len() {
+            let r = all[n]
+            let i = e.add_images(Spot { name: r.first.clone(), channel: to.channel, start, length: p.length, fit: p.fit_method }, folder, r.files, sizes[n].0, sizes[n].1)
+            e.ed.strips_all[i].alpha_mode = alpha_of(r.first)
+            start += if r.files.len() == 1 { std.num.max(p.length, 1) } else { r.files.len().to_i32() }
+            made.push(i)
+        }
+        e.place(made, to)
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum MovieStripAddDisplayType {
+    /// Automatically determine display type for files
+    @std.Default(default)
+    Default,
+    /// Display files as short list
+    @core.Rna(name: "Short List")
+    ListVertical,
+    /// Display files as a detailed list
+    @core.Rna(name: "Long List")
+    ListHorizontal,
+    /// Display files as thumbnails
+    @core.Rna(name: "Thumbnails")
+    Thumbnail,
+}
+
+/// Add a movie strip to the sequencer
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.movie_strip_add", name: "Add Movie Strip")
+pub struct MovieStripAdd {
+    /// Path to file
+    @core.Rna(name: "File Path", unit: "file_path")
+    filepath: str = "",
+    /// Directory of the file
+    @core.Rna(unit: "dir_path")
+    directory: str = "",
+    files: Vec<FileName> = [],
+    /// Check and warn on overwriting existing files
+    @core.Rna(hidden: true)
+    check_existing: bool = false,
+    @core.Rna(name: "Filter .blend files", hidden: true)
+    filter_blender: bool = false,
+    @core.Rna(name: "Filter backup .blend files", hidden: true)
+    filter_backup: bool = false,
+    @core.Rna(name: "Filter image files", hidden: true)
+    filter_image: bool = false,
+    @core.Rna(name: "Filter movie files", hidden: true)
+    filter_movie: bool = true,
+    @core.Rna(name: "Filter Python files", hidden: true)
+    filter_python: bool = false,
+    @core.Rna(name: "Filter font files", hidden: true)
+    filter_font: bool = false,
+    @core.Rna(name: "Filter sound files", hidden: true)
+    filter_sound: bool = false,
+    @core.Rna(name: "Filter text files", hidden: true)
+    filter_text: bool = false,
+    @core.Rna(name: "Filter archive files", hidden: true)
+    filter_archive: bool = false,
+    @core.Rna(name: "Filter btx files", hidden: true)
+    filter_btx: bool = false,
+    @core.Rna(name: "Filter Alembic files", hidden: true)
+    filter_alembic: bool = false,
+    @core.Rna(name: "Filter USD files", hidden: true)
+    filter_usd: bool = false,
+    @core.Rna(name: "Filter OBJ files", hidden: true)
+    filter_obj: bool = false,
+    @core.Rna(name: "Filter OpenVDB volume files", hidden: true)
+    filter_volume: bool = false,
+    @core.Rna(name: "Filter folders", hidden: true)
+    filter_folder: bool = true,
+    @core.Rna(name: "Filter Blender IDs", hidden: true)
+    filter_blenlib: bool = false,
+    /// The setting for the file browser mode to load a .blend file, a library or a special file
+    @core.Rna(name: "File Browser Mode", min: "1", max: "9", hidden: true)
+    filemode: i32 = 9,
+    /// Select the file relative to the blend file
+    relative_path: bool = true,
+    @core.Rna(name: "Enable Multi-View", hidden: true)
+    show_multiview: bool = false,
+    @core.Rna(name: "Use Multi-View", hidden: true)
+    use_multiview: bool = false,
+    @core.Rna(hidden: true)
+    display_type: MovieStripAddDisplayType = .Default,
+    @core.Rna(name: "File sorting mode", hidden: true)
+    sort_method: ImageStripAddSortMethod = .Default,
+    /// Automatically begin translating strips with the mouse after adding them to the timeline
+    @core.Rna(hidden: true)
+    move_strips_after_add: bool = true,
+    /// Start frame of the strip
+    @core.Rna(name: "Start Frame", soft_min: "-1048574", soft_max: "1048574")
+    frame_start: i32 = 0,
+    /// Channel to place this strip into
+    @core.Rna(min: "1", max: "128")
+    channel: i32 = 1,
+    /// Deselect previously selected strips after add operation completes
+    @core.Rna(name: "Replace Selection")
+    replace_sel: bool = true,
+    /// Don't correct overlap on new strips
+    @core.Rna(name: "Allow Overlap", hidden: true)
+    overlap: bool = false,
+    /// How to resolve overlap with existing strips. If unset, fallback to the overlap mode from the tool settings, but shuffle vertically instead of horizontally
+    @core.Rna(hidden: true)
+    overlap_mode: Option<core.SequencerOverlap> = .None,
+    /// Make strips occupy nearest unmuted and unlocked channels
+    @core.Rna(name: "Skip Locked/Muted Channels")
+    skip_locked_or_muted_channels: bool = true,
+    /// Mode for fitting the image to the canvas
+    fit_method: core.SequencerFit = .Fit,
+    /// Set appropriate view transform based on media color space
+    set_view_transform: bool = true,
+    /// Play at normal speed regardless of scene FPS
+    adjust_playback_rate: bool = true,
+    /// Load sound with the movie
+    sound: bool = true,
+    /// Set frame rate of the current scene to the frame rate of the movie
+    @core.Rna(name: "Set Scene Frame Rate")
+    use_framerate: bool = true,
+}
+
+impl ops.Operator for MovieStripAdd {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let scene = c.doc.main.scenes.edit(c.doc.scene)
+        scene[0].tool_settings.sequencer_tool_settings.fit_method = p.fit_method
+        let e = Cut.of(c.doc, c.doc.scene)
+        let to = Adding { start: p.frame_start, channel: p.channel, replace: p.replace_sel, overlap: p.overlap, mode: p.overlap_mode }
+        let paths: Vec<str> = []
+        if p.files.len() > 1 { for f in p.files { paths.push("${as_folder(p.directory)}${f.name}") } } else { paths.push(p.filepath.clone()) }
+        if p.relative_path { for k in 0..paths.len() { paths[k] = from_file(c.source.path, paths[k]) } }
+        e.ready(to, 2)?
+        let made: Vec<u64> = []
+        let (start, rate) = (to.start, p.use_framerate)
+        let before = e.fps
+        for path in paths {
+            let file = beside(home(c), path)
+            let first = movie_info(c, file, 0)?
+            let sounds = if p.sound { sound_streams(c, file)? } else { [] }
+            let count = if first is .Some(m) { m.streams } else { 0u32 }
+            if count == 0 && sounds.is_empty() { c.warn("File '$path' has no streams to load"); continue }
+            let (folder, name) = folder_and_name(path)
+            let group: Vec<(u64, f64)> = []
+            for v in 0u32..count {
+                let .Some(m) = (if v == 0 { first } else { movie_info(c, file, v)? }) else { break }
+                if rate {
+                    rate = false
+                    let s = c.doc.main.scenes.edit(c.doc.scene)
+                    s[0].render.fps = m.fps
+                    s[0].render.fps_base = m.fps_base.to_f32()
+                    e.fps = m.fps.to_f32() / m.fps_base.to_f32()
+                }
+                let i = e.add_movie(Spot { name: name.clone(), channel: std.num.max(to.channel, 1) + sounds.len().to_i32() + v.to_i32(), start, fit: p.fit_method }, folder, name, m, v.to_i32())
+                e.ed.strips_all[i].use_auto_playback_rate = p.adjust_playback_rate
+                e.settle(i)
+                group.push((i, m.start))
+            }
+            for n in 0..sounds.len() {
+                let sound = sound_of(mut c.doc, path, n.to_i32(), sounds[n])
+                let i = e.add_sound(Spot { name: name.clone(), channel: std.num.max(to.channel, 1) + n.to_i32(), start }, sound, folder, name, sounds[n].seconds, n.to_i32())
+                group.push((i, sounds[n].start))
+            }
+            let (lead, from) = group[0]
+            for (i, at) in group {
+                if i == lead { continue }
+                let late = at - from
+                let frames = (late * e.fps.to_f64()).trunc().to_i32()
+                let is_sound = e.ed.strips_all[i].type == .Sound
+                if is_sound {
+                    let data = c.doc.main.sounds.edit(e.ed.strips_all[i].sound)
+                    data[0].offset_time = frames.to_f64() / e.fps.to_f64() - late
+                    e.late.push((e.ed.strips_all[i].sound, data[0].offset_time))
+                }
+                if frames != 0 { e.move_by(i, frames) }
+                if is_sound { e.ed.strips_all[i].content_duration = std.num.max(e.ed.strips_all[lead].content_duration, e.ed.strips_all[i].content_duration) }
+                e.set_right(i, e.right(lead))
+                e.set_left(i, e.left(lead))
+            }
+            start += e.right(lead) - e.left(lead)
+            let all: Vec<u64> = [x.0 for x in group]
+            e.connect(all)
+            for i in all { made.push(i) }
+        }
+        if made.is_empty() { return .Cancelled }
+        if e.fps != before { c.warn("Scene frame rate set to ${four(e.fps)} (converted from ${four(before)})") }
+        e.place(made, to)
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum SoundStripAddDisplayType {
+    /// Automatically determine display type for files
+    @std.Default(default)
+    Default,
+    /// Display files as short list
+    @core.Rna(name: "Short List")
+    ListVertical,
+    /// Display files as a detailed list
+    @core.Rna(name: "Long List")
+    ListHorizontal,
+    /// Display files as thumbnails
+    @core.Rna(name: "Thumbnails")
+    Thumbnail,
+}
+
+/// Add a sound strip to the sequencer
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.sound_strip_add", name: "Add Sound Strip")
+pub struct SoundStripAdd {
+    /// Path to file
+    @core.Rna(name: "File Path", unit: "file_path")
+    filepath: str = "",
+    /// Directory of the file
+    @core.Rna(unit: "dir_path")
+    directory: str = "",
+    files: Vec<FileName> = [],
+    /// Check and warn on overwriting existing files
+    @core.Rna(hidden: true)
+    check_existing: bool = false,
+    @core.Rna(name: "Filter .blend files", hidden: true)
+    filter_blender: bool = false,
+    @core.Rna(name: "Filter backup .blend files", hidden: true)
+    filter_backup: bool = false,
+    @core.Rna(name: "Filter image files", hidden: true)
+    filter_image: bool = false,
+    @core.Rna(name: "Filter movie files", hidden: true)
+    filter_movie: bool = false,
+    @core.Rna(name: "Filter Python files", hidden: true)
+    filter_python: bool = false,
+    @core.Rna(name: "Filter font files", hidden: true)
+    filter_font: bool = false,
+    @core.Rna(name: "Filter sound files", hidden: true)
+    filter_sound: bool = true,
+    @core.Rna(name: "Filter text files", hidden: true)
+    filter_text: bool = false,
+    @core.Rna(name: "Filter archive files", hidden: true)
+    filter_archive: bool = false,
+    @core.Rna(name: "Filter btx files", hidden: true)
+    filter_btx: bool = false,
+    @core.Rna(name: "Filter Alembic files", hidden: true)
+    filter_alembic: bool = false,
+    @core.Rna(name: "Filter USD files", hidden: true)
+    filter_usd: bool = false,
+    @core.Rna(name: "Filter OBJ files", hidden: true)
+    filter_obj: bool = false,
+    @core.Rna(name: "Filter OpenVDB volume files", hidden: true)
+    filter_volume: bool = false,
+    @core.Rna(name: "Filter folders", hidden: true)
+    filter_folder: bool = true,
+    @core.Rna(name: "Filter Blender IDs", hidden: true)
+    filter_blenlib: bool = false,
+    /// The setting for the file browser mode to load a .blend file, a library or a special file
+    @core.Rna(name: "File Browser Mode", min: "1", max: "9", hidden: true)
+    filemode: i32 = 9,
+    /// Select the file relative to the blend file
+    relative_path: bool = true,
+    @core.Rna(hidden: true)
+    display_type: SoundStripAddDisplayType = .Default,
+    @core.Rna(name: "File sorting mode", hidden: true)
+    sort_method: ImageStripAddSortMethod = .Default,
+    /// Automatically begin translating strips with the mouse after adding them to the timeline
+    @core.Rna(hidden: true)
+    move_strips_after_add: bool = true,
+    /// Start frame of the strip
+    @core.Rna(name: "Start Frame", soft_min: "-1048574", soft_max: "1048574")
+    frame_start: i32 = 0,
+    /// Channel to place this strip into
+    @core.Rna(min: "1", max: "128")
+    channel: i32 = 1,
+    /// Deselect previously selected strips after add operation completes
+    @core.Rna(name: "Replace Selection")
+    replace_sel: bool = true,
+    /// Don't correct overlap on new strips
+    @core.Rna(name: "Allow Overlap", hidden: true)
+    overlap: bool = false,
+    /// How to resolve overlap with existing strips. If unset, fallback to the overlap mode from the tool settings, but shuffle vertically instead of horizontally
+    @core.Rna(hidden: true)
+    overlap_mode: Option<core.SequencerOverlap> = .None,
+    /// Make strips occupy nearest unmuted and unlocked channels
+    @core.Rna(name: "Skip Locked/Muted Channels")
+    skip_locked_or_muted_channels: bool = true,
+    /// Cache the sound in memory
+    cache: bool = false,
+    /// Merge all the sound's channels into one
+    mono: bool = false,
+}
+
+impl ops.Operator for SoundStripAdd {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let to = Adding { start: p.frame_start, channel: p.channel, replace: p.replace_sel, overlap: p.overlap, mode: p.overlap_mode }
+        let paths: Vec<str> = []
+        if p.files.len() > 1 { for f in p.files { paths.push("${as_folder(p.directory)}${f.name}") } } else { paths.push(p.filepath.clone()) }
+        if p.relative_path { for k in 0..paths.len() { paths[k] = from_file(c.source.path, paths[k]) } }
+        e.ready(to, 1)?
+        let made: Vec<u64> = []
+        let start = to.start
+        for path in paths {
+            let sounds = sound_streams(c, beside(home(c), path))?
+            if sounds.is_empty() { c.warn("File '$path' could not be loaded"); continue }
+            let sound = sound_of(mut c.doc, path, 0, sounds[0])
+            let data = c.doc.main.sounds.edit(sound)
+            if p.mono { data[0].use_mono = true }
+            if p.cache { data[0].use_memory_cache = true }
+            let (folder, name) = folder_and_name(path)
+            let i = e.add_sound(Spot { name: name.clone(), channel: to.channel, start }, sound, folder, name, sounds[0].seconds - c.doc.main.sounds.at(sound).offset_time, 0)
+            start += e.right(i) - e.left(i)
+            made.push(i)
+        }
+        if made.is_empty() { return .Cancelled }
+        e.place(made, to)
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum TextStripAddDisplayType {
+    /// Automatically determine display type for files
+    @std.Default(default)
+    Default,
+    /// Display files as short list
+    @core.Rna(name: "Short List")
+    ListVertical,
+    /// Display files as a detailed list
+    @core.Rna(name: "Long List")
+    ListHorizontal,
+    /// Display files as thumbnails
+    @core.Rna(name: "Thumbnails")
+    Thumbnail,
+}
+
+/// Add a text strip to the sequencer
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.text_strip_add", name: "Add Text Strip")
+pub struct TextStripAdd {
+    /// Path to file
+    @core.Rna(name: "File Path", unit: "file_path")
+    filepath: str = "",
+    /// Directory of the file
+    @core.Rna(unit: "dir_path")
+    directory: str = "",
+    files: Vec<FileName> = [],
+    /// Collapse the region displaying the operator settings
+    @core.Rna(name: "Hide Operator Properties", hidden: true)
+    hide_props_region: bool = true,
+    /// Check and warn on overwriting existing files
+    @core.Rna(hidden: true)
+    check_existing: bool = false,
+    @core.Rna(name: "Filter .blend files", hidden: true)
+    filter_blender: bool = false,
+    @core.Rna(name: "Filter backup .blend files", hidden: true)
+    filter_backup: bool = false,
+    @core.Rna(name: "Filter image files", hidden: true)
+    filter_image: bool = false,
+    @core.Rna(name: "Filter movie files", hidden: true)
+    filter_movie: bool = false,
+    @core.Rna(name: "Filter Python files", hidden: true)
+    filter_python: bool = false,
+    @core.Rna(name: "Filter font files", hidden: true)
+    filter_font: bool = false,
+    @core.Rna(name: "Filter sound files", hidden: true)
+    filter_sound: bool = false,
+    @core.Rna(name: "Filter text files", hidden: true)
+    filter_text: bool = true,
+    @core.Rna(name: "Filter archive files", hidden: true)
+    filter_archive: bool = false,
+    @core.Rna(name: "Filter btx files", hidden: true)
+    filter_btx: bool = false,
+    @core.Rna(name: "Filter Alembic files", hidden: true)
+    filter_alembic: bool = false,
+    @core.Rna(name: "Filter USD files", hidden: true)
+    filter_usd: bool = false,
+    @core.Rna(name: "Filter OBJ files", hidden: true)
+    filter_obj: bool = false,
+    @core.Rna(name: "Filter OpenVDB volume files", hidden: true)
+    filter_volume: bool = false,
+    @core.Rna(name: "Filter folders", hidden: true)
+    filter_folder: bool = true,
+    @core.Rna(name: "Filter Blender IDs", hidden: true)
+    filter_blenlib: bool = false,
+    /// The setting for the file browser mode to load a .blend file, a library or a special file
+    @core.Rna(name: "File Browser Mode", min: "1", max: "9", hidden: true)
+    filemode: i32 = 9,
+    /// Select the file relative to the blend file
+    relative_path: bool = true,
+    @core.Rna(hidden: true)
+    display_type: TextStripAddDisplayType = .Default,
+    @core.Rna(name: "File sorting mode", hidden: true)
+    sort_method: ImageStripAddSortMethod = .Default,
+    /// Automatically begin translating strips with the mouse after adding them to the timeline
+    @core.Rna(hidden: true)
+    move_strips_after_add: bool = true,
+    /// Start frame of the strip
+    @core.Rna(name: "Start Frame", soft_min: "-1048574", soft_max: "1048574")
+    frame_start: i32 = 0,
+    /// Length of the strip in frames, or the length of each strip if multiple are added
+    @core.Rna(min: "1", soft_max: "1048574")
+    length: i32 = 0,
+    /// Channel to place this strip into
+    @core.Rna(min: "1", max: "128")
+    channel: i32 = 1,
+    /// Deselect previously selected strips after add operation completes
+    @core.Rna(name: "Replace Selection")
+    replace_sel: bool = true,
+    /// Don't correct overlap on new strips
+    @core.Rna(name: "Allow Overlap", hidden: true)
+    overlap: bool = false,
+    /// How to resolve overlap with existing strips. If unset, fallback to the overlap mode from the tool settings, but shuffle vertically instead of horizontally
+    @core.Rna(hidden: true)
+    overlap_mode: Option<core.SequencerOverlap> = .None,
+    /// Make strips occupy nearest unmuted and unlocked channels
+    @core.Rna(name: "Skip Locked/Muted Channels")
+    skip_locked_or_muted_channels: bool = true,
+    /// Initialize the strip with this text
+    text: str = "",
+}
+
+impl ops.Operator for TextStripAdd {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let to = Adding { start: p.frame_start, channel: p.channel, replace: p.replace_sel, overlap: p.overlap, mode: p.overlap_mode }
+        let texts: Vec<(str, str)> = []
+        for f in p.files {
+            let path = "${as_folder(p.directory)}${f.name}"
+            match c.file_if_there(path)? { .Some(b) => texts.push((f.name.clone(), std.text.from_utf8_lossy(b))), .None => c.warn("File '$path' could not be loaded") }
+        }
+        if p.files.is_empty() { texts.push((folder_and_name(p.filepath).1, p.text.clone())) }
+        e.ready(to, 1)?
+        let start = to.start
+        for (name, text) in texts {
+            let i = e.add_effect(Spot { name: name.clone(), channel: to.channel, start, length: p.length }, .Text, "", "")
+            e.ed.strips_all[i].settings = core.Bag.of(TextStrip { text: if text.is_empty() { "Text" } else { text.clone() } })
+            e.place([i], to)
+            if !p.files.is_empty() { start += e.right(i) - e.left(i) }
+        }
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Add a strip re-using this scene as the source
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.scene_strip_add", name: "Add Scene Strip")
+pub struct SceneStripAdd {
+    /// Automatically begin translating strips with the mouse after adding them to the timeline
+    @core.Rna(hidden: true)
+    move_strips_after_add: bool = true,
+    /// Start frame of the strip
+    @core.Rna(name: "Start Frame", soft_min: "-1048574", soft_max: "1048574")
+    frame_start: i32 = 0,
+    /// Channel to place this strip into
+    @core.Rna(min: "1", max: "128")
+    channel: i32 = 1,
+    /// Deselect previously selected strips after add operation completes
+    @core.Rna(name: "Replace Selection")
+    replace_sel: bool = true,
+    /// Don't correct overlap on new strips
+    @core.Rna(name: "Allow Overlap", hidden: true)
+    overlap: bool = false,
+    /// How to resolve overlap with existing strips. If unset, fallback to the overlap mode from the tool settings, but shuffle vertically instead of horizontally
+    @core.Rna(hidden: true)
+    overlap_mode: Option<core.SequencerOverlap> = .None,
+    /// Make strips occupy nearest unmuted and unlocked channels
+    @core.Rna(name: "Skip Locked/Muted Channels")
+    skip_locked_or_muted_channels: bool = true,
+    /// Scene to add as a strip
+    scene: str = "",
+}
+
+impl ops.Operator for SceneStripAdd {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let to = Adding { start: p.frame_start, channel: p.channel, replace: p.replace_sel, overlap: p.overlap, mode: p.overlap_mode }
+        let scene: Option<core.Ptr> = .None
+        for x in c.doc.main.scenes.all() { if c.doc.main.scenes.name(x) == p.scene { scene = .Some(x) } }
+        let .Some(x) = scene else { fail .Failed("Scene not found") }
+        e.ready(to, 1)?
+        let i = e.add_scene(c.doc, Spot { channel: to.channel, start: to.start }, x)
+        e.place([i], to)
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Add a strip using a new scene as the source
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.scene_strip_add_new", name: "Add Strip with a new Scene")
+pub struct SceneStripAddNew {
+    /// Automatically begin translating strips with the mouse after adding them to the timeline
+    @core.Rna(hidden: true)
+    move_strips_after_add: bool = true,
+    /// Start frame of the strip
+    @core.Rna(name: "Start Frame", soft_min: "-1048574", soft_max: "1048574")
+    frame_start: i32 = 0,
+    /// Channel to place this strip into
+    @core.Rna(min: "1", max: "128")
+    channel: i32 = 1,
+    /// Deselect previously selected strips after add operation completes
+    @core.Rna(name: "Replace Selection")
+    replace_sel: bool = true,
+    /// Don't correct overlap on new strips
+    @core.Rna(name: "Allow Overlap", hidden: true)
+    overlap: bool = false,
+    /// How to resolve overlap with existing strips. If unset, fallback to the overlap mode from the tool settings, but shuffle vertically instead of horizontally
+    @core.Rna(hidden: true)
+    overlap_mode: Option<core.SequencerOverlap> = .None,
+    /// Make strips occupy nearest unmuted and unlocked channels
+    @core.Rna(name: "Skip Locked/Muted Channels")
+    skip_locked_or_muted_channels: bool = true,
+    /// Method for creating the new scene
+    type: objects.scene.NewType = .New,
+}
+
+impl ops.Operator for SceneStripAddNew {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let to = Adding { start: p.frame_start, channel: p.channel, replace: p.replace_sel, overlap: p.overlap, mode: p.overlap_mode }
+        let own = c.doc.scene
+        let _ = ops.call(mut c, objects.scene.New { type: p.type })?
+        let new = c.doc.scene
+        c.doc.scene = own
+        c.doc.sync_layers()
+        let e = Cut.of(c.doc, c.doc.scene)
+        e.ready(to, 1)?
+        let i = e.add_scene(c.doc, Spot { channel: to.channel, start: to.start }, new)
+        e.place([i], to)
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Change Scene assigned to Strip
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.change_scene", name: "Change Scene")
+pub struct ChangeScene {
+    /// Scene to assign to the strip
+    scene: str = "",
+}
+
+impl ops.Operator for ChangeScene {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let scene: Option<core.Ptr> = .None
+        for x in c.doc.main.scenes.all() { if c.doc.main.scenes.name(x) == p.scene { scene = .Some(x) } }
+        let .Some(x) = scene else { fail .Failed("Scene not found") }
+        if e.active() is .Some(a) { e.ed.strips_all[a].scene = x }
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ChangePathDisplayType {
+    /// Automatically determine display type for files
+    @std.Default(default)
+    Default,
+    /// Display files as short list
+    @core.Rna(name: "Short List")
+    ListVertical,
+    /// Display files as a detailed list
+    @core.Rna(name: "Long List")
+    ListHorizontal,
+    /// Display files as thumbnails
+    @core.Rna(name: "Thumbnails")
+    Thumbnail,
+}
+
+/// (undocumented operator)
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.change_path", name: "Change Data/Files")
+pub struct ChangePath {
+    /// Path to file
+    @core.Rna(name: "File Path", unit: "file_path")
+    filepath: str = "",
+    /// Directory of the file
+    @core.Rna(unit: "dir_path")
+    directory: str = "",
+    files: Vec<FileName> = [],
+    /// Collapse the region displaying the operator settings
+    @core.Rna(name: "Hide Operator Properties", hidden: true)
+    hide_props_region: bool = true,
+    /// Check and warn on overwriting existing files
+    @core.Rna(hidden: true)
+    check_existing: bool = false,
+    @core.Rna(name: "Filter .blend files", hidden: true)
+    filter_blender: bool = false,
+    @core.Rna(name: "Filter backup .blend files", hidden: true)
+    filter_backup: bool = false,
+    @core.Rna(name: "Filter image files", hidden: true)
+    filter_image: bool = false,
+    @core.Rna(name: "Filter movie files", hidden: true)
+    filter_movie: bool = false,
+    @core.Rna(name: "Filter Python files", hidden: true)
+    filter_python: bool = false,
+    @core.Rna(name: "Filter font files", hidden: true)
+    filter_font: bool = false,
+    @core.Rna(name: "Filter sound files", hidden: true)
+    filter_sound: bool = false,
+    @core.Rna(name: "Filter text files", hidden: true)
+    filter_text: bool = false,
+    @core.Rna(name: "Filter archive files", hidden: true)
+    filter_archive: bool = false,
+    @core.Rna(name: "Filter btx files", hidden: true)
+    filter_btx: bool = false,
+    @core.Rna(name: "Filter Alembic files", hidden: true)
+    filter_alembic: bool = false,
+    @core.Rna(name: "Filter USD files", hidden: true)
+    filter_usd: bool = false,
+    @core.Rna(name: "Filter OBJ files", hidden: true)
+    filter_obj: bool = false,
+    @core.Rna(name: "Filter OpenVDB volume files", hidden: true)
+    filter_volume: bool = false,
+    @core.Rna(name: "Filter folders", hidden: true)
+    filter_folder: bool = true,
+    @core.Rna(name: "Filter Blender IDs", hidden: true)
+    filter_blenlib: bool = false,
+    /// The setting for the file browser mode to load a .blend file, a library or a special file
+    @core.Rna(name: "File Browser Mode", min: "1", max: "9", hidden: true)
+    filemode: i32 = 9,
+    /// Select the file relative to the blend file
+    relative_path: bool = true,
+    @core.Rna(hidden: true)
+    display_type: ChangePathDisplayType = .Default,
+    @core.Rna(name: "File sorting mode", hidden: true)
+    sort_method: ImageStripAddSortMethod = .Default,
+    /// Automatically detect animated sequences in selected images (based on file names)
+    @core.Rna(name: "Detect Sequences")
+    use_sequence_detection: bool = true,
+    /// Use placeholders for missing frames of the strip
+    use_placeholders: bool = false,
+}
+
+impl ops.Operator for ChangePath {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let .Some(a) = e.active() else { return .Cancelled }
+        if e.ed.strips_all[a].type == .Image {
+            let files: Vec<str> = []
+            for r in runs(p.files, p.use_sequence_detection, p.use_placeholders) { for f in r.files { files.push(f.clone()) } }
+            if files.is_empty() { return .Cancelled }
+            let (left, right) = (e.left(a), e.right(a))
+            e.ed.strips_all[a].directory = from_file(if p.relative_path { c.source.path.clone() } else { "" }, as_folder(p.directory))
+            e.ed.strips_all[a].elements = [core.StripElement { filename: f.clone() } for f in files]
+            e.ed.strips_all[a].content_trim_start = 0
+            e.ed.strips_all[a].content_trim_end = 0
+            e.ed.strips_all[a].content_duration = files.len().to_i32()
+            e.set_handles(a, left, right)
+            e.settle(a)
+        } else if e.ed.strips_all[a].type == .Sound {
+            if e.ed.strips_all[a].sound.is_none() { return .Cancelled }
+            let data = c.doc.main.sounds.edit(e.ed.strips_all[a].sound)
+            data[0].filepath = p.filepath.clone()
+        } else {
+            let (folder, name) = folder_and_name(p.filepath)
+            if e.ed.strips_all[a].elements.is_empty() { fail .Failed("The strip has no file") }
+            e.ed.strips_all[a].directory = folder
+            e.ed.strips_all[a].elements[0].filename = name
+            e.reload(c, a, true)?
+        }
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Reload strips in the sequencer
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.reload", name: "Reload Strips")
+pub struct Reload {
+    /// Adjust length of strips to their data length
+    adjust_length: bool = false,
+}
+
+impl ops.Operator for Reload {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let all = e.chosen()
+        for i in all { e.reload(c, i, !p.adjust_length)? }
+        if p.adjust_length { e.make_room(all, false) }
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Update frame range of scene strip. Deprecated. Has no effect, will be removed in 6.0.
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.scene_frame_range_update", name: "Update Scene Frame Range")
+pub struct SceneFrameRangeUpdate {
+}
+
+impl ops.Operator for SceneFrameRangeUpdate {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        c.warn("SEQUENCER_OT_scene_frame_range_update is deprecated and will be removed in 6.0. Operator has no effect.")
+        .Finished
+    }
+}
+
+/// Deinterlace all selected movie sources
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.deinterlace_selected_movies", name: "Deinterlace Movies")
+pub struct DeinterlaceSelectedMovies {
+}
+
+impl ops.Operator for DeinterlaceSelectedMovies {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        for i in e.inside("") { if e.ed.strips_all[i].select && e.ed.strips_all[i].type == .Movie { e.ed.strips_all[i].use_deinterlace = true } }
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Do cross-fading volume animation of two selected sound strips
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.crossfade_sounds", name: "Crossfade Sounds")
+pub struct CrossfadeSounds {
+}
+
+impl ops.Operator for CrossfadeSounds {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        if e.active() is .Some(a) && e.ed.strips_all[a].type == .Sound {} else { return .Cancelled }
+        let two: Vec<u64> = []
+        for i in e.inside("") { if e.ed.strips_all[i].select && e.ed.strips_all[i].type == .Sound { two.push(i) } }
+        if two.len() != 2 { fail .Failed("Select 2 sound strips") }
+        let (a, b) = if e.left(two[0]) > e.left(two[1]) { (two[1], two[0]) } else { (two[0], two[1]) }
+        if e.right(a) <= e.left(b) { fail .Failed("The selected strips don't overlap") }
+        let (from, to) = (e.left(b), e.right(a))
+        e.key(a, "volume", from, e.ed.strips_all[a].volume)
+        e.ed.strips_all[a].volume = 0.0
+        e.key(a, "volume", to, 0.0)
+        e.key(b, "volume", to, e.ed.strips_all[b].volume)
+        e.ed.strips_all[b].volume = 0.0
+        e.key(b, "volume", from, 0.0)
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Split multicam strip and select camera
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.split_multicam", name: "Split Multicam")
+pub struct SplitMulticam {
+    @core.Rna(min: "1", max: "32")
+    camera: i32 = 1,
+}
+
+impl ops.Operator for SplitMulticam {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let .Some(a) = e.active() else { return .Cancelled }
+        if e.ed.strips_all[a].type != .Multicam { return .Cancelled }
+        let shows = e.ed.strips_all[a].settings.open<MulticamStrip>() catch { x => fail .Failed("$x") }
+        if shows.multicam_source == p.camera || p.camera >= e.ed.strips_all[a].channel { return .Finished }
+        let (made, _) = e.split([a], e.now, false, Relations {})
+        let on = a
+        if !made.is_empty() {
+            on = made[0]
+            e.ed.strips_all[a].select = false
+            e.ed.strips_all[on].select = true
+            e.ed.active_strip = e.ed.strips_all[on].name.clone()
+        }
+        shows.multicam_source = p.camera
+        e.ed.strips_all[on].settings = core.Bag.of(shows)
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Removes fade animation from selected strips
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.fades_clear", name: "Clear Fades")
+pub struct FadesClear {
+}
+
+impl ops.Operator for FadesClear {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let all = e.chosen()
+        if !c.doc.main.actions.has(c.doc.main.id(c.doc.scene).animation_data.action) { return .Cancelled }
+        if all.is_empty() { fail .Failed("No strips selected") }
+        for i in all {
+            for prop in fading(e.ed.strips_all[i].type) {
+                if e.curve(i, prop) is .Some(k) { let _ = e.curves.remove(k) catch { std.NotFound {} => return .Cancelled } }
+                if prop == "volume" { e.ed.strips_all[i].volume = 1.0 } else { e.ed.strips_all[i].blend_alpha = 1.0 }
+            }
+        }
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum FadesAddType {
+    /// Fade selected strips in and out
+    @core.Rna(name: "Fade In and Out")
+    @std.Default(default)
+    InOut,
+    /// Fade in selected strips
+    @core.Rna(name: "Fade In")
+    In,
+    /// Fade out selected strips
+    @core.Rna(name: "Fade Out")
+    Out,
+    /// Fade from the time cursor to the end of overlapping strips
+    @core.Rna(name: "From Current Frame")
+    CursorFrom,
+    /// Fade from the start of strips under the time cursor to the current frame
+    @core.Rna(name: "To Current Frame")
+    CursorTo,
+}
+
+/// Adds or updates a fade animation for either visual or audio strips
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.fades_add", name: "Add Fades")
+pub struct FadesAdd {
+    /// Duration of the fade in seconds
+    @core.Rna(name: "Fade Duration", min: "0.01")
+    duration_seconds: f32 = 1.0,
+    /// Fade in, out, both in and out, to, or from the current frame. Default is both in and out
+    @core.Rna(name: "Fade Type")
+    type: FadesAddType = .InOut,
+}
+
+impl ops.Operator for FadesAdd {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let all = e.chosen()
+        if all.is_empty() { fail .Failed("No strips selected") }
+        let (whole, now) = (p.type == .InOut, e.now)
+        if p.type is .CursorTo | .CursorFrom {
+            all = [i for i in all if e.left(i) < now && now < e.right(i)]
+            if all.is_empty() { fail .Failed("Current frame not within strip framerange") }
+        }
+        let most = std.i32.MAX
+        for i in all { most = std.num.min(most, e.right(i) - e.left(i)) }
+        if whole { most = most / 2 }
+        let faded = 0i32
+        for i in all {
+            let (left, right) = (e.left(i), e.right(i))
+            let long = match p.type {
+                .CursorTo => (now - left).abs(),
+                .CursorFrom => (right - now).abs(),
+                _ => std.f64.round_ties_even(p.duration_seconds.to_f64() * e.fps.to_f64()).to_i32(),
+            }
+            long = std.num.min(std.num.max(long, 1), most)
+            if right - left < (if whole { long * 2 } else { long }) { continue }
+            for prop in fading(e.ed.strips_all[i].type) {
+                let k = e.have_curve(i, prop)
+                let own = if prop == "volume" { e.ed.strips_all[i].volume } else { e.ed.strips_all[i].blend_alpha }
+                let ramps: Vec<Ramp> = []
+                if p.type is .In | .InOut | .CursorTo { ramps.push(Ramp.of(e.curves[k], own, left, left + long, true)) }
+                if p.type is .Out | .InOut | .CursorFrom { ramps.push(Ramp.of(e.curves[k], own, right - long, right, false)) }
+                for r in ramps { r.clear(mut e.curves[k]) }
+                for r in ramps { r.draw(mut e.curves[k]) }
+                e.curves[k].update()
+            }
+            faded += 1
+        }
+        c.info("Added fade animation to $faded ${if faded == 1 { "strip" } else { "strips" }}")
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Copy the selected strips to the internal clipboard
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.copy", name: "Copy")
+pub struct CopyStrips {
+}
+
+impl ops.Operator for CopyStrips {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let all = e.chosen()
+        if all.is_empty() { return .Cancelled }
+        let more = e.expand(all, Relations { effects: true, inputs: true })
+        for i in more { e.ed.strips_all[i].select = true }
+        let taken = more.clone()
+        let at: u64 = 0
+        while at < taken.len() { for k in e.inside(e.ed.strips_all[taken[at]].name) { if !taken.contains(k) { taken.push(k) } }; at += 1 }
+        let shown = e.shown()
+        let cut = Clip { frame: e.now, active: e.ed.active_strip.clone() }
+        for i in 0..e.ed.strips_all.len() {
+            if !taken.contains(i) { continue }
+            let s = e.ed.strips_all[i].clone()
+            if s.parent == shown { s.parent = "" }
+            // A scene does not go along.
+            s.scene = core.Ptr.NONE
+            let mine = strip_path(s.name, "")
+            for f in e.curves {
+                if !f.path.starts_with(mine) { continue }
+                if !f.modifiers.is_empty() { c.warn("Not copied: the modifiers of ${f.path}") }
+                cut.curves.push(ClipCurve.of(f))
+            }
+            cut.strips.push(ClipStrip.of(s))
+        }
+        c.editor.values.retain { x => x.0 != CLIPBOARD }
+        c.editor.values.push((CLIPBOARD, core.read_all(cut, std.u64.MAX)))
+        c.info(if more.len() > all.len() { "Copied the selected Video Sequencer strips and associated effect chain to internal clipboard" } else { "Copied the selected Video Sequencer strips to internal clipboard" })
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+/// Paste strips from the internal clipboard
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.paste", name: "Paste")
+pub struct Paste {
+    /// Keep strip offset relative to the current frame when pasting
+    keep_offset: bool = false,
+    @core.Rna(hidden: true)
+    x: i32 = 0,
+    @core.Rna(hidden: true)
+    y: i32 = 0,
+}
+
+impl ops.Operator for Paste {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let held: Option<Clip> = .None
+        for x in c.editor.values { if x.0 == CLIPBOARD { held = .Some(core.from_value<Clip>(x.1) catch { x => fail .Failed("The clipboard cannot be read: $x") }) } }
+        let .Some(cut) = held else { fail .Failed("No data to paste") }
+        for i in e.open() { e.deselect(i) }
+        let made = e.put(cut)?
+        let first = std.i32.MAX
+        for i in made { first = std.num.min(first, e.left(i)) }
+        let by = e.now - (if p.keep_offset { cut.frame } else { first })
+        for i in made { e.move_by(i, by) }
+        if e.tools.sequencer_tool_settings.overlap_mode == .Shuffle { e.shuffle_in_rows(made, 1) } else { e.make_room(made, true) }
+        c.info("${made.len()} strips pasted")
+        e.save(mut c.doc)
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ExportSubtitlesDisplayType {
+    /// Automatically determine display type for files
+    @std.Default(default)
+    Default,
+    /// Display files as short list
+    @core.Rna(name: "Short List")
+    ListVertical,
+    /// Display files as a detailed list
+    @core.Rna(name: "Long List")
+    ListHorizontal,
+    /// Display files as thumbnails
+    @core.Rna(name: "Thumbnails")
+    Thumbnail,
+}
+
+/// Export .srt file containing text strips
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "sequencer.export_subtitles", name: "Export Subtitles")
+pub struct ExportSubtitles {
+    /// Path to file
+    @core.Rna(name: "File Path", unit: "file_path")
+    filepath: str = "",
+    /// Collapse the region displaying the operator settings
+    @core.Rna(name: "Hide Operator Properties", hidden: true)
+    hide_props_region: bool = true,
+    /// Check and warn on overwriting existing files
+    @core.Rna(hidden: true)
+    check_existing: bool = true,
+    @core.Rna(name: "Filter .blend files", hidden: true)
+    filter_blender: bool = false,
+    @core.Rna(name: "Filter backup .blend files", hidden: true)
+    filter_backup: bool = false,
+    @core.Rna(name: "Filter image files", hidden: true)
+    filter_image: bool = false,
+    @core.Rna(name: "Filter movie files", hidden: true)
+    filter_movie: bool = false,
+    @core.Rna(name: "Filter Python files", hidden: true)
+    filter_python: bool = false,
+    @core.Rna(name: "Filter font files", hidden: true)
+    filter_font: bool = false,
+    @core.Rna(name: "Filter sound files", hidden: true)
+    filter_sound: bool = false,
+    @core.Rna(name: "Filter text files", hidden: true)
+    filter_text: bool = false,
+    @core.Rna(name: "Filter archive files", hidden: true)
+    filter_archive: bool = false,
+    @core.Rna(name: "Filter btx files", hidden: true)
+    filter_btx: bool = false,
+    @core.Rna(name: "Filter Alembic files", hidden: true)
+    filter_alembic: bool = false,
+    @core.Rna(name: "Filter USD files", hidden: true)
+    filter_usd: bool = false,
+    @core.Rna(name: "Filter OBJ files", hidden: true)
+    filter_obj: bool = false,
+    @core.Rna(name: "Filter OpenVDB volume files", hidden: true)
+    filter_volume: bool = false,
+    @core.Rna(name: "Filter folders", hidden: true)
+    filter_folder: bool = true,
+    @core.Rna(name: "Filter Blender IDs", hidden: true)
+    filter_blenlib: bool = false,
+    /// The setting for the file browser mode to load a .blend file, a library or a special file
+    @core.Rna(name: "File Browser Mode", min: "1", max: "9", hidden: true)
+    filemode: i32 = 8,
+    @core.Rna(hidden: true)
+    display_type: ExportSubtitlesDisplayType = .Default,
+    @core.Rna(name: "File sorting mode", hidden: true)
+    sort_method: ImageStripAddSortMethod = .Default,
+}
+
+impl ops.Operator for ExportSubtitles {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = Cut.of(c.doc, c.doc.scene)
+        let .Some(a) = e.active() else { return .Cancelled }
+        if e.ed.strips_all[a].type != .Text { fail .Failed("The active strip is no text strip") }
+        if p.filepath.is_empty() { fail .Failed("No filepath given") }
+        let path = p.filepath.clone()
+        if !std.text.ascii_lower_str(path).ends_with(".srt") { path = "$path.srt" }
+        let all: Vec<u64> = []
+        for i in 0..e.ed.strips_all.len() {
+            let s = e.ed.strips_all[i]
+            if s.type == .Text && !s.mute && !e.row(s.channel).mute && e.right(i) > e.first { all.push(i) }
+        }
+        if all.is_empty() { fail .Failed("No subtitles (text strips) to export") }
+        all.sort_by { a, b => (e.left(a).to_i64() * 1000 + e.ed.strips_all[a].channel.to_i64()).cmp(e.left(b).to_i64() * 1000 + e.ed.strips_all[b].channel.to_i64()) }
+        let out = ""
+        for n in 0..all.len() {
+            let t = e.ed.strips_all[all[n]].settings.open<TextStrip>() ?? TextStrip {}
+            let (from, to) = (std.num.max(e.left(all[n]) - e.first, 0), e.right(all[n]) - e.first)
+            out.push("${n + 1}\n${subrip(from, e.fps)} --> ${subrip(to, e.fps)}\n${t.text}\n\n")
+        }
+        c.write_file(path, std.bytes.of_str(out))
+        .Finished
+    }
+}

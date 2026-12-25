@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// blender/extern/ufbx/ufbx.c: ufbxi_read_object, ufbxi_resolve_connections, ufbxi_get_transform.
+// blender/source/blender/io/fbx/importer/fbx_import_util.cc
+
+namespace formats.fbx
+
+@derive(Copy, Eq)
+pub enum Colors { None, Srgb, Linear }
+
+@derive(Copy)
+pub struct Import {
+    pub scale: f32 = 1.0
+    pub colors: Colors = .Srgb
+    pub custom_normals: bool = true
+    pub custom_props: bool = true
+    pub enums_as_strings: bool = true
+    pub ignore_leaf_bones: bool = false
+    pub validate: bool = true
+    pub subdivision: bool = false
+    pub animate: bool = true
+    pub anim_offset: f32 = 1.0
+}
+
+struct Link { index: u64, prop: str }
+struct Element {
+    node: u32
+    kind: str
+    name: str
+    subtype: str
+    props: Map<str, u32> = Map.new()
+    incoming: Vec<Link> = []
+    outgoing: Vec<Link> = []
+    parent: u64 = 0
+    local: Xform = Xform.UNIT
+    world: M34 = M34.UNIT
+    geometry: M34 = M34.UNIT
+    post: Q4 = Q4.UNIT
+    shift: V3 = V3.ZERO
+}
+
+struct Graph {
+    tree: Tree
+    items: Vec<Element>
+    ids: Map<i64, u64> = Map.new()
+    order: Vec<u64> = []
+    root: Xform = Xform.UNIT
+    fps: f32 = 24.0
+    ticks: f64 = 46_186_158_000.0
+    blender: bool = false
+}
+
+priv fn named(s: str, fallback: str) -> str { if s.is_empty() { fallback.clone() } else { s.clone() } }
+
+priv fn prop_map(t: Tree, d: [u8], node: u32, mut props: Map<str, u32>) {
+    let p = t.child(node, "Properties70")
+    if p == NIL { p = t.child(node, "Properties60") }
+    if p == NIL { return }
+    let c = t.first(p)
+    while c != NIL {
+        if t.string(d, c, 0) is .Some(name) { props.insert(name.clone(), c) }
+        c = t.next(c)
+    }
+}
+
+priv fn prop_start(t: Tree, p: u32) -> u64 { if p != NIL && t.name(p) == "Property" { 3 } else { 4 } }
+
+priv fn scalar(t: Tree, e: Element, key: str, fallback: f64) -> f64 {
+    let .Some(p) = e.props.lookup(key) else { return fallback }
+    t.real(p, prop_start(t, p)) ?? fallback
+}
+
+priv fn triple(t: Tree, e: Element, key: str, fallback: V3) -> V3 {
+    let .Some(p) = e.props.lookup(key) else { return fallback }
+    let i = prop_start(t, p)
+    V3 { x: t.real(p, i) ?? fallback.x, y: t.real(p, i + 1) ?? fallback.y, z: t.real(p, i + 2) ?? fallback.z }
+}
+
+priv fn custom(t: Tree, d: [u8], e: Element, o: Import) -> Vec<formats.Prop> {
+    let out: Vec<formats.Prop> = []
+    if !o.custom_props { return out }
+    for name in e.props.keys() {
+        let .Some(p) = e.props.lookup(name) else { continue }
+        let i = prop_start(t, p)
+        let flags = t.string(d, p, i - 1) ?? ""
+        if !flags.contains("U") { continue }
+        let k = t.string(d, p, 1) ?? ""
+        let n = t.int(p, i) ?? 0
+        let v: formats.Value = match k {
+            "Boolean" | "bool" | "Bool" => .Bool(n != 0),
+            "Integer" | "int" | "enum" | "Enum" | "KTime" => {
+                let choices = (t.string(d, p, i + 1) ?? "").split("~")
+                if o.enums_as_strings && n >= 0 && n.to_u64() < choices.len() && !choices[n.to_u64()].is_empty() { .Text(choices[n.to_u64()].trim()) } else { .Int(n) }
+            },
+            "Number" | "double" | "Real" | "Float" | "Intensity" => .Float(t.real(p, i) ?? 0.0),
+            "Vector" | "Vector3D" | "Color" | "ColorAndAlpha" | "ColorRGB" => .Floats([t.real(p, i + j) ?? 0.0 for j in 0..(if k == "ColorAndAlpha" { 4u64 } else { 3u64 })]),
+            "String" | "KString" | "object" => {
+                let s = t.string(d, p, i) ?? ""
+                if name == "UDP3DSMAX" {
+                    for line in s.lines() {
+                        let parts = std.text.splitn(line, "=", 2)
+                        if parts.len() == 2 { out.push(formats.Prop { name: parts[0].trim(), value: .Text(parts[1].trim()) }) }
+                    }
+                    continue
+                }
+                .Text(move s)
+            },
+            _ => continue,
+        }
+        out.push(formats.Prop { name: name.clone(), value: move v })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+priv fn graph(d: [u8], o: Import) -> Graph fails { formats.Bad } {
+    let t = parse_tree(d)?
+    let header = t.child(0, "FBXHeaderExtension")
+    let objects = t.child(0, "Objects")
+    if objects == NIL { fail no(0, "missing Objects block") }
+    if t.ascii { t.version = (t.int(t.child(header, "FBXVersion"), 0) ?? t.version.to_i64()).to_u32() }
+    if t.version < 7000 { fail no(0, "FBX ${t.version} predates numeric object IDs") }
+    let creator = t.string(d, t.child(header, "Creator"), 0) ?? ""
+    let global = t.child(0, "GlobalSettings")
+    let root = Element { node: global, kind: "Root", name: "Armature", subtype: "" }
+    prop_map(t, d, global, mut root.props)
+    let g = Graph { tree: move t, items: [move root], blender: creator.starts_with("Blender (stable FBX IO)") }
+    let doc = g.tree.child(g.tree.child(0, "Documents"), "Document")
+    g.ids.insert(g.tree.int(g.tree.child(doc, "RootNode"), 0) ?? 0, 0)
+    let flag = g.tree.child(g.tree.child(header, "OtherFlags"), "TCDefinition")
+    if g.tree.version >= 8000 || (g.tree.version >= 7700 && g.tree.int(flag, 0) == .Some(0)) { g.ticks = 141_120_000.0 }
+    let defaults: Map<str, u32> = Map.new()
+    let defs = g.tree.child(0, "Definitions")
+    if defs != NIL {
+        let n = g.tree.first(defs)
+        while n != NIL {
+            let p = g.tree.child(n, "PropertyTemplate")
+            if p != NIL { defaults.insert(g.tree.string(d, n, 0) ?? "", p) }
+            n = g.tree.next(n)
+        }
+    }
+    let c = g.tree.first(objects)
+    while c != NIL {
+        let n = c
+        c = g.tree.next(n)
+        let .Some(id) = g.tree.int(n, 0) else { continue }
+        let title = g.tree.string(d, n, 1) ?? ""
+        let split = std.text.splitn(title, if g.tree.ascii { "::" } else { "\x00\x01" }, 2)
+        let name = if split.len() == 2 && g.tree.ascii { split[1].clone() } else { split[0].clone() }
+        let kind = g.tree.name(n).to_owned()
+        let subtype = g.tree.string(d, n, 2) ?? ""
+        let e = Element { node: n, kind, name, subtype }
+        if defaults.lookup(e.kind) is .Some(p) {
+            let which = g.tree.string(d, p, 0) ?? ""
+            if e.kind == "Model" || e.kind == "Material" || which == "Fbx${e.subtype}" { prop_map(g.tree, d, p, mut e.props) }
+        }
+        prop_map(g.tree, d, n, mut e.props)
+        if g.ids.lookup(id) is .Some(_) { fail no(0, "duplicate object ID $id") }
+        g.ids.insert(id, g.items.len())
+        g.items.push(move e)
+    }
+    let links = g.tree.child(0, "Connections")
+    if links != NIL {
+        c = g.tree.first(links)
+        while c != NIL {
+            let n = c
+            c = g.tree.next(n)
+            let kind = g.tree.string(d, n, 0) ?? ""
+            if kind != "OO" && kind != "OP" { continue }
+            let .Some(src) = g.tree.int(n, 1) else { continue }
+            let .Some(dst) = g.tree.int(n, 2) else { continue }
+            let .Some(a) = g.ids.lookup(src) else { continue }
+            let .Some(b) = g.ids.lookup(dst) else { continue }
+            if a == 0 { continue }
+            let prop = g.tree.string(d, n, 3) ?? ""
+            g.items[a].outgoing.push(Link { index: b, prop: prop.clone() })
+            g.items[b].incoming.push(Link { index: a, prop })
+            if kind == "OO" && g.items[a].kind == "Model" && g.items[b].kind == "Model" { g.items[a].parent = b }
+        }
+    }
+    setup(mut g, o)?
+    g
+}
+
+priv fn connected(g: Graph, e: u64, kind: str, subtype: str) -> Option<u64> {
+    for link in g.items[e].incoming {
+        let i = link.index
+        if g.items[i].kind == kind && (subtype.is_empty() || g.items[i].subtype == subtype) { return .Some(i) }
+    }
+    .None
+}
+
+const FPS: [f32; 18] = [30.0, 120.0, 100.0, 60.0, 50.0, 48.0, 30.0, 30.0, 29.97, 29.97, 25.0, 24.0, 1000.0, 23.976, 24.0, 96.0, 72.0, 59.94]
+
+priv fn setup(mut g: Graph, o: Import) fails { formats.Bad } {
+    let mode = whole(scalar(g.tree, g.items[0], "TimeMode", 11.0))
+    if mode == 14 { g.fps = scalar(g.tree, g.items[0], "CustomFrameRate", 24.0).to_f32() }
+    else if mode >= 0 && mode < 18 { g.fps = FPS[mode.to_u64()] }
+    if !g.fps.is_finite() || g.fps <= 0.0 { fail no(0, "invalid frame rate") }
+    let scale = scalar(g.tree, g.items[0], "UnitScaleFactor", 1.0) * 0.01 * o.scale.to_f64()
+    if !scale.is_finite() || scale <= 0.0 { fail no(0, "invalid scene scale") }
+    let basis = [M34.UNIT.a, M34.UNIT.c, times(M34.UNIT.b, -1.0)]
+    let columns = [V3.ZERO; 3]
+    let names = ["CoordAxis", "UpAxis", "FrontAxis"]
+    for k in 0..3 {
+        let a = whole(scalar(g.tree, g.items[0], names[k], 3.0))
+        if a < 0 || a >= 3 { break }
+        let sign: f64 = if scalar(g.tree, g.items[0], "${names[k]}Sign", 1.0) > 0.0 { 1.0 } else { -1.0 }
+        columns[a.to_u64()] = times(basis[k], sign)
+    }
+    let m = M34 { a: columns[0], b: columns[1], c: columns[2], t: V3.ZERO }
+    if m.det() != 0.0 { g.root.r = m.split().r }
+    g.root.s = times(V3.ONE, scale)
+    let seen: Vec<u8> = Vec.filled(g.items.len(), 0)
+    seen[0] = 2
+    for i in 1..g.items.len() {
+        if g.items[i].kind != "Model" { continue }
+        let path: Vec<u64> = []
+        let j = i
+        while seen[j] != 2 {
+            if seen[j] == 1 { fail no(0, "cyclic model hierarchy at ${g.items[j].name}") }
+            seen[j] = 1
+            path.push(j)
+            j = g.items[j].parent
+        }
+        while (try path.pop()).ok() is .Some(k) {
+            seen[k] = 2
+            g.order.push(k)
+            if connected(g, k, "NodeAttribute", "Camera") is .Some(_) { g.items[k].post = euler_quat(V3 { x: 0.0, y: -90.0, z: 0.0 }, 0) }
+            else if connected(g, k, "NodeAttribute", "Light") is .Some(_) { g.items[k].post = euler_quat(V3 { x: -90.0, y: 0.0, z: 0.0 }, 0) }
+            let x = transform(g, k, .None, .None, .None)
+            let p = g.items[k].parent
+            g.items[k].local = x
+            g.items[k].world = g.items[p].world.mul(x.matrix())
+            g.items[k].geometry = geometric(g.tree, g.items[k])
+        }
+    }
+}
+
+priv fn geometric(t: Tree, e: Element) -> M34 {
+    let x = Xform { t: triple(t, e, "GeometricTranslation", V3.ZERO), r: euler_quat(triple(t, e, "GeometricRotation", V3.ZERO), 0), s: triple(t, e, "GeometricScaling", V3.ONE) }
+    x.matrix()
+}
+
+priv fn transform(g: Graph, i: u64, loc: Option<V3>, rot: Option<V3>, scale: Option<V3>) -> Xform {
+    let e: view Element = g.items[i]
+    let t: view Tree = g.tree
+    let sp = triple(t, e, "ScalingPivot", V3.ZERO)
+    let rp = triple(t, e, "RotationPivot", V3.ZERO)
+    let x = Xform.UNIT
+    x.rotate(e.post)
+    x.move_by(times(sp, -1.0))
+    x.grow(scale ?? triple(t, e, "Lcl Scaling", V3.ONE))
+    x.move_by(sp)
+    x.move_by(triple(t, e, "ScalingOffset", V3.ZERO))
+    x.move_by(times(rp, -1.0))
+    x.rotate_back(triple(t, e, "PostRotation", V3.ZERO))
+    x.rotate_by(rot ?? triple(t, e, "Lcl Rotation", V3.ZERO), whole(scalar(t, e, "RotationOrder", 0.0)))
+    x.rotate_by(triple(t, e, "PreRotation", V3.ZERO), 0)
+    x.move_by(rp)
+    x.move_by(triple(t, e, "RotationOffset", V3.ZERO))
+    x.move_by(loc ?? triple(t, e, "Lcl Translation", V3.ZERO))
+    x.move_by(e.shift)
+    if e.parent == 0 {
+        x.rotate(g.root.r)
+        x.grow(g.root.s)
+    }
+    x
+}

@@ -136,12 +136,19 @@ CURVE_FIELDS = [
 ]
 
 
-def write_curves(w, data, prefix="", extra=()):
+def write_curves(w, data, prefix="", extra=(), *, mask_unused=True):
+    """Mask uninitialized slots unless the source guarantees all handles and weights were filled."""
+    kinds = get(data, "curve_type")
+    kinds = np.zeros(len(data.curves), int) if kinds is None else kinds
+    of_point = np.repeat(kinds, np.diff(offsets(data)))
     w.i(prefix + "offsets", offsets(data))
     w.f(prefix + "positions", positions(data))
     for attr, key, kind in CURVE_FIELDS + [(e, e, k) for e, k in extra]:
         v = get(data, attr)
         if v is not None:
+            only = {"tl": 2, "tr": 2, "left": 2, "right": 2, "weight": 3}.get(key)
+            if mask_unused and only is not None:
+                v = np.where(np.repeat(of_point, len(v) // len(of_point)) == only, v, 0)
             (w.i if kind == "i" else w.f)(prefix + key, v)
 
 

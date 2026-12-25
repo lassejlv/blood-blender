@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports imbuf/movie/intern/movie_read.cc and ffmpeg_deinterlace of movie_util.cc.
+
+namespace video
+
+/// What a movie file says about its pictures.
+@derive(Copy, Eq, Show)
+pub struct MovieInfo {
+    width: u64
+    height: u64
+    frames: i64
+    /// Pictures a second are `fps / fps_base`.
+    fps: i32
+    fps_base: f64
+    /// When the first picture is due, in seconds.
+    start: f64
+    /// Whether the pictures come as floats, which is so with more than 8 bits a channel.
+    is_float: bool
+    has_alpha: bool
+    cicp: Cicp
+    streams: u32
+    has_sound: bool
+}
+
+/// An open movie. Frames are asked for by number; going forward one at a time is fast.
+pub linear struct Reader {
+    info: MovieInfo
+    path: str
+    /// The names of its codec, pixel format and container.
+    codec: str
+    pixels: str
+    /// The same as the file has it. They differ for VP9 with alpha.
+    priv stored: str
+    container: str
+    /// FFmpeg reads from these while the movie is open.
+    priv bytes: Vec<u8>
+    priv memory: u64
+    priv file: u64
+    priv stream: u64
+    priv stream_at: i32
+    priv context: u64
+    priv packet: u64
+    priv frame: u64
+    priv backup: u64
+    priv rgb: u64
+    priv fields: u64 = 0
+    priv scaler: u64
+    priv source_format: i32
+    priv rate: ff.Ratio
+    priv rotation: i32
+    priv one_frame: bool
+    priv deinterlace: bool
+    priv threads: i32
+    priv complete: bool = false
+    priv backup_complete: bool = false
+    priv at_frame: i64 = 0
+    priv at_time: i64 = -1
+    priv key_time: i64 = -1
+    /// The reader of macOS, when it does the work.
+    priv mac: u64 = 0
+}
+
+/// How to open a movie.
+@derive(Copy)
+pub struct ReadOptions { stream: u32 = 0, deinterlace: bool = false, threads: i32 = 8 }
+
+const ATTACHED: i64 = 0x400
+
+priv fn stream_kind(s: u64) -> i32 needs { ff.Lib } { ff.int(field.CODECPARAMETERS_CODEC_TYPE, ff.ptr(field.STREAM_CODECPAR, s)) }
+
+/// The video streams of a file. A cover picture counts only when there is nothing else.
+priv fn video_streams(file: u64) -> Vec<u32> needs { ff.Lib } {
+    let all: Vec<u32> = []
+    let covers: Vec<u32> = []
+    for i in 0u32..ff.int(field.FORMATCONTEXT_NB_STREAMS, file).to_u32() {
+        let s = ff.Lib.stream(file, i)
+        if stream_kind(s) != 0 { continue }
+        if ff.field(field.STREAM_DISPOSITION, s) & ATTACHED != 0 { covers.push(i) } else { all.push(i) }
+    }
+    if all.is_empty() { covers } else { all }
+}
+
+priv fn open_file(memory: u64, path: str, decoder: u64) -> u64 needs { ff.Lib } fails { Error } {
+    ff.Lib.clear_error()
+    let code: i32 = 0
+    let f = ff.Lib.open(memory, path, decoder, mut code)
+    if f == 0 { fail .Unreadable("Cannot read $path as a movie or a sound: ${ff.why(code)}") }
+    f
+}
+
+priv fn seconds(s: u64, t: i64) -> f64 needs { ff.Lib } {
+    if t == ff.NO_TIME { return 0.0 }
+    t.to_f64() * (ff.int(field.STREAM_TIME_BASE_NUM, s).to_f64() / ff.int(field.STREAM_TIME_BASE_DEN, s).to_f64())
+}
+
+/// ffmpeg_frame_count_get
+priv fn count_frames(file: u64, s: u64, rate: f64) -> i64 needs { ff.Lib } {
+    let own = ff.field(field.STREAM_DURATION, s)
+    if own != ff.NO_TIME { return (seconds(s, own) * rate).round().to_i64() }
+    let whole = ff.field(field.FORMATCONTEXT_DURATION, file)
+    if whole != ff.NO_TIME {
+        let start = seconds(s, ff.field(field.STREAM_START_TIME, s))
+        let sound: f64 = 0.0
+        for i in 0u32..ff.int(field.FORMATCONTEXT_NB_STREAMS, file).to_u32() {
+            let a = ff.Lib.stream(file, i)
+            if stream_kind(a) == 1 { sound = seconds(a, ff.field(field.STREAM_START_TIME, a)); break }
+        }
+        let length = whole.to_f64() / 1000000.0
+        if start > sound { length -= start - sound }
+        return (length * rate).round().to_i64()
+    }
+    ff.field(field.STREAM_NB_FRAMES, s)
+}
+
+priv fn deepest(format: i32) -> i32 needs { ff.Lib } {
+    let d = ff.Lib.pix_fmt_desc(format)
+    let bits: i32 = 0
+    let n = ff.int(field.PIXFMTDESCRIPTOR_NB_COMPONENTS, d)
+    let at: [u32; 4] = [field.PIXFMTDESCRIPTOR_COMP_0_DEPTH, field.PIXFMTDESCRIPTOR_COMP_1_DEPTH, field.PIXFMTDESCRIPTOR_COMP_2_DEPTH, field.PIXFMTDESCRIPTOR_COMP_3_DEPTH]
+    for i in 0..n.to_u64() { bits = std.num.max(bits, ff.int(at[i], d)) }
+    bits
+}
+
+/// Opens a movie from the bytes of its file. `path` is for messages, and its ending helps to guess
+/// the kind.
+pub fn Reader.open(path: str, move bytes: Vec<u8>, o: ReadOptions) -> Reader needs { ff.Lib } fails { Error } {
+    if ff.use_mac() { return mac_reader(path, bytes, o)? }
+    if ff.missing() is .Some(why) { fail .Missing(why) }
+    let memory = ff.Lib.memory_in(bytes)
+    errdefer ff.Lib.memory_close(memory)
+    let r = open_reader(path, memory, o)?
+    r.bytes = bytes
+    r
+}
+
+/// Opens a movie where it lies, for files that are too large to hold.
+pub fn Reader.open_path(path: str, o: ReadOptions) -> Reader needs { ff.Lib } fails { Error } {
+    if ff.use_mac() { return mac_reader(path, [], o)? }
+    if ff.missing() is .Some(why) { fail .Missing(why) }
+    open_reader(path, 0, o)?
+}
+
+/// startffmpeg
+priv fn open_reader(path: str, memory: u64, o: ReadOptions) -> Reader needs { ff.Lib } fails { Error } {
+    let file = open_file(memory, path, 0)?
+    let streams = video_streams(file)
+    if o.stream.to_u64() >= streams.len() { ff.Lib.close(file); fail .Unreadable("$path has no pictures") }
+    let at = streams[o.stream.to_u64()]
+    let s = ff.Lib.stream(file, at)
+    let id = ff.int(field.CODECPARAMETERS_CODEC_ID, ff.ptr(field.STREAM_CODECPAR, s))
+    let codec = ff.codec_name(id)
+    let stored = ff.pix_fmt_name(ff.int(field.CODECPARAMETERS_FORMAT, ff.ptr(field.STREAM_CODECPAR, s)))
+    let decoder: u64 = 0
+    // FFmpeg's own decoder of VP8 and VP9 does not see alpha.
+    if codec is "vp8" | "vp9" && stream_note(s, "alpha_mode") == "1" {
+        decoder = ff.Lib.decoder_named(if codec == "vp8" { "libvpx" } else { "libvpx-vp9" })
+        if decoder != 0 {
+            ff.Lib.close(file)
+            file = open_file(memory, path, decoder)?
+            s = ff.Lib.stream(file, at)
+        }
+    }
+    errdefer ff.Lib.close(file)
+    if decoder == 0 { decoder = ff.Lib.decoder(id) }
+    if decoder == 0 { fail .Missing("The FFmpeg on this machine cannot read $codec video, which $path holds") }
+    let par = ff.ptr(field.STREAM_CODECPAR, s)
+    let c = ff.Lib.context(0)
+    errdefer ff.Lib.context_free(c)
+    let _ = ff.Lib.from_parameters(c, par)
+    ff.Lib.set(field.CODECCONTEXT_WORKAROUND_BUGS, c, 1)
+    thread_options(c, decoder, o.threads)
+    ff.Lib.clear_error()
+    let opened = ff.Lib.context_open(c, decoder, 0)
+    let format = ff.int(field.CODECCONTEXT_PIX_FMT, c)
+    if opened < 0 || format < 0 { fail .Unreadable("Cannot decode $path: ${ff.why(opened)}") }
+
+    let container = ff.text_at(ff.ptr(field.INPUTFORMAT_NAME, ff.ptr(field.FORMATCONTEXT_IFORMAT, file)))
+    let one_frame = container == "ogg" && codec != "theora" && ff.field(field.STREAM_DISPOSITION, s) & ATTACHED != 0
+    let rate = if one_frame { ff.Ratio { num: 24, den: 1 } } else { ff.unpack(ff.Lib.frame_rate(file, s)) }
+    let (fps, base) = (rate.num, rate.den.to_f64() * 1000000.0)
+    while fps % 10 == 0 && base >= 2.0 && fps > 10 { fps /= 10; base /= 10.0 }
+
+    let turned = -ff.Lib.rotation(par)
+    if turned < 0.0 { turned += 360.0 }
+    let rotation = turned.to_i32()
+    let (w, h) = (ff.int(field.CODECCONTEXT_WIDTH, c), ff.int(field.CODECCONTEXT_HEIGHT, c))
+    let is_float = deepest(format) > 8
+    let lying = rotation is 90 | 270
+    let sound = false
+    for i in 0u32..ff.int(field.FORMATCONTEXT_NB_STREAMS, file).to_u32() { if stream_kind(ff.Lib.stream(file, i)) == 1 { sound = true } }
+    let info = MovieInfo {
+        width: (if lying { h } else { w }).to_u64(), height: (if lying { w } else { h }).to_u64(), fps, fps_base: base / 1000000.0,
+        frames: count_frames(file, s, rate.value()), start: seconds(s, ff.field(field.STREAM_START_TIME, s)), is_float,
+        has_alpha: ff.field(field.PIXFMTDESCRIPTOR_FLAGS, ff.Lib.pix_fmt_desc(format)) & 128 != 0,
+        cicp: Cicp {
+            primaries: ff.int(field.CODECCONTEXT_COLOR_PRIMARIES, c), transfer: ff.int(field.CODECCONTEXT_COLOR_TRC, c),
+            matrix: ff.int(field.CODECCONTEXT_COLORSPACE, c), full: ff.int(field.CODECCONTEXT_COLOR_RANGE, c) == 2,
+        },
+        streams: streams.len().to_u32(), has_sound: sound,
+    }
+    let rgb = ff.Lib.frame()
+    errdefer ff.Lib.frame_free(rgb)
+    ff.Lib.set(field.FRAME_FORMAT, rgb, ff.Lib.pix_fmt(if is_float { "gbrapf32le" } else { "rgba" }).to_i64())
+    ff.Lib.set(field.FRAME_WIDTH, rgb, w.to_i64())
+    ff.Lib.set(field.FRAME_HEIGHT, rgb, h.to_i64())
+    if ff.Lib.frame_buffer(rgb) < 0 { fail .Unreadable("There is not enough memory for the pictures of $path") }
+    let scaler = make_scaler(c, format, rgb, o.threads)
+    if scaler == 0 { fail .Unreadable("Cannot convert the pictures of $path from ${ff.pix_fmt_name(format)}") }
+    Reader {
+        info, path: path.clone(), codec, pixels: ff.pix_fmt_name(format), stored, container, bytes: [], memory, file, stream: s, stream_at: at.to_i32(), context: c,
+        packet: ff.Lib.packet(), frame: ff.Lib.frame(), backup: ff.Lib.frame(), rgb, scaler, source_format: format, rate, rotation, one_frame,
+        deinterlace: o.deinterlace, threads: o.threads,
+    }
+}
+
+priv fn stream_note(s: u64, key: str) -> str needs { ff.Lib } {
+    for (k, v) in dictionary(ff.ptr(field.STREAM_METADATA, s)) { if std.text.ascii_lower_str(k) == key { return v.clone() } }
+    ""
+}
+
+priv fn dictionary(d: u64) -> Vec<(str, str)> needs { ff.Lib } {
+    let out: Vec<(str, str)> = []
+    let e = ff.Lib.option_next(d, 0)
+    while e != 0 {
+        out.push((ff.text_at(ff.Lib.follow(e, 0)), ff.text_at(ff.Lib.follow(e, 8))))
+        e = ff.Lib.option_next(d, e)
+    }
+    out
+}
+
+/// MOV_load_metadata: what the file says about itself.
+pub fn Reader.notes(r: Reader) -> Vec<(str, str)> needs { ff.Lib } { if r.mac != 0 { return [] }; dictionary(ff.ptr(field.FORMATCONTEXT_METADATA, r.file)) }
+
+/// Full chroma interpolation and exact rounding, or dark colors would show bands.
+priv fn make_scaler(c: u64, format: i32, rgb: u64, threads: i32) -> u64 needs { ff.Lib } {
+    let (w, h) = (ff.int(field.FRAME_WIDTH, rgb), ff.int(field.FRAME_HEIGHT, rgb))
+    let full: i32 = if ff.int(field.CODECCONTEXT_COLOR_RANGE, c) == 2 { 1 } else { 0 }
+    ff.Lib.scaler(w, h, format, full, ff.int(field.CODECCONTEXT_COLORSPACE, c), w, h, ff.int(field.FRAME_FORMAT, rgb), 0, -1, 0x10 | 0x2000 | 0x40000, threads)
+}
+
+pub fn Reader.close(move r: Reader) needs { ff.Lib } {
+    if r.mac != 0 { ff.Lib.av_close(r.mac); let Reader { .. } = move r; return }
+    ff.Lib.packet_free(r.packet)
+    ff.Lib.frame_free(r.frame)
+    ff.Lib.frame_free(r.backup)
+    ff.Lib.frame_free(r.rgb)
+    ff.Lib.frame_free(r.fields)
+    ff.Lib.scaler_free(r.scaler)
+    ff.Lib.context_free(r.context)
+    ff.Lib.close(r.file)
+    ff.Lib.memory_close(r.memory)
+    let Reader { .. } = move r
+}
+
+priv fn pts_or_dts(pts: i64, dts: i64) -> i64 { if pts == ff.NO_TIME { dts } else { pts } }
+priv fn frame_time(f: u64) -> i64 needs { ff.Lib } { pts_or_dts(ff.field(field.FRAME_PTS, f), ff.field(field.FRAME_PKT_DTS, f)) }
+priv fn packet_time(p: u64) -> i64 needs { ff.Lib } { pts_or_dts(ff.field(field.PACKET_PTS, p), ff.field(field.PACKET_DTS, p)) }
+
+priv fn Reader.frame_length(r: Reader) -> f64 needs { ff.Lib } {
+    let (n, d) = (ff.int(field.STREAM_TIME_BASE_NUM, r.stream).to_f64(), ff.int(field.STREAM_TIME_BASE_DEN, r.stream).to_f64())
+    1.0 / (r.rate.value() * n / d)
+}
+
+/// The next packet of the stream, or the code of what went wrong.
+priv fn Reader.next_packet(r: Reader, packet: u64) -> i32 needs { ff.Lib } {
+    loop {
+        let code = ff.Lib.read_packet(r.file, packet)
+        if code < 0 || ff.int(field.PACKET_STREAM_INDEX, packet) == r.stream_at { return code }
+        ff.Lib.packet_unref(packet)
+        ff.Lib.set(field.PACKET_STREAM_INDEX, packet, -1)
+    }
+}
+
+priv fn Reader.clear_packet(r: Reader) needs { ff.Lib } {
+    ff.Lib.packet_unref(r.packet)
+    ff.Lib.set(field.PACKET_STREAM_INDEX, r.packet, -1)
+}
+
+priv fn Reader.receive(mut r: Reader) -> bool needs { ff.Lib } {
+    r.complete = ff.Lib.receive_frame(r.context, r.frame) == 0
+    if !r.complete { return false }
+    r.at_time = frame_time(r.frame)
+    if ff.field(field.FRAME_KEY_FRAME, r.frame) != 0 || ff.field(field.FRAME_FLAGS, r.frame) & 2 != 0 { r.key_time = r.at_time }
+    true
+}
+
+/// ffmpeg_decode_video_frame
+priv fn Reader.decode(mut r: Reader) -> bool needs { ff.Lib } {
+    if r.receive() { return true }
+    r.clear_packet()
+    loop {
+        let code = r.next_packet(r.packet)
+        if code < 0 {
+            if code == ff.END {
+                let _ = ff.Lib.send_packet(r.context, 0)
+                if r.receive() { return true }
+            }
+            r.clear_packet()
+            return false
+        }
+        let _ = ff.Lib.send_packet(r.context, r.packet)
+        if r.receive() { return true }
+        r.clear_packet()
+    }
+}
+
+/// FFmpeg seeks by the time of decoding, so it is asked for a little earlier.
+priv fn Reader.seek_time(r: Reader, target: i64) -> i64 needs { ff.Lib } {
+    std.num.max((target.to_f64() - r.frame_length() * 3.0).to_i64(), 0)
+}
+
+/// ffmpeg_generic_seek_workaround: steps back until a key frame before the target is found. Answers
+/// the time to seek to.
+priv fn Reader.search_back(r: Reader, from: i64, target: i64) -> i64 needs { ff.Lib } {
+    let start = ff.field(field.STREAM_START_TIME, r.stream)
+    let now = from
+    let step: i64 = 0
+    let packet = ff.Lib.packet()
+    while now != 0 {
+        now = std.num.max(from - (step.to_f64() * r.frame_length()).round().to_i64(), 0)
+        if ff.Lib.seek(r.file, r.stream_at, now) < 0 { break }
+        let _ = r.next_packet(packet)
+        let key = ff.field(field.PACKET_FLAGS, packet) & 1 != 0
+        let time = packet_time(packet)
+        ff.Lib.packet_unref(packet)
+        if key && time <= target { break }
+        if time <= start { break }
+        step += 1
+    }
+    ff.Lib.packet_free(packet)
+    now
+}
+
+/// ffmpeg_seek_needs_flush
+priv fn Reader.moved(mut r: Reader, frame: i64, time: i64) -> bool needs { ff.Lib } {
+    let packet = ff.Lib.packet()
+    let _ = r.next_packet(packet)
+    let found = packet_time(packet)
+    let here = packet_time(r.packet)
+    if found == here { ff.Lib.packet_free(packet); return false }
+    if found == r.key_time && frame > r.at_frame {
+        // Still the same run of frames: go back to where the reading was.
+        ff.Lib.packet_unref(packet)
+        while r.next_packet(packet) >= 0 {
+            let t = packet_time(packet)
+            ff.Lib.packet_unref(packet)
+            if t == here { break }
+        }
+        ff.Lib.packet_free(packet)
+        return false
+    }
+    ff.Lib.packet_free(packet)
+    let _ = ff.Lib.seek(r.file, r.stream_at, time)
+    r.key_time = found
+    true
+}
+
+/// ffmpeg_seek_to_key_frame
+priv fn Reader.seek(mut r: Reader, frame: i64, target: i64) needs { ff.Lib } {
+    let time = r.seek_time(target)
+    let jumps = ff.field(field.INPUTFORMAT_FLAGS, ff.ptr(field.FORMATCONTEXT_IFORMAT, r.file)) & 0x200 != 0
+    if jumps { time = r.search_back(time, target) }
+    let code = ff.Lib.seek(r.file, r.stream_at, time)
+    if code <= 0 && !r.moved(frame, time) { return }
+    ff.Lib.flush(r.context)
+    r.clear_backup()
+    r.at_time = -1
+    r.clear_packet()
+}
+
+priv fn Reader.clear_backup(mut r: Reader) needs { ff.Lib } {
+    if r.backup_complete { ff.Lib.frame_unref(r.backup) }
+    r.backup_complete = false
+}
+
+/// ffmpeg_must_seek
+priv fn Reader.must_seek(r: Reader, frame: i64, target: i64) -> bool needs { ff.Lib } {
+    if !r.complete || frame < r.at_frame { return true }
+    if frame == r.at_frame + 1 { return false }
+    let i = ff.Lib.index_search(r.stream, r.seek_time(target))
+    if i < 0 || i + 1 >= ff.Lib.index_count(r.stream) { return true }
+    let e = ff.Lib.index_entry(r.stream, i)
+    if e == 0 { return true }
+    ff.field(field.INDEXENTRY_TIMESTAMP, e).to_f64() > r.at_time.to_f64() + r.frame_length() * r.threads.to_f64()
+}
+
+/// ffmpeg_decode_until_pts. The frame before the target is kept, for movies whose frames do not come
+/// at even times.
+priv fn Reader.decode_until(mut r: Reader, target: i64) needs { ff.Lib } {
+    while r.at_time < target {
+        if r.complete {
+            if r.backup_complete { ff.Lib.frame_unref(r.backup) }
+            ff.Lib.frame_move(r.backup, r.frame)
+            r.backup_complete = true
+        }
+        if !r.decode() { break }
+    }
+}
+
+/// The decoded frame that is shown at a time, or the last good one.
+priv fn Reader.frame_at(r: Reader, target: i64) -> u64 needs { ff.Lib } {
+    if r.complete {
+        if r.one_frame { return r.frame }
+        let start = frame_time(r.frame)
+        if start <= target && target < start + ff.field(field.FRAME_DURATION, r.frame) { return r.frame }
+        if r.backup_complete && frame_time(r.backup) <= target && target < start { return r.backup }
+        return r.frame
+    }
+    if r.backup_complete { r.backup } else { 0 }
+}
+
+/// Frame `n`, counted from 0, or none before the start and after the end.
+pub fn Reader.frame(mut r: Reader, n: i64) -> Option<Picture> needs { ff.Lib } fails { Error } {
+    if r.mac != 0 { return mac_frame(r, n)? }
+    if n < 0 || n >= r.info.frames { return .None }
+    let target = (n.to_f64() * r.frame_length()).round().to_i64()
+    let start = ff.field(field.STREAM_START_TIME, r.stream)
+    if start != ff.NO_TIME { target += start }
+    if r.one_frame {
+        if !r.complete { let _ = r.decode() }
+    } else if !r.complete || r.at_frame != n {
+        if r.must_seek(n, target) { r.seek(n, target) }
+        r.decode_until(target)
+    }
+    let f = r.frame_at(target)
+    r.at_frame = n
+    r.picture(f)?
+}
+
+/// ffmpeg_postprocess: a frame as an image with the lowest row first.
+priv fn Reader.picture(mut r: Reader, from: u64) -> Option<Picture> needs { ff.Lib } fails { Error } {
+    let (w, h) = (ff.int(field.FRAME_WIDTH, r.rgb).to_u64(), ff.int(field.FRAME_HEIGHT, r.rgb).to_u64())
+    if from == 0 {
+        return .Some(if r.info.is_float { .Floats(pixels.Buffer.new(r.info.width, r.info.height, 4)) } else { .Bytes(pixels.raster.Bytes.new(r.info.width, r.info.height, 4)) })
+    }
+    let format = ff.int(field.FRAME_FORMAT, from)
+    if format != r.source_format {
+        ff.Lib.scaler_free(r.scaler)
+        r.scaler = make_scaler(r.context, format, r.rgb, r.threads)
+        r.source_format = format
+    }
+    if ff.pix_fmt_name(format) is "gbrp10le" | "gbrp12le" | "gbrp16le" | "gbrap10le" | "gbrap12le" | "gbrap16le" {
+        return .Some(.Floats(planar_rgb(from, w, h, deepest(format))))
+    }
+    let blur = r.deinterlace && !r.remove_fields(from)
+    let code = ff.Lib.scale(r.scaler, r.rgb, if r.deinterlace && !blur { r.fields } else { from })
+    if code < 0 { fail .Unreadable("Cannot convert a picture of ${r.path}: ${ff.why(code)}") }
+    let stride = ff.field(field.FRAME_LINESIZE_0, r.rgb)
+    if r.info.is_float {
+        let planes: [u32; 4] = [field.FRAME_DATA_2, field.FRAME_DATA_0, field.FRAME_DATA_1, field.FRAME_DATA_3]
+        let data: Vec<f32> = Vec.filled(w * h * 4, 0.0)
+        let raw: Vec<u8> = Vec.filled(w * h * 4, 0)
+        for ch in 0u64..4 {
+            let out = raw.slice_mut(0, w * h * 4)
+            ff.Lib.rows_out(ff.ptr(planes[ch], r.rgb), stride, mut out, w * 4, h)
+            for i in 0..w * h {
+                let k = i * 4
+                data[k + ch] = std.f32.from_bits(raw[k].to_u32() | (raw[k + 1].to_u32() << 8) | (raw[k + 2].to_u32() << 16) | (raw[k + 3].to_u32() << 24))
+            }
+        }
+        let b = pixels.Buffer.from_data(w, h, 4, data)
+        return .Some(.Floats(if r.rotation is 90 | 180 | 270 { turned_floats(b, r.rotation) } else { b }))
+    }
+    let b = pixels.raster.Bytes.new(w, h, 4)
+    let n = b.data.len()
+    let out = b.data.slice_mut(0, n)
+    ff.Lib.rows_out(ff.ptr(field.FRAME_DATA_0, r.rgb), stride, mut out, w * 4, h)
+    if blur { filter_y(mut b, r.info.has_alpha) }
+    .Some(.Bytes(if r.rotation is 90 | 180 | 270 { turned_bytes(b, r.rotation) } else { b }))
+}
+
+/// Whole numbers that are red, green and blue already need no libswscale, whose version before FFmpeg 7
+/// mixes them.
+priv fn planar_rgb(from: u64, w: u64, h: u64, bits: i32) -> pixels.Buffer needs { ff.Lib } {
+    let out = pixels.Buffer.new(w, h, 4)
+    let top = ((1i32 << bits) - 1).to_f32()
+    let raw: Vec<u8> = Vec.filled(w * h * 2, 0)
+    let planes: [(u32, u32); 4] = [(field.FRAME_DATA_2, field.FRAME_LINESIZE_2), (field.FRAME_DATA_0, field.FRAME_LINESIZE_0), (field.FRAME_DATA_1, field.FRAME_LINESIZE_1), (field.FRAME_DATA_3, field.FRAME_LINESIZE_3)]
+    for ch in 0u64..4 {
+        let p = ff.ptr(planes[ch].0, from)
+        if p == 0 { for i in 0..w * h { out.data[i * 4 + ch] = 1.0 }; continue }
+        let to = raw.slice_mut(0, w * h * 2)
+        ff.Lib.rows_out(p, ff.field(planes[ch].1, from), mut to, w * 2, h)
+        for i in 0..w * h { out.data[i * 4 + ch] = (raw[i * 2].to_u32() | (raw[i * 2 + 1].to_u32() << 8)).to_f32() / top }
+    }
+    out
+}
+
+/// IMB_rotate_orthogonal
+priv fn turn<T: std.Copy>(d: [T], w: u64, h: u64, degrees: i32) -> Vec<T> {
+    let (tw, th) = if degrees == 180 { (w, h) } else { (h, w) }
+    let out: Vec<T> = Vec.with_capacity(d.len())
+    for y in 0..th {
+        for x in 0..tw {
+            let from = if degrees == 180 { (h - 1 - y) * w + (w - 1 - x) } else if degrees == 90 { x * w + (w - 1 - y) } else { (h - 1 - x) * w + y }
+            for c in 0u64..4 { out.push(d[from * 4 + c].clone()) }
+        }
+    }
+    out
+}
+priv fn turned_floats(b: pixels.Buffer, degrees: i32) -> pixels.Buffer {
+    let (w, h) = if degrees == 180 { (b.w, b.h) } else { (b.h, b.w) }
+    pixels.Buffer.from_data(w, h, 4, turn(b.data, b.w, b.h, degrees))
+}
+priv fn turned_bytes(b: pixels.raster.Bytes, degrees: i32) -> pixels.raster.Bytes {
+    let (w, h) = if degrees == 180 { (b.w, b.h) } else { (b.h, b.w) }
+    pixels.raster.Bytes { w, h, channels: 4, data: turn(b.data, b.w, b.h, degrees) }
+}
+
+/// IMB_filtery: blurs up and down, for frames that cannot be deinterlaced.
+priv fn filter_y(mut b: pixels.raster.Bytes, has_alpha: bool) {
+    if b.h < 2 { return }
+    let row = b.w * 4
+    for x in 0..row {
+        if x % 4 == 0 && !has_alpha { continue }
+        let c1 = b.data[x].to_u32()
+        let c2 = c1
+        let left: u32 = 2
+        for y in 1..b.h {
+            let c3 = b.data[y * row + x].to_u32()
+            c1 += c2 * 2 + c3 + left
+            left = c1 & 3
+            b.data[(y - 1) * row + x] = (c1 >> 2).to_u8()
+            c1 = c2
+            c2 = c3
+        }
+        b.data[(b.h - 1) * row + x] = ((c1 + c2 * 2 + c2 + left) >> 2).to_u8()
+    }
+}
+
+/// deinterlace_bottom_field: keeps the even rows and makes the odd ones from their neighbors.
+priv fn deinterlace_plane(from: [u8], stride: u64, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h)
+    let y: u64 = 0
+    while y < h {
+        for x in 0..w { out.push(from[y * stride + x]) }
+        let last = y + 2 >= h
+        let a = if y == 0 { 0 } else { y - 1 }
+        let (c, d) = if last { (y + 1, y + 1) } else { (y + 2, y + 3) }
+        for x in 0..w {
+            let sum = -from[a * stride + x].to_i32() + from[y * stride + x].to_i32() * 4 + from[(y + 1) * stride + x].to_i32() * 2
+                + from[c * stride + x].to_i32() * 4 - from[d * stride + x].to_i32()
+            out.push(std.num.clamp((sum + 4) >> 3, 0, 255).to_u8())
+        }
+        y += 2
+    }
+    out
+}
+
+/// ffmpeg_deinterlace: puts the frame without its fields into `r.fields`, or answers false when its
+/// format does not allow it.
+priv fn Reader.remove_fields(mut r: Reader, from: u64) -> bool needs { ff.Lib } {
+    let format = ff.pix_fmt_name(ff.int(field.FRAME_FORMAT, from))
+    let (w, h) = (ff.int(field.FRAME_WIDTH, from).to_u64(), ff.int(field.FRAME_HEIGHT, from).to_u64())
+    if !(format is "yuv420p" | "yuvj420p" | "yuv422p" | "yuvj422p" | "yuv444p" | "yuv411p" | "gray") || w % 4 != 0 || h % 4 != 0 { return false }
+    if r.fields == 0 {
+        r.fields = ff.Lib.frame()
+        for f in [field.FRAME_FORMAT, field.FRAME_WIDTH, field.FRAME_HEIGHT] { ff.Lib.set(f, r.fields, ff.field(f, from)) }
+        if ff.Lib.frame_buffer(r.fields) < 0 { return false }
+    }
+    let planes: [(u32, u32); 3] = [(field.FRAME_DATA_0, field.FRAME_LINESIZE_0), (field.FRAME_DATA_1, field.FRAME_LINESIZE_1), (field.FRAME_DATA_2, field.FRAME_LINESIZE_2)]
+    for i in 0u64..3 {
+        if i == 1 {
+            if format == "gray" { break }
+            if format is "yuv420p" | "yuvj420p" { w /= 2; h /= 2 } else if format is "yuv422p" | "yuvj422p" { w /= 2 } else if format == "yuv411p" { w /= 4 }
+        }
+        let (data, line) = planes[i]
+        let stride = ff.field(line, from)
+        if stride <= 0 { return false }
+        let raw: Vec<u8> = Vec.filled(stride.to_u64() * h, 0)
+        let n = raw.len()
+        let out = raw.slice_mut(0, n)
+        ff.Lib.read(ff.ptr(data, from), mut out)
+        let made = deinterlace_plane(raw, stride.to_u64(), w, h)
+        for y in 0..h { ff.Lib.write(ff.ptr(data, r.fields) + y * ff.field(line, r.fields).to_u64(), made.view_of()[y * w..(y + 1) * w]) }
+    }
+    true
+}
+
+priv fn color_word(names: [str], x: i32) -> str { if x < 0 || x.to_u64() >= names.len() { "$x" } else { names[x.to_u64()].clone() } }
+
+/// What is in the file, as ffprobe says it: one line for a fact. The packets are read again from the
+/// start, so open the movie anew before asking for frames.
+pub fn Reader.describe(r: Reader) -> Vec<str> needs { ff.Lib } {
+    let lines: Vec<str> = ["container ${r.container}"]
+    if r.mac != 0 { return lines }
+    let keys: Vec<str> = []
+    let n = ff.int(field.FORMATCONTEXT_NB_STREAMS, r.file).to_u32()
+    let sizes: Vec<str> = []
+    for _ in 0..n { keys.push(""); sizes.push("") }
+    let _ = ff.Lib.seek(r.file, -1, 0)
+    let packet = ff.Lib.packet()
+    while ff.Lib.read_packet(r.file, packet) >= 0 {
+        let at = ff.int(field.PACKET_STREAM_INDEX, packet).to_u64()
+        if at < keys.len() { keys[at].push(if ff.field(field.PACKET_FLAGS, packet) & 1 != 0 { "K" } else { "." }); sizes[at].push(" ${ff.int(field.PACKET_SIZE, packet)}") }
+        ff.Lib.packet_unref(packet)
+    }
+    ff.Lib.packet_free(packet)
+    for i in 0..n {
+        let s = ff.Lib.stream(r.file, i)
+        let par = ff.ptr(field.STREAM_CODECPAR, s)
+        let codec = ff.codec_name(ff.int(field.CODECPARAMETERS_CODEC_ID, par))
+        let format = ff.int(field.CODECPARAMETERS_FORMAT, par)
+        if stream_kind(s) == 0 {
+            lines.push("video $codec ${if i.to_i32() == r.stream_at { r.stored } else { ff.pix_fmt_name(format) }} ${ff.int(field.CODECPARAMETERS_WIDTH, par)}x${ff.int(field.CODECPARAMETERS_HEIGHT, par)}")
+            let (an, ad) = (ff.int(field.STREAM_SAMPLE_ASPECT_RATIO_NUM, s), ff.int(field.STREAM_SAMPLE_ASPECT_RATIO_DEN, s))
+            lines.push("rate ${ff.int(field.STREAM_R_FRAME_RATE_NUM, s)}/${ff.int(field.STREAM_R_FRAME_RATE_DEN, s)}, aspect ${if an == 0 { "1:1" } else { "$an:$ad" }}")
+            let names = ["gbr", "bt709", "unknown", "reserved", "fcc", "bt470bg", "smpte170m", "smpte240m", "ycgco", "bt2020nc"]
+            let curves = ["reserved", "bt709", "unknown", "reserved", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear", "log100", "log316", "iec61966-2-4", "bt1361e", "iec61966-2-1", "bt2020-10", "bt2020-12", "smpte2084", "smpte428", "arib-std-b67"]
+            let ends = ["reserved", "bt709", "unknown", "reserved", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film", "bt2020"]
+            let ranges = ["unknown", "tv", "pc"]
+            lines.push("colors ${color_word(ends, ff.int(field.CODECPARAMETERS_COLOR_PRIMARIES, par))} ${color_word(curves, ff.int(field.CODECPARAMETERS_COLOR_TRC, par))} ${color_word(names, ff.int(field.CODECPARAMETERS_COLOR_SPACE, par))} ${color_word(ranges, ff.int(field.CODECPARAMETERS_COLOR_RANGE, par))}")
+            let tag = "0x"
+            tag.push_hex_u64(ff.field(field.CODECPARAMETERS_CODEC_TAG, par).to_u64(), 4)
+            // Only MP4 and QuickTime name codecs this way.
+            if r.container.starts_with("mov") { lines.push("tag $tag") }
+            lines.push("frames ${keys[i.to_u64()]}")
+            if codec is "mpeg2video" | "mpeg4" { lines.push("sizes${sizes[i.to_u64()]}") }
+        } else if stream_kind(s) == 1 {
+            lines.push("sound $codec ${ff.sample_fmt_name(format)} ${ff.int(field.CODECPARAMETERS_SAMPLE_RATE, par)} ${ff.int(field.CODECPARAMETERS_CHANNELS, par)} channels")
+            if codec is "ac3" | "mp2" | "mp3" { lines.push("bits ${ff.field(field.CODECPARAMETERS_BIT_RATE, par)}") }
+        }
+    }
+    lines
+}

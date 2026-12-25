@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/source/blender/io/stl: importer/stl_import.cc, stl_import_ascii_reader.cc,
+// stl_import_binary_reader.cc, stl_import_mesh.cc, exporter/stl_export.cc and stl_export_writer.cc.
+
+namespace formats.stl
+
+/// The options of `wm.stl_import`, with its defaults.
+pub struct Import {
+    pub forward: formats.Axis = .Y
+    pub up: formats.Axis = .Z
+    pub scale: f32 = 1.0
+    /// Metres per unit of the scene it goes into, when its units should count; else 1.
+    pub scene_unit: f32 = 1.0
+    /// Take the normals of the file as custom normals.
+    pub facet_normals: bool = false
+    pub validate: bool = true
+}
+
+/// The options of `wm.stl_export`, with its defaults. With `batch` each object gets a file of its own.
+pub struct Export {
+    pub forward: formats.Axis = .Y
+    pub up: formats.Axis = .Z
+    pub scale: f32 = 1.0
+    pub scene_unit: f32 = 1.0
+    pub selected_only: bool = false
+    pub text: bool = false
+    pub batch: bool = false
+}
+
+const NONE: u32 = 0xffff_ffff
+const HEADER: u64 = 80
+const STRIDE: u64 = 50
+
+@derive(Copy)
+struct Triangle { normal: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3 }
+
+/// Joins equal positions and drops triangles that are degenerate or repeated: `STLMeshHelper`.
+struct Builder {
+    slots: Vec<u32>
+    positions: Vec<math.Vec3>
+    tri_slots: Vec<u32>
+    tris: Vec<u32>
+    normals: Vec<math.Vec3>
+    keep_normals: bool
+    numbered: u64 = 0
+    degenerate: u64 = 0
+    repeated: u64 = 0
+}
+
+priv fn builder(expected: u64, keep_normals: bool) -> Builder {
+    let size: u64 = 64
+    while size < expected { size *= 2 }
+    Builder { slots: Vec.filled(size, NONE), positions: Vec.with_capacity(expected / 2), tri_slots: Vec.filled(size, NONE), tris: Vec.with_capacity(expected * 3), normals: [], keep_normals }
+}
+
+@inline(always)
+priv fn bits(x: f32) -> u64 { if x == 0.0 { 0 } else { x.to_bits().to_u64() } }
+
+@inline(always)
+priv fn mix(a: u64, b: u64, c: u64) -> u64 {
+    let h = (a << 32 | b).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let k = (h ^ (h >> 29) ^ c).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    k ^ (k >> 32)
+}
+
+priv fn vertex(mut b: Builder, p: math.Vec3) -> u32 {
+    // What is not a number equals nothing, not even itself, so it never goes into the table.
+    if p.x.is_nan() || p.y.is_nan() || p.z.is_nan() {
+        b.positions.push(p)
+        return (b.positions.len() - 1).to_u32()
+    }
+    let mask = b.slots.len() - 1
+    let at = mix(bits(p.x), bits(p.y), bits(p.z)) & mask
+    loop {
+        let i = b.slots[at]
+        if i == NONE { break }
+        let q = b.positions[i.to_u64()]
+        if q.x == p.x && q.y == p.y && q.z == p.z { return i }
+        at = (at + 1) & mask
+    }
+    let n = b.positions.len().to_u32()
+    b.positions.push(p)
+    b.slots[at] = n
+    b.numbered += 1
+    if b.numbered * 2 > b.slots.len() { grow_vertices(mut b) }
+    n
+}
+
+@cold
+priv fn grow_vertices(mut b: Builder) {
+    let size = b.slots.len() * 2
+    b.slots = Vec.filled(size, NONE)
+    for i in 0..b.positions.len() {
+        let p = b.positions[i]
+        if p.x.is_nan() || p.y.is_nan() || p.z.is_nan() { continue }
+        let at = mix(bits(p.x), bits(p.y), bits(p.z)) & (size - 1)
+        while b.slots[at] != NONE { at = (at + 1) & (size - 1) }
+        b.slots[at] = i.to_u32()
+    }
+}
+
+/// Two triangles are the same when they have the same corners, in any order.
+priv fn new_triangle(mut b: Builder, v0: u32, v1: u32, v2: u32) -> bool {
+    let mask = b.tri_slots.len() - 1
+    let (x, y, z) = sorted(v0, v1, v2)
+    let at = mix(x.to_u64(), y.to_u64(), z.to_u64()) & mask
+    loop {
+        let i = b.tri_slots[at]
+        if i == NONE { break }
+        let k = i.to_u64() * 3
+        let (p, q, r) = sorted(b.tris[k], b.tris[k + 1], b.tris[k + 2])
+        if p == x && q == y && r == z { return false }
+        at = (at + 1) & mask
+    }
+    let n = b.tris.len() / 3
+    b.tri_slots[at] = n.to_u32()
+    b.tris.push(v0)
+    b.tris.push(v1)
+    b.tris.push(v2)
+    if (n + 1) * 2 > b.tri_slots.len() { grow_triangles(mut b) }
+    true
+}
+
+@cold
+priv fn grow_triangles(mut b: Builder) {
+    let size = b.tri_slots.len() * 2
+    b.tri_slots = Vec.filled(size, NONE)
+    for i in 0..b.tris.len() / 3 {
+        let (x, y, z) = sorted(b.tris[i * 3], b.tris[i * 3 + 1], b.tris[i * 3 + 2])
+        let at = mix(x.to_u64(), y.to_u64(), z.to_u64()) & (size - 1)
+        while b.tri_slots[at] != NONE { at = (at + 1) & (size - 1) }
+        b.tri_slots[at] = i.to_u32()
+    }
+}
+
+@inline(always)
+priv fn sorted(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    let lo = std.num.min(a, std.num.min(b, c))
+    let hi = std.num.max(a, std.num.max(b, c))
+    (lo, a ^ b ^ c ^ lo ^ hi, hi)
+}
+
+priv fn add(mut b: Builder, t: Triangle) {
+    let v0 = vertex(mut b, t.a)
+    let v1 = vertex(mut b, t.b)
+    let v2 = vertex(mut b, t.c)
+    if v0 == v1 || v0 == v2 || v1 == v2 {
+        b.degenerate += 1
+        return
+    }
+    if !new_triangle(mut b, v0, v1, v2) {
+        b.repeated += 1
+        return
+    }
+    if b.keep_normals { for _ in 0..3 { b.normals.push(t.normal) } }
+}
+
+/// Reads STL, binary or text. Which one it is follows from the size, as in Blender, because binary files
+/// may start with "solid" too. `name` names the object.
+pub fn parse(d: [u8], name: str, o: Import) -> formats.Scene fails { formats.Bad } {
+    if d.len() < HEADER + 4 { fail formats.bad("STL", d.len(), "${d.len()} bytes are too few for an STL file") }
+    let count = le32(d, HEADER).to_u64()
+    let binary = d.len() == HEADER + 4 + STRIDE * count
+    if binary && count * 3 > 2_147_483_647 { fail formats.bad("STL", HEADER, "$count triangles are too many for one mesh") }
+    let b = builder(if binary { count } else { 1024 }, o.facet_normals)
+    if binary {
+        for i in 0..count { add(mut b, triangle(d, HEADER + 4 + i * STRIDE)) }
+    } else {
+        text_triangles(d, mut b)
+        if b.positions.is_empty() && !starts_solid(d) {
+            fail formats.bad("STL", HEADER, "neither text nor binary: the header counts $count triangles, which take ${HEADER + 4 + STRIDE * count} bytes, and the file has ${d.len()}")
+        }
+    }
+    finish(move b, name, o)
+}
+
+@inline(always)
+priv fn le32(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24 }
+
+@inline(always)
+priv fn vec_at(d: [u8], at: u64) -> math.Vec3 {
+    math.Vec3 { x: std.f32.from_bits(le32(d, at)), y: std.f32.from_bits(le32(d, at + 4)), z: std.f32.from_bits(le32(d, at + 8)) }
+}
+
+@inline(always)
+priv fn triangle(d: [u8], at: u64) -> Triangle {
+    let t: [u8] = d[at..at + 50]
+    Triangle { normal: vec_at(t, 0), a: vec_at(t, 12), b: vec_at(t, 24), c: vec_at(t, 36) }
+}
+
+priv fn starts_solid(d: [u8]) -> bool {
+    let at = formats.skip_space(d, 0, d.len())
+    d.len() >= at + 5 && d[at..at + 5] == b"solid"
+}
+
+/// Where a word that ends in white space stops, when the text at `from` starts with it.
+priv fn token(d: [u8], from: u64, word: str) -> Option<u64> {
+    let at = formats.skip_space(d, from, d.len())
+    let n = word.len()
+    if d.len() - at < n + 1 || d[at + n] > ' ' { return .None }
+    for i in 0..n { if d[at + i] != word.byte(i) { return .None } }
+    .Some(at + n + 1)
+}
+
+priv fn three(d: [u8], from: u64) -> (math.Vec3, u64) {
+    let x = formats.parse_f32(d, from, d.len(), 0.0)
+    let y = formats.parse_f32(d, x.next, d.len(), 0.0)
+    let z = formats.parse_f32(d, y.next, d.len(), 0.0)
+    (math.Vec3 { x: x.value, y: y.value, z: z.value }, z.next)
+}
+
+priv fn text_triangles(d: [u8], mut b: Builder) {
+    let t = Triangle { normal: math.Vec3.ZERO, a: math.Vec3.ZERO, b: math.Vec3.ZERO, c: math.Vec3.ZERO }
+    let at = std.bytes.find_byte(d, 0, d.len(), '\n')
+    while at < d.len() {
+        if token(d, at, "vertex") is .Some(p) {
+            let (a, q) = three(d, p)
+            t.a = a
+            at = q
+            if token(d, at, "vertex") is .Some(r) {
+                let (v, w) = three(d, r)
+                t.b = v
+                at = w
+            }
+            if token(d, at, "vertex") is .Some(r) {
+                let (v, w) = three(d, r)
+                t.c = v
+                at = w
+            }
+            add(mut b, t)
+        } else if token(d, at, "facet") is .Some(p) {
+            let (n, q) = three(d, formats.skip_space(d, formats.skip_word(d, p, d.len()), d.len()))
+            t.normal = n
+            at = q
+        } else { at = formats.skip_word(d, formats.skip_space(d, at, d.len()), d.len()) }
+    }
+}
+
+priv fn finish(move b: Builder, name: str, o: Import) -> formats.Scene {
+    let out = formats.Scene.new()
+    if b.degenerate > 0 { out.warnings.push("left out ${b.degenerate} triangles without area") }
+    if b.repeated > 0 { out.warnings.push("left out ${b.repeated} repeated triangles") }
+    let m = formats.Mesh.new(name)
+    let count = b.tris.len() / 3
+    m.positions = std.mem.take(mut b.positions)
+    m.corner_verts = std.mem.take(mut b.tris)
+    if count > 0 {
+        m.face_offsets = [(i * 3).to_u32() for i in 0..count + 1]
+        m.sharp_faces = Vec.filled(count, true)
+    }
+    if o.facet_normals && count > 0 {
+        let list: Vec<math.Vec3> = Vec.with_capacity(count * 3)
+        for n in b.normals { list.push(formats.unit(n)) }
+        for f in 0..count {
+            if list[f * 3] == math.Vec3.ZERO {
+                let own = formats.face_normal(m.positions, m.corner_verts.view_of()[f * 3..f * 3 + 3])
+                for k in 0..3 { list[f * 3 + k] = own }
+            }
+        }
+        m.corner_normals = move list
+    }
+    if o.validate { let _ = m.validate() } else { m.calc_edges() }
+    out.meshes.push(move m)
+    let n = formats.Node { name: if name.is_empty() { "Untitled" } else { name.clone() }, data: .Mesh(0) }
+    let turn = formats.from_file_axes(o.forward, o.up)
+    let s = o.scale / o.scene_unit
+    n.set_matrix(math.Mat4.from_mat3(math.Mat3.from_cols(formats.vscale(turn.x_axis, s), formats.vscale(turn.y_axis, s), formats.vscale(turn.z_axis, s))))
+    out.nodes.push(move n)
+    out
+}
+
+pub fn read(path: str, o: Import) -> formats.Scene needs { std.sys.Fs } fails { std.sys.IoError, formats.Bad } {
+    let name = formats.stem(formats.base_name(path))
+    formats.with_file<formats.Scene, formats.Bad>(path) { d => parse(d, name, o)? }?
+}
+
+/// Faces of one object that are written together.
+@derive(Copy)
+struct Piece { node: u64, mesh: u64, from: u64, to: u64 }
+
+priv fn picked(s: formats.Scene, o: Export, node: u64) -> Option<u64> {
+    if !s.nodes[node].visible || (o.selected_only && !s.nodes[node].selected) { return .None }
+    let .Mesh(m) = s.nodes[node].data else { return .None }
+    if m.to_u64() < s.meshes.len() { .Some(m.to_u64()) } else { .None }
+}
+
+priv fn plan(s: formats.Scene, o: Export, only: Option<u64>) -> (Vec<u8>, Vec<Piece>) fails { formats.Bad } {
+    let total: u64 = 0
+    let pieces: Vec<Piece> = []
+    for n in 0..s.nodes.len() {
+        if only is .Some(k) && k != n { continue }
+        let .Some(m) = picked(s, o, n) else { continue }
+        if s.meshes[m].first_fault() is .Some(why) { fail formats.bad("STL", n, "mesh ${s.meshes[m].name}: $why") }
+        let faces = s.meshes[m].face_count()
+        for f in 0..faces { total += s.meshes[m].face_size(f) - std.num.min(s.meshes[m].face_size(f), 2) }
+        let at: u64 = 0
+        while at < faces {
+            pieces.push(Piece { node: n, mesh: m, from: at, to: std.num.min(faces, at + 16_384) })
+            at += 16_384
+        }
+    }
+    if total > 0xffff_ffff { fail formats.bad("STL", 0, "$total triangles do not fit the format") }
+    let head: Vec<u8> = []
+    if o.text { head.push_str("solid \n") } else {
+        for _ in 0..HEADER { head.push_byte(0) }
+        head.push_u32_le(total.to_u32())
+    }
+    (head, pieces)
+}
+
+/// In-memory operator path, without requiring a worker pool.
+pub fn encode(s: formats.Scene, o: Export, only: Option<u64>) -> Vec<u8> fails { formats.Bad } {
+    let (out, pieces) = plan(s, o, only)?
+    let world = s.world()
+    let axes = formats.to_file_axes(o.forward, o.up)
+    for p in pieces { out.push_bytes(piece(s.meshes[p.mesh], p, formats.place(world[p.node], axes, 1.0), o)) }
+    if o.text { out.push_str("endsolid \n") }
+    out
+}
+
+/// Writes the triangles of the chosen nodes, all when `only` is none, until `sink` answers false.
+pub fn write(s: formats.Scene, o: Export, only: Option<u64>, sink: [u8] -> bool) needs { std.tasks.Tasks } fails { formats.Bad } {
+    let (head, pieces) = plan(s, o, only)?
+    if !sink(head) { return }
+    let world = s.world()
+    let axes = formats.to_file_axes(o.forward, o.up)
+    let wide = std.tasks.Tasks.width() * 4
+    let at: u64 = 0
+    while at < pieces.len() {
+        let some: Vec<Piece> = [pieces[i] for i in at..std.num.min(pieces.len(), at + wide)]
+        let parts = std.tasks.par_map_dynamic(some, 1) { p => piece(s.meshes[p.mesh], p, formats.place(world[p.node], axes, 1.0), o) }
+        for x in parts { if !sink(x) { return } }
+        at += wide
+    }
+    if o.text { let _ = sink("endsolid \n") }
+}
+
+priv fn piece(m: formats.Mesh, p: Piece, place: formats.Place, o: Export) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((p.to - p.from) * (if o.text { 400 } else { 100 }))
+    let scale = o.scale * o.scene_unit
+    let mirrored = formats.is_mirrored(place.turn)
+    let w = formats.Fill.new()
+    let tris: Vec<[u32; 3]> = []
+    for f in p.from..p.to {
+        tris.clear()
+        m.triangulate_face(f, mut w, mut tris)
+        for t in tris {
+            let v: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+            for i in 0..3 {
+                let k = if mirrored { 2 - i } else { i }
+                v[i] = formats.vscale(place.point(m.corner_position(t[k])), scale)
+            }
+            let n = formats.unit(formats.vcross(formats.vsub(v[0], v[1]), formats.vsub(v[1], v[2])))
+            if o.text { put_text(mut out, n, v) } else {
+                put_vec(mut out, n)
+                for x in v { put_vec(mut out, x) }
+                out.push_u16_le(0)
+            }
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn put_vec(mut out: Vec<u8>, v: math.Vec3) {
+    out.push_u32_le(v.x.to_bits())
+    out.push_u32_le(v.y.to_bits())
+    out.push_u32_le(v.z.to_bits())
+}
+
+priv fn put_line(mut out: Vec<u8>, word: str, v: math.Vec3) {
+    out.push_str(word)
+    formats.put_f32(mut out, v.x)
+    out.push_byte(' ')
+    formats.put_f32(mut out, v.y)
+    out.push_byte(' ')
+    formats.put_f32(mut out, v.z)
+    out.push_byte('\n')
+}
+
+priv fn put_text(mut out: Vec<u8>, n: math.Vec3, v: [math.Vec3; 3]) {
+    put_line(mut out, "facet normal ", n)
+    out.push_str(" outer loop\n")
+    for x in v { put_line(mut out, "  vertex ", x) }
+    out.push_str(" endloop\nendfacet\n")
+}
+
+/// The file an object goes to when each gets its own: `out.stl` and `Cube` make `outCube.stl`.
+pub fn batch_path(path: str, object: str) -> str {
+    let safe = ""
+    for i in 0..object.len() {
+        let c = object.byte(i)
+        if c < 0x80 && (c <= ' ' || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == 127) { safe.push("_") } else if c < 0x80 || object.is_char_boundary(i) {
+            let end = i + 1
+            while end < object.len() && !object.is_char_boundary(end) { end += 1 }
+            safe.push(object[i..end])
+        }
+    }
+    let folder = formats.folder_of(path)
+    let name = formats.base_name(path)
+    if std.text.lower(name).ends_with(".stl") { name = name[..name.len() - 4].clone() }
+    "$folder$name$safe.stl"
+}
+
+/// Writes one file, or with `batch` one for each object.
+pub fn save(s: formats.Scene, path: str, o: Export) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, formats.Bad } {
+    if !o.batch {
+        save_one(s, path, o, .None)?
+        return
+    }
+    for n in 0..s.nodes.len() { if picked(s, o, n) is .Some(_) { save_one(s, batch_path(path, s.nodes[n].name), o, .Some(n))? } }
+}
+
+priv fn save_one(s: formats.Scene, path: str, o: Export, only: Option<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, formats.Bad } {
+    let out = formats.create_file(path)?
+    write(s, o, only) { bytes => out.put(bytes) } catch { formats.Bad { format, at, why } => {
+        let _ = try out.finish()
+        fail formats.Bad { format, at, why }
+    } }
+    out.finish()?
+}

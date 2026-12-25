@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/kernel/integrator/surface_shader.h, kernel/film/light_passes.h (BsdfEval),
+// kernel/closure/bsdf.h (bsdf_widen_dD) (Apache-2.0, Blender Foundation).
+//
+// What the integrator asks of a shaded point: the sum of its lobes, one sampled direction, its transparency.
+
+namespace trace
+
+/// `alpha_is_almost_specular`
+pub const ALMOST_SPECULAR: f32 = 0.0000000002
+/// The pdf of going straight on: "some high number for MIS".
+const SURE: f32 = 1000000.0
+
+/// `BsdfEval`: a value, and the parts of it that go to the diffuse and glossy passes.
+@derive(Copy)
+struct Split3 { diffuse: math.Vec3, glossy: math.Vec3, sum: math.Vec3 }
+
+const NO_SPLIT: Split3 = Split3 {
+    diffuse: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, glossy: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, sum: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+}
+
+@inline(always)
+fn mul3(a: math.Vec3, b: math.Vec3) -> math.Vec3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+/// `bsdf_eval_accum`
+priv fn Split3.add(mut e: Split3, lobe: Lobe, wo: math.Vec3, value: math.Vec3) {
+    if lobe.class == LOBE_DIFFUSE { e.diffuse = e.diffuse.add(value) }
+    else if lobe.class == LOBE_GLOSSY || (lobe.class == LOBE_GLASS && lobe.n.dot(wo) > 0.0) { e.glossy = e.glossy.add(value) }
+    e.sum = e.sum.add(value)
+}
+
+/// `bsdf_eval_mul`
+fn Split3.times(e: Split3, by: math.Vec3) -> Split3 { Split3 { diffuse: mul3(e.diffuse, by), glossy: mul3(e.glossy, by), sum: mul3(e.sum, by) } }
+
+/// All lobes together for one direction. `roughness_sq` is their mean, by how likely each gives the direction.
+@derive(Copy)
+struct SurfaceEval { eval: Split3, pdf: f32, roughness_sq: f32, lcg: u32 }
+
+@derive(Copy)
+struct SurfaceSample { eval: Split3, pdf: f32, roughness_sq: f32, wo: math.Vec3, label: u32, origin: math.Vec3 = ZERO3 }
+
+const NO_SAMPLE: SurfaceSample = SurfaceSample { eval: NO_SPLIT, pdf: 0.0, roughness_sq: 0.0, wo: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, label: 0 }
+
+/// `surface_shader_eval`: runs the material. `most` is how many lobes are kept.
+pub fn Shading.evaluate<M: Materials>(mut s: Shading, k: Kernel, m: M, path: PathInfo, most: u64) {
+    s.lcg = Lcg.new(path.rng, 0xb4bc_3953)
+    s.lobes.clear()
+    s.aovs.clear()
+    s.max_lobes = most
+    s.emission = ZERO3
+    s.transparent = ZERO3
+    Materials.surface(m, k, mut s, path)
+}
+
+/// `_surface_shader_exclude`: a light that does not reach this kind of lobe.
+priv fn excluded(class: u32, light: u32) -> bool {
+    if light & SHADER_EXCLUDE_ANY == 0 { return false }
+    let both = SHADER_EXCLUDE_TRANSMIT | SHADER_EXCLUDE_GLOSSY
+    (light & SHADER_EXCLUDE_DIFFUSE != 0 && class == LOBE_DIFFUSE) || (light & SHADER_EXCLUDE_GLOSSY != 0 && class == LOBE_GLOSSY)
+        || (light & SHADER_EXCLUDE_TRANSMIT != 0 && class == LOBE_TRANSMISSION) || (light & both == both && class == LOBE_GLASS)
+}
+
+/// `bump_shadowing_term`: hides light that a bent normal lets in from behind the surface.
+priv fn Shading.bump_shadowing(s: Shading, lobe: Lobe, wo: math.Vec3, evaluating: bool) -> f32 {
+    if s.kind & PRIM_CURVE != 0 { return 1.0 }
+    if lobe.n.x == s.n.x && lobe.n.y == s.n.y && lobe.n.z == s.n.z { return 1.0 }
+    let a = s.n.dot(wo)
+    let b = s.n.dot(lobe.n)
+    let diffuse = lobe.class == LOBE_DIFFUSE
+    if a * b * lobe.n.dot(wo) < 0.0 && (evaluating || diffuse) { return 0.0 }
+    if !diffuse || s.shader_flag & SD_BUMP_CORRECTION == 0 { return 1.0 }
+    let cos_i = a.abs()
+    let cos_d = b.abs()
+    if cos_d >= 1.0 || cos_i >= 1.0 { return 1.0 }
+    if cos_i < 0.000001 { return 0.0 }
+    let alpha2 = saturate(0.125 * (1.0 / sqr(cos_d) - 1.0))
+    1.0 / (1.0 + 0.5 * ((1.0 + alpha2 * fmax(1.0 / sqr(cos_i) - 1.0, 0.0)).sqrt() - 1.0))
+}
+
+/// `shift_cos_in`: the shadow terminator's shading offset (from Appleseed, MIT).
+priv fn Shading.terminator(s: Shading, k: Kernel, cos: f32) -> f32 {
+    if s.object == NONE { return 1.0 }
+    let f = k.object(s.object).shading_offset
+    if !(f > 1.0) { return 1.0 }
+    let c = fmin(cos, 1.0)
+    fmax((fast_acos(c) * f).cos(), 0.0) / c
+}
+
+/// `_surface_shader_bsdf_eval_mis`: adds every lobe but `skip` to what was sampled.
+priv fn Shading.add_lobes<M: Materials>(s: Shading, k: Kernel, m: M, wo: math.Vec3, skip: u64, light: u32, mut e: SurfaceEval, first_weight: f32) {
+    let sum = e.pdf
+    let weights = first_weight
+    let rough = e.roughness_sq
+    for i in 0..s.lobes.len() {
+        if i == skip { continue }
+        let lobe: view Lobe = s.lobes[i]
+        if lobe.class & LOBE_SURFACE == 0 { continue }
+        weights += lobe.sample_weight
+        if lobe.class & (LOBE_TRANSPARENT | LOBE_PORTAL | LOBE_SUBSURFACE) != 0 { continue }
+        let bump = s.bump_shadowing(lobe, wo, true)
+        if bump == 0.0 { continue }
+        let r = Materials.eval(m, k, s, lobe, wo, mut e.lcg)
+        if r.pdf != 0.0 {
+            let cos = wo.dot(lobe.n)
+            r.eval = r.eval.scale(bump * (if cos >= 0.0 { s.terminator(k, cos) } else { 1.0 }))
+            if !excluded(lobe.class, light) { e.eval.add(lobe, wo, mul3(r.eval, lobe.weight)) }
+            let w = r.pdf * lobe.sample_weight
+            sum += w
+            rough += w * Materials.roughness_squared(m, lobe)
+        }
+    }
+    e.roughness_sq = if sum > 0.0 { rough / sum } else { 0.0 }
+    e.pdf = if weights > 0.0 { sum / weights } else { 0.0 }
+}
+
+/// `surface_shader_bsdf_eval`: `light` is the shader of the light, which may skip some lobes.
+fn Shading.eval_all<M: Materials>(s: Shading, k: Kernel, m: M, wo: math.Vec3, light: u32) -> SurfaceEval {
+    let e = SurfaceEval { eval: NO_SPLIT, pdf: 0.0, roughness_sq: 0.0, lcg: s.lcg.state }
+    s.add_lobes(k, m, wo, 0xffff_ffff_ffff_ffff, light, mut e, 0.0)
+    if light & SHADER_USE_MIS == 0 { e.pdf = 0.0 }
+    e
+}
+
+/// `surface_shader_bsdf_bssrdf_pick`
+fn Shading.pick_lobe(s: Shading, mut r: f32) -> u64 {
+    if s.lobes.len() < 2 { return 0 }
+    let sum: f32 = 0.0
+    for l in s.lobes { if l.class & LOBE_SURFACE != 0 { sum += l.sample_weight } }
+    let at = r * sum
+    let before: f32 = 0.0
+    for i in 0..s.lobes.len() {
+        let l: view Lobe = s.lobes[i]
+        if l.class & LOBE_SURFACE == 0 { continue }
+        let next = before + l.sample_weight
+        if at < next {
+            r = (at - before) / l.sample_weight
+            return i
+        }
+        before = next
+    }
+    0
+}
+
+/// `surface_shader_bsdf_sample_closure` on lobe `at`, with what `pick_lobe` left of the random numbers.
+fn Shading.sample_one<M: Materials>(s: Shading, k: Kernel, m: M, at: u64, rand: math.Vec3) -> SurfaceSample {
+    let lobe: view Lobe = s.lobes[at]
+    if lobe.class & LOBE_BSDF == 0 { return NO_SAMPLE }
+    if lobe.class == LOBE_PORTAL {
+        let total = 0.0f32
+        for l in s.lobes { if l.class & LOBE_SURFACE != 0 { total += l.sample_weight } }
+        if total <= 0.0 { return NO_SAMPLE }
+        return SurfaceSample {
+            eval: Split3 { sum: lobe.weight, diffuse: ZERO3, glossy: ZERO3 }, pdf: lobe.sample_weight / total, roughness_sq: 0.0,
+            label: LABEL_TRANSMIT | LABEL_PORTAL, origin: v3(lobe.data[0], lobe.data[1], lobe.data[2]),
+            wo: v3(lobe.data[3], lobe.data[4], lobe.data[5]),
+        }
+    }
+    let lcg = s.lcg.state
+    let d = if lobe.class == LOBE_TRANSPARENT {
+        LobeSample { label: LABEL_TRANSMIT | LABEL_TRANSPARENT, wo: s.wi.neg(), eval: v3(SURE, SURE, SURE), pdf: SURE }
+    } else { Materials.sample(m, k, s, lobe, rand, mut lcg) }
+    if d.pdf == 0.0 { return NO_SAMPLE }
+    let rough = if lobe.class == LOBE_TRANSPARENT { 0.0 } else { Materials.roughness_squared(m, lobe) }
+    if d.label & LABEL_TRANSMIT != 0 {
+        if k.world.transparent_glass is .Some(limit) && d.label & LABEL_DIFFUSE == 0 && rough <= sqr(sqr(limit)) { d.label |= LABEL_TRANSMIT_TRANSPARENT }
+    } else { d.eval = d.eval.scale(s.terminator(k, d.wo.dot(lobe.n)) * s.bump_shadowing(lobe, d.wo, false)) }
+    let e = SurfaceEval { eval: NO_SPLIT, pdf: d.pdf, roughness_sq: rough, lcg }
+    e.eval.add(lobe, d.wo, mul3(d.eval, lobe.weight))
+    if s.lobes.len() > 1 {
+        let w = d.pdf * lobe.sample_weight
+        e.pdf = w
+        e.roughness_sq = w * rough
+        s.add_lobes(k, m, d.wo, at, 0, mut e, lobe.sample_weight)
+    }
+    SurfaceSample { eval: e.eval, pdf: e.pdf, roughness_sq: e.roughness_sq, wo: d.wo, label: d.label }
+}
+
+/// `surface_shader_prepare_closures`: Filter Glossy.
+fn Shading.blur_lobes<M: Materials>(mut s: Shading, k: Kernel, m: M, min_ray_pdf: f32) {
+    let filter = k.settings.filter_glossy
+    if filter == 0.0 { return }
+    let blur_pdf = 1.0 / filter * min_ray_pdf
+    if !(blur_pdf < 1.0) { return }
+    let roughness = (1.0 - blur_pdf).sqrt() * 0.5
+    for i in 0..s.lobes.len() { if s.lobes[i].class & LOBE_BSDF & ~(LOBE_TRANSPARENT | LOBE_PORTAL) != 0 { Materials.blur(m, mut s.lobes[i], roughness) } }
+    if roughness * roughness > ALMOST_SPECULAR { s.flag |= SR_BSDF_HAS_EVAL }
+}
+
+/// `surface_shader_transparency`
+fn Shading.transparency(s: Shading) -> math.Vec3 {
+    if s.shader_flag & SD_ONLY_VOLUME != 0 { ONE3 } else if s.flag & (SR_TRANSPARENT | SR_PORTAL) != 0 { s.transparent } else { ZERO3 }
+}
+
+/// `surface_shader_alpha`
+fn Shading.opacity(s: Shading) -> math.Vec3 { saturate3(ONE3.sub(s.transparency())) }
+
+/// `surface_shader_emission`
+fn Shading.emitted(s: Shading) -> math.Vec3 { if s.flag & SR_EMISSION != 0 && s.ng.dot(s.wi) != 0.0 { s.emission } else { ZERO3 } }
+
+/// The colour of the lobes in `classes`: `surface_shader_diffuse`, `_glossy` and `_transmission`.
+fn Shading.color_of<M: Materials>(s: Shading, k: Kernel, m: M, classes: u32, reflection: bool, transmission: bool) -> math.Vec3 {
+    let sum = ZERO3
+    for l in s.lobes { if l.class & classes != 0 { sum = sum.add(Materials.albedo(m, k, s, l, reflection, transmission)) } }
+    sum
+}
+
+priv fn Shading.normal_or(s: Shading, n: math.Vec3) -> math.Vec3 { if is_zero3(n) { s.n } else { normalize(n) } }
+
+/// `surface_shader_average_normal`
+fn Shading.mean_normal(s: Shading) -> math.Vec3 {
+    let n = ZERO3
+    for l in s.lobes { if l.class & LOBE_SURFACE != 0 { n = madd(n, l.n, average3(l.weight).abs()) } }
+    s.normal_or(n)
+}
+
+/// `surface_shader_average_roughness`
+fn Shading.mean_roughness<M: Materials>(s: Shading, m: M) -> f32 {
+    let sum: f32 = 0.0
+    let weights: f32 = 0.0
+    for l in s.lobes {
+        if l.class & LOBE_BSDF == 0 { continue }
+        let r = if l.class & (LOBE_TRANSPARENT | LOBE_PORTAL) != 0 { 0.0 } else { Materials.roughness_pass(m, l) }
+        if r < 0.0 { continue }
+        let w = average3(l.weight).abs()
+        sum += w * r.sqrt().sqrt()
+        weights += w
+    }
+    if weights > 0.0 { sum / weights } else { 1.0 }
+}
+
+@derive(Copy)
+struct Occlusion { weight: math.Vec3, n: math.Vec3 }
+
+/// `surface_shader_ao`
+fn Shading.occlusion(s: Shading, factor: f32) -> Occlusion {
+    let sum = ZERO3
+    let n = ZERO3
+    for l in s.lobes {
+        if l.class != LOBE_DIFFUSE { continue }
+        sum = madd(sum, l.weight, factor)
+        n = madd(n, l.n, average3(l.weight).abs())
+    }
+    Occlusion { weight: sum, n: s.normal_or(n) }
+}
+
+/// `surface_shader_apply_holdout`: how much of the picture is cut away here.
+fn Shading.holdout(mut s: Shading) -> math.Vec3 {
+    if s.object_flag & OB_HOLDOUT == 0 {
+        let sum = ZERO3
+        for l in s.lobes { if l.class == LOBE_HOLDOUT { sum = sum.add(l.weight) } }
+        return sum
+    }
+    if s.flag & SR_TRANSPARENT == 0 || s.shader_flag & SD_ONLY_VOLUME != 0 { return ONE3 }
+    for i in 0..s.lobes.len() { if s.lobes[i].class != LOBE_TRANSPARENT { s.lobes[i].class = LOBE_NONE } }
+    s.flag &= ~SR_CLOSURES | SR_TRANSPARENT | SR_BSDF
+    ONE3.sub(s.transparent)
+}
+
+/// `bsdf_widen_dD`: a rough bounce makes the ray wider, for texture filtering.
+fn Kernel.widen(k: Kernel, dd: f32, roughness_sq: f32) -> f32 {
+    if !(roughness_sq > 0.0) { return dd }
+    fmax(dd, fmin(1.0, k.settings.filter_glossy) * roughness_sq.sqrt())
+}

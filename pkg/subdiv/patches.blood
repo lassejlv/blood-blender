@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2018 DreamWorks Animation LLC. Ported from OpenSubdiv 3.7.0 under the Tomorrow Open
+// Source Technology License 1.0 (see NOTICE.md): opensubdiv/far/patchTableFactory.cpp,
+// patchBuilder.{h,cpp}, patchParam.h, patchBasis.cpp, and Blender's copy of the patch map,
+// intern/opensubdiv/internal/evaluator/patch_map.{h,cc}.
+
+/// Bicubic patches that describe the limit surface, and the evaluation of points on them.
+namespace subdiv
+
+/// The part of a face that a patch covers.
+@derive(Copy)
+pub struct Patch {
+    /// Ptex face: one per coarse quad, one per corner of any other face.
+    face: i32,
+    u: u16,
+    v: u16,
+    /// Splits between the ptex face and the patch.
+    depth: u8,
+    /// Whether the ptex face is itself a corner of a coarse face.
+    corner: bool,
+}
+
+/// The control points of every patch in the vertex topology or in one channel.
+pub struct PatchPoints {
+    kind: Vec<PatchKind> = [],
+    /// Edges of a regular patch without points beyond them, one bit each.
+    boundary: Vec<u8> = [],
+    first: Vec<u32> = [],
+    points: Vec<i32> = [],
+}
+
+@derive(Copy, Eq)
+pub enum PatchKind {
+    /// 4 points, bilinear.
+    Linear,
+    /// 16 points of a uniform bicubic B-spline.
+    Regular,
+    /// 20 points of a Gregory patch.
+    Gregory,
+}
+
+/// Patches of a refined mesh, with a quadtree per ptex face to find them.
+pub struct PatchTable {
+    patches: Vec<Patch> = [],
+    verts: PatchPoints = PatchPoints {},
+    fvar: Vec<PatchPoints> = [],
+    /// Four children per node: 0 for none, a node above zero, or a patch as `-1 - patch`. The first
+    /// nodes are the roots, one per ptex face.
+    tree: Vec<i32> = [],
+    /// Cells along a ptex face at the depth of the deepest patch.
+    finest: u64 = 1,
+}
+
+/// All levels of a mesh, refined for limit evaluation.
+pub struct Refiner {
+    levels: Vec<Level> = [],
+    steps: Vec<Refinement> = [],
+    /// Coarse faces + 1.
+    ptex_offsets: Vec<i32> = [],
+    irregular: bool = false,
+}
+
+const FEATURES: u16 = 0x8003 // V_NON_MANIFOLD | V_XORDINARY | V_INF_IRREGULAR
+const SEAM: u8 = 7 // E_NON_MANIFOLD | E_BOUNDARY | E_INF_SHARP
+
+/// Faces around a vertex between two seams. `faces` is 0 where the whole ring counts.
+@derive(Copy)
+pub struct CornerSpan {
+    faces: u64 = 0,
+    start: u64 = 0,
+    patch_face: u64 = 0,
+    periodic: bool = false,
+    sharp: bool = false,
+}
+
+priv fn edge_is_seam(l: Level, channel: i32, e: u64) -> bool {
+    let tag = l.edge_tags[e]
+    if channel >= 0 { tag = combine_etag(l.fvar[channel.to_u64()].edge_tags[e], tag) }
+    tag & SEAM != 0
+}
+
+/// The span around a corner of face `f`, following the ring where the vertex is manifold and
+/// stepping from face to face otherwise.
+priv fn corner_span(l: Level, f: u64, corner: u64, channel: i32) -> CornerSpan {
+    let start = l.face_start(f)
+    let v = l.face_verts[start + corner].to_u64()
+    let lead = l.face_edges[start + corner]
+    let s = CornerSpan { faces: 1 }
+    if !has(l.vert_tags[v], V_NON_MANIFOLD) {
+        let edges = l.edges_of_vert(v)
+        let n = edges.len()
+        let first = index_in(edges, lead)
+        let last = (first + 1) % n
+        let at = first
+        while !edge_is_seam(l, channel, edges[at].to_u64()) {
+            s.faces += 1
+            s.patch_face += 1
+            at = (at + n - 1) % n
+            if at == last { break }
+        }
+        let back = last
+        if back != at {
+            while !edge_is_seam(l, channel, edges[back].to_u64()) {
+                s.faces += 1
+                back = (back + 1) % n
+                if back == first { break }
+            }
+        }
+        s.start = at
+        return s
+    }
+    let trail = l.face_edges[start + (corner + l.face_size(f) - 1) % l.face_size(f)]
+    let face = f.to_i32()
+    let place = corner
+    let edge = lead
+    while !edge_is_seam(l, channel, edge.to_u64()) {
+        s.faces += 1
+        s.patch_face += 1
+        face = other_face(l, edge, face)
+        let around = l.edges_of_face(face.to_u64())
+        place = (index_in(around, edge) + 1) % around.len()
+        edge = around[place]
+        if edge == trail { s.periodic = !edge_is_seam(l, channel, edge.to_u64()); break }
+    }
+    let first_face = face
+    if trail != edge {
+        face = f.to_i32()
+        edge = trail
+        while !edge_is_seam(l, channel, edge.to_u64()) {
+            s.faces += 1
+            face = other_face(l, edge, face)
+            let around = l.edges_of_face(face.to_u64())
+            edge = around[(index_in(around, edge) + around.len() - 1) % around.len()]
+            if edge == lead { s.periodic = !edge_is_seam(l, channel, edge.to_u64()); break }
+        }
+    }
+    let faces = l.faces_of_vert(v)
+    let places = l.vert_in_faces(v)
+    for i in 0..faces.len() { if faces[i] == first_face && places[i].to_u64() == place { s.start = i; break } }
+    s
+}
+
+@inline(always)
+priv fn other_face(l: Level, edge: i32, face: i32) -> i32 {
+    let pair = l.faces_of_edge(edge.to_u64())
+    if pair[0] == face { pair[1] } else { pair[0] }
+}
+
+/// Whether a B-spline patch is exact for a face.
+priv fn Refiner.is_regular(r: Refiner, level: u64, f: u64, channel: i32) -> bool {
+    let l = r.levels[level]
+    let tags = l.face_vtags(f, channel)
+    let all = tags[0] | tags[1] | tags[2] | tags[3]
+    if !has(all, V_INF_SHARP | V_INF_SHARP_EDGES) { return !has(all, V_XORDINARY) }
+    if !has(all, FEATURES) { return true }
+    if level > bit(has(all, V_XORDINARY) && r.irregular) {
+        let look = has(all, V_NON_MANIFOLD) || (has(all, V_XORDINARY) && has(all, V_BOUNDARY))
+            || (has(all, V_INF_IRREGULAR) && has(all, V_INF_SHARP_EDGES))
+        if !look { return !has(all, V_INF_IRREGULAR) }
+    }
+    for i in 0..4u64 {
+        let t = tags[i]
+        if !has(t, FEATURES) { continue }
+        if has(t, V_NON_MANIFOLD) {
+            if corner_span(l, f, i, channel).faces != (if has(t, V_INF_SHARP) { 1 } else { 2 }) { return false }
+            continue
+        }
+        if has(t, V_XORDINARY) {
+            if !has(t, V_INF_SHARP_EDGES) { return false }
+            if has(t, V_BOUNDARY) && !has(t, V_INF_SHARP) {
+                // A smooth corner of one face is close enough to a sharp one.
+                let edges = l.face_etags(f, channel)
+                if has8(edges[i], E_BOUNDARY) && has8(edges[(i + 3) & 3], E_BOUNDARY) { continue }
+            }
+        }
+        if has(t, V_INF_IRREGULAR) {
+            if !has(t, V_INF_SHARP_EDGES) { return false }
+            let crease = has(t, V_INF_SHARP_CREASE)
+            if crease && has(t, V_BOUNDARY) { return false }
+            if corner_span(l, f, i, channel).faces != (if crease { 2 } else { 1 }) { return false }
+        }
+    }
+    true
+}
+
+priv fn regular_boundary(l: Level, f: u64, channel: i32) -> u8 {
+    let tags = l.face_vtags(f, channel)
+    if !has(tags[0] | tags[1] | tags[2] | tags[3], V_INF_SHARP_EDGES) { return 0 }
+    let edges = l.face_etags(f, channel)
+    let out: u8 = 0
+    for i in 0..4u8 { if edges[i.to_u64()] & SEAM != 0 { out |= 1u8 << i } }
+    out
+}
+
+priv fn irregular_spans(l: Level, f: u64, channel: i32) -> [CornerSpan; 4] {
+    let tags = l.face_vtags(f, channel)
+    let out: [CornerSpan; 4] = [CornerSpan {}; 4]
+    for i in 0..4u64 {
+        let t = tags[i]
+        let non_manifold = has(t, V_NON_MANIFOLD)
+        let v = l.face_verts[l.face_start(f) + i].to_u64()
+        let mismatch = false
+        if channel >= 0 {
+            let c = channel.to_u64()
+            mismatch = l.fvar[c].value_tags[l.fvar[c].tag_index(l.depth, v, l.fvar[c].face_values[l.face_start(f) + i])] & FV_MISMATCH != 0
+        }
+        let split = has(t, V_INF_SHARP_EDGES) && rule_of(t) != RULE_DART
+        let s = if split || mismatch || non_manifold { corner_span(l, f, i, channel) } else { CornerSpan {} }
+        s.sharp = if has(t, V_CORNER) {
+            !mismatch || s.faces == 1 || non_manifold
+        } else if non_manifold {
+            has(t, V_INF_SHARP)
+        } else if split {
+            !has(t, V_INF_SHARP_CREASE)
+        } else {
+            has(t, V_INF_SHARP)
+        }
+        if !s.sharp && has(t, V_XORDINARY) && has(t, V_BOUNDARY) && !has(t, V_INF_SHARP | V_NON_MANIFOLD) {
+            s.sharp = (if s.faces > 0 { s.faces } else { l.faces_of_vert(v).len() }) == 1
+        }
+        out[i] = s
+    }
+    out
+}
+
+@inline(always)
+priv fn corner_point(l: Level, channel: i32, f: u64, corner: u64) -> i32 {
+    let at = l.face_offsets[f].to_u64() + corner
+    if channel < 0 { l.face_verts[at] } else { l.fvar[channel.to_u64()].face_values[at] }
+}
+
+/// The 16 points of a regular patch, row by row. Those beyond a boundary repeat one of the face;
+/// their weights are folded into the others.
+priv fn regular_points(l: Level, f: u64, mask: u8, channel: i32) -> [i32; 16] {
+    let out: [i32; 16] = [corner_point(l, channel, f, 0); 16]
+    for i in 0..4u8 {
+        let at = i.to_u64()
+        let slots = CORNER_SLOTS[at]
+        out[slots[0]] = corner_point(l, channel, f, at)
+        let v = l.face_verts[l.face_start(f) + at].to_u64()
+        let faces = l.faces_of_vert(v)
+        let places = l.vert_in_faces(v)
+        let here = index_in(faces, f.to_i32())
+        let leading = mask >> i & 1 != 0
+        let trailing = mask >> ((i + 3) & 3) & 1 != 0
+        if !leading && !trailing {
+            let k = (here + 2) & 3
+            let g = faces[k].to_u64()
+            let p = places[k].to_u64()
+            out[slots[1]] = corner_point(l, channel, g, (p + 1) & 3)
+            out[slots[2]] = corner_point(l, channel, g, (p + 2) & 3)
+            out[slots[3]] = corner_point(l, channel, g, (p + 3) & 3)
+        } else if leading && !trailing {
+            let (g, p) = next_face(l, v, here)
+            out[slots[1]] = corner_point(l, channel, g, (p + 3) & 3)
+        } else if trailing && !leading {
+            let (g, p) = prev_face(l, v, here)
+            out[slots[3]] = corner_point(l, channel, g, (p + 1) & 3)
+        }
+    }
+    out
+}
+
+const CORNER_SLOTS: [[u64; 4]; 4] = [[5, 4, 0, 1], [6, 2, 3, 7], [10, 11, 15, 14], [9, 13, 12, 8]]
+
+/// The next face counter-clockwise around a vertex, and which corner of it the vertex is.
+priv fn next_face(l: Level, v: u64, at: u64) -> (u64, u64) {
+    let faces = l.faces_of_vert(v)
+    let places = l.vert_in_faces(v)
+    if !has(l.vert_tags[v], V_NON_MANIFOLD) {
+        let k = if at + 1 < faces.len() { at + 1 } else { 0 }
+        return (faces[k].to_u64(), places[k].to_u64())
+    }
+    let edges = l.edges_of_face(faces[at].to_u64())
+    let edge = edges[(places[at].to_u64() + edges.len() - 1) % edges.len()]
+    let g = other_face(l, edge, faces[at]).to_u64()
+    (g, index_in(l.edges_of_face(g), edge))
+}
+
+priv fn prev_face(l: Level, v: u64, at: u64) -> (u64, u64) {
+    let faces = l.faces_of_vert(v)
+    let places = l.vert_in_faces(v)
+    if !has(l.vert_tags[v], V_NON_MANIFOLD) {
+        let k = (if at > 0 { at } else { faces.len() }) - 1
+        return (faces[k].to_u64(), places[k].to_u64())
+    }
+    let edge = l.edges_of_face(faces[at].to_u64())[places[at].to_u64()]
+    let g = other_face(l, edge, faces[at]).to_u64()
+    (g, (index_in(l.edges_of_face(g), edge) + 1) % l.face_size(g))
+}
+
+/// The points around a vertex within a span, two for each quad and one more at an open end.
+priv fn gather_ring(l: Level, v: u64, s: CornerSpan, channel: i32, mut out: Vec<i32>) {
+    let faces = l.faces_of_vert(v)
+    let places = l.vert_in_faces(v)
+    out.clear()
+    let n = if s.faces > 0 { s.faces } else { faces.len() }
+    let open = if s.faces > 0 { !s.periodic } else { l.edges_of_vert(v).len() > faces.len() }
+    let g = faces[s.start].to_u64()
+    let p = places[s.start].to_u64()
+    for i in 0..n {
+        out.push(corner_point(l, channel, g, (p + 1) & 3))
+        out.push(corner_point(l, channel, g, (p + 2) & 3))
+        if i + 1 == n { if open { out.push(corner_point(l, channel, g, (p + 3) & 3)) }; break }
+        if !has(l.vert_tags[v], V_NON_MANIFOLD) {
+            let k = (s.start + i + 1) % faces.len()
+            g = faces[k].to_u64()
+            p = places[k].to_u64()
+        } else {
+            let edge = l.face_edges[l.face_start(g) + ((p + 3) & 3)]
+            g = other_face(l, edge, g.to_i32()).to_u64()
+            p = index_in(l.edges_of_face(g), edge)
+        }
+    }
+}
+
+/// Points of Gregory patches that neighbouring patches share, by level.
+pub struct SharedPoints { corners: Vec<Vec<i32>> = [], edges: Vec<Vec<i32>> = [] }
+
+/// Work space reused from patch to patch.
+pub struct PatchScratch {
+    source: SourcePatch = SourcePatch {},
+    rows: GregoryRows = GregoryRows {},
+    ring: Vec<i32> = [],
+    slots: Vec<i32> = [],
+    points: Vec<i32> = [],
+}
+
+pub fn PatchScratch.load(mut w: PatchScratch, l: Level, f: u64, spans: [CornerSpan; 4]) {
+    for i in 0..4u64 {
+        let v = l.face_verts[l.face_start(f) + i].to_u64()
+        let s = spans[i]
+        let tag = l.vert_tags[v]
+        w.source.corners[i] = PatchCorner {
+            faces: if s.faces > 0 { s.faces } else { l.faces_of_vert(v).len() },
+            patch_face: if s.faces > 0 { s.patch_face } else { index_in(l.faces_of_vert(v), f.to_i32()) },
+            boundary: if s.faces > 0 { !s.periodic } else { has(tag, V_BOUNDARY) },
+            sharp: s.sharp,
+            dart: rule_of(tag) == RULE_DART && has(tag, V_INF_SHARP_EDGES),
+        }
+    }
+    w.source.settle()
+    w.rows.build(w.source)
+}
+
+pub fn PatchScratch.gather(mut w: PatchScratch, l: Level, f: u64, spans: [CornerSpan; 4], channel: i32) {
+    w.points.clear()
+    for _ in 0..w.source.points { w.points.push(0) }
+    for i in 0..4u64 {
+        gather_ring(l, l.face_verts[l.face_start(f) + i].to_u64(), spans[i], channel, mut w.ring)
+        w.source.corner_ring(i, mut w.slots)
+        for k in 0..std.num.min(w.ring.len(), w.slots.len()) { w.points[w.slots[k].to_u64()] = w.ring[k] }
+    }
+}
+
+/// Appends the 20 points of a Gregory patch, adding stencils for those no neighbour made before.
+priv fn append_gregory(mut out: PatchPoints, mut s: Stencils, mut shared: SharedPoints, w: PatchScratch, l: Level, f: u64, channel: i32, base: u64) {
+    if shared.corners.len() == 0 { return }
+    let level = l.depth
+    if shared.corners[level].len() == 0 {
+        shared.corners[level] = Vec.filled(if channel < 0 { l.verts } else { l.fvar[channel.to_u64()].values }, NONE)
+        shared.edges[level] = Vec.filled(2 * l.edges, NONE)
+    }
+    let tags = l.face_etags(f, channel)
+    for row in 0..20u64 {
+        let i = row / 5
+        let part = row % 5
+        let fresh = s.points.to_i32()
+        let point = fresh
+        if part == 0 {
+            let at = corner_point(l, channel, f, i).to_u64()
+            if shared.corners[level][at] == NONE { shared.corners[level][at] = fresh }
+            point = shared.corners[level][at]
+        } else if part < 3 {
+            let side = if part == 1 { i } else { (i + 3) & 3 }
+            if !has8(tags[side], E_BOUNDARY) {
+                let e = l.face_edges[l.face_start(f) + side].to_u64()
+                let reversed = l.edge_verts[2 * e] != l.face_verts[l.face_start(f) + side]
+                let at = 2 * e + bit((part == 2) != reversed)
+                if shared.edges[level][at] == NONE { shared.edges[level][at] = fresh }
+                point = shared.edges[level][at]
+            }
+        }
+        if point == fresh {
+            let from = row * w.rows.stride
+            for k in from..from + w.rows.sizes[row] { s.add(base + w.points[w.rows.columns[k].to_u64()].to_u64(), w.rows.weights[k]) }
+            s.end()
+            s.points += 1
+        }
+        out.points.push(point)
+    }
+}
+
+/// Which ptex face a face of any level lies in, and where.
+priv fn Refiner.place(r: Refiner, level: u64, f: u64) -> Patch {
+    let u: u16 = 0
+    let v: u16 = 0
+    let by: u16 = 1
+    let face = f
+    let corner: u64 = 0
+    let nonquad = false
+    let l = level
+    while l > 0 {
+        let step = r.steps[l - 1]
+        corner = step.child_face_corner[face].to_u64()
+        face = step.child_face_parent[face].to_u64()
+        l -= 1
+        nonquad = r.levels[l].face_size(face) != 4
+        if !nonquad {
+            if corner == 1 || corner == 2 { u += by }
+            if corner >= 2 { v += by }
+            by *= 2
+        }
+    }
+    let ptex = r.ptex_offsets[face]
+    Patch { face: if nonquad { ptex + corner.to_i32() } else { ptex }, u, v, depth: level.to_u8(), corner: nonquad }
+}
+
+/// Patches for the limit surface, with the stencils of the extra points they need appended.
+pub fn Refiner.limit_patches(r: Refiner, mut verts: Stencils, mut fvar: Vec<Stencils>) -> PatchTable {
+    let t = PatchTable {}
+    let w = PatchScratch {}
+    let channels = r.levels[0].fvar.len()
+    let shared: Vec<SharedPoints> = []
+    let bases: Vec<Vec<u64>> = []
+    let starts: Vec<u64> = []
+    for c in 0..channels + 1 {
+        let s = SharedPoints {}
+        let b: Vec<u64> = []
+        let at: u64 = 0
+        for i in 0..r.levels.len() {
+            s.corners.push([])
+            s.edges.push([])
+            b.push(at)
+            at += if c == 0 { r.levels[i].verts } else { r.levels[i].fvar[c - 1].values }
+        }
+        shared.push(move s)
+        bases.push(move b)
+        starts.push(if c == 0 { verts.len() } else { fvar[c - 1].len() })
+        if c > 0 { t.fvar.push(PatchPoints {}) }
+    }
+    for level in 0..r.levels.len() {
+        let l = r.levels[level]
+        for f in 0..l.faces {
+            if !r.is_patch(level, f) { continue }
+            t.patches.push(r.place(level, f))
+            let regular = r.is_regular(level, f, -1)
+            let spans: [CornerSpan; 4] = [CornerSpan {}; 4]
+            let mask: u8 = 0
+            if regular {
+                mask = regular_boundary(l, f, -1)
+            } else {
+                spans = irregular_spans(l, f, -1)
+                w.load(l, f, spans)
+            }
+            add_patch(mut t.verts, mut verts, mut shared[0], mut w, l, f, -1, bases[0][level], regular, mask, spans)
+            for c in 0..channels {
+                if l.fvar[c].linear {
+                    t.fvar[c].begin(.Linear, 0)
+                    for i in 0..4u64 { t.fvar[c].points.push(corner_point(l, c.to_i32(), f, i) + bases[c + 1][level].to_i32()) }
+                } else if l.face_matches(f, c) {
+                    // The rows of the vertex patch are still in `w`.
+                    add_patch(mut t.fvar[c], mut fvar[c], mut shared[c + 1], mut w, l, f, c.to_i32(), bases[c + 1][level], regular, mask, spans)
+                } else {
+                    let own = PatchScratch {}
+                    let own_regular = r.is_regular(level, f, c.to_i32())
+                    let own_spans: [CornerSpan; 4] = [CornerSpan {}; 4]
+                    let own_mask: u8 = 0
+                    if own_regular {
+                        own_mask = regular_boundary(l, f, c.to_i32())
+                    } else {
+                        own_spans = irregular_spans(l, f, c.to_i32())
+                        own.load(l, f, own_spans)
+                    }
+                    add_patch(mut t.fvar[c], mut fvar[c], mut shared[c + 1], mut own, l, f, c.to_i32(), bases[c + 1][level], own_regular, own_mask, own_spans)
+                }
+            }
+        }
+    }
+    let after = r.levels.len() - 1
+    verts.close_block(starts[0], bases[0][after] + r.levels[after].verts)
+    for c in 0..channels { fvar[c].close_block(starts[c + 1], bases[c + 1][after] + r.levels[after].fvar[c].values) }
+    t.build_tree(r.ptex_offsets[r.levels[0].faces].to_u64())
+    t
+}
+
+pub fn PatchPoints.begin(mut p: PatchPoints, kind: PatchKind, boundary: u8) {
+    p.kind.push(kind)
+    p.boundary.push(boundary)
+    p.first.push(p.points.len().to_u32())
+}
+
+priv fn add_patch(mut out: PatchPoints, mut s: Stencils, mut shared: SharedPoints, mut w: PatchScratch, l: Level, f: u64, channel: i32, base: u64, regular: bool, mask: u8, spans: [CornerSpan; 4]) {
+    if regular {
+        out.begin(.Regular, mask)
+        let points = regular_points(l, f, mask, channel)
+        for i in 0..16u64 { out.points.push(points[i] + base.to_i32()) }
+    } else {
+        out.begin(.Gregory, 0)
+        w.gather(l, f, spans, channel)
+        append_gregory(mut out, mut s, mut shared, w, l, f, channel, base)
+    }
+}
+
+/// Whether a face has a complete neighbourhood and was not split further.
+priv fn Refiner.is_patch(r: Refiner, level: u64, f: u64) -> bool {
+    if level < r.steps.len() && r.steps[level].face_selected[f] { return false }
+    let l = r.levels[level]
+    let tag: u16 = 0
+    for v in l.verts_of_face(f) { tag |= l.vert_tags[v.to_u64()] }
+    !has(tag, if level == 0 { V_INCID_IRREG_FACE } else { V_INCOMPLETE })
+}
+
+/// Bilinear patches over the faces of the last level of a uniform refinement.
+pub fn Refiner.uniform_patches(r: Refiner) -> PatchTable {
+    let t = PatchTable {}
+    let level = r.levels.len() - 1
+    let l = r.levels[level]
+    for _ in l.fvar { t.fvar.push(PatchPoints {}) }
+    let base: u64 = 0
+    for i in 0..level { base += r.levels[i].verts }
+    for f in 0..l.faces {
+        t.patches.push(r.place(level, f))
+        t.verts.begin(.Linear, 0)
+        for i in 0..4u64 { t.verts.points.push(l.face_verts[4 * f + i] + base.to_i32()) }
+    }
+    for c in 0..l.fvar.len() {
+        let from: u64 = 0
+        for i in 0..level { from += r.levels[i].fvar[c].values }
+        for f in 0..l.faces {
+            t.fvar[c].begin(.Linear, 0)
+            for i in 0..4u64 { t.fvar[c].points.push(l.fvar[c].face_values[4 * f + i] + from.to_i32()) }
+        }
+    }
+    t.build_tree(r.ptex_offsets[r.levels[0].faces].to_u64())
+    t
+}
+
+pub fn PatchTable.build_tree(mut t: PatchTable, ptex_faces: u64) {
+    t.tree = Vec.filled(4 * ptex_faces, 0)
+    for i in 0..t.patches.len() {
+        let p = t.patches[i]
+        let node = p.face.to_u64()
+        let leaf = NONE - i.to_i32()
+        let splits = p.depth - bit(p.corner).to_u8()
+        t.finest = std.num.max(t.finest, 1u64 << splits)
+        if splits == 0 {
+            for q in 0..4u64 { t.tree[4 * node + q] = leaf }
+            continue
+        }
+        for j in 1..splits + 1 {
+            let q = ((p.u >> (splits - j).to_u16()) & 1) | (((p.v >> (splits - j).to_u16()) & 1) << 1)
+            let at = 4 * node + q.to_u64()
+            if j == splits {
+                t.tree[at] = leaf
+            } else {
+                if t.tree[at] == 0 {
+                    t.tree[at] = (t.tree.len() / 4).to_i32()
+                    for _ in 0..4u8 { t.tree.push(0) }
+                }
+                node = t.tree[at].to_u64()
+            }
+        }
+    }
+}
+
+/// The patch at a place of a ptex face, or `None` for a face without patches.
+pub fn PatchTable.find(t: PatchTable, face: u64, u: f32, v: f32) -> Option<u64> {
+    let node = face
+    let half: f32 = 0.5
+    let x = u
+    let y = v
+    loop {
+        let q: u64 = 0
+        if x >= half { x -= half; q = 1 }
+        if y >= half { y -= half; q += 2 }
+        let next = t.tree[4 * node + q]
+        if next < 0 { return .Some((NONE - next).to_u64()) }
+        if next == 0 { return .None }
+        node = next.to_u64()
+        half *= 0.5
+    }
+}
+
+/// Weights of up to 20 points, with derivatives along u and v.
+pub struct Basis { count: u64 = 0, p: [f32; 20] = [0.0; 20], du: [f32; 20] = [0.0; 20], dv: [f32; 20] = [0.0; 20] }
+
+@inline(always)
+priv fn spline(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t * t2
+    let sixth: f32 = 1.0 / 6.0
+    [sixth * (1.0 - 3.0 * (t - t2) - t3), sixth * (4.0 - 6.0 * t2 + 3.0 * t3), sixth * (1.0 + 3.0 * (t + t2 - t3)), sixth * t3]
+}
+
+@inline(always)
+priv fn spline_d(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    [-0.5 * t2 + t - 0.5, 1.5 * t2 - 2.0 * t, -1.5 * t2 + t + 0.5, 0.5 * t2]
+}
+
+@inline(always)
+priv fn bezier(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    let c = 1.0 - t
+    let c2 = c * c
+    [c2 * c, c2 * t * 3.0, t2 * c * 3.0, t2 * t]
+}
+
+@inline(always)
+priv fn bezier_d(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    let c = 1.0 - t
+    [-3.0 * (c * c), 9.0 * t2 - 12.0 * t + 3.0, -9.0 * t2 + 6.0 * t, 3.0 * t2]
+}
+
+/// Folds the weights of points beyond a boundary into the two points before it.
+priv fn fold_boundary(mask: u8, mut w: [f32; 20]) {
+    if mask & 1 != 0 { for i in 0..4u64 { fold(mut w, i, i + 4, i + 8) } }
+    if mask & 2 != 0 { for i in 0..4u64 { fold(mut w, 4 * i + 3, 4 * i + 2, 4 * i + 1) } }
+    if mask & 4 != 0 { for i in 0..4u64 { fold(mut w, i + 12, i + 8, i + 4) } }
+    if mask & 8 != 0 { for i in 0..4u64 { fold(mut w, 4 * i, 4 * i + 1, 4 * i + 2) } }
+}
+
+@inline(always)
+priv fn fold(mut w: [f32; 20], out: u64, near: u64, far: u64) {
+    w[far] -= w[out]
+    w[near] += w[out] * 2.0
+    w[out] = 0.0
+}
+
+const GREGORY_EDGE: [u64; 12] = [0, 1, 7, 5, 2, 6, 16, 12, 15, 17, 11, 10]
+const GREGORY_EDGE_S: [u64; 12] = [0, 1, 2, 3, 0, 3, 0, 3, 0, 1, 2, 3]
+const GREGORY_EDGE_T: [u64; 12] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3]
+const GREGORY_FACE: [u64; 8] = [3, 4, 8, 9, 13, 14, 18, 19]
+const GREGORY_FACE_S: [u64; 8] = [1, 1, 2, 2, 2, 2, 1, 1]
+const GREGORY_FACE_T: [u64; 8] = [1, 1, 1, 1, 2, 2, 2, 2]
+
+@inline(always)
+priv fn inverse_or_one(x: f32) -> f32 { if x <= 0.0 { 1.0 } else { 1.0 / x } }
+
+/// Evaluates the basis of a patch at a place of its ptex face.
+pub fn Basis.evaluate(mut b: Basis, p: Patch, kind: PatchKind, boundary: u8, u: f32, v: f32, derivatives: bool) {
+    let scale = (1u32 << (p.depth - bit(p.corner).to_u8())).to_f32()
+    let s = u * scale - p.u.to_f32()
+    let t = v * scale - p.v.to_f32()
+    match kind {
+        .Linear => b.linear(s, t),
+        .Regular => b.regular(s, t, boundary, derivatives),
+        .Gregory => b.gregory(s, t, derivatives),
+    }
+    if derivatives {
+        let d = (1u32 << p.depth).to_f32()
+        for i in 0..b.count { b.du[i] *= d; b.dv[i] *= d }
+    }
+}
+
+pub fn Basis.linear(mut b: Basis, s: f32, t: f32) {
+    let sc = 1.0 - s
+    let tc = 1.0 - t
+    b.count = 4
+    b.p[0] = sc * tc
+    b.p[1] = s * tc
+    b.p[2] = s * t
+    b.p[3] = sc * t
+    b.du[0] = -tc
+    b.du[1] = tc
+    b.du[2] = t
+    b.du[3] = -t
+    b.dv[0] = -sc
+    b.dv[1] = -s
+    b.dv[2] = s
+    b.dv[3] = sc
+}
+
+pub fn Basis.regular(mut b: Basis, s: f32, t: f32, boundary: u8, derivatives: bool) {
+    b.count = 16
+    let ws = spline(s)
+    let wt = spline(t)
+    for i in 0..4u64 { for j in 0..4u64 { b.p[4 * i + j] = ws[j] * wt[i] } }
+    if boundary != 0 { fold_boundary(boundary, mut b.p) }
+    if !derivatives { return }
+    let ds = spline_d(s)
+    let dt = spline_d(t)
+    for i in 0..4u64 { for j in 0..4u64 { b.du[4 * i + j] = ds[j] * wt[i]; b.dv[4 * i + j] = ws[j] * dt[i] } }
+    if boundary != 0 { fold_boundary(boundary, mut b.du); fold_boundary(boundary, mut b.dv) }
+}
+
+pub fn Basis.gregory(mut b: Basis, s: f32, t: f32, derivatives: bool) {
+    b.count = 20
+    let bs = bezier(s)
+    let bt = bezier(t)
+    let sc = 1.0 - s
+    let tc = 1.0 - t
+    let g0 = s * inverse_or_one(s + t)
+    let g2 = t * inverse_or_one(sc + t)
+    let g4 = sc * inverse_or_one(sc + tc)
+    let g6 = tc * inverse_or_one(s + tc)
+    let g: [f32; 8] = [g0, 1.0 - g0, g2, 1.0 - g2, g4, 1.0 - g4, g6, 1.0 - g6]
+    for i in 0..12u64 { b.p[GREGORY_EDGE[i]] = bs[GREGORY_EDGE_S[i]] * bt[GREGORY_EDGE_T[i]] }
+    for i in 0..8u64 { b.p[GREGORY_FACE[i]] = bs[GREGORY_FACE_S[i]] * bt[GREGORY_FACE_T[i]] * g[i] }
+    if !derivatives { return }
+    let ds = bezier_d(s)
+    let dt = bezier_d(t)
+    for i in 0..12u64 {
+        b.du[GREGORY_EDGE[i]] = ds[GREGORY_EDGE_S[i]] * bt[GREGORY_EDGE_T[i]]
+        b.dv[GREGORY_EDGE[i]] = dt[GREGORY_EDGE_T[i]] * bs[GREGORY_EDGE_S[i]]
+    }
+    for i in 0..8u64 {
+        b.du[GREGORY_FACE[i]] = ds[GREGORY_FACE_S[i]] * bt[GREGORY_FACE_T[i]] * g[i]
+        b.dv[GREGORY_FACE[i]] = dt[GREGORY_FACE_T[i]] * bs[GREGORY_FACE_S[i]] * g[i]
+    }
+}

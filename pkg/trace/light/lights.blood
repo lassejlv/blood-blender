@@ -1,0 +1,993 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/scene/light.cpp, kernel/light/common.h, light.h, point.h, spot.h, area.h,
+// sun.h, triangle.h, distribution.h (Apache-2.0, Blender Foundation).
+
+namespace trace
+
+const LIGHT_POINT: u32 = 0
+const LIGHT_SUN: u32 = 1
+const LIGHT_BACKGROUND: u32 = 2
+const LIGHT_AREA: u32 = 3
+const LIGHT_SPOT: u32 = 4
+const LIGHT_TRIANGLE: u32 = 5
+
+/// `KernelLight`: the fields of every kind side by side.
+@derive(Copy)
+pub struct KLight {
+    kind: u32
+    /// Position, or the direction to a sun.
+    co: math.Vec3 = ZERO3
+    shader: u32 = 0
+    object: u32 = NONE
+    max_bounces: u32 = 1024
+    use_caustics: bool = false
+    strength: math.Vec3 = ZERO3
+    /// Where it points: `spot.dir`, `area.dir`.
+    dir: math.Vec3 = ZERO3
+    eval_fac: f32 = 0.0
+    // Point and spot.
+    radius: f32 = 0.0
+    is_sphere: bool = false
+    cos_half_spot: f32 = 0.0
+    half_cot_half_spot: f32 = 0.0
+    spot_smooth: f32 = 0.0
+    cos_half_larger_spread: f32 = 0.0
+    ray_segment_dp: f32 = 0.0
+    // Area.
+    axis_u: math.Vec3 = ZERO3
+    axis_v: math.Vec3 = ZERO3
+    len_u: f32 = 0.0
+    len_v: f32 = 0.0
+    /// Negative for an ellipse.
+    invarea: f32 = 0.0
+    tan_half_spread: f32 = 0.0
+    normalize_spread: f32 = 0.0
+    // Sun.
+    angle: f32 = 0.0
+    one_minus_cos: f32 = 0.0
+    half_inv_sin: f32 = 0.0
+    sun_pdf: f32 = 0.0
+}
+
+/// One step of the flat light distribution, for scenes without the light tree.
+@derive(Copy)
+struct Emitter { total: f32, prim: i32, object: u32, exclude: u32 }
+
+/// Everything about lights a render needs.
+pub struct LightData {
+    /// Lights that shine, then portals.
+    lights: Vec<KLight>
+    num_lights: u32
+    num_portals: u32
+    use_direct_light: bool
+    /// Some light can be hit by a ray.
+    hittable: bool
+    has_sun: bool
+    distribution: Vec<Emitter>
+    pdf_triangles: f32
+    pdf_lights: f32
+    tree: LightTree
+    // Sampling the world as a light.
+    use_background_mis: bool
+    /// The world's shader number with the rays it hides from.
+    world_shader: u32
+    map_weight: f32
+    portal_weight: f32
+    map_x: u32
+    map_y: u32
+    map_dd: f32
+    /// Pairs of value and running sum.
+    marginal: Vec<math.Vec2>
+    conditional: Vec<math.Vec2>
+}
+
+pub fn LightData.empty() -> LightData {
+    LightData {
+        lights: [], num_lights: 0, num_portals: 0, use_direct_light: false, hittable: false, has_sun: false, distribution: [],
+        pdf_triangles: 0.0, pdf_lights: 0.0, tree: LightTree.empty(), use_background_mis: false, world_shader: 0, map_weight: 0.0,
+        portal_weight: 0.0, map_x: 0, map_y: 0, map_dd: FLT_MAX, marginal: [], conditional: [],
+    }
+}
+
+/// `light_object_visibility_flags`
+priv fn exclude_flags(ob: Object) -> u32 {
+    let f: u32 = 0
+    if ob.visibility & VISIBLE_CAMERA == 0 { f |= SHADER_EXCLUDE_CAMERA }
+    if ob.visibility & VISIBLE_DIFFUSE == 0 { f |= SHADER_EXCLUDE_DIFFUSE }
+    if ob.visibility & VISIBLE_GLOSSY == 0 { f |= SHADER_EXCLUDE_GLOSSY }
+    if ob.visibility & VISIBLE_TRANSMIT == 0 { f |= SHADER_EXCLUDE_TRANSMIT }
+    if ob.visibility & VISIBLE_SCATTER == 0 { f |= SHADER_EXCLUDE_SCATTER }
+    if !ob.shadow_catcher { f |= SHADER_EXCLUDE_CATCHER }
+    f
+}
+
+/// `Light::area`
+priv fn light_area(shape: LightShape, tfm: Affine) -> f32 {
+    match shape {
+        .Point { radius, .. } | .Spot { radius, .. } => {
+            let a = 4.0 * PI * radius * radius
+            if a == 0.0 { 4.0 } else { a }
+        },
+        .Area { size_u, size_v, ellipse, .. } => {
+            let a = len3(tfm.column(0).scale(size_u)) * len3(tfm.column(1).scale(size_v))
+            if ellipse { a * PI_4 } else { a }
+        },
+        .Sun { angle } => if angle > 0.0 { PI * sqr((angle * 0.5).sin()) } else { 1.0 },
+        .Background { .. } => 1.0,
+    }
+}
+
+/// `Light::copy_to_kernel` of each kind.
+priv fn pack_light(scene: Scene, i: u32, light: Light) -> KLight {
+    let ob: view Object = scene.objects[i.to_u64()]
+    let tfm = ob.transform
+    let shader = (light.shader & SHADER_MASK) | (if light.cast_shadow { SHADER_CAST_SHADOW } else { 0 }) | exclude_flags(ob)
+    let k = KLight { kind: 0, co: tfm.column(3), object: i, max_bounces: light.max_bounces, use_caustics: light.use_caustics, strength: light.strength, shader }
+    let area = light_area(light.shape, tfm)
+    match light.shape {
+        .Point { radius, soft_falloff } => {
+            k.kind = LIGHT_POINT
+            k.radius = radius
+            k.is_sphere = !soft_falloff && radius != 0.0
+        },
+        .Spot { radius, soft_falloff, angle, blend } => {
+            let c = (angle * 0.5).cos()
+            let t = (angle * 0.5).tan()
+            let dir = tfm.column(2).neg()
+            let w = dir.dot(dir)
+            let u = tfm.column(0).dot(tfm.column(0))
+            let v = tfm.column(1).dot(tfm.column(1))
+            k.kind = LIGHT_SPOT
+            k.radius = radius
+            k.is_sphere = !soft_falloff && radius != 0.0
+            k.dir = safe_normalize(dir)
+            k.cos_half_spot = c
+            k.half_cot_half_spot = 0.5 / t
+            k.spot_smooth = 1.0 / ((1.0 - c) * blend)
+            k.cos_half_larger_spread = 1.0 / (1.0 + t * t * fmax(u, v) / w).sqrt()
+            k.ray_segment_dp = radius * (1.0 + w / (t * t * fmin(u, v))).sqrt()
+        },
+        .Area { size_u, size_v, ellipse, spread, portal } => {
+            let eu = normalize_len(tfm.column(0).scale(size_u))
+            let ev = normalize_len(tfm.column(1).scale(size_v))
+            let inv = if (light.normalize || portal) && area != 0.0 { 1.0 / area } else { 1.0 }
+            k.kind = LIGHT_AREA
+            k.axis_u = eu.d
+            k.len_u = eu.t
+            k.axis_v = ev.d
+            k.len_v = ev.t
+            k.invarea = if ellipse { -inv } else { inv }
+            k.dir = safe_normalize(tfm.column(2).neg())
+            let half = 0.5 * fmax(spread, 0.0)
+            k.tan_half_spread = if spread == PI { FLT_MAX } else { half.tan() }
+            k.normalize_spread = if half > 0.05 { 1.0 / (k.tan_half_spread - half) } else if half > 0.0 { 3.0 / (half * half * half) } else { FLT_MAX }
+            if light.use_mis && area != 0.0 && spread > 0.0 { k.shader |= SHADER_USE_MIS }
+        },
+        .Sun { angle } => {
+            let half = angle / 2.0
+            k.kind = LIGHT_SUN
+            k.co = safe_normalize(tfm.column(2).neg())
+            k.angle = half
+            k.one_minus_cos = 2.0 * sqr((0.5 * half).sin())
+            k.sun_pdf = if half > 0.0 { INV_2PI / k.one_minus_cos } else { 1.0 }
+            k.eval_fac = if light.normalize { 1.0 / area } else { 1.0 }
+            k.half_inv_sin = if half == 0.0 { 0.0 } else { 0.5 / (0.5 * half).sin() }
+            if light.use_mis && half > 0.0 { k.shader |= SHADER_USE_MIS }
+        },
+        .Background { .. } => {
+            let world = Object { geometry: ob.geometry, visibility: scene.world.visibility, shadow_catcher: true }
+            k.kind = LIGHT_BACKGROUND
+            k.shader |= SHADER_USE_MIS | (exclude_flags(world) & ~SHADER_EXCLUDE_CAMERA)
+        },
+    }
+    if k.kind == LIGHT_POINT || k.kind == LIGHT_SPOT {
+        k.eval_fac = (if light.normalize { 1.0 / area } else { 1.0 }) * INV_PI
+        if light.use_mis && k.radius > 0.0 { k.shader |= SHADER_USE_MIS }
+    }
+    k
+}
+
+priv fn is_portal(l: Light) -> bool { l.shape is .Area { portal, .. } && portal }
+
+/// `Light::has_contribution` and `LightManager::test_enabled_lights`
+priv fn shines(scene: Scene, ob: Object, l: Light, has_portal: bool) -> bool {
+    if is_zero3(l.strength) || is_portal(l) { return false }
+    if l.shape is .Background { .. } {
+        return has_portal || (l.use_mis && scene.shaders[scene.world.shader.to_u64()].spatial_varying)
+    }
+    if l.shape is .Area { size_u, size_v, .. } {
+        if size_u * size_v == 0.0 || is_zero3(ob.transform.column(0)) || is_zero3(ob.transform.column(1)) { return false }
+    }
+    !is_zero3(scene.shaders[l.shader.to_u64()].emission)
+}
+
+/// `Object::usable_as_light`
+priv fn mesh_shines(scene: Scene, k: Kernel, i: u64) -> bool {
+    let ob: view Object = scene.objects[i]
+    if k.objects[i].kind & PRIM_TRIANGLE == 0 || ob.visibility & VISIBLE_BSDF == 0 { return false }
+    let b = k.bvh.object_bounds[i]
+    if b.is_empty() || is_zero3(b.hi.sub(b.lo)) { return false }
+    for s in ob.shaders { if !(scene.shaders[s.to_u64()].sampling is .None) { return true } }
+    false
+}
+
+/// `LightManager::device_update`
+pub fn LightData.build<M: Materials>(scene: Scene, k: Kernel, materials: M) -> LightData needs { std.tasks.Tasks } {
+    let d = LightData.empty()
+    let has_portal = false
+    for l in scene.lights { if is_portal(l) { has_portal = true } }
+    let portals: Vec<KLight> = []
+    let average: f32 = 0.0
+    let has_background = false
+    let resolution: u32 = 0
+    let background_mis = false
+    for i in 0..scene.objects.len() {
+        let ob: view Object = scene.objects[i]
+        if !(ob.geometry is .Light(_)) { continue }
+        let at: u64 = if ob.geometry is .Light(g) { g.to_u64() } else { 0 }
+        let l: view Light = scene.lights[at]
+        if is_portal(l) { portals.push(pack_light(scene, i.to_u32(), l)); continue }
+        if !shines(scene, ob, l, has_portal) { continue }
+        let packed = pack_light(scene, i.to_u32(), l)
+        d.lights.push(packed)
+        if packed.kind == LIGHT_SUN { d.has_sun = true }
+        else if packed.kind == LIGHT_AREA || packed.radius > 0.0 { d.hittable = true }
+        if l.shape is .Background { map_resolution } {
+            has_background = true
+            resolution = map_resolution
+            background_mis = l.use_mis
+        }
+    }
+    d.world_shader = scene.world.shader
+    let hidden = scene.world.visibility
+    if hidden & VISIBLE_CAMERA == 0 { d.world_shader |= SHADER_EXCLUDE_CAMERA }
+    if hidden & VISIBLE_DIFFUSE == 0 { d.world_shader |= SHADER_EXCLUDE_DIFFUSE }
+    if hidden & VISIBLE_GLOSSY == 0 { d.world_shader |= SHADER_EXCLUDE_GLOSSY }
+    if hidden & VISIBLE_TRANSMIT == 0 { d.world_shader |= SHADER_EXCLUDE_TRANSMIT }
+    if hidden & VISIBLE_SCATTER == 0 { d.world_shader |= SHADER_EXCLUDE_SCATTER }
+    d.num_lights = d.lights.len().to_u32()
+    d.num_portals = portals.len().to_u32()
+    d.lights.append_copy(portals)
+    d.portal_weight = if d.num_portals > 0 { 1.0 } else { 0.0 }
+    d.map_weight = if background_mis { 1.0 } else { 0.0 }
+    d.use_background_mis = d.portal_weight > 0.0
+    if has_background {
+        let sun = scene.world.sun
+        d.use_background_mis = d.portal_weight + d.map_weight > 0.0 || sun is .Some(_)
+        let automatic: u32 = if sun is .Some(_) { 512 } else { 4096 }
+        average = d.build_map(k, materials, if resolution == 0 { automatic } else { resolution })
+        if sun is .Some(w) && w.average_radiance > 0.0 { average = 0.8 * average + 0.2 * w.average_radiance }
+    }
+    if k.settings.light_tree {
+        d.tree = LightTree.build(scene, k, d.lights, average)
+        d.use_direct_light = !d.tree.emitters.is_empty()
+    } else { d.build_distribution(scene, k) }
+    d
+}
+
+/// `LightManager::device_update_distribution`
+priv fn LightData.build_distribution(mut d: LightData, scene: Scene, k: Kernel) {
+    let total: f32 = 0.0
+    let out: Vec<Emitter> = []
+    for i in 0..scene.objects.len() {
+        if !mesh_shines(scene, k, i) { continue }
+        let ob = k.objects[i]
+        let exclude = exclude_flags(scene.objects[i])
+        for prim in ob.prim_offset..ob.prim_offset + ob.num_prims {
+            if scene.shaders[(k.tri_shader[prim.to_u64()] & SHADER_MASK).to_u64()].sampling is .None { continue }
+            out.push(Emitter { total, prim: prim.to_i32(), object: i.to_u32(), exclude })
+            let t = k.triangle_center(i.to_u32(), prim)
+            if ob.flag & OB_APPLIED == 0 { t = Tri { a: ob.tfm.point(t.a), b: ob.tfm.point(t.b), c: ob.tfm.point(t.c) } }
+            total += triangle_area(t)
+        }
+    }
+    let triangles = total
+    let n = d.num_lights.to_f32()
+    let each = if total > 0.0 { total / n } else { 1.0 }
+    for i in 0..d.num_lights {
+        out.push(Emitter { total, prim: -1 - i.to_i32(), object: d.lights[i.to_u64()].object, exclude: 0 })
+        total += each
+    }
+    if total > 0.0 { for i in 0..out.len() { out[i].total /= total } }
+    out.push(Emitter { total: if total > 0.0 { 1.0 } else { 0.0 }, prim: 0, object: NONE, exclude: 0 })
+    d.use_direct_light = total > 0.0
+    let both: f32 = if d.num_lights > 0 && triangles > 0.0 { 0.5 } else { 1.0 }
+    if triangles > 0.0 { d.pdf_triangles = both / triangles }
+    if d.num_lights > 0 { d.pdf_lights = both / n }
+    d.distribution = move out
+}
+
+pub fn triangle_area(t: Tri) -> f32 { 0.5 * len3(t.c.sub(t.b).cross(t.a.sub(t.b))) }
+
+/// `LightSample`: a point on a light, seen from the shading point.
+@derive(Copy)
+pub struct LightSample {
+    p: math.Vec3 = ZERO3
+    ng: math.Vec3 = ZERO3
+    d: math.Vec3 = ZERO3
+    t: f32 = 0.0
+    pdf: f32 = 0.0
+    pdf_selection: f32 = 0.0
+    eval_fac: f32 = 0.0
+    object: u32 = NONE
+    prim: u32 = NONE
+    shader: u32 = 0
+    group: i32 = -1
+    kind: u32 = 0
+    emitter: u32 = 0
+}
+
+@derive(Copy)
+pub struct LightEval { eval_fac: f32, pdf: f32 }
+
+const NO_LIGHT: LightEval = LightEval { eval_fac: 0.0, pdf: 0.0 }
+
+/// `light_pdf_area_to_solid_angle`
+@inline(always)
+priv fn area_to_solid_angle(ng: math.Vec3, i: math.Vec3, t: f32) -> f32 {
+    let c = ng.dot(i)
+    if c <= 0.0 { 0.0 } else { t * t / c }
+}
+
+priv fn on_ellipse(ru: math.Vec3, rv: math.Vec3, r: math.Vec2) -> math.Vec3 {
+    let p = sample_disk(r)
+    ru.scale(p.x).add(rv.scale(p.y))
+}
+
+/// `is_light_shader_visible_to_path`
+pub fn light_visible(shader: u32, visibility: u32, flag: u32) -> bool {
+    if shader & SHADER_EXCLUDE_ANY == 0 { return true }
+    !((shader & SHADER_EXCLUDE_DIFFUSE != 0 && visibility & VISIBLE_DIFFUSE != 0)
+        || (shader & SHADER_EXCLUDE_GLOSSY != 0 && visibility & VISIBLE_GLOSSY != 0 && flag & PATH_REFLECT != 0)
+        || (shader & SHADER_EXCLUDE_TRANSMIT != 0 && visibility & VISIBLE_TRANSMIT != 0)
+        || (shader & SHADER_EXCLUDE_CAMERA != 0 && visibility & VISIBLE_CAMERA != 0)
+        || (shader & SHADER_EXCLUDE_SCATTER != 0 && visibility & VISIBLE_SCATTER != 0))
+}
+
+/// `light_link_object_match`
+@inline(always)
+pub fn Kernel.linked(k: Kernel, receiver: u32, emitter: u32) -> bool {
+    if !k.use_light_linking { return true }
+    let set = if receiver == NONE { 0u32 } else { k.object(receiver).receiver_light_set }
+    (k.object(emitter).light_set_membership >> set.to_u64()) & 1 != 0
+}
+
+/// `spot_light_to_local`
+priv fn spot_local(k: Kernel, l: KLight, d: math.Vec3) -> math.Vec3 {
+    let r = safe_normalize(k.object(l.object).itfm.dir(d))
+    v3(r.x, r.y, -r.z)
+}
+
+priv fn spot_attenuation(l: KLight, local: math.Vec3) -> f32 { smoothstep((local.z - l.cos_half_spot) * l.spot_smooth) }
+
+/// `point_light_sample` and `spot_light_sample`
+priv fn sample_bulb(k: Kernel, l: KLight, r: math.Vec2, p: math.Vec3, n: math.Vec3, transmits: bool, in_volume: bool, mut ls: LightSample) -> bool {
+    let spot = l.kind == LIGHT_SPOT
+    let r_sq = l.radius * l.radius
+    let from = p.sub(l.co)
+    let d_sq = from.dot(from)
+    let dist = d_sq.sqrt()
+    let ln = v3(from.x / dist, from.y / dist, from.z / dist)
+    ls.eval_fac = l.eval_fac
+    if !l.is_sphere {
+        // A disk that turns to face the shading point.
+        ls.p = l.co
+        if r_sq > 0.0 {
+            let f = orthonormals(ln)
+            ls.p = ls.p.add(on_ellipse(f.t, f.b, r).scale(l.radius))
+        }
+        let to = normalize_len(ls.p.sub(p))
+        ls.d = to.d
+        ls.t = to.t
+        ls.ng = ls.d.neg()
+        if spot {
+            ls.eval_fac *= spot_attenuation(l, spot_local(k, l, ls.d.neg()))
+            if !in_volume && ls.eval_fac == 0.0 { return false }
+        }
+        ls.pdf = (if r_sq > 0.0 { 1.0 / (r_sq * PI) } else { 1.0 }) * area_to_solid_angle(ln, ls.d.neg(), ls.t)
+        return true
+    }
+    let c: f32 = 0.0
+    ls.t = FLT_MAX
+    if d_sq > r_sq {
+        let cone = sin_sqr_to_one_minus_cos(r_sq / d_sq)
+        let spread = 1.0 - l.cos_half_larger_spread
+        if !spot || in_volume || cone < spread {
+            let s = sample_cone(ln.neg(), cone, r)
+            ls.d = s.d
+            ls.pdf = s.pdf
+            c = s.cos
+        } else {
+            let s = sample_cone(l.dir.neg(), spread, r)
+            ls.d = s.d
+            ls.pdf = s.pdf
+            c = s.cos
+            let t = hit_sphere(p, ls.d, 0.0, FLT_MAX, l.co, l.radius)
+            if t < 0.0 { return false }
+            ls.t = t
+            ls.p = madd(p, ls.d, t)
+        }
+    } else {
+        if transmits {
+            ls.d = sample_sphere(r)
+            ls.pdf = INV_2PI * 0.5
+        } else {
+            let s = sample_cos_hemisphere(n, r)
+            ls.d = s.d
+            ls.pdf = s.pdf
+        }
+        c = -ls.d.dot(ln)
+    }
+    if spot {
+        if d_sq > r_sq { ls.eval_fac *= spot_attenuation(l, spot_local(k, l, ls.d.neg())) }
+        if !in_volume && ls.eval_fac == 0.0 { return false }
+    }
+    if ls.t == FLT_MAX {
+        ls.t = dist * c - std.f32.copysign(safe_sqrt(r_sq - d_sq + d_sq * c * c), d_sq - r_sq)
+        ls.p = madd(p, ls.d, ls.t)
+    }
+    ls.ng = normalize(ls.p.sub(l.co))
+    ls.p = madd(l.co, ls.ng, l.radius)
+    true
+}
+
+/// `ray_sphere_intersect`; negative when it misses.
+priv fn hit_sphere(p: math.Vec3, d: math.Vec3, tmin: f32, tmax: f32, at: math.Vec3, radius: f32) -> f32 {
+    let v = at.sub(p)
+    let r_sq = radius * radius
+    let d_sq = v.dot(v)
+    let c = v.dot(d)
+    if d_sq > r_sq && c < 0.0 { return -1.0 }
+    let side = madd(v, d, -c)
+    let s = side.dot(side)
+    if s > r_sq { return -1.0 }
+    let t = c - std.f32.copysign((r_sq - s).sqrt(), d_sq - r_sq)
+    if t > tmin && t < tmax { t } else { -1.0 }
+}
+
+/// `sphere_light_pdf` and `spot_light_pdf`
+priv fn bulb_pdf(l: KLight, d_sq: f32, r_sq: f32, n: math.Vec3, d: math.Vec3, flag: u32) -> f32 {
+    if d_sq > r_sq {
+        let cone = sin_sqr_to_one_minus_cos(r_sq / d_sq)
+        return INV_2PI / (if l.kind == LIGHT_SPOT { fmin(cone, 1.0 - l.cos_half_larger_spread) } else { cone })
+    }
+    if flag & PATH_HAD_TRANSMISSION != 0 { INV_2PI * 0.5 } else { pdf_cos_hemisphere(n, d) }
+}
+
+/// `point_light_eval_from_intersection` and `spot_light_eval_from_intersection`
+priv fn eval_bulb(k: Kernel, l: KLight, p: math.Vec3, d: math.Vec3, t: f32, n: math.Vec3, flag: u32) -> LightEval {
+    let r_sq = l.radius * l.radius
+    let from = p.sub(l.co)
+    let d_sq = from.dot(from)
+    let e = LightEval { eval_fac: l.eval_fac, pdf: 0.0 }
+    if l.is_sphere { e.pdf = bulb_pdf(l, d_sq, r_sq, n, d, flag) }
+    else if t != FLT_MAX { e.pdf = (if r_sq > 0.0 { 1.0 / (r_sq * PI) } else { 1.0 }) * area_to_solid_angle(normalize(from), d.neg(), t) }
+    if l.kind == LIGHT_SPOT && (!l.is_sphere || d_sq > r_sq) { e.eval_fac *= spot_attenuation(l, spot_local(k, l, d.neg())) }
+    e
+}
+
+/// `point_light_intersect` and `spot_light_intersect`; negative when it misses.
+priv fn hit_bulb(l: KLight, r: Ray) -> f32 {
+    let from = r.p.sub(l.co)
+    if l.kind == LIGHT_SPOT && r.d.dot(from) >= 0.0 { return -1.0 }
+    if l.radius == 0.0 { return -1.0 }
+    if l.is_sphere { return hit_sphere(r.p, r.d, r.tmin, r.tmax, l.co, l.radius) }
+    let n = normalize(from)
+    let dp = from.dot(n)
+    let c = -n.dot(r.d)
+    if !(dp * c > 0.0) { return -1.0 }
+    let t = dp / c
+    if t < 0.0 { return -1.0 }
+    let at = madd(r.p, r.d, t).sub(l.co)
+    if at.dot(at) < l.radius * l.radius && t > r.tmin && t < r.tmax { t } else { -1.0 }
+}
+
+@derive(Copy)
+struct RectSample { p: math.Vec3, pdf: f32 }
+
+/// `area_light_rect_sample`: a rectangle by the solid angle it covers.
+priv fn rect_sample(p: math.Vec3, light_p: math.Vec3, x: math.Vec3, len_u: f32, y: math.Vec3, len_v: f32, r: math.Vec2, move_point: bool) -> RectSample {
+    let z = x.cross(y)
+    let dir = light_p.sub(p)
+    let z0 = dir.dot(z)
+    if z0 > 0.0 { z = z.neg(); z0 = -z0 }
+    let xc = dir.dot(x)
+    let yc = dir.dot(y)
+    let x0 = xc - 0.5 * len_u
+    let x1 = xc + 0.5 * len_u
+    let y0 = yc - 0.5 * len_v
+    let y1 = yc + 0.5 * len_v
+    let zz = z0 * z0
+    let nx = -y0 / (y0 * y0 + zz).sqrt()
+    let ny = x1 / (x1 * x1 + zz).sqrt()
+    let nz = y1 / (y1 * y1 + zz).sqrt()
+    let nw = -x0 / (x0 * x0 + zz).sqrt()
+    let g0 = safe_asin(-nx * ny)
+    let g1 = safe_asin(-ny * nz)
+    let g2 = safe_asin(-nz * nw)
+    let g3 = safe_asin(-nw * nx)
+    let s = -(g0 + g1 + g2 + g3)
+    let out = RectSample { p: light_p, pdf: 0.0 }
+    if move_point {
+        let au = r.x * s + g2 + g3
+        let fu = safe_div(au.cos() * nx + nz, au.sin())
+        let cu = fclamp(std.f32.copysign(1.0 / (fu * fu + nx * nx).sqrt(), fu), -1.0, 1.0)
+        let xu = fclamp(-(cu * z0) / fmax((1.0 - cu * cu).sqrt(), 0.0000001), x0, x1)
+        let d2 = xu * xu + zz
+        let h0 = y0 / (d2 + y0 * y0).sqrt()
+        let h1 = y1 / (d2 + y1 * y1).sqrt()
+        let hv = h0 + r.y * (h1 - h0)
+        let hv2 = hv * hv
+        let yv = if hv2 < 1.0 - 0.000001 { hv * (d2 / (1.0 - hv2)).sqrt() } else { y1 }
+        out.p = p.add(blend3(x, xu, y, yv, z, z0))
+    }
+    let least = fmin(fmin(nx * nx, ny * ny), fmin(nz * nz, nw * nw))
+    if s < 0.00001 || least > 0.99999 {
+        let t = len3(dir)
+        out.pdf = safe_div(-t * t * t, z0 * len_u * len_v)
+    } else { out.pdf = 1.0 / s }
+    out
+}
+
+/// `area_light_spread_attenuation`
+priv fn spread_attenuation(l: KLight, d: math.Vec3) -> f32 {
+    let i = d.neg()
+    let tan_a = len3(i.cross(l.dir)) / i.dot(l.dir)
+    if l.tan_half_spread == 0.0 { return if tan_a > 0.00001 { 0.0 } else { PI } }
+    fmax((l.tan_half_spread - tan_a) * l.normalize_spread, 0.0)
+}
+
+/// The part of an area light worth sampling.
+@derive(Copy)
+struct Patch { p: math.Vec3, axis_u: math.Vec3, axis_v: math.Vec3, len_u: f32, len_v: f32, rectangle: bool }
+
+/// `area_light_spread_clamp_light`; false when no part of the light reaches `p`.
+priv fn clamp_to_spread(p: math.Vec3, ng: math.Vec3, tan_half: f32, mut a: Patch) -> bool {
+    let t = ng.dot(p.sub(a.p))
+    let closest = madd(p, ng, -t)
+    let r_spread = t * tan_half
+    let su = a.axis_u.dot(closest.sub(a.p))
+    let sv = a.axis_v.dot(closest.sub(a.p))
+    let round = !a.rectangle && a.len_u == a.len_v
+    let circle = r_spread == 0.0
+    if round && !circle {
+        let dist = (su * su + sv * sv).sqrt()
+        let r = a.len_u * 0.5
+        if dist >= r + r_spread { return false }
+        circle = dist <= (r - r_spread).abs() && r_spread < r
+        if dist > (r - r_spread).abs() {
+            let lu = r + r_spread - dist
+            let lv = if (r * r - r_spread * r_spread).abs() >= dist * dist { 2.0 * fmin(r, r_spread) }
+                else { (sqr(2.0 * r_spread) - sqr(dist + (r_spread * r_spread - r * r) / dist)).sqrt() }
+            let light_area = PI * r * r
+            let spread_area = PI * r_spread * r_spread
+            if lu * lv < fmin(light_area, spread_area) {
+                a.rectangle = true
+                a.axis_u = normalize(a.p.sub(closest))
+                a.axis_v = rotate_around_axis(a.axis_u, ng, PI_2)
+                a.len_u = lu
+                a.len_v = lv
+                a.p = a.p.add(closest).add(a.axis_u.scale(r_spread - r)).scale(0.5)
+                return true
+            }
+            circle = spread_area < light_area
+        }
+    } else if !round && !circle {
+        let min_u = fmax(su - r_spread, -a.len_u * 0.5)
+        let max_u = fmin(su + r_spread, a.len_u * 0.5)
+        let min_v = fmax(sv - r_spread, -a.len_v * 0.5)
+        let max_v = fmin(sv + r_spread, a.len_v * 0.5)
+        if min_u >= max_u || min_v >= max_v { return false }
+        let lu = max_u - min_u
+        let lv = max_v - min_v
+        let ellipse_area = if a.rectangle { FLT_MAX } else { PI_4 * a.len_u * a.len_v }
+        let spread_area = PI * r_spread * r_spread
+        if a.rectangle || lu * lv < fmin(ellipse_area, spread_area) {
+            a.rectangle = true
+            a.p = madd(madd(a.p, a.axis_u, 0.5 * (min_u + max_u)), a.axis_v, 0.5 * (min_v + max_v))
+            a.len_u = lu
+            a.len_v = lv
+            return true
+        }
+        circle = spread_area < ellipse_area
+    }
+    if circle {
+        a.rectangle = false
+        a.p = madd(madd(a.p, a.axis_u, su), a.axis_v, sv)
+        a.len_u = r_spread * 2.0
+        a.len_v = r_spread * 2.0
+    }
+    true
+}
+
+/// `area_light_eval`
+priv fn eval_area(l: KLight, p: math.Vec3, r: math.Vec2, move_point: bool, in_volume: bool, mut ls: LightSample) -> bool {
+    let inv = l.invarea.abs()
+    let a = Patch { p: ls.p, axis_u: l.axis_u, axis_v: l.axis_v, len_u: l.len_u, len_v: l.len_v, rectangle: l.invarea > 0.0 }
+    if in_volume {
+        let u = a.axis_u.scale(a.len_u * 0.5)
+        let v = a.axis_v.scale(a.len_v * 0.5)
+        a.p = a.p.add(if a.rectangle { u.scale(2.0 * r.x - 1.0).add(v.scale(2.0 * r.y - 1.0)) } else { on_ellipse(u, v, r) })
+        ls.pdf = inv
+    } else {
+        if l.normalize_spread > 0.0 && !clamp_to_spread(p, l.dir, l.tan_half_spread, mut a) { return false }
+        if a.rectangle {
+            let s = rect_sample(p, a.p, a.axis_u, a.len_u, a.axis_v, a.len_v, r, move_point)
+            ls.pdf = s.pdf
+            a.p = s.p
+        } else if l.tan_half_spread == 0.0 { ls.pdf = 1.0 } else {
+            if move_point { a.p = a.p.add(on_ellipse(a.axis_u.scale(a.len_u * 0.5), a.axis_v.scale(a.len_v * 0.5), r)) }
+            ls.pdf = 4.0 * INV_PI / (a.len_u * a.len_v)
+        }
+    }
+    if move_point {
+        ls.p = a.p
+        let to = normalize_len(ls.p.sub(p))
+        ls.d = to.d
+        ls.t = to.t
+    }
+    ls.eval_fac = INV_PI * inv
+    if l.normalize_spread > 0.0 { ls.eval_fac *= spread_attenuation(l, ls.d) }
+    if in_volume || (!a.rectangle && l.tan_half_spread > 0.0) { ls.pdf *= area_to_solid_angle(l.dir, ls.d.neg(), ls.t) }
+    in_volume || ls.eval_fac > 0.0
+}
+
+/// `area_light_sample`
+priv fn sample_area(l: KLight, r: math.Vec2, p: math.Vec3, in_volume: bool, mut ls: LightSample) -> bool {
+    ls.p = l.co
+    ls.ng = l.dir
+    if !in_volume && ls.p.sub(p).dot(ls.ng) > 0.0 { return false }
+    if !eval_area(l, p, r, true, in_volume, mut ls) { return false }
+    if !in_volume && l.normalize_spread > 0.0 {
+        let on = ls.p.sub(l.co)
+        let u = on.dot(l.axis_u) / ((0.5 + 0.0000001) * l.len_u + 0.000001)
+        let v = on.dot(l.axis_v) / ((0.5 + 0.0000001) * l.len_v + 0.000001)
+        if l.invarea < 0.0 { if u * u + v * v > 1.0 { return false } } else if u.abs() > 1.0 || v.abs() > 1.0 { return false }
+    }
+    true
+}
+
+/// `ray_quad_intersect` on an area light's shape; negative when it misses.
+priv fn hit_quad(p: math.Vec3, d: math.Vec3, tmin: f32, tmax: f32, l: KLight) -> f32 {
+    let t = -(p.dot(l.dir) - l.co.dot(l.dir)) / d.dot(l.dir)
+    if !(t > tmin && t < tmax) { return -1.0 }
+    let on = madd(p, d, t).sub(l.co)
+    let u = on.dot(l.axis_u) / l.len_u
+    let v = on.dot(l.axis_v) / l.len_v
+    if u < -0.5 || u > 0.5 || v < -0.5 || v > 0.5 || (l.invarea < 0.0 && u * u + v * v > 0.25) { return -1.0 }
+    t
+}
+
+/// `background_light_sample` and the sampling of every light but triangles: `light_sample` on one lamp.
+priv fn Kernel.sample_lamp(k: Kernel, lamp: u32, r: math.Vec2, p: math.Vec3, n: math.Vec3, transmits: bool, in_volume: bool, flag: u32, mut ls: LightSample) -> bool {
+    let l = k.lights.lights[lamp.to_u64()]
+    if flag & PATH_CATCHER_PASS != 0 && l.shader & SHADER_EXCLUDE_CATCHER != 0 { return false }
+    ls.kind = l.kind
+    ls.shader = l.shader
+    ls.object = l.object
+    ls.prim = lamp
+    ls.group = k.object(l.object).lightgroup
+    if l.kind == LIGHT_SUN || l.kind == LIGHT_BACKGROUND {
+        ls.t = FLT_MAX
+        if in_volume {
+            // Only a place holder: the light is sampled again from the scatter point.
+            ls.p = ZERO3
+            ls.ng = ZERO3
+            ls.d = ZERO3
+            ls.pdf = 1.0
+            ls.eval_fac = 0.0
+            return true
+        }
+        if l.kind == LIGHT_SUN {
+            let s = sample_cone(l.co, l.one_minus_cos, r)
+            ls.ng = s.d
+            ls.pdf = s.pdf
+            ls.eval_fac = l.eval_fac
+        } else {
+            let s = k.sample_background(p, r)
+            ls.ng = s.d.neg()
+            ls.pdf = s.pdf
+            ls.eval_fac = 1.0
+        }
+        ls.p = ls.ng
+        ls.d = ls.ng.neg()
+    } else if l.kind == LIGHT_AREA {
+        if !sample_area(l, r, p, in_volume, mut ls) { return false }
+    } else if !sample_bulb(k, l, r, p, n, transmits, in_volume, mut ls) { return false }
+    in_volume || ls.pdf > 0.0
+}
+
+/// `light_sample_update`: the same point on the lamp seen from `p`, with its chance per area rather than per angle.
+fn Kernel.move_light_sample(k: Kernel, mut ls: LightSample, p: math.Vec3, n: math.Vec3, flag: u32) {
+    let l = k.lights.lights[ls.prim.to_u64()]
+    if l.kind == LIGHT_POINT || l.kind == LIGHT_SPOT {
+        let to = normalize_len(ls.p.sub(p))
+        ls.d = to.d
+        ls.t = to.t
+        ls.eval_fac = l.eval_fac
+        let outside = true
+        if l.is_sphere {
+            let from = p.sub(l.co)
+            let d_sq = from.dot(from)
+            let r_sq = sqr(l.radius)
+            let t_sq = sqr(ls.t)
+            ls.pdf = bulb_pdf(l, d_sq, r_sq, n, ls.d, flag) * (0.5 * (d_sq - r_sq - t_sq).abs() / (l.radius * ls.t * t_sq))
+            ls.ng = normalize(ls.p.sub(l.co))
+            outside = d_sq > r_sq
+        } else {
+            ls.pdf = ls.eval_fac * 4.0 * PI
+            ls.ng = ls.d.neg()
+        }
+        if l.kind == LIGHT_SPOT && outside { ls.eval_fac *= spot_attenuation(l, spot_local(k, l, ls.d.neg())) }
+    } else if l.kind == LIGHT_AREA {
+        if l.tan_half_spread == 0.0 { eval_area(l, p, ZERO2, true, false, mut ls) } else {
+            let to = normalize_len(ls.p.sub(p))
+            ls.d = to.d
+            ls.t = to.t
+            eval_area(l, p, ZERO2, false, false, mut ls)
+            ls.pdf /= area_to_solid_angle(ls.ng, ls.d.neg(), ls.t)
+        }
+    }
+    ls.pdf *= ls.pdf_selection
+}
+
+/// `triangle_world_space_vertices`; a negative time means the middle of the shutter.
+pub fn Kernel.world_triangle(k: Kernel, object: u32, prim: u32, time: f32) -> Tri {
+    let ob = k.object(object)
+    let t = if time >= 0.0 { k.triangle(object, prim, time) } else { k.triangle_center(object, prim) }
+    if ob.flag & OB_APPLIED != 0 { return t }
+    let m = if ob.flag & OB_MOTION != 0 { k.transform_at(object, if time >= 0.0 { time } else { 0.5 }) } else { ob.tfm }
+    Tri { a: m.point(t.a), b: m.point(t.b), c: m.point(t.c) }
+}
+
+/// The part of a triangle's sampling pdf that the flat distribution adds.
+priv fn Kernel.triangle_share(k: Kernel, object: u32, prim: u32, area: f32) -> f32 {
+    let flag = k.object(object).flag
+    let a = area
+    if area != 0.0 && (flag & OB_VERTEX_MOTION != 0 || flag & OB_APPLIED == 0) { a = triangle_area(k.world_triangle(object, prim, -1.0)) }
+    a * k.lights.pdf_triangles
+}
+
+priv fn longest_edge_sqr(t: Tri) -> f32 {
+    let e0 = t.b.sub(t.a)
+    let e1 = t.c.sub(t.a)
+    let e2 = t.c.sub(t.b)
+    fmax(e0.dot(e0), fmax(e1.dot(e1), e2.dot(e2)))
+}
+
+/// `triangle_light_pdf`: how likely the shaded point `s` was drawn from its triangle.
+pub fn Kernel.triangle_pdf(k: Kernel, s: Shading, t: f32) -> f32 {
+    let v = k.world_triangle(s.object, s.prim, s.time)
+    let n = v.b.sub(v.a).cross(v.c.sub(v.a))
+    let plane = n.dot(s.wi.scale(t)).abs() / n.dot(n)
+    let area = 0.5 * len3(n)
+    let pdf: f32 = 0.0
+    if longest_edge_sqr(v) > plane * plane {
+        let from = madd(s.p, s.wi, t)
+        let a = safe_normalize(v.a.sub(from))
+        let b = safe_normalize(v.b.sub(from))
+        let c = safe_normalize(v.c.sub(from))
+        let solid = 2.0 * fast_atan2(a.dot(kernel_cross(b, c)).abs(), 1.0 + b.dot(c) + a.dot(c) + a.dot(b))
+        if solid == 0.0 { return 0.0 }
+        pdf = 1.0 / solid
+    } else {
+        if area == 0.0 { return 0.0 }
+        let c = s.ng.dot(s.wi).abs()
+        pdf = (if c == 0.0 { 0.0 } else { t * t / c }) / area
+    }
+    if !k.settings.light_tree { pdf *= k.triangle_share(s.object, s.prim, area) }
+    pdf
+}
+
+/// `triangle_light_sample`
+priv fn Kernel.sample_triangle(k: Kernel, prim: u32, object: u32, r: math.Vec2, time: f32, p: math.Vec3, in_volume: bool, mut ls: LightSample) -> bool {
+    let v = k.world_triangle(object, prim, time)
+    let n0 = v.b.sub(v.a).cross(v.c.sub(v.a))
+    if k.object(object).flag & OB_NEGATIVE != 0 { n0 = n0.neg() }
+    let shader = k.tri_shader[prim.to_u64()]
+    let plane = n0.dot(v.a.sub(p)) / n0.dot(n0)
+    let side = if plane > 0.0 { SD_MIS_BACK } else { SD_MIS_FRONT }
+    if !in_volume && k.flags_of(shader) & side == 0 { return false }
+    let n = normalize_len(n0)
+    let area = 0.5 * n.t
+    ls.ng = n.d
+    ls.eval_fac = 1.0
+    ls.object = object
+    ls.prim = prim
+    ls.shader = shader | SHADER_USE_MIS
+    ls.kind = LIGHT_TRIANGLE
+    ls.group = k.object(object).lightgroup
+    if !in_volume && longest_edge_sqr(v) > plane * plane {
+        let a = safe_normalize(v.a.sub(p))
+        let b = safe_normalize(v.b.sub(p))
+        let c = safe_normalize(v.c.sub(p))
+        let cos_a = b.dot(c)
+        let cos_b = a.dot(c)
+        let cos_c = a.dot(b)
+        let solid = 2.0 * fast_atan2(a.dot(kernel_cross(b, c)).abs(), 1.0 + cos_a + cos_b + cos_c)
+        let cos_alpha = safe_normalize(kernel_cross(a, b)).dot(safe_normalize(kernel_cross(a, c)))
+        let sin_alpha = sin_from_cos(cos_alpha)
+        let alpha = safe_acos(cos_alpha)
+        let phi = fast_sincos(std.f32.fma(r.x, solid, -alpha))
+        let u = phi.c - cos_alpha
+        let w = std.f32.fma(sin_alpha, cos_c, phi.s)
+        let num = std.f32.fma(std.f32.fma(w, phi.c, -u * phi.s), cos_alpha, -w)
+        let den = std.f32.fma(w, phi.s, u * phi.c) * sin_alpha
+        let q = if den == 0.0 { 1.0 } else { num / den }
+        let uu = safe_normalize(madd(c, a, -cos_b))
+        let c_ = safe_normalize(a.scale(q).add(uu.scale(sin_from_cos(q))))
+        let z = 1.0 - r.y * (1.0 - c_.dot(b))
+        ls.d = b.scale(z).add(safe_normalize(madd(c_, b, -c_.dot(b))).scale(sin_from_cos(z)))
+        let h = hit_triangle(p, ls.d, 0.0, FLT_MAX, v)
+        if !h.hit || solid == 0.0 { ls.pdf = 0.0; return false }
+        ls.t = h.t
+        ls.p = madd(p, ls.d, ls.t)
+        ls.pdf = 1.0 / solid
+    } else {
+        if area == 0.0 { return false }
+        let u = r.x
+        let w = r.y
+        if w > u { u *= 0.5; w -= u } else { w *= 0.5; u -= w }
+        ls.p = blend3(v.a, 1.0 - u - w, v.b, u, v.c, w)
+        let to = normalize_len(ls.p.sub(p))
+        ls.d = to.d
+        ls.t = to.t
+        let c = ls.ng.dot(ls.d).abs()
+        ls.pdf = (if c == 0.0 { 0.0 } else { ls.t * ls.t / c }) / area
+    }
+    if !k.settings.light_tree { ls.pdf_selection = k.triangle_share(object, prim, area) }
+    ls.pdf > 0.0
+}
+
+/// `light_distribution_sample`
+priv fn LightData.pick(d: LightData, r: f32) -> u32 {
+    let first: u64 = 0
+    let len = d.distribution.len()
+    while len > 0 {
+        let half = len / 2
+        if r < d.distribution[first + half].total { len = half } else { first += half + 1; len -= half + 1 }
+    }
+    let last = d.distribution.len() - 2
+    std.num.min(if first == 0 { 0 } else { first - 1 }, last).to_u32()
+}
+
+/// `light_sample_from_position` and `light_sample_from_volume_segment`: picks a light and a point on it. In a
+/// volume, `n` is the ray's direction and `t` its length.
+pub fn Kernel.sample_light(
+    k: Kernel, r: math.Vec3, time: f32, p: math.Vec3, n: math.Vec3, t: f32, receiver: u32, transmits: bool, bounce: u32, flag: u32, in_volume: bool,
+) -> Option<LightSample> {
+    if !k.lights.use_direct_light { return .None }
+    let ls = LightSample {}
+    let prim: i32 = 0
+    let object = NONE
+    let exclude: u32 = 0
+    if k.settings.light_tree {
+        if !k.pick_from_tree(r.z, p, n, t, receiver, transmits, in_volume, mut ls) { return .None }
+        let e = k.lights.tree.emitters[ls.emitter.to_u64()]
+        prim = e.prim
+        exclude = e.exclude
+        object = if prim >= 0 { ls.object } else { e.object }
+    } else {
+        ls.emitter = k.lights.pick(r.z)
+        ls.pdf_selection = k.lights.pdf_lights
+        let e = k.lights.distribution[ls.emitter.to_u64()]
+        prim = e.prim
+        exclude = e.exclude
+        object = e.object
+    }
+    if !k.linked(receiver, object) { return .None }
+    let uv = v2(r.x, r.y)
+    if prim >= 0 {
+        if flag & PATH_CATCHER_PASS != 0 && k.object(object).flag & OB_CATCHER == 0 { return .None }
+        if !k.sample_triangle(prim.to_u32(), object, uv, time, p, in_volume, mut ls) { return .None }
+        ls.shader |= exclude
+    } else {
+        let lamp = (-1 - prim).to_u32()
+        if bounce > k.lights.lights[lamp.to_u64()].max_bounces { return .None }
+        if !k.sample_lamp(lamp, uv, p, n, transmits, in_volume, flag, mut ls) { return .None }
+    }
+    ls.pdf *= ls.pdf_selection
+    if in_volume || ls.pdf > 0.0 { .Some(ls) } else { .None }
+}
+
+/// Reuse the emitter drawn for the segment, now sampling its shape from the scattering point.
+fn Kernel.resample_volume_light(k: Kernel, first: LightSample, r: math.Vec3, p: math.Vec3, time: f32, flag: u32) -> Option<LightSample> {
+    let ls = first
+    let uv = v2(r.x, r.y)
+    if first.kind == LIGHT_TRIANGLE {
+        if !k.sample_triangle(first.prim, first.object, uv, time, p, false, mut ls) { return .None }
+        ls.shader |= first.shader & SHADER_EXCLUDE_ANY
+    } else if !k.sample_lamp(first.prim, uv, p, ZERO3, true, false, flag, mut ls) { return .None }
+    ls.pdf *= ls.pdf_selection
+    if ls.pdf > 0.0 { .Some(ls) } else { .None }
+}
+
+/// `lights_intersect`: lamps with a size in front of what the ray already hit.
+pub fn Kernel.hit_lamps(k: Kernel, ray: Ray, visibility: u32, flag: u32, last: Hit, receiver: u32, cull: bool, mut h: Hit) {
+    for i in 0..k.lights.num_lights {
+        let l: view KLight = k.lights.lights[i.to_u64()]
+        if l.kind == LIGHT_SUN || l.kind == LIGHT_BACKGROUND || (cull && l.use_caustics) { continue }
+        let camera = visibility & VISIBLE_CAMERA != 0
+        if camera { if l.shader & SHADER_EXCLUDE_CAMERA != 0 { continue } } else if l.shader & SHADER_USE_MIS == 0 { continue }
+        if flag & PATH_CATCHER_PASS != 0 && l.shader & SHADER_EXCLUDE_CATCHER != 0 { continue }
+        if !camera && k.use_shadow_linking && k.object(l.object).shadow_set_membership != 0xffff_ffff_ffff_ffff { continue }
+        if !camera && !k.linked(receiver, l.object) { continue }
+        let t = if l.kind == LIGHT_AREA { if ray.d.dot(l.dir) >= 0.0 || l.invarea == 0.0 { -1.0 } else { hit_quad(ray.p, ray.d, ray.tmin, ray.tmax, l) } }
+            else { hit_bulb(l, ray) }
+        if t < 0.0 || !(t < h.t) || (last.prim == i && last.object == l.object && last.kind == PRIM_LAMP) { continue }
+        h = Hit { t, u: 0.0, v: 0.0, prim: i, object: l.object, kind: PRIM_LAMP }
+    }
+}
+
+/// `light_eval_from_intersection`
+pub fn Kernel.eval_lamp(k: Kernel, lamp: u32, p: math.Vec3, d: math.Vec3, t: f32, n: math.Vec3, flag: u32) -> LightEval {
+    let l = k.lights.lights[lamp.to_u64()]
+    if l.kind != LIGHT_AREA { return eval_bulb(k, l, p, d, t, n, flag) }
+    let ls = LightSample { t, p: l.co, d, ng: l.dir }
+    if !eval_area(l, p, ZERO2, false, false, mut ls) { return NO_LIGHT }
+    LightEval { eval_fac: ls.eval_fac, pdf: ls.pdf }
+}
+
+/// `sun_light_eval_from_intersection`
+pub fn eval_sun(l: KLight, d: math.Vec3) -> LightEval {
+    if l.angle == 0.0 || vector_angle(l.co.neg(), d) > l.angle { return NO_LIGHT }
+    LightEval { eval_fac: l.eval_fac, pdf: l.sun_pdf }
+}
+
+@derive(Copy)
+pub struct LampPoint { ng: math.Vec3, uv: math.Vec2 }
+
+/// `light_normal_uv_from_position`: the normal and texture coordinates of a point on a lamp.
+pub fn Kernel.lamp_point(k: Kernel, lamp: u32, p: math.Vec3, d: math.Vec3) -> LampPoint {
+    let l = k.lights.lights[lamp.to_u64()]
+    let itfm = k.object(l.object).itfm
+    if l.kind == LIGHT_AREA {
+        let on = p.sub(l.co)
+        let u = fclamp(on.dot(l.axis_u) / l.len_u, -0.5, 0.5)
+        let v = fclamp(on.dot(l.axis_v) / l.len_v, -0.5, 0.5)
+        return LampPoint { ng: l.dir, uv: v2(v + 0.5, -u - v) }
+    }
+    if l.kind == LIGHT_SUN {
+        let fac = l.half_inv_sin / len3(d.sub(l.co))
+        let u = d.dot(v3(itfm.xx, itfm.xy, itfm.xz)) * fac
+        let v = d.dot(v3(itfm.yx, itfm.yy, itfm.yz)) * fac
+        return LampPoint { ng: d.neg(), uv: v2(v + 0.5, -u - v) }
+    }
+    let ng = if l.is_sphere { normalize(p.sub(l.co)) } else { d.neg() }
+    if l.kind == LIGHT_SPOT {
+        let r = spot_local(k, l, d.neg())
+        let f = l.half_cot_half_spot / r.z
+        return LampPoint { ng, uv: v2(r.y * f + 0.5, -(r.x + r.y) * f) }
+    }
+    let q = itfm.dir(ng)
+    let len = len3(q)
+    let u: f32 = 0.0
+    let v: f32 = 0.0
+    if len > 0.0 {
+        if !(q.x == 0.0 && q.y == 0.0) { u = 0.5 - q.x.atan2(q.y) * INV_2PI }
+        v = 1.0 - safe_acos(q.z / len) * INV_PI
+    }
+    LampPoint { ng, uv: v2(v, 1.0 - u - v) }
+}
+
+/// `lights_intersect_shadow_linked`: of the shadow-linked lamps a ray meets, keeps one by chance. `count` is how
+/// many linked lights were met before, and the new count comes back.
+fn Kernel.hit_linked_lamps(k: Kernel, ray: Ray, visibility: u32, flag: u32, last: Hit, receiver: u32, mut rng: Lcg, count: u32, mut h: Hit) -> u32 {
+    let n = count
+    for i in 0..k.lights.num_lights {
+        let l: view KLight = k.lights.lights[i.to_u64()]
+        let camera = visibility & VISIBLE_CAMERA != 0
+        if l.kind == LIGHT_BACKGROUND || k.object(l.object).shadow_set_membership == 0xffff_ffff_ffff_ffff { continue }
+        if (camera && l.shader & SHADER_EXCLUDE_CAMERA != 0) || (!camera && l.shader & SHADER_USE_MIS == 0) { continue }
+        if flag & PATH_CATCHER_PASS != 0 && l.shader & SHADER_EXCLUDE_CATCHER != 0 { continue }
+        if !camera && !k.linked(receiver, l.object) { continue }
+        let t = if l.kind == LIGHT_SUN { if ray.tmax != FLT_MAX || eval_sun(l, ray.d).eval_fac == 0.0 { -1.0 } else { FLT_MAX } }
+            else if l.kind == LIGHT_AREA { if ray.d.dot(l.dir) >= 0.0 || l.invarea == 0.0 { -1.0 } else { hit_quad(ray.p, ray.d, ray.tmin, ray.tmax, l) } }
+            else { hit_bulb(l, ray) }
+        if t < 0.0 || (last.prim == i && last.object == l.object && last.kind == PRIM_LAMP) { continue }
+        n += 1
+        if h.prim != NONE && rng.next() > 1.0 / n.to_f32() { continue }
+        h = Hit { t, u: 0.0, v: 0.0, prim: i, object: l.object, kind: PRIM_LAMP }
+    }
+    n
+}

@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/blenkernel/intern/multires_reshape.cc,
+// multires_reshape_util.cc, multires_reshape_vertcos.cc, multires_reshape_ccg.cc,
+// multires_reshape_smooth.cc, multires_reshape_subdivide.cc and multires_reshape_apply_base.cc.
+
+/// Writing multires displacement: from new positions, for more levels, and against a new base mesh.
+namespace subdiv
+
+/// How a finer level continues the one below it.
+@derive(Copy, Eq, Show)
+pub enum Smoothing {
+    Smooth,
+    /// Only the coarse edges stay straight.
+    Simple,
+    /// Everything stays flat.
+    Linear,
+}
+
+/// Which creases shape the levels above the one that was changed.
+@derive(Copy, Eq)
+priv struct Creased { edges: bool, verts: bool }
+
+/// Object space positions of all grid points, displaced but not averaged between grids.
+pub fn Subdiv.raise(s: Subdiv, mesh: Surface, d: Displacement, level: u64) -> Vec<math.Vec3> {
+    let size = grid_size(level)
+    let out: Vec<math.Vec3> = Vec.with_capacity(mesh.corner_verts.len() * size * size)
+    let frames: Vec<Frame> = []
+    for f in 0..mesh.face_offsets.len() - 1 {
+        let start = mesh.face_offsets[f].to_u64()
+        let sides = mesh.face_offsets[f + 1].to_u64() - start
+        s.face_frames(mesh, f, size - 1, mut frames)
+        for i in 0..frames.len() {
+            let c = i / (size * size)
+            let offset = frames[i].tangent(sides, c).to_object(d.at(start + c, size - 1, i % size, i / size % size))
+            out.push(Blend.plus(frames[i].p, offset, 1.0))
+        }
+    }
+    out
+}
+
+/// The displacement that puts all grid points at the given object space positions.
+pub fn Subdiv.displacement_to(s: Subdiv, mesh: Surface, level: u64, points: [math.Vec3]) -> Displacement {
+    let out = Displacement.none(mesh, level)
+    let all_of = out.grids.view_of_mut()
+    s.displacement_range(mesh, grid_size(level), points, 0, mut all_of)
+    out
+}
+
+/// `displacement_to` on many threads.
+pub fn Subdiv.displacement_to_par(s: Subdiv, mesh: Surface, level: u64, points: [math.Vec3]) -> Displacement needs { std.tasks.Tasks } {
+    let out = Displacement.none(mesh, level)
+    let size = grid_size(level)
+    let chunk = chunk_for(mesh.face_offsets, size * size)
+    let all_of = out.grids.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut all_of, chunk) { i, mut part => s.displacement_range(mesh, size, points, i * chunk, mut part) }
+    out
+}
+
+priv fn Subdiv.displacement_range(s: Subdiv, mesh: Surface, size: u64, points: [math.Vec3], from: u64, mut dst: [math.Vec3]) {
+    let area = size * size
+    let frames: Vec<Frame> = []
+    let f = group_at(mesh.face_offsets, area, from)
+    while f + 1 < mesh.face_offsets.len() && area * mesh.face_offsets[f].to_u64() < from + dst.len() {
+        let start = mesh.face_offsets[f].to_u64()
+        let sides = mesh.face_offsets[f + 1].to_u64() - start
+        s.face_frames(mesh, f, size - 1, mut frames)
+        for i in std.num.max(start * area, from)..std.num.min((start + sides) * area, from + dst.len()) {
+            let x = frames[i - start * area]
+            dst[i - from] = x.tangent(sides, i / area - start).from_object(sub(points[i], x.p))
+        }
+        f += 1
+    }
+}
+
+/// New displacement that gives the mesh `t` of a level these vertices. Levels above it keep their
+/// details. Follows the creases of `mesh`, even where the modifier ignores them, as Blender does.
+pub fn Subdiv.reshape(s: Subdiv, mesh: Surface, t: MeshTopology, positions: [math.Vec3], old: Displacement) -> Displacement fails { TopologyError } {
+    let at_grid = t.grid_verts(mesh)
+    let points: Vec<math.Vec3> = [positions[v.to_u64()] for v in at_grid]
+    s.reshape_points(mesh, t, points, old, Creased { edges: true, verts: true })?
+}
+
+/// New displacement from grids that were changed. Ignores creases above their level, as Blender does.
+pub fn Subdiv.reshape_grids(s: Subdiv, mesh: Surface, t: MeshTopology, g: Grids, old: Displacement) -> Displacement fails { TopologyError } {
+    s.reshape_points(mesh, t, g.positions, old, Creased { edges: false, verts: false })?
+}
+
+priv fn Subdiv.reshape_points(s: Subdiv, mesh: Surface, t: MeshTopology, points: [math.Vec3], old: Displacement, creased: Creased) -> Displacement fails { TopologyError } {
+    if grid_size(old.level) == t.cuts / 2 + 1 { return s.displacement_to(mesh, old.level, points) }
+    let base = s.raise(mesh, old, old.level)
+    let all = s.continued(mesh, t, points, old.level, .Smooth, creased, .Some(base))?
+    s.displacement_to(mesh, old.level, all)
+}
+
+/// Displacement for the first level: none, or for `Simple` and `Linear` what keeps the mesh straight.
+pub fn Subdiv.first_level(s: Subdiv, mesh: Surface, coarse: [math.Vec3], how: Smoothing) -> Displacement {
+    if how == .Smooth { return Displacement.none(mesh, 1) }
+    s.displacement_to(mesh, 1, flat_grids(mesh, coarse))
+}
+
+pub fn Displacement.none(mesh: Surface, level: u64) -> Displacement {
+    Displacement { level, grids: Vec.filled(mesh.corner_verts.len() * grid_size(level) * grid_size(level), math.Vec3.ZERO) }
+}
+
+/// Displacement for one more level.
+pub fn Subdiv.subdivide(s: Subdiv, mesh: Surface, d: Displacement, how: Smoothing) -> Displacement fails { TopologyError } {
+    let t = MeshTopology.new(mesh, d.level)
+    let points = s.raise(mesh, d, d.level)
+    let before: Option<Vec<math.Vec3>> = .None
+    // As if everything there is had been sculpted onto the limit surface just now.
+    if how == .Smooth { before = .Some(s.raise(mesh, Displacement.none(mesh, 1), d.level + 1)) }
+    let all = s.continued(mesh, t, points, d.level + 1, how, Creased { edges: false, verts: true }, before)?
+    s.displacement_to(mesh, d.level + 1, all)
+}
+
+/// Points of the first level without smoothing: the middle of the face, of both edges, the corner.
+priv fn flat_grids(mesh: Surface, coarse: [math.Vec3]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity(4 * mesh.corner_verts.len())
+    for f in 0..mesh.face_offsets.len() - 1 {
+        let start = mesh.face_offsets[f].to_u64()
+        let end = mesh.face_offsets[f + 1].to_u64()
+        let middle = math.Vec3.ZERO
+        for c in start..end { middle = Blend.plus(middle, coarse[mesh.corner_verts[c].to_u64()], 1.0) }
+        middle = Blend.times(middle, 1.0 / (end - start).to_f32())
+        for c in start..end {
+            let own = coarse[mesh.corner_verts[c].to_u64()]
+            let next = coarse[mesh.corner_verts[if c + 1 == end { start } else { c + 1 }].to_u64()]
+            let prev = coarse[mesh.corner_verts[if c == start { end - 1 } else { c - 1 }].to_u64()]
+            out.push(middle)
+            out.push(Blend.times(Blend.plus(own, next, 1.0), 0.5))
+            out.push(Blend.times(Blend.plus(own, prev, 1.0), 0.5))
+            out.push(own)
+        }
+    }
+    out
+}
+
+/// Keeps the levels up to `level`.
+pub fn Displacement.lower(d: Displacement, level: u64) -> Displacement {
+    let size = grid_size(level)
+    let from = grid_size(d.level)
+    let out = Displacement { level, grids: [] }
+    for grid in 0..d.grids.len() / (from * from) {
+        for y in 0..size { for x in 0..size { out.grids.push(d.at(grid, size - 1, x, y)) } }
+    }
+    out
+}
+
+/// The points of a finer level, `top`, from those of the mesh `t`: a subdivision surface over `t`.
+/// `before` are the finer points as they were, whose details over the old coarse points move along.
+priv fn Subdiv.continued(s: Subdiv, mesh: Surface, t: MeshTopology, points: [math.Vec3], top: u64, how: Smoothing, creased: Creased, before: Option<Vec<math.Vec3>>) -> Vec<math.Vec3> fails { TopologyError } {
+    let low = t.cuts / 2 + 1
+    let size = grid_size(top)
+    let step = (size - 1) / (low - 1)
+    let sharp_edges: Vec<f32> = Vec.filled(t.edges.len(), 0.0)
+    if how == .Linear { sharp_edges = Vec.filled(t.edges.len(), 1.0) } else {
+        for e in 0..mesh.edges.len() {
+            let k: f32 = if how == .Simple { 1.0 } else if creased.edges && mesh.edge_creases.len() > 0 { mesh.edge_creases[e] } else { 0.0 }
+            for i in 0..t.cuts { sharp_edges[e * t.cuts + i] = k }
+        }
+    }
+    let sharp_verts: Vec<f32> = Vec.filled(t.verts, 0.0)
+    if creased.verts {
+        for v in 0..mesh.vert_creases.len() {
+            if mesh.vert_creases[v] != 0.0 { sharp_verts[v] = if how == .Smooth { mesh.vert_creases[v] } else { 1.0 } }
+        }
+    }
+    let offsets: Vec<u32> = [(4 * i).to_u32() for i in 0..t.corner_verts.len() / 4 + 1]
+    let finer = Surface { verts: t.verts, edges: t.edges, face_offsets: offsets, corner_verts: t.corner_verts, corner_edges: t.corner_edges, edge_creases: sharp_edges, vert_creases: sharp_verts }
+    let settings = s.settings
+    settings.use_creases = true
+    let over = Subdiv.new(finer, [], settings)?
+    let home = t.home_points(mesh)
+
+    let was: Vec<Frame> = []
+    if before is .Some(old) {
+        let coarse: Vec<math.Vec3> = Vec.filled(t.verts, math.Vec3.ZERO)
+        for v in 0..t.verts {
+            if home[v] == ABSENT { continue }
+            let i = home[v].to_u64()
+            let grid = i / (low * low)
+            coarse[v] = old[(grid * size + i / low % low * step) * size + i % low * step]
+        }
+        over.set_positions(coarse)
+        was = Vec.filled(mesh.corner_verts.len() * size * size, Frame { p: math.Vec3.ZERO, du: math.Vec3.ZERO, dv: math.Vec3.ZERO })
+        over.each_fine_point(t, mesh, size, step, mut was)
+    }
+    let coarse: Vec<math.Vec3> = [if i == ABSENT { math.Vec3.ZERO } else { points[i.to_u64()] } for i in home]
+    over.set_positions(coarse)
+    let now: Vec<Frame> = Vec.filled(mesh.corner_verts.len() * size * size, Frame { p: math.Vec3.ZERO, du: math.Vec3.ZERO, dv: math.Vec3.ZERO })
+    over.each_fine_point(t, mesh, size, step, mut now)
+    let out: Vec<math.Vec3> = Vec.with_capacity(now.len())
+    let .Some(old) = before else {
+        for x in now { out.push(x.p) }
+        return out
+    }
+    for f in 0..mesh.face_offsets.len() - 1 {
+        let start = mesh.face_offsets[f].to_u64()
+        let sides = mesh.face_offsets[f + 1].to_u64() - start
+        for i in start * size * size..(start + sides) * size * size {
+            let c = i / (size * size) - start
+            let detail = was[i].tangent(sides, c).from_object(sub(old[i], was[i].p))
+            out.push(Blend.plus(now[i].p, now[i].tangent(sides, c).to_object(detail), 1.0))
+        }
+    }
+    out
+}
+
+/// The grid point that speaks for every vertex of the mesh, or `ABSENT` for loose ones.
+priv fn MeshTopology.home_points(t: MeshTopology, mesh: Surface) -> Vec<u32> {
+    let size = t.cuts / 2 + 1
+    let at_grid = t.grid_verts(mesh)
+    let home: Vec<u32> = Vec.filled(t.verts, ABSENT)
+    for f in 0..t.face_verts.len() - 1 {
+        let start = mesh.face_offsets[f].to_u64()
+        let sides = mesh.face_offsets[f + 1].to_u64() - start
+        for i in start * size * size..(start + sides) * size * size {
+            let c = i / (size * size) - start
+            let x = i % size
+            let y = i / size % size
+            // Grids of one face share their borders. In a quad the first and last give way on the
+            // side the others keep.
+            let turned = sides == 4 && (c == 3 || (c == 0 && y > 0))
+            if x == 0 && y > 0 && !turned { continue }
+            if y == 0 && x > 0 && sides == 4 && c >= 2 { continue }
+            let v = at_grid[i].to_u64()
+            if home[v] == ABSENT { home[v] = i.to_u32() }
+        }
+    }
+    home
+}
+
+/// The surface over the mesh `t` at every point of finer grids. Faces write shared points in turn,
+/// so the last one's derivatives stay.
+priv fn Subdiv.each_fine_point(s: Subdiv, t: MeshTopology, mesh: Surface, size: u64, step: u64, mut out: Vec<Frame>) {
+    let inverse: f32 = 1.0 / step.to_f32()
+    for f in 0..t.face_verts.len() - 1 {
+        let start = mesh.face_offsets[f].to_u64()
+        for q in t.face_faces[f].to_u64()..t.face_faces[f + 1].to_u64() {
+            let cell = t.grid_cell(mesh, f, q)
+            let at = (start + cell.corner) * size * size
+            for v in 0..step + 1 {
+                for u in 0..step + 1 {
+                    let x = cell.x[0] * (step - u) * (step - v) + cell.x[1] * u * (step - v) + cell.x[2] * u * v + cell.x[3] * (step - u) * v
+                    let y = cell.y[0] * (step - u) * (step - v) + cell.y[1] * u * (step - v) + cell.y[2] * u * v + cell.y[3] * (step - u) * v
+                    x = x / step
+                    y = y / step
+                    out[at + y * size + x] = s.frame(q, u.to_f32() * inverse, v.to_f32() * inverse)
+                }
+            }
+        }
+    }
+}
+
+/// "Apply Base": coarse positions that follow the sculpted shape, and the displacement left over
+/// them. `refit` pushes the vertices out so that smoothing brings them back to about the same place.
+/// `s` must hold `coarse`, and ends up holding the new positions.
+pub fn Subdiv.apply_base(mut s: Subdiv, mesh: Surface, coarse: [math.Vec3], d: Displacement, refit: bool) -> (Vec<math.Vec3>, Displacement) {
+    let points = s.raise(mesh, d, d.level)
+    let area = grid_size(d.level) * grid_size(d.level)
+    let base: Vec<math.Vec3> = [p for p in coarse]
+    for c in 0..mesh.corner_verts.len() { base[mesh.corner_verts[c].to_u64()] = points[(c + 1) * area - 1] }
+    if refit { base = push_out(mesh, base) }
+    s.set_positions(base)
+    let left = s.displacement_to(mesh, d.level, points)
+    (move base, move left)
+}
+
+/// Moves every vertex away from the middle of its faces' other corners, as far again as it already is.
+priv fn push_out(mesh: Surface, base: [math.Vec3]) -> Vec<math.Vec3> {
+    let seams = GridSeams.new(mesh)
+    let out: Vec<math.Vec3> = [p for p in base]
+    let around: Vec<math.Vec3> = []
+    for v in 0..mesh.verts {
+        let corners = seams.vert_offsets[v].to_u64()..seams.vert_offsets[v + 1].to_u64()
+        let middle = math.Vec3.ZERO
+        let count: f32 = 0.0
+        for k in corners {
+            let f = seams.corner_face[seams.vert_corners[k].to_u64()].to_u64()
+            for c in mesh.face_offsets[f].to_u64()..mesh.face_offsets[f + 1].to_u64() {
+                let other = mesh.corner_verts[c].to_u64()
+                if other != v { middle = Blend.plus(middle, base[other], 1.0); count += 1.0 }
+            }
+        }
+        if count == 0.0 { continue }
+        middle = Blend.times(middle, 1.0 / count)
+        let normal = math.Vec3.ZERO
+        for k in corners {
+            let f = seams.corner_face[seams.vert_corners[k].to_u64()].to_u64()
+            around.clear()
+            for c in mesh.face_offsets[f].to_u64()..mesh.face_offsets[f + 1].to_u64() {
+                let other = mesh.corner_verts[c].to_u64()
+                around.push(if other == v { middle } else { base[other] })
+            }
+            normal = Blend.plus(normal, face_normal(around), 1.0)
+        }
+        normal = unit(normal)
+        out[v] = Blend.plus(base[v], normal, dot(sub(base[v], middle), normal))
+    }
+    out
+}
+
+priv fn face_normal(p: [math.Vec3]) -> math.Vec3 {
+    if p.len() == 4 { return unit(cross(sub(p[0], p[2]), sub(p[1], p[3]))) }
+    if p.len() == 3 { return unit(cross(sub(p[0], p[1]), sub(p[1], p[2]))) }
+    let n = math.Vec3.ZERO
+    let a = p[p.len() - 1]
+    for b in p {
+        n = math.Vec3 { x: n.x + (a.y - b.y) * (a.z + b.z), y: n.y + (a.z - b.z) * (a.x + b.x), z: n.z + (a.x - b.x) * (a.y + b.y) }
+        a = b
+    }
+    let u = unit(n)
+    if u == math.Vec3.ZERO { math.Vec3 { x: 0.0, y: 0.0, z: 1.0 } } else { u }
+}
