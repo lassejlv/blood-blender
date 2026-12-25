@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/io/common/intern/mesh_utils.cc and the IO exporters' depsgraph walks.
+
+namespace formats_ops
+
+priv fn column(a: core.AttrData) -> Option<formats.Column> {
+    match a {
+        .Float(v) => .Some(.Float(v.clone())), .Int(v) => .Some(.Int(v.clone())), .Int8(v) => .Some(.Int8(v.clone())),
+        .Boolean(v) => .Some(.Bool(v.clone())), .Float2(v) => .Some(.Vec2(v.clone())), .FloatVector(v) => .Some(.Vec3(v.clone())),
+        .FloatColor(v) => .Some(.Color(v.clone())), .Quaternion(v) => .Some(.Quat(v.clone())),
+        .ByteColor(v) => .Some(.ByteColor([b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | b[3].to_u32() << 24 for b in v])),
+        .Int32x2(v) => .Some(.Int2([v[i / 2][i % 2] for i in 0..v.len() * 2])),
+        .Int16x2(v) => .Some(.Int2([v[i / 2][i % 2].to_i32() for i in 0..v.len() * 2])),
+        _ => .None,
+    }
+}
+
+priv fn from_mesh(name: str, m: core.Mesh) -> formats.Mesh {
+    let out = formats.Mesh {
+        name: name.clone(), positions: m.positions.clone(), edges: m.edges.clone(), face_offsets: m.face_offsets.clone(),
+        corner_verts: m.corner_verts.clone(), corner_edges: m.corner_edges.clone(),
+        active_uv: m.active_uv.clone(), active_color: m.active_color.clone(),
+        groups: [g.name.clone() for g in m.vertex_groups], weight_offsets: m.weight_offsets.clone(),
+        weights: [formats.Weight { group: w.group, weight: w.weight } for w in m.weights],
+    }
+    for a in m.attributes {
+        if a.name == "material_index" && a.domain == .Face && a.data is .Int(v) { out.material_index = [x.to_u32() for x in v]; continue }
+        if a.name == "sharp_face" && a.domain == .Face && a.data is .Boolean(v) { out.sharp_faces = v.clone(); continue }
+        if a.name == "sharp_edge" && a.domain == .Edge && a.data is .Boolean(v) { out.sharp_edges = v.clone(); continue }
+        if a.name == "custom_normal" { continue }
+        let .Some(values) = column(a.data) else { continue }
+        let domain: formats.Domain = match a.domain { .Point => .Point, .Edge => .Edge, .Face => .Face, .Corner => .Corner, .Curve | .Instance | .Layer => continue }
+        out.attributes.push(formats.Attribute { name: a.name.clone(), domain, values })
+    }
+    if m.attribute_index("custom_normal") is .Some(_) && m.faces_num() > 0 { out.corner_normals = geonodes.corner_normals(m) }
+    out
+}
+
+priv fn handle_type(h: core.HandleType) -> formats.Handle { match h { .Free => .Free, .Auto => .Auto, .Vector => .Vector, .Aligned => .Aligned } }
+
+priv fn from_curve(name: str, c: core.Curve) -> formats.Curves {
+    let a = formats.Curves { name: name.clone(), flat: c.dimensions == .N2d, bevel_depth: c.bevel_depth, resolution: c.resolution_u.to_u32() }
+    for sp in c.splines {
+        a.kinds.push(match sp.type { .Bezier => .Bezier, .Nurbs => .Nurbs, .Poly => .Poly })
+        a.cyclic.push(sp.use_cyclic_u)
+        a.orders.push(sp.order_u.to_u32())
+        a.material_index.push(sp.material_index.to_u32())
+        a.knots.push(if sp.use_bezier_u { if sp.use_endpoint_u { .EndpointBezier } else { .Bezier } } else if sp.use_endpoint_u { .Endpoint } else { .Normal })
+        if sp.type == .Bezier {
+            for p in sp.bezier_points {
+                a.positions.push(p.co); a.radii.push(p.radius); a.tilts.push(p.tilt); a.nurbs_weights.push(1.0)
+                a.handles_left.push(p.handle_left); a.handles_right.push(p.handle_right)
+                a.handle_types_left.push(handle_type(p.handle_left_type)); a.handle_types_right.push(handle_type(p.handle_right_type))
+            }
+        } else {
+            for p in sp.points {
+                let v = math.Vec3.new(p.co.x, p.co.y, p.co.z)
+                a.positions.push(v); a.radii.push(p.radius); a.tilts.push(p.tilt); a.nurbs_weights.push(p.weight)
+                a.handles_left.push(v); a.handles_right.push(v)
+                a.handle_types_left.push(.Free); a.handle_types_right.push(.Free)
+            }
+        }
+        a.offsets.push(a.positions.len().to_u32())
+    }
+    a
+}
+
+priv fn material_slots(d: core.Doc, list: [core.Ptr], obj: core.Object, mut seen: Map<core.Ptr, u32>, mut s: formats.Scene) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = []
+    for i in 0..list.len() {
+        let p = if i < obj.material_slots.len() && obj.material_slots[i].link == .Object { obj.material_slots[i].material } else { list[i] }
+        if !d.main.materials.has(p) { out.push(.None); continue }
+        if !seen.contains(p) {
+            let m = from_material(d, p, mut s.images)
+            seen.insert(p, s.materials.len().to_u32())
+            s.materials.push(move m)
+        }
+        out.push(seen.lookup(p))
+    }
+    out
+}
+
+/// What an exporter takes from the document.
+pub struct Wanted {
+    /// Modifiers applied. Without, meshes come as they are stored.
+    apply: bool = true,
+    render: bool = false,
+    selected_only: bool = false,
+    collection: str = "",
+    /// Curves made of points alone stay curves; everything else that has a surface becomes a mesh.
+    curves: bool = false,
+    /// Curves without a surface become a chain of edges. Without, they are left out.
+    wires: bool = false,
+}
+
+/// The mesh an object shows. Blender turns curves, surfaces, texts and metaballs into one on export.
+priv fn shown_mesh(d: core.Doc, g: core.Depsgraph, p: core.Ptr, w: Wanted) -> Option<core.Mesh> {
+    let data = d.main.objects.at(p).data
+    if d.main.meshes.get(data) is .Some(stored) && !w.apply { return .Some(stored.to_owned()) }
+    if g.mesh(d, p) is .Some(shown) {
+        let m = shown.to_owned()
+        if data.kind == .Curve && m.active_uv.is_empty() && m.attribute_index("UVMap") is .Some(_) { m.active_uv = "UVMap" }
+        return .Some(move m)
+    }
+    if w.wires && data.kind == .Curve && d.main.curves.has(data) {
+        let .Some(made) = curve_edit.shape_of(d, g, p, false) else { return .None }
+        // A bare curve becomes a chain of edges.
+        if made.curves is .Some(line) { let m = curve_edit.wire_of(line); m.materials = line.materials.clone(); return .Some(m) }
+    }
+    .None
+}
+
+priv fn put_object(d: core.Doc, g: core.Depsgraph, w: Wanted, p: core.Ptr, world: math.Mat4, selected: bool, mut seen: Map<core.Ptr, u32>, mut s: formats.Scene) {
+    let obj = d.main.objects.at(p)
+    let n = formats.Node { name: d.main.objects.name(p).to_owned(), selected, offset: .Some(world) }
+    if d.main.curves.get(obj.data) is .Some(a) && w.curves && a.kind == .Curve && !a.splines.is_empty() && !a.splines.any({ x => x.type == .Bezier }) && g.mesh(d, p) is .None {
+        let x = from_curve(d.main.curves.name(obj.data).to_owned(), a)
+        x.materials = material_slots(d, a.materials, obj, mut seen, mut s)
+        n.data = .Curves(s.curves.len().to_u32())
+        s.curves.push(move x)
+    } else {
+        let .Some(m) = shown_mesh(d, g, p, w) else { return }
+        let x = from_mesh(name_of(d, obj.data), m)
+        x.materials = material_slots(d, m.materials, obj, mut seen, mut s)
+        n.data = .Mesh(s.meshes.len().to_u32())
+        s.meshes.push(move x)
+    }
+    s.nodes.push(move n)
+}
+
+/// A snapshot of geometry for exporters that bake the world matrix. Keeps shear, including that
+/// inherited from parents. `g` has to be up to date.
+pub fn snapshot(d: core.Doc, g: core.Depsgraph, w: Wanted) -> formats.Scene fails { ops.Error } {
+    let s = formats.Scene.new()
+    let seen: Map<core.Ptr, u32> = Map.new()
+    let members: Set<core.Ptr> = Set.new()
+    if !w.collection.is_empty() {
+        let .Some(p) = d.main.collections.find(w.collection) else { fail .Failed("there is no collection called ${w.collection}") }
+        for member in d.all_objects(p) { members.insert(member) }
+    }
+    for state in d.visibility() {
+        let p = state.object
+        if !w.collection.is_empty() && !members.contains(p) { continue }
+        if w.selected_only && !state.selected { continue }
+        if (w.render && !state.rendered) || (!w.render && !state.visible) { continue }
+        let obj = d.main.objects.at(p)
+        let copies = obj.instance_type != .None
+        if !copies || obj.instance_type == .Collection || (if w.render { obj.show_instancer_for_render } else { obj.show_instancer_for_viewport }) {
+            put_object(d, g, w, p, g.matrix_world(p), state.selected, mut seen, mut s)
+        }
+        if copies { for x in transform.scene.instances(d, g, p) { put_object(d, g, w, x.object, x.matrix_world, state.selected, mut seen, mut s) } }
+    }
+    s
+}
+
+/// A snapshot for an operator. A render shows other modifiers than the viewport, so it is evaluated
+/// on its own, and what animation writes on the way is taken back.
+priv fn geometry(mut c: ops.Context, w: Wanted) -> formats.Scene fails { ops.Error } {
+    if !w.render || !w.apply {
+        c.update()
+        return snapshot(c.doc, c.graph, w)?
+    }
+    let own = !c.doc.is_recording()
+    if own { c.doc.begin("Export") }
+    let g = core.Depsgraph.for_render()
+    g.update(mut c.doc, c.types)
+    let made: Result<formats.Scene, ops.Error> = try snapshot(c.doc, g, w)
+    if own { c.doc.rollback() }
+    match move made { .Ok(s) => s, .Err(e) => fail e }
+}

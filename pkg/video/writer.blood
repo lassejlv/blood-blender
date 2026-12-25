@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports imbuf/movie/intern/movie_write.cc and movie_write_audio.cc.
+
+namespace video
+
+/// Everything a movie file is made from, besides its pictures and its sound.
+pub struct Spec {
+    width: u64
+    height: u64
+    /// Pictures a second are `fps / fps_base`.
+    fps: i32 = 24
+    fps_base: f32 = 1.0
+    pixel_aspect_x: f32 = 1.0
+    pixel_aspect_y: f32 = 1.0
+    color_mode: core.ColorMode = .Rgb
+    color_depth: core.ColorDepth = .Bits8
+    ffmpeg: core.FFmpegSettings = core.FFmpegSettings {}
+    /// What the numbers in the pictures mean, as in ITU-T H.273: primaries, transfer, matrix, and 1
+    /// for the full range. Blender writes sRGB as Rec. 709.
+    cicp: Cicp = Cicp {}
+    /// The brightest the display goes, in nits; for HDR only.
+    max_nits: i32 = 0
+    /// The pictures cover the whole sphere, equirectangular.
+    spherical: bool = false
+    /// Encoder threads. The encoded bytes depend on it.
+    threads: i32 = 8
+    /// What the file says about itself.
+    notes: Vec<(str, str)> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cicp { primaries: i32 = 1, transfer: i32 = 1, matrix: i32 = 1, full: bool = false }
+
+/// A picture, with the lowest row first: straight 8-bit RGBA, or float RGBA with alpha multiplied in.
+/// Either way in the colors of the display.
+pub enum Picture { Bytes(pixels.raster.Bytes), Floats(pixels.Buffer) }
+
+priv struct VideoOut { stream: u64, codec: u64, frame: u64, source: u64 = 0, scaler: u64 = 0, source_float: bool = false, time: i64 = 0 }
+
+priv struct AudioOut {
+    stream: u64, codec: u64
+    /// Samples that go into one packet, for each channel.
+    block: u64
+    format: i32
+    channels: u64
+    rate: i32
+    /// Blocks written so far, in this part and in all.
+    blocks: u64 = 0
+    total: u64 = 0
+    waiting: Vec<f32> = []
+}
+
+/// A movie being written, in memory.
+pub linear struct Writer {
+    priv spec: Spec
+    priv memory: u64
+    priv file: u64
+    priv packet: u64
+    priv video: Option<VideoOut>
+    priv audio: Option<AudioOut>
+    priv parts: Vec<Vec<u8>> = []
+    /// What a person should know though nothing failed.
+    notes: Vec<str> = []
+}
+
+/// The size at which an output is split.
+const PART: i64 = 2000000000
+
+const GLOBAL_HEADER: i32 = 1 << 22
+
+priv fn ascii(container: core.MovieContainer) -> str { extensions(container)[0].clone() }
+
+/// calc_time_base: the time between two frames as a fraction of whole numbers.
+priv fn calc_time_base(fps: i32, base: f64, codec: core.VideoCodec) -> ff.Ratio {
+    let num = base
+    let den = fps.to_u32()
+    let eps: f32 = 1.1920928955078125e-7
+    let max: u32 = if codec == .Mpeg4 { 65535 } else { 2147483647 }
+    if num > 1.0 {
+        let bits: u32 = 0
+        let n = num.to_u32()
+        while n > 1 { n = n >> 1; bits += 1 }
+        eps = (1u32 << bits).to_f32() * eps
+    }
+    let shifts = eps.log10().abs().to_i32()
+    let room = (max.to_f32().log10() - den.to_f32().log10()).to_i32()
+    let i: i32 = 0
+    while i < std.num.min(shifts, room) && (num - num.round()).abs() > eps.to_f64() {
+        num *= 10.0
+        den *= 10
+        eps *= 10.0
+        i += 1
+    }
+    ff.Ratio { num: num.to_i32(), den: den.to_i32() }
+}
+
+priv fn time_base(s: Spec, codec: core.VideoCodec) -> ff.Ratio needs { ff.Lib } {
+    let t = if s.ffmpeg.format == .Dv && s.fps != 25 { ff.Ratio { num: 100, den: 2997 } }
+        else if s.fps_base.trunc() == s.fps_base { ff.Ratio { num: s.fps_base.to_i32(), den: s.fps } }
+        else { calc_time_base(s.fps, s.fps_base.to_f64(), codec) }
+    if t.num != 1 {
+        let r = ff.Lib.reduce(t.num.to_i64(), t.den.to_i64())
+        if r != 0 { t = ff.unpack(r) }
+    }
+    t
+}
+
+priv fn crf(s: core.FFmpegSettings, codec: core.VideoCodec) -> i32 {
+    match s.constant_rate_factor {
+        .None => -1, .Lossless => 0, .PercLossless => 17, .High => 20, .Medium => 23, .Low => 26, .Verylow => 29, .Lowest => 32,
+        .Custom => {
+            let x = s.custom_constant_rate_factor
+            if codec is .Av1 | .H264 | .H265 { std.num.clamp(x, 0, 51) }
+            else if codec == .Webm { std.num.clamp(x, 0, 63) }
+            else if codec == .Mpeg4 { std.num.clamp(x, 1, 31) }
+            else { x }
+        },
+    }
+}
+
+/// H.265 looks as good at other numbers than H.264.
+priv fn h265_crf(x: i32, deep: bool) -> i32 {
+    let bias: i32 = if deep { -3 } else { 0 }
+    if x == 17 { 20 + bias } else if x == 20 { 24 + bias } else if x == 23 { 28 + bias } else if x == 26 { 31 + bias }
+    else if x == 29 { 34 + bias } else if x == 32 { 37 + bias } else { x }
+}
+
+/// get_av1_encoder: which of the encoders there are, and how it is asked to work.
+priv fn av1_encoder(s: Spec, mut o: ff.Options) -> u64 needs { ff.Lib } {
+    let speed = s.ffmpeg.ffmpeg_preset
+    let codec = match speed {
+        .Best => { let c = ff.Lib.encoder_named("librav1e"); if c == 0 { ff.Lib.encoder_named("libaom-av1") } else { c } },
+        .Realtime => ff.Lib.encoder_named("libsvtav1"),
+        .Good => ff.Lib.encoder_named("libaom-av1"),
+    }
+    if codec == 0 { codec = ff.Lib.encoder(ff.Lib.codec_id("av1")) }
+    if codec == 0 { return 0 }
+    let name = ff.text_at(ff.ptr(field.CODEC_NAME, codec))
+    if name == "librav1e" {
+        o.set("tiles", "8")
+        o.set("speed", match speed { .Best => "4", .Realtime => "10", .Good => "6" })
+        o.set("rav1e-params", "keyint=${s.ffmpeg.gopsize}")
+    } else if name == "libsvtav1" {
+        o.set("preset", match speed { .Best => "3", .Realtime => "8", .Good => "5" })
+    } else if name == "libaom-av1" {
+        o.set("row-mt", "1")
+        // What Blender makes of a scene that does not set its threads.
+        o.set("tiles", if s.width > s.height { "4x1" } else if s.width < s.height { "1x4" } else { "1x1" })
+        o.set("cpu-used", match speed { .Best => "4", .Realtime => "8", .Good => "6" })
+    }
+    codec
+}
+
+/// set_quality_rate_options
+priv fn rate_options(s: Spec, codec: core.VideoCodec, c: u64, encoder: str, mut o: ff.Options) needs { ff.Lib } {
+    let q = crf(s.ffmpeg, codec)
+    if !supports_crf(codec) || q < 0 {
+        ff.Lib.set(field.CODECCONTEXT_BIT_RATE, c, s.ffmpeg.video_bitrate.to_i64() * 1000)
+        ff.Lib.set(field.CODECCONTEXT_RC_MAX_RATE, c, s.ffmpeg.maxrate.to_i64() * 1000)
+        ff.Lib.set(field.CODECCONTEXT_RC_MIN_RATE, c, s.ffmpeg.minrate.to_i64() * 1000)
+        ff.Lib.set(field.CODECCONTEXT_RC_BUFFER_SIZE, c, s.ffmpeg.buffersize.to_i64() * 1024)
+        return
+    }
+    ff.Lib.set(field.CODECCONTEXT_BIT_RATE, c, 0)
+    let deep = s.color_depth is .Bits10 | .Bits12
+    if q == 0 {
+        if codec == .Webm { o.set("lossless", "1") }
+        else if codec == .H264 && s.color_depth == .Bits10 { o.set("qp", "0") }
+        else if codec == .H265 { o.set("x265-params", "log-level=1:lossless=1") }
+        else if encoder == "librav1e" || encoder == "libsvtav1" { o.set("qp", "0") }
+        else { o.set("crf", "0") }
+        return
+    }
+    if codec == .H264 && s.color_depth == .Bits10 {
+        q = std.num.max((-12.0f32 + q.to_f32() / 51.0 * 63.0).to_i32(), 0)
+    } else if codec == .H265 {
+        if s.ffmpeg.constant_rate_factor != .Custom { q = h265_crf(q, deep) }
+        o.set("x265-params", "log-level=1")
+    }
+    if encoder == "librav1e" { o.set_int("qp", std.num.clamp((q.to_f32() / 51.0 * 255.0).to_i32(), 0, 255)) }
+    else if encoder == "libsvtav1" { o.set_int("qp", q) }
+    else { o.set_int("crf", q) }
+}
+
+/// The pixel format a codec gets, by FFmpeg's name; empty for the first one it offers.
+priv fn pixel_format(s: Spec, codec: core.VideoCodec) -> str {
+    let depth = s.color_depth
+    let deep = depth is .Bits10 | .Bits12
+    let (bw, alpha) = (s.color_mode == .Bw, s.color_mode == .Rgba)
+    let bits = match depth { .Bits10 => "10", .Bits12 => "12", .Bits16 => "16", .Bits8 | .Bits32 => "" }
+    match codec {
+        .Prores => if !(s.ffmpeg.ffmpeg_prores_profile is .Prores4444 | .Prores4444Xq) { "yuv422p10le" } else if alpha { "yuva444p10le" } else { "yuv444p10le" },
+        .Png => if bw { "gray" } else if alpha { "rgba" } else { "rgb24" },
+        .Qtrle => if bw { "gray" } else if alpha { "argb" } else { "rgb24" },
+        .Huffyuv => "bgra",
+        .Ffv1 => if bw { if bits.is_empty() { "gray" } else { "gray${bits}le" } }
+            else if alpha { if bits.is_empty() { "bgra" } else { "gbrap${bits}le" } }
+            else if bits.is_empty() { "bgr0" } else { "gbrp${bits}le" },
+        .Webm if alpha => "yuva420p",
+        .H264 | .H265 | .Webm | .Av1 if crf(s.ffmpeg, codec) == 0 => if deep { "yuv444p${bits}le" } else { "yuv444p" },
+        _ => if deep { "yuv420p${bits}le" } else { "" },
+    }
+}
+
+/// set_colorspace_options
+priv fn color_options(s: Spec, c: u64, is_rgb: bool) needs { ff.Lib } {
+    ff.Lib.set(field.CODECCONTEXT_COLOR_PRIMARIES, c, s.cicp.primaries.to_i64())
+    ff.Lib.set(field.CODECCONTEXT_COLOR_TRC, c, s.cicp.transfer.to_i64())
+    ff.Lib.set(field.CODECCONTEXT_COLORSPACE, c, if is_rgb { 0 } else { s.cicp.matrix.to_i64() })
+    ff.Lib.set(field.CODECCONTEXT_COLOR_RANGE, c, if is_rgb || s.cicp.full { 2 } else { 1 })
+}
+
+priv fn thread_options(c: u64, encoder: u64, threads: i32) needs { ff.Lib } {
+    let can = ff.int(field.CODEC_CAPABILITIES, encoder)
+    ff.Lib.set(field.CODECCONTEXT_THREAD_COUNT, c, if can & (1 << 15) != 0 { 0 } else { threads.to_i64() })
+    if can & (1 << 12) != 0 { ff.Lib.set(field.CODECCONTEXT_THREAD_TYPE, c, 1) }
+    else if can & (1 << 13) != 0 { ff.Lib.set(field.CODECCONTEXT_THREAD_TYPE, c, 2) }
+}
+
+priv fn new_frame(format: i32, s: Spec) -> u64 needs { ff.Lib } fails { Error } {
+    let f = ff.Lib.frame()
+    ff.Lib.set(field.FRAME_FORMAT, f, format.to_i64())
+    ff.Lib.set(field.FRAME_WIDTH, f, s.width.to_i64())
+    ff.Lib.set(field.FRAME_HEIGHT, f, s.height.to_i64())
+    if ff.Lib.frame_buffer(f) < 0 { ff.Lib.frame_free(f); fail .Encoding("There is not enough memory for a picture") }
+    f
+}
+
+priv fn put32(mut out: Vec<u8>, x: i32) { for i in 0u32..4 { out.push((x >> (8 * i).to_i32()).to_u8()) } }
+
+/// add_hdr_mastering_display_metadata: Rec. 2020 with a D65 white.
+priv fn mastering(s: Spec, par: u64) needs { ff.Lib } {
+    if s.cicp.primaries != 9 { return }
+    let nits = s.max_nits
+    if s.cicp.transfer == 18 { nits = if nits == 0 { 1000 } else { std.num.min(nits, 1000) } }
+    else if s.cicp.transfer == 16 { nits = std.num.min(nits, 10000) }
+    if nits == 0 { return }
+    let p = ff.Lib.side_data(par, 20, 88)
+    if p == 0 { return }
+    let b: Vec<u8> = []
+    for x in [34000i32, 16000, 13250, 34500, 7500, 3000, 15635, 16450] { put32(mut b, x); put32(mut b, 50000) }
+    for x in [1i32, 10000, nits, 1, 1, 1] { put32(mut b, x) }
+    ff.Lib.write(p, b)
+}
+
+/// alloc_video_stream
+priv fn open_video(s: Spec, file: u64, container: u64) -> VideoOut needs { ff.Lib } fails { Error } {
+    let codec = codec_in(s.ffmpeg.format, s.ffmpeg.codec)
+    let stream = ff.Lib.stream_new(file)
+    ff.Lib.set(field.STREAM_ID, stream, 0)
+    let o = ff.Options {}
+    let encoder = if codec == .Av1 { av1_encoder(s, mut o) }
+        else if codec == .Prores { ff.Lib.encoder_named(if s.color_mode == .Rgba && s.width * s.height > 3840 * 2160 { "prores_ks" } else { "prores_aw" }) }
+        else { ff.Lib.encoder(ff.Lib.codec_id(codec_name(codec))) }
+    if encoder == 0 { fail .Missing("The FFmpeg on this machine cannot write ${codec_name(codec)} video: choose another video codec") }
+    let c = ff.Lib.context(encoder)
+    errdefer ff.Lib.context_free(c)
+    ff.Lib.set(field.CODECCONTEXT_WIDTH, c, s.width.to_i64())
+    ff.Lib.set(field.CODECCONTEXT_HEIGHT, c, s.height.to_i64())
+    let t = time_base(s, codec)
+    ff.Lib.set(field.CODECCONTEXT_TIME_BASE_NUM, c, t.num.to_i64())
+    ff.Lib.set(field.CODECCONTEXT_TIME_BASE_DEN, c, t.den.to_i64())
+    ff.Lib.set(field.STREAM_TIME_BASE_NUM, stream, t.num.to_i64())
+    ff.Lib.set(field.STREAM_TIME_BASE_DEN, stream, t.den.to_i64())
+    ff.Lib.set(field.CODECCONTEXT_GOP_SIZE, c, s.ffmpeg.gopsize.to_i64())
+    ff.Lib.set(field.CODECCONTEXT_MAX_B_FRAMES, c, if s.ffmpeg.use_max_b_frames { s.ffmpeg.max_b_frames.to_i64() } else { 0 })
+    let name = ff.text_at(ff.ptr(field.CODEC_NAME, encoder))
+    rate_options(s, codec, c, name, mut o)
+    let speed = s.ffmpeg.ffmpeg_preset
+    if codec != .Av1 { o.set("preset", match speed { .Good => "medium", .Best => "slower", .Realtime => "superfast" }) }
+    o.set("deadline", match speed { .Good => "good", .Best => "best", .Realtime => "realtime" })
+
+    let wanted = pixel_format(s, codec)
+    let format: i32 = 0
+    if wanted.is_empty() {
+        let offers: [i32; 64] = [0; 64]
+        format = if ff.Lib.offers(c, encoder, 0, mut offers) > 0 { offers[0] } else { ff.Lib.pix_fmt("yuv422p") }
+    } else { format = ff.Lib.pix_fmt(wanted) }
+    ff.Lib.set(field.CODECCONTEXT_PIX_FMT, c, format.to_i64())
+    // Apple's players want this name for H.265.
+    if codec == .H265 { ff.Lib.set(field.CODECCONTEXT_CODEC_TAG, c, 0x31637668) }
+    if codec == .Dnxhd && s.ffmpeg.use_lossless_output { ff.Lib.set(field.CODECCONTEXT_MB_DECISION, c, 2) }
+    if codec == .Prores {
+        let profile: i64 = match s.ffmpeg.ffmpeg_prores_profile {
+            .Prores422Proxy => 0, .Prores422Lt => 1, .Prores422Std => 2, .Prores422Hq => 3, .Prores4444 => 4, .Prores4444Xq => 5,
+        }
+        ff.Lib.set(field.CODECCONTEXT_PROFILE, c, profile)
+    }
+    if ff.int(field.OUTPUTFORMAT_FLAGS, container) & 0x40 != 0 {
+        ff.Lib.set(field.CODECCONTEXT_FLAGS, c, (ff.int(field.CODECCONTEXT_FLAGS, c) | GLOBAL_HEADER).to_i64())
+    }
+    let is_rgb = ff.field(field.PIXFMTDESCRIPTOR_FLAGS, ff.Lib.pix_fmt_desc(format)) & 32 != 0
+    color_options(s, c, is_rgb)
+    let aspect = ff.unpack(ff.Lib.ratio(s.pixel_aspect_x.to_f64() / s.pixel_aspect_y.to_f64(), 255))
+    ff.Lib.set(field.CODECCONTEXT_SAMPLE_ASPECT_RATIO_NUM, c, aspect.num.to_i64())
+    ff.Lib.set(field.CODECCONTEXT_SAMPLE_ASPECT_RATIO_DEN, c, aspect.den.to_i64())
+    ff.Lib.set(field.STREAM_SAMPLE_ASPECT_RATIO_NUM, stream, aspect.num.to_i64())
+    ff.Lib.set(field.STREAM_SAMPLE_ASPECT_RATIO_DEN, stream, aspect.den.to_i64())
+    ff.Lib.set(field.STREAM_AVG_FRAME_RATE_NUM, stream, t.den.to_i64())
+    ff.Lib.set(field.STREAM_AVG_FRAME_RATE_DEN, stream, t.num.to_i64())
+    thread_options(c, encoder, s.threads)
+    ff.Lib.clear_error()
+    let opened = ff.Lib.context_open(c, encoder, o.p)
+    if opened < 0 { fail .Settings("Cannot start the ${codec_name(codec)} encoder: ${ff.why(opened)}") }
+
+    let frame = new_frame(format, s)?
+    let v = VideoOut { stream, codec: c, frame }
+    let space = ff.int(field.CODECCONTEXT_COLORSPACE, c)
+    if !(ff.pix_fmt_name(format) == "rgba" && space is 0 | 2) {
+        v.source_float = s.color_depth != .Bits8
+        let from = ff.Lib.pix_fmt(if v.source_float { "gbrapf32le" } else { "rgba" })
+        v.source = new_frame(from, s)?
+        let (w, h) = (s.width.to_i32(), s.height.to_i32())
+        let full: i32 = if ff.int(field.CODECCONTEXT_COLOR_RANGE, c) == 2 { 1 } else { 0 }
+        v.scaler = ff.Lib.scaler(w, h, from, 1, -1, w, h, format, full, if space != 0 { space } else { -1 }, 4, s.threads)
+        if v.scaler == 0 { fail .Encoding("Cannot convert pictures to ${ff.pix_fmt_name(format)}") }
+    }
+    let par = ff.ptr(field.STREAM_CODECPAR, stream)
+    let _ = ff.Lib.to_parameters(par, c)
+    mastering(s, par)
+    // AVSphericalMapping starts with its projection, and 0 is equirectangular.
+    if s.spherical { let _ = ff.Lib.side_data(par, 21, 40) }
+    v
+}
+
+/// The most a codec takes, for each channel or in all.
+priv fn audio_bitrate(s: core.FFmpegSettings, channels: i32, mut notes: Vec<str>) -> i32 {
+    let limit: i32 = match s.audio_codec { .Mp2 => 384, .Mp3 => 320, .Ac3 => 640, .Opus => 256 * channels, .Vorbis => 240 * channels, _ => 1 << 30 }
+    if s.audio_bitrate <= limit { return s.audio_bitrate }
+    notes.push("The sound is written with $limit kbit/s, the most that ${audio_codec_name(s.audio_codec)} takes")
+    limit
+}
+
+priv fn channel_layout(c: core.MovieAudioChannels) -> (i32, u64) {
+    match c { .Mono => (1, 0x4), .Stereo => (2, 0x3), .Surround4 => (4, 0x33), .Surround51 => (6, 0x3f), .Surround71 => (8, 0x63f) }
+}
+
+/// alloc_audio_stream
+priv fn open_audio(s: Spec, file: u64, container: u64, mut notes: Vec<str>) -> AudioOut needs { ff.Lib } fails { Error } {
+    let kind = if s.ffmpeg.format == .Dv { core.AudioCodec.Pcm } else { s.ffmpeg.audio_codec }
+    let stream = ff.Lib.stream_new(file)
+    ff.Lib.set(field.STREAM_ID, stream, 1)
+    let encoder = ff.Lib.encoder(ff.Lib.codec_id(audio_codec_name(kind)))
+    if encoder == 0 { fail .Missing("The FFmpeg on this machine cannot write ${audio_codec_name(kind)} sound: choose another audio codec") }
+    let (channels, mask) = channel_layout(s.ffmpeg.audio_channels)
+    let c = ff.Lib.context(encoder)
+    errdefer ff.Lib.context_free(c)
+    ff.Lib.set(field.CODECCONTEXT_THREAD_COUNT, c, s.threads.to_i64())
+    ff.Lib.set(field.CODECCONTEXT_THREAD_TYPE, c, 2)
+    ff.Lib.set(field.CODECCONTEXT_BIT_RATE, c, audio_bitrate(s.ffmpeg, channels, mut notes).to_i64() * 1000)
+    let _ = ff.Lib.layout(c, mask, channels)
+    let wanted: i32 = 1
+    if kind is .Aac | .Ac3 | .Vorbis {
+        ff.Lib.set(field.CODECCONTEXT_STRICT_STD_COMPLIANCE, c, -2)
+        wanted = 3
+    }
+    let offers: [i32; 64] = [0; 64]
+    let n = ff.Lib.offers(c, encoder, 3, mut offers)
+    if n > 0 && !(offers[0..n.to_u64()].any({ f => f == wanted })) { wanted = offers[0] }
+    ff.Lib.set(field.CODECCONTEXT_SAMPLE_FMT, c, wanted.to_i64())
+    let rate = s.ffmpeg.audio_mixrate
+    let n = ff.Lib.offers(c, encoder, 2, mut offers)
+    if n > 0 {
+        let best: i32 = 0
+        for r in offers[0..n.to_u64()] { if best == 0 || (r - rate).abs() < (best - rate).abs() { best = r } }
+        rate = best
+    }
+    ff.Lib.set(field.CODECCONTEXT_SAMPLE_RATE, c, rate.to_i64())
+    if ff.int(field.OUTPUTFORMAT_FLAGS, container) & 0x40 != 0 {
+        ff.Lib.set(field.CODECCONTEXT_FLAGS, c, (ff.int(field.CODECCONTEXT_FLAGS, c) | GLOBAL_HEADER).to_i64())
+    }
+    ff.Lib.clear_error()
+    let opened = ff.Lib.context_open(c, encoder, 0)
+    if opened < 0 { fail .Settings("Cannot start the ${audio_codec_name(kind)} encoder: ${ff.why(opened)}") }
+    ff.Lib.set(field.CODECCONTEXT_TIME_BASE_NUM, c, 1)
+    ff.Lib.set(field.CODECCONTEXT_TIME_BASE_DEN, c, rate.to_i64())
+    let block = if ff.int(field.CODEC_CAPABILITIES, encoder) & (1 << 16) != 0 { 1024 } else { ff.int(field.CODECCONTEXT_FRAME_SIZE, c) }
+    let _ = ff.Lib.to_parameters(ff.ptr(field.STREAM_CODECPAR, stream), c)
+    AudioOut { stream, codec: c, block: block.to_u64(), format: wanted, channels: channels.to_u64(), rate }
+}
+
+priv struct Opened { memory: u64, file: u64, video: Option<VideoOut>, audio: Option<AudioOut> }
+
+/// start_ffmpeg_impl
+priv fn start(s: Spec, mut notes: Vec<str>) -> Opened needs { ff.Lib } fails { Error } {
+    if ff.missing() is .Some(why) { fail .Missing(why) }
+    let codec = codec_in(s.ffmpeg.format, s.ffmpeg.codec)
+    let container = ff.Lib.guess_format(ascii(s.ffmpeg.format))
+    if container == 0 { fail .Missing("The FFmpeg on this machine cannot write ${ascii(s.ffmpeg.format)} files") }
+    if codec == .Dv {
+        if s.width != 720 { fail .Settings("Render width has to be 720 pixels for DV!") }
+        if s.fps != 25 && s.height != 480 { fail .Settings("Render height has to be 480 pixels for DV-NTSC!") }
+        if s.fps == 25 && s.height != 576 { fail .Settings("Render height has to be 576 pixels for DV-PAL!") }
+    }
+    if s.ffmpeg.format == .Dv && s.ffmpeg.audio_codec != .None && s.ffmpeg.audio_mixrate != 48000 && s.ffmpeg.audio_channels != .Stereo {
+        fail .Settings("FFmpeg only supports 48khz / stereo audio for DV!")
+    }
+    let file = ff.Lib.format()
+    errdefer ff.Lib.format_free(file)
+    ff.Lib.set(field.FORMATCONTEXT_OFORMAT, file, container.to_i64())
+    ff.Lib.format_url(file, "movie${ascii(s.ffmpeg.format)}")
+    let o = Opened { memory: 0, file, video: .None, audio: .None }
+    if codec != .None { o.video = .Some(open_video(s, file, container)?) }
+    if s.ffmpeg.audio_codec != .None { o.audio = .Some(open_audio(s, file, container, mut notes)?) }
+    if codec == .None && s.ffmpeg.audio_codec == .None { fail .Settings("Choose a video codec or an audio codec: with neither there is nothing to write") }
+    o.memory = ff.Lib.memory_out()
+    ff.Lib.set(field.FORMATCONTEXT_PB, file, ff.Lib.memory_io(o.memory).to_i64())
+    for (key, value) in s.notes { ff.Lib.format_note(file, key, value) }
+    ff.Lib.clear_error()
+    let r = ff.Lib.write_header(file)
+    if r < 0 {
+        ff.Lib.memory_close(o.memory)
+        fail .Settings("Could not initialize streams, probably unsupported codec combination: ${ff.why(r)}")
+    }
+    o
+}
+
+/// Starts a movie.
+pub fn Writer.open(spec: Spec) -> Writer needs { ff.Lib } fails { Error } {
+    let notes: Vec<str> = []
+    let o = start(spec, mut notes)?
+    Writer { spec: spec.clone(), memory: o.memory, file: o.file, packet: ff.Lib.packet(), video: o.video, audio: o.audio, notes }
+}
+
+/// Hands on the packets that are ready.
+priv fn Writer.drain(mut w: Writer, codec: u64, stream: u64, all_keys: bool) needs { ff.Lib } fails { Error } {
+    loop {
+        let r = ff.Lib.receive_packet(codec, w.packet)
+        if r < 0 {
+            if ff.is_waiting(r) { return }
+            fail .Encoding("Error encoding frame: ${ff.why(r)}")
+        }
+        ff.Lib.set(field.PACKET_STREAM_INDEX, w.packet, ff.field(field.STREAM_INDEX, stream))
+        ff.Lib.packet_rescale(w.packet,
+            ff.int(field.CODECCONTEXT_TIME_BASE_NUM, codec), ff.int(field.CODECCONTEXT_TIME_BASE_DEN, codec),
+            ff.int(field.STREAM_TIME_BASE_NUM, stream), ff.int(field.STREAM_TIME_BASE_DEN, stream))
+        if all_keys { ff.Lib.set(field.PACKET_FLAGS, w.packet, ff.field(field.PACKET_FLAGS, w.packet) | 1) }
+        let r = ff.Lib.write_packet(w.file, w.packet)
+        if r != 0 { fail .Encoding("Error writing frame: ${ff.why(r)}") }
+    }
+}
+
+priv fn float_bytes(x: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(x.len() * 4)
+    for v in x { let n = v.to_bits(); out.push(n.to_u8()); out.push((n >> 8).to_u8()); out.push((n >> 16).to_u8()); out.push((n >> 24).to_u8()) }
+    out
+}
+
+/// generate_video_frame
+priv fn fill(v: VideoOut, s: Spec, p: Picture) needs { ff.Lib } fails { Error } {
+    let to = if v.source != 0 { v.source } else { v.frame }
+    let _ = ff.Lib.frame_writable(to)
+    let stride = ff.field(field.FRAME_LINESIZE_0, to)
+    let n = s.width * s.height
+    if v.source_float {
+        let straight = supports_alpha(codec_in(s.ffmpeg.format, s.ffmpeg.codec), s.ffmpeg.ffmpeg_prores_profile)
+        let plane: Vec<f32> = Vec.filled(n, 0.0)
+        for ch in 0u64..4 {
+            for i in 0..n {
+                plane[i] = match p {
+                    .Floats(b) => {
+                        let a = b.data[i * 4 + 3]
+                        let x = b.data[i * 4 + ch]
+                        if straight && ch < 3 && a != 0.0 && a != 1.0 { x * (1.0 / a) } else { x }
+                    },
+                    // Blender makes floats of the bytes as they are and then divides by alpha all the same.
+                    .Bytes(b) => {
+                        let a = b.data[i * 4 + 3].to_f32() * (1.0 / 255.0)
+                        let x = b.data[i * 4 + ch].to_f32() * (1.0 / 255.0)
+                        if straight && ch < 3 && a != 0.0 && a != 1.0 { x * (1.0 / a) } else { x }
+                    },
+                }
+            }
+            // FFmpeg keeps green, blue, red and alpha.
+            let at = if ch == 0 { field.FRAME_DATA_2 } else if ch == 1 { field.FRAME_DATA_0 } else if ch == 2 { field.FRAME_DATA_1 } else { field.FRAME_DATA_3 }
+            ff.Lib.rows_in(ff.ptr(at, to), stride, float_bytes(plane), s.width * 4, s.height)
+        }
+    } else {
+        match p {
+            .Bytes(b) => ff.Lib.rows_in(ff.ptr(field.FRAME_DATA_0, to), stride, b.data, s.width * 4, s.height),
+            .Floats(_) => fail .Settings("This movie takes pictures with 8 bits a channel"),
+        }
+    }
+    if v.source != 0 {
+        let _ = ff.Lib.frame_writable(v.frame)
+        let r = ff.Lib.scale(v.scaler, v.frame, v.source)
+        if r < 0 { fail .Encoding("Cannot convert a picture: ${ff.why(r)}") }
+    }
+}
+
+/// Whether the pictures have to be floats: movies with more than 8 bits a channel.
+pub fn Writer.wants_floats(w: Writer) -> bool { w.video is .Some(v) && v.source_float }
+
+/// Adds the next picture.
+pub fn Writer.picture(mut w: Writer, p: Picture) needs { ff.Lib } fails { Error } {
+    let size = match p { .Bytes(b) => (b.w, b.h, b.channels), .Floats(b) => (b.w, b.h, b.channels) }
+    if size.0 != w.spec.width || size.1 != w.spec.height || size.2 != 4 {
+        fail .Settings("This picture has ${size.0} x ${size.1} pixels, and the movie ${w.spec.width} x ${w.spec.height}")
+    }
+    let .Some(v) = w.video else { return }
+    fill(v, w.spec, p)?
+    ff.Lib.set(field.FRAME_PTS, v.frame, v.time)
+    v.time += 1
+    let (codec, stream, frame) = (v.codec, v.stream, v.frame)
+    w.video = .Some(v)
+    ff.Lib.clear_error()
+    let r = ff.Lib.send_frame(codec, frame)
+    if r < 0 { fail .Encoding("Can't send video frame: ${ff.why(r)}") }
+    w.drain(codec, stream, false)?
+}
+
+/// Channels and samples a second that the sound has to have, or none for a silent movie.
+pub fn Writer.sound(w: Writer) -> Option<(u64, i32)> { if w.audio is .Some(a) { .Some((a.channels, a.rate)) } else { .None } }
+
+/// How many more samples a channel are needed for the sound to reach `seconds`. Blender writes whole
+/// packets, so it runs a little ahead of the pictures.
+pub fn Writer.sound_due(w: Writer, seconds: f64) -> u64 {
+    let .Some(a) = w.audio else { return 0 }
+    let blocks: u64 = 0
+    let length = a.block.to_f64() / a.rate.to_f64()
+    let at = a.total.to_f64() * length
+    while at < seconds { blocks += 1; at += length }
+    (blocks * a.block).saturating_sub(a.waiting.len() / a.channels)
+}
+
+/// Samples as a codec takes them, one channel after the other when its format is planar. Ports the
+/// convert_ functions of Audaspace's ConverterFunctions.cpp.
+pub fn sample_bytes(x: [f32], channels: u64, format: i32) -> Vec<u8> {
+    let planar = format is 5 | 6 | 7 | 8 | 9
+    let kind = if planar { format - 5 } else { format }
+    let n = x.len() / channels
+    let out: Vec<u8> = Vec.with_capacity(x.len() * 8)
+    for i in 0..x.len() {
+        let v = if planar { x[i % n * channels + i / n] } else { x[i] }
+        if kind == 3 { put32(mut out, v.to_bits().to_i32()); continue }
+        if kind == 4 {
+            let b = v.to_f64().to_bits()
+            for k in 0u32..8 { out.push((b >> (8 * k)).to_u8()) }
+            continue
+        }
+        if kind == 0 { out.push(if v <= -1.0 { 0 } else if v >= 1.0 { 255 } else { ((v + 1.0) * 127.0).to_u8() }); continue }
+        if kind == 1 {
+            let s: i32 = if v <= -1.0 { -32768 } else if v >= 1.0 { 32767 } else { (v * 32767.0).to_i32() }
+            out.push(s.to_u8())
+            out.push((s >> 8).to_u8())
+            continue
+        }
+        put32(mut out, if v <= -1.0 { -2147483647 - 1 } else if v >= 1.0 { 2147483647 } else { (v * 2147483648.0f32).to_i32() })
+    }
+    out
+}
+
+/// Adds sound: one sample for each channel, then the next ones.
+pub fn Writer.samples(mut w: Writer, x: [f32]) needs { ff.Lib } fails { Error } {
+    let .Some(a) = std.mem.take(mut w.audio) else { return }
+    for v in x { a.waiting.push(v) }
+    let size = a.block * a.channels
+    let at: u64 = 0
+    while a.waiting.len() - at >= size {
+        let bytes = sample_bytes(a.waiting.view_of()[at..at + size], a.channels, a.format)
+        at += size
+        let pts = (a.blocks * a.block).to_i64()
+        a.blocks += 1
+        a.total += 1
+        ff.Lib.clear_error()
+        let r = ff.Lib.send_samples(a.codec, bytes, a.block.to_i32(), pts)
+        if r < 0 { fail .Encoding("Can't send audio frame: ${ff.why(r)}") }
+        w.drain(a.codec, a.stream, true)?
+    }
+    a.waiting = a.waiting.view_of()[at..].to_vec()
+    w.audio = .Some(move a)
+}
+
+/// Starts another file when this one is large. Call it after a frame with its sound.
+pub fn Writer.split(mut w: Writer) needs { ff.Lib } fails { Error } {
+    if !w.spec.ffmpeg.use_autosplit || ff.Lib.memory_tell(w.memory) <= PART { return }
+    let (total, waiting): (u64, Vec<f32>) = if w.audio is .Some(a) { (a.total, a.waiting.clone()) } else { (0, []) }
+    w.end()?
+    let o = start(w.spec, mut w.notes)?
+    w.memory = o.memory
+    w.file = o.file
+    w.video = o.video
+    if move o.audio is .Some(a) { a.total = total; a.waiting = waiting; w.audio = .Some(a) }
+}
+
+/// end_ffmpeg_impl: writes what the encoders still hold and keeps the bytes of the file.
+priv fn Writer.end(mut w: Writer) needs { ff.Lib } fails { Error } {
+    if w.video is .Some(v) { let _ = ff.Lib.send_frame(v.codec, 0); w.drain(v.codec, v.stream, false)? }
+    if w.audio is .Some(a) { let _ = ff.Lib.send_frame(a.codec, 0); w.drain(a.codec, a.stream, false)? }
+    let r = ff.Lib.write_trailer(w.file)
+    if r < 0 { fail .Encoding("Error finishing the file: ${ff.why(r)}") }
+    let bytes: Vec<u8> = Vec.filled(ff.Lib.memory_size(w.memory), 0)
+    let n = bytes.len()
+    let out = bytes.slice_mut(0, n)
+    ff.Lib.memory_take(w.memory, mut out)
+    w.parts.push(bytes)
+    w.release()
+}
+
+priv fn Writer.release(mut w: Writer) needs { ff.Lib } {
+    if w.video is .Some(v) {
+        ff.Lib.frame_free(v.frame)
+        ff.Lib.frame_free(v.source)
+        if v.scaler != 0 { ff.Lib.scaler_free(v.scaler) }
+        ff.Lib.context_free(v.codec)
+    }
+    if w.audio is .Some(a) { ff.Lib.context_free(a.codec) }
+    ff.Lib.memory_close(w.memory)
+    if w.file != 0 { ff.Lib.format_free(w.file) }
+    w.memory = 0
+    w.file = 0
+    w.video = .None
+    w.audio = .None
+}
+
+/// The finished files: one, or several when the output is split.
+pub fn Writer.finish(move w: Writer) -> Vec<Vec<u8>> needs { ff.Lib } fails { Error } {
+    let ended = try w.end()
+    let parts = std.mem.take(mut w.parts)
+    w.drop()
+    ended?
+    parts
+}
+
+/// Gives up.
+pub fn Writer.drop(move w: Writer) needs { ff.Lib } {
+    w.release()
+    ff.Lib.packet_free(w.packet)
+    let Writer { .. } = move w
+}
