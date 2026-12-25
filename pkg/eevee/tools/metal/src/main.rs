@@ -70,7 +70,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             let slot = binding.binding as u8;
             let target = resources.resources.entry(binding).or_default();
             match module.types[var.ty].inner {
-                naga::TypeInner::Sampler { .. } => target.sampler = Some(msl::BindSamplerTarget::Resource(slot)),
+                naga::TypeInner::Sampler { .. } => {
+                    assert!(slot < 16, "{name}: Metal has samplers 0 to 15 only, not {slot}");
+                    target.sampler = Some(msl::BindSamplerTarget::Resource(slot));
+                }
                 naga::TypeInner::Image { class, .. } => {
                     target.texture = Some(slot);
                     target.mutable = matches!(class, naga::ImageClass::Storage { .. });

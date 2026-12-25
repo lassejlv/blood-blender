@@ -13,18 +13,19 @@
 @group(0) @binding(4) var<storage, read> corners: array<vec4u>; // vertex, normal, material, face
 @group(0) @binding(5) var<storage, read> layers: array<vec4f>;  // UV maps and colours, by corner
 @group(0) @binding(8) var<uniform> places: vec4f; // where the layers of this material start, or -1
-@group(0) @binding(9) var image_a: texture_2d<f32>;
-@group(0) @binding(10) var image_b: texture_2d<f32>;
-@group(0) @binding(11) var image_c: texture_2d<f32>;
-@group(0) @binding(12) var image_d: texture_2d<f32>;
-@group(0) @binding(13) var image_e: texture_2d<f32>;
-@group(0) @binding(14) var image_f: texture_2d<f32>;
-@group(0) @binding(15) var image_g: texture_2d<f32>;
-@group(0) @binding(17) var smp_repeat: sampler;
-@group(0) @binding(18) var smp_mirror: sampler;
-@group(0) @binding(19) var smp_near: sampler;
-@group(0) @binding(20) var smp_near_repeat: sampler;
-@group(0) @binding(21) var smp_near_mirror: sampler;
+// Samplers come first, since Metal has only 16.
+@group(0) @binding(14) var image_a: texture_2d<f32>;
+@group(0) @binding(15) var image_b: texture_2d<f32>;
+@group(0) @binding(17) var image_c: texture_2d<f32>;
+@group(0) @binding(18) var image_d: texture_2d<f32>;
+@group(0) @binding(19) var image_e: texture_2d<f32>;
+@group(0) @binding(20) var image_f: texture_2d<f32>;
+@group(0) @binding(21) var image_g: texture_2d<f32>;
+@group(0) @binding(9) var smp_repeat: sampler;
+@group(0) @binding(10) var smp_mirror: sampler;
+@group(0) @binding(11) var smp_near: sampler;
+@group(0) @binding(12) var smp_near_repeat: sampler;
+@group(0) @binding(13) var smp_near_mirror: sampler;
 
 struct Bin { kind: u32, color: vec3f, n: vec3f, data: vec3f, rand: f32, chosen: f32, total: f32 }
 
