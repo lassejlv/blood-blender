@@ -9,6 +9,9 @@ A case lists strips and what is done to them; checks.blood builds the same from 
     select, active, ops [[operator, properties, editor settings]],
     frames  the frames to render,
     read    "strips" for where the strips lie and what is set on them.
+
+No case sets the speed of several selected retiming keys: Blender walks them in the order of their addresses and
+reallocates them on the way, so 60 equal runs in one Blender 5.3.1 gave 3 results. The port goes from left to right.
 """
 import os
 
