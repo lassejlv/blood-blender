@@ -222,4 +222,5 @@ if __name__ == "__main__":
         SCENES[name]()
         bpy.context.view_layer.update()
         export(out / f"{name}.json")
+        bpy.ops.wm.save_as_mainfile(filepath=str(out / f"{name}.blend"))
         render(out / name)
