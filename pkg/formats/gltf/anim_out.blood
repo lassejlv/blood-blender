@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/scripts/addons_core/io_scene_gltf2/blender: exp/animation/sampled/*, exp/animation/
+// fcurves/*, anim_utils.py and com/gltf2_blender_math.py. What plays when is up to the caller, who asks a
+// `Stage` for the channels of one object at a time.
+
+namespace formats.gltf
+
+/// A property that a curve of an object, a bone or a shape key moves.
+@derive(Copy, Eq, Show)
+pub enum Moved { Location, DeltaLocation, Euler, DeltaEuler, Quaternion, DeltaQuaternion, AxisAngle, Scale, DeltaScale, Weight }
+
+@derive(Copy, Eq, Show)
+enum Goal { Place, Turn, Size, Weights }
+
+priv fn goal(p: Moved) -> Goal {
+    match p { .Location | .DeltaLocation => .Place, .Euler | .DeltaEuler | .Quaternion | .DeltaQuaternion | .AxisAngle => .Turn, .Scale | .DeltaScale => .Size, .Weight => .Weights }
+}
+
+/// A curve of the action that plays. `index` is the component, or the number of the shape key among those
+/// that are written.
+pub struct Move {
+    pub bone: Option<u32> = .None
+    pub property: Moved
+    pub index: u32 = 0
+    pub keys: Vec<formats.Key> = []
+    /// Some key eases in a way that glTF cannot say.
+    pub eased: bool = false
+}
+
+/// Where things are at each of some frames.
+pub struct Samples {
+    pub frames: Vec<i32> = []
+    /// The nodes that were looked at.
+    pub nodes: Vec<u32> = []
+    /// By frame and place in `nodes`: the world matrix, the posed bones, the values of the shape keys.
+    pub world: Vec<Vec<math.Mat4>> = []
+    pub poses: Vec<Vec<Vec<math.Mat4>>> = []
+    pub weights: Vec<Vec<Vec<f32>>> = []
+}
+
+/// How long an object is looked at, and what is taken off its frames.
+@derive(Copy, Eq, Show)
+pub struct Stretch { pub start: i32, pub end: i32, pub slide: i32 = 0 }
+
+/// Channels of the file on one node.
+pub struct Channel {
+    /// An entry of the tree.
+    entry: u32
+    goal: Goal
+    frames: Vec<f64>
+    values: Vec<f32>
+    interpolation: str
+    /// Made from keys as they are; Blender does not share these numbers.
+    own: bool = false
+}
+
+pub struct Animation { pub name: str, pub props: Vec<formats.Prop> = [], pub channels: Vec<Channel> = [] }
+
+/// A scene as it goes into the file, for asking what of it can move.
+pub struct Stage { t: OutTree, scene: view formats.Scene, o: view Export, place: view Placed, node_of: Map<u32, u32> }
+
+pub fn stage(s: formats.Scene, name: str, at: Placed, o: Export) -> Stage fails { formats.Bad } {
+    let t = grown(s, o, at, name)?
+    let node_of: Map<u32, u32> = Map.new()
+    for i in 0..t.list.len() { if t.list[i].bone == NONE && !node_of.contains(t.list[i].object) { node_of.insert(t.list[i].object, i.to_u32()) } }
+    Stage { t, scene: s, o, place: at, node_of }
+}
+
+/// The nodes that are written, in the order in which they were met.
+pub fn Stage.nodes(g: Stage) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in g.t.list { if e.bone == NONE && (e.kept || (g.o.remove_armatures && skeleton_of(g.scene, e.object) is .Some(_))) { out.push(e.object) } }
+    out
+}
+
+/// Its vertices follow joints, so its own place does not count.
+pub fn Stage.is_skinned(g: Stage, node: u32) -> bool {
+    let .Some(i) = g.node_of.lookup(node) else { return false }
+    let e: view Entry = g.t.list[i.to_u64()]
+    follows(g.scene, g.o, e)
+}
+
+/// The nodes whose places the channels of this one need.
+pub fn Stage.needs(g: Stage, node: u32) -> Vec<u32> {
+    let out: Vec<u32> = [node]
+    let .Some(i) = g.node_of.lookup(node) else { return out }
+    let up = g.t.list[i.to_u64()].parent
+    if up != NONE && !out.contains(g.t.list[up.to_u64()].object) { out.push(g.t.list[up.to_u64()].object) }
+    out
+}
+
+/// The curves of one node by what they move: as they can be written, and what has to be sampled.
+struct Groups { plain: Vec<(Option<u32>, Moved, Vec<u64>)>, baked: Vec<(Option<u32>, Goal)> }
+
+/// `get_channel_groups`. `tied` are bones with constraints.
+priv fn groups_of(moves: [Move], tied: [u32]) -> Groups {
+    let all: Vec<(Option<u32>, Moved, Vec<u64>)> = []
+    // Everything on one thing comes together, things in the order they are met.
+    let things: Vec<(Option<u32>, bool)> = []
+    for i in 0..moves.len() {
+        if moves[i].keys.is_empty() { continue }
+        let thing = (moves[i].bone, moves[i].property == .Weight)
+        if !things.contains(thing) { things.push(thing) }
+        let at = all.find_index({ x => x.0 == moves[i].bone && x.1 == moves[i].property }) ?? all.len()
+        if at == all.len() { all.push((moves[i].bone, moves[i].property, [])) }
+        all[at].2.push(i)
+    }
+    let out = Groups { plain: [], baked: [] }
+    for (bone, weights) in things {
+        for i in 0..all.len() {
+            if all[i].0 != bone || (all[i].1 == .Weight) != weights { continue }
+            let to = goal(all[i].1)
+            let twice = false
+            for k in 0..all.len() { if k != i && all[k].0 == bone && goal(all[k].1) == to { twice = true } }
+            // Blender's own exporter stops at these two.
+            let odd = all[i].1 == .DeltaQuaternion || all[i].1 == .DeltaScale
+            if twice || odd || must_bake(moves, all[i].2) || (bone is .Some(b) && tied.any({ x => x == b })) { if !out.baked.contains((bone, to)) { out.baked.push((bone, to)) } }
+            else { out.plain.push((bone, all[i].1, all[i].2.clone())) }
+        }
+    }
+    out
+}
+
+/// `needs_baking`.
+priv fn must_bake(moves: [Move], list: [u64]) -> bool {
+    let first: view Move = moves[list[0]]
+    if first.keys.len() <= 1 { return true }
+    for i in list {
+        let m: view Move = moves[i]
+        if m.eased || m.keys.len() != first.keys.len() { return true }
+        for k in 0..m.keys.len() { if m.keys[k].interp != first.keys[0].interp || m.keys[k].frame != first.keys[k].frame { return true } }
+    }
+    false
+}
+
+priv fn interpolation_of(i: formats.Interp) -> str { match i { .Constant => "STEP", .Linear => "LINEAR", .Bezier => "CUBICSPLINE" } }
+
+/// The channels of a node from what it does at each frame: those its action moves, and those that move
+/// although no curve says so.
+pub fn Stage.sampled(g: Stage, node: u32, moves: [Move], tied: [u32], samples: Samples, span: Stretch) -> Vec<Channel> {
+    let out: Vec<Channel> = []
+    let .Some(i) = g.node_of.lookup(node) else { return out }
+    let groups = groups_of(moves, tied)
+    let moved: Vec<(Option<u32>, Goal, str)> = [(x.0, goal(x.1), interpolation_of(moves[x.2[0]].keys[0].interp)) for x in groups.plain]
+    for (bone, to) in groups.baked { moved.push((bone, to, g.fallback())) }
+    if skeleton_of(g.scene, node) is .Some(_) {
+        for b in all_bones(g.t, i) {
+            if g.t.list[b.to_u64()].leaf { continue }
+            let bone = g.t.list[b.to_u64()].bone
+            for to in [Goal.Place, Goal.Turn, Goal.Size] { g.sampled_bone(i, b, to, find_moved(moved, .Some(bone), to), samples, span, mut out) }
+        }
+        // The armature itself only when a curve moves it, once for each.
+        if !moved.is_empty() && !g.o.whole_scene { for x in moved { if x.0 is .None && x.1 != .Weights { g.sampled_object(i, x.1, .Some(x.2.clone()), samples, span, mut out) } }; return out }
+        if !g.o.whole_scene && !moves.is_empty() { return out }
+    }
+    for to in [Goal.Place, Goal.Turn, Goal.Size] { g.sampled_object(i, to, find_moved(moved, .None, to), samples, span, mut out) }
+    out
+}
+
+priv fn find_moved(list: [(Option<u32>, Goal, str)], bone: Option<u32>, to: Goal) -> Option<str> {
+    let out: Option<str> = .None
+    for x in list { if x.0 == bone && x.1 == to { out = .Some(x.2.clone()) } }
+    out
+}
+
+fn Stage.fallback(g: Stage) -> str { if g.o.step_between_samples { "STEP" } else { "LINEAR" } }
+
+priv fn part_of(m: math.Mat4, to: Goal) -> [f32; 4] {
+    let p = parts(m)
+    match to { .Place => [p.at.x, p.at.y, p.at.z, 0.0], .Turn => [p.turn.w, p.turn.x, p.turn.y, p.turn.z], _ => [p.size.x, p.size.y, p.size.z, 0.0] }
+}
+
+fn Stage.sampled_object(g: Stage, i: u32, to: Goal, moved: Option<str>, samples: Samples, span: Stretch, mut out: Vec<Channel>) {
+    let raw: Vec<[f32; 4]> = []
+    let frames: Vec<i32> = []
+    for f in 0..samples.frames.len() {
+        if samples.frames[f] < span.start || samples.frames[f] > span.end { continue }
+        frames.push(samples.frames[f])
+        raw.push(part_of(g.local(i, samples, f), to))
+    }
+    let object = g.t.list[i.to_u64()].object
+    let turned = match g.scene.nodes[object.to_u64()].data { .Camera(_) => g.o.cameras, .Light(_) => g.o.lights, _ => false }
+    g.finish(i, to, moved, g.o.keep_object_channels, move frames, move raw, span, math.Mat4.IDENTITY, turned, true, mut out)
+}
+
+/// The matrix of a node seen from the one it is below.
+fn Stage.local(g: Stage, i: u32, samples: Samples, f: u64) -> math.Mat4 {
+    let e: view Entry = g.t.list[i.to_u64()]
+    let own = g.world_of(e.object, samples, f)
+    if e.parent == NONE { return own }
+    let up: view Entry = g.t.list[e.parent.to_u64()]
+    if up.bone == NONE {
+        if up.object.to_u64() < g.place.instancer.len() && g.place.instancer[up.object.to_u64()] { return own }
+        return at4(inverted(g.world_of(up.object, samples, f)), own)
+    }
+    let k = samples.nodes.find_index({ x => x == up.object }) ?? 0
+    // Turned to Y up whatever the option says, as in Blender.
+    let bone = at4(at4(samples.world[f][k], samples.poses[f][k][up.bone.to_u64()]), change_of_axes(true))
+    at4(inverted(bone), own)
+}
+
+fn Stage.world_of(g: Stage, node: u32, samples: Samples, f: u64) -> math.Mat4 {
+    if samples.nodes.find_index({ x => x == node }) is .Some(k) { samples.world[f][k] } else { g.place.world[node.to_u64()] }
+}
+
+/// What stands between the numbers of a bone in Blender and those of its node.
+fn Stage.bone_space(g: Stage, b: u32) -> math.Mat4 {
+    let e: view Entry = g.t.list[b.to_u64()]
+    let k = skeleton_of(g.scene, e.object) ?? 0
+    let own: view formats.Bone = g.scene.skeletons[k].bones[e.bone.to_u64()]
+    let axes = change_of_axes(g.o.yup)
+    if own.parent is .None { return at4(axes, own.rest) }
+    if e.parent != NONE && g.t.list[e.parent.to_u64()].bone != NONE { return at4(inverted(g.scene.skeletons[k].bones[g.t.list[e.parent.to_u64()].bone.to_u64()].rest), own.rest) }
+    axes
+}
+
+fn Stage.sampled_bone(g: Stage, armature: u32, b: u32, to: Goal, moved: Option<str>, samples: Samples, span: Stretch, mut out: Vec<Channel>) {
+    let e: view Entry = g.t.list[b.to_u64()]
+    let k = skeleton_of(g.scene, e.object) ?? 0
+    let bones: view Vec<formats.Bone> = g.scene.skeletons[k].bones
+    let own: view formats.Bone = bones[e.bone.to_u64()]
+    let .Some(n) = samples.nodes.find_index({ x => x == e.object }) else { return }
+    let above: Option<u64> = if e.parent != NONE && g.t.list[e.parent.to_u64()].bone != NONE { .Some(g.t.list[e.parent.to_u64()].bone.to_u64()) } else { .None }
+    let raw: Vec<[f32; 4]> = []
+    let frames: Vec<i32> = []
+    for f in 0..samples.frames.len() {
+        if samples.frames[f] < span.start || samples.frames[f] > span.end { continue }
+        let pose: view Vec<math.Mat4> = samples.poses[f][n]
+        let m = pose[e.bone.to_u64()]
+        if above is .Some(p) {
+            let rest = at4(inverted(bones[p].rest), own.rest)
+            m = at4(at4(inverted(rest), inverted(pose[p])), m)
+        } else {
+            if own.parent is .None { m = at4(inverted(own.rest), m) }
+            if g.o.remove_armatures { m = at4(m, samples.world[f][n]) }
+        }
+        frames.push(samples.frames[f])
+        raw.push(part_of(m, to))
+    }
+    g.finish(b, to, moved, g.o.keep_bone_channels, move frames, move raw, span, g.bone_space(b), false, false, mut out)
+}
+
+/// `transform` and `swizzle_yup`, in the order of components of the file.
+priv fn told_value(v: [f32; 4], to: Goal, space: math.Mat4, turned: bool, yup: bool, mut out: Vec<f32>) {
+    match to {
+        .Place => {
+            let p = at4(space, math.Mat4.from_translation(math.Vec3.new(v[0], v[1], v[2]))).w_axis
+            let q = yup_place(math.Vec3.new(p.x, p.y, p.z), yup)
+            for x in [q.x, q.y, q.z] { out.push(x) }
+        },
+        .Turn => {
+            let m = math.Mat4.from_mat3(formats.quat_matrix(unit_quat(math.Quat { w: v[0], x: v[1], y: v[2], z: v[3] })))
+            if turned { m = at4(m, look_correction(true)) }
+            let q = yup_turn(parts(at4(space, m)).turn, yup)
+            for x in [q.x, q.y, q.z, q.w] { out.push(x) }
+        },
+        .Size => {
+            let m = math.Mat4.from_cols(math.Vec4.new(v[0], 0.0, 0.0, 0.0), math.Vec4.new(0.0, v[1], 0.0, 0.0), math.Vec4.new(0.0, 0.0, v[2], 0.0), math.Vec4.new(0.0, 0.0, 0.0, 1.0))
+            let q = yup_size(parts(at4(space, m)).size, yup)
+            for x in [q.x, q.y, q.z] { out.push(x) }
+        },
+        .Weights => {},
+    }
+}
+
+/// Whether it is worth a channel, with how many keys and which way between them.
+fn Stage.finish(g: Stage, entry: u32, to: Goal, moved: Option<str>, keep: bool, move frames: Vec<i32>, move raw: Vec<[f32; 4]>, span: Stretch, space: math.Mat4, turned: bool, swizzle: bool, mut out: Vec<Channel>) {
+    if raw.is_empty() { return }
+    let still = true
+    for k in 0..4 {
+        let (low, high) = (raw[0][k].to_f64(), raw[0][k].to_f64())
+        for v in raw { low = std.f64.min(low, v[k].to_f64()); high = std.f64.max(high, v[k].to_f64()) }
+        if high - low >= 0.0001 { still = false }
+    }
+    if moved is .None && !keep && still { return }
+    let list: Vec<u64> = [i for i in 0..raw.len()]
+    if g.o.optimize_animation && still && raw.len() >= 2 { list = [0, raw.len() - 1] }
+    let values: Vec<f32> = []
+    for i in list { told_value(raw[i], to, space, turned, g.o.yup && swizzle, mut values) }
+    let usual = g.fallback()
+    let way: str = if moved is .Some(m) { m.clone() } else { usual.clone() }
+    let interpolation: str = if list.len() > 2 { if way == "STEP" { "STEP" } else { usual.clone() } }
+        else if moved is .None { "STEP" }
+        else if list.len() == 1 { if way == "CUBICSPLINE" { usual.clone() } else { way } }
+        else if raw[list[0]] == raw[list[1]] { "STEP" } else { usual.clone() }
+    out.push(Channel { entry, goal: to, frames: [(frames[i] - span.slide).to_f64() for i in list], values, interpolation })
+}
+
+/// The values of the shape keys at each frame.
+pub fn Stage.sampled_weights(g: Stage, node: u32, samples: Samples, span: Stretch) -> Vec<Channel> {
+    let .Some(entry) = g.node_of.lookup(node) else { return [] }
+    let .Some(n) = samples.nodes.find_index({ x => x == node }) else { return [] }
+    let raw: Vec<u64> = [f for f in 0..samples.frames.len() if samples.frames[f] >= span.start && samples.frames[f] <= span.end]
+    if raw.is_empty() || samples.weights[raw[0]][n].is_empty() { return [] }
+    let still = true
+    for k in 0..samples.weights[raw[0]][n].len() {
+        let (low, high) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+        for f in raw { low = std.f64.min(low, samples.weights[f][n][k].to_f64()); high = std.f64.max(high, samples.weights[f][n][k].to_f64()) }
+        if high - low >= 0.0001 { still = false }
+    }
+    if g.o.optimize_animation && still && raw.len() >= 2 { raw = [raw[0], raw[raw.len() - 1]] }
+    let values: Vec<f32> = []
+    for f in raw { for x in samples.weights[f][n] { values.push(x) } }
+    [Channel { entry, goal: .Weights, frames: [(samples.frames[f] - span.slide).to_f64() for f in raw], values, interpolation: g.fallback() }]
+}
+
+/// Frames that keys are taken from.
+@derive(Copy)
+pub struct Window { pub low: f32 = std.f32.NEG_INFINITY, pub high: f32 = std.f32.INFINITY }
+
+/// The channels of a node from the keys of its curves. What keys cannot say is sampled.
+pub fn Stage.keyed(g: Stage, node: u32, moves: [Move], tied: [u32], samples: Samples, span: Stretch, window: Window, now: [f32]) -> Vec<Channel> {
+    let out: Vec<Channel> = []
+    let .Some(i) = g.node_of.lookup(node) else { return out }
+    let groups = groups_of(moves, tied)
+    for (bone, property, list) in groups.plain {
+        let entry = i
+        if bone is .Some(b) {
+            let found: Option<u32> = .None
+            for x in all_bones(g.t, i) { if g.t.list[x.to_u64()].bone == b && !g.t.list[x.to_u64()].leaf { found = .Some(x) } }
+            let .Some(x) = found else { continue }
+            entry = x
+        }
+        if g.keyed_one(entry, node, bone, property, list, moves, window, now) is .Some(c) { out.push(c) }
+    }
+    let baked = groups.baked.clone()
+    baked.sort_by { a, b => goal_number(a.1).cmp(goal_number(b.1)) }
+    for (bone, to) in baked {
+        if to == .Weights { for c in g.sampled_weights(node, samples, span) { out.push(c.clone()) }; continue }
+        if bone is .Some(b) {
+            for x in all_bones(g.t, i) { if g.t.list[x.to_u64()].bone == b && !g.t.list[x.to_u64()].leaf { g.sampled_bone(i, x, to, .Some(g.fallback()), samples, span, mut out) } }
+        } else { g.sampled_object(i, to, .Some(g.fallback()), samples, span, mut out) }
+    }
+    out
+}
+
+priv fn goal_number(g: Goal) -> u8 { match g { .Place => 0, .Turn => 1, .Size => 2, .Weights => 3 } }
+
+fn Stage.keyed_one(g: Stage, entry: u32, node: u32, bone: Option<u32>, property: Moved, list: [u64], moves: [Move], window: Window, now: [f32]) -> Option<Channel> {
+    let n: view formats.Node = g.scene.nodes[node.to_u64()]
+    let first: view Move = moves[list[0]]
+    let frames: Vec<f32> = []
+    for k in first.keys { if k.frame >= window.low && k.frame <= window.high && !frames.contains(k.frame) { frames.push(k.frame) } }
+    if frames.is_empty() { return .None }
+    let to = goal(property)
+    let cubic = first.keys[0].interp == .Bezier
+    // What no curve moves stays as it is.
+    let size: u64 = match property { .Quaternion | .DeltaQuaternion | .AxisAngle => 4, .Weight => now.len(), _ => 3 }
+    let rest: Vec<f32> = Vec.filled(size, 0.0)
+    if property == .Weight { rest = now.to_vec() } else if bone is .Some(b) {
+        let own: view formats.Bone = g.scene.skeletons[skeleton_of(g.scene, node) ?? 0].bones[b.to_u64()]
+        // Blender takes the parts of the turn as they come, also for angles.
+        let v: [f32; 4] = match to { .Place => [own.translation.x, own.translation.y, own.translation.z, 0.0], .Turn => [own.rotation.w, own.rotation.x, own.rotation.y, own.rotation.z], _ => [own.scale.x, own.scale.y, own.scale.z, 0.0] }
+        for k in 0..size { rest[k] = v[k] }
+    } else {
+        let e = n.euler ?? formats.Euler {}
+        let v: [f32; 4] = match property {
+            .Location => [n.translation.x, n.translation.y, n.translation.z, 0.0], .Euler => [e.x, e.y, e.z, 0.0],
+            .Quaternion => [n.rotation.w, n.rotation.x, n.rotation.y, n.rotation.z], .Scale => [n.scale.x, n.scale.y, n.scale.z, 0.0], _ => [0.0; 4],
+        }
+        for k in 0..size { rest[k] = v[k] }
+    }
+    let space = if bone is .Some(_) { g.bone_space(entry) } else if n.parent is .Some(_) { n.offset ?? math.Mat4.IDENTITY } else { math.Mat4.IDENTITY }
+    let turned = bone is .None && match n.data { .Camera(_) => g.o.cameras, .Light(_) => g.o.lights, _ => false }
+    let yup = g.o.yup && bone is .None
+    let fps = g.o.fps.to_f64() * g.o.fps_base.to_f64()
+    let values: Vec<f32> = []
+    for f in 0..frames.len() {
+        let (value, before, after) = (rest.clone(), rest.clone(), rest.clone())
+        for m in list {
+            let move_of: view Move = moves[m]
+            let key: formats.Key = move_of.keys[std.num.min(f, move_of.keys.len() - 1)]
+            for k in move_of.keys { if k.frame == frames[f] { key = k } }
+            let at = move_of.index.to_u64()
+            if at >= size { continue }
+            value[at] = key.value
+            before[at] = if f == 0 { key.value } else { key.value + (key.left.y - key.value) / (key.left.x - key.frame) }
+            after[at] = if f + 1 == frames.len() { key.value } else { key.value + (key.right.y - key.value) / (key.right.x - key.frame) }
+        }
+        let (v, b, a): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+        if to == .Weights { v = move value; b = move before; a = move after } else {
+            told_value(as_turn(value, property), to, space, turned, yup, mut v)
+            told_value(as_turn(before, property), to, space, turned, yup, mut b)
+            told_value(as_turn(after, property), to, space, turned, yup, mut a)
+        }
+        if cubic { for k in 0..v.len() { values.push((fps * (b[k].to_f64() - v[k].to_f64())).to_f32()) } }
+        for x in v { values.push(x) }
+        if cubic { for k in 0..v.len() { values.push((fps * (a[k].to_f64() - v[k].to_f64())).to_f32()) } }
+    }
+    .Some(Channel { entry, goal: to, frames: [f.to_f64() for f in frames], values, interpolation: interpolation_of(first.keys[0].interp), own: true })
+}
+
+/// Angles as a quaternion. Blender takes them in the order X, Y, Z whatever the object says.
+priv fn as_turn(v: [f32], p: Moved) -> [f32; 4] {
+    match p {
+        .Euler | .DeltaEuler => { let q = formats.Euler { x: v[0], y: v[1], z: v[2] }.quat(); [q.w, q.x, q.y, q.z] },
+        .AxisAngle => {
+            let l = (v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt()
+            let (sin, cos) = std.f32.sin_cos(v[0] * 0.5)
+            if l == 0.0 { [1.0, 0.0, 0.0, 0.0] } else { [cos, v[1] / l * sin, v[2] / l * sin, v[3] / l * sin] }
+        },
+        _ => if v.len() == 4 { [v[0], v[1], v[2], v[3]] } else { [v[0], v[1], v[2], 0.0] },
+    }
+}
+
+/// `merge_tracks_perform`: animations that go together become one, under the name they share.
+pub fn merged(move list: Vec<Animation>, together: [(str, Vec<u64>)], mut warnings: Vec<str>) -> Vec<Animation> {
+    let gone: Vec<u64> = []
+    for (name, members) in together {
+        if members.is_empty() { continue }
+        let base = members[0]
+        list[base].name = name.clone()
+        let known: Vec<(u32, Goal)> = [(c.entry, c.goal) for c in list[base].channels]
+        for i in members[1..] {
+            gone.push(i)
+            for p in list[i].props.clone() {
+                list[base].props.retain { x => x.name != p.name }
+                list[base].props.push(p.clone())
+            }
+            for c in std.mem.take(mut list[i].channels) {
+                if known.contains((c.entry, c.goal)) { warnings.push("some strips of $name move the same thing, the first one counts"); continue }
+                known.push((c.entry, c.goal))
+                list[base].channels.push(c.clone())
+            }
+        }
+    }
+    let out: Vec<Animation> = []
+    let n: u64 = 0
+    for a in move list { if !gone.contains(n) { out.push(move a) }; n += 1 }
+    out
+}
+
+/// `numbers` are the nodes of the file by entry of the tree.
+fn Lists.animation(mut f: Lists, a: Animation, numbers: [u32], o: Export) {
+    let list: Vec<u64> = [i for i in 0..a.channels.len() if numbers[a.channels[i].entry.to_u64()] != NONE]
+    if list.is_empty() { return }
+    let j = f.start(2)
+    j.key("channels")
+    j.open('[')
+    for n in 0..list.len() {
+        let c: view Channel = a.channels[list[n]]
+        j.item()
+        j.open('{')
+        j.key("sampler")
+        j.int(n)
+        j.key("target")
+        j.open('{')
+        j.key("node")
+        j.int(numbers[c.entry.to_u64()].to_u64())
+        j.key("path")
+        j.text(match c.goal { .Place => "translation", .Turn => "rotation", .Size => "scale", .Weights => "weights" })
+        j.close('}')
+        j.close('}')
+    }
+    j.close(']')
+    if o.extras { j.extras(a.props) }
+    j.key("name")
+    j.text(a.name)
+    j.key("samplers")
+    j.open('[')
+    let fps = o.fps.to_f64() * o.fps_base.to_f64()
+    for i in list {
+        let c: view Channel = a.channels[i]
+        let times = real_blob([(x / fps).to_f32() for x in c.frames], 1, true)
+        times.target = 0
+        let width: u64 = match c.goal { .Place | .Size => 3, .Turn => 4, .Weights => 1 }
+        let values = real_blob(c.values, width, false)
+        values.target = 0
+        j.item()
+        j.open('{')
+        j.key("input")
+        j.int(f.bin.shared_accessor(move times).to_u64())
+        j.key("interpolation")
+        j.text(c.interpolation)
+        j.key("output")
+        j.int((if c.own { f.bin.accessor(move values) } else { f.bin.shared_accessor(move values) }).to_u64())
+        j.close('}')
+    }
+    j.close(']')
+    f.animations.push(done(move j))
+}

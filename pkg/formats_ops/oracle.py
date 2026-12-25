@@ -412,13 +412,30 @@ def told_gltf(folder, name, data, out, w):
     normals = set()
     for p in [p for m in doc.get("meshes", ()) for p in m["primitives"]]:
         normals.update(a["NORMAL"] for a in [p["attributes"], *p.get("targets", ())] if "NORMAL" in a)
+    # Channels with the same numbers share them, which noise decides, so animations are told by channel.
+    animations = doc.pop("animations", [])
+    playing = sorted({s[k] for a in animations for s in a["samplers"] for k in ("input", "output")})
+    for s in doc.get("skins", ()):
+        s["inverseBindMatrices"] -= sum(i < s["inverseBindMatrices"] for i in playing)
     walk("", doc)
-    lines.append("views " + " ".join(str(v.get("target", 0)) for v in views))
+    theirs = {accessors[i]["bufferView"] for i in playing}
+    lines.append("views " + " ".join(str(v.get("target", 0)) for i, v in enumerate(views) if i not in theirs))
 
     def read(view, kind, count):
         return numpy.frombuffer(beside, KINDS[kind], count, views[view]["byteOffset"])
 
-    for i, a in enumerate(accessors):
+    for i, a in enumerate(animations):
+        lines.append("animation %d %s %s" % (i, a["name"], json.dumps(a.get("extras"))))
+        for k, c in enumerate(a["channels"]):
+            s = a["samplers"][c["sampler"]]
+            lines.append("channel %d.%d node %d %s %s" % (i, k, c["target"]["node"], c["target"]["path"], s["interpolation"]))
+            for name in ("input", "output"):
+                b = accessors[s[name]]
+                width = WIDTHS[b["type"]]
+                numbers.extend(b.get("min", []) + b.get("max", []))
+                out["%s %d.%d" % (name, i, k)] = items.values(
+                    read(b["bufferView"], b["componentType"], b["count"] * width).reshape(-1, width), w, width)
+    for i, a in enumerate([a for i, a in enumerate(accessors) if i not in playing]):
         width = WIDTHS[a["type"]]
         v = numpy.zeros((a["count"], width), "f8")
         if "bufferView" in a:
