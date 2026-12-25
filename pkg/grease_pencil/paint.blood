@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the shaders and the order of drawing of source/blender/draw/engines/gpencil and
+// draw/intern/shaders/draw_grease_pencil_lib.glsl to a painter that needs no GPU.
+
+namespace grease_pencil
+
+/// Where a picture is taken from. Matrices are as in OpenGL: depth from -1 to 1.
+@derive(Copy)
+pub struct Eye { world_to_view: math.Mat4, projection: math.Mat4, width: u32, height: u32 }
+
+/// A picture of strokes with nothing behind them: over a background it is `background * through + color`, for each of red,
+/// green and blue. What is not let through makes the alpha. Rows go from the bottom up.
+pub struct Canvas { width: u32, height: u32, color: Vec<math.Vec4>, through: Vec<math.Vec4> }
+
+/// One layer to be painted, at one time.
+pub struct Sheet {
+    sketch: Sketch
+    /// Its number in the data, which masks go by.
+    layer: u32 = 0
+    opacity: f32 = 1.0
+    blend: core.GreasePencilLayerBlendMode = .Regular
+    /// An onion skin: its colour and how much of it is seen.
+    tint: math.Vec4 = math.Vec4.ZERO
+    alpha: f32 = 1.0
+    onion: bool = false
+    /// The layers that mask it, and whether each hides what it covers instead of showing it.
+    masks: Vec<(u32, bool)> = []
+    /// Lit by the lights of the scene.
+    lit: bool = false
+    /// Painted for its mask only.
+    unseen: bool = false
+}
+
+/// The sheets of an object, from the bottom up.
+pub struct Drawn {
+    sheets: Vec<Sheet> = []
+    styles: Vec<core.GreasePencilMaterial> = []
+    /// Strokes hide each other by where they are and not by their order.
+    by_depth: bool = false
+    /// Nothing in the scene hides it.
+    in_front: bool = false
+    /// `length(object matrix * (1, 1, 1) / sqrt(3))`: how much thicker the object's scale makes strokes.
+    scale: f32 = 1.0
+    /// The X axis of the object, which dots and squares can follow.
+    x_axis: math.Vec3 = math.Vec3.X
+    /// The way all of it faces, for light.
+    normal: math.Vec3 = math.Vec3.Z
+    lamps: Vec<Lamp> = []
+}
+
+pub fn Canvas.new(width: u32, height: u32) -> Canvas {
+    let n = width.to_u64() * height.to_u64()
+    Canvas { width, height, color: Vec.filled(n, math.Vec4.ZERO), through: Vec.filled(n, math.Vec4.ONE) }
+}
+
+/// A corner of a triangle: pixels, depth from 0 to 1 and one over its distance, and what is mixed between corners.
+@derive(Copy)
+pub struct Corner { x: f32, y: f32, z: f32, iw: f32, color: math.Vec4 = math.Vec4.ZERO, thick: f32 = 0.0, hard: f32 = 1.0, u: f32 = 0.0, v: f32 = 0.0, at: math.Vec3 = math.Vec3.ZERO }
+
+/// What a triangle shows at a pixel.
+@derive(Copy)
+priv enum Ink {
+    Plain,
+    /// The middle of the segment, those beside it, and the corners at its ends.
+    Segment { a: math.Vec2, b: math.Vec2, before: math.Vec2, after: math.Vec2, first: f32, last: f32 },
+    /// One dot, or one square.
+    Stamp { square: bool },
+}
+
+/// Everything that is the same while an object is painted.
+pub struct Easel {
+    eye: Eye
+    world_to_clip: math.Mat4
+    /// Turns a radius into pixels, before the distance.
+    unit: f32
+    /// Order or depth of what is on each pixel already.
+    order: Vec<f32>
+    scene: [f32]
+    /// How much each pixel lets of this layer be seen.
+    mask: Vec<f32>
+    masked: bool = false
+    /// The lights on this layer. None at all leaves the colours as they are.
+    lamps: Vec<Lamp> = []
+    /// Lit, though there are no lights.
+    dark: bool = false
+    normal: math.Vec3 = math.Vec3.Z
+    by_depth: bool
+    /// A shift in pixels, a part of one, for smooth edges.
+    jitter: math.Vec2
+}
+
+/// Paints objects from the farthest to the nearest. `scene` has the depth of what else is in the picture, from 0 at the near
+/// plane to 1, or is empty. `jitter` moves everything by a part of a pixel.
+pub fn paint(all: [Drawn], eye: Eye, scene: [f32], jitter: math.Vec2) -> Canvas {
+    let out = Canvas.new(eye.width, eye.height)
+    let n = out.color.len()
+    for ob in all {
+        let e = Easel {
+            eye, world_to_clip: eye.projection.mul(eye.world_to_view), unit: ob.scale * eye.projection.y_axis.y * eye.height.to_f32(),
+            order: Vec.filled(n, if ob.by_depth { 1.0f32 } else { 0.0 }), scene: if ob.in_front { [] } else { scene }, mask: [], by_depth: ob.by_depth, jitter, normal: ob.normal,
+        }
+        for i in 0..ob.sheets.len() {
+            let s = ob.sheets.view_of()[i]
+            if s.unseen { continue }
+            e.masked = false
+            if !s.masks.is_empty() { mask_of(mut e, ob, s) }
+            if !e.masked && s.blend == .Regular && s.opacity >= 1.0 { draw_sheet(mut out, mut e, ob, i); continue }
+            let own = Canvas.new(eye.width, eye.height)
+            draw_sheet(mut own, mut e, ob, i)
+            for k in 0..n { let (c, t) = blend(out.color[k], out.through[k], own.color[k], 1.0 - own.through[k].x, s.opacity * (if e.masked { e.mask[k] } else { 1.0 }), s.blend); out.color[k] = c; out.through[k] = t }
+        }
+    }
+    out
+}
+
+/// `Instance::draw_mask`
+priv fn mask_of(mut e: Easel, ob: Drawn, s: Sheet) {
+    let n = e.order.len()
+    let order = std.mem.replace(mut e.order, move Vec.filled(n, if ob.by_depth { 1.0f32 } else { 0.0 }))
+    let own = Canvas.new(e.eye.width, e.eye.height)
+    let (turned, started) = (false, false)
+    let masks = s.masks.clone()
+    // In the order of the layers.
+    masks.sort_by_key { m => m.0 }
+    for (layer, invert) in masks {
+        if invert != turned { turned = !turned; if started { for k in 0..n { own.through[k] = math.Vec4.ONE.sub(own.through[k]) } } }
+        started = true
+        for i in 0..ob.sheets.len() { if ob.sheets[i].layer == layer && !ob.sheets[i].onion { draw_sheet(mut own, mut e, ob, i) } }
+    }
+    e.mask = [if turned { t.x } else { 1.0 - t.x } for t in own.through]
+    e.masked = true
+    e.order = move order
+}
+
+/// `gpencil_layer_blend_frag.glsl` with the blending each mode is drawn with: the picture so far, then the layer.
+priv fn blend(color: math.Vec4, through: math.Vec4, src: math.Vec4, alpha: f32, opacity: f32, mode: core.GreasePencilLayerBlendMode) -> (math.Vec4, math.Vec4) {
+    let c = geom.v4(src.x, src.y, src.z, alpha)
+    let one = math.Vec4.ONE
+    match mode {
+        .Regular => { let a = alpha * opacity; (color.scale(1.0 - a).add(c.scale(opacity)), through.scale(1.0 - a)) },
+        .Add => (color.add(c.scale(alpha * opacity)), through),
+        .Subtract => (color.sub(c.scale(alpha * opacity)), through),
+        .Multiply => { let f = one.scale(1.0 - alpha * opacity).add(c.scale(opacity)); (times(color, f), times(through, f)) },
+        .Divide => {
+            let a = alpha * opacity
+            let part = fn1(geom.v4(c.x, c.y, c.z, a), a)
+            (times(color, part), times(through, part))
+        },
+        .Hardlight => {
+            let a = alpha * opacity
+            let m = geom.v4(0.5, 0.5, 0.5, 0.5).scale(1.0 - a).add(c.scale(a))
+            let f = geom.v4(light(m.x), light(m.y), light(m.z), light(m.w))
+            let g = geom.v4(lift(m.x), lift(m.y), lift(m.z), lift(m.w))
+            (times(color, f).add(g), times(through, up(f)).add(up(g)))
+        },
+    }
+}
+
+priv fn times(a: math.Vec4, b: math.Vec4) -> math.Vec4 { geom.v4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w) }
+priv fn up(a: math.Vec4) -> math.Vec4 { geom.v4(geom.fmax(a.x, 0.0), geom.fmax(a.y, 0.0), geom.fmax(a.z, 0.0), geom.fmax(a.w, 0.0)) }
+priv fn fn1(c: math.Vec4, a: f32) -> math.Vec4 { geom.v4(1.0 / geom.fmax(1.0e-6, 1.0 - c.x * a), 1.0 / geom.fmax(1.0e-6, 1.0 - c.y * a), 1.0 / geom.fmax(1.0e-6, 1.0 - c.z * a), 1.0 / geom.fmax(1.0e-6, 1.0 - c.w * a)) }
+/// What a hard light multiplies by, and then adds. The two halves are the other way round than in the usual formula, as in
+/// Blender's shader, so that dark strokes brighten.
+priv fn light(x: f32) -> f32 { if x <= 0.5 { 2.0 - 2.0 * x } else { 2.0 * x } }
+priv fn lift(x: f32) -> f32 { if x <= 0.5 { 2.0 * x - 1.0 } else { 0.0 } }
+
+priv fn draw_sheet(mut to: Canvas, mut e: Easel, ob: Drawn, i: u64) {
+    let s = ob.sheets.view_of()[i]
+    e.lamps = if s.lit { ob.lamps.clone() } else { [] }
+    e.dark = s.lit && ob.lamps.is_empty()
+    // Strokes that were put in before those of this sheet.
+    let before: f32 = 0.0
+    for j in 0..i { before += (ob.sheets[j].sketch.dots.len() + 2 * ob.sheets[j].sketch.strokes.len()).to_f32() }
+    let fills: Map<u32, u64> = Map.new()
+    for k in 0..s.sketch.fills.len() { fills.insert(s.sketch.fills[k].leader, k) }
+    for k in 0..s.sketch.strokes.len() {
+        let line = s.sketch.strokes[k]
+        let first = s.sketch.strokes[line.leader.to_u64()].first.to_f32() + 2.0 * line.leader.to_f32() + before
+        if fills.get_cloned(k.to_u32()) is .Some(f) { draw_fill(mut to, mut e, ob, s, s.sketch.fills.view_of()[f], first + 1.0) }
+        if line.hidden || line.count == 0 { continue }
+        draw_stroke(mut to, mut e, ob, s, line, first + 2.0, s.sketch.strokes[k].first.to_f32() + 2.0 * k.to_f32() + before)
+    }
+}
+
+/// `gpencil_color_output`: the colour with the vertex colour and the tint of the layer in it, times its alpha.
+priv fn mixed(base: math.Vec4, over: math.Vec4, tint: math.Vec4, strength: f32) -> math.Vec4 {
+    let c = base.truncate()
+    c = c.lerp(over.truncate(), over.w)
+    c = c.lerp(tint.truncate(), tint.w)
+    let a = base.w * strength
+    c.scale(a).extend(a)
+}
+
+pub fn Easel.corner(e: Easel, p: math.Vec3) -> Corner {
+    let c = e.world_to_clip.mul_vec4(p.extend(1.0))
+    let iw = if c.w == 0.0 { 0.0 } else { 1.0 / c.w }
+    Corner { x: (c.x * iw * 0.5 + 0.5) * e.eye.width.to_f32() + e.jitter.x, y: (c.y * iw * 0.5 + 0.5) * e.eye.height.to_f32() + e.jitter.y, z: c.z * iw * 0.5 + 0.5, iw, at: p }
+}
+
+priv fn style_at(ob: Drawn, slot: u32) -> core.GreasePencilMaterial { if slot.to_u64() < ob.styles.len() { ob.styles[slot.to_u64()] } else { core.GreasePencilMaterial {} } }
+
+priv fn draw_fill(mut to: Canvas, mut e: Easel, ob: Drawn, s: Sheet, f: Fill, order: f32) {
+    let style = style_at(ob, f.material)
+    let base = style.fill_color
+    base.w = std.num.clamp(base.w * f.opacity + geom.fmax(f.opacity - 1.0, 0.0), 0.0, 1.0)
+    let color = if style.use_fill_holdout { math.Vec4.ZERO } else { f.color }
+    let ink = mixed(base, color, s.tint, s.alpha)
+    for t in 0..f.corners.len() / 3 {
+        let v = [e.corner(f.corners[3 * t]), e.corner(f.corners[3 * t + 1]), e.corner(f.corners[3 * t + 2])]
+        for k in 0..3 { v[k].color = ink; v[k].thick = 1.0e20; v[k].z += 0.000001; v[k].u = f.uv[3 * t + k].x; v[k].v = f.uv[3 * t + k].y }
+        triangle(mut to, mut e, v, .Plain, order, style.use_fill_holdout)
+    }
+}
+
+priv fn unit2(a: math.Vec2) -> math.Vec2 { let l = geom.len2(a); if l > 1.0e-35 { geom.mul2(a, 1.0 / l) } else { math.Vec2.ZERO } }
+priv fn across(a: math.Vec2) -> math.Vec2 { geom.v2(-a.y, a.x) }
+
+/// `gpencil_vertex` for the points of a stroke.
+priv fn draw_stroke(mut to: Canvas, mut e: Easel, ob: Drawn, s: Sheet, line: Stroke, order: f32, own: f32) {
+    let style = style_at(ob, line.material)
+    let dots = s.sketch.dots.view_of()[line.first.to_u64()..(line.first + line.count).to_u64()]
+    let n = dots.len()
+    let at = [e.corner(d.at) for d in dots]
+    // In pixels: `gpencil_stroke_thickness_modulate`, which gives the whole width.
+    for k in 0..n {
+        at[k].thick = dots[k].radius * e.unit * at[k].iw
+        let color = if style.use_stroke_holdout { math.Vec4.ZERO } else { dots[k].color }
+        at[k].color = mixed(style.color, color, s.tint, dots[k].opacity.abs() * s.alpha)
+        // It is kept in eight bits.
+        at[k].hard = std.f32.floor(std.num.clamp(1.0 - line.softness, 0.0, 1.0) * 255.0 + 0.5) / 255.0
+    }
+    if n == 1 || style.mode != .Line { draw_dots(mut to, mut e, ob, s, line, style, at, order, own); return }
+    let limit = [d.corner for d in dots]
+    let overlap = style.use_overlap_strokes
+    for k in 0..n - 1 {
+        let (p1, p2) = (at[k], at[k + 1])
+        // Behind the viewer.
+        if p1.iw <= 0.0 || p2.iw <= 0.0 { continue }
+        let start = k == 0 && !line.cyclic
+        let end = k + 2 == n && !line.cyclic
+        let p0 = if k > 0 { at[k - 1] } else if line.cyclic { at[n - 2] } else { p1 }
+        let p3 = if k + 2 < n { at[k + 2] } else if line.cyclic { at[1] } else { p2 }
+        let (a, b, before, after) = (geom.v2(p1.x, p1.y), geom.v2(p2.x, p2.y), geom.v2(p0.x, p0.y), geom.v2(p3.x, p3.y))
+        let (along, in_, out_) = (unit2(geom.sub2(b, a)), unit2(geom.sub2(a, before)), unit2(geom.sub2(after, b)))
+        let (cos1, cos2) = (-geom.dot2(along, in_), -geom.dot2(along, out_))
+        let first = if cos1 > limit[k] && limit[k] != ROUND { BEVEL } else { limit[k] }
+        let last = if cos2 > limit[k + 1] && limit[k + 1] != ROUND { BEVEL } else { limit[k + 1] }
+        let quad = [p1, p1, p2, p2]
+        for side in 0..2 {
+            let here = if side == 0 { p1 } else { p2 }
+            let edge = if side == 0 { start } else { end }
+            let beside = if side == 0 { in_ } else { out_ }
+            let least = if side == 0 { limit[k] } else { limit[k + 1] }
+            if least < 0.5 { least = 0.5 }
+            let broken = (if side == 0 { cos1 } else { cos2 }) > least
+            let tangent = along
+            if !(broken || edge) { let m = unit2(geom.add2(beside, along)); tangent = geom.mul2(m, 1.0 / geom.dot2(m, beside)) }
+            let push = geom.mul2(along, if side == 0 { -1.0 } else { 1.0 })
+            let round = if side == 0 { line.round_start } else { line.round_end }
+            let longer = if edge { round } else { broken }
+            for up in 0..2 {
+                let shift = geom.mul2(across(tangent), if up == 0 { -1.0 } else { 1.0 })
+                if longer { shift = geom.add2(shift, push) }
+                // Half the width: the picture is two units wide.
+                let place = geom.add2(geom.v2(here.x, here.y), geom.mul2(shift, here.thick * 0.5))
+                let q = 2 * side + up
+                quad[q].x = place.x
+                quad[q].y = place.y
+            }
+        }
+        let ink = Ink.Segment { a, b, before, after, first, last }
+        let at_order = if overlap { own + k.to_f32() + 2.0 } else { order }
+        triangle(mut to, mut e, [quad[0], quad[1], quad[2]], ink, at_order, style.use_stroke_holdout)
+        triangle(mut to, mut e, [quad[2], quad[1], quad[3]], ink, at_order, style.use_stroke_holdout)
+    }
+}
+
+/// `gpencil_stroke_hardess_mask`
+priv fn soft(distance: f32, hard: f32) -> f32 {
+    let d = std.num.clamp(1.0 - distance, 0.0, 1.0)
+    if hard > 0.999 { return if d >= 1.0e-8 { 1.0 } else { 0.0 } }
+    let x = std.f32.pow(d, 10.0 * (1.0 - hard))
+    let t = std.num.clamp(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// `gpencil_stroke_segment_mask`
+priv fn segment_mask(p: math.Vec2, a: math.Vec2, b: math.Vec2, p0: math.Vec2, p3: math.Vec2, first: f32, last: f32, thick: f32, hard: f32) -> f32 {
+    let start = geom.dist_sq2(p0, a) < 1.0e-6
+    let end = geom.dist_sq2(b, p3) < 1.0e-6
+    let (pos1, line1) = (geom.sub2(p, a), geom.sub2(b, a))
+    let t1 = geom.dot2(pos1, line1) / geom.len_sq2(line1)
+    let near = geom.sub2(pos1, geom.mul2(line1, std.num.clamp(t1, 0.0, 1.0)))
+    let d = geom.len_sq2(near)
+    let straight = geom.len_sq2(geom.sub2(pos1, geom.mul2(line1, t1)))
+    if !(first == ROUND && last == ROUND) && !(start && end) {
+        let n1 = unit2(across(line1))
+        if t1 <= 0.0 && !start && first != ROUND {
+            let line0 = geom.sub2(a, p0)
+            if geom.dot2(pos1, line0) >= 0.0 { d = if first == BEVEL { cut(pos1, unit2(across(line0)), n1) } else { straight } }
+        }
+        if t1 >= 1.0 && !end && last != ROUND {
+            let (pos2, line2) = (geom.sub2(p, b), geom.sub2(p3, b))
+            if geom.dot2(pos2, line2) <= 0.0 { d = if last == BEVEL { cut(pos2, unit2(across(line2)), n1) } else { straight } }
+        }
+    }
+    soft(d.sqrt() / (thick * 0.5), hard)
+}
+
+/// The distance from a corner that is cut off half way between two lines.
+priv fn cut(pos: math.Vec2, n0: math.Vec2, n1: math.Vec2) -> f32 {
+    let t = across(geom.sub2(n0, n1))
+    let d = geom.dot2(pos, t) / geom.dot2(n1, t)
+    d * d
+}
+
+/// Paints a triangle where nothing hides it. Between the corners, thickness and hardness are mixed on the screen and the
+/// colour in space.
+priv fn triangle(mut to: Canvas, mut e: Easel, v: [Corner; 3], ink: Ink, order: f32, holdout: bool) {
+    let (a, b, c) = (v[0], v[1], v[2])
+    if a.iw <= 0.0 || b.iw <= 0.0 || c.iw <= 0.0 { return }
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area == 0.0 || !(area.abs() < 1.0e30) { return }
+    let (w, h) = (to.width.to_f32(), to.height.to_f32())
+    let x0 = std.num.clamp(std.f32.floor(geom.fmin(a.x, geom.fmin(b.x, c.x)) - 0.5), 0.0, w).to_u32()
+    let x1 = std.num.clamp(std.f32.floor(geom.fmax(a.x, geom.fmax(b.x, c.x)) + 0.5), 0.0, w).to_u32()
+    let y0 = std.num.clamp(std.f32.floor(geom.fmin(a.y, geom.fmin(b.y, c.y)) - 0.5), 0.0, h).to_u32()
+    let y1 = std.num.clamp(std.f32.floor(geom.fmax(a.y, geom.fmax(b.y, c.y)) + 0.5), 0.0, h).to_u32()
+    let one = 1.0 / area
+    for y in y0..y1 {
+        let py = y.to_f32() + 0.5
+        for x in x0..x1 {
+            let px = x.to_f32() + 0.5
+            let fa = ((b.x - px) * (c.y - py) - (b.y - py) * (c.x - px)) * one
+            let fb = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) * one
+            let fc = 1.0 - fa - fb
+            // A pixel on an edge belongs to the triangle on one side of it.
+            if fa < 0.0 || fb < 0.0 || fc < 0.0 { continue }
+            let i = y.to_u64() * to.width.to_u64() + x.to_u64()
+            let z = fa * a.z + fb * b.z + fc * c.z
+            if z < 0.0 || z > 1.0 || (!e.scene.is_empty() && z > e.scene[i]) { continue }
+            if if e.by_depth { z > e.order[i] } else { order <= e.order[i] } { continue }
+            if e.masked && e.mask[i] < 0.001 { continue }
+            let (ga, gb, gc) = (fa * a.iw, fb * b.iw, fc * c.iw)
+            let g = 1.0 / (ga + gb + gc)
+            let color = a.color.scale(ga * g).add(b.color.scale(gb * g)).add(c.color.scale(gc * g))
+            let thick = fa * a.thick + fb * b.thick + fc * c.thick
+            let hard = fa * a.hard + fb * b.hard + fc * c.hard
+            let cover = match ink {
+                .Plain => 1.0,
+                .Segment { a: s, b: t, before, after, first, last } => segment_mask(geom.v2(px, py), s, t, before, after, first, last, thick, hard),
+                .Stamp { square } => {
+                    let q = geom.v2(((a.u * ga + b.u * gb + c.u * gc) * g).abs(), ((a.v * ga + b.v * gb + c.v * gc) * g).abs())
+                    soft(if square { geom.fmax(q.x, q.y) } else { geom.len2(q) }, hard)
+                },
+            }
+            if !e.lamps.is_empty() || e.dark {
+                let l = light_at(e.lamps, e.normal, a.at.scale(ga * g).add(b.at.scale(gb * g)).add(c.at.scale(gc * g)))
+                color = geom.v4(color.x * l.x, color.y * l.y, color.z * l.z, color.w)
+            }
+            // Thin strokes fade instead of breaking up.
+            let thin = std.num.clamp(thick, 0.0, 1.0)
+            color = color.scale(cover * thin * thin * (3.0 - 2.0 * thin))
+            if color.w < 0.001 { continue }
+            let kept = 1.0 - color.w
+            to.color[i] = to.color[i].scale(kept).add(color)
+            // A holdout lets through what is behind everything.
+            to.through[i] = if holdout { to.through[i].scale(kept).add(math.Vec4.ONE.scale(color.w)) } else { to.through[i].scale(kept) }
+            e.order[i] = if e.by_depth { z } else { order }
+        }
+    }
+}

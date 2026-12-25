@@ -1,0 +1,32 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# grease_pencil
+
+Drawings in space, ported from Blender 5.3.1. The data is `core.GreasePencilData`: layers in groups, each with frames that show drawings, and a drawing is `core.Curves`.
+
+| File | What |
+|---|---|
+| `layers.blood` | which layers, frames and onion skins are shown, and where a layer lies |
+| `strokes.blood` | a drawing made ready to be painted: evaluated curves, thickness, colours, corners, fills |
+| `paint.blood`, `dots.blood` | the painter: Blender's stroke shaders without a GPU, with masks and blend modes |
+| `lamps.blood` | the lights of the scene on strokes |
+| `scene.blood` | the objects of a scene from the farthest to the nearest, and smooth edges |
+| `camera.blood` | what the camera sees |
+
+## How strokes look
+
+`drawn_objects(doc, graph, eye, purpose)` gathers what is shown, and `paint_over(objects, eye, depth, picture, samples, filter)` paints it over a picture. `pkg/render` does this at the end of a render, so `render.render` has the strokes in it.
+
+What hides a stroke: whether its curve has `hide_stroke`, and a fill needs a `fill_id` other than 0. Blender 5.3 does not look at the "Stroke" and "Fill" switches of the material any more.
+
+One thing is not as in Blender: with Cycles, Blender hides strokes behind other objects only when the Z pass of the view layer is on. Here they are always hidden.
+
+Not there yet: textures on strokes and fills, gradients of more than one colour, random dots, motion blur, and shader effects. The settings for them are kept in the document and in files.
+
+## Checks
+
+`fixtures/look.py` draws two sheets and has Blender render them. The tests paint the same files and compare: the root of the mean square is below 0.03 and fewer than 0.2% of the pixels are off by more than a quarter. All of that is at edges, which Blender smooths with SMAA before it averages its eight samples.
+
+```sh
+blood build grease_pencil.picture.main -o out/picture
+out/picture FILE.blend OUT.png 960 720 12     # frame 12 as the camera sees it
+```
