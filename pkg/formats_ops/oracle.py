@@ -55,16 +55,18 @@ def load(case, w):
     dump.clear()
     prepare(case)
     run(case, **({"filepath": case["file"]} if "file" in case else {}))
-    if case.get("rate"):
+    if case.get("rate") or case.get("nodes"):
         # Shape keys do not move before the frame changes.
         bpy.context.scene.frame_set(bpy.context.scene.frame_current)
-    out = state(w, case.get("rig"))
+    out = state(w, case.get("rig"), case.get("nodes"), case.get("frames", ()))
     if case.get("decoded"):
         for o in bpy.context.scene.objects:
             if o.type != "MESH" or "custom_normal" not in out["mesh " + o.name]["attributes"]:
                 continue
             out["mesh " + o.name]["attributes"].pop("custom_normal")
-            out["normals " + o.name] = items.values([x for n in o.data.corner_normals for x in n.vector], w, 3)
+            # Without faces there is nothing to say.
+            if len(o.data.loops):
+                out["normals " + o.name] = items.values([x for n in o.data.corner_normals for x in n.vector], w, 3)
     if case.get("rig"):
         # A flag that is off everywhere, or a slot that is 0, says the same as none.
         for name, item in out.items():
@@ -96,7 +98,7 @@ def number(x):
     return "%.6g" % x
 
 
-def state(w, rig=False):
+def state(w, rig=False, nodes=False, frames=()):
     bpy.context.view_layer.update()
     scene, layer = bpy.context.scene, bpy.context.view_layer
     out = {}
@@ -116,6 +118,8 @@ def state(w, rig=False):
                     [x for v in o.data.vertices for g in v.groups for x in (v.index, g.group, g.weight)], w, 3)
         elif o.type == "CURVE":
             curve(o, out, w)
+        elif o.type == "CURVES":
+            out["curves " + o.name] = items.curves(o.data, w)
         elif o.type == "POINTCLOUD":
             out["points " + o.name] = items.points(o.data, w)
     if rig:
@@ -124,10 +128,19 @@ def state(w, rig=False):
         animation(out, w)
     d = dump.Dump()
     for m in sorted(bpy.data.materials, key=lambda m: m.name):
-        if rig:
+        if rig and not nodes:
             look(d, d.material(m), out, w)
         else:
             material(m, out, w)
+    for f in frames:
+        scene.frame_set(f)
+        graph = bpy.context.evaluated_depsgraph_get()
+        for o in objects:
+            e = o.evaluated_get(graph)
+            v = [x for row in e.matrix_world for x in row]
+            if o.type == "MESH":
+                v += [x for p in e.data.vertices for x in p.co]
+            out["at %d %s" % (f, o.name)] = items.values(v, w)
     return out
 
 
@@ -143,6 +156,8 @@ def about(o):
     lines += ["in " + c.name for c in sorted(o.users_collection, key=lambda c: c.name) if c != bpy.context.scene.collection]
     lines += ["slot " + (m.name if m else "-") for m in getattr(o.data, "materials", ()) or ()]
     lines += ["group " + g.name for g in o.vertex_groups]
+    if o.instance_type == "COLLECTION":
+        lines.append("shows " + o.instance_collection.name)
     if o.type == "MESH":
         uv, color = o.data.uv_layers.active, o.data.color_attributes.active_color
         lines.append("active %s, %s" % (uv.name if uv else "-", color.name if color else "-"))
@@ -196,7 +211,9 @@ def rigged(o, out, w):
     for m in o.modifiers:
         lines.append("modifier %s %s %s" % (m.type, m.name, m.object.name if getattr(m, "object", None) else "-"))
         if m.type == "SUBSURF":
-            lines.append("levels %d %d %s" % (m.levels, m.render_levels, m.boundary_smooth))
+            lines.append("levels %d %d %s %s" % (m.levels, m.render_levels, m.uv_smooth, m.boundary_smooth))
+        if m.type == "NODES":
+            network(m.node_group, lines, [])
     c = o.data
     if o.type == "CAMERA":
         lines.append("%s %s" % (c.type, c.sensor_fit))
@@ -288,21 +305,32 @@ def material(m, out, w):
         [*m.diffuse_color, m.metallic, m.roughness, m.specular_intensity, m.use_backface_culling], w)
     if not m.node_tree:
         return
-    nodes = list(m.node_tree.nodes)
-    lines, numbers = [], []
+    lines, numbers = [m.surface_render_method + " " + m.displacement_method], []
+    network(m.node_tree, lines, numbers)
+    out["nodes " + m.name] = items.text(lines)
+    out["inputs " + m.name] = items.values(numbers, w)
+
+
+def network(tree, lines, numbers):
+    nodes = list(tree.nodes)
     for n in nodes:
         lines.append("%s at %d %d" % (n.bl_idname, n.location.x, n.location.y))
         if n.bl_idname == "ShaderNodeTexImage":
-            lines.append("  %s %s %s %s" % (n.image.filepath if n.image else "-", n.projection, n.extension, n.interpolation))
+            lines.append("  %s %s %s %s" % ((n.image.filepath if not n.image.packed_file else n.image.name) if n.image else "-", n.projection, n.extension, n.interpolation))
+        for name in ("operation", "uv_map", "attribute_name", "data_type"):
+            if hasattr(n, name):
+                lines.append("  %s %s" % (name, getattr(n, name)))
         for s in n.inputs:
+            if s.type == "STRING" and n.bl_idname.startswith("Geo"):
+                lines.append("  " + s.default_value)
+            if s.type == "COLLECTION":
+                lines.append("  " + s.default_value.name)
             if s.type in SIZES:
                 v = s.default_value
                 numbers += list(v)[:SIZES[s.type]] if hasattr(v, "__len__") else [v]
     links = [(nodes.index(l.from_node), l.from_socket.identifier, nodes.index(l.to_node), l.to_socket.identifier)
-             for l in m.node_tree.links]
+             for l in tree.links]
     lines += ["%d %s to %d %s" % l for l in sorted(links)]
-    out["nodes " + m.name] = items.text(lines)
-    out["inputs " + m.name] = items.values(numbers, w)
 
 
 # --- exporting --------------------------------------------------------------------------------
