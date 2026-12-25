@@ -6,6 +6,7 @@ A case lists strips and what is done to them; checks.blood builds the same from 
     strips  [{type, name, channel, start, length, file or files, inputs, parent, props, modifiers, keys, retime}],
     of, props  settings of one strip, or of a "strip/modifier", which the check is about,
     groups  node groups: their inputs, outputs, nodes and links. A strip or a modifier names its "group" and what is "set",
+    clip, mask  the movie clip that clip strips show and the mask of mask strips, as pkg/compositor/oracle.py makes them,
     markers  frames of timeline markers,
     select, active, ops [[operator, properties, editor settings]],
     frames  the frames to render,
@@ -32,6 +33,7 @@ A compositor strip without inputs that takes how far it is gets its first frame 
 "enddisp - startdisp", two fields kept for old versions, and the first one is 0 until something moves the strip: a new
 strip from 2 to 10 goes up by a tenth each frame. The port divides by the length.
 """
+import importlib.util
 import os
 import shutil
 
@@ -66,6 +68,15 @@ def curves(mapping, spec):
             else:
                 c.points.new(x, y)
     mapping.update()
+
+
+def compositor():
+    """The oracle of pkg/compositor, which makes movie clips and masks."""
+    place = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compositor", "oracle.py")
+    spec = importlib.util.spec_from_file_location("compositor_oracle", place)
+    it = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(it)
+    return it
 
 
 def groups(case):
@@ -121,6 +132,14 @@ def make(case):
     # Its cache puts a picture under the next frame's number, when a speed strip asks for a part of a frame.
     editor.use_cache_raw = False
     trees = groups(case)
+    shown = {}
+    if "clip" in case:
+        shown["MOVIECLIP"] = compositor().tracked_clip(case["clip"])
+        shown["MOVIECLIP"].frame_offset = case["clip"].get("frame_offset", 0)
+        shown["MOVIECLIP"].name = "clip"
+    if "mask" in case:
+        shown["MASK"] = compositor().made_mask({k: v for k, v in case["mask"].items() if k not in ("first", "last")})
+        shown["MASK"].frame_start, shown["MASK"].frame_end = case["mask"].get("first", 1), case["mask"].get("last", 100)
     made = {}
     for s in case["strips"]:
         kind, name, at = s["type"], s["name"], (s.get("channel", 1), s.get("start", 1))
@@ -138,6 +157,8 @@ def make(case):
             x.sound.use_mono = s.get("mono", False)
         elif kind == "META":
             x = owner.new_meta(name, *at)
+        elif kind in ("MOVIECLIP", "MASK"):
+            x = (owner.new_clip if kind == "MOVIECLIP" else owner.new_mask)(name, shown[kind], *at)
         elif kind == "SCENE":
             x = owner.new_scene(name, bpy.data.scenes[s["scene"]], *at)
         else:
@@ -162,6 +183,8 @@ def make(case):
                 y = x.modifiers.new(m["name"], m["type"])
             if m.get("group"):
                 grouped(y, trees, m)
+            if m.get("shape"):
+                y.input_mask_type, y.input_mask_id = "ID", shown["MASK"]
             if m.get("mask"):
                 y.input_mask_strip = made[m["mask"]]
             if m.get("graphs"):
