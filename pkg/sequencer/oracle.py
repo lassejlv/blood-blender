@@ -222,6 +222,14 @@ def told_scene(s):
                        "size %d %d" % (s.render.resolution_x, s.render.resolution_y), "markers " + " ".join(str(m.frame) for m in s.timeline_markers)])
 
 
+def views(case, w):
+    """A case in a Blender whose windows are as they come."""
+    bpy.ops.wm.read_factory_settings()
+    out = timeline(case, w)
+    bpy.ops.wm.read_factory_settings()
+    return out
+
+
 def timeline(case, w):
     scene, editor, made = make(case)
     out = {}
@@ -243,6 +251,10 @@ def timeline(case, w):
             out["file"] = items.text(f.read().split("\n"))
     if "media" in case.get("read", []):
         out.update(told_media(editor, scene, w))
+    if "view" in case.get("read", []):
+        with editing():
+            r, v = bpy.context.region, bpy.context.region.view2d
+            out["view"] = items.values([*v.region_to_view(0, 0), *v.region_to_view(r.width - 1, r.height - 1)], w)
     if "scene" in case.get("read", []):
         out["scene"] = told_scene(scene)
     how = scene.render.image_settings
