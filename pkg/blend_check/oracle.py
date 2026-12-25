@@ -10,6 +10,8 @@ is there in the end. Scenes are built and written down by the checks of `pkg/obj
     after      [["wm.open_mainfile", {"filepath": "$TMP/a.blend"}], ..]     and what runs then
 
     copies     ["b.blend"]       names of copies of the library in $TMP
+    around     {"find/a.png": 3}     files to put in $TMP, with their sizes
+    paths      true to write down every path to another file too, and what an operator of `file` reported
 
 The step `copy` puts one file in the place of another. In a property `$TMP` is an empty folder, `$LIBRARY` the file and `$LIBRARY_DIR` the folder it is in. In a check of undo every operator is a step.
 """
@@ -17,6 +19,7 @@ import collections
 import importlib.util
 import os
 import shutil
+import sys
 import tempfile
 
 import bpy
@@ -47,8 +50,26 @@ def files(tmp, out):
     return out
 
 
+def reported(run):
+    """What Blender prints while `run` runs: in the background that is where reports go."""
+    sys.stdout.flush()
+    kept = os.dup(1)
+    with tempfile.TemporaryFile() as f:
+        os.dup2(f.fileno(), 1)
+        try:
+            run()
+        finally:
+            sys.stdout.flush()
+            os.dup2(kept, 1)
+            os.close(kept)
+        f.seek(0)
+        return [x for x in f.read().decode().splitlines() if x.startswith(("Info: ", "Warning: ", "Error: "))]
+
+
 def session(case, w):
     tmp = tempfile.mkdtemp()
+    # The port has its files here, just as deep.
+    plain = lambda texts: items.text([x.replace(tmp, "/tmp/run") for x in texts])
 
     def filled(v):
         if isinstance(v, str):
@@ -80,16 +101,24 @@ def session(case, w):
         scenes.set_layer(case.get("layer", {}))
         for name in case.get("copies", ()):
             shutil.copy(case["library"], os.path.join(tmp, name))
+        for name, size in case.get("around", {}).items():
+            os.makedirs(os.path.dirname(os.path.join(tmp, name)), exist_ok=True)
+            with open(os.path.join(tmp, name), "w") as f:
+                f.write("x" * size)
         bpy.context.preferences.edit.use_global_undo = True
         bpy.ops.ed.undo_push(message="Original")
         for name, props in case.get("before", ()):
             step(name, props)
         before = files(tmp, scenes.state(w, table))
-        step(case["feature"][3:], case.get("props", {}))
+        reports = reported(lambda: step(case["feature"][3:], case.get("props", {})))
         for name, props in case.get("after", ()):
             step(name, props)
         clear_start()
         out = files(tmp, scenes.state(w, table))
+        if case.get("paths"):
+            if case["feature"].startswith("op.file."):
+                out["reports"] = plain(reports)
+            out["paths"] = plain(bpy.utils.blend_paths(absolute=False, packed=True, local=False))
         return {"out": out, "changed": out != before}
     finally:
         bpy.context.preferences.edit.use_global_undo = False
