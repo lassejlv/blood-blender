@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 scripts/startup/bl_ui/space_toolsystem_{common,toolbar}.py, windowmanager/intern/wm_toolsystem.cc,
+// editors/space_view3d/{view3d_gizmo_tool_generic,view3d_placement,view3d_select}.cc, editors/mesh/editmesh_loopcut.cc
+namespace app
+
+const SHEET_WIDE: u32 = 12
+const PICTURE: u32 = 48
+const TOOL_BUTTON: f32 = 32.0
+/// How long a button of a group is held before its other tools are offered, in nanoseconds.
+const HOLD: u64 = 300000000
+
+/// How far the mouse went, as the number an operator takes.
+@derive(Copy, Eq)
+enum How { World, Away, Factor, Slide, Angle, Size }
+
+/// An operator with one number that dragging sets.
+struct Amount { id: str, title: str, prop: str, how: How, args: Vec<(str, core.Value)> = [] }
+
+/// A press that is not a drag yet.
+@derive(Copy)
+struct Press { at: math.Vec2, mods: ui.Mods }
+struct Held { tool: str, y: f32, since: u64 = 0 }
+
+/// The two stages of a loop cut or of adding a primitive, which are drawn before they are done.
+struct Placing {
+    call: ops.Call,
+    /// Adding a primitive: where the base starts and ends, and how high it is.
+    first: Option<math.Vec3> = .None,
+    second: math.Vec3 = math.Vec3.ZERO,
+    from: f32 = 0.0,
+    height: f32 = 0.0,
+    raising: bool = false,
+}
+
+fn short(id: str) -> str { if id.starts_with("builtin.") { id[8..].clone() } else { id.clone() } }
+
+fn plain(id: str, title: str, prop: str, how: How) -> Option<Amount> { .Some(Amount { id: id.clone(), title: title.clone(), prop: prop.clone(), how }) }
+
+fn amount_for(tool: str) -> Option<Amount> {
+    match short(tool) {
+        "bevel" => plain("mesh.bevel", "Bevel", "offset", .Away),
+        "shrink_fatten" => plain("transform.shrink_fatten", "Shrink/Fatten", "value", .World),
+        "push_pull" => plain("transform.push_pull", "Push/Pull", "value", .World),
+        "to_sphere" => plain("transform.tosphere", "To Sphere", "value", .Factor),
+        "shear" => plain("transform.shear", "Shear", "angle", .Slide),
+        "smooth" => plain("mesh.vertices_smooth", "Smooth Vertices", "factor", .Factor),
+        "randomize" => plain("transform.vertex_random", "Randomize", "offset", .World),
+        "edge_slide" => plain("transform.edge_slide", "Edge Slide", "value", .Slide),
+        "vertex_slide" => plain("transform.vert_slide", "Vertex Slide", "value", .Slide),
+        "spin" => plain("mesh.spin", "Spin", "angle", .Angle),
+        "tilt" => plain("transform.tilt", "Tilt", "value", .Angle),
+        "radius" => .Some(Amount { id: "transform.transform", title: "Curve Radius", prop: "value", how: .Size, args: [("mode", .Str("CURVE_SHRINKFATTEN"))] }),
+        "roll" => .Some(Amount { id: "transform.transform", title: "Roll", prop: "value", how: .Angle, args: [("mode", .Str("BONE_ROLL"))] }),
+        "bone_size" => plain("transform.bbone_resize", "Bone Size", "value", .Size),
+        "bone_envelope" => .Some(Amount { id: "transform.transform", title: "Bone Envelope", prop: "value", how: .Size, args: [("mode", .Str("BONE_ENVELOPE"))] }),
+        "breakdowner" => plain("pose.breakdown", "Breakdown", "factor", .Factor),
+        "push" => plain("pose.push", "Push", "factor", .Factor),
+        "relax" => plain("pose.relax", "Relax", "factor", .Factor),
+        _ => .None,
+    }
+}
+
+/// What the number of an operator is, after a drag or as it was typed. `None` before anything moved.
+fn Amount.call(p: Amount, d: transform.Drag) -> Option<ops.Call> {
+    let typed = std.num.parse_f32(d.typed[0]) catch { _ => std.f32.NAN }
+    let away = d.previous.sub(d.center).length() / std.f32.max(d.start.sub(d.center).length(), 1.0)
+    let value = if d.typed[0] != "" {
+        if typed != typed { return .None }
+        if p.how == .Angle { typed * std.f32.PI / 180.0 } else { typed }
+    } else {
+        match p.how {
+            .World => d.offset.x * d.pixel,
+            .Away => d.offset.length() * d.pixel,
+            .Factor => std.f32.clamp(d.offset.x / 200.0, 0.0, 1.0),
+            .Slide => std.f32.clamp(d.offset.x / 200.0, -1.0, 1.0),
+            .Angle => d.angle,
+            .Size => away,
+        }
+    }
+    if value == (if p.how == .Size { 1.0 } else { 0.0 }) { return .None }
+    let args = p.args.clone()
+    args.push((p.prop.clone(), match p.id {
+        "transform.transform" => .List([.Single(value), .Single(0.0), .Single(0.0), .Single(0.0)]),
+        "transform.bbone_resize" => .List([.Single(value), .Single(value), .Single(value)]),
+        _ => .Single(value),
+    }))
+    .Some(ops.Call { id: p.id.clone(), args: .Struct(args) })
+}
+
+/// Whether a tool does its work with a drag on its own handle, as extrude and bevel do.
+fn has_knob(tool: str) -> bool {
+    amount_for(tool) is .Some(_) || short(tool) is "extrude_region" | "extrude_manifold" | "extrude_along_normals" | "extrude_individual" | "inset_faces" | "extrude"
+}
+
+/// The handle of such a tool: beside the selection, out along its normal where it has one.
+fn knob(c: ops.Context, m: viewport.Matrices, scale: f32) -> Option<(math.Vec2, math.Vec2)> {
+    let tool = ui.view3d.active_tool(c)
+    if !has_knob(tool) { return .None }
+    let .Some(at) = pivot(c) else { return .None }
+    let .Some(from) = m.project(at) else { return .None }
+    let start = from.truncate()
+    let dir = math.Vec2.new(0.7, 0.7)
+    if short(tool).starts_with("extrude") && ui.view3d.selected_faces(c) > 0 {
+        let normal = transform.scene.basis_for(c, "NORMAL").z_axis
+        if m.project(at.add(normal.scale(m.pixel_size(at) * 60.0))) is .Some(to) {
+            let d = to.truncate().sub(start)
+            if d.length() > 8.0 { dir = d.scale(1.0 / d.length()) }
+        }
+    }
+    .Some((start, start.add(dir.scale(64.0 * scale))))
+}
+
+fn tool_overlay(a: Desktop, c: ops.Context, m: viewport.Matrices, mut ink: viewport.Flat) {
+    if a.transforming is .Some(_) || a.placing is .Some(_) || a.object.mode == .Sculpt { return }
+    if a.cut is .Some((p, q)) { ink.line(p.scale(a.scale), q.scale(a.scale), 1.5 * a.scale, [1.0, 1.0, 1.0, 0.9]) }
+    let .Some((from, to)) = knob(c, m, a.scale) else { return }
+    ink.line(from, to, 1.5 * a.scale, [1.0, 0.82, 0.25, 0.9])
+    ink.disc(to, 8.0 * a.scale, [1.0, 0.82, 0.25, 1.0])
+    ink.line(to.sub(math.Vec2.new(4.0 * a.scale, 0.0)), to.add(math.Vec2.new(4.0 * a.scale, 0.0)), 1.5 * a.scale, [0.1, 0.1, 0.1, 1.0])
+    ink.line(to.sub(math.Vec2.new(0.0, 4.0 * a.scale)), to.add(math.Vec2.new(0.0, 4.0 * a.scale)), 1.5 * a.scale, [0.1, 0.1, 0.1, 1.0])
+}
+
+/// Starts what a tool with a handle does. Letting go of the button ends it.
+fn start_tool(mut a: Desktop, mut c: ops.Context, tool: str) {
+    let before: str = match short(tool) {
+        "extrude_region" => "view3d.edit_mesh_extrude_move_normal", "extrude_along_normals" => "view3d.edit_mesh_extrude_move_shrink_fatten",
+        "extrude_individual" => "view3d.edit_mesh_extrude_individual_move", "extrude_manifold" => "view3d.edit_mesh_extrude_manifold_normal",
+        "inset_faces" => "mesh.inset", "extrude" => if a.kind == .Bones { "armature.extrude" } else { "curve.extrude" },
+        _ => "",
+    }
+    begin_transform(mut a, mut c, .Translate, before, .None)
+    if std.mem.take(mut a.transforming) is .Some(t) {
+        t.grip = true
+        t.amount = amount_for(tool)
+        a.transforming = .Some(move t)
+        a.status = transform_label(a.transforming ?? return)
+    }
+}
+
+/// The same operators from the keyboard, which a click ends.
+fn start_amount(mut a: Desktop, mut c: ops.Context, tool: str) {
+    start_tool(mut a, mut c, tool)
+    if std.mem.take(mut a.transforming) is .Some(t) { t.grip = false; a.transforming = .Some(move t) }
+}
+
+/// Whether the window can use a tool. The others are in the toolbar and say so.
+fn ported(tool: str) -> bool {
+    has_knob(tool) || primitive_of(tool) != "" || short(tool).starts_with("select") ||
+        short(tool) is "cursor" | "move" | "rotate" | "scale" | "scale_cage" | "transform" | "loop_cut" | "bisect" | "brush"
+}
+
+/// The left button goes down with a tool that acts at once. False for the tools that wait for a drag or a click.
+fn tool_press(mut a: Desktop, mut s: ops.Session, mouse: math.Vec2, mods: ui.Mods) -> bool needs { std.sys.Fs } {
+    let tool = ui.view3d.active_tool(s.context)
+    let m = ui.view3d.current(s.context).view(s.context).matrices()
+    if knob(s.context, m, 1.0) is .Some((_, at)) { if mouse.distance(at) <= 13.0 { start_tool(mut a, mut s.context, tool); return true } }
+    match short(tool) {
+        "cursor" => {
+            execute(mut a, mut s, ops.Call { id: "view3d.cursor3d", args: .Struct([("x", .Single(mouse.x)), ("y", .Single(mouse.y))]) })
+            a.cursor_drag = true
+            true
+        },
+        "loop_cut" => {
+            begin_loop_cut(mut a, s.context)
+            place_input(mut a, mut s, mouse, .Down { button: .Left, clicks: 1 }, mods)
+            if a.transforming is .Some(_) { if std.mem.take(mut a.transforming) is .Some(t) { t.grip = true; a.transforming = .Some(move t) } }
+            true
+        },
+        "bisect" => { a.cut = .Some((mouse, mouse)); true },
+        _ => {
+            if primitive_of(tool) != "" { begin_primitive(mut a, s.context, primitive_of(tool), mouse); return true }
+            if !ported(tool) { a.status = "${ui.view3d.tool(tool).label} is not in the port yet. Clicks and drags select." ; a.dirty = true }
+            if a.drag_tool && has_knob(tool) { start_tool(mut a, mut s.context, tool); return true }
+            false
+        },
+    }
+}
+
+/// The mouse went far enough after a press: the selection tool in use takes over.
+fn tool_drag(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, press: Press, e: ui.InputEvent, mouse: math.Vec2) needs { viewport.gpu.Driver, std.sys.Fs } fails { viewport.gpu.Error } {
+    let tool = short(ui.view3d.active_tool(s.context))
+    if a.drag_tool && tool is "move" | "rotate" | "scale" | "transform" {
+        a.mouse = .Some(press.at)
+        begin_transform(mut a, mut s.context, match tool { "rotate" => .Rotate, "scale" => .Scale, _ => .Translate }, "", .Some(viewport.Grip { tool: .Move }))
+        a.mouse = .Some(mouse)
+        return
+    }
+    let how = if tool.starts_with("select") { tool } else { short(ui.view3d.fallback_tool(s.context)) }
+    match how {
+        "select" => {
+            if !under_mouse(s.context, r, a, press.at)? { click_pick(mut a, mut s, r, press.at, press.mods)? }
+            a.mouse = .Some(press.at)
+            begin_transform(mut a, mut s.context, .Translate, "", .Some(viewport.Grip { tool: .Move }))
+            a.mouse = .Some(mouse)
+        },
+        "select_circle" => {
+            a.circle = true
+            a.circle_once = true
+            a.subtract = press.mods.cmd || press.mods.ctrl
+            if !a.subtract && !press.mods.shift { a.clear_first = true }
+            a.stroke.clear()
+            add_sample(mut a, press.at)
+        },
+        "select_lasso" => {
+            a.lasso = true
+            a.subtract = press.mods.cmd || press.mods.ctrl
+            a.stroke.clear()
+            add_sample(mut a, press.at)
+        },
+        _ => {
+            a.box_select = true
+            a.box_id = "view3d.select_box"
+            a.box_drag = .Some(RubberBand { start: press.at, subtract: press.mods.cmd || press.mods.ctrl, extend: press.mods.shift })
+        },
+    }
+    a.dirty = true
+    let _ = e
+}
+
+/// Whether something selected is under the mouse, which Tweak moves without selecting anything else.
+fn under_mouse(c: ops.Context, r: viewport.Renderer, a: Desktop, at: math.Vec2) -> bool needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    if a.kind != .Objects { return false }
+    let hit = r.object_at((at.x * a.scale).to_u32(), std.f32.max(0.0, at.y * a.scale - 1.0).to_u32())?
+    if hit is .Some(uid) { return c.doc.selected().any({ p => p.uid == uid }) }
+    false
+}
+
+/// A cut along a line on the screen, through everything behind it.
+fn finish_bisect(mut a: Desktop, mut s: ops.Session) needs { std.sys.Fs } {
+    let .Some((p, q)) = std.mem.take(mut a.cut) else { return }
+    a.dirty = true
+    if p.distance(q) < 3.0 { return }
+    let m = ui.view3d.current(s.context).view(s.context).matrices()
+    let (near, far) = (m.unproject(p.x, p.y, 0.0), m.unproject(p.x, p.y, 1.0))
+    let normal = far.sub(near).cross(m.unproject(q.x, q.y, 0.0).sub(near)).normalize_or_zero()
+    execute(mut a, mut s, ops.Call { id: "mesh.bisect", args: .Struct([("plane_co", core.read_all(near, 3)), ("plane_no", core.read_all(normal, 3))]) })
+}
+
+// Loop cut and slide.
+
+fn begin_loop_cut(mut a: Desktop, c: ops.Context) {
+    if a.kind != .Mesh { return }
+    a.menu = ""
+    a.placing = .Some(Placing { call: ops.Call { id: "mesh.loopcut" } })
+    aim_loop_cut(mut a, c)
+    a.status = "Loop Cut and Slide      Wheel   Cuts      Left Click   Slide      Esc   Cancel"
+    a.dirty = true
+}
+
+fn cuts_of(p: Placing) -> i64 { if p.call.args.field("number_cuts") is .Some(.Int(n)) { n } else { 1 } }
+
+fn aim_loop_cut(mut a: Desktop, c: ops.Context) {
+    let .Some(mouse) = a.mouse else { return }
+    let .Some(p) = std.mem.take(mut a.placing) else { return }
+    let cuts = cuts_of(p)
+    if ui.view3d.edge_near(c, mouse) is .Some((object, edge)) {
+        p.call.args = .Struct([("number_cuts", .Int(cuts)), ("object_index", .Int(object.to_i64())), ("edge_index", .Int(edge.to_i64()))])
+    }
+    a.placing = .Some(move p)
+}
+
+// Adding a primitive by drawing it.
+
+fn primitive_of(tool: str) -> str {
+    let name = short(tool)
+    if name.starts_with("primitive_") { "mesh.$name" } else { "" }
+}
+
+/// Where the mouse is on the floor through the 3D cursor.
+fn on_floor(c: ops.Context, mouse: math.Vec2) -> Option<math.Vec3> {
+    let ray = ui.view3d.current(c).view(c).matrices().ray(mouse.x, mouse.y)
+    if ray.dir.z.abs() < 1.0e-6 { return .None }
+    let t = (c.doc.active_scene().cursor.location.z - ray.origin.z) / ray.dir.z
+    if t < 0.0 { .None } else { .Some(ray.origin.add(ray.dir.scale(t))) }
+}
+
+fn begin_primitive(mut a: Desktop, c: ops.Context, id: str, mouse: math.Vec2) {
+    let .Some(at) = on_floor(c, mouse) else { a.status = "Look at the floor to draw on it"; return }
+    a.placing = .Some(Placing { call: ops.Call { id: id.clone() }, first: .Some(at), second: at })
+    a.status = "Drag the base, then set the height and click      Esc   Cancel"
+    a.dirty = true
+}
+
+/// The primitive as it is drawn now: two units wide, scaled to the box between the corners.
+fn shaped(p: Placing) -> Option<ops.Call> {
+    let .Some(first) = p.first else { return .Some(p.call.clone()) }
+    let size = p.second.sub(first)
+    if size.x.abs() < 1.0e-5 || size.y.abs() < 1.0e-5 { return .None }
+    let height = if p.height.abs() < 1.0e-5 { 1.0e-4f32 } else { p.height }
+    let center = math.Vec3.new((first.x + p.second.x) * 0.5, (first.y + p.second.y) * 0.5, first.z + height * 0.5)
+    let scale = math.Vec3.new(size.x.abs() * 0.5, size.y.abs() * 0.5, height.abs() * 0.5)
+    .Some(ops.Call { id: p.call.id.clone(), args: .Struct([("location", core.read_all(center, 3)), ("scale", core.read_all(scale, 3))]) })
+}
+
+/// The mouse while a loop cut or a primitive is placed.
+fn place_input(mut a: Desktop, mut s: ops.Session, mouse: math.Vec2, kind: ui.InputKind, mods: ui.Mods) needs { std.sys.Fs } {
+    a.dirty = true
+    if kind is .Down { button: .Right, .. } | .Cancel | .Blur { a.placing = .None; a.status = ""; return }
+    let .Some(p) = std.mem.take(mut a.placing) else { return }
+    if p.first is .Some(first) {
+        match kind {
+            .Move => if p.raising {
+                let m = ui.view3d.current(s.context).view(s.context).matrices()
+                p.height = (mouse.y - p.from) * m.pixel_size(p.second)
+            } else if on_floor(s.context, mouse) is .Some(at) {
+                p.second = at
+                if mods.shift {
+                    let side = std.f32.max((at.x - first.x).abs(), (at.y - first.y).abs())
+                    p.second.x = first.x + (if at.x < first.x { -side } else { side })
+                    p.second.y = first.y + (if at.y < first.y { -side } else { side })
+                }
+            },
+            .Up { button: .Left } if !p.raising => { p.raising = true; p.from = mouse.y; if shaped(p) is .None { a.status = ""; return } },
+            .Down { button: .Left, .. } if p.raising => {
+                a.status = ""
+                if shaped(p) is .Some(call) { execute(mut a, mut s, call) }
+                return
+            },
+            _ => {}
+        }
+        a.placing = .Some(move p)
+        return
+    }
+    match kind {
+        .Move => { a.placing = .Some(move p); aim_loop_cut(mut a, s.context) },
+        .Wheel { dy, .. } => {
+            let cuts = std.num.clamp(cuts_of(p) + (if dy > 0.0 { -1 } else { 1 }), 1, 64)
+            a.placing = .Some(move p)
+            set_cuts(mut a, cuts)
+        },
+        .Down { button: .Left, .. } => {
+            if p.call.args.field("edge_index") is .None { a.placing = .Some(move p); a.status = "Point at an edge"; return }
+            begin_transform(mut a, mut s.context, .Translate, p.call.id, .None)
+            // With nothing selected there is no center to slide from, and the cut is still made.
+            if a.transforming is .None { execute(mut a, mut s, p.call.clone()); return }
+            if std.mem.take(mut a.transforming) is .Some(t) {
+                t.first = .Some(p.call.clone())
+                if cuts_of(p) == 1 { t.amount = amount_for("builtin.edge_slide") } else { t.amount = .None; t.only_first = true }
+                a.transforming = .Some(move t)
+            }
+        },
+        _ => a.placing = .Some(move p),
+    }
+}
+
+fn set_cuts(mut a: Desktop, cuts: i64) {
+    let .Some(p) = std.mem.take(mut a.placing) else { return }
+    if p.call.args is .Struct(old) {
+        let args = [(k.clone(), v.clone()) for (k, v) in old if k != "number_cuts"]
+        args.push(("number_cuts", .Int(cuts)))
+        p.call.args = .Struct(args)
+    }
+    a.placing = .Some(move p)
+}
+
+/// Draws what is being placed on a scratch copy of the document.
+fn preview_placing(mut cache: Display, mut a: Desktop, mut s: ops.Session, p: Placing) {
+    let calls: Vec<ops.Call> = []
+    if p.first is .Some(_) || p.call.args.field("edge_index") is .Some(_) { if shaped(p) is .Some(call) { calls.push(call) } }
+    show_calls(mut cache, mut a, mut s, calls)
+}
+
+// The toolbar itself.
+
+fn load_pictures(mut a: Desktop, mut runner: ui.app.Runner<ui.screen.WindowId, Msg>) needs { ui.WindowHost } {
+    if !a.pictures.is_empty() { return }
+    a.pictures.push(ui.ImageId.none())
+    let bytes = std.enc.base64_decode_vec(TOOL_ICONS, .Standard) ?? []
+    let sheet = image.decode(bytes, image.Caps {}) catch { e => { a.status = "Cannot read the pictures of the tools: $e"; return } }
+    let out: Vec<ui.ImageId> = []
+    let _ = runner.with_window(ui.screen.WindowId.Main) { mut sh =>
+        for i in 0u32..(sheet.w / PICTURE) * (sheet.h / PICTURE) {
+            let one: Vec<u8> = []
+            for y in 0..PICTURE {
+                let at = (((i / SHEET_WIDE * PICTURE + y) * sheet.w + i % SHEET_WIDE * PICTURE) * 4).to_u64()
+                for b in sheet.pixels.view_of()[at..at + (PICTURE * 4).to_u64()] { one.push(b) }
+            }
+            out.push(sh.upload_image(one, PICTURE.to_u64(), PICTURE.to_u64()))
+        }
+    }
+    a.pictures = move out
+}
+
+/// A group whose button is held long enough offers its other tools.
+fn check_hold(mut a: Desktop, c: ops.Context, now: u64) {
+    let .Some(h) = a.held else { return }
+    let (tool, y, since) = (h.tool.clone(), h.y, h.since)
+    if since == 0 { a.held = .Some(Held { tool, y, since: now }); return }
+    if now < since + HOLD { return }
+    a.held = .None
+    open_group(mut a, c, tool, y)
+}
+
+fn set_tool(id: str) -> ops.Call { ops.Call { id: "wm.tool_set_by_id", args: .Struct([("name", .Str(id.clone())), ("space_type", .Str("VIEW_3D"))]) } }
+
+fn open_group(mut a: Desktop, c: ops.Context, tool: str, y: f32) {
+    for group in ui.view3d.toolbar("VIEW_3D", ui.view3d.tool_mode(c, "VIEW_3D")) {
+        if !group.contains(tool) || group.len() < 2 { continue }
+        a.index = 0
+        a.query = ""
+        a.scope = ""
+        a.menu = "Tools"
+        a.menu_y = y
+        a.items = [panels.MenuItem { title: ui.view3d.tool(id).label, call: set_tool(id) } for id in group]
+    }
+    a.dirty = true
+}
+
+fn tool_columns(a: Desktop, area: ui.screen.Area) -> u64 {
+    let height: f32 = 0.0
+    for g in ui.view3d.toolbar("VIEW_3D", a.tool_mode) { height += if g.is_empty() { 7.0 } else { TOOL_BUTTON + 1.0 } }
+    if height > std.f32.max(area.height.to_f32() - HEADER - 24.0, TOOL_BUTTON) { 2 } else { 1 }
+}
+
+fn tool_shelf(a: Desktop, area: ui.screen.Area, mut v: ui.View<Msg>) {
+    let groups = ui.view3d.toolbar("VIEW_3D", a.tool_mode)
+    if groups.is_empty() { return }
+    let columns = tool_columns(a, area)
+    v.col("shelf", ui.Box { w: .Hug, pad: ui.Insets.all(8.0), style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(PANEL, 0.94)), radius: 8.0, clip_children: true })
+        v.col("tools", ui.Box { w: .Hug, h: .Hug, gap: 1.0, pad: ui.Insets.all(3.0), style: bg }) { mut v =>
+            let i: u64 = 0
+            while i < groups.len() {
+                if groups[i].is_empty() { v.spacer("gap$i", ui.Sizing.fixed(TOOL_BUTTON), ui.Sizing.fixed(5.0)); i += 1; continue }
+                let n: u64 = 1
+                while n < columns && i + n < groups.len() && !groups[i + n].is_empty() { n += 1 }
+                v.row_ix(i, ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v => for k in i..i + n { tool_button(a, groups[k], k, mut v) } }
+                i += n
+            }
+        }
+    }
+}
+
+fn tool_button(a: Desktop, group: Vec<str>, i: u64, mut v: ui.View<Msg>) {
+    let id = ui.view3d.group_tool(a.tools, "VIEW_3D", a.tool, group)
+    let tool = ui.view3d.tool(id)
+    let on = a.tool == id
+    let style = v.style(ui.Style {
+        radius: 6.0, squircle: true, bg: .Some(ink(if on { 0.18 } else { 0.0 })), hover_bg: .Some(ink(if on { 0.22 } else { 0.07 })), pressed_bg: .Some(ink(0.2))
+    })
+    let many = group.len() > 1
+    v.stack_ix(i, ui.Box { w: ui.Sizing.fixed(TOOL_BUTTON), h: ui.Sizing.fixed(TOOL_BUTTON), align: .Center, justify: .Center, style }) { mut v =>
+        let at = tool.picture.to_i64()
+        if at >= 0 && at.to_u64() < a.pictures.len() { v.image("picture", ui.Size { w: 24.0, h: 24.0 }, a.pictures[at.to_u64()]) }
+        else { label(mut v, tool.label[..std.num.min(2, tool.label.len())], 0.8, 11.0) }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(Msg.ToolDown { id: id.clone(), many, y: e.rect.y }),
+            .Down { button: .Right, .. } if many => .Send(Msg.ToolGroup { id: id.clone(), y: e.rect.y }),
+            .Up { .. } | .Cancel => .Send(Msg.ToolUp),
+            .Move => .Send(Msg.ToolHover(tool.label.clone())),
+            .Leave => .Send(Msg.ToolHover("")),
+            _ => .Pass
+        }
+    }
+    v.describe(0, tool.label)
+}
