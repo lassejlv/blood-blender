@@ -6,6 +6,7 @@ import os
 import sys
 
 from . import ops, schema
+from .native import one, one_of, takes
 from .rna import Method, PropertyDeferred, Slot, bpy_struct, class_of, function, getter, make, struct
 
 #: What can be registered: the identifier that finds it, and whether it has to be there.
@@ -87,6 +88,7 @@ def lift(cls):
     type.__setattr__(cls, "_lifted", lifted)
 
 
+@one("register_class")
 def register_class(cls, /):
     """Register a subclass of a Blender type."""
     registrable(cls, "register_class(...):")
@@ -157,6 +159,7 @@ def register_class(cls, /):
         cls.register()
 
 
+@one("unregister_class")
 def unregister_class(cls, /):
     """Unload the Python class from blender."""
     registrable(cls, "unregister_class(...):")
@@ -164,7 +167,7 @@ def unregister_class(cls, /):
         s = cls.__dict__.get("bl_rna")
         if s is not None:
             raise ValueError("unregister_class(...): can't unregister a built-in class '%s'" % cls.__name__)
-        raise RuntimeError("unregister_class(...):, missing bl_rna attribute from '%s' instance (may not be registered)" % cls.__name__)
+        raise RuntimeError("unregister_class(...):, missing bl_rna attribute from '%s' instance (may not be registered)" % type(cls).__name__)
     if hasattr(cls, "unregister"):
         cls.unregister()
     s = cls.__dict__["bl_rna"]
@@ -391,11 +394,12 @@ def user_base():
     return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "blood-blender", "%d.%d" % VERSION[:2])
 
 
+@takes("user_resource", "type", "path create")
 def user_resource(type, path="", create=False):
     """Return a user resource path (normally from the users home directory)."""
     names = {"CONFIG": "config", "SCRIPTS": "scripts", "DATAFILES": "datafiles", "AUTOSAVE": "autosave", "EXTENSIONS": "extensions"}
-    if type not in names:
-        raise ValueError("user_resource: '%s' not found in ('DATAFILES', 'CONFIG', 'SCRIPTS', 'EXTENSIONS')" % type)
+    if type != "AUTOSAVE":
+        one_of(type, ("DATAFILES", "CONFIG", "SCRIPTS", "EXTENSIONS"))
     full = os.environ.get("BLENDER_USER_" + type) or os.path.join(user_base(), names[type])
     if path:
         full = os.path.join(full, path)
@@ -407,11 +411,11 @@ def user_resource(type, path="", create=False):
     return full
 
 
+@takes("system_resource", "type", "path")
 def system_resource(type, path=""):
     base = os.path.dirname(scripts_folder())
     names = {"DATAFILES": "datafiles", "SCRIPTS": "scripts", "PYTHON": "python", "EXTENSIONS": "extensions"}
-    if type not in names:
-        raise ValueError("system_resource: '%s' not found in ('DATAFILES', 'SCRIPTS', 'EXTENSIONS', 'PYTHON')" % type)
+    one_of(type, ("DATAFILES", "SCRIPTS", "EXTENSIONS", "PYTHON"))
     full = os.path.join(base, names[type], path) if path else os.path.join(base, names[type])
     return full if os.path.isdir(full) else ""
 
@@ -421,13 +425,13 @@ def scripts_folder():
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(bpy_extras.__file__))))
 
 
-def resource_path(type, *, major=VERSION[0], minor=VERSION[1]):
+@takes("resource_path", "type", "major minor")
+def resource_path(type, major=VERSION[0], minor=VERSION[1]):
     """Return the base path for storing system files."""
+    one_of(type, ("USER", "LOCAL", "SYSTEM", "SYSTEM_LIBS"))
     if type == "USER":
         return os.path.join(os.path.dirname(user_base()), "%d.%d" % (major, minor))
-    if type in ("LOCAL", "SYSTEM"):
-        return os.path.dirname(scripts_folder()) if type == "LOCAL" else ""
-    raise ValueError("resource_path: '%s' not found in ('USER', 'LOCAL', 'SYSTEM')" % type)
+    return os.path.dirname(scripts_folder()) if type == "LOCAL" else ""
 
 
 def script_paths():
@@ -435,7 +439,8 @@ def script_paths():
     return system_resource("SCRIPTS"), user_resource("SCRIPTS")
 
 
-def blend_paths(*, absolute=False, packed=False, local=False):
+@takes("blend_paths", "", "absolute packed local")
+def blend_paths(absolute=False, packed=False, local=False):
     """Returns a list of paths to external files referenced by the loaded .blend file."""
     from .data import root
     out = []
@@ -450,8 +455,11 @@ def blend_paths(*, absolute=False, packed=False, local=False):
     return out
 
 
+@takes("flip_name", "name", "strip_digits", counted=True)
 def flip_name(name, strip_digits=False):
     """Flip a name between left/right sides, useful for mirroring bone names."""
+    if not isinstance(name, str):
+        raise TypeError("a bytes-like object is required, not '%s'" % type(name).__name__)
     n = len(name)
     if n < 3:
         return name
@@ -488,12 +496,18 @@ def flip_name(name, strip_digits=False):
 ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r", "\a": "\\a", "\b": "\\b", "\f": "\\f"}
 
 
+@one("escape_identifier")
 def escape_identifier(string, /):
     """Simple string escaping function used for animation paths."""
+    if not isinstance(string, str):
+        raise TypeError("expected a string")
     return "".join(ESCAPES.get(c, c) for c in string)
 
 
+@one("unescape_identifier")
 def unescape_identifier(string, /):
+    if not isinstance(string, str):
+        raise TypeError("expected a string")
     out, i = "", 0
     back = {v[1]: k for k, v in ESCAPES.items()}
     while i < len(string):
@@ -553,12 +567,13 @@ class CLICommand:
     __slots__ = ("id", "execute")
 
 
-CLICommand.__name__ = CLICommand.__qualname__ = "bpy_cli_command"
+CLICommand.__name__ = CLICommand.__qualname__ = "PyCapsule"
 
 
+@takes("register_cli_command", "id execute", types={"id": "str"})
 def register_cli_command(id, execute):
     """Register a command, accessible via the (``-c`` / ``--command``) command-line argument."""
-    if not isinstance(id, str) or not id.isidentifier():
+    if not id.isidentifier():
         raise ValueError("The command id is not a valid identifier")
     if not callable(execute):
         raise ValueError("The execute argument must be callable")
@@ -568,10 +583,11 @@ def register_cli_command(id, execute):
     return c
 
 
+@one("unregister_cli_command")
 def unregister_cli_command(handle, /):
     """Unregister a CLI command."""
     if not isinstance(handle, CLICommand):
-        raise TypeError("Expected a cli command, not %s" % type(handle).__name__)
+        raise TypeError("Expected a capsule returned from register_cli_command(...), found a: %s" % type(handle).__name__)
     if commands.get(handle.id) is not handle:
         raise ValueError("The command has already been removed")
     del commands[handle.id]

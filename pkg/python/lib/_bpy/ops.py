@@ -132,6 +132,41 @@ def parse(args, with_undo=True):
 SPECIAL = {}
 
 
+#: What scripts want to hear about an operator: before it, after it, and when it failed.
+EVENTS = {"wm.save_mainfile": ("save_pre", "save_post", "save_post_fail"), "wm.save_as_mainfile": ("save_pre", "save_post", "save_post_fail"),
+          "wm.open_mainfile": ("load_pre", "load_post", "load_post_fail"), "wm.read_homefile": ("load_pre", "load_post", "load_post_fail"),
+          "wm.revert_mainfile": ("load_pre", "load_post", "load_post_fail"), "ed.undo": ("undo_pre", "undo_post", None), "ed.redo": ("redo_pre", "redo_post", None)}
+
+
+def around(name, given):
+    """Calls the handlers for the start of an operator, and answers what to call at its end."""
+    from .app import handlers
+    if name == "render.render":
+        scene = call("scene.current")
+        for n in ("render_init", "render_pre"):
+            handlers._run(n, scene)
+
+        def rendered(ok):
+            for n in (("render_post",) + ("render_write",) * bool(given.get("write_still")) + ("render_complete",) if ok else ("render_cancel",)):
+                handlers._run(n, scene)
+        return rendered
+    if name not in EVENTS:
+        return lambda ok: None
+    before, after, failed = EVENTS[name]
+    path = given.get("filepath") or call("doc.filepath")
+
+    def subject():
+        return call("scene.current") if after in ("undo_post", "redo_post") else path
+    handlers._run(before, subject())
+
+    def done(ok):
+        if ok and before == "load_pre":
+            handlers._forget()
+        if ok or failed:
+            handlers._run(after if ok else failed, subject())
+    return done
+
+
 def forget():
     """Another document is open, or an older state of this one: what Python kept about the last one is wrong."""
     from . import properties as props, rna
@@ -224,9 +259,11 @@ class BPyOpsCallable:
         if name in ("object.mode_set", "object.editmode_toggle", "object.mode_set_with_submode"):
             from .bones import leaving
             leaving()
+        after = around(name, given)
         status, reports = call("ops.call", name, given)
         if name in ("ed.undo", "ed.redo", "ed.undo_history", "wm.open_mainfile", "wm.read_homefile", "wm.revert_mainfile"):
             forget()
+        after(status == "FINISHED")
         for level, text in reports:
             print("%s: %s" % (level, text))
         return {status}

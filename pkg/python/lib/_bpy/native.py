@@ -16,7 +16,7 @@ class fixed:
         return self if obj is None else self.read(obj)
 
     def __set__(self, obj, value):
-        raise AttributeError("attribute '%s' of '%s' objects is not writable" % (self.name, type(obj).__name__))
+        raise AttributeError("attribute '%s' of '%s' objects is not writable" % (self.name, getattr(type(obj), "_c_name", type(obj).__name__)))
 
 
 def one(name):
@@ -37,9 +37,19 @@ def one(name):
 KINDS = {"bytes": (bytes, "bytes"), "str": (str, "str"), "tuple": (tuple, "tuple"), "set": (set, "set"), "dict": (dict, "dict")}
 
 
-def takes(name, required, optional="", types=None):
+def one_of(v, among):
+    """`PyC_ParseStringEnum`"""
+    if not isinstance(v, str):
+        raise ValueError("expected a string, got %s" % type(v).__name__)
+    if v not in among:
+        raise ValueError("expected a string in (%s), got '%s'" % (", ".join("'%s'" % x for x in among), v))
+    return v
+
+
+def takes(name, required, optional="", types=None, counted=False):
     """Arguments as `PyArg_ParseTupleAndKeywords` reads them: names that must be there, and names that need a keyword.
     A star before the first of the required ones means that they need one too."""
+    # `counted` is for those that say how many they want when there are none (`_PyArg_Parser` with a single "s#").
     only = required.startswith("*")
     must = required.lstrip("* ").split()
     more = optional.split()
@@ -54,6 +64,8 @@ def takes(name, required, optional="", types=None):
                     raise TypeError("%s() takes no positional arguments" % name)
                 raise TypeError("%s() takes %s %d positional argument%s (%d given)" % (
                     name, "at most" if only else "exactly", most, "" if most == 1 else "s", len(args)))
+            if counted and not args and not kw:
+                raise TypeError("%s() takes exactly %d positional argument%s (0 given)" % (name, most, "" if most == 1 else "s"))
             given = dict(zip(must, args))
             for i, k in enumerate(must):
                 if k not in given:

@@ -47,7 +47,8 @@ _sys.modules["bpy.types"] = types
 from . import idprop  # noqa: E402
 from . import properties as props  # noqa: E402
 from . import data as _data, context as _context, mesh as _mesh, objects as _objects, nodes as _nodes, images as _images, keymaps as _keymaps, keys as _keys, animation as _animation, bones as _bones, keying as _keying  # noqa: E402,F401
-from . import ops, app as _app, msgbus as _msgbus, units as _utils_units, previews as _utils_previews  # noqa: E402
+from . import ops, app as _app, msgbus as _msgbus, units as _units, previews as _utils_previews  # noqa: E402
+_utils_units = _units.module
 from .register import (  # noqa: E402,F401
     register_class, unregister_class, resource_path, script_paths, user_resource, blend_paths, flip_name,
     escape_identifier, unescape_identifier, context_members, _bl_owner_id_get, _bl_owner_id_set, _wm_capabilities,

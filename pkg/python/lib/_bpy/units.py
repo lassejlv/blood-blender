@@ -4,6 +4,7 @@
 import json
 import math
 import os
+import types
 
 from .app import info
 from .native import takes
@@ -254,3 +255,7 @@ def to_value(unit_system, unit_category, str_input, str_ref_unit=None):
         traceback.print_exc()
         raise ValueError("'%s' (converted as '%s') could not be evaluated." % (str_input[:200], text)) from None
     return v if math.isfinite(v) else 0.0
+
+
+module = types.ModuleType("bpy.utils.units", "Units and conversion functions.")
+module.systems, module.categories, module.to_string, module.to_value = systems, categories, to_string, to_value
