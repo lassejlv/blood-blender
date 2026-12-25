@@ -19,6 +19,7 @@ TOP = os.path.join(HERE, "..", "..", "..")
 TYPES = [("Object", "Object", "Object"), ("Light", "Light AreaLight SpotLight SunLight PointLight", "Light"), ("Camera", "Camera", "Camera"), ("DepthOfField", "CameraDOFSettings", "CameraDOFSettings"),
          ("Material", "Material", "Material"), ("World", "World", "World"), ("Collection", "Collection", "Collection"), ("Mesh", "Mesh", "Mesh"), ("Curve", "Curve TextCurve", "Curve"),
          ("TextSettings", "TextCurve Curve", "Curve"), ("Spline", "Spline", "Nurb"), ("Scene", "Scene", "Scene"), ("RenderSettings", "RenderSettings", "RenderData"),
+         ("SceneEevee", "SceneEEVEE", "SceneEEVEE"), ("RaytraceEevee", "RaytraceEEVEE", "RaytraceEEVEE"),
          ("UnitSettings", "UnitSettings", "UnitSettings"), ("ToolSettings", "ToolSettings", "ToolSettings"), ("Cursor", "View3DCursor", "View3DCursor"),
          ("TimelineMarker", "TimelineMarker", "TimeMarker"), ("ViewLayer", "ViewLayer", "ViewLayer"), ("LayerCollection", "LayerCollection", "LayerCollection"), ("Modifier", "Modifier", "ModifierData"),
          ("GreasePencilData", "GreasePencil", "GreasePencil"), ("GreasePencilDataLayer", "GreasePencilLayer", "GreasePencilLayer"), ("GreasePencilMaterial", "MaterialGPencilStyle", "MaterialGPencilStyle")]
@@ -117,7 +118,7 @@ for name, field in (("Edit", "edit_flags"), ("Mix", "flag"), ("Proximity", "prox
 # What the sources do not say in a way that can be read here: struct and field, places in the file.
 BY_HAND = {("Object", "rotation_axis_angle"): "rotAngle rotAxis[0] rotAxis[1] rotAxis[2]", ("Cursor", "rotation_axis_angle"): "rotation_angle rotation_axis[0] rotation_axis[1] rotation_axis[2]",
            ("Object", "parent_vertices"): "par1 par2 par3", ("Light", "color"): "r g b", ("Material", "diffuse_color"): "r g b a", ("Material", "specular_color"): "specr specg specb", ("World", "color"): "horr horg horb"}
-NOT_FIELDS = re.compile(r"^(Vec<|RenderSettings|UnitSettings|ToolSettings|Cursor|Collection|DepthOfField|TextSettings|TextCharacterFormat|LightLinking|Bag|Modifier|GreasePencilMaterial$)")
+NOT_FIELDS = re.compile(r"^(Vec<|RenderSettings|SceneEevee|RaytraceEevee|UnitSettings|ToolSettings|Cursor|Collection|DepthOfField|TextSettings|TextCharacterFormat|LightLinking|Bag|Modifier|GreasePencilMaterial$)")
 
 
 def text(s):
