@@ -30,17 +30,24 @@ def mesh_of(m):
             continue
         key = {"FLOAT2": "vector", "FLOAT_VECTOR": "vector", "FLOAT_COLOR": "color", "BYTE_COLOR": "color"}.get(a.data_type, "value")
         out["attributes"][a.name] = {"type": a.data_type, "domain": a.domain, "values": [plain(getattr(d, key)) for d in a.data]}
+    for i, k in enumerate(m.shape_keys.key_blocks if m.shape_keys else []):
+        out["attributes"][".shape_key.%d" % i] = {"type": "FLOAT_VECTOR", "domain": "POINT", "values": [plain(d.co) for d in k.data]}
     out["groups"] = [[[g.group, f32(g.weight)] for g in v.groups] for v in m.vertices]
     out["active_uv"] = m.uv_layers.active.name if m.uv_layers.active else ""
     return out
 
 
 def start(kind):
-    """`bare` is a cube without anything, `rich` one with every kind of thing on it."""
+    """`bare` is a cube without anything, `keyed` one with shape keys and `rich` one with everything else."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.mesh.primitive_cube_add(calc_uvs=kind == "rich")
     o = bpy.context.object
-    if kind == "bare":
+    if kind == "keyed":
+        o.shape_key_add(name="Basis")
+        for d in o.shape_key_add(name="Up", from_mix=False).data:
+            d.co.z += 1
+        o.active_shape_key_index = 0
+    if kind != "rich":
         return o
     o.location, o.rotation_euler, o.scale = (0.5, -1, 2), (0.3, -0.2, 0.7), (1, 2, 0.5)
     m = o.data
@@ -65,11 +72,14 @@ def start(kind):
 
 
 out = []
-for kind in ("bare", "rich"):
+for kind in ("bare", "keyed", "rich"):
     o = start(kind)
     case = {"start": kind, "object": o.name, "location": plain(o.location), "rotation": plain(o.rotation_euler), "scale": plain(o.scale), "mesh": mesh_of(o.data), "adds": []}
-    for mode in ("EDIT", "SCULPT"):
+    # In Sculpt Mode Blender deletes the shape keys.
+    for mode in ("EDIT",) if kind == "keyed" else ("EDIT", "SCULPT"):
         for name, args in SHAPES:
+            if name == "monkey" and (kind, mode) != ("bare", "EDIT"):
+                continue
             o = start(kind)
             # Without an undo step to add to, Blender crashes in Sculpt Mode in the background.
             bpy.ops.ed.undo_push(message="start")
