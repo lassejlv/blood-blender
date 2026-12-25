@@ -173,6 +173,8 @@ def table(core, rna, const, fields, struct):
             how = ".Pointer"
         elif kind == "str":
             how = ".Text"
+        elif (core, name) == ("RenderSettings", "engine"):
+            how = ".Name(%s)" % text("BLENDER_EEVEE BLENDER_WORKBENCH CYCLES")
         elif p.type == "ENUM" and p.is_enum_flag:
             how = ".Flags(%s)" % text(" ".join("%s=%d" % (i.identifier, i.value) for i in p.enum_items))
         elif p.type == "ENUM":
