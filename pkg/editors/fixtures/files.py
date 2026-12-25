@@ -135,7 +135,7 @@ def step(s):
     if s[0] == "ask":
         bpy.context.preferences.view.filebrowser_display_type = "SCREEN"
         with override():
-            bpy.ops.image.open("INVOKE_DEFAULT")
+            (bpy.ops.wm.save_as_mainfile if "save" in s else bpy.ops.image.open)("INVOKE_DEFAULT")
         for _ in range(8):
             yield
         yield from step(["select_bookmark", {"dir": "//"}])
@@ -227,6 +227,8 @@ def record():
         for case in check["cases"]:
             case = {**check.get("case", {}), **case, "feature": check["feature"]}
             make_tree(case.get("tree", {}))
+            if space().active_operator:
+                yield from step(["cancel", {}])
             items.set_props(space().params, BASE)
             while len(space().bookmarks):
                 yield from step(["bookmark_delete", {"index": 0}])
