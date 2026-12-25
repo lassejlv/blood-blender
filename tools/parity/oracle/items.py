@@ -164,6 +164,8 @@ def geometry_set(g, w, only=None):
         out.update(volume(g.volume, w))
     if g.grease_pencil is not None:
         out.update(grease_pencil(g.grease_pencil, w, only))
+        if g.grease_pencil.stroke_depth_order != "2D":
+            out["layers depth"] = text([g.grease_pencil.stroke_depth_order])
     places = g.instances_pointcloud()
     if places is not None and len(places.points):
         at = places.attributes
