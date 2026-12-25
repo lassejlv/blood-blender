@@ -52,7 +52,7 @@ def live(case, w):
             if key in item:
                 item[key] = w.array(item[key], kind)
         for attribute in item.get("attributes", {}).values():
-            attribute["data"] = w.array(attribute["data"], "u8")
+            attribute["data"] = w.array(attribute["data"], "f32")
     return answer
 
 
@@ -76,6 +76,11 @@ def scene(c):
         if ob.mode == "EDIT":
             for name, domain, many in ((".select_vert", "point", me.vertices), (".select_edge", "edge", me.edges), (".select_poly", "face", me.polygons)):
                 out["mesh " + ob.name]["attributes"][name] = {"domain": domain, "size": 1, "data": [int(x.select) for x in many]}
+        elif ob.mode == "SCULPT":
+            for name, domain, kind in ((".sculpt_mask", "point", float), (".hide_vert", "point", int), (".hide_poly", "face", int), (".sculpt_face_set", "face", int)):
+                many = len(me.vertices) if domain == "point" else len(me.polygons)
+                a = me.attributes.get(name)
+                out["mesh " + ob.name]["attributes"][name] = {"domain": domain, "size": 1, "data": [kind(x.value) for x in a.data] if a else [0] * many}
     out["names"] = {"kind": "text", "text": names}
     out["flags"] = {"kind": "values", "size": 1, "values": flags}
     out["matrices"] = {"kind": "transforms", "matrices": matrices}
