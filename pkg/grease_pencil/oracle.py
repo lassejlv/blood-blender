@@ -11,7 +11,7 @@ and either "like", the name of a drawing in the file shapes, or "same", the fram
 A drawing has "offsets", "positions", "attributes" and "types", the type of each curve when they are not all poly.
 materials lists the properties of the Grease Pencil settings of each material. Also in a case: active, the layer or
 group of the first object that is active; tools, the tool settings of the scene; change, properties for its layers and groups by name; frame, mode, before
-(operators that run first), feature, props, times and selected, the names of the other objects that are selected.
+(operators that run first; one without a name changes active, matrix and frame of the first object), after (operators that show what this one did), feature, props, times and selected, the names of the other objects that are selected.
 """
 import json
 
@@ -213,8 +213,8 @@ def run(case, w):
         shapes = json.load(f)
     # Blender moves the selection of the active object along when these change, so they come first.
     tools = bpy.context.scene.tool_settings
-    for key in (*TOOLS, "use_grease_pencil_multi_frame_editing"):
-        setattr(tools, key, tools.bl_rna.properties[key].default)
+    for key in (*TOOLS, "use_grease_pencil_multi_frame_editing", "use_keyframe_insert_auto", "use_gpencil_draw_additive"):
+        setattr(tools, key, False if key == "use_keyframe_insert_auto" else tools.bl_rna.properties[key].default)
     set_all(tools, case.get("tools", {}))
     obs = []
     for spec in case["objects"]:
@@ -228,12 +228,23 @@ def run(case, w):
         if "mode" in case:
             bpy.ops.object.mode_set(mode=case["mode"])
         for op, props in case.get("before", ()):
-            call(op, props)
+            if op:
+                call(op, props)
+                continue
+            if "active" in props:
+                activate(obs[0].data, props["active"])
+            if "matrix" in props:
+                obs[0].matrix_world = drivers.matrix(props["matrix"])
+            if "frame" in props:
+                bpy.context.scene.frame_set(props["frame"])
+            bpy.context.view_layer.update()
         before = everything(Plain())
         for _ in range(case.get("times", 1)):
             result = call(case["feature"][3:], case.get("props", {}))
             if "FINISHED" not in result:
                 raise RuntimeError("the operator answered %s" % sorted(result))
+        for op, props in case.get("after", ()):
+            call(op, props)
         if bpy.context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
         bpy.context.view_layer.update()

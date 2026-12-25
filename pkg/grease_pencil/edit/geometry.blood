@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports operators of source/blender/editors/grease_pencil/intern/grease_pencil_edit.cc: the shape of strokes, and
+// taking strokes to other layers and objects.
+
+namespace grease_pencil
+
+/// Smooths the numbers of an attribute on points, if there is one.
+priv fn smooth_named(mut c: core.Curves, name: str, on: [bool], p: StrokeSmooth) {
+    let Option.Some(i) = c.attributes.find_index({ a => a.name == name && a.domain == .Point }) else { return }
+    let v: Vec<f32> = match c.attributes[i].data { .Float(v) => v.clone(), _ => return }
+    smooth_values(c, mut v, 1, on, selected_points(c), p.iterations.to_u32(), Vec.filled(v.len(), p.factor), p.smooth_ends, false)
+    c.attributes[i].data = .Float(v)
+}
+
+/// A new object beside `from` with an empty Grease Pencil that has the same settings and materials.
+priv fn sibling(mut c: ops.Context, from: core.Ptr) -> core.Ptr {
+    let data = c.doc.main.objects.at(from).data
+    let (name, data_name) = (c.doc.main.id(from).name.clone(), c.doc.main.id(data).name.clone())
+    let copy = c.doc.main.duplicate(from, name)
+    for x in [x for x in c.doc.scene_collections() if c.doc.collection(x).objects.contains(from)] { c.doc.link(copy, x) }
+    let own = c.doc.main.duplicate(data, data_name)
+    let gp = c.doc.main.grease_pencils.edit(own)
+    gp[0].layers = []
+    gp[0].layer_groups = []
+    gp[0].drawings = []
+    gp[0].attributes = []
+    set_active(mut gp[0], .None)
+    let o = c.doc.main.objects.edit(copy)
+    o[0].data = own
+    o[0].mode = .Object
+    c.doc.sync_layers()
+    c.doc.select([copy], true)
+    copy
+}
+
+/// `find_or_create_layer_in_dst_by_name`
+priv fn layer_like(mut to: core.GreasePencilData, from: core.GreasePencilData, i: u64) -> u64 {
+    if layer_named(to, from.layers[i].name) is .Some(k) { return k }
+    let l = from.layers[i].clone()
+    l.parent_group = ""
+    l.frames = []
+    to.layers.push(l)
+    for a in from.attributes {
+        if to.attributes.find_index({ x => x.name == a.name }) is .Some(k) { to.attributes[k].data.append(a.data.gather([i.to_u32()])) }
+        else { to.attributes.push(core.Attribute { name: a.name.clone(), domain: .Layer, data: a.data.gather([i.to_u32()]) }) }
+    }
+    to.layers.len() - 1
+}
+
+/// `BKE_object_material_remove_unused`
+pub fn drop_unused_materials(mut d: core.Doc, o: core.Ptr) {
+    let data = d.main.objects.at(o).data
+    let used: Vec<i32> = []
+    for c in d.main.grease_pencils.at(data).drawings { for m in curve_ints(c, "material_index", 0) { if !used.contains(m) { used.push(m) } } }
+    let all = d.data_materials(data)
+    let kept = [i for i in 0..all.len() if used.contains(i.to_i32())]
+    if kept.len() == all.len() { return }
+    let gp = d.main.grease_pencils.edit(data)
+    for c in mut gp[0].drawings {
+        if named(c, "material_index") is .None { continue }
+        let v = [(kept.find_index({ k => k.to_i32() == m }) ?? 0).to_i32() for m in curve_ints(c, "material_index", 0)]
+        put_ints(mut c, "material_index", v)
+    }
+    // Blender counts the slots that go up to the active one while it takes them away one by one.
+    let x = d.main.objects.edit(o)
+    let active = x[0].active_material_index
+    let gone: i32 = 0
+    for i in 0..all.len() { if !kept.contains(i) && active - gone >= i.to_i32() - gone { gone += 1 } }
+    x[0].material_slots = [x[0].material_slots[i].clone() for i in kept if i < x[0].material_slots.len()]
+    x[0].active_material_index = std.num.clamp(active - gone, 0, std.num.max(kept.len().to_i32() - 1, 0))
+    d.set_data_materials(data, [all[i] for i in kept])
+}
+
+/// Selects nothing in the drawings that can be edited, as strokes are about to be pasted.
+priv fn deselect(mut c: ops.Context, domain: core.Domain) {
+    let todo = editable_drawings(c.doc, c.doc.active())
+    let gp = c.doc.main.grease_pencils.edit(data_of(c))
+    for e in todo { let d = gp[0].drawings[e.drawing].clone(); let n = if domain == .Point { d.positions.len() } else { d.offsets.len() - 1 }; put_flags(mut d, ".selection", domain, Vec.filled(n, false)); gp[0].drawings[e.drawing] = d }
+}
+
+/// Smooth selected strokes
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.stroke_smooth", name: "Smooth Stroke")
+pub struct StrokeSmooth {
+    @core.Rna(min: "1", max: "100", soft_max: "30")
+    iterations: i32 = 10,
+    @core.Rna(min: "0.0", max: "1.0")
+    factor: f32 = 1.0,
+    @core.Rna(name: "Smooth Endpoints")
+    smooth_ends: bool = false,
+    keep_shape: bool = false,
+    @core.Rna(name: "Position")
+    smooth_position: bool = true,
+    @core.Rna(name: "Radius")
+    smooth_radius: bool = true,
+    @core.Rna(name: "Opacity")
+    smooth_opacity: bool = false,
+}
+impl ops.Operator for StrokeSmooth {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_editable(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let o = c.doc.active()
+        let todo = editable_drawings(c.doc, o)
+        let gp = c.doc.main.grease_pencils.edit(data_of(c))
+        for e in todo {
+            let d = gp[0].drawings[e.drawing].clone()
+            let on = both(e.curves, selected_curves(d))
+            if !on.contains(true) { continue }
+            let points = selected_points(d)
+            if p.smooth_position {
+                let v = flat(d.positions)
+                smooth_values(d, mut v, 3, on, points, p.iterations.to_u32(), Vec.filled(points.len(), p.factor), p.smooth_ends, p.keep_shape)
+                d.positions = unflat(v)
+            }
+            if p.smooth_opacity { smooth_named(mut d, "opacity", on, p) }
+            if p.smooth_radius { smooth_named(mut d, "radius", on, p) }
+            gp[0].drawings[e.drawing] = d
+        }
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum StrokeSimplifyMode {
+    /// Delete alternating vertices in the stroke, except extremes
+    @std.Default(default)
+    Fixed,
+    /// Use a Ramer-Douglas-Peucker algorithm to simplify the stroke preserving main shape
+    Adaptive,
+    /// Re-sample the stroke with segments of the specified length
+    Sample,
+    /// Simplify the stroke by merging vertices closer than a given distance
+    Merge,
+}
+
+/// Simplify selected strokes
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.stroke_simplify", name: "Simplify Stroke")
+pub struct StrokeSimplify {
+    @core.Rna(min: "0.0", max: "100.0")
+    factor: f32 = 0.01,
+    @core.Rna(min: "0.0", max: "100.0", soft_min: "0.01", soft_max: "1.0")
+    length: f32 = 0.05,
+    @core.Rna(min: "0.0", max: "100.0", soft_max: "1.0")
+    distance: f32 = 0.01,
+    @core.Rna(min: "0", max: "50", soft_max: "10")
+    steps: i32 = 1,
+    /// Method used for simplifying stroke points
+    mode: StrokeSimplifyMode = .Fixed,
+}
+impl ops.Operator for StrokeSimplify {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_editable(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let o = c.doc.active()
+        let todo = editable_drawings(c.doc, o)
+        let gp = c.doc.main.grease_pencils.edit(data_of(c))
+        for e in todo {
+            let d = gp[0].drawings[e.drawing].clone()
+            let on = both(e.curves, selected_curves(d))
+            if !on.contains(true) { continue }
+            match p.mode {
+                .Fixed => {
+                    let step = 1u64 << std.num.clamp(p.steps, 0, 62).to_u8()
+                    let gone = Vec.filled(d.positions.len(), false)
+                    for i in 0..on.len() { let (a, b) = curve_range(d, i); if on[i] && b - a > 2 { for k in a..b { gone[k] = (k - a) % step != 0 && k + 1 != b } } }
+                    d = without_points(d, gone)
+                },
+                .Adaptive => d = without_points(d, unneeded(d, on, p.factor)),
+                .Sample => { if p.length != 0.0 { d = geonodes_curves.plain_curves(geonodes_curves.dressed(d).resample_length(on, Vec.filled(on.len(), p.length), false)) } },
+                .Merge => {
+                    let inner = Vec.filled(d.positions.len(), false)
+                    for i in 0..on.len() { let (a, b) = curve_range(d, i); for k in a..b { inner[k] = on[i] && k > a && k + 1 < b } }
+                    d = merged_by_distance(d, p.distance, inner)
+                },
+            }
+            gp[0].drawings[e.drawing] = d
+        }
+        .Finished
+    }
+}
+
+/// Merge points by distance
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.stroke_merge_by_distance", name: "Merge by Distance")
+pub struct StrokeMergeByDistance {
+    @core.Rna(min: "0.0", max: "100.0")
+    threshold: f32 = 0.001,
+    /// Use whole stroke, not only selected points
+    @core.Rna(name: "Unselected")
+    use_unselected: bool = false,
+}
+impl ops.Operator for StrokeMergeByDistance {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_editable(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let o = c.doc.active()
+        let todo = editable_drawings(c.doc, o)
+        let gp = c.doc.main.grease_pencils.edit(data_of(c))
+        for e in todo {
+            let d = gp[0].drawings[e.drawing].clone()
+            let on = spread_to_points(d, e.curves)
+            if !p.use_unselected { on = both(on, selected_points(d)) }
+            if on.contains(true) { gp[0].drawings[e.drawing] = merged_by_distance(d, p.threshold, on) }
+        }
+        .Finished
+    }
+}
+
+/// Extrude the selected points
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.extrude", name: "Extrude Stroke Points")
+pub struct Extrude {
+}
+impl ops.Operator for Extrude {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_points(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let o = c.doc.active()
+        let todo = editable_drawings(c.doc, o)
+        let gp = c.doc.main.grease_pencils.edit(data_of(c))
+        for e in todo {
+            let d = gp[0].drawings[e.drawing].clone()
+            let on = both(spread_to_points(d, e.curves), any_handle(d))
+            if on.contains(true) { gp[0].drawings[e.drawing] = extruded(d, on) }
+        }
+        .Finished
+    }
+}
+
+/// Move selected strokes to another layer
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.move_to_layer", name: "Move to Layer")
+pub struct MoveToLayer {
+    /// Target Grease Pencil Layer
+    @core.Rna(name: "Name")
+    target_layer_name: str = "",
+    /// Group to add the new layer to
+    @core.Rna(name: "Target Group", hidden: true)
+    target_group_name: str = "",
+    /// Move selection to a new layer
+    @core.Rna(name: "New Layer", hidden: true)
+    add_new_layer: bool = false,
+}
+impl ops.Operator for MoveToLayer {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_editable(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let time = now(c)
+        let tools = c.doc.active_scene().tool_settings
+        let (auto, additive) = (tools.use_keyframe_insert_auto, tools.use_gpencil_draw_additive)
+        let gp = c.doc.main.grease_pencils.edit(data_of(c))
+        let name = p.target_layer_name.clone()
+        if p.add_new_layer {
+            let at = Place.Layer(add_layer(mut gp[0], name))
+            if group_named(gp[0], p.target_group_name) is .Some(g) && p.target_group_name != "" { at = move_into(mut gp[0], at, g) }
+            if at is .Layer(i) { name = gp[0].layers[i].name.clone() }
+        }
+        let .Some(to) = layer_named(gp[0], name) else { fail .Failed("there is no layer \"$name\"") }
+        if is_locked(gp[0], gp[0].layers.view_of()[to]) { fail .Failed("the layer \"$name\" is locked") }
+        let todo = editable_drawings(c.doc, c.doc.active())
+        let gp = c.doc.main.grease_pencils.edit(data_of(c))
+        for e in todo {
+            let on = selected_curves(gp[0].drawings.view_of()[e.drawing])
+            if !on.contains(true) { continue }
+            let made: Option<bool> = .None
+            if gp[0].layers[to].frames.is_empty() { let _ = insert_frame(mut gp[0], to, time); made = .Some(true) }
+            else { made = ensure_drawing(mut gp[0], to, time, auto, additive) }
+            let moved = without_curves(gp[0].drawings.view_of()[e.drawing], [!x for x in on])
+            let at = drawing_at(gp[0], gp[0].layers.view_of()[to], if made == .Some(true) { time } else { e.frame })
+            let .Some(k) = at else { continue }
+            gp[0].drawings[k] = if made == .Some(true) { moved } else { joined([gp[0].drawings[k].clone(), moved], [math.Mat4.IDENTITY, math.Mat4.IDENTITY]) }
+            let from = gp[0].drawings[e.drawing].clone()
+            while on.len() < from.offsets.len() - 1 { on.push(false) }
+            gp[0].drawings[e.drawing] = without_curves(from, on)
+        }
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum SeparateMode {
+    /// Separate selected geometry
+    @core.Rna(name: "Selection")
+    @std.Default(default)
+    Selected,
+    /// Separate by material
+    @core.Rna(name: "By Material")
+    Material,
+    /// Separate by layer
+    @core.Rna(name: "By Layer")
+    Layer,
+}
+
+/// Separate the selected geometry into a new Grease Pencil object
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.separate", name: "Separate")
+pub struct Separate {
+    mode: SeparateMode = .Selected,
+}
+impl ops.Operator for Separate {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_editable(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let o = c.doc.active()
+        let data = data_of(c)
+        let source = c.doc.main.grease_pencils.at(data).to_owned()
+        match p.mode {
+            .Selected => {
+                let todo = editable_drawings(c.doc, o)
+                if !todo.any({ e => selected_points(source.drawings.view_of()[e.drawing]).contains(true) }) { fail .Failed("nothing is selected") }
+                let copy = sibling(mut c, o)
+                let new = core.GreasePencilData {}
+                for e in todo {
+                    let d = c.doc.main.grease_pencils.at(data).drawings.view_of()[e.drawing].clone()
+                    let on = selected_points(d)
+                    if !on.contains(true) { continue }
+                    let i = layer_like(mut new, source, e.layer)
+                    if insert_frame(mut new, i, e.frame) is .Some(k) { new.drawings[k] = without_points(d, [!x for x in on]) }
+                    let gp = c.doc.main.grease_pencils.edit(data)
+                    gp[0].drawings[e.drawing] = cut_out(d, on)
+                }
+                if layer_named(new, source.active_layer) is .Some(_) { new.active_layer = source.active_layer.clone() }
+                fill_sibling(mut c, copy, new)
+                drop_unused_materials(mut c.doc, copy)
+            },
+            .Material => {
+                if source.materials.len() == 1 { fail .Failed("the object has only one material") }
+                let changed = false
+                for m in 1..source.materials.len() {
+                    if !c.doc.main.grease_pencils.at(data).drawings.any({ d => curve_ints(d, "material_index", 0).contains(m.to_i32()) }) { continue }
+                    let locked = locked_slots(c.doc, o)
+                    let copy = sibling(mut c, o)
+                    let new = core.GreasePencilData {}
+                    for e in editable_drawings(c.doc, o) {
+                        let d = c.doc.main.grease_pencils.at(data).drawings.view_of()[e.drawing].clone()
+                        let on = [x == m.to_i32() && !locked[m] for x in curve_ints(d, "material_index", 0)]
+                        if !on.contains(true) { continue }
+                        let i = layer_like(mut new, source, e.layer)
+                        if insert_frame(mut new, i, e.frame) is .Some(k) { new.drawings[k] = without_curves(d, [!x for x in on]) }
+                        let gp = c.doc.main.grease_pencils.edit(data)
+                        gp[0].drawings[e.drawing] = without_curves(d, on)
+                        changed = true
+                    }
+                    fill_sibling(mut c, copy, new)
+                    drop_unused_materials(mut c.doc, copy)
+                }
+                if changed { drop_unused_materials(mut c.doc, o) }
+            },
+            .Layer => {
+                if source.layers.len() == 1 { fail .Failed("the object has only one layer") }
+                for i in 0..source.layers.len() {
+                    if is_locked(source, source.layers.view_of()[i]) { continue }
+                    let copy = sibling(mut c, o)
+                    let new = core.GreasePencilData {}
+                    let to = layer_like(mut new, source, i)
+                    for e in layer_drawings(c.doc, o, i) {
+                        let d = c.doc.main.grease_pencils.at(data).drawings.view_of()[e.drawing].clone()
+                        if !e.curves.contains(true) { continue }
+                        if insert_frame(mut new, to, e.frame) is .Some(k) { new.drawings[k] = without_curves(d, [!x for x in e.curves]) }
+                        let gp = c.doc.main.grease_pencils.edit(data)
+                        gp[0].drawings[e.drawing] = without_curves(d, e.curves)
+                    }
+                    fill_sibling(mut c, copy, new)
+                    drop_unused_materials(mut c.doc, copy)
+                }
+            },
+        }
+        .Finished
+    }
+}
+
+/// Copy the selected Grease Pencil points or strokes to the internal clipboard
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.copy", name: "Copy Strokes")
+pub struct CopyStrokes {
+}
+impl ops.Operator for CopyStrokes {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_editable(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let o = c.doc.active()
+        let whole = c.doc.active_scene().tool_settings.gpencil_selectmode_edit == .Stroke
+        let todo = editable_drawings(c.doc, o)
+        c.update()
+        let gp = pencil(c).to_owned()
+        let clip = Clipboard { world: c.graph.matrix_world(o), materials: [c.doc.slot_material(o, i) for i in 0..gp.materials.len()], groups: [g.name.clone() for g in gp.vertex_groups] }
+        for i in 0..gp.layers.len() {
+            let pieces: Vec<core.Curves> = []
+            for e in todo {
+                if e.layer != i { continue }
+                let d = gp.drawings.view_of()[e.drawing]
+                if d.positions.is_empty() || !flags_on(d, ".selection", .Point, true).contains(true) { continue }
+                pieces.push(if whole { without_curves(d, [!x for x in selected_curves(d)]) } else { cut_out(d, [!x for x in selected_points(d)]) })
+            }
+            if pieces.is_empty() { continue }
+            let m = layer_to_object(c, o, gp.layers.view_of()[i])
+            clip.layers.push(ClipLayer { name: gp.layers[i].name.clone(), strokes: joined(pieces, Vec.filled(pieces.len(), m)) })
+        }
+        let found = !clip.layers.is_empty()
+        keep_clipboard(mut c, clip)
+        if !found { fail .Failed("nothing is selected") }
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum PasteType {
+    @core.Rna(name: "Paste to Active")
+    @std.Default(default)
+    Active,
+    @core.Rna(name: "Paste by Layer")
+    Layer,
+}
+
+/// Paste Grease Pencil points or strokes from the internal clipboard to the active layer
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.paste", name: "Paste Strokes")
+pub struct Paste {
+    type: PasteType = .Active,
+    /// Add pasted strokes behind all strokes
+    @core.Rna(name: "Paste on Back")
+    paste_back: bool = false,
+    /// Keep the world transform of strokes from the clipboard unchanged
+    keep_world_transform: bool = false,
+}
+impl ops.Operator for Paste {
+    fn op_poll(c: ops.Context) -> Option<str> { if poll_editable(c) is .Some(why) { .Some(why) } else if clipboard_of(c).layers.is_empty() { .Some("there are no strokes on the clipboard: run grease_pencil.copy") } else { .None } }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let o = c.doc.active()
+        let time = now(c)
+        let tools = c.doc.active_scene().tool_settings
+        let (auto, additive) = (tools.use_keyframe_insert_auto, tools.use_gpencil_draw_additive)
+        let domain: core.Domain = if tools.gpencil_selectmode_edit == .Stroke { .Curve } else { .Point }
+        let clip = clipboard_of(c)
+        c.update()
+        let gp = pencil(c).to_owned()
+        let active: Option<u64> = if active_place(gp) is .Some(.Layer(i)) && is_editable(gp, gp.layers.view_of()[i]) { .Some(i) } else { .None }
+        let into: Vec<(u64, core.Curves)> = []
+        if p.type == .Active {
+            let .Some(i) = active else { fail .Failed("there is no active layer that can be edited to paste into") }
+            into.push((i, joined([l.strokes.clone() for l in clip.layers], Vec.filled(clip.layers.len(), math.Mat4.IDENTITY))))
+        } else {
+            for l in clip.layers {
+                let own: Option<u64> = if layer_named(gp, l.name) is .Some(i) && is_editable(gp, gp.layers.view_of()[i]) { .Some(i) } else { active }
+                let .Some(i) = own else { fail .Failed("there is no layer \"${l.name}\" that can be edited, and no active layer to paste into instead") }
+                into.push((i, l.strokes.clone()))
+            }
+        }
+        deselect(mut c, domain)
+        let world = if p.keep_world_transform { core.invert(c.graph.matrix_world(o)).mul(clip.world) } else { math.Mat4.IDENTITY }
+        for (i, strokes) in into {
+            let to_layer = core.invert(layer_to_object(c, o, gp.layers.view_of()[i])).mul(world)
+            let edit = c.doc.main.grease_pencils.edit(data_of(c))
+            if ensure_drawing(mut edit[0], i, time, auto, additive) is .None { fail .Failed("the layer \"${gp.layers[i].name}\" has no frame to paste into: run grease_pencil.insert_blank_frame") }
+            for e in layer_drawings(c.doc, o, i) {
+                let slots = paste_materials(mut c.doc, o, clip)
+                let new = strokes.clone()
+                let n = if domain == .Point { new.positions.len() } else { new.offsets.len() - 1 }
+                if named(new, ".selection") is .Some(a) && a.domain != domain || named(new, ".selection") is .None { put_flags(mut new, ".selection", domain, Vec.filled(n, true)) }
+                if !slots.is_empty() { put_ints(mut new, "material_index", [slots[std.num.clamp(m.to_u64(), 0, slots.len() - 1)] for m in curve_ints(new, "material_index", 0)]) }
+                let edit = c.doc.main.grease_pencils.edit(data_of(c))
+                let had = edit[0].drawings[e.drawing].clone()
+                edit[0].drawings[e.drawing] = if p.paste_back { joined([new, had], [to_layer, math.Mat4.IDENTITY]) } else { joined([had, new], [math.Mat4.IDENTITY, to_layer]) }
+            }
+        }
+        let groups = [g.name.clone() for g in gp.vertex_groups]
+        let edit = c.doc.main.grease_pencils.edit(data_of(c))
+        for g in clip.groups { if !groups.contains(g) { edit[0].vertex_groups.push(core.VertexGroup { name: g.clone() }) } }
+        .Finished
+    }
+}
+
+/// Puts layers and drawings into the object that `sibling` made.
+priv fn fill_sibling(mut c: ops.Context, o: core.Ptr, new: core.GreasePencilData) {
+    let gp = c.doc.main.grease_pencils.edit(c.doc.main.objects.at(o).data)
+    gp[0].layers = new.layers.clone()
+    gp[0].drawings = new.drawings.clone()
+    gp[0].attributes = new.attributes.clone()
+    gp[0].active_layer = new.active_layer.clone()
+}
