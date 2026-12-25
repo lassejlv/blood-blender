@@ -16,6 +16,10 @@ pub struct Picture {
     pixels: Vec<f32>
     passes: Vec<PicturePass> = []
     metadata: Vec<(str, str)> = []
+    /// The view layer it shows. Empty is the active one.
+    layer: str = ""
+    /// The other view layers of the same render, for the compositor and for files with layers.
+    others: Vec<Picture> = []
 }
 
 /// Makes a picture the Render Result, after the compositor effects of the scene, and saves it when the request says so.
@@ -67,11 +71,52 @@ fn animates(mut c: ops.Context) fails { ops.Error } {
 /// Renders the scene as it is now with Cycles, for a movie or a strip: the picture after the compositor effects, which
 /// does not become the Render Result.
 fn one_frame(mut c: ops.Context, r: Render, images: [Image]) -> pixels.Buffer needs { std.tasks.Tasks } fails { ops.Error } {
-    let copies: Vec<Image> = [i.clone() for i in images]
-    let job = Job.start(mut c, r, copies)?
-    let _ = job.step(job.progress().total)
-    let p = job.picture()
+    let p = draw_layers(mut c, r, images)?
     p.composite(mut c)? ?? p.image()
+}
+
+/// The view layers a render draws, in the order of the scene: the enabled ones, or the one it is asked for.
+fn layers_of(d: core.Doc, r: Render) -> Vec<u32> fails { ops.Error } {
+    let s = d.active_scene()
+    if !r.layer.is_empty() {
+        let .Some(i) = s.view_layers.find_index({ l => l.name == r.layer }) else { fail .Failed("There is no view layer ${r.layer}. There are ${std.text.join([l.name.clone() for l in s.view_layers], ", ")}") }
+        return [i.to_u32()]
+    }
+    if r.use_single_layer { return [s.active_view_layer] }
+    let out: Vec<u32> = []
+    for i in 0..s.view_layers.len() { if s.view_layers[i].use { out.push(i.to_u32()) } }
+    if out.is_empty() { fail .Failed("All view layers are disabled: turn on use of one") }
+    out
+}
+
+priv fn look_at(mut c: ops.Context, layer: u32) {
+    if c.doc.active_scene().active_view_layer == layer { return }
+    let scenes = c.doc.main.scenes.edit(c.doc.scene)
+    scenes[0].active_view_layer = layer
+    c.update()
+}
+
+/// Renders every view layer that counts with Cycles. The first one is the picture, as in Blender.
+fn draw_layers(mut c: ops.Context, r: Render, images: [Image]) -> Picture needs { std.tasks.Tasks } fails { ops.Error } {
+    let seen = c.doc.active_scene().active_view_layer
+    let made: Vec<Picture> = []
+    for i in layers_of(c.doc, r)? {
+        look_at(mut c, i)
+        let p = try draw_layer(mut c, r, images)
+        look_at(mut c, seen)
+        made.push(p?)
+    }
+    made.reverse()
+    let first = made.pop() catch { _ => fail .Failed("Nothing was rendered") }
+    made.reverse()
+    first.others = move made
+    first
+}
+
+priv fn draw_layer(mut c: ops.Context, r: Render, images: [Image]) -> Picture needs { std.tasks.Tasks } fails { ops.Error } {
+    let job = Job.start(mut c, r, [i.clone() for i in images])?
+    let _ = job.step(job.progress().total)
+    job.picture_of(c.doc)
 }
 
 fn Picture.image(p: Picture) -> pixels.Buffer { p.buffer(p.pixels, 4) }
@@ -86,12 +131,24 @@ fn Picture.plane(p: Picture, pass: PicturePass) -> pixels.Buffer { p.buffer(pass
 
 /// The render with all its passes, for a file with layers.
 priv fn Picture.whole(p: Picture, c: ops.Context, composite: Option<pixels.Buffer>) -> pixels.exr.Render {
+    let layers: Vec<pixels.exr.RenderLayer> = [p.in_file(c)]
+    for other in p.others { layers.push(other.in_file(c)) }
+    let shown: Vec<pixels.exr.RenderPass> = match composite { .Some(x) => [pixels.exr.RenderPass { name: "Combined", chan_id: "RGBA", pixels: x.clone() }], .None => [] }
+    pixels.exr.Render { views: [""], composite: shown, layers }
+}
+
+fn Picture.layer_name(p: Picture, d: core.Doc) -> str { if p.layer.is_empty() { d.layer().name.clone() } else { p.layer.clone() } }
+
+priv fn Picture.in_file(p: Picture, c: ops.Context) -> pixels.exr.RenderLayer {
     let passes: Vec<pixels.exr.RenderPass> = [pixels.exr.RenderPass { name: "Combined", chan_id: "RGBA", pixels: p.image() }]
     for pass in p.passes {
         if pass.name != "Combined" { passes.push(pixels.exr.RenderPass { name: pass.name.clone(), chan_id: pass.letters(), pixels: p.plane(pass) }) }
     }
-    let shown: Vec<pixels.exr.RenderPass> = match composite { .Some(x) => [pixels.exr.RenderPass { name: "Combined", chan_id: "RGBA", pixels: x.clone() }], .None => [] }
-    pixels.exr.Render { views: [""], composite: shown, layers: [pixels.exr.RenderLayer { name: c.doc.layer().name.clone(), passes }] }
+    pixels.exr.RenderLayer { name: p.layer_name(c.doc), passes }
+}
+
+priv fn PicturePass.value(pass: PicturePass) -> core.Value {
+    core.Value.Struct([("channels", core.Value.Int(pass.channels.to_i64())), ("data", core.Value.Str(std.enc.base64_str(raw(pass.data), .Standard)))])
 }
 
 fn Picture.finish(p: Picture, mut c: ops.Context, f: Finish, filepath: Option<str>) -> ops.Status needs { std.tasks.Tasks } fails { ops.Error } {
@@ -103,18 +160,22 @@ fn Picture.finish(p: Picture, mut c: ops.Context, f: Finish, filepath: Option<st
     picture.format.color_depth = .Bits8
     let data = image_io.write_bytes(f.bytes(image), picture, image_io.tags(f.colors, picture)) catch { e => fail .Failed("Cannot encode Render Result: ${e.why}") }
     let passes: Vec<(str, core.Value)> = []
-    for pass in p.passes {
-        passes.push((pass.name.clone(), core.Value.Struct([
-            ("channels", core.Value.Int(pass.channels.to_i64())), ("data", core.Value.Str(std.enc.base64_str(raw(pass.data), .Standard))),
-        ])))
+    for pass in p.passes { passes.push((pass.name.clone(), pass.value())) }
+    // Those of further view layers have the layer before their name.
+    for other in p.others {
+        let name = other.layer_name(c.doc)
+        passes.push(("$name.Combined", PicturePass { name: "Combined", channels: 4, data: other.pixels.clone() }.value()))
+        for pass in other.passes { passes.push(("$name.${pass.name}", pass.value())) }
     }
     let fields: Vec<(str, core.Value)> = [
         ("width", core.Value.Int(image.w.to_i64())), ("height", core.Value.Int(image.h.to_i64())),
         ("samples", core.Value.Int(p.samples.to_i64())), ("mime_type", core.Value.Str("image/png")),
         ("data", core.Value.Str(std.enc.base64_str(data, .Standard))), ("passes", core.Value.Struct(move passes)),
     ]
-    if !p.metadata.is_empty() {
-        let metadata: Vec<(str, core.Value)> = [(pair.0.clone(), core.Value.Str(pair.1.clone())) for pair in p.metadata]
+    let about = p.metadata.clone()
+    for other in p.others { for m in other.metadata { about.push(m.clone()) } }
+    if !about.is_empty() {
+        let metadata: Vec<(str, core.Value)> = [(pair.0.clone(), core.Value.Str(pair.1.clone())) for pair in about]
         fields.push(("metadata", core.Value.Struct(move metadata)))
     }
     keep_result(mut c, move fields)
@@ -122,7 +183,7 @@ fn Picture.finish(p: Picture, mut c: ops.Context, f: Finish, filepath: Option<st
         let colors = f.colors.clone()
         let format = f.saving.format
         let saving = f.saving.clone()
-        if format.file_format is .OpenExr | .OpenExrMultilayer { for m in p.metadata { saving.about.push(m.clone()) } }
+        if format.file_format is .OpenExr | .OpenExrMultilayer { for m in about { saving.about.push(m.clone()) } }
         let file: Result<Vec<u8>, image_io.Error> = if format.file_format == .OpenExrMultilayer { try image_io.save_render(mut colors, p.whole(c, composite), saving) } else { try image_io.save(mut colors, image, saving) }
         let bytes = file? catch { e => fail .Failed("Cannot save $path: ${e.why}") }
         c.files.writes.push(ops.File { path: path.clone(), bytes, folder: true })
