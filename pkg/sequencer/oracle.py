@@ -358,6 +358,8 @@ def timeline(case, w):
         with editing((op + [{}, {}])[2].get("view", "SEQUENCER")):
             name = op[0].split(".")
             folder = w.folder + "/" if case.get("written") or case.get("heard") else os.path.dirname(os.path.abspath(case["with"][0])) + "/" if case.get("with") else ""
+            if name[1].endswith("add_node_group"):
+                op[1] = {"session_uid": bpy.data.node_groups[op[1]["name"]].session_uid}
             done = getattr(getattr(bpy.ops, name[0]), name[1])(**placed((op + [{}])[1], folder))
             if "FINISHED" not in done:
                 raise RuntimeError("%s: %s" % (op[0], done))
