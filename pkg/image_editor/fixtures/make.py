@@ -88,15 +88,36 @@ def resize(rng, case):
     return {"size": rng.choice(([x, y], [x * 2, y * 3], [max(x // 2, 1), max(y // 2, 1)], [rng.randint(1, 200), rng.randint(1, 200)], [x, rng.randint(1, 99)]))}
 
 
-PIXELS = {"new": new, "flip": flip, "rotate_orthogonal": turn, "invert": invert, "resize": resize}
+def rendered(rng, case):
+    a, b, c, d = (r(rng.uniform(0, 0.4)), r(rng.uniform(0.6, 1)), r(rng.uniform(0, 0.4)), r(rng.uniform(0.6, 1)))
+    case["render"] = {"size": [rng.randint(20, 60), rng.randint(20, 60), rng.choice((100, 100, 50))], "into": [0, *rng.sample(range(1, 8), rng.choice((0, 0, 1, 3)))],
+                      "active": rng.choice((0, 0, 1, 7, rng.randrange(8)))}
+    if rng.random() < 0.5:
+        case["render"].update(border=[a, b, c, d], crop=rng.random() < 0.6)
+    x, y = rng.uniform(-0.4, 0.2), rng.uniform(-0.4, 0.2)
+    case["space"] = {"view": [r(x), r(x + rng.uniform(0.5, 1.6)), r(y), r(y + rng.uniform(0.5, 1.6))]}
+    return {}
+
+
+def region(rng, case):
+    rendered(rng, case)
+    a, b = sorted(rng.sample(range(1500), 2)), sorted(rng.sample(range(900), 2))
+    if rng.random() < 0.2:
+        a, b, case["space"]["view"] = (0, 1577), (0, 955), [-0.1, 1.1, -0.2, 1.2]
+    return {"xmin": a[0], "xmax": a[1], "ymin": b[0], "ymax": b[1], "wait_for_input": False}
+
+
+OTHERS = {"new": new, "flip": flip, "rotate_orthogonal": turn, "invert": invert, "resize": resize,
+          "cycle_render_slot": lambda rng, case: {**rendered(rng, case), "reverse": rng.random() < 0.5}, "clear_render_slot": rendered,
+          "add_render_slot": rendered, "remove_render_slot": rendered, "render_border": region, "clear_render_border": rendered}
 
 if __name__ == "__main__":
-    for name in sys.argv[1:] or (*SETS, *PIXELS):
+    for name in sys.argv[1:] or (*SETS, *OTHERS):
         rng = random.Random(name)
         lines = []
         for _ in range(30):
-            case = {} if name in PIXELS else {"space": editor(rng)}
-            case["props"] = {**SETS, **PIXELS}[name](rng, case)
+            case = {} if name in OTHERS else {"space": editor(rng)}
+            case["props"] = {**SETS, **OTHERS}[name](rng, case)
             lines.append(json.dumps(case, separators=(",", ":")))
         with open(os.path.join(HERE, name + ".jsonl"), "w") as f:
             f.write("\n".join(lines) + "\n")

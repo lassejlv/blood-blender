@@ -6,6 +6,8 @@ A case has the props of the operator, and also:
     space   zoom, offset, cursor, tiles, image (width, height and the shape of a pixel), view (left,
             right, bottom, top), to_mouse (the preference "Zoom to Mouse Position")
     mesh    a mesh with a UV map in edit mode, everything selected
+    render  size (width, height and percentage), border (left, right, bottom, top), crop, into (the
+            slots that get a render, the first is 0) and the active slot
     pixels  size and float of an image that is filled with numbers; without a size there is none
 """
 import ctypes
@@ -58,7 +60,56 @@ def pixels(case, w):
     return {"out": out, "changed": before is None or before.tobytes() != after.tobytes()}
 
 
+def render(case, w):
+    """Runs an operator on the Render Result, after tiny renders into some of its slots."""
+    spec, scene = case["render"], bpy.context.scene
+    r = scene.render
+    scene.camera = drivers.add_object("camera", bpy.data.cameras.new("camera"))
+    r.engine = "CYCLES"
+    scene.cycles.samples = 1
+    scene.cycles.use_denoising = False
+    r.resolution_x, r.resolution_y, r.resolution_percentage = spec["size"]
+    r.use_border, r.use_crop_to_border = "border" in spec, spec.get("crop", False)
+    r.border_min_x, r.border_max_x, r.border_min_y, r.border_max_y = spec.get("border", (0, 1, 0, 1))
+    bpy.ops.render.render()
+    im = bpy.data.images["Render Result"]
+    for i in spec["into"][1:]:
+        im.render_slots.active_index = i
+        bpy.ops.render.render()
+    im.render_slots.active_index = spec["active"]
+    drivers.window_override("UV")
+    with drivers.window_override("UV"):
+        s, region = bpy.context.space_data, bpy.context.region
+        s.image = im
+        # Removing a slot needs the scene of the editor, which drawing sets. DNA_image_types.h:
+        # ImageUser starts with it.
+        ctypes.c_void_p.from_address(s.image_user.as_pointer()).value = scene.as_pointer()
+        v = region.view2d.as_pointer()
+        (ctypes.c_float * 4).from_address(v + 16)[:] = case["space"]["view"]
+        (ctypes.c_int * 4).from_address(v + 64)[:] = (0, PIXELS[0] - 1, 0, PIXELS[1] - 1)
+
+        def filled(slot):
+            """DNA_image_types.h: the render of a RenderSlot comes after two pointers and the name."""
+            return bool(ctypes.c_void_p.from_address(slot.as_pointer() + 80).value)
+
+        def state():
+            return ([r.border_min_x, r.border_max_x, r.border_min_y, r.border_max_y],
+                    [f"region {str(r.use_border).lower()}", *(slot.name for slot in im.render_slots), f"on {im.render_slots.active_index}"])
+
+        before = state(), list(map(filled, im.render_slots))
+        getattr(bpy.ops.image, case["feature"].split(".")[2])("EXEC_DEFAULT", **case.get("props", {}))
+        after = state(), list(map(filled, im.render_slots))
+        border, lines = after[0]
+        lines = list(lines)
+        for _ in range(10):
+            bpy.ops.image.cycle_render_slot()
+            lines.append(f"then {im.render_slots.active_index}")
+    return {"out": {"border": items.values(border, w, 4), "slots": items.text(lines)}, "changed": before != after}
+
+
 def run(case, w):
+    if "render" in case:
+        return render(case, w)
     if "pixels" in case:
         return pixels(case, w)
     if "mesh" in case:
