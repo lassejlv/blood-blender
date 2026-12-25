@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND BSD-3-Clause
+// From transforms and names of colour spaces, displays, views and looks to a list of operations.
+// Ported from OpenColorIO 2.5.0: src/OpenColorIO/transforms/ColorSpaceTransform.cpp,
+// DisplayViewTransform.cpp, LookTransform.cpp, GroupTransform.cpp, AllocationTransform.cpp,
+// src/OpenColorIO/LookParse.cpp, ops/allocation/AllocationOp.cpp. Copyright Contributors to the
+// OpenColorIO Project.
+
+namespace pixels.colour
+
+/// How deep colour spaces, looks and groups may refer to each other.
+const DEEPEST: u64 = 40
+
+/// The operation that undoes this one.
+pub fn Op.turned(op: Op) -> Op fails { Error } {
+    match op {
+        .Matrix(m) => .Matrix(m.inverse()?),
+        .Range(r) => .Range(r.inverse()?),
+        .Gamma(g) => { let x = g; x.inverse = !x.inverse; .Gamma(x) }
+        .Log(l) => { let x = l; x.inverse = !x.inverse; .Log(x) }
+        .Cdl(c) => { let x = c; x.inverse = !x.inverse; .Cdl(x) }
+        .Primary(p) => { let x = p; x.inverse = !x.inverse; .Primary(x) }
+        .Tone(t) => { let x = t; x.inverse = !x.inverse; .Tone(x) }
+        .Surround(s) => { let x = s; x.inverse = !x.inverse; .Surround(x) }
+        .Lut1d(l) => .Lut1d(l.turned()),
+        .Lut3d(l) => .Lut3d(l.turned()),
+        .Aces(_) => fail .Unsupported("the inverse of a step of ACES on its own"),
+    }
+}
+
+/// The operations of a transform, before any optimization.
+pub fn Config.ops(c: Config, t: Transform) -> Vec<Op> fails { Error } {
+    let out: Vec<Op> = []
+    add_transform(mut out, c, t, false, 0)?
+    out
+}
+
+priv fn add_transform(mut ops: Vec<Op>, c: Config, t: Transform, turned: bool, depth: u64) fails { Error } {
+    if depth > DEEPEST { fail .TooDeep }
+    match t {
+        .Group { children, inverse } => {
+            let back = inverse != turned
+            let n = children.len()
+            for i in 0..n { add_transform(mut ops, c, children[if back { n - 1 - i } else { i }], back, depth + 1)? }
+        }
+        .Plain { op, inverse } => ops.push(if inverse != turned { op.turned()? } else { op.clone() }),
+        .Allocation { log2, vars, inverse } => add_allocation(mut ops, log2, vars, inverse != turned)?,
+        .File { src, tetrahedral, inverse } => table_ops(mut ops, c.tables[table_index(c, src)?].table, tetrahedral, inverse != turned)?,
+        .Builtin { style, inverse } => builtin_ops(mut ops, style, inverse != turned)?,
+        .ColourSpace { src, dst, data_bypass, inverse } => {
+            let a = space_index(c, src)?
+            let b = space_index(c, dst)?
+            if inverse != turned { add_conversion(mut ops, c, b, a, data_bypass, depth + 1)? }
+            else { add_conversion(mut ops, c, a, b, data_bypass, depth + 1)? }
+        }
+        .Look { src, dst, looks, skip_conversion, inverse } => {
+            let from = space_index(c, src)?
+            let to = space_index(c, dst)?
+            let tokens = parse_looks(looks)
+            if inverse != turned {
+                let x = from
+                from = to
+                to = x
+                turn_looks(mut tokens)
+            }
+            let at = add_looks(mut ops, c, .Some(from), tokens, skip_conversion, depth + 1)? ?? from
+            if !skip_conversion && at != to { add_conversion(mut ops, c, at, to, true, depth + 1)? }
+        }
+        .DisplayView { src, display, view, looks_bypass, data_bypass, inverse } => {
+            let from = space_index(c, src)?
+            let v = c.view_named(display, view)?
+            let looks = if looks_bypass { [] } else { parse_looks(v.looks) }
+            add_view(mut ops, c, from, v, looks, data_bypass, inverse != turned, depth + 1)?
+        }
+    }
+}
+
+priv fn add_allocation(mut ops: Vec<Op>, log2: bool, vars: Vec<f32>, inverse: bool) fails { Error } {
+    let low = if log2 { -10.0 } else { 0.0 }
+    let high = if log2 { 6.0 } else { 1.0 }
+    if vars.len() >= 2 { low = vars[0].to_f64(); high = vars[1].to_f64() }
+    let m = fit(low, high)?
+    let l = Log.plain(2.0, inverse)
+    if log2 && vars.len() == 3 { l.lin_offset = [vars[2].to_f64(); 3] }
+    if inverse {
+        ops.push(.Matrix(m.inverse()?))
+        if log2 { ops.push(.Log(l)) }
+    } else {
+        if log2 { ops.push(.Log(l)) }
+        ops.push(.Matrix(m))
+    }
+}
+
+/// From one colour space to another, both given by their place in `spaces`.
+priv fn add_conversion(mut ops: Vec<Op>, c: Config, from: u64, to: u64, data_bypass: bool, depth: u64) fails { Error } {
+    if depth > DEEPEST { fail .TooDeep }
+    if from == to { return }
+    let a: view ColourSpace = c.spaces[from]
+    let b: view ColourSpace = c.spaces[to]
+    if !a.equality_group.is_empty() && a.equality_group == b.equality_group { return }
+    if data_bypass && (a.is_data || b.is_data) { return }
+    add_to_reference(mut ops, c, from, data_bypass, depth)?
+    add_reference_change(mut ops, c, a.display_referred, b.display_referred, depth)?
+    add_from_reference(mut ops, c, to, data_bypass, depth)?
+}
+
+priv fn add_to_reference(mut ops: Vec<Op>, c: Config, i: u64, data_bypass: bool, depth: u64) fails { Error } {
+    let s: view ColourSpace = c.spaces[i]
+    if data_bypass && s.is_data { return }
+    add_either(mut ops, c, s.to_reference, s.from_reference, depth)?
+}
+
+priv fn add_from_reference(mut ops: Vec<Op>, c: Config, i: u64, data_bypass: bool, depth: u64) fails { Error } {
+    let s: view ColourSpace = c.spaces[i]
+    if data_bypass && s.is_data { return }
+    add_either(mut ops, c, s.from_reference, s.to_reference, depth)?
+}
+
+/// The first transform, or else the second one turned round, or else nothing.
+priv fn add_either(mut ops: Vec<Op>, c: Config, wanted: Option<Transform>, other: Option<Transform>, depth: u64) fails { Error } {
+    if wanted is .Some(t) { add_transform(mut ops, c, t, false, depth + 1)? }
+    else if other is .Some(t) { add_transform(mut ops, c, t, true, depth + 1)? }
+}
+
+/// Between the light of a scene and of a display, by the default view transform.
+priv fn add_reference_change(mut ops: Vec<Op>, c: Config, from_display: bool, to_display: bool, depth: u64) fails { Error } {
+    if from_display == to_display { return }
+    let v: view ViewTransform = c.view_transforms[default_view_index(c)?]
+    if to_display { add_either(mut ops, c, v.from_reference, v.to_reference, depth)? }
+    else { add_either(mut ops, c, v.to_reference, v.from_reference, depth)? }
+}
+
+struct LookToken { name: str, inverse: bool }
+
+/// Looks one after the other, `+` or `-` before each. Of alternatives between `|` only the first
+/// counts, for all tables a configuration names are there or the conversion fails.
+priv fn parse_looks(text: str) -> Vec<LookToken> {
+    let out: Vec<LookToken> = []
+    if text.trim().is_empty() { return out }
+    let first = std.text.split(text, "|")[0].clone()
+    let comma = first.contains(",")
+    for part in first.split(if comma { "," } else { ":" }) {
+        let t = part.trim().clone()
+        let inverse = t.starts_with("-")
+        if inverse || t.starts_with("+") { t = t[1..].trim().clone() }
+        out.push(LookToken { name: t, inverse })
+    }
+    out
+}
+
+priv fn turn_looks(mut looks: Vec<LookToken>) {
+    looks.reverse()
+    for l in mut looks { l.inverse = !l.inverse }
+}
+
+/// Applies looks from colour space `at`, or from the first look's own when there is none, and
+/// returns the colour space they end in.
+priv fn add_looks(mut ops: Vec<Op>, c: Config, at: Option<u64>, looks: Vec<LookToken>, skip_conversion: bool, depth: u64) -> Option<u64> fails { Error } {
+    let now = at
+    for t in looks {
+        if t.name.is_empty() { continue }
+        let look = c.look(t.name)?
+        let process = space_index(c, look.process_space)?
+        let from = now ?? process
+        if !skip_conversion && from != process {
+            add_conversion(mut ops, c, from, process, true, depth)?
+            from = process
+        }
+        now = .Some(from)
+        if t.inverse { add_either(mut ops, c, look.inverse_transform, look.transform, depth)? }
+        else { add_either(mut ops, c, look.transform, look.inverse_transform, depth)? }
+    }
+    now
+}
+
+/// The colour space the looks leave a colour in, or None for no looks.
+priv fn looks_result(c: Config, looks: Vec<LookToken>) -> Option<u64> fails { Error } {
+    let out: Option<u64> = .None
+    for t in looks { if !t.name.is_empty() { out = .Some(space_index(c, c.look(t.name)?.process_space)?) } }
+    out
+}
+
+priv fn add_view(mut ops: Vec<Op>, c: Config, from: u64, v: View, looks: Vec<LookToken>, data_bypass: bool, inverse: bool, depth: u64) fails { Error } {
+    let screen = space_index(c, v.colour_space)?
+    if data_bypass && (c.spaces[from].is_data || c.spaces[screen].is_data) { return }
+    if !inverse {
+        let at = add_looks(mut ops, c, .Some(from), looks, false, depth)? ?? from
+        if v.view_transform.is_empty() { return add_conversion(mut ops, c, at, screen, data_bypass, depth)? }
+        let t: view ViewTransform = c.view_transforms[view_transform_index(c, v.view_transform)?]
+        add_to_reference(mut ops, c, at, data_bypass, depth)?
+        add_reference_change(mut ops, c, c.spaces[at].display_referred, t.display_referred, depth)?
+        add_either(mut ops, c, t.from_reference, t.to_reference, depth)?
+        return add_from_reference(mut ops, c, screen, data_bypass, depth)?
+    }
+    let to = looks_result(c, looks)? ?? from
+    if v.view_transform.is_empty() {
+        add_conversion(mut ops, c, screen, to, data_bypass, depth)?
+    } else {
+        let t: view ViewTransform = c.view_transforms[view_transform_index(c, v.view_transform)?]
+        add_to_reference(mut ops, c, screen, data_bypass, depth)?
+        add_either(mut ops, c, t.to_reference, t.from_reference, depth)?
+        add_reference_change(mut ops, c, t.display_referred, c.spaces[to].display_referred, depth)?
+        add_from_reference(mut ops, c, to, data_bypass, depth)?
+    }
+    if !looks.is_empty() {
+        let back = looks.clone()
+        turn_looks(mut back)
+        let at = add_looks(mut ops, c, .Some(to), back, false, depth)? ?? to
+        add_conversion(mut ops, c, at, from, data_bypass, depth)?
+    }
+}
