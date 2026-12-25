@@ -433,6 +433,11 @@ def user_remap(self, new_id):
     call("doc.remap", self, new_id)
 
 
+@getter("ID.users")
+def users(self):
+    return call("doc.user_count", self) + bool(self.use_fake_user)
+
+
 @function("ID.user_of_id")
 def user_of_id(self, id):
     return sum(u == self for u in call("doc.users", id))

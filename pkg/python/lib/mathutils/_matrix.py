@@ -580,9 +580,6 @@ class Access:
             raise index_error("matrix", i) from None
         return get(i)
 
-    def __iter__(self):
-        return iter(self[:])
-
     def __setitem__(self, i, value):
         m = self._m
         if self._is_row:

@@ -175,9 +175,6 @@ class Row(Base):
     def __len__(self):
         return len(self._v)
 
-    def __iter__(self):
-        return iter(self._read()[:])
-
     def __getitem__(self, i):
         v = self._read()
         if isinstance(i, slice):
