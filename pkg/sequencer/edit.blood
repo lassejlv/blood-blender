@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/sequencer/intern/strip_add.cc, the writing half of strip_time.cc and the names
+// of utils.cc.
+
+/// Changing strips. An operator takes the strips out of the document as a `Cut`, changes them and
+/// puts them back with `save`. After a change to where a strip lies, `settle` moves the effects on it
+/// and the meta strip around it along.
+namespace sequencer
+
+pub fn Cut.save(c: Cut, mut d: core.Doc) {
+    let s = d.main.scenes.edit(c.scene)
+    s[0].sequence_editor = c.ed.clone()
+}
+
+/// strip_alloc: a strip as a new one starts.
+pub fn new_strip(kind: core.StripType, channel: i32, start: i32) -> core.Strip {
+    let s = core.Strip {
+        type: kind, select: true, channel: std.num.clamp(channel, 1, 128), content_start: start.to_f32(), strobe: 1.0, color_tag: .None,
+        use_default_fade: is_effect(kind), blend_type: if kind == .Adjustment { .Cross } else { .AlphaOver },
+    }
+    s.settings = match kind {
+        .Wipe => core.Bag.of(WipeStrip {}), .Glow => core.Bag.of(GlowStrip {}), .Speed => core.Bag.of(SpeedControlStrip {}),
+        .GaussianBlur => core.Bag.of(GaussianBlurStrip {}), .Colormix => core.Bag.of(ColorMixStrip {}), .Text => core.Bag.of(TextStrip {}),
+        .Color => core.Bag.of(ColorStrip {}), .Multicam => core.Bag.of(MulticamStrip {}), _ => core.Bag { values: [] },
+    }
+    s
+}
+
+/// get_default_stripname_by_type
+pub fn default_name(t: core.StripType) -> str {
+    match t {
+        .Meta => "Meta", .Cross => "Crossfade", .GammaCross => "Gamma Crossfade", .Compositor => "Compositor", .Add => "Add",
+        .Subtract => "Subtract", .Multiply => "Multiply", .AlphaOver => "Alpha Over", .AlphaUnder => "Alpha Under",
+        .Colormix => "Color Mix", .Wipe => "Wipe", .Glow => "Glow", .Color => "Color", .Speed => "Speed", .Multicam => "Multicam",
+        .Adjustment => "Adjustment", .GaussianBlur => "Gaussian Blur", .Text => "Text", .Image => "Image", .Scene => "Scene",
+        .Movie => "Movie", .Movieclip => "Clip", .Mask => "Mask", .Sound => "Sound",
+    }
+}
+
+priv fn is_number(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+/// strip_unique_name_set: `name`, or with a number behind it when another strip has it.
+pub fn Cut.free_name(c: Cut, name: str, own: Option<u64>) -> str {
+    let base = name.clone()
+    let count: i32 = 1
+    let at = name.rfind(".") catch { std.NotFound {} => name.len() }
+    if at + 1 < name.len() {
+        let tail = name[at + 1..].clone()
+        if is_number(tail) {
+            base = name[..at].clone()
+            count = (std.num.parse_i32(tail) catch { _ => 0 }) + 1
+        }
+    }
+    let out = name.clone()
+    let taken = true
+    while taken {
+        taken = false
+        for i in 0..c.ed.strips_all.len() {
+            if own is .Some(k) && k == i { continue }
+            if c.ed.strips_all[i].name == out { taken = true }
+        }
+        if taken {
+            out = "$base.${video.digits(count, 3)}"
+            count += 1
+        }
+    }
+    out
+}
+
+/// Gives a strip another name, and tells everyone who knows the old one.
+pub fn Cut.rename(mut c: Cut, i: u64, name: str) {
+    let old = c.ed.strips_all[i].name.clone()
+    let new = c.free_name(name, .Some(i))
+    if new == old { return }
+    for k in 0..c.ed.strips_all.len() {
+        if c.ed.strips_all[k].parent == old { c.ed.strips_all[k].parent = new.clone() }
+        if c.ed.strips_all[k].input_1 == old { c.ed.strips_all[k].input_1 = new.clone() }
+        if c.ed.strips_all[k].input_2 == old { c.ed.strips_all[k].input_2 = new.clone() }
+        for m in 0..c.ed.strips_all[k].connections.len() { if c.ed.strips_all[k].connections[m] == old { c.ed.strips_all[k].connections[m] = new.clone() } }
+        for m in 0..c.ed.strips_all[k].modifiers.len() { if c.ed.strips_all[k].modifiers[m].input_mask_strip == old { c.ed.strips_all[k].modifiers[m].input_mask_strip = new.clone() } }
+    }
+    for m in 0..c.ed.meta_stack.len() { if c.ed.meta_stack[m] == old { c.ed.meta_stack[m] = new.clone() } }
+    if c.ed.active_strip == old { c.ed.active_strip = new.clone() }
+    c.ed.strips_all[i].name = new
+}
+
+/// Adds a strip beside those that are shown, under a free name, and answers its place.
+pub fn Cut.add(mut c: Cut, move s: core.Strip, name: str) -> u64 {
+    s.name = c.free_name(name, .None)
+    s.parent = c.shown()
+    c.ed.strips_all.push(move s)
+    let i = c.ed.strips_all.len() - 1
+    c.settle(i)
+    i
+}
+
+// ---- Where a strip lies --------------------------------------------------------------------------
+
+/// strip_time_effect_range_set
+priv fn Cut.fit_effect(mut c: Cut, i: u64) {
+    let one = c.find(c.ed.strips_all[i].input_1)
+    let two = c.find(c.ed.strips_all[i].input_2)
+    let (from, to) = (0i32, 0i32)
+    if one is .Some(a) && two is .Some(b) {
+        from = std.num.max(c.left(a), c.left(b))
+        to = std.num.min(c.right(a), c.right(b))
+        let late = c.left(a) > c.left(b) || (c.left(a) == c.left(b) && c.right(a) > c.right(b))
+        if is_transition(c.ed.strips_all[i].type) && late {
+            let first = c.ed.strips_all[i].input_1.clone()
+            c.ed.strips_all[i].input_1 = c.ed.strips_all[i].input_2.clone()
+            c.ed.strips_all[i].input_2 = first
+        }
+    } else if one is .Some(a) {
+        from = c.left(a)
+        to = c.right(a)
+    } else if two is .Some(b) {
+        from = c.left(b)
+        to = c.right(b)
+    } else { return }
+    let s = c.ed.strips_all[i].clone()
+    s.effect_start = std.num.min(from, to)
+    s.effect_end = std.num.max(from, to)
+    s.content_start = s.effect_start.to_f32()
+    s.content_duration = s.effect_end - s.effect_start
+    s.left_handle_offset = 0.0
+    s.content_trim_start = 0
+    s.content_trim_end = 0
+    c.ed.strips_all[i] = s
+}
+
+/// strip_time_update_effects_strip_range
+priv fn Cut.fit_effects(mut c: Cut, i: u64, depth: i32) {
+    if depth > 64 { return }
+    let all = c.effects_of(i)
+    for e in all { c.fit_effect(e) }
+    for e in all { c.fit_effects(e, depth + 1) }
+}
+
+/// time_update_meta_strip_range
+pub fn Cut.fit_meta(mut c: Cut, i: u64) {
+    let inside = c.inside(c.ed.strips_all[i].name)
+    if inside.is_empty() { return }
+    let (left, right) = (c.left(i), c.right(i))
+    let (low, high) = (std.i32.MAX, std.i32.MIN)
+    for k in inside {
+        low = std.num.min(low, c.left(k))
+        high = std.num.max(high, c.right(k))
+    }
+    let s = c.ed.strips_all[i].clone()
+    s.content_start = (low + s.content_trim_start).to_f32()
+    s.content_duration = high - s.content_trim_end - (low + s.content_trim_start)
+    s.left_handle_offset = left.to_f32() - s.content_start
+    c.ed.strips_all[i] = s
+    let end = c.start(i) + c.length(i).to_f32()
+    c.ed.strips_all[i].right_handle_offset = end - right.to_f32()
+    c.fit_effects(i, 0)
+    if c.find(c.ed.strips_all[i].parent) is .Some(m) { c.fit_meta(m) }
+}
+
+/// After strip `i` changed: its own range when it is an effect, the effects on it, and the meta strip
+/// it is in.
+pub fn Cut.settle(mut c: Cut, i: u64) {
+    c.fit_effect(i)
+    c.fit_effects(i, 0)
+    if c.find(c.ed.strips_all[i].parent) is .Some(m) { c.fit_meta(m) }
+}
+
+/// end_offset_set
+pub fn Cut.set_end_offset(mut c: Cut, i: u64, by: f32) {
+    if c.ed.strips_all[i].type == .Scene { c.ed.strips_all[i].content_duration = c.content_length(i) }
+    c.ed.strips_all[i].right_handle_offset = by
+}
+
+/// Whether the content is one picture that fills the whole strip.
+pub fn is_single(s: core.Strip) -> bool { is_still(s) || (is_effect(s.type) && !has_input(s)) }
+
+/// left_handle_set
+pub fn Cut.set_left(mut c: Cut, i: u64, frame: i32) {
+    let to = std.num.min(frame, c.right(i) - 1)
+    let by = to.to_f32() - c.start(i)
+    if is_single(c.ed.strips_all[i]) {
+        let end = c.end_offset(i)
+        c.ed.strips_all[i].content_start = to.to_f32()
+        c.set_end_offset(i, end + by)
+    } else { c.ed.strips_all[i].left_handle_offset = by }
+    c.settle(i)
+}
+
+/// right_handle_set
+pub fn Cut.set_right(mut c: Cut, i: u64, frame: i32) {
+    let to = std.num.max(frame, c.left(i) + 1)
+    c.set_end_offset(i, c.content_end(i) - to.to_f32())
+    c.settle(i)
+}
+
+/// handles_set
+pub fn Cut.set_handles(mut c: Cut, i: u64, left: i32, right: i32) {
+    if left >= c.right(i) {
+        c.set_right(i, right)
+        c.set_left(i, left)
+    } else {
+        c.set_left(i, left)
+        c.set_right(i, right)
+    }
+}
+
+/// transform_translate_strip: moves a strip in time, with all that is in it.
+pub fn Cut.move_by(mut c: Cut, i: u64, by: i32) {
+    if by == 0 { return }
+    if c.ed.strips_all[i].type == .Meta {
+        for k in c.inside(c.ed.strips_all[i].name) { c.move_by(k, by) }
+        // The meta strip follows its content, but its handles go along.
+        c.ed.strips_all[i].content_start = c.ed.strips_all[i].content_start + by.to_f32()
+        c.settle(i)
+        return
+    }
+    if has_input(c.ed.strips_all[i]) { return }
+    c.ed.strips_all[i].content_start = c.ed.strips_all[i].content_start + by.to_f32()
+    c.settle(i)
+}
+
+// ---- New strips ----------------------------------------------------------------------------------
+
+/// How a picture of another size is fitted into the output.
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum FitMethod {
+    /// Fits the image bounds inside the canvas, avoiding crops while maintaining aspect ratio
+    @core.Rna(name: "Scale to Fit")
+    @std.Default(default)
+    Fit,
+    /// Fills the canvas edge-to-edge, cropping if needed, while maintaining aspect ratio
+    @core.Rna(name: "Scale to Fill")
+    Fill,
+    /// Stretches image bounds to the canvas without preserving aspect ratio
+    @core.Rna(name: "Stretch to Fill")
+    Stretch,
+    /// Display image at its original size
+    @core.Rna(name: "Use Original Size")
+    Original,
+}
+
+/// set_scale_to_fit
+pub fn fitted(how: FitMethod, w: i32, h: i32, out_w: i32, out_h: i32) -> (f32, f32) {
+    let (x, y) = (out_w.to_f32() / w.to_f32(), out_h.to_f32() / h.to_f32())
+    match how { .Fit => (std.f32.min(x, y), std.f32.min(x, y)), .Fill => (std.f32.max(x, y), std.f32.max(x, y)), .Stretch => (x, y), .Original => (1.0, 1.0) }
+}
+
+/// Where a new strip goes.
+pub struct Spot {
+    name: str = ""
+    channel: i32 = 1
+    start: i32 = 1
+    /// Frames of a strip that has no length of its own.
+    length: i32 = 25
+    fit: FitMethod = .Original
+}
+
+/// add_effect_strip
+pub fn Cut.add_effect(mut c: Cut, at: Spot, kind: core.StripType, one: str, two: str) -> u64 {
+    let s = new_strip(kind, at.channel, at.start)
+    if inputs_needed(kind) != 0 || kind == .Compositor {
+        s.input_1 = one.clone()
+        s.input_2 = two.clone()
+    }
+    if inputs_needed(kind) == 1 && c.find(one) is .Some(i) {
+        s.blend_type = c.ed.strips_all[i].blend_type
+        s.blend_alpha = c.ed.strips_all[i].blend_alpha
+    }
+    if s.input_1.is_empty() {
+        s.content_duration = 1
+        s.right_handle_offset = (1 - std.num.max(at.length, 1)).to_f32()
+    }
+    c.add(move s, if at.name.is_empty() { default_name(kind) } else { at.name.clone() })
+}
+
+/// add_image_strip. `w` and `h` are the size of the first picture, 0 when it could not be read.
+pub fn Cut.add_images(mut c: Cut, at: Spot, folder: str, files: [str], w: i32, h: i32) -> u64 {
+    let s = new_strip(.Image, at.channel, at.start)
+    s.directory = folder.clone()
+    for f in files { s.elements.push(core.StripElement { filename: f.clone(), orig_width: w, orig_height: h }) }
+    s.content_duration = files.len().to_i32()
+    if w > 0 && h > 0 {
+        let by = fitted(at.fit, w, h, c.width, c.height)
+        s.transform.scale_x = by.0
+        s.transform.scale_y = by.1
+    }
+    if files.len() == 1 { s.right_handle_offset = (1 - std.num.max(at.length, 1)).to_f32() }
+    c.add(move s, at.name)
+}
+
+/// add_movie_strip
+pub fn Cut.add_movie(mut c: Cut, at: Spot, folder: str, file: str, info: video.MovieInfo, stream: i32) -> u64 {
+    let s = new_strip(.Movie, at.channel, at.start)
+    s.directory = folder.clone()
+    s.stream_index = stream
+    s.content_duration = std.num.max(info.frames.to_i32(), 1)
+    s.media_playback_rate = (info.fps.to_f64() / info.fps_base).to_f32()
+    let (w, h) = (info.width.to_i32(), info.height.to_i32())
+    s.elements.push(core.StripElement { filename: file.clone(), orig_width: w, orig_height: h, orig_fps: (info.fps.to_f64() / info.fps_base).to_f32() })
+    let by = fitted(at.fit, w, h, c.width, c.height)
+    s.transform.scale_x = by.0
+    s.transform.scale_y = by.1
+    c.add(move s, at.name)
+}
+
+/// add_sound_strip. `seconds` is the length of the sound behind its own start.
+pub fn Cut.add_sound(mut c: Cut, at: Spot, sound: core.Ptr, folder: str, file: str, seconds: f64, stream: i32) -> u64 {
+    let s = new_strip(.Sound, at.channel, at.start)
+    s.sound = sound
+    s.directory = folder.clone()
+    s.stream_index = stream
+    s.elements.push(core.StripElement { filename: file.clone() })
+    s.content_duration = std.num.max(std.f64.round(seconds * c.fps.to_f64()).to_i32(), 1)
+    s.show_waveform = true
+    s.pitch_correction = true
+    c.add(move s, at.name)
+}
+
+/// add_scene_strip
+pub fn Cut.add_scene(mut c: Cut, d: core.Doc, at: Spot, scene: core.Ptr) -> u64 {
+    let s = new_strip(.Scene, at.channel, at.start)
+    let x = d.main.scenes.at(scene)
+    s.scene = scene
+    s.view_layer = if x.view_layers.is_empty() { "" } else { x.view_layers[0].name.clone() }
+    s.content_duration = x.frame_end - x.frame_start + 1
+    if !c.scenes.any({ k => k.0 == scene }) { c.scenes.push((scene, x.frame_start, x.frame_end, x.render.fps.to_f32() / x.render.fps_base)) }
+    c.add(move s, if at.name.is_empty() { "${d.main.scenes.name(scene)}" } else { at.name.clone() })
+}
+
+/// add_meta_strip
+pub fn Cut.add_meta(mut c: Cut, at: Spot) -> u64 {
+    let s = new_strip(.Meta, at.channel, at.start)
+    s.content_duration = 1
+    s.channels = rows()
+    c.add(move s, if at.name.is_empty() { "Meta" } else { at.name.clone() })
+}
+
+/// channels_ensure: the rows of a new timeline.
+pub fn rows() -> Vec<core.SequenceTimelineChannel> {
+    let out: Vec<core.SequenceTimelineChannel> = []
+    for i in 0..129 { out.push(core.SequenceTimelineChannel { name: "Channel $i", number: i.to_i32() }) }
+    out
+}
+
+/// Puts strips into a meta strip.
+pub fn Cut.put_inside(mut c: Cut, meta: u64, strips: [u64]) {
+    let name = c.ed.strips_all[meta].name.clone()
+    for i in strips { c.ed.strips_all[i].parent = name.clone() }
+    let (low, high) = (std.i32.MAX, std.i32.MIN)
+    for k in c.inside(name) {
+        low = std.num.min(low, c.left(k))
+        high = std.num.max(high, c.right(k))
+    }
+    if low > high { return }
+    c.fit_meta(meta)
+    c.set_handles(meta, low, high)
+}
+
+/// modifier_new: adds a modifier at the end and makes it the active one.
+pub fn Cut.add_modifier(mut c: Cut, i: u64, kind: core.StripModifierKind, name: str) -> u64 {
+    let base = if name.is_empty() { modifier_name(kind) } else { name.clone() }
+    let m = core.StripModifier { type: kind, name: c.free_modifier_name(i, base), is_active: true }
+    m.settings = match kind {
+        .BrightContrast => core.Bag.of(BrightContrastModifier {}), .ColorBalance => core.Bag.of(ColorBalanceModifier {}),
+        .Curves => core.Bag.of(CurvesModifier {}), .HueCorrect => core.Bag.of(HueCorrectModifier {}), .Tonemap => core.Bag.of(TonemapModifier {}),
+        .WhiteBalance => core.Bag.of(WhiteBalanceModifier {}), _ => core.Bag { values: [] },
+    }
+    for k in 0..c.ed.strips_all[i].modifiers.len() { c.ed.strips_all[i].modifiers[k].is_active = false }
+    c.ed.strips_all[i].modifiers.push(move m)
+    c.ed.strips_all[i].modifiers.len() - 1
+}
+
+pub fn modifier_name(k: core.StripModifierKind) -> str {
+    match k {
+        .BrightContrast => "Brightness/Contrast", .ColorBalance => "Color Balance", .Compositor => "Compositor", .Curves => "Curves",
+        .HueCorrect => "Hue Correct", .Mask => "Mask", .Tonemap => "Tone Map", .WhiteBalance => "White Balance",
+        .SoundEqualizer => "Equalizer", .Pitch => "Pitch", .Echo => "Echo",
+    }
+}
+
+/// BLI_uniquename among the modifiers of a strip.
+pub fn Cut.free_modifier_name(c: Cut, i: u64, name: str) -> str {
+    let out = name.clone()
+    let n: i32 = 1
+    while c.ed.strips_all[i].modifiers.any({ m => m.name == out }) {
+        out = "$name.${video.digits(n, 3)}"
+        n += 1
+    }
+    out
+}
+
+/// The operators of this package.
+pub fn register(mut r: ops.Registry) {}
