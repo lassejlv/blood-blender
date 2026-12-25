@@ -318,6 +318,15 @@ def timeline(case, w):
         for name in case["heard"]:
             for k, v in told_file(os.path.join(w.folder, name), case, w).items():
                 out["%s %s" % (k, name)] = v
+    if "proxies" in case.get("read", []):
+        lines = []
+        for x in sorted(editor.strips_all, key=lambda x: x.name):
+            q = getattr(x, "proxy", None)
+            lines.append("%s %s %s" % (x.name, bool(getattr(x, "use_proxy", False)), " ".join(str(v) for v in (q.build_25, q.build_50, q.build_75, q.build_100, q.use_overwrite, q.quality)) if q else "none"))
+        out["proxies"] = items.text(lines)
+    if "cursor" in case.get("read", []):
+        with editing("PREVIEW"):
+            out["cursor"] = items.values(bpy.context.space_data.cursor_location, w)
     if "equalizer" in case.get("read", []):
         out["equalizer"] = items.values([n for g in editor.active_strip.modifiers[0].graphics for p in g.curve_mapping.curves[0].points for n in p.location], w)
     if "sounds" in case.get("read", []):
