@@ -62,6 +62,11 @@ def load(case, w):
             for flag in ("sharp_face", "sharp_edge", "material_index") if name.startswith("mesh ") else ():
                 if flag in item["attributes"] and not items.load_array(item["attributes"][flag]["data"], w.folder).any():
                     del item["attributes"][flag]
+    if case.get("rate"):
+        render = bpy.context.scene.render
+        out["rate"] = items.values([render.fps, render.fps_base], w)
+        # Blender goes through what came in by where it lies in memory, and the last one becomes active.
+        out["scene"]["text"] = out["scene"]["text"][1:]
     for name in case.get("leave_out", ()):
         del out[name]
     return parted(case, out)
@@ -179,7 +184,9 @@ def rigged(o, out, w):
     """Cameras, lights, armatures, shape keys, modifiers and custom properties."""
     lines = own_props("object", o) + (own_props("data", o.data) if o.data else [])
     for m in o.modifiers:
-        lines.append("modifier %s %s" % (m.type, m.object.name if getattr(m, "object", None) else "-"))
+        lines.append("modifier %s %s %s" % (m.type, m.name, m.object.name if getattr(m, "object", None) else "-"))
+        if m.type == "SUBSURF":
+            lines.append("levels %d %d %s" % (m.levels, m.render_levels, m.boundary_smooth))
     c = o.data
     if o.type == "CAMERA":
         lines.append("%s %s" % (c.type, c.sensor_fit))
@@ -205,6 +212,14 @@ def rigged(o, out, w):
     out["rig " + o.name] = items.text(lines)
 
 
+def curves(owner, action, slot, lines, out, w):
+    bag = action.layers[0].strips[0].channelbag(slot)
+    for f in sorted(bag.fcurves, key=lambda f: (f.data_path, f.array_index)):
+        lines.append("    %s[%d] %d keys %s" % (f.data_path, f.array_index, len(f.keyframe_points), f.keyframe_points[0].interpolation))
+        v = [x for k in f.keyframe_points for x in (*k.co, *((*k.handle_left, *k.handle_right) if k.interpolation == "BEZIER" else ()))]
+        out["curve %s %s %s %d" % (owner, action.name, f.data_path, f.array_index)] = items.values(v, w)
+
+
 def animation(out, w):
     names = {}
     for o in bpy.context.scene.objects:
@@ -219,15 +234,13 @@ def animation(out, w):
         if not a:
             continue
         lines.append("%s plays %s" % (names[owner], a.action.name if a.action else "-"))
+        if a.action and not a.nla_tracks:
+            curves(names[owner], a.action, a.action_slot, lines, out, w)
         for t in a.nla_tracks:
             for s in t.strips:
                 lines.append("  track %s mute %d lock %d strip %s of %s from %.4f to %.4f action %.4f to %.4f" % (
                     t.name, t.mute, t.is_locked if hasattr(t, "is_locked") else t.lock, s.name, s.action.name, s.frame_start, s.frame_end, s.action_frame_start, s.action_frame_end))
-                bag = s.action.layers[0].strips[0].channelbag(s.action_slot)
-                for f in sorted(bag.fcurves, key=lambda f: (f.data_path, f.array_index)):
-                    lines.append("    %s[%d] %d keys %s" % (f.data_path, f.array_index, len(f.keyframe_points), f.keyframe_points[0].interpolation))
-                    v = [x for k in f.keyframe_points for x in (*k.co, *((*k.handle_left, *k.handle_right) if k.interpolation == "BEZIER" else ()))]
-                    out["curve %s %s %s %d" % (names[owner], s.action.name, f.data_path, f.array_index)] = items.values(v, w)
+                curves(names[owner], s.action, s.action_slot, lines, out, w)
     out["animation"] = items.text(lines)
 
 
