@@ -682,6 +682,63 @@ def welds(name, seed, count):
             f.write("\n")
 
 
+def shape_files(rng):
+    """shapes.json has offsets for shape keys, field.json more faces than one group of Reorder Mesh Spatially."""
+    with open(path(PATCH), encoding="utf-8") as f:
+        m = json.load(f)
+    m["attributes"] = {"key_%d" % k: {"domain": "point", "size": 3, "type": "FLOAT_VECTOR", "data": [round(rng.uniform(-0.5, 0.5), 3) for _ in m["positions"]]} for k in range(3)}
+    n = 53
+    at = [x for i in range(n) for k in range(n) for x in (round(k + rng.uniform(-0.3, 0.3), 2), round(0.7 * i + rng.uniform(-0.2, 0.2), 2), round(rng.uniform(-1, 1), 2))] + [99, 0, 0]
+    faces = [[i * n + k, i * n + k + 1, (i + 1) * n + k + 1, (i + 1) * n + k] for i in range(n - 1) for k in range(n - 1)]
+    edges = {}
+    corners = [edges.setdefault(tuple(sorted((f[j], f[(j + 1) % 4]))), len(edges)) for f in faces for j in range(4)]
+    field = {"positions": at, "edges": [v for e in edges for v in e], "face_offsets": [4 * i for i in range(len(faces) + 1)], "corner_verts": [v for f in faces for v in f], "corner_edges": corners,
+             "attributes": {"material_index": {"domain": "face", "size": 1, "type": "INT", "data": [i // 40 % 3 for i in range(len(faces))]},
+                            "a_float": {"domain": "point", "size": 1, "type": "FLOAT", "data": list(range(len(at) // 3))}}}
+    for name, mesh in ("shapes", m), ("field", field):
+        with open(path("./fixtures/%s.json" % name), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(mesh, f, separators=(",", ":"))
+            f.write("\n")
+
+
+def spatial(name, seed, count):
+    rng = random.Random(seed)
+    field = {"mesh": "./fixtures/field.json", "edit": False, "select": {"verts": [1, 60]}, "props": {}}
+    with open(os.path.join(HERE, name + ".jsonl"), "w", encoding="utf-8", newline="\n") as f:
+        cases = [{**field, "layers": ["a_float"], "active": "a_float"}, {**field, "layers": ["a_float", "material_index"], "active": "a_float"}]
+        for _ in range(count):
+            have = sorted(rng.sample(PLAIN, rng.randint(1, 5)))
+            # A name with a meaning of its own.
+            have = [n for n in have if n != "a_int"] + ["material_index=a_int"]
+            cases.append({"mesh": LAYERS, "layers": have, "edit": False, "select": {"verts": []}, "active": have[0].split("=")[0], "props": {}})
+        for case in cases:
+            json.dump(case, f, separators=(",", ":"))
+            f.write("\n")
+
+
+def shapes(name, seed, count, props):
+    rng = random.Random(seed)
+    names = ["Basis", "Wide", "Tall", "Odd"]
+    size = shape(PATCH)
+
+    def one():
+        n = 0 if rng.random() < 0.1 else rng.randint(1, 4)
+        keys = [{"name": k, "relative": rng.randrange(n) if i else 0, **({"offsets": "key_%d" % (i - 1)} if i else {}), **({"lock": True} if rng.random() < 0.08 else {})} for i, k in enumerate(names[:n])]
+        return {"mesh": "./fixtures/shapes.json", "keys": keys, "active": rng.randrange(n) if n else 0, "select": {"verts": some(rng, size["verts"], 30) if rng.random() < 0.95 else []}}
+
+    with open(os.path.join(HERE, name + ".jsonl"), "w", encoding="utf-8", newline="\n") as f:
+        for _ in range(count):
+            case = one()
+            if rng.random() < 0.3:
+                case["others"] = [one()]
+                # Blender goes on after a locked mesh, but scripts get an error.
+                for key in (*case["keys"], *case["others"][0]["keys"]):
+                    key.pop("lock", None)
+            case["props"] = props(rng, [k["name"] for k in case["keys"]])
+            json.dump(case, f, separators=(",", ":"))
+            f.write("\n")
+
+
 def edges_apart(rng, case, size):
     """Not at vertices: with custom normals Blender opens many that are not selected too."""
     case["select"] = {k: some(rng, size[k]) if k == next(iter(case["select"])) else [] for k in case["select"]}
@@ -805,6 +862,10 @@ if __name__ == "__main__":
     make("path", 75, 200, [PATCH, MARKS, "fixture:grid", "fixture:uv_sphere", RODS, "fixture:suzanne"], [V, V, E], one_by_one)
     make("laplace", 76, 80, [PATCH, MARKS, "fixture:grid", "fixture:uv_sphere", "fixture:torus", "fixture:suzanne"], [V, F, F], lambda rng, case, size: (case["select"].update({k: some(rng, size[k], 40) for k in list(case["select"])[:1]}), eased(rng))[1], PLACE)
     welds("weld", 77, 60)
+    shape_files(random.Random(78))
+    spatial("spatial", 79, 12)
+    shapes("blend", 80, 100, lambda rng, keys: {**({"shape": rng.choice(keys)} if keys else {}), "blend": round(rng.uniform(-1.5, 1.5), 3), "add": rng.random() < 0.5})
+    shapes("propagate", 81, 60, lambda *_: {})
     with_layers("layer_add", 29, 90, new_layer)
     with_layers("layer_remove", 30, 80, nothing)
     with_layers("layer_convert", 31, 160, converted, edit=0)

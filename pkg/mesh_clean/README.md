@@ -9,6 +9,8 @@ Tidying a mesh in edit mode. The unit `mesh-clean` of the port.
 - `merge.blood`: `collapse`, `find_doubles` and `weld_averaged`, and the operators Merge, Merge by Distance and Collapse.
 - `connect.blood`: `connect_verts`, `connect_pair` (over many faces), `connect_concave`, `connect_nonplanar` and `connect_path`, which follows the order of selection.
 - `sort.blood`: Sort Mesh Elements, and `reorder` for any mesh.
+- `keys.blood`: Blend from Shape and Propagate to Shapes, on the shape keys of `deform.shapes`.
+- `spatial.blood`: Reorder Mesh Spatially, `reorder_spatially`.
 - `weld.blood`: Weld Edges into Faces, `weld_edges`.
 - `shape.blood`: Smooth Vertices, Laplacian Smooth, Make Planar Faces, and turning UVs, colors and quads.
 - `edges.blood`: `rotate_edges` and `split_edges`.
@@ -25,5 +27,7 @@ Deleting, dissolving, merging, connecting and splitting edges keep custom normal
 The tools in `loops.blood` are compared to 1e-6. When To Circle meets a straight row after others, Blender cancels and leaves the earlier rows moved; here nothing changes.
 
 Connect Path is compared to 1e-6 and Laplacian Smooth to 1e-5, since its system of equations is solved in another order.
+
+Reorder Mesh Spatially also moves the points of shape keys with their vertices, where Blender 5.3.1 leaves them in place.
 
 **Not here yet:** Fit to Annotation moves rows onto the line between their ends, as Blender does without a stroke: the document has no annotations. The attribute operators only take meshes, not curves, point clouds or Grease Pencil. A new UV map becomes the rendered one when there was none, where Blender leaves that open. Smooth Vertices does not look at mirror symmetry or at a mirror modifier with clipping.
