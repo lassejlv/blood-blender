@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/sculpt_paint/grease_pencil/paint.cc.
+
+namespace grease_pencil
+
+/// The pointer at one moment, in pixels from the bottom left.
+@derive(Copy, Eq, core.Rna, std.Default)
+pub struct StrokePoint {
+    mouse: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 },
+    @core.Rna(min: "0", max: "1")
+    pressure: f32 = 1.0,
+    /// Seconds since the stroke began
+    time: f32 = 0.0,
+}
+
+/// How to draw: the brush and the plane it draws on.
+@derive(Eq, core.Rna, std.Default)
+pub struct DrawSettings { brush: DrawBrush = DrawBrush {}, plane: DrawPlane = .View }
+
+/// A stroke that is being drawn. `begin_drawing` starts one, `Pen.move_to` takes each event of the pointer, and `Pen.finish`
+/// puts the stroke into the drawing. Until then `Pen.stroke` is what there is to see.
+pub struct Pen {
+    object: core.Ptr
+    layer: u64
+    drawing: u64
+    frame: i32
+    priv brush: DrawBrush
+    priv react: Responses
+    priv place: Placement
+    priv texture: [math.Vec4; 2]
+    priv material: i32
+    priv started: f32
+    priv rng: geom.RandomNumberGenerator
+    priv luck: Luck
+    priv color: math.Vec4
+    priv fill_color: math.Vec4
+    priv fill_guide: bool
+    priv rotates: bool
+    priv colors: bool
+    priv at: Vec<math.Vec3> = []
+    priv radius: Vec<f32> = []
+    priv opacity: Vec<f32> = []
+    priv tint: Vec<math.Vec4> = []
+    priv rotation: Vec<f32> = []
+    priv times: Vec<f32> = []
+    /// Where the pointer was, on the screen, then smoothed, then with jitter.
+    priv raw: Vec<math.Vec2> = []
+    priv smooth: Vec<math.Vec2> = []
+    priv final: Vec<math.Vec2> = []
+    priv jitter: Vec<math.Vec2> = []
+    /// For each point that still moves, the sum of the places it was given and how many they are.
+    priv fits: Vec<(math.Vec2, f32)> = []
+    priv window: u64 = 0
+    priv direction: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    priv distance: f32 = 0.0
+    priv fill_opacity: f32 = 0.0
+    priv fill_count: f32 = 0.0
+    priv first_opacity: f32 = 1.0
+}
+
+/// What is asked of a brush that this port cannot do yet.
+priv fn missing(d: core.Doc) -> Option<str> {
+    let t = d.active_scene().tool_settings
+    if t.gpencil_stroke_placement_view3d is .Surface | .Stroke { return .Some("drawing onto surfaces or strokes is not ported yet: set gpencil_stroke_placement_view3d to ORIGIN or CURSOR") }
+    if t.use_gpencil_weight_data_add { return .Some("weights for new strokes are not ported yet: turn use_gpencil_weight_data_add off") }
+    if t.use_gpencil_automerge_strokes { return .Some("joining new strokes with others is not ported yet: turn use_gpencil_automerge_strokes off") }
+    .None
+}
+
+/// `grease_pencil_draw_operator_begin`: the active layer and its drawing at the current frame. `copy` starts a new frame with
+/// what was there before, when auto keying makes one.
+pub fn drawing_to_change(mut c: ops.Context, copy: bool) -> (u64, u64) fails { ops.Error } {
+    let (data, time) = (data_of(c), now(c))
+    let .Some(.Layer(layer)) = active_place(pencil(c)) else { fail .Failed("no layer is active: run grease_pencil.layer_active, or add one with grease_pencil.layer_add") }
+    if !is_editable(pencil(c), pencil(c).layers[layer]) { fail .Failed("the active layer is locked or hidden") }
+    let t = c.doc.active_scene().tool_settings
+    let (auto, additive) = (t.use_keyframe_insert_auto, t.use_gpencil_draw_additive)
+    let gp = c.doc.main.grease_pencils.edit(data)
+    let .Some(made) = ensure_drawing(mut gp[0], layer, time, auto, copy || additive) else { fail .Failed("the layer has no drawing at frame $time: add one with grease_pencil.insert_blank_frame, or turn use_keyframe_insert_auto on") }
+    if made { for i in 0..gp[0].layers.len() { for f in mut gp[0].layers[i].frames { f.select = i == layer && f.frame_number == time } } }
+    let .Some(drawing) = drawing_at(gp[0], gp[0].layers[layer], time) else { fail .Failed("the layer has no drawing at frame $time") }
+    (layer, drawing)
+}
+
+/// `BKE_grease_pencil_object_material_ensure_from_brush`, for the active material: its slot, or -1.
+priv fn active_slot(d: core.Doc, o: core.Ptr) -> i32 {
+    let count = d.main.grease_pencils.at(d.main.objects.at(o).data).materials.len()
+    if count == 0 { return -1 }
+    let own = d.slot_material(o, std.num.clamp(d.main.objects.at(o).active_material_index, 0, count.to_i32() - 1).to_u64())
+    for i in 0..count { if d.slot_material(o, i) == own { return i.to_i32() } }
+    -1
+}
+
+/// `PaintOperation::on_stroke_begin`. `seed` is for brushes with random settings.
+pub fn begin_drawing(mut c: ops.Context, s: DrawSettings, sight: Sight, start: StrokePoint, seed: u32) -> Pen fails { ops.Error } {
+    if missing(c.doc) is .Some(why) { fail .Failed(why) }
+    let (layer, drawing) = drawing_to_change(mut c, false)?
+    let o = c.doc.active()
+    let l = pencil(c).layers[layer]
+    let place = placement(c.doc, sight, s.plane, layer_to_world(c.graph, o, l))
+    let texture = place.texture(start.mouse)
+    if s.plane != .View { let m = layer_to_object(c, o, l).transpose(); texture = [m.mul_vec4(texture[0]), m.mul_vec4(texture[1])] }
+    let b = if s.brush.type == .Fill { fill_guide_brush() } else { s.brush.clone() }
+    let rng = geom.RandomNumberGenerator.new(seed)
+    rng.seed_random(seed)
+    let luck = if b.use_random { luck(mut rng) } else { Luck {} }
+    let slot = std.num.max(if b.material != "" { own_slot(mut c.doc, o, b.material) ?? active_slot(c.doc, o) } else { active_slot(c.doc, o) }, 0)
+    let had = pencil(c).drawings[drawing]
+    let own = if b.color_mode == .VertexColor { b.color.extend(b.vertex_color_factor) } else { math.Vec4.ZERO }
+    let pen = Pen { object: o, layer, drawing, frame: now(c), react: responses(b), place, texture, material: slot, started: start.time, rng, luck,
+        color: if b.stroke_type == .Fill { math.Vec4.ZERO } else { own }, fill_color: if b.stroke_type == .Stroke { math.Vec4.ZERO } else { own }, fill_guide: s.brush.type == .Fill,
+        rotates: b.random_rotation.amount > 0.0 || named(had, "rotation") is .Some(_), colors: b.color_mode == .VertexColor || named(had, "vertex_color") is .Some(_), brush: b }
+    pen.start(start)
+    pen
+}
+
+/// `create_fill_guide_brush`
+priv fn fill_guide_brush() -> DrawBrush {
+    DrawBrush { name: "Draw Fill Guides", size: 2, aspect: math.Vec2 { x: 0.0, y: 0.0 }, strength: 1.0, use_pressure_strength: false, color: math.Vec3 { x: 0.0, y: 1.0, z: 1.0 }, color_mode: .VertexColor, vertex_color_factor: 1.0,
+        active_smooth_factor: 0.35, hardness: 1.0, spacing: 100, use_postprocess: true, simplify_pixels: 0.4 }
+}
+
+/// `radius_from_input_sample`
+priv fn Pen.radius_at(p: Pen, at: math.Vec3, pressure: f32) -> f32 {
+    let r = if p.brush.use_scene_size { p.brush.unprojected_size / 2.0 } else { p.place.radius(at, p.brush.size.to_f32() / 2.0) }
+    if p.brush.use_pressure_size { r * respond(p.react.size, p.react.line, pressure) } else { r }
+}
+/// `opacity_from_input_sample`
+priv fn Pen.opacity_at(p: Pen, pressure: f32) -> f32 { if p.brush.use_pressure_strength { p.brush.strength * respond(p.react.strength, p.react.line, pressure) } else { p.brush.strength } }
+
+/// `process_start_sample`
+priv fn Pen.start(mut p: Pen, s: StrokePoint) {
+    let at = p.place.place(s.mouse)
+    let radius = random_radius(p.brush, p.react, p.luck, 0.0, p.radius_at(at, s.pressure), s.pressure)
+    let opacity = random_opacity(p.brush, p.react, p.luck, 0.0, p.opacity_at(s.pressure), s.pressure)
+    p.rotation.push(random_rotation(p.brush, p.react, p.luck, mut p.rng, s.pressure))
+    p.at.push(at)
+    p.radius.push(radius)
+    p.opacity.push(opacity)
+    p.tint.push(if p.brush.color_mode == .VertexColor { random_color(p.brush, p.react, p.luck, 0.0, p.color, s.pressure) } else { p.color })
+    p.times.push(0.0)
+    p.raw.push(s.mouse)
+    p.smooth.push(s.mouse)
+    p.final.push(s.mouse)
+    p.jitter.push(math.Vec2 { x: 0.0, y: 0.0 })
+    p.fits.push((s.mouse, 1.0))
+    p.window = 1
+    p.first_opacity = opacity
+    p.fill_opacity = opacity
+    p.fill_count = 1.0
+}
+
+/// `process_extension_sample`: the pointer went on.
+pub fn Pen.move_to(mut p: Pen, s: StrokePoint) {
+    let last = p.at.len() - 1
+    let at = p.place.place(s.mouse)
+    let radius = p.radius_at(at, s.pressure)
+    let opacity = p.opacity_at(s.pressure)
+    let pixels = if p.brush.use_scene_size { p.brush.unprojected_size / 2.0 / p.place.sight.pixel_size(p.place.to_world.transform_point3(at)) } else { p.brush.size.to_f32() / 2.0 }
+    p.fill_opacity += opacity
+    p.fill_count += 1.0
+    let (before, was_radius, was_opacity, was_tint) = (p.raw[last], p.radius[last], p.opacity[last], p.tint[last])
+    let away = before.sub(s.mouse)
+    p.direction = if last == 0 { away } else { mix2(p.direction, away, 0.3) }
+    let across: f32 = 1.0
+    if p.brush.angle_factor > 0.0 {
+        let n = unit2(p.direction)
+        across = between(1.0, (std.f32.cos(p.brush.angle) * n.x + std.f32.sin(p.brush.angle) * n.y).abs(), p.brush.angle_factor)
+        radius *= across
+    }
+    let far = s.mouse.sub(before).length()
+    // A pointer that hardly moved changes the last point.
+    if far < 2.0 {
+        p.distance += far
+        if last != 0 { p.at[last] = at }
+        p.radius[last] = geom.fmax(random_radius(p.brush, p.react, p.luck, p.distance, radius, s.pressure), was_radius)
+        p.opacity[last] = geom.fmax(random_opacity(p.brush, p.react, p.luck, p.distance, opacity, s.pressure), was_opacity)
+        return
+    }
+    if last == 0 && p.brush.angle_factor > 0.0 { p.radius[0] *= across; was_radius = p.radius[0] }
+    let step = geom.fmax(p.brush.spacing.to_f32() / 100.0 * pixels, 0.25)
+    let count = if far > step { (far / step).floor().to_u64() } else { 1 }
+    let part = 1.0 / count.to_f32()
+    let (was_time, time) = (p.times[last], s.time - p.started)
+    for i in 0..count {
+        let t = (i + 1).to_f32() * part
+        let along = p.distance + step * i.to_f32()
+        p.raw.push(mix2(before, s.mouse, t))
+        p.radius.push(random_radius(p.brush, p.react, p.luck, along, between(was_radius, radius, t), s.pressure))
+        p.opacity.push(random_opacity(p.brush, p.react, p.luck, along, between(was_opacity, opacity, t), s.pressure))
+        p.rotation.push(random_rotation(p.brush, p.react, p.luck, mut p.rng, s.pressure))
+        p.tint.push(random_color(p.brush, p.react, p.luck, along, was_tint.scale(1.0 - t).add(p.color.scale(t)), s.pressure))
+        p.times.push(between(was_time, time, t))
+        let q = p.raw[p.raw.len() - 1]
+        p.smooth.push(q)
+        p.final.push(q)
+        p.fits.push((q, 1.0))
+        p.at.push(p.place.place(q))
+    }
+    p.distance += far
+    let from = p.window
+    let n = p.raw.len()
+    if n - from >= 8 { p.settle() }
+    if p.brush.use_random && p.brush.jitter > 0.0 {
+        let much = if p.brush.use_pressure_jitter { respond(p.react.jitter, p.react.line, s.pressure) } else { 1.0 }
+        let n = unit2(p.direction)
+        for _ in 0..count { let by = (p.rng.get_float() * 2.0 - 1.0) * p.brush.jitter * much * pixels; p.jitter.push(math.Vec2 { x: -n.y * by, y: n.x * by }) }
+        for i in from..p.raw.len() { p.final[i] = p.smooth[i].add(p.jitter[i]) }
+    } else { for i in from..n { p.final[i] = p.smooth[i] } }
+    for i in from..n { p.at[i] = p.place.place(p.final[i]) }
+}
+
+/// `active_smoothing`: fits a curve to the points that still move, and moves them to the mean of all fits so far.
+priv fn Pen.settle(mut p: Pen) {
+    let line = p.raw[p.window..]
+    let n = line.len()
+    let corners = curves.fit.corners(lifted(line[1..n - 1]), 5.0, 30.0, 64, 0.6)
+    let quiet = blurred(flat2(line), 2, 3, Vec.filled(n, p.brush.active_smooth_factor), true, true, false)
+    let base = [math.Vec3 { x: quiet[i * 2], y: quiet[i * 2 + 1], z: 0.0 } for i in 0..n]
+    let long: f64 = 0.0
+    for i in 1..n { long += base[i].sub(base[i - 1]).length().to_f64() }
+    let shape: Vec<math.Vec3> = if long < 1.0e-8 { Vec.filled(3, base[0]) } else { curves.fit.split(base, 5.0 * p.brush.active_smooth_factor, corners).points }
+    let target = sampled(shape, 32)
+    let moved = morphed(line, target)
+    let (settled, counting) = (0u64, true)
+    for i in 0..n {
+        let (sum, count) = p.fits[i]
+        p.fits[i] = (sum.add(moved[i]), count + 1.0)
+        let mean = p.fits[i].0
+        mean = math.Vec2 { x: mean.x / (count + 1.0), y: mean.y / (count + 1.0) }
+        if counting { if mean.sub(p.smooth[p.window + i]).length() < 0.1 { settled += 1 } else { counting = false } }
+        p.smooth[p.window + i] = mean
+    }
+    if settled > 0 { p.window += settled; p.fits = p.fits[settled..].to_vec() }
+}
+
+priv fn mix2(a: math.Vec2, b: math.Vec2, t: f32) -> math.Vec2 { math.Vec2 { x: between(a.x, b.x, t), y: between(a.y, b.y, t) } }
+priv fn lifted(v: [math.Vec2]) -> Vec<math.Vec3> { [math.Vec3 { x: p.x, y: p.y, z: 0.0 } for p in v] }
+priv fn flat2(v: [math.Vec2]) -> Vec<f32> { let out: Vec<f32> = Vec.with_capacity(v.len() * 2); for p in v { out.push(p.x); out.push(p.y) }; out }
+
+/// `sample_curve_2d`
+priv fn sampled(shape: [math.Vec3], steps: u64) -> Vec<math.Vec3> {
+    let knots = shape.len() / 3
+    if knots == 0 { return [] }
+    if knots == 1 { return Vec.filled(steps, shape[1]) }
+    let out = Vec.filled((knots - 1) * steps, math.Vec3.ZERO)
+    for i in 0..knots - 1 { curves.bezier_segment(shape[i * 3 + 1], shape[i * 3 + 2], shape[i * 3 + 3], shape[i * 3 + 4], mut out, i * steps, steps) }
+    out
+}
+
+/// `morph_points_to_curve`: the points on another line, as far from each other as they are now.
+priv fn morphed(line: [math.Vec2], target: [math.Vec3]) -> Vec<math.Vec2> {
+    let n = line.len()
+    if target.len() < 2 { return line.to_vec() }
+    let lengths: Vec<f32> = Vec.with_capacity(target.len() - 1)
+    let sum: f32 = 0.0
+    for i in 1..target.len() { sum += target[i].sub(target[i - 1]).length(); lengths.push(sum) }
+    let out: Vec<math.Vec2> = Vec.with_capacity(n)
+    let hint = curves.SampleHint {}
+    let along: f32 = 0.0
+    for i in 0..n - 1 {
+        along += line[i + 1].sub(line[i]).length()
+        let at = curves.sample_at_length(lengths, along, mut hint)
+        let (a, b) = (target[at.segment.to_u64()], target[at.segment.to_u64() + 1])
+        out.push(math.Vec2 { x: between(a.x, b.x, at.factor), y: between(a.y, b.y, at.factor) })
+    }
+    out.push(line[n - 1])
+    out
+}
+
+const ON_SCREEN: str = ".draw_tool_screen_space_positions"
+
+priv fn curve_value(mut c: core.Curves, name: str, move data: core.AttrData) { c.attributes.push(core.Attribute { name: name.clone(), domain: .Curve, data }) }
+priv fn point_value(mut c: core.Curves, name: str, move data: core.AttrData) { c.attributes.push(core.Attribute { name: name.clone(), domain: .Point, data }) }
+
+/// The stroke as it is now, a curve of its own in the space of the layer.
+pub fn Pen.stroke(p: Pen) -> core.Curves {
+    let b = p.brush
+    let c = core.Curves { offsets: [0, p.at.len().to_u32()], positions: p.at.clone() }
+    point_value(mut c, "radius", .Float(p.radius.clone()))
+    point_value(mut c, "opacity", .Float(p.opacity.clone()))
+    point_value(mut c, "delta_time", .Float(p.times.clone()))
+    if p.colors { point_value(mut c, "vertex_color", .FloatColor(p.tint.clone())) }
+    if p.rotates { point_value(mut c, "rotation", .Float(p.rotation.clone())) }
+    // Blender makes a fill guide a Catmull-Rom curve in the end.
+    curve_value(mut c, "curve_type", .Int8([if p.fill_guide { 0 } else { 1 }]))
+    curve_value(mut c, "cyclic", .Boolean([b.use_cyclic]))
+    curve_value(mut c, "material_index", .Int([p.material]))
+    curve_value(mut c, "softness", .Float([1.0 - b.hardness]))
+    curve_value(mut c, "u_scale", .Float([1.0]))
+    curve_value(mut c, "aspect_ratio", .Float([b.aspect.x / geom.fmax(b.aspect.y, 1.0e-8)]))
+    curve_value(mut c, "init_time", .Float([p.started]))
+    if b.use_flat_caps { curve_value(mut c, "start_cap", .Int8([1])); curve_value(mut c, "end_cap", .Int8([1])) }
+    if b.stroke_type == .Fill { curve_value(mut c, "hide_stroke", .Boolean([true])) }
+    if b.stroke_type != .Stroke {
+        curve_value(mut c, "fill_id", .Int([1]))
+        curve_value(mut c, "fill_color", .FloatColor([p.fill_color]))
+        if p.at.len() > 1 || p.first_opacity < 1.0 { curve_value(mut c, "fill_opacity", .Float([p.fill_opacity / p.fill_count])) }
+    }
+    if p.fill_guide { curve_value(mut c, ".is_fill_guide", .Boolean([true])) }
+    c
+}
+
+/// `PaintOperation::on_stroke_done`: puts the stroke into the drawing.
+pub fn Pen.finish(p: Pen, mut c: ops.Context) {
+    let b = p.brush
+    let s = p.stroke()
+    point_value(mut s, ON_SCREEN, .Float2(p.final.clone()))
+    // `trim_end_points`
+    let end = p.at.len()
+    while end > 1 && p.radius[end - 1] < 1.0e-5 { end -= 1 }
+    if end < p.at.len() { s = without_points(s, [i >= end for i in 0..p.at.len()]) }
+    if b.use_postprocess {
+        if b.subdivision_steps > 0 && b.simplify_pixels == 0.0 { s = subdivided(s, [true], Vec.filled(s.positions.len(), b.subdivision_steps.to_u32())) }
+        if b.smooth_factor > 0.0 && b.smooth_steps > 0 { smooth_stroke(mut s, b.smooth_factor, b.smooth_steps.to_u32()) }
+        if b.simplify_pixels > 0.0 {
+            let seen: Vec<math.Vec2> = if named(s, ON_SCREEN) is .Some(a) && a.data is .Float2(v) { v.clone() } else { [] }
+            s = without_points(s, unneeded_by(s, [true], lifted(seen), b.simplify_pixels))
+        }
+    }
+    s.attributes.retain { a => a.name != ON_SCREEN }
+    let (turn, shift, scale) = texture_of(s.positions, p.texture)
+    curve_value(mut s, "uv_rotation", .Float([turn]))
+    curve_value(mut s, "uv_translation", .Float2([shift]))
+    curve_value(mut s, "uv_scale", .Float2([scale]))
+    let t = c.doc.active_scene().tool_settings
+    let (back, many) = (t.use_gpencil_draw_onback, t.use_grease_pencil_multi_frame_editing)
+    let domain: core.Domain = if t.gpencil_selectmode_edit == .Stroke { .Curve } else { .Point }
+    let others = if many { [e.drawing for e in editable_drawings(c.doc, p.object) if e.frame != p.frame] } else { [] }
+    let gp = c.doc.main.grease_pencils.edit(c.doc.main.objects.at(p.object).data)
+    gp[0].drawings[p.drawing] = with_stroke(gp[0].drawings[p.drawing], s, back, domain)
+    if others.is_empty() { return }
+    let done = gp[0].drawings[p.drawing].clone()
+    let n = done.offsets.len() - 1
+    let own = geonodes.pick_curves(done, [if back { 0u32 } else { (n - 1).to_u32() }])
+    for i in others { gp[0].drawings[i] = if back { joined([own.clone(), gp[0].drawings[i].clone()], [math.Mat4.IDENTITY, math.Mat4.IDENTITY]) } else { joined([gp[0].drawings[i].clone(), own.clone()], [math.Mat4.IDENTITY, math.Mat4.IDENTITY]) } }
+}
+
+/// `smooth_stroke`
+priv fn smooth_stroke(mut s: core.Curves, influence: f32, steps: u32) {
+    let n = s.positions.len()
+    let (all, by) = (Vec.filled(n, true), Vec.filled(n, influence))
+    let at = flat(s.positions)
+    smooth_values(s, mut at, 3, [true], all, steps, by, false, true)
+    s.positions = unflat(at)
+    for name in ["opacity", "radius"] {
+        let .Some(i) = s.attributes.find_index({ a => a.name == name }) else { continue }
+        let .Float(had) = s.attributes[i].data else { continue }
+        let v = had.clone()
+        smooth_values(s, mut v, 1, [true], all, steps, by, true, false)
+        s.attributes[i].data = .Float(v)
+    }
+}
+
+/// What the other strokes have where an attribute is new, or the new stroke where it says nothing itself.
+priv fn usual(name: str, like: core.AttrData, n: u64, others: bool) -> core.AttrData {
+    match name {
+        "resolution" => return .Int(Vec.filled(n, 12)),
+        "nurbs_order" => return .Int8(Vec.filled(n, 4)),
+        "nurbs_weight" => return .Float(Vec.filled(n, 1.0)),
+        _ => {}
+    }
+    if others {
+        match name {
+            "radius" => return .Float(Vec.filled(n, 0.01)),
+            "opacity" | "u_scale" | "aspect_ratio" | "fill_opacity" => return .Float(Vec.filled(n, 1.0)),
+            "uv_scale" => return .Float2(Vec.filled(n, math.Vec2 { x: 1.0, y: 1.0 })),
+            _ => {}
+        }
+    }
+    like.zeros(n)
+}
+
+/// A drawing with a new stroke that is not selected, before or behind the others.
+priv fn with_stroke(c: core.Curves, s: core.Curves, back: bool, domain: core.Domain) -> core.Curves {
+    let (points, curves) = (c.positions.len(), c.offsets.len() - 1)
+    let more = s.positions.len()
+    let out = core.Curves { materials: c.materials.clone() }
+    out.offsets = if back { [0] } else { c.offsets.clone() }
+    if back { for x in c.offsets { out.offsets.push(x + more.to_u32()) } } else { out.offsets.push((points + more).to_u32()) }
+    out.positions = if back { s.positions.clone() } else { c.positions.clone() }
+    for p in if back { c.positions.view_of() } else { s.positions.view_of() } { out.positions.push(p) }
+    let names: Vec<str> = [a.name.clone() for a in c.attributes]
+    for a in s.attributes { if !names.contains(a.name) { names.push(a.name.clone()) } }
+    for name in names {
+        let had = c.attributes.find_index({ a => a.name == name })
+        let new = s.attributes.find_index({ a => a.name == name })
+        let (place, like) = if had is .Some(i) { (c.attributes[i].domain, c.attributes[i].data.clone()) } else if new is .Some(i) { (s.attributes[i].domain, s.attributes[i].data.clone()) } else { continue }
+        let old = if had is .Some(_) { like.clone() } else { usual(name, like, if place == .Curve { curves } else { points }, true) }
+        let own = usual(name, like, if place == .Curve { 1 } else { more }, false)
+        if new is .Some(i) && s.attributes[i].domain == place && s.attributes[i].data.type_name() == like.type_name() { own = s.attributes[i].data.clone() }
+        if name == "fill_id" && new is .Some(_) && old is .Int(ids) { own = .Int([next_fill(ids)]) }
+        if name == "fill_opacity" && new is .None { own = .Float([1.0]) }
+        let (first, second) = if back { (own, old) } else { (old, own) }
+        first.append(second)
+        out.attributes.push(core.Attribute { name: name.clone(), domain: place, data: first })
+    }
+    let at = if back { 0 } else { curves }
+    let mask = [i == at for i in 0..curves + 1]
+    mark_selected(mut out, if domain == .Curve { mask } else { spread_to_points(out, mask) }, domain, false)
+    out
+}

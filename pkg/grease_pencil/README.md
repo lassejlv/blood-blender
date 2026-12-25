@@ -18,6 +18,7 @@ Drawings in space, ported from Blender 5.3.1. The data is `core.GreasePencilData
 | `shape.blood` | smoothing, simplifying, merging by distance and extruding strokes |
 | `clipboard.blood` | copied strokes |
 | `edit/` | the operators |
+| `draw/` | drawing: from pixels into space, Blender's brushes, a stroke while it is drawn, `grease_pencil.brush_stroke` |
 
 ## How strokes look
 
@@ -34,6 +35,12 @@ Not there yet: textures on strokes and fills, gradients of more than one colour,
 ## Operators
 
 They work on the active object at the current frame, or on all selected frames when the scene edits several at once, and say what to do when they cannot. In segment mode they select single points for now: finding where strokes cross on the screen is not ported yet. Two things that look wrong are Blender's own: merging puts groups below the layers beside them and leaves a drawing that stands alone where its own layer had it, and "Duplicate Layer to New Object" turns the layers that were there white when only the copied one has a tint.
+
+## Drawing
+
+`begin_drawing` starts a stroke, `Pen.move_to` takes each event of the pointer, `Pen.stroke` is the stroke to show until then, and `Pen.finish` puts it into the drawing. `grease_pencil.brush_stroke` does the same with a recorded stroke; without a `view` it draws on what the camera of the scene sees. `draw_settings` and `set_draw_settings` hold the brush and the drawing plane in use, `draw_brushes()` lists the brushes Blender comes with.
+
+Not ported: drawing onto surfaces and strokes, weights for new strokes, joining new strokes with others, and brushes that trim, outline or convert their stroke. Random brush settings are ported and not compared, because Blender seeds them by the clock; so are the times of a stroke.
 
 ## Checks
 

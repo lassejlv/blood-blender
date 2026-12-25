@@ -12,6 +12,10 @@ A drawing has "offsets", "positions", "attributes" and "types", the type of each
 materials lists the properties of the Grease Pencil settings of each material. Also in a case: active, the layer or
 group of the first object that is active; tools, the tool settings of the scene, and cursor; change, properties for its layers and groups by name; frame, mode, before
 (operators that run first; one without a name changes active, matrix and frame of the first object), after (operators that show what this one did), feature, props, times and selected, the names of the other objects that are selected.
+
+A case that draws has: brush, the name of one of Blender's brushes; settings, what is different about it, named as in
+DrawBrush of draw/brush.blood; plane; view, the name of one in views.json; and line, the name of a recorded stroke in the
+file shapes, whose points are x, y in pixels from the bottom left, pressure and seconds. fixtures/views.py makes the views.
 """
 import json
 
@@ -182,6 +186,10 @@ def drawing(d, w):
             was.append((a.data, field, values.copy()))
             values[numpy.repeat(straight, size)] = 0
             a.data.foreach_set(field, values)
+    # When a stroke was drawn is up to the clock.
+    for name in ("delta_time", "init_time") if bpy.context.scene.get("draws") else ():
+        if name in d.attributes:
+            d.attributes[name].data.foreach_set("value", numpy.zeros(len(d.attributes[name].data), numpy.float32))
     out = {"kind": "curves", "offsets": w.array(offsets, "i32"),
             "positions": w.array(items.attribute_array(at, len(at.data))[0]),
             "attributes": items.attributes(d, w, {a.name for a in d.attributes})}
@@ -203,7 +211,7 @@ def everything(w):
     active = bpy.context.view_layer.objects.active
     out = {"scene": items.text(["%s %s" % (o.name, o.type) for o in obs] + ["active " + (active.name if active else "")] +
                                ["selected " + " ".join(o.name for o in obs if o.select_get())])}
-    looks = [m for m in sorted(bpy.data.materials, key=lambda m: m.name) if m.grease_pencil]
+    looks = [m for m in sorted(bpy.data.materials, key=lambda m: m.name) if m.grease_pencil and not m.library]
     tools = bpy.context.scene.tool_settings
     out["tools"] = items.text(["%s %s" % (k, getattr(tools, k)) for k in TOOLS])
     out["cursor"] = items.values(bpy.context.scene.cursor.location, w, 3)
@@ -213,6 +221,66 @@ def everything(w):
         for key, item in state(ob, w).items():
             out[ob.name + " " + key] = item
     return out
+
+
+BRUSH = {"size": "size", "unprojected_size": "unprojected_size", "strength": "strength", "spacing": "spacing", "color": "color",
+         "use_pressure_size": "use_pressure_size", "use_pressure_strength": "use_pressure_strength"}
+SETTING = {"smooth_factor": "pen_smooth_factor", "smooth_steps": "pen_smooth_steps", "subdivision_steps": "pen_subdivision_steps",
+           "simplify_pixels": "simplify_pixel_threshold", "use_postprocess": "use_settings_postprocess", "eraser_strength_factor": "eraser_strength_factor",
+           "use_cyclic": "use_cyclic_stroke"}
+CURVE = {"size_curve": "curve_sensitivity", "strength_curve": "curve_strength", "jitter_curve": "curve_jitter"}
+
+
+def take_brush(case):
+    """Makes a brush of Blender the active one, with the settings of the case."""
+    kind = case.get("kind", "draw")
+    done = bpy.ops.brush.asset_activate(asset_library_type="ESSENTIALS", relative_asset_identifier="brushes/essentials_brushes-gp_%s.blend/Brush/%s" % (kind, case["brush"]))
+    assert done == {"FINISHED"}, done
+    tools = bpy.context.scene.tool_settings
+    brush = getattr(tools, {"draw": "gpencil_paint", "sculpt": "gpencil_sculpt_paint", "vertex": "gpencil_vertex_paint", "weight": "gpencil_weight_paint"}[kind]).brush
+    assert brush.name == case["brush"], brush.name
+    gs = brush.gpencil_settings
+    for key, value in case.get("settings", {}).items():
+        if key in CURVE:
+            curve = getattr(gs, CURVE[key])
+            points = curve.curves[0].points
+            while len(points) > 2:
+                points.remove(points[1])
+            for _ in value[2:]:
+                points.new(.5, .5)
+            for p, at in zip(points, value):
+                p.location = at
+            curve.update()
+        elif key == "use_scene_size":
+            brush.use_locked_size = "SCENE" if value else "VIEW"
+        elif key == "color_mode":
+            tools.gpencil_paint.color_mode = value
+        elif key == "use_flat_caps":
+            gs.caps_type = "FLAT" if value else "ROUND"
+        elif key in BRUSH:
+            setattr(brush, BRUSH[key], value)
+        else:
+            setattr(gs, SETTING.get(key, key), value)
+    return brush
+
+
+def record(case, shapes):
+    return [{"name": "", "mouse": p[:2], "mouse_event": p[:2], "pressure": p[2], "time": p[3], "size": 10, "location": (0, 0, 0), "x_tilt": 0, "y_tilt": 0, "is_start": i == 0}
+            for i, p in enumerate(shapes["lines"][case["line"]])]
+
+
+def draw(case, w):
+    """Draws a recorded stroke."""
+    bpy.ops.wm.open_mainfile(filepath=case["blend"], load_ui=True)
+    with drivers.window_override(), open(case["views"]) as f:
+        rv, region, want = bpy.context.region_data, bpy.context.region, json.load(f)[case["view"]]
+        got = [x for m in (rv.view_matrix, rv.window_matrix) for col in m.transposed() for x in col]
+        assert (region.width, region.height) == (want["width"], want["height"]) and numpy.allclose(got, want["view"] + want["window"], atol=1e-7), "views.json is not of this Blender"
+    try:
+        return run({**case, "feature": "op.grease_pencil.brush_stroke", "mode": "PAINT_GREASE_PENCIL"}, w)
+    finally:
+        # Other cases start from the settings of a new file, and from its view.
+        drivers.start()
 
 
 class Plain:
@@ -259,9 +327,15 @@ def run(case, w):
             if "frame" in props:
                 bpy.context.scene.frame_set(props["frame"])
             bpy.context.view_layer.update()
+        props = dict(case.get("props", {}))
+        if "brush" in case:
+            bpy.context.scene["draws"] = True
+            take_brush(case)
+            tools.gpencil_sculpt.lock_axis = case.get("plane", "VIEW")
+            props["stroke"] = record(case, shapes)
         before = everything(Plain())
         for _ in range(case.get("times", 1)):
-            result = call(case["feature"][3:], case.get("props", {}))
+            result = call(case["feature"][3:], props)
             if "FINISHED" not in result:
                 raise RuntimeError("the operator answered %s" % sorted(result))
         for op, props in case.get("after", ()):
