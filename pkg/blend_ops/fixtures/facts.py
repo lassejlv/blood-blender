@@ -111,9 +111,7 @@ def facts():
                 f["materials"] = [m.name if m else None for m in x.materials]
                 f["active_uv"] = x.uv_layers.active.name if x.uv_layers.active else ""
             elif kind == "Curve":
-                # In a flat curve Blender calls the same two choices something else.
-                same = {"NONE": "FULL", "BOTH": "HALF"}
-                f = {**props(x, "CURVE"), "fill_mode": same.get(x.fill_mode, x.fill_mode), "materials": [m.name if m else None for m in x.materials]}
+                f = {**props(x, "CURVE"), "materials": [m.name if m else None for m in x.materials]}
                 if x.rna_type.identifier == "TextCurve":
                     f["text"] = {**props(x, "TEXT_SETTINGS"), "body": x.body}
                 else:
