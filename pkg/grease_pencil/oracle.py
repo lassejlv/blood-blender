@@ -10,7 +10,7 @@ and either "like", the name of a drawing in the file shapes, or "same", the fram
 
 A drawing has "offsets", "positions", "attributes" and "types", the type of each curve when they are not all poly.
 materials lists the properties of the Grease Pencil settings of each material. Also in a case: active, the layer or
-group of the first object that is active; tools, the tool settings of the scene; change, properties for its layers and groups by name; frame, mode, before
+group of the first object that is active; tools, the tool settings of the scene, and cursor; change, properties for its layers and groups by name; frame, mode, before
 (operators that run first; one without a name changes active, matrix and frame of the first object), after (operators that show what this one did), feature, props, times and selected, the names of the other objects that are selected.
 """
 import json
@@ -167,9 +167,27 @@ def drawing(d, w):
     offsets = numpy.empty(len(d.curve_offsets), numpy.int32)
     d.curve_offsets.foreach_get("value", offsets)
     at = d.attributes.get("position")
-    return {"kind": "curves", "offsets": w.array(offsets, "i32"),
+    # Blender leaves whatever was in memory in the handles of curves that are not Bézier curves, or have one point.
+    kinds = numpy.zeros(len(offsets) - 1, numpy.int8)
+    if "curve_type" in d.attributes:
+        d.attributes["curve_type"].data.foreach_get("value", kinds)
+    straight = numpy.repeat((kinds != 2) | (numpy.diff(offsets) == 1), numpy.diff(offsets))
+    was = []
+    for name, size in (("handle_left", 3), ("handle_right", 3), ("handle_type_left", 1), ("handle_type_right", 1)):
+        a = d.attributes.get(name)
+        if a and straight.any():
+            field = "vector" if size == 3 else "value"
+            values = numpy.empty(len(a.data) * size, numpy.float32 if size == 3 else numpy.int8)
+            a.data.foreach_get(field, values)
+            was.append((a.data, field, values.copy()))
+            values[numpy.repeat(straight, size)] = 0
+            a.data.foreach_set(field, values)
+    out = {"kind": "curves", "offsets": w.array(offsets, "i32"),
             "positions": w.array(items.attribute_array(at, len(at.data))[0]),
             "attributes": items.attributes(d, w, {a.name for a in d.attributes})}
+    for data, field, values in was:
+        data.foreach_set(field, values)
+    return out
 
 
 SETTINGS = ("hide", "lock", "ghost", "pass_index", "mode", "stroke_style", "fill_style", "alignment_mode", "use_overlap_strokes",
@@ -188,6 +206,7 @@ def everything(w):
     looks = [m for m in sorted(bpy.data.materials, key=lambda m: m.name) if m.grease_pencil]
     tools = bpy.context.scene.tool_settings
     out["tools"] = items.text(["%s %s" % (k, getattr(tools, k)) for k in TOOLS])
+    out["cursor"] = items.values(bpy.context.scene.cursor.location, w, 3)
     out["looks"] = items.text(["%s %s" % (m.name, " ".join(str(getattr(m.grease_pencil, k)) for k in SETTINGS)) for m in looks])
     out["colours"] = items.values([x for m in looks for x in (*m.grease_pencil.color, *m.grease_pencil.fill_color)], w, 4)
     for ob in obs:
@@ -213,6 +232,8 @@ def run(case, w):
         shapes = json.load(f)
     # Blender moves the selection of the active object along when these change, so they come first.
     tools = bpy.context.scene.tool_settings
+    tools.transform_pivot_point = "MEDIAN_POINT"
+    bpy.context.scene.cursor.location = case.get("cursor", (0, 0, 0))
     for key in (*TOOLS, "use_grease_pencil_multi_frame_editing", "use_keyframe_insert_auto", "use_gpencil_draw_additive"):
         setattr(tools, key, False if key == "use_keyframe_insert_auto" else tools.bl_rna.properties[key].default)
     set_all(tools, case.get("tools", {}))

@@ -15,6 +15,8 @@ Drawings in space, ported from Blender 5.3.1. The data is `core.GreasePencilData
 | `tree.blood`, `merge.blood` | adding, moving, removing and merging layers, groups and frames |
 | `selection.blood` | which drawings, strokes and points can be edited, and which are selected |
 | `regroup.blood` | taking strokes apart and putting them together: cut, split, copy, remove, reverse |
+| `shape.blood` | smoothing, simplifying, merging by distance and extruding strokes |
+| `clipboard.blood` | copied strokes |
 | `edit/` | the operators |
 
 ## How strokes look
