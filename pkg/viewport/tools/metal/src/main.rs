@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let common = fs::read_to_string(shaders.join("common.wgsl"))?;
     let mut table = String::from(HEADER);
     let mut rows = String::new();
-    for name in ["mesh", "workbench", "overlay", "post", "smaa"] {
+    for name in ["mesh", "workbench", "overlay", "post", "smaa", "ink"] {
         let mut source = if name == "mesh" {
             String::new()
         } else {

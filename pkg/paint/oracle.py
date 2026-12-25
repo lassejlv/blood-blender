@@ -7,6 +7,8 @@ A case names one of the views. Both sides read its matrices from views.json, and
 to answer when its own are different.
 """
 import array
+import contextlib
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -103,10 +105,11 @@ def pixels(im):
 # The settings of the port, and where Blender keeps them.
 IMAGE_PAINT = {"use_occlude": "use_occlude", "use_backface_culling": "use_backface_culling", "use_normal_falloff": "use_normal_falloff",
                "normal_angle": "normal_angle", "seam_bleed": "seam_bleed", "dither": "dither", "use_cavity": "use_cavity",
-               "use_clone_layer": "use_clone_layer", "use_stencil_layer": "use_stencil_layer", "invert_stencil": "invert_stencil", "canvas_mode": "mode"}
+               "use_clone_layer": "use_clone_layer", "use_stencil_layer": "use_stencil_layer", "invert_stencil": "invert_stencil", "clone_offset": "clone_offset", "tile_x": "tile_x", "tile_y": "tile_y", "canvas_mode": "mode"}
 BRUSH = {"brush.size": "size", "brush.strength": "strength", "brush.color": "color", "secondary_color": "secondary_color", "brush.falloff": "curve_distance_falloff_preset",
          "blend": "blend", "use_accumulate": "use_accumulate", "use_alpha": "use_alpha", "weight": "weight", "blur_mode": "blur_mode", "sharp_threshold": "sharp_threshold",
-         "gradient_fill_mode": "gradient_fill_mode", "brush.pressure_strength": "use_pressure_strength", "brush.pressure_size": "use_pressure_size"}
+         "gradient_fill_mode": "gradient_fill_mode", "fill_threshold": "fill_threshold", "blur_kernel_radius": "blur_kernel_radius",
+         "use_antialiasing": "use_paint_antialiasing", "brush.pressure_strength": "use_pressure_strength", "brush.pressure_size": "use_pressure_size"}
 TEXTURE = {"mapping": "map_mode", "angle": "angle", "offset": "offset", "scale": "scale"}
 FALLOFF = {"LINEAR": "LIN", "INVERSE_SQUARE": "INVSQUARE"}
 
@@ -195,6 +198,41 @@ def samples(case, size):
     return out
 
 
+@contextlib.contextmanager
+def image_editor(made, case):
+    """The image editor in paint mode. Blender works out what it shows when it draws, so this does it instead:
+    image_main_region_set_view2d, where View2D starts with the boxes tot, cur, vert, hor and mask of 16 bytes each, and
+    SpaceImage has xof, yof and zoom at byte 10536 (DNA_view2d_types.h, DNA_space_types.h)."""
+    from numpy import float32 as f
+    v = case["image_view"]
+    im = made[case["image"]]
+    area = bpy.context.area
+    area.type = "IMAGE_EDITOR"
+    space = area.spaces.active
+    space.image = im
+    space.mode = "PAINT"
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    offset = v.get("offset", (0, 0))
+    (ctypes.c_float * 3).from_address(space.as_pointer() + 10536)[:] = [*offset, v["zoom"]]
+    cur = []
+    for size, pixels_, off in ((v["width"], im.size[0], offset[0]), (v["height"], im.size[1], offset[1])):
+        zoom, part = f(v["zoom"]), f(pixels_)
+        low = (f(size) - zoom * part) / f(2) - zoom * (f(off) + f(0.5) - f(1.1920929e-07) * f(10e3))
+        a = -low / zoom
+        cur += [a / part, (a + f(size) / zoom) / part]
+    at = region.view2d.as_pointer()
+    (ctypes.c_float * 4).from_address(at + 16)[:] = cur
+    (ctypes.c_int * 4).from_address(at + 64)[:] = (0, v["width"], 0, v["height"])
+    brush = bpy.context.tool_settings.image_paint.brush
+    if case["feature"] == "op.paint.sample_color" and (region.width, region.height) != (v["width"], v["height"]):
+        raise RuntimeError(f"this draws the editor, which is {region.width} by {region.height}")
+    with bpy.context.temp_override(area=area, region=region):
+        bpy.ops.wm.tool_set_by_id(name="builtin.brush", space_type="IMAGE_EDITOR")
+        if bpy.context.tool_settings.image_paint.brush != brush:
+            raise RuntimeError("the image editor took another brush")
+        yield
+
+
 def image(case):
     """A stroke of texture paint. The answer is every canvas."""
     ob = subject(case)
@@ -222,7 +260,13 @@ def image(case):
     before = {n: pixels(im) for n, im in made.items()}
     bpy.ops.ed.undo_push()
     size = settings.get("brush.size", 70) / 2
-    result = bpy.ops.paint.image_paint(stroke=samples(case, size), **case.get("props", {}))
+    if case["feature"] == "op.paint.sample_color":
+        with image_editor(made, case) if "image_view" in case else contextlib.nullcontext():
+            if bpy.ops.paint.sample_color(**case["props"]) != {"FINISHED"}:
+                raise RuntimeError("cancelled")
+        return {"out": {"color": {"kind": "values", "size": 3, "values": list(brush.color)}}, "changed": True}
+    with image_editor(made, case) if "image_view" in case else contextlib.nullcontext():
+        result = bpy.ops.paint.image_paint(stroke=samples(case, size), **case.get("props", {}))
     if result != {"FINISHED"}:
         raise RuntimeError(str(result))
     out = {}
@@ -288,7 +332,7 @@ def toggle(case):
     for _ in range(2):
         getattr(getattr(bpy.ops, module), name)()
         modes.append(bpy.context.object.mode)
-    return {"out": {"modes": {"kind": "text", "text": modes}}, "changed": True}
+    return {"out": {"modes": {"kind": "text", "text": modes}, "colors": {"kind": "text", "text": [a.name for a in bpy.context.object.data.color_attributes]}}, "changed": True}
 
 
 class Lists:
@@ -379,7 +423,7 @@ def dress(case, ob):
         bpy.ops.object.mode_set(mode="EDIT")
         for i, name in enumerate(case["bones"]):
             b = arm.edit_bones.new(name)
-            b.head, b.tail = (i, 0, 0), (i, 0, 1)
+            b.head, b.tail = case.get("bone_heads", {}).get(name, (i, 0, 0)), case.get("bone_tails", {}).get(name, (i, 0, 1))
         bpy.ops.object.mode_set(mode="POSE")
         for b in rig.pose.bones:
             b.select = b.name in case.get("selected_bones", [])

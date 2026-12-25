@@ -104,12 +104,13 @@ for l in (low, mid, top):
             n = len(d.attributes["position"].data)
             d.vertex_group_assign(vgroup_name="Leg", indices_ptr=range(0, n, 2), weight=0.25)
 gp.layers.active = mid
+shake(C.scene.tool_settings, "TOOL_SETTINGS")
 
 C.view_layer.update()
 bpy.ops.wm.save_as_mainfile(filepath=os.path.join(HERE, "pencil.blend"), compress=True)
 bpy.ops.wm.open_mainfile(filepath=os.path.join(HERE, "pencil.blend"))
 bpy.context.view_layer.update()
-said = {k: v for k, v in facts.facts().items() if k in ("GreasePencil/Sketch", "Material/Ink", "Material/Wash", "Object/Drawn")}
+said = {k: v for k, v in facts.facts().items() if k in ("GreasePencil/Sketch", "Material/Ink", "Material/Wash", "Object/Drawn", "Scene/Scene")}
 # Python cannot read weights back, so these are what the API was told above.
 sketch = said["GreasePencil/Sketch"]
 for l in sketch["layers"]:
