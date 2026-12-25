@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/sequencer/intern/effects/effect_text.cc, and what it uses of blenfont:
+// blf_font.cc (glyph steps, bounds, blf_glyph_draw_buffer) and blf_glyph.cc (blf_glyph_render).
+
+namespace sequencer
+
+/// A font at a size, as text strips use it. FT_Request_Metrics
+pub struct Face {
+    font: curves.font.Font
+    place: curves.font.Instance
+    /// Pixels by font unit, 16.16.
+    scale: i64
+    size: f32
+    /// Whole pixels: of a line, and below its baseline, which is negative.
+    height: i32
+    descender: i32
+}
+
+/// A character as pixels, with its measures in 64ths of a pixel.
+priv struct Letter { ink: Ink, advance: i64, low: i64, high: i64, mark: bool }
+
+/// BLF_size, with BLF_BOLD and BLF_ITALIC
+pub fn Face.of(move file: Vec<u8>, size: i32, bold: bool, italic: bool) -> Face fails { curves.font.Error } {
+    let font = curves.font.read(move file)?
+    let style = font.style
+    if bold { style.weight = std.f32.min(style.weight + 300.0, 900.0) }
+    if italic { style.slant = std.f32.min(style.slant + 8.0, 15.0) }
+    let scale = curves.font.div_fix(size.to_i64() * 64, font.units())
+    let (line, down) = if font.is_type1 { (font.type1.bbox[3] - font.type1.bbox[1], font.type1.bbox[1]) } else { (font.sfnt.line_height, font.sfnt.descender) }
+    let place = font.instance(style)
+    Face {
+        place: move place, font: move font, scale, size: size.to_f32(), height: std.num.max((curves.font.mul_fix(line, scale) + 32) >> 6, 1).to_i32(),
+        descender: (curves.font.mul_fix(down, scale) >> 6).to_i32(),
+    }
+}
+
+/// blf_glyph_ensure: none for line ends and for what the font does not have.
+priv fn Face.letter(f: Face, code: u32) -> Option<Letter> {
+    if code == 10 || code == 13 { return .None }
+    let glyph = f.font.glyph_of(if code < 32 { 32 } else { code })
+    if glyph == 0 { return .None }
+    let plain = f.place.clone()
+    plain.wanted = plain.reached
+    let .Ok(s) = move try f.font.load(plain, glyph, false) else { return .None }
+    let o = s.outline.clone()
+    for i in 0..o.x.len() {
+        o.x[i] = curves.font.mul_fix(o.x[i], f.scale)
+        o.y[i] = curves.font.mul_fix(o.y[i], f.scale)
+    }
+    let advance = (curves.font.mul_fix(s.advance, f.scale) + 32) & ~63
+    let (have, want) = (f.place.reached, f.place.wanted)
+    let tall = f.height.to_f32() * 64.0
+    if have.weight != want.weight {
+        let change = (tall * ((want.weight - have.weight) * 0.000225)).to_i64()
+        let _ = o.embolden(change, 0)
+        if f.font.monospaced { o.translate(0, change / -2, 0) } else if s.linear != 0 { advance += change / 2 }
+    }
+    if have.slant != want.slant { o.transform(0, 65536, curves.font.to_fixed(((want.slant - have.slant) * 0.0225).to_f64()), 0, 65536) }
+    let (low, high) = (0i64, 0i64)
+    for i in 0..o.x.len() {
+        low = if i == 0 { o.x[i] } else { std.num.min(low, o.x[i]) }
+        high = if i == 0 { o.x[i] } else { std.num.max(high, o.x[i]) }
+    }
+    .Some(Letter { ink: ink(o), advance, low, high, mark: s.linear == 0 })
+}
+
+/// CharInfo
+priv struct Sign { code: u32, advance: i32, x: f32 = 0.0, y: f32 = 0.0, wraps: bool = false }
+@derive(std.Default)
+priv struct Line { signs: Vec<Sign> = [], width: i32 = 0 }
+
+/// Text as it is laid out, in pixels from the lower left.
+pub struct Written { lines: Vec<Line> = [], box: [i32; 4] = [0, 0, 0, 0], height: i32 = 0 }
+
+/// text_effect_update_runtime: breaks lines, aligns them and finds the box around them.
+pub fn TextStrip.write(t: TextStrip, f: Face, w: i32, h: i32) -> Written {
+    let signs: Vec<Sign> = []
+    for c in t.text.chars() {
+        let code: u32 = c
+        signs.push(Sign { code, advance: if f.letter(code) is .Some(l) { ((l.advance + 32) >> 6).to_i32() } else { 0 } })
+    }
+    signs.push(Sign { code: 0, advance: 0 })
+    let room = if t.wrap_width == 0.0 { std.i32.MAX } else { (t.wrap_width * w.to_f32()).to_i32() }
+    let (at, space): (f32, Option<u64>) = (0.0, .None)
+    for i in 0..signs.len() {
+        let code = signs[i].code
+        if code == 0 { break }
+        if code == 32 { signs[i].x = at; space = .Some(i) } else if code == 10 {
+            signs[i].wraps = true
+            at = 0.0
+            space = .None
+        } else if at + signs[i].advance.to_f32() > room.to_f32() && space is .Some(k) {
+            signs[k].wraps = true
+            at -= signs[k].x + signs[k].advance.to_f32()
+            space = .None
+        }
+        at += signs[i].advance.to_f32()
+    }
+    let spacing = if t.use_absolute_line_spacing { t.abs_space_line.to_i32() } else { (f.height.to_f32() * t.space_line).to_i32() }
+    let out = Written { height: f.height }
+    let line = Line {}
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    for s in signs {
+        line.signs.push(Sign { code: s.code, advance: s.advance, x, y, wraps: s.wraps })
+        x += s.advance.to_f32()
+        if s.code != 0 && !s.wraps { continue }
+        let n = line.signs.len()
+        if n > 1 {
+            let last = line.signs[n - 2]
+            // An italic letter reaches further than its advance.
+            let wide = if f.letter(last.code) is .Some(l) {
+                let shift = if l.mark { 0 - (l.ink.left + (l.ink.w / 2).to_i32()).to_i64() * 64 } else { 0i64 }
+                let end = if l.mark { 0i64 } else { l.advance }
+                ((std.num.max(end, if f.font.monospaced { end } else { shift + l.high }) + 63) >> 6) - (std.num.min(shift, shift + l.low) >> 6)
+            } else { 0i64 }
+            line.width = (last.x + wide.to_f32()).to_i32()
+        }
+        out.lines.push(std.mem.take(mut line))
+        x = 0.0
+        y -= spacing.to_f32()
+    }
+    let width = 0i32
+    for l in out.lines { width = std.num.max(width, l.width) }
+    let (mid_x, mid_y) = (t.location.x * w.to_f32(), t.location.y * h.to_f32())
+    let more = (out.lines.len() - 1).to_i32() * spacing
+    let (ax, ay) = t.anchor(width, f.height + more)
+    for l in 0..out.lines.len() {
+        let free = (width - out.lines[l].width).to_f32()
+        let by: f32 = match t.alignment_x { .Left => 0.0, .Center => free / 2.0, .Right => free }
+        let (dx, dy) = ((mid_x + by + ax).round(), (mid_y + (0 - f.height - f.descender).to_f32() + ay).round())
+        for i in 0..out.lines[l].signs.len() {
+            out.lines[l].signs[i].x += dx
+            out.lines[l].signs[i].y += dy
+        }
+    }
+    let units = f.font.units().to_f32()
+    let ends = if f.font.is_type1 { f.font.type1.bbox } else { f.font.sfnt.bbox }
+    let tall = more + (ends[3].to_f32() / units * f.size - ends[1].to_f32() / units * f.size).ceil().to_i32()
+    if width == 0 { width = tall * 2 }
+    let (bx, by) = t.anchor(width, tall)
+    let low = (by + mid_y - tall.to_f32()).to_i32()
+    out.box = [(bx + mid_x).to_i32(), low, (bx + mid_x + width.to_f32()).to_i32(), low + tall]
+    out
+}
+
+/// anchor_offset_get
+priv fn TextStrip.anchor(t: TextStrip, w: i32, h: i32) -> (f32, f32) {
+    (match t.anchor_x { .Left => 0.0, .Center => (0 - w).to_f32() / 2.0, .Right => (0 - w).to_f32() }, match t.anchor_y { .Top => 0.0, .Center => h.to_f32() / 2.0, .Bottom => h.to_f32() })
+}
+
+priv fn half_up(a: i64, b: i64) -> u8 { ((2 * a + b) / (2 * b)).to_u8() }
+
+/// text_draw: puts the letters over what is there, with straight alpha.
+priv fn Written.draw(t: Written, f: Face, color: math.Vec4, mut to: Picture) {
+    let c = [to_byte(color.x).to_i64(), to_byte(color.y).to_i64(), to_byte(color.z).to_i64()]
+    for line in t.lines {
+        for s in line.signs {
+            if s.code == 0 { continue }
+            let .Some(l) = f.letter(s.code) else { continue }
+            let shift = if l.mark { 0 - (l.ink.left + (l.ink.w / 2).to_i32()) } else { 0 }
+            let (left, bottom) = ((s.x.to_i32() + shift + l.ink.left).to_i64(), (s.y.to_i32() + l.ink.bottom).to_i64())
+            for y in 0..l.ink.h {
+                let row = bottom + y.to_i64()
+                if row < 0 || row >= to.h.to_i64() { continue }
+                for x in 0..l.ink.w {
+                    let col = left + x.to_i64()
+                    let much = l.ink.data[y * l.ink.w + x]
+                    if col < 0 || col >= to.w.to_i64() || much == 0 { continue }
+                    let a = to_byte(much.to_f32() / 255.0 * color.w).to_i64()
+                    if a == 0 { continue }
+                    let at = (row.to_u64() * to.w + col.to_u64()) * 4
+                    let under = (255 - a) * to.bytes[at + 3].to_i64()
+                    let sum = under + a * 255
+                    for n in 0..3 { to.bytes[at + n] = half_up(under * to.bytes[at + n].to_i64() + a * 255 * c[n], sum) }
+                    to.bytes[at + 3] = half_up(sum, 255)
+                }
+            }
+        }
+    }
+}
+
+/// load_premul_pixel and store_premul_pixel, with a color laid over (`over`) or under what is there.
+priv fn blend_pixel(mut b: Vec<u8>, at: u64, c: [f32; 4], over: bool) {
+    let alpha = b[at + 3].to_f32() * (1.0 / 255.0)
+    let fac = alpha * (1.0 / 255.0)
+    let was: [f32; 4] = [b[at].to_f32() * fac, b[at + 1].to_f32() * fac, b[at + 2].to_f32() * fac, alpha]
+    let out: [f32; 4] = was
+    for n in 0..4 { out[n] = if over { c[n] + (1.0 - c[3]) * was[n] } else { was[n] + (1.0 - alpha) * c[n] } }
+    let inv: f32 = if out[3] == 0.0 || out[3] == 1.0 { 1.0 } else { 1.0 / out[3] }
+    for n in 0..3 { b[at + n] = to_byte(out[n] * inv) }
+    b[at + 3] = to_byte(out[3])
+}
+
+priv fn times_alpha(c: math.Vec4) -> [f32; 4] { [c.x * c.w, c.y * c.w, c.z * c.w, c.w] }
+
+priv fn padded(b: [i32; 4], by: i32, w: i32, h: i32) -> [i32; 4] {
+    [std.num.clamp(b[0] - by, 0, w - 1), std.num.clamp(b[1] - by, 0, h - 1), std.num.clamp(b[2] + by, 0, w - 1), std.num.clamp(b[3] + by, 0, h - 1)]
+}
+
+/// draw_text_outline: how far each pixel is from the text, by jump flooding. The box it filled.
+priv fn TextStrip.outline(t: TextStrip, f: Face, at: Written, mut out: Picture) -> [i32; 4] {
+    let wide = (at.height.to_f32() * 0.5 * t.outline_width).to_i32()
+    if wide < 1 || t.outline_color.w <= 0.0 || !t.use_outline { return at.box }
+    let shape = Picture.new(out.w, out.h, false)
+    at.draw(f, math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }, mut shape)
+    let (w, h) = (out.w.to_i32(), out.h.to_i32())
+    let r = padded(at.box, wide + 1, w, h)
+    let near: Vec<(i32, i32)> = Vec.filled(out.w * out.h, (-1, -1))
+    for y in 0..h { for x in 0..w { let i = (y * w + x).to_u64(); if shape.bytes[i * 4 + 3] >= 128 { near[i] = (x, y) } } }
+    near = jumped(near, w, h, r, 1)
+    let step: i32 = 1
+    while step * 2 <= wide { step *= 2 }
+    step = step / 2
+    while step != 0 {
+        near = jumped(near, w, h, r, step)
+        step = step / 2
+    }
+    let color = times_alpha(t.outline_color)
+    for y in r[1]..r[3] + 1 {
+        for x in r[0]..r[2] + 1 {
+            let i = (y * w + x).to_u64()
+            let (nx, ny) = near[i]
+            if nx < 0 { continue }
+            let (dx, dy) = ((x - nx).to_f32(), (y - ny).to_f32())
+            let own = shape.bytes[i * 4 + 3].to_f32() * (1.0 / 255.0)
+            let full: f32 = if own >= 1.0 { 0.0 } else { 1.0 }
+            let a = std.f32.clamp(wide.to_f32() - std.f32.sqrt(dx * dx + dy * dy) + 1.0, 0.0, 1.0) * ((1.0 - t.color.w) * (1.0 - own) + t.color.w * full)
+            blend_pixel(mut out.bytes, i * 4, [color[0] * a, color[1] * a, color[2] * a, color[3] * a], true)
+        }
+    }
+    r
+}
+
+/// jump_flooding_pass
+priv fn jumped(from: [(i32, i32)], w: i32, h: i32, r: [i32; 4], step: i32) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = Vec.filled(from.len(), (-1, -1))
+    for y in r[1]..r[3] + 1 {
+        for x in r[0]..r[2] + 1 {
+            let (best, least) = ((-1i32, -1i32), std.i32.MAX)
+            for a in 0i32..3 {
+                let yy = y + (a - 1) * step
+                if yy < 0 || yy >= h { continue }
+                for b in 0i32..3 {
+                    let xx = x + (b - 1) * step
+                    if xx < 0 || xx >= w { continue }
+                    let v = from[(yy * w + xx).to_u64()]
+                    if v.0 < 0 { continue }
+                    let d = (v.0 - x) * (v.0 - x) + (v.1 - y) * (v.1 - y)
+                    if d < least { least = d; best = v }
+                }
+            }
+            out[(y * w + x).to_u64()] = best
+        }
+    }
+    out
+}
+
+/// draw_text_shadow
+priv fn TextStrip.shadow(t: TextStrip, tall: i32, from: [i32; 4], mut out: Picture) {
+    let (w, h) = (out.w.to_i32(), out.h.to_i32())
+    let blur = tall.to_f32() * 0.5 * t.shadow_blur
+    let dx = (t.shadow_angle.cos() * tall.to_f32() * t.shadow_offset).to_i32()
+    let dy = (t.shadow_angle.sin() * tall.to_f32() * t.shadow_offset).to_i32()
+    let r = padded([from[0] + dx, from[1] - dy, from[2] + dx, from[3] - dy], 1, w, h)
+    let mask: Vec<u8> = Vec.filled(out.w * out.h, 0)
+    for y in r[1]..r[3] + 1 {
+        for x in r[0]..r[2] + 1 { mask[(y * w + x).to_u64()] = out.bytes[(w * std.num.clamp(y + dy, 0, h - 1) + std.num.clamp(x - dx, 0, w - 1)).to_u64() * 4 + 3] }
+    }
+    if blur >= 1.0 {
+        let half = (blur + 0.5).to_i32()
+        let weights = blur_weights(blur, half)
+        r = padded(r, half + 1, w, h)
+        mask = smeared(mask, w, r, weights, half, true)
+        mask = smeared(mask, w, r, weights, half, false)
+    }
+    let color = times_alpha(t.shadow_color)
+    for y in r[1]..r[3] + 1 {
+        for x in r[0]..r[2] + 1 {
+            let i = (y * w + x).to_u64()
+            if mask[i] == 0 { continue }
+            let a = mask[i].to_f32() * (1.0 / 255.0)
+            blend_pixel(mut out.bytes, i * 4, [color[0] * a, color[1] * a, color[2] * a, color[3] * a], false)
+        }
+    }
+}
+
+/// text_gaussian_blur_x and text_gaussian_blur_y
+priv fn smeared(from: [u8], w: i32, r: [i32; 4], weights: [f32], half: i32, along: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(from.len(), 0)
+    let (low, high) = if along { (r[0], r[2]) } else { (r[1], r[3]) }
+    for y in r[1]..r[3] + 1 {
+        for x in r[0]..r[2] + 1 {
+            let at = if along { x } else { y }
+            let (sum, all): (f32, f32) = (0.0, 0.0)
+            for n in std.num.max(at - half, low)..std.num.min(at + half, high) + 1 {
+                let k = weights[(n - at + half).to_u64()]
+                sum += from[(if along { y * w + n } else { n * w + x }).to_u64()].to_f32() * k
+                all += k
+            }
+            out[(y * w + x).to_u64()] = (sum * (1.0 / all)).to_u8()
+        }
+    }
+    out
+}
+
+/// fill_rect_alpha_under: a box with round corners behind everything.
+priv fn box_under(mut out: Picture, c: math.Vec4, b: [i32; 4], round: f32) {
+    let (w, h) = (out.w.to_i32(), out.h.to_i32())
+    let (x1, y1, x2, y2) = (std.num.clamp(b[0], 0, w), std.num.clamp(b[1], 0, h), std.num.clamp(b[2], 0, w), std.num.clamp(b[3], 0, h))
+    if x1 >= x2 || y1 >= y2 { return }
+    let r = std.f32.clamp(round, 0.0, std.num.min(x2 - x1, y2 - y1).to_f32() / 2.0)
+    let color = times_alpha(c)
+    for y in y1..y2 {
+        for x in x1..x2 {
+            let (fx, fy) = (x.to_f32(), y.to_f32())
+            let (left, right) = (fx < x1.to_f32() + r, fx >= x2.to_f32() - r)
+            let (down, up) = (fy < y1.to_f32() + r, fy >= y2.to_f32() - r)
+            let a: f32 = 1.0
+            if (left || right) && (down || up) {
+                let ox = if left { x1.to_f32() + r - 1.0 } else { x2.to_f32() - r }
+                let oy = if down { y1.to_f32() + r - 1.0 } else { y2.to_f32() - r }
+                let far = std.f32.pow(std.f32.pow((fx - ox).abs(), 2.1) + std.f32.pow((fy - oy).abs(), 2.1), 1.0 / 2.1)
+                a = std.f32.clamp(r - far, 0.0, 1.0)
+            }
+            blend_pixel(mut out.bytes, (y * w + x).to_u64() * 4, [color[0] * a, color[1] * a, color[2] * a, color[3] * a], false)
+        }
+    }
+}
+
+/// do_text_effect. `size` is that of the letters in pixels of this picture.
+pub fn TextStrip.picture(t: TextStrip, f: Face, w: u64, h: u64) -> Picture {
+    let out = Picture.new(w, h, false)
+    let at = t.write(f, w.to_i32(), h.to_i32())
+    let r = t.outline(f, at, mut out)
+    at.draw(f, t.color, mut out)
+    if t.use_shadow { t.shadow(at.height, r, mut out) }
+    if t.use_box {
+        let m = (t.box_margin * w.to_f32()).to_i32()
+        let b = [at.box[0] - m, at.box[1] - m, at.box[2] + m, at.box[3] + m]
+        box_under(mut out, t.box_color, b, t.box_roundness * (b[3] - b[1]).to_f32() / 2.0)
+    }
+    out
+}
+
+/// effects_can_render_text
+pub fn TextStrip.shows(t: TextStrip) -> bool {
+    t.font_size >= 1.0 && (t.color.w != 0.0 || (t.shadow_color.w != 0.0 && t.use_shadow) || (t.outline_color.w != 0.0 && t.outline_width > 0.0 && t.use_outline))
+}
