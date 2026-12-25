@@ -3,7 +3,7 @@
 
 `save`: a picture of tools/parity/fixtures, or chart.json here, as a float image that Blender saves as a
 render. "props" are settings of the scene's display, its view and the image format, by their own names. The
-answer is what the file holds, without any color conversion, and with "bytes" the file itself. With "may_refuse"
+answer is what the file holds, without any color conversion, and with "bytes" the file itself, see `parts`. With "may_refuse"
 the answer can also be that Blender does not write such a file.
 `load`: a file with the color space Blender gives it, or "space", and its alpha as "alpha_mode" says.
 """
@@ -59,13 +59,42 @@ def picture(path, gain):
     return image
 
 
+def parts(data):
+    """The bytes of a file without where it was saved and when. Of a TIFF file, whose parts can be in any order,
+    the first value of each tag that is not a place in the file, and then the pixels."""
+    data = bytearray(data)
+    if data[:4] in (b"SDPX", b"XPDS"):
+        data[36:136] = bytes(100)
+        data[136:160] = bytes(24)
+    elif data[:4] == b"\x80\x2a\x5f\xd7":
+        data[32:156] = bytes(124)
+    elif data[:4] == b"II*\0":
+        at = int.from_bytes(data[4:8], "little")
+        tags, places, sizes = [], [], []
+        for i in range(int.from_bytes(data[at:at + 2], "little")):
+            e = data[at + 2 + i * 12:at + 14 + i * 12]
+            tag, kind, count, value = (int.from_bytes(e[a:b], "little") for a, b in ((0, 2), (2, 4), (4, 8), (8, 12)))
+            size = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1}[kind]
+            if tag in (273, 279):
+                from_ = at + 10 + i * 12 if count * size <= 4 else value
+                (places if tag == 273 else sizes).extend(
+                    int.from_bytes(data[from_ + k * size:from_ + k * size + size], "little") for k in range(count))
+            elif tag != 306:
+                first = value if count * size <= 4 else int.from_bytes(data[value:value + min(size, 4)], "little")
+                tags += [tag >> 8, tag & 255, count & 255, first & 255, first >> 8 & 255]
+        return bytes(tags) + b"".join(bytes(data[p:p + n]) for p, n in zip(places, sizes))
+    return bytes(data)
+
+
 def save(case, writer):
     scene = bpy.context.scene
     if scene.view_settings.view_transform != "AgX":
         raise RuntimeError("the scene is not as Blender starts: %s" % scene.view_settings.view_transform)
     image = picture(case["picture"], case.get("gain", 1))
     try:
-        apply(scene, case.get("props", {}), case.get("points"))
+        # The scorer puts the modes it goes through beside the props.
+        props = {**case.get("props", {}), **{k: case[k] for k in ("display", "look") if k in case}}
+        apply(scene, props, case.get("points"))
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "picture" + scene.render.file_extension)
             try:
@@ -80,7 +109,7 @@ def save(case, writer):
             with open(path, "rb") as f:
                 data = f.read()
             if "bytes" in case:
-                out["file"] = items.values(np.frombuffer(data, dtype=np.uint8), writer, kind="u8")
+                out["file"] = items.values(np.frombuffer(parts(data), dtype=np.uint8), writer, kind="u8")
             if os.environ.get("KEEP"):
                 with open(os.path.join(os.environ["KEEP"], case["id"] + os.path.splitext(path)[1]), "wb") as f:
                     f.write(data)
@@ -100,7 +129,7 @@ def load(case, writer):
         image.pixels.foreach_get(a)
         return {
             "pixels": items.image(a, w, h, image.channels, writer),
-            "about": items.text([image.colorspace_settings.name, "float" if image.is_float else "byte"]),
+            "about": items.text([image.colorspace_settings.name, "float" if image.is_float else "byte", image.alpha_mode]),
         }
     finally:
         bpy.data.images.remove(image)
