@@ -6,6 +6,7 @@
 A case names one of the views. Both sides read its matrices from views.json, and Blender refuses
 to answer when its own are different.
 """
+import array
 import json
 import os
 from pathlib import Path
@@ -231,6 +232,54 @@ def image(case):
     return {"out": out, "changed": any(out[n]["pixels"] != before[n] for n in out)}
 
 
+def project(case):
+    """An image laid over the object, from the camera or from the view it was made in."""
+    ob = subject(case)
+    made = {n: picture(n, spec) for n, spec in case["images"].items()}
+    cam = bpy.data.cameras.new("cam")
+    for k, v in case.get("camera", {}).items():
+        setattr(cam, k, v)
+    eye = bpy.data.objects.new("cam", cam)
+    bpy.context.scene.collection.objects.link(eye)
+    eye.location, eye.rotation_euler = case["place"], case["turn"]
+    bpy.context.scene.camera = eye
+    if "from_view" in case:
+        v = json.loads((HERE / "views.json").read_text())[case["from_view"]]
+        made["S"]["view_data"] = array.array("f", [float(x) for m in (v["window"], v["view"]) for column in zip(*m) for x in column] + [v["clip_start"], 1000.0, float(v["ortho"])])
+    bpy.ops.paint.texture_paint_toggle()
+    paint = bpy.context.tool_settings.image_paint
+    brush = local_brush(paint, "TEXTURE_PAINT")
+    set_brush(paint, brush, {"canvas_mode": "IMAGE", **case.get("settings", {})}, made)
+    bpy.context.view_layer.update()
+    before = {n: pixels(im) for n, im in made.items()}
+    bpy.ops.ed.undo_push()
+    if bpy.ops.paint.project_image(**case["props"]) != {"FINISHED"}:
+        raise RuntimeError("cancelled")
+    out = {n: {"kind": "image", "width": made[n].size[0], "height": made[n].size[1], "channels": 4, "pixels": pixels(made[n])} for n in case["read"]}
+    return {"out": out, "changed": any(out[n]["pixels"] != before[n] for n in out)}
+
+
+def grab(case):
+    """Moving the image to clone from, which only the image editor does."""
+    made = {n: picture(n, {"size": [16, 16]}) for n in "AB"}
+    ts = bpy.context.tool_settings
+    subject(case)
+    bpy.ops.paint.texture_paint_toggle()
+    brush = local_brush(ts.image_paint, "TEXTURE_PAINT")
+    brush.image_brush_type = "CLONE"
+    ts.image_paint.clone_image = made["B"]
+    area = bpy.context.area
+    area.type = "IMAGE_EDITOR"
+    area.spaces.active.image = made["A"]
+    area.spaces.active.mode = "PAINT"
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    with bpy.context.temp_override(area=area, region=region):
+        bpy.ops.wm.tool_set_by_id(name="builtin.brush", space_type="IMAGE_EDITOR")
+        for props in [*case["before"], case["props"]]:
+            bpy.ops.paint.grab_clone(**props)
+    return {"out": {"offset": {"kind": "values", "size": 2, "values": list(ts.image_paint.clone_offset)}}, "changed": True}
+
+
 def toggle(case):
     """A mode operator, there and back."""
     subject(case)
@@ -411,10 +460,18 @@ def on_mesh(case):
     elif "stroke" in case:
         props.update(stroke=samples(case, 35), override_location=True)
     module, op = case["feature"].split(".")[1:] if case["feature"].startswith("op.") else ("paint", name)
-    result = getattr(getattr(bpy.ops, module), op)(**props)
+    how = []
+    if "mouse" in case:
+        region = bpy.context.region
+        bpy.context.window.cursor_warp(region.x + case["mouse"][0], region.y + case["mouse"][1])
+        how = ["INVOKE_DEFAULT"]
+    result = getattr(getattr(bpy.ops, module), op)(*how, **props)
     if result != {"FINISHED"} and not case.get("cancels"):
         raise RuntimeError(str(result))
     after = painted(ob, case)
+    if case.get("brush"):
+        after["brush"] = {"kind": "values", "size": 1, "values": [brush.weight, *brush.color, *brush.secondary_color]}
+        return {"out": after, "changed": True}
     return {"out": after, "changed": after != before}
 
 
