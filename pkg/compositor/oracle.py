@@ -317,3 +317,143 @@ def files(case, writer):
         scene.compositing_node_group = None
         shutil.rmtree(c.dir, ignore_errors=True)
         shutil.rmtree(out, ignore_errors=True)
+
+
+def group(case, writer):
+    """A group node with an image and "stops" for its two inputs. The group changes the exposure of the image and
+    gives its brightness too, "depth" groups inside each other. "links" says which inputs are linked, and
+    "mute" switches the group node off."""
+    scene = bpy.context.scene
+    c = comp.Cases()
+    scene.camera = drivers.add_object("camera", bpy.data.cameras.new("camera"))
+    old = [getattr(scene.render, k) for k in ("resolution_x", "resolution_y", "resolution_percentage")]
+    scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = 48, 36, 75
+    try:
+        inside = None
+        for i in range(case.get("depth", 1)):
+            tree = bpy.data.node_groups.new("inner", "CompositorNodeTree")
+            tree.interface.new_socket("Image", in_out="INPUT", socket_type="NodeSocketColor").default_value = case.get("color", (0.5, 0.25, 0.75, 1))
+            tree.interface.new_socket("Stops", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.5
+            tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+            tree.interface.new_socket("Gray", in_out="OUTPUT", socket_type="NodeSocketFloat")
+            start, end = tree.nodes.new("NodeGroupInput"), tree.nodes.new("NodeGroupOutput")
+            if inside:
+                n = tree.nodes.new("CompositorNodeGroup")
+                n.node_tree = inside
+                gray = n.outputs[1]
+            else:
+                n = tree.nodes.new("CompositorNodeExposure")
+                gray = tree.nodes.new("CompositorNodeRGBToBW")
+                tree.links.new(n.outputs[0], gray.inputs[0])
+                gray = gray.outputs[0]
+            tree.links.new(start.outputs[0], n.inputs[0])
+            tree.links.new(start.outputs[1], n.inputs[1])
+            tree.links.new(n.outputs[0], end.inputs[0])
+            tree.links.new(gray, end.inputs[1])
+            inside = tree
+        node = c.node("CompositorNodeGroup")
+        node.node_tree = inside
+        node.mute = case.get("mute", False)
+        picture = source(case["image"], True)
+        if "Image" in case["links"]:
+            c.tree.links.new(c.image(picture), node.inputs[0])
+        else:
+            node.inputs[0].default_value = case.get("color", (0.5, 0.25, 0.75, 1))
+        node.inputs[1].default_value = case["stops"]
+        for name, output in zip(("Image", "Gray"), node.outputs):
+            if "Image" not in case["links"] or node.mute and name == "Gray":
+                output = c.node("CompositorNodeBlankImage", {"Size": (1, 1)}, {"Color": output}).outputs[0]
+            c.want(name, output, "RGBA")
+        found = c.run("", save=False)
+        return {"out": {k: items.image(a, a.shape[1], a.shape[0], a.shape[2], writer) for k, a in found.items()},
+                "changed": not np.array_equal(found["Image"], picture)}
+    finally:
+        for k, v in zip(("resolution_x", "resolution_y", "resolution_percentage"), old):
+            setattr(scene.render, k, v)
+        scene.compositing_node_group = None
+        for t in [t for t in bpy.data.node_groups if t.name.startswith("inner")]:
+            bpy.data.node_groups.remove(t)
+        shutil.rmtree(c.dir, ignore_errors=True)
+
+
+def layers(case, writer):
+    """What a Render Layers node gives of a render with the switches of "passes" on. The left half is a plane that
+    glows, three units away, and the right half is the world. A second view layer, "World", has no plane."""
+    scene = bpy.context.scene
+    r = scene.render
+    c = comp.Cases()
+    scene.camera = drivers.add_object("camera", bpy.data.cameras.new("camera"))
+    scene.camera.data.type, scene.camera.data.ortho_scale = "ORTHO", 2
+    scene.camera.location.z = 3
+    old = {k: getattr(r, k) for k in ("engine", "resolution_x", "resolution_y", "resolution_percentage")}
+    cycles = {k: getattr(scene.cycles, k) for k in ("samples", "use_denoising", "pixel_filter_type")}
+    view = bpy.context.view_layer
+    switches = {k: getattr(view, k) for k in case.get("passes", [])}
+    world = scene.world
+    r.engine, r.resolution_x, r.resolution_y, r.resolution_percentage = "CYCLES", 32, 32, 100
+    scene.cycles.samples, scene.cycles.use_denoising, scene.cycles.pixel_filter_type = 1, False, "BOX"
+    second = None
+    try:
+        scene.world = bpy.data.worlds.new("glow")
+        scene.world.use_nodes = True
+        next(n for n in scene.world.node_tree.nodes if n.type == "BACKGROUND").inputs[0].default_value = (0.125, 0.0625, 0.5, 1)
+        bpy.ops.mesh.primitive_plane_add(size=2, location=(-1, 0, 0))
+        plane = bpy.context.object
+        plane.pass_index = 5
+        glow = bpy.data.materials.new("glow")
+        glow.use_nodes = True
+        nodes = glow.node_tree.nodes
+        nodes.clear()
+        light, end = nodes.new("ShaderNodeEmission"), nodes.new("ShaderNodeOutputMaterial")
+        light.inputs[0].default_value = (0.25, 0.5, 0.75, 1)
+        glow.node_tree.links.new(light.outputs[0], end.inputs[0])
+        plane.data.materials.append(glow)
+        only = bpy.data.collections.new("plane")
+        scene.collection.children.link(only)
+        for o in list(plane.users_collection):
+            o.objects.unlink(plane)
+        only.objects.link(plane)
+        for k in switches:
+            setattr(view, k, True)
+        if "layer" in case:
+            second = scene.view_layers.new("World")
+            second.layer_collection.children["plane"].exclude = True
+            for k in switches:
+                setattr(second, k, True)
+        node = c.node("CompositorNodeRLayers")
+        if "layer" in case:
+            node.layer = case["layer"]
+        names = [s.identifier for s in node.outputs if s.enabled]
+        for s in node.outputs:
+            if s.enabled:
+                c.want(s.identifier, s, "RGBA")
+        found = c.run("", save=False)
+        out = {k: items.image(a, a.shape[1], a.shape[0], a.shape[2], writer) for k, a in found.items()}
+        return {"out": {**out, "names": items.text(names)}, "changed": True}
+    finally:
+        if second:
+            scene.view_layers.remove(second)
+        for k, v in switches.items():
+            setattr(view, k, v)
+        for k, v in old.items():
+            setattr(r, k, v)
+        for k, v in cycles.items():
+            setattr(scene.cycles, k, v)
+        scene.world = world
+        for o in list(bpy.data.collections):
+            if o.name == "plane":
+                bpy.data.collections.remove(o)
+        scene.compositing_node_group = None
+        shutil.rmtree(c.dir, ignore_errors=True)
+
+
+def viewer(case, writer):
+    """What the Viewer shows when a node editor is open. A render does not run this node, so this needs a
+    Blender with a window."""
+    sys.path.insert(0, os.path.dirname(__file__))
+    import window
+    sys.path.pop(0)
+    answer = window.run(case)
+    a = np.array(answer["pixels"], np.float32)
+    w, h = answer["size"]
+    return {"out": {"image": items.image(a, w, h, 4, writer)}, "changed": bool(a.any())}
