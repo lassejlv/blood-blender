@@ -47,6 +47,31 @@ facts "$work/ours.blend" "$work/ours.json"
 echo "== appended to the default scene, Blender and ours: nothing"
 python3 pkg/blend_ops/tools/same.py "$work/theirs.json" "$work/ours.json"
 
+cat > "$work/link.py" <<S
+import bpy
+for kind, name in (("Object", "Follower"), ("Collection", "Deep")):
+    bpy.ops.wm.link(directory="$work/scene.blend/%s/" % kind, filename=name)
+bpy.ops.wm.save_as_mainfile(filepath="$work/theirs.blend")
+S
+"$BLENDER" -b --factory-startup -P "$work/link.py" > /dev/null 2>&1
+cat > "$work/steps" <<S
+{"op": "wm.link", "args": {"filepath": "$work/scene.blend/Object/Follower"}}
+{"op": "wm.link", "args": {"filepath": "$work/scene.blend/Collection/Deep"}}
+{"op": "wm.save_as_mainfile", "args": {"filepath": "$work/ours.blend"}}
+S
+out/blood-blender script "$work/steps" > /dev/null
+cat > "$work/linked.py" <<S
+import bpy
+bpy.context.view_layer.update()
+for what in ("libraries", "objects", "collections", "meshes", "materials"):
+    for x in sorted(getattr(bpy.data, what), key=lambda x: (x.name, bool(x.library))):
+        print("LINKED", what, x.name, x.library.name if x.library else "-", x.users, len(x.vertices) if what == "meshes" else [round(v, 4) for r in x.matrix_world for v in r] if what == "objects" else "")
+S
+for file in theirs ours; do "$BLENDER" -b "$work/$file.blend" -P "$work/linked.py" 2>&1 | grep -E '^LINKED|Error|Warning' > "$work/$file.linked"; done
+echo "== linked into the default scene, by Blender and here, and opened by Blender: nothing"
+[ -s "$work/theirs.linked" ] || echo "BLENDER DID NOT LINK"
+diff "$work/theirs.linked" "$work/ours.linked" || true
+
 for id in $(grep -rhoP '^@core\.IsModifier\(id: "\K\w+' pkg --include='*.blood' --exclude='*_tests.blood' | sort -u); do
     # Each on a cube of its own: all of them on one would make a mesh of many gigabytes.
     echo '{"op": "mesh.primitive_cube_add"}'

@@ -9,6 +9,7 @@ BUILT = {"meshes": {n: "fixture:" + n for n in ("cube", "plane", "cylinder")}}
 YARD, LAYERS, SCENE2 = ({"scene": SCENES + n + ".json", **BUILT} for n in ("yard", "two layers", "two scenes"))
 FILE = {"library": "./../blend_ops/fixtures/scene.blend"}
 SHED = {"layer": {"select": ["Shed"], "active": "Shed"}}
+LINKED = [["wm.link", {"directory": "$LIBRARY/Object/", "filename": "Follower"}], ["wm.link", {"directory": "$LIBRARY/Collection/", "filename": "Deep"}]]
 MOVED = [["object.duplicate", {}], ["object.rotation_clear", {}], ["object.move_to_collection", {"collection_uid": "#Collection/Garden", "is_new": True, "new_collection_name": "New"}]]
 DELETED = [["object.duplicate", {}], ["object.delete", {}], ["object.select_all", {"action": "SELECT"}]]
 
@@ -32,6 +33,15 @@ checks = {
     "op.wm.append": [{**x, **FILE, "props": {"directory": "$LIBRARY/%s/" % kind, "filename": name, **p}} for x in ({}, {**YARD, **SHED}) for kind, name in (("Object", "Follower"), ("Collection", "Deep"), ("Material", "Red"), ("Mesh", "Cube"))
                      for p in ({}, {"autoselect": False, "active_collection": False}, {"set_fake": True})]
     + [{**FILE, "props": {"directory": "$LIBRARY/Collection/", "filename": "Deep", "instance_collections": True}}, {**FILE, "props": {"directory": "$LIBRARY/Mesh/", "filename": "Cube", "instance_object_data": False, "set_fake": True}}],
+    "op.wm.link": [{**x, **FILE, "props": {"directory": "$LIBRARY/%s/" % kind, "filename": name, **p}} for x in ({}, {**YARD, **SHED}) for kind, name in (("Object", "Follower"), ("Collection", "Deep"), ("Material", "Red"), ("Mesh", "Cube"))
+                   for p in ({}, {"autoselect": False, "active_collection": False}, {"instance_collections": False, "instance_object_data": False})]
+    + [{**FILE, "props": {"directory": "$LIBRARY/%s/" % kind, "filename": name}, "after": [["wm.save_as_mainfile", {"filepath": "$TMP/a.blend"}], ["wm.read_homefile", {"use_factory_startup": True}], open_file()]} for kind, name in (("Object", "Follower"), ("Collection", "Deep"), ("Mesh", "Cube"))]
+    + [{**FILE, "before": [["wm.link", {"directory": "$LIBRARY/Object/", "filename": "Follower"}]], "props": {"directory": "$LIBRARY/Collection/", "filename": "Deep"}}],
+    "op.wm.lib_reload": [{**YARD, **SHED, "before": [["wm.save_as_mainfile", {"filepath": "$TMP/lib.blend"}], *change, ["wm.save_as_mainfile", {"filepath": "$TMP/new.blend"}], ["wm.read_homefile", {"use_factory_startup": True}],
+                                                     *(["wm.link", {"directory": "$TMP/lib.blend/%s/" % kind, "filename": name, "instance_collections": False}] for kind, name in links), ["copy", {"from": "$TMP/new.blend", "to": "$TMP/lib.blend"}]],
+                          "props": {"library": "lib.blend", "directory": "$TMP/", "filename": "lib.blend"}}
+                         for change in ([["object.rotation_clear", {}]], [["object.select_all", {"action": "SELECT"}], ["object.location_clear", {}]]) for links in ([("Object", "Shed")], [("Collection", "Garden"), ("Object", "Shed")])],
+    "op.wm.lib_relocate": [{**x, **FILE, "copies": ["b.blend"], "before": LINKED, "props": {"library": "scene.blend", "directory": "$TMP/", "filename": "b.blend"}, "after": after} for x in ({}, {**YARD, **SHED}) for after in ([], [["wm.save_as_mainfile", {"filepath": "$TMP/a.blend"}], ["wm.read_homefile", {"use_factory_startup": True}], open_file()])],
     "op.wm.read_homefile": [{**YARD, **SHED, "props": p} for p in ({"use_factory_startup": True}, {"use_factory_startup": True, "use_empty": True})],
 }
 out = {"port": {"entry": "blend_check.main"}, "checks": [

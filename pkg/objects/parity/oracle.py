@@ -350,7 +350,7 @@ def state(w, table):
         doc.append("clipboard: " + NUMBER.sub("#", Clipboard.clipboard).replace("\n", "|"))
     doc.append("visible: " + ", ".join(o.name for o in vl.objects if o.visible_get()))
     out["document"] = items.text(doc)
-    shows = {o.name for o in vl.objects if o.visible_get()}
+    shows = {o for o in vl.objects if o.visible_get()}
     for kind, where in KINDS.items():
         blocks = sorted(getattr(bpy.data, where), key=lambda b: b.name) if kind in table and kind != "Scene" else []
         if kind == "Image":
@@ -363,7 +363,7 @@ def state(w, table):
             paths = [p for p in table[kind] if hasattr(b, p.split("|")[-1].split(".")[0])]
             fields(out, w, name, b, paths, lines)
             if kind == "Object":
-                if b.name in shows:
+                if b in shows:
                     out[name + " matrix_world"] = items.transforms([b.matrix_world], w)
                 lines.append("slots = " + ", ".join("%s:%s" % (s.link, shown(s.material)) for s in b.material_slots))
                 for m in b.modifiers:
