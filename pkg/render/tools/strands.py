@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Real Cycles checks for point clouds and hair, including Info outputs and strand BSDFs."""
+"""Real Cycles checks for point clouds and hair, including Info outputs and strand BSDFs.
+"shown" names the node to render when the feature is a setting of the view layer."""
 from pathlib import Path
 import sys
 
@@ -44,7 +45,7 @@ def build(case):
 def check(case, writer):
     import items
     s, m = build(case)
-    key = case["feature"]
+    key = case.get("shown", case["feature"])
     props = case.get("props", {})
     if key.startswith("setting."):
         m.node_tree.nodes.clear()
@@ -63,7 +64,7 @@ def check(case, writer):
         t.nodes.clear()
         n = t.nodes.new(key.split(".")[1])
         for field, v in props.items():
-            setattr(n, field, v)
+            setattr(s.view_layers[0].cycles if field.startswith("denoising_") else n, field, v)
         out = t.nodes.new("ShaderNodeOutputMaterial")
         if "socket" in case:
             emit = t.nodes.new("ShaderNodeEmission")
@@ -72,7 +73,7 @@ def check(case, writer):
         else:
             t.links.new(n.outputs[0], out.inputs["Surface"])
     after, _ = x.render()
-    return {"changed": not np.array_equal(before["Combined"], after["Combined"]), "out": {
+    return {"changed": any(n not in before or not np.array_equal(before[n], a) for n, a in after.items()), "out": {
         name: items.image(a.ravel().tolist(), a.shape[1], a.shape[0], a.shape[2], writer)
         for name, a in after.items()
     }}

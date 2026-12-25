@@ -96,3 +96,5 @@ facts "$work/theirs.blend" "$work/theirs.json"
 facts "$work/new.blend" "$work/new.json"
 echo "== the default scene: nothing"
 python3 pkg/blend_ops/tools/same.py "$work/theirs.json" "$work/new.json"
+
+pkg/blend_ops/tools/check_nodes.sh
