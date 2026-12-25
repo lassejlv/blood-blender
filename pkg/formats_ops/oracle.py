@@ -55,10 +55,10 @@ def load(case, w):
     dump.clear()
     prepare(case)
     run(case, **({"filepath": case["file"]} if "file" in case else {}))
-    if case.get("rate"):
+    if case.get("rate") or case.get("nodes"):
         # Shape keys do not move before the frame changes.
         bpy.context.scene.frame_set(bpy.context.scene.frame_current)
-    out = state(w, case.get("rig"))
+    out = state(w, case.get("rig"), case.get("nodes"), case.get("frames", ()))
     if case.get("decoded"):
         for o in bpy.context.scene.objects:
             if o.type != "MESH" or "custom_normal" not in out["mesh " + o.name]["attributes"]:
@@ -96,7 +96,7 @@ def number(x):
     return "%.6g" % x
 
 
-def state(w, rig=False):
+def state(w, rig=False, nodes=False, frames=()):
     bpy.context.view_layer.update()
     scene, layer = bpy.context.scene, bpy.context.view_layer
     out = {}
@@ -124,10 +124,19 @@ def state(w, rig=False):
         animation(out, w)
     d = dump.Dump()
     for m in sorted(bpy.data.materials, key=lambda m: m.name):
-        if rig:
+        if rig and not nodes:
             look(d, d.material(m), out, w)
         else:
             material(m, out, w)
+    for f in frames:
+        scene.frame_set(f)
+        graph = bpy.context.evaluated_depsgraph_get()
+        for o in objects:
+            e = o.evaluated_get(graph)
+            v = [x for row in e.matrix_world for x in row]
+            if o.type == "MESH":
+                v += [x for p in e.data.vertices for x in p.co]
+            out["at %d %s" % (f, o.name)] = items.values(v, w)
     return out
 
 
@@ -289,11 +298,14 @@ def material(m, out, w):
     if not m.node_tree:
         return
     nodes = list(m.node_tree.nodes)
-    lines, numbers = [], []
+    lines, numbers = [m.surface_render_method + " " + m.displacement_method], []
     for n in nodes:
         lines.append("%s at %d %d" % (n.bl_idname, n.location.x, n.location.y))
         if n.bl_idname == "ShaderNodeTexImage":
-            lines.append("  %s %s %s %s" % (n.image.filepath if n.image else "-", n.projection, n.extension, n.interpolation))
+            lines.append("  %s %s %s %s" % ((n.image.filepath if not n.image.packed_file else n.image.name) if n.image else "-", n.projection, n.extension, n.interpolation))
+        for name in ("operation", "uv_map", "attribute_name"):
+            if hasattr(n, name):
+                lines.append("  %s %s" % (name, getattr(n, name)))
         for s in n.inputs:
             if s.type in SIZES:
                 v = s.default_value
