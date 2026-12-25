@@ -10,7 +10,7 @@ Hair curves (the `Curves` object): editing them and attaching them to a surface,
 | `extrude.blood` | `curves.extrude` | `curves_extrude.cc` |
 | `operators.blood` | `curves.tilt_clear`, `cyclic_toggle`, `curve_type_set`, `switch_direction`, `subdivide`, `handle_type_set`, `add_circle`, `add_bezier` | `curves_ops.cc` |
 | `attributes.blood` | `curves.attribute_set` | `curves_attribute_set.cc` |
-| `surface.blood` | `curves.surface_set`, `snap_curves_to_surface`, `object.curves_random_add` | `curves_ops.cc`, `curves_add.cc` |
+| `surface.blood` | `curves.surface_set`, `snap_curves_to_surface`, `object.curves_random_add`, `object.curves_empty_hair_add` | `curves_ops.cc`, `curves_add.cc` |
 | `sculpt.blood` | `curves.sculptmode_toggle`, `sculpt_curves.select_random` | `sculpt_ops.cc` |
 | `window.blood` | `sculpt_curves.brush_stroke`, `select_grow`, `min_distance_edit`, `curves.select_linked_pick` | `sculpt_ops.cc`, `select_linked_pick.cc` |
 | `draw.blood` | `curves.draw`, with `pkg/curve_fit` | `curves_draw.cc` |
@@ -30,7 +30,7 @@ The operators that follow the mouse take what the mouse would say as properties:
 
 The selection is in the attributes `.selection`, `.selection_handle_left` and `.selection_handle_right`, on points or curves, as true and false or as strengths. A missing one means that everything is selected.
 
-`python3 pkg/hair/parity.py` writes the shapes and cases. `oracle.py` runs them in Blender, `checks.blood` in the port. `window.py` paints with the brushes in a Blender window that exists only in memory; `views.json` holds the views it uses.
+`python3 pkg/hair/parity.py` writes the shapes and cases. `oracle.py` runs them in Blender, `checks.blood` in the port, and `pkg/hair_check` those that need every node. `window.py` paints with the brushes in a Blender window that exists only in memory; `views.json` holds the views it uses.
 
 ## Not compared with Blender
 
@@ -47,5 +47,5 @@ The selection is in the attributes `.selection`, `.selection_handle_left` and `.
 
 - The brushes see the hair and its surface as the data has them, not as modifiers change them.
 - Drawing on surfaces: a line lies in the plane of the 3D cursor or of the object.
-- `object.curves_empty_hair_add`.
+- Hair that `object.curves_empty_hair_add` made does not follow its surface yet. The operator adds Blender's node groups Capture Rest Geometry and Hair Dynamics (`pkg/node_assets`), but these hand the surface along in a bundle on the geometry, and the evaluator in `pkg/geonodes` drops bundles between modifiers.
 - `curves.convert_from_particle_system` takes hair that was edited without what the settings do to it (children, kink, length).

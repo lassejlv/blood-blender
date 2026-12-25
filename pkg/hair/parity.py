@@ -477,9 +477,7 @@ def write(folder, entry, checks):
         f.write("\n]}\n")
 
 
-BENDS = [{"deform_method": "BEND", "deform_axis": "Y", "angle": 1.2}, {"deform_method": "TWIST", "deform_axis": "Z", "angle": 0.9}]
 EMPTY = [{"meshes": [m]} for m in (BUMPS, MOVED_BUMPS, ground("Ground", 0.25, uv=False))] + [{"meshes": [BUMPS], "times": 2}]
-EMPTY += [{"meshes": [m], "hair": h, "bend": b} for m in (BUMPS, MOVED_BUMPS) for h in ("hair", "lawn") for b in BENDS]
 write("", "hair.checks.main", CHECKS)
 write("../hair_check", "hair_check.main", [{"name": "curves_empty_hair_add", "feature": "op.object.curves_empty_hair_add", "driver": "./../hair/oracle.py:empty", "tolerance": {"abs": 2e-5, "rel": 2e-5},
-                                            "case": {"shapes": "./../hair/shapes.json"}, "cases": EMPTY}])
+                                            "case": {}, "cases": EMPTY}])

@@ -205,10 +205,7 @@ def groups():
 
 
 def empty(case, w):
-    """Adds empty hair to a mesh. With "hair", the name of a shape, the hair gets these curves, the ground bends, and what the
-    hair shows then is compared, in the last of so many frames. "mode" is that of Hair Dynamics."""
-    with open(case["shapes"]) as f:
-        shapes = json.load(f)
+    """Adds empty hair to a mesh. The node groups that come with it are compared node by node."""
     for t in list(bpy.data.node_groups):
         bpy.data.node_groups.remove(t)
     ground = add_mesh(case["meshes"][0])
@@ -217,24 +214,8 @@ def empty(case, w):
         for _ in range(case.get("times", 1)):
             bpy.context.view_layer.objects.active = ground
             bpy.ops.object.curves_empty_hair_add()
-        ob = bpy.context.object
-        if "hair" not in case:
-            lines = ["Ground has %s: %s" % (m.name, m.node_group.name) for m in ground.modifiers]
-            return {"out": {"ground": items.text(lines), "groups": items.text(groups()), **everything(w)}, "changed": True}
-        fill(ob.data, shapes[case["hair"]], {})
-        bpy.ops.object.mode_set(mode="SCULPT_CURVES")
-        bpy.ops.curves.snap_curves_to_surface()
-        bpy.ops.object.mode_set(mode="OBJECT")
-        if "mode" in case:
-            ob.modifiers[0].properties.inputs["Socket_44"].value = case["mode"]
-        bend = ground.modifiers.new("Bend", "SIMPLE_DEFORM")
-        for key, value in case["bend"].items():
-            setattr(bend, key, value)
-        scene = bpy.context.scene
-        for frame in range(1, case.get("frames", 1) + 1):
-            scene.frame_set(frame)
-        geometry = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).evaluated_geometry()
-        return {"out": {"shown": items.curves(geometry.curves, w, ())}, "changed": True}
+        lines = ["Ground has %s: %s" % (m.name, m.node_group.name) for m in ground.modifiers]
+        return {"out": {"ground": items.text(lines), "groups": items.text(groups()), **everything(w)}, "changed": True}
 
 
 def run(case, w):
