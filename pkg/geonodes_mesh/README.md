@@ -20,6 +20,7 @@ Geometry nodes over meshes, ported from Blender 5.3.1 for the evaluator in [geon
 | `unwrap.blood` | UV Unwrap, Pack UV Islands, UV Tangent |
 | `dual.blood` | Dual Mesh |
 | `shapes.blood` | Bounding Box, Convex Hull, Mesh to Points, Edge Paths to Curves |
+| `face_sets.blood` | Face Set, Set Face Set |
 | `shading.blood` | Material, Set Material, Set Material Index, Replace Material, Material Selection, Set Shade Smooth |
 
 Blender's order of new edges in a mesh of 1,000 faces or more depends on how many threads the machine has, so the checks of a cube stay below that.
