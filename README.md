@@ -11,40 +11,40 @@ One cube with a Subdivision Surface and an Array modifier.
 A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
 
 <!-- status: written by tools/parity/parity readme -->
-**2,415 of 4,156 features done (58.1%)**, counted on 25 December 2026.
+**2,602 of 4,156 features done (62.6%)**, counted on 25 December 2026.
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
 | Armature | 106 | 106 | 100.0% |
+| Geometry | 21 | 21 | 100.0% |
 | Constraint | 46 | 47 | 97.9% |
+| Compositor nodes | 83 | 86 | 96.5% |
 | Mesh | 155 | 162 | 95.7% |
 | Function nodes | 51 | 54 | 94.4% |
+| Modifiers | 46 | 49 | 93.9% |
+| Curve | 100 | 107 | 93.5% |
 | Physics | 105 | 114 | 92.1% |
-| Curve | 98 | 107 | 91.6% |
-| Animation | 210 | 230 | 91.3% |
-| Sequencer | 130 | 149 | 87.2% |
+| Animation | 211 | 230 | 91.7% |
+| UV | 47 | 53 | 88.7% |
+| Node editor | 91 | 103 | 88.3% |
+| Sequencer | 131 | 149 | 87.9% |
 | Shared nodes | 13 | 15 | 86.7% |
-| Modifiers | 42 | 49 | 85.7% |
-| Geometry nodes | 227 | 279 | 81.4% |
-| Transform | 24 | 31 | 77.4% |
-| Node editor | 75 | 103 | 72.8% |
-| Geometry | 15 | 21 | 71.4% |
-| Compositor nodes | 61 | 86 | 70.9% |
-| 3D view | 47 | 71 | 66.2% |
-| Shader nodes | 66 | 101 | 65.3% |
-| Image editor | 31 | 49 | 63.3% |
-| Object | 165 | 270 | 61.1% |
-| UV | 30 | 53 | 56.6% |
-| Paint and sculpt | 98 | 181 | 54.1% |
-| Interface | 193 | 357 | 54.1% |
-| Grease pencil | 83 | 185 | 44.9% |
-| Render settings | 198 | 470 | 42.1% |
-| Formats | 31 | 86 | 36.0% |
-| Render | 47 | 140 | 33.6% |
-| Tracking and masks | 33 | 124 | 26.6% |
+| Geometry nodes | 230 | 279 | 82.4% |
+| Transform | 25 | 31 | 80.6% |
+| Object | 217 | 270 | 80.4% |
+| 3D view | 53 | 71 | 74.6% |
+| Image editor | 35 | 49 | 71.4% |
+| Shader nodes | 69 | 101 | 68.3% |
+| Paint and sculpt | 107 | 181 | 59.1% |
+| Interface | 196 | 357 | 54.9% |
+| Grease pencil | 87 | 185 | 47.0% |
+| Formats | 38 | 86 | 44.2% |
+| Render settings | 207 | 470 | 44.0% |
+| Render | 57 | 140 | 40.7% |
+| Tracking and masks | 34 | 124 | 27.4% |
+| Editors | 7 | 46 | 15.2% |
+| Tools | 17 | 131 | 13.0% |
 | Files and assets | 17 | 138 | 12.3% |
-| Tools | 14 | 131 | 10.7% |
-| Editors | 4 | 46 | 8.7% |
 
 <details>
 <summary>3 areas with nothing done yet</summary>
