@@ -570,6 +570,118 @@ def rows(props):
     return inner
 
 
+def ordered(rng, case, size):
+    """What there is of every kind can be selected, whatever the mode."""
+    case["select"] = {k: some(rng, size[k], 12) for k in case["select"]}
+    case["matrix"] = [round(x, 4) for x in placed(rng)]
+    out = {"type": rng.choice(("VIEW_ZAXIS", "VIEW_XAXIS", "CURSOR_DISTANCE", "MATERIAL", "SELECTED", "RANDOMIZE", "REVERSE")), "reverse": rng.random() < 0.4, "seed": rng.randint(0, 50)}
+    if rng.random() < 0.7:
+        out["elements"] = sorted(rng.sample(("VERT", "EDGE", "FACE"), rng.randint(1, 3)))
+    if out["type"].startswith("VIEW"):
+        case["view"] = turn_view(rng)
+    case["cursor_at"] = vector(rng)
+    keys = list(case["select"])
+    if keys == ["verts"] and case["select"]["verts"]:
+        case["history"] = [["verts", v] for v in case["select"]["verts"][:3]]
+    return out
+
+
+def placed(rng):
+    """A turned and moved object, row by row."""
+    w, x, y, z = turn_view(rng)
+    turn = [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]]
+    return [n for row in turn for n in (*row, rng.uniform(-2, 2))] + [0, 0, 0, 1]
+
+
+def one_by_one(rng, case, size):
+    """Vertices or edges selected in order: any few, or some along a way."""
+    case["may_cancel"] = True
+    case.pop("hide", None)
+    key = next(iter(case["select"]))
+    with open(path(case["mesh"]), encoding="utf-8") as f:
+        flat = json.load(f)["edges"]
+    pairs = [flat[i:i + 2] for i in range(0, len(flat), 2)]
+    if key == "edges":
+        on = [rng.randrange(len(pairs))]
+        for _ in range(rng.randint(0, 3)):
+            a = set(pairs[on[-1]])
+            # The next one is across a face or two.
+            near = [i for i, p in enumerate(pairs) if i not in on and not a & set(p) and any(set(q) & a and set(q) & set(p) for q in pairs)]
+            if not near:
+                break
+            on.append(rng.choice(near))
+    else:
+        on = [rng.randrange(size["verts"])]
+        for _ in range(rng.randint(1, 5)):
+            near = {v for p in pairs if on[-1] in p for v in p}
+            far = {v for p in pairs if near & set(p) for v in p}
+            pick = [v for v in (sorted(near if rng.random() < 0.2 else far)) if v not in on]
+            if not pick:
+                break
+            on.append(rng.choice(pick))
+    case["select"] = {k: sorted(on) if k == key else [] for k in case["select"]}
+    case["history"] = [[key, i] for i in on]
+    return {}
+
+
+def eased(rng, *_):
+    return {"repeat": rng.randint(1, 3), "lambda_factor": round(10 ** rng.uniform(-3, 0.5), 4), "lambda_border": round(10 ** rng.uniform(-4, 0), 5), "use_x": rng.random() < 0.8, "use_y": rng.random() < 0.8,
+            "use_z": rng.random() < 0.8, "preserve_volume": rng.random() < 0.5}
+
+
+def sheets(rng):
+    """scored.json: a bent sheet with loose edges in and on its faces."""
+    n = 5
+    at = [[x - 2, y - 2, round(0.15 * math.sin(x * 1.3) + 0.1 * math.cos(y), 4)] for y in range(n) for x in range(n)]
+    faces = [[y * n + x, y * n + x + 1, (y + 1) * n + x + 1, (y + 1) * n + x] for y in range(n - 1) for x in range(n - 1)]
+    edges = sorted({tuple(sorted((f[i], f[(i + 1) % 4]))) for f in faces for i in range(4)})
+    inside = lambda f, u, v: [round(sum(w * at[i][k] for w, i in zip(((1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v), f)), 4) for k in range(3)]
+    wires = {}
+    for i, f in enumerate(faces):
+        kind = i % 6
+        new = []
+        if kind == 0:
+            new = [(f[0], f[2])]
+        elif kind == 1:
+            at.append(inside(f, 0.5, 0.5))
+            new = [(f[0], len(at) - 1), (f[1], len(at) - 1)]
+        elif kind == 2:
+            at += [inside(f, 0.3, 0.4), inside(f, 0.7, 0.6)]
+            new = [(len(at) - 2, len(at) - 1)]
+        elif kind == 3:
+            at += [inside(f, *p) for p in ((0.3, 0.3), (0.7, 0.35), (0.6, 0.7))]
+            k = len(at) - 3
+            new = [(k, k + 1), (k + 1, k + 2), (k + 2, k)]
+        elif kind == 4:
+            at += [inside(f, 0.4, 0.3), inside(f, 0.6, 0.7)]
+            new = [(f[0], len(at) - 2), (len(at) - 2, len(at) - 1), (len(at) - 1, f[2])]
+        wires[i] = [len(edges) + k for k in range(len(new))]
+        edges += new
+    index = {tuple(sorted(e)): i for i, e in enumerate(edges)}
+    m = {"positions": [x for p in at for x in p], "edges": [v for e in edges for v in e], "face_offsets": [4 * i for i in range(len(faces) + 1)], "corner_verts": [v for f in faces for v in f],
+         "corner_edges": [index[tuple(sorted((f[i], f[(i + 1) % 4])))] for f in faces for i in range(4)], "attributes": {}}
+    with open(path("./fixtures/scored.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(m, f, separators=(",", ":"))
+        f.write("\n")
+    return m, wires
+
+
+def welds(name, seed, count):
+    rng = random.Random(seed)
+    m, wires = sheets(rng)
+    with open(os.path.join(HERE, name + ".jsonl"), "w", encoding="utf-8", newline="\n") as f:
+        for i in range(count):
+            # Loose edges that do not touch a face are assigned in the order of memory addresses, so there is one such face at most.
+            alone = [k for k, w in wires.items() if k % 6 in (2, 3)]
+            faces = rng.sample([k for k, w in wires.items() if w and k not in alone], rng.randint(0, 5)) + rng.sample(alone, rng.randint(0, 1))
+            faces = faces or [rng.choice(alone)]
+            edges = sorted(e for k in faces for e in wires[k])
+            case = {"mesh": "./fixtures/scored.json", "select": {"edges": edges, "faces": sorted(faces)}, "attributes": ["UVMap"], "props": {}}
+            json.dump(case, f, separators=(",", ":"))
+            f.write("\n")
+
+
 def edges_apart(rng, case, size):
     """Not at vertices: with custom normals Blender opens many that are not selected too."""
     case["select"] = {k: some(rng, size[k]) if k == next(iter(case["select"])) else [] for k in case["select"]}
@@ -689,6 +801,10 @@ if __name__ == "__main__":
     make("relax", 71, 120, LINES, [E], rows(lambda rng: {"iterations": rng.randint(1, 6), "even_spacing": rng.random() < 0.5, "interpolation": rng.choice(("CUBIC", "LINEAR"))}), PLACE)
     make("space", 72, 120, LINES, [E], rows(lambda rng: {"factor": part(rng), "interpolation": rng.choice(("CUBIC", "LINEAR")), "lock": locked(rng)}), PLACE)
     make("fit", 73, 120, LINES, [E], rows(lambda rng: {"factor": part(rng), "method": rng.choice(("SPREAD", "SPREAD_EVENLY", "PROJECT")), "lock": locked(rng), "delete_strokes": rng.random() < 0.5}), PLACE)
+    make("order", 74, 140, [*MIXED, RODS], MODES, ordered)
+    make("path", 75, 200, [PATCH, MARKS, "fixture:grid", "fixture:uv_sphere", RODS, "fixture:suzanne"], [V, V, E], one_by_one)
+    make("laplace", 76, 80, [PATCH, MARKS, "fixture:grid", "fixture:uv_sphere", "fixture:torus", "fixture:suzanne"], [V, F, F], lambda rng, case, size: (case["select"].update({k: some(rng, size[k], 40) for k in list(case["select"])[:1]}), eased(rng))[1], PLACE)
+    welds("weld", 77, 60)
     with_layers("layer_add", 29, 90, new_layer)
     with_layers("layer_remove", 30, 80, nothing)
     with_layers("layer_convert", 31, 160, converted, edit=0)
