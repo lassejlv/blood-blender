@@ -198,6 +198,26 @@ tracks("select_circle", *[{**m, "view": VIEW, "props": {"x": x, "y": y, "radius"
 tracks("select_lasso", *[{**m, "view": VIEW, "props": {"path": p, "mode": mode}} for m in ({"clip": PARTS}, PLANE4) for p in LASSOS for mode in modes])
 clicks = [[0.24, 0.22], [0.2, 0.27], [0.8, 0.3], [0.31, 0.68], [0.36, 0.76], [0.2, 0.55], [0.45, 0.45], [0.02, 0.98], [0.73, 0.72], [0.505, 0.52]]
 tracks("select", *[{**m, "props": {"location": q, **how}} for m in ({"clip": PARTS, "active": "A", "frame": 5, "space": SEARCH}, {**PLANE4, "space": {"zoom_percentage": 200}}) for q in clicks for how in ({}, {"extend": True}, {"deselect_all": True})], {"clip": PARTS, "active": "D", "frame": 5, "props": {"location": [0.31, 0.68], "extend": True}})
+FLOOR = {"clip": {"file": SHOT}}
+tracks("detect_features", FLOOR, *[{"clip": picked("A"), "frame": f, "props": p} for f, p in ((1, {"min_distance": 20}), (4, {"min_distance": 0, "threshold": 20, "margin": 3}), (10, {"min_distance": 12, "threshold": 0.0001, "margin": 0}), (3, {"margin": 70}))])
+MODELS = ("Perspective", "Affine", "LocRotScale", "LocScale", "LocRot", "Loc")
+
+
+def floor(first=1, spots=((0.3, 0.35), (0.62, 0.6), (0.7, 0.3), (0.35, 0.72)), size=None, **props):
+    """Markers on the floor of shots/, all at one frame."""
+    more = size or {"pattern": [0.07, 0.09], "search": [0.2, 0.26]}
+    return {"file": SHOT, "tracks": {"T%d" % i: {"markers": [[first, x, y, 0, 1]], **more, "props": {**WHOLE, **props}} for i, (x, y) in enumerate(spots)}}
+
+
+ONCE, ALONG = {}, {"sequence": True}
+# Pictures are compared pixel by pixel, in steps that stop at a shift of 0.005 pixels.
+tracks("track_markers", *[{"clip": floor(motion_model=m), "props": how} for m in MODELS for how in (ONCE, ALONG)], *[{"clip": floor(10, motion_model=m), "frame": 10, "props": {**ALONG, "backwards": True}} for m in ("Loc", "Affine")],
+       *[{"clip": floor(**p), "props": ALONG} for p in ({"use_normalization": True}, {"use_brute": False}, {"use_normalization": True, "motion_model": "Affine", "use_brute": False}, {"pattern_match": "PREV_FRAME"}, {"correlation_min": 0.999}, {"use_red_channel": False, "use_blue_channel": False}, {"frames_limit": 3}, {"margin": 45})],
+       {"clip": floor(4), "frame": 4, "range": [1, 8], "props": ALONG}, {"clip": floor(), "props": ONCE, "steps": [["select", ["T1"]]]}, {"clip": floor(), "steps": [["clip.create_plane_track", {}], ["select", ["T0", "T1", "T2", "T3"]]], "props": ALONG},
+       {"clip": floor(lock=True), "props": ONCE}, {"clip": floor(spots=((0.05, 0.05), (0.97, 0.5))), "props": ALONG}, {"clip": floor(1), "props": {"backwards": True, "sequence": True}}, tolerance=(1e-5, 1e-5))
+MOVED = [[1, 0.3, 0.35, 0, 1], [2, 0.29, 0.35, 0, 0], [3, 0.27, 0.34, 0, 0], [4, 0.24, 0.35, 0, 0], [5, 0.24, 0.33, 0, 1]]
+tracks("refine_markers", *[{"clip": {"file": SHOT, "tracks": {"T": {"markers": MOVED, "pattern": [0.07, 0.09], "search": [0.2, 0.26], "props": {**WHOLE, **p}}}}, "frame": 4, "props": {"backwards": b}}
+                           for b in (False, True) for p in ({}, {"motion_model": "Affine"}, {"pattern_match": "PREV_FRAME"}, {"use_red_channel": False}, {"use_normalization": True, "use_brute": False})], tolerance=(1e-5, 1e-5))
 for turned, name in ((False, "stabilize_2d"), (True, "stabilize_2d_rotation")):
     index = "active_rotation_track_index" if turned else "active_track_index"
     tracks(name + "_add", {"clip": PARTS}, {"clip": picked("D", "E", "F")})

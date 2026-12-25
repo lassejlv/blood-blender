@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/space_clip/tracking_ops_track.cc, with tracking_auto.cc and tracking_region_tracker.cc
+// of source/blender/blenkernel/intern and libmv/autotrack/autotrack.cc.
+
+namespace tracking
+
+/// A marker in pixels of its picture, where the middle of a pixel is a whole number: `libmv_Marker`.
+@derive(Copy)
+priv struct Spotted { frame: i32, center: [f32; 2], patch: [[f32; 2]; 4], low: [f32; 2], high: [f32; 2], keyed: bool, reference: i32 }
+
+priv fn placed(q: math.Vec2, co: math.Vec2, size: [f32; 2]) -> [f32; 2] { [(q.x + co.x) * size[0] - 0.5, (q.y + co.y) * size[1] - 0.5] }
+
+/// `dna_marker_to_libmv_marker`
+priv fn spotted(t: core.TrackingTrack, m: core.TrackingMarker, size: [f32; 2], back: bool) -> Spotted {
+    Spotted {
+        frame: m.frame, center: [m.co.x * size[0] - 0.5, m.co.y * size[1] - 0.5],
+        patch: [placed(m.pattern_corners[0], m.co, size), placed(m.pattern_corners[1], m.co, size), placed(m.pattern_corners[2], m.co, size), placed(m.pattern_corners[3], m.co, size)],
+        low: placed(m.search_min, m.co, size), high: placed(m.search_max, m.co, size), keyed: m.is_keyed,
+        reference: if t.pattern_match == .Keyframe { if key_marker(t, m.frame, back) is .Some(k) { t.markers[k].frame } else { m.frame } } else if back { m.frame - 1 } else { m.frame },
+    }
+}
+
+/// `libmv_marker_to_dna_marker`
+priv fn Spotted.marker(s: Spotted, size: [f32; 2]) -> core.TrackingMarker {
+    let m = core.TrackingMarker { frame: s.frame, co: math.Vec2 { x: (s.center[0] + 0.5) / size[0], y: (s.center[1] + 0.5) / size[1] }, is_keyed: s.keyed }
+    for i in 0u64..4 { m.pattern_corners[i] = math.Vec2 { x: (s.patch[i][0] - s.center[0]) / size[0], y: (s.patch[i][1] - s.center[1]) / size[1] } }
+    m.search_min = math.Vec2 { x: (s.low[0] - s.center[0]) / size[0], y: (s.low[1] - s.center[1]) / size[1] }
+    m.search_max = math.Vec2 { x: (s.high[0] - s.center[0]) / size[0], y: (s.high[1] - s.center[1]) / size[1] }
+    m
+}
+
+/// `tracking_get_keyframed_marker`: the marker whose pattern is followed: the nearest that was set by hand, or the
+/// first of its run.
+fn key_marker(t: core.TrackingTrack, frame: i32, back: bool) -> Option<u64> {
+    let a = (mask.marker_index(t, frame) ?? return .None).to_i64()
+    let n = t.markers.len().to_i64()
+    let first: Option<u64> = .None
+    while a >= 0 && a < n {
+        let next = if back { a + 1 } else { a - 1 }
+        let m: view core.TrackingMarker = t.markers[a.to_u64()]
+        if !m.mute {
+            if first is .None && (next < 0 || next >= n || t.markers[next.to_u64()].mute) { first = .Some(a.to_u64()) }
+            if m.is_keyed { return .Some(a.to_u64()) }
+        }
+        a = next
+    }
+    first
+}
+
+/// `tracking_check_marker_margin`
+priv fn Spotted.fits(s: Spotted, margin: f32, size: [f32; 2]) -> bool {
+    let (low, high) = (s.patch[0], s.patch[0])
+    for p in s.patch { for k in 0u64..2 { low[k] = std.num.min(low[k], p[k]); high[k] = std.num.max(high[k], p[k]) } }
+    for k in 0u64..2 {
+        if s.center[k] < std.num.max(s.center[k] - low[k], margin) || s.center[k] > size[k] - std.num.max(high[k] - s.center[k], margin) { return false }
+    }
+    true
+}
+
+/// The part of a picture around a marker, without colors, as `accessor_get_ibuf` cuts it out.
+priv fn cut(f: Frame, s: Spotted, t: core.TrackingTrack) -> motion.Gray {
+    let (x0, y0) = (std.f32.ceil(s.low[0]).to_i64(), std.f32.ceil(s.low[1]).to_i64())
+    let (w, h) = (std.f32.ceil(s.high[0]).to_i64() - x0, std.f32.ceil(s.high[1]).to_i64() - y0)
+    let out = motion.Gray.filled(std.num.max(w, 0).to_u64(), std.num.max(h, 0).to_u64(), 0.0)
+    let gray = channels(t)
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x + x0, y + y0)
+            if px < 0 || py < 0 || px >= f.w.to_i64() || py >= f.h.to_i64() { continue }
+            let i = ((py * f.w.to_i64() + px) * 4).to_u64()
+            out.at[(y * w + x).to_u64()] = (gray[0] * f.rgba[i] + gray[1] * f.rgba[i + 1] + gray[2] * f.rgba[i + 2]) / gray[3]
+        }
+    }
+    out
+}
+
+/// How much each color counts, and what to divide by when some do not.
+priv fn channels(t: core.TrackingTrack) -> [f32; 4] {
+    let c = [if t.use_red_channel { 0.2126f32 } else { 0.0 }, if t.use_green_channel { 0.7152f32 } else { 0.0 }, if t.use_blue_channel { 0.0722f32 } else { 0.0 }]
+    [c[0], c[1], c[2], if t.use_red_channel && t.use_green_channel && t.use_blue_channel { 1.0 } else { c[0] + c[1] + c[2] }]
+}
+
+priv fn model_of(m: core.TrackMotionModel) -> motion.Model {
+    match m { .Perspective => .Homography, .Affine => .Affine, .LocRotScale => .RotationScale, .LocScale => .Scale, .LocRot => .Rotation, .Loc => .Translation }
+}
+
+priv fn options_of(t: core.TrackingTrack) -> motion.RegionOptions {
+    motion.RegionOptions { model: model_of(t.motion_model), correlation: t.correlation_min.to_f64(), brute: t.use_brute, normalize: t.use_normalization }
+}
+
+/// `MarkerToArrays`: a pattern measured from the corner of what `cut` gives.
+priv fn Spotted.pattern(s: Spotted) -> ([[f64; 2]; 4], [f64; 2]) {
+    let o = [std.f32.ceil(s.low[0]), std.f32.ceil(s.low[1])]
+    let q = [[0.0f64, 0.0]; 4]
+    for i in 0u64..4 { q[i] = [(s.patch[i][0] - o[0]).to_f64(), (s.patch[i][1] - o[1]).to_f64()] }
+    (q, [(s.center[0] - o[0]).to_f64(), (s.center[1] - o[1]).to_f64()])
+}
+
+/// `AutoTrack::TrackMarker`: looks for the pattern of `from` around `s`, a marker at the frame of `there`.
+priv fn follow_pattern(t: core.TrackingTrack, seen: [Spotted], from: Spotted, here: Frame, mut s: Spotted, there: Frame, back: bool) -> bool {
+    let known = predicted(seen, mut s, back)
+    let (a, center) = from.pattern()
+    let (b, middle) = s.pattern()
+    let o = [std.f32.ceil(s.low[0]).to_f64(), std.f32.ceil(s.low[1]).to_f64()]
+    let f = motion.track(motion.RegionOptions { eager: known, ..options_of(t) }, cut(here, from, t), .None, cut(there, s, t), a, center, motion.Found { corners: b, center: middle, ok: false })
+    let old = s.center
+    for i in 0u64..4 { s.patch[i] = [(f.corners[i][0] + o[0]).to_f32(), (f.corners[i][1] + o[1]).to_f32()] }
+    s.center = [(f.center[0] + o[0]).to_f32(), (f.center[1] + o[1]).to_f32()]
+    for k in 0u64..2 { let d = s.center[k] - old[k]; s.low[k] += d; s.high[k] += d }
+    s.keyed = false
+    f.ok
+}
+
+/// `PredictMarkerPosition`: moves a marker to where those before it in the direction of time lead.
+priv fn predicted(seen: [Spotted], mut s: Spotted, back: bool) -> bool {
+    let at = if back { seen.find_index({ q => q.frame > s.frame }) ?? seen.len() } else { seen.find_index({ q => q.frame >= s.frame }) ?? seen.len() }
+    let way: Vec<Spotted> = []
+    if back {
+        if seen.len() < at + 3 { return false }
+        let i = std.num.min(at + 20, seen.len() - 1) + 1
+        while i > at { i -= 1; way.push(seen[i]) }
+    } else {
+        if at < 3 { return false }
+        let i = if at > 21 { at - 21 } else { 0 }
+        while i < at { way.push(seen[i]); i += 1 }
+    }
+    let to = motion.predict([(q.frame, q.center) for q in way], s.frame)
+    let last = way[way.len() - 1]
+    let d = [to[0] - last.center[0], to[1] - last.center[1]]
+    s.center = to
+    for i in 0u64..4 { s.patch[i] = [last.patch[i][0] + d[0], last.patch[i][1] + d[1]] }
+    s.low = [last.low[0] + d[0], last.low[1] + d[1]]
+    s.high = [last.high[0] + d[0], last.high[1] + d[1]]
+    true
+}
+
+priv fn put_spotted(mut all: Vec<Spotted>, s: Spotted) {
+    let k = all.find_index({ q => q.frame >= s.frame }) ?? all.len()
+    if k < all.len() && all[k].frame == s.frame { all[k] = s } else if k == all.len() { all.push(s) } else { all.insert(k, s) ?? {} }
+}
+
+/// Pictures of a clip that were read, by frame of the clip.
+priv struct Pictures { clip: core.Ptr, shift: i32, held: Vec<(i32, Frame)> }
+
+/// The picture at a frame, kept with a few others. `keep` are frames that stay.
+priv fn Pictures.load(mut p: Pictures, c: ops.Context, frame: i32, keep: [i32]) -> Option<u64> fails { ops.Error } {
+    if p.held.find_index({ h => h.0 == frame }) is .Some(k) { return .Some(k) }
+    let .Some(f) = frame_of(c, p.clip, frame - p.shift)? else { return .None }
+    if p.held.len() > keep.len() + 2 { if p.held.find_index({ h => !keep.any({ k => k == h.0 }) }) is .Some(k) { let _ = p.held.remove(k) ?? (0, Frame { w: 0, h: 0, rgba: [], light: false }) } }
+    p.held.push((frame, f))
+    .Some(p.held.len() - 1)
+}
+
+/// One track on its way.
+priv struct Run { track: u64, seen: Vec<Spotted>, now: Spotted, on: bool }
+
+/// Track selected markers
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "clip.track_markers", name: "Track Markers")
+pub struct ClipTrackMarkers {
+    /// Do backwards tracking
+    backwards: bool = false,
+    /// Track marker during image sequence rather than single image
+    @core.Rna(name: "Track Sequence")
+    sequence: bool = false,
+}
+impl ops.Operator for ClipTrackMarkers {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_clip(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let s = space(c)
+        let start = clip_frame(c)
+        let clip = c.doc.main.movie_clips.at(s.clip)
+        let (shift, size) = (1 - clip.frame_start, [clip.size[0].to_f32(), clip.size[1].to_f32()])
+        let t = clip.tracking.clone()
+        let k = t.active_object_index.to_u64()
+        let o = t.objects[k].clone()
+        if !o.tracks.any({ x => s.selected(x) && !x.lock && !(mask.marker_index(x, start) is .Some(i) && x.markers[i].mute) }) { return .Cancelled }
+        let limit: i32 = 0
+        for x in mut o.tracks {
+            if !x.hide { if !s.show_marker_pattern { x.select_pattern = false }; if !s.show_marker_search { x.select_search = false } }
+            if !s.selected(x) || x.lock { continue }
+            let _ = ensure_marker(mut x, start)
+            if x.frames_limit > 0 { limit = if limit == 0 { x.frames_limit } else { std.num.min(limit, x.frames_limit) } }
+        }
+        let step = if p.backwards { -1 } else { 1 }
+        let scene = c.doc.active_scene()
+        let end = if p.sequence { (if p.backwards { scene.frame_start } else { scene.frame_end }) + shift } else { start + step }
+        if limit > 0 { end = if p.backwards { std.num.max(end, start - limit) } else { std.num.min(end, start + limit) } }
+        if (end - start) * step < 0 { return .Cancelled }
+
+        let runs: Vec<Run> = []
+        for i in 0..o.tracks.len() {
+            let x: view core.TrackingTrack = o.tracks[i]
+            if !track_on(x) || x.lock || x.hide { continue }
+            let m = mask.marker_index(x, start) ?? 0
+            if x.markers[m].mute { continue }
+            runs.push(Run { track: i, seen: [spotted(x, q, size, p.backwards) for q in x.markers if !q.mute], now: spotted(x, x.markers[m], size, p.backwards), on: true })
+        }
+        let keep: Vec<i32> = []
+        for r in runs { if o.tracks[r.track].pattern_match == .Keyframe && !keep.any({ f => f == r.now.reference }) { keep.push(r.now.reference) } }
+        // Asks for all files first: an operator starts over for each one that it has not got yet.
+        let ask = start
+        while ask != end { ask += step; if c.file_if_there(compositor.clip_path(clip, ask - shift))? is .None { break } }
+
+        let pictures = Pictures { clip: s.clip, shift, held: [] }
+        let at = start
+        while at != end && runs.any({ r => r.on }) {
+            for r in mut runs {
+                if !r.on { continue }
+                let x: view core.TrackingTrack = o.tracks[r.track]
+                r.on = false
+                if !r.now.fits(x.margin.to_f32(), size) { continue }
+                let next = Spotted { frame: at + step, reference: if x.pattern_match == .Keyframe { r.now.reference } else { at }, ..r.now }
+                let from = r.now
+                if x.pattern_match == .Keyframe { for q in r.seen { if q.frame == next.reference { from = q } } }
+                let ok = false
+                if pictures.load(c, from.frame, keep)? is .Some(_) && pictures.load(c, next.frame, keep)? is .Some(b) {
+                    let a = pictures.held.find_index({ h => h.0 == from.frame }) ?? b
+                    ok = follow_pattern(x, r.seen, from, pictures.held[a].1, mut next, pictures.held[b].1, p.backwards)
+                }
+                if ok { r.now = next; r.on = true; put_spotted(mut r.seen, next) } else { next = Spotted { frame: at + step, ..r.now } }
+                let m = next.marker(size)
+                m.mute = !ok
+                let y = x.to_owned()
+                let _ = put_marker(mut y, m)
+                put_disabled(mut y, m, p.backwards, false)
+                if at == start { if marker_at(y, start) is .Some(i) { let first = y.markers[i].clone(); put_disabled(mut y, first, !p.backwards, false) } }
+                o.tracks[r.track] = y
+            }
+            at += step
+        }
+        let followed = [o.tracks[r.track].name.clone() for r in runs]
+        for i in 0..o.plane_tracks.len() {
+            if !o.plane_tracks[i].use_auto_keying && o.plane_tracks[i].point_tracks.any({ n => followed.any({ f => f == n }) }) { follow_motion(mut o, i, start) }
+        }
+        let into = c.doc.main.movie_clips.edit(s.clip)
+        into[0].tracking.objects[k] = o
+        let scenes = c.doc.main.scenes.edit(c.doc.scene)
+        scenes[0].frame_current = at - shift
+        .Finished
+    }
+}
+
+/// `track_get_search_floatbuf`: the part of a picture around a marker, from whole pixels.
+priv fn cut_whole(f: Frame, m: core.TrackingMarker, t: core.TrackingTrack) -> Option<(motion.Gray, [f32; 2])> {
+    let size = [f.w.to_f32(), f.h.to_f32()]
+    let (x0, y0) = (((m.search_min.x + m.co.x) * size[0]).to_i64(), ((m.search_min.y + m.co.y) * size[1]).to_i64())
+    let (w, h) = (((m.search_max.x - m.search_min.x) * size[0]).to_i64(), ((m.search_max.y - m.search_min.y) * size[1]).to_i64())
+    if w <= 0 || h <= 0 { return .None }
+    let out = motion.Gray.filled(w.to_u64(), h.to_u64(), 0.0)
+    let some = channels(t)
+    let all = t.use_red_channel && t.use_green_channel && t.use_blue_channel && !t.use_grayscale_preview
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x + x0, y + y0)
+            if px < 0 || py < 0 || px >= f.w.to_i64() || py >= f.h.to_i64() { continue }
+            let i = ((py * f.w.to_i64() + px) * 4).to_u64()
+            let c = [f.rgba[i], f.rgba[i + 1], f.rgba[i + 2]]
+            if !f.light { for k in 0u64..3 { c[k] = std.f32.round(c[k] * 255.0) } }
+            if !all {
+                let g = (some[0] * c[0] + some[1] * c[1] + some[2] * c[2]) / some[3]
+                // Bytes stay bytes on the way.
+                if !f.light { g = std.f32.trunc(g) }
+                c = [g, g, g]
+            }
+            let g = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+            out.at[(y * w + x).to_u64()] = if f.light { g } else { g / 255.0 }
+        }
+    }
+    .Some((out, [x0.to_f32(), y0.to_f32()]))
+}
+
+/// `tracking_get_marker_coords_for_tracking`
+priv fn pattern_from(m: core.TrackingMarker, o: [f32; 2], size: [f32; 2]) -> ([[f64; 2]; 4], [f64; 2]) {
+    let q = [[0.0f64, 0.0]; 4]
+    for i in 0u64..4 {
+        q[i] = [((m.pattern_corners[i].x + m.co.x) * size[0] - o[0] - 0.5).to_f64(), ((m.pattern_corners[i].y + m.co.y) * size[1] - o[1] - 0.5).to_f64()]
+    }
+    (q, [((0.0 + m.co.x) * size[0] - o[0] - 0.5).to_f64(), ((0.0 + m.co.y) * size[1] - o[1] - 0.5).to_f64()])
+}
+
+/// `BKE_tracking_refine_marker`
+priv fn refine(c: ops.Context, clip: core.Ptr, shift: i32, mut t: core.TrackingTrack, k: u64, back: bool) fails { ops.Error } {
+    // The nearest marker on that side that is not disabled.
+    let near = k.to_i64() + (if back { 1 } else { -1 })
+    while near >= 0 && near < t.markers.len().to_i64() && t.markers[near.to_u64()].mute { near += if back { 1 } else { -1 } }
+    if near < 0 || near >= t.markers.len().to_i64() { return }
+    let i = near.to_u64()
+    if t.pattern_match == .Keyframe { i = key_marker(t, t.markers[i].frame, back) ?? return }
+    if i == k { return }
+    let m = t.markers[i].clone()
+    let at = m.frame
+    let .Some(here) = frame_of(c, clip, at - shift)? else { return }
+    let .Some(there) = frame_of(c, clip, t.markers[k].frame - shift)? else { return }
+    let size = [there.w.to_f32(), there.h.to_f32()]
+    let (.Some((a, o)), .Some((b, p))) = (cut_whole(here, m, t), cut_whole(there, t.markers[k], t)) else { return }
+    let (first, center) = pattern_from(m, o, size)
+    let (second, middle) = pattern_from(t.markers[k], p, size)
+    let f = motion.track(options_of(t), a, .None, b, first, center, motion.Found { corners: second, center: middle, ok: false })
+    if !f.ok { return }
+    let q = t.markers[k].clone()
+    let by = math.Vec2 { x: ((f.center[0] + 0.5).to_f32() + p[0]) / size[0] - q.co.x, y: ((f.center[1] + 0.5).to_f32() + p[1]) / size[1] - q.co.y }
+    for i in 0u64..4 {
+        let (x, y) = (((f.corners[i][0] + 0.5).to_f32() + p[0]) / size[0] - q.co.x, ((f.corners[i][1] + 0.5).to_f32() + p[1]) / size[1] - q.co.y)
+        q.pattern_corners[i] = math.Vec2 { x: x - by.x, y: y - by.y }
+    }
+    q.co = mask.add(q.co, by)
+    q.is_keyed = false
+    t.markers[k] = q
+}
+
+/// Refine selected markers positions by running the tracker from track's reference to current frame
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "clip.refine_markers", name: "Refine Markers")
+pub struct ClipRefineMarkers {
+    /// Do backwards tracking
+    backwards: bool = false,
+}
+impl ops.Operator for ClipRefineMarkers {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_clip(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let s = space(c)
+        let frame = clip_frame(c)
+        let clip = c.doc.main.movie_clips.at(s.clip)
+        let shift = 1 - clip.frame_start
+        let ob = clip.tracking.active_object_index.to_u64()
+        let o = clip.tracking.objects[ob].clone()
+        for x in mut o.tracks { if s.selected(x) { let k = mask.marker_index(x, frame) ?? 0; refine(c, s.clip, shift, mut x, k, p.backwards)? } }
+        let into = c.doc.main.movie_clips.edit(s.clip)
+        into[0].tracking.objects[ob] = o
+        .Finished
+    }
+}

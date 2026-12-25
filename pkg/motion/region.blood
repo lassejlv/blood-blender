@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports `TrackRegion` of intern/libmv/libmv/tracking/track_region.cc: finds a pattern of one picture in another.
+
+namespace motion
+
+@derive(Copy)
+pub struct RegionOptions {
+    model: Model = .Translation,
+    correlation: f64 = 0.0,
+    iterations: i32 = 50,
+    /// Whether to look everywhere first
+    brute: bool = true,
+    /// Whether a change of brightness counts for nothing
+    normalize: bool = false,
+    /// Whether to look nearby first, and everywhere only when that fails
+    eager: bool = false,
+}
+
+/// [[f64; 2]; 4] and centre of the pattern in the second picture.
+@derive(Copy)
+pub struct Found { corners: [[f64; 2]; 4], center: [f64; 2], ok: bool }
+
+@derive(Copy, Eq)
+priv enum End { Converged, NotConverged, OutOfBounds, NoPattern, Lost }
+
+/// A picture blurred, and its slopes.
+priv struct Slopes { v: Gray, x: Gray, y: Gray }
+
+/// `LinearInitAxis`
+@inline(always)
+priv fn axis(x: f32, n: u64) -> (u64, u64, f32) {
+    let i = x.to_i32()
+    if i < 0 { (0, 0, 1.0) } else if i > n.to_i32() - 2 { (n - 1, n - 1, 1.0) } else { (i.to_u64(), i.to_u64() + 1, (i + 1).to_f32() - x) }
+}
+
+/// `SampleLinear`
+@inline(always)
+pub fn Gray.sample(g: Gray, x: f64, y: f64) -> f32 {
+    let (y1, y2, dy) = axis(y.to_f32(), g.h)
+    let (x1, x2, dx) = axis(x.to_f32(), g.w)
+    let far = 1.0 - dx.to_f64()
+    let (a, b, c, d) = (g.at[y1 * g.w + x1], g.at[y1 * g.w + x2], g.at[y2 * g.w + x1], g.at[y2 * g.w + x2])
+    (dy.to_f64() * ((dx * a).to_f64() + far * b.to_f64()) + (1.0 - dy).to_f64() * ((dx * c).to_f64() + far * d.to_f64())).to_f32()
+}
+
+priv fn inside(g: Gray, q: [[f64; 2]; 4]) -> bool {
+    for p in q { if !(p[0] >= 0.0 && p[0] < g.w.to_f64() && p[1] >= 0.0 && p[1] < g.h.to_f64()) { return false } }
+    true
+}
+
+/// `PixelDifferenceCostFunctor`, with the `TerminationCheckingCallback`.
+priv struct Match {
+    warp: Warp, count: u64, normalize: bool, to: Slopes, from: [[f64; 2]; 4],
+    /// The places of the samples in the first picture, and what is there
+    at: Vec<[f32; 2]>, value: Vec<f32>, dx: Vec<f32>, dy: Vec<f32>, mask: Vec<f32>, mean: f64,
+    last: Option<[[f64; 2]; 4]> = .None,
+}
+
+impl Problem for Match {
+    fn errors(p: Self) -> u64 { p.at.len() }
+    fn evaluate(p: Self, x: [f64], slopes: bool) -> Option<Evaluated> {
+        let n = p.at.len()
+        let out = Evaluated { errors: Vec.filled(n, 0.0), slopes: Mat.zero(if slopes { n } else { 0 }, p.count) }
+        let (mean, turn) = (1.0f64, [0.0f64; 8])
+        if p.normalize {
+            mean = 0.0
+            let sum: f64 = 0.0
+            for i in 0..n {
+                let m = p.mask[i].to_f64()
+                if m == 0.0 { continue }
+                let from = [p.at[i][0].to_f64(), p.at[i][1].to_f64()]
+                let q = p.warp.forward(x, from)
+                mean += p.to.v.sample(q[0], q[1]).to_f64() * m
+                sum += m
+                if slopes {
+                    let d = p.warp.slopes(x, from)
+                    let (gx, gy) = (p.to.x.sample(q[0], q[1]).to_f64(), p.to.y.sample(q[0], q[1]).to_f64())
+                    for k in 0..p.count { turn[k] += (gx * d[k][0] + gy * d[k][1]) * m }
+                }
+            }
+            mean /= sum
+            for k in 0..p.count { turn[k] /= sum }
+        }
+        for i in 0..n {
+            let m = p.mask[i].to_f64()
+            if m == 0.0 { continue }
+            let from = [p.at[i][0].to_f64(), p.at[i][1].to_f64()]
+            let q = p.warp.forward(x, from)
+            let there = p.to.v.sample(q[0], q[1]).to_f64()
+            let here = p.value[i].to_f64()
+            out.errors[i] = (if p.normalize { here / p.mean - there / mean } else { here - there }) * m
+            if !slopes { continue }
+            // The slope is the mean of the slopes of both pictures: efficient second order minimization.
+            let d = p.warp.slopes(x, from)
+            let (ax, ay) = (p.dx[i].to_f64() * -0.5, p.dy[i].to_f64() * -0.5)
+            let (bx, by) = (p.to.x.sample(q[0], q[1]).to_f64() * 0.5, p.to.y.sample(q[0], q[1]).to_f64() * 0.5)
+            for k in 0..p.count {
+                let (a, b) = (ax * d[k][0] + ay * d[k][1], bx * d[k][0] + by * d[k][1])
+                out.slopes.at[k * n + i] = (if p.normalize { a / p.mean - (b - there / mean * turn[k]) / mean } else { a - b }) * m
+            }
+        }
+        .Some(out)
+    }
+    fn watch(mut p: Self, x: [f64]) -> Verdict {
+        let q = p.from
+        for i in 0u64..4 { q[i] = p.warp.forward(x, p.from[i]) }
+        if !inside(p.to.v, q) { return .Abort }
+        if p.last is .Some(old) {
+            let most: f64 = 0.0
+            for i in 0u64..4 { most = std.num.max(most, (q[i][0] - old[i][0]) * (q[i][0] - old[i][0]) + (q[i][1] - old[i][1]) * (q[i][1] - old[i][1])) }
+            if std.f64.sqrt(most) < 0.005 { return .Stop }
+        }
+        p.last = .Some(q)
+        .Continue
+    }
+}
+
+/// `PearsonProductMomentCorrelationCoefficient`
+priv fn Match.correlation(p: Match, x: [f64]) -> f64 {
+    let (sx, sy, sxx, syy, sxy, n) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..p.at.len() {
+        let m = p.mask[i].to_f64()
+        if m == 0.0 { continue }
+        let q = p.warp.forward(x, [p.at[i][0].to_f64(), p.at[i][1].to_f64()])
+        let (a, b) = (p.value[i].to_f64() * m, p.to.v.sample(q[0], q[1]).to_f64() * m)
+        sx += a; sy += b; sxx += a * a; syy += b * b; sxy += a * b; n += m
+    }
+    sx /= n; sy /= n; sxx /= n; syy /= n; sxy /= n
+    (sxy - sx * sy) / std.f64.sqrt((sxx - sx * sx) * (syy - sy * sy))
+}
+
+/// `PointInQuad`
+priv fn in_quad(q: [[f64; 2]; 4], p: [f64; 2]) -> bool {
+    for i in 0u64..4 {
+        let (a, b) = (q[i], q[(i + 1) % 4])
+        if !((p[0] - b[0]) * -(b[1] - a[1]) + (p[1] - b[1]) * (b[0] - a[0]) > 0.0) { return false }
+    }
+    true
+}
+
+/// `BruteTranslationOnlyInitialize`: the shift by whole pixels at which the pattern fits best.
+priv fn best_shift(o: RegionOptions, from: Gray, mask: Option<Gray>, to: Gray, a: [[f64; 2]; 4], b: [[f64; 2]; 4]) -> Option<[f64; 2]> {
+    let (low, high) = ([1.0e30f64, 1.0e30], [-1.0e30f64, -1.0e30])
+    for p in b { for k in 0u64..2 { low[k] = std.num.min(low[k], p[k]); high[k] = std.num.max(high[k], p[k]) } }
+    let (x0, y0) = (std.f64.floor(low[0]).to_i64(), std.f64.floor(low[1]).to_i64())
+    let (w, h) = ((std.f64.ceil(high[0]).to_i64() - x0).to_u64(), (std.f64.ceil(high[1]).to_i64() - y0).to_u64())
+    let (back, x) = Warp.between(o.model, b, a)
+    let (pattern, weight) = (Vec.filled(w * h, 0.0f32), Vec.filled(w * h, 0.0f32))
+    for r in 0..h {
+        for c in 0..w {
+            let p = back.forward(x, [(x0 + c.to_i64()).to_f64(), (y0 + r.to_i64()).to_f64()])
+            if !in_quad(a, p) { continue }
+            pattern[r * w + c] = from.sample(p[0], p[1])
+            weight[r * w + c] = if mask is .Some(m) { m.sample(p[0], p[1]) } else { 1.0 }
+        }
+    }
+    let sum: f32 = 0.0
+    if o.normalize {
+        let all: f32 = 0.0
+        for i in 0..weight.len() { sum += weight[i]; all += weight[i] * pattern[i] }
+        let f = sum / all
+        for i in 0..pattern.len() { pattern[i] *= f }
+    }
+    if to.h <= h || to.w <= w { return .None }
+    let best: Option<[f64; 2]> = .None
+    let least = std.f64.MAX
+    for r in 0..to.h - h {
+        for c in 0..to.w - w {
+            let f: f32 = 1.0
+            if o.normalize {
+                let all: f32 = 0.0
+                for i in 0..h { let (p, q) = (i * w, (r + i) * to.w + c); for j in 0..w { all += weight[p + j] * to.at[q + j] } }
+                f = sum / all
+            }
+            let sad: f32 = 0.0
+            for i in 0..h { let (p, q) = (i * w, (r + i) * to.w + c); for j in 0..w { sad += (weight[p + j] * (pattern[p + j] - to.at[q + j] * f)).abs() } }
+            if sad.to_f64() < least { least = sad.to_f64(); best = .Some([(c.to_i64() - x0).to_f64(), (r.to_i64() - y0).to_f64()]) }
+        }
+    }
+    best
+}
+
+priv fn slopes_of(g: Gray) -> Slopes { let (v, x, y) = g.slopes(0.9); Slopes { v, x, y } }
+
+priv fn far(p: [f64; 2], q: [f64; 2]) -> f64 { std.f64.sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1])) }
+
+/// `TemplatedTrackRegion`
+priv fn attempt(o: RegionOptions, from: Gray, mask: Option<Gray>, to: Gray, a: [[f64; 2]; 4], center: [f64; 2], guess: Found) -> (Found, End) {
+    let b = guess.corners
+    let out = guess
+    if !inside(from, a) || !inside(to, b) { return (out, .OutOfBounds) }
+    let (first, second) = (slopes_of(from), slopes_of(to))
+    if o.brute {
+        let .Some(by) = best_shift(o, first.v, mask, to, a, b) else { return (out, .NoPattern) }
+        for i in 0u64..4 { b[i] = [b[i][0] + by[0], b[i][1] + by[1]] }
+        out.corners = b
+        out.center = [out.center[0] + by[0], out.center[1] + by[1]]
+    }
+    let (warp, start) = Warp.between(o.model, a, b)
+    // `PickSampling`: about one sample for each pixel.
+    let w = std.num.max(far(a[1], a[0]), far(a[3], a[2])).to_u64()
+    let h = std.num.max(far(a[3], a[0]), far(a[1], a[2])).to_u64()
+    let grid = homography_linear([[0.0, 0.0], [w.to_f64(), 0.0], [w.to_f64(), h.to_f64()], [0.0, h.to_f64()]], [p for p in a])
+    let m = Match { warp, count: start.len(), normalize: o.normalize, to: second, from: a, at: [], value: [], dx: [], dy: [], mask: [], mean: 0.0 }
+    let n: f64 = 0.0
+    for r in 0..h {
+        for c in 0..w {
+            let p = grid.carry([c.to_f64(), r.to_f64()])
+            let k: f32 = if mask is .Some(g) { g.sample(p[0], p[1]) } else { 1.0 }
+            let v = first.v.sample(p[0], p[1])
+            m.at.push([p[0].to_f32(), p[1].to_f32()])
+            m.value.push(v)
+            m.dx.push(first.x.sample(p[0], p[1]))
+            m.dy.push(first.y.sample(p[0], p[1]))
+            m.mask.push(k)
+            m.mean += v.to_f64() * k.to_f64()
+            n += k.to_f64()
+        }
+    }
+    m.mean /= n
+    let found = minimize(mut m, start, Limits { iterations: o.iterations, function: 1.0e-16, parameter: 1.0e-16 })
+    for i in 0u64..4 { out.corners[i] = warp.forward(found.x, a[i]) }
+    out.center = warp.forward(found.x, center)
+    if found.ending is .Aborted | .Failed { return (out, .Lost) }
+    if o.correlation > 0.0 && m.correlation(found.x) < o.correlation { return (out, .Lost) }
+    (out, if found.ending == .OutOfSteps { .NotConverged } else { .Converged })
+}
+
+/// `TrackRegion`: where the pattern with corners `a` around `center` is in the second picture. `guess` is where to
+/// start. Both are in pixels, and a pixel is at the place of its middle.
+pub fn track(o: RegionOptions, from: Gray, mask: Option<Gray>, to: Gray, a: [[f64; 2]; 4], center: [f64; 2], guess: Found) -> Found {
+    if o.eager {
+        let (first, end) = attempt(RegionOptions { brute: false, ..o }, from, mask, to, a, center, guess)
+        if end is .Converged | .OutOfBounds | .NoPattern { return Found { ok: end == .Converged, ..first } }
+    }
+    let (out, end) = attempt(o, from, mask, to, a, center, guess)
+    Found { ok: end is .Converged | .NotConverged, ..out }
+}
