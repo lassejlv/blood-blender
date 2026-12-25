@@ -603,6 +603,26 @@ TIES = {"sphere_project": (34,)}
 CRASHES = {"paste": (14,)}
 
 
+# Cases of another file again, with an image of several tiles on show.
+TILED = {"pack_islands_tiled": ("pack_islands", "udim_source", ("CLOSEST_UDIM", "ACTIVE_UDIM")), "arrange_islands_tiled": ("arrange_islands", "initial_position", ("ACTIVE_UDIM",))}
+
+
+def make_tiled(name):
+    source, prop, values = TILED[name]
+    rng = random.Random(name)
+    with open(os.path.join(HERE, source + ".jsonl")) as f:
+        cases = [json.loads(line) for line in f]
+    cases = [c for c in cases if "suzanne" not in json.dumps(c["mesh"])][:24]
+    for case in cases:
+        case["props"][prop] = rng.choice(values)
+        numbers = sorted(rng.sample(range(1002, 1035), rng.randint(1, 12)))
+        case.setdefault("space", {}).pop("image", None)
+        case["space"].update(udims=numbers, active=rng.randint(0, len(numbers)))
+    with open(os.path.join(HERE, name + ".jsonl"), "w") as f:
+        f.writelines(json.dumps(case, separators=(",", ":")) + "\n" for case in cases)
+    print(name, len(cases))
+
+
 def make(name):
     count, props, need = SETS[name]
     rng = random.Random(name)
@@ -648,5 +668,5 @@ if __name__ == "__main__":
     names = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     if not names:
         make_meshes()
-    for n in names or SETS:
-        make(n)
+    for n in names or (*SETS, *TILED):
+        make_tiled(n) if n in TILED else make(n)

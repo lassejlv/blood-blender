@@ -10,7 +10,8 @@ A case has a mesh with a UV map and the props of the operator, and also:
     valid    whether those count while the two selections are in sync
     pins (corners), seams, sharp (edges), active_face, history ([[kind, index], ..]), materials, matrix
     others   more objects in edit mode, each with all of the above but rules and mode
-    space    cursor, pivot, tiles, grid, image ([width, height]), view (left, right, bottom, top)
+    space    cursor, pivot, tiles, grid, image ([width, height]), udims
+            (the tiles after 1001 of an image with tiles) and the place of the active one, view (left, right, bottom, top)
     copy     what the UV editor has selected when uv.copy runs, before uv.paste runs on the rest
     region   the custom region: left, bottom, right, top
     images   material name: [width, height] of the image its texture node shows
@@ -161,6 +162,11 @@ def set_space(case):
     s, region = bpy.context.space_data, bpy.context.region
     spec = case.get("space", {})
     s.image = make_image(spec["image"]) if "image" in spec else None
+    if "udims" in spec:
+        s.image = bpy.data.images.new("shown", 64, 64, tiled=True)
+        for number in spec["udims"]:
+            s.image.tiles.new(number)
+        s.image.tiles.active_index = spec["active"]
     s.cursor_location = spec.get("cursor", (0, 0))
     s.pivot_point = spec.get("pivot", "BOUNDING_BOX_CENTER")
     s.uv_editor.tile_grid_shape = spec.get("tiles", (1, 1))

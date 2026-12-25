@@ -55,6 +55,31 @@ SETS = {
 
 def subject(rng, case, small=1):
     case["pixels"] = {"size": [rng.choice((small, 2, 3, 17, 64, 130)), rng.choice((small, 2, 5, 31, 64, 90))], "float": rng.random() < 0.4}
+    if rng.random() < 0.3:
+        tiled(rng, case)
+
+
+def tiled(rng, case):
+    n = rng.randint(1, 3)
+    case["pixels"].update(tiles=[x for number in sorted(rng.sample(range(1002, 1025), n)) for x in (number, rng.randint(1, 90), rng.randint(1, 90))],
+                          active=rng.randint(0, n))
+
+
+def tile(rng, case):
+    subject(rng, case)
+    tiled(rng, case)
+    return {"width": rng.randint(1, 150), "height": rng.randint(1, 150), "color": [r(rng.random()) for _ in range(4)], "alpha": rng.random() < 0.6,
+            "generated_type": rng.choice(("BLANK", "UV_GRID", "COLOR_GRID")), "float": rng.random() < 0.4}
+
+
+def tile_add(rng, case):
+    props = tile(rng, case)
+    return {**props, "number": rng.randint(1002, 1025), "count": rng.choice((1, 1, 2, 5)), "label": rng.choice(("", "Arm")), "fill": True}
+
+
+def tile_remove(rng, case):
+    tile(rng, case)
+    return {}
 
 
 def new(rng, case):
@@ -64,7 +89,7 @@ def new(rng, case):
     size = rng.choice(((1, 1), (7, 40), (300, 200), (511, 130), (1000, 256), (4700, 60), (128, 4700)))
     color = [r(rng.uniform(0, 1.2)) for _ in range(4)]
     return {"name": rng.choice(("Untitled", "Skin")), "width": size[0], "height": size[1], "color": color,
-            "alpha": rng.random() < 0.6, "generated_type": kind, "float": rng.random() < 0.4}
+            "alpha": rng.random() < 0.6, "generated_type": kind, "float": rng.random() < 0.4, "tiled": rng.random() < 0.3}
 
 
 def flip(rng, case):
@@ -85,7 +110,7 @@ def invert(rng, case):
 def resize(rng, case):
     subject(rng, case)
     x, y = case["pixels"]["size"]
-    return {"size": rng.choice(([x, y], [x * 2, y * 3], [max(x // 2, 1), max(y // 2, 1)], [rng.randint(1, 200), rng.randint(1, 200)], [x, rng.randint(1, 99)]))}
+    return {"all_udims": rng.random() < 0.5, "size": rng.choice(([x, y], [x * 2, y * 3], [max(x // 2, 1), max(y // 2, 1)], [rng.randint(1, 200), rng.randint(1, 200)], [x, rng.randint(1, 99)]))}
 
 
 def rendered(rng, case):
@@ -107,7 +132,7 @@ def region(rng, case):
     return {"xmin": a[0], "xmax": a[1], "ymin": b[0], "ymax": b[1], "wait_for_input": False}
 
 
-OTHERS = {"new": new, "flip": flip, "rotate_orthogonal": turn, "invert": invert, "resize": resize,
+OTHERS = {"new": new, "flip": flip, "rotate_orthogonal": turn, "invert": invert, "resize": resize, "tile_add": tile_add, "tile_remove": tile_remove, "tile_fill": tile,
           "cycle_render_slot": lambda rng, case: {**rendered(rng, case), "reverse": rng.random() < 0.5}, "clear_render_slot": rendered,
           "add_render_slot": rendered, "remove_render_slot": rendered, "render_border": region, "clear_render_border": rendered}
 

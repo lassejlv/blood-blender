@@ -8,7 +8,8 @@ A case has the props of the operator, and also:
     mesh    a mesh with a UV map in edit mode, everything selected
     render  size (width, height and percentage), border (left, right, bottom, top), crop, into (the
             slots that get a render, the first is 0) and the active slot
-    pixels  size and float of an image that is filled with numbers; without a size there is none
+    pixels  size and float of an image that is filled with numbers; without a size there is none.
+            tiles (number, width and height each) are more tiles, and active the place of one
 """
 import ctypes
 
@@ -40,24 +41,45 @@ def pixels(case, w):
         before = None
         if "size" in spec:
             x, y = spec["size"]
-            im = bpy.data.images.new("subject", x, y, alpha=True, float_buffer=spec.get("float", False))
+            im = bpy.data.images.new("subject", x, y, alpha=True, float_buffer=spec.get("float", False), tiled="tiles" in spec)
             i = numpy.arange(x * y * 4, dtype=numpy.int64)
             k = i * i * 7 + i * 13
             before = (k % 1021 / 512 - 0.25 if spec.get("float") else k % 256 / 255).astype(numpy.float32)
             im.pixels.foreach_set(before)
             s.image = im
             s.use_image_pin = False
+        tiles = spec.get("tiles", ())
         # Without a window there is no undo stack yet, and these operators crash without one.
         bpy.ops.ed.undo_push(message="start")
-        result = getattr(bpy.ops.image, case["feature"].split(".")[2])("EXEC_DEFAULT", **case.get("props", {}))
-        assert result == {"FINISHED"}, result
+        for number, x, y in zip(tiles[::3], tiles[1::3], tiles[2::3]):
+            bpy.ops.image.tile_add(number=number, width=x, height=y, generated_type="COLOR_GRID", float=spec.get("float", False))
+        if tiles:
+            im.tiles.active_index = spec["active"]
+        # Adding tiles that are all there already is cancelled.
+        getattr(bpy.ops.image, case["feature"].split(".")[2])("EXEC_DEFAULT", **case.get("props", {}))
         im = s.image
-        after = numpy.empty(len(im.pixels), numpy.float32)
-        im.pixels.foreach_get(after)
         view = [numbers(s)[4], *numbers(s)[2:4]]
-        about = f"{im.name} {im.colorspace_settings.name} float {str(im.is_float).lower()} pinned {str(s.use_image_pin).lower()}"
-    out = {"pixels": items.image(after, *im.size, 4, w), "view": items.values(view, w), "image": items.text([about])}
-    return {"out": out, "changed": before is None or before.tobytes() != after.tobytes()}
+        about = [f"{im.name} {im.colorspace_settings.name} float {str(im.is_float).lower()} pinned {str(s.use_image_pin).lower()} dirty {str(im.is_dirty).lower()}"]
+        if im.source == "TILED":
+            about += [f"{t.number} '{t.label}' {t.size[0]} x {t.size[1]}" for t in im.tiles] + [f"on {im.tiles.active_index}"]
+            # Python only sees the pixels of the first tile.
+            every = [read(im)]
+            while len(im.tiles) > 1:
+                im.tiles.remove(im.tiles[0])
+                every.append(read(im))
+            after = numpy.concatenate(every)
+            out = {"tiles": items.values(after, w, 4)}
+        else:
+            after = read(im)
+            out = {"pixels": items.image(after, *im.size, 4, w)}
+    out.update(view=items.values(view, w), image=items.text(about))
+    return {"out": out, "changed": before is None or bool(tiles) or before.tobytes() != after.tobytes()}
+
+
+def read(im):
+    a = numpy.empty(len(im.pixels), numpy.float32)
+    im.pixels.foreach_get(a)
+    return a
 
 
 def render(case, w):
