@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Writes shapes.json and parity.json: python3 pkg/hair/parity.py"""
 import json
+import math
 import os
 import random
 
@@ -339,6 +340,102 @@ MISSES = [("bezier", PICKS[0]), ("bezier", PICKS[3]), ("loops", PICKS[0])]
 by_mouse("select_linked_pick", [{"objects": [o], "view": v, "stroke": p, "props": {"deselect": d}} for o, v, d in (
     (picked("lawn", 60, 0.3), "front", False), (picked("mixed", 61, 0.5), "side", True), (picked("bezier", 62, 0.3), "deep", False), (whole("mixed", 63), "side", False),
     (plain("loops"), "front", True)) for p in PICKS if (o["shape"], p) not in MISSES], area="curves", mode="EDIT")
+
+
+def line(kind, count, seed, noise=0.0):
+    """A drawn line, as Draw takes it."""
+    r = random.Random(seed)
+    out = []
+    for i in range(count):
+        t = i / (count - 1)
+        if kind == "wave":
+            p = [3 * t - 1.5, math.sin(6 * t), 0.4 * math.cos(9 * t)]
+        elif kind == "ring":
+            p = [math.cos(6.2 * t), 0.7 * math.sin(6.2 * t), 0.2 * math.sin(12.4 * t)]
+        elif kind == "zigzag":
+            p = [2 * t, abs((4 * t) % 2 - 1), 0.3 * t]
+        else:
+            p = [t * 2, 0, 0]
+        out.append({"mouse": [round(100 * p[0]), round(100 * p[1])], "location": [round(x + r.uniform(-noise, noise), 5) for x in p],
+                    "pressure": round(0.3 + 0.7 * abs(math.sin(5 * t)), 4)})
+    return out
+
+
+# After a line that is not closed, Blender leaves "cyclic" of the new curve as the memory was, so these curves are without it.
+SHAPES["arcs"] = shape([3, 4], ["BEZIER"] * 2)
+LINES = [line("wave", 40, 1), line("wave", 70, 2, 0.03), line("ring", 50, 3), line("ring", 33, 4, 0.02), line("zigzag", 61, 5), line("zigzag", 50, 6, 0.01),
+         line("straight", 12, 7), line("wave", 2, 8), line("wave", 3, 9), line("wave", 5, 10)]
+PRESSED = {"use_pressure_radius": True, "radius_min": 0.02, "radius_max": 0.3}
+WAYS = [{}, {"use_cyclic": False}, {"use_cyclic": False, "fit_method": "SPLIT"}, {"fit_method": "SPLIT", "corner_angle": 3.1415927}, {"use_cyclic": False, "corner_angle": 0.6}, {"bezier_as_nurbs": True},
+        {"bezier_as_nurbs": True, "use_cyclic": False}]
+def shut(way, stroke, name):
+    return name if way.get("use_cyclic", True) and len(stroke) > 2 else "arcs"
+
+
+DRAWN = [{"objects": [o], "props": {"error_threshold": e, "stroke": s, **w}, "paint": q} for i, s in enumerate(LINES) for j, w in enumerate(WAYS)
+         for o, q in [((plain(shut(w, s, "bezier")), whole("hair", 70, matrix=MOVED), picked(shut(w, s, "mixed"), 71))[(i + j) % 3], (PRESSED, {})[(i + j // 2) % 2])] for e in ((0.02, 0.1) if len(s) > 12 else (0.05,))
+         if len(s) > 2 or "fit_method" in w]  # For a line of two points, Refit reads memory that was never set.
+POLYS = [{"objects": [o], "props": {"stroke": s, **w}, "paint": {"curve_type": "POLY", **q}} for o in (plain("hair"), picked("mixed", 72, matrix=MOVED)) for s in LINES[1:4:2] for w in ({}, {"use_cyclic": False, "is_curve_2d": True}) for q in ({}, PRESSED)]
+CHECKS.append({"name": "draw", "feature": "op.curves.draw", "driver": "./oracle.py:run", "tolerance": {"abs": 2e-5, "rel": 2e-5}, "case": {"shapes": "./shapes.json", "forget_unused": True}, "cases": DRAWN + POLYS})
+CURL = drag(*[(round(-120 + 6 * i), round(70 * math.sin(i / 6))) for i in range(40)])
+LOOP = drag(*[(round(90 * math.cos(i / 6)), round(70 * math.sin(i / 6))) for i in range(38)])
+by_mouse("draw", [{"objects": [o], "view": v, "stroke": s, "cursor": [0.3, -0.2, 0.5], "paint": {"depth_mode": "CURSOR", **q}} for o, v, s, q in (
+    (plain("arcs"), "front", CURL, {}), (plain("hair", matrix=MOVED), "deep", CURL, {"radius_taper_start": 0.3, "radius_taper_end": 0.2, "radius_max": 0.4}), (plain("hair"), "side", LOOP, {"error_threshold": 3}),
+    (plain("hair", matrix=MOVED), "side", LOOP, {"curve_type": "POLY"}), (plain("arcs"), "deep", CURL, {"fit_method": "SPLIT", "use_corners_detect": False}))], area="curves", mode="EDIT")
+CHECKS[-1]["name"] = "draw_by_mouse"
+PEN = {"extrude_point": True, "move_segment": True, "select_point": True, "move_point": True, "extrude_handle": "VECTOR"}
+SOFT = {**PEN, "extrude_handle": "AUTO", "size": 0.2}
+ONLY = {"extrude_point": True, "extrude_handle": "VECTOR"}
+KNIFE = {"insert_point": True, "delete_point": True}
+
+
+def on(shape, i, view, matrix=None):
+    """Where a point of a shape is in a view, from the lower left corner."""
+    with open(os.path.join(HERE, "views.json")) as f:
+        v = json.load(f)[view]
+    p = SHAPES[shape]["positions"][i] + [1]
+    for m in filter(None, (matrix, v["view"], v["window"])):
+        p = [sum(m[r * 4 + k] * p[k] for k in range(4)) for r in range(4)]
+    return [round(v["width"] / 2 * (1 + p[0] / p[3])), round(v["height"] / 2 * (1 + p[1] / p[3]))]
+
+
+def pull(at, *steps):
+    return [at] + [[at[0] + x, at[1] + y] for x, y in steps]
+
+
+def between(a, b):
+    return [round((x + y) / 2) for x, y in zip(a, b)]
+
+
+def one(shape, i, **more):
+    """A shape with one point selected, and no handles."""
+    n = sum(SHAPES[shape]["sizes"])
+    a = {".selection": ["POINT", "BOOLEAN", [k == i for k in range(n)]]}
+    if "BEZIER" in SHAPES[shape]["types"]:
+        a.update({name: ["POINT", "BOOLEAN", [False] * n] for name in (".selection_handle_left", ".selection_handle_right")})
+    return {"name": "Hair", "shape": shape, "attributes": a, **more}
+
+
+FAR = [[30, 30], [400, 500]]
+PENS = []
+for view in ("front", "side", "deep"):
+    for at in FAR:
+        for props in (PEN, SOFT, ONLY):
+            PENS.append({"objects": [one("arcs", 2)], "view": view, "stroke": pull(at, (10, 5), (40, 25)), "props": props})
+        PENS.append({"objects": [one("hair", 4, matrix=MOVED)], "view": view, "stroke": pull(at, (30, -10)), "props": PEN})
+    for shape, i in (("bezier", 6), ("mixed", 8), ("arcs", 4), ("hair", 9)):
+        for props, steps in ((PEN, [(8, 3), (30, 20)]), (SOFT, []), (KNIFE, []), (ONLY, [(25, -30)])):
+            PENS.append({"objects": [one(shape, i)], "view": view, "stroke": pull(on(shape, i, view), *steps), "props": props})
+        edge = between(on(shape, i, view), on(shape, i + 1, view))
+        for props, steps in ((PEN, [(5, 5), (20, 35)]), (KNIFE, [])):
+            PENS.append({"objects": [picked(shape, 80 + i, 0.2)], "view": view, "stroke": pull(edge, *steps), "props": props})
+    PENS.append({"objects": [one("arcs", 0, matrix=MOVED)], "view": view, "stroke": pull(on("arcs", 2, view, MOVED), (12, 40)), "props": PEN})
+    PENS.append({"objects": [one("arcs", 0), one("hair", 4, name="Other", matrix=MOVED)], "view": view, "stroke": pull(FAR[1], (12, 40)), "props": PEN})
+for keys in (["LEFT_CTRL"], ["LEFT_ALT"], ["LEFT_SHIFT"]):
+    PENS.append({"objects": [one("arcs", 2)], "view": "side", "stroke": pull(FAR[1], (12, 5), (40, 30)), "props": PEN, "keys": keys})
+    PENS.append({"objects": [one("arcs", 4)], "view": "deep", "stroke": pull(on("arcs", 4, "deep"), (12, 5), (40, 30)), "props": PEN, "keys": keys})
+by_mouse("pen", PENS, area="curves", mode="EDIT")
+CHECKS[-1]["case"]["forget_unused"] = True
 merged = {}
 for c in CHECKS:
     key = json.dumps({k: v for k, v in c.items() if k != "cases"})

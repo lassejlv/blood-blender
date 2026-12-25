@@ -10,6 +10,7 @@ A case holds what oracle.py says, and:
     before   operators that run first, with their properties
     random   the number that Blender gets where it asks for a random one, see fixed_random.c. The port gets seed, which is
              what Blender makes of it: the first number of a Mersenne Twister.
+    keys     keys that are held from the moment the button is down, for the pen
     toggle   "SMOOTH" or "INVERT" for a stroke with Shift or Ctrl held
 "python3 pkg/hair/window.py" writes views.json.
 """
@@ -110,12 +111,35 @@ def the_brush(context, case):
     return brush
 
 
+def catcher(run):
+    """An operator that waits for the button to go down and calls run then. Blender gives an operator that Python starts the
+    event that came last, and the pen wants that to be the button. A simulated button does not reach the key maps."""
+    import bpy
+
+    class HAIR_OT_catch(bpy.types.Operator):
+        bl_idname = "hair.catch"
+        bl_label = "Catch"
+
+        def invoke(self, context, event):
+            context.window_manager.modal_handler_add(self)
+            return {"RUNNING_MODAL"}
+
+        def modal(self, context, event):
+            if event.type == "LEFTMOUSE" and event.value == "PRESS":
+                run()
+                return {"FINISHED"}
+            return {"RUNNING_MODAL"}
+
+    bpy.utils.register_class(HAIR_OT_catch)
+
+
 def paint(case):
     """What happens in the window. Each yield lets Blender handle its events."""
     import bpy
     import items
     import oracle
     context = bpy.context
+    feature = case["feature"]
     for ob in list(bpy.data.objects):
         bpy.data.objects.remove(ob)
     at = look(context, case["view"])
@@ -126,22 +150,28 @@ def paint(case):
             oracle.add_mesh(spec)
         obs = [oracle.add(spec, shapes) for spec in case["objects"]]
         context.view_layer.objects.active = obs[0]
-        obs[0].select_set(True)
+        for ob in obs if case["mode"] == "EDIT" else obs[:1]:
+            ob.select_set(True)
         bpy.ops.object.mode_set(mode=case["mode"])
         for op, props in case.get("before", ()):
             module, name = op.split(".")
             getattr(getattr(bpy.ops, module), name)(**props)
+    pen = feature == "op.curves.pen"
+    if pen:
+        catcher(lambda: bpy.ops.curves.pen("INVOKE_DEFAULT", **case["props"]))
     yield
     yield
     with open(case["views"]) as f:
         want = json.load(f)[case["view"]]
     if matrices(at["region"], at["area"].spaces.active.region_3d) != want:
         raise RuntimeError("the view is not that of views.json")
-    feature = case["feature"]
+    context.scene.cursor.location = case.get("cursor", (0, 0, 0))
+    for key, value in case.get("paint", {}).items():
+        setattr(context.scene.tool_settings.curve_paint_settings, key, value)
     if case["mode"] == "SCULPT_CURVES":
         brush = the_brush(context, case)
     yield
-    before = oracle.everything(oracle.Plain())
+    before = oracle.everything(oracle.Plain(), case.get("forget_unused"))
     places = [(at["region"].x + x, at["region"].y + y) for x, y in case["stroke"]]
     mouse = lambda kind, value, p: context.window.event_simulate(type=kind, value=value, x=p[0], y=p[1])
     mouse("MOUSEMOVE", "NOTHING", places[0])
@@ -149,7 +179,9 @@ def paint(case):
     yield
     with context.temp_override(**at):
         painting = feature.startswith("brush.") or feature.endswith("brush_stroke")
-        if not painting:
+        if pen:
+            answer = bpy.ops.hair.catch("INVOKE_DEFAULT")
+        elif not painting:
             module, name = feature[3:].split(".")
             answer = getattr(getattr(bpy.ops, module), name)("INVOKE_DEFAULT", **case.get("props", {}))
         toggle = case.get("toggle")
@@ -158,17 +190,24 @@ def paint(case):
     if not answer & {"RUNNING_MODAL", "FINISHED"}:
         raise RuntimeError("the operator answered %s" % sorted(answer))
     yield
+    drawing = pen or feature == "op.curves.draw"
+    if drawing:
+        mouse("LEFTMOUSE", "PRESS", places[0])
+        yield
+    for key in case.get("keys", ()):
+        mouse(key, "PRESS", places[0])
+        yield
     for p in places[1:]:
         mouse("MOUSEMOVE", "NOTHING", p)
         yield
     if "RUNNING_MODAL" in answer:
-        if not painting:
+        if not painting and not drawing:
             mouse("LEFTMOUSE", "PRESS", places[-1])
             yield
         mouse("LEFTMOUSE", "RELEASE", places[-1])
     yield
     yield
-    out = oracle.everything(oracle.Plain())
+    out = oracle.everything(oracle.Plain(), case.get("forget_unused"))
     changed = out != before
     if feature.endswith("min_distance_edit"):
         distance = brush.curves_sculpt_settings.minimum_distance
