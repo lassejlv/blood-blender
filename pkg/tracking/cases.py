@@ -8,6 +8,8 @@ import random
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHOT = "./shots/floor_0001.png"
+# The same frames as a movie: see movies.py.
+FILM = "./movies/floor.mkv"
 VIEW = [-0.25, 1.25, -0.2, 1.2]
 ALL = dict(select_left_handle=True, select_control_point=True, select_right_handle=True)
 
@@ -203,7 +205,7 @@ tracks("select", *[{**m, "props": {"location": q, **how}} for m in ({"clip": PAR
 FLOOR = {"clip": {"file": SHOT}}
 DRAWN = [[[0.1, 0.1], [0.9, 0.15], [0.6, 0.5], [0.8, 0.9], [0.2, 0.7]]], [[[0.55, 0.05], [0.95, 0.05], [0.95, 0.6]], [[0.0, 0.5], [0.4, 0.5], [0.2, 1.0]]]
 SKETCHED = [{"file": SHOT, "annotation": {"layers": [[DRAWN[0]], [DRAWN[1], DRAWN[0]], [DRAWN[1]]], "active": k}} for k in (0, 1, 2, -1)] + [{"file": SHOT}, {"file": SHOT, "annotation": {"layers": [[]], "active": 0}}]
-tracks("detect_features", FLOOR, *[{"clip": picked("A"), "frame": f, "props": p} for f, p in ((1, {"min_distance": 20}), (4, {"min_distance": 0, "threshold": 20, "margin": 3}), (10, {"min_distance": 12, "threshold": 0.0001, "margin": 0}), (3, {"margin": 70}))], *each("placement", ("INSIDE_GPENCIL", "OUTSIDE_GPENCIL"), *[{"clip": c, "props": {"min_distance": 15, "threshold": 0.01}} for c in SKETCHED]))
+tracks("detect_features", FLOOR, *[{"clip": {"file": f}, "frame": k} for f, k in ((FILM, 1), (FILM, 7), (FILM, 11), ("./movies/floor_deep.mkv", 4), ("./movies/floor_alpha.mov", 10))], *[{"clip": picked("A"), "frame": f, "props": p} for f, p in ((1, {"min_distance": 20}), (4, {"min_distance": 0, "threshold": 20, "margin": 3}), (10, {"min_distance": 12, "threshold": 0.0001, "margin": 0}), (3, {"margin": 70}))], *each("placement", ("INSIDE_GPENCIL", "OUTSIDE_GPENCIL"), *[{"clip": c, "props": {"min_distance": 15, "threshold": 0.01}} for c in SKETCHED]))
 MODELS = ("Perspective", "Affine", "LocRotScale", "LocScale", "LocRot", "Loc")
 
 
@@ -218,7 +220,8 @@ ONCE, ALONG = {}, {"sequence": True}
 tracks("track_markers", *[{"clip": floor(motion_model=m), "props": how} for m in MODELS for how in (ONCE, ALONG)], *[{"clip": floor(10, motion_model=m), "frame": 10, "props": {**ALONG, "backwards": True}} for m in ("Loc", "Affine")],
        *[{"clip": floor(**p), "props": ALONG} for p in ({"use_normalization": True}, {"use_brute": False}, {"use_normalization": True, "motion_model": "Affine", "use_brute": False}, {"pattern_match": "PREV_FRAME"}, {"correlation_min": 0.999}, {"use_red_channel": False, "use_blue_channel": False}, {"frames_limit": 3}, {"margin": 45})],
        {"clip": floor(4), "frame": 4, "range": [1, 8], "props": ALONG}, {"clip": floor(), "props": ONCE, "steps": [["select", ["T1"]]]}, {"clip": floor(), "steps": [["clip.create_plane_track", {}], ["select", ["T0", "T1", "T2", "T3"]]], "props": ALONG},
-       {"clip": floor(lock=True), "props": ONCE}, {"clip": floor(spots=((0.05, 0.05), (0.97, 0.5))), "props": ALONG}, {"clip": floor(1), "props": {"backwards": True, "sequence": True}}, tolerance=(1e-5, 1e-5))
+       {"clip": floor(lock=True), "props": ONCE}, {"clip": floor(spots=((0.05, 0.05), (0.97, 0.5))), "props": ALONG}, {"clip": floor(1), "props": {"backwards": True, "sequence": True}},
+       *[{"clip": {**floor(at), "file": f}, "frame": at, "props": {**ALONG, "backwards": back}} for f, at, back in ((FILM, 1, False), (FILM, 10, True), (FILM, 4, False), ("./movies/floor_deep.mkv", 1, False))], tolerance=(1e-5, 1e-5))
 MOVED = [[1, 0.3, 0.35, 0, 1], [2, 0.29, 0.35, 0, 0], [3, 0.27, 0.34, 0, 0], [4, 0.24, 0.35, 0, 0], [5, 0.24, 0.33, 0, 1]]
 tracks("refine_markers", *[{"clip": {"file": SHOT, "tracks": {"T": {"markers": MOVED, "pattern": [0.07, 0.09], "search": [0.2, 0.26], "props": {**WHOLE, **p}}}}, "frame": 4, "props": {"backwards": b}}
                            for b in (False, True) for p in ({}, {"motion_model": "Affine"}, {"pattern_match": "PREV_FRAME"}, {"use_red_channel": False}, {"use_normalization": True, "use_brute": False})], tolerance=(1e-5, 1e-5))
@@ -342,8 +345,8 @@ tracks("track_settings_as_default", {"clip": clip(D=OWN), "active": "D"}, {"clip
 tracks("track_settings_to_track", {"clip": picked("A", "B", "C", D=OWN), "active": "D", "frame": 5}, {"clip": clip(A=on("anchor"), B=on("search"), C={**OWN, **WHOLE}, E={"hide": True, **WHOLE}), "active": "C", "frame": 7, "steps": [["area", ["C", 7, [[-0.2, -0.1], [0.2, -0.05], [0.25, 0.1], [-0.1, 0.2]], [-0.3, -0.3], [0.3, 0.4]]]]},
        {"clip": picked("A", "B", "D", D=OWN), "steps": [["clip.copy_tracks", {}], ["clip.tracking_object_new", {}], ["clip.paste_tracks", {}]], "active": "D"})
 FILES = "./../image_check/files/"
-tracks("open", *[{"clip": clip(), "open": q} for q in (SHOT, "./shots/floor_0004.png", "./shots/floor_0010.png", FILES + "png_rgb_8.png", FILES + "jpeg_bw_8.jpg", FILES + "open_exr_rgb_32.exr", FILES + "layers_parts.exr")])
-tracks("reload", {"clip": clip()}, {"clip": {**clip(), "frame_start": 21}})
+tracks("open", *[{"clip": clip(), "open": q} for q in (SHOT, "./shots/floor_0004.png", "./shots/floor_0010.png", FILES + "png_rgb_8.png", FILES + "jpeg_bw_8.jpg", FILES + "open_exr_rgb_32.exr", FILES + "layers_parts.exr", FILM, "./movies/floor_deep.mkv", "./movies/floor.mp4", "./movies/floor_alpha.mov")])
+tracks("reload", {"clip": clip()}, {"clip": {**clip(), "frame_start": 21}}, {"clip": {**clip(), "file": FILM}})
 
 # What a plane shows. Nothing of it when a corner is outside the picture.
 LIGHT = {**clip(), "file": FILES + "open_exr_rgba_16.exr"}

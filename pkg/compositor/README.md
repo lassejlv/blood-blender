@@ -36,3 +36,8 @@ Then name it in `nodes/run.blood`, in both lists. Value nodes, which other trees
 ## Checks
 
 `tools/parity/parity --from pkg/compositor` compares every node with Blender. The pictures come from a File Output node, so they keep the size and place each output has. The tolerance is 0 unless the check says otherwise. `pkg/compositor_check` is the port's side.
+
+Two checks need a word:
+
+- **Keying Screen.** Blender cuts the samples of a marker's pattern to bytes. Where one falls on a whole number, the last bit of a rounding decides which byte it is, so at some places Blender's own answer jumps: by 4.5e-4 at the markers of the first six cases on the frames of `pkg/tracking/shots`, when they move by 1e-7 of the picture. The cases on those frames, and on the same frames as a movie, therefore use markers where Blender moves by less than 1.7e-6. They were picked from 12 random sets by Blender alone.
+- **Movies of 10 bits.** Blender's libswscale rounds on its way from whole numbers to floats, by up to 27/65535 on the film here. sRGB is at most 2.27 times as steep as that in light, which makes 0.00094, so the tolerance is 0.001.
