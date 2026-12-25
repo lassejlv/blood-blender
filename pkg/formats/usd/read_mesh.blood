@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/source/blender/io/usd/intern/usd_reader_mesh.cc and usd_mesh_utils.cc.
+
+namespace formats.usd
+
+const LARGEST: u64 = 2_147_483_647
+
+fn Load.mesh(mut l: Load, node: u64, at: u64, prim: u64) {
+    let m = l.mesh_at(prim, 0.0, l.out.meshes[at].name)
+    let times: Vec<f64> = []
+    if l.o.animation && l.s.is_animated(prim, "points") { times = l.s.all_times(prim, ["points"]) }
+    // A cache moves points. Where their number changes too, the first shape stays.
+    for t in times {
+        let p = l.s.vectors(prim, "points", t)
+        if p.len() != m.positions.len() {
+            l.warn("${l.s.prims[prim].path} changes its number of points, which is not read")
+            m.cache.clear()
+            break
+        }
+        m.cache.push(formats.Sample { frame: t.to_f32(), positions: move p })
+    }
+    if l.o.materials { l.assign_materials(mut m, prim) }
+    if l.o.validate && m.validate() { l.warn("${l.s.prims[prim].path} was repaired") }
+    if l.o.subdivision && l.s.word(prim, "subdivisionScheme", 0.0, "catmullClark") == "catmullClark" {
+        m.subdivision = .Some(formats.Subdivision { levels: 1, render_levels: 2, keep_corners: l.s.word(prim, "interpolateBoundary", 0.0, "edgeAndCorner") == "edgeAndCorner",
+            uv: match l.s.word(prim, "faceVaryingLinearInterpolation", 0.0, "cornersPlus1") { "all" => .None, "cornersOnly" => .Corners, "cornersPlus1" => .Junctions, "cornersPlus2" => .Concave, "boundaries" => .Boundaries, "none" => .All, _ => .Boundaries } })
+    }
+    if l.o.shape_keys { l.shape_keys(mut m, at, prim) }
+    if l.o.skeletons { l.vertex_groups(mut m, prim) }
+    l.out.meshes[at] = move m
+}
+
+/// The mesh of a prim at a time, without its materials.
+fn Load.mesh_at(mut l: Load, prim: u64, time: f64, name: str) -> formats.Mesh {
+    let path = l.s.prims[prim].path.clone()
+    let m = formats.Mesh.new(name)
+    m.positions = l.s.vectors(prim, "points", time)
+    let indices = l.s.ints(prim, "faceVertexIndices", time)
+    let counts = l.s.ints(prim, "faceVertexCounts", time)
+    if m.positions.len() > LARGEST || indices.len() > LARGEST || counts.len() > LARGEST {
+        l.warn("$path is too large to read")
+        m.positions = []
+        return m
+    }
+    let left = l.s.word(prim, "orientation", time, "rightHanded") == "leftHanded"
+    l.vertex_creases(mut m, prim, time)
+    if !read_faces(mut m, indices, counts, left) {
+        l.warn("$path has faces that are not valid; they are repaired and the rest of its data is lost")
+        return m
+    }
+    l.edge_creases(mut m, prim, time)
+    l.normals(mut m, prim, time, left)
+    let speed = l.s.vectors(prim, "velocities", time)
+    if speed.len() == m.positions.len() && !speed.is_empty() { put_column(mut m, "velocity", .Point, .Vec3(move speed)) }
+    l.mesh_columns(mut m, prim, time, left)
+    m
+}
+
+/// Fills in the faces and says whether all were good. Bad ones are gone afterwards.
+priv fn read_faces(mut m: formats.Mesh, indices: [i32], counts: [i32], left: bool) -> bool {
+    if counts.is_empty() { return true }
+    let points = m.positions.len()
+    let good = true
+    let offsets: Vec<u32> = Vec.with_capacity(counts.len() + 1)
+    let corners: Vec<u32> = Vec.with_capacity(indices.len())
+    let at: u64 = 0
+    offsets.push(0)
+    for n in counts {
+        if n < 3 || n.to_u64() > indices.len() - at {
+            good = false
+            continue
+        }
+        let size = n.to_u64()
+        for k in 0..size {
+            let v = indices[if left { at + size - 1 - k } else { at + k }]
+            let ok = v >= 0 && v.to_u64() < points
+            if !ok { good = false }
+            corners.push(if ok { v.to_u32() } else { 0 })
+        }
+        at += size
+        offsets.push(at.to_u32())
+    }
+    // A face that visits a point twice is no face either.
+    let seen: Vec<u32> = Vec.filled(points, 0)
+    if good {
+        for f in 0..offsets.len() - 1 {
+            for c in offsets[f].to_u64()..offsets[f + 1].to_u64() {
+                let v = corners[c].to_u64()
+                if seen[v] == f.to_u32() + 1 { good = false }
+                seen[v] = f.to_u32() + 1
+            }
+        }
+    }
+    if corners.len() != indices.len() { good = false }
+    m.corner_verts = move corners
+    if offsets.len() > 1 { m.face_offsets = move offsets }
+    if !good { let _ = m.validate() }
+    m.calc_edges()
+    good
+}
+
+priv fn put_column(mut m: formats.Mesh, name: str, domain: formats.Domain, move values: formats.Column) {
+    if m.attribute(name) is .Some(i) {
+        m.attributes[i].domain = domain
+        m.attributes[i].values = move values
+    } else { m.attributes.push(formats.Attribute { name: name.clone(), domain, values: move values }) }
+}
+
+/// `sharpness_to_crease`.
+fn Load.crease(l: Load, sharp: f32) -> f32 {
+    let x = if l.old_creases { sharp } else { (std.f32.max(sharp, 0.0) * 0.1).sqrt() }
+    std.f32.clamp(x, 0.0, 1.0)
+}
+
+fn Load.vertex_creases(mut l: Load, mut m: formats.Mesh, prim: u64, time: f64) {
+    let points = l.s.ints(prim, "cornerIndices", time)
+    let sharp = l.s.floats(prim, "cornerSharpnesses", time)
+    if points.is_empty() || sharp.is_empty() { return }
+    if points.len() > m.positions.len() || points.len() != sharp.len() {
+        l.warn("${l.s.prims[prim].path} has vertex creases that do not fit")
+        return
+    }
+    let out: Vec<f32> = Vec.filled(m.positions.len(), 0.0)
+    for i in 0..points.len() { if points[i] >= 0 && points[i].to_u64() < out.len() { out[points[i].to_u64()] = l.crease(sharp[i]) } }
+    put_column(mut m, "crease_vert", .Point, .Float(move out))
+}
+
+fn Load.edge_creases(mut l: Load, mut m: formats.Mesh, prim: u64, time: f64) {
+    let lengths = l.s.ints(prim, "creaseLengths", time)
+    let points = l.s.ints(prim, "creaseIndices", time)
+    let sharp = l.s.floats(prim, "creaseSharpnesses", time)
+    if lengths.is_empty() || points.is_empty() || sharp.is_empty() { return }
+    if lengths.len() != sharp.len() {
+        l.warn("${l.s.prims[prim].path} has edge creases that do not fit")
+        return
+    }
+    let edges: std.Map<u64, u32> = std.Map.with_capacity(m.edges.len())
+    for i in 0..m.edges.len() { edges.insert(edge_key(m.edges[i][0], m.edges[i][1]), i.to_u32()) }
+    let out: Vec<f32> = Vec.filled(m.edges.len(), 0.0)
+    let at: u64 = 0
+    for i in 0..lengths.len() {
+        if lengths[i] < 2 || lengths[i].to_u64() > points.len() - at {
+            l.warn("${l.s.prims[prim].path} has edge creases that do not fit")
+            break
+        }
+        let n = lengths[i].to_u64()
+        for k in at..at + n - 1 {
+            if points[k] < 0 || points[k + 1] < 0 { continue }
+            if edges.lookup(edge_key(points[k].to_u32(), points[k + 1].to_u32())) is .Some(e) { out[e.to_u64()] = l.crease(sharp[i]) }
+        }
+        at += n
+    }
+    put_column(mut m, "crease_edge", .Edge, .Float(move out))
+}
+
+priv fn edge_key(a: u32, b: u32) -> u64 { std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64() }
+
+fn Load.normals(mut l: Load, mut m: formats.Mesh, prim: u64, time: f64, left: bool) {
+    let list: Vec<math.Vec3> = []
+    let how = ""
+    if l.s.attribute(prim, "primvars:normals") is .Some(_) {
+        how = l.s.interpolation(prim, "primvars:normals", "constant")
+        if l.s.flattened(prim, "primvars:normals", time) is .Some(x) { if x.1.width() == 3 { list = triples(.Number { kind: x.1, array: true, data: x.0.clone() }) } }
+    } else {
+        how = l.s.interpolation(prim, "normals", "vertex")
+        list = l.s.vectors(prim, "normals", time)
+    }
+    if list.is_empty() || m.corner_verts.is_empty() { return }
+    let need = match how { "faceVarying" => m.corner_verts.len(), "uniform" => m.face_count(), "vertex" | "varying" => m.positions.len(), _ => return }
+    if list.len() != need {
+        l.warn("${l.s.prims[prim].path} has ${list.len()} normals where it needs $need")
+        return
+    }
+    let out: Vec<math.Vec3> = Vec.with_capacity(m.corner_verts.len())
+    for f in 0..m.face_count() {
+        let from = m.face_offsets[f].to_u64()
+        let to = m.face_offsets[f + 1].to_u64()
+        for c in from..to {
+            let i = match how { "faceVarying" => if left { from + to - 1 - c } else { c }, "uniform" => f, _ => m.corner_verts[c].to_u64() }
+            out.push(formats.unit_v3(list[i]))
+        }
+    }
+    // A corner without a normal keeps the one that follows from the faces.
+    if out.any({ n => n.x == 0.0 && n.y == 0.0 && n.z == 0.0 }) {
+        let own = m.normals()
+        for i in 0..out.len() { if out[i].x == 0.0 && out[i].y == 0.0 && out[i].z == 0.0 { out[i] = own[i] } }
+    }
+    m.corner_normals = move out
+}
+
+/// UV maps, colours and the rest of the primvars.
+fn Load.mesh_columns(mut l: Load, mut m: formats.Mesh, prim: u64, time: f64, left: bool) {
+    if m.corner_verts.is_empty() { return }
+    let uv = ""
+    let color = ""
+    for p in l.s.primvars(prim) {
+        if !p.kind.ends_with("[]") || p.name == "velocity" || p.name == "normals" || p.kind == "string[]" || p.kind == "quatd[]" || p.kind == "quath[]" { continue }
+        let cell = cell_of(p.kind)
+        let on_corners = p.interpolation == "vertex" || p.interpolation == "varying" || p.interpolation == "faceVarying"
+        if cell == .Some(Cell.Color) {
+            if !l.o.colors { continue }
+            if color.is_empty() || p.name == "displayColor" { color = p.name.clone() }
+            l.mesh_column(mut m, prim, p, time, left)
+        } else if cell == .Some(Cell.Vec2) && on_corners {
+            if !l.o.uvs { continue }
+            if uv.is_empty() || p.name == "st" { uv = p.name.clone() }
+            l.uv_column(mut m, prim, p, time, left)
+        } else if l.o.attributes { l.mesh_column(mut m, prim, p, time, left) }
+    }
+    if !color.is_empty() && m.attribute(color) is .Some(_) { m.active_color = move color }
+    if !uv.is_empty() && m.attribute(uv) is .Some(_) { m.active_uv = move uv }
+}
+
+fn Load.uv_column(mut l: Load, mut m: formats.Mesh, prim: u64, p: Primvar, time: f64, left: bool) {
+    let .Some(c) = l.s.column(prim, p, .Vec2, time) else { return }
+    let .Vec2(list) = c else { return }
+    let need = if p.interpolation == "faceVarying" { m.corner_verts.len() } else { m.positions.len() }
+    if list.len() != need {
+        l.warn("${l.s.prims[prim].path} has ${list.len()} values in the UV map ${p.name} where it needs $need")
+        return
+    }
+    let values: formats.Column = if p.interpolation == "faceVarying" { spread(m, .Vec2(list.clone()), .Corner, left) } else { spread(m, .Vec2(list.clone()), .Point, false) }
+    put_column(mut m, p.name, .Corner, move values)
+}
+
+/// Values of points, faces or corners as values of corners.
+priv fn spread(m: formats.Mesh, c: formats.Column, from: formats.Domain, left: bool) -> formats.Column {
+    let pick: Vec<u32> = Vec.with_capacity(m.corner_verts.len())
+    for f in 0..m.face_count() {
+        let a = m.face_offsets[f]
+        let b = m.face_offsets[f + 1]
+        for k in a..b { pick.push(match from { .Point => m.corner_verts[k.to_u64()], .Face => f.to_u32(), _ => if left { a + b - 1 - k } else { k } }) }
+    }
+    formats.gather_column(c, pick)
+}
+
+/// Any other primvar, as `read_generic_mesh_primvar`.
+fn Load.mesh_column(mut l: Load, mut m: formats.Mesh, prim: u64, p: Primvar, time: f64, left: bool) {
+    let .Some(cell) = cell_of(p.kind) else {
+        l.warn("${l.s.prims[prim].path} has a primvar ${p.name} of type ${p.kind}, which is not read")
+        return
+    }
+    let domain: formats.Domain = match p.interpolation {
+        "faceVarying" => .Corner,
+        "vertex" | "varying" | "constant" => .Point,
+        "uniform" | "face" => .Face,
+        _ => return,
+    }
+    let need = match domain { .Corner => m.corner_verts.len(), .Face => m.face_count(), _ => m.positions.len() }
+    let .Some(c) = l.s.column(prim, p, cell, time) else {
+        if cell == .Matrix { l.warn("${l.s.prims[prim].path} has a primvar ${p.name} of matrices, which is not read") }
+        return
+    }
+    if p.name == "displayColor" && (p.interpolation == "constant" || p.interpolation == "uniform") {
+        // The viewport of Blender cannot show the colours of faces, so they go to the corners.
+        let values = if p.interpolation == "constant" { filled(c, m.corner_verts.len()) } else {
+            let list = resized(c, m.face_count(), formats.Column.Color([math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }]))
+            spread(m, list, .Face, false)
+        }
+        put_column(mut m, p.name, .Corner, move values)
+        return
+    }
+    if p.interpolation == "constant" {
+        put_column(mut m, p.name, domain, filled(c, need))
+        return
+    }
+    if domain == .Corner && left { put_column(mut m, p.name, domain, spread(m, resized(c, need, zero_of(c)), .Corner, true)) }
+    else { put_column(mut m, p.name, domain, if c.len() == need || domain == .Corner { resized(c, need, zero_of(c)) } else { filled(zero_of(c), need) }) }
+}
+
+/// The first value, many times.
+pub fn filled(c: formats.Column, count: u64) -> formats.Column {
+    let pick: Vec<u32> = Vec.filled(count, 0)
+    formats.gather_column(c, pick)
+}
+
+/// Cuts a column, or lengthens it with the first value of another.
+pub fn resized(c: formats.Column, count: u64, rest: formats.Column) -> formats.Column {
+    if c.len() == count { return c.clone() }
+    match (c, rest) {
+        (.Float(a), .Float(b)) => .Float(fitted(a, count, b[0])),
+        (.Vec2(a), .Vec2(b)) => .Vec2(fitted(a, count, b[0])),
+        (.Vec3(a), .Vec3(b)) => .Vec3(fitted(a, count, b[0])),
+        (.Color(a), .Color(b)) => .Color(fitted(a, count, b[0])),
+        (.Quat(a), .Quat(b)) => .Quat(fitted(a, count, b[0])),
+        (.Int(a), .Int(b)) => .Int(fitted(a, count, b[0])),
+        (.Int8(a), .Int8(b)) => .Int8(fitted(a, count, b[0])),
+        (.Bool(a), .Bool(b)) => .Bool(fitted(a, count, b[0])),
+        _ => filled(rest, count),
+    }
+}
+
+priv fn fitted<T: std.Clone>(a: [T], count: u64, rest: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(count)
+    for i in 0..count { out.push(if i < a.len() { a[i].clone() } else { rest.clone() }) }
+    out
+}
+
+/// One value of the column's kind that says nothing.
+pub fn zero_of(c: formats.Column) -> formats.Column {
+    match c {
+        .Vec2(_) => .Vec2([math.Vec2 { x: 0.0, y: 0.0 }]),
+        .Vec3(_) => .Vec3([math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }]),
+        .Color(_) => .Color([math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }]),
+        .ByteColor(_) => .ByteColor([0]),
+        .Quat(_) => .Quat([math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }]),
+        .Int(_) => .Int([0]),
+        .Int8(_) => .Int8([0]),
+        .Int2(_) => .Int2([0, 0]),
+        .Bool(_) => .Bool([false]),
+        .Float(_) => .Float([0.0]),
+    }
+}
+
+/// Material slots from the subsets of the faces, or the material of the whole mesh.
+fn Load.assign_materials(mut l: Load, mut m: formats.Mesh, prim: u64) {
+    let slots: Vec<u64> = []
+    let index: Vec<u32> = []
+    for c in l.children(prim, true) {
+        if l.s.prims[c].kind != "GeomSubset" { continue }
+        let .Some(p) = l.bound_material(c) else { continue }
+        if l.s.word(c, "elementType", 0.0, "face") != "face" {
+            l.warn("${l.s.prims[c].path} is no set of faces, so its material is not used")
+            continue
+        }
+        let slot = slots.len()
+        for i in 0..slots.len() { if slots[i] == p { slot = i } }
+        if slot == slots.len() { slots.push(p) }
+        if index.is_empty() { index = Vec.filled(m.face_count(), 0) }
+        if index.is_empty() { continue }
+        let bad = false
+        for i in l.s.ints(c, "indices", 0.0) {
+            let k = std.num.clamp(i.to_i64(), 0, index.len().to_i64() - 1)
+            if k != i.to_i64() { bad = true }
+            index[k.to_u64()] = slot.to_u32()
+        }
+        if bad { l.warn("${l.s.prims[c].path} names faces that are not there") }
+    }
+    if slots.is_empty() { if l.bound_material(prim) is .Some(p) { slots.push(p) } }
+    if slots.len() > 32_767 { return }
+    for p in slots { m.materials.push(l.material(p)) }
+    if index.any({ i => i != 0 }) { m.material_index = move index }
+}

@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Follows LZ4 1.9.2 as OpenUSD 26.08 carries it (pxr/base/tf/pxrLZ4/lz4.cpp) and the framing of
+// pxr/base/tf/fastCompression.cpp. Compression makes the same choices, so the bytes are the same.
+
+namespace formats.usd
+
+const LARGEST_CHUNK: u64 = 0x7e00_0000
+const NO_MATCH: u64 = 0xffff_ffff_ffff_ffff
+
+/// Unpacks what `pack` wrote. Answers nothing when the bytes are damaged or hold more than `most`.
+pub fn unpack(d: [u8], most: u64) -> Option<Vec<u8>> {
+    if d.is_empty() { return .None }
+    let chunks = d[0].to_u64()
+    // A byte of LZ4 stands for 255 at the most, so the input bounds what is set aside.
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(most, d.len() * 255 + 64))
+    if chunks == 0 {
+        if !unpack_block(d[1..], most, mut out) { return .None }
+        return .Some(move out)
+    }
+    let at: u64 = 1
+    for _ in 0..chunks {
+        if d.len() - at < 4 { return .None }
+        let size = std.bytes.load_u32_le(d, at).to_u64()
+        at += 4
+        if size > d.len() - at { return .None }
+        if !unpack_block(d[at..at + size], most, mut out) { return .None }
+        at += size
+    }
+    .Some(move out)
+}
+
+/// One block, added to `out`, which may not grow beyond `most`. Matches do not reach into the block
+/// before.
+priv fn unpack_block(d: [u8], most: u64, mut out: Vec<u8>) -> bool {
+    let start = out.len()
+    let room = std.num.min(most - start, d.len() * 255 + 64)
+    let good = false
+    let _ = out.write_spare_u8(room) { mut w => good = unpack_into(d, mut w) }
+    good
+}
+
+priv fn unpack_into(d: [u8], mut w: std.bytes.SpareWriter) -> bool {
+    let n = d.len()
+    let at: u64 = 0
+    while at < n {
+        let token = d[at]
+        at += 1
+        let run = (token >> 4).to_u64()
+        if run == 15 {
+            loop {
+                if at >= n { return false }
+                let b = d[at]
+                at += 1
+                run += b.to_u64()
+                if b != 255 { break }
+            }
+        }
+        if run > n - at || run > w.remaining() { return false }
+        w.push_bytes(d[at..at + run])
+        at += run
+        // The last sequence has no match.
+        if at == n { return true }
+        if n - at < 2 { return false }
+        let back = d[at].to_u64() | d[at + 1].to_u64() << 8
+        at += 2
+        let size = (token & 15).to_u64()
+        if size == 15 {
+            loop {
+                if at >= n { return false }
+                let b = d[at]
+                at += 1
+                size += b.to_u64()
+                if b != 255 { break }
+            }
+        }
+        size += 4
+        if back == 0 || back > w.written_len() || size > w.remaining() { return false }
+        w.copy_within(back, size)
+    }
+    // A block without a last run of literals is cut short.
+    false
+}
+
+/// Packs bytes as `TfFastCompression::CompressToBuffer` and adds them to `out`.
+pub fn pack(d: [u8], mut out: Vec<u8>) {
+    if d.len() <= LARGEST_CHUNK {
+        out.push_byte(0)
+        pack_block(d, mut out)
+        return
+    }
+    out.push_byte(((d.len() + LARGEST_CHUNK - 1) / LARGEST_CHUNK).to_u8())
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.num.min(at + LARGEST_CHUNK, d.len())
+        let head = out.len()
+        out.push_u32_le(0)
+        pack_block(d[at..end], mut out)
+        out.put_u32_le(head, (out.len() - head - 4).to_u32())
+        at = end
+    }
+}
+
+@inline(always)
+priv fn hash_at(d: [u8], at: u64, small: bool) -> u64 {
+    if small { return (std.bytes.load_u32_le(d, at).wrapping_mul(2_654_435_761) >> 19).to_u64() }
+    (std.bytes.load_u64_le(d, at) << 24).wrapping_mul(889_523_592_379) >> 52
+}
+
+@inline
+priv fn put_length(mut out: Vec<u8>, rest: u64) {
+    let n = rest
+    while n >= 255 {
+        out.push_byte(255)
+        n -= 255
+    }
+    out.push_byte(n.to_u8())
+}
+
+/// Bytes that are the same from `a` and from `b` on, up to `end` for b.
+@inline
+priv fn same_from(d: [u8], a: u64, b: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    while b + n + 8 <= end {
+        let x = std.bytes.load_u64_le(d, a + n) ^ std.bytes.load_u64_le(d, b + n)
+        if x != 0 { return n + (x.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while b + n < end && d[a + n] == d[b + n] { n += 1 }
+    n
+}
+
+/// `LZ4_compress_default`: positions below 64K hash four bytes into 8192 slots, larger inputs hash
+/// five bytes into 4096.
+priv fn pack_block(d: [u8], mut out: Vec<u8>) {
+    let n = d.len()
+    let small = n < 65_547
+    let anchor: u64 = 0
+    if n >= 13 {
+        let slots: Vec<u32> = Vec.filled(if small { 8192 } else { 4096 }, 0)
+        // One past the last position a match may start from.
+        let limit = n - 11
+        let match_end = n - 5
+        let ip: u64 = 1
+        let forward = hash_at(d, 1, small)
+        loop {
+            let found = NO_MATCH
+            let ahead = ip
+            let step: u64 = 1
+            let tries: u64 = 64
+            loop {
+                let h = forward
+                let now = ahead
+                let seen = slots[h].to_u64()
+                ip = now
+                ahead += step
+                step = tries >> 6
+                tries += 1
+                if ahead > limit { break }
+                forward = hash_at(d, ahead, small)
+                slots[h] = now.to_u32()
+                if !small && seen + 65_535 < now { continue }
+                if std.bytes.load_u32_le(d, seen) == std.bytes.load_u32_le(d, ip) {
+                    found = seen
+                    break
+                }
+            }
+            if found == NO_MATCH { break }
+            while ip > anchor && found > 0 && d[ip - 1] == d[found - 1] {
+                ip -= 1
+                found -= 1
+            }
+            let run = ip - anchor
+            let token = out.len()
+            out.push_byte((std.num.min(run, 15) << 4).to_u8())
+            if run >= 15 { put_length(mut out, run - 15) }
+            out.push_bytes(d[anchor..ip])
+            let done = false
+            loop {
+                out.push_u16_le((ip - found).to_u16())
+                let more = same_from(d, found + 4, ip + 4, match_end)
+                ip += more + 4
+                out[token] = out[token] | std.num.min(more, 15).to_u8()
+                if more >= 15 { put_length(mut out, more - 15) }
+                anchor = ip
+                if ip >= limit {
+                    done = true
+                    break
+                }
+                slots[hash_at(d, ip - 2, small)] = (ip - 2).to_u32()
+                let h = hash_at(d, ip, small)
+                let seen = slots[h].to_u64()
+                slots[h] = ip.to_u32()
+                if (!small && seen + 65_535 < ip) || std.bytes.load_u32_le(d, seen) != std.bytes.load_u32_le(d, ip) { break }
+                token = out.len()
+                out.push_byte(0)
+                found = seen
+            }
+            if done { break }
+            ip += 1
+            forward = hash_at(d, ip, small)
+        }
+    }
+    let run = n - anchor
+    out.push_byte((std.num.min(run, 15) << 4).to_u8())
+    if run >= 15 { put_length(mut out, run - 15) }
+    out.push_bytes(d[anchor..])
+}
+
+test "packed bytes come back" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let d: Vec<u8> = []
+    let kinds = 1 + tape.pick(200)
+    for _ in 0..tape.pick(400) {
+        let b = tape.pick(kinds).to_u8()
+        for _ in 0..1 + tape.pick(1 + tape.pick(700)) { d.push_byte(b.wrapping_add(if tape.pick(9) == 0 { 1 } else { 0 })) }
+    }
+    let out: Vec<u8> = []
+    pack(d, mut out)
+    let back = unpack(out, d.len())
+    assert back is .Some(b) && b == d
+    if !d.is_empty() { assert unpack(out, d.len() - 1) is .None }
+}

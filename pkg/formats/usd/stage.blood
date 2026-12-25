@@ -1,0 +1,784 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Composes layers into one tree of prims. Follows what OpenUSD 26.08 does in pxr/usd/pcp/primIndex.cpp
+// and strengthOrdering.cpp (sublayers, inherits, variants, references, payloads and specializes, in
+// that order of strength) and in pxr/usd/usd/stage.cpp for values.
+
+namespace formats.usd
+
+/// Where the opinions on a prim come from: a spec of a layer.
+@derive(Copy)
+pub struct Site { pub layer: u32, pub spec: u32, pub offset: Offset, pub anchor: u32 }
+
+pub struct Prim {
+    pub path: str
+    pub name: str
+    pub parent: Option<u32> = .None
+    pub children: Vec<u32> = []
+    /// Strongest first.
+    pub sites: Vec<Site> = []
+    /// Name of its schema, empty for none.
+    pub kind: str = ""
+    pub defined: bool = true
+    /// A class, or below one.
+    pub abstract_: bool = false
+    /// The prim that holds the contents of this instance.
+    pub prototype: Option<u32> = .None
+    /// Below an instance, when instances are not kept apart.
+    pub proxy: bool = false
+    /// Place in `Stage.prototypes` of the tree it is in.
+    pub inside: Option<u32> = .None
+}
+
+/// How paths of an arc's target map to where the arc starts.
+struct Anchor { stack: u32, from: str, at: str, up: Option<u32>, key: Vec<u32>, offset: Offset, outside: bool }
+
+/// A layer and those below it, strongest first.
+struct Stack { members: Vec<(u32, Offset)> }
+
+/// One arc's view of a prim while it is composed. Keys sort by strength.
+struct Branch {
+    path: str
+    anchor: u32
+    key: Vec<u32>
+    /// Whether an arc of the prim itself brought it, and not one of a prim above.
+    own: bool = false
+}
+
+/// The files a stage is made of. A `missing` one could not be read. `packed` names everything inside of
+/// the packages among them.
+pub struct Files { pub names: Vec<str> = [], pub layers: Vec<Layer> = [], pub missing: Vec<bool> = [], pub keys: Vec<str> = [], pub index: std.Map<str, u32> = std.Map.new(), pub packed: std.BTreeSet<str> = std.BTreeSet.new() }
+
+/// Adds a file under the name it is asked for by. `own` is where it is, which differs for a package:
+/// `a.usdz` is `a.usdz[root.usdc]`.
+pub fn Files.add(mut f: Files, name: str, own: str, move layer: Option<Layer>) {
+    if f.index.contains_str(name) { return }
+    f.index.insert(name.clone(), f.names.len().to_u32())
+    f.keys.push(name.clone())
+    f.names.push(own.clone())
+    f.missing.push(layer is .None)
+    f.layers.push((move layer) ?? new_layer())
+}
+
+pub struct Prototype { pub prim: u32, pub source: str, pub path: str }
+
+pub struct Stage {
+    pub files: Files
+    /// The first is the root above all prims.
+    pub prims: Vec<Prim> = []
+    pub index: std.Map<str, u32> = std.Map.new()
+    pub prototypes: Vec<Prototype> = []
+    /// Files that are named but were not there to compose with.
+    pub wanted: Vec<str> = []
+    pub warnings: Vec<str> = []
+    anchors: Vec<Anchor> = []
+    stacks: Vec<Stack> = []
+    stack_of: std.Map<u32, u32> = std.Map.new()
+    keys: std.Map<str, u32> = std.Map.new()
+    /// Prims that may still be made. Files that refer to each other could go on for ever.
+    left: u64 = 0
+    instancing: bool = true
+    /// Prototypes whose contents are still to be made.
+    later: Vec<(u32, Vec<Branch>)> = []
+}
+
+const INHERIT: u32 = 1
+const VARIANT: u32 = 2
+const REFERENCE: u32 = 4
+const PAYLOAD_ARC: u32 = 5
+const SPECIALIZE: u32 = 6
+
+pub fn Stage.warn(mut s: Stage, why: str) { if s.warnings.len() < 200 && !s.warnings.contains(why) { s.warnings.push(why.clone()) } }
+
+/// Composes the first of the files with all it refers to. Files that are missing are in `wanted`; add
+/// them, or an empty entry, and compose again.
+pub fn compose(move files: Files, instancing: bool) -> Stage {
+    let total: u64 = 0
+    for l in files.layers { total += l.specs.len() }
+    let s = Stage { files: move files, left: 100_000 + total * 64, instancing }
+    for i in 0..s.files.layers.len() {
+        let list = s.files.layers[i].warnings.clone()
+        for w in list { s.warn(w) }
+    }
+    let root = Prim { path: "/", name: "" }
+    if s.files.layers.is_empty() || s.files.missing[0] {
+        s.prims.push(move root)
+        return s
+    }
+    let stack = stack_for(mut s, 0)
+    s.anchors.push(Anchor { stack, from: "/", at: "/", up: .None, key: [], offset: Offset {}, outside: true })
+    let top: Vec<Branch> = [Branch { path: "/", anchor: 0, key: [] }]
+    root.sites = sites_of(s, top)
+    s.prims.push(move root)
+    s.index.insert("/", 0)
+    add_children(mut s, 0, top, 0)
+    // Prototypes come after everything else, those inside of others after them.
+    while !s.later.is_empty() {
+        for (prim, list) in std.mem.take(mut s.later) { add_children(mut s, prim, list, 1) }
+    }
+    s
+}
+
+/// Time codes a second of a layer: its own, or its frame rate.
+priv fn time_codes(s: Stage, i: u32) -> f64 {
+    let l: view Layer = s.files.layers[i.to_u64()]
+    let root: u64 = l.find("/") ?? 0
+    if l.specs.is_empty() { return 24.0 }
+    for name in ["timeCodesPerSecond", "framesPerSecond"] {
+        if l.get(root, name) is .Some(v) {
+            let x = v.number() ?? 0.0
+            if x > 0.0 && !x.is_infinite() { return x }
+        }
+    }
+    24.0
+}
+
+/// First `b`, then `a`.
+pub fn both_offsets(a: Offset, b: Offset) -> Offset { Offset { offset: a.offset + a.scale * b.offset, scale: a.scale * b.scale } }
+
+priv fn valid(o: Offset) -> Offset {
+    if o.offset.is_nan() || o.offset.is_infinite() || o.scale.is_nan() || o.scale.is_infinite() || !(o.scale > 0.0) { Offset {} } else { o }
+}
+
+/// Where a file named in a layer is. Paths inside of a package are written `a.usdz[b.usd]`.
+pub fn resolve_asset(name: str, from: str) -> str {
+    if formats.is_absolute(name) || name.contains("://") || name.is_empty() { return name.clone() }
+    if from.ends_with("]") {
+        let open = from.len() - 1
+        while open > 0 && from.byte(open) != '[' { open -= 1 }
+        let inner = from[open + 1..from.len() - 1].clone()
+        return "${from[..open]}[${std.path.normalize("${formats.folder_of(inner)}$name")}]"
+    }
+    std.path.normalize("${formats.folder_of(from)}$name")
+}
+
+priv fn stack_for(mut s: Stage, root: u32) -> u32 {
+    if s.stack_of.lookup(root) is .Some(i) { return i }
+    let members: Vec<(u32, Offset)> = []
+    let path: Vec<u32> = []
+    gather(mut s, root, Offset {}, time_codes(s, root), mut path, mut members)
+    let i = s.stacks.len().to_u32()
+    s.stacks.push(Stack { members })
+    s.stack_of.insert(root, i)
+    i
+}
+
+priv fn gather(mut s: Stage, layer: u32, offset: Offset, rate: f64, mut path: Vec<u32>, mut members: Vec<(u32, Offset)>) {
+    if path.contains(layer) {
+        s.warn("${s.files.names[layer.to_u64()]} is a sublayer of itself")
+        return
+    }
+    if members.len() > 10_000 || path.len() > 100 { return }
+    members.push((layer, offset))
+    path.push(layer)
+    let names: Vec<str> = []
+    let offsets: Vec<Offset> = []
+    if s.files.layers[layer.to_u64()].find("/") is .Some(root) {
+        names = s.files.layers[layer.to_u64()].names(root, "subLayers")
+        if s.files.layers[layer.to_u64()].get(root, "subLayerOffsets") is .Some(v) { offsets = offsets_of(v) }
+    }
+    for i in 0..names.len() {
+        let .Some(k) = file_named(mut s, names[i], layer) else { continue }
+        let own = if i < offsets.len() { valid(offsets[i]) } else { Offset {} }
+        own.scale *= rate / time_codes(s, k)
+        gather(mut s, k, both_offsets(offset, own), time_codes(s, k), mut path, mut members)
+    }
+    let _ = path.try_pop()
+}
+
+/// Where a file named in a layer is. In a package a plain name may also start at the root layer.
+pub fn Files.resolve(f: Files, name: str, from: u32) -> str {
+    let own = f.names[from.to_u64()].clone()
+    let near = resolve_asset(name, own)
+    if !own.ends_with("]") || name.starts_with(".") || f.packed.contains(near) { return near }
+    let (outer, _) = split_package(own)
+    let .Some(root) = f.index.lookup_str(outer) else { return near }
+    let far = resolve_asset(name, f.names[root.to_u64()])
+    if f.packed.contains(far) { far } else { near }
+}
+
+/// The place of a file, seen from a layer. One that is not there is asked for.
+priv fn file_named(mut s: Stage, name: str, from: u32) -> Option<u32> {
+    let full = s.files.resolve(name, from)
+    let .Some(i) = s.files.index.lookup_str(full) else {
+        if !s.wanted.contains(full) { s.wanted.push(full) }
+        return .None
+    }
+    if s.files.missing[i.to_u64()] {
+        s.warn("cannot read $full")
+        return .None
+    }
+    .Some(i)
+}
+
+/// The specs a list of branches finds, strongest first.
+priv fn sites_of(s: Stage, list: [Branch]) -> Vec<Site> {
+    let out: Vec<Site> = []
+    for b in list {
+        let a: view Anchor = s.anchors[b.anchor.to_u64()]
+        for m in s.stacks[a.stack.to_u64()].members {
+            let l: view Layer = s.files.layers[m.0.to_u64()]
+            if l.find(b.path) is .Some(i) { out.push(Site { layer: m.0, spec: i.to_u32(), offset: both_offsets(a.offset, m.1), anchor: b.anchor }) }
+        }
+    }
+    out
+}
+
+/// Turns a path written behind an arc into one of the stage. Nothing when it points out of what the arc
+/// brings in.
+priv fn translate(s: Stage, path: str, anchor: u32) -> Option<str> {
+    let p = path.clone()
+    let at = anchor
+    loop {
+        let a: view Anchor = s.anchors[at.to_u64()]
+        let .Some(up) = a.up else { return .Some(p) }
+        if is_below(p, a.from) { p = "${a.at}${p[a.from.len()..]}" } else if !a.outside { return .None }
+        at = up
+    }
+}
+
+/// Whether a path is another one or lies below it.
+pub fn is_below(path: str, top: str) -> bool {
+    if top == "/" { return true }
+    path.starts_with(top) && (path.len() == top.len() || path.byte(top.len()) is '/' | '.' | '{')
+}
+
+pub fn apply_edits<T: std.Eq + std.Clone>(op: ListOp<T>, mut list: Vec<T>) {
+    if op.is_explicit {
+        list.clear()
+        for x in op.items { if !list.contains(x) { list.push(x.clone()) } }
+        return
+    }
+    if !op.deleted.is_empty() { list.retain { x => !op.deleted.contains(x) } }
+    for x in op.added { if !list.contains(x) { list.push(x.clone()) } }
+    if !op.prepended.is_empty() {
+        let front: Vec<T> = []
+        for x in op.prepended { if !front.contains(x) { front.push(x.clone()) } }
+        for x in list { if !front.contains(x) { front.push(x.clone()) } }
+        list = move front
+    }
+    if !op.appended.is_empty() {
+        list.retain { x => !op.appended.contains(x) }
+        for x in op.appended { if !list.contains(x) { list.push(x.clone()) } }
+    }
+    if !op.ordered.is_empty() { reorder(op.ordered, mut list) }
+}
+
+/// Puts the named items in the given order. Each keeps those that follow it.
+priv fn reorder<T: std.Eq + std.Clone>(order: Vec<T>, mut list: Vec<T>) {
+    let groups: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for i in 0..list.len() { if order.contains(list[i]) { if groups.is_empty() { start = i }; groups.push((i, 0)) } }
+    if groups.is_empty() { return }
+    for g in 0..groups.len() { groups[g].1 = if g + 1 < groups.len() { groups[g + 1].0 } else { list.len() } }
+    let out: Vec<T> = [list[i].clone() for i in 0..start]
+    for x in order {
+        for g in groups { if list[g.0] == x { for i in g.0..g.1 { if !out.contains(list[i]) { out.push(list[i].clone()) } } } }
+    }
+    list = move out
+}
+
+@derive(Eq)
+struct Goal { layer: Option<u32>, path: str, offset: f64, scale: f64 }
+
+/// The references or payloads of a branch, edits of its layers applied from the weakest on.
+priv fn goals(mut s: Stage, b: Branch, field: str) -> Vec<Goal> {
+    let list: Vec<Goal> = []
+    let members = s.stacks[s.anchors[b.anchor.to_u64()].stack.to_u64()].members.clone()
+    for k in 0..members.len() {
+        let m = members[members.len() - 1 - k]
+        let op: ListOp<Reference> = ListOp {}
+        let some = false
+        if s.files.layers[m.0.to_u64()].find(b.path) is .Some(i) {
+            if s.files.layers[m.0.to_u64()].get(i, field) is .Some(v) {
+                match v {
+                    .References(x) | .Payloads(x) => { op = x.clone(); some = true },
+                    .Payload(r) => { op = payload_op(r); some = true },
+                    _ => {},
+                }
+            }
+        }
+        if !some { continue }
+        let own: ListOp<Goal> = ListOp { is_explicit: op.is_explicit }
+        own.items = goal_list(mut s, op.items, m)
+        own.added = goal_list(mut s, op.added, m)
+        own.prepended = goal_list(mut s, op.prepended, m)
+        own.appended = goal_list(mut s, op.appended, m)
+        own.deleted = goal_list(mut s, op.deleted, m)
+        apply_edits(own, mut list)
+    }
+    list
+}
+
+priv fn goal_list(mut s: Stage, refs: [Reference], from: (u32, Offset)) -> Vec<Goal> {
+    let out: Vec<Goal> = []
+    for r in refs {
+        let layer: Option<u32> = .None
+        if !r.asset.is_empty() {
+            layer = file_named(mut s, r.asset, from.0)
+            if layer is .None { continue }
+        }
+        let o = both_offsets(from.1, valid(r.offset))
+        out.push(Goal { layer, path: r.path.clone(), offset: o.offset, scale: o.scale })
+    }
+    out
+}
+
+/// Classes a prim inherits from or specializes.
+priv fn classes(s: Stage, b: Branch, field: str) -> Vec<str> {
+    let list: Vec<str> = []
+    let members: view Vec<(u32, Offset)> = s.stacks[s.anchors[b.anchor.to_u64()].stack.to_u64()].members
+    for k in 0..members.len() {
+        let l: view Layer = s.files.layers[members[members.len() - 1 - k].0.to_u64()]
+        let .Some(i) = l.find(b.path) else { continue }
+        if l.get(i, field) is .Some(v) { if v is .PathList(op) { apply_edits(op, mut list) } }
+    }
+    list
+}
+
+priv fn arc_key(up: [u32], arc: u32, depth: u64, order: u64) -> Vec<u32> {
+    let own = arc << 28 | (2047 - std.num.min(depth, 2047)).to_u32() << 16 | std.num.min(order, 65_535).to_u32()
+    // What a prim specializes is weaker than everything else, wherever it is written.
+    let out: Vec<u32> = if arc == SPECIALIZE && !(up.len() > 0 && up[0] >> 28 == 15) { [15u32 << 28] } else { [] }
+    for x in up { out.push(x) }
+    out.push(own)
+    out
+}
+
+/// Whether a prim would become a part of itself.
+priv fn goes_round(s: Stage, anchor: u32, stack: u32, path: str) -> bool {
+    let at = anchor
+    let steps: u64 = 0
+    loop {
+        let a: view Anchor = s.anchors[at.to_u64()]
+        let .Some(up) = a.up else { return false }
+        let above = s.anchors[up.to_u64()].stack
+        let here = without_variants(a.at)
+        if above == stack && (is_below(path, here) || is_below(here, path)) { return true }
+        steps += 1
+        if steps > 100 { return true }
+        at = up
+    }
+}
+
+/// Follows an arc and adds what it brings, when there is something.
+priv fn follow(mut s: Stage, mut list: Vec<Branch>, from: u64, arc: u32, stack: u32, path: str, offset: Offset, depth: u64, order: u64) {
+    let b = list[from].clone()
+    let here = without_variants(b.path)
+    let own_stack = s.anchors[b.anchor.to_u64()].stack
+    let same = own_stack == stack
+    if (same && (is_below(path, here) || is_below(here, path))) || goes_round(s, b.anchor, stack, path) {
+        s.warn("$path refers to itself by way of $here")
+        return
+    }
+    let key = arc_key(b.key, arc, depth, order)
+    let anchor = s.anchors.len().to_u32()
+    s.anchors.push(Anchor { stack, from: path.clone(), at: here, up: .Some(b.anchor), key: key.clone(), offset: both_offsets(s.anchors[b.anchor.to_u64()].offset, offset), outside: same })
+    let found = within(mut s, path, anchor, key, depth)
+    if found.is_empty() && (arc == REFERENCE || arc == PAYLOAD_ARC) { s.warn("there is no prim $path to refer to") }
+    for x in found {
+        let made = x.clone()
+        made.own = true
+        list.push(move made)
+    }
+}
+
+/// The branches of a prim deep in a file, with what the prims above it refer to.
+priv fn within(mut s: Stage, path: str, anchor: u32, key: [u32], depth: u64) -> Vec<Branch> {
+    let list: Vec<Branch> = [Branch { path: "/", anchor, key: key.to_vec() }]
+    let names: Vec<str> = [x.clone() for x in std.text.split(path, "/") if !x.is_empty()]
+    for i in 0..names.len() {
+        if s.left == 0 { return [] }
+        s.left -= 1
+        let next: Vec<Branch> = []
+        for b in list {
+            let made = Branch { path: child_path(b.path, names[i]), anchor: b.anchor, key: b.key.clone() }
+            if !sites_of(s, [made.clone()]).is_empty() { next.push(move made) }
+        }
+        list = move next
+        if i + 1 < names.len() { expand(mut s, mut list, std.num.max(depth + i + 1, names.len()) - names.len()) }
+    }
+    list
+}
+
+/// Follows everything the branches of a prim refer to, until nothing new turns up.
+priv fn expand(mut s: Stage, mut list: Vec<Branch>, depth: u64) {
+    let done: u64 = 0
+    let chosen: std.Set<str> = std.Set.new()
+    loop {
+        while done < list.len() {
+            if list.len() > 1000 {
+                s.warn("${list[0].path} has too many references")
+                return
+            }
+            let at = done
+            done += 1
+            let anchor = list[at].anchor.to_u64()
+            let stack = s.anchors[anchor].stack
+            for (field, arc) in [("references", REFERENCE), ("payload", PAYLOAD_ARC)] {
+                let found = goals(mut s, list[at], field)
+                for i in 0..found.len() {
+                    let to = stack
+                    let layer = s.stacks[stack.to_u64()].members[0].0
+                    let offset = Offset { offset: found[i].offset, scale: found[i].scale }
+                    if found[i].layer is .Some(l) {
+                        to = stack_for(mut s, l)
+                        offset.scale *= time_codes(s, layer) / time_codes(s, l)
+                        layer = l
+                    }
+                    let path = found[i].path.clone()
+                    if path.is_empty() {
+                        path = default_prim(s, layer)
+                        if path.is_empty() {
+                            s.warn("${s.files.names[layer.to_u64()]} has no default prim to refer to")
+                            continue
+                        }
+                    }
+                    follow(mut s, mut list, at, arc, to, path, offset, depth, i)
+                }
+            }
+            for (field, arc) in [("inheritPaths", INHERIT), ("specializes", SPECIALIZE)] {
+                let found = classes(s, list[at], field)
+                for i in 0..found.len() {
+                    follow(mut s, mut list, at, arc, stack, found[i], Offset {}, depth, i)
+                    if arc == INHERIT { imply(mut s, mut list, list[at].anchor, found[i], depth, i) }
+                }
+            }
+        }
+        // Variants come last, because the choice may be written behind any other arc.
+        list.sort_by { a, b => a.key.cmp(b.key) }
+        let grown = false
+        for i in 0..list.len() {
+            for set in variant_sets(s, list[i]) {
+                let mark = "${list[i].anchor} ${list[i].path} $set"
+                if chosen.contains(mark) { continue }
+                let .Some(pick) = selection(s, list, set) else { continue }
+                let _ = chosen.insert(mark)
+                let made = Branch { path: "${list[i].path}{$set=$pick}", anchor: list[i].anchor, key: arc_key(list[i].key, VARIANT, depth, chosen.len()), own: true }
+                if sites_of(s, [made.clone()]).is_empty() { continue }
+                list.push(move made)
+                grown = true
+            }
+            if grown { break }
+        }
+        if !grown { return }
+        // The new branch is at the end, everything before it is done.
+        done = list.len() - 1
+    }
+}
+
+/// A class that a referenced prim inherits from can be changed by the files that refer to it.
+priv fn imply(mut s: Stage, mut list: Vec<Branch>, anchor: u32, class: str, depth: u64, order: u64) {
+    let at = anchor
+    let path = class.clone()
+    loop {
+        let a = s.anchors[at.to_u64()].clone()
+        let .Some(up) = a.up else { return }
+        if is_below(path, a.from) { path = "${a.at}${path[a.from.len()..]}" }
+        let stack = s.anchors[up.to_u64()].stack
+        if stack != a.stack {
+            let key = arc_key(s.anchors[up.to_u64()].key, INHERIT, depth, order)
+            let made = Branch { path: path.clone(), anchor: s.anchors.len().to_u32(), key, own: true }
+            s.anchors.push(Anchor { stack, from: path.clone(), at: a.at.clone(), up: .Some(up), key: made.key.clone(), offset: s.anchors[up.to_u64()].offset, outside: true })
+            if !is_below(path, a.at) && !is_below(a.at, path) && !sites_of(s, [made.clone()]).is_empty() { list.push(move made) }
+        }
+        at = up
+    }
+}
+
+priv fn default_prim(s: Stage, layer: u32) -> str {
+    let l: view Layer = s.files.layers[layer.to_u64()]
+    let .Some(root) = l.find("/") else { return "" }
+    let .Some(v) = l.get(root, "defaultPrim") else { return "" }
+    let name = v.word() ?? ""
+    if name.is_empty() || name.starts_with("/") { name } else { "/$name" }
+}
+
+priv fn variant_sets(s: Stage, b: Branch) -> Vec<str> {
+    let list: Vec<str> = []
+    let members: view Vec<(u32, Offset)> = s.stacks[s.anchors[b.anchor.to_u64()].stack.to_u64()].members
+    for k in 0..members.len() {
+        let l: view Layer = s.files.layers[members[members.len() - 1 - k].0.to_u64()]
+        let .Some(i) = l.find(b.path) else { continue }
+        if l.get(i, "variantSetNames") is .Some(v) { if v is .StringList(op) { apply_edits(op, mut list) } }
+    }
+    list
+}
+
+/// The variant that is picked, by the strongest opinion.
+priv fn selection(s: Stage, list: [Branch], set: str) -> Option<str> {
+    for site in sites_of(s, list) {
+        let l: view Layer = s.files.layers[site.layer.to_u64()]
+        if l.get(site.spec.to_u64(), "variantSelection") is .Some(v) {
+            if v is .Variants(picks) { for p in picks { if p.name == set { return .Some(p.value.word() ?? "") } } }
+        }
+    }
+    .None
+}
+
+priv fn strongest(s: Stage, sites: [Site], field: str) -> Option<view Value> {
+    for i in 0..sites.len() {
+        let l: view Layer = s.files.layers[sites[i].layer.to_u64()]
+        if l.get(sites[i].spec.to_u64(), field) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Names of children, those of weaker opinions first, with the orders that are asked for.
+priv fn child_names(s: Stage, sites: [Site]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.Set<str> = std.Set.new()
+    for k in 0..sites.len() {
+        let site = sites[sites.len() - 1 - k]
+        let l: view Layer = s.files.layers[site.layer.to_u64()]
+        for n in l.names(site.spec.to_u64(), "primChildren") { if !n.is_empty() && seen.insert(n.clone()) { out.push(n.clone()) } }
+        let order = l.names(site.spec.to_u64(), "primOrder")
+        if !order.is_empty() { reorder(order, mut out) }
+    }
+    out
+}
+
+priv fn add_children(mut s: Stage, parent: u32, list: [Branch], depth: u64) {
+    let p = parent.to_u64()
+    if depth >= DEEPEST_PRIM {
+        s.warn("prims below ${s.prims[p].path} are nested too deep")
+        return
+    }
+    let names = child_names(s, sites_of(s, list))
+    for name in names {
+        if s.left == 0 {
+            s.warn("the files make too many prims")
+            return
+        }
+        s.left -= 1
+        let own: Vec<Branch> = []
+        for b in list {
+            let made = Branch { path: child_path(b.path, name), anchor: b.anchor, key: b.key.clone() }
+            if !sites_of(s, [made.clone()]).is_empty() { own.push(move made) }
+        }
+        if own.is_empty() { continue }
+        expand(mut s, mut own, depth + 1)
+        own.sort_by { a, b => a.key.cmp(b.key) }
+        let path = child_path(s.prims[p].path, name)
+        add_prim(mut s, parent, path, name, own, depth + 1)
+    }
+}
+
+priv fn add_prim(mut s: Stage, parent: u32, path: str, name: str, list: [Branch], depth: u64) {
+    let p = parent.to_u64()
+    let sites = sites_of(s, list)
+    if strongest(s, sites, "active") is .Some(v) { if !v.is_true() { return } }
+    let prim = Prim { path: path.clone(), name: name.clone(), parent: .Some(parent), proxy: s.prims[p].proxy, inside: s.prims[p].inside }
+    let how = specifier_of(s, sites)
+    prim.defined = s.prims[p].defined && how != 1
+    prim.abstract_ = s.prims[p].abstract_ || how == 2
+    for site in sites {
+        if !prim.kind.is_empty() { break }
+        let l: view Layer = s.files.layers[site.layer.to_u64()]
+        if l.get(site.spec.to_u64(), "typeName") is .Some(v) { prim.kind = v.word() ?? "" }
+    }
+    let instance = (if strongest(s, sites, "instanceable") is .Some(v) { v.is_true() } else { false }) && list.any({ b => b.own })
+    prim.sites = sites
+    let at = s.prims.len().to_u32()
+    s.prims.push(move prim)
+    s.prims[p].children.push(at)
+    s.index.insert(path.clone(), at)
+    if !instance {
+        add_children(mut s, at, list, depth)
+        return
+    }
+    // What an instance says itself about its contents does not count.
+    let shared: Vec<Branch> = [b.clone() for b in list if b.own]
+    if !s.instancing {
+        s.prims[at.to_u64()].proxy = true
+        add_children(mut s, at, shared, depth)
+        // Only what is below the instance is a proxy.
+        s.prims[at.to_u64()].proxy = s.prims[p].proxy
+        return
+    }
+    let key = ""
+    for b in shared { key.push("${s.anchors[b.anchor.to_u64()].stack} ${b.path} ${s.anchors[b.anchor.to_u64()].offset.offset} ${s.anchors[b.anchor.to_u64()].offset.scale}|") }
+    if s.keys.lookup_str(key) is .Some(i) {
+        s.prims[at.to_u64()].prototype = .Some(i)
+        return
+    }
+    let made = s.prims.len().to_u32()
+    let number = s.prototypes.len()
+    let title = "__Prototype_${number + 1}"
+    s.keys.insert(key, made)
+    s.prims.push(Prim { path: "/$title", name: title.clone(), inside: .Some(number.to_u32()) })
+    s.index.insert("/$title", made)
+    s.prototypes.push(Prototype { prim: made, source: path.clone(), path: "/$title" })
+    s.prims[at.to_u64()].prototype = .Some(made)
+    s.later.push((made, shared))
+}
+
+/// `def` wins over `class`, and both over `over`.
+priv fn specifier_of(s: Stage, sites: [Site]) -> u8 {
+    let out: u8 = 1
+    for site in sites {
+        let l: view Layer = s.files.layers[site.layer.to_u64()]
+        if l.get(site.spec.to_u64(), "specifier") is .Some(v) {
+            if v is .Specifier(x) {
+                if x == 0 { return 0 }
+                if x == 2 && out == 1 {
+                    out = 2
+                    if s.anchors[site.anchor.to_u64()].key.is_empty() { return 2 }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Stage.find(s: Stage, path: str) -> Option<u64> {
+    let .Some(i) = s.index.lookup_str(path) else { return .None }
+    .Some(i.to_u64())
+}
+
+/// A field of the prim itself.
+pub fn Stage.field(s: Stage, prim: u64, name: str) -> Option<view Value> { strongest(s, s.prims[prim].sites, name) }
+
+/// A field of a property of the prim.
+pub fn Stage.property_field(s: Stage, prim: u64, property: str, name: str) -> Option<view Value> {
+    for i in 0..s.prims[prim].sites.len() {
+        let site = s.prims[prim].sites[i]
+        let l: view Layer = s.files.layers[site.layer.to_u64()]
+        let .Some(k) = l.find("${l.specs[site.spec.to_u64()].path}.$property") else { continue }
+        if l.get(k, name) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// The names of all properties, in the order the library gives them.
+pub fn Stage.properties(s: Stage, prim: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.Set<str> = std.Set.new()
+    for site in s.prims[prim].sites {
+        let l: view Layer = s.files.layers[site.layer.to_u64()]
+        for n in l.names(site.spec.to_u64(), "properties") { if seen.insert(n.clone()) { out.push(n.clone()) } }
+    }
+    out.sort_by { a, b => dictionary_order(a, b) }
+    if s.field(prim, "propertyOrder") is .Some(v) { reorder(v.words() ?? [], mut out) }
+    out
+}
+
+/// Where the value of an attribute is: one value, or samples over time.
+@derive(Copy)
+pub struct Found { pub layer: u32, pub value: u32, pub timed: bool, pub offset: Offset }
+
+/// The strongest value of an attribute. Nothing when there is none, or when it is blocked.
+pub fn Stage.attribute(s: Stage, prim: u64, name: str) -> Option<Found> {
+    for site in s.prims[prim].sites {
+        let l: view Layer = s.files.layers[site.layer.to_u64()]
+        let .Some(k) = l.find("${l.specs[site.spec.to_u64()].path}.$name") else { continue }
+        if l.specs[k].field("timeSamples") is .Some(v) {
+            if l.values[v.to_u64()] is .Samples { times, .. } { if !times.is_empty() { return .Some(Found { layer: site.layer, value: v, timed: true, offset: site.offset }) } }
+        }
+        if l.specs[k].field("default") is .Some(v) {
+            if l.values[v.to_u64()] is .Block | .AnimationBlock { return .None }
+            return .Some(Found { layer: site.layer, value: v, timed: false, offset: site.offset })
+        }
+    }
+    .None
+}
+
+/// Whether anybody says something about an attribute, a value or not.
+pub fn Stage.has_property(s: Stage, prim: u64, name: str) -> bool {
+    for site in s.prims[prim].sites {
+        let l: view Layer = s.files.layers[site.layer.to_u64()]
+        if l.find("${l.specs[site.spec.to_u64()].path}.$name") is .Some(_) { return true }
+    }
+    false
+}
+
+/// Times of the samples, in the time of the stage.
+pub fn Stage.times(s: Stage, f: Found) -> Vec<f64> {
+    if !f.timed { return [] }
+    let l: view Layer = s.files.layers[f.layer.to_u64()]
+    match l.values[f.value.to_u64()] {
+        .Samples { times, .. } => [f.offset.offset + f.offset.scale * t for t in times],
+        _ => [],
+    }
+}
+
+/// A value at a time. Between samples the earlier one holds, before the first the first.
+pub fn Stage.at(s: Stage, f: Found, time: f64) -> Option<view Value> {
+    let l: view Layer = s.files.layers[f.layer.to_u64()]
+    if !f.timed { return .Some(l.values[f.value.to_u64()]) }
+    let k = sample_before(s, f, time)
+    let .Some(i) = k else { return .None }
+    if l.values[i.to_u64()] is .Block { return .None }
+    .Some(l.values[i.to_u64()])
+}
+
+priv fn sample_before(s: Stage, f: Found, time: f64) -> Option<u32> {
+    let l: view Layer = s.files.layers[f.layer.to_u64()]
+    let own = (time - f.offset.offset) / f.offset.scale
+    match l.values[f.value.to_u64()] {
+        .Samples { times, values } => {
+            if values.is_empty() { return .None }
+            let i = times.view_of().partition_point({ t => t <= own + 1e-9 * std.f64.max(1.0, own.abs()) })
+            .Some(values[if i == 0 { 0 } else { std.num.min(i, values.len()) - 1 }])
+        },
+        _ => .None,
+    }
+}
+
+/// The value of an attribute at a time.
+pub fn Stage.value(s: Stage, prim: u64, name: str, time: f64) -> Option<view Value> {
+    let .Some(f) = s.attribute(prim, name) else { return .None }
+    s.at(f, time)
+}
+
+pub fn Stage.is_animated(s: Stage, prim: u64, name: str) -> bool {
+    let .Some(f) = s.attribute(prim, name) else { return false }
+    f.timed && s.times(f).len() > 1
+}
+
+/// Targets of a relationship, or connections of an attribute, as paths of the stage.
+pub fn Stage.targets(s: Stage, prim: u64, name: str, field: str) -> Vec<str> {
+    let list: Vec<str> = []
+    let sites: view Vec<Site> = s.prims[prim].sites
+    for k in 0..sites.len() {
+        let site = sites[sites.len() - 1 - k]
+        let l: view Layer = s.files.layers[site.layer.to_u64()]
+        let .Some(i) = l.find("${l.specs[site.spec.to_u64()].path}.$name") else { continue }
+        let .Some(v) = l.get(i, field) else { continue }
+        if v is .PathList(op) {
+            let own: ListOp<str> = ListOp { is_explicit: op.is_explicit }
+            own.items = translated(s, op.items, site.anchor)
+            own.added = translated(s, op.added, site.anchor)
+            own.prepended = translated(s, op.prepended, site.anchor)
+            own.appended = translated(s, op.appended, site.anchor)
+            own.deleted = translated(s, op.deleted, site.anchor)
+            own.ordered = translated(s, op.ordered, site.anchor)
+            apply_edits(own, mut list)
+        }
+    }
+    if s.prims[prim].inside is .Some(i) {
+        let proto: view Prototype = s.prototypes[i.to_u64()]
+        for k in 0..list.len() { if is_below(list[k], proto.source) { list[k] = "${proto.path}${list[k][proto.source.len()..]}" } }
+    }
+    list
+}
+
+priv fn translated(s: Stage, list: [str], anchor: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in list { if translate(s, p, anchor) is .Some(x) { out.push(x) } }
+    out
+}
+
+/// The file an asset path of an attribute names, seen from the layer that says so.
+pub fn Stage.asset(s: Stage, f: Found, name: str) -> str { s.files.resolve(name, f.layer) }
+
+test "lists are edited" {
+    let list: Vec<str> = ["a", "b", "c"]
+    apply_edits(ListOp<str> { prepended: ["c", "x"], appended: ["a"], deleted: ["b"] }, mut list)
+    assert list == ["c", "x", "a"]
+    apply_edits(ListOp<str> { ordered: ["a", "c"] }, mut list)
+    assert list == ["a", "c", "x"]
+}
+
+test "files inside of a package are found" {
+    assert resolve_asset("./b.usd", "/x/a.usd") == "/x/b.usd" && resolve_asset("t/b.png", "/x/a.usdz[in/r.usda]") == "/x/a.usdz[in/t/b.png]"
+}
