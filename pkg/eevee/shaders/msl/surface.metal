@@ -140,15 +140,15 @@ metal::float3 sq3_(
 }
 
 float max3_(
-    metal::float3 v_1
+    metal::float3 v_2
 ) {
-    return metal::max(v_1.x, metal::max(v_1.y, v_1.z));
+    return metal::max(v_2.x, metal::max(v_2.y, v_2.z));
 }
 
 float sum3_(
-    metal::float3 v_2
+    metal::float3 v_3
 ) {
-    return (v_2.x + v_2.y) + v_2.z;
+    return (v_3.x + v_3.y) + v_3.z;
 }
 
 float safe_rcp(
@@ -175,23 +175,23 @@ metal::float3 safe_div3_(
 }
 
 float sqrt_fast(
-    float v_3
+    float v_4
 ) {
-    return as_type<float>(as_type<int>(as_type<uint>(532487669) + as_type<uint>(as_type<int>(v_3) >> 1u)));
+    return as_type<float>(as_type<int>(as_type<uint>(532487669) + as_type<uint>(as_type<int>(v_4) >> 1u)));
 }
 
 metal::float3 normalize_or(
-    metal::float3 v_4,
+    metal::float3 v_5,
     metal::float3 other
 ) {
-    float d_4 = metal::dot(v_4, v_4);
-    return (d_4 > 0.00000000000000000000000000000000001) ? (v_4 / metal::float3(metal::sqrt(d_4))) : other;
+    float d_4 = metal::dot(v_5, v_5);
+    return (d_4 > 0.00000000000000000000000000000000001) ? (v_5 / metal::float3(metal::sqrt(d_4))) : other;
 }
 
 metal::float3 safe_normalize(
-    metal::float3 v_5
+    metal::float3 v_6
 ) {
-    metal::float3 _e5 = normalize_or(v_5, metal::float3(1.0, 0.0, 0.0));
+    metal::float3 _e5 = normalize_or(v_6, metal::float3(1.0, 0.0, 0.0));
     return _e5;
 }
 
@@ -287,9 +287,9 @@ metal::float3x3 basis_up(
     metal::float3 n_1
 ) {
     float s_1 = (n_1.z >= 0.0) ? 1.0 : -1.0;
-    float a_20 = -1.0 / (s_1 + n_1.z);
-    float b_21 = (n_1.x * n_1.y) * a_20;
-    return metal::float3x3(metal::float3(1.0 + (((s_1 * n_1.x) * n_1.x) * a_20), s_1 * b_21, -(s_1) * n_1.x), metal::float3(b_21, s_1 + ((n_1.y * n_1.y) * a_20), -(n_1.y)), n_1);
+    float a_21 = -1.0 / (s_1 + n_1.z);
+    float b_21 = (n_1.x * n_1.y) * a_21;
+    return metal::float3x3(metal::float3(1.0 + (((s_1 * n_1.x) * n_1.x) * a_21), s_1 * b_21, -(s_1) * n_1.x), metal::float3(b_21, s_1 + ((n_1.y * n_1.y) * a_21), -(n_1.y)), n_1);
 }
 
 metal::float3x3 basis_incident(
@@ -301,8 +301,8 @@ metal::float3x3 basis_incident(
         metal::float3x3 _e5 = basis_up(up);
         return _e5;
     }
-    metal::float3 x_11 = metal::normalize(forward - (up * c_28));
-    return metal::float3x3(x_11, metal::cross(up, x_11), up);
+    metal::float3 x_12 = metal::normalize(forward - (up * c_28));
+    return metal::float3x3(x_12, metal::cross(up, x_12), up);
 }
 
 metal::float2 oct_from_direction(
@@ -321,15 +321,15 @@ metal::float2 oct_from_direction(
 metal::float3 oct_to_direction(
     metal::float2 uv_2
 ) {
-    metal::float3 v_6 = {};
+    metal::float3 v_7 = {};
     metal::float2 co_2 = (uv_2 * 2.0) - metal::float2(1.0);
-    metal::float2 a_21 = metal::abs(co_2);
-    v_6 = metal::float3(co_2, 1.0 - (a_21.x + a_21.y));
-    if ((a_21.x + a_21.y) > 1.0) {
-        float _e28 = v_6.z;
-        v_6 = metal::float3((metal::abs(co_2.yx) - metal::float2(1.0)) * -(metal::sign(co_2)), _e28);
+    metal::float2 a_22 = metal::abs(co_2);
+    v_7 = metal::float3(co_2, 1.0 - (a_22.x + a_22.y));
+    if ((a_22.x + a_22.y) > 1.0) {
+        float _e28 = v_7.z;
+        v_7 = metal::float3((metal::abs(co_2.yx) - metal::float2(1.0)) * -(metal::sign(co_2)), _e28);
     }
-    metal::float3 _e30 = v_6;
+    metal::float3 _e30 = v_7;
     return _e30;
 }
 
@@ -341,8 +341,8 @@ uint face_normal_pack(
     if (metal::dot(n_2, ng) > metal::dot(ng, q_1)) {
         return 0u;
     }
-    metal::uint3 a_22 = metal::select(metal::uint3(0u), metal::uint3(1u, 2u, 4u), q_1 > metal::float3(0.0)) | metal::select(metal::uint3(0u), metal::uint3(8u, 16u, 32u), q_1 < metal::float3(0.0));
-    return ((a_22.x | a_22.y) | a_22.z) << 20u;
+    metal::uint3 a_23 = metal::select(metal::uint3(0u), metal::uint3(1u, 2u, 4u), q_1 > metal::float3(0.0)) | metal::select(metal::uint3(0u), metal::uint3(8u, 16u, 32u), q_1 < metal::float3(0.0));
+    return ((a_23.x | a_23.y) | a_23.z) << 20u;
 }
 
 metal::float3 face_normal_unpack(
@@ -378,9 +378,9 @@ metal::float3 clamp_brightness(
 }
 
 metal::float4 sh_coef(
-    metal::float3 v_7
+    metal::float3 v_8
 ) {
-    return metal::float4(0.2820948, -0.48860252 * v_7.y, 0.48860252 * v_7.z, -0.48860252 * v_7.x);
+    return metal::float4(0.2820948, -0.48860252 * v_8.y, 0.48860252 * v_8.z, -0.48860252 * v_8.x);
 }
 
 metal::float3 sh_lambert(
@@ -402,8 +402,8 @@ float roughness_to_lod(
 float lod_to_roughness(
     float lod
 ) {
-    float a_23 = lod / 4.0;
-    return (((-(metal::sqrt((((4.0 * a_23) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_23) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
+    float a_24 = lod / 4.0;
+    return (((-(metal::sqrt((((4.0 * a_24) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_24) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
 }
 
 float roughness_to_mix(
@@ -498,9 +498,9 @@ void node_math(
     thread float& out_3
 ) {
     float r_2 = 0.0;
+    bool local = {};
     bool local_1 = {};
     bool local_2 = {};
-    bool local_3 = {};
     switch(op) {
         case 0: {
             r_2 = a_6 + b_6;
@@ -530,11 +530,11 @@ void node_math(
             } else {
                 float f_17 = metal::fract(metal::abs(b_6));
                 if (!((f_17 > 0.999))) {
-                    local_1 = f_17 < 0.001;
+                    local = f_17 < 0.001;
                 } else {
-                    local_1 = true;
+                    local = true;
                 }
-                bool _e27 = local_1;
+                bool _e27 = local;
                 if (_e27) {
                     float _e31 = any_pow(a_6, metal::floor(b_6 + 0.5));
                     r_2 = _e31;
@@ -544,11 +544,11 @@ void node_math(
         }
         case 6: {
             if (a_6 > 0.0) {
-                local_2 = b_6 > 0.0;
+                local_1 = b_6 > 0.0;
             } else {
-                local_2 = false;
+                local_1 = false;
             }
-            bool _e39 = local_2;
+            bool _e39 = local_1;
             if (_e39) {
                 r_2 = metal::log2(a_6) / metal::log2(b_6);
             }
@@ -683,11 +683,11 @@ void node_math(
         }
         case 35: {
             if (!((a_6 != 0.0))) {
-                local_3 = b_6 != 0.0;
+                local_2 = b_6 != 0.0;
             } else {
-                local_3 = true;
+                local_2 = true;
             }
-            bool _e124 = local_3;
+            bool _e124 = local_2;
             if (_e124) {
                 r_2 = metal::atan2(a_6, b_6);
             }
@@ -906,32 +906,32 @@ metal::float3 rgb_hsv(
 metal::float3 hsv_rgb(
     metal::float3 c_6
 ) {
-    float v_24 = c_6.z;
+    float v_27 = c_6.z;
     if (c_6.y == 0.0) {
-        return metal::float3(v_24);
+        return metal::float3(v_27);
     }
     float h_4 = ((c_6.x == 1.0) ? 0.0 : c_6.x) * 6.0;
     float i_11 = metal::floor(h_4);
     float f_18 = h_4 - i_11;
-    float p_9 = v_24 * (1.0 - c_6.y);
-    float q_2 = v_24 * (1.0 - (c_6.y * f_18));
-    float t = v_24 * (1.0 - (c_6.y * (1.0 - f_18)));
+    float p_10 = v_27 * (1.0 - c_6.y);
+    float q_2 = v_27 * (1.0 - (c_6.y * f_18));
+    float t_1 = v_27 * (1.0 - (c_6.y * (1.0 - f_18)));
     if (i_11 == 0.0) {
-        return metal::float3(v_24, t, p_9);
+        return metal::float3(v_27, t_1, p_10);
     }
     if (i_11 == 1.0) {
-        return metal::float3(q_2, v_24, p_9);
+        return metal::float3(q_2, v_27, p_10);
     }
     if (i_11 == 2.0) {
-        return metal::float3(p_9, v_24, t);
+        return metal::float3(p_10, v_27, t_1);
     }
     if (i_11 == 3.0) {
-        return metal::float3(p_9, q_2, v_24);
+        return metal::float3(p_10, q_2, v_27);
     }
     if (i_11 == 4.0) {
-        return metal::float3(t, p_9, v_24);
+        return metal::float3(t_1, p_10, v_27);
     }
-    return metal::float3(v_24, p_9, q_2);
+    return metal::float3(v_27, p_10, q_2);
 }
 
 metal::float3 rgb_hsl(
@@ -973,11 +973,11 @@ float dodge(
     if (a_8 == 0.0) {
         return 0.0;
     }
-    float t_1 = 1.0 - (f * b_8);
-    if (t_1 <= 0.0) {
+    float t_2 = 1.0 - (f * b_8);
+    if (t_2 <= 0.0) {
         return 1.0;
     }
-    return metal::min(a_8 / t_1, 1.0);
+    return metal::min(a_8 / t_2, 1.0);
 }
 
 float burn(
@@ -985,11 +985,11 @@ float burn(
     float b_9,
     float f_1
 ) {
-    float t_2 = (1.0 - f_1) + (f_1 * b_9);
-    if (t_2 <= 0.0) {
+    float t_3 = (1.0 - f_1) + (f_1 * b_9);
+    if (t_3 <= 0.0) {
         return 0.0;
     }
-    return metal::saturate(1.0 - ((1.0 - a_9) / t_2));
+    return metal::saturate(1.0 - ((1.0 - a_9) / t_3));
 }
 
 metal::float3 blend(
@@ -1247,23 +1247,23 @@ void node_to_bw(
 
 void node_clamp(
     int kind,
-    float v_8,
+    float v_9,
     float lo,
     float hi,
     thread float& out_14
 ) {
-    bool local_4 = {};
+    bool local_3 = {};
     if (kind == 1) {
-        local_4 = lo > hi;
+        local_3 = lo > hi;
     } else {
-        local_4 = false;
+        local_3 = false;
     }
-    bool _e11 = local_4;
+    bool _e11 = local_3;
     if (_e11) {
-        out_14 = metal::clamp(v_8, hi, lo);
+        out_14 = metal::clamp(v_9, hi, lo);
         return;
     } else {
-        out_14 = metal::min(metal::max(v_8, lo), hi);
+        out_14 = metal::min(metal::max(v_9, lo), hi);
         return;
     }
 }
@@ -1293,7 +1293,7 @@ float range_factor(
 
 void node_map_range(
     int kind_2,
-    float v_9,
+    float v_10,
     float a_14,
     float b_14,
     float c_16,
@@ -1302,26 +1302,26 @@ void node_map_range(
     float limited_1,
     thread float& out_15
 ) {
-    bool local_5 = {};
+    bool local_4 = {};
     if (a_14 == b_14) {
         out_15 = 0.0;
         return;
     }
-    float _e14 = range_factor(kind_2, (v_9 - a_14) / (b_14 - a_14), steps_1);
+    float _e14 = range_factor(kind_2, (v_10 - a_14) / (b_14 - a_14), steps_1);
     float r_13 = c_16 + (_e14 * (d_1 - c_16));
     if (limited_1 != 0.0) {
-        local_5 = kind_2 < 2;
+        local_4 = kind_2 < 2;
     } else {
-        local_5 = false;
+        local_4 = false;
     }
-    bool _e28 = local_5;
+    bool _e28 = local_4;
     out_15 = _e28 ? metal::clamp(r_13, metal::min(c_16, d_1), metal::max(c_16, d_1)) : r_13;
     return;
 }
 
 void node_map_range_vector(
     int kind_3,
-    metal::float3 v_10,
+    metal::float3 v_11,
     metal::float3 a_15,
     metal::float3 b_15,
     metal::float3 c_17,
@@ -1331,8 +1331,8 @@ void node_map_range_vector(
     thread metal::float3& out_16
 ) {
     metal::float3 f_8 = {};
-    bool local_6 = {};
-    metal::float3 _e11 = safe_div3_(v_10 - a_15, b_15 - a_15);
+    bool local_5 = {};
+    metal::float3 _e11 = safe_div3_(v_11 - a_15, b_15 - a_15);
     f_8 = _e11;
     if (kind_3 == 1) {
         metal::float3 _e15 = f_8;
@@ -1350,11 +1350,11 @@ void node_map_range_vector(
     metal::float3 _e35 = f_8;
     metal::float3 r_14 = c_17 + (_e35 * (d_2 - c_17));
     if (limited_2 != 0.0) {
-        local_6 = kind_3 < 2;
+        local_5 = kind_3 < 2;
     } else {
-        local_6 = false;
+        local_5 = false;
     }
-    bool _e49 = local_6;
+    bool _e49 = local_5;
     out_16 = _e49 ? metal::clamp(r_14, metal::min(c_17, d_2), metal::max(c_17, d_2)) : r_14;
     return;
 }
@@ -1408,34 +1408,34 @@ metal::float3 curve_at(
     device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
+    bool local_6 = {};
     bool local_7 = {};
-    bool local_8 = {};
     if (straight) {
-        local_7 = x_8 < 0.0;
+        local_6 = x_8 < 0.0;
+    } else {
+        local_6 = false;
+    }
+    bool _e9 = local_6;
+    if (_e9) {
+        metal::float4 _e12 = uint(first_2) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[first_2] : DefaultConstructible();
+        metal::float3 a_25 = _e12.xyz;
+        int _e16 = as_type<int>(as_type<uint>(first_2) + as_type<uint>(1));
+        metal::float4 _e18 = uint(_e16) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[_e16] : DefaultConstructible();
+        return a_25 + (((_e18.xyz - a_25) * x_8) * static_cast<float>(as_type<int>(as_type<uint>(count_2) - as_type<uint>(1))));
+    }
+    if (straight) {
+        local_7 = x_8 > 1.0;
     } else {
         local_7 = false;
     }
-    bool _e9 = local_7;
-    if (_e9) {
-        metal::float4 _e12 = uint(first_2) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[first_2] : DefaultConstructible();
-        metal::float3 a_24 = _e12.xyz;
-        int _e16 = as_type<int>(as_type<uint>(first_2) + as_type<uint>(1));
-        metal::float4 _e18 = uint(_e16) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[_e16] : DefaultConstructible();
-        return a_24 + (((_e18.xyz - a_24) * x_8) * static_cast<float>(as_type<int>(as_type<uint>(count_2) - as_type<uint>(1))));
-    }
-    if (straight) {
-        local_8 = x_8 > 1.0;
-    } else {
-        local_8 = false;
-    }
-    bool _e32 = local_8;
+    bool _e32 = local_7;
     if (_e32) {
         int _e36 = as_type<int>(as_type<uint>(as_type<int>(as_type<uint>(first_2) + as_type<uint>(count_2))) - as_type<uint>(1));
         metal::float4 _e38 = uint(_e36) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[_e36] : DefaultConstructible();
-        metal::float3 a_25 = _e38.xyz;
+        metal::float3 a_26 = _e38.xyz;
         int _e43 = as_type<int>(as_type<uint>(as_type<int>(as_type<uint>(first_2) + as_type<uint>(count_2))) - as_type<uint>(2));
         metal::float4 _e45 = uint(_e43) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[_e43] : DefaultConstructible();
-        return a_25 + (((a_25 - _e45.xyz) * (x_8 - 1.0)) * static_cast<float>(as_type<int>(as_type<uint>(count_2) - as_type<uint>(1))));
+        return a_26 + (((a_26 - _e45.xyz) * (x_8 - 1.0)) * static_cast<float>(as_type<int>(as_type<uint>(count_2) - as_type<uint>(1))));
     }
     metal::float4 _e56 = table_at(first_2, count_2, x_8, params, _buffer_sizes);
     return _e56.xyz;
@@ -1448,17 +1448,17 @@ void node_curves(
     float lo_1,
     float hi_1,
     float f_10,
-    metal::float3 v_11,
+    metal::float3 v_12,
     thread metal::float3& out_17,
     device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
-    metal::float3 x_12 = (v_11 - metal::float3(lo_1)) / metal::float3(hi_1 - lo_1);
+    metal::float3 x_13 = (v_12 - metal::float3(lo_1)) / metal::float3(hi_1 - lo_1);
     bool s_3 = straight_1 != 0;
-    metal::float3 _e16 = curve_at(first_3, count_3, s_3, x_12.x, params, _buffer_sizes);
-    metal::float3 _e19 = curve_at(first_3, count_3, s_3, x_12.y, params, _buffer_sizes);
-    metal::float3 _e22 = curve_at(first_3, count_3, s_3, x_12.z, params, _buffer_sizes);
-    out_17 = metal::mix(v_11, metal::float3(_e16.x, _e19.y, _e22.z), f_10);
+    metal::float3 _e16 = curve_at(first_3, count_3, s_3, x_13.x, params, _buffer_sizes);
+    metal::float3 _e19 = curve_at(first_3, count_3, s_3, x_13.y, params, _buffer_sizes);
+    metal::float3 _e22 = curve_at(first_3, count_3, s_3, x_13.z, params, _buffer_sizes);
+    out_17 = metal::mix(v_12, metal::float3(_e16.x, _e19.y, _e22.z), f_10);
     return;
 }
 
@@ -1469,13 +1469,13 @@ void node_curve(
     float lo_2,
     float hi_2,
     float f_11,
-    float v_12,
+    float v_13,
     thread float& out_18,
     device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
-    metal::float3 _e13 = curve_at(first_4, count_4, straight_2 != 0, (v_12 - lo_2) / (hi_2 - lo_2), params, _buffer_sizes);
-    out_18 = metal::mix(v_12, _e13.x, f_11);
+    metal::float3 _e13 = curve_at(first_4, count_4, straight_2 != 0, (v_13 - lo_2) / (hi_2 - lo_2), params, _buffer_sizes);
+    out_18 = metal::mix(v_13, _e13.x, f_11);
     return;
 }
 
@@ -1505,7 +1505,7 @@ metal::float3x3 euler(
 
 void node_mapping(
     int kind_4,
-    metal::float3 v_13,
+    metal::float3 v_14,
     metal::float3 at,
     metal::float3 rotation,
     metal::float3 scale_1,
@@ -1514,20 +1514,20 @@ void node_mapping(
     metal::float3x3 _e6 = euler(rotation);
     switch(kind_4) {
         case 0: {
-            out_19 = (_e6 * (v_13 * scale_1)) + at;
+            out_19 = (_e6 * (v_14 * scale_1)) + at;
             return;
         }
         case 1: {
-            metal::float3 _e13 = safe_div3_(metal::transpose(_e6) * (v_13 - at), scale_1);
+            metal::float3 _e13 = safe_div3_(metal::transpose(_e6) * (v_14 - at), scale_1);
             out_19 = _e13;
             return;
         }
         case 2: {
-            out_19 = _e6 * (v_13 * scale_1);
+            out_19 = _e6 * (v_14 * scale_1);
             return;
         }
         default: {
-            metal::float3 _e16 = safe_div3_(v_13, scale_1);
+            metal::float3 _e16 = safe_div3_(v_14, scale_1);
             out_19 = metal::normalize(_e6 * _e16);
             return;
         }
@@ -1748,7 +1748,7 @@ float hash_unit(
 
 void node_white_noise(
     int dims,
-    metal::float3 v_14,
+    metal::float3 v_15,
     float w,
     thread float& value_2,
     thread metal::float3& color_1
@@ -1764,25 +1764,25 @@ void node_white_noise(
             return;
         }
         case 2: {
-            float _e30 = hash_unit(metal::float4(v_14.xy, 0.0, 0.0), 2u);
+            float _e30 = hash_unit(metal::float4(v_15.xy, 0.0, 0.0), 2u);
             value_2 = _e30;
             float _e31 = value_2;
-            float _e37 = hash_unit(metal::float4(v_14.xy, 1.0, 0.0), 3u);
-            float _e43 = hash_unit(metal::float4(v_14.xy, 2.0, 0.0), 3u);
+            float _e37 = hash_unit(metal::float4(v_15.xy, 1.0, 0.0), 3u);
+            float _e43 = hash_unit(metal::float4(v_15.xy, 2.0, 0.0), 3u);
             color_1 = metal::float3(_e31, _e37, _e43);
             return;
         }
         case 3: {
-            float _e48 = hash_unit(metal::float4(v_14, 0.0), 3u);
+            float _e48 = hash_unit(metal::float4(v_15, 0.0), 3u);
             value_2 = _e48;
             float _e49 = value_2;
-            float _e53 = hash_unit(metal::float4(v_14, 1.0), 4u);
-            float _e57 = hash_unit(metal::float4(v_14, 2.0), 4u);
+            float _e53 = hash_unit(metal::float4(v_15, 1.0), 4u);
+            float _e57 = hash_unit(metal::float4(v_15, 2.0), 4u);
             color_1 = metal::float3(_e49, _e53, _e57);
             return;
         }
         default: {
-            metal::float4 k_12 = metal::float4(v_14, w);
+            metal::float4 k_12 = metal::float4(v_15, w);
             float _e61 = hash_unit(k_12, 4u);
             value_2 = _e61;
             float _e62 = value_2;
@@ -1795,10 +1795,10 @@ void node_white_noise(
 }
 
 float flip(
-    float v_15,
+    float v_16,
     uint on
 ) {
-    return (on != 0u) ? -(v_15) : v_15;
+    return (on != 0u) ? -(v_16) : v_16;
 }
 
 float grad(
@@ -1806,7 +1806,7 @@ float grad(
     metal::float4 f_12,
     uint n_8
 ) {
-    bool local_9 = {};
+    bool local_8 = {};
     uint _e4 = hash_of(as_type<metal::uint4>(cell), n_8);
     if (n_8 == 1u) {
         uint h_5 = _e4 & 15u;
@@ -1822,14 +1822,14 @@ float grad(
     if (n_8 == 3u) {
         uint h_7 = _e4 & 15u;
         if (!((h_7 == 12u))) {
-            local_9 = h_7 == 14u;
+            local_8 = h_7 == 14u;
         } else {
-            local_9 = true;
+            local_8 = true;
         }
-        bool _e56 = local_9;
-        float v_25 = (h_7 < 4u) ? f_12.y : (_e56 ? f_12.x : f_12.z);
+        bool _e56 = local_8;
+        float v_28 = (h_7 < 4u) ? f_12.y : (_e56 ? f_12.x : f_12.z);
         float _e69 = flip((h_7 < 8u) ? f_12.x : f_12.y, h_7 & 1u);
-        float _e72 = flip(v_25, h_7 & 2u);
+        float _e72 = flip(v_28, h_7 & 2u);
         return _e69 + _e72;
     }
     uint h_8 = _e4 & 31u;
@@ -1851,9 +1851,9 @@ float snoise(
     uint i_3 = 0u;
     float weight = {};
     metal::float4 big = 0.5 * metal::select(metal::float4(0.0), metal::float4(1.0), metal::abs(p_in) >= metal::float4(1000000.0));
-    metal::float4 p_10 = (p_in - (metal::trunc(p_in / metal::float4(100000.0)) * 100000.0)) + big;
-    metal::float4 lo_4 = metal::floor(p_10);
-    metal::float4 f_21 = p_10 - lo_4;
+    metal::float4 p_11 = (p_in - (metal::trunc(p_in / metal::float4(100000.0)) * 100000.0)) + big;
+    metal::float4 lo_4 = metal::floor(p_11);
+    metal::float4 f_21 = p_11 - lo_4;
     metal::int4 cell_1 = naga_f2i32(lo_4);
     metal::float4 k_13 = ((f_21 * f_21) * f_21) * ((f_21 * ((f_21 * 6.0) - metal::float4(15.0))) + metal::float4(10.0));
     uint2 loop_bound = uint2(4294967295u);
@@ -1944,8 +1944,8 @@ float fractal(
     float value_5 = 0.0;
     float weight_1 = 1.0;
     int i_7 = 0;
+    bool local_9 = {};
     bool local_10 = {};
-    bool local_11 = {};
     float pwr_3 = {};
     float s = {};
     float value_6 = {};
@@ -2103,11 +2103,11 @@ float fractal(
             float _e169 = weight_1;
             if (_e169 > 0.001) {
                 int _e174 = i_7;
-                local_10 = _e174 <= whole;
+                local_9 = _e174 <= whole;
             } else {
-                local_10 = false;
+                local_9 = false;
             }
-            bool _e177 = local_10;
+            bool _e177 = local_9;
             if (_e177) {
             } else {
                 break;
@@ -2132,11 +2132,11 @@ float fractal(
         }
         if (rest != 0.0) {
             float _e204 = weight_1;
-            local_11 = _e204 > 0.001;
+            local_10 = _e204 > 0.001;
         } else {
-            local_11 = false;
+            local_10 = false;
         }
-        bool _e208 = local_11;
+        bool _e208 = local_10;
         if (_e208) {
             float _e209 = value_5;
             float _e210 = weight_1;
@@ -2240,7 +2240,7 @@ void node_noise(
     int dims_1,
     float unit_1,
     int colored,
-    metal::float3 v_16,
+    metal::float3 v_17,
     float w_1,
     float scale_3,
     float detail_in,
@@ -2256,7 +2256,7 @@ void node_noise(
     metal::float4 d_3 = {};
     uint i_10 = 0u;
     uint n_29 = static_cast<uint>(dims_1);
-    p_6 = metal::float4(v_16, w_1) * scale_3;
+    p_6 = metal::float4(v_17, w_1) * scale_3;
     if (n_29 == 1u) {
         p_6 = metal::float4(w_1 * scale_3, 0.0, 0.0, 0.0);
     } else {
@@ -2328,14 +2328,14 @@ metal::int3 naga_f2i32(metal::float3 value) {
 }
 
 void node_checker(
-    metal::float3 v_17,
+    metal::float3 v_18,
     metal::float3 a_18,
     metal::float3 b_18,
     float scale_4,
     thread metal::float3& color_3,
     thread float& fac
 ) {
-    metal::int3 k_14 = naga_f2i32(metal::abs(metal::floor(((v_17 * scale_4) + metal::float3(0.000001)) * 0.999999))) & metal::int3(1);
+    metal::int3 k_14 = naga_f2i32(metal::abs(metal::floor(((v_18 * scale_4) + metal::float3(0.000001)) * 0.999999))) & metal::int3(1);
     bool on_1 = (k_14.x == k_14.y) == (k_14.z != 0);
     color_3 = on_1 ? a_18 : b_18;
     fac = on_1 ? 1.0 : 0.0;
@@ -2344,33 +2344,33 @@ void node_checker(
 
 void node_gradient(
     int kind_7,
-    metal::float3 v_18,
+    metal::float3 v_19,
     thread metal::float3& color_4,
     thread float& fac_1
 ) {
     float f_13 = 0.0;
-    float r_15 = metal::max(0.999999 - metal::length(v_18), 0.0);
+    float r_15 = metal::max(0.999999 - metal::length(v_19), 0.0);
     switch(kind_7) {
         case 0: {
-            f_13 = v_18.x;
+            f_13 = v_19.x;
             break;
         }
         case 1: {
-            float _e15 = sq(metal::max(v_18.x, 0.0));
+            float _e15 = sq(metal::max(v_19.x, 0.0));
             f_13 = _e15;
             break;
         }
         case 2: {
-            float x_13 = metal::saturate(v_18.x);
-            f_13 = ((3.0 * x_13) * x_13) - (((2.0 * x_13) * x_13) * x_13);
+            float x_14 = metal::saturate(v_19.x);
+            f_13 = ((3.0 * x_14) * x_14) - (((2.0 * x_14) * x_14) * x_14);
             break;
         }
         case 3: {
-            f_13 = (v_18.x + v_18.y) * 0.5;
+            f_13 = (v_19.x + v_19.y) * 0.5;
             break;
         }
         case 4: {
-            f_13 = (metal::atan2(v_18.y, v_18.x) / 6.2831855) + 0.5;
+            f_13 = (metal::atan2(v_19.y, v_19.x) / 6.2831855) + 0.5;
             break;
         }
         case 5: {
@@ -2393,7 +2393,7 @@ void node_wave(
     int rings,
     int axis,
     int profile,
-    metal::float3 v_19,
+    metal::float3 v_20,
     float scale_5,
     float distortion_1,
     float detail_1,
@@ -2406,15 +2406,15 @@ void node_wave(
     float n_12 = {};
     metal::float3 q = {};
     float f_14 = {};
-    metal::float3 p_11 = ((v_19 * scale_5) + metal::float3(0.000001)) * 0.999999;
+    metal::float3 p_12 = ((v_20 * scale_5) + metal::float3(0.000001)) * 0.999999;
     if (rings == 0) {
         if (axis == 3) {
-            n_12 = ((p_11.x + p_11.y) + p_11.z) * 10.0;
+            n_12 = ((p_12.x + p_12.y) + p_12.z) * 10.0;
         } else {
-            n_12 = (uint(axis) < 3 ? p_11[axis] : DefaultConstructible()) * 20.0;
+            n_12 = (uint(axis) < 3 ? p_12[axis] : DefaultConstructible()) * 20.0;
         }
     } else {
-        q = p_11;
+        q = p_12;
         if (axis < 3) {
             if (uint(axis) < 3) {
                 q[axis] = 0.0;
@@ -2427,7 +2427,7 @@ void node_wave(
     n_12 = _e42 + phase;
     if (distortion_1 != 0.0) {
         float _e46 = n_12;
-        float _e56 = fractal(1, metal::float4(p_11 * detail_scale, 0.0), 3u, detail_1, rough_1, 2.0, 0.0, 0.0, true);
+        float _e56 = fractal(1, metal::float4(p_12 * detail_scale, 0.0), 3u, detail_1, rough_1, 2.0, 0.0, 0.0, true);
         n_12 = _e46 + (distortion_1 * ((_e56 * 2.0) - 1.0));
     }
     if (profile == 0) {
@@ -2454,15 +2454,15 @@ void node_wave(
 }
 
 float to_average(
-    metal::float3 v_20
+    metal::float3 v_21
 ) {
-    float _e1 = sum3_(v_20);
+    float _e1 = sum3_(v_21);
     return _e1 / 3.0;
 }
 
 void node_magic(
     int depth_1,
-    metal::float3 v_21,
+    metal::float3 v_22,
     float scale_6,
     float distortion_2,
     thread metal::float3& color_6,
@@ -2472,11 +2472,11 @@ void node_magic(
     float y_3 = {};
     float z_4 = {};
     metal::float3 c_21 = {};
-    metal::float3 q_3 = v_21 * scale_6;
-    metal::float3 p_12 = q_3 - ((metal::floor(q_3 / metal::float3(6.2831855)) * 2.0) * 3.1415927);
-    x_10 = metal::sin(((p_12.x + p_12.y) + p_12.z) * 5.0);
-    y_3 = metal::cos(((-(p_12.x) + p_12.y) - p_12.z) * 5.0);
-    z_4 = -(metal::cos(((-(p_12.x) - p_12.y) + p_12.z) * 5.0));
+    metal::float3 q_3 = v_22 * scale_6;
+    metal::float3 p_13 = q_3 - ((metal::floor(q_3 / metal::float3(6.2831855)) * 2.0) * 3.1415927);
+    x_10 = metal::sin(((p_13.x + p_13.y) + p_13.z) * 5.0);
+    y_3 = metal::cos(((-(p_13.x) + p_13.y) - p_13.z) * 5.0);
+    z_4 = -(metal::cos(((-(p_13.x) - p_13.y) + p_13.z) * 5.0));
     if (depth_1 > 0) {
         float _e48 = x_10;
         x_10 = _e48 * distortion_2;
@@ -2586,7 +2586,7 @@ void node_brick(
     int squash_every,
     float shift,
     float squash,
-    metal::float3 v_22,
+    metal::float3 v_23,
     metal::float3 a_19,
     metal::float3 b_19,
     metal::float3 mortar,
@@ -2601,17 +2601,17 @@ void node_brick(
 ) {
     float width = {};
     float moved = 0.0;
-    bool local_12 = {};
+    bool local_11 = {};
     float f_15 = 0.0;
-    metal::float3 p_13 = v_22 * scale_7;
-    int row = naga_f2i32(metal::floor(p_13.y / height));
+    metal::float3 p_14 = v_23 * scale_7;
+    int row = naga_f2i32(metal::floor(p_14.y / height));
     width = width_in;
     if (shift_every != 0) {
-        local_12 = squash_every != 0;
+        local_11 = squash_every != 0;
     } else {
-        local_12 = false;
+        local_11 = false;
     }
-    bool _e31 = local_12;
+    bool _e31 = local_11;
     if (_e31) {
         if (naga_mod(row, squash_every) == 0) {
             float _e35 = width;
@@ -2624,15 +2624,15 @@ void node_brick(
     }
     float _e43 = moved;
     float _e45 = width;
-    int brick = naga_f2i32(metal::floor((p_13.x + _e43) / _e45));
+    int brick = naga_f2i32(metal::floor((p_14.x + _e43) / _e45));
     float _e50 = moved;
     float _e52 = width;
-    float x_14 = (p_13.x + _e50) - (_e52 * static_cast<float>(brick));
-    float y_5 = p_13.y - (height * static_cast<float>(row));
+    float x_15 = (p_14.x + _e50) - (_e52 * static_cast<float>(brick));
+    float y_5 = p_14.y - (height * static_cast<float>(row));
     float _e65 = integer_noise(as_type<int>(as_type<uint>(row << 16u) + as_type<uint>(brick & 65535)));
     float tint_1 = metal::saturate(_e65 + bias);
     float _e69 = width;
-    float near = metal::min(metal::min(x_14, y_5), metal::min(_e69 - x_14, height - y_5));
+    float near = metal::min(metal::min(x_15, y_5), metal::min(_e69 - x_15, height - y_5));
     if (near < size) {
         f_15 = 1.0;
         if (soft != 0.0) {
@@ -2660,12 +2660,12 @@ void select_closure(
     }
     float _e12 = uint(k_4) < 3 ? sd.bins.inner[k_4].total : DefaultConstructible();
     float total = _e12 + _e5;
-    float x_15 = _e5 / total;
+    float x_16 = _e5 / total;
     float r_16 = uint(k_4) < 3 ? sd.bins.inner[k_4].rand : DefaultConstructible();
     if (uint(k_4) < 3) {
         sd.bins.inner[k_4].total = total;
     }
-    if (r_16 < x_15) {
+    if (r_16 < x_16) {
         if (uint(k_4) < 3) {
             sd.bins.inner[k_4].kind = kind_8;
         }
@@ -2682,12 +2682,12 @@ void select_closure(
             sd.bins.inner[k_4].chosen = _e5;
         }
         if (uint(k_4) < 3) {
-            sd.bins.inner[k_4].rand = r_16 / x_15;
+            sd.bins.inner[k_4].rand = r_16 / x_16;
         }
         return;
     } else {
         if (uint(k_4) < 3) {
-            sd.bins.inner[k_4].rand = (r_16 - x_15) / (1.0 - x_15);
+            sd.bins.inner[k_4].rand = (r_16 - x_16) / (1.0 - x_16);
         }
         return;
     }
@@ -2697,8 +2697,8 @@ Closures tree(
     device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
-    metal::float4 t_3 = uint(0) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[0] : DefaultConstructible();
-    return Closures {naga_f2u32(t_3.x), t_3.y != 0.0, t_3.z != 0.0};
+    metal::float4 t_4 = uint(0) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[0] : DefaultConstructible();
+    return Closures {naga_f2u32(t_4.x), t_4.y != 0.0, t_4.z != 0.0};
 }
 
 void add_diffuse(
@@ -2708,21 +2708,21 @@ void add_diffuse(
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
+    bool local_12 = {};
     bool local_13 = {};
-    bool local_14 = {};
     Closures _e2 = tree(params, _buffer_sizes);
     if (!(_e2.coat)) {
-        local_13 = _e2.translucent;
+        local_12 = _e2.translucent;
+    } else {
+        local_12 = false;
+    }
+    bool _e11 = local_12;
+    if (_e11) {
+        local_13 = _e2.bins > 1u;
     } else {
         local_13 = false;
     }
-    bool _e11 = local_13;
-    if (_e11) {
-        local_14 = _e2.bins > 1u;
-    } else {
-        local_14 = false;
-    }
-    bool _e18 = local_14;
+    bool _e18 = local_13;
     select_closure(_e18 ? 1u : 0u, CL_DIFFUSE, color_9, n_15, metal::float3(0.0), sd);
     return;
 }
@@ -2736,15 +2736,15 @@ void add_reflection(
     constant _mslBufferSizes& _buffer_sizes
 ) {
     uint k_5 = {};
-    bool local_15 = {};
+    bool local_14 = {};
     Closures _e3 = tree(params, _buffer_sizes);
     k_5 = _e3.bins - 1u;
     if (_e3.coat) {
-        local_15 = _e3.bins > 1u;
+        local_14 = _e3.bins > 1u;
     } else {
-        local_15 = false;
+        local_14 = false;
     }
-    bool _e15 = local_15;
+    bool _e15 = local_14;
     if (_e15) {
         bool _e18 = sd.odd;
         if (!(_e18)) {
@@ -3130,8 +3130,8 @@ metal::float3 conductor(
     metal::float3 cc = metal::float3(c_27 * c_27);
     metal::float3 f_23 = (eta_1 * eta_1) + (k_6 * k_6);
     metal::float3 two = (2.0 * eta_1) * c_27;
-    metal::float3 t_4 = f_23 * cc;
-    return ((((t_4 - two) + metal::float3(1.0)) / ((t_4 + two) + metal::float3(1.0))) + (((f_23 - two) + cc) / ((f_23 + two) + cc))) * 0.5;
+    metal::float3 t_5 = f_23 * cc;
+    return ((((t_5 - two) + metal::float3(1.0)) / ((t_5 + two) + metal::float3(1.0))) + (((f_23 - two) + cc) / ((f_23 + two) + cc))) * 0.5;
 }
 
 void node_metallic(
@@ -3243,7 +3243,7 @@ void node_principled(
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
-    bool local_16 = {};
+    bool local_15 = {};
     metal::float3 weight_17 = {};
     metal::float3 diffuse_1 = metal::float3(0.0);
     float fuzz_nv = {};
@@ -3266,18 +3266,18 @@ void node_principled(
     float sheen = metal::max(sheen_weight_in, 0.0);
     bool is_thin = thin != 0.0;
     if (!(is_thin)) {
-        local_16 = multi_in != 0.0;
+        local_15 = multi_in != 0.0;
     } else {
-        local_16 = true;
+        local_15 = true;
     }
-    bool multi_6 = local_16;
+    bool multi_6 = local_15;
     float multi_f = multi_6 ? 1.0 : 0.0;
     metal::float3 _e67 = sd.n;
     metal::float3 _e68 = normalize_or(n_in_5, _e67);
     metal::float3 _e71 = sd.n;
     metal::float3 _e72 = normalize_or(coat_n, _e71);
-    metal::float3 v_26 = sd.v;
-    float nv_1 = metal::dot(_e68, v_26);
+    metal::float3 v_29 = sd.v;
+    float nv_1 = metal::dot(_e68, v_29);
     metal::float3 _e79 = sd.transmittance;
     sd.transmittance = _e79 + metal::float3((1.0 - alpha_3) * weight_in);
     weight_17 = metal::float3(weight_in * alpha_3);
@@ -3285,7 +3285,7 @@ void node_principled(
         fuzz_nv = nv_1;
         if (coat > 0.0) {
             metal::float3 _e97 = safe_normalize(metal::mix(_e68, _e72, coat));
-            fuzz_nv = metal::dot(_e97, v_26);
+            fuzz_nv = metal::dot(_e97, v_29);
         }
         float _e103 = fuzz_nv;
         float _e106 = fuzz_albedo(metal::saturate(_e103), metal::saturate(sheen_roughness));
@@ -3297,7 +3297,7 @@ void node_principled(
         weight_17 = _e111;
     }
     if (coat != 0.0) {
-        float cnv = metal::dot(_e72, v_26);
+        float cnv = metal::dot(_e72, v_29);
         float _e115 = f0_from_ior(coat_ior);
         float _e116 = sq(_e115);
         Both _e123 = bsdf(metal::float3(_e116), metal::float3(1.0), metal::float3(1.0), cnv, coat_r, coat_ior, false, util_tx, smp);
@@ -3405,11 +3405,11 @@ float fresnel_cos(
     g_1 = metal::sqrt(_e13);
     float _e15 = g_1;
     float _e17 = g_1;
-    float a_26 = (_e15 - c_33) / (_e17 + c_33);
+    float a_27 = (_e15 - c_33) / (_e17 + c_33);
     float _e20 = g_1;
     float _e25 = g_1;
     float b_23 = ((c_33 * (_e20 + c_33)) - 1.0) / ((c_33 * (_e25 - c_33)) + 1.0);
-    return ((0.5 * a_26) * a_26) * (1.0 + (b_23 * b_23));
+    return ((0.5 * a_27) * a_27) * (1.0 + (b_23 * b_23));
 }
 
 void node_fresnel(
@@ -3430,7 +3430,7 @@ void node_layer_weight(
     float blend_1,
     metal::float3 n_in_6,
     thread float& fresnel,
-    thread float& facing_1,
+    thread float& facing_2,
     thread Shading& sd
 ) {
     float f_16 = {};
@@ -3448,7 +3448,7 @@ void node_layer_weight(
         f_16 = metal::pow(_e31, (b_24 < 0.5) ? (2.0 * b_24) : (0.5 / (1.0 - b_24)));
     }
     float _e42 = f_16;
-    facing_1 = 1.0 - _e42;
+    facing_2 = 1.0 - _e42;
     return;
 }
 
@@ -3522,9 +3522,9 @@ void nodetree(
 }
 
 metal::float3 unpack_normal(
-    uint v_23
+    uint v_24
 ) {
-    return metal::max(static_cast<metal::float3>(metal::int3(static_cast<int>(v_23 << 22u) >> 22u, static_cast<int>(v_23 << 12u) >> 22u, static_cast<int>(v_23 << 2u) >> 22u)) / metal::float3(511.0), metal::float3(-1.0));
+    return metal::max(static_cast<metal::float3>(metal::int3(static_cast<int>(v_24 << 22u) >> 22u, static_cast<int>(v_24 << 12u) >> 22u, static_cast<int>(v_24 << 2u) >> 22u)) / metal::float3(511.0), metal::float3(-1.0));
 }
 
 void start(
@@ -3576,6 +3576,83 @@ void start(
     }
     sd.odd = true;
     return;
+}
+
+uint pcg_one(
+    uint x_11
+) {
+    uint state = (x_11 * 747796405u) + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float pcg_of(
+    metal::float3 v_25
+) {
+    metal::uint3 a_28 = as_type<metal::uint3>(v_25);
+    uint _e3 = pcg_one(a_28.x);
+    uint _e6 = pcg_one(_e3 + a_28.y);
+    uint _e9 = pcg_one(_e6 + a_28.z);
+    return static_cast<float>(_e9) / 4294967300.0;
+}
+
+float alpha_threshold(
+    metal::float3 p_9,
+    float slope,
+    constant Uniforms& u
+) {
+    float t = {};
+    float scale_10 = metal::log2(1.0 / (0.1 * slope));
+    float k_15 = metal::fract(scale_10);
+    float _e12 = pcg_of(metal::floor(metal::exp2(metal::floor(scale_10)) * p_9));
+    float _e17 = pcg_of(metal::floor(metal::exp2(metal::ceil(scale_10)) * p_9));
+    float x_17 = metal::mix(_e12, _e17, k_15);
+    float a_29 = metal::min(k_15, 1.0 - k_15);
+    float b_25 = 1.0 - a_29;
+    t = (x_17 - (0.5 * a_29)) / b_25;
+    if (x_17 >= b_25) {
+        float _e32 = sq(1.0 - x_17);
+        t = 1.0 - (_e32 / ((2.0 * a_29) * b_25));
+    } else {
+        if (x_17 < a_29) {
+            t = (x_17 * x_17) / ((2.0 * a_29) * b_25);
+        }
+    }
+    float _e45 = t;
+    float _e49 = u.rng.y;
+    return metal::clamp(metal::fract(_e45 + _e49), 0.000001, 1.0);
+}
+
+float pcg_4d(
+    metal::float4 v_26
+) {
+    metal::uint4 a_20 = {};
+    a_20 = (as_type<metal::uint4>(v_26) * 1664525u) + metal::uint4(1013904223u);
+    uint _e9 = a_20.x;
+    uint _e11 = a_20.y;
+    uint _e13 = a_20.w;
+    a_20.x = _e9 + (_e11 * _e13);
+    uint _e17 = a_20.y;
+    uint _e19 = a_20.z;
+    uint _e21 = a_20.x;
+    a_20.y = _e17 + (_e19 * _e21);
+    uint _e25 = a_20.z;
+    uint _e27 = a_20.x;
+    uint _e29 = a_20.y;
+    a_20.z = _e25 + (_e27 * _e29);
+    uint _e33 = a_20.w;
+    uint _e35 = a_20.y;
+    uint _e37 = a_20.z;
+    a_20.w = _e33 + (_e35 * _e37);
+    metal::uint4 _e40 = a_20;
+    metal::uint4 _e41 = a_20;
+    a_20 = _e40 ^ (_e41 >> metal::uint4(16u));
+    uint _e47 = a_20.x;
+    uint _e49 = a_20.y;
+    uint _e51 = a_20.w;
+    a_20.x = _e47 + (_e49 * _e51);
+    uint _e55 = a_20.x;
+    return static_cast<float>(_e55) / 4294967300.0;
 }
 
 metal::float4 world_color(
@@ -3677,7 +3754,6 @@ fragment fsOutput fs(
     Shading sd = {};
     const V v = { pos, varyings_1.world, varyings_1.normal, varyings_1.ids, {}, varyings_1.local };
     metal::float3 n = {};
-    bool local = {};
     GBuffer out_1 = {};
     uint kinds = 0u;
     uint k = 0u;
@@ -3692,9 +3768,9 @@ fragment fsOutput fs(
         metal::float3 _e21 = n;
         n = -(_e21);
     }
-    metal::float3 _e24 = metal::dfdy(v.world);
-    metal::float3 _e26 = metal::dfdx(v.world);
-    metal::float3 ng_1 = metal::normalize(metal::cross(_e24, _e26));
+    metal::float3 across = metal::dfdx(v.world);
+    metal::float3 down = metal::dfdy(v.world);
+    metal::float3 ng_1 = metal::normalize(metal::cross(down, across));
     metal::float3 _e30 = n;
     start(v.world, _e30, front_1, _e16, u, util_tx, smp, params, sd, objects, _buffer_sizes);
     sd.ng = ng_1;
@@ -3710,114 +3786,154 @@ fragment fsOutput fs(
     float holdout = metal::saturate(_e63);
     metal::float3 _e67 = sd.transmittance;
     float _e68 = to_average(_e67);
-    float through_1 = metal::saturate(_e68 + holdout);
-    if (through_1 > 0.0) {
-        metal::float3 _e77 = sd.transmittance;
-        float _e78 = to_average(_e77);
-        float _e86 = u.rng.y;
-        local = (1.0 - metal::saturate(_e78)) <= metal::fract(_e16.y + _e86);
-    } else {
-        local = false;
-    }
-    bool _e91 = local;
-    if (_e91) {
+    metal::float3 _e71 = sd.p;
+    float _e75 = alpha_threshold(_e71, metal::max(metal::length(across), metal::length(down)), u);
+    if (_e68 > _e75) {
         metal::discard_fragment();
     }
-    metal::float3 _e96 = sd.emission;
-    out_1.emit = metal::float4(_e96, holdout);
-    metal::float3 _e100 = sd.transmittance;
-    float _e101 = to_average(_e100);
-    float scale_10 = 1.0 / metal::max(1.0 - metal::saturate(_e101), 0.00001);
-    metal::float4 _e111 = out_1.emit;
-    out_1.emit = metal::float4((_e111.xyz * scale_10) * (1.0 - holdout), holdout);
+    metal::float3 _e81 = sd.emission;
+    out_1.emit = metal::float4(_e81, holdout);
+    metal::float3 _e85 = sd.transmittance;
+    float _e86 = to_average(_e85);
+    float scale_11 = 1.0 / metal::max(1.0 - metal::saturate(_e86), 0.00001);
+    metal::float4 _e96 = out_1.emit;
+    out_1.emit = metal::float4((_e96.xyz * scale_11) * (1.0 - holdout), holdout);
     uint2 loop_bound_9 = uint2(4294967295u);
     bool loop_init_9 = true;
     while(true) {
         if (metal::all(loop_bound_9 == uint2(0u))) { break; }
         loop_bound_9 -= uint2(loop_bound_9.y == 0u, 1u);
         if (!loop_init_9) {
-            uint _e178 = k;
-            k = _e178 + 1u;
+            uint _e163 = k;
+            k = _e163 + 1u;
         }
         loop_init_9 = false;
-        uint _e122 = k;
-        if (_e122 < 3u) {
+        uint _e107 = k;
+        if (_e107 < 3u) {
         } else {
             break;
         }
         {
-            uint _e127 = k;
-            uint _e130 = uint(_e127) < 3 ? sd.bins.inner[_e127].kind : DefaultConstructible();
-            if (_e130 == CL_NONE) {
-                uint _e135 = k;
-                metal::float3 _e140 = sd.n;
-                if (uint(_e135) < 3) {
-                    sd.bins.inner[_e135].n = _e140;
+            uint _e112 = k;
+            uint _e115 = uint(_e112) < 3 ? sd.bins.inner[_e112].kind : DefaultConstructible();
+            if (_e115 == CL_NONE) {
+                uint _e120 = k;
+                metal::float3 _e125 = sd.n;
+                if (uint(_e120) < 3) {
+                    sd.bins.inner[_e120].n = _e125;
                 }
                 continue;
             }
-            uint _e143 = k;
-            metal::float3 _e146 = uint(_e143) < 3 ? sd.bins.inner[_e143].color : DefaultConstructible();
-            uint _e149 = k;
-            float _e152 = uint(_e149) < 3 ? sd.bins.inner[_e149].total : DefaultConstructible();
-            uint _e155 = k;
-            float _e158 = uint(_e155) < 3 ? sd.bins.inner[_e155].chosen : DefaultConstructible();
-            if (uint(_e143) < 3) {
-                sd.bins.inner[_e143].color = _e146 * (((_e152 / _e158) * scale_10) * (1.0 - holdout));
+            uint _e128 = k;
+            metal::float3 _e131 = uint(_e128) < 3 ? sd.bins.inner[_e128].color : DefaultConstructible();
+            uint _e134 = k;
+            float _e137 = uint(_e134) < 3 ? sd.bins.inner[_e134].total : DefaultConstructible();
+            uint _e140 = k;
+            float _e143 = uint(_e140) < 3 ? sd.bins.inner[_e140].chosen : DefaultConstructible();
+            if (uint(_e128) < 3) {
+                sd.bins.inner[_e128].color = _e131 * (((_e137 / _e143) * scale_11) * (1.0 - holdout));
             }
-            uint _e165 = kinds;
-            uint _e168 = k;
-            uint _e171 = uint(_e168) < 3 ? sd.bins.inner[_e168].kind : DefaultConstructible();
-            uint _e173 = k;
-            kinds = _e165 | (_e171 << (4u * _e173));
+            uint _e150 = kinds;
+            uint _e153 = k;
+            uint _e156 = uint(_e153) < 3 ? sd.bins.inner[_e153].kind : DefaultConstructible();
+            uint _e158 = k;
+            kinds = _e150 | (_e156 << (4u * _e158));
         }
     }
-    metal::float3 _e185 = sd.bins.inner[0].color;
-    float _e191 = sd.bins.inner[0].data[0];
-    out_1.bin0_ = metal::float4(_e185, _e191);
-    metal::float3 _e198 = sd.bins.inner[1].color;
-    float _e204 = sd.bins.inner[1].data[0];
-    out_1.bin1_ = metal::float4(_e198, _e204);
-    metal::float3 _e211 = sd.bins.inner[2].color;
-    float _e217 = sd.bins.inner[2].data[0];
-    out_1.bin2_ = metal::float4(_e211, _e217);
-    metal::float3 _e224 = sd.bins.inner[0].n;
-    metal::float2 _e225 = normal_pack(_e224);
-    metal::float3 _e230 = sd.bins.inner[1].n;
-    metal::float2 _e231 = normal_pack(_e230);
-    out_1.normals = metal::float4(_e225, _e231);
-    metal::float3 _e238 = sd.bins.inner[2].n;
-    metal::float2 _e239 = normal_pack(_e238);
-    metal::float3 _e244 = sd.bins.inner[0].data;
-    out_1.extra = metal::float4(_e239, _e244.yz);
-    uint _e247 = kinds;
-    if (_e247 != 0u) {
-        metal::float3 _e254 = sd.bins.inner[0].n;
-        n0_ = _e254;
-        uint _e256 = kinds;
-        if ((_e256 & 15u) == 0u) {
-            metal::float3 _e265 = sd.bins.inner[1].n;
-            metal::float3 _e270 = sd.bins.inner[2].n;
-            uint _e271 = kinds;
-            n0_ = ((_e271 & 240u) == 0u) ? _e270 : _e265;
+    metal::float3 _e170 = sd.bins.inner[0].color;
+    float _e176 = sd.bins.inner[0].data[0];
+    out_1.bin0_ = metal::float4(_e170, _e176);
+    metal::float3 _e183 = sd.bins.inner[1].color;
+    float _e189 = sd.bins.inner[1].data[0];
+    out_1.bin1_ = metal::float4(_e183, _e189);
+    metal::float3 _e196 = sd.bins.inner[2].color;
+    float _e202 = sd.bins.inner[2].data[0];
+    out_1.bin2_ = metal::float4(_e196, _e202);
+    metal::float3 _e209 = sd.bins.inner[0].n;
+    metal::float2 _e210 = normal_pack(_e209);
+    metal::float3 _e215 = sd.bins.inner[1].n;
+    metal::float2 _e216 = normal_pack(_e215);
+    out_1.normals = metal::float4(_e210, _e216);
+    metal::float3 _e223 = sd.bins.inner[2].n;
+    metal::float2 _e224 = normal_pack(_e223);
+    metal::float3 _e229 = sd.bins.inner[0].data;
+    out_1.extra = metal::float4(_e224, _e229.yz);
+    uint _e232 = kinds;
+    if (_e232 != 0u) {
+        metal::float3 _e239 = sd.bins.inner[0].n;
+        n0_ = _e239;
+        uint _e241 = kinds;
+        if ((_e241 & 15u) == 0u) {
+            metal::float3 _e250 = sd.bins.inner[1].n;
+            metal::float3 _e255 = sd.bins.inner[2].n;
+            uint _e256 = kinds;
+            n0_ = ((_e256 & 240u) == 0u) ? _e255 : _e250;
         }
-        uint _e277 = kinds;
-        metal::float3 _e278 = n0_;
-        uint _e279 = face_normal_pack(ng_1, _e278);
-        kinds = _e277 | _e279;
+        uint _e262 = kinds;
+        metal::float3 _e263 = n0_;
+        uint _e264 = face_normal_pack(ng_1, _e263);
+        kinds = _e262 | _e264;
     }
-    uint _e282 = kinds;
-    out_1.kinds = _e282;
-    GBuffer _e283 = out_1;
-    const auto _tmp = _e283;
+    uint _e267 = kinds;
+    out_1.kinds = _e267;
+    GBuffer _e268 = out_1;
+    const auto _tmp = _e268;
     return fsOutput { _tmp.emit, _tmp.bin0_, _tmp.bin1_, _tmp.bin2_, _tmp.normals, _tmp.extra, _tmp.kinds };
+}
+
+
+struct fs_shadowInput {
+    metal::float3 world [[user(loc0), center_perspective]];
+    metal::float3 normal [[user(loc1), center_perspective]];
+    metal::uint2 ids [[user(loc2), flat]];
+    metal::float3 local [[user(loc3), center_perspective]];
+};
+fragment void fs_shadow(
+  fs_shadowInput varyings_2 [[stage_in]]
+, metal::float4 pos_1 [[position]]
+, bool facing_1 [[front_facing]]
+, constant Uniforms& u [[buffer(0)]]
+, metal::texture2d_array<float, metal::access::sample> util_tx [[texture(6)]]
+, metal::sampler smp [[sampler(7)]]
+, device type_16 const& params [[buffer(1)]]
+, device type_18 const& objects [[buffer(2)]]
+, constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
+) {
+    Shading sd = {};
+    const V v_1 = { pos_1, varyings_2.world, varyings_2.normal, varyings_2.ids, {}, varyings_2.local };
+    uint _e4 = v_1.ids.x;
+    uint _e8 = uint(_e4) < 1 + (_buffer_sizes.size5 - 0 - 192) / 192 ? objects[_e4].info.x : DefaultConstructible();
+    bool front_2 = facing_1 != ((_e8 & 8u) != 0u);
+    metal::float4 _e22 = blue_noise(v_1.pos.xy, util_tx);
+    start(v_1.world, metal::normalize(front_2 ? v_1.normal : -(v_1.normal)), front_2, _e22, u, util_tx, smp, params, sd, objects, _buffer_sizes);
+    metal::float3 _e26 = metal::dfdy(v_1.world);
+    metal::float3 _e28 = metal::dfdx(v_1.world);
+    sd.ng = metal::normalize(metal::cross(_e26, _e28));
+    sd.object = v_1.ids.x;
+    uint _e40 = v_1.ids.x;
+    metal::float4 _e43 = uint(_e40) < 1 + (_buffer_sizes.size5 - 0 - 192) / 192 ? objects[_e40].space : DefaultConstructible();
+    uint _e48 = v_1.ids.x;
+    metal::float4 _e51 = uint(_e48) < 1 + (_buffer_sizes.size5 - 0 - 192) / 192 ? objects[_e48].span : DefaultConstructible();
+    metal::float3 _e53 = safe_div3_(v_1.local - _e43.xyz, _e51.xyz);
+    sd.orco = metal::float3(0.5) + (0.5 * _e53);
+    nodetree(u, util_tx, smp, params, sd, objects, _buffer_sizes);
+    metal::float3 _e61 = sd.transmittance;
+    float _e62 = to_average(_e61);
+    metal::float3 _e65 = sd.p;
+    float _e69 = u.rng.y;
+    float _e71 = pcg_4d(metal::float4(_e65, _e69));
+    if (_e62 > _e71) {
+        metal::discard_fragment();
+    } else {
+        return;
+    }
 }
 
 
 struct vs_worldInput {
 };
 struct vs_worldOutput {
-    metal::float4 member_2 [[position]];
+    metal::float4 member_3 [[position]];
 };
 vertex vs_worldOutput vs_world(
   uint i_1 [[vertex_id]]
@@ -3865,7 +3981,7 @@ fragment fs_worldOutput fs_world(
 struct fs_probeInput {
 };
 struct fs_probeOutput {
-    metal::float4 member_4 [[color(0)]];
+    metal::float4 member_5 [[color(0)]];
 };
 fragment fs_probeOutput fs_probe(
   metal::float4 frag_1 [[position]]

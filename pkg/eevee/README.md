@@ -43,7 +43,8 @@ one pass lights that, and the film adds it through the pixel filter.
   `cargo run --locked --manifest-path pkg/eevee/tools/metal/Cargo.toml`. It checks the WGSL as well.
 - A node function's name must not end in a digit, since the translation renames those.
 - `shadows.blood` gives each lamp depth maps: one for a spot, five for a wide spot or an area, six for a
-  point, and for the sun five around the camera. They are drawn with the first sample only. All have one size,
+  point, and for the sun five around the camera. They are drawn with the first
+  sample, and those with something see-through again with each. All have one size,
   the largest up to 4096 that fits into 512 MB, where Blender makes pages as fine as the picture needs.
 - `data/agx.bin` is the table of Blender's AgX view, from `tools/agx.py`.
 - `data/utility.bin` holds EEVEE's look-up tables, from `tools/luts.py`.
@@ -56,10 +57,10 @@ for n in sun point spot area disk world all; do out/eevee.main out/eevee/$n.json
 python3 pkg/eevee/tools/compare.py out/eevee     # needs numpy and Pillow
 ```
 
-The tests compare four small pictures with `fixtures/`, made with `.. scene.py -- pkg/eevee/fixtures
+The tests compare five small pictures with `fixtures/`, made with `.. scene.py -- pkg/eevee/fixtures
 fixtures`. They draw only with `VIEWPORT_GPU_TEST=1`.
 
-Not here yet: shadows of see-through materials, shadow jitter, ray tracing, light probes, volumes, the blur of subsurface scattering, depth of
+Not here yet: shadow jitter, ray tracing, light probes, volumes, the blur of subsurface scattering, depth of
 field, motion blur, passes, bump and displacement, images and UV maps, and Voronoi, Gabor and sky textures.
 With `_shadows` after their name the scenes with lamps have shadows; there are `ortho_shadows` and
-`street_shadows` too. `scene.py` also makes `textures`, `maths` and `colors`: a ball for each choice of each node.
+`street_shadows` and `veil_shadows` too. `scene.py` also makes `textures`, `maths` and `colors`: a ball for each choice of each node.

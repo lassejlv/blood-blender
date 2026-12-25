@@ -378,6 +378,28 @@ fn start(p: vec3f, n: vec3f, front: bool, noise: vec4f) {
     for (var k = 0u; k < 3u; k++) { sd.bins[k].rand = r; }
     sd.odd = true;
 }
+fn pcg_one(x: u32) -> u32 {
+    let state = x * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+fn pcg_of(v: vec3f) -> f32 {
+    let a = bitcast<vec3u>(v);
+    return f32(pcg_one(pcg_one(pcg_one(a.x) + a.y) + a.z)) / 4294967296.0;
+}
+// How see-through a point must be to be left out of this sample: noise that sticks to the world and is
+// finer than a pixel (eevee_transparency.bsl.hh), so that things behind each other choose on their own.
+fn alpha_threshold(p: vec3f, slope: f32) -> f32 {
+    let scale = log2(1.0 / (0.1 * slope));
+    let k = fract(scale);
+    let x = mix(pcg_of(floor(exp2(floor(scale)) * p)), pcg_of(floor(exp2(ceil(scale)) * p)), k);
+    let a = min(k, 1.0 - k);
+    let b = 1.0 - a;
+    var t = (x - 0.5 * a) / b;
+    if (x >= b) { t = 1.0 - sq(1.0 - x) / (2.0 * a * b); }
+    else if (x < a) { t = x * x / (2.0 * a * b); }
+    return clamp(fract(t + u.rng.y), 1e-6, 1.0);
+}
 @fragment fn fs(v: V, @builtin(front_facing) facing: bool) -> GBuffer {
     let mirrored = (objects[v.ids.x].info.x & 8u) != 0u;
     let front = facing != mirrored;
@@ -385,15 +407,16 @@ fn start(p: vec3f, n: vec3f, front: bool, noise: vec4f) {
     var n = normalize(v.normal);
     if (!front) { n = -n; }
     // Across the pixel, up being the way the picture goes, so that it points out of the front.
-    let ng = normalize(cross(dpdy(v.world), dpdx(v.world)));
+    let across = dpdx(v.world);
+    let down = dpdy(v.world);
+    let ng = normalize(cross(down, across));
     start(v.world, n, front, noise);
     sd.ng = ng;
     sd.object = v.ids.x;
     sd.orco = 0.5 + 0.5 * safe_div3(v.local - objects[v.ids.x].space.xyz, objects[v.ids.x].span.xyz);
     nodetree();
     let holdout = saturate(sd.holdout);
-    let through = saturate(to_average(sd.transmittance) + holdout);
-    if (through > 0.0 && 1.0 - saturate(to_average(sd.transmittance)) <= fract(noise.y + u.rng.y)) { discard; }
+    if (to_average(sd.transmittance) > alpha_threshold(sd.p, max(length(across), length(down)))) { discard; }
     var out: GBuffer;
     out.emit = vec4f(sd.emission, holdout);
     // A pixel that is there stands for all that is not see-through.
@@ -417,6 +440,24 @@ fn start(p: vec3f, n: vec3f, front: bool, noise: vec4f) {
     }
     out.kinds = kinds;
     return out;
+}
+
+// The shadow of a material that is see-through in part: some of its points, others with each sample.
+fn pcg_4d(v: vec4f) -> f32 {
+    var a = bitcast<vec4u>(v) * 1664525u + 1013904223u;
+    a.x += a.y * a.w; a.y += a.z * a.x; a.z += a.x * a.y; a.w += a.y * a.z;
+    a ^= a >> vec4u(16u);
+    a.x += a.y * a.w;
+    return f32(a.x) / 4294967296.0;
+}
+@fragment fn fs_shadow(v: V, @builtin(front_facing) facing: bool) {
+    let front = facing != ((objects[v.ids.x].info.x & 8u) != 0u);
+    start(v.world, normalize(select(-v.normal, v.normal, front)), front, blue_noise(v.pos.xy));
+    sd.ng = normalize(cross(dpdy(v.world), dpdx(v.world)));
+    sd.object = v.ids.x;
+    sd.orco = 0.5 + 0.5 * safe_div3(v.local - objects[v.ids.x].space.xyz, objects[v.ids.x].span.xyz);
+    nodetree();
+    if (to_average(sd.transmittance) > pcg_4d(vec4f(sd.p, u.rng.y))) { discard; }
 }
 
 // The world seen by the camera: a triangle behind everything.

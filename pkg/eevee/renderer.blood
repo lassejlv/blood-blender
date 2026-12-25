@@ -10,14 +10,12 @@ struct GpuMesh {
     positions: u64, corners: u64, tris: u64
     /// First index and count of the triangles of each material.
     parts: Vec<(u32, u32, u32)>
-    /// Indices of all of them.
-    count: u32
     /// The middle and half the size: where generated coordinates go from 0 to 1.
     box: (math.Vec3, math.Vec3)
 }
 
 /// A material's shader. Trees with the same nodes share it.
-priv struct Program { body: str, shader: u64, surface: u64, world: u64, probe: u64 }
+priv struct Program { body: str, shader: u64, surface: u64, world: u64, probe: u64, shadow: u64 }
 
 @derive(Copy)
 priv struct Targets { w: u32, h: u32, depth: u64, emit: u64, bins: [u64; 3], normal: u64, extra: u64, kinds: u64, lit: u64, film: [u64; 2], final: u64 }
@@ -116,7 +114,7 @@ pub fn Renderer.close(move r: Renderer) needs { viewport.gpu.Driver } {
     r.free_targets()
     r.maps.free(g)
     for x in [r.probe, r.utility, r.agx] { if x != 0 { viewport.gpu.Driver.texture_free(g, x) } }
-    for p in r.programs { for x in [p.surface, p.world, p.probe] { if x != 0 { viewport.gpu.Driver.pipeline_free(g, x) } }; viewport.gpu.Driver.shader_free(g, p.shader) }
+    for p in r.programs { for x in [p.surface, p.world, p.probe, p.shadow] { if x != 0 { viewport.gpu.Driver.pipeline_free(g, x) } }; viewport.gpu.Driver.shader_free(g, p.shader) }
     for x in [r.p.light, r.p.shadow, r.p.blur, r.p.sum, r.p.add, r.p.linear, r.p.show] { viewport.gpu.Driver.pipeline_free(g, x) }
     for s in r.shaders { viewport.gpu.Driver.shader_free(g, s) }
     if r.owner { viewport.gpu.Driver.close(g) }
@@ -163,7 +161,7 @@ priv fn upload(g: u64, m: viewport.Mesh) -> GpuMesh needs { viewport.gpu.Driver 
         if tris.len() > from { parts.push((k, from.to_u32(), (tris.len() - from).to_u32())) }
     }
     GpuMesh {
-        id: m.id, revision: m.revision, used: true, parts, count: tris.len().to_u32(), box
+        id: m.id, revision: m.revision, used: true, parts, box
         positions: viewport.gpu.storage_f32(g, points), corners: viewport.gpu.storage_u32(g, shape.corners), tris: viewport.gpu.storage_u32(g, tris, viewport.gpu.BUF_INDEX)
     }
 }
@@ -224,7 +222,7 @@ priv fn Renderer.program(mut r: Renderer, body: str, world: bool) -> u64 needs {
     if i == r.programs.len() {
         let shader = viewport.gpu.Driver.shader_text(g, splice(r.surface.text, body, r.language), r.surface.sizes())
         if shader == 0 { fail .Refused { why: viewport.gpu.take_error(g) ?? "a material's shader" } }
-        r.programs.push(Program { body: body.clone(), shader, surface: 0, world: 0, probe: 0 })
+        r.programs.push(Program { body: body.clone(), shader, surface: 0, world: 0, probe: 0, shadow: 0 })
     }
     let shader = r.programs[i].shader
     let half = viewport.gpu.Target { format: viewport.gpu.RGBA16F }
@@ -237,6 +235,12 @@ priv fn Renderer.program(mut r: Renderer, body: str, world: bool) -> u64 needs {
         r.programs[i].surface = viewport.gpu.pipeline(g, shader, viewport.gpu.PipelineSpec { vs: "vs", fs: "fs", targets: into.clone(), binds: 0xDF, depth: true, depth_write: true, compare: .LessEqual })?
     }
     i
+}
+
+/// The pipeline that draws a see-through material into shadow maps.
+priv fn Renderer.shadow_program(mut r: Renderer, i: u64) needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    if r.programs[i].shadow != 0 { return }
+    r.programs[i].shadow = viewport.gpu.pipeline(r.gpu, r.programs[i].shader, viewport.gpu.PipelineSpec { vs: "vs", fs: "fs_shadow", targets: [], binds: 0xDF, depth: true, depth_write: true, compare: .LessEqual })?
 }
 
 // --- Sampling.
@@ -415,15 +419,19 @@ pub fn Renderer.draw(mut r: Renderer, s: Scene, meshes: [viewport.Mesh], v: view
     let at = r.sync_meshes(meshes)
     let programs: Vec<u64> = []
     let params: Vec<u64> = []
+    let clear: Vec<bool> = []
     for x in s.materials {
         let c = r.code(x.graph, x.color, false)?
         programs.push(r.program(c.body, false)?)
         params.push(r.hold(c.params))
+        clear.push(c.uses.transparent && x.clear_shadow)
+        if c.uses.transparent && x.clear_shadow { r.shadow_program(programs[programs.len() - 1])? }
     }
     if programs.is_empty() || s.objects.any({ o => o.materials.is_empty() }) {
         let c = r.code(.None, GREY, false)?
         programs.push(r.program(c.body, false)?)
         params.push(r.hold(c.params))
+        clear.push(false)
     }
     let world_params = r.hold(world_code.params)
 
@@ -456,12 +464,22 @@ pub fn Renderer.draw(mut r: Renderer, s: Scene, meshes: [viewport.Mesh], v: view
     if lamps.is_empty() { lamps = Vec.filled(LAMP, 0.0) }
     let lamp_buffer = r.hold(lamps)
 
+    let casters: Vec<Caster> = []
+    if !shadow_view.is_empty() {
+        for i in 0..s.objects.len() {
+            let slots = s.objects[i].materials.len()
+            let mesh = at[s.objects[i].mesh]
+            for (slot, first, count) in r.meshes[mesh].parts {
+                let mat = if slots == 0 { programs.len() - 1 } else { s.objects[i].materials[std.num.min(slot.to_u64(), slots - 1)] }
+                casters.push(Caster { object: i, mesh, first, count, program: if clear[mat] { .Some(programs[mat]) } else { .None }, params: params[mat] })
+            }
+        }
+    }
     let t = r.t
     let jitter = pixel_jitter(r.sample, set.filter)
     let view = r.uniforms(s, m, set, jitter, lamp_count)
     r.begin()?
-    // Nothing moves between samples.
-    if r.sample == 0 { r.draw_maps(s, at, objects, shadow_view) }
+    r.draw_maps(s, casters, objects, shadow_view, view)
     r.pass([t.emit, t.bins[0], t.bins[1], t.bins[2], t.normal, t.extra, t.kinds], [0.0f32; 28], t.depth, 0)
     r.bytes(0, view)
     viewport.gpu.Driver.set_texture(g, 6, r.utility)

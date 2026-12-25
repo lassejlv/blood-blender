@@ -120,6 +120,11 @@ def some_nodes():
 def fixture(out, name, step=5):
     if name == "nodes":
         some_nodes()
+    elif name == "veil":
+        veil()
+        s = bpy.context.scene
+        s.render.resolution_x, s.render.resolution_y = 160, 90
+        s.eevee.taa_render_samples = 64
     else:
         small(name != "world")
         bpy.context.scene.eevee.use_shadows = name == "shadows"
@@ -170,6 +175,31 @@ def ortho():
     shelf("sun", True)()
     c = bpy.context.scene.camera.data
     c.type, c.ortho_scale = "ORTHO", 7
+
+
+def veil():
+    """See-through things: one half there, one tinted, one with holes, one solid."""
+    s = reset((0.05, 0.06, 0.08))
+    s.eevee.use_shadows = True
+    bpy.ops.mesh.primitive_plane_add(size=40)
+    bpy.context.object.data.materials.append(material("floor", {"Base Color": (0.5, 0.5, 0.5, 1)}))
+    for i in range(4):
+        m = material(f"veil {i}", {"Base Color": (0.8, 0.3, 0.1, 1), "Alpha": 0.4 if i == 0 else 1})
+        t = m.node_tree
+        if i in (1, 2):
+            clear, mix = t.nodes.new("ShaderNodeBsdfTransparent"), t.nodes.new("ShaderNodeMixShader")
+            clear.inputs[0].default_value = (0.3, 0.6, 0.9, 1) if i == 1 else (1, 1, 1, 1)
+            p = next(n for n in t.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+            t.links.new(p.outputs[0], mix.inputs[1])
+            t.links.new(clear.outputs[0], mix.inputs[2])
+            t.links.new(mix.outputs[0], next(n for n in t.nodes if n.bl_idname == "ShaderNodeOutputMaterial").inputs[0])
+            if i == 2:
+                t.links.new(node("ShaderNodeTexChecker", out=1, Scale=5)(t), mix.inputs[0])
+        bpy.ops.mesh.primitive_cube_add(size=0.9, location=(1.5 * i - 2.25, 0, 0.8), rotation=(0, 0, 0.4))
+        bpy.context.object.data.materials.append(m)
+    camera((0, -6.5, 3.2), (0, 0.5, 0.4))
+    lamp("SUN", 2, (3, -2, 5), angle=0.1)
+    lamp("POINT", 120, (-2, -2.5, 2.5), shadow_soft_size=0.3, color=(1, 0.8, 0.6))
 
 
 def street():
@@ -301,7 +331,7 @@ def colors():
 
 
 SCENES = {"textures": textures, "maths": maths, "colors": colors, "sun": shelf("sun"), "point": shelf("point"), "spot": shelf("spot"), "area": shelf("area"), "disk": shelf("disk"), "world": world, "all": shelf("all")}
-SCENES.update({f"{k}_shadows": shelf(k, True) for k in ("sun", "point", "spot", "area", "disk", "all")}, ortho_shadows=ortho, street_shadows=street)
+SCENES.update({f"{k}_shadows": shelf(k, True) for k in ("sun", "point", "spot", "area", "disk", "all")}, ortho_shadows=ortho, street_shadows=street, veil_shadows=veil)
 
 
 def rows(m):
@@ -367,6 +397,7 @@ if __name__ == "__main__":
         fixture(out, "world")
         fixture(out, "nodes")
         fixture(out, "shadows")
+        fixture(out, "veil")
         names = [None]
     for name in names or SCENES:
         if not name:
