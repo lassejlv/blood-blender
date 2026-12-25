@@ -7,6 +7,7 @@ C, D = bpy.context, bpy.data; d = tempfile.mkdtemp()
 def t(f, *a, **k):
     try: return f(*a, **k)
     except Exception as e: return type(e).__name__, str(e).split(" at 0x")[0].replace(d, "T")
+cube = D.objects.new("Cube", D.meshes.new("Cube")); C.collection.objects.link(cube)
 def show(v):
     if isinstance(v, (list, tuple, bpy.types.bpy_prop_collection)): return [show(x) for x in v]
     return repr(v).split(" at 0x")[0] if isinstance(v, bpy.types.bpy_struct) else v
@@ -33,7 +34,7 @@ CASES.update({
     "curves": "whole(D.curves, 'N', 'CURVE'); show(D.curves.new('S', 'SURFACE')), show(D.curves.new('F', 'FONT')), type(D.curves['F']).__name__, t(D.curves.new, 'x', 'NOPE')",
     "all_ids": "type(D.all_ids).__name__, len(D.all_ids) > 10, D.objects['Cube'] in list(D.all_ids)",
     "batch_remove": "a = D.meshes.new('a'); b = D.objects.new('b', a); n = len(D.objects); D.batch_remove([a, b]), len(D.objects) - n, D.meshes.get('a'), t(D.batch_remove, 3), t(D.batch_remove, [3]), t(D.batch_remove), D.batch_remove(ids=())",
-    "bl_rna": "D.bl_rna.identifier, sorted(p.identifier for p in D.bl_rna.properties), sorted(f.identifier for f in D.bl_rna.functions), repr(D), type(D).__name__",
+    "bl_rna": "D.bl_rna.identifier, sorted(p.identifier for p in D.bl_rna.properties), sorted(f.identifier for f in D.bl_rna.functions), repr(D).split(' at ')[0], type(D).__name__",
     "rna_type": "D.rna_type == D.bl_rna, D.rna_type.name, D.rna_type.description",
     "colorspace": "show(D.colorspace), D.colorspace.working_space, type(D.colorspace).__name__, D.colorspace.is_missing_opencolorio_config",
     "file_path_map": "i = D.images.new('I', 4, 4); i.source = 'FILE'; i.filepath = '//x.png'; r = D.file_path_map(); type(r).__name__, r[i], len(r[D.objects['Cube']]), D.file_path_map(subset=[i]), D.file_path_map(key_types={'IMAGE'}) == {i: {'//x.png'}}, t(D.file_path_map, 3), t(D.file_path_map, key_types={'X'})",

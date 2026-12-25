@@ -1027,3 +1027,31 @@ def keyframe_delete(self, /, data_path=None, *, index=-1, frame=None, group=None
 
 bpy_struct.keyframe_insert = keyframe_insert
 bpy_struct.keyframe_delete = keyframe_delete
+
+
+# Markers
+
+def _markers(self):
+    return call("doc.get", self._obj._id, self._path())
+
+
+@function("TimelineMarkers.new", "ActionPoseMarkers.new")
+def new_marker(self, name, frame=1):
+    items = _markers(self)
+    call("doc.set_raw", self._obj._id, self._path(), items + [{"name": name, "frame": frame, "select": True}])
+    return self[len(items)]
+
+
+@function("TimelineMarkers.remove", "ActionPoseMarkers.remove")
+def remove_marker(self, marker):
+    at = next((i for i, m in enumerate(self) if m == marker), None)
+    if at is None:
+        raise RuntimeError("Error: Timeline marker '%s' not found in %s '%s'\n" % (marker.name, self._obj.bl_rna.name.lower(), self._obj.name))
+    items = _markers(self)
+    del items[at]
+    call("doc.set_raw", self._obj._id, self._path(), items)
+
+
+@function("TimelineMarkers.clear")
+def clear_markers(self):
+    call("doc.set_raw", self._obj._id, self._path(), [])

@@ -24,6 +24,8 @@ functions = {}
 classes = {}
 #: Classes of `_bpy_types.py`, which add methods to the ones made here.
 external = {}
+#: What else a class needs once it is made: functions by the name of the type.
+prepared = {}
 
 
 def getter(*names):
@@ -247,8 +249,9 @@ class bpy_struct:
         return "<bpy_struct, %s%s at 0x%012x>" % (s.identifier, "" if name is None else '("%s")' % name, self.as_pointer())
 
     def __repr__(self):
-        if self.bl_rna.identifier == "WindowManager":
-            return "bpy.data.window_managers['WinMan']"
+        if self._path.startswith("@"):
+            from .kept import text
+            return text(self)
         if self.bl_rna.identifier in ("KeyConfig", "KeyMap", "KeyMapItem"):
             return "bpy.data.window_managers['WinMan']...%s" % self.bl_rna.identifier
         if self._data is not None and is_operator(self.bl_rna):
@@ -268,7 +271,7 @@ class bpy_struct:
             text = repr(embedded()[self._id]) + ".node_tree"
             return text + "." + self._path if self._path else text
         text = "bpy.data.%s[%r]" % (plural_of(self._id), block.name)
-        if self.bl_rna.identifier in ("Keyframe", "KeyingSetPath"):
+        if self.bl_rna.identifier in ("Keyframe", "KeyingSetPath", "TimelineMarker"):
             return text + "..." + self.bl_rna.identifier
         if self.bl_rna.identifier == "NodeLink":
             return text
@@ -496,6 +499,9 @@ class bpy_struct:
         if self._data is not None and is_operator(self.bl_rna):
             from .context import window_manager
             return window_manager()
+        if self._path.startswith("@"):
+            from .kept import owner
+            return owner(self)
         return block_of(self._id) if self._id else None
 
     @property
@@ -693,6 +699,8 @@ def install(cls, s):
     for f in s.own_functions.values():
         if not f.is_registered:
             type.__setattr__(cls, f.identifier, Method(f, s))
+    if s.identifier in prepared:
+        prepared[s.identifier](cls)
 
 
 # Reading
@@ -720,7 +728,7 @@ def get(obj, prop):
                 if isinstance(v, list):
                     data[name] = v
         if kind == "POINTER":
-            return make(class_of(prop.fixed_type), obj._id, step(obj._path, name), v) if isinstance(v, dict) else v
+            return make(typed(prop, v), obj._id, step(obj._path, name), v) if isinstance(v, dict) else v
         return to_python(obj, prop, v)
     path = step(obj._path, name)
     if kind == "COLLECTION":
@@ -748,6 +756,11 @@ def get(obj, prop):
             return v
         return from_path(obj._id, path, prop.fixed_type)
     return to_python(obj, prop, v)
+
+
+def typed(prop, v):
+    """The class for plain data: its own type when it has one, such as the kind of a space."""
+    return class_of(struct(v["rna:type"]) if type(v) is dict and "rna:type" in v else prop.fixed_type)
 
 
 #: What scripts gave to properties that this port does not have, by data-block and path.
@@ -1092,6 +1105,10 @@ def store(obj, prop, v, write=None):
     if obj._data is not None:
         if isinstance(obj._data, Unported) and (flat(v) != flat(prop.start()) if isinstance(v, list) else v != prop.start()):
             tell(obj._data.name + "." + name)
+        if obj._path.startswith("@") and "." not in obj._path and (name == "name" or name == "type" and obj.bl_rna.base.identifier == "Texture"):
+            from . import kept
+            (kept.rename if name == "name" else kept.retype)(obj, v)
+            return
         obj._data[name] = v
         return
     if prop.type == "FLOAT" and prop.is_array and prop.subtype == "MATRIX" and prop.array_length in (9, 16):
@@ -1296,7 +1313,7 @@ class bpy_prop_collection:
         """The item at a place that exists."""
         if self._items is not None:
             v = self._items[i]
-            return make(class_of(self._prop.fixed_type), self._obj._id, "%s[%d]" % (self._path(), i), v) if type(v) is dict else v
+            return make(typed(self._prop, v), self._obj._id, "%s[%d]" % (self._path(), i), v) if type(v) is dict else v
         source = self._source()
         if source is not None:
             return source.item(self._obj, i)
@@ -1497,6 +1514,8 @@ class bpy_prop_collection:
 
     @property
     def bl_rna(self):
+        if self._prop.srna is None:
+            raise AttributeError('bpy_prop_collection: attribute "bl_rna" not found')
         return self._prop.srna
 
     def path_from_id(self):

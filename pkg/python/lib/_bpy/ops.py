@@ -177,7 +177,9 @@ def forget():
 
 
 def undo_push(message="Add an undo step *function may be moved*"):
+    from .data import _File
     call("ops.step", message)
+    _File.stepped = True
     return {"FINISHED"}
 
 
@@ -263,6 +265,11 @@ class BPyOpsCallable:
         status, reports = call("ops.call", name, given)
         if name in ("ed.undo", "ed.redo", "ed.undo_history", "wm.open_mainfile", "wm.read_homefile", "wm.revert_mainfile"):
             forget()
+        if name in ("wm.open_mainfile", "wm.read_homefile", "wm.revert_mainfile"):
+            from . import kept
+            from .data import file_changed
+            kept.clear(bool(given.get("use_empty")))
+            file_changed(name, given)
         after(status == "FINISHED")
         for level, text in reports:
             print("%s: %s" % (level, text))

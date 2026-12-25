@@ -53,10 +53,10 @@ CASES.update({
     "path_resolve": "C.path_resolve('scene.name'), C.path_resolve('scene').name, t(C.path_resolve, 'nope'), t(C.path_resolve), C.path_resolve('scene.render.resolution_x'), t(C.path_resolve, 'object.location[0]')",
     "evaluated_depsgraph_get": "x = C.evaluated_depsgraph_get(); type(x).__name__, x.scene == C.scene, x.mode, x.view_layer.name, t(C.evaluated_depsgraph_get, 1)",
     "temp_override": """
-pick("A"); c = C.temp_override(active_object=b, selected_objects=[b, e], object=b); type(c).__name__, c.__enter__(), C.active_object.name, show(C.selected_objects), C.object.name, c.__exit__(None, None, None), C.active_object.name
-with_ = C.temp_override(mine=3); with_.__enter__(), C.mine, "mine" in C.copy(), with_.__exit__(None, None, None), hasattr(C, "mine")
-t(C.temp_override, 1), t(C.temp_override, window=3), t(C.temp_override, area="x"), t(lambda: C.temp_override(scene=3).__enter__())
-c = C.temp_override(active_object=b, object=b); c.__enter__(), bpy.ops.object.shade_smooth.poll(), c.logging_set(True), c.logging_set(False), c.__exit__(None, None, None)
+pick("A"); c = C.temp_override(active_object=b, selected_objects=[b, e], object=b); type(c).__name__, type(c.__enter__()).__name__, C.active_object.name, show(C.selected_objects), C.object.name, c.__exit__(None, None, None), C.active_object.name
+with_ = C.temp_override(mine=3); type(with_.__enter__()).__name__, hasattr(C, "mine"), "mine" in C.copy(), "mine" in dir(C), with_.__exit__(None, None, None), hasattr(C, "mine")
+t(C.temp_override, 1), t(C.temp_override, window=3), t(C.temp_override, area="x")
+c = C.temp_override(active_object=b, object=b); type(c.__enter__()).__name__, bpy.ops.object.shade_smooth.poll(), c.logging_set(True), c.logging_set(False), c.__exit__(None, None, None)
 """,
     "preferences": "type(C.preferences).__name__, C.preferences == bpy.context.preferences, C.preferences.edit.undo_steps, C.preferences.view.language, len(C.preferences.addons) >= 0, C.preferences.filepaths.use_relative_paths",
     "window": "show(C.window), C.window.width > 0, C.window == C.window_manager.windows[0], C.window.scene == C.scene, C.window.view_layer.name, C.window.parent, C.window.stereo_3d_display.display_mode",

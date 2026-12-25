@@ -119,7 +119,7 @@ def pose_object():
 @member
 def selected_pose_bones():
     ob = pose_object()
-    return [b for o in objects_in_mode() for b in o.pose.bones if b.bone.select] if ob else None
+    return [b for o in objects_in_mode() for b in o.pose.bones if b.select] if ob else None
 
 
 @member
@@ -131,7 +131,7 @@ def visible_pose_bones():
 @member
 def active_pose_bone():
     ob = call("scene.active")
-    if ob is None or ob.type != "ARMATURE":
+    if ob is None or ob.type != "ARMATURE" or ob.mode == "EDIT":
         return None
     b = ob.data.bones.active
     return ob.pose.bones.get(b.name) if b else None
@@ -140,7 +140,59 @@ def active_pose_bone():
 @member
 def active_bone():
     ob = call("scene.active")
-    return ob.data.bones.active if ob is not None and ob.type == "ARMATURE" else None
+    if ob is None or ob.type != "ARMATURE":
+        return None
+    return ob.data.edit_bones.active if ob.mode == "EDIT" else ob.data.bones.active
+
+
+def _edit_bones(test):
+    """The bones of every armature in edit mode, each data-block once."""
+    if _editing("ARMATURE") is None:
+        return None
+    return [b for o in objects_in_mode_unique_data() for b in o.data.edit_bones if test(b)]
+
+
+@member
+def visible_bones():
+    return _edit_bones(lambda b: not b.hide)
+
+
+@member
+def editable_bones():
+    # EBONE_EDITABLE asks for a selected bone too.
+    return _edit_bones(lambda b: not b.hide and b.select and not b.lock)
+
+
+@member
+def selected_bones():
+    return _edit_bones(lambda b: not b.hide and b.select)
+
+
+@member
+def selected_editable_bones():
+    return _edit_bones(lambda b: not b.hide and b.select and not b.lock)
+
+
+@member
+def selected_pose_bones_from_active_object():
+    ob = pose_object()
+    return [b for b in ob.pose.bones if b.select and not b.hide] if ob else None
+
+
+@member
+def markers():
+    return list(scene().timeline_markers)
+
+
+@member
+def selected_markers():
+    return [m for m in scene().timeline_markers if m.select]
+
+
+@member
+def asset_library_reference():
+    space = workspace()
+    return None if space is None else make(class_of(struct("AssetLibraryReference")), 0, space._path + ".asset_library_reference", {})
 
 
 @member
@@ -148,8 +200,10 @@ def active_operator():
     return None
 
 
-#: What there is only in a window.
-NOTHING = ("window", "screen", "area", "region", "space_data", "region_data", "gizmo_group", "region_popup", "asset", "active_file", "selected_files",
+#: What there is only in an editor.
+NOTHING = ("active_annotation_layer", "active_editable_fcurve", "active_nla_strip", "active_nla_track", "annotation_data", "annotation_data_owner",
+           "editable_fcurves", "grease_pencil", "selected_editable_fcurves", "selected_editable_keyframes", "selected_editable_strips", "selected_movieclip_tracks",
+           "selected_nla_strips", "selected_strips", "selected_visible_fcurves", "strips", "visible_fcurves", "area", "region", "space_data", "region_data", "gizmo_group", "region_popup", "asset", "active_file", "selected_files",
            "ui_list", "property", "button_pointer", "button_operator", "active_action", "active_strip", "active_sequence_strip", "sequencer_scene",
            "selected_visible_actions", "selected_editable_actions")
 
@@ -167,17 +221,29 @@ def _set(name):
 
 
 class _Session:
-    """What a program without a window has instead of a window manager and preferences: Blender's
-    defaults, and what scripts put there."""
-    manager = None
+    """What a program without a window has instead of preferences: Blender's defaults, and what scripts put there."""
     preferences = None
-    workspace = None
 
 
 def window_manager():
-    if _Session.manager is None:
-        _Session.manager = make(class_of(struct("WindowManager")), 0, "", {"name": "WinMan"})
-    return _Session.manager
+    from . import kept
+    kept.ready()
+    return next(iter(kept.lists["window_managers"].values()))
+
+
+def window():
+    windows = window_manager().windows
+    return windows[0] if len(windows) else None
+
+
+def screen():
+    w = window()
+    return None if w is None else w.screen
+
+
+def workspace():
+    w = window()
+    return None if w is None else w.workspace
 
 
 def preferences():
@@ -197,7 +263,7 @@ table = {
 }
 for _n in NOTHING:
     table[_n] = lambda: None
-table["workspace"] = lambda: None
+table["workspace"], table["window"], table["screen"] = workspace, window, screen
 for _p in struct("Context").load().values():
     if _p.identifier in table:
         _set(_p.identifier)
@@ -254,7 +320,6 @@ class ContextTempOverride:
             select([o for o in chosen if call("doc.has", o)])
         if self._was is not None and call("doc.has", self._was):
             call("scene.set_current", self._was)
-        return False
 
     def logging_set(self, enable, /, *, proxy=False):
         pass
@@ -274,10 +339,10 @@ def select(objects):
 def temp_override(self, *args, **members):
     """Temporarily override members in the context."""
     if args:
-        raise TypeError("temp_override() takes at most 0 positional arguments (%d given)" % len(args))
+        raise TypeError("temp_override() takes no positional arguments")
     for k, v in members.items():
         if k in ("window", "screen", "area", "region") and v is not None and not isinstance(v, bpy_struct):
-            raise TypeError("Expected a %s, not a %s" % (k.capitalize(), type(v).__name__))
+            raise TypeError('Expected a "bpy.types.%s" not a "%s"' % (k.capitalize(), type(v).__name__))
     return ContextTempOverride(members)
 
 
@@ -285,10 +350,11 @@ def finish(cls):
     """Gives the class of the context its members that are not properties."""
 
     def lookup(self, name):
-        for o in reversed(_overrides):
+        f = members.get(name)
+        # Blender lets a script override only what it knows.
+        for o in reversed(_overrides if f is not None or name in NOTHING else ()):
             if name in o:
                 return o[name]
-        f = members.get(name)
         if f is None:
             if name in NOTHING:
                 return None
