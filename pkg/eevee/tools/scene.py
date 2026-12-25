@@ -125,6 +125,11 @@ def fixture(out, name, step=5):
         s = bpy.context.scene
         s.render.resolution_x, s.render.resolution_y = 160, 90
         s.eevee.taa_render_samples = 64
+    elif name == "images":
+        images(True)
+        s = bpy.context.scene
+        s.render.resolution_x = s.render.resolution_y = 160
+        s.eevee.taa_render_samples = 8
     else:
         small(name != "world")
         bpy.context.scene.eevee.use_shadows = name == "shadows"
@@ -224,7 +229,7 @@ def world():
     camera((0, -6.5, 3.2), (0, 0.5, 0.4))
 
 
-def tiles(kinds):
+def tiles(kinds, segments=48):
     """One lit tile for each kind of node, so that a wrong one is easy to find."""
     def build():
         s = reset((0, 0, 0))
@@ -239,7 +244,7 @@ def tiles(kinds):
             out, light = t.nodes.new("ShaderNodeOutputMaterial"), t.nodes.new("ShaderNodeEmission")
             t.links.new(light.outputs[0], out.inputs[0])
             t.links.new(make(t), light.inputs[0])
-            bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=0.47, location=(i % side - side / 2 + 0.5, 0, side / 2 - 0.5 - i // side), rotation=(0.3, 0.2, 0.5))
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=segments, ring_count=segments // 2, radius=0.47, location=(i % side - side / 2 + 0.5, 0, side / 2 - 0.5 - i // side), rotation=(0.3, 0.2, 0.5))
             bpy.ops.object.shade_smooth()
             bpy.context.object.data.materials.append(m)
         camera((0, -20, 0), (0, 0, 0))
@@ -374,10 +379,10 @@ def named(kind, prop, name, out=0):
     return make
 
 
-def images():
+def images(small=False):
     def get(name, *how, **more):
         return lambda: bpy.data.images.get(name) or picture(name, *how, **more)
-    plain, clear, bright, large = get("plain", 32, 32), get("clear", 40, 24, alpha=True), get("bright", 16, 16, floats=True), get("large", 512, 256)
+    plain, clear, bright, large = get("plain", 32, 32), get("clear", 40, 24, alpha=True), get("bright", 16, 16, floats=True), get("large", 64 if small else 512, 32 if small else 256)
     made = [image(plain, co=None), image(plain, scale=3, extension="EXTEND"), image(plain, scale=3, extension="CLIP"), image(plain, scale=3, extension="MIRROR")]
     made += [image(plain, interpolation=k) for k in ("Closest", "Cubic", "Smart")] + [image(plain, scale=2, extension="CLIP", interpolation="Closest")]
     made += [image(clear), image(clear, out=1), image(bright), image(large, scale=6)]
@@ -385,8 +390,11 @@ def images():
     made += [image(large, "Generated", kind="ShaderNodeTexEnvironment", projection=p) for p in ("EQUIRECTANGULAR", "MIRROR_BALL")]
     made += [named("ShaderNodeUVMap", "uv_map", "Second"), named("ShaderNodeAttribute", "attribute_name", "Paint"), named("ShaderNodeAttribute", "attribute_name", "Paint", 2)]
 
+    if small:
+        made = [made[i] for i in (0, 2, 3, 4, 5, 8, 9, 10, 13, 14, 15, 16, 17, 18, 19)]
+
     def build():
-        tiles(made)()
+        tiles(made, 12 if small else 48)()
         for o in bpy.context.scene.objects:
             if o.type == "MESH":
                 m = o.data
@@ -494,6 +502,7 @@ if __name__ == "__main__":
         fixture(out, "nodes")
         fixture(out, "shadows")
         fixture(out, "veil")
+        fixture(out, "images")
         names = [None]
     for name in names or SCENES:
         if not name:

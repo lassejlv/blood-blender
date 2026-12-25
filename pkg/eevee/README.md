@@ -46,6 +46,9 @@ one pass lights that, and the film adds it through the pixel filter.
   point, and for the sun five around the camera. They are drawn with the first
   sample, and those with something see-through again with each. All have one size,
   the largest up to 4096 that fits into 512 MB, where Blender makes pages as fine as the picture needs.
+- `images.blood` sends `Scene.images` to the GPU with their mipmaps; a node finds its image by name. UV maps and
+  colour attributes are `viewport.Mesh.layers`. A material can read 7 images and 4 layers; `r.missing` names
+  what was too much. `eevee.document` fills in neither yet: the document has no pixels until core keeps them.
 - `data/agx.bin` is the table of Blender's AgX view, from `tools/agx.py`.
 - `data/utility.bin` holds EEVEE's look-up tables, from `tools/luts.py`.
 
@@ -57,10 +60,10 @@ for n in sun point spot area disk world all; do out/eevee.main out/eevee/$n.json
 python3 pkg/eevee/tools/compare.py out/eevee     # needs numpy and Pillow
 ```
 
-The tests compare five small pictures with `fixtures/`, made with `.. scene.py -- pkg/eevee/fixtures
+The tests compare six small pictures with `fixtures/`, made with `.. scene.py -- pkg/eevee/fixtures
 fixtures`. They draw only with `VIEWPORT_GPU_TEST=1`.
 
 Not here yet: shadow jitter, ray tracing, light probes, volumes, the blur of subsurface scattering, depth of
-field, motion blur, passes, bump and displacement, images and UV maps, and Voronoi, Gabor and sky textures.
+field, motion blur, passes, bump and displacement, UDIM tiles, and Voronoi, Gabor and sky textures.
 With `_shadows` after their name the scenes with lamps have shadows; there are `ortho_shadows` and
-`street_shadows` and `veil_shadows` too. `scene.py` also makes `textures`, `maths` and `colors`: a ball for each choice of each node.
+`street_shadows` and `veil_shadows` too. `images` and `sky` read images. `scene.py` also makes `textures`, `maths` and `colors`: a ball for each choice of each node.

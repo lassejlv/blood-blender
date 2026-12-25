@@ -3651,65 +3651,65 @@ void node_image(
         c_29 = ((_e156 * _e158) + (_e164 * _e166)) + (_e173 * _e175);
     } else {
         if (shape == 0) {
-            metal::float4 _e183 = image_at(tex_2, s_3, co_3.xy, dx_2.xy, dy_2.xy, kind_10, cut_1);
-            c_29 = _e183;
+            metal::float4 _e187 = image_at(tex_2, s_3, co_3.xy, dx_2.xy * 0.6666667, dy_2.xy * 0.6666667, kind_10, cut_1);
+            c_29 = _e187;
         } else {
             metal::float3 q_4 = (co_3 * 2.0) - metal::float3(1.0);
             if (shape == 2) {
                 float l_3 = metal::length(q_4);
                 if (l_3 > 0.0) {
-                    float _e199 = around(q_4.x, q_4.y);
+                    float _e203 = around(q_4.x, q_4.y);
                     if (q_4.x == 0.0) {
                         local_17 = q_4.y == 0.0;
                     } else {
                         local_17 = false;
                     }
-                    bool _e209 = local_17;
-                    uv_4 = metal::float2(_e209 ? 0.0 : _e199, 1.0 - (metal::acos(metal::clamp(q_4.z / l_3, -1.0, 1.0)) / 3.1415927));
+                    bool _e213 = local_17;
+                    uv_4 = metal::float2(_e213 ? 0.0 : _e203, 1.0 - (metal::acos(metal::clamp(q_4.z / l_3, -1.0, 1.0)) / 3.1415927));
                 }
             } else {
                 float l_4 = metal::length(q_4.xy);
                 uv_4.y = (q_4.z + 1.0) * 0.5;
                 if (l_4 > 0.0) {
-                    float _e238 = around(q_4.x / l_4, q_4.y / l_4);
-                    uv_4.x = _e238;
+                    float _e242 = around(q_4.x / l_4, q_4.y / l_4);
+                    uv_4.x = _e242;
                 } else {
                     uv_4.y = 0.0;
                 }
             }
-            metal::float2 _e241 = uv_4;
-            metal::float4 _e246 = image_at(tex_2, s_3, _e241, metal::float2(0.0), metal::float2(0.0), kind_10, cut_1);
-            c_29 = _e246;
+            metal::float2 _e245 = uv_4;
+            metal::float4 _e250 = image_at(tex_2, s_3, _e245, metal::float2(0.0), metal::float2(0.0), kind_10, cut_1);
+            c_29 = _e250;
         }
     }
-    float _e248 = c_29.w;
-    alpha_2 = _e248;
+    float _e252 = c_29.w;
+    alpha_2 = _e252;
     if (info < 0.5) {
         if (uses_alpha == 0) {
-            metal::float4 _e253 = c_29;
-            float _e256 = c_29.w;
-            float _e259 = c_29.w;
-            c_29 = metal::float4(_e253.xyz * _e256, _e259);
+            metal::float4 _e257 = c_29;
+            float _e260 = c_29.w;
+            float _e263 = c_29.w;
+            c_29 = metal::float4(_e257.xyz * _e260, _e263);
         }
     } else {
         if (info < 1.5) {
             if (uses_alpha != 0) {
-                float _e268 = c_29.w;
-                local_18 = _e268 != 0.0;
+                float _e272 = c_29.w;
+                local_18 = _e272 != 0.0;
             } else {
                 local_18 = false;
             }
-            bool _e272 = local_18;
-            if (_e272) {
-                metal::float4 _e273 = c_29;
-                float _e276 = c_29.w;
+            bool _e276 = local_18;
+            if (_e276) {
+                metal::float4 _e277 = c_29;
                 float _e280 = c_29.w;
-                c_29 = metal::float4(_e273.xyz / metal::float3(_e276), _e280);
+                float _e284 = c_29.w;
+                c_29 = metal::float4(_e277.xyz / metal::float3(_e280), _e284);
             }
         }
     }
-    metal::float4 _e282 = c_29;
-    color_25 = _e282.xyz;
+    metal::float4 _e286 = c_29;
+    color_25 = _e286.xyz;
     return;
 }
 
@@ -3777,16 +3777,16 @@ void node_environment(
         uv_5 = (0.5 * _e87.xz) + metal::float2(0.5);
         metal::float2 _e94 = uv_5;
         metal::float2 _e95 = metal::dfdx(_e94);
-        dx_1 = _e95;
-        metal::float2 _e96 = uv_5;
-        metal::float2 _e97 = metal::dfdy(_e96);
-        dy_1 = _e97;
+        dx_1 = _e95 * 0.6666667;
+        metal::float2 _e98 = uv_5;
+        metal::float2 _e99 = metal::dfdy(_e98);
+        dy_1 = _e99 * 0.6666667;
     }
-    metal::float2 _e98 = uv_5;
-    metal::float2 _e99 = dx_1;
-    metal::float2 _e100 = dy_1;
-    metal::float4 _e102 = image_at(tex_3, s_4, _e98, _e99, _e100, kind_11, 0);
-    color_28 = (info_1 < 0.5) ? (_e102.xyz * _e102.w) : _e102.xyz;
+    metal::float2 _e102 = uv_5;
+    metal::float2 _e103 = dx_1;
+    metal::float2 _e104 = dy_1;
+    metal::float4 _e106 = image_at(tex_3, s_4, _e102, _e103, _e104, kind_11, 0);
+    color_28 = (info_1 < 0.5) ? (_e106.xyz * _e106.w) : _e106.xyz;
     return;
 }
 

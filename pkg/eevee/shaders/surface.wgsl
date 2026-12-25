@@ -344,6 +344,8 @@ fn to_average(v: vec3f) -> f32 { return sum3(v) / 3.0; }
 
 // --- Images: gpu_shader_material_tex_image and _tex_environment.
 
+// `texture_lod_bias` of the film: samples move within the pixel, so each may be sharper.
+const LOD_SCALE = 1.0 / 1.5;
 fn image_cubic(tex: texture_2d<f32>, s: sampler, co: vec2f) -> vec4f {
     let size = vec2f(textureDimensions(tex));
     let at = co * size;
@@ -395,7 +397,7 @@ fn node_image(co: vec3f, tex: texture_2d<f32>, s: sampler, shape: i32, kind: i32
         else { w = ((2.0 - limit) * a + (limit - 1.0)) / max(1e-8, blend); }
         c = image_at(tex, s, vec2f(fx, co.z), dx.yz, dy.yz, kind, cut) * w.x + image_at(tex, s, vec2f(fy, co.z), dx.xz, dy.xz, kind, cut) * w.y
             + image_at(tex, s, vec2f(fz, co.x), dx.yx, dy.yx, kind, cut) * w.z;
-    } else if (shape == 0) { c = image_at(tex, s, co.xy, dx.xy, dy.xy, kind, cut); }
+    } else if (shape == 0) { c = image_at(tex, s, co.xy, dx.xy * LOD_SCALE, dy.xy * LOD_SCALE, kind, cut); }
     else {
         // No mipmaps: their size jumps where the picture closes.
         let q = co * 2.0 - 1.0;
@@ -430,8 +432,8 @@ fn node_environment(co: vec3f, tex: texture_2d<f32>, s: sampler, shape: i32, kin
         d.y -= 1.0;
         d /= max(1e-8, 2.0 * sqrt(max(-0.5 * d.y, 0.0)));
         uv = 0.5 * d.xz + 0.5;
-        dx = dpdx(uv);
-        dy = dpdy(uv);
+        dx = dpdx(uv) * LOD_SCALE;
+        dy = dpdy(uv) * LOD_SCALE;
     }
     let c = image_at(tex, s, uv, dx, dy, kind, 0);
     *color = select(c.rgb, c.rgb * c.a, info < 0.5);

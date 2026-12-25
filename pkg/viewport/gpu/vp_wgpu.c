@@ -42,7 +42,7 @@ typedef struct {
     WGPUDevice   device;
     WGPUQueue    queue;
     bool         lent;
-    WGPUSampler  linear, samplers[8];
+    WGPUSampler  linear, samplers[16];
     WGPUCommandEncoder    enc;
     WGPURenderPassEncoder pass;
     WGPUComputePassEncoder compute;
@@ -198,7 +198,7 @@ void vp_gpu_close(uint64_t h) {
     if (g->uni_buf) wgpuBufferRelease(g->uni_buf);
     if (g->read_buf) wgpuBufferRelease(g->read_buf);
     if (g->linear) wgpuSamplerRelease(g->linear);
-    for (int i = 0; i < 8; i++) if (g->samplers[i]) wgpuSamplerRelease(g->samplers[i]);
+    for (int i = 0; i < 16; i++) if (g->samplers[i]) wgpuSamplerRelease(g->samplers[i]);
     if (g->queue) wgpuQueueRelease(g->queue);
     if (g->device) wgpuDeviceRelease(g->device);
     if (g->adapter) wgpuAdapterRelease(g->adapter);
@@ -561,11 +561,12 @@ void vp_set_texture(uint64_t h, uint32_t slot, uint64_t tex) { set_slot(at(h), s
 void vp_set_sampler(uint64_t h, uint32_t slot) { set_slot(at(h), slot, (Slot){ SLOT_SAMPLER, 0, 0, 0 }); }
 void vp_set_sampler_kind(uint64_t h, uint32_t slot, uint32_t kind) {
     Gpu *g = at(h);
-    if (!g || kind > 7) return;
+    if (!g || kind > 15) return;
     if (!g->samplers[kind]) {
         WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
         sd.magFilter = sd.minFilter = kind & VP_SMP_NEAREST ? WGPUFilterMode_Nearest : WGPUFilterMode_Linear;
         sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
+        if (kind & VP_SMP_ANISO && !(kind & VP_SMP_NEAREST)) sd.maxAnisotropy = 2;
         sd.addressModeU = sd.addressModeV = sd.addressModeW =
             kind & VP_SMP_REPEAT ? WGPUAddressMode_Repeat : kind & VP_SMP_MIRROR ? WGPUAddressMode_MirrorRepeat : WGPUAddressMode_ClampToEdge;
         g->samplers[kind] = wgpuDeviceCreateSampler(g->device, &sd);

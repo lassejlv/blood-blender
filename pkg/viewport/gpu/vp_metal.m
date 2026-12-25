@@ -53,7 +53,7 @@ typedef struct { SlotKind kind; id resource; } Slot;
 @public
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLSamplerState> linear, samplers[8];
+    id<MTLSamplerState> linear, samplers[16];
     id<MTLCommandBuffer> uploads, frame;
     id<MTLBlitCommandEncoder> upload;
     NSMutableArray<id<MTLCommandBuffer>> *pending;
@@ -570,12 +570,13 @@ void vp_set_sampler(uint64_t h, uint32_t slot) {
 }
 
 void vp_set_sampler_kind(uint64_t h, uint32_t slot, uint32_t kind) {
-    if (!h || kind > 7) return;
+    if (!h || kind > 15) return;
     VPGpu *g = at(h);
     if (!g->samplers[kind]) {
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
         sd.minFilter = sd.magFilter = kind & VP_SMP_NEAREST ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
         sd.mipFilter = MTLSamplerMipFilterLinear;
+        if (kind & VP_SMP_ANISO && !(kind & VP_SMP_NEAREST)) sd.maxAnisotropy = 2;
         sd.sAddressMode = sd.tAddressMode = sd.rAddressMode = kind & VP_SMP_REPEAT ? MTLSamplerAddressModeRepeat
             : kind & VP_SMP_MIRROR ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeClampToEdge;
         g->samplers[kind] = [g->device newSamplerStateWithDescriptor:sd];
