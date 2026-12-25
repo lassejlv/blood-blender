@@ -124,13 +124,103 @@ def heard(name,size='1024',window='Hann',mix=True,channel=0,low=200.0,high=900.0
     return {'scene':{'sounds':{name:SOUNDS[name]}},'interface':{'in':SIN,'out':[['A','NodeSocketFloat']]},'nodes':[{'name':'n','type':G+'SampleSoundFrequencies','props':{},'inputs':{'Sound':D('SOUND',name),'FFT Size':size,'Window Function':window}}],'links':ls,
         'inputs':{'FFT Size':size,'Window Function':window,'Time':times,'Mix':each(mix),'Channel':each(channel),'Low':each(low),'High':each(high)}}
 check('sample sound',G+'SampleSoundFrequencies',[heard('both',s) for s in ('128','256','512','1024','2048','4096','8192','16384','32768')]+[heard('both',window=w) for w in ('Hamming','Blackman','Rectangular')]+[heard('both',mix=[i%3==0 for i in range(13)],channel=[i%4-1 for i in range(13)],low=[i*90.0 for i in range(13)],high=[2500-i*170.0 for i in range(13)]),heard('both',mix=False,channel=1),heard('mono',mix=False),heard('mono',mix=False,channel=1),heard('both',low=0.0,high=1e6),heard('byte'),heard('deep',mix=False,channel=1),heard('real','256'),heard('bass','256'),heard('round','128')],(1e-6,3e-6))
+LINES=shape('strokes',{'layers':[{'name':'A','strokes':floats(9),'offsets':[0,3],'attributes':{}},{'name':'B','strokes':floats(12),'offsets':[0,2,4],'attributes':{}}],'attributes':{}})
+# XPBD Solver. A world is a bundle with geometries and effectors, and the attributes of a geometry say what each effector does to it.
+def turns(n): return sum([unit([R.gauss(0,1) for _ in range(4)]) for _ in range(n)],[])
+def solved(geos,effects={},ask=(),solver={},stored={},steps=1,**k):
+    """geos: a geometry by its path. effects: a type and its items by path. stored: attributes that nodes put on a geometry, by path."""
+    ns=[]; ls=[]; at=None; vals={}; ins=[]; outs=[]
+    def put(path,kind,src):
+        nonlocal at
+        n='at%d'%len(ns); ns.append(N(n,'NodeStoreBundleItem',{'socket_type':kind},Path=path)); ls.append(src+[n,'Item'])
+        if at: ls.append(at+[n,'Bundle'])
+        at=[n,'Bundle']
+    def given(geo):  # A pair is a geometry with instances, and the seed of their ids.
+        i='In%d'%len(ins); ins.append([i,'NodeSocketGeometry'])
+        if not isinstance(geo,tuple): vals[i]=geo; return ['Group Input',i]
+        vals[i]=geo[0]; ns.extend([N(i+'id',G+'SetID'),rnd(i+'v','INT',geo[1],Min=0,Max=4)]); ls.extend([['Group Input',i,i+'id','Geometry'],[i+'v','Value',i+'id','ID']]); return [i+'id','Geometry']
+    for path,geo in geos.items():
+        o=given(geo)
+        for i,(name,d,t,v) in enumerate(stored.get(path,())):
+            q='st%d'%len(ns); ns.append(N(q,G+'StoreNamedAttribute',{'data_type':t,'domain':d},Name=name)); ls.append(o+[q,'Geometry']); o=[q,'Geometry']
+            if isinstance(v,dict): ns.append(dict(v,name=q+'v')); ls.append([q+'v','Value',q,'Value'])
+            else: ns[-1]['inputs']['Value']=v
+        put(path,'GEOMETRY',o)
+    for path,(kind,items) in effects.items():
+        items=dict({'Type':('STRING',kind)},**items); n='ef%d'%len(ns)
+        ns.append({'name':n,'type':'NodeCombineBundle','props':{'bundle_items':[{'name':a,'socket_type':'BUNDLE' if t=='PREVIOUS' else t} for a,(t,_) in items.items()]},'inputs':{a:v for a,(t,v) in items.items() if t not in ('GEOMETRY','PREVIOUS')}})
+        for a,(t,v) in items.items():
+            if t=='GEOMETRY': ls.append(given(v)+[n,a])
+            if t=='PREVIOUS': ns.append(N(n+'was','NodeCombineBundle',{'bundle_items':[{'name':'geometry','socket_type':'GEOMETRY'}]})); ls+=[given(v)+[n+'was','geometry'],[n+'was','Bundle',n,a]]
+        put(path,'BUNDLE',[n,'Bundle'])
+    for i in range(steps):
+        ns.append({'name':'n%d'%i,'type':G+'XPBDSolver','props':{},'inputs':dict({'Delta Time':.05,'Solver Path':'solver'},**solver)}); ls.append(at+['n%d'%i,'World']); at=['n%d'%i,'World']
+    for i,(path,t) in enumerate([(p,'GEOMETRY') for p in list(geos)+list(ask)]+[('solver/residual_error','FLOAT')]):
+        ns.append(N('g%d'%i,'NodeGetBundleItem',{'socket_type':t},Path=path)); outs.append(['O%d'%i,{'GEOMETRY':'NodeSocketGeometry','FLOAT':'NodeSocketFloat'}[t]]); ls+=[at+['g%d'%i,'Bundle'],['g%d'%i,'Item','Group Output','O%d'%i]]
+    return dict({'interface':{'in':ins,'out':outs},'nodes':ns,'links':ls,'inputs':vals},**k)
+def loose(n,turn=True,**k):
+    a={'velocity':A('FLOAT_VECTOR','point',floats(3*n)),'external_force':A('FLOAT_VECTOR','point',floats(3*n,-9,9)),'mass':A('FLOAT','point',[0 if i==2 else r(.2,3) for i in range(n)])}
+    if turn: a.update({'rotation':A('QUATERNION','point',turns(n)),'angular_velocity':A('FLOAT_VECTOR','point',floats(3*n)),'external_torque':A('FLOAT_VECTOR','point',floats(3*n)),'moment_of_inertia':A('FLOAT_VECTOR','point',[0]*3+floats(3*n-3,.2,2))})
+    return dict(a,**k)
+P=lambda path,name:'sim:prop:%s:%s'%(path,name)
+Q=lambda path,name:'sim:prop_prev:%s:%s'%(path,name)
+def ribs(sizes,attrs,step=.3):  # Curves whose points are about as far apart as hair.
+    o=[0]; p=[]
+    for s in sizes:
+        at=floats(3,-1,1)
+        for _ in range(s): p+=[round(x,4) for x in at]; at=[x+y for x,y in zip(at,[step*z for z in unit([R.gauss(.6,.5) for _ in range(3)])])]
+        o.append(o[-1]+s)
+    return {'curves':p,'offsets':o,'attributes':attrs(o[-1])}
+FREE=shape('xpbd_free',{'points':floats(42),'attributes':loose(14)}); PLAIN=shape('xpbd_plain',{'points':floats(42),'attributes':loose(14,False)})
+HELD=shape('xpbd_held',{'points':floats(42),'attributes':loose(14,**{P('pin','selection'):A('BOOLEAN','point',[i%2==0 for i in range(14)]),P('pin','position'):A('FLOAT_VECTOR','point',floats(42)),P('pin','compliance'):A('FLOAT','point',[0 if i%4 else r(0,.01) for i in range(14)]),
+    Q('pin','selection'):A('BOOLEAN','point',[i%3==0 for i in range(14)]),Q('pin','position'):A('FLOAT_VECTOR','point',floats(42)),P('in/turn','selection'):A('BOOLEAN','point',[i%3!=0 for i in range(14)]),P('in/turn','rotation'):A('QUATERNION','point',turns(14)),P('in/turn','compliance'):A('FLOAT','point',floats(14,0,.01)),
+    Q('in/turn','selection'):A('BOOLEAN','point',[i%2==0 for i in range(14)]),Q('in/turn','rotation'):A('QUATERNION','point',turns(14)),P('slow','linear'):A('FLOAT','point',floats(14,0,30)),P('slow','angular'):A('FLOAT','point',floats(14,0,9))})})
+PIN={'pin':('Blender.Constraint.PinPosition',{'lambda_attribute':('STRING','pull'),'error_threshold':('FLOAT',.01)})}; TURN={'in/turn':('Blender.Constraint.PinRotation',{})}; SLOW={'slow':('Blender.Damping',{})}
+XT=(2e-5,2e-5); X=G+'XPBDSolver'
+check('xpbd free points',X,[solved({'a':g},solver=s) for g in (FREE,PLAIN,CRV,INS) for s in ({'Substeps':4},{'Substeps':3,'Delta Time':.1})]+[solved({'a':FREE},solver={'Delta Time':0.0}),solved({'a':FREE,'b/c':PLAIN},solver={'Substeps':1},steps=3)],XT)
+check('xpbd damping and pins',X,[solved({'a':HELD},e,solver=s) for e in (SLOW,PIN,TURN,dict(PIN,**TURN,**SLOW)) for s in ({'Substeps':4},{'Substeps':5,'Constraint Iterations':3,'Begin':.2,'End':.7})],XT)
+WEIGHT=('external_force','POINT','FLOAT_VECTOR',[0,0,-9.8])
+some=lambda seed,a,b,t='FLOAT':rnd('',t,seed,**({'Probability':a} if t=='BOOLEAN' else {'Min':a,'Max':b}))
+LINKS={'cloth/edge':('Blender.Constraint.EdgeLength',{'error_threshold':('FLOAT',.002)})}; ACROSS={'cloth/across':('Blender.Constraint.CrossEdgeLength',{})}
+SHEET=[WEIGHT,('mass','POINT','FLOAT',some(31,.5,2)),(P('cloth/edge','rest_length'),'EDGE','FLOAT',some(32,.05,.9)),(P('cloth/edge','compliance'),'EDGE','FLOAT',some(33,0,.001)),(P('cloth/across','rest_position'),'POINT','FLOAT_VECTOR',some(34,[-1,-1,-1],[1,1,1],'FLOAT_VECTOR')),(P('cloth/across','compliance'),'EDGE','FLOAT',some(35,0,.001)),
+    (P('pin','selection'),'POINT','BOOLEAN',some(36,.3,0,'BOOLEAN')),(P('pin','position'),'POINT','FLOAT_VECTOR',some(37,[-1,-1,-1],[1,1,1],'FLOAT_VECTOR'))]
+check('xpbd cloth',X,[solved({'a':g},e,solver=s,stored={'a':SHEET}) for g in (CUBE,SUZ,'fixture:cylinder','fixture:uv_sphere') for e,s in ((LINKS,{'Substeps':4,'Constraint Iterations':2}),(dict(LINKS,**ACROSS,**PIN),{'Substeps':3}))],XT)
+def rods(n): return loose(n,**{'moment_of_inertia':A('FLOAT_VECTOR','point',[.02]*3*n),'mass':A('FLOAT','point',[r(.5,2) for i in range(n)]),P('hair/stretch','rest_length'):A('FLOAT','point',floats(n,.2,.4)),P('hair/stretch','compliance'):A('FLOAT','point',floats(n,0,.001)),P('hair/bend','rest_bend_rotation'):A('QUATERNION','point',turns(n)),P('hair/bend','compliance'):A('FLOAT','point',floats(n,0,.01)),
+    P('pin','selection'):A('BOOLEAN','point',[i%5==0 for i in range(n)]),P('pin','position'):A('FLOAT_VECTOR','point',floats(3*n,-1,1)),P('in/turn','selection'):A('BOOLEAN','point',[i%5==0 for i in range(n)]),P('in/turn','rotation'):A('QUATERNION','point',turns(n))})
+HAIR=shape('xpbd_hair',ribs([5,1,2,7],rods))
+STRETCH={'hair/stretch':('Blender.Constraint.RodStretchShear',{'lambda_position_attribute':('STRING','pull p'),'lambda_rotation_attribute':('STRING','pull r')})}; BEND={'hair/bend':('Blender.Constraint.RodBendTwist',{'error_threshold':('FLOAT',.05)})}
+check('xpbd rods',X,[solved({'a':HAIR},e,solver=s) for e in (STRETCH,BEND,dict(STRETCH,**BEND,**PIN,**TURN)) for s in ({'Substeps':4,'Delta Time':.02},{'Substeps':3,'Constraint Iterations':3,'Delta Time':.02})],(1e-4,2e-5))  # A spin is the difference of two rotations times 400.
+def grains(n,span=1.3): return {'points':floats(3*n,-span,span),'attributes':{'velocity':A('FLOAT_VECTOR','point',floats(3*n)),'external_force':A('FLOAT_VECTOR','point',[0,0,-9]*n),'radius':A('FLOAT','point',floats(n,0,.2)),'static_friction':A('FLOAT','point',floats(n,0,1)),'dynamic_friction':A('FLOAT','point',floats(n,0,1))}}
+GRAINS=shape('xpbd_grains',grains(300)); SEEDS=shape('xpbd_seeds',grains(40)) # A point that is nearly on a surface gets its direction out of rounding, so where meshes are turned there are fewer.
+HAIRS=shape('xpbd_hairs',ribs([6,4,8],lambda n:grains(n)['attributes'],.4))
+MOVED=({'instances':[CUBE,SUZ],'handles':[0,1,0],'matrices':trs(3,False),'attributes':{'id':A('INT','instance',[4,9,2])}}); OLD=({'instances':[SUZ,CUBE],'handles':[1,0,1],'matrices':trs(3,False),'attributes':{'id':A('INT','instance',[2,9,7])}})
+def wall(geo,was=None,**k):
+    e=wall_(geo,**k)
+    if was: e['wall'][1]['previous']=('PREVIOUS',was)
+    return e
+def wall_(geo,**k): return {'wall':('Blender.Collider.Mesh',dict({'geometry':('GEOMETRY',geo),'margin':('FLOAT',.05),'friction':('FLOAT',.6)},**k)),'touch':('Blender.CollisionContacts',{})}
+TOUCH=['touch/plane_contacts','touch/edge_contacts']; ON=('BOOLEAN',True)
+check('xpbd collisions',X,[solved({'a':g},wall(w,**k),TOUCH,solver=s) for g,w,k,s in ((GRAINS,CUBE,{},{'Substeps':1}),(GRAINS,CUBE,{'compliance':('FLOAT',.0005)},{'Substeps':4,'Constraint Iterations':2}),(GRAINS,CUBE,{'is_boundary':ON},{'Substeps':3}),(GRAINS,SUZ,{},{'Substeps':2,'Delta Time':.02}),(SEEDS,MOVED,{},{'Substeps':3}),(HAIRS,SUZ,{'use_edge_contacts':ON},{'Substeps':2,'Delta Time':.02}),
+    (HAIRS,CUBE,{'use_edge_contacts':ON},{'Substeps':1}),(HAIRS,CUBE,{'use_edge_contacts':ON},{'Substeps':4,'Constraint Iterations':2}),(HAIRS,CUBE,{'use_edge_contacts':ON,'is_boundary':ON},{'Substeps':2}))],XT)
+ball=json.load(open('tools/parity/fixtures/uv_sphere.json')); ROUND=shape('xpbd_round',dict(ball,positions=[round(x*(.7 if i%3 else 1.4)+.2*(i%3==2),5) for i,x in enumerate(ball['positions'])]))
+check('xpbd moving colliders',X,[solved({'a':g},wall(new,was=old,**k),TOUCH,solver=s) for g,new,old,k,s in ((SEEDS,MOVED,OLD,{},{'Substeps':3,'Begin':.1,'End':.6}),(SEEDS,(MOVED,1),(OLD,2),{'deforming':ON},{'Substeps':2}),(SEEDS,(INS,3),(INS,4),{},{'Substeps':2}),(GRAINS,'fixture:uv_sphere',ROUND,{'deforming':ON},{'Substeps':4}),(HAIRS,'fixture:uv_sphere',ROUND,{'deforming':ON,'use_edge_contacts':ON},{'Substeps':3}),(GRAINS,CUBE,SUZ,{'deforming':ON},{'Substeps':2}))],(1e-4,2e-5))  # A velocity is the difference of two places times 60, and a turning matrix is good to 1e-6.
+MATRIX=[N('to',F+'CombineTransform',Translation=[.3,-.2,.5],Rotation=[.4,.2,-.9],Scale=[1.5,1.5,1.5])]
+TAGS=[N('split',F+'SplitString',String='soft,wet',Separator=','),N('tags','NodeStoreBundleItem',{'socket_type':'STRING','structure_type':'LIST'},Path='tags'),N('tagged',G+'SetGeometryBundle')]
+def tagged(c,filter):  # Puts tags on the first geometry, between its input and what takes it.
+    at=next(l for l in c['links'] if l[:2]==['Group Input','In0']); to=at[2:]
+    c['links'].remove(at); c['links']+=[at[:2]+['tagged','Geometry'],['split','List','tags','Item'],['tags','Bundle','tagged','Bundle'],['tagged','Geometry']+to]; c['nodes']+=TAGS
+    for n in c['nodes']:
+        if n['type']==X: n['inputs']['Filter']=filter
+    return c
+def placed(c): c['nodes']+=MATRIX; c['links'].append(['to','Transform','n0','Simulation to World']); return c
+check('xpbd filters and spaces',X,[placed(solved({'a':SEEDS},wall(CUBE),TOUCH,solver={'Substeps':3}))]+[tagged(solved({'a':GRAINS,'b':FREE},wall(CUBE,filter=('STRING',f)),TOUCH,solver={'Substeps':2}),g) for f,g in (('dry, wet',''),('dry',''),('wet','soft'),('','dry'))]
+    +[solved({'a':g},e,solver={'Substeps':2},errors=True) for g,e in ((PLAIN,dict(PIN,**LINKS)),(CUBE,dict(LINKS,**ACROSS)),(CRV,dict(STRETCH,**BEND)),(LINES,SLOW))],XT)
 def place(node,settings,out,**k): return dict({'scene':scene(**k),'interface':{'in':[],'out':[['L','NodeSocketVector']]},'nodes':[N('n',G+node,settings),N('i',G+'ObjectInfo')],'links':[['n',out,'i','Object'],['i','Location','Group Output','L']]})
 check('active camera',G+'InputActiveCamera',[place('InputActiveCamera',{},'Active Camera',props={'camera':D('OBJECT',n)}) for n in ('eye','flat')],T)
 check('object',G+'InputObject',[place('InputObject',{'object':D('OBJECT',n)},'Object') for n in ('cube','low')],T)
 check('self object',G+'SelfObject',[dict(c,interface={'in':[],'out':[['L','NodeSocketVector'],['S','NodeSocketVector']]},links=c['links']+[['i','Scale','Group Output','S']]) for c in [place('SelfObject',{},'Self Object')]])
 check('collection',G+'InputCollection',[{'scene':scene(),'interface':{'in':[],'out':GEO},'nodes':[N('n',G+'InputCollection',{'collection':D('COLLECTION',n)}),N('i',G+'CollectionInfo',Separate__Children=True)],'links':[['n','Collection','i','Collection'],['i','Instances','Group Output','Geometry']]} for n in ('outer','inner')],T)
 # Realize Instances
-LINES=shape('strokes',{'layers':[{'name':'A','strokes':floats(9),'offsets':[0,3],'attributes':{}},{'name':'B','strokes':floats(12),'offsets':[0,2,4],'attributes':{}}],'attributes':{}})
 DEEP={'instances':[INS,CUBE],'handles':[0,1,0],'matrices':trs(3)}
 iv=rnd('iv','FLOAT',21); ii_=rnd('ii','INT',22); dep=rnd('dep','INT',23,Min=-1,Max=2); rall=rnd('rall','BOOLEAN',24)
 def real(geo,props=None,ids=False,extra=(),links=(),**i):
