@@ -142,8 +142,11 @@ priv fn generated(m: core.Mesh) -> trace.Attribute {
 
 pub fn mesh(m: core.Mesh) -> trace.Mesh fails { ops.Error } { mesh_with_maps(m, [])? }
 
-pub fn mesh_with_maps(m: core.Mesh, tangent_maps: [str]) -> trace.Mesh fails { ops.Error } {
-    if m.broken() is .Some(why) { fail .Failed("Cannot render the mesh: $why") }
+pub fn mesh_with_maps(m: core.Mesh, tangent_maps: [str]) -> trace.Mesh fails { ops.Error } { mesh_with_normals(m, tangent_maps, [])? }
+
+/// With `given` normals of its vertices, a mesh does not work them out itself.
+fn mesh_with_normals(m: core.Mesh, tangent_maps: [str], given: [math.Vec3]) -> trace.Mesh fails { ops.Error } {
+    if given.is_empty() && m.broken() is .Some(why) { fail .Failed("Cannot render the mesh: $why") }
     let tris = geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts)
     let faces = geom.corner_tris_calc_face_indices(m.face_offsets)
     let corners: Vec<u32> = Vec.with_capacity(tris.len() * 3)
@@ -159,7 +162,8 @@ pub fn mesh_with_maps(m: core.Mesh, tangent_maps: [str]) -> trace.Mesh fails { o
     if !tangent_maps.is_empty() || out.smooth.any({ v => v }) {
         let normals = geom.normals_calc_faces(m.positions, m.face_offsets, m.corner_verts)
         let n: Vec<math.Vec3> = []
-        if !edges.is_empty() || !sharp.is_empty() {
+        if !given.is_empty() { out.vertex_normals = given.to_vec() }
+        else if !edges.is_empty() || !sharp.is_empty() {
             let map = geom.build_vert_to_face_map(m.face_offsets, m.corner_verts, m.positions.len())
             n = geom.normals_calc_corners(m.positions, m.face_offsets, m.corner_verts, m.corner_edges, map.span(), normals, edges, sharp, [])
             out.corner_normals = [n[i.to_u64()] for i in corners]
@@ -271,6 +275,9 @@ priv struct Stage {
     prefix: str
     maps: Vec<str>
     selected: core.Ptr
+    /// How adaptive modifiers cut, when they do.
+    dicing: Option<Dicing>
+    diced: Map<u32, Diced> = Map.new()
     object_ids: bool
     asset_ids: bool
     solid: bool
@@ -340,7 +347,7 @@ priv fn Stage.show(mut s: Stage, d: core.Doc, g: core.Depsgraph, lights: Map<cor
     let key = if o.modifiers.is_empty() && !o.data.is_none() { "data ${o.data.uid}" } else { "object ${id.uid}" }
     // What does not fit the kind of the object is one of its copies.
     if s.solid && (evaluated is .None || o.data.kind is .Mesh) && g.mesh(d, id) is .Some(m) {
-        s.add_mesh(key, m)?
+        if s.dicing is .Some(how) && adaptive_modifier(o)? is .Some(set) { s.add_diced(key, m, set, how, affine(g.matrix_world(id)))? } else { s.add_mesh(key, m)? }
         if id == s.selected && copy is .None && s.has(.Mesh, key) { s.active = s.scene.objects.len().to_u32() }
         s.place(d, o, ob, .Mesh, key)?
     }
@@ -390,6 +397,21 @@ priv fn Stage.add_mesh(mut s: Stage, key: str, m: core.Mesh) fails { ops.Error }
     if s.has(.Mesh, key) || m.face_offsets.len() < 2 { return }
     s.keep(.Mesh, key, s.scene.meshes.len(), m.materials)
     s.scene.meshes.push(mesh_with_maps(m, s.maps)?)
+}
+
+/// `create_subd_mesh`
+priv fn Stage.add_diced(mut s: Stage, key: str, m: core.Mesh, set: modifiers.Subsurf, how: Dicing, place: trace.Affine) fails { ops.Error } {
+    if s.has(.Mesh, key) || m.face_offsets.len() < 2 { return }
+    let own = Dicing { rate: trace.fmax(0.1, set.adaptive_pixel_size * how.rate), max_level: how.max_level, eye: how.eye.clone(), offscreen: how.offscreen, to_world: place }
+    if set.adaptive_space == .Object { own.eye = .None; own.rate = set.adaptive_object_edge_length * how.rate }
+    let d = dice(m, set, move own)?
+    let index = s.scene.meshes.len()
+    s.keep(.Mesh, key, index, m.materials)
+    let out = mesh_with_normals(d.mesh, s.maps, d.normals)?
+    for a in mut out.attributes { if a.name == "generated" { a.data = d.generated.clone() } }
+    out.subdivided = true
+    s.scene.meshes.push(move out)
+    s.diced.insert(index.to_u32(), move d)
 }
 
 priv fn Stage.add_points(mut s: Stage, key: str, p: core.PointCloud) fails { ops.Error } {
@@ -454,8 +476,18 @@ fn prepare_with_settings(mut c: ops.Context, settings: trace.Settings, move imag
             volume_shader: if has_volume { .Some(world_id) } else { .None } },
     }
     if d.main.worlds.get(src.world) is .Some(w) { scene.world.lightgroup = lightgroup(d, w.lightgroup) }
+    let dicing: Option<Dicing> = .None
+    if bake is .None && c.graph.render {
+        let eye = trace.KCamera.new(scene.camera)
+        if !request.dicing_camera.is_empty() {
+            let .Some(id) = d.main.objects.find(request.dicing_camera) else { fail .Failed("Unknown object: ${request.dicing_camera}") }
+            let .Some(lens) = d.main.cameras.get(d.main.objects.at(id).data) else { fail .Failed("The dicing camera is not a camera") }
+            eye = trace.KCamera.new(camera(lens, affine(c.graph.matrix_world(id)), c.graph, src.render)?)
+        }
+        dicing = .Some(Dicing { rate: request.dicing_rate, max_level: request.max_subdivisions.to_u32(), eye: .Some(eye), offscreen: request.offscreen_dicing_scale })
+    }
     let s = Stage {
-        scene, lib, matte: pixels.comp.CryptoSession.new(), prefix: d.layer().name.clone(), maps: tangent_maps(d), selected: d.active(),
+        scene, lib, matte: pixels.comp.CryptoSession.new(), prefix: d.layer().name.clone(), maps: tangent_maps(d), selected: d.active(), dicing,
         object_ids: request.passes.contains("use_pass_cryptomatte_object"), asset_ids: request.passes.contains("use_pass_cryptomatte_asset"),
         solid: request.use_solid || bake is .Some(_), strand: request.use_strand, curve_shape: request.curve_shape,
     }
@@ -464,7 +496,7 @@ fn prepare_with_settings(mut c: ops.Context, settings: trace.Settings, move imag
         s.show(d, c.graph, lights, v.object, .None)?
         for copy in duplicates(d, c.graph, v.object) { s.show(d, c.graph, lights, copy.object, .Some(copy.clone()))? }
     }
-    let Stage { scene, lib, shaders, matte, prefix, active, sources, copies, .. } = move s
+    let Stage { scene, lib, shaders, matte, prefix, active, sources, copies, diced, .. } = move s
     if request.materials is .Struct(overrides) {
         for (name, args) in overrides {
             let .Some(ptr) = d.main.materials.find(name) else { fail .Failed("Unknown material: $name") }
@@ -497,6 +529,6 @@ fn prepare_with_settings(mut c: ops.Context, settings: trace.Settings, move imag
     scene.shaders = lib.shaders()
     link_sets(d, sources, mut scene, false)?
     link_sets(d, sources, mut scene, true)?
-    Prepared { scene, library: lib, metadata: matte.metadata(), active, sources, copies }
+    Prepared { scene, library: lib, metadata: matte.metadata(), active, sources, copies, diced }
 }
 
