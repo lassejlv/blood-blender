@@ -193,6 +193,8 @@ cuts = lambda s: [cut(o, s, a, *b) for o in OPS for a, b in ((BLOCK, [NEXT]), (B
 check('mesh boolean, float', G + 'MeshBoolean', cuts('FLOAT'), (1e-5, 1e-5), any_order=True)
 check('mesh boolean, exact', G + 'MeshBoolean', cuts('EXACT') + [cut(o, 'EXACT', BLOCK, NEXT, BLOCKS, Self_Intersection=a, Hole_Tolerant=b) for o in OPS for a, b in ((True, False), (False, True))], (2e-6, 2e-6))
 
+check('mesh boolean, manifold', G + 'MeshBoolean', cuts('MANIFOLD') + [cut('DIFFERENCE', 'MANIFOLD', BLOCK, 'fixture:plane')], (2e-6, 2e-6))
+
 # --- scaling, normals and UV maps ------------------------------------------------------------------
 grow = G + 'ScaleElements'
 check('scale elements', grow, [result(grow, {'Geometry': g, 'Scale': Field('FLOAT', 3), 'Scale Mode': m, 'Selection': some(k, p), **i}, {'domain': d}, 'Geometry', menus=('Scale Mode',)) for d in ('FACE', 'EDGE') for m in ('Uniform', 'Single Axis') for g in (RICH, RICH_PARTS) for k, p, i in ((4, .15, {}), (5, .5, {'Center': Field('FLOAT_VECTOR', 6), 'Axis': Field('FLOAT_VECTOR', 7)}))] + [result(grow, {'Geometry': ALL, 'Scale': .5}, {'domain': 'FACE'}, 'Geometry')], (3e-6, 3e-6))
