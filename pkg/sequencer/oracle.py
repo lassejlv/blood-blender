@@ -5,6 +5,7 @@ A case lists strips and what is done to them; checks.blood builds the same from 
     size, fps, percent, scene (more settings of the scene), now (the current frame),
     strips  [{type, name, channel, start, length, file or files, inputs, parent, props, modifiers, keys, retime}],
     of, props  settings of one strip, or of a "strip/modifier", which the check is about,
+    groups  node groups: their inputs, outputs, nodes and links. A strip or a modifier names its "group" and what is "set",
     markers  frames of timeline markers,
     select, active, ops [[operator, properties, editor settings]],
     frames  the frames to render,
@@ -26,6 +27,10 @@ frame, so it holds each one for a block of the audio codec. The port reads the c
 
 No case starts a sound at a place in its file where FFMPEGReader::seek is one sample late: it cuts the fraction off a
 place it has divided and multiplied by the rate, and so takes sample 1559 of a file with 12000 a second for 1558.
+
+A compositor strip without inputs that takes how far it is gets its first frame set in its props. Blender divides by
+"enddisp - startdisp", two fields kept for old versions, and the first one is 0 until something moves the strip: a new
+strip from 2 to 10 goes up by a tenth each frame. The port divides by the length.
 """
 import os
 import shutil
@@ -63,6 +68,32 @@ def curves(mapping, spec):
     mapping.update()
 
 
+def groups(case):
+    """The node groups of a case; "in" and "out" are the ends of one."""
+    trees = {}
+    for name, spec in case.get("groups", {}).items():
+        t = trees[name] = bpy.data.node_groups.new(name, "CompositorNodeTree")
+        for side in ("inputs", "outputs"):
+            for row in spec.get(side, []):
+                x = t.interface.new_socket(row[0], in_out=side[:-1].upper(), socket_type="NodeSocketColor" if row[1] == "COLOR" else "NodeSocketFloat")
+                if len(row) > 2:
+                    x.default_value = row[2]
+        nodes = {"in": t.nodes.new("NodeGroupInput"), "out": t.nodes.new("NodeGroupOutput")}
+        for key, kind, props in spec.get("nodes", []):
+            n = nodes[key] = t.nodes.new(kind)
+            for k, v in props.items():
+                next(s for s in (n.outputs if kind == "CompositorNodeRGB" else n.inputs) if s.identifier == k).default_value = v
+        for a, b, c, d in spec.get("links", []):
+            t.links.new(next(s for s in nodes[a].outputs if s.identifier == b), next(s for s in nodes[c].inputs if s.identifier == d))
+    return trees
+
+
+def grouped(owner, trees, spec):
+    owner.node_group = trees[spec["group"]]
+    for k, v in spec.get("set", {}).items():
+        getattr(owner.properties.inputs, k).value = v
+
+
 def make(case):
     scene = bpy.context.scene
     if scene.sequence_editor:
@@ -89,6 +120,7 @@ def make(case):
     editor.show_missing_media = False
     # Its cache puts a picture under the next frame's number, when a speed strip asks for a part of a frame.
     editor.use_cache_raw = False
+    trees = groups(case)
     made = {}
     for s in case["strips"]:
         kind, name, at = s["type"], s["name"], (s.get("channel", 1), s.get("start", 1))
@@ -111,6 +143,8 @@ def make(case):
         else:
             x = owner.new_effect(name, kind, at[0], at[1], length=s.get("length", 25), **dict(zip(("input1", "input2"), inputs)))
         made[name] = x
+        if s.get("group"):
+            grouped(x, trees, s)
         if s.get("files"):
             pass
         elif kind == "IMAGE":
@@ -126,6 +160,8 @@ def make(case):
                 y.name = m["name"]
             else:
                 y = x.modifiers.new(m["name"], m["type"])
+            if m.get("group"):
+                grouped(y, trees, m)
             if m.get("mask"):
                 y.input_mask_strip = made[m["mask"]]
             if m.get("graphs"):
