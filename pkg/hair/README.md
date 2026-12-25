@@ -15,6 +15,7 @@ Hair curves (the `Curves` object): editing them and attaching them to a surface,
 
 | `stroke.blood`, `brushes.blood` | the brushes Selection Paint, Comb, Snake Hook, Grow/Shrink, Pinch, Smooth, Cut and Delete | `sculpt_brush.cc`, `sculpt_*.cc` |
 | `ground.blood` | the brushes Puff and Slide, the surface that hides hair, and hair that collides with it | `sculpt_puff.cc`, `sculpt_slide.cc`, `curve_constraints.cc` |
+| `grow.blood` | the brushes Add and Density | `sculpt_add.cc`, `sculpt_density.cc`, `add_curves_on_mesh.cc` |
 
 ```blood
 let stroke = hair.Stroke.new(hair.Brush { tool: .Comb, size: 120 })
@@ -33,6 +34,8 @@ The selection is in the attributes `.selection`, `.selection_handle_left` and `.
 
 - The brush Cut below full strength. Chance decides there which hairs stay, and it hangs on the last bit of a distance.
 
+- Add and Density with the brush as a ball, on a ground of several triangles. Blender visits them in the order of an outside library's search tree, and each takes its random numbers in turn. The checks use one triangle there, and the whole ground with the brush as a circle. Blender's random number is fixed by `fixed_random.c`.
+
 ## Not ported yet
 
-The brushes Add and Density. The brushes see the hair and its surface as the data has them, not as modifiers change them. `sculpt_curves.brush_stroke`, drawing, the pen, picking with the mouse, conversion from and to particle hair, and `object.curves_empty_hair_add`.
+The brushes see the hair and its surface as the data has them, not as modifiers change them. `sculpt_curves.brush_stroke`, drawing, the pen, picking with the mouse, conversion from and to particle hair, and `object.curves_empty_hair_add`.
