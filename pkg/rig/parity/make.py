@@ -348,6 +348,33 @@ recorded("op.poselib.asset_modify", [
     for mode in ("ADJUST", "REPLACE", "ADD", "REMOVE")
     for made, selected_now in (([pick()], two), (two, [pick("Target")]))])
 recorded("op.poselib.asset_delete", [([extra, pose] + lift + two + create, {"asset": "Lift"})])
+
+bend = {"type": "BEZIER", "points": [[-2, -1, 0, -1, 0, .2, 0, 1, .5, .3, 1], [.5, .2, 1, 1, 0, 1.4, 1.4, -.2, 1.6, -.4, 1.5], [1.8, 1, 2, 2.2, 1.5, 1.8, 2.6, 2, 1.6, .8, .7]]}
+nurbs = {"type": "NURBS", "points": [[-1, 0, 0, 1, .2, 1], [0, 1.5, .5, 2, 0, 1.2], [1, -1, 1, 1, .5, .8], [2, .5, 1.5, .5, -.3, 1], [3, 0, 2, 1, 0, 1.4]]}
+line = {"type": "POLY", "points": [[-1, 0, 0, 1, .2, 1], [0, 1.5, .5, 1, 0, 1.2], [1.5, 1, 1.4, 1, .5, .8]]}
+timed = {"use_path": True, "path_duration": 80, "eval_time": 33.5}
+bent = [bend | {"props": timed}, bend | {"props": timed | {"twist_mode": "TANGENT"}, "spline": {"resolution_u": 5, "tilt_interpolation": "CARDINAL", "radius_interpolation": "EASE"}},
+        bend | {"props": timed | {"twist_mode": "Z_UP", "eval_time": 95, "use_path_clamp": True}}, bend | {"props": timed | {"eval_time": -10}, "spline": {"use_cyclic_u": True}},
+        bend | {"dimensions": "2D", "props": timed}, nurbs | {"props": timed}, nurbs | {"props": timed | {"twist_smooth": 3}, "spline": {"use_endpoint_u": True, "order_u": 3}},
+        nurbs | {"props": timed, "spline": {"use_cyclic_u": True}}, line | {"props": timed}]
+
+
+def along(kind, props):
+    checks.append({"name": kind + " curves", "feature": "constraint." + kind, "driver": "./parity/paths.py:constraint",
+                   "tolerance": {"abs": 5e-6, "rel": 2e-6}, "case": {}, "cases": [{"curve": cu, "props": p} for cu in bent for p in props]})
+
+
+along("FOLLOW_PATH", [{}, {"use_curve_follow": True, "use_curve_radius": True, "forward_axis": "TRACK_NEGATIVE_X", "up_axis": "UP_Y"},
+                      {"use_fixed_location": True, "offset_factor": .6, "use_curve_follow": True},
+                      *({"use_curve_follow": True, "offset": 7, "forward_axis": forward, "up_axis": up} for forward, up in
+                        (("FORWARD_X", "UP_Z"), ("FORWARD_Z", "UP_X"), ("TRACK_NEGATIVE_Y", "UP_X"), ("TRACK_NEGATIVE_Z", "UP_Y")))])
+along("CLAMP_TO", [{}, *({"main_axis": "CLAMPTO_" + axis, "use_cyclic": axis == "X"} for axis in "XYZ")])
+along("SPLINE_IK", [{"chain_count": 2}, {"chain_count": 2, "y_scale_mode": "BONE_ORIGINAL", "xz_scale_mode": "VOLUME_PRESERVE"}])
+make_parent = [{"props": {"type": kind, "keep_transform": keep}} for kind in ("ARMATURE", "ARMATURE_NAME", "ARMATURE_AUTO", "ARMATURE_ENVELOPE", "BONE", "BONE_RELATIVE", "LATTICE")
+               for keep in (False, True)]
+make_parent += [{"curve": cu, "props": {"type": kind}} for kind in ("CURVE", "FOLLOW", "PATH_CONST", "OBJECT") for cu in (bent[0], bent[3], bent[5], bend | {"props": {"path_duration": 60}})]
+checks.append({"name": "object.parent_set", "feature": "op.object.parent_set", "driver": "./parity/paths.py:parent",
+               "tolerance": {"abs": 5e-6, "rel": 2e-6}, "case": {}, "cases": make_parent})
 rows = ",\n".join("    " + json.dumps(check) for check in checks)
 Path(__file__).parents[1].joinpath("parity.json").write_text(
     '{\n  "port": {"entry": "rig.parity.main"},\n  "checks": [\n' + rows + "\n  ]\n}\n")
