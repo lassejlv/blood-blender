@@ -325,7 +325,7 @@ def toggle(case):
     for _ in range(2):
         getattr(getattr(bpy.ops, module), name)()
         modes.append(bpy.context.object.mode)
-    return {"out": {"modes": {"kind": "text", "text": modes}}, "changed": True}
+    return {"out": {"modes": {"kind": "text", "text": modes}, "colors": {"kind": "text", "text": [a.name for a in bpy.context.object.data.color_attributes]}}, "changed": True}
 
 
 class Lists:
@@ -416,7 +416,7 @@ def dress(case, ob):
         bpy.ops.object.mode_set(mode="EDIT")
         for i, name in enumerate(case["bones"]):
             b = arm.edit_bones.new(name)
-            b.head, b.tail = (i, 0, 0), (i, 0, 1)
+            b.head, b.tail = case.get("bone_heads", {}).get(name, (i, 0, 0)), case.get("bone_tails", {}).get(name, (i, 0, 1))
         bpy.ops.object.mode_set(mode="POSE")
         for b in rig.pose.bones:
             b.select = b.name in case.get("selected_bones", [])
