@@ -17,6 +17,7 @@ Blender with a window is started, and it answers one case after the other. A cas
     enter      group nodes that are entered, from the outside in
     before     [operator, properties] that run first; "at" in the properties is a place among the nodes
     props      the properties of the operator. "at", "box", "circle" and "path" instead of them are places among the nodes.
+    size       of a picture that is rendered first, for what looks at the image of a viewer
     calls      what this program's operator takes instead of the way of the mouse
     mods       keys that are held while the mouse is dragged
     type       what is typed into the menu that an operator opens, before the return key
@@ -233,7 +234,11 @@ def everything(space, region, case):
     if case["feature"].endswith(("view_all", "view_selected", "same_type_step")):
         (x0, y0), (x1, y1) = region.view2d.region_to_view(0, 0), region.view2d.region_to_view(region.width, region.height)
         out["view"] = [(x0 + x1) / 2, (y0 + y1) / 2, region.width / (x1 - x0)]
-    if has_viewer(case):
+    if "backimage" in case["feature"]:
+        out["backdrop"] = [space.backdrop_zoom, *space.backdrop_offset]
+    if "viewer_border" in case["feature"]:
+        out["viewer region"] = ["on" if space.node_tree.use_viewer_border else "off"]
+    if has_viewer(case) and case["tree"] == "geometry":
         # It takes the path over the next time it is drawn.
         bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=2)
         sheet = next(a for a in bpy.context.window_manager.windows[0].screen.areas if a.type == "SPREADSHEET")
@@ -306,6 +311,15 @@ def steps(case):
     yield
     if tree and case["tree"] == "compositor":
         space.node_tree = tree
+    if "size" in case:
+        # Viewers have something to show once a render went through them.
+        r = context.scene.render
+        r.engine, r.resolution_x, r.resolution_y = "BLENDER_WORKBENCH", *case["size"]
+        space.show_backdrop = True
+        space.backdrop_zoom, space.backdrop_offset = 1.0, (0, 0)
+        bpy.ops.render.render()
+        for _ in range(10):
+            yield
     with context.temp_override(**here):
         for name in case.get("enter", ()):
             t = space.edit_tree
