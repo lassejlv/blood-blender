@@ -55,6 +55,9 @@ pub struct LightSettings {
 }
 
 @derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum SamplingPattern { @std.Default(default) Automatic, TabulatedSobol, BlueNoise }
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
 pub enum PixelFilter { Box, Gaussian, @std.Default(default) BlackmanHarris }
 
 @derive(Copy, Eq, Show, core.Rna, std.Default)
@@ -78,6 +81,16 @@ pub struct Render {
     @core.Rna(min: "0", max: "1048574")
     frame_end: i32 = 0,
     filepath: str = "",
+    use_file_extension: bool = true,
+    /// Noise added to an 8 bit picture to hide banding. A new scene in Blender has 1.
+    @core.Rna(min: "0.0", soft_max: "2.0")
+    dither_intensity: f32 = 0.0,
+    @core.Rna(min: "0.00001", max: "1000000.0")
+    ppm_base: f32 = 0.0254,
+    @core.Rna(min: "0.00001", max: "1000000.0")
+    ppm_factor: f32 = 72.0,
+    @core.Rna(flatten: true)
+    stamp: Stamp = Stamp {},
     /// Texture paths to read before invoking the operator. The Image Texture setting uses the same name.
     images: Vec<str> = [],
     /// Paths to IES photometric profiles used by external IES Texture nodes.
@@ -159,6 +172,14 @@ pub struct Render {
     sample_clamp_direct: f32 = 0.0,
     @core.Rna(min: "0.0")
     sample_clamp_indirect: f32 = 10.0,
+    /// Light that reached a glossy or refractive surface from a diffuse one.
+    caustics_reflective: bool = true,
+    caustics_refractive: bool = true,
+    sampling_pattern: SamplingPattern = .Automatic,
+    /// Below 1, neighbouring pixels share more of their random numbers. Only the Tabulated Sobol pattern uses it.
+    @core.Rna(min: "0.0", max: "1.0")
+    scrambling_distance: f32 = 1.0,
+    auto_scrambling_distance: bool = false,
     pixel_filter_type: PixelFilter = .BlackmanHarris,
     @core.Rna(min: "0.01", max: "10.0")
     filter_width: f32 = 1.5,
@@ -240,6 +261,13 @@ impl ops.Operator for SwapDimensions {
     }
 }
 
+/// `sync_integrator`: automatic scrambling gets weaker as samples are added.
+priv fn Render.scrambling(r: Render) -> f32 {
+    if !(r.sampling_pattern is .TabulatedSobol) { return 1.0 }
+    if !r.auto_scrambling_distance { return r.scrambling_distance }
+    r.scrambling_distance * 4.0 / r.samples.to_f32().sqrt()
+}
+
 pub fn Render.settings(r: Render) -> trace.Settings {
     trace.Settings {
         samples: r.samples.to_u32(), seed: r.seed.to_u32(), max_bounces: r.max_bounces.to_u32(),
@@ -256,7 +284,9 @@ pub fn Render.settings(r: Render) -> trace.Settings {
         ao_bounces: if r.use_fast_gi { r.ao_bounces_render.to_u32() } else { 0 },
         ao_factor: if r.use_fast_gi && r.fast_gi_method is .Replace { r.ao_factor } else { 0.0 },
         ao_additive: if r.use_fast_gi && r.fast_gi_method is .Add { r.ao_factor } else { 0.0 }, ao_distance: r.ao_distance,
-        pattern: .BlueNoisePure, light_tree: r.use_light_tree, adaptive: r.use_adaptive_sampling, adaptive_threshold: r.adaptive_threshold,
+        caustics_reflective: r.caustics_reflective, caustics_refractive: r.caustics_refractive,
+        pattern: if r.sampling_pattern is .TabulatedSobol { .TabulatedSobol } else { .BlueNoisePure },
+        scrambling_distance: r.scrambling(), light_tree: r.use_light_tree, adaptive: r.use_adaptive_sampling, adaptive_threshold: r.adaptive_threshold,
     }
 }
 
@@ -268,6 +298,8 @@ pub struct Progress { state: State, samples: u32, total: u32, fraction: f32 }
 
 /// One snapshot. Advance it between events, and publish only a completed image.
 pub struct Job {
+    png_options: pixels.png.Options
+    dither: f32
     session: trace.Session
     library: Library
     state: State
@@ -320,7 +352,7 @@ pub fn Job.start(mut c: ops.Context, r: Render, move images: Vec<Image>) -> Job 
                 passes.push(Pass { id: pass.id, name: "${pass.name}0$i", plane: i })
                 extra += 4
             }
-        } else { passes.push(pass.clone()); extra += 3 }
+        } else { passes.push(pass.clone()); extra += if pass.id == trace.PASS_MOTION { 5 } else { 3 } }
     }
     let groups: view Vec<core.Lightgroup> = c.doc.layer().lightgroups
     if !groups.is_empty() {
@@ -366,9 +398,10 @@ pub fn Job.start(mut c: ops.Context, r: Render, move images: Vec<Image>) -> Job 
         session.kernel.settings.samples = std.num.min(full - r.sample_offset.to_u32(), r.sample_subset_length.to_u32())
     }
     Job {
+        png_options: output_options(c, r)?, dither: r.dither_intensity,
         width, height,
         session, library: snapshot.library, metadata: snapshot.metadata, state: .Running, view_transform: r.view_transform, exposure: r.exposure, passes,
-        filepath: if r.write_still { .Some(r.filepath.clone()) } else { .None },
+        filepath: if r.write_still { .Some(still_path(r)) } else { .None },
     }
 }
 
@@ -418,13 +451,15 @@ pub fn Job.read_pass(j: Job, name: str) -> Option<pixels.Buffer> {
     .Some(j.plane(pass))
 }
 
-pub fn Job.preview(j: Job) -> pixels.raster.Bytes { display(j.image(), j.view_transform, j.exposure) }
+pub fn Job.preview(j: Job) -> pixels.raster.Bytes { display(j.image(), j.view_transform, j.exposure, j.dither) }
 
 pub fn Job.publish(j: Job, mut c: ops.Context) -> ops.Status fails { ops.Error } {
     if j.state is .Cancelled { return .Cancelled }
     if j.state is .Running { fail .Failed("The render is not finished") }
     let image = j.image()
-    let data = png(image, j.view_transform, j.exposure) catch { e => fail .Failed("Cannot encode Render Result: $e") }
+    let data = pixels.png.write(.Byte(display(image, j.view_transform, j.exposure, j.dither)), j.png_options) catch {
+        e => fail .Failed("Cannot encode Render Result: $e")
+    }
     let passes: Vec<(str, core.Value)> = []
     for pass in j.passes {
         let channels = pass.channels(j.session.image)
