@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/mask/mask_add.cc.
+
+namespace tracking
+
+/// The number Blender gives a handle type: where two meet, the greater one wins.
+priv fn rank(h: core.MaskHandleType) -> i32 { match h { .Free => 0, .Auto => 1, .Vector => 2, .Aligned => 3, .AlignedDoubleside => 5 } }
+priv fn stronger(a: core.MaskHandleType, b: core.MaskHandleType) -> core.MaskHandleType { if rank(b) > rank(a) { b } else { a } }
+
+/// Which handles a new point beside `from` gets: those of `from`, or when that is a corner, of the nearest point
+/// that is none.
+priv fn handles_like(s: core.MaskSpline, from: u64, forward: bool) -> core.MaskHandleType {
+    let p: view core.MaskSplinePoint = s.points[from]
+    if p.handle_left_type != .Vector || p.handle_right_type != .Vector { return stronger(p.handle_right_type, p.handle_left_type) }
+    let i = from
+    for _ in 1..s.points.len() {
+        let next = if forward { mask.next_point(s, i) } else { mask.previous_point(s, i) }
+        let .Some(k) = next else { break }
+        i = k
+        let q: view core.MaskSplinePoint = s.points[i]
+        if q.handle_left_type != .Vector || q.handle_right_type != .Vector { return stronger(q.handle_right_type, q.handle_left_type) }
+    }
+    .Aligned
+}
+
+/// `setup_vertex_point`: places a new point of a spline. It follows what the point `like` follows, or without
+/// one the nearer neighbour.
+priv fn place_point(clips: core.Store<core.MovieClip>, mut s: core.MaskSpline, i: u64, co: math.Vec2, u: f32, frame: f32, like: Option<u64>, beside: bool) {
+    let type = core.MaskHandleType.Aligned
+    let model: Option<u64> = like
+    if like is .Some(k) { type = handles_like(s, k, i == 0) } else if beside && s.points.len() != 1 {
+        let (before, after) = (mask.previous_point(s, i), mask.next_point(s, i))
+        type = .Free
+        if before is .Some(k) { type = s.points[k].handle_right_type; model = before }
+        if after is .Some(k) {
+            type = stronger(s.points[k].handle_right_type, type)
+            // The new point still lies at zero when Blender looks which one is nearer.
+            if before is .Some(j) { if !(mask.length(s.points[j].co) < mask.length(s.points[k].co)) { model = after } } else { model = after }
+        }
+    }
+    s.points[i].handle_left_type = type
+    s.points[i].handle_right_type = type
+    s.points[i].handle_left = co
+    s.points[i].co = co
+    s.points[i].handle_right = co
+    if model is .Some(k) {
+        let parent = s.points[k].parent.clone()
+        if parent.id != core.Ptr.NONE { s.points[i].co = mask.parent_matrix(clips, parent, frame).inverse().flat(co) }
+        s.points[i].parent = parent
+    }
+    if s.points.len() != 1 { between(mut s, i, u) }
+    s.points[i].select_left_handle = true
+    s.points[i].select_control_point = true
+    s.points[i].select_right_handle = true
+}
+
+/// `BKE_mask_calc_handle_adjacent_interp`: gives a point handles as long as those beside it, and their weight.
+priv fn between(mut s: core.MaskSpline, i: u64, u: f32) {
+    let (len, weight, count) = (0.0f32, 0.0f32, 0.0f32)
+    let (before, after) = (mask.previous_point(s, i), mask.next_point(s, i))
+    let both = before is .Some(_) && after is .Some(_)
+    if before is .Some(k) {
+        let f = if both { 1.0 - u } else { 1.0f32 }
+        len += mask.distance(s.points[k].handle_left, s.points[k].co) * f
+        weight += s.points[k].weight * f
+        count += 1.0
+    }
+    if after is .Some(k) {
+        let f = if both { u } else { 1.0f32 }
+        len += mask.distance(s.points[k].handle_right, s.points[k].co) * f
+        weight += s.points[k].weight * f
+        count += 1.0
+    }
+    if count == 0.0 { return }
+    let p = s.points[i].clone()
+    s.points[i].handle_left = mask.at_distance(p.handle_left, p.co, len)
+    s.points[i].handle_right = mask.at_distance(p.handle_right, p.co, len)
+    s.points[i].weight = weight
+}
+
+/// `BKE_mask_calc_tangent_polyline`
+priv fn tangent(s: core.MaskSpline, i: u64) -> math.Vec2 {
+    let co = s.points[i].co
+    let a = if mask.previous_point(s, i) is .Some(k) { mask.normal(mask.sub(co, s.points[k].co)) } else { math.Vec2.ZERO }
+    let b = if mask.next_point(s, i) is .Some(k) { mask.normal(mask.sub(s.points[k].co, co)) } else { math.Vec2.ZERO }
+    mask.normal(mask.add(a, b))
+}
+
+/// Add vertex to active spline
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mask.add_vertex", name: "Add Vertex")
+pub struct MaskAddVertex {
+    /// Location of vertex in normalized space
+    @core.Rna(soft_min: "-1.0", soft_max: "1.0")
+    location: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 },
+}
+impl ops.Operator for MaskAddVertex {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        if poll_mask(c) is .Some(_) { let _ = new_mask(mut c, "") }
+        let s = seen(c)
+        let layer: Option<u64> = if active_layer(s.mask) is .Some(k) && open(s.mask.layers[k]) { .Some(k) } else { .None }
+        // The point to go on from.
+        let from: Option<Spot> = .None
+        if layer is .Some(k) {
+            let l: view core.MaskLayer = s.mask.layers[k]
+            if l.active_spline >= 0 && l.active_point >= 0 {
+                let at = Spot { layer: k, spline: l.active_spline.to_u64(), point: l.active_point.to_u64() }
+                if point_on(l.splines[at.spline].points[at.point]) { from = .Some(at) }
+            }
+        }
+        if from is .Some(at) && s.closes(at, p.location) is .Some(other) {
+            return edit_mask(mut c) { mut m => close(mut m.layers[at.layer].splines[at.spline], at.point, other); true }
+        }
+        let on_line = s.nearest_line(p.location, 12.0, false)
+        let clips = c.doc.main.movie_clips.clone()
+        let frame = c.doc.active_scene().frame_current.to_f32()
+        edit_mask(mut c) { mut m =>
+            if on_line is .Some((at, u)) { subdivide(clips, mut m, at, u, p.location, frame) } else if from is .Some(at) { extrude(clips, mut m, at, p.location, frame) } else { start(clips, mut m, layer, p.location, frame) }
+            true
+        }
+    }
+}
+
+/// `add_vertex_handle_cyclic`: the other end of the spline, when the active point is one end and the place is less
+/// than four pixels from the other.
+priv fn Seen.closes(s: Seen, at: Spot, co: math.Vec2) -> Option<u64> {
+    let spline: view core.MaskSpline = s.mask.layers[at.layer].splines[at.spline]
+    let last = spline.points.len() - 1
+    if spline.use_cyclic || (at.point != 0 && at.point != last) { return .None }
+    let other = if at.point == last { 0 } else { last }
+    let d = mask.sub(s.pixel(co), s.pixel(spline.points[other].co))
+    if mask.dot(d, d) > 16.0 { .None } else { .Some(other) }
+}
+
+priv fn close(mut s: core.MaskSpline, a: u64, b: u64) {
+    s.use_cyclic = true
+    handles_auto(mut s, a, true)
+    handles_auto(mut s, b, true)
+}
+
+/// `add_vertex_subdivide`: a point on a spline.
+priv fn subdivide(clips: core.Store<core.MovieClip>, mut m: core.Mask, at: Spot, u: f32, co: math.Vec2, frame: f32) {
+    select_all(mut m, false)
+    let new = at.point + 1
+    m.layers[at.layer].splines[at.spline].points.insert(new, core.MaskSplinePoint {}) ?? {}
+    place_point(clips, mut m.layers[at.layer].splines[at.spline], new, co, u, frame, .None, true)
+    flush(mut m)
+    mask.point_added(mut m.layers[at.layer], at.spline, new, true)
+    activate(mut m, Spot { point: new, ..at })
+}
+
+/// `add_vertex_extrude`: a point that continues a spline from its active point, or goes beside it.
+priv fn extrude(clips: core.Store<core.MovieClip>, mut m: core.Mask, at: Spot, co: math.Vec2, frame: f32) {
+    select_all(mut m, false)
+    let s = m.layers[at.layer].splines[at.spline].clone()
+    let count = s.points.len()
+    let back = if s.use_cyclic || (at.point > 0 && at.point + 1 != count) { mask.dot(tangent(s, at.point), mask.sub(co, s.points[at.point].co)) < 0.0 } else { at.point == 0 }
+    // The new point comes before the first of an open spline, and otherwise after the point it is like.
+    let first = back && at.point == 0 && !s.use_cyclic
+    let like = if !back { at.point } else if at.point > 0 { at.point - 1 } else { count - 1 }
+    let new = if first { 0 } else { like + 1 }
+    s.points.insert(new, core.MaskSplinePoint {}) ?? {}
+    place_point(clips, mut s, new, co, 0.5, frame, .Some(if first { 1 } else { like }), false)
+    m.layers[at.layer].splines[at.spline] = s
+    m.layers[at.layer].active_point = new.to_i32()
+    flush(mut m)
+    mask.point_added(mut m.layers[at.layer], at.spline, new, true)
+}
+
+/// `add_vertex_new`: a spline of one point.
+priv fn start(clips: core.Store<core.MovieClip>, mut m: core.Mask, layer: Option<u64>, co: math.Vec2, frame: f32) {
+    let k = if layer is .Some(k) { k } else { let k = mask.new_layer(mut m, ""); m.active_layer_index = k.to_i32(); k }
+    select_all(mut m, false)
+    let s = mask.new_spline()
+    place_point(clips, mut s, 0, co, 0.5, frame, .None, false)
+    m.layers[k].splines.push(s)
+    let at = m.layers[k].splines.len() - 1
+    activate(mut m, Spot { layer: k, spline: at, point: 0 })
+    flush(mut m)
+    mask.point_added(mut m.layers[k], at, 0, true)
+}
+
+/// Add vertex to feather
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mask.add_feather_vertex", name: "Add Feather Vertex")
+pub struct MaskAddFeatherVertex {
+    /// Location of vertex in normalized space
+    @core.Rna(soft_min: "-1.0", soft_max: "1.0")
+    location: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 },
+}
+impl ops.Operator for MaskAddFeatherVertex {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_mask(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let s = seen(c)
+        if s.nearest_point(p.location, 12.0) is .Some(_) { return .Finished }
+        let .Some((at, u)) = s.nearest_line(p.location, 12.0, true) else { return .Cancelled }
+        edit_mask(mut c) { mut m => add_feather(mut m.layers[at.layer].splines[at.spline], at.point, u); true }
+    }
+}
+
+/// Adds a feather point that leaves the feather where it is.
+priv fn add_feather(mut s: core.MaskSpline, i: u64, u: f32) {
+    let w = mask.weight(s, i, u)
+    let plain = mask.plain_weight(s, i, u)
+    if plain != 0.0 { w /= plain }
+    let k = s.points[i].feather_points.find_index({ f => f.u > u }) ?? s.points[i].feather_points.len()
+    s.points[i].feather_points.insert(k, core.MaskSplinePointUW { u, weight: w }) ?? {}
+}
+
+/// `create_primitive_from_points`
+priv fn add_primitive(mut c: ops.Context, points: [[f32; 2]], type: core.MaskHandleType, size: f32, location: math.Vec2) -> ops.Status {
+    if poll_mask(c) is .Some(_) { let _ = new_mask(mut c, "") }
+    let v = view_of(c, space(c))
+    let scale = size.to_i32().to_f32() / std.num.max(v.size[0], v.size[1])
+    let at = mask.from_frame(math.Vec2 { x: location.x / v.size[0], y: location.y / v.size[1] }, v.size)
+    let corner = math.Vec2 { x: at.x - 0.5 * scale, y: at.y - 0.5 * scale }
+    let made = mask.new_spline()
+    made.points = []
+    made.use_cyclic = true
+    made.select = true
+    for p in points {
+        let q = core.MaskSplinePoint { co: math.Vec2 { x: p[0] * scale + corner.x, y: p[1] * scale + corner.y }, handle_left_type: type, handle_right_type: type }
+        select_point(mut q, true)
+        made.points.push(q)
+    }
+    for i in 0..made.points.len() { mask.place_handles(mut made, i) }
+    edit_mask(mut c) { mut m =>
+        let k = if active_layer(m) is .Some(k) { k } else { mask.new_layer(mut m, "") }
+        select_all(mut m, false)
+        let n = m.layers[k].splines.len()
+        m.layers[k].splines.push(core.MaskSpline { points: [], ..made.clone() })
+        m.layers[k].active_spline = n.to_i32()
+        m.layers[k].active_point = -1
+        for i in 0..made.points.len() { m.layers[k].splines[n].points.push(made.points[i].clone()); mask.point_added(mut m.layers[k], n, i, false) }
+        true
+    }
+}
+
+/// Add new circle-shaped spline
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mask.primitive_circle_add", name: "Add Circle")
+pub struct MaskPrimitiveCircleAdd {
+    /// Size of new primitive
+    size: f32 = 100.0,
+    /// Location of new primitive
+    location: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 },
+}
+impl ops.Operator for MaskPrimitiveCircleAdd {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { add_primitive(mut c, [[0.0, 0.5], [0.5, 1.0], [1.0, 0.5], [0.5, 0.0]], .Auto, p.size, p.location) }
+}
+
+/// Add new square-shaped spline
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mask.primitive_square_add", name: "Add Square")
+pub struct MaskPrimitiveSquareAdd {
+    /// Size of new primitive
+    size: f32 = 100.0,
+    /// Location of new primitive
+    location: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 },
+}
+impl ops.Operator for MaskPrimitiveSquareAdd {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { add_primitive(mut c, [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], .Vector, p.size, p.location) }
+}
