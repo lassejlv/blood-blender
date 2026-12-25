@@ -1293,133 +1293,135 @@ float shadow(
         float _e97 = u.filter.w;
         bool _e102 = is_persp(u);
         texel = 1.4142135 * metal::max((l_14.soft.z * metal::exp2(static_cast<float>(_e90))) / _e97, _e102 ? (metal::distance(q_3, eye) / 4096.0) : 0.0);
+        float _e108 = texel;
+        texel = metal::max(_e108, l_14.soft.w);
     } else {
-        float _e111 = max3_(metal::abs((p_in - origin) * axes));
-        metal::float4x4 _e116 = u.viewmat;
-        bool _e122 = is_persp(u);
-        float pixel = l_14.middle.w * (_e122 ? -((_e116 * metal::float4(p_in, 1.0)).z) : 1.0);
-        float finest = 0.00017263349 * _e111;
-        float _e131 = u.filter.w;
-        texel = metal::max((1.4142135 / _e131) * _e111, metal::clamp(0.5 * metal::max(pixel, 0.001), finest, 32.0 * finest));
+        float _e115 = max3_(metal::abs((p_in - origin) * axes));
+        metal::float4x4 _e120 = u.viewmat;
+        bool _e126 = is_persp(u);
+        float pixel = l_14.middle.w * (_e126 ? -((_e120 * metal::float4(p_in, 1.0)).z) : 1.0);
+        float finest = 0.00017263349 * _e115;
+        float _e135 = u.filter.w;
+        texel = metal::max((1.4142135 / _e135) * _e115, metal::clamp(0.5 * metal::max(pixel, 0.001), finest, 32.0 * finest));
     }
     float c_9 = metal::abs(metal::dot(to_3, ng_1));
     float s_10 = metal::sqrt(metal::max(1.0 - (c_9 * c_9), 0.0));
     float r_12 = metal::sqrt(pcf.x);
-    metal::float2 _e154 = circle(pcf.y);
-    float _e156 = safe_rcp(c_9);
-    metal::float3 cone = metal::float3(_e154 * r_12, r_12 * metal::saturate(s_10 * _e156));
-    float _e162 = max3_(metal::abs(p_in));
-    p_8 = p_in + (n_bias * (0.00001 * metal::max(_e162, 1.0)));
-    metal::float3 _e170 = p_8;
-    float _e173 = texel;
-    metal::float3x3 _e175 = basis_up(to_3);
-    p_8 = _e170 + ((l_14.soft.y * _e173) * ((_e175 * cone) + (ng_1 * metal::saturate(s_10 - c_9))));
-    metal::float3 _e183 = p_8;
-    float _e188 = texel;
-    p_8 = _e183 + (n_bias * (((s_10 * 1.1619) + 0.195) * _e188));
-    float _e197 = u.filter.z;
-    uint rays = naga_f2u32(_e197);
+    metal::float2 _e158 = circle(pcf.y);
+    float _e160 = safe_rcp(c_9);
+    metal::float3 cone = metal::float3(_e158 * r_12, r_12 * metal::saturate(s_10 * _e160));
+    float _e166 = max3_(metal::abs(p_in));
+    p_8 = p_in + (n_bias * (0.00001 * metal::max(_e166, 1.0)));
+    metal::float3 _e174 = p_8;
+    float _e177 = texel;
+    metal::float3x3 _e179 = basis_up(to_3);
+    p_8 = _e174 + ((l_14.soft.y * _e177) * ((_e179 * cone) + (ng_1 * metal::saturate(s_10 - c_9))));
+    metal::float3 _e187 = p_8;
+    float _e192 = texel;
+    p_8 = _e187 + (n_bias * (((s_10 * 1.1619) + 0.195) * _e192));
+    float _e201 = u.filter.z;
+    uint rays = naga_f2u32(_e201);
     uint2 loop_bound_3 = uint2(4294967295u);
     bool loop_init_1 = true;
     while(true) {
         if (metal::all(loop_bound_3 == uint2(0u))) { break; }
         loop_bound_3 -= uint2(loop_bound_3.y == 0u, 1u);
         if (!loop_init_1) {
-            uint _e387 = i_5;
-            i_5 = _e387 + 1u;
+            uint _e391 = i_5;
+            i_5 = _e391 + 1u;
         }
         loop_init_1 = false;
-        uint _e201 = i_5;
-        if (_e201 < rays) {
+        uint _e205 = i_5;
+        if (_e205 < rays) {
         } else {
             break;
         }
         {
-            uint _e203 = i_5;
-            metal::float2 _e204 = hammersley(_e203, rays);
-            metal::float2 k_6 = metal::fract(_e204 + random.xy);
+            uint _e207 = i_5;
+            metal::float2 _e208 = hammersley(_e207, rays);
+            metal::float2 k_6 = metal::fract(_e208 + random.xy);
             if (is_sun) {
-                metal::float3 _e210 = p_8;
-                t_6.origin = _e210 * axes;
-                float _e216 = t_6.origin.z;
-                float near = metal::max(l_14.maps.z - _e216, 0.0);
-                float _e220 = texel;
-                float _e224 = u.filter.w;
-                float reach = _e220 * _e224;
-                float _e231 = sq(reach / metal::max(near, 0.000001));
-                float ct = metal::mix(metal::max(l_14.soft.x, 1.0 / metal::sqrt(1.0 + _e231)), 1.0, k_6.x);
+                metal::float3 _e214 = p_8;
+                t_6.origin = _e214 * axes;
+                float _e220 = t_6.origin.z;
+                float near = metal::max(l_14.maps.z - _e220, 0.0);
+                float _e224 = texel;
+                float _e228 = u.filter.w;
+                float reach = _e224 * _e228;
+                float _e235 = sq(reach / metal::max(near, 0.000001));
+                float ct = metal::mix(metal::max(l_14.soft.x, 1.0 / metal::sqrt(1.0 + _e235)), 1.0, k_6.x);
                 float st = metal::sqrt(metal::max(1.0 - (ct * ct), 0.0));
-                metal::float2 _e249 = circle(k_6.y);
-                t_6.dir = metal::float3(_e249 * st, ct);
-                metal::float3 _e253 = t_6.dir;
-                float _e254 = texel;
-                float _e257 = t_6.dir.z;
-                t_6.dir = _e253 * metal::max(_e254, near / _e257);
-                metal::float3 _e267 = t_6.dir;
-                metal::float3 _e270 = t_6.dir;
-                metal::float3 _e272 = safe_normalize(metal::cross(metal::cross(metal::float3(0.0, 0.0, -1.0), _e267), _e270));
-                t_6.up = _e272;
+                metal::float2 _e253 = circle(k_6.y);
+                t_6.dir = metal::float3(_e253 * st, ct);
+                metal::float3 _e257 = t_6.dir;
+                float _e258 = texel;
+                float _e261 = t_6.dir.z;
+                t_6.dir = _e257 * metal::max(_e258, near / _e261);
+                metal::float3 _e271 = t_6.dir;
+                metal::float3 _e274 = t_6.dir;
+                metal::float3 _e276 = safe_normalize(metal::cross(metal::cross(metal::float3(0.0, 0.0, -1.0), _e271), _e274));
+                t_6.up = _e276;
             } else {
-                metal::float3 _e274 = p_8;
-                t_6.origin = (_e274 - origin) * axes;
+                metal::float3 _e278 = p_8;
+                t_6.origin = (_e278 - origin) * axes;
                 on = (k_6 * 2.0) - metal::float2(1.0);
                 if (l_14.color.w != 5.0) {
-                    metal::float2 _e288 = circle(k_6.y);
-                    on = _e288 * metal::sqrt(k_6.x);
+                    metal::float2 _e292 = circle(k_6.y);
+                    on = _e292 * metal::sqrt(k_6.x);
                 }
-                bool _e293 = is_area(l_14);
-                if (_e293) {
-                    metal::float2 _e294 = on;
-                    light = metal::float3(_e294 * l_14.shape.xy, 0.0);
+                bool _e297 = is_area(l_14);
+                if (_e297) {
+                    metal::float2 _e298 = on;
+                    light = metal::float3(_e298 * l_14.shape.xy, 0.0);
                 } else {
-                    metal::float3 _e301 = t_6.origin;
-                    float dist_2 = metal::length(_e301);
+                    metal::float3 _e305 = t_6.origin;
+                    float dist_2 = metal::length(_e305);
                     radius = metal::max(0.00002, l_14.soft.x);
-                    bool _e308 = is_sphere(l_14);
-                    if (_e308) {
-                        float _e309 = radius;
-                        float _e310 = radius;
-                        float _e312 = sq(_e310 / dist_2);
-                        radius = _e309 * metal::rsqrt(metal::max(0.00000001, 1.0 - _e312));
+                    bool _e312 = is_sphere(l_14);
+                    if (_e312) {
+                        float _e313 = radius;
+                        float _e314 = radius;
+                        float _e316 = sq(_e314 / dist_2);
+                        radius = _e313 * metal::rsqrt(metal::max(0.00000001, 1.0 - _e316));
                     }
-                    metal::float3 _e320 = t_6.origin;
-                    metal::float3x3 _e323 = basis_up(_e320 / metal::float3(dist_2));
-                    float _e326 = on.x;
-                    float _e327 = radius;
-                    float _e332 = on.y;
-                    float _e333 = radius;
-                    light = (_e323[0] * (_e326 * _e327)) + (_e323[1] * (_e332 * _e333));
+                    metal::float3 _e324 = t_6.origin;
+                    metal::float3x3 _e327 = basis_up(_e324 / metal::float3(dist_2));
+                    float _e330 = on.x;
+                    float _e331 = radius;
+                    float _e336 = on.y;
+                    float _e337 = radius;
+                    light = (_e327[0] * (_e330 * _e331)) + (_e327[1] * (_e336 * _e337));
                 }
-                metal::float3 _e337 = light;
-                metal::float3 _e338 = light;
-                if (metal::dot(_e337, _e338) < 0.00000001) {
+                metal::float3 _e341 = light;
+                metal::float3 _e342 = light;
+                if (metal::dot(_e341, _e342) < 0.00000001) {
                     light = metal::float3(0.000001);
                 }
-                metal::float3 _e345 = light;
-                metal::float3 _e347 = t_6.origin;
-                t_6.dir = _e345 - _e347;
-                metal::float3 _e350 = t_6.dir;
-                metal::float3 _e352 = t_6.origin;
-                metal::float3 _e360 = t_6.dir;
-                metal::float3 _e362 = t_6.dir;
-                t_6.dir = _e350 * metal::saturate(0.000001 + (metal::max(0.0, metal::length(_e352) - l_14.maps.z) * metal::rsqrt(metal::dot(_e360, _e362))));
-                metal::float3 _e372 = t_6.origin;
-                metal::float3 _e374 = t_6.dir;
-                metal::float3 _e377 = t_6.dir;
-                metal::float3 _e379 = safe_normalize(metal::cross(metal::cross(_e372, _e374), _e377));
-                t_6.up = _e379;
+                metal::float3 _e349 = light;
+                metal::float3 _e351 = t_6.origin;
+                t_6.dir = _e349 - _e351;
+                metal::float3 _e354 = t_6.dir;
+                metal::float3 _e356 = t_6.origin;
+                metal::float3 _e364 = t_6.dir;
+                metal::float3 _e366 = t_6.dir;
+                t_6.dir = _e354 * metal::saturate(0.000001 + (metal::max(0.0, metal::length(_e356) - l_14.maps.z) * metal::rsqrt(metal::dot(_e364, _e366))));
+                metal::float3 _e376 = t_6.origin;
+                metal::float3 _e378 = t_6.dir;
+                metal::float3 _e381 = t_6.dir;
+                metal::float3 _e383 = safe_normalize(metal::cross(metal::cross(_e376, _e378), _e381));
+                t_6.up = _e383;
             }
-            Trace _e380 = t_6;
-            int _e381 = level_3;
-            bool _e382 = is_blocked(l_14, _e380, _e381, u, shadow_tx, u_step);
-            if (_e382) {
-                float _e383 = hits;
-                hits = _e383 + 1.0;
+            Trace _e384 = t_6;
+            int _e385 = level_3;
+            bool _e386 = is_blocked(l_14, _e384, _e385, u, shadow_tx, u_step);
+            if (_e386) {
+                float _e387 = hits;
+                hits = _e387 + 1.0;
             }
         }
     }
-    float _e389 = hits;
-    return metal::saturate(1.0 - (_e389 / static_cast<float>(rays)));
+    float _e393 = hits;
+    return metal::saturate(1.0 - (_e393 / static_cast<float>(rays)));
 }
 
 metal::float3 probe(

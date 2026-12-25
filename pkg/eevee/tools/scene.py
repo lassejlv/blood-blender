@@ -121,7 +121,8 @@ def fixture(out, name, step=5):
     if name == "nodes":
         some_nodes()
     else:
-        small(name == "lamps")
+        small(name != "world")
+        bpy.context.scene.eevee.use_shadows = name == "shadows"
     bpy.context.view_layer.update()
     export(out / f"{name}.json")
     render(out / name)
@@ -162,6 +163,29 @@ def shelf(kind, shadows=False):
         if kind == "disk":
             lamp("AREA", 100, (1, -3, 3), (0, 0.5, 0.5), shape="ELLIPSE", size=1.6, size_y=0.8)
     return build
+
+
+def ortho():
+    """The sun has other maps when the camera is orthographic."""
+    shelf("sun", True)()
+    c = bpy.context.scene.camera.data
+    c.type, c.ortho_scale = "ORTHO", 7
+
+
+def street():
+    """Things near and far, and a wide spot, which needs five maps."""
+    s = reset((0.05, 0.06, 0.08))
+    s.eevee.use_shadows = True
+    grey = material("grey", {"Base Color": (0.5, 0.5, 0.5, 1)})
+    bpy.ops.mesh.primitive_plane_add(size=300)
+    bpy.context.object.data.materials.append(grey)
+    for i in range(12):
+        for x in (-3, 3):
+            bpy.ops.mesh.primitive_cube_add(size=1, location=(x, i * 8, 1.5), scale=(0.4, 0.4, 3), rotation=(0, 0, 0.3 * i))
+            bpy.context.object.data.materials.append(grey)
+    camera((0.5, -5, 1.7), (0, 12, 1.2), 30)
+    lamp("SUN", 2, (4, -2, 3), angle=0.02)
+    lamp("SPOT", 300, (0, 2, 3.5), (0, 3, 0), shadow_soft_size=0.05, spot_size=2.4, color=(1, 0.7, 0.4))
 
 
 def world():
@@ -277,7 +301,7 @@ def colors():
 
 
 SCENES = {"textures": textures, "maths": maths, "colors": colors, "sun": shelf("sun"), "point": shelf("point"), "spot": shelf("spot"), "area": shelf("area"), "disk": shelf("disk"), "world": world, "all": shelf("all")}
-SCENES.update({f"{k}_shadows": shelf(k, True) for k in ("sun", "point", "spot", "area", "disk", "all")})
+SCENES.update({f"{k}_shadows": shelf(k, True) for k in ("sun", "point", "spot", "area", "disk", "all")}, ortho_shadows=ortho, street_shadows=street)
 
 
 def rows(m):
@@ -342,6 +366,7 @@ if __name__ == "__main__":
         fixture(out, "lamps")
         fixture(out, "world")
         fixture(out, "nodes")
+        fixture(out, "shadows")
         names = [None]
     for name in names or SCENES:
         if not name:

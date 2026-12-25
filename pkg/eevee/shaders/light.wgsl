@@ -14,7 +14,7 @@ struct Light {
     shape: vec4f,   // half sizes of an area or the radius twice, one over the square of its reach, radius
     spot: vec4f,    // size inverse, mul, bias
     maps: vec4f,    // first shadow map or -1, how many, near and far
-    soft: vec4f,    // radius of the light for shadows or cosine of the sun's angle, radius of the filter, half size of the sun's first map
+    soft: vec4f,    // radius of the light for shadows or cosine of the sun's angle, radius of the filter, half size of the sun's first map, least radius of a texel
     middle: vec4f,  // what the sun's maps are around, in its own space; w: a pixel's radius at distance one
 }
 const SUN = 0.0;
@@ -371,6 +371,7 @@ fn shadow(l: Light, ray: Ray, p_in: vec3f, ng: vec3f, noise: vec4f, through: boo
         // shadow_texel_radius_at_position, or what the map has when that is coarser
         let eye = u.viewinv[3].xyz * axes;
         texel = 1.41421356 * max(l.soft.z * exp2(f32(level)) / u.filter_.w, select(0.0, distance(q, eye) / 4096.0, is_persp()));
+        texel = max(texel, l.soft.w);
     } else {
         let far = max3(abs((p_in - origin) * axes));
         let pixel = l.middle.w * select(1.0, -(u.viewmat * vec4f(p_in, 1.0)).z, is_persp());
