@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/sequencer/intern/render.cc, iterator.cc and the effects that look at other
+// strips: effect_adjustment.cc, effect_multi_camera.cc and effect_speed.cc.
+
+/// The picture of a frame. The strips of a scene go in, and so do the pictures they show: a `Stage`
+/// names what it misses in `asked`, the caller puts that into `given` and asks again.
+namespace sequencer
+
+/// A picture from outside the sequencer.
+@derive(Eq, Show)
+pub enum Ask {
+    /// An image file, in the color space its strip names.
+    Image { path: str, colorspace: str, premultiplied: bool },
+    /// A frame of a movie, counted from 0.
+    Movie { path: str, stream: i32, frame: i32, deinterlace: bool },
+    /// What the camera of a scene sees.
+    Scene { scene: core.Ptr, camera: core.Ptr, view_layer: str, frame: f32 },
+}
+
+pub struct Stage {
+    /// The scene that is shown, then the scenes whose strips it shows.
+    cuts: Vec<Cut>
+    w: u64
+    h: u64
+    /// Size of the output against the full render size, in percent.
+    percent: i32 = 100
+    /// Render the strips' modifiers for the preview and not for the output.
+    preview: bool = false
+    given: Vec<(Ask, Option<Picture>)> = []
+    /// Parts of movies that are read as a whole.
+    footage: Vec<Footage> = []
+    asked: Vec<Ask> = []
+    busy: Vec<(u64, u64)> = []
+    showing: Vec<core.Ptr> = []
+    /// Pictures of strips that were made for this frame.
+    done: Vec<(u64, u64, f32, Picture)> = []
+}
+
+pub fn Stage.of(d: core.Doc, scene: core.Ptr) -> Stage {
+    let cuts: Vec<Cut> = [Cut.of(d, scene)]
+    let at: u64 = 0
+    while at < cuts.len() {
+        let more: Vec<core.Ptr> = []
+        for s in cuts[at].ed.strips_all {
+            if s.type == .Scene && s.use_scene_strips && d.main.scenes.has(s.scene) && !cuts.any({ c => c.scene == s.scene }) && !more.contains(s.scene) { more.push(s.scene) }
+        }
+        for p in more { cuts.push(Cut.of(d, p)) }
+        at += 1
+    }
+    let r = d.main.scenes.at(scene).render
+    Stage { w: output_size(r, r.resolution_x), h: output_size(r, r.resolution_y), percent: r.resolution_percentage, cuts: move cuts }
+}
+
+priv fn output_size(r: core.RenderSettings, x: i32) -> u64 { std.num.max(x * r.resolution_percentage / 100, 1).to_u64() }
+
+pub fn Stage.scale(s: Stage) -> f32 { s.percent.to_f32() / 100.0 }
+
+/// The picture of a frame, or none where no strip is. Look at `asked` before using it. `row` is the
+/// last row that is shown, 0 for all.
+pub fn Stage.picture(mut s: Stage, frame: f32, row: i32) -> Option<Picture> {
+    s.done = []
+    s.asked = []
+    let parent = s.cuts[0].shown()
+    s.stack(0, parent, frame, row)
+}
+
+/// The picture of one strip, alone.
+pub fn Stage.alone(mut s: Stage, i: u64, frame: f32) -> Picture {
+    s.done = []
+    s.asked = []
+    s.strip(0, i, frame)
+}
+
+priv fn is_quiet(c: Cut, i: u64) -> bool {
+    let s = c.ed.strips_all[i]
+    if s.mute { return true }
+    if c.find(s.parent) is .Some(p) { return c.ed.strips_all[p].channels.any({ x => x.number == s.channel && x.mute }) }
+    c.ed.channels.any({ x => x.number == s.channel && x.mute })
+}
+
+/// query_rendered_strips_sorted: the strips that make up a frame, from the bottom row up.
+pub fn Cut.rendered(c: Cut, parent: str, frame: i32, row: i32) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in c.inside(parent) {
+        let s = c.ed.strips_all[i]
+        if c.covers(i, frame) && (row == 0 || s.channel <= row) && s.type != .Sound && !is_quiet(c, i) { all.push(i) }
+    }
+    let out: Vec<u64> = []
+    for i in all { if must_render(c, all, i) { out.push(i) } }
+    out.sort_by { a, b => c.ed.strips_all[a].channel.cmp(c.ed.strips_all[b].channel) }
+    out
+}
+
+priv fn must_render(c: Cut, all: [u64], i: u64) -> bool {
+    let s = c.ed.strips_all[i]
+    let used = false
+    for k in all {
+        let over = c.ed.strips_all[k]
+        if over.blend_type == .Replace && s.channel < over.channel { return false }
+        if is_effect(over.type) && (over.input_1 == s.name || over.input_2 == s.name) {
+            if s.channel >= over.channel { return true }
+            used = true
+        }
+    }
+    has_input(s) || !used
+}
+
+@derive(Copy, Eq)
+priv enum Early { Effect, First, Second }
+
+/// What an effect needs with this factor.
+priv fn early(how: Mix, fac: f32) -> Early {
+    match how {
+        .Cross | .GammaCross => if fac == 0.0 { .First } else if fac == 1.0 { .Second } else { .Effect },
+        .Over => if fac == 0.0 { .Second } else { .Effect },
+        .Under => .Effect,
+        _ => if fac == 0.0 { .First } else { .Effect },
+    }
+}
+
+/// The same for laying strips over each other, where the first is what lies below.
+priv fn early_blend(how: Mix, fac: f32) -> Early {
+    let e = early(how, fac)
+    if !(how is .Over | .Under) { return e }
+    match e { .First => .Second, .Second => .First, _ => e }
+}
+
+priv fn lay_over(how: Mix, move below: Picture, move above: Picture, fac: f32) -> Picture {
+    if how is .Over | .Under { mixed(how, above, below, fac) } else { mixed(how, below, above, fac) }
+}
+
+/// seq_render_strip_stack
+pub fn Stage.stack(mut s: Stage, k: u64, parent: str, frame: f32, row: i32) -> Option<Picture> {
+    let order = s.cuts[k].rendered(parent, frame.to_i32(), row)
+    if order.is_empty() { return .None }
+    let out: Option<Picture> = .None
+    let at = order.len()
+    while at > 0 && out is .None {
+        at -= 1
+        let i = order[at]
+        let (blend, fac) = (s.cuts[k].ed.strips_all[i].blend_type, s.cuts[k].ed.strips_all[i].blend_alpha)
+        if blend == .Replace { out = .Some(s.strip(k, i, frame)); break }
+        let how = mix_of_blend(blend)
+        match early_blend(how, fac) {
+            .Second => { out = .Some(s.strip(k, i, frame)) }
+            .First => if at == 0 { out = .Some(Picture.new(s.w, s.h, false)) },
+            .Effect => {
+                let whole = s.is_plain_over(k, i)
+                if whole || at == 0 {
+                    let p = s.strip(k, i, frame)
+                    if whole && (p.opaque || at == 0) { out = .Some(move p) } else if at == 0 {
+                        let below = Picture.new(s.w, s.h, p.is_float())
+                        out = .Some(lay_over(how, move below, move p, fac))
+                    }
+                }
+            }
+        }
+    }
+    at += 1
+    while at < order.len() {
+        let i = order[at]
+        at += 1
+        let (blend, fac) = (s.cuts[k].ed.strips_all[i].blend_type, s.cuts[k].ed.strips_all[i].blend_alpha)
+        let how = mix_of_blend(blend)
+        if early_blend(how, fac) != .Effect { continue }
+        let above = s.strip(k, i, frame)
+        let below = std.mem.take(mut out) ?? Picture.new(s.w, s.h, false)
+        out = .Some(lay_over(how, move below, move above, fac))
+    }
+    out
+}
+
+/// is_opaque_alpha_over
+pub fn Stage.is_plain_over(s: Stage, k: u64, i: u64) -> bool {
+    let x = s.cuts[k].ed.strips_all[i]
+    if x.blend_type != .AlphaOver || x.blend_alpha < 1.0 || (x.color_multiply < 1.0 && x.multiply_alpha) { return false }
+    !x.modifiers.any({ m => (if s.preview { m.show_preview } else { m.enable }) && m.type == .Mask })
+}
+
+/// seq_render_strip: the picture of a strip in the size of the output, with all that is set on it.
+pub fn Stage.strip(mut s: Stage, k: u64, i: u64, frame: f32) -> Picture {
+    for d in s.done { if d.0 == k && d.1 == i && d.2 == frame { return d.3.clone() } }
+    let out = match s.source(k, i, frame) {
+        .Some(p) => s.prepared(k, i, frame, move p),
+        .None => Picture.new(s.w, s.h, false),
+    }
+    s.done.push((k, i, frame, out.clone()))
+    out
+}
+
+pub fn Stage.fetch(mut s: Stage, ask: Ask) -> Option<Picture> {
+    for g in s.given { if g.0 == ask { return g.1.clone() } }
+    if !s.asked.contains(ask) { s.asked.push(ask.clone()) }
+    .None
+}
+
+/// A picture of the size a file should have, in a color no one misses.
+pub fn Stage.lost(s: Stage, w: i32, h: i32) -> Option<Picture> {
+    if !s.cuts[0].ed.show_missing_media { return .None }
+    let out = Picture.new(std.num.max(w, 1).to_u64(), std.num.max(h, 1).to_u64(), false)
+    for i in 0..out.w * out.h { set_byte4(mut out.bytes, i * 4, [to_byte(0.85), 0, to_byte(0.75), 255]) }
+    .Some(move out)
+}
+
+/// The path of a strip's file.
+pub fn media_path(folder: str, name: str) -> str {
+    if folder.is_empty() || name.starts_with("/") { name.clone() } else if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" }
+}
+
+/// do_render_strip_uncached: the picture as it comes from its file, scene or effect.
+pub fn Stage.source(mut s: Stage, k: u64, i: u64, frame: f32) -> Option<Picture> {
+    let x = s.cuts[k].ed.strips_all[i].clone()
+    // Blender hands pictures the time as a whole number.
+    let index = s.cuts[k].frame_index(i, if x.type == .Image { std.f32.trunc(frame) } else { frame })
+    let whole = round_int(index)
+    match x.type {
+        .Image => {
+            if whole == -1 { return .None }
+            let n = whole + x.content_trim_start
+            if n < 0 || n.to_u64() >= x.elements.len() { return .None }
+            let e = x.elements[n.to_u64()]
+            let p = s.fetch(.Image { path: media_path(x.directory, e.filename), colorspace: x.colorspace, premultiplied: x.alpha_mode == .Premul })
+            if p is .None { s.lost(e.orig_width, e.orig_height) } else { p }
+        }
+        .Movie => {
+            if x.elements.is_empty() { return .None }
+            let e = x.elements[0]
+            let ask = Ask.Movie { path: media_path(x.directory, e.filename), stream: x.stream_index, frame: whole + x.content_trim_start, deinterlace: x.use_deinterlace }
+            let p = s.fetch(ask)
+            if p is .None { s.lost(e.orig_width, e.orig_height) } else { p }
+        }
+        .Meta => s.stack(k, x.name, index + x.content_start, 0),
+        .Scene => s.scene_source(k, x, index),
+        .Sound | .Mask | .Movieclip => .None,
+        _ => .Some(s.effect(k, i, x, frame, index) ?? Picture.new(s.w, s.h, false)),
+    }
+}
+
+pub fn Stage.scene_source(mut s: Stage, k: u64, x: core.Strip, index: f32) -> Option<Picture> {
+    let here = s.cuts[k].scene
+    if s.showing.contains(x.scene) || x.scene == here { return .None }
+    if x.scene.is_none() { return s.lost(s.w.to_i32(), s.h.to_i32()) }
+    if !x.use_scene_strips {
+        let first: i32 = 1
+        for y in s.cuts[k].scenes { if y.scene == x.scene { first = y.first } }
+        return s.fetch(.Scene { scene: x.scene, camera: x.scene_camera, view_layer: x.view_layer.clone(), frame: first.to_f32() + index + x.content_trim_start.to_f32() })
+    }
+    let there: Option<u64> = .None
+    for c in 0..s.cuts.len() { if s.cuts[c].scene == x.scene { there = .Some(c) } }
+    let .Some(n) = there else { return .None }
+    s.showing.push(here)
+    let parent = s.cuts[n].shown()
+    let out = s.stack(n, parent, index + s.cuts[n].first.to_f32(), 0)
+    let _ = s.showing.pop() ?? here
+    out
+}
+
+/// The value of a property that may be animated, at another time than now.
+pub fn Stage.value(s: Stage, k: u64, i: u64, prop: str, frame: f32, still: f32) -> f32 {
+    if s.cuts[k].curve(i, prop) is .Some(f) { s.cuts[k].curves[f].evaluate(frame) } else { still }
+}
+
+/// effect_fader_calc
+pub fn Stage.fader(s: Stage, k: u64, i: u64, frame: f32) -> f32 {
+    let x = s.cuts[k].ed.strips_all[i]
+    if !x.use_default_fade { return s.value(k, i, "effect_fader", frame, x.effect_fader) }
+    if !is_transition(x.type) { return 1.0 }
+    let left = s.cuts[k].left(i)
+    std.f32.clamp((frame - left.to_f32()) / (s.cuts[k].right(i) - left).to_f32(), 0.0, 1.0)
+}
+
+/// strip_speed_effect_target_frame_get, before one picture is chosen.
+pub fn Stage.sped(s: Stage, k: u64, i: u64, source: u64, how: SpeedControlStrip, frame: f32) -> f32 {
+    let c = s.cuts[k]
+    let index = round_int(c.frame_index(i, frame))
+    let length = c.length(source).to_f32()
+    let (left, right) = (c.left(i), c.right(i))
+    let at: f32 = match how.speed_control {
+        .Stretch => (length - c.ed.strips_all[source].left_handle_offset) * (index.to_f32() / (right - left).to_f32()),
+        .Length => length * (how.speed_length / 100.0),
+        .FrameNumber => how.speed_frame_number,
+        .Multiply => {
+            if c.curve(i, "speed_factor") is .Some(f) {
+                let sum: f32 = 0.0
+                for n in 1..index + 1 { sum = std.f32.clamp(sum + c.curves[f].evaluate((left + n).to_f32()), 0.0, length) }
+                sum
+            } else {
+                let to = index.to_f32() * how.speed_factor
+                if how.speed_factor < 0.0 { to + length } else { to }
+            }
+        }
+    }
+    std.f32.clamp(at, 0.0, length) + c.start(i)
+}
+
+/// seq_render_effect_strip_impl
+pub fn Stage.effect(mut s: Stage, k: u64, i: u64, x: core.Strip, frame: f32, index: f32) -> Option<Picture> {
+    let one = s.cuts[k].find(x.input_1)
+    let two = s.cuts[k].find(x.input_2)
+    if inputs_needed(x.type) == 2 {
+        let how = mix_of(x.type) ?? Mix.Cross
+        let fac = s.fader(k, i, frame)
+        let e = if x.type == .Wipe { early(.Cross, fac) } else if x.type == .Colormix { early(.Add, fac) } else { early(how, fac) }
+        match e {
+            .First => return if one is .Some(a) { .Some(s.strip(k, a, frame)) } else { .None },
+            .Second => return if two is .Some(b) { .Some(s.strip(k, b, frame)) } else { .None },
+            .Effect => {}
+        }
+        let (.Some(a), .Some(b)) = (one, two) else { return .None }
+        let (p, q) = (s.strip(k, a, frame), s.strip(k, b, frame))
+        if x.type == .Wipe { return .Some(wiped(x.settings.open<WipeStrip>() ?? WipeStrip {}, move p, move q, fac)) }
+        if x.type == .Colormix {
+            let m = x.settings.open<ColorMixStrip>() ?? ColorMixStrip {}
+            return .Some(mixed(.Blend { mode: m.blend_effect.as_blend() }, move p, move q, m.factor))
+        }
+        return .Some(mixed(how, move p, move q, fac))
+    }
+    match x.type {
+        .Color => .Some(colored(x.settings.open<ColorStrip>() ?? ColorStrip {})),
+        .Text => {
+            let t = x.settings.open<TextStrip>() ?? TextStrip {}
+            if !t.shows() { return .None }
+            let file = std.enc.base64_decode_vec(mono_font(), .Standard) ?? []
+            let .Ok(f) = move try Face.of(move file, (s.scale() * t.font_size).to_i32(), t.use_bold, t.use_italic) else { return .None }
+            .Some(t.picture(f, s.w, s.h))
+        }
+        .GaussianBlur => {
+            let .Some(a) = one else { return .None }
+            let b = x.settings.open<GaussianBlurStrip>() ?? GaussianBlurStrip {}
+            let p = s.strip(k, a, frame)
+            .Some(if b.size_x == 0.0 && b.size_y == 0.0 { p } else { blurred(b, move p, s.scale()) })
+        }
+        .Glow => {
+            let .Some(a) = one else { return .None }
+            let g = x.settings.open<GlowStrip>() ?? GlowStrip {}
+            let fac = s.fader(k, i, frame)
+            let p = s.strip(k, a, frame)
+            .Some(glowing(g, move p, fac, 100 * s.w.to_i32() / std.num.max(s.cuts[k].width, 1)))
+        }
+        .Speed => {
+            let .Some(a) = one else { return .None }
+            let v = x.settings.open<SpeedControlStrip>() ?? SpeedControlStrip {}
+            let at = s.sped(k, i, a, v, frame)
+            if !v.use_frame_interpolate { return .Some(s.strip(k, a, at)) }
+            let p = s.strip(k, a, at.floor())
+            let q = s.strip(k, a, at.ceil())
+            .Some(mixed(.Cross, move p, move q, at - at.floor()))
+        }
+        .Multicam => {
+            let m = x.settings.open<MulticamStrip>() ?? MulticamStrip {}
+            if m.multicam_source == 0 || m.multicam_source >= x.channel || s.busy.contains((k, i)) { return .None }
+            s.busy.push((k, i))
+            let out = s.stack(k, x.parent, frame, m.multicam_source)
+            let _ = s.busy.pop() ?? (k, i)
+            out
+        }
+        .Adjustment => {
+            if s.busy.contains((k, i)) { return .None }
+            s.busy.push((k, i))
+            let out = s.below(k, i, frame)
+            let _ = s.busy.pop() ?? (k, i)
+            out
+        }
+        _ => .None,
+    }
+}
+
+/// do_adjustment_impl: all that lies under a strip, or under the meta strip it is in.
+pub fn Stage.below(mut s: Stage, k: u64, i: u64, frame: f32) -> Option<Picture> {
+    let at = std.num.clamp(frame.to_i32(), s.cuts[k].left(i), s.cuts[k].right(i) - 1).to_f32()
+    let (channel, parent) = (s.cuts[k].ed.strips_all[i].channel, s.cuts[k].ed.strips_all[i].parent.clone())
+    if channel > 1 { if s.stack(k, parent, at, channel - 1) is .Some(p) { return .Some(p) } }
+    if s.cuts[k].find(parent) is .Some(m) && parent != s.cuts[k].shown() { return s.below(k, m, at) }
+    .None
+}
+
+// ---- What is set on every strip ------------------------------------------------------------------
+
+/// seq_need_scale_to_render_size: whether the picture comes in its own size, not in the output's.
+priv fn own_size(x: core.Strip) -> bool {
+    !((is_effect(x.type) && x.type != .Color) || x.type is .Mask | .Meta || (x.type == .Scene && x.use_scene_strips))
+}
+
+/// calc_strip_transform_matrix: from the picture to the output.
+pub fn Stage.placement(s: Stage, x: core.Strip, w: u64, h: u64, out_w: u64, out_h: u64, scale: f32) -> pixels.comp.Mat3 {
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    let center = pixels.comp.Mat3.scale(scale, scale).mul(pixels.comp.Mat3.location(0.0 - fw / 2.0, 0.0 - fh / 2.0))
+    let t = x.transform
+    let origin = s.origin(x)
+    let (ox, oy) = center.point(fw * origin.0, fh * origin.1)
+    let own = pixels.comp.Mat3.loc_rot_scale(t.offset_x * s.scale(), t.offset_y * s.scale(), t.rotation, t.scale_x, t.scale_y)
+    let user = pixels.comp.Mat3.location(ox, oy).mul(own).mul(pixels.comp.Mat3.location(0.0 - ox, 0.0 - oy))
+    let (gx, gy) = ((out_w.to_i32() - w.to_i32()) / 2, (out_h.to_i32() - h.to_i32()) / 2)
+    pixels.comp.Mat3.location(fw / 2.0 + gx.to_f32(), fh / 2.0 + gy.to_f32()).mul(user).mul(center)
+}
+
+/// get_auto_filter
+priv fn chosen_filter(t: core.StripTransform) -> core.StripTransformFilter {
+    if t.filter != .Auto { return t.filter }
+    let (x, y) = (t.scale_x.abs(), t.scale_y.abs())
+    if x > 2.0 && y > 2.0 { return .CubicMitchell }
+    if x < 0.5 && y < 0.5 { return .Box }
+    if x == 1.0 && y == 1.0 && std.f32.round(t.offset_x) == t.offset_x && std.f32.round(t.offset_y) == t.offset_y && t.rotation == 0.0 { .Nearest } else { .Bilinear }
+}
+
+priv fn cut_off(v: i32, scale: f32) -> f32 { std.f32.trunc(v.to_f32() * scale) }
+
+/// input_preprocess
+pub fn Stage.prepared(mut s: Stage, k: u64, i: u64, frame: f32, move p: Picture) -> Picture {
+    let x = s.cuts[k].ed.strips_all[i].clone()
+    if x.use_deinterlace && !(x.type is .Movie | .Movieclip) { p.deinterlace() }
+    if x.color_saturation != 1.0 {
+        p.for_effects(x.use_float)
+        p.saturate(x.color_saturation)
+    }
+    if x.use_float { p.for_effects(true) }
+    let by = x.color_multiply * (if x.blend_type == .Replace { x.blend_alpha } else { 1.0 })
+    if by != 1.0 {
+        p.for_effects(x.use_float)
+        p.multiply(by, x.multiply_alpha)
+        if x.multiply_alpha && by < 1.0 { p.opaque = false }
+    }
+    let own = own_size(x)
+    let scale = if own { s.scale() } else { 1.0 }
+    if !x.modifiers.is_empty() { p = s.modified(k, i, x, frame, move p, scale) }
+    let t = x.transform
+    let crop = x.crop
+    let moved = t.offset_x != 0.0 || t.offset_y != 0.0 || t.scale_x != 1.0 || t.scale_y != 1.0 || t.rotation != 0.0
+    let cropped = crop.min_x > 0 || crop.max_x > 0 || crop.min_y > 0 || crop.max_y > 0
+    if moved || cropped || p.w != s.w || p.h != s.h || (is_effect(x.type) && scale != 1.0) || p.dx != 0.0 || p.dy != 0.0 {
+        let to = s.placement(x, p.w, p.h, s.w, s.h, scale).mul(pixels.comp.Mat3.location(p.dx, p.dy))
+        let by = if own { 1.0 } else { s.scale() }
+        let from = Crop { left: cut_off(crop.min_x, by), right: p.w.to_f32() - cut_off(crop.max_x, by), bottom: cut_off(crop.min_y, by), top: p.h.to_f32() - cut_off(crop.max_y, by) }
+        let back = to.invert()
+        let q = p.placed(s.w, s.h, back, chosen_filter(t), from)
+        q.opaque = p.opaque && s.fills(back, from, s.cuts[k].aspect)
+        p = move q
+    }
+    if x.use_flip_x { p.flip(true) }
+    if x.use_flip_y { p.flip(false) }
+    p
+}
+
+/// is_strip_covering_screen: every corner of the output shows a part of the picture.
+pub fn Stage.fills(s: Stage, back: pixels.comp.Mat3, c: Crop, aspect: f32) -> bool {
+    let (w, h) = (s.w.to_f32(), s.h.to_f32())
+    let half = w * 0.5 * aspect
+    let corners: [(f32, f32); 4] = [(w * 0.5 - half, 0.0), (w * 0.5 + half, 0.0), (w * 0.5 - half, h), (w * 0.5 + half, h)]
+    for (x, y) in corners {
+        let (u, v) = back.point(x, y)
+        if u < c.left - 1e-3 || u > c.right + 1e-3 || v < c.bottom - 1e-3 || v > c.top + 1e-3 { return false }
+    }
+    true
+}
+
+/// image_transform_origin_get
+pub fn Stage.origin(s: Stage, x: core.Strip) -> (f32, f32) {
+    let o = x.transform.origin
+    (o.x, o.y)
+}
