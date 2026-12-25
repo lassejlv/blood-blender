@@ -46,15 +46,21 @@ def bake(case, settings, operator=False):
         ob.hide_render = name == "Cage"
     low.select_set(True)
     bpy.context.view_layer.objects.active = low
+    if "multires" in case:
+        m = low.modifiers.new("Multires", "MULTIRES")
+        for mode in case["multires"]["seed"]:
+            bpy.ops.object.multires_subdivide(modifier=m.name, mode=mode)
+        m.levels = case["multires"]["levels"]
     cfg = s.render.bake
     cfg.width, cfg.height, cfg.margin = case.get("size", (24, 20)) + ([0] if isinstance(case.get("size"), list) else (0,))
     s.cycles.samples = case.get("samples", 1)
     s.cycles.seed = 0
-    for key, value in ({} if operator else settings).items():
+    for key, value in ({} if operator and "multires" not in case else settings).items():
         if key == "cage_object":
             value = s.objects[value]
         setattr(cfg, key, value)
-    kind = settings.get("type", case.get("type", "COMBINED"))
+    many = "multires" in case
+    kind = "COMBINED" if many else settings.get("type", case.get("type", "COMBINED"))
     if kind == "UV":
         # Blender leaves this pass black unless some material reads the UV map.
         for mat in low.data.materials:
@@ -63,10 +69,20 @@ def bake(case, settings, operator=False):
             t.links.new(t.nodes.new("ShaderNodeUVMap").outputs[0], shader.inputs["Color"])
     target = bpy.data.images.new("Target", width=cfg.width, height=cfg.height, alpha=True, float_buffer=True)
     target.colorspace_settings.name = "Non-Color"
+    if "start" in case:
+        # The picture baked onto: a pattern both sides can write down.
+        target.pixels.foreach_set(np.array([(i * 3 % 11) / 11 for i in range(cfg.width * cfg.height * 4)], dtype="<f4"))
     for mat in low.data.materials:
         n = mat.node_tree.nodes.new("ShaderNodeTexImage")
         n.image = target
         mat.node_tree.nodes.active = n
+    if many:
+        if operator or cfg.use_multires:
+            cfg.use_multires = True
+            bpy.ops.object.bake_image()
+        pixels = np.empty(cfg.width * cfg.height * 4, dtype="<f4")
+        target.pixels.foreach_get(pixels)
+        return {"Target": (pixels, cfg.width, cfg.height)}
     s.cycles.bake_type = kind
     # Called from a script the operator has defaults of its own and does not read the scene.
     given = {k: getattr(cfg, k) for k in ("margin", "margin_type", "width", "height", *settings) if k in cfg.bl_rna.properties}
@@ -93,7 +109,7 @@ def bake(case, settings, operator=False):
 
 def check(case, writer):
     import items
-    if case["feature"] == "op.object.bake":
+    if case["feature"].startswith("op.object.bake"):
         after = bake(case, case["props"], True)
         return {"changed": any(a.any() for a, _, _ in after.values()), "out": {k: items.image(a.tolist(), w, h, 4, writer) for k, (a, w, h) in after.items()}}
     base = case.get("bake", {})

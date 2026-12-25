@@ -11,7 +11,7 @@ One cube with a Subdivision Surface and an Array modifier.
 A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
 
 <!-- status: written by tools/parity/parity readme -->
-**1,900 of 4,156 features done (45.7%)**, counted on 25 December 2026.
+**2,196 of 4,156 features done (52.8%)**, counted on 25 December 2026.
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
@@ -19,40 +19,40 @@ A feature counts as done when its result matches the real Blender 5.3.1 on the s
 | Geometry | 21 | 21 | 100.0% |
 | Function nodes | 53 | 54 | 98.1% |
 | Constraint | 46 | 47 | 97.9% |
-| Transform | 30 | 31 | 96.8% |
-| Physics | 107 | 114 | 93.9% |
-| Modifiers | 45 | 49 | 91.8% |
-| Animation | 211 | 230 | 91.7% |
-| Mesh | 141 | 162 | 87.0% |
+| Mesh | 153 | 162 | 94.4% |
+| Modifiers | 46 | 49 | 93.9% |
+| Physics | 105 | 114 | 92.1% |
+| Animation | 210 | 230 | 91.3% |
+| Transform | 28 | 31 | 90.3% |
+| UV | 46 | 53 | 86.8% |
 | Shared nodes | 13 | 15 | 86.7% |
-| Geometry nodes | 224 | 279 | 80.3% |
-| Object | 214 | 270 | 79.3% |
-| Compositor nodes | 68 | 86 | 79.1% |
-| 3D view | 52 | 71 | 73.2% |
-| Curve | 76 | 107 | 71.0% |
-| Shader nodes | 70 | 101 | 69.3% |
+| Sequencer | 126 | 149 | 84.6% |
+| Geometry nodes | 226 | 279 | 81.0% |
+| Object | 211 | 270 | 78.1% |
+| Node editor | 76 | 103 | 73.8% |
+| Compositor nodes | 60 | 86 | 69.8% |
+| Curve | 74 | 107 | 69.2% |
+| Shader nodes | 66 | 101 | 65.3% |
+| 3D view | 45 | 71 | 63.4% |
 | Paint and sculpt | 99 | 181 | 54.7% |
-| Render settings | 170 | 470 | 36.2% |
-| Formats | 23 | 86 | 26.7% |
-| UV | 13 | 53 | 24.5% |
-| Interface | 85 | 357 | 23.8% |
-| Render | 25 | 140 | 17.9% |
+| Render settings | 184 | 470 | 39.1% |
+| Formats | 33 | 86 | 38.4% |
+| Render | 43 | 140 | 30.7% |
+| Interface | 107 | 357 | 30.0% |
+| Image editor | 11 | 49 | 22.4% |
 | Files and assets | 6 | 138 | 4.3% |
 | Editors | 2 | 46 | 4.3% |
 
 <details>
-<summary>9 areas with nothing done yet</summary>
+<summary>6 areas with nothing done yet</summary>
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
 | Grease pencil | 0 | 185 | 0.0% |
-| Sequencer | 0 | 149 | 0.0% |
 | Tools | 0 | 131 | 0.0% |
 | Tracking and masks | 0 | 124 | 0.0% |
-| Node editor | 0 | 103 | 0.0% |
 | Add-ons | 0 | 99 | 0.0% |
 | Python | 0 | 57 | 0.0% |
-| Image editor | 0 | 49 | 0.0% |
 | Texture nodes | 0 | 45 | 0.0% |
 
 </details>
