@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The picture `engine_tests.blood` compares with: what Blender's `render.render` writes for its startup
+"""The pictures `engine_tests.blood` compares with: what Blender's `render.render` writes for its startup
 scene when what shows and what renders differ.
 
-    blender --background --factory-startup --gpu-backend vulkan --python tools/still.py -- fixtures/still.png
+    blender --background --factory-startup --gpu-backend vulkan --python tools/still.py -- fixtures
 """
 import sys
 
@@ -25,5 +25,15 @@ scene.render.resolution_percentage = 100
 scene.render.dither_intensity = 0.0
 scene.render.image_settings.file_format = "PNG"
 scene.render.image_settings.color_mode = "RGBA"
-scene.render.filepath = sys.argv[-1]
+scene.render.filepath = sys.argv[-1] + "/still.png"
+bpy.ops.render.render(write_still=True)
+
+# The camera moves over its lens, sharp at an object that is not in the middle of the picture.
+focus = bpy.data.objects.new("Focus", None)
+focus.location = (2.0, 1.0, 0.5)
+scene.collection.objects.link(focus)
+dof = scene.camera.data.dof
+dof.use_dof, dof.focus_object, dof.aperture_fstop, dof.aperture_blades = True, focus, 0.05, 6
+scene.eevee.use_bokeh_jittered, scene.eevee.bokeh_overblur, scene.eevee.bokeh_max_size = True, 0.0, 0.0
+scene.render.filepath = sys.argv[-1] + "/lens.png"
 bpy.ops.render.render(write_still=True)

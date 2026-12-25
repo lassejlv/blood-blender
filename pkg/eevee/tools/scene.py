@@ -571,7 +571,14 @@ def export(path):
                    "near": c.data.clip_start, "far": c.data.clip_end},
         "meshes": meshes, "objects": objects, "lamps": lamps, "materials": [t for _, t in materials.values()], "names": list(materials), "world": graph_of(s.world.node_tree),
         "sun_threshold": s.world.sun_threshold,
-        "images": [export_image(i) for i in bpy.data.images if i.users and i.type == "IMAGE"], "shadows": s.eevee.use_shadows, "shadow_rays": s.eevee.shadow_ray_count, "shadow_steps": s.eevee.shadow_step_count}))
+        "images": [export_image(i) for i in bpy.data.images if i.users and i.type == "IMAGE"], "shadows": s.eevee.use_shadows, "shadow_rays": s.eevee.shadow_ray_count, "shadow_steps": s.eevee.shadow_step_count,
+        **({"lens": lens_of(c.data)} if c.data.dof.use_dof else {})}))
+
+
+def lens_of(camera):
+    d, e = camera.dof, bpy.context.scene.eevee
+    return {"fstop": d.aperture_fstop, "focus": d.focus_distance, "blades": d.aperture_blades, "rotation": d.aperture_rotation, "ratio": d.aperture_ratio,
+            "jittered": e.use_bokeh_jittered, "overblur": e.bokeh_overblur / 100, "blur": e.bokeh_max_size}
 
 
 def render(path):
@@ -595,7 +602,21 @@ def lit():
     s.eevee.taa_render_samples = 64
 
 
-PARITY = {"lit": lit}
+def lens(jittered=False):
+    """The same with the camera's focus on the nearest ball. Blender's blur of the finished picture is off."""
+    lit()
+    s = bpy.context.scene
+    d = s.camera.data.dof
+    d.use_dof, d.aperture_fstop, d.focus_distance = True, 0.05, 6.0
+    d.aperture_blades, d.aperture_rotation, d.aperture_ratio = 5, 0.4, 1.5
+    s.eevee.bokeh_max_size, s.eevee.bokeh_overblur, s.eevee.use_bokeh_jittered = 0.0, 0.0, jittered
+
+
+def lens_moved():
+    lens(True)
+
+
+PARITY = {"lit": lit, "lens": lens, "lens_moved": lens_moved}
 
 
 if __name__ == "__main__":
