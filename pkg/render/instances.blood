@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender source/blender/blenkernel/intern/object_dupli.cc and instances.cc.
+//
+// The copies an object shows of other geometry: the instances its node trees made and the collection it stands
+// for, copies inside copies included. Vertex, face and particle instancing are not here.
+
+namespace render
+
+/// `MAX_DUPLI_RECUR`
+const DEEPEST_COPY: u64 = 8
+
+@derive(Copy, Eq, Show)
+enum PartKind { Mesh, Curves, Points }
+
+/// What a copy shows: an object as it is, or one part of a geometry set found by its holder and the references
+/// to follow from there.
+enum Shows { Whole, Part { holder: core.Ptr, path: Vec<u32>, kind: PartKind } }
+
+/// Where an Attribute node finds the values of the instance itself.
+struct Layer { holder: core.Ptr, path: Vec<u32>, index: u64 }
+
+/// `DupliObject`
+struct Duplicate {
+    /// The object in the scene that shows the copy.
+    parent: core.Ptr
+    object: core.Ptr
+    shows: Shows
+    matrix: math.Mat4
+    /// The random number of Object Info, before it is made a fraction.
+    random: u32
+    /// The same copy at another time has the same key.
+    key: str
+    /// The innermost first.
+    layers: Vec<Layer>
+}
+
+priv fn bits(i: i32) -> u32 { (i.to_i64() & 0xffff_ffff).to_u32() }
+
+fn hash_name(name: str) -> u32 {
+    let bytes: [u8] = name
+    let h: u32 = 0
+    for b in bytes { h = h.wrapping_mul(37).wrapping_add(b.to_u32()) }
+    h
+}
+
+/// `mul_m4_m4m4`, with its order of additions.
+priv fn product(a: math.Mat4, b: math.Mat4) -> math.Mat4 {
+    math.Mat4 { x_axis: weigh(a, b.x_axis), y_axis: weigh(a, b.y_axis), z_axis: weigh(a, b.z_axis), w_axis: weigh(a, b.w_axis) }
+}
+
+@inline
+priv fn weigh(a: math.Mat4, v: math.Vec4) -> math.Vec4 {
+    a.x_axis.scale(v.x).add(a.y_axis.scale(v.y)).add(a.z_axis.scale(v.z).add(a.w_axis.scale(v.w)))
+}
+
+/// One part of a geometry set, by the references to follow to it.
+priv fn part_of(s: core.GeometrySet, path: [u32], kind: PartKind) -> core.GeometrySet {
+    if !path.is_empty() {
+        let .Some(x) = s.instances else { return core.GeometrySet {} }
+        if path[0].to_u64() < x.references.len() && x.references[path[0].to_u64()] is .Geometry(inner) { return part_of(inner, path[1..], kind) }
+        return core.GeometrySet {}
+    }
+    match kind {
+        .Mesh => core.GeometrySet { mesh: s.mesh.clone() },
+        .Curves => core.GeometrySet { curves: s.curves.clone() },
+        .Points => core.GeometrySet { points: s.points.clone() },
+    }
+}
+
+/// `Instances::unique_ids`, where a repeated id becomes the first free number instead of a random one.
+priv fn unique_ids(x: core.Instances) -> Vec<i32> {
+    let n = x.instances_num()
+    for a in x.attributes {
+        if a.name == "id" && a.data is .Int(ids) && ids.len() == n {
+            let used: Set<i32> = Set.new()
+            let free: i32 = 0
+            let out: Vec<i32> = []
+            let taken: Set<i32> = Set.new()
+            for id in ids { taken.insert(id) }
+            for id in ids {
+                if used.insert(id) { out.push(id); continue }
+                while taken.contains(free) || used.contains(free) { free += 1 }
+                used.insert(free)
+                out.push(free)
+            }
+            return out
+        }
+    }
+    [i.to_i32() for i in 0..n]
+}
+
+/// `DupliContext`
+priv struct Reach { object: core.Ptr, space: math.Mat4, ids: Vec<i32>, layers: Vec<Layer> }
+
+priv struct Finder { root: core.Ptr, stack: Vec<core.Ptr> = [], out: Vec<Duplicate> = [] }
+
+priv fn Reach.inside(c: Reach, object: core.Ptr, space: math.Mat4, id: i32, layer: Option<Layer>) -> Option<Reach> {
+    if c.ids.len() + 1 >= DEEPEST_COPY { return .None }
+    let ids = c.ids.clone()
+    ids.push(id)
+    let layers: Vec<Layer> = []
+    if layer is .Some(l) { layers.push(l.clone()) }
+    for l in c.layers { layers.push(l.clone()) }
+    .Some(Reach { object, space, ids, layers })
+}
+
+priv fn Finder.push(mut f: Finder, d: core.Doc, g: core.Depsgraph, c: Reach, object: core.Ptr, move shows: Shows, matrix: math.Mat4, id: i32, layer: Option<Layer>) {
+    let random = trace.hash2(hash_name(d.main.objects.name(object)), bits(id))
+    let key = "${f.root.uid}/${object.uid}/$id"
+    let i = c.ids.len()
+    while i > 0 {
+        i -= 1
+        random = trace.hash2(random, bits(c.ids[i]))
+        key.push("/${c.ids[i]}")
+    }
+    if f.root != object { random ^= trace.hash2(hash_name(d.main.objects.name(f.root)), 0) }
+    if shows is .Part { kind, .. } { key.push("/$kind") }
+    let layers: Vec<Layer> = []
+    if layer is .Some(l) { layers.push(l.clone()) }
+    for l in c.layers { layers.push(l.clone()) }
+    f.out.push(Duplicate { parent: f.root, object, shows, matrix: product(c.space, matrix), random, key, layers })
+}
+
+/// Whether the object itself, and not a copy, shows this part.
+priv fn own_part(kind: core.Kind, part: PartKind) -> bool {
+    match part { .Mesh => kind == .Mesh, .Curves => kind is .Curve | .Curves, .Points => kind == .PointCloud }
+}
+
+/// `object_has_geometry_set_instances`
+priv fn makes_copies(s: core.GeometrySet, kind: core.Kind) -> bool {
+    s.instances is .Some(_) || (s.mesh is .Some(_) && !own_part(kind, .Mesh)) || (s.curves is .Some(_) && !own_part(kind, .Curves))
+        || (s.points is .Some(_) && !own_part(kind, .Points))
+}
+
+/// `make_recursive_duplis`: what the object of a copy shows besides itself.
+priv fn Finder.nested(mut f: Finder, d: core.Doc, g: core.Depsgraph, c: Reach, object: core.Ptr, space: math.Mat4, id: i32, layer: Option<Layer>) {
+    if f.stack.contains(object) { return }
+    let .Some(inner) = c.inside(object, product(c.space, space), id, layer) else { return }
+    f.stack.push(object)
+    f.spread(d, g, inner)
+    let _ = try f.stack.pop()
+}
+
+/// `get_dupli_generator`
+priv fn Finder.spread(mut f: Finder, d: core.Doc, g: core.Depsgraph, c: Reach) {
+    let .Some(o) = d.main.objects.get(c.object) else { return }
+    if o.hide_render { return }
+    let collection = o.instance_type is .Collection && !o.instance_collection.is_none()
+    if !(o.data.is_none() && collection && o.modifiers.is_empty()) && g.geometry(c.object) is .Some(s) && makes_copies(s, o.data.kind) {
+        f.geometry(d, g, c, c.object, [], s, g.matrix_world(c.object), false)
+        return
+    }
+    if !collection || !d.main.collections.has(o.instance_collection) { return }
+    let offset = d.main.collections.at(o.instance_collection).instance_offset
+    let place = product(g.matrix_world(c.object), math.Mat4.from_translation(offset.neg()))
+    f.collection(d, g, c, o.instance_collection, place, .None)
+}
+
+/// The objects of a collection and of those inside it, as `BKE_collection_object_cache` lists them; false for one
+/// that renders do not show.
+priv fn members(d: core.Doc, collection: core.Ptr, shown: bool, mut out: Vec<(core.Ptr, bool)>, depth: u64) {
+    if depth > 100 || !d.main.collections.has(collection) { return }
+    let c: view core.Collection = d.main.collections.at(collection)
+    let shown = shown && !c.hide_render
+    for o in c.objects {
+        if out.find_index({ x => x.0 == o }) is .Some(i) { if shown { out[i].1 = true } } else { out.push((o, shown)) }
+    }
+    for child in c.children { members(d, child, shown, mut out, depth + 1) }
+}
+
+/// The copies of a collection's objects. With `count` they are numbered twice each, as for a collection instance of
+/// a node tree; without, by their place.
+priv fn Finder.collection(mut f: Finder, d: core.Doc, g: core.Depsgraph, c: Reach, collection: core.Ptr, place: math.Mat4, count: Option<i32>) {
+    let all: Vec<(core.Ptr, bool)> = []
+    members(d, collection, true, mut all, 0)
+    let next = count ?? 0
+    for i in 0..all.len() {
+        let (id, shown) = all[i]
+        if !shown || id == c.object || !d.main.objects.has(id) || d.main.objects.at(id).hide_render { continue }
+        if count is .None { next = i.to_i32() }
+        f.push(d, g, c, id, .Whole, product(place, g.matrix_world(id)), next, .None)
+        if count is .Some(_) { next += 1 }
+        f.nested(d, g, c, id, place, next, .None)
+        if count is .Some(_) { next += 1 }
+    }
+}
+
+/// `make_duplis_geometry_set_impl`
+priv fn Finder.geometry(mut f: Finder, d: core.Doc, g: core.Depsgraph, c: Reach, holder: core.Ptr, path: [u32], s: view core.GeometrySet, parent: math.Mat4, inside: bool) {
+    let kind = d.main.objects.at(c.object).data.kind
+    let parts: i32 = 0
+    for (part, there) in [(PartKind.Mesh, s.mesh is .Some(_)), (PartKind.Curves, s.curves is .Some(_)), (PartKind.Points, s.points is .Some(_))] {
+        if !there || (!inside && own_part(kind, part)) { continue }
+        f.push(d, g, c, c.object, .Part { holder, path: path.to_vec(), kind: part }, parent, parts, .None)
+        parts += 1
+    }
+    let .Some(x) = s.instances else { return }
+    let level = Reach { object: c.object, space: c.space, ids: c.ids.clone(), layers: [l.clone() for l in c.layers] }
+    if parts > 0 {
+        let .Some(sub) = c.inside(c.object, c.space, parts, .None) else { return }
+        level = sub
+    }
+    let ids = unique_ids(x)
+    for i in 0..x.instances_num() {
+        let at = x.handles[i]
+        if at < 0 || at.to_u64() >= x.references.len() { continue }
+        let here = Layer { holder, path: path.to_vec(), index: i }
+        match x.references[at.to_u64()] {
+            .None => {}
+            .Object(id) => {
+                if !d.main.objects.has(id) { continue }
+                f.push(d, g, level, id, .Whole, product(parent, x.transforms[i]), ids[i], .Some(here.clone()))
+                let space = product(parent, product(x.transforms[i], core.invert(g.matrix_world(id))))
+                f.nested(d, g, level, id, space, ids[i], .Some(here))
+            }
+            .Collection(id) => {
+                if !d.main.collections.has(id) { continue }
+                let offset = d.main.collections.at(id).instance_offset
+                let place = product(parent, product(x.transforms[i], math.Mat4.from_translation(offset.neg())))
+                let .Some(sub) = level.inside(level.object, level.space, ids[i], .Some(here)) else { continue }
+                f.collection(d, g, sub, id, place, .Some(0))
+            }
+            .Geometry(inner) => {
+                let .Some(sub) = level.inside(level.object, level.space, ids[i], .Some(here)) else { continue }
+                let deeper = path.to_vec()
+                deeper.push(at.to_u32())
+                f.geometry(d, g, sub, holder, deeper, inner, product(parent, x.transforms[i]), true)
+            }
+        }
+    }
+}
+
+/// `object_duplilist`: every copy the object shows, itself left out.
+fn duplicates(d: core.Doc, g: core.Depsgraph, object: core.Ptr) -> Vec<Duplicate> {
+    let f = Finder { root: object, stack: [object] }
+    f.spread(d, g, Reach { object, space: math.Mat4.IDENTITY, ids: [], layers: [] })
+    f.out
+}
+
+priv fn grey(x: f32) -> math.Vec4 { math.Vec4 { x, y: x, z: x, w: 1.0 } }
+
+priv fn value_at(data: core.AttrData, i: u64) -> Option<math.Vec4> {
+    match data {
+        .Float(v) => if i < v.len() { .Some(grey(v[i])) } else { .None },
+        .Int(v) => if i < v.len() { .Some(grey(v[i].to_f32())) } else { .None },
+        .Int8(v) => if i < v.len() { .Some(grey(v[i].to_f32())) } else { .None },
+        .Boolean(v) => if i < v.len() { .Some(grey(if v[i] { 1.0 } else { 0.0 })) } else { .None },
+        .FloatVector(v) => if i < v.len() { .Some(math.Vec4 { x: v[i].x, y: v[i].y, z: v[i].z, w: 1.0 }) } else { .None },
+        .Float2(v) => if i < v.len() { .Some(math.Vec4 { x: v[i].x, y: v[i].y, z: 0.0, w: 1.0 }) } else { .None },
+        .FloatColor(v) => if i < v.len() { .Some(v[i]) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn value_in(s: core.GeometrySet, path: [u32], i: u64, name: str) -> Option<math.Vec4> {
+    let .Some(x) = s.instances else { return .None }
+    if !path.is_empty() {
+        if path[0].to_u64() < x.references.len() && x.references[path[0].to_u64()] is .Geometry(inner) { return value_in(inner, path[1..], i, name) }
+        return .None
+    }
+    for a in x.attributes { if a.name == name { return value_at(a.data, i) } }
+    .None
+}
+
+/// `find_geonode_attribute_rgba`
+fn Duplicate.value(c: Duplicate, g: core.Depsgraph, name: str) -> Option<math.Vec4> {
+    for l in c.layers {
+        if g.geometry(l.holder) is .Some(s) && value_in(s, l.path, l.index, name) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// The one part of a geometry set the copy shows; nothing when it shows an object.
+fn Duplicate.part(c: Duplicate, g: core.Depsgraph) -> core.GeometrySet {
+    if c.shows is .Part { holder, path, kind } && g.geometry(holder) is .Some(s) { return part_of(s, path, kind) }
+    core.GeometrySet {}
+}
