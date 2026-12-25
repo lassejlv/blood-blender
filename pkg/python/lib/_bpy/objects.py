@@ -664,7 +664,8 @@ def remove_layer(self, layer):
 def layer_update(self):
     from .app import handlers
     handlers._run("depsgraph_update_pre", call("scene.current"))
-    call("scene.update")
+    from .drivers import update
+    update()
     handlers._run("depsgraph_update_post", call("scene.current"))
 
 
@@ -784,7 +785,8 @@ def graph_layer(self):
 
 @function("Depsgraph.update")
 def graph_update(self):
-    call("scene.update")
+    from .drivers import update
+    update()
 
 
 @function("Depsgraph.id_eval_get")

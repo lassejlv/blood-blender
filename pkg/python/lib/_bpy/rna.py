@@ -205,7 +205,9 @@ class bpy_struct:
             self = object.__new__(cls)
             self._id, self._path, self._data = args[0]._id, args[0]._path, args[0]._data
             return self
-        if args or cls.__module__ == "bpy.types":
+        if len(args) == 1 and cls is not bpy_struct or args and not isinstance(args[0], bpy_struct) and len(args) == 1:
+            raise TypeError("bpy_struct.__new__(struct): struct type '%s' is not a subtype of bpy_struct" % type(args[0]).__name__)
+        if args or cls is bpy_struct or cls.__module__ in ("bpy.types", "_bpy_types", "bpy_types"):
             raise TypeError("bpy_struct.__new__(struct): expected a single argument")
         self = object.__new__(cls)
         self._id, self._path, self._data = 0, "", {}
@@ -271,7 +273,7 @@ class bpy_struct:
             text = repr(embedded()[self._id]) + ".node_tree"
             return text + "." + self._path if self._path else text
         text = "bpy.data.%s[%r]" % (plural_of(self._id), block.name)
-        if self.bl_rna.identifier in ("Keyframe", "KeyingSetPath", "TimelineMarker"):
+        if self.bl_rna.identifier in ("Keyframe", "KeyingSetPath", "TimelineMarker", "FCurve", "Driver", "DriverVariable", "DriverTarget"):
             return text + "..." + self.bl_rna.identifier
         if self.bl_rna.identifier == "NodeLink":
             return text

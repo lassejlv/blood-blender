@@ -286,7 +286,8 @@ def mode():
 
 @function("Context.evaluated_depsgraph_get")
 def evaluated_depsgraph_get(self):
-    call("scene.update")
+    from .drivers import update
+    update()
     return depsgraph()
 
 

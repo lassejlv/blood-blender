@@ -31,10 +31,12 @@ def prop(p):
     if p.type=='STRING' and p.length_max: d['m']=p.length_max
     if p.type=='ENUM':
         d['e']=[[i.identifier,i.name,i.description,i.icon,i.value] for i in p.enum_items]
+        fixed=[[i.identifier,i.name,i.description,i.icon,i.value] for i in p.enum_items_static]
+        if fixed!=d['e']: d['es']=fixed
         if p.is_enum_flag: d['fl']=1; d['v']=sorted(p.default_flag)
     for k,a in (('h','is_hidden'),('r','is_required'),('o','is_output'),('an','is_animatable'),('nn','is_never_none')):
         if getattr(p,a,False): d[k]=1
-    return {k:v for k,v in d.items() if v is not None and v!=''}
+    return {k:v for k,v in d.items() if v is not None and (v!='' or k=='st')}
 out={}
 for n in dir(bpy.types):
     t=getattr(bpy.types,n,None); 

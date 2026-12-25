@@ -15,17 +15,16 @@ class _Types(type(_sys)):
             raise AttributeError(name)
         from . import ops, schema
         # Blender's own operators are not among the types: only those that scripts register.
-        if "_OT_" in name:
-            s = ops.operator_struct(name) if name in ops.registered else None
-        else:
-            s = schema.struct(name) if schema.has(name) else None
+        if name in ops.registered:
+            return ops.registered[name]
+        s = None if "_OT_" in name or not schema.has(name) else schema.struct(name)
         if s is None:
             raise AttributeError("'module' object has no attribute '%s'" % name)
         return _rna.class_of(s)
 
     def __dir__(self):
         from . import ops, schema
-        return sorted(set(list(object.__dir__(self)) + schema.names() + ops.struct_names()))
+        return sorted(set(list(object.__dir__(self)) + [n for n in schema.names() if "_OT_" not in n] + ops.struct_names()))
 
 
 types = _Types("bpy.types", "Access to internal Blender types")
@@ -46,7 +45,7 @@ _sys.modules["bpy.types"] = types
 
 from . import idprop  # noqa: E402
 from . import properties as props  # noqa: E402
-from . import data as _data, kept as _kept, context as _context, mesh as _mesh, objects as _objects, nodes as _nodes, images as _images, keymaps as _keymaps, keys as _keys, animation as _animation, bones as _bones, keying as _keying  # noqa: E402,F401
+from . import data as _data, kept as _kept, context as _context, mesh as _mesh, objects as _objects, nodes as _nodes, images as _images, keymaps as _keymaps, keys as _keys, animation as _animation, bones as _bones, keying as _keying, drivers as _drivers  # noqa: E402,F401
 from . import ops, app as _app, msgbus as _msgbus, units as _units, previews as _utils_previews  # noqa: E402
 _utils_units = _units.module
 from .register import (  # noqa: E402,F401

@@ -16,8 +16,10 @@ def _table(name):
 
 #: The operators that Blender builds from others: their names, and their steps with what each is told.
 MACROS = _table("macros.json")
-#: The options of Blender's operators, by operator.
-OPTIONS = {n: frozenset(k.split()) for k, names in _table("options.json").items() for n in names}
+_flags = _table("options.json")
+#: The options of Blender's operators, by operator, and which of their properties are not saved with a preset.
+OPTIONS = {n: frozenset(k.split()) for k, names in _flags["options"].items() for n in names}
+NOT_SAVED = _flags["not saved"]
 
 CONTEXTS = ("INVOKE_DEFAULT", "INVOKE_REGION_WIN", "INVOKE_REGION_CHANNELS", "INVOKE_REGION_PREVIEW", "INVOKE_AREA", "INVOKE_SCREEN",
             "EXEC_DEFAULT", "EXEC_REGION_WIN", "EXEC_REGION_CHANNELS", "EXEC_REGION_PREVIEW", "EXEC_AREA", "EXEC_SCREEN")
@@ -102,6 +104,11 @@ def raw_property(p):
         lo, hi = (x if y is None else y for x, y in zip((low, big), p["limits"][:2]))
         slo, shi = (x if y is None else y for x, y in zip((lo, hi), p["limits"][2:]))
         r["l"] = [int(x) if kind == "int" else x for x in (lo, hi, slo, shi)] + [1 if kind == "int" else 3.0] + ([3] if kind == "float" else [])
+    if kind == "list" and p["id"].endswith("matrix"):
+        # `pkg/core` has no rows for a matrix that was not given. Blender shows zeros.
+        del r["t"]
+        r.update({"t": "FLOAT", "a": 9, "ad": [3, 3], "st": "MATRIX", "v": [0.0] * 9, "l": [-3.4028234663852886e+38, 3.4028234663852886e+38] * 2 + [3.0, 3]})
+        return r
     if r["t"] in ("POINTER", "COLLECTION"):
         r["f"] = "ID" if kind == "ptr" else "PropertyGroup"
     else:
@@ -124,6 +131,8 @@ def operator_struct(name):
     elif s is None and name in known():
         info = call("ops.info", lower(name))
         s = _structs[name] = schema.define(name, "OperatorProperties", info["name"], info["description"], {"p": [raw_property(p) for p in info["props"]]})
+        for p in s.load().values():
+            p.is_skip_save = p.identifier in NOT_SAVED.get(name, ())
     return s
 
 
@@ -234,6 +243,8 @@ def render(**kw):
 
 
 SPECIAL["ED_OT_undo_push"] = undo_push
+_structs["ED_OT_undo_push"] = schema.define("ED_OT_undo_push", "OperatorProperties", "Undo Push", "Add an undo state (internal use only)", {"p": [
+    {"id": "message", "t": "STRING", "n": "Undo Message", "v": "Add an undo step *function may be moved*"}]})
 SPECIAL["RENDER_OT_render"] = render
 SPECIAL["WM_OT_read_factory_settings"] = read_factory_settings
 
@@ -317,7 +328,7 @@ class BPyOpFunction:
         cls = registered.get(self._name)
         if cls is not None:
             return set(getattr(cls, "bl_options", {"REGISTER"}))
-        if self._name not in known():
+        if operator_struct(self._name) is None:
             raise KeyError('get_bl_options("%s") not found' % self._name)
         if self._name in OPTIONS:
             return set(OPTIONS[self._name])

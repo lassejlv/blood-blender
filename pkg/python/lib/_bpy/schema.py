@@ -130,7 +130,12 @@ class Property:
                 self._items = Named(EnumPropertyItem(i) for i in self._raw.get("e", ()))
         return self._items
 
-    enum_items_static = enum_items_static_ui = enum_items
+    @property
+    def enum_items_static(self):
+        """The choices that do not depend on the situation."""
+        return Named(EnumPropertyItem(i) for i in self._raw.get("es", self._raw.get("e", ())))
+
+    enum_items_static_ui = enum_items_static
 
     @property
     def fixed_type(self):
@@ -265,7 +270,7 @@ class Struct:
 
 
 Struct.__module__ = "bpy.types"
-RNA_TYPE = make_property({"id": "rna_type", "t": "POINTER", "n": "RNA", "d": "RNA type definition", "f": "Struct", "ro": 1})
+RNA_TYPE = make_property({"id": "rna_type", "t": "POINTER", "n": "RNA", "d": "RNA type definition", "f": "Struct", "ro": 1, "h": 1})
 
 
 def struct(identifier):

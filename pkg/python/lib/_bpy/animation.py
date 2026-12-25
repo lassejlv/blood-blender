@@ -36,9 +36,16 @@ CURVE = ("extrapolation", "auto_smoothing", "select", "active", "visible", "mute
 PLACE = re.compile(r'^layers\[(\d+)\](?:\.strips\[(\d+)\](?:\.channelbags\[#(-?\d+)\](?:\.fcurves\[("(?:[^"\\]|\\.)*"),(-?\d+)\](?:\.\w+\[(\d+)\])?|\.groups\[(\d+)\])?)?)?')
 
 
+#: A driver is a curve of the data-block itself.
+DRIVER_PLACE = re.compile(r'^animation_data\.drivers\[("(?:[^"\\]|\\.)*"),(-?\d+)\](?:\.\w+\[(\d+)\])?')
+
+
 @lru_cache(4096)
 def place(path):
     """The numbers in a path: layer, strip, slot, data path, index, then the key or the group."""
+    if path.startswith("animation_data.drivers"):
+        data_path, index, key = DRIVER_PLACE.match(path).groups()
+        return 0, 0, 0, json.loads(data_path), int(index), int(key or 0)
     layer, strip, slot, data_path, index, key, group = PLACE.match(path).groups()
     return int(layer), int(strip or 0), int(slot or 0), json.loads(data_path) if data_path else "", int(index or 0), int(key or group or 0)
 
@@ -534,25 +541,30 @@ getter("FCurve.auto_smoothing")(lambda self: ("NONE", "CONT_ACCEL")[about_curve(
 setter("FCurve.auto_smoothing")(lambda self, v: curve_call("set_curve", self, "auto_smoothing", v == "CONT_ACCEL"))
 getter("FCurve.hide")(lambda self: not about_curve(self, "visible"))
 getter("FCurve.is_valid")(lambda self: not about_curve(self, "disabled"))
-getter("FCurve.driver")(lambda self: None)
 for _n in ("select", "mute", "lock"):
     getter("FCurve." + _n)(lambda self, n=_n: about_curve(self, n))
 for _n in ("select", "mute", "lock", "hide", "is_valid"):
     setter("FCurve." + _n)(lambda self, v, n=_n: curve_call("set_curve", self, n, v))
 
 
+def beside(self, path, index):
+    """The path of a curve that has got another path or index."""
+    if self._path.startswith("animation_data"):
+        return "animation_data.drivers[%s,%d]" % (json.dumps(path, ensure_ascii=False), index)
+    return curve(bag_of(self), path, index)._path
+
+
 @setter("FCurve.data_path")
 def set_data_path(self, v):
-    b = bag_of(self)
     curve_call("set_curve", self, "data_path", v)
-    self._path = curve(b, v, self.array_index)._path
+    self._path = beside(self, v, self.array_index)
 
 
 @setter("FCurve.array_index")
 def set_array_index(self, v):
-    b, path = bag_of(self), self.data_path
+    path = self.data_path
     curve_call("set_curve", self, "array_index", v)
-    self._path = curve(b, path, v)._path
+    self._path = beside(self, path, v)
 
 
 @getter("FCurve.is_empty")
@@ -907,6 +919,12 @@ def parse(self, name, path, index):
         raise TypeError('%s index out of range "%s", given %d, array length is %d' % (where, path, index, len(value)))
     full = path if self.bl_rna.is_id else (self.path_from_id(path) if custom is None else self.path_from_id() + path)
     return id, owner, prop, custom, value, many, full, index
+
+
+def whole_name(self, path):
+    """`pyrna_struct_anim_args_parse_no_resolve_fallback`: the path from the data-block, whether or not it leads anywhere."""
+    owner = self.path_from_id()
+    return owner + (path if path.startswith("[") else "." + path) if owner else path
 
 
 FLAGS = ("INSERTKEY_NEEDED", "INSERTKEY_VISUAL", "INSERTKEY_REPLACE", "INSERTKEY_AVAILABLE", "INSERTKEY_CYCLE_AWARE")
