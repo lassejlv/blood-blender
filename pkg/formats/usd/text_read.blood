@@ -1,0 +1,1001 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Reads a layer from text, `usda`. Follows the grammar of OpenUSD 26.08,
+// pxr/usd/sdf/textFileFormatParser.h, and what textParserHelpers.cpp makes of it.
+
+namespace formats.usd
+
+/// How deep prims may sit in prims.
+const DEEPEST_PRIM: u64 = 256
+
+pub fn is_text(d: [u8]) -> bool { std.bytes.starts_with(d, b"#usda ") || std.bytes.starts_with(d, b"#sdf 1.4.32") }
+
+/// What a field without a form of its own holds.
+@derive(Copy, Eq)
+enum Shape { One(Kind), Many(Kind), Dictionary, TokenEdits, StringEdits, IntEdits }
+
+const FIELDS: [(str, Shape); 46] = [
+    ("active", .One(.Bool)), ("hidden", .One(.Bool)), ("instanceable", .One(.Bool)), ("hasOwnedSubLayers", .One(.Bool)),
+    ("noLoadHint", .One(.Bool)), ("irIsInvertible", .One(.Bool)), ("kind", .One(.Token)), ("defaultPrim", .One(.Token)),
+    ("colorManagementSystem", .One(.Token)), ("upAxis", .One(.Token)), ("interpolation", .One(.Token)), ("colorSpace", .One(.Token)),
+    ("bindMaterialAs", .One(.Token)), ("connectability", .One(.Token)), ("outputName", .One(.Token)), ("renderType", .One(.Token)),
+    ("uvPrimvar", .One(.Token)), ("faceIndexPrimvar", .One(.Token)), ("faceOffsetPrimvar", .One(.Token)), ("irRole", .One(.Token)),
+    ("constraintTargetIdentifier", .One(.Token)), ("displayName", .One(.String)), ("displayGroup", .One(.String)), ("owner", .One(.String)),
+    ("sessionOwner", .One(.String)), ("renderSettingsPrimPath", .One(.String)), ("startTimeCode", .One(.Double)), ("endTimeCode", .One(.Double)),
+    ("timeCodesPerSecond", .One(.Double)), ("framesPerSecond", .One(.Double)), ("metersPerUnit", .One(.Double)), ("kilogramsPerUnit", .One(.Double)),
+    ("framePrecision", .One(.Int)), ("elementSize", .One(.Int)), ("unauthoredValuesIndex", .One(.Int)), ("weight", .One(.Float)),
+    ("arraySizeConstraint", .One(.Int64)), ("colorConfiguration", .One(.Asset)), ("allowedTokens", .Many(.Token)), ("displayGroupOrder", .Many(.String)),
+    ("payloadAssetDependencies", .Many(.Asset)), ("apiSchemas", .TokenEdits), ("clipSets", .StringEdits), ("inactiveIds", .IntEdits),
+    ("prefix", .One(.String)), ("suffix", .One(.String)),
+]
+const DICTIONARIES: [str; 11] = ["customData", "customLayerData", "assetInfo", "clips", "expressionVariables", "sdrMetadata", "uiHints", "limits", "fallbackPrimTypes", "symmetryArguments", "symmetryArgs"]
+
+/// The place in the text and what was made of it.
+struct Script { at: u64 = 0, l: Layer }
+
+priv fn wrong<T>(d: [u8], at: u64, why: str) -> T fails { formats.Bad } {
+    let line: u64 = 1 + std.bytes.count_byte(d[..std.num.min(at, d.len())], '\n')
+    fail broken(at, "line $line: $why")
+}
+
+/// Skips spaces, ends of lines and comments.
+priv fn blank(d: [u8], mut at: u64) {
+    while at < d.len() {
+        let c = d[at]
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { at += 1 }
+        else if c == '#' || (c == '/' && at + 1 < d.len() && d[at + 1] == '/') { at = std.bytes.find_byte(d, at, d.len(), '\n') }
+        else if c == '/' && at + 1 < d.len() && d[at + 1] == '*' { at = std.num.min(std.bytes.find(d, at + 2, d.len(), b"*/") + 2, d.len()) }
+        else { return }
+    }
+}
+
+/// Skips what separates things in a list or a block, too.
+priv fn gap(d: [u8], mut at: u64) {
+    loop {
+        blank(d, mut at)
+        if at < d.len() && (d[at] == ',' || d[at] == ';') { at += 1 } else { return }
+    }
+}
+
+priv fn peek(d: [u8], mut at: u64) -> u8 {
+    blank(d, mut at)
+    if at < d.len() { d[at] } else { 0 }
+}
+
+priv fn take(d: [u8], mut at: u64, c: u8) fails { formats.Bad } {
+    if peek(d, mut at) != c { return wrong(d, at, "expected ${formats.text_of([c])}")? }
+    at += 1
+}
+
+priv fn takes(d: [u8], mut at: u64, c: u8) -> bool {
+    if peek(d, mut at) != c { return false }
+    at += 1
+    true
+}
+
+@inline
+priv fn in_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c >= 0x80 }
+
+/// A name with its namespaces, empty when there is none.
+priv fn name_at(d: [u8], mut at: u64) -> str {
+    blank(d, mut at)
+    let from = at
+    while at < d.len() && in_name(d[at]) { at += 1 }
+    formats.text_of(d[from..at])
+}
+
+/// Whether this word comes next. It is taken when it does.
+priv fn keyword(d: [u8], mut at: u64, word: str) -> bool {
+    blank(d, mut at)
+    let end = at + word.len()
+    if end > d.len() || !std.bytes.eq(d[at..end], word) || (end < d.len() && in_name(d[end])) { return false }
+    at = end
+    true
+}
+
+/// Text in one or three single or double quotes.
+priv fn string_here(d: [u8], mut at: u64) -> str fails { formats.Bad } {
+    let q = peek(d, mut at)
+    if q != '"' && q != '\'' { return wrong(d, at, "expected a string")? }
+    let start = at
+    let long = at + 2 < d.len() && d[at + 1] == q && d[at + 2] == q
+    at += if long { 3 } else { 1 }
+    let out: Vec<u8> = []
+    while at < d.len() {
+        let c = d[at]
+        if c == q && (!long || (at + 2 < d.len() && d[at + 1] == q && d[at + 2] == q)) {
+            at += if long { 3 } else { 1 }
+            return formats.text_of(out)
+        }
+        if c == '\n' && !long { break }
+        if c == '\\' && at + 1 < d.len() { escape(d, mut at, mut out) } else {
+            out.push_byte(c)
+            at += 1
+        }
+    }
+    wrong(d, start, "a string has no end")?
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
+}
+
+priv fn escape(d: [u8], mut at: u64, mut out: Vec<u8>) {
+    let c = d[at + 1]
+    at += 2
+    match c {
+        'a' => out.push_byte(7),
+        'b' => out.push_byte(8),
+        'f' => out.push_byte(12),
+        'n' => out.push_byte(10),
+        'r' => out.push_byte(13),
+        't' => out.push_byte(9),
+        'v' => out.push_byte(11),
+        'x' => {
+            let v: u8 = 0
+            for _ in 0..2 {
+                if at >= d.len() { break }
+                let .Some(h) = hex(d[at]) else { break }
+                v = v << 4 | h
+                at += 1
+            }
+            out.push_byte(v)
+        },
+        _ if c >= '0' && c <= '7' => {
+            let v: u32 = (c - '0').to_u32()
+            for _ in 0..2 {
+                if at >= d.len() || d[at] < '0' || d[at] > '7' { break }
+                v = v * 8 + (d[at] - '0').to_u32()
+                at += 1
+            }
+            out.push_byte(v.to_u8())
+        },
+        _ => out.push_byte(c),
+    }
+}
+
+/// An asset path in one or three `@`.
+priv fn asset_here(d: [u8], mut at: u64) -> str fails { formats.Bad } {
+    if peek(d, mut at) != '@' { return wrong(d, at, "expected an asset path")? }
+    let start = at
+    if at + 2 < d.len() && d[at + 1] == '@' && d[at + 2] == '@' {
+        at += 3
+        let out: Vec<u8> = []
+        while at < d.len() && d[at] != '\n' {
+            if d[at] == '\\' && std.bytes.starts_with(d[at + 1..], b"@@@") {
+                out.push_str("@@@")
+                at += 4
+            } else if std.bytes.starts_with(d[at..], b"@@@") {
+                at += 3
+                // Up to two more belong to the path.
+                for _ in 0..2 {
+                    if at < d.len() && d[at] == '@' {
+                        out.push_byte('@')
+                        at += 1
+                    }
+                }
+                return formats.text_of(out)
+            } else {
+                out.push_byte(d[at])
+                at += 1
+            }
+        }
+        return wrong(d, start, "an asset path has no end")?
+    }
+    let end = std.bytes.find_byte2(d, at + 1, d.len(), '@', '\n')
+    if end >= d.len() || d[end] != '@' { return wrong(d, start, "an asset path has no end")? }
+    let s = formats.text_of(d[at + 1..end])
+    at = end + 1
+    s
+}
+
+/// A path in angle brackets, made absolute from the prim it is written in.
+priv fn path_here(d: [u8], mut at: u64, prim: str) -> str fails { formats.Bad } {
+    take(d, mut at, '<')?
+    let end = std.bytes.find_byte2(d, at, d.len(), '>', '\n')
+    if end >= d.len() || d[end] != '>' { return wrong(d, at, "a path has no end")? }
+    let s = formats.text_of(d[at..end])
+    at = end + 1
+    absolute_path(s, prim)
+}
+
+/// Anchors a relative path at a prim. Selections of variants are no part of what paths point to.
+pub fn absolute_path(path: str, prim: str) -> str {
+    if path.is_empty() || path.starts_with("/") { return path.clone() }
+    let up = without_variants(prim)
+    let rest: view str = path[..]
+    loop {
+        if rest.starts_with("../") {
+            up = parent_path(up)
+            rest = rest[3..]
+        } else if rest == ".." { return parent_path(up) } else { break }
+    }
+    if up.is_empty() { up = "/" }
+    if rest == "." { return up }
+    if rest.starts_with(".") { "$up$rest" } else { child_path(up, rest) }
+}
+
+/// `/A{set=one}B` points at `/A/B`.
+pub fn without_variants(path: str) -> str {
+    if !path.contains("{") { return path.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '{' {
+            while i < path.len() && path.byte(i) != '}' { i += 1 }
+            i += 1
+            if i < path.len() && !(path.byte(i) is '{' | '.' | '/') { out.push_byte('/') }
+        } else {
+            out.push_byte(path.byte(i))
+            i += 1
+        }
+    }
+    formats.text_of(out)
+}
+
+priv fn double_here(d: [u8], mut at: u64) -> f64 fails { formats.Bad } {
+    blank(d, mut at)
+    let r = formats.scan_f64(d, at, d.len())
+    if !r.ok { return wrong(d, at, "expected a number")? }
+    at = r.next
+    r.value
+}
+
+/// A whole number that may be as large as 2^64 - 1, as its bits.
+priv fn long_here(d: [u8], mut at: u64) -> i64 fails { formats.Bad } {
+    blank(d, mut at)
+    let r = formats.scan_i64(d, at, d.len())
+    if r.ok && !(r.next < d.len() && (d[r.next] is '.' | 'e' | 'E')) {
+        at = r.next
+        return r.value
+    }
+    if r.next > at && d[at] != '-' {
+        let v: u64 = 0
+        let i = at
+        while i < d.len() && d[i] >= '0' && d[i] <= '9' {
+            v = v.wrapping_mul(10).wrapping_add((d[i] - '0').to_u64())
+            i += 1
+        }
+        if i == r.next && !(i < d.len() && (d[i] is '.' | 'e' | 'E')) {
+            at = i
+            return v.to_i64()
+        }
+    }
+    let x = double_here(d, mut at)?
+    if !(x > -9e18 && x < 9e18) { return wrong(d, at, "a number is too large")? }
+    x.to_i64()
+}
+
+priv fn bool_here(d: [u8], mut at: u64) -> u8 fails { formats.Bad } {
+    for w in ["true", "True", "TRUE", "yes", "Yes", "on"] { if keyword(d, mut at, w) { return 1 } }
+    for w in ["false", "False", "FALSE", "no", "No", "off"] { if keyword(d, mut at, w) { return 0 } }
+    if long_here(d, mut at)? == 0 { 0 } else { 1 }
+}
+
+priv fn component(d: [u8], mut at: u64, scalar: Scalar, mut to: Numbers) fails { formats.Bad } {
+    match scalar {
+        .F32 | .F16 => {
+            let x = double_here(d, mut at)?.to_f32()
+            push_f32(mut to, if scalar == .F16 { half_to_f32(f32_to_half(x)) } else { x })
+        },
+        .F64 => push_f64(mut to, double_here(d, mut at)?),
+        .Bool | .U8 => push_byte(mut to, if scalar == .Bool { bool_here(d, mut at)? } else { long_here(d, mut at)?.to_u8() }),
+        .I32 | .U32 => push_i32(mut to, long_here(d, mut at)?.to_i32()),
+        _ => push_i64(mut to, long_here(d, mut at)?),
+    }
+}
+
+priv fn push_f32(mut n: Numbers, x: f32) {
+    let .F32(v) = std.mem.replace(mut n, .Byte([])) else { return }
+    v.push(x)
+    n = .F32(move v)
+}
+priv fn push_f64(mut n: Numbers, x: f64) {
+    let .F64(v) = std.mem.replace(mut n, .Byte([])) else { return }
+    v.push(x)
+    n = .F64(move v)
+}
+priv fn push_byte(mut n: Numbers, x: u8) {
+    let .Byte(v) = std.mem.replace(mut n, .Byte([])) else { return }
+    v.push(x)
+    n = .Byte(move v)
+}
+priv fn push_i32(mut n: Numbers, x: i32) {
+    let .I32(v) = std.mem.replace(mut n, .Byte([])) else { return }
+    v.push(x)
+    n = .I32(move v)
+}
+priv fn push_i64(mut n: Numbers, x: i64) {
+    let .I64(v) = std.mem.replace(mut n, .Byte([])) else { return }
+    v.push(x)
+    n = .I64(move v)
+}
+
+pub fn no_numbers(scalar: Scalar) -> Numbers { numbers([], scalar, 0) }
+
+/// One element: a number, a tuple, or a tuple of rows.
+priv fn element(d: [u8], mut at: u64, kind: Kind, mut to: Numbers) fails { formats.Bad } {
+    let w = kind.width()
+    let scalar = kind.scalar()
+    if w == 1 {
+        component(d, mut at, scalar, mut to)?
+        return
+    }
+    let rows = kind.rows()
+    let start = to.len()
+    take(d, mut at, '(')?
+    for r in 0..std.num.max(rows, 1) {
+        if rows > 0 {
+            gap(d, mut at)
+            take(d, mut at, '(')?
+        }
+        for c in 0..if rows > 0 { rows } else { w } {
+            if c > 0 { take(d, mut at, ',')? }
+            component(d, mut at, scalar, mut to)?
+        }
+        if rows > 0 { take(d, mut at, ')')? }
+        let _ = r
+    }
+    gap(d, mut at)
+    take(d, mut at, ')')?
+    if kind.is_quat() { real_last(mut to, start) }
+}
+
+/// Text has the real part of a quaternion first, a crate file has it last.
+priv fn real_last(mut n: Numbers, at: u64) {
+    match std.mem.replace(mut n, .Byte([])) {
+        .F32(v) => {
+            let w = v[at]
+            for i in at..at + 3 { v[i] = v[i + 1] }
+            v[at + 3] = w
+            n = .F32(move v)
+        },
+        .F64(v) => {
+            let w = v[at]
+            for i in at..at + 3 { v[i] = v[i + 1] }
+            v[at + 3] = w
+            n = .F64(move v)
+        },
+        other => n = move other,
+    }
+}
+
+/// Reals of an array without the detour through `Numbers`, because most of a file is made of them.
+priv fn reals_here(d: [u8], mut at: u64, kind: Kind) -> Vec<f32> fails { formats.Bad } {
+    let out: Vec<f32> = []
+    let w = kind.width()
+    loop {
+        gap(d, mut at)
+        if at >= d.len() { return wrong(d, at, "a list has no end")? }
+        if d[at] == ']' { break }
+        if w > 1 { take(d, mut at, '(')? }
+        for c in 0..w {
+            if c > 0 { take(d, mut at, ',')? }
+            blank(d, mut at)
+            let r = formats.scan_f64(d, at, d.len())
+            if !r.ok { return wrong(d, at, "expected a number")? }
+            at = r.next
+            out.push(r.value.to_f32())
+        }
+        if w > 1 {
+            gap(d, mut at)
+            take(d, mut at, ')')?
+        }
+    }
+    at += 1
+    out
+}
+
+priv fn ints_here(d: [u8], mut at: u64) -> Vec<i32> fails { formats.Bad } {
+    let out: Vec<i32> = []
+    loop {
+        gap(d, mut at)
+        if at >= d.len() { return wrong(d, at, "a list has no end")? }
+        if d[at] == ']' { break }
+        out.push(long_here(d, mut at)?.to_i32())
+    }
+    at += 1
+    out
+}
+
+priv fn word_here(d: [u8], mut at: u64, kind: Kind) -> str fails { formats.Bad } {
+    if kind == .Asset { asset_here(d, mut at)? } else { string_here(d, mut at)? }
+}
+
+/// A value of a known type.
+priv fn value_here(d: [u8], mut at: u64, kind: Kind, array: bool) -> Value fails { formats.Bad } {
+    if keyword(d, mut at, "None") { return .Block }
+    if keyword(d, mut at, "AnimationBlock") { return .AnimationBlock }
+    if keyword(d, mut at, "edit") {
+        skip_value(d, mut at)?
+        return .Block
+    }
+    let scalar = kind.scalar()
+    if array { take(d, mut at, '[')? }
+    if scalar == .Word {
+        let items: Vec<str> = []
+        if !array { items.push(word_here(d, mut at, kind)?) } else {
+            loop {
+                gap(d, mut at)
+                if at < d.len() && d[at] == ']' { break }
+                items.push(word_here(d, mut at, kind)?)
+            }
+            at += 1
+        }
+        return .Word { kind, array, items }
+    }
+    if array && scalar == .F32 && !kind.is_quat() { return .Number { kind, array, data: .F32(reals_here(d, mut at, kind)?) } }
+    if array && kind is .Int | .UInt { return .Number { kind, array, data: .I32(ints_here(d, mut at)?) } }
+    let data = no_numbers(scalar)
+    if !array { element(d, mut at, kind, mut data)? } else {
+        loop {
+            gap(d, mut at)
+            if at >= d.len() { return wrong(d, at, "a list has no end")? }
+            if d[at] == ']' { break }
+            element(d, mut at, kind, mut data)?
+        }
+        at += 1
+    }
+    .Number { kind, array, data }
+}
+
+/// Goes past a value of any shape.
+priv fn skip_value(d: [u8], mut at: u64) fails { formats.Bad } {
+    let open: u64 = 0
+    loop {
+        let c = peek(d, mut at)
+        if at >= d.len() { return wrong(d, at, "a value has no end")? }
+        if c == '"' || c == '\'' { let _ = string_here(d, mut at)? }
+        else if c == '@' { let _ = asset_here(d, mut at)? }
+        else if c is '(' | '[' | '{' {
+            open += 1
+            at += 1
+        }
+        else if c is ')' | ']' | '}' {
+            if open == 0 { return }
+            open -= 1
+            at += 1
+        }
+        else if c == '<' { let _ = path_here(d, mut at, "/")? }
+        else if in_name(c) || c is '-' | '.' | '+' {
+            while at < d.len() && (in_name(d[at]) || d[at] is '-' | '.' | '+') { at += 1 }
+        }
+        else { at += 1 }
+        if open == 0 { return }
+    }
+}
+
+priv fn dictionary_here(d: [u8], mut at: u64, depth: u64) -> Vec<Entry> fails { formats.Bad } {
+    if depth > DEEPEST_VALUE { return wrong(d, at, "dictionaries are nested too deep")? }
+    take(d, mut at, '{')?
+    let out: Vec<Entry> = []
+    loop {
+        gap(d, mut at)
+        if takes(d, mut at, '}') { return out }
+        let start = at
+        let kind = name_at(d, mut at)
+        if kind.is_empty() { return wrong(d, at, "expected a type in a dictionary")? }
+        let array = false
+        if takes(d, mut at, '[') {
+            take(d, mut at, ']')?
+            array = true
+        }
+        let c = peek(d, mut at)
+        let name = if c == '"' || c == '\'' { string_here(d, mut at)? } else { name_at(d, mut at) }
+        take(d, mut at, '=')?
+        let value: Value = if kind == "dictionary" { .Dictionary(dictionary_here(d, mut at, depth + 1)?) } else {
+            let .Some(k) = kind_named(kind) else { return wrong(d, start, "$kind is no type")? }
+            value_here(d, mut at, k, array)?
+        }
+        let old = out.find_index({ e => e.name == name })
+        if old is .Some(i) { out[i].value = move value } else { out.push(Entry { name, value }) }
+    }
+}
+
+/// `None`, one item or a list in brackets.
+priv fn paths_here(d: [u8], mut at: u64, prim: str) -> Vec<str> fails { formats.Bad } {
+    let out: Vec<str> = []
+    if keyword(d, mut at, "None") { return out }
+    if !takes(d, mut at, '[') { return [path_here(d, mut at, prim)?] }
+    loop {
+        gap(d, mut at)
+        if takes(d, mut at, ']') { return out }
+        out.push(path_here(d, mut at, prim)?)
+    }
+}
+
+priv fn strings_here(d: [u8], mut at: u64) -> Vec<str> fails { formats.Bad } {
+    let out: Vec<str> = []
+    if keyword(d, mut at, "None") { return out }
+    if !takes(d, mut at, '[') { return [string_here(d, mut at)?] }
+    loop {
+        gap(d, mut at)
+        if takes(d, mut at, ']') { return out }
+        out.push(string_here(d, mut at)?)
+    }
+}
+
+priv fn longs_here(d: [u8], mut at: u64) -> Vec<i64> fails { formats.Bad } {
+    let out: Vec<i64> = []
+    if keyword(d, mut at, "None") { return out }
+    take(d, mut at, '[')?
+    loop {
+        gap(d, mut at)
+        if takes(d, mut at, ']') { return out }
+        out.push(long_here(d, mut at)?)
+    }
+}
+
+/// `(offset = 1; scale = 2)` when it is there, with the data of a reference.
+priv fn offset_here(d: [u8], mut at: u64, mut data: Vec<Entry>) -> Offset fails { formats.Bad } {
+    let out = Offset {}
+    if !takes(d, mut at, '(') { return out }
+    loop {
+        gap(d, mut at)
+        if takes(d, mut at, ')') { return out }
+        let key = name_at(d, mut at)
+        take(d, mut at, '=')?
+        match key {
+            "offset" => out.offset = double_here(d, mut at)?,
+            "scale" => out.scale = double_here(d, mut at)?,
+            "customData" => data = dictionary_here(d, mut at, 0)?,
+            _ => return wrong(d, at, "a reference has no $key")?,
+        }
+    }
+}
+
+priv fn reference_here(d: [u8], mut at: u64) -> Reference fails { formats.Bad } {
+    let r = Reference {}
+    if peek(d, mut at) == '@' { r.asset = asset_here(d, mut at)? }
+    if peek(d, mut at) == '<' { r.path = path_here(d, mut at, "/")? } else if r.asset.is_empty() { return wrong(d, at, "expected a reference")? }
+    r.offset = offset_here(d, mut at, mut r.data)?
+    r
+}
+
+priv fn references_here(d: [u8], mut at: u64) -> Vec<Reference> fails { formats.Bad } {
+    let out: Vec<Reference> = []
+    if keyword(d, mut at, "None") { return out }
+    if !takes(d, mut at, '[') { return [reference_here(d, mut at)?] }
+    loop {
+        gap(d, mut at)
+        if takes(d, mut at, ']') { return out }
+        out.push(reference_here(d, mut at)?)
+    }
+}
+
+@derive(Copy, Eq)
+enum Edit { Set, Add, Delete, Append, Prepend, Reorder }
+
+priv fn edit_here(d: [u8], mut at: u64) -> Edit {
+    if keyword(d, mut at, "add") { return .Add }
+    if keyword(d, mut at, "delete") { return .Delete }
+    if keyword(d, mut at, "append") { return .Append }
+    if keyword(d, mut at, "prepend") { return .Prepend }
+    if keyword(d, mut at, "reorder") { return .Reorder }
+    .Set
+}
+
+priv fn ListOp.put<T>(mut op: ListOp<T>, how: Edit, move items: Vec<T>) {
+    match how {
+        .Set => {
+            op.is_explicit = true
+            op.items = move items
+        },
+        .Add => op.added = move items,
+        .Delete => op.deleted = move items,
+        .Append => op.appended = move items,
+        .Prepend => op.prepended = move items,
+        .Reorder => op.ordered = move items,
+    }
+}
+
+/// Takes a field out of the layer to change it.
+priv fn take_field(mut l: Layer, spec: u64, name: str) -> Option<Value> {
+    let .Some(i) = l.specs[spec].field(name) else { return .None }
+    .Some(std.mem.replace(mut l.values[i.to_u64()], .Block))
+}
+
+priv fn put_field_back(mut l: Layer, spec: u64, name: str, move v: Value) {
+    if l.specs[spec].field(name) is .Some(i) { l.values[i.to_u64()] = move v } else { l.set(spec, name, move v) }
+}
+
+@derive(Copy, Eq)
+enum Words { Tokens, Strings, Paths }
+
+priv fn edit_words(mut l: Layer, spec: u64, name: str, how: Edit, move items: Vec<str>, which: Words) {
+    let op: ListOp<str> = ListOp {}
+    if take_field(mut l, spec, name) is .Some(v) { op = match v { .TokenList(x) | .StringList(x) | .PathList(x) => x.clone(), _ => ListOp {} } }
+    op.put(how, move items)
+    put_field_back(mut l, spec, name, match which { .Tokens => .TokenList(move op), .Strings => .StringList(move op), .Paths => .PathList(move op) })
+}
+
+priv fn edit_references(mut l: Layer, spec: u64, name: str, how: Edit, move items: Vec<Reference>) {
+    let op: ListOp<Reference> = ListOp {}
+    if take_field(mut l, spec, name) is .Some(v) { op = match v { .References(x) | .Payloads(x) => x.clone(), _ => ListOp {} } }
+    op.put(how, move items)
+    put_field_back(mut l, spec, name, if name == "payload" { .Payloads(move op) } else { .References(move op) })
+}
+
+priv fn edit_longs(mut l: Layer, spec: u64, name: str, how: Edit, move items: Vec<i64>) {
+    let op: ListOp<i64> = ListOp {}
+    if take_field(mut l, spec, name) is .Some(v) { if v is .IntList { list, .. } { op = list.clone() } }
+    op.put(how, move items)
+    put_field_back(mut l, spec, name, .IntList { kind: .Int64, list: move op })
+}
+
+/// The fields in parentheses behind a layer, prim, variant or property.
+priv fn fields_here(d: [u8], mut s: Script, spec: u64) fails { formats.Bad } {
+    if !takes(d, mut s.at, '(') { return }
+    let layer = s.l.specs[spec].kind == .Root
+    let prim = if is_property(s.l.specs[spec].path) { parent_path(s.l.specs[spec].path) } else { s.l.specs[spec].path.clone() }
+    loop {
+        gap(d, mut s.at)
+        if takes(d, mut s.at, ')') { return }
+        let c = peek(d, mut s.at)
+        if c == '"' || c == '\'' {
+            let words = string_here(d, mut s.at)?
+            s.l.set(spec, "comment", text(words))
+            continue
+        }
+        let how = edit_here(d, mut s.at)
+        let start = s.at
+        let key = name_at(d, mut s.at)
+        if key.is_empty() { return wrong(d, s.at, "expected the name of a field")? }
+        take(d, mut s.at, '=')?
+        match key {
+            "doc" => {
+                let words = string_here(d, mut s.at)?
+                s.l.set(spec, "documentation", text(words))
+            },
+            "references" | "payload" => {
+                let list = references_here(d, mut s.at)?
+                edit_references(mut s.l, spec, key, how, move list)
+            },
+            "inherits" | "specializes" => {
+                let list = paths_here(d, mut s.at, prim)?
+                edit_words(mut s.l, spec, if key == "inherits" { "inheritPaths" } else { key.clone() }, how, move list, .Paths)
+            },
+            "variantSets" => {
+                let list = strings_here(d, mut s.at)?
+                edit_words(mut s.l, spec, "variantSetNames", how, move list, .Strings)
+            },
+            "variants" => {
+                let list = dictionary_here(d, mut s.at, 0)?
+                s.l.set(spec, "variantSelection", .Variants(move list))
+            },
+            "relocates" => {
+                let list = relocates_here(d, mut s.at, prim)?
+                s.l.set(spec, if layer { "layerRelocates" } else { "relocates" }, .Relocates(move list))
+            },
+            "subLayers" => sublayers_here(d, mut s, spec)?,
+            "permission" => {
+                let word = name_at(d, mut s.at)
+                s.l.set(spec, key, .Permission(if word == "private" { 1 } else { 0 }))
+            },
+            "symmetryFunction" | "displayUnit" => {
+                blank(d, mut s.at)
+                let word = if s.at < d.len() && d[s.at] == '%' {
+                    s.at += 1
+                    "%"
+                } else { name_at(d, mut s.at) }
+                s.l.set(spec, key, token(word))
+            },
+            "prefixSubstitutions" | "suffixSubstitutions" => {
+                let list = pairs_here(d, mut s.at)?
+                s.l.set(spec, key, .Dictionary(move list))
+            },
+            _ => plain_field(d, mut s, spec, key, how, start)?,
+        }
+    }
+}
+
+priv fn shape_of(key: str) -> Option<Shape> {
+    for i in 0..FIELDS.len() { if FIELDS[i].0 == key { return .Some(FIELDS[i].1) } }
+    for k in DICTIONARIES { if k == key { return .Some(.Dictionary) } }
+    .None
+}
+
+priv fn plain_field(d: [u8], mut s: Script, spec: u64, key: str, how: Edit, start: u64) fails { formats.Bad } {
+    let .Some(shape) = shape_of(key) else {
+        if peek(d, mut s.at) == '{' {
+            let list = dictionary_here(d, mut s.at, 0)?
+            s.l.set(spec, key, .Unregistered([.Dictionary(move list)]))
+            return
+        }
+        blank(d, mut s.at)
+        let from = s.at
+        skip_value(d, mut s.at)?
+        s.l.set(spec, key, .Unregistered([text(formats.text_of(d[from..s.at]))]))
+        return
+    }
+    match shape {
+        .Dictionary => {
+            let list = dictionary_here(d, mut s.at, 0)?
+            s.l.set(spec, key, .Dictionary(move list))
+        },
+        .TokenEdits | .StringEdits => {
+            let list = strings_here(d, mut s.at)?
+            edit_words(mut s.l, spec, key, how, move list, if shape == .TokenEdits { .Tokens } else { .Strings })
+        },
+        .IntEdits => {
+            let list = longs_here(d, mut s.at)?
+            edit_longs(mut s.l, spec, key, how, move list)
+        },
+        .One(kind) => {
+            if how != .Set { return wrong(d, start, "$key is not a list")? }
+            let v = value_here(d, mut s.at, kind, false)?
+            s.l.set(spec, key, move v)
+        },
+        .Many(kind) => {
+            let v = value_here(d, mut s.at, kind, true)?
+            s.l.set(spec, key, move v)
+        },
+    }
+}
+
+priv fn relocates_here(d: [u8], mut at: u64, prim: str) -> Vec<(str, str)> fails { formats.Bad } {
+    let out: Vec<(str, str)> = []
+    take(d, mut at, '{')?
+    loop {
+        gap(d, mut at)
+        if takes(d, mut at, '}') { return out }
+        let from = path_here(d, mut at, prim)?
+        take(d, mut at, ':')?
+        out.push((move from, path_here(d, mut at, prim)?))
+    }
+}
+
+priv fn pairs_here(d: [u8], mut at: u64) -> Vec<Entry> fails { formats.Bad } {
+    let out: Vec<Entry> = []
+    take(d, mut at, '{')?
+    loop {
+        gap(d, mut at)
+        if takes(d, mut at, '}') { return out }
+        let name = string_here(d, mut at)?
+        take(d, mut at, ':')?
+        out.push(Entry { name, value: text(string_here(d, mut at)?) })
+    }
+}
+
+priv fn sublayers_here(d: [u8], mut s: Script, spec: u64) fails { formats.Bad } {
+    let paths: Vec<str> = []
+    let offsets: Vec<Offset> = []
+    take(d, mut s.at, '[')?
+    loop {
+        gap(d, mut s.at)
+        if takes(d, mut s.at, ']') { break }
+        paths.push(asset_here(d, mut s.at)?)
+        let unused: Vec<Entry> = []
+        offsets.push(offset_here(d, mut s.at, mut unused)?)
+    }
+    s.l.set(spec, "subLayers", .Strings(move paths))
+    s.l.set(spec, "subLayerOffsets", .Offsets(move offsets))
+}
+
+/// Reads the text of a layer.
+pub fn read_text(d: [u8]) -> Layer fails { formats.Bad } {
+    let s = Script { l: new_layer() }
+    if std.bytes.starts_with(d, b"\xef\xbb\xbf") { s.at = 3 }
+    if !is_text(d[s.at..]) { fail broken(0, "not a USD text file") }
+    let end = std.bytes.find_byte(d, s.at, d.len(), '\n')
+    let version = formats.text_of(d[s.at..end]).trim().clone()
+    if !version.starts_with("#usda 1.") && !version.starts_with("#sdf") { s.l.warn("$version is newer than this reader") }
+    fields_here(d, mut s, 0)?
+    let names: Vec<str> = []
+    loop {
+        gap(d, mut s.at)
+        if s.at >= d.len() { break }
+        if keyword(d, mut s.at, "reorder") {
+            if !keyword(d, mut s.at, "rootPrims") { return wrong(d, s.at, "expected rootPrims")? }
+            take(d, mut s.at, '=')?
+            let list = strings_here(d, mut s.at)?
+            s.l.set(0, "primOrder", .Tokens(move list))
+            continue
+        }
+        let .Some(how) = specifier_here(d, mut s.at) else { return wrong(d, s.at, "expected def, over or class")? }
+        names.push(prim_here(d, mut s, how, "/", 1)?)
+    }
+    if !names.is_empty() { s.l.set(0, "primChildren", .Tokens(move names)) }
+    s.l
+}
+
+priv fn specifier_here(d: [u8], mut at: u64) -> Option<u8> {
+    if keyword(d, mut at, "def") { return .Some(0) }
+    if keyword(d, mut at, "over") { return .Some(1) }
+    if keyword(d, mut at, "class") { return .Some(2) }
+    .None
+}
+
+/// What follows `def`: a type, a name, fields and a body. Answers the name.
+priv fn prim_here(d: [u8], mut s: Script, how: u8, up: str, depth: u64) -> str fails { formats.Bad } {
+    if depth > DEEPEST_PRIM { return wrong(d, s.at, "prims are nested too deep")? }
+    let kind = name_at(d, mut s.at)
+    let start = s.at
+    let name = string_here(d, mut s.at)?
+    if name.is_empty() || name.contains("/") || name.contains(".") || name.contains("{") || name.contains("}") || name.contains("[") || name.contains("]") {
+        return wrong(d, start, "'$name' is no name for a prim")?
+    }
+    let path = child_path(up, name)
+    if s.l.find(path) is .Some(_) { return wrong(d, start, "the prim $path is there twice")? }
+    let spec = s.l.add(path, .Prim)
+    s.l.set(spec, "specifier", .Specifier(how))
+    if !kind.is_empty() { s.l.set(spec, "typeName", token(kind)) }
+    fields_here(d, mut s, spec)?
+    body_here(d, mut s, spec, depth)?
+    name
+}
+
+priv fn body_here(d: [u8], mut s: Script, spec: u64, depth: u64) fails { formats.Bad } {
+    let up = s.l.specs[spec].path.clone()
+    let prims: Vec<str> = []
+    let properties: Vec<str> = []
+    let sets: Vec<str> = []
+    take(d, mut s.at, '{')?
+    loop {
+        gap(d, mut s.at)
+        if takes(d, mut s.at, '}') { break }
+        if s.at >= d.len() { return wrong(d, s.at, "the prim $up has no end")? }
+        if specifier_here(d, mut s.at) is .Some(how) {
+            prims.push(prim_here(d, mut s, how, up, depth + 1)?)
+            continue
+        }
+        if keyword(d, mut s.at, "variantSet") {
+            let name = string_here(d, mut s.at)?
+            take(d, mut s.at, '=')?
+            variants_here(d, mut s, up, name, depth + 1)?
+            if !sets.contains(name) { sets.push(name) }
+            continue
+        }
+        let how = edit_here(d, mut s.at)
+        if how == .Reorder {
+            let field = if keyword(d, mut s.at, "nameChildren") { "primOrder" } else if keyword(d, mut s.at, "properties") { "propertyOrder" } else { "" }
+            if !field.is_empty() {
+                take(d, mut s.at, '=')?
+                let list = strings_here(d, mut s.at)?
+                s.l.set(spec, field, .Tokens(move list))
+                continue
+            }
+        }
+        let count = s.l.specs.len()
+        let name = property_here(d, mut s, up, how)?
+        if s.l.specs.len() > count { properties.push(name) }
+    }
+    if !prims.is_empty() { s.l.set(spec, "primChildren", .Tokens(move prims)) }
+    if !properties.is_empty() { s.l.set(spec, "properties", .Tokens(move properties)) }
+    if !sets.is_empty() { s.l.set(spec, "variantSetChildren", .Tokens(move sets)) }
+}
+
+priv fn variants_here(d: [u8], mut s: Script, up: str, set: str, depth: u64) fails { formats.Bad } {
+    if depth > DEEPEST_PRIM { return wrong(d, s.at, "variants are nested too deep")? }
+    let start = s.at
+    if set.is_empty() || set.contains("}") || set.contains("=") { return wrong(d, start, "'$set' is no name for a variant set")? }
+    let spec = s.l.add("$up{$set=}", .VariantSet)
+    let names = s.l.names(spec, "variantChildren")
+    take(d, mut s.at, '{')?
+    loop {
+        gap(d, mut s.at)
+        if takes(d, mut s.at, '}') { break }
+        let name = string_here(d, mut s.at)?
+        if name.contains("}") || name.contains("{") || name.contains("/") { return wrong(d, s.at, "'$name' is no name for a variant")? }
+        let path = "$up{$set=$name}"
+        if name.is_empty() || s.l.find(path) is .Some(_) { return wrong(d, s.at, "the variant $path is there twice")? }
+        let own = s.l.add(path, .Variant)
+        s.l.set(own, "specifier", .Specifier(1))
+        names.push(move name)
+        fields_here(d, mut s, own)?
+        body_here(d, mut s, own, depth)?
+    }
+    s.l.set(spec, "variantChildren", .Tokens(move names))
+}
+
+/// An attribute or a relationship. Answers its name.
+priv fn property_here(d: [u8], mut s: Script, prim: str, how: Edit) -> str fails { formats.Bad } {
+    let start = s.at
+    let custom = keyword(d, mut s.at, "custom")
+    let uniform = keyword(d, mut s.at, "uniform") || keyword(d, mut s.at, "config")
+    let varying = !uniform && keyword(d, mut s.at, "varying")
+    if keyword(d, mut s.at, "rel") { return relationship_here(d, mut s, prim, how, custom, varying)? }
+    let kind = name_at(d, mut s.at)
+    if kind.is_empty() { return wrong(d, s.at, "expected a property")? }
+    let array = false
+    if takes(d, mut s.at, '[') {
+        take(d, mut s.at, ']')?
+        array = true
+    }
+    let name = name_at(d, mut s.at)
+    if name.is_empty() { return wrong(d, s.at, "expected the name of a property")? }
+    let path = "$prim.$name"
+    let fresh = s.l.find(path) is .None
+    let spec = s.l.add(path, .Attribute)
+    if custom { s.l.set(spec, "custom", flag(true)) }
+    if fresh || s.l.get(spec, "typeName") is .None { s.l.set(spec, "typeName", token(if array { "$kind[]" } else { kind.clone() })) }
+    if uniform { s.l.set(spec, "variability", .Variability(1)) }
+    if takes(d, mut s.at, '.') {
+        let part = name_at(d, mut s.at)
+        take(d, mut s.at, '=')?
+        match part {
+            "timeSamples" => samples_here(d, mut s, spec, kind, array)?,
+            "connect" => {
+                let list = paths_here(d, mut s.at, prim)?
+                edit_words(mut s.l, spec, "connectionPaths", how, move list, .Paths)
+            },
+            "spline" => {
+                skip_value(d, mut s.at)?
+                s.l.warn("$path: splines are left out")
+            },
+            _ => return wrong(d, start, "a property has no $part")?,
+        }
+        return name
+    }
+    if takes(d, mut s.at, '=') {
+        if kind_named(kind) is .Some(k) {
+            let v = value_here(d, mut s.at, k, array)?
+            s.l.set(spec, "default", move v)
+        } else {
+            skip_value(d, mut s.at)?
+            s.l.warn("$path: the type $kind is not known")
+        }
+    }
+    fields_here(d, mut s, spec)?
+    name
+}
+
+priv fn samples_here(d: [u8], mut s: Script, spec: u64, kind: str, array: bool) fails { formats.Bad } {
+    let .Some(k) = kind_named(kind) else {
+        skip_value(d, mut s.at)?
+        s.l.warn("${s.l.specs[spec].path}: the type $kind is not known")
+        return
+    }
+    let list: Vec<(f64, u32)> = []
+    take(d, mut s.at, '{')?
+    loop {
+        gap(d, mut s.at)
+        if takes(d, mut s.at, '}') { break }
+        let t = double_here(d, mut s.at)?
+        if t.is_nan() { return wrong(d, s.at, "a sample has no time")? }
+        take(d, mut s.at, ':')?
+        let v = value_here(d, mut s.at, k, array)?
+        list.push((t, s.l.values.len().to_u32()))
+        s.l.values.push(move v)
+    }
+    // Later samples win over earlier ones at the same time.
+    list.sort_by { a, b => (if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }).then(a.1.cmp(b.1)) }
+    let times: Vec<f64> = []
+    let values: Vec<u32> = []
+    for x in list {
+        if !times.is_empty() && times[times.len() - 1] == x.0 {
+            let at = values.len() - 1
+            values[at] = x.1
+            continue
+        }
+        times.push(x.0)
+        values.push(x.1)
+    }
+    s.l.set(spec, "timeSamples", .Samples { times, values })
+}
+
+priv fn relationship_here(d: [u8], mut s: Script, prim: str, how: Edit, custom: bool, varying: bool) -> str fails { formats.Bad } {
+    let name = name_at(d, mut s.at)
+    if name.is_empty() { return wrong(d, s.at, "expected the name of a relationship")? }
+    let spec = s.l.add("$prim.$name", .Relationship)
+    if custom { s.l.set(spec, "custom", flag(true)) }
+    s.l.set(spec, "variability", .Variability(if varying { 0 } else { 1 }))
+    if takes(d, mut s.at, '.') {
+        let _ = name_at(d, mut s.at)
+        take(d, mut s.at, '=')?
+        skip_value(d, mut s.at)?
+        return name
+    }
+    if takes(d, mut s.at, '=') {
+        let list = paths_here(d, mut s.at, prim)?
+        edit_words(mut s.l, spec, "targetPaths", how, move list, .Paths)
+    }
+    fields_here(d, mut s, spec)?
+    name
+}
+
+test "relative paths are anchored" {
+    assert absolute_path("../B.x", "/A/C") == "/A/B.x" && absolute_path(".x", "/A") == "/A.x" && absolute_path("B", "/A{s=v}C") == "/A/C/B"
+    assert absolute_path("..", "/A/B") == "/A" && absolute_path("/X", "/A") == "/X" && without_variants("/A{s=v}{t=w}B.c") == "/A/B.c"
+}
