@@ -5,10 +5,13 @@
 geometry, materials with their nodes and links. `save` makes a scene of ../formats/testdata/scenes.py,
 exports it and gives the files. parity.blood answers the same for the port.
 """
+import base64
+import json
 import os
 import shutil
 import struct
 import sys
+import urllib.parse
 
 import bpy
 import numpy
@@ -60,10 +63,14 @@ def load(case, w):
                     del item["attributes"][flag]
     for name in case.get("leave_out", ()):
         del out[name]
-    if "part" in case:
-        # Normals are checked on their own, since Blender packs them in 16 bits.
-        out = {k: v for k, v in out.items() if k.startswith("normals ") == (case["part"] == "normals")}
-    return out
+    return parted(case, out)
+
+
+def parted(case, out):
+    """Normals are checked on their own, since Blender packs them in 16 bits."""
+    if "part" not in case:
+        return out
+    return {k: v for k, v in out.items() if k.startswith("normals ") == (case["part"] == "normals")}
 
 
 # --- what a document holds --------------------------------------------------------------------
@@ -81,6 +88,7 @@ def state(w, rig=False):
     active = layer.objects.active
     out["scene"] = items.text(
         ["active " + (active.name if active else "")] + ["selected " + o.name for o in objects if o.select_get()]
+        + ["scene " + s.name for s in bpy.data.scenes]
         + ["collection " + path for path in sorted(collection_path(c) for c in bpy.data.collections)])
     for o in objects:
         out["matrix " + o.name] = items.transforms([o.matrix_world], w)
@@ -279,7 +287,21 @@ def material(m, out, w):
 def save(case, w):
     dump.clear()
     prepare(case)
-    getattr(scenes, case["make"])()
+    if case["make"] == "file":
+        bpy.ops.import_scene.gltf(filepath=case["scene"], disable_bone_shape=True)
+        for block in [*bpy.data.lights, *bpy.data.cameras, *bpy.data.materials, *bpy.data.meshes, *bpy.data.objects]:
+            # What the importer notes for itself, and forgets when the document is saved.
+            block.pop("blender_object_data", None)
+        # Two things the import checks leave out by name: a copy of an image that was changed still names the
+        # file of the original, and a film with textures loses its index of refraction.
+        if "Rough.001" in bpy.data.images:
+            bpy.data.images["Rough.001"].filepath_raw = ""
+        if "Film maps" in bpy.data.materials:
+            for n in bpy.data.materials["Film maps"].node_tree.nodes:
+                if n.type == "BSDF_PRINCIPLED":
+                    n.inputs["Thin Film IOR"].default_value = 1.3
+    else:
+        getattr(scenes, case["make"])()
     tweak(case)
     folder = "/tmp/blood-parity-" + case["id"]
     shutil.rmtree(folder, ignore_errors=True)
@@ -290,7 +312,12 @@ def save(case, w):
     out["files"] = items.text(names)
     for name in names:
         with open(os.path.join(folder, name), "rb") as f:
-            told(name, f.read(), out, w)
+            data = f.read()
+        if name.endswith((".gltf", ".glb")):
+            told_gltf(folder, name, data, out, w)
+            out = parted(case, out)
+        elif case["feature"] != "op.export_scene.gltf":
+            told(name, data, out, w)
     shutil.rmtree(folder)
     return out
 
@@ -335,6 +362,94 @@ def told(name, data, out, w):
         out["bytes " + name] = items.values(numpy.frombuffer(data, numpy.uint8), w, 1, "u8")
     else:
         out["file " + name] = items.text(data.decode("utf-8").splitlines())
+
+
+KINDS = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
+WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+
+
+def told_gltf(folder, name, data, out, w):
+    """Every name and number of the file in its order, with the numbers its accessors stand for in place
+    of where they lie, and the pixels of its images in place of their bytes."""
+    beside = b""
+    if data[:4] == b"glTF":
+        size = struct.unpack_from("<I", data, 12)[0]
+        doc = json.loads(data[20:20 + size])
+        beside = data[28 + size:]
+    else:
+        doc = json.loads(data)
+        for b in doc.get("buffers", ()):
+            if b["uri"].startswith("data:"):
+                beside = base64.b64decode(b["uri"].split(",")[1])
+            else:
+                with open(os.path.join(folder, urllib.parse.unquote(b["uri"])), "rb") as f:
+                    beside = f.read()
+    lines, numbers = [], []
+
+    def walk(at, x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                walk(at + "." + k, v)
+        elif isinstance(x, list):
+            lines.append("%s has %d" % (at, len(x)))
+            for i, v in enumerate(x):
+                walk("%s.%d" % (at, i), v)
+        elif isinstance(x, (int, float)) and not isinstance(x, bool):
+            lines.append(at)
+            numbers.append(x)
+        else:
+            lines.append("%s = %s" % (at, json.dumps(x)))
+
+    views = doc.pop("bufferViews", [])
+    accessors = doc.pop("accessors", [])
+    doc.pop("buffers", None)
+    del doc["asset"]["generator"]
+    # Noise decides whether a place that says nothing is written, so all are.
+    places = []
+    for n in doc.get("nodes", ()):
+        places += n.pop("translation", [0, 0, 0]) + n.pop("rotation", [0, 0, 0, 1]) + n.pop("scale", [1, 1, 1])
+    out["places"] = items.values(places, w, 10)
+    normals = set()
+    for p in [p for m in doc.get("meshes", ()) for p in m["primitives"]]:
+        normals.update(a["NORMAL"] for a in [p["attributes"], *p.get("targets", ())] if "NORMAL" in a)
+    walk("", doc)
+    lines.append("views " + " ".join(str(v.get("target", 0)) for v in views))
+
+    def read(view, kind, count):
+        return numpy.frombuffer(beside, KINDS[kind], count, views[view]["byteOffset"])
+
+    for i, a in enumerate(accessors):
+        width = WIDTHS[a["type"]]
+        v = numpy.zeros((a["count"], width), "f8")
+        if "bufferView" in a:
+            v = read(a["bufferView"], a["componentType"], a["count"] * width).reshape(-1, width)
+        if "sparse" in a:
+            s = a["sparse"]
+            at = read(s["indices"]["bufferView"], s["indices"]["componentType"], s["count"])
+            v[at] = read(s["values"]["bufferView"], a["componentType"], s["count"] * width).reshape(-1, width)
+        lines.append("accessor %d %s %d %s %s %s" % (i, a["type"], a["componentType"], a.get("normalized", False),
+                                                     "bufferView" in a, a.get("sparse", {}).get("count", 0)))
+        numbers.extend(a.get("min", []) + a.get("max", []))
+        out["%s %d" % ("normals" if i in normals else "accessor", i)] = items.values(v, w, width)
+    for i, x in enumerate(doc.get("images", ())):
+        if "bufferView" in x:
+            v = views[x["bufferView"]]
+            data = beside[v["byteOffset"]:v["byteOffset"] + v["byteLength"]]
+        else:
+            with open(os.path.join(folder, urllib.parse.unquote(x["uri"])), "rb") as f:
+                data = f.read()
+        if x["mimeType"] == "image/png":
+            path = os.path.join(folder, "read-back.png")
+            with open(path, "wb") as f:
+                f.write(data)
+            image = bpy.data.images.load(path)
+            width, height = image.size
+            pixels = numpy.empty(width * height * 4, "f4")
+            image.pixels.foreach_get(pixels)
+            out["pixels %d" % i] = items.values(numpy.flipud(pixels.reshape(height, width, 4)).reshape(-1, 4), w, 4)
+            bpy.data.images.remove(image)
+    out["words"] = items.text(lines)
+    out["numbers"] = items.values(numbers, w)
 
 
 PLY = {"float": "f", "double": "d", "uchar": "B", "char": "b", "ushort": "H", "short": "h", "uint": "I", "int": "i"}
