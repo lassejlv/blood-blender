@@ -94,6 +94,20 @@ def make_meshes():
     square = lambda u, v: [(u, v), (u + 0.25, v), (u + 0.25, v + 0.25), (u, v + 0.25)]
     uvs = [square(0.25, 0), square(0.25, 0.5), square(0.25, 0.25), square(0.6, 0.6), square(0, 0.25), square(0.5, 0.25), square(0.25, 0.25)]
     write_mesh("box.json", pos, faces, uvs)
+    # The outside of a cube round the origin, four faces a side: the same seen in a mirror on any axis.
+    rng = random.Random("cube")
+    places, faces = {}, []
+    for axis in range(3):
+        for side in (-1, 1):
+            for a in (-1, 0):
+                for b in (-1, 0):
+                    corners = []
+                    for u, v in ((a, b), (a + 1, b), (a + 1, b + 1), (a, b + 1)):
+                        p = [u, v]
+                        p.insert(axis, side)
+                        corners.append(places.setdefault(tuple(p), len(places)))
+                    faces.append(corners if (side > 0) != (axis == 1) else corners[::-1])
+    write_mesh("cube.json", list(places), faces, [[(rng.random(), rng.random()) for _ in f] for f in faces])
 
 
 def some(rng, items, part):
@@ -385,6 +399,31 @@ def region(rng, obj, case):
     return {**box(rng, obj, case), "wait_for_input": False}
 
 
+def edit(props, seams=False, images_too=False):
+    """Cases for an operator that changes the UVs: in an editor with a cursor and a grid."""
+    def make(rng, obj, case):
+        if images_too:
+            images(rng, obj, case)
+        if seams:
+            case["seams"] = some(rng, range(obj["edge count"]), rng.choice((0.0, 0.2)))
+        case["space"] = {"cursor": near_place(rng, obj), "pivot": rng.choice(("BOUNDING_BOX_CENTER", "MEDIAN_POINT")), "tiles": rng.choice(([1, 1], [3, 2])), "grid": rng.choice(([10, 10], [7, 4]))}
+        if rng.random() < 0.5:
+            case["space"]["image"] = rng.choice(([300, 900], [64, 128]))
+        # On Suzanne, Blender's own live unwrap goes up to 0.2 elsewhere when the vertices move by the last bit.
+        if rng.random() < 0.2 and "suzanne" not in obj["mesh"]:
+            case["space"]["live"] = True
+        return props(rng)
+    return make
+
+
+def merge(rng):
+    how = rng.choice(({}, {"use_unselected": True}, {"use_shared_vertex": True}))
+    return {"threshold": rng.choice((0.02, 0.12, 0.3)), **how}
+
+
+AXES = ("ALIGN_S", "ALIGN_T", "ALIGN_U", "ALIGN_AUTO", "ALIGN_X", "ALIGN_Y")
+
+
 # For each operator: how many cases, what makes its properties, and what the objects need.
 SETS = {
     "select_all": (40, lambda rng, o, c: {"action": rng.choice(("TOGGLE", "SELECT", "DESELECT", "INVERT", "INVERT"))}, {}),
@@ -417,6 +456,21 @@ SETS = {
     "stitch": (70, stitch, {"part": 0.4}),
     "cursor_set": (12, lambda rng, o, c: with_space(rng, o, c) and {"location": near_place(rng, o)}, {}),
     "custom_region_set": (12, region, {}),
+    "align": (70, edit(lambda rng: {"axis": rng.choice(AXES), "position_mode": rng.choice(("MEAN", "MIN", "MAX"))}, seams=True), {"part": 0.4, "pins": 0.05}),
+    "arrange_islands": (60, edit(lambda rng: {
+        "initial_position": rng.choice(("BOUNDING_BOX", "UV_GRID", "ACTIVE_UDIM", "CURSOR")), "axis": rng.choice("XY"), "align": rng.choice(("MIN", "MAX", "CENTER", "NONE")),
+        "order": rng.choice(("LARGE_TO_SMALL", "SMALL_TO_LARGE", "Fixed")), "margin": rng.choice((0.0, 0.05))}, seams=True), {"part": 0.5}),
+    "weld": (24, edit(lambda rng: {}), {"part": 0.2}),
+    "remove_doubles": (60, edit(merge), {"part": 0.5}),
+    "snap_cursor": (36, edit(lambda rng: {"target": rng.choice(("PIXELS", "SELECTED", "ORIGIN"))}), {}),
+    "snap_selected": (50, edit(lambda rng: {"target": rng.choice(("PIXELS", "CURSOR", "CURSOR_OFFSET", "ADJACENT_UNSELECTED"))}), {}),
+    "move_on_axis": (30, edit(lambda rng: {"type": rng.choice(("DYNAMIC", "PIXEL", "UDIM")), "axis": rng.choice("XY"), "distance": rng.choice((1, 3, -2))}), {}),
+    "pin": (30, edit(lambda rng: rng.choice(({}, {"clear": True}, {"invert": True}))), {"pins": 0.3}),
+    "mark_seam": (30, edit(lambda rng: rng.choice(({}, {"clear": True})), seams=True), {}),
+    "seams_from_islands": (30, edit(lambda rng: {"mark_seams": rng.random() < 0.8, "mark_sharp": rng.random() < 0.5}, seams=True), {"part": 0.6}),
+    "hide": (80, edit(lambda rng: {"unselected": rng.random() < 0.5}), {}),
+    "reveal": (60, edit(lambda rng: {"select": rng.random() < 0.6}), {"hide": 0.8}),
+    "copy_mirrored_faces": (40, edit(lambda rng: {"mesh_axis": rng.choice(("POS_X", "POS_Y", "POS_Z", "NEG_X", "NEG_Y", "NEG_Z")), "uv_axis": rng.choice("XY"), "precision": rng.choice((3, 2))}), {"part": 0.8, "mesh": "cube.json"}),
     "select_similar": (90, similar, {"part": 0.12, "pins": 0.3, "space": True}),
 }
 
@@ -441,7 +495,7 @@ def make(name):
         case = {"rules": rules, "mode": rng.choice(MODES)}
         if need.get("vertex"):
             vertex_mode(case)
-        mesh = "box.json" if i % 6 == 5 else "fixture:suzanne_uv" if need.get("large", True) and i % 23 == 22 else "sheet.json"
+        mesh = need["mesh"] if "mesh" in need else "box.json" if i % 6 == 5 else "fixture:suzanne_uv" if need.get("large", True) and i % 23 == 22 else "sheet.json"
         obj = random_object(rng, mesh, rules, case["mode"], need.get("part", 0.3), pins=need.get("pins", 0.0) if rng.random() < 0.8 else 0.0)
         case.update({k: v for k, v in obj.items() if k not in ("corners", "edge count")})
         case["props"] = props(rng, obj, case)
