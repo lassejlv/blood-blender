@@ -209,6 +209,85 @@ def saved_all(rng, case, names):
     case["steps"] += [["image.open", {"filepath": names[1]}], ["image.invert", {"invert_b": True}], ["image.save_all_modified", {}]]
 
 
+def many(rng, case):
+    """A folder with files that are tiles or frames, and some that are neither."""
+    kind = rng.choice(("udim", "udim", "uv", "walk", "walk"))
+    pick = lambda: "./fixtures/files/" + rng.choice(FILES[:3])
+    if kind == "udim":
+        names = ["skin.%d.png" % n for n in rng.sample((1001, 1002, 1003, 1011, 1012, 1021, 1040), rng.randint(1, 4))]
+    elif kind == "uv":
+        names = ["skin_u%d_v%d.png" % rng.choice(((1, 1), (2, 1), (1, 2))) for _ in range(1)] + ["skin_u3_v2.png"]
+    else:
+        start, pad = rng.choice((0, 1, 5, 98)), rng.choice((1, 4))
+        names = ["walk" + str(start + i).zfill(pad) + ".png" for i in rng.sample(range(5), rng.randint(2, 5))]
+    names = list(dict.fromkeys(names))
+    case["files"], case["names"] = [pick() for _ in names], list(names)
+    if rng.random() < 0.6:
+        props = {"filepath": names[0], "directory": "", "files": names}
+    else:
+        props = {"filepath": names[0]}
+    if rng.random() < 0.2:
+        props["use_udim_detecting"] = False
+    if rng.random() < 0.2:
+        props["use_sequence_detection"] = False
+    case["steps"] = [["image.open", props]]
+    return kind, names
+
+
+def painted(rng, case):
+    if rng.random() < 0.7:
+        case["steps"].append(["image.invert", {"invert_g": True}])
+
+
+def many_opened(rng, case):
+    many(rng, case)
+    if rng.random() < 0.3:
+        painted(rng, case)
+        case["steps"].append(case["steps"][0])
+
+
+def then(op, props=lambda rng, kind: {}, only=("udim", "uv")):
+    def make(rng, case):
+        kind, _ = many(rng, case)
+        while kind not in only or "false" in json.dumps(case["steps"]):
+            kind, _ = many(rng, case)
+        painted(rng, case)
+        case["may_fail"] = True
+        case["blend"] = op == "unpack"
+        if op == "unpack" or op in ("save", "reload", "save_all_modified") and rng.random() < 0.3 and kind != "walk":
+            case["steps"].append(["image.pack", {}])
+        case["steps"].append(["image." + op, props(rng, kind)])
+    return make
+
+
+def images_opened(rng, case):
+    kind, names = many(rng, case)
+    del case["steps"][:]
+    case["files"].append("./fixtures/files/photo.jpg")
+    case["names"].append("photo.jpg")
+    names.append("photo.jpg")
+    rng.shuffle(names)
+    case["steps"].append(["image.open_images", {"directory": "", "files": names, "use_sequence_detection": rng.random() < 0.8, "use_udim_detection": rng.random() < 0.8}])
+
+
+def sequence_saved(rng, case):
+    then("save_sequence", only=("walk",))(rng, case)
+    # Blender writes linear numbers into a PNG of 16 bits here, as if they were sRGB. The port does not.
+    case["files"] = [f.replace("deep", "clear") for f in case["files"]]
+
+
+def framed(rng, case):
+    then("change_frame", lambda rng, kind: {"frame": rng.choice((0, 1, 2, 3, 4, 9))}, ("walk",))(rng, case)
+    # A frame that was painted on stays on show here, so these are only looked at.
+    case["steps"] = [s for s in case["steps"] if s[0] != "image.invert"]
+
+
+# More cases for some, of images with many files.
+MORE = {"open": many_opened, "open_images": images_opened, "reload": then("reload", only=("udim", "uv", "walk")), "pack": then("pack"), "save": then("save", only=("udim", "uv", "walk")),
+        "unpack": then("unpack", lambda rng, kind: {"method": rng.choice(("REMOVE", "USE_ORIGINAL", "WRITE_ORIGINAL", "WRITE_LOCAL", "USE_LOCAL"))}),
+        "save_as": then("save_as", lambda rng, kind: {"filepath": rng.choice(("other.<UDIM>.png", "other_<UVTILE>.png", "other.png")), "copy": rng.random() < 0.3}),
+        "save_all_modified": then("save_all_modified"), "save_sequence": sequence_saved, "change_frame": framed}
+
 OTHERS = {"new": new, "flip": flip, "rotate_orthogonal": turn, "invert": invert, "resize": resize, "tile_add": tile_add, "open": on_files(opened), "reload": on_files(reloaded),
           "replace": on_files(lambda rng, case, names: case["steps"].append(["image.replace", {"filepath": names[1]}])), "pack": on_files(packed), "unpack": on_files(unpacked),
           "save": on_files(saved), "save_as": on_files(saved_as), "save_all_modified": on_files(saved_all), "tile_remove": tile_remove, "tile_fill": tile,
@@ -216,15 +295,20 @@ OTHERS = {"new": new, "flip": flip, "rotate_orthogonal": turn, "invert": invert,
           "add_render_slot": rendered, "remove_render_slot": rendered, "render_border": region, "clear_render_border": rendered}
 
 if __name__ == "__main__":
-    for name in sys.argv[1:] or (*SETS, *OTHERS):
+    for name in sys.argv[1:] or dict.fromkeys((*SETS, *OTHERS, *MORE)):
         rng = random.Random(name)
         lines = []
-        for _ in range(30):
+        for _ in range(30 if name in SETS or name in OTHERS else 0):
             case = {} if name in OTHERS else {"space": editor(rng)}
             case["props"] = {**SETS, **OTHERS}[name](rng, case)
             if case["props"] is None:
                 # Of the steps the last one is the operator that the case is for.
                 case["props"] = case["steps"][-1][1]
+            lines.append(json.dumps(case, separators=(",", ":")))
+        for _ in range(24 if name in MORE else 0):
+            case = {}
+            MORE[name](rng, case)
+            case["props"] = case["steps"][-1][1]
             lines.append(json.dumps(case, separators=(",", ":")))
         with open(os.path.join(HERE, name + ".jsonl"), "w") as f:
             f.write("\n".join(lines) + "\n")

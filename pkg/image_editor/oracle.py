@@ -10,8 +10,8 @@ A case has the props of the operator, and also:
             slots that get a render, the first is 0) and the active slot
     pixels  size and float of an image that is filled with numbers; without a size there is none.
             tiles (number, width and height each) are more tiles, and active the place of one
-    files   images of a folder, and steps: operators with their props, one after another. "remove" takes
-            the first file away
+    files   images of a folder, names when they have others there, and steps: operators with their
+            props, one after another. "remove" takes the first file away
 """
 import ctypes
 import os
@@ -144,13 +144,16 @@ def folder(case, w):
     drivers.window_override("UV")
     with tempfile.TemporaryDirectory() as home, drivers.window_override("UV"):
         home += "/"
-        for path in case["files"]:
-            shutil.copy(path, home)
+        for path, name in zip(case["files"], case.get("names") or map(os.path.basename, case["files"])):
+            shutil.copy(path, home + name)
         for name in os.listdir(home):
             os.utime(home + name, (0, 0))
         s = bpy.context.space_data
         s.image = None
         s.use_image_pin = False
+        # Saving a tiled image leaves the number of the last tile behind, and no other image is found
+        # with it. DNA_image_types.h: ImageUser has it at byte 28.
+        ctypes.c_int.from_address(s.image_user.as_pointer() + 28).value = 0
         bpy.context.scene.render.image_settings.file_format = "PNG"
         if case.get("blend"):
             bpy.ops.wm.save_as_mainfile(filepath=home + "a.blend", check_existing=False)
@@ -165,22 +168,50 @@ def folder(case, w):
                 props["filepath"] = home + props["filepath"]
                 # Without a blend file a path cannot be relative to one.
                 props["relative_path"] = False
+            if "directory" in props:
+                props["directory"] = home
+                props["files"] = [{"name": n} for n in props["files"]]
+                props["relative_path"] = False
             before = state(home)
             try:
                 getattr(bpy.ops.image, name.split(".")[1])("EXEC_DEFAULT", **props)
             except RuntimeError:
                 if not case.get("may_fail"):
                     raise
+            look()
             done = state(home) != before
         out = {"images": items.text(sorted(line for line, _ in state(home)))}
         for im in shown_images():
-            if im.has_data:
+            if im.source == "TILED":
+                # Python only sees the pixels of the first tile.
+                while True:
+                    if im.has_data:
+                        out[f"pixels {im.name} {im.tiles[0].number}"] = items.image(read(im), *im.size, 4, w)
+                    if len(im.tiles) == 1:
+                        break
+                    im.tiles.remove(im.tiles[0])
+            elif im.has_data and has_frame(im):
                 out["pixels " + im.name] = items.image(read(im), *im.size, 4, w)
         everything = [os.path.relpath(os.path.join(d, n), home) for d, _, names in os.walk(home) for n in names]
         for n in sorted(everything):
             if not n.startswith("a.blend") and os.stat(home + n).st_mtime > 0:
                 out["file " + n] = items.image_file(home + n, w)
     return {"out": out, "changed": done or bool([k for k in out if k.startswith("file ")])}
+
+
+def look():
+    """Shows the image as a window would: the frame of a sequence is worked out, and its file read."""
+    scene, s = bpy.context.scene, bpy.context.space_data
+    if s.image and s.image.source == "SEQUENCE":
+        scene.frame_set(scene.frame_current)
+        bpy.ops.image.sample_line(xstart=0, xend=1, ystart=0, yend=1)
+
+
+def has_frame(im):
+    """Whether the frame of a sequence that is on show has a file. Without one Blender shows nothing,
+    but Python still gets the last frame that was read."""
+    s = bpy.context.space_data
+    return im.source != "SEQUENCE" or s.image == im and os.path.exists(im.filepath_from_user(image_user=s.image_user))
 
 
 def shown_images():
@@ -190,10 +221,19 @@ def shown_images():
 def state(home):
     out = []
     for im in shown_images():
-        x, y = im.size
+        x, y = im.size if has_frame(im) else (0, 0)
         here = "shown" if bpy.context.space_data.image == im else ""
+        if im.source == "SEQUENCE" and not here:
+            # What a sequence holds depends on who looks at it.
+            out.append((f"{im.name} '{im.filepath.replace(home, '')}'", b""))
+            continue
         about = (f"{im.name} {word(im.source)} '{im.filepath.replace(home, '')}' {im.colorspace_settings.name} {word(im.alpha_mode)} depth {im.depth} {word(im.file_format)} "
                  f"dirty {str(im.is_dirty).lower()} packed {str(im.packed_file is not None).lower()} {x} x {y} {here}")
+        if im.source == "TILED":
+            about += f" on {im.tiles.active_index}" + "".join(f", {t.number} '{t.label}' {t.size[0]} x {t.size[1]}" for t in im.tiles) + f", {len(im.packed_files)} files"
+        if im.source == "SEQUENCE" and here:
+            u = bpy.context.space_data.image_user
+            about += f" {u.frame_duration} from {u.frame_start} offset {u.frame_offset} at {u.frame_current}"
         out.append((about, read(im).tobytes() if im.has_data else b""))
     return out
 

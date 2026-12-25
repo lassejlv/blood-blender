@@ -64,6 +64,10 @@ priv fn encode(im: core.Image, s: image_io.Saving) -> Vec<u8> fails { ops.Error 
     let c = color_tables.config() catch { e => fail .Failed("$e") }
     let (w, h) = (im.width.to_u64(), im.height.to_u64())
     let to = s.format.linear_colorspace_settings.name.clone()
+    // A tile of bytes in an image whose first tile has floats.
+    if im.floats.is_empty() && !s.as_render && to == im.colorspace_settings.name && s.format.color_depth == .Bits16 && s.format.file_format == .Png {
+        return wide_png(im, s, image_io.tags(c, s))?
+    }
     let done = provide { std.tasks.Tasks.Deterministic } {
         if im.floats.is_empty() && !s.as_render && to == im.colorspace_settings.name && s.format.color_depth == .Bits8 && !image_io.is_linear(s.format.file_format) {
             try image_io.write_bytes(pixels.raster.Bytes.from_data(w, h, 4, im.bytes.clone()), s, image_io.tags(c, s))
@@ -72,6 +76,14 @@ priv fn encode(im: core.Image, s: image_io.Saving) -> Vec<u8> fails { ops.Error 
         }
     }
     match move done { .Ok(b) => b, .Err(e) => fail .Failed("Could not write image: ${e.why}") }
+}
+
+/// Bytes as a PNG of 16 bits: each number twice, without a way through light.
+priv fn wide_png(im: core.Image, s: image_io.Saving, marks: Option<(u8, u8)>) -> Vec<u8> fails { ops.Error } {
+    let n: u64 = match s.format.color_mode { .Bw => 1, .Rgb => 3, .Rgba => 4 }
+    let w = pixels.raster.Words.new(im.width.to_u64(), im.height.to_u64(), n)
+    for i in 0..im.bytes.len() / 4 { for k in 0..n { w.data[i * n + k] = im.bytes[i * 4 + k].to_u16() * 257 } }
+    pixels.png.write(.Word(w), pixels.png.Options { compression: s.format.compression.to_u8(), ppm_x: s.ppm[0], ppm_y: s.ppm[1], colour: marks }) catch { e => fail .Failed("Could not write image: $e") }
 }
 
 /// `IMB_alpha_under_color_byte`
@@ -90,9 +102,29 @@ priv fn write_light(mut c: pixels.colour.Config, im: core.Image, s: image_io.Sav
     image_io.save(mut c, light, s)?
 }
 
-/// Keeps the pixels as a file in the document: a PNG for bytes and an OpenEXR file for floats.
-/// `BKE_image_memorypack`
+/// Keeps the pixels as files in the document, one for each tile. `BKE_image_memorypack`
 priv fn keep(mut c: ops.Context, p: core.Ptr) fails { ops.Error } {
+    if c.doc.main.images.at(p).source != .Tiled { return keep_pixels(mut c, p)? }
+    let format: core.ImageFileFormat = .Png
+    for i in 0..c.doc.main.images.at(p).tiles.len() {
+        let im = c.doc.main.images.edit(p)
+        swap_tile(mut im[0], i)
+        // The image only knows the channels of its first tile.
+        let depth = im[0].depth
+        if depth % 32 != 0 && is_seen_through(im[0]) { im[0].depth = if im[0].floats.is_empty() { 32 } else { 128 } }
+        keep_pixels(mut c, p)?
+        let im = c.doc.main.images.edit(p)
+        im[0].depth = depth
+        im[0].tiles[i].packed_file = std.mem.take(mut im[0].packed_file)
+        // The first tile speaks for the image.
+        if i == 0 { format = im[0].file_format }
+        im[0].file_format = format
+        swap_tile(mut im[0], i)
+    }
+}
+
+/// A PNG for bytes and an OpenEXR file for floats. `image_memorypack_imbuf`
+priv fn keep_pixels(mut c: ops.Context, p: core.Ptr) fails { ops.Error } {
     let s = own_format(c, c.doc.main.images.at(p))
     let im = c.doc.main.images.edit(p)
     // Floats go in as the light they are, whatever the image says of its file.
@@ -118,6 +150,8 @@ priv fn read_again(mut c: ops.Context, p: core.Ptr) fails { ops.Error } {
         im[0].depth = depth
         return
     }
+    if im.source == .Tiled { return read_tiles(mut c, p, false)? }
+    if im.source == .Sequence { return read_frame(mut c, p, uv_edit.space(c).image_user.frame_current, false)? }
     if im.source != .File || im.kind == .RenderResult { return }
     let was_packed = !im.packed_file.is_empty()
     let bytes: Vec<u8> = []
@@ -127,11 +161,7 @@ priv fn read_again(mut c: ops.Context, p: core.Ptr) fails { ops.Error } {
         if bytes.is_empty() { bytes = im[0].packed_file.clone() } else { im[0].packed_file = bytes.clone() }
     }
     if bytes.is_empty() {
-        im[0].width = 0
-        im[0].height = 0
-        im[0].bytes = []
-        im[0].floats = []
-        im[0].is_dirty = false
+        forget(mut im[0])
         return
     }
     load(mut im[0], bytes, false)?
@@ -158,17 +188,68 @@ pub enum OpenDisplayType {
 ///     let image = image_editor.open_file(mut c, "//wood.png", false)?
 pub fn open_file(mut c: ops.Context, filepath: str, reload: bool) -> core.Ptr fails { ops.Error } {
     let path = image_io.absolute(filepath, c.source.path)
-    for q in c.doc.main.images.all() {
-        let im = c.doc.main.images.at(q)
-        if im.source is .Viewer | .Generated || image_io.absolute(im.filepath, c.source.path) != path { continue }
-        if reload { read_again(mut c, q)? }
-        return q
-    }
+    if image_at(c, path) is .Some(q) { if reload { read_again(mut c, q)? }; return q }
     let im = core.Image { source: .File, filepath: path.clone() }
     let bytes = c.file(path)?.to_vec()
     load(mut im, bytes, true) catch { e => fail .Failed("Cannot read '$path': unsupported image format") }
-    let from = if (try path.rfind("/")) is .Ok(i) { i + 1 } else { 0 }
-    c.doc.main.images.add(path[from..].clone(), move im)
+    c.doc.main.images.add(path[name_at(path)..].clone(), move im)
+}
+
+/// The name of a file that was picked
+@derive(core.Rna, std.Default)
+pub struct PickedFile { name: str = "" }
+
+/// Opens the images that the picked files are, and shows the first. `image_open_exec`
+priv fn open_picked(mut c: ops.Context, p: Open) -> core.Ptr fails { ops.Error } {
+    let all = ranges(c, p)?
+    if all.is_empty() { fail .Failed("say which image to open in \"filepath\"") }
+    // Paths start at the folder of the document only when the folder came apart from the names.
+    let relative = p.relative_path && p.directory != "" && p.files.len() > 0
+    let shown = core.Ptr.NONE
+    let user = uv_edit.ImageUser {}
+    for i in 0..all.len() {
+        let r = all[i].clone()
+        let u = uv_edit.ImageUser { frame_duration: r.length, frame_offset: r.first - 1 }
+        u.frame_current = number_at(u, c.doc.active_scene().frame_current)
+        let q = if r.tiled || r.length > 1 { open_many(mut c, r, u.frame_current)? } else { open_file(mut c, r.path, i == 0)? }
+        if relative { let im = c.doc.main.images.edit(q); im[0].filepath = relative_path(im[0].filepath, c.source.path) }
+        if i > 0 { continue }
+        shown = q
+        user = u
+        if c.doc.main.images.at(q).source != .Sequence { user.frame_duration = 1; user.frame_current = 0 }
+    }
+    let s = uv_edit.space(c)
+    put(mut c, uv_edit.Space { image: shown, image_user: user, use_image_pin: true, offset: math.Vec2 { x: 0.0, y: 0.0 }, zoom: 1.0, ..s })
+    shown
+}
+
+/// A path below the folder of the document, from there.
+pub fn relative_path(path: str, source: str) -> str {
+    let folder = source[..name_at(source)].clone()
+    if folder != "" && path.starts_with(folder) { "//${path[folder.len()..]}" } else { path.clone() }
+}
+
+/// The image of a path, when there is one.
+priv fn image_at(c: ops.Context, path: str) -> Option<core.Ptr> {
+    for q in c.doc.main.images.all() {
+        let im = c.doc.main.images.at(q)
+        if !(im.source is .Viewer | .Generated) && image_io.absolute(im.filepath, c.source.path) == path { return .Some(q) }
+    }
+    .None
+}
+
+/// The image of many files: the one there is, read again, or a new one. `image_open_single`
+priv fn open_many(mut c: ops.Context, r: Range, frame: i32) -> core.Ptr fails { ops.Error } {
+    let path = image_io.absolute(r.path, c.source.path)
+    if image_at(c, path) is .Some(q) {
+        match c.doc.main.images.at(q).source { .Tiled => read_tiles(mut c, q, false)?, .Sequence => read_frame(mut c, q, frame, false)?, _ => read_again(mut c, q)? }
+        return q
+    }
+    let im = core.Image { source: if r.tiled { .Tiled } else { .Sequence }, filepath: path.clone() }
+    if r.tiled { im.tiles.push(core.ImageTile { number: r.first }) }
+    let q = c.doc.main.images.add(path[name_at(path)..].clone(), move im)
+    if r.tiled { read_tiles(mut c, q, true)? } else { read_frame(mut c, q, frame, true)? }
+    q
 }
 
 /// Open image
@@ -184,7 +265,7 @@ pub struct Open {
     /// Directory of the file
     @core.Rna(unit: "dir_path")
     directory: str = "",
-    // files: collection of OperatorFileListElement
+    files: Vec<PickedFile> = [],
     /// Collapse the region displaying the operator settings
     @core.Rna(name: "Hide Operator Properties", hidden: true)
     hide_props_region: bool = true,
@@ -244,10 +325,7 @@ pub struct Open {
 
 impl ops.Operator for Open {
     fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
-        if p.filepath == "" { fail .Failed("say which image to open in \"filepath\"") }
-        let had = open_file(mut c, p.filepath, true)?
-        let s = uv_edit.space(c)
-        put(mut c, uv_edit.Space { image: had, use_image_pin: true, offset: math.Vec2 { x: 0.0, y: 0.0 }, zoom: 1.0, ..s })
+        let _ = open_picked(mut c, p)?
         .Finished
     }
 }
@@ -333,6 +411,7 @@ impl ops.Operator for Replace {
         im[0].filepath = p.filepath.clone()
         im[0].source = .File
         im[0].kind = .Image
+        im[0].tiles = []
         read_again(mut c, at)?
         refit(mut c)
         .Finished
@@ -353,8 +432,16 @@ impl ops.Operator for Pack {
         if !im.has_changes() && im.source == .Generated { fail .Failed("Unedited generated images do not support packing") }
         if im.source is .Sequence | .Movie { fail .Failed("Movies or image sequences do not support packing") }
         if im.kind is .RenderResult | .Compositing { fail .Failed("Render Result and Viewer Nodes cannot be packed") }
-        if im.source == .Tiled { fail .Failed("Packing tiled images is not ported yet") }
-        if im.is_dirty { keep(mut c, at)?; return .Finished }
+        if im.has_changes() { keep(mut c, at)?; return .Finished }
+        if im.source == .Tiled {
+            let path = image_io.absolute(im.filepath, c.source.path)
+            let read: Vec<Vec<u8>> = []
+            for t in im.tiles { read.push(if c.file_if_there(tile_path(path, t.number))? is .Some(b) { b.to_vec() } else { [] }) }
+            for i in 0..read.len() { if read[i].is_empty() { c.warn("Unable to pack file, source path '${tile_path(path, im.tiles[i].number)}' not found") } }
+            let x = c.doc.main.images.edit(at)
+            for i in 0..read.len() { x[0].tiles[i].packed_file = std.mem.take(mut read[i]) }
+            return .Finished
+        }
         let bytes = c.file(image_io.absolute(im.filepath, c.source.path))?.to_vec()
         let im = c.doc.main.images.edit(at)
         im[0].packed_file = move bytes
@@ -392,17 +479,27 @@ impl ops.Operator for Unpack {
     fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
         let at = uv_edit.space(c).image
         if p.id != "" { for q in c.doc.main.images.all() { if c.doc.main.images.id(q).name == p.id { at = q } } }
-        if !c.doc.main.images.has(at) || c.doc.main.images.at(at).packed_file.is_empty() { return .Cancelled }
+        if !c.doc.main.images.has(at) || !is_packed(c.doc.main.images.at(at)) { return .Cancelled }
         let im = c.doc.main.images.at(at).to_owned()
+        if im.source == .Tiled {
+            // From the last tile to the first, whose place the image has in the end.
+            let name = c.doc.main.images.id(at).name.clone()
+            let to = ""
+            for i in 0..im.tiles.len() {
+                let t = im.tiles[im.tiles.len() - 1 - i]
+                if t.packed_file.is_empty() { continue }
+                let own = tile_path(im.filepath, t.number)
+                if im.filepath == "" { own = "//$name.${t.number}${image_io.extension(core.ImageFormatSettings { file_format: format_of(t.packed_file) })}" }
+                to = unpack(mut c, own, t.packed_file, p.method)?
+            }
+            let x = c.doc.main.images.edit(at)
+            for i in 0..im.tiles.len() { x[0].tiles[i].packed_file = [] }
+            if p.method != .Remove { x[0].filepath = with_token(to) }
+            return .Finished
+        }
         let from = if (try im.filepath.rfind("/")) is .Ok(i) { i + 1 } else { 0 }
         let name = if im.filepath == "" { "${c.doc.main.images.id(at).name}${image_io.extension(core.ImageFormatSettings { file_format: format_of(im.packed_file) })}" } else { im.filepath[from..].clone() }
-        let local = "//textures/$name"
-        let own = if im.filepath == "" { "//$name" } else { im.filepath.clone() }
-        let (to, look) = match p.method { .UseLocal => (local, true), .WriteLocal => (local, false), .UseOriginal => (own, true), .WriteOriginal => (own, false), .Remove => ("", false) }
-        if p.method != .Remove {
-            let path = image_io.absolute(to, c.source.path)
-            if !look || c.file_if_there(path)? is .None { c.files.writes.push(ops.File { path, bytes: im.packed_file.clone(), folder: true }) }
-        }
+        let to = unpack(mut c, if im.filepath == "" { "//$name" } else { im.filepath }, im.packed_file, p.method)?
         let x = c.doc.main.images.edit(at)
         x[0].packed_file = []
         if p.method != .Remove { x[0].filepath = to }
@@ -410,8 +507,45 @@ impl ops.Operator for Unpack {
     }
 }
 
-/// Writes an image and makes the file its own. `image_save_single` and `image_save_post`
-priv fn save_to(mut c: ops.Context, at: core.Ptr, path: str, move s: image_io.Saving, copy: bool) fails { ops.Error } {
+/// Writes a file that the document kept and answers with its path. `BKE_packedfile_unpack`
+priv fn unpack(mut c: ops.Context, own: str, bytes: [u8], how: UnpackMethod) -> str fails { ops.Error } {
+    let local = "//textures/${own[name_at(own)..]}"
+    let (to, look) = match how { .UseLocal => (local, true), .WriteLocal => (local, false), .UseOriginal => (own.clone(), true), .WriteOriginal => (own.clone(), false), .Remove => return "" }
+    let path = image_io.absolute(to, c.source.path)
+    if !look || c.file_if_there(path)? is .None { c.files.writes.push(ops.File { path, bytes: bytes.to_vec(), folder: true }) }
+    to
+}
+
+/// Writes an image, or each of its tiles, and makes the file its own. `rename` for a new path.
+/// `BKE_image_save`
+priv fn save_to(mut c: ops.Context, at: core.Ptr, path: str, move s: image_io.Saving, copy: bool, rename: bool) fails { ops.Error } {
+    if c.doc.main.images.at(at).source != .Tiled { return save_one(mut c, at, path, move s, copy, rename)? }
+    if !has_token(path) { fail .Failed("When saving a tiled image, the path '$path' must contain a valid UDIM marker") }
+    let old = c.doc.main.images.at(at).filepath.clone()
+    for i in 0..c.doc.main.images.at(at).tiles.len() {
+        let im = c.doc.main.images.edit(at)
+        swap_tile(mut im[0], i)
+        save_one(mut c, at, tile_path(path, im[0].tiles[i].number), s.clone(), copy, false)?
+        let im = c.doc.main.images.edit(at)
+        swap_tile(mut im[0], i)
+    }
+    let im = c.doc.main.images.edit(at)
+    im[0].filepath = if rename { path.clone() } else { old }
+}
+
+/// The settings that an image is written with, or the first tile of it. `BKE_image_save_options_init`
+priv fn write_format(mut c: ops.Context, at: core.Ptr) -> image_io.Saving {
+    if c.doc.main.images.at(at).source != .Tiled { return own_format(c, c.doc.main.images.at(at)) }
+    let im = c.doc.main.images.edit(at)
+    swap_tile(mut im[0], 0)
+    let s = own_format(c, c.doc.main.images.at(at))
+    let im = c.doc.main.images.edit(at)
+    swap_tile(mut im[0], 0)
+    s
+}
+
+/// `image_save_single` and `image_save_post`
+priv fn save_one(mut c: ops.Context, at: core.Ptr, path: str, move s: image_io.Saving, copy: bool, rename: bool) fails { ops.Error } {
     let im = c.doc.main.images.edit(at)
     let bytes: Vec<u8> = []
     // A copy only finds out whether the pixels have alpha. The file has the channels asked for.
@@ -424,9 +558,9 @@ priv fn save_to(mut c: ops.Context, at: core.Ptr, path: str, move s: image_io.Sa
     c.write_file(image_io.absolute(path, c.source.path), bytes.clone())
     if copy { return }
     let im = c.doc.main.images.edit(at)
-    im[0].filepath = path.clone()
+    if rename { im[0].filepath = path.clone() }
     im[0].is_dirty = false
-    im[0].source = .File
+    if im[0].source is .Generated | .Viewer { im[0].source = .File }
     im[0].kind = .Image
     let baked = s.as_render && !image_io.is_linear(s.format.file_format)
     let space = s.format.linear_colorspace_settings.name.clone()
@@ -453,15 +587,15 @@ impl ops.Operator for Save {
     fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
         let at = uv_edit.space(c).image
         let im = c.doc.main.images.at(at).to_owned()
-        if im.source == .Tiled { fail .Failed("Saving tiled images is not ported yet") }
-        if !im.packed_file.is_empty() {
+        if is_packed(im) {
             keep(mut c, at)?
             c.info("Packed to memory image \"${im.filepath}\"")
             return .Finished
         }
         if im.filepath == "" { fail .Failed("the image has no file yet: say which one with image.save_as") }
-        save_to(mut c, at, im.filepath, own_format(c, im), false)?
-        c.info("Saved image \"${im.filepath}\"")
+        let path = if im.source == .Sequence { image_io.sequence_path(im.filepath, uv_edit.space(c).image_user.frame_current) } else { im.filepath.clone() }
+        save_to(mut c, at, path, write_format(mut c, at), false, false)?
+        c.info("Saved image \"$path\"")
         .Finished
     }
 }
@@ -532,13 +666,15 @@ impl ops.Operator for SaveAs {
     fn op_poll(c: ops.Context) -> Option<str> { poll_pixels(c) }
     fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
         let at = uv_edit.space(c).image
-        let im = c.doc.main.images.at(at).to_owned()
-        if im.source == .Tiled { fail .Failed("Saving tiled images is not ported yet") }
         if p.filepath == "" { fail .Failed("say where to save the image in \"filepath\"") }
-        let s = own_format(c, im)
+        let s = write_format(mut c, at)
         s.as_render = p.save_as_render
-        save_to(mut c, at, p.filepath, s, p.copy)?
-        if !p.copy { let x = c.doc.main.images.edit(at); x[0].packed_file = [] }
+        save_to(mut c, at, p.filepath, s, p.copy, true)?
+        if !p.copy {
+            let x = c.doc.main.images.edit(at)
+            x[0].packed_file = []
+            for i in 0..x[0].tiles.len() { x[0].tiles[i].packed_file = [] }
+        }
         .Finished
     }
 }
@@ -554,8 +690,8 @@ impl ops.Operator for SaveAllModified {
     fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
         for at in changed_images(c) {
             let im = c.doc.main.images.at(at).to_owned()
-            if im.source == .Generated || !im.packed_file.is_empty() { keep(mut c, at)? }
-            else if im.filepath.contains("/") { save_to(mut c, at, im.filepath, own_format(c, im), false)? }
+            if im.source == .Generated || is_packed(im) || im.source == .Tiled && im.filepath == "" { keep(mut c, at)? }
+            else if im.filepath.contains("/") { save_to(mut c, at, im.filepath, write_format(mut c, at), false, false)? }
         }
         .Finished
     }
@@ -566,7 +702,7 @@ priv fn changed_images(c: ops.Context) -> Vec<core.Ptr> {
     let out: Vec<core.Ptr> = []
     for p in c.doc.main.images.all() {
         let im = c.doc.main.images.at(p)
-        if im.is_dirty && im.source is .File | .Generated && !(im.kind is .RenderResult | .Compositing) { out.push(p) }
+        if im.has_changes() && im.source is .File | .Generated | .Tiled && !(im.kind is .RenderResult | .Compositing) { out.push(p) }
     }
     out
 }
