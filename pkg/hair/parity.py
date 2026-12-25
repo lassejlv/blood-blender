@@ -436,6 +436,10 @@ for keys in (["LEFT_CTRL"], ["LEFT_ALT"], ["LEFT_SHIFT"]):
     PENS.append({"objects": [one("arcs", 4)], "view": "deep", "stroke": pull(on("arcs", 4, "deep"), (12, 5), (40, 30)), "props": PEN, "keys": keys})
 by_mouse("pen", PENS, area="curves", mode="EDIT")
 CHECKS[-1]["case"]["forget_unused"] = True
+# From edit to sculpt mode Blender forgets the other objects in edit mode. The port takes them out.
+for name, mode, others in (("EDIT_CURVES", "EDIT", ("OBJECT", "SCULPT_CURVES")), ("SCULPT_CURVES", "SCULPT_CURVES", ("OBJECT", "EDIT"))):
+    CHECKS.append({"name": name, "feature": "mode." + name, "driver": "./oracle.py:run", "tolerance": {"abs": 2e-6, "rel": 2e-6}, "case": {"shapes": "./shapes.json", "run": "object.mode_set"},
+                   "cases": [{"objects": o, "mode": was, "props": {"mode": mode}} for was in others for o in POINTS + CURVES[:1] + NONE + (TWO if was == "OBJECT" else [])]})
 merged = {}
 for c in CHECKS:
     key = json.dumps({k: v for k, v in c.items() if k != "cases"})
