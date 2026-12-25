@@ -34,7 +34,7 @@ def shake(x, table):
                 setattr(x, id, [value() for _ in range(p.array_length)] if p.is_array and p.array_dimensions[1] == 0 else value())
             elif p.type == "ENUM" and not p.is_enum_flag:
                 setattr(x, id, rnd.choice([i.identifier for i in p.enum_items if i.identifier != getattr(x, id)]))
-        except (TypeError, AttributeError, ValueError):
+        except (TypeError, AttributeError, ValueError, IndexError):
             pass
 
 
@@ -98,6 +98,8 @@ shake(scene.cursor, "CURSOR")
 for i, m in enumerate(("Start", "End")):
     scene.timeline_markers.new(m, frame=7 * i + 3).camera = D.objects["Camera"] if i else None
 shake(C.view_layer, "VIEW_LAYER")
+shake(scene.eevee, "SCENE_EEVEE")
+shake(scene.eevee.ray_tracing_options, "RAYTRACE_EEVEE")
 C.view_layer.layer_collection.children["Kids"].hide_viewport = True
 C.view_layer.layer_collection.children["Kids"].children["Deep"].holdout = True
 other = scene.view_layers.new("Other")
