@@ -263,6 +263,59 @@ CHECKS[-1]["cases"] = [rooted(k, stroke=LOW, brush={**STROKES[k].get("brush", {}
 for name in ("COMB", "PINCH"):
     brush(name)
     CHECKS[-1]["cases"] = [rooted(k, HIT, stroke=DOWN, brush={**STROKES[k].get("brush", {}), "size": 200}) for k in (0, 1, 2, 7)]
+
+
+def twister(n):
+    """The first number of std::mt19937 that starts with n."""
+    x = [n]
+    for i in range(1, 398):
+        x.append((1812433253 * (x[-1] ^ x[-1] >> 30) + i) & 0xffffffff)
+    y = x[0] & 0x80000000 | x[1] & 0x7fffffff
+    z = x[397] ^ y >> 1 ^ (0x9908b0df if y & 1 else 0)
+    z ^= z >> 11
+    z ^= z << 7 & 0x9d2c5680
+    z ^= z << 15 & 0xefc60000
+    return z ^ z >> 18
+
+
+assert twister(5489) == 3499211612
+
+
+def growing(k, random, settings, **more):
+    c = rooted(k, **more)
+    return {**c, "brush": {**c.get("brush", {}), "settings": settings}, "random": random, "seed": twister(random)}
+
+
+def one_triangle(c, size):
+    """The ground is a single triangle: with more, Blender visits them in the order of a search tree."""
+    m = {**c["meshes"][0], "verts": [[-size, -size, 0.05], [size, -size, 0], [0, size, 0.1]], "faces": [[0, 1, 2]], "uv": [[0.1, 0.1], [0.9, 0.2], [0.4, 0.9]]}
+    return {**c, "meshes": [m]}
+
+
+ALIKE = {"use_length_interpolate": True, "use_radius_interpolate": True, "use_shape_interpolate": True, "use_point_count_interpolate": True}
+SPOTS = drag((-60, -150), (30, -130), (120, -160))
+CIRCLE = {"falloff_shape": "PROJECTED", "size": 240}
+RES = {"resolution": ["CURVE", "INT", [3 + i % 9 for i in range(25)]]}
+brush("ADD", [])
+CHECKS[-1]["cases"] = [growing(k, 1, {}, stroke=SPOTS) for k in (0, 1, 3, 7)] + [growing(k, 1, ALIKE, stroke=SPOTS) for k in (0, 1, 3, 5, 6)] + [
+    growing(0, 2, {"add_amount": 12, "curve_radius": 0.03, "points_per_curve": 5}, stroke=SPOTS, brush=CIRCLE),
+    growing(1, 3, {**ALIKE, "add_amount": 20}, stroke=SPOTS, brush={**CIRCLE, "use_frontface": True}),
+    growing(7, 4, {"add_amount": 7, "curve_length": 1.5}, stroke=SPOTS, brush=CIRCLE),
+    growing(0, 5, {"use_shape_interpolate": True, "add_amount": 9}, stroke=SPOTS, brush=CIRCLE, objects=[plain("lawn", attributes=RES)]),
+    one_triangle(growing(0, 6, {"add_amount": 15}, stroke=SPOTS, brush={"size": 200}), 3),
+    one_triangle(growing(1, 7, {"add_amount": 15}, stroke=SPOTS, brush={"size": 500}), 0.9),
+    one_triangle(growing(7, 8, {**ALIKE, "add_amount": 6}, stroke=SPOTS, brush={"size": 160, "use_frontface": True}), 3)]
+brush("DENSITY", [])
+WIDE = {**CIRCLE, "strength": 0.8}
+CHECKS[-1]["cases"] = [growing(k, 10 + k, {**ALIKE, "minimum_distance": 0.12}, stroke=SPOTS, brush=WIDE) for k in (0, 1, 3, 5, 6, 7)] + [
+    growing(1, 20, {"density_mode": "ADD", "minimum_distance": 0.05, "density_add_attempts": 40}, stroke=SPOTS, brush=WIDE),
+    growing(1, 21, {"density_mode": "REMOVE", "minimum_distance": 0.6}, stroke=SPOTS, brush=WIDE),
+    growing(0, 22, {"density_mode": "REMOVE", "minimum_distance": 0.5}, stroke=SPOTS, brush={"size": 300}),
+    growing(7, 23, {"density_mode": "REMOVE", "minimum_distance": 0.6}, stroke=SPOTS, brush={"size": 260, "strength": 0.7}),
+    growing(1, 24, {"minimum_distance": 0.7}, stroke=SPOTS, brush={"size": 400}),
+    growing(1, 25, {"density_mode": "ADD", "minimum_distance": 0.6}, stroke=SPOTS, brush={"size": 300}, toggle="INVERT"),
+    one_triangle(growing(0, 26, {"density_mode": "ADD", "minimum_distance": 0.1}, stroke=SPOTS, brush={"size": 240}), 3),
+    one_triangle(growing(1, 27, {**ALIKE, "minimum_distance": 0.15}, stroke=SPOTS, brush={"size": 300, "strength": 0.6}), 3)]
 merged = {}
 for c in CHECKS:
     key = json.dumps({k: v for k, v in c.items() if k != "cases"})
