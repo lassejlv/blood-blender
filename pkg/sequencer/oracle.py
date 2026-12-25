@@ -10,6 +10,8 @@ A case lists strips and what is done to them; checks.blood builds the same from 
     frames  the frames to render,
     read    "strips" for where the strips lie and what is set on them, "media" for their files and curves,
             "scene" for the scene around them,
+    scenes  [name, first frame, last frame] of scenes beside this one,
+    written what an operator writes to "@/out" is read back,
     with    files that come along; "@/" in the properties of an operator is their folder.
 
 No case sets the speed of several selected retiming keys: Blender walks them in the order of their addresses and
@@ -66,6 +68,9 @@ def make(case):
     for frame in case.get("markers", []):
         scene.timeline_markers.new("M", frame=frame)
     put(scene, case.get("scene", {}))
+    for name, first, last in case.get("scenes", []):
+        other = bpy.data.scenes.new(name)
+        other.frame_start, other.frame_end = first, last
     editor = scene.sequence_editor_create()
     editor.show_missing_media = False
     # Its cache puts a picture under the next frame's number, when a speed strip asks for a part of a frame.
@@ -87,8 +92,7 @@ def make(case):
         elif kind == "META":
             x = owner.new_meta(name, *at)
         elif kind == "SCENE":
-            other = bpy.data.scenes.new(s["scene"]["name"])
-            x = owner.new_scene(name, other, *at)
+            x = owner.new_scene(name, bpy.data.scenes[s["scene"]], *at)
         else:
             x = owner.new_effect(name, kind, at[0], at[1], length=s.get("length", 25), **dict(zip(("input1", "input2"), inputs)))
         made[name] = x
@@ -227,13 +231,16 @@ def timeline(case, w):
     for op in steps:
         with editing((op + [{}, {}])[2].get("view", "SEQUENCER")):
             name = op[0].split(".")
-            folder = os.path.dirname(os.path.abspath(case["with"][0])) + "/" if case.get("with") else ""
+            folder = w.folder + "/" if case.get("written") else os.path.dirname(os.path.abspath(case["with"][0])) + "/" if case.get("with") else ""
             done = getattr(getattr(bpy.ops, name[0]), name[1])(**placed((op + [{}])[1], folder))
             if "FINISHED" not in done:
                 raise RuntimeError("%s: %s" % (op[0], done))
     editor = scene.sequence_editor
     if "strips" in case.get("read", []):
         out.update(told_strips(editor, scene, w))
+    if case.get("written"):
+        with open(os.path.join(w.folder, case["written"])) as f:
+            out["file"] = items.text(f.read().split("\n"))
     if "media" in case.get("read", []):
         out.update(told_media(editor, scene, w))
     if "scene" in case.get("read", []):
