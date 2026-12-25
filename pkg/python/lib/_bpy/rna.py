@@ -583,7 +583,7 @@ def alive(obj):
     if obj._data is None and obj._id:
         if not call("doc.has", obj._id):
             raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__)
-        if obj._path and "[" in obj._path and ".at[" not in obj._path and obj._path.partition("[")[0].partition(".")[0] not in VIRTUAL:
+        if obj._path and "[" in obj._path and ".at[" not in obj._path and not obj._path.startswith('animation_data.drivers["') and obj._path.partition("[")[0].partition(".")[0] not in VIRTUAL:
             try:
                 call("doc.len", obj._id, obj._path)
             except (AttributeError, IndexError):

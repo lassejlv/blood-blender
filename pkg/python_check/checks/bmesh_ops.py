@@ -183,9 +183,14 @@ b = cube(); do("remove_doubles", b, verts=b.verts, dist=.001)
 """,
     "circularize": """
 b = grid(5, 5); do("circularize", b, geom=around(b, 5, 6, 9, 10), factor=1, custom_radius=0, fit_method=0, flatten=1, regular=True)
+b = grid(5, 5, bump=.9); do("circularize", b, geom=around(b, 5, 6, 9, 10), factor=.6, fit_method=1, flatten=.3, angle=.4, lock_y=True)
+b = tube(8, 4); do("circularize", b, geom=row(b, *range(8, 16)), factor=1, custom_radius=2, flatten=1)
 """,
     "flatten": """
 b = grid(5, 5); do("flatten", b, geom=around(b, 5, 6, 9, 10), factor=1, method=0)
+b = grid(5, 5, bump=.9); do("flatten", b, geom=around(b, 5, 6, 9, 10), factor=.7, method=1, lock_x=True)
+b = grid(5, 5, bump=.9); do("flatten", b, geom=around(b, 5, 6, 9, 10), factor=1, method=2, view_normal=(0, .6, .8))
+b = cube(); do("flatten", b, geom=b.edges[:5], factor=1, method=0)
 """,
     "collapse": """
 b = grid(); do("collapse", b, edges=some(b.edges, 5, 6, 20), uvs=True)
@@ -278,6 +283,9 @@ b = cube(); do("transform", b, verts=b.verts)
 """,
     "fit_edge_loops_to_annotation": """
 b = cube(); do("fit_edge_loops_to_annotation", b, geom=b.edges[:3], strokes=3)
+b = tube(8, 4); do("fit_edge_loops_to_annotation", b, geom=row(b, *range(8, 15)), factor=.8, method='SPREAD')
+b = grid(6, 4, bump=.9); do("fit_edge_loops_to_annotation", b, geom=row(b, *range(6, 12)), factor=1, method='SPREAD_EVENLY', lock_x=True)
+b = grid(6, 4, bump=.9); do("fit_edge_loops_to_annotation", b, geom=row(b, *range(6, 12)), factor=1, method='PROJECT')
 """,
     "object_load_bmesh": """
 import bpy; m = bpy.data.meshes.new("m"); o = bpy.data.objects.new("o", m); b = cube(); O.object_load_bmesh(b, scene=bpy.context.scene, object=o); len(m.vertices), [tuple(e.vertices) for e in m.edges], [tuple(p.vertices) for p in m.polygons], [tuple(v.co) for v in m.vertices]

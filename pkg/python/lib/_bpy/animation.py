@@ -1073,3 +1073,7 @@ def remove_marker(self, marker):
 @function("TimelineMarkers.clear")
 def clear_markers(self):
     call("doc.set_raw", self._obj._id, self._path(), [])
+
+
+# The document keeps the modifiers of curves, but scripts cannot reach them yet.
+sources["FCurve.modifiers"] = CollectionSource(lambda f: 0, lambda f, i: None)
