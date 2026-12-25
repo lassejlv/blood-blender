@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/source/blender/io/usd/intern: usd_reader_material.cc, and compute_bound_material of
+// usd_reader_mesh.cc with the parts of the USD library that it stands on.
+
+namespace formats.usd
+
+/// The other end of a connection.
+struct Plug { prim: u64, name: str, output: bool }
+
+/// How a value has to change on its way from a texture.
+@derive(Copy)
+struct Way { color: bool = false, inverted: bool = false, threshold: f32 = 0.0 }
+
+/// `NodePlacementContext`, and the nodes so far.
+struct Net { g: formats.Graph = formats.Graph {}, made: std.Map<str, u32> = std.Map.new(), x: f32 = 0.0, y: f32 = 0.0, used: Vec<f32> = [] }
+
+fn Net.add(mut n: Net, kind: str, column: u64) -> u32 {
+    while n.used.len() <= column { n.used.push(0.0) }
+    let (x, y) = (n.x - column.to_f32() * 300.0, n.y - n.used[column])
+    n.used[column] += 310.0
+    n.put(kind, x, y)
+}
+fn Net.put(mut n: Net, kind: str, x: f32, y: f32) -> u32 {
+    n.g.nodes.push(formats.GraphNode { kind: kind.clone(), x, y })
+    (n.g.nodes.len() - 1).to_u32()
+}
+fn Net.link(mut n: Net, from: u32, output: str, to: u32, input: str) {
+    n.g.links.retain { l => l.to != to || l.input != input }
+    n.g.links.push(formats.GraphLink { from, output: output.clone(), to, input: input.clone() })
+}
+fn Net.set(mut n: Net, node: u32, input: str, v: Vec<f32>) {
+    let i = node.to_u64()
+    n.g.nodes[i].values.retain { x => x.0 != input }
+    n.g.nodes[i].values.push((input.clone(), move v))
+}
+fn Net.option(mut n: Net, node: u32, name: str, v: str) { n.g.nodes[node.to_u64()].options.push((name.clone(), v.clone())) }
+
+/// What an input or output is connected to, when that is there.
+fn Load.plug(l: Load, prim: u64, name: str) -> Option<Plug> {
+    for t in l.s.targets(prim, name, "connectionPaths") {
+        let .Some(p) = l.s.find(parent_path(t)) else { continue }
+        let own = name_of(t)
+        if own.starts_with("inputs:") { return .Some(Plug { prim: p, name: own[7..].clone(), output: false }) }
+        if own.starts_with("outputs:") { return .Some(Plug { prim: p, name: own[8..].clone(), output: true }) }
+    }
+    .None
+}
+
+/// `UsdShadeUtils::GetValueProducingAttributes`: through the inputs and outputs of groups to a value or to
+/// the output of a shader.
+fn Load.producer(l: Load, prim: u64, name: str) -> Option<Plug> {
+    let (at, own) = (prim, name.clone())
+    for _ in 0..64u64 {
+        let .Some(p) = l.plug(at, own) else {
+            if l.s.attribute(at, own) is .None { return .None }
+            return .Some(Plug { prim: at, name: own.clone(), output: own.starts_with("outputs:") })
+        }
+        let group = l.s.prims[p.prim].kind is "Material" | "NodeGraph"
+        if p.output && !group { return .Some(Plug { prim: p.prim, name: "outputs:${p.name}", output: true }) }
+        at = p.prim
+        own = if p.output { "outputs:${p.name}" } else { "inputs:${p.name}" }
+    }
+    .None
+}
+
+/// A value that does not change over time.
+fn Load.still(l: Load, prim: u64, name: str) -> Option<Value> {
+    let .Some(f) = l.s.attribute(prim, name) else { return .None }
+    if f.timed { return .None }
+    if l.s.at(f, 0.0) is .Some(v) { .Some(v.clone()) } else { .None }
+}
+fn Load.still_floats(l: Load, prim: u64, name: str) -> Vec<f32> { if l.still(prim, name) is .Some(v) { v.floats() ?? [] } else { [] } }
+
+/// The input of a shader, or the one it is connected to.
+fn Load.input(l: Load, prim: u64, name: str) -> (u64, str) {
+    if l.plug(prim, "inputs:$name") is .Some(p) { if l.s.has_property(p.prim, "inputs:${p.name}") { return (p.prim, "inputs:${p.name}") } }
+    (prim, "inputs:$name")
+}
+
+/// The shader behind an output of a material.
+fn Load.source(l: Load, material: u64, output: str) -> Option<u64> {
+    let .Some(p) = l.producer(material, "outputs:$output") else { return .None }
+    if p.output && l.s.prims[p.prim].kind == "Shader" { .Some(p.prim) } else { .None }
+}
+
+/// `UsdShadeMaterialBindingAPI::ComputeBoundMaterial`. Bindings by collection are left out.
+fn Load.bound_material(l: Load, prim: u64) -> Option<u64> {
+    let purposes: Vec<str> = match l.o.purpose { .All => [""], .Preview => ["preview", ""], .Full => ["full", "", "preview"] }
+    for purpose in purposes {
+        let rel = if purpose.is_empty() { "material:binding" } else { "material:binding:$purpose" }
+        let found: Option<u64> = .None
+        let at: Option<u64> = .Some(prim)
+        while at is .Some(i) {
+            let list = l.s.targets(i, rel, "targetPaths")
+            if !list.is_empty() {
+                let strong = if l.s.property_field(i, rel, "bindMaterialAs") is .Some(v) { (v.word() ?? "") == "strongerThanDescendants" } else { false }
+                if found is .None || strong { if l.s.find(list[0]) is .Some(m) { if l.s.prims[m].kind == "Material" { found = .Some(m) } } }
+            }
+            at = if l.s.prims[i].parent is .Some(p) { .Some(p.to_u64()) } else { .None }
+        }
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+/// `USDMaterialReader::add_material`
+fn Load.material(mut l: Load, prim: u64) -> Option<u32> {
+    let path = l.s.prims[prim].path.clone()
+    if l.materials.lookup(path) is .Some(i) { return .Some(i) }
+    let m = formats.Material { name: l.claim("Material", l.s.prims[prim].name.clone()), roughness: 0.4, props: l.props_of(prim) }
+    if l.source(prim, "surface") is .Some(shader) {
+        if l.s.word(shader, "info:id", 0.0, "") == "UsdPreviewSurface" {
+            l.viewport(mut m, shader)
+            if l.o.preview_surface { m.graph = .Some(l.network(prim, shader)) }
+        }
+    }
+    let i = l.out.materials.len().to_u32()
+    l.out.materials.push(move m)
+    l.materials.insert(path, i)
+    .Some(i)
+}
+
+/// `set_viewport_material_props`
+fn Load.viewport(l: Load, mut m: formats.Material, shader: u64) {
+    if l.producer(shader, "inputs:diffuseColor") is .Some(p) {
+        let v = l.still_floats(p.prim, p.name)
+        if v.len() == 3 { let c = l.linear(p, v); m.base_color = math.Vec3.new(c[0], c[1], c[2]) }
+    }
+    if l.producer(shader, "inputs:metallic") is .Some(p) { let v = l.still_floats(p.prim, p.name); if v.len() == 1 { m.metallic = v[0] } }
+    if l.producer(shader, "inputs:roughness") is .Some(p) { let v = l.still_floats(p.prim, p.name); if v.len() == 1 { m.roughness = v[0] } }
+}
+
+fn Load.linear(l: Load, p: Plug, v: Vec<f32>) -> Vec<f32> {
+    if l.s.color_space(p.prim, p.name) != Space.Srgb { return v.clone() }
+    [formats.srgb_to_linear(x) for x in v]
+}
+
+/// `import_usd_preview_nodes`
+fn Load.network(mut l: Load, material: u64, shader: u64) -> formats.Graph {
+    let n = Net { y: 300.0 }
+    let bsdf = n.put("ShaderNodeBsdfPrincipled", 0.0, 300.0)
+    let output = n.put("ShaderNodeOutputMaterial", 300.0, 300.0)
+    n.link(bsdf, "BSDF", output, "Surface")
+    let _ = l.feed(mut n, shader, "diffuseColor", bsdf, "Base Color", 0, Way { color: true })
+    let glows = l.feed(mut n, shader, "emissiveColor", bsdf, "Emission Color", 0, Way { color: true })
+    n.set(bsdf, "Emission Strength", [if glows { 1.0 } else { 0.0 }])
+    for (name, socket) in [("specularColor", "Specular Tint"), ("metallic", "Metallic"), ("roughness", "Roughness"), ("clearcoat", "Coat Weight"), ("clearcoatRoughness", "Coat Roughness")] {
+        let _ = l.feed(mut n, shader, name, bsdf, socket, 0, Way {})
+    }
+    if l.s.has_property(shader, "inputs:opacity") {
+        let by_alpha = if l.plug(shader, "inputs:opacity") is .Some(p) { p.name == "a" } else { false }
+        let threshold: f32 = if l.still(shader, "inputs:opacityThreshold") is .Some(v) { (v.number() ?? 0.0).to_f32() } else { 0.0 }
+        if threshold == 0.0 && !by_alpha { let _ = l.feed(mut n, shader, "opacity", bsdf, "Transmission Weight", 0, Way { inverted: true }) }
+        else { let _ = l.feed(mut n, shader, "opacity", bsdf, "Alpha", 0, Way { threshold }) }
+    }
+    let _ = l.feed(mut n, shader, "ior", bsdf, "IOR", 0, Way {})
+    let _ = l.feed(mut n, shader, "normal", bsdf, "Normal", 0, Way {})
+
+    if l.source(material, "displacement") is .Some(d) && l.s.has_property(d, "inputs:displacement") {
+        n.x = 0.0
+        n.y = -100.0
+        n.used.clear()
+        let node = n.put("ShaderNodeDisplacement", 0.0, -100.0)
+        let _ = l.feed(mut n, d, "displacement", node, "Height", 0, Way {})
+        if l.plug(d, "inputs:displacement") is .None {
+            // A constant one, seen from the middle.
+            let height = [x.1[0] for x in n.g.nodes[node.to_u64()].values if x.0 == "Height"]
+            n.set(node, "Height", [(if height.is_empty() { 0.0 } else { height[0] }) + 0.5])
+            n.set(node, "Midlevel", [0.5])
+            n.set(node, "Scale", [1.0])
+        }
+        n.link(node, "Displacement", output, "Displacement")
+        n.g.displaced = true
+    }
+    if l.o.blend && l.s.has_property(shader, "inputs:opacity") {
+        n.g.blended = l.plug(shader, "inputs:opacity") is .Some(_) || (if l.still(shader, "inputs:opacity") is .Some(v) { (v.number() ?? 1.0) < 1.0 } else { false })
+    }
+    let Net { g, .. } = move n
+    g
+}
+
+/// `set_node_input`: the value of an input, or the nodes behind it. Says whether there was something.
+fn Load.feed(mut l: Load, mut n: Net, shader: u64, input: str, node: u32, socket: str, column: u64, way: Way) -> bool {
+    let name = "inputs:$input"
+    if !l.s.has_property(shader, name) { return false }
+    if l.plug(shader, name) is .Some(p) { if p.output { return l.follow(mut n, p, node, socket, column, way) } }
+    let .Some(p) = l.producer(shader, name) else { return false }
+    let v = l.still_floats(p.prim, p.name)
+    if v.is_empty() { return false }
+    match socket {
+        "Base Color" | "Emission Color" | "Specular Tint" => {
+            if v.len() != 3 { return false }
+            let c = l.linear(p, v)
+            c.push(1.0)
+            n.set(node, socket, c)
+        },
+        "Normal" | "Vector" => {
+            if v.len() != 3 && v.len() != 2 { return false }
+            if v.len() == 2 { v.push(0.0) }
+            n.set(node, socket, v)
+        },
+        _ => {
+            if v.len() == 1 { n.set(node, socket, [if way.inverted { 1.0 - v[0] } else { v[0] }]) }
+            else if v.len() == 3 { n.set(node, socket, [(v[0] + v[1] + v[2]) / 3.0]) } else { return false }
+        },
+    }
+    true
+}
+
+/// Scale and bias of a texture.
+fn Load.scale_bias(l: Load, shader: u64) -> (Vec<f32>, Vec<f32>) {
+    let (scale, bias) = (l.still_floats(shader, "inputs:scale"), l.still_floats(shader, "inputs:bias"))
+    if scale.len() != 4 { scale = [1.0, 1.0, 1.0, 1.0] }
+    if bias.len() != 4 { bias = [0.0, 0.0, 0.0, 0.0] }
+    (scale, bias)
+}
+
+/// `follow_connection`
+fn Load.follow(mut l: Load, mut n: Net, from: Plug, node: u32, socket: str, column: u64, way: Way) -> bool {
+    let shader = from.prim
+    if l.s.prims[shader].kind == "NodeGraph" {
+        let .Some(p) = l.producer(shader, "outputs:${from.name}") else { return false }
+        if !p.output { return false }
+        shader = p.prim
+    }
+    if l.s.prims[shader].kind != "Shader" { return false }
+    let id = l.s.word(shader, "info:id", 0.0, "")
+    if id.is_empty() { return false }
+    let path = l.s.prims[shader].path.clone()
+    if id == "UsdUVTexture" {
+        let shift: u64 = 1
+        let bumpy = socket == "Normal"
+        let normal: Option<u32> = .None
+        if bumpy { normal = .Some(n.add("ShaderNodeNormalMap", column + shift)); shift += 1 }
+        let part = match from.name { "r" => "Red", "g" => "Green", "b" => "Blue", _ => "" }
+        let split: Option<u32> = .None
+        if !part.is_empty() {
+            let key = "$path:separate_color"
+            let made = n.made.lookup(key) ?? n.add("ShaderNodeSeparateColor", column + shift)
+            n.made.insert(key, made)
+            split = .Some(made)
+            shift += 1
+        }
+        let (scale, bias) = l.scale_bias(shader)
+        let moved: Option<u32> = .None
+        if socket == "Height" {
+            let size = (scale[0] + scale[1] + scale[2]) / 3.0
+            n.set(node, "Midlevel", [-1.0 * ((bias[0] + bias[1] + bias[2]) / 3.0 / size)])
+            n.set(node, "Scale", [size])
+        } else {
+            let plain = scale.all({ x => x == 1.0 }) && bias.all({ x => x == 0.0 })
+            let usual = bumpy && scale[..3].all({ x => x == 2.0 }) && bias[..3].all({ x => x == -1.0 })
+            if !plain && !usual {
+                let at = if bumpy { column + shift + 1 } else { column + shift }
+                let key = "$path:scale_bias"
+                // Room is taken for it even when the node is there already.
+                let made: u32 = if n.made.lookup(key) is .Some(x) { while n.used.len() <= at { n.used.push(0.0) }; n.used[at] += 310.0; x } else { n.multiply_add(at, [scale[0], scale[1], scale[2]], [bias[0], bias[1], bias[2]]) }
+                n.made.insert(key, made)
+                moved = .Some(made)
+            }
+        }
+        let (to, into) = (node, socket.clone())
+        if way.inverted {
+            let turn = n.one_minus(column + 1)
+            n.link(turn, "Value", to, into)
+            to = turn
+            into = "Value_001"
+        }
+        if normal is .Some(map) {
+            if moved is .Some(x) {
+                let back = n.multiply_add(column + shift, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+                n.link(x, "Vector", back, "Vector")
+                n.link(back, "Vector", map, "Color")
+                to = x
+                into = "Vector"
+                shift += 2
+            } else { to = map; into = "Color" }
+            n.link(map, "Normal", node, socket)
+        } else if moved is .Some(x) {
+            if split is .Some(y) { n.link(y, part, to, into); n.link(x, "Vector", y, "Color") } else { n.link(x, "Vector", node, socket) }
+            to = x
+            into = "Vector"
+            shift += 1
+        } else if split is .Some(y) {
+            if way.threshold == 0.0 || socket != "Alpha" { n.link(y, part, to, into) }
+            to = y
+            into = "Color"
+        }
+        if way.threshold > 0.0 {
+            let below = n.add("ShaderNodeMath", column + 1)
+            n.option(below, "operation", "LESS_THAN")
+            n.set(below, "Value_001", [way.threshold])
+            let turn = n.one_minus(column + 1)
+            n.link(below, "Value", turn, "Value_001")
+            n.link(turn, "Value", node, socket)
+            if split is .Some(y) { n.link(y, part, below, "Value") } else { to = below; into = "Value" }
+        }
+        l.image_node(mut n, shader, from.name, to, into, column + shift, way)
+    } else if id == "UsdPrimvarReader_float2" {
+        let made = n.made.lookup(path) ?? l.reader_node(mut n, shader, "ShaderNodeUVMap", "uv_map", column + 1)
+        n.link(made, "UV", node, socket)
+    } else if id == "UsdTransform2d" {
+        let made: u32 = 0
+        if n.made.lookup(path) is .Some(x) { made = x } else {
+            made = n.add("ShaderNodeMapping", column + 1)
+            n.made.insert(path, made)
+            for (name, input) in [("scale", "Scale"), ("translation", "Location"), ("rotation", "Rotation")] {
+                let (p, full) = l.input(shader, name)
+                let v = l.still_floats(p, full)
+                if name == "rotation" { if v.len() == 1 { n.set(made, input, [0.0, 0.0, (v[0].to_f64() * std.f64.PI / 180.0).to_f32()]) } }
+                else if v.len() == 2 { n.set(made, input, [v[0], v[1], if name == "scale" { 1.0 } else { 0.0 }]) }
+            }
+        }
+        n.link(made, "Vector", node, socket)
+        let _ = l.feed(mut n, shader, "in", made, "Vector", column + 1, Way {})
+    } else if id.starts_with("UsdPrimvarReader_") {
+        let made = n.made.lookup(path) ?? l.reader_node(mut n, shader, "ShaderNodeAttribute", "attribute_name", column + 1)
+        let output = match id[17..] { "float" | "int" => "Fac", "float3" | "float4" => "Color", "vector" | "normal" | "point" => "Vector", _ => "" }
+        if !output.is_empty() { n.link(made, output, node, socket) }
+    }
+    true
+}
+
+fn Net.multiply_add(mut n: Net, column: u64, scale: Vec<f32>, bias: Vec<f32>) -> u32 {
+    let made = n.add("ShaderNodeVectorMath", column)
+    n.option(made, "operation", "MULTIPLY_ADD")
+    n.set(made, "Vector_001", scale.clone())
+    n.set(made, "Vector_002", bias.clone())
+    made
+}
+fn Net.one_minus(mut n: Net, column: u64) -> u32 {
+    let made = n.add("ShaderNodeMath", column)
+    n.option(made, "operation", "SUBTRACT")
+    n.set(made, "Value", [1.0])
+    made
+}
+
+/// A node that names an attribute of the mesh.
+fn Load.reader_node(l: Load, mut n: Net, shader: u64, kind: str, option: str, column: u64) -> u32 {
+    let made = n.add(kind, column)
+    n.made.insert(l.s.prims[shader].path, made)
+    let (p, full) = l.input(shader, "varname")
+    if l.still(p, full) is .Some(v) { let name = v.word() ?? ""; if !name.is_empty() { n.option(made, option, name) } }
+    made
+}
+
+/// `convert_usd_uv_texture`
+fn Load.image_node(mut l: Load, mut n: Net, shader: u64, output: str, to: u32, into: str, column: u64, way: Way) {
+    let path = l.s.prims[shader].path.clone()
+    let made: u32 = 0
+    if n.made.lookup(path) is .Some(x) { made = x } else {
+        made = n.add("ShaderNodeTexImage", column)
+        n.made.insert(path, made)
+        l.load_image(mut n, shader, made, way.color)
+    }
+    n.link(made, if output == "a" { "Alpha" } else { "Color" }, to, into)
+    let _ = l.feed(mut n, shader, "st", made, "Vector", column, Way {})
+}
+
+/// `load_tex_image`
+fn Load.load_image(mut l: Load, mut n: Net, shader: u64, node: u32, color: bool) {
+    let (prim, name) = l.input(shader, "file")
+    let .Some(f) = l.s.attribute(prim, name) else { return }
+    if f.timed { return }
+    let .Some(v) = l.s.at(f, 0.0) else { return }
+    let file = v.word() ?? ""
+    if file.is_empty() { return }
+    let full = l.s.asset(f, file)
+    let space = l.s.word(shader, "inputs:sourceColorSpace", 0.0, "")
+    if space.is_empty() { if l.s.property_field(prim, name, "colorSpace") is .Some(x) { space = x.word() ?? "" } }
+    let raw = match space_named(space) { .Srgb => false, .Raw => true, .Linear => !color }
+    let k = l.out.images.len()
+    for i in 0..l.out.images.len() { if l.out.images[i].path == full { k = i } }
+    if k == l.out.images.len() {
+        let (outer, inner) = split_package(full)
+        l.out.images.push(formats.Image { name: formats.base_name(if inner.is_empty() { outer } else { inner }), path: full })
+    }
+    l.out.images[k].raw = raw
+    n.g.nodes[node.to_u64()].image = .Some(k.to_u32())
+    let wrap = l.s.word(shader, if l.s.has_property(shader, "inputs:wrapS") { "inputs:wrapS" } else { "inputs:wrapT" }, 0.0, "")
+    let extension = match wrap { "clamp" => "EXTEND", "black" => "CLIP", "mirror" => "MIRROR", _ => "REPEAT" }
+    n.option(node, "extension", extension)
+}
+
+/// Takes the images out of packages. Other files stay where they are.
+fn embed(mut s: formats.Scene) needs { std.sys.Fs } {
+    for i in mut s.images {
+        if !i.path.ends_with("]") { continue }
+        if read_asset(i.path) is .Some(b) { i.bytes = b } else { s.warnings.push("cannot read ${i.path}") }
+        i.path = ""
+    }
+}
