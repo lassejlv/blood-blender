@@ -50,9 +50,10 @@ def value(name):
     return name
 
 
+FLAGS = {"NOP": 0, "UNTAN_MULTIRES": 1, "NORMALS_CALC": 2, "SELECT_FLUSH": 4, "SELECT_VALIDATE": 8, "INVALIDATE_CLNOR_ALL": 16}
 enums = {}
 for m in re.finditer(r"static BMO_FlagSet (\w+)\[\] = \{(.*?)\n\};", text, re.S):
-    enums[m[1]] = {k: value(v.strip()) for v, k in re.findall(r"\{([^,{}]+),\s*\"(\w+)\"\}", m[2])}
+    enums[m[1]] = {k: value(v.strip()) for v, k in re.findall(r"\{([^,{}]+),\s*\"([-\w]+)\"\}", m[2])}
 ops = {}
 for m in re.finditer(r"static BMOpDefine bmo_\w+_def = \{(.*?)\n\};", text, re.S):
     body = m[1]
@@ -71,7 +72,7 @@ for m in re.finditer(r"static BMOpDefine bmo_\w+_def = \{(.*?)\n\};", text, re.S
     found = []
     for g in groups[:2]:
         slots = []
-        for s in re.finditer(r'\{"([\w.]+)",\s*(\w+)(.*?)\},?\n', g, re.S):
+        for s in re.finditer(r'\{"([\w.]+)",\s*(\w+)((?:[^{}]|\{[^{}]*\})*)\}', g):
             kind, rest = s[2], s[3]
             sub = {k for k in ("VERT", "EDGE", "FACE") if "BM_" + k in rest}
             e = re.search(r"\b(bmo_enum_\w+)", rest)
@@ -90,10 +91,11 @@ for m in re.finditer(r"static BMOpDefine bmo_\w+_def = \{(.*?)\n\};", text, re.S
                 what["map"] = mapped[1]
             slots.append(slot + ([what] if what else []))
         found.append(slots)
-    ops[name] = found + [[]] * (2 - len(found))
+    flags = sum(FLAGS[f] for f in re.findall(r"BMO_OPTYPE_FLAG_(\w+)", body))
+    ops[name] = found + [[]] * (2 - len(found)) + [flags]
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "bmesh", "_table.py")
 with open(out, "w", encoding="utf-8") as f:
     f.write('# SPDX-License-Identifier: GPL-3.0-or-later\n"""The operators of bmesh, made by tools/bmesh_ops.py from source/blender/bmesh/intern/bmesh_opdefines.cc:\n'
-            'the arguments and the results, each with its name, type and what the type leaves open."""\nOPS = ')
+            'the arguments and the results, each with its name, type and what the type leaves open, and what is done after it."""\nOPS = ')
     f.write(pprint.pformat(ops, width=180, sort_dicts=False, compact=True) + "\n")
 print(len(ops), "operators")

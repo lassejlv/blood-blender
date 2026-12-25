@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Ports source/blender/python/mathutils/mathutils_Quaternion.cc.
-from math import acos, isfinite, pi, sqrt
+from math import acos, floor, isfinite, pi, sqrt
 
 from ._base import Row, bits, compute, f32, nearly_equal, parse, single
 from ._vector import Vector, digits, dot, make as vector, names
@@ -10,9 +10,9 @@ TAU = 2 * pi
 
 def wrap_angle(a):
     """angle_wrap_rad"""
-    from math import fmod
-    a = fmod(a, TAU)
-    return a - TAU if a > pi else a + TAU if a < -pi else a
+    half, whole = f32(pi), f32(f32(pi) * 2.0)
+    a = f32(f32(a) + half)
+    return f32(f32(a - f32(whole * floor(f32(a / whole)))) - half)
 
 
 def tidy(axis, angle):

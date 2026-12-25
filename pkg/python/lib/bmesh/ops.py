@@ -6,7 +6,7 @@ from mathutils import Matrix as _Matrix
 from mathutils._base import parse as _parse
 
 from ._table import OPS as _OPS
-from .types import BMEdge as _BMEdge, BMElemSeq as _BMElemSeq, BMFace as _BMFace, BMVert as _BMVert, BMesh as _BMesh, _Selectable
+from .types import BMEdge as _BMEdge, BMElemSeq as _BMElemSeq, BMFace as _BMFace, BMVert as _BMVert, BMesh as _BMesh, _Selectable, refs as _refs
 
 _CLASSES = {"v": _BMVert, "e": _BMEdge, "f": _BMFace}
 _WHOLE = {"BMVertSeq": "v", "BMEdgeSeq": "e", "BMFaceSeq": "f"}
@@ -29,7 +29,7 @@ class BMeshOpFunc:
 
     @property
     def __doc__(self):
-        given, made = _OPS[self._name]
+        given, made, _ = _OPS[self._name]
         return "BMeshOpFunc bmesh.ops.%s(bmesh, %s)\n  -> dict(%s)" % (self._name, _signature(given), _signature(made))
 
     def __call__(self, *args, **kw):
@@ -47,7 +47,7 @@ class BMeshOpFunc:
             if k not in given and len(s) > 2 and "enum" in s[2] and "flags" not in s[2]:
                 given[k] = next(iter(s[2]["enum"]))
         try:
-            out = _call("bm.op", bm._id, name, given)
+            out = _call("bm.op", bm._id, name, _OPS[name][2], given)
         finally:
             bm._stale()
         made = _OPS[name][1]
@@ -119,20 +119,18 @@ def _slot(bm, op, s, v):
     if kind == "VEC":
         return _parse(v, 3, 3, name)
     if kind == "PTR":
-        if v is None or type(v).__name__ in ("Mesh", "Object", "Scene"):
-            return v
         raise NotImplementedError('%s: keyword "%s" type %d not working yet!' % (op, name, 4))
     if kind == "ELEMENT_BUF":
         kinds = more["of"]
         if "one" in more:
-            return [_element(bm, op, name, v, kinds, "single element")]
+            return _split([_element(bm, op, name, v, kinds, "single element")])
         whole = _WHOLE.get(type(v).__name__)
         if whole or type(v) is _BMElemSeq:
             if v._bm is not bm:
                 raise TypeError('%s: keyword "%s" element buffer, invalidated sequence' % (op, name))
             if v._kind not in kinds:
                 raise TypeError('%s: keyword "%s" element buffer, expected a sequence of %s not %s' % (op, name, _kinds(kinds), _kinds(v._kind)))
-            return [[v._kind, n] for n in v._all()]
+            return [v._all() if k == v._kind else [] for k in "vef"]
         if not hasattr(v, "__getitem__") or not hasattr(v, "__len__") or isinstance(v, dict):
             raise TypeError('%s: keyword "%s" expected a bmesh sequence, list, (htype, flag) pair, not %s' % (op, name, type(v).__name__))
         out, seen = [], set()
@@ -147,8 +145,8 @@ def _slot(bm, op, s, v):
             if key in seen:
                 raise ValueError("%s: found the same %s used multiple times" % (name, _kinds(x._kind)))
             seen.add(key)
-            out.append(list(key))
-        return out
+            out.append(key)
+        return _split(out)
     if more["map"] == "EMPTY":
         if not isinstance(v, set):
             raise TypeError('%s: keyword "%s" expected a set, not %s' % (op, name, type(v).__name__))
@@ -156,7 +154,7 @@ def _slot(bm, op, s, v):
     if not isinstance(v, dict):
         raise TypeError('%s: keyword "%s" expected a dict, not %s' % (op, name, type(v).__name__))
     if more["map"] == "INTERNAL":
-        raise NotImplementedError("This arguments mapping subtype %d is not supported" % 209)
+        raise NotImplementedError("This arguments mapping subtype %d is not supported" % 69)
     out = []
     for k, x in v.items():
         k = _element(bm, op, name, k, "vef", "invalid key in dict")
@@ -169,10 +167,14 @@ def _slot(bm, op, s, v):
     return out
 
 
+def _split(elements):
+    return [[n for k, n in elements if k == kind] for kind in "vef"]
+
+
 def _result(bm, s, v):
     more = s[2] if len(s) > 2 else {}
     if s[1] == "ELEMENT_BUF":
-        return [bm._element(k, n) for k, n in v or ()]
+        return [bm._element(k, n) for k, all_ in zip("vef", v or ()) for n in _refs(all_)]
     if s[1] == "MAPPING":
         return {bm._element(a, b): bm._element(c, d) for a, b, c, d in v or ()} if more["map"] == "ELEM" else {bm._element(a, b): x for a, b, x in v or ()}
     return v
