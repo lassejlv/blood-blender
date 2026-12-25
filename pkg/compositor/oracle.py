@@ -161,3 +161,29 @@ def node(case, writer):
         bpy.context.view_layer.use_pass_cryptomatte_object = crypto
         scene.compositing_node_group = None
         shutil.rmtree(c.dir, ignore_errors=True)
+
+
+def effects(case, writer):
+    """Runs the operators of "steps" one after the other, and then the one that is checked, and tells which
+    effects and node groups the scene has. An operator that Blender refuses leaves everything as it is."""
+    scene = bpy.context.scene
+    for e in list(scene.compositor_effects):
+        scene.compositor_effects.remove(e)
+    for t in [t for t in bpy.data.node_groups if t.bl_idname == "CompositorNodeTree"]:
+        bpy.data.node_groups.remove(t)
+    calls = case.get("steps", []) + [[case["feature"].removeprefix("op.scene."), case.get("props", {})]]
+    lines = []
+    for name, props in calls:
+        if name.endswith("_asset") and "name" in props:
+            group = bpy.data.node_groups.get(props["name"])
+            props = {"session_uid": group.session_uid if group else 1}
+        try:
+            getattr(bpy.ops.scene, name)(**props)
+        except RuntimeError:
+            lines.append("refused " + name)
+    for e in scene.compositor_effects:
+        group = e.node_group.name if e.node_group else "-"
+        lines.append("%s | %s | %s %s" % (e.name, group, e.is_active, e.show_node_group_selector))
+    for t in sorted((t for t in bpy.data.node_groups if t.bl_idname == "CompositorNodeTree"), key=lambda t: t.name):
+        lines.append("group %s: %s, %s" % (t.name, " ".join(sorted(n.bl_idname for n in t.nodes)), len(t.links)))
+    return {"text": items.text(lines)}
