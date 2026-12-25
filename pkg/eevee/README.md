@@ -60,10 +60,10 @@ for n in sun point spot area disk world all; do out/eevee.main out/eevee/$n.json
 python3 pkg/eevee/tools/compare.py out/eevee     # needs numpy and Pillow
 ```
 
-The tests compare six small pictures with `fixtures/`, made with `.. scene.py -- pkg/eevee/fixtures
+The tests compare seven small pictures with `fixtures/`, made with `.. scene.py -- pkg/eevee/fixtures
 fixtures`. They draw only with `VIEWPORT_GPU_TEST=1`.
 
 Not here yet: shadow jitter, ray tracing, light probes, volumes, the blur of subsurface scattering, depth of
-field, motion blur, passes, bump and displacement, UDIM tiles, and Voronoi, Gabor and sky textures.
+field, motion blur, passes, displacement, UDIM tiles, and Voronoi, Gabor and sky textures.
 With `_shadows` after their name the scenes with lamps have shadows; there are `ortho_shadows` and
 `street_shadows` and `veil_shadows` too. `images` and `sky` read images. `scene.py` also makes `textures`, `maths` and `colors`: a ball for each choice of each node.

@@ -1,0 +1,699 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/scripts/addons_core/io_scene_gltf2: blender/imp/mesh.py, blender/imp/gsplat.py
+// and get_attribute_type of blender/com/conversion.py.
+
+namespace formats.gltf
+
+/// How normals are read.
+@derive(Copy, Eq, Show)
+pub enum Shading { Normals, Flat, Smooth }
+
+/// Names of the shape keys of a mesh. A target that moves no vertices has none.
+struct ShapeNames { names: Vec<Option<str>> }
+
+priv fn shape_names(g: Document, m: MeshDef) -> ShapeNames {
+    let out = ShapeNames { names: [] }
+    let count: u64 = 0
+    for p in m.primitives { if count == 0 { count = p.targets.len() } }
+    let taken: std.Set<str> = Set.new()
+    let _ = taken.insert("Basis")
+    for k in 0..count {
+        let moves = false
+        for p in m.primitives { if k < p.targets.len() && p.targets[k].position is .Some(_) { moves = true } }
+        if !moves {
+            out.names.push(.None)
+            continue
+        }
+        let name = if k < m.target_names.len() { m.target_names[k].clone() } else { "" }
+        if name.is_empty() && k < m.primitives[0].targets.len() && m.primitives[0].targets[k].position is .Some(a) { name = or_empty(g.accessors[a.to_u64()].name) }
+        if name.is_empty() { name = "target_$k" }
+        let free = free_name(taken, name)
+        let _ = taken.insert(free.clone())
+        out.names.push(.Some(move free))
+    }
+    out
+}
+
+priv fn accessor_of(p: Primitive, name: str) -> Option<u32> {
+    for i in 0..p.names.len() { if p.names[i] == name { return .Some(p.accessors[i]) } }
+    .None
+}
+
+/// The arrays of a mesh while its primitives are put together.
+struct Pieces {
+    positions: Vec<math.Vec3> = []
+    normals: Vec<math.Vec3> = []
+    corners: Vec<u32> = []
+    edges: Vec<u32> = []
+    uvs: Vec<Vec<math.Vec2>> = []
+    colors: Vec<Vec<math.Vec4>> = []
+    joints: Vec<Vec<u32>> = []
+    weights: Vec<Vec<f32>> = []
+    shapes: Vec<Vec<math.Vec3>> = []
+    extra: Vec<Extra> = []
+    /// Faces of each primitive.
+    faces: Vec<u64> = []
+}
+
+/// A custom attribute, its components one after the other.
+struct Extra { name: str, kind: u32, width: u64, values: Vec<f32> }
+
+/// What a primitive uses of the vertices it names: `pick` lists them in rising order.
+struct Use { indices: Vec<u32>, local: Vec<u32>, pick: Vec<u32>, faces: bool, edges: bool }
+
+priv fn use_primitive(g: Document, s: Source, p: Primitive, position: u32) -> Use fails { formats.Bad } {
+    let count = g.accessors[position.to_u64()].count
+    let raw: Vec<u32> = []
+    if p.indices is .Some(i) {
+        wants(g, i, 1, "a list of indices")?
+        raw = wholes(g, s, i)?
+    } else {
+        let _ = span_of(g, s, position)?
+        raw = [i.to_u32() for i in 0..count]
+    }
+    let u = Use { indices: [], local: [], pick: [], faces: p.mode >= 4, edges: p.mode >= 1 && p.mode <= 3 }
+    u.indices = unroll(move raw, p.mode)
+    let low: u32 = NONE
+    let high: u32 = 0
+    for i in u.indices {
+        if i < low { low = i }
+        if i > high { high = i }
+    }
+    if u.indices.is_empty() { return u }
+    if high.to_u64() >= count { fail broken("an index names vertex $high of $count") }
+    let place: Vec<u32> = Vec.filled((high - low).to_u64() + 1, NONE)
+    for i in u.indices { place[(i - low).to_u64()] = 0 }
+    for i in 0..place.len() {
+        if place[i] == 0 {
+            place[i] = u.pick.len().to_u32()
+            u.pick.push(low + i.to_u32())
+        }
+    }
+    u.local = [place[(i - low).to_u64()] for i in u.indices]
+    u
+}
+
+/// Loops, strips and fans as separate edges and triangles.
+priv fn unroll(move raw: Vec<u32>, mode: u32) -> Vec<u32> {
+    let n = raw.len()
+    let out: Vec<u32> = []
+    match mode {
+        0 => return raw,
+        1 => {
+            raw.truncate(n - n % 2)
+            return raw
+        },
+        4 => {
+            raw.truncate(n - n % 3)
+            return raw
+        },
+        2 => for i in 0..n { out.push(raw[i]); out.push(raw[if i + 1 < n { i + 1 } else { 0 }]) },
+        3 => for i in 1..n { out.push(raw[i - 1]); out.push(raw[i]) },
+        5 => for i in 2..n {
+            out.push(raw[i - 2])
+            out.push(raw[if i % 2 == 0 { i - 1 } else { i }])
+            out.push(raw[if i % 2 == 0 { i } else { i - 1 }])
+        },
+        _ => for i in 2..n { out.push(raw[0]); out.push(raw[i - 1]); out.push(raw[i]) },
+    }
+    out
+}
+
+/// The picked elements of an accessor, all components one after the other.
+priv fn picked(g: Document, s: Source, a: u32, pick: [u32]) -> Vec<f32> fails { formats.Bad } {
+    let p = span_of(g, s, a)?
+    if !pick.is_empty() && pick_end(pick) >= p.count { fail broken("an attribute has ${p.count} elements and vertex ${pick_end(pick)} is used") }
+    let out: Vec<f32> = Vec.with_capacity(pick.len() * p.width)
+    if g.accessors[a.to_u64()].sparse is .Some(_) {
+        let all = floats(g, s, a)?
+        for i in pick { for c in 0..p.width { out.push(all[i.to_u64() * p.width + c]) } }
+        return out
+    }
+    let size = kind_size(p.kind)
+    if p.data.is_empty() { for _ in 0..pick.len() * p.width { out.push(0.0) } }
+    else if p.kind == FLOAT { for i in pick { for c in 0..p.width { out.push(std.f32.from_bits(std.bytes.load_u32_le(p.data, i.to_u64() * p.stride + c * 4))) } } }
+    else if p.normalized { for i in pick { for c in 0..p.width { out.push(normal_real(raw_real(p.data, i.to_u64() * p.stride + c * size, p.kind), p.kind)) } } }
+    else { for i in pick { for c in 0..p.width { out.push(raw_real(p.data, i.to_u64() * p.stride + c * size, p.kind)) } } }
+    out
+}
+
+/// The largest of a few numbers.
+priv fn pick_end(pick: [u32]) -> u64 {
+    let high: u32 = 0
+    for i in pick { if i > high { high = i } }
+    high.to_u64()
+}
+
+/// Appends the picked elements as vectors in the axes of the file.
+priv fn push_triples(g: Document, s: Source, a: u32, pick: [u32], what: str, mut out: Vec<math.Vec3>) fails { formats.Bad } {
+    wants(g, a, 3, what)?
+    let p = span_of(g, s, a)?
+    if p.kind == FLOAT && !p.data.is_empty() && g.accessors[a.to_u64()].sparse is .None {
+        if !pick.is_empty() && pick_end(pick) >= p.count { fail broken("$what has ${p.count} elements and vertex ${pick_end(pick)} is used") }
+        out.reserve(pick.len())
+        for i in pick {
+            let at = i.to_u64() * p.stride
+            out.push(math.Vec3 { x: std.f32.from_bits(std.bytes.load_u32_le(p.data, at)), y: std.f32.from_bits(std.bytes.load_u32_le(p.data, at + 4)), z: std.f32.from_bits(std.bytes.load_u32_le(p.data, at + 8)) })
+        }
+        return
+    }
+    let v = picked(g, s, a, pick)?
+    for i in 0..pick.len() { out.push(math.Vec3 { x: v[i * 3], y: v[i * 3 + 1], z: v[i * 3 + 2] }) }
+}
+
+const MOST_LAYERS: u64 = 8
+
+priv fn sets_of(p: Primitive, name: str, most: u64) -> u64 {
+    let n: u64 = 0
+    while n < most && accessor_of(p, "$name$n") is .Some(_) { n += 1 }
+    n
+}
+
+priv fn is_extra(name: str) -> bool { name.starts_with("_") || name.starts_with("KHR_") }
+
+priv fn gather_pieces(g: Document, s: Source, m: MeshDef, names: ShapeNames, skinned: bool, o: Import) -> Pieces fails { formats.Bad } {
+    let out = Pieces {}
+    let with_normals = false
+    let uvs: u64 = 0
+    let colors: u64 = 0
+    let sets: u64 = 0
+    for p in m.primitives {
+        if accessor_of(p, "POSITION") is .None { continue }
+        if o.shading == .Normals && accessor_of(p, "NORMAL") is .Some(_) { with_normals = true }
+        uvs = std.num.max(uvs, sets_of(p, "TEXCOORD_", MOST_LAYERS))
+        colors = std.num.max(colors, sets_of(p, "COLOR_", MOST_LAYERS))
+        if skinned { sets = std.num.max(sets, std.num.min(sets_of(p, "JOINTS_", 64), sets_of(p, "WEIGHTS_", 64))) }
+        for i in 0..p.names.len() {
+            if !is_extra(p.names[i]) { continue }
+            let known = false
+            for e in out.extra { if e.name == p.names[i] { known = true } }
+            let a: view Accessor = g.accessors[p.accessors[i].to_u64()]
+            if !known { out.extra.push(Extra { name: p.names[i].clone(), kind: a.kind, width: a.width, values: [] }) }
+        }
+    }
+    for _ in 0..uvs { out.uvs.push([]) }
+    for _ in 0..colors { out.colors.push([]) }
+    for _ in 0..sets {
+        out.joints.push([])
+        out.weights.push([])
+    }
+    let keys: u64 = 0
+    for n in names.names { if n is .Some(_) { out.shapes.push([]) } }
+    let on_points = color_domains(m, colors)
+    for p in m.primitives {
+        let .Some(position) = accessor_of(p, "POSITION") else {
+            out.faces.push(0)
+            continue
+        }
+        let u = use_primitive(g, s, p, position)?
+        let base = out.positions.len()
+        if base + u.pick.len() >= 0xffff_fff0 { fail broken("a mesh has more than 4 billion vertices") }
+        push_triples(g, s, position, u.pick, "POSITION", mut out.positions)?
+        if with_normals {
+            if accessor_of(p, "NORMAL") is .Some(a) { push_triples(g, s, a, u.pick, "NORMAL", mut out.normals)? }
+            else { for _ in u.pick { out.normals.push(math.Vec3.ZERO) } }
+        }
+        gather_weights(g, s, p, u.pick, mut out)?
+        let k: u64 = 0
+        for t in 0..names.names.len() {
+            if names.names[t] is .None { continue }
+            if t < p.targets.len() && p.targets[t].position is .Some(a) { push_triples(g, s, a, u.pick, "a morph target", mut out.shapes[k])? }
+            else { for _ in u.pick { out.shapes[k].push(math.Vec3.ZERO) } }
+            k += 1
+        }
+        if u.edges { for v in u.local { out.edges.push(v + base.to_u32()) } }
+        if u.faces {
+            out.corners.reserve(u.local.len())
+            for v in u.local { out.corners.push(v + base.to_u32()) }
+            for i in 0..uvs { gather_uvs(g, s, accessor_of(p, "TEXCOORD_$i"), u.indices, mut out.uvs[i])? }
+        }
+        out.faces.push(if u.faces { u.local.len() / 3 } else { 0 })
+        for i in 0..colors {
+            let of: [u32] = if on_points[i] { u.pick } else if u.faces { u.indices } else { u.pick.view_of()[..0] }
+            gather_colors(g, s, accessor_of(p, "COLOR_$i"), of, mut out.colors[i])?
+        }
+        for e in 0..out.extra.len() {
+            let width = out.extra[e].width
+            if accessor_of(p, out.extra[e].name) is .Some(a) {
+                wants(g, a, width, out.extra[e].name)?
+                let v = picked(g, s, a, u.pick)?
+                out.extra[e].values.append_move(move v)
+            } else { for _ in 0..u.pick.len() * width { out.extra[e].values.push(0.0) } }
+        }
+        keys += 1
+    }
+    out
+}
+
+/// Colours go to vertices instead of corners when something without faces has them.
+priv fn color_domains(m: MeshDef, colors: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..colors {
+        let points = false
+        for p in m.primitives { if p.mode < 4 && accessor_of(p, "COLOR_$i") is .Some(_) { points = true } }
+        out.push(points)
+    }
+    out
+}
+
+priv fn gather_weights(g: Document, s: Source, p: Primitive, pick: [u32], mut out: Pieces) fails { formats.Bad } {
+    for i in 0..out.joints.len() {
+        let j = accessor_of(p, "JOINTS_$i")
+        let w = accessor_of(p, "WEIGHTS_$i")
+        if j is .Some(ja) && w is .Some(wa) {
+            wants(g, ja, 4, "JOINTS_$i")?
+            wants(g, wa, 4, "WEIGHTS_$i")?
+            for x in picked(g, s, ja, pick)? { out.joints[i].push(if x >= 0.0 && x < 1.0e9 { x.to_u32() } else { NONE }) }
+            let v = picked(g, s, wa, pick)?
+            out.weights[i].append_move(move v)
+        } else {
+            for _ in 0..pick.len() * 4 {
+                out.joints[i].push(0)
+                out.weights[i].push(0.0)
+            }
+        }
+    }
+}
+
+priv fn gather_uvs(g: Document, s: Source, a: Option<u32>, indices: [u32], mut out: Vec<math.Vec2>) fails { formats.Bad } {
+    out.reserve(indices.len())
+    let .Some(i) = a else {
+        for _ in indices { out.push(math.Vec2 { x: 0.0, y: 1.0 }) }
+        return
+    }
+    wants(g, i, 2, "TEXCOORD")?
+    let v = picked(g, s, i, indices)?
+    for k in 0..indices.len() { out.push(math.Vec2 { x: v[k * 2], y: -v[k * 2 + 1] + 1.0 }) }
+}
+
+priv fn gather_colors(g: Document, s: Source, a: Option<u32>, of: [u32], mut out: Vec<math.Vec4>) fails { formats.Bad } {
+    let .Some(i) = a else {
+        for _ in of { out.push(math.Vec4.new(1.0, 1.0, 1.0, 1.0)) }
+        return
+    }
+    let w = g.accessors[i.to_u64()].width
+    if w != 3 && w != 4 { fail broken("COLOR has $w components") }
+    let v = picked(g, s, i, of)?
+    for k in 0..of.len() { out.push(math.Vec4 { x: v[k * w], y: v[k * w + 1], z: v[k * w + 2], w: if w == 4 { v[k * w + 3] } else { 1.0 } }) }
+}
+
+@inline(always)
+priv fn byte_of(x: f32) -> u32 { if !(x > 0.0) { 0 } else if x > 1.0 - 0.5 / 255.0 { 255 } else { (255.0 * x + 0.5).to_u32() } }
+
+/// Linear colour as Blender keeps it in a byte colour attribute.
+@inline(always)
+pub fn byte_color(c: math.Vec4) -> u32 {
+    byte_of(formats.linear_to_srgb(c.x)) | byte_of(formats.linear_to_srgb(c.y)) << 8 | byte_of(formats.linear_to_srgb(c.z)) << 16 | byte_of(c.w) << 24
+}
+
+/// Joins vertices whose numbers are all the same, in the order `np.unique` puts them: by the bits of
+/// each number, one after the other.
+priv fn merge_vertices(mut p: Pieces, on_points: [bool]) {
+    let n = p.positions.len()
+    for i in 0..p.normals.len() {
+        let v = p.normals[i]
+        let back: f32 = 1.0f32 / 50000.0
+        p.normals[i] = math.Vec3 { x: std.f32.trunc(v.x * 50000.0) * back, y: std.f32.trunc(v.y * 50000.0) * back, z: std.f32.trunc(v.z * 50000.0) * back }
+    }
+    let width = 3 + (if p.normals.is_empty() { 0 } else { 3 }) + p.joints.len() * 8 + p.shapes.len() * 3
+    let rows: Vec<u32> = Vec.with_capacity(n * width)
+    for i in 0..n {
+        push_bits(mut rows, p.positions[i])
+        if !p.normals.is_empty() { push_bits(mut rows, p.normals[i]) }
+        for k in 0..p.joints.len() {
+            for c in 0..4 { rows.push(p.joints[k][i * 4 + c]) }
+            for c in 0..4 { rows.push(zero_bits(p.weights[k][i * 4 + c])) }
+        }
+        for k in 0..p.shapes.len() { push_bits(mut rows, p.shapes[k][i]) }
+    }
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    order.sort_by { a, b => compare_rows(rows, width, a, b) }
+    let to: Vec<u32> = Vec.filled(n, 0)
+    let pick: Vec<u32> = []
+    for k in 0..n {
+        if k == 0 || compare_rows(rows, width, order[k - 1], order[k]) != .Equal { pick.push(order[k]) }
+        to[order[k].to_u64()] = (pick.len() - 1).to_u32()
+    }
+    for x in mut p.corners { x = to[x.to_u64()] }
+    for x in mut p.edges { x = to[x.to_u64()] }
+    p.positions = formats.gather(p.positions, pick)
+    if !p.normals.is_empty() { p.normals = formats.gather(p.normals, pick) }
+    for i in 0..p.colors.len() { if on_points[i] { p.colors[i] = formats.gather(p.colors[i], pick) } }
+    for i in 0..p.shapes.len() { p.shapes[i] = formats.gather(p.shapes[i], pick) }
+    for i in 0..p.joints.len() {
+        p.joints[i] = gather_wide(p.joints[i], pick, 4)
+        p.weights[i] = gather_wide(p.weights[i], pick, 4)
+    }
+    for i in 0..p.extra.len() { p.extra[i].values = gather_wide(p.extra[i].values, pick, p.extra[i].width) }
+}
+
+@inline(always)
+priv fn zero_bits(x: f32) -> u32 { if x == 0.0 { 0 } else { x.to_bits() } }
+
+priv fn push_bits(mut out: Vec<u32>, v: math.Vec3) {
+    out.push(zero_bits(v.x))
+    out.push(zero_bits(v.y))
+    out.push(zero_bits(v.z))
+}
+
+priv fn compare_rows(rows: [u32], width: u64, a: u32, b: u32) -> std.Ordering {
+    let x = a.to_u64() * width
+    let y = b.to_u64() * width
+    for c in 0..width { if rows[x + c] != rows[y + c] { return if rows[x + c] < rows[y + c] { .Less } else { .Greater } } }
+    .Equal
+}
+
+priv fn gather_wide<T: std.Clone>(xs: [T], pick: [u32], width: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(pick.len() * width)
+    for i in pick { for c in 0..width { out.push(xs[i.to_u64() * width + c].clone()) } }
+    out
+}
+
+/// `skin_into_bind_pose`: moves the vertices to where the joints are at rest.
+priv fn skin_vertices(g: Document, s: Source, t: Tree, skin: SkinDef, mut p: Pieces) -> bool fails { formats.Bad } {
+    let back: Vec<math.Mat4> = Vec.filled(skin.joints.len(), math.Mat4.IDENTITY)
+    if skin.inverse is .Some(a) { back = inverse_binds(g, s, a, skin.joints.len())? }
+    let joints: Vec<math.Mat4> = [formats.mul44(t.items[skin.joints[i].to_u64()].bind, back[i]) for i in 0..skin.joints.len()]
+    let lost = false
+    for v in 0..p.positions.len() {
+        let sum: f32 = 0.0
+        for k in 0..p.joints.len() {
+            for c in 0..4 {
+                if p.weights[k][v * 4 + c] != 0.0 && p.joints[k][v * 4 + c].to_u64() >= joints.len() { fail broken("a vertex follows joint ${p.joints[k][v * 4 + c]} of ${joints.len()}") }
+                sum += p.weights[k][v * 4 + c]
+            }
+        }
+        if sum == 0.0 {
+            lost = true
+            if p.joints[0][v * 4].to_u64() >= joints.len() { p.joints[0][v * 4] = 0 }
+            p.weights[0][v * 4] = 1.0
+            sum = 0.0
+            for k in 0..p.joints.len() { for c in 0..4 { sum += p.weights[k][v * 4 + c] } }
+        }
+        let m = math.Mat4.ZERO
+        for k in 0..p.joints.len() {
+            for c in 0..4 {
+                let w = p.weights[k][v * 4 + c]
+                if w != 0.0 { add_scaled(mut m, joints[p.joints[k][v * 4 + c].to_u64()], w) }
+            }
+        }
+        let turn = math.Mat3.from_cols(formats.vscale(xyz(m.x_axis), 1.0 / sum), formats.vscale(xyz(m.y_axis), 1.0 / sum), formats.vscale(xyz(m.z_axis), 1.0 / sum))
+        let shift = formats.vscale(xyz(m.w_axis), 1.0 / sum)
+        p.positions[v] = formats.vadd(formats.mul3(turn, p.positions[v]), shift)
+        for k in 0..p.shapes.len() { p.shapes[k][v] = formats.vadd(formats.mul3(turn, p.shapes[k][v]), shift) }
+        if !p.normals.is_empty() { p.normals[v] = formats.unit(formats.mul3(turn, p.normals[v])) }
+    }
+    lost
+}
+
+priv fn xyz(v: math.Vec4) -> math.Vec3 { math.Vec3 { x: v.x, y: v.y, z: v.z } }
+
+@inline(always)
+priv fn add_col(mut a: math.Vec4, b: math.Vec4, w: f32) {
+    a.x += b.x * w
+    a.y += b.y * w
+    a.z += b.z * w
+    a.w += b.w * w
+}
+
+@inline(always)
+priv fn add_scaled(mut a: math.Mat4, b: math.Mat4, w: f32) {
+    add_col(mut a.x_axis, b.x_axis, w)
+    add_col(mut a.y_axis, b.y_axis, w)
+    add_col(mut a.z_axis, b.z_axis, w)
+    add_col(mut a.w_axis, b.w_axis, w)
+}
+
+/// Turns the axes of the file into Blender's, in place.
+priv fn turn_up(mut v: Vec<math.Vec3>) { for p in mut v { p = math.Vec3 { x: p.x, y: -p.z, z: p.y } } }
+
+priv fn layer_name(base: str, i: u64) -> str {
+    if i == 0 { return base.clone() }
+    let number = "$i"
+    while number.len() < 3 { number = "0$number" }
+    "$base.$number"
+}
+
+/// `create_mesh`: all primitives as one mesh, without its materials.
+priv fn make_mesh(g: Document, s: Source, t: Tree, at: u32, skin: Option<u32>, names: ShapeNames, o: Import, mut warnings: Vec<str>) -> (formats.Mesh, Vec<math.Vec3>, Vec<u64>) fails { formats.Bad } {
+    let def: view MeshDef = g.meshes[at.to_u64()]
+    let p = gather_pieces(g, s, def, names, skin is .Some(_), o)?
+    if o.merge_vertices { merge_vertices(mut p, color_domains(def, p.colors.len())) }
+    for k in 0..p.shapes.len() { for i in 0..p.positions.len() { p.shapes[k][i] = formats.vadd(p.shapes[k][i], p.positions[i]) } }
+    turn_up(mut p.positions)
+    turn_up(mut p.normals)
+    for k in 0..p.shapes.len() { turn_up(mut p.shapes[k]) }
+    let out = formats.Mesh { name: "" }
+    if skin is .Some(k) && !p.joints.is_empty() {
+        if skin_vertices(g, s, t, g.skins[k.to_u64()], mut p)? { warnings.push("mesh $at has vertices that follow no joint; they follow the first") }
+        add_groups(t, g.skins[k.to_u64()], p, mut out)
+    }
+    let faces = p.corners.len() / 3
+    if faces > 0 { out.face_offsets = [(i * 3).to_u32() for i in 0..faces + 1] }
+    for i in 0..p.edges.len() / 2 { out.edges.push([p.edges[i * 2], p.edges[i * 2 + 1]]) }
+    for i in 0..p.uvs.len() { out.attributes.push(formats.Attribute { name: layer_name("UVMap", i), domain: .Corner, values: .Vec2(std.mem.take(mut p.uvs[i])) }) }
+    if !p.uvs.is_empty() { out.active_uv = "UVMap" }
+    let on_points = color_domains(def, p.colors.len())
+    for i in 0..p.colors.len() {
+        out.attributes.push(formats.Attribute { name: layer_name("Color", i), domain: if on_points[i] { .Point } else { .Corner }, values: .ByteColor([byte_color(c) for c in p.colors[i]]) })
+    }
+    if !p.colors.is_empty() { out.active_color = "Color" }
+    let shape: u64 = 0
+    for n in names.names {
+        let .Some(name) = n else { continue }
+        out.shapes.push(formats.Shape { name: name.clone(), positions: std.mem.take(mut p.shapes[shape]) })
+        shape += 1
+    }
+    for i in 0..p.extra.len() { add_extra(mut out, mut p.extra[i], mut warnings) }
+    sharpen(def, p, o, mut out)
+    out.positions = std.mem.take(mut p.positions)
+    out.corner_verts = std.mem.take(mut p.corners)
+    out.props = def.props.clone()
+    let normals = std.mem.take(mut p.normals)
+    let faces_of = std.mem.take(mut p.faces)
+    (move out, move normals, move faces_of)
+}
+
+/// Checks the mesh as Blender does and sets its normals. `faces` counts the faces of each primitive.
+priv fn finish_mesh(mut m: formats.Mesh, normals: [math.Vec3]) {
+    // Edges come from all faces, also from those that are dropped as broken.
+    m.calc_edges()
+    let _ = m.validate()
+    if normals.is_empty() || m.corner_verts.is_empty() { return }
+    let missing = false
+    for n in normals { if n == math.Vec3.ZERO { missing = true } }
+    // A vertex without a normal gets the one its faces give it.
+    let own: Vec<math.Vec3> = if missing { m.vertex_normals() } else { [] }
+    let units: Vec<math.Vec3> = Vec.with_capacity(normals.len())
+    for i in 0..normals.len() { units.push(if normals[i] == math.Vec3.ZERO { own[i] } else { formats.unit(normals[i]) }) }
+    m.corner_normals = [units[v.to_u64()] for v in m.corner_verts]
+}
+
+priv fn add_groups(t: Tree, skin: SkinDef, p: Pieces, mut out: formats.Mesh) {
+    let taken: std.Set<str> = Set.new()
+    for j in skin.joints { out.groups.push(short_name(mut taken, t.items[j.to_u64()].name)) }
+    out.weight_offsets.push(0)
+    for v in 0..p.positions.len() {
+        let from = out.weights.len()
+        for k in 0..p.joints.len() {
+            for c in 0..4 {
+                let w = p.weights[k][v * 4 + c]
+                if w == 0.0 { continue }
+                let one = formats.Weight { group: p.joints[k][v * 4 + c], weight: std.f32.clamp(w, 0.0, 1.0) }
+                let at = out.weights.len()
+                for i in from..out.weights.len() { if out.weights[i].group == one.group { at = i } }
+                if at < out.weights.len() { out.weights[at] = one } else { out.weights.push(one) }
+            }
+        }
+        out.weight_offsets.push(out.weights.len().to_u32())
+    }
+}
+
+/// Names of bones and vertex groups: at most 63 bytes, numbered on when they are taken
+/// (`BLI_uniquename_cb`).
+priv fn short_name(mut taken: std.Set<str>, name: str) -> str {
+    let cut = name[..name.floor_char_boundary(std.num.min(63, name.len()))].clone()
+    if taken.insert(cut.clone()) { return cut }
+    let (base, number) = formats.split_number(cut)
+    let k = number ?? 0
+    loop {
+        k += 1
+        let ending = "$k"
+        while ending.len() < 3 { ending = "0$ending" }
+        let tried = "${base[..base.floor_char_boundary(std.num.min(62 - ending.len(), base.len()))]}.$ending"
+        if taken.insert(tried.clone()) { return tried }
+    }
+}
+
+priv fn add_extra(mut m: formats.Mesh, mut e: Extra, mut warnings: Vec<str>) {
+    let .Some(values) = extra_column(mut e) else {
+        warnings.push("attribute ${e.name} has a type Blender does not read")
+        return
+    }
+    if m.active_color.is_empty() && values is .Color(_) | .ByteColor(_) { m.active_color = e.name.clone() }
+    m.attributes.push(formats.Attribute { name: e.name.clone(), domain: .Point, values: move values })
+}
+
+priv fn extra_column(mut e: Extra) -> Option<formats.Column> {
+    let v = std.mem.take(mut e.values)
+    let n = v.len() / e.width
+    if e.width == 1 && e.kind == UBYTE { return .Some(.Int([x.to_i32() for x in v])) }
+    if e.width == 4 && (e.kind == UBYTE || e.kind == USHORT) { return .Some(.ByteColor([byte_color(math.Vec4.new(v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3])) for i in 0..n])) }
+    if e.kind != FLOAT { return .None }
+    match e.width {
+        1 => .Some(.Float(move v)),
+        2 => .Some(.Vec2([math.Vec2.new(v[i * 2], v[i * 2 + 1]) for i in 0..n])),
+        3 => .Some(.Vec3([math.Vec3.new(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]) for i in 0..n])),
+        4 => .Some(.Color([math.Vec4.new(v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]) for i in 0..n])),
+        _ => .None,
+    }
+}
+
+/// `set_poly_smoothing`: a face is flat when its corners point where the face points.
+priv fn sharpen(def: MeshDef, p: Pieces, o: Import, mut out: formats.Mesh) {
+    let sharp: Vec<bool> = Vec.with_capacity(p.corners.len() / 3)
+    for i in 0..def.primitives.len() {
+        let lit = accessor_of(def.primitives[i], "NORMAL") is .Some(_)
+        for _ in 0..p.faces[i] {
+            let f = sharp.len()
+            if o.shading == .Flat || !lit || p.normals.is_empty() {
+                sharp.push(o.shading == .Flat || !lit)
+                continue
+            }
+            let a = p.corners[f * 3].to_u64()
+            let b = p.corners[f * 3 + 1].to_u64()
+            let c = p.corners[f * 3 + 2].to_u64()
+            let n = formats.unit(formats.vcross(formats.vsub(p.positions[a], p.positions[b]), formats.vsub(p.positions[b], p.positions[c])))
+            if n == math.Vec3.ZERO { n = math.Vec3.new(0.0, 0.0, 1.0) }
+            sharp.push(formats.vdot(p.normals[a], n) > 0.999_999_9 && formats.vdot(p.normals[b], n) > 0.999_999_9 && formats.vdot(p.normals[c], n) > 0.999_999_9)
+        }
+    }
+    for x in sharp {
+        if x {
+            out.sharp_faces = move sharp
+            return
+        }
+    }
+}
+
+const SH: str = "KHR_gaussian_splatting:SH_DEGREE_"
+
+/// `create_pointcloud`. Answers the points of each primitive as well.
+priv fn make_points(g: Document, s: Source, at: u32, mut warnings: Vec<str>) -> (formats.Points, Vec<u64>) fails { formats.Bad } {
+    let def: view MeshDef = g.meshes[at.to_u64()]
+    let out = formats.Points { name: "" }
+    let counts: Vec<u64> = []
+    let part: Vec<i32> = []
+    let extra: Vec<Extra> = []
+    if !def.primitives.is_empty() { for n in def.primitives[0].names { if n.starts_with("KHR_gaussian_splatting:") { out.splats = true } } }
+    for i in 0..def.primitives.len() {
+        let p: view Primitive = def.primitives[i]
+        let .Some(position) = accessor_of(p, "POSITION") else {
+            counts.push(0)
+            continue
+        }
+        if p.mode != 0 {
+            warnings.push("a primitive of mesh $at is not made of points and is left out")
+            counts.push(0)
+            continue
+        }
+        let u = use_primitive(g, s, p, position)?
+        let base = out.positions.len()
+        push_triples(g, s, position, u.pick, "POSITION", mut out.positions)?
+        for k in 0..p.names.len() {
+            if !is_extra(p.names[k]) && !p.names[k].starts_with("COLOR_") { continue }
+            let known = false
+            for e in extra { if e.name == p.names[k] { known = true } }
+            if known { continue }
+            let a: view Accessor = g.accessors[p.accessors[k].to_u64()]
+            extra.push(Extra { name: p.names[k].clone(), kind: a.kind, width: a.width, values: Vec.filled(base * a.width, 0.0) })
+        }
+        for e in 0..extra.len() {
+            if accessor_of(p, extra[e].name) is .Some(a) {
+                wants(g, a, extra[e].width, extra[e].name)?
+                let v = picked(g, s, a, u.pick)?
+                extra[e].values.append_move(move v)
+            } else { for _ in 0..u.pick.len() * extra[e].width { extra[e].values.push(0.0) } }
+        }
+        for _ in u.pick { part.push(i.to_i32()) }
+        counts.push(u.pick.len())
+    }
+    turn_up(mut out.positions)
+    if !out.splats { out.attributes.push(formats.Attribute { name: "glTF_primitive_index", domain: .Point, values: .Int(move part) }) }
+    if out.splats { turn_splats(mut extra) }
+    for e in 0..extra.len() {
+        let name = extra[e].name.clone()
+        if name == "_RADIUS" && extra[e].width == 1 {
+            out.radii = std.mem.take(mut extra[e].values)
+            continue
+        }
+        if name == "KHR_gaussian_splatting:OPACITY" { continue }
+        let .Some(values) = splat_column(mut extra, e) else {
+            warnings.push("attribute $name has a type Blender does not read")
+            continue
+        }
+        out.attributes.push(formats.Attribute { name: splat_name(name), domain: .Point, values: move values })
+    }
+    (move out, move counts)
+}
+
+/// Names Blender gives the parts of a Gaussian splat.
+priv fn splat_name(name: str) -> str {
+    if name == "KHR_gaussian_splatting:ROTATION" { return "rotation" }
+    if name == "KHR_gaussian_splatting:SCALE" { return "scale" }
+    for d in 0..4 {
+        for c in 0..d * 2 + 1 {
+            if name == "$SH${d}_COEF_$c" { return if d == 0 { "radiance:base" } else { "radiance:sh_${d * d + c - 1}" } }
+        }
+    }
+    name.clone()
+}
+
+priv fn splat_column(mut all: Vec<Extra>, e: u64) -> Option<formats.Column> {
+    let n = all[e].values.len() / all[e].width
+    if all[e].name == "KHR_gaussian_splatting:ROTATION" && all[e].width == 4 {
+        let v = std.mem.take(mut all[e].values)
+        return .Some(.Quat([math.Quat { x: v[i * 4], y: -v[i * 4 + 2], z: v[i * 4 + 1], w: v[i * 4 + 3] } for i in 0..n]))
+    }
+    if all[e].name == "KHR_gaussian_splatting:SCALE" && all[e].width == 3 {
+        let v = std.mem.take(mut all[e].values)
+        return .Some(.Vec3([math.Vec3.new(v[i * 3], v[i * 3 + 2], v[i * 3 + 1]) for i in 0..n]))
+    }
+    if all[e].name == "${SH}0_COEF_0" && all[e].width == 3 {
+        let alpha: Vec<f32> = Vec.filled(n, 1.0)
+        for x in all { if x.name == "KHR_gaussian_splatting:OPACITY" && x.width == 1 && x.values.len() == n { alpha = x.values.clone() } }
+        let v = std.mem.take(mut all[e].values)
+        return .Some(.Color([math.Vec4.new(v[i * 3], v[i * 3 + 1], v[i * 3 + 2], alpha[i]) for i in 0..n]))
+    }
+    extra_column(mut all[e])
+}
+
+/// Turns the spherical harmonics from Y up to Z up, degree by degree as far as they are complete.
+priv fn turn_splats(mut all: Vec<Extra>) {
+    for d in 1..4 {
+        let at: Vec<u64> = []
+        for c in 0..d * 2 + 1 { for i in 0..all.len() { if all[i].name == "$SH${d}_COEF_$c" && all[i].width == 3 { at.push(i) } } }
+        if at.len() != d * 2 + 1 { return }
+        for k in 0..all[at[0]].values.len() {
+            let c: [f64; 7] = [0.0; 7]
+            for i in 0..at.len() { c[i] = all[at[i]].values[k].to_f64() }
+            let r = turn_harmonics(d, c)
+            for i in 0..at.len() { all[at[i]].values[k] = r[i].to_f32() }
+        }
+    }
+}
+
+priv fn turn_harmonics(d: u64, c: [f64; 7]) -> [f64; 7] {
+    let s3 = std.f64.sqrt(3.0)
+    let s6 = std.f64.sqrt(6.0)
+    let s10 = std.f64.sqrt(10.0)
+    let s15 = std.f64.sqrt(15.0)
+    match d {
+        1 => [c[1], -c[0], c[2], 0.0, 0.0, 0.0, 0.0],
+        2 => [c[3], -c[1], -0.5 * c[2] - s3 / 2.0 * c[4], -c[0], -s3 / 2.0 * c[2] + 0.5 * c[4], 0.0, 0.0],
+        _ => [
+            -s10 / 4.0 * c[3] + s6 / 4.0 * c[5], -c[1], -s6 / 4.0 * c[3] - s10 / 4.0 * c[5], s6 / 4.0 * c[2] + s10 / 4.0 * c[0],
+            -0.25 * c[4] - s15 / 4.0 * c[6], s10 / 4.0 * c[2] - s6 / 4.0 * c[0], -s15 / 4.0 * c[4] + 0.25 * c[6],
+        ],
+    }
+}
