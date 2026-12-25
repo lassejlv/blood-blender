@@ -1,0 +1,833 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Writes a layer as a crate file. Follows OpenUSD 26.08: pxr/usd/sdf/crateFile.cpp and
+// crateData.cpp, down to the order in which things are put, so that equal layers give equal files.
+
+namespace formats.usd
+
+/// The first token of every file, one no path can be named after.
+const FIRST_TOKEN: str = ";-)"
+const HEAD: u64 = 88
+/// Bytes kept back before they go to the sink.
+const FULL: u64 = 4_194_304
+const PACKED_LEAST: u64 = 16
+
+struct Packer {
+    out: Vec<u8> = []
+    /// Where `out` starts in the file.
+    base: u64 = HEAD
+    going: bool = true
+    /// Minor version the contents need.
+    version: u8 = 8
+    tokens: Vec<str> = []
+    token_at: std.Map<str, u32> = std.Map.new()
+    strings: Vec<u32> = []
+    string_at: std.Map<str, u32> = std.Map.new()
+    paths: Vec<str> = []
+    path_at: std.Map<str, u32> = std.Map.new()
+    field_names: Vec<u32> = []
+    field_reps: Vec<u64> = []
+    field_at: std.Map<(u32, u64), u32> = std.Map.new()
+    sets: Vec<u32> = []
+    set_at: std.Map<Vec<u32>, u32> = std.Map.new()
+    /// Reps of the values of the layer, 0 for those not written yet.
+    done: Vec<u64> = []
+    /// Reps by a hash of what they stand for, with a second hash to be sure.
+    seen: std.Map<u64, (u64, u64)> = std.Map.new()
+    /// Integer arrays packed ahead of time, by value.
+    ready: std.Map<u32, Vec<u8>> = std.Map.new()
+}
+
+@inline
+priv fn Packer.tell(p: Packer) -> u64 { p.base + p.out.len() }
+
+priv fn Packer.token(mut p: Packer, s: str) -> u32 {
+    if p.token_at.lookup_str(s) is .Some(i) { return i }
+    let i = p.tokens.len().to_u32()
+    p.tokens.push(s.clone())
+    p.token_at.insert(s.clone(), i)
+    i
+}
+
+priv fn Packer.string(mut p: Packer, s: str) -> u32 {
+    if p.string_at.lookup_str(s) is .Some(i) { return i }
+    let i = p.strings.len().to_u32()
+    p.string_at.insert(s.clone(), i)
+    let t = p.token(s)
+    p.strings.push(t)
+    i
+}
+
+priv fn Packer.path(mut p: Packer, s: str) -> u32 {
+    if p.path_at.lookup_str(s) is .Some(i) { return i }
+    // The path above comes first.
+    if !s.is_empty() && s != "/" { let _ = p.path(parent_path(s)) }
+    let _ = p.token(name_of(s))
+    let i = p.paths.len().to_u32()
+    p.paths.push(s.clone())
+    p.path_at.insert(s.clone(), i)
+    i
+}
+
+priv fn Packer.align(mut p: Packer) { while p.tell() % 8 != 0 { p.out.push_byte(0) } }
+
+/// Writes the layer until `sink` answers false. The sink gets a place in the file and bytes for it.
+/// The pieces come in order, but for the first 88 bytes, which come last.
+pub fn write_crate(l: Layer, sink: (u64, [u8]) -> bool) needs { std.tasks.Tasks } {
+    let p = Packer { done: Vec.filled(l.values.len(), 0) }
+    let _ = p.token(FIRST_TOKEN)
+    pack_ahead(l, mut p)
+    let specs: Vec<(u32, u32, u32)> = []
+    let late: Vec<(u32, u32, Vec<u32>, Vec<(u32, u32)>)> = []
+    for s in spec_order(l) {
+        let own: Vec<u32> = []
+        let samples: Vec<(u32, u32)> = []
+        for f in 0..l.specs[s].fields.len() {
+            let v = l.specs[s].fields[f].value
+            if l.values[v.to_u64()] is .Samples { .. } {
+                samples.push((f.to_u32(), v))
+                continue
+            }
+            own.push(add_field(mut p, l, l.specs[s].fields[f].name, v))
+            pour(mut p, FULL, sink)
+        }
+        if samples.is_empty() {
+            let set = p.add_set(own)
+            specs.push((p.path(l.specs[s].path), set, l.specs[s].kind.code()))
+        } else {
+            let _ = p.path(l.specs[s].path)
+            late.push((s.to_u32(), 0, move own, move samples))
+        }
+        if !p.going { return }
+    }
+    pack_samples(l, mut p, late, sink)
+    for i in 0..late.len() {
+        let s = late[i].0.to_u64()
+        let own = late[i].2.clone()
+        for f in late[i].3 { own.push(add_field(mut p, l, l.specs[s].fields[f.0.to_u64()].name, f.1)) }
+        let set = p.add_set(own)
+        specs.push((p.path(l.specs[s].path), set, l.specs[s].kind.code()))
+        pour(mut p, FULL, sink)
+    }
+    finish(mut p, specs, sink)
+}
+
+/// The whole file at once.
+pub fn crate_of(l: Layer) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(HEAD, 0)
+    write_crate(l) { at, b =>
+        if at == 0 { for i in 0..b.len() { out[i] = b[i] } } else { out.push_bytes(b) }
+        true
+    }
+    out
+}
+
+priv fn pour(mut p: Packer, least: u64, sink: (u64, [u8]) -> bool) {
+    if p.out.len() < least || p.out.is_empty() { return }
+    if p.going { p.going = sink(p.base, p.out) }
+    p.base += p.out.len()
+    p.out.clear()
+}
+
+/// Prims before properties, properties by name and then by path.
+priv fn spec_order(l: Layer) -> Vec<u64> {
+    let keys: Vec<Vec<u8>> = [sort_key(s.path) for s in l.specs]
+    let names: Vec<str> = [if is_property(s.path) { name_of(s.path) } else { "" } for s in l.specs]
+    let out: Vec<u64> = [i for i in 0..l.specs.len()]
+    out.sort_by { a, b => names[a].cmp(names[b]).then(keys[a].cmp(keys[b])) }
+    out
+}
+
+/// Long lists of integers are packed by several threads before anything has a place.
+priv fn pack_ahead(l: Layer, mut p: Packer) needs { std.tasks.Tasks } {
+    let list: Vec<u32> = []
+    for i in 0..l.values.len() {
+        if l.values[i] is .Number { kind, array, data } {
+            if array && kind is .Int | .UInt && data.len() >= 32_768 { list.push(i.to_u32()) }
+        }
+    }
+    if list.is_empty() { return }
+    let texts = std.tasks.par_map_dynamic(list, 1) { i => packed_value(l.values[i.to_u64()]) }
+    for k in 0..list.len() { p.ready.insert(list[k], std.mem.take(mut texts[k])) }
+}
+
+priv fn packed_value(v: Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match v { .Number { data, .. } => match data { .I32(x) => pack_ints(x, mut out), _ => {} }, _ => {} }
+    out
+}
+
+/// Samples go time by time, so that what one frame needs lies together.
+priv fn pack_samples(l: Layer, mut p: Packer, late: [(u32, u32, Vec<u32>, Vec<(u32, u32)>)], sink: (u64, [u8]) -> bool) {
+    let all: Vec<(f64, u32, u32)> = []
+    for i in 0..late.len() {
+        for f in late[i].3 {
+            if l.values[f.1.to_u64()] is .Samples { times, values } {
+                for k in 0..std.num.min(times.len(), values.len()) { all.push((times[k], all.len().to_u32(), values[k])) }
+            }
+        }
+    }
+    all.sort_by { a, b => (if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }).then(a.1.cmp(b.1)) }
+    for x in all {
+        let _ = value_rep(mut p, l, x.2)
+        pour(mut p, FULL, sink)
+    }
+}
+
+priv fn Packer.add_set(mut p: Packer, own: Vec<u32>) -> u32 {
+    if p.set_at.lookup(own) is .Some(i) { return i }
+    let at = p.sets.len().to_u32()
+    for x in own { p.sets.push(x) }
+    p.sets.push(NO_FIELD)
+    p.set_at.insert(own.clone(), at)
+    at
+}
+
+priv fn add_field(mut p: Packer, l: Layer, name: str, value: u32) -> u32 {
+    let rep = value_rep(mut p, l, value)
+    let token = p.token(name)
+    if p.field_at.lookup((token, rep)) is .Some(i) { return i }
+    let i = p.field_names.len().to_u32()
+    p.field_names.push(token)
+    p.field_reps.push(rep)
+    p.field_at.insert((token, rep), i)
+    i
+}
+
+/// The rep of a value of the layer, writing the value the first time.
+priv fn value_rep(mut p: Packer, l: Layer, value: u32) -> u64 {
+    let i = value.to_u64()
+    if p.done[i] != 0 { return p.done[i] }
+    let rep = match l.values[i] {
+        .Samples { times, values } => put_samples(mut p, l, times, values),
+        _ => {
+            let ahead = p.ready.remove(value)
+            put_packed(mut p, l.values[i], ahead)
+        },
+    }
+    p.done[i] = rep
+    rep
+}
+
+@inline
+priv fn rep_of(code: u8, flags: u64, payload: u64) -> u64 { code.to_u64() << 48 | flags | (payload & PAYLOAD) }
+
+/// Leaves room for how far the rest is, and fills it in once the parts are written.
+@inline
+priv fn Packer.reserve(mut p: Packer) -> u64 {
+    let at = p.out.len()
+    p.out.push_u64_le(0)
+    at
+}
+
+@inline
+priv fn Packer.land(mut p: Packer, at: u64) { p.out.put_u64_le(at, p.out.len() - at) }
+
+priv fn put_samples(mut p: Packer, l: Layer, times: [f64], values: [u32]) -> u64 {
+    let n = std.num.min(times.len(), values.len())
+    let reps: Vec<u64> = [value_rep(mut p, l, values[i]) for i in 0..n]
+    let own: Vec<f64> = [times[i] for i in 0..n]
+    let start = p.tell()
+    let hole = p.reserve()
+    let when = put_packed(mut p, .Doubles(move own), .None)
+    p.land(hole)
+    p.out.push_u64_le(when)
+    hole = p.reserve()
+    p.land(hole)
+    p.out.push_u64_le(n)
+    for r in reps { p.out.push_u64_le(r) }
+    rep_of(46, 0, start)
+}
+
+struct Mark { a: u64, b: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn Mark.mix(mut m: Mark, x: u64) {
+    m.a = (m.a ^ x) * 0x9e37_79b9_7f4a_7c15
+    m.a = m.a ^ (m.a >> 29)
+    m.b = (m.b + x) * 0xc2b2_ae3d_27d4_eb4f
+    m.b = m.b ^ (m.b >> 31)
+}
+
+priv fn Mark.words(mut m: Mark, s: [str]) {
+    m.mix(s.len())
+    for x in s {
+        m.mix(x.len())
+        m.mix(std.hash.xxh64(x, 1))
+    }
+}
+
+/// Zero and minus zero are the same value to the library.
+@inline(always)
+priv fn plain32(x: f32) -> u64 { if x == 0.0 { 0 } else { x.to_bits().to_u64() } }
+
+priv fn Mark.numbers(mut m: Mark, data: Numbers) {
+    m.mix(data.len())
+    match data {
+        .Byte(v) => m.mix(std.hash.xxh64(v, 2)),
+        .I32(v) => for x in v { m.mix(x.to_u32().to_u64()) },
+        .I64(v) => for x in v { m.mix(x.to_u64()) },
+        .F32(v) => {
+            let i: u64 = 0
+            while i + 2 <= v.len() {
+                m.mix(plain32(v[i]) | plain32(v[i + 1]) << 32)
+                i += 2
+            }
+            if i < v.len() { m.mix(plain32(v[i])) }
+        },
+        .F64(v) => for x in v { m.mix(if x == 0.0 { 0 } else { x.to_bits() }) },
+    }
+}
+
+priv fn Mark.list(mut m: Mark, op: ListOp<str>) {
+    m.mix(if op.is_explicit { 1 } else { 0 })
+    m.words(op.items)
+    m.words(op.added)
+    m.words(op.prepended)
+    m.words(op.appended)
+    m.words(op.deleted)
+    m.words(op.ordered)
+}
+
+priv fn Mark.references(mut m: Mark, list: [Reference]) {
+    m.mix(list.len())
+    for r in list {
+        m.words([r.asset.clone(), r.path.clone()])
+        m.mix(r.offset.offset.to_bits())
+        m.mix(r.offset.scale.to_bits())
+        m.entries(r.data)
+    }
+}
+
+priv fn Mark.entries(mut m: Mark, list: [Entry]) {
+    m.mix(list.len())
+    for e in list {
+        m.words([e.name.clone()])
+        m.value(e.value)
+    }
+}
+
+/// Reads a value for its hash.
+priv fn Mark.value(mut m: Mark, v: Value) {
+    match v {
+        .Number { kind, array, data } => {
+            m.mix(kind.code().to_u64() << 1 | (if array { 1 } else { 0 }))
+            m.numbers(data)
+        },
+        .Word { kind, array, items } => {
+            m.mix(kind.code().to_u64() << 1 | (if array { 1 } else { 0 }))
+            m.words(items)
+        },
+        .Dictionary(list) => { m.mix(100); m.entries(list) },
+        .Variants(list) => { m.mix(101); m.entries(list) },
+        .TokenList(op) => { m.mix(102); m.list(op) },
+        .StringList(op) => { m.mix(103); m.list(op) },
+        .PathList(op) => { m.mix(104); m.list(op) },
+        .IntList { kind, list } => {
+            m.mix(105 + kind.code().to_u64() << 8 | (if list.is_explicit { 1 } else { 0 }))
+            for part in [list.items.clone(), list.added.clone(), list.prepended.clone(), list.appended.clone(), list.deleted.clone(), list.ordered.clone()] {
+                m.mix(part.len())
+                for x in part { m.mix(x.to_u64()) }
+            }
+        },
+        .References(op) => {
+            m.mix(if op.is_explicit { 107 } else { 106 })
+            for part in [op.items.clone(), op.added.clone(), op.prepended.clone(), op.appended.clone(), op.deleted.clone(), op.ordered.clone()] { m.references(part) }
+        },
+        .Payloads(op) => {
+            m.mix(if op.is_explicit { 109 } else { 108 })
+            for part in [op.items.clone(), op.added.clone(), op.prepended.clone(), op.appended.clone(), op.deleted.clone(), op.ordered.clone()] { m.references(part) }
+        },
+        .Payload(r) => { m.mix(110); m.references([r.clone()]) },
+        .Paths(x) => { m.mix(111); m.words(x) },
+        .Tokens(x) => { m.mix(112); m.words(x) },
+        .Strings(x) => { m.mix(113); m.words(x) },
+        .Doubles(x) => { m.mix(114); for y in x { m.mix(y.to_bits()) } },
+        .Offsets(x) => {
+            m.mix(115)
+            for y in x {
+                m.mix(y.offset.to_bits())
+                m.mix(y.scale.to_bits())
+            }
+        },
+        .Relocates(x) => { m.mix(116); for y in x { m.words([y.0.clone(), y.1.clone()]) } },
+        .Unregistered(x) => { m.mix(117); for y in x { m.value(y) } },
+        .Spline(x) => { m.mix(118); m.mix(std.hash.xxh64(x, 3)) },
+        _ => m.mix(119),
+    }
+}
+
+/// What fits in the 32 bits of the rep itself.
+priv fn inline_bits(mut p: Packer, v: Value) -> Option<u32> {
+    match v {
+        .Word { kind, array, items } if !array && items.len() == 1 => match kind {
+            .String => .Some(p.string(items[0])),
+            .PathExpression => .None,
+            _ => .Some(p.token(items[0])),
+        },
+        .Number { kind, array, data } if !array => number_bits(kind, data),
+        .Specifier(x) | .Permission(x) | .Variability(x) => .Some(x.to_u32()),
+        .Block | .AnimationBlock => .Some(0),
+        .Dictionary(list) if list.is_empty() => .Some(0),
+        _ => .None,
+    }
+}
+
+priv fn number_bits(kind: Kind, data: Numbers) -> Option<u32> {
+    let w = kind.width()
+    if data.len() != w { return .None }
+    match data {
+        .Byte(v) => .Some(v[0].to_u32()),
+        .I32(v) => {
+            if w == 1 { return .Some(v[0].to_u32()) }
+            let bits: u32 = 0
+            for i in 0..w {
+                if v[i] < -128 || v[i] > 127 { return .None }
+                bits = bits | v[i].to_u8().to_u32() << (i * 8).to_u32()
+            }
+            .Some(bits)
+        },
+        .I64(v) => {
+            let fits = if kind == .UInt64 { v[0] >= 0 && v[0] <= 4_294_967_295 } else { v[0] >= -2_147_483_648 && v[0] <= 2_147_483_647 }
+            if fits { .Some(v[0].to_u32()) } else { .None }
+        },
+        .F32(v) => {
+            if kind.is_quat() { return .None }
+            if kind.scalar() == .F16 && w <= 2 {
+                let bits: u32 = 0
+                for i in 0..w { bits = bits | f32_to_half(v[i]).to_u32() << (i * 16).to_u32() }
+                return .Some(bits)
+            }
+            if w == 1 { return .Some(v[0].to_bits()) }
+            small_bits([x.to_f64() for x in v], 0)
+        },
+        .F64(v) => {
+            if kind.is_quat() || kind == .TimeCode { return .None }
+            if w > 1 { return small_bits(v, kind.rows()) }
+            let f = v[0].to_f32()
+            if v[0].is_nan() || v[0].is_infinite() || f.is_infinite() || f.to_f64() != v[0] { return .None }
+            .Some(f.to_bits())
+        },
+    }
+}
+
+/// Components that are whole and fit eight bits; of a matrix only the diagonal, when the rest is zero.
+priv fn small_bits(v: [f64], rows: u64) -> Option<u32> {
+    let bits: u32 = 0
+    for i in 0..v.len() {
+        if rows > 0 && i / rows != i % rows {
+            if v[i] != 0.0 { return .None }
+            continue
+        }
+        if !(v[i] >= -128.0 && v[i] <= 127.0) || v[i].trunc() != v[i] { return .None }
+        let at = if rows > 0 { i / rows } else { i }
+        bits = bits | v[i].to_i32().to_u8().to_u32() << (at * 8).to_u32()
+    }
+    .Some(bits)
+}
+
+/// The number a crate file gives the type of a value.
+priv fn value_code(v: Value) -> u8 {
+    match v {
+        .Number { kind, .. } | .Word { kind, .. } => kind.code(),
+        .Dictionary(_) => 31, .TokenList(_) => 32, .StringList(_) => 33, .PathList(_) => 34, .References(_) => 35,
+        .IntList { kind, .. } => match kind { .Int => 36, .Int64 => 37, .UInt => 38, _ => 39 },
+        .Paths(_) => 40, .Tokens(_) => 41, .Specifier(_) => 42, .Permission(_) => 43, .Variability(_) => 44, .Variants(_) => 45,
+        .Samples { .. } => 46, .Payload(_) => 47, .Doubles(_) => 48, .Offsets(_) => 49, .Strings(_) => 50, .Block => 51,
+        .Unregistered(_) => 53, .Payloads(_) => 55, .Relocates(_) => 58, .Spline(_) => 59, .AnimationBlock => 60, .Unknown(_) => 51,
+    }
+}
+
+/// Writes a value and answers its rep. `ahead` holds packed integers when they are done already.
+priv fn put_packed(mut p: Packer, v: Value, ahead: Option<Vec<u8>>) -> u64 {
+    if inline_bits(mut p, v) is .Some(bits) { return rep_of(value_code(v), INLINED, bits.to_u64()) }
+    let many = match v { .Number { array, .. } | .Word { array, .. } => array, _ => false }
+    let empty = match v { .Number { data, .. } => data.len() == 0, .Word { items, .. } => items.is_empty(), _ => false }
+    if many && empty { return rep_of(value_code(v), ARRAY, 0) }
+    let m = Mark { a: 1, b: 2 }
+    m.value(v)
+    if p.seen.lookup(m.a) is .Some(x) { if x.0 == m.b { return x.1 } }
+    let rep = if many { put_array(mut p, v, ahead) } else {
+        let at = p.tell()
+        put_inner(mut p, v)
+        rep_of(value_code(v), 0, at)
+    }
+    p.seen.insert(m.a, (m.b, rep))
+    rep
+}
+
+priv fn put_array(mut p: Packer, v: Value, ahead: Option<Vec<u8>>) -> u64 {
+    match v {
+        .Word { kind, items, .. } => {
+            if kind == .PathExpression { p.version = std.num.max(p.version, 10) }
+            p.align()
+            let at = p.tell()
+            p.out.push_u64_le(items.len())
+            for s in items {
+                let i = if kind == .Token { p.token(s) } else { p.string(s) }
+                p.out.push_u32_le(i)
+            }
+            rep_of(kind.code(), ARRAY, at)
+        },
+        .Number { kind, data, .. } => {
+            if kind == .TimeCode { p.version = std.num.max(p.version, 9) }
+            let scalar = kind.scalar()
+            let code = kind.code()
+            if kind.width() == 1 && kind != .TimeCode {
+                let n = data.len()
+                if scalar is .I32 | .U32 | .I64 | .U64 {
+                    let at = p.tell()
+                    p.out.push_u64_le(n)
+                    if n < PACKED_LEAST {
+                        put_numbers(mut p.out, scalar, data)
+                        return rep_of(code, ARRAY, at)
+                    }
+                    if ahead is .Some(bytes) {
+                        p.out.push_u64_le(bytes.len())
+                        p.out.push_bytes(bytes)
+                    } else {
+                        let packed: Vec<u8> = []
+                        match data { .I32(x) => pack_ints(x, mut packed), .I64(x) => pack_longs(x, mut packed), _ => {} }
+                        p.out.push_u64_le(packed.len())
+                        p.out.push_bytes(packed)
+                    }
+                    return rep_of(code, ARRAY | COMPRESSED, at)
+                }
+                if scalar is .F16 | .F32 | .F64 && n >= PACKED_LEAST {
+                    if put_whole_floats(mut p, code, data) is .Some(rep) { return rep }
+                    if put_table(mut p, scalar, code, data) is .Some(rep) { return rep }
+                }
+            }
+            p.align()
+            let at = p.tell()
+            p.out.push_u64_le(data.len() / kind.width())
+            put_numbers(mut p.out, scalar, data)
+            rep_of(code, ARRAY, at)
+        },
+        _ => 0,
+    }
+}
+
+/// Floats that are all whole numbers, as integers.
+priv fn put_whole_floats(mut p: Packer, code: u8, data: Numbers) -> Option<u64> {
+    let ints: Vec<i32> = []
+    match data {
+        .F32(v) => for x in v {
+            if !(x >= -2_147_483_648.0 && x < 2_147_483_648.0) || x.trunc() != x { return .None }
+            ints.push(x.to_i32())
+        },
+        .F64(v) => for x in v {
+            if !(x >= -2_147_483_648.0 && x <= 2_147_483_647.0) || x.trunc() != x { return .None }
+            ints.push(x.to_i32())
+        },
+        _ => return .None,
+    }
+    let at = p.tell()
+    p.out.push_u64_le(ints.len())
+    p.out.push_byte('i')
+    put_ints_block(mut p.out, ints)
+    .Some(rep_of(code, ARRAY | COMPRESSED, at))
+}
+
+priv fn put_ints_block(mut out: Vec<u8>, ints: [i32]) {
+    let packed: Vec<u8> = []
+    pack_ints(ints, mut packed)
+    out.push_u64_le(packed.len())
+    out.push_bytes(packed)
+}
+
+/// Floats with few different values, as a table and places in it.
+priv fn put_table(mut p: Packer, scalar: Scalar, code: u8, data: Numbers) -> Option<u64> {
+    let n = data.len()
+    let most = std.num.min(n / 4, 1024)
+    let table: Vec<f64> = []
+    let places: Vec<i32> = []
+    let last: u64 = 0
+    for i in 0..n {
+        let x = match data { .F32(v) => v[i].to_f64(), .F64(v) => v[i], _ => 0.0 }
+        let k = last
+        if !(k < table.len() && table[k] == x) {
+            k = 0
+            while k < table.len() && table[k] != x { k += 1 }
+        }
+        if k == table.len() {
+            if k == most { return .None }
+            table.push(x)
+        }
+        last = k
+        places.push(k.to_i32())
+    }
+    let at = p.tell()
+    p.out.push_u64_le(n)
+    p.out.push_byte('t')
+    p.out.push_u32_le(table.len().to_u32())
+    for x in table { put_real(mut p.out, scalar, x) }
+    put_ints_block(mut p.out, places)
+    .Some(rep_of(code, ARRAY | COMPRESSED, at))
+}
+
+@inline
+priv fn put_real(mut out: Vec<u8>, scalar: Scalar, x: f64) {
+    match scalar {
+        .F16 => out.push_u16_le(f32_to_half(x.to_f32())),
+        .F32 => out.push_u32_le(x.to_f32().to_bits()),
+        _ => out.push_u64_le(x.to_bits()),
+    }
+}
+
+priv fn put_numbers(mut out: Vec<u8>, scalar: Scalar, data: Numbers) {
+    let at = out.len()
+    match data {
+        .Byte(v) => out.push_bytes(v),
+        .I32(v) => {
+            out.resize_u8(at + v.len() * 4, 0)
+            for i in 0..v.len() { out.put_u32_le(at + i * 4, v[i].to_u32()) }
+        },
+        .I64(v) => {
+            out.resize_u8(at + v.len() * 8, 0)
+            for i in 0..v.len() { out.put_u64_le(at + i * 8, v[i].to_u64()) }
+        },
+        .F32(v) => if scalar == .F16 { for x in v { out.push_u16_le(f32_to_half(x)) } } else {
+            out.resize_u8(at + v.len() * 4, 0)
+            for i in 0..v.len() { out.put_u32_le(at + i * 4, v[i].to_bits()) }
+        },
+        .F64(v) => {
+            out.resize_u8(at + v.len() * 8, 0)
+            for i in 0..v.len() { out.put_u64_le(at + i * 8, v[i].to_bits()) }
+        },
+    }
+}
+
+/// A value that is not an array, where the file stands.
+priv fn put_inner(mut p: Packer, v: Value) {
+    match v {
+        .Number { kind, data, .. } => {
+            if kind == .TimeCode { p.version = std.num.max(p.version, 9) }
+            put_numbers(mut p.out, kind.scalar(), data)
+        },
+        .Word { items, .. } => {
+            p.version = std.num.max(p.version, 10)
+            let i = p.string(if items.is_empty() { "" } else { items[0].clone() })
+            p.out.push_u32_le(i)
+        },
+        .Dictionary(list) => put_entries(mut p, list),
+        .Variants(list) => {
+            p.out.push_u64_le(list.len())
+            for e in list {
+                let k = p.string(e.name)
+                p.out.push_u32_le(k)
+                let x = p.string(e.value.word() ?? "")
+                p.out.push_u32_le(x)
+            }
+        },
+        .TokenList(op) => put_edits(mut p, op, 1),
+        .StringList(op) => put_edits(mut p, op, 0),
+        .PathList(op) => put_edits(mut p, op, 2),
+        .IntList { kind, list } => {
+            p.out.push_byte(list_bits(list.is_explicit, [list.items.len(), list.added.len(), list.deleted.len(), list.ordered.len(), list.prepended.len(), list.appended.len()]))
+            for part in [list.items.clone(), list.added.clone(), list.prepended.clone(), list.appended.clone(), list.deleted.clone(), list.ordered.clone()] {
+                if part.is_empty() { continue }
+                p.out.push_u64_le(part.len())
+                for x in part { if kind.scalar().size() == 4 { p.out.push_u32_le(x.to_u32()) } else { p.out.push_u64_le(x.to_u64()) } }
+            }
+        },
+        .References(op) => put_reference_edits(mut p, op, true),
+        .Payloads(op) => put_reference_edits(mut p, op, false),
+        .Payload(r) => put_target(mut p, r, false),
+        .Paths(x) => put_indices(mut p, x, 2),
+        .Tokens(x) => put_indices(mut p, x, 1),
+        .Strings(x) => put_indices(mut p, x, 0),
+        .Doubles(x) => {
+            p.out.push_u64_le(x.len())
+            for y in x { p.out.push_u64_le(y.to_bits()) }
+        },
+        .Offsets(x) => {
+            p.out.push_u64_le(x.len())
+            for y in x {
+                p.out.push_u64_le(y.offset.to_bits())
+                p.out.push_u64_le(y.scale.to_bits())
+            }
+        },
+        .Relocates(x) => {
+            p.version = std.num.max(p.version, 11)
+            p.out.push_u64_le(x.len())
+            for y in x {
+                let a = p.path(y.0)
+                p.out.push_u32_le(a)
+                let b = p.path(y.1)
+                p.out.push_u32_le(b)
+            }
+        },
+        .Unregistered(x) => if x.is_empty() { put_nested(mut p, text("")) } else { put_nested(mut p, x[0]) },
+        .Spline(x) => {
+            p.version = std.num.max(p.version, 15)
+            p.out.push_u64_le(x.len())
+            p.out.push_bytes(x)
+            p.out.push_u64_le(0)
+        },
+        _ => {},
+    }
+}
+
+/// A value inside of another.
+priv fn put_nested(mut p: Packer, v: Value) {
+    let hole = p.reserve()
+    let rep = put_packed(mut p, v, .None)
+    p.land(hole)
+    p.out.push_u64_le(rep)
+}
+
+priv fn put_entries(mut p: Packer, list: [Entry]) {
+    p.out.push_u64_le(list.len())
+    let order: Vec<u64> = [i for i in 0..list.len()]
+    order.sort_by { a, b => list[a].name.cmp(list[b].name) }
+    for i in order {
+        let k = p.string(list[i].name)
+        p.out.push_u32_le(k)
+        put_nested(mut p, list[i].value)
+    }
+}
+
+/// `to` says what the numbers mean: 0 strings, 1 tokens, 2 paths.
+priv fn put_indices(mut p: Packer, list: [str], to: u8) {
+    p.out.push_u64_le(list.len())
+    for s in list {
+        let i = if to == 0 { p.string(s) } else if to == 1 { p.token(s) } else { p.path(s) }
+        p.out.push_u32_le(i)
+    }
+}
+
+/// Sizes in the order explicit, added, deleted, ordered, prepended, appended.
+priv fn list_bits(own: bool, sizes: [u64; 6]) -> u8 {
+    let bits: u8 = if own { 1 } else { 0 }
+    for i in 0..6 { if sizes[i] > 0 { bits = bits | 2u8 << i.to_u8() } }
+    bits
+}
+
+priv fn put_edits(mut p: Packer, op: ListOp<str>, to: u8) {
+    p.out.push_byte(list_bits(op.is_explicit, [op.items.len(), op.added.len(), op.deleted.len(), op.ordered.len(), op.prepended.len(), op.appended.len()]))
+    if !op.items.is_empty() { put_indices(mut p, op.items, to) }
+    if !op.added.is_empty() { put_indices(mut p, op.added, to) }
+    if !op.prepended.is_empty() { put_indices(mut p, op.prepended, to) }
+    if !op.appended.is_empty() { put_indices(mut p, op.appended, to) }
+    if !op.deleted.is_empty() { put_indices(mut p, op.deleted, to) }
+    if !op.ordered.is_empty() { put_indices(mut p, op.ordered, to) }
+}
+
+priv fn put_target(mut p: Packer, r: Reference, whole: bool) {
+    let a = p.string(r.asset)
+    p.out.push_u32_le(a)
+    let b = p.path(r.path)
+    p.out.push_u32_le(b)
+    p.out.push_u64_le(r.offset.offset.to_bits())
+    p.out.push_u64_le(r.offset.scale.to_bits())
+    if whole { put_entries(mut p, r.data) }
+}
+
+priv fn put_targets_of(mut p: Packer, list: [Reference], whole: bool) {
+    if list.is_empty() { return }
+    p.out.push_u64_le(list.len())
+    for r in list { put_target(mut p, r, whole) }
+}
+
+priv fn put_reference_edits(mut p: Packer, op: ListOp<Reference>, whole: bool) {
+    p.out.push_byte(list_bits(op.is_explicit, [op.items.len(), op.added.len(), op.deleted.len(), op.ordered.len(), op.prepended.len(), op.appended.len()]))
+    put_targets_of(mut p, op.items, whole)
+    put_targets_of(mut p, op.added, whole)
+    put_targets_of(mut p, op.prepended, whole)
+    put_targets_of(mut p, op.appended, whole)
+    put_targets_of(mut p, op.deleted, whole)
+    put_targets_of(mut p, op.ordered, whole)
+}
+
+priv fn put_block_of(mut out: Vec<u8>, raw: [u8]) {
+    let packed: Vec<u8> = []
+    pack(raw, mut packed)
+    out.push_u64_le(packed.len())
+    out.push_bytes(packed)
+}
+
+/// The tables behind the values, and the head of the file.
+priv fn finish(mut p: Packer, specs: [(u32, u32, u32)], sink: (u64, [u8]) -> bool) {
+    let sections: Vec<(str, u64, u64)> = []
+    let at = p.tell()
+    p.out.push_u64_le(p.tokens.len())
+    let raw: Vec<u8> = []
+    for t in p.tokens {
+        raw.push_str(t)
+        raw.push_byte(0)
+    }
+    p.out.push_u64_le(raw.len())
+    put_block_of(mut p.out, raw)
+    sections.push(("TOKENS", at, p.tell() - at))
+    at = p.tell()
+    p.out.push_u64_le(p.strings.len())
+    for s in p.strings { p.out.push_u32_le(s) }
+    sections.push(("STRINGS", at, p.tell() - at))
+    at = p.tell()
+    p.out.push_u64_le(p.field_names.len())
+    put_ints_block(mut p.out, [x.to_i32() for x in p.field_names])
+    raw.clear()
+    for r in p.field_reps { raw.push_u64_le(r) }
+    put_block_of(mut p.out, raw)
+    sections.push(("FIELDS", at, p.tell() - at))
+    at = p.tell()
+    p.out.push_u64_le(p.sets.len())
+    put_ints_block(mut p.out, [x.to_i32() for x in p.sets])
+    sections.push(("FIELDSETS", at, p.tell() - at))
+    at = p.tell()
+    put_paths(mut p)
+    sections.push(("PATHS", at, p.tell() - at))
+    at = p.tell()
+    p.out.push_u64_le(specs.len())
+    put_ints_block(mut p.out, [s.0.to_i32() for s in specs])
+    put_ints_block(mut p.out, [s.1.to_i32() for s in specs])
+    put_ints_block(mut p.out, [s.2.to_i32() for s in specs])
+    sections.push(("SPECS", at, p.tell() - at))
+    at = p.tell()
+    p.out.push_u64_le(sections.len())
+    for i in 0..sections.len() {
+        p.out.push_str(sections[i].0)
+        for _ in sections[i].0.len()..16 { p.out.push_byte(0) }
+        p.out.push_u64_le(sections[i].1)
+        p.out.push_u64_le(sections[i].2)
+    }
+    pour(mut p, 1, sink)
+    let head: Vec<u8> = Vec.filled(HEAD, 0)
+    head.copy_from_str(0, "PXR-USDC", 0, 8)
+    head[9] = p.version
+    head.put_u64_le(16, at)
+    if p.going { let _ = sink(0, head) }
+}
+
+/// The tree of paths, in their order: the place of each, its last element and where its sibling is.
+priv fn put_paths(mut p: Packer) {
+    p.out.push_u64_le(p.paths.len())
+    let keys: Vec<Vec<u8>> = [sort_key(s) for s in p.paths]
+    let order: Vec<u32> = [i.to_u32() for i in 0..p.paths.len() if !p.paths[i].is_empty()]
+    order.sort_by { a, b => keys[a.to_u64()].cmp(keys[b.to_u64()]) }
+    let n = order.len()
+    p.out.push_u64_le(n)
+    let up: Vec<u32> = [if p.paths[i.to_u64()] == "/" { NO_FIELD } else { p.path_at.lookup_str(parent_path(p.paths[i.to_u64()])) ?? NO_FIELD } for i in order]
+    let elements: Vec<i32> = []
+    for i in order {
+        let s = p.paths[i.to_u64()].clone()
+        let t = (p.token_at.lookup_str(name_of(s)) ?? 0).to_i32()
+        elements.push(if is_property(s) { -t } else { t })
+    }
+    // The next path with the same parent is the sibling. Going backwards, the last one met of each
+    // parent is the next one.
+    let next: Vec<u32> = Vec.filled(p.paths.len() + 1, NO_FIELD)
+    let jumps: Vec<i32> = Vec.filled(n, 0)
+    for k in 0..n {
+        let i = n - 1 - k
+        let parent = if up[i] == NO_FIELD { p.paths.len() } else { up[i].to_u64() }
+        let child = i + 1 < n && up[i + 1] == order[i]
+        let sibling = next[parent]
+        jumps[i] = if child && sibling != NO_FIELD { (sibling.to_u64() - i).to_i32() } else if sibling != NO_FIELD { 0 } else if child { -1 } else { -2 }
+        next[parent] = i.to_u32()
+    }
+    put_ints_block(mut p.out, [i.to_i32() for i in order])
+    put_ints_block(mut p.out, elements)
+    put_ints_block(mut p.out, jumps)
+}
