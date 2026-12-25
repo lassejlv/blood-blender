@@ -308,7 +308,7 @@ def save(case, w):
     os.makedirs(folder)
     run(case, filepath=os.path.join(folder, "scene." + case["extension"]), check_existing=False)
     out = {}
-    names = sorted(os.listdir(folder))
+    names = sorted(os.path.relpath(os.path.join(at, name), folder) for at, _, files in os.walk(folder) for name in files)
     out["files"] = items.text(names)
     for name in names:
         with open(os.path.join(folder, name), "rb") as f:
