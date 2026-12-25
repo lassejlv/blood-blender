@@ -15,6 +15,7 @@ Hair curves (the `Curves` object): editing them and attaching them to a surface,
 | `window.blood` | `sculpt_curves.brush_stroke`, `select_grow`, `min_distance_edit`, `curves.select_linked_pick` | `sculpt_ops.cc`, `select_linked_pick.cc` |
 | `draw.blood` | `curves.draw`, with `pkg/curve_fit` | `curves_draw.cc` |
 | `pen.blood` | `curves.pen` | `curves_pen.cc` |
+| `pkg/physics/hair_curves.blood` | `curves.convert_to_particle_system`, `convert_from_particle_system` | `curves_ops.cc` |
 | `stroke.blood`, `brushes.blood` | the brushes Selection Paint, Comb, Snake Hook, Grow/Shrink, Pinch, Smooth, Cut and Delete | `sculpt_brush.cc`, `sculpt_*.cc` |
 | `ground.blood` | the brushes Puff and Slide, the surface that hides hair, and hair that collides with it | `sculpt_puff.cc`, `sculpt_slide.cc`, `curve_constraints.cc` |
 | `grow.blood` | the brushes Add and Density | `sculpt_add.cc`, `sculpt_density.cc`, `add_curves_on_mesh.cc` |
@@ -39,10 +40,12 @@ The selection is in the attributes `.selection`, `.selection_handle_left` and `.
 - Add and Density with the brush as a ball, on a ground of several triangles. Blender visits them in the order of an outside library's search tree, and each takes its random numbers in turn. The checks use one triangle there, and the whole ground with the brush as a circle. Blender's random number is fixed by `fixed_random.c`.
 - After Draw, `cyclic` of a new open curve when other curves have that attribute, and a line of two points with the method Refit. Blender reads memory there that was never set.
 - The pen's double click, and how far it moves whole points and free handles. A simulated mouse cannot click twice, and says that it was already where it is. `pen_tests.blood` covers both.
+- `curves.convert_to_particle_system` for a root whose nearest place on the surface is an edge: it may go to the face on either side.
 - From edit to sculpt mode with several objects: Blender leaves the others in edit mode.
 
 ## Not ported yet
 
 - The brushes see the hair and its surface as the data has them, not as modifiers change them.
 - Drawing on surfaces: a line lies in the plane of the 3D cursor or of the object.
-- Conversion from and to particle hair, and `object.curves_empty_hair_add`.
+- `object.curves_empty_hair_add`.
+- `curves.convert_from_particle_system` takes hair that was edited without what the settings do to it (children, kink, length).

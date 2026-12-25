@@ -116,6 +116,55 @@ class Plain:
         return numpy.asarray(values, numpy.float32).ravel().tolist()
 
 
+def systems(w):
+    """The particle systems of all objects, with their hairs."""
+    lines, out = [], {}
+    for ob in sorted(bpy.data.objects, key=lambda o: o.name):
+        for m in ob.modifiers:
+            if m.type != "PARTICLE_SYSTEM":
+                continue
+            p, s = m.particle_system, m.particle_system.settings
+            lines.append("%s %s %s %s %s %d %d %d %s" % (ob.name, m.name, p.name, s.name, s.type, s.count, s.display_step, s.hair_step, s.render_type))
+            if not p.is_edited:
+                continue
+            out[p.name + " sizes"] = items.values([len(x.hair_keys) for x in p.particles], w, 1)
+            out[p.name + " keys"] = items.values([v for x in p.particles for k in x.hair_keys for v in (*k.co_local, k.time, k.weight)], w, 5)
+    out["systems"] = items.text(lines)
+    return out
+
+
+def particles(case, w):
+    """Curves to particle hair, or particle hair to curves. "grow" has the settings of a hair system on the first mesh,
+    which is active then."""
+    with open(case["shapes"]) as f:
+        shapes = json.load(f)
+    for spec in case.get("meshes", ()):
+        add_mesh(spec)
+    obs = [add(spec, shapes) for spec in case.get("objects", ())]
+    bpy.ops.object.select_all(action="DESELECT")
+    ground = bpy.data.objects[case["meshes"][0]["name"]]
+    for left in list(bpy.data.particles):
+        bpy.data.particles.remove(left)
+    with drivers.window_override():
+        if "grow" in case:
+            bpy.context.view_layer.objects.active = ground
+            bpy.ops.object.particle_system_add()
+            for key, value in {"type": "HAIR", **case["grow"]}.items():
+                setattr(ground.particle_systems[0].settings, key, value)
+        for ob in obs:
+            ob.select_set(True)
+            bpy.context.view_layer.objects.active = obs[0]
+        for op in case["ops"]:
+            if op.endswith("from_particle_system"):
+                bpy.context.view_layer.objects.active = ground
+            bpy.context.view_layer.update()
+            result = getattr(bpy.ops.curves, op)("EXEC_DEFAULT")
+            if "FINISHED" not in result:
+                raise RuntimeError("the operator answered %s" % sorted(result))
+        bpy.context.view_layer.update()
+        return {"out": {**everything(w), **systems(w)}, "changed": True}
+
+
 def run(case, w):
     with open(case["shapes"]) as f:
         shapes = json.load(f)
