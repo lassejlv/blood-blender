@@ -62,13 +62,19 @@ class Elements(CollectionSource):
 
     def column(self, obj, attr):
         if self.name == "polygons" and attr == "vertices":
-            return None
+            return column(obj._id, "loops", "vertex_index")
         return column(obj._id, self.name, attr)
 
     def set_column(self, obj, attr, seq):
-        p = struct(self.type_name).find(attr)
-        call("mesh.set", obj._id, self.name, attr, 0, *packed(seq, p.type))
+        name = self.name
+        if name == "polygons" and attr == "vertices":
+            name, attr = "loops", "vertex_index"
+        call("mesh.set", obj._id, name, attr, 0, *packed(seq, "INT" if name == "loops" else struct(self.type_name).find(attr).type))
         return True
+
+    def size(self, obj, attr):
+        """How many numbers there are, when that is not the same for each item."""
+        return call("mesh.count", obj._id, "loops") if self.name == "polygons" and attr == "vertices" else None
 
 
 for _n, _t in LISTS.items():
@@ -158,7 +164,7 @@ for _n, _s in (("vertices", "MeshVertices"), ("edges", "MeshEdges"), ("loops", "
 
 def grow(self, name, count):
     if count < 0:
-        raise RuntimeError("Error: Vertices count must be positive")
+        raise RuntimeError("Error: Vertices count must be positive\n")
     if count:
         call("mesh.add", self._obj._id, name, count)
 
@@ -543,7 +549,7 @@ def new_attribute(self, name, type, domain):
 def remove_attribute(self, attribute):
     name = attribute_name(attribute)
     if name in [b[0] for b in BUILT_IN]:
-        raise RuntimeError("Error: Attribute is not part of this geometry")
+        raise RuntimeError("Error: Attribute is not part of this geometry\n")
     call("mesh.attribute_remove", self._obj._id, name)
 
 
@@ -649,7 +655,7 @@ def new_group(self, name="Group"):
     ob = self._obj
     data = groups_data(ob)
     if data is None:
-        raise RuntimeError("Error: Cannot add vertex groups to this object" )
+        raise RuntimeError("Error: Cannot add vertex groups to this object\n" )
     name = unique_name(name, self.keys())
     call("doc.set_raw", data._id, "vertex_groups", group_list(ob) + [{"name": name, "lock_weight": False}])
     _active_group[ob._id] = name
@@ -698,7 +704,6 @@ def group_weight(self, index):
     for g, w in call("mesh.weights", groups_data(block(self))._id, index):
         if g == i:
             return w
-    raise RuntimeError("Error: Vertex not in group")
+    raise RuntimeError("Error: Vertex not in group\n")
 
 
-clamp  # noqa: B018

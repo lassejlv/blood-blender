@@ -248,7 +248,7 @@ def missing(name):
     return info(name, supported=False, version=(0, 0, 0), version_string="Unknown")
 
 
-class App(Info):
+class app(Info):
     """This object contains application values that remain unchanged during runtime."""
     __slots__ = ()
     _options = {"debug": False, "debug_depsgraph": False, "debug_depsgraph_build": False, "debug_depsgraph_eval": False, "debug_depsgraph_tag": False,
@@ -350,7 +350,7 @@ class App(Info):
             elif not isinstance(value, bool) and value not in (0, 1):
                 raise TypeError("bpy.app.%s can only be True/False" % name)
             self._options[name] = value
-        elif isinstance(getattr(App, name, None), property):
+        elif isinstance(getattr(app, name, None), property):
             object.__setattr__(self, name, value)
         elif name in self._names:
             raise AttributeError("readonly attribute")
@@ -358,7 +358,7 @@ class App(Info):
             raise AttributeError("'app' object has no attribute '%s'" % name)
 
     def __dir__(self):
-        return sorted(set(dir(tuple)) | set(self._names) | set(self._options) | {k for k in vars(App) if not k.startswith("_")})
+        return sorted(set(dir(tuple)) | set(self._names) | set(self._options) | {k for k in vars(app) if not k.startswith("_")})
 
 
 def _is_job_running(job_type):
@@ -369,9 +369,9 @@ def _is_job_running(job_type):
     return False
 
 
-App.is_job_running = staticmethod(_is_job_running)
+app.is_job_running = staticmethod(_is_job_running)
 _paths = {"binary": sys.argv[0] if sys.argv else ""}
-module = App((
+module = app((
     (5, 3, 1), (5, 3, 21), "5.3.1", "release", True, "--factory-startup" in sys.argv, False, False, b"2026-12-08", b"01:31:17", 0, b"", b"", b"blood", b"main",
     b"Darwin" if sys.platform == "darwin" else b"Linux", b"Release", b"", b"", b"", b"Blood", missing("alembic"), missing("usd"),
     info("ffmpeg", supported=False, avcodec_version=None, avcodec_version_string="Unknown"), info("ocio", supported=True, version=(0, 0, 0), version_string="Unknown"),

@@ -41,6 +41,7 @@ for n in dir(bpy.types):
     b=getattr(t,'bl_rna',None)
     if b is None: continue
     if '_OT_' in n or '_MT_' in n or '_PT_' in n or '_UL_' in n or '_HT_' in n: continue
+    if t.__module__ not in ('bpy.types','bpy_types','_bpy_types'): continue
     base=b.base
     own=[p for p in b.properties if not base or p.identifier not in base.properties]
     fb=set(f.identifier for f in base.functions) if base else set()
@@ -49,7 +50,7 @@ for n in dir(bpy.types):
     if b.nested: d['ne']=b.nested.identifier
     np=b.name_property
     if np: d['np']=np.identifier
-    d['p']=[prop(p) for p in own if p.identifier!='rna_type']
+    d['p']=[prop(p) for p in own if p.identifier!='rna_type' and not p.is_runtime]
     fs=[]
     for f in b.functions:
         if f.identifier in fb: continue
@@ -116,6 +117,118 @@ for name in dir(bpy.types):
             own[p.identifier] = val(getattr(n, p.identifier))
         nodes[name] = {"n": n.name, "t": n.type, "w": n.width, "i": [socket(k) for k in n.inputs], "o": [socket(k) for k in n.outputs], "p": own}
         break
+
+# How things start, which the defaults of the properties do not always tell: from new data of each type.
+# "at": the value, "live": a struct that is there from the start, "np": no path leads to the struct.
+raws = {n: {p["id"]: p for p in d["p"]} for n, d in out.items()}
+seen = set()
+
+
+def raw_of(rna, name):
+    while rna is not None:
+        if name in raws.get(rna.identifier, {}):
+            return rna.identifier, raws[rna.identifier][name]
+        rna = rna.base
+    return None, None
+
+
+def visit(o, depth=0):
+    rna = o.bl_rna
+    if depth and rna.identifier in out and not isinstance(o, bpy.types.ID):
+        try:
+            o.path_from_id()
+        except ValueError:
+            out[rna.identifier]["np_"] = 1
+    for p in rna.properties:
+        owner, raw = raw_of(rna, p.identifier)
+        if raw is None or p.identifier == "rna_type":
+            continue
+        try:
+            v = getattr(o, p.identifier)
+        except Exception:
+            continue
+        key = rna.identifier, p.identifier
+        if p.type == "POINTER":
+            if isinstance(v, bpy.types.bpy_struct) and not isinstance(v, bpy.types.ID):
+                raw["live"] = 1
+                if key not in seen and depth < 5:
+                    seen.add(key)
+                    visit(v, depth + 1)
+        elif p.type != "COLLECTION" and owner + "." + p.identifier not in seen:
+            seen.add(owner + "." + p.identifier)
+            v = val(v)
+            while isinstance(v, list) and v and isinstance(v[0], list):
+                v = [y for x in v for y in x]
+            start = raw.get("v")
+            if start is None:
+                start = {"BOOLEAN": False, "INT": 0, "FLOAT": 0.0, "STRING": "", "ENUM": ""}[p.type]
+                if getattr(p, "is_array", False):
+                    start = [start] * p.array_length
+            if v is not None and v != start and p.identifier not in ("name", "name_full", "id_type", "session_uid", "users", "deep_hash", "type", "threads"):
+                raw["at"] = v
+
+
+def pathless(o, depth=0):
+    """Marks the types of the items of lists that no path leads to."""
+    for p in o.bl_rna.properties:
+        if p.type != "COLLECTION" or p.is_runtime or isinstance(o, bpy.types.BlendData):
+            continue
+        try:
+            item = getattr(o, p.identifier)[0]
+        except Exception:
+            continue
+        if not isinstance(item, bpy.types.bpy_struct) or isinstance(item, bpy.types.ID) or item.bl_rna.identifier in checked:
+            continue
+        checked.add(item.bl_rna.identifier)
+        try:
+            item.path_from_id()
+        except ValueError:
+            if item.bl_rna.identifier in out:
+                out[item.bl_rna.identifier]["np_"] = 1
+        if depth < 3:
+            pathless(item, depth + 1)
+
+
+checked = set()
+bpy.data.meshes["Cube"].calc_loop_triangles()
+for f in (bpy.data.meshes["Cube"], bpy.data.objects["Cube"], bpy.context.scene, bpy.data.collections[0]):
+    pathless(f)
+fresh = []
+for plural in ("meshes", "cameras", "materials", "worlds", "collections", "armatures", "lattices", "metaballs", "speakers", "volumes", "pointclouds", "hair_curves", "grease_pencils", "actions", "brushes",
+               "linestyles", "masks", "movieclips", "paint_curves", "palettes", "particles", "texts", "cache_files"):
+    try:
+        fresh.append(getattr(bpy.data, plural).new("fresh"))
+    except Exception as e:
+        print("no fresh", plural, e)
+for t in ("POINT", "SUN", "SPOT", "AREA"):
+    fresh.append(bpy.data.lights.new("fresh", t))
+for t in ("CURVE", "SURFACE", "FONT"):
+    fresh.append(bpy.data.curves.new("fresh", t))
+for t in ("SPHERE", "PLANE", "VOLUME"):
+    fresh.append(bpy.data.lightprobes.new("fresh", t))
+fresh.append(bpy.data.images.new("fresh", 4, 4))
+for i in bpy.types.Texture.bl_rna.properties["type"].enum_items:
+    fresh.append(bpy.data.textures.new("fresh", i.identifier))
+fresh.append(bpy.data.objects.new("fresh", bpy.data.meshes.new("fresh2")))
+fresh += trees
+fresh.append(bpy.data.scenes["Scene"])
+visit(bpy.context.scene.view_settings, 1)
+visit(bpy.context.scene.render.image_settings, 1)
+for f in fresh:
+    visit(f)
+ob = bpy.data.objects.new("fresh3", fresh[0])
+bpy.context.collection.objects.link(ob)
+for t in refine["Modifier"]:
+    try:
+        visit(ob.modifiers.new("m", t), 1)
+    except Exception:
+        pass
+for t in refine["Constraint"]:
+    visit(ob.constraints.new(t), 1)
+visit(bpy.context.preferences, 1)
+visit(bpy.context.view_layer, 1)
+visit(bpy.context.window_manager, 1)
+visit(ob.animation_data_create(), 1)
 text = bpy.app.translations
 contexts = {k: [getattr(text.contexts, k), c] for c, k in text.contexts_C_to_py.items()}
 result = {"contexts": contexts, "nodes": nodes, "structs": out, "refine": refine, "version": bpy.app.version_string,

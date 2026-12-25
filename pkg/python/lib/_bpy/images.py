@@ -18,7 +18,7 @@ def load(collection, path, check_existing):
             if bpy.path.abspath(i.filepath) == full:
                 return i
     if not os.path.isfile(full):
-        raise RuntimeError("Error: Cannot read '%s': No such file or directory" % path)
+        raise RuntimeError("Error: Cannot read '%s': No such file or directory\n" % path)
     image = new_block("IMAGE", os.path.basename(full))
     image.filepath = path
     return image

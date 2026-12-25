@@ -22,12 +22,11 @@ SHADER_KINDS = {"MATERIAL": ("ShaderNodeBsdfPrincipled", "Principled BSDF", "BSD
 
 def default_tree(kind):
     """The tree that a new material, world or light starts with."""
-    tree = new_block("NODE_TREE", "Shader Nodetree")
+    tree = new_block("NODE_TREE", "World Nodetree" if kind == "WORLD" else "Shader Nodetree")
     first, name, socket, output, title = SHADER_KINDS[kind]
     a, b = describe(first, name, (-200.0, 100.0)), describe(output, title, (200.0, 100.0))
-    if kind == "WORLD":
-        a["inputs"][0]["default_value"] = a["inputs"][0]["default_value"]
-    call("doc.set_raw", tree, "nodes", [a, b])
+    call("node.add", tree, a)
+    call("node.add", tree, b)
     call("doc.set_raw", tree, "links", [{"from_node": name, "from_socket": socket, "to_node": title, "to_socket": "Surface", "is_muted": False}])
     return tree
 
@@ -40,7 +39,7 @@ def describe(idname, name, location=(0.0, 0.0)):
         return made
     info = NODES.get(idname)
     if info is None:
-        raise RuntimeError("Error: Node type %s undefined" % idname)
+        raise RuntimeError("Error: Node type %s undefined\n" % idname)
 
     def socket(k):
         return {"name": k[0], "identifier": k[1], "type": k[2], "default_value": k[3], "default_input": "VALUE", "attribute_domain": "POINT", "hide": False, "enabled": bool(k[5])}
@@ -59,10 +58,10 @@ def new_node(self, type):
     from .objects import unique_name
     tree = self._obj
     if type not in NODES and not schema.has(type):
-        raise RuntimeError("Error: Node type %s undefined" % type)
+        raise RuntimeError("Error: Node type %s undefined\n" % type)
     title = NODES[type]["n"] if type in NODES else struct(type).name
     name = unique_name(title.split(".")[0], self.keys())
-    call("node.add", tree._id, describe(type, name))
+    call("node.add", tree, describe(type, name))
     for n in self:
         n.select = n.select
     return self[name]
@@ -72,14 +71,14 @@ def new_node(self, type):
 def remove_node(self, node):
     names = self.keys()
     if node is None or node._id != self._obj._id or node.name not in names:
-        raise RuntimeError("Error: Unable to locate node '%s' in node tree" % getattr(node, "name", ""))
-    call("node.remove", self._obj._id, names.index(node.name))
+        raise RuntimeError("Error: Unable to locate node '%s' in node tree\n" % getattr(node, "name", ""))
+    call("node.remove", self._obj, names.index(node.name))
 
 
 @function("Nodes.clear")
 def clear_nodes(self):
     while len(self):
-        call("node.remove", self._obj._id, len(self) - 1)
+        call("node.remove", self._obj, len(self) - 1)
 
 
 _active = {}
@@ -193,7 +192,7 @@ def new_link(self, input, output, verify_limits=True, handle_dynamic_sockets=Fal
     if not a.is_output:
         a, b = b, a
     if a.is_output == b.is_output:
-        raise RuntimeError("Error: Same input/output direction of sockets")
+        raise RuntimeError("Error: Same input/output direction of sockets\n")
     tree = self._obj._id
     links = call("doc.get", tree, "links")
     new = {"from_node": a.node.name, "from_socket": a.identifier, "to_node": b.node.name, "to_socket": b.identifier, "is_muted": False}
@@ -210,7 +209,7 @@ def remove_link(self, link):
     links = call("doc.get", self._obj._id, "links")
     i = int(link._path.rpartition("[")[2][:-1])
     if link._id != self._obj._id or i >= len(links):
-        raise RuntimeError("Error: Unable to locate link in node tree")
+        raise RuntimeError("Error: Unable to locate link in node tree\n")
     del links[i]
     call("doc.set_raw", self._obj._id, "links", links)
 
@@ -251,13 +250,26 @@ for _n in ("Material.use_nodes", "World.use_nodes"):
 
 @getter("Light.use_nodes")
 def light_use_nodes(self):
-    return call("doc.get", self._id, "node_tree") is not None
+    return True
 
 
 @setter("Light.use_nodes")
 def set_light_use_nodes(self, v):
-    if v and call("doc.get", self._id, "node_tree") is None:
-        call("doc.set_raw", self._id, "node_tree", default_tree("LIGHT"))
+    pass
+
+
+@getter("Material.node_tree", "World.node_tree", "Light.node_tree")
+def owned_tree(self):
+    """Each of these has a tree in Blender. Here one without a tree looks like the tree it would start with, so it
+    gets that one when a script looks at it."""
+    tree = call("doc.get", self._id, "node_tree")
+    if tree is None:
+        kind = "MATERIAL" if self.bl_rna.identifier == "Material" else "WORLD" if self.bl_rna.identifier == "World" else "LIGHT"
+        tree = default_tree(kind)
+        call("doc.set_raw", self._id, "node_tree", tree)
+        if kind == "WORLD":
+            tree.nodes["Background"].inputs[0].default_value = tuple(self.color) + (1.0,)
+    return tree
 
 
 # The interface of a group: here it is only sockets, inputs and outputs apart.
@@ -289,7 +301,7 @@ def new_interface_socket(self, name, description="", in_out="INPUT", socket_type
     if socket_type == "DEFAULT":
         socket_type = "NodeSocketFloat"
     if socket_type not in TYPES:
-        raise RuntimeError("Error: Type '%s' is not supported" % socket_type)
+        raise RuntimeError("Error: Type '%s' is not supported\n" % socket_type)
     side = "inputs" if in_out == "INPUT" else "outputs"
     have = call("doc.get", self._id, side)
     used = {s["identifier"] for w in ("inputs", "outputs") for s in call("doc.get", self._id, w)}
@@ -298,7 +310,7 @@ def new_interface_socket(self, name, description="", in_out="INPUT", socket_type
         k += 1
     value = {"VALUE": 0.0, "INT": 0, "BOOLEAN": False, "VECTOR": [0.0] * 3, "ROTATION": [0.0] * 3, "RGBA": [0.0, 0.0, 0.0, 1.0], "STRING": ""}.get(TYPES[socket_type])
     new = {"name": name, "identifier": "Socket_%d" % k, "type": TYPES[socket_type], "default_value": value}
-    call("doc.set_raw", self._id, side, have + [new])
+    call("node.sockets", self, "", side == "outputs", have + [new])
     i = interface_items(self).index((side, len(have)))
     return interface_item(self, i)
 
@@ -306,7 +318,7 @@ def new_interface_socket(self, name, description="", in_out="INPUT", socket_type
 @function("NodeTreeInterface.clear")
 def clear_interface(self):
     for side in ("inputs", "outputs"):
-        call("doc.set_raw", self._id, side, [])
+        call("node.sockets", self, "", side == "outputs", [])
 
 
 @function("NodeTreeInterface.remove")
@@ -314,7 +326,7 @@ def remove_interface(self, item, move_content_to_parent=True):
     side, _, i = item._path.partition("[")
     have = call("doc.get", self._id, side)
     del have[int(i[:-1])]
-    call("doc.set_raw", self._id, side, have)
+    call("node.sockets", self, "", side == "outputs", have)
 
 
 getter("NodeTreeInterfaceItem.item_type")(lambda self: "SOCKET")
@@ -324,5 +336,3 @@ getter("NodeTreeInterfaceSocket.name")(lambda self: call("doc.get", self._id, se
 setter("NodeTreeInterfaceSocket.name")(lambda self, v: call("doc.set_raw", self._id, self._path + ".name", v))
 getter("NodeTreeInterfaceSocket.identifier")(lambda self: call("doc.get", self._id, self._path + ".identifier"))
 getter("NodeTreeInterfaceSocket.socket_type", "NodeTreeInterfaceSocket.bl_socket_idname")(lambda self: SOCKETS[call("doc.get", self._id, self._path + ".type")])
-
-quoted  # noqa: B018

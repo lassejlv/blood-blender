@@ -4,6 +4,7 @@
 its data-block and the path from there, and asks the program. When the data is gone, the program
 says so, and that becomes a ReferenceError."""
 import math
+from weakref import WeakValueDictionary
 
 from _blood import call, hooks
 from mathutils import Color, Euler, Matrix, Quaternion, Vector
@@ -133,6 +134,11 @@ class Method:
         raise AttributeError('bpy_struct: attribute "%s" from "%s" is read-only' % (self.rna.identifier, obj.bl_rna.identifier))
 
 
+class FUNCTION:
+    """What Blender's messages call the owner of an argument."""
+    identifier = "Function"
+
+
 class BoundFunction:
     """A function of the program, ready to be called."""
     __slots__ = ("_m", "_self", "_cls")
@@ -157,7 +163,7 @@ class BoundFunction:
         m = self._m
         name = m.owner.identifier + "." + m.rna.identifier
         inputs = [p for p in m.rna.parameters if not p.is_output]
-        if len(args) > len(inputs):
+        if len(args) + len(kw) > len(inputs):
             raise TypeError("%s(): takes at most %d arguments, got %d" % (name, len(inputs), len(args) + len(kw)))
         values = []
         for i, p in enumerate(inputs):
@@ -172,7 +178,7 @@ class BoundFunction:
             else:
                 values.append(p.start())
                 continue
-            values.append(checked(v, p, "%s(): error with %s \"%s\" -" % (name, "argument %d," % (i + 1) if i < len(args) else "keyword argument", p.identifier), m.owner))
+            values.append(checked(v, p, "%s(): error with %s \"%s\" - " % (name, "argument %d," % (i + 1) if i < len(args) else "keyword argument", p.identifier), FUNCTION))
         if kw:
             raise TypeError("%s(): was called with invalid keyword argument(s) (%s), expected (%s)" % (
                 name, ", ".join(kw), ", ".join(p.identifier for p in inputs)))
@@ -197,7 +203,7 @@ class bpy_struct:
             self = object.__new__(cls)
             self._id, self._path, self._data = args[0]._id, args[0]._path, args[0]._data
             return self
-        if args:
+        if args or cls.__module__ == "bpy.types":
             raise TypeError("bpy_struct.__new__(struct): expected a single argument")
         self = object.__new__(cls)
         self._id, self._path, self._data = 0, "", {}
@@ -223,6 +229,14 @@ class bpy_struct:
     def __bool__(self):
         return True
 
+    def __setattr__(self, name, value):
+        try:
+            object.__setattr__(self, name, value)
+        except AttributeError as e:
+            if "no __dict__" not in str(e):
+                raise
+            raise AttributeError("'%s' object has no attribute '%s'" % (type(self).__name__, name)) from None
+
     def __str__(self):
         s = self.bl_rna
         try:
@@ -233,14 +247,24 @@ class bpy_struct:
         return "<bpy_struct, %s%s at 0x%012x>" % (s.identifier, "" if name is None else '("%s")' % name, self.as_pointer())
 
     def __repr__(self):
-        if self._data is not None or not self._id:
+        if self.bl_rna.identifier == "WindowManager":
+            return "bpy.data.window_managers['WinMan']"
+        if not self._id:
             return str(self)
         try:
             alive(self)
         except ReferenceError:
             return str(self)
         block = block_of(self._id)
+        if block.is_embedded_data:
+            from .data import embedded
+            text = repr(embedded()[self._id]) + ".node_tree"
+            return text + "." + self._path if self._path else text
         text = "bpy.data.%s[%r]" % (plural_of(self._id), block.name)
+        if self.bl_rna.identifier == "NodeLink":
+            return text
+        if self._path and self.bl_rna.pathless:
+            return text + "..." + self.bl_rna.identifier
         return text + "." + self._path if self._path else text
 
     # Custom properties.
@@ -268,9 +292,14 @@ class bpy_struct:
 
     def __setitem__(self, key, value):
         if not isinstance(key, str):
-            raise TypeError("bpy_struct[key]: only strings are allowed as keys of ID properties")
+            raise KeyError("invalid id-property key, expected a string, not a %s" % type_name(key))
         if not supports_custom(self.bl_rna):
             raise TypeError("bpy_struct[key] = val: id properties not supported for this type")
+        if len(key.encode()) > 63:
+            raise KeyError("the length of IDProperty names is limited to 63 characters")
+        if value is None:
+            self._store(key, None)
+            return
         from .idprop import plain
         self._store(key, plain(value, key))
 
@@ -289,7 +318,7 @@ class bpy_struct:
 
     def __delitem__(self, key):
         if key not in self._bag():
-            raise KeyError('bpy_struct[key]: key "%s" not found' % key)
+            raise KeyError("property not found in group")
         self._store(key, None)
 
     def __contains__(self, key):
@@ -302,15 +331,17 @@ class bpy_struct:
 
     def keys(self):
         """Returns the keys of this objects custom properties."""
-        return list(self._bag())
+        return self.id_properties_ensure().keys()
 
     def values(self):
-        return [self[k] for k in self._bag()]
+        return self.id_properties_ensure().values()
 
     def items(self):
-        return [(k, self[k]) for k in self._bag()]
+        return self.id_properties_ensure().items()
 
     def get(self, key, default=None, /):
+        if not isinstance(key, str):
+            raise TypeError("get() argument 1 must be str, not %s" % type_name(key))
         return self[key] if key in self._bag() else default
 
     def pop(self, key, default=MISSING, /):
@@ -383,7 +414,7 @@ class bpy_struct:
 
     def path_from_id(self, property="", index=-1, /):
         """Returns the data path from the ID to this object (string)."""
-        if self._data is not None and not self._id:
+        if self._data is not None and not self._id or self.bl_rna.pathless:
             raise ValueError("%s.path_from_id() does not support path creation for this type" % self.bl_rna.identifier)
         path = public_path(self)
         if property:
@@ -463,7 +494,7 @@ BLOCKS = [
     ("Speaker", "speakers", "SPEAKER"), ("LightProbe", "lightprobes", "LIGHT_PROBE"), ("Volume", "volumes", "VOLUME"),
     ("PointCloud", "pointclouds", "POINT_CLOUD"), ("Curves", "hair_curves", "CURVES"), ("GreasePencil", "grease_pencils", "GREASE_PENCIL"),
     ("Image", "images", "IMAGE"), ("VectorFont", "fonts", "FONT"), ("Sound", "sounds", "SOUND"), ("Action", "actions", "ACTION"),
-    ("Library", "libraries", "LIBRARY"),
+    ("Library", "libraries", "LIBRARY"), ("MovieClip", "movieclips", "MOVIE_CLIP"),
 ]
 KIND_OF = {t: k for t, _, k in BLOCKS}
 PLURALS = {p: (t, k) for t, p, k in BLOCKS}
@@ -482,9 +513,17 @@ def block_of(n):
     name = BLOCKS[kind_index(n)][0]
     if name in schema.REFINE:
         name = refined(name, n, "")
-    self = object.__new__(classes.get(name) or class_of(struct(name)))
-    self._id, self._path, self._data = n, "", None
+    cls = classes.get(name) or class_of(struct(name))
+    self = blocks.get(n)
+    if type(self) is not cls:
+        self = object.__new__(cls)
+        self._id, self._path, self._data = n, "", None
+        blocks[n] = self
     return self
+
+
+#: The objects that scripts hold for data-blocks: the same data-block is the same object.
+blocks = WeakValueDictionary()
 
 
 def refined(name, n, path):
@@ -503,7 +542,7 @@ def alive(obj):
     if obj._data is None and obj._id:
         if not call("doc.has", obj._id):
             raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__)
-        if obj._path and "[" in obj._path and obj._path.partition("[")[0] not in VIRTUAL:
+        if obj._path and "[" in obj._path and ".at[" not in obj._path and obj._path.partition("[")[0] not in VIRTUAL:
             try:
                 call("doc.len", obj._id, obj._path)
             except (AttributeError, IndexError):
@@ -623,27 +662,32 @@ def get(obj, prop):
                 v = data[name] = []
             return bpy_prop_collection(obj, prop, v)
         if v is MISSING:
-            if kind == "POINTER" and prop.is_nested and prop.is_never_none:
-                v = data[name] = {}
+            if kind == "POINTER" and prop.is_nested and prop.is_live:
+                v = data[name] = {} if not isinstance(data, Unported) else _extra.setdefault((obj._id, step(obj._path, name)), Unported(data.name + "." + name))
             else:
                 v = prop.start()
                 if isinstance(v, list):
                     data[name] = v
         if kind == "POINTER":
-            return make(class_of(prop.fixed_type), 0, "", v) if type(v) is dict else v
+            return make(class_of(prop.fixed_type), obj._id, step(obj._path, name), v) if isinstance(v, dict) else v
         return to_python(obj, prop, v)
     path = step(obj._path, name)
     if kind == "COLLECTION":
+        if obj._id and not call("doc.has", obj._id):
+            raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__)
         return bpy_prop_collection(obj, prop)
     try:
         v = call("doc.get", obj._id, path)
     except (IndexError, ReferenceError):
         raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__) from None
     except AttributeError:
-        # Not in the property system of this port: what Blender starts with.
+        # Not in the property system of this port: what a script put there, or what Blender starts with.
+        if (obj._id, path) in _kept:
+            v = _kept[obj._id, path]
+            return v if kind == "POINTER" else to_python(obj, prop, v, False)
         if kind == "POINTER":
-            if prop.is_nested and prop.is_never_none:
-                return make(class_of(prop.fixed_type), 0, "", _extra.setdefault((obj._id, path), Unported(obj.bl_rna.identifier + "." + name)))
+            if prop.is_nested and prop.is_live:
+                return make(class_of(prop.fixed_type), obj._id, path, _extra.setdefault((obj._id, path), Unported(obj.bl_rna.identifier + "." + name)))
             return None
         return to_python(obj, prop, prop.start(), False)
     if kind == "POINTER":
@@ -653,8 +697,22 @@ def get(obj, prop):
     return to_python(obj, prop, v)
 
 
+#: What scripts gave to properties that this port does not have, by data-block and path.
+_kept = {}
+_told = set()
+
+
+def tell(name):
+    """Says once that a property does nothing here."""
+    if name not in _told:
+        _told.add(name)
+        import sys
+        print("Warning: %s is not in this port of Blender yet: the value is kept while the program runs, and changes nothing" % name, file=sys.stderr)
+
+
 class Unported(dict):
-    """Settings that this port does not have. They read as Blender's defaults and cannot be set."""
+    """Settings that this port does not have. They read as Blender's defaults. What a script sets is kept while the
+    program runs."""
     __slots__ = ("name",)
 
     def __init__(self, name):
@@ -841,7 +899,7 @@ def scalar(value, prop, prefix, owner):
         except AttributeError:
             raise TypeError("%s expected an int type, not %s" % (where, type_name(value))) from None
         if not -0x80000000 <= n <= 0x7fffffff:
-            raise ValueError("%s value not in 'int' range (-2147483647 - 1, 2147483647)" % where)
+            raise ValueError("%s value not in 'int' range ((-0x7fffffff - 1), 0x7fffffff)" % where)
         return n
     raise TypeError(where)
 
@@ -877,26 +935,33 @@ def checked(value, prop, prefix, owner):
         if not prop.is_array:
             v = scalar(value, prop, prefix, owner)
             return v if kind == "BOOLEAN" else clamp([v], prop)[0]
-        if isinstance(value, str) or not hasattr(value, "__len__") and not hasattr(value, "__iter__"):
-            raise TypeError("%s sequence expected at dimension 1, not '%s'" % (where, type_name(value)))
+        word = {"FLOAT": "float", "INT": "int", "BOOLEAN": "boolean"}[kind]
+        if not hasattr(value, "__len__") and not hasattr(value, "__iter__"):
+            raise TypeError("%s sequence expected at dimension 1, not '%s'" % (prefix, type_name(value)))
         if not hasattr(value, "__len__"):
             value = list(value)
-        n = prop.array_length
+        # An argument of any length says that it has one item.
+        n = prop.array_length if owner is not FUNCTION or prop.array_length > 1 else 0
         dims = [d for d in prop.array_dimensions if d]
+        if len(dims) > 1:
+            for x in value:
+                if not hasattr(x, "__len__"):
+                    raise TypeError("%s expected a sequence of %s, not %s" % (prefix, word, type_name(x)))
         items = leaves(value, len(dims))
         if n and len(dims) > 1 and len(value) != dims[0] and len(value) != n:
-            raise ValueError("%s sequences of dimension 0 should contain %d items, not %d" % (where, dims[0], len(value)))
+            raise ValueError("%s sequences of dimension 0 should contain %d items, not %d" % (prefix, dims[0], len(value)))
+        out = []
+        if isinstance(value, str):
+            raise TypeError("%s expected sequence items of type %s, not str" % (prefix, word))
         if n and len(items) != n:
             if len(dims) == 1:
-                raise ValueError("%s sequences of dimension 0 should contain %d items, not %d" % (where, n, len(items)))
-            raise ValueError("%s, sequence must have %d items total, not %d" % (where, n, len(items)))
-        out = []
-        word = {"FLOAT": "float", "INT": "int", "BOOLEAN": "boolean"}[kind]
+                raise ValueError("%s sequences of dimension 0 should contain %d items, not %d" % (prefix, n, len(items)))
+            raise ValueError("%s sequence must have %d items total, not %d" % (prefix, n, len(items)))
         for x in items:
             try:
                 out.append(scalar(x, prop, prefix, owner))
             except (TypeError, ValueError):
-                raise TypeError("%s expected sequence items of type %s, not %s" % (where, word, type_name(x))) from None
+                raise TypeError("%s expected sequence items of type %s, not %s" % (prefix, word, type_name(x))) from None
         return out if kind == "BOOLEAN" else clamp(out, prop)
     if kind == "STRING":
         if value is None:
@@ -944,6 +1009,8 @@ def put(obj, prop, value, prefix, write=None):
         assign(obj, prop, value, prefix)
         return
     v = checked(value, prop, prefix, obj.bl_rna)
+    if prop.type == "POINTER" and v is not None and v == obj and obj._data is None:
+        raise TypeError("%s %s.%s ID type does not support assignment to itself" % (prefix, slot_owner(obj, prop), prop.identifier))
     store(obj, prop, v, write)
 
 
@@ -957,10 +1024,8 @@ def store(obj, prop, v, write=None):
         return
     name = prop.identifier
     if obj._data is not None:
-        if isinstance(obj._data, Unported):
-            if flat(v) != flat(prop.start()) if isinstance(v, list) else v != prop.start():
-                raise AttributeError("%s.%s is not in this port of Blender yet, so it cannot be set" % (obj._data.name, name))
-            return
+        if isinstance(obj._data, Unported) and (flat(v) != flat(prop.start()) if isinstance(v, list) else v != prop.start()):
+            tell(obj._data.name + "." + name)
         obj._data[name] = v
         return
     if prop.type == "FLOAT" and prop.is_array and prop.subtype == "MATRIX" and prop.array_length in (9, 16):
@@ -972,11 +1037,13 @@ def store(obj, prop, v, write=None):
         raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__) from None
     except AttributeError as e:
         start = prop.start()
-        if (single(v) == single(flat(start)) if prop.type == "FLOAT" and prop.is_array else v == start) and "no such property" in str(e):
+        if (single(flat(v)) == single(flat(start)) if prop.type == "FLOAT" and prop.is_array else v == start) and "no such property" in str(e):
+            _kept.pop((obj._id, step(obj._path, name)), None)
             return
-        if "no such property" in str(e):
-            raise AttributeError("%s.%s is not in this port of Blender yet, so it cannot be set" % (obj.bl_rna.identifier, name)) from None
-        raise
+        if "no such property" not in str(e):
+            raise
+        tell("%s.%s" % (obj.bl_rna.identifier, name))
+        _kept[obj._id, step(obj._path, name)] = v
 
 
 # Arrays
@@ -1230,7 +1297,7 @@ class bpy_prop_collection:
 
     def __setitem__(self, key, value):
         raise TypeError("bpy_prop_collection[key] = value: invalid, this collection doesn't support None assignment" if value is None else
-                        "bpy_prop_collection[key] = value: invalid, expected a '%s' type or None, not a '%s'" % (self._prop.fixed_type.identifier, type_name(value)))
+                        "bpy_prop_collection[key] = value: invalid, expected a StructRNA type or None, not a %s" % type_name(value))
 
     def __delitem__(self, key):
         raise TypeError("del bpy_prop_collection[key]: not supported")
@@ -1249,6 +1316,9 @@ class bpy_prop_collection:
         if not isinstance(key, str):
             raise TypeError("bpy_prop_collection.__contains__: expected a string or a tuple of strings")
         return self.find(key) >= 0
+
+    def __getattr__(self, name):
+        raise AttributeError('bpy_prop_collection: attribute "%s" not found' % name)
 
     def __eq__(self, other):
         if not isinstance(other, bpy_prop_collection):
@@ -1325,8 +1395,9 @@ class bpy_prop_collection:
             raise AttributeError('bpy_prop_collection: attribute "%s" from "%s" is read-only' % (attr, self._prop.fixed_type.identifier))
         source = self._source() if self._items is None else None
         size = seq.size if hasattr(seq, "size") else len(seq)
-        if size != n * width:
-            raise RuntimeError("foreach_set(..) sequence length mismatch given %d, needed %d" % (size, n * width))
+        needed = source.size(self._obj, attr) if hasattr(source, "size") else None
+        if size != (n * width if needed is None else needed):
+            raise RuntimeError("internal error setting the array")
         if source is not None and hasattr(source, "set_column") and source.set_column(self._obj, attr, seq):
             return
         seq = seq.reshape(-1).tolist() if hasattr(seq, "reshape") else list(seq)
@@ -1337,7 +1408,7 @@ class bpy_prop_collection:
             setattr(self._at(i), attr, v)
 
     def __repr__(self):
-        return "<bpy_collection[%d], %s>" % (len(self), type(self).__name__ if type(self) is not bpy_prop_collection else "%s.%s" % (self._obj.bl_rna.identifier, self._prop.identifier))
+        return "<bpy_collection[%d], %s>" % (len(self), self._prop.srna.identifier if self._prop.srna else "%s.%s" % (self._obj.bl_rna.identifier, self._prop.identifier))
 
     __str__ = __repr__
 
@@ -1372,13 +1443,13 @@ def fill_flat(seq, values, name):
     if hasattr(seq, "reshape") and hasattr(seq, "size"):
         import numpy
         if seq.size != len(values):
-            raise RuntimeError("%s(..) sequence length mismatch given %d, needed %d" % (name, seq.size, len(values)))
+            raise RuntimeError("internal error setting the array")
         seq.reshape(-1)[:] = numpy.asarray(values)
         return
     if not hasattr(seq, "__setitem__") or not hasattr(seq, "__len__"):
         raise TypeError("%s(..) expected second argument to be a sequence or buffer, not a %s" % (name, type_name(seq)))
     if len(seq) != len(values):
-        raise RuntimeError("%s(..) sequence length mismatch given %d, needed %d" % (name, len(seq), len(values)))
+        raise RuntimeError("internal error setting the array")
     if isinstance(seq, list):
         seq[:] = values
     else:
@@ -1445,7 +1516,9 @@ def collection_class(s):
             space.setdefault(p.identifier, CollectionSlot(p, a))
         for f in a.own_functions.values():
             space.setdefault(f.identifier, Method(f, a))
-    return type(s.identifier, (bpy_prop_collection,), space)
+    made = type(s.identifier, (bpy_prop_collection,), space)
+    made.__name__ = made.__qualname__ = "bpy_prop_collection"
+    return made
 
 
 class CollectionSlot:
@@ -1520,6 +1593,8 @@ def resolve(obj, path, coerce=True):
         if isinstance(here, bpy_struct) and here.bl_rna.find(name) is None or not isinstance(here, (bpy_struct, bpy_prop_collection)):
             raise error
         here = getattr(here, name)
+        if isinstance(here, MathBase) and path[end:end + 1] == "." and path[end + 1:] in "xyzwrgb" and path[end + 1:]:
+            return getattr(here, path[end + 1:])
         at = end + 1 if path[end:end + 1] == "." else end
     return here
 

@@ -5,6 +5,10 @@ import sys
 import types
 
 
+#: The key of the dictionary that stands for text that a script gave as bytes, which the document has no type for.
+BYTES = "\0bytes"
+
+
 def plain(value, name=""):
     """A value as it is stored, or an exception for what cannot be."""
     from .rna import bpy_struct
@@ -12,12 +16,12 @@ def plain(value, name=""):
         return value
     if isinstance(value, int):
         if not -0x80000000 <= value <= 0x7fffffff:
-            raise OverflowError("signed integer is " + ("greater than maximum" if value > 0 else "less than minimum"))
+            raise OverflowError("Python int too large to convert to C int")
         return value
     if isinstance(value, (float, str)):
         return value
     if isinstance(value, bytes):
-        return value.decode("utf-8", "surrogateescape")
+        return {BYTES: value.decode("latin-1")}
     if isinstance(value, bpy_struct):
         if value._path or value._data is not None:
             raise TypeError("invalid id-property type %s not supported" % type(value).__name__)
@@ -30,7 +34,7 @@ def plain(value, name=""):
         out = {}
         for k in value.keys():
             if not isinstance(k, str):
-                raise KeyError("invalid id-property key, keys must be strings, not a %s" % type(k).__name__)
+                raise KeyError("invalid id-property key, expected a string, not a %s" % type(k).__name__)
             out[k] = plain(value[k], k)
         return out
     if hasattr(value, "tolist"):
@@ -61,6 +65,8 @@ def plain(value, name=""):
 
 def wrap(owner, path, value):
     if isinstance(value, dict):
+        if BYTES in value:
+            return value[BYTES].encode("latin-1")
         return Group(owner, path)
     if isinstance(value, list):
         if value and isinstance(value[0], dict):
@@ -127,11 +133,11 @@ class Array(_Part):
     def __getitem__(self, i):
         v = self._value()
         if isinstance(i, slice):
-            return v[i]
+            return tuple(v[i])
         try:
             return v[i]
         except IndexError:
-            raise IndexError("array index out of range") from None
+            raise IndexError("index out of range!") from None
 
     def __setitem__(self, i, value):
         kind = {"b": bool, "i": int, "d": float}[self.typecode]
@@ -140,24 +146,19 @@ class Array(_Part):
             if isinstance(i, slice):
                 new = [kind(x) for x in value]
                 if len(new) != len(v[i]):
-                    raise TypeError("idprop.array[slice] = value: size mismatch in assignment")
+                    raise TypeError("slice assignment: : invalid sequence length. expected %d, got %d" % (len(v[i]), len(new)))
                 v[i] = new
                 return
             if kind is not float and not isinstance(value, int):
-                raise TypeError("expected an int type" if kind is int else "expected a bool type")
+                raise TypeError("'%s' object cannot be interpreted as an integer" % type(value).__name__)
             try:
                 v[i] = kind(value)
             except IndexError:
-                raise IndexError("array assignment index out of range") from None
+                raise RuntimeError("index out of range!") from None
         self._change(change)
 
     def __repr__(self):
         return "<bpy id property array [%d]>" % len(self)
-
-    def __eq__(self, other):
-        return self.to_list() == list(other) if hasattr(other, "__iter__") else NotImplemented
-
-    __hash__ = None
 
     def __buffer__(self, flags):
         from array import array
@@ -174,7 +175,9 @@ class Group(_Part):
     @property
     def name(self):
         """The name of this Group."""
-        return str(self._path[-1]) if self._path else ""
+        if not self._path:
+            return "user_properties" if self._owner._bag() else ""
+        return self._path[-1] if isinstance(self._path[-1], str) else ""
 
     @name.setter
     def name(self, value):
@@ -256,12 +259,8 @@ class Group(_Part):
 
     def __repr__(self):
         return "<bpy id prop: owner=%s, name=\"%s\", address=0x%x>" % (
-            '"%s"' % self._owner.name if self._owner._id else "None", self.name, id(self))
+            '"%s%s"' % (CODES[self._owner.id_data.id_type], self._owner.id_data.name) if self._owner._id else "None", self.name, id(self))
 
-    def __eq__(self, other):
-        return isinstance(other, Group) and self._owner == other._owner and self._path == other._path
-
-    __hash__ = None
 
 
 def _copy(v):
@@ -278,16 +277,16 @@ class _View:
         return len(self._g)
 
     def __iter__(self):
-        return iter(self._list())
+        return self._iter(self._list())
 
     def __reversed__(self):
-        return reversed(self._list())
+        return self._iter(self._list()[::-1])
 
     def __contains__(self, x):
         return x in self._list()
 
     def __repr__(self):
-        return "%s(%r)" % (type(self).__name__, self._list())
+        return "<%s \"%s\">" % (type(self).__name__, self._g.name) if self._g._path or self._g._value() else "<%s>" % type(self).__name__
 
 
 class KeysView(_View):
@@ -338,9 +337,9 @@ class UIManager:
             d.update(min=low, max=big, soft_min=low, soft_max=big, step=1 if kind == "INT" else 1.0)
             if kind == "FLOAT":
                 d["precision"] = 3
-            d["default"] = [zero] * n if n else zero
+            d["default"] = zero
         elif kind == "BOOLEAN":
-            d["default"] = [False] * n if n else False
+            d["default"] = False
         elif kind == "STRING":
             d["default"] = ""
         d["subtype"] = "NONE"
@@ -350,8 +349,10 @@ class UIManager:
         return ui_data.setdefault((self._owner._id, self._owner._path, self._key) if self._owner._data is None else (id(self._owner._data), "", self._key), {})
 
     def update(self, *, subtype=None, description=None, default=None, min=None, max=None, soft_min=None, soft_max=None,
-               step=None, precision=None, id_type=None, items=None):
+               step=None, precision=None, id_type=None, items=None, **more):
         """Update the RNA information of the IDProperty used for interaction and display in the user interface."""
+        for k in more:
+            raise TypeError("update() got an unexpected keyword argument '%s'" % k)
         d = self._stored()
         given = dict(subtype=subtype, description=description, default=default, min=min, max=max, soft_min=soft_min,
                      soft_max=soft_max, step=step, precision=precision, id_type=id_type, items=items)
@@ -381,16 +382,49 @@ class UIManager:
         self._stored().update(other._stored())
 
 
+class _Iter:
+    """Goes over a view."""
+    __slots__ = ("_left",)
+
+    def __init__(self, items):
+        self._left = iter(items)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._left)
+
+
+class IterKeys(_Iter):
+    __slots__ = ()
+
+
+class IterValues(_Iter):
+    __slots__ = ()
+
+
+class IterItems(_Iter):
+    __slots__ = ()
+
+
+KeysView._iter, ValuesView._iter, ItemsView._iter = IterKeys, IterValues, IterItems
 ui_data = {}
+#: The two letters that come before the name of a data-block in a file.
+CODES = {"ACTION": "AC", "ARMATURE": "AR", "BRUSH": "BR", "CACHEFILE": "CF", "CAMERA": "CA", "COLLECTION": "GR", "CURVE": "CU", "CURVES": "CV", "FONT": "VF", "GREASEPENCIL": "GD",
+         "GREASEPENCIL_V3": "GP", "IMAGE": "IM", "KEY": "KE", "LATTICE": "LT", "LIBRARY": "LI", "LIGHT": "LA", "LIGHT_PROBE": "LP", "LINESTYLE": "LS", "MASK": "MS", "MATERIAL": "MA",
+         "MESH": "ME", "META": "MB", "MOVIECLIP": "MC", "NODETREE": "NT", "OBJECT": "OB", "PAINTCURVE": "PC", "PALETTE": "PL", "PARTICLE": "PA", "POINTCLOUD": "PT", "SCENE": "SC",
+         "SCREEN": "SR", "SOUND": "SO", "SPEAKER": "SK", "TEXT": "TX", "TEXTURE": "TE", "VOLUME": "VO", "WINDOWMANAGER": "WM", "WORKSPACE": "WS", "WORLD": "WO"}
 
 for _c, _n in ((Group, "IDPropertyGroup"), (Array, "IDPropertyArray"), (KeysView, "IDPropertyGroupViewKeys"), (ValuesView, "IDPropertyGroupViewValues"),
-               (ItemsView, "IDPropertyGroupViewItems"), (UIManager, "IDPropertyUIManager")):
+               (ItemsView, "IDPropertyGroupViewItems"), (UIManager, "IDPropertyUIManager"),
+               (IterKeys, "IDPropertyGroupIterKeys"), (IterValues, "IDPropertyGroupIterValues"), (IterItems, "IDPropertyGroupIterItems")):
     _c.__name__ = _c.__qualname__ = _n
-    _c.__module__ = "idprop.types"
+    _c.__module__ = "builtins"
 
 module = types.ModuleType("idprop")
 module.types = types.ModuleType("idprop.types")
-for _c in (Group, Array, KeysView, ValuesView, ItemsView, UIManager):
+for _c in (Group, Array, KeysView, ValuesView, ItemsView, UIManager, IterKeys, IterValues, IterItems):
     setattr(module.types, _c.__name__, _c)
 sys.modules["idprop"] = module
 sys.modules["idprop.types"] = module.types

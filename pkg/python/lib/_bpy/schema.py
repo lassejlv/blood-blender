@@ -89,6 +89,8 @@ class Property:
         self.is_animatable = "an" in raw
         self.is_never_none = "nn" in raw
         self.is_enum_flag = "fl" in raw
+        #: Whether the struct it points at is there from the start.
+        self.is_live = "live" in raw or "nn" in raw
         n = raw.get("a", 0)
         if self.type in ("BOOLEAN", "INT", "FLOAT"):
             self.array_length = n
@@ -138,6 +140,9 @@ class Property:
 
     def start(self):
         """The value it starts with, as plain data."""
+        if "at" in self._raw:
+            v = self._raw["at"]
+            return list(v) if type(v) is list and self.type != "ENUM" else set(v) if type(v) is list else v
         if self.type in ("BOOLEAN", "INT", "FLOAT"):
             return list(self.default_array) if self.is_array else self.default
         if self.type == "ENUM":
@@ -188,6 +193,8 @@ class Struct:
     def __init__(self, identifier, raw):
         self.identifier = identifier
         self._raw = raw
+        #: Whether Blender knows no path to it.
+        self.pathless = "np_" in raw
         self.name = raw.get("n", identifier)
         self.description = raw.get("d", "")
         self.base = struct(raw["b"]) if "b" in raw else None

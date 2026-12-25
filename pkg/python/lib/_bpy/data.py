@@ -70,16 +70,48 @@ class AllBlocks(CollectionSource):
         CollectionSource.__init__(self, lambda obj: len(self._list()), lambda obj, i: self._list()[i], lambda obj: [b.name for b in self._list()])
 
     def _list(self):
-        return [b for _, plural, kind in BLOCKS for b in Blocks(kind)._list()]
+        return [b for _, plural, kind in BLOCKS for b in sources["BlendData." + plural]._list()]
+
+
+class Trees(Blocks):
+    """The node groups: not the trees that belong to a material, a world or a light."""
+
+    def __init__(self):
+        Blocks.__init__(self, "NODE_TREE")
+
+    def _all(self):
+        inside = embedded()
+        return [b for b in Blocks._all(self) if b._id not in inside]
+
+    def _list(self):
+        inside = embedded()
+        return [b for b in Blocks._list(self) if b._id not in inside]
+
+    def names(self, obj):
+        return [b.name for b in self._list()]
+
+
+def embedded():
+    """Trees that belong to another data-block: the number of the tree, and its owner."""
+    return {t._id: b for k in ("MATERIAL", "WORLD", "LIGHT") for b in call("doc.all", k) for t in (call("doc.get", b._id, "node_tree"),) if t is not None}
+
+
+def window_manager():
+    from .context import window_manager
+    return window_manager()
 
 
 for _p in struct("BlendData").load().values():
     if _p.type == "COLLECTION":
         if _p.identifier in PLURALS:
             sources["BlendData." + _p.identifier] = Blocks(PLURALS[_p.identifier][1])
+            if _p.identifier == "node_groups":
+                sources["BlendData.node_groups"] = Trees()
         elif _p.identifier == "all_ids":
             sources["BlendData.all_ids"] = AllBlocks()
-        elif _p.identifier != "window_managers":
+        elif _p.identifier == "window_managers":
+            sources["BlendData.window_managers"] = CollectionSource(lambda obj: 1, lambda obj, i: window_manager(), lambda obj: ["WinMan"])
+        else:
             sources["BlendData." + _p.identifier] = Nothing()
 
 
@@ -136,7 +168,7 @@ def _remover(kind):
     def remove(self, block, do_unlink=True, do_id_user=True, do_ui_user=True):
         users = block.users
         if not do_unlink and users > 0:
-            raise RuntimeError("Error: %s '%s' must have zero users to be removed, found %d (try with do_unlink=True parameter)"
+            raise RuntimeError("Error: %s '%s' must have zero users to be removed, found %d (try with do_unlink=True parameter)\n"
                                % (type(block).__name__, block.name, users))
         call("doc.remove", block)
     return remove
@@ -238,7 +270,7 @@ def load_sound(self, filepath, check_existing=False):
             if s.filepath == filepath:
                 return s
     if not os.path.isfile(filepath):
-        raise RuntimeError("Error: Cannot read '%s': No such file or directory" % filepath)
+        raise RuntimeError("Error: Cannot read '%s': No such file or directory\n" % filepath)
     sound = new_block("SOUND", os.path.basename(filepath))
     sound.filepath = filepath
     return sound
@@ -300,7 +332,7 @@ def is_runtime_data(self):
 
 @getter("ID.is_embedded_data")
 def is_embedded_data(self):
-    return False
+    return self.bl_rna.find("nodes") is not None and self._id in embedded()
 
 
 @getter("ID.is_library_indirect", "ID.is_missing", "ID.is_linked_packed", "ID.tag")
@@ -366,7 +398,7 @@ def user_clear(self):
 @function("ID.user_remap")
 def user_remap(self, new_id):
     if new_id is not None and type(new_id).bl_rna.identifier != type(self).bl_rna.identifier:
-        raise RuntimeError("Error: '%s' is not of the same type as '%s'" % (new_id.name, self.name))
+        raise RuntimeError("Error: '%s' is not of the same type as '%s'\n" % (new_id.name, self.name))
     call("doc.remap", self, new_id)
 
 

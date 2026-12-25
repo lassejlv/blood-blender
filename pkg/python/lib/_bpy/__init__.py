@@ -22,7 +22,7 @@ class _Types(type(_sys)):
         if s is None:
             s = ops.operator_struct(name)
         if s is None:
-            raise AttributeError("module 'bpy.types' has no attribute '%s'" % name)
+            raise AttributeError("'module' object has no attribute '%s'" % name)
         return _rna.class_of(s)
 
     def __dir__(self):

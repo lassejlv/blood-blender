@@ -7,7 +7,7 @@ import sys
 import typing
 
 from . import ops, schema
-from .rna import PropertyDeferred, bpy_struct, class_of, struct
+from .rna import Method, PropertyDeferred, Slot, bpy_struct, class_of, struct
 
 #: What can be registered: the identifier that finds it, and whether it has to be there.
 KINDS = ("Operator", "Panel", "Menu", "Header", "UIList", "PropertyGroup", "AddonPreferences", "NodeTree", "Node", "NodeSocket", "NodeTreeInterfaceSocket", "RenderEngine",
@@ -51,7 +51,7 @@ def deferred(cls):
 
 
 def fail(cls, kind, text):
-    return RuntimeError("Error: Registering %s class: '%s', %s" % (kind.lower(), cls.__name__, text))
+    return RuntimeError("Error: Registering %s class: '%s', %s\n" % (kind.lower(), cls.__name__, text))
 
 
 def check_operator(cls, kind="operator"):
@@ -72,6 +72,22 @@ def check_operator(cls, kind="operator"):
     return idname
 
 
+def lift(cls):
+    """Settings such as `bl_space_type` that a class has from a mix-in after the type of Blender: there they count,
+    here the properties of the type would hide them."""
+    lifted = []
+    for name in dir(cls):
+        if not name.startswith("bl_") or name == "bl_rna" or name in cls.__dict__:
+            continue
+        for c in cls.__mro__:
+            v = c.__dict__.get(name, Slot)
+            if v is not Slot and not isinstance(v, (Slot, Method)):
+                type.__setattr__(cls, name, v)
+                lifted.append(name)
+                break
+    type.__setattr__(cls, "_lifted", lifted)
+
+
 def register_class(cls, /):
     """Register a subclass of a Blender type."""
     registrable(cls, "register_class(...):")
@@ -87,6 +103,7 @@ def register_class(cls, /):
         if "bl_rna" in b.__dict__ and b.__dict__["bl_rna"] in schema.structs.values() and getattr(b, "_registered", False) and "_registered" in b.__dict__:
             raise ValueError("register_class(...): %s's parent class %s is already registered, this is not allowed" % (cls.__name__, b.__name__))
     base = cls.bl_rna
+    lift(cls)
     if kind in ("Operator", "Macro"):
         idname = check_operator(cls)
         key = identifier = ops.upper(idname)
@@ -155,6 +172,10 @@ def unregister_class(cls, /):
         found.pop(cls._key, None)
         type.__delattr__(cls, "_key")
     schema.forget(s.identifier)
+    for name in cls.__dict__["_lifted"]:
+        if name in cls.__dict__:
+            type.__delattr__(cls, name)
+    type.__delattr__(cls, "_lifted")
     type.__delattr__(cls, "bl_rna")
     type.__delattr__(cls, "_registered")
 

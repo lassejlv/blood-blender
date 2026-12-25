@@ -104,7 +104,7 @@ def operator_struct(name):
     s = _structs.get(name)
     if s is None and name in known():
         info = call("ops.info", lower(name))
-        s = _structs[name] = schema.define(name, "Operator", info["name"], info["description"], {"p": [raw_property(p) for p in info["props"]]})
+        s = _structs[name] = schema.define(name, "OperatorProperties", info["name"], info["description"], {"p": [raw_property(p) for p in info["props"]]})
     return s
 
 
@@ -128,6 +128,18 @@ def parse(args, with_undo=True):
         else:
             raise ValueError("1-2 args execution context is supported")
     return where, undo
+
+
+#: Operators that need nothing of a document: what they do, here.
+SPECIAL = {}
+
+
+def undo_push(message="Add an undo step *function may be moved*"):
+    call("ops.step", message)
+    return {"FINISHED"}
+
+
+SPECIAL["ED_OT_undo_push"] = undo_push
 
 
 class BPyOpsCallable:
@@ -155,6 +167,8 @@ class BPyOpsCallable:
     def __call__(self, *args, **kw):
         where, undo = parse(args)
         name = lower(self._name)
+        if self._name in SPECIAL:
+            return SPECIAL[self._name](**kw)
         cls = registered.get(self._name)
         if cls is None and self._name not in known():
             raise AttributeError('Calling operator "bpy.ops.%s" error, could not be found' % name)
@@ -246,17 +260,19 @@ def as_string(name, all_args=True):
     s = operator_struct(name)
     parts = []
     for p in s.own.values():
-        if p.identifier.startswith("bl_") or p.is_hidden:
+        if p.identifier.startswith("bl_"):
             continue
         v = p.start()
         if isinstance(v, list):
             v = tuple(v)
-        parts.append("%s=%s" % (p.identifier, repr(v) if not isinstance(v, float) else format_float(v)))
+        parts.append("%s=%s" % (p.identifier, format_value(v)))
     return "bpy.ops.%s(%s)" % (lower(name), ", ".join(parts))
 
 
-def format_float(x):
-    return repr(float("%.6g" % x))
+def format_value(v):
+    if isinstance(v, tuple):
+        return "(%s)" % ", ".join(format_value(x) for x in v)
+    return "%g" % v if isinstance(v, float) else repr(v)
 
 
 def create_function(module, func):

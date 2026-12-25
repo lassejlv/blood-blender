@@ -42,9 +42,9 @@ def set_object_data(self, value):
     if now is None:
         raise AttributeError('bpy_struct: attribute "data" from "Object" is read-only')
     if value is None:
-        raise TypeError("bpy_struct: item.attr = val: Object.data does not support a 'None' assignment ID type")
+        return
     if value.bl_rna.identifier != now.bl_rna.identifier and not {value.bl_rna.identifier, now.bl_rna.identifier} <= {"Curve", "SurfaceCurve"}:
-        raise TypeError("bpy_struct: item.attr = val: Object.data expected a %s type, not %s" % ("ID", type(value).__name__))
+        raise TypeError("bpy_struct: item.attr = val: Object.data expected a %s type, not %s" % (now.bl_rna.identifier, type(value).__name__))
     call("doc.set", self._id, "data", value)
 
 
@@ -74,7 +74,7 @@ setter("Object.matrix_local")(lambda self, v: call("object.set_matrix_local", se
 
 
 def bounds(self):
-    b = memoryview(call("object.bounds", self._id, bool(self._id & EVALUATED) or True)).cast("f").tolist()
+    b = memoryview(call("object.bounds", self._id, True)).cast("f").tolist()
     return b or None
 
 
@@ -268,7 +268,7 @@ def new_modifier(self, name, type):
 def remove_from(collection, item):
     ob, path = collection._obj, collection._path()
     if not isinstance(item, bpy_struct) or item._id != ob._id or not item._path.startswith(path + "["):
-        raise RuntimeError("Error: %s '%s' not in object '%s'" % (item.bl_rna.name if item is not None else "Item", getattr(item, "name", ""), ob.name))
+        raise RuntimeError("Error: %s '%s' not in object '%s'\n" % (item.bl_rna.name if item is not None else "Item", getattr(item, "name", ""), ob.name))
     names = collection.keys()
     i = names.index(item.name)
     items = call("doc.get", ob._id, path)
@@ -282,13 +282,13 @@ def remove_modifier(self, modifier):
 
 
 def keep_types(self, item):
-    call("object.remove_item", self._obj._id, self._path(), self.keys().index(item.name) if item._id == self._obj._id else 10 ** 9)
+    call("object.remove_item", self._obj._id, "modifiers", "", self.keys().index(item.name) if item._id == self._obj._id else 10 ** 9)
 
 
 @function("ObjectModifiers.clear")
 def clear_modifiers(self):
     while len(self):
-        call("object.remove_item", self._obj._id, "modifiers", len(self) - 1)
+        call("object.remove_item", self._obj._id, "modifiers", "", len(self) - 1)
 
 
 @function("ObjectModifiers.move")
@@ -296,8 +296,8 @@ def move_modifier(self, from_index, to_index):
     n = len(self)
     for i in (from_index, to_index):
         if not 0 <= i < n:
-            raise RuntimeError("Error: Invalid modifier index '%d'" % i)
-    call("object.move_item", self._obj._id, "modifiers", from_index, to_index)
+            raise RuntimeError("Error: Invalid modifier index '%d'\n" % i)
+    call("object.move_item", self._obj._id, "modifiers", "", from_index, to_index)
 
 
 _active_modifier = {}
@@ -312,29 +312,36 @@ def active_modifier(self):
 setter("ObjectModifiers.active")(lambda self, v: _active_modifier.__setitem__(self._obj._id, v.name if v else ""))
 
 
+def bone_of(self):
+    """The bone whose constraints these are, or nothing for those of an object."""
+    return self._obj.name if self._obj.bl_rna.identifier == "PoseBone" else ""
+
+
 @function("ObjectConstraints.new", "PoseBoneConstraints.new")
-def new_constraint(self, type):
+def new_constraint(self, type, *more):
     title = struct("ObjectConstraints").functions["new"].parameters["type"].enum_items[type].name
-    call("object.add_constraint", self._obj._id, self._path(), type, unique_name(title, self.keys()))
+    kind = schema.REFINE["Constraint"].get(type)
+    settings = {p.identifier: [] if p.type == "COLLECTION" else p.start() for p in struct(kind).load().values()} if kind else {}
+    call("object.add_constraint", self._obj._id, bone_of(self), unique_name(title, self.keys()), type, settings)
     return self[len(self) - 1]
 
 
 @function("ObjectConstraints.remove", "PoseBoneConstraints.remove")
 def remove_constraint(self, constraint):
     if constraint is None or constraint._id != self._obj._id or self.find(constraint.name) < 0:
-        raise RuntimeError("Error: Constraint '%s' not found in object '%s'" % (getattr(constraint, "name", ""), self._obj.name))
-    call("object.remove_item", self._obj._id, self._path(), self.find(constraint.name))
+        raise RuntimeError("Error: Constraint '%s' not found in object '%s'\n" % (getattr(constraint, "name", ""), self._obj.name))
+    call("object.remove_item", self._obj._id, "constraints", bone_of(self), self.find(constraint.name))
 
 
 @function("ObjectConstraints.clear")
 def clear_constraints(self):
     while len(self):
-        call("object.remove_item", self._obj._id, self._path(), len(self) - 1)
+        call("object.remove_item", self._obj._id, "constraints", bone_of(self), len(self) - 1)
 
 
 @function("ObjectConstraints.move", "PoseBoneConstraints.move")
 def move_constraint(self, from_index, to_index):
-    call("object.move_item", self._obj._id, self._path(), from_index, to_index)
+    call("object.move_item", self._obj._id, "constraints", bone_of(self), from_index, to_index)
 
 
 @getter("Modifier.is_active")
@@ -380,7 +387,7 @@ def select_get(self, view_layer=None):
 @function("Object.select_set")
 def select_set(self, state, view_layer=None):
     if original_id(self._id) not in shown():
-        raise RuntimeError("Error: Object '%s' can't be selected because it is not in View Layer '%s'!" % (self.name, current_layer().name))
+        raise RuntimeError("Error: Object '%s' can't be selected because it is not in View Layer '%s'!\n" % (self.name, current_layer().name))
     call("scene.select", bool(state), original_id(self._id))
 
 
@@ -407,7 +414,7 @@ def hide_get(self, view_layer=None):
 def hide_set(self, state, view_layer=None):
     layer, i, _ = base_index(self)
     if i < 0:
-        raise RuntimeError("Error: Object '%s' can't be hidden because it is not in View Layer '%s'!" % (self.name, layer.name))
+        raise RuntimeError("Error: Object '%s' can't be hidden because it is not in View Layer '%s'!\n" % (self.name, layer.name))
     call("doc.set", layer._id, "%s.bases[%d].hide_viewport" % (layer._path, i), bool(state))
     if state:
         call("scene.select", False, original_id(self._id))
@@ -519,9 +526,38 @@ def collection_place(c):
     return c._id
 
 
-@getter("Collection.all_objects")
-def all_objects_unused(self):
-    return None
+def optional(prop, there):
+    """A struct that the document always has a place for, and Blender only when it is in use."""
+    name = prop.partition(".")[2]
+
+    def read(self):
+        if self._data is None and not there(self, name):
+            return None
+        return from_path(self._id, name, self.bl_rna.find(name).fixed_type)
+    getter(prop)(read)
+
+
+def filled(self, name):
+    return bool(call("doc.get", self._id, name))
+
+
+for _n in ("Object.rigid_body", "Object.rigid_body_constraint", "Scene.rigidbody_world"):
+    optional(_n, filled)
+optional("Object.pose", lambda self, name: self.type == "ARMATURE")
+optional("Object.motion_path", lambda self, name: bool(call("doc.get", self._id, name).get("points")))
+optional("Material.grease_pencil", lambda self, name: self.is_grease_pencil)
+getter("Object.image_user")(lambda self: None)
+getter("Scene.users")(lambda self: 1)
+getter("Scene.use_extra_user")(lambda self: True)
+
+
+@getter("Object.collision")
+def collision(self):
+    from .rna import Unported, _extra
+    if self.type != "MESH":
+        return None
+    return make(class_of(struct("CollisionSettings")), self._id, "collision", _extra.setdefault((self._id, "collision"), Unported("Object.collision")))
+
 
 
 sources["Scene.objects"] = CollectionSource(
@@ -534,7 +570,7 @@ sources["Collection.all_objects"] = CollectionSource(
 def link_object(self, object):
     c = self._obj
     if object is None or any(o == object for o in self):
-        raise RuntimeError("Error: Object '%s' already in collection '%s'" % (object.name, c.name))
+        raise RuntimeError("Error: Object '%s' already in collection '%s'\n" % (object.name, c.name))
     call("scene.link", collection_place(c), object)
 
 
@@ -542,7 +578,7 @@ def link_object(self, object):
 def unlink_object(self, object):
     c = self._obj
     if not any(o == object for o in self):
-        raise RuntimeError("Error: Object '%s' not in collection '%s'" % (object.name, c.name))
+        raise RuntimeError("Error: Object '%s' not in collection '%s'\n" % (object.name, c.name))
     call("scene.unlink", collection_place(c), object)
 
 
@@ -550,16 +586,16 @@ def unlink_object(self, object):
 def link_child(self, child):
     c = self._obj
     if any(x == child for x in self):
-        raise RuntimeError("Error: Collection '%s' already in collection '%s'" % (child.name, c.name))
+        raise RuntimeError("Error: Collection '%s' already in collection '%s'\n" % (child.name, c.name))
     if not call("scene.link_child", collection_place(c), child):
-        raise RuntimeError("Error: Collection '%s' already in collection '%s'" % (child.name, c.name))
+        raise RuntimeError("Error: Collection '%s' already in collection '%s'\n" % (child.name, c.name))
 
 
 @function("CollectionChildren.unlink")
 def unlink_child(self, child):
     c = self._obj
     if not any(x == child for x in self):
-        raise RuntimeError("Error: Collection '%s' not in collection '%s'" % (child.name, c.name))
+        raise RuntimeError("Error: Collection '%s' not in collection '%s'\n" % (child.name, c.name))
     call("scene.unlink_child", collection_place(c), child)
 
 
@@ -626,7 +662,7 @@ def new_layer(self, name):
 def remove_layer(self, layer):
     items = call("doc.get", self._obj._id, "view_layers")
     if len(items) == 1:
-        raise RuntimeError("Error: View layer '%s' could not be removed from scene '%s'" % (layer.name, self._obj.name))
+        raise RuntimeError("Error: View layer '%s' could not be removed from scene '%s'\n" % (layer.name, self._obj.name))
     del items[self.keys().index(layer.name)]
     call("doc.set_raw", self._obj._id, "view_layers", items)
 
@@ -659,7 +695,7 @@ def layer_active(self):
 @setter("LayerObjects.active")
 def set_layer_active(self, ob):
     if ob is not None and not any(o == ob for o in layer_objects(self._obj)):
-        raise RuntimeError("Error: ViewLayer '%s' does not contain object '%s'" % (self._obj.name, ob.name))
+        raise RuntimeError("Error: ViewLayer '%s' does not contain object '%s'\n" % (self._obj.name, ob.name))
     call("doc.set", self._obj._id, self._obj._path + ".active", ob)
 
 
@@ -672,60 +708,69 @@ class Selected(CollectionSource):
 sources["LayerObjects.selected"] = Selected()
 
 
-def layer_collections(layer):
-    return call("doc.get", layer._id, layer._path + ".collections")
+# The tree of collections as a view layer has it. The document only lists the collections with settings of their own
+# there, so the path has the number of the collection: `view_layers["ViewLayer"].at[8589934593]`.
+
+def layer_collection(layer, collection=None):
+    n = layer._id if collection is None else collection._id
+    return make(class_of(struct("LayerCollection")), layer._id, "%s.at[%d]" % (layer._path.partition(".at[")[0], n))
 
 
-class LayerCollections(CollectionSource):
-    """The tree of collections as a view layer has it."""
-
-    def __init__(self):
-        CollectionSource.__init__(self, lambda s: len(self._items(s)), lambda s, i: self._items(s)[i], lambda s: [c.name for c in self._items(s)])
-
-    def _items(self, s):
-        c = s.collection
-        layer = s._path.partition(".collections")[0].partition(".layer_collection")[0]
-        out = []
-        for child in c.children:
-            out.append(layer_collection(s._id, layer, child))
-        return out
-
-
-def layer_collection(n, layer, child):
-    for i, x in enumerate(call("doc.get", n, layer + ".collections")):
-        if x["collection"] == child:
-            return make(class_of(struct("LayerCollection")), n, "%s.collections[%d]" % (layer, i))
-    return make(class_of(struct("LayerCollection")), n, layer + ".layer_collection")
-
-
-sources["LayerCollection.children"] = LayerCollections()
-
-
-@getter("ViewLayer.layer_collection")
-def root_layer_collection(self):
-    return make(class_of(struct("LayerCollection")), self._id, self._path + ".layer_collection")
-
-
-@getter("LayerCollection.collection")
 def of_layer_collection(self):
-    if self._path.endswith(".layer_collection"):
-        return MasterCollection.of(block_of(self._id))
-    return call("doc.get", self._id, self._path + ".collection")
+    n = int(self._path.rpartition("[")[2][:-1])
+    return MasterCollection.of(block_of(n)) if n == self._id else block_of(n)
 
 
+def child_layers(self):
+    return [layer_collection(self, c) for c in of_layer_collection(self).children]
+
+
+sources["LayerCollection.children"] = CollectionSource(lambda s: len(child_layers(s)), lambda s, i: child_layers(s)[i], lambda s: [c.name for c in child_layers(s)])
+getter("ViewLayer.layer_collection")(lambda self: layer_collection(self))
+getter("LayerCollection.collection")(of_layer_collection)
 getter("LayerCollection.name")(lambda self: of_layer_collection(self).name)
-getter("LayerCollection.is_visible")(lambda self: not getattr(self, "exclude") and not of_layer_collection(self).hide_viewport)
+getter("LayerCollection.is_visible")(lambda self: not self.exclude and not self.hide_viewport and not of_layer_collection(self).hide_viewport)
+
+
+def layer_settings(self):
+    """The list of the settings of a view layer's collections, and which are this one's."""
+    c, path = of_layer_collection(self), self._path.partition(".at[")[0] + ".collections"
+    all = call("doc.get", self._id, path)
+    return path, all, next((i for i, x in enumerate(all) if x["collection"] is not None and x["collection"]._id == c._id), -1)
+
+
+def layer_setting(name):
+    def read(self):
+        _, all, i = layer_settings(self)
+        return all[i][name] if i >= 0 else False
+
+    def write(self, v):
+        path, all, i = layer_settings(self)
+        if i < 0:
+            if self._path.endswith("[%d]" % self._id):
+                return
+            all.append({"collection": of_layer_collection(self), name: v})
+        else:
+            all[i][name] = v
+        call("doc.set_raw", self._id, path, all)
+        call("scene.sync")
+    getter("LayerCollection." + name)(read)
+    setter("LayerCollection." + name)(write)
+
+
+for _n in ("exclude", "hide_viewport", "holdout", "indirect_only"):
+    layer_setting(_n)
 
 
 @getter("ViewLayer.active_layer_collection")
 def active_layer_collection(self):
     c = call("doc.get", self._id, self._path + ".active_collection")
-    return root_layer_collection(self) if c is None else layer_collection(self._id, self._path, c)
+    return layer_collection(self, c if c is not None and c.bl_rna.identifier == "Collection" else None)
 
 
 @setter("ViewLayer.active_layer_collection")
 def set_active_layer_collection(self, v):
-    call("doc.set_raw", self._id, self._path + ".active_collection", None if v._path.endswith(".layer_collection") else of_layer_collection(v))
+    call("doc.set_raw", self._id, self._path + ".active_collection", block_of(int(v._path.rpartition("[")[2][:-1])))
 
 
 # The dependency graph

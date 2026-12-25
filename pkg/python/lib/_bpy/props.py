@@ -105,7 +105,7 @@ def build(identifier, d, owner=""):
     kind = KINDS[f]
     raw = {"id": identifier, "t": kind, "n": kw.get("name", ""), "d": kw.get("description", "")}
     options = set(kw.get("options", {"ANIMATABLE"}))
-    bad = options - OPTIONS
+    bad = options - OPTIONS - ({"ENUM_FLAG"} if f == "EnumProperty" else set())
     if bad:
         raise TypeError("%s(options={...}): '%s' not found in (%s)" % (f, sorted(bad)[0], ", ".join("'%s'" % o for o in sorted(OPTIONS))))
     if "HIDDEN" in options:
