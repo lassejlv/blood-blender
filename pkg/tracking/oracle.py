@@ -199,10 +199,10 @@ def masks(case, w):
 
 def run(name, props):
     module, name = name.split(".")
-    if name == "select_circle":
+    if name == "select_circle":  # of masks or of tracks
         # Without a gesture it crashes. Invoked, it runs once where the mouse is, and does not say how it ended.
         put_mouse(props.pop("x"), props.pop("y"))
-        assert bpy.ops.mask.select_circle("INVOKE_DEFAULT", **props) == {"RUNNING_MODAL"}
+        assert getattr(bpy.ops, module).select_circle("INVOKE_DEFAULT", **props) == {"RUNNING_MODAL"}
         return ()
     return getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **props)
 
@@ -221,3 +221,141 @@ def put_mouse(x, y):
     # WM_types.hh: wmEvent starts with next and prev, type, val, and then xy.
     (ctypes.c_int * 2).from_buffer(EVENT, 20)[:] = (region.x + x, region.y + y)
     words[19] = ctypes.addressof(EVENT)
+
+
+# The clip editor's tracks
+
+TRACK = ("name", "hide", "lock", "select_anchor", "select_pattern", "select_search", "use_custom_color", "pattern_match", "motion_model", "frames_limit", "margin",
+         "use_brute", "use_normalization", "use_mask", "use_red_channel", "use_green_channel", "use_blue_channel")
+
+
+def make_clip(spec):
+    """The clip of `tracked_clip` in pkg/compositor/oracle.py. A marker may say in a fifth value whether it is
+    keyframed, and "props" of a track are properties of it."""
+    plain = copy.deepcopy(spec)
+    for x in plain.get("tracks", {}).values():
+        x["markers"] = [m[:4] for m in x["markers"]]
+        x.pop("props", None)
+    clip = shared.tracked_clip(plain)
+    ob = clip.tracking.objects[0]
+    for name, x in spec.get("tracks", {}).items():
+        t = ob.tracks[name]
+        t.select = False
+        for m, row in zip(t.markers, x["markers"]):
+            m.is_keyed = row[4] if len(row) > 4 else True
+        for k, v in x.get("props", {}).items():
+            setattr(t, k, v)
+    for k, v in spec.get("settings", {}).items():
+        setattr(clip.tracking.settings, k, v)
+    return clip
+
+
+def plane_words(plane):
+    """What Python does not show of a plane. DNA_tracking_types.h: `point_tracks` of MovieTrackingPlaneTrack is 80
+    bytes in, then come their number, the markers, their number and `flag`. A marker has 8 corners, a frame and a
+    flag, whose second bit says that it was tracked. A name is 16 bytes into MovieTrackingTrack."""
+    at = plane.as_pointer()
+    count, flag = ctypes.c_int.from_address(at + 88).value, ctypes.c_int.from_address(at + 108).value
+    tracks = (ctypes.c_uint64 * count).from_address(ctypes.c_uint64.from_address(at + 80).value) if count else ()
+    names = [ctypes.string_at(p + 16).decode() for p in tracks]
+    markers = ctypes.c_uint64.from_address(at + 96).value
+    return names, flag, [ctypes.c_int.from_address(markers + 40 * i + 36).value >> 1 & 1 for i in range(len(plane.markers))]
+
+
+def dump_clip(clip, w):
+    out = {"active object": items.values([clip.tracking.active_object_index], w)}
+    out["objects"] = items.text(["%s camera=%d" % (o.name, o.is_camera) for o in clip.tracking.objects])
+    s = clip.tracking.stabilization
+    out["stabilization"] = items.text(["%s | %s" % (" ".join(t.name for t in s.tracks), " ".join(t.name for t in s.rotation_tracks)), "%d %d" % (s.active_track_index, s.active_rotation_track_index)])
+    for i, o in enumerate(clip.tracking.objects):
+        tracks, planes = list(o.tracks), list(o.plane_tracks)
+        find = lambda all, x: next((k for k, y in enumerate(all) if x and y.as_pointer() == x.as_pointer()), -1)
+        # The active plane of an object is only there for the active object.
+        plane = clip.tracking.plane_tracks.active if i == clip.tracking.active_object_index else None
+        name = "object %d " % i
+        out[name + "active"] = items.values([find(tracks, o.tracks.active), find(planes, plane), o.keyframe_a, o.keyframe_b], w)
+        out[name + "tracks"] = items.text([" ".join(str(int(v) if isinstance(v, bool) else v) for v in (getattr(t, k) for k in TRACK)) for t in tracks])
+        out[name + "numbers"] = items.values([x for t in tracks for x in (*t.offset, t.weight, t.weight_stab, t.correlation_min, *t.color, len(t.markers))], w, 9)
+        marks = [m for t in tracks for m in t.markers]
+        out[name + "markers"] = items.values([x for m in marks for x in (m.frame, m.mute, m.is_keyed, *m.co)], w, 5)
+        out[name + "areas"] = items.values([x for m in marks for x in (*(v for q in m.pattern_corners for v in q), *m.search_min, *m.search_max)], w, 12)
+        words = [plane_words(p) for p in planes]
+        out[name + "planes"] = items.text(["%s select=%d hide=%d auto=%d: %s" % (p.name, p.select, f >> 1 & 1, p.use_auto_keying, " ".join(names)) for p, (names, f, _) in zip(planes, words)])
+        out[name + "plane markers"] = items.values([x for p, (_, _, tracked) in zip(planes, words) for m, t in zip(p.markers, tracked) for x in (m.frame, m.mute, t, *(v for q in m.corners for v in q))], w, 11)
+    return out
+
+
+def scale_interface():
+    """Picking measures distances in units of the interface, whose size is zero until there is a window.
+    DNA_userdef_types.h: `ui_scale`, `ui_line_width`, `dpi` and then `scale_factor`."""
+    system = bpy.context.preferences.system
+    if system.ui_scale:
+        return
+    words = (ctypes.c_int * 4096).from_address(system.as_pointer())
+    one = ctypes.c_int.from_buffer(ctypes.c_float(1)).value
+    at = [i for i in range(4090) if words[i] == one and words[i + 2] == system.dpi and words[i + 3] == words[i + 4] == 0]
+    assert len(at) == 1, at
+    words[at[0] + 3] = one
+    assert system.ui_scale == 1
+
+
+def tracks(case, w):
+    """An operator on tracks. "space" are properties of the clip editor, and "steps" as in `masks`; the step "plane"
+    sets properties of the last plane."""
+    scale_interface()
+    scene = bpy.context.scene
+    clip = make_clip(case["clip"])
+    scene.frame_start, scene.frame_end = case.get("range", (1, 250))
+    scene.frame_set(case.get("frame", 1))
+    ob = clip.tracking.objects[0]
+    if "active" in case:
+        ob.tracks.active = ob.tracks[case["active"]]
+    for name in case.get("stabilize", ()):
+        with editor(clip, None):
+            keep = [(t, t.select_anchor, t.select_pattern, t.select_search) for t in ob.tracks]
+            for t in ob.tracks:
+                t.select = t.name == name[0]
+            getattr(bpy.ops.clip, "stabilize_2d_rotation_add" if name[1] else "stabilize_2d_add")()
+            for t, a, b, c in keep:
+                t.select_anchor, t.select_pattern, t.select_search = a, b, c
+    for k, v in case.get("stabilization", {}).items():
+        setattr(clip.tracking.stabilization, k, v)
+    props = dict(case.get("props", {}))
+    if "path" in props:
+        props["path"] = [{"name": "", "loc": p, "time": 0} for p in props["path"]]
+    with editor(clip, None, case.get("view")):
+        space = bpy.context.space_data
+        # Drawing keeps the frame of the editor the same as that of the scene.
+        space.clip_user.frame_current = scene.frame_current
+        # The editor stays as the case before left it.
+        for k, v in {"show_marker_pattern": True, "show_marker_search": False, "show_disabled": True, "zoom_percentage": 100, **case.get("space", {})}.items():
+            setattr(space, k, v)
+        for name, more in case.get("steps", ()):
+            if name == "plane":
+                for k, v in more.items():
+                    setattr(ob.plane_tracks[-1], k, v)
+            elif name == "select":
+                for t in ob.tracks:
+                    t.select = t.name in more
+            elif name == "frame":
+                scene.frame_set(more)
+                space.clip_user.frame_current = more
+            elif name == "move":
+                t, frame, at = more
+                ob.tracks[t].markers.find_frame(frame).co = at
+            else:
+                assert "FINISHED" in run(name, more), name
+        before = dump_clip(clip, w), scene.frame_current
+        try:
+            result = run(case["feature"].split(".", 1)[1], props)
+        except RuntimeError as e:
+            # Python raises what an operator reports as an error.
+            if not str(e).startswith("Error: "):
+                raise
+            result = {"CANCELLED"}
+    out = dump_clip(clip, w)
+    changed = (out, scene.frame_current) != before
+    out["frame"] = items.values([scene.frame_current], w)
+    if case["feature"] not in ("op.clip.select", "op.clip.select_circle"):
+        out["finished"] = items.values(["FINISHED" in result], w)
+    return {"out": out, "changed": changed}

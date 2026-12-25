@@ -123,6 +123,87 @@ check("mask.add_feather_vertex", *[{"mask": mask([(0, 1)], (0, 1), f), "view": V
 for shape in ("circle", "square"):
     check("mask.primitive_%s_add" % shape, {}, {"props": {"size": 60.7, "location": [120, 90]}}, {"clip": CLIP, "props": {"size": 40, "location": [80, 60]}}, {"mask": mask([(0, 1)], (0, 1), [], KEYS), "frame": 5, "props": {"size": 30, "location": [20, 200]}}, {"mask": {"layers": []}, "props": {"location": [50, 60]}})
 
+
+# Tracks. A marker is a frame, a place, whether it is disabled and whether it is keyframed.
+def path(frames, x, y, dx=0.01, dy=0.005, off=(), keyed=(), bend=0.0):
+    return [[f, round(x + dx * k + bend * k * k, 5), round(y + dy * k - bend * k * k, 5), int(f in off), int(f in keyed or k == 0)] for k, f in enumerate(frames)]
+
+
+def on(*parts):
+    return {"select_" + p: True for p in parts}
+
+
+WHOLE = on("anchor", "pattern", "search")
+RED = {"use_custom_color": True, "color": [0.75, 0.25, 0.125]}
+
+
+def clip(**props):
+    """Seven tracks. `props` adds properties, by name."""
+    t = {"A": {"markers": path(range(1, 11), 0.2, 0.2), "location": True},
+         "B": {"markers": path(range(3, 9), 0.8, 0.25, -0.01, 0.01, keyed=(5,)), "offset": [0.02, 0.01], "weight_stab": 0.5, "rotation": True},
+         "C": {"markers": path([1, 2, 3, 6, 7, 8, 9], 0.75, 0.75, -0.005, -0.01, off=(7,), bend=0.001), "location": True, "rotation": True},
+         "D": {"markers": path(range(1, 11), 0.25, 0.7, 0.012, -0.004, keyed=(6,), bend=-0.001), "pattern": [0.05, 0.06], "search": [0.1, 0.12]},
+         "E": {"markers": path(range(5, 15), 0.5, 0.5, 0.004, 0.012, off=(5, 9)), "props": {"weight": 0.25}},
+         "F": {"markers": path([4], 0.4, 0.9)}, "G": {"markers": path(range(2, 7), 0.6, 0.1, off=(2, 3, 4, 5, 6))}}
+    for name, more in props.items():
+        t[name].setdefault("props", {}).update(more)
+    return {"file": SHOT, "tracks": t, "stabilization": {}}
+
+
+def tracks(name, *cases, **more):
+    check("clip." + name, *cases, driver="tracks", **more)
+
+
+# The corners of a plane go through one homography for each frame, and are rounded each time.
+PLANES = {"tolerance": (5e-6, 5e-6)}
+
+
+def picked(*names, **more):
+    """A clip with whole tracks selected."""
+    return clip(**{n: {**WHOLE, **more.get(n, {})} for n in names}, **{n: v for n, v in more.items() if n not in names})
+
+
+PARTS = clip(A=on("anchor"), B=on("pattern"), C=on("search"), D={**WHOLE, "lock": True}, E={**WHOLE, "hide": True}, F=WHOLE)
+SEARCH = {"show_marker_search": True}
+PLANE = [["select", ["A", "B", "C", "D", "E"]], ["clip.create_plane_track", {}]]
+AUTO = [["plane", {"use_auto_keying": True}]]
+tracks("add_marker", {"clip": PARTS, "props": {"location": [0.3, 0.4]}}, {"clip": {**PARTS, "settings": {"default_pattern_size": 31, "default_search_size": 90, "default_motion_model": "Affine", "default_weight": 0.5, "use_default_brute": False, "default_margin": 5, "default_correlation_min": 0.5, "use_default_red_channel": False}}, "frame": 7, "props": {"location": [0.9, 0.1]}}, {"clip": {"file": SHOT}, "steps": [["clip.add_marker", {}]]})
+tracks("delete_track", {"clip": PARTS}, {"clip": PARTS, "space": SEARCH, "active": "C"}, {"clip": picked("B"), "steps": PLANE + [["select", ["B"]]]}, {"clip": picked("A"), "steps": [["select", ["A", "B", "C", "D"]], ["clip.create_plane_track", {}], ["select", ["A"]]]})
+tracks("delete_marker", {"clip": PARTS, "frame": 4}, {"clip": picked("A", "F", "B"), "frame": 4, "active": "B"}, {"clip": clip(), "frame": 3, "steps": PLANE[:0] + [["select", ["A", "B", "C", "D"]], ["clip.create_plane_track", {}]]}, {"clip": clip(), "frame": 3})
+tracks("clear_track_path", *each("action", ("UPTO", "REMAINED", "ALL"), {"clip": picked("A", "B", "C", "F"), "frame": 5}, {"clip": picked("A"), "active": "E", "frame": 11, "props": {"clear_active": True}}, {"clip": picked("B", "E"), "frame": 2}))
+tracks("disable_markers", *each("action", ("DISABLE", "ENABLE", "TOGGLE"), {"clip": picked("A", "C", "D", D={"lock": True}), "frame": 4}, {"clip": picked("C", "E", "G"), "frame": 7}))
+tracks("hide_tracks", {"clip": PARTS, "active": "A"}, {"clip": PARTS, "active": "C", "props": {"unselected": True}}, {"clip": clip(), "steps": PLANE}, {"clip": clip(), "steps": PLANE, "props": {"unselected": True}})
+tracks("hide_tracks_clear", {"clip": PARTS}, {"clip": clip(), "steps": PLANE + [["clip.hide_tracks", {}]]})
+tracks("frame_jump", *each("position", ("PATHSTART", "PATHEND", "FAILEDPREV", "FAILNEXT"), {"clip": clip(), "active": "A", "frame": 5}, {"clip": clip(), "active": "C", "frame": 2}, {"clip": clip(), "active": "A", "range": [4, 7], "frame": 5}, {"clip": clip(), "frame": 5}))
+tracks("join_tracks", {"clip": picked("A", "C"), "active": "A"}, {"clip": picked("A", "C"), "active": "C"}, {"clip": picked("B", "D", "F"), "active": "B"}, {"clip": picked("D", "E", "G"), "active": "E"}, {"clip": picked("A", "B", "C", "D", "E", "F"), "active": "F"}, {"clip": picked("A")},
+       {"clip": clip(), "frame": 5, "steps": [["select", ["A", "B", "C", "D"]], ["clip.create_plane_track", {}], ["select", ["D", "E"]]], "active": "E"})
+tracks("average_tracks", *each("keep_original", (True, False), {"clip": picked("A", "B", "C")}, {"clip": picked("C", "E", "F"), "active": "A"}, {"clip": clip(D=on("pattern"), G=on("search"))}, {"clip": clip()}))
+tracks("lock_tracks", *each("action", ("LOCK", "UNLOCK", "TOGGLE"), {"clip": PARTS}, {"clip": PARTS, "space": SEARCH}))
+tracks("set_solver_keyframe", *each("keyframe", ("KEYFRAME_A", "KEYFRAME_B"), {"clip": clip(), "frame": 7}))
+tracks("track_copy_color", {"clip": picked("A", "B", C=RED), "active": "C"}, {"clip": picked("A", "B", B=RED), "active": "A"}, {"clip": picked("A", "B")})
+tracks("clean_tracks", *each("action", ("SELECT", "DELETE_TRACK", "DELETE_SEGMENTS"), *({"clip": clip(A={"lock": True}), "active": "F", "props": {"frames": n}} for n in (0, 3, 5, 8))), {"clip": clip(D={"hide": True}), "props": {"frames": 5, "action": "DELETE_SEGMENTS", "error": 0.5}})
+tracks("tracking_object_new", {"clip": clip()}, {"clip": clip(), "steps": [["clip.tracking_object_new", {}]]})
+tracks("tracking_object_remove", {"clip": clip(), "steps": [["clip.tracking_object_new", {}], ["clip.tracking_object_new", {}]]}, {"clip": clip()})
+tracks("copy_tracks", {"clip": PARTS}, {"clip": PARTS, "space": SEARCH})
+tracks("paste_tracks", {"clip": PARTS, "steps": [["clip.copy_tracks", {}]]}, {"clip": picked("A", "B", B={**RED, "motion_model": "Perspective"}), "steps": [["clip.copy_tracks", {}], ["clip.tracking_object_new", {}]]}, {"clip": picked("A", "C"), "steps": [["clip.copy_tracks", {}], ["clip.delete_track", {}]]})
+tracks("keyframe_insert", {"clip": PARTS, "frame": 4}, {"clip": picked("A", "B", "E"), "frame": 12}, {"clip": clip(), "frame": 5, "steps": PLANE + [["frame", 7]]}, {"clip": clip(), "frame": 5, "steps": PLANE + AUTO + [["frame", 7], ["move", ["A", 7, [0.3, 0.2]]]]}, **PLANES)
+KEYED_PLANE = PLANE + AUTO + [["clip.keyframe_insert", {}], ["frame", 7], ["clip.keyframe_insert", {}], ["move", ["A", 6, [0.3, 0.2]]]]
+tracks("keyframe_delete", {"clip": picked("A", "B", "D"), "frame": 6}, {"clip": picked("B"), "frame": 5}, {"clip": clip(), "frame": 5, "steps": KEYED_PLANE}, {"clip": clip(), "frame": 5, "steps": KEYED_PLANE + [["frame", 5]]}, **PLANES)
+tracks("create_plane_track", {"clip": picked("A", "B", "C", "D"), "frame": 3}, {"clip": picked("A", "B", "C", "D", "E"), "frame": 6}, {"clip": clip(A=on("anchor"), B=on("pattern"), C=on("search"), D=WHOLE, E=WHOLE), "frame": 8}, {"clip": picked("A", "B", "C")}, **PLANES)
+tracks("select_all", *each("action", ("TOGGLE", "SELECT", "DESELECT", "INVERT"), {"clip": PARTS}, {"clip": clip(G=WHOLE), "space": {"show_disabled": False}, "frame": 4}, {"clip": clip(), "steps": PLANE}))
+tracks("select_grouped", *each("group", ("KEYFRAMED", "ESTIMATED", "TRACKED", "LOCKED", "DISABLED", "COLOR", "FAILED"), {"clip": clip(A=RED, B=RED, C={"lock": True}), "active": "A", "frame": 5}, {"clip": clip(A=RED), "active": "C", "frame": 7, "space": SEARCH}))
+PLANE4 = {"clip": clip(A=WHOLE), "frame": 5, "steps": [["select", ["A", "B", "C", "D"]], ["clip.create_plane_track", {}], ["select", ["A"]]]}
+tracks("select_box", *[{**m, "view": VIEW, "props": {"xmin": a, "xmax": b, "ymin": c, "ymax": d, "mode": mode}} for m in ({"clip": PARTS}, PLANE4) for a, b, c, d in boxes for mode in modes])
+tracks("select_circle", *[{**m, "view": VIEW, "props": {"x": x, "y": y, "radius": r, "mode": mode, "wait_for_input": False}} for m in ({"clip": PARTS}, PLANE4) for x, y, r in ((700, 480, 300), (480, 600, 120), (1000, 480, 5)) for mode in modes])
+tracks("select_lasso", *[{**m, "view": VIEW, "props": {"path": p, "mode": mode}} for m in ({"clip": PARTS}, PLANE4) for p in LASSOS for mode in modes])
+clicks = [[0.24, 0.22], [0.2, 0.27], [0.8, 0.3], [0.31, 0.68], [0.36, 0.76], [0.2, 0.55], [0.45, 0.45], [0.02, 0.98], [0.73, 0.72], [0.505, 0.52]]
+tracks("select", *[{**m, "props": {"location": q, **how}} for m in ({"clip": PARTS, "active": "A", "frame": 5, "space": SEARCH}, {**PLANE4, "space": {"zoom_percentage": 200}}) for q in clicks for how in ({}, {"extend": True}, {"deselect_all": True})], {"clip": PARTS, "active": "D", "frame": 5, "props": {"location": [0.31, 0.68], "extend": True}})
+for turned, name in ((False, "stabilize_2d"), (True, "stabilize_2d_rotation")):
+    index = "active_rotation_track_index" if turned else "active_track_index"
+    tracks(name + "_add", {"clip": PARTS}, {"clip": picked("D", "E", "F")})
+    tracks(name + "_remove", {"clip": clip()}, {"clip": clip(), "stabilization": {index: 1}}, {"clip": clip(), "stabilization": {index: 5}})
+    tracks(name + "_select", {"clip": clip()}, {"clip": clip(C={"hide": True})})
+
 with open(os.path.join(HERE, "parity.json"), "w") as f:
     f.write('{\n "port": {"entry": "tracking_check.main"},\n "checks": [\n  ' + ",\n  ".join(json.dumps(c) for c in checks) + "\n ]\n}\n")
 print(len(checks), "checks", sum(len(c["cases"]) for c in checks), "cases")
