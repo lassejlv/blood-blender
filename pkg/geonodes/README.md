@@ -86,7 +86,7 @@ Of the 132 features of the unit `geometry-core` these seven do not count:
 
 Math, Vector Math, Mix, Map Range, Clamp, Combine XYZ and Separate XYZ are in `pkg/value_nodes`, over the formulas of `pkg/shade`; `core.Columns.tree` says where geometry nodes and materials differ. The checks for them are here.
 
-Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. The modifier has no baking: `bake_target` and `bake_directory` are only kept. Where many elements are equally near, Sample Nearest can take another one than Embree does.
+Transform Geometry leaves Grease Pencils where they are, because `core.GreasePencilLayer` has no transform. Where many elements are equally near, Sample Nearest can take another one than Embree does.
 
 ## What is here
 
@@ -106,3 +106,9 @@ Transform Geometry leaves Grease Pencils where they are, because `core.GreasePen
 | `normals.blood`, `curve_data.blood` | `mesh_normals.cc`, `geometry_component_curves.cc` |
 | `nodes/duplicate.blood`, `nodes/transfer.blood` | `node_geo_duplicate_elements.cc`, `node_geo_transfer_attributes.cc` |
 | `modifier.blood` | `MOD_nodes.cc` |
+
+## Simulations and bakes
+
+The modifier keeps the state of each simulation zone for every frame in its cache in the graph, in the format of a bake (`bake.blood`). A change starts nothing anew by itself: the simulation goes on from the state it had, and begins again at its first frame, as in Blender. Volumes and Grease Pencils are not in that format yet, so a simulation and a bake lose them.
+
+`Exec.bake_id` numbers Bake nodes and zones by their name and the names of the group nodes around them. Blender takes random numbers instead that stay when a node is renamed; here a renamed node loses its bake.
