@@ -7,15 +7,6 @@
 //
 // A node is a function: its inputs, then its outputs as pointers, then what codegen adds.
 
-struct Object {
-    model: mat4x4f,
-    normal0: vec4f, normal1: vec4f, normal2: vec4f, // columns of the inverse transpose
-    color: vec4f,
-    info: vec4u,  // flags (8: mirrored), first material slot, slots, pass index
-    extra: vec4f, // random number
-    space: vec4f, // where generated coordinates are zero in the middle
-    span: vec4f,  // and half their size
-}
 @group(0) @binding(1) var<storage, read> params: array<vec4f>; // the values of this material's sockets
 @group(0) @binding(2) var<storage, read> objects: array<Object>;
 @group(0) @binding(3) var<storage, read> positions: array<f32>;
@@ -419,6 +410,11 @@ fn start(p: vec3f, n: vec3f, front: bool, noise: vec4f) {
     out.bin2 = vec4f(sd.bins[2].color, sd.bins[2].data.x);
     out.normals = vec4f(normal_pack(sd.bins[0].n), normal_pack(sd.bins[1].n));
     out.extra = vec4f(normal_pack(sd.bins[2].n), sd.bins[0].data.yz);
+    if (kinds != 0u) {
+        var n0 = sd.bins[0].n;
+        if ((kinds & 15u) == 0u) { n0 = select(sd.bins[1].n, sd.bins[2].n, (kinds & 240u) == 0u); }
+        kinds |= face_normal_pack(ng, n0);
+    }
     out.kinds = kinds;
     return out;
 }

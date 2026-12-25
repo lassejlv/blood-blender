@@ -25,6 +25,9 @@ static const unsigned char probe[] = {
 static const unsigned char film[] = {
 #embed "../shaders/msl/film.metal"
 };
+static const unsigned char shadow[] = {
+#embed "../shaders/msl/shadow.metal"
+};
 #else
 static const unsigned char common[] = {
 #embed "../shaders/common.wgsl"
@@ -43,6 +46,9 @@ static const unsigned char probe[] = {
 static const unsigned char film[] = {
 #embed "../shaders/film.wgsl"
 };
+static const unsigned char shadow[] = {
+#embed "../shaders/shadow.wgsl"
+};
 #endif
 static const unsigned char surface_calls[] = {
 #embed "../shaders/msl/surface.calls"
@@ -56,6 +62,9 @@ static const unsigned char probe_calls[] = {
 static const unsigned char film_calls[] = {
 #embed "../shaders/msl/film.calls"
 };
+static const unsigned char shadow_calls[] = {
+#embed "../shaders/msl/shadow.calls"
+};
 
 #define FILE_OF(x) { x, sizeof(x) }
 // The places are gpu.blood's constants. On macOS the common part is already in each shader.
@@ -68,6 +77,7 @@ static const struct { const unsigned char *bytes; size_t len; } files[] = {
 #endif
     FILE_OF(surface), FILE_OF(light), FILE_OF(probe), FILE_OF(film),
     FILE_OF(surface_calls), FILE_OF(light_calls), FILE_OF(probe_calls), FILE_OF(film_calls), FILE_OF(agx),
+    FILE_OF(shadow), FILE_OF(shadow_calls),
 };
 
 // How long a file is; at most `cap` bytes of it are copied.

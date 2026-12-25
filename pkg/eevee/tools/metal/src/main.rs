@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out = shaders.join("msl");
     fs::create_dir_all(&out)?;
     let common = fs::read_to_string(shaders.join("common.wgsl"))?;
-    for name in ["surface", "light", "probe", "film"] {
+    for name in ["surface", "light", "probe", "film", "shadow"] {
         let mut source = common.clone();
         if name == "surface" {
             source += &fs::read_to_string(shaders.join("nodes.wgsl"))?;

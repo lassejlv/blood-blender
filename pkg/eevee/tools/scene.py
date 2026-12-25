@@ -145,9 +145,10 @@ def balls(names):
         bpy.context.object.data.materials.append(material(name, PRINCIPLED[name]))
 
 
-def shelf(kind):
+def shelf(kind, shadows=False):
     def build():
-        reset((0.05, 0.06, 0.08))
+        s = reset((0.05, 0.06, 0.08))
+        s.eevee.use_shadows = shadows
         balls(list(PRINCIPLED))
         camera((0, -6.5, 3.2), (0, 0.5, 0.4))
         if kind in ("sun", "all"):
@@ -276,6 +277,7 @@ def colors():
 
 
 SCENES = {"textures": textures, "maths": maths, "colors": colors, "sun": shelf("sun"), "point": shelf("point"), "spot": shelf("spot"), "area": shelf("area"), "disk": shelf("disk"), "world": world, "all": shelf("all")}
+SCENES.update({f"{k}_shadows": shelf(k, True) for k in ("sun", "point", "spot", "area", "disk", "all")})
 
 
 def rows(m):
@@ -307,7 +309,7 @@ def export(path):
                 "radius": 0 if area or d.type == "SUN" else d.shadow_soft_size, "soft_falloff": getattr(d, "use_soft_falloff", False), "angle": getattr(d, "angle", 0),
                 "size": [d.size, d.size if square else d.size_y] if area else [0, 0], "spot_size": getattr(d, "spot_size", 0), "spot_blend": getattr(d, "spot_blend", 0),
                 "factors": [d.diffuse_factor, d.specular_factor, d.transmission_factor, d.volume_factor],
-                "reach": d.cutoff_distance if d.use_custom_distance else 0, "unnormalized": not d.normalize})
+                "reach": d.cutoff_distance if d.use_custom_distance else 0, "unnormalized": not d.normalize, "shadow": d.use_shadow, "shadow_filter": d.shadow_filter_radius})
     c = s.camera
     path.write_text(json.dumps({
         "width": s.render.resolution_x, "height": s.render.resolution_y, "samples": s.eevee.taa_render_samples, "filter": s.render.filter_size,
@@ -315,7 +317,8 @@ def export(path):
         "camera": {"matrix": rows(c.matrix_world), "lens": c.data.lens, "sensor": c.data.sensor_width, "ortho": c.data.type == "ORTHO", "ortho_scale": c.data.ortho_scale,
                    "near": c.data.clip_start, "far": c.data.clip_end},
         "meshes": meshes, "objects": objects, "lamps": lamps, "materials": [t for _, t in materials.values()], "names": list(materials), "world": dump(s.world.node_tree),
-        "sun_threshold": s.world.sun_threshold}))
+        "sun_threshold": s.world.sun_threshold,
+        "shadows": s.eevee.use_shadows, "shadow_rays": s.eevee.shadow_ray_count, "shadow_steps": s.eevee.shadow_step_count}))
 
 
 def render(path):

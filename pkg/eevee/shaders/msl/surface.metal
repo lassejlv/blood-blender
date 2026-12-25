@@ -32,7 +32,20 @@ struct Uniforms {
     metal::float4 rng;
     metal::float4 clamp;
     metal::float4 world;
+    metal::float4 shadow;
+    metal::float4 filter;
     type_2 sh;
+};
+struct Object {
+    metal::float4x4 model;
+    metal::float4 normal0_;
+    metal::float4 normal1_;
+    metal::float4 normal2_;
+    metal::float4 color;
+    metal::uint4 info;
+    metal::float4 extra;
+    metal::float4 space;
+    metal::float4 span;
 };
 struct Closure {
     uint kind;
@@ -41,7 +54,7 @@ struct Closure {
     metal::float3 n;
     metal::float3 data;
 };
-typedef metal::float4 type_14[1];
+typedef metal::float4 type_16[1];
 struct Bin {
     uint kind;
     char _pad1[12];
@@ -53,7 +66,7 @@ struct Bin {
     float total;
     char _pad7[8];
 };
-struct type_15 {
+struct type_17 {
     Bin inner[3];
 };
 struct Shading {
@@ -73,22 +86,11 @@ struct Shading {
     float holdout;
     bool odd;
     char _pad13[15];
-    type_15 bins;
+    type_17 bins;
 };
-struct Object {
-    metal::float4x4 model;
-    metal::float4 normal0_;
-    metal::float4 normal1_;
-    metal::float4 normal2_;
-    metal::float4 color;
-    metal::uint4 info;
-    metal::float4 extra;
-    metal::float4 space;
-    metal::float4 span;
-};
-typedef Object type_17[1];
-typedef float type_20[1];
-typedef metal::uint4 type_21[1];
+typedef Object type_18[1];
+typedef float type_21[1];
+typedef metal::uint4 type_22[1];
 struct Closures {
     uint bins;
     bool coat;
@@ -331,10 +333,32 @@ metal::float3 oct_to_direction(
     return _e30;
 }
 
-metal::float2 normal_pack(
+uint face_normal_pack(
+    metal::float3 ng,
     metal::float3 n_2
 ) {
-    metal::float2 _e1 = oct_from_direction(n_2);
+    metal::float3 q_1 = metal::normalize(metal::rint(1.36 * ng));
+    if (metal::dot(n_2, ng) > metal::dot(ng, q_1)) {
+        return 0u;
+    }
+    metal::uint3 a_22 = metal::select(metal::uint3(0u), metal::uint3(1u, 2u, 4u), q_1 > metal::float3(0.0)) | metal::select(metal::uint3(0u), metal::uint3(8u, 16u, 32u), q_1 < metal::float3(0.0));
+    return ((a_22.x | a_22.y) | a_22.z) << 20u;
+}
+
+metal::float3 face_normal_unpack(
+    uint data,
+    metal::float3 n_3
+) {
+    if ((data & 66060288u) == 0u) {
+        return n_3;
+    }
+    return metal::normalize(static_cast<metal::float3>((metal::uint3(data) >> metal::uint3(20u, 21u, 22u)) & metal::uint3(1u)) - static_cast<metal::float3>((metal::uint3(data) >> metal::uint3(23u, 24u, 25u)) & metal::uint3(1u)));
+}
+
+metal::float2 normal_pack(
+    metal::float3 n_4
+) {
+    metal::float2 _e1 = oct_from_direction(n_4);
     return (_e1 * 2.0) - metal::float2(1.0);
 }
 
@@ -361,9 +385,9 @@ metal::float4 sh_coef(
 
 metal::float3 sh_lambert(
     type_2 sh,
-    metal::float3 n_3
+    metal::float3 n_5
 ) {
-    metal::float4 _e2 = sh_coef(n_3);
+    metal::float4 _e2 = sh_coef(n_5);
     return metal::max(metal::float3(0.0), (sh.inner[0].xyz * _e2.x) + ((((sh.inner[1].xyz * _e2.y) + (sh.inner[2].xyz * _e2.z)) + (sh.inner[3].xyz * _e2.w)) * 0.6666667));
 }
 
@@ -378,8 +402,8 @@ float roughness_to_lod(
 float lod_to_roughness(
     float lod
 ) {
-    float a_22 = lod / 4.0;
-    return (((-(metal::sqrt((((4.0 * a_22) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_22) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
+    float a_23 = lod / 4.0;
+    return (((-(metal::sqrt((((4.0 * a_23) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_23) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
 }
 
 float roughness_to_mix(
@@ -890,24 +914,24 @@ metal::float3 hsv_rgb(
     float i_11 = metal::floor(h_4);
     float f_18 = h_4 - i_11;
     float p_9 = v_24 * (1.0 - c_6.y);
-    float q_1 = v_24 * (1.0 - (c_6.y * f_18));
+    float q_2 = v_24 * (1.0 - (c_6.y * f_18));
     float t = v_24 * (1.0 - (c_6.y * (1.0 - f_18)));
     if (i_11 == 0.0) {
         return metal::float3(v_24, t, p_9);
     }
     if (i_11 == 1.0) {
-        return metal::float3(q_1, v_24, p_9);
+        return metal::float3(q_2, v_24, p_9);
     }
     if (i_11 == 2.0) {
         return metal::float3(p_9, v_24, t);
     }
     if (i_11 == 3.0) {
-        return metal::float3(p_9, q_1, v_24);
+        return metal::float3(p_9, q_2, v_24);
     }
     if (i_11 == 4.0) {
         return metal::float3(t, p_9, v_24);
     }
-    return metal::float3(v_24, p_9, q_1);
+    return metal::float3(v_24, p_9, q_2);
 }
 
 metal::float3 rgb_hsl(
@@ -1339,7 +1363,7 @@ metal::float4 table_at(
     int first,
     int count,
     float x_7,
-    device type_14 const& params,
+    device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     float at_1 = metal::saturate(x_7) * static_cast<float>(as_type<int>(as_type<uint>(count) - as_type<uint>(1)));
@@ -1358,7 +1382,7 @@ void node_ramp(
     float f_9,
     thread metal::float3& color,
     thread float& alpha,
-    device type_14 const& params,
+    device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     metal::float4 c_18 = {};
@@ -1381,7 +1405,7 @@ metal::float3 curve_at(
     int count_2,
     bool straight,
     float x_8,
-    device type_14 const& params,
+    device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     bool local_7 = {};
@@ -1394,10 +1418,10 @@ metal::float3 curve_at(
     bool _e9 = local_7;
     if (_e9) {
         metal::float4 _e12 = uint(first_2) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[first_2] : DefaultConstructible();
-        metal::float3 a_23 = _e12.xyz;
+        metal::float3 a_24 = _e12.xyz;
         int _e16 = as_type<int>(as_type<uint>(first_2) + as_type<uint>(1));
         metal::float4 _e18 = uint(_e16) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[_e16] : DefaultConstructible();
-        return a_23 + (((_e18.xyz - a_23) * x_8) * static_cast<float>(as_type<int>(as_type<uint>(count_2) - as_type<uint>(1))));
+        return a_24 + (((_e18.xyz - a_24) * x_8) * static_cast<float>(as_type<int>(as_type<uint>(count_2) - as_type<uint>(1))));
     }
     if (straight) {
         local_8 = x_8 > 1.0;
@@ -1408,10 +1432,10 @@ metal::float3 curve_at(
     if (_e32) {
         int _e36 = as_type<int>(as_type<uint>(as_type<int>(as_type<uint>(first_2) + as_type<uint>(count_2))) - as_type<uint>(1));
         metal::float4 _e38 = uint(_e36) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[_e36] : DefaultConstructible();
-        metal::float3 a_24 = _e38.xyz;
+        metal::float3 a_25 = _e38.xyz;
         int _e43 = as_type<int>(as_type<uint>(as_type<int>(as_type<uint>(first_2) + as_type<uint>(count_2))) - as_type<uint>(2));
         metal::float4 _e45 = uint(_e43) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[_e43] : DefaultConstructible();
-        return a_24 + (((a_24 - _e45.xyz) * (x_8 - 1.0)) * static_cast<float>(as_type<int>(as_type<uint>(count_2) - as_type<uint>(1))));
+        return a_25 + (((a_25 - _e45.xyz) * (x_8 - 1.0)) * static_cast<float>(as_type<int>(as_type<uint>(count_2) - as_type<uint>(1))));
     }
     metal::float4 _e56 = table_at(first_2, count_2, x_8, params, _buffer_sizes);
     return _e56.xyz;
@@ -1426,7 +1450,7 @@ void node_curves(
     float f_10,
     metal::float3 v_11,
     thread metal::float3& out_17,
-    device type_14 const& params,
+    device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     metal::float3 x_12 = (v_11 - metal::float3(lo_1)) / metal::float3(hi_1 - lo_1);
@@ -1447,7 +1471,7 @@ void node_curve(
     float f_11,
     float v_12,
     thread float& out_18,
-    device type_14 const& params,
+    device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     metal::float3 _e13 = curve_at(first_4, count_4, straight_2 != 0, (v_12 - lo_2) / (hi_2 - lo_2), params, _buffer_sizes);
@@ -1513,7 +1537,7 @@ void node_mapping(
 metal::float3 world_to_object(
     metal::float3 p_4,
     thread Shading& sd,
-    device type_17 const& objects,
+    device type_18 const& objects,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     uint _e4 = sd.object;
@@ -1532,7 +1556,7 @@ void node_tex_coord(
     thread metal::float3& reflection,
     constant Uniforms& u,
     thread Shading& sd,
-    device type_17 const& objects,
+    device type_18 const& objects,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     uint _e10 = sd.object;
@@ -1634,14 +1658,14 @@ uint hash_final(
 
 uint hash_of(
     metal::uint4 k_2,
-    uint n_4
+    uint n_6
 ) {
     uint a_17 = {};
     uint b_17 = {};
     uint c_20 = {};
-    uint s_5 = (3735928559u + (n_4 << 2u)) + 13u;
-    if (n_4 < 4u) {
-        uint _e22 = hash_final(s_5 + k_2.x, (n_4 > 1u) ? (s_5 + k_2.y) : s_5, (n_4 > 2u) ? (s_5 + k_2.z) : s_5);
+    uint s_5 = (3735928559u + (n_6 << 2u)) + 13u;
+    if (n_6 < 4u) {
+        uint _e22 = hash_final(s_5 + k_2.x, (n_6 > 1u) ? (s_5 + k_2.y) : s_5, (n_6 > 2u) ? (s_5 + k_2.z) : s_5);
         return _e22;
     }
     a_17 = s_5 + k_2.x;
@@ -1716,9 +1740,9 @@ uint hash_of(
 
 float hash_unit(
     metal::float4 k_3,
-    uint n_5
+    uint n_7
 ) {
-    uint _e3 = hash_of(as_type<metal::uint4>(k_3), n_5);
+    uint _e3 = hash_of(as_type<metal::uint4>(k_3), n_7);
     return static_cast<float>(_e3) / 4294967300.0;
 }
 
@@ -1780,22 +1804,22 @@ float flip(
 float grad(
     metal::int4 cell,
     metal::float4 f_12,
-    uint n_6
+    uint n_8
 ) {
     bool local_9 = {};
-    uint _e4 = hash_of(as_type<metal::uint4>(cell), n_6);
-    if (n_6 == 1u) {
+    uint _e4 = hash_of(as_type<metal::uint4>(cell), n_8);
+    if (n_8 == 1u) {
         uint h_5 = _e4 & 15u;
         float _e16 = flip(1.0 + static_cast<float>(h_5 & 7u), h_5 & 8u);
         return _e16 * f_12.x;
     }
-    if (n_6 == 2u) {
+    if (n_8 == 2u) {
         uint h_6 = _e4 & 7u;
         float _e30 = flip((h_6 < 4u) ? f_12.x : f_12.y, h_6 & 1u);
         float _e40 = flip(2.0 * ((h_6 < 4u) ? f_12.y : f_12.x), h_6 & 2u);
         return _e30 + _e40;
     }
-    if (n_6 == 3u) {
+    if (n_8 == 3u) {
         uint h_7 = _e4 & 15u;
         if (!((h_7 == 12u))) {
             local_9 = h_7 == 14u;
@@ -1821,7 +1845,7 @@ metal::int4 naga_f2i32(metal::float4 value) {
 
 float snoise(
     metal::float4 p_in,
-    uint n_7
+    uint n_9
 ) {
     float sum = 0.0;
     uint i_3 = 0u;
@@ -1843,7 +1867,7 @@ float snoise(
         }
         loop_init = false;
         uint _e40 = i_3;
-        if (_e40 < (1u << n_7)) {
+        if (_e40 < (1u << n_9)) {
         } else {
             break;
         }
@@ -1855,25 +1879,25 @@ float snoise(
             metal::uint4 step = metal::uint4(_e44 & 1u, (_e47 >> 1u) & 1u, (_e52 >> 2u) & 1u, (_e57 >> 3u) & 1u);
             metal::float4 w_3 = metal::select(metal::float4(1.0) - k_13, k_13, step == metal::uint4(1u));
             weight = w_3.x;
-            if (n_7 > 1u) {
+            if (n_9 > 1u) {
                 float _e74 = weight;
                 weight = _e74 * w_3.y;
             }
-            if (n_7 > 2u) {
+            if (n_9 > 2u) {
                 float _e79 = weight;
                 weight = _e79 * w_3.z;
             }
-            if (n_7 > 3u) {
+            if (n_9 > 3u) {
                 float _e84 = weight;
                 weight = _e84 * w_3.w;
             }
             float _e87 = sum;
             float _e88 = weight;
-            float _e93 = grad(as_type<metal::int4>(as_type<metal::uint4>(cell_1) + as_type<metal::uint4>(static_cast<metal::int4>(step))), f_21 - static_cast<metal::float4>(step), n_7);
+            float _e93 = grad(as_type<metal::int4>(as_type<metal::uint4>(cell_1) + as_type<metal::uint4>(static_cast<metal::int4>(step))), f_21 - static_cast<metal::float4>(step), n_9);
             sum = _e87 + (_e88 * _e93);
         }
     }
-    switch(n_7) {
+    switch(n_9) {
         case 1u: {
             float _e99 = sum;
             return 0.25 * _e99;
@@ -1896,7 +1920,7 @@ float snoise(
 float fractal(
     int kind_5,
     metal::float4 co,
-    uint n_8,
+    uint n_10,
     float detail,
     float rough,
     float lacunarity,
@@ -1948,7 +1972,7 @@ float fractal(
             {
                 float _e27 = sum_1;
                 float _e28 = scale_2;
-                float _e30 = snoise(_e28 * co, n_8);
+                float _e30 = snoise(_e28 * co, n_10);
                 float _e31 = amp;
                 sum_1 = _e27 + (_e30 * _e31);
                 float _e34 = top;
@@ -1963,7 +1987,7 @@ float fractal(
         if (rest != 0.0) {
             float _e46 = sum_1;
             float _e47 = scale_2;
-            float _e49 = snoise(_e47 * co, n_8);
+            float _e49 = snoise(_e47 * co, n_10);
             float _e50 = amp;
             float more = _e46 + (_e49 * _e50);
             if (unit) {
@@ -2001,7 +2025,7 @@ float fractal(
                 float _e90 = value_3;
                 float _e91 = pwr;
                 metal::float4 _e92 = p_5;
-                float _e93 = snoise(_e92, n_8);
+                float _e93 = snoise(_e92, n_10);
                 value_3 = _e90 * ((_e91 * _e93) + 1.0);
                 float _e98 = pwr;
                 pwr = _e98 * rough;
@@ -2013,7 +2037,7 @@ float fractal(
             float _e107 = value_3;
             float _e108 = pwr;
             metal::float4 _e110 = p_5;
-            float _e111 = snoise(_e110, n_8);
+            float _e111 = snoise(_e110, n_10);
             value_3 = _e107 * (((rest * _e108) * _e111) + 1.0);
         }
         float _e116 = value_3;
@@ -2022,7 +2046,7 @@ float fractal(
     if (kind_5 == 4) {
         pwr_1 = rough;
         metal::float4 _e120 = p_5;
-        float _e121 = snoise(_e120, n_8);
+        float _e121 = snoise(_e120, n_10);
         value_4 = offset + _e121;
         metal::float4 _e124 = p_5;
         p_5 = _e124 * lacunarity;
@@ -2044,7 +2068,7 @@ float fractal(
             {
                 float _e130 = value_4;
                 metal::float4 _e131 = p_5;
-                float _e132 = snoise(_e131, n_8);
+                float _e132 = snoise(_e131, n_10);
                 float _e134 = pwr_1;
                 float _e136 = value_4;
                 value_4 = _e130 + (((_e132 + offset) * _e134) * _e136);
@@ -2057,7 +2081,7 @@ float fractal(
         if (rest != 0.0) {
             float _e148 = value_4;
             metal::float4 _e149 = p_5;
-            float _e150 = snoise(_e149, n_8);
+            float _e150 = snoise(_e149, n_10);
             float _e152 = pwr_1;
             float _e154 = value_4;
             value_4 = _e148 + (rest * (((_e150 + offset) * _e152) * _e154));
@@ -2092,7 +2116,7 @@ float fractal(
                 float _e178 = weight_1;
                 weight_1 = metal::min(_e178, 1.0);
                 metal::float4 _e181 = p_5;
-                float _e182 = snoise(_e181, n_8);
+                float _e182 = snoise(_e181, n_10);
                 float _e184 = pwr_2;
                 float s_6 = (_e182 + offset) * _e184;
                 float _e186 = pwr_2;
@@ -2117,7 +2141,7 @@ float fractal(
             float _e209 = value_5;
             float _e210 = weight_1;
             metal::float4 _e214 = p_5;
-            float _e215 = snoise(_e214, n_8);
+            float _e215 = snoise(_e214, n_10);
             float _e218 = pwr_2;
             value_5 = _e209 + (((rest * metal::min(_e210, 1.0)) * (_e215 + offset)) * _e218);
         }
@@ -2126,7 +2150,7 @@ float fractal(
     }
     pwr_3 = rough;
     metal::float4 _e223 = p_5;
-    float _e224 = snoise(_e223, n_8);
+    float _e224 = snoise(_e223, n_10);
     s = offset - metal::abs(_e224);
     float _e228 = s;
     float _e229 = s;
@@ -2154,7 +2178,7 @@ float fractal(
             float _e239 = s;
             float weight_18 = metal::saturate(_e239 * gain);
             metal::float4 _e242 = p_5;
-            float _e243 = snoise(_e242, n_8);
+            float _e243 = snoise(_e242, n_10);
             s = offset - metal::abs(_e243);
             float _e246 = s;
             float _e247 = s;
@@ -2175,11 +2199,11 @@ float fractal(
 
 metal::float4 seed_offset(
     float seed,
-    uint n_9
+    uint n_11
 ) {
     metal::float4 o_1 = {};
     uint i_9 = 0u;
-    if (n_9 == 1u) {
+    if (n_11 == 1u) {
         float _e9 = hash_unit(metal::float4(seed, 0.0, 0.0, 0.0), 1u);
         return metal::float4(100.0 + (_e9 * 100.0), 0.0, 0.0, 0.0);
     }
@@ -2194,7 +2218,7 @@ metal::float4 seed_offset(
         }
         loop_init_6 = false;
         uint _e21 = i_9;
-        if (_e21 < n_9) {
+        if (_e21 < n_11) {
         } else {
             break;
         }
@@ -2231,16 +2255,16 @@ void node_noise(
     metal::float4 p_6 = {};
     metal::float4 d_3 = {};
     uint i_10 = 0u;
-    uint n_27 = static_cast<uint>(dims_1);
+    uint n_29 = static_cast<uint>(dims_1);
     p_6 = metal::float4(v_16, w_1) * scale_3;
-    if (n_27 == 1u) {
+    if (n_29 == 1u) {
         p_6 = metal::float4(w_1 * scale_3, 0.0, 0.0, 0.0);
     } else {
-        if (n_27 == 2u) {
+        if (n_29 == 2u) {
             metal::float4 _e28 = p_6;
             p_6 = metal::float4(_e28.xy, 0.0, 0.0);
         } else {
-            if (n_27 == 3u) {
+            if (n_29 == 3u) {
                 p_6.w = 0.0;
             }
         }
@@ -2259,7 +2283,7 @@ void node_noise(
             }
             loop_init_7 = false;
             uint _e47 = i_10;
-            if (_e47 < n_27) {
+            if (_e47 < n_29) {
             } else {
                 break;
             }
@@ -2267,8 +2291,8 @@ void node_noise(
                 uint _e49 = i_10;
                 metal::float4 _e51 = p_6;
                 uint _e52 = i_10;
-                metal::float4 _e54 = seed_offset(static_cast<float>(_e52), n_27);
-                float _e56 = snoise(_e51 + _e54, n_27);
+                metal::float4 _e54 = seed_offset(static_cast<float>(_e52), n_29);
+                float _e56 = snoise(_e51 + _e54, n_29);
                 if (uint(_e49) < 4) {
                     d_3[_e49] = _e56 * distortion;
                 }
@@ -2280,18 +2304,18 @@ void node_noise(
     }
     bool u1_ = unit_1 != 0.0;
     metal::float4 _e66 = p_6;
-    float _e67 = fractal(kind_6, _e66, n_27, detail_2, rough_2, lacunarity_1, offset_1, gain_1, u1_);
+    float _e67 = fractal(kind_6, _e66, n_29, detail_2, rough_2, lacunarity_1, offset_1, gain_1, u1_);
     value_7 = _e67;
     float _e68 = value_7;
     color_2 = metal::float3(_e68);
     if (colored != 0) {
         float _e72 = value_7;
         metal::float4 _e73 = p_6;
-        metal::float4 _e75 = seed_offset(static_cast<float>(n_27), n_27);
-        float _e77 = fractal(kind_6, _e73 + _e75, n_27, detail_2, rough_2, lacunarity_1, offset_1, gain_1, u1_);
+        metal::float4 _e75 = seed_offset(static_cast<float>(n_29), n_29);
+        float _e77 = fractal(kind_6, _e73 + _e75, n_29, detail_2, rough_2, lacunarity_1, offset_1, gain_1, u1_);
         metal::float4 _e78 = p_6;
-        metal::float4 _e82 = seed_offset(static_cast<float>(n_27) + 1.0, n_27);
-        float _e84 = fractal(kind_6, _e78 + _e82, n_27, detail_2, rough_2, lacunarity_1, offset_1, gain_1, u1_);
+        metal::float4 _e82 = seed_offset(static_cast<float>(n_29) + 1.0, n_29);
+        float _e84 = fractal(kind_6, _e78 + _e82, n_29, detail_2, rough_2, lacunarity_1, offset_1, gain_1, u1_);
         color_2 = metal::float3(_e72, _e77, _e84);
         return;
     } else {
@@ -2379,15 +2403,15 @@ void node_wave(
     thread metal::float3& color_5,
     thread float& fac_2
 ) {
-    float n_10 = {};
+    float n_12 = {};
     metal::float3 q = {};
     float f_14 = {};
     metal::float3 p_11 = ((v_19 * scale_5) + metal::float3(0.000001)) * 0.999999;
     if (rings == 0) {
         if (axis == 3) {
-            n_10 = ((p_11.x + p_11.y) + p_11.z) * 10.0;
+            n_12 = ((p_11.x + p_11.y) + p_11.z) * 10.0;
         } else {
-            n_10 = (uint(axis) < 3 ? p_11[axis] : DefaultConstructible()) * 20.0;
+            n_12 = (uint(axis) < 3 ? p_11[axis] : DefaultConstructible()) * 20.0;
         }
     } else {
         q = p_11;
@@ -2397,28 +2421,28 @@ void node_wave(
             }
         }
         metal::float3 _e38 = q;
-        n_10 = metal::length(_e38) * 20.0;
+        n_12 = metal::length(_e38) * 20.0;
     }
-    float _e42 = n_10;
-    n_10 = _e42 + phase;
+    float _e42 = n_12;
+    n_12 = _e42 + phase;
     if (distortion_1 != 0.0) {
-        float _e46 = n_10;
+        float _e46 = n_12;
         float _e56 = fractal(1, metal::float4(p_11 * detail_scale, 0.0), 3u, detail_1, rough_1, 2.0, 0.0, 0.0, true);
-        n_10 = _e46 + (distortion_1 * ((_e56 * 2.0) - 1.0));
+        n_12 = _e46 + (distortion_1 * ((_e56 * 2.0) - 1.0));
     }
     if (profile == 0) {
-        float _e66 = n_10;
+        float _e66 = n_12;
         f_14 = 0.5 + (0.5 * metal::sin(_e66 - 1.5707964));
     } else {
-        float _e74 = n_10;
-        n_10 = _e74 / 6.2831855;
+        float _e74 = n_12;
+        n_12 = _e74 / 6.2831855;
         if (profile == 1) {
-            float _e79 = n_10;
-            float _e80 = n_10;
+            float _e79 = n_12;
+            float _e80 = n_12;
             f_14 = _e79 - metal::floor(_e80);
         } else {
-            float _e83 = n_10;
-            float _e84 = n_10;
+            float _e83 = n_12;
+            float _e84 = n_12;
             f_14 = metal::abs(_e83 - metal::floor(_e84 + 0.5)) * 2.0;
         }
     }
@@ -2448,8 +2472,8 @@ void node_magic(
     float y_3 = {};
     float z_4 = {};
     metal::float3 c_21 = {};
-    metal::float3 q_2 = v_21 * scale_6;
-    metal::float3 p_12 = q_2 - ((metal::floor(q_2 / metal::float3(6.2831855)) * 2.0) * 3.1415927);
+    metal::float3 q_3 = v_21 * scale_6;
+    metal::float3 p_12 = q_3 - ((metal::floor(q_3 / metal::float3(6.2831855)) * 2.0) * 3.1415927);
     x_10 = metal::sin(((p_12.x + p_12.y) + p_12.z) * 5.0);
     y_3 = metal::cos(((-(p_12.x) + p_12.y) - p_12.z) * 5.0);
     z_4 = -(metal::cos(((-(p_12.x) - p_12.y) + p_12.z) * 5.0));
@@ -2538,16 +2562,16 @@ void node_magic(
 float integer_noise(
     int n_in
 ) {
-    uint n_11 = {};
-    n_11 = as_type<uint>(n_in);
-    uint _e3 = n_11;
-    n_11 = (_e3 + 1013u) & 2147483647u;
-    uint _e8 = n_11;
-    uint _e11 = n_11;
-    n_11 = (_e8 >> 13u) ^ _e11;
-    uint _e13 = n_11;
-    uint _e14 = n_11;
-    uint _e15 = n_11;
+    uint n_13 = {};
+    n_13 = as_type<uint>(n_in);
+    uint _e3 = n_13;
+    n_13 = (_e3 + 1013u) & 2147483647u;
+    uint _e8 = n_13;
+    uint _e11 = n_13;
+    n_13 = (_e8 >> 13u) ^ _e11;
+    uint _e13 = n_13;
+    uint _e14 = n_13;
+    uint _e15 = n_13;
     uint nn = ((_e13 * (((_e14 * _e15) * 60493u) + 19990303u)) + 1376312589u) & 2147483647u;
     return 0.5 * (static_cast<float>(nn) / 1073741800.0);
 }
@@ -2626,8 +2650,8 @@ void select_closure(
     uint k_4,
     uint kind_8,
     metal::float3 color_8,
-    metal::float3 n_12,
-    metal::float3 data,
+    metal::float3 n_14,
+    metal::float3 data_1,
     thread Shading& sd
 ) {
     float _e5 = sum3_(color_8);
@@ -2649,10 +2673,10 @@ void select_closure(
             sd.bins.inner[k_4].color = color_8;
         }
         if (uint(k_4) < 3) {
-            sd.bins.inner[k_4].n = n_12;
+            sd.bins.inner[k_4].n = n_14;
         }
         if (uint(k_4) < 3) {
-            sd.bins.inner[k_4].data = data;
+            sd.bins.inner[k_4].data = data_1;
         }
         if (uint(k_4) < 3) {
             sd.bins.inner[k_4].chosen = _e5;
@@ -2670,7 +2694,7 @@ void select_closure(
 }
 
 Closures tree(
-    device type_14 const& params,
+    device type_16 const& params,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     metal::float4 t_3 = uint(0) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[0] : DefaultConstructible();
@@ -2679,8 +2703,8 @@ Closures tree(
 
 void add_diffuse(
     metal::float3 color_9,
-    metal::float3 n_13,
-    device type_14 const& params,
+    metal::float3 n_15,
+    device type_16 const& params,
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
@@ -2699,15 +2723,15 @@ void add_diffuse(
         local_14 = false;
     }
     bool _e18 = local_14;
-    select_closure(_e18 ? 1u : 0u, CL_DIFFUSE, color_9, n_13, metal::float3(0.0), sd);
+    select_closure(_e18 ? 1u : 0u, CL_DIFFUSE, color_9, n_15, metal::float3(0.0), sd);
     return;
 }
 
 void add_reflection(
     metal::float3 color_10,
-    metal::float3 n_14,
+    metal::float3 n_16,
     float roughness,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
@@ -2730,47 +2754,47 @@ void add_reflection(
         sd.odd = !(_e27);
     }
     uint _e29 = k_5;
-    select_closure(_e29, CL_REFLECTION, color_10, n_14, metal::float3(roughness, 0.0, 0.0), sd);
+    select_closure(_e29, CL_REFLECTION, color_10, n_16, metal::float3(roughness, 0.0, 0.0), sd);
     return;
 }
 
 void add_subsurface(
     metal::float3 color_11,
-    metal::float3 n_15,
+    metal::float3 n_17,
     metal::float3 radius,
     thread Shading& sd
 ) {
-    select_closure(0u, CL_SUBSURFACE, color_11, n_15, radius, sd);
+    select_closure(0u, CL_SUBSURFACE, color_11, n_17, radius, sd);
     return;
 }
 
 void add_translucent(
     metal::float3 color_12,
-    metal::float3 n_16,
+    metal::float3 n_18,
     thread Shading& sd
 ) {
-    select_closure(0u, CL_TRANSLUCENT, color_12, n_16, metal::float3(0.0), sd);
+    select_closure(0u, CL_TRANSLUCENT, color_12, n_18, metal::float3(0.0), sd);
     return;
 }
 
 void add_refraction(
     metal::float3 color_13,
-    metal::float3 n_17,
+    metal::float3 n_19,
     float roughness_1,
     float ior,
     thread Shading& sd
 ) {
-    select_closure(0u, CL_REFRACTION, color_13, n_17, metal::float3(roughness_1, ior, 0.0), sd);
+    select_closure(0u, CL_REFRACTION, color_13, n_19, metal::float3(roughness_1, ior, 0.0), sd);
     return;
 }
 
 void add_thin(
     metal::float3 color_14,
-    metal::float3 n_18,
+    metal::float3 n_20,
     float roughness_2,
     thread Shading& sd
 ) {
-    select_closure(0u, CL_THIN, color_14, n_18, metal::float3(roughness_2, 0.0, 0.0), sd);
+    select_closure(0u, CL_THIN, color_14, n_20, metal::float3(roughness_2, 0.0, 0.0), sd);
     return;
 }
 
@@ -2970,26 +2994,26 @@ void node_emission(
 
 void node_diffuse(
     metal::float3 color_18,
-    metal::float3 n_19,
+    metal::float3 n_21,
     float weight_6,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
-    metal::float3 _e4 = safe_normalize(n_19);
+    metal::float3 _e4 = safe_normalize(n_21);
     add_diffuse(color_18 * weight_6, _e4, params, sd, _buffer_sizes);
     return;
 }
 
 void node_soft_diffuse(
     metal::float3 color_19,
-    metal::float3 n_20,
+    metal::float3 n_22,
     float weight_7,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
-    metal::float3 _e7 = safe_normalize(n_20);
+    metal::float3 _e7 = safe_normalize(n_22);
     add_diffuse(metal::max(color_19, metal::float3(0.0)) * weight_7, _e7, params, sd, _buffer_sizes);
     return;
 }
@@ -3002,7 +3026,7 @@ void node_glossy(
     float multi_3,
     metal::texture2d_array<float, metal::access::sample> util_tx,
     metal::sampler smp,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
@@ -3024,7 +3048,7 @@ void node_glass(
     float multi_4,
     metal::texture2d_array<float, metal::access::sample> util_tx,
     metal::sampler smp,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
@@ -3045,11 +3069,11 @@ void node_refraction(
     metal::float3 color_20,
     float roughness_5,
     float ior_5,
-    metal::float3 n_21,
+    metal::float3 n_23,
     float weight_10,
     thread Shading& sd
 ) {
-    metal::float3 _e9 = safe_normalize(n_21);
+    metal::float3 _e9 = safe_normalize(n_23);
     add_refraction(metal::max(color_20, metal::float3(0.0)) * weight_10, _e9, metal::saturate(roughness_5), metal::max(ior_5, 0.00001), sd);
     return;
 }
@@ -3075,11 +3099,11 @@ void node_holdout(
 
 void node_translucent(
     metal::float3 color_22,
-    metal::float3 n_22,
+    metal::float3 n_24,
     float weight_13,
     thread Shading& sd
 ) {
-    metal::float3 _e7 = safe_normalize(n_22);
+    metal::float3 _e7 = safe_normalize(n_24);
     add_translucent(metal::max(color_22, metal::float3(0.0)) * weight_13, _e7, sd);
     return;
 }
@@ -3088,12 +3112,12 @@ void node_subsurface(
     metal::float3 color_23,
     float scale_8,
     metal::float3 radius_1,
-    metal::float3 n_23,
+    metal::float3 n_25,
     float weight_14,
     float walk,
     thread Shading& sd
 ) {
-    metal::float3 _e10 = safe_normalize(n_23);
+    metal::float3 _e10 = safe_normalize(n_25);
     add_subsurface(metal::max(color_23, metal::float3(0.0)) * weight_14, _e10, metal::max((radius_1 * scale_8) * walk, metal::float3(0.0)), sd);
     return;
 }
@@ -3122,7 +3146,7 @@ void node_metallic(
     float physical,
     metal::texture2d_array<float, metal::access::sample> util_tx,
     metal::sampler smp,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
@@ -3160,7 +3184,7 @@ void node_eevee_specular(
     float use_coat,
     metal::texture2d_array<float, metal::access::sample> util_tx,
     metal::sampler smp,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
@@ -3215,7 +3239,7 @@ void node_principled(
     float walk_1,
     metal::texture2d_array<float, metal::access::sample> util_tx,
     metal::sampler smp,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
     constant _mslBufferSizes& _buffer_sizes
 ) {
@@ -3381,23 +3405,23 @@ float fresnel_cos(
     g_1 = metal::sqrt(_e13);
     float _e15 = g_1;
     float _e17 = g_1;
-    float a_25 = (_e15 - c_33) / (_e17 + c_33);
+    float a_26 = (_e15 - c_33) / (_e17 + c_33);
     float _e20 = g_1;
     float _e25 = g_1;
     float b_23 = ((c_33 * (_e20 + c_33)) - 1.0) / ((c_33 * (_e25 - c_33)) + 1.0);
-    return ((0.5 * a_25) * a_25) * (1.0 + (b_23 * b_23));
+    return ((0.5 * a_26) * a_26) * (1.0 + (b_23 * b_23));
 }
 
 void node_fresnel(
     float ior_7,
-    metal::float3 n_24,
+    metal::float3 n_26,
     thread float& out_21,
     thread Shading& sd
 ) {
     float eta_3 = metal::max(ior_7, 0.00001);
     metal::float3 _e7 = sd.v;
     bool _e14 = sd.front;
-    float _e16 = fresnel_cos(metal::dot(_e7, metal::normalize(n_24)), _e14 ? eta_3 : (1.0 / eta_3));
+    float _e16 = fresnel_cos(metal::dot(_e7, metal::normalize(n_26)), _e14 ? eta_3 : (1.0 / eta_3));
     out_21 = _e16;
     return;
 }
@@ -3410,14 +3434,14 @@ void node_layer_weight(
     thread Shading& sd
 ) {
     float f_16 = {};
-    metal::float3 n_28 = metal::normalize(n_in_6);
+    metal::float3 n_30 = metal::normalize(n_in_6);
     float eta_4 = metal::max(1.0 - blend_1, 0.00001);
     metal::float3 _e11 = sd.v;
     bool _e17 = sd.front;
-    float _e19 = fresnel_cos(metal::dot(_e11, n_28), _e17 ? (1.0 / eta_4) : eta_4);
+    float _e19 = fresnel_cos(metal::dot(_e11, n_30), _e17 ? (1.0 / eta_4) : eta_4);
     fresnel = _e19;
     metal::float3 _e22 = sd.v;
-    f_16 = metal::abs(metal::dot(_e22, n_28));
+    f_16 = metal::abs(metal::dot(_e22, n_30));
     if (blend_1 != 0.5) {
         float b_24 = metal::clamp(blend_1, 0.0, 0.99999);
         float _e31 = f_16;
@@ -3430,7 +3454,7 @@ void node_layer_weight(
 
 void node_geometry(
     thread metal::float3& p_7,
-    thread metal::float3& n_25,
+    thread metal::float3& n_27,
     thread metal::float3& tangent,
     thread metal::float3& true_normal,
     thread metal::float3& incoming,
@@ -3443,7 +3467,7 @@ void node_geometry(
     metal::float3 _e11 = sd.p;
     p_7 = _e11;
     metal::float3 _e14 = sd.n;
-    n_25 = _e14;
+    n_27 = _e14;
     tangent = metal::float3(0.0);
     metal::float3 _e19 = sd.ng;
     true_normal = _e19;
@@ -3465,7 +3489,7 @@ void node_object_info(
     thread float& material,
     thread float& random,
     thread Shading& sd,
-    device type_17 const& objects,
+    device type_18 const& objects,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     uint _e9 = sd.object;
@@ -3484,9 +3508,9 @@ void nodetree(
     constant Uniforms& u,
     metal::texture2d_array<float, metal::access::sample> util_tx,
     metal::sampler smp,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
-    device type_17 const& objects,
+    device type_18 const& objects,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     metal::float4 phony = uint(0) < 1 + (_buffer_sizes.size3 - 0 - 16) / 16 ? params[0] : DefaultConstructible();
@@ -3505,15 +3529,15 @@ metal::float3 unpack_normal(
 
 void start(
     metal::float3 p_8,
-    metal::float3 n_26,
+    metal::float3 n_28,
     bool front,
     metal::float4 noise,
     constant Uniforms& u,
     metal::texture2d_array<float, metal::access::sample> util_tx,
     metal::sampler smp,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
-    device type_17 const& objects,
+    device type_18 const& objects,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     uint k_7 = 0u;
@@ -3524,8 +3548,8 @@ void start(
     metal::float3 _e22 = incident(p_8, u);
     sd.v = _e22;
     sd.front = front;
-    sd.ni = n_26;
-    sd.n = n_26;
+    sd.ni = n_28;
+    sd.n = n_28;
     float _e33 = u.rng.x;
     float r_22 = metal::fract(noise.x + _e33);
     uint2 loop_bound_8 = uint2(4294967295u);
@@ -3559,9 +3583,9 @@ metal::float4 world_color(
     constant Uniforms& u,
     metal::texture2d_array<float, metal::access::sample> util_tx,
     metal::sampler smp,
-    device type_14 const& params,
+    device type_16 const& params,
     thread Shading& sd,
-    device type_17 const& objects,
+    device type_18 const& objects,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     start(dir_1, -(dir_1), true, metal::float4(0.0), u, util_tx, smp, params, sd, objects, _buffer_sizes);
@@ -3588,9 +3612,9 @@ vertex vsOutput vs(
   uint i [[vertex_id]]
 , uint o [[instance_id]]
 , constant Uniforms& u [[buffer(0)]]
-, device type_17 const& objects [[buffer(2)]]
-, device type_20 const& positions [[buffer(3)]]
-, device type_21 const& corners [[buffer(4)]]
+, device type_18 const& objects [[buffer(2)]]
+, device type_21 const& positions [[buffer(3)]]
+, device type_22 const& corners [[buffer(4)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     V out = {};
@@ -3646,8 +3670,8 @@ fragment fsOutput fs(
 , constant Uniforms& u [[buffer(0)]]
 , metal::texture2d_array<float, metal::access::sample> util_tx [[texture(6)]]
 , metal::sampler smp [[sampler(7)]]
-, device type_14 const& params [[buffer(1)]]
-, device type_17 const& objects [[buffer(2)]]
+, device type_16 const& params [[buffer(1)]]
+, device type_18 const& objects [[buffer(2)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     Shading sd = {};
@@ -3657,6 +3681,7 @@ fragment fsOutput fs(
     GBuffer out_1 = {};
     uint kinds = 0u;
     uint k = 0u;
+    metal::float3 n0_ = {};
     uint _e4 = v.ids.x;
     uint _e8 = uint(_e4) < 1 + (_buffer_sizes.size5 - 0 - 192) / 192 ? objects[_e4].info.x : DefaultConstructible();
     bool mirrored = (_e8 & 8u) != 0u;
@@ -3669,10 +3694,10 @@ fragment fsOutput fs(
     }
     metal::float3 _e24 = metal::dfdy(v.world);
     metal::float3 _e26 = metal::dfdx(v.world);
-    metal::float3 ng = metal::normalize(metal::cross(_e24, _e26));
+    metal::float3 ng_1 = metal::normalize(metal::cross(_e24, _e26));
     metal::float3 _e30 = n;
     start(v.world, _e30, front_1, _e16, u, util_tx, smp, params, sd, objects, _buffer_sizes);
-    sd.ng = ng;
+    sd.ng = ng_1;
     sd.object = v.ids.x;
     uint _e42 = v.ids.x;
     metal::float4 _e45 = uint(_e42) < 1 + (_buffer_sizes.size5 - 0 - 192) / 192 ? objects[_e42].space : DefaultConstructible();
@@ -3765,10 +3790,26 @@ fragment fsOutput fs(
     metal::float2 _e239 = normal_pack(_e238);
     metal::float3 _e244 = sd.bins.inner[0].data;
     out_1.extra = metal::float4(_e239, _e244.yz);
-    uint _e248 = kinds;
-    out_1.kinds = _e248;
-    GBuffer _e249 = out_1;
-    const auto _tmp = _e249;
+    uint _e247 = kinds;
+    if (_e247 != 0u) {
+        metal::float3 _e254 = sd.bins.inner[0].n;
+        n0_ = _e254;
+        uint _e256 = kinds;
+        if ((_e256 & 15u) == 0u) {
+            metal::float3 _e265 = sd.bins.inner[1].n;
+            metal::float3 _e270 = sd.bins.inner[2].n;
+            uint _e271 = kinds;
+            n0_ = ((_e271 & 240u) == 0u) ? _e270 : _e265;
+        }
+        uint _e277 = kinds;
+        metal::float3 _e278 = n0_;
+        uint _e279 = face_normal_pack(ng_1, _e278);
+        kinds = _e277 | _e279;
+    }
+    uint _e282 = kinds;
+    out_1.kinds = _e282;
+    GBuffer _e283 = out_1;
+    const auto _tmp = _e283;
     return fsOutput { _tmp.emit, _tmp.bin0_, _tmp.bin1_, _tmp.bin2_, _tmp.normals, _tmp.extra, _tmp.kinds };
 }
 
@@ -3802,8 +3843,8 @@ fragment fs_worldOutput fs_world(
 , constant Uniforms& u [[buffer(0)]]
 , metal::texture2d_array<float, metal::access::sample> util_tx [[texture(6)]]
 , metal::sampler smp [[sampler(7)]]
-, device type_14 const& params [[buffer(1)]]
-, device type_17 const& objects [[buffer(2)]]
+, device type_16 const& params [[buffer(1)]]
+, device type_18 const& objects [[buffer(2)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     Shading sd = {};
@@ -3831,8 +3872,8 @@ fragment fs_probeOutput fs_probe(
 , constant Uniforms& u [[buffer(0)]]
 , metal::texture2d_array<float, metal::access::sample> util_tx [[texture(6)]]
 , metal::sampler smp [[sampler(7)]]
-, device type_14 const& params [[buffer(1)]]
-, device type_17 const& objects [[buffer(2)]]
+, device type_16 const& params [[buffer(1)]]
+, device type_18 const& objects [[buffer(2)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     Shading sd = {};

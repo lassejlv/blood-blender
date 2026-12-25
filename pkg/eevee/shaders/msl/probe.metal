@@ -29,7 +29,20 @@ struct Uniforms {
     metal::float4 rng;
     metal::float4 clamp;
     metal::float4 world;
+    metal::float4 shadow;
+    metal::float4 filter;
     type_2 sh;
+};
+struct Object {
+    metal::float4x4 model;
+    metal::float4 normal0_;
+    metal::float4 normal1_;
+    metal::float4 normal2_;
+    metal::float4 color;
+    metal::uint4 info;
+    metal::float4 extra;
+    metal::float4 space;
+    metal::float4 span;
 };
 struct Closure {
     uint kind;
@@ -38,7 +51,7 @@ struct Closure {
     metal::float3 n;
     metal::float3 data;
 };
-typedef metal::float4 type_15[1];
+typedef metal::float4 type_17[1];
 constant uint CL_NONE = 0u;
 constant uint CL_DIFFUSE = 1u;
 constant uint CL_SUBSURFACE = 2u;
@@ -254,10 +267,32 @@ metal::float3 oct_to_direction(
     return _e30;
 }
 
-metal::float2 normal_pack(
+uint face_normal_pack(
+    metal::float3 ng,
     metal::float3 n_2
 ) {
-    metal::float2 _e1 = oct_from_direction(n_2);
+    metal::float3 q = metal::normalize(metal::rint(1.36 * ng));
+    if (metal::dot(n_2, ng) > metal::dot(ng, q)) {
+        return 0u;
+    }
+    metal::uint3 a_5 = metal::select(metal::uint3(0u), metal::uint3(1u, 2u, 4u), q > metal::float3(0.0)) | metal::select(metal::uint3(0u), metal::uint3(8u, 16u, 32u), q < metal::float3(0.0));
+    return ((a_5.x | a_5.y) | a_5.z) << 20u;
+}
+
+metal::float3 face_normal_unpack(
+    uint data,
+    metal::float3 n_3
+) {
+    if ((data & 66060288u) == 0u) {
+        return n_3;
+    }
+    return metal::normalize(static_cast<metal::float3>((metal::uint3(data) >> metal::uint3(20u, 21u, 22u)) & metal::uint3(1u)) - static_cast<metal::float3>((metal::uint3(data) >> metal::uint3(23u, 24u, 25u)) & metal::uint3(1u)));
+}
+
+metal::float2 normal_pack(
+    metal::float3 n_4
+) {
+    metal::float2 _e1 = oct_from_direction(n_4);
     return (_e1 * 2.0) - metal::float2(1.0);
 }
 
@@ -284,9 +319,9 @@ metal::float4 sh_coef(
 
 metal::float3 sh_lambert(
     type_2 sh,
-    metal::float3 n_3
+    metal::float3 n_5
 ) {
-    metal::float4 _e2 = sh_coef(n_3);
+    metal::float4 _e2 = sh_coef(n_5);
     return metal::max(metal::float3(0.0), (sh.inner[0].xyz * _e2.x) + ((((sh.inner[1].xyz * _e2.y) + (sh.inner[2].xyz * _e2.z)) + (sh.inner[3].xyz * _e2.w)) * 0.6666667));
 }
 
@@ -301,8 +336,8 @@ float roughness_to_lod(
 float lod_to_roughness(
     float lod
 ) {
-    float a_5 = lod / 4.0;
-    return (((-(metal::sqrt((((4.0 * a_5) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_5) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
+    float a_6 = lod / 4.0;
+    return (((-(metal::sqrt((((4.0 * a_6) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_6) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
 }
 
 float roughness_to_mix(
@@ -367,14 +402,14 @@ float texel_solid_angle(
     metal::float2 hi = metal::clamp(static_cast<metal::float2>(w) + metal::float2(0.5), metal::float2(0.0), metal::float2(static_cast<float>(as_type<int>(as_type<uint>(half_) - as_type<uint>(1)))));
     float k = static_cast<float>(as_type<int>(as_type<uint>(extent) - as_type<uint>(2)));
     metal::float3 _e44 = oct_to_direction(lo / metal::float2(k));
-    metal::float3 a_6 = metal::normalize(_e44);
+    metal::float3 a_7 = metal::normalize(_e44);
     metal::float3 _e51 = oct_to_direction(metal::float2(hi.x, lo.y) / metal::float2(k));
     metal::float3 b_4 = metal::normalize(_e51);
     metal::float3 _e58 = oct_to_direction(metal::float2(lo.x, hi.y) / metal::float2(k));
     metal::float3 c_4 = metal::normalize(_e58);
     metal::float3 _e62 = oct_to_direction(hi / metal::float2(k));
     metal::float3 d_2 = metal::normalize(_e62);
-    float _e64 = solid_angle(a_6, b_4, c_4);
+    float _e64 = solid_angle(a_7, b_4, c_4);
     float _e65 = solid_angle(c_4, b_4, d_2);
     s = _e64 + _e65;
     if (w.x == as_type<int>(as_type<uint>(half_) - as_type<uint>(1))) {
@@ -437,8 +472,8 @@ kernel void cs_blur(
             float s_2 = metal::sqrt(metal::max(1.0 - (c_5 * c_5), 0.0));
             uint _e65 = i;
             float _e66 = radical_inverse(_e65);
-            float a_7 = (_e66 * 2.0) * 3.1415927;
-            metal::float3 to = _e36 * metal::float3(s_2 * metal::cos(a_7), s_2 * metal::sin(a_7), c_5);
+            float a_8 = (_e66 * 2.0) * 3.1415927;
+            metal::float3 to = _e36 * metal::float3(s_2 * metal::cos(a_8), s_2 * metal::sin(a_8), c_5);
             float h_1 = metal::saturate(metal::dot(dir_1, metal::normalize(dir_1 + to)));
             float w_1 = metal::exp((2.0 * (h_1 - 1.0)) / (m_1 * m_1));
             metal::float4 _e88 = sum;
@@ -463,7 +498,7 @@ kernel void cs_sum(
   metal::uint3 id_1 [[threadgroup_position_in_grid]]
 , metal::uint3 n [[threadgroups_per_grid]]
 , metal::texture2d<float, metal::access::sample> from_tx [[texture(8)]]
-, device type_15& sums [[buffer(2)]]
+, device type_17& sums [[buffer(2)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     metal::float3 sum_1 = metal::float3(0.0);
@@ -517,10 +552,10 @@ kernel void cs_sum(
     }
     float k_1 = static_cast<float>(as_type<int>(as_type<uint>(extent_1) - as_type<uint>(2)));
     metal::float3 _e50 = oct_to_direction(static_cast<metal::float2>(id_1.xy * 32u) / metal::float2(k_1));
-    metal::float3 a_8 = metal::normalize(_e50);
+    metal::float3 a_9 = metal::normalize(_e50);
     metal::float3 _e61 = oct_to_direction(static_cast<metal::float2>((id_1.xy * 32u) + metal::uint2(32u)) / metal::float2(k_1));
     metal::float3 b_5 = metal::normalize(_e61);
-    metal::float4 _e65 = sh_coef(metal::normalize(a_8 + b_5));
+    metal::float4 _e65 = sh_coef(metal::normalize(a_9 + b_5));
     uint at_2 = 4u * ((id_1.y * n.x) + id_1.x);
     uint2 loop_bound_3 = uint2(4294967295u);
     bool loop_init_3 = true;

@@ -25,7 +25,20 @@ struct Uniforms {
     metal::float4 rng;
     metal::float4 clamp;
     metal::float4 world;
+    metal::float4 shadow;
+    metal::float4 filter;
     type_2 sh;
+};
+struct Object {
+    metal::float4x4 model;
+    metal::float4 normal0_;
+    metal::float4 normal1_;
+    metal::float4 normal2_;
+    metal::float4 color;
+    metal::uint4 info;
+    metal::float4 extra;
+    metal::float4 space;
+    metal::float4 span;
 };
 struct Closure {
     uint kind;
@@ -34,12 +47,12 @@ struct Closure {
     metal::float3 n;
     metal::float3 data;
 };
-struct type_12 {
+struct type_14 {
     metal::float4 inner[16];
 };
 struct Film {
     metal::float4 total;
-    type_12 texels;
+    type_14 texels;
 };
 constant uint CL_NONE = 0u;
 constant uint CL_DIFFUSE = 1u;
@@ -255,10 +268,32 @@ metal::float3 oct_to_direction(
     return _e30;
 }
 
-metal::float2 normal_pack(
+uint face_normal_pack(
+    metal::float3 ng,
     metal::float3 n_1
 ) {
-    metal::float2 _e1 = oct_from_direction(n_1);
+    metal::float3 q = metal::normalize(metal::rint(1.36 * ng));
+    if (metal::dot(n_1, ng) > metal::dot(ng, q)) {
+        return 0u;
+    }
+    metal::uint3 a_5 = metal::select(metal::uint3(0u), metal::uint3(1u, 2u, 4u), q > metal::float3(0.0)) | metal::select(metal::uint3(0u), metal::uint3(8u, 16u, 32u), q < metal::float3(0.0));
+    return ((a_5.x | a_5.y) | a_5.z) << 20u;
+}
+
+metal::float3 face_normal_unpack(
+    uint data,
+    metal::float3 n_2
+) {
+    if ((data & 66060288u) == 0u) {
+        return n_2;
+    }
+    return metal::normalize(static_cast<metal::float3>((metal::uint3(data) >> metal::uint3(20u, 21u, 22u)) & metal::uint3(1u)) - static_cast<metal::float3>((metal::uint3(data) >> metal::uint3(23u, 24u, 25u)) & metal::uint3(1u)));
+}
+
+metal::float2 normal_pack(
+    metal::float3 n_3
+) {
+    metal::float2 _e1 = oct_from_direction(n_3);
     return (_e1 * 2.0) - metal::float2(1.0);
 }
 
@@ -285,9 +320,9 @@ metal::float4 sh_coef(
 
 metal::float3 sh_lambert(
     type_2 sh,
-    metal::float3 n_2
+    metal::float3 n_4
 ) {
-    metal::float4 _e2 = sh_coef(n_2);
+    metal::float4 _e2 = sh_coef(n_4);
     return metal::max(metal::float3(0.0), (sh.inner[0].xyz * _e2.x) + ((((sh.inner[1].xyz * _e2.y) + (sh.inner[2].xyz * _e2.z)) + (sh.inner[3].xyz * _e2.w)) * 0.6666667));
 }
 
@@ -302,8 +337,8 @@ float roughness_to_lod(
 float lod_to_roughness(
     float lod
 ) {
-    float a_5 = lod / 4.0;
-    return (((-(metal::sqrt((((4.0 * a_5) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_5) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
+    float a_6 = lod / 4.0;
+    return (((-(metal::sqrt((((4.0 * a_6) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_6) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
 }
 
 float roughness_to_mix(

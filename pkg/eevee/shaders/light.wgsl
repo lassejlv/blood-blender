@@ -13,6 +13,9 @@ struct Light {
     power: vec4f,   // diffuse, specular, transmission, volume, each with the shape's radiance in it
     shape: vec4f,   // half sizes of an area or the radius twice, one over the square of its reach, radius
     spot: vec4f,    // size inverse, mul, bias
+    maps: vec4f,    // first shadow map or -1, how many, near and far
+    soft: vec4f,    // radius of the light for shadows or cosine of the sun's angle, radius of the filter, half size of the sun's first map
+    middle: vec4f,  // what the sun's maps are around, in its own space; w: a pixel's radius at distance one
 }
 const SUN = 0.0;
 const POINT = 1.0;      // a sphere
@@ -35,6 +38,7 @@ fn is_sphere(l: Light) -> bool { return l.color.w == POINT || l.color.w == SPOT;
 @group(0) @binding(14) var extra_tx: texture_2d<f32>;
 @group(0) @binding(15) var kind_tx: texture_2d<u32>;
 @group(0) @binding(17) var probe_tx: texture_2d<f32>;
+@group(0) @binding(18) var shadow_tx: texture_depth_2d_array;
 
 // --- Linearly transformed cosines.
 
@@ -253,6 +257,172 @@ fn lamp(l: Light, r: Ray, s: Shape, c: Lit) -> vec3f {
     return l.color.rgb * (power * form);
 }
 
+// --- Shadows: eevee_shadow_tracing.bsl.hh, over maps of one size.
+
+struct Trace { origin: vec3f, dir: vec3f, up: vec3f }
+struct Seen { x: f32, y: f32, skip: bool }
+
+// The faces of a lamp's cube: down its -Z first, then +X, -X, +Y, -Y, +Z.
+fn face_of(p: vec3f) -> i32 {
+    let a = abs(p);
+    if (all(a.zz >= a.xy)) { return select(0, 5, p.z > 0.0); }
+    if (a.x >= a.y) { return select(2, 1, p.x > 0.0); }
+    return select(4, 3, p.y > 0.0);
+}
+// Into a face: its two directions, and how far along it.
+fn to_face(face: i32, p: vec3f) -> vec3f {
+    switch face {
+        case 0: { return vec3f(p.x, p.y, -p.z); }
+        case 1: { return vec3f(-p.y, p.z, p.x); }
+        case 2: { return vec3f(p.y, p.z, -p.x); }
+        case 3: { return vec3f(p.x, p.z, p.y); }
+        case 4: { return vec3f(-p.x, p.z, -p.y); }
+        default: { return vec3f(p.x, -p.y, p.z); }
+    }
+}
+fn map_texel(uv: vec2f) -> vec2i { return vec2i(floor(vec2f(uv.x * 0.5 + 0.5, 0.5 - uv.y * 0.5) * u.filter_.w)); }
+fn in_map(t: vec2i) -> bool { return all(t >= vec2i(0)) && all(t < vec2i(i32(u.filter_.w))); }
+
+fn see_lamp(l: Light, r: Trace, time: f32) -> Seen {
+    let at = r.origin + r.dir * time;
+    let face = face_of(at);
+    if (f32(face) >= l.maps.y) { return Seen(0.0, 0.0, true); }
+    let q = to_face(face, at);
+    let t = clamp(map_texel(q.xy / q.z), vec2i(0), vec2i(i32(u.filter_.w) - 1));
+    let d = textureLoad(shadow_tx, t, i32(l.maps.x) + face, 0);
+    let along = l.maps.z * l.maps.w / (l.maps.w - d * (l.maps.w - l.maps.z));
+    // The map has the depth at the middle of its texel.
+    let mid = (vec2f(t) + 0.5) / u.filter_.w * 2.0 - 1.0;
+    let far = along * length(vec3f(mid, 1.0));
+    let to = at * (far / length(at)) - r.origin;
+    return Seen(dot(to, r.dir) / dot(r.dir, r.dir), dot(to, r.up), false);
+}
+// The sun has maps around the camera, each twice as wide as the one before.
+fn sun_map(l: Light, p: vec2f, level: i32) -> vec2f {
+    return (p - l.middle.xy) / (l.soft.z * exp2(f32(level)));
+}
+fn see_sun(l: Light, r: Trace, time: f32, first: i32) -> Seen {
+    let at = r.origin + r.dir * time;
+    // A ray that leaves its map goes on in a wider one.
+    var level = first;
+    var t = map_texel(sun_map(l, at.xy, level));
+    while (!in_map(t)) {
+        level++;
+        if (level >= i32(l.maps.y)) { return Seen(0.0, 0.0, true); }
+        t = map_texel(sun_map(l, at.xy, level));
+    }
+    let d = textureLoad(shadow_tx, t, i32(l.maps.x) + level, 0);
+    let to = vec3f(at.xy, l.maps.z - d * (l.maps.z - l.maps.w)) - r.origin;
+    return Seen(dot(to, r.dir) / dot(r.dir, r.dir), dot(to, r.up), false);
+}
+const NEVER = 3.4e38;
+fn is_blocked(l: Light, r: Trace, level: i32) -> bool {
+    let steps = i32(u.shadow.w);
+    let mul = -1.0 / f32(steps);
+    let bias = 1.0 + u_step * mul;
+    var last = vec2f(NEVER);
+    var slope = NEVER;
+    for (var i = 0; i <= steps; i++) {
+        let time = sq(saturate(f32(i) * mul + bias));
+        var s: Seen;
+        if (l.color.w == SUN) { s = see_sun(l, r, time, level); } else { s = see_lamp(l, r, time); }
+        if (s.skip) { continue; }
+        let behind = s.y > 1e-6;
+        let at_end = i == steps && s.x > time;
+        if (last.x == NEVER) {
+            if (behind || at_end) { return true; }
+            last = vec2f(s.x, s.y);
+        } else if (behind && slope != NEVER) {
+            // Behind something: does the last thing seen, going on as it did, cross the ray?
+            if (abs(last.y) + slope * (time - last.x) < 0.0) { return true; }
+        } else {
+            let d = vec2f(s.x, s.y) - last;
+            slope = max(1.0, abs(d.y / d.x));
+            last = vec2f(s.x, s.y);
+            if (behind || at_end) { return true; }
+        }
+    }
+    return false;
+}
+var<private> u_step: f32;
+
+// sample_circle
+fn circle(r: f32) -> vec2f { let a = (r - 0.5) * 2.0 * PI; return vec2f(cos(a), sin(a)); }
+fn hammersley(i: u32, n: u32) -> vec2f { return vec2f(f32(i) / f32(n), f32(reverseBits(i)) * 2.3283064365386963e-10); }
+fn shadow(l: Light, ray: Ray, p_in: vec3f, ng: vec3f, noise: vec4f, through: bool) -> f32 {
+    if (l.maps.x < 0.0) { return 1.0; }
+    let is_sun = l.color.w == SUN;
+    let random = fract(noise.xyz + u.shadow.xyz);
+    let pcf = fract(noise.xy + u.filter_.xy);
+    u_step = random.z;
+    let axes = mat3x3f(l.x.xyz, l.y.xyz, l.z.xyz);
+    let origin = vec3f(l.x.w, l.y.w, l.z.w);
+    let to = ray.dir;
+    let faces = dot(ng, to) > 0.0;
+    let n_bias = select(ng, reflect(ng, to), through && !faces);
+
+    var level = 0;
+    var texel: f32;
+    if (is_sun) {
+        let q = p_in * axes;
+        let last = i32(l.maps.y) - 1;
+        // The first map that holds the point with room for a ray.
+        while (level < last && any(abs(sun_map(l, q.xy, level)) > vec2f(0.9))) { level++; }
+        // shadow_texel_radius_at_position, or what the map has when that is coarser
+        let eye = u.viewinv[3].xyz * axes;
+        texel = 1.41421356 * max(l.soft.z * exp2(f32(level)) / u.filter_.w, select(0.0, distance(q, eye) / 4096.0, is_persp()));
+    } else {
+        let far = max3(abs((p_in - origin) * axes));
+        let pixel = l.middle.w * select(1.0, -(u.viewmat * vec4f(p_in, 1.0)).z, is_persp());
+        let finest = 1.41421356 / 8192.0 * far;
+        texel = max(1.41421356 / u.filter_.w * far, clamp(0.5 * max(pixel, 0.001), finest, 32.0 * finest));
+    }
+    let c = abs(dot(to, ng));
+    let s = sqrt(max(1.0 - c * c, 0.0));
+    // shadow_pcf_offset and shadow_normal_offset
+    let r = sqrt(pcf.x);
+    let cone = vec3f(circle(pcf.y) * r, r * saturate(s * safe_rcp(c)));
+    var p = p_in + n_bias * (1e-5 * max(max3(abs(p_in)), 1.0));
+    p += l.soft.y * texel * (basis_up(to) * cone + ng * saturate(s - c));
+    p += n_bias * ((s * 1.16190 + 0.195) * texel);
+
+    var hits = 0.0;
+    let rays = u32(u.filter_.z);
+    for (var i = 0u; i < rays; i++) {
+        let k = fract(hammersley(i, rays) + random.xy);
+        var t: Trace;
+        if (is_sun) {
+            t.origin = p * axes;
+            let near = max(l.maps.z - t.origin.z, 0.0);
+            let reach = texel * u.filter_.w;
+            let ct = mix(max(l.soft.x, 1.0 / sqrt(1.0 + sq(reach / max(near, 1e-6)))), 1.0, k.x);
+            let st = sqrt(max(1.0 - ct * ct, 0.0));
+            t.dir = vec3f(circle(k.y) * st, ct);
+            t.dir *= max(texel, near / t.dir.z);
+            t.up = safe_normalize(cross(cross(vec3f(0.0, 0.0, -1.0), t.dir), t.dir));
+        } else {
+            t.origin = (p - origin) * axes;
+            var on = k * 2.0 - 1.0;
+            if (l.color.w != RECT) { on = circle(k.y) * sqrt(k.x); }
+            var light: vec3f;
+            if (is_area(l)) { light = vec3f(on * l.shape.xy, 0.0); }
+            else {
+                let dist = length(t.origin);
+                var radius = max(0.00002, l.soft.x);
+                if (is_sphere(l)) { radius *= inverseSqrt(max(1e-8, 1.0 - sq(radius / dist))); }
+                let b = basis_up(t.origin / dist);
+                light = b[0] * (on.x * radius) + b[1] * (on.y * radius);
+            }
+            if (dot(light, light) < 1e-8) { light = vec3f(1e-6); }
+            t.dir = light - t.origin;
+            t.dir *= saturate(1e-6 + max(0.0, length(t.origin) - l.maps.z) * inverseSqrt(dot(t.dir, t.dir)));
+            t.up = safe_normalize(cross(cross(t.origin, t.dir), t.dir));
+        }
+        if (is_blocked(l, t, level)) { hits += 1.0; }
+    }
+    return saturate(1.0 - hits / f32(rays));
+}
+
 // --- The world.
 
 fn probe(dir: vec3f, lod: f32) -> vec3f {
@@ -288,6 +458,7 @@ fn world_light(c: Closure, v: vec3f) -> vec3f {
     let v = incident(p);
     let n01 = textureLoad(normal_tx, at, 0);
     let extra = textureLoad(extra_tx, at, 0);
+    let noise = blue_noise(frag.xy);
     let t0 = textureLoad(bin0_tx, at, 0);
     let t1 = textureLoad(bin1_tx, at, 0);
     let t2 = textureLoad(bin2_tx, at, 0);
@@ -295,6 +466,10 @@ fn world_light(c: Closure, v: vec3f) -> vec3f {
     c[0] = Closure(kinds & 15u, t0.rgb, normal_unpack(n01.xy), vec3f(t0.a, extra.zw));
     c[1] = Closure((kinds >> 4u) & 15u, t1.rgb, normal_unpack(n01.zw), vec3f(t1.a, 0.0, 0.0));
     c[2] = Closure((kinds >> 8u) & 15u, t2.rgb, normal_unpack(extra.xy), vec3f(t2.a, 0.0, 0.0));
+    var n0 = c[0].n;
+    if (c[0].kind == CL_NONE) { n0 = c[1].n; }
+    if ((kinds & 255u) == 0u) { n0 = c[2].n; }
+    let ng = face_normal_unpack(kinds, n0);
     var lit: array<Lit, 3>;
     var sums: array<vec3f, 3>;
     for (var k = 0u; k < 3u; k++) { if (c[k].kind != CL_NONE) { lit[k] = lit_of(c[k], v); } }
@@ -303,7 +478,17 @@ fn world_light(c: Closure, v: vec3f) -> vec3f {
         let r = ray_to(l, p);
         if (r.fade < 1e-6) { continue; }
         let s = shape_of(l, r.dir, r.dist);
-        for (var k = 0u; k < 3u; k++) { if (c[k].kind != CL_NONE) { sums[k] += lamp(l, r, s, lit[k]); } }
+        // Light that comes through is shadowed from the other side.
+        var lit_front = -1.0;
+        var lit_back = -1.0;
+        for (var k = 0u; k < 3u; k++) {
+            if (c[k].kind == CL_NONE) { continue; }
+            let form = lamp(l, r, s, lit[k]);
+            if (max3(form) <= 0.0) { continue; }
+            let through = c[k].kind == CL_TRANSLUCENT || c[k].kind == CL_REFRACTION || c[k].kind == CL_THIN;
+            if (through) { if (lit_back < 0.0) { lit_back = shadow(l, r, p, ng, noise, true); } sums[k] += form * lit_back; }
+            else { if (lit_front < 0.0) { lit_front = shadow(l, r, p, ng, noise, false); } sums[k] += form * lit_front; }
+        }
     }
     var direct = vec3f(0.0);
     var indirect = vec3f(0.0);

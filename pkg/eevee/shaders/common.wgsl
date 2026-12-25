@@ -16,11 +16,23 @@ struct Uniforms {
     rng: vec4f,        // closure, transparency, light probe, film
     clamp: vec4f,      // direct, indirect, then what each is multiplied by
     world: vec4f,      // resolution of the world's probe, opacity of the background, sun threshold, sample
+    shadow: vec4f,     // three random numbers, steps of a ray
+    filter_: vec4f,    // two random numbers, rays, texels of a shadow map
     sh: array<vec4f, 4>, // the world's light: L0, then L1 -1, 0, 1
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(6) var util_tx: texture_2d_array<f32>;
 @group(0) @binding(7) var smp: sampler;
+
+struct Object {
+    model: mat4x4f,
+    normal0: vec4f, normal1: vec4f, normal2: vec4f, // columns of the inverse transpose
+    color: vec4f,
+    info: vec4u,  // flags (8: mirrored), first material slot, slots, pass index
+    extra: vec4f, // random number
+    space: vec4f, // where generated coordinates are zero in the middle
+    span: vec4f,  // and half their size
+}
 
 const PI = 3.14159265358979323846;
 const INV_PI = 0.318309886183790671538;
@@ -89,6 +101,18 @@ fn oct_to_direction(uv: vec2f) -> vec3f {
     var v = vec3f(co, 1.0 - (a.x + a.y));
     if (a.x + a.y > 1.0) { v = vec3f((abs(co.yx) - 1.0) * -sign(co), v.z); }
     return v;
+}
+// The normal of the face in 6 bits, for pushing shadow rays off the surface; none when the shading normal
+// is nearer to it than that (geometry_normal_pack).
+fn face_normal_pack(ng: vec3f, n: vec3f) -> u32 {
+    let q = normalize(round(1.36 * ng));
+    if (dot(n, ng) > dot(ng, q)) { return 0u; }
+    let a = select(vec3u(0u), vec3u(1u, 2u, 4u), q > vec3f(0.0)) | select(vec3u(0u), vec3u(8u, 16u, 32u), q < vec3f(0.0));
+    return (a.x | a.y | a.z) << 20u;
+}
+fn face_normal_unpack(data: u32, n: vec3f) -> vec3f {
+    if ((data & (63u << 20u)) == 0u) { return n; }
+    return normalize(vec3f((vec3u(data) >> vec3u(20u, 21u, 22u)) & vec3u(1u)) - vec3f((vec3u(data) >> vec3u(23u, 24u, 25u)) & vec3u(1u)));
 }
 fn normal_pack(n: vec3f) -> vec2f { return oct_from_direction(n) * 2.0 - 1.0; }
 fn normal_unpack(p: vec2f) -> vec3f { return normalize(oct_to_direction(p * 0.5 + 0.5)); }
