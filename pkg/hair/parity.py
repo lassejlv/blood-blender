@@ -221,9 +221,9 @@ STROKES = [
 
 
 def brush(name, more=(), **settings):
-    """The line under the mouse starts and ends 500 units away, where numbers of 32 bits are 6e-5 apart. That is the tolerance."""
+    """The line under the mouse starts and ends 20 units away, where numbers of 32 bits are 2e-6 apart, and a stroke adds up several."""
     cases = [{**c, "brush": {**c.get("brush", {}), **settings}} if settings else c for c in STROKES] + list(more)
-    CHECKS.append({"name": "brush " + name.lower(), "feature": "brush.curves_sculpt." + name, "driver": "./window.py:run", "tolerance": {"abs": 1e-4, "rel": 1e-4},
+    CHECKS.append({"name": "brush " + name.lower(), "feature": "brush.curves_sculpt." + name, "driver": "./window.py:run", "tolerance": {"abs": 2e-5, "rel": 2e-5},
                    "case": {"shapes": "./shapes.json", "views": "./views.json", "mode": "SCULPT_CURVES"}, "cases": cases})
 
 
@@ -241,6 +241,28 @@ brush("GROW_SHRINK", turned({"direction": "SUBTRACT"}, 0, 2, 3, 7) + turned(UNIF
       turned({"direction": "SUBTRACT", "settings": {"minimum_length": 1.6}}, 0) + turned({}, 1, toggle="INVERT"))
 # With less than full strength chance decides, and it hangs on the last bit of a distance.
 brush("CUT", strength=1)
+
+
+def rooted(k, spec=None, uv=True, **more):
+    """A stroke over hair that stands on the ground."""
+    c = {**STROKES[k], **more}
+    first = c["objects"][0]
+    matrix = first.get("matrix")
+    data = {**first.get("data", {}), "surface_uv_map": "UVMap", **(spec or {})}
+    return {**c, "objects": [{**first, "surface": "Ground", "data": data}], "meshes": [ground("Ground", 0.25, **({"matrix": matrix} if matrix else {}))],
+            "before": [["curves.snap_curves_to_surface", {}]]}
+
+
+HIT = {"use_sculpt_collision": True, "surface_collision_distance": 0.02}
+DOWN = drag((20, 40), (25, -20), (30, -90), (30, -150), (35, -190))
+brush("PUFF", [])
+CHECKS[-1]["cases"] = [rooted(k, stroke=STROKES[k]["stroke"] * 4) for k in range(9)] + [rooted(1, HIT)]
+brush("SLIDE", [])
+LOW = drag((-90, -150), (-60, -140), (-20, -120), (30, -110))
+CHECKS[-1]["cases"] = [rooted(k, stroke=LOW, brush={**STROKES[k].get("brush", {}), "size": 260}) for k in range(9)]
+for name in ("COMB", "PINCH"):
+    brush(name)
+    CHECKS[-1]["cases"] = [rooted(k, HIT, stroke=DOWN, brush={**STROKES[k].get("brush", {}), "size": 200}) for k in (0, 1, 2, 7)]
 merged = {}
 for c in CHECKS:
     key = json.dumps({k: v for k, v in c.items() if k != "cases"})

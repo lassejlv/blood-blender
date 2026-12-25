@@ -5,6 +5,7 @@ A case holds what oracle.py says, and:
     view     a name in views.json, which has the size of the region and the matrices of the view
     brush    properties of the brush, those of curves_sculpt_settings under "settings"
     stroke   where the brush paints, in pixels of the region from the lower left corner
+    before   operators that run first, with their properties
     toggle   "SMOOTH" or "INVERT" for a stroke with Shift or Ctrl held
 "python3 pkg/hair/window.py" writes views.json.
 """
@@ -20,6 +21,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 VIEWS = {"front": ("ORTHO", (0.7071068, 0.7071068, 0, 0), (0, 0, 1), 6), "side": ("ORTHO", (0.8, 0.5, 0.2, 0.27), (0.2, 0.1, 0.8), 7),
          "deep": ("PERSP", (0.8, 0.5, 0.2, 0.27), (0.2, 0.1, 0.8), 7)}
+
+
+CLIP = (0.5, 40)
 
 
 def start(program, args, folder):
@@ -52,11 +56,13 @@ def look(context, name):
     r3d.view_rotation = Quaternion(rotation).normalized()
     r3d.view_location = place
     r3d.view_distance = distance
+    # The line under the mouse starts and ends this far away, which decides how exact it is.
+    area.spaces.active.clip_start, area.spaces.active.clip_end = CLIP
     return {"window": context.window, "area": area, "region": region}
 
 
 def matrices(region, r3d):
-    return {"width": region.width, "height": region.height, "perspective": r3d.is_perspective, "window": [x for row in r3d.window_matrix for x in row],
+    return {"width": region.width, "height": region.height, "perspective": r3d.is_perspective, "clip_start": CLIP[0], "clip_end": CLIP[1], "window": [x for row in r3d.window_matrix for x in row],
             "view": [x for row in r3d.view_matrix for x in row]}
 
 
@@ -88,6 +94,9 @@ def paint(case):
         context.view_layer.objects.active = obs[0]
         obs[0].select_set(True)
         bpy.ops.object.mode_set(mode="SCULPT_CURVES")
+        for op, props in case.get("before", ()):
+            module, name = op.split(".")
+            getattr(getattr(bpy.ops, module), name)(**props)
     yield
     yield
     with open(case["views"]) as f:
