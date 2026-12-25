@@ -56,6 +56,30 @@ echo "{\"op\": \"wm.save_as_mainfile\", \"args\": {\"filepath\": \"$work/mods.bl
 out/blood-blender script "$work/steps" > /dev/null
 "$BLENDER" -b "$work/mods.blend" -P pkg/blend_ops/tools/modifiers.py 2>&1 | sed -n '/^==/,/^--/p'
 
+cat > "$work/steps" <<S
+{"op": "object.select_pattern", "args": {"pattern": "Cube"}}
+{"op": "object.modifier_add", "args": {"type": "COLLISION"}}
+{"op": "mesh.primitive_grid_add", "args": {"x_subdivisions": 8, "y_subdivisions": 8, "size": 3, "location": [0, 0, 2]}}
+{"op": "object.modifier_add", "args": {"type": "CLOTH"}}
+{"op": "mesh.primitive_ico_sphere_add", "args": {"subdivisions": 2, "location": [5, 0, 2]}}
+{"op": "object.modifier_add", "args": {"type": "SOFT_BODY"}}
+{"op": "mesh.primitive_plane_add", "args": {"size": 2, "location": [-5, 0, 0]}}
+{"op": "object.particle_system_add"}
+{"op": "object.effector_add", "args": {"type": "WIND", "location": [-7, 0, 0]}}
+{"op": "mesh.primitive_cube_add", "args": {"size": 1, "location": [0, 6, 3]}}
+{"op": "rigidbody.object_add", "args": {"type": "ACTIVE"}}
+{"op": "mesh.primitive_plane_add", "args": {"size": 4, "location": [0, 6, 0]}}
+{"op": "rigidbody.object_add", "args": {"type": "PASSIVE"}}
+{"op": "wm.save_as_mainfile", "args": {"filepath": "$work/simulated.blend"}}
+S
+out/blood-blender script "$work/steps" > /dev/null
+for file in --factory-startup "$work/simulated.blend"; do
+    "$BLENDER" -b "$file" -P pkg/blend_ops/tools/simulations.py 2>&1 | sed -n '/^==/,/^--/p' > "$work/run$([ -f "$file" ] && echo ours || echo theirs)"
+done
+echo "== 20 frames of cloth, soft body, particles in wind and rigid bodies, set up in Blender and here: nothing"
+[ -s "$work/runtheirs" ] || echo "BLENDER DID NOT RUN THEM"
+diff "$work/runtheirs" "$work/runours" || true
+
 mkdir "$work/changed"
 SAVING_OUTPUT="$work/changed" BLOOD_NO_VERDICT_CACHE=1 blood test app/saving_tests.blood > "$work/log" 2>&1 || { tail -40 "$work/log"; exit 1; }
 echo "== every setting of every modifier, changed: nothing"
