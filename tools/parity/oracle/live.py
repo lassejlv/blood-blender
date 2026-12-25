@@ -10,7 +10,10 @@ The `live` driver. A case holds, for both sides:
              ["down"], ["up"]                 a mouse button: LEFT unless named, with any of SHIFT, CTRL and ALT after it
              ["key", "G"]                     a key, with modifiers after it. Digits and signs are named as Blender names them
              ["wheel", 1]                     one step away from the user, or -1 towards them
+             ["tool", "builtin.bevel"]        another tool from here on
+             ["drag", "DEFAULT"]              the Drag setting: the tool itself, or FALLBACK for the selection
     view     also compare where the view looks from
+    props    {"VIEW_3D": "EDIT_MESH"} says which mode of a tool the case is for, and it has to be in that mode
 The scene is the one Blender starts with: a cube, a light and a camera.
 """
 import json
@@ -24,6 +27,7 @@ from pathlib import Path
 import bpy
 
 PIXELS = 100
+WIDTH, HEIGHT = 1116, 688
 AXES = {"FRONT": (.7071067811865476, .7071067811865476, 0, 0), "TOP": (1, 0, 0, 0), "RIGHT": (.5, .5, .5, .5)}
 SCREEN = "-screen 0 1360x840x24 -dpi 96"
 
@@ -70,6 +74,11 @@ def scene(c):
     out["names"] = {"kind": "text", "text": names}
     out["flags"] = {"kind": "values", "size": 1, "values": flags}
     out["matrices"] = {"kind": "transforms", "matrices": matrices}
+    if c.mode == "SCULPT":
+        paint = c.tool_settings.sculpt
+        brush, all_brushes = paint.brush, paint.unified_paint_settings
+        out["brush"] = {"kind": "values", "size": 2, "values": [all_brushes.size if brush.use_unified_size else brush.size,
+                                                             all_brushes.strength if brush.use_unified_strength else brush.strength]}
     out["cursor"] = {"kind": "values", "size": 3, "values": list(c.scene.cursor.location)}
     return out
 
@@ -86,6 +95,13 @@ def steps(case):
     r3d = space.region_3d
     space.show_gizmo_navigate = False
     here = {"window": window, "area": area, "region": region}
+    # As large as our view, because some tools turn a part of its size into a number.
+    with c.temp_override(window=window):
+        bpy.ops.screen.area_move(x=area.x + area.width, y=area.y + area.height // 2, delta=WIDTH - region.width)
+    yield
+    with c.temp_override(window=window):
+        bpy.ops.screen.area_move(x=area.x + area.width // 2, y=area.y, delta=region.height - HEIGHT)
+    yield
     with c.temp_override(**here):
         for op, props in case.get("before", ()):
             module, name = op.split(".")
@@ -120,6 +136,9 @@ def steps(case):
                            "values": [x for row in turn for x in row] + list(r3d.view_location) + [r3d.view_distance / start, 0, 0]}
         return out
 
+    mode = (case.get("props") or {}).get("VIEW_3D")
+    if mode and c.mode != mode:
+        raise RuntimeError("the case says %s and the view is in %s" % (mode, c.mode))
     before = look()
     x = y = 0
     down = []
@@ -139,6 +158,11 @@ def steps(case):
         elif what in ("down", "up"):
             button = next((b for b in rest if b in ("LEFT", "MIDDLE", "RIGHT")), "LEFT")
             window.event_simulate(type=button + "MOUSE", value="PRESS" if what == "down" else "RELEASE", x=x, y=y, **held)
+        elif what == "tool":
+            with c.temp_override(**here):
+                bpy.ops.wm.tool_set_by_id(name=rest[0], space_type="VIEW_3D")
+        elif what == "drag":
+            c.tool_settings.workspace_tool_type = rest[0]
         elif what == "wheel":
             window.event_simulate(type="WHEELUPMOUSE" if rest[0] > 0 else "WHEELDOWNMOUSE", value="PRESS", x=x, y=y)
         elif what == "key":
