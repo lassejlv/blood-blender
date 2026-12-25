@@ -15,13 +15,14 @@ from mathutils import Color, Euler, Matrix, Quaternion, Vector
 TOP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
 KINDS = {"Object": "objects", "Mesh": "meshes", "Curve": "curves", "Light": "lights", "Camera": "cameras", "Material": "materials", "World": "worlds", "Collection": "collections", "Scene": "scenes", "GreasePencil": "grease_pencils"}
 NAMES = {bpy.types.Object: "", bpy.types.Mesh: "Mesh/", bpy.types.Curve: "Curve/", bpy.types.Light: "Light/", bpy.types.Camera: "Camera/", bpy.types.Material: "Material/",
-         bpy.types.World: "World/", bpy.types.Collection: "Collection/", bpy.types.Scene: "Scene/", bpy.types.GreasePencil: "GreasePencil/"}
+         bpy.types.World: "World/", bpy.types.Collection: "Collection/", bpy.types.Scene: "Scene/", bpy.types.GreasePencil: "GreasePencil/", bpy.types.MovieClip: "MovieClip/", bpy.types.Mask: "Mask/", bpy.types.Annotation: "Annotation/", bpy.types.Image: "Image/"}
 
 
 def table():
     """The properties fields.blood knows, by struct."""
     text = open(os.path.join(TOP, "pkg", "blend_ops", "fields.blood")).read()
     text += open(os.path.join(TOP, "pkg", "blend_ops", "grease_pencil.blood")).read()
+    text += open(os.path.join(TOP, "pkg", "blend_ops", "clip_fields.blood")).read()
     return {name: re.findall(r'Field \{ id: "(\w+)"', body) for name, body in re.findall(r"^priv const (\w+): \[Field; \d+\] = \[\n(.*?)^\]", text, flags=re.S | re.M)}
 
 
