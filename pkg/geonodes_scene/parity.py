@@ -3,7 +3,7 @@
 
     python3 pkg/geonodes_scene/parity.py     from the root of the repository
 """
-import gzip,json,os,random,struct,zlib
+import gzip,json,os,random,struct,sys,zlib
 R=random.Random(11); HERE='pkg/geonodes_scene/'; G='GeometryNode'; F='FunctionNode'
 TREE='./../geonodes_check/oracle.py:tree'; NODE='./../geonodes_check/oracle.py:node'; T=(1e-6,2e-6); C=[]
 r=lambda a,b:round(R.uniform(a,b),4)
@@ -258,6 +258,51 @@ check('move to nodes','op.object.geometry_nodes_move_to_nodes',[modified({'a':st
 # The object itself: its data, where it is, and node trees on it.
 still=lambda c:dict(c,mode='OBJECT')
 check('point cloud objects','object.POINTCLOUD',[still(points_op(CL[0],CL[1])),still(points_op(CL[3]))]+[modified({'a':stack(v)}) for v in (SET,FROM,{})],T,OPER)
+# Bakes. The tree of the first group moves points with the time and keeps a field, a number and a text beside them.
+BAKED='./../geonodes_check/oracle.py:baked'
+SIZES=[['Geometry','NodeSocketGeometry'],['Size','NodeSocketFloat']]
+KEPT=[{'name':'Geometry','socket_type':'GEOMETRY'},{'name':'Far','socket_type':'FLOAT','attribute_domain':'POINT'},{'name':'Many','socket_type':'INT'},{'name':'Turn','socket_type':'ROTATION'},{'name':'Said','socket_type':'STRING'}]
+def with_bake(geo,**k):
+    ns=[N('t',G+'InputSceneTime'),N('c','ShaderNodeCombineXYZ'),N('p',G+'SetPosition'),N('m','ShaderNodeMath',{'operation':'MULTIPLY'}),N('i',G+'InputPosition'),N('d','ShaderNodeVectorMath',{'operation':'LENGTH'}),N('e',F+'EulerToRotation'),N('v',F+'ValueToString',{'data_type':'FLOAT'},Decimals=2),
+        N('b',G+'Bake',{'bake_items':KEPT}),N('w',G+'StoreNamedAttribute',{'data_type':'FLOAT','domain':'POINT'},Name='far'),N('x',G+'StoreNamedAttribute',{'data_type':'INT','domain':'POINT'},Name='many'),N('y',G+'StoreNamedAttribute',{'data_type':'QUATERNION','domain':'POINT'},Name='turn'),N('l',F+'StringLength'),N('z',G+'StoreNamedAttribute',{'data_type':'INT','domain':'POINT'},Name='letters')]
+    ls=[['t','Frame','m','Value'],['Group Input','Size','m','Value_001'],['m','Value','c','X'],['c','Vector','p','Offset'],['Group Input','Geometry','p','Geometry'],['i','Position','d','Vector'],['c','Vector','e','Euler'],['m','Value','v','Value'],
+        ['p','Geometry','b','Geometry'],['d','Value','b','Far'],['t','Frame','b','Many'],['e','Rotation','b','Turn'],['v','String','b','Said'],
+        ['b','Geometry','w','Geometry'],['b','Far','w','Value'],['w','Geometry','x','Geometry'],['b','Many','x','Value'],['x','Geometry','y','Geometry'],['b','Turn','y','Value'],['b','Said','l','String'],['y','Geometry','z','Geometry'],['l','Length','z','Value'],['z','Geometry','Group Output','Geometry']]
+    return dict({'interface':{'in':SIZES,'out':GEO},'nodes':ns,'links':ls,'geometry':geo,'values':{'Size':.5},'read':[1,2,3]},**k)
+STATE=[{'name':'Geometry','socket_type':'GEOMETRY'},{'name':'Steps','socket_type':'INT'},{'name':'Old','socket_type':'VECTOR','attribute_domain':'POINT'}]
+def with_steps(geo,**k):
+    ns=[N('o',G+'SimulationOutput',{'state_items':STATE}),N('i',G+'SimulationInput',{'paired_output':'o'}),N('c','ShaderNodeCombineXYZ'),N('p',G+'SetPosition'),N('a',F+'IntegerMath',{'operation':'ADD'},Value_001=1),N('q',G+'InputPosition'),N('k','ShaderNodeVectorMath',{'operation':'SCALE'}),
+        N('w',G+'StoreNamedAttribute',{'data_type':'FLOAT_VECTOR','domain':'POINT'},Name='old'),N('x',G+'StoreNamedAttribute',{'data_type':'INT','domain':'POINT'},Name='steps')]
+    ls=[['Group Input','Geometry','i','Geometry'],['i','Geometry','p','Geometry'],['Group Input','Size','c','Z'],['i','Delta Time','c','X'],['c','Vector','p','Offset'],['p','Geometry','o','Geometry'],['i','Steps','a','Value'],['a','Value','o','Steps'],['q','Position','o','Old'],
+        ['o','Geometry','w','Geometry'],['o','Old','w','Value'],['w','Geometry','x','Geometry'],['o','Steps','x','Value'],['x','Geometry','Group Output','Geometry']]
+    return dict({'interface':{'in':SIZES,'out':GEO},'nodes':ns,'links':ls,'geometry':geo,'values':{'Size':.5},'read':[1,2,3,4]},**k)
+LONG={'bake_mode':'ANIMATION'}; PLAY=[['frame',i] for i in (1,2,3,4)]
+one_bake='op.object.geometry_node_bake_'; make=['object.geometry_node_bake_single',{'node':'b'}]; later=[['value','Size',-2.0]]
+FT=(2e-6,2e-6)
+check('bake one node',one_bake+'single',[with_bake(g,node='b',bakes={'b':b},before=s,after=later,read=[1,2,3,5]) for g,b,s in ((CUBE,LONG,[]),(PTS,LONG,[]),(CUBE,{},[['frame',3]]),(CUBE,dict(LONG,use_custom_simulation_frame_range=True,frame_start=2,frame_end=3),[]))]
+    +[with_steps(CUBE,node='o',after=later),with_steps(PTS,node='o',before=PLAY,after=later,read=[1,2.5,3,7]),with_bake(CUBE,node='b',saved=True,modifier={'bake_target':'DISK'},bakes={'b':LONG},after=later),with_bake(CUBE,node='b',saved=True,bakes={'b':dict(LONG,bake_target='DISK',use_custom_path=True,directory='@/here')},after=later)],FT,BAKED)
+check('delete a bake',one_bake+'delete_single',[with_bake(CUBE,node='b',bakes={'b':LONG},before=[make]+later),with_steps(CUBE,node='o',before=[['object.geometry_node_bake_single',{'node':'o'}]]+later),with_bake(CUBE,node='b',saved=True,modifier={'bake_target':'DISK'},bakes={'b':LONG},before=[make]+later)],FT,BAKED)
+check('pack a bake',one_bake+'pack_single',[with_bake(CUBE,node='b',saved=True,modifier={'bake_target':'DISK'},bakes={'b':LONG},before=[make]+later)],FT,BAKED)
+check('unpack a bake',one_bake+'unpack_single',[with_bake(CUBE,node='b',saved=True,modifier=dict({'bake_directory':'@/bakes'} if o else {}),bakes={'b':LONG},before=[make]+later,props={'method':m}) for m in ('USE_LOCAL','WRITE_LOCAL','USE_ORIGINAL','WRITE_ORIGINAL') for o in (0,1)],FT,BAKED)
+check('bake simulations','op.object.simulation_nodes_cache_bake',[with_steps(g,props={'selected':s},before=b,after=later) for g,s,b in ((CUBE,False,[]),(PTS,True,PLAY),(CRV,False,[]))],FT,BAKED)
+check('delete simulations','op.object.simulation_nodes_cache_delete',[with_steps(CUBE,props={'selected':s},before=b+later) for s,b in ((False,PLAY),(True,[['object.simulation_nodes_cache_bake',{}]]))]+[with_steps(CUBE,props={'selected':False},after=PLAY+later,read=[4,5,1,2]),with_steps(CUBE,props={'selected':False},after=[['frame',1],['frame',2],['frame',5]],read=[5,3,1,2,4])],FT,BAKED)
+# A bake that Blender wrote, with one of everything: files/bake is what `python3 pkg/geonodes_scene/parity.py bake` says to run.
+EACH=[{'name':'Geometry','socket_type':'GEOMETRY'},{'name':'Field','socket_type':'FLOAT','attribute_domain':'POINT'},{'name':'Vector','socket_type':'VECTOR'},{'name':'Color','socket_type':'RGBA'},{'name':'Yes','socket_type':'BOOLEAN'},{'name':'Matrix','socket_type':'MATRIX'},{'name':'Text','socket_type':'STRING'},{'name':'Bundle','socket_type':'BUNDLE'}]
+WEIGHTY={'mesh':CUBE,'attributes':{'warm':A('FLOAT','point',floats(8)),'side':A('INT','face',ints(6,0,9)),'on':A('BOOLEAN','edge',[i%2==0 for i in range(12)]),'paint':A('FLOAT_COLOR','corner',floats(96,0,1))},'materials':['red','blue']}
+def with_each(**k):
+    said='A text of more than a hundred letters goes to the file with the numbers, so this one is that long, and then some.'
+    ns=[N('t',G+'InputSceneTime'),N('s',G+'GeometryToInstance'),N('u',G+'TranslateInstances'),N('q',G+'Points',Count=4),N('j',G+'JoinGeometry'),N('c','ShaderNodeCombineXYZ',None,Y=.25),N('r',F+'InputColor',{'value':[.1,.4,.9,.5]}),N('m',F+'CombineTransform'),N('z',F+'InputString',{'string':said}),N('k','NodeCombineBundle',{'bundle_items':[{'name':'one','socket_type':'FLOAT'},{'name':'two','socket_type':'GEOMETRY'}]}),N('y',F+'InputBool',{'boolean':True}),N('p',G+'InputPosition'),N('d','ShaderNodeVectorMath',{'operation':'LENGTH'}),
+        N('b',G+'Bake',{'bake_items':EACH}),N('v','NodeSeparateBundle',{'bundle_items':[{'name':'one','socket_type':'FLOAT'},{'name':'two','socket_type':'GEOMETRY'}]}),N('h',G+'JoinGeometry'),N('l',F+'StringLength')]
+    ls=[['Group Input','Geometry','s','Geometry'],['s','Instances','u','Instances'],['t','Frame','c','X'],['c','Vector','u','Translation'],['c','Vector','q','Position'],['Group Input','Geometry','j','Geometry'],['u','Instances','j','Geometry'],['q','Points','j','Geometry'],['c','Vector','m','Translation'],['t','Frame','k','one'],['q','Points','k','two'],['p','Position','d','Vector'],
+        ['j','Geometry','b','Geometry'],['d','Value','b','Field'],['c','Vector','b','Vector'],['r','Color','b','Color'],['y','Boolean','b','Yes'],['m','Transform','b','Matrix'],['z','String','b','Text'],['k','Bundle','b','Bundle'],['b','Bundle','v','Bundle'],['b','Text','l','String'],['b','Geometry','h','Geometry'],['v','two','h','Geometry']]
+    at='h'
+    for i,(n,o,t,d) in enumerate((('b','Field','FLOAT','POINT'),('b','Vector','FLOAT_VECTOR','POINT'),('b','Color','FLOAT_COLOR','POINT'),('b','Yes','BOOLEAN','POINT'),('b','Matrix','FLOAT4X4','POINT'),('l','Length','INT','POINT'),('v','one','FLOAT','POINT'))):
+        ns.append(N('w%d'%i,G+'StoreNamedAttribute',{'data_type':t,'domain':d},Name='got%d'%i)); ls+=[[at,'Geometry','w%d'%i,'Geometry'],[n,o,'w%d'%i,'Value']]; at='w%d'%i
+    return dict({'interface':{'in':GEO,'out':GEO},'nodes':ns,'links':ls+[[at,'Geometry','Group Output','Geometry']],'geometry':WEIGHTY,'frames':[1,2],'read':[1,1.5,2],'node':'b'},**k)
+check('bake one of everything',one_bake+'single',[with_each(bakes={'b':LONG})],FT,BAKED)
+if sys.argv[1:]==['bake']: print(json.dumps(with_each(bakes={'b':dict(LONG,bake_target='DISK',use_custom_path=True,directory=os.path.abspath(HERE+'files/bake'))},feature=one_bake+'single'))); sys.exit()
+theirs=['./files/bake/%s/%s'%(d,f) for d in ('meta','blobs') for f in sorted(os.listdir(HERE+'files/bake/'+d))]
+check('read a bake of Blender',one_bake+'pack_single',[with_each(bake_files=theirs,bakes={'b':{'use_custom_path':True,'directory':'files:'}})],FT,BAKED)
 
 def dump(checks):
     parts=[]

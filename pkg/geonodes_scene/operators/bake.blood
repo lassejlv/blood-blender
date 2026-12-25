@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/object/object_bake_simulation.cc and
+// blenkernel/intern/bake_geometry_nodes_modifier_pack.cc. A bake runs to its end at once.
+
+namespace geonodes_scene
+
+/// The modifier that an operator is told to work on.
+priv struct Place { object: core.Ptr, index: u64 }
+
+priv fn baked_place(c: ops.Context, session_uid: i32, object: str, modifier: str) -> Place fails { ops.Error } {
+    let o = core.Ptr { kind: .Object, uid: std.num.max(session_uid, 0).to_u32() }
+    if object != "" { o = c.doc.main.objects.find(object) ?? core.Ptr.NONE }
+    if !c.doc.main.objects.has(o) { fail .Failed("there is no object \"$object\"") }
+    let .Some(i) = named(c.doc, o, modifier) else { fail .Failed("${c.doc.main.objects.name(o)} has no modifier \"$modifier\"") }
+    if nodes_at(c.doc, o, i) is .None { fail .Failed("\"$modifier\" is not a Geometry Nodes modifier") }
+    Place { object: o, index: i }
+}
+
+/// A Bake node or simulation zone, in the tree or in a node group in it.
+priv struct Baker { id: i32, name: str, simulation: bool }
+
+priv fn bakers(d: core.Doc, tree: core.Ptr, around: Vec<str>, mut out: Vec<Baker>) {
+    if !d.main.node_trees.has(tree) || around.len() > 32 { return }
+    for n in d.main.node_trees.at(tree).nodes {
+        let path: Vec<str> = [n.name.clone()]
+        for a in around { path.push(a.clone()) }
+        if n.bl_idname is "GeometryNodeBake" | "GeometryNodeSimulationOutput" { out.push(Baker { id: geonodes.bake_number(path), name: n.name.clone(), simulation: n.bl_idname == "GeometryNodeSimulationOutput" }) }
+        if n.bl_idname != "GeometryNodeGroup" { continue }
+        let g: Result<geonodes.GeometryNodeGroup, core.RnaError> = try n.settings.open<geonodes.GeometryNodeGroup>()
+        if g is .Ok(g) { bakers(d, g.node_tree, path, mut out) }
+    }
+}
+
+priv fn all_bakers(d: core.Doc, tree: core.Ptr) -> Vec<Baker> { let out: Vec<Baker> = []; bakers(d, tree, [], mut out); out }
+
+priv fn baker(d: core.Doc, n: geonodes.Nodes, id: i32) -> Baker fails { ops.Error } {
+    let all = all_bakers(d, n.node_group)
+    let known = ""
+    for b in all { if b.id == id { return Baker { id, name: b.name.clone(), simulation: b.simulation } }; known.push(" ${b.id} (${b.name})") }
+    fail .Failed(if known == "" { "the node group has no Bake node and no simulation zone" } else { "there is no bake $id; the node group has$known" })
+}
+
+/// Settings of a bake, made when they are not there yet.
+priv fn bake_of(n: geonodes.Nodes, id: i32) -> geonodes.NodesModifierBake { n.bake(id) ?? geonodes.NodesModifierBake { bake_id: id } }
+priv fn put_bake(mut d: core.Doc, p: Place, b: geonodes.NodesModifierBake) {
+    let .Some(n) = nodes_at(d, p.object, p.index) else { return }
+    n.bakes.retain { x => x.bake_id != b.bake_id }
+    n.bakes.push(b.clone())
+    put_nodes(mut d, p.object, p.index, n)
+}
+
+/// Where a path of the document is on disk. "//" stands for the folder of the .blend file.
+priv fn on_disk(c: ops.Context, path: str) -> Option<str> {
+    if !path.starts_with("//") { return .Some(path.clone()) }
+    if c.source.path == "" { return .None }
+    .Some(real_path(path, folder_of(c.source.path)))
+}
+
+priv fn folder_of(path: str) -> str { (try std.path.parent(path)).ok() ?? "" }
+
+/// `escape_name`: letters stay, everything else becomes its number.
+priv fn escaped(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 97 && b <= 122 || b >= 65 && b <= 90 { out.push(name[i..i + 1]) } else { out.push("${b.to_i8()}") }
+    }
+    out
+}
+
+/// `get_default_modifier_bake_directory`.
+priv fn default_folder(c: ops.Context, p: Place) -> str {
+    let file = (try std.path.file_name(c.source.path)).ok() ?? ""
+    let name = if file.ends_with(".blend") { "blendcache_${file[..file.len() - 6]}/" } else { "" }
+    "//$name${escaped("${c.doc.main.objects.name(p.object)}")}_${escaped(c.doc.main.objects.at(p.object).modifiers[p.index].name)}"
+}
+
+/// The files of a bake that the document has read.
+priv fn files_in(d: core.Doc, folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (path, _) in d.files.entries() { if path.starts_with("$folder/meta/") || path.starts_with("$folder/blobs/") { out.push(path.clone()) } }
+    out.sort()
+    out
+}
+
+/// Deletes the files of a bake on disk.
+priv fn delete_files(mut c: ops.Context, folder: str) {
+    for path in files_in(c.doc, folder) {
+        if on_disk(c, path) is .Some(real) { c.files.removes.push(real) }
+        let _ = c.doc.files.remove(path)
+    }
+}
+
+/// `try_delete_bake`. What was packed stays with the document, for undo.
+priv fn delete_bake(mut c: ops.Context, p: Place, id: i32) {
+    forget(mut c, p, [])
+    let .Some(n) = nodes_at(c.doc, p.object, p.index) else { return }
+    let b = bake_of(n, id)
+    if geonodes.bake_folder(b, n.bake_directory) is .Some(folder) { delete_files(mut c, folder) }
+    if b.packed != "" { b.packed = ""; put_bake(mut c.doc, p, b) }
+}
+
+/// Starts the simulations of a modifier anew, and asks it for these bakes.
+priv fn forget(mut c: ops.Context, p: Place, asked: Vec<i32>) {
+    let name = c.doc.main.objects.at(p.object).modifiers[p.index].name.clone()
+    let state = geonodes.BakeState { asked: asked.clone() }
+    let _ = c.graph.set_cache(p.object, name, core.SimulationCache { baked: true, state: state.encode() })
+}
+
+/// One bake to make.
+priv struct Request { place: Place, id: i32, first: i32, last: i32, to: str }
+
+/// What a bake has written so far.
+priv struct Written { seen: Map<str, (str, str, str)> = Map.new() }
+
+/// Gives numbers that an earlier frame has the place where they are.
+priv fn Written.share(mut w: Written, f: geonodes.BakeFrame) -> (str, Vec<u8>) {
+    let file = "${geonodes.frame_file(f.frame)}.blob"
+    let parts = f.meta.split("{\"name\":\"$file\",\"start\":")
+    let (meta, blob): (str, Vec<u8>) = (parts[0].clone(), [])
+    for i in 1..parts.len() {
+        let end = parts[i].find("}") catch { std.NotFound { .. } => 0 }
+        let numbers = parts[i][..end].clone()
+        let two = numbers.split(",\"size\":")
+        let start = std.num.parse_u64(two[0]) catch { _ => 0 }
+        let size = std.num.parse_u64(two[1]) catch { _ => 0 }
+        let bytes = f.blob.view_of()[start..start + size].to_vec()
+        let key = "$size ${geonodes.content_key(bytes.view_of())}"
+        let at = w.seen.get_cloned(key) ?? (file.clone(), "${blob.len()}", "$size")
+        if !w.seen.contains(key) { w.seen.insert(key, (at.0.clone(), at.1.clone(), at.2.clone())); blob.append_copy(bytes) }
+        meta.push("{\"name\":\"${at.0}\",\"start\":${at.1},\"size\":${at.2}")
+        meta.push(parts[i][end..])
+    }
+    (meta, blob)
+}
+
+/// `bake_geometry_nodes_startjob`: goes through the frames and stores what the modifiers make for the bakes.
+priv fn make_bakes(mut c: ops.Context, requests: Vec<Request>) fails { ops.Error } {
+    let scene = c.doc.scene
+    let (old, sub) = (c.doc.active_scene().frame_current, c.doc.active_scene().frame_subframe)
+    let (first, last) = (requests[0].first, requests[0].last)
+    for r in requests { first = std.num.min(first, r.first); last = std.num.max(last, r.last) }
+    let written: Vec<Written> = [Written {} for _ in requests]
+    set_frame(mut c, scene, first, 0.0)
+    c.update()
+    for r in requests {
+        let asked: Vec<i32> = [x.id for x in requests if x.place.object == r.place.object && x.place.index == r.place.index]
+        forget(mut c, r.place, asked)
+    }
+    for frame in first..last + 1 {
+        if frame != first { set_frame(mut c, scene, frame, 0.0) }
+        c.update()
+        for i in 0..requests.len() { if frame >= requests[i].first && frame <= requests[i].last { take_frame(mut c, requests[i], mut written[i]) } }
+    }
+    for r in requests { forget(mut c, r.place, []) }
+    set_frame(mut c, scene, old, sub)
+}
+
+priv fn set_frame(mut c: ops.Context, scene: core.Ptr, frame: i32, sub: f32) { let s = c.doc.main.scenes.edit(scene); s[0].frame_current = frame; s[0].frame_subframe = sub }
+
+/// Stores what the last evaluation made for a bake.
+priv fn take_frame(mut c: ops.Context, r: Request, mut w: Written) {
+    let name = c.doc.main.objects.at(r.place.object).modifiers[r.place.index].name.clone()
+    let state = if c.graph.cache(r.place.object, name) is .Some(x) { geonodes.BakeState.decode(x.state.view_of()) } else { return }
+    for f in state.made {
+        if f.id != r.id { continue }
+        let (meta, blob) = w.share(f)
+        let file = geonodes.frame_file(f.frame)
+        store_file(mut c, "${r.to}/meta/$file.json", [meta.byte(i) for i in 0..meta.len()])
+        if !blob.is_empty() { store_file(mut c, "${r.to}/blobs/$file.blob", blob) }
+    }
+}
+
+priv fn is_packed(folder: str) -> bool { folder.starts_with("packed:") }
+
+/// Gives the document a file, and the disk too when it belongs there.
+priv fn store_file(mut c: ops.Context, path: str, bytes: Vec<u8>) {
+    if !is_packed(path) { if on_disk(c, path) is .Some(real) { c.files.writes.push(ops.File { path: real, bytes: bytes.clone(), folder: true }) } }
+    c.doc.files.insert(path.clone(), bytes.clone())
+}
+
+/// A name for the packed files of a bake that nothing in the document has yet.
+priv fn new_packed(d: core.Doc, id: i32) -> str {
+    let n: u32 = 1
+    while !files_in(d, "packed:$id.$n").is_empty() { n += 1 }
+    "packed:$id.$n"
+}
+
+/// Where a new bake goes: its folder on disk, or a name for its packed files.
+priv fn target(mut c: ops.Context, p: Place, id: i32) -> str {
+    let .Some(n) = nodes_at(c.doc, p.object, p.index) else { return new_packed(c.doc, id) }
+    let b = bake_of(n, id)
+    let disk = b.bake_target == .Disk || b.bake_target == .Inherit && n.bake_target == .Disk
+    if !disk { return new_packed(c.doc, id) }
+    if geonodes.bake_folder(b, n.bake_directory) is .Some(folder) { if on_disk(c, folder) is .Some(_) { return folder } }
+    c.info("Cannot determine bake location on disk. Falling back to packed bake.")
+    new_packed(c.doc, id)
+}
+
+/// `initialize_modifier_bake_directory_if_necessary`.
+priv fn ensure_folder(mut c: ops.Context, p: Place) {
+    let .Some(n) = nodes_at(c.doc, p.object, p.index) else { return }
+    if n.bake_directory != "" || n.bake_target != .Disk && n.bakes.find_index({ b => b.bake_target == .Disk }) is .None { return }
+    n.bake_directory = default_folder(c, p)
+    c.info("The bake directory of the modifier is empty, setting default path")
+    put_nodes(mut c.doc, p.object, p.index, n)
+}
+
+/// Makes bakes and tells the modifiers where they are.
+priv fn bake_all(mut c: ops.Context, requests: Vec<Request>) fails { ops.Error } {
+    make_bakes(mut c, requests)?
+    for r in requests {
+        let .Some(n) = nodes_at(c.doc, r.place.object, r.place.index) else { continue }
+        let b = bake_of(n, r.id)
+        b.packed = if is_packed(r.to) { r.to.clone() } else { "" }
+        put_bake(mut c.doc, r.place, b)
+    }
+}
+
+priv fn scene_range(d: core.Doc) -> [i32; 2] { let s = d.active_scene(); [s.frame_start, s.frame_end] }
+
+/// Bake a single bake node or simulation
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.geometry_node_bake_single", name: "Bake Geometry Node")
+pub struct BakeSingle {
+    /// Name of the data-block to use by the operator
+    name: str = "",
+    /// Session UID of the data-block to use by the operator
+    @core.Rna(name: "Session UID", hidden: true)
+    session_uid: i32 = 0,
+    /// Name of the modifier that contains the node
+    modifier_name: str = "",
+    /// Nested node id of the node
+    @core.Rna(name: "Bake ID", min: "0")
+    bake_id: i32 = 0,
+}
+impl ops.Operator for BakeSingle {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let at = baked_place(c, p.session_uid, p.name, p.modifier_name)?
+        if !c.doc.main.objects.at(at.object).modifiers[at.index].show_viewport { fail .Failed("Modifier containing the node is disabled") }
+        let .Some(n) = nodes_at(c.doc, at.object, at.index) else { return .Cancelled }
+        let node = baker(c.doc, n, p.bake_id)?
+        ensure_folder(mut c, at)
+        let b = bake_of(n, p.bake_id)
+        let now = c.doc.active_scene().frame_current
+        let (first, last) = if !node.simulation && b.bake_mode == .Still { (now, now) } else { geonodes.bake_range(b, scene_range(c.doc)) }
+        delete_bake(mut c, at, p.bake_id)
+        let to = target(mut c, at, p.bake_id)
+        bake_all(mut c, [Request { place: at, id: p.bake_id, first, last, to }])?
+        .Finished
+    }
+}
+
+/// Delete baked data of a single bake node or simulation
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.geometry_node_bake_delete_single", name: "Delete Geometry Node Bake")
+pub struct DeleteBakeSingle {
+    /// Name of the data-block to use by the operator
+    name: str = "",
+    /// Session UID of the data-block to use by the operator
+    @core.Rna(name: "Session UID", hidden: true)
+    session_uid: i32 = 0,
+    /// Name of the modifier that contains the node
+    modifier_name: str = "",
+    /// Nested node id of the node
+    @core.Rna(name: "Bake ID", min: "0")
+    bake_id: i32 = 0,
+}
+impl ops.Operator for DeleteBakeSingle {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let at = baked_place(c, p.session_uid, p.name, p.modifier_name)?
+        delete_bake(mut c, at, p.bake_id)
+        .Finished
+    }
+}
+
+/// Pack baked data from disk into the .blend file
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.geometry_node_bake_pack_single", name: "Pack Geometry Node Bake")
+pub struct PackBakeSingle {
+    /// Name of the data-block to use by the operator
+    name: str = "",
+    /// Session UID of the data-block to use by the operator
+    @core.Rna(name: "Session UID", hidden: true)
+    session_uid: i32 = 0,
+    /// Name of the modifier that contains the node
+    modifier_name: str = "",
+    /// Nested node id of the node
+    @core.Rna(name: "Bake ID", min: "0")
+    bake_id: i32 = 0,
+}
+impl ops.Operator for PackBakeSingle {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let at = baked_place(c, p.session_uid, p.name, p.modifier_name)?
+        let .Some(n) = nodes_at(c.doc, at.object, at.index) else { return .Cancelled }
+        let b = bake_of(n, p.bake_id)
+        let .Some(folder) = geonodes.bake_folder(b, n.bake_directory) else { return .Cancelled }
+        if b.packed != "" { return .Finished }
+        if geonodes.frames_in(c.doc, folder).is_empty() { c.warn("$folder has no baked data"); return .Finished }
+        let to = new_packed(c.doc, p.bake_id)
+        copy_files(mut c, folder, to)
+        b.packed = to
+        b.bake_target = .Packed
+        put_bake(mut c.doc, at, b)
+        forget(mut c, at, [])
+        .Finished
+    }
+}
+
+priv fn copy_files(mut c: ops.Context, from: str, to: str) {
+    for path in files_in(c.doc, from) { if c.doc.files.lookup(path) is .Some(bytes) { store_file(mut c, "$to${path[from.len()..]}", bytes) } }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum UnpackBakeMethod {
+    /// Use bake from current directory (create when necessary)
+    @std.Default(default)
+    UseLocal,
+    /// Write bake to current directory (overwrite existing bake)
+    WriteLocal,
+    /// Use bake in original location (create when necessary)
+    UseOriginal,
+    /// Write bake to original location (overwrite existing file)
+    WriteOriginal,
+}
+
+/// Unpack baked data from the .blend file to disk
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.geometry_node_bake_unpack_single", name: "Unpack Geometry Node Bake")
+pub struct UnpackBakeSingle {
+    /// Name of the data-block to use by the operator
+    name: str = "",
+    /// Session UID of the data-block to use by the operator
+    @core.Rna(name: "Session UID", hidden: true)
+    session_uid: i32 = 0,
+    /// Name of the modifier that contains the node
+    modifier_name: str = "",
+    /// Nested node id of the node
+    @core.Rna(name: "Bake ID", min: "0")
+    bake_id: i32 = 0,
+    /// How to unpack
+    method: UnpackBakeMethod = .UseLocal,
+}
+impl ops.Operator for UnpackBakeSingle {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let at = baked_place(c, p.session_uid, p.name, p.modifier_name)?
+        let .Some(n) = nodes_at(c.doc, at.object, at.index) else { return .Cancelled }
+        let b = bake_of(n, p.bake_id)
+        if b.packed == "" { return .Cancelled }
+        if c.source.path == "" { fail .Failed("Can only unpack bake if the current .blend file is saved") }
+        let original: Option<str> = if p.method is .UseOriginal | .WriteOriginal { geonodes.bake_folder(b, n.bake_directory) } else { .None }
+        let folder = original ?? { b.use_custom_path = true; b.directory = "${default_folder(c, at)}/${p.bake_id}"; b.directory.clone() }
+        if p.method is .WriteLocal | .WriteOriginal || geonodes.frames_in(c.doc, folder).is_empty() {
+            delete_files(mut c, folder)
+            copy_files(mut c, b.packed, folder)
+        }
+        b.packed = ""
+        b.bake_target = .Disk
+        put_bake(mut c.doc, at, b)
+        forget(mut c, at, [])
+        .Finished
+    }
+}
+
+/// The active object, or the selected ones.
+priv fn chosen_objects(c: ops.Context, selected: bool) -> Vec<core.Ptr> {
+    if selected { return c.doc.selected() }
+    let o = c.doc.active()
+    if c.doc.main.objects.has(o) { [o] } else { [] }
+}
+
+/// Bake simulations in geometry nodes modifiers
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.simulation_nodes_cache_bake", name: "Bake Simulation")
+pub struct BakeSimulations {
+    /// Bake cache on all selected objects
+    selected: bool = false,
+}
+impl ops.Operator for BakeSimulations {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let requests: Vec<Request> = []
+        for o in chosen_objects(c, p.selected) {
+            for i in 0..c.doc.main.objects.at(o).modifiers.len() {
+                if !c.doc.main.objects.at(o).modifiers[i].show_viewport { continue }
+                let .Some(n) = nodes_at(c.doc, o, i) else { continue }
+                for b in all_bakers(c.doc, n.node_group) {
+                    if !b.simulation { continue }
+                    let at = Place { object: o, index: i }
+                    let (first, last) = geonodes.bake_range(bake_of(n, b.id), scene_range(c.doc))
+                    delete_bake(mut c, at, b.id)
+                    let to = target(mut c, at, b.id)
+                    requests.push(Request { place: at, id: b.id, first, last, to })
+                }
+            }
+        }
+        if !requests.is_empty() { bake_all(mut c, requests)? }
+        .Finished
+    }
+}
+
+/// Delete cached/baked simulations in geometry nodes modifiers
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "object.simulation_nodes_cache_delete", name: "Delete Cached Simulation")
+pub struct DeleteSimulations {
+    /// Delete cache on all selected objects
+    selected: bool = false,
+}
+impl ops.Operator for DeleteSimulations {
+    fn op_poll(c: ops.Context) -> Option<str> { ops.needs_active(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let objects = chosen_objects(c, p.selected)
+        if objects.is_empty() { return .Cancelled }
+        for o in objects {
+            for i in 0..c.doc.main.objects.at(o).modifiers.len() {
+                let .Some(n) = nodes_at(c.doc, o, i) else { continue }
+                forget(mut c, Place { object: o, index: i }, [])
+                for b in n.bakes { delete_bake(mut c, Place { object: o, index: i }, b.bake_id) }
+            }
+        }
+        .Finished
+    }
+}

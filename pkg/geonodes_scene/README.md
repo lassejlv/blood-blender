@@ -17,6 +17,7 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 | `nodes/gizmos.blood` | `node_geo_gizmo_{dial,linear,transform}.cc`, evaluation only: nothing draws or drags them yet |
 | `operators/points.blood` | `editors/pointcloud/intern/*.cc`, `object_pointcloud_add_exec` |
 | `operators/modifier.blood` | `geometry_node_tree_copy_assign` and `geometry_nodes_input_attribute_toggle` of `object_modifier.cc`, `MoveModifierToNodes` of `geometry_nodes.py` |
+| `operators/bake.blood` | `object_bake_simulation.cc`, `bake_geometry_nodes_modifier_pack.cc` |
 | `bounds.blood` | `geometry_set.cc`, `node_geo_input_instance_bounds.cc` |
 
 `python3 pkg/geonodes_scene/parity.py` writes `parity.json`, which compares them with the real Blender. A case can have a "scene" with objects, collections and render settings; `pkg/geonodes_check/oracle.py` describes it at its top. Render settings stay from one case to the next, so a case that needs some says all of them.
@@ -24,3 +25,9 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 Evaluation never opens a file. `load_files` reads what the import nodes of a document name into `core.Doc.files`, and has to run before the evaluation. It does not see a path that a tree works out. A face of an OBJ file that repeats a vertex is cut into the same faces as in Blender, but they can start at another corner.
 
 Realize Instances leaves the strokes of Grease Pencils where they are, because layers in `pkg/core` have no transform. Volumes and gizmos are not there to be realized.
+
+## Bakes
+
+The files of a bake are in `core.Doc.files`: under their folder when they are on disk, and under a name like `packed:12.1` when they are packed. Undo does not touch them, so a deleted packed bake keeps its files there and undo brings it back. A document that is saved as a .blend loses packed bakes, because node modifiers are not stored in one yet. `load_files` reads bakes on disk.
+
+`files/bake` is a bake that Blender wrote and the port reads. After a change of the format, write it anew, and let Blender read one of the port too. What reads and writes them is in `pkg/geonodes/bake_format.blood`.

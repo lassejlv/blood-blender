@@ -476,3 +476,79 @@ def operator(case, w):
     if bpy.context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
     return {"out": out, "changed": True}
+
+
+def baked(case, w):
+    """An object with the group of the case, whose Bake nodes and simulations are baked.
+
+    "geometry" and "values" are as for `modifier`, "frames" is the range of the scene, "modifier" has settings of the
+    modifier and "bakes" those of bakes by the name of their node. "before" and "after" are steps around the operator:
+    ["frame", 5], ["value", "NAME", 2] or ["object.operator", {"node": "NAME"}]. The operator itself gets "props" and
+    "node". "read" says at which frames the object is compared. Paths that start with @/ are in a folder of the case,
+    and "saved" says that the file is saved there first. "bake_files" are the files of a bake; "files:" is their folder.
+    """
+    make_scene(case)
+    folder = tempfile.mkdtemp()
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = case.get("frames", [1, 5])
+    if case.get("saved"):
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "scene.blend"))
+    given = os.path.dirname(os.path.dirname(case["bake_files"][0])) if case.get("bake_files") else ""
+
+    def real(v):
+        return v.replace("@", folder, 1) if isinstance(v, str) and v.startswith("@/") else given if v == "files:" else v
+
+    group = make_group(case)
+    ob = drivers.add_object("subject", make_data(described(case["geometry"])))
+    m = ob.modifiers.new("m", "NODES")
+    m.node_group = group
+    ids = {s.name: s.identifier for s in group.interface.items_tree if s.in_out == "INPUT"}
+    for k, v in (case.get("modifier") or {}).items():
+        setattr(m, k, real(v))
+    bpy.context.view_layer.objects.active = ob
+    bpy.context.view_layer.update()
+    ob.select_set(True)
+    for name, props in (case.get("bakes") or {}).items():
+        b = next(b for b in m.bakes if b.node.name == name)
+        for k, v in props.items():
+            setattr(b, k, real(v))
+
+    def go(step):
+        if step[0] == "frame":
+            scene.frame_set(int(step[1]), subframe=step[1] % 1)
+        elif step[0] == "value":
+            getattr(m.properties.inputs, ids[step[1]]).value = step[2]
+            ob.update_tag()
+            bpy.context.view_layer.update()
+        else:
+            props = dict(step[1])
+            node = props.pop("node", None)
+            if node:
+                props.update(session_uid=ob.session_uid, modifier_name="m", bake_id=next(b.bake_id for b in m.bakes if b.node.name == node))
+            module, name = step[0].split(".")
+            done = getattr(getattr(bpy.ops, module), name)("EXEC_DEFAULT", **props)
+            if done != {"FINISHED"}:
+                raise RuntimeError("%s answered %s" % (step[0], sorted(done)))
+
+    scene.frame_set(1)
+    for k, v in (case.get("values") or {}).items():
+        go(["value", k, v])
+    for step in case.get("before", ()):
+        go(step)
+    go([case.get("call", case["feature"][3:]), dict(case.get("props") or {}, **({"node": case["node"]} if "node" in case else {}))])
+    for step in case.get("after", ()):
+        go(step)
+    out = {"now": items.text([str(scene.frame_current)])}
+    lines = ["%s" % m.bake_directory.replace(folder, "@")]
+    for b in sorted(m.bakes, key=lambda b: b.node.name):
+        lines.append("%s %s %s %s" % (b.node.name, b.bake_target, b.use_custom_path, b.directory.replace(folder, "@") if b.use_custom_path else ""))
+    for b in m.bakes:  # Blender takes these numbers at random.
+        lines = [line.replace(str(b.bake_id), "ID") for line in lines]
+    out["bakes"] = items.text(lines)
+    for frame in case["read"]:
+        go(["frame", frame])
+        for key, item in items.geometry(drivers.evaluated(ob), w).items():
+            out["%s: %s" % (frame, key)] = item
+    if case.get("saved"):
+        drivers.start()
+    return {"out": out, "changed": True}
