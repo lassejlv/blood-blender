@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports what the UV operators share: source/blender/editors/uvedit/uvedit_ops.cc and
+// source/blender/bmesh/intern/bmesh_query_uv.cc.
+
+namespace uv_edit
+
+/// How the UV editor selects, read from the tool settings of the scene.
+@derive(Copy)
+pub struct Rules {
+    /// Whether the selection of the 3D view and that of the UV editor are one.
+    sync: bool,
+    sticky: core.UvSticky,
+    /// The select mode of edit mode, `bmesh.SELECT_VERTEX` and so on, together.
+    mesh_mode: u8,
+    /// The select mode of the UV editor without sync, one of the same flags.
+    uv_mode: u8,
+    /// Whether a click takes the whole island.
+    island: bool,
+}
+
+/// The mesh of an object in edit mode with its active UV map.
+pub struct Sheet {
+    bm: bmesh.BMesh,
+    rules: Rules,
+    /// The UV map, a place in `bm.ldata.float2`.
+    uv: u64,
+    /// The pins of the map, a place in `bm.ldata.boolean`.
+    pin: Option<u64> = .None,
+    /// The width of the image on the active face, divided by its height.
+    aspect: f32 = 1.0,
+}
+
+pub fn rules(c: ops.Context) -> Rules {
+    let t = c.doc.active_scene().tool_settings
+    Rules {
+        sync: t.use_uv_select_sync, sticky: t.uv_sticky_select_mode, mesh_mode: mesh_edit.select_mode(c)
+        uv_mode: match t.uv_select_mode { .Vertex => bmesh.SELECT_VERTEX, .Edge => bmesh.SELECT_EDGE, .Face => bmesh.SELECT_FACE }
+        island: t.use_uv_select_island
+    }
+}
+
+/// The name of the UV map that is edited: the active one, or the first.
+pub fn uv_map(m: core.Mesh) -> Option<str> {
+    let first: Option<str> = .None
+    for a in m.attributes {
+        if a.domain != .Corner || !(a.data is .Float2(_)) { continue }
+        if a.name == m.active_uv { return .Some(a.name.clone()) }
+        if first is .None { first = .Some(a.name.clone()) }
+    }
+    first
+}
+
+/// Why a UV operator cannot run. `ED_operator_uvedit`.
+pub fn poll_uv(c: ops.Context) -> Option<str> {
+    if mesh_edit.poll_edit_mesh(c) is .Some(why) { return .Some(why.clone()) }
+    let active = c.doc.active()
+    if uv_map(c.doc.main.meshes.at(c.doc.main.objects.at(active).data)) is .None {
+        return .Some("\"${c.doc.main.objects.name(active)}\" has no UV map: unwrap it with uv.unwrap or add one with mesh.uv_texture_add")
+    }
+    .None
+}
+
+/// The objects in edit mode whose mesh has a UV map.
+pub fn uv_objects(c: ops.Context) -> Vec<core.Ptr> {
+    let out = mesh_edit.edit_objects(c)
+    out.retain { p => uv_map(c.doc.main.meshes.at(c.doc.main.objects.at(p).data)) is .Some(_) }
+    out
+}
+
+/// The sheet of an object. The mesh has to have a UV map.
+pub fn begin(c: ops.Context, object: core.Ptr) -> Sheet {
+    let m = c.doc.main.meshes.at(c.doc.main.objects.at(object).data)
+    let bm = mesh_edit.begin(c, object)
+    let name = uv_map(m) ?? ""
+    let pin = bmesh.find_column(bm.ldata.boolean, ".pn.$name")
+    let s = Sheet { uv: bmesh.find_column(bm.ldata.float2, name) ?? 0, rules: rules(c), pin, bm: move bm }
+    s.aspect = aspect(c, object, s.bm)
+    s
+}
+
+/// The aspect of the image that the material of the active face shows. `ED_uvedit_get_aspect_y`.
+pub fn aspect(c: ops.Context, object: core.Ptr, bm: bmesh.BMesh) -> f32 {
+    let f = bm.active_face(true, false)
+    if f.is_nil() { return 1.0 }
+    material_aspect(c, object, f.mat_nr(bm))
+}
+
+/// `ED_uvedit_get_aspect_from_material`
+pub fn material_aspect(c: ops.Context, object: core.Ptr, slot: i32) -> f32 {
+    let mesh = c.doc.main.meshes.at(c.doc.main.objects.at(object).data)
+    if slot < 0 || slot.to_u64() >= mesh.materials.len() { return 1.0 }
+    let image = material_image(c, mesh.materials[slot.to_u64()])
+    if image.is_none() { return 1.0 }
+    let im = c.doc.main.images.at(image)
+    let shown = im.display_aspect
+    let (w, h) = image_size(im) ?? (1, 1)
+    (shown.x * w.to_f32()) / (shown.y * h.to_f32())
+}
+
+/// The image of the texture node of a material. `ED_object_get_active_image`.
+pub fn material_image(c: ops.Context, material: core.Ptr) -> core.Ptr {
+    if material.is_none() || !c.doc.main.materials.has(material) { return core.Ptr.NONE }
+    let tree = c.doc.main.materials.at(material).node_tree
+    if tree.is_none() { return core.Ptr.NONE }
+    for n in c.doc.main.node_trees.at(tree).nodes {
+        if n.bl_idname != "ShaderNodeTexImage" && n.bl_idname != "ShaderNodeTexEnvironment" { continue }
+        for (key, value) in n.settings.values { if key == "image" && value is .Ptr(p) && c.doc.main.images.has(p) { return p } }
+    }
+    core.Ptr.NONE
+}
+
+/// Width and height, when they are known without reading a file.
+pub fn image_size(im: core.Image) -> Option<(u32, u32)> {
+    if im.source == .Generated { .Some((im.generated_width.to_u32(), im.generated_height.to_u32())) } else { .None }
+}
+
+/// Writes back what a UV operator can change: the map and its pins, seams, sharp edges, what is
+/// selected and what is hidden. The geometry stays.
+pub fn Sheet.save(s: Sheet, mut c: ops.Context, object: core.Ptr) {
+    mesh_select.save_selection(mut c, object, s.bm)
+    let m = c.doc.main.meshes.edit_part(c.doc.main.objects.at(object).data, .Attributes)
+    m[0].uv_select_valid = s.bm.uv_select_sync_valid
+    m[0].put(".uv_select_vert", .Corner, [l.h.hflag & bmesh.SELECT_UV != 0 for l in s.bm.l])
+    m[0].put(".uv_select_edge", .Corner, [l.h.hflag & bmesh.SELECT_UV_EDGE != 0 for l in s.bm.l])
+    m[0].put(".uv_select_face", .Face, [f.h.hflag & bmesh.SELECT_UV != 0 for f in s.bm.f])
+    mesh_select.put_flag(mut m[0], "uv_seam", .Edge, [e.h.hflag & bmesh.SEAM != 0 for e in s.bm.e])
+    mesh_select.put_flag(mut m[0], "sharp_edge", .Edge, [e.h.hflag & bmesh.SMOOTH == 0 for e in s.bm.e])
+    let map = s.bm.ldata.float2[s.uv]
+    if m[0].attribute_index(map.name) is .Some(i) { m[0].attributes[i].data = .Float2(map.data.clone()) }
+    if s.pin is .Some(k) { m[0].put(s.bm.ldata.boolean[k].name, .Corner, s.bm.ldata.boolean[k].data.clone()) }
+}
+
+/// Runs `f` on every sheet in edit mode and writes back those where it answers true. Answers
+/// whether any changed.
+pub fn each_sheet(mut c: ops.Context, f: (mut Sheet) -> bool) -> bool {
+    let any = false
+    for object in uv_objects(c) {
+        let s = begin(c, object)
+        if f(mut s) { s.save(mut c, object); any = true }
+    }
+    any
+}
+
+/// The same for the selected ones. Blender leaves out meshes where nothing is selected.
+pub fn each_selected(mut c: ops.Context, f: (mut Sheet) -> bool) -> bool {
+    each_sheet(mut c) { mut s => s.bm.totvertsel != 0 && f(mut s) }
+}
+
+/// The pins of the map, made when there are none. `BM_uv_map_attr_pin_ensure_named`.
+pub fn Sheet.pins(mut s: Sheet) -> u64 {
+    if s.pin is .Some(k) { return k }
+    let k = s.bm.ldata.boolean.len()
+    s.bm.ldata.boolean.push(bmesh.Column { name: ".pn.${s.bm.ldata.float2[s.uv].name}", data: Vec.filled(s.bm.l.len(), false), order: 0xffff_ffff })
+    s.pin = .Some(k)
+    k
+}
+
+pub fn Sheet.pinned(s: Sheet, l: bmesh.Loop) -> bool { if s.pin is .Some(k) { s.bm.ldata.boolean[k].data[l.at()] } else { false } }
+
+@inline
+pub fn Sheet.at(s: Sheet, l: bmesh.Loop) -> math.Vec2 { s.bm.ldata.float2[s.uv].data[l.at()] }
+@inline
+pub fn Sheet.put(mut s: Sheet, l: bmesh.Loop, uv: math.Vec2) { s.bm.ldata.float2[s.uv].data[l.at()] = uv }
+
+@inline
+pub fn same(a: math.Vec2, b: math.Vec2) -> bool { a.x == b.x && a.y == b.y }
+
+/// Whether two corners at the same vertex have the same UV. `BM_loop_uv_share_vert_check`.
+@inline
+pub fn Sheet.share_vert(s: Sheet, a: bmesh.Loop, b: bmesh.Loop) -> bool { same(s.at(a), s.at(b)) }
+
+/// Whether two corners on the same edge have the same UVs at both ends. `BM_loop_uv_share_edge_check`.
+pub fn Sheet.share_edge(s: Sheet, a: bmesh.Loop, b: bmesh.Loop) -> bool {
+    let (b0, b1) = (s.at(b), s.at(b.next(s.bm)))
+    if a.v(s.bm) != b.v(s.bm) { return same(s.at(a), b1) && same(s.at(a.next(s.bm)), b0) }
+    same(s.at(a), b0) && same(s.at(a.next(s.bm)), b1)
+}
+
+/// `BM_face_uv_calc_center_median`
+pub fn Sheet.center(s: Sheet, f: bmesh.Face) -> math.Vec2 {
+    let sum = math.Vec2.ZERO
+    for l in f.loops(s.bm) { let p = s.at(l); sum = math.Vec2 { x: sum.x + p.x, y: sum.y + p.y } }
+    let k = 1.0f32 / f.len(s.bm).to_f32()
+    math.Vec2 { x: sum.x * k, y: sum.y * k }
+}
+
+/// Twice the area of a face on the map: above zero when its corners go round counterclockwise.
+/// `BM_face_uv_calc_cross`.
+pub fn Sheet.cross(s: Sheet, f: bmesh.Face) -> f32 { cross_poly([s.at(l) for l in f.loops(s.bm)]) }
+
+/// `cross_poly_v2`
+pub fn cross_poly(p: [math.Vec2]) -> f32 {
+    let sum: f32 = 0.0
+    let prev = p[p.len() - 1]
+    for q in p { sum += (prev.x - q.x) * (q.y + prev.y); prev = q }
+    sum
+}
+
+/// The mesh as `uv` reads it.
+pub fn flat(m: core.Mesh) -> uv.Mesh {
+    uv.Mesh { positions: m.positions, edges: m.edges, face_offsets: m.face_offsets, corner_verts: m.corner_verts, corner_edges: m.corner_edges }
+}

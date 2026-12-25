@@ -39,6 +39,7 @@ struct Shading {
     front: bool,
     object: u32,
     material: u32,
+    ray: i32,       // as in `u.ray`
     orco: vec3f,    // generated coordinates
     layer_a: vec4f, // of the mesh, as many as the material asks for
     layer_b: vec4f,
@@ -343,6 +344,66 @@ fn node_object_info(location: ptr<function, vec3f>, color: ptr<function, vec3f>,
     *material = f32(sd.material);
     *random = ob.extra.x;
 }
+// --- Bump and normal maps: gpu_shader_material_bump, _normal_map and _tangent.
+
+// A value as it is a part of a pixel to the right (1) or above (2). Rows go down here.
+fn beside_wide(v: vec3f, way: i32, width: f32) -> vec3f {
+    let x = dpdx(v);
+    let y = -dpdy(v);
+    return v + select(y, x, way == 1) * width;
+}
+fn beside_one(v: f32, way: i32, width: f32) -> f32 {
+    let x = dpdx(v);
+    let y = -dpdy(v);
+    return v + select(y, x, way == 1) * width;
+}
+fn node_same(v: vec3f, out: ptr<function, vec3f>) { *out = v; }
+fn node_bump(strength: f32, distance_in: f32, width: f32, n_in: vec3f, height: f32, right: f32, above: f32, invert: f32, out: ptr<function, vec3f>) {
+    let n = normalize(n_in);
+    let distance = distance_in * select(-invert, invert, sd.front);
+    let x = dpdx(sd.p);
+    let y = -dpdy(sd.p);
+    let rx = cross(y, n);
+    let ry = cross(n, x);
+    let det = dot(x, rx);
+    let slope = (right - height) * rx + (above - height) * ry;
+    *out = normalize(mix(n, normalize(width * abs(det) * n - distance * sign(det) * slope), max(strength, 0.0)));
+}
+fn to_world_normal(v: vec3f) -> vec3f {
+    let ob = objects[sd.object];
+    return ob.normal0.xyz * v.x + ob.normal1.xyz * v.y + ob.normal2.xyz * v.z;
+}
+fn node_normal_map(t_in: vec4f, flip: f32, strength: f32, color: vec3f, out: ptr<function, vec3f>) {
+    if (all(t_in.xyz == vec3f(0.0))) { *out = sd.ni; return; }
+    let ob = objects[sd.object];
+    let side = select(-1.0, 1.0, sd.front);
+    // As long as it was between the corners.
+    let t = normalize(to_world_normal(t_in.xyz)) * length(t_in.xyz) * side;
+    var b = t_in.w * side * cross(sd.ni, t);
+    if (dot(cross(ob.model[0].xyz, ob.model[1].xyz), ob.model[2].xyz) < 0.0) { b = -b; }
+    var c = 2.0 * color - 1.0;
+    c = vec3f(c.x * strength, c.y * flip * strength, mix(1.0, c.z, saturate(strength)));
+    *out = normalize(c.x * t + c.y * b + c.z * sd.ni);
+}
+// space: 1 object, 2 world, 3 and 4 the same as Blender's old renderer baked them.
+fn node_normal_map_other(space: i32, flip: f32, strength: f32, color: vec3f, out: ptr<function, vec3f>) {
+    var c = 2.0 * color - 1.0;
+    if (space > 2) { c = vec3f(2.0, -2.0, -2.0) * color - 1.0; }
+    c.y *= flip;
+    if (space == 1 || space == 3) { c = to_world_normal(c); }
+    *out = normalize(mix(sd.n, c, max(0.0, strength)));
+}
+fn node_tangent_map(t: vec4f, out: ptr<function, vec3f>) { *out = normalize(to_world_normal(t.xyz)); }
+fn node_tangent(axis: i32, out: ptr<function, vec3f>) {
+    let o = sd.orco;
+    var t = vec3f(-0.5 * o.y + 0.25, 0.5 * o.x - 0.25, 0.0);
+    if (axis == 0) { t = vec3f(0.0, -0.5 * o.z + 0.25, 0.5 * o.y - 0.25); }
+    else if (axis == 1) { t = vec3f(-0.5 * o.z + 0.25, 0.0, 0.5 * o.x - 0.25); }
+    t = (objects[sd.object].model * vec4f(t, 0.0)).xyz;
+    *out = cross(sd.n, normalize(cross(t, sd.n)));
+}
+fn node_vertex_color(c: vec4f, color: ptr<function, vec3f>, alpha: ptr<function, f32>) { *color = c.rgb; *alpha = c.a; }
+
 fn to_gray(c: vec3f) -> f32 { return dot(c, vec3f(0.2126390059, 0.7151686788, 0.0721923154)); }
 fn to_average(v: vec3f) -> f32 { return sum3(v) / 3.0; }
 
@@ -516,6 +577,7 @@ fn start(p: vec3f, n: vec3f, front: bool, noise: vec4f) {
     sd.p = p;
     sd.v = incident(p);
     sd.front = front;
+    sd.ray = i32(u.ray.x);
     sd.ni = n;
     sd.n = n;
     let r = fract(noise.x + u.rng.x);

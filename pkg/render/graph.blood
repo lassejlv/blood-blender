@@ -11,16 +11,83 @@ fn socket_value(v: core.Value) -> math.Vec3 {
     trace.v3(number(v), 0.0, 0.0)
 }
 
+priv fn ramp_word(ramp: core.Value, name: str, otherwise: str) -> str {
+    if ramp.field(name) is .Some(.Str(s)) { s.clone() } else { otherwise.clone() }
+}
+
+/// `colorramp_to_array`: a Color Ramp's setting as 257 rows of RGBA.
+priv fn ramp_table(ramp: core.Value) -> Vec<f32> {
+    let band = pixels.comp.ColorBand.new()
+    if ramp.field("elements") is .Some(.List(elements)) {
+        band.stops = []
+        for e in elements {
+            let color: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+            if e.field("color") is .Some(.List(parts)) {
+                for i in 0..std.num.min(parts.len(), 4) { color[i] = (parts[i].as_f64() ?? 0.0).to_f32() }
+            }
+            let position = if e.field("position") is .Some(p) { (p.as_f64() ?? 0.0).to_f32() } else { 0.0 }
+            band.stops.push(pixels.comp.ColorStop { position, color })
+        }
+        band.sort()
+    }
+    band.interpolation = match ramp_word(ramp, "interpolation", "LINEAR") {
+        "EASE" => .Ease, "CONSTANT" => .Constant, "CARDINAL" => .Cardinal, "B_SPLINE" => .BSpline, _ => .Linear,
+    }
+    band.mode = match ramp_word(ramp, "color_mode", "RGB") { "HSV" => .Hsv, "HSL" => .Hsl, _ => .Rgb }
+    band.hue = match ramp_word(ramp, "hue_interpolation", "NEAR") { "FAR" => .Far, "CW" => .Clockwise, "CCW" => .CounterClockwise, _ => .Near }
+    let table: Vec<f32> = Vec.with_capacity(257 * 4)
+    for i in 0u32..257 {
+        let c = band.at(i.to_f32() / 256.0)
+        for j in 0u64..4 { table.push(std.simd.f32x4.lane(c, j)) }
+    }
+    table
+}
+
+/// `curvemapping_color_to_array` and `curvemapping_float_to_array`: 257 rows over the widest range of the curves. The
+/// fourth curve of RGB Curves goes before the other three.
+priv fn add_curves(mut g: shade.Graph, i: u64, setting: core.Value) fails { shade.GraphError } {
+    let refuse = shade.GraphError.BadOption { node: "Curves", option: "mapping", value: "a curve mapping with a curve for each channel" }
+    let given = core.from_value<core.CurveMapping>(setting) catch { _ => fail refuse }
+    let m = compositor.curves(given, false)
+    let count: u64 = match g.nodes[i].kind { .RgbCurve => 4, .VectorCurve => 3, _ => 1 }
+    if m.curves.len() < count { fail refuse }
+    let low = std.f32.MAX
+    let high = -std.f32.MAX
+    for k in 0..count {
+        let points: view Vec<pixels.curve.Point> = m.curves[k].points
+        if points.is_empty() { fail refuse }
+        low = std.num.min(low, points[0].x)
+        high = std.num.max(high, points[points.len() - 1].x)
+    }
+    let table: Vec<f32> = Vec.with_capacity(257 * 3)
+    for k in 0..std.num.min(count, 3) {
+        for step in 0u32..257 {
+            let t = low + step.to_f32() / 256.0 * (high - low)
+            table.push(m.evaluate(k, if count == 4 { m.evaluate(3, t) } else { t }))
+        }
+    }
+    g.nodes[i].table = move table
+    g.option(i, "min_x", "$low")?
+    g.option(i, "max_x", "$high")?
+    g.option(i, "extend", if given.extend is .Horizontal { "HORIZONTAL" } else { "EXTRAPOLATED" })?
+}
+
 /// Adds one node with its values and options, not its links.
 fn add_node(mut g: shade.Graph, node: core.Node) -> u64 fails { shade.GraphError } {
     let i = g.add(node.bl_idname)?
     for socket in node.inputs {
-        if !(socket.default_value is .None) { g.set(i, socket.identifier, socket_value(socket.default_value))? }
+        if socket.enabled && !(socket.default_value is .None) { g.set(i, socket.identifier, socket_value(socket.default_value))? }
     }
     if g.nodes[i].kind is .Rgb | .Value | .InputVector | .InputInt | .InputBool && !node.outputs.is_empty() {
         g.nodes[i].value = socket_value(node.outputs[0].default_value)
     }
     for pair in node.settings.values {
+        if pair.0 == "color_ramp" && g.nodes[i].kind is .ValToRgb {
+            g.nodes[i].table = ramp_table(pair.1)
+            g.option(i, "interpolation", ramp_word(pair.1, "interpolation", "LINEAR"))?
+            continue
+        }
+        if pair.0 == "mapping" && g.nodes[i].kind is .RgbCurve | .VectorCurve | .FloatCurve { add_curves(mut g, i, pair.1)?; continue }
         let v = match pair.1 {
             .Str(text) => text.clone(),
             .Bool(b) => if b { "True" } else { "False" },
@@ -30,6 +97,16 @@ fn add_node(mut g: shade.Graph, node: core.Node) -> u64 fails { shade.GraphError
             _ => continue,
         }
         g.option(i, pair.0, v)?
+    }
+    // A setting that is not there has Blender's default.
+    if g.nodes[i].table.is_empty() {
+        match g.nodes[i].kind {
+            .ValToRgb => { g.nodes[i].table = ramp_table(.None) }
+            .RgbCurve => add_curves(mut g, i, core.read_all(core.CurveMapping.straight(4, 0.0), std.u64.MAX))?,
+            .VectorCurve => add_curves(mut g, i, core.read_all(core.CurveMapping.straight(3, -1.0), std.u64.MAX))?,
+            .FloatCurve => add_curves(mut g, i, core.read_all(core.CurveMapping.straight(1, 0.0), std.u64.MAX))?,
+            _ => {}
+        }
     }
     i
 }
@@ -116,7 +193,10 @@ pub fn Library.compile(lib: Library, move g: shade.Graph, output: u64) -> Materi
         reachable[i] = true
         let node: view shade.GraphNode = g.nodes[i]
         for input in node.inputs { if input.linked { visit.push(input.from) } }
-        if (node.kind is .SubsurfaceScattering || (node.kind is .BsdfPrincipled && scatters(g, i))) && own_normal(g, i) { info.subsurface_bump = true }
+        if node.kind is .SubsurfaceScattering || (node.kind is .BsdfPrincipled && scatters(g, i)) {
+            info.subsurface = true
+            if own_normal(g, i) { info.subsurface_bump = true }
+        }
         if see_through(g, i) { info.transparent_shadow = true }
         if node.kind is .Emission | .Background | .BsdfPrincipled {
             let principled = node.kind is .BsdfPrincipled

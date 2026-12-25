@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender source/blender/render/intern/multires_bake.cc and editors/object/object_bake.cc.
+//
+// What the levels of a Multiresolution modifier add to the level shown in the viewport, as a picture: a normal map,
+// heights, or whole offsets. No light is involved.
+
+namespace render
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum MultiresBakeType { @std.Default(default) Normals, Displacement, VectorDisplacement }
+
+/// One corner of what is painted. All of a piece lie on the grid of one corner of the base mesh.
+@derive(Copy)
+priv struct Pin {
+    grid: math.Vec2 = math.Vec2.ZERO
+    tex: math.Vec2 = math.Vec2.ZERO
+    p: math.Vec3 = math.Vec3.ZERO
+    n: math.Vec3 = math.Vec3.ZERO
+    tangent: math.Vec4 = math.Vec4.ZERO
+}
+
+/// `MeshArrays`
+priv struct Low {
+    m: core.Mesh
+    uv: Vec<math.Vec2>
+    face_normals: Vec<math.Vec3>
+    normals: Vec<math.Vec3>
+    /// Empty when nothing asks for them.
+    tangents: Vec<math.Vec4>
+    sharp: Vec<bool>
+}
+
+priv struct Paint {
+    type: MultiresBakeType
+    space: NormalSpace
+    high: subdiv.Grids
+    picture: pixels.Buffer
+    mask: Vec<bool>
+    heights: Vec<f32>
+    low: f32
+    top: f32
+}
+
+priv fn mix2(a: math.Vec2, b: math.Vec2, c: math.Vec2, w: math.Vec2) -> math.Vec2 { a.scale(w.x).add(b.scale(w.y)).add(c.scale(1.0 - w.x - w.y)) }
+priv fn mix3(a: math.Vec3, b: math.Vec3, c: math.Vec3, w: math.Vec2) -> math.Vec3 { a.scale(w.x).add(b.scale(w.y)).add(c.scale(1.0 - w.x - w.y)) }
+priv fn mid(a: Pin, b: Pin) -> Pin {
+    Pin { tex: a.tex.add(b.tex).scale(0.5), p: a.p.add(b.p).scale(0.5), n: a.n.add(b.n).scale(0.5), tangent: a.tangent.add(b.tangent).scale(0.5) }
+}
+
+priv fn Low.new(m: core.Mesh, tangents: bool) -> Low fails { ops.Error } {
+    let uv = uv_of(m, "")?
+    let face_normals = geom.normals_calc_faces(m.positions, m.face_offsets, m.corner_verts)
+    let normals = geom.normals_calc_verts(m.positions, m.face_offsets, m.corner_verts, face_normals)
+    let sharp = (m.attribute<bool>("sharp_face") ?? []).to_vec()
+    if sharp.is_empty() { sharp = Vec.filled(m.faces_num(), false) }
+    let found: Vec<math.Vec4> = []
+    if tangents {
+        let tris = geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts)
+        let faces = geom.corner_tris_calc_face_indices(m.face_offsets)
+        let map = geom.build_vert_to_face_map(m.face_offsets, m.corner_verts, m.positions.len())
+        let edges = m.attribute<bool>("sharp_edge") ?? []
+        let corners = geom.normals_calc_corners(m.positions, m.face_offsets, m.corner_verts, m.corner_edges, map.span(), face_normals, edges, sharp, [])
+        found = geom.calc_uv_tangents(m.positions, m.face_offsets, m.corner_verts, tris, faces, sharp, normals, face_normals, corners, uv)
+    }
+    Low { m: m.clone(), uv, face_normals, normals, tangents: found, sharp }
+}
+
+priv fn Low.pin(l: Low, corner: u64) -> Pin {
+    let v = l.m.corner_verts[corner].to_u64()
+    Pin { tex: l.uv[corner], p: l.m.positions[v], n: l.normals[v], tangent: if l.tangents.is_empty() { math.Vec4.ZERO } else { l.tangents[corner] } }
+}
+
+/// `Grid::sample`
+priv fn sample_grid(values: [math.Vec3], size: u64, grid: u64, at: math.Vec2) -> math.Vec3 {
+    let last = size - 1
+    let (x, y) = (at.x * last.to_f32(), at.y * last.to_f32())
+    let x0 = std.num.max(x, 0.0).to_u64()
+    let y0 = std.num.max(y, 0.0).to_u64()
+    x0 = std.num.min(x0, last)
+    y0 = std.num.min(y0, last)
+    let x1 = std.num.min(x0 + 1, last)
+    let y1 = std.num.min(y0 + 1, last)
+    let (u, v) = (x - x0.to_f32(), y - y0.to_f32())
+    let from = grid * size * size
+    values[from + y0 * size + x0].scale((1.0 - u) * (1.0 - v)).add(values[from + y0 * size + x1].scale(u * (1.0 - v)))
+        .add(values[from + y1 * size + x1].scale(u * v)).add(values[from + y1 * size + x0].scale((1.0 - u) * v))
+}
+
+/// `v` along the axes of `get_from_tangent_matrix_tbn`; with `swap` the normal comes second.
+priv fn to_tangent(t: [Pin; 3], w: math.Vec2, v: math.Vec3, swap: bool) -> math.Vec3 {
+    let sign = t[0].tangent.w * w.x + t[1].tangent.w * w.y + t[2].tangent.w * (1.0 - w.x - w.y)
+    let x = mix3(t[0].tangent.truncate(), t[1].tangent.truncate(), t[2].tangent.truncate(), w)
+    let z = mix3(t[0].n, t[1].n, t[2].n, w)
+    let y = z.cross(x).scale(if sign < 0.0 { -1.0 } else { 1.0 })
+    let m = math.Mat3 { x_axis: x, y_axis: if swap { z } else { y }, z_axis: if swap { y } else { z } }
+    let inverse = m.try_inverse() ?? math.Mat3.ZERO
+    inverse.x_axis.scale(v.x).add(inverse.y_axis.scale(v.y)).add(inverse.z_axis.scale(v.z))
+}
+
+/// `flush_pixel`
+priv fn Paint.dot(mut b: Paint, t: [Pin; 3], grid: u64, flat: bool, x: i32, y: i32) {
+    let (w, h) = (b.picture.w, b.picture.h)
+    if x < 0 || y < 0 || x.to_u64() >= w || y.to_u64() >= h { return }
+    let i = y.to_u64() * w + x.to_u64()
+    if b.mask[i] { return }
+    b.mask[i] = true
+    let at = trace.v2((x.to_f32() + 0.5) / w.to_f32(), (y.to_f32() + 0.5) / h.to_f32())
+    let inside = geom.resolve_tri_uv_v2(at, t[0].tex, t[1].tex, t[2].tex)
+    let on = mix2(t[0].grid, t[1].grid, t[2].grid, inside)
+    let value = math.Vec3.ZERO
+    if b.type is .Normals {
+        let n = trace.safe_normalize(to_tangent(t, inside, sample_grid(b.high.normals, b.high.size, grid, on), false))
+        value = n.scale(0.5).add(trace.v3(0.5, 0.5, 0.5))
+    } else {
+        value = sample_grid(b.high.positions, b.high.size, grid, on).sub(mix3(t[0].p, t[1].p, t[2].p, inside))
+        if b.type is .Displacement {
+            let n = if flat { t[0].n } else { trace.safe_normalize(mix3(t[0].n, t[1].n, t[2].n, inside)) }
+            let height = n.dot(value)
+            b.low = std.num.min(b.low, height)
+            b.top = std.num.max(b.top, height)
+            b.heights[i] = height
+            value = trace.v3(height, height, height)
+        } else if b.space is .Tangent { value = to_tangent(t, inside, value, true) }
+    }
+    b.picture.data[4 * i] = value.x
+    b.picture.data[4 * i + 1] = value.y
+    b.picture.data[4 * i + 2] = value.z
+    b.picture.data[4 * i + 3] = 1.0
+}
+
+/// `rasterize_half`
+priv fn Paint.half(mut b: Paint, t: [Pin; 3], grid: u64, flat: bool, s0: math.Vec2, s1: math.Vec2, l0: math.Vec2, l1: math.Vec2, from: i32, to: i32, turned: bool) {
+    let (w, h) = (b.picture.w.to_i32(), b.picture.h.to_i32())
+    if to <= 0 || from >= h { return }
+    let short = (s1.y - s0.y).abs() > 1.1920929e-7
+    let long = (l1.y - l0.y).abs() > 1.1920929e-7
+    for y in std.num.max(from, 0)..std.num.min(to, h) {
+        let left = if short { s0.x + (s1.x - s0.x) * (y.to_f32() - s0.y) / (s1.y - s0.y) } else { s0.x }
+        let right = if long { l0.x + (l1.x - l0.x) * (y.to_f32() - l0.y) / (l1.y - l0.y) } else { l0.x }
+        if turned { let other = left; left = right; right = other }
+        for x in std.num.max(left.ceil().to_i32(), 0)..std.num.min(right.ceil().to_i32(), w) { b.dot(t, grid, flat, x, y) }
+    }
+}
+
+/// `rasterize_triangle`
+priv fn Paint.triangle(mut b: Paint, t: [Pin; 3], grid: u64, flat: bool) {
+    let size = trace.v2(b.picture.w.to_f32(), b.picture.h.to_f32())
+    let place = [trace.v2(t[0].tex.x * size.x - 0.5, t[0].tex.y * size.y - 0.5), trace.v2(t[1].tex.x * size.x - 0.5, t[1].tex.y * size.y - 0.5),
+        trace.v2(t[2].tex.x * size.x - 0.5, t[2].tex.y * size.y - 0.5)]
+    let (low, mid, high) = (place[0], place[1], place[2])
+    if low == mid || low == high || mid == high { return }
+    if low.y > mid.y && low.y > high.y { let x = high; high = low; low = x } else if mid.y > high.y { let x = high; high = mid; mid = x }
+    if low.y > mid.y { let x = low; low = mid; mid = x }
+    let turned = (mid.x - high.x) * (high.y - low.y) - (mid.y - high.y) * (high.x - low.x) > 0.0
+    let (bottom, middle, top) = (low.y.ceil().to_i32(), mid.y.ceil().to_i32(), high.y.ceil().to_i32())
+    b.half(t, grid, flat, low, mid, low, high, bottom, middle, turned)
+    b.half(t, grid, flat, mid, high, low, high, middle, top, turned)
+}
+
+priv fn Paint.quad(mut b: Paint, q: [Pin; 4], grid: u64, flat: bool) {
+    b.triangle([q[0], q[1], q[2]], grid, flat)
+    b.triangle([q[2], q[3], q[0]], grid, flat)
+}
+
+/// `rasterize_base_face`
+priv fn Paint.base_face(mut b: Paint, l: Low, f: u64) {
+    let from = l.m.face_offsets[f].to_u64()
+    let n = l.m.face_offsets[f + 1].to_u64() - from
+    let center = Pin {}
+    for c in from..from + n {
+        let q = l.pin(c)
+        center.tex = center.tex.add(q.tex)
+        center.p = center.p.add(q.p)
+        center.n = center.n.add(q.n)
+        center.tangent = center.tangent.add(q.tangent)
+    }
+    let k = 1.0 / n.to_f32()
+    center = Pin { tex: center.tex.scale(k), p: center.p.scale(k), n: center.n.scale(k), tangent: center.tangent.scale(k) }
+    for i in 0..n {
+        let here = l.pin(from + i)
+        let q = [center, mid(here, l.pin(from + (i + 1) % n)), here, mid(l.pin(from + (i + n - 1) % n), here)]
+        q[1].grid = trace.v2(1.0, 0.0)
+        q[2].grid = trace.v2(1.0, 1.0)
+        q[3].grid = trace.v2(0.0, 1.0)
+        if l.sharp[f] { for j in 0u64..4 { q[j].n = l.face_normals[f] } }
+        b.quad(q, from + i, l.sharp[f])
+    }
+}
+
+/// Where the corner of a subdivided face lies on the grids of the base mesh.
+@derive(Copy)
+priv struct OnGrid { grid: u64, at: math.Vec2 }
+
+/// `get_subdivided_corner_grid_coords`
+priv fn corners_on_grids(base: core.Mesh, level: u64) -> Vec<OnGrid> {
+    let surface = modifiers.subsurf_surface(base, [])
+    let t = subdiv.MeshTopology.new(surface, level)
+    let last = (subdiv.grid_size(level) - 1).to_f32()
+    let out: Vec<OnGrid> = Vec.with_capacity(t.corner_verts.len())
+    for f in 0..base.faces_num() {
+        let from = base.face_offsets[f].to_u64()
+        for q in t.face_faces[f].to_u64()..t.face_faces[f + 1].to_u64() {
+            let cell = t.grid_cell(surface, f, q)
+            for k in 0u64..4 { out.push(OnGrid { grid: from + cell.corner, at: trace.v2(cell.x[k].to_f32() / last, cell.y[k].to_f32() / last) }) }
+        }
+    }
+    out
+}
+
+/// `get_highres_mesh_loop_grid_coords`: the same for faces that came from the quads of a level above the base.
+priv fn corners_within(middle: core.Mesh, of: [OnGrid], level: u64) -> Vec<OnGrid> {
+    let surface = modifiers.subsurf_surface(middle, [])
+    let t = subdiv.MeshTopology.new(surface, level)
+    let h = subdiv.grid_size(level) - 1
+    let out: Vec<OnGrid> = Vec.with_capacity(t.corner_verts.len())
+    for f in 0..middle.faces_num() {
+        let from = middle.face_offsets[f].to_u64()
+        for q in t.face_faces[f].to_u64()..t.face_faces[f + 1].to_u64() {
+            let cell = t.grid_cell(surface, f, q)
+            for k in 0u64..4 {
+                let (_, px, py) = subdiv.grid_to_ptex(4, cell.corner, h, cell.x[k], cell.y[k])
+                let (u, v) = (px.to_f32() / (2 * h).to_f32(), py.to_f32() / (2 * h).to_f32())
+                let at = of[from].at.scale((1.0 - u) * (1.0 - v)).add(of[from + 1].at.scale(u * (1.0 - v)))
+                    .add(of[from + 2].at.scale(u * v)).add(of[from + 3].at.scale((1.0 - u) * v))
+                out.push(OnGrid { grid: of[from].grid, at })
+            }
+        }
+    }
+    out
+}
+
+/// `create_bake_level_mesh`
+priv fn level_mesh(c: ops.Context, object: core.Ptr, m: core.Mesh, by: modifiers.Multires) -> core.Mesh fails { ops.Error } {
+    let out = m.clone()
+    let at = core.ModifierContext { doc: c.doc, graph: c.graph, types: c.types, object }
+    core.ModifierKind.modify(by, at, mut out) catch { e => fail .Failed("${e.why}") }
+    out
+}
+
+/// `create_highres_mesh`
+priv fn finer(c: ops.Context, object: core.Ptr, m: core.Mesh, by: modifiers.Subsurf) -> core.Mesh fails { ops.Error } {
+    let out = m.clone()
+    let at = core.ModifierContext { doc: c.doc, graph: c.graph, types: c.types, object }
+    core.ModifierKind.modify(by, at, mut out) catch { e => fail .Failed("${e.why}") }
+    out
+}
+
+/// `RE_multires_bake_images` for the selected objects, all onto one picture.
+fn bake_multires(mut c: ops.Context, p: Bake, move under: Option<pixels.Buffer>) -> pixels.Buffer fails { ops.Error } {
+    c.update()
+    let (w, h) = (p.width.to_u64(), p.height.to_u64())
+    let clear: [f32; 4] = match p.multires_type { .Normals => [0.5, 0.5, 1.0, 0.0], .Displacement => [0.5, 0.5, 0.5, 0.0], .VectorDisplacement => [0.0, 0.0, 0.0, 0.0] }
+    let picture = under ?? pixels.Buffer { w, h, channels: 4, data: [clear[i % 4] for i in 0..w * h * 4] }
+    let baked: u32 = 0
+    for id in c.doc.selected() {
+        let o: view core.Object = c.doc.main.objects.at(id)
+        let .Some(base) = c.doc.main.meshes.get(o.data) else { fail .Failed("\"${c.doc.main.objects.name(id)}\" is no mesh") }
+        let .Some(at) = o.modifiers.find_index({ m => m.type == "MULTIRES" && m.show_viewport }) else { fail .Failed("\"${c.doc.main.objects.name(id)}\" has no Multiresolution modifier") }
+        for i in at + 1..o.modifiers.len() { if o.modifiers[i].show_viewport { fail .Failed("Multiresolution must be the last modifier") } }
+        let settings = o.modifiers[at].settings.open<modifiers.Multires>() catch { e => fail .Failed("$e") }
+        let (shown, total) = (settings.current_level(o.mode), settings.total_levels)
+        if total < 1 { fail .Failed("Multiresolution has no levels to bake") }
+        let surface = modifiers.subsurf_surface(base, [])
+        let d = modifiers.multires_displacement(c.doc, o.data, base, total) catch { e => fail .Failed("${e.why}") }
+        let s = modifiers.multires_subdiv(base, settings)?
+        let b = Paint {
+            type: p.multires_type, space: p.displacement_space, high: s.displaced_grids(surface, total.to_u64(), d, subdiv.GridSeams.new(surface)),
+            picture, mask: Vec.filled(w * h, false), heights: Vec.filled(w * h, 0.0), low: trace.FLT_MAX, top: -trace.FLT_MAX,
+        }
+        let middle: core.Mesh = base.to_owned()
+        if shown > 0 {
+            middle = level_mesh(c, id, base, settings)?
+        }
+        let tangents = p.multires_type is .Normals || (p.multires_type is .VectorDisplacement && p.displacement_space is .Tangent)
+        let on: Vec<OnGrid> = if shown > 0 { corners_on_grids(base, shown.to_u64()) } else { [] }
+        if !(p.multires_type is .Normals) && !p.use_lores_mesh && shown != total {
+            let more = total - shown
+            let by = modifiers.Subsurf { levels: more, quality: settings.quality, use_limit_surface: true, use_creases: settings.use_creases, uv_smooth: settings.uv_smooth, boundary_smooth: settings.boundary_smooth }
+            on = if shown == 0 { corners_on_grids(base, total.to_u64()) } else { corners_within(middle, on, more.to_u64()) }
+            middle = finer(c, id, middle, by)?
+        }
+        let l = Low.new(middle, tangents)?
+        for f in 0..l.m.faces_num() {
+            if on.is_empty() { b.base_face(l, f); continue }
+            let q: [Pin; 4] = [Pin {}; 4]
+            for k in 0u64..4 {
+                q[k] = l.pin(4 * f + k)
+                q[k].grid = on[4 * f + k].at
+                if l.sharp[f] { q[k].n = l.face_normals[f] }
+            }
+            b.quad(q, on[4 * f].grid, l.sharp[f])
+        }
+        if p.multires_type is .Displacement { b.normalize() }
+        if p.margin > 0 {
+            let mask = b.mask.clone()
+            if p.margin_type is .Extend || p.multires_type is .Normals { extend_margin(mut b.picture, mut mask, p.margin) }
+            else { adjacent_margin(mut b.picture, mut mask, p.margin, l.m, l.uv) }
+        }
+        picture = move b.picture
+        baked += 1
+    }
+    if baked == 0 { fail .Failed("Select the objects to bake") }
+    move picture
+}
+
+/// `bake_ibuf_normalize_displacement`: heights from 0 to 1, with no height in the middle.
+priv fn Paint.normalize(mut b: Paint) {
+    let most = std.num.max(b.low.abs(), b.top.abs())
+    if most <= 0.00001 {
+        for i in 0..b.picture.data.len() { b.picture.data[i] = if i % 4 == 3 { 1.0 } else { 0.5 } }
+        return
+    }
+    for i in 0..b.mask.len() {
+        if !b.mask[i] { continue }
+        let x = (b.heights[i] + most) / (most * 2.0)
+        for k in 0u64..3 { b.picture.data[4 * i + k] = x }
+    }
+}

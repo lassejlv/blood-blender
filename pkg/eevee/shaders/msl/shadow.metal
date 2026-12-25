@@ -33,6 +33,7 @@ struct Uniforms {
     metal::float4 world;
     metal::float4 shadow;
     metal::float4 filter;
+    metal::float4 ray;
     type_2 sh;
 };
 struct Object {
