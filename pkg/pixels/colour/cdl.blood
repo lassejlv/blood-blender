@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND BSD-3-Clause
+// The colour decision list: slope, offset, power and saturation.
+// Ported from OpenColorIO 2.5.0: src/OpenColorIO/ops/cdl/CDLOpData.cpp, CDLOpCPU.cpp (the SSE
+// renderers with fast power). Copyright Contributors to the OpenColorIO Project.
+
+namespace pixels.colour
+
+@derive(Copy)
+pub struct Cdl { slope: [f64; 3], offset: [f64; 3], power: [f64; 3], saturation: f64, clamp: bool, inverse: bool }
+
+pub fn Cdl.new() -> Cdl {
+    Cdl { slope: [1.0; 3], offset: [0.0; 3], power: [1.0; 3], saturation: 1.0, clamp: false, inverse: false }
+}
+
+pub fn Cdl.validate(c: Cdl) fails { Error } {
+    for i in 0u64..3 {
+        if !(c.slope[i] >= 0.0) { fail .BadParameter("a CDL slope below 0") }
+        if !(c.power[i] > 0.0) { fail .BadParameter("a CDL power of 0 or less") }
+    }
+    if !(c.saturation >= 0.0) { fail .BadParameter("a CDL saturation below 0") }
+}
+
+priv fn all3(a: [f64; 3], v: f64) -> bool { a[0] == v && a[1] == v && a[2] == v }
+
+pub fn Cdl.is_identity(c: Cdl) -> bool {
+    all3(c.slope, 1.0) && all3(c.offset, 0.0) && all3(c.power, 1.0) && c.saturation == 1.0
+}
+
+pub fn Cdl.is_inverse(a: Cdl, b: Cdl) -> bool {
+    a.clamp == b.clamp && a.inverse != b.inverse && same3(a.slope, b.slope) && same3(a.offset, b.offset)
+        && same3(a.power, b.power) && a.saturation == b.saturation
+}
+
+const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722]
+
+/// The same in matrices and ranges, when there is no power.
+pub fn Cdl.simpler(c: Cdl) -> Vec<Op> fails { Error } {
+    if !all3(c.power, 1.0) || c.is_identity() { return [] }
+    let m = Matrix.identity()
+    for i in 0u64..3 { m.m[i * 5] = c.slope[i]; m.o[i] = c.offset[i] }
+    let out: Vec<Op> = [.Matrix(if c.inverse { m.inverse()? } else { m })]
+    if c.saturation != 1.0 {
+        if c.clamp { out.push(.Range(Range.unit())) }
+        let s = saturation(c.saturation, LUMA)
+        out.push(.Matrix(if c.inverse { s.inverse()? } else { s }))
+    }
+    if c.clamp { out.push(.Range(Range.unit())) }
+    if c.inverse { out.reverse() }
+    out
+}
+
+@derive(Copy)
+struct CdlStep { slope: [f32; 3], offset: [f32; 3], power: [f32; 3], saturation: f32, clamp: bool, inverse: bool }
+
+priv fn reciprocal(x: f32) -> f32 { 1.0 / (if x < 1.0e-2 { 1.0e-2 } else { x }) }
+
+priv fn cdl_step(c: Cdl) -> CdlStep {
+    let s = CdlStep { slope: [1.0; 3], offset: [0.0; 3], power: [1.0; 3], saturation: 1.0, clamp: c.clamp, inverse: c.inverse }
+    for i in 0u64..3 {
+        s.slope[i] = c.slope[i].to_f32()
+        s.offset[i] = c.offset[i].to_f32()
+        s.power[i] = c.power[i].to_f32()
+        if c.inverse {
+            s.slope[i] = reciprocal(s.slope[i])
+            s.offset[i] = -s.offset[i]
+            s.power[i] = reciprocal(s.power[i])
+        }
+    }
+    s.saturation = c.saturation.to_f32()
+    if c.inverse { s.saturation = reciprocal(s.saturation) }
+    s
+}
+
+@inline(always)
+priv fn unit_clamp(mut c: [f32; 256]) { for i in 0..TILE { c[i] = min_ps(max_ps(c[i], 0.0), 1.0) } }
+
+/// With clamping a power of the clamped value; without it negative values stay as they are.
+@inline(never)
+priv fn cdl_power(mut c: [f32; 256], power: f32, clamp: bool) {
+    if clamp {
+        for i in 0..TILE { c[i] = fast_pow(min_ps(max_ps(c[i], 0.0), 1.0), power) }
+    } else {
+        for i in 0..TILE {
+            let x = c[i]
+            let p = fast_pow(x, power)
+            c[i] = if x < 0.0 { x } else { p }
+        }
+    }
+}
+
+@inline(never)
+priv fn saturate(mut t: Tile, s: f32) {
+    for i in 0..TILE {
+        let r = t.r[i]
+        let g = t.g[i]
+        let b = t.b[i]
+        let luma = (r * 0.2126 + g * 0.7152) + b * 0.0722
+        t.r[i] = luma + s * (r - luma)
+        t.g[i] = luma + s * (g - luma)
+        t.b[i] = luma + s * (b - luma)
+    }
+}
+
+@inline(always)
+priv fn offset_scale_channel(mut c: [f32; 256], o: f32, k: f32) { for i in 0..TILE { c[i] = (c[i] + o) * k } }
+
+priv fn run_cdl(s: CdlStep, mut t: Tile) {
+    if !s.inverse {
+        scale_offset_channel(mut t.r, s.slope[0], s.offset[0])
+        scale_offset_channel(mut t.g, s.slope[1], s.offset[1])
+        scale_offset_channel(mut t.b, s.slope[2], s.offset[2])
+        cdl_power(mut t.r, s.power[0], s.clamp)
+        cdl_power(mut t.g, s.power[1], s.clamp)
+        cdl_power(mut t.b, s.power[2], s.clamp)
+        saturate(mut t, s.saturation)
+    } else {
+        if s.clamp { unit_clamp(mut t.r); unit_clamp(mut t.g); unit_clamp(mut t.b) }
+        saturate(mut t, s.saturation)
+        cdl_power(mut t.r, s.power[0], s.clamp)
+        cdl_power(mut t.g, s.power[1], s.clamp)
+        cdl_power(mut t.b, s.power[2], s.clamp)
+        offset_scale_channel(mut t.r, s.offset[0], s.slope[0])
+        offset_scale_channel(mut t.g, s.offset[1], s.slope[1])
+        offset_scale_channel(mut t.b, s.offset[2], s.slope[2])
+    }
+    if s.clamp { unit_clamp(mut t.r); unit_clamp(mut t.g); unit_clamp(mut t.b) }
+}
