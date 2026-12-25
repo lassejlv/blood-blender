@@ -24,6 +24,8 @@ TYPES = [("Object", "Object", "Object"), ("Light", "Light AreaLight SpotLight Su
          ("GreasePencilData", "GreasePencil", "GreasePencil"), ("GreasePencilDataLayer", "GreasePencilLayer", "GreasePencilLayer"), ("GreasePencilMaterial", "MaterialGPencilStyle", "MaterialGPencilStyle")]
 NODE = ("hide", "lock", "select", "use_onion_skinning", "use_masks", "channel_color")
 SKIP = {("Material", "node_tree"), ("World", "node_tree"), ("Light", "node_tree"), ("Object", "modifiers"), ("Object", "material_slots"), ("Mesh", "attributes"), ("Mesh", "materials"), ("Curve", "splines"), ("Curve", "materials"), ("Curve", "text"), ("Curve", "kind"), ("TextSettings", "body"), ("Modifier", "type"), ("Object", "mode"), ("Material", "is_grease_pencil"),
+        # What a simulation found out, not settings.
+        ("CLOTH", "hair_grid_min"), ("CLOTH", "hair_grid_max"), ("CLOTH", "hair_grid_resolution"), ("OCEAN", "is_cached"),
         # Layers and groups share these; they are in a table of their own.
         *(("GreasePencilDataLayer", id) for id in NODE)}
 
