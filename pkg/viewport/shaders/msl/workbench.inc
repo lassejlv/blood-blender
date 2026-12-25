@@ -19,6 +19,8 @@ struct _mslBufferSizes {
     uint size5;
     uint size6;
     uint size9;
+    uint size10;
+    uint size11;
 };
 
 struct type_2 {
@@ -70,6 +72,8 @@ typedef float type_13[1];
 typedef metal::uint4 type_14[1];
 typedef metal::float4 type_15[1];
 typedef metal::uint2 type_17[1];
+typedef uint type_20[1];
+typedef metal::float2 type_21[1];
 struct V {
     metal::float4 pos;
     metal::float3 normal;
@@ -79,6 +83,8 @@ struct V {
     uint mirrored;
     char _pad6[12];
     metal::float3 world_pos;
+    metal::float2 uv;
+    metal::uint2 picture;
 };
 struct GBuffer {
     metal::float4 material;
@@ -290,8 +296,8 @@ metal::float2 normal_encode(
     metal::float3 n_in
 ) {
     metal::float3 n_6 = metal::normalize(front ? n_in : -(n_in));
-    float p_3 = metal::sqrt((n_6.z * 8.0) + 8.0);
-    return metal::clamp((n_6.xy / metal::float2(p_3)) + metal::float2(0.5), metal::float2(0.0), metal::float2(1.0));
+    float p_4 = metal::sqrt((n_6.z * 8.0) + 8.0);
+    return metal::clamp((n_6.xy / metal::float2(p_4)) + metal::float2(0.5), metal::float2(0.0), metal::float2(1.0));
 }
 
 int naga_f2i32(float value) {
@@ -305,17 +311,63 @@ float pair_encode(
     return static_cast<float>(naga_f2i32(a * 31.0) | (naga_f2i32(b * 7.0) << 5u));
 }
 
-bool faces_us(
+metal::int2 naga_mod(metal::int2 lhs, metal::int2 rhs) {
+    metal::int2 divisor = metal::select(rhs, 1, (lhs == (-2147483647 - 1) & rhs == -1) | (rhs == 0));
+    return lhs - (lhs / divisor) * divisor;
+}
+
+metal::float4 picture_texel(
+    metal::uint2 p_3,
+    metal::int2 size,
+    metal::int2 at,
+    device type_20 const& texels,
+    constant _mslBufferSizes& _buffer_sizes
+) {
+    metal::int2 t = naga_mod(as_type<metal::int2>(as_type<metal::uint2>(naga_mod(at, size)) + as_type<metal::uint2>(size)), size);
+    uint _e14 = p_3.x + static_cast<uint>(as_type<int>(as_type<uint>(as_type<int>(as_type<uint>(t.y) * as_type<uint>(size.x))) + as_type<uint>(t.x)));
+    uint _e16 = uint(_e14) < 1 + (_buffer_sizes.size10 - 0 - 4) / 4 ? texels[_e14] : DefaultConstructible();
+    metal::float4 c_2 = metal::unpack_unorm4x8_to_float(_e16);
+    return metal::float4(metal::select(metal::pow((c_2.xyz + metal::float3(0.055)) / metal::float3(1.055), metal::float3(2.4)), c_2.xyz / metal::float3(12.92), c_2.xyz < metal::float3(0.04045)), c_2.w);
+}
+
+metal::int2 naga_f2i32(metal::float2 value) {
+    return static_cast<metal::int2>(metal::clamp(value, -2147483600.0, 2147483500.0));
+}
+
+metal::float3 surface_color(
     V v_5,
+    device type_20 const& texels,
+    constant _mslBufferSizes& _buffer_sizes
+) {
+    if (v_5.picture.y == 0u) {
+        return v_5.color;
+    }
+    metal::int2 size_1 = metal::int2(static_cast<int>(v_5.picture.y & 65535u), static_cast<int>(v_5.picture.y >> 16u));
+    metal::float2 at_1 = (metal::fract(v_5.uv) * static_cast<metal::float2>(size_1)) - metal::float2(0.5);
+    metal::int2 low = naga_f2i32(metal::floor(at_1));
+    metal::float2 f = at_1 - metal::floor(at_1);
+    metal::float4 _e29 = picture_texel(v_5.picture, size_1, low, texels, _buffer_sizes);
+    metal::float4 _e35 = picture_texel(v_5.picture, size_1, as_type<metal::int2>(as_type<metal::uint2>(low) + as_type<metal::uint2>(metal::int2(1, 0))), texels, _buffer_sizes);
+    metal::float4 _e43 = picture_texel(v_5.picture, size_1, as_type<metal::int2>(as_type<metal::uint2>(low) + as_type<metal::uint2>(metal::int2(0, 1))), texels, _buffer_sizes);
+    metal::float4 _e49 = picture_texel(v_5.picture, size_1, as_type<metal::int2>(as_type<metal::uint2>(low) + as_type<metal::uint2>(metal::int2(1, 1))), texels, _buffer_sizes);
+    metal::float4 c_3 = metal::mix(metal::mix(_e29, _e35, f.x), metal::mix(_e43, _e49, f.x), f.y);
+    if (c_3.w < 0.1) {
+        metal::discard_fragment();
+    }
+    return c_3.xyz;
+}
+
+bool faces_us(
+    V v_6,
     bool front_1
 ) {
-    return front_1 == (v_5.mirrored == 0u);
+    return front_1 == (v_6.mirrored == 0u);
 }
 
 metal::float4 fast_rcp(
-    metal::float4 v_6
+    metal::float4 v_7
 ) {
-    return as_type<metal::float4>(as_type<metal::int4>(as_type<metal::uint4>(metal::int4(2129606411)) - as_type<metal::uint4>(as_type<metal::int4>(v_6))));
+    return as_type<metal::float4>(as_type<metal::int4>(as_type<metal::uint4>(metal::int4(2129606411)) - as_type<metal::uint4>(as_type<metal::int4>(v_7))));
 }
 
 metal::float4 wrapped_lighting(
@@ -535,8 +587,8 @@ metal::float3 incident(
         return metal::float3(0.0, 0.0, 1.0);
     }
     metal::float4x4 _e9 = view.wininv;
-    metal::float4 p_4 = _e9 * metal::float4((uv_1 * 2.0) - metal::float2(1.0), 0.0, 1.0);
-    return metal::normalize(-(p_4.xyz) / metal::float3(p_4.w));
+    metal::float4 p_5 = _e9 * metal::float4((uv_1 * 2.0) - metal::float2(1.0), 0.0, 1.0);
+    return metal::normalize(-(p_5.xyz) / metal::float3(p_5.w));
 }
 
 metal::float3 shade(
@@ -594,12 +646,8 @@ metal::float3 normal_decode(
     metal::float2 e
 ) {
     metal::float2 f2_ = (e * 4.0) - metal::float2(2.0);
-    float f = metal::dot(f2_, f2_);
-    return metal::float3(f2_ * metal::sqrt(1.0 - (f / 4.0)), 1.0 - (f / 2.0));
-}
-
-metal::int2 naga_f2i32(metal::float2 value) {
-    return static_cast<metal::int2>(metal::clamp(value, -2147483600.0, 2147483500.0));
+    float f_1 = metal::dot(f2_, f2_);
+    return metal::float3(f2_ * metal::sqrt(1.0 - (f_1 / 4.0)), 1.0 - (f_1 / 2.0));
 }
 
 metal::int2 texel(
@@ -607,9 +655,9 @@ metal::int2 texel(
     constant View& view
 ) {
     metal::float4 _e8 = view.size;
-    metal::int2 p_5 = naga_f2i32(metal::floor(metal::float2(uv_2.x, 1.0 - uv_2.y) * _e8.xy));
+    metal::int2 p_6 = naga_f2i32(metal::floor(metal::float2(uv_2.x, 1.0 - uv_2.y) * _e8.xy));
     metal::float4 _e17 = view.size;
-    return metal::clamp(p_5, metal::int2(0), as_type<metal::int2>(as_type<metal::uint2>(naga_f2i32(_e17.xy)) - as_type<metal::uint2>(metal::int2(1))));
+    return metal::clamp(p_6, metal::int2(0), as_type<metal::int2>(as_type<metal::uint2>(naga_f2i32(_e17.xy)) - as_type<metal::uint2>(metal::int2(1))));
 }
 
 metal::float3 screen_to_view(
@@ -618,8 +666,8 @@ metal::float3 screen_to_view(
     constant View& view
 ) {
     metal::float4x4 _e4 = view.wininv;
-    metal::float4 p_6 = _e4 * metal::float4((metal::float3(uv_3, z_1) * 2.0) - metal::float3(1.0), 1.0);
-    return p_6.xyz / metal::float3(p_6.w);
+    metal::float4 p_7 = _e4 * metal::float4((metal::float3(uv_3, z_1) * 2.0) - metal::float3(1.0), 1.0);
+    return p_7.xyz / metal::float3(p_7.w);
 }
 
 uint naga_f2u32(float value) {
@@ -647,8 +695,8 @@ metal::float2 cavity(
     }
     metal::float3 _e7 = screen_to_view(uv_4, depth, view);
     metal::float4 _e10 = view.size;
-    metal::int2 at = naga_f2i32(metal::floor(uv_4 * _e10.xy)) & metal::int2(63);
-    metal::float4 _e20 = (uint(0) < jitter_tx.get_num_mip_levels() && metal::all(metal::uint2(at) < metal::uint2(jitter_tx.get_width(0), jitter_tx.get_height(0))) ? jitter_tx.read(metal::uint2(at), 0): DefaultConstructible());
+    metal::int2 at_2 = naga_f2i32(metal::floor(uv_4 * _e10.xy)) & metal::int2(63);
+    metal::float4 _e20 = (uint(0) < jitter_tx.get_num_mip_levels() && metal::all(metal::uint2(at_2) < metal::uint2(jitter_tx.get_width(0), jitter_tx.get_height(0))) ? jitter_tx.read(metal::uint2(at_2), 0): DefaultConstructible());
     metal::float3 noise = _e20.xyz;
     float distance = world_1.cavity_factor.z;
     float _e30 = view.winmat[2].w;
@@ -703,17 +751,17 @@ metal::float2 cavity(
             metal::float3 _e115 = sp;
             metal::float3 dir = _e115 - _e7;
             float len_1 = metal::length(dir);
-            float f_1 = metal::dot(dir, normal);
+            float f_2 = metal::dot(dir, normal);
             float bias = (0.05 * len_1) + 0.0001;
             float _e127 = world_1.cavity.w;
             float attenuation = 1.0 / (len_1 * (1.0 + ((len_1 * len_1) * _e127)));
-            if (f_1 > -(bias)) {
+            if (f_2 > -(bias)) {
                 float _e136 = closed;
-                closed = _e136 + (f_1 * attenuation);
+                closed = _e136 + (f_2 * attenuation);
             }
-            if (-(f_1) > bias) {
+            if (-(f_2) > bias) {
                 float _e141 = edges;
-                edges = _e141 - (f_1 * attenuation);
+                edges = _e141 - (f_2 * attenuation);
             }
         }
     }
@@ -822,6 +870,8 @@ struct vsOutput {
     uint id [[user(loc3), flat]];
     uint mirrored [[user(loc4), flat]];
     metal::float3 world_pos [[user(loc5), center_perspective]];
+    metal::float2 uv [[user(loc6), center_perspective]];
+    metal::uint2 picture [[user(loc7), flat]];
 };
 vertex vsOutput vs(
   uint i [[vertex_id]]
@@ -833,50 +883,56 @@ vertex vsOutput vs(
 , device type_14 const& corners [[buffer(4)]]
 , device type_15 const& materials [[buffer(5)]]
 , device type_17 const& colors [[buffer(6)]]
+, device type_21 const& uvs [[buffer(15)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
     V out = {};
     bool local = {};
     Object ob_2 = uint(o) < 1 + (_buffer_sizes.size2 - 0 - 160) / 160 ? objects[o] : DefaultConstructible();
-    metal::uint4 c_2 = uint(i) < 1 + (_buffer_sizes.size4 - 0 - 16) / 16 ? corners[i] : DefaultConstructible();
-    metal::float3 _e12 = position(c_2.x, positions, _buffer_sizes);
+    metal::uint4 c_4 = uint(i) < 1 + (_buffer_sizes.size4 - 0 - 16) / 16 ? corners[i] : DefaultConstructible();
+    metal::float3 _e12 = position(c_4.x, positions, _buffer_sizes);
     out.world_pos = (ob_2.model * metal::float4(_e12, 1.0)).xyz;
     metal::float4x4 _e20 = view.winmat;
     metal::float4x4 _e23 = view.viewmat;
     metal::float3 _e25 = out.world_pos;
     metal::float4 _e30 = clip(_e20 * (_e23 * metal::float4(_e25, 1.0)));
     out.pos = _e30;
-    metal::float3 _e33 = unpack_normal(c_2.y);
+    metal::float3 _e33 = unpack_normal(c_4.y);
     metal::float3 _e34 = normal_to_world(ob_2, _e33);
     metal::float3 _e35 = world_to_view_dir(_e34, view);
     out.normal = metal::normalize(_e35);
-    uint _e46 = ob_2.info.z + metal::min(c_2.z, ob_2.info.w - 1u);
+    uint _e46 = ob_2.info.z + metal::min(c_4.z, ob_2.info.w - 1u);
     metal::float4 m = uint(_e46) < 1 + (_buffer_sizes.size5 - 0 - 16) / 16 ? materials[_e46] : DefaultConstructible();
     out.color = m.xyz;
     if (m.x == -1.0) {
         metal::uint2 k_5 = uint(i) < 1 + (_buffer_sizes.size6 - 0 - 8) / 8 ? colors[i] : DefaultConstructible();
         out.color = metal::float3(float2(as_type<half2>(k_5.x)), float2(as_type<half2>(k_5.y)).x);
     }
+    if (m.x == -2.0) {
+        out.picture = as_type<metal::uint2>(m.yz);
+        metal::float2 _e73 = uint(i) < 1 + (_buffer_sizes.size11 - 0 - 8) / 8 ? uvs[i] : DefaultConstructible();
+        out.uv = _e73;
+    }
     uint bits = as_type<uint>(m.w);
     out.surface = static_cast<metal::float3>(metal::uint3((bits >> 16u) & 255u, (bits >> 8u) & 255u, bits & 255u)) / metal::float3(255.0);
     out.id = ob_2.info.y;
     out.mirrored = ob_2.info.x & OB_MIRRORED;
-    float _e93 = world_1.curvature.z;
-    if (_e93 != 0.0) {
-        float _e100 = out.surface[0];
-        float _e106 = world_1.curvature.z;
-        local = (_e100 == 1.0) != (_e106 == 1.0);
+    float _e103 = world_1.curvature.z;
+    if (_e103 != 0.0) {
+        float _e110 = out.surface[0];
+        float _e116 = world_1.curvature.z;
+        local = (_e110 == 1.0) != (_e116 == 1.0);
     } else {
         local = false;
     }
-    bool _e111 = local;
-    if (_e111) {
-        metal::float4 _e113 = no_vertex();
-        out.pos = _e113;
+    bool _e121 = local;
+    if (_e121) {
+        metal::float4 _e123 = no_vertex();
+        out.pos = _e123;
     }
-    V _e114 = out;
-    const auto _tmp = _e114;
-    return vsOutput { _tmp.pos, _tmp.normal, _tmp.color, _tmp.surface, _tmp.id, _tmp.mirrored, _tmp.world_pos };
+    V _e124 = out;
+    const auto _tmp = _e124;
+    return vsOutput { _tmp.pos, _tmp.normal, _tmp.color, _tmp.surface, _tmp.id, _tmp.mirrored, _tmp.world_pos, _tmp.uv, _tmp.picture };
 }
 
 
@@ -887,6 +943,8 @@ struct fs_opaqueInput {
     uint id [[user(loc3), flat]];
     uint mirrored [[user(loc4), flat]];
     metal::float3 world_pos [[user(loc5), center_perspective]];
+    metal::float2 uv [[user(loc6), center_perspective]];
+    metal::uint2 picture [[user(loc7), flat]];
 };
 struct fs_opaqueOutput {
     metal::float4 material [[color(0)]];
@@ -899,8 +957,10 @@ fragment fs_opaqueOutput fs_opaque(
 , bool facing [[front_facing]]
 , constant View& view [[buffer(0)]]
 , constant World& world_1 [[buffer(1)]]
+, device type_20 const& texels [[buffer(7)]]
+, constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
-    const V v = { pos_1, varyings_1.normal, varyings_1.color, varyings_1.surface, varyings_1.id, varyings_1.mirrored, {}, varyings_1.world_pos };
+    const V v = { pos_1, varyings_1.normal, varyings_1.color, varyings_1.surface, varyings_1.id, varyings_1.mirrored, {}, varyings_1.world_pos, varyings_1.uv, varyings_1.picture };
     bool local_1 = {};
     GBuffer out_1 = {};
     bool _e3 = clipped(v.world_pos, view);
@@ -920,8 +980,9 @@ fragment fs_opaqueOutput fs_opaque(
     }
     metal::float2 _e19 = normal_encode(_e4, v.normal);
     out_1.normal = _e19;
+    metal::float3 _e21 = surface_color(v, texels, _buffer_sizes);
     float _e26 = pair_encode(v.surface[1], v.surface[2]);
-    out_1.material = metal::float4(v.color, _e26);
+    out_1.material = metal::float4(_e21, _e26);
     float _e31 = world_1.mode.x;
     if (_e31 == 1.0) {
         out_1.material.w = static_cast<float>(_e4);
@@ -940,6 +1001,8 @@ struct fs_idInput {
     uint id [[user(loc3), flat]];
     uint mirrored [[user(loc4), flat]];
     metal::float3 world_pos [[user(loc5), center_perspective]];
+    metal::float2 uv [[user(loc6), center_perspective]];
+    metal::uint2 picture [[user(loc7), flat]];
 };
 struct fs_idOutput {
     uint member_2 [[color(0)]];
@@ -951,7 +1014,7 @@ fragment fs_idOutput fs_id(
 , constant View& view [[buffer(0)]]
 , constant World& world_1 [[buffer(1)]]
 ) {
-    const V v_1 = { pos_2, varyings_2.normal, varyings_2.color, varyings_2.surface, varyings_2.id, varyings_2.mirrored, {}, varyings_2.world_pos };
+    const V v_1 = { pos_2, varyings_2.normal, varyings_2.color, varyings_2.surface, varyings_2.id, varyings_2.mirrored, {}, varyings_2.world_pos, varyings_2.uv, varyings_2.picture };
     bool local_2 = {};
     bool _e3 = clipped(v_1.world_pos, view);
     if (_e3) {
@@ -979,6 +1042,8 @@ struct fs_transparentInput {
     uint id [[user(loc3), flat]];
     uint mirrored [[user(loc4), flat]];
     metal::float3 world_pos [[user(loc5), center_perspective]];
+    metal::float2 uv [[user(loc6), center_perspective]];
+    metal::uint2 picture [[user(loc7), flat]];
 };
 struct fs_transparentOutput {
     metal::float4 accum [[color(0)]];
@@ -992,8 +1057,10 @@ fragment fs_transparentOutput fs_transparent(
 , constant World& world_1 [[buffer(1)]]
 , metal::texture2d_array<float, metal::access::sample> matcap [[texture(8)]]
 , metal::sampler linear_clamp [[sampler(12)]]
+, device type_20 const& texels [[buffer(7)]]
+, constant _mslBufferSizes& _buffer_sizes [[buffer(16)]]
 ) {
-    const V v_2 = { pos_3, varyings_3.normal, varyings_3.color, varyings_3.surface, varyings_3.id, varyings_3.mirrored, {}, varyings_3.world_pos };
+    const V v_2 = { pos_3, varyings_3.normal, varyings_3.color, varyings_3.surface, varyings_3.id, varyings_3.mirrored, {}, varyings_3.world_pos, varyings_3.uv, varyings_3.picture };
     bool local_3 = {};
     bool _e3 = clipped(v_2.world_pos, view);
     if (_e3) {
@@ -1010,10 +1077,11 @@ fragment fs_transparentOutput fs_transparent(
     if (_e15) {
         metal::discard_fragment();
     }
+    metal::float3 _e16 = surface_color(v_2, texels, _buffer_sizes);
     metal::float2 _e24 = px(v_2.pos, view);
     metal::float4 _e27 = view.size;
     metal::float3 _e30 = incident(_e24 * _e27.zw, view);
-    metal::float3 _e31 = shade(v_2.color, v_2.surface[1], v_2.surface[2], metal::normalize(v_2.normal), _e30, world_1, matcap, linear_clamp);
+    metal::float3 _e31 = shade(_e16, v_2.surface[1], v_2.surface[2], metal::normalize(v_2.normal), _e30, world_1, matcap, linear_clamp);
     float _e37 = world_1.mode.w;
     float alpha = v_2.surface[0] * _e37;
     float _e41 = weight(v_2.pos.z, view);
@@ -1061,18 +1129,18 @@ fragment fs_resolveOutput fs_resolve(
     metal::float3 color = {};
     metal::float2 c = metal::float2(0.0);
     float k = 0.0;
-    metal::int2 t = naga_f2i32(frag.xy);
-    float depth_1 = (uint(0) < depth_tx.get_num_mip_levels() && metal::all(metal::uint2(t) < metal::uint2(depth_tx.get_width(0), depth_tx.get_height(0))) ? depth_tx.read(metal::uint2(t), 0): DefaultConstructible());
+    metal::int2 t_1 = naga_f2i32(frag.xy);
+    float depth_1 = (uint(0) < depth_tx.get_num_mip_levels() && metal::all(metal::uint2(t_1) < metal::uint2(depth_tx.get_width(0), depth_tx.get_height(0))) ? depth_tx.read(metal::uint2(t_1), 0): DefaultConstructible());
     if (depth_1 == 1.0) {
         metal::discard_fragment();
     }
     metal::float2 _e8 = px(frag, view);
     metal::float4 _e11 = view.size;
     metal::float2 uv_6 = _e8 * _e11.zw;
-    metal::float4 _e16 = (uint(0) < normal_tx.get_num_mip_levels() && metal::all(metal::uint2(t) < metal::uint2(normal_tx.get_width(0), normal_tx.get_height(0))) ? normal_tx.read(metal::uint2(t), 0): DefaultConstructible());
+    metal::float4 _e16 = (uint(0) < normal_tx.get_num_mip_levels() && metal::all(metal::uint2(t_1) < metal::uint2(normal_tx.get_width(0), normal_tx.get_height(0))) ? normal_tx.read(metal::uint2(t_1), 0): DefaultConstructible());
     metal::float3 _e18 = normal_decode(_e16.xy);
     n = _e18;
-    metal::float4 m_1 = (uint(0) < material_tx.get_num_mip_levels() && metal::all(metal::uint2(t) < metal::uint2(material_tx.get_width(0), material_tx.get_height(0))) ? material_tx.read(metal::uint2(t), 0): DefaultConstructible());
+    metal::float4 m_1 = (uint(0) < material_tx.get_num_mip_levels() && metal::all(metal::uint2(t_1) < metal::uint2(material_tx.get_width(0), material_tx.get_height(0))) ? material_tx.read(metal::uint2(t_1), 0): DefaultConstructible());
     float _e30 = world_1.mode.x;
     if (_e30 == 1.0) {
         if (m_1.w <= 0.0) {
@@ -1092,7 +1160,7 @@ fragment fs_resolveOutput fs_resolve(
     color = _e55;
     float _e65 = world_1.cavity_factor.w;
     if (_e65 != 0.0) {
-        metal::float4 _e70 = (uint(0) < normal_tx.get_num_mip_levels() && metal::all(metal::uint2(t) < metal::uint2(normal_tx.get_width(0), normal_tx.get_height(0))) ? normal_tx.read(metal::uint2(t), 0): DefaultConstructible());
+        metal::float4 _e70 = (uint(0) < normal_tx.get_num_mip_levels() && metal::all(metal::uint2(t_1) < metal::uint2(normal_tx.get_width(0), normal_tx.get_height(0))) ? normal_tx.read(metal::uint2(t_1), 0): DefaultConstructible());
         metal::float3 _e72 = normal_decode(_e70.xy);
         metal::float2 _e73 = cavity(uv_6, depth_1, _e72, view, world_1, cavity_samples, depth_tx, jitter_tx, _buffer_sizes);
         c = _e73;
