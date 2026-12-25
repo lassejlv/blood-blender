@@ -10,6 +10,7 @@ Tidying a mesh in edit mode. The unit `mesh-clean` of the port.
 - `connect.blood`: `connect_verts`, `connect_pair` (over many faces), `connect_concave` and `connect_nonplanar`.
 - `shape.blood`: Smooth Vertices, Make Planar Faces, and turning UVs, colors and quads.
 - `edges.blood`: `rotate_edges` and `split_edges`.
+- `loops.blood`: tools on rows of edges and on faces: `flatten`, `circularize`, Relax, Space Evenly and `fit_to_strokes`. `rows_of` finds the rows, which end where more than two edges meet.
 - `normals.blood`: Recalculate and Flip Normals (`recalc_normals`), and the operators on custom normals: merge, average, smooth, point to a target, take them from faces, and copy, paste, add, multiply and reset. `Fans` finds the corners that share a normal and turns a stored custom normal into a direction and back; use it as `fans_of(mut bm)`, `get`, `put`, and make a new one after edges, faces or smoothness change.
 - `attributes.blood`: attributes, UV maps and color attributes (add, remove, convert, duplicate, render), Set Attribute, and the sculpt, skin and custom normal layers. Blender remembers the active attribute by its place in the list, so taking one away can make another one active; `keep_place` does the same.
 
@@ -19,4 +20,6 @@ Attributes are compared exactly, except for conversions that go through angles (
 
 Deleting, dissolving, merging, connecting and splitting edges keep custom normals (`keep_normals` before, `restore_normals` after). The checks of the dissolve operators allow them to be one step off, 1 in 32767: Blender makes a mixed normal 1 long each time, `Columns.interp` of `pkg/bmesh` does not. Splitting edges at vertices opens only the selected vertices here. Blender 5.3.1 also opens others next to them once the mesh has custom normals, because it finds marks from its normals code on them; no case has that.
 
-**Not here yet:** The attribute operators only take meshes, not curves, point clouds or Grease Pencil. A new UV map becomes the rendered one when there was none, where Blender leaves that open. Smooth Vertices does not look at mirror symmetry or at a mirror modifier with clipping.
+The tools in `loops.blood` are compared to 1e-6. When To Circle meets a straight row after others, Blender cancels and leaves the earlier rows moved; here nothing changes.
+
+**Not here yet:** Fit to Annotation moves rows onto the line between their ends, as Blender does without a stroke: the document has no annotations. The attribute operators only take meshes, not curves, point clouds or Grease Pencil. A new UV map becomes the rendered one when there was none, where Blender leaves that open. Smooth Vertices does not look at mirror symmetry or at a mirror modifier with clipping.

@@ -496,6 +496,80 @@ def with_faces(props):
     return inner
 
 
+def locked(rng):
+    return [rng.random() < 0.3 for _ in range(3)] if rng.random() < 0.3 else [False] * 3
+
+
+def part(rng):
+    return round(rng.random(), 3) if rng.random() < 0.5 else 1.0
+
+
+def turn_view(rng):
+    q = [rng.gauss(0, 1) for _ in range(4)]
+    n = math.sqrt(sum(x * x for x in q))
+    return [round(x / n, 6) for x in q]
+
+
+def flattened(rng, case, size):
+    key = next(iter(case["select"]))
+    case["select"][key] = some(rng, size[key], 20)
+    out = {"method": rng.choice(("BEST_FIT", "NORMAL", "VIEW")), "factor": part(rng), "lock": locked(rng)}
+    if out["method"] == "VIEW":
+        case["view"] = turn_view(rng)
+    return out
+
+
+def region(rng, mesh):
+    """Faces that hang together."""
+    with open(path(mesh), encoding="utf-8") as f:
+        m = json.load(f)
+    faces = [set(m["corner_edges"][a:b]) for a, b in zip(m["face_offsets"], m["face_offsets"][1:])]
+    on = {rng.randrange(len(faces))}
+    for _ in range(rng.randint(0, 8)):
+        edge = set().union(*(faces[i] for i in on))
+        near = [i for i, f in enumerate(faces) if i not in on and f & edge]
+        if near:
+            on.add(rng.choice(near))
+    return sorted(on)
+
+
+def circled(rng, case, size):
+    case["may_cancel"] = True
+    if "faces" in case["select"] and size["faces"]:
+        case["select"] = {k: region(rng, case["mesh"]) if k == "faces" else [] for k in case["select"]}
+    else:
+        # One row. When a later one is straight, Blender cancels but leaves the earlier ones moved.
+        with open(path(case["mesh"]), encoding="utf-8") as f:
+            edges = json.load(f)["edges"]
+        pairs = [edges[i:i + 2] for i in range(0, len(edges), 2)]
+        first = rng.randrange(len(pairs))
+        on, seen, end = [first], set(pairs[first]), pairs[first][1]
+        for _ in range(rng.randint(2, 9)):
+            near = [i for i, p in enumerate(pairs) if end in p and len(seen & set(p)) == 1]
+            if not near:
+                break
+            on.append(rng.choice(near))
+            end = next(v for v in pairs[on[-1]] if v != end)
+            seen.add(end)
+        case["select"] = {"edges": sorted(on)}
+    case.pop("hide", None)
+    if rng.random() < 0.5:
+        case["mirror"] = {"axes": rng.choice(([1, 0, 0], [0, 1, 0], [1, 1, 0])), "merge": rng.random() < 0.8}
+        case["mirror"]["axes"] = [bool(x) for x in case["mirror"]["axes"]]
+    return {"factor": part(rng), "fit_method": rng.choice(("LEAST_SQUARE", "CONTRACT")), "angle": round(rng.uniform(-3, 3), 3) if rng.random() < 0.4 else 0.0,
+            "use_custom_radius": rng.random() < 0.3, "custom_radius": round(rng.uniform(0, 2), 3), "regular": rng.random() < 0.6, "flatten": part(rng), "lock": locked(rng)}
+
+
+def rows(props):
+    """Rows of edges, some of which meet or go around."""
+    def inner(rng, case, size):
+        case["may_cancel"] = True
+        case["select"]["edges"] = run(rng, size, case["mesh"])
+        case.pop("hide", None)
+        return props(rng)
+    return inner
+
+
 def edges_apart(rng, case, size):
     """Not at vertices: with custom normals Blender opens many that are not selected too."""
     case["select"] = {k: some(rng, size[k]) if k == next(iter(case["select"])) else [] for k in case["select"]}
@@ -606,6 +680,15 @@ if __name__ == "__main__":
     make("keep_split", 65, 60, KEEP, [E, F, ("edges", "faces")], edges_apart, NORMALS)
     make("keep_limited", 66, 80, KEEP, [V, E, F, ("edges", "faces")], limited, NORMALS)
     make("keep_connect", 67, 80, KEEP, [V, ("verts", "edges")], across, NORMALS)
+    HOLES = [PATCH, MARKS, "fixture:grid", "fixture:grid", "fixture:cylinder", "fixture:torus", "fixture:uv_sphere"]
+    LINES = [*HOLES, RODS, "fixture:suzanne"]
+    PLACE = ["UVMap"]
+    # On a cylinder or torus many vertices are at the same angle, and which comes first is up to std::sort.
+    make("flatten", 69, 120, [m for m in (*MIXED, RODS) if m not in ("fixture:cylinder", "fixture:torus")], [F, F, E, V], flattened, PLACE)
+    make("circle", 70, 200, [*HOLES, RODS], [F, F, ("edges", "faces"), E], circled, PLACE)
+    make("relax", 71, 120, LINES, [E], rows(lambda rng: {"iterations": rng.randint(1, 6), "even_spacing": rng.random() < 0.5, "interpolation": rng.choice(("CUBIC", "LINEAR"))}), PLACE)
+    make("space", 72, 120, LINES, [E], rows(lambda rng: {"factor": part(rng), "interpolation": rng.choice(("CUBIC", "LINEAR")), "lock": locked(rng)}), PLACE)
+    make("fit", 73, 120, LINES, [E], rows(lambda rng: {"factor": part(rng), "method": rng.choice(("SPREAD", "SPREAD_EVENLY", "PROJECT")), "lock": locked(rng), "delete_strokes": rng.random() < 0.5}), PLACE)
     with_layers("layer_add", 29, 90, new_layer)
     with_layers("layer_remove", 30, 80, nothing)
     with_layers("layer_convert", 31, 160, converted, edit=0)

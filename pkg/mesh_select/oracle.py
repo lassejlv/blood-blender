@@ -5,7 +5,7 @@ A case has what the operator driver of tools/parity takes, and also: hide (as se
 list of ["verts", index], oldest first), active_face, times (how often to run the operator, at most until it cancels), may_cancel
 (true when the operator may refuse: then whether it finished is compared), normal_vector (that of the tool settings, compared too), and
 others: more objects in edit mode, each with mesh, select, hide, history, active_face, groups (name: [[vertex, weight]]),
-materials (names, or null for an empty slot), active_attribute, active_color, active_uv and matrix. view and cursor are rotations as w, x, y, z.
+materials (names, or null for an empty slot), mirror (a modifier: its axes, and whether it merges), active_attribute, active_color, active_uv and matrix. view and cursor are rotations as w, x, y, z.
 """
 import ctypes
 
@@ -33,6 +33,10 @@ def add(name, spec):
             elems[i].select = True
         for i in spec.get("hide", {}).get(key, ()):
             elems[i].hide = True
+    if "mirror" in spec:
+        m = ob.modifiers.new("Mirror", "MIRROR")
+        m.use_axis = spec["mirror"]["axes"]
+        m.use_mirror_merge = spec["mirror"]["merge"]
     for group, weights in spec.get("groups", {}).items():
         g = ob.vertex_groups.new(name=group)
         for i, x in weights:

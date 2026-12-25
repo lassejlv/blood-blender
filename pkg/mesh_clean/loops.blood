@@ -1,0 +1,840 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the tools on rows of edges: bmo_flatten.cc, bmo_circularize.cc, bmo_relax_edge_loops.cc,
+// bmo_space_edge_loops_evenly.cc and bmo_fit_edge_loops_to_annotation.cc of
+// source/blender/bmesh/operators, with their operators in source/blender/editors/mesh.
+
+namespace mesh_clean
+
+/// Vertices joined by edges, one after the other.
+pub struct Row { verts: Vec<bmesh.Vert>, closed: bool = false }
+
+/// `BM_mesh_edgeloops_find` with `use_vert_junction`: the rows that these edges form, which end where
+/// more than two of them meet. The edges must be in the order of the mesh.
+pub fn rows_of(bm: bmesh.BMesh, edges: [bmesh.Edge]) -> Vec<Row> {
+    let (on_e, on_v, meets) = (Vec.filled(bm.e.len(), false), Vec.filled(bm.v.len(), false), Vec.filled(bm.v.len(), 0u32))
+    for e in edges { on_e[e.at()] = true; for v in e.verts(bm) { on_v[v.at()] = true; meets[v.at()] += 1 } }
+    let out: Vec<Row> = []
+    for e in edges {
+        if !on_e[e.at()] { continue }
+        let closed = false
+        let verts = row_from(bm, e.v1(bm), e.v2(bm), mut on_e, mut on_v, meets, mut closed)
+        verts.reverse()
+        for v in row_from(bm, e.v2(bm), e.v1(bm), mut on_e, mut on_v, meets, mut closed) { verts.push(v) }
+        // Both ends at the same meeting point.
+        if verts.len() >= 2 && verts[0] == verts[verts.len() - 1] { verts.truncate(verts.len() - 1) }
+        if verts.len() > 1 { out.push(Row { verts, closed }) }
+    }
+    out
+}
+
+/// `bm_loop_build`
+priv fn row_from(bm: bmesh.BMesh, from: bmesh.Vert, start: bmesh.Vert, mut on_e: Vec<bool>, mut on_v: Vec<bool>, meets: Vec<u32>, mut closed: bool) -> Vec<bmesh.Vert> {
+    let out: Vec<bmesh.Vert> = []
+    if !on_v[start.at()] { return out }
+    let (prev, v) = (from, start)
+    while true {
+        out.push(v)
+        if meets[v.at()] > 2 { break }
+        on_v[v.at()] = false
+        let next = [e for e in v.edges(bm) if on_e[e.at()] && e.other_vert(bm, v) != prev]
+        if next.is_empty() { break }
+        on_e[next[0].at()] = false
+        prev = v
+        v = next[0].other_vert(bm, v)
+        if v == start { closed = true; break }
+    }
+    out
+}
+
+/// The position with the locked axes as before, a part of the way.
+priv fn step_to(old: math.Vec3, new: math.Vec3, factor: f32, lock: [bool; 3]) -> math.Vec3 {
+    geom.interp3(old, math.Vec3 { x: if lock[0] { old.x } else { new.x }, y: if lock[1] { old.y } else { new.y }, z: if lock[2] { old.z } else { new.z } }, factor)
+}
+
+priv fn centroid(cos: [math.Vec3]) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for co in cos { sum = geom.add3(sum, co) }
+    let n = cos.len().to_f32()
+    math.Vec3 { x: sum.x / n, y: sum.y / n, z: sum.z / n }
+}
+
+// Flatten.
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum FlattenMethod {
+    /// Calculate a best fitting plane
+    @std.Default(default)
+    BestFit,
+    /// Derive plane by averaging face normals
+    Normal,
+    /// Flatten on a plane perpendicular to the viewing angle
+    View,
+}
+
+/// `bmo_flatten_exec`: moves the vertices of each group of faces, and of edges beside them, onto a plane.
+/// `view` is the direction to look along for that method.
+pub fn flatten(mut bm: bmesh.BMesh, faces: [bmesh.Face], edges: [bmesh.Edge], method: FlattenMethod, view: math.Vec3, factor: f32, lock: [bool; 3]) {
+    let left = Vec.filled(bm.e.len(), false)
+    for e in edges { left[e.at()] = true }
+    for f in bm.faces() { f.off(mut bm, bmesh.INTERNAL_TAG) }
+    for f in faces { f.on(mut bm, bmesh.INTERNAL_TAG) }
+    let groups = bm.calc_face_groups(bmesh.INTERNAL_TAG, bmesh.EDGE) { _a, _b => true }
+    for group in groups {
+        let verts: Vec<bmesh.Vert> = []
+        let seen: Set<bmesh.Vert> = Set.new()
+        for f in group {
+            for e in f.edges(bm) { left[e.at()] = false }
+            for v in f.verts(bm) { if seen.insert(v) { verts.push(v) } }
+        }
+        flatten_verts(mut bm, verts, group, method, view, factor, lock)
+    }
+    for f in faces { f.off(mut bm, bmesh.INTERNAL_TAG) }
+    for e in bm.edges() { e.put(mut bm, bmesh.INTERNAL_TAG, left[e.at()]) }
+    let groups = bm.calc_edge_groups(bmesh.INTERNAL_TAG) { _v => true }
+    for group in groups {
+        let verts: Vec<bmesh.Vert> = []
+        let seen: Set<bmesh.Vert> = Set.new()
+        for e in group { for v in e.verts(bm) { if seen.insert(v) { verts.push(v) } } }
+        flatten_verts(mut bm, verts, [], method, view, factor, lock)
+    }
+    for e in bm.edges() { e.off(mut bm, bmesh.INTERNAL_TAG) }
+}
+
+priv fn flatten_verts(mut bm: bmesh.BMesh, verts: [bmesh.Vert], faces: [bmesh.Face], method: FlattenMethod, view: math.Vec3, factor: f32, lock: [bool; 3]) {
+    let cos = [v.co(bm) for v in verts]
+    let (normal, center) = (view, math.Vec3.ZERO)
+    if method == .BestFit || method == .Normal && faces.is_empty() {
+        let cloud = bmesh.normal_from_cloud(cos)
+        normal = cloud.normal
+        center = cloud.center
+    } else {
+        center = centroid(cos)
+        if method == .Normal {
+            let sum = math.Vec3.ZERO
+            for f in faces { sum = geom.add3(sum, geom.mul3(f.no(bm), f.calc_area(bm))) }
+            let (n, len) = geom.normalize_len3(sum)
+            normal = if len != 0.0 { n } else { math.Vec3.Z }
+        }
+    }
+    for i in 0..verts.len() {
+        let flat = geom.sub3(cos[i], geom.mul3(normal, geom.dot3(geom.sub3(cos[i], center), normal)))
+        bm.v[verts[i].at()].co = step_to(cos[i], flat, factor, lock)
+    }
+}
+
+/// Flatten vertices on a best-fitting plane
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.flatten", name: "Flatten")
+pub struct Flatten {
+    /// Flattening factor
+    @core.Rna(min: "0.0", max: "1.0", unit: "factor")
+    factor: f32 = 1.0,
+    /// Plane on which vertices are flattened
+    method: FlattenMethod = .BestFit,
+    /// Lock editing of the axis
+    lock: [bool; 3] = [false, false, false],
+}
+
+impl ops.Operator for Flatten {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let axes = transform.scene.view_axes(c.doc) ?? math.Mat3.IDENTITY
+        let _ = mesh_edit.each_edit(mut c) { mut bm, world =>
+            let view = geonodes.unit(core.invert(world).transform_vector3(axes.z_axis))
+            flatten(mut bm, bm.faces_with(bmesh.SELECT), bm.edges_with(bmesh.SELECT), p.method, view, p.factor, p.lock)
+            bm.normals_update()
+            true
+        }
+        .Finished
+    }
+}
+
+// Circle.
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum CircularizeFitMethod {
+    /// Calculate a best-fit circle using non-linear least squares
+    @core.Rna(name: "Best Fit")
+    @std.Default(default)
+    LeastSquare,
+    /// Only move vertices towards the center
+    @core.Rna(name: "Interior Fit")
+    Contract,
+}
+
+/// Shape selected geometry into a circle
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.circularize", name: "To Circle")
+pub struct Circularize {
+    /// Circularization factor
+    @core.Rna(min: "0.0", max: "1.0", unit: "factor")
+    factor: f32 = 1.0,
+    /// Method used for fitting a circle to the vertices
+    @core.Rna(name: "Method")
+    fit_method: CircularizeFitMethod = .LeastSquare,
+    /// Rotate the circle
+    @core.Rna(name: "Rotation", min: "-6.2831855", max: "6.2831855", unit: "angle")
+    angle: f32 = 0.0,
+    /// Enable custom radius
+    use_custom_radius: bool = false,
+    /// Radius of the circle
+    @core.Rna(name: "Radius", min: "0.0", soft_max: "1000.0")
+    custom_radius: f32 = 1.0,
+    /// Distribute vertices at constant distances along the circle, otherwise preserves original spacing
+    @core.Rna(name: "Space Evenly")
+    regular: bool = true,
+    /// Flatten the circle, instead of projecting it on the mesh
+    @core.Rna(min: "0.0", max: "1.0", unit: "factor")
+    flatten: f32 = 1.0,
+    /// Lock editing of the axis
+    lock: [bool; 3] = [false, false, false],
+}
+
+/// What is so close to a mirror plane that it lies on it. `MIRROR_LIMIT`
+const ON_MIRROR: f32 = 0.001
+const TINY: f32 = 1.0e-6
+
+/// `is_valid_boundary_edge`: between a selected face and another, or, with `wire`, without faces.
+priv fn is_rim(bm: bmesh.BMesh, e: bmesh.Edge, mirror: [bool; 3], wire: bool) -> bool {
+    if e.is_wire(bm) != wire { return false }
+    let n: u32 = 0
+    for f in e.faces(bm) { if f.has(bm, bmesh.SELECT) && !f.has(bm, bmesh.HIDDEN) { n += 1 } }
+    if n > 1 { return false }
+    let (a, b) = (e.v1(bm).co(bm), e.v2(bm).co(bm))
+    !(mirror[0] && a.x.abs() < ON_MIRROR && b.x.abs() < ON_MIRROR || mirror[1] && a.y.abs() < ON_MIRROR && b.y.abs() < ON_MIRROR || mirror[2] && a.z.abs() < ON_MIRROR && b.z.abs() < ON_MIRROR)
+}
+
+/// `math::from_up_axis`
+priv fn from_up(up: math.Vec3) -> math.Mat3 {
+    let sign: f32 = if up.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (sign + up.z)
+    let b = up.x * up.y * a
+    math.Mat3 { x_axis: geom.v3(1.0 + sign * (up.x * up.x) * a, sign * b, -sign * up.x), y_axis: geom.v3(b, sign + (up.y * up.y) * a, -up.y), z_axis: up }
+}
+
+/// `bm_vert_chain_orientation_matrix_calc`: the plane through a row, or nothing when it is straight.
+priv fn row_plane(cos: [math.Vec3]) -> Option<(math.Vec3, math.Mat3)> {
+    let no = math.Vec3.ZERO
+    let a = cos[cos.len() - 1]
+    for b in cos {
+        no = geom.v3(no.x + (a.y - b.y) * (a.z + b.z), no.y + (a.z - b.z) * (a.x + b.x), no.z + (a.x - b.x) * (a.y + b.y))
+        a = b
+    }
+    if geom.len3(no) < TINY { return .None }
+    .Some((centroid(cos), from_up(geonodes.unit(no))))
+}
+
+priv fn len2(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+/// `calculate_circle_best_fit`: the circle with the least squares of the distances.
+priv fn fit_circle(at: [math.Vec2]) -> (math.Vec2, f32) {
+    let (x, y, r): (f32, f32, f32) = (0.0, 0.0, 1.0)
+    for _ in 0..500 {
+        let m: [[f32; 3]; 3] = [[0.0; 3]; 3]
+        let rhs: [f32; 3] = [0.0; 3]
+        for p in at {
+            let (dx, dy) = (x - p.x, y - p.y)
+            let len = len2(dx, dy)
+            if len < TINY { continue }
+            let row = [dx / len, dy / len, -1.0f32]
+            let off = r - len
+            for i in 0u64..3 { for k in 0u64..3 { m[k][i] += row[i] * row[k] }; rhs[i] += row[i] * off }
+        }
+        let a = math.Mat3 { x_axis: geom.v3(m[0][0], m[0][1], m[0][2]), y_axis: geom.v3(m[1][0], m[1][1], m[1][2]), z_axis: geom.v3(m[2][0], m[2][1], m[2][2]) }
+        if a.x_axis.dot(a.y_axis.cross(a.z_axis)) == 0.0 { break }
+        let inv = inverse3(a)
+        let d = geom.add3(geom.add3(geom.mul3(inv.x_axis, rhs[0]), geom.mul3(inv.y_axis, rhs[1])), geom.mul3(inv.z_axis, rhs[2]))
+        x += d.x
+        y += d.y
+        r += d.z
+        if d.x.abs() < TINY && d.y.abs() < TINY && d.z.abs() < TINY { return (math.Vec2 { x, y }, r) }
+    }
+    (math.Vec2.ZERO, mean_radius(at))
+}
+
+priv fn mean_radius(at: [math.Vec2]) -> f32 {
+    let sum: f32 = 0.0
+    for p in at { sum += len2(p.x, p.y) }
+    sum / at.len().to_f32()
+}
+
+/// `calculate_circle_inside_fit`: a circle through the vertex nearest to the middle.
+priv fn inner_circle(at: [math.Vec2], fixed: bool) -> (math.Vec2, f32) {
+    let (x, y, total): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    if !fixed {
+        let a = at[at.len() - 1]
+        for b in at {
+            let len = len2(a.x - b.x, a.y - b.y)
+            x += (a.x + b.x) * len
+            y += (a.y + b.y) * len
+            total += len
+            a = b
+        }
+        if total != 0.0 { x *= 0.5 / total; y *= 0.5 / total }
+    }
+    let least = std.f32.MAX
+    for p in at { least = std.num.min(least, (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y)) }
+    (math.Vec2 { x, y }, least.sqrt())
+}
+
+/// `calculate_target_locations`: where on the circle the vertices go.
+priv fn on_circle(at: [math.Vec2], center: math.Vec2, radius: f32, regular: bool, closed: bool, turn: f32) -> Vec<math.Vec2> {
+    let angles = [core.atan2f(p.y - center.y, p.x - center.x) for p in at]
+    if regular {
+        let tau = 2.0 * std.f32.PI
+        let (total, parts) = (tau, at.len())
+        if !closed && parts > 1 {
+            total = 0.0
+            parts -= 1
+            let dirs = [unit2(math.Vec2 { x: p.x - center.x, y: p.y - center.y }) for p in at]
+            for i in 1..dirs.len() {
+                let (a, b) = (dirs[i - 1], dirs[i])
+                total -= core.atan2f(a.y * b.x - a.x * b.y, a.x * b.x + a.y * b.y)
+            }
+            total = std.f32.clamp(total, -tau, tau)
+        }
+        let step = total / parts.to_f32()
+        // The mean of how far each is from its place, as directions, because angles wrap around.
+        let (sin, cos): (f32, f32) = (0.0, 0.0)
+        for i in 0..angles.len() {
+            let off = angles[i] - step * i.to_f32()
+            sin += core.sinf(off)
+            cos += core.cosf(off)
+        }
+        let start = core.atan2f(sin, cos)
+        for i in 0..angles.len() { angles[i] = start + step * i.to_f32() }
+    }
+    [math.Vec2 { x: center.x + core.cosf(a - turn) * radius, y: center.y + core.sinf(a - turn) * radius } for a in angles]
+}
+
+priv fn unit2(v: math.Vec2) -> math.Vec2 {
+    let len = len2(v.x, v.y)
+    if len * len > 1.0e-35 { math.Vec2 { x: v.x / len, y: v.y / len } } else { math.Vec2.ZERO }
+}
+
+/// The triangles of the mesh, to find the nearest one.
+priv struct Surface {
+    tree: geom.BvhTree,
+    tris: Vec<[bmesh.Vert; 3]>,
+    /// The triangles of faces with more than 4 corners, by slot, cut when they are first needed. The
+    /// vertices move meanwhile.
+    cut: Vec<Vec<[bmesh.Vert; 3]>>,
+}
+
+priv fn surface_of(bm: bmesh.BMesh) -> Surface {
+    let tris: Vec<[bmesh.Vert; 3]> = []
+    for f in bm.faces() {
+        let (loops, parts) = f.calc_tessellation(bm, true)
+        if loops.len() == 4 && geom.is_quad_flip_v3_first_third_fast(loops[0].co(bm), loops[1].co(bm), loops[2].co(bm), loops[3].co(bm)) { parts = [[0, 1, 3], [1, 2, 3]] }
+        for t in parts { tris.push([loops[t[0].to_u64()].v(bm), loops[t[1].to_u64()].v(bm), loops[t[2].to_u64()].v(bm)]) }
+    }
+    let tree = geom.bvhtree_new(tris.len(), 0.0, 8, 8)
+    for i in 0..tris.len() { tree.insert(i.to_i32(), [tris[i][0].co(bm), tris[i][1].co(bm), tris[i][2].co(bm)]) }
+    tree.balance()
+    Surface { tree, tris, cut: Vec.filled(bm.f.len(), []) }
+}
+
+/// `project_on_mesh`: moves `to` along the normal of the circle onto the faces at the vertex, or else
+/// onto its edges, or the nearest place of the mesh.
+priv fn onto_mesh(bm: bmesh.BMesh, mut s: Surface, v: bmesh.Vert, to: math.Vec3, normal: math.Vec3) -> math.Vec3 {
+    let way = geom.sub3(to, v.co(bm))
+    if geom.dot3(way, way) <= 1.0e-35 { return to }
+    let angle = bmesh.angle_normalized(geonodes.unit(way), normal)
+    if angle.abs() < TINY || (std.f32.PI - angle).abs() < TINY { return v.co(bm) }
+    let (best, least) = (to, std.f32.MAX)
+    let found = false
+    for f in v.faces(bm) {
+        if f.has(bm, bmesh.HIDDEN) { continue }
+        let tris: Vec<[bmesh.Vert; 3]> = []
+        if f.len(bm) <= 4 {
+            let l = f.first(bm)
+            tris.push([l.prev(bm).v(bm), l.v(bm), l.next(bm).v(bm)])
+            if f.len(bm) == 4 { tris.push([l.prev(bm).v(bm), l.next(bm).v(bm), l.next(bm).next(bm).v(bm)]) }
+        } else {
+            if s.cut[f.at()].is_empty() {
+                let (loops, parts) = f.calc_tessellation(bm, false)
+                for t in parts { s.cut[f.at()].push([loops[t[0].to_u64()].v(bm), loops[t[1].to_u64()].v(bm), loops[t[2].to_u64()].v(bm)]) }
+            }
+            tris = s.cut[f.at()].clone()
+        }
+        for t in tris {
+            let .Some(hit) = geom.isect_line_tri_v3(to, geom.add3(to, normal), t[0].co(bm), t[1].co(bm), t[2].co(bm)) else { continue }
+            let at = geom.add3(to, geom.mul3(normal, hit.lambda))
+            let d = geom.dist_sq3(to, at)
+            if d < least { least = d; best = at; found = true }
+        }
+    }
+    if found { return best }
+    for e in v.edges(bm) {
+        let (a, b) = (e.v1(bm).co(bm), e.v2(bm).co(bm))
+        let at = geom.closest_to_line_v3(to, a, b).0
+        let part = geom.line_point_factor_v3(at, a, b)
+        if !(part > TINY && part < 1.0 - TINY) { continue }
+        let d = geom.dist_sq3(to, at)
+        if d < least { least = d; best = at; found = true }
+    }
+    if found { return best }
+    let near = s.tree.find_nearest(to, geom.bvh_nearest_none(std.f32.MAX)) { i, mut near =>
+        let t = s.tris[i.to_u64()]
+        let at = geom.closest_on_tri_to_point_v3(to, t[0].co(bm), t[1].co(bm), t[2].co(bm))
+        let d = geom.dist_sq3(to, at)
+        if d < near.dist_sq { near.dist_sq = d; near.index = i; near.co = at }
+    }
+    if near.index != -1 { near.co } else { to }
+}
+
+/// `bmo_circularize_exec`: turns the rims of selected faces, and rows of loose edges, into circles. An
+/// open row with both ends on a mirror plane becomes a half circle. Answers false when a row is straight.
+pub fn circularize(mut bm: bmesh.BMesh, p: Circularize, mirror: [bool; 3]) -> bool {
+    let rows: Vec<(Vec<bmesh.Vert>, bool, bool)> = []
+    let on = Vec.filled(bm.e.len(), false)
+    let edges = bm.edges_with(bmesh.SELECT)
+    for e in edges { on[e.at()] = !e.is_wire(bm) }
+    for wire in [false, true] {
+        for row in rows_of(bm, [e for e in edges if is_rim(bm, e, mirror, wire)]) {
+            // Loose edges only when they stand alone.
+            if row.verts.len() < 3 || wire && row.verts.any({ v => v.edges(bm).any({ e => on[e.at()] }) }) { continue }
+            rows.push((row.verts.clone(), row.closed, wire))
+        }
+    }
+    let project = p.flatten < 1.0 && bm.totface() > 0
+    let surface = if project { surface_of(bm) } else { Surface { tree: geom.bvhtree_new(0, 0.0, 8, 8), tris: [], cut: [] } }
+    for r in rows {
+        let (verts, closed, wire) = (r.0.clone(), r.1, r.2)
+        let up = math.Vec3.ZERO
+        for v in verts { up = geom.add3(up, v.no(bm)) }
+        let .Some(plane) = row_plane([v.co(bm) for v in verts]) else { bm.raise(.Cancel, "Selection requires at least 3 non-collinear vertices"); return false }
+        if geom.dot3(plane.1.z_axis, up) < 0.0 {
+            verts.reverse()
+            let .Some(turned) = row_plane([v.co(bm) for v in verts]) else { return false }
+            plane = turned
+        }
+        let (center, axes) = (plane.0, plane.1)
+        let (a, b) = (verts[0].co(bm), verts[verts.len() - 1].co(bm))
+        let half: Option<u64> = .None
+        if !closed {
+            if mirror[0] && a.x.abs() < ON_MIRROR && b.x.abs() < ON_MIRROR { half = .Some(0) }
+            if mirror[1] && a.y.abs() < ON_MIRROR && b.y.abs() < ON_MIRROR { half = .Some(1) }
+            if mirror[2] && a.z.abs() < ON_MIRROR && b.z.abs() < ON_MIRROR { half = .Some(2) }
+        }
+        if half is .Some(_) {
+            center = geom.mul3(geom.add3(a, b), 0.5)
+            axes.x_axis = geonodes.unit(geom.sub3(a, center))
+            axes.y_axis = geonodes.unit(geom.cross3(axes.z_axis, axes.x_axis))
+        }
+        let at: Vec<math.Vec2> = []
+        for v in verts { let d = geom.sub3(v.co(bm), center); at.push(math.Vec2 { x: geom.dot3(d, axes.x_axis), y: geom.dot3(d, axes.y_axis) }) }
+        let (middle, radius) = if p.fit_method == .Contract { inner_circle(at, half is .Some(_)) } else if half is .Some(_) { (math.Vec2.ZERO, mean_radius(at)) } else { fit_circle(at) }
+        if p.use_custom_radius && p.custom_radius > 0.0 { radius = p.custom_radius }
+        let goal = on_circle(at, middle, radius, p.regular, closed, p.angle)
+        for i in 0..verts.len() {
+            let v = verts[i]
+            let to = geom.add3(center, geom.add3(geom.mul3(axes.x_axis, goal[i].x), geom.mul3(axes.y_axis, goal[i].y)))
+            if project && !wire { to = geom.interp3(onto_mesh(bm, mut surface, v, to, axes.z_axis), to, p.flatten) }
+            if half is .Some(k) {
+                // Exactly on the plane, so that the two halves join.
+                if i == 0 || i == verts.len() - 1 { to = math.Vec3 { x: if k == 0 { 0.0 } else { to.x }, y: if k == 1 { 0.0 } else { to.y }, z: if k == 2 { 0.0 } else { to.z } } }
+            }
+            bm.v[v.at()].co = step_to(v.co(bm), to, p.factor, p.lock)
+        }
+    }
+    true
+}
+
+/// `BKE_object_get_mirror_axes`: the axes over which a modifier mirrors the object and merges the halves.
+priv fn mirror_axes(o: core.Object) -> [bool; 3] {
+    let out = [false, false, false]
+    for m in o.modifiers {
+        if m.type != "MIRROR" || !m.show_viewport { continue }
+        let (axes, merge, other) = ([true, false, false], true, false)
+        for v in m.settings.values {
+            match v.0 {
+                "use_axis" => { if v.1 is .List(xs) { for i in 0u64..3 { axes[i] = xs[i] is .Bool(true) } } },
+                "use_mirror_merge" => merge = !(v.1 is .Bool(false)),
+                "mirror_object" => other = v.1 is .Ptr(p) && !p.is_none(),
+                _ => {},
+            }
+        }
+        // Around another object the halves need not meet.
+        if merge && !other { for i in 0u64..3 { out[i] = out[i] || axes[i] } }
+    }
+    out
+}
+
+impl ops.Operator for Circularize {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let n: u32 = 0
+        let enough = false
+        for object in mesh_edit.edit_objects(c) {
+            let bm = mesh_edit.begin(c, object)
+            if bm.totvertsel < 3 { continue }
+            enough = true
+            if circularize(mut bm, p, mirror_axes(c.doc.main.objects.at(object))) { bm.normals_update() }
+            if mesh_edit.finish(mut c, object, mut bm) { n += 1 }
+        }
+        if !enough { fail .Failed("fewer than 3 vertices are selected: select the rim of a hole, some faces, or a row of edges") }
+        mesh_edit.finished_if(n)
+    }
+}
+
+// Along the row.
+
+/// One axis of a piece of a curve: `a + t (b + t (c + t d))`, with `t` from `x` on.
+@derive(Copy)
+priv struct Piece { a: f32, b: f32, c: f32, d: f32, x: f32 }
+
+/// `calculate_splines_axis`: a natural cubic spline through `co` at the distances `at`.
+priv fn spline(at: [f32], co: [f32], closed: bool) -> Vec<Piece> {
+    let n = co.len()
+    if n < 2 { return [] }
+    let parts = if closed { n } else { n - 1 }
+    let len: Vec<f32> = []
+    for i in 0..parts { let d = at[i + 1] - at[i]; len.push(if d > 0.0 { d } else { 1.0e-8 }) }
+    let (low, mid, up, rhs): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [], [])
+    for k in 0..(if closed { n } else { n - 2 }) {
+        // The points around, and the pieces before and after.
+        let (before, i, after) = if closed { ((k + n - 1) % n, k, (k + 1) % n) } else { (k, k + 1, k + 2) }
+        let (a, b) = (len[before], len[i])
+        low.push(a)
+        mid.push(2.0 * (a + b))
+        up.push(b)
+        rhs.push(3.0 * ((co[after] - co[i]) / b - (co[i] - co[before]) / a))
+    }
+    let bend: Vec<f32> = Vec.filled(rhs.len(), 0.0)
+    if closed { let _ = geom.tridiagonal_solve_cyclic(low, mid, up, rhs, mut bend) }
+    else {
+        let _ = geom.tridiagonal_solve(low, mid, up, rhs, mut bend)
+        let inner = bend
+        bend = [0.0]
+        for x in inner { bend.push(x) }
+        bend.push(0.0)
+    }
+    let out: Vec<Piece> = []
+    for i in 0..parts {
+        let q = (i + 1) % n
+        out.push(Piece { a: co[i], b: (co[q] - co[i]) / len[i] - len[i] * (bend[q] + 2.0 * bend[i]) / 3.0, c: bend[i], d: (bend[q] - bend[i]) / (3.0 * len[i]), x: at[i] })
+    }
+    out
+}
+
+priv struct Spline { x: Vec<Piece>, y: Vec<Piece>, z: Vec<Piece> }
+
+priv fn spline3(at: [f32], cos: [math.Vec3], closed: bool) -> Spline {
+    Spline { x: spline(at, [c.x for c in cos], closed), y: spline(at, [c.y for c in cos], closed), z: spline(at, [c.z for c in cos], closed) }
+}
+
+priv fn Spline.at(s: Spline, part: u32, far: f32) -> math.Vec3 {
+    let (x, y, z) = (s.x[part.to_u64()], s.y[part.to_u64()], s.z[part.to_u64()])
+    let t = far - x.x
+    geom.v3(x.a + t * (x.b + t * (x.c + t * x.d)), y.a + t * (y.b + t * (y.c + t * y.d)), z.a + t * (z.b + t * (z.c + t * z.d)))
+}
+
+/// How far along the row each point is, starting with 0 and, when it is closed, ending with the whole length.
+priv fn lengths(cos: [math.Vec3], closed: bool) -> Vec<f32> {
+    let out: Vec<f32> = [0.0]
+    for i in 1..cos.len() { out.push(out[i - 1] + geom.dist3(cos[i - 1], cos[i])) }
+    if closed && cos.len() > 1 { out.push(out[cos.len() - 1] + geom.dist3(cos[cos.len() - 1], cos[0])) }
+    out
+}
+
+/// `length_parameterize::interpolate`
+priv fn on_line(cos: [math.Vec3], s: curves.Sample) -> math.Vec3 {
+    let i = s.segment.to_u64()
+    geom.interp3(cos[i], cos[if i + 1 == cos.len() { 0 } else { i + 1 }], s.factor)
+}
+
+/// `sample_at_lengths`
+priv fn samples(along: [f32], at: [f32]) -> Vec<curves.Sample> {
+    let out: Vec<curves.Sample> = []
+    let hint = curves.SampleHint {}
+    for i in 0..at.len() { if i % 512 == 0 { hint = curves.SampleHint {} }; out.push(curves.sample_at_length(along, at[i], mut hint)) }
+    out
+}
+
+/// `RelaxPhase`: the vertices that hold the curve, and those that move onto it.
+priv struct Phase { hold: Vec<u64> = [], go: Vec<u64> = [] }
+
+/// `build_relax_phases`: every other vertex, and then the rest.
+priv fn phases(n: u64, closed: bool) -> Vec<Phase> {
+    let out: Vec<Phase> = []
+    if !closed {
+        for k in 0u64..2 {
+            let p = Phase {}
+            for i in 0..n { if i % 2 == k { p.hold.push(i) } else if i > 0 && i < n - 1 { p.go.push(i) } }
+            out.push(move p)
+        }
+        return out
+    }
+    let ring = [i for i in 0..n]
+    for k in 0u64..2 {
+        let more = if n % 2 == 1 { k == 1 } else { k == 0 }
+        if more {
+            let wider: Vec<u64> = [ring[ring.len() - 1]]
+            for i in ring { wider.push(i) }
+            wider.push(ring[0])
+            ring = wider
+        }
+        let shift = if !more && k == 1 { 1 } else { 0u64 }
+        let p = Phase {}
+        let i = shift
+        while i < ring.len() { p.hold.push(ring[i]); i += 2 }
+        i = shift + 1
+        while i < ring.len() { if p.go.is_empty() || ring[i] != p.go[0] { p.go.push(ring[i]) }; i += 2 }
+        if p.hold[0] != p.hold[p.hold.len() - 1] { p.hold.push(p.hold[0]) }
+        if !p.go.is_empty() { out.push(move p) }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum RelaxEdgeLoopsInterpolation {
+    /// Natural cubic spline, smooth results
+    @std.Default(default)
+    Cubic,
+    /// Relax edge loops using linear interpolation
+    Linear,
+}
+
+/// Relax the loop, so it is smoother
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.relax_edge_loops", name: "Relax Edge Loops")
+pub struct RelaxEdgeLoops {
+    /// Number of times the loop is relaxed
+    @core.Rna(min: "1", max: "25")
+    iterations: i32 = 1,
+    /// Distribute vertices at constant distances along the loop
+    @core.Rna(name: "Space Evenly")
+    even_spacing: bool = true,
+    /// Algorithm used for interpolation
+    interpolation: RelaxEdgeLoopsInterpolation = .Cubic,
+}
+
+/// `execute_relax_phase`: moves vertices halfway to the curve through those beside them.
+priv fn relax(mut bm: bmesh.BMesh, row: Row, p: Phase, linear: bool, even: bool) {
+    if p.go.is_empty() { return }
+    let total = p.hold.len() + p.go.len()
+    let cos: Vec<math.Vec3> = []
+    for i in 0..total {
+        let k = if i % 2 == 0 { p.hold[i / 2] } else if i == total - 1 { p.hold[p.hold.len() - 1] } else { p.go[i / 2] }
+        cos.push(row.verts[k].co(bm))
+    }
+    let along = lengths(cos, false)
+    let (hold, at): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..total { if i % 2 == 0 || i == total - 1 { hold.push(along[i]) } else { at.push(along[i]) } }
+    if even { at = [(hold[i] + hold[i + 1]) / 2.0 for i in 0..p.go.len()] }
+    let found = samples(hold[1..], at)
+    let fixed = [row.verts[k].co(bm) for k in p.hold]
+    let curve = spline3(hold, if row.closed { fixed[..fixed.len() - 1] } else { fixed[..] }, row.closed)
+    for i in 0..p.go.len() {
+        let v = row.verts[p.go[i]]
+        let to = if linear { on_line(fixed, found[i]) } else { curve.at(found[i].segment, at[i]) }
+        bm.v[v.at()].co = geom.mul3(geom.add3(v.co(bm), to), 0.5)
+    }
+}
+
+/// Why the tools for rows do nothing on this selection.
+priv fn refuse_rows(faces: bool, edges: bool) -> str {
+    if faces { "faces are selected: select rows of edges without whole faces between them" }
+    else if !edges { "no edges are selected: select rows of edges" }
+    else { "no row of 2 or more edges is selected" }
+}
+
+/// Runs `f` on every mesh with a row of selected edges and no selected face.
+priv fn each_with_rows(mut c: ops.Context, joined: bool, f: (mut bmesh.BMesh, Vec<Row>) -> ()) fails { ops.Error } {
+    let (faces, edges) = (false, false)
+    let n = mesh_edit.each_edit(mut c) { mut bm, _world =>
+        edges = edges || bm.totedgesel > 0
+        faces = faces || bm.totfacesel > 0
+        let on = bm.edges_with(bmesh.SELECT)
+        let count = Vec.filled(bm.v.len(), 0u32)
+        let meet = false
+        for e in on { for v in e.verts(bm) { count[v.at()] += 1; meet = meet || count[v.at()] > 1 } }
+        if bm.totfacesel > 0 || bm.totedgesel < 2 || joined && !meet { false } else {
+            f(mut bm, rows_of(bm, on))
+            bm.normals_update()
+            true
+        }
+    }
+    if n == 0 { fail .Failed(refuse_rows(faces, edges)) }
+}
+
+impl ops.Operator for RelaxEdgeLoops {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        each_with_rows(mut c, false) { mut bm, rows =>
+            for _ in 0..p.iterations {
+                for row in rows { if row.verts.len() > 2 { for x in phases(row.verts.len(), row.closed) { relax(mut bm, row, x, p.interpolation == .Linear, p.even_spacing) } } }
+            }
+        }?
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum SpaceEdgeLoopsEvenlyInterpolation {
+    /// Natural cubic spline, smooth results
+    @std.Default(default)
+    Cubic,
+    /// Vertices are projected on existing edges
+    Linear,
+}
+
+/// Space the vertices in a regular distribution on the loop
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.space_edge_loops_evenly", name: "Space Edge Loops Evenly")
+pub struct SpaceEdgeLoopsEvenly {
+    /// Spacing effect factor
+    @core.Rna(min: "0.0", max: "1.0", unit: "factor")
+    factor: f32 = 1.0,
+    /// Algorithm used for interpolation
+    interpolation: SpaceEdgeLoopsEvenlyInterpolation = .Cubic,
+    /// Lock editing of the axis
+    lock: [bool; 3] = [false, false, false],
+}
+
+/// `bmo_space_edge_loops_evenly_exec` on one row: the ends of an open one stay.
+priv fn space_evenly(mut bm: bmesh.BMesh, row: Row, p: SpaceEdgeLoopsEvenly) {
+    let n = row.verts.len()
+    let cos = [v.co(bm) for v in row.verts]
+    let apart = false
+    for i in 1..n { apart = apart || geom.dist_sq3(cos[i - 1], cos[i]) > TINY * TINY }
+    if !apart { return }
+    let along = lengths(cos, row.closed)
+    let found = curves.sample_uniform(along[1..], n, !row.closed)
+    let curve = spline3(along, cos, row.closed)
+    for i in 0..n {
+        if !row.closed && (i == 0 || i == n - 1) { continue }
+        let k = found[i].segment.to_u64()
+        let (a, b, t) = (along[k], along[k + 1], found[i].factor)
+        let to = if p.interpolation == .Linear { on_line(cos, found[i]) } else { curve.at(found[i].segment, a * (1.0 - t) + b * t) }
+        bm.v[row.verts[i].at()].co = step_to(cos[i], to, p.factor, p.lock)
+    }
+}
+
+impl ops.Operator for SpaceEdgeLoopsEvenly {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        each_with_rows(mut c, true) { mut bm, rows => for row in rows { space_evenly(mut bm, row, p) } }?
+        .Finished
+    }
+}
+
+// Onto a stroke.
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum FitEdgeLoopsToAnnotationMethod {
+    /// Distribute vertices along the full stroke, retaining relative distances between the vertices
+    @std.Default(default)
+    Spread,
+    /// Distribute vertices at regular distances along the full stroke
+    SpreadEvenly,
+    /// Project vertices onto the stroke using vertex normals and connected edges. Requires more exact annotation placement, otherwise it may do nothing
+    Project,
+}
+
+/// Stretch selected vertices to active stroke
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.fit_edge_loops_to_annotation", name: "Fit Edge Loops To Annotation")
+pub struct FitEdgeLoopsToAnnotation {
+    /// Annotation factor
+    @core.Rna(min: "0.0", max: "1.0", unit: "factor")
+    factor: f32 = 1.0,
+    /// Remove strokes if they have been used
+    delete_strokes: bool = false,
+    /// Method of distributing the vertices over the stroke
+    method: FitEdgeLoopsToAnnotationMethod = .Spread,
+    /// Lock editing of the axis
+    lock: [bool; 3] = [false, false, false],
+}
+
+/// `sample_stroke_positions`
+priv fn along_stroke(stroke: [math.Vec3], cos: [math.Vec3], even: bool) -> Vec<math.Vec3> {
+    let way = lengths(stroke, false)
+    let found: Vec<curves.Sample> = []
+    if even { found = curves.sample_uniform(way[1..], cos.len(), true) } else {
+        let own = lengths(cos, false)
+        let (whole, to) = (own[own.len() - 1], way[way.len() - 1])
+        found = samples(way[1..], [x / whole * to for x in own])
+    }
+    [on_line(stroke, s) for s in found]
+}
+
+/// `check_intersection_fn`: the nearest place where the line through `co` meets the stroke.
+priv fn meets_stroke(stroke: [math.Vec3], co: math.Vec3, dir: math.Vec3, mut best: Option<math.Vec3>) {
+    let far = geom.mul3(dir, 1000.0)
+    for i in 1..stroke.len() {
+        let (a, b) = (stroke[i - 1], stroke[i])
+        let hit = geom.isect_line_line_v3(geom.sub3(co, far), geom.add3(co, far), a, b)
+        if hit.count == 0 || !(geom.dist_sq3(hit.p1, hit.p2) < 0.01f32 * 0.01) { continue }
+        let len = geom.dist3(a, b) + 1.0e-4
+        if !(geom.dist3(a, hit.p2) <= len && geom.dist3(b, hit.p2) <= len) { continue }
+        if best is .Some(old) && !(geom.dist_sq3(co, hit.p2) < geom.dist_sq3(co, old)) { continue }
+        best = .Some(hit.p2)
+    }
+}
+
+/// `bmo_fit_edge_loops_to_annotation_exec`: moves each row of the selected edges onto a stroke, the one
+/// used least and nearest. Without strokes onto the line between its ends.
+pub fn fit_to_strokes(mut bm: bmesh.BMesh, rows: [Row], strokes: [Vec<math.Vec3>], p: FitEdgeLoopsToAnnotation) {
+    let used: Vec<u32> = Vec.filled(strokes.len(), 0)
+    let on = Vec.filled(bm.e.len(), false)
+    for e in bm.edges_with(bmesh.SELECT) { on[e.at()] = true }
+    for row in rows {
+        let verts = row.verts.clone()
+        let cos = [v.co(bm) for v in verts]
+        let own = lengths(cos, false)
+        if !(own[own.len() - 1] > 0.0) { continue }
+        let stroke: Vec<math.Vec3> = [cos[0], cos[cos.len() - 1]]
+        if !strokes.is_empty() {
+            let (k, least) = (0u64, std.f32.MAX)
+            for i in 0..strokes.len() {
+                let d = geom.dist_sq3(centroid(cos), centroid(strokes[i]))
+                if i == 0 || used[i] < used[k] || used[i] == used[k] && d < least { k = i; least = d }
+            }
+            used[k] += 1
+            stroke = strokes[k].clone()
+        }
+        // The way round that moves the vertices less.
+        let even = p.method == .SpreadEvenly
+        let back = cos.clone()
+        back.reverse()
+        if moved(back, along_stroke(stroke, back, even)) < moved(cos, along_stroke(stroke, cos, even)) { cos = back; verts.reverse() }
+        if p.method != .Project {
+            let to = along_stroke(stroke, cos, even)
+            for i in 0..verts.len() { bm.v[verts[i].at()].co = step_to(cos[i], to[i], p.factor, p.lock) }
+            continue
+        }
+        for v in verts {
+            let co = v.co(bm)
+            let best: Option<math.Vec3> = .None
+            for e in v.edges(bm) {
+                // Along the edges that lead away from the row.
+                if !on[e.at()] && e.loops(bm).any({ l => on[l.other_edge_loop(bm, v).e(bm).at()] }) {
+                    meets_stroke(stroke, co, geonodes.unit(geom.sub3(e.other_vert(bm, v).co(bm), co)), mut best)
+                }
+            }
+            if best is .None && geom.len_sq3(v.no(bm)) > 1.0e-6 { meets_stroke(stroke, co, geonodes.unit(v.no(bm)), mut best) }
+            if best is .Some(to) { bm.v[v.at()].co = step_to(co, to, p.factor, p.lock) }
+        }
+    }
+}
+
+priv fn moved(a: [math.Vec3], b: [math.Vec3]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..a.len() { sum += geom.dist3(a[i], b[i]) }
+    sum
+}
+
+impl ops.Operator for FitEdgeLoopsToAnnotation {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    /// The document has no annotations yet, so this is always the line between the ends.
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let _ = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            fit_to_strokes(mut bm, rows_of(bm, bm.edges_with(bmesh.SELECT)), [], p)
+            bm.normals_update()
+            true
+        }
+        .Finished
+    }
+}
