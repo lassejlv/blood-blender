@@ -218,4 +218,37 @@ check('uv pack islands', tight, [uv_table(tight, g, {'UV': attribute('UVMap', 'F
 lean = G + 'UVTangent'
 check('uv tangent', lean, [table(lean, g, d, [('Tangent', 'FLOAT_VECTOR')], {'UV': attribute('UVMap', 'FLOAT_VECTOR'), 'Method': m}, count=300, menus=('Method',)) for m in ('Exact', 'Fast') for g in (SUZUV, CUBE) for d in ('CORNER', 'POINT')], (4e-6, 4e-6))
 
+# --- node tools ----------------------------------------------------------------------------------
+TOOL = './../geonodes_check/oracle.py:tool'
+def tooled(geometry, mode, inputs=None):
+    """What Face Set reads on every domain, as attributes. With inputs, after Set Face Set."""
+    nodes, links, at = [node('get', G + 'ToolFaceSet')], [], ['Group Input', 'Geometry']
+    if inputs is not None:
+        plain = {}
+        for k, v in inputs.items():
+            if isinstance(v, Field):
+                ns, ls, out = v.make('f%d' % len(nodes))
+                nodes += ns; links += ls + [out + ['set', k]]
+            else:
+                plain[k] = v
+        nodes.append(node('set', G + 'ToolSetFaceSet', {}, plain))
+        links.append(at + ['set', 'Mesh'])
+        at = ['set', 'Mesh']
+    for d in ('POINT', 'EDGE', 'FACE', 'CORNER'):
+        for socket, kind in (('Face Set', I), ('Exists', 'BOOLEAN')):
+            name = '%s %s' % (socket, d)
+            nodes.append(node(name, G + 'StoreNamedAttribute', {'data_type': kind, 'domain': d}, {'Name': name.lower()}))
+            links += [at + [name, 'Geometry'], ['get', socket, name, 'Value']]
+            at = [name, 'Geometry']
+    ends = [['Geometry', KIND['GEOMETRY']]]
+    return {'interface': {'in': ends, 'out': ends}, 'nodes': nodes, 'links': links + [at + ['Group Output', 'Geometry']], 'geometry': geometry, 'tool': {'mode': mode}, 'inputs': {}, 'props': {}}
+SETS = marked('.sculpt_face_set', I, 'face', 5)
+with open('pkg/geonodes_mesh/' + SETS[2:]) as f:
+    m = json.load(f)
+m['attributes']['.sculpt_face_set']['data'] = [x + 1 for x in m['attributes']['.sculpt_face_set']['data']]  # Sculpt mode gives faces of set 0 a new one.
+C.shape('.sculpt_face_set', m)
+MODES = ('OBJECT', 'EDIT', 'SCULPT')
+check('face set', G + 'ToolFaceSet', [tooled(g, m) for g in (SETS, SUZ) for m in MODES], driver=TOOL)
+check('set face set', G + 'ToolSetFaceSet', [tooled(g, m, i) for g in (SETS, SUZ) for m in MODES for i in ({'Face Set': 3}, {'Face Set': 0, 'Selection': some(4)}, {'Face Set': 7, 'Selection': some(5)}, {'Face Set': Field(I, 6, Min=-2, Max=9)}, {'Face Set': Field(I, 6, Min=-2, Max=9), 'Selection': some(7)})], driver=TOOL)
+
 C.write()
