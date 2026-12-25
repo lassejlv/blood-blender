@@ -23,7 +23,7 @@ TYPES = [("Object", "Object", "Object"), ("Light", "Light AreaLight SpotLight Su
          ("TimelineMarker", "TimelineMarker", "TimeMarker"), ("ViewLayer", "ViewLayer", "ViewLayer"), ("LayerCollection", "LayerCollection", "LayerCollection"), ("Modifier", "Modifier", "ModifierData"),
          ("GreasePencilData", "GreasePencil", "GreasePencil"), ("GreasePencilDataLayer", "GreasePencilLayer", "GreasePencilLayer"), ("GreasePencilMaterial", "MaterialGPencilStyle", "MaterialGPencilStyle")]
 NODE = ("hide", "lock", "select", "use_onion_skinning", "use_masks", "channel_color")
-SKIP = {("Object", "modifiers"), ("Object", "material_slots"), ("Mesh", "attributes"), ("Mesh", "materials"), ("Curve", "splines"), ("Curve", "materials"), ("Curve", "text"), ("Curve", "kind"), ("TextSettings", "body"), ("Modifier", "type"), ("Object", "mode"), ("Material", "is_grease_pencil"),
+SKIP = {("Material", "node_tree"), ("World", "node_tree"), ("Light", "node_tree"), ("Object", "modifiers"), ("Object", "material_slots"), ("Mesh", "attributes"), ("Mesh", "materials"), ("Curve", "splines"), ("Curve", "materials"), ("Curve", "text"), ("Curve", "kind"), ("TextSettings", "body"), ("Modifier", "type"), ("Object", "mode"), ("Material", "is_grease_pencil"),
         # Layers and groups share these; they are in a table of their own.
         *(("GreasePencilDataLayer", id) for id in NODE)}
 
