@@ -165,10 +165,11 @@ def console(case, w):
 
 
 def key_of(case):
-    return json.dumps({k: case[k] for k in sorted(case) if k in ("feature", "texts", "clipboard", "props", "space", "times", "steps", "select")}, sort_keys=True, ensure_ascii=False)
+    return json.dumps({k: case[k] for k in sorted(case) if k in ("feature", "texts", "clipboard", "props", "space", "times", "steps", "select", "tree", "start", "click")}, sort_keys=True, ensure_ascii=False)
 
 
 def recorded(case, w):
-    """The answer of a Blender with a window, from fixtures/clip.py."""
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "clip.json"), encoding="utf-8") as f:
+    """The answer of a Blender with a window, from fixtures/clip.py or fixtures/files.py."""
+    name = "files.json" if case["feature"].startswith("op.file.") else "clip.json"
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", name), encoding="utf-8") as f:
         return json.load(f)[key_of(case)]
