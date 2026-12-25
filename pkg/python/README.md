@@ -30,7 +30,13 @@ Blender's Python files run as they are: `bpy/__init__.py`, `_bpy_types.py`, `bpy
 
 **Types.** `lib/_bpy/rna.json.xz` says what each type of `bpy.types` is called, based on and has, and how it starts out. `tools/rna.py` makes it inside the real Blender. A property then goes to the property system of `pkg/core` by its path, so what the document has there needs no code here. `getter`, `setter` and `sources` in `lib/_bpy` are for what the document stores in another way, such as the vertices of a mesh, or not at all, such as `matrix_world`.
 
-**What is missing.** `circularize`, `flatten`, `relax_edge_loops` and `space_edge_loops_evenly` of `bmesh.ops` raise an error. A property that the document does not have reads as Blender's default. What a script sets there is kept while the program runs, and a warning says once that it changes nothing. A function that is missing raises `NotImplementedError`, an operator that is missing the `AttributeError` that Blender raises for a name it does not know.
+**Made inside Blender.** `tools` has the scripts that make the other tables too: `keymaps.json`, `sockets.json`, `options.json` (options of operators) and `startup.json.xz` (window, screens, workspaces, palette and line style of a new file). `units.py` and `macros.py` read Blender's source.
+
+**Kept, not saved.** `pkg/core` has no place for texts, brushes, palettes, textures, masks, line styles, particle settings, screens and workspaces. `lib/_bpy/kept.py` holds them while the program runs, and a warning says so once.
+
+**Drivers.** The update of the scene works out simple expressions itself. What needs Python it leaves in `Doc.asked`; `lib/_bpy/drivers.py` answers and updates again. The app does not answer yet, so there such a driver keeps its last value unless a script runs.
+
+**What is missing.** `gpu`, `gpu_extras`, `blf`, `aud` and `freestyle`. Modifiers of F-curves cannot be reached. Keymaps and draw handlers are kept, but no window uses them yet. A property that the document does not have reads as Blender's default. What a script sets there is kept while the program runs, and a warning says once that it changes nothing. A function that is missing raises `NotImplementedError`, an operator that is missing the `AttributeError` that Blender raises for a name it does not know.
 
 ## Checks
 
