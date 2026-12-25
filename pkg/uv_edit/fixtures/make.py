@@ -514,6 +514,17 @@ def rip(rng, obj, case):
     return {"location": near_place(rng, obj)}
 
 
+def layout(rng, obj, case):
+    case["materials"] = ["a", "b", rng.choice(("a", ""))]
+    case["colors"] = {"a": [0.8, 0.25, 0.1, 1.0], "b": [0.125, 0.5, 0.875, 1.0]}
+    name = rng.choice(("layout", "old.1001.png", "old.u1_v2.svg", "a.b.eps", "UPPER.PNG"))
+    return {"filepath": name, "mode": MODES_OF_FILES[case["index"] % 3], "export_tiles": rng.choice(("NONE", "UDIM", "UV")), "export_all": rng.random() < 0.4,
+            "modified": rng.random() < 0.3, "size": rng.choice(([64, 64], [100, 40])), "opacity": rng.choice((0.25, 0.0, 1.0, 0.333))}
+
+
+MODES_OF_FILES = ("SVG", "EPS", "PNG")
+
+
 def merge(rng):
     how = rng.choice(({}, {"use_unselected": True}, {"use_shared_vertex": True}))
     return {"threshold": rng.choice((0.02, 0.12, 0.3)), **how}
@@ -578,6 +589,7 @@ SETS = {
     "shortest_path_select": (90, path_select, {"large": False}),
     "shortest_path_pick": (90, path_pick, {"large": False}),
     "rip": (90, rip, {"part": 0.15, "alone": True}),
+    "export_layout": (45, layout, {"part": 0.5, "alone": True, "large": False}),
     "select_similar": (90, similar, {"part": 0.12, "pins": 0.3, "space": True}),
 }
 

@@ -23,6 +23,7 @@ import ctypes
 
 import bmesh
 import bpy
+import numpy
 
 import drivers
 import items
@@ -203,6 +204,57 @@ def changed(specs, before, after):
     """Whether more happened than working out the UV editor's own selection from that of the mesh."""
     skip = lambda s, spec: {k: v for k, v in s.items() if k not in ("own", "valid") or "uv" in spec}
     return any(skip(a, spec) != skip(b, spec) for spec, a, b in zip(specs, before, after))
+
+
+def tidy(text):
+    """The lines of a file without the one that says who wrote it, colours numbered as they come up."""
+    lines = [l for l in text.split("\n") if not l.startswith(("<desc>", "%%Creator"))]
+    used = list(dict.fromkeys(l for l in lines if l.startswith("COLOR_")))
+    if not used:
+        return lines
+    starts = [i for i, l in enumerate(lines) if l.startswith("/COLOR_")]
+    first, size = starts[0], 6
+    blocks = {lines[i][1:].split(" ")[0]: lines[i:i + size] for i in starts}
+    middle = [l.replace(name, "COLOR_%d" % k) for k, name in enumerate(used) for l in blocks[name]]
+    rest = [("COLOR_%d" % used.index(l)) if l in used else l for l in lines[first + size * len(starts):]]
+    return lines[:first] + middle + rest
+
+
+def export(case, w):
+    """uv.export_layout, and what is in the files."""
+    import gpu
+    import os
+    import tempfile
+    ob = add("subject", case)
+    bpy.context.view_layer.objects.active = ob
+    for name, color in case.get("colors", {}).items():
+        bpy.data.materials[name].diffuse_color = color
+    bpy.context.view_layer.update()
+    if case["props"]["mode"] == "PNG":
+        gpu.init()
+    out = {}
+    with tempfile.TemporaryDirectory() as folder:
+        props = {**case["props"], "filepath": os.path.join(folder, case["props"]["filepath"])}
+        assert bpy.ops.uv.export_layout("EXEC_DEFAULT", **props) == {"FINISHED"}
+        names = sorted(os.listdir(folder))
+        out["files"] = items.text(names)
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.lower().endswith(".png"):
+                # Colours times their alpha, as they were drawn: without it, one step of the 256 is many
+                # where little is covered.
+                im = bpy.data.images.load(path)
+                im.colorspace_settings.name = "Non-Color"
+                im.alpha_mode = "CHANNEL_PACKED"
+                p = numpy.empty(im.size[0] * im.size[1] * 4, numpy.float32)
+                im.pixels.foreach_get(p)
+                p = p.reshape(-1, 4)
+                p[:, :3] *= p[:, 3:]
+                out["picture " + name] = items.image(p, im.size[0], im.size[1], 4, w)
+            else:
+                with open(path, encoding="utf-8") as f:
+                    out["file " + name] = items.text(tidy(f.read()))
+    return {"out": out, "changed": bool(names)}
 
 
 def run(case, w):
