@@ -40,13 +40,46 @@ def furnish():
     bpy.data.materials.new("kept").use_fake_user = True
 
 
+def rig():
+    """An armature in pose mode, a mesh whose vertex groups follow its bones and a constraint on one."""
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.ops.object.armature_add(location=(0, 0, 0))
+    ob = bpy.context.object
+    bpy.ops.object.mode_set(mode="EDIT")
+    bones = ob.data.edit_bones
+    for name, parent in (("hand.L", "Bone"), ("hand.R", "Bone"), ("tip", "hand.L")):
+        b = bones.new(name)
+        b.head, b.tail = (0, 0, 1), (0, 0, 2)
+        b.parent = bones[parent]
+    bpy.ops.object.mode_set(mode="POSE")
+    cube = bpy.data.objects["Cube"]
+    cube.modifiers.new("Armature", "ARMATURE").object = ob
+    for name in ("Bone", "hand.L", "other"):
+        cube.vertex_groups.new(name=name)
+    con = ob.pose.bones["tip"].constraints.new("COPY_LOCATION")
+    con.target, con.subtarget = ob, "hand.R"
+    for b in ob.pose.bones:
+        b.select = b.name.startswith("hand")
+    ob.data.bones.active = ob.data.bones["Bone"]
+
+
+def bones():
+    ob = bpy.context.object
+    if ob is None or ob.type != "ARMATURE":
+        return []
+    return [*(f"bone {b.name} in {b.parent.name if b.parent else '-'}" for b in ob.data.bones), *(f"group {g.name}" for g in bpy.data.objects["Cube"].vertex_groups),
+            f"subtarget {next(c for b in ob.pose.bones for c in b.constraints).subtarget}"]
+
+
 def listing():
     out = [f"{store} {name}" for store in LISTS for name in sorted(x.name for x in getattr(bpy.data, store) if x.name != "Dots Stroke")]
-    return [*out, *(f"marker {m.name}" for m in bpy.context.scene.timeline_markers)]
+    return [*out, *bones(), *(f"marker {m.name}" for m in bpy.context.scene.timeline_markers)]
 
 
 def names(case, writer):
     furnish()
+    if case.get("rig"):
+        rig()
     before = listing()
     props = dict(case.get("props", {}))
     if case["feature"] == "op.outliner.orphans_purge":
