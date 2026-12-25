@@ -209,21 +209,21 @@ metal::float3x3 basis_up(
     metal::float3 n
 ) {
     float s = (n.z >= 0.0) ? 1.0 : -1.0;
-    float a_2 = -1.0 / (s + n.z);
-    float b_2 = (n.x * n.y) * a_2;
-    return metal::float3x3(metal::float3(1.0 + (((s * n.x) * n.x) * a_2), s * b_2, -(s) * n.x), metal::float3(b_2, s + ((n.y * n.y) * a_2), -(n.y)), n);
+    float a_3 = -1.0 / (s + n.z);
+    float b_3 = (n.x * n.y) * a_3;
+    return metal::float3x3(metal::float3(1.0 + (((s * n.x) * n.x) * a_3), s * b_3, -(s) * n.x), metal::float3(b_3, s + ((n.y * n.y) * a_3), -(n.y)), n);
 }
 
 metal::float3x3 basis_incident(
     metal::float3 up,
     metal::float3 forward
 ) {
-    float c_2 = metal::dot(up, forward);
-    if (c_2 > 0.999999) {
+    float c_4 = metal::dot(up, forward);
+    if (c_4 > 0.999999) {
         metal::float3x3 _e5 = basis_up(up);
         return _e5;
     }
-    metal::float3 x_3 = metal::normalize(forward - (up * c_2));
+    metal::float3 x_3 = metal::normalize(forward - (up * c_4));
     return metal::float3x3(x_3, metal::cross(up, x_3), up);
 }
 
@@ -245,9 +245,9 @@ metal::float3 oct_to_direction(
 ) {
     metal::float3 v_5 = {};
     metal::float2 co_1 = (uv_2 * 2.0) - metal::float2(1.0);
-    metal::float2 a_3 = metal::abs(co_1);
-    v_5 = metal::float3(co_1, 1.0 - (a_3.x + a_3.y));
-    if ((a_3.x + a_3.y) > 1.0) {
+    metal::float2 a_4 = metal::abs(co_1);
+    v_5 = metal::float3(co_1, 1.0 - (a_4.x + a_4.y));
+    if ((a_4.x + a_4.y) > 1.0) {
         float _e28 = v_5.z;
         v_5 = metal::float3((metal::abs(co_1.yx) - metal::float2(1.0)) * -(metal::sign(co_1)), _e28);
     }
@@ -270,11 +270,11 @@ metal::float3 normal_unpack(
 }
 
 metal::float3 clamp_brightness(
-    metal::float3 c,
+    metal::float3 c_1,
     float limit
 ) {
-    float _e3 = max3_(metal::abs(c));
-    return (_e3 > limit) ? (c * (limit / _e3)) : c;
+    float _e3 = max3_(metal::abs(c_1));
+    return (_e3 > limit) ? (c_1 * (limit / _e3)) : c_1;
 }
 
 metal::float4 sh_coef(
@@ -302,8 +302,8 @@ float roughness_to_lod(
 float lod_to_roughness(
     float lod
 ) {
-    float a_4 = lod / 4.0;
-    return (((-(metal::sqrt((((4.0 * a_4) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_4) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
+    float a_5 = lod / 4.0;
+    return (((-(metal::sqrt((((4.0 * a_5) * 0.6) * 0.16) + (0.16 * 0.16))) + ((2.0 * a_5) * 0.6)) + 0.16) / ((2.0 * 0.6) * 0.6)) * 0.7;
 }
 
 float roughness_to_mix(
@@ -329,9 +329,79 @@ metal::float2 probe_uv(
 }
 
 metal::float3 to_srgb(
-    metal::float3 c_1
+    metal::float3 c_2
 ) {
-    return metal::select((1.055 * metal::pow(metal::max(c_1, metal::float3(0.0)), metal::float3(0.41666666))) - metal::float3(0.055), 12.92 * c_1, c_1 < metal::float3(0.0031308));
+    return metal::select((1.055 * metal::pow(metal::max(c_2, metal::float3(0.0)), metal::float3(0.41666666))) - metal::float3(0.055), 12.92 * c_2, c_2 < metal::float3(0.0031308));
+}
+
+metal::float3 agx_at(
+    metal::int3 p_4,
+    metal::texture3d<float, metal::access::sample> agx_tx
+) {
+    metal::float4 _e3 = (uint(0) < agx_tx.get_num_mip_levels() && metal::all(metal::uint3(p_4) < metal::uint3(agx_tx.get_width(0), agx_tx.get_height(0), agx_tx.get_depth(0))) ? agx_tx.read(metal::uint3(p_4), 0): DefaultConstructible());
+    return _e3.xyz;
+}
+
+metal::int3 naga_f2i32(metal::float3 value) {
+    return static_cast<metal::int3>(metal::clamp(value, -2147483600.0, 2147483500.0));
+}
+
+metal::float3 agx(
+    metal::float3 c_3,
+    metal::texture3d<float, metal::access::sample> agx_tx
+) {
+    metal::int3 a_2 = metal::int3(1, 0, 0);
+    metal::int3 b_2 = metal::int3(1, 1, 0);
+    metal::float3 k = {};
+    metal::float3x3 gamut = metal::float3x3(metal::float3(0.5593711, 0.076220706, 0.06552671), metal::float3(0.30478334, 0.7879718, 0.16454676), metal::float3(0.13584556, 0.13580747, 0.7699265));
+    metal::float3 stops = (metal::log2(metal::max(gamut * c_3, metal::float3(0.000000000000000000000000000000000000011754944))) * 0.04) + metal::float3(0.49895722);
+    metal::float3 at = metal::clamp(stops, metal::float3(0.0), metal::float3(1.0)) * 56.0;
+    metal::int3 lo = metal::min(naga_f2i32(at), metal::int3(55));
+    metal::float3 f = at - static_cast<metal::float3>(lo);
+    k = f;
+    if (f.x >= f.y) {
+        if (f.y >= f.z) {
+        } else {
+            if (f.x >= f.z) {
+                b_2 = metal::int3(1, 0, 1);
+                k = f.xzy;
+            } else {
+                a_2 = metal::int3(0, 0, 1);
+                b_2 = metal::int3(1, 0, 1);
+                k = f.zxy;
+            }
+        }
+    } else {
+        if (f.z >= f.y) {
+            a_2 = metal::int3(0, 0, 1);
+            b_2 = metal::int3(0, 1, 1);
+            k = f.zyx;
+        } else {
+            if (f.z >= f.x) {
+                a_2 = metal::int3(0, 1, 0);
+                b_2 = metal::int3(0, 1, 1);
+                k = f.yzx;
+            } else {
+                a_2 = metal::int3(0, 1, 0);
+                k = f.yxz;
+            }
+        }
+    }
+    metal::float3 _e100 = agx_at(lo, agx_tx);
+    float _e102 = k.x;
+    metal::int3 _e106 = a_2;
+    metal::float3 _e108 = agx_at(as_type<metal::int3>(as_type<metal::uint3>(lo) + as_type<metal::uint3>(_e106)), agx_tx);
+    float _e110 = k.x;
+    float _e112 = k.y;
+    metal::int3 _e116 = b_2;
+    metal::float3 _e118 = agx_at(as_type<metal::int3>(as_type<metal::uint3>(lo) + as_type<metal::uint3>(_e116)), agx_tx);
+    float _e120 = k.y;
+    float _e122 = k.z;
+    metal::float3 _e129 = agx_at(as_type<metal::int3>(as_type<metal::uint3>(lo) + as_type<metal::uint3>(metal::int3(1))), agx_tx);
+    float _e131 = k.z;
+    metal::float3 out = (((_e100 * (1.0 - _e102)) + (_e108 * (_e110 - _e112))) + (_e118 * (_e120 - _e122))) + (_e129 * _e131);
+    metal::float3 _e140 = to_srgb(metal::pow(metal::max(out, metal::float3(0.0)), metal::float3(2.4)));
+    return _e140;
 }
 
 struct vsInput {
@@ -385,10 +455,10 @@ fragment fs_addOutput fs_add(
             uint _e29 = i_1;
             metal::float4 t = uint(_e29) < 16 ? film.texels.inner[_e29] : DefaultConstructible();
             metal::int2 _e40 = metal::clamp(as_type<metal::int2>(as_type<metal::uint2>(naga_f2i32(frag.xy)) + as_type<metal::uint2>(naga_f2i32(t.xy))), metal::int2(0), last);
-            metal::float4 c_3 = (uint(0) < from_tx.get_num_mip_levels() && metal::all(metal::uint2(_e40) < metal::uint2(from_tx.get_width(0), from_tx.get_height(0))) ? from_tx.read(metal::uint2(_e40), 0): DefaultConstructible());
-            if (metal::all(c_3 == c_3)) {
+            metal::float4 c_5 = (uint(0) < from_tx.get_num_mip_levels() && metal::all(metal::uint2(_e40) < metal::uint2(from_tx.get_width(0), from_tx.get_height(0))) ? from_tx.read(metal::uint2(_e40), 0): DefaultConstructible());
+            if (metal::all(c_5 == c_5)) {
                 metal::float4 _e45 = sum;
-                sum = _e45 + (metal::float4(metal::min(c_3.xyz, metal::float3(65504.0)), 1.0 - c_3.w) * t.z);
+                sum = _e45 + (metal::float4(metal::min(c_5.xyz, metal::float3(65504.0)), 1.0 - c_5.w) * t.z);
             }
         }
     }
@@ -423,12 +493,36 @@ fragment fs_showOutput fs_show(
   metal::float4 frag_2 [[position]]
 , constant Film& film [[buffer(1)]]
 , metal::texture2d<float, metal::access::sample> from_tx [[texture(8)]]
+, metal::texture3d<float, metal::access::sample> agx_tx [[texture(10)]]
 ) {
+    metal::float3 c = {};
+    bool local = {};
     metal::int2 _e3 = naga_f2i32(frag_2.xy);
     metal::float4 _e5 = (uint(0) < from_tx.get_num_mip_levels() && metal::all(metal::uint2(_e3) < metal::uint2(from_tx.get_width(0), from_tx.get_height(0))) ? from_tx.read(metal::uint2(_e3), 0): DefaultConstructible());
     float _e9 = film.total.x;
-    metal::float4 c_4 = _e5 / metal::float4(_e9);
+    metal::float4 sum_1 = _e5 / metal::float4(_e9);
     float _e16 = film.total.z;
-    metal::float3 _e18 = to_srgb(c_4.xyz * _e16);
-    return fs_showOutput { metal::float4(_e18, c_4.w) };
+    c = sum_1.xyz * _e16;
+    if (sum_1.w > 0.0) {
+        local = sum_1.w < 1.0;
+    } else {
+        local = false;
+    }
+    bool _e28 = local;
+    if (_e28) {
+        metal::float3 _e29 = c;
+        c = _e29 / metal::float3(sum_1.w);
+    }
+    float _e37 = film.texels.inner[0].w;
+    if (_e37 == 1.0) {
+        metal::float3 _e40 = c;
+        metal::float3 _e41 = agx(_e40, agx_tx);
+        c = _e41;
+    } else {
+        metal::float3 _e42 = c;
+        metal::float3 _e43 = to_srgb(_e42);
+        c = _e43;
+    }
+    metal::float3 _e44 = c;
+    return fs_showOutput { metal::float4(_e44, sum_1.w) };
 }

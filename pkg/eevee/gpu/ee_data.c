@@ -9,6 +9,9 @@
 static const unsigned char utility[] = {
 #embed "../data/utility.bin"
 };
+static const unsigned char agx[] = {
+#embed "../data/agx.bin"
+};
 #ifdef __APPLE__
 static const unsigned char surface[] = {
 #embed "../shaders/msl/surface.metal"
@@ -62,7 +65,7 @@ static const struct { const unsigned char *bytes; size_t len; } files[] = {
     FILE_OF(common),
 #endif
     FILE_OF(surface), FILE_OF(light), FILE_OF(probe), FILE_OF(film),
-    FILE_OF(surface_calls), FILE_OF(light_calls), FILE_OF(probe_calls), FILE_OF(film_calls),
+    FILE_OF(surface_calls), FILE_OF(light_calls), FILE_OF(probe_calls), FILE_OF(film_calls), FILE_OF(agx),
 };
 
 // How long a file is; at most `cap` bytes of it are copied.
