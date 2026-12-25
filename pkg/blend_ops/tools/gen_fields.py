@@ -23,7 +23,7 @@ TYPES = [("Object", "Object", "Object"), ("Light", "Light AreaLight SpotLight Su
          ("TimelineMarker", "TimelineMarker", "TimeMarker"), ("ViewLayer", "ViewLayer", "ViewLayer"), ("LayerCollection", "LayerCollection", "LayerCollection"), ("Modifier", "Modifier", "ModifierData"),
          ("GreasePencilData", "GreasePencil", "GreasePencil"), ("GreasePencilDataLayer", "GreasePencilLayer", "GreasePencilLayer"), ("GreasePencilMaterial", "MaterialGPencilStyle", "MaterialGPencilStyle")]
 NODE = ("hide", "lock", "select", "use_onion_skinning", "use_masks", "channel_color")
-SKIP = {("Object", "modifiers"), ("Object", "material_slots"), ("Mesh", "attributes"), ("Mesh", "materials"), ("Curve", "splines"), ("Curve", "materials"), ("Curve", "text"), ("Curve", "kind"), ("TextSettings", "body"), ("Modifier", "type"), ("Object", "mode"), ("Material", "is_grease_pencil"),
+SKIP = {("Material", "node_tree"), ("World", "node_tree"), ("Light", "node_tree"), ("Object", "modifiers"), ("Object", "material_slots"), ("Mesh", "attributes"), ("Mesh", "materials"), ("Curve", "splines"), ("Curve", "materials"), ("Curve", "text"), ("Curve", "kind"), ("TextSettings", "body"), ("Modifier", "type"), ("Object", "mode"), ("Material", "is_grease_pencil"),
         # Layers and groups share these; they are in a table of their own.
         *(("GreasePencilDataLayer", id) for id in NODE)}
 
@@ -44,6 +44,7 @@ def constants():
                 if m.group(2):
                     e = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", m.group(2))
                     e = re.sub(r"static_cast<[\w ]+>", "", e)
+                    e = re.sub(r"\b(?:u?int|short|char)\(", "(", e)
                     e = re.sub(r"[A-Za-z_]\w*", lambda k: str(out.get(k.group(0), "None")), e)
                     try:
                         last = eval(e, {})
@@ -172,6 +173,8 @@ def table(core, rna, const, fields, struct):
             how = ".Pointer"
         elif kind == "str":
             how = ".Text"
+        elif (core, name) == ("RenderSettings", "engine"):
+            how = ".Name(%s)" % text("BLENDER_EEVEE BLENDER_WORKBENCH CYCLES")
         elif p.type == "ENUM" and p.is_enum_flag:
             how = ".Flags(%s)" % text(" ".join("%s=%d" % (i.identifier, i.value) for i in p.enum_items))
         elif p.type == "ENUM":

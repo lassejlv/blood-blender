@@ -17,6 +17,10 @@ The live `setting.cycles.bake_type` sweep compares all twelve types at one and f
 
 `use_selected_to_active` copies what the other selected objects show onto the active one. The rays start `cage_extrusion` off its surface, or at the object in `cage_object`, and go as far as `max_ray_distance`. `margin_type` paints around the islands with the face across the seam (`ADJACENT_FACES`) or by spreading what is there (`EXTEND`); tangent normals and UVs always spread, as in Blender. `target: "VERTEX_COLORS"` writes the active color attribute of the mesh, on points or corners. Tangent normals use MikkTSpace. Not done: multires baking and painting into an image data-block that is already there. Two habits of Blender 5.3.1 are not copied: a UV bake is black there unless a material reads the map, and `save_mode: "EXTERNAL"` is accepted but ignored in both.
 
+## Compositing
+
+When the scene has compositor effects and `render.use_compositing` is on, `render.render` runs them on the finished passes, and Render Result is what they make of it (`compose.blood`, over `pkg/compositor`). The passes are those of the request and those the view layer has switched on, such as `use_pass_z`. Files the effects read are read before the render starts, and those of File Output nodes are written with it. `Job.publish` does the same for a render in the window.
+
 ## Window and MCP
 
 For the four-channel `Vector` pass, request `use_pass_vector` with motion blur off. Previous and next frame displacements use pixel units and divide by the number of surface samples, not the full sample count. This path supports perspective and orthographic cameras.

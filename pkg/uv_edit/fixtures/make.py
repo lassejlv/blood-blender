@@ -594,6 +594,24 @@ SETS = {
 }
 
 
+def moved(props):
+    """Cases for a transform: with every pivot."""
+    def make(rng, obj, case):
+        case["space"] = {"cursor": near_place(rng, obj), "pivot": rng.choice(("BOUNDING_BOX_CENTER", "MEDIAN_POINT", "CURSOR", "INDIVIDUAL_ORIGINS")), "view": [-0.5, 1.5, -0.5, 1.5]}
+        if rng.random() < 0.5:
+            case["space"]["image"] = rng.choice(([300, 900], [64, 128], [640, 200]))
+        return props(rng)
+    return make
+
+
+pair = lambda rng, a, b: [round(rng.uniform(a, b), 4), round(rng.uniform(a, b), 4)]
+SETS.update({
+    "translate": (40, moved(lambda rng: {"value": pair(rng, -0.7, 0.7)}), {"part": 0.4}),
+    "rotate": (40, moved(lambda rng: {"value": round(rng.uniform(-4, 4), 4)}), {"part": 0.4}),
+    "resize": (40, moved(lambda rng: {"value": pair(rng, -1, 2.5)}), {"part": 0.4}),
+})
+
+
 # Cases that take Blender more than 20 seconds. The port ends on them too, but as slowly on some.
 SLOW = {"pack_islands": (2, 9, 16, 23, 33, 58)}
 

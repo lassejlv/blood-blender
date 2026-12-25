@@ -11,36 +11,38 @@ One cube with a Subdivision Surface and an Array modifier.
 A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
 
 <!-- status: written by tools/parity/parity readme -->
-**1,663 of 4,156 features done (40.0%)**, counted on 24 December 2026.
+**2,093 of 4,156 features done (50.4%)**, counted on 25 December 2026.
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
+| Armature | 106 | 106 | 100.0% |
 | Geometry | 21 | 21 | 100.0% |
 | Function nodes | 53 | 54 | 98.1% |
+| Constraint | 46 | 47 | 97.9% |
 | Transform | 30 | 31 | 96.8% |
-| Armature | 101 | 106 | 95.3% |
+| Compositor nodes | 82 | 86 | 95.3% |
+| Mesh | 153 | 162 | 94.4% |
+| Modifiers | 46 | 49 | 93.9% |
 | Physics | 107 | 114 | 93.9% |
-| Modifiers | 45 | 49 | 91.8% |
-| Animation | 210 | 230 | 91.3% |
+| Animation | 211 | 230 | 91.7% |
 | Shared nodes | 13 | 15 | 86.7% |
-| Mesh | 132 | 162 | 81.5% |
-| Constraint | 37 | 47 | 78.7% |
-| Object | 206 | 270 | 76.3% |
+| Geometry nodes | 228 | 279 | 81.7% |
+| Object | 213 | 270 | 78.9% |
+| Node editor | 76 | 103 | 73.8% |
 | 3D view | 52 | 71 | 73.2% |
 | Curve | 76 | 107 | 71.0% |
-| Shader nodes | 66 | 101 | 65.3% |
-| Geometry nodes | 173 | 279 | 62.0% |
+| Shader nodes | 70 | 101 | 69.3% |
 | Paint and sculpt | 99 | 181 | 54.7% |
+| Formats | 38 | 86 | 44.2% |
+| Render settings | 191 | 470 | 40.6% |
+| Render | 53 | 140 | 37.9% |
+| Interface | 108 | 357 | 30.3% |
 | UV | 13 | 53 | 24.5% |
-| Interface | 84 | 357 | 23.5% |
-| Render settings | 109 | 470 | 23.2% |
-| Render | 27 | 140 | 19.3% |
 | Files and assets | 6 | 138 | 4.3% |
 | Editors | 2 | 46 | 4.3% |
-| Formats | 1 | 86 | 1.2% |
 
 <details>
-<summary>10 areas with nothing done yet</summary>
+<summary>8 areas with nothing done yet</summary>
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
@@ -48,9 +50,7 @@ A feature counts as done when its result matches the real Blender 5.3.1 on the s
 | Sequencer | 0 | 149 | 0.0% |
 | Tools | 0 | 131 | 0.0% |
 | Tracking and masks | 0 | 124 | 0.0% |
-| Node editor | 0 | 103 | 0.0% |
 | Add-ons | 0 | 99 | 0.0% |
-| Compositor nodes | 0 | 86 | 0.0% |
 | Python | 0 | 57 | 0.0% |
 | Image editor | 0 | 49 | 0.0% |
 | Texture nodes | 0 | 45 | 0.0% |

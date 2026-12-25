@@ -278,6 +278,8 @@ def run(case, w):
     props = {k: set(v) if isinstance(v, list) and (not v or isinstance(v[0], str)) else v for k, v in case.get("props", {}).items()}
     if "path" in props:
         props["path"] = [{"name": "", **p} for p in props["path"]]
+    if module == "transform" and isinstance(props["value"], list):
+        props["value"] = [*props["value"], 1 if name == "resize" else 0]
     # The areas come out the same size when the editor was changed once.
     drivers.window_override("UV")
     with drivers.window_override("UV" if "space" in case else "VIEW_3D"):

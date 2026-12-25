@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/kernel/film/denoising_passes.h, kernel/geom/primitive.h,
+// kernel/camera/camera.h (Apache-2.0, Blender Foundation).
+//
+// The passes that tell a denoiser what a pixel shows: colour, normal, roughness, depth and motion.
+
+namespace trace
+
+/// The denoising part of `film_write_emission_or_background_pass`.
+@inline(always)
+fn Film.add_denoising_light(f: Film, mut row: [f32], p: Path, l: math.Vec3) {
+    if p.flag & PATH_DENOISING != 0 { f.add3(mut row, p.at, PASS_DENOISING_ALBEDO, mul3(p.denoising, l)) }
+}
+
+/// `denoising_depth_compute`: how far the ray came, or how much deeper that is in the picture.
+fn denoising_depth(k: Kernel, f: Film, p: Path, s: Shading) -> f32 {
+    let c = k.camera
+    let d = s.ray_length - p.ray.tmin
+    let depth = if f.follow_reflections { d } else { c.depth(s.p) - c.depth(madd(s.p, s.wi, d)) }
+    if p.bounce == 0 && p.transparent_bounce == 0 && p.volume_bounds == 0 && c.near > 0.0 {
+        depth += if f.follow_reflections && c.lens is .Perspective { .. } { c.near / s.wi.neg().dot(c.world.column(2)) } else { c.near }
+    }
+    finite_or_zero(depth * average3(p.denoising))
+}
+
+priv fn finite_or_zero(v: f32) -> f32 { if finite(v) { v } else { 0.0 } }
+
+/// `film_write_denoising_features_surface`. `flag` is the path's from before the data passes were written.
+fn Film.add_denoising_surface<M: Materials>(f: Film, k: Kernel, m: M, mut row: [f32], mut p: Path, s: Shading, flag: u32) {
+    let normal = ZERO3
+    let diffuse = ZERO3
+    let specular = ZERO3
+    let clear = ZERO3
+    let rough: f32 = 0.0
+    let sum: f32 = 0.0
+    let dull: f32 = 0.0
+    for l in s.lobes {
+        if l.class & LOBE_SURFACE == 0 { continue }
+        if l.class == LOBE_TRANSPARENT { clear = clear.add(l.weight); continue }
+        let albedo = Materials.albedo(m, k, s, l, true, true)
+        let weight = average3(albedo)
+        let strand = Materials.is_strand(m, l)
+        normal = madd(normal, if strand { safe_normalize(s.dpdu) } else { l.n }, weight)
+        let r = if l.class == LOBE_PORTAL { 0.0 } else { Materials.roughness_squared(m, l).sqrt() }
+        let share = if strand { 1.0 } else { smoothstep(r / 0.15) }
+        if f.roughness_weighting {
+            diffuse = madd(diffuse, albedo, share)
+            specular = madd(specular, albedo, 1.0 - share)
+        } else if l.class & (LOBE_DIFFUSE | LOBE_SUBSURFACE) != 0 { diffuse = diffuse.add(albedo) }
+        else if l.class & (LOBE_GLOSSY | LOBE_GLASS) != 0 { specular = specular.add(albedo) }
+        rough += r.sqrt() * weight
+        sum += weight
+        dull += weight * share
+    }
+    let total = sum + average3(clear)
+    let here: f32 = 0.0
+    if sum > 0.0 {
+        normal = normal.scale(1.0 / sum)
+        rough /= sum
+        here = smoothstep(dull / sum / 0.5)
+    }
+    let later = 1.0 - here
+    if !f.follow_reflections { here = 1.0 }
+    let through = average3(p.denoising)
+    if p.bounce == 0 || f.follow_reflections {
+        f.add1(mut row, p.at, PASS_DENOISING_DEPTH, denoising_depth(k, f, p, s))
+        if here > 0.0 {
+            let solid = if total > 0.0 { sum / total } else { 1.0 }
+            f.add3(mut row, p.at, PASS_DENOISING_NORMAL, ensure_finite3(k.camera.from_world.dir(normal).scale(solid * here * through)))
+            f.add3(mut row, p.at, PASS_DENOISING_ALBEDO, ensure_finite3(mul3(diffuse.scale(here), p.denoising)))
+        }
+    }
+    if p.bounce == 0 {
+        f.add1(mut row, p.at, PASS_DENOISING_ROUGHNESS, finite_or_zero(rough * through))
+        f.add3(mut row, p.at, PASS_DENOISING_SPECULAR_ALBEDO, ensure_finite3(mul3(specular, p.denoising)))
+        let limit = k.settings.pass_alpha_threshold
+        if f.has(PASS_DENOISING_BACKWARD_MOTION) && flag & PATH_SINGLE_PASS_DONE == 0
+            && (s.flag & (SR_TRANSPARENT | SR_PORTAL) == 0 || limit == 0.0 || average3(s.opacity()) >= limit) {
+            f.add_backward_motion(k, mut row, p.at, s)
+        }
+    } else if p.bounce == 1 && flag & PATH_REFLECT != 0 && f.has(PASS_DENOISING_SPECULAR_MOTION) { f.add_specular_motion(k, mut row, p, s) }
+    let next = if !f.follow_reflections && !f.has(PASS_DENOISING_SPECULAR_MOTION) { clear } else { madd(clear, specular, later) }
+    if max3(abs3(next)) > 0.0001 { p.denoising = mul3(p.denoising, if f.follow_reflections { next } else { clear }) }
+    else { p.flag &= ~PATH_DENOISING }
+}
+
+/// `primitive_motion_vector_backward_depth_delta`
+priv fn Film.add_backward_motion(f: Film, k: Kernel, mut row: [f32], at: u64, s: Shading) {
+    if k.motion_pass.len() != 2 { return }
+    let step: view MotionStep = k.motion_pass[0]
+    let now = motion_center(k, s)
+    let before = at_frame(s, k, step, now)
+    let v = step.projection.point(before).sub(k.camera.world_to_raster.point(now))
+    f.add3(mut row, at, PASS_DENOISING_BACKWARD_MOTION, v3(v.x, v.y, step.from_world.point(before).z - k.camera.from_world.point(now).z))
+}
+
+/// `primitive_motion_vector_reflection`: how what a mirror shows moves in the picture.
+priv fn Film.add_specular_motion(f: Film, k: Kernel, mut row: [f32], p: Path, s: Shading) {
+    if k.motion_pass.len() != 2 { return }
+    let step: view MotionStep = k.motion_pass[0]
+    let now = motion_center(k, s)
+    let before = at_frame(s, k, step, now)
+    let v = step.projection.point(mirrored(p.ray.p, p.mis_n, before)).sub(k.camera.world_to_raster.point(mirrored(p.ray.p, p.mis_n, now)))
+    f.add3(mut row, p.at, PASS_DENOISING_SPECULAR_MOTION, v3(v.x, v.y, 0.0))
+}
+
+/// `project_reflection`
+priv fn mirrored(at: math.Vec3, n: math.Vec3, p: math.Vec3) -> math.Vec3 {
+    let d = p.sub(at)
+    let up = if n.dot(d) < 0.0 { n.neg() } else { n }
+    let e = orthonormals(up)
+    let z = fmax(d.dot(up), 0.00001)
+    let deep = 1.0 / (0.0 - 1.0 / z)
+    let turn = -(deep / z)
+    at.add(e.t.scale(turn * d.dot(e.t)).add(e.b.scale(turn * d.dot(e.b))).add(up.scale(deep)))
+}
+
+/// `film_write_denoising_features_volume`
+fn Film.add_denoising_volume(f: Film, mut row: [f32], mut p: Path, albedo: math.Vec3, scattered: bool) {
+    if scattered && f.has(PASS_DENOISING_NORMAL) {
+        p.flag &= ~PATH_DENOISING
+        f.add3(mut row, p.at, PASS_DENOISING_NORMAL, v3(0.0, 0.0, -1.0))
+    }
+    f.add3(mut row, p.at, PASS_DENOISING_ALBEDO, ensure_finite3(mul3(p.denoising, albedo)))
+}
+
+/// `film_write_denoising_features_background`: the far end of the view.
+fn Film.add_denoising_background(f: Film, k: Kernel, mut row: [f32], p: Path) {
+    if p.flag & PATH_DENOISING == 0 || p.flag & PATH_CATCHER_PASS != 0 || p.bounce != 0 { return }
+    let c = k.camera
+    let started = p.transparent_bounce != 0 || p.volume_bounds != 0
+    if c.clip_length == FLT_MAX { f.set1(mut row, p.at, PASS_DENOISING_DEPTH, FLT_MAX) }
+    else if f.has(PASS_DENOISING_DEPTH) {
+        let far = if c.near < 0.0 || started { c.clip_length } else { c.near + c.clip_length }
+        if started { far -= c.depth(madd(p.ray.p, p.ray.d, p.ray.tmin)) - c.depth(p.ray.p) }
+        if f.follow_reflections && c.lens is .Perspective { .. } { far /= p.ray.d.dot(c.world.column(2)) }
+        f.add1(mut row, p.at, PASS_DENOISING_DEPTH, finite_or_zero(far * average3(p.denoising)))
+    }
+    if f.has(PASS_DENOISING_BACKWARD_MOTION) && p.flag & PATH_SINGLE_PASS_DONE == 0 && k.motion_pass.len() == 2 {
+        // `camera_motion_vector_direction`
+        let before: view Projection = k.motion_pass[0].projection
+        let v = if c.lens is .Orthographic {
+            let point = madd(p.ray.p, p.ray.d, 10000.0)
+            before.point(point).sub(c.world_to_raster.point(point))
+        } else { before.dir(p.ray.d).sub(c.world_to_raster.dir(p.ray.d)) }
+        f.add3(mut row, p.at, PASS_DENOISING_BACKWARD_MOTION, v3(v.x, v.y, 0.0))
+    }
+}

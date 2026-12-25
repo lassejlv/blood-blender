@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports what a file needs of source/blender/blenkernel/intern/{pointcache,effect,softbody,particle,fluid}.cc
+// and modifiers/intern/{MOD_cloth,MOD_collision,MOD_softbody,MOD_particlesystem,MOD_fluid}.cc.
+
+namespace blend_ops
+
+/// Settings that name a vertex group. A file has its number in the mesh, from 1.
+priv const CLOTH_GROUPS: [(str, str); 7] = [
+    ("vertex_group_mass", "vgroup_mass"), ("vertex_group_shrink", "vgroup_shrink"), ("vertex_group_structural_stiffness", "vgroup_struct"), ("vertex_group_shear_stiffness", "vgroup_shear"),
+    ("vertex_group_bending", "vgroup_bend"), ("vertex_group_intern", "vgroup_intern"), ("vertex_group_pressure", "vgroup_pressure"),
+]
+priv const CLOTH_COLLISION_GROUPS: [(str, str); 2] = [("vertex_group_self_collisions", "vgroup_selfcol"), ("vertex_group_object_collisions", "vgroup_objcol")]
+priv const SOFT_GROUPS: [(str, str); 1] = [("vertex_group_goal", "vertgroup")]
+priv const EXPLODE_GROUPS: [(str, str); 1] = [("vertex_group", "vgroup")]
+priv const FLOW_GROUPS: [(str, str); 1] = [("density_vertex_group", "vgroup_density")]
+priv const PARTICLE_GROUPS: [(str, str); 9] = [
+    ("vertex_group_density", "vgroup[0]"), ("vertex_group_length", "vgroup[2]"), ("vertex_group_clump", "vgroup[3]"), ("vertex_group_kink", "vgroup[4]"), ("vertex_group_roughness_1", "vgroup[5]"),
+    ("vertex_group_roughness_2", "vgroup[6]"), ("vertex_group_roughness_end", "vgroup[7]"), ("vertex_group_field", "vgroup[11]"), ("vertex_group_twist", "vgroup[12]"),
+]
+
+/// Settings of a soft body that lie in the object.
+priv const SOFT_FLAGS: [(str, i64); 6] = [("use_goal", 2), ("use_edges", 4), ("use_stiff_quads", 8), ("use_self_collision", 512), ("use_face_collision", 1024), ("use_edge_collision", 2048)]
+priv const SOFT_LIFT: i64 = 16384
+
+priv const DISK_CACHE: i64 = 64
+priv const FLUID_TYPES: [(str, i64, str); 4] = [("NONE", 0, ""), ("DOMAIN", 1, "domain"), ("FLOW", 2, "flow"), ("EFFECTOR", 4, "effector")]
+
+/// The rules of boids with their number and the struct each has in a file.
+priv const RULES: [(str, i64, str); 8] = [
+    ("GOAL", 1, "BoidRuleGoalAvoid"), ("AVOID", 2, "BoidRuleGoalAvoid"), ("AVOID_COLLISION", 3, "BoidRuleAvoidCollision"), ("SEPARATE", 4, "BoidRule"), ("FLOCK", 5, "BoidRule"),
+    ("FOLLOW_LEADER", 6, "BoidRuleFollowLeader"), ("AVERAGE_SPEED", 7, "BoidRuleAverageSpeed"), ("FIGHT", 8, "BoidRuleFight"),
+]
+
+/// The fields of a setting that is a struct of its own.
+priv fn part(v: core.Bag, id: str) -> core.Bag {
+    for (k, x) in v.values { if k == id && x is .Struct(fields) { return core.Bag { values: fields.clone() } } }
+    core.Bag { values: [] }
+}
+
+priv fn items(v: core.Bag, id: str) -> Vec<core.Bag> {
+    for (k, x) in v.values { if k == id && x is .List(list) { return [match i { .Struct(fields) => core.Bag { values: fields.clone() }, _ => core.Bag { values: [] } } for i in list] } }
+    []
+}
+
+priv fn word(v: core.Bag, id: str) -> str { for (k, x) in v.values { if k == id && x is .Str(s) { return s.clone() } }; "" }
+priv fn whole(v: core.Bag, id: str) -> i64 { for (k, x) in v.values { if k == id { return x.as_i64() ?? 0 } }; 0 }
+priv fn is_on(v: core.Bag, id: str) -> bool { v.values.any({ x => x.0 == id && x.1 == core.Value.Bool(true) }) }
+priv fn real(v: core.Bag, id: str) -> f64 { for (k, x) in v.values { if k == id { return x.as_f64() ?? 0.0 } }; 0.0 }
+
+/// The names of the vertex groups of an object in a file.
+priv fn groups_of(f: blendfile.File, object: blendfile.At) -> Vec<str> fails { blendfile.BlendError } {
+    let .Some(mesh) = f.follow(object, "data")? else { return [] }
+    if !f.has(mesh, "vertex_group_names") { return [] }
+    let out: Vec<str> = []
+    for g in f.list(mesh, "vertex_group_names")? { out.push(f.text(g, "name")?) }
+    out
+}
+
+priv fn read_group_names(f: blendfile.File, at: blendfile.At, table: [(str, str)], names: Vec<str>, mut out: Vec<(str, core.Value)>) fails { blendfile.BlendError } {
+    for i in 0..table.len() {
+        let n = f.int(at, table[i].1)?
+        out.push((table[i].0.clone(), .Str(if n > 0 && n <= names.len().to_i64() { names[(n - 1).to_u64()].clone() } else { "" })))
+    }
+}
+
+/// Stores the numbers of vertex groups. One the mesh does not have is none, as in Blender.
+priv fn write_group_names(mut f: blendfile.File, at: blendfile.At, table: [(str, str)], names: Vec<str>, v: core.Bag) fails { blendfile.BlendError } {
+    for i in 0..table.len() {
+        let name = word(v, table[i].0)
+        let n: i64 = 0
+        for j in 0..names.len() { if name != "" && names[j] == name { n = j.to_i64() + 1 } }
+        f.set_int(at, table[i].1, n)?
+    }
+}
+
+/// The caches of a simulation: `list` has all of them, `active` points at one.
+priv fn read_cache(f: blendfile.File, at: blendfile.At, active: str, list: str) -> core.Value fails { blendfile.BlendError } {
+    let now = f.address(at, active)?
+    let (at_index, start, end): (i64, i64, i64) = (0, 1, 250)
+    let caches: Vec<core.Value> = []
+    for c in f.list(at, list)? {
+        if f.address_of(c) == now { at_index = caches.len().to_i64(); start = f.int(c, "startframe")?; end = f.int(c, "endframe")? }
+        caches.push(.Struct([("name", .Str(f.text(c, "name")?)), ("frame_start", .Int(f.int(c, "startframe")?)), ("frame_end", .Int(f.int(c, "endframe")?))]))
+    }
+    let name = if f.follow(at, active)? is .Some(c) { f.text(c, "name")? } else { "" }
+    .Struct([("name", core.Value.Str(name)), ("active_index", .Int(at_index)), ("point_caches", .List(caches)), ("frame_start", .Int(start)), ("frame_end", .Int(end))])
+}
+
+priv fn write_cache(mut f: blendfile.File, at: blendfile.At, active: str, list: str, v: core.Bag) fails { blendfile.BlendError } {
+    let want = items(v, "point_caches")
+    if want.is_empty() { want.push(core.Bag { values: [] }) }
+    let had = f.list(at, list)?
+    let now: Vec<blendfile.At> = []
+    let chosen = std.num.min(std.num.max(whole(v, "active_index"), 0).to_u64(), want.len() - 1)
+    for i in 0..want.len() {
+        let new = i >= had.len()
+        let c = if new { f.add_new(at.block, "PointCache")? } else { had[i] }
+        if new {
+            f.set_int(c, "step", 1)?
+            f.set_int(c, "index", -1)?
+        }
+        // The one in use has its frames in the cache itself.
+        let from = if i == chosen && !v.values.is_empty() { v } else { want[i] }
+        let (start, end): (i64, i64) = if from.values.is_empty() { (1, 250) } else { (whole(from, "frame_start"), whole(from, "frame_end")) }
+        f.set_int(c, "startframe", start)?
+        f.set_int(c, "endframe", end)?
+        f.set_text(c, "name", word(from, "name"))?
+        now.push(c)
+    }
+    f.set_list(at, list, now)?
+    for c in had { if !now.contains(c) { f.remove(c.block)? } }
+    f.point(at, active, .Some(now[chosen]))?
+}
+
+/// What `BKE_effector_add_weights` makes: every force counts in full.
+priv fn add_weights(mut f: blendfile.File, at: blendfile.At) fails { blendfile.BlendError } {
+    let w = f.add_new(at.block, "EffectorWeights")?
+    let ones: Vec<f64> = Vec.filled(14, 1.0)
+    f.set_floats(w, "weight", ones)?
+    f.set_float(w, "global_gravity", 1.0)?
+    f.point(at, "effector_weights", .Some(w))?
+}
+
+/// The force field and the collision of an object lie in one struct. This is a new one, as from
+/// `BKE_partdeflect_new`.
+priv fn add_deflect(mut f: blendfile.File, at: blendfile.At, path: str) -> blendfile.At fails { blendfile.BlendError } {
+    let pd = f.add_new(at.block, "PartDeflect")?
+    let starts: Vec<(str, f64)> = [("pdef_sbdamp", 0.1), ("pdef_sbift", 0.2), ("pdef_sboft", 0.02), ("pdef_cfrict", 5.0), ("f_strength", 1.0), ("f_damp", 1.0)]
+    for (field, x) in starts { f.set_float(pd, field, x)? }
+    f.set_int(pd, "seed", 1)?
+    // Moves and turns, and cloth uses its culling.
+    f.set_int(pd, "flag", 16384 | 32768 | 524288)?
+    f.point(at, path, .Some(pd))?
+    pd
+}
+
+/// What `at` points at with `path`, made when it is not there yet.
+priv fn followed(mut f: blendfile.File, at: blendfile.At, path: str, name: str) -> (blendfile.At, bool) fails { blendfile.BlendError } {
+    if f.follow(at, path)? is .Some(x) { return (x, false) }
+    let new = f.add_new(at.block, name)?
+    f.point(at, path, .Some(new))?
+    (new, true)
+}
+
+/// The settings of a modifier that are in structs of their own, or are numbers of vertex groups.
+/// `names` are the vertex groups of the object.
+priv fn read_physics(f: blendfile.File, object: blendfile.At, m: blendfile.At, type: str, names: Vec<str>, links: Links, mut out: Vec<(str, core.Value)>) fails { blendfile.BlendError } {
+    match type {
+        "CLOTH" => {
+            if f.follow(m, "sim_parms")? is .Some(s) { let v = read_fields(f, s, CLOTH_SETTINGS, links)?; read_group_names(f, s, CLOTH_GROUPS, names, mut v)?; out.push(("settings", .Struct(v))) }
+            if f.follow(m, "coll_parms")? is .Some(s) { let v = read_fields(f, s, CLOTH_COLLISION_SETTINGS, links)?; read_group_names(f, s, CLOTH_COLLISION_GROUPS, names, mut v)?; out.push(("collision_settings", .Struct(v))) }
+            out.push(("point_cache", read_cache(f, m, "point_cache", "ptcaches")?))
+        },
+        "COLLISION" => if f.follow(object, "pd")? is .Some(pd) { out.push(("settings", .Struct(read_fields(f, pd, COLLISION_SETTINGS, links)?))) },
+        "SOFT_BODY" => if f.follow(object, "soft")? is .Some(s) {
+            let v = read_fields(f, s, SOFT_SETTINGS, links)?
+            read_group_names(f, s, SOFT_GROUPS, names, mut v)?
+            let flags = f.int(object, "softflag")?
+            for (id, bit) in SOFT_FLAGS { v.push((id.clone(), .Bool(flags & bit != 0))) }
+            v.push(("aerodynamics_type", .Str(if flags & SOFT_LIFT != 0 { "LIFT_FORCE" } else { "SIMPLE" })))
+            out.push(("settings", .Struct(v)))
+            if f.follow(s, "shared")? is .Some(shared) { out.push(("point_cache", read_cache(f, shared, "pointcache", "ptcaches")?)) }
+        },
+        "FLUID" => {
+            let type = f.int(m, "type")?
+            for (id, n, _) in FLUID_TYPES { if n == type { out.push(("fluid_type", .Str(id.clone()))) } }
+            if f.follow(m, "domain")? is .Some(s) { out.push(("domain_settings", .Struct(read_fields(f, s, FLUID_DOMAIN_SETTINGS, links)?))) }
+            if f.follow(m, "flow")? is .Some(s) { let v = read_fields(f, s, FLUID_FLOW_SETTINGS, links)?; read_group_names(f, s, FLOW_GROUPS, names, mut v)?; out.push(("flow_settings", .Struct(v))) }
+            if f.follow(m, "effector")? is .Some(s) { out.push(("effector_settings", .Struct(read_fields(f, s, FLUID_EFFECTOR_SETTINGS, links)?))) }
+        },
+        "EXPLODE" => read_group_names(f, m, EXPLODE_GROUPS, names, mut out)?,
+        "PARTICLE_SYSTEM" => if f.follow(m, "psys")? is .Some(s) { out.push(("particle_system", read_system(f, s, names, links)?)) },
+        _ => {},
+    }
+}
+
+/// Stores them. `names` are the vertex groups of the object. Answers what has no place, in words.
+priv fn write_physics(mut f: blendfile.File, object: blendfile.At, m: blendfile.At, type: str, v: core.Bag, names: Vec<str>, links: Links) -> Vec<str> fails { blendfile.BlendError } {
+    match type {
+        "CLOTH" => {
+            let (s, new) = followed(mut f, m, "sim_parms", "ClothSimSettings")?
+            if new || f.address(s, "effector_weights")? == 0 { add_weights(mut f, s)? }
+            write_struct(mut f, s, CLOTH_SETTINGS, part(v, "settings"), links)?
+            write_group_names(mut f, s, CLOTH_GROUPS, names, part(v, "settings"))?
+            let (c, _) = followed(mut f, m, "coll_parms", "ClothCollSettings")?
+            write_struct(mut f, c, CLOTH_COLLISION_SETTINGS, part(v, "collision_settings"), links)?
+            write_group_names(mut f, c, CLOTH_COLLISION_GROUPS, names, part(v, "collision_settings"))?
+            write_cache(mut f, m, "point_cache", "ptcaches", part(v, "point_cache"))?
+        },
+        "COLLISION" => {
+            let pd = match f.follow(object, "pd")? { .Some(pd) => pd, .None => add_deflect(mut f, object, "pd")? }
+            write_struct(mut f, pd, COLLISION_SETTINGS, part(v, "settings"), links)?
+        },
+        "SOFT_BODY" => {
+            let (s, new) = followed(mut f, object, "soft", "SoftBody")?
+            if new || f.address(s, "effector_weights")? == 0 { add_weights(mut f, s)? }
+            let settings = part(v, "settings")
+            write_struct(mut f, s, SOFT_SETTINGS, settings, links)?
+            write_group_names(mut f, s, SOFT_GROUPS, names, settings)?
+            for (id, bit) in SOFT_FLAGS { set_bits(mut f, object, "softflag", bit, if is_on(settings, id) { bit } else { 0 })? }
+            set_bits(mut f, object, "softflag", SOFT_LIFT, if word(settings, "aerodynamics_type") == "LIFT_FORCE" { SOFT_LIFT } else { 0 })?
+            let (shared, _) = followed(mut f, s, "shared", "SoftBody_Shared")?
+            write_cache(mut f, shared, "pointcache", "ptcaches", part(v, "point_cache"))?
+        },
+        "FLUID" => {
+            let type = word(v, "fluid_type")
+            for (id, n, path) in FLUID_TYPES {
+                if id != type { continue }
+                f.set_int(m, "type", n)?
+                if path == "" { continue }
+                let (s, new) = followed(mut f, m, path, match path { "domain" => "FluidDomainSettings", "flow" => "FluidFlowSettings", _ => "FluidEffectorSettings" })?
+                if new { f.point(s, "fmd", .Some(m))? }
+                match path {
+                    "domain" => {
+                        if new || f.address(s, "effector_weights")? == 0 { add_weights(mut f, s)? }
+                        if f.address(s, "point_cache[0]")? == 0 {
+                            let c = f.add_new(s.block, "PointCache")?
+                            let starts: Vec<(str, i64)> = [("startframe", 1), ("endframe", 250), ("step", 1), ("index", -1), ("flag", DISK_CACHE)]
+                            for (field, n) in starts { f.set_int(c, field, n)? }
+                            f.set_list(s, "ptcaches[0]", [c])?
+                            f.point(s, "point_cache[0]", .Some(c))?
+                        }
+                        // Each domain needs a folder of its own.
+                        if f.text(s, "cache_directory")? == "" { let n = f.address_of(s); f.set_text(s, "cache_directory", "//cache_fluid_$n")? }
+                        write_struct(mut f, s, FLUID_DOMAIN_SETTINGS, part(v, "domain_settings"), links)?
+                    },
+                    "flow" => {
+                        write_struct(mut f, s, FLUID_FLOW_SETTINGS, part(v, "flow_settings"), links)?
+                        write_group_names(mut f, s, FLOW_GROUPS, names, part(v, "flow_settings"))?
+                    },
+                    _ => write_struct(mut f, s, FLUID_EFFECTOR_SETTINGS, part(v, "effector_settings"), links)?,
+                }
+            }
+        },
+        "EXPLODE" => write_group_names(mut f, m, EXPLODE_GROUPS, names, v)?,
+        "PARTICLE_SYSTEM" => return write_system(mut f, object, m, part(v, "particle_system"), names, links)?,
+        _ => {},
+    }
+    []
+}
+
+/// Takes out what a removed modifier had in the object.
+priv fn drop_physics(mut f: blendfile.File, object: blendfile.At, m: blendfile.At, type: str) fails { blendfile.BlendError } {
+    match type {
+        "COLLISION" => if f.follow(object, "pd")? is .Some(pd) { f.set_int(pd, "deflect", 0)? },
+        "SOFT_BODY" => { f.set_address(object, "soft", 0)?; f.set_int(object, "softflag", 0)? },
+        "PARTICLE_SYSTEM" => if f.follow(m, "psys")? is .Some(s) {
+            f.set_list(object, "particlesystem", [x for x in f.list(object, "particlesystem")? if x != s])?
+            f.remove(s.block)?
+        },
+        _ => {},
+    }
+}
+
+/// The force field of an object, empty when it has none.
+priv fn read_field(f: blendfile.File, object: blendfile.At, links: Links) -> core.Bag fails { blendfile.BlendError } {
+    if f.follow(object, "pd")? is .Some(pd) && f.int(pd, "forcefield")? != 0 { return core.Bag { values: read_fields(f, pd, FIELD_SETTINGS, links)? } }
+    core.Bag { values: [] }
+}
+
+priv fn write_field(mut f: blendfile.File, object: blendfile.At, v: core.Bag, links: Links) fails { blendfile.BlendError } {
+    if v.values.is_empty() {
+        if f.follow(object, "pd")? is .Some(pd) { f.set_int(pd, "forcefield", 0)? }
+        return
+    }
+    let pd = match f.follow(object, "pd")? { .Some(pd) => pd, .None => add_deflect(mut f, object, "pd")? }
+    let skip = other_names(word(v, "type"))
+    let own = core.Bag { values: [(k.clone(), x.clone()) for (k, x) in v.values if !skip.any({ s => s == k })] }
+    write_struct(mut f, pd, FIELD_SETTINGS, own, links)?
+}
+
+/// Several settings of a force field are one number in a file, and the kind of field says which of
+/// them it is. These are the others.
+pub fn other_names(kind: str) -> Vec<str> {
+    let coords = if kind == "TEXTURE" { "use_global_coords" } else { "use_object_coords" }
+    match kind {
+        "DRAG" => ["strength", "guide_minimum", "harmonic_damping", "inflow", "rest_length", "use_multiple_springs", coords],
+        "GUIDE" => ["strength", "linear_drag", "quadratic_drag", "inflow", "rest_length", "use_multiple_springs", coords],
+        "HARMONIC" => ["guide_minimum", "linear_drag", "quadratic_drag", "inflow", "size", "use_2d_force", coords],
+        "VORTEX" => ["guide_minimum", "linear_drag", "quadratic_drag", "flow", "rest_length", "use_multiple_springs", coords],
+        _ => ["guide_minimum", "linear_drag", "quadratic_drag", "inflow", "rest_length", "use_multiple_springs", coords],
+    }
+}

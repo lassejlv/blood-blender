@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports IMB_colormanagement_imbuf_for_write of source/blender/imbuf/intern/colormanagement.cc, and
+// BKE_image_format_to_imbuf and RE_render_result_rect_to_ibuf. `pixels` and `image` write the formats.
+
+namespace image_io
+
+/// An image as the bytes of a file. `b` is scene linear light with 1, 3 or 4 channels, multiplied by
+/// alpha. `was_bytes` says that it had 8 bits all along, which the file of a byte image then keeps.
+///
+///     let bytes = image_io.save(mut c, image, image_io.saving(scene, scene.render.image_settings))?
+pub fn save(mut c: pixels.colour.Config, b: pixels.Buffer, s: Saving) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let s = s.clone()
+    s.format.color_depth = valid_depth(s.format)
+    s.format.color_mode = valid_mode(s.format)
+    let f = s.format
+    if f.file_format == .OpenExrMultilayer { return save_layers(mut c, [Layer { name: "Combined", channels: "RGBA", image: b.clone() }], s)? }
+    let mode = f.color_mode
+    let x = wide(b)
+    if mode == .Bw && s.is_render { grey(mut x) }
+    if mode != .Rgba && b.channels == 4 { on_black(mut x) }
+    let whole = depths(f.file_format)
+    let is_byte = whole.contains(.Bits8) && f.color_depth == .Bits8 && !is_linear(f.file_format)
+    let alpha: pixels.colour.Alpha = .Premultiplied
+    // An image of one channel holds numbers, and no color management touches it.
+    let is_color = b.channels > 2
+    let marks = tags(c, s)
+    if is_byte {
+        let bytes = if s.as_render && is_color {
+            let p = color_tables.display(mut c, view_of(f.view_settings, f.display_settings), .ImageFile, "scene_linear") catch { e => fail wrong(e) }
+            p.to_bytes(x, s.dither, alpha) catch { e => fail wrong(e) }
+        } else {
+            if is_color { to_space(mut c, mut x, f.linear_colorspace_settings.name)? }
+            // Blender dithers here as if the image were one long row. With several threads it starts again
+            // wherever they split the image, which changes from run to run; this is what one thread gives.
+            let row = pixels.Buffer.from_data(x.w * x.h, 1, 4, x.data.clone())
+            pixels.colour.bytes_from_float(row, s.dither, alpha) catch { e => fail wrong(e) }
+        }
+        return write_bytes(pixels.raster.Bytes.from_data(x.w, x.h, 4, move bytes), s, marks)?
+    }
+    if !is_color { return write_floats(x, s, marks)? }
+    if s.as_render && !is_linear(f.file_format) {
+        let p = color_tables.display(mut c, view_of(f.view_settings, f.display_settings), .ImageFile, "scene_linear") catch { e => fail wrong(e) }
+        if b.channels == 3 && p.curves is .None { p.processor.apply(mut x.data.slice_mut(0, x.data.len()), 4, true) catch { e => fail wrong(e) } }
+        else { p.apply(mut x, alpha) catch { e => fail wrong(e) } }
+    } else { to_space(mut c, mut x, f.linear_colorspace_settings.name)? }
+    write_floats(x, s, marks)?
+}
+
+/// `BKE_image_format_update_color_space_for_type`: the space of a file that is not saved as a render.
+/// Formats that hold light can not have another, and the others are sRGB unless something else is set.
+pub fn space_for_type(f: core.ImageFormatSettings) -> core.ColorspaceSettings {
+    let name = f.linear_colorspace_settings.name
+    if name is "Non-Color" | "Raw" { return f.linear_colorspace_settings.clone() }
+    if name == "" || (name is "Linear Rec.709" | "scene_linear") != is_linear(f.file_format) { return core.ColorspaceSettings { name: if is_linear(f.file_format) { "Linear Rec.709" } else { "sRGB" } } }
+    f.linear_colorspace_settings.clone()
+}
+
+/// The depth of the settings, or the deepest the format has when it does not have that one: Blender picks it
+/// when the format changes.
+pub fn valid_depth(f: core.ImageFormatSettings) -> core.ColorDepth {
+    let all = depths(f.file_format)
+    if all.contains(f.color_depth) || all.is_empty() { f.color_depth } else { all[all.len() - 1] }
+}
+
+/// The channels of the settings, or colors alone when the format has no alpha.
+pub fn valid_mode(f: core.ImageFormatSettings) -> core.ColorMode {
+    if f.color_mode == .Rgba && !(f.file_format is .Bmp | .Targa | .TargaRaw | .Iris | .Png | .Tiff | .OpenExr | .OpenExrMultilayer | .Dpx | .Jpeg2000 | .Webp | .Avif) { .Rgb } else { f.color_mode }
+}
+
+/// The code points of the colors in the file that `s` asks for.
+pub fn tags(c: pixels.colour.Config, s: Saving) -> Option<(u8, u8)> {
+    let f = s.format
+    let shown = if s.as_render && !is_linear(f.file_format) { shown_space(c, view_of(f.view_settings, f.display_settings)) } else if f.linear_colorspace_settings.name == "" { "Linear Rec.709" } else { f.linear_colorspace_settings.name.clone() }
+    code_points(c, shown)
+}
+
+priv fn to_space(mut c: pixels.colour.Config, mut x: pixels.Buffer, name: str) needs { std.tasks.Tasks } fails { Error } {
+    if name == "" { return }
+    let space = c.hdr_image_space(name) ?? name
+    let q = color_tables.conversion(mut c, "scene_linear", space) catch { e => fail wrong(e) }
+    if !q.is_noop() { pixels.colour.apply_straight(q, mut x, .Premultiplied) catch { e => fail wrong(e) } }
+}
+
+/// Any number of channels as four.
+priv fn wide(b: pixels.Buffer) -> pixels.Buffer {
+    if b.channels == 4 { return b.clone() }
+    let out = pixels.Buffer.new(b.w, b.h, 4)
+    for i in 0..b.w * b.h {
+        for k in 0u64..3 { out.data[i * 4 + k] = if b.channels == 1 { b.data[i] } else if k < b.channels { b.data[i * b.channels + k] } else { 0.0 } }
+        out.data[i * 4 + 3] = 1.0
+    }
+    out
+}
+
+/// `IMB_color_to_bw`
+priv fn grey(mut b: pixels.Buffer) {
+    for i in 0..b.w * b.h {
+        let l = 0.2126 * b.data[i * 4] + 0.7152 * b.data[i * 4 + 1] + 0.0722 * b.data[i * 4 + 2]
+        for k in 0u64..3 { b.data[i * 4 + k] = l }
+    }
+}
+
+/// `IMB_alpha_under_color_float` with black: what was multiplied by alpha already lies on it.
+priv fn on_black(mut b: pixels.Buffer) { for i in 0..b.w * b.h { b.data[i * 4 + 3] = 1.0 } }
+
+priv fn channels_of(m: core.ColorMode) -> u64 { match m { .Bw => 1, .Rgb => 3, .Rgba => 4 } }
+
+priv fn bad_write(e: pixels.raster.Error) -> Error { Error { why: "cannot write the image: $e" } }
+
+const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722]
+
+/// The first channels of an image of four, or its brightness: `oiio_write_prepare`.
+priv fn first_channels(b: pixels.raster.Bytes, n: u64) -> pixels.raster.Bytes {
+    if n == 4 { return b.clone() }
+    if n == 1 {
+        let out = pixels.raster.Bytes.new(b.w, b.h, 1)
+        for i in 0..b.w * b.h {
+            let l = 0.0f32
+            for k in 0u64..3 { l += b.data[i * 4 + k].to_f32() * (1.0f32 / 255.0f32) * LUMA[k] }
+            out.data[i] = pixels.colour.to_byte(l)
+        }
+        return out
+    }
+    let out = pixels.raster.Bytes.new(b.w, b.h, n)
+    for i in 0..b.w * b.h { for k in 0..n { out.data[i * n + k] = b.data[i * 4 + k] } }
+    out
+}
+priv fn first_floats(b: pixels.Buffer, n: u64) -> pixels.Buffer {
+    if n == 4 { return b.clone() }
+    let out = pixels.Buffer.new(b.w, b.h, n)
+    if n == 1 {
+        for i in 0..b.w * b.h { for k in 0u64..3 { out.data[i] += b.data[i * 4 + k] * LUMA[k] } }
+        return out
+    }
+    for i in 0..b.w * b.h { for k in 0..n { out.data[i * n + k] = b.data[i * 4 + k] } }
+    out
+}
+
+/// The first channel, which is what a gray JPEG file gets.
+priv fn red(b: pixels.raster.Bytes) -> pixels.raster.Bytes {
+    let out = pixels.raster.Bytes.new(b.w, b.h, 1)
+    for i in 0..b.w * b.h { out.data[i] = b.data[i * 4] }
+    out
+}
+
+priv fn texts(s: Saving) -> Vec<pixels.raster.Text> { [pixels.raster.Text { name: t.0.clone(), value: t.1.clone() } for t in s.about] }
+
+priv fn profile(tags: Option<(u8, u8)>) -> Vec<u8> { if tags is .Some((p, t)) { pixels.raster.profile(p, t) } else { [] } }
+
+priv fn tiff_options(s: Saving, tags: Option<(u8, u8)>) -> pixels.tiff.Options {
+    pixels.tiff.Options { compression: match s.format.tiff_codec { .None => .None, .Deflate => .Deflate, .Lzw => .Lzw, .Packbits => .PackBits }, ppm_x: s.ppm[0], ppm_y: s.ppm[1], icc: profile(tags) }
+}
+
+/// Bytes of four channels in the color space of the file, alpha apart, as a file.
+pub fn write_bytes(b: pixels.raster.Bytes, s: Saving, marks: Option<(u8, u8)>) -> Vec<u8> fails { Error } {
+    let f = s.format
+    let n = channels_of(f.color_mode)
+    match f.file_format {
+        .Png => pixels.png.write(.Byte(first_channels(b, n)), pixels.png.Options { compression: f.compression.to_u8(), ppm_x: s.ppm[0], ppm_y: s.ppm[1], text: texts(s), colour: marks }) catch { e => fail bad_write(e) },
+        .Tiff => pixels.tiff.write(.Byte(first_channels(b, n)), tiff_options(s, marks)) catch { e => fail bad_write(e) },
+        .Targa | .TargaRaw => pixels.targa.write(first_channels(b, n), pixels.targa.Options { rle: f.file_format == .Targa, text: texts(s) }) catch { e => fail bad_write(e) },
+        .Iris => pixels.iris.write(first_channels(b, n), "") catch { e => fail bad_write(e) },
+        .Jpeg => pixels.jpeg.write(if n == 1 { red(b) } else { first_channels(b, n) }, pixels.jpeg.Options { quality: if f.quality < 10 { 90 } else { f.quality.to_u32() }, ppm: s.ppm, text: texts(s), icc: profile(marks) }) catch { e => fail bad_write(e) },
+        .Bmp => pixels.bmp.write(first_channels(b, n), s.ppm) catch { e => fail bad_write(e) },
+        // Blender has no gray WebP file, and one below a quality of 100 loses detail, which this never does.
+        .Webp if n > 1 => image.webp_encode(flipped(b, n)) catch { e => fail Error { why: "cannot write the image: $e" } },
+        _ => fail Error { why: "this image format can not be written yet" },
+    }
+}
+
+/// As Blood's `image` takes it: the top row first, and opaque unless the file has alpha.
+priv fn flipped(b: pixels.raster.Bytes, n: u64) -> image.Image {
+    let data: Vec<u8> = Vec.with_capacity(b.data.len())
+    for y in 0..b.h { for x in 0..b.w { for k in 0u64..4 { data.push(if k == 3 && n < 4 { 255 } else { b.data[((b.h - 1 - y) * b.w + x) * 4 + k] }) } } }
+    image.Image { w: b.w.to_u32(), h: b.h.to_u32(), pixels: data }
+}
+
+priv fn bits(d: core.ColorDepth) -> u8 { match d { .Bits8 => 8, .Bits10 => 10, .Bits12 => 12, .Bits16 => 16, .Bits32 => 32 } }
+
+/// Floats of four channels in the color space of the file, as a file.
+pub fn write_floats(b: pixels.Buffer, s: Saving, marks: Option<(u8, u8)>) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let f = s.format
+    let n = channels_of(f.color_mode)
+    match f.file_format {
+        .Png => pixels.png.write(.Float(first_floats(b, n)), pixels.png.Options { compression: f.compression.to_u8(), ppm_x: s.ppm[0], ppm_y: s.ppm[1], text: texts(s), colour: marks, premultiplied: n == 4 }) catch { e => fail bad_write(e) },
+        .Tiff => pixels.tiff.write(.Float(first_floats(b, n)), tiff_options(s, marks)) catch { e => fail bad_write(e) },
+        .Hdr => pixels.hdr.write(first_floats(b, 3)),
+        .Dpx => pixels.dpx.write(.Float(first_floats(b, n)), pixels.dpx.Options { bits: bits(f.color_depth), log: f.use_cineon_log, text: texts(s) }) catch { e => fail bad_write(e) },
+        .Cineon if n > 1 => pixels.cineon.write(first_floats(b, 3), pixels.cineon.Options {}) catch { e => fail bad_write(e) },
+        .OpenExr => {
+            let o = exr_options(s)
+            // An image keeps its colors, and only a render is written with the one channel.
+            if n == 1 && s.is_render {
+                let pass = pixels.exr.SavePass { name: "", channels: "V", color: pixels.exr.ColorSpace {}, half: o.half, pixels: first_floats(b, 1) }
+                return pixels.exr.write_passes([pass], [], !f.use_exr_interleave, o) catch { e => fail Error { why: "cannot write the image: $e" } }
+            }
+            let n = if n == 1 { 3 } else { n }
+            pixels.exr.write_image(first_floats(b, n), n == 4, pixels.exr.ColorSpace {}, o) catch { e => fail Error { why: "cannot write the image: $e" } }
+        },
+        _ => fail Error { why: "this image format can not be written yet" },
+    }
+}
+
+fn exr_options(s: Saving) -> pixels.exr.SaveOptions {
+    let codec: pixels.exr.Compression = match s.format.exr_codec {
+        .None => .None, .Zip => .Zip, .Piz => .Piz, .Dwaa => .Dwaa, .Dwab => .Dwab, .Htj2k => .Htj2k256, .Zips => .Zips, .Rle => .Rle,
+        .Pxr24 => .Pxr24, .B44 => .B44, .B44a => .B44a,
+    }
+    pixels.exr.SaveOptions { codec, quality: s.format.quality, half: s.format.color_depth == .Bits16, ppm: s.ppm, metadata: s.about.clone() }
+}
+
+/// A pass of a file with layers: `RGBA`, `XYZ`, `V` and so on name its channels.
+pub struct Layer { name: str, view: str = "", channels: str, image: pixels.Buffer }
+
+/// Several images in one OpenEXR file, as File Output nodes and renders write them.
+pub fn save_layers(mut c: pixels.colour.Config, layers: [Layer], s: Saving) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let s = s.clone()
+    s.format.color_depth = valid_depth(s.format)
+    let views: Vec<str> = []
+    let passes: Vec<pixels.exr.SavePass> = []
+    let half = s.format.color_depth == .Bits16
+    for l in layers {
+        if !views.contains(l.view) { views.push(l.view.clone()) }
+        let is_color = pixels.exr.is_color(l.channels)
+        let x = l.image.clone()
+        if is_color && x.channels >= 3 { to_space(mut c, mut x, s.format.linear_colorspace_settings.name)? }
+        passes.push(pixels.exr.SavePass {
+            name: l.name.clone(), channels: l.channels.clone(), view: l.view.clone(), color: pixels.exr.ColorSpace { data: !is_color }, half: half && is_color,
+            pixels: x,
+        })
+    }
+    pixels.exr.write_passes(passes, views, !s.format.use_exr_interleave, exr_options(s)) catch { e => fail Error { why: "cannot write the image: $e" } }
+}
+
+/// Everything that a render made in one OpenEXR file: `BKE_image_render_write_exr` for "OpenEXR MultiLayer".
+pub fn save_render(mut c: pixels.colour.Config, r: pixels.exr.Render, s: Saving) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let s = s.clone()
+    s.format.color_depth = valid_depth(s.format)
+    let r = r.clone()
+    let space = s.format.linear_colorspace_settings.name.clone()
+    for p in mut r.composite { to_space(mut c, mut p.pixels, space)? }
+    for l in mut r.layers {
+        for p in mut l.passes { if pixels.exr.is_color(p.chan_id) { p.pixels = colors_to(mut c, p.pixels, space)? } }
+    }
+    pixels.exr.write_render(r, !s.format.use_exr_interleave, pixels.exr.ColorSpace {}, pixels.exr.ColorSpace { data: true }, exr_options(s)) catch { e => fail Error { why: "cannot write the image: $e" } }
+}
+
+/// The colors of a pass in another space, with as many channels as it has.
+priv fn colors_to(mut c: pixels.colour.Config, b: pixels.Buffer, space: str) -> pixels.Buffer needs { std.tasks.Tasks } fails { Error } {
+    let x = wide(b)
+    to_space(mut c, mut x, space)?
+    if b.channels == 4 { return x }
+    let out = b.clone()
+    for i in 0..b.w * b.h { for k in 0..b.channels { out.data[i * b.channels + k] = x.data[i * 4 + k] } }
+    out
+}
+
+/// The small JPEG file that Blender saves beside an OpenEXR file of a render when `use_preview` is on.
+pub fn save_preview(mut c: pixels.colour.Config, b: pixels.Buffer, s: Saving) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let s = s.clone()
+    s.format.file_format = .Jpeg
+    s.format.color_depth = .Bits8
+    let x = wide(b)
+    if s.format.color_mode == .Bw { grey(mut x) }
+    if s.format.color_mode != .Rgba && b.channels == 4 { on_black(mut x) }
+    // The file has no alpha, but its settings can, and then the colors are not laid on black.
+    s.format.color_mode = .Rgb
+    let marks = tags(c, s)
+    let p = color_tables.display(mut c, view_of(s.format.view_settings, s.format.display_settings), .ImageFile, "scene_linear") catch { e => fail wrong(e) }
+    let bytes = p.to_bytes(x, s.dither, .Premultiplied) catch { e => fail wrong(e) }
+    write_bytes(pixels.raster.Bytes.from_data(x.w, x.h, 4, move bytes), s, marks)?
+}
