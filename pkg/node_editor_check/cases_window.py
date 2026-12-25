@@ -2,10 +2,12 @@
 # Part of cases.py: the editors themselves, with mouse and keys sent to Blender's window and to ours.
 
 does = lambda base, *events, **more: with_(base, events=list(events), **more)
+# A tool of the node editor is the same in every mode of it, and the score wants that said.
+tool = lambda base, *events: does(base, *events, props={"NODE_EDITOR": "ALL"})
 across = [["drag", [[-420, 300], [-420, -300]]]]
-window("tool.builtin.links_cut", [does(ROW, *across), does(SHADE, ["drag", [[-300, 300], [-290, -300]]]), does(ROW, ["drag", [[-220, 300], [-220, 100]]], ["drag", [[-420, 300], [-420, -300]]])])
-window("tool.builtin.links_mute", [does(ROW, *across), does(SHADE, ["drag", [[-300, 300], [-290, -300]]])])
-window("tool.builtin.add_reroute", [does(ROW, *across), does(FRAMES, ["drag", [[-159, 35], [-121, 35]]])])
+window("tool.builtin.links_cut", [tool(ROW, *across), tool(SHADE, ["drag", [[-300, 300], [-290, -300]]]), tool(ROW, ["drag", [[-220, 300], [-220, 100]]], ["drag", [[-420, 300], [-420, -300]]])])
+window("tool.builtin.links_mute", [tool(ROW, *across), tool(SHADE, ["drag", [[-300, 300], [-290, -300]]])])
+window("tool.builtin.add_reroute", [tool(ROW, *across), tool(FRAMES, ["drag", [[-159, 35], [-121, 35]]])])
 SHIFT, CTRL, ALT = ["shift"], ["ctrl"], ["alt"]
 OVER = ["move", [100, -300]]
 window("editor.GeometryNodeTree", [
