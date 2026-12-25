@@ -73,8 +73,9 @@ def main():
         mine = {}
         for mode, items in cls._tools.items():
             rows.append((space, mode or "", " ".join(spell(list(cls._tools[None]) * bool(mode) + list(items), mine))))
-        if space == "VIEW_3D":
-            shown = list(mine)
+        # The editors whose toolbar the program draws.
+        if space in ("VIEW_3D", "NODE_EDITOR"):
+            shown += [key for key in mine if key not in shown]
         seen.update({k: v for k, v in mine.items() if k not in seen})
     lines = ["// SPDX-License-Identifier: GPL-3.0-or-later", "// Written by tool_table.py from Blender 5.3.1.", "", "namespace ui.view3d", "",
              "/// The toolbar of each editor and mode. Brackets hold a group, and a bar is a gap.", "const TOOLBARS: [(str, str, str); %d] = [" % len(rows)]

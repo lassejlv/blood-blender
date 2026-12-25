@@ -15,6 +15,12 @@ def check(feature, cases, tolerance=None, sweep=None, **shared):
     CHECKS.append(c)
 
 
+def window(feature, cases, tolerance=None):
+    check(feature, cases, tolerance or {"abs": 1.5, "rel": 5e-3})
+    CHECKS[-1]["feature"] = feature
+    CHECKS[-1]["name"] = feature.replace(".", "-").replace("_", "-").lower()
+
+
 def with_(base, **more):
     return {**base, **more}
 
@@ -79,6 +85,9 @@ exec((Path(__file__).parent / "cases_groups.py").read_text())
 exec((Path(__file__).parent / "cases_add.py").read_text())
 exec((Path(__file__).parent / "cases_swap.py").read_text())
 exec((Path(__file__).parent / "cases_view.py").read_text())
+exec((Path(__file__).parent / "cases_mouse.py").read_text())
+exec((Path(__file__).parent / "cases_window.py").read_text())
+exec((Path(__file__).parent / "cases_compositor.py").read_text())
 
 out = {"license": "SPDX-License-Identifier: GPL-3.0-or-later", "port": {"entry": "node_editor_check.main"}, "checks": CHECKS}
 (Path(__file__).parent / "parity.json").write_text(json.dumps(out, indent=None, separators=(",", ":")).replace("},{\"name\"", "},\n{\"name\"") + "\n")
