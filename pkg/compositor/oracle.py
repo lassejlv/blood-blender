@@ -2,7 +2,7 @@
 """Drivers for checks of the compositor.
 
 `node`: one node of the compositor. An input that is a file of tools/parity/fixtures is an Image node, moved by
-"transform" when the case has one. "points" are points of a curve, (curve, x, y), and "output_value" the value of
+"transform" when the case has one. "image" is what an Image node reads. "points" are points of a curve, (curve, x, y), and "output_value" the value of
 a node that is only an output. Every output goes to a File Output node, which keeps the size and place it has
 and all four channels as floats.
 """
@@ -92,7 +92,18 @@ def node(case, writer):
     scene.frame_set(case.get("frame", 1))
     r.use_multiview = kind == "SwitchView"
     try:
-        node = c.node("CompositorNode" + kind, props=case.get("props"))
+        plain = {k: v for k, v in case.get("props", {}).items() if not isinstance(v, dict)}
+        node = c.node("CompositorNode" + kind, props=plain)
+        for name, parts in case.get("props", {}).items():
+            if isinstance(parts, dict):
+                for k, v in parts.items():
+                    setattr(getattr(node, name), k, v)
+        if "image" in case:
+            node.image = bpy.data.images.load(case["image"]["file"])
+            if case["image"].get("sequence"):
+                node.image.source = "SEQUENCE"
+            if "space" in case["image"]:
+                node.image.colorspace_settings.name = case["image"]["space"]
         pictures = {}
         for name, value in case.get("inputs", {}).items():
             socket = next(s for s in node.inputs if s.identifier == name)
@@ -125,7 +136,8 @@ def node(case, writer):
             if not s.enabled:
                 continue
             output = s
-            if kind in {"ImageInfo", "Levels", "Normal", "RGB", "RelativeToPixel", "SceneTime", "Time"}:
+            # Only images are written, so one color goes through an image of one pixel.
+            if not pictures and kind.startswith("Convert") or kind in {"ImageInfo", "Levels", "Normal", "RGB", "RelativeToPixel", "SceneTime", "Time"}:
                 output = c.node("CompositorNodeBlankImage", {"Size": (1, 1)}, {"Color": s}).outputs[0]
             c.want(s.identifier, output, "RGBA")
         if r.use_multiview:
