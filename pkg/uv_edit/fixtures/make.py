@@ -1,0 +1,335 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Makes the meshes and cases of this folder:
+
+    ~/blender/blender -b --factory-startup -P pkg/uv_edit/fixtures/make.py [-- NAME ..]
+
+Selections are random, and Blender itself makes them fit the modes before they are written down.
+"""
+import json
+import math
+import os
+import random
+import sys
+
+import bmesh
+import bpy
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.dirname(HERE), os.path.join(HERE, "../../../tools/parity/oracle")]
+import items  # noqa: E402
+import oracle  # noqa: E402
+
+STICKY = ("SHARED_LOCATION", "DISABLED", "SHARED_VERTEX")
+UV_MODES = ("VERTEX", "EDGE", "FACE")
+MODES = (["verts"], ["edges"], ["faces"], ["verts", "edges"], ["edges", "faces"])
+
+
+def r(x):
+    return round(x, 6)
+
+
+def write_mesh(name, positions, faces, uvs, material=None):
+    edges, index = [], {}
+    corner_edges = []
+    for f in faces:
+        for a, b in zip(f, f[1:] + f[:1]):
+            key = (min(a, b), max(a, b))
+            if key not in index:
+                index[key] = len(edges)
+                edges.append(key)
+            corner_edges.append(index[key])
+    offsets = [0]
+    for f in faces:
+        offsets.append(offsets[-1] + len(f))
+    mesh = {
+        "kind": "mesh", "positions": [r(x) for p in positions for x in p], "edges": [x for e in edges for x in e],
+        "face_offsets": offsets, "corner_verts": [v for f in faces for v in f], "corner_edges": corner_edges,
+        "attributes": {"Map": {"domain": "corner", "size": 2, "data": [r(x) for f in uvs for uv in f for x in uv]}},
+    }
+    if material:
+        mesh["attributes"]["material_index"] = {"domain": "face", "size": 1, "data": material}
+    with open(os.path.join(HERE, name), "w") as f:
+        json.dump(mesh, f, separators=(",", ":"))
+
+
+def make_meshes():
+    # Quads, two triangles and a hexagon, on four islands: one turned, one mirrored over another,
+    # one at a distance.
+    w, h = 6, 4
+    at = lambda x, y: y * (w + 1) + x
+    pos = [(x * 0.5, y * 0.5, 0.15 * math.sin(x * 1.3 + y)) for y in range(h + 1) for x in range(w + 1)]
+    faces, island = [], []
+    for y in range(h):
+        for x in range(w):
+            quad = [at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)]
+            k = 0 if x < 2 else 1 if x < 4 else 2 if y < 2 else 3
+            if (x, y) == (0, 0):
+                faces += [quad[:3], [quad[0], quad[2], quad[3]]]
+                island += [k, k]
+            elif (x, y) == (2, 1):
+                faces.append([at(2, 1), at(3, 1), at(4, 1), at(4, 2), at(3, 2), at(2, 2)])
+                island.append(k)
+            elif (x, y) != (3, 1):
+                faces.append(quad)
+                island.append(k)
+    uvs = []
+    c, s = math.cos(0.4), math.sin(0.4)
+    for f, k in zip(faces, island):
+        corner = []
+        for v in f:
+            x, y = v % (w + 1), v // (w + 1)
+            u, v = x * 0.1, y * 0.1 + (0.02 * x if k == 1 else 0)
+            if k == 1:
+                u, v = c * (u - 0.2) - s * v + 0.45, s * (u - 0.2) + c * v + 0.05
+            elif k == 2:
+                u, v = 0.55 - (u - 0.4), v + 0.17
+            elif k == 3:
+                u, v = u + 0.85, v + 0.6
+            corner.append((u, v))
+        uvs.append(corner)
+    write_mesh("sheet.json", pos, faces, uvs, [k % 3 for k in island])
+    # A closed box with an edge that three faces share, laid out as a cross.
+    pos = [(x, y, z) for z in (0, 1) for y in (0, 1) for x in (0, 1)] + [(2, 0, 0), (2, 0, 1)]
+    faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5], [1, 8, 9, 5]]
+    square = lambda u, v: [(u, v), (u + 0.25, v), (u + 0.25, v + 0.25), (u, v + 0.25)]
+    uvs = [square(0.25, 0), square(0.25, 0.5), square(0.25, 0.25), square(0.6, 0.6), square(0, 0.25), square(0.5, 0.25), square(0.25, 0.25)]
+    write_mesh("box.json", pos, faces, uvs)
+
+
+def some(rng, items, part):
+    return [x for x in items if rng.random() < part]
+
+
+def random_rules(rng):
+    return {"sync": rng.random() < 0.55, "sticky": rng.choice(STICKY), "uv_mode": rng.choice(UV_MODES), "island": rng.random() < 0.2}
+
+
+def random_object(rng, mesh, rules, mode, part=0.3, hide=0.25, pins=0.0):
+    """A mesh with a selection that fits the modes, as the entries of a case."""
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    path = os.path.join(HERE, "../../../tools/parity/fixtures", mesh[8:] + ".json") if mesh.startswith("fixture:") else os.path.join(HERE, mesh)
+    spec = {"mesh": path}
+    ob = oracle.add("subject", spec)
+    bpy.context.view_layer.objects.active = ob
+    oracle.set_rules(rules, mode)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bm = bmesh.from_edit_mesh(ob.data)
+    oracle.set_uv_state(bm, {})
+    out = {"mesh": mesh if mesh.startswith("fixture:") else "./fixtures/" + mesh}
+    if rng.random() < hide:
+        for f in some(rng, list(bm.faces), 0.15):
+            f.hide_set(True)
+    sticky = rules["sticky"]
+    shown = [f for f in bm.faces if not f.hide]
+    if not rules["sync"]:
+        whole = rng.random() < 0.6
+        for f in shown:
+            if whole or rng.random() < 0.7:
+                f.select_set(True)
+        bm.select_flush_mode()
+        shown = [f for f in bm.faces if f.select and not f.hide]
+    own = not rules["sync"] or (sticky != "SHARED_VERTEX" and rng.random() < 0.6)
+    if rules["sync"] and not own:
+        if "verts" in mode:
+            for v in some(rng, list(bm.verts), part):
+                v.select_set(True) if not v.hide else None
+        elif "edges" in mode:
+            for e in some(rng, list(bm.edges), part):
+                e.select_set(True) if not e.hide else None
+        else:
+            for f in some(rng, shown, part):
+                f.select_set(True)
+        bm.select_flush_mode()
+    if own:
+        kind = ("verts" if "verts" in mode else "edges" if "edges" in mode else "faces") if rules["sync"] else {"VERTEX": "verts", "EDGE": "edges", "FACE": "faces"}[rules["uv_mode"]]
+        loops = [l for f in shown for l in f.loops]
+        bm.uv_select_sync_valid = True
+        stick = {"sticky_select_mode": sticky}
+        if kind == "verts":
+            bm.uv_select_foreach_set(True, loop_verts=some(rng, loops, part), **stick)
+        elif kind == "edges":
+            bm.uv_select_foreach_set(True, loop_edges=some(rng, loops, part * 0.7), **stick)
+        else:
+            bm.uv_select_foreach_set(True, faces=some(rng, shown, part), **stick)
+        was = tuple(bpy.context.scene.tool_settings.mesh_select_mode)
+        if rules["sync"]:
+            bm.uv_select_flush_mode()
+            bm.uv_select_sync_to_mesh()
+        else:
+            bm.select_mode = {{"verts": "VERT", "edges": "EDGE", "faces": "FACE"}[kind]}
+            bm.uv_select_flush_mode()
+            bm.select_mode = {n for n, on in zip(("VERT", "EDGE", "FACE"), was) if on}
+        out["valid"] = rules["sync"]
+    s = oracle.state(ob)
+    index = lambda flags: [i for i, on in enumerate(flags) if on]
+    for key in ("select", "hide"):
+        out[key] = {k: index(v) for k, v in zip(oracle.KINDS, s[key]) if any(v)}
+    if own:
+        out["uv"] = {k: index(v) for k, v in zip(oracle.KINDS, s["own"]) if any(v)}
+    corners = [l[bm.loops.layers.uv.active].uv.copy() for l in oracle.loops_of(bm)]
+    if pins:
+        out["pins"] = some(rng, range(len(corners)), pins)
+    if rng.random() < 0.5:
+        out["active_face"] = rng.randrange(len(bm.faces))
+    out["corners"] = corners
+    out["edge count"] = len(bm.edges)
+    return out
+
+
+def view_of(rng):
+    # As wide as the region, so that a circle is round.
+    height = rng.uniform(1.0, 1.6)
+    width = height * oracle.PIXELS[0] / oracle.PIXELS[1]
+    x, y = rng.uniform(-0.6, -0.1), rng.uniform(-0.3, 0.0)
+    return [r(x), r(x + width), r(y), r(y + height)]
+
+
+def pixel(view, uv):
+    return [int((uv[0] - view[0]) / (view[1] - view[0]) * 1577), int((uv[1] - view[2]) / (view[3] - view[2]) * 955)]
+
+
+def near_place(rng, obj):
+    uv = rng.choice(obj["corners"])
+    return [r(uv[0] + rng.uniform(-0.05, 0.05)), r(uv[1] + rng.uniform(-0.05, 0.05))]
+
+
+def with_space(rng, obj, case):
+    case["space"] = {"view": view_of(rng)}
+    return case["space"]["view"]
+
+
+OP = ("SET", "ADD", "SUB")
+
+
+def box(rng, obj, case):
+    v = with_space(rng, obj, case)
+    a, b = pixel(v, near_place(rng, obj)), pixel(v, near_place(rng, obj))
+    return {"xmin": min(a[0], b[0]), "xmax": max(a[0], b[0]) + 5, "ymin": min(a[1], b[1]), "ymax": max(a[1], b[1]) + 5, "wait_for_input": False}
+
+
+def lasso(rng, obj, case):
+    v = with_space(rng, obj, case)
+    a = pixel(v, near_place(rng, obj))
+    radius = rng.randrange(60, 350)
+    path = [(int(a[0] + radius * rng.uniform(0.5, 1) * math.cos(t)), int(a[1] + radius * rng.uniform(0.5, 1) * math.sin(t))) for t in (k * math.tau / 9 for k in range(9))]
+    return {"path": [{"loc": p, "time": 0.0} for p in path], "mode": rng.choice(OP)}
+
+
+def circle(rng, obj, case):
+    v = with_space(rng, obj, case)
+    a = pixel(v, near_place(rng, obj))
+    return {"x": a[0], "y": a[1], "radius": rng.randrange(20, 250), "wait_for_input": False, "mode": rng.choice(OP)}
+
+
+def pick(rng, obj, case):
+    if rng.random() < 0.5:
+        with_space(rng, obj, case)
+    how = rng.choice(({}, {}, {"extend": True}, {"deselect": True}, {"toggle": True}, {"deselect_all": True}))
+    return {"location": near_place(rng, obj), **how}
+
+
+def delimit(rng):
+    return [x for x in ("SEAM", "SHARP", "MATERIAL") if rng.random() < 0.3]
+
+
+def marks(rng, obj, case):
+    case["seams"] = some(rng, range(obj["edge count"]), 0.2)
+    case["sharp"] = some(rng, range(obj["edge count"]), 0.2)
+
+
+def linked(rng, obj, case):
+    marks(rng, obj, case)
+    return {"delimit": delimit(rng)}
+
+
+def linked_pick(rng, obj, case):
+    return {**linked(rng, obj, case), "location": near_place(rng, obj), **rng.choice(({}, {"extend": True}, {"deselect": True}))}
+
+
+def similar(rng, obj, case):
+    rules, mode = case["rules"], case["mode"]
+    kind = ("faces" if "faces" in mode else "edges" if "edges" in mode else "verts") if rules["sync"] else {"VERTEX": "verts", "EDGE": "edges", "FACE": "faces"}[rules["uv_mode"]]
+    types = {"verts": ("PIN",), "edges": ("LENGTH", "LENGTH_3D", "PIN"), "faces": ("AREA", "AREA_3D", "MATERIAL", "OBJECT", "SIDES", "WINDING")}[kind]
+    if rules["island"]:
+        types = ("AREA", "AREA_3D", "FACE")
+    case["materials"] = ["a", "b", "a"]
+    # Without a threshold Blender takes that of the time before, which can be another case.
+    return {"type": rng.choice(types), "compare": rng.choice(("EQUAL", "GREATER", "LESS")), "threshold": rng.choice((0.01, r(rng.uniform(0.001, 0.1))))}
+
+
+def vertex_mode(case):
+    case["rules"]["uv_mode"] = "VERTEX"
+    case["mode"] = ["verts"]
+
+
+def pinned_box(rng, obj, case):
+    p = box(rng, obj, case)
+    p["mode"] = rng.choice(OP)
+    p["pinned"] = "pins" in case and (case["mode"][0] == "verts" if case["rules"]["sync"] else case["rules"]["uv_mode"] == "VERTEX") and rng.random() < 0.6
+    return p
+
+
+def change_mode(rng, obj, case):
+    return {"type": rng.choice([m for m in UV_MODES if m != case["rules"]["uv_mode"]])}
+
+
+# For each operator: how many cases, what makes its properties, and what the objects need.
+SETS = {
+    "select_all": (40, lambda rng, o, c: {"action": rng.choice(("TOGGLE", "SELECT", "DESELECT", "INVERT", "INVERT"))}, {}),
+    "select": (90, pick, {}),
+    "select_more": (40, lambda rng, o, c: with_space(rng, o, c) and {}, {}),
+    "select_less": (40, lambda rng, o, c: with_space(rng, o, c) and {}, {"part": 0.7}),
+    "select_split": (30, lambda rng, o, c: {}, {"part": 0.6, "no": "SHARED_VERTEX"}),
+    "select_pinned": (30, lambda rng, o, c: {}, {"pins": 0.2, "vertex": True}),
+    "select_by_winding": (24, lambda rng, o, c: {"winding": rng.choice(("POSITIVE", "NEGATIVE")), "extend": rng.random() < 0.5}, {}),
+    "select_tile": (24, lambda rng, o, c: {"tile": rng.choice(([0, 0], [1, 0], [1, 0])), "extend": rng.random() < 0.5}, {}),
+    "select_mode": (40, change_mode, {"sync": False, "space": True}),
+    "select_overlap": (24, lambda rng, o, c: {"extend": rng.random() < 0.5}, {}),
+    "select_linked": (50, linked, {"part": 0.08}),
+    "select_linked_pick": (50, linked_pick, {}),
+    "select_loop": (60, lambda rng, o, c: {"location": near_place(rng, o), "extend": rng.random() < 0.5}, {}),
+    "select_edge_ring": (60, lambda rng, o, c: {"location": near_place(rng, o), "extend": rng.random() < 0.5}, {}),
+    "select_box": (90, pinned_box, {"pins": 0.3}),
+    "select_circle": (70, circle, {}),
+    "select_lasso": (70, lasso, {}),
+    "select_similar": (90, similar, {"part": 0.12, "pins": 0.3, "space": True}),
+}
+
+
+def make(name):
+    count, props, need = SETS[name]
+    rng = random.Random(name)
+    lines = []
+    for i in range(count):
+        rules = random_rules(rng)
+        if "sync" in need:
+            rules["sync"] = need["sync"]
+        if rules["sticky"] == need.get("no") and rules["sync"]:
+            rules["sticky"] = "DISABLED"
+        case = {"rules": rules, "mode": rng.choice(MODES)}
+        if need.get("vertex"):
+            vertex_mode(case)
+        mesh = "box.json" if i % 6 == 5 else "fixture:suzanne_uv" if need.get("large", True) and i % 23 == 22 else "sheet.json"
+        obj = random_object(rng, mesh, rules, case["mode"], need.get("part", 0.3), pins=need.get("pins", 0.0) if rng.random() < 0.8 else 0.0)
+        case.update({k: v for k, v in obj.items() if k not in ("corners", "edge count")})
+        case["props"] = props(rng, obj, case)
+        if need.get("space") and "space" not in case:
+            with_space(rng, obj, case)
+        if i % 5 == 4:
+            other = random_object(rng, "box.json", rules, case["mode"], need.get("part", 0.3))
+            case["others"] = [{k: v for k, v in other.items() if k not in ("corners", "edge count")}]
+            if name == "select_similar":
+                case["others"][0]["materials"] = ["b"]
+        case["may_cancel"] = True
+        lines.append(json.dumps(case, separators=(",", ":")))
+    with open(os.path.join(HERE, name + ".jsonl"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print(name, len(lines))
+
+
+if __name__ == "__main__":
+    names = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    if not names:
+        make_meshes()
+    for n in names or SETS:
+        make(n)
