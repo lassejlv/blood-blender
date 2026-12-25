@@ -29,6 +29,14 @@ def modifier(case, w):
         if key.endswith("curve") and isinstance(value, list):
             pencil.put_curve(getattr(m, key), value)
             continue
+        if key == "segments":
+            add = getattr(bpy.ops.object, case["feature"].split(".", 1)[1].lower() + "_modifier_segment_add")
+            for _ in value[1:]:
+                add(modifier="Test")
+            for to, one in zip(m.segments, value, strict=True):
+                for name, x in one.items():
+                    setattr(to, name, x)
+            continue
         if isinstance(value, str) and value[:1] == "@":
             value = bpy.data.objects[value[1:]]
         elif isinstance(value, str) and value[:1] == "#":
@@ -37,7 +45,7 @@ def modifier(case, w):
     out = result(ob, w)
     changed = result(ob, pencil.Plain()) != was
     if case.get("weights"):
-        out.update(pencil.weights(ob, w))
+        out.update({k: v for k, v in pencil.weights(ob, w).items() if any(k.startswith("weights %s " % x[6:]) for x in out)})
         now = pencil.weights(ob, pencil.Plain())
         ob.modifiers.remove(m)
         changed = changed or pencil.weights(ob, pencil.Plain()) != now
@@ -51,6 +59,13 @@ def make(spec, shapes):
         for i, p in enumerate(cage.points):
             p.co_deform = p.co + Vector(((i * 7 % 5 - 2) / 10, (i * 3 % 4 - 1) / 10, (i % 3 - 1) / 8))
         ob = drivers.add_object(spec["name"], cage)
+    elif "camera" in spec:
+        ob = drivers.add_object(spec["name"], bpy.data.cameras.new(spec["name"]))
+        bpy.context.scene.camera = ob
+    elif "faces" in spec:
+        me = bpy.data.meshes.new(spec["name"])
+        me.from_pydata(spec["vertices"], [], spec["faces"])
+        ob = drivers.add_object(spec["name"], me)
     elif "bones" in spec:
         ob = drivers.add_object(spec["name"], bpy.data.armatures.new(spec["name"]))
         bpy.context.view_layer.objects.active = ob
@@ -76,9 +91,13 @@ def make(spec, shapes):
 
 
 def result(ob, w):
+    """The strokes of each layer. Modifiers that build new strokes turn vertex groups into plain attributes: "weights" in a case compares those."""
     out = {}
+    groups = {g.name for g in ob.vertex_groups}
     for layer in drivers.evaluated(ob).data.layers:
         frame = layer.current_frame()
         if frame and frame.drawing and len(frame.drawing.curve_offsets) > 1:
-            out["layer " + layer.name] = pencil.drawing(frame.drawing, w)
+            strokes = pencil.drawing(frame.drawing, w)
+            strokes["attributes"] = {k: v for k, v in strokes["attributes"].items() if k not in groups}
+            out["layer " + layer.name] = strokes
     return out
