@@ -3,6 +3,7 @@
 
 It needs blood and zstd. Blender opens the groups, this program's own reader of .blend files turns them into its trees."""
 import base64
+import json
 import os
 import subprocess
 import tempfile
@@ -27,6 +28,19 @@ with tempfile.TemporaryDirectory() as folder:
     bpy.ops.wm.save_as_mainfile(filepath=blend)
     subprocess.run(["blood", "build", "pack_nodes.main", "-o", program], cwd=ROOT, check=True)
     text = subprocess.run([program, blend], check=True, stdout=subprocess.PIPE).stdout
+trees = json.loads(text)
+for name, tree in trees.items():
+    # The reader does not know the names of a menu that a node has by itself and a group passes on.
+    group = bpy.data.node_groups[name]
+    inputs = {x.identifier: x for x in group.interface.items_tree if x.item_type == "SOCKET" and x.in_out == "INPUT"}
+    for item in tree["inputs"][1:]:
+        if item["type"] == "MENU":
+            item["default_value"] = inputs[item["identifier"]].default_value
+    for node in tree["nodes"][1:]:
+        for item in node["inputs"][1:]:
+            if item["type"] == "MENU":
+                item["default_value"] = next(x for x in group.nodes[node["name"]].inputs if x.identifier == item["identifier"]).default_value
+text = json.dumps(trees, separators=(",", ":"), ensure_ascii=False).encode()
 packed = subprocess.run(["zstd", "-19", "--ultra", "-c"], input=text, check=True, stdout=subprocess.PIPE).stdout
 with open(os.path.join(ROOT, "pkg", "node_assets", "trees.blood"), "w") as f:
     f.write("// SPDX-License-Identifier: GPL-3.0-or-later\n// Written by tools/trees.py from the asset files of Blender %s: %s, with the groups they use.\n\nnamespace node_assets\n\nconst TREES: str = \"%s\"\n"

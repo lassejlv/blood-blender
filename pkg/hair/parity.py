@@ -468,7 +468,18 @@ CHECKS = list(merged.values())
 
 with open(os.path.join(HERE, "shapes.json"), "w") as f:
     f.write("{\n" + ",\n".join('"%s": %s' % (k, json.dumps(v)) for k, v in SHAPES.items()) + "\n}\n")
-with open(os.path.join(HERE, "parity.json"), "w") as f:
-    f.write('{"port": {"entry": "hair.checks.main"}, "checks": [\n')
-    f.write(",\n".join(json.dumps({k: v for k, v in c.items() if k != "cases"})[:-1] + ', "cases": [\n  ' + ",\n  ".join(json.dumps(x) for x in c["cases"]) + "\n]}" for c in CHECKS))
-    f.write("\n]}\n")
+
+
+def write(folder, entry, checks):
+    with open(os.path.join(HERE, folder, "parity.json"), "w") as f:
+        f.write('{"port": {"entry": "%s"}, "checks": [\n' % entry)
+        f.write(",\n".join(json.dumps({k: v for k, v in c.items() if k != "cases"})[:-1] + ', "cases": [\n  ' + ",\n  ".join(json.dumps(x) for x in c["cases"]) + "\n]}" for c in checks))
+        f.write("\n]}\n")
+
+
+BENDS = [{"deform_method": "BEND", "deform_axis": "Y", "angle": 1.2}, {"deform_method": "TWIST", "deform_axis": "Z", "angle": 0.9}]
+EMPTY = [{"meshes": [m]} for m in (BUMPS, MOVED_BUMPS, ground("Ground", 0.25, uv=False))] + [{"meshes": [BUMPS], "times": 2}]
+EMPTY += [{"meshes": [m], "hair": h, "bend": b} for m in (BUMPS, MOVED_BUMPS) for h in ("hair", "lawn") for b in BENDS]
+write("", "hair.checks.main", CHECKS)
+write("../hair_check", "hair_check.main", [{"name": "curves_empty_hair_add", "feature": "op.object.curves_empty_hair_add", "driver": "./../hair/oracle.py:empty", "tolerance": {"abs": 2e-5, "rel": 2e-5},
+                                            "case": {"shapes": "./../hair/shapes.json"}, "cases": EMPTY}])
