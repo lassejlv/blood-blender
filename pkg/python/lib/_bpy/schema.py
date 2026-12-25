@@ -124,7 +124,10 @@ class Property:
     @property
     def enum_items(self):
         if self._items is None:
-            self._items = Named(EnumPropertyItem(i) for i in self._raw.get("e", ()))
+            if "dyn" in self._raw:
+                self._items = Named(EnumPropertyItem((n, n, "", "NONE", i)) for i, n in enumerate(self._raw["dyn"]))
+            else:
+                self._items = Named(EnumPropertyItem(i) for i in self._raw.get("e", ()))
         return self._items
 
     enum_items_static = enum_items_static_ui = enum_items
@@ -203,7 +206,7 @@ class Struct:
         self._own_functions = None
         self._loaded = False
         self._merged = None
-        self.name_id = raw.get("np")
+        self.name_id = raw.get("np") or (self.base.name_id if self.base is not None else None)
 
     def load(self):
         if not self._loaded:

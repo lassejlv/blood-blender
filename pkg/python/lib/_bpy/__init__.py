@@ -3,8 +3,6 @@
 """What Blender's own Python files build `bpy` on."""
 import sys as _sys
 
-from _blood import call as _call
-
 from . import rna as _rna
 from .rna import bpy_struct
 
@@ -47,7 +45,7 @@ for _c in (_rna.bpy_prop_array, _rna.bpy_prop_collection, _rna.bpy_prop_collecti
 _sys.modules["bpy.types"] = types
 
 from . import idprop  # noqa: E402
-from . import props  # noqa: E402
+from . import properties as props  # noqa: E402
 from . import data as _data, context as _context, mesh as _mesh, objects as _objects, nodes as _nodes  # noqa: E402,F401
 from . import ops, app as _app, msgbus as _msgbus, units as _utils_units, previews as _utils_previews  # noqa: E402
 from .register import (  # noqa: E402,F401
@@ -77,3 +75,6 @@ msgbus = _msgbus.module
 props = props.module
 data = _data.root
 context = _context.root
+
+for _n, _m in (("app", app), ("app.handlers", app.handlers), ("app.translations", app.translations), ("props", props), ("msgbus", msgbus), ("utils.units", _utils_units)):
+    _sys.modules["bpy." + _n] = _m

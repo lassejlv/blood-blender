@@ -119,7 +119,7 @@ for name in dir(bpy.types):
         break
 
 # How things start, which the defaults of the properties do not always tell: from new data of each type.
-# "at": the value, "live": a struct that is there from the start, "np": no path leads to the struct.
+# "dyn": the choices of an enum that are only known there, "at": the value, "live": a struct that is there from the start, "np": no path leads to the struct.
 raws = {n: {p["id"]: p for p in d["p"]} for n, d in out.items()}
 seen = set()
 
@@ -156,6 +156,14 @@ def visit(o, depth=0):
                     visit(v, depth + 1)
         elif p.type != "COLLECTION" and owner + "." + p.identifier not in seen:
             seen.add(owner + "." + p.identifier)
+            if p.type == "ENUM" and len(p.enum_items) < 2 and not p.is_readonly:
+                # The choices depend on the situation: Blender names them when it refuses one.
+                try:
+                    setattr(o, p.identifier, {"?"} if p.is_enum_flag else "?")
+                except (TypeError, ValueError, AttributeError) as e:
+                    names = str(e).partition(" not found in (")[2].rstrip(")")
+                    if names:
+                        raw["dyn"] = [n.strip("' ") for n in names.split(",")]
             v = val(v)
             while isinstance(v, list) and v and isinstance(v[0], list):
                 v = [y for x in v for y in x]

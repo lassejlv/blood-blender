@@ -476,7 +476,6 @@ def convert_space(self, pose_bone=None, matrix=None, from_space="WORLD", to_spac
 
 def surface(self, depsgraph):
     from mathutils.bvhtree import BVHTree
-    corners, offsets, points = [], [0], []
     mesh = self.evaluated_get(depsgraph).data if depsgraph else self.data
     n = len(mesh.vertices)
     points = [0.0] * (n * 3)
@@ -636,7 +635,7 @@ def scene_ray_cast(self, depsgraph, origin, direction, distance=1.70141e+38):
     return (True,) + best[1:]
 
 
-@function("Scene.update_render_engine", "Scene.statistics")
+@function("ViewLayer.update_render_passes", "Scene.update_render_engine", "Scene.statistics")
 def nothing(self, *args):
     return ""
 

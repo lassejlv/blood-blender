@@ -80,7 +80,7 @@ class bpy_struct_meta_idprop(type):
 
     def __setattr__(cls, name, value):
         if isinstance(value, PropertyDeferred):
-            from .props import define_on
+            from .properties import define_on
             define_on(cls, name, value)
         else:
             type.__setattr__(cls, name, value)
@@ -110,7 +110,7 @@ class Slot:
 
     def __set__(self, obj, value):
         prop = self.prop
-        if prop.is_readonly and self.write is None or prop.type == "COLLECTION" and not prop.is_runtime:
+        if prop.is_readonly and self.write is None and self.owner.identifier != "PropertyGroup" or prop.type == "COLLECTION" and not prop.is_runtime:
             raise AttributeError('bpy_struct: attribute "%s" from "%s" is read-only' % (prop.identifier, obj.bl_rna.identifier))
         put(obj, prop, value, "bpy_struct: item.attr = val:", self.write)
 
@@ -272,6 +272,9 @@ class bpy_struct:
     def _bag(self):
         """The custom properties, as a dictionary to read."""
         if self._data is not None:
+            if is_group(self.bl_rna):
+                from .properties import as_custom
+                return {k: as_custom(self, self.bl_rna.find(k), v) for k, v in self._data.items()}
             return self._data.get("custom", {})
         if not supports_custom(self.bl_rna):
             raise TypeError("this type doesn't support IDProperties")
@@ -297,13 +300,20 @@ class bpy_struct:
             raise TypeError("bpy_struct[key] = val: id properties not supported for this type")
         if len(key.encode()) > 63:
             raise KeyError("the length of IDProperty names is limited to 63 characters")
-        if value is None:
-            self._store(key, None)
-            return
         from .idprop import plain
         self._store(key, plain(value, key))
 
     def _store(self, key, value):
+        if self._data is not None and is_group(self.bl_rna):
+            from .properties import changed, from_custom
+            p = self.bl_rna.find(key)
+            if value is None:
+                self._data.pop(key, None)
+            else:
+                self._data[key] = value if p is None else from_custom(p, value)
+            if self._id:
+                changed(self)
+            return
         if self._data is not None:
             bag = self._data.setdefault("custom", {})
         elif self._path:
@@ -392,6 +402,8 @@ class bpy_struct:
         if self._data is not None:
             self._data.pop(property, None)
         elif p.is_runtime:
+            from .properties import _live
+            _live.pop((self._id, property), None)
             self._store("rna:" + property, None) if not self._path else extra(self).pop(property, None)
         elif p.type not in ("POINTER", "COLLECTION"):
             setattr(self, property, p.start())
@@ -588,6 +600,11 @@ def socket_type(n, path):
     return "NodeSocket"
 
 
+def is_group(s):
+    """Whether custom and registered properties are in one place, as in a PropertyGroup."""
+    return any(a.identifier in ("PropertyGroup", "OperatorProperties", "Operator") for a in s.ancestors())
+
+
 def supports_custom(s):
     for a in s.ancestors():
         if a.identifier in ("ID", "PropertyGroup", "Bone", "PoseBone", "EditBone", "Node", "NodeSocket", "Strip", "BoneCollection", "ViewLayer", "OperatorProperties", "Operator", "NodesModifier", "TimelineMarker", "AddonPreferences", "AssetMetaData"):
@@ -650,7 +667,7 @@ def get(obj, prop):
     name = prop.identifier
     kind = prop.type
     if prop.is_runtime:
-        from .props import read
+        from .properties import read
         return read(obj, prop)
     data = obj._data
     if data is not None:
@@ -775,7 +792,7 @@ def flat(v):
 def raw(obj, prop):
     """The numbers of an array property as they are now."""
     if prop.is_runtime:
-        from .props import raw_value
+        from .properties import raw_value
         return raw_value(obj, prop)
     if obj._data is not None:
         return obj._data.get(prop.identifier) or prop.start()
@@ -927,6 +944,12 @@ def leaves(value, depth):
     return out
 
 
+def engines():
+    """The render engines that scripts registered."""
+    from .register import found
+    return ["BLENDER_WORKBENCH"] + [key for kind, key in found if kind == "RenderEngine"]
+
+
 def checked(value, prop, prefix, owner):
     """A value from a script as plain data that fits the property, or an exception."""
     kind = prop.type
@@ -937,7 +960,7 @@ def checked(value, prop, prefix, owner):
             return v if kind == "BOOLEAN" else clamp([v], prop)[0]
         word = {"FLOAT": "float", "INT": "int", "BOOLEAN": "boolean"}[kind]
         if not hasattr(value, "__len__") and not hasattr(value, "__iter__"):
-            raise TypeError("%s sequence expected at dimension 1, not '%s'" % (prefix, type_name(value)))
+            raise TypeError(prefix)
         if not hasattr(value, "__len__"):
             value = list(value)
         # An argument of any length says that it has one item.
@@ -959,6 +982,8 @@ def checked(value, prop, prefix, owner):
             raise ValueError("%s sequence must have %d items total, not %d" % (prefix, n, len(items)))
         for x in items:
             try:
+                if kind == "BOOLEAN" and not isinstance(x, bool) and not type(x).__name__.startswith("bool"):
+                    raise TypeError
                 out.append(scalar(x, prop, prefix, owner))
             except (TypeError, ValueError):
                 raise TypeError("%s expected sequence items of type %s, not %s" % (prefix, word, type_name(x))) from None
@@ -975,14 +1000,16 @@ def checked(value, prop, prefix, owner):
         return value
     if kind == "ENUM":
         names = [i.identifier for i in prop.enum_items]
+        if prop.identifier == "engine" and owner.identifier == "RenderSettings":
+            names += [e for e in engines() if e not in names]
         if prop.is_enum_flag:
             if not isinstance(value, (set, frozenset)):
-                raise TypeError("%s expected a set, not a %s" % (where, type_name(value)))
+                raise TypeError("%s, %s.%s expected a set, not a %s" % (prefix, owner.identifier, prop.identifier, type_name(value)))
             for x in value:
                 if not isinstance(x, str):
-                    raise TypeError("%s set items must be strings, not %s" % (prefix, type_name(x)))
+                    raise TypeError("%s expected a string, not %s" % (prefix, type_name(x)))
                 if names and x not in names:
-                    raise TypeError("%s enum \"%s\" not found in (%s)" % (prefix, x, ", ".join("'%s'" % n for n in names)))
+                    raise ValueError("%s: '%s' not found in (%s)" % (prefix, x, ", ".join("'%s'" % n for n in names)))
             return set(value)
         if not isinstance(value, str):
             raise TypeError("%s expected a string enum, not %s" % (prefix, type_name(value)))
@@ -1005,7 +1032,7 @@ def checked(value, prop, prefix, owner):
 
 def put(obj, prop, value, prefix, write=None):
     if prop.is_runtime:
-        from .props import assign
+        from .properties import assign
         assign(obj, prop, value, prefix)
         return
     v = checked(value, prop, prefix, obj.bl_rna)
@@ -1016,7 +1043,7 @@ def put(obj, prop, value, prefix, write=None):
 
 def store(obj, prop, v, write=None):
     if prop.is_runtime:
-        from .props import store_raw
+        from .properties import store_raw
         store_raw(obj, prop, v)
         return
     if write is not None:
@@ -1228,7 +1255,7 @@ class bpy_prop_collection:
         """The item at a place that exists."""
         if self._items is not None:
             v = self._items[i]
-            return make(class_of(self._prop.fixed_type), 0, "", v) if type(v) is dict else v
+            return make(class_of(self._prop.fixed_type), self._obj._id, "%s[%d]" % (self._path(), i), v) if type(v) is dict else v
         source = self._source()
         if source is not None:
             return source.item(self._obj, i)
@@ -1408,9 +1435,12 @@ class bpy_prop_collection:
             setattr(self._at(i), attr, v)
 
     def __repr__(self):
-        return "<bpy_collection[%d], %s>" % (len(self), self._prop.srna.identifier if self._prop.srna else "%s.%s" % (self._obj.bl_rna.identifier, self._prop.identifier))
+        if self._prop.is_runtime and self._obj._id:
+            return "%r.%s" % (self._obj, self._prop.identifier)
+        return str(self)
 
-    __str__ = __repr__
+    def __str__(self):
+        return "<bpy_collection[%d], %s>" % (len(self), self._prop.srna.identifier if self._prop.srna else "%s.%s" % (self._obj.bl_rna.identifier, self._prop.identifier))
 
     @property
     def id_data(self):
@@ -1465,7 +1495,7 @@ class bpy_prop_collection_idprop(bpy_prop_collection):
     __slots__ = ()
 
     def add(self):
-        from .props import collection_add
+        from .properties import collection_add
         return collection_add(self)
 
     def remove(self, index, /):
@@ -1487,7 +1517,7 @@ class bpy_prop_collection_idprop(bpy_prop_collection):
             self._changed()
 
     def _changed(self):
-        from .props import store_raw
+        from .properties import store_raw
         store_raw(self._obj, self._prop, self._items)
 
 

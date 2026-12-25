@@ -363,9 +363,6 @@ class app(Info):
 
 def _is_job_running(job_type):
     """Check whether a job of the given type is running."""
-    from .rna import struct
-    known = None
-    known  # noqa: B018
     return False
 
 

@@ -7,6 +7,24 @@ def run(job):
     return globals()["job_" + job.pop("job")](**job)
 
 
+_started = False
+
+
+def start():
+    """What Blender does before the first script: loads `bpy`, and with it the add-ons that are always on."""
+    global _started
+    if _started:
+        return
+    _started = True
+    import importlib.util
+    import bpy
+    import addon_utils
+    for path in addon_utils.paths():
+        bpy.utils._sys_path_ensure_append(path)
+    if importlib.util.find_spec("cycles"):
+        addon_utils.enable("cycles", persistent=True, refresh_handled=True)
+
+
 def job_script(folder, path, text, argv, capture):
     import ast
     import io
@@ -23,7 +41,7 @@ def job_script(folder, path, text, argv, capture):
         sys.stdout = sys.stderr = out
     error, status, value = "", 0, ""
     try:
-        # import bpy
+        start()
         tree = ast.parse(text, path)
         last = None
         if capture and tree.body and isinstance(tree.body[-1], ast.Expr):

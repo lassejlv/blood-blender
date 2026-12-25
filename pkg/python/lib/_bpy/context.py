@@ -275,12 +275,9 @@ def temp_override(self, *args, **members):
     """Temporarily override members in the context."""
     if args:
         raise TypeError("temp_override() takes at most 0 positional arguments (%d given)" % len(args))
-    p = struct("Context")
     for k, v in members.items():
         if k in ("window", "screen", "area", "region") and v is not None and not isinstance(v, bpy_struct):
             raise TypeError("Expected a %s, not a %s" % (k.capitalize(), type(v).__name__))
-        del p
-        p = None
     return ContextTempOverride(members)
 
 

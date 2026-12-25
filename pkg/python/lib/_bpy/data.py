@@ -7,7 +7,7 @@ from _blood import call
 
 from . import schema
 from .rna import (BLOCKS, PLURALS, CollectionSource, block_of, bpy_struct, class_of, from_path, function, getter, kind_index, make,
-                  setter, sources, struct)
+                  sources, struct)
 
 EVALUATED = 1 << 52
 EVALUATED_DATA = 1 << 53
@@ -115,6 +115,12 @@ for _p in struct("BlendData").load().values():
             sources["BlendData." + _p.identifier] = Nothing()
 
 
+def program_method(f):
+    """A function that Blender adds to the class itself, and not to its description."""
+    type.__setattr__(class_of(struct("BlendData")), f.__name__, f)
+    return f
+
+
 @getter("BlendData.filepath")
 def filepath(self):
     return call("doc.filepath")
@@ -141,15 +147,40 @@ def use_autopack(self):
     return False
 
 
-@function("BlendData.orphans_purge")
-def orphans_purge(self, *args):
+@program_method
+def orphans_purge(self, *, do_local_ids=True, do_linked_ids=True, do_recursive=False):
+    """Remove (delete) all IDs with no user."""
     return call("doc.purge")
 
 
-@function("BlendData.user_map")
-def user_map(self, subset, key_types, value_types):
+def ids_of(subset):
+    """The data-blocks of an iterable that a script gave."""
+    out = []
+    for b in subset:
+        if not isinstance(b, bpy_struct) or not b.bl_rna.is_id:
+            raise TypeError("Expected an ID type in `subset` iterable, not %s" % type(b).__name__)
+        out.append(b)
+    return out
+
+
+@program_method
+def batch_remove(self, ids, /):
+    """Remove (delete) several IDs at once."""
+    out = []
+    for b in ids:
+        if not isinstance(b, bpy_struct) or not b.bl_rna.is_id:
+            raise TypeError("Expected an ID type, not %s" % type(b).__name__)
+        out.append(b)
+    for b in out:
+        if call("doc.has", b._id):
+            call("doc.remove", b)
+
+
+@program_method
+def user_map(self, *, subset=None, key_types=None, value_types=None):
+    """Returns a mapping of all ID data-blocks in current `bpy.data` to a set of all data-blocks using them."""
     out = {}
-    for block in (subset or self.all_ids):
+    for block in (self.all_ids if subset is None else ids_of(subset)):
         users = {u for u in call("doc.users", block) if not value_types or u.id_type in value_types}
         if not key_types or block.id_type in key_types:
             out[block] = users

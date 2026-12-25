@@ -147,9 +147,34 @@ def _hsv(i):
     return property(get, put)
 
 
+#: From each space to scene linear (Rec.709), column after column, as Blender 5.3.1 has them with its own colour
+#: configuration: the colours it answers for pure red, green and blue.
+TO_LINEAR = {
+    "xyz_d65": (3.2409704, -0.9692435, 0.05562988, -1.5373846, 1.875967, -0.2039765, -0.49861145, 0.041554697, 1.0569712),
+    "aces": (2.5216863, -0.27647993, -0.015378057, -1.1341311, 1.372719, -0.15297537, -0.38755524, -0.09623911, 1.1683536),
+    "acescg": (1.7050527, -0.13025726, -0.024003495, -0.6217902, 1.1408036, -0.12896872, -0.083257705, -0.010549121, 1.1529725),
+    "rec709_linear": (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+    "rec2020_linear": (1.660491, -0.12455053, -0.018150806, -0.58764213, 1.1328999, -0.100578666, -0.072850615, -0.008349759, 1.1187294),
+}
+FROM_LINEAR = {
+    "xyz_d65": (0.41239086, 0.21263908, 0.01933082, 0.3575848, 0.7151691, 0.119194634, 0.18048124, 0.072192736, 0.95053244),
+    "aces": (0.439633, 0.08977646, 0.017541168, 0.38298875, 0.81343955, 0.111546576, 0.17737831, 0.09678409, 0.87091225),
+    "acescg": (0.61309683, 0.0701942, 0.02061569, 0.3395221, 0.916355, 0.1095697, 0.047379013, 0.013453008, 0.8698146),
+    "rec709_linear": (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+    "rec2020_linear": (0.627404, 0.06909734, 0.016391458, 0.3292837, 0.91954064, 0.08801318, 0.043313608, 0.011362646, 0.8955955),
+}
+
+
 def _space(name):
+    space = name.replace("from_", "").replace("scene_linear_to_", "").replace("_to_scene_linear", "")
+    into = name.startswith("from_scene_linear")
+
     def convert(self):
-        return make(compute("color_space", name, self._read()), type(self))
+        c = self._read()
+        if space == "srgb":
+            return make(compute("linear_to_srgb" if into else "srgb_to_linear", c), type(self))
+        m = (FROM_LINEAR if into else TO_LINEAR)[space]
+        return make(single([c[0] * m[i] + c[1] * m[3 + i] + c[2] * m[6 + i] for i in range(3)]), type(self))
     convert.__name__ = name
     return convert
 

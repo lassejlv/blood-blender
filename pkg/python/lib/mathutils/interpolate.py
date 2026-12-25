@@ -9,3 +9,7 @@ def poly_3d_calc(veclist, pt, /):
     points = [parse(v, 3, 3, "poly_3d_calc") for v in veclist]
     p = parse(pt, 3, 3, "poly_3d_calc")
     return solve("poly_3d_calc", [p] + points) if points else []
+
+
+def __dir__():
+    return ["__doc__", "__loader__", "__name__", "__package__", "__spec__"] + ["poly_3d_calc"]

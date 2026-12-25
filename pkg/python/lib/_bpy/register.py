@@ -4,7 +4,6 @@
 """Classes that scripts register, and the small functions of `_bpy`."""
 import os
 import sys
-import typing
 
 from . import ops, schema
 from .rna import Method, PropertyDeferred, Slot, bpy_struct, class_of, struct
@@ -38,13 +37,13 @@ def deferred(cls):
         notes = c.__dict__.get("__annotations__")
         if not notes:
             continue
-        if any(isinstance(v, str) for v in notes.values()):
-            try:
-                notes = typing.get_type_hints(c, localns=dict(vars(sys.modules.get(c.__module__, sys))))
-            except Exception:
-                notes = {}
-            notes = {k: v for k, v in notes.items() if k in c.__dict__["__annotations__"]}
         for k, v in notes.items():
+            # Text, when the file starts with `from __future__ import annotations`.
+            if isinstance(v, str):
+                try:
+                    v = eval(v, vars(sys.modules[c.__module__]) if c.__module__ in sys.modules else {}, dict(vars(c)))
+                except Exception:
+                    continue
             if isinstance(v, PropertyDeferred):
                 out[k] = v
     return out
@@ -127,7 +126,7 @@ def register_class(cls, /):
     s.py_class = cls
     type.__setattr__(cls, "bl_rna", s)
     type.__setattr__(cls, "_registered", True)
-    from .props import define_on
+    from .properties import define_on
     try:
         for name, d in deferred(cls).items():
             define_on(cls, name, d)
@@ -219,7 +218,7 @@ def new_operator(cls, kw):
         elif p.type == "POINTER" and not p.fixed_type.is_id:
             self._data[k] = dict(v)
         elif hasattr(p, "items_from"):
-            from .props import assign
+            from .properties import assign
             assign(self, p, v, PREFIX)
         else:
             v = checked(v, p, PREFIX, cls.bl_rna)

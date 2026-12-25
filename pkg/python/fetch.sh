@@ -28,8 +28,9 @@ python3 -m zipfile -e "$T"/numpy-*.whl "$T/python/lib/python3.13/site-packages"
 rm -rf "$T"/python/lib/python3.13/site-packages/{pip,pip-*,numpy/tests,numpy/*/tests}
 export GIT_LFS_SKIP_SMUDGE=1
 git -c advice.detachedHead=false clone -q --depth 1 --filter=blob:none --sparse --branch "v$BLENDER" https://github.com/blender/blender.git "$T/blender"
-git -C "$T/blender" sparse-checkout set --no-cone /scripts
+git -C "$T/blender" sparse-checkout set --no-cone /scripts /intern/cycles/blender/addon
 mv "$T/blender/scripts" "$T/python/scripts"
+mv "$T/blender/intern/cycles/blender/addon" "$T/python/scripts/addons_core/cycles"
 echo "$PYTHON $NUMPY $BLENDER $OS" > "$T/python/version"
 rm -rf "$DIR"
 mkdir -p "$(dirname "$DIR")"

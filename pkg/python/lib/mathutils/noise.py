@@ -8,8 +8,8 @@ from ._vector import make as vector, normal
 
 BASES = {"BLENDER": 0, "PERLIN_ORIGINAL": 1, "PERLIN_NEW": 2, "VORONOI_F1": 3, "VORONOI_F2": 4, "VORONOI_F3": 5,
          "VORONOI_F4": 6, "VORONOI_F2F1": 7, "VORONOI_CRACKLE": 8, "CELLNOISE": 14}
-METRICS = {"DISTANCE": 0, "DISTANCE_SQUARED": 1, "MANHATTAN": 2, "CHEBYCHEV": 3, "MINKOVSKY_HALF": 4,
-           "MINKOVSKY_FOUR": 5, "MINKOVSKY": 6}
+METRICS = {"DISTANCE": 0, "DISTANCE_SQUARED": 1, "MANHATTAN": 2, "CHEBYCHEV": 3, "MINKOVSKY": 6, "MINKOVSKY_HALF": 4,
+           "MINKOVSKY_FOUR": 5}
 
 
 def compute(name, *args):
@@ -27,6 +27,8 @@ def basis(name, position, noise_basis, *more):
 
 
 def seed_set(seed, /):
+    if not hasattr(seed, "__index__"):
+        raise TypeError("'%s' object cannot be interpreted as an integer" % type(seed).__name__)
     if seed == 0:
         from time import time
         seed = int(time())
@@ -114,3 +116,12 @@ def cell(position, /):
 
 def cell_vector(position, /):
     return vector(compute("cell_vector", parse(position, 3, 3, "cell_vector: invalid 'position' arg")))
+
+
+def __dir__():
+    return ["__doc__", "__loader__", "__name__", "__package__", "__spec__"] + NAMES
+
+
+NAMES = """
+cell cell_vector fractal hetero_terrain hybrid_multi_fractal multi_fractal noise noise_vector random random_unit_vector random_vector
+ridged_multi_fractal seed_set turbulence turbulence_vector variable_lacunarity voronoi""".split()

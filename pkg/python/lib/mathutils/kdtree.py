@@ -54,7 +54,9 @@ class KDTree:
         return [(vector(points[4 * i:4 * i + self.dimensions]), at, points[4 * i + 3])
                 for i, at in enumerate(memoryview(index).cast("i"))]
 
-    def find(self, co, *, filter=None):
+    def find(self, co, *more, filter=None):
+        if more:
+            raise TypeError("find() takes at most 1 positional argument (%d given)" % (1 + len(more)))
         if filter is None:
             hit = self._find("find", co)
             return hit[0] if hit else (None, None, None)
@@ -82,3 +84,7 @@ class KDTree:
 
 
 KDTree.__module__ = "mathutils.kdtree"
+
+
+def __dir__():
+    return ["__doc__", "__loader__", "__name__", "__package__", "__spec__"] + ["KDTree"]

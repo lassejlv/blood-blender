@@ -10,8 +10,12 @@ extensions_movie = frozenset((".avi", ".avs", ".divx", ".dv", ".flc", ".flv", ".
 extensions_audio = frozenset((".aac", ".ac3", ".aif", ".aiff", ".eac3", ".flac", ".m4a", ".mka", ".mp2", ".mp3", ".oga", ".ogg", ".opus", ".wav", ".wma"))
 
 
-def is_autoexec(path, *, skip_overrides=False, canonicalize=False, strip_filename=False):
+def is_autoexec(path, *more, skip_overrides=False, canonicalize=False, strip_filename=False):
     """Return false when a directory is excluded from running scripts automatically."""
+    if more:
+        raise TypeError("is_autoexec() takes exactly 1 positional argument (%d given)" % (1 + len(more)))
+    if not isinstance(path, (str, bytes)) and not hasattr(path, "__fspath__"):
+        raise TypeError("bad argument type for built-in operation")
     path = os.fsdecode(path)
     if not path:
         raise ValueError("is_autoexec: path must not be empty")

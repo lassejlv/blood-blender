@@ -201,3 +201,14 @@ def delaunay_2d_cdt(vert_coords, edges, faces, output_type, epsilon, need_ids=Tr
     ends = memoryview(r[1]).cast("i").tolist()
     return ([vector(co[i:i + 2]) for i in range(0, len(co), 2)], [tuple(ends[i:i + 2]) for i in range(0, len(ends), 2)],
             *([memoryview(x).cast("i").tolist() for x in part] for part in r[2:]))
+
+
+def __dir__():
+    return ["__doc__", "__loader__", "__name__", "__package__", "__spec__"] + NAMES
+
+
+NAMES = """
+area_tri barycentric_transform box_fit_2d box_pack_2d closest_point_on_tri convex_hull_2d delaunay_2d_cdt distance_point_to_plane interpolate_bezier
+intersect_line_line intersect_line_line_2d intersect_line_plane intersect_line_sphere intersect_line_sphere_2d intersect_plane_plane
+intersect_point_line intersect_point_line_segment intersect_point_quad_2d intersect_point_tri intersect_point_tri_2d intersect_ray_tri
+intersect_sphere_sphere_2d intersect_tri_tri_2d normal points_in_planes tessellate_polygon volume_tetrahedron""".split()

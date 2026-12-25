@@ -7,7 +7,7 @@ import types
 from _blood import call
 
 from . import schema
-from .rna import (MISSING, PropertyDeferred, Slot, bpy_prop_collection, bpy_struct, bpy_struct_meta_idprop, checked, class_of, extra, make,
+from .rna import (MISSING, PropertyDeferred, Slot, bpy_prop_collection, bpy_struct, bpy_struct_meta_idprop, checked, class_of, extra, make, step,
                   schema as _schema, struct, to_python)
 
 KINDS = {"BoolProperty": "BOOLEAN", "BoolVectorProperty": "BOOLEAN", "IntProperty": "INT", "IntVectorProperty": "INT", "FloatProperty": "FLOAT",
@@ -43,37 +43,38 @@ KEYWORDS = {
 }
 
 
-def maker(name):
-    known = KEYWORDS[name]
+class Maker:
+    """A function of `bpy.props`. What it is given is looked at when the property gets its class."""
 
-    def make_property(*args, **kw):
-        if args:
-            if len(args) == 1 and "type" in known and name in ("PointerProperty", "CollectionProperty"):
-                raise ValueError("%s(): all args must be keywords" % name)
-            raise ValueError("%s(): all args must be keywords" % name)
-        for k in kw:
-            if k not in known and k != "attr":
-                raise TypeError("'%s' is an invalid keyword argument for %s()" % (k, name))
-        return PropertyDeferred(function, kw)
-    function = make_property
-    make_property.__name__ = make_property.__qualname__ = name
-    make_property.__module__ = "bpy.props"
-    return make_property
+    def __init__(self, name):
+        self.__name__ = self.__qualname__ = name
+        self.__module__ = "bpy.props"
+
+    def __call__(self, *args, **kw):
+        return PropertyDeferred(self, kw)
+
+    def __repr__(self):
+        return "<built-in function %s>" % self.__name__
 
 
 for _n in KINDS:
-    setattr(module, _n, maker(_n))
+    setattr(module, _n, Maker(_n))
 
 
-def RemoveProperty(cls, attr):
+def RemoveProperty(cls, **kw):
     """Removes a dynamically defined property."""
+    if "attr" not in kw:
+        raise TypeError("RemoveProperty() missing required argument 'attr' (pos 1)")
+    attr = kw["attr"]
     if not isinstance(attr, str):
-        raise TypeError("RemoveProperty(): argument 2 must be str, not %s" % type(attr).__name__)
+        raise TypeError("RemoveProperty() argument 1 must be str, not %s" % type(attr).__name__)
+    if not isinstance(cls, type) or getattr(cls, "bl_rna", None) is None:
+        raise TypeError("RemoveProperty: struct rna not available for this type")
     s = cls.__dict__.get("bl_rna")
     if s is None or attr not in s.own or not s.own[attr].is_runtime:
-        raise TypeError("RemoveProperty(): '%s' not a defined dynamic property" % attr)
-    del s.own[attr]
-    type.__delattr__(cls, attr)
+        raise TypeError("RemoveProperty: '%s' not a defined dynamic property" % attr)
+    # As in Blender, the class keeps what the script assigned to it.
+    type.__setattr__(cls, attr, s.own.pop(attr).deferred)
 
 
 RemoveProperty.__module__ = "bpy.props"
@@ -102,6 +103,9 @@ def enum_items(items):
 def build(identifier, d, owner=""):
     """The property that a deferred one becomes."""
     f, kw = d.function.__name__, dict(d.keywords)
+    for k in kw:
+        if k not in KEYWORDS[f] and k != "attr":
+            raise TypeError("'%s' is an invalid keyword argument for %s()" % (k, f))
     kind = KINDS[f]
     raw = {"id": identifier, "t": kind, "n": kw.get("name", ""), "d": kw.get("description", "")}
     options = set(kw.get("options", {"ANIMATABLE"}))
@@ -145,6 +149,8 @@ def build(identifier, d, owner=""):
         v = kw.get("default", zero)
         if kind == "BOOLEAN" and not isinstance(v, bool) and v not in (0, 1):
             raise TypeError("%s(default=...): expected True/False or 0/1" % f)
+        if kind == "INT" and not hasattr(v, "__index__"):
+            raise TypeError("'%s' object cannot be interpreted as an integer" % type(v).__name__)
         raw["v"] = type(zero)(v)
     if kind in ("INT", "FLOAT"):
         big = 2147483647 if kind == "INT" else 3.4028234663852886e+38
@@ -152,7 +158,7 @@ def build(identifier, d, owner=""):
         lo, hi = kw.get("min", low), kw.get("max", big)
         lo, hi = max(lo, low), min(hi, big)
         slo, shi = max(kw.get("soft_min", low), lo), min(kw.get("soft_max", big), hi)
-        raw["l"] = [type(zero)(x) for x in (lo, hi, slo, shi)] + [kw.get("step", 1 if kind == "INT" else 3)] + ([kw.get("precision", 2)] if kind == "FLOAT" else [])
+        raw["l"] = [type(zero)(x) for x in (lo, hi, slo, shi)] + [type(zero)(kw.get("step", 1 if kind == "INT" else 3))] + ([kw.get("precision", 2)] if kind == "FLOAT" else [])
         from mathutils._base import single
         if kind == "FLOAT":
             raw["v"] = single(raw["v"]) if isinstance(raw["v"], list) else single([raw["v"]])[0]
@@ -162,8 +168,10 @@ def build(identifier, d, owner=""):
         if not isinstance(v, str):
             raise TypeError("StringProperty() argument 'default' must be str, not %s" % type(v).__name__)
         raw["v"] = v
+        raw["nn"] = 1
+        raw.pop("an", None)
         if kw.get("maxlen"):
-            raw["m"] = kw["maxlen"]
+            raw["m"] = kw["maxlen"] + 1
     elif kind == "ENUM":
         items = kw.get("items")
         if items is None:
@@ -189,6 +197,9 @@ def build(identifier, d, owner=""):
                 raw["v"] = names[0] if v is None and names else v or ""
         if flag:
             raw["fl"] = 1
+            for k, i in enumerate(raw["e"]):
+                if len(tuple(items[k])) != 5 and i[4] == k:
+                    i[4] = 1 << k
     elif kind in ("POINTER", "COLLECTION"):
         t = kw.get("type")
         if t is None:
@@ -208,10 +219,13 @@ def build(identifier, d, owner=""):
     p.tags = set(kw.get("tags", ()))
     p.translation_context = kw.get("translation_context", "*")
     p.deferred = d
+    for k in ("get", "set", "update", "poll", "get_transform", "set_transform", "search"):
+        if kw.get(k) is not None and not callable(kw[k]):
+            raise TypeError("%s keyword: expected a function type, not a %s" % (k, type(kw[k]).__name__))
     p.on = {k: kw[k] for k in ("get", "set", "update", "poll", "get_transform", "set_transform", "search") if kw.get(k) is not None}
     if kind == "ENUM" and callable(kw["items"]):
         p.items_from = kw["items"]
-    p.is_readonly = False
+    p.is_readonly = "get" in p.on and "set" not in p.on
     if p.name == "" and "name" not in kw:
         p.name = identifier
     return p
@@ -219,14 +233,14 @@ def build(identifier, d, owner=""):
 
 def define_on(cls, name, d):
     """Adds a property to a type."""
-    s = cls.__dict__.get("bl_rna")
-    if s is None:
-        s = cls.bl_rna
-        raise TypeError("pyrna_struct_meta_idprop_setattro() unable to get srna from class '%s'" % cls.__name__) if s is None else None or ValueError(
-            "bpy_struct \"%s\" registration error" % cls.__name__)
+    s = cls.__dict__.get("bl_rna") or cls.bl_rna
     if name.startswith("_"):
         raise ValueError('bpy_struct "%s" registration error: \'%s\' %s could not register because it starts with an \'_\'' % (s.identifier, name, d.function.__name__))
-    p = build(name, d, s.identifier)
+    try:
+        p = build(name, d, s.identifier)
+    except (TypeError, ValueError, AttributeError) as e:
+        print("%s: %s" % (type(e).__name__, e), file=sys.stderr)
+        raise ValueError("bpy_struct \"%s\" registration error: '%s' %s could not register (see previous error)" % (s.identifier, name, d.function.__name__)) from None
     s.add(p)
     type.__setattr__(cls, name, Slot(p, s))
 
@@ -251,29 +265,24 @@ def storage(obj):
     return bag, lambda name, v: call("doc.set_custom", obj._id, "rna:" + name, v)
 
 
-class Kept(dict):
-    """A group or a list inside a data-block: a change writes the outermost value."""
-    __slots__ = ("save",)
-
-
-def linked(value, save):
-    """The plain value with every group in it able to write the whole back."""
-    if isinstance(value, dict):
-        d = Kept((k, linked(v, save)) for k, v in value.items())
-        d.save = save
-        return d
-    if isinstance(value, list) and value and isinstance(value[0], dict):
-        return [linked(v, save) for v in value]
-    return value
-
-
 _live = {}
 
 
 def raw_value(obj, p):
     bag, write = storage(obj)
     v = bag.get(p.identifier, MISSING)
-    return p.start() if v is MISSING else v
+    return p.start() if v is MISSING or not fits(p, v) else v
+
+
+def fits(p, v):
+    """Whether a stored value still has the type of the property, which a script may have registered again."""
+    if p.type == "STRING":
+        return isinstance(v, str)
+    if p.type == "POINTER":
+        return v is None or isinstance(v, bpy_struct)
+    if p.type == "ENUM":
+        return isinstance(v, (str, int, list, set))
+    return isinstance(v, list) and len(v) == p.array_length if p.is_array else isinstance(v, (int, float))
 
 
 def nested(obj, p):
@@ -283,13 +292,13 @@ def nested(obj, p):
     empty = {} if p.type == "POINTER" else []
     if write is None:
         v = bag.get(name)
-        if v is None:
+        if type(v) is not type(empty):
             v = bag[name] = empty
         return v
     key = obj._id, name
     v = _live.get(key)
-    if v is None:
-        v = _live[key] = bag.get(name) or empty
+    if type(v) is not type(empty):
+        v = _live[key] = bag[name] if type(bag.get(name)) is type(empty) else empty
     return v
 
 
@@ -317,7 +326,7 @@ def read(obj, p):
         if s.is_id:
             v = raw_value(obj, p)
             return v if v is not None and call("doc.has", v) else None
-        return make(class_of(s), obj._id if obj._data is None else 0, "", nested(obj, p))
+        return make(class_of(s), obj._id, step(obj._path, p.identifier), nested(obj, p))
     if "get" in on:
         v = on["get"](obj)
         if p.type == "ENUM":
@@ -364,7 +373,7 @@ def assign(obj, p, value, prefix):
             from mathutils._base import single
             v = single(v) if p.is_array else single([v])[0]
         if p.type == "STRING" and p.length_max:
-            v = v[:p.length_max]
+            v = v.encode()[:p.length_max - 1].decode("utf-8", "ignore")
     store_raw(obj, p, v)
 
 
@@ -391,7 +400,38 @@ def store_raw(obj, p, v):
             write(p.identifier, storable(v))
     if "update" in on:
         from .context import root
-        on["update"](obj, root)
+        try:
+            on["update"](obj, root)
+        except Exception:
+            # Blender prints it and goes on.
+            import traceback
+            traceback.print_exc()
+
+
+def as_custom(obj, p, v):
+    """A value as Blender keeps it in a group, where a script finds it as `group["name"]`."""
+    if p is None or v is None:
+        return v
+    if p.type == "BOOLEAN":
+        return [int(x) for x in v] if p.is_array else int(v)
+    if p.type == "ENUM":
+        items = dynamic_items(obj, p)
+        values = {i.identifier: i.value for i in p.enum_items} if items is None else {i[0]: i[4] for i in items}
+        if isinstance(v, str):
+            return values.get(v, 0)
+        return sum(values.get(x, 0) for x in v) if isinstance(v, (list, set)) else v
+    return v
+
+
+def from_custom(p, v):
+    """The other way round."""
+    if p.type == "BOOLEAN":
+        return [bool(x) for x in v] if p.is_array and isinstance(v, list) else bool(v)
+    if p.type == "ENUM" and isinstance(v, int):
+        return [i.identifier for i in p.enum_items if v & i.value] if p.is_enum_flag else next((i.identifier for i in p.enum_items if i.value == v), v)
+    if p.type == "FLOAT" and isinstance(v, int):
+        return float(v)
+    return v
 
 
 def collection_add(c):
@@ -399,7 +439,5 @@ def collection_add(c):
     c._items.append(item)
     if c._obj._id:
         changed(c._obj)
-    return make(class_of(c._prop.fixed_type), c._obj._id, "", item)
+    return make(class_of(c._prop.fixed_type), c._obj._id, "%s[%d]" % (c._path(), len(c._items) - 1), item)
 
-
-bpy_struct, bpy_struct_meta_idprop, struct, _schema  # noqa: B018

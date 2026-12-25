@@ -90,3 +90,7 @@ class BVHTree:
 
 
 BVHTree.__module__ = "mathutils.bvhtree"
+
+
+def __dir__():
+    return ["__doc__", "__loader__", "__name__", "__package__", "__spec__"] + ["BVHTree"]

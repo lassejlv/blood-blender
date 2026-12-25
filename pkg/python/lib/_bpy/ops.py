@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Ports source/blender/python/intern/bpy_operator.cc and bpy_operator_function.cc.
 """Operators: those of the program, and those that scripts register."""
-import sys
-
 from _blood import call
 
 from . import schema
@@ -134,12 +132,52 @@ def parse(args, with_undo=True):
 SPECIAL = {}
 
 
+def forget():
+    """Another document is open, or an older state of this one: what Python kept about the last one is wrong."""
+    from . import properties as props, rna
+    props._live.clear()
+    rna.blocks.clear()
+    rna._extra.clear()
+    rna._kept.clear()
+
+
 def undo_push(message="Add an undo step *function may be moved*"):
     call("ops.step", message)
     return {"FINISHED"}
 
 
+def read_factory_settings(use_factory_startup_app_template_only=False, app_template="Template", use_empty=False):
+    return BPyOpsCallable("WM_OT_read_homefile")(use_empty=use_empty)
+
+
+def render(**kw):
+    """`render.render` with the settings of the scene, which the operator of this program takes as arguments. Cycles'
+    own settings are those that its add-on registers."""
+    from .context import root
+    from .rna import checked
+    s = operator_struct("RENDER_OT_render")
+    scene = root.scene
+    given = {k: v for k, v in kw.items() if s.find(k) is not None}
+    for k in kw:
+        if k not in ("animation", "write_still", "use_viewport", "layer", "scene", "use_sequencer_scene", "frame_start", "frame_end") and k not in s.own:
+            raise TypeError('%s: keyword "%s" unrecognized' % (PREFIX, k))
+    cycles = getattr(scene, "cycles", None) if scene.render.engine == "CYCLES" else None
+    for source in (scene.render, scene.view_settings, cycles):
+        for name, p in s.own.items():
+            if source is None or name in kw or source.bl_rna.find(name) is None or p.type in ("POINTER", "COLLECTION"):
+                continue
+            try:
+                given[name] = checked(getattr(source, name), p, "", s)
+            except (TypeError, ValueError):
+                pass
+    if cycles is None and "samples" not in kw:
+        given["samples"] = scene.eevee.taa_render_samples
+    return BPyOpsCallable("RENDER_OT_render")._run(given)
+
+
 SPECIAL["ED_OT_undo_push"] = undo_push
+SPECIAL["RENDER_OT_render"] = render
+SPECIAL["WM_OT_read_factory_settings"] = read_factory_settings
 
 
 class BPyOpsCallable:
@@ -169,6 +207,10 @@ class BPyOpsCallable:
         name = lower(self._name)
         if self._name in SPECIAL:
             return SPECIAL[self._name](**kw)
+        return self._run(kw, where, undo)
+
+    def _run(self, kw, where="EXEC_DEFAULT", undo=None):
+        name = lower(self._name)
         cls = registered.get(self._name)
         if cls is None and self._name not in known():
             raise AttributeError('Calling operator "bpy.ops.%s" error, could not be found' % name)
@@ -181,8 +223,7 @@ class BPyOpsCallable:
         given = convert(operator_struct(self._name), kw)
         status, reports = call("ops.call", name, given)
         if name in ("ed.undo", "ed.redo", "ed.undo_history", "wm.open_mainfile", "wm.read_homefile", "wm.revert_mainfile"):
-            from . import props
-            props._live.clear()
+            forget()
         for level, text in reports:
             print("%s: %s" % (level, text))
         return {status}
@@ -235,7 +276,7 @@ PREFIX = "Converting py args to operator properties:"
 
 def convert(s, kw):
     """The arguments of a call as plain values, checked."""
-    from .rna import bpy_struct, checked
+    from .rna import checked
     given = {}
     for k, v in kw.items():
         p = s.find(k)
@@ -256,7 +297,6 @@ def convert(s, kw):
 
 
 def as_string(name, all_args=True):
-    from .rna import to_python
     s = operator_struct(name)
     parts = []
     for p in s.own.values():
