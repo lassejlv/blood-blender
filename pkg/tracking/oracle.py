@@ -335,6 +335,38 @@ def make_world(spec, clip):
     bpy.context.view_layer.update()
 
 
+# How the editor looks before a case, which would otherwise find it as the one before left it.
+LOOKS = {"show_marker_pattern": True, "show_marker_search": False, "show_disabled": True, "zoom_percentage": 100, "view": "CLIP", "lock_selection": False, "pivot_point": "MEDIAN_POINT",
+         "cursor_location": (0, 0), "show_graph_tracks_motion": True, "show_graph_tracks_error": False, "show_graph_only_selected": False, "show_graph_hidden": False}
+
+
+def zoom_to_mouse(on):
+    bpy.context.preferences.inputs.use_zoom_to_mouse = on
+
+
+def offsets(space):
+    """DNA_space_types.h: `xof`, `yof`, `xlockof` and `ylockof` of SpaceClip are 44 bytes in, before its zoom."""
+    assert ctypes.c_float.from_address(space.as_pointer() + 60).value == space.zoom_percentage / 100 or space.zoom_percentage != 100
+    return (ctypes.c_float * 4).from_address(space.as_pointer() + 44)
+
+
+def knots(track):
+    """DNA_tracking_types.h: `flag` of MovieTrackingMarker is 60 bytes in, and its third and fourth bits say whether
+    the marker is selected in the graph."""
+    return [(ctypes.c_int * 1).from_address(m.as_pointer() + 60) for m in track.markers]
+
+
+def dump_space(w, clip):
+    space, scene = bpy.context.space_data, bpy.context.scene
+    out = {"mode": items.text([space.mode, space.view, "lock=%d" % space.lock_selection])}
+    out["view"] = items.values([space.zoom_percentage / 100, *offsets(space), *space.cursor_location], w)
+    out["frames"] = items.values([scene.frame_start, scene.frame_end, scene.frame_current], w)
+    out["knots"] = items.values([f[0] >> 2 & 3 for o in clip.tracking.objects for t in o.tracks for f in knots(t)], w)
+    if space.view == "GRAPH":
+        out["chart"] = items.values(list((ctypes.c_float * 4).from_address(bpy.context.region.view2d.as_pointer() + 16)), w)
+    return {"space " + k: v for k, v in out.items()}
+
+
 def put_solution(clip, spec):
     """What a solver finds, which Python does not let change. DNA_tracking_types.h: `bundle_pos` of a track is 136
     bytes in and `flag` 152, whose second bit says that there is a bundle. `cameras` of an object is 152 bytes in,
@@ -408,7 +440,7 @@ def tracks(case, w):
     scene.frame_start, scene.frame_end = case.get("range", (1, 250))
     scene.frame_set(case.get("frame", 1))
     ob = clip.tracking.objects[0]
-    if "active" in case:
+    if case.get("active"):
         ob.tracks.active = ob.tracks[case["active"]]
     for name in case.get("stabilize", ()):
         with editor(clip, None):
@@ -422,16 +454,23 @@ def tracks(case, w):
         setattr(clip.tracking.stabilization, k, v)
     if "world" in case:
         make_world(case["world"], clip)
+    mask = make_mask(case["mask"], clip) if "mask" in case else None
+    if mask:
+        scene.frame_set(case.get("frame", 1))
     props = dict(case.get("props", {}))
     if "path" in props:
         props["path"] = [{"name": "", "loc": p, "time": 0} for p in props["path"]]
-    with editor(clip, None, case.get("view")):
+    with editor(clip, mask, case.get("view")):
         space = bpy.context.space_data
         # Drawing keeps the frame of the editor the same as that of the scene.
         space.clip_user.frame_current = scene.frame_current
         # The editor stays as the case before left it.
-        for k, v in {"show_marker_pattern": True, "show_marker_search": False, "show_disabled": True, "zoom_percentage": 100, **case.get("space", {})}.items():
+        looks = {**LOOKS, **case.get("space", {})}
+        moved = looks.pop("offset", (0, 0)), looks.pop("lock_offset", (0, 0))
+        zoom_to_mouse(looks.pop("use_zoom_to_mouse", False))
+        for k, v in looks.items():
             setattr(space, k, v)
+        offsets(space)[:] = (*moved[0], *moved[1])
         for name, more in case.get("steps", ()):
             if name == "plane":
                 for k, v in more.items():
@@ -442,6 +481,9 @@ def tracks(case, w):
             elif name == "frame":
                 scene.frame_set(more)
                 space.clip_user.frame_current = more
+            elif name == "knots":
+                for f, bits in zip(knots(ob.tracks[more[0]]), more[1]):
+                    f[0] = f[0] & ~12 | bits << 2
             elif name == "select active":
                 for t in clip.tracking.objects[clip.tracking.active_object_index].tracks:
                     t.select = t.name in more
@@ -461,7 +503,7 @@ def tracks(case, w):
                 ob.tracks[t].markers.find_frame(frame).co = at
             else:
                 assert "FINISHED" in run(name, more), name
-        look = lambda: {**dump_clip(clip, w), **(dump_world(w, clip) if "world" in case else {})}
+        look = lambda: {**dump_clip(clip, w), **dump_space(w, clip), **(dump_world(w, clip) if "world" in case else {})}
         before = look(), scene.frame_current
         try:
             result = run(case["feature"].split(".", 1)[1], props)
@@ -470,13 +512,14 @@ def tracks(case, w):
             if not str(e).startswith("Error: "):
                 raise
             result = {"CANCELLED"}
-    out = look()
+        out = look()
     changed = (out, scene.frame_current) != before
     out["frame"] = items.values([scene.frame_current], w)
     camera, r = scene.camera, scene.render
     if case["feature"] == "op.clip.solve_camera":
         c = camera.data
         out["camera"] = items.values([c.lens, c.sensor_width, c.shift_x, c.shift_y, r.resolution_x, r.resolution_y, r.pixel_aspect_x, r.pixel_aspect_y, scene.active_clip == clip], w)
-    if case["feature"] not in ("op.clip.select", "op.clip.select_circle"):
+    # A box around nothing passes on too, though it may have deselected.
+    if case["feature"] not in ("op.clip.select", "op.clip.select_circle", "op.clip.graph_select_box"):
         out["finished"] = items.values(["FINISHED" in result], w)
     return {"out": out, "changed": changed}

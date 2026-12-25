@@ -329,6 +329,50 @@ OWN = {"correlation_min": 0.5, "frames_limit": 7, "pattern_match": "PREV_FRAME",
 tracks("track_settings_as_default", {"clip": clip(D=OWN), "active": "D"}, {"clip": clip(A=OWN), "active": "A", "frame": 5}, {"clip": clip(), "active": "C", "frame": 30, "steps": [["area", ["C", 9, [[-0.2, -0.1], [0.2, -0.05], [0.25, 0.1], [-0.1, 0.2]], [-0.3, -0.3], [0.3, 0.4]]]]})
 tracks("track_settings_to_track", {"clip": picked("A", "B", "C", D=OWN), "active": "D", "frame": 5}, {"clip": clip(A=on("anchor"), B=on("search"), C={**OWN, **WHOLE}, E={"hide": True, **WHOLE}), "active": "C", "frame": 7, "steps": [["area", ["C", 7, [[-0.2, -0.1], [0.2, -0.05], [0.25, 0.1], [-0.1, 0.2]], [-0.3, -0.3], [0.3, 0.4]]]]},
        {"clip": picked("A", "B", "D", D=OWN), "steps": [["clip.copy_tracks", {}], ["clip.tracking_object_new", {}], ["clip.paste_tracks", {}]], "active": "D"})
+# The view, which a real Blender keeps without a window too.
+SOME = picked("A", "B", "D")
+MOVED_VIEW = {"zoom_percentage": 130, "offset": [12.5, -7.25]}
+LOCKED = {**MOVED_VIEW, "lock_selection": True, "lock_offset": [3, 4]}
+WIDE = {**clip(), "camera": {"pixel_aspect": 1.5}}
+LOOKED = [{"clip": SOME, "space": MOVED_VIEW}, {"clip": SOME, "space": LOCKED, "frame": 4}, {"clip": clip(), "space": LOCKED}, {"clip": WIDE, "space": MOVED_VIEW}]
+ONLY_TRACKS = {k: v for k, v in CLIP.items() if k != "planes"}
+MASKED = [{"clip": ONLY_TRACKS, "mask": mask(q, handles=h), "space": {**LOCKED, "lock_selection": k}} for q, h in (([(0, 1), (0, 2)], ()), ((), [(0, 0, "left"), (0, 3, "right"), (0, 4, "right"), (0, 2, "left")]), ((), [(0, 4, "left")]), ((), ())) for k in (False, True)]
+tracks("view_all", *[{**m, "props": {"fit_view": f}} for m in LOOKED for f in (False, True)], {"clip": SOME, "space": {"zoom_percentage": 300}})
+tracks("view_selected", *LOOKED, {"clip": picked("A"), "space": MOVED_VIEW}, *MASKED)
+tracks("view_center_cursor", *[{"clip": q, "mask": mask(), "space": {**MOVED_VIEW, "cursor_location": [0.2, 0.7]}} for q in (clip(), WIDE)])
+tracks("view_pan", *[{**m, "props": {"offset": [20.5, -3.25]}} for m in LOOKED + MASKED[:4]])
+tracks("view_zoom", *[{**m, "props": {"factor": f}} for m in LOOKED for f in (0.5, 1.7)], *[{"clip": SOME, "props": {"factor": f}} for f in (0.0001, 0.05, 30, 2000)])
+for way in ("in", "out"):
+    tracks("view_zoom_" + way, *[{**m, "space": {**m["space"], "use_zoom_to_mouse": on}, "props": {"location": [0.3, 0.8]}} for m in LOOKED + MASKED[:4] for on in (False, True)], {"clip": SOME, "space": {"zoom_percentage": 10}}, {"clip": SOME, "space": {"zoom_percentage": 400}, "props": {"location": [1.5, -0.5]}})
+tracks("view_zoom_ratio", *[{**m, "props": {"ratio": f}} for m in LOOKED for f in (0.25, 2)], {"clip": SOME, "space": MOVED_VIEW, "props": {"ratio": 5000}}, {"clip": SOME, "space": MOVED_VIEW, "props": {"ratio": 0.001}})
+tracks("lock_selection_toggle", *LOOKED, *MASKED)
+tracks("mode_set", *each("mode", ("TRACKING", "MASK"), {"clip": clip()}, {"clip": clip(), "space": {"view": "GRAPH"}, "view": [0, 16, -5, 5]}, {"clip": ONLY_TRACKS, "mask": mask()}))
+tracks("cursor_set", *[{**m, "props": {"location": [0.25, 1.5]}} for m in ({"clip": clip()}, {"clip": clip(), "space": {"pivot_point": "CURSOR"}}, {"clip": ONLY_TRACKS, "mask": mask()})])
+tracks("change_frame", *[{"clip": clip(), "props": {"frame": f}} for f in (17, 0, -5)])
+tracks("set_scene_frames", {"clip": clip()}, {"clip": {**clip(), "frame_start": 21}})
+
+# The graph. Its view shows some frames sideways and some pixels in a frame upwards.
+GRAPH = {"view": "GRAPH"}
+BOTH = {**GRAPH, "show_graph_tracks_error": True}
+CHART = [0, 16, -5, 5]
+KNOTS = [["knots", ["C", [0, 1, 2, 0, 0, 3, 0]]], ["knots", ["D", [0, 3, 1]]]]
+charted = lambda **k: {"clip": clip(D={"hide": True}, E=WHOLE), "view": CHART, "active": "C", "steps": KNOTS, "space": GRAPH, **k}
+MISSED = [["clip.solve_camera", {}], ["move", ["P3", 5, [0.3, 0.6]]], ["move", ["P7", 9, [0.5, 0.45]]]]
+solved = {"clip": shot(), "view": [0, 14, -20, 20], "active": "P3", "steps": MISSED, "space": BOTH, "range": [1, 12]}
+bent = shot(bend=(-0.05, 0.0))
+bent["camera"]["k1"] = -0.05
+SHOWN = [charted(), charted(active="B"), charted(space={**GRAPH, "show_graph_only_selected": True}), charted(space={**GRAPH, "show_graph_hidden": True}), charted(clip={**clip(), "frame_start": 5})]
+tracks("graph_select", *[{**m, "props": {"location": q, "extend": e}} for m in SHOWN for q in ([2, -0.6], [2.02, -1.1], [8, -0.5], [6.5, 1.4], [3, 1.4], [12, 0.1]) for e in (False, True)])
+tracks("graph_select_box", *[{**m, "props": {"xmin": a, "xmax": b, "ymin": 200, "ymax": 800, "extend": e, "deselect": d, "wait_for_input": False}} for m in SHOWN[:2] + SHOWN[4:] for a, b in ((100, 900), (700, 720)) for e, d in ((True, False), (False, False), (True, True))], {**charted(), "active": None, "props": {"xmax": 900, "ymax": 900, "wait_for_input": False}})
+tracks("graph_select_all_markers", *each("action", ("TOGGLE", "SELECT", "DESELECT", "INVERT"), charted(), charted(active="B")))
+tracks("graph_delete_curve", charted(), charted(active="A"))
+tracks("graph_delete_knot", charted(), charted(active="D"), charted(active="A"))
+tracks("graph_disable_markers", *each("action", ("DISABLE", "ENABLE", "TOGGLE"), charted(), charted(clip=clip(C={"lock": True}))))
+tracks("graph_center_current_frame", charted(frame=7), charted(frame=40))
+tracks("graph_view_all", *[{**m, "range": [3, 40]} for m in SHOWN], charted(clip={"file": SHOT}, active=None, steps=[]))
+# How far a solution misses the tracks is as exact as the solution.
+tracks("graph_view_all", solved, {**solved, "clip": bent}, {**solved, "clip": shot(aspect=1.5)}, tolerance=(1e-4, 1e-4))
+checks[-1]["name"] = "graph_view_all solved"
 for by_angle, name in ((False, "stabilize_2d"), (True, "stabilize_2d_rotation")):
     index = "active_rotation_track_index" if by_angle else "active_track_index"
     tracks(name + "_add", {"clip": PARTS}, {"clip": picked("D", "E", "F")})
