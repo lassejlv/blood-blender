@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/subd/split.cpp, dice.cpp, subpatch.h, interpolation.cpp, patch.cpp and
+// scene/mesh_subdivision.cpp (Apache-2.0, Blender Foundation).
+//
+// Adaptive subdivision: a mesh cut into triangles of about a pixel, finer where the camera is near. Faces are split
+// until every edge has a known number of segments, and then each part is filled with a grid that meets its edges.
+namespace render
+
+priv const MUST_SPLIT: i32 = -1
+priv const MAX_DEPTH: i32 = 16
+priv const MAX_SEGMENTS: i32 = 8
+
+/// How finely to cut: `SubdParams`.
+struct Dicing {
+    rate: f32
+    max_level: u32
+    /// Without a camera, edges are measured in the space of the object.
+    eye: Option<trace.KCamera> = .None
+    offscreen: f32 = 1.0
+    to_world: trace.Affine = trace.Affine {}
+}
+
+/// `SubEdge`
+@derive(Copy)
+priv struct Cut { start: i32, end: i32, mid: i32 = -1, segments: i32 = 0, length: f32 = 0.0, second: i32 = -1, depth: i32 }
+
+/// `SubPatch::Edge`: an edge as one part sees it.
+@derive(Copy)
+priv struct Side { cut: u64 = 0, reversed: bool = false, own_vertex: bool = false, own_edge: bool = false }
+
+/// `SubPatch`
+@derive(Copy)
+priv struct Part { ptex: u32, face: u32, corner: u32, triangle: bool = false, inner: i32 = 0, first: i32 = 0, uv: [math.Vec2; 4], sides: [Side; 4] = [Side {}; 4] }
+
+/// Where a point of the diced mesh lies on the coarse one.
+@derive(Copy)
+struct Spot { ptex: u32, face: u32, corner: u32, uv: math.Vec2 }
+
+/// The coarse mesh and its surface.
+struct Coarse {
+    mesh: core.Mesh
+    surface: Option<subdiv.Subdiv>
+    maps: Vec<str> = []
+    ptex: Vec<u32> = []
+    normals: Vec<math.Vec3> = []
+}
+
+/// The mesh that comes out, and what moving it later takes.
+struct Diced {
+    mesh: core.Mesh
+    normals: Vec<math.Vec3>
+    generated: Vec<f32>
+    spots: Vec<Option<Spot>>
+    settings: modifiers.Subsurf
+}
+
+priv fn v2(x: f32, y: f32) -> math.Vec2 { math.Vec2 { x, y } }
+priv fn between2(a: math.Vec2, b: math.Vec2, t: f32) -> math.Vec2 { v2(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)) }
+priv fn step2(a: math.Vec2, b: math.Vec2) -> math.Vec2 { v2(a.x + b.x, a.y + b.y) }
+priv fn between3(a: math.Vec3, b: math.Vec3, t: f32) -> math.Vec3 { a.add(b.sub(a).scale(t)) }
+priv fn inside(p: math.Vec2) -> math.Vec2 { v2(trace.saturate(p.x), trace.saturate(p.y)) }
+priv fn most(a: i32, b: i32) -> i32 { std.num.max(a, b) }
+
+/// Whether the last modifier of an object is an adaptive Subdivision Surface, which Cycles works out itself.
+fn is_adaptive(o: core.Object) -> bool {
+    if o.modifiers.is_empty() { return false }
+    let last: view core.Modifier = o.modifiers[o.modifiers.len() - 1]
+    last.type == "SUBSURF" && last.show_render && last.settings.values.any({ v => v.0 == "use_adaptive_subdivision" && v.1 == core.Value.Bool(true) })
+}
+
+fn adaptive_modifier(o: core.Object) -> Option<modifiers.Subsurf> fails { ops.Error } {
+    if !is_adaptive(o) { return .None }
+    .Some(core.from_value<modifiers.Subsurf>(.Struct(o.modifiers[o.modifiers.len() - 1].settings.values.clone())) catch { e => fail .Failed("Subdivision Surface: $e") })
+}
+
+priv fn uv_smooth(mode: modifiers.SubsurfUvSmooth) -> subdiv.UvSmooth {
+    match mode {
+        .None => .Linear, .PreserveCorners => .KeepCorners, .PreserveCornersAndJunctions => .KeepCornersJunctions,
+        .PreserveCornersJunctionsAndConcave => .KeepCornersJunctionsConcave, .PreserveBoundaries => .KeepBoundaries, .SmoothAll => .Smooth,
+    }
+}
+
+fn Coarse.new(m: core.Mesh, set: modifiers.Subsurf) -> Coarse fails { ops.Error } {
+    let c = Coarse { mesh: m.clone(), surface: .None }
+    let at: u32 = 0
+    for f in 0..m.faces_num() {
+        c.ptex.push(at)
+        let n = m.face_offsets[f + 1] - m.face_offsets[f]
+        at += if n == 4 { 1 } else { n }
+    }
+    let faces = geom.normals_calc_faces(m.positions, m.face_offsets, m.corner_verts)
+    c.normals = [trace.unpack_normal(trace.pack_normal(n)) for n in geom.normals_calc_verts(m.positions, m.face_offsets, m.corner_verts, faces)]
+    if set.subdivision_type == .Simple { return c }
+    let uvs: Vec<Vec<math.Vec2>> = []
+    if set.uv_smooth != .None {
+        for a in m.attributes { if a.domain == .Corner && a.data is .Float2(uv) { c.maps.push(a.name.clone()); uvs.push(uv.clone()) } }
+    }
+    // Cycles does not square creases, as the modifier does.
+    let edges: Vec<f32> = [v.sqrt() for v in m.attribute<f32>("crease_edge") ?? []]
+    let verts: Vec<f32> = [v.sqrt() for v in m.attribute<f32>("crease_vert") ?? []]
+    let shape = modifiers.subsurf_surface(m, [])
+    if shape.edge_creases.len() > 0 { shape.edge_creases = edges.view_of() }
+    if shape.vert_creases.len() > 0 { shape.vert_creases = verts.view_of() }
+    let s = subdiv.Subdiv.new(shape, uvs, subdiv.Settings {
+        level: 3, use_creases: set.use_creases, keep_corners: set.boundary_smooth == .PreserveCorners, uv_smooth: uv_smooth(set.uv_smooth),
+    }) catch { _ => fail .Failed("Cannot subdivide the mesh: its faces do not join up") }
+    s.set_positions(m.positions)
+    for i in 0..uvs.len() { s.set_uvs(i, uvs[i]) }
+    c.surface = .Some(move s)
+    c
+}
+
+priv fn Coarse.size(c: Coarse, f: u32) -> u32 { c.mesh.face_offsets[f.to_u64() + 1] - c.mesh.face_offsets[f.to_u64()] }
+
+/// A corner of a face, or its vertex.
+priv fn Coarse.pick(c: Coarse, face: u32, i: u64, by_vertex: bool) -> u64 {
+    let at = c.mesh.face_offsets[face.to_u64()].to_u64() + i % c.size(face).to_u64()
+    if by_vertex { c.mesh.corner_verts[at].to_u64() } else { at }
+}
+
+/// Which corners, or their vertices, a spot lies between, and how much of each it takes: the linear half of
+/// `SubdAttributeInterpolation`.
+priv fn Coarse.linear<T: Blendable + std.Copy>(c: Coarse, at: Spot, values: [T], by_vertex: bool) -> T {
+    let n = c.size(at.face).to_u64()
+    let a = values[c.pick(at.face, at.corner.to_u64(), by_vertex)]
+    let next = values[c.pick(at.face, at.corner.to_u64() + 1, by_vertex)]
+    let last = values[c.pick(at.face, at.corner.to_u64() + n - 1, by_vertex)]
+    if n == 4 { return a.toward(next, at.uv.x).toward(last.toward(values[c.pick(at.face, 2, by_vertex)], at.uv.x), at.uv.y) }
+    let sum = a.times(0.0)
+    for i in 0..n { sum = sum.add(values[c.pick(at.face, i, by_vertex)]) }
+    a.toward(a.add(next).times(0.5), at.uv.x).toward(a.add(last).times(0.5).toward(sum.times(1.0 / n.to_f32()), at.uv.x), at.uv.y)
+}
+
+priv trait Blendable {
+    fn add(a: Self, b: Self) -> Self
+    fn times(a: Self, f: f32) -> Self
+    fn toward(a: Self, b: Self, t: f32) -> Self
+}
+impl Blendable for f32 {
+    fn add(a: Self, b: Self) -> Self { a + b }
+    fn times(a: Self, f: f32) -> Self { a * f }
+    fn toward(a: Self, b: Self, t: f32) -> Self { a + t * (b - a) }
+}
+impl Blendable for math.Vec2 {
+    fn add(a: Self, b: Self) -> Self { step2(a, b) }
+    fn times(a: Self, f: f32) -> Self { v2(a.x * f, a.y * f) }
+    fn toward(a: Self, b: Self, t: f32) -> Self { between2(a, b, t) }
+}
+impl Blendable for math.Vec3 {
+    fn add(a: Self, b: Self) -> Self { trace.v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+    fn times(a: Self, f: f32) -> Self { a.scale(f) }
+    fn toward(a: Self, b: Self, t: f32) -> Self { between3(a, b, t) }
+}
+impl Blendable for math.Vec4 {
+    fn add(a: Self, b: Self) -> Self { math.Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w } }
+    fn times(a: Self, f: f32) -> Self { math.Vec4 { x: a.x * f, y: a.y * f, z: a.z * f, w: a.w * f } }
+    fn toward(a: Self, b: Self, t: f32) -> Self {
+        math.Vec4 { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y), z: a.z + t * (b.z - a.z), w: a.w + t * (b.w - a.w) }
+    }
+}
+
+/// `Patch::eval`
+fn Coarse.point(c: Coarse, at: Spot) -> math.Vec3 {
+    if c.surface is .Some(s) { return s.point(at.ptex.to_u64(), at.uv.x, at.uv.y) }
+    let n = c.size(at.face)
+    if n == 4 { return c.linear(at, c.mesh.positions, true) }
+    // Summed as `LinearQuadPatch` has it: the last bit decides which way a square is cut.
+    let own = c.mesh.positions[c.pick(at.face, at.corner.to_u64(), true)]
+    let next = c.mesh.positions[c.pick(at.face, at.corner.to_u64() + 1, true)]
+    let last = c.mesh.positions[c.pick(at.face, at.corner.to_u64() + n.to_u64() - 1, true)]
+    let center = trace.ZERO3
+    for i in 0..n.to_u64() { center = center.add(c.mesh.positions[c.pick(at.face, i, true)].scale(1.0 / n.to_f32())) }
+    between3(between3(own, own.add(next).scale(0.5), at.uv.x), between3(last.add(own).scale(0.5), center, at.uv.x), at.uv.y)
+}
+
+fn Coarse.normal(c: Coarse, at: Spot) -> math.Vec3 {
+    let n = if c.surface is .Some(s) {
+        let f = s.frame(at.ptex.to_u64(), at.uv.x, at.uv.y)
+        let across = f.du.cross(f.dv)
+        if trace.is_zero3(across) { trace.v3(0.0, 0.0, 1.0) } else { trace.normalize(across) }
+    } else { c.linear(at, c.normals, true) }
+    trace.unpack_normal(trace.pack_normal(n))
+}
+
+/// `DiagSplit`
+priv struct Splitter {
+    coarse: Coarse
+    set: Dicing
+    parts: Vec<Part> = []
+    owned: Vec<bool>
+    cuts: Vec<Cut> = []
+    known: Map<(i32, i32), u64> = Map.new()
+    verts: i32
+    triangles: i32 = 0
+}
+
+priv fn Splitter.more(mut d: Splitter, n: i32) -> i32 {
+    let at = d.verts
+    d.verts += n
+    at
+}
+
+/// The edge between two vertices, and whether it is new.
+priv fn Splitter.cut(mut d: Splitter, a: i32, b: i32, depth: i32) -> (u64, bool) {
+    let key = if a < b { (a, b) } else { (b, a) }
+    if d.known.lookup(key) is .Some(i) { return (i, false) }
+    let i = d.cuts.len()
+    d.cuts.push(Cut { start: a, end: b, depth })
+    d.known.insert(key, i)
+    (i, true)
+}
+
+priv fn Splitter.side(mut d: Splitter, a: i32, b: i32, depth: i32, own_edge: bool, own_vertex: bool) -> Side {
+    let (i, fresh) = if a < b { d.cut(a, b, depth) } else { d.cut(b, a, depth) }
+    let s = Side { cut: i, own_edge: fresh && own_edge, reversed: d.cuts[i].start != a }
+    if own_vertex {
+        if a.to_u64() < d.owned.len() {
+            if !d.owned[a.to_u64()] { d.owned[a.to_u64()] = true; s.own_vertex = true }
+        } else { s.own_vertex = true }
+    }
+    s
+}
+
+priv fn Splitter.start(d: Splitter, s: Side) -> i32 { if s.reversed { d.cuts[s.cut].end } else { d.cuts[s.cut].start } }
+priv fn Splitter.end(d: Splitter, s: Side) -> i32 { if s.reversed { d.cuts[s.cut].start } else { d.cuts[s.cut].end } }
+priv fn Splitter.t(d: Splitter, s: Side) -> i32 { d.cuts[s.cut].segments }
+priv fn Splitter.splits(d: Splitter, s: Side) -> bool { d.cuts[s.cut].segments == MUST_SPLIT }
+
+/// The vertex `n` segments along a side.
+priv fn Splitter.along(d: Splitter, s: Side, n: i32) -> i32 {
+    let c = d.cuts[s.cut]
+    let i = if s.reversed { c.segments - n } else { n }
+    if i == 0 { c.start } else if i == c.segments { c.end } else { c.second + i - 1 }
+}
+
+priv fn Splitter.world(d: Splitter, p: Part, uv: math.Vec2) -> math.Vec3 {
+    let at = d.coarse.point(Spot { ptex: p.ptex, face: p.face, corner: p.corner, uv })
+    if d.set.eye is .Some(_) { d.set.to_world.point(at) } else { at }
+}
+
+/// `DiagSplit::T`: how many segments an edge needs, and its length.
+priv fn Splitter.measure(d: Splitter, p: Part, from: math.Vec2, to: math.Vec2, depth: i32, settle: bool) -> (i32, f32) {
+    let a = from
+    let b = to
+    if b.x < a.x || b.y < a.y { a = to; b = from }
+    let sum: f32 = 0.0
+    let longest: f32 = 0.0
+    let length: f32 = 0.0
+    let last = d.world(p, a)
+    for i in 1..3 {
+        let t = i.to_f32() / 2.0
+        let next = d.world(p, v2(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)))
+        let l = trace.len3(next.sub(last))
+        length += l
+        if d.set.eye is .Some(eye) { l /= eye.raster_size(next.add(last).scale(0.5), d.set.offscreen) }
+        sum += l
+        longest = trace.fmax(l, longest)
+        last = next
+    }
+    let low = (sum / d.set.rate).ceil().to_i32()
+    let high = (2.0 * longest / d.set.rate).ceil().to_i32()
+    let n = most(high, 1)
+    if high - low > 1 {
+        if !settle { n = MUST_SPLIT } else {
+            let mid = v2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+            let one = d.measure(p, a, mid, depth, true)
+            let two = d.measure(p, mid, b, depth, true)
+            n = one.0 + two.0
+            length = one.1 + two.1
+        }
+    }
+    if !settle && n > MAX_SEGMENTS { n = MUST_SPLIT }
+    // `limit_edge_factor`
+    let limit = ((1u32 << d.set.max_level).to_f32() * ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt()).to_i32()
+    if d.coarse.size(p.face) != 4 { limit = limit >> 1 }
+    n = if limit <= 1 { 1 } else { std.num.min(n, limit) }
+    if depth >= MAX_DEPTH - 3 && n == MUST_SPLIT { n = MAX_SEGMENTS }
+    (n, length)
+}
+
+priv fn Splitter.assign(mut d: Splitter, i: u64, p: Part, from: math.Vec2, to: math.Vec2, settle: bool) {
+    let depth = d.cuts[i].depth
+    let (n, length) = d.measure(p, from, to, depth, settle)
+    d.cuts[i].segments = if depth == -1 && n == 1 { 2 } else { n }
+    d.cuts[i].length = length
+    if d.cuts[i].segments > 0 {
+        let second = d.more(d.cuts[i].segments - 1)
+        d.cuts[i].second = second
+    }
+}
+
+priv fn Splitter.settle(mut d: Splitter, p: Part) {
+    let n: u64 = if p.triangle { 3 } else { 4 }
+    for i in 0..n { if d.t(p.sides[i]) == 0 { d.assign(p.sides[i].cut, p, p.uv[i], p.uv[(i + 1) % n], true) } }
+}
+
+/// `split_edge`: the two halves of a side, and where they meet.
+priv fn Splitter.halve(mut d: Splitter, p: Part, s: Side, from: math.Vec2, to: math.Vec2) -> (Side, Side, math.Vec2) {
+    let a = if s.reversed { to } else { from }
+    let b = if s.reversed { from } else { to }
+    let c = d.cuts[s.cut]
+    let at = v2(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+    if c.segments == MUST_SPLIT {
+        if c.mid == -1 {
+            c.mid = d.more(1)
+            d.cuts[s.cut].mid = c.mid
+            let one = d.cut(c.start, c.mid, c.depth + 1)
+            let two = d.cut(c.mid, c.end, c.depth + 1)
+            d.assign(one.0, p, a, at, false)
+            d.assign(two.0, p, at, b, false)
+        }
+    } else {
+        let mid = c.segments / 2
+        if c.mid == -1 {
+            c.mid = c.second - 1 + mid
+            d.cuts[s.cut].mid = c.mid
+            let one = d.cut(c.start, c.mid, c.depth + 1)
+            let two = d.cut(c.mid, c.end, c.depth + 1)
+            d.cuts[one.0].segments = mid
+            d.cuts[two.0].segments = c.segments - mid
+            d.cuts[one.0].second = c.second
+            d.cuts[two.0].second = c.second + mid
+        }
+        at = between2(a, b, mid.to_f32() / c.segments.to_f32())
+    }
+    let one = d.side(d.start(s), c.mid, c.depth + 1, false, false)
+    let two = d.side(c.mid, d.end(s), c.depth + 1, false, false)
+    one.own_edge = s.own_edge
+    two.own_edge = s.own_edge
+    one.own_vertex = s.own_vertex
+    two.own_vertex = s.own_edge
+    (one, two, at)
+}
+
+priv fn Splitter.keep(mut d: Splitter, p: Part) {
+    let part = p
+    let t: [i32; 4] = [d.t(p.sides[0]), d.t(p.sides[1]), d.t(p.sides[2]), if p.triangle { 0 } else { d.t(p.sides[3]) }]
+    let inner: i32 = 0
+    let triangles: i32 = 0
+    if p.triangle {
+        let m = most(most(t[0], t[1]), t[2])
+        let edge = t[0] + t[1] + t[2]
+        inner = if m <= 2 { 0 } else { m * (m - 1) / 2 }
+        triangles = if m == 1 { 1 } else if m == 2 { edge - 2 } else { (m - 2) * (m - 2) + edge + (m - 2) * 3 }
+    } else {
+        let mu = most(t[0], t[2])
+        let mv = most(t[3], t[1])
+        inner = (mu - 1) * (mv - 1)
+        triangles = if mu == 1 { t[3] + t[1] } else if mv == 1 { t[0] + t[2] }
+            else { (mu - 2) * (mv - 2) * 2 + t[0] + t[1] + t[2] + t[3] + (mu - 2) * 2 + (mv - 2) * 2 }
+    }
+    part.inner = d.more(inner)
+    part.first = d.triangles
+    d.triangles += triangles
+    d.parts.push(part)
+}
+
+priv fn Part.bare(p: Part) -> Part {
+    let out = p
+    for i in 0u64..4 { out.sides[i].own_edge = false; out.sides[i].own_vertex = false }
+    out
+}
+
+priv fn Splitter.split_quad(mut d: Splitter, p: Part) {
+    d.settle(p)
+    let s = p.sides
+    let low_u = std.num.min(d.t(s[0]), d.t(s[2]))
+    let high_u = most(d.t(s[0]), d.t(s[2]))
+    let low_v = std.num.min(d.t(s[3]), d.t(s[1]))
+    let high_v = most(d.t(s[3]), d.t(s[1]))
+    let u = d.splits(s[0]) || d.splits(s[2]) || (low_u >= 2 && low_v > MAX_SEGMENTS && high_v / low_v > 1)
+    let v = d.splits(s[3]) || d.splits(s[1]) || (low_v >= 2 && low_u > MAX_SEGMENTS && high_u / low_u > 1)
+    if u && v {
+        u = (d.cuts[s[0].cut].length + d.cuts[s[2].cut].length) * 1.00012345 >= d.cuts[s[1].cut].length + d.cuts[s[3].cut].length
+        v = !u
+    }
+    if !u && !v { d.keep(p); return }
+    if (u && (d.t(s[0]) == 1 || d.t(s[2]) == 1)) || (!u && (d.t(s[1]) == 1 || d.t(s[3]) == 1)) { d.halve_quad(p); return }
+    let a = p.bare()
+    let b = p.bare()
+    // The sides that are cut, and which corners of the parts move to the cuts.
+    let (x0, x1, whole_a, whole_b): (u64, u64, u64, u64) = if u { (0, 2, 3, 1) } else { (3, 1, 2, 0) }
+    let (ca, cb, cc, cd): (u64, u64, u64, u64) = if u { (2, 1, 3, 0) } else { (1, 0, 2, 3) }
+    a.sides[whole_a] = s[whole_a]
+    b.sides[whole_b] = s[whole_b]
+    let (a0, b0, uv0) = if u { d.halve(p, s[x0], b.uv[cd], a.uv[cb]) } else { d.halve(p, s[x0], b.uv[cd], a.uv[cb]) }
+    let (b1, a1, uv1) = d.halve(p, s[x1], a.uv[ca], b.uv[cc])
+    a.sides[x0] = a0
+    b.sides[x0] = b0
+    a.sides[x1] = a1
+    b.sides[x1] = b1
+    a.uv[ca] = uv1
+    a.uv[cb] = uv0
+    b.uv[cc] = uv1
+    b.uv[cd] = uv0
+    let depth = if u { most(d.cuts[s[1].cut].depth, d.cuts[s[3].cut].depth) } else { most(d.cuts[s[0].cut].depth, d.cuts[s[2].cut].depth) }
+    let m0 = d.cuts[s[x0].cut].mid
+    let m1 = d.cuts[s[x1].cut].mid
+    let across = d.side(m0, m1, depth, true, false)
+    let back = d.side(m1, m0, depth, true, false)
+    if u { a.sides[1] = across; b.sides[3] = back } else { a.sides[0] = across; b.sides[2] = back }
+    d.assign(across.cut, p, uv0, uv1, false)
+    d.split_quad(a)
+    d.split_quad(b)
+}
+
+/// `split_quad_into_triangles`
+priv fn Splitter.halve_quad(mut d: Splitter, p: Part) {
+    let a = p.bare()
+    let b = p.bare()
+    a.triangle = true
+    b.triangle = true
+    let s = p.sides
+    let depth: i32 = -1
+    for x in s { depth = most(depth, d.cuts[x.cut].depth) }
+    a.sides[0] = s[0]
+    a.sides[1] = s[1]
+    a.sides[2] = d.side(d.start(s[2]), d.start(s[0]), depth, true, false)
+    b.sides[1] = s[2]
+    b.sides[2] = s[3]
+    b.uv = [p.uv[0], p.uv[2], p.uv[3], p.uv[3]]
+    b.sides[0] = d.side(d.start(s[0]), d.start(s[2]), depth, true, false)
+    d.assign(b.sides[0].cut, p, p.uv[0], p.uv[2], false)
+    d.split_triangle(a)
+    d.split_triangle(b)
+}
+
+priv fn Splitter.split_triangle(mut d: Splitter, p: Part) {
+    d.settle(p)
+    let found: Option<u64> = .None
+    let longest: f32 = 0.0
+    for i in 0u64..3 {
+        let l = d.cuts[p.sides[i].cut].length
+        if d.splits(p.sides[i]) && (found is .None || l > longest) { found = .Some(i); longest = l * 1.00012345 }
+    }
+    let .Some(i) = found else { d.keep(p); return }
+    let j = (i + 1) % 3
+    let k = (i + 2) % 3
+    let a = p.bare()
+    let b = p.bare()
+    a.sides[2] = p.sides[k]
+    b.sides[1] = p.sides[j]
+    let (one, two, at) = d.halve(p, p.sides[i], p.uv[i], p.uv[j])
+    a.sides[0] = one
+    b.sides[0] = two
+    a.uv = [p.uv[i], at, p.uv[k], p.uv[3]]
+    b.uv = [at, p.uv[j], p.uv[k], p.uv[3]]
+    let mid = d.cuts[p.sides[i].cut].mid
+    let far = d.start(p.sides[k])
+    let depth = d.cuts[p.sides[i].cut].depth + 1
+    a.sides[1] = d.side(mid, far, depth, true, false)
+    b.sides[2] = d.side(far, mid, depth, true, false)
+    d.assign(a.sides[1].cut, p, at, p.uv[k], false)
+    d.split_triangle(a)
+    d.split_triangle(b)
+}
+
+priv const SQUARE: [math.Vec2; 4] = [math.Vec2 { x: 0.0, y: 0.0 }, math.Vec2 { x: 1.0, y: 0.0 }, math.Vec2 { x: 1.0, y: 1.0 }, math.Vec2 { x: 0.0, y: 1.0 }]
+
+/// `split_patches`
+priv fn Splitter.run(mut d: Splitter) {
+    for f in 0..d.coarse.mesh.faces_num() {
+        let start = d.coarse.mesh.face_offsets[f].to_u64()
+        let n = d.coarse.size(f.to_u32()).to_u64()
+        let v: Vec<i32> = [d.coarse.mesh.corner_verts[start + i].to_i32() for i in 0..n]
+        let ptex = d.coarse.ptex[f]
+        if n == 4 {
+            let p = Part { ptex, face: f.to_u32(), corner: 0, uv: SQUARE }
+            for i in 0u64..4 { p.sides[i] = d.side(v[i], v[(i + 1) % 4], -1, true, true) }
+            for i in 0u64..4 { d.cuts[p.sides[i].cut].segments = MUST_SPLIT }
+            d.split_quad(p)
+            continue
+        }
+        let center = d.more(1)
+        let edges: Vec<Side> = []
+        for i in 0..n {
+            let e = d.side(v[i], v[(i + 1) % n], 0, true, true)
+            if d.cuts[e.cut].mid == -1 { let mid = d.more(1); d.cuts[e.cut].mid = mid }
+            edges.push(e)
+        }
+        for i in 0..n {
+            let last = edges[(i + n - 1) % n]
+            let first = edges[i]
+            let v0 = d.start(first)
+            let v1 = d.cuts[first.cut].mid
+            let v3 = d.cuts[last.cut].mid
+            let p = Part { ptex: ptex + i.to_u32(), face: f.to_u32(), corner: i.to_u32(), uv: SQUARE }
+            p.sides[0] = d.side(v0, v1, 0, false, false)
+            p.sides[1] = d.side(v1, center, 0, true, false)
+            p.sides[2] = d.side(center, v3, 0, true, i == 0)
+            p.sides[3] = d.side(v3, v0, 0, false, false)
+            p.sides[0].own_edge = first.own_edge
+            p.sides[0].own_vertex = first.own_vertex
+            p.sides[3].own_edge = last.own_edge
+            p.sides[3].own_vertex = last.own_edge
+            d.split_quad(p)
+        }
+    }
+}
+
+/// `SubPatch::map_uv`
+priv fn Part.map(p: Part, uv: math.Vec2) -> math.Vec2 {
+    if p.triangle {
+        let w = 1.0 - uv.x - uv.y
+        return inside(v2(w * p.uv[0].x + uv.x * p.uv[1].x + uv.y * p.uv[2].x, w * p.uv[0].y + uv.x * p.uv[1].y + uv.y * p.uv[2].y))
+    }
+    inside(between2(between2(p.uv[0], p.uv[3], uv.y), between2(p.uv[1], p.uv[2], uv.y), uv.x))
+}
+
+/// `EdgeDice`
+priv struct Dice {
+    split: Splitter
+    positions: Vec<math.Vec3>
+    spots: Vec<Option<Spot>>
+    corners: Vec<u32>
+    corner_spots: Vec<Spot>
+    next: u64 = 0
+}
+
+priv fn Dice.set(mut d: Dice, p: Part, index: i32, uv: math.Vec2) {
+    let at = Spot { ptex: p.ptex, face: p.face, corner: p.corner, uv: p.map(uv) }
+    d.spots[index.to_u64()] = .Some(at)
+    d.positions[index.to_u64()] = d.split.coarse.point(at)
+}
+
+priv fn Dice.triangle(mut d: Dice, p: Part, v: [i32; 3], uv: [math.Vec2; 3]) {
+    for i in 0u64..3 {
+        d.corners[d.next * 3 + i] = v[i].to_u32()
+        d.corner_spots[d.next * 3 + i] = Spot { ptex: p.ptex, face: p.face, corner: p.corner, uv: p.map(uv[i]) }
+    }
+    d.next += 1
+}
+
+/// `tri_set_sides` and `quad_set_sides`
+priv fn Dice.sides(mut d: Dice, p: Part) {
+    let n: u64 = if p.triangle { 3 } else { 4 }
+    for e in 0..n {
+        let s = p.sides[e]
+        let t = d.split.t(s)
+        for i in (if s.own_vertex { 0i32 } else { 1i32 })..(if s.own_edge { t } else { 1i32 }) {
+            let f = i.to_f32() / t.to_f32()
+            let uv = if e == 0 { v2(f, 0.0) } else if p.triangle { if e == 1 { v2(1.0 - f, f) } else { v2(0.0, 1.0 - f) } }
+                else if e == 1 { v2(1.0, f) } else if e == 2 { v2(1.0 - f, 1.0) } else { v2(0.0, 1.0 - f) }
+            let index = d.split.along(s, i)
+            d.set(p, index, uv)
+        }
+    }
+}
+
+/// One of the two rows of vertices that triangles are strung between.
+priv struct Row { verts: Vec<i32>, uv: math.Vec2, step: math.Vec2 }
+
+/// Triangles between two rows, cut along the shorter diagonal each time.
+priv fn Dice.stitch(mut d: Dice, p: Part, move left: Row, move right: Row) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i + 1 < left.verts.len() || j + 1 < right.verts.len() {
+        let v0 = left.verts[i]
+        let v1 = right.verts[j]
+        let uv0 = left.uv
+        let uv1 = right.uv
+        let go_right = if j + 1 == right.verts.len() { false } else if i + 1 == left.verts.len() { true } else {
+            let a = d.positions[v0.to_u64()].sub(d.positions[right.verts[j + 1].to_u64()])
+            let b = d.positions[v1.to_u64()].sub(d.positions[left.verts[i + 1].to_u64()])
+            a.dot(a) < b.dot(b)
+        }
+        if go_right {
+            j += 1
+            right.uv = step2(right.uv, right.step)
+            d.triangle(p, [v0, v1, right.verts[j]], [uv0, uv1, right.uv])
+        } else {
+            i += 1
+            left.uv = step2(left.uv, left.step)
+            d.triangle(p, [v0, v1, left.verts[i]], [uv0, uv1, left.uv])
+        }
+    }
+}
+
+priv fn Dice.edge(d: Dice, s: Side, backwards: bool) -> Vec<i32> {
+    let t = d.split.t(s)
+    [d.split.along(s, if backwards { t - i } else { i }) for i in 0i32..(t + 1)]
+}
+
+/// `get_inner_grid_vert_triangle` and its square kin.
+priv fn Part.square(p: Part, mu: i32, i: i32, j: i32) -> i32 { p.inner + i + j * (mu - 1) }
+priv fn Part.steps(p: Part, i: i32, j: i32) -> i32 { p.inner + j * (j + 1) / 2 + i }
+priv fn inner_uv(s: f32, i: i32, j: i32) -> math.Vec2 { v2(s + i.to_f32() * s, s + j.to_f32() * s) }
+
+priv fn Dice.quad(mut d: Dice, p: Part) {
+    let t: [i32; 4] = [d.split.t(p.sides[0]), d.split.t(p.sides[1]), d.split.t(p.sides[2]), d.split.t(p.sides[3])]
+    let mu = most(t[0], t[2])
+    let mv = most(t[3], t[1])
+    if mv == 1 {
+        d.stitch(p, Row { verts: d.edge(p.sides[2], true), uv: v2(0.0, 1.0), step: v2(1.0 / t[2].to_f32(), 0.0) },
+            Row { verts: d.edge(p.sides[0], false), uv: v2(0.0, 0.0), step: v2(1.0 / t[0].to_f32(), 0.0) })
+        return
+    }
+    if mu == 1 {
+        d.stitch(p, Row { verts: d.edge(p.sides[3], true), uv: v2(0.0, 0.0), step: v2(0.0, 1.0 / t[3].to_f32()) },
+            Row { verts: d.edge(p.sides[1], false), uv: v2(1.0, 0.0), step: v2(0.0, 1.0 / t[1].to_f32()) })
+        return
+    }
+    let du = 1.0 / mu.to_f32()
+    let dv = 1.0 / mv.to_f32()
+    for j in 1i32..mv {
+        for i in 1i32..mu {
+            let u = i.to_f32() * du
+            let v = j.to_f32() * dv
+            d.set(p, p.square(mu, i - 1, j - 1), v2(u, v))
+            if i < mu - 1 && j < mv - 1 {
+                let a = v2(u, v)
+                let b = v2(u + du, v)
+                let c = v2(u + du, v + dv)
+                d.triangle(p, [p.square(mu, i - 1, j - 1), p.square(mu, i, j - 1), p.square(mu, i, j)], [a, b, c])
+                d.triangle(p, [p.square(mu, i - 1, j - 1), p.square(mu, i, j), p.square(mu, i - 1, j)], [a, c, v2(u, v + dv)])
+            }
+        }
+    }
+    let across: Vec<Vec<i32>> = [
+        [p.square(mu, i, 0) for i in 0i32..(mu - 1)], [p.square(mu, mu - 2, i) for i in 0i32..(mv - 1)],
+        [p.square(mu, mu - 2 - i, mv - 2) for i in 0i32..(mu - 1)], [p.square(mu, 0, mv - 2 - i) for i in 0i32..(mv - 1)],
+    ]
+    let from: [math.Vec2; 4] = [v2(du, dv), v2(1.0 - du, dv), v2(1.0 - du, 1.0 - dv), v2(du, 1.0 - dv)]
+    let step: [math.Vec2; 4] = [v2(du, 0.0), v2(0.0, dv), v2(-du, 0.0), v2(0.0, -dv)]
+    let way: [math.Vec2; 4] = [v2(1.0, 0.0), v2(0.0, 1.0), v2(-1.0, 0.0), v2(0.0, -1.0)]
+    for e in 0u64..4 {
+        let f = 1.0 / t[e].to_f32()
+        d.stitch(p, Row { verts: across[e].clone(), uv: from[e], step: step[e] },
+            Row { verts: d.edge(p.sides[e], false), uv: SQUARE[e], step: v2(way[e].x * f, way[e].y * f) })
+    }
+}
+
+priv fn Dice.tri(mut d: Dice, p: Part) {
+    let t: [i32; 3] = [d.split.t(p.sides[0]), d.split.t(p.sides[1]), d.split.t(p.sides[2])]
+    let m = most(most(t[0], t[1]), t[2])
+    let corner: [math.Vec2; 3] = [v2(0.0, 0.0), v2(1.0, 0.0), v2(0.0, 1.0)]
+    let v: [i32; 3] = [d.split.start(p.sides[0]), d.split.start(p.sides[1]), d.split.start(p.sides[2])]
+    if m == 1 { d.triangle(p, v, corner); return }
+    if m == 2 {
+        let count: i32 = 0
+        let a: u64 = 3
+        for i in 0u64..3 { if t[i] == 2 { count += 1; if a == 3 { a = i } } }
+        if a == 0 && t[2] == 2 { a = 2 }
+        let b = (a + 1) % 3
+        let c = (a + 2) % 3
+        let half: [math.Vec2; 3] = [v2(0.5, 0.0), v2(0.5, 0.5), v2(0.0, 0.5)]
+        let mid: [i32; 3] = [-1; 3]
+        for i in 0u64..3 { if t[i] == 2 { mid[i] = d.split.along(p.sides[i], 1) } }
+        if count == 3 {
+            d.triangle(p, [v[0], mid[0], mid[2]], [corner[0], half[0], half[2]])
+            d.triangle(p, [v[1], mid[1], mid[0]], [corner[1], half[1], half[0]])
+            d.triangle(p, [v[2], mid[2], mid[1]], [corner[2], half[2], half[1]])
+            d.triangle(p, mid, half)
+            return
+        }
+        d.triangle(p, [v[a], mid[a], v[c]], [corner[a], half[a], corner[c]])
+        if count == 1 { d.triangle(p, [mid[a], v[b], v[c]], [half[a], corner[b], corner[c]]); return }
+        d.triangle(p, [mid[a], v[b], mid[b]], [half[a], corner[b], half[b]])
+        d.triangle(p, [mid[a], mid[b], v[c]], [half[a], half[b], corner[c]])
+        return
+    }
+    let s = 1.0 / (m + 1).to_f32()
+    let n = m - 2
+    for j in 0i32..n {
+        for i in 0i32..(j + 1) {
+            let a = inner_uv(s, i, j - i)
+            let b = inner_uv(s, i + 1, j - i)
+            let c = inner_uv(s, i, j + 1 - i)
+            d.set(p, p.steps(i, j), a)
+            if j == n - 1 { d.set(p, p.steps(i + 1, j + 1), b); d.set(p, p.steps(i, j + 1), c) }
+            d.triangle(p, [p.steps(i, j), p.steps(i + 1, j + 1), p.steps(i, j + 1)], [a, b, c])
+            if i < j {
+                let e = inner_uv(s, i + 1, j - i - 1)
+                d.set(p, p.steps(i + 1, j), e)
+                d.triangle(p, [p.steps(i, j), p.steps(i + 1, j), p.steps(i + 1, j + 1)], [a, e, b])
+            }
+        }
+    }
+    let inner: Vec<Vec<i32>> = [
+        [p.steps(i, i) for i in 0i32..(n + 1)], [p.steps(n - i, n) for i in 0i32..(n + 1)], [p.steps(0, n - i) for i in 0i32..(n + 1)],
+    ]
+    let from: [math.Vec2; 3] = [v2(s, s), v2(1.0 - 2.0 * s, s), v2(s, 1.0 - 2.0 * s)]
+    let step: [math.Vec2; 3] = [v2(s, 0.0), v2(-s, s), v2(0.0, -s)]
+    let way: [math.Vec2; 3] = [v2(1.0, 0.0), v2(-1.0, 1.0), v2(0.0, -1.0)]
+    for e in 0u64..3 {
+        let f = 1.0 / t[e].to_f32()
+        d.stitch(p, Row { verts: inner[e].clone(), uv: from[e], step: step[e] },
+            Row { verts: d.edge(p.sides[e], false), uv: corner[e], step: v2(way[e].x * f, way[e].y * f) })
+    }
+}
+
+priv fn byte(x: f32) -> u8 { (trace.saturate(x) * 255.0 + 0.5).to_u8() }
+
+/// An attribute of the coarse mesh on the diced one. Numbers and switches turn into plain numbers, as Cycles has them.
+priv fn Coarse.carry(c: Coarse, a: core.Attribute, spots: [Option<Spot>], corners: [Spot]) -> Option<core.Attribute> {
+    if a.domain == .Face {
+        let from: Vec<u64> = [corners[i * 3].face.to_u64() for i in 0..(corners.len() / 3)]
+        let data = match a.data {
+            .Float(v) => core.AttrData.Float([v[i] for i in from]),
+            .Int(v) => core.AttrData.Int([v[i] for i in from]),
+            .Boolean(v) => core.AttrData.Boolean([v[i] for i in from]),
+            .Float2(v) => core.AttrData.Float2([v[i] for i in from]),
+            .FloatVector(v) => core.AttrData.FloatVector([v[i] for i in from]),
+            .FloatColor(v) => core.AttrData.FloatColor([v[i] for i in from]),
+            .ByteColor(v) => core.AttrData.ByteColor([v[i] for i in from]),
+            _ => return .None,
+        }
+        return .Some(core.Attribute { name: a.name.clone(), domain: .Face, data })
+    }
+    if !(a.domain is .Point | .Corner) { return .None }
+    let by_vertex = a.domain == .Point
+    let places: Vec<Spot> = if by_vertex { [s ?? Spot { ptex: 0, face: 0, corner: 0, uv: v2(0.0, 0.0) } for s in spots] } else { corners.to_vec() }
+    let data = match a.data {
+        .Float(v) => core.AttrData.Float([c.linear(s, v, by_vertex) for s in places]),
+        .Int(v) => {
+            let plain: Vec<f32> = [x.to_f32() for x in v]
+            core.AttrData.Float([c.linear(s, plain, by_vertex) for s in places])
+        }
+        .Boolean(v) => {
+            let plain: Vec<f32> = [if x { 1.0 } else { 0.0 } for x in v]
+            core.AttrData.Float([c.linear(s, plain, by_vertex) for s in places])
+        }
+        .Float2(v) => {
+            if !by_vertex && c.surface is .Some(surface) && c.maps.find_index({ x => x == a.name }) is .Some(i) {
+                core.AttrData.Float2([surface.uv(i, s.ptex.to_u64(), s.uv.x, s.uv.y) for s in places])
+            } else { core.AttrData.Float2([c.linear(s, v, by_vertex) for s in places]) }
+        }
+        .FloatVector(v) => core.AttrData.FloatVector([c.linear(s, v, by_vertex) for s in places]),
+        .FloatColor(v) => core.AttrData.FloatColor([c.linear(s, v, by_vertex) for s in places]),
+        .ByteColor(v) => {
+            let plain: Vec<math.Vec4> = [math.Vec4 { x: x[0].to_f32() / 255.0, y: x[1].to_f32() / 255.0, z: x[2].to_f32() / 255.0, w: x[3].to_f32() / 255.0 } for x in v]
+            let out: Vec<[u8; 4]> = []
+            for s in places { let x = c.linear(s, plain, by_vertex); out.push([byte(x.x), byte(x.y), byte(x.z), byte(x.w)]) }
+            core.AttrData.ByteColor(move out)
+        }
+        _ => return .None,
+    }
+    .Some(core.Attribute { name: a.name.clone(), domain: a.domain, data })
+}
+
+/// `Mesh::tessellate`
+fn dice(m: core.Mesh, set: modifiers.Subsurf, move how: Dicing) -> Diced fails { ops.Error } {
+    let split = Splitter { coarse: Coarse.new(m, set)?, set: how, owned: Vec.filled(m.verts_num(), false), verts: m.verts_num().to_i32() }
+    split.run()
+    let n = split.verts.to_u64()
+    let count = split.triangles.to_u64() * 3
+    let parts = split.parts.clone()
+    let d = Dice {
+        split, positions: Vec.filled(n, trace.ZERO3), spots: Vec.filled(n, .None), corners: Vec.filled(count, 0u32),
+        corner_spots: Vec.filled(count, Spot { ptex: 0, face: 0, corner: 0, uv: v2(0.0, 0.0) }),
+    }
+    for p in parts { d.sides(p) }
+    for p in parts {
+        d.next = p.first.to_u64()
+        if p.triangle { d.tri(p) } else { d.quad(p) }
+    }
+    let Dice { split, positions, spots, corners, corner_spots, .. } = move d
+    let c = move split.coarse
+    let normals: Vec<math.Vec3> = [if s is .Some(at) { c.normal(at) } else { trace.v3(0.0, 0.0, 1.0) } for s in spots]
+    let out = core.Mesh {
+        positions, corner_verts: corners, face_offsets: [(3 * i).to_u32() for i in 0..(count / 3 + 1)], materials: m.materials.clone(),
+        active_uv: m.active_uv.clone(), render_uv: m.render_uv.clone(), active_color: m.active_color.clone(),
+    }
+    for a in m.attributes { if c.carry(a, spots, corner_spots) is .Some(b) { out.attributes.push(move b) } }
+    // The coordinates of the coarse mesh in its box are smoothed like its positions.
+    let coarse = generated(m).data
+    let points: Vec<math.Vec3> = [trace.v3(coarse[3 * i], coarse[3 * i + 1], coarse[3 * i + 2]) for i in 0..m.verts_num()]
+    if c.surface is .Some(s) { let moved = s.clone(); moved.set_positions(points); c.surface = .Some(move moved) }
+    c.mesh.positions = move points
+    let made: Vec<f32> = []
+    for s in spots {
+        let v = if s is .Some(at) { c.point(at) } else { trace.ZERO3 }
+        made.push(v.x)
+        made.push(v.y)
+        made.push(v.z)
+    }
+    Diced { mesh: out, normals, generated: made, spots, settings: set.clone() }
+}
+
+/// The same points after the coarse mesh moved.
+fn Diced.at(d: Diced, m: core.Mesh) -> (Vec<math.Vec3>, Vec<math.Vec3>) fails { ops.Error } {
+    let c = Coarse.new(m, d.settings)?
+    let positions: Vec<math.Vec3> = []
+    let normals: Vec<math.Vec3> = []
+    for s in d.spots {
+        let .Some(at) = s else { positions.push(trace.ZERO3); normals.push(trace.v3(0.0, 0.0, 1.0)); continue }
+        positions.push(c.point(at))
+        normals.push(c.normal(at))
+    }
+    (positions, normals)
+}
