@@ -14,11 +14,11 @@ class _Types(type(_sys)):
         if name.startswith("__"):
             raise AttributeError(name)
         from . import ops, schema
-        s = schema.structs.get(name)
-        if s is None and schema.has(name):
-            s = schema.struct(name)
-        if s is None:
-            s = ops.operator_struct(name)
+        # Blender's own operators are not among the types: only those that scripts register.
+        if "_OT_" in name:
+            s = ops.operator_struct(name) if name in ops.registered else None
+        else:
+            s = schema.struct(name) if schema.has(name) else None
         if s is None:
             raise AttributeError("'module' object has no attribute '%s'" % name)
         return _rna.class_of(s)

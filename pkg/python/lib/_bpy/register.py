@@ -307,7 +307,7 @@ def invoked_by_name(cls):
 def call_macro(cls, where, undo, kw):
     result = {"CANCELLED"}
     for step in getattr(cls, "_steps", []):
-        result = ops.BPyOpsCallable(ops.upper(step))(where)
+        result = ops.BPyOpFunction(ops.upper(step))(where)
         if "FINISHED" not in result:
             return result
     return result
