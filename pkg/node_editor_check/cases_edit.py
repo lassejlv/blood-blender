@@ -49,6 +49,7 @@ check("link_make", [
     with_({**picked(SHADE, ["Noise", "Shader"], "Noise"), "links": []}, before=[["node.select", {"at": [-260, 82], "socket_select": True, "extend": True}], ["node.select", {"at": [-260, 60], "socket_select": True, "extend": True}]]),
 ])
 check("add_node", [
+    with_(ROW, props={"type": "GeometryNodeRealizeInstances"}), with_(SHADE, props={"type": "ShaderNodeBsdfGlossy"}),
     with_(ROW, cursor=[120, -80], props={"type": "GeometryNodeMeshCone"}), with_(ROW, props={"type": "ShaderNodeMath", "settings": [{"name": "operation", "value": "'MULTIPLY'"}, {"name": "inputs[\"Value\"].default_value", "value": "1.0"}]}),
     with_(SHADE, props={"type": "ShaderNodeMix", "settings": [{"name": "data_type", "value": "'RGBA'"}, {"name": "blend_type", "value": "'SCREEN'"}]}), with_(SHADE, props={"type": "ShaderNodeCameraData", "visible_output": "View Distance"}),
     with_(ROW, props={"type": "ShaderNodeVectorMath", "settings": [{"name": "inputs[\"Vector\"].default_value", "value": "(1.0, 2.0, 3.0)"}]}), with_(SHADE, props={"type": "ShaderNodeOutputMaterial"}), with_(ROW, props={"type": "ShaderNodeTexVoronoi"}),

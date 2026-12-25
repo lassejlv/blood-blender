@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the operators that put other nodes in place of the selected ones, of scripts/startup/bl_operators/node.py.
+namespace node_editor
+
+priv fn is_math(id: str) -> bool { id is "ShaderNodeMath" | "ShaderNodeVectorMath" | "FunctionNodeIntegerMath" | "FunctionNodeBooleanMath" | "FunctionNodeBitMath" }
+priv fn is_switch(id: str) -> bool { id is "GeometryNodeSwitch" | "GeometryNodeMenuSwitch" | "GeometryNodeIndexSwitch" }
+priv fn is_bundle(id: str) -> bool { id is "NodeCombineBundle" | "NodeSeparateBundle" }
+/// Whether sockets go by their place and not by their name.
+priv fn by_place(a: str, b: str) -> bool { (is_math(a) && is_math(b)) || (is_switch(a) && is_switch(b)) }
+priv fn has_setting(n: core.Node, key: str) -> bool { n.settings.values.any { x => x.0 == key } }
+priv fn at(t: core.NodeTree, name: str) -> u64 { node_index(t, name) ?? 0 }
+
+/// The value of a socket as another type of socket holds it: `cast_value`.
+priv fn cast_value(v: core.Value, from: core.SocketType, to: core.SocketType, like: core.Value) -> Option<core.Value> {
+    if v is .None { return .None }
+    if v is .Ptr(p) && p.is_none() { return .None }
+    if from == to { return .Some(v.clone()) }
+    let number: f64 = 0.0
+    match from {
+        .Value | .Int | .Boolean => number = if v is .Bool(b) { if b { 1.0 } else { 0.0 } } else { v.as_f64() ?? 0.0 },
+        .Rgba | .Vector => {
+            let .List(all) = v else { return .None }
+            let x = [i.as_f64() ?? 0.0 for i in all]
+            if from is .Rgba {
+                if to is .Vector { return .Some(.List([core.Value.Float(i) for i in x[..std.num.min(x.len(), 3)]])) }
+                if x.len() < 3 { return .None }
+                number = 0.2126 * x[0] + 0.7152 * x[1] + 0.0722 * x[2]
+            } else {
+                for i in x { number += i / x.len().to_f64() }
+                if to is .Boolean { return .Some(.Bool(number != 0.0)) }
+                if to is .Rgba { return .None }
+            }
+        },
+        _ => return .None,
+    }
+    match to {
+        .Value => .Some(.Float(number)),
+        .Int => .Some(.Int(number.trunc().to_i64())),
+        .Boolean => .Some(.Bool(number > 0.0)),
+        .Rgba => .Some(.List([.Float(number), .Float(number), .Float(number), .Float(1.0)])),
+        .Vector => .Some(.List([core.Value.Float(number) for _ in 0..if like is .List(l) { l.len() } else { 3 }])),
+        _ => .None,
+    }
+}
+
+/// Applies what the menu says. What a node does not have is told, and the rest goes on.
+priv fn apply_settings(mut c: ops.Context, mut t: core.NodeTree, name: str, settings: Vec<NodeSetting>) {
+    let i = at(t, name)
+    for s in settings {
+        let n = t.nodes[i].clone()
+        let done: Result<(), ops.Error> = try apply_setting(c, mut n, s.name, literal(s.value))
+        match done { .Ok(_) => t.nodes[i] = move n, .Err(e) => c.info("$e") }
+    }
+}
+
+priv fn free(settings: Vec<NodeSetting>, key: str) -> bool { !settings.any({ s => s.name == key }) }
+
+/// `transfer_node_properties` and `transfer_datablock_properties`. `settings` are not touched again.
+priv fn give_properties(c: ops.Context, mut t: core.NodeTree, old: str, new: str, settings: Vec<NodeSetting>, blocks: bool) {
+    let from = t.nodes[at(t, old)].clone()
+    let i = at(t, new)
+    let to = t.nodes[i].clone()
+    if free(settings, "color") { to.color = from.color }
+    if free(settings, "hide") { to.hide = from.hide }
+    if free(settings, "label") { to.label = from.label.clone() }
+    if free(settings, "mute") { to.mute = from.mute }
+    if free(settings, "parent") && from.parent != new { to.parent = from.parent.clone() }
+    if free(settings, "show_options") { to.show_options = from.show_options }
+    if free(settings, "show_preview") { to.show_preview = from.show_preview }
+    if free(settings, "use_custom_color") { to.use_custom_color = from.use_custom_color }
+    for key in ["show_texture", "use_alpha", "use_clamp", "operation", "domain", "data_type", "image", "interpolation"] {
+        if !free(settings, key) || !has_setting(from, key) || !has_setting(to, key) { continue }
+        // A choice the new node does not have stays as it is.
+        let n = to.clone()
+        let done: Result<(), ops.Error> = try apply_setting(c, mut n, key, setting(from.settings, key))
+        if done is .Ok(_) { to = move n }
+    }
+    if blocks {
+        for (key, title) in [("collection", "Collection"), ("image", "Image"), ("material", "Material"), ("object", "Object")] {
+            let v: core.Value = .None
+            if has_setting(from, key) { v = setting(from.settings, key) }
+            else if from.inputs.find_index({ s => s.name == title }) is .Some(k) { v = from.inputs[k].default_value.clone() } else { continue }
+            if !(v is .Ptr(_)) { continue }
+            if has_setting(to, key) { set_setting(mut to, key, v) }
+            else if to.inputs.find_index({ s => s.name == title }) is .Some(k) { if to.inputs[k].default_value is .Ptr(_) { to.inputs[k].default_value = v } }
+        }
+    }
+    t.nodes[i] = move to
+}
+
+/// `transfer_input_values`.
+priv fn give_values(mut t: core.NodeTree, old: str, new: str, settings: Vec<NodeSetting>) {
+    let from = t.nodes[at(t, old)].clone()
+    let i = at(t, new)
+    let place = by_place(from.bl_idname, t.nodes[i].bl_idname)
+    for k in 0..from.inputs.len() {
+        let s = from.inputs[k]
+        let to: Option<u64> = if place { if k < t.nodes[i].inputs.len() { .Some(k) } else { .None } } else { t.nodes[i].inputs.find_index { x => x.name == s.name } }
+        let .Some(to) = to else { continue }
+        if !place && settings.any({ x => x.name == "inputs[\"${s.name}\"].default_value" }) { continue }
+        let like = t.nodes[i].inputs[to].default_value.clone()
+        let type = t.nodes[i].inputs[to].type
+        let .Some(v) = cast_value(s.default_value, s.type, type, like) else { continue }
+        let made: Result<core.Value, core.RnaError> = try like_value(like, type, v)
+        if made is .Ok(v) { t.nodes[i].inputs[to].default_value = v.clone() }
+    }
+}
+
+/// `NodeTree.links.new`: adds a link, and takes away those an input has no room for.
+priv fn new_link(mut t: core.NodeTree, from: str, output: str, to: str, input: str, muted: bool) {
+    let b = at(t, to)
+    let many = kind(t.nodes[b].bl_idname) is .Some(k) && k.inputs.any({ s => s.id == input && s.multi })
+    t.links = [x.clone() for x in t.links if !(x.to_node == to && x.to_socket == input && (!many || (x.from_node == from && x.from_socket == output)))]
+    let had = t.links.len()
+    if insert_link(mut t, core.Link { from_node: from.clone(), from_socket: output.clone(), to_node: to.clone(), to_socket: input.clone() }) && t.links.len() > had { t.links[had].is_muted = muted }
+}
+
+/// The socket a link of an old socket goes to.
+priv fn heir(from: core.Node, k: u64, to: core.Node, input: bool) -> Option<u64> {
+    let all = if input { to.inputs.view_of() } else { to.outputs.view_of() }
+    let old = if input { from.inputs[k].clone() } else { from.outputs[k].clone() }
+    if is_reroute(from) {
+        return all.find_index { s => visible(s) && (s.type == old.type || (if input { cast_value(old.default_value, old.type, s.type, s.default_value) } else { cast_value(s.default_value, s.type, old.type, old.default_value) }) is .Some(_)) }
+    }
+    let i = if by_place(from.bl_idname, to.bl_idname) { k } else { all.find_index({ s => s.name == old.name })? }
+    if i < all.len() && visible(all[i]) { .Some(i) } else { .None }
+}
+
+/// `transfer_links`, for the inputs or for the outputs.
+priv fn give_links(mut t: core.NodeTree, old: str, new: str, input: bool) {
+    let from = t.nodes[at(t, old)].clone()
+    let to = t.nodes[at(t, new)].clone()
+    let place = by_place(from.bl_idname, to.bl_idname)
+    for k in 0..if input { from.inputs.len() } else { from.outputs.len() } {
+        let id = if input { from.inputs[k].identifier.clone() } else { from.outputs[k].identifier.clone() }
+        let mine = [l.clone() for l in t.links if if input { l.to_node == old && l.to_socket == id } else { l.from_node == old && l.from_socket == id }]
+        let .Some(i) = heir(from, k, to, input) else { continue }
+        for l in mine {
+            if input { new_link(mut t, l.from_node, l.from_socket, new, to.inputs[i].identifier, l.is_muted); continue }
+            new_link(mut t, new, to.outputs[i].identifier, l.to_node, l.to_socket, l.is_muted)
+            // Where an input takes several links, the new one has the place of the old one.
+            if !place && t.links.find_index({ x => x.from_node == l.from_node && x.from_socket == l.from_socket && x.to_node == l.to_node && x.to_socket == l.to_socket }) is .Some(j) {
+                let last = t.links.len() - 1
+                if t.links[last].from_node == new { let x = t.links[last].clone(); t.links[last] = t.links[j].clone(); t.links[j] = move x }
+            }
+        }
+    }
+}
+
+/// The two ends of the zone a node belongs to.
+priv fn zone_of(t: core.NodeTree, name: str) -> Option<(str, str)> {
+    let end = text_setting(t.nodes[at(t, name)].settings, "paired_output")
+    if end != "" { return .Some((name.clone(), move end)) }
+    for n in t.nodes { if text_setting(n.settings, "paired_output") == name { return .Some((n.name.clone(), name.clone())) } }
+    .None
+}
+
+priv fn list_of(n: core.Node, key: str) -> Vec<core.Value> { if setting(n.settings, key) is .List(all) { all.clone() } else { [] } }
+priv fn item_name(v: core.Value) -> str { if v.field("name") is .Some(x) && x is .Str(s) { s.clone() } else { "" } }
+/// The first number no item has.
+priv fn next_item(items: Vec<core.Value>) -> i64 {
+    let next: i64 = 0
+    for i in items { if i.field("identifier") is .Some(x) { next = std.num.max(next, (x.as_i64() ?? 0) + 1) } }
+    next
+}
+
+/// `transfer_switch_data`: as many choices as before, of the same type, with the same one chosen.
+priv fn give_choices(c: ops.Context, mut t: core.NodeTree, old: str, new: str) {
+    let from = t.nodes[at(t, old)].clone()
+    let i = at(t, new)
+    let to = t.nodes[i].clone()
+    let (a, b) = (from.bl_idname.clone(), to.bl_idname.clone())
+    let names: Vec<str> = match a {
+        "GeometryNodeSwitch" => ["False", "True"],
+        "GeometryNodeMenuSwitch" => [item_name(x) for x in list_of(from, "enum_items")],
+        _ => ["$k" for k in 0..list_of(from, "index_switch_items").len()],
+    }
+    let v = from.inputs[0].default_value
+    let chosen: i64 = match v { .Bool(x) => if x { 1 } else { 0 }, .Str(s) => (names.find_index({ n => n == s }) ?? 0).to_i64(), _ => v.as_i64() ?? 0 }
+    let type = setting(from.settings, if a == "GeometryNodeSwitch" { "input_type" } else { "data_type" })
+    if b == "GeometryNodeSwitch" || a == "GeometryNodeSwitch" { set_setting(mut to, if b == "GeometryNodeSwitch" { "input_type" } else { "data_type" }, type) }
+    let first: core.Value = .None
+    match b {
+        "GeometryNodeSwitch" => first = .Bool(chosen != 0),
+        "GeometryNodeMenuSwitch" => {
+            let next = next_item(list_of(to, "enum_items"))
+            let called = [if a == "GeometryNodeSwitch" { names[k].clone() } else { "$k" } for k in 0..names.len()]
+            set_setting(mut to, "enum_items", .List([core.Value.Struct([("name", .Str(called[k].clone())), ("description", .Str("")), ("identifier", .Int(next + k.to_i64()))]) for k in 0..names.len()]))
+            first = .Str(if a == "GeometryNodeSwitch" { if chosen != 0 { "True" } else { "False" } } else { "$chosen" })
+        },
+        _ => {
+            let next = next_item(list_of(to, "index_switch_items"))
+            set_setting(mut to, "index_switch_items", .List([core.Value.Struct([("name", .Str("")), ("description", .Str("")), ("identifier", .Int(next + k.to_i64()))]) for k in 0..names.len()]))
+            first = .Int(chosen)
+        },
+    }
+    settle_node(c.types, mut to, kind(b))
+    if to.inputs.len() > 0 { to.inputs[0].default_value = first }
+    t.nodes[i] = move to
+}
+
+/// Gives one list of items those of another that it has no name for.
+priv fn give_items(c: ops.Context, mut t: core.NodeTree, old: str, from: str, new: str, to: str, all: bool) {
+    let have = list_of(t.nodes[at(t, new)], to)
+    for x in list_of(t.nodes[at(t, old)], from) {
+        let name = item_name(x)
+        if !all && have.any({ h => item_name(h) == name }) { continue }
+        let type: core.Value = .Str("FLOAT")
+        if x.field("socket_type") is .Some(v) { type = v.to_owned() }
+        have.push(.Struct([("name", .Str(name)), ("socket_type", type.clone()), ("identifier", .Int(next_item(have)))]))
+    }
+    let i = at(t, new)
+    set_setting(mut t.nodes[i], to, .List(have))
+    let id = t.nodes[i].bl_idname.clone()
+    settle_node(c.types, mut t.nodes[i], kind(id))
+}
+
+/// Puts a node of type `id` in place of each selected one.
+priv fn swap_nodes(mut c: ops.Context, mut e: Edit, id: str, settings: Vec<NodeSetting>, visible_output: str) fails { ops.Error } {
+    let gone: Vec<str> = []
+    let from_group = id == group_type(e.tree.kind)
+    for old in [n.name.clone() for n in e.tree.nodes if n.select] {
+        if gone.contains(old) { continue }
+        let o = at(e.tree, old)
+        if e.tree.nodes[o].bl_idname == id && !from_group {
+            apply_settings(mut c, mut e.tree, old, settings)
+            if visible_output != "" { only_output(mut e.tree, old, visible_output)? }
+            continue
+        }
+        let n = place_node(c, mut e, id, [])?
+        let new = e.tree.nodes[n].name.clone()
+        apply_settings(mut c, mut e.tree, new, settings)
+        settle(c.types, c.doc, mut e.tree)
+        if visible_output != "" { for s in mut e.tree.nodes[n].outputs { if s.name != visible_output { s.hide = true } } }
+        let place = e.tree.nodes[o].location
+        if is_reroute(e.tree.nodes[o]) { place.x -= e.tree.nodes[n].width / 2.0; place.y += 10.0 }
+        e.tree.nodes[n].location = place
+        if zone_of(e.tree, old) is .Some((a, b)) {
+            let (i, j) = (at(e.tree, a), at(e.tree, b))
+            if e.tree.nodes[i].select && e.tree.nodes[j].select {
+                let (p, q) = (e.tree.nodes[i].location, e.tree.nodes[j].location)
+                e.tree.nodes[n].location = math.Vec2 { x: (p.x + q.x) / 2.0, y: (p.y + q.y) / 2.0 }
+            }
+            give_properties(c, mut e.tree, old, new, settings, false)
+            give_values(mut e.tree, a, new, settings)
+            give_links(mut e.tree, a, new, true)
+            give_links(mut e.tree, b, new, false)
+            gone.push(a.clone())
+            gone.push(b.clone())
+            continue
+        }
+        give_properties(c, mut e.tree, old, new, settings, true)
+        let was = e.tree.nodes[o].bl_idname.clone()
+        if is_switch(was) && is_switch(id) { give_choices(c, mut e.tree, old, new) }
+        if is_bundle(was) && is_bundle(id) { give_items(c, mut e.tree, old, "bundle_items", new, "bundle_items", true) }
+        give_values(mut e.tree, old, new, settings)
+        give_links(mut e.tree, old, new, true)
+        give_links(mut e.tree, old, new, false)
+        gone.push(old.clone())
+    }
+    remove_nodes(mut e.tree, gone)
+}
+
+/// Shows one output of a node and moves all links to it: `swap_visible_output`.
+priv fn only_output(mut t: core.NodeTree, name: str, output: str) fails { ops.Error } {
+    let i = at(t, name)
+    let .Some(k) = t.nodes[i].outputs.find_index({ s => s.name == output }) else { fail .Failed("$name has no output $output") }
+    t.nodes[i].outputs[k].hide = false
+    let to = t.nodes[i].outputs[k].identifier.clone()
+    for j in 0..t.nodes[i].outputs.len() {
+        if t.nodes[i].outputs[j].name == output { continue }
+        let id = t.nodes[i].outputs[j].identifier.clone()
+        for l in [l.clone() for l in t.links if l.from_node == name && l.from_socket == id] { new_link(mut t, name, to, l.to_node, l.to_socket, false) }
+        t.nodes[i].outputs[j].hide = true
+    }
+}
+
+priv fn swap_poll(c: ops.Context) -> Option<str> {
+    if poll(c) is .Some(why) { return .Some(why) }
+    let .Some(t) = c.doc.main.node_trees.get(current(c).edited(c.doc)) else { return .Some("there is no node tree") }
+    if t.nodes.any({ n => n.select }) { .None } else { .Some("No nodes selected.") }
+}
+
+/// Replace the selected nodes with the specified type
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.swap_node", name: "Swap Node")
+pub struct SwapNode {
+    /// Settings to be applied on the newly created node
+    settings: Vec<NodeSetting> = [],
+    /// Node type
+    @core.Rna(name: "Node Type")
+    type: str = "",
+    /// If provided, all outputs that are named differently will be hidden
+    @core.Rna(name: "Output Name")
+    visible_output: str = "",
+}
+impl ops.Operator for SwapNode {
+    fn op_poll(c: ops.Context) -> Option<str> { swap_poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        swap_nodes(mut c, mut e, p.type, p.settings, p.visible_output)?
+        finish(mut c, move e)
+    }
+}
+
+/// Replace active node with an empty group
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.swap_empty_group", name: "Swap Empty Group")
+pub struct SwapEmptyGroup {
+    /// Settings to be applied on the newly created node
+    settings: Vec<NodeSetting> = [],
+}
+impl ops.Operator for SwapEmptyGroup {
+    fn op_poll(c: ops.Context) -> Option<str> { swap_poll(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        let group = c.doc.main.node_trees.add("NodeGroup", empty_group(c, e.tree.kind, false, false))
+        let id = group_type(e.tree.kind)
+        swap_nodes(mut c, mut e, id, [], "")?
+        for n in mut e.tree.nodes { if n.select && n.bl_idname == id { set_setting(mut n, "node_tree", .Ptr(group)) } }
+        finish(mut c, move e)
+    }
+}
+
+/// Swap existing node with a Combine Bundle node with a type input
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.swap_typed_bundle", name: "Swap Typed Bundle")
+pub struct SwapTypedBundle {
+    /// Settings to be applied on the newly created node
+    settings: Vec<NodeSetting> = [],
+}
+impl ops.Operator for SwapTypedBundle {
+    fn op_poll(c: ops.Context) -> Option<str> { swap_poll(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        swap_nodes(mut c, mut e, "NodeCombineBundle", [], "")?
+        for n in mut e.tree.nodes { if n.select { add_type_item(c, mut n) } }
+        finish(mut c, move e)
+    }
+}
+
+/// Which lists of an end of a zone `get_child_items` answers with, kept on the output node.
+priv fn zone_items(id: str) -> str {
+    if id.starts_with("GeometryNodeSimulation") { "state_items" }
+    else if id.starts_with("GeometryNodeRepeat") { "repeat_items" }
+    else { match id { "NodeClosureInput" => "input_items", "NodeClosureOutput" => "output_items", _ => "" } }
+}
+
+/// Replace the selected nodes with the two nodes of a zone
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.swap_zone", name: "Swap Zone")
+pub struct SwapZone {
+    /// Settings to be applied on the newly created node
+    settings: Vec<NodeSetting> = [],
+    /// Offset of nodes from the cursor when added
+    offset: math.Vec2 = math.Vec2 { x: 150.0, y: 0.0 },
+    /// Specifies the input node used by the created zone
+    @core.Rna(name: "Input Node")
+    input_node_type: str = "",
+    /// Specifies the output node used by the created zone
+    @core.Rna(name: "Output Node")
+    output_node_type: str = "",
+    /// When enabled, create a link between geometry sockets in this zone
+    @core.Rna(name: "Add Geometry Link")
+    add_default_geometry_link: bool = false,
+}
+impl ops.Operator for SwapZone {
+    fn op_poll(c: ops.Context) -> Option<str> { swap_poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        let gone: Vec<str> = []
+        for old in [n.name.clone() for n in e.tree.nodes if n.select] {
+            if gone.contains(old) { continue }
+            let pair = zone_of(e.tree, old)
+            let id = e.tree.nodes[at(e.tree, old)].bl_idname.clone()
+            if id == p.input_node_type || id == p.output_node_type {
+                match pair {
+                    .Some((a, b)) => { apply_settings(mut c, mut e.tree, a, p.settings); apply_settings(mut c, mut e.tree, b, p.settings) },
+                    .None => apply_settings(mut c, mut e.tree, old, p.settings),
+                }
+                continue
+            }
+            let i = place_node(c, mut e, p.input_node_type, [])?
+            let j = place_node(c, mut e, p.output_node_type, [])?
+            let (a, b) = (e.tree.nodes[i].name.clone(), e.tree.nodes[j].name.clone())
+            apply_settings(mut c, mut e.tree, a, p.settings)
+            apply_settings(mut c, mut e.tree, b, p.settings)
+            set_setting(mut e.tree.nodes[i], "paired_output", .Str(b.clone()))
+            settle(c.types, c.doc, mut e.tree)
+            if pair is .Some((x, y)) {
+                e.tree.nodes[i].location = e.tree.nodes[at(e.tree, x)].location
+                e.tree.nodes[j].location = e.tree.nodes[at(e.tree, y)].location
+                let list = zone_items(p.input_node_type)
+                if list == "state_items" || list == "repeat_items" {
+                    set_setting(mut e.tree.nodes[j], list, .List([]))
+                    for end in [x.clone(), y.clone()] {
+                        let k = at(e.tree, end)
+                        let from = zone_items(e.tree.nodes[k].bl_idname)
+                        if e.tree.nodes[k].select && from != "" { give_items(c, mut e.tree, y, from, b, list, false) }
+                    }
+                } else if list == "input_items" {
+                    for (end, to) in [(x.clone(), "input_items"), (y.clone(), "output_items")] {
+                        let from = zone_items(e.tree.nodes[at(e.tree, end)].bl_idname)
+                        if from != "" { give_items(c, mut e.tree, y, from, b, to, false) }
+                    }
+                }
+                settle(c.types, c.doc, mut e.tree)
+                for (old, new) in [(x.clone(), a.clone()), (y.clone(), b.clone())] {
+                    give_properties(c, mut e.tree, old, new, p.settings, false)
+                    give_values(mut e.tree, old, new, p.settings)
+                }
+                for (old, new) in [(x.clone(), a.clone()), (y.clone(), b.clone())] { give_links(mut e.tree, old, new, true); give_links(mut e.tree, old, new, false) }
+                gone.push(x.clone())
+                gone.push(y.clone())
+                continue
+            }
+            let place = e.tree.nodes[at(e.tree, old)].location
+            e.tree.nodes[i].location = math.Vec2 { x: place.x - p.offset.x, y: place.y - p.offset.y }
+            e.tree.nodes[j].location = math.Vec2 { x: place.x + p.offset.x, y: place.y + p.offset.y }
+            give_properties(c, mut e.tree, old, a, p.settings, false)
+            give_properties(c, mut e.tree, old, b, p.settings, false)
+            give_values(mut e.tree, old, a, p.settings)
+            give_links(mut e.tree, old, a, true)
+            give_links(mut e.tree, old, b, false)
+            gone.push(old.clone())
+            if e.tree.kind is .Geometry && p.add_default_geometry_link {
+                let from = e.tree.nodes[i].outputs.find_index { s => s.type is .Geometry }
+                let to = e.tree.nodes[j].inputs.find_index { s => s.type is .Geometry }
+                if from is .Some(o) && to is .Some(k) {
+                    let (out, into) = (e.tree.nodes[i].outputs[o].identifier.clone(), e.tree.nodes[j].inputs[k].identifier.clone())
+                    if !e.tree.links.any({ l => (l.from_node == a && l.from_socket == out) || (l.to_node == b && l.to_socket == into) }) { link_geometry(mut e.tree, i, j) }
+                }
+            }
+        }
+        remove_nodes(mut e.tree, gone)
+        finish(mut c, move e)
+    }
+}

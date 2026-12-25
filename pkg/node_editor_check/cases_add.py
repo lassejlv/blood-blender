@@ -21,7 +21,7 @@ check("add_material", [with_(ROW, make=THINGS, props={"name": "Moss"}, cursor=[4
 check("add_image", [with_(b, props=p, cursor=[40, 50]) for b in (ROW, SHADE, {**SHADE, "tree": "world"}) for p in ({"directory": "PKG/geonodes_scene/files", "files": [{"name": "rgb.png"}]}, {"directory": "PKG/geonodes_scene/files/", "files": [{"name": "rgb.png"}, {"name": "none.png"}, {"name": "grey.png"}]})])
 COLORS = [{"color": [0.2, 0.5, 0.7, 0.4]}, {"color": [0.2, 0.03, 0.7, 0.4], "gamma": True}, {"color": [0.2, 0.5, 0.7, 0.4], "has_alpha": True}]
 check("add_color", [with_(b, props=p, cursor=[40, 50]) for b in (ROW, SHADE) for p in COLORS], {"abs": 1e-3, "rel": 1e-5})
-check("add_import_node", [with_(ROW, props={"directory": "/tmp/things", "files": [{"name": n} for n in names]}, cursor=[40, 50]) for names in (["a.csv"], ["a.obj", "b.ply", "c.stl", "d.txt"], ["a.vdb", "b.png", "c.txt"], ["b.png"], [])])
+check("add_import_node", [with_(ROW, props={"directory": "/tmp/things", "files": [{"name": n} for n in names]}, cursor=[40, 50]) for names in (["a.csv"], ["a.obj", "c.stl", "d.txt"], ["b.ply"], ["a.vdb", "b.png", "c.txt"], ["b.png"], [])])
 check("add_group_input_node", [with_(FACE, item=i, cursor=[40, 50]) for i in ("One", "More", "Deep", "Two")] + [with_(FACE, item="More", props={"all_panel_contents": True}), with_(FACE, item="More", before=[["node.interface_item_new_panel_toggle", {}]]), with_(FACE, item="One", props={"only_selected_sockets": False}),
                                with_(FACE, item="More", before=[["node.interface_item_new_panel_toggle", {}]], props={"all_panel_contents": True})])
 ZONES = [with_(ROW, cursor=[40, 50]), with_(ROW, props={"offset": [80, 30]}), with_(ROW, props={"settings": [{"name": "label", "value": "'Loop'"}]})]
