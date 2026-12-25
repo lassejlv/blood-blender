@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/sequencer/intern/modifiers/: modifier.cc and .hh, MOD_brightness_contrast.cc,
+// MOD_color_balance.cc, MOD_curves.cc, MOD_hue_correct.cc, MOD_mask.cc, MOD_tonemap.cc and
+// MOD_white_balance.cc. The modifiers of sound are in sound_modifiers.blood.
+
+namespace sequencer
+
+@derive(Copy)
+priv enum Reading { Raw, Premul }
+
+/// A picture that says where a modifier works, and the way from the strip's picture to it.
+priv struct Veil { picture: Picture, m: pixels.comp.Mat3, direct: bool }
+
+/// How much of the modifier shows at a pixel.
+priv fn Veil.at(v: Veil, x: u64, y: u64) -> [f32; 4] {
+    let p = v.picture
+    if v.direct {
+        let i = (y * p.w + x) * 4
+        if p.is_float() { return float4(p.floats, i) }
+        let b = byte4(p.bytes, i)
+        return [b[0].to_f32() * (1.0 / 255.0), b[1].to_f32() * (1.0 / 255.0), b[2].to_f32() * (1.0 / 255.0), 1.0]
+    }
+    // Blender walks along a row in this order, which decides the last bit.
+    let m = v.m.m
+    let (fx, fy) = (x.to_f32(), y.to_f32() + 0.5)
+    let u = m[6] + fy * m[3] + 0.5 * m[0] + fx * m[0]
+    let t = m[7] + fy * m[4] + 0.5 * m[1] + fx * m[1]
+    if p.is_float() { return pixels.interp.bilinear_border_fl(p.floats, p.w, p.h, 4, u - 0.5, t - 0.5) }
+    let b = pixels.interp.bilinear_border_byte(p.bytes, p.w, p.h, u - 0.5, t - 0.5)
+    [b[0].to_f32() * (1.0 / 255.0), b[1].to_f32() * (1.0 / 255.0), b[2].to_f32() * (1.0 / 255.0), 1.0]
+}
+
+priv fn read4(p: Picture, i: u64, how: Reading) -> [f32; 4] {
+    if p.is_float() { return float4(p.floats, i) }
+    let b = byte4(p.bytes, i)
+    if how is .Premul { return premul(b) }
+    [b[0].to_f32() * (1.0 / 255.0), b[1].to_f32() * (1.0 / 255.0), b[2].to_f32() * (1.0 / 255.0), b[3].to_f32() * (1.0 / 255.0)]
+}
+
+priv fn write4(mut p: Picture, i: u64, how: Reading, c: [f32; 4]) {
+    if p.is_float() { set_float4(mut p.floats, i, c); return }
+    set_byte4(mut p.bytes, i, if how is .Premul { straight(c) } else { [to_byte(c[0]), to_byte(c[1]), to_byte(c[2]), to_byte(c[3])] })
+}
+
+/// apply_modifier_op: every pixel through `change`, as far as the mask lets it.
+priv fn each_pixel(mut p: Picture, veil: Option<Veil>, how: Reading, change: ([f32; 4]) -> [f32; 4]) {
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let i = (y * p.w + x) * 4
+            let from = read4(p, i, how)
+            let to = change(from)
+            to[3] = from[3]
+            if veil is .Some(v) {
+                let m = v.at(x, y)
+                for c in 0u64..3 { to[c] = from[c] * (1.0 - m[c]) + to[c] * m[c] }
+            }
+            write4(mut p, i, how, to)
+        }
+    }
+}
+
+const TINY: f32 = 1.17549435e-38
+const HUGE: f32 = 3.4028235e38
+
+priv fn three(v: math.Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+
+/// 1 / x, or x itself.
+priv fn turned(v: [f32; 3], turn: bool) -> [f32; 3] {
+    if !turn { return v }
+    [1.0 / std.f32.max(v[0], 1e-6), 1.0 / std.f32.max(v[1], 1e-6), 1.0 / std.f32.max(v[2], 1e-6)]
+}
+
+/// The three numbers of the color balance for each channel.
+@derive(Copy)
+priv struct Balance { slope: bool, a: [f32; 3], b: [f32; 3], c: [f32; 3], mul: f32 }
+
+priv fn Balance.of(m: ColorBalanceModifier) -> Balance {
+    let s = m.color_balance
+    if s.correction_method is .OffsetPowerSlope {
+        let off = three(s.offset)
+        for k in 0u64..3 { off[k] = if s.invert_offset { 1.0 - off[k] } else { off[k] - 1.0 } }
+        return Balance { slope: true, a: turned(three(s.slope), s.invert_slope), b: off, c: turned(three(s.power), !s.invert_power), mul: m.color_multiply }
+    }
+    let lift = three(s.lift)
+    for k in 0u64..3 {
+        let x = 2.0 - lift[k]
+        if s.invert_lift {
+            if x > 1.0 { x = (x - 1.0) * (x - 1.0) + 1.0 }
+            x = 2.0 - x
+        }
+        lift[k] = x
+    }
+    Balance { slope: false, a: lift, b: turned(three(s.gain), s.invert_gain), c: turned(three(s.gamma), !s.invert_gamma), mul: m.color_multiply }
+}
+
+priv fn Balance.at(b: Balance, k: u64, x: f32) -> f32 {
+    let y = if b.slope { x * b.a[k] + b.b[k] } else { ((x - 1.0) * b.a[k] + 1.0) * b.b[k] }
+    std.f32.clamp(std.f32.pow(std.f32.max(y, 0.0), b.c[k]) * b.mul, TINY, HUGE)
+}
+
+/// Bytes go through a table, as in Blender.
+const STEPS: u64 = 1024
+
+priv fn balance(mut p: Picture, veil: Option<Veil>, b: Balance) {
+    if p.is_float() {
+        each_pixel(mut p, veil, .Premul, { c => [b.at(0, c[0]), b.at(1, c[1]), b.at(2, c[2]), c[3]] })
+        return
+    }
+    let table: Vec<f32> = []
+    for k in 0u64..3 { for i in 0..STEPS { table.push(b.at(k, i.to_f32() * (1.0 / 1023.0))) } }
+    each_pixel(mut p, veil, .Premul, { c => [look(table, 0, c[0]), look(table, 1, c[1]), look(table, 2, c[2]), c[3]] })
+}
+
+priv fn look(table: [f32], k: u64, x: f32) -> f32 { table[k * STEPS + (x * 1023.0 + 0.5).to_u64()] }
+
+/// The simple tone curve.
+priv fn toned(x: f32, scale: f32, offset: f32, power: f32) -> f32 {
+    let v = x * scale
+    let d = v + offset
+    std.f32.pow(std.f32.max(v / (if d == 0.0 { 1.0 } else { d }), 0.0), power)
+}
+
+/// What the eye's receptors make of a channel. \`mean\` is the average light, \`all\` that of the channel.
+@derive(Copy)
+priv struct Receptor { f: f32, power: f32, ic: f32, ia: f32, mean: f32 }
+
+priv fn Receptor.at(r: Receptor, x: f32, light: f32, all: f32) -> f32 {
+    let local = x + r.ic * (light - x)
+    let global = all + r.ic * (r.mean - all)
+    x / std.f32.max(x + std.f32.pow(r.f * (local + r.ia * (global - local)), r.power), 1e-30)
+}
+
+/// tonemapmodifier_apply. It works in scene linear light.
+priv fn tone_map(mut p: Picture, veil: Option<Veil>, m: TonemapModifier) {
+    let float = p.is_float()
+    p.for_effects(true)
+    // Not divided by alpha first, as in Blender.
+    for i in 0..p.floats.len() { if i % 4 != 3 { p.floats[i] = shade_to_linear(p.floats[i]) } }
+    let count = (p.w * p.h).to_f64()
+    if count == 0.0 { return }
+    let (sum, logs) = (0.0f64, 0.0f64)
+    let color: [f64; 3] = [0.0; 3]
+    let (low, high) = (HUGE, 0.0 - HUGE)
+    let i: u64 = 0
+    while i < p.floats.len() {
+        let c = float4(p.floats, i)
+        let l = brightness(c)
+        sum += l.to_f64()
+        logs += std.f32.ln(std.f32.max(l, 0.0) + 1e-5).to_f64()
+        for k in 0u64..3 { color[k] = color[k] + c[k].to_f64() }
+        low = std.f32.min(low, l)
+        high = std.f32.max(high, l)
+        i += 4
+    }
+    let mean = (sum / count).to_f32()
+    let mean_color = [(color[0] / count).to_f32(), (color[1] / count).to_f32(), (color[2] / count).to_f32()]
+    let top = std.f64.ln(high.to_f64() + 1e-5).to_f32()
+    let bottom = std.f64.ln(low.to_f64() + 1e-5).to_f32()
+    let middle = (logs / count).to_f32()
+    let auto = if top > bottom { (top - middle) / (top - bottom) } else { 1.0 }
+    let e = std.f64.exp(middle.to_f64()).to_f32()
+    if m.tonemap_type is .RhSimple {
+        let al = if e == 0.0 { 0.0 } else { m.key / e }
+        let power = if m.gamma == 0.0 { 1.0 } else { 1.0 / m.gamma }
+        let off = m.offset
+        each_pixel(mut p, veil, .Premul, { c => [toned(c[0], al, off, power), toned(c[1], al, off, power), toned(c[2], al, off, power), c[3]] })
+    } else {
+        let f = std.f32.exp(0.0 - m.intensity)
+        let power = if m.contrast > 0.0 { m.contrast } else { 0.3 + 0.7 * std.f32.pow(auto, 1.4) }
+        let r = Receptor { f, power, ic: 1.0 - m.correction, ia: 1.0 - m.adaptation, mean }
+        each_pixel(mut p, veil, .Premul, { c => [r.at(c[0], brightness(c), mean_color[0]), r.at(c[1], brightness(c), mean_color[1]), r.at(c[2], brightness(c), mean_color[2]), c[3]] })
+    }
+    for i in 0..p.floats.len() { if i % 4 != 3 { p.floats[i] = shade_to_srgb(p.floats[i]) } }
+    if float { return }
+    let bytes = Picture.new(p.w, p.h, false)
+    for n in 0..p.w * p.h { set_byte4(mut bytes.bytes, n * 4, straight(float4(p.floats, n * 4))) }
+    p.bytes = bytes.bytes
+    p.floats = []
+}
+
+/// IMB_colormanagement_get_luminance, for Rec. 709.
+priv fn brightness(c: [f32; 4]) -> f32 { pixels.comp.LUMA[0] * c[0] + pixels.comp.LUMA[1] * c[1] + pixels.comp.LUMA[2] * c[2] }
+
+/// skip_modifier: a mask strip that is over does nothing any more.
+pub fn Stage.masked_out(s: Stage, k: u64, m: core.StripModifier, frame: f32) -> bool {
+    let .Some(i) = s.cuts[k].find(m.input_mask_strip) else { return false }
+    m.input_mask_type is .Strip && m.mask_time is .Relative && !s.cuts[k].covers(i, frame.to_i32())
+}
+
+/// modifier_apply_stack
+pub fn Stage.modified(mut s: Stage, k: u64, i: u64, x: core.Strip, frame: f32, move p: Picture, scale: f32) -> Picture {
+    let to = s.placement(x, p.w, p.h, s.w, s.h, scale)
+    for m in x.modifiers {
+        if !(if s.preview { m.show_preview } else { m.enable }) || s.masked_out(k, m, frame) { continue }
+        let veil: Option<Veil> = .None
+        if m.input_mask_type is .Strip && s.cuts[k].find(m.input_mask_strip) is .Some(other) && other != i {
+            let picture = s.strip(k, other, frame)
+            let direct = picture.w == p.w && picture.h == p.h && to.near(pixels.comp.Mat3.IDENTITY, 0.0)
+            veil = .Some(Veil { picture: move picture, m: to, direct })
+        }
+        p.for_effects(false)
+        match m.type {
+            .BrightContrast => {
+                let b = m.settings.open<BrightContrastModifier>() ?? BrightContrastModifier {}
+                let bright = b.bright / 100.0
+                let delta = b.contrast / 200.0
+                let mul = 1.0 - delta * 2.0
+                let add: f32 = 0.0
+                if b.contrast > 0.0 {
+                    mul = 1.0 / std.f32.max(mul, 1.1920929e-7)
+                    add = mul * (bright - delta)
+                } else {
+                    delta = 0.0 - delta
+                    mul = std.f32.max(1.0 - delta * 2.0, 0.0)
+                    add = mul * bright + delta
+                }
+                each_pixel(mut p, veil, .Raw, { c => [c[0] * mul + add, c[1] * mul + add, c[2] * mul + add, c[3]] })
+            }
+            .ColorBalance => balance(mut p, veil, Balance.of(m.settings.open<ColorBalanceModifier>() ?? ColorBalanceModifier {})),
+            .WhiteBalance => {
+                let w = m.settings.open<WhiteBalanceModifier>() ?? WhiteBalanceModifier {}
+                let by = three(w.white_value)
+                for n in 0u64..3 { by[n] = if by[n] != 0.0 { 1.0 / by[n] } else { HUGE } }
+                each_pixel(mut p, veil, .Premul, { c => [whiter(c[0], by[0]), whiter(c[1], by[1]), whiter(c[2], by[2]), c[3]] })
+            }
+            .Curves => {
+                let c = m.settings.open<CurvesModifier>() ?? CurvesModifier {}
+                let map = c.curve_mapping.mapping()
+                map.set_levels(pixels.curve.NO_BLACK, pixels.curve.NO_WHITE)
+                map.update()
+                let ready = map.premultiplied()
+                each_pixel(mut p, veil, .Premul, { v => std.simd.f32x4.to_array(ready.evaluate_premultiplied(std.simd.f32x4.from_array(v))) })
+            }
+            .HueCorrect => {
+                let c = m.settings.open<HueCorrectModifier>() ?? HueCorrectModifier {}
+                let map = c.curve_mapping.mapping()
+                map.wrap = true
+                map.update()
+                each_pixel(mut p, veil, .Raw, { v => hue_corrected(map, v) })
+            }
+            .Tonemap => tone_map(mut p, veil, m.settings.open<TonemapModifier>() ?? TonemapModifier {}),
+            .Mask => {
+                if veil is .Some(v) {
+                    for y in 0..p.h {
+                        for px in 0..p.w {
+                            let at = (y * p.w + px) * 4
+                            let q = v.at(px, y)
+                            let by = std.f32.min(q[0], std.f32.min(q[1], q[2]))
+                            if p.is_float() {
+                                for n in 0u64..4 { p.floats[at + n] = p.floats[at + n] * by }
+                            } else { p.bytes[at + 3] = (p.bytes[at + 3].to_f32() * by).to_u8() }
+                        }
+                    }
+                    p.opaque = false
+                }
+            }
+            _ => {}
+        }
+    }
+    p
+}
+
+priv fn whiter(v: f32, power: f32) -> f32 { 1.0 - std.f32.pow(std.f32.max(1.0 - v, 0.0), power) }
+
+priv fn hue_corrected(map: pixels.curve.Mapping, v: [f32; 4]) -> [f32; 4] {
+    let c = to_hsv(math.Vec3 { x: v[0], y: v[1], z: v[2] })
+    let h = c.x + map.evaluate_clipped(0, c.x) - 0.5
+    let s = c.y * (map.evaluate_clipped(1, h) * 2.0)
+    let b = c.z * (map.evaluate_clipped(2, h) * 2.0)
+    let out = to_rgb(math.Vec3 { x: h - h.floor(), y: std.f32.clamp(s, 0.0, 1.0), z: b })
+    [out.x, out.y, out.z, v[3]]
+}
