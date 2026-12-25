@@ -30,6 +30,13 @@ _spec.loader.exec_module(scenes)
 NO_STEP = ("ed.", "wm.open", "wm.save", "wm.read", "wm.revert")
 
 
+def clear_start():
+    """Takes out a material of Blender's start that nothing uses, so that no saved file has it."""
+    unused = bpy.data.materials.get("Dots Stroke")
+    if unused and not unused.users:
+        bpy.data.materials.remove(unused)
+
+
 def files(tmp, out):
     out["files"] = items.text(sorted(os.listdir(tmp)))
     return out
@@ -58,8 +65,7 @@ def session(case, w):
             scenes.build(items.read(case["scene"]), case.get("meshes", {}))
         else:
             bpy.ops.wm.read_factory_settings()
-            # Nothing uses it, so no other file has it either.
-            bpy.data.materials.remove(bpy.data.materials["Dots Stroke"])
+            clear_start()
         table = items.read(case["fields"])
         for name, props in case.get("set", {}).items():
             scenes.assign(scenes.block(name), props)
@@ -72,6 +78,7 @@ def session(case, w):
         step(case["feature"][3:], case.get("props", {}))
         for name, props in case.get("after", ()):
             step(name, props)
+        clear_start()
         out = files(tmp, scenes.state(w, table))
         return {"out": out, "changed": out != before}
     finally:
