@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the network of cuts of source/blender/editors/mesh/editmesh_knife.cc (Blender 5.3.1).
+//
+// The mesh stays as it is until the end. Until then the cuts are a network of their own beside it: knife vertices and
+// knife edges, which stand for those of the mesh and for the new ones. Blender walks that network in the order of memory
+// addresses, so the order of the elements a cut makes is its own; here it is the order in which they were met.
+namespace ui.view3d
+
+const NO: u32 = 0xffff_ffff
+const EPS: f32 = 0.00001
+const EPS_BIG: f32 = 0.0005
+
+@derive(Copy, Eq, std.Hash)
+pub struct KnifeFace { object: u32, f: bmesh.Face }
+const KnifeFace.NIL: KnifeFace = KnifeFace { object: NO, f: bmesh.Face.NIL }
+fn KnifeFace.is_nil(f: KnifeFace) -> bool { f.object == NO }
+
+pub struct KnifeVert {
+    v: bmesh.Vert, object: u32, edges: Vec<u32> = [], faces: Vec<KnifeFace> = [],
+    /// In the mesh, and in the world.
+    co: math.Vec3, at: math.Vec3,
+    cut: bool = false, invalid: bool = false, splitting: bool = false,
+}
+
+pub struct KnifeEdge {
+    v1: u32, v2: u32, e: bmesh.Edge, base: KnifeFace, faces: Vec<KnifeFace> = [],
+    cut: bool = false, invalid: bool = false, splits: i32 = 0,
+}
+
+/// Where the mouse is after snapping: on a vertex, on an edge, in a face, or beside the mesh.
+@derive(Copy)
+pub struct KnifePos { at: math.Vec3 = math.Vec3.ZERO, vert: u32 = NO, edge: u32 = NO, face: KnifeFace = KnifeFace.NIL, object: u32 = NO, mouse: math.Vec2 = math.Vec2.ZERO }
+fn KnifePos.is_space(p: KnifePos) -> bool { p.vert == NO && p.edge == NO && p.face.is_nil() }
+
+@derive(Copy)
+pub struct KnifeHit {
+    co: math.Vec3, at: math.Vec3, screen: math.Vec2, object: u32, vert: u32, edge: u32, face: KnifeFace,
+    /// Along the cut, and into the screen.
+    l: f32, m: f32,
+}
+
+@derive(Copy)
+struct KnifeTri { face: KnifeFace, corner: bmesh.Loop, co: [math.Vec3; 3], at: [math.Vec3; 3] }
+
+@derive(Copy)
+struct KnifeUndo { cuts: u32 = 0, splits: u32 = 0, pos: KnifePos }
+
+@derive(Copy, Eq, core.Rna, std.Default)
+pub enum KnifeAngle {
+    /// No angle snapping
+    @std.Default(default)
+    None,
+    /// Screen space angle snapping
+    Screen,
+    /// Angle snapping relative to the previous cut edge
+    Relative,
+}
+
+pub struct Knife {
+    objects: Vec<core.Ptr>, worlds: Vec<math.Mat4>, meshes: Vec<bmesh.BMesh>,
+    verts: Vec<KnifeVert> = [], edges: Vec<KnifeEdge> = [], hits: Vec<KnifeHit> = [],
+    of_vert: Map<(u32, bmesh.Vert), u32> = Map.new(), of_edge: Map<(u32, bmesh.Edge), u32> = Map.new(),
+    /// Which list of edges belongs to a face.
+    of_face: Map<KnifeFace, u64> = Map.new(), lists: Vec<Vec<u32>> = [],
+    tris: Vec<KnifeTri> = [], first_tri: Map<KnifeFace, u64> = Map.new(), tree: geom.BvhTree,
+    m: viewport.Matrices, prev: KnifePos = KnifePos {}, curr: KnifePos = KnifePos {}, init: KnifePos = KnifePos {},
+    undos: Vec<KnifeUndo> = [], split: Vec<(u32, u32)> = [],
+    center: math.Vec3 = math.Vec3.ZERO, extent: f32 = 0.0,
+    interactive: bool = true, only_select: bool = false, through: bool = false, select_result: bool = false,
+    dragging: bool = false, no_cuts: bool = true, drag_hold: bool = false, drag_undo: bool = false,
+    midpoints: bool = false, ignore_edges: bool = false, ignore_verts: bool = false,
+    angles: KnifeAngle = .None, step: f32 = 30.0, snapping: bool = false, angle: f32 = 0.0, snap_edge: u32 = 0, snap_edges: u32 = 0,
+    /// 1 to 3 for the axis a cut is held to, and whether that is the axis of the object.
+    axis: u32 = 0, axis_local: bool = false,
+    /// The middle of the view: how deep a cut lies that begins beside the meshes.
+    target: math.Vec3,
+}
+
+fn Knife.new(c: ops.Context, m: viewport.Matrices, target: math.Vec3, only_select: bool, through: bool, interactive: bool) -> Knife {
+    let objects = mesh_edit.edit_objects(c)
+    let k = Knife { worlds: [c.graph.matrix_world(o) for o in objects], meshes: [mesh_edit.begin(c, o) for o in objects], objects, tree: geom.bvhtree_new(0, 0.0, 8, 8), m, only_select, through, interactive, target }
+    k.select_result = mesh_edit.select_mode(c) != bmesh.SELECT_FACE
+    let low = math.Vec3.splat(std.f32.MAX)
+    let high = math.Vec3.splat(-std.f32.MAX)
+    for i in 0..k.meshes.len() {
+        for v in k.meshes[i].verts() { let p = k.worlds[i].transform_point3(v.co(k.meshes[i])); low = low.min(p); high = high.max(p) }
+        for f in k.meshes[i].faces() {
+            let bm = k.meshes[i]
+            if if only_select && through { !f.has(bm, bmesh.SELECT) } else { f.has(bm, bmesh.HIDDEN) } { continue }
+            let face = KnifeFace { object: i.to_u32(), f }
+            let (loops, tris) = f.calc_tessellation(bm, true)
+            if loops.len() == 4 && geom.is_quad_flip_v3_first_third_fast(loops[0].co(bm), loops[1].co(bm), loops[2].co(bm), loops[3].co(bm)) { tris = [[0, 1, 3], [1, 2, 3]] }
+            k.first_tri.insert(face, k.tris.len())
+            for t in tris {
+                let co = [loops[t[0].to_u64()].co(bm), loops[t[1].to_u64()].co(bm), loops[t[2].to_u64()].co(bm)]
+                k.tris.push(KnifeTri { face, corner: loops[t[0].to_u64()], co, at: [k.worlds[i].transform_point3(co[0]), k.worlds[i].transform_point3(co[1]), k.worlds[i].transform_point3(co[2])] })
+            }
+        }
+    }
+    k.extent = high.distance(low) / 2.0
+    k.center = low.add(high).scale(0.5)
+    k.tree = geom.bvhtree_new(k.tris.len(), 2.0 * 1.1920929e-7, 8, 8)
+    for i in 0..k.tris.len() { k.tree.insert(i.to_i32(), k.tris[i].at) }
+    k.tree.balance()
+    k
+}
+
+// The network.
+
+fn Knife.new_vert(mut k: Knife, object: u32, co: math.Vec3, at: math.Vec3) -> u32 {
+    k.verts.push(KnifeVert { v: bmesh.Vert.NIL, object, co, at })
+    k.verts.len().to_u32() - 1
+}
+
+fn Knife.vert_of(mut k: Knife, object: u32, v: bmesh.Vert) -> u32 {
+    if (try k.of_vert.get((object, v))).ok() is .Some(i) { return i }
+    let o = object.to_u64()
+    let co = v.co(k.meshes[o])
+    let i = k.new_vert(object, co, k.worlds[o].transform_point3(co))
+    k.verts[i.to_u64()].v = v
+    k.verts[i.to_u64()].faces = [KnifeFace { object, f } for f in v.faces(k.meshes[o])]
+    k.of_vert.insert((object, v), i)
+    i
+}
+
+fn Knife.join(mut k: Knife, edge: u32) {
+    let (a, b) = (k.edges[edge.to_u64()].v1.to_u64(), k.edges[edge.to_u64()].v2.to_u64())
+    k.verts[a].edges.push(edge)
+    k.verts[b].edges.push(edge)
+}
+
+fn Knife.edge_of(mut k: Knife, object: u32, e: bmesh.Edge) -> u32 {
+    if (try k.of_edge.get((object, e))).ok() is .Some(i) { return i }
+    let o = object.to_u64()
+    let faces = [KnifeFace { object, f } for f in e.faces(k.meshes[o])]
+    let (a, b) = (e.v1(k.meshes[o]), e.v2(k.meshes[o]))
+    let v1 = k.vert_of(object, a)
+    let v2 = k.vert_of(object, b)
+    let i = k.edges.len().to_u32()
+    k.edges.push(KnifeEdge { v1, v2, e, base: KnifeFace.NIL, faces })
+    k.join(i)
+    k.of_edge.insert((object, e), i)
+    i
+}
+
+/// Which list has the knife edges of a face.
+fn Knife.list_of(mut k: Knife, face: KnifeFace) -> u64 {
+    if (try k.of_face.get(face)).ok() is .Some(i) { return i }
+    let list: Vec<u32> = []
+    for e in face.f.edges(k.meshes[face.object.to_u64()]) { list.push(k.edge_of(face.object, e)) }
+    k.lists.push(list)
+    k.of_face.insert(face, k.lists.len() - 1)
+    k.lists.len() - 1
+}
+
+fn Knife.edge_append_face(mut k: Knife, edge: u32, face: KnifeFace) {
+    let i = k.list_of(face)
+    k.lists[i].push(edge)
+    k.edges[edge.to_u64()].faces.push(face)
+}
+
+fn Knife.common_face(k: Knife, a: u32, b: u32) -> KnifeFace {
+    for f in k.verts[a.to_u64()].faces { if k.verts[b.to_u64()].faces.contains(f) { return f } }
+    KnifeFace.NIL
+}
+
+/// Splits a knife edge at a point. The new edge has the first vertex of the old one. `knife_split_edge`
+fn Knife.split_edge(mut k: Knife, edge: u32, co: math.Vec3, at: math.Vec3) -> u32 {
+    let i = edge.to_u64()
+    let (v1, v2) = (k.edges[i].v1, k.edges[i].v2)
+    let object = k.verts[v1.to_u64()].object
+    let v = k.new_vert(object, co, at)
+    k.verts[v.to_u64()].cut = true
+    if !k.edges[i].e.is_nil() {
+        k.verts[v.to_u64()].faces = [KnifeFace { object, f } for f in k.edges[i].e.faces(k.meshes[object.to_u64()])]
+    } else {
+        let f = k.common_face(v1, v2)
+        if !f.is_nil() { k.verts[v.to_u64()].faces.push(f) }
+    }
+    let new = k.edges.len().to_u32()
+    k.edges.push(KnifeEdge { v1, v2: v, e: k.edges[i].e, base: k.edges[i].base, cut: k.edges[i].cut, splits: 1 })
+    k.verts[v1.to_u64()].edges.retain { x => x != edge }
+    k.edges[i].v1 = v
+    k.verts[v.to_u64()].splitting = true
+    k.verts[v.to_u64()].edges.push(edge)
+    for f in k.edges[i].faces.clone() { k.edge_append_face(new, f) }
+    k.join(new)
+    k.edges[i].splits += 1
+    let last = k.undos.len() - 1
+    k.undos[last].splits += 1
+    k.split.push((edge, new))
+    v
+}
+
+/// Whether a cut between two vertices runs inside a face. `knife_verts_edge_in_face`
+fn Knife.edge_in_face(k: Knife, a: u32, b: u32, face: KnifeFace) -> bool {
+    let bm = k.meshes[face.object.to_u64()]
+    let (p, q) = (k.verts[a.to_u64()].co, k.verts[b.to_u64()].co)
+    let (va, vb) = (k.verts[a.to_u64()].v, k.verts[b.to_u64()].v)
+    let la = if va.is_nil() { bmesh.Loop.NIL } else { face.f.vert_loop(bm, va) }
+    let lb = if vb.is_nil() { bmesh.Loop.NIL } else { face.f.vert_loop(bm, vb) }
+    if !la.is_nil() && !lb.is_nil() {
+        if la.is_adjacent(bm, lb) { return false }
+        return face.f.point_inside(bm, p.add(q).scale(0.5))
+    }
+    let a_in = la.is_nil() && face.f.point_inside(bm, p)
+    let b_in = lb.is_nil() && face.f.point_inside(bm, q)
+    (!la.is_nil() && b_in) || (!lb.is_nil() && a_in) || (a_in && b_in)
+}
+
+/// Whether a point is on the far side of the corner or the edge that was hit. `knife_add_single_cut__is_linehit_outside_face`
+fn Knife.is_outside(k: Knife, face: KnifeFace, h: KnifeHit, co: math.Vec3) -> bool {
+    let bm = k.meshes[face.object.to_u64()]
+    if h.vert != NO && !k.verts[h.vert.to_u64()].v.is_nil() {
+        let l = face.f.vert_loop(bm, k.verts[h.vert.to_u64()].v)
+        return !l.is_nil() && l.point_side_of_loop(bm, co) < 0.0
+    }
+    if h.edge != NO && !k.edges[h.edge.to_u64()].e.is_nil() {
+        let l = face.f.edge_loop(bm, k.edges[h.edge.to_u64()].e)
+        return !l.is_nil() && l.point_side_of_edge(bm, co) < 0.0
+    }
+    false
+}
+
+/// The vertex of a hit, made when there is none yet.
+fn Knife.vert_at(mut k: Knife, i: u64) -> u32 {
+    let h = k.hits[i]
+    if h.vert != NO { return h.vert }
+    let v = if h.edge != NO { k.split_edge(h.edge, h.co, h.at) } else {
+        let v = k.new_vert(h.object, h.co, h.at)
+        k.verts[v.to_u64()].cut = true
+        k.verts[v.to_u64()].faces.push(h.face)
+        v
+    }
+    k.hits[i].vert = v
+    v
+}
+
+/// `knife_add_single_cut`
+fn Knife.cut_between(mut k: Knife, i: u64, j: u64, face: KnifeFace) {
+    let (a, b) = (k.hits[i], k.hits[j])
+    if (a.vert != NO && a.vert == b.vert) || (a.edge != NO && a.edge == b.edge) { return }
+    if a.vert != NO && b.vert != NO {
+        let (va, vb) = (k.verts[a.vert.to_u64()].v, k.verts[b.vert.to_u64()].v)
+        if !va.is_nil() && !vb.is_nil() && a.object == b.object && !k.meshes[a.object.to_u64()].edge_exists(va, vb).is_nil() { return }
+    }
+    if k.is_outside(face, a, b.co) || k.is_outside(face, b, a.co) { return }
+    if a.vert != NO && a.edge == NO && b.vert != NO && b.edge == NO && !k.edge_in_face(a.vert, b.vert, face) { return }
+    let v1 = k.vert_at(i)
+    let v2 = k.vert_at(j)
+    let edge = k.edges.len().to_u32()
+    k.edges.push(KnifeEdge { v1, v2, e: bmesh.Edge.NIL, base: face, cut: true })
+    k.join(edge)
+    k.edge_append_face(edge, face)
+    let last = k.undos.len() - 1
+    k.undos[last].cuts += 1
+}
+
+fn KnifeHit.is_near(a: KnifeHit, b: KnifeHit) -> bool { (a.l - b.l).abs() <= EPS_BIG && (a.m - b.m).abs() <= EPS_BIG }
+
+/// Sorts the hits along the cut, and drops those of an edge right beside a hit of its vertex. `prepare_linehits_for_cut`
+fn Knife.sort_hits(mut k: Knife) {
+    k.hits.sort_by { a, b =>
+        if a.l != b.l { if a.l < b.l { .Less } else { .Greater } }
+        else if a.m != b.m { if a.m < b.m { .Less } else { .Greater } }
+        else { a.vert.cmp(b.vert) }
+    }
+    let n = k.hits.len()
+    for i in 0..n {
+        let h = k.hits[i]
+        if h.vert == NO { continue }
+        let j = i
+        while j > 0 {
+            j -= 1
+            if k.hits[j].edge == NO || !h.is_near(k.hits[j]) { break }
+            if h.edge == k.hits[j].edge { k.hits[j].l = -1.0 }
+        }
+        for j in i + 1..n {
+            let g = k.hits[j]
+            if !h.is_near(g) { break }
+            if (g.edge != NO && h.edge == g.edge) || h.vert == g.vert { k.hits[j].l = -1.0 }
+        }
+    }
+    k.hits.retain { h => h.l != -1.0 }
+}
+
+/// Makes the cuts the line from the last point to this one stands for. `knife_add_cut`
+fn Knife.add_cut(mut k: Knife) {
+    if !k.drag_undo { k.undos.push(KnifeUndo { pos: k.prev }); k.drag_undo = true }
+    k.sort_hits()
+    if k.hits.is_empty() { if !k.drag_hold { k.prev = k.curr }; return }
+    let order: Vec<KnifeFace> = []
+    let of: Map<KnifeFace, u64> = Map.new()
+    let hits: Vec<Vec<u64>> = []
+    for i in 0..k.hits.len() {
+        let h = k.hits[i]
+        let faces: Vec<KnifeFace> = []
+        if !h.face.is_nil() { faces.push(h.face) }
+        if h.vert != NO { faces.append_move(k.verts[h.vert.to_u64()].faces.clone()) }
+        if h.edge != NO { faces.append_move(k.edges[h.edge.to_u64()].faces.clone()) }
+        for f in faces {
+            let at = of.get(f) ?? { order.push(f); hits.push([]); of.insert(f, order.len() - 1); order.len() - 1 }
+            if !hits[at].contains(i) { hits[at].push(i) }
+        }
+    }
+    for i in 0..order.len() { for j in 1..hits[i].len() { k.cut_between(hits[i][j - 1], hits[i][j], order[i]) } }
+    let last = k.hits[k.hits.len() - 1]
+    k.prev = k.curr
+    if !k.prev.face.is_nil() { k.prev.vert = last.vert; k.prev.face = KnifeFace.NIL }
+    if k.drag_hold { k.prev.face = last.face; k.prev.vert = last.vert; k.prev.edge = last.edge; k.prev.at = last.at; k.prev.mouse = last.screen }
+    k.hits.clear()
+}
+
+/// Takes the last cut back. `knifetool_undo`
+fn Knife.undo(mut k: Knife) -> bool {
+    let .Some(undo) = (try k.undos.pop()).ok() else { return false }
+    for _ in 0..undo.splits {
+        let .Some((old, new)) = (try k.split.pop()).ok() else { break }
+        let (i, j) = (old.to_u64(), new.to_u64())
+        let v1 = k.edges[j].v1
+        k.edges[j].invalid = true
+        k.verts[k.edges[j].v2.to_u64()].invalid = true
+        k.edges[i].v1 = v1
+        k.edges[i].splits -= 1
+        // Blender leaves the vertex without this edge, so a cut from it after an undo misses the edge.
+        if !k.verts[v1.to_u64()].edges.contains(old) { k.verts[v1.to_u64()].edges.push(old) }
+        k.verts[v1.to_u64()].splitting = false
+        k.verts[k.edges[i].v2.to_u64()].splitting = false
+    }
+    for _ in 0..undo.cuts {
+        let i = k.edges.len()
+        while i > 0 { i -= 1; let e = k.edges[i]; if e.cut && !e.invalid && e.splits == 0 { break } }
+        k.edges[i].invalid = true
+        for v in [k.edges[i].v1.to_u64(), k.edges[i].v2.to_u64()] {
+            if k.verts[v].invalid || k.verts[v].splitting { continue }
+            k.verts[v].invalid = !k.verts[v].edges.any { e => k.edges[e.to_u64()].cut && !k.edges[e.to_u64()].invalid }
+        }
+    }
+    k.prev = undo.pos
+    true
+}
+
+// Into the mesh.
+
+/// `knife_make_face_cuts`
+fn Knife.cut_face(mut k: Knife, face: bmesh.Face, object: u64, list: [u32]) {
+    let net: Vec<bmesh.Edge> = []
+    let made: Vec<u32> = []
+    let seen: Set<bmesh.Edge> = Set.new()
+    for n in list {
+        let i = n.to_u64()
+        if k.edges[i].invalid { continue }
+        let (a, b) = (k.edges[i].v1.to_u64(), k.edges[i].v2.to_u64())
+        if k.edges[i].e.is_nil() && !k.verts[a].v.is_nil() && !k.verts[b].v.is_nil() { k.edges[i].e = k.meshes[object].edge_exists(k.verts[a].v, k.verts[b].v) }
+        let new = k.edges[i].e.is_nil()
+        if !new { if k.edges[i].e.in_face(k.meshes[object], face) { continue } }
+        else {
+            for v in [a, b] { if k.verts[v].v.is_nil() { k.verts[v].v = k.meshes[object].vert_create(k.verts[v].co, bmesh.Vert.NIL) } }
+            k.edges[i].e = k.meshes[object].edge_create(k.verts[a].v, k.verts[b].v, bmesh.Edge.NIL)
+            if k.select_result || face.has(k.meshes[object], bmesh.SELECT) { k.meshes[object].edge_select_set(k.edges[i].e, true) }
+        }
+        if seen.insert(k.edges[i].e) { net.push(k.edges[i].e); if new { made.push(n) } }
+    }
+    if net.is_empty() { return }
+    if k.meshes[object].edgenet_connect_islands(face, net, true) is .Some(all) {
+        if face.has(k.meshes[object], bmesh.SELECT) { for i in net.len()..all.len() { k.meshes[object].edge_select_set(all[i], true) } }
+        net = all
+    }
+    let _ = k.meshes[object].face_split_edgenet(face, net)
+    for n in made {
+        let e = k.edges[n.to_u64()].e
+        if e.is_wire(k.meshes[object]) { k.meshes[object].edge_kill(e); k.edges[n.to_u64()].e = bmesh.Edge.NIL }
+    }
+}
+
+/// Makes real vertices, edges and faces of the network. `knife_make_cuts`
+fn Knife.make_cuts(mut k: Knife, object: u64) {
+    let faces: Vec<bmesh.Face> = []
+    let of_face: Map<bmesh.Face, u64> = Map.new()
+    let nets: Vec<Vec<u32>> = []
+    for i in 0..k.edges.len() {
+        if k.edges[i].invalid || k.verts[k.edges[i].v1.to_u64()].object.to_u64() != object { continue }
+        let (e, base) = (k.edges[i].e, k.edges[i].base)
+        if k.select_result && !e.is_nil() && k.edges[i].cut { k.meshes[object].edge_select_set(e, true) }
+        if base.is_nil() || !e.is_nil() { continue }
+        let at = of_face.get(base.f) ?? { faces.push(base.f); nets.push([]); of_face.insert(base.f, faces.len() - 1); faces.len() - 1 }
+        nets[at].push(i.to_u32())
+    }
+    let edges: Vec<bmesh.Edge> = []
+    let of_edge: Map<bmesh.Edge, u64> = Map.new()
+    let points: Vec<Vec<u32>> = []
+    for i in 0..k.verts.len() {
+        if !k.verts[i].v.is_nil() || k.verts[i].invalid || k.verts[i].object.to_u64() != object { continue }
+        for n in k.verts[i].edges {
+            let e = k.edges[n.to_u64()].e
+            if e.is_nil() { continue }
+            let at = of_edge.get(e) ?? { edges.push(e); points.push([]); of_edge.insert(e, edges.len() - 1); edges.len() - 1 }
+            if !points[at].contains(i.to_u32()) { points[at].push(i.to_u32()) }
+        }
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let from = e.v1(k.meshes[object]).co(k.meshes[object])
+        let list = std.mem.take(mut points[i])
+        list.sort_by { a, b =>
+            let (x, y) = (geom.dist_sq3(from, k.verts[a.to_u64()].co), geom.dist_sq3(from, k.verts[b.to_u64()].co))
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        for v in list {
+            let (a, b) = (e.v1(k.meshes[object]), e.v2(k.meshes[object]))
+            let fac = geom.line_point_factor_v3(k.verts[v.to_u64()].co, a.co(k.meshes[object]), b.co(k.meshes[object]))
+            k.verts[v.to_u64()].v = k.meshes[object].edge_split(e, a, fac).0
+        }
+    }
+    if k.only_select { k.meshes[object].deselect_all() }
+    for i in 0..faces.len() { k.cut_face(faces[i], object, nets[i]) }
+}
+
+/// Cuts, and writes the meshes back. False when there was nothing to cut.
+fn Knife.finish(mut k: Knife, mut c: ops.Context) -> bool {
+    if !k.edges.any({ e => e.cut && !e.invalid }) { return false }
+    for i in 0..k.meshes.len() { k.make_cuts(i) }
+    for i in 0..k.meshes.len() {
+        k.meshes[i].select_mode_flush()
+        let _ = mesh_edit.finish(mut c, k.objects[i], mut k.meshes[i])
+    }
+    true
+}

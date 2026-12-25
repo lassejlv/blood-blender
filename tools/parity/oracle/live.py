@@ -11,6 +11,8 @@ The `live` driver. A case holds, for both sides:
              ["key", "G"]                     a key, with modifiers after it. Digits and signs are named as Blender names them
              ["wheel", 1]                     one step away from the user, or -1 towards them
              ["tool", "builtin.bevel"]        another tool from here on
+             ["run", "mesh.split", {}]        an operator, as a menu starts it. Without arguments of its own it gets `props`
+             ["select", "Circle"]             an object that is selected too, whatever the mode
              ["drag", "DEFAULT"]              the Drag setting: the tool itself, or FALLBACK for the selection
     view     also compare where the view looks from
     props    {"VIEW_3D": "EDIT_MESH"} says which mode of a tool the case is for, and it has to be in that mode
@@ -49,6 +51,8 @@ def live(case, w):
                           ("corner_verts", "i32"), ("corner_edges", "i32")):
             if key in item:
                 item[key] = w.array(item[key], kind)
+        for attribute in item.get("attributes", {}).values():
+            attribute["data"] = w.array(attribute["data"], "u8")
     return answer
 
 
@@ -70,7 +74,8 @@ def scene(c):
             "face_offsets": [p.loop_start for p in me.polygons] + [len(me.loops)], "corner_verts": [x.vertex_index for x in me.loops],
             "corner_edges": [x.edge_index for x in me.loops], "attributes": {}}
         if ob.mode == "EDIT":
-            flags += [int(x.select) for many in (me.vertices, me.edges, me.polygons) for x in many]
+            for name, domain, many in ((".select_vert", "point", me.vertices), (".select_edge", "edge", me.edges), (".select_poly", "face", me.polygons)):
+                out["mesh " + ob.name]["attributes"][name] = {"domain": domain, "size": 1, "data": [int(x.select) for x in many]}
     out["names"] = {"kind": "text", "text": names}
     out["flags"] = {"kind": "values", "size": 1, "values": flags}
     out["matrices"] = {"kind": "transforms", "matrices": matrices}
@@ -161,6 +166,12 @@ def steps(case):
         elif what == "tool":
             with c.temp_override(**here):
                 bpy.ops.wm.tool_set_by_id(name=rest[0], space_type="VIEW_3D")
+        elif what == "select":
+            c.view_layer.objects[rest[0]].select_set(True)
+        elif what == "run":
+            module, name = rest[0].split(".")
+            with c.temp_override(**here):
+                getattr(getattr(bpy.ops, module), name)("INVOKE_DEFAULT", **(rest[1] if len(rest) > 1 else case.get("props") or {}))
         elif what == "drag":
             c.tool_settings.workspace_tool_type = rest[0]
         elif what == "wheel":
