@@ -40,7 +40,8 @@ def subclasses(c):
 def node_types():
     names = sorted({c.bl_rna.identifier for c in subclasses(bpy.types.Node)} | {
         n for n in dir(bpy.types) if re.match("(ShaderNode|GeometryNode|FunctionNode|CompositorNode|TextureNode|Node)[A-Z]", n)})
-    return [n for n in names if not re.search("Tree|Socket|Internal|Link|Instance|Custom|Interface|PanelState|Inputs|Outputs|Items?$|Enum", n)]
+    # Those that no tree takes, as the types others are made from, drop out when they are tried.
+    return [n for n in names if isinstance(getattr(bpy.types, n), type) and issubclass(getattr(bpy.types, n), bpy.types.Node) and "Internal" not in n]
 
 
 def trees():
