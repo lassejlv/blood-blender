@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/paint_image_proj.cc: what a stroke needs to know about the
+// mesh, and the seams of its UV map, where paint is carried past the edge of an island.
+namespace paint
+
+/// One image that a stroke paints on. The stroke works on a copy, and `sync` hands the squares it
+/// changed to the document.
+struct Canvas {
+    image: core.Ptr,
+    w: u64, h: u64,
+    is_float: bool,
+    srgb: bool,
+    bytes: Vec<u8> = [], floats: Vec<f32> = [],
+    /// As it was when the stroke began.
+    old_bytes: Vec<u8> = [], old_floats: Vec<f32> = [],
+    /// The most paint each pixel has got in this stroke.
+    accum: Vec<u16> = [],
+    /// Squares that changed since the last `sync`.
+    marked: Vec<bool> = [], dirty: Vec<u32> = [],
+    /// The paint in the color space of the image.
+    color: [f32; 3] = [0.0; 3],
+}
+
+pub fn Canvas.of(id: core.Ptr, im: core.Image) -> Canvas {
+    Canvas {
+        image: id, w: im.width.to_u64(), h: im.height.to_u64(), is_float: !im.floats.is_empty(), srgb: im.colorspace_settings.name is "sRGB" | "",
+        bytes: im.bytes.clone(), floats: im.floats.clone(), old_bytes: im.bytes.clone(), old_floats: im.floats.clone(),
+        marked: Vec.filled(im.tiles_num(), false),
+    }
+}
+
+@inline
+fn byte4(b: [u8], i: u64) -> [u8; 4] { [b[i], b[i + 1], b[i + 2], b[i + 3]] }
+@inline
+fn float4(b: [f32], i: u64) -> [f32; 4] { [b[i], b[i + 1], b[i + 2], b[i + 3]] }
+
+pub fn Canvas.mark(mut c: Canvas, x: u64, y: u64) {
+    let i = y / core.TILE_SIZE * ((c.w + core.TILE_SIZE - 1) / core.TILE_SIZE) + x / core.TILE_SIZE
+    if !c.marked[i] { c.marked[i] = true; c.dirty.push(i.to_u32()) }
+}
+
+@inline
+pub fn Canvas.put_bytes(mut c: Canvas, i: u64, v: [u8; 4]) { for k in 0..4 { c.bytes[i + k] = v[k] } }
+@inline
+pub fn Canvas.put_floats(mut c: Canvas, i: u64, v: [f32; 4]) { for k in 0..4 { c.floats[i + k] = v[k] } }
+
+/// Brings what changed into the document, where undo keeps the squares as they were.
+pub fn Canvas.sync(mut c: Canvas, mut d: core.Doc) -> bool {
+    let changed = !c.dirty.is_empty()
+    let across = (c.w + core.TILE_SIZE - 1) / core.TILE_SIZE
+    for t in c.dirty {
+        c.marked[t.to_u64()] = false
+        let im = d.main.images.edit_part(c.image, .Tile(t))
+        let x0 = t.to_u64() % across * core.TILE_SIZE
+        let y0 = t.to_u64() / across * core.TILE_SIZE
+        let x1 = std.num.min(x0 + core.TILE_SIZE, c.w)
+        for y in y0..std.num.min(y0 + core.TILE_SIZE, c.h) {
+            for k in (y * c.w + x0) * 4..(y * c.w + x1) * 4 {
+                if c.is_float { im[0].floats[k] = c.floats[k] } else { im[0].bytes[k] = c.bytes[k] }
+            }
+        }
+    }
+    c.dirty.clear()
+    changed
+}
+
+/// LoopSeamData, for the edge from this corner to the next one of its triangle.
+@derive(Copy)
+struct Seam {
+    ready: bool = false,
+    /// The outer corners of the strip along the edge, in UV and in pixels.
+    uv: [math.Vec2; 2] = [math.Vec2.ZERO; 2],
+    px: [math.Vec2; 2] = [math.Vec2.ZERO; 2],
+    corner_sq: [f32; 2] = [0.0; 2],
+}
+
+@derive(Copy)
+struct VertSeam { corner: u32, angle: f32, clockwise: bool, uv: math.Vec2 }
+
+struct Skin {
+    positions: Vec<math.Vec3>,
+    corner_verts: Vec<u32>,
+    face_offsets: Vec<u32>,
+    tris: Vec<[u32; 3]>,
+    tri_faces: Vec<u32>,
+    vert_normals: Vec<math.Vec3>,
+    corner_normals: Vec<math.Vec3>,
+    /// By corner: the UV map that is painted through, cloned from, and that places the stencil.
+    uv: Vec<math.Vec2> = [], clone_uv: Vec<math.Vec2> = [], stencil_uv: Vec<math.Vec2> = [],
+    /// By triangle: which canvas it is on, and which image it is cloned from. -1 for none.
+    canvas: Vec<i32> = [], clone: Vec<i32> = [],
+    /// Hidden or not selected.
+    skip: Vec<bool> = [],
+    cavities: Vec<f32> = [],
+    vert_tris: Vec<Vec<u32>> = [],
+    seam_flags: Vec<u32> = [],
+    /// Which way around the triangle goes in UV space, once it was needed.
+    winding: Vec<Option<bool>> = [],
+    seams: Vec<Seam> = [],
+    vert_seams: Vec<Vec<VertSeam>> = [],
+}
+
+const SEAM: u32 = 1
+const NO_SEAM: u32 = 1 << 4
+const SEAM_INIT: u32 = 1 << 8
+const DEGENERATE: u32 = 1 << 12
+/// The flag of edge `i`.
+fn bit(flag: u32, i: u64) -> u32 { flag << i.to_u32() }
+
+pub fn Skin.corner_uv(s: Skin, corner: u32) -> math.Vec2 { s.uv[corner.to_u64()] }
+pub fn Skin.vert(s: Skin, corner: u32) -> u64 { s.corner_verts[corner.to_u64()].to_u64() }
+pub fn Skin.tri_uv(s: Skin, uv: [math.Vec2], t: u64) -> [math.Vec2; 3] {
+    let tri = s.tris[t]
+    [uv[tri[0].to_u64()], uv[tri[1].to_u64()], uv[tri[2].to_u64()]]
+}
+
+/// proj_paint_state_seam_bleed_init and project_paint_bleed_add_face_user
+pub fn Skin.init_seams(mut s: Skin) {
+    s.vert_tris = Vec.filled(s.positions.len(), [])
+    s.vert_seams = Vec.filled(s.positions.len(), [])
+    s.seam_flags = Vec.filled(s.tris.len(), 0)
+    s.winding = Vec.filled(s.tris.len(), .None)
+    s.seams = Vec.filled(s.corner_verts.len(), Seam {})
+    for t in 0..s.tris.len() {
+        let q = s.tri_uv(s.uv, t)
+        if area_tri(q[0], q[1], q[2]) > 0.0 {
+            for c in s.tris[t] { s.vert_tris[s.vert(c)].push(t.to_u32()) }
+        } else { s.seam_flags[t] = DEGENERATE }
+    }
+}
+
+/// proj_paint_state_cavity_init: how deep in a crease each vertex is, a half on a flat surface.
+fn cavities(m: core.Mesh, normals: [math.Vec3]) -> Vec<f32> {
+    let sums: Vec<math.Vec3> = Vec.filled(m.positions.len(), math.Vec3.ZERO)
+    let count: Vec<u32> = Vec.filled(m.positions.len(), 0)
+    for e in m.edges {
+        let (a, b) = (e[0].to_u64(), e[1].to_u64())
+        let dir = geom.normalize3(geom.sub3(m.positions[a], m.positions[b]))
+        sums[b] = geom.add3(sums[b], dir)
+        sums[a] = geom.sub3(sums[a], dir)
+        count[a] += 1
+        count[b] += 1
+    }
+    let out: Vec<f32> = []
+    for v in 0..sums.len() {
+        if count[v] == 0 { out.push(0.0); continue }
+        let x = 10.0 * geom.dot3(normals[v], geom.mul3(sums[v], 1.0 / count[v].to_f32()))
+        out.push((if x <= -1.0 { 3.14159265359 } else if x >= 1.0 { 0.0 } else { x.acos() }) * 0.318309886184)
+    }
+    out
+}
+
+/// cmp_uv: whether two places are the same, in any tile.
+priv fn same_uv(a: math.Vec2, b: math.Vec2) -> bool {
+    geom.fabs(tile_part(a.x) - tile_part(b.x)) < GEOM_TOLERANCE && geom.fabs(tile_part(a.y) - tile_part(b.y)) < GEOM_TOLERANCE
+}
+priv fn tile_part(x: f32) -> f32 {
+    let r = x - x.trunc()
+    if r < 0.0 { r + 1.0 } else { r }
+}
+
+pub fn Skin.clockwise(mut s: Skin, t: u64) -> bool {
+    if s.winding[t] is .Some(w) { return w }
+    let q = s.tri_uv(s.uv, t)
+    let w = cross_tri(q[0], q[1], q[2]) > 0.0
+    s.winding[t] = .Some(w)
+    w
+}
+
+/// check_seam: whether the edge between two corners of a triangle is a seam, and the triangle on
+/// its other side with the edge as it counts there.
+pub fn Skin.is_seam(mut s: Skin, t: u64, i1: u64, i2: u64) -> (bool, Option<(u64, u64)>) {
+    let tri = s.tris[t]
+    let (v1, v2) = (s.vert(tri[i1]), s.vert(tri[i2]))
+    let n = s.vert_tris[v1].len()
+    for k in 0..n {
+        let other = s.vert_tris[v1][n - 1 - k].to_u64()
+        if other == t { continue }
+        let o = s.tris[other]
+        let j1: u64 = 0
+        let j2: u64 = 3
+        for j in 0..3 {
+            if s.vert(o[2 - j]) == v1 { j1 = 2 - j }
+            if s.vert(o[2 - j]) == v2 { j2 = 2 - j }
+        }
+        if j2 == 3 { continue }
+        let there = if j1 < j2 && j2 - j1 == 1 { j1 } else { j2 }
+        let turn = s.clockwise(other)
+        let same = s.canvas_of(t) == s.canvas_of(other) && same_uv(s.corner_uv(tri[i1]), s.corner_uv(o[j1])) && same_uv(s.corner_uv(tri[i2]), s.corner_uv(o[j2]))
+        // Two faces that go around differently lie on the same side of the edge.
+        return (!same || turn != s.clockwise(t), .Some((other, there)))
+    }
+    (true, .None)
+}
+pub fn Skin.canvas_of(s: Skin, t: u64) -> i32 { s.canvas[t] }
+
+/// insert_seam_vert_array
+pub fn Skin.add_seam(mut s: Skin, t: u64, i: u64, w: f32, h: f32) {
+    let tri = s.tris[t]
+    let j = (i + 1) % 3
+    let (a, b) = (s.corner_uv(tri[i]), s.corner_uv(tri[j]))
+    let pi: f32 = 3.14159265358979
+    let first = VertSeam { corner: tri[i], angle: ((b.y - a.y) * h).atan2((b.x - a.x) * w), clockwise: s.clockwise(t), uv: a }
+    let second = VertSeam { angle: first.angle + (if first.angle > 0.0 { -pi } else { pi }), clockwise: !first.clockwise, uv: b, ..first }
+    s.insert_seam(s.vert(tri[i]), first)
+    s.insert_seam(s.vert(tri[j]), second)
+}
+pub fn Skin.insert_seam(mut s: Skin, v: u64, x: VertSeam) {
+    let at: u64 = 0
+    while at < s.vert_seams[v].len() && s.vert_seams[v][at].angle < x.angle { at += 1 }
+    s.vert_seams[v].push(x)
+    let k = s.vert_seams[v].len() - 1
+    while k > at { s.vert_seams[v][k] = s.vert_seams[v][k - 1]; k -= 1 }
+    s.vert_seams[v][at] = x
+}
+
+/// project_face_seams_init. With `only`, just the edges at that vertex.
+pub fn Skin.find_seams(mut s: Skin, t: u64, only: Option<u64>, w: f32, h: f32) {
+    let tri = s.tris[t]
+    for k in 0..3 {
+        let i: u64 = 2 - k
+        let j = (i + 1) % 3
+        if only is .Some(v) && s.vert(tri[i]) != v && s.vert(tri[j]) != v { continue }
+        if s.seam_flags[t] & bit(SEAM | NO_SEAM, i) != 0 { continue }
+        let (seam, other) = s.is_seam(t, i, j)
+        s.seam_flags[t] |= bit(if seam { SEAM } else { NO_SEAM | SEAM_INIT }, i)
+        if seam { s.add_seam(t, i, w, h) }
+        let .Some((o, there)) = other else { continue }
+        if !seam { s.seam_flags[o] |= bit(NO_SEAM | SEAM_INIT, there) }
+        else if s.seam_flags[o] & bit(SEAM, there) == 0 {
+            s.seam_flags[o] |= bit(SEAM, there)
+            s.add_seam(o, there, w, h)
+        }
+    }
+    if only is .Some(_) { return }
+    let checked: [bool; 3] = [false; 3]
+    for k in 0..3 {
+        let i: u64 = 2 - k
+        if s.seam_flags[t] & bit(SEAM_INIT, i) != 0 { continue }
+        for c in [i, (i + 1) % 3] {
+            if checked[c] { continue }
+            checked[c] = true
+            let v = s.vert(tri[c])
+            let n = s.vert_tris[v].len()
+            for m in 0..n { s.find_seams(s.vert_tris[v][n - 1 - m].to_u64(), .Some(v), w, h) }
+        }
+        s.seam_flags[t] |= bit(SEAM_INIT, i)
+    }
+}
+
+/// find_adjacent_seam: the seam itself, and the one across the gap that it borders on.
+pub fn Skin.seam_pair(s: Skin, corner: u32, v: u64) -> (VertSeam, VertSeam) {
+    let list = s.vert_seams[v].view_of()
+    let n = list.len()
+    let at = list.find_index({ x => x.corner == corner }) ?? 0
+    let seam = list[at]
+    for k in 1..n {
+        let i = if seam.clockwise { (at + n - k) % n } else { (at + k) % n }
+        if list[i].clockwise != seam.clockwise && same_uv(list[i].uv, seam.uv) { return (seam, list[i]) }
+    }
+    (seam, seam)
+}
+
+/// compute_seam_normal
+priv fn seam_normal(seam: VertSeam, other: VertSeam) -> (f32, math.Vec2) {
+    let tau: f32 = 6.28318530717958
+    let (from, to) = if seam.clockwise { (other.angle, seam.angle) } else { (seam.angle, other.angle) }
+    let half = to - from
+    if half < 0.0 { half += tau }
+    half *= 0.5
+    let angle = half + from
+    if angle.to_f64() > 3.14159265358979323846 { angle -= tau }
+    (half, math.Vec2 { x: angle.cos(), y: angle.sin() })
+}
+
+/// uv_image_outset: how far the strip along each seam of a triangle reaches. Scaling the triangle
+/// would not do, because the strip has to be equally wide everywhere.
+pub fn Skin.outset(mut s: Skin, t: u64, uv: [math.Vec2; 3], px: [math.Vec2; 3], bleed: f32, w: f32, h: f32) {
+    let tri = s.tris[t]
+    for i in 0..3 {
+        if s.seam_flags[t] & bit(SEAM, i) == 0 || s.seams[tri[i].to_u64()].ready { continue }
+        let j = (i + 1) % 3
+        let seam = Seam { ready: true }
+        let sum: f32 = 0.0
+        for k in 0..2 {
+            let c = if k == 0 { i } else { j }
+            let (own, other) = s.seam_pair(tri[i], s.vert(tri[c]))
+            let (angle, normal) = seam_normal(own, other)
+            sum += angle
+            let turn = (angle.to_f64() - 1.57079632679489661923).to_f32()
+            if turn > 0.0 { let d = bleed * turn.tan(); seam.corner_sq[k] = d * d }
+            let long = turn.cos()
+            long = geom.fmin(if long < FLT_EPSILON { FLT_MAX } else { 1.0 / long }, 10.0)
+            seam.px[k] = geom.add2(px[c], geom.mul2(normal, bleed * long))
+            seam.uv[k] = math.Vec2 { x: seam.px[k].x * (1.0 / w), y: seam.px[k].y * (1.0 / h) }
+        }
+        // The sides of the strip can cross each other.
+        if sum.to_f64() < 3.14159265358979323846 && segments_cross(uv[i], seam.uv[0], uv[j], seam.uv[1])
+            && crossing(uv[i], seam.uv[0], uv[j], seam.uv[1]) is .Some(at) { seam.uv = [at, at] }
+        s.seams[tri[i].to_u64()] = seam
+    }
+}

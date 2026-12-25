@@ -65,6 +65,7 @@ Put a `parity.json` in your own package. Nothing shared has to be edited.
 | `texture` | `props`, `at` | `values`: r, g, b, intensity |
 | `import` | `file`, `props` | `mesh NAME` and `matrix NAME` |
 | `export` | `mesh`, `props`, `extension`, `binary`, `skip_lines` | `file`, as text or bytes |
+| `live` | `before`, `tool`, `axis`, `events`: what a person does with the mouse and the keyboard; see the top of [live.py](oracle/live.py). `app/live.blood` does the same in our window | the scene afterwards: `names`, `flags`, `matrices`, `cursor`, `mesh NAME`; `view` and `brush` where they matter |
 | `./oracle.py:name` | what you like | what your function returns |
 
 In `objects`, `{"target": {"mesh": .., "curve": .., "matrix": [16 numbers, row by row], "props": {}}}` makes another object, and `"@target"` in `props` points at it. An operator of an add-on that ships switched off also needs `"addon": "rigify"`. `attributes` limits which attributes are compared. An input of a geometry node can be another node: `{"node": "GeometryNodeMeshToSDFGrid", "inputs": {"Mesh": "fixture:suzanne"}, "props": {}, "output": "SDF Grid"}`. That is how grids, lists and fields get in. A grid comes back as `NAME grid out`, with the box of its active voxels and its transform. A list comes back as `NAME length` and its first eight items (`"items"` for more), text up to 64 letters (`"letters"`), instances as `NAME instances` with one result for each thing they repeat, and grease pencil as `NAME layer ..`. Matrices are row by row everywhere.
