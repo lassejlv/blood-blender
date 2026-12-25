@@ -8,6 +8,7 @@ import tempfile
 import types
 
 from . import schema
+from .native import one, takes
 
 
 class Info(tuple):
@@ -88,11 +89,14 @@ _timers = {}
 timers = types.ModuleType("bpy.app.timers")
 
 
-def register(function, *, first_interval=0, persistent=False):
+@takes("register", "function", "first_interval persistent")
+def register(function, first_interval=0, persistent=False):
     """Add a new function that will be called after the specified amount of seconds."""
     from time import monotonic
     if not callable(function):
         raise TypeError("function is not callable")
+    if not isinstance(first_interval, (int, float)):
+        raise TypeError("must be real number, not %s" % type(first_interval).__name__)
     t = _Timer()
     t.function, t.at, t.persistent = function, monotonic() + first_interval, persistent
     _timers[id(function) if not hasattr(function, "__self__") else hash(function)] = t
@@ -102,12 +106,14 @@ def _timer_key(function):
     return id(function) if not hasattr(function, "__self__") else hash(function)
 
 
+@one("bpy.app.timers.unregister")
 def unregister(function, /):
     """Unregister timer."""
     if _timers.pop(_timer_key(function), None) is None:
-        raise ValueError("Error: function is not registered")
+        raise ValueError("function is not registered")
 
 
+@one("bpy.app.timers.is_registered")
 def is_registered(function, /):
     """Check if this function is registered as a timer."""
     return _timer_key(function) in _timers
@@ -149,21 +155,35 @@ class Icon:
     __module__ = "bpy_types"
 
 
+@takes("new_triangles", "range coords colors", types={"coords": "bytes", "colors": "bytes"})
 def new_triangles(range, coords, colors):
-    if not isinstance(coords, bytes) or not isinstance(colors, bytes):
-        raise TypeError("new_triangles() argument %d must be bytes, not %s" % (3 if not isinstance(coords, bytes) else 4, type(coords if not isinstance(coords, bytes) else colors).__name__))
-    if len(coords) // 6 * 6 != len(coords) or len(coords) // 6 * 12 != len(colors):
-        raise ValueError("coords/colors size mismatch")
-    if not all(0 <= x <= 255 for x in range):
-        raise ValueError("expected a tuple of 2 ints 0-255")
+    """Create a new icon from triangle geometry."""
+    if not isinstance(range, (tuple, list)):
+        raise TypeError("new_triangles() argument 1 must be 2-item sequence, not %s" % type(range).__name__)
+    if len(range) != 2:
+        raise TypeError("new_triangles() argument 1 must be sequence of length 2, not %d" % len(range))
+    if len(coords) % 6:
+        raise ValueError("coords must be multiple of 6")
+    if len(colors) != 2 * len(coords):
+        raise ValueError("colors must be twice size of coords")
     return _new_icon()
 
 
+@takes("new_triangles_from_file", "filepath")
 def new_triangles_from_file(filepath):
-    with open(filepath, "rb") as f:
-        head = f.read(8)
-    if head[:3] != b"VCO":
-        raise RuntimeError("Unable to load from file")
+    """Create a new icon from triangle geometry."""
+    try:
+        path = os.fspath(filepath)
+    except TypeError:
+        raise TypeError("bad argument type for built-in operation") from None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        data = b""
+    # A head of eight bytes, then six for the corners and twelve for the colors of each triangle.
+    if len(data) < 8 or data[:4] != b"VCO\0" or (len(data) - 8) % 18:
+        raise ValueError("Unable to load from file")
     return _new_icon()
 
 
@@ -173,7 +193,11 @@ def _new_icon():
     return n
 
 
+@takes("release", "icon_id")
 def release(icon_id):
+    """Release the icon."""
+    if not hasattr(icon_id, "__index__"):
+        raise TypeError("'%s' object cannot be interpreted as an integer" % type(icon_id).__name__)
     if _icons.pop(icon_id, None) is None:
         raise ValueError("invalid icon_id")
 

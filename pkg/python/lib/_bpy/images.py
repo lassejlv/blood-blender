@@ -237,12 +237,15 @@ def fail(image, path=None):
     raise RuntimeError("Error: Image '%s' could not be saved to '%s'\n" % (image.name, field(image, "filepath") if path is None else path))
 
 
+def settings_for(format, floats, planes):
+    """`BKE_image_format_from_imbuf`"""
+    depth = "32" if format in ("OPEN_EXR", "HDR") else "16" if floats and format in ("PNG", "TIFF", "JPEG2000") else "8"
+    return {"file_format": format, "color_mode": {1: "BW", 3: "RGB"}.get(planes, "RGBA"), "color_depth": depth}
+
+
 def written(image, path, quality):
     """Writes the pixels as a file in the format of the image."""
-    planes = info(image)[3]
-    settings = {"file_format": file_format(image), "color_mode": {1: "BW", 3: "RGB"}.get(planes, "RGBA"), "color_depth": "8"}
-    if settings["file_format"] in ("OPEN_EXR", "HDR"):
-        settings["color_depth"] = "32"
+    settings = settings_for(file_format(image), *info(image)[2:4])
     if quality:
         settings["quality"] = max(0, min(100, quality))
     full = full_path(image, path)
@@ -300,7 +303,7 @@ def update(self):
 def scale(self, width, height, frame=0, tile_index=0):
     if not ready(self):
         raise RuntimeError("Error: Image '%s' failed to load image buffer\n" % self.name)
-    call("img.scale", False, self._id, width, height)
+    call("img.scale", False, self._id, width, height, False)
 
 
 @getter("ColorManagedInputColorspaceSettings.is_data")
@@ -321,8 +324,7 @@ def copied(old, new):
 
 
 def file_bytes(image):
-    planes = info(image)[3]
-    return call("img.write", False, image._id, {"file_format": file_format(image), "color_mode": {1: "BW", 3: "RGB"}.get(planes, "RGBA"), "color_depth": "32" if file_format(image) in ("OPEN_EXR", "HDR") else "8"})
+    return call("img.write", False, image._id, settings_for(file_format(image), *info(image)[2:4]))
 
 
 @function("Image.pack")
