@@ -4,7 +4,8 @@
     ~/blender/blender --background --gpu-backend vulkan --python pkg/eevee/tools/scene.py -- OUT [NAME ..]
 
 OUT/NAME.json is the scene, OUT/NAME.ref.f32 Blender's picture: linear RGBA from the top left. With
-the one name `fixtures`, writes the small files that renderer_tests.blood reads into OUT instead.
+the one name `fixtures`, writes the small files that renderer_tests.blood reads into OUT instead, and with
+`parity` the scenes of parity.json.
 """
 import json
 import math
@@ -586,6 +587,17 @@ def render(path):
     path.with_suffix(".exr").unlink()
 
 
+def lit():
+    """What the checks of settings look at: four balls, all kinds of lamps, and shadows."""
+    small(True)
+    s = bpy.context.scene
+    s.eevee.use_shadows = True
+    s.eevee.taa_render_samples = 64
+
+
+PARITY = {"lit": lit}
+
+
 if __name__ == "__main__":
     out, *names = sys.argv[sys.argv.index("--") + 1:]
     out = Path(out).resolve()
@@ -599,6 +611,12 @@ if __name__ == "__main__":
         fixture(out, "images")
         fixture(out, "relief")
         fixture(out, "cells")
+        names = [None]
+    if names == ["parity"]:
+        for name, build in PARITY.items():
+            build()
+            bpy.context.view_layer.update()
+            export(out / f"{name}.json")
         names = [None]
     for name in names or SCENES:
         if not name:

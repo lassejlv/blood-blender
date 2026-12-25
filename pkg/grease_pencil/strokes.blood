@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports what source/blender/draw/intern/draw_cache_impl_grease_pencil.cc makes of a drawing, and the fills of
+// blenkernel/intern/grease_pencil.cc and grease_pencil_fills.cc.
+
+namespace grease_pencil
+
+/// A corner that is round however sharp it is, and one that is always cut off. Any other is the cosine
+/// of the angle below which it is cut off.
+pub const ROUND: f32 = -2.0
+pub const BEVEL: f32 = -1.0
+
+/// A point of a stroke as it is drawn, in the space of the world.
+@derive(Copy)
+pub struct Dot {
+    at: math.Vec3
+    /// The space of the world has the thickness of the space of the object times this scale.
+    radius: f32
+    opacity: f32
+    color: math.Vec4
+    /// How far along the stroke, for textures and dots.
+    u: f32
+    rotation: f32
+    corner: f32
+}
+
+/// A stroke as it is drawn. Its dots are `first..first + count`.
+@derive(Copy)
+pub struct Stroke {
+    first: u32
+    count: u32
+    cyclic: bool
+    round_start: bool
+    round_end: bool
+    softness: f32
+    aspect: f32
+    material: u32
+    hidden: bool
+    /// The first stroke of the fill it belongs to, or itself.
+    leader: u32
+}
+
+/// An area, drawn before the stroke `leader`.
+pub struct Area {
+    leader: u32
+    material: u32
+    color: math.Vec4
+    opacity: f32
+    /// Three corners for each triangle, with where they are in the texture.
+    corners: Vec<math.Vec3>
+    uv: Vec<math.Vec2>
+}
+
+/// A drawing, ready to be painted.
+pub struct Sketch { dots: Vec<Dot> = [], strokes: Vec<Stroke> = [], fills: Vec<Area> = [] }
+
+priv fn values<T: core.AttrType + std.Copy>(c: core.Curves, name: str, domain: core.Domain, move missing: T) -> Vec<T> {
+    let n = if domain == .Point { c.positions.len() } else { c.curves_num() }
+    for a in c.attributes { if a.name == name && a.domain == domain && core.AttrType.attr_view<T>(a.data) is .Some(v) && v.len() == n { return core.AttrType.attr_unwrap(move a.data.clone()) } }
+    Vec.filled(n, missing)
+}
+
+/// The curves that each fill is made of, in the order of their first one. `fill_cache_from_fill_ids`
+pub fn fills_of(c: core.Curves) -> Vec<Vec<u32>> {
+    let ids: Vec<i32> = values(c, "fill_id", .Curve, 0i32)
+    let at: Map<i32, u64> = Map.new()
+    let out: Vec<Vec<u32>> = []
+    for i in 0..ids.len() {
+        if ids[i] == 0 { continue }
+        if at.get_cloned(ids[i]) is .Some(k) { out[k].push(i.to_u32()) } else { at.insert(ids[i], out.len()); out.push([i.to_u32()]) }
+    }
+    out
+}
+
+/// The normal of the plane a curve lies in, from its control points. `update_curve_plane_normal_cache`
+pub fn plane_normal(p: [math.Vec3]) -> math.Vec3 {
+    if p.len() < 2 { return math.Vec3.X }
+    let (n, prev, extent) = (math.Vec3.ZERO, p[p.len() - 1], 0.0f32)
+    for q in p {
+        n.x += (prev.y - q.y) * (prev.z + q.z)
+        n.y += (prev.z - q.z) * (prev.x + q.x)
+        n.z += (prev.x - q.x) * (prev.y + q.y)
+        extent = geom.fmax(extent, geom.dist_sq3(p[0], q))
+        prev = q
+    }
+    let (normal, length) = geom.normalize_len3(n)
+    // On a line, up to what adding many points makes of it.
+    if length < 1.1920929e-7 * geom.fmax(p.len().to_f32() * extent, 1.0) {
+        for i in 0..p.len() - 1 {
+            let s = geom.sub3(p[i], p[i + 1])
+            if geom.len_sq3(s) != 0.0 { return geom.normalize3(geom.v3(s.y, -s.x, 0.0)) }
+        }
+        return math.Vec3.X
+    }
+    normal
+}
+
+/// `axis_dominant_v3_to_m3`: the two rows that lay a plane with this normal flat.
+priv fn flat_axes(n: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let l = n.x * n.x + n.y * n.y
+    if l > 1.1920929e-7 {
+        let d = 1.0 / l.sqrt()
+        let x = geom.v3(n.y * d, -n.x * d, 0.0)
+        (x, geom.v3(-n.z * x.y, n.z * x.x, n.x * x.y - n.y * x.x))
+    } else { (geom.v3(if n.z < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0), math.Vec3.Y) }
+}
+
+/// The triangles inside some closed lines, by the even-odd rule: `Drawing::triangles`. Three points each.
+priv fn triangles_inside(p: [math.Vec3], offsets: [u32], curves: [u32], normal: math.Vec3) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    let (x, y) = flat_axes(normal)
+    let (at, starts): (Vec<math.Vec3>, Vec<u32>) = ([], [0])
+    for c in curves {
+        let (from, to) = (offsets[c.to_u64()].to_u64(), offsets[c.to_u64() + 1].to_u64())
+        if to - from < 3 { continue }
+        for i in from..to { at.push(p[i]) }
+        starts.push(at.len().to_u32())
+    }
+    if starts.len() < 2 { return out }
+    let flat = [geom.v2(geom.dot3(x, q), geom.dot3(y, q)) for q in at]
+    if starts.len() == 2 {
+        for t in geom.polyfill_calc(flat, 0) { for k in 0..3 { out.push(at[t[k].to_u64()]) } }
+        return out
+    }
+    let faces: Vec<u32> = []
+    for f in 0..starts.len() - 1 {
+        let (from, to) = (starts[f].to_u64(), starts[f + 1].to_u64())
+        let area: f32 = 0.0
+        for i in from..to { let (a, b) = (flat[i], flat[if i + 1 == to { from } else { i + 1 }]); area += (a.x - b.x) * (a.y + b.y) }
+        for i in 0..to - from { faces.push((if area < 0.0 { to - 1 - i } else { from + i }).to_u32()) }
+    }
+    let net = exact.cdt.Net.new()
+    let g = exact.cdt.Doubles { p: [exact.V2 { x: q.x.to_f64(), y: q.y.to_f64() } for q in flat] }
+    let r = exact.cdt.delaunay(mut net, mut g, exact.cdt.Constraints { edges: [], face_offsets: starts, face_verts: faces }, .InsideWithHoles, exact.cdt.Needs { verts: true, faces: true })
+    // Where lines cross there is a new point, as deep as the first one.
+    let deep = geom.sub3(at[0], geom.add3(geom.mul3(x, flat[0].x), geom.mul3(y, flat[0].y)))
+    for i in 0..r.faces.offsets.len() - 1 {
+        for v in r.faces.of(i) {
+            let k = r.points[v.to_u64()].to_u64()
+            out.push(if k < at.len() { at[k] } else { geom.add3(deep, geom.add3(geom.mul3(x, g.p[k].x.to_f32()), geom.mul3(y, g.p[k].y.to_f32()))) })
+        }
+    }
+    out
+}
+
+/// From the space of a stroke's layer to its fill's texture: two rows. `Drawing::texture_matrices`
+priv fn texture_rows(p: [math.Vec3], n: math.Vec3, rotation: f32, move_by: math.Vec2, scale: math.Vec2) -> (math.Vec4, math.Vec4) {
+    let (u, v) = (geom.v4(1.0, 0.0, 0.0, 0.0), geom.v4(0.0, 1.0, 0.0, 0.0))
+    if p.len() > 2 {
+        let x = geom.normalize3(geom.sub3(p[1], p[0]))
+        let y = geom.normalize3(geom.cross3(n, x))
+        if geom.len_sq3(x) != 0.0 && geom.len_sq3(y) != 0.0 { u = x.extend(-geom.dot3(p[0], x)); v = y.extend(-geom.dot3(p[0], y)) }
+    }
+    u = u.scale(if scale.x == 0.0 { 0.0 } else { 1.0 / scale.x })
+    v = v.scale(if scale.y == 0.0 { 0.0 } else { 1.0 / scale.y })
+    let (s, c) = (core.sinf(rotation), core.cosf(rotation))
+    let (a, b) = (u.scale(c).add(v.scale(-s)), u.scale(s).add(v.scale(c)))
+    a.w += move_by.x
+    b.w += move_by.y
+    (a, b)
+}
+
+/// `segment_radius_length`: how many radii fit between two dots, each touching the next.
+priv fn radii_between(l: f32, r1: f32, r2: f32) -> f32 {
+    let a = r2 - r1
+    if r1 <= 0.0 || l <= 0.0 || l == a { return 0.0 }
+    if a.abs() < 0.001 * l { return l / r1 }
+    let (e, f) = ((l + a) / (l - a), a / r1 + 1.0)
+    if e <= 0.0 || f <= 0.0 { 0.0 } else { 2.0 * std.f32.ln(f) / std.f32.ln(e) }
+}
+
+/// What a drawing looks like, with `to_world` for its place. `styles` has the settings of each material slot.
+pub fn sketch(c: core.Curves, styles: [core.GreasePencilMaterial], to_world: math.Mat4) -> Sketch {
+    let out = Sketch {}
+    if c.curves_num() == 0 { return out }
+    let shape = geonodes.shape_of(c)
+    let e = shape.evaluate()
+    let positions = shape.evaluated_positions(e)
+    let lengths = shape.evaluated_lengths(e, positions)
+    let radius = shape.interpolate(e, values(c, "radius", .Point, 0.01f32), 0.0f32)
+    let opacity = shape.interpolate(e, values(c, "opacity", .Point, 1.0f32), 0.0f32)
+    let rotation = shape.interpolate(e, values(c, "rotation", .Point, 0.0f32), 0.0f32)
+    let paint = [curves.Color { r: v.x, g: v.y, b: v.z, a: v.w } for v in values(c, "vertex_color", .Point, math.Vec4.ZERO)]
+    let color = shape.interpolate(e, paint, curves.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+    let corner = corners(c, shape, e)
+    let (start_cap, end_cap) = (values(c, "start_cap", .Curve, 0i8), values(c, "end_cap", .Curve, 0i8))
+    let (softness, aspect) = (values(c, "softness", .Curve, 0.0f32), values(c, "aspect_ratio", .Curve, 1.0f32))
+    let (material, hidden) = (values(c, "material_index", .Curve, 0i32), values(c, "hide_stroke", .Curve, false))
+    let (u_move, u_scale) = (values(c, "u_translation", .Curve, 0.0f32), values(c, "u_scale", .Curve, 1.0f32))
+    let fills = fills_of(c)
+    let leader = [i.to_u32() for i in 0..c.curves_num()]
+    for f in fills { for i in f { leader[i.to_u64()] = f[0] } }
+    let style_of = [if material[i] >= 0 && material[i].to_u64() < styles.len() { styles[material[i].to_u64()] } else if material[i] < 0 && styles.len() > 0 { styles[0] } else { core.GreasePencilMaterial {} } for i in 0..c.curves_num()]
+
+    for i in 0..c.curves_num() {
+        let (from, n) = (e.start(i), e.size(i))
+        let cyclic = shape.is_cyclic(i)
+        let along = lengths.of(i)
+        let style = style_of[i]
+        let closed = cyclic && n > 2
+        let count = n + if closed { 1 } else { 0 }
+        let slot = std.num.max(material[leader[i].to_u64()], 0).to_u32()
+        out.strokes.push(Stroke {
+            first: out.dots.len().to_u32(), count: if style.hide { 0 } else { count.to_u32() }, cyclic: closed, round_start: start_cap[i] == 0, round_end: end_cap[i] == 0,
+            softness: softness[i], aspect: aspect[i], material: slot, hidden: hidden[i], leader: leader[i],
+        })
+        if style.hide { continue }
+        let radii: f32 = 0.0
+        for k in 0..count {
+            let j = from + if k == n { 0 } else { k }
+            let far = if k == 0 { 0.0 } else { along[k - 1] }
+            if k > 0 && style.mode != .Line && style.placement_mode == .Radius {
+                let before = if k == 1 { 0.0 } else { along[k - 2] }
+                radii += radii_between(far - before, radius[from + k - 1], radius[from + k % n])
+            }
+            let u = if style.mode == .Line || style.placement_mode == .Density { u_scale[i] * far + u_move[i] }
+                else if style.placement_mode == .Radius { radii + u_move[i] }
+                else if style.placement_count == 1 { k.to_f32() + std.f32.trunc(u_move[i]) }
+                else { u_scale[i] * k.to_f32() + u_move[i] }
+            let w = color[j]
+            out.dots.push(Dot {
+                at: to_world.transform_point3(positions[j]), radius: geom.fmax(radius[j], 0.0), opacity: opacity[j], color: geom.v4(w.r, w.g, w.b, w.a), u, rotation: rotation[j], corner: corner[j],
+            })
+        }
+    }
+
+    let (fill_color, fill_opacity) = (values(c, "fill_color", .Curve, math.Vec4.ZERO), values(c, "fill_opacity", .Curve, 1.0f32))
+    let (uv_turn, uv_move, uv_scale) = (values(c, "uv_rotation", .Curve, 0.0f32), values(c, "uv_translation", .Curve, math.Vec2.ZERO), values(c, "uv_scale", .Curve, math.Vec2.ONE))
+    for f in fills {
+        let first = f[0].to_u64()
+        if style_of[first].hide { continue }
+        let whole = [i for i in f if shape.size(i.to_u64()) > 0]
+        let points = c.positions.view_of()[shape.start(first)..shape.start(first) + shape.size(first)]
+        let normal = plane_normal(points)
+        // The plane of the first line that has an area.
+        let turned = normal
+        for i in whole { if e.size(i.to_u64()) >= 3 { turned = plane_normal(c.positions.view_of()[shape.start(i.to_u64())..shape.start(i.to_u64()) + shape.size(i.to_u64())]); break } }
+        let corners = triangles_inside(positions, e.offsets, whole, turned)
+        if corners.is_empty() { continue }
+        let (u, v) = texture_rows(points, normal, uv_turn[first], uv_move[first], uv_scale[first])
+        out.fills.push(Area {
+            leader: f[0], material: std.num.max(material[first], 0).to_u32(), color: fill_color[first], opacity: fill_opacity[first],
+            uv: [geom.v2(u.dot(q.extend(1.0)), v.dot(q.extend(1.0))) for q in corners], corners: [to_world.transform_point3(q) for q in corners],
+        })
+    }
+    out
+}
+
+/// `interpolate_corners`: only the points somebody set have a sharp corner.
+priv fn corners(c: core.Curves, shape: curves.Curves, e: curves.Evaluated) -> Vec<f32> {
+    let angles: Vec<f32> = values(c, "miter_angle", .Point, 0.0f32)
+    let out: Vec<f32> = Vec.filled(e.points_num(), ROUND)
+    if angles.all({ a => a == 0.0 }) { return out }
+    for i in 0..c.curves_num() {
+        let (from, at) = (shape.start(i), e.start(i))
+        for k in 0..shape.size(i) {
+            let to = match shape.types[i] { .Poly => k, .Bezier => e.bezier[from + i + k].to_u64(), _ => break }
+            if to < e.size(i) { out[at + to] = corner_limit(angles[from + k]) }
+        }
+    }
+    out
+}
+
+/// `pack_rotation_aspect_hardness_miter` and `gpencil_decode_miter_limit`: 62 steps to half a turn.
+priv fn corner_limit(angle: f32) -> f32 {
+    if angle <= 0.0 { return ROUND }
+    if angle >= std.f32.PI { return BEVEL }
+    let step = std.num.clamp((angle / std.f32.PI * 62.0).to_i32(), 1, 62)
+    core.cosf(step.to_f32() * std.f32.PI / 62.0)
+}
