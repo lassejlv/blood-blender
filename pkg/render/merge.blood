@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/session/merge.cpp, util/time.cpp (Apache-2.0, Blender Foundation) and
+// intern/cycles/blender/addon/operators.py.
+//
+// Two renders of one picture with different samples, put together into one with less noise.
+namespace render
+
+/// Combine OpenEXR multi-layer images rendered with different sample ranges into one image with reduced noise
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "cycles.merge_images", name: "Merge Images", no_undo: true)
+pub struct MergeImages {
+    /// File path for image to merge
+    @core.Rna(name: "Input Filepath", unit: "file_path")
+    input_filepath1: str = "",
+    /// File path for image to merge
+    @core.Rna(name: "Input Filepath", unit: "file_path")
+    input_filepath2: str = "",
+    /// File path for merged image
+    @core.Rna(name: "Output Filepath", unit: "file_path")
+    output_filepath: str = "",
+}
+impl ops.Operator for MergeImages {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        if p.input_filepath1.is_empty() || p.input_filepath2.is_empty() { fail .Failed("Name two images to merge, in input_filepath1 and input_filepath2") }
+        if p.output_filepath.is_empty() { fail .Failed("Name the merged image in output_filepath") }
+        let sources: Vec<Merging> = []
+        provide { std.tasks.Tasks.Deterministic } {
+            for path in [p.input_filepath1.clone(), p.input_filepath2.clone()] {
+                let bytes = c.file(image_io.absolute(path, c.source.path))?
+                sources.push(Merging.read(path, bytes)?)
+            }
+            for s in sources {
+                if s.parts > 1 { c.warn("${s.path} keeps its passes in ${s.parts} parts, and only the first is merged: save with use_exr_interleave to merge all") }
+            }
+            let bytes = merged(sources)?
+            c.files.writes.push(ops.File { path: image_io.absolute(p.output_filepath, c.source.path), bytes, folder: true })
+        }
+        c.info("Merged ${p.input_filepath1} and ${p.input_filepath2} into ${p.output_filepath}")
+        .Finished
+    }
+}
+
+/// `MergeChannelOp`
+@derive(Copy, Eq)
+priv enum How { Copy, Sum, Average, Samples }
+
+/// `parse_channel_operation`
+priv fn how(pass: str) -> How {
+    if pass is "Depth" | "IndexMA" | "IndexOB" || pass.starts_with("Crypto") { return .Copy }
+    if pass.starts_with("Debug BVH") || pass.starts_with("Debug Ray") || pass.starts_with("Debug Render Time") { return .Sum }
+    if pass.starts_with("Debug Sample Count") { .Samples } else { .Average }
+}
+
+/// `MergeImagePass`: a channel of a file, and the layer it belongs to.
+priv struct Strand { channel: u64, layer: str, how: How }
+
+/// `MergeImage`
+priv struct Merging { path: str, parts: u64, part: pixels.exr.Part, strands: Vec<Strand>, samples: Vec<(str, i32)> }
+
+/// The text before and behind the last dot.
+priv fn last_dot(name: str) -> Option<(str, str)> {
+    let at = name.rfind(".") catch { _ => return .None }
+    .Some((name[..at].clone(), name[at + 1..].clone()))
+}
+
+/// `parse_channel_name`: the layer and the pass of "Layer.Pass.Channel", or of "Layer.Pass.View.Channel".
+priv fn parts_of(name: str, views: bool) -> Option<(str, str)> {
+    let .Some((rest, _)) = last_dot(name) else { return .None }
+    let view = ""
+    if views {
+        let .Some((before, v)) = last_dot(rest) else { return .None }
+        rest = before
+        view = ".$v"
+    }
+    let .Some((layer, pass)) = last_dot(rest) else { return .None }
+    .Some(("$layer$view", pass))
+}
+
+/// `parse_channels`
+priv fn Merging.read(path: str, bytes: [u8]) -> Merging needs { std.tasks.Tasks } fails { ops.Error } {
+    let file = pixels.exr.decode(bytes) catch { e => fail .Failed("Cannot read $path: $e") }
+    if file.parts.is_empty() { fail .Failed("Could not find a render layer for merging in $path") }
+    let part = file.parts[0].clone()
+    if part.header.kind.is_deep() { fail .Failed("Merging deep images is not supported: $path") }
+    let views = part.header.find("multiView") is .Some(.StringVector(v)) && v.len() >= 2
+    let strands: Vec<Strand> = []
+    let layers: Vec<str> = []
+    for i in 0..part.header.channels.len() {
+        let name = part.header.channels[i].name
+        let strand = if parts_of(name, views) is .Some(found) { Strand { channel: i, layer: found.0.clone(), how: how(found.1) } }
+            else { Strand { channel: i, layer: "", how: how(name) } }
+        if !layers.contains(strand.layer) { layers.push(strand.layer.clone()) }
+        strands.push(move strand)
+    }
+    if layers.len() == 1 && layers[0].is_empty() {
+        // One layer without a name is called as the metadata says.
+        for a in part.header.attributes {
+            if !a.name.starts_with("cycles.") || !a.name.ends_with(".samples") || a.name.len() < 15 { continue }
+            layers[0] = a.name[7..a.name.len() - 8].clone()
+        }
+        for s in mut strands { s.layer = layers[0].clone() }
+    }
+    if layers.is_empty() { fail .Failed("Could not find a render layer for merging in $path") }
+    let samples: Vec<(str, i32)> = []
+    for layer in layers {
+        let count: i32 = if layer.is_empty() { 1 } else {
+            let text = part.header.text("cycles.$layer.samples") ?? ""
+            (std.num.parse_f64(text) ?? 0.0).to_i32()
+        }
+        if count < 1 { fail .Failed("$path does not say how many samples its layer $layer has, in cycles.$layer.samples") }
+        samples.push((layer.clone(), count))
+    }
+    Merging { path: path.clone(), parts: file.parts.len(), part, strands, samples }
+}
+
+/// Whether a file has a channel wider than a half.
+priv fn Merging.wide(s: Merging) -> bool { s.part.header.channels.any({ c => c.kind != .Half }) }
+
+priv fn Merging.samples_of(s: Merging, layer: str) -> f32 {
+    for x in s.samples { if x.0 == layer { return x.1.to_f32() } }
+    0.0
+}
+
+priv fn Merging.plane(s: Merging, channel: u64) -> Vec<f32> {
+    match s.part.levels[0].planes[channel] {
+        .Float(v) => v.clone(),
+        .Half(v) => [pixels.exr.float_of(x) for x in v],
+        .Uint(v) => [x.to_f32() for x in v],
+    }
+}
+
+/// The part of its samples that a layer really took, for each pixel, when the file has that pass.
+priv fn Merging.taken(s: Merging, layer: str) -> Option<Vec<f32>> {
+    for x in s.strands {
+        if x.layer == layer && x.how == .Samples { return .Some(s.plane(x.channel)) }
+    }
+    .None
+}
+
+/// `time_human_readable_to_seconds`
+priv fn seconds(text: str) -> f64 {
+    let total: f64 = 0.0
+    let whole = text.clone()
+    if last_dot(text) is .Some(pair) {
+        whole = pair.0.clone()
+        total = std.num.parse_f64("0.${pair.1}") ?? 0.0
+    }
+    let unit: f64 = 1.0
+    let parts = whole.split(":")
+    for i in 0..parts.len() {
+        if i > 3 { return 0.0 }
+        total += unit * (std.num.parse_f64(parts[parts.len() - 1 - i]) ?? 0.0)
+        unit *= if i == 2 { 24.0 } else { 60.0 }
+    }
+    total
+}
+
+/// `time_human_readable_from_seconds`
+priv fn readable(t: f64) -> str {
+    let s = t.to_i64()
+    let rest = "${padded((s / 60 % 60).to_i32(), 2)}:${padded((s % 60).to_i32(), 2)}.${padded(((t * 100.0).to_i64() % 100).to_i32(), 2)}"
+    if s >= 3600 { "${padded((s / 3600).to_i32(), 2)}:$rest" } else { rest }
+}
+
+priv fn merge_time(mut h: pixels.exr.Header, sources: [Merging], name: str, average: bool) {
+    let t: f64 = 0.0
+    for s in sources { t += seconds(s.part.header.text(name) ?? "") }
+    h.set(name, .String(readable(if average { t / sources.len().to_f64() } else { t })))
+}
+
+/// `merge_channels_metadata` and `merge_pixels`
+priv fn merged(sources: [Merging]) -> Vec<u8> needs { std.tasks.Tasks } fails { ops.Error } {
+    let head = sources[0].part.header.clone()
+    let (w, h) = (head.data_window.width(), head.data_window.height())
+    let totals: Vec<(str, Vec<f32>, f32)> = []
+    for s in sources {
+        let own = s.part.header.data_window
+        if own.width() != w || own.height() != h { fail .Failed("${s.path} does not have the size of ${sources[0].path}") }
+        for (layer, n) in s.samples {
+            let at = totals.find_index({ t => t.0 == layer }) ?? totals.len()
+            if at == totals.len() { totals.push((layer.clone(), Vec.filled(w * h, 0.0f32), 0.0)) }
+            let taken = s.taken(layer)
+            for i in 0..w * h { totals[at].1[i] += if taken is .Some(part) { part[i] * n.to_f32() } else { n.to_f32() } }
+            totals[at].2 += n.to_f32()
+        }
+    }
+    if sources[0].wide() != sources[1].wide() { fail .Failed("The images do not have the same data layout: one keeps halves only, and the other wider numbers") }
+    let channels: Vec<pixels.exr.Channel> = []
+    let planes: Vec<Vec<f32>> = []
+    for s in sources {
+        for strand in s.strands {
+            let channel = s.part.header.channels[strand.channel].clone()
+            let at = channels.find_index({ c => c.name == channel.name }) ?? channels.len()
+            let fresh = at == channels.len()
+            if fresh { channels.push(move channel); planes.push(Vec.filled(w * h, 0.0f32)) }
+            let from = s.plane(strand.channel)
+            match strand.how {
+                // The first image wins where numbers cannot be mixed.
+                .Copy => { if fresh { planes[at] = move from } },
+                .Sum => { for i in 0..w * h { planes[at][i] += from[i] } },
+                .Average => {
+                    let taken = s.taken(strand.layer)
+                    let n = s.samples_of(strand.layer)
+                    let t = totals.find_index({ t => t.0 == strand.layer }) ?? 0
+                    for i in 0..w * h {
+                        let own = if taken is .Some(part) { part[i] * n } else { n }
+                        planes[at][i] += from[i] * (own / totals[t].1[i])
+                    }
+                },
+                .Samples => {
+                    let t = totals.find_index({ t => t.0 == strand.layer }) ?? 0
+                    for i in 0..w * h { planes[at][i] = totals[t].1[i] / totals[t].2 }
+                },
+            }
+        }
+    }
+    merge_time(mut head, sources, "RenderTime", false)
+    for t in totals {
+        if t.0.is_empty() { continue }
+        head.set("cycles.${t.0}.samples", .String("${t.2.to_i64()}"))
+        merge_time(mut head, sources, "cycles.${t.0}.total_time", false)
+        merge_time(mut head, sources, "cycles.${t.0}.render_time", false)
+        merge_time(mut head, sources, "cycles.${t.0}.synchronization_time", true)
+    }
+    // A file keeps its channels by name.
+    let order: Vec<u64> = [i for i in 0..channels.len()]
+    order.sort_by { a, b => channels[a].name.cmp(channels[b].name) }
+    let samples: Vec<pixels.exr.Samples> = []
+    for i in order {
+        samples.push(match channels[i].kind {
+            .Half => .Half([pixels.exr.half_of(x) for x in planes[i]]), .Float => .Float(planes[i].clone()), .Uint => .Uint([x.to_u32() for x in planes[i]]),
+        })
+    }
+    head.channels = [channels[i].clone() for i in order]
+    let level = sources[0].part.levels[0].clone()
+    level.planes = move samples
+    pixels.exr.encode(pixels.exr.File { parts: [pixels.exr.Part { header: head, levels: [level] }] }, pixels.exr.EncodeOptions {}) catch { e => fail .Failed("Cannot save the merged image: $e") }
+}
