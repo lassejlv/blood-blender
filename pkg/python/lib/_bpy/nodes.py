@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Ports source/blender/makesrna/intern/rna_nodetree.cc and rna_node_tree_interface.cc.
 """Node trees: nodes, sockets, links and the interface of a group."""
+import json
+import os
+
 from _blood import call
 
 from . import schema
@@ -39,6 +42,10 @@ def describe(idname, name, location=(0.0, 0.0)):
     made = call("node.make", idname, name)
     if made is not None:
         made["location"] = list(location)
+        if idname in NODES:
+            made["width"] = NODES[idname]["w"]
+        for k in pointers(idname):
+            made[k] = made.get(k) or None
         return made
     info = NODES.get(idname)
     if info is None:
@@ -49,9 +56,16 @@ def describe(idname, name, location=(0.0, 0.0)):
     node = {"name": name, "label": "", "bl_idname": idname, "location": list(location), "width": info["w"], "mute": False, "hide": False, "parent": "",
             "inputs": [socket(k) for k in info["i"]], "outputs": [socket(k) for k in info["o"]]}
     node.update(info["p"])
-    if idname in GROUPS:
-        node.setdefault("node_tree", None)
+    for k in pointers(idname):
+        node.setdefault(k, None)
     return node
+
+
+def pointers(idname):
+    """The settings of a node that name a data-block. They are kept with it, also when they are empty."""
+    if not schema.has(idname):
+        return []
+    return [p.identifier for p in struct(idname).load().values() if p.type == "POINTER" and p.fixed_type.is_id and not p.is_readonly] + ["node_tree"] * (idname in GROUPS)
 
 
 def tree_nodes(tree):
@@ -156,9 +170,23 @@ def side_source(side):
         if i == count(node):
             return make(class_of(struct("NodeSocketVirtual")), node._id, "%s.%s[%d]" % (node._path, side, i), {"name": "", "type": "CUSTOM", "enabled": True})
         type = call("doc.get", node._id, "%s.%s[%d].type" % (node._path, side, i))
-        name = SOCKETS.get(type, "NodeSocket")
+        name = subtype(node, side, i) or SOCKETS.get(type, "NodeSocket")
         return make(class_of(struct(name if schema.has(name) else "NodeSocket")), node._id, "%s.%s[%d]" % (node._path, side, i))
     return CollectionSource(lambda node: count(node) + extends(node, side), item, names)
+
+
+_subtypes = {}
+
+
+def subtype(node, side, i):
+    """The type of a socket that shows its number in a way of its own, such as a factor. `tools/sockets.py` asks Blender for them."""
+    if not _subtypes:
+        with open(os.path.join(os.path.dirname(__file__), "sockets.json"), encoding="utf-8") as f:
+            _subtypes.update(json.load(f))
+    known = _subtypes.get(call("doc.get", node._id, node._path + ".bl_idname"))
+    if known is None:
+        return None
+    return known.get("%s.%s" % (side[:-1], call("doc.get", node._id, "%s.%s[%d].identifier" % (node._path, side, i))))
 
 
 sources["Node.inputs"] = side_source("inputs")
@@ -210,7 +238,7 @@ def grown(tree, socket, other):
     """The socket that a link makes of the empty one: a new one of the group, like that on the other side."""
     if socket._data is None or other._data is not None:
         return socket
-    made = tree.interface.new_socket(other.name, in_out="INPUT" if socket.is_output else "OUTPUT", socket_type=other.bl_idname)
+    made = tree.interface.new_socket(other.name, in_out="INPUT" if socket.is_output else "OUTPUT", socket_type=SOCKETS[other.type])
     node, side, _ = socket_place(socket)
     from .rna import from_path
     return next(s for s in getattr(from_path(tree._id, node, struct("Node")), side) if s.identifier == made.identifier)

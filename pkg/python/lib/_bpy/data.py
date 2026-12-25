@@ -411,7 +411,11 @@ def animation_data_clear(self):
 
 @function("ID.copy")
 def copy(self):
-    return block_of(call("doc.copy", original_id(self._id))._id)
+    new = block_of(call("doc.copy", original_id(self._id))._id)
+    if self.id_type == "IMAGE":
+        from .images import copied
+        copied(self, new)
+    return new
 
 
 @function("ID.evaluated_get")
@@ -435,7 +439,7 @@ def user_remap(self, new_id):
 
 @getter("ID.users")
 def users(self):
-    return call("doc.user_count", self) + bool(self.use_fake_user)
+    return (1 if self.id_type == "SCENE" else call("doc.user_count", self)) + bool(self.use_fake_user)
 
 
 @function("ID.user_of_id")

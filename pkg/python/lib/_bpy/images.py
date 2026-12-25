@@ -308,6 +308,18 @@ def is_data(self):
     return self.name == "Non-Color"
 
 
+@setter("ColorManagedInputColorspaceSettings.is_data")
+def set_is_data(self, v):
+    if v:
+        self.name = "Non-Color"
+
+
+def copied(old, new):
+    """What is not in the document but belongs to an image."""
+    if old._id in KEPT:
+        KEPT[new._id] = dict(KEPT[old._id])
+
+
 def file_bytes(image):
     planes = info(image)[3]
     return call("img.write", False, image._id, {"file_format": file_format(image), "color_mode": {1: "BW", 3: "RGB"}.get(planes, "RGBA"), "color_depth": "32" if file_format(image) in ("OPEN_EXR", "HDR") else "8"})
