@@ -3,7 +3,7 @@
 
     python3 pkg/geonodes_scene/parity.py     from the root of the repository
 """
-import gzip,json,os,random,struct,sys,zlib
+import gzip,json,math,os,random,struct,sys,zlib
 R=random.Random(11); HERE='pkg/geonodes_scene/'; G='GeometryNode'; F='FunctionNode'
 TREE='./../geonodes_check/oracle.py:tree'; NODE='./../geonodes_check/oracle.py:node'; T=(1e-6,2e-6); C=[]
 r=lambda a,b:round(R.uniform(a,b),4)
@@ -103,6 +103,27 @@ RIG={'bones':[{'name':'hip','head':[.1,0,.2],'tail':[.3,.4,1.1],'roll':.4,'props
 BONE={**{k:'NodeSocketMatrix' for k in ('Pose','Local Pose','Transform Pose','Rest Pose')},'Rest Length':'NodeSocketFloat','Exists':'NodeSocketBool','Envelope Distance':'NodeSocketFloat','Radius Head':'NodeSocketFloat','Radius Tail':'NodeSocketFloat'}
 def bone(name,space='ORIGINAL',rig=RIG,ob='rig',leave=()): return {'scene':scene(objects=dict(OBJ,rig=rig)),'interface':{'in':[],'out':[[a,b] for a,b in BONE.items() if a not in leave]},'nodes':[{'name':'n','type':G+'BoneInfo','props':{'transform_space':space},'inputs':{'Armature':D('OBJECT',ob),'Bone Name':name}}],'links':[['n',a,'Group Output',a] for a in BONE if a not in leave],'props':{'transform_space':space}}
 check('bone info',G+'BoneInfo',[bone(n,s) for n in ('hip','spine','arm','loose') for s in ('ORIGINAL','RELATIVE')]+[bone('arm',rig=dict(RIG,data={'pose_position':'REST'})),bone('none'),dict(bone('none',leave=('Exists',)),errors=True),bone(''),dict(bone('hip',ob='cube'),errors=True)],(2e-6,3e-6))
+# Sample Sound Frequencies
+def wav(name,rate,channels,bits,seconds,real=False):  # Two tones that rise, and a click in the middle.
+    n=int(rate*seconds); out=b''
+    for i in range(n):
+        for c in range(channels):
+            t=i/rate; x=.45*math.sin(2*math.pi*(300+200*c+400*t)*t)+.3*math.sin(2*math.pi*(1700-500*c)*t)*t/seconds+(.2 if i==n//2 else 0)
+            if real: out+=struct.pack('<f',x)
+            elif bits==8: out+=bytes([128+round(x*120)])
+            else: out+=round(x*(1<<(bits-1))*.95).to_bytes(bits//8,'little',signed=True)
+    b=channels*bits//8; fmt=struct.pack('<HHIIHH',3 if real else 1,channels,rate,rate*b,b,bits)
+    body=b'WAVEfmt '+struct.pack('<I',16)+fmt+b'data'+struct.pack('<I',len(out))+out
+    open(HERE+'files/'+name,'wb').write(b'RIFF'+struct.pack('<I',len(body))+body); return './files/'+name
+SOUNDS={'both':{'file':wav('both.wav',8000,2,16,.7)},'mono':{'file':'./files/both.wav','props':{'use_mono':True}},'byte':{'file':wav('byte.wav',11025,1,8,.3)},'deep':{'file':wav('deep.wav',4000,2,24,.3)},'real':{'file':wav('real.wav',4000,1,32,.2,True)},'bass':{'file':wav('bass.wav',4000,3,16,.2),'props':{'use_mono':True}},'round':{'file':wav('round.wav',4000,6,16,.1),'props':{'use_mono':True}}}
+SIN=[['Time','NodeSocketFloat'],['Mix','NodeSocketBool'],['Channel','NodeSocketInt'],['Low','NodeSocketFloat'],['High','NodeSocketFloat']]
+TIMES=[-.2,0,.01,.1,.123,.21,.3,.35,.42,.5,.69,.8,5]
+def heard(name,size='1024',window='Hann',mix=True,channel=0,low=200.0,high=900.0,times=TIMES):
+    each=lambda v: v if isinstance(v,list) else [v]*len(times)
+    ls=[['Group Input',a,'n',b] for a,b in (('Time','Time'),('Mix','All Channels'),('Channel','Channel'),('Low','Low'),('High','High'))]+[['n','Amplitude','Group Output','A']]
+    return {'scene':{'sounds':{name:SOUNDS[name]}},'interface':{'in':SIN,'out':[['A','NodeSocketFloat']]},'nodes':[{'name':'n','type':G+'SampleSoundFrequencies','props':{},'inputs':{'Sound':D('SOUND',name),'FFT Size':size,'Window Function':window}}],'links':ls,
+        'inputs':{'FFT Size':size,'Window Function':window,'Time':times,'Mix':each(mix),'Channel':each(channel),'Low':each(low),'High':each(high)}}
+check('sample sound',G+'SampleSoundFrequencies',[heard('both',s) for s in ('128','256','512','1024','2048','4096','8192','16384','32768')]+[heard('both',window=w) for w in ('Hamming','Blackman','Rectangular')]+[heard('both',mix=[i%3==0 for i in range(13)],channel=[i%4-1 for i in range(13)],low=[i*90.0 for i in range(13)],high=[2500-i*170.0 for i in range(13)]),heard('both',mix=False,channel=1),heard('mono',mix=False),heard('mono',mix=False,channel=1),heard('both',low=0.0,high=1e6),heard('byte'),heard('deep',mix=False,channel=1),heard('real','256'),heard('bass','256'),heard('round','128')],(1e-6,3e-6))
 def place(node,settings,out,**k): return dict({'scene':scene(**k),'interface':{'in':[],'out':[['L','NodeSocketVector']]},'nodes':[N('n',G+node,settings),N('i',G+'ObjectInfo')],'links':[['n',out,'i','Object'],['i','Location','Group Output','L']]})
 check('active camera',G+'InputActiveCamera',[place('InputActiveCamera',{},'Active Camera',props={'camera':D('OBJECT',n)}) for n in ('eye','flat')],T)
 check('object',G+'InputObject',[place('InputObject',{'object':D('OBJECT',n)},'Object') for n in ('cube','low')],T)
