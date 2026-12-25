@@ -105,6 +105,16 @@ echo "== 20 frames of cloth, soft body, particles in wind and rigid bodies, set 
 [ -s "$work/runtheirs" ] || echo "BLENDER DID NOT RUN THEM"
 diff "$work/runtheirs" "$work/runours" || true
 
+images=pkg/blend_ops/tools/check_images.py
+"$BLENDER" -b --factory-startup -P "$images" -- make "$work/images.blend" > /dev/null 2>&1
+"$work/anew" "$work/images.blend" "$work/kept.blend"
+"$work/anew" "$work/images.blend" "$work/repacked.blend" --repack
+for name in images kept repacked; do "$BLENDER" -b "$work/$name.blend" -P "$images" -- tell "$work/$name.json" > /dev/null 2>&1; done
+echo "== images in a new file: nothing"
+python3 "$images" same "$work/images.json" "$work/kept.json"
+echo "== and packed again: the sizes of the files, and no pixels"
+python3 "$images" same "$work/images.json" "$work/repacked.json"
+
 mkdir "$work/changed"
 SAVING_OUTPUT="$work/changed" BLOOD_NO_VERDICT_CACHE=1 blood test app/saving_tests.blood > "$work/log" 2>&1 || { tail -40 "$work/log"; exit 1; }
 echo "== every setting of every modifier, changed: nothing"
