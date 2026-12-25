@@ -970,7 +970,7 @@ class BMLayerItem:
             value = boolean(value, "")
         elif type == "int":
             if not hasattr(value, "__index__"):
-                raise TypeError("expected an int, not a %s" % value.__class__.__name__)
+                raise TypeError("'%s' object cannot be interpreted as an integer" % value.__class__.__name__)
             value = value.__index__()
         elif not hasattr(value, "__float__") and not hasattr(value, "__index__"):
             raise TypeError("expected a float, not a %s" % value.__class__.__name__)
@@ -1024,7 +1024,7 @@ class BMLayerCollection:
             for t, n in zip(("uv", "bool", "bool"), SKIN):
                 call("bm.layer_add", self._bm._id, "v", t, n)
             for v in self._bm.verts:
-                call("bm.layer_set", self._bm._id, "v", "uv", SKIN[0], v._n, (0.25, 0.25))
+                call("bm.layer_set", self._bm._id, "v", "uv", SKIN[0], v._n, (0.0, 0.0))
             return BMLayerItem(self, "")
         if not name and not self.is_singleton:
             name = {"float": "Float", "int": "Int", "bool": "Boolean", "float_vector": "Float3", "float_color": "Color", "color": "Col", "string": "String", "uv": "Float2"}[self._type]
@@ -1047,7 +1047,7 @@ class BMLayerCollection:
         return isinstance(key, str) and key in self.keys()
 
     def __iter__(self):
-        return iter(self.keys())
+        return iter(self.values())
 
     def __getitem__(self, key):
         names = self.keys()

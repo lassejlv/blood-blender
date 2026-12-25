@@ -10,6 +10,7 @@ An answer is what the question gives, or the exception it raises. Its numbers ar
 else as text."""
 import importlib.util
 import os
+import re
 
 import items
 
@@ -45,7 +46,7 @@ def shape(x, numbers):
         return "[%s]" % inside if isinstance(x, list) else "(%s)" % inside
     if kind in ("bpy_prop_array", "IDPropertyArray", "ndarray"):
         return "%s%s" % (kind, shape(list(x), numbers))
-    return repr(x).split(" at 0x")[0].split(" address=0x")[0]
+    return re.sub(r"\(0x[0-9a-f]+\)", "()", repr(x).split(" at 0x")[0].split(" address=0x")[0])
 
 
 def ask(question, env, numbers):

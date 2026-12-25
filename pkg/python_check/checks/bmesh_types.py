@@ -174,7 +174,7 @@ x = b.faces.new((b.verts[0], b.verts[5], b.verts[10])); ids(x.verts), len(b.face
 b.faces.new((b.verts[0], b.verts[1]))
 b.faces.new([b.verts[0], b.verts[1], b.verts[5], b.verts[4]])
 b.faces.new([b.verts[0], b.verts[1], b.verts[1]])
-f.material_index = 2; f.smooth = True; x = b.faces.new((b.verts[0], b.verts[5], b.verts[10]), f); x.material_index, x.smooth
+f.material_index = 2; f.smooth = True; x = b.faces.new((b.verts[0], b.verts[5], b.verts[10]), f); x.material_index, x.smooth, x.normal
 b.faces.get([b.verts[0], b.verts[1], b.verts[5], b.verts[4]]).index, b.faces.get([b.verts[0], b.verts[1], b.verts[2]])
 b.faces.sort(key=lambda x: -x.index); b.faces.index_update(); full(b)[2]
 b.faces.active = v
