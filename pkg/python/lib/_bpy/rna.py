@@ -257,6 +257,9 @@ class bpy_struct:
             alive(self)
         except ReferenceError:
             return str(self)
+        if self._path.startswith("shape_keys"):
+            from .keys import text
+            return text(self)
         block = block_of(self._id)
         if block.is_embedded_data:
             from .data import embedded
@@ -479,6 +482,8 @@ class bpy_struct:
     @property
     def id_data(self):
         """The ID data-block this data belongs to."""
+        if self._path.startswith("shape_keys"):
+            return make(class_of(struct("Key")), self._id, "shape_keys")
         return block_of(self._id) if self._id else None
 
     @property
@@ -556,7 +561,7 @@ def alive(obj):
     if obj._data is None and obj._id:
         if not call("doc.has", obj._id):
             raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__)
-        if obj._path and "[" in obj._path and ".at[" not in obj._path and obj._path.partition("[")[0] not in VIRTUAL:
+        if obj._path and "[" in obj._path and ".at[" not in obj._path and obj._path.partition("[")[0].partition(".")[0] not in VIRTUAL:
             try:
                 call("doc.len", obj._id, obj._path)
             except (AttributeError, IndexError):
@@ -564,7 +569,7 @@ def alive(obj):
 
 
 #: Lists that the property system stores as columns of numbers.
-VIRTUAL = {"vertices", "edges", "loops", "polygons", "uv_layers", "attributes", "vertex_colors", "loop_triangles", "color_attributes"}
+VIRTUAL = {"vertices", "edges", "loops", "polygons", "uv_layers", "attributes", "vertex_colors", "loop_triangles", "color_attributes", "shape_keys"}
 
 
 def name_of(obj):
@@ -624,6 +629,9 @@ def extra(obj):
 
 
 def public_path(obj):
+    if obj._path.startswith("shape_keys"):
+        from .keys import inner
+        return inner(obj)
     f = PUBLIC.get(obj.bl_rna.identifier)
     return f(obj) if f else obj._path
 
@@ -1002,6 +1010,9 @@ def checked(value, prop, prefix, owner):
         return value
     if kind == "ENUM":
         names = [i.identifier for i in prop.enum_items]
+        if names == ["DEFAULT"] and isinstance(value, str):
+            # A list that depends on what it is asked for. The function itself looks at the value.
+            return value
         if prop.identifier == "engine" and owner.identifier == "RenderSettings":
             names += [e for e in engines() if e not in names]
         if prop.is_enum_flag:
@@ -1389,7 +1400,8 @@ class bpy_prop_collection:
         fill_flat(seq, values, "foreach_get")
 
     def _item_property(self, attr, name):
-        p = self._prop.fixed_type.find(attr)
+        source = self._source() if self._items is None else None
+        p = (getattr(source, "item_type", None) or self._prop.fixed_type).find(attr)
         if p is None or p.type in ("STRING", "POINTER", "COLLECTION") or p.type == "ENUM" and False:
             raise AttributeError("%s(..) '%s.%s[...]' elements have no attribute '%s'" % (
                 name, self._obj.bl_rna.identifier, self._prop.identifier, attr) if p is None else

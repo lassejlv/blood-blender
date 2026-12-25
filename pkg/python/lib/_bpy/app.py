@@ -183,6 +183,9 @@ icons.new_triangles, icons.new_triangles_from_file, icons.release = new_triangle
 
 # Translations
 
+_TEXT = {}
+
+
 class Translations(Info):
     """This object contains some data/methods regarding internationalization in Blender."""
     __slots__ = ()
@@ -208,6 +211,12 @@ class Translations(Info):
     def unregister(self, module_name):
         if self._messages.pop(module_name, None) is None:
             raise ValueError("bpy.app.translations.unregister: translations message cache does not contain any data for addon '%s'" % module_name)
+
+    def __getattribute__(self, name):
+        # The same function each time, as Blender's module gives.
+        if name.startswith("pgettext"):
+            return _TEXT.setdefault(name, object.__getattribute__(self, name))
+        return object.__getattribute__(self, name)
 
     @staticmethod
     def _find(msgid, msgctxt):

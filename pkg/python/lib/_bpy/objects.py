@@ -804,7 +804,7 @@ def id_type_updated(self, id_type):
 
 
 def visible_objects(self=None):
-    return [o.evaluated_get(None) for o, _, visible, _ in call("scene.visibility") if visible]
+    return [make(type(o), o._id | EVALUATED, "") for o, _, visible, _ in call("scene.visibility") if visible]
 
 
 sources["Depsgraph.objects"] = CollectionSource(lambda s: len(visible_objects()), lambda s, i: visible_objects()[i], lambda s: [o.name for o in visible_objects()])
@@ -823,6 +823,27 @@ sources["Depsgraph.object_instances"] = CollectionSource(lambda s: len(visible_o
 
 
 # Lights and cameras
+
+@function("Camera.view_frame")
+def view_frame(self, scene=None):
+    """BKE_camera_view_frame"""
+    x, y = 1.0, 1.0
+    if scene is not None:
+        r = scene.render
+        w, h = r.resolution_x * r.pixel_aspect_x, r.resolution_y * r.pixel_aspect_y
+        fit = self.sensor_fit
+        if fit == "AUTO":
+            fit = "HORIZONTAL" if w >= h else "VERTICAL"
+        x, y = (1.0, h / w) if fit == "HORIZONTAL" else (w / h, 1.0)
+    if self.type == "ORTHO":
+        size, depth = 0.5 * self.ortho_scale, -1.0
+    else:
+        size = 0.5
+        depth = size * self.lens / (-0.5 * (self.sensor_height if self.sensor_fit == "VERTICAL" else self.sensor_width))
+    a, b = self.shift_x * size * 2.0, self.shift_y * size * 2.0
+    from mathutils import Vector
+    return tuple(Vector((a + i * size * x, b + j * size * y, depth)) for i, j in ((1, 1), (1, -1), (-1, -1), (-1, 1)))
+
 
 @getter("Camera.angle", "Camera.angle_x")
 def camera_angle(self):
@@ -846,11 +867,6 @@ def set_camera_angle(self, v):
 def set_camera_angle_y(self, v):
     from math import tan
     self.lens = self.sensor_height / 2.0 / tan(v / 2.0)
-
-
-@function("Object.shape_key_add", "Object.shape_key_remove")
-def shape_keys(self, *args):
-    raise NotImplementedError("shape keys are not in this port of Blender yet")
 
 
 def _parent_inverse():

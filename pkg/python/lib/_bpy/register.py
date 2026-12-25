@@ -136,6 +136,11 @@ def register_class(cls, /):
         schema.forget(identifier)
         raise
     if kind in ("Operator", "Macro"):
+        # What an operator is called with has a type of its own, so that the class only lists what every operator has.
+        of = schema.Struct(identifier, {"n": cls.__name__, "d": text, "b": "OperatorProperties", "p": []})
+        for name in list(s.own):
+            of.add(s.own.pop(name))
+        type.__setattr__(cls, "_given", of)
         type.__setattr__(cls, "bl_idname", identifier)
         type.__setattr__(cls, "_call", classmethod(call_macro if kind == "Macro" else call_operator))
         type.__setattr__(cls, "_can", classmethod(can_run))
@@ -160,13 +165,15 @@ def unregister_class(cls, /):
     if hasattr(cls, "unregister"):
         cls.unregister()
     s = cls.__dict__["bl_rna"]
-    for name in s.own:
+    given = cls.__dict__.get("_given")
+    for name in given.own if given else s.own:
         if name in cls.__dict__:
             type.__delattr__(cls, name)
     if s.identifier in ops.registered:
         del ops.registered[s.identifier]
         type.__delattr__(cls, "_call")
         type.__delattr__(cls, "_can")
+        type.__delattr__(cls, "_given")
     elif "_key" in cls.__dict__:
         found.pop(cls._key, None)
         type.__delattr__(cls, "_key")
@@ -210,7 +217,7 @@ def new_operator(cls, kw):
     self._data = {}
     from .rna import checked
     for k, v in own.items():
-        p = cls.bl_rna.own.get(k)
+        p = cls._given.own.get(k)
         if p is None:
             raise TypeError('%s: keyword "%s" unrecognized' % (PREFIX, k))
         if p.type == "COLLECTION":
@@ -221,7 +228,7 @@ def new_operator(cls, kw):
             from .properties import assign
             assign(self, p, v, PREFIX)
         else:
-            v = checked(v, p, PREFIX, cls.bl_rna)
+            v = checked(v, p, PREFIX, cls._given)
             if p.type == "FLOAT":
                 from mathutils._base import single
                 v = single(v) if p.is_array else single([v])[0]

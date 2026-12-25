@@ -329,7 +329,7 @@ BUILT_IN = (("position", "FLOAT_VECTOR", "POINT", "vertices", "co"), (".edge_ver
 
 def every(n):
     own = [(name, type, domain, call("mesh.count", n, list_name)) for name, type, domain, list_name, _ in BUILT_IN]
-    return own + [a for a in listed(n) if a[0] not in (b[0] for b in BUILT_IN)]
+    return own + [a for a in listed(n) if a[0] not in (b[0] for b in BUILT_IN) and not a[0].startswith(".shape_key.")]
 
 
 class Attributes(CollectionSource):

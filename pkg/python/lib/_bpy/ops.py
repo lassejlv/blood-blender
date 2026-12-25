@@ -98,7 +98,7 @@ def operator_struct(name):
         return None
     cls = registered.get(name)
     if cls is not None:
-        return cls.bl_rna
+        return cls._given
     s = _structs.get(name)
     if s is None and name in known():
         info = call("ops.info", lower(name))
