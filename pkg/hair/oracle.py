@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Runs an operator on hair curves in the real Blender.
+
+A case has: objects, a list of
+    {"name", "shape": a name in the file shapes, "attributes": {name: [domain, type, values]}, "data": {property: value},
+     "active_attribute": name, "matrix": [16 numbers, row by row]}
+meshes, a list of {"name", "verts", "faces", "uv": [a pair for each corner], "matrix"}; "surface" of an object names one.
+mode (EDIT, SCULPT_CURVES or OBJECT), feature, props, and times. The first object is active, or the
+one that active names, and all are selected.
+With show, what the objects show is compared too. With forget_unused, handles count as zero on curves that are not Bezier curves, and weights on those that are not NURBS
+curves; without a curve of that type they are left out. They mean nothing there, and after a change of type Blender has whatever was in memory.
+
+A shape has sizes, positions, types (one for each curve) and attributes as above. An attribute whose values are a number, or
+"even", "thirds" or "none", gets that number everywhere, or true at every second, third or no element.
+"""
+import json
+
+import bpy
+import numpy
+
+import drivers
+import items
+
+FIELD = {"FLOAT_VECTOR": "vector", "FLOAT2": "vector", "FLOAT_COLOR": "color", "BYTE_COLOR": "color"}
+
+
+def spread(values, count):
+    if isinstance(values, str):
+        step = {"even": 2, "thirds": 3, "none": count + 1}[values]
+        return [i % step == step - 1 for i in range(count)]
+    return values if isinstance(values, list) else [values] * count
+
+
+def set_attribute(cu, name, spec):
+    domain, kind, values = spec
+    a = cu.attributes.get(name) or cu.attributes.new(name, kind, domain)
+    values = numpy.array(spread(values, len(a.data)))
+    a.data.foreach_set(FIELD.get(kind, "value"), values.astype({"BOOLEAN": bool, "INT": numpy.int32, "INT8": numpy.int32}.get(kind, numpy.float32)).ravel())
+
+
+def add(spec, shapes):
+    shape = shapes[spec["shape"]]
+    cu = bpy.data.hair_curves.new(spec["name"])
+    cu.add_curves(shape["sizes"])
+    cu.position_data.foreach_set("vector", numpy.array(shape["positions"], numpy.float32).ravel())
+    for kind in sorted(set(shape.get("types", ()))):
+        cu.set_types(type=kind, indices=[i for i, k in enumerate(shape["types"]) if k == kind])
+    for name, a in {**shape.get("attributes", {}), **spec.get("attributes", {})}.items():
+        set_attribute(cu, name, a)
+    for key, value in spec.get("data", {}).items():
+        setattr(cu, key, value)
+    if "surface" in spec:
+        cu.surface = bpy.data.objects[spec["surface"]]
+    if "active_attribute" in spec:
+        cu.attributes.active = cu.attributes[spec["active_attribute"]]
+    return show(spec, cu)
+
+
+def show(spec, data):
+    ob = bpy.data.objects.new(spec["name"], data)
+    bpy.context.collection.objects.link(ob)
+    if "matrix" in spec:
+        ob.matrix_world = drivers.matrix(spec["matrix"])
+    return ob
+
+
+def add_mesh(spec):
+    me = bpy.data.meshes.new(spec["name"])
+    me.from_pydata(spec["verts"], [], spec["faces"])
+    if "uv" in spec:
+        me.uv_layers.new(name="UVMap").uv.foreach_set("vector", numpy.array(spec["uv"], numpy.float32).ravel())
+    return show(spec, me)
+
+
+def state(ob, w, forget=False):
+    names = {a.name for a in ob.data.attributes} - {"position"}
+    unused = {"handle_left": 2, "handle_right": 2, "handle_type_left": 2, "handle_type_right": 2, "nurbs_weight": 3}
+    for name in (names & set(unused) if forget else ()):
+        data = ob.data.attributes[name].data
+        kinds = ob.data.attributes.get("curve_type")
+        if not kinds or unused[name] not in [k.value for k in kinds.data]:
+            names.discard(name)
+            continue
+        for i, c in enumerate(ob.data.curves):
+            if kinds.data[i].value != unused[name]:
+                for i in range(c.first_point_index, c.first_point_index + c.points_length):
+                    if hasattr(data[i], "vector"):
+                        data[i].vector = (0, 0, 0)
+                    else:
+                        data[i].value = 0
+    return items.curves(ob.data, w, names)
+
+
+def everything(w, forget=False):
+    obs = sorted((o for o in bpy.data.objects if o.type == "CURVES"), key=lambda o: o.name)
+    lines, out = [], {}
+    for ob in obs:
+        lines.append("%s %s %s %s" % (ob.name, ob.data.name, ob.data.selection_domain, ob.mode))
+        if ob.parent:
+            on = ob.data.surface
+            lines.append("%s on %s %s, child of %s, rest %s" % (ob.name, on.name, ob.data.surface_uv_map, ob.parent.name, str(on.add_rest_position_attribute).lower()))
+            out[ob.name + " inverse"] = items.transforms([ob.matrix_parent_inverse], w)
+        for m in ob.modifiers:
+            tree = m.node_group
+            lines.append("%s has %s: %s, %s, %d links" % (ob.name, m.name, tree.name, " ".join(sorted(n.bl_idname for n in tree.nodes)), len(tree.links)))
+        out[ob.name + " curves"] = state(ob, w, forget)
+        out[ob.name + " place"] = items.values([*ob.location, *ob.rotation_euler, *ob.scale], w, 3)
+    out["scene"] = items.text(lines)
+    return out
+
+
+class Plain:
+    """Takes the place of the writer where a state is only compared."""
+
+    def array(self, values, kind="f32"):
+        return numpy.asarray(values, numpy.float32).ravel().tolist()
+
+
+def run(case, w):
+    with open(case["shapes"]) as f:
+        shapes = json.load(f)
+    bpy.ops.object.select_all(action="DESELECT")
+    for spec in case.get("meshes", ()):
+        add_mesh(spec)
+    obs = [add(spec, shapes) for spec in case["objects"]]
+    bpy.context.view_layer.objects.active = obs[0] if obs else None
+    for ob in obs:
+        ob.select_set(True)
+    if "active" in case:
+        bpy.context.view_layer.objects.active = bpy.data.objects[case["active"]]
+        bpy.context.view_layer.objects.active.select_set(True)
+    with drivers.window_override():
+        mode = case.get("mode", "EDIT")
+        if mode != "OBJECT" and obs:
+            bpy.ops.object.mode_set(mode=mode)
+        before = everything(Plain())
+        module, op = case["feature"][3:].split(".")
+        for _ in range(case.get("times", 1)):
+            result = getattr(getattr(bpy.ops, module), op)("EXEC_DEFAULT", **case.get("props", {}))
+            if "FINISHED" not in result:
+                raise RuntimeError("the operator answered %s" % sorted(result))
+        changed = everything(Plain()) != before
+        out = everything(w, case.get("forget_unused"))
+        if case.get("show"):
+            graph = bpy.context.evaluated_depsgraph_get()
+            for ob in obs:
+                shown = ob.evaluated_get(graph).evaluated_geometry()
+                out[ob.name + " shown"] = items.curves(shown.curves, w, ())
+        return {"out": out, "changed": changed}
