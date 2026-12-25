@@ -46,7 +46,7 @@ check("links_mute", [with_(ROW, path=[[-220, 300], [-220, 0], [-200, -300]]), wi
 check("link_make", [
     with_({**ROW, "links": []}, **{"nodes": picked(ROW, ["Grid", "Set Position"])["nodes"]}), with_({**picked(ROW, ["Grid", "Set Position", "Join-all", "Group Output"]), "links": []}), with_({**picked(ROW, ["Cube.big", "Set Position"])}, props={"replace": True}), with_({**picked(ROW, ["Cube.big", "Set Position"])}),
     with_({**picked(SHADE, ["Noise", "Shader"]), "links": []}), with_({**picked(SHADE, ["Voronoi", "Hue", "Shader"]), "links": []}), with_({**picked(REROUTES, ["Value", "R1", "Math"]), "links": []}),
-    with_({**SHADE, "links": [], "nodes": [{**n, "s": int(n["n"] in ("Noise", "Shader")), **({"marked": [["i", "Roughness"], ["i", "Metallic"]]} if n["n"] == "Shader" else {})} for n in SHADE["nodes"]]}),
+    with_({**picked(SHADE, ["Noise", "Shader"], "Noise"), "links": []}, before=[["node.select", {"at": [-260, 82], "socket_select": True, "extend": True}], ["node.select", {"at": [-260, 60], "socket_select": True, "extend": True}]]),
 ])
 check("add_node", [
     with_(ROW, cursor=[120, -80], props={"type": "GeometryNodeMeshCone"}), with_(ROW, props={"type": "ShaderNodeMath", "settings": [{"name": "operation", "value": "'MULTIPLY'"}, {"name": "inputs[\"Value\"].default_value", "value": "1.0"}]}),

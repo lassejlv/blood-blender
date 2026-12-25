@@ -8,7 +8,7 @@ used = set(re.findall(r'"((?:GeometryNode|FunctionNode|ShaderNode|NodeClosure|No
 lines = []
 for line in (HERE.parent / "wired/wired.blood").read_text().splitlines():
     m = re.match(r"\s+r\.(?:types\.)?add\w*\((\w+)\.(\w+)\.\w+\(\)\)", line)
-    if m and (m[1] in ("node_editor", "value_nodes") or m[2] == "ModifierAdd" or m[1] == "geonodes" and ".node_type" in line and re.match("Node|GeometryNodeGroup", m[2]) or m[1].startswith("geonodes") and m[2] in used):
+    if m and (m[1] in ("node_editor", "value_nodes") or m[2] == "ModifierAdd" or m[1] == "geonodes" and ".node_type" in line and re.match("Node|GeometryNodeGroup", m[2]) or (m[1], m[2]) == ("geonodes", "Nodes") or m[1].startswith("geonodes") and m[2] in used):
         lines.append(line)
 (HERE / "registry.blood").write_text("""// SPDX-License-Identifier: GPL-3.0-or-later
 // Written by registry.py.

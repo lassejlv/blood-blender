@@ -6,7 +6,7 @@ Blender with a window is started, and it answers one case after the other. A cas
 
     tree       geometry (as it is without), shader, world or compositor
     nodes      {"t": type, "n": name, "at": [x, y], "s": selected, "p": frame, "set": {property: value}, "in": {socket: value},
-                "group": a name in groups, "hide", "mute", "w", "label", "color", "closed", "hidden": [sockets], "marked": [["i" or "o", socket]]}
+                "group": a name in groups, "hide", "mute", "w", "label", "color", "closed", "hidden": [sockets]}
     links      [from, socket, to, socket, muted]
     pairs      the two ends of a zone
     active     a node
@@ -14,7 +14,7 @@ Blender with a window is started, and it answers one case after the other. A cas
     item       the active item of the interface
     groups     {name: a tree with nodes, links and interface}
     enter      group nodes that are entered, from the outside in
-    before     [operator, properties] that run first
+    before     [operator, properties] that run first; "at" in the properties is a place among the nodes
     props      the properties of the operator. "at", "box", "circle" and "path" instead of them are places among the nodes.
     drag       places for an operator that follows the mouse: the button goes down at the first and up at the last
     none       the object has no modifier or material
@@ -114,8 +114,6 @@ def build(tree, spec):
         for k in n.get("hidden", ()):
             s = [s for s in [*node.inputs, *node.outputs] if s.identifier == k]
             s[0].hide = True
-        for side, k in n.get("marked", ()):
-            socket(node.inputs if side == "i" else node.outputs, k).select = True
     for a, b in spec.get("pairs", ()):
         tree.nodes[a].pair_with_output(tree.nodes[b])
     for n in spec.get("nodes", ()):
@@ -146,7 +144,7 @@ def look(tree):
         # A frame that fits its nodes has the size the window gave it.
         places += [*n.location_absolute, n.width]
         if n.use_custom_color:
-            places += n.color
+            places += [*n.color]
         for side, ss in (("in", n.inputs), ("out", n.outputs)):
             for s in ss:
                 if not s.enabled:
@@ -244,9 +242,13 @@ def steps(case):
         bpy.ops.view2d.reset()
         space.cursor_location = case.get("cursor", (0, 0))
         bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
-        for name, props in case.get("before", ()):
-            module, func = name.split(".")
+    for name, props in case.get("before", ()):
+        module, func = name.split(".")
+        if "at" in props:
+            props["location"] = region.view2d.view_to_region(*props.pop("at"), clip=False)
+        with context.temp_override(**here):
             getattr(getattr(bpy.ops, module), func)(**props)
+    with context.temp_override(**here):
         bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
         before = everything(space, region, case)
     to = lambda x, y: region.view2d.view_to_region(x, y, clip=False)
@@ -260,6 +262,8 @@ def steps(case):
         props["radius"] = case["circle"][2]
     if "path" in case:
         props["path"] = [{"name": "", "loc": to(*p), "time": 0.0} for p in case["path"]]
+    # Drawing sets the cursor to where the mouse is.
+    space.cursor_location = case.get("cursor", (0, 0))
     module, name = case["feature"][3:].split(".")
     operator = getattr(getattr(bpy.ops, module), name)
     if "drag" in case:
@@ -296,8 +300,12 @@ def steps(case):
         bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
         out = everything(space, region, case)
     changed = out != before
+    # Where the view starts is not the same on both sides.
+    if "view" in out and out["view"] == before["view"]:
+        del out["view"]
     if not case.get("drag"):
-        out["status"] = [next(iter(answer - {"PASS_THROUGH"}), "PASS_THROUGH")]
+        # Some operators change the selection and still say that they did nothing.
+        out["status"] = ["FINISHED" if changed else next(iter(answer - {"PASS_THROUGH"}), "PASS_THROUGH")]
     return {"out": out, "changed": changed}
 
 
@@ -305,6 +313,8 @@ def main():
     folder, parent = Path(sys.argv[-2]), int(sys.argv[-1])
     bpy.context.preferences.view.show_splash = False
     bpy.context.preferences.view.smooth_view = 0
+    # Without this Blender does not look at the property "linked" of node.duplicate.
+    bpy.context.preferences.edit.use_duplicate_node_tree = True
     state = {"n": 1, "doing": None}
 
     def tick():
