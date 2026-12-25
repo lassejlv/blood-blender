@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports what node_geo_xpbd_solver.cc does with meshes that points and curves bump into, and
+// GEO_xpbd_constraint_{collision,friction}_{face,edge}.hh and GEO_xpbd_constraint_math.hh.
+
+namespace geonodes_scene
+
+/// A mesh at one moment, with what it takes to search it.
+struct Hull { places: Vec<math.Vec3>, normals: Vec<math.Vec3>, corners: Vec<u32>, tris: Vec<[u32; 3]>, edges: Vec<[u32; 2]>, faces: geom.BvhTree, wires: geom.BvhTree }
+
+fn hull_of(m: core.Mesh, places: Vec<math.Vec3>, wires: bool) -> Hull {
+    let moved = m.clone()
+    moved.positions = places.clone()
+    let tris = geom.corner_tris_calc(places.view_of(), m.face_offsets.view_of(), m.corner_verts.view_of())
+    let none: Vec<[u32; 2]> = []
+    Hull {
+        normals: if wires { geonodes.vert_normals(moved) } else { [] },
+        faces: geom.bvhtree_from_corner_tris(places.view_of(), m.corner_verts.view_of(), tris.view_of(), 0.0, 2),
+        wires: geom.bvhtree_from_edges(places.view_of(), if wires { m.edges.view_of() } else { none.view_of() }),
+        places: places.clone(), corners: m.corner_verts.clone(), tris, edges: m.edges.clone(),
+    }
+}
+
+/// `MeshCollider`
+struct Collider {
+    path: str,
+    /// One mesh, or one more than there are substeps when it changes its shape.
+    hulls: Vec<Hull>,
+    from: math.Mat4,
+    to: math.Mat4,
+    margin: f32,
+    friction: f32,
+    soft: f32,
+    edges: bool,
+    /// Points stay inside instead of being pushed out.
+    boundary: bool,
+    scale: f32,
+}
+
+/// How a mesh collider was set up, for all meshes inside its geometry.
+struct ColliderSpec { path: str, margin: f32, friction: f32, soft: f32, deforming: bool, edges: bool, boundary: bool, scale: f32 }
+
+/// `ExternalFaceContacts`
+@derive(std.Default)
+struct FaceContacts { all: Vec<FaceContact> = [], ids: Map<u64, u64> = Map.new() }
+@derive(Copy)
+struct FaceContact {
+    collider: u64, point: u64, radius: f32, at: math.Vec3, motion: math.Vec3, speed: math.Vec3, normal: math.Vec3, margin: f32,
+    static_friction: f32, dynamic_friction: f32, soft: f32, scale: f32,
+    active: bool, lambda: f32, lambda_friction: f32,
+}
+
+/// `ExternalEdgeContacts`
+@derive(std.Default)
+struct EdgeContacts { all: Vec<EdgeContact> = [], ids: Map<u64, u64> = Map.new() }
+@derive(Copy)
+struct EdgeContact {
+    collider: u64, a: u64, b: u64, radius_a: f32, radius_b: f32, at: math.Vec3, motion: math.Vec3, speed: math.Vec3, along: math.Vec3, normal: math.Vec3, margin: f32,
+    static_friction: f32, dynamic_friction: f32, soft: f32, scale: f32,
+    active: bool, mix: f32, lambda: f32, lambda_friction: f32,
+}
+
+fn contact_key(collider: u64, point: u64) -> u64 { collider * 4294967296 + point }
+
+fn placed(m: math.Mat4, v: math.Vec3) -> math.Vec3 { m.transform_point3(v) }
+fn pointed(m: math.Mat4, v: math.Vec3) -> math.Vec3 { m.transform_vector3(v) }
+/// A normal goes through the transpose of the inverse.
+fn normal_through(inverse_of: math.Mat4, n: math.Vec3) -> math.Vec3 {
+    math.Vec3 { x: geom.dot3(inverse_of.x_axis.truncate(), n), y: geom.dot3(inverse_of.y_axis.truncate(), n), z: geom.dot3(inverse_of.z_axis.truncate(), n) }
+}
+
+/// `is_inside_ray_using_rays`: three rays vote. One that hits nothing comes from outside.
+fn is_inside(h: Hull, at: math.Vec3, toward: math.Vec3) -> bool {
+    let near = direction(toward).0
+    let count = 0i32
+    for d in [math.Vec3 { x: 0.125, y: -0.164, z: 0.172 }, math.Vec3 { x: 0.176, y: 0.197, z: -0.176 }, math.Vec3 { x: -0.140, y: 0.151, z: -0.126 }] {
+        let ray = geom.BvhRay { origin: at, direction: direction(geom.add3(near, d)).0, radius: 0.0 }
+        let hit = h.faces.ray_cast_corner_tris(h.places.view_of(), h.corners.view_of(), h.tris.view_of(), ray, geom.bvh_hit_none(geom.BVH_RAYCAST_DIST_MAX))
+        if hit.index < 0 { return false }
+        count += if geom.dot3(ray.direction, hit.no) > 0.0 { 1 } else { -1 }
+        if count.abs() >= 2 { break }
+    }
+    count > 0
+}
+
+/// `get_closest_mesh_edge_contact`: the place on the nearest edge, how far along it is, and which one.
+fn nearest_edge(h: Hull, a: math.Vec3, b: math.Vec3, reach: f32) -> Option<(math.Vec3, f32, u64)> {
+    let (along, length) = direction(geom.sub3(b, a))
+    let hit = h.wires.ray_cast(geom.BvhRay { origin: a, direction: along, radius: reach }, geom.bvh_hit_none(length)) { index, mut hit =>
+        let e = h.edges[index.to_u64()]
+        let (on, there) = geom.isect_seg_seg_v3(a, b, h.places[e[0].to_u64()], h.places[e[1].to_u64()])
+        let far = geom.dist_sq3(on, there)
+        if far <= hit.dist * hit.dist {
+            hit.dist = std.f32.sqrt(far)
+            hit.index = index
+            hit.co = there
+        }
+    }
+    if hit.index < 0 { return .None }
+    let i = hit.index.to_u64()
+    let (v0, v1) = (h.places[h.edges[i][0].to_u64()], h.places[h.edges[i][1].to_u64()])
+    let whole = geom.dist_sq3(v1, v0)
+    .Some((hit.co, if whole == 0.0 { 0.0 } else { std.f32.sqrt(geom.dist_sq3(hit.co, v0) / whole) }, i))
+}
+
+/// One substep: which it is, and how far the whole step is at its start and its end.
+@derive(Copy)
+struct Substep { index: u64, from: f32, to: f32 }
+
+/// `gather_contacts__mesh_collider`, for the points and curves of one chunk.
+fn Body.meet(mut b: Body, now: u64, c: Collider, id: u64, step: Substep, delta: f32, points: (u64, u64), curves: (u64, u64), had_faces: FaceContacts, had_edges: EdgeContacts) {
+    let moving = c.hulls.len() > 1
+    let at_end = if moving { step.index + 1 } else { 0 }
+    let at_start = if moving { step.index } else { 0 }
+    let (here, before) = (geonodes.mix_matrices(c.from, c.to, step.to), geonodes.mix_matrices(c.from, c.to, step.from))
+    let back = core.invert(here)
+    // Only a uniform scale is right, as in Blender.
+    let grow = std.num.max(geom.len3(back.x_axis.truncate()), std.num.max(geom.len3(back.y_axis.truncate()), geom.len3(back.z_axis.truncate())))
+    let margin = inverse(grow) * c.margin
+    let factor = inverse(delta * delta)
+    let reach = 120.0 * delta
+    let side: f32 = if c.boundary { -1.0 } else { 1.0 }
+    let soft = std.num.max(0.0f32, factor * c.soft)
+    for i in points.0..points.1 {
+        if b.fixed[i] { continue }
+        let place = b.places[now][i]
+        let there = placed(back, place)
+        let radius = b.radius[i]
+        let limit = reach + grow * radius
+        let near = c.hulls[at_end].faces.nearest_on_corner_tris(c.hulls[at_end].places.view_of(), c.hulls[at_end].corners.view_of(), c.hulls[at_end].tris.view_of(), there, geom.bvh_nearest_none(limit * limit))
+        if near.index < 0 { continue }
+        let t = c.hulls[at_end].tris[near.index.to_u64()]
+        let v: [u64; 3] = [0; 3]
+        for k in 0u64..3 { v[k] = c.hulls[at_end].corners[t[k].to_u64()].to_u64() }
+        let w = geom.interp_weights_tri_v3(c.hulls[at_end].places[v[0]], c.hulls[at_end].places[v[1]], c.hulls[at_end].places[v[2]], near.co)
+        let toward = geom.sub3(near.co, there)
+        // The normal says little at the edge of a triangle.
+        let inside = if w.x.abs() < 1.0e-3 || w.y.abs() < 1.0e-3 || w.z.abs() < 1.0e-3 { is_inside(c.hulls[at_end], there, toward) } else { geom.dot3(toward, near.no) > 0.0 }
+        let at = placed(here, near.co)
+        let was = near.co
+        if moving {
+            let (p0, p1, p2) = (c.hulls[at_start].places[v[0]], c.hulls[at_start].places[v[1]], c.hulls[at_start].places[v[2]])
+            was = geom.madd3(geom.madd3(geom.mul3(p0, w.x), p1, w.y), p2, w.z)
+        }
+        let motion = geom.sub3(at, placed(before, was))
+        let axis = geom.mul3(geom.mul3(geom.sub3(place, at), if inside { -1.0 } else { 1.0 }), side)
+        if axis.x.abs() <= 1.0e-6 && axis.y.abs() <= 1.0e-6 && axis.z.abs() <= 1.0e-6 { axis = geom.mul3(normal_through(back, near.no), side) }
+        let key = contact_key(id, i)
+        let n = FaceContact {
+            collider: id, point: i, radius, at, motion, speed: if delta != 0.0 { divided(motion, delta) } else { ZERO3 }, normal: direction(axis).0, margin,
+            static_friction: std.f32.sqrt(b.static_friction[i] * c.friction), dynamic_friction: std.f32.sqrt(b.dynamic_friction[i] * c.friction), soft, scale: c.scale,
+            // Forces start at zero in every substep, and only this is kept.
+            active: if had_faces.ids.get_cloned(key) is .Some(k) { had_faces.all[k].active } else { false }, lambda: 0.0, lambda_friction: 0.0,
+        }
+        let _ = b.faces.ids.insert(key, b.faces.all.len())
+        b.faces.all.push(n)
+    }
+    if !c.edges { return }
+    for q in curves.0..curves.1 {
+        for i in b.curves[q].to_u64()..std.num.max(b.curves[q + 1], b.curves[q] + 1).to_u64() - 1 { b.meet_edge(now, c, id, i, (here, before, back), (grow, margin, soft, reach, side), (at_start, at_end), delta, had_edges) }
+    }
+}
+
+fn Body.meet_edge(mut b: Body, now: u64, c: Collider, id: u64, i: u64, m: (math.Mat4, math.Mat4, math.Mat4), f: (f32, f32, f32, f32, f32), when: (u64, u64), delta: f32, had: EdgeContacts) {
+    if b.fixed[i] && b.fixed[i + 1] { return }
+    let (here, before, back) = m
+    let (grow, margin, soft, reach, side) = f
+    let (ra, rb) = (b.radius[i], b.radius[i + 1])
+    let end = when.1
+    let .Some((on, along, e)) = nearest_edge(c.hulls[end], placed(back, b.places[now][i]), placed(back, b.places[now][i + 1]), reach + grow * std.num.max(ra, rb)) else { return }
+    let (v0, v1) = (c.hulls[end].edges[e][0].to_u64(), c.hulls[end].edges[e][1].to_u64())
+    let at = placed(here, on)
+    let was = on
+    if when.0 != end { was = geom.madd3(geom.mul3(c.hulls[when.0].places[v0], 1.0 - along), c.hulls[when.0].places[v1], along) }
+    let motion = geom.sub3(at, placed(before, was))
+    let line = direction(pointed(here, direction(geom.sub3(c.hulls[end].places[v1], c.hulls[end].places[v0])).0)).0
+    let up = normal_through(back, geom.mul3(geom.add3(c.hulls[end].normals[v0], c.hulls[end].normals[v1]), 0.5))
+    let normal = direction(geom.cross3(geom.cross3(line, up), line)).0
+    let key = contact_key(id, i)
+    let kept = had.ids.get_cloned(key)
+    let old = if kept is .Some(k) { (had.all[k].active, had.all[k].mix, had.all[k].lambda, had.all[k].lambda_friction) } else { (false, 0.0f32, 0.0f32, 0.0f32) }
+    let n = EdgeContact {
+        collider: id, a: i, b: i + 1, radius_a: ra, radius_b: rb, at, motion, speed: if delta != 0.0 { divided(motion, delta) } else { ZERO3 }, along: line, normal: geom.mul3(normal, side), margin,
+        static_friction: both(b.static_friction[i] * c.friction, b.static_friction[i + 1] * c.friction), dynamic_friction: both(b.dynamic_friction[i] * c.friction, b.dynamic_friction[i + 1] * c.friction),
+        soft, scale: c.scale, active: old.0, mix: old.1, lambda: old.2, lambda_friction: old.3,
+    }
+    let _ = b.edges.ids.insert(key, b.edges.all.len())
+    b.edges.all.push(n)
+}
+
+fn both(a: f32, b: f32) -> f32 { let (x, y) = (std.f32.sqrt(a), std.f32.sqrt(b)); std.f32.sqrt(x * x + y * y) }
+
+/// `CollisionFaceConstraintSet`
+fn Body.solve_faces(mut b: Body, now: u64, mut r: Residue) {
+    for k in 0..b.faces.all.len() {
+        let c = b.faces.all[k]
+        let m = b.inv_mass[c.point]
+        if m <= 0.0 { b.faces.all[k].active = false; continue }
+        let at = b.places[now][c.point]
+        let off = geom.dot3(geom.sub3(at, c.at), c.normal) - c.margin - c.radius
+        b.faces.all[k].active = off < 0.0
+        if !(off < 0.0) { continue }
+        let error = off + c.soft * c.lambda
+        let step = -off / (m + c.soft)
+        let by = geom.mul3(c.normal, step * m)
+        let lambda = c.lambda + step
+        b.faces.all[k].lambda = lambda
+        let v = geom.sub3(geom.sub3(at, b.places[1 - now][c.point]), c.motion)
+        let slide = geom.sub3(v, geom.mul3(c.normal, geom.dot3(v, c.normal)))
+        let limit = c.static_friction * lambda
+        if geom.len_sq3(divided(slide, m + c.soft)) < limit * limit { by = geom.sub3(by, divided(geom.mul3(slide, m), m + c.soft)) }
+        b.push(now, c.point, by)
+        r.add(error * error * c.scale)
+    }
+}
+
+/// `closest_on_segment_to_ray`, held to the segment: how far along each.
+fn segment_to_ray(a: math.Vec3, b: math.Vec3, from: math.Vec3, along: math.Vec3) -> (f32, f32) {
+    let (s, d) = (geom.sub3(b, a), geom.sub3(a, from))
+    let (x, y, z) = (geom.dot3(s, d), geom.dot3(along, d), geom.dot3(s, along))
+    let length = geom.len_sq3(s)
+    if length <= 1.0e-9 { return (0.0, y) }
+    let by = length - z * z
+    let k = std.f32.clamp(if by == 0.0 { 0.0 } else { (z * y - x) / by }, 0.0, 1.0)
+    (k, z * k + y)
+}
+
+/// `intersect_plane`: where a segment goes through the plane of an edge and its normal.
+fn through_plane(a: math.Vec3, b: math.Vec3, from: math.Vec3, along: math.Vec3, normal: math.Vec3) -> Option<math.Vec3> {
+    let side = geom.cross3(along, normal)
+    let length = geom.dot3(side, geom.sub3(a, b))
+    if length.abs().to_f64() < 1.0e-9 { return .None }
+    let k = geom.dot3(side, geom.sub3(a, from)) / length
+    if k < 0.0 || k > 1.0 { .None } else { .Some(geom.interp3(a, b, k)) }
+}
+
+/// `CollisionEdgeConstraintSet`
+fn Body.solve_edges(mut b: Body, now: u64, mut r: Residue) {
+    for k in 0..b.edges.all.len() {
+        let c = b.edges.all[k]
+        let (ma, mb) = (b.inv_mass[c.a], b.inv_mass[c.b])
+        let (pa, pb) = (b.places[now][c.a], b.places[now][c.b])
+        b.edges.all[k].active = false
+        if ma <= 0.0 && mb <= 0.0 { continue }
+        let (mix, along) = segment_to_ray(pa, pb, c.at, c.along)
+        b.edges.all[k].mix = mix
+        let (wa, wb) = ((1.0 - mix) * ma, mix * mb)
+        if wa <= 0.0 && wb <= 0.0 { continue }
+        let (on, line) = (geom.interp3(pa, pb, mix), geom.madd3(c.at, c.along, along))
+        let gap = geom.sub3(line, on)
+        if through_plane(pa, pb, c.at, c.along, c.normal) is .Some(x) && geom.dot3(geom.sub3(x, c.at), c.normal) < 0.0 { gap = geom.sub3(geom.mul3(c.along, 2.0 * geom.dot3(c.along, gap)), gap) }
+        let normal = direction(gap).0
+        let radius = c.radius_a * (1.0 - mix) + c.radius_b * mix
+        let off = -geom.dot3(geom.sub3(geom.madd3(on, normal, radius), geom.madd3(line, c.normal, c.margin)), normal)
+        if off >= 0.0 { continue }
+        let out = geom.mul3(normal, -1.0)
+        let error = off + c.soft * c.lambda
+        let whole = wa + wb + c.soft
+        let step = -off / whole
+        let (by_a, by_b) = (geom.mul3(out, step * wa), geom.mul3(out, step * wb))
+        let lambda = c.lambda + step
+        b.edges.all[k].lambda = lambda
+        let v = geom.sub3(geom.interp3(geom.sub3(pa, b.places[1 - now][c.a]), geom.sub3(pb, b.places[1 - now][c.b]), mix), c.motion)
+        let slide = geom.sub3(v, geom.mul3(out, geom.dot3(v, out)))
+        let limit = c.static_friction * lambda
+        if geom.len_sq3(divided(slide, whole)) < limit * limit {
+            by_a = geom.sub3(by_a, divided(geom.mul3(slide, wa), whole))
+            by_b = geom.sub3(by_b, divided(geom.mul3(slide, wb), whole))
+        }
+        b.edges.all[k].active = true
+        b.push(now, c.a, by_a)
+        b.push(now, c.b, by_b)
+        r.add(error * error * c.scale)
+    }
+}
+
+/// `FrictionFaceConstraintSet` and `FrictionEdgeConstraintSet`, which slow the points down along what they touch.
+fn Body.solve_friction(mut b: Body, delta: f32) {
+    let factor = inverse(delta)
+    for k in 0..b.faces.all.len() {
+        let c = b.faces.all[k]
+        let m = b.inv_mass[c.point]
+        let v = geom.sub3(b.velocity[c.point], c.speed)
+        let (along, length) = direction(geom.sub3(v, geom.mul3(c.normal, geom.dot3(v, c.normal))))
+        let (most, all) = (c.dynamic_friction * factor * c.lambda, length / m)
+        let step = if all < most { all } else { most }
+        b.faces.all[k].lambda_friction += step
+        b.velocity[c.point] = geom.madd3(b.velocity[c.point], along, -m * step)
+    }
+    for k in 0..b.edges.all.len() {
+        let c = b.edges.all[k]
+        let (wa, wb) = ((1.0 - c.mix) * b.inv_mass[c.a], c.mix * b.inv_mass[c.b])
+        let v = geom.sub3(geom.interp3(b.velocity[c.a], b.velocity[c.b], c.mix), c.speed)
+        let (along, length) = direction(geom.sub3(v, geom.mul3(c.normal, geom.dot3(v, c.normal))))
+        let (most, all) = (c.dynamic_friction * factor * c.lambda, length / (wa + wb))
+        let step = if all < most { all } else { most }
+        b.edges.all[k].lambda_friction += step
+        b.velocity[c.a] = geom.madd3(b.velocity[c.a], along, -wa * step)
+        b.velocity[c.b] = geom.madd3(b.velocity[c.b], along, -wb * step)
+    }
+}

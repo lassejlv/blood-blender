@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/uvedit/uvedit_rip.cc: leaves only those corners at a place selected
+// that lie towards the mouse, so that moving them tears the map.
+
+namespace uv_edit
+
+/// `ULData`
+@derive(Copy)
+priv struct Tear {
+    /// The edge is selected; the corner is, but no edge at it; the whole face is.
+    edge: bool = false,
+    single: bool = false,
+    all: bool = false,
+    waiting: bool = false,
+    paired: bool = false,
+    side: bool = false,
+    swapped: bool = false,
+}
+
+priv struct Tears { t: Vec<Tear>, aspect: f32, mouse: math.Vec2 }
+
+/// Rip selected vertices or a selected region
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "uv.rip", name: "Rip UVs")
+pub struct Rip {
+    @core.Rna(name: "Mirror Editing", hidden: true)
+    mirror: bool = false,
+    /// Always confirm operation when releasing button
+    @core.Rna(name: "Confirm on Release", hidden: true)
+    release_confirm: bool = false,
+    /// Use accurate transformation
+    @core.Rna(name: "Accurate", hidden: true)
+    use_accurate: bool = false,
+    /// Mouse location in normalized coordinates, 0.0 to 1.0 is within the image bounds
+    @core.Rna(soft_min: "-100.0", soft_max: "100.0", unit: "xyz")
+    location: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 },
+}
+
+impl ops.Operator for Rip {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_uv(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let r = rules(c)
+        if r.sticky == .SharedVertex { fail .Failed("Rip is not compatible with vertex sticky selection: choose another sticky mode") }
+        let aspect = active_aspect(c)
+        let why: Option<str> = .None
+        let s = open_all(c)
+        let any = false
+        for i in 0..s.all.len() {
+            match s.all[i].rip(p.location, aspect) {
+                .Nothing => {},
+                .Refused(x) => { why = .Some(x.clone()) },
+                .Done => { s.all[i].unwrap_live(c); s.all[i].save(mut c, s.objects[i]); any = true },
+            }
+        }
+        if any { return .Finished }
+        if why is .Some(x) { fail .Failed(x.clone()) }
+        c.warn("No UVs to rip")
+        .Cancelled
+    }
+}
+
+priv enum RipResult { Nothing, Refused(str), Done }
+
+/// `uv_rip_object`
+priv fn Sheet.rip(mut s: Sheet, mouse: math.Vec2, aspect: f32) -> RipResult {
+    s.prepare()
+    let r = Tears { t: Vec.filled(s.bm.l.len(), Tear {}), aspect, mouse }
+    let faces = s.visible_faces()
+    let whole = false
+    for f in faces {
+        let loops = f.loops(s.bm)
+        let all = true
+        for l in loops {
+            if l.has(s.bm, UV) && l.has(s.bm, UV_EDGE) { r.t[l.at()].edge = true; continue }
+            all = false
+            if l.has(s.bm, UV) && !l.prev(s.bm).has(s.bm, UV_EDGE) { r.t[l.at()].single = true }
+        }
+        if all { for l in loops { r.t[l.at()].all = true }; whole = true }
+    }
+    for f in faces { for l in f.loops(s.bm) { if r.t[l.at()].single { r.check_single(s, l) } } }
+    let changed = false
+    if whole {
+        // Whole faces come off as they are: what else is selected is let go.
+        for f in faces {
+            for l in f.loops(s.bm) {
+                if r.t[l.at()].all { continue }
+                changed = changed || l.has(s.bm, UV) || l.has(s.bm, UV_EDGE)
+                l.off(mut s.bm, UV)
+                l.off(mut s.bm, UV_EDGE)
+            }
+        }
+        return if changed { .Done } else { .Nothing }
+    }
+    let (verts, edges) = (false, false)
+    for f in faces {
+        for l in f.loops(s.bm) {
+            let t = r.t[l.at()]
+            let gone: Vec<bmesh.Loop> = []
+            let took: Vec<bmesh.Loop> = []
+            if t.edge {
+                edges = true
+                if t.paired { continue }
+                took = r.pairs(s, l)
+                if r.side_to_leave(s, took) is .Some(side) { for x in took { if r.t[x.at()].side == side { gone.push(x) } } }
+            } else if t.single {
+                verts = true
+                took = r.fan(s, l)
+                for x in took { if !r.t[x.at()].side { gone.push(x) } }
+            } else { continue }
+            for x in gone { s.vert_set(x, false); changed = true }
+            for x in took { r.t[x.at()] = Tear {} }
+        }
+    }
+    if !changed { return if edges { .Refused("Edge must have connected edges") } else if verts { .Refused("Vertex must have connected vertices") } else { .Nothing } }
+    if s.rules.sync { s.flush_from_verts() } else { s.flush_verts_only(false) }
+    .Done
+}
+
+/// `bm_loop_uv_select_single_vert_validate`
+priv fn Tears.check_single(mut r: Tears, s: Sheet, first: bmesh.Loop) {
+    let here = first.v(s.bm).loops(s.bm)
+    here.retain { l => s.share_vert(first, l) }
+    if !here.any({ l => r.t[l.prev(s.bm).at()].edge || r.t[l.at()].edge }) { return }
+    for l in here { r.t[l.at()].single = false }
+}
+
+/// The one other visible face at an edge of the map, if there is exactly one. With `edge` only if
+/// it has the edge selected too. `bm_loop_find_other_radial_loop_with_visible_face`.
+priv fn Tears.other(r: Tears, s: Sheet, l: bmesh.Loop, edge: bool) -> Option<bmesh.Loop> {
+    let out: Option<bmesh.Loop> = .None
+    for x in l.radials(s.bm) {
+        if !s.visible(x.f(s.bm)) || (edge && !r.t[x.at()].edge) || !s.share_edge(l, x) { continue }
+        if out is .Some(_) { return .None }
+        out = .Some(x)
+    }
+    out
+}
+
+/// The next corner round a vertex, over the side that `from` is not on.
+/// `bm_vert_step_fan_loop_uv`.
+priv fn Tears.step(r: Tears, s: Sheet, l: bmesh.Loop, mut from: bmesh.Edge) -> Option<bmesh.Loop> {
+    let v = l.v(s.bm)
+    let over = if l.e(s.bm) == from { l.prev(s.bm) } else { l }
+    from = over.e(s.bm)
+    let .Some(x) = r.other(s, over, false) else { return .None }
+    if x.v(s.bm) == v { .Some(x) } else if x.next(s.bm).v(s.bm) == v { .Some(x.next(s.bm)) } else { .Some(x.prev(s.bm)) }
+}
+
+/// The angle between two directions. `angle_v2v2`.
+priv fn between(a: math.Vec2, b: math.Vec2) -> f32 { uv.vec.angle2(math.Vec2 { x: -a.x, y: -a.y }, math.Vec2.ZERO, math.Vec2 { x: -b.x, y: -b.y }) }
+
+/// The angles from `dir` to the middle of a corner and to the nearer of its edges, and whether that
+/// is the edge before it. `bm_loop_calc_uv_angle_from_dir`.
+priv fn Tears.angles(r: Tears, s: Sheet, l: bmesh.Loop, dir: math.Vec2) -> (f32, f32, bool) {
+    let (p, a, b) = (s.at(l), s.at(l.prev(s.bm)), s.at(l.next(s.bm)))
+    let u = unit2(math.Vec2 { x: p.x - a.x, y: (p.y - a.y) / r.aspect }).0
+    let w = unit2(math.Vec2 { x: p.x - b.x, y: (p.y - b.y) / r.aspect }).0
+    let m = unit2(math.Vec2 { x: u.x - w.x, y: u.y - w.y }).0
+    m = math.Vec2 { x: m.y, y: -m.x }
+    if s.cross(l.f(s.bm)) > 0.0 { m = math.Vec2 { x: -m.x, y: -m.y } }
+    let (before, middle, after) = (between(dir, u), between(dir, m), between(dir, w))
+    if before < after { (middle, before, true) } else { (middle, after, false) }
+}
+
+/// All corners at a place. Those that stay selected get a side. `uv_rip_single_from_loop`.
+priv fn Tears.fan(mut r: Tears, s: Sheet, first: bmesh.Loop) -> Vec<bmesh.Loop> {
+    let all = first.v(s.bm).loops(s.bm)
+    all.retain { l => s.visible(l.f(s.bm)) && s.share_vert(first, l) }
+    let at = s.at(first)
+    let (dir, len) = unit2(math.Vec2 { x: at.x - r.mouse.x, y: (at.y - r.mouse.y) / r.aspect })
+    if len == 0.0 { dir.y = 1.0 }
+    let (best, best_edge, before) = (first, first, false)
+    let (corner_least, edge_least) = (std.f32.MAX, std.f32.MAX)
+    for l in all {
+        r.t[l.at()].single = true
+        r.t[l.at()].side = false
+        let (corner, edge, is_before) = r.angles(s, l, dir)
+        if corner_least == std.f32.MAX || corner < corner_least { corner_least = corner; best = l }
+        edge = std.f32.min(corner, edge)
+        if edge_least == std.f32.MAX || edge < edge_least { edge_least = edge; before = is_before; best_edge = l }
+    }
+    let count: u64 = 1
+    r.t[best.at()].side = true
+    for from in [best.prev(s.bm).e(s.bm), best.e(s.bm)] {
+        let (l, e) = (best, from)
+        while r.step(s, l, mut e) is .Some(x) {
+            if x == best || r.t[x.at()].side { break }
+            count += 1
+            r.t[x.at()].side = true
+            l = x
+        }
+    }
+    // Another fan is at the same place: this one goes as a whole.
+    if count != all.len() { return all }
+    for l in all { r.t[l.at()].side = false }
+    if count <= 2 { r.t[best.at()].side = true; return all }
+    let edge = if before { best_edge.prev(s.bm) } else { best_edge }
+    for x in edge.e(s.bm).loops(s.bm) {
+        if !s.share_edge(edge, x) { continue }
+        let l = if x.v(s.bm) == best.v(s.bm) { x } else { x.next(s.bm) }
+        r.t[l.at()].side = true
+    }
+    all
+}
+
+/// The corners in the pairs at the place of `l` on one side.
+priv fn Tears.on_side(r: Tears, s: Sheet, l: bmesh.Loop, side: bool) -> Vec<bmesh.Loop> {
+    let out = l.v(s.bm).loops(s.bm)
+    out.retain { x => r.t[x.at()].paired && r.t[x.at()].side == side && s.share_vert(l, x) }
+    out
+}
+
+/// `uv_rip_pairs_calc_uv_angle`
+priv fn Tears.angle(r: Tears, s: Sheet, l: bmesh.Loop, side: bool) -> f32 {
+    let sum: f32 = 0.0
+    for x in r.on_side(s, l, side) {
+        let (p, a, b) = (s.at(x), s.at(x.prev(s.bm)), s.at(x.next(s.bm)))
+        let angle = between(math.Vec2 { x: a.x - p.x, y: (a.y - p.y) / r.aspect }, math.Vec2 { x: b.x - p.x, y: (b.y - p.y) / r.aspect })
+        if std.f32.is_finite(angle) { sum += angle }
+    }
+    sum
+}
+
+/// Whether the sides are more even with `l` on that of `to`. `uv_rip_pairs_loop_change_sides_test`.
+priv fn Tears.better(mut r: Tears, s: Sheet, l: bmesh.Loop, to: bmesh.Loop) -> bool {
+    let (a, b) = (r.t[l.at()].side, r.t[to.at()].side)
+    let (n, m) = (r.on_side(s, l, a).len(), r.on_side(s, to, b).len())
+    if n + m == 4 { return n > m }
+    let before = r.angle(s, l, a) - r.angle(s, to, b)
+    r.t[l.at()].side = b
+    let after = r.angle(s, l, a) - r.angle(s, to, b)
+    r.t[l.at()].side = a
+    before.abs() > after.abs()
+}
+
+/// Walks along selected edges and gives the corners on either hand their side.
+/// `uv_rip_pairs_from_loop`.
+priv fn Tears.pairs(mut r: Tears, s: Sheet, first: bmesh.Loop) -> Vec<bmesh.Loop> {
+    let out: Vec<bmesh.Loop> = []
+    let stack: Vec<bmesh.Loop> = [first]
+    r.t[first.at()].waiting = true
+    while stack.try_pop() is .Some(l) {
+        let side = r.t[l.at()].side
+        r.t[l.at()].waiting = false
+        r.t[l.at()].paired = true
+        out.push(l)
+        if r.t[l.at()].edge {
+            if r.other(s, l, true) is .Some(x) {
+                let t = r.t[x.at()]
+                if !t.paired && !t.waiting { r.wait(x, !side, mut stack) }
+                else if t.side == side && !t.swapped { r.swap(x, !side, mut stack, mut out) }
+            }
+            r.offer(s, l, l.next(s.bm), side, mut stack, mut out)
+        }
+        for over in [l.prev(s.bm), l] {
+            for x in over.radials(s.bm) {
+                if r.t[x.at()].edge || !s.visible(x.f(s.bm)) { continue }
+                // The corner at the same end, when its edge lies on this one there.
+                let y = if x.v(s.bm) == l.v(s.bm) { x } else { x.next(s.bm) }
+                let far = if x == y { x.next(s.bm) } else { x }
+                if !s.share_vert(y, l) || !same(s.at(far), s.at(if over == l { l.next(s.bm) } else { over })) { continue }
+                r.offer(s, l, y, side, mut stack, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn Tears.wait(mut r: Tears, l: bmesh.Loop, side: bool, mut stack: Vec<bmesh.Loop>) {
+    stack.push(l)
+    r.t[l.at()].waiting = true
+    r.t[l.at()].side = side
+}
+
+/// Puts `x` on the side of `l`, unless it is on the other for good reason.
+priv fn Tears.offer(mut r: Tears, s: Sheet, l: bmesh.Loop, x: bmesh.Loop, side: bool, mut stack: Vec<bmesh.Loop>, mut out: Vec<bmesh.Loop>) {
+    let t = r.t[x.at()]
+    if !t.paired && !t.waiting { r.wait(x, side, mut stack); return }
+    if t.side != side && !t.swapped && r.better(s, x, l) { r.swap(x, side, mut stack, mut out) }
+}
+
+/// `UV_SET_SIDE_AND_REMOVE_FROM_RAIL`
+priv fn Tears.swap(mut r: Tears, l: bmesh.Loop, side: bool, mut stack: Vec<bmesh.Loop>, mut out: Vec<bmesh.Loop>) {
+    if !r.t[l.at()].waiting { stack.push(l); r.t[l.at()].waiting = true }
+    if r.t[l.at()].paired { r.t[l.at()].paired = false; out.retain { x => x != l } }
+    r.t[l.at()].side = side
+    r.t[l.at()].swapped = true
+}
+
+/// The side that is let go: the one away from the mouse. None when there is only one side.
+/// `uv_rip_pairs_calc_center_and_direction`.
+priv fn Tears.side_to_leave(r: Tears, s: Sheet, all: [bmesh.Loop]) -> Option<bool> {
+    let middle = math.Vec2.ZERO
+    let dirs = [math.Vec2.ZERO, math.Vec2.ZERO]
+    let count = [0u32, 0u32]
+    for l in all {
+        let k = if r.t[l.at()].side { 1u64 } else { 0 }
+        let p = s.at(l)
+        middle = math.Vec2 { x: middle.x + p.x, y: middle.y + p.y }
+        if !r.t[l.at()].edge { let q = s.at(l.next(s.bm)); dirs[k] = math.Vec2 { x: dirs[k].x + (q.x - p.x), y: dirs[k].y + (q.y - p.y) } }
+        if !r.t[l.prev(s.bm).at()].edge { let q = s.at(l.prev(s.bm)); dirs[k] = math.Vec2 { x: dirs[k].x + (q.x - p.x), y: dirs[k].y + (q.y - p.y) } }
+        count[k] += 1
+    }
+    if count[0] == 0 || count[1] == 0 { return .None }
+    let k = 1.0f32 / all.len().to_f32()
+    let to = unit2(math.Vec2 { x: middle.x * k - r.mouse.x, y: middle.y * k - r.mouse.y }).0
+    let (a, b) = (unit2(dirs[0]).0, unit2(dirs[1]).0)
+    .Some((a.x * to.x + a.y * to.y) - (b.x * to.x + b.y * to.y) < 0.0)
+}
