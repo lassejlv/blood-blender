@@ -40,6 +40,8 @@ They work on the active object at the current frame, or on all selected frames w
 
 `begin_drawing` starts a stroke, `Pen.move_to` takes each event of the pointer, `Pen.stroke` is the stroke to show until then, and `Pen.finish` puts it into the drawing. `grease_pencil.brush_stroke` does the same with a recorded stroke; without a `view` it draws on what the camera of the scene sees. `draw_settings` and `set_draw_settings` hold the brush and the drawing plane in use, `draw_brushes()` lists the brushes Blender comes with.
 
+`begin_erasing` and `begin_tinting` start the eraser and the tint brush in the same way; both change the drawing with every event. `Eraser.finish` tidies up after the soft eraser. The same operator runs them: the type of the brush says which. Nothing is erased or tinted at the first point of a stroke, as in Blender. Both look for strokes where they are without modifiers.
+
 Not ported: drawing onto surfaces and strokes, weights for new strokes, joining new strokes with others, and brushes that trim, outline or convert their stroke. Random brush settings are ported and not compared, because Blender seeds them by the clock; so are the times of a stroke.
 
 ## Checks

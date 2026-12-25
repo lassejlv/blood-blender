@@ -16,6 +16,10 @@ group of the first object that is active; tools, the tool settings of the scene,
 A case that draws has: brush, the name of one of Blender's brushes; settings, what is different about it, named as in
 DrawBrush of draw/brush.blood; plane; view, the name of one in views.json; and line, the name of a recorded stroke in the
 file shapes, whose points are x, y in pixels from the bottom left, pressure and seconds. fixtures/views.py makes the views.
+
+one_by_one makes a stroke of each step of the pointer. Blender looks for strokes where they were at its last update, as long as
+they have as many points as then. In a window that is a moment ago, but in a recorded stroke it is the start, and the hard
+eraser then cuts at the wrong places now and then. Nothing else tells the two apart for this eraser.
 """
 import json
 
@@ -335,7 +339,12 @@ def run(case, w):
             props["stroke"] = record(case, shapes)
         before = everything(Plain())
         for _ in range(case.get("times", 1)):
-            result = call(case["feature"][3:], props)
+            strokes = [props["stroke"]] if "stroke" in props else [None]
+            if case.get("one_by_one"):
+                strokes = [[props["stroke"][0], p] for p in props["stroke"][1:]]
+            for stroke in strokes:
+                result = call(case["feature"][3:], {**props, "stroke": stroke} if stroke else props)
+                bpy.context.view_layer.update()
             if "FINISHED" not in result:
                 raise RuntimeError("the operator answered %s" % sorted(result))
         for op, props in case.get("after", ()):
