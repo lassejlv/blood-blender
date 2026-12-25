@@ -6,7 +6,9 @@ render. "props" are settings of the scene's display, its view and the image form
 answer is what the file holds, without any color conversion, and with "bytes" the file itself, see `parts`. With "may_refuse"
 the answer can also be that Blender does not write such a file.
 `load`: a file with the color space Blender gives it, or "space", and its alpha as "alpha_mode" says.
+`render_file` and `read_layers`: a render that Blender saves by itself, and what an Image node reads, see ../compositor/oracle.py.
 """
+import importlib.util
 import os
 import sys
 import tempfile
@@ -133,3 +135,19 @@ def load(case, writer):
         }
     finally:
         bpy.data.images.remove(image)
+
+
+def compositor():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compositor", "oracle.py")
+    spec = importlib.util.spec_from_file_location("compositor_oracle", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def render_file(case, writer):
+    return compositor().render_file(case, writer)
+
+
+def read_layers(case, writer):
+    return compositor().read_layers(case, writer)

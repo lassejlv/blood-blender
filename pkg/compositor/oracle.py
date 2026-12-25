@@ -6,6 +6,7 @@
 a node that is only an output. Every output goes to a File Output node, which keeps the size and place it has
 and all four channels as floats.
 """
+import contextlib
 import os
 import shutil
 import sys
@@ -257,6 +258,22 @@ def effects(case, writer):
     return {"text": items.text(lines)}
 
 
+def exr_file(path, name, writer):
+    """The names and the numbers of the channels of an EXR file, part by part."""
+    answer = {}
+    f = oiio.ImageInput.open(path)
+    parts, i = [], 0
+    while f.seek_subimage(i, 0):
+        a = f.read_image(i, 0, 0, 10000, oiio.FLOAT)
+        order = sorted(range(len(f.spec().channelnames)), key=lambda k: f.spec().channelnames[k])
+        parts += ["%d %s" % (i, f.spec().channelnames[k]) for k in order]
+        answer["%s part %d" % (name, i)] = items.values(np.ascontiguousarray(np.moveaxis(a[:, :, order], 2, 0)).ravel(), writer)
+        i += 1
+    f.close()
+    answer[name + " channels"] = items.text(parts)
+    return answer
+
+
 def files(case, writer):
     """What a File Output node writes. "items" are its inputs, by their number: a picture as "image", its
     "name", "type", "dimensions", and "format" when it has one of its own. An EXR file is told as the names and
@@ -300,16 +317,7 @@ def files(case, writer):
                 if not name.endswith(".exr"):
                     answer[name] = items.image_file(path, writer)
                     continue
-                f = oiio.ImageInput.open(path)
-                parts, i = [], 0
-                while f.seek_subimage(i, 0):
-                    a_ = f.read_image(i, 0, 0, 10000, oiio.FLOAT)
-                    order = sorted(range(len(f.spec().channelnames)), key=lambda k: f.spec().channelnames[k])
-                    parts += ["%d %s" % (i, f.spec().channelnames[k]) for k in order]
-                    answer["%s part %d" % (name, i)] = items.values(np.ascontiguousarray(np.moveaxis(a_[:, :, order], 2, 0)).ravel(), writer)
-                    i += 1
-                f.close()
-                answer[name + " channels"] = items.text(parts)
+                answer.update(exr_file(path, name, writer))
         return answer
     finally:
         for k, v in old.items():
@@ -376,23 +384,23 @@ def group(case, writer):
         shutil.rmtree(c.dir, ignore_errors=True)
 
 
-def layers(case, writer):
-    """What a Render Layers node gives of a render with the switches of "passes" on. The left half is a plane that
-    glows, three units away, and the right half is the world. A second view layer, "World", has no plane."""
+@contextlib.contextmanager
+def glow(passes, second):
+    """A scene for Cycles, with the switches of `passes` on. The left half is a plane that glows, three units away,
+    and the right half is the world. `second` adds a view layer "World" that has no plane."""
     scene = bpy.context.scene
     r = scene.render
-    c = comp.Cases()
     scene.camera = drivers.add_object("camera", bpy.data.cameras.new("camera"))
     scene.camera.data.type, scene.camera.data.ortho_scale = "ORTHO", 2
     scene.camera.location.z = 3
     old = {k: getattr(r, k) for k in ("engine", "resolution_x", "resolution_y", "resolution_percentage")}
     cycles = {k: getattr(scene.cycles, k) for k in ("samples", "use_denoising", "pixel_filter_type")}
     view = bpy.context.view_layer
-    switches = {k: getattr(view, k) for k in case.get("passes", [])}
+    switches = {k: getattr(view, k) for k in passes}
     world = scene.world
     r.engine, r.resolution_x, r.resolution_y, r.resolution_percentage = "CYCLES", 32, 32, 100
     scene.cycles.samples, scene.cycles.use_denoising, scene.cycles.pixel_filter_type = 1, False, "BOX"
-    second = None
+    other = None
     try:
         scene.world = bpy.data.worlds.new("glow")
         scene.world.use_nodes = True
@@ -400,39 +408,29 @@ def layers(case, writer):
         bpy.ops.mesh.primitive_plane_add(size=2, location=(-1, 0, 0))
         plane = bpy.context.object
         plane.pass_index = 5
-        glow = bpy.data.materials.new("glow")
-        glow.use_nodes = True
-        nodes = glow.node_tree.nodes
+        material = bpy.data.materials.new("glow")
+        material.use_nodes = True
+        nodes = material.node_tree.nodes
         nodes.clear()
         light, end = nodes.new("ShaderNodeEmission"), nodes.new("ShaderNodeOutputMaterial")
         light.inputs[0].default_value = (0.25, 0.5, 0.75, 1)
-        glow.node_tree.links.new(light.outputs[0], end.inputs[0])
-        plane.data.materials.append(glow)
+        material.node_tree.links.new(light.outputs[0], end.inputs[0])
+        plane.data.materials.append(material)
         only = bpy.data.collections.new("plane")
         scene.collection.children.link(only)
         for o in list(plane.users_collection):
             o.objects.unlink(plane)
         only.objects.link(plane)
-        for k in switches:
-            setattr(view, k, True)
-        if "layer" in case:
-            second = scene.view_layers.new("World")
-            second.layer_collection.children["plane"].exclude = True
-            for k in switches:
-                setattr(second, k, True)
-        node = c.node("CompositorNodeRLayers")
-        if "layer" in case:
-            node.layer = case["layer"]
-        names = [s.identifier for s in node.outputs if s.enabled]
-        for s in node.outputs:
-            if s.enabled:
-                c.want(s.identifier, s, "RGBA")
-        found = c.run("", save=False)
-        out = {k: items.image(a, a.shape[1], a.shape[0], a.shape[2], writer) for k, a in found.items()}
-        return {"out": {**out, "names": items.text(names)}, "changed": True}
-    finally:
         if second:
-            scene.view_layers.remove(second)
+            other = scene.view_layers.new("World")
+            other.layer_collection.children["plane"].exclude = True
+        for x in filter(None, (view, other)):
+            for k in switches:
+                setattr(x, k, True)
+        yield scene
+    finally:
+        if other:
+            scene.view_layers.remove(other)
         for k, v in switches.items():
             setattr(view, k, v)
         for k, v in old.items():
@@ -443,6 +441,78 @@ def layers(case, writer):
         for o in list(bpy.data.collections):
             if o.name == "plane":
                 bpy.data.collections.remove(o)
+        scene.compositing_node_group = None
+
+
+def layers(case, writer):
+    """What a Render Layers node gives of a render of `glow`."""
+    with glow(case.get("passes", []), "layer" in case):
+        c = comp.Cases()
+        node = c.node("CompositorNodeRLayers")
+        if "layer" in case:
+            node.layer = case["layer"]
+        names = [s.identifier for s in node.outputs if s.enabled]
+        for s in node.outputs:
+            if s.enabled:
+                c.want(s.identifier, s, "RGBA")
+        found = c.run("", save=False)
+        out = {k: items.image(a, a.shape[1], a.shape[0], a.shape[2], writer) for k, a in found.items()}
+        return {"out": {**out, "names": items.text(names)}, "changed": True}
+
+
+def render_file(case, writer):
+    """The file of a render of `glow` with the "props" of the output settings. "second" adds the second view layer,
+    and "effect" a compositor effect that makes the picture twice as bright."""
+    with glow(case.get("passes", []), case.get("second", False)) as scene:
+        settings = scene.render.image_settings
+        old = settings.media_type, settings.file_format, settings.color_mode, settings.color_depth, settings.exr_codec, settings.use_exr_interleave, settings.use_preview
+        filepath = scene.render.filepath
+        tree = None
+        try:
+            if case.get("effect"):
+                tree = bpy.data.node_groups.new("double", "CompositorNodeTree")
+                tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+                a, b, end = (tree.nodes.new(k) for k in ("CompositorNodeRLayers", "CompositorNodeExposure", "NodeGroupOutput"))
+                b.inputs[1].default_value = 1
+                tree.links.new(a.outputs[0], b.inputs[0])
+                tree.links.new(b.outputs[0], end.inputs[0])
+                scene.compositing_node_group = tree
+            for k, v in case["props"].items():
+                setattr(settings, k, v)
+            with tempfile.TemporaryDirectory() as folder:
+                scene.render.filepath = os.path.join(folder, "render.exr")
+                bpy.ops.render.render(write_still=True)
+                out = exr_file(scene.render.filepath, "render", writer)
+                small = os.path.join(folder, "render.jpg")
+                if os.path.exists(small):
+                    out["preview"] = items.image_file(small, writer)
+                return {"out": out, "changed": True}
+        finally:
+            settings.media_type, settings.file_format, settings.color_mode, settings.color_depth, settings.exr_codec, settings.use_exr_interleave, settings.use_preview = old
+            scene.render.filepath = filepath
+            if tree:
+                bpy.data.node_groups.remove(tree)
+
+
+def read_layers(case, writer):
+    """What an Image node reads from a file with layers. Blender gives the pixels of such an image nowhere else."""
+    scene = bpy.context.scene
+    old = scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage
+    scene.camera = drivers.add_object("camera", bpy.data.cameras.new("camera"))
+    scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = 36, 27, 100
+    c = comp.Cases()
+    try:
+        node = c.node("CompositorNodeImage")
+        node.image = bpy.data.images.load(case["file"])
+        names = [s.identifier for s in node.outputs if s.enabled]
+        for s in node.outputs:
+            if s.enabled:
+                c.want(s.identifier, s, "RGBA")
+        found = c.run("", save=False)
+        out = {k: items.image(a, a.shape[1], a.shape[0], a.shape[2], writer) for k, a in found.items()}
+        return {"out": {**out, "names": items.text(names)}, "changed": True}
+    finally:
+        scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = old
         scene.compositing_node_group = None
         shutil.rmtree(c.dir, ignore_errors=True)
 

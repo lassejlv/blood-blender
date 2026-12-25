@@ -5,6 +5,7 @@ real Blender 5.3.1.
     ~/blender/blender --background --factory-startup --python files.py"""
 import json
 import os
+import sys
 
 import bpy
 import numpy as np
@@ -39,3 +40,18 @@ for kind, mode, depth in FILES:
             settings.exr_codec = "ZIP"
             name = "_".join([kind.lower(), mode.lower(), depth] + ["pq"] * (display != "sRGB") + ["lossless"] * (kind == "WEBP" and quality == 100))
             image.save_render(os.path.join(HERE, "files", name + scene.render.file_extension), scene=scene)
+
+# Files with layers, of the scene that ../compositor/oracle.py renders.
+sys.path[:0] = [HERE, os.path.join(HERE, "..", "..", "tools", "parity", "oracle")]
+import drivers  # noqa: E402
+import oracle  # noqa: E402
+
+drivers.start()
+drivers.clean()
+with oracle.compositor().glow(["use_pass_z", "use_pass_normal"], False) as scene:
+    settings = scene.render.image_settings
+    settings.media_type, settings.color_depth, settings.exr_codec = "MULTI_LAYER_IMAGE", "16", "ZIP"
+    for name, interleave in (("layers_parts", False), ("layers_interleaved", True)):
+        settings.use_exr_interleave = interleave
+        scene.render.filepath = os.path.join(HERE, "files", name + ".exr")
+        bpy.ops.render.render(write_still=True)
