@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND BSD-3-Clause
+// Exponents, plain and with a linear toe, and what each style does below zero.
+// Ported from OpenColorIO 2.5.0: src/OpenColorIO/ops/gamma/GammaOpData.cpp, GammaOpCPU.cpp (the SSE
+// renderers with fast power), GammaOpUtils.cpp. Copyright Contributors to the OpenColorIO Project.
+
+namespace pixels.colour
+
+@derive(Copy, Eq, Show)
+pub enum Negatives { Clamp, Mirror, PassThru, Linear }
+
+/// `linear_toe` is OpenColorIO's "moncurve": a power joined to a line, as in sRGB. Its negative
+/// styles are Linear and Mirror; a plain power has Clamp, Mirror and PassThru.
+@derive(Copy)
+pub struct Gamma {
+    linear_toe: bool,
+    negatives: Negatives,
+    inverse: bool,
+    gamma: [f64; 4],
+    offset: [f64; 4],
+}
+
+pub fn Gamma.power(value: f64, negatives: Negatives, inverse: bool) -> Gamma {
+    Gamma { linear_toe: false, negatives, inverse, gamma: [value, value, value, 1.0], offset: [0.0; 4] }
+}
+
+pub fn Gamma.with_toe(gamma: f64, offset: f64, negatives: Negatives, inverse: bool) -> Gamma {
+    Gamma { linear_toe: true, negatives, inverse, gamma: [gamma, gamma, gamma, 1.0], offset: [offset, offset, offset, 0.0] }
+}
+
+pub fn Gamma.validate(g: Gamma) fails { Error } {
+    for i in 0u64..4 {
+        let v = g.gamma[i]
+        let ok = if g.linear_toe { v >= 1.0 && v <= 10.0 && g.offset[i] >= 0.0 && g.offset[i] <= 0.9 } else { v >= 0.01 && v <= 100.0 }
+        if !ok { fail .BadParameter("an exponent out of range") }
+    }
+    let fits = match g.negatives {
+        .Clamp | .PassThru => !g.linear_toe,
+        .Linear => g.linear_toe,
+        .Mirror => true,
+    }
+    if !fits { fail .BadParameter("a negative style this exponent does not have") }
+}
+
+pub fn Gamma.same_params(a: Gamma, b: Gamma) -> bool {
+    for i in 0u64..4 { if a.gamma[i] != b.gamma[i] || a.offset[i] != b.offset[i] { return false } }
+    true
+}
+
+pub fn Gamma.is_identity(g: Gamma) -> bool {
+    for i in 0u64..4 { if g.gamma[i] != 1.0 || g.offset[i] != 0.0 { return false } }
+    true
+}
+
+pub fn Gamma.is_inverse(a: Gamma, b: Gamma) -> bool {
+    a.linear_toe == b.linear_toe && a.negatives == b.negatives && a.inverse != b.inverse && a.same_params(b)
+}
+
+/// Two plain powers in a row, as one, when their styles allow it.
+pub fn Gamma.then(a: Gamma, b: Gamma) -> Option<Gamma> {
+    if a.linear_toe || b.linear_toe { return .None }
+    let negatives = match (a.negatives, b.negatives) {
+        (.Clamp, _) | (_, .Clamp) => Negatives.Clamp,
+        (.Mirror, .Mirror) => Negatives.Mirror,
+        (.PassThru, .PassThru) => Negatives.PassThru,
+        _ => return .None,
+    }
+    let out: [f64; 4] = [0.0; 4]
+    for i in 0u64..4 {
+        let x = if a.inverse { 1.0 / a.gamma[i] } else { a.gamma[i] }
+        let y = if b.inverse { 1.0 / b.gamma[i] } else { b.gamma[i] }
+        let v = x * y
+        out[i] = if (v - 1.0).abs() < 1.0e-6 { 1.0 } else { v }
+    }
+    let inverse = out[0] < 1.0 && out[1] < 1.0 && out[2] < 1.0
+    if inverse { for i in 0u64..4 { out[i] = 1.0 / out[i] } }
+    .Some(Gamma { linear_toe: false, negatives, inverse, gamma: out, offset: [0.0; 4] })
+}
+
+@derive(Copy)
+struct GammaChannel { gamma: f32, offset: f32, limit: f32, slope: f32, scale: f32 }
+
+@derive(Copy)
+struct GammaStep { kind: u8, c: [GammaChannel; 4] }
+
+const EPS: f64 = 1.0e-6
+
+priv fn toe_forward(gamma: f64, offset: f64) -> GammaChannel {
+    let g = std.f64.max(gamma, 1.0 + EPS)
+    let o = std.f64.max(offset, EPS)
+    let a = (g - 1.0) / o
+    let b = o * g / ((g - 1.0) * (1.0 + o))
+    GammaChannel {
+        gamma: g.to_f32(),
+        offset: (o / (1.0 + o)).to_f32(),
+        limit: (o / (g - 1.0)).to_f32(),
+        slope: (a * std.f64.pow(b, g)).to_f32(),
+        scale: (1.0 / (1.0 + o)).to_f32(),
+    }
+}
+
+priv fn toe_inverse(gamma: f64, offset: f64) -> GammaChannel {
+    let g = std.f64.max(gamma, 1.0 + EPS)
+    let o = std.f64.max(offset, EPS)
+    let a = o * g
+    let b = (g - 1.0) * (1.0 + o)
+    GammaChannel {
+        gamma: (1.0 / g).to_f32(),
+        offset: o.to_f32(),
+        limit: std.f64.pow(a / b, g).to_f32(),
+        slope: (std.f64.pow((g - 1.0) / o, g - 1.0) * std.f64.pow((1.0 + o) / g, g)).to_f32(),
+        scale: (1.0 + o).to_f32(),
+    }
+}
+
+/// Kinds: 0 clamp, 1 mirror, 2 pass through, 3 toe, 4 toe inverse, 5 and 6 the same mirrored.
+priv fn gamma_step(g: Gamma) -> GammaStep {
+    let s = GammaStep { kind: 0, c: [GammaChannel { gamma: 1.0, offset: 0.0, limit: 0.0, slope: 1.0, scale: 1.0 }; 4] }
+    for i in 0u64..4 {
+        if g.linear_toe {
+            s.c[i] = if g.inverse { toe_inverse(g.gamma[i], g.offset[i]) } else { toe_forward(g.gamma[i], g.offset[i]) }
+        } else {
+            s.c[i].gamma = (if g.inverse { 1.0 / g.gamma[i] } else { g.gamma[i] }).to_f32()
+        }
+    }
+    s.kind = match g.negatives {
+        .Clamp => 0,
+        .Mirror => if !g.linear_toe { 1 } else if g.inverse { 6 } else { 5 },
+        .PassThru => 2,
+        .Linear => if g.inverse { 4 } else { 3 },
+    }
+    s
+}
+
+@inline(always)
+priv fn with_sign_of(x: f32, v: f32) -> f32 { std.f32.from_bits((x.to_bits() & 0x8000_0000) | v.to_bits()) }
+
+@inline(always)
+priv fn toe_value(x: f32, k: GammaChannel) -> f32 {
+    let p = fast_pow(x * k.scale + k.offset, k.gamma)
+    let l = x * k.slope
+    if x > k.limit { p } else { l }
+}
+
+@inline(always)
+priv fn toe_inverse_value(x: f32, k: GammaChannel) -> f32 {
+    let p = fast_pow(x, k.gamma) * k.scale - k.offset
+    let l = x * k.slope
+    if x > k.limit { p } else { l }
+}
+
+@inline(never)
+priv fn gamma_channel(kind: u8, k: GammaChannel, mut c: [f32; 256]) {
+    if kind == 0 {
+        for i in 0..TILE { c[i] = fast_pow(c[i], k.gamma) }
+    } else if kind == 1 {
+        for i in 0..TILE { c[i] = with_sign_of(c[i], fast_pow(c[i].abs(), k.gamma)) }
+    } else if kind == 2 {
+        for i in 0..TILE {
+            let x = c[i]
+            let p = fast_pow(x, k.gamma)
+            c[i] = if x > 0.0 { p } else { x }
+        }
+    } else if kind == 3 {
+        for i in 0..TILE { c[i] = toe_value(c[i], k) }
+    } else if kind == 4 {
+        for i in 0..TILE { c[i] = toe_inverse_value(c[i], k) }
+    } else if kind == 5 {
+        for i in 0..TILE { c[i] = with_sign_of(c[i], toe_value(c[i].abs(), k)) }
+    } else {
+        for i in 0..TILE { c[i] = with_sign_of(c[i], toe_inverse_value(c[i].abs(), k)) }
+    }
+}
+
+/// Alpha goes through its own exponent, 1, and comes out a little changed, as it does in Blender.
+priv fn run_gamma(s: GammaStep, mut t: Tile) {
+    gamma_channel(s.kind, s.c[0], mut t.r)
+    gamma_channel(s.kind, s.c[1], mut t.g)
+    gamma_channel(s.kind, s.c[2], mut t.b)
+    gamma_channel(s.kind, s.c[3], mut t.a)
+}
