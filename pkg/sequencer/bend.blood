@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports src/common/BQResampler.cpp of the Rubber Band Library 4.0.0, as its realtime stretcher uses it:
+// with ratios that change often and smoothly.
+
+namespace sequencer
+
+const LOBES: f64 = 62.0
+const PROTO: f64 = 160.0
+const CUT: f64 = 0.975
+const MOST: i64 = 96000
+
+@derive(Copy, std.Default)
+priv struct Fraction { ratio: f64 = 1.0, over: i64 = 1, under: i64 = 1, effective: f64 = 1.0, to_zero: f64 = 0.0, scale: f64 = 1.0 }
+
+priv struct Bend {
+    f: Fraction = Fraction {}
+    first: i64 = 0
+    phase: i64 = 0
+    channel: u64 = 0
+    length: i64 = 0
+    /// Zeroed or carried over, one sample for each channel and then the next.
+    buffer: Vec<f32> = []
+    left: u64 = 0
+    centre: u64 = 0
+    fill: u64 = 0
+}
+
+/// Changes the rate of a sound that comes piece by piece, and goes over smoothly when the ratio changes.
+pub struct Bender {
+    channels: u64
+    rate: f64
+    proto: Vec<f64> = []
+    priv now: Bend = Bend {}
+    priv old: Bend = Bend {}
+    priv fade: i64 = 0
+    priv is_going: bool = false
+}
+
+priv fn bessel_20(x: f64) -> f64 {
+    let (sum, term): (f64, f64) = (1.0, 1.0)
+    for n in 1..20 { let q = x / 2.0 / n.to_f64(); term = term * q * q; sum += term }
+    sum
+}
+
+/// make_filter with a Kaiser window for 90 dB and a transition of 0.05.
+priv fn prototype() -> Vec<f64> {
+    let length = (PROTO * LOBES).to_u64() + 1
+    let beta = 0.1102 * (90.0 - 8.7)
+    let n: u64 = 1 + ((90.0f64 - 7.95) / (2.285 * 0.05)).ceil().to_u64()
+    n = std.num.min(n, length - 1)
+    if n % 2 == 0 { n += 1 }
+    let window: Vec<f64> = Vec.filled(n + 1, 0.0)
+    let whole = bessel_20(beta)
+    for i in 0..(n + 1) / 2 {
+        let k = 2.0 * i.to_f64() / (n - 1).to_f64() - 1.0
+        window[i] = bessel_20(beta * std.f64.sqrt(1.0 - k * k)) / whole
+        window[n - 1 - i] = window[i]
+    }
+    let out: Vec<f64> = []
+    let step = (n - 1).to_f64() / (length - 1).to_f64()
+    for i in 0..length {
+        let at = i.to_f64() * step
+        let k = at.floor().to_u64()
+        let part = at - k.to_f64()
+        let x = (i.to_f64() - (length / 2).to_f64()).abs() * std.f64.PI / PROTO
+        out.push((window[k] * (1.0 - part) + window[std.num.min(k + 1, n)] * part) * (if x == 0.0 { 1.0 } else { x.sin() / x }))
+    }
+    out.push(0.0)
+    out
+}
+
+pub fn Bender.new(channels: u64, rate: f64) -> Bender { Bender { channels, rate, proto: prototype() } }
+
+pub fn Bender.reset(mut b: Bender) { b.is_going = false; b.fade = 0 }
+
+/// pickNearestRational: the Farey sequence.
+priv fn nearest(ratio: f64, most: f64) -> (f64, f64) {
+    let (a, b, c, d): (f64, f64, f64, f64) = (0.0, 1.0, 1.0, 0.0)
+    let (pa, pb, pc, pd) = (a, b, c, d)
+    while b <= most && d <= most {
+        let middle = (a + c) / (b + d)
+        if (ratio - middle).abs() < 1e-9 { return if b + d <= most { (a + c, b + d) } else if d > b { (c, d) } else { (a, b) } }
+        if ratio > middle { pa = a; pb = b; a += c; b += d } else { pc = c; pd = d; c += a; d += b }
+    }
+    if (ratio - pc / pd).abs() < (ratio - pa / pb).abs() { (pc, pd) } else { (pa, pb) }
+}
+
+priv fn pick(ratio: f64) -> Fraction {
+    let most = if ratio > 1.0 { (MOST.to_f64() / ratio).ceil() } else { MOST.to_f64() }
+    let (x, y) = nearest(ratio, most)
+    let (a, b) = (x.to_i64(), y.to_i64())
+    while b != 0 { let c = a % b; a = b; b = c }
+    let (over, under) = (x.to_i64() / a, y.to_i64() / a)
+    let to_zero = std.num.max(over, under).to_f64() / CUT
+    Fraction { ratio, over, under, effective: over.to_f64() / under.to_f64(), to_zero, scale: over.to_f64() / to_zero }
+}
+
+/// The ratio that is really used for one that is asked for.
+pub fn Bender.effective(b: Bender, ratio: f64) -> f64 { if b.is_going && ratio == b.now.f.ratio { b.now.f.effective } else { pick(ratio).effective } }
+
+/// state_for_ratio
+priv fn Bend.of(ratio: f64, before: Bend, channels: u64) -> Bend {
+    let s = Bend { f: pick(ratio) }
+    s.length = (s.f.to_zero * LOBES + 1.0).to_i64()
+    if s.length % 2 == 0 { s.length += 1 }
+    let half = s.length / 2
+    s.first = half % s.f.over
+    s.phase = s.first
+    let left = (half / s.f.over).to_u64()
+    let frames = std.num.max(left * 2 + 1, before.buffer.len() / channels)
+    s.centre = frames / 2 * channels
+    s.left = s.centre - left * channels
+    s.fill = s.centre
+    let size = frames * channels
+    s.buffer = Vec.filled(size, 0.0)
+    if before.buffer.is_empty() { return s }
+    if before.buffer.len() == size { s.buffer = before.buffer.clone(); s.fill = before.fill }
+    else {
+        for i in 0..before.fill {
+            let to = i.to_i64() - before.centre.to_i64() + s.centre.to_i64()
+            if to >= 0 && to < size.to_i64() { s.buffer[to.to_u64()] = before.buffer[i]; s.fill = to.to_u64() + 1 }
+        }
+    }
+    s.phase = std.num.min((s.f.over.to_f64() * (before.phase.to_f64() / before.f.over.to_f64())).round().to_i64(), s.f.over - 1)
+    s
+}
+
+priv fn up(x: i64, by: i64) -> i64 { (x + by - 1) / by }
+
+/// reconstruct_one
+priv fn Bend.one(mut s: Bend, proto: [f64], channels: u64) -> f64 {
+    let reach = std.num.min(up(s.length - s.phase, s.f.over).to_u64(), (s.buffer.len() - s.left) / channels)
+    let step = (proto.len() - 2).to_f64() / (s.length - 1).to_f64()
+    let sum: f64 = 0.0
+    for i in 0..reach {
+        let at = step * (i.to_i64() * s.f.over + s.phase).to_f64()
+        let k = at.floor().to_u64()
+        let part = at - k.to_f64()
+        sum += (proto[k] * (1.0 - part) + proto[k + 1] * part) * s.buffer[s.left + i * channels + s.channel].to_f64()
+    }
+    s.channel = (s.channel + 1) % channels
+    if s.channel == 0 {
+        let drop = up(std.num.max(s.f.under - s.phase, 0), s.f.over).to_u64() * channels
+        if drop > 0 {
+            let n = s.buffer.len()
+            for i in 0..n { s.buffer[i] = if i + drop < n { s.buffer[i + drop] } else { 0.0 } }
+            s.fill -= drop
+        }
+        s.phase = (s.phase - s.f.under) % s.f.over
+        if s.phase < 0 { s.phase += s.f.over }
+    }
+    sum * s.f.scale
+}
+
+/// resampleInterleaved: at most `space` frames of `x` at `ratio` times its rate. `last` says that no more comes.
+pub fn Bender.read(mut b: Bender, x: [f32], space: u64, ratio: f64, last: bool) -> Vec<f32> {
+    let channels = b.channels
+    let most = std.num.min(space.to_i64(), ((x.len() / channels).to_f64() * ratio).floor().to_i64()) / 2
+    let length = std.num.min(std.num.max((b.rate / 1000.0).round().to_i64(), 6), most)
+    if !b.is_going { b.now = Bend.of(ratio, b.old, channels); b.is_going = true }
+    else if ratio != b.now.f.ratio {
+        b.old = std.mem.replace(mut b.now, Bend {})
+        b.now = Bend.of(ratio, b.old, channels)
+        b.fade = length
+    }
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    let size = b.now.buffer.len()
+    while out.len() < space * channels {
+        while i < x.len() && b.now.fill < size { b.now.buffer[b.now.fill] = x[i]; b.now.fill += 1; i += 1 }
+        let goes = b.now.fill == size || (last && (b.now.fill > b.now.centre || (b.now.fill == b.now.centre && b.now.phase != b.now.first)))
+        if !goes { break }
+        out.push(b.now.one(b.proto, channels).to_f32())
+    }
+    let i: u64 = 0
+    let size = b.old.buffer.len()
+    let k: u64 = 0
+    while k < out.len() && b.fade > 0 {
+        while i < x.len() && b.old.fill < size { b.old.buffer[b.old.fill] = x[i]; b.old.fill += 1; i += 1 }
+        if b.old.fill != size { break }
+        let was = b.old.one(b.proto, channels)
+        let part = 0.5 * (1.0 - (std.f64.PI * ((b.fade - 1).to_f64() / length.to_f64())).cos())
+        out[k] = (was * part + out[k].to_f64() * (1.0 - part)).to_f32()
+        k += 1
+        if b.old.channel == 0 { b.fade -= 1 }
+    }
+    out
+}

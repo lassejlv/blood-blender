@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/paint_image_proj.cc: project_state_init,
+// project_paint_begin and ED_paint_proj_mesh_data_check.
+namespace paint
+
+/// How a stroke meets the surface, from the settings.
+fn rules(s: Settings, tool: Tool) -> Rules {
+    let whole = tool == .Fill
+    let by_normal = !whole && s.use_normal_falloff
+    let inner = s.normal_angle.to_f32()
+    let outer = if by_normal { (inner + 90.0) * 0.5 } else { inner }
+    let rad: f32 = 1.5707963267948966 / 90.0
+    inner *= rad
+    outer *= rad
+    Rules {
+        tool, whole, occlude: !whole && s.use_occlude, cull: !whole && s.use_backface_culling, by_normal: by_normal && outer - inner > 0.0,
+        angle: outer, angle_inner: inner, angle_cos: outer.cos(), angle_inner_cos: inner.cos(),
+        bleed: s.seam_bleed.to_f32(), masking: masks(s),
+        in_space: s.texture.mapping == .Space && s.texture.image != "" || s.mask_texture.mapping == .Space && s.mask_texture.image != "",
+        clone_layer: tool == .Clone && s.use_clone_layer, stencil: s.use_stencil_layer && tool != .Mask, stencil_inverse: s.invert_stencil,
+    }
+}
+
+fn find_image(d: core.Doc, name: str, what: str) -> core.Ptr fails { ops.Error } {
+    if name == "" { fail .Failed("Name the image $what") }
+    let .Some(id) = d.main.images.find(name) else { fail .Failed("There is no image called $name") }
+    id
+}
+
+/// An image with its pixels, for reading or painting.
+fn open(d: core.Doc, id: core.Ptr) -> Canvas fails { ops.Error } {
+    let im = d.main.images.at(id)
+    if im.has_pixels() { return Canvas.of(id, im) }
+    if im.source != .Generated { fail .Failed("${d.main.images.name(id)} has no pixels yet: open its file first") }
+    let made: core.Image = im.to_owned()
+    generate(mut made)
+    Canvas.of(id, made)
+}
+
+priv fn stamp(d: core.Doc, t: BrushTexture, mask: bool) -> Option<Stamp> fails { ops.Error } {
+    if t.image == "" { return .None }
+    let id = find_image(d, t.image, "of the brush")?
+    .Some(Stamp { look: t.clone(), frame: sculpt.stencil(d, mask)?, image: open(d, id)? })
+}
+
+priv fn uv_map(m: core.Mesh, name: str) -> Vec<math.Vec2> fails { ops.Error } {
+    let map = if name == "" { m.active_uv } else { name }
+    if map == "" || m.attribute<math.Vec2>(map) is .None { for a in m.attributes { if a.domain == .Corner && a.data is .Float2(_) { map = a.name; break } } }
+    let .Some(uv) = m.attribute<math.Vec2>(map) else { fail .Failed("Missing UVs: unwrap the mesh, or run paint.add_simple_uvs") }
+    uv.to_vec()
+}
+
+/// Everything of the mesh and its images that a stroke needs. With `into` the paint goes there.
+fn prepare_skin(c: ops.Context, s: Settings, r: Rules, into: Option<core.Ptr>) -> (Skin, Vec<Canvas>, Vec<Canvas>) fails { ops.Error } {
+    let ob = c.doc.active()
+    let .Some(m) = c.graph.mesh(c.doc, ob) else { fail .Failed("Select a mesh object") }
+    let skin = Skin {
+        positions: m.positions.clone(), corner_verts: m.corner_verts.clone(), face_offsets: m.face_offsets.clone(),
+        tris: geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts), tri_faces: geom.corner_tris_calc_face_indices(m.face_offsets),
+        vert_normals: geonodes.vert_normals(m), corner_normals: geonodes.corner_normals(m),
+    }
+    let own = c.doc.main.meshes.get(c.doc.main.objects.at(ob).data)
+    let by_face = if own is .Some(x) { x.use_paint_mask } else { false }
+    let flags = m.attribute<bool>(if by_face { ".select_poly" } else { ".hide_poly" }) ?? []
+    skin.skip = [if flags.is_empty() { by_face } else { flags[f.to_u64()] != by_face } for f in skin.tri_faces]
+    let canvases: Vec<Canvas> = []
+    let clones: Vec<Canvas> = []
+    let index = m.attribute<i32>("material_index") ?? []
+    let single = into is .Some(_) || s.canvas_mode == .Image
+    let target = if into is .Some(id) { id } else if s.canvas_mode == .Image { find_image(c.doc, s.canvas, "to paint on")? } else { core.Ptr.NONE }
+    let source = if r.clone_layer && s.canvas_mode == .Image { find_image(c.doc, s.clone_image, "to clone from")? } else { core.Ptr.NONE }
+    let maps: Map<str, Vec<math.Vec2>> = Map.new()
+    let kept: Map<i32, (i32, str, i32, str)> = Map.new()
+    let default_uv = if into is .Some(_) { s.stencil_uv } else { "" }
+    skin.uv = uv_map(m, default_uv)?
+    if r.clone_layer { skin.clone_uv = uv_map(m, s.clone_uv)? }
+    if r.stencil { skin.stencil_uv = uv_map(m, s.stencil_uv)? }
+    for t in 0..skin.tris.len() {
+        let f = skin.tri_faces[t].to_u64()
+        let slot = if index.is_empty() { 0 } else { index[f] }
+        if !kept.contains(slot) {
+            let (to, from) = (target, source)
+            let (uv, other) = ("", "")
+            if !single {
+                let mat = if slot < 0 { core.Ptr.NONE } else { c.doc.slot_material(ob, slot.to_u64()) }
+                if chosen(c.doc, mat, false) is .Some(x) { to = x.image; uv = x.uv.clone() }
+                if r.clone_layer && chosen(c.doc, mat, true) is .Some(x) { from = x.image; other = x.uv.clone() }
+                // An image cannot be its own stencil.
+                if to == (c.doc.main.images.find(s.stencil_image) ?? core.Ptr.NONE) { to = core.Ptr.NONE }
+            }
+            if r.clone_layer && from == to { to = core.Ptr.NONE }
+            let a = canvas_index(c.doc, mut canvases, to)?
+            let b = if r.clone_layer { canvas_index(c.doc, mut clones, from)? } else { -1 }
+            if uv != "" && !maps.contains(uv) { maps.insert(uv.clone(), uv_map(m, uv)?) }
+            if other != "" && !maps.contains(other) { maps.insert(other.clone(), uv_map(m, other)?) }
+            kept.insert(slot, (a, uv, b, other))
+        }
+        let (a, uv, b, other) = kept.get(slot) ?? (-1, "", -1, "")
+        skin.canvas.push(a)
+        skin.clone.push(b)
+        if uv != "" && maps.get_view(uv) is .Some(map) { for i in skin.tris[t] { skin.uv[i.to_u64()] = map[i.to_u64()] } }
+        if other != "" && maps.get_view(other) is .Some(map) { for i in skin.tris[t] { skin.clone_uv[i.to_u64()] = map[i.to_u64()] } }
+    }
+    if canvases.is_empty() { fail .Failed("Missing textures: add one with paint.add_texture_paint_slot, or name a canvas") }
+    if s.use_cavity { skin.cavities = cavities(m, skin.vert_normals) }
+    if r.bleed > 0.0 { skin.init_seams() }
+    (move skin, move canvases, move clones)
+}
+
+priv fn canvas_index(d: core.Doc, mut list: Vec<Canvas>, id: core.Ptr) -> i32 fails { ops.Error } {
+    if !d.main.images.has(id) { return -1 }
+    if list.find_index({ x => x.image == id }) is .Some(i) { return i.to_i32() }
+    list.push(open(d, id)?)
+    list.len().to_i32() - 1
+}
+
+/// Starts a stroke at a place on the screen. Nothing changes in the document yet.
+pub fn begin(c: ops.Context, s: Settings, view: View, mode: StrokeMode, smooth: bool, at: math.Vec2) -> Painter fails { ops.Error } {
+    if check(c, true) is .Some(why) { fail .Failed(why) }
+    if view.width == 0 || view.height == 0 { fail .Failed("The view needs a width and a height in pixels") }
+    if mode == .Invert && s.tool == .Clone { fail .Failed("Move the 3D cursor to where Clone takes from: view3d.cursor3d") }
+    let tool = if smooth { Tool.Soften } else { s.tool }
+    let r = rules(s, tool)
+    let into: Option<core.Ptr> = if tool == .Mask { .Some(find_image(c.doc, s.stencil_image, "that the Mask brush paints on, stencil_image")?) } else { .None }
+    let (skin, canvases, clones) = prepare_skin(c, s, r, into)?
+    let ob = c.doc.active()
+    let world = c.graph.matrix_world(ob)
+    let flip = geom.dot3(geom.cross3(world.x_axis.truncate(), world.y_axis.truncate()), world.z_axis.truncate()) < 0.0
+    let size = std.num.max(s.brush.size, 2)
+    let eyes: Vec<Eye> = []
+    let axes: u32 = 0
+    if c.doc.main.meshes.get(c.doc.main.objects.at(ob).data) is .Some(m) {
+        axes = (if m.use_mirror_x { 1 } else { 0 }) | (if m.use_mirror_y { 2 } else { 0 }) | (if m.use_mirror_z { 4 } else { 0 })
+    }
+    for x in 0u32..2 { for y in 0u32..2 { for z in 0u32..2 {
+        let mirror = x | y << 1 | z << 2
+        if mirror & ~axes != 0 { continue }
+        let e = Eye.of(view, world, mirror, flip)
+        e.prepare(skin, r, view.clip_start, size, false)
+        if tool == .Clone {
+            let q = transform4(e.project, turned(e.inverse, c.doc.active_scene().cursor.location))
+            e.clone_offset = math.Vec2 { x: at.x - (e.w * 0.5 + e.w * 0.5 * q.x / q.w), y: at.y - (e.h * 0.5 + e.h * 0.5 * q.y / q.w) }
+        }
+        eyes.push(move e)
+    } } }
+    Painter {
+        settings: s.clone(), curves: sculpt.stroke.Curves {}, rules: r, mode, skin, canvases, clones, eyes,
+        stencil: if r.stencil { [open(c.doc, find_image(c.doc, s.stencil_image, "of the stencil, stencil_image")?)?] } else { [] },
+        texture: if tool == .Draw { stamp(c.doc, s.texture, false)? } else { .None }, mask_texture: stamp(c.doc, s.mask_texture, true)?,
+    }
+}
+
+priv fn turned(m: math.Mat4, p: math.Vec3) -> math.Vec3 { transform4(m, p).truncate() }
+
+/// Why the active object cannot be painted.
+fn check(c: ops.Context, active: bool) -> Option<str> {
+    if ops.needs_active(c) is .Some(why) { return .Some(why) }
+    let o = c.doc.main.objects.at(c.doc.active())
+    if o.data.kind != .Mesh || !c.doc.main.meshes.has(o.data) { return .Some("Select a mesh object") }
+    if active && o.mode != .TexturePaint { return .Some("Enter Texture Paint Mode first: paint.texture_paint_toggle") }
+    .None
+}

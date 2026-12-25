@@ -7,6 +7,7 @@ driver reads from a case.
 """
 import math
 import os
+import warnings
 
 import addon_utils
 import bpy
@@ -16,9 +17,108 @@ from mathutils import Matrix
 import items
 
 
+TOOL_SETTINGS = []  # (path of the owner, property, value), as Blender starts.
+PAINTS = {"sculpt": "SCULPT", "vertex_paint": "VERTEX_PAINT", "weight_paint": "WEIGHT_PAINT", "image_paint": "TEXTURE_PAINT"}
+# Blender 5.3.1 starts with the name of a weight brush that its library does not have, and then takes this one.
+WEIGHT = "brushes/essentials_brushes-mesh_weight.blend/Brush/"
+FALLBACK = {WEIGHT + "Paint": WEIGHT + "Add Weight"}
+
+
 def start():
+    warnings.filterwarnings("ignore", "'UnifiedPaintSettings", DeprecationWarning)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.context.preferences.edit.use_global_undo = False
+    TOOL_SETTINGS[:] = tool_settings(bpy.context.scene.tool_settings, "tool_settings")
+
+
+def curve_points(owner):
+    """The points of a curve mapping or profile, or None for anything else."""
+    if isinstance(owner, bpy.types.CurveMapping):
+        return [[(tuple(p.location), p.handle_type) for p in c.points] for c in owner.curves]
+    if isinstance(owner, bpy.types.CurveProfile):
+        return [[(tuple(p.location), p.handle_type_1, p.handle_type_2) for p in owner.points]]
+    return None
+
+
+def tool_settings(owner, path):
+    """Everything below owner that can be set, with what it is now."""
+    out = []
+    if (points := curve_points(owner)) is not None:
+        out.append((path, "points", points))
+    for p in owner.bl_rna.properties:
+        name = p.identifier
+        value = None if name == "rna_type" else getattr(owner, name)
+        if p.type == "POINTER" and value is not None and not isinstance(value, bpy.types.ID):
+            out += tool_settings(value, path + "." + name)
+        elif p.type not in {"POINTER", "COLLECTION"} or (p.type == "POINTER" and not p.is_readonly):
+            if name != "rna_type" and (not p.is_readonly or name == "relative_asset_identifier"):
+                out.append((path, name, tuple(value) if getattr(p, "is_array", False) else value))
+    return out
+
+
+def set_curve_points(owner, wanted):
+    profile = isinstance(owner, bpy.types.CurveProfile)
+    for points, want in zip([owner.points] if profile else [c.points for c in owner.curves], wanted):
+        while len(points) > max(2, len(want)):
+            points.remove(points[1])
+        while len(points) < len(want):
+            points.add(0.5, 0.5) if profile else points.new(0.5, 0.5)
+        for p, (at, *handles) in zip(points, want):
+            p.location = at
+            for name, handle in zip(("handle_type_1", "handle_type_2") if profile else ("handle_type",), handles):
+                setattr(p, name, handle)
+    owner.update()
+
+
+def in_paint_mode(paint, asset=None):
+    """Enters a paint mode with an object made for it. That makes the settings a new scene does not have yet,
+    and only there can the brush that the mode starts with be changed."""
+    ob = add_object("brush", items.make_mesh({"positions": [0, 0, 0, 1, 0, 0, 0, 1, 0], "face_offsets": [0, 3], "corner_verts": [0, 1, 2]}))
+    bpy.context.view_layer.objects.active = ob
+    bpy.ops.object.mode_set(mode=PAINTS[paint])
+    if asset:
+        bpy.ops.brush.asset_activate(asset_library_type="ESSENTIALS", relative_asset_identifier=asset)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.data.batch_remove([ob, ob.data])
+
+
+def resolve(scene, path):
+    """What is at the path, or None: a scene has the settings of a mode only once it was used."""
+    try:
+        return scene.path_resolve(path)
+    except ValueError:
+        return None
+
+
+def reset_tool_settings():
+    """A case may leave a brush, a mask or a snapping mode behind, and the next one must not see it."""
+    scene = bpy.context.scene
+    owners, tagged = {}, {}
+    for paint in {path.split(".")[1] for path, _, _ in TOOL_SETTINGS if "." in path} & PAINTS.keys():
+        if getattr(scene.tool_settings, paint) is None:
+            in_paint_mode(paint)
+    for path, name, value in TOOL_SETTINGS:
+        owner = owners.get(path) or owners.setdefault(path, resolve(scene, path))
+        if name == "relative_asset_identifier":
+            paint = path.split(".")[1]
+            if paint in PAINTS and getattr(owner, name, None) not in (value, FALLBACK.get(value)):
+                in_paint_mode(paint, FALLBACK.get(value, value))
+        elif owner is None:
+            continue
+        elif name == "points":
+            if curve_points(owner) != value:
+                set_curve_points(owner, value)
+        else:
+            now = getattr(owner, name)
+            if (tuple(now) if isinstance(value, tuple) else now) != value:
+                setattr(owner, name, value)
+                tagged[path] = owner
+    for owner in tagged.values():
+        if isinstance(owner, (bpy.types.CurveMapping, bpy.types.CurveProfile)):
+            owner.update()
+    # Entering a paint mode loads its brush from Blender's own library again.
+    if len(bpy.data.brushes):
+        bpy.data.batch_remove(list(bpy.data.brushes))
 
 
 def clean():
@@ -27,13 +127,14 @@ def clean():
         bpy.ops.object.mode_set(mode="OBJECT")
     for name in ("objects", "meshes", "curves", "hair_curves", "pointclouds", "armatures", "materials", "node_groups",
                  "images", "textures", "actions", "lights", "cameras", "worlds", "lattices", "volumes", "collections",
-                 "grease_pencils", "metaballs", "movieclips", "masks", "sounds"):
+                 "grease_pencils", "metaballs", "movieclips", "masks", "sounds", "palettes", "paint_curves"):
         data = getattr(bpy.data, name)
         if len(data):
             bpy.data.batch_remove(list(data))
     scene = bpy.context.scene
     scene.frame_set(1)
     scene.cursor.matrix = Matrix()
+    reset_tool_settings()
 
 
 def add_object(name, data):

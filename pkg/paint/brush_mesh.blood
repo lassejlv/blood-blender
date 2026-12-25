@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/{paint_utils,mesh/mesh_paint,mesh/paint_vertex}.cc: where a
+// brush touches the vertices of a mesh, for vertex and weight paint.
+namespace paint
+
+/// One dab in object space.
+@derive(Copy)
+struct Touch { center: math.Vec3, previous: math.Vec3, radius: f32, pressure: f32, view_normal: math.Vec3, first: bool }
+
+/// The mesh as brushes see it.
+struct Ground {
+    positions: Vec<math.Vec3>, normals: Vec<math.Vec3>,
+    face_offsets: Vec<u32>, corner_verts: Vec<u32>,
+    faces: geom.GroupedMap,
+    tree: sculpt.Tree,
+    hidden: Vec<bool> = [],
+    /// Selected vertices, when painting is limited to them.
+    chosen: Vec<bool> = [],
+    /// Selected faces, when painting is limited to them.
+    chosen_faces: Vec<bool> = [],
+    hits: Vec<u32> = [],
+}
+
+/// `by_face` limits the vertices to the selected ones for a mask by face too, as weight paint does.
+fn Ground.of(m: core.Mesh, shape: core.Mesh, by_face: bool) -> Ground {
+    // Brushes see the mesh where a rig without other modifiers has put it.
+    let posed = shape.positions.len() == m.positions.len() && shape.corner_verts.len() == m.corner_verts.len()
+    let p = if posed { shape.positions.clone() } else { m.positions.clone() }
+    let g = Ground {
+        tree: sculpt.Tree.build(p), normals: plain_normals(p, m), positions: move p,
+        face_offsets: m.face_offsets.clone(), corner_verts: m.corner_verts.clone(),
+        faces: geom.build_vert_to_face_map(m.face_offsets, m.corner_verts, m.positions.len()),
+    }
+    if m.attribute<bool>(".hide_vert") is .Some(v) { g.hidden = v.to_vec() }
+    if (by_face && m.use_paint_mask || m.use_paint_mask_vertex) && m.attribute<bool>(".select_vert") is .Some(v) { g.chosen = v.to_vec() }
+    if m.use_paint_mask && m.attribute<bool>(".select_poly") is .Some(v) { g.chosen_faces = v.to_vec() }
+    g
+}
+
+/// The mean of the faces around each vertex, all alike: calc_node_vert_normals in blenkernel/intern/pbvh.cc.
+priv fn plain_normals(positions: [math.Vec3], m: core.Mesh) -> Vec<math.Vec3> {
+    let faces = geom.normals_calc_faces(positions, m.face_offsets, m.corner_verts)
+    let out: Vec<math.Vec3> = Vec.filled(positions.len(), math.Vec3.ZERO)
+    for f in 0..faces.len() { for v in m.face_verts(f) { out[v.to_u64()] = geom.add3(out[v.to_u64()], faces[f]) } }
+    [geom.normalize3(n) for n in out]
+}
+
+/// The corner of a face at a vertex.
+fn Ground.corner(g: Ground, face: u64, v: u32) -> u64 {
+    for c in g.face_offsets[face].to_u64()..g.face_offsets[face + 1].to_u64() { if g.corner_verts[c] == v { return c } }
+    0
+}
+
+/// The vertices under the brush with how much each gets, by number.
+fn Ground.touched(mut g: Ground, s: MeshSettings, curves: sculpt.stroke.Curves, t: Touch, front: math.Vec3) -> Vec<(u32, f32)> {
+    let out: Vec<(u32, f32)> = []
+    if s.falloff_shape == .Tube {
+        for v in 0..g.positions.len() { g.reach(s, curves, t, front, v.to_u32(), mut out) }
+        return out
+    }
+    let hits: Vec<u32> = []
+    g.tree.query(g.positions, t.center, t.radius, mut hits)
+    hits.sort_by { a, b => a.cmp(b) }
+    for v in hits { g.reach(s, curves, t, front, v, mut out) }
+    out
+}
+
+priv fn Ground.reach(g: Ground, s: MeshSettings, curves: sculpt.stroke.Curves, t: Touch, front: math.Vec3, vert: u32, mut out: Vec<(u32, f32)>) {
+    let v = vert.to_u64()
+    if !g.hidden.is_empty() && g.hidden[v] || !g.chosen.is_empty() && !g.chosen[v] { return }
+    let p = g.positions[v]
+    if s.falloff_shape == .Tube { p = geom.sub3(p, geom.mul3(t.view_normal, geom.dot3(t.view_normal, geom.sub3(p, t.center)))) }
+    let f = curve_factor(s, curves, geom.dist3(t.center, p), t.radius)
+    if f == 0.0 || s.use_frontface && !(geom.dot3(front, g.normals[v]) > 0.0) { return }
+    out.push((vert, f))
+}
+
+/// What counts as the front: the view for a tube, the surface under the brush for a sphere.
+fn Ground.front(mut g: Ground, s: MeshSettings, t: Touch) -> math.Vec3 {
+    if !s.use_frontface { return math.Vec3.ZERO }
+    if s.falloff_shape == .Tube { return t.view_normal }
+    // calc_area_normal, apart for what faces the view and what does not.
+    let radius = t.radius
+    let hits: Vec<u32> = []
+    g.tree.query(g.positions, t.center, radius, mut hits)
+    let sums = [math.Vec3.ZERO, math.Vec3.ZERO]
+    for v in hits {
+        let i = v.to_u64()
+        if !g.hidden.is_empty() && g.hidden[i] { continue }
+        let d = geom.dist3(t.center, g.positions[i])
+        if d > radius { continue }
+        let p = 1.0 - d / radius
+        let n = g.normals[i]
+        let side: u64 = if geom.dot3(t.view_normal, n) <= 0.0 { 1 } else { 0 }
+        sums[side] = geom.add3(sums[side], geom.mul3(n, std.num.clamp(3.0 * p * p - 2.0 * p * p * p, 0.0, 1.0)))
+    }
+    let a = geom.normalize3(sums[0])
+    if a != math.Vec3.ZERO { a } else { geom.normalize3(sums[1]) }
+}
+
+/// The direction a dab moved in, seen from the view, or nothing.
+fn Touch.motion(t: Touch) -> Option<math.Vec3> {
+    let d = flattened(geom.sub3(t.center, t.previous), t.view_normal)
+    let (dir, length) = geom.normalize_len3(d)
+    if length == 0.0 { .None } else { .Some(dir) }
+}
+fn flattened(v: math.Vec3, n: math.Vec3) -> math.Vec3 { geom.sub3(v, geom.mul3(n, geom.dot3(v, n) / geom.dot3(n, n))) }
+
+/// The places a dab is painted at, one for each side of the symmetry.
+fn sides(mirror: u32, t: Touch) -> Vec<Touch> {
+    let out: Vec<Touch> = []
+    for pass in sculpt.stroke.symmetry(mirror, [0; 3]) {
+        out.push(Touch { center: pass.transform(t.center), previous: pass.transform(t.previous), view_normal: pass.transform(t.view_normal), ..t })
+    }
+    out
+}
+
+/// paint_calc_object_space_radius: how large a number of pixels is at a place on the object.
+pub fn object_radius(view: View, object: math.Mat4, at: math.Vec3, pixels: f32) -> f32 {
+    let pers = view.window.mul(view.view)
+    let inv = pers.try_inverse() ?? math.Mat4.IDENTITY
+    let world = transform4(object, at).truncate()
+    let z = pers.x_axis.w * world.x + pers.y_axis.w * world.y + pers.z_axis.w * world.z + pers.w_axis.w
+    if z < 1e-6 && z > -1e-6 { z = 1.0 }
+    if z < 0.0 { z = -z }
+    let dx = 2.0 * pixels * z / view.width.to_f32()
+    let third: f32 = 0.57735026918962576
+    let scale = geom.len3(turn(object, math.Vec3 { x: third, y: third, z: third }))
+    geom.len3(math.Vec3 { x: inv.x_axis.x * dx, y: inv.x_axis.y * dx, z: inv.x_axis.z * dx }) / (if scale == 0.0 { 1.0 } else { scale })
+}
+
+/// The direction to the eye, in object space.
+fn view_normal(view: View, object: math.Mat4) -> math.Vec3 {
+    let eye = view.view.try_inverse() ?? math.Mat4.IDENTITY
+    let inv = object.try_inverse() ?? math.Mat4.IDENTITY
+    geom.normalize3(turn(inv, eye.z_axis.truncate()))
+}
