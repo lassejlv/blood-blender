@@ -1,11 +1,11 @@
 # EEVEE
 
-Blender 5.3.1's real-time renderer. Give it a `Scene` (meshes as `viewport` has them, lamps, and
-shader graphs of `shade` for materials and the world) and call `draw` until it returns true.
+Blender 5.3.1's real-time renderer. Give it a `Scene` (objects, lamps, and shader graphs of `shade`
+for materials and the world) and `viewport`'s meshes, and call `draw` until it returns true.
 
 ```blood
-let r = eevee.Renderer.open(device)?
-while !r.draw(scene, view, eevee.Settings { samples: 64 })? {}
+let r = eevee.Renderer.open()?
+while !r.draw(scene, meshes, view, eevee.Settings { samples: 64 })? {}
 let png = r.png()?
 ```
 
@@ -13,6 +13,23 @@ Provide `viewport.gpu.Driver` and `eevee.Files` at the root. Every call adds one
 the view, a lamp, the world or a setting starts again by itself; pass `restart: true` when objects or
 materials changed. Raise a mesh's `revision` when its shape changed. `r.missing` names the node types
 that a material used and that are not ported.
+
+## In a 3D view
+
+```blood
+// once for each view, on the GPU the view already has; close it before the view's renderer
+let e = eevee.Renderer.on(view.gpu)?
+// when the document changed
+let shown = ui.view3d.scene(context)
+let lit = eevee.document(context, shown)
+// each time the view is drawn, until it returns true
+let done = e.draw(lit, shown.meshes, v, eevee.Settings { samples: 16 }, changed)?
+view.draw(shown, v, look, viewport.Frame { under: e.picture() }, over)?
+```
+
+`changed` is true the first time after the document changed. The overlays, picking and gizmos stay
+`viewport`'s. `lit.problems` has a line for each material that could not be drawn, which is pink.
+`pkg/eevee_check` does all this for the camera of a .blend file.
 
 ## How it works
 
@@ -25,6 +42,7 @@ one pass lights that, and the film adds it through the pixel filter.
   WGSL. After a change to `shaders/*.wgsl` run
   `cargo run --locked --manifest-path pkg/eevee/tools/metal/Cargo.toml`. It checks the WGSL as well.
 - A node function's name must not end in a digit, since the translation renames those.
+- `data/agx.bin` is the table of Blender's AgX view, from `tools/agx.py`.
 - `data/utility.bin` holds EEVEE's look-up tables, from `tools/luts.py`.
 
 ## Compared with Blender
@@ -39,4 +57,4 @@ The tests compare two small pictures with `fixtures/`, made with `.. scene.py --
 fixtures`. They draw only with `VIEWPORT_GPU_TEST=1`.
 
 Not here yet: shadows, ray tracing, light probes, volumes, the blur of subsurface scattering, depth of
-field, motion blur, passes, AgX, bump and displacement, and most nodes that are not shaders.
+field, motion blur, passes, bump and displacement, and most nodes that are not shaders.

@@ -191,7 +191,7 @@ def export(path):
         "transparent": s.render.film_transparent, "clamp_indirect": s.eevee.clamp_surface_indirect, "light_threshold": s.eevee.light_threshold,
         "camera": {"matrix": rows(c.matrix_world), "lens": c.data.lens, "sensor": c.data.sensor_width, "ortho": c.data.type == "ORTHO", "ortho_scale": c.data.ortho_scale,
                    "near": c.data.clip_start, "far": c.data.clip_end},
-        "meshes": meshes, "objects": objects, "lamps": lamps, "materials": [t for _, t in materials.values()], "world": dump(s.world.node_tree),
+        "meshes": meshes, "objects": objects, "lamps": lamps, "materials": [t for _, t in materials.values()], "names": list(materials), "world": dump(s.world.node_tree),
         "sun_threshold": s.world.sun_threshold}))
 
 
