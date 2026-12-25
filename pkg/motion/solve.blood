@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports intern/libmv/intern/reconstruction.cc with pipeline.cc, initialize_reconstruction.cc, modal_solver.cc,
+// reconstruction_scale.cc and keyframe_selection.cc of intern/libmv/libmv/simple_pipeline.
+
+namespace motion
+
+@derive(Copy)
+pub struct SolveOptions {
+    keyframes: [i32; 2],
+    /// Whether to look for two better ones
+    select: bool = false,
+    /// The camera only turns
+    tripod: bool = false,
+    refine: [bool; 9] = [false; 9],
+}
+
+pub struct Solution { scene: Scene, lens: Lens, error: f64, keyframes: [i32; 2] }
+
+priv fn in_both(all: [Sight], a: i32, b: i32) -> Vec<Sight> {
+    [q for q in all if (q.image == a || q.image == b) && all.any({ p => p.track == q.track && p.image == (if q.image == a { b } else { a }) })]
+}
+
+priv fn seen_in(all: [Sight], image: i32) -> Vec<[f64; 2]> {
+    let of: Vec<Sight> = [q for q in all if q.image == image]
+    of.sort_by { a, b => if a.track < b.track { .Less } else if a.track > b.track { .Greater } else { .Equal } }
+    [q.at for q in of]
+}
+
+/// `EuclideanReconstructTwoFrames`
+priv fn from_two(both: [Sight], a: i32, b: i32, tracks: u64) -> Option<Scene> {
+    let (x, y) = (seen_in(both, a), seen_in(both, b))
+    if x.len() < 8 { return .None }
+    let .Some(p) = motion_from(fundamental_linear(x, y), x[0], y[0]) else { return .None }
+    .Some(Scene { cameras: [(a, Pose {}), (b, p)], points: Vec.filled(tracks, .None) })
+}
+
+/// `EuclideanCompleteReconstruction`: finds points from cameras and cameras from points, in turn, until there are no
+/// more to find.
+priv fn complete(all: [Sight], mut s: Scene) {
+    let images: Vec<i32> = []
+    for q in all { if !images.any({ i => i == q.image }) { images.push(q.image) } }
+    images.sort()
+    loop {
+        let found = false
+        for t in 0..s.points.len() {
+            if s.points[t] is .Some(_) { continue }
+            let of = [q for q in all if q.track == t && s.camera(q.image) is .Some(_)]
+            if of.len() >= 2 && intersect(of, mut s) { found = true }
+        }
+        let lens = Lens {}
+        if found { bundle(all, mut s, mut lens, Freedom {}) }
+        let more = false
+        for i in images {
+            if s.camera(i) is .Some(_) { continue }
+            let of = [q for q in all if q.image == i && s.points[q.track] is .Some(_)]
+            if of.len() >= 5 && find_camera(of, mut s) { more = true }
+        }
+        if more { bundle(all, mut s, mut lens, Freedom {}) }
+        if !found && !more { return }
+    }
+}
+
+/// `ModalSolver`: a camera that only turns, picture by picture. Points lie on a sphere around it.
+priv fn turn_only(all: [Sight], tracks: u64) -> Scene {
+    let s = Scene { cameras: [], points: Vec.filled(tracks, .None) }
+    let images: Vec<i32> = []
+    for q in all { if !images.any({ i => i == q.image }) { images.push(q.image) } }
+    images.sort()
+    let r = Mat3 {}
+    for i in images {
+        let m = Mat3.scaled([0.0, 0.0, 0.0])
+        let known: u64 = 0
+        let of = [q for q in all if q.image == i]
+        for q in of {
+            let .Some(x) = s.points[q.track] else { continue }
+            let (a, b) = (r.apply(x), on_sphere(q.at))
+            for u in 0u64..3 { for v in 0u64..3 { m.m[u * 3 + v] += b[u] * a[v] / 25.0 } }
+            known += 1
+        }
+        if known >= 2 { r = nearest_turn(m).times(r) }
+        s.put(i, Pose { r })
+        // The camera alone, against the points that are there already.
+        if known > 0 { r = settle_turn(of, s, r); s.put(i, Pose { r }) }
+        let back = r.inverse()
+        for q in of { if s.points[q.track] is .None { s.points[q.track] = .Some(back.apply(on_sphere(q.at))) } }
+    }
+    s
+}
+
+priv fn on_sphere(p: [f64; 2]) -> [f64; 3] { let f = 5.0 / std.f64.sqrt(p[0] * p[0] + p[1] * p[1] + 1.0); [p[0] * f, p[1] * f, f] }
+
+/// Turns a camera until points fit best.
+priv fn settle_turn(sights: [Sight], s: Scene, start: Mat3) -> Mat3 {
+    let r = start
+    for _ in 0..50 {
+        let (a, b) = (Vec.filled(9, 0.0f64), Vec.filled(3, 0.0f64))
+        for q in sights {
+            let .Some(x) = s.points[q.track] else { continue }
+            let v = r.apply(x)
+            let (u, w) = (v[0] / v[2], v[1] / v[2])
+            let rows = [[-u * v[1] / v[2], 1.0 + u * u, -v[1] / v[2]], [-1.0 - w * w, w * v[0] / v[2], v[0] / v[2]]]
+            let e = [u - q.at[0], w - q.at[1]]
+            for k in 0u64..2 { for i in 0u64..3 { b[i] += rows[k][i] * e[k] * q.weight * q.weight; for j in 0u64..3 { a[i * 3 + j] += rows[k][i] * rows[k][j] * q.weight * q.weight } } }
+        }
+        for i in 0u64..3 { a[i * 4] += 1.0e-14 }
+        if !cholesky(mut a, mut b) { break }
+        r = turn([-b[0], -b[1], -b[2]]).times(r)
+        if b[0] * b[0] + b[1] * b[1] + b[2] * b[2] < 1.0e-30 { break }
+    }
+    r
+}
+
+/// How far a point lands from where it was seen, in pixels.
+pub fn miss(q: Sight, s: Scene, lens: Lens) -> Option<f64> {
+    if q.weight == 0.0 { return .None }
+    let (.Some(c), .Some(x)) = (s.camera(q.image), s.points[q.track]) else { return .None }
+    let p = s.cameras[c].1.at(x)
+    let at = lens.place(p[0] / p[2], p[1] / p[2])
+    .Some(std.f64.sqrt((at[0] - q.at[0]) * (at[0] - q.at[0]) + (at[1] - q.at[1]) * (at[1] - q.at[1])) * q.weight)
+}
+
+/// The mean of that over many: `EuclideanReprojectionError`.
+pub fn mean_miss(all: [Sight], s: Scene, lens: Lens) -> f64 {
+    let (sum, n) = (0.0f64, 0.0f64)
+    for q in all { if miss(q, s, lens) is .Some(e) { sum += e; n += 1.0 } }
+    sum / n
+}
+
+/// `EuclideanScaleToUnity`: the camera farthest from the middle of all is at a distance of one.
+priv fn scale_to_one(mut s: Scene) {
+    let (mid, n) = ([0.0f64, 0.0, 0.0], s.cameras.len().to_f64())
+    for c in s.cameras { for k in 0u64..3 { mid[k] += c.1.t[k] / n } }
+    let far: f64 = 0.0
+    for c in s.cameras { let d: f64 = 0.0; for k in 0u64..3 { d += (c.1.t[k] - mid[k]) * (c.1.t[k] - mid[k]) }; far = std.num.max(far, d) }
+    if far == 0.0 { return }
+    let f = 1.0 / std.f64.sqrt(far)
+    for i in 0..s.cameras.len() { let p = s.cameras[i].1; for k in 0u64..3 { p.t[k] *= f }; s.cameras[i] = (s.cameras[i].0, p) }
+    for i in 0..s.points.len() { if s.points[i] is .Some(x) { s.points[i] = .Some([x[0] * f, x[1] * f, x[2] * f]) } }
+}
+
+/// `libmv_solveReconstruction` and `libmv_solveModal`: where the camera was for each picture, and where the points
+/// are. `sights` are in pixels.
+pub fn solve(sights: [Sight], tracks: u64, start: Lens, o: SolveOptions) -> Option<Solution> {
+    let lens = start
+    let rays = [Sight { at: lens.ray(q.at), ..q } for q in sights]
+    let keys = o.keyframes
+    let refine = o.refine.any({ x => x })
+    let plain = Lens {}
+    if o.tripod {
+        let s = turn_only(rays, tracks)
+        bundle(rays, mut s, mut plain, Freedom { shift: false })
+        if refine { bundle(sights, mut s, mut lens, Freedom { lens: o.refine, shift: false }) }
+        return .Some(Solution { error: mean_miss(sights, s, lens), scene: s, lens, keyframes: keys })
+    }
+    if o.select { if choose_keyframes(sights, rays, tracks, lens) is .Some(k) { keys = k } }
+    let both = in_both(rays, keys[0], keys[1])
+    if both.len() < 16 { return .None }
+    let .Some(s) = from_two(both, both[0].image, if both[0].image == keys[0] { keys[1] } else { keys[0] }, tracks) else { return .None }
+    let s = move s
+    complete(rays, mut s)
+    if refine { bundle(sights, mut s, mut lens, Freedom { lens: o.refine }) }
+    scale_to_one(mut s)
+    .Some(Solution { error: mean_miss(sights, s, lens), scene: s, lens, keyframes: keys })
+}

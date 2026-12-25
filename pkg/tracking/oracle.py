@@ -245,6 +245,8 @@ def make_clip(spec):
             m.is_keyed = row[4] if len(row) > 4 else True
         for k, v in x.get("props", {}).items():
             setattr(t, k, v)
+    for k, v in spec.get("object", {}).items():
+        setattr(ob, k, v)
     for k, v in spec.get("settings", {}).items():
         setattr(clip.tracking.settings, k, v)
     return clip
@@ -282,6 +284,14 @@ def dump_clip(clip, w):
         words = [plane_words(p) for p in planes]
         out[name + "planes"] = items.text(["%s select=%d hide=%d auto=%d: %s" % (p.name, p.select, f >> 1 & 1, p.use_auto_keying, " ".join(names)) for p, (names, f, _) in zip(planes, words)])
         out[name + "plane markers"] = items.values([x for p, (_, _, tracked) in zip(planes, words) for m, t in zip(p.markers, tracked) for x in (m.frame, m.mute, t, *(v for q in m.corners for v in q))], w, 11)
+        r = o.reconstruction
+        out[name + "solution"] = items.values([r.is_valid, r.average_error if r.is_valid else 0, len(r.cameras)], w)
+        out[name + "cameras"] = items.values([x for c in r.cameras for x in (c.frame, *(v for col in c.matrix.col for v in col))], w, 17)
+        out[name + "camera errors"] = items.values([c.average_error for c in r.cameras], w)
+        out[name + "bundles"] = items.values([x for t in tracks for x in (t.has_bundle, *(t.bundle if t.has_bundle else (0, 0, 0)))], w, 4)
+        out[name + "track errors"] = items.values([t.average_error if t.has_bundle else 0 for t in tracks], w)
+    c = clip.tracking.camera
+    out["lens"] = items.values([c.focal_length_pixels, *c.principal_point, c.k1, c.k2, c.k3, c.division_k1, c.division_k2, c.nuke_k1, c.nuke_k2, c.nuke_p1, c.nuke_p2, c.brown_k1, c.brown_k2, c.brown_k3, c.brown_k4, c.brown_p1, c.brown_p2], w)
     return out
 
 
@@ -304,6 +314,9 @@ def tracks(case, w):
     sets properties of the last plane."""
     scale_interface()
     scene = bpy.context.scene
+    if case["feature"] == "op.clip.solve_camera":
+        scene.camera = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
+        scene.collection.objects.link(scene.camera)
     clip = make_clip(case["clip"])
     scene.frame_start, scene.frame_end = case.get("range", (1, 250))
     scene.frame_set(case.get("frame", 1))
@@ -356,6 +369,10 @@ def tracks(case, w):
     out = dump_clip(clip, w)
     changed = (out, scene.frame_current) != before
     out["frame"] = items.values([scene.frame_current], w)
+    camera, r = scene.camera, scene.render
+    if case["feature"] == "op.clip.solve_camera":
+        c = camera.data
+        out["camera"] = items.values([c.lens, c.sensor_width, c.shift_x, c.shift_y, r.resolution_x, r.resolution_y, r.pixel_aspect_x, r.pixel_aspect_y, scene.active_clip == clip], w)
     if case["feature"] not in ("op.clip.select", "op.clip.select_circle"):
         out["finished"] = items.values(["FINISHED" in result], w)
     return {"out": out, "changed": changed}

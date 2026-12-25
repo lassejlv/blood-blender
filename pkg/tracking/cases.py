@@ -2,7 +2,9 @@
 """Writes parity.json: the questions of the checks. Run it with Python after changing it."""
 import copy
 import json
+import math
 import os
+import random
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHOT = "./shots/floor_0001.png"
@@ -218,6 +220,36 @@ tracks("track_markers", *[{"clip": floor(motion_model=m), "props": how} for m in
 MOVED = [[1, 0.3, 0.35, 0, 1], [2, 0.29, 0.35, 0, 0], [3, 0.27, 0.34, 0, 0], [4, 0.24, 0.35, 0, 0], [5, 0.24, 0.33, 0, 1]]
 tracks("refine_markers", *[{"clip": {"file": SHOT, "tracks": {"T": {"markers": MOVED, "pattern": [0.07, 0.09], "search": [0.2, 0.26], "props": {**WHOLE, **p}}}}, "frame": 4, "props": {"backwards": b}}
                            for b in (False, True) for p in ({}, {"motion_model": "Affine"}, {"pattern_match": "PREV_FRAME"}, {"use_red_channel": False}, {"use_normalization": True, "use_brute": False})], tolerance=(1e-5, 1e-5))
+
+
+def shot(noise=0.0, count=14, frames=12, tripod=False, gaps=False, focal=180.0, bend=None, aspect=1.0, ob=None, keys=(1, 12), flat=False, **settings):
+    """Tracks of points in space, seen by a camera that moves past them."""
+    rng = random.Random(5)
+    points = [(rng.uniform(-2.2, 2.2), rng.uniform(-1.6, 1.6), 6.0 if flat else rng.uniform(5, 9)) for _ in range(count)]
+    tracks = {}
+    for i, (x, y, z) in enumerate(points):
+        rows = []
+        for k in range(frames):
+            if gaps and (i % 4 == 1 and k > 8 or i % 5 == 2 and k < 3):
+                continue
+            a, b, r = 0.012 * k, 0.004 * k, 0.01 * k
+            px, py, pz = (x, y, z) if tripod else (x - 0.09 * k, y + 0.03 * k, z - 0.05 * k)
+            px, pz = px * math.cos(a) - pz * math.sin(a), px * math.sin(a) + pz * math.cos(a)
+            py, pz = py * math.cos(b) - pz * math.sin(b), py * math.sin(b) + pz * math.cos(b)
+            px, py = px * math.cos(r) - py * math.sin(r), px * math.sin(r) + py * math.cos(r)
+            u, v = px / pz, py / pz
+            if bend:
+                f = 1 + bend[0] * (u * u + v * v) + bend[1] * (u * u + v * v) ** 2
+                u, v = u * f, v * f
+            rows.append([k + 1, round(0.5 + (focal * u + rng.gauss(0, noise)) / 160, 7), round(0.5 + (focal * v + rng.gauss(0, noise)) / 120 * aspect, 7), 0, 0])
+        tracks["P%d" % i] = {"markers": rows}
+    return {"file": SHOT, "tracks": tracks, "camera": {"focal_length_pixels": focal, "pixel_aspect": aspect}, "settings": settings, "object": {"keyframe_a": keys[0], "keyframe_b": keys[1]}}
+
+
+# libmv stops when a step makes the error better by less than a millionth, so what it finds is as far from the best
+# solution as that allows: hardly with exact tracks, and more the worse the tracks fit.
+tracks("solve_camera", {"clip": shot()}, {"clip": shot(gaps=True)}, {"clip": shot(aspect=1.5)}, {"clip": shot(count=7)}, {"clip": shot(tripod=True, use_tripod_solver=True)}, tolerance=(2e-4, 2e-4))
+tracks("clear_solution", {"clip": shot(), "steps": [["clip.solve_camera", {}]]}, tolerance=(2e-4, 2e-4))
 for turned, name in ((False, "stabilize_2d"), (True, "stabilize_2d_rotation")):
     index = "active_rotation_track_index" if turned else "active_track_index"
     tracks(name + "_add", {"clip": PARTS}, {"clip": picked("D", "E", "F")})

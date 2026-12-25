@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/space_clip/tracking_ops_solve.cc and blenkernel/intern/tracking_solver.cc.
+
+namespace tracking
+
+/// `tracking_cameraIntrinscisOptionsFromTracking`
+pub fn lens_of(c: core.TrackingCamera, size: [i32; 2]) -> motion.Lens {
+    let aspect = 1.0 / c.pixel_aspect
+    let (w, h) = (size[0].to_f32(), size[1].to_f32())
+    let x = w / 2.0 + c.principal_point.x * (w / 2.0)
+    let y = (h / 2.0 + c.principal_point.y * (h / 2.0)) * aspect
+    let (model, k): (motion.LensModel, [f32; 6]) = match c.distortion_model {
+        .Polynomial => (.Polynomial, [c.k1, c.k2, c.k3, 0.0, 0.0, 0.0]),
+        .Division => (.Division, [c.division_k1, c.division_k2, 0.0, 0.0, 0.0, 0.0]),
+        .Nuke => (.Nuke, [c.nuke_k1, c.nuke_k2, 0.0, 0.0, c.nuke_p1, c.nuke_p2]),
+        .Brown => (.Brown, [c.brown_k1, c.brown_k2, c.brown_k3, c.brown_k4, c.brown_p1, c.brown_p2]),
+    }
+    let half = std.num.max(size[0], (h * aspect).to_i32()).to_f64() * 0.5
+    motion.Lens { model, n: [c.focal_length_pixels.to_f64(), x.to_f64(), y.to_f64(), k[0].to_f64(), k[1].to_f64(), k[2].to_f64(), k[3].to_f64(), k[4].to_f64(), k[5].to_f64()], half }
+}
+
+/// `tracking_trackingCameraFromIntrinscisOptions`
+priv fn take_lens(mut c: core.TrackingCamera, l: motion.Lens, size: [i32; 2]) {
+    let n = [x.to_f32() for x in l.n]
+    let (w, h) = (size[0].to_f32(), (size[1].to_f32() / c.pixel_aspect).to_i32().to_f32())
+    c.focal_length_pixels = n[0]
+    c.principal_point = math.Vec2 { x: (n[1] - w / 2.0) / (w / 2.0), y: (n[2] - h / 2.0) / (h / 2.0) }
+    match l.model {
+        .Polynomial => { c.k1 = n[3]; c.k2 = n[4]; c.k3 = n[5] },
+        .Division => { c.division_k1 = n[3]; c.division_k2 = n[4] },
+        .Nuke => { c.nuke_k1 = n[3]; c.nuke_k2 = n[4]; c.nuke_p1 = n[7]; c.nuke_p2 = n[8] },
+        .Brown => { c.brown_k1 = n[3]; c.brown_k2 = n[4]; c.brown_k3 = n[5]; c.brown_k4 = n[6]; c.brown_p1 = n[7]; c.brown_p2 = n[8] },
+    }
+}
+
+/// `libmv_reprojectionCameraForImage`: a camera of libmv as a matrix of Blender, where up is z.
+priv fn camera_matrix(p: motion.Pose) -> math.Mat4 {
+    let r = p.r.m
+    let o = p.r.flipped().apply(p.t)
+    math.Mat4 { x_axis: row(r, 0, 1.0), y_axis: row(r, 1, 1.0), z_axis: row(r, 2, -1.0), w_axis: math.Vec4 { x: (-o[0]).to_f32(), y: (-o[2]).to_f32(), z: (-o[1]).to_f32(), w: 1.0 } }
+}
+
+fn carry(m: math.Mat4, v: math.Vec4) -> math.Vec4 {
+    math.Vec4 {
+        x: m.x_axis.x * v.x + m.y_axis.x * v.y + m.z_axis.x * v.z + m.w_axis.x * v.w, y: m.x_axis.y * v.x + m.y_axis.y * v.y + m.z_axis.y * v.z + m.w_axis.y * v.w,
+        z: m.x_axis.z * v.x + m.y_axis.z * v.y + m.z_axis.z * v.z + m.w_axis.z * v.w, w: m.x_axis.w * v.x + m.y_axis.w * v.y + m.z_axis.w * v.z + m.w_axis.w * v.w,
+    }
+}
+
+priv fn row(r: [f64; 9], j: u64, s: f64) -> math.Vec4 { math.Vec4 { x: (r[j * 3] * s).to_f32(), y: (r[j * 3 + 2] * s).to_f32(), z: (r[j * 3 + 1] * s).to_f32(), w: 0.0 } }
+
+/// Solve camera motion from tracks
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "clip.solve_camera", name: "Solve Camera")
+pub struct ClipSolveCamera {}
+impl ops.Operator for ClipSolveCamera {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_clip(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let s = space(c)
+        let clip = c.doc.main.movie_clips.at(s.clip)
+        let (t, size) = (clip.tracking.clone(), clip.size)
+        let ob = t.active_object_index.to_u64()
+        let o = t.objects[ob].clone()
+        let set = t.settings.clone()
+        if !set.use_tripod_solver && !set.use_keyframe_selection {
+            let both: u64 = 0
+            for x in o.tracks { if shown_at(x, o.keyframe_a) && shown_at(x, o.keyframe_b) { both += 1 } }
+            if both < 8 { fail .Failed("At least 8 common tracks on both keyframes are needed for reconstruction") }
+        }
+        let sights: Vec<motion.Sight> = []
+        let (w, h) = (size[0].to_f32(), size[1].to_f32() * (1.0 / t.camera.pixel_aspect))
+        for i in 0..o.tracks.len() {
+            let x: view core.TrackingTrack = o.tracks[i]
+            for m in x.markers {
+                if m.mute { continue }
+                sights.push(motion.Sight { image: m.frame, track: i, at: [((m.co.x + x.offset.x) * w).to_f64(), ((m.co.y + x.offset.y) * h.to_i32().to_f32()).to_f64()], weight: x.weight.to_f64() })
+            }
+        }
+        // Only the tracks of the camera say something about the lens.
+        let (focal, middle, round, side) = (o.is_camera && set.refine_intrinsics_focal_length, o.is_camera && set.refine_intrinsics_principal_point, o.is_camera && set.refine_intrinsics_radial_distortion, o.is_camera && set.refine_intrinsics_tangential_distortion)
+        let how = motion.SolveOptions { keyframes: [o.keyframe_a, o.keyframe_b], select: set.use_keyframe_selection, tripod: set.use_tripod_solver, refine: [focal, middle, middle, round, round, round, round, side, side] }
+        let .Some(found) = motion.solve(sights, o.tracks.len(), lens_of(t.camera, size), how) else { fail .Failed("Failed to solve the motion: most likely there are no good keyframes") }
+
+        take_lens(mut t.camera, found.lens, size)
+        if set.use_keyframe_selection && !set.use_tripod_solver { o.keyframe_a = found.keyframes[0]; o.keyframe_b = found.keyframes[1] }
+        o.reconstruction.average_error = found.error.to_f32()
+        o.reconstruction.is_valid = true
+        o.reconstruction.cameras = []
+        // The first camera is where the world begins.
+        let (first, last) = (std.i32.MAX, std.i32.MIN)
+        for q in sights { first = std.num.min(first, q.image); last = std.num.max(last, q.image) }
+        let back = math.Mat4.IDENTITY
+        let all = true
+        for frame in first..last + 1 {
+            let .Some(k) = found.scene.camera(frame) else { all = false; continue }
+            let m = camera_matrix(found.scene.cameras[k].1)
+            if o.reconstruction.cameras.is_empty() { let (i, _) = geom.invert_m4_m4(m); back = i; m = math.Mat4.IDENTITY } else { m = math.Mat4 { x_axis: carry(back, m.x_axis), y_axis: carry(back, m.y_axis), z_axis: carry(back, m.z_axis), w_axis: carry(back, m.w_axis) } }
+            let (sum, n) = (0.0f64, 0.0f64)
+            for q in sights { if q.image == frame && motion.miss(q, found.scene, found.lens) is .Some(e) { sum += e; n += 1.0 } }
+            o.reconstruction.cameras.push(core.ReconstructedCamera { frame, average_error: (sum / n).to_f32(), matrix: m })
+        }
+        for i in 0..o.tracks.len() {
+            o.tracks[i].has_bundle = found.scene.points[i] is .Some(_)
+            let .Some(x) = found.scene.points[i] else { all = false; continue }
+            let v = carry(back, math.Vec4 { x: x[0].to_f32(), y: x[2].to_f32(), z: x[1].to_f32(), w: 1.0 })
+            o.tracks[i].bundle = math.Vec3 { x: v.x, y: v.y, z: v.z }
+            let (sum, n) = (0.0f64, 0.0f64)
+            for q in sights { if q.track == i && motion.miss(q, found.scene, found.lens) is .Some(e) { sum += e; n += 1.0 } }
+            o.tracks[i].average_error = (sum / n).to_f32()
+        }
+        t.objects[ob] = o
+        let camera = t.camera.clone()
+        let into = c.doc.main.movie_clips.edit(s.clip)
+        into[0].tracking = t
+        let cents = std.f64.round(found.error * 100.0).to_i64()
+        if all { c.info("Average re-projection error: ${cents / 100}.${cents % 100 / 10}${cents % 10} px") } else { c.warn("Some data failed to reconstruct: some tracks or frames have too little in common with the others") }
+        show_through(mut c, s.clip, camera, size)
+        .Finished
+    }
+}
+
+priv fn shown_at(t: core.TrackingTrack, frame: i32) -> bool { if marker_at(t, frame) is .Some(k) { !t.markers[k].mute } else { false } }
+
+/// `BKE_tracking_camera_to_blender`: the camera of the scene gets the lens, and the scene the size of the picture.
+fn show_through(mut c: ops.Context, clip: core.Ptr, t: core.TrackingCamera, size: [i32; 2]) {
+    let s = c.doc.main.scenes.edit(c.doc.scene)
+    s[0].active_clip = clip
+    let object = s[0].camera
+    if !c.doc.main.objects.has(object) { return }
+    let data = c.doc.main.objects.at(object).data
+    if !c.doc.main.cameras.has(data) { return }
+    s[0].render.resolution_x = size[0]
+    s[0].render.resolution_y = size[1]
+    s[0].render.pixel_aspect_x = t.pixel_aspect
+    s[0].render.pixel_aspect_y = 1.0
+    let (w, h) = (size[0].to_f32(), size[1].to_f32())
+    let camera = c.doc.main.cameras.edit(data)
+    camera[0].sensor_width = t.sensor_width
+    camera[0].sensor_fit = .Horizontal
+    camera[0].lens = t.focal_length_pixels * t.sensor_width / w
+    camera[0].shift_x = (0.5 * w - (w / 2.0 + t.principal_point.x * (w / 2.0))) / w
+    camera[0].shift_y = (0.5 * h - (h / 2.0 + t.principal_point.y * (h / 2.0))) / w
+}
+
+/// Clear all calculated data
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "clip.clear_solution", name: "Clear Solution")
+pub struct ClipClearSolution {}
+impl ops.Operator for ClipClearSolution {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_clip(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        edit_tracking(mut c) { mut t, now, s =>
+            for x in mut t.objects[now.ob].tracks { x.has_bundle = false }
+            t.objects[now.ob].reconstruction.cameras = []
+            t.objects[now.ob].reconstruction.is_valid = false
+            true
+        }
+    }
+}
