@@ -6,7 +6,7 @@ A case has: objects, a list of
      "active_attribute": name, "matrix": [16 numbers, row by row]}
 mode (EDIT, SCULPT_CURVES or OBJECT), feature, props, and times. The first object is active, all are selected.
 With forget_unused, handles count as zero on curves that are not Bezier curves, and weights on those that are not NURBS
-curves. They mean nothing there, and after a change of type Blender has whatever was in memory.
+curves; without a curve of that type they are left out. They mean nothing there, and after a change of type Blender has whatever was in memory.
 
 A shape has sizes, positions, types (one for each curve) and attributes as above. An attribute whose values are a number, or
 "even", "thirds" or "none", gets that number everywhere, or true at every second, third or no element.
@@ -63,8 +63,11 @@ def state(ob, w, forget=False):
     for name in (names & set(unused) if forget else ()):
         data = ob.data.attributes[name].data
         kinds = ob.data.attributes.get("curve_type")
+        if not kinds or unused[name] not in [k.value for k in kinds.data]:
+            names.discard(name)
+            continue
         for i, c in enumerate(ob.data.curves):
-            if (kinds.data[i].value if kinds else 0) != unused[name]:
+            if kinds.data[i].value != unused[name]:
                 for i in range(c.first_point_index, c.first_point_index + c.points_length):
                     if hasattr(data[i], "vector"):
                         data[i].vector = (0, 0, 0)
