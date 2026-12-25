@@ -20,3 +20,4 @@ a = M.load_image(os.path.join(d, "Sub", "Pic.png")); b = M.load_image(os.path.jo
 told(M.load_image("x", d, convert_callback=lambda p: os.path.join(d, "Sub", "Pic.png")))
 """,
 }
+ALL = CASES["load_image"]

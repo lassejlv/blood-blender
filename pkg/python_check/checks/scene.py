@@ -6,7 +6,7 @@ from mathutils import Color, Euler, Matrix, Vector
 C, D = bpy.context, bpy.data
 for kind in ("objects", "meshes", "materials", "node_groups", "images", "actions", "armatures", "cameras", "lights", "curves", "texts"):
     for x in list(getattr(D, kind)): getattr(D, kind).remove(x)
-S = C.scene
+S = C.scene; S.cursor.location = S.cursor.rotation_euler = (0, 0, 0); S.frame_set(1)
 
 def grid(name="M", n=3, m=2, gap=0):
     me = D.meshes.new(name)
