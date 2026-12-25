@@ -151,7 +151,8 @@ fn srgb(c: vec3f) -> vec3f { return select(1.055 * pow(max(c, vec3f(0.0)), vec3f
     let o = textureLoad(overlay_tx, t, 0);
     var c = r.rgb;
     if (r.a > 0.0 && r.a < 1.0) { c /= r.a; }
-    c = pow(clamp(srgb(c), vec3f(0.0), vec3f(1.0)), vec3f(2.2));
+    if (p.b.x == 0.0) { c = srgb(c); } else { c = r.rgb; } // another engine's picture is as it is shown
+    c = pow(clamp(c, vec3f(0.0), vec3f(1.0)), vec3f(2.2));
     if (p.b.y != 0.0) { c *= r.a; }
     let mixed = c * (1.0 - o.a) + o.rgb;
     let a = select(1.0, r.a * (1.0 - o.a) + o.a, p.b.y != 0.0);

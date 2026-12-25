@@ -44,6 +44,11 @@ Set `look.overlay.labels` to `Labels { names: true, verts: true }` (or `edges`,
 on-screen labels; unsupported glyphs show `?`. The separate `labels` function
 returns the original UTF-8 strings and projected anchors for the interface.
 
+`viewport.gpu` can also be used alone, as `pkg/eevee` does: compute pipelines, storage, 3D, cube and
+mipmapped textures, views of one mip, and shaders from text made while the program runs
+(`shader_text`, in the language `shader_language` names). A pipeline's `binds` must be exactly the
+bindings its shader uses. Binding 16 is taken by Metal.
+
 The Linux driver uses wgpu-native 29 over Vulkan. Run the included GPU tests
 with `VIEWPORT_GPU_TEST=1 BLOOD_CC=clang-19 blood test pkg/viewport` on a
 machine with the driver installed. Pure tests do not require a display.
