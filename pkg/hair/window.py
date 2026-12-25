@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Paints with a brush of hair sculpt mode in the real Blender, on a screen that only exists in memory.
+
+A case holds what oracle.py says, and:
+    view     a name in views.json, which has the size of the region and the matrices of the view
+    brush    properties of the brush, those of curves_sculpt_settings under "settings"
+    stroke   where the brush paints, in pixels of the region from the lower left corner
+    toggle   "SMOOTH" or "INVERT" for a stroke with Shift or Ctrl held
+"python3 pkg/hair/window.py" writes views.json.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+VIEWS = {"front": ("ORTHO", (0.7071068, 0.7071068, 0, 0), (0, 0, 1), 6), "side": ("ORTHO", (0.8, 0.5, 0.2, 0.27), (0.2, 0.1, 0.8), 7),
+         "deep": ("PERSP", (0.8, 0.5, 0.2, 0.27), (0.2, 0.1, 0.8), 7)}
+
+
+def start(program, args, folder):
+    command = [program, "--factory-startup", "--enable-event-simulate", "-t", "2", "--python-exit-code", "1", "-P", str(Path(__file__).resolve()), "--", *args]
+    if sys.platform == "linux":
+        command = ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -dpi 96", *command]
+    return subprocess.run(command, env={**os.environ, "XDG_RUNTIME_DIR": folder}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+
+
+def run(case, w):
+    """In the Blender that parity started, which has no window."""
+    import bpy
+    with tempfile.TemporaryDirectory() as folder:
+        out = Path(folder) / "answer.json"
+        ran = start(bpy.app.binary_path, [json.dumps([case, sys.path[:4]]), str(out)], folder)
+        if not out.exists():
+            raise RuntimeError(ran.stdout.decode(errors="replace")[-900:])
+        answer = json.loads(out.read_text())
+    return answer
+
+
+def look(context, name):
+    """The view of a name, and the region that shows it."""
+    from mathutils import Quaternion
+    area = max(context.screen.areas, key=lambda a: a.width * a.height)
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    r3d = area.spaces.active.region_3d
+    kind, rotation, place, distance = VIEWS[name]
+    r3d.view_perspective = kind
+    r3d.view_rotation = Quaternion(rotation).normalized()
+    r3d.view_location = place
+    r3d.view_distance = distance
+    return {"window": context.window, "area": area, "region": region}
+
+
+def matrices(region, r3d):
+    return {"width": region.width, "height": region.height, "perspective": r3d.is_perspective, "window": [x for row in r3d.window_matrix for x in row],
+            "view": [x for row in r3d.view_matrix for x in row]}
+
+
+def write_views():
+    import bpy
+    out = {}
+    for name in VIEWS:
+        at = look(bpy.context, name)
+        yield
+        yield
+        out[name] = matrices(at["region"], at["area"].spaces.active.region_3d)
+    return out
+
+
+def paint(case):
+    """What happens in the window. Each yield lets Blender handle its events."""
+    import bpy
+    import oracle
+    context = bpy.context
+    for ob in list(bpy.data.objects):
+        bpy.data.objects.remove(ob)
+    at = look(context, case["view"])
+    with context.temp_override(**at):
+        with open(case["shapes"]) as f:
+            shapes = json.load(f)
+        for spec in case.get("meshes", ()):
+            oracle.add_mesh(spec)
+        obs = [oracle.add(spec, shapes) for spec in case["objects"]]
+        context.view_layer.objects.active = obs[0]
+        obs[0].select_set(True)
+        bpy.ops.object.mode_set(mode="SCULPT_CURVES")
+    yield
+    yield
+    with open(case["views"]) as f:
+        want = json.load(f)[case["view"]]
+    if matrices(at["region"], at["area"].spaces.active.region_3d) != want:
+        raise RuntimeError("the view is not that of views.json")
+    brush = context.tool_settings.curves_sculpt.brush
+    # Otherwise they come from the settings that all brushes share.
+    brush.use_unified_size = brush.use_unified_strength = False
+    brush.size = 100
+    brush.strength = 1
+    brush.stroke_method = "DOTS"
+    brush.curve_distance_falloff_preset = "SMOOTH"
+    brush.use_pressure_size = brush.use_pressure_strength = False
+    brush.curves_sculpt_brush_type = case["feature"].split(".")[-1]
+    for key, value in case.get("brush", {}).items():
+        if key == "settings":
+            for k, v in value.items():
+                setattr(brush.curves_sculpt_settings, k, v)
+        else:
+            setattr(brush, key, value)
+    yield
+    before = oracle.everything(oracle.Plain())
+    places = [(at["region"].x + x, at["region"].y + y) for x, y in case["stroke"]]
+    mouse = lambda kind, value, p: context.window.event_simulate(type=kind, value=value, x=p[0], y=p[1])
+    mouse("MOUSEMOVE", "NOTHING", places[0])
+    yield
+    yield
+    with context.temp_override(**at):
+        toggle = case.get("toggle")
+        answer = bpy.ops.sculpt_curves.brush_stroke("INVOKE_DEFAULT", mode="INVERT" if toggle == "INVERT" else "NORMAL", brush_toggle="SMOOTH" if toggle == "SMOOTH" else "None")
+    if "RUNNING_MODAL" not in answer:
+        raise RuntimeError("the operator answered %s" % sorted(answer))
+    yield
+    for p in places[1:]:
+        mouse("MOUSEMOVE", "NOTHING", p)
+        yield
+    mouse("LEFTMOUSE", "RELEASE", places[-1])
+    yield
+    yield
+    out = oracle.everything(oracle.Plain())
+    return {"out": out, "changed": out != before}
+
+
+def main():
+    import bpy
+    task, answer = json.loads(sys.argv[-2]), Path(sys.argv[-1])
+    if task:
+        case, paths = task
+        sys.path[:0] = [str(HERE), *paths]
+    bpy.context.preferences.view.show_splash = False
+    doing = paint(case) if task else write_views()
+
+    def tick():
+        try:
+            next(doing)
+            return 0.05
+        except StopIteration as end:
+            answer.write_text(json.dumps(end.value))
+        except Exception:
+            traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+    bpy.app.timers.register(tick, first_interval=0.5)
+
+
+if __name__ == "__main__":
+    if "--" in sys.argv:
+        main()
+    else:
+        with tempfile.TemporaryDirectory() as folder:
+            print(start(os.environ.get("BLENDER") or shutil.which("blender") or os.path.expanduser("~/blender/blender"), ["null", str(HERE / "views.json")], folder).stdout.decode()[-300:])

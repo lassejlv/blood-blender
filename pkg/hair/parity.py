@@ -178,6 +178,69 @@ for name, props in VALUES.items():
             other = picked("loops", 42, name="Other")
             objects.append({**other, "attributes": {**other["attributes"], "number": EXTRA["number"]}} if name == "number" else other)
         check("attribute_set", [objects], [props])
+
+
+def lawn():
+    """A patch of hair that stands up, a little bent."""
+    r = random.Random(3)
+    sizes = [r.choice([4, 6, 8]) for _ in range(25)]
+    positions = []
+    for i, n in enumerate(sizes):
+        x, y = (i % 5) * 0.4 - 0.8 + r.uniform(-0.1, 0.1), (i // 5) * 0.4 - 0.8 + r.uniform(-0.1, 0.1)
+        bend = (r.uniform(-0.05, 0.05), r.uniform(-0.05, 0.05))
+        for k in range(n):
+            t = k / (n - 1)
+            positions.append([round(x + bend[0] * k * k * t, 4), round(y + bend[1] * k * k * t, 4), round(1.7 * t, 4)])
+    return {"sizes": sizes, "positions": positions, "types": ["CATMULL_ROM"] * 25, "attributes": {"radius": ["POINT", "FLOAT", 0.02], "number": ["POINT", "INT", list(range(sum(sizes)))]}}
+
+
+SHAPES["lawn"] = lawn()
+MIDDLE = (787, 477)
+
+
+def drag(*places):
+    return [[MIDDLE[0] + x, MIDDLE[1] + y] for x, y in places]
+
+
+ACROSS = drag((-150, 20), (-110, 25), (-60, 30), (-10, 35), (60, 30))
+SHORT = drag((40, -20), (55, 0), (62, 25))
+HALF = {".selection": ["POINT", "FLOAT", [round(random.Random(i).random() if i % 5 else 0, 3) for i in range(sum(SHAPES["lawn"]["sizes"]))]]}
+SOME = {".selection": ["CURVE", "BOOLEAN", [i % 4 != 1 for i in range(25)]]}
+GRASS = plain("lawn")
+STROKES = [
+    {"objects": [GRASS], "view": "front", "stroke": ACROSS},
+    {"objects": [GRASS], "view": "side", "stroke": SHORT, "brush": {"size": 160, "strength": 0.6}},
+    {"objects": [GRASS], "view": "front", "stroke": ACROSS, "brush": {"falloff_shape": "PROJECTED", "size": 140}},
+    {"objects": [plain("lawn", matrix=MOVED)], "view": "deep", "stroke": ACROSS, "brush": {"size": 180, "strength": 0.8}},
+    {"objects": [plain("lawn", matrix=MOVED)], "view": "deep", "stroke": SHORT, "brush": {"size": 220, "falloff_shape": "PROJECTED", "curve_distance_falloff_preset": "SHARP"}},
+    {"objects": [{**GRASS, "attributes": HALF}], "view": "side", "stroke": ACROSS, "brush": {"size": 150}},
+    {"objects": [{**GRASS, "attributes": SOME, "data": {"selection_domain": "CURVE"}}], "view": "front", "stroke": SHORT, "brush": {"size": 200}},
+    {"objects": [plain("lawn", data={"use_mirror_x": True, "use_mirror_y": True})], "view": "side", "stroke": SHORT, "brush": {"size": 120}},
+    {"objects": [plain("lawn", data={"use_mirror_x": True})], "view": "front", "stroke": SHORT, "brush": {"size": 120, "falloff_shape": "PROJECTED"}},
+]
+
+
+def brush(name, more=(), **settings):
+    """The line under the mouse starts and ends 500 units away, where numbers of 32 bits are 6e-5 apart. That is the tolerance."""
+    cases = [{**c, "brush": {**c.get("brush", {}), **settings}} if settings else c for c in STROKES] + list(more)
+    CHECKS.append({"name": "brush " + name.lower(), "feature": "brush.curves_sculpt." + name, "driver": "./window.py:run", "tolerance": {"abs": 1e-4, "rel": 1e-4},
+                   "case": {"shapes": "./shapes.json", "views": "./views.json", "mode": "SCULPT_CURVES"}, "cases": cases})
+
+
+def turned(settings, *which, **more):
+    return [{**STROKES[k], "brush": {**STROKES[k].get("brush", {}), **settings}, **more} for k in which]
+
+
+for name in ("COMB", "SNAKE_HOOK", "DELETE"):
+    brush(name)
+brush("SMOOTH", [{**STROKES[0], "stroke": ACROSS * 4}])
+brush("PINCH", turned({"direction": "SUBTRACT"}, 0, 2) + turned({}, 1, toggle="INVERT"))
+brush("SELECTION_PAINT", turned({"direction": "SUBTRACT"}, 1, 5, 6) + turned({}, 2, toggle="INVERT") + turned({}, 5, toggle="SMOOTH"))
+UNIFORM = {"settings": {"use_uniform_scale": True}}
+brush("GROW_SHRINK", turned({"direction": "SUBTRACT"}, 0, 2, 3, 7) + turned(UNIFORM, 1, 2) + turned({**UNIFORM, "direction": "SUBTRACT"}, 0, 4) +
+      turned({"direction": "SUBTRACT", "settings": {"minimum_length": 1.6}}, 0) + turned({}, 1, toggle="INVERT"))
+# With less than full strength chance decides, and it hangs on the last bit of a distance.
+brush("CUT", strength=1)
 merged = {}
 for c in CHECKS:
     key = json.dumps({k: v for k, v in c.items() if k != "cases"})
