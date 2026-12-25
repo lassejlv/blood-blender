@@ -8,7 +8,9 @@ A case lists strips and what is done to them; checks.blood builds the same from 
     markers  frames of timeline markers,
     select, active, ops [[operator, properties, editor settings]],
     frames  the frames to render,
-    read    "strips" for where the strips lie and what is set on them.
+    read    "strips" for where the strips lie and what is set on them, "media" for their files and curves,
+            "scene" for the scene around them,
+    with    files that come along; "@/" in the properties of an operator is their folder.
 
 No case sets the speed of several selected retiming keys: Blender walks them in the order of their addresses and
 reallocates them on the way, so 60 equal runs in one Blender 5.3.1 gave 3 results. The port goes from left to right.
@@ -52,6 +54,9 @@ def make(case):
         scene.sequence_editor_clear()
     scene.animation_data_clear()
     r = scene.render
+    scene.tool_settings.sequencer_tool_settings.fit_method = "FIT"
+    for x in list(bpy.data.sounds):
+        bpy.data.sounds.remove(x)
     r.resolution_x, r.resolution_y = case.get("size", [64, 48])
     r.resolution_percentage, r.fps, r.fps_base = case.get("percent", 100), case.get("fps", 24), case.get("fps_base", 1.0)
     r.pixel_aspect_x = r.pixel_aspect_y = 1
@@ -156,6 +161,56 @@ def told_strips(editor, scene, w):
     return {"strips": items.text(lines), "numbers": items.values(numbers or [0], w)}
 
 
+def told_media(editor, scene, w):
+    """The files, sounds and curves of the strips, and what an operator sets on the scene for them."""
+    yes = lambda x: "true" if x else "false"
+    lines, numbers = [], []
+    for s in editor.strips_all:
+        folder, names = getattr(s, "directory", ""), [e.filename for e in getattr(s, "elements", [])]
+        if s.type == "MOVIE":
+            path = s.filepath
+            folder, names = path[:path.rfind("/") + 1], [path[path.rfind("/") + 1:]]
+        lines.append("%s: %s %s" % (s.name, folder, ", ".join(names)))
+        if s.type == "MOVIE":
+            lines.append("  stream %d fields %s" % (s.stream_index, yes(s.use_deinterlace)))
+            numbers.append(s.elements[0].orig_fps)
+        if s.type == "IMAGE":
+            lines.append("  alpha %s" % s.alpha_mode)
+        if s.type in ("IMAGE", "MOVIE") and s.elements:
+            lines.append("  size %d %d" % (s.elements[0].orig_width, s.elements[0].orig_height))
+        if s.type == "SOUND":
+            x = s.sound
+            lines.append("  sound %s %s one %s kept %s rate %d channels %s waveform %s pitch %s" % (x.name, x.filepath, yes(x.use_mono), yes(x.use_memory_cache), x.samplerate, x.channels, yes(s.show_waveform), yes(s.pitch_correction)))
+        if s.type in ("SOUND", "SCENE", "META"):
+            numbers.append(s.volume)
+        if s.type == "SCENE":
+            lines.append("  scene %s" % s.scene.name)
+        if s.type == "MULTICAM":
+            lines.append("  camera %d" % s.multicam_source)
+        if s.type == "TEXT":
+            lines.append("  text %s" % s.text)
+        if s.type == "COLOR":
+            lines.append("  size %d %d" % (s.width, s.height))
+            numbers.extend(s.color)
+    lines.sort()
+    data = scene.animation_data
+    for c in data.action.layers[0].strips[0].channelbags[0].fcurves if data and data.action and data.action.layers else []:
+        lines.append("curve %s %d" % (c.data_path, len(c.keyframe_points)))
+        for k in c.keyframe_points:
+            numbers.extend([*k.co, *k.handle_left, *k.handle_right])
+    lines.append("rate %d fit %s" % (scene.render.fps, scene.tool_settings.sequencer_tool_settings.fit_method))
+    numbers.append(scene.render.fps_base)
+    return {"media": items.text(lines), "media numbers": items.values(numbers, w)}
+
+
+def placed(v, folder):
+    if isinstance(v, str):
+        return folder + v[2:] if v.startswith("@/") else v
+    if isinstance(v, list):
+        return [placed(x, folder) for x in v]
+    return {k: placed(x, folder) for k, x in v.items()} if isinstance(v, dict) else v
+
+
 def told_scene(s):
     yes = lambda x: "true" if x else "false"
     return items.text(["frame %d" % s.frame_current, "range %d %d" % (s.frame_start, s.frame_end),
@@ -172,12 +227,15 @@ def timeline(case, w):
     for op in steps:
         with editing((op + [{}, {}])[2].get("view", "SEQUENCER")):
             name = op[0].split(".")
-            done = getattr(getattr(bpy.ops, name[0]), name[1])(**(op + [{}])[1])
+            folder = os.path.dirname(os.path.abspath(case["with"][0])) + "/" if case.get("with") else ""
+            done = getattr(getattr(bpy.ops, name[0]), name[1])(**placed((op + [{}])[1], folder))
             if "FINISHED" not in done:
                 raise RuntimeError("%s: %s" % (op[0], done))
     editor = scene.sequence_editor
     if "strips" in case.get("read", []):
         out.update(told_strips(editor, scene, w))
+    if "media" in case.get("read", []):
+        out.update(told_media(editor, scene, w))
     if "scene" in case.get("read", []):
         out["scene"] = told_scene(scene)
     how = scene.render.image_settings
