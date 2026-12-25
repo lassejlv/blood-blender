@@ -21,6 +21,8 @@ Blender with a window is started, and it answers one case after the other. A cas
     mods       keys that are held while the mouse is dragged
     type       what is typed into the menu that an operator opens, before the return key
     menu       whether the end of a drag opens a menu, which is closed again
+    events     what is done with mouse and keyboard: ["move", place], ["click", place, [keys that are held]],
+               ["drag", [places], "LEFT" or "RIGHT", [keys that are held]], ["key", name, [keys that are held]]
     drag       places for an operator that follows the mouse: the button goes down at the first and up at the last
     mouse      a place for an operator that only looks at where the mouse is
     make       {"objects" or another list of bpy.data: [names]} that are there as well. "PKG/" in a directory is the folder of the packages.
@@ -337,9 +339,72 @@ def steps(case):
         props["path"] = [{"name": "", "loc": to(*p), "time": 0.0} for p in case["path"]]
     # Drawing sets the cursor to where the mouse is.
     space.cursor_location = case.get("cursor", (0, 0))
-    module, name = case["feature"][3:].split(".")
-    operator = getattr(getattr(bpy.ops, module), name)
-    if "drag" in case:
+    if "events" not in case:
+        module, name = case["feature"][3:].split(".")
+        operator = getattr(getattr(bpy.ops, module), name)
+    if "events" in case:
+        answer = {"FINISHED"}
+        with context.temp_override(**here):
+            tool = case["feature"][5:] if case["feature"].startswith("tool.") else "builtin.select_box"
+            bpy.ops.wm.tool_set_by_id(name=tool, space_type="NODE_EDITOR")
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        # The keys of a tool count from the next event after it was set.
+        for _ in range(5):
+            yield
+        last = [region.x + 5, region.y + 5]
+
+        def send(kind, value, mods=(), **more):
+            window.event_simulate(type=kind, value=value, x=last[0], y=last[1], **{m: True for m in mods}, **more)
+
+        def move(p, mods=()):
+            x, y = to(*p)
+            last[:] = [region.x + x, region.y + y]
+            send("MOUSEMOVE", "NOTHING", mods)
+        for what, *e in case["events"]:
+            if what == "move":
+                move(e[0])
+                yield
+            elif what == "drag":
+                button, mods = (e[1] if len(e) > 1 else "LEFT") + "MOUSE", e[2] if len(e) > 2 else ()
+                move(e[0][0], mods)
+                yield
+                yield
+                send(button, "PRESS", mods)
+                yield
+                for a, b in zip(e[0], e[0][1:]):
+                    for k in range(1, 7):
+                        move([a[0] + (b[0] - a[0]) * k / 6, a[1] + (b[1] - a[1]) * k / 6], mods)
+                        yield
+                yield
+                send(button, "RELEASE", mods)
+                yield
+            elif what == "click":
+                mods = e[1] if len(e) > 1 else ()
+                move(e[0], mods)
+                yield
+                yield
+                send("LEFTMOUSE", "PRESS", mods)
+                yield
+                send("LEFTMOUSE", "RELEASE", mods)
+                yield
+                # Two clicks in a row are a double click.
+                until = time.time() + 0.5
+                while time.time() < until:
+                    yield
+            elif what == "key":
+                mods = e[1] if len(e) > 1 else ()
+                letter = {"unicode": e[0].lower()} if len(e[0]) == 1 and not mods else {}
+                send(e[0], "PRESS", mods, **letter)
+                yield
+                send(e[0], "RELEASE", mods)
+                yield
+                # A held key that is not let go would count for the next events, even for those of the next case.
+                for m in mods:
+                    send("LEFT_" + m.upper(), "RELEASE")
+                    yield
+            yield
+            yield
+    elif "drag" in case:
         points = [(region.x + x, region.y + y) for x, y in (to(*p) for p in case["drag"])]
         mods = {k: True for k in case.get("mods", ())}
         event = lambda kind, value, p, **more: window.event_simulate(type=kind, value=value, x=p[0], y=p[1], **more)
@@ -401,7 +466,7 @@ def steps(case):
     # Where the view starts is not the same on both sides.
     if "view" in out and out["view"] == before["view"]:
         del out["view"]
-    if not case.get("drag"):
+    if not case.get("drag") and "events" not in case:
         # Some operators change the selection and still say that they did nothing.
         out["status"] = ["FINISHED" if changed else next(iter(answer - {"PASS_THROUGH"}), "CANCELLED")]
     return {"out": out, "changed": changed}
