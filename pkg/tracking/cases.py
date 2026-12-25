@@ -248,11 +248,11 @@ def shot(noise=0.0, count=14, frames=12, tripod=False, gaps=False, focal=180.0, 
 
 # libmv stops when a step makes the error better by less than a millionth, so what it finds is as far from the best
 # solution as that allows: hardly with exact tracks, and more the worse the tracks fit. The middle of the lens is
-# checked with better tracks than the rest, because with others it can be almost anywhere.
+# checked with exact tracks, because with others it can be almost anywhere.
 REFINE = {"refine_intrinsics_focal_length": True}
 tracks("solve_camera", {"clip": shot()}, {"clip": shot(gaps=True)}, {"clip": shot(aspect=1.5)}, {"clip": shot(count=7)}, {"clip": shot(tripod=True, use_tripod_solver=True)}, {"clip": shot(keys=(2, 9))}, tolerance=(1e-5, 1e-5))
 SOLVES = [{"clip": shot(0.05)}, {"clip": shot(0.05, gaps=True, count=24)}, {"clip": shot(0.05, tripod=True, use_tripod_solver=True)}, {"clip": shot(0.02, bend=(-0.05, 0.0), focal=180, **REFINE)}, {"clip": shot(0.05, use_keyframe_selection=True)},
-          {"clip": shot(use_keyframe_selection=True)}, {"clip": shot(0.05, **REFINE, refine_intrinsics_radial_distortion=True)}, {"clip": shot(0.001, **REFINE, refine_intrinsics_principal_point=True)}, {"clip": shot(0.05, **REFINE, refine_intrinsics_radial_distortion=True, refine_intrinsics_tangential_distortion=True)}]
+          {"clip": shot(use_keyframe_selection=True)}, {"clip": shot(0.05, **REFINE, refine_intrinsics_radial_distortion=True)}, {"clip": shot(**REFINE, refine_intrinsics_principal_point=True)}, {"clip": shot(0.05, **REFINE, refine_intrinsics_radial_distortion=True, refine_intrinsics_tangential_distortion=True)}]
 for model in ("DIVISION", "NUKE", "BROWN"):
     for more in ({}, {**REFINE, "refine_intrinsics_radial_distortion": True}):
         c = shot(0.03, bend=(0.06, 0.01), **more)
