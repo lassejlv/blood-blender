@@ -12,6 +12,7 @@ A case lists strips and what is done to them; checks.blood builds the same from 
             "scene" for the scene around them,
     scenes  [name, first frame, last frame] of scenes beside this one,
     mix     mixes the sound of the scene down: its rate, channels and accuracy,
+    movie   renders the strips into a movie, whose sound is compared,
     heard   sound files that an operator writes to "@/", which are listened to,
     saved   the document has a file, and its sounds lie beside it,
     written what an operator writes to "@/out" is read back,
@@ -19,6 +20,9 @@ A case lists strips and what is done to them; checks.blood builds the same from 
 
 No case sets the speed of several selected retiming keys: Blender walks them in the order of their addresses and
 reallocates them on the way, so 60 equal runs in one Blender 5.3.1 gave 3 results. The port goes from left to right.
+
+No case renders a movie with a volume that changes. While Blender renders it does not know the volume of the next
+frame, so it holds each one for a block of the audio codec. The port reads the curve, as Blender's own mixdown does.
 
 No case starts a sound at a place in its file where FFMPEGReader::seek is one sample late: it cuts the fraction off a
 place it has divided and multiplied by the rate, and so takes sample 1559 of a file with 12000 a second for 1558.
@@ -281,6 +285,19 @@ def told_file(path, case, w):
     return {"specs": items.text(["rate %d channels %d" % (rate, n)]), "heard": items.values(data.ravel(), w)}
 
 
+def told_movie(scene, w, rate=48000, volume=1.0, mono=False):
+    """The sound of a movie that shows the strips."""
+    r = scene.render
+    r.image_settings.media_type = "VIDEO"
+    r.ffmpeg.format, r.ffmpeg.codec, r.ffmpeg.audio_codec = "MKV", "FFV1", "FLAC"
+    r.ffmpeg.audio_mixrate, r.ffmpeg.audio_volume, r.ffmpeg.audio_channels = rate, volume, "MONO" if mono else "STEREO"
+    r.filepath = os.path.join(w.folder, "%s_" % w.case)
+    bpy.ops.render.render(animation=True)
+    x = aud.Sound(r.frame_path(frame=scene.frame_start))
+    n = int((scene.frame_end - scene.frame_start + 1) * rate / (r.fps / r.fps_base))
+    return items.values(x.data()[:n].ravel(), w)
+
+
 def views(case, w):
     """A case in a Blender whose windows are as they come."""
     bpy.ops.wm.read_factory_settings()
@@ -314,6 +331,8 @@ def timeline(case, w):
     if case.get("written"):
         with open(os.path.join(w.folder, case["written"])) as f:
             out["file"] = items.text(f.read().split("\n"))
+    if case.get("movie"):
+        out["movie"] = told_movie(scene, w, **case["movie"])
     if case.get("heard"):
         for name in case["heard"]:
             for k, v in told_file(os.path.join(w.folder, name), case, w).items():
