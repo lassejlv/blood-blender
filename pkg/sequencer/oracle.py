@@ -109,9 +109,21 @@ def make(case):
             x.right_handle = at[1] + s.get("length", 25)
         put(x, dict(s.get("props", {}), **(case.get("props", {}) if case.get("of") == name else {})))
         for m in s.get("modifiers", []):
-            y = x.modifiers.new(m["name"], m["type"])
+            if kind == "SOUND":
+                # Python cannot add these.
+                editor.active_strip = x
+                with editing():
+                    bpy.ops.sequencer.strip_modifier_add(type=m["type"])
+                y = x.modifiers[-1]
+                y.name = m["name"]
+            else:
+                y = x.modifiers.new(m["name"], m["type"])
             if m.get("mask"):
                 y.input_mask_strip = made[m["mask"]]
+            if m.get("graphs"):
+                y.clear_soundeqs()
+                for g in m["graphs"]:
+                    curves(y.new_graphic(*g["range"]).curve_mapping, [g["points"]])
             if m.get("curves"):
                 curves(y.curve_mapping, m["curves"])
             put(y, dict(m.get("props", {}), **(case.get("props", {}) if case.get("of") == name + "/" + m["name"] else {})))
@@ -251,6 +263,8 @@ def views(case, w):
 
 
 def timeline(case, w):
+    # The clipboard is a file there, and other Blenders run at the same time.
+    bpy.context.preferences.filepaths.temporary_directory = w.folder
     scene, editor, made = make(case)
     out = {}
     steps = [list(x) for x in case.get("ops", [])]
