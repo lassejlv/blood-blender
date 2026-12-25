@@ -216,11 +216,20 @@ struct Blob {
     target: u32 = 0
     /// The elements that are not zero, when naming them is shorter.
     sparse: Option<Few> = .None
+    squeeze: Squeeze = .None
 }
+
+/// What Meshopt does to the elements of a view, when the file is to be packed.
+@derive(Copy, Eq)
+enum Squeeze { None, Plain, Exponential, Quaternion, Triangles, Indices }
 
 struct Few { count: u64, index_kind: u32, indices: Vec<u8>, values: Vec<u8> }
 
-struct OutView { offset: u64, length: u64, target: u32 }
+struct OutView { offset: u64, length: u64, target: u32, squeeze: Squeeze = .None, stride: u64 = 0, tight: Option<Tight> = .None }
+
+/// Where the packed form of a view lies.
+@derive(Copy)
+struct Tight { offset: u64, length: u64, count: u64, stride: u64 }
 struct OutAccessor { view: u32, kind: u32, width: u64, count: u64, normalized: bool, low: Vec<f32>, high: Vec<f32>, sparse: Option<OutSparse> }
 @derive(Copy)
 struct OutSparse { count: u64, index_kind: u32, indices: u32, values: u32 }
@@ -239,16 +248,59 @@ fn Bin.view_for(mut b: Bin, move bytes: Vec<u8>, target: u32) -> u32 {
 }
 
 fn Bin.accessor(mut b: Bin, move x: Blob) -> u32 {
-    let Blob { bytes, kind, width, count, normalized, low, high, target, sparse } = move x
+    let Blob { bytes, kind, width, count, normalized, low, high, target, sparse, squeeze } = move x
     let out = OutAccessor { view: NONE, kind, width, count, normalized, low, high, sparse: .None }
     if sparse is .Some(s) {
         let Few { count: some, index_kind, indices, values } = move s
         let at = b.view_for(move indices, 0)
         out.sparse = .Some(OutSparse { count: some, index_kind, indices: at, values: b.view_for(move values, 0) })
-    } else if !bytes.is_empty() { out.view = b.view_for(move bytes, target) }
+    } else if !bytes.is_empty() {
+        out.view = b.view_for(move bytes, target)
+        b.views[out.view.to_u64()].squeeze = squeeze
+        b.views[out.view.to_u64()].stride = kind_size(kind) * width
+    }
     b.accessors.push(move out)
     (b.accessors.len() - 1).to_u32()
 }
+
+/// `MeshoptEncoder` and `Buffer.add_and_get_view`: the buffer with its views packed, and the length of
+/// the one that is only named. Rotations become whole numbers.
+fn Bin.squeeze(mut b: Bin, version: u32) -> u64 {
+    let named: u64 = 0
+    b.length = 0
+    for i in 0..b.views.len() {
+        let v: view OutView = b.views[i]
+        let (kind, stride, length) = (v.squeeze, v.stride, v.length)
+        let made: Vec<u8> = []
+        {
+            let raw: [u8] = b.pieces[i][..length]
+            match kind {
+                .None => {},
+                .Plain => made = formats.meshopt.pack_elements(raw, stride, version),
+                .Exponential => made = formats.meshopt.pack_elements(formats.meshopt.filter_exponential(floats_of(raw), stride / 4, 12), stride, version),
+                .Quaternion => made = formats.meshopt.pack_elements(formats.meshopt.filter_quaternion(floats_of(raw), 8), 8, version),
+                .Triangles => made = formats.meshopt.pack_triangles(indices_of(raw, stride)),
+                .Indices => made = formats.meshopt.pack_indices(indices_of(raw, stride)),
+            }
+        }
+        if kind == .None {
+            b.views[i].offset = b.length
+            b.length += b.pieces[i].len()
+            continue
+        }
+        b.views[i].tight = .Some(Tight { offset: b.length, length: made.len(), count: length / stride, stride: if kind == .Quaternion { 8 } else { stride } })
+        b.views[i].offset = named
+        named += (length + 3) / 4 * 4
+        while made.len() % 4 != 0 { made.push(0) }
+        b.length += made.len()
+        b.pieces[i] = move made
+    }
+    for a in mut b.accessors { if a.view != NONE && b.views[a.view.to_u64()].squeeze == .Quaternion { a.kind = SHORT; a.normalized = true } }
+    named
+}
+
+priv fn floats_of(d: [u8]) -> Vec<f32> { [std.f32.from_bits(std.bytes.load_u32_le(d, i * 4)) for i in 0..d.len() / 4] }
+priv fn indices_of(d: [u8], size: u64) -> Vec<u32> { [if size == 2 { std.bytes.load_u16_le(d, i * 2).to_u32() } else { std.bytes.load_u32_le(d, i * 4) } for i in 0..d.len() / size] }
 
 /// An accessor that is not made twice for the same numbers, as those of `gather_accessor` are not.
 fn Bin.shared_accessor(mut b: Bin, move x: Blob) -> u32 {
@@ -264,7 +316,8 @@ fn Bin.shared_accessor(mut b: Bin, move x: Blob) -> u32 {
 
 priv fn type_name(width: u64) -> str { match width { 1 => "SCALAR", 2 => "VEC2", 3 => "VEC3", 4 => "VEC4", _ => "MAT4" } }
 
-fn Json.accessors(mut j: Json, b: Bin) {
+/// `packed` is the name of the extension and the numbers of the plain and the packed buffer.
+fn Json.accessors(mut j: Json, b: Bin, packed: Option<(str, u64, u64)>) {
     if !b.accessors.is_empty() {
         j.key("accessors")
         j.open('[')
@@ -321,11 +374,26 @@ fn Json.accessors(mut j: Json, b: Bin) {
         j.item()
         j.open('{')
         j.key("buffer")
-        j.int(0)
+        j.int(if packed is .Some((_, plain, tight)) { if v.tight is .None { tight } else { plain } } else { 0 })
         j.key("byteLength")
         j.int(v.length)
         j.key("byteOffset")
         j.int(v.offset)
+        if v.tight is .Some(t) && packed is .Some((name, _, buffer)) {
+            j.key("extensions")
+            j.open('{')
+            j.key(name)
+            j.open('{')
+            for (key, x) in [("buffer", buffer), ("byteOffset", t.offset), ("byteStride", t.stride), ("byteLength", t.length), ("count", t.count)] { j.key(key); j.int(x) }
+            j.key("mode")
+            j.text(match v.squeeze { .Triangles => "TRIANGLES", .Indices => "INDICES", _ => "ATTRIBUTES" })
+            if v.squeeze is .Exponential | .Quaternion {
+                j.key("filter")
+                j.text(if v.squeeze == .Quaternion { "QUATERNION" } else { "EXPONENTIAL" })
+            }
+            j.close('}')
+            j.close('}')
+        }
         if v.target != 0 {
             j.key("target")
             j.int(v.target.to_u64())

@@ -11,6 +11,7 @@ import os
 import shutil
 import struct
 import sys
+import types
 import urllib.parse
 
 import bpy
@@ -370,6 +371,22 @@ KINDS = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<
 WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 
 
+def unpack(doc, views, data):
+    """Views that are packed with meshopt get their elements behind the buffer, unpacked by Blender's reader."""
+    from io_scene_gltf2.io.imp.gltf2_io_binary_meshopt import MeshoptDecoder
+    for v in views:
+        for name, x in v.get("extensions", {}).items():
+            it = types.SimpleNamespace(data=types.SimpleNamespace(buffer_views=[types.SimpleNamespace(extensions={name: x})]), buffers={x["buffer"]: data})
+            made = bytes(MeshoptDecoder.get_buffer_view(it, 0))
+            # Rotations of objects are written with 16 bytes each, half of them never set. The extension allows 8.
+            stride = 8 if x.get("filter") == "QUATERNION" else x["byteStride"]
+            v["packed"] = " packed %s %s %s %d %d %s" % (name, x["mode"], x.get("filter"), x["count"], stride, "uri" in doc["buffers"][x["buffer"]] or x["buffer"] == 0)
+            v["byteOffset"] = len(data)
+            data += made
+    # How long the plain buffer would be depends on the channels that share their numbers.
+    return data, ["buffer %d %s" % (0 if "animations" in doc else b["byteLength"], json.dumps(b["extensions"])) for b in doc.get("buffers", ()) if "extensions" in b]
+
+
 def told_gltf(folder, name, data, out, w):
     """Every name and number of the file in its order, with the numbers its accessors stand for in place
     of where they lie, and the pixels of its images in place of their bytes."""
@@ -381,6 +398,8 @@ def told_gltf(folder, name, data, out, w):
     else:
         doc = json.loads(data)
         for b in doc.get("buffers", ()):
+            if "uri" not in b:
+                continue
             if b["uri"].startswith("data:"):
                 beside = base64.b64decode(b["uri"].split(",")[1])
             else:
@@ -403,6 +422,8 @@ def told_gltf(folder, name, data, out, w):
             lines.append("%s = %s" % (at, json.dumps(x)))
 
     views = doc.pop("bufferViews", [])
+    beside, more = unpack(doc, views, beside)
+    lines.extend(more)
     accessors = doc.pop("accessors", [])
     doc.pop("buffers", None)
     del doc["asset"]["generator"]
@@ -424,10 +445,11 @@ def told_gltf(folder, name, data, out, w):
         s["inverseBindMatrices"] -= sum(i < s["inverseBindMatrices"] for i in playing)
     walk("", doc)
     theirs = {accessors[i]["bufferView"] for i in playing}
-    lines.append("views " + " ".join(str(v.get("target", 0)) for i, v in enumerate(views) if i not in theirs))
+    lines.append("views " + " ".join(str(v.get("target", 0)) + v.get("packed", "") for i, v in enumerate(views) if i not in theirs))
 
     def read(view, kind, count):
-        return numpy.frombuffer(beside, KINDS[kind], count, views[view]["byteOffset"])
+        got = numpy.frombuffer(beside, KINDS[kind], count, views[view]["byteOffset"])
+        return got / 32767 if kind == 5122 else got
 
     for i, a in enumerate(animations):
         lines.append("animation %d %s %s" % (i, a["name"], json.dumps(a.get("extras"))))
@@ -436,6 +458,7 @@ def told_gltf(folder, name, data, out, w):
             lines.append("channel %d.%d node %d %s %s" % (i, k, c["target"]["node"], c["target"]["path"], s["interpolation"]))
             for name in ("input", "output"):
                 b = accessors[s[name]]
+                lines.append("%s %d %s%s" % (name, b["componentType"], b.get("normalized", False), views[b["bufferView"]].get("packed", "")))
                 width = WIDTHS[b["type"]]
                 numbers.extend(b.get("min", []) + b.get("max", []))
                 out["%s %d.%d" % (name, i, k)] = items.values(
