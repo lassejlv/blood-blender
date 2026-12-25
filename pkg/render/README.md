@@ -15,6 +15,10 @@ With a visible mesh active, run `{"op":"object.bake","args":{"type":"EMIT","widt
 
 The live `setting.cycles.bake_type` sweep compares all twelve types at one and four samples against the float target of Blender's `object.bake`. The test uses an unwrapped plane under a parented cube and its instance. This is the active-mesh image path, not full operator parity: no multires, projection from selected objects, cages, vertex-color target, in-place image data-block edits, pass filters or adjacent-face margins. Margins extend filled texels. Tangent normals use the triangle UV basis rather than MikkTSpace, so smooth seams can differ. The rasterizer does not yet conservatively fill subpixel UV islands.
 
+## Compositing
+
+When the scene has compositor effects and `render.use_compositing` is on, `render.render` runs them on the finished passes, and Render Result is what they make of it (`compose.blood`, over `pkg/compositor`). The passes are those of the request and those the view layer has switched on, such as `use_pass_z`. Files the effects read are read before the render starts, and those of File Output nodes are written with it. `Job.publish` does the same for a render in the window.
+
 ## Window and MCP
 
 To link lights or shadows, make the emitter active, select the receiving or blocking geometry and run `object.light_linking_receivers_link` or `object.light_linking_blockers_link` with `link_state` set to `INCLUDE` or `EXCLUDE`. The corresponding `_select` operators select the linked members. Unlink with `object.light_linking_unlink_from_collection` using `collection` and `on`. Linking collections stay outside the scene hierarchy. As in Cycles, each distinct combination of emitters takes one of 64 light or shadow sets.
