@@ -248,6 +248,8 @@ def steps(case):
             props["location"] = region.view2d.view_to_region(*props.pop("at"), clip=False)
         with context.temp_override(**here):
             getattr(getattr(bpy.ops, module), func)(**props)
+            # The editor notes what it shows of a tree when it is drawn.
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
     with context.temp_override(**here):
         bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
         before = everything(space, region, case)
