@@ -73,7 +73,7 @@ What you can do today:
 What is missing:
 
 - **In the window:** the image and UV editors, the graph editor, the video sequencer, the file browser and the Python console. An area set to one of them says that it is not available yet. Painting, drawing with Grease Pencil and combing hair work through operators, not with the mouse. The 3D view shows solid, wireframe and X-ray, not materials and lights.
-- **Everywhere:** Python scripts and add-ons, motion tracking, liquids, volume grids in geometry nodes, rendering Cycles on the graphics card, the denoiser, Alembic and USD, and linking from other .blend files. No operator adds a Grease Pencil object yet; those in a .blend can be edited and rendered. EEVEE draws single pictures; Cycles draws its animations.
+- **Everywhere:** running Python scripts and add-ons from the program (`bpy`, `bmesh` and `mathutils` work so far as a package of their own, `pkg/python`), motion tracking, liquids, volume grids in geometry nodes, rendering Cycles on the graphics card, the denoiser, Alembic and USD, and linking from other .blend files. No operator adds a Grease Pencil object yet; those in a .blend can be edited and rendered. EEVEE draws single pictures; Cycles draws its animations.
 
 ## Pictures
 
