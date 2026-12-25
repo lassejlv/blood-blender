@@ -19,6 +19,9 @@ Blender with a window is started, and it answers one case after the other. A cas
     props      the properties of the operator. "at", "box", "circle" and "path" instead of them are places among the nodes.
     offset     nodes slide to the left when one goes into a link
     strips     what the video sequence editor holds: a colour strip, one with a MODIFIER, an effect with that many inputs, or NONE active
+    assets     the groups that are marked as assets
+    invoke     where the mouse is for an operator that does not care, but only runs from the window
+    confirm    a click after the operator ran
     size       of a picture that is rendered first, for what looks at the image of a viewer
     calls      what this program's operator takes instead of the way of the mouse
     mods       keys that are held while the mouse is dragged
@@ -300,6 +303,8 @@ def steps(case):
     here = {"window": window, "area": area, "region": region}
     for name, spec in case.get("groups", {}).items():
         build(bpy.data.node_groups.new(name, kind), spec)
+    for name in case.get("assets", ()):
+        bpy.data.node_groups[name].asset_mark()
     tree = None
     if case["tree"] == "geometry":
         space.node_tree_sub_type = case.get("sub", "MODIFIER")
@@ -501,13 +506,19 @@ def steps(case):
             event("ESC", "RELEASE", points[-1])
             yield
             yield
-    elif "mouse" in case:
-        x, y = to(*case["mouse"])
+    elif "mouse" in case or "invoke" in case:
+        x, y = to(*(case.get("mouse") or case["invoke"]))
         window.event_simulate(type="MOUSEMOVE", value="NOTHING", x=region.x + x, y=region.y + y)
         yield
         yield
         with context.temp_override(**here):
             answer = operator("INVOKE_DEFAULT", **props)
+        if case.get("confirm"):
+            # The new node hangs at the mouse until a click.
+            yield
+            for value in ("PRESS", "RELEASE"):
+                window.event_simulate(type="LEFTMOUSE", value=value, x=region.x + x, y=region.y + y)
+                yield
     else:
         with context.temp_override(**here):
             try:

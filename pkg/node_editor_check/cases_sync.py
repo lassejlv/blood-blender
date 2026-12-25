@@ -68,3 +68,13 @@ SYNC = [
     "Blender.Collider.Mesh", "Blender.CollisionContacts", "Blender.Damping", "Blender.Constraint.PinPosition", "Blender.Constraint.PinRotation", "Blender.Constraint.RodStretchShear", "Blender.Constraint.RodBendTwist",
     "Blender.Constraint.EdgeLength", "Blender.Constraint.CrossEdgeLength", "Blender.Force", "Blender.CustomEffector.Geometry", "Blender.CustomEffector.World", "Blender.XPBDSolverData", "Mine")]
 check("sockets_sync", SYNC, EXACT)
+
+# Node groups by name, and marked as assets.
+SWAPPED = {**ROW, "groups": INSIDE | {"Wide": dict(interface=[["OUTPUT", "Geometry", "NodeSocketGeometry"], ["INPUT", "Geometry", "NodeSocketGeometry"], ["INPUT", "Offset", "NodeSocketVector"]], nodes=[], links=[])}, "assets": ["Wide", "Pack"]}
+ASSET = lambda name: {"asset_library_type": "LOCAL", "relative_asset_identifier": "NodeTree/" + name}
+check("add_group_asset", [with_(SWAPPED, mouse=[120, -200], confirm=True, props=ASSET(n)) for n in ("Wide", "Pack")], {"abs": 1.5, "rel": 1e-3})
+check("swap_group_asset", [with_(picked(SWAPPED, p), invoke=[120, -200], props=ASSET("Wide")) for p in (["Set Position"], ["Grid", "Cube.big"], ["Join-all"])])
+BY_NAME = [{"name": "node_tree", "value": 'bpy.data.node_groups["Wide"]'}]
+for feature, more in (("add_node", {}), ("swap_node", {})):
+    check(feature, [with_(picked(SWAPPED, ["Set Position"]), props={"type": "GeometryNodeGroup", "settings": BY_NAME})], {"abs": 1.0, "rel": 1e-3})
+    CHECKS[-1]["name"] += "-group"
