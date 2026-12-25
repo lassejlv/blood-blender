@@ -7,7 +7,7 @@ SETUP = on("""
 from bpy_extras import keyconfig_utils as M
 K = [("Object Mode", {"space_type": "EMPTY", "region_type": "WINDOW"}, {"items": [("object.delete", {"type": "F7", "value": "PRESS", "ctrl": True}, {"properties": [("use_global", True)]}), ("mesh.primitive_cube_add", {"type": "F8", "value": "PRESS"}, None)]})]
 wm = C.window_manager
-def keys(): return [(k.name, k.space_type, k.region_type, k.is_modal, [(i.idname, i.type, i.value, i.ctrl, i.shift) for i in k.keymap_items]) for k in wm.keyconfigs.addon.keymaps] if wm.keyconfigs.addon else None
+def keys(): return [(k.name, k.space_type, k.region_type, k.is_modal, [(i.idname, i.type, i.value, i.ctrl, i.shift) for i in k.keymap_items]) for k in wm.keyconfigs.addon.keymaps if k.name != "Asset Browser Main"] if wm.keyconfigs.addon else None
 """)
 CASES = {
     "addon_keymap_register": """

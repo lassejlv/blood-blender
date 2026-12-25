@@ -249,6 +249,8 @@ class bpy_struct:
     def __repr__(self):
         if self.bl_rna.identifier == "WindowManager":
             return "bpy.data.window_managers['WinMan']"
+        if self.bl_rna.identifier in ("KeyConfig", "KeyMap", "KeyMapItem"):
+            return "bpy.data.window_managers['WinMan']...%s" % self.bl_rna.identifier
         if not self._id:
             return str(self)
         try:
@@ -1296,7 +1298,7 @@ class bpy_prop_collection:
 
     def __getitem__(self, key):
         if isinstance(key, str):
-            i = self.find(key)
+            i = bpy_prop_collection.find(self, key)
             if i < 0:
                 if self._prop.fixed_type.name_property is None:
                     raise TypeError("bpy_prop_collection[key]: %s.%s does not support string lookups" % (self._obj.bl_rna.identifier, self._prop.identifier))
@@ -1330,8 +1332,7 @@ class bpy_prop_collection:
         raise TypeError("del bpy_prop_collection[key]: not supported")
 
     def __iter__(self):
-        for i in range(len(self)):
-            yield self._at(i)
+        return iter([self._at(i) for i in range(len(self))])
 
     def __contains__(self, key):
         if isinstance(key, tuple):
@@ -1342,7 +1343,7 @@ class bpy_prop_collection:
                 return False
         if not isinstance(key, str):
             raise TypeError("bpy_prop_collection.__contains__: expected a string or a tuple of strings")
-        return self.find(key) >= 0
+        return bpy_prop_collection.find(self, key) >= 0
 
     def __getattr__(self, name):
         raise AttributeError('bpy_prop_collection: attribute "%s" not found' % name)
@@ -1379,7 +1380,7 @@ class bpy_prop_collection:
             return self[key] if key in self else default
         if not isinstance(key, str):
             raise KeyError("bpy_prop_collection.get(key, ...): key must be a string or tuple, not %s" % type_name(key))
-        i = self.find(key)
+        i = bpy_prop_collection.find(self, key)
         return default if i < 0 else self._at(i)
 
     def foreach_get(self, attr, seq, /):
