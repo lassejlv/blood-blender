@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the nodes that make something else out of curves: source/blender/nodes/geometry/nodes/node_geo_curve_to_mesh.cc,
+// node_geo_curve_to_points.cc and node_geo_curve_fill.cc.
+
+namespace geonodes_curves
+
+/// What was made of the strokes of each layer, as one instance for each layer.
+priv fn layers_as_instances(g: core.GeometrySet, layers: Vec<Option<core.GeometrySet>>, with_attributes: bool) -> core.Instances {
+    let out = core.Instances {}
+    let none: i32 = -1
+    for x in layers {
+        if x is .None && none >= 0 { out.handles.push(none) } else {
+            if x is .None { none = out.references.len().to_i32() }
+            out.handles.push(out.references.len().to_i32())
+            out.references.push(if x is .Some(s) { core.InstanceReference.Geometry(s.clone()) } else { core.InstanceReference.None })
+        }
+        out.transforms.push(math.Mat4.IDENTITY)
+    }
+    let all: Vec<u32> = [i.to_u32() for i in 0..layers.len()]
+    if with_attributes { out.attributes = geonodes_mesh.attributes_seen(g, geonodes.Part.of(.GreasePencil), .Layer, all.view_of(), .Instances, .Instance, []) }
+    out
+}
+
+/// Puts what was made of the curves and layers of a held set in its place.
+priv fn replace(mut e: geonodes.Exec, h: u32, move set: core.GeometrySet, layers: Vec<Option<core.GeometrySet>>, with_attributes: bool) {
+    let set = move set
+    let had = e.take_held(h)
+    if !layers.is_empty() { set.instances = .Some(layers_as_instances(had, layers, with_attributes)) }
+    set.bundle = had.bundle
+    set.name = had.name.clone()
+    e.put_held(h, move set)
+}
+
+/// A mesh of `pkg/curves` as one of the scene.
+pub fn plain_mesh(m: curves.Mesh) -> core.Mesh {
+    let out = core.Mesh { positions: m.positions.clone(), edges: m.edges.clone(), face_offsets: if m.face_offsets.is_empty() { [0] } else { m.face_offsets.clone() }, corner_verts: m.corner_verts.clone(), corner_edges: m.corner_edges.clone() }
+    for a in m.attributes {
+        let domain: core.Domain = match a.domain { .Edge => .Edge, .Face => .Face, .Corner => .Corner, _ => .Point }
+        out.attributes.push(core.Attribute { name: a.name.clone(), domain, data: plain_values(a.values) })
+    }
+    out
+}
+
+/// Convert curves into a mesh, optionally with a custom profile shape defined by curves
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeCurveToMesh", name: "Curve to Mesh")
+pub struct GeometryNodeCurveToMesh {}
+impl geonodes.GeoNode for GeometryNodeCurveToMesh {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [
+                core.socket("Curve", .Geometry, .None),
+                core.socket("Profile Curve", .Geometry, .None),
+                core.socket("Scale", .Value, .Single(1.0)),
+                core.socket("Fill Caps", .Boolean, .Bool(false)),
+                core.socket("Miter Scale", .Boolean, .Bool(false)),
+                core.socket("Miter Scale Limit", .Value, .Single(2.3561945)),
+            ],
+            outputs: [core.socket("Mesh", .Geometry, .None)],
+        }
+    }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let g = e.geometry("Curve")?
+        let shape = e.geometry("Profile Curve")?
+        let scale = e.field("Scale")?
+        let how = curves.SweepOptions { fill_caps: e.value("Fill Caps")? }
+        let miter: bool = e.value("Miter Scale")?
+        if miter { let limit: f32 = e.value("Miter Scale Limit")?; how.miter_limit = .Some(std.f32.abs(limit)) }
+        let profile: Option<curves.Curves> = if shape.curves is .Some(c) { .Some(dressed(c)) } else { .None }
+        let o = e.open(move g)
+        for h in o.sets {
+            let set = core.GeometrySet {}
+            if e.held(h).curves is .None && e.held(h).mesh is .Some(m) { set.mesh = .Some(m.clone()) }
+            let layers: Vec<Option<core.GeometrySet>> = []
+            let all = curve_parts(e.held(h))
+            for part in all {
+                let at = e.on(h, part, .Point)
+                let c = if curves_of(e.held(h), part) is .Some(x) { dressed(x) } else { continue }
+                let m = core.Mesh {}
+                if profile is .Some(p) {
+                    let scales: Vec<f32> = []
+                    if at.count > 0 { let r = e.evaluate(at, [scale])?; if geonodes.spread(r[0].clone(), at.count) is .Float(v) { scales = v } }
+                    m = plain_mesh(curves.sweep(c, p, scales, how))
+                } else { m = plain_mesh(curves.wire(c)) }
+                if part.component == .Curves {
+                    if m.positions.is_empty() { continue }
+                    if e.held(h).curves is .Some(from) { m.materials = from.materials.clone() }
+                    set.mesh = .Some(m)
+                } else { layers.push(if m.positions.is_empty() { .None } else { .Some(core.GeometrySet.from_mesh(m)) }) }
+            }
+            replace(mut e, h, move set, layers, true)
+        }
+        let g = e.close(move o)
+        e.set_geometry("Mesh", move g)
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum GeometryNodeCurveToPointsMode {
+    /// Create points from the curve's evaluated points, based on the resolution attribute for NURBS and Bézier splines
+    Evaluated,
+    /// Sample each spline by evenly distributing the specified number of points
+    @std.Default(default)
+    Count,
+    /// Sample each spline by splitting it into segments with the specified length
+    Length,
+}
+
+/// Generate a point cloud by sampling positions along curves
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeCurveToPoints", name: "Curve to Points")
+pub struct GeometryNodeCurveToPoints {
+    /// How to generate points from the input curve
+    mode: GeometryNodeCurveToPointsMode = .Count,
+}
+impl geonodes.GeoNode for GeometryNodeCurveToPoints {
+    fn sockets(p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [
+                core.socket("Curve", .Geometry, .None),
+                geonodes.only(p.mode == .Count, core.socket("Count", .Int, .Int(10))),
+                geonodes.only(p.mode == .Length, core.socket("Length", .Value, .Single(0.1))),
+            ],
+            outputs: [
+                core.socket("Points", .Geometry, .None),
+                core.socket("Tangent", .Vector, .List([.Single(0.0), .Single(0.0), .Single(0.0)])),
+                core.socket("Normal", .Vector, .List([.Single(0.0), .Single(0.0), .Single(0.0)])),
+                core.socket("Rotation", .Rotation, .List([.Single(0.0), .Single(0.0), .Single(0.0)])),
+            ],
+        }
+    }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let g = e.geometry("Curve")?
+        let fields: Vec<geonodes.Field> = match p.mode { .Evaluated => [], .Count => [e.field("Count")?], .Length => [e.field("Length")?] }
+        let names: [Option<str>; 3] = [.None, .None, .None]
+        let outs = ["Tangent", "Normal", "Rotation"]
+        for i in 0..3 { if e.wants(outs[i]) { names[i] = .Some(e.new_attribute()) } }
+        let o = e.open(move g)
+        for h in o.sets {
+            let set = core.GeometrySet {}
+            if e.held(h).curves is .None && e.held(h).points is .Some(x) { set.points = .Some(x.clone()) }
+            let layers: Vec<Option<core.GeometrySet>> = []
+            let all = curve_parts(e.held(h))
+            for part in all {
+                let at = e.on(h, part, .Curve)
+                let n = at.count
+                let c = if curves_of(e.held(h), part) is .Some(x) { dressed(x) } else { continue }
+                let r = e.evaluate(at, fields.view_of())?
+                let made = if n == 0 { curves.Resampled { curves: c, tangents: [], normals: [] } } else { match p.mode {
+                    .Evaluated => c.points_evaluated(),
+                    .Count => c.points_by_count(counts(r[0], n)),
+                    .Length => c.points_by_length(sizes(r[0], n)),
+                } }
+                let points = points_of(made, names)
+                if part.component == .Curves { set.points = .Some(points) } else { layers.push(.Some(core.GeometrySet { points: .Some(points) })) }
+            }
+            replace(mut e, h, move set, layers, true)
+        }
+        let g = e.close(move o)
+        e.set_geometry("Points", move g)
+        let types = [geonodes.DataType.FloatVector, .FloatVector, .Quaternion]
+        for i in 0..3 { if names[i] is .Some(n) { let f = e.attribute_field(n.clone(), types[i]); e.set_field(outs[i], f) } }
+    }
+}
+
+/// `curves_to_points`: the points of curves as a point cloud. `names` are those of attributes for the
+/// tangent, the normal and the rotation.
+priv fn points_of(from: curves.Resampled, names: [Option<str>; 3]) -> core.PointCloud {
+    let c = plain_curves(from.curves)
+    let n = c.positions.len()
+    let out = core.PointCloud { positions: c.positions.clone() }
+    for a in c.attributes {
+        if a.name != "radius" && geonodes.builtin_of(geonodes.Part.of(.Curves), a.name) is .Some(_) { continue }
+        let .Some(d) = geonodes.adapt_curves(c.offsets.view_of(), core.Column { data: a.data.clone() }, a.domain, .Point) else { continue }
+        out.attributes.push(core.Attribute { name: a.name.clone(), domain: .Point, data: geonodes.spread(d.clone(), n) })
+    }
+    if names[0] is .Some(name) { out.attributes.push(core.Attribute { name: name.clone(), domain: .Point, data: .FloatVector(from.tangents.clone()) }) }
+    if names[1] is .Some(name) { out.attributes.push(core.Attribute { name: name.clone(), domain: .Point, data: .FloatVector(from.normals.clone()) }) }
+    if names[2] is .Some(name) {
+        let turns: Vec<math.Quat> = []
+        for i in 0..from.tangents.len() { let q = curves.frame_rotation(from.tangents[i], from.normals[i]); turns.push(math.Quat { w: q.w, x: q.x, y: q.y, z: q.z }) }
+        out.attributes.push(core.Attribute { name: name.clone(), domain: .Point, data: .Quaternion(turns) })
+    }
+    out
+}
+
+/// Generate a mesh on the XY plane with faces on the inside of input curves
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeFillCurve", name: "Fill Curve")
+pub struct GeometryNodeFillCurve {}
+impl geonodes.GeoNode for GeometryNodeFillCurve {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [
+                core.socket("Curve", .Geometry, .None),
+                core.socket("Group ID", .Int, .Int(0)),
+                core.socket("Mode", .Menu, .Str("Triangles")),
+                core.socket("Fill Rule", .Menu, .Str("Even-Odd")),
+            ],
+            outputs: [core.socket("Mesh", .Geometry, .None)],
+        }
+    }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let g = e.geometry("Curve")?
+        let group = e.field("Group ID")?
+        let (mode, rule) = (e.menu("Mode")?, e.menu("Fill Rule")?)
+        let odd = rule == "Even-Odd"
+        let keep: exact.cdt.Keep = if mode == "N-gons" { if odd { .ConstraintsValidBmeshWithHoles } else { .ConstraintsValidBmeshWithHolesNonzero } } else if odd { .InsideWithHoles } else { .InsideWithHolesNonzero }
+        let o = e.open(move g)
+        for h in o.sets {
+            let set = core.GeometrySet { mesh: if e.held(h).mesh is .Some(m) { .Some(m.clone()) } else { .None }, points: if e.held(h).points is .Some(x) { .Some(x.clone()) } else { .None } }
+            let layers: Vec<Option<core.GeometrySet>> = []
+            let all = curve_parts(e.held(h))
+            for part in all {
+                let at = e.on(h, part, .Curve)
+                if at.count == 0 { if part.component == .GreasePencil { layers.push(.None) }; continue }
+                let r = e.evaluate(at, [group])?
+                let c = if curves_of(e.held(h), part) is .Some(x) { geonodes.shape_of(x) } else { continue }
+                let m = filled(c, r[0], keep)
+                if part.component == .Curves { set.mesh = .Some(m) } else { layers.push(.Some(core.GeometrySet { mesh: .Some(m) })) }
+            }
+            replace(mut e, h, move set, layers, false)
+        }
+        let g = e.close(move o)
+        e.set_geometry("Mesh", move g)
+    }
+}
+
+/// The numbers of the elements of each group, in the order in which the groups come up.
+/// `IndexMask::from_group_ids`.
+pub fn by_group(c: core.Column, count: u64) -> Vec<Vec<u32>> {
+    let .Int(ids) = geonodes.spread(c.clone(), count) else { return [] }
+    let known: Map<i32, u64> = Map.new()
+    let out: Vec<Vec<u32>> = []
+    for i in 0..ids.len() {
+        let k = known.get_cloned(ids[i]) ?? out.len()
+        if k == out.len() { known.insert(ids[i], k); out.push([]) }
+        out[k].push(i.to_u32())
+    }
+    out
+}
+
+/// `do_group_aware_cdt` and `cdts_to_mesh`: the inside of the curves of each group, flat.
+priv fn filled(c: curves.Curves, group: core.Column, keep: exact.cdt.Keep) -> core.Mesh {
+    let e = c.evaluate()
+    let all = c.evaluated_positions(e)
+    let out = core.Mesh { face_offsets: [0] }
+    let net = exact.cdt.Net.new()
+    let edges: Vec<[u32; 2]> = []
+    let groups = by_group(group, c.curves_num())
+    for list in groups {
+        let points: Vec<exact.V2> = []
+        let starts: Vec<u32> = [0]
+        for i in list {
+            let from = e.start(i.to_u64())
+            for k in from..from + e.size(i.to_u64()) { points.push(exact.V2 { x: all[k].x.to_f64(), y: all[k].y.to_f64() }) }
+            starts.push(points.len().to_u32())
+        }
+        let verts: Vec<u32> = [i.to_u32() for i in 0..points.len()]
+        let store = exact.cdt.Doubles { p: points }
+        let t = exact.cdt.delaunay(mut net, mut store, exact.cdt.Constraints { edges: [], face_offsets: starts.view_of(), face_verts: verts.view_of() }, keep, exact.cdt.Needs {})
+        let first = out.positions.len().to_u32()
+        for v in t.points { let q = store.p[v.to_u64()]; out.positions.push(math.Vec3 { x: q.x.to_f32(), y: q.y.to_f32(), z: 0.0 }) }
+        for x in t.edges { edges.push([x[0] + first, x[1] + first]) }
+        for f in 1..t.faces.offsets.len() {
+            for v in t.faces.of(f - 1) { out.corner_verts.push(v + first) }
+            out.face_offsets.push(out.corner_verts.len().to_u32())
+        }
+    }
+    let made = geom.mesh_calc_edges(edges.view_of(), out.face_offsets.view_of(), out.corner_verts.view_of(), true)
+    out.edges = made.edges.clone()
+    out.corner_edges = made.corner_edges.clone()
+    geonodes_mesh.set_flat(mut out)
+    out
+}

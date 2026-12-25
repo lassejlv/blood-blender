@@ -1,8 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Blender source/blender/render/intern/{bake,zbuf}.cc and
+// Blender source/blender/render/intern/bake.cc and
 // intern/cycles/kernel/integrator/init_from_bake.h (Apache-2.0, Blender Foundation).
 
 namespace trace
+
+@derive(Copy)
+pub struct BakeFilter {
+    diffuse: bool = true
+    glossy: bool = true
+    transmission: bool = true
+    emission: bool = true
+    direct: bool = true
+}
+
+fn Shading.filter_bake(mut s: Shading, filter: BakeFilter, camera: bool) {
+    if !filter.emission { s.emission = ZERO3; s.flag &= ~SR_EMISSION }
+    if !camera { return }
+    if !filter.direct { s.flag &= ~SR_BSDF_HAS_EVAL }
+    let has_bsdf = false
+    for l in mut s.lobes {
+        if l.class == LOBE_TRANSPARENT {
+            l.class = LOBE_HOLDOUT
+            l.sample_weight = 0.0
+            s.flag |= SR_HOLDOUT
+        } else if (l.class == LOBE_DIFFUSE && !filter.diffuse) || (l.class == LOBE_GLOSSY && !filter.glossy) ||
+            (l.class == LOBE_TRANSMISSION && !filter.transmission) || (l.class == LOBE_GLASS && !filter.transmission && !filter.glossy) {
+            l.class = LOBE_NONE
+            l.sample_weight = 0.0
+        } else if l.class & LOBE_BSDF != 0 { has_bsdf = true }
+    }
+    if !has_bsdf { s.flag &= ~(SR_BSDF | SR_BSDF_HAS_EVAL) }
+}
+
+priv fn camera_direction(cam: KCamera, s: Shading, normal: math.Vec3) -> math.Vec3 {
+    let d = if cam.lens is .Orthographic { cam.world.column(2).neg() } else { safe_normalize(cam.world.column(3).sub(s.p)) }
+    let dot = d.dot(normal)
+    if dot <= 0.2 { d = safe_normalize(madd(d, normal, 0.2 - dot)) }
+    if dot <= 0.0 { d = safe_normalize(madd(d, normal.sub(d), -dot)) }
+    let ng = if s.flag & SR_BACKFACING != 0 { s.ng.neg() } else { s.ng }
+    let projected = d.dot(ng)
+    if projected <= 0.00001 { d = safe_normalize(madd(d, ng, 0.00001 - projected)) }
+    d
+}
 
 @derive(Copy)
 pub struct Texel {
@@ -11,44 +50,52 @@ pub struct Texel {
     v: f32 = 0.0
     dx: math.Vec2 = math.Vec2.ZERO
     dy: math.Vec2 = math.Vec2.ZERO
+    /// Picks the random numbers instead of the place in the picture, when it is not `NONE`.
+    seed: u32 = NONE
 }
 
-priv fn bake_uv(a: Attribute, i: u64, w: u32, h: u32) -> math.Vec2 {
-    v2(a.data[i * 2] * w.to_f32() - 0.501, a.data[i * 2 + 1] * h.to_f32() - 0.502)
-}
-
-priv fn edge(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
-
-/// Triangle ownership and barycentrics of each pixel on the active UV map, bottom row first.
+/// `RE_bake_pixels_populate`: which triangle each pixel of the UV map belongs to, bottom row first. Edges come
+/// first, so a pixel an edge only touches is baked too.
 pub fn bake_map(a: Attribute, w: u32, h: u32) -> Vec<Texel> {
     let out = Vec.filled(w.to_u64() * h.to_u64(), Texel {})
     if !(a.domain is .Corner) || a.size != 2 { return out }
-    for i in 0..(a.data.len() / 6) {
-        let p = bake_uv(a, i * 3, w, h)
-        let q = bake_uv(a, i * 3 + 1, w, h)
-        let r = bake_uv(a, i * 3 + 2, w, h)
-        let e = p.sub(r)
-        let f = q.sub(r)
-        let det = edge(e, f)
-        if det == 0.0 { continue }
-        let dx = v2(f.y / det, -e.y / det)
-        let dy = v2(-f.x / det, e.x / det)
-        let lo_x = fclamp(fmin(p.x, fmin(q.x, r.x)).ceil(), 0.0, w.to_f32()).to_u32()
-        let hi_x = fclamp(fmax(p.x, fmax(q.x, r.x)).floor() + 1.0, 0.0, w.to_f32()).to_u32()
-        let lo_y = fclamp(fmin(p.y, fmin(q.y, r.y)).ceil(), 0.0, h.to_f32()).to_u32()
-        let hi_y = fclamp(fmax(p.y, fmax(q.y, r.y)).floor() + 1.0, 0.0, h.to_f32()).to_u32()
-        for y in lo_y..hi_y {
-            for x in lo_x..hi_x {
-                let d = v2(x.to_f32() - r.x, y.to_f32() - r.y)
-                let u = edge(d, f) / det
-                let v = edge(e, d) / det
-                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
-                    out[y.to_u64() * w.to_u64() + x.to_u64()] = Texel { triangle: i.to_u32(), u, v, dx, dy }
-                }
+    let size = v2(w.to_f32(), h.to_f32())
+    let spots: Vec<Spot> = []
+    for fill in 0..2 {
+        for i in 0..(a.data.len() / 6) {
+            let p: [math.Vec2; 3] = [math.Vec2.ZERO; 3]
+            for k in 0u64..3 { p[k] = v2(a.data[i * 6 + k * 2] * size.x, a.data[i * 6 + k * 2 + 1] * size.y) }
+            // `bake_differentials`
+            let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y)
+            let (dx, dy) = (math.Vec2.ZERO, math.Vec2.ZERO)
+            if area.abs() > FLT_EPSILON {
+                let inv = 1.0 / area
+                dx = v2((p[1].y - p[2].y) * inv, (p[2].y - p[0].y) * inv)
+                dy = v2((p[2].x - p[1].x) * inv, (p[0].x - p[2].x) * inv)
             }
+            spots.clear()
+            if fill == 0 { raster_outline(p, w, h, mut spots) } else { raster_fill(p, w, h, mut spots) }
+            for q in spots { out[q.y.to_u64() * w.to_u64() + q.x.to_u64()] = Texel { triangle: i.to_u32(), u: q.u, v: q.v, dx, dy } }
         }
     }
     out
+}
+
+/// `bake_offset_towards_center`: a corner is moved inwards so that it does not hit its own triangle.
+priv fn inwards(t: Tri, u: f32, v: f32) -> math.Vec2 {
+    let p = blend3(t.a, u, t.b, v, t.c, 1.0 - u - v)
+    let middle = t.a.add(t.b).add(t.c)
+    let to = v3(middle.x / 3.0, middle.y / 3.0, middle.z / 3.0).sub(p)
+    let q = p.add(normalize(to).scale(fmin(len3(to), fmax(max3(abs3(p)), 1.0) * 0.0001))).sub(t.a)
+    let e = t.b.sub(t.a)
+    let f = t.c.sub(t.a)
+    let (d11, d12, d22) = (e.dot(e), e.dot(f), f.dot(f))
+    let den = d11 * d22 - d12 * d12
+    if den == 0.0 { return v2(0.0, 0.0) }
+    let low: f32 = 0.00001
+    let y = fclamp((d22 * q.dot(e) - d12 * q.dot(f)) / den, low, 1.0 - low)
+    let z = fclamp((d11 * q.dot(f) - d12 * q.dot(e)) / den, low, 1.0 - low)
+    v2(fclamp(1.0 - y - z, low, 1.0 - low), y)
 }
 
 priv fn jitter(t: Texel, filter: math.Vec2) -> math.Vec2 {
@@ -71,9 +118,14 @@ priv fn bake_row<M: Materials>(k: Kernel, m: M, f: Film, object: u32, texels: [T
         let t = texels[x]
         if t.triangle == NONE { continue }
         let at = x * f.stride.to_u64()
-        let pixel = k.sampler.pixel(x.to_u32(), (base / texels.len()).to_u32())
+        let pixel = if t.seed == NONE { k.sampler.pixel(x.to_u32(), (base / texels.len()).to_u32()) } else { hash1(t.seed) ^ k.settings.seed }
         let prim = k.object(object).prim_offset + t.triangle
         let tri = k.world_triangle(object, prim, 0.5)
+        if (t.u == 0.0 || t.u == 1.0) && (t.v == 0.0 || t.v == 1.0) {
+            let moved = inwards(k.triangle(object, prim, 0.5), t.u, t.v)
+            t.u = moved.x
+            t.v = moved.y
+        }
         let a = tri.b.sub(tri.a)
         let b = tri.c.sub(tri.a)
         let ng = safe_normalize(a.cross(b))
@@ -87,8 +139,9 @@ priv fn bake_row<M: Materials>(k: Kernel, m: M, f: Film, object: u32, texels: [T
             let ray = Ray { p: ZERO3, d: ng.neg(), dp }
             s.from_hit(k, ray, hit)
             let n = if s.flag & SR_BACKFACING != 0 { s.n.neg() } else { s.n }
-            ray.p = s.p.add(n)
-            ray.d = n.neg()
+            let view = if k.settings.bake_view_camera { camera_direction(k.camera, s, n) } else { n }
+            ray.p = s.p.add(view)
+            ray.d = view.neg()
             let path = Path.initial(k, ray, pixel, sample, at)
             f.add1(mut row, at, PASS_SAMPLE_COUNT, 1.0)
             if f.has(PASS_BACKGROUND) {

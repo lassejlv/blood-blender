@@ -123,6 +123,8 @@ class Dump:
             out["sharp_edges"] = sharp
         if m.has_custom_normals:
             out["corner_normals"] = flat(m.corner_normals, "vector", 3)
+            # As Blender keeps them, which the vectors above do not give back exactly.
+            out["corner_fans"] = flat(m.attributes["custom_normal"].data, "value", 2, np.int32)
         if m.shape_keys:
             keys = m.shape_keys.key_blocks
             out["positions"] = flat(keys[0].points, "co", 3)
