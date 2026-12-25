@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/imbuf/intern/readimage.cc, with the parts of colormanagement.cc, conversion.cc and
+// oiio/openimageio_support.cc that it uses. The formats themselves are read by `pixels` and `image`.
+
+namespace image_io
+
+/// An image file in memory. It has either bytes, in the color space of the file and with alpha apart, or
+/// floats, scene linear and multiplied by alpha: the two kinds that `core.Image` holds. Bottom row first.
+pub struct Picture {
+    w: u64,
+    h: u64,
+    bytes: Vec<u8> = [],
+    floats: Vec<f32> = [],
+    /// The color space the numbers of the file are in.
+    space: str = "",
+    /// The numbers are not colors, or alpha says something else than coverage.
+    is_packed: bool = false,
+    has_alpha: bool = true,
+    /// How alpha was taken.
+    alpha: core.ImageAlphaMode = .Straight,
+    /// The floats came from halves.
+    is_half: bool = false,
+    /// The display window, its place, and the place of the pixels in it, when the file has them.
+    window: Option<[[i32; 2]; 3]> = .None,
+    /// What the file says about itself.
+    about: Vec<(str, str)> = [],
+}
+
+/// Reads an image file. `space` is the color space to take its numbers in, or empty to find out as
+/// Blender does: from the file itself, or else sRGB for bytes and linear light for floats. Without `alpha`
+/// it is what a new image of Blender gets: multiplied already in the formats that hold it so, or else apart.
+pub fn read(mut c: pixels.colour.Config, b: [u8], space: str, mode: Option<core.ImageAlphaMode>) -> Picture needs { std.tasks.Tasks } fails { Error } {
+    let p = Picture { w: 0, h: 0 }
+    let from = decode(b, mut p)?
+    let alpha = mode ?? if from.premultiplied { .Premul } else { .Straight }
+    p.alpha = alpha
+    let rgba = from.samples.rgba()
+    let named = space.clone()
+    if named == "" { named = if p.space != "" && (try c.space(p.space)).is_ok() { p.space.clone() } else if from.linear { "Linear Rec.709" } else { "sRGB" } }
+    p.space = named.clone()
+    let is_data = (c.space(named) catch { e => fail wrong(e) }).is_data
+    p.is_packed = is_data || alpha == .ChannelPacked
+    match move rgba {
+        .Byte(x) => {
+            p.w = x.w; p.h = x.h; p.bytes = x.data
+            if !p.is_packed && alpha == .None { for i in 0..p.w * p.h { p.bytes[i * 4 + 3] = 255 } }
+            if !p.is_packed && alpha == .Premul { divide_bytes(mut p.bytes) }
+        },
+        .Float(x) => {
+            p.w = x.w; p.h = x.h
+            let x = move x
+            if !p.is_packed && alpha == .None { for i in 0..p.w * p.h { x.data[i * 4 + 3] = 1.0 } }
+            if !p.is_packed && alpha is .Straight { pixels.colour.premultiply(mut x.data.slice_mut(0, x.data.len())) }
+            if !is_data {
+                let space = c.hdr_image_space(named) ?? named
+                let q = color_tables.conversion(mut c, space, "scene_linear") catch { e => fail wrong(e) }
+                if !q.is_noop() { pixels.colour.apply_straight(q, mut x, if p.is_packed { .Straight } else { .Premultiplied }) catch { e => fail wrong(e) } }
+            }
+            p.floats = x.data
+        },
+    }
+    p
+}
+
+/// The pixels as light, multiplied by alpha: `IMB_float_from_byte` for bytes.
+pub fn Picture.linear(p: Picture, mut c: pixels.colour.Config) -> pixels.Buffer needs { std.tasks.Tasks } fails { Error } {
+    if !p.floats.is_empty() { return pixels.Buffer.from_data(p.w, p.h, 4, p.floats.clone()) }
+    linear_bytes(mut c, p.w, p.h, p.bytes, p.space, p.is_packed)?
+}
+
+/// Bytes in a color space with alpha apart, as light multiplied by alpha.
+pub fn linear_bytes(mut c: pixels.colour.Config, w: u64, h: u64, bytes: [u8], space: str, is_packed: bool) -> pixels.Buffer needs { std.tasks.Tasks } fails { Error } {
+    let out = pixels.Buffer.new(w, h, 4)
+    for i in 0..out.data.len() { out.data[i] = bytes[i].to_f32() * (1.0 / 255.0) }
+    let q = color_tables.conversion(mut c, if space == "" { "sRGB" } else { space }, "scene_linear") catch { e => fail wrong(e) }
+    if !q.is_noop() { q.apply_buffer(mut out) catch { e => fail wrong(e) } }
+    if !is_packed { pixels.colour.premultiply(mut out.data.slice_mut(0, out.data.len())) }
+    out
+}
+
+/// `IMB_unpremultiply_rect`
+priv fn divide_bytes(mut b: Vec<u8>) {
+    for i in 0..b.len() / 4 {
+        let a = b[i * 4 + 3].to_f32()
+        let by = if a == 0.0 { 1.0 } else { 1.0 / a }
+        for k in 0u64..3 { b[i * 4 + k] = pixels.colour.to_byte(b[i * 4 + k].to_f32() * by) }
+    }
+}
+
+priv fn bad(e: pixels.raster.Error) -> Error { Error { why: "cannot read the image: $e" } }
+
+priv fn decode(b: [u8], mut p: Picture) -> pixels.raster.Image needs { std.tasks.Tasks } fails { Error } {
+    let made: pixels.raster.Image = match pixels.filetype.detect(b) {
+        .Png if b.len() > 25 && b[24] != 16 => {
+            let shown = b.len() > 25 && b[25] & 4 == 0 && !has_chunk(b, b"tRNS")
+            common(b, if shown { 3 } else { 4 })?
+        },
+        .Png => {
+            let x = pixels.png.read(b) catch { e => fail bad(e) }
+            if x.cicp is .Some(k) { p.space = cicp_space(k) }
+            x.image
+        },
+        .Tiff => { let x = pixels.tiff.read(b) catch { e => fail bad(e) }; x.image },
+        .Hdr => { let x = pixels.hdr.read(b) catch { e => fail bad(e) }; x.image },
+        .Dpx => { let x = pixels.dpx.read(b) catch { e => fail bad(e) }; x.image },
+        .Cineon => pixels.cineon.read(b) catch { e => fail bad(e) },
+        .Iris => pixels.iris.read(b) catch { e => fail bad(e) },
+        .Targa => pixels.targa.read(b) catch { e => fail bad(e) },
+        .OpenExr => exr(b, mut p)?,
+        .Jpeg => common(b, 3)?,
+        .Bmp => {
+            let x = common(b, 4)?
+            // 32 bits without a mask: the fourth byte is alpha for Blender.
+            if b.len() > 54 && b[28] == 32 && pixels.raster.u32_le(b, 30) == 0 {
+                let at = pixels.raster.u32_le(b, 10).to_u64()
+                let down = b[25] >= 128
+                if x.samples is .Byte(m) {
+                    let m = m.clone()
+                    for y in 0..m.h { for i in 0..m.w {
+                        let from = at + ((if down { m.h - 1 - y } else { y }) * m.w + i) * 4 + 3
+                        if from < b.len() { m.data[(y * m.w + i) * 4 + 3] = b[from] }
+                    } }
+                    x = pixels.raster.Image { samples: .Byte(m) }
+                }
+            }
+            x
+        },
+        .Webp => common(b, 4)?,
+        f => fail Error { why: "${pixels.filetype.id(f)} files can not be read yet" },
+    }
+    let (_, _, channels) = made.samples.size()
+    p.has_alpha = channels == 2 || channels == 4
+    for t in made.text { p.about.push((t.name.clone(), t.value.clone())) }
+    made
+}
+
+/// Whether a PNG file has a chunk of this kind before its pixels.
+priv fn has_chunk(b: [u8], kind: [u8]) -> bool {
+    let at: u64 = 8
+    while at + 12 <= b.len() {
+        let name = b[at + 4..at + 8]
+        if name == kind { return true }
+        if name == b"IDAT" { return false }
+        at += pixels.raster.u32_be(b, at).to_u64() + 12
+    }
+    false
+}
+
+/// The color space that a PNG file names by its code points: primaries and transfer.
+priv fn cicp_space(k: [u8; 4]) -> str {
+    match (k[0], k[1]) {
+        (1, 13) => "sRGB", (1, 1) => "Rec.1886", (9, 16) => "Rec.2100-PQ", (9, 18) => "Rec.2100-HLG", (9, 14) => "Rec.2020",
+        (12, 13) => "Display P3", (1, 8) => "Linear Rec.709", _ => "",
+    }
+}
+
+/// A file with 8 bits that Blood's own `image` reads.
+priv fn common(b: [u8], channels: u64) -> pixels.raster.Image fails { Error } {
+    let raw = image.decode(b, image.Caps {}) catch { e => fail Error { why: "cannot read the image: $e" } }
+    let (w, h) = (raw.w.to_u64(), raw.h.to_u64())
+    let data: Vec<u8> = Vec.with_capacity(w * h * channels)
+    for y in 0..h { for x in 0..w { for k in 0..channels { data.push(raw.pixels[((h - 1 - y) * w + x) * 4 + k]) } } }
+    pixels.raster.Image { samples: .Byte(pixels.raster.Bytes.from_data(w, h, channels, move data)) }
+}
+
+priv fn exr(b: [u8], mut p: Picture) -> pixels.raster.Image needs { std.tasks.Tasks } fails { Error } {
+    let f = pixels.exr.decode(b) catch { e => fail Error { why: "cannot read the image: $e" } }
+    let headers = [x.header.clone() for x in f.parts]
+    let info = pixels.exr.image_info(headers)
+    p.is_half = info.half
+    p.window = .Some([info.display_size, info.display_offset, info.data_offset])
+    p.about = info.metadata.clone()
+    p.space = if info.color.aces { "ACES2065-1" } else { "" }
+    let pixels = pixels.exr.read_image(f) catch { e => fail Error { why: "cannot read the image: $e" } }
+    pixels.raster.Image { samples: .Float(pixels), premultiplied: true, linear: true }
+}

@@ -44,6 +44,7 @@ def constants():
                 if m.group(2):
                     e = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", m.group(2))
                     e = re.sub(r"static_cast<[\w ]+>", "", e)
+                    e = re.sub(r"\b(?:u?int|short|char)\(", "(", e)
                     e = re.sub(r"[A-Za-z_]\w*", lambda k: str(out.get(k.group(0), "None")), e)
                     try:
                         last = eval(e, {})
@@ -172,6 +173,8 @@ def table(core, rna, const, fields, struct):
             how = ".Pointer"
         elif kind == "str":
             how = ".Text"
+        elif (core, name) == ("RenderSettings", "engine"):
+            how = ".Name(%s)" % text("BLENDER_EEVEE BLENDER_WORKBENCH CYCLES")
         elif p.type == "ENUM" and p.is_enum_flag:
             how = ".Flags(%s)" % text(" ".join("%s=%d" % (i.identifier, i.value) for i in p.enum_items))
         elif p.type == "ENUM":
