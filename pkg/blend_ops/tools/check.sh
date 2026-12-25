@@ -27,6 +27,10 @@ blood build blend_ops.anew.main -o "$work/anew" > /dev/null 2>&1
 facts "$work/anew.blend" "$work/anew.json"
 echo "== every data-block written into a new file: nothing"
 python3 pkg/blend_ops/tools/same.py pkg/blend_ops/fixtures/scene.json "$work/anew.json"
+"$work/anew" pkg/blend_ops/fixtures/clips.blend "$work/clips.blend"
+"$BLENDER" -b "$work/clips.blend" --python-exit-code 1 -P pkg/blend_ops/fixtures/clip_facts.py -- "$work/clips.json" > /dev/null 2>&1
+echo "== clips, masks and annotations written into a new file: nothing"
+python3 pkg/blend_ops/tools/same.py pkg/blend_ops/fixtures/clips.json "$work/clips.json"
 
 cat > "$work/append.py" <<S
 import bpy

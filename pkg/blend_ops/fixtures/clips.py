@@ -126,12 +126,14 @@ scene.active_clip = shot
 scene.render.use_motion_blur = True
 world = bpy.data.worlds["World"]
 world.light_settings.ao_factor, world.light_settings.distance = 0.25, 3.5
+file = os.path.join(HERE, "clips.blend")
+# Saved once before, so that the pictures are found beside it.
+bpy.ops.wm.save_as_mainfile(filepath=file)
 for x in (clip, shot):
     x.filepath = "//../../tracking/shots/" + os.path.basename(picture)
     x.use_fake_user = True
 mask.use_fake_user = True
 
-file = os.path.join(HERE, "clips.blend")
 bpy.ops.wm.save_as_mainfile(filepath=file, compress=True, relative_remap=False)
 bpy.ops.wm.open_mainfile(filepath=file)
 with open(os.path.join(HERE, "clips.json"), "w") as out:
