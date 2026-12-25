@@ -428,6 +428,13 @@ def scale_interface():
     assert system.ui_scale == 1
 
 
+def opened(w):
+    """The clip of the editor and all clips."""
+    clip = bpy.context.space_data.clip
+    return {"opened": items.text(["%s %s %s" % (clip.name, os.path.basename(clip.filepath), clip.source)]),
+            "opened sizes": items.values([*clip.size, clip.frame_duration, clip.frame_start, clip.tracking.camera.focal_length_pixels, len(bpy.data.movieclips)], w)}
+
+
 def tracks(case, w):
     """An operator on tracks. "space" are properties of the clip editor, and "steps" as in `masks`; the step "plane"
     sets properties of the last plane."""
@@ -460,6 +467,10 @@ def tracks(case, w):
     props = dict(case.get("props", {}))
     if "path" in props:
         props["path"] = [{"name": "", "loc": p, "time": 0} for p in props["path"]]
+    if "open" in case:
+        props["directory"], name = os.path.split(case["open"])
+        props["directory"] += "/"
+        props["files"] = [{"name": name}]
     with editor(clip, mask, case.get("view")):
         space = bpy.context.space_data
         # Drawing keeps the frame of the editor the same as that of the scene.
@@ -503,7 +514,7 @@ def tracks(case, w):
                 ob.tracks[t].markers.find_frame(frame).co = at
             else:
                 assert "FINISHED" in run(name, more), name
-        look = lambda: {**dump_clip(clip, w), **dump_space(w, clip), **(dump_world(w, clip) if "world" in case else {})}
+        look = lambda: {**dump_clip(clip, w), **dump_space(w, clip), **(opened(w) if case["feature"] in ("op.clip.open", "op.clip.reload") else {}), **(dump_world(w, clip) if "world" in case else {})}
         before = look(), scene.frame_current
         try:
             result = run(case["feature"].split(".", 1)[1], props)

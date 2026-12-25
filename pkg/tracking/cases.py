@@ -329,6 +329,10 @@ OWN = {"correlation_min": 0.5, "frames_limit": 7, "pattern_match": "PREV_FRAME",
 tracks("track_settings_as_default", {"clip": clip(D=OWN), "active": "D"}, {"clip": clip(A=OWN), "active": "A", "frame": 5}, {"clip": clip(), "active": "C", "frame": 30, "steps": [["area", ["C", 9, [[-0.2, -0.1], [0.2, -0.05], [0.25, 0.1], [-0.1, 0.2]], [-0.3, -0.3], [0.3, 0.4]]]]})
 tracks("track_settings_to_track", {"clip": picked("A", "B", "C", D=OWN), "active": "D", "frame": 5}, {"clip": clip(A=on("anchor"), B=on("search"), C={**OWN, **WHOLE}, E={"hide": True, **WHOLE}), "active": "C", "frame": 7, "steps": [["area", ["C", 7, [[-0.2, -0.1], [0.2, -0.05], [0.25, 0.1], [-0.1, 0.2]], [-0.3, -0.3], [0.3, 0.4]]]]},
        {"clip": picked("A", "B", "D", D=OWN), "steps": [["clip.copy_tracks", {}], ["clip.tracking_object_new", {}], ["clip.paste_tracks", {}]], "active": "D"})
+FILES = "./../image_check/files/"
+tracks("open", *[{"clip": clip(), "open": q} for q in (SHOT, "./shots/floor_0004.png", "./shots/floor_0010.png", FILES + "png_rgb_8.png", FILES + "jpeg_bw_8.jpg", FILES + "open_exr_rgb_32.exr", FILES + "layers_parts.exr")])
+tracks("reload", {"clip": clip()}, {"clip": {**clip(), "frame_start": 21}})
+
 # The view, which a real Blender keeps without a window too.
 SOME = picked("A", "B", "D")
 MOVED_VIEW = {"zoom_percentage": 130, "offset": [12.5, -7.25]}
