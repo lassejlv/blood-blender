@@ -8,6 +8,7 @@ Blender with a window is started, and it answers one case after the other. A cas
     nodes      {"t": type, "n": name, "at": [x, y], "s": selected, "p": frame, "set": {property: value}, "in": {socket: value},
                 "group": a name in groups, "hide", "mute", "w", "label", "color", "closed", "hidden": [sockets]}
     links      [from, socket, to, socket, muted]
+    items      in a node, {list: [[type, name]]} instead of the items it starts with
     pairs      the two ends of a zone
     active     a node
     interface  ["INPUT" or "OUTPUT", name, socket type, panel, {property: value}] or ["PANEL", name, panel, closed]
@@ -46,7 +47,7 @@ def run(case, writer):
             command = ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -dpi 96", *command]
         RUNNING["folder"] = Path(folder)
         RUNNING["log"] = open(Path(folder) / "log", "wb")
-        RUNNING["child"] = subprocess.Popen(command, env={**os.environ, "XDG_RUNTIME_DIR": folder}, stdout=RUNNING["log"], stderr=subprocess.STDOUT)
+        RUNNING["child"] = subprocess.Popen(command, env={**os.environ, "XDG_RUNTIME_DIR": folder, "TMPDIR": folder}, stdout=RUNNING["log"], stderr=subprocess.STDOUT)
         atexit.register(lambda: (RUNNING["folder"] / "stop").write_text(""))
         RUNNING["n"] = 0
     RUNNING["n"] += 1
@@ -102,6 +103,10 @@ def build(tree, spec):
         if "group" in n:
             node.node_tree = bpy.data.node_groups[n["group"]]
         node.name = n.get("n", node.name)
+        for key, items in n.get("items", {}).items():
+            getattr(node, key).clear()
+            for i in items:
+                getattr(node, key).new(*i)
         for k, v in n.get("set", {}).items():
             setattr(node, k, v)
         node.location = n.get("at", (0, 0))
@@ -152,6 +157,10 @@ def look(tree, feature):
         for key in ("node_tree", "image", "material"):
             if getattr(n, key, None):
                 names.append("  %s = %s" % (key, getattr(n, key).name))
+        if getattr(n, "ui_shortcut", 0):
+            names.append("  shortcut %d" % n.ui_shortcut)
+        if hasattr(n, "bake_items"):
+            names.append("  item %d of %d" % (n.active_index, len(n.bake_items)))
         if getattr(n, "paired_output", None):
             names.append("  paired with " + n.paired_output.name)
         if n.bl_idname in ("ShaderNodeRGB", "CompositorNodeRGB"):
@@ -188,6 +197,10 @@ def look(tree, feature):
     return {"default width": [float(tree.default_group_node_width)], "nodes": names, "places": places, "values": values, "links": sorted(links), "interface": face}
 
 
+def has_viewer(case):
+    return "viewer" in case["feature"] or any(n.get("t") == "GeometryNodeViewer" for n in case.get("nodes", ()))
+
+
 def everything(space, region, case):
     out = {}
     trees = [("", space.node_tree)] if space.node_tree else []
@@ -204,6 +217,13 @@ def everything(space, region, case):
     if case["feature"].endswith(("view_all", "view_selected", "same_type_step")):
         (x0, y0), (x1, y1) = region.view2d.region_to_view(0, 0), region.view2d.region_to_view(region.width, region.height)
         out["view"] = [(x0 + x1) / 2, (y0 + y1) / 2, region.width / (x1 - x0)]
+    if has_viewer(case):
+        # It takes the path over the next time it is drawn.
+        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=2)
+        sheet = next(a for a in bpy.context.window_manager.windows[0].screen.areas if a.type == "SPREADSHEET")
+        path = [p.ui_name for p in sheet.spaces.active.viewer_path.path if p.type in ("GROUP_NODE", "VIEWER_NODE")]
+        if path:
+            out["viewer"] = path
     if case.get("objects"):
         out["modifiers"] = ["%s %s %s" % (m.name, m.type, m.node_group.name if m.type == "NODES" and m.node_group else "") for m in bpy.context.object.modifiers] or ["none"]
     return out
@@ -237,6 +257,11 @@ def steps(case):
     space = area.spaces.active
     space.pin = False
     space.node_tree = None if kind == "CompositorNodeTree" else space.node_tree
+    if has_viewer(case):
+        # Which viewer is shown can only be asked of a spreadsheet.
+        sheet = min((a for a in window.screen.areas if a.type in ("SPREADSHEET", "DOPESHEET_EDITOR", "TIMELINE")), key=lambda a: a.type != "SPREADSHEET")
+        sheet.type = "SPREADSHEET"
+        sheet.spaces.active.object_eval_state = "EVALUATED"
     region = next(r for r in area.regions if r.type == "WINDOW")
     space.show_region_ui = space.show_region_toolbar = False
     here = {"window": window, "area": area, "region": region}
