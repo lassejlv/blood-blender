@@ -116,6 +116,8 @@ def make_scene(case):
     for name, w in (spec.get("objects") or {}).items():
         if "camera" in w:
             data = bpy.data.cameras.new(name)
+        elif "bones" in w:
+            data = bpy.data.armatures.new(name)
         else:
             data = make_data(described(w["geometry"]))
         drivers.add_object(name, data)
