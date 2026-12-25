@@ -13,14 +13,15 @@ import bpy
 from mathutils import Color, Euler, Matrix, Quaternion, Vector
 
 TOP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
-KINDS = {"Object": "objects", "Mesh": "meshes", "Curve": "curves", "Light": "lights", "Camera": "cameras", "Material": "materials", "World": "worlds", "Collection": "collections", "Scene": "scenes"}
+KINDS = {"Object": "objects", "Mesh": "meshes", "Curve": "curves", "Light": "lights", "Camera": "cameras", "Material": "materials", "World": "worlds", "Collection": "collections", "Scene": "scenes", "GreasePencil": "grease_pencils"}
 NAMES = {bpy.types.Object: "", bpy.types.Mesh: "Mesh/", bpy.types.Curve: "Curve/", bpy.types.Light: "Light/", bpy.types.Camera: "Camera/", bpy.types.Material: "Material/",
-         bpy.types.World: "World/", bpy.types.Collection: "Collection/", bpy.types.Scene: "Scene/"}
+         bpy.types.World: "World/", bpy.types.Collection: "Collection/", bpy.types.Scene: "Scene/", bpy.types.GreasePencil: "GreasePencil/"}
 
 
 def table():
     """The properties fields.blood knows, by struct."""
     text = open(os.path.join(TOP, "pkg", "blend_ops", "fields.blood")).read()
+    text += open(os.path.join(TOP, "pkg", "blend_ops", "grease_pencil.blood")).read()
     return {name: re.findall(r'Field \{ id: "(\w+)"', body) for name, body in re.findall(r"^priv const (\w+): \[Field; \d+\] = \[\n(.*?)^\]", text, flags=re.S | re.M)}
 
 
@@ -68,6 +69,28 @@ def layer(l):
             "active_collection": l.active_layer_collection.collection.name if l.active_layer_collection != l.layer_collection else ""}
 
 
+def node(n):
+    return {"name": n.name, "parent_group": n.parent_group.name if n.parent_group else "", **props(n, "GREASE_PENCIL_NODE")}
+
+
+def pencil(gp):
+    drawings, number = [], {}
+    layers = []
+    for l in gp.layers:
+        frames = []
+        for f in l.frames:
+            key = f.drawing.as_pointer()
+            if key not in number:
+                number[key] = len(drawings)
+                drawings.append(f.drawing)
+            frames.append({"frame_number": f.frame_number, "drawing": number[key], "select": f.select, "keyframe_type": f.keyframe_type})
+        layers.append({**node(l), **props(l, "GREASE_PENCIL_DATA_LAYER"), **props(l, "GREASE_PENCIL_LAYER_FLAGS"), **{k: plain(getattr(l, k)) for k in ("tint_color", "tint_factor", "radius_offset", "pass_index", "parent_bone", "viewlayer_render")},
+                       "mask_layers": [{"name": m.name, "hide": m.hide, "invert": m.invert} for m in l.mask_layers], "frames": frames})
+    return {**props(gp, "GREASE_PENCIL_DATA"), "layers": layers, "layer_groups": sorted(({**node(g), **props(g, "GREASE_PENCIL_GROUP")} for g in gp.layer_groups), key=lambda g: g["name"]),
+            "active_layer": gp.layers.active.name if gp.layers.active else "", "materials": [m.name if m else None for m in gp.materials],
+            "drawings": [{"offsets": [o.value for o in d.curve_offsets] or [0], "attributes": {a.name: [a.domain, attribute(a)] for a in d.attributes}} for d in drawings]}
+
+
 def facts():
     out = {}
     for kind, blocks in KINDS.items():
@@ -103,8 +126,12 @@ def facts():
                      "collection": {"objects": sorted(o.name for o in x.collection.objects), "children": sorted(c.name for c in x.collection.children)}}
             elif kind == "Collection":
                 f = {**props(x, "COLLECTION"), "objects": sorted(o.name for o in x.objects), "children": sorted(c.name for c in x.children)}
+            elif kind == "GreasePencil":
+                f = pencil(x)
             else:
                 f = props(x, kind.upper())
+                if kind == "Material" and x.is_grease_pencil:
+                    f["is_grease_pencil"], f["grease_pencil"] = True, props(x.grease_pencil, "GREASE_PENCIL_MATERIAL")
             f["use_fake_user"] = x.use_fake_user
             f["custom"] = custom(x)
             out[kind + "/" + x.name] = f

@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: node_composite_keying_screen.cc, compositor/cached_resources/intern/
+// keying_screen.cc, blenkernel/intern/{tracking,tracking_util}.cc, blenlib/intern/math_color.cc
+// and intern/libmv/libmv/{tracking/track_region.cc,image/sample.h}.
+
+namespace pixels.comp
+
+/// The marker at the clip frame. All coordinates are normalized; the search bounds and pattern
+/// corners are relative to position, ordered bottom left, bottom right, top right, top left.
+@derive(Show)
+pub struct ScreenMarker {
+    pub position: [f32; 2]
+    pub offset: [f32; 2]
+    pub pattern_corners: [[f32; 2]; 4]
+    pub search_min: [f32; 2]
+    pub search_max: [f32; 2]
+    pub disabled: bool = false
+}
+
+pub struct ScreenObject {
+    pub name: str
+    pub markers: Vec<ScreenMarker>
+}
+
+pub struct KeyingScreenOptions {
+    pub tracking_object: str = ""
+    pub active_object: u64 = 0
+    pub smoothness: f32 = 0.0
+    /// A byte clip supplies each channel as byte / 255, not converted to scene linear.
+    pub byte_srgb: bool = false
+}
+
+@derive(Copy)
+struct ScreenPoint { x: f32, y: f32, color: simd<f32, 4> }
+
+/// Keying Screen for one decoded movie frame and its evaluated tracking objects. Unavailable
+/// clips, missing objects and tracks without usable markers produce a single transparent black.
+pub fn keying_screen(frame: Result, objects: [ScreenObject], o: KeyingScreenOptions) -> Result needs { std.tasks.Tasks } {
+    let selected = o.active_object
+    for i in 0..objects.len() {
+        if objects[i].name == o.tracking_object { selected = i; break }
+    }
+    if frame.single || selected >= objects.len() { return Result.color(0.0, 0.0, 0.0, 0.0) }
+    assert frame.kind is .Color
+    let points: Vec<ScreenPoint> = []
+    for m in objects[selected].markers {
+        let x = m.position[0] + m.offset[0]
+        let y = m.position[1] + m.offset[1]
+        if m.disabled || x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 { continue }
+        if pattern_mean(frame, m, o.byte_srgb) is .Some(color) { points.push(ScreenPoint { x, y, color }) }
+    }
+    if points.is_empty() { return Result.color(0.0, 0.0, 0.0, 0.0) }
+    let smoothness = key_clamp(o.smoothness, 0.0, 1.0)
+    let shape = 1.0 / (0.15 * (1.0 - smoothness) + smoothness)
+    let out = Result.new(.Color, Domain.of(frame.domain.data), false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let v = (y.to_f32() + 0.5) / frame.h().to_f32()
+        for x in 0..frame.w() {
+            let u = (x.to_f32() + 0.5) / frame.w().to_f32()
+            let sum = std.simd.f32x4.splat(0.0)
+            let total: f32 = 0.0
+            for p in points {
+                let dx = u - p.x
+                let dy = v - p.y
+                let weight = expf(-(dx * dx + dy * dy) * (shape * shape))
+                sum = sum + p.color * std.simd.f32x4.splat(weight)
+                total += weight
+            }
+            store_px(mut dst, 4, x, sum / std.simd.f32x4.splat(total))
+        }
+    }
+    out
+}
+
+@derive(Copy)
+struct PatternAxis {
+    origin: i64
+    size: i64
+    samples: i64
+    corners: [f64; 4]
+}
+
+/// BKE_tracking_get_search_imbuf snaps the anchor to a whole pixel. BKE_tracking_sample_pattern
+/// restores its subpixel part in the search coordinates, including the negative-offset correction.
+priv fn pattern_axis(m: ScreenMarker, axis: u64, size: f32) -> PatternAxis {
+    let pos = m.position[axis]
+    let origin = ((pos + m.search_min[axis]) * size).to_i64()
+    let shift = m.offset[axis] * size
+    let fraction = (shift - shift.to_i64().to_f32()).to_f64()
+    if m.offset[axis] < 0.0 { fraction += 1.0 }
+    let lo = m.pattern_corners[0][axis]
+    let hi = lo
+    let corners: [f64; 4] = [0.0; 4]
+    for i in 0..4 {
+        let c = m.pattern_corners[i][axis]
+        lo = key_min(lo, c)
+        hi = key_max(hi, c)
+        corners[i] = ((pos + c) * size - origin.to_f32() - 0.5).to_f64() + fraction
+    }
+    PatternAxis { origin: (origin.to_f32() + shift).to_i64(), size: ((m.search_max[axis] - m.search_min[axis]) * size).to_i64(),
+        samples: ((hi - lo) * size).to_i64(), corners }
+}
+
+/// ComputeCanonicalHomography for four corners. Solve the two perspective coefficients directly,
+/// using a unit square as the canonical space and dividing by the sample counts at evaluation.
+priv fn pattern_mean(frame: Result, m: ScreenMarker, byte_srgb: bool) -> Option<simd<f32, 4>> {
+    let a = pattern_axis(m, 0, frame.w().to_f32())
+    let b = pattern_axis(m, 1, frame.h().to_f32())
+    if a.samples <= 0 || b.samples <= 0 || a.size <= 0 || b.size <= 0 { return .None }
+    let x = a.corners
+    let y = b.corners
+    for i in 0..4 {
+        if x[i] < 0.0 || x[i] >= a.size.to_f64() || y[i] < 0.0 || y[i] >= b.size.to_f64() { return .None }
+    }
+    let dx = x[0] - x[1] + x[2] - x[3]
+    let dy = y[0] - y[1] + y[2] - y[3]
+    let det = (x[1] - x[2]) * (y[3] - y[2]) - (x[3] - x[2]) * (y[1] - y[2])
+    if det == 0.0 { return .None }
+    let g = (dx * (y[3] - y[2]) - (x[3] - x[2]) * dy) / det
+    let h = ((x[1] - x[2]) * dy - dx * (y[1] - y[2])) / det
+    let sum = std.simd.f32x4.splat(0.0)
+    for j in 0..b.samples {
+        let v = j.to_f64() / b.samples.to_f64()
+        for i in 0..a.samples {
+            let u = i.to_f64() / a.samples.to_f64()
+            let w = 1.0 + g * u + h * v
+            if w == 0.0 { return .None }
+            let s = ((x[1] * (1.0 + g) - x[0]) * u + (x[3] * (1.0 + h) - x[0]) * v + x[0]) / w
+            let t = ((y[1] * (1.0 + g) - y[0]) * u + (y[3] * (1.0 + h) - y[0]) * v + y[0]) / w
+            sum = sum + pattern_sample(frame, a, b, s.to_f32(), t.to_f32(), byte_srgb)
+        }
+    }
+    .Some(sum / std.simd.f32x4.splat((a.samples * b.samples).to_f32()))
+}
+
+/// libmv SampleLinear mixes float and double products. The search image is zero-padded where
+/// it extends beyond the clip, and its own edges repeat.
+priv fn pattern_sample(frame: Result, a: PatternAxis, b: PatternAxis, x: f32, y: f32, byte_srgb: bool) -> simd<f32, 4> {
+    let ix = std.num.clamp(x.to_i64(), 0, a.size - 1)
+    let iy = std.num.clamp(y.to_i64(), 0, b.size - 1)
+    let dx = if ix == a.size - 1 { 1.0 } else { (ix + 1).to_f32() - x }
+    let dy = if iy == b.size - 1 { 1.0 } else { (iy + 1).to_f32() - y }
+    let x1 = a.origin + ix
+    let y1 = b.origin + iy
+    let x2 = a.origin + std.num.min(ix + 1, a.size - 1)
+    let y2 = b.origin + std.num.min(iy + 1, b.size - 1)
+    let p = std.simd.f32x4.to_array(frame.load_zero(x1, y1))
+    let q = std.simd.f32x4.to_array(frame.load_zero(x2, y1))
+    let r = std.simd.f32x4.to_array(frame.load_zero(x1, y2))
+    let s = std.simd.f32x4.to_array(frame.load_zero(x2, y2))
+    let color: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let low = (dx * p[i]).to_f64() + (1.0 - dx.to_f64()) * q[i].to_f64()
+        let high = (dx * r[i]).to_f64() + (1.0 - dx.to_f64()) * s[i].to_f64()
+        let value = (dy.to_f64() * low + (1.0 - dy).to_f64() * high).to_f32()
+        if byte_srgb {
+            let c = (value * 255.0).to_u8().to_f32() * (1.0f32 / 255.0)
+            color[i] = if i == 3 { c } else if c < 0.04045 { c * (1.0 / 12.92) }
+                else { std.f64.pow(((c + 0.055) * (1.0 / 1.055)).to_f64(), 2.4f32.to_f64()).to_f32() }
+        } else { color[i] = value }
+    }
+    std.simd.f32x4.from_array(color)
+}

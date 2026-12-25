@@ -32,6 +32,7 @@ def edit(case, w):
         for strip in track.strips:
             strip.select = strip.frame_start == 8
     scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, 250
     scene.use_preview_range = True
     scene.frame_preview_start, scene.frame_preview_end = 3, 16
     scene.frame_set(41)

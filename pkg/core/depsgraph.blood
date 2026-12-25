@@ -12,6 +12,10 @@ pub struct RigidEvaluator { evaluate: fn(Doc, mut RigidEvaluation) }
 /// `None` when there is nothing to show, as for a metaball that melts into another one.
 pub struct ShapeEvaluator { evaluate: fn(Doc, Depsgraph, Ptr, bool) -> Option<GeometrySet> }
 
+/// Reads one element of an attribute of evaluated geometry as the matrix a Geometry Attribute
+/// constraint aims at. `None` when the geometry has nothing by that name.
+pub struct AttributeSampler { sample: fn(GeometrySet, anim.GeometryAttributeConstraint) -> Option<math.Mat4> }
+
 pub struct RigidEvaluation {
     matrices: Map<Ptr, math.Mat4> = Map.new(),
     state: Vec<u8> = [],
@@ -25,6 +29,9 @@ pub struct RigidEvaluation {
 /// out of the same data and settings is left alone.
 pub struct Depsgraph {
     rigid: RigidEvaluation = RigidEvaluation {},
+    /// Whether it shows what a render sees rather than the viewport: other modifiers can be on, and
+    /// some of them do more.
+    render: bool = false,
     /// Everything up to this revision has been looked at.
     priv seen: u64 = 0,
     priv frame: f32 = 0.0,
@@ -66,6 +73,8 @@ priv struct Evaluated {
     constraints: ConstraintStack = ConstraintStack {},
     poses: Vec<EvaluatedPose> = [],
     uses_time: bool = false,
+    /// A constraint reads a movie clip at the current frame.
+    tracked: bool = false,
     /// In a circle of dependencies, evaluated with what was there.
     cyclic: bool = false,
     problems: Vec<Problem> = [],
@@ -79,6 +88,11 @@ pub struct Problem { modifier: str, why: str }
 
 /// Nothing evaluated yet.
 pub fn Depsgraph.new() -> Depsgraph { Depsgraph {} }
+
+/// Nothing evaluated yet, and `update` will give what a render sees.
+pub fn Depsgraph.for_render() -> Depsgraph { Depsgraph { render: true } }
+
+priv fn Depsgraph.shows(g: Depsgraph, m: Modifier) -> bool { if g.render { m.show_render } else { m.show_viewport } }
 
 /// Brings the evaluated state up to date with the document.
 pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
@@ -124,7 +138,7 @@ pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
                 let prior = g.objects[i].world
                 let basis = world_matrix(g, d, d.main.objects.at(p))
                 g.objects[i].world = basis
-                let pose = evaluate_pose(g, d, p, arm)
+                let pose = evaluate_pose(g, d, types, p, arm)
                 let previous_pose = std.mem.replace(mut g.objects[i].poses, [move pose])
                 evaluate_drivers(g, mut d, p)
                 g.objects[i].poses = move previous_pose
@@ -136,8 +150,9 @@ pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
 
         let parent = if o.parent.is_none() { 0 } else { o.parent.uid.to_u64() }
         let follow = parent > 0 && (moved[parent - 1] || o.parent_type is .Vertex | .Vertex3 | .Bone && reshaped[parent - 1])
-        let constrained = false
+        let constrained = new_frame && g.objects[i].tracked
         if !o.constraints.is_empty() || o.data.kind == .Armature {
+            for r in g.objects[i].reads { if d.main.has(r) && d.main.rev_of(r) > since { constrained = true } }
             for n in g.objects[i].needs {
                 let j = n.uid.to_u64() - 1
                 if moved[j] || reshaped[j] || d.main.objects.rev(n) > since { constrained = true }
@@ -150,7 +165,7 @@ pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
             let world = g.rigid.matrices.get_cloned(p) ?? world_matrix(g, d, o)
             if !o.constraints.is_empty() {
                 let stack = std.mem.take(mut g.objects[i].constraints)
-                world = constrained_world(g, d, p, world, mut stack)
+                world = constrained_world(g, d, types, p, world, mut stack)
                 g.objects[i].constraints = move stack
             } else if !g.objects[i].constraints.settings.is_empty() {
                 g.objects[i].constraints = ConstraintStack {}
@@ -165,7 +180,7 @@ pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
         let other = g.objects[i].reshaped_at == 0 || o.data != g.objects[i].data || changed && o.modifiers != g.objects[i].modifiers
         if d.main.armatures.get(o.data) is .Some(arm) {
             if other || changed || constrained || moved[i] || d.main.armatures.rev(o.data) > since {
-                let pose = evaluate_pose(g, d, p, arm)
+                let pose = evaluate_pose(g, d, types, p, arm)
                 g.objects[i].poses = [move pose]
                 other = true
             }
@@ -222,7 +237,7 @@ priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, sin
     let todo: Vec<Ptr> = []
     Rna.rna_refs(o.modifiers, mut todo)
     for mod in o.modifiers {
-        if !mod.show_viewport { continue }
+        if !g.shows(mod) { continue }
         let .Some(kind) = types.modifier(mod.type) else { continue }
         if kind.simulation is .Some(sim) {
             let dependencies = sim.dependencies
@@ -238,6 +253,10 @@ priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, sin
         }
     }
     if !o.parent.is_none() { todo.push(o.parent) }
+    let implied: Vec<Ptr> = []
+    let tracked = tracking_needs(d, o.constraints, mut implied, mut reads)
+    for b in o.pose.bones { if tracking_needs(d, b.constraints, mut implied, mut reads) { tracked = true } }
+    for n in implied { if n != p && d.main.has(n) { todo.push(n) } }
     if shaped {
         let (first, fonts) = shape_needs(d, p)
         for n in first { if n != p && !needs.contains(n) { needs.push(n) } }
@@ -257,6 +276,7 @@ priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, sin
         for slot in mut g.objects[i].caches { slot.cache.invalidate() }
     }
     g.objects[i].alive = true
+    g.objects[i].tracked = tracked
     g.objects[i].needs = needs
     g.objects[i].reads = reads
     new
@@ -359,7 +379,7 @@ priv fn Depsgraph.reshape(mut g: Depsgraph, d: Doc, types: Types, i: u64, p: Ptr
     let old = std.mem.take(mut g.objects[i].caches)
     let problems: Vec<Problem> = []
     let uses_time = false
-    let shown = o.modifiers.find_index({ m => m.show_viewport })
+    let shown = o.modifiers.find_index({ m => g.shows(m) })
     if types.shapes is .Some(shapes) && o.data.kind is .Curve | .MetaBall && d.main.has(o.data) {
         g.stats.geometry += 1
         made = true
@@ -371,7 +391,7 @@ priv fn Depsgraph.reshape(mut g: Depsgraph, d: Doc, types: Types, i: u64, p: Ptr
         g.stats.geometry += 1
         made = true
         geometry.mesh = .Some(source.to_owned())
-    } else if o.modifiers.find_index({ m => m.show_viewport && m.type == "NODES" }) is .Some(_) && o.data.kind is .PointCloud | .Curves && d.main.has(o.data) {
+    } else if o.modifiers.find_index({ m => g.shows(m) && m.type == "NODES" }) is .Some(_) && o.data.kind is .PointCloud | .Curves && d.main.has(o.data) {
         g.stats.geometry += 1
         made = true
         if d.main.point_clouds.get(o.data) is .Some(source) { geometry.points = .Some(source.to_owned()) }
@@ -382,7 +402,7 @@ priv fn Depsgraph.reshape(mut g: Depsgraph, d: Doc, types: Types, i: u64, p: Ptr
     // Blender leaves the modifiers of metaballs alone.
     if made && shown is .Some(_) && o.data.kind != .MetaBall {
         for mod in o.modifiers {
-            if !mod.show_viewport || only_nodes && mod.type != "NODES" { continue }
+            if !g.shows(mod) || only_nodes && mod.type != "NODES" { continue }
             let .Some(type) = types.modifier(mod.type) else {
                 problems.push(Problem { modifier: mod.name.clone(), why: "the modifier ${mod.type} is not ported yet" })
                 continue
