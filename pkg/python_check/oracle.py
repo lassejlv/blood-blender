@@ -4,6 +4,7 @@
 SETUP    code that runs once, before the questions
 CASES    the questions for each member of the module: lines of code, the last part after a `;` is the question
 ALL      the questions for a module without members
+FRESH    whether SETUP runs before each question, for those that change what it made
 
 An answer is what the question gives, or the exception it raises. Its numbers are compared as numbers and everything
 else as text."""
@@ -71,6 +72,9 @@ def run(case, w):
     text, numbers = [], []
     for line in (checks.CASES[member] if member else checks.ALL).strip().split("\n"):
         own = []
+        if getattr(checks, "FRESH", False):
+            base = {"__name__": "check"}
+            exec(checks.SETUP, base)
         text.append("%s = %s" % (line.strip(), ask(line, dict(base), own)))
         numbers += own
     return {"text": items.text(text), "numbers": items.values(numbers or [1.0], w, kind="f64")}

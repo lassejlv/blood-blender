@@ -85,6 +85,9 @@ sys.modules["bpy.props"] = module
 def enum_items(items):
     out = []
     for k, i in enumerate(items):
+        if i is None:
+            # A separator in the menu.
+            continue
         i = tuple(i)
         if not 3 <= len(i) <= 5:
             raise TypeError("EnumProperty(...): expected a tuple containing (identifier, name, description) and optionally an icon name and unique number")
@@ -198,7 +201,8 @@ def build(identifier, d, owner=""):
         if flag:
             raw["fl"] = 1
             for k, i in enumerate(raw["e"]):
-                if len(tuple(items[k])) != 5 and i[4] == k:
+                given = tuple([x for x in items if x is not None][k])
+                if len(given) < 4 or len(given) == 4 and not isinstance(given[3], int):
                     i[4] = 1 << k
     elif kind in ("POINTER", "COLLECTION"):
         t = kw.get("type")

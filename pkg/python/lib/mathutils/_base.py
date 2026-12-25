@@ -140,7 +140,7 @@ class Base:
 
     @property
     def owner(self):
-        return None if self._cb is None else self._cb.owner
+        return None if self._cb is None else getattr(self._cb, "owner", None)
 
     def __reduce_ex__(self, protocol):
         return type(self), self._pickle()
