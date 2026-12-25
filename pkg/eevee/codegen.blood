@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// From a shader graph to the body of `nodetree` in surface.wgsl, in WGSL or in Metal's language.
+/// The values of sockets go into a buffer, so that two materials with the same nodes share a shader
+/// and a slider only writes numbers. Follows source/blender/gpu/intern/gpu_codegen.cc,
+/// nodes/shader/node_shader_tree.cc (`ntree_shader_weight_tree_invert`) and the `node_shader_gpu_*`
+/// functions of nodes/shader/nodes.
+namespace eevee
+
+@derive(Copy, Eq, Show)
+pub enum Language { Wgsl, Metal }
+
+/// What a tree has, by which its closures share the three bins of a pixel: `GPU_MATFLAG_*`.
+@derive(Copy, Eq, Show, Default)
+pub struct Uses { diffuse: bool = false, subsurface: bool = false, translucent: bool = false, refraction: bool = false, reflection: bool = false, coat: bool = false, transparent: bool = false }
+
+/// `to_gbuffer_bin_count`
+pub fn Uses.bins(u: Uses) -> u32 {
+    let first = u.subsurface || u.refraction || u.translucent || (u.diffuse && !(u.translucent && !u.coat))
+    let third = u.coat || (u.diffuse && u.translucent && !u.coat)
+    (if first { 1 } else { 0 }) + (if u.reflection { 1 } else { 0 }) + (if third { 1 } else { 0 })
+}
+
+pub struct Code {
+    body: str
+    /// Four numbers a value. The first is what `tree` in surface.wgsl reads.
+    params: Vec<f32>
+    uses: Uses
+    /// Node types that are not ported, whose outputs are zero.
+    missing: Vec<str> = []
+}
+
+priv struct Gen {
+    language: Language
+    /// Metal's extra arguments by function: a space and names, as `tools/metal` lists them.
+    calls: Vec<str>
+    body: str = ""
+    params: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    uses: Uses = Uses {}
+    missing: Vec<str> = []
+    done: Vec<bool>
+    /// How deep the walk is, so that a loop ends.
+    depth: u64 = 0
+    weights: u64 = 0
+}
+
+/// The surface that `output` shows. A graph without one is black, as in Blender.
+pub fn generate(g: shade.Graph, output: u64, language: Language, calls: [str]) -> Code fails { shade.GraphError } {
+    let b = Gen { language, calls: [x.clone() for x in calls], done: Vec.filled(g.nodes.len(), false) }
+    let at = g.input_index(output, "Surface")?
+    if g.nodes[output].inputs[at].linked { b.shader(g, output, at, "1.0")? }
+    b.finish()
+}
+/// A Diffuse BSDF, or for the world a background, of one colour.
+fn plain(color: math.Vec3, world: bool, language: Language, calls: [str]) -> Code {
+    let b = Gen { language, calls: [x.clone() for x in calls], done: [] }
+    let c = b.param(color)
+    if world { b.call("node_background", ["$c.xyz", "1.0", "1.0"]) }
+    else { b.uses.diffuse = true; b.call("node_diffuse", ["$c.xyz", "sd.n", "1.0"]) }
+    b.finish()
+}
+priv fn Gen.finish(b: Gen) -> Code {
+    let params = b.params.clone()
+    params[0] = std.num.max(b.uses.bins(), 1).to_f32()
+    params[1] = if b.uses.coat { 1.0 } else { 0.0 }
+    params[2] = if b.uses.translucent { 1.0 } else { 0.0 }
+    Code { body: b.body.clone(), params, uses: b.uses, missing: b.missing.clone() }
+}
+
+priv fn Gen.param(mut b: Gen, v: math.Vec3) -> str {
+    let i = b.params.len() / 4
+    for x in [v.x, v.y, v.z, 0.0] { b.params.push(x) }
+    "params[$i]"
+}
+priv fn Gen.call(mut b: Gen, name: str, args: [str]) {
+    let line = "    $name("
+    for i in 0..args.len() { if i > 0 { line.push(", ") }; line.push(args[i]) }
+    if b.language is .Metal {
+        for c in b.calls {
+            let words = c.split(" ")
+            if words[0] != name { continue }
+            for w in words[1..words.len()] { if !w.is_empty() { line.push(", $w") } }
+        }
+    }
+    b.body.push("$line);\n")
+}
+priv fn is_wide(k: shade.SocketKind) -> bool { k is .Color | .Vector }
+priv fn Gen.declare(mut b: Gen, name: str, wide: bool, value: str) {
+    if b.language is .Wgsl { b.body.push("    var $name: ${if wide { "vec3f" } else { "f32" }} = $value;\n") }
+    else { b.body.push("    ${if wide { "metal::float3" } else { "float" }} $name = $value;\n") }
+}
+priv fn Gen.wide(b: Gen, x: str) -> str { if b.language is .Wgsl { "vec3f($x)" } else { "metal::float3($x)" } }
+
+/// Where an input's value comes from, past reroutes.
+priv fn origin(g: shade.Graph, node: u64, k: u64) -> shade.InputValue fails { shade.GraphError } {
+    let v = g.nodes[node].inputs[k]
+    let left = g.nodes.len()
+    while v.linked && g.nodes[v.from].kind is .Reroute {
+        if left == 0 { fail .Cycle { node: "NodeReroute" } }
+        left -= 1
+        v = g.nodes[v.from].inputs[0]
+    }
+    v
+}
+
+/// An input as an expression of its own kind.
+priv fn Gen.input(mut b: Gen, g: shade.Graph, node: u64, name: str) -> str fails { shade.GraphError } {
+    let k = g.input_index(node, name)?
+    let def = shade.NODES[g.nodes[node].def]
+    let want = shade.SOCKETS[def.inputs + k]
+    let v = origin(g, node, k)?
+    if !v.linked {
+        match want.auto {
+            .Normal => return "sd.n",
+            .Position | .Generated => return "sd.p",
+            .Incoming => return "sd.v",
+            _ => {},
+        }
+        let p = b.param(v.value)
+        return if is_wide(want.kind) { "$p.xyz" } else { "$p.x" }
+    }
+    let have = shade.SOCKETS[shade.NODES[g.nodes[v.from].def].outputs + v.output].kind
+    if have is .Shader | .Text { fail .WrongKind { node: def.id(), input: name.clone() } }
+    b.node(g, v.from)?
+    let x = "n${v.from}_${v.output}"
+    if is_wide(have) == is_wide(want.kind) { return x }
+    if is_wide(want.kind) { return b.wide(x) }
+    if have is .Color { "to_gray($x)" } else { "to_average($x)" }
+}
+priv fn Gen.inputs(mut b: Gen, g: shade.Graph, node: u64, names: [str]) -> Vec<str> fails { shade.GraphError } {
+    let out: Vec<str> = []
+    for n in names { out.push(b.input(g, node, n)?) }
+    out
+}
+
+/// Writes a value node once; its outputs are the variables `nNODE_OUTPUT`.
+priv fn Gen.node(mut b: Gen, g: shade.Graph, node: u64) fails { shade.GraphError } {
+    if b.done[node] { return }
+    let def = shade.NODES[g.nodes[node].def]
+    if b.depth > g.nodes.len() { fail .Cycle { node: def.id() } }
+    b.depth += 1
+    let kind = g.nodes[node].kind
+    let (name, args): (str, Vec<str>) = match kind {
+        .Fresnel => ("node_fresnel", b.inputs(g, node, ["IOR", "Normal"])?),
+        .LayerWeight => ("node_layer_weight", b.inputs(g, node, ["Blend", "Normal"])?),
+        .NewGeometry => ("node_geometry", []),
+        .ObjectInfo => ("node_object_info", []),
+        _ => ("", []),
+    }
+    let single = kind is .Value | .Rgb
+    let value = if single { b.param(g.nodes[node].value) } else { "" }
+    for i in 0..def.output_count {
+        let wide = is_wide(shade.SOCKETS[def.outputs + i].kind)
+        let start = if single { if wide { "$value.xyz" } else { "$value.x" } } else if wide { b.wide("0.0") } else { "0.0" }
+        b.declare("n${node}_$i", wide, start)
+        if !name.is_empty() { args.push(if b.language is .Wgsl { "&n${node}_$i" } else { "n${node}_$i" }) }
+    }
+    if !name.is_empty() { b.call(name, args) }
+    else if !single && !b.missing.contains(def.id()) { b.missing.push(def.id()) }
+    b.done[node] = true
+    b.depth -= 1
+}
+
+// --- What a tree uses, by the values of its sockets when nothing is linked.
+
+priv fn not(g: shade.Graph, node: u64, name: str, value: f32) -> bool fails { shade.GraphError } {
+    let v = origin(g, node, g.input_index(node, name)?)?
+    v.linked || v.value.x != value
+}
+
+/// The shader plugged into an input, covering `weight` of the surface.
+priv fn Gen.shader(mut b: Gen, g: shade.Graph, into: u64, k: u64, weight: str) fails { shade.GraphError } {
+    let v = origin(g, into, k)?
+    if !v.linked { return }
+    let node = v.from
+    let def = shade.NODES[g.nodes[node].def]
+    if !(shade.SOCKETS[def.outputs + v.output].kind is .Shader) { return b.value_as_shader(g, v, weight)? }
+    if b.depth > g.nodes.len() { fail .Cycle { node: def.id() } }
+    b.depth += 1
+    let multi = if g.nodes[node].option_text("distribution", "MULTI_GGX") == "MULTI_GGX" { "1.0" } else { "0.0" }
+    let walk = if g.nodes[node].option_text(if g.nodes[node].kind is .BsdfPrincipled { "subsurface_method" } else { "falloff" }, "RANDOM_WALK") == "RANDOM_WALK" { "12.566371" } else { "1.0" }
+    match g.nodes[node].kind {
+        .MixShader => {
+            let fac = b.input(g, node, "Fac")?
+            let w = "w${b.weights}"
+            b.weights += 1
+            b.declare("${w}_b", false, "$weight * ${if b.language is .Wgsl { "" } else { "metal::" }}saturate($fac)")
+            b.declare("${w}_a", false, "$weight - ${w}_b")
+            b.shader(g, node, 1, "${w}_a")?
+            b.shader(g, node, 2, "${w}_b")?
+        }
+        .AddShader => { b.shader(g, node, 0, weight)?; b.shader(g, node, 1, weight)? }
+        .Background => { let a = b.inputs(g, node, ["Color", "Strength"])?; a.push(weight.clone()); b.call("node_background", a) }
+        .Emission => { let a = b.inputs(g, node, ["Color", "Strength"])?; a.push(weight.clone()); b.call("node_emission", a) }
+        .Holdout => b.call("node_holdout", [weight.clone()]),
+        .BsdfTransparent => { b.uses.transparent = true; let a = b.inputs(g, node, ["Color"])?; a.push(weight.clone()); b.call("node_transparent", a) }
+        .BsdfDiffuse => { b.uses.diffuse = true; let a = b.inputs(g, node, ["Color", "Normal"])?; a.push(weight.clone()); b.call("node_diffuse", a) }
+        .BsdfToon | .BsdfSheen => { b.uses.diffuse = true; let a = b.inputs(g, node, ["Color", "Normal"])?; a.push(weight.clone()); b.call("node_soft_diffuse", a) }
+        .BsdfTranslucent => { b.uses.translucent = true; let a = b.inputs(g, node, ["Color", "Normal"])?; a.push(weight.clone()); b.call("node_translucent", a) }
+        .BsdfAnisotropic => { b.reflect(); let a = b.inputs(g, node, ["Color", "Roughness", "Normal"])?; a.push(weight.clone()); a.push(multi); b.call("node_glossy", a) }
+        .BsdfGlass => {
+            b.reflect()
+            b.uses.refraction = true
+            let a = b.inputs(g, node, ["Color", "Roughness", "IOR", "Normal"])?
+            a.push(weight.clone())
+            a.push(multi)
+            b.call("node_glass", a)
+        }
+        .BsdfRefraction => { b.uses.refraction = true; let a = b.inputs(g, node, ["Color", "Roughness", "IOR", "Normal"])?; a.push(weight.clone()); b.call("node_refraction", a) }
+        .BsdfMetallic => {
+            b.reflect()
+            let a = b.inputs(g, node, ["Base Color", "Edge Tint", "IOR", "Extinction", "Roughness", "Normal"])?
+            a.push(weight.clone())
+            a.push(multi)
+            a.push(if g.nodes[node].option_text("fresnel_type", "F82") == "PHYSICAL_CONDUCTOR" { "1.0" } else { "0.0" })
+            b.call("node_metallic", a)
+        }
+        .SubsurfaceScattering => { b.uses.subsurface = true; let a = b.inputs(g, node, ["Color", "Scale", "Radius", "Normal"])?; a.push(weight.clone()); a.push(walk); b.call("node_subsurface", a) }
+        .BsdfPrincipled => {
+            let through = not(g, node, "Transmission Weight", 0.0)?
+            let not_metal = not(g, node, "Metallic", 1.0)?
+            let diffuse = not(g, node, "Sheen Weight", 0.0)? || (not_metal && not(g, node, "Transmission Weight", 1.0)?)
+            let under = diffuse && not(g, node, "Subsurface Weight", 0.0)?
+            let thin = not(g, node, "Thin Wall", 0.0)?
+            b.reflect()
+            b.uses.diffuse = b.uses.diffuse || diffuse
+            b.uses.refraction = b.uses.refraction || (not_metal && through)
+            b.uses.subsurface = b.uses.subsurface || (under && not(g, node, "Thin Wall", 1.0)?)
+            b.uses.translucent = b.uses.translucent || (under && thin)
+            b.uses.coat = b.uses.coat || not(g, node, "Coat Weight", 0.0)?
+            b.uses.transparent = b.uses.transparent || not(g, node, "Alpha", 1.0)?
+            let a = b.inputs(g, node, ["Base Color", "Metallic", "Roughness", "IOR", "Alpha", "Thin Wall", "Normal", "Subsurface Weight", "Subsurface Radius",
+                "Subsurface Scale", "Subsurface Anisotropy", "Specular IOR Level", "Specular Tint", "Transmission Weight", "Coat Weight", "Coat Roughness", "Coat IOR",
+                "Coat Tint", "Coat Normal", "Sheen Weight", "Sheen Roughness", "Sheen Tint", "Emission Color", "Emission Strength"])?
+            a.push(weight.clone())
+            a.push(if g.nodes[node].option_text("distribution", "MULTI_GGX") == "MULTI_GGX" { "1.0" } else { "0.0" })
+            a.push(walk)
+            b.call("node_principled", a)
+        }
+        _ => if !b.missing.contains(def.id()) { b.missing.push(def.id()) },
+    }
+    b.depth -= 1
+}
+/// Two glossy closures in a tree have a bin each: `GPU_material_flag_set`.
+priv fn Gen.reflect(mut b: Gen) { if b.uses.reflection { b.uses.coat = true }; b.uses.reflection = true }
+
+/// A colour or number plugged into a shader socket is light of that colour.
+priv fn Gen.value_as_shader(mut b: Gen, g: shade.Graph, v: shade.InputValue, weight: str) fails { shade.GraphError } {
+    b.node(g, v.from)?
+    let x = "n${v.from}_${v.output}"
+    let wide = is_wide(shade.SOCKETS[shade.NODES[g.nodes[v.from].def].outputs + v.output].kind)
+    b.call("node_emission", [if wide { x } else { b.wide(x) }, "1.0", weight.clone()])
+}
+
+/// The shader file with `body` as its `nodetree`.
+fn splice(text: str, body: str, language: Language) -> str {
+    let mark = if language is .Wgsl { "fn nodetree() {" } else { "void nodetree(" }
+    let at = text.find(mark) ?? text.len()
+    if at == text.len() { return text.clone() }
+    let open = at
+    while text.byte(open) != '{' { open += 1 }
+    let end = open + 1
+    let depth: u64 = 1
+    while depth > 0 {
+        if text.byte(end) == '{' { depth += 1 } else if text.byte(end) == '}' { depth -= 1 }
+        end += 1
+    }
+    "${text[0..open + 1]}\n$body${text[end - 1..text.len()]}"
+}

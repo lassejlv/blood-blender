@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A material into the G-buffer. `nodetree` is written anew for each material by codegen.blood, in
+// WGSL or in Metal's language; everything else here is the same for all. From source/blender:
+// draw/engines/eevee/shaders (eevee_surf_deferred, eevee_nodetree_lib, eevee_nodetree_closures_lib)
+// and gpu/shaders/material (gpu_shader_material_*.bsl.hh).
+//
+// A node is a function: its inputs, then its outputs as pointers, then what codegen adds.
+
+struct Object {
+    model: mat4x4f,
+    normal0: vec4f, normal1: vec4f, normal2: vec4f, // columns of the inverse transpose
+    color: vec4f,
+    info: vec4u,  // flags (8: mirrored), first material slot, slots, pass index
+    extra: vec4f, // random number
+}
+@group(0) @binding(1) var<storage, read> params: array<vec4f>; // the values of this material's sockets
+@group(0) @binding(2) var<storage, read> objects: array<Object>;
+@group(0) @binding(3) var<storage, read> positions: array<f32>;
+@group(0) @binding(4) var<storage, read> corners: array<vec4u>; // vertex, normal, material, face
+
+struct Bin { kind: u32, color: vec3f, n: vec3f, data: vec3f, rand: f32, chosen: f32, total: f32 }
+
+// What the nodes read and write of the point they shade.
+struct Shading {
+    p: vec3f,
+    n: vec3f,       // may be bent by bump
+    ni: vec3f,
+    ng: vec3f,
+    v: vec3f,       // to the camera
+    front: bool,
+    object: u32,
+    material: u32,
+    emission: vec3f,
+    transmittance: vec3f,
+    holdout: f32,
+    odd: bool,      // which of the two bins of reflections is next
+    bins: array<Bin, 3>,
+}
+var<private> sd: Shading;
+
+// Which closures the whole tree has, from codegen, for choosing a bin: `to_gbuffer_bin_count`.
+struct Closures { bins: u32, coat: bool, translucent: bool }
+
+// --- Closures.
+
+fn select_closure(k: u32, kind: u32, color: vec3f, n: vec3f, data: vec3f) {
+    let weight = sum3(color);
+    if (weight < 1e-5) { return; }
+    let total = sd.bins[k].total + weight;
+    let x = weight / total;
+    let r = sd.bins[k].rand;
+    sd.bins[k].total = total;
+    if (r < x) {
+        sd.bins[k].kind = kind;
+        sd.bins[k].color = color;
+        sd.bins[k].n = n;
+        sd.bins[k].data = data;
+        sd.bins[k].chosen = weight;
+        sd.bins[k].rand = r / x;
+    } else { sd.bins[k].rand = (r - x) / (1.0 - x); }
+}
+fn tree() -> Closures {
+    let t = params[0];
+    return Closures(u32(t.x), t.y != 0.0, t.z != 0.0);
+}
+fn add_diffuse(color: vec3f, n: vec3f) {
+    let t = tree();
+    select_closure(select(0u, 1u, !t.coat && t.translucent && t.bins > 1u), CL_DIFFUSE, color, n, vec3f(0.0));
+}
+fn add_reflection(color: vec3f, n: vec3f, roughness: f32) {
+    let t = tree();
+    var k = t.bins - 1u;
+    if (t.coat && t.bins > 1u) {
+        if (!sd.odd) { k = t.bins - 2u; }
+        sd.odd = !sd.odd;
+    }
+    select_closure(k, CL_REFLECTION, color, n, vec3f(roughness, 0.0, 0.0));
+}
+// What goes through the surface is always in the first bin.
+fn add_subsurface(color: vec3f, n: vec3f, radius: vec3f) { select_closure(0u, CL_SUBSURFACE, color, n, radius); }
+fn add_translucent(color: vec3f, n: vec3f) { select_closure(0u, CL_TRANSLUCENT, color, n, vec3f(0.0)); }
+fn add_refraction(color: vec3f, n: vec3f, roughness: f32, ior: f32) { select_closure(0u, CL_REFRACTION, color, n, vec3f(roughness, ior, 0.0)); }
+fn add_thin(color: vec3f, n: vec3f, roughness: f32) { select_closure(0u, CL_THIN, color, n, vec3f(roughness, 0.0, 0.0)); }
+
+// --- How much a surface reflects and lets through, from the look-up tables.
+
+fn f0_from_ior(eta: f32) -> f32 { return (eta - 1.0) / (eta + 1.0); }
+fn lut_brdf(c: f32, r: f32) -> vec3f { return util_lut(vec2f(r, sqrt(saturate(1.0 - c))), 3).xyz; }
+fn multi_scatter(f0: vec3f, f90: vec3f, l: vec3f) -> vec3f {
+    return (f0 * l.x + f90 * l.y) / (1.0 - (1.0 - (l.x + l.y)) * (f0 + (f90 - f0) / 21.0));
+}
+fn brdf(f0: vec3f, f90: vec3f, c: f32, r: f32, multi: f32) -> vec3f {
+    let l = lut_brdf(c, r);
+    if (multi != 0.0) { return multi_scatter(f0, f90, l); }
+    return f0 * l.x + f90 * l.y;
+}
+fn brdf_f82(f0: vec3f, f82: vec3f, c: f32, r: f32, multi: f32) -> vec3f {
+    let f = 6.0 / 7.0;
+    let f5 = (f * f) * (f * f) * f;
+    let b = mix(f0, vec3f(1.0), f5) * (7.0 / (f5 * f)) * (1.0 - f82);
+    return brdf(f0, vec3f(1.0), c, r, multi) - b * lut_brdf(c, r).z;
+}
+struct Both { r: vec3f, t: vec3f }
+fn bsdf(f0: vec3f, f90_in: vec3f, tint: vec3f, c: f32, r: f32, ior: f32, multi: bool) -> Both {
+    if (ior == 1.0) { return Both(vec3f(0.0), tint); }
+    let k = f0_from_ior(ior);
+    var f90 = f90_in;
+    var l: vec3f;
+    if (ior > 1.0) {
+        if (all(f90 == vec3f(1.0))) { f90 = vec3f(saturate(2.33 / 0.33 * k)); }
+        l = vec3f(lut_brdf(c, r).xy, util_bsdf(vec2f(sqrt(k), sqrt(1.0 - c)), r).w);
+    } else {
+        let edge = sqrt(1.0 - ior * ior);
+        var y = c - edge;
+        y /= select(edge, 1.0 - edge, y > 0.0);
+        l = util_bsdf(saturate(vec2f(ior * ior, y * 0.5 + 0.5)), saturate(r)).xyz;
+    }
+    var out = Both(f0 * l.x + f90 * l.y, (1.0 - f0) * l.z * tint);
+    if (multi) {
+        let real = k * k;
+        let lost = 1.0 - (real * l.x + l.y + (1.0 - real) * l.z);
+        let avg = select(tint, f0 + (f90 - f0) / 21.0, all(tint == vec3f(0.0)));
+        let scale = 1.0 / (1.0 - lost * avg);
+        out.r *= scale;
+        out.t *= scale;
+    }
+    return out;
+}
+fn slab_at_angle(color: vec3f, c: f32, ior: f32) -> vec3f { return pow(color, vec3f(ior / sqrt_fast(ior * ior - (1.0 - c * c)))); }
+fn thin_roughness(r: f32, ior: f32) -> f32 { return saturate(r * sqrt(3.4 * (ior - 1.0) * sq(ior - 0.5) / (ior * ior * ior))); }
+fn fuzz_albedo(nv: f32, r: f32) -> f32 {
+    let den = 35.6694 * r * r - 24.4269 * r * nv - 0.1405 * nv * nv + 6.1211 * r + 0.28105 * nv - 0.1405;
+    let num = 58.5299 * r * r - 85.0941 * r * nv + 9.8955 * nv * nv + 1.9250 * r + 74.2268 * nv - 0.2246;
+    return saturate(den / num);
+}
+fn ior_from_f0(f0: f32) -> f32 { let f = sqrt(clamp(f0, 0.0, 0.99)); return (-f - 1.0) / (f - 1.0); }
+fn modulate_ior(weight: f32, ior: f32) -> f32 {
+    if (weight == 1.0) { return ior; }
+    let m = ior_from_f0(weight * sq(f0_from_ior(ior)));
+    return select(m, 1.0 / m, ior < 1.0);
+}
+fn less(weight: vec3f, taken: vec3f) -> vec3f { return weight * max(1.0 - max3(taken), 0.0); }
+
+// --- Shader nodes. `weight` is how much of the surface each one covers.
+
+fn node_background(color: vec3f, strength: f32, weight: f32) { sd.emission += color * (strength * weight); }
+fn node_emission(color: vec3f, strength: f32, weight: f32) { sd.emission += max(color, vec3f(0.0)) * (max(strength, 0.0) * weight); }
+fn node_diffuse(color: vec3f, n: vec3f, weight: f32) { add_diffuse(color * weight, safe_normalize(n)); }
+fn node_soft_diffuse(color: vec3f, n: vec3f, weight: f32) { add_diffuse(max(color, vec3f(0.0)) * weight, safe_normalize(n)); } // Sheen, Toon
+fn node_glossy(color_in: vec3f, roughness: f32, n_in: vec3f, weight: f32, multi: f32) {
+    let color = max(color_in, vec3f(0.0));
+    let r = saturate(roughness);
+    let n = safe_normalize(n_in);
+    add_reflection(weight * brdf(color, color, dot(n, sd.v), r, multi), n, r);
+}
+fn node_glass(color_in: vec3f, roughness: f32, ior_in: f32, n_in: vec3f, weight: f32, multi: f32) {
+    let color = max(color_in, vec3f(0.0));
+    let r = saturate(roughness);
+    let ior = max(ior_in, 1e-5);
+    let n = safe_normalize(n_in);
+    let b = bsdf(vec3f(sq(f0_from_ior(ior))), vec3f(1.0), vec3f(1.0), dot(n, sd.v), r, ior, multi != 0.0);
+    add_reflection(color * (b.r.x * weight), n, r);
+    add_refraction(color * (b.t.x * weight), n, r, ior);
+}
+fn node_refraction(color: vec3f, roughness: f32, ior: f32, n: vec3f, weight: f32) {
+    add_refraction(max(color, vec3f(0.0)) * weight, safe_normalize(n), saturate(roughness), max(ior, 1e-5));
+}
+fn node_transparent(color: vec3f, weight: f32) { sd.transmittance += max(color, vec3f(0.0)) * weight; }
+fn node_holdout(weight: f32) { sd.holdout += weight; }
+fn node_translucent(color: vec3f, n: vec3f, weight: f32) { add_translucent(max(color, vec3f(0.0)) * weight, safe_normalize(n)); }
+fn node_subsurface(color: vec3f, scale: f32, radius: vec3f, n: vec3f, weight: f32, walk: f32) {
+    add_subsurface(max(color, vec3f(0.0)) * weight, safe_normalize(n), max(radius * scale * walk, vec3f(0.0)));
+}
+fn conductor(c: f32, eta: vec3f, k: vec3f) -> vec3f {
+    let cc = vec3f(c * c);
+    let f = eta * eta + k * k;
+    let two = 2.0 * eta * c;
+    let t = f * cc;
+    return ((t - two + 1.0) / (t + two + 1.0) + (f - two + cc) / (f + two + cc)) * 0.5;
+}
+fn node_metallic(base: vec3f, edge: vec3f, ior: vec3f, extinction: vec3f, roughness: f32, n_in: vec3f, weight: f32, multi: f32, physical: f32) {
+    var f0 = base;
+    var f82 = edge;
+    if (physical != 0.0) {
+        f0 = conductor(1.0, ior, extinction);
+        f82 = conductor(1.0 / 7.0, ior, extinction);
+    }
+    let r = saturate(roughness);
+    let n = safe_normalize(n_in);
+    add_reflection(brdf_f82(saturate(f0), saturate(f82), dot(n, sd.v), r, multi) * weight, n, r);
+}
+fn node_eevee_specular(diffuse: vec3f, specular: vec3f, roughness: f32, emissive: vec3f, transparency: f32, n_in: vec3f,
+    coat_in: f32, coat_roughness: f32, cn_in: vec3f, weight: f32, use_coat: f32) {
+    let n = safe_normalize(n_in);
+    let cn = safe_normalize(cn_in);
+    let r = saturate(roughness);
+    let cr = saturate(coat_roughness);
+    let alpha = (1.0 - transparency) * weight;
+    add_diffuse(max(diffuse, vec3f(0.0)) * alpha, n);
+    add_reflection(brdf(max(specular, vec3f(0.0)), vec3f(1.0), dot(n, sd.v), r, 0.0) * alpha, n, r);
+    if (use_coat != 0.0) { add_reflection(brdf(vec3f(0.04), vec3f(1.0), dot(cn, sd.v), cr, 0.0) * (alpha * saturate(coat_in) * 0.25), cn, cr); }
+    sd.emission += max(emissive, vec3f(0.0)) * weight;
+    sd.transmittance += vec3f(transparency * weight);
+}
+
+fn node_principled(base_in: vec3f, metallic_in: f32, roughness_in: f32, ior_in: f32, alpha_in: f32, thin: f32, n_in: vec3f,
+    ss_weight_in: f32, ss_radius: vec3f, ss_scale: f32, ss_anisotropy: f32, spec_level: f32, spec_tint_in: vec3f, transmission_in: f32,
+    coat_weight_in: f32, coat_roughness_in: f32, coat_ior_in: f32, coat_tint_in: vec3f, coat_n: vec3f,
+    sheen_weight_in: f32, sheen_roughness: f32, sheen_tint: vec3f, emission: vec3f, emission_strength: f32,
+    weight_in: f32, multi_in: f32, walk: f32) {
+    let base = max(base_in, vec3f(0.0));
+    let tint = min(base, vec3f(1.0));
+    let metallic = saturate(metallic_in);
+    let alpha = saturate(alpha_in);
+    let r = saturate(roughness_in);
+    let ior = max(ior_in, 1e-5);
+    let spec_tint = max(spec_tint_in, vec3f(0.0));
+    let spec_weight = max(spec_level * 2.0, 0.0);
+    let ss_weight = saturate(ss_weight_in);
+    let transmission = saturate(transmission_in);
+    let coat = saturate(coat_weight_in);
+    let coat_ior = max(coat_ior_in, 1.0);
+    let coat_r = saturate(coat_roughness_in);
+    let sheen = max(sheen_weight_in, 0.0);
+    let is_thin = thin != 0.0;
+    let multi = is_thin || multi_in != 0.0;
+    let multi_f = select(0.0, 1.0, multi);
+    let n = normalize_or(n_in, sd.n);
+    let cn = normalize_or(coat_n, sd.n);
+    let v = sd.v;
+    let nv = dot(n, v);
+
+    sd.transmittance += (1.0 - alpha) * weight_in;
+    var weight = vec3f(weight_in * alpha);
+    var diffuse = vec3f(0.0);
+    if (sheen != 0.0) {
+        var fuzz_nv = nv;
+        if (coat > 0.0) { fuzz_nv = dot(safe_normalize(mix(n, cn, coat)), v); }
+        let fuzz = sheen * max(sheen_tint, vec3f(0.0)) * fuzz_albedo(saturate(fuzz_nv), saturate(sheen_roughness));
+        diffuse = weight * fuzz;
+        weight = less(weight, fuzz);
+    }
+    if (coat != 0.0) {
+        let cnv = dot(cn, v);
+        let reflectance = bsdf(vec3f(sq(f0_from_ior(coat_ior))), vec3f(1.0), vec3f(1.0), cnv, coat_r, coat_ior, false).r.x;
+        add_reflection(weight * coat * reflectance, cn, coat_r);
+        var ct = max(coat_tint_in, vec3f(0.0));
+        if (!all(ct == vec3f(1.0))) { ct = slab_at_angle(ct, cnv, coat_ior); }
+        weight *= saturate(1.0 - (1.0 - ct * (1.0 - reflectance)) * coat);
+    }
+    sd.emission += emission * emission_strength * weight;
+    var reflection = vec3f(0.0);
+    if (metallic != 0.0) {
+        reflection = weight * metallic * brdf_f82(tint, saturate(spec_tint), nv, r, multi_f);
+        weight *= max(1.0 - metallic, 0.0);
+    }
+    if (transmission != 0.0) {
+        var b = bsdf(sq(f0_from_ior(ior)) * spec_tint, vec3f(1.0), select(sqrt(tint), vec3f(1.0), is_thin), nv, r, ior, multi);
+        if (is_thin) {
+            let c = slab_at_angle(tint, nv, ior);
+            b.t = safe_div3(c * sq3(b.t), 1.0 - sq3(b.r * c));
+            b.r *= 1.0 + b.t * c;
+        }
+        let through = weight * transmission;
+        reflection += through * b.r;
+        if (is_thin) { add_thin(b.t * through, n, thin_roughness(r, ior)); } else { add_refraction(b.t * through, n, r, ior); }
+        weight *= max(1.0 - transmission, 0.0);
+    }
+    let eta = modulate_ior(spec_weight, ior);
+    let gloss = bsdf(saturate(sq(f0_from_ior(eta)) * spec_tint), vec3f(1.0), vec3f(0.0), nv, r, eta, multi).r;
+    add_reflection(reflection + weight * gloss, n, r);
+    weight = less(weight, gloss);
+    if (ss_weight != 0.0) {
+        if (is_thin) {
+            let g = clamp(ss_anisotropy, -1.0, 1.0);
+            diffuse += tint * weight * ss_weight * saturate(0.5 * (1.0 - g));
+            add_translucent(tint * ss_weight * saturate(0.5 * (1.0 + g)) * weight, n);
+        } else { add_subsurface(ss_weight * weight * tint, n, max(ss_radius * ss_scale * walk, vec3f(0.0))); }
+        weight *= max(1.0 - ss_weight, 0.0);
+    }
+    add_diffuse(diffuse + weight * base, n);
+}
+
+// --- Geometry and colour.
+
+fn fresnel_cos(c_in: f32, eta: f32) -> f32 {
+    let c = abs(c_in);
+    var g = eta * eta - 1.0 + c * c;
+    if (g <= 0.0) { return 1.0; }
+    g = sqrt(g);
+    let a = (g - c) / (g + c);
+    let b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+    return 0.5 * a * a * (1.0 + b * b);
+}
+fn node_fresnel(ior: f32, n: vec3f, out: ptr<function, f32>) {
+    let eta = max(ior, 0.00001);
+    *out = fresnel_cos(dot(sd.v, normalize(n)), select(1.0 / eta, eta, sd.front));
+}
+fn node_layer_weight(blend: f32, n_in: vec3f, fresnel: ptr<function, f32>, facing: ptr<function, f32>) {
+    let n = normalize(n_in);
+    let eta = max(1.0 - blend, 0.00001);
+    *fresnel = fresnel_cos(dot(sd.v, n), select(eta, 1.0 / eta, sd.front));
+    var f = abs(dot(sd.v, n));
+    if (blend != 0.5) {
+        let b = clamp(blend, 0.0, 0.99999);
+        f = pow(f, select(0.5 / (1.0 - b), 2.0 * b, b < 0.5));
+    }
+    *facing = 1.0 - f;
+}
+fn node_geometry(p: ptr<function, vec3f>, n: ptr<function, vec3f>, tangent: ptr<function, vec3f>, true_normal: ptr<function, vec3f>,
+    incoming: ptr<function, vec3f>, parametric: ptr<function, vec3f>, backfacing: ptr<function, f32>, pointiness: ptr<function, f32>, island: ptr<function, f32>) {
+    *p = sd.p;
+    *n = sd.n;
+    *tangent = vec3f(0.0);
+    *true_normal = sd.ng;
+    *incoming = sd.v;
+    *parametric = vec3f(0.0);
+    *backfacing = select(1.0, 0.0, sd.front);
+    *pointiness = 0.5;
+    *island = 0.0;
+}
+fn node_object_info(location: ptr<function, vec3f>, color: ptr<function, vec3f>, alpha: ptr<function, f32>, index: ptr<function, f32>,
+    material: ptr<function, f32>, random: ptr<function, f32>) {
+    let ob = objects[sd.object];
+    *location = ob.model[3].xyz;
+    *color = ob.color.rgb;
+    *alpha = ob.color.a;
+    *index = f32(ob.info.w);
+    *material = f32(sd.material);
+    *random = ob.extra.x;
+}
+fn to_gray(c: vec3f) -> f32 { return dot(c, vec3f(0.2126390059, 0.7151686788, 0.0721923154)); }
+fn to_average(v: vec3f) -> f32 { return sum3(v) / 3.0; }
+
+// NODETREE
+fn nodetree() { _ = params[0]; _ = objects[0].color; _ = textureSampleLevel(util_tx, smp, vec2f(0.0), 0, 0.0); _ = u.size; sd.emission = vec3f(0.8); }
+
+// --- Vertices and pixels.
+
+struct V {
+    @builtin(position) pos: vec4f,
+    @location(0) world: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) @interpolate(flat) ids: vec2u,
+}
+fn unpack_normal(v: u32) -> vec3f {
+    return max(vec3f(vec3i(i32(v << 22u) >> 22u, i32(v << 12u) >> 22u, i32(v << 2u) >> 22u)) / 511.0, vec3f(-1.0));
+}
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) o: u32) -> V {
+    let c = corners[i];
+    let model = objects[o].model;
+    let n = unpack_normal(c.y);
+    var out: V;
+    out.world = (model * vec4f(positions[3u * c.x], positions[3u * c.x + 1u], positions[3u * c.x + 2u], 1.0)).xyz;
+    out.pos = to_clip(u.winmat * (u.viewmat * vec4f(out.world, 1.0)));
+    out.normal = objects[o].normal0.xyz * n.x + objects[o].normal1.xyz * n.y + objects[o].normal2.xyz * n.z;
+    out.ids = vec2u(o, min(c.z, objects[o].info.z - 1u) + objects[o].info.y);
+    return out;
+}
+
+struct GBuffer {
+    @location(0) emit: vec4f,
+    @location(1) bin0: vec4f,
+    @location(2) bin1: vec4f,
+    @location(3) bin2: vec4f,
+    @location(4) normals: vec4f,
+    @location(5) extra: vec4f,
+    @location(6) kinds: u32,
+}
+fn start(p: vec3f, n: vec3f, front: bool, noise: vec4f) {
+    // The same bindings whatever the material uses.
+    _ = params[0];
+    _ = objects[0].extra;
+    _ = textureSampleLevel(util_tx, smp, vec2f(0.0), 0, 0.0);
+    sd.p = p;
+    sd.v = incident(p);
+    sd.front = front;
+    sd.ni = n;
+    sd.n = n;
+    let r = fract(noise.x + u.rng.x);
+    for (var k = 0u; k < 3u; k++) { sd.bins[k].rand = r; }
+    sd.odd = true;
+}
+@fragment fn fs(v: V, @builtin(front_facing) facing: bool) -> GBuffer {
+    let mirrored = (objects[v.ids.x].info.x & 8u) != 0u;
+    let front = facing != mirrored;
+    let noise = blue_noise(v.pos.xy);
+    var n = normalize(v.normal);
+    if (!front) { n = -n; }
+    // Across the pixel, up being the way the picture goes, so that it points out of the front.
+    let ng = normalize(cross(dpdy(v.world), dpdx(v.world)));
+    start(v.world, n, front, noise);
+    sd.ng = ng;
+    sd.object = v.ids.x;
+    nodetree();
+    let holdout = saturate(sd.holdout);
+    let through = saturate(to_average(sd.transmittance) + holdout);
+    if (through > 0.0 && 1.0 - saturate(to_average(sd.transmittance)) <= fract(noise.y + u.rng.y)) { discard; }
+    var out: GBuffer;
+    out.emit = vec4f(sd.emission, holdout);
+    // A pixel that is there stands for all that is not see-through.
+    let scale = 1.0 / max(1.0 - saturate(to_average(sd.transmittance)), 1e-5);
+    out.emit = vec4f(out.emit.rgb * scale * (1.0 - holdout), holdout);
+    var kinds = 0u;
+    for (var k = 0u; k < 3u; k++) {
+        if (sd.bins[k].kind == CL_NONE) { sd.bins[k].n = sd.n; continue; }
+        sd.bins[k].color *= sd.bins[k].total / sd.bins[k].chosen * scale * (1.0 - holdout);
+        kinds |= sd.bins[k].kind << (4u * k);
+    }
+    out.bin0 = vec4f(sd.bins[0].color, sd.bins[0].data.x);
+    out.bin1 = vec4f(sd.bins[1].color, sd.bins[1].data.x);
+    out.bin2 = vec4f(sd.bins[2].color, sd.bins[2].data.x);
+    out.normals = vec4f(normal_pack(sd.bins[0].n), normal_pack(sd.bins[1].n));
+    out.extra = vec4f(normal_pack(sd.bins[2].n), sd.bins[0].data.yz);
+    out.kinds = kinds;
+    return out;
+}
+
+// The world seen by the camera: a triangle behind everything.
+@vertex fn vs_world(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return fullscreen(i); }
+fn world_color(dir: vec3f) -> vec4f {
+    start(dir, -dir, true, vec4f(0.0));
+    sd.v = -dir;
+    sd.ng = -dir;
+    nodetree();
+    return vec4f(sd.emission * (1.0 - saturate(sd.holdout)), saturate(sd.holdout));
+}
+@fragment fn fs_world(@builtin(position) frag: vec4f) -> GBuffer {
+    let at = screen_to_world(frag.xy, 1.0);
+    let c = world_color(-incident(at));
+    var out: GBuffer;
+    out.emit = vec4f(clamp_brightness(c.rgb, 65504.0) * u.world.y, 1.0 - (1.0 - c.a) * u.world.y);
+    return out;
+}
+// The world as an octahedral map, before it is blurred.
+@fragment fn fs_probe(@builtin(position) frag: vec4f) -> @location(0) vec4f {
+    let dir = normalize(oct_to_direction(floor(frag.xy) / (u.world.x - 2.0)));
+    return vec4f(clamp_brightness(world_color(dir).rgb, min(u.world.z, 65504.0)), 1.0);
+}

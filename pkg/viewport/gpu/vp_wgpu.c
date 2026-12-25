@@ -484,6 +484,14 @@ uint32_t vp_frame_begin(uint64_t h) {
 uint32_t vp_frame_submit(uint64_t h) {
     Gpu *g = at(h);
     if (!g || !g->enc) return 0;
+    // wgpu-native ends the process when a frame with a refused call in it is submitted.
+    if (g->error[0]) {
+        vp_pass_end(h);
+        vp_compute_end(h);
+        wgpuCommandEncoderRelease(g->enc);
+        g->enc = NULL;
+        return 0;
+    }
     if (g->uni_len) wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, g->uni, (g->uni_len + 3) & ~3uLL);
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(g->enc, NULL);
     wgpuCommandEncoderRelease(g->enc);

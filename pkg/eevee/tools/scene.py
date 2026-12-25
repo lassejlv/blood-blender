@@ -1,0 +1,225 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Builds scenes, renders each with Blender's EEVEE, and writes what `eevee` needs to draw the same.
+
+    ~/blender/blender --background --gpu-backend vulkan --python pkg/eevee/tools/scene.py -- OUT [NAME ..]
+
+OUT/NAME.json is the scene, OUT/NAME.ref.f32 Blender's picture: linear RGBA from the top left. With
+the one name `fixtures`, writes the small files that renderer_tests.blood reads into OUT instead.
+"""
+import json
+import math
+import sys
+from pathlib import Path
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+
+sys.path.insert(0, str(Path(__file__).parents[2] / "shade/tests/ref"))
+from dump_graph import dump  # noqa: E402
+
+PRINCIPLED = {
+    "plain": {},
+    "gold": {"Base Color": (1.0, 0.62, 0.2, 1), "Metallic": 1.0, "Roughness": 0.25},
+    "mirror": {"Base Color": (0.9, 0.9, 0.95, 1), "Metallic": 1.0, "Roughness": 0.02},
+    "gloss": {"Base Color": (0.05, 0.2, 0.7, 1), "Roughness": 0.1},
+    "coat": {"Base Color": (0.6, 0.02, 0.03, 1), "Roughness": 0.6, "Coat Weight": 1.0, "Coat Roughness": 0.05, "Coat Tint": (1, 0.8, 0.6, 1)},
+    "sheen": {"Base Color": (0.1, 0.25, 0.1, 1), "Roughness": 0.9, "Sheen Weight": 1.0, "Sheen Tint": (0.8, 1, 0.7, 1)},
+    "glow": {"Base Color": (0.1, 0.1, 0.1, 1), "Emission Color": (0.2, 0.9, 1, 1), "Emission Strength": 1.5},
+    "clay": {"Base Color": (0.7, 0.4, 0.25, 1), "Roughness": 1.0, "Specular IOR Level": 0.1},
+}
+
+
+def reset(world=(0.05, 0.05, 0.05), strength=1.0):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    s = bpy.context.scene
+    s.render.engine = "BLENDER_EEVEE"
+    s.render.resolution_x, s.render.resolution_y = 480, 270
+    s.eevee.taa_render_samples = 32
+    s.eevee.use_shadows = False
+    s.eevee.use_raytracing = False
+    s.view_settings.view_transform = "Standard"
+    s.world = bpy.data.worlds.new("World")
+    s.world.use_nodes = True
+    back = next(n for n in s.world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground")
+    back.inputs[0].default_value = (*world, 1)
+    back.inputs[1].default_value = strength
+    return s
+
+
+def material(name, values):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    node = next(n for n in m.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    for k, v in values.items():
+        node.inputs[k].default_value = v
+    return m
+
+
+def lamp(kind, energy, at, to=(0, 0, 0), color=(1, 1, 1), **more):
+    data = bpy.data.lights.new(kind, kind)
+    data.energy, data.color = energy, color
+    for k, v in more.items():
+        setattr(data, k, v)
+    o = bpy.data.objects.new(kind, data)
+    o.location = at
+    o.rotation_euler = (Vector(to) - Vector(at)).to_track_quat("-Z", "Y").to_euler()
+    bpy.context.collection.objects.link(o)
+
+
+def camera(at, to, lens=50):
+    data = bpy.data.cameras.new("Camera")
+    data.lens = lens
+    o = bpy.data.objects.new("Camera", data)
+    o.location = at
+    o.rotation_euler = (Vector(to) - Vector(at)).to_track_quat("-Z", "Y").to_euler()
+    bpy.context.collection.objects.link(o)
+    bpy.context.scene.camera = o
+
+
+def small(lit):
+    """A few balls that share one mesh, for the tests."""
+    s = reset((0.05, 0.06, 0.08) if lit else (0.35, 0.5, 0.8))
+    s.render.resolution_x, s.render.resolution_y = 160, 90
+    s.eevee.taa_render_samples = 16
+    bpy.ops.mesh.primitive_plane_add(size=40)
+    bpy.context.object.data.materials.append(material("floor", {"Base Color": (0.3, 0.3, 0.32, 1), "Roughness": 0.5}))
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8, radius=0.6, location=(-1.95, 0, 0.6))
+    bpy.ops.object.shade_smooth()
+    first = bpy.context.object
+    first.data.materials.append(None)
+    for i, name in enumerate(["gold", "gloss", "coat", "sheen"]):
+        o = first if i == 0 else first.copy()
+        if i:
+            bpy.context.collection.objects.link(o)
+        o.location.x = -1.95 + 1.3 * i
+        o.material_slots[0].link = "OBJECT"
+        o.material_slots[0].material = material(name, PRINCIPLED[name])
+    camera((0, -5, 2.2), (0, 0, 0.5))
+    if lit:
+        lamp("SUN", 1, (3, -2, 5), angle=0.1)
+        lamp("POINT", 80, (-2, -2.5, 2.5), shadow_soft_size=0.3, color=(1, 0.8, 0.6))
+        lamp("SPOT", 200, (3, -3, 4), (0.5, 0, 0), shadow_soft_size=0.1, spot_size=0.7, spot_blend=0.4, color=(0.6, 0.8, 1))
+        lamp("AREA", 60, (-1, -3, 3), (0, 0.5, 0.5), shape="RECTANGLE", size=2, size_y=0.6)
+
+
+def fixture(out, name, step=5):
+    small(name == "lamps")
+    bpy.context.view_layer.update()
+    export(out / f"{name}.json")
+    render(out / name)
+    s = bpy.context.scene
+    w, h = s.render.resolution_x, s.render.resolution_y
+    raw = out / f"{name}.ref.f32"
+    px = np.fromfile(raw, "<f4").reshape(h, w, 4)[::step, ::step, :3]
+    raw.unlink()
+    path = out / f"{name}.json"
+    short = [float(f"{x:.5g}") for x in px.ravel().tolist()]
+    path.write_text(json.dumps({"scene": path.read_text(), "width": w, "height": h, "step": step, "linear": short}, separators=(",", ":")) + "\n")
+
+
+def balls(names):
+    bpy.ops.mesh.primitive_plane_add(size=40)
+    bpy.context.object.data.materials.append(material("floor", {"Base Color": (0.3, 0.3, 0.32, 1), "Roughness": 0.5}))
+    for i, name in enumerate(names):
+        x, y = (i % 4 - 1.5) * 1.3, (i // 4) * 1.5
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=0.55, location=(x, y, 0.55))
+        bpy.ops.object.shade_smooth()
+        bpy.context.object.data.materials.append(material(name, PRINCIPLED[name]))
+
+
+def shelf(kind):
+    def build():
+        reset((0.05, 0.06, 0.08))
+        balls(list(PRINCIPLED))
+        camera((0, -6.5, 3.2), (0, 0.5, 0.4))
+        if kind in ("sun", "all"):
+            lamp("SUN", 2, (3, -2, 5), angle=0.1)
+        if kind in ("point", "all"):
+            lamp("POINT", 120, (-2, -2.5, 2.5), shadow_soft_size=0.3, color=(1, 0.8, 0.6))
+        if kind in ("spot", "all"):
+            lamp("SPOT", 300, (3, -3, 4), (0.5, 0, 0), shadow_soft_size=0.1, spot_size=0.7, spot_blend=0.4, color=(0.6, 0.8, 1))
+        if kind in ("area", "all"):
+            lamp("AREA", 100, (-1, -3, 3), (0, 0.5, 0.5), shape="RECTANGLE", size=2, size_y=0.6)
+        if kind == "disk":
+            lamp("AREA", 100, (1, -3, 3), (0, 0.5, 0.5), shape="ELLIPSE", size=1.6, size_y=0.8)
+    return build
+
+
+def world():
+    reset((0.35, 0.5, 0.8), 1.0)
+    balls(list(PRINCIPLED))
+    camera((0, -6.5, 3.2), (0, 0.5, 0.4))
+
+
+SCENES = {"sun": shelf("sun"), "point": shelf("point"), "spot": shelf("spot"), "area": shelf("area"), "disk": shelf("disk"), "world": world, "all": shelf("all")}
+
+
+def rows(m):
+    return [x for r in Matrix(m) for x in r]
+
+
+def export(path):
+    s = bpy.context.scene
+    graph = bpy.context.evaluated_depsgraph_get()
+    materials, places, meshes, objects, lamps = {}, {}, [], [], []
+    for o in s.objects:
+        if o.type == "MESH":
+            m = o.evaluated_get(graph).data
+            for slot in o.material_slots:
+                materials.setdefault(slot.material.name, (len(materials), dump(slot.material.node_tree)))
+            if o.data.name not in places:
+                places[o.data.name] = len(meshes)
+                meshes.append({
+                    "positions": [float(f"{x:.7g}") for v in m.vertices for x in v.co], "face_offsets": [p.loop_start for p in m.polygons] + [len(m.loops)],
+                    "corner_verts": [c.vertex_index for c in m.loops], "smooth": [p.use_smooth for p in m.polygons], "materials": [p.material_index for p in m.polygons]})
+            objects.append({"mesh": places[o.data.name], "matrix": rows(o.matrix_world), "color": list(o.color), "index": o.pass_index,
+                            "materials": [materials[x.material.name][0] for x in o.material_slots]})
+        elif o.type == "LIGHT":
+            d = o.data
+            area = d.type == "AREA"
+            square = area and d.shape in ("SQUARE", "DISK")
+            lamps.append({
+                "shape": d.shape if area else d.type, "matrix": rows(o.matrix_world), "color": list(d.color), "power": d.energy * 2 ** d.exposure,
+                "radius": 0 if area or d.type == "SUN" else d.shadow_soft_size, "soft_falloff": getattr(d, "use_soft_falloff", False), "angle": getattr(d, "angle", 0),
+                "size": [d.size, d.size if square else d.size_y] if area else [0, 0], "spot_size": getattr(d, "spot_size", 0), "spot_blend": getattr(d, "spot_blend", 0),
+                "factors": [d.diffuse_factor, d.specular_factor, d.transmission_factor, d.volume_factor],
+                "reach": d.cutoff_distance if d.use_custom_distance else 0, "unnormalized": not d.normalize})
+    c = s.camera
+    path.write_text(json.dumps({
+        "width": s.render.resolution_x, "height": s.render.resolution_y, "samples": s.eevee.taa_render_samples, "filter": s.render.filter_size,
+        "transparent": s.render.film_transparent, "clamp_indirect": s.eevee.clamp_surface_indirect, "light_threshold": s.eevee.light_threshold,
+        "camera": {"matrix": rows(c.matrix_world), "lens": c.data.lens, "sensor": c.data.sensor_width, "ortho": c.data.type == "ORTHO", "ortho_scale": c.data.ortho_scale,
+                   "near": c.data.clip_start, "far": c.data.clip_end},
+        "meshes": meshes, "objects": objects, "lamps": lamps, "materials": [t for _, t in materials.values()], "world": dump(s.world.node_tree),
+        "sun_threshold": s.world.sun_threshold}))
+
+
+def render(path):
+    s = bpy.context.scene
+    s.render.image_settings.file_format = "OPEN_EXR"
+    s.render.image_settings.color_depth = "32"
+    s.render.filepath = str(path.with_suffix(".exr"))
+    bpy.ops.render.render(write_still=True)
+    im = bpy.data.images.load(s.render.filepath)
+    px = np.empty(len(im.pixels), np.float32)
+    im.pixels.foreach_get(px)
+    px.reshape(s.render.resolution_y, -1)[::-1].astype("<f4").tofile(path.with_suffix(".ref.f32"))
+    path.with_suffix(".exr").unlink()
+
+
+if __name__ == "__main__":
+    out, *names = sys.argv[sys.argv.index("--") + 1:]
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if names == ["fixtures"]:
+        fixture(out, "lamps")
+        fixture(out, "world")
+        names = [None]
+    for name in names or SCENES:
+        if not name:
+            continue
+        SCENES[name]()
+        bpy.context.view_layer.update()
+        export(out / f"{name}.json")
+        render(out / name)
