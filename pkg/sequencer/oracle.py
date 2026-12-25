@@ -11,15 +11,20 @@ A case lists strips and what is done to them; checks.blood builds the same from 
     read    "strips" for where the strips lie and what is set on them, "media" for their files and curves,
             "scene" for the scene around them,
     scenes  [name, first frame, last frame] of scenes beside this one,
+    mix     mixes the sound of the scene down: its rate, channels and accuracy,
     written what an operator writes to "@/out" is read back,
     with    files that come along; "@/" in the properties of an operator is their folder.
 
 No case sets the speed of several selected retiming keys: Blender walks them in the order of their addresses and
 reallocates them on the way, so 60 equal runs in one Blender 5.3.1 gave 3 results. The port goes from left to right.
+
+No case starts a sound at a place in its file where FFMPEGReader::seek is one sample late: it cuts the fraction off a
+place it has divided and multiplied by the rate, and so takes sample 1559 of a file with 12000 a second for 1558.
 """
 import os
 
 import bpy
+import numpy as np
 
 import items
 
@@ -63,6 +68,7 @@ def make(case):
     r.resolution_percentage, r.fps, r.fps_base = case.get("percent", 100), case.get("fps", 24), case.get("fps_base", 1.0)
     r.pixel_aspect_x = r.pixel_aspect_y = 1
     scene.frame_start, scene.frame_end = 1, 250
+    scene.audio_volume, scene.use_audio = 1, True
     r.use_sequencer, r.use_compositing, r.film_transparent = True, False, True
     scene.timeline_markers.clear()
     for frame in case.get("markers", []):
@@ -89,6 +95,7 @@ def make(case):
             x = owner.new_movie(name, os.path.abspath(s["file"]), *at, fit_method=s.get("fit", "ORIGINAL"))
         elif kind == "SOUND":
             x = owner.new_sound(name, os.path.abspath(s["file"]), *at)
+            x.sound.use_mono = s.get("mono", False)
         elif kind == "META":
             x = owner.new_meta(name, *at)
         elif kind == "SCENE":
@@ -222,6 +229,19 @@ def told_scene(s):
                        "size %d %d" % (s.render.resolution_x, s.render.resolution_y), "markers " + " ".join(str(m.frame) for m in s.timeline_markers)])
 
 
+def told_sound(w, rate=48000, channels="STEREO", accuracy=1024):
+    path = os.path.join(w.folder, "mix.wav")
+    bpy.ops.sound.mixdown(filepath=path, check_existing=False, container="WAV", codec="PCM", format="F32", mixrate=rate,
+                          channels=channels, accuracy=accuracy)
+    with open(path, "rb") as f:
+        data = f.read()
+    at = data.index(b"data") + 8
+    # FFMPEGWriter writes the last piece of a PCM file a second time when it closes it.
+    s = bpy.context.scene
+    n = int((s.frame_end - s.frame_start + 1) * rate / (s.render.fps / s.render.fps_base)) * {"MONO": 1, "STEREO": 2}.get(channels, 6)
+    return items.values(np.frombuffer(data[at:at + n * 4], "<f4"), w)
+
+
 def views(case, w):
     """A case in a Blender whose windows are as they come."""
     bpy.ops.wm.read_factory_settings()
@@ -251,6 +271,8 @@ def timeline(case, w):
             out["file"] = items.text(f.read().split("\n"))
     if "media" in case.get("read", []):
         out.update(told_media(editor, scene, w))
+    if case.get("mix"):
+        out["sound"] = told_sound(w, **case["mix"])
     if "view" in case.get("read", []):
         with editing():
             r, v = bpy.context.region, bpy.context.region.view2d
