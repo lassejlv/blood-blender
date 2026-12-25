@@ -92,9 +92,9 @@ ALL = [[plain("mixed")], [plain("hair")]]
 CHECKS = []
 
 
-def check(op, objects, props=({},), sweep=None, **more):
+def check(op, objects, props=({},), sweep=None, area="curves", **more):
     cases = [{"objects": o, **({"props": p} if p else {})} for o in objects for p in props]
-    c = {"name": op, "feature": "op.curves." + op, "driver": "./oracle.py:run", "tolerance": {"abs": 2e-6, "rel": 2e-6},
+    c = {"name": op, "feature": "op.%s.%s" % (area, op), "driver": "./oracle.py:run", "tolerance": {"abs": 2e-6, "rel": 2e-6},
          "case": {"shapes": "./shapes.json", **more}, "cases": cases}
     if sweep:
         c["sweep"] = sweep
@@ -123,6 +123,57 @@ PLACE = [{}, {"radius": 2.5, "location": [1, 2, -3], "rotation": [0.3, -0.7, 1.1
 MOVED = [0.8, -0.36, 0.48, 1.5, 0.6, 0.48, -0.64, -0.5, 0, 0.8, 0.6, 2, 0, 0, 0, 1]
 for op in ("add_circle", "add_bezier"):
     check(op, [[picked("mixed", 5)], [whole("hair", 6)], [picked("loops", 7, matrix=MOVED)]], PLACE)
+
+SIDE = 7
+
+
+def ground(name, bend, uv=True, **more):
+    """A bumpy sheet of quads and triangles with a UV map that is turned and stretched."""
+    r = random.Random(5)
+    lift = [[r.uniform(-bend, bend) for _ in range(SIDE)] for _ in range(SIDE)]
+    verts = [[round(x - 3 + 0.1 * lift[y][x], 4), round(y - 3 + 0.2 * lift[x][y], 4), round(lift[y][x], 4)] for y in range(SIDE) for x in range(SIDE)]
+    faces = []
+    for y in range(SIDE - 1):
+        for x in range(SIDE - 1):
+            a = y * SIDE + x
+            quad = [a, a + 1, a + 1 + SIDE, a + SIDE]
+            faces += [quad] if (x + y) % 3 else [quad[:3], [quad[0], quad[2], quad[3]]]
+    flat = [[round(0.1 + (i % SIDE) * 0.12 + (i // SIDE) * 0.01, 4), round(0.05 + (i // SIDE) * 0.13, 4)] for i in range(SIDE * SIDE)]
+    m = {"name": name, "verts": verts, "faces": faces, **more}
+    if uv:
+        m["uv"] = [flat[v] for f in faces for v in f]
+    return m
+
+
+GROUND = [ground("Ground", 0.4, matrix=MOVED)]
+ROOTED = {"surface": "Ground", "data": {"surface_uv_map": "UVMap"}}
+check("snap_curves_to_surface", [[picked("hair", 1, **ROOTED)], [picked("mixed", 2, matrix=[0.5, 0, 0, 1, 0, 2, 0, -1, 0, 0, 1, 0.5, 0, 0, 0, 1], **ROOTED)]],
+      sweep=["attach_mode"], meshes=GROUND, mode="OBJECT")
+check("snap_curves_to_surface", [[picked("loops", 3, surface="Ground")], [picked("hair", 4, **ROOTED), picked("bezier", 5, name="Other", **ROOTED)]],
+      meshes=GROUND, mode="SCULPT_CURVES")
+check("curves_random_add", [[]], [{}, {"location": [1, 2, 3], "rotation": [0.1, 0.2, 0.3]}], area="object", mode="OBJECT")
+
+
+def with_active(name, base, **more):
+    return [{**base, "active_attribute": name, **more}]
+
+
+VALUES = {"radius": {"value_float": 0.25}, "number": {"value_int": -7}, "shade": {"value_color": [0.1, 0.2, 0.3, 0.4]}, "surface_uv_coordinate": {"value_float_vector_2d": [0.5, -2]},
+          "position": {"value_float_vector_3d": [1, 2, 3]}, "handle_type_left": {"value_int": 9}, "resolution": {"value_int": -4}, "cyclic": {"value_bool": True}}
+EXTRA = {"resolution": ["CURVE", "INT", 6], "number": ["CURVE", "FLOAT", 0.5]}
+for name, props in VALUES.items():
+    for i, base in enumerate((picked("mixed", 40), whole("mixed", 41), plain("mixed"))):
+        base = {**base, "attributes": {**base.get("attributes", {}), **({"resolution": EXTRA["resolution"]} if name == "resolution" else {})}}
+        objects = with_active(name, base)
+        if i == 0:
+            other = picked("loops", 42, name="Other")
+            objects.append({**other, "attributes": {**other["attributes"], "number": EXTRA["number"]}} if name == "number" else other)
+        check("attribute_set", [objects], [props])
+merged = {}
+for c in CHECKS:
+    key = json.dumps({k: v for k, v in c.items() if k != "cases"})
+    merged.setdefault(key, {**c, "cases": []})["cases"] += c["cases"]
+CHECKS = list(merged.values())
 
 with open(os.path.join(HERE, "shapes.json"), "w") as f:
     f.write("{\n" + ",\n".join('"%s": %s' % (k, json.dumps(v)) for k, v in SHAPES.items()) + "\n}\n")

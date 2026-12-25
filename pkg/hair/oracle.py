@@ -4,6 +4,7 @@
 A case has: objects, a list of
     {"name", "shape": a name in the file shapes, "attributes": {name: [domain, type, values]}, "data": {property: value},
      "active_attribute": name, "matrix": [16 numbers, row by row]}
+meshes, a list of {"name", "verts", "faces", "uv": [a pair for each corner], "matrix"}; "surface" of an object names one.
 mode (EDIT, SCULPT_CURVES or OBJECT), feature, props, and times. The first object is active, all are selected.
 With forget_unused, handles count as zero on curves that are not Bezier curves, and weights on those that are not NURBS
 curves; without a curve of that type they are left out. They mean nothing there, and after a change of type Blender has whatever was in memory.
@@ -47,14 +48,27 @@ def add(spec, shapes):
         set_attribute(cu, name, a)
     for key, value in spec.get("data", {}).items():
         setattr(cu, key, value)
+    if "surface" in spec:
+        cu.surface = bpy.data.objects[spec["surface"]]
     if "active_attribute" in spec:
         cu.attributes.active = cu.attributes[spec["active_attribute"]]
-    ob = bpy.data.objects.new(spec["name"], cu)
+    return show(spec, cu)
+
+
+def show(spec, data):
+    ob = bpy.data.objects.new(spec["name"], data)
     bpy.context.collection.objects.link(ob)
-    m = spec.get("matrix")
-    if m:
-        ob.matrix_world = [m[i:i + 4] for i in range(0, 16, 4)]
+    if "matrix" in spec:
+        ob.matrix_world = drivers.matrix(spec["matrix"])
     return ob
+
+
+def add_mesh(spec):
+    me = bpy.data.meshes.new(spec["name"])
+    me.from_pydata(spec["verts"], [], spec["faces"])
+    if "uv" in spec:
+        me.uv_layers.new(name="UVMap").uv.foreach_set("vector", numpy.array(spec["uv"], numpy.float32).ravel())
+    return show(spec, me)
 
 
 def state(ob, w, forget=False):
@@ -81,6 +95,7 @@ def everything(w, forget=False):
     out = {"scene": items.text(["%s %s %s" % (o.name, o.data.name, o.data.selection_domain) for o in obs])}
     for ob in obs:
         out[ob.name + " curves"] = state(ob, w, forget)
+        out[ob.name + " place"] = items.values([*ob.location, *ob.rotation_euler, *ob.scale], w, 3)
     return out
 
 
@@ -95,13 +110,15 @@ def run(case, w):
     with open(case["shapes"]) as f:
         shapes = json.load(f)
     bpy.ops.object.select_all(action="DESELECT")
+    for spec in case.get("meshes", ()):
+        add_mesh(spec)
     obs = [add(spec, shapes) for spec in case["objects"]]
-    bpy.context.view_layer.objects.active = obs[0]
+    bpy.context.view_layer.objects.active = obs[0] if obs else None
     for ob in obs:
         ob.select_set(True)
     with drivers.window_override():
         mode = case.get("mode", "EDIT")
-        if mode != "OBJECT":
+        if mode != "OBJECT" and obs:
             bpy.ops.object.mode_set(mode=mode)
         before = everything(Plain())
         module, op = case["feature"][3:].split(".")
