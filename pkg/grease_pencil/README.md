@@ -14,6 +14,7 @@ Drawings in space, ported from Blender 5.3.1. The data is `core.GreasePencilData
 | `camera.blood` | what the camera sees |
 | `tree.blood`, `merge.blood` | adding, moving, removing and merging layers, groups and frames |
 | `selection.blood` | which drawings, strokes and points can be edited, and which are selected |
+| `regroup.blood` | taking strokes apart and putting them together: cut, split, copy, remove, reverse |
 | `edit/` | the operators |
 
 ## How strokes look
@@ -30,7 +31,7 @@ Not there yet: textures on strokes and fills, gradients of more than one colour,
 
 ## Operators
 
-They work on the active object at the current frame, and say what to do when they cannot. Two things that look wrong are Blender's own: merging puts groups below the layers beside them and leaves a drawing that stands alone where its own layer had it, and "Duplicate Layer to New Object" turns the layers that were there white when only the copied one has a tint.
+They work on the active object at the current frame, or on all selected frames when the scene edits several at once, and say what to do when they cannot. In segment mode they select single points for now: finding where strokes cross on the screen is not ported yet. Two things that look wrong are Blender's own: merging puts groups below the layers beside them and leaves a drawing that stands alone where its own layer had it, and "Duplicate Layer to New Object" turns the layers that were there white when only the copied one has a tint.
 
 ## Checks
 
