@@ -165,7 +165,7 @@ def console(case, w):
 
 
 def key_of(case):
-    return json.dumps({k: case[k] for k in sorted(case) if k in ("feature", "texts", "clipboard", "props", "space", "times", "steps", "select", "tree", "start", "click")}, sort_keys=True, ensure_ascii=False)
+    return json.dumps({k: case[k] for k in sorted(case) if k in ("feature", "texts", "clipboard", "props", "space", "times", "steps", "select", "tree", "start", "click", "type")}, sort_keys=True, ensure_ascii=False)
 
 
 def recorded(case, w):
