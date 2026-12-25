@@ -26,7 +26,7 @@ A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one
 "eye": {"camera": {"lens": 35}},
 "rig": {"bones": [{"name": "b", "head": [0, 0, 0], "tail": [0, 0, 1], "roll": 0, "parent": "a", "connected": true, "props": {}, "pose": {"location": [1, 0, 0]}}]}},
 "skin": {"geometry": .., "data": {..}, "modifiers": [{"type": "CAST", "props": {"factor": 1}}]}}, "collections": {"c": {"objects": ["a"], "children": [], "props": {}}},
-"images": {"i": {"file": "./a.png"}, "g": {"props": {"generated_type": "UV_GRID"}}}, "props": {"render.resolution_x": 640}}. A collection comes after those inside it.
+"images": {"i": {"file": "./a.png"}, "g": {"props": {"generated_type": "UV_GRID"}}}, "sounds": {"s": {"file": "./a.wav"}}, "props": {"render.resolution_x": 640}}. A collection comes after those inside it.
 
 `tool`: the group runs as a node tool instead, see there.
 
@@ -130,6 +130,10 @@ def make_scene(case):
 
     for name, w in (spec.get("images") or {}).items():
         made = bpy.data.images.load(w["file"]) if "file" in w else bpy.data.images.new(name, 4, 4, alpha=True)
+        made.name = name
+        put(made, w.get("props") or {})
+    for name, w in (spec.get("sounds") or {}).items():
+        made = bpy.data.sounds.load(w["file"])
         made.name = name
         put(made, w.get("props") or {})
     for name, w in (spec.get("objects") or {}).items():
