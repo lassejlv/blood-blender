@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the Delaunay solver of source/blender/editors/sculpt_paint/grease_pencil/fill.cc, and the fill operator of draw_ops.cc.
+
+namespace grease_pencil
+
+/// Which layers have strokes that a fill stops at.
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum FillLayers {
+    /// Visible layers
+    @std.Default(default)
+    Visible,
+    /// Only active layer
+    Active,
+    /// Layer above active
+    @core.Rna(name: "Layer Above")
+    Above,
+    /// Layer below active
+    @core.Rna(name: "Layer Below")
+    Below,
+    /// All layers above active
+    AllAbove,
+    /// All layers below active
+    AllBelow,
+}
+
+/// `get_fill_boundary_layers`: on the other layers only fill guides count.
+priv fn FillLayers.stops(l: FillLayers, gp: core.GreasePencilData, i: u64, active: u64) -> bool {
+    match l { .Visible => is_visible(gp, gp.layers[i]), .Active => i == active, .Above => i == active + 1, .Below => i + 1 == active, .AllAbove => i > active, .AllBelow => i < active }
+}
+
+const NOWHERE: u32 = std.u32.MAX
+
+/// The lines that a fill stops at, on the picture. `get_input_from_drawings`
+priv struct Lines { points: Vec<exact.V2> = [], edges: Vec<[u32; 2]> = [] }
+
+priv fn Lines.add(mut l: Lines, c: core.Curves, m: math.Mat4, sight: Sight, looks: [core.GreasePencilMaterial], guides_only: bool, threshold: Option<f32>) {
+    if c.positions.is_empty() { return }
+    let shape = geonodes.shape_of(c)
+    let e = shape.evaluate()
+    let positions = shape.evaluated_positions(e)
+    let opacity = shape.interpolate(e, values(c, "opacity", .Point, 1.0f32), 0.0f32)
+    let (cyclic, guide, hidden) = (flags_on(c, "cyclic", .Curve, false), flags_on(c, ".is_fill_guide", .Curve, false), flags_on(c, "hide_stroke", .Curve, false))
+    let (slots, fills) = (curve_ints(c, "material_index", 0), curve_ints(c, "fill_id", 0))
+    let fill_opacity: Vec<f32> = values(c, "fill_opacity", .Curve, 1.0f32)
+    // Edges join points of their own drawing, whose numbers start here.
+    for i in 0..cyclic.len() {
+        if size_of(c, i) < 2 || guides_only && !guide[i] { continue }
+        let slot = std.num.max(slots[i], 0).to_u64()
+        let look = if slot < looks.len() { looks[slot] } else { core.GreasePencilMaterial {} }
+        if look.hide { continue }
+        let (a, b) = (e.offsets[i].to_u64(), e.offsets[i + 1].to_u64())
+        if b - a < 2 { continue }
+        let is_fill = fills[i] != 0
+        if is_fill && hidden[i] && threshold is .Some(t) && look.fill_color.w * fill_opacity[i] < t { continue }
+        let n = b - a
+        let on = Vec.filled(n, true)
+        let first = l.points.len().to_u32()
+        for k in 0..n {
+            if !is_fill && threshold is .Some(t) && look.color.w * opacity[a + k] < t { on[k] = false; continue }
+            let p = on_picture_at(m.transform_point3(positions[a + k]), sight)
+            l.points.push(exact.V2 { x: p.x.to_f64(), y: p.y.to_f64() })
+        }
+        let at = first
+        for k in 0..if cyclic[i] || is_fill { n } else { n - 1 } {
+            if !on[k] { continue }
+            let next = (k + 1) % n
+            if on[next] { let to = if next == k + 1 { at + 1 } else { first }; l.edges.push([std.num.min(at, to), std.num.max(at, to)]) }
+            at += 1
+        }
+    }
+}
+
+priv fn on_picture_at(p: math.Vec3, s: Sight) -> math.Vec2 {
+    let q = s.both.mul_vec4(p.extend(1.0))
+    let w = q.w.abs()
+    let k = if w != 0.0 { 1.0 / w } else { 0.0 }
+    math.Vec2 { x: s.width / 2.0 * (1.0 + q.x * k), y: s.height / 2.0 * (1.0 + q.y * k) }
+}
+
+/// The triangles between the lines, and how far each is filled from where.
+priv struct Region {
+    net: exact.cdt.Triangulation
+    at: Vec<exact.V2>
+    /// The triangle across each side.
+    across: Vec<[u32; 3]>
+    side: Vec<[u32; 3]>
+    line: Vec<bool>
+    long: Vec<f32>
+    /// The longest side that leads to another triangle.
+    most: Vec<f32>
+    from: Vec<i32>
+    weight: Vec<f32>
+}
+
+/// `add_weights_for_tri`: a triangle is as open to a place as the shortest side on the best way there.
+priv fn Region.spread(mut r: Region, start: u32, name: i32) {
+    r.from[start.to_u64()] = name
+    r.weight[start.to_u64()] = r.most[start.to_u64()]
+    let todo: Vec<u32> = [start]
+    let next = 0u64
+    while next < todo.len() {
+        let t = todo[next].to_u64()
+        next += 1
+        for j in 0..3u64 {
+            let (to, e) = (r.across[t][j], r.side[t][j].to_u64())
+            if to == NOWHERE || r.line[e] { continue }
+            let w = std.num.min(r.long[e], r.weight[t])
+            let had = r.weight[to.to_u64()]
+            if w > had || w == had && r.from[to.to_u64()] != name { todo.push(to); r.from[to.to_u64()] = name; r.weight[to.to_u64()] = w }
+        }
+    }
+}
+
+priv fn region_of(l: Lines) -> Region {
+    let points = l.points.clone()
+    let (lo, hi) = (points[0], points[0])
+    for p in points { lo = exact.V2 { x: std.num.min(lo.x, p.x), y: std.num.min(lo.y, p.y) }; hi = exact.V2 { x: std.num.max(hi.x, p.x), y: std.num.max(hi.y, p.y) } }
+    // A frame so far out that its triangles have longer sides than any inside.
+    let pad = std.num.max(hi.x - lo.x, hi.y - lo.y) * 1.1f32.to_f64()
+    let (x0, y0, x1, y1) = (lo.x - pad, lo.y - pad, hi.x + pad, hi.y + pad)
+    for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] { points.push(exact.V2 { x, y }) }
+    let store = exact.cdt.Doubles { p: points }
+    let net = exact.cdt.Net.new()
+    let t = exact.cdt.delaunay(mut net, mut store, exact.cdt.Constraints { edges: l.edges, face_offsets: [], face_verts: [] }, .Full, exact.cdt.Needs { verts: true, edges: true })
+    let at = [store.p[i.to_u64()] for i in t.points]
+    let count = t.faces.offsets.len() - 1
+    let sides: Vec<[u32; 3]> = []
+    let owners: Vec<[u32; 2]> = Vec.filled(t.edges.len(), [NOWHERE, NOWHERE])
+    for f in 0..count {
+        let k = t.faces.offsets[f].to_u64()
+        let s: [u32; 3] = [t.face_edges[k], t.face_edges[k + 1], t.face_edges[k + 2]]
+        for e in s { if owners[e.to_u64()][0] == NOWHERE { owners[e.to_u64()][0] = f.to_u32() } else { owners[e.to_u64()][1] = f.to_u32() } }
+        sides.push(s)
+    }
+    let across: Vec<[u32; 3]> = []
+    for f in 0..count {
+        let row: [u32; 3] = [NOWHERE, NOWHERE, NOWHERE]
+        for j in 0..3u64 { let o = owners[sides[f][j].to_u64()]; row[j] = if o[0] != f.to_u32() { o[0] } else { o[1] } }
+        across.push(row)
+    }
+    let long: Vec<f32> = []
+    for e in t.edges { let (a, b) = (at[e[0].to_u64()], at[e[1].to_u64()]); long.push(std.f64.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).to_f32()) }
+    let line: Vec<bool> = []
+    for e in 0..t.edges.len() { line.push(t.edge_from.of(e).any({ i => i < t.face_edge_offset })) }
+    let most = Vec.filled(count, 0.0f32)
+    for f in 0..count { for j in 0..3u64 { if across[f][j] != NOWHERE && !line[sides[f][j].to_u64()] { most[f] = geom.fmax(most[f], long[sides[f][j].to_u64()]) } } }
+    Region { net: t, at, across, side: sides, line, long, most, from: Vec.filled(count, -1), weight: Vec.filled(count, 0.0) }
+}
+
+priv fn close_to(a: math.Vec2, b: math.Vec2) -> bool { (a.x - b.x).abs() <= 1.0e-4 * a.x.abs() && (a.y - b.y).abs() <= 1.0e-4 * a.y.abs() }
+
+/// The triangle that a place is in.
+priv fn Region.under(r: Region, p: math.Vec2) -> Option<u32> {
+    for f in 0..r.across.len() {
+        let v = r.net.faces.of(f)
+        let c = [narrow2(r.at[v[0].to_u64()]), narrow2(r.at[v[1].to_u64()]), narrow2(r.at[v[2].to_u64()])]
+        if close_to(c[0], c[1]) || close_to(c[1], c[2]) || close_to(c[2], c[0]) { continue }
+        if geom.isect_point_tri_v2(p, c[0], c[1], c[2]) != 0 { return .Some(f.to_u32()) }
+    }
+    .None
+}
+priv fn narrow2(p: exact.V2) -> math.Vec2 { math.Vec2 { x: p.x.to_f32(), y: p.y.to_f32() } }
+
+/// `is_tri_connected_to_boundary`: whether a triangle has a corner of the frame.
+priv fn Region.is_outer(r: Region, f: u32, frame: u32) -> bool { r.net.faces.of(f.to_u64()).any({ v => r.net.vert_from.of(v.to_u64()).any({ i => i >= frame }) }) }
+
+/// `get_next_max_tri_index`
+priv fn Region.widest(r: Region, open: [u32]) -> Option<u32> {
+    let (best, at): (f32, Option<u32>) = (0.0, .None)
+    for f in open { if best < r.weight[f.to_u64()] { best = r.weight[f.to_u64()]; at = .Some(f) } }
+    at
+}
+
+/// `delaunay_fill_strokes`: closed lines around what is filled from the places in `hints`. `None` when that is everything or nothing.
+priv fn filled_from(l: Lines, hints: [math.Vec2], invert: bool, gaps: Option<f32>) -> Option<Vec<Vec<math.Vec2>>> {
+    if l.points.is_empty() { return .None }
+    let r = region_of(l)
+    let frame = l.points.len().to_u32()
+    let count = r.across.len()
+    let starts: Vec<u32> = []
+    for p in hints { if r.under(p) is .Some(f) && !r.is_outer(f, frame) && !starts.contains(f) { starts.push(f) } }
+    let outer = 0u32
+    while outer.to_u64() + 1 < count && !r.is_outer(outer, frame) { outer += 1 }
+    if starts.is_empty() { if !invert { return .None }; starts.push(outer) }
+    let name: i32 = 0
+    if gaps is .Some(part) && part > 0.0 {
+        for f in starts { r.spread(f, 0) }
+        // The rest is split into regions that narrow passages keep apart.
+        let open: Vec<u32> = [f.to_u32() for f in 0..count if r.weight[f] < r.most[f] * part]
+        let at = r.widest(open)
+        name = 1
+        while at is .Some(f) {
+            r.spread(f, name)
+            // The next one is looked for before those that are full now are taken out, as in Blender.
+            at = r.widest(open)
+            name += 1
+            open.retain { g => !(r.weight[g.to_u64()] >= r.most[g.to_u64()] * part) }
+        }
+    } else { r.spread(outer, 0); name = 1 }
+    if !invert { for f in starts { r.spread(f, name) } }
+    let on = [if invert { x != 0 } else { x == name } for x in r.from]
+    let border = Vec.filled(r.long.len(), false)
+    for f in 0..count {
+        if !on[f] { continue }
+        for j in 0..3u64 {
+            let to = r.across[f][j]
+            if to == NOWHERE { if !invert { return .None }; continue }
+            if !on[to.to_u64()] { border[r.side[f][j].to_u64()] = true }
+        }
+    }
+    r.around(border)
+}
+
+/// `create_connected_edges_from_fill`: follows the border edges from one to the next.
+priv fn Region.around(r: Region, border: [bool]) -> Option<Vec<Vec<math.Vec2>>> {
+    let n = border.len()
+    // For the two ends of each edge, the end it is joined to: twice the edge, and 1 more for its second end.
+    let join = Vec.filled(n * 2, NOWHERE)
+    let waiting = Vec.filled(r.at.len(), NOWHERE)
+    for e in 0..n {
+        if !border[e] { continue }
+        for s in 0..2u64 {
+            let (v, end) = (r.net.edges[e][s].to_u64(), (e * 2 + s).to_u32())
+            if waiting[v] == NOWHERE { waiting[v] = end; continue }
+            join[end.to_u64()] = waiting[v]
+            join[waiting[v].to_u64()] = end
+            waiting[v] = NOWHERE
+        }
+    }
+    let done = [!b for b in border]
+    let out: Vec<Vec<math.Vec2>> = []
+    for first in 0..n {
+        if done[first] { continue }
+        let (line, e, back): (Vec<math.Vec2>, u64, u64) = ([], first, 0)
+        while !done[e] {
+            done[e] = true
+            line.push(narrow2(r.at[r.net.edges[e][back].to_u64()]))
+            let next = join[e * 2 + 1 - back]
+            if next == NOWHERE { break }
+            e = next.to_u64() / 2
+            back = next.to_u64() % 2
+        }
+        out.push(line)
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Fill with color the shape formed by strokes
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.fill", name: "Grease Pencil Fill")
+pub struct FillStrokes {
+    /// Find boundary of unfilled instead of filled regions
+    invert: bool = false,
+    /// Use precision movement for extension lines
+    precision: bool = false,
+    /// Where the pointer went, in pixels from the bottom left of the view. Every region it was in is filled
+    points: Vec<math.Vec2> = [],
+    /// The picture that is filled. Without it, the one that the camera of the scene takes
+    view: DrawView = DrawView {},
+    /// The brush and the plane. Without them, those of Blender's Fill brush
+    settings: DrawSettings = DrawSettings {},
+}
+
+impl ops.Operator for FillStrokes {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_painting(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        if p.points.is_empty() { fail .Failed("nothing to fill: give points at least one place inside of a shape") }
+        let s = if (p.settings == DrawSettings {}) { let own = draw_settings(c); if own.brush.type == .Fill { own } else { DrawSettings { brush: draw_brush("Fill") ?? DrawBrush {}, plane: own.plane } } } else { p.settings.clone() }
+        if s.brush.fill_solver == .Pixel { fail .Failed("filling by pixels is not ported yet: set fill_solver to DELAUNAY") }
+        let sight = p.view.sight(c)?
+        fill_strokes(mut c, s, sight, p.points, p.invert != s.brush.fill_inverted)?
+        .Finished
+    }
+}
+
+/// `grease_pencil_apply_fill`
+pub fn fill_strokes(mut c: ops.Context, s: DrawSettings, sight: Sight, points: [math.Vec2], invert: bool) fails { ops.Error } {
+    if missing(c.doc) is .Some(why) { fail .Failed(why) }
+    let (o, data, now) = (c.doc.active(), data_of(c), now(c))
+    let .Some(.Layer(active)) = active_place(pencil(c)) else { fail .Failed("no layer is active: run grease_pencil.layer_active, or add one with grease_pencil.layer_add") }
+    if is_locked(pencil(c), pencil(c).layers[active]) { fail .Failed("the active layer is locked") }
+    if active_slot(c.doc, o) < 0 { fail .Failed("the fill tool needs an active material") }
+    let slot = if s.brush.material != "" { own_slot(mut c.doc, o, s.brush.material) ?? active_slot(c.doc, o) } else { active_slot(c.doc, o) }
+    let t = c.doc.active_scene().tool_settings
+    let (auto, copy, back) = (t.use_keyframe_insert_auto, t.use_gpencil_draw_additive, t.use_gpencil_draw_onback)
+    let frames: Vec<i32> = [now]
+    if t.use_grease_pencil_multi_frame_editing { for l in pencil(c).layers { for f in l.frames { if f.select && !frames.contains(f.frame_number) { frames.push(f.frame_number) } } } }
+    let made: Vec<i32> = []
+    if auto {
+        let had = [x.frame_number for x in pencil(c).layers[active].frames]
+        let gp = c.doc.main.grease_pencils.edit(data)
+        for f in frames {
+            if had.contains(f) { continue }
+            if ensure_drawing(mut gp[0], active, f, true, copy) == .Some(true) { made.push(f) }
+        }
+    }
+    let count = pencil(c).materials.len()
+    let looks = [material_settings(c.doc, o, i) for i in 0..count]
+    let threshold: Option<f32> = if s.brush.show_transparent { .None } else { .Some(s.brush.fill_threshold) }
+    let place = placement(c.doc, sight, s.plane, layer_to_world(c.graph, o, pencil(c).layers[active]))
+    let react = responses(s.brush)
+    let any = false
+    for f in frames {
+        if !is_editable(pencil(c), pencil(c).layers[active]) { continue }
+        let .Some(target) = drawing_at(pencil(c), pencil(c).layers[active], f) else { continue }
+        let lines = Lines {}
+        for i in 0..pencil(c).layers.len() {
+            let gp = pencil(c)
+            if drawing_at(gp, gp.layers[i], f) is .Some(d) { lines.add(gp.drawings[d], layer_to_world(c.graph, o, gp.layers[i]), sight, looks, !s.brush.fill_layer_mode.stops(gp, i, active), threshold) }
+        }
+        let .Some(rows) = filled_from(lines, points, invert, if s.brush.fill_internal_gaps { .Some(s.brush.fill_gap_factor) } else { .None }) else { continue }
+        let new = core.Curves {}
+        for row in rows { for p in row { new.positions.push(place.place(p)) }; new.offsets.push(new.positions.len().to_u32()) }
+        let (n, total) = (rows.len(), new.positions.len())
+        let radius = [if s.brush.use_scene_size { s.brush.unprojected_size / 2.0 } else { place.radius(p, s.brush.size.to_f32() / 2.0) } * if s.brush.use_pressure_size { respond(react.size, react.line, 1.0) } else { 1.0 } for p in new.positions]
+        point_value(mut new, "radius", .Float(radius))
+        point_value(mut new, "opacity", .Float(Vec.filled(total, s.brush.strength * if s.brush.use_pressure_strength { respond(react.strength, react.line, 1.0) } else { 1.0 })))
+        curve_value(mut new, "curve_type", .Int8(Vec.filled(n, 1)))
+        curve_value(mut new, "material_index", .Int(Vec.filled(n, slot)))
+        curve_value(mut new, "cyclic", .Boolean(Vec.filled(n, true)))
+        curve_value(mut new, "hardness", .Float(Vec.filled(n, 1.0)))
+        curve_value(mut new, "fill_opacity", .Float(Vec.filled(n, 1.0)))
+        if s.brush.color_mode == .VertexColor {
+            let color = s.brush.color.extend(s.brush.vertex_color_factor)
+            curve_value(mut new, "fill_color", .FloatColor(Vec.filled(n, color)))
+            if s.brush.stroke_type != .Fill { point_value(mut new, "vertex_color", .FloatColor(Vec.filled(total, color))) }
+        }
+        curve_value(mut new, "fill_id", .Int(Vec.filled(n, 1)))
+        curve_value(mut new, "hide_stroke", .Boolean(Vec.filled(n, true)))
+        let gp = c.doc.main.grease_pencils.edit(data)
+        let had = gp[0].drawings[target].clone()
+        if s.brush.auto_remove_fill_guides {
+            had = without_curves(had, flags_on(had, ".is_fill_guide", .Curve, false))
+            had.attributes.retain { a => a.name != ".is_fill_guide" }
+        }
+        if named(had, "fill_opacity") is .None && had.offsets.len() > 1 { curve_value(mut had, "fill_opacity", .Float(Vec.filled(had.offsets.len() - 1, 1.0))) }
+        let old = had.offsets.len() - 1
+        let still = math.Mat4.IDENTITY
+        let out = if back { joined([new, had], [still, still]) } else { joined([had, new], [still, still]) }
+        put_textures(mut out, if back { 0 } else { old }, n, place.texture(points[points.len() - 1]))
+        gp[0].drawings[target] = out
+        any = true
+    }
+    if any { return }
+    let gp = c.doc.main.grease_pencils.edit(data)
+    for f in made { let _ = remove_frame(mut gp[0].layers[active], f) }
+    drop_unused_drawings(mut gp[0])
+    fail .Failed("no fill was made: there is no closed shape around these points")
+}
+
+/// `set_texture_matrices` for some curves in a row. The others keep what they have.
+priv fn put_textures(mut c: core.Curves, first: u64, count: u64, space: [math.Vec4; 2]) {
+    let n = c.offsets.len() - 1
+    let turn: Vec<f32> = values(c, "uv_rotation", .Curve, 0.0f32)
+    let shift: Vec<math.Vec2> = values(c, "uv_translation", .Curve, math.Vec2 { x: 0.0, y: 0.0 })
+    let scale: Vec<math.Vec2> = values(c, "uv_scale", .Curve, math.Vec2 { x: 1.0, y: 1.0 })
+    for i in first..std.num.min(first + count, n) {
+        let (a, b) = curve_range(c, i)
+        let (t, m, s) = texture_of(c.positions[a..b], space)
+        turn[i] = t
+        shift[i] = m
+        scale[i] = s
+    }
+    c.attributes.retain { a => a.name != "uv_rotation" && a.name != "uv_translation" && a.name != "uv_scale" }
+    curve_value(mut c, "uv_rotation", .Float(turn))
+    curve_value(mut c, "uv_translation", .Float2(shift))
+    curve_value(mut c, "uv_scale", .Float2(scale))
+}
