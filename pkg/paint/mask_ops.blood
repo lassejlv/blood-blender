@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/paint_utils.cc, editors/mesh/editface.cc and
+// blenkernel/intern/mesh.cc: selecting and hiding what the paint masks let through.
+namespace paint
+
+fn bools(m: core.Mesh, name: str, n: u64) -> Vec<bool> { if m.attribute<bool>(name) is .Some(v) { v.to_vec() } else { Vec.filled(n, false) } }
+
+/// Whether the active mesh is painted with the mask of its faces, or of its vertices.
+fn mask_poll(c: ops.Context, faces: bool) -> Option<str> {
+    if needs_mesh(c) is .Some(why) { return .Some(why) }
+    let o = c.doc.main.objects.at(c.doc.active())
+    if !(o.mode is .VertexPaint | .WeightPaint | .TexturePaint) { return .Some("Enter a paint mode first") }
+    let m = c.doc.main.meshes.at(o.data)
+    if faces && !m.use_paint_mask { return .Some("Turn on use_paint_mask of the mesh first") }
+    if !faces && (!m.use_paint_mask_vertex || o.mode == .TexturePaint) { return .Some("Turn on use_paint_mask_vertex of the mesh first") }
+    .None
+}
+fn active_mesh(c: ops.Context) -> core.Ptr { c.doc.main.objects.at(c.doc.active()).data }
+
+// --- Keeping the domains together --------------------------------------------------------------
+
+/// bke::mesh_select_face_flush
+fn flush_faces(mut m: core.Mesh) {
+    if m.attribute<bool>(".select_poly") is .None { m.remove_attribute(".select_vert"); m.remove_attribute(".select_edge"); return }
+    let on = bools(m, ".select_poly", m.faces_num())
+    let (verts, edges) = (Vec.filled(m.verts_num(), false), Vec.filled(m.edges_num(), false))
+    for f in 0..on.len() { if on[f] { for k in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() { verts[m.corner_verts[k].to_u64()] = true; edges[m.corner_edges[k].to_u64()] = true } } }
+    m.put(".select_vert", .Point, verts)
+    m.put(".select_edge", .Edge, edges)
+}
+
+/// bke::mesh_select_vert_flush
+fn flush_verts(mut m: core.Mesh) {
+    if m.attribute<bool>(".select_vert") is .None { m.remove_attribute(".select_edge"); m.remove_attribute(".select_poly"); return }
+    let on = bools(m, ".select_vert", m.verts_num())
+    let (hidden_edges, hidden) = (bools(m, ".hide_edge", m.edges_num()), bools(m, ".hide_poly", m.faces_num()))
+    let (edges, faces) = (bools(m, ".select_edge", m.edges_num()), bools(m, ".select_poly", m.faces_num()))
+    for e in 0..edges.len() { if !hidden_edges[e] { edges[e] = on[m.edges[e][0].to_u64()] && on[m.edges[e][1].to_u64()] } }
+    for f in 0..faces.len() { if !hidden[f] { faces[f] = true; for v in m.face_verts(f) { if !on[v.to_u64()] { faces[f] = false } } } }
+    m.put(".select_edge", .Edge, edges)
+    m.put(".select_poly", .Face, faces)
+}
+
+/// bke::mesh_hide_face_flush
+priv fn flush_hidden_faces(mut m: core.Mesh) {
+    if m.attribute<bool>(".hide_poly") is .None { m.remove_attribute(".hide_vert"); m.remove_attribute(".hide_edge"); return }
+    let on = bools(m, ".hide_poly", m.faces_num())
+    let (verts, edges) = (bools(m, ".hide_vert", m.verts_num()), bools(m, ".hide_edge", m.edges_num()))
+    for hide in [true, false] {
+        for f in 0..on.len() { if on[f] == hide { for k in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() { verts[m.corner_verts[k].to_u64()] = hide; edges[m.corner_edges[k].to_u64()] = hide } } }
+    }
+    m.put(".hide_vert", .Point, verts)
+    m.put(".hide_edge", .Edge, edges)
+}
+
+/// bke::mesh_hide_vert_flush
+priv fn flush_hidden_verts(mut m: core.Mesh) {
+    if m.attribute<bool>(".hide_vert") is .None { m.remove_attribute(".hide_edge"); m.remove_attribute(".hide_poly"); return }
+    let on = bools(m, ".hide_vert", m.verts_num())
+    let edges = [on[e[0].to_u64()] || on[e[1].to_u64()] for e in m.edges]
+    let faces: Vec<bool> = []
+    for f in 0..m.faces_num() { faces.push(false); for v in m.face_verts(f) { if on[v.to_u64()] { faces[f] = true } } }
+    m.put(".hide_edge", .Edge, edges)
+    m.put(".hide_poly", .Face, faces)
+}
+
+// --- What the operators do ----------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum MaskAction {
+    /// Toggle selection for all elements
+    @std.Default(default) Toggle,
+    Select, Deselect, Invert,
+}
+
+/// paintface_deselect_all_visible and paintvert_deselect_all_visible. Whether anything changed.
+fn select_all(mut on: [bool], hidden: [bool], action: MaskAction) -> bool {
+    let how = action
+    if how == .Toggle { how = .Select; for i in 0..on.len() { if on[i] && !hidden[i] { how = .Deselect; break } } }
+    let changed = false
+    for i in 0..on.len() {
+        if hidden[i] { continue }
+        let new = match how { .Select => true, .Deselect => false, _ => !on[i] }
+        if new != on[i] { changed = true }
+        on[i] = new
+    }
+    changed
+}
+
+priv fn root(mut parent: Vec<u64>, i: u64) -> u64 {
+    let x = i
+    while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x] }
+    x
+}
+priv fn join(mut parent: Vec<u64>, a: u64, b: u64) {
+    let (x, y) = (root(mut parent, a), root(mut parent, b))
+    if x != y { parent[x] = y }
+}
+
+/// paintface_select_linked_faces: islands of faces that share an edge which is not a seam.
+fn select_linked_faces(mut m: core.Mesh, from: [u64], on: bool) {
+    let parent: Vec<u64> = [i for i in 0..m.edges_num()]
+    let (seams, hidden) = (bools(m, "uv_seam", m.edges_num()), bools(m, ".hide_poly", m.faces_num()))
+    for f in 0..hidden.len() {
+        if hidden[f] { continue }
+        let first: Option<u64> = .None
+        for k in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() {
+            let e = m.corner_edges[k].to_u64()
+            if seams[e] { continue }
+            if first is .Some(a) { join(mut parent, a, e) } else { first = .Some(e) }
+        }
+    }
+    let roots: Set<u64> = Set.new()
+    for f in from { for k in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() { let e = m.corner_edges[k].to_u64(); if !seams[e] { roots.insert(root(mut parent, e)) } } }
+    let faces = bools(m, ".select_poly", m.faces_num())
+    for f in 0..faces.len() {
+        for k in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() { if roots.contains(root(mut parent, m.corner_edges[k].to_u64())) { faces[f] = on; break } }
+    }
+    m.put(".select_poly", .Face, faces)
+}
+
+/// paintvert_select_linked_vertices
+fn select_linked_verts(mut m: core.Mesh, from: [u64], on: bool) {
+    let parent: Vec<u64> = [i for i in 0..m.verts_num()]
+    for e in m.edges { join(mut parent, e[0].to_u64(), e[1].to_u64()) }
+    let roots: Set<u64> = Set.new()
+    for v in from { roots.insert(root(mut parent, v)) }
+    let verts = bools(m, ".select_vert", m.verts_num())
+    for v in 0..verts.len() { if roots.contains(root(mut parent, v)) { verts[v] = on } }
+    m.put(".select_vert", .Point, verts)
+    flush_verts(mut m)
+}
+
+/// The faces at each edge.
+fn faces_of_edges(m: core.Mesh) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = [[] for _ in 0..m.edges_num()]
+    for f in 0..m.faces_num() { for k in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() { out[m.corner_edges[k].to_u64()].push(f.to_u32()) } }
+    out
+}
+
+/// paintvert_select_more, and with `on` false paintvert_select_less.
+priv fn step_verts(mut m: core.Mesh, on: bool, face_step: bool) {
+    let old = bools(m, ".select_vert", m.verts_num())
+    let new = old.clone()
+    let (hidden_edges, hidden) = (bools(m, ".hide_edge", m.edges_num()), bools(m, ".hide_poly", m.faces_num()))
+    let near = if face_step { faces_of_edges(m) } else { [] }
+    for e in 0..m.edges_num() {
+        let (a, b) = (old[m.edges[e][0].to_u64()], old[m.edges[e][1].to_u64()])
+        if if on { !a && !b || hidden_edges[e] } else { a && b && !hidden_edges[e] } { continue }
+        for v in m.edges[e] { new[v.to_u64()] = on }
+        if !face_step { continue }
+        for f in near[e] { if !hidden[f.to_u64()] { for v in m.face_verts(f.to_u64()) { new[v.to_u64()] = on } } }
+    }
+    m.put(".select_vert", .Point, new)
+}
+
+/// paintface_select_more, and with `on` false paintface_select_less.
+priv fn step_faces(mut m: core.Mesh, on: bool, face_step: bool) {
+    let faces = bools(m, ".select_poly", m.faces_num())
+    let hidden = bools(m, ".hide_poly", m.faces_num())
+    let edge: Vec<bool> = if on { bools(m, ".select_vert", m.verts_num()) } else { Vec.filled(m.verts_num(), false) }
+    if !on { for f in 0..faces.len() { if !faces[f] { for v in m.face_verts(f) { edge[v.to_u64()] = true } } } }
+    for f in 0..faces.len() {
+        if faces[f] == on || hidden[f] { continue }
+        for k in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() {
+            let e = m.edges[m.corner_edges[k].to_u64()]
+            let (a, b) = (edge[e[0].to_u64()], edge[e[1].to_u64()])
+            if if face_step { a || b } else { a && b } { faces[f] = on; break }
+        }
+    }
+    m.put(".select_poly", .Face, faces)
+}
+
+// --- Operators ----------------------------------------------------------------------------------
+
+/// Change selection for all faces
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.face_select_all", name: "(De)select All")
+pub struct FaceSelectAll {
+    /// Selection action to execute
+    action: MaskAction = .Toggle,
+}
+impl ops.Operator for FaceSelectAll {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, true) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let m = c.doc.main.meshes.edit(active_mesh(c))
+        let on = bools(m[0], ".select_poly", m[0].faces_num())
+        if !select_all(mut on, bools(m[0], ".hide_poly", m[0].faces_num()), p.action) { return .Cancelled }
+        m[0].put(".select_poly", .Face, on)
+        flush_faces(mut m[0])
+        .Finished
+    }
+}
+
+/// Change selection for all vertices
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.vert_select_all", name: "(De)select All")
+pub struct VertSelectAll {
+    /// Selection action to execute
+    action: MaskAction = .Toggle,
+}
+impl ops.Operator for VertSelectAll {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, false) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let m = c.doc.main.meshes.edit(active_mesh(c))
+        let on = bools(m[0], ".select_vert", m[0].verts_num())
+        if select_all(mut on, bools(m[0], ".hide_vert", m[0].verts_num()), p.action) {
+            m[0].put(".select_vert", .Point, on)
+            if p.action != .Select { m[0].select_history = [] }
+            flush_verts(mut m[0])
+        }
+        .Finished
+    }
+}
+
+/// Select linked faces
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.face_select_linked", name: "Select Linked")
+pub struct FaceSelectLinked {}
+impl ops.Operator for FaceSelectLinked {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, true) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let m = c.doc.main.meshes.edit(active_mesh(c))
+        let on = bools(m[0], ".select_poly", m[0].faces_num())
+        let from: Vec<u64> = []
+        for i in 0..on.len() { if on[i] { from.push(i) } }
+        select_linked_faces(mut m[0], from, true)
+        flush_faces(mut m[0])
+        .Finished
+    }
+}
+
+/// Select linked vertices
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.vert_select_linked", name: "Select Linked Vertices")
+pub struct VertSelectLinked {}
+impl ops.Operator for VertSelectLinked {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, false) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let m = c.doc.main.meshes.edit(active_mesh(c))
+        let on = bools(m[0], ".select_vert", m[0].verts_num())
+        let from: Vec<u64> = []
+        for i in 0..on.len() { if on[i] { from.push(i) } }
+        select_linked_verts(mut m[0], from, true)
+        .Finished
+    }
+}
+
+/// Select Faces connected to existing selection
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.face_select_more", name: "Select More")
+pub struct FaceSelectMore {
+    /// Also select faces that only touch on a corner
+    face_step: bool = true,
+}
+impl ops.Operator for FaceSelectMore {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, true) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { let m = c.doc.main.meshes.edit(active_mesh(c)); step_faces(mut m[0], true, p.face_step); flush_faces(mut m[0]); .Finished }
+}
+
+/// Deselect Faces connected to existing selection
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.face_select_less", name: "Select Less")
+pub struct FaceSelectLess {
+    /// Also deselect faces that only touch on a corner
+    face_step: bool = true,
+}
+impl ops.Operator for FaceSelectLess {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, true) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { let m = c.doc.main.meshes.edit(active_mesh(c)); step_faces(mut m[0], false, p.face_step); flush_faces(mut m[0]); .Finished }
+}
+
+/// Select Vertices connected to existing selection
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.vert_select_more", name: "Select More")
+pub struct VertSelectMore {
+    /// Also select faces that only touch on a corner
+    face_step: bool = true,
+}
+impl ops.Operator for VertSelectMore {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, false) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { let m = c.doc.main.meshes.edit(active_mesh(c)); step_verts(mut m[0], true, p.face_step); flush_verts(mut m[0]); .Finished }
+}
+
+/// Deselect Vertices connected to existing selection
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.vert_select_less", name: "Select Less")
+pub struct VertSelectLess {
+    /// Also deselect faces that only touch on a corner
+    face_step: bool = true,
+}
+impl ops.Operator for VertSelectLess {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, false) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { let m = c.doc.main.meshes.edit(active_mesh(c)); step_verts(mut m[0], false, p.face_step); flush_verts(mut m[0]); .Finished }
+}
+
+/// Select vertices without a group
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.vert_select_ungrouped", name: "Select Ungrouped")
+pub struct VertSelectUngrouped {
+    /// Extend the selection
+    extend: bool = false,
+}
+impl ops.Operator for VertSelectUngrouped {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, false) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let m = c.doc.main.meshes.edit(active_mesh(c))
+        if m[0].vertex_groups.is_empty() || m[0].weight_offsets.is_empty() { fail .Failed("No weights/vertex groups on object") }
+        let on = bools(m[0], ".select_vert", m[0].verts_num())
+        let hidden = bools(m[0], ".hide_vert", m[0].verts_num())
+        if !p.extend { let _ = select_all(mut on, hidden, .Deselect) }
+        for v in 0..on.len() { if !hidden[v] && m[0].weight_offsets[v] == m[0].weight_offsets[v + 1] { on[v] = true } }
+        m[0].put(".select_vert", .Point, on)
+        flush_verts(mut m[0])
+        .Finished
+    }
+}
+
+/// Hide selected faces
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.face_select_hide", name: "Face Select Hide")
+pub struct FaceSelectHide {
+    /// Hide unselected rather than selected objects
+    unselected: bool = false,
+}
+impl ops.Operator for FaceSelectHide {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, true) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let m = c.doc.main.meshes.edit(active_mesh(c))
+        let (on, hidden) = (bools(m[0], ".select_poly", m[0].faces_num()), bools(m[0], ".hide_poly", m[0].faces_num()))
+        for i in 0..on.len() { if on[i] != p.unselected { hidden[i] = true }; if hidden[i] { on[i] = false } }
+        m[0].put(".hide_poly", .Face, hidden)
+        m[0].put(".select_poly", .Face, on)
+        flush_hidden_faces(mut m[0])
+        flush_faces(mut m[0])
+        .Finished
+    }
+}
+
+/// Hide selected vertices
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.vert_select_hide", name: "Vertex Select Hide")
+pub struct VertSelectHide {
+    /// Hide unselected rather than selected vertices
+    unselected: bool = false,
+}
+impl ops.Operator for VertSelectHide {
+    fn op_poll(c: ops.Context) -> Option<str> { mask_poll(c, false) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let m = c.doc.main.meshes.edit(active_mesh(c))
+        let (on, hidden) = (bools(m[0], ".select_vert", m[0].verts_num()), bools(m[0], ".hide_vert", m[0].verts_num()))
+        for i in 0..on.len() { if on[i] != p.unselected { hidden[i] = true }; if hidden[i] { on[i] = false } }
+        m[0].put(".hide_vert", .Point, hidden)
+        m[0].put(".select_vert", .Point, on)
+        flush_hidden_verts(mut m[0])
+        flush_verts(mut m[0])
+        .Finished
+    }
+}
+
+/// Reveal hidden faces and vertices
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.face_vert_reveal", name: "Reveal Faces/Vertices")
+pub struct FaceVertReveal {
+    /// Specifies whether the newly revealed geometry should be selected
+    select: bool = true,
+}
+impl ops.Operator for FaceVertReveal {
+    fn op_poll(c: ops.Context) -> Option<str> {
+        if needs_mesh(c) is .Some(why) { return .Some(why) }
+        if !(c.doc.main.objects.at(c.doc.active()).mode is .VertexPaint | .WeightPaint | .TexturePaint) { return .Some("Enter a paint mode first") }
+        .None
+    }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let m = c.doc.main.meshes.edit(active_mesh(c))
+        if m[0].use_paint_mask_vertex {
+            let (on, hidden) = (bools(m[0], ".select_vert", m[0].verts_num()), bools(m[0], ".hide_vert", m[0].verts_num()))
+            for i in 0..on.len() { if hidden[i] { on[i] = p.select } }
+            m[0].put(".select_vert", .Point, on)
+            m[0].remove_attribute(".hide_vert")
+            flush_hidden_verts(mut m[0])
+            flush_verts(mut m[0])
+            return .Finished
+        }
+        if p.select {
+            let (on, hidden) = (bools(m[0], ".select_poly", m[0].faces_num()), bools(m[0], ".hide_poly", m[0].faces_num()))
+            for i in 0..on.len() { if hidden[i] { on[i] = true } }
+            m[0].put(".select_poly", .Face, on)
+        }
+        m[0].remove_attribute(".hide_poly")
+        flush_hidden_faces(mut m[0])
+        flush_faces(mut m[0])
+        .Finished
+    }
+}

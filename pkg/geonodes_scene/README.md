@@ -11,6 +11,8 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 | `nodes/files.blood` | `node_geo_import_{text,csv,ply,stl,obj,spz}.cc`, `csv_reader.cc`, `csv_parse.cc`; the other readers are in `pkg/formats` |
 | `nodes/realize.blood` | `realize_instances.cc`; the joining itself is `geonodes.join_geometries` |
 | `nodes/images.blood` | `node_geo_image_{info,texture}.cc`, `image.cc`, `image_gen.cc`, `readimage.cc`; the files are read by `pkg/pixels` and `image` |
+| `nodes/sound.blood` | `node_geo_sample_sound_frequencies.cc`, `bSoundFrequencySampler` of `sound.cc`; reads WAV files only |
+| `xpbd/*.blood` | `node_geo_xpbd_solver.cc` in `solver.blood`, with `geometry/xpbd`: the constraints in `constraints.blood`, collisions and friction in `contacts.blood` |
 | `spz.blood` | `io/spz/intern/*.cc` |
 | `nodes/bones.blood` | `node_geo_bone_info.cc` |
 | `nodes/scene.blood`, `nodes/camera.blood`, `names.blood` | `node_geo_{object_info,collection_info,collection_children,self_object,input_*,camera_info}.cc`, `camera.cc`, `BLI_strcasecmp_natural` |
@@ -27,6 +29,10 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 Evaluation never opens a file. `load_files` reads what the import nodes of a document name into `core.Doc.files`, and has to run before the evaluation. It does not see a path that a tree works out. A face of an OBJ file that repeats a vertex is cut into the same faces as in Blender, but they can start at another corner.
 
 Realize Instances leaves the strokes of Grease Pencils where they are, because layers in `pkg/core` have no transform. Volumes and gizmos are not there to be realized.
+
+## XPBD Solver
+
+A world is a bundle. The geometries in it are moved, and bundles with a type such as `Blender.Constraint.PinPosition` say how. Their numbers for each point are attributes of the geometry, named `sim:prop:PATH:NAME`. With an odd number of substeps and edge constraints, Blender throws away the places of every second substep; the port does the same. Everything runs on one thread.
 
 ## Bakes
 

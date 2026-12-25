@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Pictures on the GPU, with their mipmaps, and the values that meshes carry at their corners. From
+/// source/blender/blenkernel/intern/image_gpu.cc and draw/intern/draw_cache_extract_mesh.
+namespace eevee
+
+/// Images a material can have, and named layers of a mesh.
+const MAX_IMAGES: u64 = 7
+const MAX_LAYERS_USED: u64 = 4
+/// Where surface.wgsl has them. The samplers take 9 to 13, since Metal has only 16.
+const IMAGE_SLOTS: [u32; 7] = [14, 15, 17, 18, 19, 20, 21]
+
+@derive(Copy, Eq, Show)
+pub enum Alpha { Straight, Premultiplied, Packed, Ignore }
+
+/// An image as Blender holds it: four numbers a pixel, bottom row first, either bytes or floats.
+pub struct Picture {
+    /// What an image node calls it.
+    name: str
+    revision: u64 = 0
+    width: u32
+    height: u32
+    bytes: Vec<u8> = []
+    floats: Vec<f32> = []
+    /// Bytes in sRGB. Others are taken as they are.
+    srgb: bool = true
+    /// The colour space is Non-Color.
+    data: bool = false
+    alpha: Alpha = .Straight
+}
+
+struct GpuImage { name: str, revision: u64, texture: u64, used: bool }
+
+/// A 16-bit float's bits.
+fn half(x: f32) -> u16 {
+    let bits = std.f32.to_bits(x)
+    let sign = bits >> 16 & 0x8000
+    let size = bits & 0x7FFFFFFF
+    if size > 0x7F800000 { return 0x7E00 }
+    if size >= 0x477FF000 { return (sign | 0x7BFF).to_u16() }
+    if size < 0x33000000 { return sign.to_u16() }
+    if size < 0x38800000 {
+        let shift = 126 - (size >> 23)
+        let m = size & 0x7FFFFF | 0x800000
+        return (sign | (m + (1u32 << (shift - 1))) >> shift).to_u16()
+    }
+    (sign | (size - 0x38000000 + 0x1000) >> 13).to_u16()
+}
+
+priv fn mips_of(w: u32, h: u32) -> u32 {
+    let n: u32 = 1
+    while std.num.max(w, h) >> n > 0 { n += 1 }
+    n
+}
+
+/// Sends the pictures that changed and lets go of those that are gone. Not inside a frame.
+fn Renderer.sync_images(mut r: Renderer, images: [Picture]) needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    let g = r.gpu
+    for x in mut r.images { x.used = false }
+    for im in images {
+        let there = r.images.find_index({ x => x.name == im.name })
+        if there is .Some(i) {
+            if r.images[i].revision == im.revision { r.images[i].used = true; continue }
+        }
+        let n = im.width.to_u64() * im.height.to_u64() * 4
+        let whole = n > 0 && (im.bytes.len() == n || im.floats.len() == n)
+        if !whole || im.width > 8192 || im.height > 8192 {
+            let why = "image ${im.name}"
+            if !r.missing.contains(why) { r.missing.push(why) }
+            continue
+        }
+        let format = if im.bytes.is_empty() { viewport.gpu.RGBA16F } else if im.srgb { viewport.gpu.RGBA8_SRGB } else { viewport.gpu.RGBA8 }
+        let mips = mips_of(im.width, im.height)
+        let texture = viewport.gpu.Driver.texture_make(g, viewport.gpu.KIND_2D, im.width, im.height, 1, mips, format, viewport.gpu.TEX_TARGET | viewport.gpu.TEX_SAMPLED | viewport.gpu.TEX_COPY)
+        if im.bytes.is_empty() {
+            let halves: Vec<u16> = Vec.with_capacity(n)
+            for x in im.floats { halves.push(half(x)) }
+            let _ = viewport.gpu.Driver.texture_write_mip_u16(g, texture, 0, 0, halves, n * 2)
+        } else { let _ = viewport.gpu.Driver.texture_write_mip_u8(g, texture, 0, 0, im.bytes, n) }
+        r.shrink(texture, mips, format)?
+        let made = GpuImage { name: im.name.clone(), revision: im.revision, texture, used: true }
+        if there is .Some(i) { viewport.gpu.Driver.texture_free(g, r.images[i].texture); r.images[i] = move made } else { r.images.push(move made) }
+        r.sample = 0
+    }
+    let kept: Vec<GpuImage> = []
+    for x in std.mem.take(mut r.images) { if x.used { kept.push(GpuImage { name: x.name.clone(), revision: x.revision, texture: x.texture, used: true }) } else { viewport.gpu.Driver.texture_free(g, x.texture) } }
+    r.images = move kept
+}
+/// Each mip from the one before, four texels into one.
+priv fn Renderer.shrink(mut r: Renderer, texture: u64, mips: u32, format: u32) needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    if mips < 2 { return }
+    let g = r.gpu
+    let k: u64 = if format == viewport.gpu.RGBA16F { 0 } else if format == viewport.gpu.RGBA8_SRGB { 1 } else { 2 }
+    let views: Vec<u64> = [viewport.gpu.Driver.texture_view(g, texture, viewport.gpu.KIND_2D, i, 0) for i in 0..mips]
+    r.begin()?
+    for i in 1..mips.to_u64() {
+        r.pass([views[i]], [0.0f32; 4], 0, 0)
+        viewport.gpu.Driver.set_texture(g, 8, views[i - 1])
+        viewport.gpu.Driver.set_sampler(g, 7)
+        r.full(r.p.shrink[k])
+        viewport.gpu.Driver.pass_end(g)
+    }
+    r.submit()?
+    for v in views { viewport.gpu.Driver.texture_free(g, v) }
+}
+
+/// Binds the images of a material and the samplers; `Nothing` fills the places it leaves.
+fn Renderer.bind_images(r: Renderer, names: [str]) needs { viewport.gpu.Driver } {
+    let g = r.gpu
+    for k in 0..MAX_IMAGES {
+        let texture = r.blank
+        if k < names.len() && r.images.find({ x => x.name == names[k] }) is .Some(x) { texture = x.texture }
+        viewport.gpu.Driver.set_texture(g, IMAGE_SLOTS[k], texture)
+    }
+    let kinds = [viewport.gpu.SMP_REPEAT | viewport.gpu.SMP_ANISO, viewport.gpu.SMP_MIRROR | viewport.gpu.SMP_ANISO, viewport.gpu.SMP_NEAREST, viewport.gpu.SMP_NEAREST | viewport.gpu.SMP_REPEAT, viewport.gpu.SMP_NEAREST | viewport.gpu.SMP_MIRROR]
+    for k in 0..kinds.len() { viewport.gpu.Driver.set_sampler_kind(g, 9 + k.to_u32(), kinds[k]) }
+    viewport.gpu.Driver.set_sampler_kind(g, 7, viewport.gpu.SMP_ANISO)
+}
+
+/// What a material reads besides its values.
+struct Reads { images: Vec<str>, layers: Vec<str> }
+fn Renderer.bind_material(r: Renderer, m: GpuMesh, c: Reads) needs { viewport.gpu.Driver } {
+    viewport.gpu.Driver.set_buffer(r.gpu, 5, m.layer_values)
+    r.bytes(8, layer_places(m, c.layers))
+    r.bind_images(c.images)
+}
+
+/// The layers of a mesh one after the other, for the shader.
+fn layer_data(m: viewport.Mesh) -> (Vec<f32>, Vec<str>) {
+    let out: Vec<f32> = []
+    let names: Vec<str> = []
+    let n = m.corner_verts.len() * 4
+    for l in m.layers {
+        if l.values.len() != n { continue }
+        for x in l.values { out.push(x) }
+        names.push(l.name.clone())
+    }
+    if out.is_empty() { out = [0.0, 0.0, 0.0, 0.0] }
+    (out, names)
+}
+/// A layer that no mesh has but every one can make.
+priv fn made_layer(m: viewport.Mesh, name: str) -> Option<Vec<f32>> {
+    let n = m.corner_verts.len()
+    let out: Vec<f32> = Vec.with_capacity(n * 4)
+    if name == COLOR_LAYER {
+        if m.colors.len() != n { return .None }
+        for c in m.colors { for x in [c.x, c.y, c.z, c.w] { out.push(x) } }
+        return .Some(out)
+    }
+    if !name.starts_with(TANGENT_LAYER) { return .None }
+    let wanted = name[TANGENT_LAYER.len()..].clone()
+    if wanted.is_empty() { wanted = m.uv.clone() }
+    let .Some(i) = m.layers.find_index({ l => l.name == wanted }) else { return .None }
+    let values: view Vec<f32> = m.layers[i].values
+    if values.len() != n * 4 { return .None }
+    let uv: Vec<math.Vec2> = [math.Vec2.new(values[4 * c], values[4 * c + 1]) for c in 0..n]
+    let normals = viewport.normals(m)
+    let flat = viewport.triangulate(m, normals.faces)
+    let tris: Vec<[u32; 3]> = [[flat[3 * t], flat[3 * t + 1], flat[3 * t + 2]] for t in 0..flat.len() / 3]
+    let of_corner: Vec<u32> = Vec.filled(n, 0)
+    for f in 0..normals.faces.len() { for c in m.face_offsets[f]..m.face_offsets[f + 1] { of_corner[c.to_u64()] = f.to_u32() } }
+    let tri_faces: Vec<u32> = [of_corner[t[0].to_u64()] for t in tris]
+    let sharp: Vec<bool> = if m.smooth.is_empty() { Vec.filled(normals.faces.len(), true) } else { [!x for x in m.smooth] }
+    for t in geom.calc_uv_tangents(m.positions, m.face_offsets, m.corner_verts, tris, tri_faces, sharp, normals.verts, normals.faces, normals.corners, uv) {
+        for x in [t.x, t.y, t.z, t.w] { out.push(x) }
+    }
+    .Some(out)
+}
+/// Adds the layers that a material asks for and the mesh has to make.
+fn Renderer.make_layers(mut r: Renderer, at: u64, m: viewport.Mesh, wanted: [str]) needs { viewport.gpu.Driver } {
+    let new = false
+    for name in wanted {
+        if !name.starts_with(".") || r.meshes[at].tried.contains(name) { continue }
+        r.meshes[at].tried.push(name.clone())
+        if made_layer(m, name) is .Some(x) { r.meshes[at].made.push((name.clone(), x)); new = true }
+    }
+    if !new { return }
+    let (values, names) = layer_data(m)
+    if names.is_empty() { values = [] }
+    for (name, x) in r.meshes[at].made {
+        names.push(name.clone())
+        for v in x { values.push(v) }
+    }
+    viewport.gpu.Driver.buffer_free(r.gpu, r.meshes[at].layer_values)
+    r.meshes[at].layer_values = viewport.gpu.storage_f32(r.gpu, values)
+    r.meshes[at].layers = move names
+}
+/// The corner at which each layer that a material asks for starts in a mesh's, or -1. No name is the
+/// active UV map.
+fn layer_places(m: GpuMesh, wanted: [str]) -> [f32; 4] {
+    let out: [f32; 4] = [-1.0; 4]
+    for k in 0..std.num.min(wanted.len(), MAX_LAYERS_USED) {
+        let unnamed = wanted[k].is_empty()
+        if m.layers.find_index({ x => if unnamed { x == m.uv } else { x == wanted[k] } }) is .Some(i) { out[k] = (i * m.corner_count).to_f32() }
+    }
+    out
+}

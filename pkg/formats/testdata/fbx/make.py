@@ -90,6 +90,15 @@ def imported(source, name, **options):
     dump.save(str(HERE / "want" / (name + ".json")))
 
 
+def rounded():
+    """Surfaces with subdivision data, which the exporter writes from the last modifier."""
+    for i, (levels, render, boundary) in enumerate(((1, 3, "ALL"), (0, 2, "PRESERVE_CORNERS"), (2, 2, "ALL"))):
+        o = scenes.link("Round" + str(i), scenes.cube("Round" + str(i)))
+        o.location.x = 3 * i
+        m = o.modifiers.new("Subdivision", "SUBSURF")
+        m.levels, m.render_levels, m.boundary_smooth = levels, render, boundary
+
+
 if "--" in sys.argv:
     for path in sorted(Path(sys.argv[-1]).glob("*.fbx")):
         imported(path, "out-" + path.stem)
@@ -98,10 +107,11 @@ else:
         ("still", dict(bake_anim=False, use_mesh_edges=True, mesh_smooth_type="EDGE", use_custom_props=True)),
         ("some", dict(bake_anim=False, use_selection=True, mesh_smooth_type="FACE", use_triangles=True,
                       axis_forward="X", axis_up="Z", global_scale=0.4, colors_type="LINEAR")),
+        ("round", dict(bake_anim=False, use_subsurf=True)),
         ("rig", dict(bake_anim_use_all_actions=False, bake_anim_use_nla_strips=False, bake_anim_simplify_factor=0)),
     ]:
         dump.clear()
-        (rig if name == "rig" else still)()
+        {"rig": rig, "round": rounded}.get(name, still)()
         dump.save(str(HERE / (name + ".json")))
         file = HERE / (name + ".fbx")
         bpy.ops.export_scene.fbx(filepath=str(file), check_existing=False, path_mode="RELATIVE", **options)

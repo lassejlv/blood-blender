@@ -20,7 +20,7 @@ static const char msl_ink[] = {
 , 0 };
 static const struct { const char *source; unsigned count, slots[VP_SLOTS]; } msl_shaders[] = {
     { msl_mesh, 1, { 1, } },
-    { msl_workbench, 6, { 2, 3, 4, 5, 6, 7, } },
+    { msl_workbench, 8, { 2, 3, 4, 5, 6, 7, 7, 15, } },
     { msl_overlay, 6, { 2, 3, 4, 5, 6, 7, } },
     { msl_post, 0, { } },
     { msl_smaa, 0, { } },

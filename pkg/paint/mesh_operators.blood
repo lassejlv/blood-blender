@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/{paint_vertex,paint_weight}.cc and
+// editors/sculpt_paint/paint_stroke.cc (paint_stroke_exec).
+namespace paint
+
+/// Why vertex or weight paint cannot start.
+fn mesh_poll(c: ops.Context, mode: core.ObjectMode) -> Option<str> {
+    if needs_mesh(c) is .Some(why) { return .Some(why) }
+    if c.doc.main.objects.at(c.doc.active()).mode != mode { return .Some(if mode == .VertexPaint { "Enter Vertex Paint mode first" } else { "Enter Weight Paint mode first" }) }
+    .None
+}
+
+priv fn toggle_mode(mut c: ops.Context, mode: core.ObjectMode) -> ops.Status {
+    let ob = c.doc.active()
+    objects.switch_mode(mut c.doc, ob, if c.doc.main.objects.at(ob).mode == mode { .Object } else { mode })
+    .Finished
+}
+
+/// Toggle the vertex paint mode in 3D view
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.vertex_paint_toggle", name: "Vertex Paint Mode")
+pub struct VertexPaintToggle {}
+impl ops.Operator for VertexPaintToggle {
+    fn op_poll(c: ops.Context) -> Option<str> { needs_mesh(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let data = c.doc.main.objects.at(c.doc.active()).data
+        if c.doc.main.meshes.at(data).faces_num() > 0 { ensure_colors(mut c.doc, data) }
+        toggle_mode(mut c, .VertexPaint)
+    }
+}
+
+/// Toggle weight paint mode in 3D view
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.weight_paint_toggle", name: "Weight Paint Mode")
+pub struct WeightPaintToggle {}
+impl ops.Operator for WeightPaintToggle {
+    fn op_poll(c: ops.Context) -> Option<str> { needs_mesh(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } { toggle_mode(mut c, .WeightPaint) }
+}
+
+/// Paint a stroke in the active color attribute layer
+///
+/// The view is the scene camera unless `view` says otherwise. Without `settings` the ones of
+/// paint.vertex_settings are used.
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.vertex_paint", name: "Vertex Paint")
+pub struct VertexPaint {
+    stroke: Vec<Step> = [],
+    mode: StrokeMode = .Normal,
+    /// Blur for this stroke, as while holding Shift
+    brush_toggle: sculpt.BrushToggle = .Off,
+    /// Whether a tablet's eraser mode is being used
+    pen_flip: bool = false,
+    /// Paint at the location of each dab instead of what is under its mouse position
+    use_location: bool = false,
+    settings: core.Value = core.Value.None,
+    view: View = View {},
+    /// Without a view: look from here to view_at, with view_span of the world across
+    view_from: math.Vec3 = math.Vec3.ZERO,
+    view_at: math.Vec3 = math.Vec3.ZERO,
+    @core.Rna(min: "0")
+    view_span: f32 = 0.0,
+}
+
+/// Paint a stroke in the current vertex group's weights
+///
+/// The view is the scene camera unless `view` says otherwise. Without `settings` the ones of
+/// paint.weight_settings are used.
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.weight_paint", name: "Weight Paint")
+pub struct WeightPaint {
+    stroke: Vec<Step> = [],
+    /// Invert: take away where the brush adds, or paint one minus the weight
+    mode: StrokeMode = .Normal,
+    /// Blur for this stroke, as while holding Shift
+    brush_toggle: sculpt.BrushToggle = .Off,
+    /// Whether a tablet's eraser mode is being used
+    pen_flip: bool = false,
+    /// Paint at the location of each dab instead of what is under its mouse position
+    use_location: bool = false,
+    settings: core.Value = core.Value.None,
+    view: View = View {},
+    /// Without a view: look from here to view_at, with view_span of the world across
+    view_from: math.Vec3 = math.Vec3.ZERO,
+    view_at: math.Vec3 = math.Vec3.ZERO,
+    @core.Rna(min: "0")
+    view_span: f32 = 0.0,
+}
+
+fn merged_mesh(d: core.Doc, weights: bool, over: core.Value) -> MeshSettings fails { ops.Error } {
+    let s = mesh_settings(d, weights)
+    if over is .None { return s }
+    let .Struct(fields) = over else { fail .Failed("settings has to be an object with the properties to change") }
+    for (name, v) in fields {
+        let path = core.parse_path(name) catch { e => fail .Failed("settings: $e") }
+        core.Rna.rna_write(mut s, path, v.clone()) catch { e => fail .Failed("settings: $e") }
+    }
+    s
+}
+
+fn view_of(c: ops.Context, view: View, from: math.Vec3, at: math.Vec3, span: f32) -> View fails { ops.Error } {
+    if view.width > 0 { return view }
+    if span > 0.0 { return look_at(from, at, span, 1024, 1024) }
+    let r = c.doc.active_scene().render
+    camera_view(c, r.resolution_x.to_u32(), r.resolution_y.to_u32())?
+}
+
+/// Where rays meet the active object.
+pub struct Surface { positions: Vec<math.Vec3>, corner_verts: Vec<u32>, tris: Vec<[u32; 3]>, bvh: geom.BvhTree, view: View, unproject: math.Mat4 }
+
+pub fn Surface.of(c: ops.Context, view: View) -> Surface {
+    let ob = c.doc.active()
+    let base = c.doc.main.meshes.at(c.doc.main.objects.at(ob).data)
+    let m = c.graph.mesh(c.doc, ob) ?? base
+    let tris = geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts)
+    let all = view.window.mul(view.view.mul(c.graph.matrix_world(ob)))
+    Surface { bvh: geom.bvhtree_from_corner_tris(m.positions, m.corner_verts, tris, 0.0, 2), positions: m.positions.clone(), corner_verts: m.corner_verts.clone(), tris, view, unproject: all.try_inverse() ?? math.Mat4.IDENTITY }
+}
+
+/// What is under a point of the view, in object space, with the triangle.
+pub fn Surface.under(s: Surface, mouse: math.Vec2) -> Option<(math.Vec3, u64)> {
+    let x = mouse.x / s.view.width.to_f32() * 2.0 - 1.0
+    let y = mouse.y / s.view.height.to_f32() * 2.0 - 1.0
+    let ends = [transform4(s.unproject, math.Vec3 { x, y, z: -1.0 }), transform4(s.unproject, math.Vec3 { x, y, z: 1.0 })]
+    let origin = geom.mul3(ends[0].truncate(), 1.0 / ends[0].w)
+    let far = geom.mul3(ends[1].truncate(), 1.0 / ends[1].w)
+    let ray = geom.BvhRay { origin, direction: geom.normalize3(geom.sub3(far, origin)), radius: 0.0 }
+    let hit = s.bvh.ray_cast_corner_tris(s.positions, s.corner_verts, s.tris, ray, geom.bvh_hit_none(geom.BVH_RAYCAST_DIST_MAX))
+    if hit.index < 0 { .None } else { .Some((hit.co, hit.index.to_u64())) }
+}
+
+/// The dabs of a stroke in object space. Those beside the object are left out.
+priv fn placed(c: ops.Context, stroke: [Step], view: View, use_location: bool) -> Vec<Step> {
+    if use_location { return stroke.to_vec() }
+    let ground = Surface.of(c, view)
+    let out: Vec<Step> = []
+    for x in stroke { if ground.under(x.mouse) is .Some(hit) { out.push(Step { location: hit.0, ..x }) } }
+    out
+}
+
+impl ops.Operator for VertexPaint {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_poll(c, .VertexPaint) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        if p.stroke.is_empty() { fail .Failed("Supply at least one dab with a mouse position") }
+        c.update()
+        let s = merged_mesh(c.doc, false, p.settings)?
+        let view = view_of(c, p.view, p.view_from, p.view_at, p.view_span)?
+        let steps = placed(c, p.stroke, view, p.use_location)
+        if steps.is_empty() { c.warn("the stroke did not touch the object"); return .Cancelled }
+        let painter = begin_vertex(mut c, s, view, p.mode, p.brush_toggle == .Smooth)?
+        for x in steps { painter.dab(x.location, x.pressure) }
+        if painter.sync(mut c.doc) { .Finished } else { c.warn("the stroke did not touch a vertex"); .Cancelled }
+    }
+}
+
+impl ops.Operator for WeightPaint {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_poll(c, .WeightPaint) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        if p.stroke.is_empty() { fail .Failed("Supply at least one dab with a mouse position") }
+        c.update()
+        let s = merged_mesh(c.doc, true, p.settings)?
+        let view = view_of(c, p.view, p.view_from, p.view_at, p.view_span)?
+        let steps = placed(c, p.stroke, view, p.use_location)
+        if steps.is_empty() { c.warn("the stroke did not touch the object"); return .Cancelled }
+        let painter = begin_weight(mut c, s, view, if p.pen_flip { .Invert } else { p.mode }, p.brush_toggle == .Smooth)?
+        for x in steps { painter.dab(x.location, x.pressure) }
+        if painter.sync(mut c.doc) { .Finished } else { c.warn("the stroke did not touch a vertex"); .Cancelled }
+    }
+}
+
+/// Change the brush and the other settings of vertex paint
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.vertex_settings", name: "Vertex Paint Settings")
+pub struct VertexSettings {
+    /// The properties to change, by path: {"tool": "BLUR", "brush.size": 80}
+    settings: core.Value = core.Value.None,
+}
+impl ops.Operator for VertexSettings {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let s = merged_mesh(c.doc, false, p.settings)?
+        set_mesh_settings(mut c.doc, false, s)
+        .Finished
+    }
+}
+
+/// Change the brush and the other settings of weight paint
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.weight_settings", name: "Weight Paint Settings")
+pub struct WeightSettings {
+    /// The properties to change, by path: {"weight": 0.5, "use_auto_normalize": true}
+    settings: core.Value = core.Value.None,
+}
+impl ops.Operator for WeightSettings {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let s = merged_mesh(c.doc, true, p.settings)?
+        set_mesh_settings(mut c.doc, true, s)
+        .Finished
+    }
+}

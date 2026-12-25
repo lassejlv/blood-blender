@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/{paint_weight,paint_vertex_weight_utils}.cc and
+// blenkernel/intern/{deform,object_deform}.cc
+namespace paint
+
+const LOCK_EPSILON: f32 = 0.000001
+
+/// How a stroke or an operator treats the groups of a mesh.
+pub struct Groups {
+    active: u64, mirror: Option<u64> = .None, count: u64,
+    /// Which groups are locked. Empty when none is.
+    lock: Vec<bool> = [],
+    /// Which groups have a bone that deforms.
+    valid: Vec<bool> = [],
+    /// Valid ones that are locked, and that are not.
+    locked: Vec<bool> = [], unlocked: Vec<bool> = [],
+    /// Groups that stay as they are while the others make room for the active one, or its mirror.
+    active_lock: Vec<bool> = [], mirror_lock: Vec<bool> = [],
+    selected: Vec<bool> = [], selected_count: u64 = 1,
+    multi: bool = false, normalize: bool = false, relative: bool = false,
+}
+
+/// WeightPaintStroke::test_start: also adds a group where there is none, and the group on the other side.
+pub fn prepare_groups(mut c: ops.Context, s: MeshSettings) -> Groups fails { ops.Error } {
+    let ob = c.doc.active()
+    let data = c.doc.main.objects.at(ob).data
+    let (active, mirror) = ensure_group(mut c.doc, ob, true)?
+    let m = c.doc.main.meshes.at(data)
+    let n = m.vertex_groups.len()
+    if m.vertex_groups[active].lock_weight { fail .Failed("Active group is locked, aborting") }
+    if mirror is .Some(i) && m.vertex_groups[i].lock_weight { fail .Failed("Mirror group is locked, aborting") }
+    let g = groups_for(c, ob, s, active, mirror)
+    if g.multi { for i in 0..n { if g.selected[i] && m.vertex_groups[i].lock_weight { fail .Failed("Multipaint group is locked, aborting") } } }
+    g
+}
+
+/// The groups as the settings look at them.
+fn groups_for(c: ops.Context, ob: core.Ptr, s: MeshSettings, active: u64, mirror: Option<u64>) -> Groups {
+    let m = c.doc.main.meshes.at(c.doc.main.objects.at(ob).data)
+    let n = m.vertex_groups.len()
+    let g = Groups { active, mirror, count: n, valid: deforming(c, ob, m.vertex_groups) }
+    let flags = [x.lock_weight for x in m.vertex_groups]
+    let locks = flags.any({ x => x })
+    if locks { g.lock = flags }
+    g.selected = selected_groups(c, ob, m.vertex_groups)
+    let chosen = count_of(g.selected)
+    if s.use_multipaint && chosen > 1 {
+        if mirrors_groups(m) {
+            // As Blender does it, a group that this adds has its own mirror added again.
+            for i in 0..n { if g.selected[i] && m.vertex_groups.find_index({ x => x.name == deform.groups.flip_name(m.vertex_groups[i].name) }) is .Some(k) { g.selected[k] = true } }
+            chosen = count_of(g.selected)
+        }
+        g.multi = true
+    }
+    g.selected_count = std.num.max(chosen, 1)
+    g.relative = s.use_lock_relative && g.valid[active] && !(locks && g.lock[active])
+    if g.multi && locks { for i in 0..n { if g.selected[i] && g.lock[i] { g.relative = false } } }
+    if g.relative || s.use_auto_normalize && locks && !g.multi {
+        g.unlocked = [g.valid[i] && !(locks && g.lock[i]) for i in 0..n]
+        if locks { g.locked = [g.valid[i] && g.lock[i] for i in 0..n] }
+    }
+    if s.use_auto_normalize {
+        let base = if locks { g.lock.clone() } else { Vec.filled(n, false) }
+        g.active_lock = base.clone()
+        if g.multi { for i in 0..n { if g.selected[i] { g.active_lock[i] = true } } }
+        else {
+            g.active_lock[active] = true
+            g.mirror_lock = base
+            g.mirror_lock[mirror ?? active] = true
+        }
+        g.normalize = g.multi || g.valid[active]
+    }
+    g
+}
+priv fn count_of(v: [bool]) -> u64 { let n: u64 = 0; for x in v { if x { n += 1 } }; n }
+
+/// ME_USING_MIRROR_X_VERTEX_GROUPS
+fn mirrors_groups(m: core.Mesh) -> bool { m.use_mirror_vertex_groups && m.use_mirror_x }
+
+/// ED_wpaint_ensure_data: the active group and the one on the other side.
+pub fn ensure_group(mut d: core.Doc, ob: core.Ptr, other_side: bool) -> (u64, Option<u64>) fails { ops.Error } {
+    let data = d.main.objects.at(ob).data
+    if d.main.meshes.at(data).faces_num() == 0 { fail .Failed("The mesh has no faces to paint") }
+    let bone = active_bone(d, ob)
+    let first: Option<str> = .None
+    if d.main.meshes.at(data).vertex_groups.is_empty() { first = .Some(if bone == "" { "Group" } else { bone }) }
+    if first is .Some(name) {
+        let m = d.main.meshes.edit(data)
+        m[0].vertex_groups.push(core.VertexGroup { name: name.clone() })
+        d.main.meshes.set_custom(data, deform.groups.ACTIVE_GROUP, .Int(0))
+    }
+    let active = deform.groups.active_index(d, data)
+    let m = d.main.meshes.at(data)
+    if !other_side || !mirrors_groups(m) { return (active, .None) }
+    let name = deform.groups.flip_name(m.vertex_groups[active].name)
+    if m.vertex_groups.find_index({ x => x.name == name }) is .Some(i) { return (active, .Some(i)) }
+    let edit = d.main.meshes.edit(data)
+    edit[0].vertex_groups.push(core.VertexGroup { name })
+    let last = edit[0].vertex_groups.len() - 1
+    d.main.meshes.set_custom(data, deform.groups.ACTIVE_GROUP, .Int(active.to_i64()))
+    (active, .Some(last))
+}
+
+/// BKE_modifiers_is_deformed_by_armature
+fn deforming_armature(d: core.Doc, ob: core.Ptr) -> core.Ptr {
+    let o = d.main.objects.at(ob)
+    let found = core.Ptr.NONE
+    for i in 0..o.modifiers.len() {
+        if o.modifiers[i].type != "ARMATURE" { continue }
+        for pair in o.modifiers[i].settings.values {
+            if pair.0 == "object" && pair.1 is .Ptr(p) && d.main.objects.has(p) { found = p }
+        }
+    }
+    if found.is_none() && d.main.objects.has(o.parent) && o.parent_type == .Armature { return o.parent }
+    found
+}
+
+priv fn active_bone(d: core.Doc, ob: core.Ptr) -> str {
+    let arm = deforming_armature(d, ob)
+    if arm.is_none() { return "" }
+    let .Some(a) = d.main.armatures.get(d.main.objects.at(arm).data) else { return "" }
+    if a.active_bone() is .Some(i) { a.bones[i].name.clone() } else { "" }
+}
+
+/// BKE_object_defgroup_validmap_get
+fn deforming(c: ops.Context, ob: core.Ptr, groups: [core.VertexGroup]) -> Vec<bool> {
+    let names: Set<str> = Set.new()
+    let o = c.doc.main.objects.at(ob)
+    let rigs: Vec<core.Ptr> = []
+    for i in 0..o.modifiers.len() {
+        if o.modifiers[i].type != "ARMATURE" || !o.modifiers[i].show_viewport { continue }
+        for pair in o.modifiers[i].settings.values { if pair.0 == "object" && pair.1 is .Ptr(p) { rigs.push(p) } }
+    }
+    if o.parent_type == .Armature { rigs.push(o.parent) }
+    for rig in rigs {
+        if !c.doc.main.objects.has(rig) { continue }
+        if c.doc.main.armatures.get(c.doc.main.objects.at(rig).data) is .Some(a) { for b in a.bones { if b.use_deform { names.insert(b.name.clone()) } } }
+    }
+    [names.contains(g.name) for g in groups]
+}
+
+/// BKE_object_defgroup_selected_get: the groups of the selected bones, while the armature is posed.
+fn selected_groups(c: ops.Context, ob: core.Ptr, groups: [core.VertexGroup]) -> Vec<bool> {
+    let arm = deforming_armature(c.doc, ob)
+    if arm.is_none() || c.doc.main.objects.at(arm).mode != .Pose { return Vec.filled(groups.len(), false) }
+    let pose = c.doc.main.objects.at(arm).pose
+    [if pose.index(g.name) is .Some(i) { pose.bones[i].select } else { false } for g in groups]
+}
+
+// --- One vertex -------------------------------------------------------------------------------
+
+/// ED_wpaint_blend_tool
+pub fn blend_weight(mode: Blend, w: f32, p: f32, f: f32) -> f32 {
+    let mixed = { let t = geom.fmin(f, 1.0); p * t + w * (1.0 - t) }
+    match mode {
+        .Add => return w + p * f,
+        .Subtract => return w - p * f,
+        .Multiply => return ((1.0 - f) + f * p) * w,
+        .Lighten => return if w < p { mixed } else { w },
+        .Darken => return if w > p { mixed } else { w },
+        .ColorDodge | .Difference | .Screen | .HardLight | .Overlay | .SoftLight | .Exclusion => {},
+        _ => return mixed,
+    }
+    if f == 0.0 { return w }
+    let t: f32 = match mode {
+        .ColorDodge => if p == 1.0 { 1.0 } else { geom.fmin(w * (225.0 / 255.0) / (1.0 - p), 1.0) },
+        .Difference => geom.fabs(w - p),
+        .Screen => geom.fmax(1.0 - (1.0 - w) * (1.0 - p), 0.0),
+        .HardLight => if p > 0.5 { 1.0 - (1.0 - 2.0 * (p - 0.5)) * (1.0 - w) } else { 2.0 * p * w },
+        .Overlay => if w > 0.5 { 1.0 - (1.0 - 2.0 * (w - 0.5)) * (1.0 - p) } else { 2.0 * p * w },
+        .SoftLight => if w < 0.5 { 2.0 * (p / 2.0 + 0.25) * w } else { 1.0 - 2.0 * (1.0 - (p / 2.0 + 0.25)) * (1.0 - w) },
+        _ => 0.5 - 2.0 * (w - 0.5) * (p - 0.5),
+    }
+    let rest = 1.0 - f
+    if mode is .SoftLight | .Exclusion { t * f + w * rest } else { rest * w + t * f }
+}
+
+/// BKE_defvert_total_selected_weight
+fn total(row: deform.groups.Row, which: [bool]) -> f32 {
+    let sum: f32 = 0.0
+    for w in row.weights { if w.group.to_u64() < which.len() && which[w.group.to_u64()] { sum += w.weight } }
+    sum
+}
+/// BKE_defvert_calc_lock_relative_weight
+priv fn relative_weight(w: f32, locked: f32, free: f32) -> f32 {
+    if free > 0.0 { return w / free }
+    if locked <= 0.0 { return w }
+    if locked >= 1.0 - LOCK_EPSILON { return if w != 0.0 { 1.0 } else { 0.0 } }
+    w / (1.0 - locked)
+}
+fn Groups.lock_relative(g: Groups, w: f32, row: deform.groups.Row) -> f32 { relative_weight(w, total(row, g.locked), total(row, g.unlocked)) }
+
+/// BKE_defvert_multipaint_collective_weight
+fn Groups.collective(g: Groups, row: deform.groups.Row) -> f32 {
+    let sum = total(row, g.selected)
+    if g.normalize || g.relative { sum } else { sum / g.selected_count.to_f32() }
+}
+/// wpaint_get_active_weight
+pub fn Groups.shown(g: Groups, row: deform.groups.Row) -> f32 {
+    let w = if g.multi { g.collective(row) } else { row.weight(g.active) ?? 0.0 }
+    if g.relative { w = g.lock_relative(w, row) }
+    std.f32.clamp(w, 0.0, 1.0)
+}
+
+/// evaluate_vertex_weight in draw/intern/mesh_extractors/extract_mesh_vbo_weights.cc: the weight of each vertex of the
+/// evaluated mesh as the view shows it, and -1 where the active group has none.
+pub fn weights_shown(c: ops.Context, ob: core.Ptr) -> Vec<f32> {
+    let data = c.doc.main.objects.at(ob).data
+    let base = c.doc.main.meshes.at(data)
+    let m = c.graph.mesh(c.doc, ob) ?? base
+    if base.vertex_groups.is_empty() || m.vertex_groups.len() != base.vertex_groups.len() { return Vec.filled(m.verts_num(), -1.0) }
+    let g = groups_for(c, ob, mesh_settings(c.doc, true), deform.groups.active_index(c.doc, data), .None)
+    [if !g.multi && (row.weight(g.active) ?? 0.0) == 0.0 || g.multi && total(row, g.selected) == 0.0 { -1.0 } else { g.shown(row) } for row in deform.groups.rows(m)]
+}
+
+/// wpaint_undo_lock_relative
+priv fn undo_relative(w: f32, old: f32, locked: f32, free: f32, normalize: bool) -> f32 {
+    if normalize || free <= 0.0 { return if locked < 1.0 - LOCK_EPSILON { w * (1.0 - locked) } else { 0.0 } }
+    if old >= free { return old }
+    if w < 1.0 { w * (free - old) / (1.0 - w) } else { 1.0 }
+}
+
+/// do_weight_paint_normalize_all_locked. False when locks leave no room.
+fn normalize_unlocked(mut row: deform.groups.Row, valid: [bool], lock: [bool]) -> bool {
+    let (sum, free, held): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let n: u32 = 0
+    for w in row.weights {
+        let i = w.group.to_u64()
+        if i >= valid.len() || !valid[i] { continue }
+        sum += w.weight
+        if !lock.is_empty() && lock[i] { held += w.weight } else { n += 1; free += w.weight }
+    }
+    if sum == 1.0 { return true }
+    if n == 0 { return lock.is_empty() }
+    let full = !lock.is_empty() && held >= 1.0 - LOCK_EPSILON
+    let f = if free != 0.0 { (if lock.is_empty() { 1.0 } else { 1.0 - held }) / free } else { (if lock.is_empty() { 1.0 } else { 1.0 - held }) / n.to_f32() }
+    if free == 0.0 && !lock.is_empty() { f = std.f32.clamp(f, 0.0, 1.0) }
+    for k in 0..row.weights.len() {
+        let i = row.weights[k].group.to_u64()
+        if i >= valid.len() || !valid[i] || !lock.is_empty() && lock[i] { continue }
+        row.weights[k].weight = if full { 0.0 } else if free == 0.0 { f } else if lock.is_empty() { row.weights[k].weight * f } else { std.f32.clamp(row.weights[k].weight * f, 0.0, 1.0) }
+    }
+    if full { held == 1.0 } else { true }
+}
+/// do_weight_paint_normalize_all_locked_try_active
+fn Groups.make_room(g: Groups, mut row: deform.groups.Row, held: [bool]) {
+    if !normalize_unlocked(mut row, g.valid, held) { let _ = normalize_unlocked(mut row, g.valid, g.lock) }
+}
+
+/// multipaint_clamp_change, _verify_change and _apply_change
+priv fn Groups.most(g: Groups, row: deform.groups.Row, change: f32) -> f32 {
+    let out = change
+    for w in row.weights { if g.selected[w.group.to_u64()] && w.weight != 0.0 && w.weight * out > 1.0 { out = 1.0 / w.weight } }
+    out
+}
+priv fn Groups.lasts(g: Groups, row: deform.groups.Row, change: f32) -> bool {
+    for w in row.weights { if g.selected[w.group.to_u64()] && w.weight != 0.0 && w.weight * change <= 0.0 { return false } }
+    true
+}
+priv fn Groups.scale(g: Groups, mut row: deform.groups.Row, change: f32) {
+    for k in 0..row.weights.len() { if g.selected[row.weights[k].group.to_u64()] && row.weights[k].weight != 0.0 { row.weights[k].weight = std.f32.clamp(row.weights[k].weight * change, 0.0, 1.0) } }
+}
+
+// --- A stroke ---------------------------------------------------------------------------------
+
+/// A stroke of weight paint in progress (WPaintData).
+pub struct WeightPainter {
+    settings: MeshSettings,
+    curves: sculpt.stroke.Curves = sculpt.stroke.Curves {},
+    ground: Ground, data: core.Ptr, groups: Groups,
+    rows: Vec<deform.groups.Row>,
+    /// Each vertex as the stroke found it, and the most it has had since.
+    before: Vec<Option<deform.groups.Row>> = [], most: Vec<f32> = [],
+    /// The weights that Blur and Smear take from.
+    values: Vec<f32> = [],
+    /// The vertex on the other side.
+    pairs: Vec<Option<u64>> = [],
+    flip: bool, mirror: u32,
+    view: View, object: math.Mat4,
+    last: Option<math.Vec3> = .None, radius: f32 = 0.0, changed: bool = false,
+}
+
+pub fn begin_weight(mut c: ops.Context, s: MeshSettings, view: View, mode: StrokeMode, smooth: bool) -> WeightPainter fails { ops.Error } {
+    let ob = c.doc.active()
+    let groups = prepare_groups(mut c, s)?
+    c.update()
+    let data = c.doc.main.objects.at(ob).data
+    let m = c.doc.main.meshes.at(data)
+    let set = if smooth { blur_settings(s, true) } else { s.clone() }
+    let p = WeightPainter {
+        settings: set, ground: Ground.of(m, c.graph.mesh(c.doc, ob) ?? m, true), data, groups, rows: deform.groups.rows(m), view, object: c.graph.matrix_world(ob),
+        flip: mode == .Invert, mirror: if m.use_mirror_vertex_groups { 0 } else { mirror_axes(m) },
+    }
+    if mirrors_groups(m) { p.pairs = deform.groups.mirror_pairs(m, m.use_mirror_topology) }
+    // Smear always takes what the last dab left.
+    if p.settings.tool == .Smear { p.settings.use_accumulate = true }
+    if !p.settings.use_accumulate { p.before = Vec.filled(m.positions.len(), .None); p.most = Vec.filled(m.positions.len(), 0.0) }
+    p
+}
+
+pub fn WeightPainter.dab(mut p: WeightPainter, at: math.Vec3, pressure: f32) {
+    let b = p.settings.brush
+    if p.last is .None { p.radius = if p.settings.radius > 0.0 { p.settings.radius } else { object_radius(p.view, p.object, at, 0.5 * b.size.to_f32()) } }
+    let radius = p.radius
+    if b.pressure_size { radius *= sculpt.stroke.pressure(p.curves.size, pressure) }
+    let t = Touch { center: at, previous: p.last ?? math.Vec3.ZERO, radius, pressure, view_normal: view_normal(p.view, p.object), first: p.last is .None }
+    let alpha = b.strength * (if b.pressure_strength { sculpt.stroke.pressure(p.curves.strength, pressure) } else { 1.0 })
+    // All vertices, and again for every dab only with accumulate.
+    if p.settings.tool is .Blur | .Smear && (p.values.is_empty() || p.settings.use_accumulate) { p.values = [p.groups.shown(row) for row in p.rows] }
+    for x in sides(p.mirror, t) {
+        let front = p.ground.front(p.settings, x)
+        let list = p.ground.touched(p.settings, p.curves, x, front)
+        match p.settings.tool {
+            .Draw => for (v, f) in list { p.lay(v.to_u64(), f * alpha, p.settings.weight, true) },
+            .Average => {
+                let sum: f64 = 0.0
+                for (v, _) in list { sum += p.groups.shown(p.rows[v.to_u64()]).to_f64() }
+                let mean = if list.is_empty() { 0.0 } else { (sum / list.len().to_f64()).to_f32() }
+                for (v, f) in list { p.lay(v.to_u64(), f * alpha, mean, true) }
+            },
+            .Blur => for (v, f) in list {
+                let sum: f32 = 0.0
+                let n: u32 = 0
+                for face in p.ground.faces.span().group(v.to_u64()) {
+                    for c in p.ground.face_offsets[face.to_u64()].to_u64()..p.ground.face_offsets[face.to_u64() + 1].to_u64() { sum += p.values[p.ground.corner_verts[c].to_u64()]; n += 1 }
+                }
+                if n > 0 { p.lay(v.to_u64(), f * alpha, sum / n.to_f32(), true) }
+            },
+            .Smear => p.pull(x, list, alpha),
+        }
+    }
+    p.last = .Some(at)
+}
+
+/// do_wpaint_brush_smear
+priv fn WeightPainter.pull(mut p: WeightPainter, t: Touch, list: [(u32, f32)], alpha: f32) {
+    if p.last is .None { return }
+    let .Some(dir) = t.motion() else { return }
+    for (vert, f) in list {
+        let v = vert.to_u64()
+        let best: f32 = 0.0
+        let from: Option<u64> = .None
+        for face in p.ground.faces.span().group(v).to_vec() {
+            for c in p.ground.face_offsets[face.to_u64()].to_u64()..p.ground.face_offsets[face.to_u64() + 1].to_u64() {
+                let o = p.ground.corner_verts[c].to_u64()
+                if o == v { continue }
+                let away = geom.normalize3(flattened(geom.sub3(p.ground.positions[v], p.ground.positions[o]), t.view_normal))
+                let dot = geom.dot3(away, dir)
+                if dot > best { best = dot; from = .Some(o) }
+            }
+            if from is .Some(o) { p.lay(v, f * alpha, p.values[o], false) }
+        }
+    }
+}
+
+/// do_weight_paint_vertex. Without accumulate `once` skips a dab weaker than an earlier one.
+priv fn WeightPainter.lay(mut p: WeightPainter, v: u64, alpha: f32, value: f32, once: bool) {
+    if once && !p.settings.use_accumulate {
+        if !(p.most[v] < alpha) { return }
+        p.most[v] = alpha
+    }
+    p.changed = true
+    if p.groups.multi { p.several(v, alpha, value) } else { p.single(v, alpha, value) }
+}
+
+/// wpaint_blend, then wpaint_clamp_monotonic
+priv fn WeightPainter.blend(p: WeightPainter, old: f32, now: f32, alpha: f32, value: f32) -> f32 {
+    let mode = p.settings.blend
+    let paint = value
+    if p.flip {
+        match mode { .Mix => paint = 1.0 - value, .Add => mode = .Subtract, .Subtract => mode = .Add, .Lighten => mode = .Darken, .Darken => mode = .Lighten, _ => {} }
+    }
+    let w = std.f32.clamp(blend_weight(mode, old, paint, alpha), 0.0, 1.0)
+    if w < 0.0001 { w = 0.0 }
+    if w < old { geom.fmin(w, now) } else if w > old { geom.fmax(w, now) } else { w }
+}
+priv fn WeightPainter.keep(mut p: WeightPainter, v: u64) { if p.before[v] is .None { p.before[v] = .Some(p.rows[v].clone()) } }
+
+/// do_weight_paint_vertex_single
+priv fn WeightPainter.single(mut p: WeightPainter, v: u64, alpha: f32, value: f32) {
+    let active = p.groups.active
+    let other: Option<u64> = if p.pairs.is_empty() { .None } else { p.pairs[v] }
+    let far = p.groups.mirror ?? active
+    if other == .Some(v) && far == active { other = .None }
+    let restrict = p.settings.use_group_restrict
+    let (locked, free): (f32, f32) = (0.0, 1.0)
+    if p.groups.relative || p.groups.normalize {
+        free = total(p.rows[v], p.groups.unlocked)
+        locked = std.f32.clamp(total(p.rows[v], p.groups.locked), 0.0, 1.0)
+        if (p.groups.normalize || free <= 0.0) && locked >= 1.0 - LOCK_EPSILON { restrict = true }
+    }
+    if p.rows[v].weight(active) is .None { if restrict { return }; p.rows[v].put_weight(active, 0.0) }
+    if other is .Some(o) && p.rows[o].weight(far) is .None {
+        if p.settings.use_group_restrict { other = .None } else { p.rows[o].put_weight(far, 0.0) }
+    }
+    let stored = p.rows[v].weight(active) ?? 0.0
+    let now = if p.groups.relative { relative_weight(stored, locked, free) } else { stored }
+    let old = now
+    if !p.settings.use_accumulate {
+        p.keep(v)
+        if other is .Some(o) { p.keep(o) }
+        if p.before[v] is .Some(row) { old = row.weight(active) ?? 0.0; if p.groups.relative { old = p.groups.lock_relative(old, row) } }
+    }
+    let w = p.blend(old, now, alpha, value)
+    if p.groups.relative {
+        w = if other == .Some(v) { 0.5 * undo_relative(w * 2.0, stored + (p.rows[v].weight(far) ?? 0.0), locked, free, p.groups.normalize) } else { undo_relative(w, stored, locked, free, p.groups.normalize) }
+        w = std.f32.clamp(w, 0.0, 1.0)
+    }
+    p.rows[v].put_weight(active, w)
+    if other is .Some(o) { p.rows[o].put_weight(far, w) }
+    if !p.groups.normalize { return }
+    p.groups.make_room(mut p.rows[v], p.groups.active_lock)
+    if other is .Some(o) {
+        if o != v { p.groups.make_room(mut p.rows[o], p.groups.mirror_lock); return }
+        // In the middle both sides get the same, half way between.
+        let half = ((p.rows[v].weight(far) ?? 0.0) + (p.rows[v].weight(active) ?? 0.0)) * 0.5
+        p.rows[v].put_weight(active, half)
+        p.rows[v].put_weight(far, half)
+    }
+}
+
+/// do_weight_paint_vertex_multi
+priv fn WeightPainter.several(mut p: WeightPainter, v: u64, alpha: f32, value: f32) {
+    let other: Option<u64> = if p.pairs.is_empty() { .None } else { p.pairs[v] }
+    if other == .Some(v) { other = .None }
+    let real = p.groups.collective(p.rows[v])
+    if real == 0.0 { return }
+    let now = real
+    let (locked, free): (f32, f32) = (0.0, 0.0)
+    if p.groups.relative {
+        free = total(p.rows[v], p.groups.unlocked)
+        locked = std.f32.clamp(total(p.rows[v], p.groups.locked), 0.0, 1.0)
+        now = relative_weight(real, locked, free)
+    }
+    let old = now
+    if !p.settings.use_accumulate {
+        p.keep(v)
+        if other is .Some(o) { p.keep(o) }
+        if p.before[v] is .Some(row) { old = p.groups.collective(row); if p.groups.relative { old = p.groups.lock_relative(old, row) } }
+    }
+    let w = p.blend(old, now, alpha, value)
+    if p.groups.relative { w = undo_relative(w, real, locked, free, p.groups.normalize) }
+    let change = p.groups.most(p.rows[v], w / real)
+    let far: f32 = 0.0
+    if other is .Some(o) {
+        let there = p.groups.collective(p.rows[o])
+        if there == 0.0 { other = .None } else {
+            let wanted = real * change / there
+            far = p.groups.most(p.rows[o], wanted)
+            if !p.groups.lasts(p.rows[o], far) { return }
+            change *= far / wanted
+        }
+    }
+    if !p.groups.lasts(p.rows[v], change) { return }
+    p.groups.scale(mut p.rows[v], change)
+    if other is .Some(o) { p.groups.scale(mut p.rows[o], far) }
+    if !p.groups.normalize { return }
+    p.groups.make_room(mut p.rows[v], p.groups.active_lock)
+    if other is .Some(o) { p.groups.make_room(mut p.rows[o], p.groups.active_lock) }
+}
+
+/// Hands the weights to the document.
+pub fn WeightPainter.sync(mut p: WeightPainter, mut d: core.Doc) -> bool {
+    if !p.changed { return false }
+    p.changed = false
+    let m = d.main.meshes.edit(p.data)
+    deform.groups.store_rows(mut m[0], p.rows)
+    true
+}

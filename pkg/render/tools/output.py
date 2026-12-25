@@ -60,6 +60,8 @@ def check(case, writer):
     r.image_settings.color_depth = "8"
     for name in STAMPS:
         setattr(r, "use_stamp_" + name, False)
+    if ".fps" in case["feature"]:
+        r.use_stamp_time = True
     if case["feature"].endswith("stamp_note_text"):
         r.use_stamp_note = True
     if case["feature"].endswith("use_stamp_note"):
