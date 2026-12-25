@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/space_node/node_sync_sockets.cc, nodes/intern/sync_sockets.cc and the search for
+// linked signatures of nodes/intern/trace_values.cc.
+namespace node_editor
+
+/// One value of a bundle or closure: `BundleSignature::Item`.
+@derive(Eq)
+struct Slot { key: str, type: str, structure: str }
+/// The values of a bundle are `outputs`. A `defined` signature also says what structure they have.
+struct Signature { inputs: Vec<Slot> = [], outputs: Vec<Slot> = [], defined: bool = false }
+
+@derive(Copy, Eq)
+enum Reached { Root, Group, Closure }
+/// Where a tree is looked at from: by which group node it was entered, or where a closure is evaluated.
+struct Scope {
+    kind: Reached = .Root,
+    up: u64 = 0,
+    tree: core.Ptr = core.Ptr.NONE,
+    node: str = "",
+    /// Of a closure: where it is made.
+    source: u64 = 0,
+    made: str = "",
+}
+/// A socket seen from a scope, and the names under which its value lies in bundles, the outermost last.
+struct Seen { scope: u64, tree: core.Ptr, node: str, socket: u64, output: bool, keys: Vec<str> = [] }
+
+@derive(Copy, Eq)
+enum Goal {
+    /// Where a bundle is taken apart, and where one is made.
+    Split, Bundle,
+    /// Where a closure is evaluated, and where one is made.
+    Evaluate, Closure,
+}
+
+struct Tracer { scopes: Vec<Scope> = [], depth: u64 = 0 }
+
+priv fn reaches(n: core.Node, p: Seen, goal: Goal) -> bool {
+    match goal {
+        .Split => !p.output && n.bl_idname == "NodeSeparateBundle",
+        .Bundle => (p.output && n.bl_idname == "NodeCombineBundle") || n.bl_idname == "NodeJoinBundle",
+        .Evaluate => !p.output && ((n.bl_idname == "NodeEvaluateClosure" && p.socket == 0) || (n.bl_idname == "GeometryNodeClosureToList" && n.inputs[p.socket].type is .Closure)),
+        .Closure => p.output && n.bl_idname == "NodeClosureOutput",
+    }
+}
+
+priv fn item_at(n: core.Node, key: str, i: u64) -> Option<str> {
+    let all = list_of(n, key)
+    if i < all.len() { .Some(word(all[i], "name")) } else { .None }
+}
+priv fn items_named(n: core.Node, key: str, name: str) -> Vec<u64> {
+    let all = list_of(n, key)
+    [i for i in 0..all.len() if word(all[i], "name") == name]
+}
+
+/// The closure zones a side of a node is in, by their output nodes, from the outside in.
+priv fn closures_around(t: core.NodeTree, node: str, output: bool) -> Vec<str> {
+    let out: Vec<(str, u64)> = []
+    for z in t.nodes {
+        if z.bl_idname != "NodeClosureOutput" || !in_closure(t, z.name, node, output) { continue }
+        let depth: u64 = 0
+        for x in t.nodes { if x.bl_idname == "NodeClosureOutput" && x.name != z.name && in_closure(t, x.name, z.name, true) { depth += 1 } }
+        out.push((z.name.clone(), depth))
+    }
+    out.sort_by_key { x => x.1 }
+    [x.0.clone() for x in out]
+}
+priv fn in_closure(t: core.NodeTree, zone: str, node: str, output: bool) -> bool {
+    if node == zone { return !output }
+    let .Some((start, _)) = zone_of(t, zone) else { return false }
+    if node == start { return output }
+    let seen: Vec<str> = [start]
+    let at: u64 = 0
+    while at < seen.len() {
+        let from = seen[at].clone()
+        for l in t.links { if l.from_node == from && l.to_node != zone && !seen.contains(l.to_node) { seen.push(l.to_node.clone()) } }
+        at += 1
+    }
+    seen.contains(node)
+}
+
+/// Where the closure made by `zone` is evaluated first: `compute_context_for_closure_evaluation`.
+priv fn evaluation(d: core.Doc, mut tr: Tracer, scope: u64, tree: core.Ptr, zone: str) -> Option<u64> {
+    let all = trace_on(d, mut tr, Seen { scope, tree, node: zone.clone(), socket: 0, output: true }, .Evaluate, false)
+    if all.is_empty() { return .None }
+    let to = all[0].clone()
+    if d.main.node_trees.at(to.tree).nodes[at(d.main.node_trees.at(to.tree), to.node)].bl_idname != "NodeEvaluateClosure" { return .None }
+    evaluated(mut tr, to, scope, zone)
+}
+priv fn evaluated(mut tr: Tracer, at: Seen, source: u64, zone: str) -> Option<u64> {
+    // A closure that evaluates itself has no end.
+    let up = at.scope
+    while up != 0 {
+        if tr.scopes[up].kind is .Closure && tr.scopes[up].node == at.node && tr.scopes[up].tree == at.tree && tr.scopes[up].made == zone { return .None }
+        up = tr.scopes[up].up
+    }
+    .Some(scope_of(mut tr, Scope { kind: .Closure, up: at.scope, tree: at.tree, node: at.node.clone(), source, made: zone.clone() }))
+}
+priv fn scope_of(mut tr: Tracer, move s: Scope) -> u64 {
+    for i in 0..tr.scopes.len() {
+        let x = tr.scopes[i]
+        if x.kind == s.kind && x.up == s.up && x.tree == s.tree && x.node == s.node && x.source == s.source && x.made == s.made { return i }
+    }
+    tr.scopes.push(move s)
+    tr.scopes.len() - 1
+}
+priv fn enter_closures(d: core.Doc, mut tr: Tracer, scope: u64, tree: core.Ptr, zones: Vec<str>) -> Option<u64> {
+    let now = scope
+    for z in zones { let .Some(next) = evaluation(d, mut tr, now, tree, z) else { return .None }; now = next }
+    .Some(now)
+}
+
+priv fn add_seen(mut all: Vec<Seen>, mut known: Vec<str>, move s: Seen) {
+    let key = "${s.scope} ${s.tree.uid} ${s.output} ${s.socket} ${s.node}"
+    if known.contains(key) { return }
+    known.push(move key)
+    all.push(move s)
+}
+
+priv fn live(t: core.NodeTree, l: core.Link) -> Option<(u64, u64)> {
+    if l.is_muted { return .None }
+    let .Some(a) = node_index(t, l.from_node) else { return .None }
+    let .Some(b) = node_index(t, l.to_node) else { return .None }
+    let .Some(o) = index_of(t.nodes[a].outputs, l.from_socket) else { return .None }
+    let .Some(i) = index_of(t.nodes[b].inputs, l.to_socket) else { return .None }
+    let (from, to) = (t.nodes[a].outputs[o].type, t.nodes[b].inputs[i].type)
+    if t.nodes[a].outputs[o].enabled && t.nodes[b].inputs[i].enabled && can_convert(t.kind, from, to) { .Some((o, i)) } else { .None }
+}
+
+/// Where the value of a socket goes: `find_target_sockets_through_contexts`.
+priv fn trace_on(d: core.Doc, mut tr: Tracer, move start: Seen, goal: Goal, every: bool) -> Vec<Seen> {
+    let found: Vec<Seen> = []
+    if tr.depth > 32 { return found }
+    tr.depth += 1
+    let (open, known): (Vec<Seen>, Vec<str>) = ([], [])
+    add_seen(mut open, mut known, move start)
+    while open.try_pop() is .Some(p) {
+        let t = d.main.node_trees.at(p.tree)
+        let .Some(ni) = node_index(t, p.node) else { continue }
+        let n = t.nodes[ni]
+        if p.output {
+            if p.socket >= n.outputs.len() { continue }
+            let from = closures_around(t, n.name, true)
+            for l in t.links {
+                if l.from_node != n.name || l.from_socket != n.outputs[p.socket].identifier || live(t, l) is .None { continue }
+                let i = index_of(t.nodes[at(t, l.to_node)].inputs, l.to_socket) ?? 0
+                let into = [z.clone() for z in closures_around(t, l.to_node, false) if !from.contains(z)]
+                let .Some(scope) = enter_closures(d, mut tr, p.scope, p.tree, into) else { continue }
+                add_seen(mut open, mut known, Seen { scope, tree: p.tree, node: l.to_node.clone(), socket: i, output: false, keys: p.keys.clone() })
+            }
+            continue
+        }
+        if p.socket >= n.inputs.len() { continue }
+        let id = n.inputs[p.socket].identifier.clone()
+        if n.mute {
+            for o in 0..n.outputs.len() { if passes_through(t, n, o) is .Some(i) && i == p.socket { add_seen(mut open, mut known, here(p, n.name, o, true, p.keys)) } }
+            continue
+        }
+        if p.keys.is_empty() && reaches(n, p, goal) { found.push(p.clone()); if every { continue }; break }
+        if is_reroute(n) { add_seen(mut open, mut known, here(p, n.name, 0, true, p.keys)); continue }
+        if n.bl_idname == group_type(t.kind) {
+            let group = ptr_setting(n.settings, "node_tree")
+            let .Some(g) = d.main.node_trees.get(group) else { continue }
+            let scope = scope_of(mut tr, Scope { kind: .Group, up: p.scope, tree: p.tree, node: n.name.clone() })
+            for x in g.nodes {
+                if x.bl_idname != "NodeGroupInput" { continue }
+                if index_of(x.outputs, id) is .Some(o) && g.links.any({ l => l.from_node == x.name && l.from_socket == id }) { add_seen(mut open, mut known, Seen { scope, tree: group, node: x.name.clone(), socket: o, output: true, keys: p.keys.clone() }) }
+            }
+            continue
+        }
+        match n.bl_idname {
+            "NodeGroupOutput" => {
+                let s = tr.scopes[p.scope]
+                if !(s.kind is .Group) { continue }
+                let caller = d.main.node_trees.at(s.tree)
+                if index_of(caller.nodes[at(caller, s.node)].outputs, id) is .Some(o) { add_seen(mut open, mut known, Seen { scope: s.up, tree: s.tree, node: s.node.clone(), socket: o, output: true, keys: p.keys.clone() }) }
+            },
+            "NodeCombineBundle" => if item_at(n, "bundle_items", p.socket) is .Some(name) { let keys = p.keys.clone(); keys.push(name.clone()); add_seen(mut open, mut known, here(p, n.name, 0, true, keys)) },
+            "NodeSeparateBundle" => {
+                if p.keys.is_empty() { continue }
+                let keys = p.keys.clone()
+                let last = keys.try_pop() ?? ""
+                for o in items_named(n, "bundle_items", last) { add_seen(mut open, mut known, here(p, n.name, o, true, keys)) }
+            },
+            "NodeClosureOutput" => {
+                let .Some(key) = item_at(n, "output_items", p.socket) else { continue }
+                // The closure itself lies outside of its zone.
+                let outside = if tr.scopes[p.scope].kind is .Closure { tr.scopes[p.scope].source } else { p.scope }
+                for x in trace_on(d, mut tr, Seen { scope: outside, tree: p.tree, node: n.name.clone(), socket: 0, output: true }, .Evaluate, true) {
+                    let far = d.main.node_trees.at(x.tree)
+                    let e = far.nodes[at(far, x.node)]
+                    if e.bl_idname != "NodeEvaluateClosure" { continue }
+                    for o in items_named(e, "output_items", key) { add_seen(mut open, mut known, Seen { scope: x.scope, tree: x.tree, node: x.node.clone(), socket: o, output: true, keys: p.keys.clone() }) }
+                }
+            },
+            "NodeEvaluateClosure" => {
+                if p.socket == 0 { continue }
+                let .Some(key) = item_at(n, "input_items", p.socket - 1) else { continue }
+                for x in trace_back(d, mut tr, here(p, n.name, 0, false, []), .Closure, true) {
+                    let far = d.main.node_trees.at(x.tree)
+                    let .Some((first, _)) = zone_of(far, x.node) else { continue }
+                    let .Some(scope) = evaluated(mut tr, p, x.scope, x.node) else { continue }
+                    for o in items_named(far.nodes[at(far, x.node)], "input_items", key) { add_seen(mut open, mut known, Seen { scope, tree: x.tree, node: first.clone(), socket: o, output: true, keys: p.keys.clone() }) }
+                }
+            },
+            "GeometryNodeSimulationInput" => add_seen(mut open, mut known, here(p, n.name, p.socket + 1, true, p.keys)),
+            "GeometryNodeSimulationOutput" => if p.socket >= 1 { add_seen(mut open, mut known, here(p, n.name, p.socket - 1, true, p.keys)) },
+            "GeometryNodeRepeatInput" => if p.socket >= 1 {
+                add_seen(mut open, mut known, here(p, n.name, p.socket, true, p.keys))
+                if zone_of(t, n.name) is .Some((_, end)) { add_seen(mut open, mut known, here(p, end, p.socket - 1, true, p.keys)) }
+            },
+            "GeometryNodeRepeatOutput" => add_seen(mut open, mut known, here(p, n.name, p.socket, true, p.keys)),
+            "GeometryNodeBake" => if n.inputs[p.socket].type is .Bundle { add_seen(mut open, mut known, here(p, n.name, p.socket, true, p.keys)) },
+            "GeometryNodeXPBDSolver" => if p.socket == 0 && first_bundle(n) is .Some(o) { add_seen(mut open, mut known, here(p, n.name, o, true, p.keys)) },
+            _ => {},
+        }
+    }
+    tr.depth -= 1
+    found
+}
+priv fn here(p: Seen, node: str, socket: u64, output: bool, keys: Vec<str>) -> Seen { Seen { scope: p.scope, tree: p.tree, node: node.clone(), socket, output, keys: keys.clone() } }
+priv fn first_bundle(n: core.Node) -> Option<u64> { n.outputs.find_index { s => s.type is .Bundle } }
+
+/// Where the value of a socket comes from: `find_origin_sockets_through_contexts`.
+priv fn trace_back(d: core.Doc, mut tr: Tracer, move start: Seen, goal: Goal, every: bool) -> Vec<Seen> {
+    let found: Vec<Seen> = []
+    if tr.depth > 32 { return found }
+    tr.depth += 1
+    let (open, known): (Vec<Seen>, Vec<str>) = ([], [])
+    add_seen(mut open, mut known, move start)
+    while open.try_pop() is .Some(p) {
+        let t = d.main.node_trees.at(p.tree)
+        let .Some(ni) = node_index(t, p.node) else { continue }
+        let n = t.nodes[ni]
+        if !p.output {
+            if p.keys.is_empty() && reaches(n, p, goal) { found.push(p.clone()); if every { continue }; break }
+            if p.socket >= n.inputs.len() { continue }
+            let to = closures_around(t, n.name, false)
+            for l in t.links {
+                if l.to_node != n.name || l.to_socket != n.inputs[p.socket].identifier || live(t, l) is .None { continue }
+                let around = closures_around(t, l.from_node, true)
+                if around.any({ z => !to.contains(z) }) { continue }
+                let scope = p.scope
+                for z in to { if !around.contains(z) && tr.scopes[scope].kind is .Closure { scope = tr.scopes[scope].source } }
+                let o = index_of(t.nodes[at(t, l.from_node)].outputs, l.from_socket) ?? 0
+                add_seen(mut open, mut known, Seen { scope, tree: p.tree, node: l.from_node.clone(), socket: o, output: true, keys: p.keys.clone() })
+            }
+            continue
+        }
+        if p.socket >= n.outputs.len() { continue }
+        let id = n.outputs[p.socket].identifier.clone()
+        if n.mute { if passes_through(t, n, p.socket) is .Some(i) { add_seen(mut open, mut known, here(p, n.name, i, false, p.keys)) }; continue }
+        if p.keys.is_empty() && reaches(n, p, goal) { found.push(p.clone()); if every { continue }; break }
+        if is_reroute(n) { add_seen(mut open, mut known, here(p, n.name, 0, false, p.keys)); continue }
+        if n.bl_idname == group_type(t.kind) {
+            let group = ptr_setting(n.settings, "node_tree")
+            let .Some(g) = d.main.node_trees.get(group) else { continue }
+            let end = g.nodes.find_index { x => x.bl_idname == "NodeGroupOutput" && flag_setting(x.settings, "is_active_output", true) }
+            let .Some(k) = end else { continue }
+            let scope = scope_of(mut tr, Scope { kind: .Group, up: p.scope, tree: p.tree, node: n.name.clone() })
+            if index_of(g.nodes[k].inputs, id) is .Some(i) { add_seen(mut open, mut known, Seen { scope, tree: group, node: g.nodes[k].name.clone(), socket: i, output: false, keys: p.keys.clone() }) }
+            continue
+        }
+        match n.bl_idname {
+            "NodeGroupInput" => {
+                let s = tr.scopes[p.scope]
+                if !(s.kind is .Group) { continue }
+                let caller = d.main.node_trees.at(s.tree)
+                if index_of(caller.nodes[at(caller, s.node)].inputs, id) is .Some(i) { add_seen(mut open, mut known, Seen { scope: s.up, tree: s.tree, node: s.node.clone(), socket: i, output: false, keys: p.keys.clone() }) }
+            },
+            "NodeJoinBundle" => add_seen(mut open, mut known, here(p, n.name, 0, false, p.keys)),
+            "NodeEvaluateClosure" => {
+                let .Some(key) = item_at(n, "output_items", p.socket) else { continue }
+                for x in trace_back(d, mut tr, here(p, n.name, 0, false, []), .Closure, true) {
+                    let far = d.main.node_trees.at(x.tree)
+                    let .Some(scope) = evaluated(mut tr, p, x.scope, x.node) else { continue }
+                    for i in items_named(far.nodes[at(far, x.node)], "output_items", key) { add_seen(mut open, mut known, Seen { scope, tree: x.tree, node: x.node.clone(), socket: i, output: false, keys: p.keys.clone() }) }
+                }
+            },
+            "NodeClosureInput" => {
+                let .Some((_, end)) = zone_of(t, n.name) else { continue }
+                let .Some(key) = item_at(t.nodes[at(t, end)], "input_items", p.socket) else { continue }
+                let outside = if tr.scopes[p.scope].kind is .Closure { tr.scopes[p.scope].source } else { p.scope }
+                for x in trace_on(d, mut tr, Seen { scope: outside, tree: p.tree, node: end.clone(), socket: 0, output: true }, .Evaluate, true) {
+                    let far = d.main.node_trees.at(x.tree)
+                    let e = far.nodes[at(far, x.node)]
+                    if e.bl_idname != "NodeEvaluateClosure" { continue }
+                    for i in items_named(e, "input_items", key) { add_seen(mut open, mut known, Seen { scope: x.scope, tree: x.tree, node: x.node.clone(), socket: i + 1, output: false, keys: p.keys.clone() }) }
+                }
+            },
+            "NodeCombineBundle" => {
+                if p.keys.is_empty() { continue }
+                let keys = p.keys.clone()
+                let last = keys.try_pop() ?? ""
+                for i in items_named(n, "bundle_items", last) { add_seen(mut open, mut known, here(p, n.name, i, false, keys)) }
+            },
+            "NodeSeparateBundle" => if item_at(n, "bundle_items", p.socket) is .Some(name) { let keys = p.keys.clone(); keys.push(name.clone()); add_seen(mut open, mut known, here(p, n.name, 0, false, keys)) },
+            "GeometryNodeSimulationInput" => if p.socket >= 1 { add_seen(mut open, mut known, here(p, n.name, p.socket - 1, false, p.keys)) },
+            "GeometryNodeSimulationOutput" => add_seen(mut open, mut known, here(p, n.name, p.socket + 1, false, p.keys)),
+            "GeometryNodeRepeatInput" => if p.socket >= 1 { add_seen(mut open, mut known, here(p, n.name, p.socket, false, p.keys)) },
+            "GeometryNodeRepeatOutput" => {
+                add_seen(mut open, mut known, here(p, n.name, p.socket, false, p.keys))
+                if zone_of(t, n.name) is .Some((first, _)) { add_seen(mut open, mut known, here(p, first, p.socket + 1, false, p.keys)) }
+            },
+            "GeometryNodeBake" => if n.outputs[p.socket].type is .Bundle { add_seen(mut open, mut known, here(p, n.name, p.socket, false, p.keys)) },
+            "GeometryNodeXPBDSolver" => if first_bundle(n) is .Some(o) && o == p.socket { add_seen(mut open, mut known, here(p, n.name, 0, false, p.keys)) },
+            _ => {},
+        }
+    }
+    tr.depth -= 1
+    found
+}
+
+/// The items of a node, each with the socket it gives it on this side of `end`.
+priv fn slots(t: core.NodeTree, n: core.Node, key: str, end: core.Node, output: bool, auto: bool) -> Vec<Slot> {
+    let all = list_of(n, key)
+    let skip: u64 = if n.bl_idname == "NodeEvaluateClosure" && !output { 1 } else { 0 }
+    let out: Vec<Slot> = []
+    for i in 0..all.len() {
+        let said = word(all[i], "structure_type")
+        let structure = if said != "" && said != "AUTO" { said } else if auto { "AUTO" } else { structure_word(if output { wanted_structure(t, end, i + skip, 0) } else { fed_structure(t, end, i + skip, 0) }) }
+        out.push(Slot { key: word(all[i], "name"), type: word(all[i], "socket_type"), structure })
+    }
+    out
+}
+priv fn structure_word(c: str) -> str { match c { "S" => "SINGLE", "F" => "FIELD", "G" => "GRID", "L" => "LIST", _ => "DYNAMIC" } }
+
+/// The letters STRUCTURES has for a socket.
+priv fn structure_of(id: str, socket: str, output: bool) -> str {
+    let from = STRUCTURES.find("$id\t") ?? return ""
+    let line = STRUCTURES[from..from + (STRUCTURES[from..].find("\n") ?? STRUCTURES.len() - from)]
+    let parts = [x.clone() for x in line.split("\t")]
+    let k: u64 = if output { 1 } else { 2 }
+    if parts.len() <= k { return "" }
+    for x in parts[k].split("|") { if x.starts_with("$socket=") { return x[socket.len() + 1..].clone() } }
+    ""
+}
+
+/// What an input gets, a small part of `structure_type_inferencing.cc`: what comes out of the nodes before it.
+priv fn fed_structure(t: core.NodeTree, n: core.Node, i: u64, depth: u64) -> str {
+    if i >= n.inputs.len() || depth > 64 { return "D" }
+    let found = ""
+    for l in t.links {
+        if l.to_node != n.name || l.to_socket != n.inputs[i].identifier || live(t, l) is .None { continue }
+        let from = t.nodes[at(t, l.from_node)]
+        let o = index_of(from.outputs, l.from_socket) ?? 0
+        found = given_structure(t, from, o, depth + 1)
+    }
+    if found == "" { "S" } else { found }
+}
+priv fn given_structure(t: core.NodeTree, n: core.Node, o: u64, depth: u64) -> str {
+    if is_reroute(n) { return fed_structure(t, n, 0, depth) }
+    if !(is_plain(n.outputs[o].type) || n.outputs[o].type is .Rotation | .Matrix | .IntVector) { return "S" }
+    if n.bl_idname is "NodeGroupInput" | "NodeClosureInput" | "NodeSeparateBundle" | "NodeEvaluateClosure" { return "D" }
+    let said = structure_of(n.bl_idname, n.outputs[o].identifier, true)
+    if said.len() == 2 && said[..1] == said[1..] { return said[..1].clone() }
+    if said == "" && n.bl_idname != group_type(t.kind) { return "S" }
+    let all = [fed_structure(t, n, i, depth) for i in 0..n.inputs.len()]
+    for c in ["G", "L", "D", "F"] { if all.contains(c) { return if c == "F" && said != "" { said[1..].clone() } else { c.clone() } } }
+    if said == "" { "S" } else { said[..1].clone() }
+}
+/// What an output has to be for the inputs it goes to.
+priv fn wanted_structure(t: core.NodeTree, n: core.Node, o: u64, depth: u64) -> str {
+    if o >= n.outputs.len() || depth > 64 { return "D" }
+    let all: Vec<str> = []
+    for l in t.links {
+        if l.from_node != n.name || l.from_socket != n.outputs[o].identifier || live(t, l) is .None { continue }
+        let to = t.nodes[at(t, l.to_node)]
+        all.push(if is_reroute(to) { wanted_structure(t, to, 0, depth + 1) } else { structure_of(to.bl_idname, l.to_socket, false) })
+    }
+    for c in ["S", "G", "L", "F"] { if all.contains(c) { return c.clone() } }
+    "D"
+}
+
+/// What a node says about the bundle or closure it takes or makes.
+priv fn signature(t: core.NodeTree, n: core.Node, auto: bool) -> Signature {
+    let defined = flag_setting(n.settings, "define_signature", false)
+    match n.bl_idname {
+        "NodeCombineBundle" => Signature { outputs: slots(t, n, "bundle_items", n, false, auto), defined },
+        "NodeSeparateBundle" => Signature { outputs: slots(t, n, "bundle_items", n, true, auto), defined },
+        "GeometryNodeClosureToList" => Signature { inputs: [Slot { key: "Index", type: "INT", structure: "SINGLE" }], outputs: slots(t, n, "list_items", n, true, true), defined: true },
+        "NodeEvaluateClosure" => Signature { inputs: slots(t, n, "input_items", n, false, auto || defined), outputs: slots(t, n, "output_items", n, true, auto || defined), defined },
+        _ => {
+            let first = if zone_of(t, n.name) is .Some((x, _)) { t.nodes[at(t, x)].clone() } else { n.clone() }
+            Signature { inputs: slots(t, n, "input_items", first, true, auto), outputs: slots(t, n, "output_items", n, false, auto), defined }
+        },
+    }
+}
+
+/// The bundles Blender knows by their type, with what a value starts as where that is not 0: `physics_bundles`.
+const TYPED: [(str, str); 13] = [
+    ("Blender.Collider.Mesh", "filter STRING, geometry GEOMETRY, margin FLOAT, friction FLOAT, compliance FLOAT, deforming BOOLEAN, use_edge_contacts BOOLEAN, is_boundary BOOLEAN, error_threshold FLOAT 0.001"),
+    ("Blender.Damping", "filter STRING, linear_damping FLOAT, angular_damping FLOAT"),
+    ("Blender.Constraint.PinPosition", "filter STRING, selection BOOLEAN 1, position VECTOR, compliance FLOAT, error_threshold FLOAT 0.001, lambda_attribute STRING"),
+    ("Blender.Constraint.PinRotation", "filter STRING, selection BOOLEAN 1, rotation ROTATION, compliance FLOAT, error_threshold FLOAT 0.01"),
+    ("Blender.CollisionContacts", "filter STRING"),
+    ("Blender.Constraint.RodStretchShear", "filter STRING, rest_length FLOAT, compliance FLOAT 0.0001, error_threshold FLOAT 0.001, lambda_position_attribute STRING, lambda_rotation_attribute STRING"),
+    ("Blender.Constraint.RodBendTwist", "filter STRING, rest_bend_rotation ROTATION, compliance FLOAT 0.0001, error_threshold FLOAT 0.01"),
+    ("Blender.Constraint.EdgeLength", "filter STRING, rest_length FLOAT, compliance FLOAT 0.0001, error_threshold FLOAT 0.001"),
+    ("Blender.Constraint.CrossEdgeLength", "filter STRING, rest_position VECTOR, compliance FLOAT 0.0001, error_threshold FLOAT 0.001"),
+    ("Blender.Force", "filter STRING, closure CLOSURE"),
+    ("Blender.CustomEffector.Geometry", "filter STRING, stage STRING, closure CLOSURE"),
+    ("Blender.CustomEffector.World", "stage STRING, closure CLOSURE"),
+    ("Blender.XPBDSolverData", "residual_error FLOAT"),
+]
+
+/// Gives the new sockets of a typed bundle the values they start with.
+priv fn typed_defaults(mut n: core.Node, old: Vec<Slot>) {
+    let .Some(i) = n.inputs.find_index({ s => s.type is .String && s.name == "Type" }) else { return }
+    let .Str(name) = n.inputs[i].default_value else { return }
+    let .Some(k) = TYPED.find_index({ t => t.0 == name }) else { return }
+    for x in TYPED[k].1.split(", ") {
+        let words = [w.clone() for w in x.split(" ")]
+        if words.len() < 3 || old.any({ o => o.key == words[0] }) { continue }
+        for s in mut n.inputs { if s.name == words[0] { s.default_value = if s.type is .Boolean { .Bool(true) } else { .Single((scalar(words[2]).as_f64() ?? 0.0).to_f32()) } } }
+    }
+}
+
+/// What a bundle has to hold that says of itself which type it is.
+priv fn typed_bundle(n: core.Node) -> Vec<Slot> {
+    let .Some(i) = n.inputs.find_index({ s => s.type is .String && s.name == "Type" }) else { return [] }
+    let .Str(name) = n.inputs[i].default_value else { return [] }
+    let .Some(k) = TYPED.find_index({ t => t.0 == name }) else { return [] }
+    let out: Vec<Slot> = [Slot { key: "Type", type: "STRING", structure: "AUTO" }]
+    for x in TYPED[k].1.split(", ") { let words = [w.clone() for w in x.split(" ")]; if words.len() >= 2 { out.push(Slot { key: words[0].clone(), type: words[1].clone(), structure: "AUTO" }) } }
+    out
+}
+
+/// `gather_linked_*_signatures`.
+priv fn linked(d: core.Doc, mut tr: Tracer, move from: Seen, goal: Goal) -> Vec<Signature> {
+    let out: Vec<Signature> = []
+    let back = goal is .Bundle | .Closure
+    for x in if back { trace_back(d, mut tr, move from, goal, true) } else { trace_on(d, mut tr, move from, goal, true) } {
+        let t = d.main.node_trees.at(x.tree)
+        let n = t.nodes[at(t, x.node)]
+        if n.bl_idname != "NodeJoinBundle" { out.push(signature(t, n, false)); continue }
+        let all = Signature { defined: true }
+        // The link on top is the last one made, and comes first.
+        for k in 0..t.links.len() {
+            let l = t.links[t.links.len() - 1 - k]
+            if l.to_node != n.name || live(t, l) is .None { continue }
+            let o = index_of(t.nodes[at(t, l.from_node)].outputs, l.from_socket) ?? 0
+            for s in linked(d, mut tr, here(x, l.from_node, o, true, []), .Bundle) {
+                if !s.defined { all.defined = false }
+                for i in s.outputs { if !all.outputs.any({ y => y.key == i.key }) { all.outputs.push(i.clone()) } }
+            }
+        }
+        out.push(move all)
+    }
+    out
+}
+
+priv fn merge(mut into: Vec<Slot>, from: Vec<Slot>) -> bool {
+    for x in from {
+        let .Some(i) = into.find_index({ y => y.key == x.key }) else { into.push(x.clone()); continue }
+        if into[i].type != x.type { return false }
+        if into[i].structure != x.structure { into[i].structure = "DYNAMIC" }
+    }
+    true
+}
+
+/// The items for a signature. One that was there keeps its number, and with it its links.
+priv fn as_items(old: Vec<core.Value>, all: Vec<Slot>) -> Vec<core.Value> {
+    let next = next_item(old)
+    let out: Vec<core.Value> = []
+    for s in all {
+        let v = with_field(with_field(with_field(core.read_all(geonodes.SocketItem {}, std.u64.MAX), "name", .Str(s.key.clone())), "socket_type", .Str(s.type.clone())), "structure_type", .Str(s.structure.clone()))
+        let id = next
+        if old.find_index({ x => word(x, "name") == s.key }) is .Some(i) { id = count_in(old[i], "identifier") } else { next += 1 }
+        out.push(with_field(v, "identifier", .Int(id)))
+    }
+    out
+}
+
+/// `sync_node`. Answers what there is to say when nothing was done.
+priv fn sync_node(mut c: ops.Context, name: str) -> str fails { ops.Error } {
+    let e = begin(mut c)?
+    let .Some(i) = node_index(e.tree, name) else { return "" }
+    let node = e.tree.nodes[i].name.clone()
+    let id = e.tree.nodes[i].bl_idname.clone()
+    if id == "NodeClosureInput" { let .Some((_, end)) = zone_of(e.tree, node) else { return "" }; node = end; id = "NodeClosureOutput" }
+    let n = e.tree.nodes[at(e.tree, node)].clone()
+    let (goal, socket): (Goal, u64) = match id {
+        "NodeSeparateBundle" => (.Bundle, 0), "NodeCombineBundle" => (.Split, 0), "NodeClosureOutput" => (.Evaluate, 0), "NodeEvaluateClosure" => (.Closure, 0),
+        "GeometryNodeClosureToList" => (.Closure, n.inputs.find_index({ s => s.type is .Closure }) ?? 0),
+        _ => return "",
+    }
+    let output = id is "NodeCombineBundle" | "NodeClosureOutput"
+    let what = if goal is .Bundle | .Split { "bundle" } else { "closure" }
+    let tr = Tracer { scopes: [Scope {}] }
+    let scope: u64 = 0
+    let tree = e.space.source(c.doc).1
+    let all: Vec<Signature> = []
+    // The way into the group that is edited, and into the closures around the node.
+    let ok = true
+    for l in e.space.path {
+        let .Some(next) = enter_closures(c.doc, mut tr, scope, tree, closures_around(c.doc.main.node_trees.at(tree), l.node, false)) else { ok = false; break }
+        scope = scope_of(mut tr, Scope { kind: .Group, up: next, tree, node: l.node.clone() })
+        tree = l.node_tree
+    }
+    if ok && enter_closures(c.doc, mut tr, scope, tree, closures_around(c.doc.main.node_trees.at(tree), node, output)) is .Some(at) {
+        let known: Vec<Slot> = if id == "NodeCombineBundle" { typed_bundle(n) } else { [] }
+        all = if known.is_empty() { linked(c.doc, mut tr, Seen { scope: at, tree, node: node.clone(), socket, output }, goal) } else { [Signature { outputs: known, defined: true }] }
+    }
+    if all.is_empty() { return "No $what signature found" }
+    let new = Signature {}
+    for s in all { if !merge(mut new.inputs, s.inputs) || !merge(mut new.outputs, s.outputs) { return "Found conflicting $what signatures" } }
+    if id != "GeometryNodeClosureToList" && !all.any({ s => s.defined }) {
+        for s in mut new.inputs { s.structure = "AUTO" }
+        for s in mut new.outputs { s.structure = "AUTO" }
+    }
+    let old = signature(e.tree, n, true)
+    if old.inputs == new.inputs && old.outputs == new.outputs { return "" }
+    let keys = if what == "bundle" { ("", "bundle_items") } else if id == "GeometryNodeClosureToList" { ("", "list_items") } else { ("input_items", "output_items") }
+    let k = at(e.tree, node)
+    if keys.0 != "" { set_setting(mut e.tree.nodes[k], keys.0, .List(as_items(list_of(n, keys.0), new.inputs))) }
+    set_setting(mut e.tree.nodes[k], keys.1, .List(as_items(list_of(n, keys.1), new.outputs)))
+    if id == "NodeCombineBundle" {
+        settle(c.types, c.doc, mut e.tree)
+        typed_defaults(mut e.tree.nodes[k], old.outputs)
+    }
+    if id == "NodeClosureOutput" {
+        settle(c.types, c.doc, mut e.tree)
+        // What is new on both sides under one name goes straight through.
+        let .Some((first, _)) = zone_of(e.tree, node) else { return "" }
+        let (a, b) = (at(e.tree, first), at(e.tree, node))
+        for x in 0..new.inputs.len() { for y in 0..new.outputs.len() {
+            let key = new.inputs[x].key.clone()
+            if key != new.outputs[y].key || old.inputs.any({ s => s.key == key }) || old.outputs.any({ s => s.key == key }) { continue }
+            let (from, to) = (e.tree.nodes[a].outputs[x].clone(), e.tree.nodes[b].inputs[y].clone())
+            if can_convert(e.tree.kind, from.type, to.type) { e.tree.links.push(core.Link { from_node: first.clone(), from_socket: from.identifier.clone(), to_node: node.clone(), to_socket: to.identifier.clone() }) }
+        } }
+    }
+    let _ = finish(mut c, move e)
+    ""
+}
+
+/// Update sockets to match what is actually used
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.sockets_sync", name: "Sync Sockets")
+pub struct SocketsSync {
+    node_name: str = "",
+}
+impl ops.Operator for SocketsSync {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        let names = [n.name.clone() for n in e.tree.nodes if if p.node_name == "" { n.select } else { n.name == p.node_name }]
+        if names.is_empty() { return .Cancelled }
+        for n in names { let said = sync_node(mut c, n)?; if said != "" { c.info(said) } }
+        .Finished
+    }
+}

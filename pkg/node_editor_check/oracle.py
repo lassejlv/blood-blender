@@ -8,7 +8,7 @@ Blender with a window is started, and it answers one case after the other. A cas
     nodes      {"t": type, "n": name, "at": [x, y], "s": selected, "p": frame, "set": {property: value}, "in": {socket: value},
                 "group": a name in groups, "hide", "mute", "w", "label", "color", "closed", "hidden": [sockets]}
     links      [from, socket, to, socket, muted]
-    items      in a node, {list: [[type, name]]} instead of the items it starts with
+    items      in a node, {list: [[type, name, structure type]]} instead of the items it starts with
     pairs      the two ends of a zone
     active     a node
     interface  ["INPUT" or "OUTPUT", name, socket type, panel, {property: value}] or ["PANEL", name, panel, closed]
@@ -125,7 +125,9 @@ def build(tree, spec):
         for key, items in n.get("items", {}).items():
             getattr(node, key).clear()
             for i in items:
-                getattr(node, key).new(*i)
+                made = getattr(node, key).new(*i[:2])
+                if len(i) > 2:
+                    made.structure_type = i[2]
         for k, v in n.get("set", {}).items():
             setattr(node, k, v)
         node.location = n.get("at", (0, 0))
@@ -180,6 +182,8 @@ def look(tree, feature):
             names.append("  shortcut %d" % n.ui_shortcut)
         if hasattr(n, "bake_items"):
             names.append("  item %d of %d" % (n.active_index, len(n.bake_items)))
+        if feature.endswith("sockets_sync"):
+            names += ["  %s: %s %s %s" % (key, i.name, i.socket_type, i.structure_type) for key in ("bundle_items", "input_items", "output_items", "list_items") for i in getattr(n, key, ())]
         if getattr(n, "paired_output", None):
             names.append("  paired with " + n.paired_output.name)
         if n.bl_idname in ("ShaderNodeRGB", "CompositorNodeRGB"):

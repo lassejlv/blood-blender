@@ -88,6 +88,7 @@ exec((Path(__file__).parent / "cases_view.py").read_text())
 exec((Path(__file__).parent / "cases_mouse.py").read_text())
 exec((Path(__file__).parent / "cases_window.py").read_text())
 exec((Path(__file__).parent / "cases_compositor.py").read_text())
+exec((Path(__file__).parent / "cases_sync.py").read_text())
 
 out = {"license": "SPDX-License-Identifier: GPL-3.0-or-later", "port": {"entry": "node_editor_check.main"}, "checks": CHECKS}
 (Path(__file__).parent / "parity.json").write_text(json.dumps(out, indent=None, separators=(",", ":")).replace("},{\"name\"", "},\n{\"name\"") + "\n")
