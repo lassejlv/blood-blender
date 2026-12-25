@@ -7,7 +7,7 @@ import os
 from _blood import call
 
 from .data import new_block
-from .rna import bpy_prop_array, clamp, function, getter, raw_getter, setter, struct, to_python
+from .rna import CollectionSource, bpy_prop_array, class_of, function, getter, make as make_struct, raw_getter, setter, sources, struct
 
 struct("Image").find("pixels").is_array = True
 #: What Blender keeps with the pixels, by image: the file format, pixels a metre.
@@ -25,6 +25,26 @@ def format_of(data):
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "WEBP"
     return "AVIF" if data[4:12] == b"ftypavif" else "TARGA"
+
+
+def planes_of(data, format):
+    """How many channels the file has, for the formats whose reader does not say so."""
+    if format == "BMP":
+        return 4 if int.from_bytes(data[28:30], "little") == 32 else 3
+    if format == "HDR":
+        return 4
+    if format == "WEBP":
+        has = data[20] & 16 if data[12:16] == b"VP8X" else int.from_bytes(data[21:25], "little") >> 28 & 1 if data[12:16] == b"VP8L" else 0
+        return 4 if has else 3
+    if format == "OPEN_EXR":
+        at = data.find(b"channels\0chlist\0") + 20
+        names = []
+        while data[at]:
+            end = data.index(b"\0", at)
+            names.append(data[at:end].decode())
+            at = end + 17
+        return 4 if "A" in names else 3 if len(names) > 1 else 1
+    return None
 
 
 def full_path(image, path=None):
@@ -47,14 +67,19 @@ def ready(image):
         make(image, KEPT.get(n, {}).get("planes", 4))
         return True
     try:
-        with open(full_path(image), "rb") as f:
-            data = f.read()
+        data = KEPT.get(n, {}).get("packed")
+        if data is None:
+            with open(full_path(image), "rb") as f:
+                data = f.read()
         call("img.read", False, n, data, field(image, "colorspace_settings.name"))
     except (OSError, RuntimeError):
         BAD.add(n)
         return False
     w, h, floats, planes, dirty, space = call("img.info", False, n)
-    KEPT[n] = {"format": format_of(data), "ppm": density(data)}
+    KEPT[n] = {**KEPT.get(n, {}), "format": format_of(data), "ppm": density(data)}
+    planes = planes_of(data, KEPT[n]["format"])
+    if planes:
+        call("img.planes", False, n, planes)
     if not field(image, "colorspace_settings.name"):
         call("doc.set", n, "colorspace_settings.name", space)
     if KEPT[n]["format"] in ("OPEN_EXR", "HDR"):
@@ -276,6 +301,61 @@ def scale(self, width, height, frame=0, tile_index=0):
     if not ready(self):
         raise RuntimeError("Error: Image '%s' failed to load image buffer\n" % self.name)
     call("img.scale", False, self._id, width, height)
+
+
+@getter("ColorManagedInputColorspaceSettings.is_data")
+def is_data(self):
+    return self.name == "Non-Color"
+
+
+def file_bytes(image):
+    planes = info(image)[3]
+    return call("img.write", False, image._id, {"file_format": file_format(image), "color_mode": {1: "BW", 3: "RGB"}.get(planes, "RGBA"), "color_depth": "32" if file_format(image) in ("OPEN_EXR", "HDR") else "8"})
+
+
+@function("Image.pack")
+def pack(self, data=b"", data_len=0):
+    """The pixels as a file inside the document. The document has no place for it, so it is there while the program runs."""
+    if data:
+        packed = data[:data_len] if data_len else data
+        packed = packed.encode("utf-8", "surrogateescape") if isinstance(packed, str) else packed
+        forget(self)
+    elif not ready(self):
+        raise RuntimeError("Error: Image '%s' does not have any image data\n" % self.name)
+    elif not info(self)[4] and self.source == "FILE" and os.path.isfile(full_path(self)):
+        with open(full_path(self), "rb") as f:
+            packed = f.read()
+    else:
+        packed = file_bytes(self)
+    KEPT.setdefault(self._id, {})["packed"] = packed
+    call("doc.set", self._id, "source", "FILE")
+    if call("img.has", False, self._id):
+        call("img.saved", False, self._id)
+
+
+@function("Image.unpack")
+def unpack(self, method="USE_LOCAL"):
+    if "packed" not in KEPT.get(self._id, {}):
+        raise RuntimeError("Error: Image not packed\n")
+    packed = KEPT[self._id].pop("packed")
+    if method in ("USE_LOCAL", "USE_ORIGINAL", "WRITE_LOCAL", "WRITE_ORIGINAL"):
+        with open(full_path(self), "wb") as f:
+            f.write(packed)
+
+
+def packed_struct(data):
+    return make_struct(class_of(struct("PackedFile")), 0, "", {"size": len(data), "data": data.decode("latin-1")})
+
+
+@getter("Image.packed_file")
+def packed_file(self):
+    packed = KEPT.get(self._id, {}).get("packed")
+    return None if packed is None else packed_struct(packed)
+
+
+sources["Image.packed_files"] = CollectionSource(
+    lambda obj: int("packed" in KEPT.get(obj._id, {})),
+    lambda obj, i: make_struct(class_of(struct("ImagePackedFile")), 0, "", {"filepath": field(obj, "filepath"), "view": 0, "tile_number": 1001}))
 
 
 @function("Image.gl_touch", "Image.gl_load")
