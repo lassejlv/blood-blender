@@ -218,6 +218,27 @@ check('uv pack islands', tight, [uv_table(tight, g, {'UV': attribute('UVMap', 'F
 lean = G + 'UVTangent'
 check('uv tangent', lean, [table(lean, g, d, [('Tangent', 'FLOAT_VECTOR')], {'UV': attribute('UVMap', 'FLOAT_VECTOR'), 'Method': m}, count=300, menus=('Method',)) for m in ('Exact', 'Fast') for g in (SUZUV, CUBE) for d in ('CORNER', 'POINT')], (4e-6, 4e-6))
 
+# --- bevel ----------------------------------------------------------------------------------------
+bevel = G + 'MeshBevel'
+BEVELED = [('Vertex Face', 'BOOLEAN', 'FACE'), ('Edge Face', 'BOOLEAN', 'FACE'), ('Outer Edge', 'BOOLEAN', 'EDGE'), ('Mid Edge', 'BOOLEAN', 'EDGE')]
+WIDTHS = ('Start Left Offset', 'Start Right Offset', 'End Left Offset', 'End Right Offset')
+cut = lambda mesh, by=.1, **more: result(bevel, {'Mesh': mesh, 'Affect Kind': 'Edges', **{n: by if not isinstance(by, tuple) else by[i] for i, n in enumerate(WIDTHS)}, **{k.replace('_', ' '): v for k, v in more.items()}}, store=BEVELED, menus=('Affect Kind',))
+nip = lambda mesh, by=.1, **more: result(bevel, {'Mesh': mesh, 'Affect Kind': 'Vertices', 'Offset': by, **{k.replace('_', ' '): v for k, v in more.items()}}, store=BEVELED, menus=('Affect Kind',))
+VARIED = tuple(Field('FLOAT', 20 + i, Min=0, Max=.12) for i in range(4))
+BOX = 'fixture:cube'
+PROFILE = C.shape('profile', {'curves': [1, 0, 0, .9, .5, 0, .6, .4, 0, .5, .9, 0, 0, 1, 0], 'offsets': [0, 5], 'attributes': {'curve_type': {'type': 'INT8', 'domain': 'curve', 'size': 1, 'data': [1]}}})
+SHAPES = (.5, .25, 1, 0, .1, .7)
+NEARLY = (1e-5, 1e-5)
+check('bevel, cube', bevel, [cut(BOX, .3, Segments=n, Shape=x) for n in (1, 2, 3, 4, 5, 8) for x in SHAPES], NEARLY)
+check('bevel, some edges', bevel, [cut(g, .05, Segments=n, Shape=x, Selection=some(seed, p)) for g in (CUBE, SUZ, CYL) for n, x in ((1, .5), (2, .5), (3, .7), (4, 1)) for seed, p in ((3, .3), (5, .6))], NEARLY)
+check('bevel, all edges', bevel, [cut(g, .01, Segments=n) for g in (SUZ, SUZUV, CYL, FINS, PARTS, CONCAVE) for n in (1, 2, 3)], NEARLY)
+check('bevel, widths of their own', bevel, [cut(g, VARIED, Segments=n, Selection=some(8, .5)) for g in (CUBE, CYL) for n in (1, 2, 5)] + [cut(CUBE, (.1, .3, 0, .2), Segments=n) for n in (1, 4)], NEARLY)
+check('bevel, miters', bevel, [cut(g, .06, Segments=n, Miter=m, Spread=x, Selection=some(4, .5)) for g in (CUBE, SUZ, CONCAVE) for n in (1, 2, 3) for m, x in ((True, .05), (some(9), Field('FLOAT', 11, Min=0, Max=.1)))], NEARLY)
+check('bevel, profile', bevel, [cut(CUBE, .3, Segments=n, Profile=PROFILE) for n in (1, 2, 4, 7)] + [cut(CUBE, .2, Segments=n, Profile=PROFILE, Selection=some(3, .5), Miter=True) for n in (3, 4)] + [nip(CUBE, .3, Segments=4, Profile=PROFILE)], NEARLY)
+check('bevel, vertices', bevel, [nip(g, w, Segments=n, Shape=x, Selection=y) for g, w in ((CUBE, .3), (SUZ, .02), (FINS, .1), (PARTS, .1)) for n, x in ((1, .5), (2, .5), (3, .25), (4, .8)) for y in (True, some(6))] + [nip(CUBE, Field('FLOAT', 3, Min=0, Max=.4), Segments=3)], NEARLY)
+check('bevel, attributes', bevel, [cut(g, .02, Segments=n, Selection=y) for g in (RICH, RICH_CYL) for n in (1, 2, 3) for y in (True, some(6, .3))] + [nip(g, .02, Segments=n, Selection=some(6)) for g in (RICH, RICH_CYL) for n in (1, 2, 3)], NEARLY)
+check('bevel, nothing', bevel, [cut(CUBE, 0), cut(CUBE, .1, Selection=False), nip({'join': [CUBE, C.points('bevel_dots', 5)]}, .1)], NEARLY)
+
 # --- node tools ----------------------------------------------------------------------------------
 TOOL = './../geonodes_check/oracle.py:tool'
 def tooled(geometry, mode, inputs=None):
