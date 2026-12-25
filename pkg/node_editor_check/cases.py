@@ -76,6 +76,7 @@ FRAMES = dict(
 exec((Path(__file__).parent / "cases_select.py").read_text())
 exec((Path(__file__).parent / "cases_edit.py").read_text())
 exec((Path(__file__).parent / "cases_groups.py").read_text())
+exec((Path(__file__).parent / "cases_add.py").read_text())
 
 out = {"license": "SPDX-License-Identifier: GPL-3.0-or-later", "port": {"entry": "node_editor_check.main"}, "checks": CHECKS}
 (Path(__file__).parent / "parity.json").write_text(json.dumps(out, indent=None, separators=(",", ":")).replace("},{\"name\"", "},\n{\"name\"") + "\n")

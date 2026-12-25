@@ -17,6 +17,8 @@ Blender with a window is started, and it answers one case after the other. A cas
     before     [operator, properties] that run first; "at" in the properties is a place among the nodes
     props      the properties of the operator. "at", "box", "circle" and "path" instead of them are places among the nodes.
     drag       places for an operator that follows the mouse: the button goes down at the first and up at the last
+    mouse      a place for an operator that only looks at where the mouse is
+    make       {"objects" or another list of bpy.data: [names]} that are there as well. "PKG/" in a directory is the folder of the packages.
     none       the object has no modifier or material
 """
 import atexit
@@ -135,14 +137,33 @@ def number(v):
     return [float(x) for x in v] if hasattr(v, "__len__") else [float(v)]
 
 
-def look(tree):
+def look(tree, feature):
     """A tree in words and numbers."""
+    if feature.endswith("add_reroute"):
+        # Blender takes the sockets in the order of a map of pointers, so which reroute gets which name is chance.
+        for i, n in enumerate(sorted((n for n in tree.nodes if n.name.startswith("Reroute")), key=lambda n: (round(n.location_absolute.y), round(n.location_absolute.x)))):
+            n.name = "Cut %d" % i
+    # The same goes for the place of a new link among those of one input.
+    ranked = not feature.endswith(("group_insert", "group_make"))
     names, places, values, links = [], [], [], []
     for n in sorted(tree.nodes, key=lambda n: n.name):
         flags = "".join(c for c, on in zip("SAMHOPC", (n.select, tree.nodes.active == n, n.mute, n.hide, n.show_options, n.show_preview, n.use_custom_color)) if on)
         names.append("%s | %s | %s | %s | %s" % (n.name, n.bl_idname, n.label, n.parent.name if n.parent else "", flags))
+        for key in ("node_tree", "image", "material"):
+            if getattr(n, key, None):
+                names.append("  %s = %s" % (key, getattr(n, key).name))
+        if getattr(n, "paired_output", None):
+            names.append("  paired with " + n.paired_output.name)
+        if n.bl_idname in ("ShaderNodeRGB", "CompositorNodeRGB"):
+            values += number(n.outputs[0].default_value)
+        if n.bl_idname == "FunctionNodeInputColor":
+            values += number(n.value)
         # A frame that fits its nodes has the size the window gave it.
-        places += [*n.location_absolute, n.width]
+        x, y = n.location_absolute
+        if feature.endswith(("add_image", "add_import_node")) and n.select and tree.nodes.active != n:
+            # These slide below the first one, by heights that are only known once they are drawn. How far they get depends on how fast that is.
+            y = 0
+        places += [x, y, n.width]
         if n.use_custom_color:
             places += [*n.color]
         for side, ss in (("in", n.inputs), ("out", n.outputs)):
@@ -150,12 +171,16 @@ def look(tree):
                 if not s.enabled:
                     continue
                 names.append("  %s %s %s%s%s" % (side, s.name, s.type, " hidden" if s.hide else "", " marked" if s.select else ""))
+                if side == "in" and s.type in ("OBJECT", "COLLECTION", "IMAGE", "MATERIAL") and s.default_value:
+                    names.append("    = " + s.default_value.name)
+                if side == "in" and s.type == "STRING" and s.default_value:
+                    names.append("    = " + s.default_value)
                 if side == "in" and s.type in ("VALUE", "INT", "BOOLEAN", "VECTOR", "RGBA", "ROTATION") and not s.is_linked:
                     values += number(s.default_value)
     for l in tree.links:
         same = sorted(x.multi_input_sort_id for x in tree.links if x.to_socket == l.to_socket)
         links.append("%s.%s > %s.%s%s%s" % (l.from_node.name, l.from_socket.name + "#%d" % list(l.from_node.outputs).index(l.from_socket), l.to_node.name, l.to_socket.name + "#%d" % list(l.to_node.inputs).index(l.to_socket),
-                                            " %d" % same.index(l.multi_input_sort_id) if len(same) > 1 else "", " muted" if l.is_muted else ""))
+                                            " %d" % same.index(l.multi_input_sort_id) if len(same) > 1 and ranked else "", " muted" if l.is_muted else ""))
     face = []
     for i in tree.interface.items_tree:
         face.append("%s %s %s in %s%s" % (i.item_type if i.item_type == "PANEL" else i.in_out, i.name, "" if i.item_type == "PANEL" else i.socket_type, i.parent.name if i.parent and i.parent.index >= 0 else "",
@@ -172,7 +197,7 @@ def everything(space, region, case):
     for prefix, t in trees:
         if t.name == "scratch":
             continue
-        for k, v in look(t).items():
+        for k, v in look(t, case["feature"]).items():
             if v:
                 out[prefix + k] = v
     out["path"] = [p.node_tree.name for p in space.path] if case["tree"] not in ("shader", "world") else ["%d" % len(space.path)]
@@ -198,6 +223,11 @@ def steps(case):
         bpy.data.materials.remove(m)
     for m in list(bpy.data.meshes):
         bpy.data.meshes.remove(m)
+    for m in [*bpy.data.images, *bpy.data.collections]:
+        bpy.data.batch_remove([m])
+    for key, names in case.get("make", {}).items():
+        for name in names:
+            {"objects": lambda: bpy.data.objects.new(name, None), "images": lambda: bpy.data.images.new(name, 4, 4)}.get(key, lambda: getattr(bpy.data, key).new(name))()
     ob = bpy.data.objects.new("Cube", bpy.data.meshes.new("Cube"))
     context.scene.collection.objects.link(ob)
     window.view_layer.objects.active = ob
@@ -262,6 +292,8 @@ def steps(case):
     if "circle" in case:
         props["x"], props["y"] = to(*case["circle"][:2])
         props["radius"] = case["circle"][2]
+    if props.get("directory", "").startswith("PKG/"):
+        props["directory"] = str(Path(__file__).resolve().parents[1]) + props["directory"][3:]
     if "path" in case:
         props["path"] = [{"name": "", "loc": to(*p), "time": 0.0} for p in case["path"]]
     # Drawing sets the cursor to where the mouse is.
@@ -289,6 +321,13 @@ def steps(case):
             event("LEFTMOUSE", "RELEASE", points[-1], **mods)
         for _ in range(4 + int(case.get("wait", 0))):
             yield
+    elif "mouse" in case:
+        x, y = to(*case["mouse"])
+        window.event_simulate(type="MOUSEMOVE", value="NOTHING", x=region.x + x, y=region.y + y)
+        yield
+        yield
+        with context.temp_override(**here):
+            answer = operator("INVOKE_DEFAULT", **props)
     else:
         with context.temp_override(**here):
             try:
