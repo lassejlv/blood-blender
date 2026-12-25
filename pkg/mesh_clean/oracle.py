@@ -5,6 +5,7 @@ A case has mesh, layers (attributes of the mesh file to have, in this order; "x=
 the name x), edit, select, hide, groups (names of vertex groups), active, active_color, render_color,
 active_uv, render_uv, may_cancel and props. others are more objects with the same keys.
 """
+import bmesh
 import bpy
 import numpy
 
@@ -144,3 +145,54 @@ def run(case, w):
         out[ob.name + " names"] = items.text(lines + own + groups)
     changed = named != after or before != [look(ob) for ob in obs]
     return {"out": out, "changed": changed}
+
+
+def keyed(case, w):
+    """Shape keys in edit mode. keys: each has a name, offsets (an attribute of the mesh file to add to the
+    positions), relative (the number of a key) and lock. active: the number of the key to edit."""
+    obs = []
+    for i, spec in enumerate([case, *case.get("others", ())]):
+        raw = items.read(spec["mesh"])
+        me = items.make_mesh({k: v for k, v in raw.items() if k != "attributes"}, "mesh")
+        ob = drivers.add_object("subject" if i == 0 else "other %d" % i, me)
+        base = numpy.array(raw["positions"], numpy.float32)
+        for key in spec["keys"]:
+            block = ob.shape_key_add(name=key["name"], from_mix=False)
+            offsets = raw["attributes"][key["offsets"]]["data"] if key.get("offsets") else [0] * len(base)
+            block.points.foreach_set("co", base + numpy.array(offsets, numpy.float32))
+            block.lock_shape = key.get("lock", False)
+        for key in spec["keys"]:
+            blocks = me.shape_keys.key_blocks
+            blocks[key["name"]].relative_key = blocks[key.get("relative", 0)]
+        if spec["keys"]:
+            ob.active_shape_key_index = spec.get("active", 0)
+        for e in (me.vertices, me.edges, me.polygons):
+            e.foreach_set("select", [False] * len(e))
+        for v in spec["select"]["verts"]:
+            me.vertices[v].select = True
+        ob.select_set(True)
+        obs.append(ob)
+    bpy.context.view_layer.objects.active = obs[0]
+
+    def look():
+        out = {}
+        for ob in obs:
+            bm = bmesh.from_edit_mesh(ob.data)
+            out[ob.name + " shown"] = [x for v in bm.verts for x in v.co]
+            for name, layer in bm.verts.layers.shape.items():
+                out[ob.name + " " + name] = [x for v in bm.verts for x in v[layer]]
+        return out
+
+    with drivers.window_override():
+        bpy.context.tool_settings.mesh_select_mode = (True, False, False)
+        bpy.ops.object.mode_set(mode="EDIT")
+        before = look()
+        try:
+            result = getattr(bpy.ops.mesh, case["feature"].split(".")[2])("EXEC_DEFAULT", **case.get("props", {}))
+        except RuntimeError:
+            result = {"CANCELLED"}
+        after = look()
+        bpy.ops.object.mode_set(mode="OBJECT")
+    out = {k: items.values(v, w, 3) for k, v in after.items()}
+    out["finished"] = items.values(["FINISHED" in result], w)
+    return {"out": out, "changed": before != after}
