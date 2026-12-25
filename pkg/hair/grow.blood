@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports sculpt_add.cc and sculpt_density.cc of source/blender/editors/sculpt_paint/curves,
+// geometry/intern/add_curves_on_mesh.cc, and the sampling of blenkernel/intern/mesh_sample.cc.
+
+namespace hair
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum DensityMode {
+    /// Either add or remove curves depending on the minimum distance of the curves under the cursor
+    @std.Default(default)
+    Auto,
+    /// Add new curves between existing curves, taking the minimum distance into account
+    Add,
+    /// Remove curves whose root points are too close
+    Remove,
+}
+
+/// What new hair is like. With `like_length` and so on it takes after the hair around it instead.
+@derive(Copy)
+pub struct NewHair {
+    amount: u64 = 1,
+    points: u64 = 8,
+    length: f32 = 0.3,
+    radius: f32 = 0.01,
+    like_length: bool = true,
+    like_radius: bool = true,
+    like_shape: bool = true,
+    like_count: bool = true,
+    /// Only on the side of the surface that faces the viewer. Density always does that in the view.
+    front_faces: bool = false,
+    density: DensityMode = .Auto,
+    /// How many places Density tries for each dab, and how far apart roots stay.
+    attempts: u64 = 100,
+    minimum_distance: f32 = 0.1,
+}
+
+/// Places on the surface, in its own space.
+priv struct Spots { uvs: Vec<math.Vec2> = [], at: Vec<math.Vec3> = [], tris: Vec<[u32; 3]> = [], weights: Vec<math.Vec3> = [] }
+
+/// `remove_and_reorder`: the last one takes the place.
+priv fn take_out<T: std.Copy>(mut v: Vec<T>, i: u64) {
+    let last = v.len() - 1
+    if i < last { v.swap(i, last) }
+    let _ = v.try_pop()
+}
+
+priv fn Spots.drop(mut s: Spots, i: u64) {
+    take_out(mut s.at, i)
+    take_out(mut s.tris, i)
+    take_out(mut s.weights, i)
+}
+
+priv fn Ground.uv_at(g: Ground, tri: [u32; 3], w: math.Vec3) -> math.Vec2 {
+    let .Some(uv) = g.uv else { return math.Vec2.ZERO }
+    uv[tri[0].to_u64()].scale(w.x).add(uv[tri[1].to_u64()].scale(w.y)).add(uv[tri[2].to_u64()].scale(w.z))
+}
+
+/// `round_probabilistic`
+priv fn rounded(mut rng: sim.rand.Rng, x: f32) -> u64 { let whole = std.f32.floor(x); let up = x - whole > rng.float(); whole.to_u64() + if up { 1 } else { 0 } }
+
+priv fn turn_of(mut rng: sim.rand.Rng) -> f32 { ((rng.float() * 2.0).to_f64() * std.f64.PI).to_f32() }
+
+/// `sample_surface_points_spherical`: random places inside a ball, about `density` for each unit of area.
+priv fn Ground.in_ball(g: Ground, mut rng: sim.rand.Rng, tris: [u64], at: math.Vec3, radius: f32, density: f32, mut out: Spots) {
+    let large = (std.f64.PI * (radius * radius).to_f64()).to_f32()
+    for k in tris {
+        let tri = g.trees.tris[k]
+        let (a, b, c) = (g.at(tri[0]), g.at(tri[1]), g.at(tri[2]))
+        let area = geom.area_tri_v3(a, b, c)
+        if area < large {
+            for _ in 0..rounded(mut rng, density * area) {
+                let (x, y) = (rng.float(), rng.float())
+                if x + y > 1.0 { x = 1.0 - x; y = 1.0 - y }
+                let w = math.Vec3 { x, y, z: 1.0 - x - y }
+                let p = three(w, a, b, c)
+                if p.distance_sq(at) > radius * radius { continue }
+                out.at.push(p)
+                out.tris.push(tri)
+                out.weights.push(w)
+            }
+            continue
+        }
+        // Points on the plane of a large triangle, inside the circle that the ball cuts out of it.
+        let normal = geom.normal_tri_v3(a, b, c)
+        let flat = at.sub(normal.scale(at.sub(a).dot(normal) / normal.dot(normal)))
+        let circle = radius * radius * (1.0 - std.f32.min(1.0, flat.distance_sq(at) / (radius * radius)))
+        let reach = std.f32.sqrt(circle)
+        let count = rounded(mut rng, density * (std.f64.PI * circle.to_f64()).to_f32())
+        let one = curves.normalize_v3(b.sub(a)).0.scale(reach)
+        let two = curves.normalize_v3(one.cross(one.cross(c.sub(a)))).0.scale(reach)
+        for _ in 0..count {
+            let r = std.f32.sqrt(rng.float())
+            let turn = turn_of(mut rng)
+            let p = flat.add(one.scale(r * curves.cosf(turn))).add(two.scale(r * curves.sinf(turn)))
+            if !geom.isect_point_tri_prism_v3(p, a, b, c) { continue }
+            out.at.push(p)
+            out.tris.push(tri)
+            out.weights.push(geom.interp_weights_tri_v3(a, b, c, p))
+        }
+    }
+}
+
+/// `sample_surface_points_projected`: random places inside a circle of the view.
+priv fn Ground.in_view(g: Ground, mut rng: sim.rand.Rng, d: Dab, flip: math.Vec3, front: bool, tries: u64, most: u64, mut out: Spots) {
+    let found: u64 = 0
+    for _ in 0..tries {
+        if found == most { break }
+        let r = d.radius * std.f32.sqrt(rng.float())
+        let turn = turn_of(mut rng)
+        let (from, to) = d.line(math.Vec2 { x: d.mouse.x + r * curves.cosf(turn), y: d.mouse.y + r * curves.sinf(turn) })
+        let (a, b) = (g.ways.to_surface.transform_point3(flipped(from, flip)), g.ways.to_surface.transform_point3(flipped(to, flip)))
+        let way = curves.normalize_v3(b.sub(a)).0
+        let hit = g.hit(a, way, geom.BVH_RAYCAST_DIST_MAX)
+        if hit.index < 0 || front && way.dot(hit.no) >= 0.0 { continue }
+        let tri = g.trees.tris[hit.index.to_u64()]
+        out.at.push(hit.co)
+        out.tris.push(tri)
+        out.weights.push(g.weights(tri, hit.co))
+        found += 1
+    }
+}
+
+/// `sample_curves_surface_3d_brush`: where the mouse is on the surface, and how large the brush is there.
+fn Ground.ball(g: Ground, d: Dab, radius: f32) -> Option<Ball> {
+    let (from, to) = d.line(d.mouse)
+    let (a, b) = (g.ways.to_surface.transform_point3(from), g.ways.to_surface.transform_point3(to))
+    let hit = g.hit(a, curves.normalize_v3(b.sub(a)).0, geom.BVH_RAYCAST_DIST_MAX)
+    if hit.index < 0 { return .None }
+    let at = g.ways.to_curves.transform_point3(hit.co)
+    let (x, y) = d.line(math.Vec2 { x: d.mouse.x + radius, y: d.mouse.y })
+    .Some(Ball { at, radius: at.distance(geom.closest_to_line_v3(at, x, y).0) })
+}
+
+/// The triangles that a ball can touch, in the order of the mesh. Blender has them in the order of a search tree.
+priv fn Ground.near(g: Ground, at: math.Vec3, radius: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..g.trees.tris.len() {
+        let t = g.trees.tris[k]
+        if geom.closest_on_tri_to_point_v3(at, g.at(t[0]), g.at(t[1]), g.at(t[2])).distance_sq(at) <= radius * radius { out.push(k) }
+    }
+    out
+}
+
+/// `transform_brush_radius`
+priv fn scaled_radius(m: math.Mat4, at: math.Vec3, radius: f32) -> f32 {
+    m.transform_point3(at).distance(m.transform_point3(at.add(math.Vec3 { x: radius, y: 0.0, z: 0.0 })))
+}
+
+/// One new hair at the mouse, or several in the brush.
+fn Stroke.add(mut s: Stroke, mut c: core.Curves, d: Dab, g: Ground) {
+    if !g.exists || g.uv is .None || s.brush.new.amount == 0 { return }
+    let how = s.brush.new
+    let rng = sim.rand.Rng.new(s.seed)
+    let uvs: Vec<math.Vec2> = []
+    let ball: Option<Ball> = if how.amount > 1 && s.brush.sphere { g.ball(d, d.radius) } else { .None }
+    for flip in mirrors(c) {
+        let old = uvs.len()
+        if how.amount == 1 {
+            let (from, to) = d.line(d.mouse)
+            let (a, b) = (g.ways.to_surface.transform_point3(flipped(from, flip)), g.ways.to_surface.transform_point3(flipped(to, flip)))
+            let hit = g.hit(a, curves.normalize_v3(b.sub(a)).0, geom.BVH_RAYCAST_DIST_MAX)
+            if hit.index >= 0 { let t = g.trees.tris[hit.index.to_u64()]; uvs.push(g.uv_at(t, g.weights(t, hit.co))) }
+            continue
+        }
+        if !s.brush.sphere {
+            for _ in 0..100u64 {
+                if uvs.len() >= old + how.amount { break }
+                let spots = Spots {}
+                g.in_view(mut rng, d, flip, how.front_faces, how.amount, how.amount + old - uvs.len(), mut spots)
+                for i in 0..spots.at.len() { uvs.push(g.uv_at(spots.tris[i], spots.weights[i])) }
+            }
+            continue
+        }
+        let .Some(b) = ball else { return }
+        let at = g.ways.to_surface.transform_point3(flipped(b.at, flip))
+        // Blender turns the copy of the brush around before it measures.
+        let radius = scaled_radius(g.ways.to_surface, flipped(b.at, flip), b.radius)
+        let tris = g.near(at, radius)
+        if how.front_faces {
+            let (from, to) = d.line(d.mouse)
+            let way = g.ways.to_surface.transform_point3(flipped(to, flip)).sub(g.ways.to_surface.transform_point3(flipped(from, flip)))
+            tris.retain { k => let t = g.trees.tris[k]; geom.normal_tri_v3(g.at(t[0]), g.at(t[1]), g.at(t[2])).dot(way) < 0.0 }
+        }
+        let density = (how.amount.to_f64() / (std.f64.PI * (radius * radius).to_f64())).to_f32()
+        for _ in 0..5u64 {
+            if uvs.len() >= old + how.amount { break }
+            let spots = Spots {}
+            g.in_ball(mut rng, tris, at, radius, density, mut spots)
+            for i in 0..spots.at.len() { uvs.push(g.uv_at(spots.tris[i], spots.weights[i])) }
+        }
+        while uvs.len() > old + how.amount { take_out(mut uvs, rng.uint().to_u64() % how.amount + old) }
+    }
+    if uvs.is_empty() { return }
+    if s.roots is .None { s.roots = .Some(geom.kdtree_new_build(roots_of(c))) }
+    s.plant(mut c, g, uvs)
+}
+
+priv fn roots_of(c: core.Curves) -> Vec<math.Vec3> { [c.positions[points_of(c, k).from] for k in 0..c.curves_num()] }
+
+@derive(Copy)
+priv struct Neighbor { curve: u64, weight: f32 }
+
+/// `mix_groups` for one new hair.
+priv fn mixed_value(near: [Neighbor], values: [f32]) -> f64 {
+    let (sum, total): (f64, f32) = (0.0, 0.0)
+    for n in near { sum += (values[n.curve] * n.weight).to_f64(); total += n.weight }
+    if total > 0.0 { sum / total.to_f64() } else { 0.0 }
+}
+
+/// Places along a hair, and how it goes on there: the points of a new hair of `length` on an old one.
+priv fn along_hair(c: core.Curves, r: Run, points: u64, length: f32) -> Vec<curves.Sample> {
+    let lengths: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in r.from + 1..r.to { sum += c.positions[i - 1].distance(c.positions[i]); lengths.push(sum) }
+    let step = 1.0 / (points.to_f32() - 1.0) * std.f32.min(1.0, length / sum)
+    let hint = curves.SampleHint {}
+    [curves.sample_at_length(lengths, i.to_f32() * step * sum, mut hint) for i in 0..points]
+}
+
+/// `add_curves_on_mesh`: new hair at places of the UV map, after the others and selected.
+fn Stroke.plant(mut s: Stroke, mut c: core.Curves, g: Ground, uvs: [math.Vec2]) {
+    let .Some(sampler) = g.sampler else { return }
+    let how = s.brush.new
+    let resolution = attribute_at(c, "resolution") is .Some(_)
+    let interpolate = how.like_length || how.like_count || how.like_radius || how.like_shape || resolution
+    let (old_curves, old_points) = (c.curves_num(), c.points_num())
+    let lengths: Vec<f32> = []
+    for k in 0..old_curves { let r = points_of(c, k); let sum: f32 = 0.0; for i in r.from + 1..r.to { sum += c.positions[i - 1].distance(c.positions[i]) }; lengths.push(sum) }
+    let old_uvs: Vec<math.Vec2> = if attribute_at(c, ROOT_UV) is .Some(i) && c.attributes[i].data is .Float2(v) { v.clone() } else { Vec.filled(old_curves, math.Vec2.ZERO) }
+    let old_radius: Option<Vec<f32>> = if attribute_at(c, "radius") is .Some(i) && c.attributes[i].data is .Float(v) { .Some(v.clone()) } else { .None }
+    let old_resolution: Vec<f32> = if attribute_at(c, "resolution") is .Some(i) && c.attributes[i].data is .Int(v) { [x.to_f32() for x in v] } else { [] }
+    let radii: Vec<f32> = []
+    let kept: Vec<math.Vec2> = []
+    let steps: Vec<i32> = []
+    for uv in uvs {
+        let .Some(place) = sampler.sample(uv) else { continue }
+        kept.push(uv)
+        let root = g.ways.to_curves.transform_point3(three(place.weights, g.at(place.tri[0]), g.at(place.tri[1]), g.at(place.tri[2])))
+        let up = g.normal(place.tri, place.weights)
+        let near: Vec<Neighbor> = []
+        if interpolate && s.roots is .Some(tree) {
+            let found: Vec<geom.KdNearestSq> = []
+            tree.find_nearest_n(root, 5, mut found)
+            let total: f32 = 0.0
+            for f in found { let w = 1.0 / std.f32.max(std.f32.sqrt(f.distance_sq), 0.00001); total += w; near.push(Neighbor { curve: f.index.to_u64(), weight: w }) }
+            for n in mut near { n.weight /= total }
+        }
+        let count = if how.like_count && old_curves > 0 { std.f64.round(mixed_value(near, [points_of(c, k).len().to_f32() for k in 0..old_curves])).to_u64() } else { std.num.max(2, how.points) }
+        let length = if how.like_length { mixed_value(near, lengths).to_f32() } else { how.length }
+        let samples: Vec<Vec<curves.Sample>> = []
+        for n in near { let r = points_of(c, n.curve); samples.push(if r.len() < 2 { [] } else { along_hair(c, r, count, length) }) }
+        let from = c.positions.len()
+        if how.like_shape && !near.is_empty() {
+            for _ in 0..count { c.positions.push(root) }
+            for x in 0..near.len() {
+                let r = points_of(c, near[x].curve)
+                if samples[x].is_empty() { continue }
+                let .Some(there) = sampler.sample(old_uvs[near[x].curve]) else { continue }
+                let turn = turn_between(g.normal(there.tri, there.weights), up)
+                for i in 0..count {
+                    let k = r.from + samples[x][i].segment.to_u64()
+                    let off = mix3(c.positions[k], c.positions[k + 1], samples[x][i].factor).sub(c.positions[r.from])
+                    c.positions[from + i] = c.positions[from + i].add(turn.mul_vec3(off).scale(near[x].weight))
+                }
+            }
+        } else {
+            let tip = root.add(up.scale(length))
+            let step = 1.0 / (count - 1).to_f32()
+            for i in 0..count { c.positions.push(mix3(root, tip, i.to_f32() * step)) }
+        }
+        if how.like_radius {
+            for i in 0..count {
+                let sum: f32 = if near.is_empty() { how.radius } else { 0.0 }
+                if old_radius is .Some(v) {
+                    for x in 0..near.len() {
+                        if samples[x].is_empty() { continue }
+                        let k = points_of(c, near[x].curve).from + samples[x][i].segment.to_u64()
+                        sum += near[x].weight * (v[k] * (1.0 - samples[x][i].factor) + v[k + 1] * samples[x][i].factor)
+                    }
+                }
+                radii.push(sum)
+            }
+        } else { for _ in 0..count { radii.push(how.radius) } }
+        if resolution { steps.push(if near.is_empty() { 0 } else { std.f64.round(mixed_value(near, old_resolution)).to_i32() }) }
+        c.offsets.push(c.positions.len().to_u32())
+    }
+    let (new_curves, new_points) = (c.curves_num() - old_curves, c.points_num() - old_points)
+    // A radius that is the usual one is not written down.
+    if old_radius is .None && !how.like_radius && std.f32.abs(how.radius - 0.01) > 1.0e-7 { put_values(mut c, "radius", .Point, .Float(Vec.filled(old_points, 0.01))) }
+    if attribute_at(c, ROOT_UV) is .None { put_values(mut c, ROOT_UV, .Curve, .Float2(old_uvs)) }
+    for a in mut c.attributes {
+        let count = if a.domain == .Curve { new_curves } else { new_points }
+        let more: core.AttrData = match a.name {
+            "surface_uv_coordinate" => .Float2(kept.clone()),
+            "radius" => .Float(radii.clone()),
+            "resolution" => .Int(steps.clone()),
+            "curve_type" => .Int8(Vec.filled(count, CATMULL_ROM)),
+            _ => if is_selection(a.name) && a.name == SELECTION { if a.data is .Float(_) { .Float(Vec.filled(count, 1.0)) } else { .Boolean(Vec.filled(count, true)) } }
+                else if geonodes.builtin_default(geonodes.Part.of(.Curves), a.name) is .Some(x) { geonodes.spread(x, count) } else { a.data.zeros(count) },
+        }
+        a.data.append(move more)
+    }
+}
+
+/// Adds hair where there is room, or takes hair away where it is too dense.
+fn Stroke.density(mut s: Stroke, mut c: core.Curves, d: Dab, g: Ground) {
+    if !g.exists { return }
+    if d.first { s.adding = if s.brush.new.density == .Auto { has_room(c, d, g, s.brush) } else { (s.brush.new.density == .Add) != s.brush.subtract } }
+    if s.adding { s.thicken(mut c, d, g) } else { s.thin_out(mut c, d, g) }
+}
+
+/// `use_add_density_mode`: whether the eight hairs nearest to the mouse are further apart than they have to be.
+priv fn has_room(c: core.Curves, d: Dab, g: Ground, b: Brush) -> bool {
+    if c.curves_num() <= 1 { return true }
+    let .Some(ball) = g.ball(d, b.size.to_f32() / 2.0 * 0.5) else { return true }
+    let near = [(p.distance_sq(ball.at), p) for p in roots_of(c) if p.distance_sq(ball.at) < ball.radius * ball.radius]
+    near.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+    let least = std.f32.MAX
+    let n = std.num.min(8, near.len())
+    for i in 0..n { for j in i + 1..n { least = std.f32.min(least, near[i].1.distance_sq(near[j].1)) } }
+    std.f32.sqrt(least) > b.new.minimum_distance
+}
+
+/// `DensityAddOperation`
+priv fn Stroke.thicken(mut s: Stroke, mut c: core.Curves, d: Dab, g: Ground) {
+    if g.uv is .None { return }
+    let how = s.brush.new
+    let rng = sim.rand.Rng.new(s.seed)
+    if d.first || s.roots is .None { s.roots = .Some(geom.kdtree_new_build(roots_of(c))) }
+    let at: Vec<math.Vec3> = []
+    let uvs: Vec<math.Vec2> = []
+    let ball: Option<Ball> = if s.brush.sphere { g.ball(d, d.radius) } else { .None }
+    for flip in mirrors(c) {
+        let spots = Spots {}
+        let middle = math.Vec3.ZERO
+        if ball is .Some(b) {
+            middle = flipped(b.at, flip)
+            let there = g.ways.to_surface.transform_point3(middle)
+            let radius = scaled_radius(g.ways.to_surface, middle, b.radius)
+            let density = (how.attempts.to_f64() / (std.f64.PI * (radius * radius).to_f64())).to_f32()
+            g.in_ball(mut rng, g.near(there, radius), there, radius, density, mut spots)
+        } else if !s.brush.sphere { g.in_view(mut rng, d, flip, true, how.attempts, how.attempts, mut spots) }
+        let n = spots.at.len()
+        for k in 0..n {
+            let i = n - 1 - k
+            let p = g.ways.to_curves.transform_point3(spots.at[i])
+            let weight = d.strength * if ball is .Some(b) { s.brush.weight(p.distance(middle), b.radius) } else { s.brush.weight(d.mouse.distance(d.pixel(flipped(p, flip))), d.radius) }
+            if rng.float() > weight { spots.drop(i) }
+        }
+        for i in 0..spots.at.len() { uvs.push(g.uv_at(spots.tris[i], spots.weights[i])); at.push(g.ways.to_curves.transform_point3(spots.at[i])) }
+    }
+    let least = how.minimum_distance * how.minimum_distance
+    let skip: Vec<bool> = []
+    let added = geom.kdtree_new_build(s.planted)
+    for p in at {
+        let close = false
+        if s.roots is .Some(tree) && tree.find_nearest(p) is .Some(n) { close = n.distance_sq < least }
+        if added.find_nearest(p) is .Some(n) { close = close || n.distance_sq < least }
+        skip.push(close)
+    }
+    let twins: Vec<i32> = Vec.filled(at.len(), -1)
+    let order: Vec<i32> = [i.to_i32() for i in 0..at.len()]
+    let _ = geom.kdtree_new_build(at).calc_duplicates_ordered(at, how.minimum_distance, order, mut twins)
+    let n = at.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if skip[i] || twins[i] != -1 && twins[i] != i.to_i32() { take_out(mut at, i); take_out(mut uvs, i) }
+    }
+    s.planted.append_copy(at)
+    s.plant(mut c, g, uvs)
+}
+
+/// `DensitySubtractOperation`
+priv fn Stroke.thin_out(mut s: Stroke, mut c: core.Curves, d: Dab, g: Ground) {
+    if c.points_num() == 0 { return }
+    let on = selected_curves(c)
+    let roots = roots_of(c)
+    let near = s.brush.new.minimum_distance
+    let keep: Vec<bool> = Vec.filled(on.len(), true)
+    let ball = Ball {}
+    if s.brush.sphere { let .Some(b) = g.ball(d, d.radius) else { return }; ball = b }
+    let reach = if s.brush.sphere { ball.radius } else { d.radius }
+    for flip in mirrors(c) {
+        let far = [if s.brush.sphere { p.distance_sq(flipped(ball.at, flip)) } else { d.mouse.distance_sq(d.pixel(flipped(p, flip))) } for p in roots]
+        let may: Vec<bool> = []
+        let rng = sim.rand.Rng.new(s.seed)
+        for k in 0..on.len() {
+            if k % 512 == 0 { rng = sim.rand.Rng.new(s.seed) }
+            may.push(!keep[k] || far[k] <= reach * reach && rng.float() < d.strength * s.brush.weight(std.f32.sqrt(far[k]), reach))
+        }
+        for k in 0..on.len() {
+            if !on[k] || !keep[k] || !may[k] || far[k] > reach * reach { continue }
+            for j in 0..on.len() { if j != k && on[j] && may[j] && roots[j].distance_sq(roots[k]) <= near * near { keep[j] = false } }
+        }
+    }
+    if keep.contains(false) { through(mut c) { x => x.keep_curves(keep) } }
+}
