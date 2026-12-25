@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/{paint_image_2d,paint_image_2d_curve_mask,paint_image_ops_paint}.cc and
+// imbuf/intern/rectop.cc: painting on an image as it lies in the image editor.
+namespace paint
+
+/// How the image editor shows an image: the size of its region in pixels, and where the image is in it.
+@derive(Copy, core.Rna, std.Default)
+pub struct ImageView {
+    @core.Rna(min: "0")
+    width: u32 = 0,
+    @core.Rna(min: "0")
+    height: u32 = 0,
+    /// Pixels of the screen for one of the image
+    @core.Rna(min: "0")
+    zoom: f32 = 1.0,
+    /// How far the view is from the middle of the image, in pixels of the image
+    @core.Rna(unit: "xyz")
+    offset: math.Vec2 = math.Vec2.ZERO,
+}
+
+/// The part of the image, from 0 to 1, that the region shows.
+@derive(Copy)
+struct Shown { low: math.Vec2, size: math.Vec2, w: f32, h: f32 }
+
+/// image_main_region_set_view2d
+fn ImageView.shown(v: ImageView, im: core.Image) -> Shown {
+    let (rw, rh) = (v.width.to_f32(), v.height.to_f32())
+    let (w, h) = (im.width.to_f32(), im.height.to_f32() * (im.display_aspect.y / im.display_aspect.x))
+    let small: f32 = 0.00000011920929 * 10000.0
+    let x = (rw - v.zoom * w) / 2.0 - v.zoom * (v.offset.x + 0.5 - small)
+    let y = (rh - v.zoom * h) / 2.0 - v.zoom * (v.offset.y + 0.5 - small)
+    let (x0, y0) = (-x / v.zoom, -y / v.zoom)
+    let (x1, y1) = (x0 + rw / v.zoom, y0 + rh / v.zoom)
+    let low = math.Vec2 { x: x0 / w, y: y0 / h }
+    Shown { low, size: math.Vec2 { x: x1 / w - low.x, y: y1 / h - low.y }, w: rw, h: rh }
+}
+fn Shown.uv(s: Shown, p: math.Vec2) -> math.Vec2 { math.Vec2 { x: s.low.x + s.size.x * p.x / s.w, y: s.low.y + s.size.y * p.y / s.h } }
+fn Shown.region(s: Shown, p: math.Vec2) -> math.Vec2 { math.Vec2 { x: (p.x - s.low.x) / s.size.x * s.w, y: (p.y - s.low.y) / s.size.y * s.h } }
+
+/// A texture of the brush, sampled for each pixel of the dab. What moves along with the image is only sampled where the
+/// dab is new, and keeps its values where it was before.
+struct Sheet { side: i32 = 0, bytes: Vec<u8> = [], floats: Vec<f32> = [], mask: Vec<u16> = [] }
+
+/// A stroke on an image in progress (ImagePaintState).
+pub struct PlanePainter {
+    settings: Settings,
+    curves: sculpt.stroke.Curves = sculpt.stroke.Curves {},
+    invert: bool,
+    canvas: Canvas,
+    clone: Option<Canvas> = .None, clone_self: bool = false,
+    shown: Shown,
+    texture: Option<Stamp> = .None, mask_texture: Option<Stamp> = .None,
+    /// The falloff from the middle of the brush outwards.
+    falloff: Vec<f32> = [],
+    blur: Vec<f32> = [],
+    /// The paint of the dab. Smear and Soften leave there what they took.
+    brush: Sheet = Sheet {}, sheet: Sheet = Sheet {}, stencil: Sheet = Sheet {},
+    side: i32 = -1,
+    begun: Option<math.Vec2> = .None, previous: math.Vec2 = math.Vec2.ZERO,
+    first: bool = true,
+    /// In pixels of the image: where the corner of the region is, and where the last dab was.
+    origin: math.Vec2 = math.Vec2.ZERO, last: math.Vec2 = math.Vec2.ZERO,
+}
+
+/// The falloff is looked up in steps of a 1024th of the radius, as far as the corners of the dab.
+const SAMPLES: i32 = 1024
+const CORNER: i32 = 1449
+
+pub fn begin_plane(c: ops.Context, s: Settings, image: core.Ptr, view: ImageView, mode: StrokeMode) -> PlanePainter fails { ops.Error } {
+    if view.width == 0 || view.height == 0 || !(view.zoom > 0.0) { fail .Failed("The view of the image needs a width, a height and a zoom") }
+    let canvas = open(c.doc, image)?
+    let spec: core.Image = c.doc.main.images.at(image).to_owned()
+    spec.width = canvas.w.to_u32()
+    spec.height = canvas.h.to_u32()
+    let p = PlanePainter { settings: s.clone(), invert: mode == .Invert, shown: view.shown(spec), canvas }
+    if s.tool == .Clone {
+        let from = find_image(c.doc, s.clone_image, "to clone from, clone_image")?
+        if from == image { p.clone_self = true } else {
+            let other = open(c.doc, from)?
+            if p.canvas.is_float && !other.is_float { other.floats = floats_of(other); other.bytes = []; other.is_float = true }
+            else if !p.canvas.is_float && other.is_float { other.bytes = bytes_of(other); other.floats = []; other.is_float = false }
+            p.clone = .Some(move other)
+        }
+    }
+    if s.tool == .Draw { p.texture = stamp(c.doc, s.texture, false)? }
+    p.mask_texture = stamp(c.doc, s.mask_texture, true)?
+    if s.tool == .Soften { p.blur = plane_kernel(s) }
+    for i in 0..CORNER { p.falloff.push(falloff(s, p.curves, i.to_f32() / SAMPLES.to_f32(), 1.0)) }
+    let rgb = if p.invert { s.secondary_color } else { s.brush.color }
+    let color = [rgb.x, rgb.y, rgb.z]
+    if s.tool != .Draw && s.tool != .Fill { color = [1.0; 3] }
+    else if !p.canvas.is_float && p.canvas.srgb { for k in 0..3 { color[k] = linear_to_srgb(color[k]) } }
+    p.canvas.color = color
+    p
+}
+
+/// paint_new_blur_kernel
+priv fn plane_kernel(s: Settings) -> Vec<f32> {
+    let radius = std.num.max(s.blur_kernel_radius, 1)
+    let side = 2 * radius + 1
+    if s.blur_mode == .Box { return Vec.filled((side * side).to_u64(), 1.0) }
+    let dev = radius.to_f32() / 3.0
+    dev = -dev * dev * 2.0
+    let out: Vec<f32> = []
+    for j in 0..side { for i in 0..side {
+        let (a, b) = ((radius - i).to_f32(), (radius - j).to_f32())
+        out.push(((a * a + b * b) / dev).to_f64().exp().to_f32())
+    } }
+    out
+}
+
+/// One dab, already spaced. `radius` is in pixels of the image.
+pub fn PlanePainter.dab(mut p: PlanePainter, at: math.Vec2, radius: f32, pressure: f32, overlap: f32, erase: bool) {
+    if p.begun is .None { p.begun = .Some(at); p.previous = at }
+    let before = p.previous
+    p.previous = at
+    if p.settings.tool == .Fill { return }
+    let b = p.settings.brush
+    let share = if p.settings.use_accumulate { overlap } else { 1.0 }
+    let alpha = if b.pressure_strength { b.strength * sculpt.stroke.pressure(p.curves.strength, pressure) * share } else { b.strength * share }
+    let blend = if erase { Blend.EraseAlpha } else { p.settings.blend }
+    let (w, h) = (p.canvas.w.to_f32(), p.canvas.h.to_f32())
+    let (uv, old) = (p.shown.uv(at), p.shown.uv(before))
+    let far: f32 = std.f32.MAX
+    let near = math.Vec2 { x: if p.settings.tile_x { far } else { radius / w }, y: if p.settings.tile_y { far } else { radius / h } }
+    if !beside(uv, 1.0, 1.0, near) && !beside(old, 1.0, 1.0, near) { p.first = false; return }
+    let to = math.Vec2 { x: uv.x * w, y: uv.y * h }
+    let from = math.Vec2 { x: old.x * w, y: old.y * h }
+    if p.first { let o = p.shown.uv(math.Vec2.ZERO); p.origin = math.Vec2 { x: o.x * w, y: o.y * h } }
+    p.last = if p.first { to } else { from }
+    near = math.Vec2 { x: if p.settings.tile_x { far } else { radius }, y: if p.settings.tile_y { far } else { radius } }
+    if beside(to, w, h, near) || beside(from, w, h, near) {
+        p.refresh(to, at, radius, pressure)
+        p.apply(from, to, radius, geom.fmax(0.0, alpha), blend)
+    }
+    p.first = false
+}
+/// is_inside_tile
+priv fn beside(p: math.Vec2, w: f32, h: f32, r: math.Vec2) -> bool { p.x >= -r.x && p.x < w + r.x && p.y >= -r.y && p.y < h + r.y }
+
+/// What a pixel of the dab is to the texture: the first pixel and the step to the next.
+@derive(Copy)
+struct Lay { at: math.Vec2, step: math.Vec2 }
+priv fn Lay.point(l: Lay, x: i32, y: i32) -> math.Vec2 { math.Vec2 { x: l.at.x + x.to_f32() * l.step.x, y: l.at.y + y.to_f32() * l.step.y } }
+
+/// brush_painter_2d_tex_mapping
+priv fn PlanePainter.lay(p: PlanePainter, mapping: TextureMapping, side: i32, to: math.Vec2, mouse: math.Vec2) -> Lay {
+    let d = side.to_f32()
+    let inv = math.Vec2 { x: 1.0 / p.canvas.w.to_f32(), y: 1.0 / p.canvas.h.to_f32() }
+    let start = math.Vec2 { x: to.x - d / 2.0, y: to.y - d / 2.0 }
+    match mapping {
+        .Stencil => {
+            let a = p.shown.region(math.Vec2 { x: start.x * inv.x, y: start.y * inv.y })
+            let b = p.shown.region(math.Vec2 { x: (start.x + d) * inv.x, y: (start.y + d) * inv.y })
+            Lay { at: a, step: math.Vec2 { x: (b.x - a.x) / d, y: (b.y - a.y) / d } }
+        },
+        .Space => Lay { at: math.Vec2 { x: 2.0 * (start.x * inv.x - 0.5), y: 2.0 * (start.y * inv.y - 0.5) }, step: math.Vec2 { x: 2.0 * inv.x, y: 2.0 * inv.y } },
+        .ViewPlane | .Random => Lay { at: math.Vec2 { x: mouse.x - d * 0.5 + 0.5, y: mouse.y - d * 0.5 + 0.5 }, step: math.Vec2.ONE },
+        .Tiled => {
+            let half = (-d * 0.5).to_i32()
+            Lay { at: math.Vec2 { x: (half + to.x.floor().to_i32() - p.origin.x.floor().to_i32()).to_f32(), y: (half + to.y.floor().to_i32() - p.origin.y.floor().to_i32()).to_f32() }, step: math.Vec2.ONE }
+        },
+    }
+}
+
+/// brush_painter_2d_refresh_cache: the paint of this dab.
+priv fn PlanePainter.refresh(mut p: PlanePainter, to: math.Vec2, mouse: math.Vec2, radius: f32, pressure: f32) {
+    let side = std.num.max((radius * 2.0).to_i32(), 1) + 4
+    let b = p.settings.brush
+    let screen = 0.5 * b.size.to_f32() * (if b.pressure_size { sculpt.stroke.pressure(p.curves.size, pressure) } else { 1.0 })
+    let d = Dab { mouse, radius: screen, start_radius: 0.5 * b.size.to_f32() }
+    // From the dab before to this one.
+    let shift = (p.last.x.floor().to_i32() - to.x.floor().to_i32(), p.last.y.floor().to_i32() - to.y.floor().to_i32())
+    if p.mask_texture is .Some(t) {
+        let sticks = t.look.mapping is .Tiled | .Stencil | .Space
+        if side != p.side || sticks || t.look.mapping is .Random {
+            let l = p.lay(t.look.mapping, side, to, mouse)
+            let next = Sheet { side, mask: Vec.with_capacity((side * side).to_u64()) }
+            for y in 0..side { for x in 0..side {
+                if sticks && p.stencil.held(x, y, side, shift) is .Some(i) { next.mask.push(p.stencil.mask[i]); continue }
+                let q = l.point(x, y)
+                next.mask.push((65535.0 * t.strength(q, math.Vec3 { x: q.x, y: q.y, z: 0.0 }, d)).to_i32().to_u16())
+            } }
+            p.stencil = move next
+        }
+    }
+    let fresh = side != p.side
+    if p.texture is .Some(t) {
+        let sticks = t.look.mapping is .Tiled | .Stencil | .Space
+        if fresh || t.look.mapping is .Random || sticks && shift != (0, 0) {
+            let l = p.lay(t.look.mapping, side, to, mouse)
+            let next = Sheet { side }
+            for y in 0..side { for x in 0..side {
+                if sticks && p.sheet.held(x, y, side, shift) is .Some(i) {
+                    if p.canvas.is_float { for k in 0..4 { next.floats.push(p.sheet.floats[4 * i + k]) } } else { for k in 0..4 { next.bytes.push(p.sheet.bytes[4 * i + k]) } }
+                    continue
+                }
+                let q = l.point(x, y)
+                let v = t.sample(q, math.Vec3 { x: q.x, y: q.y, z: 0.0 }, d)
+                for k in 0..3 {
+                    if !p.canvas.is_float && p.canvas.srgb { v[k] = linear_to_srgb(v[k]) }
+                    v[k] *= p.canvas.color[k]
+                }
+                if p.canvas.is_float { for k in 0..4 { next.floats.push(v[k]) } } else { for u in to_bytes(v) { next.bytes.push(u) } }
+            } }
+            p.brush = Sheet { side, bytes: next.bytes.clone() }
+            for i in 0..next.floats.len() / 4 { for k in 0..4 { p.brush.floats.push(if k == 3 { next.floats[4 * i + 3] } else { next.floats[4 * i + k] * next.floats[4 * i + 3] }) } }
+            p.sheet = move next
+        }
+    } else if fresh {
+        let c = p.canvas.color
+        p.brush = Sheet { side }
+        for _ in 0..side * side {
+            if p.canvas.is_float { for v in [c[0], c[1], c[2], 1.0f32] { p.brush.floats.push(v) } } else { for v in to_bytes([c[0], c[1], c[2], 1.0]) { p.brush.bytes.push(v) } }
+        }
+    }
+    p.side = side
+}
+
+/// The place in the sheet of the dab before of a pixel of this one.
+priv fn Sheet.held(s: Sheet, x: i32, y: i32, side: i32, shift: (i32, i32)) -> Option<u64> {
+    if s.side == 0 { return .None }
+    let (a, b) = (x - shift.0 - (side / 2 - s.side / 2), y - shift.1 - (side / 2 - s.side / 2))
+    if a < 0 || b < 0 || a >= s.side || b >= s.side { .None } else { .Some((b * s.side + a).to_u64()) }
+}
+
+/// update_curve_mask: how strong the brush is on each of its pixels, up to 65535.
+priv fn PlanePainter.strengths(p: PlanePainter, to: math.Vec2, radius: f32) -> Vec<u16> {
+    let offset = (p.side.to_f32() / 2.0).floor()
+    let r = geom.fmax(radius, 0.5)
+    let n: i32 = if p.settings.use_antialiasing { std.num.clamp((1.0 / (radius * 0.2)).to_i32(), 3, 16) } else { 1 }
+    let (half, step) = (1.0 / (2.0 * n.to_f32()), 1.0 / n.to_f32())
+    let mid = math.Vec2 { x: to.x - to.x.floor() + offset, y: to.y - to.y.floor() + offset }
+    if n == 1 {
+        mid = if (r * 2.0).to_i32() % 2 == 0 { math.Vec2 { x: mid.x.round(), y: mid.y.round() } } else { math.Vec2 { x: mid.x.floor() + 0.5, y: mid.y.floor() + 0.5 } }
+    }
+    let factor = 65535.0 / (n * n).to_f32()
+    let out: Vec<u16> = Vec.with_capacity((p.side * p.side).to_u64())
+    for y in 0..p.side { for x in 0..p.side {
+        let total: f32 = 0.0
+        let px = x.to_f32() + half
+        for _ in 0..n {
+            let py = y.to_f32() + half
+            for _ in 0..n {
+                let far = geom.dist2(math.Vec2 { x: px, y: py }, mid)
+                total += p.falloff[std.num.min((far / r * SAMPLES.to_f32()).to_u64(), p.falloff.len() - 1)]
+                py += step
+            }
+            px += step
+        }
+        out.push((total * factor).to_i32().to_u16())
+    } }
+    out
+}
+
+/// paint_2d_convert_brushco
+priv fn PlanePainter.corner(p: PlanePainter, at: math.Vec2) -> (i32, i32) {
+    let half = (p.side / 2).to_f32()
+    ((at.x - half).floor().to_i32(), (at.y - half).floor().to_i32())
+}
+
+/// Where a pixel is in an image that may repeat.
+priv fn PlanePainter.inside(p: PlanePainter, x: i32, y: i32, w: u64, h: u64) -> Option<u64> {
+    let a = if p.settings.tile_x { wrapped(x, w) } else { x }
+    let b = if p.settings.tile_y { wrapped(y, h) } else { y }
+    if a < 0 || b < 0 || a.to_u64() >= w || b.to_u64() >= h { .None } else { .Some((b.to_u64() * w + a.to_u64()) * 4) }
+}
+
+/// paint_2d_op
+priv fn PlanePainter.apply(mut p: PlanePainter, from: math.Vec2, to: math.Vec2, radius: f32, alpha: f32, blend: Blend) {
+    let (bx, by) = p.corner(to)
+    let (w, h) = (p.canvas.w, p.canvas.h)
+    let lerps = p.settings.tool is .Soften | .Smear
+    match p.settings.tool {
+        .Soften => p.lift_soft(bx, by, alpha),
+        .Smear => {
+            if from == to { return }
+            let (x0, y0) = p.corner(from)
+            for y in 0..p.side { for x in 0..p.side {
+                let .Some(i) = p.inside(x0 + x, y0 + y, w, h) else { continue }
+                let j = ((y * p.side + x) * 4).to_u64()
+                for k in 0u64..4 { if p.canvas.is_float { p.brush.floats[j + k] = p.canvas.floats[i + k] } else { p.brush.bytes[j + k] = p.canvas.bytes[i + k] } }
+            } }
+        },
+        _ => {},
+    }
+    let taken = if p.settings.tool == .Clone { p.lift_clone(to) } else { Sheet {} }
+    let paint: view Sheet = if p.settings.tool == .Clone { taken } else { p.brush }
+    let strong = p.strengths(to, radius)
+    let masked = masks(p.settings)
+    if masked && p.canvas.accum.is_empty() { p.canvas.accum = Vec.filled(w * h, 0) }
+    let tiled = p.settings.tile_x || p.settings.tile_y
+    let across = if tiled { std.num.min(p.side, w.to_i32()) } else { p.side }
+    let up = if tiled { std.num.min(p.side, h.to_i32()) } else { p.side }
+    for y in 0..up {
+        for x in 0..across {
+            let .Some(i) = p.inside(bx + x, by + y, w, h) else { continue }
+            let j = (y * p.side + x).to_u64()
+            let most = alpha * strong[j].to_f32()
+            if p.mask_texture is .Some(_) { most *= p.stencil.mask[j].to_f32() / 65535.0 }
+            let mask = most
+            if masked {
+                let had = p.canvas.accum[i / 4].to_f32()
+                if most == 0.0 { continue }
+                mask = if p.settings.use_accumulate { had + most } else { had + most - had * (strong[j].to_f32() / 65535.0) }
+            }
+            mask = geom.fmin(mask, 65535.0)
+            if !(mask > 0.0) { continue }
+            if p.canvas.is_float {
+                let v = float4(paint.floats, j * 4)
+                if v[3] == 0.0 { continue }
+                if masked {
+                    if !(mask > p.canvas.accum[i / 4].to_f32()) { continue }
+                    p.canvas.accum[i / 4] = mask.to_i32().to_u16()
+                }
+                let now = float4(p.canvas.floats, i)
+                let below = if masked { float4(p.canvas.old_floats, i) } else { now }
+                let m = mask / 65535.0
+                p.canvas.put_floats(i, if lerps { interpolate_float(below, v, m) } else { blend_float(now, below, [v[0] * m, v[1] * m, v[2] * m, v[3] * m], blend) })
+            } else {
+                let v = byte4(paint.bytes, j * 4)
+                if v[3] == 0 { continue }
+                if masked {
+                    if !(mask > p.canvas.accum[i / 4].to_f32()) { continue }
+                    p.canvas.accum[i / 4] = mask.to_i32().to_u16()
+                }
+                let now = byte4(p.canvas.bytes, i)
+                let below = if masked { byte4(p.canvas.old_bytes, i) } else { now }
+                if lerps { p.canvas.put_bytes(i, interpolate_byte(now, below, v, mask / 65535.0)) } else {
+                    v[3] = divide_round((v[3].to_f32() * mask).to_i32(), 65535).to_u8()
+                    p.canvas.put_bytes(i, blend_byte(now, below, v, blend))
+                }
+            }
+            p.canvas.mark(i / 4 % w, i / 4 / w)
+        }
+    }
+}
+
+/// paint_2d_lift_clone
+priv fn PlanePainter.lift_clone(p: PlanePainter, to: math.Vec2) -> Sheet {
+    let from = if p.clone is .Some(c) { c } else { p.canvas }
+    let (x0, y0) = p.corner(math.Vec2 { x: to.x - p.settings.clone_offset.x * p.canvas.w.to_f32(), y: to.y - p.settings.clone_offset.y * p.canvas.h.to_f32() })
+    let n = (p.side * p.side * 4).to_u64()
+    let out = if p.canvas.is_float { Sheet { side: p.side, floats: Vec.filled(n, 0.0) } } else { Sheet { side: p.side, bytes: Vec.filled(n, 0) } }
+    for y in 0..p.side { for x in 0..p.side {
+        let (a, b) = (x0 + x, y0 + y)
+        if a < 0 || b < 0 || a.to_u64() >= from.w || b.to_u64() >= from.h { continue }
+        let i = (b.to_u64() * from.w + a.to_u64()) * 4
+        let j = ((y * p.side + x) * 4).to_u64()
+        if p.canvas.is_float {
+            let v = float4(from.floats, i)
+            let alpha = p.brush.floats[j + 3]
+            let f = if v[3] == 0.0 { alpha } else { alpha / v[3] }
+            for k in 0u64..3 { out.floats[j + k] = v[k] * f }
+            out.floats[j + 3] = alpha
+        } else {
+            for k in 0u64..3 { out.bytes[j + k] = from.bytes[i + k] }
+            out.bytes[j + 3] = p.brush.bytes[j + 3]
+        }
+    } }
+    out
+}
+
+/// paint_2d_ibuf_rgb_get
+priv fn Canvas.light(c: Canvas, i: u64) -> [f32; 4] { if c.is_float { float4(c.floats, i) } else { premultiply(byte4(c.bytes, i)) } }
+
+/// paint_2d_lift_soften
+priv fn PlanePainter.lift_soft(mut p: PlanePainter, bx: i32, by: i32, alpha: f32) {
+    let (w, h) = (p.canvas.w, p.canvas.h)
+    let r = std.num.max(p.settings.blur_kernel_radius, 1)
+    let side = 2 * r + 1
+    let sharpen = p.invert != p.settings.use_sharpen
+    let tiled = p.settings.tile_x || p.settings.tile_y
+    for y in 0..p.side { for x in 0..p.side {
+        let here = p.inside(bx + x, by + y, w, h)
+        if here is .None && !tiled { continue }
+        let now = if here is .Some(i) { p.canvas.light(i) } else { [0.0f32; 4] }
+        let sum: [f32; 4] = [0.0; 4]
+        let total: f32 = 0.0
+        for yk in 0..side { for xk in 0..side {
+            let .Some(i) = p.inside(bx + x + xk - r, by + y + yk - r, w, h) else { continue }
+            let v = p.canvas.light(i)
+            let f = p.blur[(xk + yk * side).to_u64()]
+            for k in 0..4 { sum[k] += v[k] * f }
+            total += f
+        } }
+        let out = now
+        if total > 0.0 {
+            for k in 0..4 { sum[k] *= 1.0 / total }
+            if sharpen {
+                let edge = luminance([now[0] - sum[0], now[1] - sum[1], now[2] - sum[2], 0.0])
+                if geom.fabs(edge) > p.settings.sharp_threshold {
+                    out = blend_float([edge, edge, edge, alpha], [now[0], now[1], now[2], alpha], [edge, edge, edge, alpha], .Add)
+                    out[3] = now[3]
+                }
+            } else { out = sum }
+        }
+        let j = ((y * p.side + x) * 4).to_u64()
+        if p.canvas.is_float {
+            let f = if out[3] == 0.0 { p.brush.floats[j + 3] } else { p.brush.floats[j + 3] / out[3] }
+            for k in 0u64..3 { p.brush.floats[j + k] = out[k] * f }
+            p.brush.floats[j + 3] = out[3]
+        } else { let v = straight_bytes(out); for k in 0u64..4 { p.brush.bytes[j + k] = v[k] } }
+    } }
+}
+
+/// The end of the stroke, where Fill does its work.
+pub fn PlanePainter.end(mut p: PlanePainter) {
+    if p.settings.tool != .Fill { return }
+    let .Some(from) = p.begun else { return }
+    let size = math.Vec2 { x: p.canvas.w.to_f32(), y: p.canvas.h.to_f32() }
+    let (a, b) = (p.shown.uv(from), p.shown.uv(p.previous))
+    // Outside the image there is nothing to fill: BKE_image_get_tile_from_pos.
+    a = math.Vec2 { x: a.x * size.x, y: a.y * size.y }
+    b = math.Vec2 { x: b.x * size.x, y: b.y * size.y }
+    if p.settings.use_gradient { p.gradient(a, b) } else { p.flood(a) }
+}
+
+/// paint_2d_gradient_fill
+priv fn PlanePainter.gradient(mut p: PlanePainter, from: math.Vec2, to: math.Vec2) {
+    let line = geom.sub2(to, from)
+    let len_sq = line.x * line.x + line.y * line.y
+    let (inv, len) = (1.0 / len_sq, len_sq.sqrt())
+    let ramp = band(p.settings)
+    let alpha = p.settings.brush.strength
+    for y in 0..p.canvas.h { for x in 0..p.canvas.w {
+        let q = math.Vec2 { x: x.to_f32() - from.x, y: y.to_f32() - from.y }
+        let f = if p.settings.gradient_fill_mode == .Linear { (q.x * line.x + q.y * line.y) * inv } else { (q.x * q.x + q.y * q.y).sqrt() / len }
+        let v: [f32; 4] = std.simd.f32x4.to_array(ramp.at(f))
+        let i = (y * p.canvas.w + x) * 4
+        if p.canvas.is_float {
+            let now = float4(p.canvas.floats, i)
+            p.canvas.put_floats(i, blend_float(now, now, [v[0] * v[3], v[1] * v[3], v[2] * v[3], v[3] * alpha], p.settings.blend))
+        } else {
+            if p.canvas.srgb { for k in 0..3 { v[k] = to_colorspace(v[k]) } }
+            let u = to_bytes(v)
+            u[3] = (u[3].to_f32() * alpha).to_i32().to_u8()
+            let now = byte4(p.canvas.bytes, i)
+            p.canvas.put_bytes(i, blend_byte(now, now, u, p.settings.blend))
+        }
+        p.canvas.mark(x, y)
+    } }
+}
+
+/// paint_2d_bucket_fill: what is joined to the pixel and has nearly its color.
+priv fn PlanePainter.flood(mut p: PlanePainter, at: math.Vec2) {
+    let (w, h) = (p.canvas.w, p.canvas.h)
+    if at.x <= -1.0 || at.y <= -1.0 || at.x >= w.to_f32() || at.y >= h.to_f32() { return }
+    let start = at.y.to_i32().to_u64() * w + at.x.to_i32().to_u64()
+    let target = p.canvas.light(start * 4)
+    let limit = p.settings.fill_threshold * p.settings.fill_threshold * 3.0
+    let rgb = if p.invert { p.settings.secondary_color } else { p.settings.brush.color }
+    let v = [rgb.x, rgb.y, rgb.z, p.settings.brush.strength]
+    let u: [u8; 4] = [0; 4]
+    if !p.canvas.is_float {
+        for k in 0..3 { u[k] = unit_to_byte(if p.canvas.srgb { to_colorspace(v[k]) } else { v[k] }) }
+        u[3] = (p.settings.brush.strength * 255.0).to_i32().to_u8()
+    }
+    let seen: Vec<bool> = Vec.filled(w * h, false)
+    seen[start] = true
+    let todo: Vec<u64> = [start]
+    while todo.try_pop() is .Some(i) {
+        if p.canvas.is_float { let now = float4(p.canvas.floats, i * 4); p.canvas.put_floats(i * 4, blend_float(now, now, v, p.settings.blend)) }
+        else { let now = byte4(p.canvas.bytes, i * 4); p.canvas.put_bytes(i * 4, blend_byte(now, now, u, p.settings.blend)) }
+        p.canvas.mark(i % w, i / w)
+        let (x, y) = ((i % w).to_i32(), (i / w).to_i32())
+        for dy in [-1i32, 0, 1] { for dx in [-1i32, 0, 1] {
+            let (a, b) = (x + dx, y + dy)
+            if a < 0 || b < 0 || a.to_u64() >= w || b.to_u64() >= h { continue }
+            let k = b.to_u64() * w + a.to_u64()
+            if seen[k] { continue }
+            seen[k] = true
+            let c = p.canvas.light(k * 4)
+            let far: f32 = 0.0
+            for m in 0..4 { far += (c[m] - target[m]) * (c[m] - target[m]) }
+            if far <= limit { todo.push(k) }
+        } }
+    }
+}
+
+pub fn PlanePainter.sync(mut p: PlanePainter, mut d: core.Doc) -> bool {
+    if p.canvas.dirty.is_empty() { return false }
+    if !d.main.images.at(p.canvas.image).has_pixels() { let im = d.main.images.edit(p.canvas.image); generate(mut im[0]) }
+    p.canvas.sync(mut d)
+}
