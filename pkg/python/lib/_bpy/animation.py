@@ -891,9 +891,9 @@ def default_group(id, owner, path):
     return ""
 
 
-def parse(self, name, path, index):
+def parse(self, name, path, index, where=None):
     """`pyrna_struct_anim_args_parse`: the data-block, the struct with the property, the property, the key when it is a custom one, the whole path and the index."""
-    where = "bpy_struct.%s()" % name
+    where = where or "bpy_struct.%s()" % name
     if path is None:
         raise TypeError("%s() missing required argument 'data_path' (pos 1)" % where)
     if not isinstance(path, str):

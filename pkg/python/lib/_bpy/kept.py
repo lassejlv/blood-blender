@@ -55,7 +55,7 @@ def text(obj):
     out = "bpy.data.%s[%r]" % (kind, block._data.get("name", ""))
     if not rest:
         return out
-    return out + ("..." + obj.bl_rna.identifier if obj.bl_rna.pathless or obj.bl_rna.identifier == "AssetLibraryReference" or kind == "window_managers" else "." + rest)
+    return out + ("..." + obj.bl_rna.identifier if obj.bl_rna.pathless or obj.bl_rna.identifier in ("AssetLibraryReference", "PaletteColor") or kind == "window_managers" else "." + rest)
 
 
 def unique(kind, name, but=None):
@@ -357,6 +357,14 @@ def new_texture(self, name, type):
     return new("textures", name, schema.REFINE["Texture"].get(type, "Texture"), type=type)
 
 
+@function("BlendDataBrushes.new")
+def new_brush(self, name, mode="TEXTURE_PAINT"):
+    use = {"SCULPT": "use_paint_sculpt", "VERTEX_PAINT": "use_paint_vertex", "WEIGHT_PAINT": "use_paint_weight", "TEXTURE_PAINT": "use_paint_image",
+           "SCULPT_CURVES": "use_paint_sculpt_curves"}
+    modes = {n: k == mode for k, n in use.items() if struct("Brush").find(n) is not None}
+    return new("brushes", name, **modes)
+
+
 @function("BlendDataMasks.new")
 def new_mask(self, name):
     return new("masks", name or "Mask", frame_start=1, frame_end=100)
@@ -392,12 +400,7 @@ def load_text(self, filepath, internal=False):
 
 
 def _put(self, body):
-    parts = body.replace("\r\n", "\n").split("\n")
-    # The end of the last line does not begin another one.
-    if len(parts) > 1 and parts[-1] == "":
-        parts.append("")
-        parts.pop()
-    self._data["lines"] = [{"body": x} for x in parts]
+    self._data["lines"] = [{"body": x} for x in body.split("\n")]
 
 
 def _place(self, name):
@@ -418,13 +421,13 @@ def _cursor(self, line, at, select):
 
 @function("Text.as_string")
 def as_string(self):
-    return "\n".join(x["body"] for x in _lines(self)) + ("\n" if len(_lines(self)) > 1 or _lines(self)[0]["body"] else "")
+    return "\n".join(x["body"] for x in _lines(self))
 
 
 @function("Text.from_string")
 def from_string(self, text):
     _put(self, text)
-    _cursor(self, 0, 0, False)
+    _to_end(self)
     self._data["is_dirty"] = True
 
 
@@ -435,7 +438,18 @@ def clear_text(self):
     self._data["is_dirty"] = True
 
 
+def _to_end(self):
+    lines = _lines(self)
+    _cursor(self, len(lines) - 1, len(lines[-1]["body"]), False)
+
+
 @function("Text.write")
+def write_text(self, text):
+    write(self, text)
+    # `rna_Text_write` leaves the cursor at the end of the text.
+    _to_end(self)
+
+
 def write(self, text):
     lines = _lines(self)
     (a, i), (b, j) = sorted((_place(self, "rna:current"), _place(self, "rna:select")))
@@ -471,8 +485,8 @@ def is_syntax_highlight_supported(self):
     return os.path.splitext(self.name)[1].lower() in (".py", ".osl", ".glsl", ".pov", ".inc", ".ini", ".mcr", ".mac") or "." not in self.name
 
 
-def _text_slots():
-    cls = class_of(struct("Text"))
+def _text_slots(cls):
+    prepare(cls)
 
     def slot(name, read, write=None):
         s = Slot(struct("Text").find(name), struct("Text"))
@@ -490,9 +504,37 @@ def _text_slots():
         slot(name + "_line_index", lambda self, key=key: _place(self, key)[0], lambda self, v, key=key: self._data.__setitem__(key, (v, _place(self, key)[1])))
         slot(name + "_character", lambda self, key=key: _place(self, key)[1], lambda self, v, key=key: self._data.__setitem__(key, (_place(self, key)[0], v)))
     slot("is_in_memory", lambda self: not self._data.get("filepath"))
+    type.__setattr__(cls, "region_as_string", region_as_string)
+    type.__setattr__(cls, "region_from_string", region_from_string)
 
 
-_text_slots()
+def _region(self, range):
+    """`py_parse_optional_region`"""
+    if range is not None:
+        try:
+            (a, i), (b, j) = range
+        except (TypeError, ValueError):
+            raise TypeError("range must be 2-item sequence, not %s" % type(range).__name__) from None
+        select_set(self, a, i, b, j)
+    return sorted((_place(self, "rna:current"), _place(self, "rna:select")))
+
+
+def region_as_string(self, *, range=None):
+    """The text of a range, or of the selection."""
+    (a, i), (b, j) = _region(self, range)
+    lines = [x["body"] for x in _lines(self)[a:b + 1]]
+    lines[-1] = lines[-1][:j]
+    lines[0] = lines[0][i:]
+    return "\n".join(lines)
+
+
+def region_from_string(self, body, /, *, range=None):
+    """Puts text in the place of a range, or of the selection."""
+    _region(self, range)
+    write(self, body)
+
+
+prepared["Text"] = _text_slots
 
 
 # Palettes
@@ -503,6 +545,17 @@ def new_color(self):
     items.append({"color": [0.0, 0.0, 0.0]})
     self._obj._data["rna:active"] = len(items) - 1
     return self._at(len(items) - 1)
+
+
+@getter("PaletteColors.active")
+def active_color(self):
+    i = self._obj._data.get("rna:active", 0)
+    return self._at(i) if i < len(self) else None
+
+
+@setter("PaletteColors.active")
+def set_active_color(self, color):
+    self._obj._data["rna:active"] = next((i for i, c in enumerate(self) if c == color), 0)
 
 
 @function("PaletteColors.remove")

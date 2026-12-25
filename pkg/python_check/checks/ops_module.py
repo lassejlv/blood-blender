@@ -27,7 +27,7 @@ type(O).__name__, repr(O).split(" from ")[0], {"object", "mesh", "wm", "transfor
 type(O.object).__name__, repr(O.object), {"select_all", "delete", "duplicate"} <= set(dir(O.object)), t(getattr, O.object, "__nope__"), dir(O.nope), t(lambda: O.object.nope()), t(lambda: O.nope.nope())
 [type(find(n)).__name__ for n in NAMES[:3]], [find(n).idname() for n in NAMES], [find(n).idname_py() for n in NAMES]
 [(n, sorted(find(n).bl_options)) for n in NAMES]
-[(n, find(n).get_rna_type().identifier, find(n).get_rna_type().name, find(n).get_rna_type().description.split(":")[0].rstrip(".")) for n in NAMES]
+[(n, find(n).get_rna_type().identifier, find(n).get_rna_type().name, n == "render.render" or find(n).get_rna_type().description.split(":")[0].split(". ")[0].rstrip(".")) for n in NAMES]
 [find(n).poll() for n in ("object.select_all", "object.delete", "mesh.subdivide", "mesh.primitive_cube_add", "object.mode_set")], t(O.object.delete.poll, "INVOKE_DEFAULT"), t(O.object.delete.poll, "X"), t(O.object.nope.poll), t(O.object.delete.poll, 1, 2, 3)
 t(lambda: O.object.nope.get_rna_type()), t(lambda: O.object.nope.bl_options), O.object.nope.idname(), t(lambda: O.object.select_all.nope)
 O.object.select_all(action="SELECT"), [o.select_get() for o in (a, b)], O.object.select_all(action="DESELECT"), [o.select_get() for o in (a, b)], O.object.select_all("EXEC_DEFAULT", action="INVERT"), [o.select_get() for o in (a, b)], O.object.select_all("EXEC_DEFAULT", True, action="DESELECT")

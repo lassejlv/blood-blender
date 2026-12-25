@@ -7,7 +7,7 @@ import sys
 
 from _blood import call
 
-from .rna import CollectionSource, _kept, bpy_struct, block_of, function, getter, make, setter, sources, step, struct, class_of
+from .rna import CollectionSource, _kept, bpy_struct, block_of, function, getter, make, quoted, setter, sources, step, struct, class_of
 from .animation import curve_call, fail, find_target, of, parse, place, whole_name
 
 _space = {}
@@ -130,7 +130,7 @@ def start_value(value):
 def driver_add(self, *args):
     """Adds driver(s) to the given property."""
     path, index = arguments("driver_add", args)
-    id, owner, prop, custom, value, many, full, index = parse(self, "driver_add", path, index)
+    id, owner, prop, custom, value, many, full, index = parse(self, "driver_add", path, index, "bpy_struct.driver_add():")
     values = [value] if not many else list(value)
     if not isinstance(values[0], (bool, int, float)) and not (prop is not None and prop.type == "ENUM"):
         raise TypeError('bpy_struct.driver_add(): property "%s" not animatable' % path)
@@ -138,7 +138,7 @@ def driver_add(self, *args):
     there = drivers(id._id)
     for i in places:
         if (full, i) not in there:
-            call("act.driver_new", id, full, i)
+            call("act.driver_new", id._id, full, i)
             curve(id._id, full, i).driver.expression = start_value(values[i])
             _failed.discard((id._id, full, i))
     made = [curve(id._id, full, i) for i in places]
@@ -164,7 +164,7 @@ def driver_remove(self, *args):
     full = path if self.bl_rna.is_id else whole_name(self, path)
     gone = [d for d in drivers(id._id) if d[0] == full and index in (-1, d[1])]
     for d in gone:
-        call("act.driver_remove", id, *d)
+        call("act.driver_remove", id._id, *d)
         _settings.pop((id._id,) + d, None)
     return bool(gone)
 
@@ -271,6 +271,20 @@ def set_type(self, value):
     wanted = 2 if value in ("ROTATION_DIFF", "LOC_DIFF") else 1
     if len(targets) != wanted:
         call("doc.set_raw", self._id, path, (targets + [{}])[:wanted])
+
+
+@setter("DriverVariable.name")
+def set_name(self, value):
+    owner = self._path.rpartition("[")[0]
+    names = call("doc.column", self._id, owner, "name")
+    i = names.index(self.name)
+    others = names[:i] + names[i + 1:]
+    new, n = value, 1
+    while new in others:
+        new, n = "%s_%03d" % (value, n), n + 1
+    # By place: setting an item by the very name that goes away is refused.
+    call("doc.set_raw", self._id, "%s[%d].name" % (owner, i), new)
+    self._path = owner + quoted(new)
 
 
 @getter("DriverVariable.is_name_valid")

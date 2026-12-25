@@ -180,6 +180,8 @@ class BoundFunction:
             else:
                 values.append(p.start())
                 continue
+            if isinstance(v, bpy_struct):
+                alive(v)
             values.append(checked(v, p, "%s(): error with %s \"%s\" - " % (name, "argument %d," % (i + 1) if i < len(args) else "keyword argument", p.identifier), FUNCTION))
         if kw:
             raise TypeError("%s(): was called with invalid keyword argument(s) (%s), expected (%s)" % (
@@ -271,7 +273,7 @@ class bpy_struct:
         if block.is_embedded_data:
             from .data import embedded
             text = repr(embedded()[self._id]) + ".node_tree"
-            return text + "." + self._path if self._path else text
+            return text + "." + self._path if self._path and self.bl_rna.identifier != "FCurve" else text
         text = "bpy.data.%s[%r]" % (plural_of(self._id), block.name)
         if self.bl_rna.identifier in ("Keyframe", "KeyingSetPath", "TimelineMarker", "FCurve", "Driver", "DriverVariable", "DriverTarget"):
             return text + "..." + self.bl_rna.identifier
@@ -685,8 +687,8 @@ def class_of(s):
     cls = external.get(name)
     if cls is None:
         base = class_of(s.base) if s.base is not None else bpy_struct
-        meta = bpy_struct_meta_idprop if s.base is None and (s.is_id or name in ("PropertyGroup", "ViewLayer", "NodeTree")) else type(base)
-        cls = meta(name, (base,), {"__slots__": (), "__module__": "bpy.types", "__doc__": s.description})
+        meta = bpy_struct_meta_idprop if s.base is None and (s.is_id or name in ("PropertyGroup", "ViewLayer", "NodeTree", "View3DShading")) else type(base)
+        cls = meta(name, (base,), {"__slots__": (), "__module__": "bpy.types"})
     install(cls, s)
     classes[name] = cls
     return cls
@@ -1111,6 +1113,9 @@ def store(obj, prop, v, write=None):
             from . import kept
             (kept.rename if name == "name" else kept.retype)(obj, v)
             return
+        if prop.type == "FLOAT" and obj._path.startswith("@"):
+            # Blender keeps them with single precision.
+            v = single(v) if isinstance(v, list) else single([v])[0]
         obj._data[name] = v
         return
     if prop.type == "FLOAT" and prop.is_array and prop.subtype == "MATRIX" and prop.array_length in (9, 16):
