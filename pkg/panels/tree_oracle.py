@@ -26,7 +26,7 @@ def tree(case, writer):
         answer = json.loads(out.read_text())
     return {"changed": answer["changed"], "out": {
         "rows": items.text(answer["rows"]), "selected": items.text(answer["selected"]),
-        "objects": items.text(answer["objects"]), "first": items.values([answer["first"]], writer)}}
+        "objects": items.text(answer["objects"]), "state": items.text(answer["state"]), "first": items.values([answer["first"]], writer)}}
 
 
 def furnish(ctx, kind):
@@ -63,6 +63,16 @@ def furnish(ctx, kind):
         var = camera.driver_add("location", 0).driver.variables.new()
         var.targets[0].id = cube
         return
+    if kind == "stack":
+        cube.constraints.new("COPY_LOCATION")
+        cube.constraints.new("LIMIT_SCALE")
+        for _ in range(2):
+            cube.modifiers.new("Array", "ARRAY")
+        turn = bpy.data.actions.new("Turn")
+        for ob in (cube, light):
+            ob.animation_data_create().action = turn
+        cube.driver_add("location", 0)
+        return
     view = next(a for a in ctx.screen.areas if a.type == "VIEW_3D")
     region = next(r for r in view.regions if r.type == "WINDOW")
     with ctx.temp_override(area=view, region=region):
@@ -78,6 +88,40 @@ def furnish(ctx, kind):
         data.collections.new("Inner", parent=bones)
         if kind == "pose":
             ctx.object.pose.bones["Tip"].constraints.new("LIMIT_SCALE")
+
+
+def describe(ctx):
+    """What the operators can change, a line for each data-block."""
+    out = []
+    layer = ctx.view_layer
+    for ob in sorted(bpy.data.objects, key=lambda o: o.name):
+        here = ob.name in layer.objects
+        anim = ob.animation_data
+        stacks = [ob.constraints, *(b.constraints for b in (ob.pose.bones if ob.pose else []))]
+        out.append(" ".join([
+            "object", ob.name, str(int(ob.use_fake_user)), "hidden" if here and ob.hide_get() else "-", ob.parent.name if ob.parent else "-",
+            ob.data.name if ob.data else "-", ob.instance_collection.name if ob.instance_collection else "-",
+            "in", *sorted(c.name for c in ob.users_collection if c != ctx.scene.collection),
+            "constraints", *(f"{c.name}:{int(c.enabled)}" for s in stacks for c in s),
+            "modifiers", *(f"{m.name}:{int(m.show_viewport)}{int(m.show_render)}" for m in ob.modifiers),
+            "slots", *(s.material.name if s.material else "-" for s in ob.material_slots if s.link == "OBJECT"),
+            "action", anim.action.name if anim and anim.action else "-", "drivers", str(len(anim.drivers) if anim else 0)]))
+    for mesh in sorted(bpy.data.meshes, key=lambda m: m.name):
+        out.append(" ".join(["mesh", mesh.name, str(len(mesh.vertices)), *(m.name if m else "-" for m in mesh.materials)]))
+    for blocks in (bpy.data.collections, bpy.data.materials, bpy.data.actions):
+        for x in sorted((b for b in blocks if b.name != "Dots Stroke"), key=lambda b: b.name):
+            out.append(" ".join([x.id_type.lower(), x.name, str(int(x.use_fake_user))]))
+    hidden = []
+
+    def visit(lc):
+        for child in lc.children:
+            hidden.append(f"layer {child.name} {int(child.hide_viewport)}")
+            visit(child)
+
+    visit(layer.layer_collection)
+    home = layer.active_layer_collection.collection
+    active = layer.objects.active
+    return [*out, *hidden, "home " + ("-" if home == ctx.scene.collection else home.name), "active " + (active.name if active else "-")]
 
 
 def ids(ctx):
@@ -115,7 +159,7 @@ def run(case, output):
     ctx = bpy.context
     ctx.preferences.view.show_splash = False
     steps = [*case.get("setup", []), [case["feature"].split(".")[-1], case.get("props", {})]]
-    state = {"step": -1, "before": None}
+    state = {"step": -1}
 
     def look(region):
         top = region.view2d.region_to_view(0, region.height)[1]
@@ -127,6 +171,12 @@ def run(case, output):
             r = next(r for r in a.regions if r.type == "WINDOW")
             with ctx.temp_override(area=a, region=r):
                 step = state["step"]
+                if state.pop("click", False):
+                    result = bpy.ops.outliner.item_activate("INVOKE_DEFAULT")
+                    if "FINISHED" not in result:
+                        raise RuntimeError(("click", steps[step], result))
+                    state["step"] += 1
+                    return 0.25
                 if step == -1:
                     if r.height != 163:
                         raise RuntimeError(f"The Outliner is {r.height} pixels high")
@@ -135,13 +185,28 @@ def run(case, output):
                     name, props = steps[step]
                     if step == len(steps) - 1 and "active" in case:
                         ctx.view_layer.objects.active = bpy.data.objects[case["active"]]
-                    result = getattr(bpy.ops.outliner, name)(**props)
+                    if name == "pick":
+                        for i, row in enumerate(props):
+                            y = 153 - 20 * row
+                            bpy.ops.outliner.select_box(xmin=0, xmax=200, ymin=y, ymax=y, wait_for_input=False, mode="ADD" if i else "SET")
+                        result = {"FINISHED"}
+                    elif name == "click":
+                        row, depth = props
+                        ctx.window.cursor_warp(r.x + 20 * depth + 50, r.y + 153 - 20 * row)
+                        state["click"] = True
+                        return 0.25
+                    else:
+                        result = getattr(bpy.ops.outliner, name)(**props)
                     if "FINISHED" not in result:
                         raise RuntimeError((name, result))
+                elif step < len(steps) + 4:
+                    # Not every operator has the tree built again.
+                    a.tag_redraw()
                 else:
                     selected, objects, first = look(r)
+                    lines = describe(ctx)
                     output.write_text(json.dumps({
-                        "changed": True, "selected": selected, "objects": objects, "first": first, "rows": rows(ctx, r)}))
+                        "changed": True, "selected": selected, "objects": objects, "state": lines, "first": first, "rows": rows(ctx, r)}))
                     bpy.ops.wm.quit_blender()
                     return None
             state["step"] += 1
