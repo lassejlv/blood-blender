@@ -48,13 +48,13 @@ def setting_scene(s, key):
             lamp.location = (3.8, 0.0, 3.3)
         elif key != "setting.cycles.distance_cull_margin":
             s.cycles.distance_cull_margin = 4.0
-    if key in {"op.render.shutter_curve_preset", "setting.render.motion_blur_position", "setting.render.motion_blur_shutter", "setting.layer.use_motion_blur",
+    if key in {"setting.layer.use_pass_vector", "op.render.shutter_curve_preset", "setting.render.motion_blur_position", "setting.render.motion_blur_shutter", "setting.layer.use_motion_blur",
                "setting.cycles_object.motion_steps", "setting.cycles_object.use_motion_blur", "setting.render.frame_map_old", "setting.render.frame_map_new"}:
         cube = s.objects["Cube"]
         for frame, x_pos in ((1, -0.71), (3, 0.71)):
             cube.location.x = x_pos
             cube.keyframe_insert("location", index=0, frame=frame)
-        s.render.use_motion_blur = "frame_map" not in key
+        s.render.use_motion_blur = "frame_map" not in key and key != "setting.layer.use_pass_vector"
         s.render.motion_blur_shutter = 1.5
         s.frame_set(2)
     if key in {"node.ShaderNodeOutputAOV", "setting.layer.active_aov_index"}:

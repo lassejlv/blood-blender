@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the custom normals of source/blender/bmesh/intern/bmesh_mesh_normals.cc, Recalculate Normals
+// of source/blender/bmesh/operators/bmo_normals.cc, and the operators on normals in
+// source/blender/editors/mesh/editmesh_tools.cc.
+
+namespace mesh_clean
+
+/// `CLNORS_VALID_VEC_LEN`: what is shorter has no direction.
+const SHORTEST: f32 = 1.0e-4
+
+const CUSTOM: str = "custom_normal"
+
+/// `MLoopNorSpaceArray`: the corners of each vertex, in groups that share a normal, with what turns
+/// their custom normal into a direction and back. A custom normal is stored as two angles in the space
+/// of its fan, so it means something else once an edge gets sharp or a face turns.
+pub struct Fans {
+    spaces: Vec<geom.CornerNormalSpace> = [],
+    /// The corners of each fan, the last one found first.
+    loops: Vec<Vec<bmesh.Loop>> = [],
+    /// Whether the fan is one corner between two sharp edges.
+    single: Vec<bool> = [],
+    /// The fan of each corner, by slot.
+    of: Vec<u32> = [],
+    /// Which column of the corners has the custom normals.
+    column: u64 = 0,
+}
+
+/// Where the custom normals are, made when there are none. Free normals, given as vectors, are lost:
+/// `bm_lnorspace_ensure_from_free_normals` means to convert them, but puts them where the result goes.
+priv fn normals_column(mut bm: bmesh.BMesh) -> u64 {
+    bm.vdata.float3.retain { c => c.name != CUSTOM }
+    bm.edata.float3.retain { c => c.name != CUSTOM }
+    bm.pdata.float3.retain { c => c.name != CUSTOM }
+    bm.ldata.float3.retain { c => c.name != CUSTOM }
+    if bmesh.find_column(bm.ldata.int16_2, CUSTOM) is .Some(i) { return i }
+    bm.ldata.add(CUSTOM, 0xffff_ffff, .Int16x2(Vec.filled(bm.l.len(), [0, 0])))
+    bm.ldata.int16_2.len() - 1
+}
+
+/// The edges that do not end a fan. `faces` also asks for both faces to be smooth.
+priv fn smooth_edges(bm: bmesh.BMesh, faces: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(bm.e.len(), false)
+    for e in bm.edges_with(bmesh.SMOOTH) {
+        if e.loop_pair(bm) is .Some((a, b)) {
+            out[e.at()] = a.v(bm) != b.v(bm) && (!faces || a.f(bm).has(bm, bmesh.SMOOTH) && b.f(bm).has(bm, bmesh.SMOOTH))
+        }
+    }
+    out
+}
+
+/// `BM_loop_check_cyclic_smooth_fan`: whether the faces go all the way round, and nobody was here yet.
+priv fn cyclic(bm: bmesh.BMesh, l: bmesh.Loop, smooth: Vec<bool>, mut seen: Vec<bool>) -> bool {
+    let (at, e) = (l, l.e(bm))
+    seen[at.at()] = true
+    while true {
+        at = at.step_fan(bm, mut e)
+        if at.is_nil() || !smooth[e.at()] { return false }
+        if seen[at.at()] { return at == l }
+        seen[at.at()] = true
+    }
+    false
+}
+
+/// Whether a fan starts at this corner. Each has one such corner.
+priv fn starts(bm: bmesh.BMesh, l: bmesh.Loop, smooth: Vec<bool>, mut seen: Vec<bool>) -> bool {
+    !smooth[l.e(bm).at()] || !seen[l.at()] && cyclic(bm, l, smooth, mut seen)
+}
+
+/// Whether the corner is between two edges that end a fan.
+priv fn alone(bm: bmesh.BMesh, l: bmesh.Loop, smooth: Vec<bool>) -> bool { !smooth[l.e(bm).at()] && !smooth[l.prev(bm).e(bm).at()] }
+
+/// The corners of the fan that starts at `from`, each with the edge after it.
+priv fn walk(bm: bmesh.BMesh, from: bmesh.Loop, smooth: Vec<bool>) -> Vec<(bmesh.Loop, bmesh.Edge)> {
+    let out: Vec<(bmesh.Loop, bmesh.Edge)> = []
+    let (l, e) = (from, from.e(bm))
+    while true {
+        let next = l.step_fan(bm, mut e)
+        // The next edge is not between two faces.
+        if next.is_nil() { e = if l.e(bm) == e { l.prev(bm).e(bm) } else { l.e(bm) } }
+        out.push((l, e))
+        if !smooth[e.at()] || e == from.e(bm) { break }
+        l = next
+    }
+    out
+}
+
+/// `BM_lnorspace_update`: the fans as the marks are now. Where the corners of a fan disagree about
+/// their custom normal, all get the mean.
+pub fn fans_of(mut bm: bmesh.BMesh) -> Fans {
+    let column = normals_column(mut bm)
+    let out = Fans { of: Vec.filled(bm.l.len(), 0), column }
+    let smooth = smooth_edges(bm, true)
+    let seen: Vec<bool> = Vec.filled(bm.l.len(), false)
+    for f in bm.faces() {
+        for l in f.loops(bm) {
+            if !starts(bm, l, smooth, mut seen) { continue }
+            let at = l.co(bm)
+            let first = geom.normalize3(geom.sub3(l.next(bm).co(bm), at))
+            let id = out.spaces.len().to_u32()
+            if alone(bm, l, smooth) {
+                let last = geom.normalize3(geom.sub3(l.prev(bm).co(bm), at))
+                out.spaces.push(geom.corner_fan_space_define(f.no(bm), first, last, []))
+                out.loops.push([l])
+                out.single.push(true)
+                out.of[l.at()] = id
+                continue
+            }
+            let steps = walk(bm, l, smooth)
+            let dirs: Vec<math.Vec3> = [first]
+            let (dir, sum) = (first, math.Vec3.ZERO)
+            let total: [i32; 2] = [0, 0]
+            let same = true
+            let one = bm.ldata.int16_2[column].data[l.at()]
+            for s in steps {
+                let next = geom.normalize3(geom.sub3(s.1.other_vert(bm, l.v(bm)).co(bm), at))
+                sum = geom.madd3(sum, s.0.f(bm).no(bm), bmesh.acos_approx(geom.dot3(next, dir)))
+                if s.1 != l.e(bm) { dirs.push(next) }
+                dir = next
+                let x = bm.ldata.int16_2[column].data[s.0.at()]
+                same = same && x == one
+                for k in 0u64..2 { total[k] += x[k].to_i32() }
+                out.of[s.0.at()] = id
+            }
+            let n = steps.len().to_i32()
+            if !same { for s in steps { bm.ldata.int16_2[column].data[s.0.at()] = [(total[0] / n).to_i16(), (total[1] / n).to_i16()] } }
+            out.spaces.push(geom.corner_fan_space_define(geom.normalize3(sum), first, dir, dirs))
+            let loops = [s.0 for s in steps]
+            loops.reverse()
+            out.loops.push(move loops)
+            out.single.push(false)
+        }
+    }
+    out
+}
+
+/// The custom normal of a corner as a direction.
+pub fn Fans.get(s: Fans, bm: bmesh.BMesh, l: bmesh.Loop) -> math.Vec3 {
+    let x = bm.ldata.int16_2[s.column].data[l.at()]
+    geom.corner_space_custom_data_to_normal(s.spaces[s.of[l.at()].to_u64()], geom.Short2 { x: x[0], y: x[1] })
+}
+
+/// Stores a direction. Zero stands for the normal the corner has by itself.
+pub fn Fans.put(s: Fans, mut bm: bmesh.BMesh, l: bmesh.Loop, no: math.Vec3) {
+    let x = geom.corner_space_custom_normal_to_data(s.spaces[s.of[l.at()].to_u64()], no)
+    bm.ldata.int16_2[s.column].data[l.at()] = [x.x, x.y]
+}
+
+/// `BMLoopNorEditData`: a corner to edit and its normal from before.
+@derive(Copy)
+priv struct Picked { l: bmesh.Loop, no: math.Vec3 }
+
+priv struct Marks { on: Vec<bool>, any: bool = false, whole: bool }
+
+/// `bm_loop_normal_mark_indiv_do_loop`: the corner with its fan, or with all of its vertex.
+priv fn mark(bm: bmesh.BMesh, s: Fans, mut m: Marks, l: bmesh.Loop) {
+    if l.is_nil() || m.on[l.at()] { return }
+    m.on[l.at()] = true
+    m.any = true
+    if m.whole { for x in l.v(bm).loops(bm) { m.on[x.at()] = true } }
+    else { for x in s.loops[s.of[l.at()].to_u64()] { m.on[x.at()] = true } }
+}
+
+/// `BM_loop_normal_editdata_array_init`: the corners of what is selected. A face selected after a vertex
+/// or an edge stands for only that corner of it. `whole` takes all corners of each vertex.
+priv fn picked(bm: bmesh.BMesh, s: Fans, whole: bool, only_faces: bool) -> Vec<Picked> {
+    let m = Marks { on: Vec.filled(bm.l.len(), false), whole }
+    let mode = if only_faces { bmesh.SELECT_FACE } else { bm.selectmode }
+    if mode & bmesh.SELECT_FACE != 0 && mode != bmesh.SELECT_FACE {
+        for i in 0..bm.selected.len() {
+            let .Face(f) = bm.selected[i] else { continue }
+            for k in 0..i {
+                match bm.selected[k] {
+                    .Vert(v) => mark(bm, s, mut m, f.vert_loop(bm, v)),
+                    .Edge(e) => { for v in e.verts(bm) { mark(bm, s, mut m, f.vert_loop(bm, v)) } },
+                    .Face(_) => {},
+                }
+            }
+        }
+    }
+    if !m.any {
+        if mode & bmesh.SELECT_FACE != 0 { for f in bm.faces_with(bmesh.SELECT) { for l in f.loops(bm) { mark(bm, s, mut m, l) } } }
+        if mode & bmesh.SELECT_EDGE != 0 { for e in bm.edges_with(bmesh.SELECT) { for l in e.loops(bm) { mark(bm, s, mut m, l); mark(bm, s, mut m, l.next(bm)) } } }
+        if mode & bmesh.SELECT_VERTEX != 0 { for v in bm.verts_with(bmesh.SELECT) { for l in v.loops(bm) { mark(bm, s, mut m, l) } } }
+    }
+    let out: Vec<Picked> = []
+    for v in bm.verts() { for l in v.loops(bm) { if m.on[l.at()] { out.push(Picked { l, no: s.get(bm, l) }) } } }
+    out
+}
+
+/// The direction, or zero when it is too short to be one.
+priv fn direction(v: math.Vec3) -> math.Vec3 {
+    let (n, len) = geom.normalize_len3(v)
+    if len < SHORTEST { math.Vec3.ZERO } else { n }
+}
+
+// Turning faces.
+
+/// `recalc_face_normals_find_index`: the face farthest out, and whether it points inward. Compares the
+/// distance of the corner from the middle, then how much its edges point outward, then its normal.
+priv fn outermost(bm: bmesh.BMesh, faces: [bmesh.Face]) -> (u64, bool) {
+    let eps: f32 = 1.1920928955078125e-7
+    let (center, total) = (math.Vec3.ZERO, 0.0f32)
+    let part = 1.0 / faces.len().to_f32()
+    for f in faces {
+        let area = f.calc_area(bm)
+        center = geom.madd3(center, f.center_median_weighted(bm), part * area)
+        total += area
+    }
+    if total != 0.0 { center = geom.mul3(center, 1.0 / total) }
+    let (far, along, facing) = (eps, -std.f32.MAX, -std.f32.MAX)
+    let (at, inward) = (0u64, false)
+    for i in 0..faces.len() {
+        for l in faces[i].loops(bm) {
+            let co = l.co(bm)
+            let out = geom.sub3(co, center)
+            let dist = geom.dot3(out, out)
+            let farther = dist > far
+            if !farther && dist != far { continue }
+            out = geom.mul3(out, 1.0 / dist.sqrt())
+            let (a, len_a) = geom.normalize_len3(geom.sub3(l.next(bm).co(bm), co))
+            let (b, len_b) = geom.normalize_len3(geom.sub3(l.prev(bm).co(bm), co))
+            if !(len_a > eps && len_b > eps) { continue }
+            let (x, y) = (geom.dot3(out, a), geom.dot3(out, b))
+            let edge = if x > y { x } else { y }
+            let better = edge > along
+            if !(farther || better || edge == along) { continue }
+            let (no, len) = geom.normalize_len3(geom.cross3(a, b))
+            if !(len > eps) { continue }
+            // The corner can be where the face is concave.
+            if geom.dot3(no, faces[i].no(bm)) < 0.0 { no = geom.neg3(no) }
+            let dot = geom.dot3(out, no)
+            if farther || better || dot.abs() > facing {
+                far = dist
+                along = edge
+                facing = dot.abs()
+                at = i
+                inward = dot < 0.0
+            }
+        }
+    }
+    (at, inward)
+}
+
+/// `bmo_recalc_face_normals_exec`: turns those of `faces` that do not point outward.
+pub fn recalc_normals(mut bm: bmesh.BMesh, faces: [bmesh.Face]) {
+    let asked: Vec<bool> = Vec.filled(bm.f.len(), false)
+    for f in faces { asked[f.at()] = true }
+    // Only edges between two faces connect.
+    let joins: Vec<bool> = Vec.filled(bm.l.len(), false)
+    for e in bm.edges() { if e.is_manifold(bm) { for l in e.loops(bm) { joins[l.at()] = true } } }
+    let groups = bm.calc_face_groups(0, bmesh.EDGE) { l, _x => joins[l.at()] }
+    let (seen, turn): (Vec<bool>, Vec<bool>) = (Vec.filled(bm.f.len(), false), Vec.filled(bm.f.len(), false))
+    for group in groups {
+        if !group.any({ f => asked[f.at()] }) { continue }
+        let (start, inward) = outermost(bm, group)
+        turn[group[start].at()] = inward
+        seen[group[start].at()] = true
+        let stack: Vec<bmesh.Face> = [group[start]]
+        while stack.try_pop() is .Some(f) {
+            for l in f.loops(bm) {
+                let other = l.radial_next(bm)
+                if other == l || !joins[l.at()] || seen[other.f(bm).at()] { continue }
+                seen[other.f(bm).at()] = true
+                turn[other.f(bm).at()] = (other.v(bm) == l.v(bm)) != turn[f.at()]
+                stack.push(other.f(bm))
+            }
+        }
+        for f in group { if asked[f.at()] && turn[f.at()] { bm.face_normal_flip(f) } }
+    }
+}
+
+priv fn has_custom(bm: bmesh.BMesh) -> bool { bmesh.find_column(bm.ldata.int16_2, CUSTOM) is .Some(_) }
+
+/// The normals to turn with the faces, and the corners of the selected faces in order.
+priv struct Before { picks: Vec<Picked> = [], faces: Vec<(bmesh.Face, Vec<bmesh.Loop>)> = [] }
+
+/// `flip_custom_normals_init_data`: nothing when the mesh has no normals of its own.
+priv fn before_flip(mut bm: bmesh.BMesh) -> Before {
+    if !has_custom(bm) { return Before {} }
+    let s = fans_of(mut bm)
+    Before { picks: picked(bm, s, true, true), faces: [(f, f.loops(bm)) for f in bm.faces_with(bmesh.SELECT)] }
+}
+
+/// `flip_custom_normals`: stores the normals from before anew, those of the selected faces turned around.
+/// Blender goes round each face backward, as if it had been turned once. Where Recalculate Normals to
+/// the inside turned one twice, the corners get each other's normals, there and here.
+priv fn after_flip(mut bm: bmesh.BMesh, old: Before) {
+    if old.picks.is_empty() { return }
+    let s = fans_of(mut bm)
+    let was: Vec<math.Vec3> = Vec.filled(bm.l.len(), math.Vec3.ZERO)
+    for x in old.picks { was[x.l.at()] = x.no; s.put(mut bm, x.l, x.no) }
+    for x in old.faces {
+        let l = x.0.first(bm)
+        for from in x.1 { s.put(mut bm, l, geom.neg3(was[from.at()])); l = l.prev(bm) }
+    }
+}
+
+/// Make face and vertex normals point either outside or inside the mesh
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.normals_make_consistent", name: "Recalculate Normals")
+pub struct NormalsMakeConsistent {
+    inside: bool = false,
+}
+
+impl ops.Operator for NormalsMakeConsistent {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let n = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            let faces = bm.faces_with(bmesh.SELECT)
+            if faces.is_empty() { false } else {
+                let old = if p.inside { before_flip(mut bm) } else { Before {} }
+                recalc_normals(mut bm, faces)
+                if p.inside {
+                    bm.reverse_faces(faces)
+                    after_flip(mut bm, old)
+                }
+                true
+            }
+        }
+        if n == 0 { fail .Failed("no faces are selected: select the ones to turn") }
+        .Finished
+    }
+}
+
+/// Flip the direction of selected faces' normals (and of their vertices)
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.flip_normals", name: "Flip Normals")
+pub struct FlipNormals {
+    /// Only flip the custom loop normals of the selected elements
+    @core.Rna(name: "Custom Normals Only")
+    only_clnors: bool = false,
+}
+
+impl ops.Operator for FlipNormals {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let _ = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            let faces = bm.faces_with(bmesh.SELECT)
+            if p.only_clnors {
+                if has_custom(bm) {
+                    let s = fans_of(mut bm)
+                    for x in picked(bm, s, false, false) { s.put(mut bm, x.l, geom.neg3(x.no)) }
+                    true
+                } else { false }
+            } else if faces.is_empty() { false } else {
+                let old = before_flip(mut bm)
+                bm.reverse_faces(faces)
+                after_flip(mut bm, old)
+                true
+            }
+        }
+        .Finished
+    }
+}
+
+// Merging and averaging.
+
+/// Merge custom normals of selected vertices
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.merge_normals", name: "Merge Normals")
+pub struct MergeNormals {
+}
+
+impl ops.Operator for MergeNormals {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let _ = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            let s = fans_of(mut bm)
+            // All corners of each vertex, because their fans are about to change.
+            let old = picked(bm, s, true, false)
+            let was: Vec<math.Vec3> = Vec.filled(bm.l.len(), math.Vec3.ZERO)
+            for x in old { was[x.l.at()] = x.no }
+            for f in bm.faces_with(bmesh.SELECT) { f.on(mut bm, bmesh.SMOOTH) }
+            for e in bm.edges_with(bmesh.SELECT) { e.on(mut bm, bmesh.SMOOTH) }
+            let s = fans_of(mut bm)
+            let done: Vec<bool> = Vec.filled(s.spaces.len(), false)
+            for x in old {
+                let k = s.of[x.l.at()].to_u64()
+                if done[k] || s.single[k] { continue }
+                done[k] = true
+                let sum = math.Vec3.ZERO
+                for l in s.loops[k] { sum = geom.add3(sum, was[l.at()]) }
+                let no = direction(sum)
+                for l in s.loops[k] { s.put(mut bm, l, no) }
+            }
+            true
+        }
+        .Finished
+    }
+}
+
+/// Gives the fans at selected vertices the normal that `f` answers for their corners, and corners
+/// between two sharp edges that of their face. These fans go over flat faces, unlike those of `s`.
+priv fn each_fan(mut bm: bmesh.BMesh, s: Fans, f: (bmesh.BMesh, [bmesh.Loop]) -> math.Vec3) {
+    let smooth = smooth_edges(bm, false)
+    let seen: Vec<bool> = Vec.filled(bm.l.len(), false)
+    for face in bm.faces() {
+        for l in face.loops(bm) {
+            if !l.v(bm).has(bm, bmesh.SELECT) || !starts(bm, l, smooth, mut seen) { continue }
+            if alone(bm, l, smooth) { s.put(mut bm, l, face.no(bm)); continue }
+            let loops = [x.0 for x in walk(bm, l, smooth)]
+            let no = f(bm, loops)
+            for x in loops { s.put(mut bm, x, no) }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum AverageNormalsAverageType {
+    /// Take average of vertex normals
+    @std.Default(default)
+    CustomNormal,
+    /// Set all vertex normals by face area
+    FaceArea,
+    /// Set all vertex normals by corner angle
+    CornerAngle,
+}
+
+/// Average custom normals of selected vertices
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.average_normals", name: "Average Normals")
+pub struct AverageNormals {
+    /// Averaging method
+    @core.Rna(name: "Type")
+    average_type: AverageNormalsAverageType = .CustomNormal,
+    /// Weight applied per face
+    @core.Rna(min: "1", max: "100")
+    weight: i32 = 50,
+    /// Threshold value for different weights to be considered equal
+    @core.Rna(min: "0.0", max: "10.0", soft_max: "5.0")
+    threshold: f32 = 0.01,
+}
+
+impl ops.Operator for AverageNormals {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let weight = p.weight.to_f32() / 50.0
+        if p.weight == 100 { weight = 32767.0 }
+        else if p.weight == 1 { weight = 1.0f32 / 32767.0 }
+        else if (weight - 1.0) * 25.0 > 1.0 { weight = (weight - 1.0) * 25.0 }
+        let _ = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            let s = fans_of(mut bm)
+            each_fan(mut bm, s) { bm, loops =>
+                // From the heaviest on. Those as heavy as the one before count as much.
+                let heap = geom.heapsimple_new()
+                for i in 0..loops.len() {
+                    let x: f32 = match p.average_type { .CustomNormal => 1.0, .FaceArea => 1.0 / loops[i].f(bm).calc_area(bm), .CornerAngle => 1.0 / loops[i].calc_face_angle(bm) }
+                    geom.heapsimple_insert(mut heap, x, i.to_u32())
+                }
+                let (sum, step, last) = (math.Vec3.ZERO, 0.0f32, geom.heapsimple_top_value(heap))
+                while !geom.heapsimple_is_empty(heap) {
+                    let x = geom.heapsimple_top_value(heap)
+                    if !((last - x).abs() <= p.threshold) { step += 1.0; last = x }
+                    let l = loops[geom.heapsimple_pop_min(mut heap).to_u64()]
+                    let less = std.f64.pow(weight.to_f64(), step.to_f64()).to_f32()
+                    let no = if p.average_type == .CustomNormal { s.get(bm, l) } else { l.f(bm).no(bm) }
+                    sum = geom.add3(sum, geom.mul3(no, (1.0 / x) * (1.0 / less)))
+                }
+                direction(sum)
+            }
+            true
+        }
+        .Finished
+    }
+}
+
+// Changing the selected ones.
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum NormalsToolsMode {
+    /// Copy normal to the internal clipboard
+    @core.Rna(name: "Copy Normal")
+    @std.Default(default)
+    Copy,
+    /// Paste normal from the internal clipboard
+    @core.Rna(name: "Paste Normal")
+    Paste,
+    /// Add normal vector with selection
+    @core.Rna(name: "Add Normal")
+    Add,
+    /// Multiply normal vector with selection
+    @core.Rna(name: "Multiply Normal")
+    Multiply,
+    /// Reset the internal clipboard and/or normal of selected element
+    @core.Rna(name: "Reset Normal")
+    Reset,
+}
+
+/// Custom normals tools using Normal Vector of UI
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.normals_tools", name: "Normals Vector Tools")
+pub struct NormalsTools {
+    /// Mode of tools taking input from interface
+    @core.Rna(hidden: true)
+    mode: NormalsToolsMode = .Copy,
+    /// Copy Absolute coordinates of Normal vector
+    @core.Rna(name: "Absolute Coordinates")
+    absolute: bool = false,
+}
+
+/// The one normal that is selected: of a corner, a face, or of a vertex whose corners all agree.
+priv fn one_normal(bm: bmesh.BMesh, picks: Vec<Picked>) -> Option<math.Vec3> {
+    if picks.len() == 1 { return .Some(picks[0].no) }
+    let faces = bm.faces_with(bmesh.SELECT)
+    if faces.len() == 1 { return .Some(faces[0].no(bm)) }
+    if picks.is_empty() { return .None }
+    let a = picks[0].no
+    for x in picks { if !((a.x - x.no.x).abs() <= 1.0e-4 && (a.y - x.no.y).abs() <= 1.0e-4 && (a.z - x.no.z).abs() <= 1.0e-4) { return .None } }
+    .Some(a)
+}
+
+impl ops.Operator for NormalsTools {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let vector = c.doc.active_scene().tool_settings.normal_vector
+        let (copied, refused) = (false, false)
+        let _ = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            if bm.totloop() == 0 { false } else {
+                let s = fans_of(mut bm)
+                let picks = picked(bm, s, false, false)
+                match p.mode {
+                    .Copy => {
+                        let (verts, faces) = (bm.verts_with(bmesh.SELECT).len(), bm.faces_with(bmesh.SELECT).len())
+                        if verts + faces > 0 {
+                            if copied || faces != 1 && picks.len() != 1 && verts != 1 { refused = true }
+                            else if one_normal(bm, picks) is .Some(no) { vector = no; copied = true }
+                        }
+                    },
+                    .Paste => {
+                        let usable = true
+                        if !p.absolute { let (no, len) = geom.normalize_len3(vector); vector = no; usable = len >= SHORTEST }
+                        if usable {
+                            for x in picks {
+                                let no = vector
+                                if p.absolute {
+                                    let (n, len) = geom.normalize_len3(geom.add3(geom.neg3(x.l.co(bm)), vector))
+                                    no = if len < SHORTEST { x.no } else { n }
+                                }
+                                s.put(mut bm, x.l, no)
+                            }
+                        }
+                    },
+                    .Multiply | .Add => for x in picks {
+                        let new = if p.mode == .Add { geom.add3(x.no, vector) } else { math.Vec3 { x: x.no.x * vector.x, y: x.no.y * vector.y, z: x.no.z * vector.z } }
+                        let (n, len) = geom.normalize_len3(new)
+                        s.put(mut bm, x.l, if len < SHORTEST { x.no } else { n })
+                    },
+                    .Reset => { vector = math.Vec3.ZERO; for x in picks { s.put(mut bm, x.l, vector) } },
+                }
+                true
+            }
+        }
+        if refused { c.warn("Can only copy one custom normal, vertex normal or face normal") }
+        let scene = c.doc.main.scenes.edit(c.doc.scene)
+        scene[0].tool_settings.normal_vector = vector
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum PointNormalsMode {
+    /// Use static coordinates (defined by various means)
+    @std.Default(default)
+    Coordinates,
+    /// Follow mouse cursor
+    Mouse,
+}
+
+/// Point selected custom normals to specified Target
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.point_normals", name: "Point Normals to Target")
+pub struct PointNormals {
+    /// How to define coordinates to point custom normals to
+    @core.Rna(hidden: true)
+    mode: PointNormalsMode = .Coordinates,
+    /// Invert affected normals
+    invert: bool = false,
+    /// Make all affected normals parallel
+    align: bool = false,
+    /// Target location to which normals will point
+    @core.Rna(name: "Target", soft_min: "-1000.0", soft_max: "1000.0", unit: "xyz_length")
+    target_location: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    /// Interpolate between original and new normals
+    spherize: bool = false,
+    /// Ratio of spherized normal to original normal
+    @core.Rna(min: "0.0", max: "1.0")
+    spherize_strength: f32 = 0.1,
+}
+
+impl ops.Operator for PointNormals {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    /// Only the active object, and always to `target_location`: `mode` is for the window.
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let object = c.doc.active()
+        let bm = mesh_edit.begin(c, object)
+        let s = fans_of(mut bm)
+        let picks = picked(bm, s, false, false)
+        if picks.is_empty() { fail .Failed("no normals are selected: select the vertices, edges or faces to change") }
+        let target = geom.sub3(p.target_location, c.doc.main.objects.at(object).location)
+        let verts = bm.verts_with(bmesh.SELECT)
+        let center = math.Vec3.ZERO
+        for v in verts { center = geom.add3(center, v.co(bm)) }
+        center = geom.mul3(center, 1.0 / verts.len().to_f32())
+        for x in picks {
+            let to = geom.sub3(target, x.l.co(bm))
+            let no = if p.spherize { geom.add3(geom.mul3(x.no, 1.0 - p.spherize_strength), geom.mul3(geom.normalize3(to), p.spherize_strength)) }
+                else if p.align { geom.sub3(target, center) } else { to }
+            if p.invert { no = geom.neg3(no) }
+            let (n, len) = geom.normalize_len3(no)
+            if len >= SHORTEST { s.put(mut bm, x.l, n) }
+        }
+        let _ = mesh_edit.finish(mut c, object, mut bm)
+        .Finished
+    }
+}
+
+/// Set the custom normals from the selected faces ones
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.set_normals_from_faces", name: "Set Normals from Faces")
+pub struct SetNormalsFromFaces {
+    /// Do not set sharp edges to face
+    @core.Rna(name: "Keep Sharp Edges")
+    keep_sharp: bool = false,
+}
+
+impl ops.Operator for SetNormalsFromFaces {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let n = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            if bm.faces_with(bmesh.SELECT).is_empty() { false } else {
+                let s = fans_of(mut bm)
+                let new: Vec<math.Vec3> = Vec.filled(bm.v.len(), math.Vec3.ZERO)
+                for v in bm.verts() { new[v.at()] = v.calc_normal(bm, bmesh.SELECT) ?? math.Vec3.ZERO }
+                let on: Vec<bool> = Vec.filled(s.spaces.len(), false)
+                for f in bm.faces() {
+                    for e in f.edges(bm) {
+                        if p.keep_sharp && !(e.has(bm, bmesh.SMOOTH) && e.has(bm, bmesh.SELECT)) { continue }
+                        for v in e.verts(bm) { if new[v.at()] != math.Vec3.ZERO { on[s.of[f.vert_loop(bm, v).at()].to_u64()] = true } }
+                    }
+                }
+                for k in 0..on.len() { if on[k] { for l in s.loops[k] { s.put(mut bm, l, new[l.v(bm).at()]) } } }
+                true
+            }
+        }
+        if n == 0 { fail .Failed("no faces are selected: select the ones to take the normals from") }
+        .Finished
+    }
+}
+
+/// Smooth custom normals based on adjacent vertex normals
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.smooth_normals", name: "Smooth Normals Vectors")
+pub struct SmoothNormals {
+    /// Specifies weight of smooth vs original normal
+    @core.Rna(min: "0.0", max: "1.0")
+    factor: f32 = 0.5,
+}
+
+impl ops.Operator for SmoothNormals {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let _ = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            let s = fans_of(mut bm)
+            let picks = picked(bm, s, false, false)
+            let around: Vec<math.Vec3> = []
+            for x in picks {
+                let sum = math.Vec3.ZERO
+                for f in x.l.v(bm).faces(bm) { for l in f.loops(bm) { sum = geom.add3(sum, s.get(bm, l)) } }
+                around.push(sum)
+            }
+            for i in 0..picks.len() {
+                let (to, len) = geom.normalize_len3(around[i])
+                if len < SHORTEST { continue }
+                let (no, len) = geom.normalize_len3(geom.add3(geom.mul3(picks[i].no, 1.0 - p.factor), geom.mul3(to, p.factor)))
+                if len >= SHORTEST { s.put(mut bm, picks[i].l, no) }
+            }
+            true
+        }
+        .Finished
+    }
+}
+
+/// `MOD_WEIGHTEDNORMALS_FACEWEIGHT_CDLAYER_ID`: the Weighted Normal modifier reads it.
+const STRENGTH: str = "__mod_weightednormals_faceweight"
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ModWeightedStrengthFaceStrength {
+    Weak,
+    @std.Default(default)
+    Medium,
+    Strong,
+}
+
+/// Set/Get strength of face (used in Weighted Normal modifier)
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "mesh.mod_weighted_strength", name: "Face Normals Strength")
+pub struct ModWeightedStrength {
+    /// Set value of faces
+    @core.Rna(name: "Set Value")
+    set: bool = false,
+    /// Strength to use for assigning or selecting face influence for weighted normal modifier
+    face_strength: ModWeightedStrengthFaceStrength = .Medium,
+}
+
+impl ops.Operator for ModWeightedStrength {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let strength: i32 = match p.face_strength { .Weak => -16384, .Medium => 0, .Strong => 16384 }
+        let _ = mesh_edit.each_edit(mut c) { mut bm, _world =>
+            bm.selected.clear()
+            if bmesh.find_column(bm.pdata.int, STRENGTH) is .None { bm.pdata.add(STRENGTH, 0xffff_ffff, .Int(Vec.filled(bm.f.len(), 0))) }
+            let k = bmesh.find_column(bm.pdata.int, STRENGTH) ?? 0
+            if p.set { for f in bm.faces_with(bmesh.SELECT) { bm.pdata.int[k].data[f.at()] = strength } }
+            else { for f in bm.faces() { if !f.has(bm, bmesh.HIDDEN) { bm.face_select_set(f, bm.pdata.int[k].data[f.at()] == strength) } } }
+            true
+        }
+        .Finished
+    }
+}
