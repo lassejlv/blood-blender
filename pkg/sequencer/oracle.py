@@ -12,6 +12,8 @@ A case lists strips and what is done to them; checks.blood builds the same from 
             "scene" for the scene around them,
     scenes  [name, first frame, last frame] of scenes beside this one,
     mix     mixes the sound of the scene down: its rate, channels and accuracy,
+    heard   sound files that an operator writes to "@/", which are listened to,
+    saved   the document has a file, and its sounds lie beside it,
     written what an operator writes to "@/out" is read back,
     with    files that come along; "@/" in the properties of an operator is their folder.
 
@@ -22,7 +24,9 @@ No case starts a sound at a place in its file where FFMPEGReader::seek is one sa
 place it has divided and multiplied by the rate, and so takes sample 1559 of a file with 12000 a second for 1558.
 """
 import os
+import shutil
 
+import aud
 import bpy
 import numpy as np
 
@@ -254,6 +258,29 @@ def told_sound(w, rate=48000, channels="STEREO", accuracy=1024):
     return items.values(np.frombuffer(data[at:at + n * 4], "<f4"), w)
 
 
+def told_sounds():
+    def yes(b):
+        return "true" if b else "false"
+
+    lines = []
+    for x in bpy.data.sounds:
+        path = x.filepath if x.filepath.startswith("//") else os.path.basename(x.filepath)
+        lines.append("%s %s mono %s kept %s packed %d rate %d channels %s" % (x.name, path, yes(x.use_mono), yes(x.use_memory_cache), x.packed_file.size if x.packed_file else 0, x.samplerate, x.channels))
+    return items.text(lines)
+
+
+def told_file(path, case, w):
+    """The sound in a file that was mixed down."""
+    x = aud.Sound(path)
+    data = x.data()
+    s = bpy.context.scene
+    rate, n = x.specs
+    if case["props"].get("codec") == "PCM":
+        # FFMPEGWriter writes the last piece of a PCM file a second time when it closes it.
+        data = data[:int((s.frame_end - s.frame_start + 1) * rate / (s.render.fps / s.render.fps_base))]
+    return {"specs": items.text(["rate %d channels %d" % (rate, n)]), "heard": items.values(data.ravel(), w)}
+
+
 def views(case, w):
     """A case in a Blender whose windows are as they come."""
     bpy.ops.wm.read_factory_settings()
@@ -265,6 +292,10 @@ def views(case, w):
 def timeline(case, w):
     # The clipboard is a file there, and other Blenders run at the same time.
     bpy.context.preferences.filepaths.temporary_directory = w.folder
+    if case.get("saved"):
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(w.folder, "saved.blend"))
+        for s in case["strips"]:
+            s["file"] = shutil.copy(s["file"], w.folder)
     scene, editor, made = make(case)
     out = {}
     steps = [list(x) for x in case.get("ops", [])]
@@ -273,7 +304,7 @@ def timeline(case, w):
     for op in steps:
         with editing((op + [{}, {}])[2].get("view", "SEQUENCER")):
             name = op[0].split(".")
-            folder = w.folder + "/" if case.get("written") else os.path.dirname(os.path.abspath(case["with"][0])) + "/" if case.get("with") else ""
+            folder = w.folder + "/" if case.get("written") or case.get("heard") else os.path.dirname(os.path.abspath(case["with"][0])) + "/" if case.get("with") else ""
             done = getattr(getattr(bpy.ops, name[0]), name[1])(**placed((op + [{}])[1], folder))
             if "FINISHED" not in done:
                 raise RuntimeError("%s: %s" % (op[0], done))
@@ -283,6 +314,14 @@ def timeline(case, w):
     if case.get("written"):
         with open(os.path.join(w.folder, case["written"])) as f:
             out["file"] = items.text(f.read().split("\n"))
+    if case.get("heard"):
+        for name in case["heard"]:
+            for k, v in told_file(os.path.join(w.folder, name), case, w).items():
+                out["%s %s" % (k, name)] = v
+    if "equalizer" in case.get("read", []):
+        out["equalizer"] = items.values([n for g in editor.active_strip.modifiers[0].graphics for p in g.curve_mapping.curves[0].points for n in p.location], w)
+    if "sounds" in case.get("read", []):
+        out["sounds"] = told_sounds()
     if "media" in case.get("read", []):
         out.update(told_media(editor, scene, w))
     if case.get("mix"):
