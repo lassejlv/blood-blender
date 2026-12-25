@@ -7,7 +7,7 @@ A case has: objects, a list of
 meshes, a list of {"name", "verts", "faces", "uv": [a pair for each corner], "matrix"}; "surface" of an object names one.
 mode (EDIT, SCULPT_CURVES or OBJECT), feature, props, and times. The first object is active, or the
 one that active names, and all are selected.
-With forget_unused, handles count as zero on curves that are not Bezier curves, and weights on those that are not NURBS
+With show, what the objects show is compared too. With forget_unused, handles count as zero on curves that are not Bezier curves, and weights on those that are not NURBS
 curves; without a curve of that type they are left out. They mean nothing there, and after a change of type Blender has whatever was in memory.
 
 A shape has sizes, positions, types (one for each curve) and attributes as above. An attribute whose values are a number, or
@@ -140,4 +140,10 @@ def run(case, w):
             if "FINISHED" not in result:
                 raise RuntimeError("the operator answered %s" % sorted(result))
         changed = everything(Plain()) != before
-        return {"out": everything(w, case.get("forget_unused")), "changed": changed}
+        out = everything(w, case.get("forget_unused"))
+        if case.get("show"):
+            graph = bpy.context.evaluated_depsgraph_get()
+            for ob in obs:
+                shown = ob.evaluated_get(graph).evaluated_geometry()
+                out[ob.name + " shown"] = items.curves(shown.curves, w, ())
+        return {"out": out, "changed": changed}

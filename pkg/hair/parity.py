@@ -154,7 +154,7 @@ check("snap_curves_to_surface", [[picked("loops", 3, surface="Ground")], [picked
 check("curves_random_add", [[]], [{}, {"location": [1, 2, 3], "rotation": [0.1, 0.2, 0.3]}], area="object", mode="OBJECT")
 
 check("surface_set", [[picked("hair", 1)], [picked("mixed", 2, matrix=[0.5, 0, 0, 1, 0, 2, 0, -1, 0, 0, 1, 0.5, 0, 0, 0, 1]), picked("loops", 3, name="Other")]],
-      meshes=GROUND, active="Ground", mode="OBJECT")
+      meshes=GROUND, active="Ground", mode="OBJECT", show=True)
 check("surface_set", [[picked("bezier", 4, matrix=MOVED)]], meshes=[ground("Ground", 0.2, uv=False)], active="Ground", mode="OBJECT")
 check("sculptmode_toggle", [[picked("hair", 1)]], mode="OBJECT")
 check("sculptmode_toggle", [[picked("hair", 1)]], mode="SCULPT_CURVES")
