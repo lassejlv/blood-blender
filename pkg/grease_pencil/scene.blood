@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports how source/blender/draw/engines/gpencil/gpencil_cache_utils.cc and gpencil_engine_c.cc gather objects and layers.
+
+namespace grease_pencil
+
+/// What a picture is for.
+pub struct Purpose {
+    /// A render has no onion skins, and leaves out layers made for another view layer.
+    render: bool = true
+    view_layer: str = ""
+}
+
+/// The Grease Pencil objects that can be seen, from the farthest to the nearest, those in front last.
+pub fn drawn_objects(d: core.Doc, g: core.Depsgraph, eye: Eye, purpose: Purpose) -> Vec<Drawn> {
+    let found: Vec<(bool, f32, core.Ptr)> = []
+    let towards = eye.world_to_view.transpose()
+    for v in d.visibility() {
+        let o = d.main.objects.at(v.object)
+        if !(if purpose.render { v.rendered } else { v.visible }) || d.main.grease_pencils.get(o.data) is .None { continue }
+        let at = g.matrix_world(v.object).w_axis.truncate()
+        found.push((o.show_in_front, towards.z_axis.truncate().dot(at), v.object))
+    }
+    found.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let lights = if purpose.render { lamps(d, g) } else { [] }
+    let out: Vec<Drawn> = []
+    for f in found { let one = drawn(d, g, f.2, eye, purpose); one.lamps = lights.clone(); out.push(one) }
+    out
+}
+
+/// Everything there is to paint of one object.
+pub fn drawn(d: core.Doc, g: core.Depsgraph, p: core.Ptr, eye: Eye, purpose: Purpose) -> Drawn {
+    let o = d.main.objects.at(p)
+    let gp = d.main.grease_pencils.at(o.data)
+    let slots = std.num.max(o.material_slots.len(), gp.materials.len())
+    let styles = [material_settings(d, p, i) for i in 0..slots]
+    let world = g.matrix_world(p)
+    let out = Drawn { by_depth: gp.stroke_depth_order == .N3d, in_front: o.show_in_front, scale: world.transform_vector3(math.Vec3.ONE).length() / 3.0f32.sqrt(), x_axis: world.x_axis.truncate() }
+    let seen = [is_visible(gp, l) for l in gp.layers]
+    for s in shown_drawings(gp, d.active_scene().frame_current, !purpose.render) {
+        let l = gp.layers.view_of()[s.layer.to_u64()]
+        let elsewhere = purpose.render && l.viewlayer_render != "" && l.viewlayer_render != purpose.view_layer
+        // A layer of another view layer still masks others.
+        if elsewhere && !gp.layers.any({ x => x.mask_layers.any({ m => m.name == l.name && !m.hide }) }) { continue }
+        if s.onion != 0 && l.frames.is_empty() { continue }
+        let sheet = Sheet {
+            sketch: sketch(adjusted(gp.drawings.view_of()[s.drawing.to_u64()], l), styles, layer_to_world(g, p, l)), layer: s.layer, opacity: l.opacity, blend: l.blend_mode, onion: s.onion != 0, unseen: elsewhere, lit: purpose.render && l.use_lights && o.use_grease_pencil_lights,
+        }
+        if s.onion != 0 {
+            let color = if s.onion > 0 { gp.after_color } else { gp.before_color }
+            sheet.tint = (if gp.use_ghost_custom_colors { color } else if s.onion > 0 { AFTER } else { BEFORE }).extend(1.0)
+            let a = gp.onion_factor * if gp.use_onion_fade { 1.0 / s.onion.abs().to_f32() } else { 1.0 }
+            sheet.alpha = std.num.clamp(a, if gp.onion_factor > 0.0 { 0.1 } else { 0.01 }, 1.0)
+        }
+        let unmasked = purpose.render && l.viewlayer_render == purpose.view_layer && l.viewlayer_render != "" && !l.use_viewlayer_masks
+        if uses_masks(gp, l) && !unmasked {
+            for m in l.mask_layers { if !m.hide && layer_named(gp, m.name) is .Some(k) && k != s.layer.to_u64() && seen[k] { sheet.masks.push((k.to_u32(), m.invert)) } }
+        }
+        out.sheets.push(sheet)
+    }
+    out.styles = move styles
+    if box_of(out, world.try_inverse() ?? math.Mat4.IDENTITY) is .Some((low, high)) { out.normal = facing(eye, world, low, high) }
+    out
+}
+
+/// The box around the points, with their thickness, in the space of the object.
+priv fn box_of(o: Drawn, to_object: math.Mat4) -> Option<(math.Vec3, math.Vec3)> {
+    let (low, high) = (math.Vec3.ONE.scale(1.0e30), math.Vec3.ONE.scale(-1.0e30))
+    for s in o.sheets {
+        if s.onion { continue }
+        for q in s.sketch.dots { let p = to_object.transform_point3(q.at); let r = math.Vec3.ONE.scale(q.radius); low = low.min(p.sub(r)); high = high.max(p.add(r)) }
+    }
+    if low.x > high.x { .None } else { .Some((low, high)) }
+}
+
+/// The colours of the theme, for onion skins without their own: `TH_FRAME_BEFORE` and `TH_FRAME_AFTER`.
+priv const BEFORE: math.Vec3 = math.Vec3 { x: 0.258, y: 0.527, z: 0.0 }
+priv const AFTER: math.Vec3 = math.Vec3 { x: 0.049, y: 0.021, z: 0.445 }
+
+/// The strokes with the thickness and tint of their layer: `grease_pencil_do_layer_adjustments`.
+pub fn adjusted(c: core.Curves, l: core.GreasePencilDataLayer) -> core.Curves {
+    let out = c.clone()
+    if out.curves_num() == 0 { return out }
+    if l.radius_offset != 0.0 { put(mut out, "radius", .Point, [r + l.radius_offset for r in values(c, "radius", .Point, 0.01f32)]) }
+    if l.tint_factor != 0.0 {
+        let tint = l.tint_color.extend(l.tint_factor)
+        for (name, domain) in [("vertex_color", core.Domain.Point), ("fill_color", core.Domain.Curve)] {
+            put(mut out, name, domain, [v.scale(1.0 - tint.w).add(tint.scale(tint.w)) for v in values(c, name, domain, math.Vec4.ZERO)])
+        }
+    }
+    out
+}
+
+/// Sets an attribute of strokes, or adds it.
+pub fn put<T: core.AttrType>(mut c: core.Curves, name: str, domain: core.Domain, move v: Vec<T>) {
+    let data = core.AttrType.attr_wrap(move v)
+    if c.attributes.find_index({ a => a.name == name }) is .Some(i) { c.attributes[i] = core.Attribute { name: name.clone(), domain, data } }
+    else { c.attributes.push(core.Attribute { name: name.clone(), domain, data }) }
+}
+
+/// The strokes over a picture, with smooth edges: `samples` pictures, each moved by a part of a pixel, averaged as the eye sees
+/// brightness. `back` is that picture, or empty for nothing, and `filter` the width of `RenderSettings.filter_size`.
+pub fn paint_over(all: [Drawn], eye: Eye, scene: [f32], back: [math.Vec4], samples: u32, filter: f32) -> Vec<math.Vec4> {
+    let n = std.num.max(samples, 1)
+    let sum: Vec<math.Vec4> = Vec.filled(eye.width.to_u64() * eye.height.to_u64(), math.Vec4.ZERO)
+    if all.is_empty() { return if back.is_empty() { move sum } else { back.to_vec() } }
+    for i in 0..n {
+        let c = paint(all, eye, scene, geom.mul2(sample_offset(i, n), filter))
+        for k in 0..sum.len() { sum[k] = sum[k].add(seen(resolved(c.color[k], c.through[k], if back.is_empty() { math.Vec4.ZERO } else { back[k] }))) }
+    }
+    for x in mut sum { x = unseen(x.scale(1.0 / n.to_f32())) }
+    sum
+}
+
+/// The last stage of `gpencil_antialiasing_frag.glsl`: what is not let through, of all colours together, makes the alpha.
+priv fn resolved(color: math.Vec4, through: math.Vec4, back: math.Vec4) -> math.Vec4 {
+    let kept = std.num.clamp((through.x + through.y + through.z) * 0.333334, 0.0, 1.0)
+    color.add(times(back, through)).truncate().extend(back.w * kept + 1.0 - kept)
+}
+
+/// Blender averages logarithms, so that a bright pixel does not make its edges jagged. Alpha is averaged as it is.
+priv fn seen(c: math.Vec4) -> math.Vec4 { geom.v4(std.f32.log2(geom.fmax(c.x, 0.0) + 0.5), std.f32.log2(geom.fmax(c.y, 0.0) + 0.5), std.f32.log2(geom.fmax(c.z, 0.0) + 0.5), c.w) }
+priv fn unseen(c: math.Vec4) -> math.Vec4 { geom.v4(std.f32.exp2(c.x) - 0.5, std.f32.exp2(c.y) - 0.5, std.f32.exp2(c.z) - 0.5, c.w) }
+
+/// `Instance::antialiasing_sample_get`: Halton's points, spread like a bell.
+priv fn sample_offset(i: u32, n: u32) -> math.Vec2 {
+    if n < 2 { return math.Vec2.ZERO }
+    geom.v2(bell(halton(i, 2)), bell(halton(i, 3)))
+}
+
+priv fn halton(i: u32, base: u32) -> f32 {
+    let (f, r, k) = (1.0f64, 0.0f64, i)
+    while k > 0 { f = f / base.to_f64(); r += f * (k % base).to_f64(); k = k / base }
+    r.to_f32()
+}
+
+/// The inverse of the error function by Mike Giles, for numbers from 0 to 1, with Blender's width.
+priv fn bell(u: f32) -> f32 {
+    let x = (u * 2.0 - 1.0) * 0.93
+    let a = geom.fmin(x.abs(), 0.99999994)
+    // It never leaves the middle part, since `x` stays below 0.93.
+    let w = -std.f32.ln((1.0 - a) * (1.0 + a)) - 2.5
+    let p: f32 = 2.81022636e-08
+    for c in [3.43273939e-07f32, -3.5233877e-06, -4.39150654e-06, 0.00021858087, -0.00125372503, -0.00417768164, 0.246640727, 1.50140941] { p = p * w + c }
+    p * x * 0.284f32.sqrt()
+}

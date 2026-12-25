@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/grease_pencil/intern/grease_pencil_primitive.cc.
+
+namespace grease_pencil
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ShapeType {
+    Box,
+    @std.Default(default)
+    Line,
+    Polyline,
+    Circle,
+    Arc,
+    Curve,
+}
+
+/// What happens while a shape is drawn.
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum ShapeEvent {
+    @std.Default(default)
+    Move,
+    /// The mouse button, on a control point or beside them
+    Press,
+    Release,
+    /// Another segment for lines, arcs and curves
+    Extrude,
+    /// Move, turn or scale the whole shape from here on, until the button is let go
+    Grab,
+    Rotate,
+    Scale,
+    IncreaseSubdivision,
+    DecreaseSubdivision,
+    /// Back to how it was before the button was pressed
+    Undo,
+}
+
+@derive(Copy, Eq)
+priv enum ShapeMode { Idle, Extruding, Grab, Drag, DragAll, RotateAll, ScaleAll }
+
+/// A shape that is being drawn. `begin_shape` starts one, `Shape.event` takes what the pointer does, `Shape.stroke` is what there
+/// is to see, and `Shape.finish` puts it into the drawing.
+pub struct Shape {
+    object: core.Ptr
+    drawing: u64
+    type: ShapeType
+    subdivision: i32
+    /// In the space of the layer. The middle one of three is the center of boxes and circles.
+    points: Vec<math.Vec3>
+    segments: u64 = 0
+    /// The control point under the pointer.
+    active: Option<u64> = .None
+    priv saved: Vec<math.Vec3> = []
+    priv saved_segments: u64 = 0
+    priv mode: ShapeMode = .Idle
+    priv from: math.Vec2
+    priv brush: DrawBrush
+    priv react: Responses
+    priv along: Option<pixels.curve.Mapping>
+    priv place: Placement
+    priv texture: [math.Vec4; 2]
+    priv local: math.Mat4
+    priv projection: math.Mat4
+    priv material: i32
+    priv luck: Luck
+}
+
+priv fn per_segment(t: ShapeType) -> u64 { match t { .Line | .Polyline => 1, .Box | .Circle | .Arc => 2, .Curve => 3 } }
+priv fn is_round(t: ShapeType) -> bool { t is .Box | .Circle }
+
+/// `grease_pencil_primitive_invoke`: the button went down at `at`.
+pub fn begin_shape(mut c: ops.Context, s: DrawSettings, type: ShapeType, subdivision: i32, sight: Sight, at: math.Vec2, seed: u32) -> Shape fails { ops.Error } {
+    if missing(c.doc) is .Some(why) { fail .Failed(why) }
+    let (layer, drawing) = drawing_to_change(mut c, false)?
+    let o = c.doc.active()
+    let place = placement(c.doc, sight, s.plane, layer_to_world(c.graph, o, pencil(c).layers[layer]))
+    let slot = std.num.max(if s.brush.material != "" { own_slot(mut c.doc, o, s.brush.material) ?? active_slot(c.doc, o) } else { active_slot(c.doc, o) }, 0)
+    let rng = geom.RandomNumberGenerator.new(seed)
+    rng.seed_random(seed)
+    let start = place.place(at)
+    let t = Shape { object: o, drawing, type, subdivision: std.num.max(subdivision, 0), points: [start], from: at, react: responses(s.brush), along: response(s.shape_curve), place, texture: place.texture(at),
+        local: local_transform(pencil(c).layers[layer]), projection: product(sight.window, product(sight.view, c.graph.matrix_world(o))), material: slot, luck: if s.brush.use_random { luck(mut rng) } else { Luck {} }, brush: s.brush.clone() }
+    t.save()
+    t.mode = .Extruding
+    t.segments = 1
+    for _ in 0..per_segment(type) { t.points.push(start) }
+    t
+}
+
+priv fn Shape.save(mut t: Shape) { t.saved = t.points.clone(); t.saved_segments = t.segments }
+
+/// `primitive_local_to_screen`
+priv fn Shape.seen(t: Shape, p: math.Vec3) -> math.Vec2 {
+    let q = t.projection.mul_vec4(t.local.transform_point3(p).extend(1.0))
+    let (w, h) = (t.place.sight.width / 2.0, t.place.sight.height / 2.0)
+    if q.w <= 1.1920929e-7 { math.Vec2 { x: 0.0, y: 0.0 } } else { math.Vec2 { x: w + w * q.x / q.w, y: h + h * q.y / q.w } }
+}
+
+/// `get_control_point_type`: whether a point is inside of a segment.
+priv fn Shape.is_handle(t: Shape, i: u64) -> bool { !is_round(t.type) && i % per_segment(t.type) != 0 }
+
+/// `primitive_check_ui_hover`
+priv fn Shape.under(t: Shape, at: math.Vec2) -> Option<u64> {
+    let (near, best): (f32, Option<u64>) = (3.4028235e38, .None)
+    for k in 0..t.points.len() {
+        let i = t.points.len() - 1 - k
+        let d = t.seen(t.points[i]).sub(at).length_sq()
+        if d <= 400.0 { return .Some(i) }
+        if d < near && t.is_handle(i) && d < 360000.0 { best = .Some(i); near = d }
+    }
+    best
+}
+
+priv fn sign2(p: math.Vec2) -> math.Vec2 { math.Vec2 { x: if p.x > 0.0 { 1.0 } else if p.x < 0.0 { -1.0 } else { 0.0 }, y: if p.y > 0.0 { 1.0 } else if p.y < 0.0 { -1.0 } else { 0.0 } } }
+
+/// `snap_diagonals_box`, `snap_diagonals` and `snap_8_angles`
+priv fn snapped(t: ShapeType, p: math.Vec2) -> math.Vec2 {
+    let (s, long) = (sign2(p), p.length())
+    match t {
+        .Box => s.scale(geom.fmax(p.x.abs(), p.y.abs())),
+        .Circle => s.scale(0.70710678).scale(long),
+        _ => {
+            let n = unit2(math.Vec2 { x: p.x.abs(), y: p.y.abs() })
+            let q = sign2(math.Vec2 { x: n.x - 0.38268343, y: n.y - 0.38268343 })
+            let r = unit2(math.Vec2 { x: q.x + 1.0, y: q.y + 1.0 })
+            math.Vec2 { x: s.x * long * r.x, y: s.y * long * r.y }
+        },
+    }
+}
+
+/// One event at a place on the picture. With `snap` the shape is as wide as high, or goes in one of eight directions; with
+/// `centered` it starts from its middle.
+pub fn Shape.event(mut t: Shape, e: ShapeEvent, at: math.Vec2, snap: bool, centered: bool) {
+    if t.mode == .Idle { t.active = t.under(at) }
+    match e {
+        .Move => {},
+        .Release => t.mode = .Idle,
+        .Press => if t.mode == .Idle { t.press(at) },
+        .Extrude => t.extrude(at),
+        .Grab | .Rotate | .Scale => if t.mode == .Idle {
+            t.from = at
+            t.mode = if e == .Grab { .DragAll } else if e == .Rotate { .RotateAll } else { .ScaleAll }
+            t.save()
+        },
+        .IncreaseSubdivision => t.subdivision += 1,
+        .DecreaseSubdivision => t.subdivision = std.num.max(t.subdivision - 1, 0),
+        .Undo => { t.mode = .Idle; t.points = t.saved.clone(); t.segments = t.saved_segments },
+    }
+    t.follow(at, snap, centered)
+}
+
+/// `grease_pencil_primitive_mouse_event`
+priv fn Shape.press(mut t: Shape, at: math.Vec2) {
+    let .Some(i) = t.active else {
+        if t.type == .Polyline { t.lengthen(at); return }
+        t.from = at
+        t.mode = .DragAll
+        t.save()
+        return
+    }
+    t.mode = if t.is_handle(i) { .Drag } else { .Grab }
+    t.from = if t.is_handle(i) { at } else { t.seen(t.points[i]) }
+    t.save()
+}
+
+priv fn Shape.extrude(mut t: Shape, at: math.Vec2) {
+    if t.type == .Polyline { if t.mode is .Idle | .Extruding { t.lengthen(at); t.active = .None }; return }
+    if t.mode != .Idle || is_round(t.type) { return }
+    t.mode = .Extruding
+    t.save()
+    t.from = t.seen(t.points[t.points.len() - 1])
+    let p = t.place.place(t.from)
+    for _ in 0..per_segment(t.type) { t.points.push(p) }
+    t.active = .None
+    t.segments += 1
+}
+
+/// Another point for a polyline.
+priv fn Shape.lengthen(mut t: Shape, at: math.Vec2) {
+    t.mode = .Extruding
+    t.save()
+    let last = t.points.len() - 1
+    t.from = t.seen(t.points[last])
+    let p = t.place.place(at)
+    if t.segments == 1 && t.points[0] == t.points[last] { t.points[last] = p } else { t.points.push(p); t.segments += 1 }
+}
+
+/// `grease_pencil_primitive_operator_update`
+priv fn Shape.follow(mut t: Shape, at: math.Vec2, snap: bool, centered: bool) {
+    let by = at.sub(t.from)
+    match t.mode {
+        .Idle => {},
+        .Extruding => {
+            let half = (if snap { snapped(t.type, by) } else { by }).scale(0.5)
+            let center = t.from.add(half)
+            if centered && t.segments == 1 { center = t.from; half = half.scale(2.0) }
+            let (a, b) = (t.place.place(center.sub(half)), t.place.place(center.add(half)))
+            let n = per_segment(t.type)
+            let last = t.points.len() - 1
+            for i in 0..n + 1 { let f = i.to_f32() / n.to_f32(); t.points[last - i] = b.scale(1.0 - f).add(a.scale(f)) }
+        },
+        .Grab => {
+            let i = t.active ?? 0
+            t.points[i] = t.place.place(at)
+            if !is_round(t.type) { return }
+            if i == 1 { t.drag_all(by); return }
+            t.points[1] = t.place.place(t.seen(t.saved[if i == 0 { 2u64 } else { 0 }]).add(at).scale(0.5))
+        },
+        .Drag => { let i = t.active ?? 0; t.points[i] = t.place.place(t.seen(t.saved[i]).add(by)) },
+        .DragAll => t.drag_all(by),
+        .RotateAll => {
+            let m = t.middle()
+            let (e, s) = (at.sub(m), t.from.sub(m))
+            let turn = std.f32.atan2(s.x, s.y) - std.f32.atan2(e.x, e.y)
+            let (co, si) = (std.f32.cos(turn), std.f32.sin(turn))
+            for i in 0..t.points.len() { let d = t.seen(t.saved[i]).sub(m); t.points[i] = t.place.place(math.Vec2 { x: co * d.x - si * d.y, y: si * d.x + co * d.y }.add(m)) }
+        },
+        .ScaleAll => {
+            let m = t.middle()
+            let k = at.sub(m).length() / t.from.sub(m).length()
+            for i in 0..t.points.len() { t.points[i] = t.place.place(t.seen(t.saved[i]).sub(m).scale(k).add(m)) }
+        },
+    }
+}
+
+priv fn Shape.drag_all(mut t: Shape, by: math.Vec2) { for i in 0..t.points.len() { t.points[i] = t.place.place(t.seen(t.saved[i]).add(by)) } }
+
+/// `primitive_center_of_mass`
+priv fn Shape.middle(t: Shape) -> math.Vec2 {
+    if is_round(t.type) { return t.seen(t.saved[1]) }
+    let sum = math.Vec2 { x: 0.0, y: 0.0 }
+    for p in t.saved { sum = sum.add(t.seen(p)) }
+    math.Vec2 { x: sum.x / t.saved.len().to_f32(), y: sum.y / t.saved.len().to_f32() }
+}
+
+/// `primitive_calculate_curve_positions`: the points of the stroke on the picture.
+pub fn Shape.outline(t: Shape) -> Vec<math.Vec2> {
+    let p = [t.seen(q) for q in t.points]
+    let step = t.subdivision.to_u64() + 1
+    let out: Vec<math.Vec2> = []
+    match t.type {
+        .Circle => {
+            let n = t.segments + 1 + t.subdivision.to_u64() * t.segments
+            let off = p[0].sub(p[1])
+            for i in 0..n {
+                let a = ((i.to_f32() / n.to_f32()).to_f64() * 3.141592653589793 * 2.0).to_f32()
+                out.push(math.Vec2 { x: off.x * std.f32.sin(a) + p[1].x, y: off.y * std.f32.cos(a) + p[1].y })
+            }
+        },
+        .Box => {
+            let off = p[0].sub(p[1])
+            let corners = [math.Vec2 { x: p[1].x + off.x, y: p[1].y + off.y }, math.Vec2 { x: p[1].x - off.x, y: p[1].y + off.y }, math.Vec2 { x: p[1].x - off.x, y: p[1].y - off.y }, math.Vec2 { x: p[1].x + off.x, y: p[1].y - off.y }]
+            for i in 0..4 * step { out.push(mix2(corners[i / step], corners[(i / step + 1) % 4], fraction(i, step))) }
+        },
+        _ => {
+            let n = per_segment(t.type)
+            for s in 0..t.segments {
+                for i in 0..step {
+                    let f = if n == 1 { fraction(s * step + i, step) } else { i.to_f32() / step.to_f32() }
+                    let row = p[s * n..s * n + n + 1].to_vec()
+                    // Between the points, then between those, until one is left.
+                    while row.len() > 1 { row = [mix2(row[k], row[k + 1], f) for k in 0..row.len() - 1] }
+                    out.push(row[0])
+                }
+            }
+            out.push(p[p.len() - 1])
+        },
+    }
+    out
+}
+priv fn fraction(i: u64, step: u64) -> f32 { let x = i.to_f32() / step.to_f32(); x - x.floor() }
+
+/// The shape as it is now, a curve of its own in the space of the layer.
+pub fn Shape.stroke(t: Shape) -> core.Curves {
+    let b = t.brush
+    let seen = t.outline()
+    let n = seen.len()
+    let c = core.Curves { offsets: [0, n.to_u32()], positions: [t.place.place(p) for p in seen] }
+    let color = if b.color_mode == .VertexColor { b.color.extend(b.vertex_color_factor) } else { math.Vec4.ZERO }
+    let (radius, opacity, tint, turn, long): (Vec<f32>, Vec<f32>, Vec<math.Vec4>, Vec<f32>, f32) = ([], [], [], [], 0.0)
+    for i in 0..n {
+        let pressure = if t.along is .Some(m) { m.evaluate_clipped(0, i.to_f32() / (n - 1).to_f32()) } else { 1.0 }
+        if i > 0 { long += seen[i].sub(seen[i - 1]).length() }
+        let r = if b.use_scene_size { b.unprojected_size / 2.0 } else { t.place.radius(c.positions[i], b.size.to_f32() / 2.0) }
+        if b.use_pressure_size { r *= respond(t.react.size, t.react.line, pressure) }
+        let o = if b.use_pressure_strength { b.strength * respond(t.react.strength, t.react.line, pressure) } else { b.strength }
+        radius.push(random_radius(b, t.react, t.luck, long, r, pressure))
+        opacity.push(random_opacity(b, t.react, t.luck, long, o, pressure))
+        tint.push(if b.stroke_type == .Fill || b.color_mode == .Material { math.Vec4.ZERO } else { random_color(b, t.react, t.luck, long, color, pressure) })
+        turn.push(between(0.0, chance(b.random_rotation, t.luck.of[2], t.react.random[2], t.react.line, long, pressure) * 3.14159265358979, b.random_rotation.amount))
+    }
+    point_value(mut c, "radius", .Float(radius))
+    point_value(mut c, "opacity", .Float(opacity))
+    point_value(mut c, "vertex_color", .FloatColor(tint))
+    if b.use_random && b.random_rotation.amount > 0.0 { point_value(mut c, "rotation", .Float(turn)) }
+    curve_value(mut c, "curve_type", .Int8([1]))
+    curve_value(mut c, "cyclic", .Boolean([is_round(t.type)]))
+    curve_value(mut c, "material_index", .Int([t.material]))
+    curve_value(mut c, "softness", .Float([1.0 - b.hardness]))
+    curve_value(mut c, "u_scale", .Float([1.0]))
+    if b.use_flat_caps { curve_value(mut c, "start_cap", .Int8([1])); curve_value(mut c, "end_cap", .Int8([1])) }
+    if b.stroke_type == .Fill { curve_value(mut c, "hide_stroke", .Boolean([true])) }
+    if b.stroke_type != .Stroke {
+        curve_value(mut c, "fill_id", .Int([1]))
+        if b.color_mode == .VertexColor { curve_value(mut c, "fill_color", .FloatColor([color])) }
+        if b.strength < 1.0 { curve_value(mut c, "fill_opacity", .Float([b.strength])) }
+    }
+    put_texture(mut c, t.texture)
+    c
+}
+
+/// Puts the shape into the drawing.
+pub fn Shape.finish(t: Shape, mut c: ops.Context) {
+    let back = c.doc.active_scene().tool_settings.use_gpencil_draw_onback
+    let gp = c.doc.main.grease_pencils.edit(c.doc.main.objects.at(t.object).data)
+    let had = gp[0].drawings[t.drawing].clone()
+    let s = t.stroke()
+    if t.brush.stroke_type != .Stroke && named(had, "fill_opacity") is .Some(_) && named(s, "fill_opacity") is .None { curve_value(mut s, "fill_opacity", .Float([t.brush.strength])) }
+    // The strokes that are there get no scale of 1 here, but none.
+    if named(had, "u_scale") is .None { curve_value(mut had, "u_scale", .Float(Vec.filled(had.offsets.len() - 1, 0.0))) }
+    gp[0].drawings[t.drawing] = with_stroke(had, s, back, .None)
+}
+
+/// What the operators for shapes do: the points in `points` are where the control points go.
+priv fn draw_shape(mut c: ops.Context, type: ShapeType, subdivision: i32, points: [math.Vec2], settings: DrawSettings, view: DrawView) -> ops.Status fails { ops.Error } {
+    let n = per_segment(type)
+    if points.len() < 2 { fail .Failed("a shape needs at least two points: where it starts and where it ends") }
+    if is_round(type) && points.len() != 2 { fail .Failed("a box or a circle needs two points: two corners across from each other") }
+    if !is_round(type) && points.len() != 2 && (points.len() - 1) % n != 0 { fail .Failed("each segment of this shape has $n points after the first one, ${points.len()} do not fit") }
+    let s = if (settings == DrawSettings {}) { draw_settings(c) } else { settings.clone() }
+    let t = begin_shape(mut c, s, type, subdivision, view.sight(c)?, points[0], (points.len() * 7919).to_u32())?
+    if points.len() == 2 { t.event(.Move, points[1], false, false) }
+    else { t.points = [t.place.place(p) for p in points]; t.segments = (points.len() - 1) / n }
+    t.finish(mut c)
+    .Finished
+}
+
+/// Create predefined Grease Pencil stroke lines
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.primitive_line", name: "Grease Pencil Line Shape")
+pub struct PrimitiveLine {
+    /// Number of subdivisions per segment
+    @core.Rna(name: "Subdivisions", min: "0")
+    subdivision: i32 = 6,
+    /// Type of shape
+    type: ShapeType = .Line,
+    /// Where its corners are, in pixels from the bottom left of the view
+    points: Vec<math.Vec2> = [],
+    /// What is drawn over. Without it, the picture that the camera of the scene takes
+    view: DrawView = DrawView {},
+    /// The brush and the plane. Without them, the ones in use
+    settings: DrawSettings = DrawSettings {},
+}
+impl ops.Operator for PrimitiveLine {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_painting(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { draw_shape(mut c, p.type, p.subdivision, p.points, p.settings, p.view)? }
+}
+
+/// Create predefined Grease Pencil stroke polylines
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.primitive_polyline", name: "Grease Pencil Polyline Shape")
+pub struct PrimitivePolyline {
+    /// Number of subdivisions per segment
+    @core.Rna(name: "Subdivisions", min: "0")
+    subdivision: i32 = 6,
+    /// Type of shape
+    type: ShapeType = .Polyline,
+    /// Where its corners are, in pixels from the bottom left of the view
+    points: Vec<math.Vec2> = [],
+    /// What is drawn over. Without it, the picture that the camera of the scene takes
+    view: DrawView = DrawView {},
+    /// The brush and the plane. Without them, the ones in use
+    settings: DrawSettings = DrawSettings {},
+}
+impl ops.Operator for PrimitivePolyline {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_painting(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { draw_shape(mut c, p.type, p.subdivision, p.points, p.settings, p.view)? }
+}
+
+/// Create predefined Grease Pencil stroke arcs
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.primitive_arc", name: "Grease Pencil Arc Shape")
+pub struct PrimitiveArc {
+    /// Number of subdivisions per segment
+    @core.Rna(name: "Subdivisions", min: "0")
+    subdivision: i32 = 62,
+    /// Type of shape
+    type: ShapeType = .Arc,
+    /// Where it starts, then a point it bends to and its end for each segment. Two points are a straight one, in pixels from the bottom left of the view
+    points: Vec<math.Vec2> = [],
+    /// What is drawn over. Without it, the picture that the camera of the scene takes
+    view: DrawView = DrawView {},
+    /// The brush and the plane. Without them, the ones in use
+    settings: DrawSettings = DrawSettings {},
+}
+impl ops.Operator for PrimitiveArc {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_painting(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { draw_shape(mut c, p.type, p.subdivision, p.points, p.settings, p.view)? }
+}
+
+/// Create predefined Grease Pencil stroke curve shapes
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.primitive_curve", name: "Grease Pencil Curve Shape")
+pub struct PrimitiveCurve {
+    /// Number of subdivisions per segment
+    @core.Rna(name: "Subdivisions", min: "0")
+    subdivision: i32 = 62,
+    /// Type of shape
+    type: ShapeType = .Curve,
+    /// Where it starts, then two handles and the end for each segment. Two points are a straight one, in pixels from the bottom left of the view
+    points: Vec<math.Vec2> = [],
+    /// What is drawn over. Without it, the picture that the camera of the scene takes
+    view: DrawView = DrawView {},
+    /// The brush and the plane. Without them, the ones in use
+    settings: DrawSettings = DrawSettings {},
+}
+impl ops.Operator for PrimitiveCurve {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_painting(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { draw_shape(mut c, p.type, p.subdivision, p.points, p.settings, p.view)? }
+}
+
+/// Create predefined Grease Pencil stroke boxes
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.primitive_box", name: "Grease Pencil Box Shape")
+pub struct PrimitiveBox {
+    /// Number of subdivisions per segment
+    @core.Rna(name: "Subdivisions", min: "0")
+    subdivision: i32 = 3,
+    /// Type of shape
+    type: ShapeType = .Box,
+    /// Two corners across from each other, in pixels from the bottom left of the view
+    points: Vec<math.Vec2> = [],
+    /// What is drawn over. Without it, the picture that the camera of the scene takes
+    view: DrawView = DrawView {},
+    /// The brush and the plane. Without them, the ones in use
+    settings: DrawSettings = DrawSettings {},
+}
+impl ops.Operator for PrimitiveBox {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_painting(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { draw_shape(mut c, p.type, p.subdivision, p.points, p.settings, p.view)? }
+}
+
+/// Create predefined Grease Pencil stroke circles
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "grease_pencil.primitive_circle", name: "Grease Pencil Circle Shape")
+pub struct PrimitiveCircle {
+    /// Number of subdivisions per segment
+    @core.Rna(name: "Subdivisions", min: "0")
+    subdivision: i32 = 94,
+    /// Type of shape
+    type: ShapeType = .Circle,
+    /// Two corners across from each other, in pixels from the bottom left of the view
+    points: Vec<math.Vec2> = [],
+    /// What is drawn over. Without it, the picture that the camera of the scene takes
+    view: DrawView = DrawView {},
+    /// The brush and the plane. Without them, the ones in use
+    settings: DrawSettings = DrawSettings {},
+}
+impl ops.Operator for PrimitiveCircle {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_painting(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { draw_shape(mut c, p.type, p.subdivision, p.points, p.settings, p.view)? }
+}
