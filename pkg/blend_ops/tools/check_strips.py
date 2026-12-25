@@ -74,6 +74,13 @@ def make(path):
     graded.node_group = tree
     graded.properties.inputs.Socket_2.value = -1.5
     graded.properties.inputs.Socket_3.value = True
+    shape = bpy.data.masks.new("Shape")
+    shape.layers.new(name="Layer").splines.new().points.add(3)
+    shape.frame_end = 30
+    st.new_mask("hidden", shape, 19, 1).use_float = True
+    st.new_clip("shotclip", bpy.data.movieclips.load(F("run1.png")), 20, 1).undistort = True
+    held = run.modifiers.new("held", "BRIGHT_CONTRAST")
+    held.input_mask_type, held.input_mask_id, held.mask_time = "ID", shape, "ABSOLUTE"
     bc = im.modifiers.new("light", "BRIGHT_CONTRAST")
     bc.bright, bc.enable = 0.4, False
     cb = im.modifiers.new("balance", "COLOR_BALANCE")
