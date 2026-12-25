@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """What Blender's editors hold after an operator, for the checks in parity.json."""
+import json
 import os
 import shutil
 import tempfile
@@ -112,7 +113,7 @@ def text(case, w):
         changed = before != out
         if case.get("read_clipboard"):
             out["clipboard"] = items.text(bpy.context.window_manager.clipboard.split("\n"))
-            changed = True
+            changed = changed or bpy.context.window_manager.clipboard != case.get("clipboard")
     for name in case.get("read_files", []):
         with open(os.path.join(folder, name), encoding="utf-8", newline="") as f:
             body = f.read()
@@ -125,3 +126,13 @@ def text(case, w):
     out["status"] = items.text(status)
     shutil.rmtree(folder)
     return {"out": out, "changed": changed}
+
+
+def key_of(case):
+    return json.dumps({k: case[k] for k in sorted(case) if k in ("feature", "texts", "clipboard", "props", "space", "times")}, sort_keys=True, ensure_ascii=False)
+
+
+def recorded(case, w):
+    """The answer of a Blender with a window, from fixtures/clip.py."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "clip.json"), encoding="utf-8") as f:
+        return json.load(f)[key_of(case)]
