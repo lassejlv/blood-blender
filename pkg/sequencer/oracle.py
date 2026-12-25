@@ -5,6 +5,7 @@ A case lists strips and what is done to them; checks.blood builds the same from 
     size, fps, percent, scene (more settings of the scene), now (the current frame),
     strips  [{type, name, channel, start, length, file or files, inputs, parent, props, modifiers, keys, retime}],
     of, props  settings of one strip, or of a "strip/modifier", which the check is about,
+    markers  frames of timeline markers,
     select, active, ops [[operator, properties, editor settings]],
     frames  the frames to render,
     read    "strips" for where the strips lie and what is set on them.
@@ -12,15 +13,9 @@ A case lists strips and what is done to them; checks.blood builds the same from 
 import os
 
 import bpy
-import mathutils
 
 import items
 
-FILES = {"IMAGE", "MOVIE", "SOUND"}
-SKIP = {"rna_type", "transform", "crop", "proxy", "modifiers", "strips", "channels", "elements", "sound", "scene", "input_1", "input_2", "retiming_keys",
-        "stereo_3d_format", "colorspace_settings", "connections", "type", "name", "directory", "filepath", "textbox_state", "font", "duration", "frame_duration",
-        "frame_start", "frame_final_start", "frame_final_end", "frame_final_duration", "frame_offset_start", "frame_offset_end", "animation_offset_start",
-        "animation_offset_end", "input_count", "fps", "scene_camera", "properties", "node_group", "content_end", "mask", "clip", "scene_input", "use_annotations"}
 
 
 def put(owner, props):
@@ -59,6 +54,9 @@ def make(case):
     r.pixel_aspect_x = r.pixel_aspect_y = 1
     scene.frame_start, scene.frame_end = 1, 250
     r.use_sequencer, r.use_compositing, r.film_transparent = True, False, True
+    scene.timeline_markers.clear()
+    for frame in case.get("markers", []):
+        scene.timeline_markers.new("M", frame=frame)
     put(scene, case.get("scene", {}))
     editor = scene.sequence_editor_create()
     editor.show_missing_media = False
@@ -128,62 +126,47 @@ def editing(kind="SEQUENCER"):
     return bpy.context.temp_override(window=window, area=area, region=region)
 
 
-def told(v):
-    if isinstance(v, (mathutils.Vector, mathutils.Color)) or hasattr(v, "__len__") and not isinstance(v, str):
-        return [float(n) for n in v]
-    return v
-
-
-def settings(owner, skip):
-    words, numbers = [], []
-    for p in sorted(owner.bl_rna.properties, key=lambda p: p.identifier):
-        if p.identifier in skip or p.is_hidden and p.identifier not in ("content_start",):
-            continue
-        v = told(getattr(owner, p.identifier))
-        if isinstance(v, float):
-            numbers.append((p.identifier, [v]))
-        elif isinstance(v, list):
-            numbers.append((p.identifier, v))
-        else:
-            words.append("%s=%s" % (p.identifier, v if isinstance(v, str) else int(v)))
-    return words, numbers
-
-
-def told_strips(editor, w):
+def told_strips(editor, scene, w):
     """Every strip: what it is in words, and its numbers."""
     lines, numbers = [], []
+    yes = lambda x: "true" if x else "false"
 
-    def tell(s, parent):
-        lines.append("%s %s in '%s' of '%s' '%s'" % (s.type, s.name, parent, s.input_1.name if getattr(s, "input_1", None) else "", s.input_2.name if getattr(s, "input_2", None) else ""))
-        words, found = settings(s, SKIP)
-        lines.extend("  " + x for x in words)
-        for part in ("transform", "crop"):
-            if hasattr(s, part):
-                a, b = settings(getattr(s, part), {"rna_type"})
-                lines.extend("  %s.%s" % (part, x) for x in a)
-                found += [("%s.%s" % (part, k), v) for k, v in b]
-        for m in s.modifiers:
-            lines.append("  modifier %s %s" % (m.type, m.name))
-        for k in getattr(s, "retiming_keys", []):
-            found.append(("key", [k.timeline_frame]))
-        lines.append("  tied to %s" % sorted(x.name for x in s.connections if x != s))
-        lines.append("  numbers " + " ".join(k for k, _ in found))
-        for _, v in found:
-            numbers.extend(v)
-        for x in sorted(getattr(s, "strips", []), key=lambda x: x.name):
-            tell(x, s.name)
+    def tell(strips, parent):
+        for s in sorted(strips, key=lambda x: x.name):
+            one, two = getattr(s, "input_1", None), getattr(s, "input_2", None)
+            lines.append("%s %s in '%s' of '%s' '%s'" % (s.type, s.name, parent, one.name if one else "", two.name if two else ""))
+            lines.append("  blend %s tag %s row %d left %d right %d" % (s.blend_type, s.color_tag, s.channel, s.left_handle, s.right_handle))
+            lines.append("  select %s %s %s mute %s lock %s frames %d" % (yes(s.select), yes(s.select_left_handle), yes(s.select_right_handle), yes(s.mute), yes(s.lock), s.content_duration))
+            lines.append("  files %d trim %d %d" % (len(getattr(s, "elements", [])), getattr(s, "content_trim_start", 0), getattr(s, "content_trim_end", 0)))
+            for m in s.modifiers:
+                lines.append("  modifier %s %s by '%s' on %s %s active %s" % (m.type, m.name, m.input_mask_strip.name if m.input_mask_strip else "", yes(m.enable), yes(m.show_preview), yes(m.is_active)))
+            lines.append("  tied to " + ", ".join(sorted(x.name for x in s.connections if x != s)))
+            t = getattr(s, "transform", None)
+            numbers.extend([s.content_start] + ([0, 0] if one or two else [s.left_handle_offset, s.right_handle_offset]) + [s.blend_alpha])
+            numbers.extend([t.offset_x, t.offset_y, t.scale_x, t.scale_y, t.rotation] if t else [0, 0, 1, 1, 0])
+            numbers.extend(k.timeline_frame for k in getattr(s, "retiming_keys", []))
+            tell(getattr(s, "strips", []), s.name)
 
-    for s in sorted(editor.strips, key=lambda x: x.name):
-        tell(s, "")
-    lines.append("active %s" % (editor.active_strip.name if editor.active_strip else ""))
-    lines.append("open %s" % [m.name for m in editor.meta_stack])
+    tell(editor.strips, "")
+    lines.append("active " + (editor.active_strip.name if editor.active_strip else ""))
+    lines.append("open " + ", ".join(m.name for m in editor.meta_stack))
     return {"strips": items.text(lines), "numbers": items.values(numbers or [0], w)}
+
+
+def told_scene(s):
+    yes = lambda x: "true" if x else "false"
+    return items.text(["frame %d" % s.frame_current, "range %d %d" % (s.frame_start, s.frame_end),
+                       "preview %s %d %d" % (yes(s.use_preview_range), s.frame_preview_start, s.frame_preview_end),
+                       "size %d %d" % (s.render.resolution_x, s.render.resolution_y), "markers " + " ".join(str(m.frame) for m in s.timeline_markers)])
 
 
 def timeline(case, w):
     scene, editor, made = make(case)
     out = {}
-    for op in case.get("ops", []):
+    steps = [list(x) for x in case.get("ops", [])]
+    if case["feature"].startswith("op."):
+        steps.append([case["feature"][3:], case.get("props", {}), case.get("editor", {})])
+    for op in steps:
         with editing((op + [{}, {}])[2].get("view", "SEQUENCER")):
             name = op[0].split(".")
             done = getattr(getattr(bpy.ops, name[0]), name[1])(**(op + [{}])[1])
@@ -191,9 +174,9 @@ def timeline(case, w):
                 raise RuntimeError("%s: %s" % (op[0], done))
     editor = scene.sequence_editor
     if "strips" in case.get("read", []):
-        out.update(told_strips(editor, w))
+        out.update(told_strips(editor, scene, w))
     if "scene" in case.get("read", []):
-        out["scene"] = items.text(["frame %d" % scene.frame_current, "range %d %d" % (scene.frame_start, scene.frame_end), "size %d %d" % (scene.render.resolution_x, scene.render.resolution_y)])
+        out["scene"] = told_scene(scene)
     how = scene.render.image_settings
     how.media_type = "IMAGE"
     how.file_format, how.color_mode, how.color_depth, how.exr_codec = "OPEN_EXR", "RGBA", "32", "ZIP"
