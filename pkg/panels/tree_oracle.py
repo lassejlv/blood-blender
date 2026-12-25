@@ -24,6 +24,8 @@ def tree(case, writer):
         if result.returncode or not out.exists():
             raise RuntimeError(result.stdout.decode(errors="replace")[-800:])
         answer = json.loads(out.read_text())
+    if case.get("tall"):  # Growing and shrinking scrolls the rows, so only the scene is compared.
+        return {"changed": answer["changed"], "out": {"objects": items.text(answer["objects"]), "state": items.text(answer["state"])}}
     return {"changed": answer["changed"], "out": {
         "rows": items.text(answer["rows"]), "selected": items.text(answer["selected"]),
         "objects": items.text(answer["objects"]), "state": items.text(answer["state"]), "first": items.values([answer["first"]], writer)}}
@@ -83,10 +85,15 @@ def furnish(ctx, kind):
             bone = data.edit_bones.new(name)
             bone.head, bone.tail = (0, 0, 1), (0, 0, 2)
             bone.parent = data.edit_bones[parent] if parent else None
-        bpy.ops.object.mode_set(mode="POSE" if kind == "pose" else "OBJECT")
+        bpy.ops.object.mode_set(mode={"pose": "POSE", "edit": "EDIT"}.get(kind, "OBJECT"))
         bones = data.collections["Bones"] if "Bones" in data.collections else data.collections.new("Bones")
         data.collections.new("Inner", parent=bones)
+        if kind == "edit":
+            for bone in data.edit_bones:
+                bone.select = bone.select_head = bone.select_tail = False
         if kind == "pose":
+            for bone in ctx.object.pose.bones:
+                bone.select = False
             ctx.object.pose.bones["Tip"].constraints.new("LIMIT_SCALE")
 
 
@@ -106,6 +113,12 @@ def describe(ctx):
             "modifiers", *(f"{m.name}:{int(m.show_viewport)}{int(m.show_render)}" for m in ob.modifiers),
             "slots", *(s.material.name if s.material else "-" for s in ob.material_slots if s.link == "OBJECT"),
             "action", anim.action.name if anim and anim.action else "-", "drivers", str(len(anim.drivers) if anim else 0)]))
+    for ob in sorted((o for o in bpy.data.objects if o.type == "ARMATURE"), key=lambda o: o.name):
+        if ob.mode == "POSE":
+            out.extend(f"pose {b.name} {int(b.select)}{int(b.hide)}" for b in ob.pose.bones)
+        else:
+            # Python does not show whether a bone is selected outside of edit and pose mode.
+            out.extend(f"bone {b.name} {int(getattr(b, 'select', False))}{int(b.hide)}" for b in (ob.data.edit_bones if ob.mode == "EDIT" else ob.data.bones))
     for mesh in sorted(bpy.data.meshes, key=lambda m: m.name):
         out.append(" ".join(["mesh", mesh.name, str(len(mesh.vertices)), *(m.name if m else "-" for m in mesh.materials)]))
     for blocks in (bpy.data.collections, bpy.data.materials, bpy.data.actions):
@@ -159,6 +172,8 @@ def run(case, output):
     ctx = bpy.context
     ctx.preferences.view.show_splash = False
     steps = [*case.get("setup", []), [case["feature"].split(".")[-1], case.get("props", {})]]
+    if case.get("tall"):  # A click needs a row that is in view, so the Outliner takes the whole window meanwhile.
+        steps = [["maximize", 0], *steps, ["maximize", 0]]
     state = {"step": -1}
 
     def look(region):
@@ -187,12 +202,14 @@ def run(case, output):
                         ctx.view_layer.objects.active = bpy.data.objects[case["active"]]
                     if name == "pick":
                         for i, row in enumerate(props):
-                            y = 153 - 20 * row
+                            y = r.height - 10 - 20 * row
                             bpy.ops.outliner.select_box(xmin=0, xmax=200, ymin=y, ymax=y, wait_for_input=False, mode="ADD" if i else "SET")
                         result = {"FINISHED"}
+                    elif name == "maximize":
+                        result = bpy.ops.screen.screen_full_area()
                     elif name == "click":
                         row, depth = props
-                        ctx.window.cursor_warp(r.x + 20 * depth + 50, r.y + 153 - 20 * row)
+                        ctx.window.cursor_warp(r.x + 20 * depth + 50, r.y + r.height - 10 - 20 * row)
                         state["click"] = True
                         return 0.25
                     else:
