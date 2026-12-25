@@ -19,6 +19,7 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 | `operators/points.blood` | `editors/pointcloud/intern/*.cc`, `object_pointcloud_add_exec` |
 | `operators/modifier.blood` | `geometry_node_tree_copy_assign` and `geometry_nodes_input_attribute_toggle` of `object_modifier.cc`, `MoveModifierToNodes` of `geometry_nodes.py` |
 | `operators/bake.blood` | `object_bake_simulation.cc`, `bake_geometry_nodes_modifier_pack.cc` |
+| `operators/tree.blood` | not in Blender: `data.new_geometry_nodes` makes a whole tree in one call, as scripts do through `bpy.data`. `examples/planet.jsonl` uses it |
 | `bounds.blood` | `geometry_set.cc`, `node_geo_input_instance_bounds.cc` |
 
 `python3 pkg/geonodes_scene/parity.py` writes `parity.json`, which compares them with the real Blender. A case can have a "scene" with objects, collections and render settings; `pkg/geonodes_check/oracle.py` describes it at its top. Render settings stay from one case to the next, so a case that needs some says all of them.
