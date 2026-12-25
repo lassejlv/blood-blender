@@ -18,6 +18,7 @@ struct Uniforms {
     world: vec4f,      // resolution of the world's probe, opacity of the background, sun threshold, sample
     shadow: vec4f,     // three random numbers, steps of a ray
     filter_: vec4f,    // two random numbers, rays, texels of a shadow map
+    ray: vec4f,        // 0 seen by the camera, 1 a shadow, 2 diffuse light, 3 reflections
     sh: array<vec4f, 4>, // the world's light: L0, then L1 -1, 0, 1
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
