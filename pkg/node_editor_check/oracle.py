@@ -39,6 +39,16 @@ SIZE = (1600, 900)
 
 
 def run(case, writer):
+    try:
+        return ask(case, writer)
+    except RuntimeError as e:
+        if "no answer" not in str(e):
+            raise
+        # Blender itself crashes now and then when it draws a tree that was just thrown away. A new one gets the same question.
+        return ask(case, writer)
+
+
+def ask(case, writer):
     import items
     if not RUNNING:
         folder = tempfile.mkdtemp()
