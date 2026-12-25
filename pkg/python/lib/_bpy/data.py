@@ -271,7 +271,7 @@ def new_tree(self, name, type):
     if type not in kinds:
         raise TypeError("bpy_prop_collection.new(): error with argument 2, \"type\" - enum \"%s\" not found in (%s)" % (type, ", ".join("'%s'" % k for k in kinds)))
     tree = new_block("NODE_TREE", name)
-    call("doc.set_raw", tree, "kind", kinds[type])
+    call("doc.tree_kind", tree, kinds[type])
     return block_of(tree._id)
 
 
