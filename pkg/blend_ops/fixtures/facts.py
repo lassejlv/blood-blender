@@ -119,7 +119,7 @@ def facts():
             elif kind == "Camera":
                 f = {**props(x, "CAMERA"), "dof": props(x.dof, "DEPTH_OF_FIELD")}
             elif kind == "Scene":
-                f = {**props(x, "SCENE"), "render": props(x.render, "RENDER_SETTINGS"), "unit_settings": props(x.unit_settings, "UNIT_SETTINGS"), "tool_settings": props(x.tool_settings, "TOOL_SETTINGS"),
+                f = {**props(x, "SCENE"), "render": props(x.render, "RENDER_SETTINGS"), "eevee": {**props(x.eevee, "SCENE_EEVEE"), "ray_tracing_options": props(x.eevee.ray_tracing_options, "RAYTRACE_EEVEE")}, "unit_settings": props(x.unit_settings, "UNIT_SETTINGS"), "tool_settings": props(x.tool_settings, "TOOL_SETTINGS"),
                      "cursor": props(x.cursor, "CURSOR"), "timeline_markers": [props(m, "TIMELINE_MARKER") for m in x.timeline_markers], "view_layers": [layer(l) for l in x.view_layers],
                      "collection": {"objects": sorted(o.name for o in x.collection.objects), "children": sorted(c.name for c in x.collection.children)}}
             elif kind == "Collection":
