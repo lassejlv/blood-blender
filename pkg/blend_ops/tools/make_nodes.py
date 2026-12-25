@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Makes a file with every node type there is, each setting changed: blender -b --factory-startup -P make_nodes.py -- OUT.blend"""
+"""Makes a file with every node type there is, each setting changed: blender -b --factory-startup -P make_nodes.py -- OUT.blend
+With `small` before OUT.blend, only the groups, the material, the world and the compositor: fixtures/trees.blend."""
 import os
 import random
 import re
@@ -82,7 +83,8 @@ def shake(s):
         pass
 
 
-for kind in ("GeometryNodeTree", "ShaderNodeTree", "CompositorNodeTree", "TextureNodeTree"):
+SMALL = "small" in sys.argv
+for kind in () if SMALL else ("GeometryNodeTree", "ShaderNodeTree", "CompositorNodeTree", "TextureNodeTree"):
     t = bpy.data.node_groups.new("All " + kind, kind)
     t.use_fake_user = True
     for k, id in enumerate(TABLE):
@@ -188,4 +190,4 @@ glow.nodes.new("CompositorNodeGlare")
 e = bpy.context.scene.compositor_effects.new("Glow it")
 e.node_group = glow
 e.enable_for_preview = False
-bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1], compress=False)
+bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(sys.argv[-1]), compress=SMALL)

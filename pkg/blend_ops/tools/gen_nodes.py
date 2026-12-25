@@ -272,7 +272,7 @@ def collection(node, p, places, path):
     for letter, where, type, values, _ in changed(places, shots):
         if type.startswith("*") and values[-1] == first:
             array = (letter, where)
-        if type in INTS and values == [len(all) - 2, len(all) - 1, len(all)]:
+        if type in INTS and not where.endswith("next_identifier") and values == [len(all) - 2, len(all) - 1, len(all)]:
             count = count or (letter, where)
     if not array or not count:
         return None
