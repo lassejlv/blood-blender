@@ -33,7 +33,11 @@ def run(case, **more):
     if case.get("several"):
         props["directory"] = os.path.dirname(case["files"][0])
         props["files"] = [{"name": os.path.basename(x)} for x in case["files"]]
-    getattr(getattr(bpy.ops, module), name)(**more, **props)
+    op = getattr(getattr(bpy.ops, module), name)
+    for p in op.get_rna_type().properties:
+        if p.type == "ENUM" and p.is_enum_flag and p.identifier in props:
+            props[p.identifier] = set(props[p.identifier])
+    op(**more, **props)
 
 
 def prepare(case):
@@ -78,10 +82,11 @@ def load(case, w):
 
 
 def parted(case, out):
-    """Normals are checked on their own, since Blender packs them in 16 bits."""
+    """Normals are checked on their own, since Blender packs them in 16 bits, and so are angles in degrees,
+    whose rounding does not shrink near 0."""
     if "part" not in case:
         return out
-    return {k: v for k, v in out.items() if k.startswith("normals ") == (case["part"] == "normals")}
+    return {k: v for k, v in out.items() if (k.split()[0] if k.startswith(("normals ", "turns ")) else "rest") == case["part"]}
 
 
 # --- what a document holds --------------------------------------------------------------------
@@ -354,6 +359,8 @@ def tweak(case):
             if isinstance(v, str) and v.startswith("@"):
                 v = bpy.data.collections.get(v[1:]) or bpy.data.objects[v[1:]]
             setattr(o, key, v)
+        for key, v in (spec.get("custom") or {}).items():
+            o[key] = v
         if "selected" in spec:
             o.select_set(spec["selected"])
         for key in ("hide_viewport", "hide_render"):
@@ -400,7 +407,8 @@ def told_fbx(data, out, w, name):
         f.write(data)
         f.flush()
         root, version = parse_fbx.parse(f.name)
-    ids, lines, numbers, arrays, places = {0: 0}, [str(version)], [], [0], []
+    ids, lines, numbers, arrays, places, turns = {0: 0}, [str(version)], [], [0], [], []
+    moving = {e.props[0] for x in root.elems if x.id == b"Objects" for e in x.elems if e.id.startswith(b"Animation")}
 
     def text(b):
         s = b.decode("utf-8", "replace")
@@ -412,13 +420,13 @@ def told_fbx(data, out, w, name):
 
     def walk(e, depth, parent):
         kind = e.id.decode()
-        if kind == "CreationTimeStamp":
+        if kind == "CreationTimeStamp" or depth == 1 and (kind.startswith("Animation") or kind == "C" and e.props[1] in moving):
             return
         if kind == "Model":
             # Noise decides whether a place that says nothing is written, and whether half a turn has a minus.
             said = {p.props[0].decode(): p.props[4:] for x in e.elems if x.id == b"Properties70" for p in x.elems}
             places.extend(said.get("Lcl Translation", (0, 0, 0)))
-            places.extend(x + 360 if x < -179.99 else x for x in said.get("Lcl Rotation", (0, 0, 0)))
+            turns.extend(x + 360 if x < -179.99 else x for x in said.get("Lcl Rotation", (0, 0, 0)))
             places.extend(said.get("Lcl Scaling", (1, 1, 1)))
         if kind == "P" and depth == 3 and e.props[0].startswith(b"Lcl ") and parent is not None:
             return
@@ -439,7 +447,7 @@ def told_fbx(data, out, w, name):
                         words[-1] += " %d" % (len(v) // width)
                         v = v.reshape(-1, width)[numpy.array(index[0].props[0], "i8")]
                 arrays[0] += 1
-                out["%s %d %s" % ("normals" if kind in {"Normals", "Tangents", "Binormals"} else "array", arrays[0], kind)] = items.values(v, w, width)
+                out["%s %s %d %s" % ("normals" if kind in {"Normals", "Tangents", "Binormals"} else "array", name, arrays[0], kind)] = items.values(v, w, width)
             elif t in "DF":
                 words.append("D")
                 numbers.append(v)
@@ -459,7 +467,52 @@ def told_fbx(data, out, w, name):
         walk(e, 0, None)
     out["words " + name] = items.text(lines)
     out["numbers " + name] = items.values(numbers, w)
-    out["places " + name] = items.values(places, w, 9)
+    out["places " + name] = items.values(places, w, 6)
+    out["turns " + name] = items.values(turns, w, 3)
+    if moving:
+        told_motion(root, text, out, w, name)
+
+
+def told_motion(root, text, out, w, name):
+    """Animation by what it moves: Blender goes through the bones of an action in any order, and gives strips
+    of the same name the same numbers."""
+    parts = {x.id: x.elems for x in root.elems}
+    names = {e.props[0]: text(e.props[1]) for e in parts[b"Objects"]}
+    curves = [e for e in parts[b"Objects"] if e.id.startswith(b"Animation")]
+    links = iter([e.props for e in parts[b"Connections"] if e.props[1] in {c.props[0] for c in curves}])
+    lines, rows, stack, i = [], [], "", 0
+
+    def said(e):
+        return {p.props[0].decode(): p.props[4:] for x in e.elems if x.id == b"Properties70" for p in x.elems}
+
+    while i < len(curves):
+        e = curves[i]
+        i += 1
+        if e.id == b"AnimationStack":
+            stack = "%s %s" % (text(e.props[1]), sorted((k, v[0]) for k, v in said(e).items()))
+        elif e.id == b"AnimationLayer":
+            lines.append("%s %s" % (stack, text(e.props[1])))
+            next(links)
+        else:
+            next(links)
+            to = next(links)
+            usual = said(e)
+            had = {}
+            while i < len(curves) and curves[i].id == b"AnimationCurve":
+                had[next(links)[3].decode()] = {x.id: x.props[0] for x in curves[i].elems}
+                i += 1
+            for item, v in usual.items():
+                key = "%s %s %s %s %s" % (stack, names[to[2]], to[3].decode(), text(e.props[1]), item)
+                own = had.get(item)
+                if own is None:
+                    rows.append((key, [v[0]]))
+                    continue
+                key += " %d %s %s %s" % (own[b"KeyVer"], list(own[b"KeyAttrFlags"]), list(own[b"KeyAttrRefCount"]), " ".join(map(str, own[b"KeyTime"])))
+                rows.append((key, [v[0], own[b"Default"], *own[b"KeyValueFloat"]]))
+    rows.sort(key=lambda x: x[0])
+    out["curves " + name] = items.text(lines + [x[0] for x in rows])
+    for turn in (False, True):
+        out[("turns of curves " if turn else "values ") + name] = items.values([v for k, own in rows if (" Lcl Rotation " in k) == turn for v in own], w)
 
 
 def unpack(doc, views, data):
