@@ -8,9 +8,11 @@ exports it and gives the files. parity.blood answers the same for the port.
 import base64
 import json
 import os
+import re
 import shutil
 import struct
 import sys
+import tempfile
 import types
 import urllib.parse
 
@@ -333,6 +335,9 @@ def save(case, w):
         if name.endswith((".gltf", ".glb")):
             told_gltf(folder, name, data, out, w)
             out = parted(case, out)
+        elif name.endswith(".fbx"):
+            told_fbx(data, out, w, name)
+            out = parted(case, out)
         elif case["feature"] != "op.export_scene.gltf":
             told(name, data, out, w)
     shutil.rmtree(folder)
@@ -385,6 +390,76 @@ def told(name, data, out, w):
 
 KINDS = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
 WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+
+
+def told_fbx(data, out, w, name):
+    """Every element with its values in the order of the file. Numbers that name an element are counted
+    as they are met, and values that go by an index stand in their places."""
+    from io_scene_fbx import parse_fbx
+    with tempfile.NamedTemporaryFile(suffix=".fbx") as f:
+        f.write(data)
+        f.flush()
+        root, version = parse_fbx.parse(f.name)
+    ids, lines, numbers, arrays, places = {0: 0}, [str(version)], [], [0], []
+
+    def text(b):
+        s = b.decode("utf-8", "replace")
+        if "\0\1" not in s:
+            return s
+        s, kind = s.split("\0\1")
+        # Blender works on copies of meshes, whose names get a number.
+        return (re.sub(r"\.\d\d\d$", "", s) if kind in {"Geometry", "Deformer", "Pose"} else s) + "::" + kind
+
+    def walk(e, depth, parent):
+        kind = e.id.decode()
+        if kind == "CreationTimeStamp":
+            return
+        if kind == "Model":
+            # Noise decides whether a place that says nothing is written, and whether half a turn has a minus.
+            said = {p.props[0].decode(): p.props[4:] for x in e.elems if x.id == b"Properties70" for p in x.elems}
+            places.extend(said.get("Lcl Translation", (0, 0, 0)))
+            places.extend(x + 360 if x < -179.99 else x for x in said.get("Lcl Rotation", (0, 0, 0)))
+            places.extend(said.get("Lcl Scaling", (1, 1, 1)))
+        if kind == "P" and depth == 3 and e.props[0].startswith(b"Lcl ") and parent is not None:
+            return
+        words = []
+        for i, (t, v) in enumerate(zip(e.props_type, e.props)):
+            t = chr(t)
+            if t in "ild" + "fbc" and not isinstance(v, (int, float, bytes)):
+                words.append("%s*" % t)
+                if kind.endswith("Index") and kind != "PolygonVertexIndex":
+                    continue
+                v = numpy.array(v, "f8")
+                table = {"Normals": ("NormalsIndex", 3), "Colors": ("ColorIndex", 4), "UV": ("UVIndex", 2)}.get(kind)
+                width = 1
+                if table and parent is not None:
+                    index = [x for x in parent.elems if x.id == table[0].encode()]
+                    if index:
+                        width = table[1]
+                        words[-1] += " %d" % (len(v) // width)
+                        v = v.reshape(-1, width)[numpy.array(index[0].props[0], "i8")]
+                arrays[0] += 1
+                out["%s %d %s" % ("normals" if kind in {"Normals", "Tangents", "Binormals"} else "array", arrays[0], kind)] = items.values(v, w, width)
+            elif t in "DF":
+                words.append("D")
+                numbers.append(v)
+            elif t == "R":
+                words.append("R%d" % len(v))
+            elif t == "S":
+                words.append(text(v))
+            elif t == "L" and (depth == 1 and i == 0 or kind in {"C", "Node"}):
+                words.append("#%d" % ids.setdefault(v, len(ids)))
+            else:
+                words.append(str(v[0] if isinstance(v, bytes) else int(v)))
+        lines.append("%s%s %s" % (" " * depth, kind, ", ".join(words)))
+        for x in e.elems:
+            walk(x, depth + 1, e)
+
+    for e in root.elems:
+        walk(e, 0, None)
+    out["words " + name] = items.text(lines)
+    out["numbers " + name] = items.values(numbers, w)
+    out["places " + name] = items.values(places, w, 9)
 
 
 def unpack(doc, views, data):
