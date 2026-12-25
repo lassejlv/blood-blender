@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/sculpt_paint/grease_pencil/erase.cc, and compute_topology_change of
+// editors/grease_pencil/intern/grease_pencil_utils.cc.
+
+namespace grease_pencil
+
+/// A point of a stroke after a change: one that was there, or one between it and the next. A new stroke starts at a cut.
+@derive(Copy)
+pub struct Moved { at: u32, next: u32, factor: f32 = 0.0, old: bool = true, cut: bool = false, opacity: f32 = 0.0 }
+
+/// `mix2`
+priv fn mixed_points(d: core.AttrData, p: [Moved]) -> core.AttrData {
+    match d {
+        .Float(v) => .Float([if x.old { v[x.at.to_u64()] } else { between(v[x.at.to_u64()], v[x.next.to_u64()], x.factor) } for x in p]),
+        .Int(v) => .Int([if x.old { v[x.at.to_u64()] } else { between(v[x.at.to_u64()].to_f32(), v[x.next.to_u64()].to_f32(), x.factor).round().to_i32() } for x in p]),
+        .Int8(v) => .Int8([if x.old { v[x.at.to_u64()] } else { between(v[x.at.to_u64()].to_f32(), v[x.next.to_u64()].to_f32(), x.factor).round().to_i8() } for x in p]),
+        .Boolean(v) => .Boolean([if x.old { v[x.at.to_u64()] } else { between(if v[x.at.to_u64()] { 1.0 } else { 0.0 }, if v[x.next.to_u64()] { 1.0 } else { 0.0 }, x.factor) >= 0.5 } for x in p]),
+        .Float2(v) => .Float2([if x.old { v[x.at.to_u64()] } else { mix2(v[x.at.to_u64()], v[x.next.to_u64()], x.factor) } for x in p]),
+        .FloatVector(v) => .FloatVector([if x.old { v[x.at.to_u64()] } else { v[x.at.to_u64()].scale(1.0 - x.factor).add(v[x.next.to_u64()].scale(x.factor)) } for x in p]),
+        .FloatColor(v) => .FloatColor([if x.old { v[x.at.to_u64()] } else { v[x.at.to_u64()].scale(1.0 - x.factor).add(v[x.next.to_u64()].scale(x.factor)) } for x in p]),
+        _ => d.gather([x.at for x in p]),
+    }
+}
+
+/// `compute_topology_change`: `moved` has the points that come from each point.
+pub fn topology_changed(c: core.Curves, moved: [Vec<Moved>], keep_caps: bool, mut points: Vec<Moved>) -> core.Curves {
+    points.clear()
+    let cyclic = flags_on(c, "cyclic", .Curve, false)
+    let (offsets, from): (Vec<u32>, Vec<u32>) = ([0], [])
+    let now_cyclic = cyclic.clone()
+    for i in 0..cyclic.len() {
+        let (a, b) = curve_range(c, i)
+        let (own, turn): (Vec<Moved>, Option<u64>) = ([], .None)
+        for k in a..b { for m in moved[k] { if cyclic[i] && m.cut && !m.old { turn = .Some(own.len()) }; own.push(m) } }
+        // A closed stroke that is cut opens at its last cut.
+        if turn is .Some(t) { now_cyclic[i] = false; own = [own[(k + t) % own.len()] for k in 0..own.len()] }
+        let start = points.len()
+        for k in 0..own.len() {
+            if k > 0 && own[k].cut { offsets.push((start + k).to_u32()); from.push(i.to_u32()) }
+            points.push(own[k])
+        }
+        if !own.is_empty() { offsets.push(points.len().to_u32()); from.push(i.to_u32()) }
+    }
+    if from.is_empty() { return core.Curves { materials: c.materials.clone() } }
+    let out = core.Curves { offsets, materials: c.materials.clone() }
+    if mixed_points(.FloatVector(c.positions.clone()), points) is .FloatVector(v) { out.positions = v.clone() }
+    for a in c.attributes { out.attributes.push(core.Attribute { name: a.name.clone(), domain: a.domain, data: if a.domain == .Curve { a.data.gather(from) } else { mixed_points(a.data, points) } }) }
+    if named(c, "cyclic") is .Some(_) { put_flags(mut out, "cyclic", .Curve, [now_cyclic[i.to_u64()] for i in from]) }
+    if keep_caps { return out }
+    let caps = [curve_ints(out, "start_cap", 0), curve_ints(out, "end_cap", 0)]
+    for i in 0..from.len() {
+        let (first, last) = (points[out.offsets[i].to_u64()], points[out.offsets[i + 1].to_u64() - 1])
+        if first.cut { caps[0][i] = 1 }
+        if !(last.old && last.at >= last.next) { caps[1][i] = 1 }
+    }
+    for (name, k) in [("start_cap", 0u64), ("end_cap", 1)] {
+        out.attributes.retain { a => a.name != name }
+        curve_value(mut out, name, .Int8([x.to_i8() for x in caps[k]]))
+    }
+    out
+}
+
+/// `ramer_douglas_peucker_simplify` over `from..end`, by how far a value is from what its neighbours would give.
+priv fn thin_out(from: u64, end: u64, epsilon: f32, x: [f32], place: [math.Vec3], y: [f32], mut gone: Vec<bool>) {
+    let todo: Vec<(u64, u64)> = [(from, end)]
+    while !todo.is_empty() {
+        let (a, b) = todo.pop() ?? (0, 0)
+        if b - a < 3 { continue }
+        let (most, at) = (-1.0f32, 0u64)
+        let long = if place.is_empty() { x[b - 1] - x[a] } else { place[a].sub(place[b - 1]).length() }
+        for k in a + 1..b - 1 {
+            let d: f32 = 0.0
+            if place.is_empty() || long >= 1.0e-6 {
+                let t = (if place.is_empty() { x[k] - x[a] } else { place[a].sub(place[k]).length() }) / long
+                d = (y[k] - between(y[a], y[b - 1], t)).abs()
+            }
+            if d > most { most = d; at = k }
+        }
+        if most > epsilon { todo.push((a, at + 1)); todo.push((at, b)) } else { for k in a + 1..b - 1 { gone[k] = true } }
+    }
+}
+
+/// The eraser takes this much from what is that far from its middle, in pixels. Below a threshold it cuts.
+@derive(Copy)
+priv struct Ring { radius: f32, squared: i64, opacity: f32, hard: bool }
+
+/// Where a segment goes over a ring. A value of 2 is no such place.
+@derive(Copy)
+priv struct Crossing { factor: f32 = 2.0, leaves: bool = false, ring: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum Side { Outside, Enters, Leaves, Inside }
+
+/// Rounds as `round_fl_to_int`. What cannot be seen is far away.
+priv fn pixel(p: math.Vec2) -> Option<(i64, i64)> { if p.x > 1.0e9 { .None } else { .Some(((p.x + 0.5).floor().to_i64(), (p.y + 0.5).floor().to_i64())) } }
+
+/// `segment_intersections_and_points_sides`: how many crossings lie on the segment, where, and on which side its ends are.
+priv fn over_ring(a: (i64, i64), b: (i64, i64), middle: (i64, i64), squared: i64) -> (u32, f32, f32, Side, Side) {
+    let away = (0u32, -1.0f32, -1.0f32, Side.Outside, Side.Outside)
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let (ex, ey) = (a.0 - middle.0, a.1 - middle.1)
+    let (q, half, c) = (dx * dx + dy * dy, 2 * (ex * dx + ey * dy), ex * ex + ey * ey - squared)
+    let long = std.f64.sqrt(q.to_f64()).to_i64()
+    let (m0, m1) = (0i64, 0i64)
+    if q == 0 {
+        if -4 * c <= 0 { return away }
+        let s = std.f32.sqrt((-4 * c).to_f32())
+        m0 = (s / 2.0).round().to_i64()
+        m1 = (-s / 2.0).round().to_i64()
+    } else {
+        let i = half * half - 4 * q * c
+        if i <= 0 { return away }
+        let s = std.f32.sqrt(i.to_f32())
+        m0 = (((-half).to_f32() + s) / (2.0 * q.to_f32()) * long.to_f32()).round().to_i64()
+        m1 = (((-half).to_f32() - s) / (2.0 * q.to_f32()) * long.to_f32()).round().to_i64()
+    }
+    if m0 > m1 { let m = m0; m0 = m1; m1 = m }
+    let side: Vec<i32> = [if m0 <= 0 { -1 } else if m0 >= long { 1 } else { 0 }, if m1 <= 0 { -1 } else if m1 >= long { 1 } else { 0 }]
+    let first: Side = if m0 == 0 { .Enters } else if m1 == 0 { .Leaves } else { .Inside }
+    let last: Side = if m0 == long { .Enters } else if m1 == long { .Leaves } else { .Inside }
+    let (f0, f1) = (m0.to_f32() / long.to_f32(), m1.to_f32() / long.to_f32())
+    if side[0] != 0 && side[1] != 0 { return if side[0] == side[1] { (0, f0, f1, Side.Outside, Side.Outside) } else { (0, f0, f1, first, last) } }
+    if side[0] == 0 && side[1] == 0 { return (2, f0, f1, Side.Outside, Side.Outside) }
+    let other = if side[0] == 0 { side[1] } else { side[0] }
+    let (p, n) = (if other == -1 { first } else { Side.Outside }, if other == 1 { last } else { Side.Outside })
+    if side[1] == 0 { (1, f1, f0, p, n) } else { (1, f0, f1, p, n) }
+}
+
+/// Takes strokes away where the pointer goes. `begin_erasing` starts it.
+pub struct Eraser {
+    object: core.Ptr
+    priv brush: DrawBrush
+    priv react: Responses
+    priv fall: sculpt.stroke.Curves
+    priv sight: Sight
+    priv touched: Vec<u64> = []
+}
+
+/// `BKE_brush_curve_strength`
+priv fn fall_of(b: DrawBrush) -> sculpt.stroke.Curves { sculpt.stroke.Curves { falloff: response(b.falloff_curve) } }
+
+/// `EraseOperation::on_stroke_begin`: the place where the pointer starts does not erase yet.
+pub fn begin_erasing(mut c: ops.Context, b: DrawBrush, sight: Sight) -> Eraser fails { ops.Error } {
+    let _ = drawing_to_change(mut c, true)?
+    Eraser { object: c.doc.active(), react: responses(b), fall: fall_of(b), sight, brush: b.clone() }
+}
+
+/// Where the points of a drawing are on the picture. With `clip`, what is behind the eye or too far away is nowhere near it.
+priv fn on_picture(c: core.Curves, m: math.Mat4, s: Sight, clip: bool) -> Vec<math.Vec2> {
+    let out: Vec<math.Vec2> = Vec.with_capacity(c.positions.len())
+    for p in c.positions {
+        let q = s.both.mul_vec4(m.transform_point3(p).extend(1.0))
+        let w = q.w.abs()
+        if clip && (q.z <= -w || q.z >= w) { out.push(math.Vec2 { x: 1.0e20, y: 1.0e20 }); continue }
+        let k = if w != 0.0 { 1.0 / w } else { 0.0 }
+        out.push(math.Vec2 { x: s.width / 2.0 * (1.0 + q.x * k), y: s.height / 2.0 * (1.0 + q.y * k) })
+    }
+    out
+}
+
+/// The drawings that a brush goes over, with the way of their layers into the world.
+priv fn under_brush(c: ops.Context, o: core.Ptr, active_only: bool) -> Vec<(u64, math.Mat4)> {
+    let gp = c.doc.main.grease_pencils.at(c.doc.main.objects.at(o).data)
+    let own = layer_named(gp, gp.active_layer)
+    let out: Vec<(u64, math.Mat4)> = []
+    for e in editable_drawings(c.doc, o) { if !active_only || own == .Some(e.layer) { out.push((e.drawing, layer_to_world(c.graph, o, gp.layers[e.layer]))) } }
+    out
+}
+
+/// `EraseOperationExecutor::execute`: the pointer went on.
+pub fn Eraser.move_to(mut e: Eraser, mut c: ops.Context, s: StrokePoint) {
+    let radius = e.brush.size.to_f32() / 2.0
+    let strength = e.brush.strength
+    // Blender takes the curve for strength for both.
+    if e.brush.use_pressure_size { radius *= respond(e.react.strength, e.react.line, s.pressure) }
+    if e.brush.use_pressure_strength { strength *= respond(e.react.strength, e.react.line, s.pressure) }
+    let locked = slots_where(c.doc, e.object, { g => g.lock })
+    let data = c.doc.main.objects.at(e.object).data
+    for (i, m) in under_brush(c, e.object, e.brush.use_active_layer_only) {
+        let gp = c.doc.main.grease_pencils.edit(data)
+        let had = gp[0].drawings[i].clone()
+        let seen = on_picture(had, m, e.sight, true)
+        let slots = curve_ints(had, "material_index", 0)
+        let safe = [x >= 0 && x.to_u64() < locked.len() && locked[x.to_u64()] for x in slots]
+        let new: Option<core.Curves> = match e.brush.eraser_mode {
+            .Stroke => whole_strokes(had, seen, s.mouse, radius, safe),
+            .Hard => {
+                let r = (radius + 0.5).floor()
+                .Some(cut_ring(had, seen, s.mouse, [Ring { radius, squared: r.to_i64() * r.to_i64(), opacity: 0.0, hard: true }], safe, e.brush.use_keep_caps_eraser))
+            },
+            .Soft => .Some(e.soften(had, seen, s.mouse, radius, strength, safe)),
+        }
+        if new is .Some(x) { gp[0].drawings[i] = x.clone(); if !e.touched.contains(i) { e.touched.push(i) } }
+    }
+}
+
+/// `stroke_eraser`. `None` when nothing is hit.
+priv fn whole_strokes(c: core.Curves, seen: [math.Vec2], mouse: math.Vec2, radius: f32, safe: [bool]) -> Option<core.Curves> {
+    let cyclic = flags_on(c, "cyclic", .Curve, false)
+    let keep: Vec<u32> = []
+    for i in 0..cyclic.len() {
+        let (a, b) = curve_range(c, i)
+        let hit = b - a == 1 && seen[a].sub(mouse).length() < radius
+        if b - a > 1 {
+            for k in a..b - 1 { if geom.dist_to_line_segment_v2(mouse, seen[k], seen[k + 1]) < radius { hit = true } }
+            if cyclic[i] && geom.dist_to_line_segment_v2(mouse, seen[a], seen[b - 1]) < radius { hit = true }
+        }
+        if !hit || safe[i] { keep.push(i.to_u32()) }
+    }
+    if keep.len() == cyclic.len() { return .None }
+    let out = geonodes.pick_curves(c, keep)
+    out.materials = c.materials.clone()
+    .Some(out)
+}
+
+/// `curves_intersections_and_points_sides`: the ring and the side of each point, and two crossings for each ring of each segment.
+priv fn crossings(c: core.Curves, seen: [math.Vec2], mouse: math.Vec2, rings: [Ring], mut side: Vec<(i32, Side)>, mut all: Vec<Crossing>) {
+    let cyclic = flags_on(c, "cyclic", .Curve, false)
+    let middle = pixel(mouse) ?? (0, 0)
+    let at = [pixel(p) for p in seen]
+    let wide = rings.len() * 2
+    for i in 0..cyclic.len() {
+        let (a, b) = curve_range(c, i)
+        if b - a == 1 {
+            let .Some(p) = at[a] else { continue }
+            let far = (p.0 - middle.0) * (p.0 - middle.0) + (p.1 - middle.1) * (p.1 - middle.1)
+            for r in 0..rings.len() { if side[a].0 == -1 && far <= rings[r].squared { side[a] = (r.to_i32(), .Inside) } }
+            continue
+        }
+        for k in a..if cyclic[i] { b } else { b - 1 } {
+            let next = if k + 1 == b { a } else { k + 1 }
+            let (.Some(p), .Some(q)) = (at[k], at[next]) else { continue }
+            let to = k * wide
+            for r in 0..rings.len() {
+                let (n, f0, f1, first, last) = over_ring(p, q, middle, rings[r].squared)
+                if k + 1 < b {
+                    if side[k].0 == -1 && (first is .Inside | .Leaves) { side[k] = (r.to_i32(), first) }
+                    if k + 2 == b && side[k + 1].0 == -1 && (last is .Inside | .Leaves) { side[k + 1] = (r.to_i32(), last) }
+                }
+                if n > 0 { all[to] = Crossing { factor: f0, leaves: f0 > f1, ring: r }; to += 1 }
+                if n > 1 { all[to] = Crossing { factor: f1, leaves: true, ring: r }; to += 1 }
+            }
+        }
+    }
+}
+
+/// `hard_eraser`
+priv fn cut_ring(c: core.Curves, seen: [math.Vec2], mouse: math.Vec2, rings: [Ring], safe: [bool], keep_caps: bool) -> core.Curves {
+    let n = c.positions.len()
+    let side: Vec<(i32, Side)> = Vec.filled(n, (-1, Side.Outside))
+    let all = Vec.filled(n * 2, Crossing {})
+    crossings(c, seen, mouse, rings, mut side, mut all)
+    let moved: Vec<Vec<Moved>> = Vec.with_capacity(n)
+    for i in 0..safe.len() {
+        let (a, b) = curve_range(c, i)
+        for k in a..b {
+            let (at, next) = (k.to_u32(), (if k + 1 == b { a } else { k + 1 }).to_u32())
+            if safe[i] { moved.push([Moved { at, next }]); continue }
+            let own: Vec<Moved> = []
+            if side[k].1 != .Inside { own.push(Moved { at, next, cut: side[k].1 == .Leaves }) }
+            for x in all[k * 2..k * 2 + 2] { if !(x.factor > 0.0 && x.factor < 1.0) { break }; own.push(Moved { at, next, factor: x.factor, old: false, cut: x.leaves }) }
+            moved.push(own)
+        }
+    }
+    let points: Vec<Moved> = []
+    topology_changed(c, moved, keep_caps, mut points)
+}
+
+const GONE: f32 = 0.05
+
+/// `compute_piecewise_linear_falloff`: as few rings as say how strong the eraser is.
+priv fn Eraser.rings(e: Eraser, radius: f32, strength: f32) -> Vec<Ring> {
+    let n = (radius / 2.0).round().to_u64()
+    let all: Vec<Ring> = []
+    for i in 0..n {
+        let r = ((i + 1) * 2).to_f32()
+        all.push(Ring { radius: r, squared: r.to_i64() * r.to_i64(), opacity: (1.0 - (strength * sculpt.stroke.weight(e.brush.falloff, e.fall, r, radius, 0.0)).to_f64()).to_f32(), hard: false })
+    }
+    let some: Vec<Ring> = []
+    for i in 0..n {
+        let x = all[i]
+        if i == n - 1 { x.hard = x.opacity < GONE; some.push(x); continue }
+        let next = all[i + 1]
+        if (x.opacity < GONE) == (next.opacity < GONE) { if !(x.opacity < GONE) { some.push(x) }; continue }
+        let r = between(x.radius, next.radius, (GONE - x.opacity) / (next.opacity - x.opacity)).round()
+        some.push(Ring { radius: r, squared: r.to_i64() * r.to_i64(), opacity: GONE, hard: !(next.opacity < GONE) })
+    }
+    let gone = Vec.filled(some.len(), false)
+    thin_out(0, some.len(), 0.1, [x.radius for x in some], [], [x.opacity for x in some], mut gone)
+    [some[i] for i in 0..some.len() if !gone[i]]
+}
+
+const CHANGED: str = "_eraser_opacity_modified"
+const INSERTED: str = "_eraser_inserted"
+
+/// `soft_eraser`: points get fainter by their distance, and new ones appear where the strength of the eraser bends.
+priv fn Eraser.soften(e: Eraser, c: core.Curves, seen: [math.Vec2], mouse: math.Vec2, radius: f32, strength: f32, safe: [bool]) -> core.Curves {
+    let rings = e.rings(radius, strength)
+    let (n, wide) = (c.positions.len(), rings.len() * 2)
+    let side: Vec<(i32, Side)> = Vec.filled(n, (-1, Side.Outside))
+    let all = Vec.filled(n * wide, Crossing {})
+    crossings(c, seen, mouse, rings, mut side, mut all)
+    let had: Vec<f32> = values(c, "opacity", .Point, 1.0f32)
+    let moved: Vec<Vec<Moved>> = Vec.with_capacity(n)
+    for i in 0..safe.len() {
+        let (a, b) = curve_range(c, i)
+        for k in a..b {
+            let (at, next) = (k.to_u32(), (if k + 1 == b { a } else { k + 1 }).to_u32())
+            if safe[i] { moved.push([Moved { at, next, opacity: had[k] }]); continue }
+            let own: Vec<Moved> = []
+            let cuts = side[k].0 >= 0 && rings[side[k].0.to_u64()].hard
+            if !(cuts && side[k].1 == .Inside) {
+                let less = strength * sculpt.stroke.weight(e.brush.falloff, e.fall, seen[k].sub(mouse).length(), radius, 0.0)
+                own.push(Moved { at, next, cut: cuts && side[k].1 == .Leaves, opacity: std.num.clamp(had[k] - less, 0.0, 1.0) })
+            }
+            let here = all[k * wide..(k + 1) * wide].to_vec()
+            here.sort_by { x, y => if x.factor < y.factor { std.Ordering.Less } else if x.factor > y.factor { std.Ordering.Greater } else { std.Ordering.Equal } }
+            for x in here {
+                if !(x.factor > 0.0 && x.factor < 1.0) { break }
+                let ring = rings[x.ring]
+                let cut = x.leaves && ring.hard
+                if cut && !own.is_empty() && own[own.len() - 1].cut { let _ = own.pop() ?? Moved { at, next } }
+                own.push(Moved { at, next, factor: x.factor, old: false, cut, opacity: geom.fmax(0.0, geom.fmin(between(had[k], had[next.to_u64()], x.factor), ring.opacity)) })
+            }
+            moved.push(own)
+        }
+    }
+    let points: Vec<Moved> = []
+    let out = topology_changed(c, moved, e.brush.use_keep_caps_eraser, mut points)
+    if out.offsets.len() < 2 { return out }
+    out.attributes.retain { a => a.name != "opacity" }
+    point_value(mut out, "opacity", .Float([p.opacity for p in points]))
+    let (changed, inserted) = (flags_on(out, CHANGED, .Point, false), flags_on(out, INSERTED, .Point, false))
+    for k in 0..points.len() { if !points[k].old || points[k].opacity != had[points[k].at.to_u64()] { changed[k] = true } }
+    for i in 0..out.offsets.len() - 1 {
+        let (a, b) = curve_range(out, i)
+        inserted[a] = false
+        inserted[b - 1] = false
+        for k in a + 1..std.num.max(b, a + 2) - 1 { if !points[k].old { inserted[k] = true } }
+    }
+    put_flags(mut out, CHANGED, .Point, changed)
+    put_flags(mut out, INSERTED, .Point, inserted)
+    out
+}
+
+/// `EraseOperation::on_stroke_done`: drops the points that the soft eraser added for nothing, and those it left invisible.
+pub fn Eraser.finish(e: Eraser, mut c: ops.Context) {
+    if e.touched.is_empty() { return }
+    let gp = c.doc.main.grease_pencils.edit(c.doc.main.objects.at(e.object).data)
+    for i in e.touched {
+        let d = gp[0].drawings[i].clone()
+        if named(d, INSERTED) is .Some(_) {
+            let (on, gone) = (flags_on(d, INSERTED, .Point, false), Vec.filled(d.positions.len(), false))
+            let opacity: Vec<f32> = values(d, "opacity", .Point, 1.0f32)
+            for (a, b) in runs_of(on, 0, on.len(), true) { thin_out(a - 1, b + 1, 0.01, [], d.positions, opacity, mut gone) }
+            d = without_points(d, gone)
+        }
+        if named(d, CHANGED) is .Some(_) {
+            let opacity: Vec<f32> = values(d, "opacity", .Point, 1.0f32)
+            let on = flags_on(d, CHANGED, .Point, false)
+            d = cut_out(d, [on[k] && opacity[k] < 0.0001 for k in 0..on.len()])
+        }
+        d.attributes.retain { a => a.name != CHANGED && a.name != INSERTED }
+        gp[0].drawings[i] = d
+    }
+}

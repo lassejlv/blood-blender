@@ -223,11 +223,11 @@ def everything(w):
     return out
 
 
-BRUSH = {"size": "size", "unprojected_size": "unprojected_size", "strength": "strength", "spacing": "spacing", "color": "color",
+BRUSH = {"falloff": "curve_distance_falloff_preset", "size": "size", "unprojected_size": "unprojected_size", "strength": "strength", "spacing": "spacing", "color": "color",
          "use_pressure_size": "use_pressure_size", "use_pressure_strength": "use_pressure_strength"}
 SETTING = {"smooth_factor": "pen_smooth_factor", "smooth_steps": "pen_smooth_steps", "subdivision_steps": "pen_subdivision_steps",
            "simplify_pixels": "simplify_pixel_threshold", "use_postprocess": "use_settings_postprocess", "eraser_strength_factor": "eraser_strength_factor",
-           "use_cyclic": "use_cyclic_stroke"}
+           "use_keep_caps_eraser": "use_keep_caps_eraser", "use_cyclic": "use_cyclic_stroke"}
 CURVE = {"size_curve": "curve_sensitivity", "strength_curve": "curve_strength", "jitter_curve": "curve_jitter"}
 
 
