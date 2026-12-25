@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND BSD-3-Clause
+// The primary grading controls in their log, linear and video styles.
+// Ported from OpenColorIO 2.5.0: src/OpenColorIO/ops/gradingprimary/GradingPrimary.cpp,
+// GradingPrimaryOpData.cpp, GradingPrimaryOpCPU.cpp (SSE). Copyright Contributors to the
+// OpenColorIO Project.
+
+namespace pixels.colour
+
+@derive(Copy, Eq, Show)
+pub enum Style { Log, Linear, Video }
+
+/// Red, green, blue and master.
+@derive(Copy)
+pub struct Primary {
+    style: Style,
+    inverse: bool,
+    brightness: [f64; 4],
+    contrast: [f64; 4],
+    gamma: [f64; 4],
+    offset: [f64; 4],
+    exposure: [f64; 4],
+    lift: [f64; 4],
+    gain: [f64; 4],
+    saturation: f64,
+    pivot: f64,
+    pivot_black: f64,
+    pivot_white: f64,
+    clamp_black: Option<f64>,
+    clamp_white: Option<f64>,
+}
+
+pub fn Primary.new(style: Style) -> Primary {
+    Primary {
+        style, inverse: false, brightness: [0.0; 4], contrast: [1.0; 4], gamma: [1.0; 4], offset: [0.0; 4],
+        exposure: [0.0; 4], lift: [0.0; 4], gain: [1.0; 4], saturation: 1.0,
+        pivot: if style == .Log { -0.2 } else { 0.18 }, pivot_black: 0.0, pivot_white: 1.0,
+        clamp_black: .None, clamp_white: .None,
+    }
+}
+
+priv fn all4(a: [f64; 4], v: f64) -> bool { a[0] == v && a[1] == v && a[2] == v && a[3] == v }
+
+priv fn same4(a: [f64; 4], b: [f64; 4]) -> bool { a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
+
+pub fn Primary.validate(p: Primary) fails { Error } {
+    let low = 0.01 - 0.000001
+    let checked = if p.style == .Linear { p.contrast } else { p.gamma }
+    for v in checked { if !(v >= low) { fail .BadParameter("a grading contrast or gamma below 0.01") } }
+    if !(p.pivot_white - p.pivot_black >= low) { fail .BadParameter("a grading black pivot above the white one") }
+    if p.clamp_black is .Some(a) && p.clamp_white is .Some(b) && a > b { fail .BadParameter("a grading black clamp above the white one") }
+}
+
+pub fn Primary.is_identity(p: Primary) -> bool {
+    if p.saturation != 1.0 || p.clamp_black.is_some() || p.clamp_white.is_some() { return false }
+    match p.style {
+        .Log => p.pivot_black == 0.0 && p.pivot_white == 1.0 && all4(p.brightness, 0.0) && all4(p.contrast, 1.0) && all4(p.gamma, 1.0),
+        .Linear => all4(p.contrast, 1.0) && all4(p.offset, 0.0) && all4(p.exposure, 0.0),
+        .Video => all4(p.gamma, 1.0) && all4(p.offset, 0.0) && all4(p.lift, 0.0) && all4(p.gain, 1.0),
+    }
+}
+
+pub fn Primary.is_inverse(a: Primary, b: Primary) -> bool {
+    a.style == b.style && a.inverse != b.inverse && same4(a.brightness, b.brightness) && same4(a.contrast, b.contrast)
+        && same4(a.gamma, b.gamma) && same4(a.offset, b.offset) && same4(a.exposure, b.exposure) && same4(a.lift, b.lift)
+        && same4(a.gain, b.gain) && a.saturation == b.saturation && a.pivot == b.pivot && a.pivot_black == b.pivot_black
+        && a.pivot_white == b.pivot_white && a.clamp_black == b.clamp_black && a.clamp_white == b.clamp_white
+}
+
+@derive(Copy)
+struct PrimaryStep {
+    style: Style,
+    inverse: bool,
+    bypass: bool,
+    /// Brightness or offset, contrast or slope, gamma or exposure.
+    add: [f32; 3],
+    contrast: [f32; 3],
+    power: [f32; 3],
+    exposure: [f32; 3],
+    no_power: bool,
+    pivot: f32,
+    pivot_black: f32,
+    pivot_white: f32,
+    saturation: f32,
+    saturates: bool,
+    low: f32,
+    high: f32,
+}
+
+priv fn or_one(v: f64) -> f64 { if v == 0.0 { 1.0 } else { v } }
+
+priv fn is3(a: [f32; 3], v: f32) -> bool { a[0] == v && a[1] == v && a[2] == v }
+
+priv fn primary_step(p: Primary) -> PrimaryStep {
+    let s = PrimaryStep {
+        style: p.style, inverse: p.inverse, bypass: false, add: [0.0; 3], contrast: [1.0; 3], power: [1.0; 3],
+        exposure: [1.0; 3], no_power: true, pivot: 0.0, pivot_black: p.pivot_black.to_f32(), pivot_white: p.pivot_white.to_f32(),
+        saturation: p.saturation.to_f32(), saturates: p.saturation != 1.0,
+        low: match p.clamp_black { .Some(v) => v.to_f32(), .None => std.f32.NEG_INFINITY },
+        high: match p.clamp_white { .Some(v) => v.to_f32(), .None => std.f32.INFINITY },
+    }
+    if p.inverse {
+        s.saturates = p.saturation != 1.0 && p.saturation != 0.0
+        if s.saturates { s.saturation = (1.0 / p.saturation).to_f32() }
+    }
+    for i in 0u64..3 {
+        match p.style {
+            .Log => {
+                s.add[i] = ((p.brightness[3] + p.brightness[i]) * 6.25 / 1023.0).to_f32()
+                let c = p.contrast[3] * p.contrast[i]
+                let g = p.gamma[3] * p.gamma[i]
+                s.contrast[i] = (if p.inverse { 1.0 / or_one(c) } else { c }).to_f32()
+                s.power[i] = (if p.inverse { g } else { 1.0 / g }).to_f32()
+            },
+            .Linear => {
+                s.add[i] = (p.offset[3] + p.offset[i]).to_f32()
+                let e = powf(2.0, (p.exposure[3] + p.exposure[i]).to_f32())
+                s.exposure[i] = if p.inverse { 1.0 / e } else { e }
+                let c = p.contrast[3] * p.contrast[i]
+                s.power[i] = (if p.inverse { 1.0 / c } else { c }).to_f32()
+            },
+            .Video => {
+                let gain = or_one(p.gain[3] * p.gain[i])
+                s.add[i] = (p.offset[3] + p.offset[i] + p.lift[3] + p.lift[i]).to_f32()
+                let g = p.gamma[3] * p.gamma[i]
+                if p.inverse {
+                    s.contrast[i] = ((p.pivot_white / gain + (p.lift[3] + p.lift[i] - p.pivot_black)) / (p.pivot_white - p.pivot_black)).to_f32()
+                    s.power[i] = g.to_f32()
+                } else {
+                    let d = p.pivot_white / gain + p.lift[3] + p.lift[i] - p.pivot_black
+                    s.contrast[i] = ((p.pivot_white - p.pivot_black) / or_one(d)).to_f32()
+                    s.power[i] = (1.0 / g).to_f32()
+                }
+            },
+        }
+        if p.inverse { s.add[i] = -s.add[i] }
+    }
+    s.no_power = is3(s.power, 1.0)
+    s.pivot = match p.style {
+        .Log => (0.5 + p.pivot * 0.5).to_f32(),
+        .Linear => (0.18 * std.f64.pow(2.0, p.pivot)).to_f32(),
+        .Video => s.pivot_black,
+    }
+    s.bypass = p.saturation == 1.0 && p.clamp_black is .None && p.clamp_white is .None && s.no_power
+        && is3(s.add, 0.0) && is3(s.contrast, 1.0) && is3(s.exposure, 1.0)
+    s
+}
+
+@inline(always)
+priv fn contrast_value(x: f32, k: f32, pivot: f32) -> f32 { (x - pivot) * k + pivot }
+
+@inline(never)
+priv fn add_contrast(mut c: [f32; 256], add: f32, k: f32, pivot: f32) {
+    for i in 0..TILE { c[i] = contrast_value(c[i] + add, k, pivot) }
+}
+
+@inline(never)
+priv fn contrast_add(mut c: [f32; 256], k: f32, pivot: f32, add: f32) {
+    for i in 0..TILE { c[i] = contrast_value(c[i], k, pivot) + add }
+}
+
+@inline(always)
+priv fn flip_sign_of(x: f32, v: f32) -> f32 { std.f32.from_bits((x.to_bits() & 0x8000_0000) ^ v.to_bits()) }
+
+/// A power around the black and white pivots, mirrored below black.
+@inline(never)
+priv fn pivot_gamma(mut c: [f32; 256], gamma: f32, black: f32, white: f32) {
+    let range = white - black
+    for i in 0..TILE {
+        let x = c[i] - black
+        c[i] = flip_sign_of(x, fast_pow(x.abs() / range, gamma)) * range + black
+    }
+}
+
+/// The linear style's contrast: a power around the pivot, mirrored below zero.
+@inline(never)
+priv fn linear_contrast(mut c: [f32; 256], k: f32, pivot: f32) {
+    for i in 0..TILE {
+        let x = c[i] / pivot
+        c[i] = flip_sign_of(x, fast_pow(x.abs(), k) * pivot)
+    }
+}
+
+@inline(never)
+priv fn clamp_channel(mut c: [f32; 256], low: f32, high: f32) { for i in 0..TILE { c[i] = min_ps(max_ps(c[i], low), high) } }
+
+priv fn clamp_tile(mut t: Tile, low: f32, high: f32) {
+    clamp_channel(mut t.r, low, high)
+    clamp_channel(mut t.g, low, high)
+    clamp_channel(mut t.b, low, high)
+}
+
+priv fn run_primary(s: PrimaryStep, mut t: Tile) {
+    if s.bypass { return }
+    if s.style == .Linear {
+        if !s.inverse {
+            offset_scale_channel(mut t.r, s.add[0], s.exposure[0])
+            offset_scale_channel(mut t.g, s.add[1], s.exposure[1])
+            offset_scale_channel(mut t.b, s.add[2], s.exposure[2])
+            if !s.no_power { linear_contrast_tile(s, mut t) }
+            if s.saturates { saturate(mut t, s.saturation) }
+            clamp_tile(mut t, s.low, s.high)
+        } else {
+            clamp_tile(mut t, s.low, s.high)
+            if s.saturates { saturate(mut t, s.saturation) }
+            // OpenColorIO applies the contrast here even when it is 1, unless there is saturation.
+            if !s.no_power || !s.saturates { linear_contrast_tile(s, mut t) }
+            scale_offset_channel(mut t.r, s.exposure[0], s.add[0])
+            scale_offset_channel(mut t.g, s.exposure[1], s.add[1])
+            scale_offset_channel(mut t.b, s.exposure[2], s.add[2])
+        }
+        return
+    }
+    if !s.inverse {
+        add_contrast(mut t.r, s.add[0], s.contrast[0], s.pivot)
+        add_contrast(mut t.g, s.add[1], s.contrast[1], s.pivot)
+        add_contrast(mut t.b, s.add[2], s.contrast[2], s.pivot)
+        if !s.no_power { pivot_gamma_tile(s, mut t) }
+        if s.saturates { saturate(mut t, s.saturation) }
+        clamp_tile(mut t, s.low, s.high)
+    } else {
+        clamp_tile(mut t, s.low, s.high)
+        if s.saturates { saturate(mut t, s.saturation) }
+        if !s.no_power { pivot_gamma_tile(s, mut t) }
+        contrast_add(mut t.r, s.contrast[0], s.pivot, s.add[0])
+        contrast_add(mut t.g, s.contrast[1], s.pivot, s.add[1])
+        contrast_add(mut t.b, s.contrast[2], s.pivot, s.add[2])
+    }
+}
+
+priv fn linear_contrast_tile(s: PrimaryStep, mut t: Tile) {
+    linear_contrast(mut t.r, s.power[0], s.pivot)
+    linear_contrast(mut t.g, s.power[1], s.pivot)
+    linear_contrast(mut t.b, s.power[2], s.pivot)
+}
+
+priv fn pivot_gamma_tile(s: PrimaryStep, mut t: Tile) {
+    pivot_gamma(mut t.r, s.power[0], s.pivot_black, s.pivot_white)
+    pivot_gamma(mut t.g, s.power[1], s.pivot_black, s.pivot_white)
+    pivot_gamma(mut t.b, s.power[2], s.pivot_black, s.pivot_white)
+}

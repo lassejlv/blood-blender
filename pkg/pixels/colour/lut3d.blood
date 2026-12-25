@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND BSD-3-Clause
+// Three-dimensional tables: tetrahedral and trilinear interpolation, the exact inverse of the
+// tetrahedral one, and the table that stands in for that inverse.
+// Ported from OpenColorIO 2.5.0: src/OpenColorIO/ops/lut3d/Lut3DOpData.cpp, Lut3DOpCPU.cpp,
+// Lut3DOpCPU_AVX2.cpp. Copyright Contributors to the OpenColorIO Project.
+// The inversion follows "Numerical Linear Algebra and Optimization, vol. 1" by Gill, Murray and Wright.
+
+namespace pixels.colour
+
+const MAX_3D: u64 = 129
+
+pub struct Lut3d {
+    /// Entries along each side.
+    size: u64,
+    /// Red, green and blue of each entry; blue runs fastest.
+    values: Vec<f32>,
+    tetrahedral: bool,
+    inverse: bool,
+}
+
+pub fn Lut3d.new(size: u64, move values: Vec<f32>, tetrahedral: bool) -> Lut3d fails { Error } {
+    if size < 2 || size > MAX_3D || values.len() != size * size * size * 3 { fail .BadParameter("the size of a 3D table") }
+    Lut3d { size, values: move values, tetrahedral, inverse: false }
+}
+
+pub fn Lut3d.identity(size: u64) -> Lut3d fails { Error } {
+    if size < 2 || size > MAX_3D { fail .BadParameter("the size of a 3D table") }
+    let step = 1.0 / (size.to_f32() - 1.0)
+    let v: Vec<f32> = Vec.with_capacity(size * size * size * 3)
+    for r in 0..size {
+        for g in 0..size {
+            for b in 0..size {
+                v.push(r.to_f32() * step)
+                v.push(g.to_f32() * step)
+                v.push(b.to_f32() * step)
+            }
+        }
+    }
+    Lut3d.new(size, move v, false)?
+}
+
+pub fn Lut3d.turned(l: Lut3d) -> Lut3d {
+    let out = l.clone()
+    out.inverse = !l.inverse
+    out
+}
+
+pub fn Lut3d.is_inverse(a: Lut3d, b: Lut3d) -> bool {
+    a.inverse != b.inverse && a.size == b.size && same_values(a.values, b.values)
+}
+
+/// Kinds: 0 trilinear, 1 tetrahedral. Four values an entry, the last one unused.
+struct Lut3dStep { tetrahedral: bool, size: u64, table: Vec<f32> }
+
+priv fn lut3d_step(l: Lut3d) -> Lut3dStep {
+    let n = l.size * l.size * l.size
+    let table: Vec<f32> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        for c in 0u64..3 { table.push(sanitize(l.values[i * 3 + c])) }
+        table.push(0.0)
+    }
+    Lut3dStep { tetrahedral: l.tetrahedral, size: l.size, table: move table }
+}
+
+/// Where the four corners of the tetrahedron around each colour stand in the table, and their weights.
+struct Corners { a: [i32; 256], b: [i32; 256], c: [i32; 256], d: [i32; 256], wa: [f32; 256], wb: [f32; 256], wc: [f32; 256], wd: [f32; 256] }
+
+@inline(always)
+priv fn pick(m: bool, a: f32, b: f32) -> f32 { if m { a } else { b } }
+
+@inline(never)
+priv fn find_corners(t: Tile, size: u64, mut k: Corners) {
+    let top = (size - 1).to_f32()
+    let green = (size * 4).to_f32()
+    let red = (size * size * 4).to_f32()
+    for i in 0..TILE {
+        let r = min_ps(max_ps(t.r[i] * top, 0.0), top)
+        let g = min_ps(max_ps(t.g[i] * top, 0.0), top)
+        let b = min_ps(max_ps(t.b[i] * top, 0.0), top)
+        let r0 = r.floor()
+        let g0 = g.floor()
+        let b0 = b.floor()
+        let dr = r - r0
+        let dg = g - g0
+        let db = b - b0
+        let r1 = min_ps(top, r0 + 1.0) * red
+        let g1 = min_ps(top, g0 + 1.0) * green
+        let b1 = min_ps(top, b0 + 1.0) * 4.0
+        r0 = r0 * red
+        g0 = g0 * green
+        b0 = b0 * 4.0
+        let rg = dr > dg
+        let gb = dg > db
+        let br = db > dr
+        k.a[i] = (r0 + g0 + b0).to_i32()
+        k.b[i] = (pick(rg && !br, r1, r0) + pick(gb && !rg, g1, g0) + pick(br && !gb, b1, b0)).to_i32()
+        k.c[i] = (pick(br && !rg, r0, r1) + pick(rg && !gb, g0, g1) + pick(gb && !br, b0, b1)).to_i32()
+        k.d[i] = (r1 + g1 + b1).to_i32()
+        let low = min_ps(dr, dg)
+        let high = max_ps(dr, dg)
+        let x2 = min_ps(low, db)
+        let x0 = max_ps(high, db)
+        let x1 = min_ps(high, max_ps(low, db))
+        k.wa[i] = 1.0 - x0
+        k.wb[i] = x0 - x1
+        k.wc[i] = x1 - x2
+        k.wd[i] = x2
+    }
+}
+
+/// `single` leaves out the fused multiply-add, as OpenColorIO does for one pixel on its own.
+@inline(never)
+priv fn blend_corners(k: Corners, table: [f32], mut t: Tile, single: bool) {
+    for i in 0..TILE {
+        let a = std.simd.f32x4.load_slice(table, k.a[i].to_u64())
+        let b = std.simd.f32x4.load_slice(table, k.b[i].to_u64())
+        let c = std.simd.f32x4.load_slice(table, k.c[i].to_u64())
+        let d = std.simd.f32x4.load_slice(table, k.d[i].to_u64())
+        let wa = std.simd.f32x4.splat(k.wa[i])
+        let wb = std.simd.f32x4.splat(k.wb[i])
+        let wc = std.simd.f32x4.splat(k.wc[i])
+        let wd = std.simd.f32x4.splat(k.wd[i])
+        let v = if single {
+            ((a * wa + b * wb) + c * wc) + d * wd
+        } else {
+            std.simd.f32x4.fma(wd, d, std.simd.f32x4.fma(wc, c, std.simd.f32x4.fma(wb, b, a * wa)))
+        }
+        let o = std.simd.f32x4.to_array(v)
+        t.r[i] = o[0]
+        t.g[i] = o[1]
+        t.b[i] = o[2]
+    }
+}
+
+priv fn run_lut3d(s: Lut3dStep, mut t: Tile, single: bool) {
+    if !s.tetrahedral { trilinear(s, mut t); return }
+    let k = Corners { a: [0; 256], b: [0; 256], c: [0; 256], d: [0; 256], wa: [0.0; 256], wb: [0.0; 256], wc: [0.0; 256], wd: [0.0; 256] }
+    find_corners(t, s.size, mut k)
+    blend_corners(k, s.table, mut t, single)
+}
+
+@inline(never)
+priv fn trilinear(s: Lut3dStep, mut t: Tile) {
+    let top = (s.size - 1).to_f32()
+    let table: [f32] = s.table
+    let one = std.simd.f32x4.splat(1.0)
+    for i in 0..TILE {
+        let r = min_ps(max_ps(t.r[i] * top, 0.0), top)
+        let g = min_ps(max_ps(t.g[i] * top, 0.0), top)
+        let b = min_ps(max_ps(t.b[i] * top, 0.0), top)
+        let r0 = r.to_i32().to_u64()
+        let g0 = g.to_i32().to_u64()
+        let b0 = b.to_i32().to_u64()
+        let r1 = if r0 < s.size - 1 { r0 + 1 } else { r0 }
+        let g1 = if g0 < s.size - 1 { g0 + 1 } else { g0 }
+        let b1 = if b0 < s.size - 1 { b0 + 1 } else { b0 }
+        let wr = std.simd.f32x4.splat(r - r0.to_f32())
+        let wg = std.simd.f32x4.splat(g - g0.to_f32())
+        let wb = std.simd.f32x4.splat(b - b0.to_f32())
+        let low = square(table, s.size, r0, g0, g1, b0, b1, wg, wb)
+        let high = square(table, s.size, r1, g0, g1, b0, b1, wg, wb)
+        let o = std.simd.f32x4.to_array(low * (one - wr) + high * wr)
+        t.r[i] = o[0]
+        t.g[i] = o[1]
+        t.b[i] = o[2]
+    }
+}
+
+/// Interpolates between four entries of one red slice.
+@inline(always)
+priv fn square(table: [f32], n: u64, r: u64, g0: u64, g1: u64, b0: u64, b1: u64, wg: simd<f32, 4>, wb: simd<f32, 4>) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0)
+    let x = (r * n + g0) * n
+    let y = (r * n + g1) * n
+    let p = std.simd.f32x4.load_slice(table, (x + b0) * 4) * (one - wb) + std.simd.f32x4.load_slice(table, (x + b1) * 4) * wb
+    let q = std.simd.f32x4.load_slice(table, (y + b0) * 4) * (one - wb) + std.simd.f32x4.load_slice(table, (y + b1) * 4) * wb
+    p * (one - wg) + q * wg
+}
