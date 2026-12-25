@@ -222,7 +222,7 @@ tracks("refine_markers", *[{"clip": {"file": SHOT, "tracks": {"T": {"markers": M
                            for b in (False, True) for p in ({}, {"motion_model": "Affine"}, {"pattern_match": "PREV_FRAME"}, {"use_red_channel": False}, {"use_normalization": True, "use_brute": False})], tolerance=(1e-5, 1e-5))
 
 
-def shot(noise=0.0, count=14, frames=12, tripod=False, gaps=False, focal=180.0, bend=None, aspect=1.0, ob=None, keys=(1, 12), flat=False, **settings):
+def shot(noise=0.0, count=14, frames=12, tripod=False, gaps=False, focal=180.0, bend=None, aspect=1.0, ob=None, keys=(1, 12), flat=False, turn=1.0, **settings):
     """Tracks of points in space, seen by a camera that moves past them."""
     rng = random.Random(5)
     points = [(rng.uniform(-2.2, 2.2), rng.uniform(-1.6, 1.6), 6.0 if flat else rng.uniform(5, 9)) for _ in range(count)]
@@ -232,7 +232,7 @@ def shot(noise=0.0, count=14, frames=12, tripod=False, gaps=False, focal=180.0, 
         for k in range(frames):
             if gaps and (i % 4 == 1 and k > 8 or i % 5 == 2 and k < 3):
                 continue
-            a, b, r = 0.012 * k, 0.004 * k, 0.01 * k
+            a, b, r = 0.012 * k * turn, 0.004 * k * turn, 0.01 * k * turn
             px, py, pz = (x, y, z) if tripod else (x - 0.09 * k, y + 0.03 * k, z - 0.05 * k)
             px, pz = px * math.cos(a) - pz * math.sin(a), px * math.sin(a) + pz * math.cos(a)
             py, pz = py * math.cos(b) - pz * math.sin(b), py * math.sin(b) + pz * math.cos(b)
@@ -246,13 +246,16 @@ def shot(noise=0.0, count=14, frames=12, tripod=False, gaps=False, focal=180.0, 
     return {"file": SHOT, "tracks": tracks, "camera": {"focal_length_pixels": focal, "pixel_aspect": aspect}, "settings": settings, "object": {"keyframe_a": keys[0], "keyframe_b": keys[1]}}
 
 
+# With a camera that hardly turns, the middle of the lens and the way the camera moves make up for each other, and the
+# answer has no stable value: for shot(0.001) Blender's own points move by up to 3.3e-3 when the markers move by 1e-7 of
+# the picture, more than the 2.4e-3 that the port is from it. So these cameras turn four times as much. They were picked
+# by Blender alone, of 32 shots: there its answer moves by less than 6e-4.
 # libmv stops when a step makes the error better by less than a millionth, so what it finds is as far from the best
-# solution as that allows: hardly with exact tracks, and more the worse the tracks fit. The middle of the lens is
-# checked with exact tracks, because with others it can be almost anywhere.
+# solution as that allows: hardly with exact tracks, and more the worse the tracks fit.
 REFINE = {"refine_intrinsics_focal_length": True}
 tracks("solve_camera", {"clip": shot()}, {"clip": shot(gaps=True)}, {"clip": shot(aspect=1.5)}, {"clip": shot(count=7)}, {"clip": shot(tripod=True, use_tripod_solver=True)}, {"clip": shot(keys=(2, 9))}, tolerance=(1e-5, 1e-5))
 SOLVES = [{"clip": shot(0.05)}, {"clip": shot(0.05, gaps=True, count=24)}, {"clip": shot(0.05, tripod=True, use_tripod_solver=True)}, {"clip": shot(0.02, bend=(-0.05, 0.0), focal=180, **REFINE)}, {"clip": shot(0.05, use_keyframe_selection=True)},
-          {"clip": shot(use_keyframe_selection=True)}, {"clip": shot(0.05, **REFINE, refine_intrinsics_radial_distortion=True)}, {"clip": shot(**REFINE, refine_intrinsics_principal_point=True)}, {"clip": shot(0.05, **REFINE, refine_intrinsics_radial_distortion=True, refine_intrinsics_tangential_distortion=True)}]
+          {"clip": shot(use_keyframe_selection=True)}, {"clip": shot(0.05, **REFINE, refine_intrinsics_radial_distortion=True)}, {"clip": shot(**REFINE, refine_intrinsics_principal_point=True)}, *[{"clip": shot(n, count=k, focal=100.0, turn=4, **REFINE, refine_intrinsics_principal_point=True)} for n in (0.001, 0.02) for k in (14, 24)], {"clip": shot(0.05, **REFINE, refine_intrinsics_radial_distortion=True, refine_intrinsics_tangential_distortion=True)}]
 for model in ("DIVISION", "NUKE", "BROWN"):
     for more in ({}, {**REFINE, "refine_intrinsics_radial_distortion": True}):
         c = shot(0.03, bend=(0.06, 0.01), **more)
