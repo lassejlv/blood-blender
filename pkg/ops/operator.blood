@@ -18,6 +18,8 @@ pub struct Context {
     animation_clipboard: AnimationClipboard = AnimationClipboard {},
     node_clipboard: NodeClipboard = NodeClipboard {},
     priv repeat_index: Option<i32> = .None,
+    /// Whether an operator got past its properties, so that it may have changed something.
+    priv started: bool = false,
     /// What operators want to tell whoever ran them.
     reports: Vec<Report> = [],
     files: Files = Files {},
@@ -172,19 +174,20 @@ impl std.Show for Error {
 ///         fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } { .. }
 ///     }
 pub trait Operator {
-    fn rigid_evaluator() -> Option<core.RigidEvaluator> from {} { .None }
-    /// How curves, surfaces, texts and metaballs become geometry. One operator in the program has it.
-    fn shape_evaluator() -> Option<core.ShapeEvaluator> from {} { .None }
-    /// How shape keys move the vertices of a mesh. One operator in the program has it.
-    fn key_evaluator() -> Option<core.KeyEvaluator> from {} { .None }
-    /// How constraints read attributes of geometry. One operator in the program has it.
-    fn attribute_sampler() -> Option<core.AttributeSampler> from {} { .None }
     /// Why it cannot run now, or `None` when it can.
     fn op_poll(_c: Context) -> Option<str> from {} { .None }
-    /// Files it needs the contents of.
+    /// Files it needs the contents of, for `@ops.Op(.., reads_files: true)`. Without that they are read when
+    /// it asks for them, and it starts over.
     fn op_reads(_p: Self) -> Vec<str> from {} { [] }
     /// Changes the document. On a failure or `.Cancelled` everything it changed is taken back.
     fn op_exec(mut c: Context, p: Self) -> Status fails { Error }
+}
+
+/// What an operator marked `@ops.Op(.., extends: true)` adds to the program besides itself, such as how
+/// rigid bodies are simulated. Not part of `Operator`, whose every method is compiled for each of
+/// more than a thousand operators.
+pub trait Extends {
+    fn extend(mut t: core.Types)
 }
 
 /// The refusal of an operator that works on the active object when there is none.
@@ -194,10 +197,7 @@ pub fn needs_active(c: Context) -> Option<str> {
 
 /// An operator as the registry knows it, its type forgotten.
 pub struct OpType {
-    rigid_body: Option<core.RigidEvaluator> = .None,
-    shapes: Option<core.ShapeEvaluator> = .None,
-    keys: Option<core.KeyEvaluator> = .None,
-    attributes: Option<core.AttributeSampler> = .None,
+    extend: Option<fn(mut core.Types)> = .None,
     /// Blender's id: `mesh.primitive_cube_add`.
     id: str,
     name: str,
@@ -218,19 +218,23 @@ pub struct OpAttrs {
     pub name: str = "",
     /// Set when the operator must not make an undo step.
     pub no_undo: bool = false,
+    /// Set when `op_reads` names files.
+    pub reads_files: bool = false,
+    /// Set when it implements `ops.Extends`.
+    pub extends: bool = false,
 }
 
 /// Turns a struct of properties that implements `ops.Operator` into an operator: it adds
 /// `T.op_type()`, which describes it and runs it from plain values. `tools/wire` finds every
 /// struct with this derive and puts it in the registry.
 @deriver(ops.derive_op, attrs: ops.OpAttrs,
-    outputs: ["fn {T}.op_run", "fn {T}.op_can", "fn {T}.op_files", "fn {T}.op_type"],
-    uses: [ops.Context, ops.Error, ops.Status, ops.OpType, ops.run_typed, ops.poll_typed, ops.reads_typed, ops.op_type_of,
-        core.Value, core.RnaError, std.Option, std.Result, std.Vec])
+    outputs: ["fn {T}.op_type"],
+    uses: [ops.OpType, ops.run_typed, ops.poll_typed, ops.reads_typed, ops.extend_typed, ops.op_type_of, ops.reading, ops.extending, core.Rna])
 pub trait Op {}
 
 pub fn run_typed<T: Operator + core.Rna>(mut c: Context, move args: core.Value) -> Result<Status, Error> {
     let p: T = core.from_value(args) catch { core.RnaError { at, problem, expected } => return .Err(.Property { id: "", error: core.RnaError { at, problem, expected } }) }
+    c.started = true
     try Operator.op_exec<T>(mut c, p)
 }
 
@@ -244,12 +248,17 @@ pub fn reads_typed<T: Operator + core.Rna>(args: core.Value) -> Result<Vec<str>,
     }
 }
 
-pub fn op_type_of<T: core.Rna + Operator>(
-    id: str, name: str, description: str, undo: bool, poll: fn(Context) -> Option<str>,
-    reads: fn(core.Value) -> Result<Vec<str>, core.RnaError>, run: fn(mut Context, move core.Value) -> Result<Status, Error>,
-) -> OpType {
-    OpType { id: id.clone(), name: name.clone(), description: description.trim(), props: core.props_of<T>(), undo, poll, reads, run, rigid_body: Operator.rigid_evaluator<T>(), shapes: Operator.shape_evaluator<T>(), attributes: Operator.attribute_sampler<T>(), keys: Operator.key_evaluator<T>() }
+pub fn extend_typed<T: Extends>(mut t: core.Types) { Extends.extend<T>(mut t) }
+
+priv fn reads_nothing(_args: core.Value) -> Result<Vec<str>, core.RnaError> { .Ok([]) }
+
+pub fn op_type_of(id: str, name: str, description: str, undo: bool, move holds: core.PropType, poll: fn(Context) -> Option<str>, run: fn(mut Context, move core.Value) -> Result<Status, Error>) -> OpType {
+    OpType { id: id.clone(), name: name.clone(), description: description.trim(), props: core.props_in(move holds), undo, poll, reads: reads_nothing, run }
 }
+
+pub fn reading(move o: OpType, reads: fn(core.Value) -> Result<Vec<str>, core.RnaError>) -> OpType { OpType { reads, ..o } }
+
+pub fn extending(move o: OpType, extend: fn(mut core.Types)) -> OpType { OpType { extend: .Some(extend), ..o } }
 
 @budget(max_steps: 4000000)
 pub fn derive_op(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
@@ -258,32 +267,21 @@ pub fn derive_op(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
     let (id, name) = core.plan_id(attrs, "@ops.Op(id: \"mesh.something\", name: \"Something\")")?
     let b = std.meta.builder(s)
     let t = std.meta.named_ty(mut b, s.target)
-    let context = core.plan_ty(mut b, s, "ops.Context", [])?
-    let value = core.plan_ty(mut b, s, "core.Value", [])?
-    let error = core.plan_ty(mut b, s, "ops.Error", [])?
-    let rna_error = core.plan_ty(mut b, s, "core.RnaError", [])?
-    let status = core.plan_ty(mut b, s, "ops.Status", [])?
-    let text = std.meta.push_ty(mut b, std.meta.TyNode.Str)
-    let texts = core.plan_ty(mut b, s, "std.Vec", [text])?
-    let maybe_text = core.plan_ty(mut b, s, "std.Option", [text])?
-    let ran = core.plan_ty(mut b, s, "std.Result", [status, error])?
-    let read = core.plan_ty(mut b, s, "std.Result", [texts, rna_error])?
     let op_type = core.plan_ty(mut b, s, "ops.OpType", [])?
-    let (run, poll) = (std.meta.declared_use(s, "ops.run_typed")?, std.meta.declared_use(s, "ops.poll_typed")?)
-    let (reads, make) = (std.meta.declared_use(s, "ops.reads_typed")?, std.meta.declared_use(s, "ops.op_type_of")?)
-    let (p0, p1) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
-    let run_body = quote { $run::<$t>(mut $p0, move $p1) }
-    let poll_body = quote { $poll::<$t>($p0) }
-    let reads_body = quote { $reads::<$t>($p0) }
+    let rna = std.meta.declared_use(s, "core.Rna")?
+    let (run, poll) = (core.plan_made_for(mut b, std.meta.declared_use(s, "ops.run_typed")?, t), core.plan_made_for(mut b, std.meta.declared_use(s, "ops.poll_typed")?, t))
+    let make = std.meta.declared_use(s, "ops.op_type_of")?
     let undo = std.meta.bool_lit(mut b, !std.meta.attr_bool(attrs, "no_undo")?)
-    let (f0, f1, f2) = (core.plan_emitted(mut b, 0), core.plan_emitted(mut b, 1), core.plan_emitted(mut b, 2))
-    let make_body = quote { $make::<$t>($id, $name, $(info.doc), $undo, $f1, $f2, $f0) }
-    std.meta.items(b, [
-        core.plan_fn("${info.name}.op_run", [core.plan_param("c", context, .Inout), core.plan_param("args", value, .Move)], ran, run_body),
-        core.plan_fn("${info.name}.op_can", [core.plan_param("c", context, .Read)], maybe_text, poll_body),
-        core.plan_fn("${info.name}.op_files", [core.plan_param("args", value, .Read)], read, reads_body),
-        core.plan_fn("${info.name}.op_type", [], op_type, make_body),
-    ])
+    let body = quote { $make($id, $name, $(info.doc), $undo, $rna.rna_type::<$t>(), $poll, $run) }
+    if std.meta.attr_bool(attrs, "reads_files")? {
+        let (reading, reads) = (std.meta.declared_use(s, "ops.reading")?, core.plan_made_for(mut b, std.meta.declared_use(s, "ops.reads_typed")?, t))
+        body = quote { $reading($body, $reads) }
+    }
+    if std.meta.attr_bool(attrs, "extends")? {
+        let (extending, extend) = (std.meta.declared_use(s, "ops.extending")?, core.plan_made_for(mut b, std.meta.declared_use(s, "ops.extend_typed")?, t))
+        body = quote { $extending($body, $extend) }
+    }
+    std.meta.items(b, [core.plan_fn("${info.name}.op_type", [], op_type, body)])
 }
 
 /// The names of what is in a folder, given with a `/` at its end. Like `file`, it is looked up now when it was not
