@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Cuts polygons with holes into triangles by clipping ears, the best one first. The result closes even
+//! when the polygons overlap a little.
+//! Ported from the Manifold library v3.5.2, `src/polygon.cpp`, `src/polygon_internal.h` and
+//! `src/tree2d.cpp` (Copyright 2021 The Manifold Authors, Apache License 2.0, see the notice in
+//! `base.blood`).
+namespace exact.manifold
+
+/// `PolyVert`: a corner of a contour and the number it has outside.
+@derive(Copy)
+pub struct Corner { pos: V2, idx: i32 }
+
+/// A halfedge of the triangulation, between corner numbers. The contours come first, turned round.
+@derive(Copy)
+pub struct TriHalf { start: i32, end: i32, pair: i32 }
+
+@derive(Copy)
+priv struct Rect { min: V2, max: V2 }
+
+priv fn Rect.empty() -> Rect {
+    Rect {
+        min: V2 { x: std.f64.INFINITY, y: std.f64.INFINITY },
+        max: V2 { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY },
+    }
+}
+@inline
+priv fn Rect.with(r: Rect, p: V2) -> Rect {
+    Rect { min: V2 { x: fmin(r.min.x, p.x), y: fmin(r.min.y, p.y) }, max: V2 { x: fmax(r.max.x, p.x), y: fmax(r.max.y, p.y) } }
+}
+@inline
+priv fn Rect.contains(r: Rect, p: V2) -> bool { p.x >= r.min.x && p.y >= r.min.y && r.max.x >= p.x && r.max.y >= p.y }
+
+/// A corner in the ring that is left to cut. Rings get smaller as ears are clipped; a clipped corner
+/// still points at its neighbours, but they no longer point at it.
+@derive(Copy)
+priv struct Ear {
+    idx: i32,
+    left: i32,
+    right: i32,
+    /// Which entry of the queue is its own, 0 for none.
+    queued: u32,
+    cost: f64,
+    pos: V2,
+    right_dir: V2,
+}
+
+/// The ears to clip, cheapest first and then in the order they came. The library has a tree for this
+/// that it takes changed ears out of; here an entry that is out of date is skipped when it comes up.
+@derive(Copy)
+priv struct Queued { cost: f64, number: u32, ear: i32 }
+
+@inline
+priv fn Queued.before(a: Queued, b: Queued) -> bool { a.cost < b.cost || (a.cost == b.cost && a.number < b.number) }
+
+@derive(Copy)
+priv struct Hole { start: i32, x: f64, box: Rect }
+
+/// Everything a triangulation needs, kept from one face to the next so that the memory is reused.
+pub struct Triangulator {
+    /// The result, the contours first.
+    half: Vec<TriHalf> = [],
+    contour_end: u64 = 0,
+    epsilon: f64 = -1.0,
+    ears: Vec<Ear> = [],
+    holes: Vec<Hole> = [],
+    outers: Vec<i32> = [],
+    simples: Vec<i32> = [],
+    ring: Vec<i32> = [],
+    queue: Vec<Queued> = [],
+    queue_number: u32 = 0,
+    points: Vec<Corner> = [],
+    todo: Vec<i32> = [],
+    keys: Vec<u64> = [],
+    tops: Vec<i32> = [],
+    below: Vec<i32> = [],
+}
+
+/// `TriangulateIdxHalfedges`: contour `i` has the corners `starts[i]..starts[i + 1]`. The outside runs
+/// counter-clockwise and holes clockwise. The answer is in `half`.
+pub fn Triangulator.run(mut t: Triangulator, corners: [Corner], starts: [u64], epsilon: f64) {
+    t.epsilon = epsilon
+    t.half.clear()
+    t.ears.clear()
+    t.holes.clear()
+    t.outers.clear()
+    t.simples.clear()
+    t.begin(corners, starts)
+    let given = t.ears.len()
+    for v in 0..given { t.clip_if_degenerate(v.to_i32()) }
+    for i in 0..starts.len() - 1 { if starts[i] < starts[i + 1] { t.find_start(starts[i].to_i32()) } }
+    // The library's set of holes is sorted by falling x, equal ones as they came.
+    t.holes.sort_by { a, b => right_first(a, b) }
+    for i in 0..t.holes.len() { t.cut_keyhole(t.holes[i]) }
+    for i in 0..t.simples.len() { t.triangulate_ring(t.simples[i]) }
+}
+
+priv fn right_first(a: Hole, b: Hole) -> std.Ordering {
+    if a.x > b.x { .Less } else if a.x < b.x { .Greater } else { .Equal }
+}
+
+@inline(always)
+priv fn Triangulator.at(t: Triangulator, v: i32) -> view Ear { t.ears[v.to_u64()] }
+@inline(always)
+priv fn Triangulator.pos(t: Triangulator, v: i32) -> V2 { t.ears[v.to_u64()].pos }
+@inline(always)
+priv fn Triangulator.left(t: Triangulator, v: i32) -> i32 { t.ears[v.to_u64()].left }
+@inline(always)
+priv fn Triangulator.right(t: Triangulator, v: i32) -> i32 { t.ears[v.to_u64()].right }
+@inline(always)
+priv fn Triangulator.is_clipped(t: Triangulator, v: i32) -> bool { t.left(t.right(v)) != v }
+
+priv fn Triangulator.link(mut t: Triangulator, left: i32, right: i32) {
+    let n = t.pos(right).sub(t.pos(left)).normalize()
+    t.ears[left.to_u64()].right = right
+    t.ears[right.to_u64()].left = left
+    t.ears[left.to_u64()].right_dir = if std.f64.is_finite(n.x) { n } else { V2 { x: 0.0, y: 0.0 } }
+}
+
+priv const NO_KEY: u64 = std.u64.MAX
+
+/// `Initialize` and `AddContours`
+priv fn Triangulator.begin(mut t: Triangulator, corners: [Corner], starts: [u64]) {
+    let most = 4 * corners.len() + 8 * starts.len()
+    let size: u64 = 64
+    while size < 2 * most { size *= 2 }
+    t.keys.clear()
+    t.tops.clear()
+    t.below.clear()
+    for _ in 0..size { t.keys.push(NO_KEY) }
+    for _ in 0..size { t.tops.push(-1) }
+
+    let box = Rect.empty()
+    for c in corners {
+        box = box.with(c.pos)
+        t.ears.push(Ear { idx: c.idx, left: 0, right: 0, queued: 0, cost: 0.0, pos: c.pos, right_dir: V2 { x: 0.0, y: 0.0 } })
+    }
+    for i in 0..starts.len() - 1 {
+        let from = starts[i]
+        let to = starts[i + 1]
+        for v in from..to {
+            let after = if v + 1 < to { v + 1 } else { from }
+            t.link(v.to_i32(), after.to_i32())
+            t.add_half(corners[after].idx, corners[v].idx)
+        }
+    }
+    t.contour_end = t.half.len()
+    if t.epsilon < 0.0 {
+        let x = fmax(std.f64.abs(box.min.x), std.f64.abs(box.max.x))
+        let y = fmax(std.f64.abs(box.min.y), std.f64.abs(box.max.y))
+        t.epsilon = fmax(x, y) * PRECISION
+    }
+}
+
+@overflow(wrap)
+priv fn Triangulator.slot_of(t: Triangulator, key: u64) -> u64 {
+    let mask = t.keys.len() - 1
+    let i = (key * 0x9E37_79B9_7F4A_7C15) >> 20 & mask
+    while t.keys[i] != key && t.keys[i] != NO_KEY { i = (i + 1) & mask }
+    i
+}
+
+/// Adds a halfedge and pairs it with the last one that runs the other way and has no partner yet.
+priv fn Triangulator.add_half(mut t: Triangulator, start: i32, end: i32) {
+    let h = t.half.len().to_i32()
+    let back = t.slot_of(end.to_u32().to_u64() << 32 | start.to_u32().to_u64())
+    let pair = t.tops[back]
+    if pair >= 0 {
+        t.half[pair.to_u64()].pair = h
+        t.tops[back] = t.below[pair.to_u64()]
+        t.below.push(-1)
+    } else {
+        let key = start.to_u32().to_u64() << 32 | end.to_u32().to_u64()
+        let i = t.slot_of(key)
+        t.keys[i] = key
+        t.below.push(t.tops[i])
+        t.tops[i] = h
+    }
+    t.half.push(TriHalf { start, end, pair })
+}
+
+/// Whether the edge to the right is so short that it does not count.
+@inline
+priv fn Triangulator.is_short(t: Triangulator, v: i32) -> bool {
+    let edge = t.pos(t.right(v)).sub(t.pos(v))
+    edge.dot(edge) * 4.0 < t.epsilon * t.epsilon
+}
+@inline
+priv fn Triangulator.is_convex(t: Triangulator, v: i32, epsilon: f64) -> bool {
+    ccw(t.pos(t.left(v)), t.pos(v), t.pos(t.right(v)), epsilon) >= 0
+}
+/// Unlike `!is_convex`, this follows the outline until the answer is certain.
+priv fn Triangulator.is_reflex(t: Triangulator, v: i32) -> bool {
+    let l = t.left(v)
+    !t.inside_edge(l, t.right(l), true)
+}
+
+/// `InsideEdge`: whether `v` lies inside of the edge from `tail` to its right. While the answer is
+/// within epsilon it goes on along both outlines, for `v` to the left when `to_left` is set.
+priv fn Triangulator.inside_edge(t: Triangulator, v: i32, tail: i32, to_left: bool) -> bool {
+    let p2 = t.epsilon * t.epsilon
+    let next_l = t.right(t.left(v))
+    let next_r = t.right(tail)
+    let center = tail
+    let last = center
+    let stop = if to_left { t.right(v) } else { t.left(v) }
+    let steps: u64 = 0
+    while next_l != next_r && tail != next_r && next_l != stop {
+        steps += 1
+        if steps > 4 * t.ears.len() { break }
+        let edge_l = t.pos(next_l).sub(t.pos(center))
+        let l2 = edge_l.dot(edge_l)
+        if l2 <= p2 {
+            next_l = if to_left { t.left(next_l) } else { t.right(next_l) }
+            continue
+        }
+        let edge_r = t.pos(next_r).sub(t.pos(center))
+        let r2 = edge_r.dot(edge_r)
+        if r2 <= p2 {
+            next_r = t.right(next_r)
+            continue
+        }
+        let across = t.pos(next_r).sub(t.pos(next_l))
+        if across.dot(across) <= p2 {
+            last = center
+            center = next_l
+            next_l = if to_left { t.left(next_l) } else { t.right(next_l) }
+            if next_l == next_r { break }
+            next_r = t.right(next_r)
+            continue
+        }
+        let convexity = ccw(t.pos(next_l), t.pos(center), t.pos(next_r), t.epsilon)
+        if center != last {
+            convexity += ccw(t.pos(last), t.pos(center), t.pos(next_l), t.epsilon)
+                + ccw(t.pos(next_r), t.pos(center), t.pos(last), t.epsilon)
+        }
+        if convexity != 0 { return convexity > 0 }
+        if l2 < r2 {
+            center = next_l
+            next_l = if to_left { t.left(next_l) } else { t.right(next_l) }
+        } else {
+            center = next_r
+            next_r = t.right(next_r)
+        }
+        last = center
+    }
+    true
+}
+
+/// `Loop`: puts the corners of the ring of `first` that are not clipped in `ring`. Gives one of them,
+/// or -1 when the ring has shrunk to two.
+priv fn Triangulator.walk(mut t: Triangulator, start: i32) -> i32 {
+    t.ring.clear()
+    let first = start
+    let v = first
+    let steps: u64 = 0
+    while true {
+        let visit = true
+        if t.is_clipped(v) {
+            first = t.left(t.right(v))
+            visit = !t.is_clipped(first)
+            if visit { v = first }
+        }
+        if visit {
+            if t.right(v) == t.left(v) { return -1 }
+            t.ring.push(v)
+        }
+        v = t.right(v)
+        steps += 1
+        if v == first { return v }
+        if steps > 2 * t.ears.len() { return -1 }
+    }
+    -1
+}
+
+priv fn Triangulator.clip_ear(mut t: Triangulator, v: i32) {
+    let l = t.left(v)
+    let r = t.right(v)
+    t.link(l, r)
+    let a = t.at(l).idx
+    let b = t.at(v).idx
+    let c = t.at(r).idx
+    // Doubled corners can give a triangle that is only an edge.
+    if a != b && b != c && c != a {
+        t.add_half(a, b)
+        t.add_half(b, c)
+        t.add_half(c, a)
+    }
+}
+
+/// `ClipIfDegenerate`, for its neighbours as well when it clips one.
+priv fn Triangulator.clip_if_degenerate(mut t: Triangulator, first: i32) {
+    t.todo.clear()
+    t.todo.push(first)
+    while t.todo.try_pop() is .Some(v) {
+        let l = t.left(v)
+        let r = t.right(v)
+        if t.is_clipped(v) || l == r { continue }
+        let p = t.pos(v)
+        if t.is_short(v) || (ccw(t.pos(l), p, t.pos(r), t.epsilon) == 0 && t.pos(l).sub(p).dot(t.pos(r).sub(p)) > 0.0) {
+            t.clip_ear(v)
+            t.todo.push(r)
+            t.todo.push(l)
+        }
+    }
+}
+
+/// `FindStart`: finds the rightmost corner of a contour and whether it is a hole.
+priv fn Triangulator.find_start(mut t: Triangulator, first: i32) {
+    if t.walk(first) == -1 { return }
+    let origin = t.pos(first)
+    let start = first
+    let max_x = std.f64.NEG_INFINITY
+    let box = Rect.empty()
+    let area: f64 = 0.0
+    let rest: f64 = 0.0
+    for v in t.ring {
+        let p = t.pos(v)
+        box = box.with(p)
+        let area1 = p.sub(origin).det(t.pos(t.right(v)).sub(origin))
+        let sum = area + area1
+        rest += (area - sum) + area1
+        area = sum
+        if p.x > max_x && t.is_reflex(v) {
+            max_x = p.x
+            start = v
+        }
+    }
+    area += rest
+    let least = t.epsilon * std_max(box.max.x - box.min.x, box.max.y - box.min.y)
+    if std.f64.is_finite(max_x) && area < -least {
+        t.holes.push(Hole { start, x: t.pos(start).x, box })
+    } else {
+        t.simples.push(start)
+        if area > least { t.outers.push(start) }
+    }
+}
+
+/// `InterpY2X`: where the edge right of `v` crosses the height of `start` from below, not a number when
+/// it does not. `on_top` says which end may lie within epsilon of that height.
+priv fn Triangulator.cross_x(t: Triangulator, v: i32, start: V2, on_top: i32) -> f64 {
+    let p = t.pos(v)
+    let r = t.pos(t.right(v))
+    if std.f64.abs(p.y - start.y) <= t.epsilon {
+        return if r.y <= start.y + t.epsilon || on_top == 1 { std.f64.NAN } else { p.x }
+    }
+    if p.y < start.y - t.epsilon {
+        if r.y > start.y + t.epsilon { return p.x + (start.y - p.y) * (r.x - p.x) / (r.y - p.y) }
+        return if r.y < start.y - t.epsilon || on_top == -1 { std.f64.NAN } else { r.x }
+    }
+    std.f64.NAN
+}
+
+/// `CutKeyhole`: joins a hole to the contour around it with an edge each way.
+priv fn Triangulator.cut_keyhole(mut t: Triangulator, hole: Hole) {
+    let start = hole.start
+    let p = t.pos(start)
+    let on_top: i32 = if p.y >= hole.box.max.y - t.epsilon { 1 } else if p.y <= hole.box.min.y + t.epsilon { -1 } else { 0 }
+    let best: i32 = -1
+    for i in 0..t.outers.len() {
+        let _ = t.walk(t.outers[i])
+        for edge in t.ring {
+            let x = t.cross_x(edge, p, on_top)
+            if std.f64.is_finite(x) && t.inside_edge(start, edge, true)
+                && (best == -1 || t.is_nearer(edge, best, V2 { x, y: p.y })) { best = edge }
+        }
+    }
+    if best == -1 {
+        t.simples.push(start)
+        return
+    }
+    let bridge = t.closer_bridge(start, best)
+    t.join_rings(start, bridge)
+}
+
+priv fn Triangulator.is_nearer(t: Triangulator, edge: i32, best: i32, at: V2) -> bool {
+    if ccw(at, t.pos(best), t.pos(t.right(best)), t.epsilon) == 1 { return true }
+    if t.pos(best).y < t.pos(edge).y { t.inside_edge(edge, best, false) } else { !t.inside_edge(best, edge, false) }
+}
+
+/// `FindCloserBridge`: an end of `edge`, or a corner in the way of it.
+priv fn Triangulator.closer_bridge(mut t: Triangulator, start: i32, edge: i32) -> i32 {
+    let p = t.pos(start)
+    let e = t.pos(edge)
+    let r = t.pos(t.right(edge))
+    let best = if e.x < p.x { t.right(edge) }
+        else if r.x < p.x { edge }
+        else if r.y - p.y > p.y - e.y { edge }
+        else { t.right(edge) }
+    if std.f64.abs(t.pos(best).y - p.y) <= t.epsilon { return best }
+    let above = if t.pos(best).y > p.y { 1.0f64 } else { -1.0 }
+    for i in 0..t.outers.len() {
+        let _ = t.walk(t.outers[i])
+        for v in t.ring {
+            let q = t.pos(v)
+            let b = t.pos(best)
+            let inside = above * ccw(p, q, b, t.epsilon).to_f64()
+            if q.x > p.x - t.epsilon && q.y * above > p.y * above - t.epsilon
+                && (inside > 0.0 || (inside == 0.0 && q.x < b.x && q.y * above < b.y * above))
+                && t.inside_edge(v, edge, true) && t.is_reflex(v) { best = v }
+        }
+    }
+    best
+}
+
+/// `JoinPolygons`
+priv fn Triangulator.join_rings(mut t: Triangulator, start: i32, bridge: i32) {
+    let new_start = t.ears.len().to_i32()
+    let new_bridge = new_start + 1
+    t.ears.push(t.ears[start.to_u64()])
+    t.ears.push(t.ears[bridge.to_u64()])
+    let after = t.right(start)
+    let before = t.left(bridge)
+    t.ears[after.to_u64()].left = new_start
+    t.ears[before.to_u64()].right = new_bridge
+    t.link(start, bridge)
+    t.link(new_bridge, new_start)
+    t.clip_if_degenerate(start)
+    t.clip_if_degenerate(new_start)
+    t.clip_if_degenerate(bridge)
+    t.clip_if_degenerate(new_bridge)
+}
+
+/// How far `other` is outside of the side of the ear at `v` in direction `unit`. A corner on the line
+/// counts by where its edges go.
+@inline
+priv fn Triangulator.signed_dist(t: Triangulator, v: i32, other: i32, unit: V2) -> f64 {
+    let p = t.pos(v)
+    let d = unit.det(t.pos(other).sub(p))
+    if std.f64.abs(d) < t.epsilon {
+        let r = unit.det(t.pos(t.right(other)).sub(p))
+        if std.f64.abs(r) > t.epsilon { return r }
+        let l = unit.det(t.pos(t.left(other)).sub(p))
+        if std.f64.abs(l) > t.epsilon { return l }
+    }
+    d
+}
+
+/// What the ear at `v` looks like when its cost is measured.
+@derive(Copy)
+priv struct Probe { v: i32, idx: i32, left_idx: i32, right_idx: i32, open_side: V2, center: V2, scale: f64, box: Rect }
+
+/// The cost of clipping `v` with regard to one other corner.
+priv fn Triangulator.cost_of(t: Triangulator, p: Probe, other: Corner, worst: f64) -> f64 {
+    let v = other.idx
+    let idx = t.at(v).idx
+    if t.is_clipped(v) || idx == p.idx || idx == p.left_idx || idx == p.right_idx { return worst }
+    let cost = std_min(t.signed_dist(p.v, v, t.at(p.v).right_dir), t.signed_dist(p.v, v, t.at(t.left(p.v)).right_dir))
+    cost = std_min(cost, p.open_side.det(other.pos.sub(t.pos(t.right(p.v)))))
+    if cost < -t.epsilon {
+        let d = other.pos.sub(p.center)
+        cost = -t.epsilon - p.scale * d.dot(d)
+    }
+    if cost > worst { cost } else { worst }
+}
+
+/// `EarCost`: above epsilon another corner is inside the ear; below -epsilon it is free, and sharper
+/// and rounder ears cost less.
+priv fn Triangulator.ear_cost(t: Triangulator, v: i32) -> f64 {
+    let ear = t.at(v)
+    let pl = t.pos(ear.left)
+    let pr = t.pos(ear.right)
+    let open_side = pl.sub(pr)
+    let length = std.f64.sqrt(open_side.dot(open_side))
+    let total = t.at(ear.left).right_dir.dot(ear.right_dir) - 1.0 - t.epsilon
+    if ccw(ear.pos, pl, pr, t.epsilon) == 0 { return total }
+    let center = V2 { x: 0.5 * (pl.x + pr.x), y: 0.5 * (pl.y + pr.y) }
+    let r = length / 2.0
+    let box = Rect { min: V2 { x: center.x - r, y: center.y - r }, max: V2 { x: center.x + r, y: center.y + r } }.with(ear.pos)
+    box = Rect {
+        min: V2 { x: box.min.x - t.epsilon, y: box.min.y - t.epsilon },
+        max: V2 { x: box.max.x + t.epsilon, y: box.max.y + t.epsilon },
+    }
+    let probe = Probe {
+        v, idx: ear.idx, left_idx: t.at(ear.left).idx, right_idx: t.at(ear.right).idx,
+        open_side: open_side.normalize(), center, scale: 4.0 / open_side.dot(open_side), box,
+    }
+    t.worst_cost(probe, total)
+}
+
+/// A part of `points` that is still to be searched.
+@derive(Copy)
+priv struct Search { from: u32, to: u32, by_y: bool }
+
+/// `QueryTwoDTree`: goes through the corners in the box.
+priv fn Triangulator.worst_cost(t: Triangulator, p: Probe, start: f64) -> f64 {
+    let worst = start
+    let stack: [Search; 40] = [Search { from: 0, to: 0, by_y: false }; 40]
+    let top: u64 = 1
+    stack[0] = Search { from: 0, to: t.points.len().to_u32(), by_y: false }
+    while top > 0 {
+        top -= 1
+        let s = stack[top]
+        while s.to - s.from > 8 {
+            let middle = s.from + (s.to - s.from) / 2
+            let m = t.points[middle.to_u64()]
+            if p.box.contains(m.pos) { worst = t.cost_of(p, m, worst) }
+            let at = if s.by_y { m.pos.y } else { m.pos.x }
+            let low = if s.by_y { p.box.min.y } else { p.box.min.x }
+            let high = if s.by_y { p.box.max.y } else { p.box.max.x }
+            let right = Search { from: middle + 1, to: s.to, by_y: !s.by_y }
+            if low <= at {
+                if high >= at && top < 40 { stack[top] = right; top += 1 }
+                s = Search { from: s.from, to: middle, by_y: !s.by_y }
+            } else {
+                s = right
+            }
+        }
+        for i in s.from..s.to {
+            let c = t.points[i.to_u64()]
+            if p.box.contains(c.pos) { worst = t.cost_of(p, c, worst) }
+        }
+    }
+    worst
+}
+
+/// `BuildTwoDTree`: sorts by x around the middle, then both halves by y, and so on.
+priv fn build_tree(mut points: Vec<Corner>, from: u64, to: u64, by_y: bool) {
+    if to - from <= 8 { return }
+    let part = points.slice_mut(from, to)
+    if by_y {
+        std.slice.sort_unstable_by(mut part) { a, b => ordered(a.pos.y, b.pos.y) }
+    } else {
+        std.slice.sort_unstable_by(mut part) { a, b => ordered(a.pos.x, b.pos.x) }
+    }
+    let middle = from + (to - from) / 2
+    build_tree(mut points, from, middle, !by_y)
+    build_tree(mut points, middle + 1, to, !by_y)
+}
+@inline
+priv fn ordered(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// `ProcessEar`: measures an ear again and puts it in the queue, unless the corner is reflex.
+priv fn Triangulator.process_ear(mut t: Triangulator, v: i32) {
+    let cost = std.f64.NEG_INFINITY
+    if !t.is_short(v) {
+        if !t.is_convex(v, 2.0 * t.epsilon) {
+            t.ears[v.to_u64()].queued = 0
+            return
+        }
+        cost = t.ear_cost(v)
+    }
+    t.queue_number += 1
+    t.ears[v.to_u64()].queued = t.queue_number
+    t.ears[v.to_u64()].cost = cost
+    t.push_queue(Queued { cost, number: t.queue_number, ear: v })
+}
+
+priv fn Triangulator.push_queue(mut t: Triangulator, q: Queued) {
+    let at = t.queue.len()
+    t.queue.push(q)
+    while at > 0 {
+        let up = (at - 1) / 2
+        if !q.before(t.queue[up]) { break }
+        t.queue[at] = t.queue[up]
+        at = up
+    }
+    t.queue[at] = q
+}
+
+/// The cheapest ear, taken out of the queue; -1 when there is none.
+priv fn Triangulator.pop_queue(mut t: Triangulator) -> i32 {
+    while !t.queue.is_empty() {
+        let best = t.queue[0]
+        let last = t.queue.try_pop() ?? best
+        let n = t.queue.len()
+        if n > 0 {
+            let at: u64 = 0
+            while true {
+                let down = 2 * at + 1
+                if down >= n { break }
+                if down + 1 < n && t.queue[down + 1].before(t.queue[down]) { down += 1 }
+                if !t.queue[down].before(last) { break }
+                t.queue[at] = t.queue[down]
+                at = down
+            }
+            t.queue[at] = last
+        }
+        if t.at(best.ear).queued == best.number {
+            t.ears[best.ear.to_u64()].queued = 0
+            return best.ear
+        }
+    }
+    -1
+}
+
+/// `TriangulatePoly`: clips one ring down to nothing.
+priv fn Triangulator.triangulate_ring(mut t: Triangulator, start: i32) {
+    let v = t.walk(start)
+    if v == -1 || t.ring.is_empty() { return }
+    t.points.clear()
+    for r in t.ring { t.points.push(Corner { pos: t.pos(r), idx: r }) }
+    let count = t.points.len()
+    build_tree(mut t.points, 0, count, false)
+    t.queue.clear()
+    t.queue_number = 0
+    let ring_num = t.ring.len()
+    for i in 0..ring_num { t.process_ear(t.ring[i]) }
+    let left = ring_num.to_i64() - 2
+    while left > 0 {
+        let best = t.pop_queue()
+        if best >= 0 { v = best }
+        t.clip_ear(v)
+        left -= 1
+        t.process_ear(t.left(v))
+        t.process_ear(t.right(v))
+        // Used when the queue is empty, which takes polygons that overlap: the result still closes.
+        v = t.right(v)
+    }
+}
