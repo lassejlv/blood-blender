@@ -275,7 +275,7 @@ class bpy_struct:
             text = repr(embedded()[self._id]) + ".node_tree"
             return text + "." + self._path if self._path and self.bl_rna.identifier != "FCurve" else text
         text = "bpy.data.%s[%r]" % (plural_of(self._id), block.name)
-        if self.bl_rna.identifier in ("Keyframe", "KeyingSetPath", "TimelineMarker", "FCurve", "Driver", "DriverVariable", "DriverTarget"):
+        if self.bl_rna.identifier in ("Keyframe", "KeyingSetPath", "TimelineMarker", "Driver", "DriverVariable", "DriverTarget") or self._path.startswith("animation_data.drivers"):
             return text + "..." + self.bl_rna.identifier
         if self.bl_rna.identifier == "NodeLink":
             return text
