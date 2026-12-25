@@ -36,7 +36,7 @@ def run(case, w):
                 item[key] = w.array(item[key])
         if item["kind"] == "mesh":
             for a in item["attributes"].values():
-                a["data"] = w.array(a["data"])
+                a["data"] = w.array(a["data"], "f32" if any(isinstance(x, float) for x in a["data"][:1]) else "i32")
             for key in ("positions", "edges", "face_offsets", "corner_verts", "corner_edges"):
                 item[key] = w.array(item[key], "f32" if key == "positions" else "i32")
         out[name] = item
@@ -173,6 +173,7 @@ def subject(case):
     import items
     for ob in list(bpy.data.objects):
         bpy.data.objects.remove(ob)
+    bpy.data.batch_remove(list(bpy.data.materials))
     ob = drivers.add_object("subject", items.make_mesh(case["mesh"]))
     if "matrix" in case:
         ob.matrix_world = drivers.matrix(case["matrix"])
@@ -239,6 +240,53 @@ def toggle(case):
         getattr(getattr(bpy.ops, module), name)()
         modes.append(bpy.context.object.mode)
     return {"out": {"modes": {"kind": "text", "text": modes}}, "changed": True}
+
+
+class Lists:
+    """Arrays go to the other Blender as JSON."""
+
+    def array(self, values, kind="f32"):
+        return [float(x) if kind[0] == "f" else int(x) for x in values]
+
+
+def dump(me):
+    import items
+    return items.mesh(me, Lists())
+
+
+def slot(case):
+    """Paint slots added one after another."""
+    ob = subject(case)
+    bpy.ops.sculpt.sculptmode_toggle() if case.get("mode") == "SCULPT" else bpy.ops.paint.texture_paint_toggle()
+    for props in case["slots"]:
+        if bpy.ops.paint.add_texture_paint_slot(**props) != {"FINISHED"}:
+            raise RuntimeError("cancelled")
+    ma = ob.material_slots[0].material
+    t = ma.node_tree
+    text = lambda lines: {"kind": "text", "text": lines}
+    out = {
+        "material": text([ma.name, str(len(ob.data.materials)), str(ma.paint_active_slot)]),
+        "nodes": text([f"{n.name} {n.bl_idname} {n.location.x:.0f} {n.location.y:.0f}" for n in t.nodes]),
+        "links": text(sorted(f"{l.from_node.name}.{l.from_socket.identifier} > {l.to_node.name}.{l.to_socket.identifier}" for l in t.links)),
+    }
+    for im in [i for i in bpy.data.images if i.source == "GENERATED"]:
+        out["image " + im.name] = text([im.colorspace_settings.name])
+        out[im.name] = {"kind": "image", "width": im.size[0], "height": im.size[1], "channels": 4, "pixels": pixels(im)}
+    if case.get("mode") == "SCULPT":
+        bpy.ops.sculpt.sculptmode_toggle()
+        out["mesh"] = dump(ob.data)
+    return {"out": out, "changed": True}
+
+
+def uvs(case):
+    """The cube map of add_simple_uvs."""
+    ob = subject(case)
+    before = dump(ob.data)
+    bpy.ops.paint.texture_paint_toggle()
+    if bpy.ops.paint.add_simple_uvs() != {"FINISHED"}:
+        raise RuntimeError("cancelled")
+    after = dump(ob.data)
+    return {"out": {"mesh": after}, "changed": after != before}
 
 
 def answer(args):
