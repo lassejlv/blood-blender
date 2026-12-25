@@ -2,10 +2,12 @@
 """Render the scene of document.py twice, without and with one setting, or one graph for a node.
 
 A case can replace the shader graph of "paint" (the cubes), "ground" or "sky", and set what the setting
-needs in "cycles", "cycles_object" (the cube), "cycles_ground" (the plane), "cycles_material", "cycles_light", "cycles_world", "render" and "layer".
+needs in "cycles", "cycles_object" (the cube), "cycles_ground" (the plane), "cycles_material", "cycles_light", "cycles_world", "render", "layer" and "cycles_layer".
 "groups" are node groups by name, inner ones first.
 "properties" are custom ones by owner. "shape" is another mesh for the cubes, "lamp" changes the light.
 "modifiers" go on the cube, with values that may have keys by frame; "frame" is the current one.
+"slide" moves the cube along X from frame 1 to 3 and "pan" the camera; the picture is frame 2, without motion blur.
+"camera" changes the camera and "catcher" makes the ground a shadow catcher.
 "on" says which of these words the setting goes with, when that is not the one in its key.
 "raise" lifts the cube off the ground: where the two touch, the last bit of a hit decides what is seen. settings.blood reads the same words."""
 from pathlib import Path
@@ -78,7 +80,7 @@ def targets(s):
     cube = s.objects["Cube"]
     lamp = next(o for o in s.objects if o.type == "LIGHT")
     return {"cycles": s.cycles, "cycles_object": cube.cycles, "cycles_ground": s.objects["Plane"].cycles, "cycles_material": cube.data.materials[0].cycles,
-            "cycles_light": lamp.data.cycles, "cycles_world": s.world.cycles, "render": s.render, "layer": s.view_layers[0]}
+            "cycles_light": lamp.data.cycles, "cycles_world": s.world.cycles, "render": s.render, "layer": s.view_layers[0], "cycles_layer": s.view_layers[0].cycles}
 
 
 def images(passes, writer):
@@ -106,6 +108,9 @@ def check(case, writer):
     lamp = next(o for o in s.objects if o.type == "LIGHT")
     for key, value in case.get("lamp", {}).items():
         setattr(lamp.data, key, value)
+    for key, value in case.get("camera", {}).items():
+        setattr(s.camera.data, key, value)
+    s.objects["Plane"].is_shadow_catcher = case.get("catcher", False)
     for kind, values in case.get("modifiers", []):
         m = cube.modifiers.new(kind, kind)
         for key, value in values.items():
@@ -125,6 +130,12 @@ def check(case, writer):
         owner = {"Scene": s, "World": s.world, "Box": cube.data}.get(name) or s.objects[name]
         for key, value in values.items():
             owner[key] = value
+    for word, moves in (("slide", cube), ("pan", s.camera)):
+        if word in case:
+            for frame, x in zip((1, 3), case[word]):
+                moves.location.x = x
+                moves.keyframe_insert("location", index=0, frame=frame)
+            s.frame_set(2)
     own = targets(s)
     for word, target in own.items():
         for key, value in case.get(word, {}).items():
