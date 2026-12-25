@@ -17,6 +17,8 @@ Blender with a window is started, and it answers one case after the other. A cas
     enter      group nodes that are entered, from the outside in
     before     [operator, properties] that run first; "at" in the properties is a place among the nodes
     props      the properties of the operator. "at", "box", "circle" and "path" instead of them are places among the nodes.
+    offset     nodes slide to the left when one goes into a link
+    strips     what the video sequence editor holds: a colour strip, one with a MODIFIER, an effect with that many inputs, or NONE active
     size       of a picture that is rendered first, for what looks at the image of a viewer
     calls      what this program's operator takes instead of the way of the mouse
     mods       keys that are held while the mouse is dragged
@@ -234,6 +236,12 @@ def everything(space, region, case):
     if case["feature"].endswith(("view_all", "view_selected", "same_type_step")):
         (x0, y0), (x1, y1) = region.view2d.region_to_view(0, 0), region.view2d.region_to_view(region.width, region.height)
         out["view"] = [(x0 + x1) / 2, (y0 + y1) / 2, region.width / (x1 - x0)]
+    if "strips" in case:
+        out["strips"] = []
+        for x in bpy.context.scene.sequence_editor.strips_all:
+            out["strips"].append(getattr(getattr(x, "node_group", None), "name", ""))
+            for m in x.modifiers:
+                out["strips"].append("  %s %s%s" % (m.name, getattr(getattr(m, "node_group", None), "name", ""), " active" if m.is_active else ""))
     if "backimage" in case["feature"]:
         out["backdrop"] = [space.backdrop_zoom, *space.backdrop_offset]
     if "viewer_border" in case["feature"]:
@@ -264,7 +272,7 @@ def steps(case):
         bpy.data.materials.remove(m)
     for m in list(bpy.data.meshes):
         bpy.data.meshes.remove(m)
-    for m in [*bpy.data.images, *bpy.data.collections]:
+    for m in [*bpy.data.images, *bpy.data.collections, *bpy.data.masks]:
         bpy.data.batch_remove([m])
     for key, names in case.get("make", {}).items():
         for name in names:
@@ -311,8 +319,26 @@ def steps(case):
     yield
     if tree and case["tree"] == "compositor":
         space.node_tree = tree
+    space.insert_offset_direction = "LEFT" if "offset" in case else "RIGHT"
+    if "gltf" in case["feature"]:
+        context.preferences.addons["io_scene_gltf2"].preferences.settings_node_ui = True
+    if "strips" in case:
+        scene, what = context.scene, case["strips"]
+        window.workspace.sequencer_scene = scene
+        scene.sequence_editor_clear()
+        ed = scene.sequence_editor_create()
+        on = ed.strips.new_effect("Color", "COLOR", 1, 1, length=20)
+        if what.startswith("EFFECT"):
+            inputs = [on, ed.strips.new_effect("Color", "COLOR", 2, 1, length=20)] if what == "EFFECT2" else [on]
+            on = ed.strips.new_effect("Compositor", "COMPOSITOR", 3, 1, length=20, **dict(zip(("input1", "input2"), inputs if what != "EFFECT0" else [])))
+        if what == "MODIFIER":
+            on.modifiers.new("Compositor", "COMPOSITOR").node_group = tree
+        ed.active_strip = None if what == "NONE" else on
     if "size" in case:
         # Viewers have something to show once a render went through them.
+        eye = bpy.data.objects.new("Eye", bpy.data.cameras.new("Eye"))
+        context.scene.collection.objects.link(eye)
+        context.scene.camera = eye
         r = context.scene.render
         r.engine, r.resolution_x, r.resolution_y = "BLENDER_WORKBENCH", *case["size"]
         space.show_backdrop = True
@@ -374,50 +400,64 @@ def steps(case):
             x, y = to(*p)
             last[:] = [region.x + x, region.y + y]
             send("MOUSEMOVE", "NOTHING", mods)
-        for what, *e in case["events"]:
-            if what == "move":
-                move(e[0])
-                yield
-            elif what == "drag":
-                button, mods = (e[1] if len(e) > 1 else "LEFT") + "MOUSE", e[2] if len(e) > 2 else ()
-                move(e[0][0], mods)
-                yield
-                yield
-                send(button, "PRESS", mods)
-                yield
-                for a, b in zip(e[0], e[0][1:]):
-                    for k in range(1, 7):
-                        move([a[0] + (b[0] - a[0]) * k / 6, a[1] + (b[1] - a[1]) * k / 6], mods)
+        def play():
+            for what, *e in case["events"]:
+                if what == "move":
+                    move(e[0])
+                    yield
+                elif what == "drag":
+                    button, mods = (e[1] if len(e) > 1 else "LEFT") + "MOUSE", e[2] if len(e) > 2 else ()
+                    move(e[0][0], mods)
+                    yield
+                    yield
+                    send(button, "PRESS", mods)
+                    yield
+                    for a, b in zip(e[0], e[0][1:]):
+                        for k in range(1, 7):
+                            move([a[0] + (b[0] - a[0]) * k / 6, a[1] + (b[1] - a[1]) * k / 6], mods)
+                            yield
+                    yield
+                    send(button, "RELEASE", mods)
+                    yield
+                elif what == "click":
+                    mods = e[1] if len(e) > 1 else ()
+                    move(e[0], mods)
+                    yield
+                    yield
+                    send("LEFTMOUSE", "PRESS", mods)
+                    yield
+                    send("LEFTMOUSE", "RELEASE", mods)
+                    yield
+                    # Two clicks in a row are a double click.
+                    until = time.time() + 0.5
+                    while time.time() < until:
+                        yield
+                elif what == "wait":
+                    until = time.time() + e[0]
+                    while time.time() < until:
+                        yield
+                elif what == "key":
+                    mods = e[1] if len(e) > 1 else ()
+                    letter = {"unicode": e[0].lower()} if len(e[0]) == 1 and not mods else {}
+                    send(e[0], "PRESS", mods, **letter)
+                    yield
+                    send(e[0], "RELEASE", mods)
+                    yield
+                    # A held key that is not let go would count for the next events, even for those of the next case.
+                    for m in mods:
+                        send("LEFT_" + m.upper(), "RELEASE")
                         yield
                 yield
-                send(button, "RELEASE", mods)
                 yield
-            elif what == "click":
-                mods = e[1] if len(e) > 1 else ()
-                move(e[0], mods)
-                yield
-                yield
-                send("LEFTMOUSE", "PRESS", mods)
-                yield
-                send("LEFTMOUSE", "RELEASE", mods)
-                yield
-                # Two clicks in a row are a double click.
-                until = time.time() + 0.5
-                while time.time() < until:
-                    yield
-            elif what == "key":
-                mods = e[1] if len(e) > 1 else ()
-                letter = {"unicode": e[0].lower()} if len(e[0]) == 1 and not mods else {}
-                send(e[0], "PRESS", mods, **letter)
-                yield
-                send(e[0], "RELEASE", mods)
-                yield
-                # A held key that is not let go would count for the next events, even for those of the next case.
-                for m in mods:
-                    send("LEFT_" + m.upper(), "RELEASE")
-                    yield
-            yield
-            yield
+
+        yield from play()
+        # A tool that was only just chosen can miss a drag. A drag that does nothing does nothing again.
+        for _ in range(3 if case["feature"].startswith("tool.") else 0):
+            with context.temp_override(**here):
+                still = everything(space, region, case) == before
+            if not still:
+                break
+            yield from play()
     elif "drag" in case:
         points = [(region.x + x, region.y + y) for x, y in (to(*p) for p in case["drag"])]
         mods = {k: True for k in case.get("mods", ())}
