@@ -11,6 +11,7 @@ Geometry nodes over instances, points and what else is in the scene. The evaluat
 | `nodes/files.blood` | `node_geo_import_{text,csv,ply,stl,obj,spz}.cc`, `csv_reader.cc`, `csv_parse.cc`; the other readers are in `pkg/formats` |
 | `nodes/realize.blood` | `realize_instances.cc`; the joining itself is `geonodes.join_geometries` |
 | `nodes/images.blood` | `node_geo_image_{info,texture}.cc`, `image.cc`, `image_gen.cc`, `readimage.cc`; the files are read by `pkg/pixels` and `image` |
+| `nodes/sound.blood` | `node_geo_sample_sound_frequencies.cc`, `bSoundFrequencySampler` of `sound.cc`; reads WAV files only |
 | `spz.blood` | `io/spz/intern/*.cc` |
 | `nodes/bones.blood` | `node_geo_bone_info.cc` |
 | `nodes/scene.blood`, `nodes/camera.blood`, `names.blood` | `node_geo_{object_info,collection_info,collection_children,self_object,input_*,camera_info}.cc`, `camera.cc`, `BLI_strcasecmp_natural` |

@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/nodes/geometry/nodes/node_geo_sample_sound_frequencies.cc and
+// bSoundFrequencySampler of source/blender/blenkernel/intern/sound.cc.
+
+namespace geonodes_scene
+
+/// What a WAV file holds. The samples stay as bytes, and `frame` reads one moment of them.
+struct Wave { rate: i32, channels: u64, code: u32, bytes: u64, start: u64, frames: u64 }
+
+priv fn wave_number(b: Vec<u8>, at: u64, bytes: u64) -> u32 {
+    let x = 0u32
+    for i in 0..bytes { x |= b[at + i].to_u32() << (i * 8).to_u32() }
+    x
+}
+
+priv fn wave_header(b: Vec<u8>) -> Option<Wave> {
+    if b.len() < 12 || wave_number(b, 0, 4) != 0x46464952 || wave_number(b, 8, 4) != 0x45564157 { return .None }
+    let (at, format, start, size) = (12u64, 0u64, 0u64, 0u64)
+    while at + 8 <= b.len() {
+        let (kind, said) = (wave_number(b, at, 4), wave_number(b, at + 4, 4).to_u64())
+        at += 8
+        let len = std.num.min(said, b.len() - at)
+        if kind == 0x20746d66 && len >= 16 { format = at }
+        if kind == 0x61746164 && start == 0 { start = at; size = len }
+        at += len + len % 2
+    }
+    if format == 0 || start == 0 { return .None }
+    let (code, channels, bits) = (wave_number(b, format, 2), wave_number(b, format + 2, 2).to_u64(), wave_number(b, format + 14, 2))
+    // An extensible header has the real code at the start of its identifier.
+    if code == 0xfffe && format + 26 <= b.len() { code = wave_number(b, format + 24, 2) }
+    let known = code == 1 && bits is 8 | 16 | 24 | 32 || code == 3 && bits is 32 | 64
+    let rate = wave_number(b, format + 4, 4)
+    if !known || channels == 0 || rate == 0 || rate > 0x7fffffff { return .None }
+    let bytes = bits.to_u64() / 8
+    .Some(Wave { rate: rate.to_i32(), channels, code, bytes, start, frames: size / (channels * bytes) })
+}
+
+/// One sample, scaled as Audaspace does.
+priv fn Wave.sample(w: Wave, b: Vec<u8>, frame: u64, channel: u64) -> f32 {
+    let at = w.start + (frame * w.channels + channel) * w.bytes
+    if w.code == 3 {
+        if w.bytes == 4 { return std.f32.from_bits(wave_number(b, at, 4)) }
+        return std.f64.from_bits(wave_number(b, at, 4).to_u64() | (wave_number(b, at + 4, 4).to_u64() << 32)).to_f32()
+    }
+    match w.bytes {
+        1 => (b[at].to_i32() - 128).to_f32() / 128.0,
+        2 => wave_number(b, at, 2).to_u16().to_i16().to_f32() / 32767.0,
+        3 => (wave_number(b, at, 3) << 8).to_i32().to_f32() / 2147483648.0,
+        _ => wave_number(b, at, 4).to_i32().to_f32() / 2147483648.0,
+    }
+}
+
+/// The window function and the sum of its weights.
+priv fn window_weights(kind: str, size: u64) -> (Vec<f32>, f32) {
+    let step = 2.0f64 * std.f64.PI / (size - 1).to_f64()
+    let all: Vec<f32> = Vec.with_capacity(size)
+    let sum: f32 = 0.0
+    for i in 0..size {
+        let c = std.f64.cos(step * i.to_f64())
+        let w: f64 = match kind {
+            "Hamming" => 0.54f32.to_f64() - 0.46f32.to_f64() * c,
+            "Blackman" => 0.42f32.to_f64() - 0.5 * c + 0.08f32.to_f64() * std.f64.cos(2.0 * step * i.to_f64()),
+            "Rectangular" => 1.0,
+            _ => 0.5 - 0.5 * c,
+        }
+        all.push(w.to_f32())
+        sum += w.to_f32()
+    }
+    (all, sum)
+}
+
+/// The lengths of the first half of the Fourier transform. There is a power of two of samples.
+priv fn spectrum(move samples: Vec<f64>) -> Vec<f32> {
+    let re = move samples
+    let n = re.len()
+    let im: Vec<f64> = Vec.filled(n, 0.0)
+    let j = 0u64
+    for i in 1..n {
+        let bit = n / 2
+        while j & bit != 0 { j ^= bit; bit /= 2 }
+        j |= bit
+        if i < j { let had = re[i]; re[i] = re[j]; re[j] = had }
+    }
+    let turns: Vec<(f64, f64)> = []
+    for k in 0..n / 2 { let a = -2.0 * std.f64.PI * k.to_f64() / n.to_f64(); turns.push((std.f64.cos(a), std.f64.sin(a))) }
+    let half = 1u64
+    while half < n {
+        let start = 0u64
+        while start < n {
+            for k in 0..half {
+                let (c, s) = turns[k * (n / (2 * half))]
+                let (a, b) = (start + k, start + k + half)
+                let (x, y) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c)
+                re[b] = re[a] - x
+                im[b] = im[a] - y
+                re[a] += x
+                im[a] += y
+            }
+            start += 2 * half
+        }
+        half *= 2
+    }
+    [std.f64.sqrt(re[i] * re[i] + im[i] * im[i]).to_f32() for i in 0..n / 2]
+}
+
+/// `bSoundFrequencySampler`, for every channel of one sound.
+struct Sampler { wave: Wave, mono: bool, size: u64, weights: Vec<f32>, sum: f32, windows: Map<u64, Vec<f32>> = Map.new() }
+
+/// How many windows there are. Each starts an eighth of its size after the one before.
+priv fn Sampler.count(s: Sampler) -> i32 {
+    let length = s.wave.frames.to_f32() / s.wave.rate.to_f32()
+    std.f32.ceil(length * s.wave.rate.to_f32() / (s.size / 8).to_f32()).to_i32()
+}
+
+/// The amplitudes of one window, each with all before it. `channel` is -1 for all of them mixed.
+priv fn Sampler.ensure(mut s: Sampler, b: Vec<u8>, window: i32, channel: i32) -> u64 {
+    let i = std.num.clamp(window, 0, s.count() - 1).to_u64()
+    let key = i * 65537 + (channel + 1).to_u64()
+    if s.windows.contains(key) { return key }
+    let first = i * (s.size / 8)
+    let mix = channel < 0 || s.mono
+    let bass = if s.wave.channels == 3 { 2u64 } else { 3 }
+    let all: Vec<f64> = Vec.filled(s.size, 0.0)
+    for k in 0..s.size {
+        if first + k >= s.wave.frames { break }
+        let x: f32 = 0.0
+        if mix {
+            if s.mono && s.wave.channels > 1 {
+                // `ChannelMapperReader` adds the speakers up as they are, without the bass and what is beyond eight.
+                for c in 0..std.num.min(s.wave.channels, 8) { if c != bass || s.wave.channels is 4 | 5 { x += s.wave.sample(b, first + k, c) } }
+            } else {
+                for c in 0..s.wave.channels { x += s.wave.sample(b, first + k, c) }
+                x /= s.wave.channels.to_f32()
+            }
+        } else { x = s.wave.sample(b, first + k, channel.to_u64()) }
+        all[k] = (x * s.weights[k]).to_f64()
+    }
+    let scale = 1.0f32 / s.sum
+    let out: Vec<f32> = Vec.with_capacity(s.size / 2 + 1)
+    let sum: f32 = 0.0
+    for x in spectrum(move all) { out.push(sum); sum += x * scale }
+    out.push(sum)
+    s.windows.insert(key, out)
+    key
+}
+
+priv fn bspline(p: [f32; 4], t: f32) -> f32 {
+    let (t2, t3) = (t * t, t * t * t)
+    let b0 = (1.0 - t) * (1.0 - t) * (1.0 - t) / 6.0
+    let b1 = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    let b2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0
+    b0 * p[0] + b1 * p[1] + b2 * p[2] + t3 / 6.0 * p[3]
+}
+
+priv fn cumulative(values: Vec<f32>, at: f32) -> f32 {
+    let last = values.len().to_i32() - 1
+    let down = std.f32.floor(at)
+    let i = std.num.clamp(whole_number(down), 0, last)
+    let next = std.num.min(i + 1, last)
+    bspline([values[std.num.max(i - 1, 0).to_u64()], values[i.to_u64()], values[next.to_u64()], values[std.num.min(next + 1, last).to_u64()]], at - down)
+}
+
+/// A float as an int, for one that may be too large.
+priv fn whole_number(x: f32) -> i32 { if x > -2.0e9 && x < 2.0e9 { x.to_i32() } else if x > 0.0 { 2000000000 } else { -2000000000 } }
+
+priv fn Sampler.at(mut s: Sampler, b: Vec<u8>, channel: i32, time: f32, low: f32, high: f32) -> f32 {
+    if low >= high || s.wave.frames == 0 || channel >= (if s.mono { 1 } else { s.wave.channels.to_i32() }) { return 0.0 }
+    let rate = s.wave.rate.to_f32()
+    let at = std.num.max(0.0f32, (time * rate - (s.size / 2).to_f32()) / (s.size / 8).to_f32())
+    let down = std.f32.floor(at)
+    let first = whole_number(down)
+    let p: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        let key = s.ensure(b, first - 1 + k.to_i32(), channel)
+        let size = s.size.to_f32()
+        if s.windows.get_view(key) is .Some(values) { p[k] = cumulative(values, high * size / rate) - cumulative(values, low * size / rate) }
+    }
+    bspline(p, at - down)
+}
+
+priv fn sound_wave(d: core.Doc, p: core.Ptr) -> Result<Wave, str> {
+    let path = d.main.sounds.at(p).filepath
+    if d.files.get_view(path) is .Some(b) { if wave_header(b) is .Some(w) { .Ok(w) } else { .Err("Only WAV sounds can be sampled here") } } else { .Err("Cannot open file: $path") }
+}
+
+/// Retrieve the amplitude from a sound data-block of a frequency range at a given time
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeSampleSoundFrequencies", name: "Sample Sound Frequencies")
+pub struct GeometryNodeSampleSoundFrequencies {}
+impl geonodes.GeoNode for GeometryNodeSampleSoundFrequencies {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [
+                geonodes.plain_socket("Sound", .Sound), geonodes.plain_socket("Time", .Value), core.socket("All Channels", .Boolean, .Bool(true)), geonodes.plain_socket("Channel", .Int),
+                geonodes.plain_socket("Low", .Value), core.socket("High", .Value, .Single(10000.0)), core.socket("FFT Size", .Menu, .Str("4096")), core.socket("Window Function", .Menu, .Str("Hann")),
+            ],
+            outputs: [geonodes.plain_socket("Amplitude", .Value)],
+        }
+    }
+    fn run(p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let sound = block(mut e, "Sound")?
+        if !e.doc.main.sounds.has(sound) { return }
+        if sound_wave(e.doc, sound) is .Err(why) { e.warn(.Error, why); return }
+        let (size, window) = (e.menu("FFT Size")?, e.menu("Window Function")?)
+        let (time, mixed, channel) = (e.input("Time")?, e.input("All Channels")?, e.input("Channel")?)
+        let (low, high) = (e.input("Low")?, e.input("High")?)
+        let name = e.doc.main.id(sound).name.clone()
+        let args = [
+            ("Sound", geonodes.SocketValue.one(name)), ("FFT Size", geonodes.SocketValue.one(size)), ("Window Function", geonodes.SocketValue.one(window)),
+            ("Time", move time), ("All Channels", move mixed), ("Channel", move channel), ("Low", move low), ("High", move high),
+        ]
+        let out = e.for_each_value(core.Bag.of(p), args.to_vec(), .Float)?
+        e.set("Amplitude", out)
+    }
+    fn field(_p: Self, mut e: geonodes.Exec) -> core.Column fails { core.NodeError } {
+        let on = e.context()
+        let name: str = e.arg_value("Sound")?
+        let size: str = e.arg_value("FFT Size")?
+        let window: str = e.arg_value("Window Function")?
+        let wanted = [e.arg("Time")?, e.arg("All Channels")?, e.arg("Channel")?, e.arg("Low")?, e.arg("High")?]
+        let got = e.evaluate(on, wanted)?
+        let .Float(times) = geonodes.spread(got[0].clone(), on.count) else { fail core.NodeError { why: "the time is not a number" } }
+        let .Boolean(mixed) = geonodes.spread(got[1].clone(), on.count) else { fail core.NodeError { why: "the choice of channels is not a boolean" } }
+        let .Int(channels) = geonodes.spread(got[2].clone(), on.count) else { fail core.NodeError { why: "the channel is not a whole number" } }
+        let .Float(lows) = geonodes.spread(got[3].clone(), on.count) else { fail core.NodeError { why: "the lower bound is not a number" } }
+        let .Float(highs) = geonodes.spread(got[4].clone(), on.count) else { fail core.NodeError { why: "the upper bound is not a number" } }
+        let sound = core.Stores.find(e.doc.main, .Sound, name) ?? core.Ptr.NONE
+        let .Ok(wave) = sound_wave(e.doc, sound) else { fail core.NodeError { why: "the sound has no samples" } }
+        let count = std.num.parse_u64(size) ?? 4096
+        let (weights, sum) = window_weights(window, count)
+        let sampler = Sampler { wave, mono: e.doc.main.sounds.at(sound).use_mono, size: count, weights, sum }
+        let out: Vec<f32> = Vec.with_capacity(on.count)
+        if e.doc.files.get_view(e.doc.main.sounds.at(sound).filepath) is .Some(b) {
+            for i in 0..on.count {
+                // A channel below zero is none, and -1 stands for all of them here.
+                out.push(if !mixed[i] && channels[i] < 0 { 0.0 } else { sampler.at(b, if mixed[i] { -1 } else { channels[i] }, times[i], lows[i], highs[i]) })
+            }
+        }
+        core.Column { data: .Float(out) }
+    }
+}
