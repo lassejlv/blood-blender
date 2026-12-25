@@ -372,6 +372,19 @@ def stretch(rng, obj, case):
     return {"fill_holes": rng.random() < 0.5, "blend": rng.choice((0.0, 0.3)), "iterations": rng.choice((1, 4))}
 
 
+def stitch(rng, obj, case):
+    images(rng, obj, case)
+    case["seams"] = some(rng, range(obj["edge count"]), rng.choice((0.0, 0.2)))
+    # Outside the UV editor Blender crashes.
+    case["space"] = {}
+    return {"mode": rng.choice(("VERTEX", "EDGE")), "snap_islands": rng.random() < 0.7, "midpoint_snap": rng.random() < 0.4, "clear_seams": rng.random() < 0.6,
+            "use_limit": rng.random() < 0.3, "limit": rng.choice((0.01, 0.2)), "static_island": rng.choice((0, 0, 1, 2)), "active_object_index": rng.choice((0, 0, 1))}
+
+
+def region(rng, obj, case):
+    return {**box(rng, obj, case), "wait_for_input": False}
+
+
 # For each operator: how many cases, what makes its properties, and what the objects need.
 SETS = {
     "select_all": (40, lambda rng, o, c: {"action": rng.choice(("TOGGLE", "SELECT", "DESELECT", "INVERT", "INVERT"))}, {}),
@@ -401,12 +414,18 @@ SETS = {
     "unwrap": (60, unwrap, {"part": 0.8, "pins": 0.05}),
     "average_islands_scale": (30, average, {"part": 0.8}),
     "minimize_stretch": (30, stretch, {"part": 0.8, "pins": 0.05}),
+    "stitch": (70, stitch, {"part": 0.4}),
+    "cursor_set": (12, lambda rng, o, c: with_space(rng, o, c) and {"location": near_place(rng, o)}, {}),
+    "custom_region_set": (12, region, {}),
     "select_similar": (90, similar, {"part": 0.12, "pins": 0.3, "space": True}),
 }
 
 
 # Cases that take Blender more than 20 seconds. The port ends on them too, but as slowly on some.
 SLOW = {"pack_islands": (2, 9, 16, 23, 33, 58)}
+
+# Corners exactly half a turn apart: the last bit of the matrix decides which way round Blender goes.
+TIES = {"sphere_project": (34,)}
 
 
 def make(name):
@@ -426,6 +445,10 @@ def make(name):
         obj = random_object(rng, mesh, rules, case["mode"], need.get("part", 0.3), pins=need.get("pins", 0.0) if rng.random() < 0.8 else 0.0)
         case.update({k: v for k, v in obj.items() if k not in ("corners", "edge count")})
         case["props"] = props(rng, obj, case)
+        if name == "unwrap" and "suzanne" in mesh:
+            # Leaves out packing. That has cases of its own, and here Blender's own islands land up to
+            # 0.8 elsewhere when the vertices move by the last bit.
+            case["props"]["use_original_bounds"] = True
         if need.get("space") and "space" not in case:
             with_space(rng, obj, case)
         if i % 5 == 4:
@@ -434,7 +457,7 @@ def make(name):
             if name == "select_similar":
                 case["others"][0]["materials"] = ["b"]
         case["may_cancel"] = True
-        if i in SLOW.get(name, ()):
+        if i in SLOW.get(name, ()) or i in TIES.get(name, ()):
             continue
         lines.append(json.dumps(case, separators=(",", ":")))
     with open(os.path.join(HERE, name + ".jsonl"), "w") as f:

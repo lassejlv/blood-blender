@@ -58,6 +58,7 @@ def set_rules(rules, mode):
     t.uv_sticky_select_mode = rules.get("sticky", "SHARED_LOCATION")
     t.uv_select_mode = rules.get("uv_mode", "VERTEX")
     t.use_uv_select_island = rules.get("island", False)
+    t.use_uv_custom_region = False
     t.mesh_select_mode = [k in mode for k in KINDS]
 
 
@@ -187,7 +188,9 @@ EVENT = (ctypes.c_uint64 * 64)()
 def outside(case):
     """What an operator can change beside the meshes."""
     t = bpy.context.scene.tool_settings
-    return {"uv mode": [("VERTEX", "EDGE", "FACE").index(t.uv_select_mode)], "mode": list(t.mesh_select_mode)}
+    # DNA_scene_types.h: ToolSettings has uv_custom_region at byte 104: xmin, xmax, ymin, ymax.
+    region = list((ctypes.c_float * 4).from_address(t.as_pointer() + 104)) if t.use_uv_custom_region else [0, 0, 0, 0]
+    return {"uv mode": [("VERTEX", "EDGE", "FACE").index(t.uv_select_mode)], "mode": list(t.mesh_select_mode), "region": region}
 
 
 def changed(specs, before, after):
@@ -242,7 +245,7 @@ def run(case, w):
     if "FINISHED" not in result and not case.get("may_cancel"):
         raise RuntimeError("the operator answered %s" % sorted(result))
     after = [state(ob) for ob in obs], outside(case), cursor
-    out = {"uv mode": items.values(after[1]["uv mode"], w)}
+    out = {"uv mode": items.values(after[1]["uv mode"], w), "region": items.values(after[1]["region"], w)}
     if name != "select_circle":
         out["finished"] = items.values(["FINISHED" in result], w)
     if space:
