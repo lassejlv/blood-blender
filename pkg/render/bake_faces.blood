@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender source/blender/render/intern/bake.cc (mesh_calc_tri_tessface, RE_bake_pixels_populate_from_objects,
+// cast_ray_highpoly, RE_bake_normal_world_to_tangent, RE_bake_normal_world_to_object).
+//
+// The triangles a bake reads, the rays from the baked mesh to the ones it copies, and normal maps.
+
+namespace render
+
+/// `TriTessFace`
+@derive(Copy)
+struct BakeFace {
+    p: [math.Vec3; 3]
+    vertex: [math.Vec3; 3]
+    corner: [math.Vec3; 3]
+    tangent: [math.Vec4; 3]
+    n: math.Vec3
+    smooth: bool
+}
+
+@inline(always)
+priv fn mixed(v: [math.Vec3; 3], u: f32, w: f32) -> math.Vec3 { trace.blend3(v[0], u, v[1], w, v[2], 1.0 - u - w) }
+
+/// `mesh_calc_tri_tessface`; tangents and corner normals are there when `uv` is.
+fn bake_faces(m: core.Mesh, uv: [math.Vec2]) -> Vec<BakeFace> {
+    let tris = geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts)
+    let faces = geom.corner_tris_calc_face_indices(m.face_offsets)
+    let sharp = m.attribute<bool>("sharp_face") ?? []
+    let edges = m.attribute<bool>("sharp_edge") ?? []
+    let normals = geom.normals_calc_faces(m.positions, m.face_offsets, m.corner_verts)
+    let points = geom.normals_calc_verts(m.positions, m.face_offsets, m.corner_verts, normals)
+    let corners: Vec<math.Vec3> = []
+    let tangents: Vec<math.Vec4> = []
+    if !uv.is_empty() {
+        let map = geom.build_vert_to_face_map(m.face_offsets, m.corner_verts, m.positions.len())
+        corners = geom.normals_calc_corners(m.positions, m.face_offsets, m.corner_verts, m.corner_edges, map.span(), normals, edges, sharp, [])
+        tangents = geom.calc_uv_tangents(m.positions, m.face_offsets, m.corner_verts, tris, faces, sharp, points, normals, corners, uv)
+    }
+    let out: Vec<BakeFace> = Vec.with_capacity(tris.len())
+    for i in 0..tris.len() {
+        let face = faces[i].to_u64()
+        let f = BakeFace {
+            p: [trace.ZERO3; 3], vertex: [trace.ZERO3; 3], corner: [trace.ZERO3; 3], tangent: [math.Vec4.ZERO; 3],
+            n: normals[face], smooth: sharp.is_empty() || !sharp[face],
+        }
+        for j in 0u64..3 {
+            let c = tris[i][j].to_u64()
+            let v = m.corner_verts[c].to_u64()
+            f.p[j] = m.positions[v]
+            f.vertex[j] = points[v]
+            if !uv.is_empty() { f.corner[j] = corners[c]; f.tangent[j] = tangents[c] }
+        }
+        out.push(f)
+    }
+    out
+}
+
+/// One of the objects a bake copies from.
+struct BakeSource {
+    /// Its number in the scene that is rendered.
+    object: u32
+    faces: Vec<BakeFace>
+    positions: Vec<math.Vec3>
+    verts: Vec<u32>
+    tris: Vec<[u32; 3]>
+    tree: geom.BvhTree
+    tfm: trace.Affine
+    itfm: trace.Affine
+}
+
+fn BakeSource.new(object: u32, m: core.Mesh, tfm: trace.Affine) -> BakeSource {
+    let tris = geom.corner_tris_calc(m.positions, m.face_offsets, m.corner_verts)
+    let tree = geom.bvhtree_from_corner_tris(m.positions, m.corner_verts, tris, 0.0, 2)
+    BakeSource { object, faces: bake_faces(m, []), positions: m.positions.clone(), verts: m.corner_verts.clone(), tris, tree, tfm, itfm: tfm.inverse() }
+}
+
+/// Where the rays start: how far off the mesh, along a cage or along the normals.
+struct BakeCage { faces: Vec<BakeFace>, tfm: trace.Affine, custom: bool, smooth: bool, extrusion: f32, reach: f32 }
+
+priv fn axes(n: math.Vec3) -> (u64, u64) {
+    let a = trace.abs3(n)
+    if a.z >= a.x && a.z >= a.y { (0, 1) } else if a.y >= a.x && a.y >= a.z { (0, 2) } else { (1, 2) }
+}
+
+@inline(always)
+priv fn flattened(v: math.Vec3, i: u64, j: u64) -> math.Vec2 { trace.v2(trace.axis(v, i), trace.axis(v, j)) }
+
+/// `barycentric_differentials_from_position`
+priv fn placed(f: BakeFace, p: math.Vec3, dx: math.Vec3, dy: math.Vec3) -> trace.Texel {
+    let (i, j) = axes(f.n)
+    let (a, b, c) = (flattened(f.p[0], i, j), flattened(f.p[1], i, j), flattened(f.p[2], i, j))
+    let (e, g) = (c.sub(a), c.sub(b))
+    let det = e.x * g.y - g.x * e.y
+    let inv = if det != 0.0 { 1.0 / det } else { 0.0 }
+    e = trace.v2(e.x * inv, e.y * inv)
+    g = trace.v2(g.x * inv, g.y * inv)
+    let q = c.sub(flattened(p, i, j))
+    let (x, y) = (flattened(dx, i, j), flattened(dy, i, j))
+    trace.Texel {
+        u: q.x * g.y - q.y * g.x, v: q.y * e.x - q.x * e.y,
+        dx: trace.v2(x.x * g.y - x.y * g.x, x.y * e.x - x.x * e.y), dy: trace.v2(y.x * g.y - y.y * g.x, y.y * e.x - y.x * e.y),
+    }
+}
+
+/// `RE_bake_pixels_populate_from_objects`: for each pixel the place on a source that its ray meets, and which source.
+/// Pixels that meet nothing are taken out of `map`.
+fn cast_bake(mut map: Vec<trace.Texel>, low: [BakeFace], tfm: trace.Affine, cage: BakeCage, sources: [BakeSource]) -> (Vec<trace.Texel>, Vec<u32>) {
+    let found: Vec<trace.Texel> = Vec.filled(map.len(), trace.Texel {})
+    let owner: Vec<u32> = Vec.filled(map.len(), trace.NONE)
+    let itfm = tfm.inverse()
+    for i in 0..map.len() {
+        if map[i].triangle == trace.NONE { continue }
+        let t = map[i]
+        let f = cage.faces[t.triangle.to_u64()]
+        let at = mixed(f.p, t.u, t.v)
+        let d = trace.ZERO3
+        if cage.custom {
+            at = cage.tfm.point(at)
+            d = trace.normalize(tfm.point(mixed(low[t.triangle.to_u64()].p, t.u, t.v)).sub(at))
+        } else {
+            let n = if f.smooth || cage.smooth { trace.safe_normalize(mixed(f.vertex, t.u, t.v)) } else { f.n }
+            at = tfm.point(at.add(n.scale(cage.extrusion)))
+            d = trace.safe_normalize(itfm.dir_transposed(trace.safe_normalize(n).neg()))
+        }
+        let best = if cage.reach == 0.0 { std.f32.MAX } else { cage.reach * cage.reach }
+        for j in 0..sources.len() {
+            let s: view BakeSource = sources[j]
+            let origin = s.itfm.point(at)
+            let way = trace.safe_normalize(s.itfm.dir(d))
+            let ray = geom.BvhRay { origin, direction: way, radius: 0.0 }
+            let hit = s.tree.ray_cast_corner_tris(s.positions, s.verts, s.tris, ray, geom.bvh_hit_none(geom.BVH_RAYCAST_DIST_MAX))
+            if hit.index < 0 { continue }
+            let off = s.tfm.point(hit.co).sub(at)
+            if off.dot(off) >= best { continue }
+            best = off.dot(off)
+            let face = s.faces[hit.index.to_u32().to_u64()]
+            let (e, g) = (f.p[0].sub(f.p[2]), f.p[1].sub(f.p[2]))
+            let dx = s.itfm.dir(tfm.dir(e.scale(t.dx.x).add(g.scale(t.dx.y))))
+            let dy = s.itfm.dir(tfm.dir(e.scale(t.dy.x).add(g.scale(t.dy.y))))
+            let slope = way.scale(1.0 / way.dot(face.n))
+            dx = dx.add(slope.scale(-dx.dot(face.n)))
+            dy = dy.add(slope.scale(-dy.dot(face.n)))
+            found[i] = placed(face, hit.co, dx, dy)
+            found[i].triangle = hit.index.to_u32()
+            found[i].seed = t.seed
+            owner[i] = j.to_u32()
+        }
+        if owner[i] == trace.NONE { map[i].triangle = trace.NONE }
+    }
+    (found, owner)
+}
+
+priv fn swizzle(n: math.Vec3, axis: NormalAxis) -> f32 {
+    match axis { .PosX => n.x, .PosY => n.y, .PosZ => n.z, .NegX => -n.x, .NegY => -n.y, .NegZ => -n.z }
+}
+
+/// `normal_compress`
+priv fn compressed(n: math.Vec3, p: Bake) -> math.Vec3 {
+    let v = trace.v3(swizzle(n, p.normal_r), swizzle(n, p.normal_g), swizzle(n, p.normal_b))
+    trace.v3(v.x / 2.0 + 0.5 + 0.00001, v.y / 2.0 + 0.5 + 0.00001, v.z / 2.0 + 0.5 + 0.00001)
+}
+
+/// A normal of the world as the colour of a normal map.
+fn normal_color(f: BakeFace, tfm: trace.Affine, t: trace.Texel, normal: math.Vec3, p: Bake) -> math.Vec3 {
+    if p.normal_space is .Object { return compressed(trace.safe_normalize(tfm.inverse().dir(normal)), p) }
+    let n = if f.smooth { mixed(f.corner, t.u, t.v) } else { f.n }
+    let tangent = mixed([f.tangent[0].truncate(), f.tangent[1].truncate(), f.tangent[2].truncate()], t.u, t.v)
+    let sign = f.tangent[0].w * t.u + f.tangent[1].w * t.v + f.tangent[2].w * (1.0 - t.u - t.v)
+    let side = n.cross(tangent).scale(if sign < 0.0 { -1.0 } else { 1.0 })
+    let local = tfm.dir_transposed(normal)
+    // The inverse of the matrix with these three columns.
+    let det = tangent.dot(side.cross(n))
+    let inv = if det != 0.0 { 1.0 / det } else { 0.0 }
+    let out = trace.v3(side.cross(n).dot(local) * inv, n.cross(tangent).dot(local) * inv, tangent.cross(side).dot(local) * inv)
+    compressed(trace.safe_normalize(out), p)
+}

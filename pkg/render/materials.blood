@@ -10,6 +10,14 @@ pub struct Material {
     fallback: math.Vec3 = math.Vec3.ZERO
     textures: Vec<Texture> = []
     probes: Vec<Probe> = []
+    /// `SD_REQUIRES_WAVELENGTH`
+    dispersive: bool = false
+    /// Names that Attribute nodes look up on the object, and on the view layer.
+    object_names: Vec<str> = []
+    layer_names: Vec<str> = []
+    /// What those names stand for: one value for each object of the scene, one for the view layer.
+    object_values: Vec<(str, Vec<math.Vec4>)> = []
+    layer_values: Vec<(str, math.Vec4)> = []
 }
 
 pub struct Library {
@@ -54,7 +62,7 @@ priv fn point(s: trace.Shading) -> shade.ShadePoint {
     }
 }
 
-priv fn ray_info(p: trace.PathInfo) -> shade.RayInfo {
+priv fn ray_info(k: trace.Kernel, p: trace.PathInfo) -> shade.RayInfo {
     shade.RayInfo {
         camera: p.visibility & trace.VISIBLE_CAMERA != 0, shadow: p.visibility & trace.VISIBLE_SHADOW != 0,
         extinction: p.flag & trace.PATH_EXTINCTION != 0, diffuse_ancestor: p.flag & trace.PATH_DIFFUSE_ANCESTOR != 0,
@@ -63,6 +71,7 @@ priv fn ray_info(p: trace.PathInfo) -> shade.RayInfo {
         transmission: p.visibility & trace.VISIBLE_TRANSMIT != 0, volume_scatter: p.visibility & trace.VISIBLE_SCATTER != 0,
         depth: p.bounce.to_f32(), diffuse_depth: p.diffuse_bounce.to_f32(), glossy_depth: p.glossy_bounce.to_f32(),
         transparent_depth: p.transparent_bounce.to_f32(), transmission_depth: p.transmission_bounce.to_f32(), portal_depth: p.portal_bounce.to_f32(),
+        reflective_caustics: k.settings.caustics_reflective, refractive_caustics: k.settings.caustics_refractive,
     }
 }
 
@@ -80,7 +89,7 @@ fn shade_input(lib: Library, k: trace.Kernel, s: trace.Shading, path: trace.Path
     input.view = shade.ShadeView {
         world_to_camera: transform(k.camera.from_world), camera_to_world: transform(k.camera.world),
         world_to_window: window_transform(k.camera), orthographic: k.camera.lens is .Orthographic,
-        width: k.camera.width, height: k.camera.height, frame: lib.frame, seconds: lib.seconds, ray: ray_info(path),
+        width: k.camera.width, height: k.camera.height, frame: lib.frame, seconds: lib.seconds, ray: ray_info(k, path),
     }
     if s.object != trace.NONE {
         let ob = k.object(s.object)
@@ -128,8 +137,18 @@ fn geometry_attribute(k: trace.Kernel, s: trace.Shading, name: str) -> shade.Att
     shade.Attribute {}
 }
 
-fn attribute(k: trace.Kernel, s: trace.Shading, a: shade.AttributeRequest) -> shade.Attribute {
+fn attribute(mat: Material, k: trace.Kernel, s: trace.Shading, a: shade.AttributeRequest) -> shade.Attribute {
     match a.source {
+        .Object | .Instancer => {
+            if s.object != trace.NONE {
+                for (name, values) in mat.object_values { if name == a.name && s.object.to_u64() < values.len() { return shade.Attribute.color(values[s.object.to_u64()]) } }
+            }
+            shade.Attribute.color(math.Vec4.ZERO)
+        }
+        .ViewLayer => {
+            for (name, value) in mat.layer_values { if name == a.name { return shade.Attribute.color(value) } }
+            shade.Attribute.color(math.Vec4.ZERO)
+        }
         .Generated => geometry_attribute(k, s, "generated"),
         .Uv => geometry_attribute(k, s, if a.name.is_empty() { "uv" } else { a.name }),
         .ActiveColor => geometry_attribute(k, s, "color"),
@@ -149,6 +168,7 @@ fn attribute(k: trace.Kernel, s: trace.Shading, a: shade.AttributeRequest) -> sh
 
 priv fn evaluate(lib: Library, k: trace.Kernel, mut s: trace.Shading, path: trace.PathInfo, mat: Material, program: shade.Program) {
     let input = shade_input(lib, k, s, path)
+    if mat.dispersive { input.view.ray.rand_wavelength = path.rng.wavelength(k.sampler) }
     let textures = texture_values(lib, mat, k, s, input)
     let casts: Vec<(u64, [shade.Attribute; 5])> = []
     for i in 0..mat.probes.len() {
@@ -173,6 +193,7 @@ priv fn evaluate(lib: Library, k: trace.Kernel, mut s: trace.Shading, path: trac
     let scratch = shade.Scratch.new()
     let out = shade.Shading { lcg: s.lcg.state }
     program.eval(mut input, mut scratch, mut out)
+    if out.dispersive { s.flag |= trace.SR_DISPERSION }
     for i in 0..out.aovs.len() {
         if lib.aovs.find_index({ p => p.name == program.aovs[i] }) is .Some(j) {
             let pass: view Pass = lib.aovs[j]
@@ -219,6 +240,24 @@ impl trace.Materials for Library {
         let b = unpack(lobe)
         let color = if b is .Microfacet(v) { v.albedo(s.wi, reflection, transmission) } else { b.albedo(s.wi) }
         trace.mul3(color, lobe.weight)
+    }
+    fn dispersion(m: Self, r: f32) -> math.Vec3 { shade.dispersion_weight(r) }
+    fn is_disk(m: Self, lobe: trace.Lobe) -> bool { bssrdf(lobe).method == .Burley }
+    fn enter(m: Self, s: trace.Shading, lobe: trace.Lobe, r: math.Vec2) -> Option<math.Vec3> { enter(bssrdf(lobe), s.wi, r) }
+    fn scatter_medium(m: Self, lobe: trace.Lobe, throughput: math.Vec3) -> trace.ScatterMedium {
+        let b = bssrdf(lobe)
+        // `subsurface_random_walk`: the older fit does not reach negative anisotropy.
+        if b.anisotropy < 0.0 { b.method = .RandomWalk }
+        let v = b.medium(throughput)
+        trace.ScatterMedium { sigma_t: v.sigma_t, albedo: v.alpha, throughput: v.throughput, g: b.anisotropy }
+    }
+    fn disk_sample(m: Self, lobe: trace.Lobe, r: f32) -> (f32, f32) {
+        let v = shade.bssrdf_sample(bssrdf(lobe).radius, r)
+        (v.r, v.h)
+    }
+    fn disk_profile(m: Self, lobe: trace.Lobe, distance: f32) -> (math.Vec3, f32) {
+        let radius = bssrdf(lobe).radius
+        (shade.bssrdf_eval(radius, distance), shade.bssrdf_pdf(radius, distance))
     }
     fn phase_eval(m: Self, lobe: trace.Lobe, wi: math.Vec3, wo: math.Vec3) -> trace.LobeEval {
         response(phase(lobe).eval(wi, wo))
