@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender intern/cycles/kernel/integrator/{mnee,intersect_mnee}.h (Apache-2.0, Blender Foundation).
+//
+// Manifold next event estimation: a walk over glass surfaces that finds the one path from a lamp, through the
+// casters, to the receiver that obeys refraction at each surface.
+
+namespace trace
+
+const WALK_STEPS: u32 = 64
+const WALK_HITS: u32 = 10
+const WALK_CLOSE: f32 = 0.001
+const WALK_LEAST_STEP: f32 = 0.0001
+const WALK_MOST_CASTERS: u64 = 6
+const WALK_LEAST_DISTANCE: f32 = 0.001
+const WALK_LEAST_PROGRESS: f32 = 0.0001
+const WALK_LEAST_DETERMINANT: f32 = 0.0001
+
+// `PathRayMNEE`
+const CAUSTIC_VALID: u32 = 1
+const CAUSTIC_RECEIVED: u32 = 2
+const CAUSTIC_CULL: u32 = 4
+
+/// `ManifoldVertex`. `lobe` is the place of the refraction among the lobes there.
+@derive(Copy)
+priv struct Bend {
+    p: math.Vec3 = ZERO3
+    dp_du: math.Vec3 = ZERO3
+    dp_dv: math.Vec3 = ZERO3
+    n: math.Vec3 = ZERO3
+    ng: math.Vec3 = ZERO3
+    dn_du: math.Vec3 = ZERO3
+    dn_dv: math.Vec3 = ZERO3
+    hit: Hit = Hit {}
+    eta: f32 = 1.0
+    lobe: u64 = 0
+    offset: math.Vec2 = math.Vec2.ZERO
+    constraint: math.Vec2 = math.Vec2.ZERO
+    a: Mat2 = NO_MAT2
+    b: Mat2 = ONE_MAT2
+    c: Mat2 = NO_MAT2
+}
+
+@derive(Copy)
+priv struct Mat2 { x: f32, y: f32, z: f32, w: f32 }
+
+const NO_MAT2: Mat2 = Mat2 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+const ONE_MAT2: Mat2 = Mat2 { x: 1.0, y: 0.0, z: 0.0, w: 1.0 }
+
+priv fn Mat2.mul(a: Mat2, b: Mat2) -> Mat2 {
+    Mat2 { x: a.x * b.x + a.y * b.z, y: a.x * b.y + a.y * b.w, z: a.z * b.x + a.w * b.z, w: a.z * b.y + a.w * b.w }
+}
+priv fn Mat2.at(a: Mat2, b: math.Vec2) -> math.Vec2 { v2(a.x * b.x + a.y * b.y, a.z * b.x + a.w * b.y) }
+priv fn Mat2.sub(a: Mat2, b: Mat2) -> Mat2 { Mat2 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w } }
+priv fn Mat2.neg(a: Mat2) -> Mat2 { Mat2 { x: -a.x, y: -a.y, z: -a.z, w: -a.w } }
+priv fn Mat2.det(m: Mat2) -> f32 { m.x * m.w - m.y * m.z }
+
+@derive(Copy)
+priv struct Inverse { m: Mat2, det: f32 }
+
+/// The inverse, with a determinant of 0 when it is too small to trust.
+priv fn Mat2.inverse(m: Mat2) -> Inverse {
+    let det = m.det()
+    if det.abs() < WALK_LEAST_DETERMINANT { return Inverse { m: NO_MAT2, det: 0.0 } }
+    Inverse { m: Mat2 { x: m.w / det, y: -m.y / det, z: -m.z / det, w: m.x / det }, det }
+}
+
+/// A lamp reached through glass: what `direct_light` uses instead of a lamp in plain sight.
+@derive(Copy)
+struct Caustic { ls: LightSample, ray: Ray, count: u32, throughput: math.Vec3 }
+
+/// `mnee_setup_manifold_vertex`
+priv fn bend_at(k: Kernel, ray: Ray, h: Hit, eta: f32, lobe: u64, offset: math.Vec2) -> Bend {
+    let ob = k.object(h.object)
+    let t = k.triangle(h.object, h.prim, ray.time)
+    let n = k.normals_at(h.object, h.prim, ray.time)
+    let p = madd(madd(t.a, t.b.sub(t.a), h.u), t.c.sub(t.a), h.v)
+    if ob.flag & OB_APPLIED == 0 {
+        let tfm = k.transform_at(h.object, ray.time)
+        let itfm = if ob.flag & OB_MOTION != 0 { tfm.inverse() } else { ob.itfm }
+        p = tfm.kernel_point(p)
+        t = Tri { a: tfm.point(t.a), b: tfm.point(t.b), c: tfm.point(t.c) }
+        n = Tri { a: safe_normalize(itfm.dir_transposed(n.a)), b: safe_normalize(itfm.dir_transposed(n.b)), c: safe_normalize(itfm.dir_transposed(n.c)) }
+    }
+    let v = Bend { p, hit: h, eta, lobe, offset }
+    let du = t.b.sub(t.a)
+    let dv = t.c.sub(t.a)
+    v.ng = normalize(du.cross(dv))
+    if ob.flag & OB_NEGATIVE != 0 { v.ng = v.ng.neg() }
+    let sum = blend3(n.a, 1.0 - h.u - h.v, n.b, h.u, n.c, h.v)
+    let len = len3(sum)
+    v.n = v3(sum.x / len, sum.y / len, sum.z / len)
+    let inv = 1.0 / len
+    let nu = n.b.sub(n.a).scale(inv)
+    let nv = n.c.sub(n.a).scale(inv)
+    nu = nu.sub(v.n.scale(v.n.dot(nu)))
+    nv = nv.sub(v.n.scale(v.n.dot(nv)))
+    let scale = 1.0 / len3(du)
+    du = du.scale(scale)
+    nu = nu.scale(scale)
+    let lean = du.dot(dv)
+    dv = dv.sub(du.scale(lean))
+    nv = nv.sub(nu.scale(lean))
+    let scale = 1.0 / len3(dv)
+    dv = dv.scale(scale)
+    nv = nv.scale(scale)
+    let f = orthonormals(v.ng)
+    v.dp_du = f.t
+    v.dp_dv = f.b
+    let cos = du.dot(f.t)
+    let sin = -dv.dot(f.t)
+    v.dn_du = nu.scale(cos).sub(nv.scale(sin))
+    v.dn_dv = nu.scale(sin).add(nv.scale(cos))
+    v
+}
+
+@inline(always)
+priv fn off(v: math.Vec3, axis: math.Vec3) -> math.Vec3 { v.sub(axis.scale(axis.dot(v))) }
+
+@inline(always)
+priv fn rows(du: math.Vec3, dv: math.Vec3, s: math.Vec3, t: math.Vec3) -> Mat2 { Mat2 { x: du.dot(s), y: dv.dot(s), z: du.dot(t), w: dv.dot(t) } }
+
+/// `mnee_compute_constraint_derivatives`; false when two points are too close.
+priv fn constrain(mut v: [Bend; 6], count: u64, from: math.Vec3, fixed: bool, light: math.Vec3) -> bool {
+    for i in 0..count {
+        let q = v[i]
+        let wi = (if i == 0 { from } else { v[i - 1].p }).sub(q.p)
+        let ili = len3(wi)
+        if ili < WALK_LEAST_DISTANCE { return false }
+        ili = 1.0 / ili
+        wi = wi.scale(ili)
+        let wo = if i == count - 1 { if fixed { light } else { light.sub(q.p) } } else { v[i + 1].p.sub(q.p) }
+        let ilo = len3(wo)
+        if ilo < WALK_LEAST_DISTANCE { return false }
+        ilo = 1.0 / ilo
+        wo = wo.scale(ilo)
+        let eta = if wi.dot(q.ng) < 0.0 { 1.0 / q.eta } else { q.eta }
+        let h = wi.add(wo.scale(eta)).neg()
+        let ilh = 1.0 / len3(h)
+        h = h.scale(ilh)
+        ilo *= eta * ilh
+        ili *= ilh
+        let lean = q.dp_du.dot(q.n)
+        let s = q.dp_du.sub(q.n.scale(lean))
+        let inv = 1.0 / len3(s)
+        s = s.scale(inv)
+        let t = q.n.cross(s)
+        if i > 0 {
+            let du = off(off(v[i - 1].dp_du, wi).scale(ili), h).neg()
+            let dv = off(off(v[i - 1].dp_dv, wi).scale(ili), h).neg()
+            q.a = rows(du, dv, s, t)
+        }
+        let du = ZERO3
+        let dv = ZERO3
+        if i == count - 1 && fixed {
+            du = q.dp_du.neg().add(wi.scale(wi.dot(q.dp_du))).scale(ili)
+            dv = q.dp_dv.neg().add(wi.scale(wi.dot(q.dp_dv))).scale(ili)
+        } else {
+            du = q.dp_du.neg().scale(ili + ilo).add(wi.scale(wi.dot(q.dp_du) * ili)).add(wo.scale(wo.dot(q.dp_du) * ilo))
+            dv = q.dp_dv.neg().scale(ili + ilo).add(wi.scale(wi.dot(q.dp_dv) * ili)).add(wo.scale(wo.dot(q.dp_dv) * ilo))
+        }
+        du = off(du, h).neg()
+        dv = off(dv, h).neg()
+        let su = off(q.n.scale(q.dp_du.dot(q.dn_du)).add(q.dn_du.scale(lean)).scale(-inv), s)
+        let sv = off(q.n.scale(q.dp_du.dot(q.dn_dv)).add(q.dn_dv.scale(lean)).scale(-inv), s)
+        let tu = q.dn_du.cross(s).add(q.n.cross(su))
+        let tv = q.dn_dv.cross(s).add(q.n.cross(sv))
+        q.b = Mat2 { x: du.dot(s) + h.dot(su), y: dv.dot(s) + h.dot(sv), z: du.dot(t) + h.dot(tu), w: dv.dot(t) + h.dot(tv) }
+        if i + 1 < count {
+            let du = off(off(v[i + 1].dp_du, wo).scale(ilo), h).neg()
+            let dv = off(off(v[i + 1].dp_dv, wo).scale(ilo), h).neg()
+            q.c = rows(du, dv, s, t)
+        }
+        q.constraint = v2(s.dot(h) - q.offset.x, t.dot(h) - q.offset.y)
+        v[i] = q
+    }
+    true
+}
+
+/// `mnee_solve_matrix_h_to_x`
+priv fn solve(v: [Bend; 6], count: u64, mut dx: [math.Vec2; 6]) -> bool {
+    let inv: [Mat2; 6] = [NO_MAT2; 6]
+    let c: [math.Vec2; 6] = [math.Vec2.ZERO; 6]
+    for i in 0..count {
+        let l = v[i].b
+        c[i] = v[i].constraint
+        if i > 0 {
+            let a = v[i].a.mul(inv[i - 1])
+            l = l.sub(a.mul(v[i - 1].c))
+            c[i] = c[i].sub(a.at(c[i - 1]))
+        }
+        let r = l.inverse()
+        if r.det == 0.0 { return false }
+        inv[i] = r.m
+    }
+    let i = count
+    while i > 0 {
+        i -= 1
+        dx[i] = inv[i].at(if i + 1 < count { c[i].sub(v[i].c.at(dx[i + 1])) } else { c[i] })
+    }
+    true
+}
+
+/// `mnee_newton_solver`: moves the points until each obeys refraction. False when they do not settle.
+priv fn settle(k: Kernel, s: Shading, mut st: Stack, ls: LightSample, fixed: bool, mut v: [Bend; 6], count: u64) -> bool {
+    let light = if fixed { ls.d } else { ls.p }
+    let dx: [math.Vec2; 6] = [math.Vec2.ZERO; 6]
+    let next = v
+    let beta: f32 = 0.1
+    let fresh = true
+    // Cycles keeps this from one ray to the next once another object was in the way.
+    let tmin: f32 = 0.0
+    for _ in 0u32..WALK_STEPS {
+        if fresh {
+            if !constrain(mut v, count, s.p, fixed, light) { return false }
+            let worst: f32 = 0.0
+            for i in 0..count { worst = fmax(worst, (v[i].constraint.x * v[i].constraint.x + v[i].constraint.y * v[i].constraint.y).sqrt()) }
+            if worst < WALK_CLOSE { return true }
+            if !solve(v, count, mut dx) { return false }
+        }
+        let shorter = false
+        for i in 0..count {
+            let q = v[i]
+            let move_by = q.dp_du.scale(dx[i].x).add(q.dp_dv.scale(dx[i].y))
+            let to = q.p.sub(move_by.scale(beta))
+            if i == 0 && s.ng.dot(to.sub(s.p)) <= 0.0 { to = q.p.add(move_by.scale(beta)) }
+            let ray = Ray { p: s.p, d: ZERO3, time: s.time, dp: s.dp, self_object: s.object, self_prim: s.prim }
+            if i > 0 {
+                ray.p = v[i - 1].p
+                ray.self_object = v[i - 1].hit.object
+                ray.self_prim = v[i - 1].hit.prim
+            }
+            let way = normalize_len(to.sub(ray.p))
+            ray.d = way.d
+            ray.tmax = way.t * 2.0
+            ray.tmin = tmin
+            let found: Option<Hit> = .None
+            for _ in 0u32..WALK_HITS {
+                let h = k.nearest(ray, VISIBLE_TRANSMIT, mut st)
+                if h.prim == NONE { break }
+                if h.object == q.hit.object { found = .Some(h); break }
+                ray.self_object = h.object
+                ray.self_prim = h.prim
+                tmin = t_offset(h.t)
+                ray.tmin = tmin
+            }
+            let .Some(h) = found else { shorter = true; break }
+            next[i] = bend_at(k, ray, h, q.eta, q.lobe, q.offset)
+            if len3(next[i].p.sub(q.p)) < WALK_LEAST_PROGRESS { return false }
+        }
+        if !shorter {
+            for i in 0..count {
+                let q = next[i]
+                let wi = (if i == 0 { s.p } else { next[i - 1].p }).sub(q.p)
+                let wo = if i == count - 1 { if fixed { ls.d } else { ls.p.sub(q.p) } } else { next[i + 1].p.sub(q.p) }
+                if q.n.dot(wi) * q.n.dot(wo) >= 0.0 { shorter = true; break }
+            }
+        }
+        if shorter {
+            fresh = false
+            beta *= 0.5
+            if beta < WALK_LEAST_STEP { return false }
+            continue
+        }
+        for i in 0..count { v[i] = next[i] }
+        fresh = true
+        beta = fmin(1.0, 2.0 * beta)
+    }
+    false
+}
+
+/// `mnee_sample_bsdf_dh`: a tilt of the surface that its roughness allows.
+priv fn tilt(r: Refraction, xi: math.Vec2) -> math.Vec2 {
+    let alpha2: f32 = 0.0
+    let turn = SinCos { s: 0.0, c: 1.0 }
+    if r.alpha_x == r.alpha_y {
+        turn = fast_sincos(xi.y * TWO_PI)
+        alpha2 = r.alpha_x * r.alpha_x
+    } else {
+        let phi = (r.alpha_y / r.alpha_x * (TWO_PI * xi.y + PI * 0.5).tan()).atan()
+        if xi.y > 0.5 { phi += PI }
+        turn = fast_sincos(phi)
+        alpha2 = 1.0 / (turn.c * turn.c / (r.alpha_x * r.alpha_x) + turn.s * turn.s / (r.alpha_y * r.alpha_y))
+    }
+    let tan2 = alpha2 * (if r.beckmann { -(1.0 - xi.x).ln() } else { xi.x / (1.0 - xi.x) })
+    let sin = safe_sqrt(1.0 - 1.0 / (1.0 + tan2))
+    v2(turn.c * sin, turn.s * sin)
+}
+
+@derive(Copy)
+priv struct Transfer { area: f32, dh_dx: f32 }
+
+/// `mnee_compute_transfer_matrix`
+priv fn transfer(s: Shading, ls: LightSample, fixed: bool, v: [Bend; 6], count: u64) -> Option<Transfer> {
+    let u: [Mat2; 6] = [NO_MAT2; 6]
+    let l = v[0].b.inverse()
+    if l.det == 0.0 { return .None }
+    let det = l.det
+    for i in 1..count {
+        u[i - 1] = l.m.mul(v[i - 1].c)
+        l = v[i].b.sub(v[i].a.mul(u[i - 1])).inverse()
+        if l.det == 0.0 { return .None }
+        det *= l.det
+    }
+    let m = v[count - 1]
+    let a = normalize(m.dp_du.sub(m.n.scale(m.dp_du.dot(m.n))))
+    let b = m.n.cross(a)
+    let f = orthonormals(ls.ng)
+    let wi = (if count == 1 { s.p } else { v[count - 2].p }).sub(m.p)
+    wi = wi.scale(1.0 / len3(wi))
+    let eta = if wi.dot(m.ng) < 0.0 { 1.0 / m.eta } else { m.eta }
+    let scale: f32 = 1.0
+    let to_light = NO_MAT2
+    if fixed {
+        let wo = ls.d
+        let h = wi.add(wo.scale(eta)).neg()
+        let ilh = 1.0 / len3(h)
+        h = h.scale(ilh)
+        let ilo = -eta * ilh
+        let cos_t = wo.dot(m.n)
+        let sin_t = sin_from_cos(cos_t)
+        let cos_p = wo.dot(a)
+        let sin_p = sin_from_cos(cos_p)
+        let dt = a.scale(cos_p).add(b.scale(sin_p)).scale(cos_t).sub(m.n.scale(sin_t)).scale(ilo)
+        let dp = a.scale(-sin_p).add(b.scale(cos_p)).scale(ilo * sin_t)
+        to_light = rows(off(dt, h), off(dp, h), a, b)
+        scale = 1.0 / fmax(WALK_LEAST_DISTANCE, sin_t.abs())
+    } else {
+        let wo = ls.p.sub(m.p)
+        let ilo = 1.0 / len3(wo)
+        wo = wo.scale(ilo)
+        let h = wi.add(wo.scale(eta)).neg()
+        let ilh = 1.0 / len3(h)
+        h = h.scale(ilh)
+        ilo *= eta * ilh
+        to_light = rows(off(off(f.t, wo).scale(ilo), h).neg(), off(off(f.b, wo).scale(ilo), h).neg(), a, b)
+    }
+    let t = l.m.mul(to_light).neg()
+    let i = count - 1
+    while i > 0 {
+        i -= 1
+        t = u[i].mul(t).neg()
+    }
+    .Some(Transfer { area: t.det().abs() * scale, dh_dx: det.abs() })
+}
+
+/// `mnee_path_contribution`
+priv fn contribution<M: Materials>(k: Kernel, m: M, s: Shading, mut other: Shading, mut st: Stack, p: Path, mut ls: LightSample, fixed: bool, v: [Bend; 6], count: u64) -> Option<(math.Vec3, math.Vec3)> {
+    let first = normalize_len(v[0].p.sub(s.p))
+    let wo = first
+    let last = v[count - 1]
+    k.move_light_sample(mut ls, last.p, last.n, p.flag)
+    let throughput = ONE3.scale(ls.eval_fac / ls.pdf)
+    let .Some(t) = transfer(s, ls, fixed, v, count) else { return .None }
+    let near = wo.d.dot(v[0].n).abs() / sqr(wo.t)
+    throughput = throughput.scale(fmin(near * t.area, 2.0))
+    let ray = Ray { p: s.p, d: ZERO3, time: s.time, dp: s.dp, self_object: s.object, self_prim: s.prim, light_object: ls.object, light_prim: ls.prim }
+    let info = p.info()
+    info.visibility = VISIBLE_DIFFUSE
+    info.flag = 0
+    info.diffuse_bounce += 1
+    let (bounce, transmission) = (info.bounce, info.transmission_bounce)
+    for i in 0..count {
+        let q = v[i]
+        let way = normalize_len(q.p.sub(ray.p))
+        ray.d = way.d
+        ray.tmax = way.t
+        let h = k.nearest(ray, VISIBLE_TRANSMIT, mut st)
+        if h.prim != NONE && (h.object != q.hit.object || (ray.tmax - h.t).abs() > WALK_LEAST_DISTANCE) { return .None }
+        ray.self_object = q.hit.object
+        ray.self_prim = q.hit.prim
+        ray.p = q.p
+        let wi = wo.d.neg()
+        other.from_sample(k, q.p, q.n, wi, q.hit, wo.t, s.time)
+        info.transmission_bounce = transmission + i.to_u32()
+        info.bounce = bounce + 1 + i.to_u32()
+        other.evaluate(k, m, info, 4)
+        wo = normalize_len(if i == count - 1 { if fixed { ls.d } else { ls.p.sub(q.p) } } else { v[i + 1].p.sub(q.p) })
+        if q.lobe >= other.lobes.len() { return .None }
+        throughput = mul3(throughput, Materials.bend_weight(m, other.lobes[q.lobe], wi, wo.d))
+    }
+    .Some((throughput, first.d))
+}
+
+/// `integrate_surface_mnee` and `kernel_path_mnee_sample`: from the receiver `w.main` to a lamp that casts caustics.
+fn find_caustic<M: Materials>(k: Kernel, m: M, mut w: Worker, mut p: Path) -> Option<Caustic> {
+    if !k.lights.use_direct_light { return .None }
+    let s: view Shading = w.main
+    let .Some(ls) = k.sample_light(p.rng.d3(k.sampler, DIM_LIGHT), s.time, s.p, s.n, 0.0, s.object, false, p.bounce, p.flag, false) else { return .None }
+    if ls.kind == LIGHT_TRIANGLE || ls.d.dot(s.n) < 0.0 || !k.lights.lights[ls.prim.to_u64()].use_caustics { return .None }
+    let ray = Ray { p: s.p, d: ls.d, tmax: ls.t, time: s.time, dp: s.dp, self_object: s.object, self_prim: s.prim, light_object: ls.object, light_prim: ls.prim }
+    if ls.t != FLT_MAX {
+        let way = normalize_len(ls.p.sub(s.p))
+        ray.d = way.d
+        ray.tmax = way.t
+    }
+    let info = p.info()
+    info.visibility = VISIBLE_DIFFUSE
+    info.flag = 0
+    let v: [Bend; 6] = [Bend {}; 6]
+    let count: u64 = 0
+    let dispersive = false
+    for _ in 0u32..WALK_HITS {
+        let h = k.nearest(ray, VISIBLE_TRANSMIT, mut w.stack)
+        if h.prim == NONE { break }
+        if k.object(h.object).flag & OB_CASTER != 0 {
+            if count >= WALK_MOST_CASTERS || h.kind & PRIM_TRIANGLE == 0 { return .None }
+            w.other.from_hit(k, ray, h)
+            if w.other.shader & SHADER_SMOOTH == 0 { return .None }
+            w.other.evaluate(k, m, info, 4)
+            if w.other.flag & SR_DISPERSION != 0 { dispersive = true }
+            let found = false
+            for i in 0..w.other.lobes.len() {
+                let .Some(r) = Materials.refraction(m, w.other.lobes[i]) else { continue }
+                let eta = if w.other.flag & SR_BACKFACING != 0 { 1.0 / r.ior } else { r.ior }
+                let offset = if r.alpha_x > 0.0 && r.alpha_y > 0.0 { tilt(r, p.rng.d2(k.sampler, DIM_BSDF)) } else { math.Vec2.ZERO }
+                v[count] = bend_at(k, ray, h, eta, i, offset)
+                count += 1
+                found = true
+                break
+            }
+            if !found { return .None }
+        }
+        ray.self_object = h.object
+        ray.self_prim = h.prim
+        ray.tmin = t_offset(h.t)
+    }
+    p.caustic &= ~CAUSTIC_VALID
+    let casters = count.to_u32()
+    if count == 0 || p.transmission_bounce + casters - 1 >= k.settings.transmission_bounces + 1
+        || p.diffuse_bounce + 1 >= k.settings.diffuse_bounces + 1 || p.bounce + casters >= k.settings.max_bounces + 1 { return .None }
+    p.caustic |= CAUSTIC_VALID
+    let fixed = ls.t == FLT_MAX || (ls.kind == LIGHT_AREA && k.lights.lights[ls.prim.to_u64()].tan_half_spread == 0.0)
+    if !settle(k, w.main, mut w.stack, ls, fixed, mut v, count) { return .None }
+    let .Some((throughput, d)) = contribution(k, m, w.main, mut w.other, mut w.stack, p, mut ls, fixed, v, count) else { return .None }
+    if dispersive && p.flag & PATH_SPECTRAL == 0 { throughput = mul3(throughput, Materials.dispersion(m, p.rng.wavelength(k.sampler))) }
+    let skip_self = true
+    let ray = shadow_ray(k, w.other, ls, w.other.leave_towards(k, ls.d, mut skip_self), skip_self)
+    ls.d = d
+    .Some(Caustic { ls, ray, count: casters, throughput })
+}
+
+/// The culling at the start of `intersect_closest`: a caster seen after a receiver had its light found by the walk.
+fn Path.track_caustics(mut p: Path, k: Kernel) {
+    let flag: u32 = if p.visibility & VISIBLE_CAMERA == 0 && p.hit.object != NONE { k.object(p.hit.object).flag } else { 0 }
+    let received = p.caustic & CAUSTIC_RECEIVED != 0
+    p.caustic &= ~CAUSTIC_CULL
+    if flag & OB_CASTER != 0 && received { p.caustic |= CAUSTIC_CULL }
+    if flag & OB_RECEIVER != 0 { p.caustic |= CAUSTIC_RECEIVED }
+}
+
+/// The world's part of the culling in `shade_background`.
+fn Kernel.world_casts_caustics(k: Kernel) -> bool {
+    k.lights.use_background_mis && k.lights.lights.any({ l => l.kind == LIGHT_BACKGROUND && l.use_caustics })
+}
