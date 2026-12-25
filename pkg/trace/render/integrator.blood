@@ -61,6 +61,8 @@ struct Path {
     portal_bounce: u32 = 0
     volume_bounce: u32
     volume_bounds: u32
+    /// `CAUSTIC_*` bits.
+    caustic: u32 = 0
     throughput: math.Vec3
     continuation: f32
     mis_pdf: f32
@@ -72,6 +74,8 @@ struct Path {
     diffuse: math.Vec3
     glossy: math.Vec3
     optical_depth: f32
+    /// `denoising_feature_throughput`
+    denoising: math.Vec3
     inside: Inside
 }
 
@@ -119,6 +123,7 @@ fn Path.add_emission(p: Path, k: Kernel, f: Film, mut row: [f32], l: math.Vec3, 
     let v = k.clamp_light(l, p.bounce.to_i32() - 1)
     let a = p.arrival()
     f.add_combined(k, mut row, a, v, 0.0)
+    f.add_denoising_light(mut row, p, v)
     f.add_light(mut row, a, v, PASS_EMISSION, group)
 }
 
@@ -236,13 +241,14 @@ fn Path.initial(k: Kernel, ray: Ray, pixel: u32, sample: u32, at: u64) -> Path {
         phase: .Intersect, ray, hit: Hit {}, at, rng: Rng { pixel, offset: DIM_BOUNCE, sample }, visibility: VISIBLE_CAMERA,
         flag: PATH_MIS_SKIP | PATH_TRANSPARENT_BACKGROUND, bounce: 0, diffuse_bounce: 0, glossy_bounce: 0, transmission_bounce: 0,
         transparent_bounce: 0, volume_bounce: 0, volume_bounds: 0, throughput: ONE3, continuation: 1.0, mis_pdf: 0.0, min_pdf: FLT_MAX,
-        mis_n: ZERO3, mis_object: k.background_object, previous_dt: 0.0, diffuse: ZERO3, glossy: ZERO3, optical_depth: 0.0, inside: OUTSIDE,
+        mis_n: ZERO3, mis_object: k.background_object, previous_dt: 0.0, diffuse: ZERO3, glossy: ZERO3, optical_depth: 0.0, denoising: ONE3, inside: OUTSIDE,
     }
 }
 
 /// `integrator_megakernel`: runs a path and the shadow catcher path that may split off it.
 fn trace_path<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], first: Path) {
     let p = first
+    if f.denoising { p.flag |= PATH_DENOISING }
     w.split.clear()
     if p.phase is .Surface { split_catcher(k, f, mut w, mut row, mut p) }
     loop {
@@ -318,7 +324,8 @@ priv fn intersect(k: Kernel, mut w: Worker, mut p: Path) {
         }
     }
     let h = k.nearest(ray, p.sees(), mut w.stack)
-    if k.lights.hittable { k.hit_lamps(ray, p.visibility, p.flag, p.hit, p.mis_object, mut h) }
+    if k.use_caustics { p.track_caustics(k) }
+    if k.lights.hittable { k.hit_lamps(ray, p.visibility, p.flag, p.hit, p.mis_object, p.caustic & CAUSTIC_CULL != 0, mut h) }
     p.hit = h
 }
 
@@ -393,7 +400,7 @@ priv fn shade_background<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, 
     if k.lights.has_sun {
         for i in 0..k.lights.num_lights {
             let l = k.lights.lights[i.to_u64()]
-            if l.kind != LIGHT_SUN || l.shader & SHADER_USE_MIS == 0 { continue }
+            if l.kind != LIGHT_SUN || l.shader & SHADER_USE_MIS == 0 || (p.caustic & CAUSTIC_CULL != 0 && l.use_caustics) { continue }
             let e = eval_sun(l, p.ray.d)
             if e.eval_fac == 0.0 || !light_visible(l.shader, p.visibility, p.flag) { continue }
             if p.visibility & VISIBLE_CAMERA == 0 && !k.linked(p.mis_object, l.object) { continue }
@@ -406,7 +413,7 @@ priv fn shade_background<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, 
     let hole = k.world.transparent && p.flag & PATH_TRANSPARENT_BACKGROUND != 0
     let l = ZERO3
     if !hole || f.has(PASS_BACKGROUND) {
-        l = world_light(k, m, mut w.other, p)
+        if p.caustic & CAUSTIC_CULL == 0 || !k.world_casts_caustics() { l = world_light(k, m, mut w.other, p) }
         if p.is_late(k) { l = l.scale(k.settings.ao_factor) }
         if k.lights.use_background_mis && p.flag & PATH_MIS_SKIP == 0 {
             l = l.scale(p.lamp_weight(k, k.background_object, k.background_pdf(p.ray.p, p.ray.d)))
@@ -416,7 +423,9 @@ priv fn shade_background<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, 
     let a = p.arrival()
     if hole { f.add_clear(k, mut row, p.at, p.flag, average3(p.throughput)) }
     else if p.flag & PATH_CATCHER_BACKGROUND == 0 { f.add_combined(k, mut row, a, l, 0.0) }
+    f.add_denoising_light(mut row, p, l)
     f.add_light(mut row, a, l, PASS_BACKGROUND, k.world.lightgroup)
+    f.add_denoising_background(k, mut row, p)
     if f.data && p.rng.sample == 0 && p.flag & (PATH_TRANSPARENT_BACKGROUND | PATH_SINGLE_PASS_DONE | PATH_CATCHER_PASS) == PATH_TRANSPARENT_BACKGROUND {
         f.set1(mut row, p.at, PASS_DEPTH, 0.0)
         f.set1(mut row, p.at, PASS_OBJECT_ID, 0.0)
@@ -497,7 +506,7 @@ priv fn write_data<M: Materials>(k: Kernel, m: M, f: Film, mut row: [f32], mut p
 /// The part of `integrate_surface` that a way out from under a surface skips. False ends the path.
 priv fn surface_before_light<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut p: Path, flag: u32) -> bool {
     if k.settings.bake_filter is .Some(filter) { w.main.filter_bake(filter, p.visibility & VISIBLE_CAMERA != 0) }
-    w.main.blur_lobes(k, m, p.min_pdf)
+    if p.caustic & CAUSTIC_VALID == 0 { w.main.blur_lobes(k, m, p.min_pdf) }
     let hole = (w.main.flag & SR_HOLDOUT != 0 || w.main.object_flag & OB_HOLDOUT != 0) && flag & PATH_TRANSPARENT_BACKGROUND != 0
     if hole {
         let cut = w.main.holdout()
@@ -507,12 +516,14 @@ priv fn surface_before_light<M: Materials>(k: Kernel, m: M, f: Film, mut w: Work
     if w.main.flag & SR_EMISSION != 0 { surface_emission(k, f, mut row, p, w.main) }
     if !p.pay_for_survival() { return false }
     write_data(k, m, f, mut row, mut p, w.main)
+    if flag & PATH_DENOISING != 0 && flag & PATH_CATCHER_PASS == 0 { f.add_denoising_surface(k, m, mut row, mut p, w.main, flag) }
     true
 }
 
 /// `integrate_surface`: what a surface adds, and where the path goes from it. `LABEL_NONE` ends the path.
 priv fn shade_surface<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], mut p: Path) -> u32 {
     w.main.from_hit(k, p.ray, p.hit)
+    let caustic: Option<Caustic> = if k.use_caustics && w.main.object_flag & OB_RECEIVER != 0 { find_caustic(k, m, mut w, mut p) } else { .None }
     let flag = p.flag
     let label = LABEL_NONE
     if w.main.shader_flag & SD_ONLY_VOLUME == 0 {
@@ -528,11 +539,13 @@ priv fn shade_surface<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut
             w.main.way_out(m, w.main.shader_flag & SD_SUBSURFACE_BUMP != 0)
             p.flag &= ~PATH_SUBSURFACE
         } else if !surface_before_light(k, m, f, mut w, mut row, mut p, flag) { return LABEL_NONE }
-        direct_light(k, m, f, mut w, mut row, p)
+        direct_light(k, m, f, mut w, mut row, p, caustic)
         if f.has(PASS_AO) || k.settings.ao_additive != 0.0 { ambient_occlusion(k, m, f, mut w, mut row, p) }
         label = bounce(k, m, w.main, mut w.stack, mut p)
     } else {
-        if !p.pay_for_survival() || !p.next_volume() { return LABEL_NONE }
+        if !p.pay_for_survival() { return LABEL_NONE }
+        if p.bounce == 0 || f.follow_reflections { f.add1(mut row, p.at, PASS_DENOISING_DEPTH, denoising_depth(k, f, p, w.main)) }
+        if !p.next_volume() { return LABEL_NONE }
         p.ray.tmin = t_offset(w.main.ray_length)
         label = LABEL_TRANSMIT | LABEL_TRANSPARENT
     }
@@ -558,32 +571,48 @@ priv fn surface_emission(k: Kernel, f: Film, mut row: [f32], p: Path, s: Shading
 }
 
 /// `integrate_surface_direct_light`: picks a light, a point on it, and sends a shadow ray there.
-priv fn direct_light<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], p: Path) {
+priv fn direct_light<M: Materials>(k: Kernel, m: M, f: Film, mut w: Worker, mut row: [f32], p: Path, caustic: Option<Caustic>) {
     if !k.lights.use_direct_light || w.main.flag & SR_BSDF_HAS_EVAL == 0 { return }
-    let r = p.rng.d3(k.sampler, DIM_LIGHT)
-    let transmits = w.main.flag & SR_HAS_TRANSMISSION != 0
-    let .Some(ls) = k.sample_light(r, w.main.time, w.main.p, w.main.n, 0.0, w.main.object, transmits, p.bounce, p.flag, false) else { return }
+    let ls = LightSample {}
+    if caustic is .Some(c) { ls = c.ls } else {
+        let r = p.rng.d3(k.sampler, DIM_LIGHT)
+        let transmits = w.main.flag & SR_HAS_TRANSMISSION != 0
+        let .Some(found) = k.sample_light(r, w.main.time, w.main.p, w.main.n, 0.0, w.main.object, transmits, p.bounce, p.flag, false) else { return }
+        ls = found
+    }
     let through = ls.d.dot(w.main.n) < 0.0
     if ls.prim == w.main.prim && ls.object == w.main.object && ls.kind == LIGHT_TRIANGLE {
         if ls.d.dot(if through { w.main.ng.neg() } else { w.main.ng }) > 0.0 { return }
     }
+    // The walk from a receiver already brings the light that comes through a caster.
+    if k.use_caustics && caustic is .None && through && w.main.object_flag & OB_CASTER != 0 && ls.kind != LIGHT_TRIANGLE
+        && k.lights.lights[ls.prim.to_u64()].use_caustics { return }
     let e = w.main.eval_all(k, m, ls.d, ls.shader)
     w.main.lcg.state = e.lcg
     let shader: view Shader = k.shaders[(ls.shader & SHADER_MASK).to_u64()]
     let known = if shader.constant_emission { shader.emission } else { ONE3 }
     if ls.kind != LIGHT_TRIANGLE { known = mul3(known, k.lights.lights[ls.prim.to_u64()].strength) }
-    let v = e.eval.times(known.scale(ls.eval_fac / ls.pdf * power_heuristic(ls.pdf, e.pdf)))
+    let v = e.eval.times(if caustic is .Some(c) { mul3(known, c.throughput) } else { known.scale(ls.eval_fac / ls.pdf * power_heuristic(ls.pdf, e.pdf)) })
     if is_zero3(v.sum) { return }
-    if shader.constant_emission {
+    if shader.constant_emission && caustic is .None {
         let keep = k.keep_light(p.rng, v.sum)
         if keep == 0.0 { return }
         v = v.times(v3(keep, keep, keep))
     }
-    let skip_self = true
-    let ray = shadow_ray(k, w.main, ls, w.main.leave_towards(k, ls.d, mut skip_self), skip_self)
-    ray.dd = k.widen(p.ray.dd, e.roughness_sq)
-    if skip_self { ray.p = k.offset_ray(w.main, ray.p, ray.d, SHADOW_EPSILON) }
+    let ray = p.ray
+    if caustic is .Some(c) { ray = c.ray } else {
+        let skip_self = true
+        ray = shadow_ray(k, w.main, ls, w.main.leave_towards(k, ls.d, mut skip_self), skip_self)
+        ray.dd = k.widen(p.ray.dd, e.roughness_sq)
+    }
+    if ray.self_object != NONE { ray.p = k.offset_ray(w.main, ray.p, ray.d, SHADOW_EPSILON) }
     let q = p.shadow(ray, v.sum, ls.group)
+    if caustic is .Some(c) {
+        q.bounce += c.count.to_i32()
+        q.info.bounce += c.count
+        q.info.diffuse_bounce += 1
+        q.info.transmission_bounce += c.count - 1
+    }
     if through { q.inside.cross(w.main) }
     q.flag = p.flag
     if p.flag & PATH_ANY_PASS == 0 {

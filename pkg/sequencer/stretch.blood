@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports src/finer/{R3Stretcher.cpp,PhaseAdvance.h,Peak.h}, src/common/{Window.h,StretchCalculator.cpp} of
+// the Rubber Band Library 4.0.0, for sound that is heard as it comes, and
+// extern/audaspace/src/fx/{TimeStretchPitchScale,AnimateableTimeStretchPitchScale}Reader.cpp.
+
+namespace sequencer
+
+/// What matters more when a pitch is changed.
+@derive(Copy, std.Eq)
+pub enum StretchQuality { High, Fast, Consistent }
+
+/// One transform of a channel.
+@derive(std.Default)
+priv struct Scale {
+    size: Vec<f64> = [], phase: Vec<f64> = [], out: Vec<f64> = [], before: Vec<f64> = [], kick: Vec<f64> = [],
+    /// Sound that is not finished, and how much of it there is.
+    sum: Vec<f64> = [], fill: u64 = 0,
+    peaks: Vec<u64> = [], old_peaks: Vec<u64> = [], came: Vec<f64> = [], left: Vec<f64> = [], free: Vec<f64> = [],
+}
+
+/// What the channels share of a transform.
+priv struct Scaler { n: u64, f: Fourier, window: Vec<f64>, back: Vec<f64>, gain: f64 }
+
+priv struct Lane {
+    scales: Vec<Scale> = []
+    ahead_size: Vec<f64> = [], ahead_phase: Vec<f64> = [], is_ahead: bool = false
+    sorter: Sorter
+    kinds: Vec<u8> = []
+    majority: Majority = Majority {}
+    now: Parts = Parts {}, last: Parts = Parts {}, next: Parts = Parts {}
+    advice: Advice = Advice {}
+    input: Vec<f32> = [], output: Vec<f32> = []
+}
+
+/// Changes the length and the pitch of a sound, each without the other.
+pub struct Stretcher {
+    channels: u64
+    quality: StretchQuality
+    /// Voices keep their character when their pitch changes.
+    keeps_formants: bool
+    time: f64
+    pitch: f64
+    priv guide: Guide
+    priv lanes: Vec<Lane> = []
+    priv scalers: Vec<Scaler> = []
+    priv bender: Bender
+    priv source: u64 = 0
+    priv least_hop: f64, priv most_hop: f64, priv most_in: f64, priv most_ahead: f64
+    priv room: u64 = 0
+    priv hop: i64 = 1, priv last_in: i64 = 1, priv last_out: i64 = 1
+    priv looks_ahead: bool = true
+    priv even: u64 = 0
+    priv is_new: bool = true, priv is_done: bool = false
+    // Where the output should be by now: StretchCalculator.
+    priv was_ratio: f64 = 1.0, priv was_time: f64 = 1.0, priv is_first: bool = true
+    priv heard: i64 = 0, priv said: f64 = 0.0, priv mark_in: i64 = 0, priv mark_out: i64 = 0
+}
+
+priv fn hann(n: u64) -> Vec<f64> { [0.5 - 0.5 * (2.0 * std.f64.PI * i.to_f64() / n.to_f64()).cos() for i in 0..n] }
+
+/// Olli Niemitalo's window, which rises late and falls early.
+priv fn niemitalo(n: u64) -> Vec<f64> {
+    let a: [f64; 11] = [2.57392230162633461887, -1.58661480271141974718, -1.93437090055110760822, 3.26617449847621266201, -0.92126091064427817479, -1.19953922321306438725, 0.99132076607048635886, -0.04028033685700077582, -0.21882110175036428856, 0.06025986430527170007, 0.00920984524892982936]
+    let b: [f64; 11] = [0.0, 3.80257516644523141380, -3.27163999159752183488, -0.30335261753524439543, 2.33100177294084742741, -1.25098147932225423062, -0.34506787787355830410, 0.55461815542612269425, -0.10756484378756643594, -0.05777077835678736534, 0.01501989089735343216]
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let (quarter, eighth) = (n / 4, n / 8)
+    for k in 0..n - eighth - quarter {
+        let x = 2.0 * std.f64.PI * (((k + quarter).to_f64() + 0.5) / n.to_f64() - 1.75)
+        let y = a[0]
+        for i in 1u64..11 { y += a[i] * (i.to_f64() * x).cos() + b[i] * (i.to_f64() * x).sin() }
+        out.push(y)
+    }
+    for i in 0..eighth { let j = eighth - 1 - i; out.push((1.0 - out[n / 2 - 1 - j] * out[n / 2 + j]) / out[n / 4 + j]) }
+    while out.len() < n { out.push(0.0) }
+    out
+}
+
+priv fn Scaler.new(n: u64, short: bool) -> Scaler {
+    let bent = !short && n >= 1024 && n <= 2048
+    let window = if bent { niemitalo(n) } else { hann(n) }
+    let back = if bent { [window[n - 1 - i] for i in 0..n] } else if !short && n > 2048 { hann(n / 2) } else { hann(n) }
+    let gain: f64 = 0.0
+    let off = (n - back.len()) / 2
+    for i in 0..back.len() { gain += window[i + off] * back[i] }
+    Scaler { n, f: Fourier.new(n), window, back, gain }
+}
+
+priv fn nothing(n: u64) -> Vec<f64> { Vec.filled(n, 0.0) }
+
+priv fn Scale.new(n: u64, longest: u64) -> Scale {
+    let bins = n / 2 + 1
+    Scale {
+        size: nothing(bins), phase: nothing(bins), out: nothing(bins), before: nothing(bins), kick: nothing(bins), sum: nothing(longest),
+        peaks: Vec.filled(bins, 0), old_peaks: [i for i in 0..bins], came: nothing(bins), left: nothing(bins), free: nothing(bins),
+    }
+}
+
+/// The next power of 2 above a part of the rate.
+priv fn part_of(rate: f64, by: f64) -> f64 { power_above(rate / by).to_f64() }
+
+priv fn clear(mut v: Vec<f64>) { for i in 0..v.len() { v[i] = 0.0 } }
+
+pub fn Stretcher.new(channels: u64, rate: f64, time: f64, pitch: f64, quality: StretchQuality, keeps_formants: bool) -> Stretcher {
+    let short = quality == .Fast
+    let rate = std.f64.clamp(rate, 8000.0, 192000.0)
+    let guide = Guide.new(rate, short)
+    let s = Stretcher {
+        channels, quality, keeps_formants, time, pitch, guide, bender: Bender.new(channels, rate),
+        least_hop: part_of(rate, if short { 256.0 } else { 512.0 }), most_hop: if short { part_of(rate, 128.0) * 5.0 / 4.0 } else { part_of(rate, 128.0) },
+        most_ahead: part_of(rate, if short { 128.0 } else { 64.0 }), most_in: if short { part_of(rate, 64.0) * 3.0 / 2.0 } else { part_of(rate, 32.0) },
+    }
+    s.source = std.num.max(guide.longest(), guide.middle + s.most_ahead.to_u64())
+    s.room = 2 * std.num.max(s.most_in.to_u64(), s.most_hop.to_u64())
+    let sizes: Vec<u64> = if short { [guide.middle] } else { [guide.middle / 2, guide.middle, guide.middle * 2] }
+    for n in sizes { s.scalers.push(Scaler.new(n, short)) }
+    let count = (guide.middle.to_f64() * std.f64.min(16000.0, rate / 2.0) / rate).floor().to_u64()
+    for _ in 0..channels {
+        let l = Lane { sorter: Sorter.new(count, if short { 7 } else { 9 }), kinds: Vec.filled(count, 2), ahead_size: nothing(guide.middle / 2 + 1), ahead_phase: nothing(guide.middle / 2 + 1) }
+        for n in sizes { l.scales.push(Scale.new(n, guide.longest())) }
+        s.lanes.push(move l)
+    }
+    s.plan()
+    s
+}
+
+pub fn Stretcher.reset(mut s: Stretcher) {
+    s.last_in = 1
+    s.last_out = 1
+    s.even = 0
+    s.is_new = true
+    s.is_done = false
+    s.was_ratio = 1.0
+    s.was_time = 1.0
+    s.is_first = true
+    s.heard = 0
+    s.said = 0.0
+    s.mark_in = 0
+    s.mark_out = 0
+    s.bender.reset()
+    for l in mut s.lanes {
+        l.is_ahead = false
+        l.sorter.reset()
+        for i in 0..l.kinds.len() { l.kinds[i] = 2 }
+        l.now = Parts {}
+        l.last = Parts {}
+        l.next = Parts {}
+        l.input = []
+        l.output = []
+        for x in mut l.scales {
+            clear(mut x.before)
+            clear(mut x.kick)
+            clear(mut x.sum)
+            clear(mut x.came)
+            clear(mut x.left)
+            x.fill = 0
+            for i in 0..x.old_peaks.len() { x.old_peaks[i] = 0 }
+        }
+    }
+    s.plan()
+}
+
+pub fn Stretcher.set_time(mut s: Stretcher, ratio: f64) { if ratio != s.time { s.time = ratio; s.plan() } }
+
+/// calculateHop: how far to go in the sound from one moment to the next.
+priv fn Stretcher.plan(mut s: Stretcher) {
+    let ratio = s.time * s.pitch
+    let out: f64 = 256.0
+    if ratio > 1.5 { out = std.f64.pow(2.0, 8.0 + 2.0 * (ratio - 0.5).log10()) } else if ratio < 1.0 { out = std.f64.pow(2.0, 8.0 + 2.0 * ratio.log10()) }
+    if s.guide.short { out *= 2.0 }
+    out = std.f64.max(std.f64.min(out, s.most_hop), s.least_hop)
+    s.hop = std.f64.min(std.f64.max(out / ratio, 1.0), s.most_in).floor().to_i64()
+    s.looks_ahead = s.hop.to_f64() < s.most_ahead
+    if s.is_new { s.last_in = s.hop; s.last_out = (s.hop.to_f64() * ratio).round().to_i64() }
+}
+
+/// Whether the rate is changed before the stretching, and after it.
+priv fn Stretcher.bends(s: Stretcher) -> (bool, bool) {
+    if s.quality == .Consistent { return (false, true) }
+    if s.pitch == 1.0 { return (false, false) }
+    let before = (s.pitch < 1.0) == (s.quality == .High)
+    (before, !before)
+}
+
+/// Silence to begin with, and how much of the output comes from it.
+pub fn Stretcher.pad(s: Stretcher) -> (u64, u64) {
+    let half = s.source / 2
+    if s.bends().0 { ((half.to_f64() * s.pitch).ceil().to_u64(), half) } else { (half, (half.to_f64() / s.pitch).ceil().to_u64()) }
+}
+
+/// How many more frames of the sound have to come before there is something to hear.
+pub fn Stretcher.wants(s: Stretcher) -> u64 {
+    let have = s.lanes[0].input.len()
+    if !s.lanes[0].output.is_empty() || have >= s.source { return 0 }
+    let n = s.source - have
+    if s.bends().0 { (n.to_f64() * s.pitch).ceil().to_u64() } else { n }
+}
+
+/// Frames that can be taken, or none when there will be no more.
+pub fn Stretcher.ready(s: Stretcher) -> Option<u64> {
+    let n = s.lanes[0].output.len()
+    if n == 0 && s.is_done { .None } else { .Some(n) }
+}
+
+/// Takes `n` frames, one sample for each channel and then the next.
+pub fn Stretcher.take(mut s: Stretcher, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n * s.channels)
+    for i in 0..n {
+        if s.channels == 2 {
+            let (m, d) = (s.lanes[0].output[i], s.lanes[1].output[i])
+            out.push(m + d)
+            out.push(m - d)
+        } else { for c in 0..s.channels { out.push(s.lanes[c].output[i]) } }
+    }
+    for l in mut s.lanes { l.output = l.output.view_of()[n..].to_vec() }
+    out
+}
+
+/// Gives the next frames of the sound. `last` says that these are the last ones.
+pub fn Stretcher.give(mut s: Stretcher, x: [f32], last: bool) {
+    if s.is_done { return }
+    let channels = s.channels
+    let frames = x.len() / channels
+    if frames == 0 { if last { s.consume(true) } }
+    let bends = s.bends().0
+    let at: u64 = 0
+    while at < frames {
+        let n = frames - at
+        if bends { n = std.num.max(std.num.min(n, (s.room.to_f64() * s.pitch).floor().to_u64()), 1) }
+        let part: Vec<f32> = Vec.with_capacity(n * channels)
+        for i in at..at + n {
+            if channels == 2 {
+                let (a, b) = (x[i * 2], x[i * 2 + 1])
+                part.push((a + b) / 2.0)
+                part.push((a - b) / 2.0)
+            } else { for c in 0..channels { part.push(x[i * channels + c]) } }
+        }
+        at += n
+        if bends { part = s.bender.read(part, s.room, 1.0 / s.pitch, last && at >= frames) }
+        for i in 0..part.len() { s.lanes[i % channels].input.push(part[i]) }
+        s.consume(last && at >= frames)
+    }
+    s.is_new = false
+    if last { s.is_done = true }
+}
+
+/// StretchCalculator::calculateSingle: how far to go in the output, so that it stays in time.
+priv fn Stretcher.next_out(mut s: Stretcher, by: f64) -> i64 {
+    let ratio = s.time / by
+    let hop = s.hop.to_f64()
+    if !s.is_first && ratio != s.was_ratio {
+        let out = (s.mark_out.to_f64() + (s.heard - s.mark_in).to_f64() * s.was_time).round().to_i64()
+        s.mark_in = s.heard
+        s.mark_out = out
+    }
+    s.is_first = false
+    s.was_ratio = ratio
+    s.was_time = s.time
+    let wanted = (s.mark_out.to_f64() + (s.heard - s.mark_in).to_f64() * s.time).round().to_i64()
+    let off = s.said.round().to_i64() - wanted
+    let rate = s.guide.rate.round()
+    let back = if off > 1000 || off < -1000 { off.to_f64() / (rate / 10.0 / hop) } else if off > 100 || off < -100 { off.to_f64() / (rate / 20.0 / hop) } else { off.to_f64() / 4.0 }
+    let out = std.f64.round_ties_even(std.f64.round_ties_even(hop * ratio) - back).to_i64()
+    let (least, most) = (std.f64.round_ties_even(hop * ratio * 0.3).to_i64(), std.f64.round_ties_even(hop * ratio * 2.0).to_i64())
+    out = std.num.max(if out < least { least } else if out > most { most } else { out }, 0)
+    s.heard += s.hop
+    s.said += out.to_f64() * by
+    out
+}
+
+priv fn Stretcher.consume(mut s: Stretcher, last: bool) {
+    let hop = s.hop
+    let bends = s.bends().1
+    let out = std.num.max(s.next_out(s.bender.effective(1.0 / s.pitch)), 1)
+    let top = s.scalers.len() - 1
+    loop {
+        let have = s.lanes[0].input.len()
+        if have < s.source && (!last || (have == 0 && s.lanes[0].scales[top].fill == 0)) { return }
+        for c in 0..s.channels { s.analyse(c, hop) }
+        for k in 0..s.scalers.len() { s.advance(k) }
+        for c in 0..s.channels { s.hold_kick(c) }
+        let mixed: Vec<Vec<f32>> = [s.speak(c, out, have == 0) for c in 0..s.channels]
+        if bends {
+            let part: Vec<f32> = Vec.with_capacity(out.to_u64() * s.channels)
+            for i in 0..out.to_u64() { for c in 0..s.channels { part.push(mixed[c][i]) } }
+            let ends = last && have.to_i64() < hop && s.lanes[0].scales[top].fill <= out.to_u64()
+            let bent = s.bender.read(part, s.room, 1.0 / s.pitch, ends)
+            for i in 0..bent.len() { s.lanes[i % s.channels].output.push(bent[i]) }
+        } else { for c in 0..s.channels { for x in mixed[c] { s.lanes[c].output.push(x) } } }
+        let n = std.num.min(hop.to_u64(), have)
+        for l in mut s.lanes { l.input = l.input.view_of()[n..].to_vec() }
+        s.last_in = hop
+        s.last_out = out
+    }
+}
+
+/// The spectrum of the part of `x` from `from` on, as sizes and directions.
+priv fn Scaler.look(mut t: Scaler, x: [f64], from: u64, limits: (u64, u64), all: bool, mut size: Vec<f64>, mut phase: Vec<f64>) {
+    let (n, half) = (t.n, t.n / 2)
+    let cut: Vec<f64> = [x[from + (i + half) % n] * t.window[(i + half) % n] for i in 0..n]
+    let (re, im) = (nothing(half + 1), nothing(half + 1))
+    t.f.forward(cut, mut re, mut im)
+    for i in 0..half + 1 {
+        let inside = i >= limits.0 && i <= limits.1
+        if !inside && !all { continue }
+        size[i] = std.f64.sqrt(re[i] * re[i] + im[i] * im[i])
+        if inside { phase[i] = std.f64.atan2(im[i], re[i]) }
+    }
+}
+
+priv fn Stretcher.analyse(mut s: Stretcher, c: u64, hop: i64) {
+    let l = std.mem.replace(mut s.lanes[c], Lane { sorter: Sorter.new(0, 1) })
+    let (longest, middle) = (s.guide.longest(), s.guide.middle)
+    let x: Vec<f64> = [if i < l.input.len() { l.input[i].to_f64() } else { 0.0 } for i in 0..s.source]
+    let mid: u64 = if s.guide.short { 0 } else { 1 }
+    let kept = s.looks_ahead && l.is_ahead && hop == s.last_in
+    if s.looks_ahead {
+        if kept { l.scales[mid].size = l.ahead_size.clone(); l.scales[mid].phase = l.ahead_phase.clone() }
+        s.scalers[mid].look(x, (longest - middle) / 2 + hop.to_u64(), s.guide.limits(middle), true, mut l.ahead_size, mut l.ahead_phase)
+        for i in 0..l.scales[mid].size.len() { l.scales[mid].size[i] = l.scales[mid].size[i] / middle.to_f64() }
+        l.is_ahead = true
+    }
+    for k in 0..s.scalers.len() {
+        if k == mid && kept { continue }
+        let n = s.scalers[k].n
+        let limits = s.guide.limits(n)
+        let scale = std.mem.take(mut l.scales[k])
+        s.scalers[k].look(x, (longest - n) / 2, limits, k == mid, mut scale.size, mut scale.phase)
+        let (from, to): (u64, u64) = if k == mid { (0, n / 2) } else { limits }
+        for i in from..std.num.min(to, n / 2) + 1 { scale.size[i] = scale.size[i] / n.to_f64() }
+        l.scales[k] = scale
+    }
+    if s.keeps_formants { s.keep_formants(mut l, mid) }
+    let kinds: Vec<u8> = Vec.filled(l.kinds.len(), 2)
+    if s.looks_ahead { l.sorter.classify(l.ahead_size, mut kinds) } else { l.sorter.classify(l.scales[mid].size, mut kinds) }
+    l.kinds = kinds
+    l.last = l.now
+    l.now = l.next
+    l.next = segment_bins(mut l.majority, l.kinds, middle, s.guide.rate)
+    let ratio = s.time * s.pitch
+    if (ratio - 1.0).abs() < 1e-7 { s.even += 1 } else { s.even = 0 }
+    let mean: f64 = 0.0
+    for i in 1..middle / 2 + 1 { mean += l.scales[mid].size[i] }
+    mean /= (middle / 2).to_f64()
+    let resets = !(s.channels == 2 && c == 1)
+    let g = s.guide
+    if s.looks_ahead { g.advise(mut l.advice, ratio, s.last_out, l.scales[mid].size, l.scales[mid].before, l.ahead_size, l.now, l.last, l.next, mean, s.even, resets) }
+    else { g.advise(mut l.advice, ratio, s.last_out, l.scales[mid].before, l.scales[mid].before, l.scales[mid].size, l.now, l.last, l.next, mean, s.even, resets) }
+    s.lanes[c] = l
+}
+
+/// What lies at `x`, between two numbers when need be, and nothing beyond the last one.
+priv fn shape_at(v: [f64], x: f64) -> f64 {
+    let a = x.floor()
+    let i = a.to_u64()
+    if i >= v.len() { 0.0 } else if x == a || i + 1 >= v.len() { v[i] } else { v[i] * (1.0 - (x - a)) + v[i + 1] * (x - a) }
+}
+
+/// analyseFormant and adjustFormant: keeps the rough shape of the spectrum where it is.
+priv fn Stretcher.keep_formants(mut s: Stretcher, mut l: Lane, mid: u64) {
+    let (n, half, rate) = (s.guide.middle, s.guide.middle / 2, s.guide.rate)
+    let tone = nothing(n)
+    s.scalers[mid].f.back([(x + 0.000001).ln() for x in l.scales[mid].size], nothing(half + 1), mut tone)
+    let cut = std.num.max((rate / 650.0).floor().to_u64(), 1)
+    tone[0] = tone[0] / 2.0
+    tone[cut - 1] = tone[cut - 1] / 2.0
+    for i in 0..n { tone[i] = if i < cut { tone[i] / n.to_f64() } else { 0.0 } }
+    let (shape, none) = (nothing(half + 1), nothing(half + 1))
+    s.scalers[mid].f.forward(tone, mut shape, mut none)
+    for i in 0..half + 1 { let e = shape[i].exp(); shape[i] = std.f64.min(e * e, 1e10) }
+    for k in 0..s.scalers.len() {
+        let size = s.scalers[k].n
+        let (from, to) = s.guide.limits(size)
+        let by = n.to_f64() / size.to_f64()
+        for i in from..std.num.min(to, (size.to_f64() * 10000.0 / rate).floor().to_u64()) {
+            let was = shape_at(shape, i.to_f64() * by)
+            if was > 0.0 { l.scales[k].size[i] = l.scales[k].size[i] * std.f64.clamp(shape_at(shape, i.to_f64() * (by * s.pitch)) / was, 1.0 / 60.0, 60.0) }
+        }
+    }
+}
+
+/// Peak::findNearestAndNextPeaks: for each place the nearest one that is louder than `reach` neighbours.
+priv fn find_peaks(v: [f64], from: u64, to: u64, reach: u64, mut near: Vec<u64>) {
+    let tops: Vec<u64> = []
+    for i in from..to {
+        let good = true
+        for k in std.num.max(i, from + reach) - reach..i { if !(v[i] > v[k]) { good = false; break } }
+        if good { for k in i + 1..std.num.min(i + reach + 1, to) { if v[k] > v[i] { good = false; break } } }
+        if good { tops.push(i) }
+    }
+    if tops.is_empty() { for i in from..to { near[i] = i }; return }
+    let j: u64 = 0
+    let past = tops[0]
+    for i in from..to {
+        let next = if j < tops.len() { tops[j] } else { tops[tops.len() - 1] }
+        near[i] = if j == 0 { next } else if next.to_i64() - i.to_i64() <= i.to_i64() - past.to_i64() { next } else { past }
+        while j < tops.len() && tops[j] <= i { past = next; j += 1 }
+    }
+}
+
+/// An angle brought to between -pi and pi.
+priv fn wrap_angle(a: f64) -> f64 { let x = a + std.f64.PI; let y = 0.0 - 2.0 * std.f64.PI; x - y * (x / y).floor() + std.f64.PI }
+
+/// GuidedPhaseAdvance::advance for the transform `k`.
+priv fn Stretcher.advance(mut s: Stretcher, k: u64) {
+    let (n, rate, channels) = (s.scalers[k].n, s.guide.rate, s.channels)
+    let ratio = s.last_out.to_f64() / s.last_in.to_f64()
+    let (from, to) = s.guide.limits(n)
+    to = std.num.min(to, n / 2)
+    let x: Vec<Scale> = [std.mem.take(mut s.lanes[c].scales[k]) for c in 0..channels]
+    for c in 0..channels {
+        for i in from..to + 1 { x[c].peaks[i] = i }
+        for b in 0..s.lanes[c].advice.lock_count {
+            let lock = s.lanes[c].advice.locks[b]
+            let (low, high) = (bin_of(lock.low, n, rate), bin_of(lock.high, n, rate))
+            if low > to.to_i64() || high < from.to_i64() { continue }
+            high = std.num.min(high, to.to_i64())
+            if high < low { continue }
+            find_peaks(x[c].size, low.to_u64(), high.to_u64() + 1, lock.reach, mut x[c].peaks)
+        }
+        find_peaks(x[c].before, from, to + 1, 1, mut x[c].old_peaks)
+    }
+    let turn = 2.0 * std.f64.PI * s.last_in.to_f64() / n.to_f64()
+    for c in 0..channels {
+        for i in from..to + 1 {
+            let omega = turn * i.to_f64()
+            x[c].free[i] = x[c].left[i] + ratio * (omega + wrap_angle(x[c].phase[i] - (x[c].came[i] + omega)))
+        }
+    }
+    for c in 0..channels {
+        let a = s.lanes[c].advice.clone()
+        let band: u64 = 0
+        for i in from..to + 1 {
+            let pitch = pitch_of(i.to_i64(), n, rate)
+            while pitch > a.locks[band].high && band + 1 < a.lock_count { band += 1 }
+            let phase = x[c].phase[i]
+            if a.fresh.has(pitch) || a.kick.has(pitch) || (channels == 2 && c == 0 && s.lanes[1].advice.fresh.has(pitch)) { x[c].out[i] = wrap_angle(phase); continue }
+            if s.last_in == s.last_out || a.free.has(pitch) { x[c].out[i] = wrap_angle(x[c].free[i]); continue }
+            let peak = x[c].peaks[i]
+            let old = x[c].old_peaks[peak]
+            let from_lane = c
+            if a.together.has(pitch) && channels > 1 {
+                let loud: u64 = 0
+                let most = x[0].size[i].to_f32()
+                for o in 1..channels { if x[o].size[i] > most.to_f64() { most = x[o].size[i].to_f32(); loud = o } }
+                if loud != c && s.lanes[loud].advice.together.has(pitch) && x[loud].old_peaks[x[loud].peaks[i]] == old { from_lane = loud }
+            }
+            let o = from_lane
+            x[c].out[i] = wrap_angle(x[o].left[old] + (x[o].free[peak] - x[o].left[peak]) + a.locks[band].follow * (phase - x[o].phase[peak]))
+        }
+    }
+    for c in 0..channels {
+        for i in from..to + 1 { x[c].came[i] = x[c].phase[i]; x[c].left[i] = x[c].out[i] }
+        s.lanes[c].scales[k] = std.mem.take(mut x[c])
+    }
+}
+
+/// adjustPreKick: a low beat that starts too early waits for its moment.
+priv fn Stretcher.hold_kick(mut s: Stretcher, c: u64) {
+    if s.guide.short { return }
+    let k = s.scalers.len() - 1
+    let a = s.lanes[c].advice.before_kick
+    let now = s.lanes[c].advice.kick.is_there
+    if !a.is_there && !now { return }
+    let n = s.scalers[k].n
+    let x = std.mem.take(mut s.lanes[c].scales[k])
+    for i in bin_of(a.low, n, s.guide.rate).to_u64()..bin_of(a.high, n, s.guide.rate).to_u64() + 1 {
+        if a.is_there {
+            let more = x.size[i] - x.before[i]
+            if more > 0.0 { x.kick[i] = more; x.size[i] = x.size[i] - more }
+        } else { x.size[i] = x.size[i] + x.kick[i]; x.kick[i] = 0.0 }
+    }
+    s.lanes[c].scales[k] = x
+}
+
+/// synthesiseChannel: the next `out` samples of a channel.
+priv fn Stretcher.speak(mut s: Stretcher, c: u64, out: i64, drains: bool) -> Vec<f32> {
+    let count = s.scalers.len()
+    let longest = s.guide.longest()
+    let mixed: Vec<f32> = Vec.filled(out.to_u64(), 0.0)
+    for b in 0..count {
+        let k = count - 1 - b
+        let band = s.lanes[c].advice.bands[b]
+        let x = std.mem.take(mut s.lanes[c].scales[k])
+        let n = s.scalers[k].n
+        let bins = n / 2 + 1
+        for i in 0..bins { x.before[i] = x.size[i] }
+        let gain = out.to_f64() / s.scalers[k].gain
+        let (low, high) = (bin_of(band.low, n, s.guide.rate).to_u64(), bin_of(band.high, n, s.guide.rate).to_u64())
+        if high % 2 == 0 && high > 0 { high -= 1 }
+        low = std.num.min(low, bins - 1)
+        high = std.num.max(std.num.min(high, bins - 1), low)
+        let (re, im) = (nothing(bins), nothing(bins))
+        for i in low..high {
+            x.size[i] = x.size[i] * gain
+            re[i] = x.out[i].cos() * x.size[i]
+            im[i] = x.out[i].sin() * x.size[i]
+        }
+        if high > low {
+            let made = nothing(n)
+            s.scalers[k].f.back(re, im, mut made)
+            let m = s.scalers[k].back.len()
+            let (off, to) = ((n - m) / 2, (longest - m) / 2)
+            for i in 0..m { x.sum[to + i] = x.sum[to + i] + made[(i + off + n / 2) % n] * s.scalers[k].back[i] }
+        }
+        s.lanes[c].scales[k] = x
+    }
+    for k in 0..count {
+        let x = std.mem.take(mut s.lanes[c].scales[k])
+        let (n, size) = (out.to_u64(), x.sum.len())
+        for i in 0..n { mixed[i] = mixed[i] + x.sum[i].to_f32() }
+        for i in 0..size { x.sum[i] = if i + n < size { x.sum[i + n] } else { 0.0 } }
+        x.fill = if !drains { size } else if x.fill > n { x.fill - n } else { 0 }
+        s.lanes[c].scales[k] = x
+    }
+    mixed
+}
+
+/// A sound read through a stretcher: TimeStretchPitchScaleReader.
+pub struct Tape { s: Stretcher, next: u64 = 0, drop: u64 = 0, is_done: bool = false }
+
+pub fn Tape.new(channels: u64, rate: i32, time: f64, pitch: f64, quality: StretchQuality, keeps_formants: bool) -> Tape {
+    let t = Tape { s: Stretcher.new(channels, rate.to_f64(), time, pitch, quality, keeps_formants) }
+    t.pad()
+    t
+}
+
+priv fn Tape.pad(mut t: Tape) {
+    let (n, drop) = t.s.pad()
+    t.drop = drop
+    let quiet: Vec<f32> = Vec.filled(n * t.s.channels, 0.0)
+    t.s.give(quiet, false)
+}
+
+/// Goes to a frame of the sound.
+pub fn Tape.seek(mut t: Tape, frame: u64) {
+    t.next = frame
+    t.is_done = false
+    t.s.reset()
+    t.pad()
+}
+
+/// Up to `n` frames, fewer at the end.
+pub fn Tape.read(mut t: Tape, x: video.Sound, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let left = n
+    while left > 0 {
+        let wants = t.s.wants()
+        if !t.is_done && wants > 0 {
+            let from = std.num.min(t.next, x.frames())
+            let to = std.num.min(from + wants, x.frames())
+            t.is_done = to - from < wants
+            t.next = to
+            t.s.give(x.data.view_of()[from * x.channels..to * x.channels], t.is_done)
+        }
+        let .Some(ready) = t.s.ready() else { break }
+        if ready == 0 { continue }
+        let take = std.num.min(ready, if t.drop > 0 { t.drop } else { left })
+        let part = t.s.take(take)
+        if t.drop > 0 { t.drop -= take; continue }
+        for v in part { out.push(v) }
+        left -= take
+    }
+    out
+}
+
+/// A sound at another pitch, `pitch` times as high.
+pub fn repitched(x: video.Sound, pitch: f64, quality: StretchQuality, keeps_formants: bool) -> video.Sound {
+    let t = Tape.new(x.channels, x.rate, 1.0, pitch, quality, keeps_formants)
+    t.seek(0)
+    let out = video.Sound { channels: x.channels, rate: x.rate, start: x.start, data: [] }
+    loop {
+        let part = t.read(x, 4096)
+        for v in part { out.data.push(v) }
+        if part.len() < 4096 * x.channels { return out }
+    }
+}
