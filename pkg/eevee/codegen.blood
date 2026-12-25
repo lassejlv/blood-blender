@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// From a shader graph to the body of `nodetree` in surface.wgsl, in WGSL or in Metal's language.
+/// The values of sockets go into a buffer, so that two materials with the same nodes share a shader
+/// and a slider only writes numbers. Follows source/blender/gpu/intern/gpu_codegen.cc,
+/// nodes/shader/node_shader_tree.cc (`ntree_shader_weight_tree_invert`) and the `node_shader_gpu_*`
+/// functions of nodes/shader/nodes.
+namespace eevee
+
+@derive(Copy, Eq, Show)
+pub enum Language { Wgsl, Metal }
+
+/// What a tree has, by which its closures share the three bins of a pixel: `GPU_MATFLAG_*`.
+@derive(Copy, Eq, Show, Default)
+pub struct Uses { diffuse: bool = false, subsurface: bool = false, translucent: bool = false, refraction: bool = false, reflection: bool = false, coat: bool = false, transparent: bool = false }
+
+/// `to_gbuffer_bin_count`
+pub fn Uses.bins(u: Uses) -> u32 {
+    let first = u.subsurface || u.refraction || u.translucent || (u.diffuse && !(u.translucent && !u.coat))
+    let third = u.coat || (u.diffuse && u.translucent && !u.coat)
+    (if first { 1 } else { 0 }) + (if u.reflection { 1 } else { 0 }) + (if third { 1 } else { 0 })
+}
+
+pub struct Code {
+    body: str
+    /// Four numbers a value. The first is what `tree` in surface.wgsl reads.
+    params: Vec<f32>
+    uses: Uses
+    /// The images it reads, by the place they are bound to, and the layers of meshes.
+    images: Vec<str> = []
+    layers: Vec<str> = []
+    image_rows: Vec<(u64, str)> = []
+    /// Node types that are not ported, whose outputs are zero.
+    missing: Vec<str> = []
+}
+
+priv struct Gen {
+    language: Language
+    /// Metal's extra arguments by function: a space and names, as `tools/metal` lists them.
+    calls: Vec<str>
+    body: str = ""
+    params: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    uses: Uses = Uses {}
+    images: Vec<str> = []
+    layers: Vec<str> = []
+    image_rows: Vec<(u64, str)> = []
+    missing: Vec<str> = []
+    /// While the height of a bump is measured beside the point: 1 to the right, 2 above, how far, and
+    /// what the variables of that begin with. `done` is then of these.
+    way: u64 = 0
+    width: str = ""
+    prefix: str = "n"
+    done: Vec<bool>
+    /// How deep the walk is, so that a loop ends.
+    depth: u64 = 0
+    weights: u64 = 0
+}
+
+/// The surface that `output` shows. A graph without one is black, as in Blender.
+pub fn generate(g: shade.Graph, output: u64, language: Language, calls: [str]) -> Code fails { shade.GraphError } {
+    let b = Gen { language, calls: [x.clone() for x in calls], done: Vec.filled(g.nodes.len(), false) }
+    let at = g.input_index(output, "Surface")?
+    if g.nodes[output].inputs[at].linked { b.shader(g, output, at, "1.0")? }
+    b.finish()
+}
+/// A Diffuse BSDF, or for the world a background, of one colour.
+fn plain(color: math.Vec3, world: bool, language: Language, calls: [str]) -> Code {
+    let b = Gen { language, calls: [x.clone() for x in calls], done: [] }
+    let c = b.param(color)
+    if world { b.call("node_background", ["$c.xyz", "1.0", "1.0"]) }
+    else { b.uses.diffuse = true; b.call("node_diffuse", ["$c.xyz", "sd.n", "1.0"]) }
+    b.finish()
+}
+priv fn Gen.finish(b: Gen) -> Code {
+    let params = b.params.clone()
+    params[0] = std.num.max(b.uses.bins(), 1).to_f32()
+    params[1] = if b.uses.coat { 1.0 } else { 0.0 }
+    params[2] = if b.uses.translucent { 1.0 } else { 0.0 }
+    Code { body: b.body.clone(), params, uses: b.uses, images: b.images.clone(), image_rows: b.image_rows.clone(), layers: b.layers.clone(), missing: b.missing.clone() }
+}
+
+priv fn Gen.param(mut b: Gen, v: math.Vec3) -> str {
+    let i = b.params.len() / 4
+    for x in [v.x, v.y, v.z, 0.0] { b.params.push(x) }
+    "params[$i]"
+}
+priv fn Gen.call(mut b: Gen, name: str, args: [str]) {
+    let line = "    $name("
+    for i in 0..args.len() { if i > 0 { line.push(", ") }; line.push(args[i]) }
+    if b.language is .Metal {
+        for c in b.calls {
+            let words = c.split(" ")
+            if words[0] != name { continue }
+            for w in words[1..words.len()] { if !w.is_empty() { line.push(", $w") } }
+        }
+    }
+    b.body.push("$line);\n")
+}
+priv fn is_wide(k: shade.SocketKind) -> bool { k is .Color | .Vector }
+priv fn Gen.declare(mut b: Gen, name: str, wide: bool, value: str) {
+    if b.language is .Wgsl { b.body.push("    var $name: ${if wide { "vec3f" } else { "f32" }} = $value;\n") }
+    else { b.body.push("    ${if wide { "metal::float3" } else { "float" }} $name = $value;\n") }
+}
+priv fn Gen.wide(b: Gen, x: str) -> str { if b.language is .Wgsl { "vec3f($x)" } else { "metal::float3($x)" } }
+
+/// A layer of the mesh as an expression of four numbers.
+priv fn Gen.layer(mut b: Gen, name: str) -> str {
+    let k = b.layers.find_index({ x => x == name }) ?? b.layers.len()
+    if k >= MAX_LAYERS_USED {
+        if !b.missing.contains("more than $MAX_LAYERS_USED UV maps") { b.missing.push("more than $MAX_LAYERS_USED UV maps") }
+        return "sd.layer_a"
+    }
+    if k == b.layers.len() { b.layers.push(name.clone()) }
+    // Not an array: Naga wraps those in a struct in Metal's language.
+    LAYER_NAMES[k].clone()
+}
+/// The name of an image's texture in the shader.
+priv fn Gen.image(mut b: Gen, name: str) -> Option<str> {
+    let k = b.images.find_index({ x => x == name }) ?? b.images.len()
+    if k >= MAX_IMAGES {
+        if !b.missing.contains("more than $MAX_IMAGES images") { b.missing.push("more than $MAX_IMAGES images") }
+        return .None
+    }
+    if k == b.images.len() { b.images.push(name.clone()) }
+    .Some(IMAGE_NAMES[k].clone())
+}
+/// Layers that `Renderer` makes when a material asks for them: tangents along the UV map named after
+/// this, and the active colour attribute.
+const TANGENT_LAYER: str = ".tangent:"
+const COLOR_LAYER: str = ".color"
+const LAYER_NAMES: [str; 4] = ["sd.layer_a", "sd.layer_b", "sd.layer_c", "sd.layer_d"]
+const IMAGE_NAMES: [str; 7] = ["image_a", "image_b", "image_c", "image_d", "image_e", "image_f", "image_g"]
+/// Whether anything reads an output of a node.
+priv fn is_read(g: shade.Graph, node: u64, output: u64) -> bool {
+    for m in g.nodes { for v in m.inputs { if v.linked && v.from == node && v.output == output { return true } } }
+    false
+}
+
+/// Where an input's value comes from, past reroutes.
+priv fn origin(g: shade.Graph, node: u64, k: u64) -> shade.InputValue fails { shade.GraphError } {
+    let v = g.nodes[node].inputs[k]
+    let left = g.nodes.len()
+    while v.linked && g.nodes[v.from].kind is .Reroute {
+        if left == 0 { fail .Cycle { node: "NodeReroute" } }
+        left -= 1
+        v = g.nodes[v.from].inputs[0]
+    }
+    v
+}
+
+/// An input as an expression of its own kind.
+priv fn Gen.input(mut b: Gen, g: shade.Graph, node: u64, name: str) -> str fails { shade.GraphError } {
+    let k = g.input_index(node, name)?
+    let def = shade.NODES[g.nodes[node].def]
+    let want = shade.SOCKETS[def.inputs + k]
+    let v = origin(g, node, k)?
+    if !v.linked {
+        match want.auto {
+            .Normal => return "sd.n",
+            .Position => return "sd.p",
+            .Generated => return b.beside("sd.orco", true),
+            .Incoming => return "sd.v",
+            _ => {},
+        }
+        let p = b.param(v.value)
+        return if is_wide(want.kind) { "$p.xyz" } else { "$p.x" }
+    }
+    let have = shade.SOCKETS[shade.NODES[g.nodes[v.from].def].outputs + v.output].kind
+    if have is .Shader | .Text { fail .WrongKind { node: def.id(), input: name.clone() } }
+    b.node(g, v.from)?
+    let x = "${b.prefix}${v.from}_${v.output}"
+    if is_wide(have) == is_wide(want.kind) { return x }
+    if is_wide(want.kind) { return b.wide(x) }
+    if have is .Color { "to_gray($x)" } else { "to_average($x)" }
+}
+priv fn Gen.inputs(mut b: Gen, g: shade.Graph, node: u64, names: [str]) -> Vec<str> fails { shade.GraphError } {
+    let out: Vec<str> = []
+    for n in names { out.push(b.input(g, node, n)?) }
+    out
+}
+
+/// Writes a value node once; its outputs are the variables `nNODE_OUTPUT`.
+priv fn Gen.node(mut b: Gen, g: shade.Graph, node: u64) fails { shade.GraphError } {
+    if b.done[node] { return }
+    let def = shade.NODES[g.nodes[node].def]
+    if b.depth > g.nodes.len() { fail .Cycle { node: def.id() } }
+    b.depth += 1
+    let kind = g.nodes[node].kind
+    let call = b.value_call(g, node)?
+    let single = kind is .Value | .Rgb | .InputVector | .InputInt | .InputBool
+    let value = if single { b.param(g.nodes[node].value) } else { "" }
+    for i in 0..def.output_count {
+        let wide = is_wide(shade.SOCKETS[def.outputs + i].kind)
+        let start = if single { if wide { "$value.xyz" } else { "$value.x" } } else if wide { b.wide("0.0") } else { "0.0" }
+        b.declare("${b.prefix}${node}_$i", wide, start)
+        if call.only is .Some(k) && k != i { continue }
+        call.args.push(if b.language is .Wgsl { "&${b.prefix}${node}_$i" } else { "${b.prefix}${node}_$i" })
+    }
+    if !call.name.is_empty() { b.call(call.name, call.args) }
+    else if !single && !b.missing.contains(def.id()) { b.missing.push(def.id()) }
+    // `node_shader_gpu_bump_tex_coord`: where a texture is read from moves, and all else follows.
+    if b.way > 0 && kind is .TexCoord | .UvMap | .Attribute | .VertexColor | .NewGeometry {
+        for i in 0..def.output_count {
+            let x = "${b.prefix}${node}_$i"
+            b.body.push("    $x = ${b.beside(x, is_wide(shade.SOCKETS[def.outputs + i].kind))};\n")
+        }
+    }
+    b.done[node] = true
+    b.depth -= 1
+}
+
+/// A value as it is beside the point, while a height is measured there.
+priv fn Gen.beside(b: Gen, x: str, wide: bool) -> str {
+    if b.way == 0 { return x.clone() }
+    "${if wide { "beside_wide" } else { "beside_one" }}($x, ${b.way}, ${b.width})"
+}
+/// The height of a bump to the right or above, by the same nodes again.
+priv fn Gen.height(mut b: Gen, g: shade.Graph, node: u64, way: u64, width: str) -> str fails { shade.GraphError } {
+    let done = std.mem.replace(mut b.done, Vec.filled(g.nodes.len(), false))
+    let prefix = b.prefix.clone()
+    b.way = way
+    b.width = width.clone()
+    b.prefix = "${if way == 1 { "right" } else { "above" }}${node}_"
+    let x = b.input(g, node, "Height")?
+    b.done = move done
+    b.prefix = move prefix
+    b.way = 0
+    x
+}
+
+/// The function of a node with its inputs; it takes the outputs after them, or `only` one.
+priv struct ValueCall { name: str = "", args: Vec<str> = [], only: Option<u64> = .None }
+
+priv fn number_of(i: u64) -> str { "$i" }
+/// The place of an option's text among `ids`, 0 for one that is not there.
+priv fn choice(n: shade.GraphNode, name: str, fallback: str, ids: [str]) -> str {
+    let t = n.option_text(name, fallback)
+    for i in 0..ids.len() { if ids[i] == t { return number_of(i) } }
+    "0"
+}
+priv fn flag(on: bool) -> str { if on { "1.0" } else { "0.0" } }
+priv fn whole(x: f32) -> str { "${x.to_i32()}" }
+priv fn decimal(x: f32) -> str { let s = "$x"; if s.contains(".") || s.contains("e") { s } else { "$s.0" } }
+
+/// A table of rows in the parameters: the place of its first row, and how many there are.
+priv fn Gen.rows(mut b: Gen, t: [f32], channels: u64) -> Option<(str, str)> {
+    let first = b.params.len() / 4
+    // A ramp has whole rows; curves come one after the other.
+    let n = t.len() / channels
+    if n < 2 { return .None }
+    for i in 0..n {
+        for c in 0..4u64 {
+            b.params.push(if c >= channels { 0.0 } else if channels == 4 { t[i * 4 + c] } else { t[c * n + i] })
+        }
+    }
+    .Some(("$first", "$n"))
+}
+
+priv fn Gen.value_call(mut b: Gen, g: shade.Graph, node: u64) -> ValueCall fails { shade.GraphError } {
+    let n: view shade.GraphNode = g.nodes[node]
+    let r = ValueCall {}
+    let inputs: Vec<str> = []
+    match n.kind {
+        .Fresnel => { r.name = "node_fresnel"; inputs = ["IOR", "Normal"] }
+        .LayerWeight => { r.name = "node_layer_weight"; inputs = ["Blend", "Normal"] }
+        .NewGeometry => r.name = "node_geometry",
+        .ObjectInfo => r.name = "node_object_info",
+        .TexCoord => {
+            r.name = "node_tex_coord"
+            r.args = [if is_read(g, node, 2) { let l = b.layer(""); "$l.xyz" } else { b.wide("0.0") }]
+        }
+        .VertexColor => {
+            let name = n.option_text("layer_name", "")
+            r.name = "node_vertex_color"
+            r.args = [b.layer(if name.is_empty() { COLOR_LAYER } else { name })]
+        }
+        .Tangent => if n.option_text("direction_type", "RADIAL") == "UV_MAP" {
+            r.name = "node_tangent_map"
+            r.args = [b.layer("$TANGENT_LAYER${n.option_text("uv_map", "")}")]
+        } else { r.name = "node_tangent"; r.args = [choice(n, "axis", "Z", ["X", "Y", "Z"])] },
+        .Bump => {
+            r.name = "node_bump"
+            if !b.is_linked(g, node, "Height")? { r.name = "node_same"; inputs = ["Normal"] }
+            else {
+                r.args = b.inputs(g, node, ["Strength", "Distance", "Filter Width", "Normal", "Height"])?
+                // A bump inside the height of another stays flat while that is measured.
+                let (right, above) = (r.args[4].clone(), r.args[4].clone())
+                if b.way == 0 {
+                    let width = r.args[2].clone()
+                    right = b.height(g, node, 1, width)?
+                    above = b.height(g, node, 2, width)?
+                }
+                r.args.push(right)
+                r.args.push(above)
+                r.args.push(if n.option_flag("invert", false) { "-1.0" } else { "1.0" })
+            }
+        }
+        .NormalMap => {
+            let space = choice(n, "space", "TANGENT", ["TANGENT", "OBJECT", "WORLD", "BLENDER_OBJECT", "BLENDER_WORLD"])
+            r.name = if space == "0" { "node_normal_map" } else { "node_normal_map_other" }
+            r.args = [if space == "0" { b.layer("$TANGENT_LAYER${n.option_text("uv_map", "")}") } else { space }, if n.option_text("convention", "OPENGL") == "DIRECTX" { "-1.0" } else { "1.0" }]
+            inputs = ["Strength", "Color"]
+        }
+        .UvMap => { r.name = "node_uv_map"; let l = b.layer(n.option_text("uv_map", "")); r.args = ["$l.xyz"] }
+        .Attribute => if n.option_text("attribute_type", "GEOMETRY") == "GEOMETRY" {
+            r.name = "node_attribute"
+            r.args = [b.layer(n.option_text("attribute_name", ""))]
+        },
+        .TexImage | .TexEnvironment => {
+            let around = n.kind is .TexEnvironment
+            let name = n.option_text("image", "")
+            if name.is_empty() { r.name = if around { "node_no_environment" } else { "node_no_image" } }
+            else if b.image(name) is .Some(image) {
+                let filter = n.option_text("interpolation", "Linear")
+                let shape = if around { choice(n, "projection", "EQUIRECTANGULAR", ["EQUIRECTANGULAR", "MIRROR_BALL"]) } else { choice(n, "projection", "FLAT", ["FLAT", "BOX", "SPHERE", "TUBE"]) }
+                let edge = if around { if shape == "0" { "REPEAT" } else { "EXTEND" } } else { n.option_text("extension", "REPEAT") }
+                let near = filter == "Closest"
+                let sampler = match edge { "REPEAT" => if near { "smp_near_repeat" } else { "smp_repeat" }, "MIRROR" => if near { "smp_near_mirror" } else { "smp_mirror" }, _ => if near { "smp_near" } else { "smp" } }
+                let co = if b.is_linked(g, node, "Vector")? { b.input(g, node, "Vector")? } else if around { b.beside("sd.p", true) } else { let l = b.layer(""); b.beside("$l.xyz", true) }
+                // One texture and sampler, then: shape, filter, cut at the edge, whether the alpha is used.
+                r.name = if around { "node_environment" } else { "node_image" }
+                r.args = [co, image, sampler, shape, if near { "0" } else if filter == "Linear" { "1" } else { "2" }]
+                if !around { r.args.push(if edge == "CLIP" { "1" } else { "0" }); r.args.push(decimal(n.option_number("projection_blend", 0.0))) }
+                r.args.push(if !around && is_read(g, node, 1) { "1" } else { "0" })
+                r.args.push("params[${b.image_info(name)}].x")
+            }
+        }
+        .CameraData => r.name = "node_camera",
+        .Math => {
+            r.name = "node_math"
+            r.args.push(number_of(std.arena.Ordinal.index(shade.MathOp.parse(n.option_text("operation", "ADD")) ?? shade.MathOp.Add)))
+            for x in b.inputs(g, node, ["Value", "Value_001", "Value_002"])? { r.args.push(x.clone()) }
+            r.args.push(flag(n.option_flag("use_clamp", false)))
+        }
+        .VectorMath => {
+            r.name = "node_vector_math"
+            r.args.push(number_of(std.arena.Ordinal.index(shade.VectorOp.parse(n.option_text("operation", "ADD")) ?? shade.VectorOp.Add)))
+            inputs = ["Vector", "Vector_001", "Vector_002", "Scale"]
+        }
+        .MixRgb | .Mix => {
+            let mode = number_of(std.arena.Ordinal.index(shade.BlendMode.parse(n.option_text("blend_type", "MIX")) ?? shade.BlendMode.Mix))
+            let limited = flag(n.kind is .MixRgb || n.option_flag("clamp_factor", true))
+            let data = if n.kind is .MixRgb { "RGBA" } else { n.option_text("data_type", "FLOAT") }
+            if data == "RGBA" {
+                r.name = "node_mix_color"
+                r.args.push(mode)
+                for x in b.inputs(g, node, if n.kind is .MixRgb { ["Fac", "Color1", "Color2"] } else { ["Factor_Float", "A_Color", "B_Color"] })? { r.args.push(x.clone()) }
+                r.args.push(limited)
+                r.args.push(flag(n.option_flag(if n.kind is .MixRgb { "use_clamp" } else { "clamp_result" }, false)))
+                r.only = .Some(if n.kind is .MixRgb { 0 } else { 2 })
+            } else if data == "VECTOR" {
+                r.name = "node_mix_vector"
+                let uniform = n.option_text("factor_mode", "UNIFORM") == "UNIFORM"
+                let f = b.input(g, node, if uniform { "Factor_Float" } else { "Factor_Vector" })?
+                r.args.push(if uniform { b.wide(f) } else { f })
+                for x in b.inputs(g, node, ["A_Vector", "B_Vector"])? { r.args.push(x.clone()) }
+                r.args.push(limited)
+                r.only = .Some(1)
+            } else {
+                r.name = "node_mix_number"
+                for x in b.inputs(g, node, ["Factor_Float", "A_Float", "B_Float"])? { r.args.push(x.clone()) }
+                r.args.push(limited)
+                r.only = .Some(0)
+            }
+        }
+        .MapRange => {
+            let wide = n.option_text("data_type", "FLOAT") == "FLOAT_VECTOR"
+            r.name = if wide { "node_map_range_vector" } else { "node_map_range" }
+            r.args.push(number_of(std.arena.Ordinal.index(shade.RangeKind.parse(n.option_text("interpolation_type", "LINEAR")) ?? shade.RangeKind.Linear)))
+            for x in b.inputs(g, node, if wide { ["Vector", "From_Min_FLOAT3", "From_Max_FLOAT3", "To_Min_FLOAT3", "To_Max_FLOAT3", "Steps_FLOAT3"] }
+                else { ["Value", "From Min", "From Max", "To Min", "To Max", "Steps"] })? { r.args.push(x.clone()) }
+            r.args.push(flag(n.option_flag("clamp", true)))
+            r.only = .Some(if wide { 1 } else { 0 })
+        }
+        .Clamp => { r.name = "node_clamp"; r.args.push(choice(n, "clamp_type", "MINMAX", ["MINMAX", "RANGE"])); inputs = ["Value", "Min", "Max"] }
+        .SeparateColor => { r.name = "node_separate"; r.args.push(choice(n, "mode", "RGB", ["RGB", "HSV", "HSL"])); inputs = ["Color"] }
+        .CombineColor => { r.name = "node_combine"; r.args.push(choice(n, "mode", "RGB", ["RGB", "HSV", "HSL"])); inputs = ["Red", "Green", "Blue"] }
+        .SeparateXyz => { r.name = "node_separate"; r.args.push("0"); inputs = ["Vector"] }
+        .CombineXyz => { r.name = "node_combine"; r.args.push("0"); inputs = ["X", "Y", "Z"] }
+        .HueSaturation => { r.name = "node_hue_sat"; inputs = ["Hue", "Saturation", "Value", "Fac", "Color"] }
+        .Invert => { r.name = "node_invert"; inputs = ["Fac", "Color"] }
+        .Gamma => { r.name = "node_gamma"; inputs = ["Color", "Gamma"] }
+        .BrightContrast => { r.name = "node_bright"; inputs = ["Color", "Bright", "Contrast"] }
+        .RgbToBw => { r.name = "node_to_bw"; inputs = ["Color"] }
+        .Mapping => {
+            r.name = "node_mapping"
+            r.args.push(number_of(std.arena.Ordinal.index(shade.MappingKind.parse(n.option_text("vector_type", "POINT")) ?? shade.MappingKind.Point)))
+            inputs = ["Vector", "Location", "Rotation", "Scale"]
+        }
+        .ValToRgb => if b.rows(n.table, 4) is .Some(rows) {
+            r.name = "node_ramp"
+            r.args = [rows.0.clone(), rows.1.clone(), if n.option_text("interpolation", "LINEAR") == "CONSTANT" { "1" } else { "0" }]
+            inputs = ["Fac"]
+        },
+        .RgbCurve | .VectorCurve | .FloatCurve => {
+            let one = n.kind is .FloatCurve
+            if b.rows(n.table, if one { 1 } else { 3 }) is .Some(rows) {
+                r.name = if one { "node_curve" } else { "node_curves" }
+                r.args = [rows.0.clone(), rows.1.clone(), if n.option_text("extend", "EXTRAPOLATED") == "EXTRAPOLATED" { "1" } else { "0" }, decimal(n.option_number("min_x", 0.0)), decimal(n.option_number("max_x", 1.0))]
+                inputs = if one { ["Factor", "Value"] } else if n.kind is .RgbCurve { ["Fac", "Color"] } else { ["Fac", "Vector"] }
+            }
+        }
+        .TexNoise => {
+            r.name = "node_noise"
+            let colored = false
+            for m in g.nodes { for v in m.inputs { if v.linked && v.from == node && v.output == 1 { colored = true } } }
+            r.args = [choice(n, "noise_type", "FBM", ["MULTIFRACTAL", "FBM", "HYBRID_MULTIFRACTAL", "RIDGED_MULTIFRACTAL", "HETERO_TERRAIN"])
+                "${(std.num.parse_u64(choice(n, "noise_dimensions", "3D", ["1D", "2D", "3D", "4D"])) ?? 2) + 1}", flag(n.option_flag("normalize", true)), if colored { "1" } else { "0" }]
+            inputs = ["Vector", "W", "Scale", "Detail", "Roughness", "Lacunarity", "Offset", "Gain", "Distortion"]
+        }
+        .TexWhiteNoise => {
+            r.name = "node_white_noise"
+            r.args = ["${(std.num.parse_u64(choice(n, "noise_dimensions", "3D", ["1D", "2D", "3D", "4D"])) ?? 2) + 1}"]
+            inputs = ["Vector", "W"]
+        }
+        .TexChecker => { r.name = "node_checker"; inputs = ["Vector", "Color1", "Color2", "Scale"] }
+        .TexGradient => {
+            r.name = "node_gradient"
+            r.args = [choice(n, "gradient_type", "LINEAR", ["LINEAR", "QUADRATIC", "EASING", "DIAGONAL", "RADIAL", "QUADRATIC_SPHERE", "SPHERICAL"])]
+            inputs = ["Vector"]
+        }
+        .TexWave => {
+            r.name = "node_wave"
+            let rings = n.option_text("wave_type", "BANDS") == "RINGS"
+            r.args = [if rings { "1" } else { "0" }, choice(n, if rings { "rings_direction" } else { "bands_direction" }, "X", ["X", "Y", "Z", if rings { "SPHERICAL" } else { "DIAGONAL" }])
+                choice(n, "wave_profile", "SIN", ["SIN", "SAW", "TRI"])]
+            inputs = ["Vector", "Scale", "Distortion", "Detail", "Detail Scale", "Detail Roughness", "Phase Offset"]
+        }
+        .TexMagic => { r.name = "node_magic"; r.args = [whole(n.option_number("turbulence_depth", 2.0))]; inputs = ["Vector", "Scale", "Distortion"] }
+        .TexBrick => {
+            r.name = "node_brick"
+            r.args = [whole(n.option_number("offset_frequency", 2.0)), whole(n.option_number("squash_frequency", 2.0)), decimal(n.option_number("offset", 0.5)), decimal(n.option_number("squash", 1.0))]
+            inputs = ["Vector", "Color1", "Color2", "Mortar", "Scale", "Mortar Size", "Mortar Smooth", "Bias", "Brick Width", "Row Height"]
+        }
+        _ => {},
+    }
+    for x in b.inputs(g, node, inputs)? { r.args.push(x.clone()) }
+    r
+}
+
+priv fn Gen.is_linked(b: Gen, g: shade.Graph, node: u64, name: str) -> bool fails { shade.GraphError } { origin(g, node, g.input_index(node, name)?)?.linked }
+/// The row that says how an image's alpha is kept, which `Renderer` fills in: see `Code.fill`.
+priv fn Gen.image_info(mut b: Gen, name: str) -> u64 {
+    let row = b.params.len() / 4
+    let _ = b.param(math.Vec3.ZERO)
+    b.image_rows.push((row, name.clone()))
+    row
+}
+/// Writes what the shader has to know of each image: 0 straight alpha, 1 premultiplied, 2 colour alone.
+fn Code.fill(mut c: Code, images: [Picture]) {
+    for (row, name) in c.image_rows {
+        if images.find_index({ x => x.name == name }) is .Some(i) {
+            let im: view Picture = images[i]
+            c.params[row * 4] = if im.data || im.alpha is .Packed | .Ignore { 2.0 } else if im.alpha is .Premultiplied { 1.0 } else { 0.0 }
+        }
+    }
+}
+
+// --- What a tree uses, by the values of its sockets when nothing is linked.
+
+priv fn not(g: shade.Graph, node: u64, name: str, value: f32) -> bool fails { shade.GraphError } {
+    let v = origin(g, node, g.input_index(node, name)?)?
+    v.linked || v.value.x != value
+}
+
+/// The shader plugged into an input, covering `weight` of the surface.
+priv fn Gen.shader(mut b: Gen, g: shade.Graph, into: u64, k: u64, weight: str) fails { shade.GraphError } {
+    let v = origin(g, into, k)?
+    if !v.linked { return }
+    let node = v.from
+    let def = shade.NODES[g.nodes[node].def]
+    if !(shade.SOCKETS[def.outputs + v.output].kind is .Shader) { return b.value_as_shader(g, v, weight)? }
+    if b.depth > g.nodes.len() { fail .Cycle { node: def.id() } }
+    b.depth += 1
+    let multi = if g.nodes[node].option_text("distribution", "MULTI_GGX") == "MULTI_GGX" { "1.0" } else { "0.0" }
+    let walk = if g.nodes[node].option_text(if g.nodes[node].kind is .BsdfPrincipled { "subsurface_method" } else { "falloff" }, "RANDOM_WALK") == "RANDOM_WALK" { "12.566371" } else { "1.0" }
+    match g.nodes[node].kind {
+        .MixShader => {
+            let fac = b.input(g, node, "Fac")?
+            let w = "w${b.weights}"
+            b.weights += 1
+            b.declare("${w}_b", false, "$weight * ${if b.language is .Wgsl { "" } else { "metal::" }}saturate($fac)")
+            b.declare("${w}_a", false, "$weight - ${w}_b")
+            b.shader(g, node, 1, "${w}_a")?
+            b.shader(g, node, 2, "${w}_b")?
+        }
+        .AddShader => { b.shader(g, node, 0, weight)?; b.shader(g, node, 1, weight)? }
+        .Background => { let a = b.inputs(g, node, ["Color", "Strength"])?; a.push(weight.clone()); b.call("node_background", a) }
+        .Emission => { let a = b.inputs(g, node, ["Color", "Strength"])?; a.push(weight.clone()); b.call("node_emission", a) }
+        .Holdout => b.call("node_holdout", [weight.clone()]),
+        .BsdfTransparent => { b.uses.transparent = true; let a = b.inputs(g, node, ["Color"])?; a.push(weight.clone()); b.call("node_transparent", a) }
+        .BsdfDiffuse => { b.uses.diffuse = true; let a = b.inputs(g, node, ["Color", "Normal"])?; a.push(weight.clone()); b.call("node_diffuse", a) }
+        .BsdfToon | .BsdfSheen => { b.uses.diffuse = true; let a = b.inputs(g, node, ["Color", "Normal"])?; a.push(weight.clone()); b.call("node_soft_diffuse", a) }
+        .BsdfTranslucent => { b.uses.translucent = true; let a = b.inputs(g, node, ["Color", "Normal"])?; a.push(weight.clone()); b.call("node_translucent", a) }
+        .BsdfAnisotropic => { b.reflect(); let a = b.inputs(g, node, ["Color", "Roughness", "Normal"])?; a.push(weight.clone()); a.push(multi); b.call("node_glossy", a) }
+        .BsdfGlass => {
+            b.reflect()
+            b.uses.refraction = true
+            let a = b.inputs(g, node, ["Color", "Roughness", "IOR", "Normal"])?
+            a.push(weight.clone())
+            a.push(multi)
+            b.call("node_glass", a)
+        }
+        .BsdfRefraction => { b.uses.refraction = true; let a = b.inputs(g, node, ["Color", "Roughness", "IOR", "Normal"])?; a.push(weight.clone()); b.call("node_refraction", a) }
+        .BsdfMetallic => {
+            b.reflect()
+            let a = b.inputs(g, node, ["Base Color", "Edge Tint", "IOR", "Extinction", "Roughness", "Normal"])?
+            a.push(weight.clone())
+            a.push(multi)
+            a.push(if g.nodes[node].option_text("fresnel_type", "F82") == "PHYSICAL_CONDUCTOR" { "1.0" } else { "0.0" })
+            b.call("node_metallic", a)
+        }
+        .SubsurfaceScattering => { b.uses.subsurface = true; let a = b.inputs(g, node, ["Color", "Scale", "Radius", "Normal"])?; a.push(weight.clone()); a.push(walk); b.call("node_subsurface", a) }
+        .BsdfPrincipled => {
+            let through = not(g, node, "Transmission Weight", 0.0)?
+            let not_metal = not(g, node, "Metallic", 1.0)?
+            let diffuse = not(g, node, "Sheen Weight", 0.0)? || (not_metal && not(g, node, "Transmission Weight", 1.0)?)
+            let under = diffuse && not(g, node, "Subsurface Weight", 0.0)?
+            let thin = not(g, node, "Thin Wall", 0.0)?
+            b.reflect()
+            b.uses.diffuse = b.uses.diffuse || diffuse
+            b.uses.refraction = b.uses.refraction || (not_metal && through)
+            b.uses.subsurface = b.uses.subsurface || (under && not(g, node, "Thin Wall", 1.0)?)
+            b.uses.translucent = b.uses.translucent || (under && thin)
+            b.uses.coat = b.uses.coat || not(g, node, "Coat Weight", 0.0)?
+            b.uses.transparent = b.uses.transparent || not(g, node, "Alpha", 1.0)?
+            let a = b.inputs(g, node, ["Base Color", "Metallic", "Roughness", "IOR", "Alpha", "Thin Wall", "Normal", "Subsurface Weight", "Subsurface Radius",
+                "Subsurface Scale", "Subsurface Anisotropy", "Specular IOR Level", "Specular Tint", "Transmission Weight", "Coat Weight", "Coat Roughness", "Coat IOR",
+                "Coat Tint", "Coat Normal", "Sheen Weight", "Sheen Roughness", "Sheen Tint", "Emission Color", "Emission Strength"])?
+            a.push(weight.clone())
+            a.push(if g.nodes[node].option_text("distribution", "MULTI_GGX") == "MULTI_GGX" { "1.0" } else { "0.0" })
+            a.push(walk)
+            b.call("node_principled", a)
+        }
+        _ => if !b.missing.contains(def.id()) { b.missing.push(def.id()) },
+    }
+    b.depth -= 1
+}
+/// Two glossy closures in a tree have a bin each: `GPU_material_flag_set`.
+priv fn Gen.reflect(mut b: Gen) { if b.uses.reflection { b.uses.coat = true }; b.uses.reflection = true }
+
+/// A colour or number plugged into a shader socket is light of that colour.
+priv fn Gen.value_as_shader(mut b: Gen, g: shade.Graph, v: shade.InputValue, weight: str) fails { shade.GraphError } {
+    b.node(g, v.from)?
+    let x = "${b.prefix}${v.from}_${v.output}"
+    let wide = is_wide(shade.SOCKETS[shade.NODES[g.nodes[v.from].def].outputs + v.output].kind)
+    b.call("node_emission", [if wide { x } else { b.wide(x) }, "1.0", weight.clone()])
+}
+
+/// The shader file with `body` as its `nodetree`.
+fn splice(text: str, body: str, language: Language) -> str {
+    let mark = if language is .Wgsl { "fn nodetree() {" } else { "void nodetree(" }
+    let at = text.find(mark) ?? text.len()
+    if at == text.len() { return text.clone() }
+    let open = at
+    while text.byte(open) != '{' { open += 1 }
+    let end = open + 1
+    let depth: u64 = 1
+    while depth > 0 {
+        if text.byte(end) == '{' { depth += 1 } else if text.byte(end) == '}' { depth -= 1 }
+        end += 1
+    }
+    "${text[0..open + 1]}\n$body${text[end - 1..text.len()]}"
+}

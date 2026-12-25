@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from meshoptimizer 1.1 (MIT, Copyright (C) 2016-2026 Arseny Kapoulkine): src/vertexcodec.cpp,
+// src/indexcodec.cpp and src/vertexfilter.cpp, the forms glTF uses for EXT_ and KHR_meshopt_compression.
+
+/// Packs elements and indices of a mesh, and unpacks them.
+namespace formats.meshopt
+
+/// What was done to elements before they were packed.
+@derive(Copy, Eq)
+pub enum Filter { None, Octahedral, Quaternion, Exponential, Color }
+
+const GROUP: u64 = 16
+const NARROW: [u32; 4] = [0, 2, 4, 8]
+const WIDE: [u32; 5] = [0, 1, 2, 4, 8]
+
+priv fn cut() -> formats.Bad { formats.bad("meshopt", 0, "the packed data ends too early") }
+priv fn odd(what: str) -> formats.Bad { formats.bad("meshopt", 0, what) }
+
+/// Elements that go into one block. It is part of the format.
+priv fn block_of(size: u64) -> u64 { std.num.min((8192 / size) / GROUP * GROUP, 256) }
+priv fn rounded(count: u64) -> u64 { (count + GROUP - 1) / GROUP * GROUP }
+
+priv fn zigzag(v: u32, bits: u32) -> u32 {
+    let mask: u32 = if bits == 32 { 0xffff_ffff } else { (1 << bits) - 1 }
+    let sign: u32 = if (v >> (bits - 1)) & 1 == 1 { mask } else { 0 }
+    (((v << 1) & mask) ^ sign) & mask
+}
+priv fn unzigzag(v: u32) -> u32 { (v >> 1) ^ (if v & 1 == 1 { 0xffff_ffff } else { 0 }) }
+priv fn rotated(v: u32, by: u32) -> u32 { if by & 31 == 0 { v } else { (v << (by & 31)) | (v >> (32 - (by & 31))) } }
+
+/// Element `at` as a whole number of `wide` bytes, lowest first.
+priv fn word(d: [u8], at: u64, wide: u64) -> u32 {
+    let v: u32 = 0
+    for j in 0..wide { v |= d[at + j].to_u32() << (8 * j.to_u32()) }
+    v
+}
+
+// Elements
+
+/// Bytes a group takes when each value has so many bits. `None` when it cannot.
+priv fn measured(b: [u8], at: u64, bits: u32) -> u64 {
+    if bits == 8 { return GROUP }
+    let above: u64 = 0
+    let limit: u8 = ((1 << bits) - 1).to_u8()
+    if bits == 0 {
+        for i in 0..GROUP { if b[at + i] != 0 { return std.u32.MAX.to_u64() } }
+        return 0
+    }
+    for i in 0..GROUP { if b[at + i] >= limit { above += 1 } }
+    GROUP * bits.to_u64() / 8 + above
+}
+
+priv fn put_group(mut out: Vec<u8>, b: [u8], at: u64, bits: u32) {
+    if bits == 0 { return }
+    if bits == 8 { out.push_bytes(b[at..at + GROUP]); return }
+    let limit: u32 = (1 << bits) - 1
+    let each: u64 = (8 / bits).to_u64()
+    for i in 0..GROUP / each {
+        let byte: u32 = 0
+        for k in 0..each {
+            let v = std.num.min(b[at + i * each + k].to_u32(), limit)
+            // Single bits lie the other way around.
+            if bits == 1 { byte |= v << k.to_u32() } else { byte = (byte << bits) | v }
+        }
+        out.push_byte(byte.to_u8())
+    }
+    for i in 0..GROUP { if b[at + i].to_u32() >= limit { out.push_byte(b[at + i]) } }
+}
+
+priv fn put_bytes(mut out: Vec<u8>, b: [u8], count: u64, bits: [u32]) {
+    let header = out.len()
+    for _ in 0..(count / GROUP + 3) / 4 { out.push_byte(0) }
+    let last: u32 = 99
+    for g in 0..count / GROUP {
+        let best: u64 = 3
+        let size = measured(b, g * GROUP, bits[3])
+        for k in 0..3 {
+            let now = measured(b, g * GROUP, bits[k])
+            if now < size || (now == size && bits[k] == last && bits[best] != 8) { best = k; size = now }
+        }
+        out[header + g / 4] |= (best.to_u32() << (2 * (g % 4).to_u32())).to_u8()
+        put_group(mut out, b, g * GROUP, bits[best])
+        last = bits[best]
+    }
+}
+
+/// Byte `k` of each element, as the difference to the element before. The channel says how it is taken:
+/// by bytes, by pairs, or as the changed bits of four.
+priv fn differences(mut to: Vec<u8>, d: [u8], first: u64, count: u64, size: u64, before: [u8], k: u64, channel: u32) {
+    let wide: u64 = match channel & 3 { 0 => 1, 1 => 2, _ => 4 }
+    let at = k / wide * wide
+    let shift = 8 * (k % wide).to_u32()
+    let mask: u32 = if wide == 4 { 0xffff_ffff } else { (1 << (8 * wide.to_u32())) - 1 }
+    let p = word(before, at, wide)
+    for i in 0..count {
+        let v = word(d, (first + i) * size + at, wide)
+        let x = if wide == 4 { rotated(v ^ p, channel >> 4) } else { zigzag(v.wrapping_sub(p) & mask, 8 * wide.to_u32()) }
+        to[i] = ((x >> shift) & 255).to_u8()
+        p = v
+    }
+}
+
+/// How four bytes that lie together are best packed, looking at some of the blocks.
+priv fn channel_for(d: [u8], count: u64, size: u64, k: u64) -> u32 {
+    let sizes: [u64; 2] = [0, 0]
+    let step = block_of(size)
+    let first: u64 = 0
+    while first < count {
+        let n = std.num.min(step, count - first)
+        let before = (if first == 0 { 0 } else { first - 1 }) * size
+        for channel in 0..2 {
+            for j in 0..4 {
+                let b: Vec<u8> = Vec.filled(256, 0)
+                differences(mut b, d, first, n, size, d[before..before + size], k + j, channel.to_u32())
+                for g in 0..rounded(n) / GROUP {
+                    let least = GROUP
+                    for bits in [1u32, 2, 4] { least = std.num.min(least, measured(b, g * GROUP, bits)) }
+                    sizes[channel] += least
+                }
+            }
+        }
+        first += step * 3
+    }
+    if sizes[1] < sizes[0] { 1 } else { 0 }
+}
+
+/// Which of the four ways a run of bytes is packed: two choices of widths, all zero, or as they are.
+priv fn control_for(b: [u8], count: u64) -> u32 {
+    let all = rounded(count)
+    let zero = true
+    for i in 0..all { if b[i] != 0 { zero = false } }
+    if zero { return 2 }
+    let low = (all / GROUP + 3) / 4
+    let high = low
+    for g in 0..all / GROUP {
+        let least = measured(b, g * GROUP, 1)
+        for bits in [2u32, 4] { least = std.num.min(least, measured(b, g * GROUP, bits)) }
+        low += std.num.min(least, measured(b, g * GROUP, 0))
+        high += std.num.min(least, GROUP)
+    }
+    if low >= count && high >= count { 3 } else if low < high { 0 } else { 1 }
+}
+
+/// `meshopt_encodeVertexBuffer`. An element has at most 256 bytes, in fours. Version 0 is what the EXT
+/// extension reads, version 1 came with the KHR one.
+pub fn pack_elements(d: [u8], size: u64, version: u32) -> Vec<u8> {
+    let count = d.len() / size
+    let out: Vec<u8> = []
+    out.push_byte((0xa0 + version).to_u8())
+    let channels: Vec<u32> = Vec.filled(size / 4, 0)
+    if version != 0 && count > 1 { for k in 0..size / 4 { channels[k] = channel_for(d, count, size, k * 4) } }
+    let zeros: Vec<u8> = Vec.filled(size, 0)
+    let start: [u8] = if count > 0 { d[..size] } else { zeros.view_of() }
+    let first: u64 = 0
+    while first < count {
+        let n = std.num.min(block_of(size), count - first)
+        let before: [u8] = if first == 0 { start } else { d[(first - 1) * size..first * size] }
+        let control = out.len()
+        if version != 0 { for _ in 0..size / 4 { out.push_byte(0) } }
+        for k in 0..size {
+            let b: Vec<u8> = Vec.filled(256, 0)
+            differences(mut b, d, first, n, size, before, k, channels[k / 4])
+            if version == 0 { put_bytes(mut out, b, rounded(n), NARROW); continue }
+            let how = control_for(b, n)
+            out[control + k / 4] |= (how << (2 * (k % 4).to_u32())).to_u8()
+            if how == 3 { out.push_bytes(b[..n]) }
+            else if how != 2 { put_bytes(mut out, b, rounded(n), WIDE[how.to_u64()..how.to_u64() + 4]) }
+        }
+        first += n
+    }
+    let tail = size + (if version == 0 { 0 } else { size / 4 })
+    let least: u64 = if version == 0 { 32 } else { 24 }
+    for _ in tail..std.num.max(tail, least) { out.push_byte(0) }
+    out.push_bytes(start)
+    if version != 0 { for c in channels { out.push_byte(c.to_u8()) } }
+    out
+}
+
+priv fn take_bytes(d: [u8], mut at: u64, mut to: Vec<u8>, from: u64, count: u64, bits: [u32]) fails { formats.Bad } {
+    let header = at
+    at += (count / GROUP + 3) / 4
+    if at > d.len() { fail cut() }
+    for g in 0..count / GROUP {
+        // No group is longer than this, and the end of the data has room for it.
+        if d.len() - at < 24 { fail cut() }
+        let wide = bits[((d[header + g / 4].to_u32() >> (2 * (g % 4).to_u32())) & 3).to_u64()]
+        let spot = from + g * GROUP
+        if wide == 0 { for i in 0..GROUP { to[spot + i] = 0 }; continue }
+        if wide == 8 { for i in 0..GROUP { to[spot + i] = d[at + i] }; at += GROUP; continue }
+        let limit: u32 = (1 << wide) - 1
+        let each: u64 = (8 / wide).to_u64()
+        let more = at + GROUP / each
+        for i in 0..GROUP {
+            let place = (i % each).to_u32()
+            let shift = if wide == 1 { place } else { 8 - wide * (place + 1) }
+            let v = (d[at + i / each].to_u32() >> shift) & limit
+            if v == limit { to[spot + i] = d[more]; more += 1 } else { to[spot + i] = v.to_u8() }
+        }
+        at = more
+    }
+}
+
+/// `meshopt_decodeVertexBuffer`.
+pub fn unpack_elements(d: [u8], count: u64, size: u64) -> Vec<u8> fails { formats.Bad } {
+    if size == 0 || size > 256 || size % 4 != 0 { fail odd("elements of $size bytes") }
+    if d.is_empty() { fail cut() }
+    let version = (d[0] & 15).to_u32()
+    if d[0] >> 4 != 10 || version > 1 { fail odd("the packed elements have an unknown header") }
+    let tail = size + (if version == 0 { 0 } else { size / 4 })
+    let room = std.num.max(tail, if version == 0 { 32 } else { 24 })
+    if d.len() - 1 < room { fail cut() }
+    let step = block_of(size)
+    // Even a block of nothing has bytes that say so.
+    if count / step > d.len() { fail cut() }
+    let before = d[d.len() - tail..d.len() - tail + size].to_vec()
+    let out: Vec<u8> = Vec.filled(count * size, 0)
+    let at: u64 = 1
+    let b: Vec<u8> = Vec.filled(1024, 0)
+    let first: u64 = 0
+    while first < count {
+        let n = std.num.min(step, count - first)
+        let control = at
+        if version != 0 { at += size / 4 }
+        if at > d.len() { fail cut() }
+        for k in 0..size / 4 {
+            for j in 0..4 {
+                let how: u32 = if version == 0 { 0 } else { (d[control + k].to_u32() >> (2 * j.to_u32())) & 3 }
+                // A run is written whole groups at a time, so each byte has a place of its own.
+                if how == 2 { for i in 0..n { b[j * 256 + i] = 0 } }
+                else if how == 3 {
+                    if d.len() - at < n { fail cut() }
+                    for i in 0..n { b[j * 256 + i] = d[at + i] }
+                    at += n
+                } else { take_bytes(d, mut at, mut b, j * 256, rounded(n), if version == 0 { NARROW[..] } else { WIDE[how.to_u64()..how.to_u64() + 4] })? }
+            }
+            let channel: u32 = if version == 0 { 0 } else { d[d.len() - tail + size + k].to_u32() }
+            if channel & 3 == 3 { fail odd("the packed elements have an unknown channel") }
+            let wide: u64 = match channel & 3 { 0 => 1, 1 => 2, _ => 4 }
+            let mask: u32 = if wide == 4 { 0xffff_ffff } else { (1 << (8 * wide.to_u32())) - 1 }
+            for part in 0..4 / wide {
+                let offset = k * 4 + part * wide
+                let p = word(before, offset, wide)
+                for i in 0..n {
+                    let v: u32 = 0
+                    for j in 0..wide { v |= b[(part * wide + j) * 256 + i].to_u32() << (8 * j.to_u32()) }
+                    p = if wide == 4 { rotated(v, 32 - ((channel >> 4) & 31)) ^ p } else { unzigzag(v).wrapping_add(p) & mask }
+                    for j in 0..wide { out[(first + i) * size + offset + j] = ((p >> (8 * j.to_u32())) & 255).to_u8() }
+                }
+            }
+        }
+        first += n
+        before = out[(first - 1) * size..first * size].to_vec()
+    }
+    if d.len() - at != room { fail odd("the packed elements have bytes left over") }
+    out
+}
+
+// Indices
+
+const AUX: [u32; 16] = [0x00, 0x76, 0x87, 0x56, 0x67, 0x78, 0xa9, 0x86, 0x65, 0x89, 0x68, 0x98, 0x01, 0x69, 0, 0]
+const NOTHING: u32 = 0xffff_ffff
+
+/// The last sixteen vertices and edges, which both sides keep alike.
+priv struct Recent { verts: [u32; 16], edges: [(u32, u32); 16], vert: u64 = 0, edge: u64 = 0, next: u32 = 0, last: u32 = 0 }
+
+priv fn recent() -> Recent { Recent { verts: [NOTHING; 16], edges: [(NOTHING, NOTHING); 16] } }
+priv fn Recent.push(mut r: Recent, v: u32) { r.verts[r.vert] = v; r.vert = (r.vert + 1) & 15 }
+priv fn Recent.push_edge(mut r: Recent, a: u32, b: u32) { r.edges[r.edge] = (a, b); r.edge = (r.edge + 1) & 15 }
+priv fn Recent.vertex(r: Recent, back: u64) -> u32 { r.verts[(r.vert + 32 - 1 - back) & 15] }
+priv fn Recent.find(r: Recent, v: u32) -> Option<u32> {
+    for i in 0..16 { if r.vertex(i) == v { return .Some(i.to_u32()) } }
+    .None
+}
+/// A vertex that is new: the next one, which costs nothing.
+priv fn Recent.takes(mut r: Recent, v: u32) -> bool { if v == r.next { r.next = r.next.wrapping_add(1); true } else { false } }
+
+priv fn put_varint(mut out: Vec<u8>, x: u32) {
+    let v = x
+    loop {
+        out.push_byte(((v & 127) | (if v > 127 { 128 } else { 0 })).to_u8())
+        v >>= 7
+        if v == 0 { return }
+    }
+}
+priv fn put_index(mut out: Vec<u8>, v: u32, mut last: u32) { put_varint(mut out, zigzag(v.wrapping_sub(last), 32)); last = v }
+
+priv fn take_varint(d: [u8], mut at: u64) -> u32 fails { formats.Bad } {
+    let v: u32 = 0
+    for i in 0..5 {
+        if at >= d.len() { fail cut() }
+        let x = d[at].to_u32()
+        at += 1
+        v |= (x & 127) << (7 * i.to_u32())
+        if x < 128 { return v }
+    }
+    v
+}
+priv fn take_index(d: [u8], mut at: u64, mut last: u32) -> u32 fails { formats.Bad } { last = last.wrapping_add(unzigzag(take_varint(d, mut at)?)); last }
+
+/// `meshopt_encodeIndexBuffer`: triangles. The corners of one may start at another corner afterwards.
+pub fn pack_triangles(indices: [u32]) -> Vec<u8> {
+    let count = indices.len() / 3
+    let out: Vec<u8> = Vec.filled(1 + count, 0)
+    out[0] = 0xe1
+    let r = recent()
+    for t in 0..count {
+        let v: [u32; 3] = [indices[3 * t], indices[3 * t + 1], indices[3 * t + 2]]
+        let found: Option<(u64, u64)> = .None
+        for i in 0..15 {
+            let e = r.edges[(r.edge + 32 - 1 - i) & 15]
+            for k in 0..3 { if found is .None && e.0 == v[k] && e.1 == v[(k + 1) % 3] { found = .Some((i, k)) } }
+            if found is .Some(_) { break }
+        }
+        if found is .Some((edge, turn)) {
+            let (a, b, c) = (v[turn], v[(turn + 1) % 3], v[(turn + 2) % 3])
+            let known = r.find(c) ?? 15
+            let code: u32 = if known >= 1 && known < 13 { known } else if r.takes(c) { 0 } else { 15 }
+            if code == 15 {
+                if c.wrapping_add(1) == r.last { code = 13; r.last = c }
+                else if c == r.last.wrapping_add(1) { code = 14; r.last = c }
+            }
+            out[1 + t] = ((edge.to_u32() << 4) | code).to_u8()
+            if code == 15 { put_index(mut out, c, mut r.last) }
+            if code == 0 || code >= 13 { r.push(c) }
+            r.push_edge(c, b)
+            r.push_edge(a, c)
+            continue
+        }
+        let turn: u64 = if v[1] == r.next { 1 } else if v[2] == r.next { 2 } else { 0 }
+        let (a, b, c) = (v[turn], v[(turn + 1) % 3], v[(turn + 2) % 3])
+        let reset = a == 0 && b == 1 && c == 2 && r.next > 0
+        if reset { r.next = 0; r.verts = [NOTHING; 16] }
+        let (kb, kc) = (r.find(b) ?? 15, r.find(c) ?? 15)
+        let code_a: u32 = if r.takes(a) { 0 } else { 15 }
+        let code_b: u32 = if kb < 14 { kb + 1 } else if r.takes(b) { 0 } else { 15 }
+        let code_c: u32 = if kc < 14 { kc + 1 } else if r.takes(c) { 0 } else { 15 }
+        let aux = (code_b << 4) | code_c
+        let listed = AUX[..14].find_index({ x => x == aux })
+        if code_a == 0 && !reset && listed is .Some(i) { out[1 + t] = (0xf0 | i.to_u32()).to_u8() } else {
+            out[1 + t] = (0xfe | (code_a & 1)).to_u8()
+            out.push_byte(aux.to_u8())
+        }
+        for (x, code) in [(a, code_a), (b, code_b), (c, code_c)] { if code == 15 { put_index(mut out, x, mut r.last) } }
+        for (x, code) in [(a, code_a), (b, code_b), (c, code_c)] { if code == 0 || code == 15 { r.push(x) } }
+        r.push_edge(b, a)
+        r.push_edge(c, b)
+        r.push_edge(a, c)
+    }
+    for x in AUX { out.push_byte(x.to_u8()) }
+    out
+}
+
+/// `meshopt_decodeIndexBuffer`, as whole numbers.
+pub fn unpack_triangles(d: [u8], count: u64) -> Vec<u32> fails { formats.Bad } {
+    if count % 3 != 0 { fail odd("$count indices do not make triangles") }
+    if d.len() < 17 || d.len() - 17 < count / 3 { fail cut() }
+    if d[0] >> 4 != 14 || d[0] & 15 > 1 { fail odd("the packed triangles have an unknown header") }
+    let near: u32 = if d[0] & 15 == 1 { 13 } else { 15 }
+    let end = d.len() - 16
+    let at = 1 + count / 3
+    let out: Vec<u32> = Vec.with_capacity(count)
+    let r = recent()
+    for t in 0..count / 3 {
+        if at > end { fail cut() }
+        let code = d[1 + t].to_u32()
+        if code < 0xf0 {
+            let (a, b) = r.edges[(r.edge + 32 - 1 - (code >> 4).to_u64()) & 15]
+            let how = code & 15
+            let c = if how == 0 { let v = r.next; r.next = v.wrapping_add(1); v }
+                else if how < near { r.vertex(how.to_u64()) }
+                else if how == 15 { take_index(d, mut at, mut r.last)? }
+                else { r.last = if how == 13 { r.last.wrapping_sub(1) } else { r.last.wrapping_add(1) }; r.last }
+            if how == 0 || how >= near { r.push(c) }
+            r.push_edge(c, b)
+            r.push_edge(a, c)
+            out.push(a)
+            out.push(b)
+            out.push(c)
+            continue
+        }
+        let aux = if code < 0xfe { d[end + (code & 15).to_u64()].to_u32() } else { at += 1; d[at - 1].to_u32() }
+        if code >= 0xfe && aux == 0 { r.next = 0 }
+        let codes: [u32; 3] = [if code == 0xff { 15 } else { 0 }, aux >> 4, aux & 15]
+        // The table at the end never names an index that is written out.
+        if code < 0xfe && (codes[1] == 15 || codes[2] == 15) { fail odd("the packed triangles have a wrong table") }
+        let v: [u32; 3] = [0, 0, 0]
+        for k in 0..3 {
+            if codes[k] == 0 { v[k] = r.next; r.next = r.next.wrapping_add(1) }
+            else if codes[k] < 15 { v[k] = r.vertex((codes[k] - 1).to_u64()) }
+        }
+        for k in 0..3 { if codes[k] == 15 { v[k] = take_index(d, mut at, mut r.last)? } }
+        for k in 0..3 {
+            if codes[k] == 0 || codes[k] == 15 { r.push(v[k]) }
+            out.push(v[k])
+        }
+        r.push_edge(v[1], v[0])
+        r.push_edge(v[2], v[1])
+        r.push_edge(v[0], v[2])
+    }
+    if at != end { fail odd("the packed triangles have bytes left over") }
+    out
+}
+
+/// `meshopt_encodeIndexSequence`: indices of anything else.
+pub fn pack_indices(indices: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = [0xd1]
+    let last: [u32; 2] = [0, 0]
+    let now: u64 = 0
+    for v in indices {
+        let step = v.wrapping_sub(last[now])
+        let far = if step >> 31 == 1 { 0u32.wrapping_sub(step) } else { step }
+        // Compared as a signed number there, so the one that has no opposite is near.
+        if far >= 30 && far != 0x8000_0000 { now = 1 - now }
+        put_varint(mut out, (zigzag(v.wrapping_sub(last[now]), 32) << 1) | now.to_u32())
+        last[now] = v
+    }
+    for _ in 0..4 { out.push_byte(0) }
+    out
+}
+
+/// `meshopt_decodeIndexSequence`.
+pub fn unpack_indices(d: [u8], count: u64) -> Vec<u32> fails { formats.Bad } {
+    if d.len() < 5 || d.len() - 5 < count { fail cut() }
+    if d[0] >> 4 != 13 || d[0] & 15 > 1 { fail odd("the packed indices have an unknown header") }
+    let end = d.len() - 4
+    let at: u64 = 1
+    let last: [u32; 2] = [0, 0]
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        if at >= end { fail cut() }
+        let v = take_varint(d, mut at)?
+        let which = (v & 1).to_u64()
+        last[which] = last[which].wrapping_add(unzigzag(v >> 1))
+        out.push(last[which])
+    }
+    if at != end { fail odd("the packed indices have bytes left over") }
+    out
+}
+
+// Filters
+
+priv fn signed(v: u32, bits: u32) -> i32 { let v = v.to_i64(); (if v >= 1 << (bits - 1).to_i64() { v - (1 << bits.to_i64()) } else { v }).to_i32() }
+priv fn put(mut d: Vec<u8>, at: u64, wide: u64, v: i32) {
+    let x = if v < 0 { (0x1_0000_0000 + v.to_i64()).to_u32() } else { v.to_u32() }
+    for j in 0..wide { d[at + j] = ((x >> (8 * j.to_u32())) & 255).to_u8() }
+}
+priv fn near(x: f32) -> i32 { if x.is_finite() && std.f32.abs(x) < 2.0e9 { (x + (if x >= 0.0 { 0.5 } else { -0.5 })).trunc().to_i32() } else { 0 } }
+/// Reading rounds halves to even, as the library does on every processor it has its own code for.
+priv fn even(x: f32) -> i32 { if x.is_finite() && std.f32.abs(x) < 2.0e9 { std.f32.round_ties_even(x).to_i32() } else { 0 } }
+priv fn snorm(x: f32, bits: u32) -> i32 { near(std.f32.max(-1.0, std.f32.min(1.0, x)) * ((1 << (bits - 1)) - 1).to_f32()) }
+
+/// Exponent that makes a number at most one, `least` for the smallest.
+priv fn exponent(x: f32) -> i32 { if x == 0.0 { 0 } else { ((x.to_bits() >> 23) & 255).to_i32() - 126 } }
+priv fn power(e: i32) -> f32 { std.f32.from_bits(((e.to_i64() + 127) & 511).to_u32() << 23) }
+
+/// `meshopt_encodeFilterExp` with one exponent for each element: numbers rounded to so many bits.
+pub fn filter_exponential(data: [f32], width: u64, bits: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 4)
+    for i in 0..data.len() / width {
+        let e: i32 = -100
+        for x in data[i * width..(i + 1) * width] { e = std.num.max(e, exponent(x)) }
+        e -= bits.to_i32() - 1
+        for x in data[i * width..(i + 1) * width] {
+            let m = near(x * power(-e))
+            let low = (if m < 0 { (0x100_0000 + m.to_i64()).to_u32() } else { m.to_u32() }) & 0xff_ffff
+            let high = if e < 0 { (256 + e).to_u32() } else { e.to_u32() }
+            out.push_u32_le(low | ((high & 255) << 24))
+        }
+    }
+    out
+}
+
+/// `meshopt_encodeFilterQuat`: the three smaller components, and which one is left out.
+pub fn filter_quaternion(data: [f32], bits: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(data.len() * 2, 0)
+    let root = std.f32.sqrt(2.0)
+    for i in 0..data.len() / 4 {
+        let q = data[i * 4..i * 4 + 4]
+        let most: u64 = 0
+        for k in 1..4 { if std.f32.abs(q[k]) > std.f32.abs(q[most]) { most = k } }
+        let sign: f32 = if q[most] < 0.0 { -1.0 } else { 1.0 }
+        for k in 0..3 { put(mut out, i * 8 + k * 2, 2, snorm(q[(most + k + 1) & 3] * root * sign, bits)) }
+        put(mut out, i * 8 + 6, 2, snorm(1.0, bits) / 4 * 4 + most.to_i32())
+    }
+    out
+}
+
+/// The `meshopt_decodeFilter...` functions: elements as they were, but for what the filter rounded away.
+pub fn unfilter(mut d: Vec<u8>, size: u64, f: Filter) fails { formats.Bad } {
+    let fits = match f { .None => true, .Exponential => size % 4 == 0, .Quaternion => size == 8, _ => size == 4 || size == 8 }
+    if !fits { fail odd("a filter does not go with elements of $size bytes") }
+    match f {
+        .None => {},
+        .Exponential => {
+            for i in 0..d.len() / 4 {
+                let v = word(d, i * 4, 4)
+                let x = signed(v & 0xff_ffff, 24).to_f32() * power(signed(v >> 24, 8))
+                let bits = x.to_bits()
+                for j in 0..4 { d[i * 4 + j] = ((bits >> (8 * j.to_u32())) & 255).to_u8() }
+            }
+        },
+        .Quaternion => {
+            for i in 0..d.len() / 8 {
+                let last = word(d, i * 8 + 6, 2)
+                let s = signed(last | 3, 16).to_f32()
+                let v: [f32; 4] = [0.0; 4]
+                for k in 0..3 { v[k + 1] = signed(word(d, i * 8 + k * 2, 2), 16).to_f32() }
+                v[0] = std.f32.sqrt(std.f32.max(s * (s + s) - (v[1] * v[1] + (v[2] * v[2] + v[3] * v[3])), 0.0))
+                let scale = 32767.0 / std.f32.sqrt(2.0) / s
+                for k in 0..4 { put(mut d, i * 8 + ((last.to_u64() + k) & 3) * 2, 2, even(v[k] * scale)) }
+            }
+        },
+        .Octahedral => {
+            let wide = size / 4
+            let most: f32 = if wide == 1 { 127.0 } else { 32767.0 }
+            for i in 0..d.len() / size {
+                let v: [f32; 3] = [0.0; 3]
+                for k in 0..3 { v[k] = signed(word(d, i * size + k * wide, wide), 8 * wide.to_u32()).to_f32() }
+                v[2] -= std.f32.abs(v[0]) + std.f32.abs(v[1])
+                let t = std.f32.min(v[2], 0.0)
+                for k in 0..2 { v[k] += if v[k] >= 0.0 { t } else { -t } }
+                let scale = most / std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+                for k in 0..3 { put(mut d, i * size + k * wide, wide, even(v[k] * scale)) }
+            }
+        },
+        .Color => {
+            let wide = size / 4
+            let bits = 8 * wide.to_u32()
+            let most: f32 = if wide == 1 { 255.0 } else { 65535.0 }
+            for i in 0..d.len() / size {
+                let raw: [u32; 4] = [0; 4]
+                for k in 0..4 { raw[k] = word(d, i * size + k * wide, wide) }
+                let full = raw[3]
+                for by in [1u32, 2, 4, 8] { full |= full >> by }
+                let (y, co, cg) = (raw[0].to_i32(), signed(raw[1], bits), signed(raw[2], bits))
+                let alpha = ((raw[3] << 1) & full) | (raw[3] & 1)
+                let scale = most / full.to_f32()
+                for (k, x) in [(0u64, y + co - cg), (1, y + cg), (2, y - co - cg), (3, alpha.to_i32())] { put(mut d, i * size + k * wide, wide, even(x.to_f32() * scale)) }
+            }
+        },
+    }
+}
