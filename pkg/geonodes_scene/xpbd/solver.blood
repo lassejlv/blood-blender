@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/nodes/geometry/nodes/node_geo_xpbd_solver.cc.
+
+namespace geonodes_scene
+
+/// A geometry of the world, which the solver takes out and puts back.
+struct Taken { path: str, geometry: core.GeometrySet, tags: Vec<str> }
+
+/// `XpbdSolverStep`. Blender cuts the points into chunks for its threads. Points of two chunks never
+/// meet in one constraint, so here only the order of the contacts follows them.
+@derive(std.Default)
+struct World {
+    world: geonodes.Bundle = geonodes.Bundle {},
+    /// Every bundle with a type: the type and the path, by path.
+    effectors: Vec<(str, str)> = [],
+    sets: Vec<Taken> = [],
+    bodies: Vec<Body> = [],
+    colliders: Vec<Collider> = [],
+    substeps: u64 = 1,
+    /// The length of a substep.
+    delta: f32 = 0.0,
+    from: f32 = 0.0,
+    to: f32 = 1.0,
+    said: Vec<(geonodes.WarningKind, str)> = [],
+}
+
+priv fn World.say(mut w: World, kind: geonodes.WarningKind, text: str) {
+    for had in w.said { if had.0 == kind && had.1 == text { return } }
+    w.said.push((kind, text.clone()))
+}
+
+priv fn bundle_at(b: geonodes.Bundle, path: str) -> geonodes.Bundle {
+    let parts = path.split("/")
+    let .Some(i) = b.at_path(parts) else { return geonodes.Bundle {} }
+    if i.value is .Bundle(x) { x.clone() } else { geonodes.Bundle {} }
+}
+
+priv fn number_in(b: geonodes.Bundle, name: str, other: f32) -> f32 {
+    let .Some(i) = b.find(name) else { return other }
+    if b.items[i].value is .One(c) && geonodes.convert_column(c, .Float) is .Some(x) && x.data is .Float(v) && v.len() > 0 { v[0] } else { other }
+}
+priv fn switch_in(b: geonodes.Bundle, name: str) -> bool {
+    let .Some(i) = b.find(name) else { return false }
+    if b.items[i].value is .One(c) && geonodes.convert_column(c, .Boolean) is .Some(x) && x.data is .Boolean(v) && v.len() > 0 { v[0] } else { false }
+}
+priv fn text_in(b: geonodes.Bundle, name: str) -> str {
+    let .Some(i) = b.find(name) else { return "" }
+    if b.items[i].value is .One(c) && c.data is .String(v) && v.len() > 0 { v[0].clone() } else { "" }
+}
+
+/// `error_scale_from_threshold`
+priv fn error_scale(b: geonodes.Bundle, other: f32) -> f32 { let t = number_in(b, "error_threshold", other); 1.0 / std.num.max(t * t, 1.0e-12f32) }
+
+priv fn World.column(mut w: World, k: u64, name: str, domain: core.Domain, type: geonodes.DataType) -> Option<core.AttrData> {
+    let (set, part) = (w.bodies[k].set, w.bodies[k].part)
+    let .Some(c) = geonodes.lookup(w.sets[set].geometry, part, name, domain, type) else { return .None }
+    let count = geonodes.domain_size(w.sets[set].geometry, part, domain)
+    .Some(geonodes.spread(c, count))
+}
+
+/// `lookup_attribute_default`
+priv fn World.numbers(mut w: World, k: u64, name: str, domain: core.Domain, other: f32) -> Vec<f32> {
+    if w.column(k, name, domain, .Float) is .Some(.Float(v)) { return v.clone() }
+    w.missing(k, name)
+    Vec.filled(geonodes.domain_size(w.sets[w.bodies[k].set].geometry, w.bodies[k].part, domain), other)
+}
+priv fn World.vectors(mut w: World, k: u64, name: str, other: f32) -> Vec<math.Vec3> {
+    let domain = w.bodies[k].domain
+    if w.column(k, name, domain, .FloatVector) is .Some(.FloatVector(v)) { return v.clone() }
+    w.missing(k, name)
+    Vec.filled(w.bodies[k].size, math.Vec3 { x: other, y: other, z: other })
+}
+priv fn World.missing(mut w: World, k: u64, name: str) {
+    let text = "Attribute \"$name\" not found in \"${w.sets[w.bodies[k].set].path}\", using fallback value"
+    w.say(.Info, text)
+}
+/// `lookup_attribute_required`
+priv fn World.needed(mut w: World, k: u64, name: str, domain: core.Domain, type: geonodes.DataType) -> Option<core.AttrData> {
+    let got = w.column(k, name, domain, type)
+    if got is .None {
+        let text = "Attribute \"$name\" not found on \"${w.sets[w.bodies[k].set].path}\", some functionality is disabled"
+        w.say(.Error, text)
+    }
+    got
+}
+/// `lookup_attribute_optional`
+priv fn World.optional(mut w: World, k: u64, name: str, type: geonodes.DataType) -> Option<core.AttrData> {
+    let domain = w.bodies[k].domain
+    let got = w.column(k, name, domain, type)
+    if got is .None {
+        let text = "Optional attribute \"$name\" not found on \"${w.sets[w.bodies[k].set].path}\""
+        w.say(.Info, text)
+    }
+    got
+}
+
+/// `gather_from_world__geometries`
+priv fn World.gather(mut w: World, mut e: geonodes.Exec, filter: str) {
+    let all: Vec<(str, geonodes.BundleItem)> = []
+    geonodes.nested_items(w.world, "", mut all)
+    let paths: Vec<str> = []
+    for x in all {
+        if x.1.value is .Bundle(b) && b.kind() is .Some(kind) { w.effectors.push((kind, x.0.clone())) }
+        if x.1.value is .Geometry(_) { paths.push(x.0.clone()) }
+    }
+    paths.sort()
+    for path in paths {
+        let parts = path.split("/")
+        let .Some(item) = w.world.at_path(parts) else { continue }
+        let .Geometry(g) = item.value else { continue }
+        let tags: Vec<str> = []
+        if g.bundle != 0 && e.s.bundles[g.bundle.to_u64() - 1].at_path(["tags"]) is .Some(t) && t.value is .List(l) {
+            if geonodes.spread(l.values.clone(), l.count) is .String(s) { tags = s.clone() }
+        }
+        if geonodes.tags_match(filter, tags) { w.sets.push(Taken { path: path.clone(), geometry: g.clone(), tags }) }
+    }
+    for s in 0..w.sets.len() {
+        let parts: Vec<geonodes.Part> = []
+        for c in [geonodes.Component.Mesh, geonodes.Component.Points, geonodes.Component.Curves, geonodes.Component.Instances] { if geonodes.has(w.sets[s].geometry, c) { parts.push(geonodes.Part.of(c)) } }
+        if w.sets[s].geometry.grease_pencil is .Some(g) { for l in 0..g.layers.len() { parts.push(geonodes.Part { component: .GreasePencil, layer: l.to_u32() }) } }
+        for p in parts { w.add_body(s, p) }
+    }
+}
+
+/// Makes an attribute of this type, when there is none: `ensure_attribute`.
+priv fn ensure_attribute(mut g: core.GeometrySet, p: geonodes.Part, name: str, domain: core.Domain, type: geonodes.DataType) {
+    if geonodes.attribute_info(g, p, name) is .Some(i) && i.domain == domain && i.type == type { return }
+    let count = geonodes.domain_size(g, p, domain)
+    let _ = geonodes.remove_attribute(mut g, p, name)
+    let zero = geonodes.spread(type.zero(), count)
+    let _ = geonodes.write_attribute(mut g, p, name, domain, move zero)
+}
+
+priv fn World.add_body(mut w: World, set: u64, part: geonodes.Part) {
+    let domain: core.Domain = if part.component == .Instances { .Instance } else { .Point }
+    let b = Body { set, part, domain, size: geonodes.domain_size(w.sets[set].geometry, part, domain) }
+    if part.component == .Curves && w.sets[set].geometry.curves is .Some(c) { b.curves = c.offsets.clone() }
+    if part.component == .GreasePencil && w.sets[set].geometry.grease_pencil is .Some(g) { b.curves = g.layers[part.layer.to_u64()].strokes.offsets.clone() }
+    b.turns = geonodes.attribute_info(w.sets[set].geometry, part, "rotation") is .Some(_)
+    b.fixed = Vec.filled(b.size, false)
+    let turns = b.turns
+    w.bodies.push(move b)
+    let k = w.bodies.len() - 1
+    ensure_attribute(mut w.sets[set].geometry, part, "position", domain, .FloatVector)
+    ensure_attribute(mut w.sets[set].geometry, part, "velocity", domain, .FloatVector)
+    let place = w.vectors(k, "position", 0.0)
+    let velocity = w.vectors(k, "velocity", 0.0)
+    let force = w.vectors(k, "external_force", 0.0)
+    let mass = w.numbers(k, "mass", domain, 1.0)
+    w.bodies[k].places = [place.clone(), place]
+    w.bodies[k].velocity = velocity
+    w.bodies[k].force = force
+    w.bodies[k].inv_mass = [inverse(m) for m in mass]
+    if !turns { return }
+    ensure_attribute(mut w.sets[set].geometry, part, "rotation", domain, .Quaternion)
+    ensure_attribute(mut w.sets[set].geometry, part, "angular_velocity", domain, .FloatVector)
+    let rotation: Vec<math.Quat> = if w.column(k, "rotation", domain, .Quaternion) is .Some(.Quaternion(v)) { v.clone() } else { [] }
+    let spin = w.vectors(k, "angular_velocity", 0.0)
+    let torque = w.vectors(k, "external_torque", 0.0)
+    let inertia = w.vectors(k, "moment_of_inertia", 1.0)
+    w.bodies[k].rotations = [rotation.clone(), rotation]
+    w.bodies[k].spin = spin
+    w.bodies[k].torque = torque
+    w.bodies[k].inv_inertia = [inverse3(v) for v in inertia]
+    w.bodies[k].inertia = inertia
+}
+
+/// The paths of the effectors of a type, in order.
+priv fn World.paths(w: World, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in w.effectors { if x.0 == kind { out.push(x.1.clone()) } }
+    out.sort()
+    out
+}
+
+/// `effector_applies_to_geometry`
+priv fn World.applies(w: World, b: geonodes.Bundle, k: u64) -> bool { geonodes.tags_match(text_in(b, "filter"), w.sets[w.bodies[k].set].tags) }
+
+priv fn property(path: str, name: str) -> str { "sim:prop:$path:$name" }
+priv fn property_before(path: str, name: str) -> str { "sim:prop_prev:$path:$name" }
+
+priv fn World.gather_rods(mut w: World) {
+    for path in w.paths("Blender.Constraint.RodStretchShear") {
+        let b = bundle_at(w.world, path)
+        for k in 0..w.bodies.len() { if w.takes_rods(b, k) { w.add_stretch(path, b, k) } }
+    }
+    for path in w.paths("Blender.Constraint.RodBendTwist") {
+        let b = bundle_at(w.world, path)
+        for k in 0..w.bodies.len() { if w.takes_rods(b, k) { w.add_bend(path, b, k) } }
+    }
+}
+priv fn World.takes_rods(mut w: World, b: geonodes.Bundle, k: u64) -> bool {
+    if !(w.bodies[k].part.component is .Curves | .GreasePencil) { return false }
+    if !w.bodies[k].turns { w.say(.Error, "Rod stretch/shear constraint requires \"rotation\" attribute"); return false }
+    w.applies(b, k)
+}
+priv fn World.add_stretch(mut w: World, path: str, b: geonodes.Bundle, k: u64) {
+    let (domain, size) = (w.bodies[k].domain, w.bodies[k].size)
+    let name = property(path, "rest_length")
+    let .Some(.Float(rest)) = w.needed(k, name, domain, .Float) else { return }
+    let rest = rest.clone()
+    let soft = w.numbers(k, property(path, "compliance"), domain, 0.0)
+    w.bodies[k].stretches.push(Stretch { rest, soft, place: Vec.filled(size, ZERO3), turn: Vec.filled(size, ZERO3), scale: error_scale(b, 1.0e-3), place_name: text_in(b, "lambda_position_attribute"), turn_name: text_in(b, "lambda_rotation_attribute") })
+}
+priv fn World.add_bend(mut w: World, path: str, b: geonodes.Bundle, k: u64) {
+    let (domain, size) = (w.bodies[k].domain, w.bodies[k].size)
+    let soft = w.numbers(k, property(path, "compliance"), domain, 0.0)
+    let name = property(path, "rest_bend_rotation")
+    let got = w.column(k, name, domain, .Quaternion)
+    if got is .None { w.missing(k, name) }
+    let rest: Vec<math.Quat> = if got is .Some(.Quaternion(v)) { v.clone() } else { Vec.filled(size, math.Quat.IDENTITY) }
+    w.bodies[k].bends.push(Bend { rest, soft, lambda: Vec.filled(size, ZERO4), scale: error_scale(b, 1.0e-2) })
+}
+
+priv fn World.gather_links(mut w: World) {
+    for path in w.paths("Blender.Constraint.EdgeLength") {
+        let b = bundle_at(w.world, path)
+        for k in 0..w.bodies.len() { if w.bodies[k].part.component == .Mesh && w.applies(b, k) { w.add_edges(path, b, k) } }
+    }
+    for path in w.paths("Blender.Constraint.CrossEdgeLength") {
+        let b = bundle_at(w.world, path)
+        for k in 0..w.bodies.len() { if w.bodies[k].part.component == .Mesh && w.applies(b, k) { w.add_cross_edges(path, b, k) } }
+    }
+}
+priv fn World.add_edges(mut w: World, path: str, b: geonodes.Bundle, k: u64) {
+    let .Some(.Float(rest)) = w.needed(k, property(path, "rest_length"), .Edge, .Float) else { return }
+    let rest = rest.clone()
+    let soft = w.numbers(k, property(path, "compliance"), .Edge, 0.0)
+    let pairs: Vec<[u32; 2]> = if w.sets[w.bodies[k].set].geometry.mesh is .Some(m) { m.edges.clone() } else { [] }
+    w.add_links(k, move pairs, rest, soft, error_scale(b, 1.0e-3))
+}
+priv fn World.add_cross_edges(mut w: World, path: str, b: geonodes.Bundle, k: u64) {
+    let .Some(.FloatVector(places)) = w.needed(k, property(path, "rest_position"), .Point, .FloatVector) else { return }
+    let places = places.clone()
+    if places.is_empty() { return }
+    let edge_soft = w.numbers(k, property(path, "compliance"), .Edge, 0.0)
+    let found: Vec<(u64, u32, u32)> = if w.sets[w.bodies[k].set].geometry.mesh is .Some(m) { cross_edges(m) } else { [] }
+    let rest = [geom.dist3(places[x.1.to_u64()], places[x.2.to_u64()]) for x in found]
+    let soft = [edge_soft[x.0] for x in found]
+    w.add_links(k, [[x.1, x.2] for x in found], rest, soft, error_scale(b, 1.0e-3))
+}
+priv fn World.add_links(mut w: World, k: u64, move pairs: Vec<[u32; 2]>, rest: Vec<f32>, soft: Vec<f32>, scale: f32) {
+    let order = colored(pairs, w.bodies[k].size)
+    let lambda: Vec<f32> = Vec.filled(pairs.len(), 0.0)
+    w.bodies[k].links.push(Links { pairs, rest: rest.clone(), soft: soft.clone(), lambda, scale, order })
+}
+
+/// `foreach_cross_edge`: links across the edges between two faces, with the edge that each goes over.
+priv fn cross_edges(m: core.Mesh) -> Vec<(u64, u32, u32)> {
+    let out: Vec<(u64, u32, u32)> = []
+    let around: Vec<Vec<u64>> = [[] for _ in m.edges]
+    for f in 0..m.faces_num() { for c in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() { around[m.corner_edges[c].to_u64()].push(f) } }
+    for e in 0..m.edges.len() {
+        if around[e].len() != 2 { continue }
+        let (v0, v1) = (m.edges[e][0], m.edges[e][1])
+        let (a, b): (Vec<u32>, Vec<u32>) = (face_verts(m, around[e][0]), face_verts(m, around[e][1]))
+        if a.len() > b.len() { let had = a; a = b; b = had }
+        if a.len() == 3 && b.len() is 3 | 4 {
+            let one = v0 ^ v1 ^ a[0] ^ a[1] ^ a[2]
+            for v in b { if v != v0 && v != v1 { out.push((e, one, v)) } }
+            continue
+        }
+        let (i0, i1) = (a.find_index({ v => v == v0 }) ?? 0, b.find_index({ v => v == v1 }) ?? 0)
+        let ahead_a = a[(i0 + 1) % a.len()] == v1
+        let ahead_b = b[(i1 + 1) % b.len()] == v0
+        for i in 0..b.len() - 2 { out.push((e, a[beside(i0, i + 1, a.len(), !ahead_a)], b[beside(i1, i + 1, b.len(), !ahead_b)])) }
+    }
+    out
+}
+priv fn face_verts(m: core.Mesh, f: u64) -> Vec<u32> { m.corner_verts[m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64()].to_vec() }
+/// `steps` places on from `at` in a ring, or back.
+priv fn beside(at: u64, steps: u64, size: u64, on: bool) -> u64 { let s = steps % size; if on { (at + s) % size } else { (at + size - s) % size } }
+
+priv fn World.gather_dampings(mut w: World) {
+    for path in w.paths("Blender.Damping") {
+        let b = bundle_at(w.world, path)
+        for k in 0..w.bodies.len() {
+            if !w.applies(b, k) { continue }
+            let domain = w.bodies[k].domain
+            let linear = w.numbers(k, property(path, "linear"), domain, 0.0)
+            let angular = w.numbers(k, property(path, "angular"), domain, 0.0)
+            w.bodies[k].dampings.push(Damping { linear, angular })
+        }
+    }
+}
+
+priv fn World.gather_pins(mut w: World) {
+    for path in w.paths("Blender.Constraint.PinPosition") {
+        let b = bundle_at(w.world, path)
+        for k in 0..w.bodies.len() { if w.applies(b, k) { w.add_pins(path, b, k) } }
+    }
+    for path in w.paths("Blender.Constraint.PinRotation") {
+        let b = bundle_at(w.world, path)
+        for k in 0..w.bodies.len() { if w.bodies[k].turns && w.applies(b, k) { w.add_pin_turns(path, b, k) } }
+    }
+}
+
+/// Which points are held, and how softly.
+priv fn World.held(mut w: World, path: str, k: u64, on: Vec<bool>) -> (Vec<u64>, Vec<f32>) {
+    let points: Vec<u64> = []
+    for i in 0..on.len() { if on[i] { points.push(i) } }
+    if points.is_empty() { return ([], []) }
+    let domain = w.bodies[k].domain
+    let all = w.numbers(k, property(path, "compliance"), domain, 0.0)
+    let soft = [all[i] for i in points]
+    (points, soft)
+}
+
+priv fn World.add_pins(mut w: World, path: str, b: geonodes.Bundle, k: u64) {
+    let domain = w.bodies[k].domain
+    let on = w.needed(k, property(path, "selection"), domain, .Boolean)
+    let at = w.needed(k, property(path, "position"), domain, .FloatVector)
+    let pin = PinPlace { points: [], from: [], to: [], now: [], soft: [], lambda: [], scale: error_scale(b, 1.0e-3), lambda_name: text_in(b, "lambda_attribute") }
+    if on is .Some(.Boolean(on)) && at is .Some(.FloatVector(at)) {
+        let (points, soft) = w.held(path, k, on)
+        let to = [at[i] for i in points]
+        pin.from = to.clone()
+        if points.len() > 0 && w.delta > 0.0 {
+            let was_on = w.optional(k, property_before(path, "selection"), .Boolean)
+            let was_at = w.optional(k, property_before(path, "position"), .FloatVector)
+            if was_on is .Some(.Boolean(was_on)) && was_at is .Some(.FloatVector(was_at)) { pin.from = [if was_on[i] { was_at[i] } else { w.bodies[k].places[0][i] } for i in points] }
+        }
+        for n in 0..points.len() { if soft[n] <= 0.0 { let i = points[n]; w.bodies[k].fixed[i] = true } }
+        pin.now = to.clone()
+        pin.lambda = Vec.filled(points.len(), 0.0)
+        pin.to = to
+        pin.points = points
+        pin.soft = soft
+    }
+    w.bodies[k].pins.push(pin)
+}
+
+priv fn World.add_pin_turns(mut w: World, path: str, b: geonodes.Bundle, k: u64) {
+    let domain = w.bodies[k].domain
+    let on = w.needed(k, property(path, "selection"), domain, .Boolean)
+    let at = w.needed(k, property(path, "rotation"), domain, .Quaternion)
+    if on is .Some(.Boolean(on)) && at is .Some(.Quaternion(at)) {
+        let (points, soft) = w.held(path, k, on)
+        if points.is_empty() { return }
+        let to = [at[i] for i in points]
+        let from = to.clone()
+        if w.delta > 0.0 {
+            let was_on = w.optional(k, property_before(path, "selection"), .Boolean)
+            let was_at = w.optional(k, property_before(path, "rotation"), .Quaternion)
+            if was_on is .Some(.Boolean(was_on)) && was_at is .Some(.Quaternion(was_at)) { from = [if was_on[i] { was_at[i] } else { w.bodies[k].rotations[0][i] } for i in points] }
+        }
+        let lambda = Vec.filled(points.len(), ZERO4)
+        w.bodies[k].pin_turns.push(PinTurn { points, from, now: to.clone(), to, soft, lambda, scale: error_scale(b, 1.0e-2) })
+    }
+}
+
+priv fn World.gather_colliders(mut w: World, e: geonodes.Exec, into: math.Mat4) {
+    for path in w.paths("Blender.Collider.Mesh") {
+        let b = bundle_at(w.world, path)
+        let .Some(g) = b.at_path(["geometry"]) else { continue }
+        let .Geometry(g) = g.value else { continue }
+        let spec = ColliderSpec {
+            path: path.clone(), margin: number_in(b, "margin", 0.0), friction: number_in(b, "friction", 0.0), soft: number_in(b, "compliance", 0.0),
+            deforming: switch_in(b, "deforming"), edges: switch_in(b, "use_edge_contacts"), boundary: switch_in(b, "is_boundary"), scale: error_scale(b, 1.0e-3),
+        }
+        let before: Vec<core.GeometrySet> = []
+        if b.at_path(["previous", "geometry"]) is .Some(had) && had.value is .Geometry(x) { before.push(x.clone()) }
+        let first = w.colliders.len()
+        w.add_colliders(e, spec, g, before, into, into)
+        for k in 0..w.bodies.len() {
+            if !w.applies(b, k) { continue }
+            if w.bodies[k].radius.is_empty() {
+                let domain = w.bodies[k].domain
+                let radius = w.numbers(k, "radius", domain, 0.0)
+                let still = w.numbers(k, "static_friction", domain, 0.0)
+                let slow = w.numbers(k, "dynamic_friction", domain, 0.0)
+                w.bodies[k].radius = radius
+                w.bodies[k].static_friction = still
+                w.bodies[k].dynamic_friction = slow
+            }
+            for c in first..w.colliders.len() { w.bodies[k].colliders.push(c) }
+        }
+    }
+}
+
+/// `gather_colliders_in_geometry`. `before` has the geometry of the last step, or nothing.
+priv fn World.add_colliders(mut w: World, e: geonodes.Exec, spec: ColliderSpec, g: core.GeometrySet, before: Vec<core.GeometrySet>, to: math.Mat4, from: math.Mat4) {
+    if g.mesh is .Some(m) && m.faces_num() > 0 {
+        let hulls: Vec<Hull> = []
+        if spec.deforming && before.len() > 0 && before[0].mesh is .Some(old) && old.positions.len() == m.positions.len() {
+            for i in 0..w.substeps + 1 {
+                let mix = (i.to_f32() - 1.0) / w.substeps.to_f32() * (w.to - w.from) + w.from
+                if mix == 0.0 && i == 0 { hulls.push(hull_of(m, old.positions, spec.edges)); continue }
+                if mix == 1.0 { hulls.push(hull_of(m, m.positions, spec.edges)); continue }
+                hulls.push(hull_of(m, [geonodes.lerp3(old.positions[v], m.positions[v], mix) for v in 0..m.positions.len()], spec.edges))
+            }
+        } else { hulls.push(hull_of(m, m.positions, spec.edges)) }
+        w.colliders.push(Collider { path: spec.path.clone(), hulls, from, to, margin: spec.margin, friction: spec.friction, soft: spec.soft, edges: spec.edges, boundary: spec.boundary, scale: spec.scale })
+    }
+    if g.instances is .Some(all) {
+        let ids = instance_ids(all)
+        let had: Map<i32, u64> = Map.new()
+        if before.len() > 0 && before[0].instances is .Some(old) { let i = 0u64; for id in instance_ids(old) { let _ = had.insert(id, i); i += 1 } }
+        for i in 0..all.transforms.len() {
+            if all.handles[i] < 0 || all.handles[i].to_u64() >= all.references.len() { continue }
+            let shape = reference_geometry(e.doc, e.graph, all.references[all.handles[i].to_u64()])
+            let was = all.transforms[i]
+            let old_shape: Vec<core.GeometrySet> = []
+            if had.get_cloned(ids[i]) is .Some(k) && before.len() > 0 && before[0].instances is .Some(old) {
+                was = old.transforms[k]
+                old_shape.push(reference_geometry(e.doc, e.graph, old.references[old.handles[k].to_u64()]))
+            }
+            w.add_colliders(e, spec, shape, old_shape, geonodes.mat_mul(to, all.transforms[i]), geonodes.mat_mul(from, was))
+        }
+    }
+}
+
+/// `Instances::unique_ids`
+priv fn instance_ids(x: core.Instances) -> Vec<i32> {
+    let own: Vec<i32> = []
+    for a in x.attributes { if a.name == "id" && a.data is .Int(v) { own = v.clone() } }
+    if own.is_empty() { return [i.to_i32() for i in 0..x.transforms.len()] }
+    let used: Map<i32, bool> = Map.new()
+    let again: Vec<u64> = []
+    for i in 0..own.len() { if used.contains(own[i]) { again.push(i) } else { let _ = used.insert(own[i], true) } }
+    let seeds: Vec<(i32, geom.RandomNumberGenerator)> = []
+    for i in again {
+        let id = own[i]
+        let k = seeds.find_index({ s => s.0 == id }) ?? seeds.len()
+        if k == seeds.len() { seeds.push((id, geom.rng_new_srandom(id.to_u32()))) }
+        for turn in 0..101 {
+            let new = seeds[k].1.get_int32()
+            if used.contains(new) && turn < 100 { continue }
+            let _ = used.insert(new, true)
+            own[i] = new
+            break
+        }
+    }
+    own
+}
+
+/// The ranges of points and curves that Blender solves together, `prepare_geometry_chunks`.
+priv fn Body.chunks(b: Body) -> Vec<((u64, u64), (u64, u64))> {
+    let out: Vec<((u64, u64), (u64, u64))> = []
+    let rod = b.curves.len() > 0
+    let wait: Vec<(u64, u64)> = [(0, if rod { b.curves.len() - 1 } else { b.size })]
+    while !wait.is_empty() {
+        let (from, to) = wait[wait.len() - 1]
+        wait.truncate(wait.len() - 1)
+        let points = if rod { (b.curves[from].to_u64(), b.curves[to].to_u64()) } else { (from, to) }
+        if points.0 == points.1 { continue }
+        if rod && to - from == 1 || points.1 - points.0 <= 256 { out.push((points, if rod { (from, to) } else { (0, 0) })); continue }
+        let middle = from + (to - from) / 2
+        wait.push((middle, to))
+        wait.push((from, middle))
+    }
+    out
+}
+
+/// `integrate_linear_velocities` and `integrate_angular_velocities`
+priv fn Body.fall(mut b: Body, now: u64, delta: f32) {
+    for i in 0..b.size {
+        let v = geom.madd3(b.velocity[i], geom.mul3(b.force[i], b.inv_mass[i]), delta)
+        b.velocity[i] = v
+        b.places[now][i] = geom.madd3(b.places[1 - now][i], v, delta)
+    }
+    if !b.turns { return }
+    for i in 0..b.size {
+        let (q, m) = (b.rotations[1 - now][i], b.inv_inertia[i])
+        if m == ZERO3 { b.rotations[now][i] = q; continue }
+        let s = b.spin[i]
+        let turn = geom.cross3(s, math.Vec3 { x: if m.x == 0.0 { 0.0 } else { s.x / m.x }, y: if m.y == 0.0 { 0.0 } else { s.y / m.y }, z: if m.z == 0.0 { 0.0 } else { s.z / m.z } })
+        let pull = geom.mul3(geom.sub3(b.torque[i], turn), delta)
+        let v = geom.add3(s, math.Vec3 { x: pull.x * m.x, y: pull.y * m.y, z: pull.z * m.z })
+        b.spin[i] = v
+        let by = core.quat_mul(q, math.Quat { w: 0.0, x: v.x, y: v.y, z: v.z })
+        b.rotations[now][i] = core.quat_normalize(quat_of(plus4(parts_of(q), times4(parts_of(by), delta * 0.5))))
+    }
+}
+
+/// `update_linear_velocities` and `update_angular_velocities`
+priv fn Body.measure(mut b: Body, now: u64, delta: f32) {
+    if delta <= 0.0 { return }
+    let by = 1.0 / delta
+    for i in 0..b.size { b.velocity[i] = geom.mul3(geom.sub3(b.places[now][i], b.places[1 - now][i]), by) }
+    if !b.turns { return }
+    for i in 0..b.size {
+        let d = core.quat_mul(b.rotations[1 - now][i].conjugate(), b.rotations[now][i])
+        let v = math.Vec3 { x: if d.x.abs() < 1.0e-5 { 0.0 } else { d.x }, y: if d.y.abs() < 1.0e-5 { 0.0 } else { d.y }, z: if d.z.abs() < 1.0e-5 { 0.0 } else { d.z } }
+        b.spin[i] = geom.mul3(geom.mul3(v, 2.0), by)
+    }
+}
+
+/// Moves the pins along, and starts the forces at zero.
+priv fn Body.prepare(mut b: Body, step: Substep) {
+    for p in mut b.pins {
+        for n in 0..p.points.len() { p.now[n] = geonodes.lerp3(p.from[n], p.to[n], step.to); p.lambda[n] = 0.0 }
+    }
+    for p in mut b.pin_turns {
+        for n in 0..p.points.len() { p.now[n] = geonodes.slerp(p.from[n], p.to[n], step.to); p.lambda[n] = ZERO4 }
+    }
+    for s in mut b.stretches { for i in 0..s.place.len() { s.place[i] = ZERO3; s.turn[i] = ZERO3 } }
+    for s in mut b.bends { for i in 0..s.lambda.len() { s.lambda[i] = ZERO4 } }
+    for s in mut b.links { for i in 0..s.lambda.len() { s.lambda[i] = 0.0 } }
+}
+
+priv fn World.find_contacts(mut w: World, k: u64, now: u64, step: Substep) {
+    if w.bodies[k].colliders.is_empty() { return }
+    let (faces, edges) = (std.mem.take(mut w.bodies[k].faces), std.mem.take(mut w.bodies[k].edges))
+    let (chunks, colliders) = (w.bodies[k].chunks(), w.bodies[k].colliders.clone())
+    for (points, curves) in chunks { for c in colliders { w.bodies[k].meet(now, w.colliders[c], c, step, w.delta, points, curves, faces, edges) } }
+}
+
+/// `do_simulation`: the error that is left, relative to what each constraint takes for solved.
+priv fn World.simulate(mut w: World, iterations: i32) -> f32 {
+    let factor = inverse(w.delta * w.delta)
+    let apart = w.bodies.all({ b => b.links.is_empty() })
+    let average: f32 = 0.0
+    for s in 0..w.substeps {
+        // The first step goes from the attributes to the other array, the next one back.
+        let now = 1 - s % 2
+        let n = w.substeps.to_f32()
+        let step = Substep { index: s, from: s.to_f32() / n * (w.to - w.from) + w.from, to: (s + 1).to_f32() / n * (w.to - w.from) + w.from }
+        for k in 0..w.bodies.len() {
+            w.bodies[k].prepare(step)
+            w.bodies[k].fall(now, w.delta)
+            w.find_contacts(k, now, step)
+        }
+        for _ in 0..iterations {
+            let r = Residue {}
+            for b in mut w.bodies {
+                b.solve_stretch(now, factor, mut r)
+                b.solve_bend(now, factor, mut r)
+                b.solve_pins(now, factor, mut r)
+                b.solve_faces(now, mut r)
+                b.solve_edges(now, mut r)
+            }
+            for b in mut w.bodies { b.solve_links(now, factor, mut r) }
+            if r.count > 0 { average = r.sum / r.count.to_f32() } else if apart { average = 0.0 }
+        }
+        for b in mut w.bodies {
+            b.measure(now, w.delta)
+            b.solve_damping(w.delta)
+            b.solve_friction(w.delta)
+            // With an odd number of substeps Blender copies the other array over the attributes, and for cloth
+            // it does so after each of them, which undoes the places of every second one.
+            if w.substeps % 2 == 1 && (!apart || s + 1 == w.substeps) {
+                b.places[0] = b.places[1].clone()
+                if b.turns { b.rotations[0] = b.rotations[1].clone() }
+            }
+        }
+    }
+    std.f32.sqrt(average)
+}
+
+priv fn World.write_back(mut w: World) {
+    for k in 0..w.bodies.len() {
+        let (set, part, domain, size) = (w.bodies[k].set, w.bodies[k].part, w.bodies[k].domain, w.bodies[k].size)
+        for i in 0..w.bodies[k].pins.len() { let name = w.bodies[k].pins[i].lambda_name.clone(); if name != "" { let _ = geonodes.remove_attribute(mut w.sets[set].geometry, part, name) } }
+        for i in 0..w.bodies[k].pins.len() {
+            let name = w.bodies[k].pins[i].lambda_name.clone()
+            if name == "" || w.bodies[k].pins[i].points.is_empty() { continue }
+            let all: Vec<f32> = if w.column(k, name, domain, .Float) is .Some(.Float(v)) { v.clone() } else { Vec.filled(size, 0.0) }
+            for n in 0..w.bodies[k].pins[i].points.len() { let at = w.bodies[k].pins[i].points[n]; all[at] = w.bodies[k].pins[i].lambda[n] }
+            let _ = geonodes.write_attribute(mut w.sets[set].geometry, part, name, domain, .Float(all))
+        }
+        for i in 0..w.bodies[k].stretches.len() {
+            let (first, second) = (w.bodies[k].stretches[i].place_name.clone(), w.bodies[k].stretches[i].turn_name.clone())
+            for name in [first.clone(), second.clone()] { if name != "" { let _ = geonodes.remove_attribute(mut w.sets[set].geometry, part, name) } }
+            if first != "" { let v = w.bodies[k].stretches[i].place.clone(); let _ = geonodes.write_attribute(mut w.sets[set].geometry, part, first, domain, .FloatVector(v)) }
+            if second != "" { let v = w.bodies[k].stretches[i].turn.clone(); let _ = geonodes.write_attribute(mut w.sets[set].geometry, part, second, domain, .FloatVector(v)) }
+        }
+        let (place, velocity) = (w.bodies[k].places[0].clone(), w.bodies[k].velocity.clone())
+        let _ = geonodes.write_attribute(mut w.sets[set].geometry, part, "position", domain, .FloatVector(place))
+        let _ = geonodes.write_attribute(mut w.sets[set].geometry, part, "velocity", domain, .FloatVector(velocity))
+        if w.bodies[k].turns {
+            let (rotation, spin) = (w.bodies[k].rotations[0].clone(), w.bodies[k].spin.clone())
+            let _ = geonodes.write_attribute(mut w.sets[set].geometry, part, "rotation", domain, .Quaternion(rotation))
+            let _ = geonodes.write_attribute(mut w.sets[set].geometry, part, "angular_velocity", domain, .FloatVector(spin))
+        }
+    }
+    for s in 0..w.sets.len() {
+        let g = std.mem.take(mut w.sets[s].geometry)
+        w.world.put_path(w.sets[s].path.split("/"), .Geometry, .Geometry(g))
+    }
+}
+
+priv fn point_attribute(name: str, move data: core.AttrData) -> core.Attribute { core.Attribute { name: name.clone(), domain: .Point, data } }
+
+/// `write_back__contacts`
+priv fn World.write_contacts(mut w: World) {
+    for path in w.paths("Blender.CollisionContacts") {
+        let b = bundle_at(w.world, path)
+        let (faces, edges): (Vec<(u64, FaceContact)>, Vec<(u64, EdgeContact)>) = ([], [])
+        for k in 0..w.bodies.len() {
+            if !w.applies(b, k) { continue }
+            for c in w.bodies[k].faces.all { faces.push((k, c)) }
+            for c in w.bodies[k].edges.all { edges.push((k, c)) }
+        }
+        let sets = w.sets.len()
+        let (plane, line) = (core.GeometrySet {}, core.GeometrySet {})
+        if faces.len() > 0 {
+            plane = core.GeometrySet.from_points(core.PointCloud { positions: [c.1.at for c in faces], attributes: [
+                point_attribute("geometry", .Int([c.0.to_i32() for c in faces])),
+                point_attribute("collider", .Int([(sets + c.1.collider).to_i32() for c in faces])),
+                point_attribute("geometry_point0", .Int([c.1.point.to_i32() for c in faces])),
+                point_attribute("collider_velocity", .FloatVector([c.1.speed for c in faces])),
+                point_attribute("normal", .FloatVector([c.1.normal for c in faces])),
+                point_attribute("static_friction", .Float([c.1.static_friction for c in faces])),
+                point_attribute("dynamic_friction", .Float([c.1.dynamic_friction for c in faces])),
+                point_attribute("active", .Boolean([c.1.active for c in faces])),
+                point_attribute("lambda_normal", .Float([c.1.lambda for c in faces])),
+                point_attribute("lambda_friction", .Float([c.1.lambda_friction for c in faces])),
+            ] })
+        }
+        if edges.len() > 0 {
+            line = core.GeometrySet.from_points(core.PointCloud { positions: [c.1.at for c in edges], attributes: [
+                point_attribute("geometry", .Int([c.0.to_i32() for c in edges])),
+                point_attribute("collider", .Int([(sets + c.1.collider).to_i32() for c in edges])),
+                point_attribute("geometry_point0", .Int([c.1.a.to_i32() for c in edges])),
+                point_attribute("geometry_point1", .Int([c.1.b.to_i32() for c in edges])),
+                point_attribute("collider_velocity", .FloatVector([c.1.speed for c in edges])),
+                point_attribute("normal", .FloatVector([c.1.normal for c in edges])),
+                point_attribute("static_friction", .Float([c.1.static_friction for c in edges])),
+                point_attribute("dynamic_friction", .Float([c.1.dynamic_friction for c in edges])),
+                point_attribute("active", .Boolean([c.1.active for c in edges])),
+                point_attribute("lambda_normal", .Float([c.1.lambda for c in edges])),
+                point_attribute("lambda_friction", .Float([c.1.lambda_friction for c in edges])),
+            ] })
+        }
+        let paths = [s.path.clone() for s in w.sets]
+        for c in w.colliders { paths.push(c.path.clone()) }
+        let names = geonodes.List { type: .String, count: paths.len(), values: core.Column.many(paths) }
+        w.world.put_path("$path/plane_contacts".split("/"), .Geometry, .Geometry(plane))
+        w.world.put_path("$path/edge_contacts".split("/"), .Geometry, .Geometry(line))
+        w.world.put_path("$path/collider_map".split("/"), .String, .List(names))
+    }
+}
+
+/// Simulate physics using the XPBD framework
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeXPBDSolver", name: "XPBD Solver")
+pub struct GeometryNodeXPBDSolver {}
+impl geonodes.GeoNode for GeometryNodeXPBDSolver {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [
+                geonodes.plain_socket("World", .Bundle), core.socket("Delta Time", .Value, .Single(0.04)), geonodes.plain_socket("Filter", .String), geonodes.plain_socket("Simulation to World", .Matrix),
+                core.socket("Substeps", .Int, .Int(10)), core.socket("Constraint Iterations", .Int, .Int(1)), geonodes.plain_socket("Solver Path", .String),
+                geonodes.plain_socket("Begin", .Value), core.socket("End", .Value, .Single(1.0)),
+            ],
+            outputs: [geonodes.plain_socket("World", .Bundle)],
+        }
+    }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let .Bundle(world) = e.input("World")? else { return }
+        let substeps: i32 = e.value("Substeps")?
+        if substeps <= 0 { e.set("World", .Bundle(world)); return }
+        let (iterations, delta): (i32, f32) = (e.value("Constraint Iterations")?, e.value("Delta Time")?)
+        let (from, to): (f32, f32) = (e.value("Begin")?, e.value("End")?)
+        let (filter, path) = (e.text("Filter")?, e.text("Solver Path")?)
+        let place: math.Mat4 = e.value("Simulation to World")?
+        let w = World { world, substeps: substeps.to_u64(), delta: std.num.max(0.0f32, delta) / substeps.to_f32(), from, to }
+        w.gather(mut e, filter)
+        w.gather_colliders(e, core.invert(place))
+        w.gather_rods()
+        w.gather_links()
+        w.gather_dampings()
+        w.gather_pins()
+        let left = w.simulate(iterations)
+        w.write_back()
+        w.write_contacts()
+        if path != "" {
+            let data = geonodes.Bundle {}
+            let _ = data.add("Type", .String, geonodes.SocketValue.one("Blender.XPBDSolverData"))
+            let _ = data.add("residual_error", .Value, geonodes.SocketValue.one(left))
+            w.world.put_path(path.split("/"), .Bundle, .Bundle(data))
+        }
+        let (said, out) = (std.mem.take(mut w.said), std.mem.take(mut w.world))
+        for i in 0..said.len() { let (kind, text) = (said[i].0, said[i].1.clone()); e.warn(kind, text) }
+        e.set("World", .Bundle(out))
+    }
+}
