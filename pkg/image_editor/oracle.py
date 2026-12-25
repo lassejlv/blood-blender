@@ -6,10 +6,12 @@ A case has the props of the operator, and also:
     space   zoom, offset, cursor, tiles, image (width, height and the shape of a pixel), view (left,
             right, bottom, top), to_mouse (the preference "Zoom to Mouse Position")
     mesh    a mesh with a UV map in edit mode, everything selected
+    pixels  size and float of an image that is filled with numbers; without a size there is none
 """
 import ctypes
 
 import bpy
+import numpy
 
 import drivers
 import items
@@ -25,7 +27,40 @@ def numbers(space):
     return at
 
 
+def pixels(case, w):
+    """Runs an operator on an image that is filled with numbers, and reads the image on show."""
+    spec = case["pixels"]
+    drivers.window_override("UV")
+    with drivers.window_override("UV"):
+        s = bpy.context.space_data
+        s.image = None
+        s.use_image_pin = False
+        before = None
+        if "size" in spec:
+            x, y = spec["size"]
+            im = bpy.data.images.new("subject", x, y, alpha=True, float_buffer=spec.get("float", False))
+            i = numpy.arange(x * y * 4, dtype=numpy.int64)
+            k = i * i * 7 + i * 13
+            before = (k % 1021 / 512 - 0.25 if spec.get("float") else k % 256 / 255).astype(numpy.float32)
+            im.pixels.foreach_set(before)
+            s.image = im
+            s.use_image_pin = False
+        # Without a window there is no undo stack yet, and these operators crash without one.
+        bpy.ops.ed.undo_push(message="start")
+        result = getattr(bpy.ops.image, case["feature"].split(".")[2])("EXEC_DEFAULT", **case.get("props", {}))
+        assert result == {"FINISHED"}, result
+        im = s.image
+        after = numpy.empty(len(im.pixels), numpy.float32)
+        im.pixels.foreach_get(after)
+        view = [numbers(s)[4], *numbers(s)[2:4]]
+        about = f"{im.name} {im.colorspace_settings.name} float {str(im.is_float).lower()} pinned {str(s.use_image_pin).lower()}"
+    out = {"pixels": items.image(after, *im.size, 4, w), "view": items.values(view, w), "image": items.text([about])}
+    return {"out": out, "changed": before is None or before.tobytes() != after.tobytes()}
+
+
 def run(case, w):
+    if "pixels" in case:
+        return pixels(case, w)
     if "mesh" in case:
         ob = drivers.add_object("subject", items.make_mesh(case["mesh"], "subject"))
         ob.select_set(True)

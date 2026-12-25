@@ -52,13 +52,51 @@ SETS = {
     "change_frame": lambda rng, case: {"frame": rng.randrange(-20, 400)},
 }
 
+
+def subject(rng, case, small=1):
+    case["pixels"] = {"size": [rng.choice((small, 2, 3, 17, 64, 130)), rng.choice((small, 2, 5, 31, 64, 90))], "float": rng.random() < 0.4}
+
+
+def new(rng, case):
+    case["pixels"] = {}
+    kind = rng.choice(("BLANK", "UV_GRID", "UV_GRID", "COLOR_GRID", "COLOR_GRID", "COLOR_GRID"))
+    # The last sizes have every letter and digit of the color grid.
+    size = rng.choice(((1, 1), (7, 40), (300, 200), (511, 130), (1000, 256), (4700, 60), (128, 4700)))
+    color = [r(rng.uniform(0, 1.2)) for _ in range(4)]
+    return {"name": rng.choice(("Untitled", "Skin")), "width": size[0], "height": size[1], "color": color,
+            "alpha": rng.random() < 0.6, "generated_type": kind, "float": rng.random() < 0.4}
+
+
+def flip(rng, case):
+    subject(rng, case)
+    return dict(zip(("use_flip_x", "use_flip_y"), rng.choice(((True, False), (False, True), (True, True), (False, False)))))
+
+
+def turn(rng, case):
+    subject(rng, case)
+    return {"degrees": rng.choice(("90", "180", "270"))}
+
+
+def invert(rng, case):
+    subject(rng, case)
+    return {"invert_" + c: rng.random() < 0.5 for c in "rgba"}
+
+
+def resize(rng, case):
+    subject(rng, case)
+    x, y = case["pixels"]["size"]
+    return {"size": rng.choice(([x, y], [x * 2, y * 3], [max(x // 2, 1), max(y // 2, 1)], [rng.randint(1, 200), rng.randint(1, 200)], [x, rng.randint(1, 99)]))}
+
+
+PIXELS = {"new": new, "flip": flip, "rotate_orthogonal": turn, "invert": invert, "resize": resize}
+
 if __name__ == "__main__":
-    for name in sys.argv[1:] or SETS:
+    for name in sys.argv[1:] or (*SETS, *PIXELS):
         rng = random.Random(name)
         lines = []
         for _ in range(30):
-            case = {"space": editor(rng)}
-            case["props"] = SETS[name](rng, case)
+            case = {} if name in PIXELS else {"space": editor(rng)}
+            case["props"] = {**SETS, **PIXELS}[name](rng, case)
             lines.append(json.dumps(case, separators=(",", ":")))
         with open(os.path.join(HERE, name + ".jsonl"), "w") as f:
             f.write("\n".join(lines) + "\n")
