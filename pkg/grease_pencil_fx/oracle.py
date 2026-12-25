@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 import drivers
 
@@ -33,7 +33,7 @@ def modifier(case, w):
             value = bpy.data.objects[value[1:]]
         elif isinstance(value, str) and value[:1] == "#":
             value = bpy.data.materials[value[1:]]
-        setattr(m, key, value)
+        setattr(m, key, Matrix(value) if key.startswith("matrix") else value)
     out = result(ob, w)
     changed = result(ob, pencil.Plain()) != was
     if case.get("weights"):
