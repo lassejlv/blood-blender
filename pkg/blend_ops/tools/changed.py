@@ -25,16 +25,47 @@ def alike(a, b):
     return a == b
 
 
-ob = bpy.data.objects["Cube"]
-for m in ob.modifiers:
-    for key, want in json.load(open(sys.argv[sys.argv.index("--") + 1])).items():
-        if key not in m.bl_rna.properties or m.bl_rna.properties[key].is_readonly:
+# Follow from other settings, or stand for the same number.
+FOLLOW = {"has_cache_baked_any", "point_caches", "edit", "active_index"}
+
+
+def compare(x, settings, at):
+    for key, want in settings.items():
+        p = x.bl_rna.properties.get(key)
+        # The length of hair is the speed along the normal under another name.
+        other = "normal_factor" if getattr(x, "type", "") == "HAIR" else "hair_length"
+        if p is None or key in FOLLOW or key == other:
             continue
-        now = plain(getattr(m, key))
-        if key.startswith("layers_") and now == "":
-            # The value for the active layer, which Blender stores but does not offer here.
+        if isinstance(want, dict):
+            compare(getattr(x, key), want, at + "." + key)
+            continue
+        if isinstance(want, list) and want and isinstance(want[0], dict):
+            for i, item in enumerate(want):
+                compare(getattr(x, key)[i], item, "%s.%s[%d]" % (at, key, i))
+            continue
+        if p.is_readonly:
+            continue
+        now = plain(getattr(x, key))
+        if isinstance(getattr(x, key), bpy.types.ID) and isinstance(want, str):
+            # A collection is told as Collection/Name.
+            want = want.split("/", 1)[-1]
+        if now == "" and p.type == "ENUM":
+            # Blender stores this value, but does not offer it together with the other settings.
+            continue
+        if x.bl_rna.identifier == "PointCache" and "particle_system" in at and key.startswith("frame_"):
+            # Follow from when the particles are emitted.
             continue
         if not alike(now, set(want) if isinstance(now, set) else want):
-            print("DIFFERS %s.%s: %s in Blender, %s here" % (m.type, key, now, want))
+            print("DIFFERS %s.%s: %s in Blender, %s here" % (at, key, now, want))
+
+
+ob = bpy.data.objects["Cube"]
+want = json.load(open(sys.argv[sys.argv.index("--") + 1]))
+if "field" in want:
+    compare(bpy.context.scene, {"rigidbody_world": want.pop("rigidbody_world")}, want["field"]["type"])
+    compare(ob, want, want["field"]["type"])
+for m in ob.modifiers:
+    compare(m, want, m.type)
+print("COMPARED")
 ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
 print("READ")
