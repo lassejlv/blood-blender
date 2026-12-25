@@ -46,7 +46,7 @@ They work on the active object at the current frame, or on all selected frames w
 
 Filling by pixels is not ported: Blender draws the strokes on the GPU for it.
 
-Not ported: drawing onto surfaces and strokes, weights for new strokes, joining new strokes with others, and brushes that trim, outline or convert their stroke. Random brush settings are ported and not compared, because Blender seeds them by the clock; so are the times of a stroke.
+Not ported: drawing onto surfaces and strokes, weights for new strokes, joining new strokes with others, and brushes that trim, outline or convert their stroke. Random brush settings are ported and not compared, because Blender asks the system for a random number at each stroke. The times of a stroke are not compared either: Blender takes them from the clock.
 
 ## Checks
 
