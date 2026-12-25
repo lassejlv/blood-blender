@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Draws a scene, a sample with every call: materials into the G-buffer, lamps and world on it, and
+/// the sum of the samples as a picture. From source/blender/draw/engines/eevee (eevee_instance.cc,
+/// eevee_pipeline.cc, eevee_film.cc, eevee_sampling.cc, eevee_world.cc, eevee_lightprobe_sphere.cc).
+namespace eevee
+
+struct GpuMesh {
+    id: u64, revision: u64, used: bool
+    positions: u64, corners: u64, tris: u64
+    /// First index and count of the triangles of each material.
+    parts: Vec<(u32, u32, u32)>
+    /// The middle and half the size: where generated coordinates go from 0 to 1.
+    box: (math.Vec3, math.Vec3)
+    /// UV maps and colours, a layer after the other, and what they are called.
+    layer_values: u64
+    layers: Vec<str>
+    uv: str
+    corner_count: u64
+}
+
+/// A material's shader. Trees with the same nodes share it.
+priv struct Program { body: str, shader: u64, surface: u64, world: u64, probe: u64, shadow: u64 }
+
+@derive(Copy)
+priv struct Targets { w: u32, h: u32, depth: u64, emit: u64, bins: [u64; 3], normal: u64, extra: u64, kinds: u64, lit: u64, film: [u64; 2], final: u64 }
+
+@derive(Copy)
+priv struct Fixed { light: u64, shadow: u64, blur: u64, sum: u64, add: u64, linear: u64, show: u64, shrink: [u64; 3] }
+
+pub struct Renderer {
+    gpu: u64
+    /// Whether `gpu` goes when this does.
+    owner: bool
+    language: Language
+    surface: Source
+    shaders: Vec<u64>
+    p: Fixed
+    t: Targets
+    utility: u64
+    agx: u64
+    maps: Maps = Maps {}
+    images: Vec<GpuImage> = []
+    /// Where a material has no image.
+    blank: u64
+    programs: Vec<Program> = []
+    meshes: Vec<GpuMesh> = []
+    /// The world's light: the map, what it was made from, and its spherical harmonics.
+    probe: u64 = 0
+    probe_size: u32 = 0
+    world: Vec<f32> = []
+    world_body: str = ""
+    sh: [f32; 16] = [0.0; 16]
+    /// Buffers of this sample only.
+    passing: Vec<u64> = []
+    sample: u32 = 0
+    weight: f32 = 0.0
+    seen: Vec<f32> = []
+    /// Node types met that are not ported.
+    missing: Vec<str> = []
+}
+
+const ALL: u32 = 7
+const NO_TARGETS: Targets = Targets { w: 0, h: 0, depth: 0, emit: 0, bins: [0; 3], normal: 0, extra: 0, kinds: 0, lit: 0, film: [0; 2], final: 0 }
+const PROBE_MIPS: u32 = 5
+
+/// A renderer on a GPU of its own.
+pub fn Renderer.open() -> Renderer needs { viewport.gpu.Driver, Files } fails { viewport.gpu.Error } {
+    let g = viewport.gpu.Driver.open(0, 0)
+    if g == 0 { fail .NoGpu }
+    let r = Renderer.on(g)?
+    r.owner = true
+    r
+}
+/// A renderer that shares the GPU of a `viewport.Renderer`, given its `gpu`, so that one can show the
+/// other's picture. Close it before that one.
+pub fn Renderer.on(g: u64) -> Renderer needs { viewport.gpu.Driver, Files } fails { viewport.gpu.Error } {
+    let language: Language = if viewport.gpu.Driver.shader_language() == 1 { .Metal } else { .Wgsl }
+    let shaders: Vec<u64> = []
+    for i in [LIGHT, PROBE, FILM, SHADOW] {
+        let s = source(i)
+        shaders.push(viewport.gpu.Driver.shader_text(g, s.text, s.sizes()))
+        if viewport.gpu.take_error(g) is .Some(why) { fail .Refused { why } }
+    }
+    let half = viewport.gpu.Target { format: viewport.gpu.RGBA16F }
+    let full = viewport.gpu.Target { format: viewport.gpu.RGBA32F }
+    let film = viewport.gpu.PipelineSpec { vs: "vs", fs: "fs_add", targets: [full], binds: 0x302 }
+    let p = Fixed {
+        light: viewport.gpu.pipeline(g, shaders[0], viewport.gpu.PipelineSpec { vs: "vs", fs: "fs_light", targets: [half], binds: 0x6FFC3 })?
+        shadow: viewport.gpu.pipeline(g, shaders[3], viewport.gpu.PipelineSpec { vs: "vs", fs: "", targets: [], binds: 0x1E, depth: true, depth_write: true, compare: .LessEqual })?
+        blur: compute(g, shaders[1], "cs_blur", 0x382, 16)?
+        sum: compute(g, shaders[1], "cs_sum", 0x104, 1)?
+        add: viewport.gpu.pipeline(g, shaders[2], film)?
+        linear: viewport.gpu.pipeline(g, shaders[2], viewport.gpu.PipelineSpec { fs: "fs_linear", binds: 0x102, ..film.clone() })?
+        shrink: [shrinker(g, shaders[2], viewport.gpu.RGBA16F)?, shrinker(g, shaders[2], viewport.gpu.RGBA8_SRGB)?, shrinker(g, shaders[2], viewport.gpu.RGBA8)?]
+        show: viewport.gpu.pipeline(g, shaders[2], viewport.gpu.PipelineSpec { fs: "fs_show", binds: 0x502, targets: [viewport.gpu.Target { format: viewport.gpu.RGBA8 }], ..film.clone() })?
+    }
+    let blank = viewport.gpu.Driver.texture_make(g, viewport.gpu.KIND_2D, 1, 1, 1, 1, viewport.gpu.RGBA8, 6)
+    let nothing: [u8; 4] = [0; 4]
+    let _ = viewport.gpu.Driver.texture_write_u8(g, blank, 0, nothing, 4)
+    let utility = viewport.gpu.Driver.texture_new(g, 64, 64, 20, viewport.gpu.RGBA16F, 6)
+    let bytes = file(UTILITY)
+    for i in 0..20u64 {
+        let _ = viewport.gpu.Driver.texture_write_u8(g, utility, i.to_u32(), bytes.view_of()[i * 32768..(i + 1) * 32768], 32768)
+    }
+    let agx = viewport.gpu.Driver.texture_make(g, viewport.gpu.KIND_3D, 57, 57, 57, 1, viewport.gpu.RGBA16F, 6)
+    let table = file(AGX)
+    let layer: u64 = 57 * 57 * 8
+    for i in 0..57u64 {
+        let _ = viewport.gpu.Driver.texture_write_u8(g, agx, i.to_u32(), table.view_of()[i * layer..(i + 1) * layer], layer)
+    }
+    Renderer { gpu: g, owner: false, language, surface: source(SURFACE), shaders, p, t: NO_TARGETS, utility, agx, blank }
+}
+
+priv fn shrinker(g: u64, shader: u64, format: u32) -> u64 needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    viewport.gpu.pipeline(g, shader, viewport.gpu.PipelineSpec { vs: "vs", fs: "fs_shrink", targets: [viewport.gpu.Target { format }], binds: 0x180 })?
+}
+priv fn compute(g: u64, shader: u64, entry: str, binds: u32, group: u32) -> u64 needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    let p = viewport.gpu.Driver.compute_new(g, shader, entry, binds, group, group, 1)
+    if p == 0 { fail .Refused { why: viewport.gpu.take_error(g) ?? "compute $entry" } }
+    p
+}
+
+pub fn Renderer.close(move r: Renderer) needs { viewport.gpu.Driver } {
+    let g = r.gpu
+    viewport.gpu.Driver.wait(g)
+    for m in r.meshes { free_mesh(g, m) }
+    for b in r.passing { viewport.gpu.Driver.buffer_free(g, b) }
+    r.free_targets()
+    r.maps.free(g)
+    for x in r.images { viewport.gpu.Driver.texture_free(g, x.texture) }
+    for x in [r.probe, r.utility, r.agx, r.blank] { if x != 0 { viewport.gpu.Driver.texture_free(g, x) } }
+    for p in r.programs { for x in [p.surface, p.world, p.probe, p.shadow] { if x != 0 { viewport.gpu.Driver.pipeline_free(g, x) } }; viewport.gpu.Driver.shader_free(g, p.shader) }
+    for x in [r.p.light, r.p.shadow, r.p.blur, r.p.sum, r.p.add, r.p.linear, r.p.show, r.p.shrink[0], r.p.shrink[1], r.p.shrink[2]] { viewport.gpu.Driver.pipeline_free(g, x) }
+    for s in r.shaders { viewport.gpu.Driver.shader_free(g, s) }
+    if r.owner { viewport.gpu.Driver.close(g) }
+}
+priv fn Renderer.free_targets(r: Renderer) needs { viewport.gpu.Driver } {
+    let t = r.t
+    for x in [t.depth, t.emit, t.bins[0], t.bins[1], t.bins[2], t.normal, t.extra, t.kinds, t.lit, t.film[0], t.film[1], t.final] { if x != 0 { viewport.gpu.Driver.texture_free(r.gpu, x) } }
+}
+priv fn Renderer.resize(mut r: Renderer, w: u32, h: u32) needs { viewport.gpu.Driver } {
+    if r.t.w == w && r.t.h == h { return }
+    r.free_targets()
+    let g = r.gpu
+    let c = viewport.gpu.RGBA16F
+    r.t = Targets {
+        w, h, depth: tex(g, w, h, viewport.gpu.DEPTH32F), emit: tex(g, w, h, c), bins: [tex(g, w, h, c), tex(g, w, h, c), tex(g, w, h, c)]
+        normal: tex(g, w, h, c), extra: tex(g, w, h, c), kinds: tex(g, w, h, viewport.gpu.R32U), lit: tex(g, w, h, c)
+        film: [tex(g, w, h, viewport.gpu.RGBA32F), tex(g, w, h, viewport.gpu.RGBA32F)], final: tex(g, w, h, viewport.gpu.RGBA8)
+    }
+    r.sample = 0
+}
+priv fn tex(g: u64, w: u32, h: u32, format: u32) -> u64 needs { viewport.gpu.Driver } { viewport.gpu.Driver.texture_new(g, w, h, 0, format, ALL) }
+
+// --- Meshes.
+
+priv fn free_mesh(g: u64, m: GpuMesh) needs { viewport.gpu.Driver } { for b in [m.positions, m.corners, m.tris, m.layer_values] { if b != 0 { viewport.gpu.Driver.buffer_free(g, b) } } }
+
+priv fn upload(g: u64, m: viewport.Mesh) -> GpuMesh needs { viewport.gpu.Driver } {
+    let shape = viewport.geometry(m)
+    let points: Vec<f32> = Vec.with_capacity(m.positions.len() * 3)
+    for p in m.positions { points.push(p.x); points.push(p.y); points.push(p.z) }
+    let bounds = math.Aabb.EMPTY
+    for p in m.positions { bounds = bounds.expand(p) }
+    let box = if bounds.is_empty() { (math.Vec3.ZERO, math.Vec3.ONE) } else { (bounds.min.add(bounds.max).scale(0.5), bounds.max.sub(bounds.min).scale(0.5)) }
+    // The triangles of a material side by side, in the order they came.
+    let most: u32 = 0
+    for f in m.face_materials { most = std.num.max(most, f) }
+    let tris: Vec<u32> = Vec.with_capacity(shape.tris.len())
+    let parts: Vec<(u32, u32, u32)> = []
+    for k in 0..most + 1 {
+        let from = tris.len()
+        for t in 0..shape.tris.len() / 3 {
+            if shape.corners[shape.tris[3 * t].to_u64() * 4 + 2] == k { for i in 0..3u64 { tris.push(shape.tris[3 * t + i]) } }
+        }
+        if tris.len() > from { parts.push((k, from.to_u32(), (tris.len() - from).to_u32())) }
+    }
+    let (values, layers) = layer_data(m)
+    GpuMesh {
+        layer_values: viewport.gpu.storage_f32(g, values), layers, uv: m.uv.clone(), corner_count: m.corner_verts.len()
+        id: m.id, revision: m.revision, used: true, parts, box
+        positions: viewport.gpu.storage_f32(g, points), corners: viewport.gpu.storage_u32(g, shape.corners), tris: viewport.gpu.storage_u32(g, tris, viewport.gpu.BUF_INDEX)
+    }
+}
+/// The place in `r.meshes` of each mesh of the scene. Those of no use any more are let go.
+priv fn Renderer.sync_meshes(mut r: Renderer, meshes: [viewport.Mesh]) -> Vec<u64> needs { viewport.gpu.Driver } {
+    for m in mut r.meshes { m.used = false }
+    let at: Vec<u64> = []
+    for m in meshes {
+        let found = r.meshes.find_index({ x => x.id == m.id })
+        if found is .Some(i) {
+            if r.meshes[i].revision != m.revision {
+                free_mesh(r.gpu, r.meshes[i])
+                r.meshes[i] = upload(r.gpu, m)
+            }
+            r.meshes[i].used = true
+            at.push(i)
+        } else {
+            let new = upload(r.gpu, m)
+            r.meshes.push(move new)
+            at.push(r.meshes.len() - 1)
+        }
+    }
+    at
+}
+
+// --- Materials.
+
+/// Blender's `ntreeShaderOutputNode` for EEVEE.
+pub fn output_node(g: shade.Graph) -> Option<u64> {
+    let found: Option<u64> = .None
+    let best: u32 = 0
+    for i in 0..g.nodes.len() {
+        if !(g.nodes[i].kind is .OutputMaterial | .OutputWorld) { continue }
+        let priority: u32 = match g.nodes[i].option_text("target", "ALL") { "EEVEE" => 3, "ALL" => 1, _ => continue }
+        if g.nodes[i].option_flag("is_active_output", false) { priority += 1 }
+        if priority > best { best = priority; found = .Some(i) }
+    }
+    found
+}
+
+priv fn Renderer.code(mut r: Renderer, graph: Option<shade.Graph>, color: math.Vec3, world: bool) -> Code fails { viewport.gpu.Error } {
+    if graph is .Some(g) {
+        let calls = r.surface.calls.clone()
+        // No output for EEVEE: black, as Blender draws it.
+        let .Some(out) = output_node(g) else { return plain(math.Vec3.ZERO, true, r.language, calls) }
+        let c = generate(g, out, r.language, calls) catch { e => fail .Refused { why: "material: $e" } }
+        for m in c.missing { if !r.missing.contains(m) { r.missing.push(m.clone()) } }
+        return c
+    }
+    plain(color, world, r.language, r.surface.calls)
+}
+
+/// The place in `r.programs` of a shader with this body.
+priv fn Renderer.program(mut r: Renderer, body: str, world: bool) -> u64 needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    let i: u64 = 0
+    while i < r.programs.len() && r.programs[i].body != body { i += 1 }
+    let g = r.gpu
+    if i == r.programs.len() {
+        let shader = viewport.gpu.Driver.shader_text(g, splice(r.surface.text, body, r.language), r.surface.sizes())
+        if shader == 0 { fail .Refused { why: viewport.gpu.take_error(g) ?? "a material's shader" } }
+        r.programs.push(Program { body: body.clone(), shader, surface: 0, world: 0, probe: 0, shadow: 0 })
+    }
+    let shader = r.programs[i].shader
+    let half = viewport.gpu.Target { format: viewport.gpu.RGBA16F }
+    let into: Vec<viewport.gpu.Target> = [half, half, half, half, half, half, viewport.gpu.Target { format: viewport.gpu.R32U }]
+    if world && r.programs[i].world == 0 {
+        r.programs[i].world = viewport.gpu.pipeline(g, shader, viewport.gpu.PipelineSpec { vs: "vs_world", fs: "fs_world", targets: into.clone(), binds: 0x3EFEC7, depth: true, compare: .LessEqual })?
+        r.programs[i].probe = viewport.gpu.pipeline(g, shader, viewport.gpu.PipelineSpec { vs: "vs_world", fs: "fs_probe", targets: [half], binds: 0x3EFEC7 })?
+    }
+    if !world && r.programs[i].surface == 0 {
+        r.programs[i].surface = viewport.gpu.pipeline(g, shader, viewport.gpu.PipelineSpec { vs: "vs", fs: "fs", targets: into.clone(), binds: 0x3EFFFF, depth: true, depth_write: true, compare: .LessEqual })?
+    }
+    i
+}
+
+/// The pipeline that draws a see-through material into shadow maps.
+priv fn Renderer.shadow_program(mut r: Renderer, i: u64) needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    if r.programs[i].shadow != 0 { return }
+    r.programs[i].shadow = viewport.gpu.pipeline(r.gpu, r.programs[i].shader, viewport.gpu.PipelineSpec { vs: "vs", fs: "fs_shadow", targets: [], binds: 0x3EFFFF, depth: true, depth_write: true, compare: .LessEqual })?
+}
+
+// --- Sampling.
+
+priv fn halton(prime: u32, n: u32) -> f32 { geom.halton_1d(prime, 0.0, n.to_i32()).to_f32() }
+priv fn fract(x: f32) -> f32 { x - std.f32.floor(x) }
+
+/// `Film::pixel_jitter_get`: where in the pixel a sample is, from -0.5 to 0.5.
+fn pixel_jitter(sample: u32, filter: f32) -> math.Vec2 {
+    let x = fract(halton(2, sample + 1) + 0.5)
+    let y = fract(halton(3, sample + 1) + 2.0 / 3.0)
+    if filter < 0.70710678 {
+        let a = y * 2.0 * PI
+        return math.Vec2.new(a.cos(), a.sin()).scale(x.sqrt() * 0.5 * filter)
+    }
+    math.Vec2.new(x - 0.5, y - 0.5)
+}
+/// `film_filter_weight`: a bell fitted to Blackman-Harris.
+priv fn weigh(distance_squared: f32, filter: f32) -> f32 { (-0.5 / (0.284f32 * 0.284) * distance_squared / (filter * filter)).exp() }
+/// `Film::update_sample_table`: the pixels around, by how near the sample is. Returns their sum.
+priv fn film_table(filter_in: f32, jitter: math.Vec2, seed: u32, mut out: Vec<f32>) -> (u32, f32) {
+    if filter_in < 0.01 { for x in [0.0f32, 0.0, 1.0, 0.0] { out.push(x) }; return (1, 1.0) }
+    let filter = std.f32.clamp(filter_in, 0.0001, 100.0)
+    let n: u32 = 0
+    let sum: f32 = 0.0
+    if filter < 2.2 {
+        let reach = std.f32.ceil(filter).to_i32()
+        for y in -reach..reach + 1 {
+            for x in -reach..reach + 1 {
+                let dx = x.to_f32() - jitter.x
+                let dy = y.to_f32() - jitter.y
+                let d = dx * dx + dy * dy
+                if d >= filter * filter || n == 16 { continue }
+                let w = weigh(d, filter)
+                // Rows of a texture go down.
+                for v in [x.to_f32(), -y.to_f32(), w, 0.0] { out.push(v) }
+                sum += w
+                n += 1
+            }
+        }
+        return (n, sum)
+    }
+    let u = halton(2, seed * 5 + 1)
+    let v = halton(3, seed * 5 + 1)
+    for i in 0..16u32 {
+        let rx = (u + i.to_f32()) / 16.0
+        // `Sampling::sample_spiral`
+        let a = 4.0 * PI * (1.0 + 5.0f32.sqrt()) * 16.0 * rx + v * 2.0 * PI
+        let x = std.f32.floor(rx.sqrt() * a.cos() * filter)
+        let y = std.f32.floor(rx.sqrt() * a.sin() * filter)
+        let w = weigh((x - jitter.x) * (x - jitter.x) + (y - jitter.y) * (y - jitter.y), filter)
+        for q in [x, -y, w, 0.0] { out.push(q) }
+        sum += w
+    }
+    (16, sum)
+}
+
+// --- Drawing.
+
+fn push_mat(mut out: Vec<f32>, m: math.Mat4) { for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { for x in [c.x, c.y, c.z, c.w] { out.push(x) } } }
+
+/// Zero is no limit.
+priv fn limit(x: f32) -> f32 { if x > 0.0 { x } else { 1.0e30 } }
+/// `Uniforms` of common.wgsl.
+priv fn Renderer.uniforms(r: Renderer, s: Scene, m: viewport.Matrices, set: Settings, jitter: math.Vec2, lamps: u32) -> Vec<f32> {
+    let win = m.win
+    let x = 2.0 * jitter.x / m.width
+    let y = 2.0 * jitter.y / m.height
+    if m.perspective { win.z_axis.x -= x; win.z_axis.y -= y } else { win.w_axis.x += x; win.w_axis.y += y }
+    let out: Vec<f32> = Vec.with_capacity(112)
+    push_mat(mut out, win); push_mat(mut out, m.view); push_mat(mut out, m.view_inv); push_mat(mut out, win.try_inverse() ?? math.Mat4.IDENTITY)
+    let k = r.sample + 1
+    for v in [m.width, m.height, 1.0 / m.width, 1.0 / m.height, m.near, m.far, if m.perspective { 1.0 } else { 0.0 }, lamps.to_f32()] { out.push(v) }
+    for v in [halton(3, k), halton(7, k), halton(5, k), halton(19, k)] { out.push(v) }
+    for v in [limit(set.clamp_direct), limit(set.clamp_indirect), set.direct_intensity, set.indirect_intensity] { out.push(v) }
+    for v in [r.probe_size.to_f32(), if set.transparent { 0.0 } else { 1.0 }, limit(s.world.sun_threshold), r.sample.to_f32()] { out.push(v) }
+    // The leaped sequences of `Sampling::step`.
+    let ray = r.sample * 13 + 1
+    let disk = r.sample * 5 + 1
+    for v in [halton(5, ray), halton(7, ray), halton(11, ray), std.num.clamp(set.shadow_steps, 1, 16).to_f32()] { out.push(v) }
+    for v in [halton(2, disk), halton(3, disk), std.num.clamp(set.shadow_rays, 1, 4).to_f32(), r.maps.size.to_f32()] { out.push(v) }
+    for v in r.sh { out.push(v) }
+    out
+}
+fn Renderer.pass(r: Renderer, colors: [u64], clear: [f32], depth: u64, load: u32) needs { viewport.gpu.Driver } { let _ = viewport.gpu.Driver.pass_begin(r.gpu, colors, depth, clear, load) }
+fn Renderer.bytes(r: Renderer, slot: u32, data: [f32]) needs { viewport.gpu.Driver } { viewport.gpu.Driver.set_bytes(r.gpu, slot, data, data.len() * 4) }
+fn Renderer.full(r: Renderer, pipeline: u64) needs { viewport.gpu.Driver } { viewport.gpu.Driver.set_pipeline(r.gpu, pipeline); viewport.gpu.Driver.draw(r.gpu, 3, 1, 0, 0) }
+/// A buffer that lives as long as the sample.
+priv fn Renderer.hold(mut r: Renderer, data: [f32]) -> u64 needs { viewport.gpu.Driver } { let b = viewport.gpu.storage_f32(r.gpu, data); r.passing.push(b); b }
+fn Renderer.begin(r: Renderer) needs { viewport.gpu.Driver } fails { viewport.gpu.Error } { if viewport.gpu.Driver.frame_begin(r.gpu) == 0 { fail .Refused { why: viewport.gpu.take_error(r.gpu) ?? "a frame" } } }
+fn Renderer.submit(r: Renderer) needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    if viewport.gpu.Driver.frame_submit(r.gpu) == 0 { fail .Refused { why: viewport.gpu.take_error(r.gpu) ?? "a frame" } }
+    if viewport.gpu.take_error(r.gpu) is .Some(why) { fail .Refused { why } }
+}
+
+/// The world's light again when the world changed: a map of it, blurred mip by mip, and its sum.
+priv fn Renderer.bake_world(mut r: Renderer, s: Scene, m: viewport.Matrices, set: Settings, code: Code, program: u64) needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    let g = r.gpu
+    // One colour needs no detail.
+    let size = if code.body.contains("sd.v") || code.body.contains("sd.p") || code.body.contains("sd.orco") || code.body.contains("node_tex_coord") || code.body.contains("node_geometry") || code.body.contains("node_environment") { std.num.clamp(s.world.resolution, 128, 4096) } else { 128 }
+    let key = code.params.clone()
+    key.push(s.world.sun_threshold)
+    for x in r.images { if code.images.contains(x.name) { key.push((x.revision % 16777216).to_f32()) } }
+    if r.probe != 0 && r.probe_size == size && r.world == key && r.world_body == code.body { return }
+    if r.probe_size != size {
+        if r.probe != 0 { viewport.gpu.Driver.texture_free(g, r.probe) }
+        r.probe = viewport.gpu.Driver.texture_make(g, viewport.gpu.KIND_2D, size, size, 1, PROBE_MIPS, viewport.gpu.RGBA16F, ALL | viewport.gpu.TEX_STORAGE)
+        r.probe_size = size
+    }
+    r.world = move key
+    r.sample = 0
+    r.world_body = code.body.clone()
+    let views: Vec<u64> = [viewport.gpu.Driver.texture_view(g, r.probe, viewport.gpu.KIND_2D, i, 0) for i in 0..PROBE_MIPS]
+    let groups = size / 32
+    let count = groups.to_u64() * groups.to_u64() * 16
+    let sums = viewport.gpu.Driver.buffer_new(g, count * 4, viewport.gpu.BUF_STORAGE)
+    let params = r.hold(code.params)
+    let nothing = r.hold([0.0f32; 48])
+    r.begin()?
+    r.pass([views[0]], [0.0f32; 4], 0, 0)
+    r.bytes(0, r.uniforms(s, m, set, math.Vec2.ZERO, 0))
+    viewport.gpu.Driver.set_buffer(g, 1, params)
+    viewport.gpu.Driver.set_buffer(g, 2, nothing)
+    viewport.gpu.Driver.set_texture(g, 6, r.utility)
+    viewport.gpu.Driver.set_sampler(g, 7)
+    r.bind_images(code.images)
+    r.full(r.programs[program].probe)
+    viewport.gpu.Driver.pass_end(g)
+    for i in 1..PROBE_MIPS {
+        let _ = viewport.gpu.Driver.compute_begin(g)
+        viewport.gpu.Driver.set_pipeline(g, r.p.blur)
+        r.bytes(1, [(i - 1).to_f32(), 0.0, 0.0, 0.0])
+        viewport.gpu.Driver.set_sampler(g, 7)
+        viewport.gpu.Driver.set_texture(g, 8, views[i.to_u64() - 1])
+        viewport.gpu.Driver.set_texture(g, 9, views[i.to_u64()])
+        let n = ((size >> i) + 15) / 16
+        viewport.gpu.Driver.dispatch(g, n, n, 1)
+        viewport.gpu.Driver.compute_end(g)
+    }
+    let _ = viewport.gpu.Driver.compute_begin(g)
+    viewport.gpu.Driver.set_pipeline(g, r.p.sum)
+    viewport.gpu.Driver.set_buffer(g, 2, sums)
+    viewport.gpu.Driver.set_texture(g, 8, views[0])
+    viewport.gpu.Driver.dispatch(g, groups, groups, 1)
+    viewport.gpu.Driver.compute_end(g)
+    r.submit()?
+    let back: Vec<f32> = Vec.filled(count, 0.0)
+    let out = back.slice_mut(0, count)
+    if viewport.gpu.Driver.buffer_read_f32(g, sums, 0, mut out, count * 4) != count * 4 { fail .Refused { why: viewport.gpu.take_error(g) ?? "reading the world's light" } }
+    r.sh = [0.0; 16]
+    for i in 0..count { r.sh[i % 16] += back[i] }
+    viewport.gpu.Driver.buffer_free(g, sums)
+    for v in views { viewport.gpu.Driver.texture_free(g, v) }
+}
+
+/// Adds a sample to the picture, or starts it when something changed. True once it has them all.
+/// `restart` when the scene or the settings changed; the view, lamps and world are looked at here.
+pub fn Renderer.draw(mut r: Renderer, s: Scene, meshes: [viewport.Mesh], v: viewport.View, set: Settings, restart: bool = false) -> bool needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    if !(v.width >= 1.0 && v.height >= 1.0 && v.width <= 16384.0 && v.height <= 16384.0) { fail .Refused { why: "invalid view size" } }
+    let g = r.gpu
+    for b in std.mem.take(mut r.passing) { viewport.gpu.Driver.buffer_free(g, b) }
+    r.resize(v.width.to_u32(), v.height.to_u32())
+    let m = v.matrices()
+
+    let lamps: Vec<f32> = []
+    let lamp_count: u32 = 0
+    for l in s.lamps { if (Lamp { shadow: l.shadow && set.shadows, ..l }).pack(set.light_threshold, mut lamps) { lamp_count += 1 } }
+    let seen = lamps.clone()
+    push_mat(mut seen, m.pers)
+    for x in [set.clamp_direct, set.clamp_indirect, set.direct_intensity, set.indirect_intensity, set.filter, set.exposure, if set.transparent { 1.0 } else { 0.0 }, if set.view is .AgX { 1.0 } else { 0.0 }, set.shadow_rays.to_f32(), set.shadow_steps.to_f32()] { seen.push(x) }
+    if restart || r.seen != seen { r.sample = 0; r.seen = move seen }
+
+    r.sync_images(s.images)?
+    let world_code = r.code(s.world.graph, s.world.color, true)?
+    world_code.fill(s.images)
+    let world = r.program(world_code.body, true)?
+    r.bake_world(s, m, set, world_code, world)?
+    if r.sample >= set.samples { return true }
+
+    let at = r.sync_meshes(meshes)
+    let programs: Vec<u64> = []
+    let params: Vec<u64> = []
+    let clear: Vec<bool> = []
+    let codes: Vec<Reads> = []
+    for x in s.materials {
+        let c = r.code(x.graph, x.color, false)?
+        c.fill(s.images)
+        codes.push(Reads { images: c.images.clone(), layers: c.layers.clone() })
+        programs.push(r.program(c.body, false)?)
+        params.push(r.hold(c.params))
+        clear.push(c.uses.transparent && x.clear_shadow)
+        if c.uses.transparent && x.clear_shadow { r.shadow_program(programs[programs.len() - 1])? }
+    }
+    if programs.is_empty() || s.objects.any({ o => o.materials.is_empty() }) {
+        let c = r.code(.None, GREY, false)?
+        programs.push(r.program(c.body, false)?)
+        params.push(r.hold(c.params))
+        clear.push(false)
+        codes.push(Reads { images: [], layers: [] })
+    }
+    let world_params = r.hold(world_code.params)
+
+    let mirrored = m.view.determinant() < 0.0
+    let obs: Vec<f32> = Vec.with_capacity(s.objects.len() * 48 + 48)
+    for o in s.objects {
+        let c = math.Mat3.from_mat4(o.matrix)
+        push_mat(mut obs, o.matrix)
+        let inv = (c.try_inverse() ?? math.Mat3.IDENTITY).transpose()
+        for q in [inv.x_axis, inv.y_axis, inv.z_axis] { for x in [q.x, q.y, q.z, 0.0] { obs.push(x) } }
+        for x in [o.color.x, o.color.y, o.color.z, o.color.w] { obs.push(x) }
+        let flags: u32 = if (c.determinant() < 0.0) != mirrored { 8 } else { 0 }
+        for x in [flags, 0, std.num.max(o.materials.len(), 1).to_u32(), o.index] { obs.push(std.f32.from_bits(x)) }
+        for x in [o.random, 0.0, 0.0, 0.0] { obs.push(x) }
+        let box = r.meshes[at[o.mesh]].box
+        for x in [box.0.x, box.0.y, box.0.z, 0.0, box.1.x, box.1.y, box.1.z, 0.0] { obs.push(x) }
+    }
+    if obs.is_empty() { obs = Vec.filled(48, 0.0) }
+    let objects = r.hold(obs)
+    let bounds = Bounds { boxes: [] }
+    for o in s.objects {
+        let (mid, half) = r.meshes[at[o.mesh]].box
+        let c = o.matrix
+        bounds.boxes.push((c.transform_point3(mid), c.x_axis.truncate().scale(half.x), c.y_axis.truncate().scale(half.y), c.z_axis.truncate().scale(half.z)))
+    }
+    let left: u32 = 0
+    let (shadow_view, map) = shadow_views(mut lamps, bounds, m, mut left)
+    if left > 0 && !r.missing.contains("shadows of some lamps") { r.missing.push("shadows of some lamps") }
+    r.size_maps(map, shadow_view.len().to_u32())
+    if lamps.is_empty() { lamps = Vec.filled(LAMP, 0.0) }
+    let lamp_buffer = r.hold(lamps)
+
+    let casters: Vec<Caster> = []
+    if !shadow_view.is_empty() {
+        for i in 0..s.objects.len() {
+            let slots = s.objects[i].materials.len()
+            let mesh = at[s.objects[i].mesh]
+            for (slot, first, count) in r.meshes[mesh].parts {
+                let mat = if slots == 0 { programs.len() - 1 } else { s.objects[i].materials[std.num.min(slot.to_u64(), slots - 1)] }
+                casters.push(Caster { object: i, mesh, first, count, program: if clear[mat] { .Some(programs[mat]) } else { .None }, params: params[mat], material: mat })
+            }
+        }
+    }
+    let t = r.t
+    let jitter = pixel_jitter(r.sample, set.filter)
+    let view = r.uniforms(s, m, set, jitter, lamp_count)
+    r.begin()?
+    r.draw_maps(s, casters, codes, objects, shadow_view, view)
+    r.pass([t.emit, t.bins[0], t.bins[1], t.bins[2], t.normal, t.extra, t.kinds], [0.0f32; 28], t.depth, 0)
+    r.bytes(0, view)
+    viewport.gpu.Driver.set_texture(g, 6, r.utility)
+    viewport.gpu.Driver.set_sampler(g, 7)
+    viewport.gpu.Driver.set_buffer(g, 2, objects)
+    for i in 0..s.objects.len() {
+        let k = at[s.objects[i].mesh]
+        viewport.gpu.Driver.set_buffer(g, 3, r.meshes[k].positions)
+        viewport.gpu.Driver.set_buffer(g, 4, r.meshes[k].corners)
+        let slots = s.objects[i].materials.len()
+        for (slot, first, count) in r.meshes[k].parts {
+            let mat = if slots == 0 { programs.len() - 1 } else { s.objects[i].materials[std.num.min(slot.to_u64(), slots - 1)] }
+            viewport.gpu.Driver.set_pipeline(g, r.programs[programs[mat]].surface)
+            viewport.gpu.Driver.set_buffer(g, 1, params[mat])
+            r.bind_material(r.meshes[k], codes[mat])
+            viewport.gpu.Driver.draw_indexed(g, r.meshes[k].tris, first, count, 1, i.to_u32())
+        }
+    }
+    viewport.gpu.Driver.set_buffer(g, 1, world_params)
+    r.bind_images(world_code.images)
+    r.full(r.programs[world].world)
+    viewport.gpu.Driver.pass_end(g)
+
+    r.pass([t.lit], [0.0f32; 4], 0, 0)
+    viewport.gpu.Driver.set_buffer(g, 1, lamp_buffer)
+    let from = [t.depth, t.emit, t.bins[0], t.bins[1], t.bins[2], t.normal, t.extra, t.kinds]
+    for i in 0..from.len() { viewport.gpu.Driver.set_texture(g, 8 + i.to_u32(), from[i]) }
+    viewport.gpu.Driver.set_texture(g, 17, r.probe)
+    viewport.gpu.Driver.set_texture(g, 18, r.maps.texture)
+    r.full(r.p.light)
+    viewport.gpu.Driver.pass_end(g)
+
+    let texels: Vec<f32> = []
+    let (count, sum) = film_table(set.filter, jitter, r.sample, mut texels)
+    for _ in texels.len()..64 { texels.push(0.0) }
+    texels[3] = if set.view is .AgX { 1.0 } else { 0.0 }
+    if r.sample == 0 { r.weight = 0.0 }
+    r.weight += sum
+    let film = [r.weight, count.to_f32(), set.exposure.exp2(), if r.sample == 0 { 0.0 } else { 1.0 }]
+    let data: Vec<f32> = [x for x in film]
+    for x in texels { data.push(x) }
+    let to = (r.sample % 2).to_u64()
+    r.pass([t.film[to]], [0.0f32; 4], 0, 0)
+    r.bytes(1, data)
+    viewport.gpu.Driver.set_texture(g, 8, t.lit)
+    viewport.gpu.Driver.set_texture(g, 9, t.film[1 - to])
+    r.full(r.p.add)
+    viewport.gpu.Driver.pass_end(g)
+    r.pass([t.final], [0.0f32; 4], 0, 0)
+    viewport.gpu.Driver.set_texture(g, 8, t.film[to])
+    viewport.gpu.Driver.set_texture(g, 10, r.agx)
+    r.full(r.p.show)
+    viewport.gpu.Driver.pass_end(g)
+    r.submit()?
+    r.sample += 1
+    r.sample >= set.samples
+}
+
+// --- The picture.
+
+/// The picture as it is shown, for `viewport.Frame.under`.
+pub fn Renderer.picture(r: Renderer) -> u64 { r.t.final }
+
+/// Scene-linear RGBA from the top left, the colour with the alpha in it.
+pub fn Renderer.linear(r: Renderer) -> Vec<f32> needs { viewport.gpu.Driver } fails { viewport.gpu.Error } {
+    let n = r.t.w.to_u64() * r.t.h.to_u64() * 4
+    let v: Vec<f32> = Vec.filled(n, 0.0)
+    if r.sample == 0 { return v }
+    let out = v.slice_mut(0, n)
+    if viewport.gpu.Driver.texture_read_f32(r.gpu, r.t.film[((r.sample - 1) % 2).to_u64()], 0, 0, r.t.w, r.t.h, mut out, n * 4) != n * 4 { fail .Refused { why: viewport.gpu.take_error(r.gpu) ?? "reading the picture" } }
+    for i in 0..n { v[i] = v[i] / r.weight }
+    v
+}
+pub fn Renderer.png(r: Renderer) -> Vec<u8> needs { viewport.gpu.Driver } fails { viewport.gpu.Error, image.Error } {
+    let n = r.t.w.to_u64() * r.t.h.to_u64() * 4
+    let v: Vec<u8> = Vec.filled(n, 0)
+    let out = v.slice_mut(0, n)
+    if viewport.gpu.Driver.texture_read_u8(r.gpu, r.t.final, 0, 0, r.t.w, r.t.h, mut out, n) != n { fail .Refused { why: viewport.gpu.take_error(r.gpu) ?? "reading the picture" } }
+    image.png_encode(image.Image { w: r.t.w, h: r.t.h, pixels: v })?
+}

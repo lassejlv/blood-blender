@@ -860,46 +860,53 @@ fragment fs_displayOutput fs_display(
         metal::float3 _e21 = c;
         c = _e21 / metal::float3(r.w);
     }
-    metal::float3 _e25 = c;
-    metal::float3 _e26 = srgb(_e25);
-    c = metal::pow(metal::clamp(_e26, metal::float3(0.0), metal::float3(1.0)), metal::float3(2.2));
-    float _e38 = p_3.b.y;
-    if (_e38 != 0.0) {
-        metal::float3 _e41 = c;
-        c = _e41 * r.w;
+    float _e28 = p_3.b.x;
+    if (_e28 == 0.0) {
+        metal::float3 _e31 = c;
+        metal::float3 _e32 = srgb(_e31);
+        c = _e32;
+    } else {
+        c = r.xyz;
     }
-    metal::float3 _e44 = c;
-    metal::float3 mixed = (_e44 * (1.0 - o_1.w)) + o_1.xyz;
-    float _e61 = p_3.b.y;
-    float a = (_e61 != 0.0) ? ((r.w * (1.0 - o_1.w)) + o_1.w) : 1.0;
+    metal::float3 _e34 = c;
+    c = metal::pow(metal::clamp(_e34, metal::float3(0.0), metal::float3(1.0)), metal::float3(2.2));
+    float _e46 = p_3.b.y;
+    if (_e46 != 0.0) {
+        metal::float3 _e49 = c;
+        c = _e49 * r.w;
+    }
+    metal::float3 _e52 = c;
+    metal::float3 mixed = (_e52 * (1.0 - o_1.w)) + o_1.xyz;
+    float _e69 = p_3.b.y;
+    float a = (_e69 != 0.0) ? ((r.w * (1.0 - o_1.w)) + o_1.w) : 1.0;
     rgb = metal::pow(metal::max(mixed / metal::float3(metal::max(a, 0.000001)), metal::float3(0.0)), metal::float3(0.45454547));
-    float _e80 = p_3.b.z;
-    if (_e80 > 0.0) {
-        metal::float4 _e86 = p_3.c;
-        float _e92 = p_3.b.w;
-        metal::float2 d_2 = (frag_5.xy - _e86.xy) * metal::float2(_e92, 1.0);
-        metal::float4 _e98 = p_3.c;
-        float _e104 = p_3.c.z;
-        float _e110 = p_3.c.w;
-        float _e117 = p_3.c.w;
-        float _e123 = p_3.c.z;
-        metal::float2 point = _e98.xy + metal::float2((d_2.x * _e104) - (d_2.y * _e110), (d_2.x * _e117) + (d_2.y * _e123));
-        metal::float4 _e130 = p_3.a;
-        if (!(metal::any(point < _e130.xy))) {
-            metal::float4 _e139 = p_3.a;
-            local_1 = metal::any(point > _e139.zw);
+    float _e88 = p_3.b.z;
+    if (_e88 > 0.0) {
+        metal::float4 _e94 = p_3.c;
+        float _e100 = p_3.b.w;
+        metal::float2 d_2 = (frag_5.xy - _e94.xy) * metal::float2(_e100, 1.0);
+        metal::float4 _e106 = p_3.c;
+        float _e112 = p_3.c.z;
+        float _e118 = p_3.c.w;
+        float _e125 = p_3.c.w;
+        float _e131 = p_3.c.z;
+        metal::float2 point = _e106.xy + metal::float2((d_2.x * _e112) - (d_2.y * _e118), (d_2.x * _e125) + (d_2.y * _e131));
+        metal::float4 _e138 = p_3.a;
+        if (!(metal::any(point < _e138.xy))) {
+            metal::float4 _e147 = p_3.a;
+            local_1 = metal::any(point > _e147.zw);
         } else {
             local_1 = true;
         }
-        bool _e144 = local_1;
-        if (_e144) {
-            metal::float3 _e145 = rgb;
-            float _e149 = p_3.b.z;
-            rgb = _e145 * metal::pow(1.0 - _e149, 0.45454547);
+        bool _e152 = local_1;
+        if (_e152) {
+            metal::float3 _e153 = rgb;
+            float _e157 = p_3.b.z;
+            rgb = _e153 * metal::pow(1.0 - _e157, 0.45454547);
         }
     }
-    metal::float3 _e155 = rgb;
-    return fs_displayOutput { metal::float4(_e155, a) };
+    metal::float3 _e163 = rgb;
+    return fs_displayOutput { metal::float4(_e163, a) };
 }
 
 
