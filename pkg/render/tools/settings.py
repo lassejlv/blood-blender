@@ -2,9 +2,10 @@
 """Render the scene of document.py twice, without and with one setting, or one graph for a node.
 
 A case can replace the shader graph of "paint" (the cubes), "ground" or "sky", and set what the setting
-needs in "cycles", "cycles_object", "cycles_material", "cycles_light", "cycles_world", "render" and "layer".
+needs in "cycles", "cycles_object" (the cube), "cycles_ground" (the plane), "cycles_material", "cycles_light", "cycles_world", "render" and "layer".
 "groups" are node groups by name, inner ones first.
-"properties" are custom ones by owner.
+"properties" are custom ones by owner. "shape" is another mesh for the cubes, "lamp" changes the light.
+"on" says which of these words the setting goes with, when that is not the one in its key.
 "raise" lifts the cube off the ground: where the two touch, the last bit of a hit decides what is seen. settings.blood reads the same words."""
 from pathlib import Path
 import sys
@@ -48,7 +49,7 @@ def graph(tree, spec):
 def targets(s):
     cube = s.objects["Cube"]
     lamp = next(o for o in s.objects if o.type == "LIGHT")
-    return {"cycles": s.cycles, "cycles_object": cube.cycles, "cycles_material": cube.data.materials[0].cycles,
+    return {"cycles": s.cycles, "cycles_object": cube.cycles, "cycles_ground": s.objects["Plane"].cycles, "cycles_material": cube.data.materials[0].cycles,
             "cycles_light": lamp.data.cycles, "cycles_world": s.world.cycles, "render": s.render, "layer": s.view_layers[0]}
 
 
@@ -68,6 +69,15 @@ def check(case, writer):
                        ("sky", s.world.node_tree)):
         if word in case:
             graph(tree, case[word])
+    if "shape" in case:
+        shape = case["shape"]
+        cube.data.clear_geometry()
+        cube.data.from_pydata(shape["verts"], [], shape["faces"])
+        cube.data.polygons.foreach_set("use_smooth", [shape["smooth"]] * len(shape["faces"]))
+        cube.data.update()
+    lamp = next(o for o in s.objects if o.type == "LIGHT")
+    for key, value in case.get("lamp", {}).items():
+        setattr(lamp.data, key, value)
     if case.get("smooth"):
         for f in cube.data.polygons:
             f.use_smooth = True
@@ -86,7 +96,7 @@ def check(case, writer):
         before, _ = document.x.render()
     if case["feature"].startswith("setting."):
         for key, value in case.get("props", {}).items():
-            setattr(own[case["feature"].split(".")[1]], key, value)
+            setattr(own[case.get("on", case["feature"].split(".")[1])], key, value)
     passes, _ = document.x.render()
     if case["feature"].startswith("engine."):
         before = {n: np.zeros_like(a) for n, a in passes.items()}
