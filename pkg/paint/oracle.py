@@ -258,7 +258,7 @@ def slot(case):
     """Paint slots added one after another."""
     ob = subject(case)
     bpy.ops.sculpt.sculptmode_toggle() if case.get("mode") == "SCULPT" else bpy.ops.paint.texture_paint_toggle()
-    for props in case["slots"]:
+    for props in [*case["before"], case["props"]]:
         if bpy.ops.paint.add_texture_paint_slot(**props) != {"FINISHED"}:
             raise RuntimeError("cancelled")
     ma = ob.material_slots[0].material
