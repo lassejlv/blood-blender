@@ -295,11 +295,10 @@ def take_brush(case):
     done = bpy.ops.brush.asset_activate(asset_library_type="ESSENTIALS", relative_asset_identifier="brushes/essentials_brushes-gp_%s.blend/Brush/%s" % (kind, case["brush"]))
     assert done == {"FINISHED"}, done
     tools = bpy.context.scene.tool_settings
-    brush = getattr(tools, {"draw": "gpencil_paint", "sculpt": "gpencil_sculpt_paint", "vertex": "gpencil_vertex_paint", "weight": "gpencil_weight_paint"}[kind])
+    brush = getattr(tools, {"draw": "gpencil_paint", "sculpt": "gpencil_sculpt_paint", "vertex": "gpencil_vertex_paint", "weight": "gpencil_weight_paint"}[kind]).brush
     if kind != "draw":
         for key in ("size", "strength", "color", "weight"):
-            setattr(brush.unified_paint_settings, "use_unified_" + key, False)
-    brush = brush.brush
+            setattr(brush, "use_unified_" + key, False)
     assert brush.name == case["brush"], brush.name
     gs = brush.gpencil_settings
     for key, value in case.get("settings", {}).items():

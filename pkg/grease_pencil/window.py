@@ -16,7 +16,30 @@ import bpy
 
 
 def run(case, w):
-    """In the Blender that parity started, which has no window."""
+    """In the Blender that parity started, which has no window. A busy machine can make a Blender lose an event of the mouse, so a
+    brush only counts once two Blenders agree about it.
+    """
+    answer = two_alike(case) if "kind" in case else ask(case)
+    for item in answer["out"].values():
+        put(item, w)
+    return answer
+
+
+def two_alike(case):
+    answers, trouble = [], None
+    for _ in range(5):
+        try:
+            answer = ask(case)
+        except RuntimeError as e:
+            trouble = e
+            continue
+        if answer in answers:
+            return answer
+        answers.append(answer)
+    raise trouble or RuntimeError("no two of five Blenders agree")
+
+
+def ask(case):
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / "answer.json"
         command = [bpy.app.binary_path, "--factory-startup", "--window-geometry", "0", "0", "1920", "1080", "--enable-event-simulate", "-t", "2",
@@ -30,10 +53,7 @@ def run(case, w):
         ran = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
         if not out.exists():
             raise RuntimeError(ran.stdout.decode(errors="replace")[-900:])
-        answer = json.loads(out.read_text())
-    for item in answer["out"].values():
-        put(item, w)
-    return answer
+        return json.loads(out.read_text())
 
 
 def fill(case, w):
@@ -91,7 +111,9 @@ def steps(case):
         oracle.enter({"mode": MODE[case.get("kind", "draw")], **case}, obs)
         region = bpy.context.region
         before = oracle.everything(oracle.Plain())
-    yield
+    # The window settles.
+    for _ in range(10):
+        yield
     module, name = case["feature"][3:].split(".")
     for i, (kind, value, x, y, *more) in enumerate(case["events"]):
         x, y = region.x + x, region.y + y
@@ -100,6 +122,11 @@ def steps(case):
         if i == 0:
             if "luck" in case:
                 ctypes.CDLL(None).start_luck(ctypes.c_uint(case["luck"]))
+            if case.get("kind"):
+                # The keymap starts the brush: an operator that a script starts gets an event without pressure.
+                window.event_simulate(type=kind, value=value, x=x, y=y, **{m: True for m in more})
+                yield
+                continue
             with drivers.window_override():
                 answer = getattr(getattr(bpy.ops, module), name)("INVOKE_DEFAULT", **case.get("props", {}))
             if not answer & {"FINISHED", "RUNNING_MODAL"}:
@@ -108,6 +135,8 @@ def steps(case):
             window.event_simulate(type=kind, value=value, x=x, y=y, **{m: True for m in more})
         yield
     yield
+    if "kind" in case and not any(o.bl_idname.lower() == "grease_pencil_ot_" + name for o in bpy.context.window_manager.operators):
+        raise RuntimeError("the brush never started")
     with drivers.window_override():
         out = oracle.leave(Kept())
     for item in out.values():
