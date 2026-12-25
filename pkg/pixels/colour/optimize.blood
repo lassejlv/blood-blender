@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND BSD-3-Clause
+// Makes a list of operations shorter as OpenColorIO's default optimization does, which Blender asks
+// for: it changes results a little, so it has to be the same.
+// Ported from OpenColorIO 2.5.0: src/OpenColorIO/OpOptimizers.cpp, and the optimization functions of
+// the ops in src/OpenColorIO/ops/. Copyright Contributors to the OpenColorIO Project.
+
+namespace pixels.colour
+
+const MAX_PASSES: u64 = 80
+
+/// Does nothing at all, not even clamp.
+priv fn does_nothing(op: Op) -> bool {
+    match op {
+        .Matrix(m) => m.is_identity(),
+        .Gamma(g) => g.is_identity() && (g.linear_toe || g.negatives != .Clamp),
+        .Cdl(c) => c.is_identity() && !c.clamp,
+        .Primary(p) => p.is_identity(),
+        .Tone(t) => t.is_identity(),
+        .Lut1d(l) => l.half_domain && l.is_identity(),
+        .Range(_) | .Log(_) | .Surround(_) | .Lut3d(_) | .Aces(_) => false,
+    }
+}
+
+/// What stands for an operation that does nothing but clamp.
+priv fn clamp_only(op: Op) -> Option<Op> {
+    match op {
+        .Gamma(g) => if g.is_identity() { .Some(.Range(Range.at_least(0.0))) } else { .None },
+        .Cdl(c) => if c.is_identity() { .Some(.Range(Range.unit())) } else { .None },
+        .Lut1d(l) => if !l.half_domain && l.is_identity() { .Some(.Range(Range.unit())) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn drop_at(mut ops: Vec<Op>, i: u64) { let _ = ops.remove(i) ?? Op.Matrix(Matrix.identity()) }
+
+priv fn remove_idle(mut ops: Vec<Op>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < ops.len() { if does_nothing(ops[i]) { drop_at(mut ops, i); n += 1 } else { i += 1 } }
+    n
+}
+
+/// Puts matrices and ranges in the place of grading that has no power.
+priv fn simplify(mut ops: Vec<Op>) fails { Error } {
+    let out: Vec<Op> = []
+    let changed = false
+    for i in 0..ops.len() {
+        if ops[i] is .Cdl(c) {
+            let parts = c.simpler()?
+            if !parts.is_empty() {
+                changed = true
+                out.append_cloned(parts)
+                continue
+            }
+        }
+        out.push(ops[i].clone())
+    }
+    if changed { ops = move out }
+}
+
+priv fn aces_undoes(a: pixels.aces.Step, b: pixels.aces.Step) -> bool {
+    match (a, b) {
+        (.Glow { inverse: x }, .Glow { inverse: y }) => x != y,
+        (.RedMod { inverse: x }, .RedMod { inverse: y }) => x != y,
+        (.Surround { inverse: x }, .Surround { inverse: y }) => x != y,
+        (.GamutComp { inverse: x }, .GamutComp { inverse: y }) => x != y,
+        (.Curve { curve: p, inverse: x }, .Curve { curve: q, inverse: y }) => x != y && p == q,
+        (.Output { params: p, inverse: x }, .Output { params: q, inverse: y }) => x != y && p == q,
+        _ => false,
+    }
+}
+
+/// What a neighbouring pair that undoes itself leaves: an identity, or the clamping it did. None
+/// when it is no such pair.
+priv fn pair_rest(a: Op, b: Op) -> Option<Op> fails { Error } {
+    let nothing = Op.Matrix(Matrix.identity())
+    match (a, b) {
+        (.Gamma(x), .Gamma(y)) => {
+            if !x.is_inverse(y) { return .None }
+            .Some(if !x.linear_toe && x.negatives == .Clamp { .Range(Range.at_least(0.0)) } else { nothing })
+        }
+        (.Log(x), .Log(y)) => {
+            if !x.is_inverse(y) { return .None }
+            if x.inverse || x.camera { return .Some(nothing) }
+            .Some(.Range(Range.at_least(if x.is_plain() { 0.0 } else { -x.lin_offset[0] / x.lin_slope[0] })))
+        }
+        (.Cdl(x), .Cdl(y)) => {
+            if !x.is_inverse(y) { return .None }
+            .Some(if x.clamp { .Range(Range.unit()) } else { nothing })
+        }
+        (.Primary(x), .Primary(y)) => {
+            if !x.is_inverse(y) { return .None }
+            if x.clamp_black is .None && x.clamp_white is .None { return .Some(nothing) }
+            .Some(.Range(Range.new(x.clamp_black, x.clamp_white, x.clamp_black, x.clamp_white)?))
+        }
+        (.Tone(x), .Tone(y)) => if x.is_inverse(y) { .Some(nothing) } else { .None },
+        (.Surround(x), .Surround(y)) => if x.gamma == y.gamma && x.inverse != y.inverse { .Some(nothing) } else { .None },
+        (.Lut1d(x), .Lut1d(y)) => if x.is_inverse(y) { .Some(pair_replacement(x, y)?) } else { .None },
+        (.Lut3d(x), .Lut3d(y)) => if x.is_inverse(y) { .Some(.Range(Range.unit())) } else { .None },
+        (.Aces(x), .Aces(y)) => if aces_undoes(x, y) { .Some(nothing) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn remove_pairs(mut ops: Vec<Op>) -> u64 fails { Error } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 1 < ops.len() {
+        let rest = pair_rest(ops[i], ops[i + 1])?
+        if rest is .Some(r) {
+            n += 1
+            drop_at(mut ops, i + 1)
+            if does_nothing(r) {
+                drop_at(mut ops, i)
+                if i > 0 { i -= 1 }
+            } else {
+                ops[i] = r.clone()
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+/// Two neighbours as one, or None.
+priv fn merged(a: Op, b: Op) -> Option<Op> fails { Error } {
+    match (a, b) {
+        (.Matrix(x), .Matrix(y)) => .Some(.Matrix(x.then(y))),
+        (.Gamma(x), .Gamma(y)) => if x.then(y) is .Some(g) { .Some(.Gamma(g)) } else { .None },
+        (.Lut1d(x), .Lut1d(y)) => .Some(.Lut1d(compose_1d(x, y, true)?)),
+        (.Range(x), .Range(y)) => .Some(.Range(x.then(y)?)),
+        (.Range(x), .Lut1d(y)) => if x.is_identity() && !y.half_domain && !y.inverse { .Some(b.clone()) } else { .None },
+        (.Range(x), .Lut3d(y)) => if x.is_identity() && !y.inverse { .Some(b.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Merges the first pair that can be merged.
+priv fn merge_one(mut ops: Vec<Op>) -> u64 fails { Error } {
+    for i in 0..ops.len() {
+        if i + 1 >= ops.len() { break }
+        let one = merged(ops[i], ops[i + 1])?
+        if one is .Some(m) {
+            ops[i] = m.clone()
+            drop_at(mut ops, i + 1)
+            if ops[i] is .Matrix(x) && x.is_identity() { drop_at(mut ops, i) }
+            return 1
+        }
+    }
+    0
+}
+
+pub fn optimize(mut ops: Vec<Op>) fails { Error } {
+    for _ in 0..MAX_PASSES {
+        let n = remove_idle(mut ops)
+        simplify(mut ops)?
+        for i in 0..ops.len() { if clamp_only(ops[i]) is .Some(r) { ops[i] = r.clone(); n += 1 } }
+        n += remove_pairs(mut ops)?
+        n += merge_one(mut ops)?
+        if n > 0 { continue }
+        let tables: u64 = 0
+        for i in 0..ops.len() {
+            if ops[i] is .Lut1d(l) && l.inverse { ops[i] = .Lut1d(fast_inverse_1d(l)?); tables += 1 }
+            else if ops[i] is .Lut3d(l) && l.inverse { ops[i] = .Lut3d(fast_inverse_3d(l)?); tables += 1 }
+        }
+        if tables == 0 { break }
+    }
+}
