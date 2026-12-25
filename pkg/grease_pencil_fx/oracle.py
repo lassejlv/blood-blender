@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import bpy
+from mathutils import Vector
 
 import drivers
 
@@ -18,7 +19,7 @@ spec.loader.exec_module(pencil)
 def modifier(case, w):
     with open(case["shapes"]) as f:
         shapes = json.load(f)
-    obs = [pencil.add(o, shapes, {}) if "mesh" not in o else drivers.add_object(o["name"], drivers.items.make_mesh(o["mesh"])) for o in case["objects"]]
+    obs = [make(o, shapes) for o in case["objects"]]
     ob = obs[0]
     bpy.context.view_layer.objects.active = ob
     bpy.context.scene.frame_set(case.get("frame", 1))
@@ -34,7 +35,44 @@ def modifier(case, w):
             value = bpy.data.materials[value[1:]]
         setattr(m, key, value)
     out = result(ob, w)
-    return {"out": out, "changed": result(ob, pencil.Plain()) != was}
+    changed = result(ob, pencil.Plain()) != was
+    if case.get("weights"):
+        out.update(pencil.weights(ob, w))
+        now = pencil.weights(ob, pencil.Plain())
+        ob.modifiers.remove(m)
+        changed = changed or pencil.weights(ob, pencil.Plain()) != now
+    return {"out": out, "changed": changed}
+
+
+def make(spec, shapes):
+    if "u" in spec:
+        cage = bpy.data.lattices.new(spec["name"])
+        cage.points_u, cage.points_v, cage.points_w = spec["u"], spec["v"], spec["w"]
+        for i, p in enumerate(cage.points):
+            p.co_deform = p.co + Vector(((i * 7 % 5 - 2) / 10, (i * 3 % 4 - 1) / 10, (i % 3 - 1) / 8))
+        ob = drivers.add_object(spec["name"], cage)
+    elif "bones" in spec:
+        ob = drivers.add_object(spec["name"], bpy.data.armatures.new(spec["name"]))
+        bpy.context.view_layer.objects.active = ob
+        ob.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        for b in spec["bones"]:
+            bone = ob.data.edit_bones.new(b["name"])
+            bone.head, bone.tail = b["head"], b["tail"]
+            if "parent" in b:
+                bone.parent = ob.data.edit_bones[spec["bones"][b["parent"]]["name"]]
+        bpy.ops.object.mode_set(mode="OBJECT")
+        for b in spec["bones"]:
+            p = ob.pose.bones[b["name"]]
+            p.rotation_mode = "XYZ"
+            for key in ("location", "rotation_euler", "scale"):
+                if key in b:
+                    setattr(p, key, b[key])
+    else:
+        ob = pencil.add(spec, shapes, {})
+    if "matrix" in spec:
+        ob.matrix_world = drivers.matrix(spec["matrix"])
+    return ob
 
 
 def result(ob, w):
