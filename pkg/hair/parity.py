@@ -153,6 +153,15 @@ check("snap_curves_to_surface", [[picked("loops", 3, surface="Ground")], [picked
       meshes=GROUND, mode="SCULPT_CURVES")
 check("curves_random_add", [[]], [{}, {"location": [1, 2, 3], "rotation": [0.1, 0.2, 0.3]}], area="object", mode="OBJECT")
 
+check("surface_set", [[picked("hair", 1)], [picked("mixed", 2, matrix=[0.5, 0, 0, 1, 0, 2, 0, -1, 0, 0, 1, 0.5, 0, 0, 0, 1]), picked("loops", 3, name="Other")]],
+      meshes=GROUND, active="Ground", mode="OBJECT")
+check("surface_set", [[picked("bezier", 4, matrix=MOVED)]], meshes=[ground("Ground", 0.2, uv=False)], active="Ground", mode="OBJECT")
+check("sculptmode_toggle", [[picked("hair", 1)]], mode="OBJECT")
+check("sculptmode_toggle", [[picked("hair", 1)]], mode="SCULPT_CURVES")
+SOFT = [{}, {"seed": 5, "constant_per_curve": False}, {"seed": -2, "partial": True}, {"partial": True, "constant_per_curve": False, "min": 0.4}, {"probability": 0.9}]
+check("select_random", [[plain("hair")], [picked("loops", 1)], [whole("mixed", 2)], [soft("hair", 3)], NONE[0], [plain("bezier", data={"selection_domain": "CURVE"})]],
+      SOFT, area="sculpt_curves", mode="SCULPT_CURVES")
+
 
 def with_active(name, base, **more):
     return [{**base, "active_attribute": name, **more}]

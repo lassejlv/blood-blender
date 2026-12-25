@@ -5,7 +5,8 @@ A case has: objects, a list of
     {"name", "shape": a name in the file shapes, "attributes": {name: [domain, type, values]}, "data": {property: value},
      "active_attribute": name, "matrix": [16 numbers, row by row]}
 meshes, a list of {"name", "verts", "faces", "uv": [a pair for each corner], "matrix"}; "surface" of an object names one.
-mode (EDIT, SCULPT_CURVES or OBJECT), feature, props, and times. The first object is active, all are selected.
+mode (EDIT, SCULPT_CURVES or OBJECT), feature, props, and times. The first object is active, or the
+one that active names, and all are selected.
 With forget_unused, handles count as zero on curves that are not Bezier curves, and weights on those that are not NURBS
 curves; without a curve of that type they are left out. They mean nothing there, and after a change of type Blender has whatever was in memory.
 
@@ -92,10 +93,19 @@ def state(ob, w, forget=False):
 
 def everything(w, forget=False):
     obs = sorted((o for o in bpy.data.objects if o.type == "CURVES"), key=lambda o: o.name)
-    out = {"scene": items.text(["%s %s %s" % (o.name, o.data.name, o.data.selection_domain) for o in obs])}
+    lines, out = [], {}
     for ob in obs:
+        lines.append("%s %s %s %s" % (ob.name, ob.data.name, ob.data.selection_domain, ob.mode))
+        if ob.parent:
+            on = ob.data.surface
+            lines.append("%s on %s %s, child of %s, rest %s" % (ob.name, on.name, ob.data.surface_uv_map, ob.parent.name, str(on.add_rest_position_attribute).lower()))
+            out[ob.name + " inverse"] = items.transforms([ob.matrix_parent_inverse], w)
+        for m in ob.modifiers:
+            tree = m.node_group
+            lines.append("%s has %s: %s, %s, %d links" % (ob.name, m.name, tree.name, " ".join(sorted(n.bl_idname for n in tree.nodes)), len(tree.links)))
         out[ob.name + " curves"] = state(ob, w, forget)
         out[ob.name + " place"] = items.values([*ob.location, *ob.rotation_euler, *ob.scale], w, 3)
+    out["scene"] = items.text(lines)
     return out
 
 
@@ -116,6 +126,9 @@ def run(case, w):
     bpy.context.view_layer.objects.active = obs[0] if obs else None
     for ob in obs:
         ob.select_set(True)
+    if "active" in case:
+        bpy.context.view_layer.objects.active = bpy.data.objects[case["active"]]
+        bpy.context.view_layer.objects.active.select_set(True)
     with drivers.window_override():
         mode = case.get("mode", "EDIT")
         if mode != "OBJECT" and obs:
