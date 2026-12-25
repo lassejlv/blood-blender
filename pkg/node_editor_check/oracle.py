@@ -17,6 +17,10 @@ Blender with a window is started, and it answers one case after the other. A cas
     enter      group nodes that are entered, from the outside in
     before     [operator, properties] that run first; "at" in the properties is a place among the nodes
     props      the properties of the operator. "at", "box", "circle" and "path" instead of them are places among the nodes.
+    calls      what this program's operator takes instead of the way of the mouse
+    mods       keys that are held while the mouse is dragged
+    type       what is typed into the menu that an operator opens, before the return key
+    menu       whether the end of a drag opens a menu, which is closed again
     drag       places for an operator that follows the mouse: the button goes down at the first and up at the last
     mouse      a place for an operator that only looks at where the mouse is
     make       {"objects" or another list of bpy.data: [names]} that are there as well. "PKG/" in a directory is the folder of the packages.
@@ -345,6 +349,17 @@ def steps(case):
         with context.temp_override(**here):
             answer = operator("INVOKE_DEFAULT", **props)
         yield
+        if "type" in case:
+            for letter in case["type"]:
+                event(letter.upper() if letter.isalpha() else "SPACE" if letter == " " else "PERIOD", "PRESS", points[0], unicode=letter)
+                yield
+                yield
+            event("RET", "PRESS", points[0])
+            event("RET", "RELEASE", points[0])
+            yield
+        if "alt" in mods:
+            event("LEFT_ALT", "PRESS", points[0], alt=True)
+            yield
         for p in points[1:]:
             event("MOUSEMOVE", "NOTHING", p, **mods)
             yield
@@ -354,7 +369,14 @@ def steps(case):
             yield
         if case.get("release", True):
             event("LEFTMOUSE", "RELEASE", points[-1], **mods)
+        if "alt" in mods:
+            event("LEFT_ALT", "RELEASE", points[-1])
         for _ in range(4 + int(case.get("wait", 0))):
+            yield
+        if case.get("menu"):
+            event("ESC", "PRESS", points[-1])
+            event("ESC", "RELEASE", points[-1])
+            yield
             yield
     elif "mouse" in case:
         x, y = to(*case["mouse"])
@@ -381,7 +403,7 @@ def steps(case):
         del out["view"]
     if not case.get("drag"):
         # Some operators change the selection and still say that they did nothing.
-        out["status"] = ["FINISHED" if changed else next(iter(answer - {"PASS_THROUGH"}), "PASS_THROUGH")]
+        out["status"] = ["FINISHED" if changed else next(iter(answer - {"PASS_THROUGH"}), "CANCELLED")]
     return {"out": out, "changed": changed}
 
 
