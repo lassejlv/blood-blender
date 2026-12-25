@@ -48,7 +48,7 @@ def live(case, w):
         answer = json.loads(out.read_text())
     for item in answer["out"].values():
         for key, kind in (("values", "f32"), ("matrices", "f32"), ("positions", "f32"), ("edges", "i32"), ("face_offsets", "i32"),
-                          ("corner_verts", "i32"), ("corner_edges", "i32")):
+                          ("corner_verts", "i32"), ("corner_edges", "i32"), ("pixels", "f32")):
             if key in item:
                 item[key] = w.array(item[key], kind)
         for attribute in item.get("attributes", {}).values():
@@ -84,7 +84,28 @@ def scene(c):
         brush, all_brushes = paint.brush, paint.unified_paint_settings
         out["brush"] = {"kind": "values", "size": 2, "values": [all_brushes.size if brush.use_unified_size else brush.size,
                                                              all_brushes.strength if brush.use_unified_strength else brush.strength]}
+    if c.mode.startswith("PAINT_"):
+        out.update(painted(c))
     out["cursor"] = {"kind": "values", "size": 3, "values": list(c.scene.cursor.location)}
+    return out
+
+
+def painted(c):
+    """The brush of a paint mode, and what it leaves behind: pixels, colors and weights."""
+    ts, me, ob = c.tool_settings, c.object.data, c.object
+    paint = {"PAINT_TEXTURE": ts.image_paint, "PAINT_VERTEX": ts.vertex_paint, "PAINT_WEIGHT": ts.weight_paint}[c.mode]
+    brush, shared = paint.brush, paint.unified_paint_settings
+    owner = shared if brush.use_unified_color else brush
+    values = [shared.size if brush.use_unified_size else brush.size, shared.strength if brush.use_unified_strength else brush.strength]
+    values += [brush.weight] if c.mode == "PAINT_WEIGHT" else [*owner.color, *owner.secondary_color]
+    out = {"brush": {"kind": "values", "size": 1, "values": values}, "brush name": {"kind": "text", "text": [brush.name]}}
+    for a in me.color_attributes:
+        out["colors " + a.name] = {"kind": "values", "size": 4, "values": [x for v in a.data for x in v.color]}
+    for g in ob.vertex_groups:
+        out["weights " + g.name] = {"kind": "values", "size": 1, "values": [next((x.weight for x in v.groups if x.group == g.index), 0) for v in me.vertices]}
+    for im in bpy.data.images:
+        if im.type not in ("RENDER_RESULT", "COMPOSITING"):
+            out["image " + im.name] = {"kind": "image", "width": im.size[0], "height": im.size[1], "channels": 4, "pixels": list(im.pixels)}
     return out
 
 
