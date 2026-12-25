@@ -268,11 +268,13 @@ class bpy_struct:
             text = repr(embedded()[self._id]) + ".node_tree"
             return text + "." + self._path if self._path else text
         text = "bpy.data.%s[%r]" % (plural_of(self._id), block.name)
+        if self.bl_rna.identifier == "Keyframe":
+            return text + "...Keyframe"
         if self.bl_rna.identifier == "NodeLink":
             return text
         if self._path and self.bl_rna.pathless:
             return text + "..." + self.bl_rna.identifier
-        return text + "." + self._path if self._path else text
+        return text + "." + public_path(self) if self._path else text
 
     # Custom properties.
 
@@ -581,7 +583,7 @@ def alive(obj):
 
 
 #: Lists that the property system stores as columns of numbers.
-VIRTUAL = {"vertices", "edges", "loops", "polygons", "uv_layers", "attributes", "vertex_colors", "loop_triangles", "color_attributes", "shape_keys"}
+VIRTUAL = {"vertices", "edges", "loops", "polygons", "uv_layers", "attributes", "vertex_colors", "loop_triangles", "color_attributes", "shape_keys", "layers", "slots"}
 
 
 def name_of(obj):
@@ -658,6 +660,8 @@ def public_path(obj):
 
 #: Types whose path in Blender is not the one in pkg/core.
 PUBLIC = {}
+#: Types that the property system of pkg/core does not know.
+UNSTORED = set()
 
 
 # Classes
@@ -724,6 +728,8 @@ def get(obj, prop):
             raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__)
         return bpy_prop_collection(obj, prop)
     try:
+        if obj.bl_rna.identifier in UNSTORED:
+            raise AttributeError(path)
         v = call("doc.get", obj._id, path)
     except (IndexError, ReferenceError):
         raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__) from None
@@ -1092,6 +1098,8 @@ def store(obj, prop, v, write=None):
         k = 3 if prop.array_length == 9 else 4
         v = [v[i:i + k] for i in range(0, k * k, k)]
     try:
+        if obj.bl_rna.identifier in UNSTORED:
+            raise AttributeError(name)
         call("doc.set", obj._id, step(obj._path, name), v)
     except IndexError:
         raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__) from None
@@ -1468,7 +1476,7 @@ class bpy_prop_collection:
             setattr(self._at(i), attr, v)
 
     def __repr__(self):
-        if self._prop.is_runtime and self._obj._id:
+        if self._obj._id:
             return "%r.%s" % (self._obj, self._prop.identifier)
         return str(self)
 

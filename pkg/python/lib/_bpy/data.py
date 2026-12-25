@@ -392,21 +392,21 @@ def none(self):
         "Curves.animation_data", "GreasePencil.animation_data", "Collection.animation_data", "Action.animation_data", "Image.animation_data",
         "LightProbe.animation_data")
 def animation_data(self):
-    if not call("doc.get", self._id, "animation_data").get("allocated"):
+    if not call("act.has", self._id):
         return None
     return from_path(self._id, "animation_data", struct("AnimData"))
 
 
 @function("ID.animation_data_create")
 def animation_data_create(self):
-    call("doc.set_raw", self._id, "animation_data.allocated", True)
+    call("act.create", self._id)
     return self.animation_data
 
 
 @function("ID.animation_data_clear")
 def animation_data_clear(self):
-    if call("doc.get", self._id, "animation_data").get("allocated"):
-        call("doc.set_raw", self._id, "animation_data.allocated", False)
+    if call("act.has", self._id):
+        call("act.clear", self._id)
 
 
 @function("ID.copy")
