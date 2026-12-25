@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the operators for files of source/blender/editors/space_image/image_ops.cc, with the parts
+// of blenkernel/intern/{image,image_save,packedFile}.cc that they use. `image_io` reads and writes
+// the formats.
+
+namespace image_editor
+
+/// Reads a file into an image: its pixels and what the file says about them. `is_new` takes alpha as
+/// the format has it.
+fn load(mut im: core.Image, bytes: [u8], is_new: bool) fails { ops.Error } {
+    let c = color_tables.config() catch { e => fail .Failed("$e") }
+    let mode: Option<core.ImageAlphaMode> = if is_new { .None } else { .Some(im.alpha_mode) }
+    let read = provide { std.tasks.Tasks.Deterministic } { try image_io.read(mut c, bytes, im.colorspace_settings.name, mode) }
+    let p = match move read { .Ok(p) => p, .Err(e) => fail .Failed(e.why) }
+    im.width = p.w.to_u32()
+    im.height = p.h.to_u32()
+    im.colorspace_settings.name = p.space.clone()
+    if is_new { im.alpha_mode = p.alpha }
+    im.file_format = format_of(bytes)
+    // Radiance files count as with alpha, and most BMP files have none.
+    let alpha = if im.file_format == .Bmp { bytes.len() > 28 && bytes[28] == 32 } else { p.has_alpha || im.file_format == .Hdr }
+    im.depth = (if alpha { 32 } else { 24 }) * (if p.floats.is_empty() { 1 } else { 4 })
+    im.bytes = p.bytes
+    im.floats = p.floats
+    im.is_dirty = false
+}
+
+/// `BKE_ftype_to_imtype`
+priv fn format_of(b: [u8]) -> core.ImageFileFormat {
+    match pixels.filetype.detect(b) {
+        .Jpeg => .Jpeg, .Png => .Png, .Bmp => .Bmp, .Tiff => .Tiff, .OpenExr => .OpenExr, .Hdr => .Hdr, .Iris => .Iris, .Cineon => .Cineon, .Dpx => .Dpx, .Webp => .Webp,
+        .Jpeg2000 => .Jpeg2000, _ => .Targa
+    }
+}
+
+/// The file ending of the format that an image is saved in, without the dot.
+pub fn ending(im: core.Image) -> str {
+    let with_dot = image_io.extension(core.ImageFormatSettings { file_format: im.file_format })
+    with_dot[1..].clone()
+}
+
+/// How the image is written when nobody chose a format: as the file it came from.
+/// `BKE_image_format_from_imbuf`
+priv fn own_format(c: ops.Context, im: core.Image) -> image_io.Saving {
+    let f = core.ImageFormatSettings { file_format: im.file_format }
+    let deep = image_io.depths(im.file_format)
+    f.color_depth = if im.floats.is_empty() { if deep.contains(.Bits8) { .Bits8 } else { deep[0] } } else if deep.contains(.Bits32) { .Bits32 } else if deep.contains(.Bits16) { .Bits16 } else { deep[deep.len() - 1] }
+    let channels = im.depth / (if im.floats.is_empty() { 8 } else { 32 })
+    f.color_mode = if channels == 1 { .Bw } else if channels == 3 { .Rgb } else { .Rgba }
+    let s = image_io.saving(c.doc.active_scene(), f)
+    s.as_render = false
+    s.format.linear_colorspace_settings.name = if im.source == .Generated && im.colorspace_settings.name != "Non-Color" { "sRGB" } else { im.colorspace_settings.name.clone() }
+    s
+}
+
+/// `BKE_imbuf_alpha_test`
+priv fn is_seen_through(im: core.Image) -> bool {
+    for i in 0..im.width.to_u64() * im.height.to_u64() { if if im.floats.is_empty() { im.bytes[i * 4 + 3] != 255 } else { im.floats[i * 4 + 3] < 1.0 } { return true } }
+    false
+}
+
+/// The image as a file. Bytes that stay in their color space are written as they are.
+priv fn encode(im: core.Image, s: image_io.Saving) -> Vec<u8> fails { ops.Error } {
+    let c = color_tables.config() catch { e => fail .Failed("$e") }
+    let (w, h) = (im.width.to_u64(), im.height.to_u64())
+    let to = s.format.linear_colorspace_settings.name.clone()
+    let done = provide { std.tasks.Tasks.Deterministic } {
+        if im.floats.is_empty() && !s.as_render && to == im.colorspace_settings.name && s.format.color_depth == .Bits8 && !image_io.is_linear(s.format.file_format) {
+            try image_io.write_bytes(pixels.raster.Bytes.from_data(w, h, 4, im.bytes.clone()), s, image_io.tags(c, s))
+        } else {
+            try write_light(mut c, im, s)
+        }
+    }
+    match move done { .Ok(b) => b, .Err(e) => fail .Failed("Could not write image: ${e.why}") }
+}
+
+/// `IMB_alpha_under_color_byte`
+priv fn on_black(mut b: Vec<u8>) {
+    for i in 0..b.len() / 4 {
+        let a = b[i * 4 + 3]
+        if a == 255 { continue }
+        for k in 0u64..3 { b[i * 4 + k] = (b[i * 4 + k].to_f32() * (a.to_f64() / 255.0).to_f32()).to_u8() }
+        b[i * 4 + 3] = 255
+    }
+}
+
+priv fn write_light(mut c: pixels.colour.Config, im: core.Image, s: image_io.Saving) -> Vec<u8> needs { std.tasks.Tasks } fails { image_io.Error } {
+    let (w, h) = (im.width.to_u64(), im.height.to_u64())
+    let light = if im.floats.is_empty() { image_io.linear_bytes(mut c, w, h, im.bytes, im.colorspace_settings.name, im.alpha_mode == .ChannelPacked)? } else { pixels.Buffer.from_data(w, h, 4, im.floats.clone()) }
+    image_io.save(mut c, light, s)?
+}
+
+/// Keeps the pixels as a file in the document: a PNG for bytes and an OpenEXR file for floats.
+/// `BKE_image_memorypack`
+priv fn keep(mut c: ops.Context, p: core.Ptr) fails { ops.Error } {
+    let s = own_format(c, c.doc.main.images.at(p))
+    let im = c.doc.main.images.edit(p)
+    // Floats go in as the light they are, whatever the image says of its file.
+    s.format.linear_colorspace_settings.name = if im[0].floats.is_empty() { im[0].colorspace_settings.name.clone() } else { "Linear Rec.709" }
+    if im[0].floats.is_empty() { s.format.file_format = .Png; s.format.color_depth = .Bits8 } else { s.format.file_format = .OpenExr; s.format.color_depth = .Bits32 }
+    im[0].packed_file = encode(im[0], s)?
+    im[0].file_format = s.format.file_format
+    im[0].is_dirty = false
+    if im[0].source == .Generated { im[0].source = .File }
+}
+
+/// Why there is no image to work on.
+priv fn poll_image(c: ops.Context) -> Option<str> { if c.doc.main.images.has(uv_edit.space(c).image) { .None } else { .Some("the image editor shows no image") } }
+
+/// Reads the image again from its file, or from the one kept in the document when that is gone.
+/// `IMA_SIGNAL_RELOAD`
+priv fn read_again(mut c: ops.Context, p: core.Ptr) fails { ops.Error } {
+    let im = c.doc.main.images.at(p)
+    if im.source == .Generated {
+        let im = c.doc.main.images.edit(p)
+        let depth = im[0].depth
+        image_gen.fill(mut im[0])
+        im[0].depth = depth
+        return
+    }
+    if im.source != .File || im.kind == .RenderResult { return }
+    let was_packed = !im.packed_file.is_empty()
+    let bytes: Vec<u8> = []
+    if im.filepath != "" && c.file_if_there(image_io.absolute(im.filepath, c.source.path))? is .Some(b) { bytes = b.to_vec() }
+    let im = c.doc.main.images.edit(p)
+    if was_packed {
+        if bytes.is_empty() { bytes = im[0].packed_file.clone() } else { im[0].packed_file = bytes.clone() }
+    }
+    if bytes.is_empty() {
+        im[0].width = 0
+        im[0].height = 0
+        im[0].bytes = []
+        im[0].floats = []
+        im[0].is_dirty = false
+        return
+    }
+    load(mut im[0], bytes, false)?
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum OpenDisplayType {
+    /// Automatically determine display type for files
+    @std.Default(default)
+    Default,
+    /// Display files as short list
+    @core.Rna(name: "Short List")
+    ListVertical,
+    /// Display files as a detailed list
+    @core.Rna(name: "Long List")
+    ListHorizontal,
+    /// Display files as thumbnails
+    @core.Rna(name: "Thumbnails")
+    Thumbnail,
+}
+
+/// Open image
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "image.open", name: "Open Image")
+pub struct Open {
+    /// Allow the path to contain substitution tokens
+    @core.Rna(hidden: true)
+    allow_path_tokens: bool = true,
+    /// Path to file
+    @core.Rna(name: "File Path", unit: "file_path")
+    filepath: str = "",
+    /// Directory of the file
+    @core.Rna(unit: "dir_path")
+    directory: str = "",
+    // files: collection of OperatorFileListElement
+    /// Collapse the region displaying the operator settings
+    @core.Rna(name: "Hide Operator Properties", hidden: true)
+    hide_props_region: bool = true,
+    /// Check and warn on overwriting existing files
+    @core.Rna(hidden: true)
+    check_existing: bool = false,
+    @core.Rna(name: "Filter .blend files", hidden: true)
+    filter_blender: bool = false,
+    @core.Rna(name: "Filter backup .blend files", hidden: true)
+    filter_backup: bool = false,
+    @core.Rna(name: "Filter image files", hidden: true)
+    filter_image: bool = true,
+    @core.Rna(name: "Filter movie files", hidden: true)
+    filter_movie: bool = true,
+    @core.Rna(name: "Filter Python files", hidden: true)
+    filter_python: bool = false,
+    @core.Rna(name: "Filter font files", hidden: true)
+    filter_font: bool = false,
+    @core.Rna(name: "Filter sound files", hidden: true)
+    filter_sound: bool = false,
+    @core.Rna(name: "Filter text files", hidden: true)
+    filter_text: bool = false,
+    @core.Rna(name: "Filter archive files", hidden: true)
+    filter_archive: bool = false,
+    @core.Rna(name: "Filter btx files", hidden: true)
+    filter_btx: bool = false,
+    @core.Rna(name: "Filter Alembic files", hidden: true)
+    filter_alembic: bool = false,
+    @core.Rna(name: "Filter USD files", hidden: true)
+    filter_usd: bool = false,
+    @core.Rna(name: "Filter OBJ files", hidden: true)
+    filter_obj: bool = false,
+    @core.Rna(name: "Filter OpenVDB volume files", hidden: true)
+    filter_volume: bool = false,
+    @core.Rna(name: "Filter folders", hidden: true)
+    filter_folder: bool = true,
+    @core.Rna(name: "Filter Blender IDs", hidden: true)
+    filter_blenlib: bool = false,
+    /// The setting for the file browser mode to load a .blend file, a library or a special file
+    @core.Rna(name: "File Browser Mode", min: "1", max: "9", hidden: true)
+    filemode: i32 = 9,
+    /// Select the file relative to the blend file
+    relative_path: bool = true,
+    @core.Rna(name: "Enable Multi-View", hidden: true)
+    show_multiview: bool = false,
+    @core.Rna(name: "Use Multi-View", hidden: true)
+    use_multiview: bool = false,
+    @core.Rna(hidden: true)
+    display_type: OpenDisplayType = .Default,
+    /// Automatically detect animated sequences in selected images (based on file names)
+    @core.Rna(name: "Detect Sequences")
+    use_sequence_detection: bool = true,
+    /// Detect selected UDIM files and load all matching tiles
+    @core.Rna(name: "Detect UDIMs")
+    use_udim_detecting: bool = true,
+}
+
+impl ops.Operator for Open {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        if p.filepath == "" { fail .Failed("say which image to open in \"filepath\"") }
+        let path = image_io.absolute(p.filepath, c.source.path)
+        let had = core.Ptr.NONE
+        for q in c.doc.main.images.all() {
+            let im = c.doc.main.images.at(q)
+            if had.is_none() && !(im.source is .Viewer | .Generated) && image_io.absolute(im.filepath, c.source.path) == path { had = q }
+        }
+        if had.is_none() {
+            let im = core.Image { source: .File, filepath: path.clone() }
+            let bytes = c.file(path)?.to_vec()
+            load(mut im, bytes, true) catch { e => fail .Failed("Cannot read '$path': unsupported image format") }
+            let from = (path.rfind("/") catch { std.NotFound {} => return .Cancelled }) + 1
+            had = c.doc.main.images.add(path[from..].clone(), move im)
+        } else { read_again(mut c, had)? }
+        let s = uv_edit.space(c)
+        put(mut c, uv_edit.Space { image: had, use_image_pin: true, offset: math.Vec2 { x: 0.0, y: 0.0 }, zoom: 1.0, ..s })
+        .Finished
+    }
+}
+
+/// Reload current image from disk
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "image.reload", name: "Reload Image")
+pub struct Reload {
+}
+
+impl ops.Operator for Reload {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_image(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        read_again(mut c, uv_edit.space(c).image)?
+        refit(mut c)
+        .Finished
+    }
+}
+
+/// Replace current image by another one from disk
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "image.replace", name: "Replace Image")
+pub struct Replace {
+    /// Path to file
+    @core.Rna(name: "File Path", unit: "file_path")
+    filepath: str = "",
+    /// Collapse the region displaying the operator settings
+    @core.Rna(name: "Hide Operator Properties", hidden: true)
+    hide_props_region: bool = true,
+    /// Check and warn on overwriting existing files
+    @core.Rna(hidden: true)
+    check_existing: bool = false,
+    @core.Rna(name: "Filter .blend files", hidden: true)
+    filter_blender: bool = false,
+    @core.Rna(name: "Filter backup .blend files", hidden: true)
+    filter_backup: bool = false,
+    @core.Rna(name: "Filter image files", hidden: true)
+    filter_image: bool = true,
+    @core.Rna(name: "Filter movie files", hidden: true)
+    filter_movie: bool = true,
+    @core.Rna(name: "Filter Python files", hidden: true)
+    filter_python: bool = false,
+    @core.Rna(name: "Filter font files", hidden: true)
+    filter_font: bool = false,
+    @core.Rna(name: "Filter sound files", hidden: true)
+    filter_sound: bool = false,
+    @core.Rna(name: "Filter text files", hidden: true)
+    filter_text: bool = false,
+    @core.Rna(name: "Filter archive files", hidden: true)
+    filter_archive: bool = false,
+    @core.Rna(name: "Filter btx files", hidden: true)
+    filter_btx: bool = false,
+    @core.Rna(name: "Filter Alembic files", hidden: true)
+    filter_alembic: bool = false,
+    @core.Rna(name: "Filter USD files", hidden: true)
+    filter_usd: bool = false,
+    @core.Rna(name: "Filter OBJ files", hidden: true)
+    filter_obj: bool = false,
+    @core.Rna(name: "Filter OpenVDB volume files", hidden: true)
+    filter_volume: bool = false,
+    @core.Rna(name: "Filter folders", hidden: true)
+    filter_folder: bool = true,
+    @core.Rna(name: "Filter Blender IDs", hidden: true)
+    filter_blenlib: bool = false,
+    /// The setting for the file browser mode to load a .blend file, a library or a special file
+    @core.Rna(name: "File Browser Mode", min: "1", max: "9", hidden: true)
+    filemode: i32 = 9,
+    /// Select the file relative to the blend file
+    relative_path: bool = true,
+    @core.Rna(name: "Enable Multi-View", hidden: true)
+    show_multiview: bool = false,
+    @core.Rna(name: "Use Multi-View", hidden: true)
+    use_multiview: bool = false,
+    @core.Rna(hidden: true)
+    display_type: OpenDisplayType = .Default,
+}
+
+impl ops.Operator for Replace {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_image(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let at = uv_edit.space(c).image
+        let im = c.doc.main.images.edit(at)
+        im[0].filepath = p.filepath.clone()
+        im[0].source = .File
+        im[0].kind = .Image
+        read_again(mut c, at)?
+        refit(mut c)
+        .Finished
+    }
+}
+
+/// Pack an image as embedded data into the .blend file
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "image.pack", name: "Pack Image")
+pub struct Pack {
+}
+
+impl ops.Operator for Pack {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_image(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let at = uv_edit.space(c).image
+        let im = c.doc.main.images.at(at)
+        if !im.has_changes() && im.source == .Generated { fail .Failed("Unedited generated images do not support packing") }
+        if im.source is .Sequence | .Movie { fail .Failed("Movies or image sequences do not support packing") }
+        if im.kind is .RenderResult | .Compositing { fail .Failed("Render Result and Viewer Nodes cannot be packed") }
+        if im.source == .Tiled { fail .Failed("Packing tiled images is not ported yet") }
+        if im.is_dirty { keep(mut c, at)?; return .Finished }
+        let bytes = c.file(image_io.absolute(im.filepath, c.source.path))?.to_vec()
+        let im = c.doc.main.images.edit(at)
+        im[0].packed_file = move bytes
+        .Finished
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum UnpackMethod {
+    @core.Rna(name: "Remove Pack")
+    Remove,
+    @core.Rna(name: "Use Local File")
+    @std.Default(default)
+    UseLocal,
+    @core.Rna(name: "Write Local File (overwrite existing)")
+    WriteLocal,
+    @core.Rna(name: "Use Original File")
+    UseOriginal,
+    @core.Rna(name: "Write Original File (overwrite existing)")
+    WriteOriginal,
+}
+
+/// Save an image packed in the .blend file to disk
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "image.unpack", name: "Unpack Image")
+pub struct Unpack {
+    /// How to unpack
+    method: UnpackMethod = .UseLocal,
+    /// Image data-block name to unpack
+    @core.Rna(name: "Image Name")
+    id: str = "",
+}
+
+impl ops.Operator for Unpack {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let at = uv_edit.space(c).image
+        if p.id != "" { for q in c.doc.main.images.all() { if c.doc.main.images.id(q).name == p.id { at = q } } }
+        if !c.doc.main.images.has(at) || c.doc.main.images.at(at).packed_file.is_empty() { return .Cancelled }
+        let im = c.doc.main.images.at(at).to_owned()
+        let from = if (try im.filepath.rfind("/")) is .Ok(i) { i + 1 } else { 0 }
+        let name = if im.filepath == "" { "${c.doc.main.images.id(at).name}${image_io.extension(core.ImageFormatSettings { file_format: format_of(im.packed_file) })}" } else { im.filepath[from..].clone() }
+        let local = "//textures/$name"
+        let own = if im.filepath == "" { "//$name" } else { im.filepath.clone() }
+        let (to, look) = match p.method { .UseLocal => (local, true), .WriteLocal => (local, false), .UseOriginal => (own, true), .WriteOriginal => (own, false), .Remove => ("", false) }
+        if p.method != .Remove {
+            let path = image_io.absolute(to, c.source.path)
+            if !look || c.file_if_there(path)? is .None { c.files.writes.push(ops.File { path, bytes: im.packed_file.clone(), folder: true }) }
+        }
+        let x = c.doc.main.images.edit(at)
+        x[0].packed_file = []
+        if p.method != .Remove { x[0].filepath = to }
+        .Finished
+    }
+}
+
+/// Writes an image and makes the file its own. `image_save_single` and `image_save_post`
+priv fn save_to(mut c: ops.Context, at: core.Ptr, path: str, move s: image_io.Saving, copy: bool) fails { ops.Error } {
+    let im = c.doc.main.images.edit(at)
+    let bytes: Vec<u8> = []
+    // A copy only finds out whether the pixels have alpha. The file has the channels asked for.
+    if s.format.color_mode == .Rgba && im[0].is_dirty { im[0].depth = (if copy && !is_seen_through(im[0]) { 24 } else { 32 }) * (if im[0].floats.is_empty() { 1 } else { 4 }) }
+    if s.format.color_mode != .Rgba && im[0].floats.is_empty() {
+        let flat = im[0].clone()
+        on_black(mut flat.bytes)
+        bytes = encode(flat, s)?
+    } else { bytes = encode(im[0], s)? }
+    c.write_file(image_io.absolute(path, c.source.path), bytes.clone())
+    if copy { return }
+    let im = c.doc.main.images.edit(at)
+    im[0].filepath = path.clone()
+    im[0].is_dirty = false
+    im[0].source = .File
+    im[0].kind = .Image
+    let baked = s.as_render && !image_io.is_linear(s.format.file_format)
+    let space = s.format.linear_colorspace_settings.name.clone()
+    if baked {
+        let config = color_tables.config() catch { e => fail .Failed("$e") }
+        space = image_io.shown_space(config, image_io.view_of(s.format.view_settings, s.format.display_settings))
+        im[0].use_view_as_render = false
+    }
+    // In another color space the image is what the file says now.
+    if baked || space != im[0].colorspace_settings.name {
+        im[0].colorspace_settings.name = move space
+        load(mut im[0], bytes, false)?
+    }
+}
+
+/// Save the image with current name and settings
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "image.save", name: "Save Image")
+pub struct Save {
+}
+
+impl ops.Operator for Save {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_pixels(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let at = uv_edit.space(c).image
+        let im = c.doc.main.images.at(at).to_owned()
+        if im.source == .Tiled { fail .Failed("Saving tiled images is not ported yet") }
+        if !im.packed_file.is_empty() {
+            keep(mut c, at)?
+            c.info("Packed to memory image \"${im.filepath}\"")
+            return .Finished
+        }
+        if im.filepath == "" { fail .Failed("the image has no file yet: say which one with image.save_as") }
+        save_to(mut c, at, im.filepath, own_format(c, im), false)?
+        c.info("Saved image \"${im.filepath}\"")
+        .Finished
+    }
+}
+
+/// Save the image with another name and/or settings
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "image.save_as", name: "Save As Image")
+pub struct SaveAs {
+    /// Save image with render color management. For display image formats like PNG, apply view and display transform. For intermediate image formats like OpenEXR, use the default render output color space
+    save_as_render: bool = false,
+    /// Create a new image file without modifying the current image in Blender
+    copy: bool = false,
+    /// Allow the path to contain substitution tokens
+    @core.Rna(hidden: true)
+    allow_path_tokens: bool = true,
+    /// Path to file
+    @core.Rna(name: "File Path", unit: "file_path")
+    filepath: str = "",
+    /// Check and warn on overwriting existing files
+    @core.Rna(hidden: true)
+    check_existing: bool = true,
+    @core.Rna(name: "Filter .blend files", hidden: true)
+    filter_blender: bool = false,
+    @core.Rna(name: "Filter backup .blend files", hidden: true)
+    filter_backup: bool = false,
+    @core.Rna(name: "Filter image files", hidden: true)
+    filter_image: bool = true,
+    @core.Rna(name: "Filter movie files", hidden: true)
+    filter_movie: bool = true,
+    @core.Rna(name: "Filter Python files", hidden: true)
+    filter_python: bool = false,
+    @core.Rna(name: "Filter font files", hidden: true)
+    filter_font: bool = false,
+    @core.Rna(name: "Filter sound files", hidden: true)
+    filter_sound: bool = false,
+    @core.Rna(name: "Filter text files", hidden: true)
+    filter_text: bool = false,
+    @core.Rna(name: "Filter archive files", hidden: true)
+    filter_archive: bool = false,
+    @core.Rna(name: "Filter btx files", hidden: true)
+    filter_btx: bool = false,
+    @core.Rna(name: "Filter Alembic files", hidden: true)
+    filter_alembic: bool = false,
+    @core.Rna(name: "Filter USD files", hidden: true)
+    filter_usd: bool = false,
+    @core.Rna(name: "Filter OBJ files", hidden: true)
+    filter_obj: bool = false,
+    @core.Rna(name: "Filter OpenVDB volume files", hidden: true)
+    filter_volume: bool = false,
+    @core.Rna(name: "Filter folders", hidden: true)
+    filter_folder: bool = true,
+    @core.Rna(name: "Filter Blender IDs", hidden: true)
+    filter_blenlib: bool = false,
+    /// The setting for the file browser mode to load a .blend file, a library or a special file
+    @core.Rna(name: "File Browser Mode", min: "1", max: "9", hidden: true)
+    filemode: i32 = 9,
+    /// Select the file relative to the blend file
+    relative_path: bool = true,
+    @core.Rna(name: "Enable Multi-View", hidden: true)
+    show_multiview: bool = false,
+    @core.Rna(name: "Use Multi-View", hidden: true)
+    use_multiview: bool = false,
+    @core.Rna(hidden: true)
+    display_type: OpenDisplayType = .Default,
+}
+
+impl ops.Operator for SaveAs {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_pixels(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let at = uv_edit.space(c).image
+        let im = c.doc.main.images.at(at).to_owned()
+        if im.source == .Tiled { fail .Failed("Saving tiled images is not ported yet") }
+        if p.filepath == "" { fail .Failed("say where to save the image in \"filepath\"") }
+        let s = own_format(c, im)
+        s.as_render = p.save_as_render
+        save_to(mut c, at, p.filepath, s, p.copy)?
+        if !p.copy { let x = c.doc.main.images.edit(at); x[0].packed_file = [] }
+        .Finished
+    }
+}
+
+/// Save all modified images
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "image.save_all_modified", name: "Save All Modified")
+pub struct SaveAllModified {
+}
+
+impl ops.Operator for SaveAllModified {
+    fn op_poll(c: ops.Context) -> Option<str> { if changed_images(c).is_empty() { .Some("no image has changed") } else { .None } }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        for at in changed_images(c) {
+            let im = c.doc.main.images.at(at).to_owned()
+            if im.source == .Generated || !im.packed_file.is_empty() { keep(mut c, at)? }
+            else if im.filepath.contains("/") { save_to(mut c, at, im.filepath, own_format(c, im), false)? }
+        }
+        .Finished
+    }
+}
+
+/// Images whose pixels are only in the document. `image_should_be_saved`
+priv fn changed_images(c: ops.Context) -> Vec<core.Ptr> {
+    let out: Vec<core.Ptr> = []
+    for p in c.doc.main.images.all() {
+        let im = c.doc.main.images.at(p)
+        if im.is_dirty && im.source is .File | .Generated && !(im.kind is .RenderResult | .Compositing) { out.push(p) }
+    }
+    out
+}
