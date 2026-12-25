@@ -19,7 +19,7 @@ def tree(case, writer):
                    "-P", str(Path(__file__).resolve()), "--", json.dumps(case), str(out)]
         if sys.platform == "linux":
             command = ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -dpi 96", *command]
-        result = subprocess.run(command, env={**os.environ, "XDG_RUNTIME_DIR": tmp},
+        result = subprocess.run(command, env={**os.environ, "XDG_RUNTIME_DIR": tmp, "TMPDIR": tmp},
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=75)
         if result.returncode or not out.exists():
             raise RuntimeError(result.stdout.decode(errors="replace")[-800:])
@@ -196,6 +196,9 @@ def run(case, output):
                         state["click"] = True
                         return 0.25
                     else:
+                        if name == "id_remap":
+                            blocks = bpy.data.materials if props["id_type"] == "MATERIAL" else bpy.data.objects
+                            props = {**props, **{k: blocks[props[k]].session_uid for k in ("old_id", "new_id")}}
                         result = getattr(bpy.ops.outliner, name)(**props)
                     if "FINISHED" not in result:
                         raise RuntimeError((name, result))
