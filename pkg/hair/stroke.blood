@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/sculpt_paint/curves/sculpt_brush.cc, the start of a stroke in sculpt_ops.cc,
+// geometry/intern/curve_constraints.cc and what they use of space_view3d/view3d_project.cc.
+
+namespace hair
+
+// Coordinates: `cu` the hair object, `su` its surface, `wo` the world, `re` pixels of the region.
+
+/// The view that a stroke is painted in.
+@derive(Copy)
+pub struct BrushView { width: f32, height: f32, perspective: bool = false, window: math.Mat4, view: math.Mat4, clip_start: f32 = 0.01, clip_end: f32 = 1000.0 }
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum BrushTool { SelectionPaint, @std.Default(default) Comb, SnakeHook, GrowShrink, Pinch, Smooth, Cut, Delete, Puff, Slide, Add, Density }
+
+/// The settings of a brush for hair. `size` is the diameter in pixels, as in Blender.
+@derive(std.Default)
+pub struct Brush {
+    tool: BrushTool = .Comb,
+    size: i32 = 100,
+    strength: f32 = 1.0,
+    /// A ball in the scene, or a circle in the view that reaches through everything.
+    sphere: bool = true,
+    falloff: sculpt.stroke.Falloff = sculpt.stroke.Falloff.Smooth,
+    curves: sculpt.stroke.Curves = sculpt.stroke.Curves {},
+    /// Comb: how strongly each part of a hair follows, from root to tip.
+    along: Option<pixels.curve.Mapping> = .None,
+    pressure_size: bool = false,
+    pressure_strength: bool = false,
+    /// Grow and shrink: the whole hair in proportion, and the length that stays.
+    scale_uniform: bool = false,
+    minimum_length: f32 = 0.01,
+    /// The other direction: shrink, push apart, deselect.
+    subtract: bool = false,
+    /// Add and Density: what new hair is like.
+    new: NewHair = NewHair {},
+    /// Selection paint: add to what is selected, as with Shift, instead of starting anew.
+    extend: bool = false,
+}
+
+@derive(Copy)
+priv struct Ball { at: math.Vec3 = math.Vec3.ZERO, radius: f32 = 0.0 }
+
+/// A stroke while it is painted.
+pub struct Stroke {
+    brush: Brush,
+    started: bool = false,
+    last: math.Vec2 = math.Vec2.ZERO,
+    ball: Ball = Ball {},
+    /// The length of the segment after each point, when the stroke began.
+    segments: Vec<f32> = [],
+    /// The points before the last dab when hair collides, and before the stroke for Slide.
+    start: Vec<math.Vec3> = [],
+    down: math.Vec2 = math.Vec2.ZERO,
+    sliding: Vec<Sliding> = [],
+    /// Where Add and Density begin with their random numbers. Give it a new value before every dab.
+    seed: u32 = 0,
+    /// The roots there were when the stroke began, and those it added.
+    roots: Option<geom.KdTreeNew> = .None,
+    planted: Vec<math.Vec3> = [],
+    adding: bool = false,
+}
+
+pub fn Stroke.new(move brush: Brush) -> Stroke { Stroke { brush } }
+
+/// What one dab needs to know.
+pub struct Dab {
+    view: BrushView,
+    to_world: math.Mat4,
+    to_curves: math.Mat4,
+    /// From the hair object to the clip space of the view.
+    project: math.Mat4,
+    /// From the view to the world, and from its clip space.
+    inverse: math.Mat4,
+    unproject: math.Mat4,
+    mouse: math.Vec2,
+    before: math.Vec2,
+    /// In pixels and in the hair object, both with the pressure in them.
+    radius: f32,
+    reach: f32,
+    strength: f32,
+    first: bool,
+}
+
+pub fn Dab.new(view: BrushView, world: math.Mat4) -> Dab {
+    let project = geonodes.mat_mul(view.window, geonodes.mat_mul(view.view, world))
+    Dab {
+        view, to_world: world, to_curves: inverted(world), project, inverse: inverted(view.view), unproject: inverted(geonodes.mat_mul(view.window, view.view)),
+        mouse: math.Vec2.ZERO, before: math.Vec2.ZERO, radius: 0.0, reach: 0.0, strength: 0.0, first: false,
+    }
+}
+
+/// `ED_view3d_project_float_v2_m4`
+pub fn Dab.pixel(d: Dab, p: math.Vec3) -> math.Vec2 {
+    let v = d.project.mul_vec4(p.extend(1.0))
+    if !(v.w > std.f32.EPSILON) { return math.Vec2.ZERO }
+    let (w, h) = (d.view.width / 2.0, d.view.height / 2.0)
+    math.Vec2 { x: w + w * v.x / v.w, y: h + h * v.y / v.w }
+}
+
+priv fn inverted(m: math.Mat4) -> math.Mat4 { geom.invert_m4_m4(m).0 }
+
+/// `ED_view3d_win_to_vector`
+priv fn Dab.ray(d: Dab, dx: f32, dy: f32) -> math.Vec3 {
+    if !d.view.perspective { return d.inverse.z_axis.truncate().scale(-1.0) }
+    let far = d.unproject.mul_vec4(math.Vec4 { x: dx, y: dy, z: -0.5, w: 1.0 })
+    let at = math.Vec3 { x: far.x / far.w, y: far.y / far.w, z: far.z / far.w }
+    curves.normalize_v3(at.sub(d.inverse.w_axis.truncate())).0
+}
+
+/// `ED_view3d_win_to_3d`, in and out in the hair object: the place under a pixel that is as deep as `depth`.
+pub fn Dab.under(d: Dab, depth: math.Vec3, at: math.Vec2) -> math.Vec3 {
+    let deep = d.to_world.transform_point3(depth)
+    let (dx, dy) = (2.0 * at.x / d.view.width - 1.0, 2.0 * at.y / d.view.height - 1.0)
+    let eye = d.inverse.w_axis.truncate()
+    let z = d.inverse.z_axis.truncate()
+    if d.view.perspective {
+        let ray = d.ray(dx, dy)
+        let slope = z.dot(ray)
+        let factor = if slope == 0.0 { 0.0 } else { std.f32.abs(z.dot(deep.sub(eye)) / slope) }
+        return d.to_curves.transform_point3(eye.add(ray.scale(factor)))
+    }
+    let u = d.unproject
+    let from = u.x_axis.truncate().scale(dx).add(u.y_axis.truncate().scale(dy)).add(eye)
+    let factor = deep.sub(from).dot(z) / z.dot(z)
+    d.to_curves.transform_point3(from.add(z.scale(factor)))
+}
+
+/// `ED_view3d_win_to_segment_clipped`: the line under a pixel through all that the view shows.
+fn Dab.line(d: Dab, at: math.Vec2) -> (math.Vec3, math.Vec3) {
+    let (dx, dy) = (2.0 * at.x / d.view.width - 1.0, 2.0 * at.y / d.view.height - 1.0)
+    let ray = d.ray(dx, dy)
+    let (from, near, far) = if d.view.perspective { (d.inverse.w_axis.truncate(), d.view.clip_start, d.view.clip_end) } else {
+        let p = d.unproject.mul_vec4(math.Vec4 { x: dx, y: dy, z: 0.0, w: 1.0 })
+        (math.Vec3 { x: p.x / p.w, y: p.y / p.w, z: p.z / p.w }, -d.view.clip_end / 2.0, d.view.clip_end / 2.0)
+    }
+    (d.to_curves.transform_point3(from.add(ray.scale(near))), d.to_curves.transform_point3(from.add(ray.scale(far))))
+}
+
+@derive(Copy)
+priv struct Candidate { at: math.Vec3 = math.Vec3.ZERO, pixels: f32 = 3.4028234663852886e38, depth: f32 = 3.4028234663852886e38 }
+
+/// `find_curves_brush_position`: the hair nearest to the mouse, or the frontmost of those very close to it.
+priv fn Dab.nearest_hair(d: Dab, c: core.Curves, from: math.Vec3, to: math.Vec3, radius: f32) -> Option<math.Vec3> {
+    let inner = std.f32.min(radius, 20.0 / 3.0)
+    let close = inner * inner
+    let mouse = d.pixel(from)
+    let deepest = from.distance_sq(to)
+    let best = Candidate {}
+    for k in 0..c.curves_num() {
+        let r = points_of(c, k)
+        for i in r.from..std.num.max(r.from + 1, r.to - 1) {
+            let new = Candidate { at: c.positions[i] }
+            let on = c.positions[i]
+            if r.len() == 1 { new.pixels = mouse.distance_sq(d.pixel(on)) } else {
+                let (near, factor) = geom.closest_to_line_segment_v2(mouse, d.pixel(on), d.pixel(c.positions[i + 1]))
+                on = mix3(on, c.positions[i + 1], factor)
+                new.pixels = mouse.distance_sq(near)
+                new.at = geom.closest_to_line_segment_v3(on, from, to).0
+            }
+            new.depth = from.distance_sq(on)
+            if new.depth > deepest { continue }
+            let better = if new.pixels <= close { best.pixels > close || new.depth < best.depth } else { new.pixels < best.pixels }
+            if better { best = new }
+        }
+    }
+    if best.pixels == std.f32.MAX { .None } else { .Some(best.at) }
+}
+
+/// `math::interpolate`
+pub fn mix3(a: math.Vec3, b: math.Vec3, t: f32) -> math.Vec3 { a.scale(1.0 - t).add(b.scale(t)) }
+
+/// `sample_curves_3d_brush`: where the ball of the brush is, and how large. Hair behind the surface is not found.
+priv fn Dab.ball(d: Dab, c: core.Curves, g: Ground, radius: f32) -> Option<Ball> {
+    let (a, far) = d.line(d.mouse)
+    let b = g.clip(a, far)
+    let .Some(at) = d.nearest_hair(c, a, b, radius) else { return .None }
+    let (p, q) = d.line(math.Vec2 { x: d.mouse.x + radius, y: d.mouse.y })
+    .Some(Ball { at, radius: at.distance(geom.closest_to_line_v3(at, p, q).0) })
+}
+
+/// `get_symmetry_brush_transforms`: which axes each copy of the brush turns around.
+pub fn mirrors(c: core.Curves) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    let one: [f32] = [1.0]
+    let two: [f32] = [1.0, -1.0]
+    for x in if c.use_mirror_x { two } else { one } { for y in if c.use_mirror_y { two } else { one } { for z in if c.use_mirror_z { two } else { one } { out.push(math.Vec3 { x, y, z }) } } }
+    out
+}
+
+pub fn flipped(p: math.Vec3, by: math.Vec3) -> math.Vec3 { math.Vec3 { x: p.x * by.x, y: p.y * by.y, z: p.z * by.z } }
+
+/// `BKE_brush_curve_strength`
+pub fn Brush.weight(b: Brush, distance: f32, radius: f32) -> f32 {
+    sculpt.stroke.weight(b.falloff, b.curves, distance, radius, 0.0)
+}
+
+/// The selection as a strength for each point or curve, 1 without one.
+pub fn strengths(c: core.Curves, domain: core.CurvesSelectionDomain) -> Vec<f32> {
+    let .Some(i) = attribute_at(c, SELECTION) else { return Vec.filled(size_of(c, domain), 1.0) }
+    if c.attributes[i].data is .Float(v) {
+        if (c.attributes[i].domain == .Curve) == (domain == .Curve) { return v.clone() }
+        return adapt_soft(c, v, domain)
+    }
+    [if x { 1.0 } else { 0.0 } for x in selected(c, SELECTION, domain)]
+}
+
+/// `compute_segment_lengths`
+priv fn segment_lengths(c: core.Curves) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(c.points_num(), 0.0)
+    for k in 0..c.curves_num() { let r = points_of(c, k); for i in r.from..r.to - 1 { out[i] = c.positions[i].distance(c.positions[i + 1]) } }
+    out
+}
+
+/// `solve_length_constraints`: puts every segment back to the length it had, from root to tip.
+fn keep_lengths(mut c: core.Curves, lengths: [f32], changed: [bool]) {
+    for k in 0..c.curves_num() {
+        if !changed[k] { continue }
+        let r = points_of(c, k)
+        for i in r.from..r.to - 1 {
+            let way = curves.normalize_v3(c.positions[i + 1].sub(c.positions[i])).0
+            c.positions[i + 1] = c.positions[i].add(way.scale(lengths[i]))
+        }
+    }
+}
+
+/// `move_last_point_and_resample`: moves the tip, and spreads the points along the hair as they were.
+pub fn drag_tip(mut c: core.Curves, r: Run, to: math.Vec3) {
+    let n = r.len()
+    if n <= 2 { c.positions[r.to - 1] = to; return }
+    let old = [c.positions[i] for i in r.all()]
+    let along: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in 1..n { sum += old[i - 1].distance(old[i]); along.push(sum) }
+    let total = along[n - 3] + old[n - 2].distance(to)
+    let factor = if sum == 0.0 { 0.0 } else { total / sum }
+    let hint = curves.SampleHint {}
+    for i in 1..n - 1 {
+        let s = curves.sample_at_length(along, along[i - 1] * factor, mut hint)
+        let k = s.segment.to_u64()
+        c.positions[r.from + i] = mix3(old[k], old[k + 1], s.factor)
+    }
+    c.positions[r.to - 1] = to
+}
+
+/// Paints one dab. `world` is the place of the hair object, and `ground` what it grows on.
+pub fn Stroke.dab(mut s: Stroke, mut c: core.Curves, view: BrushView, world: math.Mat4, ground: Ground, mouse: math.Vec2, pressure: f32) {
+    let first = !s.started
+    let before = s.last
+    s.started = true
+    s.last = mouse
+    if c.points_num() == 0 && !(s.brush.tool is .Add | .Density) { return }
+    let d = Dab.new(view, world)
+    d.mouse = mouse
+    d.before = before
+    d.first = first
+    let base = s.brush.size.to_f32() / 2.0
+    let press = if s.brush.pressure_size { pressure } else { 1.0 }
+    d.radius = base * press
+    d.strength = s.brush.strength * if s.brush.pressure_strength { pressure } else { 1.0 }
+    if first {
+        if d.ball(c, ground, base) is .Some(ball) { s.ball = ball }
+        s.segments = segment_lengths(c)
+        s.start = c.positions.clone()
+    }
+    d.reach = s.ball.radius * press
+    match s.brush.tool {
+        .SelectionPaint => s.paint_selection(mut c, d),
+        .Comb => if !first { s.comb(mut c, d, ground) },
+        .SnakeHook => if !first { s.snake_hook(mut c, d) },
+        .GrowShrink => if !first { s.grow_shrink(mut c, d) },
+        .Pinch => s.pinch(mut c, d, ground),
+        .Smooth => s.smooth(mut c, d),
+        .Delete => s.delete(mut c, d),
+        .Cut => s.cut(mut c, d),
+        .Puff => s.puff(mut c, d, ground),
+        .Slide => s.slide(mut c, d, ground),
+        .Add => s.add(mut c, d, ground),
+        .Density => s.density(mut c, d, ground),
+    }
+}
