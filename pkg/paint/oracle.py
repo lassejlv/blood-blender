@@ -376,6 +376,8 @@ def on_mesh(case):
     mode, name = MODES[case["mode"]]
     ts = bpy.context.tool_settings
     bpy.ops.object.mode_set(mode=mode)
+    if case.get("texture_mode"):
+        bpy.ops.object.mode_set(mode="TEXTURE_PAINT")
     ob.data.use_paint_mask = case.get("mask") == "FACE"
     ob.data.use_paint_mask_vertex = case.get("mask") == "VERT"
     paint = getattr(ts, name)
