@@ -33,12 +33,24 @@ def groups(specs):
         graph(tree, spec)
 
 
+def ramp(band, spec):
+    for name in ("color_mode", "hue_interpolation", "interpolation"):
+        if name in spec:
+            setattr(band, name, spec[name])
+    for i, e in enumerate(spec["elements"]):
+        stop = band.elements[i] if i < 2 else band.elements.new(e["position"])
+        stop.position, stop.color = e["position"], e["color"]
+
+
 def graph(tree, spec):
     tree.nodes.clear()
     for name, kind, props, inputs in spec["nodes"]:
         n = tree.nodes.new(kind)
         n.name = name
         for key, value in props.items():
+            if key == "color_ramp":
+                ramp(n.color_ramp, value)
+                continue
             setattr(n, key, bpy.data.node_groups[value] if key == "node_tree" else value)
         for key, value in inputs.items():
             pick(n.inputs, key).default_value = value
