@@ -435,6 +435,16 @@ def opened(w):
             "opened sizes": items.values([*clip.size, clip.frame_duration, clip.frame_start, clip.tracking.camera.focal_length_pixels, len(bpy.data.movieclips)], w)}
 
 
+def plane_image(w, clip):
+    """The image of the active plane."""
+    plane = clip.tracking.plane_tracks.active
+    im = plane.image if plane else None
+    if not im:
+        return {"image": items.text([])}
+    return {"image": items.text([im.name, im.source, im.colorspace_settings.name, "%d %d float=%d" % (*im.size, im.is_float), "%d %d float=%d" % (im.generated_width, im.generated_height, im.use_generated_float)]),
+            "image pixels": items.values([x if im.is_float else round(x * 255) for x in im.pixels], w, 4)}
+
+
 def tracks(case, w):
     """An operator on tracks. "space" are properties of the clip editor, and "steps" as in `masks`; the step "plane"
     sets properties of the last plane."""
@@ -514,7 +524,7 @@ def tracks(case, w):
                 ob.tracks[t].markers.find_frame(frame).co = at
             else:
                 assert "FINISHED" in run(name, more), name
-        look = lambda: {**dump_clip(clip, w), **dump_space(w, clip), **(opened(w) if case["feature"] in ("op.clip.open", "op.clip.reload") else {}), **(dump_world(w, clip) if "world" in case else {})}
+        look = lambda: {**dump_clip(clip, w), **dump_space(w, clip), **(opened(w) if case["feature"] in ("op.clip.open", "op.clip.reload") else {}), **(plane_image(w, clip) if case["feature"].endswith("_plane_marker") else {}), **(dump_world(w, clip) if "world" in case else {})}
         before = look(), scene.frame_current
         try:
             result = run(case["feature"].split(".", 1)[1], props)

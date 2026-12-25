@@ -333,6 +333,12 @@ FILES = "./../image_check/files/"
 tracks("open", *[{"clip": clip(), "open": q} for q in (SHOT, "./shots/floor_0004.png", "./shots/floor_0010.png", FILES + "png_rgb_8.png", FILES + "jpeg_bw_8.jpg", FILES + "open_exr_rgb_32.exr", FILES + "layers_parts.exr")])
 tracks("reload", {"clip": clip()}, {"clip": {**clip(), "frame_start": 21}})
 
+# What a plane shows. Nothing of it when a corner is outside the picture.
+LIGHT = {**clip(), "file": FILES + "open_exr_rgba_16.exr"}
+IMAGED = [{"clip": c, "frame": f, "steps": PLANE + more} for c, more in ((clip(), []), (LIGHT, [])) for f in (1,)] + [{"clip": clip(), "frame": 5, "steps": [["frame", 1]] + PLANE + [["frame", 5]]}, {"clip": clip(A={"offset": [-0.5, 0]}), "steps": PLANE}]
+tracks("new_image_from_plane_marker", *IMAGED)
+tracks("update_image_from_plane_marker", *[{**m, "frame": 1, "steps": m["steps"][:3] + [["clip.new_image_from_plane_marker", {}], ["frame", 6]]} for m in IMAGED[:2:2]], {**IMAGED[1], "steps": IMAGED[1]["steps"] + [["clip.new_image_from_plane_marker", {}], ["move", ["A", 1, [0.3, 0.3]]]]})
+
 # The view, which a real Blender keeps without a window too.
 SOME = picked("A", "B", "D")
 MOVED_VIEW = {"zoom_percentage": 130, "offset": [12.5, -7.25]}
