@@ -110,6 +110,9 @@ static const char *const NAMES[LIBRARIES] = {"avutil", "avcodec", "avformat", "s
 // The major versions that belong together, newest first.
 static const int SETS[][LIBRARIES] = {{61, 63, 63, 10}, {60, 62, 62, 9}, {59, 61, 61, 8}, {58, 60, 60, 7}, {57, 59, 59, 6}, {56, 58, 58, 5}};
 
+// libavcodec needs libswresample, and does not look for it beside itself. Its major version by libavutil's.
+static int resample_version(int util) { return util >= 59 ? util - 54 : util >= 57 ? 4 : 3; }
+
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int ready;
 static unsigned version;
@@ -156,6 +159,8 @@ static void load(void) {
         for (size_t s = 0; s < sizeof SETS / sizeof *SETS; s++) {
             void *libraries[LIBRARIES];
             int found = 0;
+            libraries[UTIL] = open_library(folders[f], NAMES[UTIL], SETS[s][UTIL]);
+            if (libraries[UTIL]) open_library(folders[f], "swresample", resample_version(SETS[s][UTIL]));
             while (found < LIBRARIES && (libraries[found] = open_library(folders[f], NAMES[found], SETS[s][found]))) found++;
             if (found == LIBRARIES && bind(libraries)) {
                 version = avcodec_version();
