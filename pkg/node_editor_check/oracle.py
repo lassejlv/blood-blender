@@ -160,7 +160,7 @@ def look(tree):
     for i in tree.interface.items_tree:
         face.append("%s %s %s in %s%s" % (i.item_type if i.item_type == "PANEL" else i.in_out, i.name, "" if i.item_type == "PANEL" else i.socket_type, i.parent.name if i.parent and i.parent.index >= 0 else "",
                                           " active" if tree.interface.active == i else ""))
-    return {"nodes": names, "places": places, "values": values, "links": sorted(links), "interface": face}
+    return {"default width": [float(tree.default_group_node_width)], "nodes": names, "places": places, "values": values, "links": sorted(links), "interface": face}
 
 
 def everything(space, region, case):
