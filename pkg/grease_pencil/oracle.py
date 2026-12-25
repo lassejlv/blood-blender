@@ -118,7 +118,46 @@ def add(spec, shapes, change):
         items.add_attribute(gp, name, a)
     activate(gp, spec.get("active"))
     set_all(gp, spec.get("props", {}))
+    for g in spec.get("vertex_groups", ()):
+        ob.vertex_groups.new(name=g["name"]).lock_weight = g.get("lock_weight", False)
+        for layer in gp.layers:
+            for f in layer.frames:
+                n = len(f.drawing.attributes["position"].data)
+                f.drawing.set_vertex_weights(g["name"], range(n), [weight(k, g.get("start", 0)) for k in range(n)], assign_mode="REPLACE")
+    if "vertex_group" in spec:
+        ob.vertex_groups.active_index = spec["vertex_group"]
     return ob
+
+
+def weight(k, start):
+    """The weights of a case: every point has another one."""
+    return (k * 7 + start) % 11 / 10
+
+
+def weights(ob, w):
+    """The weights at the current frame, which Python can only read when nodes put them into an attribute."""
+    out = {}
+    for g in ob.vertex_groups:
+        tree = bpy.data.node_groups.new("weights", "GeometryNodeTree")
+        for way in ("INPUT", "OUTPUT"):
+            tree.interface.new_socket("Geometry", in_out=way, socket_type="NodeSocketGeometry")
+        start, end, read, store = (tree.nodes.new(n) for n in ("NodeGroupInput", "NodeGroupOutput", "GeometryNodeInputNamedAttribute", "GeometryNodeStoreNamedAttribute"))
+        read.data_type = store.data_type = "FLOAT"
+        store.domain = "POINT"
+        read.inputs["Name"].default_value = g.name
+        store.inputs["Name"].default_value = "my weights"
+        for a, b in ((start.outputs[0], store.inputs["Geometry"]), (read.outputs[0], store.inputs["Value"]), (store.outputs[0], end.inputs[0])):
+            tree.links.new(a, b)
+        m = ob.modifiers.new("weights", "NODES")
+        m.node_group = tree
+        for layer in ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.layers:
+            frame = layer.current_frame()
+            a = frame and frame.drawing.attributes.get("my weights")
+            if a:
+                out["weights %s %s" % (layer.name, g.name)] = items.values([x.value for x in a.data], w)
+        ob.modifiers.remove(m)
+        bpy.data.node_groups.remove(tree)
+    return out
 
 
 def state(ob, w):
@@ -169,6 +208,7 @@ def state(ob, w):
     slots = ["%s" % (m.name if m else "") for m in gp.materials]
     out["materials"] = items.text(["%d of %d" % (ob.active_material_index, len(slots))] + slots)
     out["groups"] = items.text([g.name for g in ob.vertex_groups])
+    out.update(weights(ob, w))
     return out
 
 
@@ -230,7 +270,7 @@ def everything(w):
     return out
 
 
-BRUSH = {"falloff": "curve_distance_falloff_preset", "size": "size", "unprojected_size": "unprojected_size", "strength": "strength", "spacing": "spacing", "color": "color",
+BRUSH = {"falloff": "curve_distance_falloff_preset", "size": "size", "unprojected_size": "unprojected_size", "strength": "strength", "spacing": "spacing", "color": "color", "weight": "weight",
          "use_pressure_size": "use_pressure_size", "use_pressure_strength": "use_pressure_strength"}
 SETTING = {"smooth_factor": "pen_smooth_factor", "smooth_steps": "pen_smooth_steps", "subdivision_steps": "pen_subdivision_steps",
            "simplify_pixels": "simplify_pixel_threshold", "use_postprocess": "use_settings_postprocess", "eraser_strength_factor": "eraser_strength_factor",
@@ -255,12 +295,21 @@ def take_brush(case):
     done = bpy.ops.brush.asset_activate(asset_library_type="ESSENTIALS", relative_asset_identifier="brushes/essentials_brushes-gp_%s.blend/Brush/%s" % (kind, case["brush"]))
     assert done == {"FINISHED"}, done
     tools = bpy.context.scene.tool_settings
-    brush = getattr(tools, {"draw": "gpencil_paint", "sculpt": "gpencil_sculpt_paint", "vertex": "gpencil_vertex_paint", "weight": "gpencil_weight_paint"}[kind]).brush
+    brush = getattr(tools, {"draw": "gpencil_paint", "sculpt": "gpencil_sculpt_paint", "vertex": "gpencil_vertex_paint", "weight": "gpencil_weight_paint"}[kind])
+    if kind != "draw":
+        for key in ("size", "strength", "color", "weight"):
+            setattr(brush.unified_paint_settings, "use_unified_" + key, False)
+    brush = brush.brush
     assert brush.name == case["brush"], brush.name
     gs = brush.gpencil_settings
     for key, value in case.get("settings", {}).items():
         if key in CURVE:
             put_curve(getattr(gs, CURVE[key]), value)
+        elif key == "falloff_curve":
+            brush.curve_distance_falloff_preset = "CUSTOM"
+            put_curve(brush.curve_distance_falloff, value)
+        elif key == "subtract":
+            brush.direction = "SUBTRACT" if value else "ADD"
         elif key == "use_scene_size":
             brush.use_locked_size = "SCENE" if value else "VIEW"
         elif key == "color_mode":
@@ -347,6 +396,11 @@ def enter(case, obs):
         if op:
             call(op, props)
             continue
+        if "copy" in props:
+            had = obs[0].mode
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.grease_pencil.copy()
+            bpy.ops.object.mode_set(mode=had)
         if "active" in props:
             activate(obs[0].data, props["active"])
         if "matrix" in props:
@@ -359,6 +413,8 @@ def enter(case, obs):
         bpy.context.scene["draws"] = True
         take_brush(case)
         tools.gpencil_sculpt.lock_axis = case.get("plane", "VIEW")
+        for key in ("layer_active", "stroke", "layer_stroke", "material_stroke", "material_active"):
+            setattr(tools.gpencil_sculpt, "use_automasking_" + key, case.get("mask", {}).get(key, False))
         tools.gpencil_sculpt.use_thickness_curve = "shape_curve" in case
         if "shape_curve" in case:
             put_curve(tools.gpencil_sculpt.thickness_primitive_curve, case["shape_curve"])
