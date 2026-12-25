@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/paint_image_proj.cc: which pixels of the images are seen
+// where on the screen. The screen is cut into buckets a quarter of the brush wide, and the pixels
+// of a bucket are looked up when the brush first comes there.
+namespace paint
+
+/// Where a stroke is painted from. Mouse positions count pixels from the bottom left.
+@derive(Copy, core.Rna, std.Default)
+pub struct View {
+    @core.Rna(min: "1")
+    width: u32 = 0,
+    @core.Rna(min: "1")
+    height: u32 = 0,
+    /// From the world to the eye, which looks along -Z
+    view: math.Mat4 = math.Mat4.IDENTITY,
+    /// From the eye to OpenGL's clip space
+    window: math.Mat4 = math.Mat4.IDENTITY,
+    clip_start: f32 = 0.01,
+    /// Lines that go away from the eye stay parallel
+    ortho: bool = false,
+}
+
+/// ProjPixel: one pixel of a canvas as it is seen.
+@derive(Copy)
+struct Pixel {
+    co: math.Vec2,
+    world: math.Vec3,
+    x: u16, y: u16,
+    canvas: u32,
+    mask: u16,
+    /// What is cloned to it. In an image of bytes it goes to 255.
+    color: [f32; 4] = [0.0; 4],
+}
+
+/// What ProjPaintState takes from the settings.
+@derive(Copy)
+struct Rules {
+    tool: Tool,
+    /// Cover the whole canvas, not what is under a brush.
+    whole: bool = false,
+    occlude: bool, cull: bool, by_normal: bool,
+    angle: f32, angle_inner: f32, angle_cos: f32, angle_inner_cos: f32,
+    bleed: f32,
+    masking: bool,
+    /// Take the texture of the brush at the place in object space.
+    in_space: bool = false,
+    clone_layer: bool = false,
+    stencil: bool = false, stencil_inverse: bool = false,
+}
+
+struct Eye {
+    object: math.Mat4,
+    inverse: math.Mat4,
+    project: math.Mat4,
+    project_inv: math.Mat4,
+    /// Both in object space.
+    dir: math.Vec3,
+    pos: math.Vec3,
+    ortho: bool,
+    /// The object is mirrored.
+    flip: bool,
+    w: f32, h: f32,
+    coords: Vec<math.Vec4> = [],
+    min: math.Vec2 = math.Vec2.ZERO, max: math.Vec2 = math.Vec2.ZERO,
+    bx: i32 = 0, by: i32 = 0,
+    /// Triangles and pixels by bucket. Blender's lists grow at the front, so both are read backwards.
+    faces: Vec<Vec<u32>> = [],
+    pixels: Vec<Vec<Pixel>> = [],
+    ready: Vec<bool> = [],
+    clone_offset: math.Vec2 = math.Vec2.ZERO,
+}
+
+/// mul_v3_m4v3 with the fourth number.
+fn transform4(m: math.Mat4, p: math.Vec3) -> math.Vec4 {
+    math.Vec4 {
+        x: p.x * m.x_axis.x + p.y * m.y_axis.x + m.z_axis.x * p.z + m.w_axis.x,
+        y: p.x * m.x_axis.y + p.y * m.y_axis.y + m.z_axis.y * p.z + m.w_axis.y,
+        z: p.x * m.x_axis.z + p.y * m.y_axis.z + m.z_axis.z * p.z + m.w_axis.z,
+        w: p.x * m.x_axis.w + p.y * m.y_axis.w + m.z_axis.w * p.z + m.w_axis.w,
+    }
+}
+fn turn(m: math.Mat4, v: math.Vec3) -> math.Vec3 {
+    math.Vec3 {
+        x: m.x_axis.x * v.x + m.y_axis.x * v.y + m.z_axis.x * v.z,
+        y: m.x_axis.y * v.x + m.y_axis.y * v.y + m.z_axis.y * v.z,
+        z: m.x_axis.z * v.x + m.y_axis.z * v.y + m.z_axis.z * v.z,
+    }
+}
+fn negate(v: math.Vec4) -> math.Vec4 { math.Vec4 { x: -v.x, y: -v.y, z: -v.z, w: v.w } }
+
+/// The place on the screen, the depth, and the distance along the view.
+pub fn Eye.screen(e: Eye, p: math.Vec3) -> math.Vec4 {
+    let q = transform4(e.project, p)
+    if e.ortho { return math.Vec4 { x: e.w * 0.5 + e.w * 0.5 * q.x, y: e.h * 0.5 + e.h * 0.5 * q.y, z: q.z, w: q.w } }
+    math.Vec4 { x: e.w * 0.5 + e.w * 0.5 * q.x / q.w, y: e.h * 0.5 + e.h * 0.5 * q.y / q.w, z: q.z / q.w, w: q.w }
+}
+
+/// proj_paint_state_viewport_init. `mirror` has a bit for each axis the object is turned over.
+pub fn Eye.of(view: View, object: math.Mat4, mirror: u32, mirrored: bool) -> Eye {
+    let m = object
+    let flip = mirrored
+    if mirror & 1 != 0 { m.x_axis = negate(m.x_axis); flip = !flip }
+    if mirror & 2 != 0 { m.y_axis = negate(m.y_axis); flip = !flip }
+    if mirror & 4 != 0 { m.z_axis = negate(m.z_axis); flip = !flip }
+    let inverse = m.try_inverse() ?? math.Mat4.IDENTITY
+    let eye = view.view.try_inverse() ?? math.Mat4.IDENTITY
+    let project = view.window.mul(view.view.mul(m))
+    let dir = geom.normalize3(turn(inverse, math.Vec3 { x: eye.z_axis.x, y: eye.z_axis.y, z: eye.z_axis.z }))
+    let at = turn(inverse, math.Vec3 { x: eye.w_axis.x, y: eye.w_axis.y, z: eye.w_axis.z })
+    Eye {
+        object: m, inverse, project, project_inv: project.try_inverse() ?? math.Mat4.IDENTITY,
+        dir: if flip { geom.neg3(dir) } else { dir },
+        pos: math.Vec3 { x: at.x + inverse.w_axis.x, y: at.y + inverse.w_axis.y, z: at.z + inverse.w_axis.z },
+        ortho: view.ortho, flip, w: view.width.to_f32(), h: view.height.to_f32(),
+    }
+}
+
+/// The rest of project_paint_begin for one view: the buckets and which triangles are in them.
+pub fn Eye.prepare(mut e: Eye, s: Skin, r: Rules, clip_start: f32, diameter: i32, reproject: bool) {
+    let (lo, hi) = (math.Vec2 { x: FLT_MAX, y: FLT_MAX }, math.Vec2 { x: -FLT_MAX, y: -FLT_MAX })
+    for p in s.positions {
+        let q = e.screen(p)
+        // A face that reaches behind the eye is left out.
+        if !e.ortho && !(q.w > clip_start) { q.x = FLT_MAX; e.coords.push(q); continue }
+        e.coords.push(q)
+        lo = math.Vec2 { x: geom.fmin(lo.x, q.x), y: geom.fmin(lo.y, q.y) }
+        hi = math.Vec2 { x: geom.fmax(hi.x, q.x), y: geom.fmax(hi.y, q.y) }
+    }
+    let margin = (hi.x - lo.x) * 0.000001
+    hi.x += margin
+    lo.x -= margin
+    margin = (hi.y - lo.y) * 0.000001
+    hi.y += margin
+    lo.y -= margin
+    if reproject { lo = math.Vec2.ZERO; hi = math.Vec2 { x: e.w, y: e.h } }
+    else if !r.whole {
+        let d = diameter.to_f32()
+        let (w, h) = (e.w + d, e.h + d)
+        lo = math.Vec2 { x: std.num.clamp(lo.x, -d, w), y: std.num.clamp(lo.y, -d, h) }
+        hi = math.Vec2 { x: std.num.clamp(hi.x, -d, w), y: std.num.clamp(hi.y, -d, h) }
+    }
+    e.min = lo
+    e.max = hi
+    let step = diameter.to_f32() / 4.0
+    e.bx = std.num.clamp(pixels.interp.c_int((hi.x - lo.x) / step), 4, 256)
+    e.by = std.num.clamp(pixels.interp.c_int((hi.y - lo.y) / step), 4, 256)
+    let count = (e.bx * e.by).to_u64()
+    e.faces = Vec.filled(count, [])
+    e.pixels = Vec.filled(count, [])
+    e.ready = Vec.filled(count, false)
+    let away = e.turned_away(s, r)
+    for t in 0..s.tris.len() {
+        if s.canvas[t] < 0 || s.skip[t] { continue }
+        let tri = s.tris[t]
+        let (a, b, c) = (e.coords[s.vert(tri[0])], e.coords[s.vert(tri[1])], e.coords[s.vert(tri[2])])
+        if !e.ortho && (a.x == FLT_MAX || b.x == FLT_MAX || c.x == FLT_MAX) { continue }
+        if !r.whole || reproject {
+            if a.x < lo.x && b.x < lo.x && c.x < lo.x || a.x > hi.x && b.x > hi.x && c.x > hi.x
+                || a.y < lo.y && b.y < lo.y && c.y < lo.y || a.y > hi.y && b.y > hi.y && c.y > hi.y { continue }
+        }
+        if r.cull {
+            if r.by_normal { if away[s.tri_faces[t].to_u64()] { continue } }
+            else if (side(flat(a), flat(b), flat(c)) < 0.0) != e.flip { continue }
+        }
+        e.add_face(t.to_u32(), flat(a), flat(b), flat(c))
+    }
+}
+
+/// proj_paint_state_vert_flags_init: the faces of which no vertex faces the eye.
+pub fn Eye.turned_away(e: Eye, s: Skin, r: Rules) -> Vec<bool> {
+    if !r.cull || !r.by_normal { return [] }
+    let verts: Vec<bool> = []
+    for v in 0..s.positions.len() {
+        let n = if e.flip { geom.neg3(s.vert_normals[v]) } else { s.vert_normals[v] }
+        verts.push(geom.dot3(e.toward(s.positions[v]), n) <= r.angle_cos)
+    }
+    let faces: Vec<bool> = []
+    for f in 0..s.face_offsets.len() - 1 {
+        let all = true
+        for c in s.face_offsets[f]..s.face_offsets[f + 1] { if !verts[s.vert(c)] { all = false; break } }
+        faces.push(all)
+    }
+    faces
+}
+
+/// From a point of the object to the eye.
+pub fn Eye.toward(e: Eye, p: math.Vec3) -> math.Vec3 {
+    if e.ortho { return e.dir }
+    let v = geom.normalize3(geom.sub3(e.pos, p))
+    if e.flip { geom.neg3(v) } else { v }
+}
+
+/// project_paint_bucket_bounds: the buckets from `lo` up to and without `hi`.
+pub fn Eye.span(e: Eye, lo: math.Vec2, hi: math.Vec2) -> [i32; 4] {
+    let size = geom.sub2(e.max, e.min)
+    [cell(lo.x - e.min.x, size.x, e.bx, 0), cell(lo.y - e.min.y, size.y, e.by, 0), cell(hi.x - e.min.x, size.x, e.bx, 1), cell(hi.y - e.min.y, size.y, e.by, 1)]
+}
+priv fn cell(x: f32, size: f32, n: i32, more: i32) -> i32 { std.num.clamp(pixels.interp.c_int(x / size * n.to_f32()).saturating_add(more), 0, n) }
+
+pub fn Eye.bucket(e: Eye, x: i32, y: i32) -> Rect {
+    let (w, h) = ((e.max.x - e.min.x) / e.bx.to_f32(), (e.max.y - e.min.y) / e.by.to_f32())
+    Rect { x0: e.min.x + x.to_f32() * w, x1: e.min.x + (x + 1).to_f32() * w, y0: e.min.y + y.to_f32() * h, y1: e.min.y + (y + 1).to_f32() * h }
+}
+
+/// project_paint_delayed_face_init
+pub fn Eye.add_face(mut e: Eye, t: u32, a: math.Vec2, b: math.Vec2, c: math.Vec2) {
+    let lo = math.Vec2 { x: geom.fmin(a.x, geom.fmin(b.x, c.x)), y: geom.fmin(a.y, geom.fmin(b.y, c.y)) }
+    let hi = math.Vec2 { x: geom.fmax(a.x, geom.fmax(b.x, c.x)), y: geom.fmax(a.y, geom.fmax(b.y, c.y)) }
+    let r = e.span(lo, hi)
+    let any = false
+    for y in r[1]..r[3] {
+        let row = false
+        for x in r[0]..r[2] {
+            if touches(e.bucket(x, y), a, b, c) {
+                e.faces[(x + y * e.bx).to_u64()].push(t)
+                row = true
+                any = true
+            } else if row { break }
+        }
+        if !row && any { break }
+    }
+}
+
+/// project_bucket_face_isect
+priv fn touches(r: Rect, a: math.Vec2, b: math.Vec2, c: math.Vec2) -> bool {
+    if r.has(a) || r.has(b) || r.has(c) { return true }
+    let corners = [math.Vec2 { x: r.x0, y: r.y0 }, math.Vec2 { x: r.x0, y: r.y1 }, math.Vec2 { x: r.x1, y: r.y1 }, math.Vec2 { x: r.x1, y: r.y0 }]
+    for p in corners { if in_tri(p, a, b, c) { return true } }
+    for i in 0..4 {
+        let (p, q) = (corners[i], corners[(i + 1) % 4])
+        if segments_touch(p, q, a, b) || segments_touch(p, q, b, c) { return true }
+    }
+    false
+}
+
+/// VecZDepthOrtho and VecZDepthPersp: the depth of a triangle at `p`, with the weights there.
+pub fn Eye.depth(e: Eye, p: math.Vec2, a: math.Vec4, b: math.Vec4, c: math.Vec4) -> (f32, math.Vec3) {
+    if e.ortho {
+        let w = weights(flat(a), flat(b), flat(c), p)
+        return (a.z * w.x + b.z * w.y + c.z * w.z, w)
+    }
+    let w = weights_persp(a, b, c, p)
+    let u = math.Vec3 { x: w.x * a.w, y: w.y * b.w, z: w.z * c.w }
+    let sum = u.x + u.y + u.z
+    let third: f32 = 1.0 / 3.0
+    u = if sum != 0.0 { geom.mul3(u, 1.0 / sum) } else { math.Vec3 { x: third, y: third, z: third } }
+    (a.z * u.x + b.z * u.y + c.z * u.z, w)
+}
+
+/// project_paint_PickFace: the triangle in front at a place on the screen.
+pub fn Eye.pick(e: Eye, s: Skin, p: math.Vec2) -> Option<(u64, math.Vec3)> {
+    let size = geom.sub2(e.max, e.min)
+    let at = pixels.interp.c_int((p.x - e.min.x) / size.x * e.bx.to_f32()).to_i64() + pixels.interp.c_int((p.y - e.min.y) / size.y * e.by.to_f32()).to_i64() * e.bx.to_i64()
+    if at < 0 || at >= (e.bx * e.by).to_i64() { return .None }
+    let best = FLT_MAX
+    let found: Option<(u64, math.Vec3)> = .None
+    let list = e.faces[at.to_u64()].view_of()
+    for k in 0..list.len() {
+        let t = list[list.len() - 1 - k].to_u64()
+        let tri = s.tris[t]
+        let (a, b, c) = (e.coords[s.vert(tri[0])], e.coords[s.vert(tri[1])], e.coords[s.vert(tri[2])])
+        if !in_tri(p, flat(a), flat(b), flat(c)) { continue }
+        let (z, w) = e.depth(p, a, b, c)
+        if z < best { best = z; found = .Some((t, w)) }
+    }
+    found
+}
+
+/// project_bucket_point_occluded
+pub fn Eye.hidden(e: Eye, s: Skin, bucket: u64, own: u64, p: math.Vec3) -> bool {
+    let at = math.Vec2 { x: p.x, y: p.y }
+    let list = e.faces[bucket].view_of()
+    for k in 0..list.len() {
+        let t = list[list.len() - 1 - k].to_u64()
+        if t == own { continue }
+        let tri = s.tris[t]
+        let (a, b, c) = (e.coords[s.vert(tri[0])], e.coords[s.vert(tri[1])], e.coords[s.vert(tri[2])])
+        if a.z > p.z && b.z > p.z && c.z > p.z { continue }
+        if !in_tri(at, flat(a), flat(b), flat(c)) { continue }
+        if a.z < p.z && b.z < p.z && c.z < p.z || e.depth(at, a, b, c).0 < p.z { return true }
+    }
+    false
+}
+
+/// project_paint_uvpixel_mask: the stencil, the creases and the angle at which the surface is seen.
+pub fn Eye.mask(e: Eye, s: Skin, r: Rules, look: Looks, t: u64, w: math.Vec3) -> f32 {
+    let tri = s.tris[t]
+    let mask: f32 = 1.0
+    if r.stencil {
+        let q = s.tri_uv(s.stencil_uv, t)
+        let uv = mix2(q[0], q[1], q[2], w)
+        if look.stencil.is_empty() { return 0.0 }
+        let im: view Canvas = look.stencil[0]
+        let c = im.at(uv)
+        mask = if im.is_float { (c[0] + c[1] + c[2]) * (1.0 / 3.0) * c[3] } else { (c[0] + c[1] + c[2]) * (1.0 / 765.0) * (c[3] * (1.0 / 255.0)) }
+        if !r.stencil_inverse { mask = 1.0 - mask }
+        if mask == 0.0 { return 0.0 }
+    }
+    if !s.cavities.is_empty() {
+        let c = w.x * s.cavities[s.vert(tri[0])] + w.y * s.cavities[s.vert(tri[1])] + w.z * s.cavities[s.vert(tri[2])]
+        if !look.cavity.is_empty() { c = look.cavity[0].evaluate(0, c) }
+        mask *= std.num.clamp(c, 0.0, 1.0)
+    }
+    if r.by_normal {
+        let n = geom.normalize3(mix3(s.corner_normals[tri[0].to_u64()], s.corner_normals[tri[1].to_u64()], s.corner_normals[tri[2].to_u64()], w))
+        if e.flip { n = geom.neg3(n) }
+        let cos = geom.dot3(e.toward(mix3(s.positions[s.vert(tri[0])], s.positions[s.vert(tri[1])], s.positions[s.vert(tri[2])], w)), n)
+        if !r.cull { cos = geom.fabs(cos) }
+        if cos <= r.angle_cos { return 0.0 }
+        if cos < r.angle_inner_cos { mask *= (r.angle - cos.acos()) / (r.angle - r.angle_inner) }
+    }
+    mask
+}
+
+/// The images that pixels are looked up in while a bucket is filled.
+struct Looks {
+    canvases: [Canvas],
+    clones: [Canvas],
+    stencil: [Canvas],
+    cavity: [pixels.curve.Mapping],
+}
+
+/// project_face_pixel: numbers up to 255 from an image of bytes, up to 1 from one of floats.
+pub fn Canvas.at(c: Canvas, uv: math.Vec2) -> [f32; 4] {
+    let (x, y) = (uv.x * c.w.to_f32() - 0.5, uv.y * c.h.to_f32() - 0.5)
+    if c.is_float {
+        let v = pixels.interp.bilinear_wrap_fl(c.floats, c.w, c.h, 4, x, y)
+        for i in 0..4 { v[i] = std.num.clamp(v[i], 0.0, 1.0) }
+        return v
+    }
+    let v = pixels.interp.bilinear_wrap_byte(c.bytes, c.w, c.h, x, y)
+    [v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32()]
+}
+
+/// project_paint_PickColor: the color seen at a place on the screen, multiplied by its alpha.
+pub fn Eye.color_at(e: Eye, s: Skin, canvases: [Canvas], p: math.Vec2) -> Option<[f32; 4]> {
+    let .Some((t, w)) = e.pick(s, p) else { return .None }
+    let c: view Canvas = canvases[s.canvas[t].to_u64()]
+    let q = s.tri_uv(s.uv, t)
+    let v = c.at(mix2(q[0], q[1], q[2], w))
+    .Some(if c.is_float { v } else { premultiply(as_bytes(v)) })
+}
+/// The same with alpha apart, up to 255.
+pub fn Eye.bytes_at(e: Eye, s: Skin, canvases: [Canvas], p: math.Vec2) -> Option<[u8; 4]> {
+    let .Some((t, w)) = e.pick(s, p) else { return .None }
+    let c: view Canvas = canvases[s.canvas[t].to_u64()]
+    let q = s.tri_uv(s.uv, t)
+    let v = c.at(mix2(q[0], q[1], q[2], w))
+    .Some(if c.is_float { straight_bytes(v) } else { as_bytes(v) })
+}
+fn as_bytes(v: [f32; 4]) -> [u8; 4] { [v[0].to_u8(), v[1].to_u8(), v[2].to_u8(), v[3].to_u8()] }
+fn from_bytes(v: [u8; 4]) -> [f32; 4] { [v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32()] }
