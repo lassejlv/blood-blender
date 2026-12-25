@@ -98,6 +98,64 @@ def tracked_clip(spec):
     return clip
 
 
+def made_mask(spec, clip=None):
+    """A mask of "layers", each with its own properties and "splines". A spline has properties and "points", and a
+    point its properties, with a "track" that it follows. "keys" are shape keys: frames, and how far all points
+    of all layers have moved there."""
+    mask = bpy.data.masks.new("mask")
+    # A point that gets a parent stays where it is at that frame.
+    now = bpy.context.scene.frame_current
+    bpy.context.scene.frame_set(1)
+    for x in spec["layers"]:
+        layer = mask.layers.new(name="")
+        for k, v in x.items():
+            if k != "splines":
+                setattr(layer, k, v)
+        for y in x["splines"]:
+            spline = layer.splines.new()
+            if len(y["points"]) > 1:
+                spline.points.add(len(y["points"]) - 1)
+            for k, v in y.items():
+                if k != "points":
+                    setattr(spline, k, v)
+            for p, z in zip(spline.points, y["points"]):
+                for k, v in z.items():
+                    if k.endswith("_type"):
+                        setattr(p, k, v)
+                for k, v in z.items():
+                    if k == "track":
+                        p.parent.id, p.parent.type, p.parent.parent, p.parent.sub_parent = clip, v[0], v[1], v[2]
+                    elif not k.endswith("_type"):
+                        setattr(p, k, v)
+    bpy.context.scene.frame_set(now)
+    if "keys" in spec:
+        scene, frame = bpy.context.scene, bpy.context.scene.frame_current
+        points = [p for layer in mask.layers for s in layer.splines for p in s.points]
+        before = [[tuple(getattr(p, k)) for k in ("handle_left", "co", "handle_right")] for p in points]
+        with mask_editor(mask):
+            for f, x, y in spec["keys"]:
+                scene.frame_set(int(f))
+                for p, at in zip(points, before):
+                    for k, v in zip(("handle_left", "co", "handle_right"), at):
+                        setattr(p, k, (v[0] + x, v[1] + y))
+                for p in points:
+                    p.select_control_point = True
+                assert bpy.ops.mask.shape_key_insert() == {"FINISHED"}
+        scene.frame_set(frame)
+    mask.update_tag()
+    return mask
+
+
+def mask_editor(mask):
+    window = bpy.context.window_manager.windows[0]
+    area = window.screen.areas[0]
+    area.type = "IMAGE_EDITOR"
+    space = area.spaces.active
+    space.mode, space.mask = "MASK", mask
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    return bpy.context.temp_override(window=window, area=area, region=region, space_data=space)
+
+
 def editor(clip):
     window = bpy.context.window_manager.windows[0]
     area = window.screen.areas[0]
@@ -197,8 +255,11 @@ def node(case, writer):
             m.update()
         if kind == "MovieDistortion":
             node.clip = movie_clip(c.dir, case["camera"])
-        if "clip" in case:
-            node.clip = tracked_clip(case["clip"])
+        clip = tracked_clip(case["clip"]) if "clip" in case else None
+        if clip and kind != "Mask":
+            node.clip = clip
+        if "mask" in case:
+            node.mask = made_mask(case["mask"], clip)
         if kind == "CryptomatteV2":
             cryptomatte(c, node, pictures["Image"])
         for s in node.outputs:
