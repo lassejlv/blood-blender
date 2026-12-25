@@ -61,6 +61,19 @@ def make(path):
     m.channels["Channel 2"].mute = True
     m.right_handle = 20
     st.new_scene("shot", other, 17, 1).scene_input = "SEQUENCER"
+    tree = bpy.data.node_groups.new("Look", "CompositorNodeTree")
+    for name, side, kind in (("Image", "INPUT", "Color"), ("Mask", "INPUT", "Color"), ("Stops", "INPUT", "Float"), ("On", "INPUT", "Bool"), ("Image", "OUTPUT", "Color")):
+        tree.interface.new_socket(name, in_out=side, socket_type="NodeSocket" + kind)
+    exposure = tree.nodes.new("CompositorNodeExposure")
+    tree.links.new(tree.nodes.new("NodeGroupInput").outputs[0], exposure.inputs[0])
+    tree.links.new(exposure.outputs[0], tree.nodes.new("NodeGroupOutput").inputs[0])
+    look = st.new_effect("look", "COMPOSITOR", 18, 1, input1=im)
+    look.node_group = tree
+    look.properties.inputs.Socket_1.value = (0.1, 0.4, 0.2, 0.5)
+    graded = run.modifiers.new("graded", "COMPOSITOR")
+    graded.node_group = tree
+    graded.properties.inputs.Socket_2.value = -1.5
+    graded.properties.inputs.Socket_3.value = True
     bc = im.modifiers.new("light", "BRIGHT_CONTRAST")
     bc.bright, bc.enable = 0.4, False
     cb = im.modifiers.new("balance", "COLOR_BALANCE")

@@ -5,7 +5,7 @@ A case has: objects, a list of
     {"name", "shape": a name in the file shapes, "attributes": {name: [domain, type, values]}, "data": {property: value},
      "active_attribute": name, "matrix": [16 numbers, row by row]}
 meshes, a list of {"name", "verts", "faces", "uv": [a pair for each corner], "matrix"}; "surface" of an object names one.
-mode (EDIT, SCULPT_CURVES or OBJECT), feature, props, and times. The first object is active, or the
+paint, properties of the settings for drawn curves. mode (EDIT, SCULPT_CURVES or OBJECT), feature, props, times, and run, the operator when the feature does not name it. The first object is active, or the
 one that active names, and all are selected.
 With show, what the objects show is compared too. With forget_unused, handles count as zero on curves that are not Bezier curves, and weights on those that are not NURBS
 curves; without a curve of that type they are left out. They mean nothing there, and after a change of type Blender has whatever was in memory.
@@ -133,10 +133,15 @@ def run(case, w):
         mode = case.get("mode", "EDIT")
         if mode != "OBJECT" and obs:
             bpy.ops.object.mode_set(mode=mode)
+        for key, value in case.get("paint", {}).items():
+            setattr(bpy.context.scene.tool_settings.curve_paint_settings, key, value)
         before = everything(Plain())
-        module, op = case["feature"][3:].split(".")
+        module, op = (case.get("run") or case["feature"][3:]).split(".")
+        props = dict(case.get("props", {}))
+        if op == "draw":
+            props["stroke"] = [{**s, "name": "", "mouse_event": (0, 0), "time": 0, "is_start": i == 0, "size": 1, "x_tilt": 0, "y_tilt": 0} for i, s in enumerate(props["stroke"])]
         for _ in range(case.get("times", 1)):
-            result = getattr(getattr(bpy.ops, module), op)("EXEC_DEFAULT", **case.get("props", {}))
+            result = getattr(getattr(bpy.ops, module), op)("EXEC_DEFAULT", **props)
             if "FINISHED" not in result:
                 raise RuntimeError("the operator answered %s" % sorted(result))
         changed = everything(Plain()) != before
