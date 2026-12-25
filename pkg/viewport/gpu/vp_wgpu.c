@@ -29,8 +29,8 @@ __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"wgpu_native\"\n.previo
 #define GROUPS 512u
 
 typedef struct { WGPUBuffer buf; uint64_t size; } Buffer;
-typedef struct { WGPUTexture tex; WGPUTextureView view, target; uint32_t w, h, layers, format; } Texture;
-typedef struct { WGPURenderPipeline pso; WGPUBindGroupLayout layout; uint32_t mask; uint64_t id; } Pipeline;
+typedef struct { WGPUTexture tex; WGPUTextureView view; uint32_t w, h, layers, format, kind; } Texture;
+typedef struct { WGPURenderPipeline pso; WGPUComputePipeline cso; WGPUBindGroupLayout layout; uint32_t mask; uint64_t id; } Pipeline;
 
 typedef enum { SLOT_NONE, SLOT_BUFFER, SLOT_TEXTURE, SLOT_SAMPLER, SLOT_BYTES } SlotKind;
 typedef struct { uint64_t kind, res, offset, size; } Slot;
@@ -42,9 +42,10 @@ typedef struct {
     WGPUDevice   device;
     WGPUQueue    queue;
     bool         lent;
-    WGPUSampler  linear;
+    WGPUSampler  linear, samplers[8];
     WGPUCommandEncoder    enc;
     WGPURenderPassEncoder pass;
+    WGPUComputePassEncoder compute;
     Pipeline    *pipeline;
     Slot         slots[VP_SLOTS];
     bool         dirty;
@@ -61,6 +62,7 @@ typedef struct {
     char         error[2048];
 } Gpu;
 
+static void bind(Gpu *g);
 static Gpu *at(uint64_t h) { return (Gpu *)(uintptr_t)h; }
 #define PTR(T, h) ((T *)(uintptr_t)(h))
 #define HANDLE(p) ((uint64_t)(uintptr_t)(p))
@@ -106,12 +108,17 @@ static WGPUTextureFormat format_of(uint32_t f) {
         case VP_FMT_RG8:      return WGPUTextureFormat_RG8Unorm;
         case VP_FMT_R8:       return WGPUTextureFormat_R8Unorm;
         case VP_FMT_RGBA32F:  return WGPUTextureFormat_RGBA32Float;
+        case VP_FMT_R32F:     return WGPUTextureFormat_R32Float;
+        case VP_FMT_RGB10A2:  return WGPUTextureFormat_RGB10A2Unorm;
+        case VP_FMT_RG11B10F: return WGPUTextureFormat_RG11B10Ufloat;
+        case VP_FMT_RGBA8_SRGB: return WGPUTextureFormat_RGBA8UnormSrgb;
+        case VP_FMT_RG32U:    return WGPUTextureFormat_RG32Uint;
         default:              return WGPUTextureFormat_Undefined;
     }
 }
 static uint32_t texel_bytes(uint32_t f) {
     switch (f) {
-        case VP_FMT_RGBA16F: return 8;
+        case VP_FMT_RGBA16F: case VP_FMT_RG32U: return 8;
         case VP_FMT_RGBA32F: return 16;
         case VP_FMT_R16F: case VP_FMT_RG8: return 2;
         case VP_FMT_R8: return 1;
@@ -191,6 +198,7 @@ void vp_gpu_close(uint64_t h) {
     if (g->uni_buf) wgpuBufferRelease(g->uni_buf);
     if (g->read_buf) wgpuBufferRelease(g->read_buf);
     if (g->linear) wgpuSamplerRelease(g->linear);
+    for (int i = 0; i < 8; i++) if (g->samplers[i]) wgpuSamplerRelease(g->samplers[i]);
     if (g->queue) wgpuQueueRelease(g->queue);
     if (g->device) wgpuDeviceRelease(g->device);
     if (g->adapter) wgpuAdapterRelease(g->adapter);
@@ -251,41 +259,60 @@ void vp_buffer_free(uint64_t h, uint64_t buf) {
     free(b);
 }
 
-uint64_t vp_texture_new(uint64_t h, uint32_t w, uint32_t ht, uint32_t layers, uint32_t format, uint32_t usage) {
+static uint64_t wrap(WGPUTexture tex, uint32_t kind, uint32_t w, uint32_t ht, uint32_t depth, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t format) {
+    Texture *t = calloc(1, sizeof(Texture));
+    if (!t || !tex) { free(t); if (tex) wgpuTextureRelease(tex); return 0; }
+    *t = (Texture){ .tex = tex, .w = w, .h = ht, .layers = depth, .format = format, .kind = kind };
+    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    vd.format = format_of(format);
+    vd.dimension = kind == VP_KIND_ARRAY ? WGPUTextureViewDimension_2DArray : kind == VP_KIND_3D ? WGPUTextureViewDimension_3D
+        : kind == VP_KIND_CUBE ? WGPUTextureViewDimension_Cube : WGPUTextureViewDimension_2D;
+    vd.baseMipLevel = mip;
+    vd.mipLevelCount = mips;
+    vd.baseArrayLayer = kind == VP_KIND_2D ? layer : 0;
+    vd.arrayLayerCount = kind == VP_KIND_ARRAY || kind == VP_KIND_CUBE ? depth : 1;
+    t->view = wgpuTextureCreateView(tex, &vd);
+    return HANDLE(t);
+}
+uint64_t vp_texture_make(uint64_t h, uint32_t kind, uint32_t w, uint32_t ht, uint32_t depth, uint32_t mips, uint32_t format, uint32_t usage) {
     Gpu *g = at(h);
-    if (!g || !w || !ht) return 0;
+    if (!g || !w || !ht || !depth || !mips || kind > VP_KIND_CUBE) return 0;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    td.size = (WGPUExtent3D){ w, ht, layers ? layers : 1 };
+    td.size = (WGPUExtent3D){ w, ht, depth };
+    td.dimension = kind == VP_KIND_3D ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
+    td.mipLevelCount = mips;
     td.format = format_of(format);
     if (usage & VP_TEX_TARGET) td.usage |= WGPUTextureUsage_RenderAttachment;
     if (usage & VP_TEX_SAMPLED) td.usage |= WGPUTextureUsage_TextureBinding;
     if (usage & VP_TEX_COPY) td.usage |= WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
-    Texture *t = calloc(1, sizeof(Texture));
-    if (!t) return 0;
-    t->tex = wgpuDeviceCreateTexture(g->device, &td);
-    if (!t->tex) { free(t); return 0; }
-    t->w = w; t->h = ht; t->layers = layers; t->format = format;
-    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-    vd.format = td.format;
-    vd.dimension = layers ? WGPUTextureViewDimension_2DArray : WGPUTextureViewDimension_2D;
-    vd.mipLevelCount = 1;
-    vd.arrayLayerCount = layers ? layers : 1;
-    t->view = wgpuTextureCreateView(t->tex, &vd);
-    return HANDLE(t);
+    if (usage & VP_TEX_STORAGE) td.usage |= WGPUTextureUsage_StorageBinding;
+    return wrap(wgpuDeviceCreateTexture(g->device, &td), kind, w, ht, depth, 0, mips, 0, format);
 }
-uint32_t vp_texture_write(uint64_t h, uint64_t tex, uint32_t layer, const uint8_t *bytes, size_t len) {
+uint64_t vp_texture_new(uint64_t h, uint32_t w, uint32_t ht, uint32_t layers, uint32_t format, uint32_t usage) {
+    return vp_texture_make(h, layers ? VP_KIND_ARRAY : VP_KIND_2D, w, ht, layers ? layers : 1, 1, format, usage);
+}
+uint64_t vp_texture_view(uint64_t h, uint64_t tex, uint32_t kind, uint32_t mip, uint32_t layer) {
     Texture *t = PTR(Texture, tex);
     if (!h || !t) return 0;
-    uint32_t row = t->w * texel_bytes(t->format);
-    if (len < (uint64_t)row * t->h) return 0;
+    wgpuTextureAddRef(t->tex);
+    uint32_t w = t->w >> mip, ht = t->h >> mip;
+    return wrap(t->tex, kind, w ? w : 1, ht ? ht : 1, kind == VP_KIND_2D ? 1 : t->layers, mip, 1, layer, t->format);
+}
+uint32_t vp_texture_write_mip(uint64_t h, uint64_t tex, uint32_t mip, uint32_t layer, const uint8_t *bytes, size_t len) {
+    Texture *t = PTR(Texture, tex);
+    if (!h || !t) return 0;
+    uint32_t w = t->w >> mip ? t->w >> mip : 1, ht = t->h >> mip ? t->h >> mip : 1, row = w * texel_bytes(t->format);
+    if (len < (uint64_t)row * ht) return 0;
     WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     to.texture = t->tex;
+    to.mipLevel = mip;
     to.origin.z = layer;
-    WGPUTexelCopyBufferLayout lay = { 0, row, t->h };
-    WGPUExtent3D ext = { t->w, t->h, 1 };
-    wgpuQueueWriteTexture(at(h)->queue, &to, bytes, (uint64_t)row * t->h, &lay, &ext);
+    WGPUTexelCopyBufferLayout lay = { 0, row, ht };
+    WGPUExtent3D ext = { w, ht, 1 };
+    wgpuQueueWriteTexture(at(h)->queue, &to, bytes, (uint64_t)row * ht, &lay, &ext);
     return 1;
 }
+uint32_t vp_texture_write(uint64_t h, uint64_t tex, uint32_t layer, const uint8_t *bytes, size_t len) { return vp_texture_write_mip(h, tex, 0, layer, bytes, len); }
 void vp_texture_free(uint64_t h, uint64_t tex) {
     Texture *t = PTR(Texture, tex);
     if (!h || !t) return;
@@ -303,6 +330,15 @@ uint64_t vp_data(uint32_t index, uint8_t *out, size_t cap) {
     return n;
 }
 
+static uint64_t compile(Gpu *g, WGPUStringView code) {
+    WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+    src.code = code;
+    WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    md.nextInChain = &src.chain;
+    WGPUShaderModule m = wgpuDeviceCreateShaderModule(g->device, &md);
+    if (m && g->error[0]) { wgpuShaderModuleRelease(m); return 0; }
+    return HANDLE(m);
+}
 uint64_t vp_shader_new(uint64_t h, uint32_t index) {
     Gpu *g = at(h);
     if (!g || index >= VP_SHADER_COUNT) return 0;
@@ -311,14 +347,15 @@ uint64_t vp_shader_new(uint64_t h, uint32_t index) {
     if (!all) return 0;
     memcpy(all, vp_common, a);
     memcpy(all + a, vp_shader_files[index], b + 1);
-    WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
-    src.code = text(all);
-    WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-    md.nextInChain = &src.chain;
-    WGPUShaderModule m = wgpuDeviceCreateShaderModule(g->device, &md);
+    uint64_t m = compile(g, text(all));
     free(all);
-    return HANDLE(m);
+    return m;
 }
+uint64_t vp_shader_text(uint64_t h, const uint8_t *source, size_t len, const uint32_t *sizes, size_t size_count) {
+    (void)sizes; (void)size_count;
+    return h ? compile(at(h), (WGPUStringView){ (const char *)source, len }) : 0;
+}
+uint32_t vp_shader_language(void) { return 0; }
 void vp_shader_free(uint64_t h, uint64_t shader) { if (h && shader) wgpuShaderModuleRelease((WGPUShaderModule)(uintptr_t)shader); }
 
 static WGPUCompareFunction compare_of(uint32_t c) {
@@ -392,8 +429,47 @@ void vp_pipeline_free(uint64_t h, uint64_t pipeline) {
     if (!h || !p) return;
     drop_groups(at(h));
     if (p->layout) wgpuBindGroupLayoutRelease(p->layout);
-    wgpuRenderPipelineRelease(p->pso);
+    if (p->pso) wgpuRenderPipelineRelease(p->pso);
+    if (p->cso) wgpuComputePipelineRelease(p->cso);
     free(p);
+}
+uint64_t vp_compute_new(uint64_t h, uint64_t shader, const uint8_t *entry, size_t entry_len, uint32_t binds, uint32_t gx, uint32_t gy, uint32_t gz) {
+    (void)gx; (void)gy; (void)gz;
+    Gpu *g = at(h);
+    if (!g || !shader) return 0;
+    WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    cd.compute.module = (WGPUShaderModule)(uintptr_t)shader;
+    cd.compute.entryPoint = (WGPUStringView){ (const char *)entry, entry_len };
+    Pipeline *p = calloc(1, sizeof(Pipeline));
+    if (!p) return 0;
+    p->cso = wgpuDeviceCreateComputePipeline(g->device, &cd);
+    if (!p->cso || g->error[0]) { if (p->cso) wgpuComputePipelineRelease(p->cso); free(p); return 0; }
+    p->mask = binds;
+    p->id = ++g->next_id;
+    if (binds) p->layout = wgpuComputePipelineGetBindGroupLayout(p->cso, 0);
+    return HANDLE(p);
+}
+uint32_t vp_compute_begin(uint64_t h) {
+    Gpu *g = at(h);
+    if (!g || !g->enc || g->pass || g->compute) return 0;
+    g->compute = wgpuCommandEncoderBeginComputePass(g->enc, NULL);
+    g->pipeline = NULL;
+    g->dirty = true;
+    return g->compute != NULL;
+}
+void vp_compute_end(uint64_t h) {
+    Gpu *g = at(h);
+    if (!g || !g->compute) return;
+    wgpuComputePassEncoderEnd(g->compute);
+    wgpuComputePassEncoderRelease(g->compute);
+    g->compute = NULL;
+    g->pipeline = NULL;
+}
+void vp_dispatch(uint64_t h, uint32_t x, uint32_t y, uint32_t z) {
+    Gpu *g = at(h);
+    if (!g || !g->compute || !g->pipeline || !x || !y || !z) return;
+    bind(g);
+    wgpuComputePassEncoderDispatchWorkgroups(g->compute, x, y, z);
 }
 
 uint32_t vp_frame_begin(uint64_t h) {
@@ -423,7 +499,7 @@ void vp_gpu_wait(uint64_t h) { if (h) wgpuDevicePoll(at(h)->device, true, NULL);
 
 uint32_t vp_pass_begin(uint64_t h, const uint64_t *colors, size_t n, uint64_t depth, const float *clear, size_t clear_len, uint32_t load) {
     Gpu *g = at(h);
-    if (!g || !g->enc || g->pass || n > VP_COLORS || clear_len < 4 * n) return 0;
+    if (!g || !g->enc || g->pass || g->compute || n > VP_COLORS || clear_len < 4 * n) return 0;
     WGPURenderPassColorAttachment ca[VP_COLORS];
     for (size_t i = 0; i < n; i++) {
         ca[i] = (WGPURenderPassColorAttachment)WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -461,10 +537,11 @@ void vp_scissor(uint64_t h, uint32_t x, uint32_t y, uint32_t w, uint32_t ht) { i
 void vp_set_pipeline(uint64_t h, uint64_t pipeline) {
     Gpu *g = at(h);
     Pipeline *p = PTR(Pipeline, pipeline);
-    if (!g || !g->pass || !p || g->pipeline == p) return;
+    if (!g || !p || g->pipeline == p || !(g->pass ? (void *)p->pso : g->compute ? (void *)p->cso : NULL)) return;
     g->pipeline = p;
     g->dirty = true;
-    wgpuRenderPassEncoderSetPipeline(g->pass, p->pso);
+    if (g->pass) wgpuRenderPassEncoderSetPipeline(g->pass, p->pso);
+    else wgpuComputePassEncoderSetPipeline(g->compute, p->cso);
 }
 static void set_slot(Gpu *g, uint32_t slot, Slot s) {
     if (!g || slot >= VP_SLOTS || memcmp(&g->slots[slot], &s, sizeof(s)) == 0) return;
@@ -474,6 +551,19 @@ static void set_slot(Gpu *g, uint32_t slot, Slot s) {
 void vp_set_buffer(uint64_t h, uint32_t slot, uint64_t buf) { set_slot(at(h), slot, (Slot){ buf ? SLOT_BUFFER : SLOT_NONE, buf, 0, 0 }); }
 void vp_set_texture(uint64_t h, uint32_t slot, uint64_t tex) { set_slot(at(h), slot, (Slot){ tex ? SLOT_TEXTURE : SLOT_NONE, tex, 0, 0 }); }
 void vp_set_sampler(uint64_t h, uint32_t slot) { set_slot(at(h), slot, (Slot){ SLOT_SAMPLER, 0, 0, 0 }); }
+void vp_set_sampler_kind(uint64_t h, uint32_t slot, uint32_t kind) {
+    Gpu *g = at(h);
+    if (!g || kind > 7) return;
+    if (!g->samplers[kind]) {
+        WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+        sd.magFilter = sd.minFilter = kind & VP_SMP_NEAREST ? WGPUFilterMode_Nearest : WGPUFilterMode_Linear;
+        sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
+        sd.addressModeU = sd.addressModeV = sd.addressModeW =
+            kind & VP_SMP_REPEAT ? WGPUAddressMode_Repeat : kind & VP_SMP_MIRROR ? WGPUAddressMode_MirrorRepeat : WGPUAddressMode_ClampToEdge;
+        g->samplers[kind] = wgpuDeviceCreateSampler(g->device, &sd);
+    }
+    set_slot(g, slot, (Slot){ SLOT_SAMPLER, HANDLE(g->samplers[kind]), 0, 0 });
+}
 void vp_set_bytes(uint64_t h, uint32_t slot, const uint8_t *bytes, size_t len) {
     Gpu *g = at(h);
     if (!g) return;
@@ -535,7 +625,7 @@ static void bind(Gpu *g) {
             switch (s.kind) {
                 case SLOT_BUFFER:  be[n].buffer = PTR(Buffer, s.res)->buf; be[n].size = PTR(Buffer, s.res)->size; break;
                 case SLOT_TEXTURE: be[n].textureView = PTR(Texture, s.res)->view; break;
-                case SLOT_SAMPLER: be[n].sampler = g->linear; break;
+                case SLOT_SAMPLER: be[n].sampler = s.res ? (WGPUSampler)(uintptr_t)s.res : g->linear; break;
                 case SLOT_BYTES:   be[n].buffer = g->uni_buf; be[n].offset = s.offset; be[n].size = s.size; break;
                 default: { char m[80]; snprintf(m, sizeof(m), "slot %u is empty for pipeline %llu", i, (unsigned long long)p->id); note(g, "bind", text(m)); return; }
             }
@@ -549,7 +639,8 @@ static void bind(Gpu *g) {
         *e = key;
         g->group_count++;
     }
-    wgpuRenderPassEncoderSetBindGroup(g->pass, 0, e->group, 0, NULL);
+    if (g->pass) wgpuRenderPassEncoderSetBindGroup(g->pass, 0, e->group, 0, NULL);
+    else wgpuComputePassEncoderSetBindGroup(g->compute, 0, e->group, 0, NULL);
 }
 void vp_draw(uint64_t h, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance) {
     Gpu *g = at(h);
@@ -580,21 +671,43 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *u1, void *u2) 
     (void)m; (void)u2;
     *(atomic_int *)u1 = st == WGPUMapAsyncStatus_Success ? 1 : 2;
 }
+static bool read_room(Gpu *g, uint64_t all) {
+    if (g->read_cap >= all) return true;
+    if (g->read_buf) wgpuBufferRelease(g->read_buf);
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = all;
+    bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    g->read_buf = wgpuDeviceCreateBuffer(g->device, &bd);
+    g->read_cap = g->read_buf ? all : 0;
+    return g->read_buf != NULL;
+}
+// Sends `enc`, waits, and copies `rows` rows of `row` bytes, `pitch` apart, out of the read buffer.
+static uint64_t fetch(Gpu *g, WGPUCommandEncoder enc, uint64_t row, uint64_t pitch, uint32_t rows, uint8_t *out) {
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    if (!cb) return 0;
+    wgpuQueueSubmit(g->queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    atomic_int state = 0;
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowSpontaneous;
+    mi.callback = on_map;
+    mi.userdata1 = &state;
+    wgpuBufferMapAsync(g->read_buf, WGPUMapMode_Read, 0, pitch * rows, mi);
+    // Waiting for the device runs the callback before it returns.
+    wgpuDevicePoll(g->device, true, NULL);
+    if (atomic_load(&state) != 1) return 0;
+    const uint8_t *px = wgpuBufferGetConstMappedRange(g->read_buf, 0, pitch * rows);
+    if (px) for (uint32_t r = 0; r < rows; r++) memcpy(out + r * row, px + r * pitch, row);
+    wgpuBufferUnmap(g->read_buf);
+    return px ? row * rows : 0;
+}
 uint64_t vp_texture_read(uint64_t h, uint64_t tex, uint32_t x, uint32_t y, uint32_t w, uint32_t ht, uint8_t *out, size_t cap) {
     Gpu *g = at(h);
     Texture *t = PTR(Texture, tex);
     if (!g || !t || g->enc || !w || !ht || x + w > t->w || y + ht > t->h) return 0;
-    uint64_t row = (uint64_t)w * texel_bytes(t->format), pitch = (row + 255) & ~255uLL, all = pitch * ht;
-    if (cap < row * ht) return 0;
-    if (g->read_cap < all) {
-        if (g->read_buf) wgpuBufferRelease(g->read_buf);
-        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-        bd.size = all;
-        bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
-        g->read_buf = wgpuDeviceCreateBuffer(g->device, &bd);
-        g->read_cap = g->read_buf ? all : 0;
-        if (!g->read_buf) return 0;
-    }
+    uint64_t row = (uint64_t)w * texel_bytes(t->format), pitch = (row + 255) & ~255uLL;
+    if (cap < row * ht || !read_room(g, pitch * ht)) return 0;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
     WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     from.texture = t->tex;
@@ -606,24 +719,16 @@ uint64_t vp_texture_read(uint64_t h, uint64_t tex, uint32_t x, uint32_t y, uint3
     to.layout.rowsPerImage = ht;
     WGPUExtent3D ext = { w, ht, 1 };
     wgpuCommandEncoderCopyTextureToBuffer(enc, &from, &to, &ext);
-    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
-    wgpuCommandEncoderRelease(enc);
-    if (!cb) return 0;
-    wgpuQueueSubmit(g->queue, 1, &cb);
-    wgpuCommandBufferRelease(cb);
-    atomic_int state = 0;
-    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
-    mi.mode = WGPUCallbackMode_AllowSpontaneous;
-    mi.callback = on_map;
-    mi.userdata1 = &state;
-    wgpuBufferMapAsync(g->read_buf, WGPUMapMode_Read, 0, all, mi);
-    // Waiting for the device runs the callback before it returns.
-    wgpuDevicePoll(g->device, true, NULL);
-    if (atomic_load(&state) != 1) return 0;
-    const uint8_t *px = wgpuBufferGetConstMappedRange(g->read_buf, 0, all);
-    if (px) for (uint32_t r = 0; r < ht; r++) memcpy(out + r * row, px + r * pitch, row);
-    wgpuBufferUnmap(g->read_buf);
-    return px ? row * ht : 0;
+    return fetch(g, enc, row, pitch, ht, out);
+}
+uint64_t vp_buffer_read(uint64_t h, uint64_t buf, uint64_t offset, uint8_t *out, size_t cap) {
+    Gpu *g = at(h);
+    Buffer *b = PTR(Buffer, buf);
+    uint64_t n = cap & ~(uint64_t)3;
+    if (!g || !b || g->enc || !n || (offset & 3) || offset + n > b->size || !read_room(g, n)) return 0;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, b->buf, offset, g->read_buf, 0, n);
+    return fetch(g, enc, n, n, 1, out);
 }
 
 #else
@@ -659,4 +764,15 @@ void     vp_draw(uint64_t g, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) {
 void     vp_draw_indexed(uint64_t g, uint64_t b, uint32_t f, uint32_t c, uint32_t i, uint32_t fi) { (void)g; (void)b; (void)f; (void)c; (void)i; (void)fi; }
 void     vp_copy_texture(uint64_t g, uint64_t a, uint64_t b) { (void)g; (void)a; (void)b; }
 uint64_t vp_texture_read(uint64_t g, uint64_t t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *o, size_t c) { (void)g; (void)t; (void)x; (void)y; (void)w; (void)h; (void)o; (void)c; return 0; }
+uint64_t vp_buffer_read(uint64_t g, uint64_t b, uint64_t o, uint8_t *p, size_t c) { (void)g; (void)b; (void)o; (void)p; (void)c; return 0; }
+uint64_t vp_texture_make(uint64_t g, uint32_t k, uint32_t w, uint32_t h, uint32_t d, uint32_t m, uint32_t f, uint32_t u) { (void)g; (void)k; (void)w; (void)h; (void)d; (void)m; (void)f; (void)u; return 0; }
+uint64_t vp_texture_view(uint64_t g, uint64_t t, uint32_t k, uint32_t m, uint32_t l) { (void)g; (void)t; (void)k; (void)m; (void)l; return 0; }
+uint32_t vp_texture_write_mip(uint64_t g, uint64_t t, uint32_t m, uint32_t l, const uint8_t *p, size_t n) { (void)g; (void)t; (void)m; (void)l; (void)p; (void)n; return 0; }
+uint64_t vp_shader_text(uint64_t g, const uint8_t *s, size_t n, const uint32_t *z, size_t c) { (void)g; (void)s; (void)n; (void)z; (void)c; return 0; }
+uint32_t vp_shader_language(void) { return 0; }
+uint64_t vp_compute_new(uint64_t g, uint64_t s, const uint8_t *e, size_t n, uint32_t b, uint32_t x, uint32_t y, uint32_t z) { (void)g; (void)s; (void)e; (void)n; (void)b; (void)x; (void)y; (void)z; return 0; }
+uint32_t vp_compute_begin(uint64_t g) { (void)g; return 0; }
+void     vp_compute_end(uint64_t g) { (void)g; }
+void     vp_dispatch(uint64_t g, uint32_t x, uint32_t y, uint32_t z) { (void)g; (void)x; (void)y; (void)z; }
+void     vp_set_sampler_kind(uint64_t g, uint32_t s, uint32_t k) { (void)g; (void)s; (void)k; }
 #endif

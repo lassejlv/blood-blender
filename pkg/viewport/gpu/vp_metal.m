@@ -9,12 +9,12 @@
 #include "../shaders/msl/shaders.h"
 
 static_assert(VP_SHADER_COUNT == sizeof(msl_shaders) / sizeof(msl_shaders[0]));
-static_assert(VP_SLOTS == 16);
+enum { SIZES = 16 }; // where the generated shaders expect the table of buffer sizes
 
 @interface VPShader : NSObject {
 @public
     id<MTLLibrary> library;
-    unsigned index;
+    unsigned count, sizes[VP_SLOTS];
 }
 @end
 @implementation VPShader
@@ -23,11 +23,14 @@ static_assert(VP_SLOTS == 16);
 @interface VPPipeline : NSObject {
 @public
     id<MTLRenderPipelineState> state;
+    id<MTLComputePipelineState> compute;
+    MTLSize group;
     id<MTLDepthStencilState> depth;
     MTLPrimitiveType primitive;
     MTLCullMode cull;
     float bias, slope;
-    uint32_t mask, shader;
+    uint32_t mask;
+    VPShader *shader;
 }
 @end
 @implementation VPPipeline
@@ -50,11 +53,12 @@ typedef struct { SlotKind kind; id resource; } Slot;
 @public
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLSamplerState> linear;
+    id<MTLSamplerState> linear, samplers[8];
     id<MTLCommandBuffer> uploads, frame;
     id<MTLBlitCommandEncoder> upload;
     NSMutableArray<id<MTLCommandBuffer>> *pending;
     id<MTLRenderCommandEncoder> pass;
+    id<MTLComputeCommandEncoder> compute;
     VPPipeline *pipeline;
     Slot slots[VP_SLOTS];
     uint32_t dirty;
@@ -150,6 +154,7 @@ void vp_gpu_wait(uint64_t h) {
 
 void vp_gpu_close(uint64_t h) {
     vp_pass_end(h);
+    vp_compute_end(h);
     vp_gpu_wait(h);
     drop(h);
 }
@@ -206,13 +211,18 @@ static MTLPixelFormat pixel_format(uint32_t format) {
         case VP_FMT_RG8:      return MTLPixelFormatRG8Unorm;
         case VP_FMT_R8:       return MTLPixelFormatR8Unorm;
         case VP_FMT_RGBA32F:  return MTLPixelFormatRGBA32Float;
+        case VP_FMT_R32F:     return MTLPixelFormatR32Float;
+        case VP_FMT_RGB10A2:  return MTLPixelFormatRGB10A2Unorm;
+        case VP_FMT_RG11B10F: return MTLPixelFormatRG11B10Float;
+        case VP_FMT_RGBA8_SRGB: return MTLPixelFormatRGBA8Unorm_sRGB;
+        case VP_FMT_RG32U:    return MTLPixelFormatRG32Uint;
         default:              return MTLPixelFormatInvalid;
     }
 }
 
 static size_t texel_bytes(MTLPixelFormat format) {
     switch (format) {
-        case MTLPixelFormatRGBA16Float: return 8;
+        case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Uint: return 8;
         case MTLPixelFormatRGBA32Float: return 16;
         case MTLPixelFormatR16Float: case MTLPixelFormatRG8Unorm: return 2;
         case MTLPixelFormatR8Unorm: return 1;
@@ -220,44 +230,75 @@ static size_t texel_bytes(MTLPixelFormat format) {
     }
 }
 
-uint64_t vp_texture_new(uint64_t h, uint32_t w, uint32_t ht, uint32_t layers, uint32_t format, uint32_t usage) {
-    if (!h || !w || !ht || !pixel_format(format)) return 0;
+static MTLTextureType texture_type(uint32_t kind) {
+    return kind == VP_KIND_ARRAY ? MTLTextureType2DArray : kind == VP_KIND_3D ? MTLTextureType3D
+        : kind == VP_KIND_CUBE ? MTLTextureTypeCube : MTLTextureType2D;
+}
+
+uint64_t vp_texture_make(uint64_t h, uint32_t kind, uint32_t w, uint32_t ht, uint32_t depth, uint32_t mips, uint32_t format, uint32_t usage) {
+    if (!h || !w || !ht || !depth || !mips || kind > VP_KIND_CUBE || !pixel_format(format)) return 0;
     @autoreleasepool {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixel_format(format)
-            width:w height:ht mipmapped:NO];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+        td.textureType = texture_type(kind);
+        td.pixelFormat = pixel_format(format);
+        td.width = w;
+        td.height = ht;
+        td.depth = kind == VP_KIND_3D ? depth : 1;
+        td.arrayLength = kind == VP_KIND_ARRAY ? depth : 1;
+        td.mipmapLevelCount = mips;
         td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageUnknown;
         if (usage & VP_TEX_TARGET) td.usage |= MTLTextureUsageRenderTarget;
         if (usage & VP_TEX_SAMPLED) td.usage |= MTLTextureUsageShaderRead;
+        if (usage & VP_TEX_STORAGE) td.usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         if (format == VP_FMT_RGBA8) td.usage |= MTLTextureUsagePixelFormatView;
-        if (layers) {
-            td.textureType = MTLTextureType2DArray;
-            td.arrayLength = layers;
-        }
         VPTexture *t = [VPTexture new];
         t->texture = [at(h)->device newTextureWithDescriptor:td];
         return t->texture ? keep(t) : 0;
     }
 }
 
-uint32_t vp_texture_write(uint64_t h, uint64_t tex, uint32_t layer, const uint8_t *bytes, size_t len) {
+uint64_t vp_texture_new(uint64_t h, uint32_t w, uint32_t ht, uint32_t layers, uint32_t format, uint32_t usage) {
+    return vp_texture_make(h, layers ? VP_KIND_ARRAY : VP_KIND_2D, w, ht, layers ? layers : 1, 1, format, usage);
+}
+
+uint64_t vp_texture_view(uint64_t h, uint64_t tex, uint32_t kind, uint32_t mip, uint32_t layer) {
+    if (!h || !tex || kind > VP_KIND_CUBE) return 0;
+    @autoreleasepool {
+        id<MTLTexture> of = OBJ(VPTexture *, tex)->texture;
+        NSUInteger slices = kind == VP_KIND_ARRAY ? of.arrayLength : kind == VP_KIND_CUBE ? 6 : 1;
+        VPTexture *t = [VPTexture new];
+        t->texture = [of newTextureViewWithPixelFormat:of.pixelFormat textureType:texture_type(kind)
+            levels:NSMakeRange(mip, 1) slices:NSMakeRange(kind == VP_KIND_2D ? layer : 0, slices)];
+        return t->texture ? keep(t) : 0;
+    }
+}
+
+uint32_t vp_texture_write_mip(uint64_t h, uint64_t tex, uint32_t mip, uint32_t layer, const uint8_t *bytes, size_t len) {
     if (!h || !tex) return 0;
     @autoreleasepool {
         VPGpu *g = at(h);
         VPTexture *t = OBJ(VPTexture *, tex);
         id<MTLTexture> dst = t->texture;
-        size_t row = dst.width * texel_bytes(dst.pixelFormat), pitch = (row + 255) & ~255ull;
-        if (layer >= dst.arrayLength || len < row * dst.height) return 0;
-        id<MTLBuffer> src = [g->device newBufferWithLength:pitch * dst.height options:MTLResourceStorageModeShared];
+        if (mip >= dst.mipmapLevelCount) return 0;
+        bool solid = dst.textureType == MTLTextureType3D;
+        size_t w = MAX(dst.width >> mip, 1), ht = MAX(dst.height >> mip, 1);
+        size_t row = w * texel_bytes(dst.pixelFormat), pitch = (row + 255) & ~255ull;
+        size_t layers = solid ? dst.depth : dst.textureType == MTLTextureTypeCube ? 6 : dst.arrayLength;
+        if (layer >= layers || len < row * ht) return 0;
+        id<MTLBuffer> src = [g->device newBufferWithLength:pitch * ht options:MTLResourceStorageModeShared];
         if (!src || !upload(g)) return 0;
-        for (size_t y = 0; y < dst.height; y++)
-            memcpy((uint8_t *)src.contents + y * pitch, bytes + y * row, row);
-        [g->upload copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * dst.height
-            sourceSize:MTLSizeMake(dst.width, dst.height, 1) toTexture:dst destinationSlice:layer
-            destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        for (size_t y = 0; y < ht; y++) memcpy((uint8_t *)src.contents + y * pitch, bytes + y * row, row);
+        [g->upload copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * ht
+            sourceSize:MTLSizeMake(w, ht, 1) toTexture:dst destinationSlice:solid ? 0 : layer
+            destinationLevel:mip destinationOrigin:MTLOriginMake(0, 0, solid ? layer : 0)];
         t->writer = g->uploads;
         return 1;
     }
+}
+
+uint32_t vp_texture_write(uint64_t h, uint64_t tex, uint32_t layer, const uint8_t *bytes, size_t len) {
+    return vp_texture_write_mip(h, tex, 0, layer, bytes, len);
 }
 
 void vp_texture_free(uint64_t h, uint64_t tex) { if (h) drop(tex); }
@@ -283,21 +324,37 @@ uint64_t vp_data(uint32_t index, uint8_t *out, size_t cap) {
     return n;
 }
 
+static uint64_t compile(VPGpu *g, NSString *source, const uint32_t *sizes, size_t count) {
+    if (!source || count > VP_SLOTS) return 0;
+    VPShader *s = [VPShader new];
+    s->count = (unsigned)count;
+    for (size_t i = 0; i < count; i++) {
+        if (sizes[i] >= VP_SLOTS) return 0;
+        s->sizes[i] = sizes[i];
+    }
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion2_3;
+    NSError *error = nil;
+    s->library = [g->device newLibraryWithSource:source options:options error:&error];
+    if (!s->library) { note(g, error.localizedDescription ?: @"Metal shader compilation failed"); return 0; }
+    return keep(s);
+}
+
 uint64_t vp_shader_new(uint64_t h, uint32_t index) {
     if (!h || index >= VP_SHADER_COUNT) return 0;
     @autoreleasepool {
-        VPGpu *g = at(h);
-        VPShader *s = [VPShader new];
-        s->index = index;
-        MTLCompileOptions *options = [MTLCompileOptions new];
-        options.languageVersion = MTLLanguageVersion2_3;
-        NSError *error = nil;
-        NSString *source = [NSString stringWithUTF8String:msl_shaders[index].source];
-        s->library = [g->device newLibraryWithSource:source options:options error:&error];
-        if (!s->library) { note(g, error.localizedDescription ?: @"Metal shader compilation failed"); return 0; }
-        return keep(s);
+        return compile(at(h), [NSString stringWithUTF8String:msl_shaders[index].source], msl_shaders[index].slots, msl_shaders[index].count);
     }
 }
+
+uint64_t vp_shader_text(uint64_t h, const uint8_t *source, size_t len, const uint32_t *sizes, size_t size_count) {
+    if (!h) return 0;
+    @autoreleasepool {
+        return compile(at(h), [[NSString alloc] initWithBytes:source length:len encoding:NSUTF8StringEncoding], sizes, size_count);
+    }
+}
+
+uint32_t vp_shader_language(void) { return 1; }
 
 void vp_shader_free(uint64_t h, uint64_t shader) { if (h) drop(shader); }
 
@@ -342,7 +399,7 @@ uint64_t vp_pipeline_new(uint64_t h, uint64_t shader, const uint8_t *vs, size_t 
         VPGpu *g = at(h);
         VPShader *s = OBJ(VPShader *, shader);
         VPPipeline *p = [VPPipeline new];
-        p->shader = s->index;
+        p->shader = s;
         p->mask = d[7];
         p->primitive = d[0] == VP_TOPO_LINES ? MTLPrimitiveTypeLine : d[0] == VP_TOPO_POINTS ? MTLPrimitiveTypePoint : MTLPrimitiveTypeTriangle;
         p->cull = d[1] == 1 ? MTLCullModeBack : d[1] == 2 ? MTLCullModeFront : MTLCullModeNone;
@@ -371,6 +428,23 @@ uint64_t vp_pipeline_new(uint64_t h, uint64_t shader, const uint8_t *vs, size_t 
     }
 }
 
+uint64_t vp_compute_new(uint64_t h, uint64_t shader, const uint8_t *entry, size_t entry_len, uint32_t binds, uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (!h || !shader) return 0;
+    @autoreleasepool {
+        VPGpu *g = at(h);
+        VPPipeline *p = [VPPipeline new];
+        p->shader = OBJ(VPShader *, shader);
+        p->mask = binds;
+        p->group = MTLSizeMake(gx, gy, gz);
+        id<MTLFunction> f = [p->shader->library newFunctionWithName:name(entry, entry_len)];
+        if (!f) { note(g, @"Metal compute entry point not found"); return 0; }
+        NSError *error = nil;
+        p->compute = [g->device newComputePipelineStateWithFunction:f error:&error];
+        if (!p->compute) { note(g, error.localizedDescription ?: @"Metal compute pipeline creation failed"); return 0; }
+        return keep(p);
+    }
+}
+
 void vp_pipeline_free(uint64_t h, uint64_t pipeline) { if (h) drop(pipeline); }
 
 uint32_t vp_frame_begin(uint64_t h) {
@@ -389,7 +463,7 @@ uint32_t vp_frame_submit(uint64_t h) {
     if (!h) return 0;
     @autoreleasepool {
         VPGpu *g = at(h);
-        if (!g->frame || g->pass) return 0;
+        if (!g->frame || g->pass || g->compute) return 0;
         flush(g);
         submit(g, g->frame);
         g->frame = nil;
@@ -409,7 +483,7 @@ uint32_t vp_pass_begin(uint64_t h, const uint64_t *colors, size_t n, uint64_t de
     if (!h || n > VP_COLORS || clear_len < 4 * n) return 0;
     @autoreleasepool {
         VPGpu *g = at(h);
-        if (!g->frame || g->pass) return 0;
+        if (!g->frame || g->pass || g->compute) return 0;
         MTLRenderPassDescriptor *rd = [MTLRenderPassDescriptor renderPassDescriptor];
         for (size_t i = 0; i < n; i++) {
             if (!colors[i]) continue;
@@ -437,6 +511,26 @@ void vp_pass_end(uint64_t h) {
     g->pipeline = nil;
 }
 
+uint32_t vp_compute_begin(uint64_t h) {
+    if (!h) return 0;
+    @autoreleasepool {
+        VPGpu *g = at(h);
+        if (!g->frame || g->pass || g->compute) return 0;
+        g->compute = [g->frame computeCommandEncoder];
+        g->pipeline = nil;
+        g->dirty = UINT32_MAX;
+        return g->compute != nil;
+    }
+}
+
+void vp_compute_end(uint64_t h) {
+    if (!h) return;
+    VPGpu *g = at(h);
+    [g->compute endEncoding];
+    g->compute = nil;
+    g->pipeline = nil;
+}
+
 void vp_scissor(uint64_t h, uint32_t x, uint32_t y, uint32_t w, uint32_t ht) {
     if (h) [at(h)->pass setScissorRect:(MTLScissorRect){x, y, w, ht}];
 }
@@ -445,9 +539,10 @@ void vp_set_pipeline(uint64_t h, uint64_t pipeline) {
     if (!h || !pipeline) return;
     VPGpu *g = at(h);
     VPPipeline *p = OBJ(VPPipeline *, pipeline);
-    if (!g->pass || g->pipeline == p) return;
+    if (g->pipeline == p || !(g->pass ? (id)p->state : g->compute ? (id)p->compute : nil)) return;
     g->pipeline = p;
     g->dirty |= p->mask;
+    if (g->compute) { [g->compute setComputePipelineState:p->compute]; return; }
     [g->pass setRenderPipelineState:p->state];
     [g->pass setCullMode:p->cull];
     if (p->depth) [g->pass setDepthStencilState:p->depth];
@@ -474,6 +569,20 @@ void vp_set_sampler(uint64_t h, uint32_t slot) {
     if (h) set_slot(h, slot, SAMPLER, at(h)->linear);
 }
 
+void vp_set_sampler_kind(uint64_t h, uint32_t slot, uint32_t kind) {
+    if (!h || kind > 7) return;
+    VPGpu *g = at(h);
+    if (!g->samplers[kind]) {
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = kind & VP_SMP_NEAREST ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
+        sd.mipFilter = MTLSamplerMipFilterLinear;
+        sd.sAddressMode = sd.tAddressMode = sd.rAddressMode = kind & VP_SMP_REPEAT ? MTLSamplerAddressModeRepeat
+            : kind & VP_SMP_MIRROR ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeClampToEdge;
+        g->samplers[kind] = [g->device newSamplerStateWithDescriptor:sd];
+    }
+    set_slot(h, slot, SAMPLER, g->samplers[kind]);
+}
+
 void vp_set_bytes(uint64_t h, uint32_t slot, const uint8_t *bytes, size_t len) {
     if (!h || slot >= VP_SLOTS || !len) return;
     @autoreleasepool {
@@ -489,6 +598,7 @@ void vp_set_bytes(uint64_t h, uint32_t slot, const uint8_t *bytes, size_t len) {
 }
 
 static void bind_bytes(VPGpu *g, unsigned i, const void *bytes, size_t len) {
+    if (g->compute) { [g->compute setBytes:bytes length:len atIndex:i]; return; }
     [g->pass setVertexBytes:bytes length:len atIndex:i];
     [g->pass setFragmentBytes:bytes length:len atIndex:i];
 }
@@ -504,14 +614,17 @@ static bool bind_slots(VPGpu *g) {
         if (!resource) { note(g, @"Metal pipeline binding is empty"); return false; }
         switch (slot->kind) {
             case BUFFER:
+                if (g->compute) { [g->compute setBuffer:resource offset:0 atIndex:i]; break; }
                 [g->pass setVertexBuffer:resource offset:0 atIndex:i];
                 [g->pass setFragmentBuffer:resource offset:0 atIndex:i];
                 break;
             case TEXTURE:
+                if (g->compute) { [g->compute setTexture:resource atIndex:i]; break; }
                 [g->pass setVertexTexture:resource atIndex:i];
                 [g->pass setFragmentTexture:resource atIndex:i];
                 break;
             case SAMPLER:
+                if (g->compute) { [g->compute setSamplerState:resource atIndex:i]; break; }
                 [g->pass setVertexSamplerState:resource atIndex:i];
                 [g->pass setFragmentSamplerState:resource atIndex:i];
                 break;
@@ -524,15 +637,15 @@ static bool bind_slots(VPGpu *g) {
         }
     }
     // Naga's runtime array lengths follow declaration order, not binding order.
-    unsigned shader = g->pipeline->shader;
-    unsigned count = msl_shaders[shader].count;
+    VPShader *shader = g->pipeline->shader;
+    unsigned count = shader->count;
     if (count) {
         uint32_t sizes[VP_SLOTS] = {0};
         for (unsigned i = 0; i < count; i++) {
-            Slot *slot = &g->slots[msl_shaders[shader].slots[i]];
+            Slot *slot = &g->slots[shader->sizes[i]];
             if (slot->kind == BUFFER) sizes[i] = (uint32_t)[(id<MTLBuffer>)slot->resource length];
         }
-        bind_bytes(g, VP_SLOTS, sizes, sizeof(uint32_t) * count);
+        bind_bytes(g, SIZES, sizes, sizeof(uint32_t) * count);
     }
     g->dirty &= ~dirty;
     return true;
@@ -553,6 +666,13 @@ void vp_draw_indexed(uint64_t h, uint64_t index_buf, uint32_t first, uint32_t co
     [g->pass drawIndexedPrimitives:g->pipeline->primitive indexCount:count indexType:MTLIndexTypeUInt32
         indexBuffer:OBJ(id<MTLBuffer>, index_buf) indexBufferOffset:(size_t)first * 4
         instanceCount:instances baseVertex:0 baseInstance:first_instance];
+}
+
+void vp_dispatch(uint64_t h, uint32_t x, uint32_t y, uint32_t z) {
+    if (!h || !x || !y || !z) return;
+    VPGpu *g = at(h);
+    if (!g->compute || !bind_slots(g)) return;
+    [g->compute dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:g->pipeline->group];
 }
 
 void vp_copy_texture(uint64_t h, uint64_t from, uint64_t to) {
@@ -594,5 +714,27 @@ uint64_t vp_texture_read(uint64_t h, uint64_t tex, uint32_t x, uint32_t y, uint3
         if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
         for (size_t i = 0; i < ht; i++) memcpy(out + i * row, (uint8_t *)dst.contents + i * pitch, row);
         return row * ht;
+    }
+}
+
+uint64_t vp_buffer_read(uint64_t h, uint64_t buf, uint64_t offset, uint8_t *out, size_t cap) {
+    id<MTLBuffer> src = OBJ(id<MTLBuffer>, buf);
+    size_t n = cap & ~(size_t)3;
+    if (!h || !src || !n || (offset & 3) || offset + n > src.length || at(h)->frame) return 0;
+    @autoreleasepool {
+        VPGpu *g = at(h);
+        id<MTLBuffer> dst = [g->device newBufferWithLength:n options:MTLResourceStorageModeShared];
+        if (!dst) return 0;
+        flush(g);
+        id<MTLCommandBuffer> cmd = [g->queue commandBuffer];
+        id<MTLBlitCommandEncoder> enc = [cmd blitCommandEncoder];
+        if (!enc) return 0;
+        [enc copyFromBuffer:src sourceOffset:offset toBuffer:dst destinationOffset:0 size:n];
+        [enc endEncoding];
+        submit(g, cmd);
+        vp_gpu_wait(h);
+        if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
+        memcpy(out, dst.contents, n);
+        return n;
     }
 }
