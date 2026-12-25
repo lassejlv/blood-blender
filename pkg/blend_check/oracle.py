@@ -13,7 +13,7 @@ is there in the end. Scenes are built and written down by the checks of `pkg/obj
     around     {"find/a.png": 3}     files to put in $TMP, with their sizes
     paths      true to write down every path to another file too, what is packed, what is in $TMP, and what an operator of `file` reported
 
-The step `copy` puts one file in the place of another. In a property `$TMP` is an empty folder, `$LIBRARY` the file and `$LIBRARY_DIR` the folder it is in. In a check of undo every operator is a step.
+The step `copy` puts one file in the place of another, `remove` deletes one. In a property `$TMP` is an empty folder, `$LIBRARY` the file and `$LIBRARY_DIR` the folder it is in. In a check of undo every operator is a step.
 """
 import collections
 import importlib.util
@@ -84,6 +84,9 @@ def session(case, w):
         if name == "copy":
             shutil.copy(filled(props["from"]), filled(props["to"]))
             return
+        if name == "remove":
+            os.remove(filled(props["path"]))
+            return
         with drivers.window_override(case.get("editor", "VIEW_3D")):
             result = scenes.run(name, filled(props))
         if "FINISHED" not in result:
@@ -120,10 +123,11 @@ def session(case, w):
         if case.get("paths"):
             if case["feature"].startswith("op.file."):
                 out["reports"] = plain(reports)
-            out["packed"] = items.text(sorted("%s %s: %d in %s" % (x.id_type, x.name, x.packed_file.size, x.filepath) for x in (*bpy.data.images, *bpy.data.fonts, *bpy.data.sounds) if x.packed_file))
+            out["packed"] = items.text(sorted("%s %s: %d in %s" % (x.id_type, x.name, x.packed_file.size, x.filepath) for x in (*bpy.data.images, *bpy.data.fonts, *bpy.data.sounds, *bpy.data.libraries) if x.packed_file))
             out["disk"] = items.text(sorted("%s %d" % (os.path.relpath(os.path.join(at, n), tmp), os.path.getsize(os.path.join(at, n))) for at, _, names in os.walk(tmp) for n in names if ".blend" not in n))
             out["autopack"] = items.text([str(bpy.data.use_autopack).lower()])
-            out["paths"] = plain(bpy.utils.blend_paths(absolute=False, packed=True, local=False))
+            # Blender links its brushes from the assets that come with it.
+            out["paths"] = plain(x for x in bpy.utils.blend_paths(absolute=False, packed=True, local=False) if "/datafiles/assets/" not in x)
         return {"out": out, "changed": out != before}
     finally:
         bpy.context.preferences.edit.use_global_undo = False

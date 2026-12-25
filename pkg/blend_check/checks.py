@@ -20,6 +20,9 @@ OUTSIDE = {"wood.png": 3, "beep.wav": 4, "letters.woff2": 5}
 THERE = {"textures/inside.png": 3, "deep/inside.wav": 4}
 SAVED = [["wm.save_as_mainfile", {"filepath": "$TMP/b.blend"}], ["wm.read_homefile", {"use_factory_startup": True}], ["wm.open_mainfile", {"filepath": "$TMP/b.blend"}]]
 
+OWN = {**FILE, "copies": ["lib.blend"], "paths": True, "before": [["wm.save_as_mainfile", {"filepath": "$TMP/a.blend"}], *(["wm.link", {"directory": "$TMP/lib.blend/%s/" % kind, "filename": name}] for kind, name in (("Object", "Follower"), ("Collection", "Deep")))]}
+ALONE = [SAVED[0], ["remove", {"path": "$TMP/lib.blend"}], *SAVED[1:]]
+
 
 def open_file(name="a.blend"):
     return ["wm.open_mainfile", {"filepath": "$TMP/" + name}]
@@ -62,6 +65,8 @@ checks = {
     + [{**PACKS, "around": THERE, "props": {"method": "REMOVE"}}],
     "op.file.unpack_item": [{**PACKS, "props": {"id_name": "Inside", "id_type": t, "method": m}} for t in (19785, 20307) for m in ("USE_LOCAL", "WRITE_ORIGINAL")],
     "op.file.autopack_toggle": [{**PACKS, "around": OUTSIDE, "after": after} for after in ([], SAVED, [["file.autopack_toggle", {}], *SAVED])],
+    "op.file.pack_libraries": [{**OWN, "after": after} for after in ([], ALONE)],
+    "op.file.unpack_libraries": [{**OWN, "before": OWN["before"] + [["file.pack_libraries", {}], ["remove", {"path": "$TMP/lib.blend"}]], "after": after} for after in ([], SAVED)] + [OWN],
     "op.wm.read_homefile": [{**YARD, **SHED, "props": p} for p in ({"use_factory_startup": True}, {"use_factory_startup": True, "use_empty": True})],
 }
 out = {"port": {"entry": "blend_check.main"}, "checks": [
