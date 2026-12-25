@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/{paint_image_proj,paint_image,paint_image_ops_paint}.cc:
+// a stroke on the images of a mesh, dab by dab.
+namespace paint
+
+/// A stroke in progress (ProjStrokeHandle).
+pub struct Painter {
+    settings: Settings,
+    curves: sculpt.stroke.Curves,
+    rules: Rules,
+    mode: StrokeMode,
+    skin: Skin,
+    canvases: Vec<Canvas>,
+    clones: Vec<Canvas> = [],
+    /// None or one.
+    stencil: Vec<Canvas> = [],
+    cavity: Vec<pixels.curve.Mapping> = [],
+    texture: Option<Stamp> = .None,
+    mask_texture: Option<Stamp> = .None,
+    /// One for each side of the symmetry.
+    eyes: Vec<Eye>,
+    previous: math.Vec2 = math.Vec2.ZERO,
+    begun: Option<math.Vec2> = .None,
+}
+
+/// What a dab does with each pixel.
+@derive(Copy)
+struct Stroke {
+    tool: Tool, blend: Blend, radius: f32, alpha: f32, color: [f32; 3], value: f32,
+    accumulate: bool, lock_alpha: bool, sharpen: bool, dab: Dab,
+    last: math.Vec2, at: math.Vec2,
+}
+
+/// paint_new_blur_kernel for projection: the four neighbours.
+priv fn kernel(mode: BlurMode) -> [f32; 4] {
+    if mode == .Box { return [1.0; 4] }
+    let dev: f32 = 0.5 / 3.0
+    dev = -dev * dev * 2.0
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let (a, b) = (0.5 - (i % 2).to_f32(), 0.5 - (i / 2).to_f32())
+        out[i] = ((a * a + b * b) / dev).to_f64().exp().to_f32()
+    }
+    out
+}
+
+/// One dab of the brush, already spaced: `radius` in pixels of the screen.
+pub fn Painter.dab(mut p: Painter, at: math.Vec2, radius: f32, pressure: f32, overlap: f32, erase: bool) {
+    if p.begun is .None { p.begun = .Some(at); p.previous = at }
+    if p.settings.tool == .Fill { p.previous = at; return }
+    let b = p.settings.brush
+    let alpha = b.strength * (if p.settings.use_accumulate { overlap } else { 1.0 })
+    if b.pressure_strength { alpha = b.strength * sculpt.stroke.pressure(p.curves.strength, pressure) * (if p.settings.use_accumulate { overlap } else { 1.0 }) }
+    p.apply(p.previous, at, radius, geom.fmax(0.0, alpha), erase)
+    p.previous = at
+}
+
+/// The end of the stroke, where Fill does its work.
+pub fn Painter.end(mut p: Painter, erase: bool) {
+    if p.settings.tool != .Fill { return }
+    let .Some(from) = p.begun else { return }
+    p.apply(from, p.previous, 0.5 * p.settings.brush.size.to_f32(), p.settings.brush.strength, erase)
+}
+
+/// Hands the pixels that changed to the document. Answers whether there were any.
+pub fn Painter.sync(mut p: Painter, mut d: core.Doc) -> bool {
+    let any = false
+    for i in 0..p.canvases.len() { if p.canvases[i].sync(mut d) { any = true } }
+    any
+}
+
+priv fn Painter.apply(mut p: Painter, last: math.Vec2, at: math.Vec2, radius: f32, alpha: f32, erase: bool) {
+    let invert = p.mode == .Invert
+    let s: view Settings = p.settings
+    let rgb = if invert { s.secondary_color } else { s.brush.color }
+    let color = [rgb.x, rgb.y, rgb.z]
+    let value = if invert != s.invert_stencil { 1.0 - s.weight } else { s.weight }
+    let k = Stroke {
+        tool: p.rules.tool, blend: if erase { .EraseAlpha } else { s.blend }, radius, alpha, color, value, accumulate: s.use_accumulate,
+        lock_alpha: !s.use_alpha && !(s.blend is .EraseAlpha | .AddAlpha), sharpen: invert != s.use_sharpen,
+        dab: Dab { mouse: at, radius, start_radius: 0.5 * s.brush.size.to_f32() }, last, at,
+    }
+    for i in 0..p.canvases.len() {
+        for j in 0..3 { p.canvases[i].color[j] = if p.canvases[i].srgb && !p.canvases[i].is_float { linear_to_srgb(color[j]) } else { color[j] } }
+    }
+    for i in 0..p.eyes.len() {
+        let r = if p.rules.whole { [0i32, 0, p.eyes[i].bx, p.eyes[i].by] }
+            else { p.eyes[i].span(math.Vec2 { x: at.x - radius, y: at.y - radius }, math.Vec2 { x: at.x + radius, y: at.y + radius }) }
+        let buckets: Vec<u64> = []
+        let reach = 2.0 * radius
+        for y in r[1]..r[3] {
+            for x in r[0]..r[2] {
+                if !p.rules.whole && !near_circle(at, (reach.to_i32() * reach.to_i32()).to_f32(), p.eyes[i].bucket(x, y)) { continue }
+                let bucket = (x + y * p.eyes[i].bx).to_u64()
+                if !p.eyes[i].ready[bucket] {
+                    let look = Looks { canvases: p.canvases, clones: p.clones, stencil: p.stencil, cavity: p.cavity }
+                    fill_bucket(mut p.eyes[i], mut p.skin, p.rules, look, bucket)
+                }
+                buckets.push(bucket)
+            }
+        }
+        if p.rules.whole { p.fill(i, buckets, k) } else { p.brush(i, buckets, k) }
+    }
+}
+
+/// How strong the brush is at a pixel, or nothing when the stroke was already as strong there.
+priv fn Painter.mask(mut p: Painter, x: Pixel, k: Stroke, falloff: f32, mut tint: [f32; 4]) -> Option<f32> {
+    let own = x.mask.to_f32() * (1.0 / 65535.0)
+    if p.mask_texture is .Some(t) { own *= t.strength(x.co, x.world, k.dab) }
+    if p.texture is .Some(t) && k.tool == .Draw { tint = t.sample(x.co, x.world, k.dab); own *= tint[3] }
+    if !p.rules.masking { return .Some(k.alpha * own * falloff) }
+    let c = x.canvas.to_u64()
+    if p.canvases[c].accum.is_empty() { p.canvases[c].accum = Vec.filled(p.canvases[c].w * p.canvases[c].h, 0) }
+    let i = x.y.to_u64() * p.canvases[c].w + x.x.to_u64()
+    let had = p.canvases[c].accum[i]
+    let most = k.alpha * own * falloff * 65535.0
+    // This adds up, but slower and slower towards the strength of the brush, so that a stroke
+    // that crosses itself stays smooth.
+    let mask = if k.accumulate { had.to_f32() + most } else { had.to_f32() + (most - had.to_f32() * falloff) }
+    mask = geom.fmin(mask, 65535.0)
+    let now = pixels.interp.c_int(mask).to_u16()
+    if now <= had { return .None }
+    p.canvases[c].accum[i] = now
+    .Some(now.to_f32() * (1.0 / 65535.0))
+}
+
+/// do_projectpaint_thread for a brush.
+priv fn Painter.brush(mut p: Painter, eye: u64, buckets: [u64], k: Stroke) {
+    let late: Vec<(u32, u64, [f32; 4])> = []
+    let blur = kernel(p.settings.blur_mode)
+    let limit = k.radius * k.radius
+    let shift = geom.sub2(k.at, k.last)
+    for b in buckets {
+        let n = p.eyes[eye].pixels[b].len()
+        for j in 0..n {
+            let x = p.eyes[eye].pixels[b][n - 1 - j]
+            let d = geom.dist_sq2(x.co, k.at)
+            if !(d <= limit) { continue }
+            let fall = falloff(p.settings, p.curves, d.sqrt(), k.radius)
+            if !(fall > 0.0) { continue }
+            let tint: [f32; 4] = [1.0; 4]
+            let .Some(mask) = p.mask(x, k, fall, mut tint) else { continue }
+            if !(mask > 0.0) { continue }
+            let c = x.canvas.to_u64()
+            let i = (x.y.to_u64() * p.canvases[c].w + x.x.to_u64()) * 4
+            match k.tool {
+                .Smear => {
+                    let from = geom.sub2(x.co, shift)
+                    if p.canvases[c].is_float {
+                        let .Some(v) = p.eyes[eye].color_at(p.skin, p.canvases, from) else { continue }
+                        late.push((x.canvas, i, interpolate_float(float4(p.canvases[c].floats, i), v, mask)))
+                    } else {
+                        let .Some(v) = p.eyes[eye].bytes_at(p.skin, p.canvases, from) else { continue }
+                        let now = byte4(p.canvases[c].bytes, i)
+                        late.push((x.canvas, i, from_bytes(interpolate_byte(now, now, v, mask))))
+                    }
+                },
+                .Soften => if p.soften(eye, x, i, k, mask, blur) is .Some(v) { late.push((x.canvas, i, v)) },
+                _ => p.lay(x, i, k, mask, tint),
+            }
+        }
+    }
+    // What reads its neighbours is written only when all have been read.
+    for m in 0..late.len() {
+        let (c, i, v) = late[late.len() - 1 - m]
+        p.write(c.to_u64(), i, v, k.lock_alpha)
+    }
+}
+
+/// Puts a pixel down, and with `lock` leaves its alpha as it was.
+priv fn Painter.write(mut p: Painter, c: u64, i: u64, v: [f32; 4], lock: bool) {
+    let w = p.canvases[c].w
+    p.canvases[c].mark(i / 4 % w, i / 4 / w)
+    if p.canvases[c].is_float {
+        let out = v
+        if lock {
+            out = straighten(v)
+            let a = p.canvases[c].old_floats[i + 3]
+            out = [out[0] * a, out[1] * a, out[2] * a, a]
+        }
+        p.canvases[c].put_floats(i, out)
+        return
+    }
+    let out = as_bytes(v)
+    if lock { out[3] = p.canvases[c].old_bytes[i + 3] }
+    p.canvases[c].put_bytes(i, out)
+}
+
+/// do_projectpaint_soften: the mean of the neighbours on the screen, or what stands out from it.
+priv fn Painter.soften(p: Painter, eye: u64, x: Pixel, i: u64, k: Stroke, mask: f32, blur: [f32; 4]) -> Option<[f32; 4]> {
+    let sum: [f32; 4] = [0.0; 4]
+    let total: f32 = 0.0
+    for n in 0..4 {
+        let at = math.Vec2 { x: 2.0 * (n % 2).to_f32() - 1.0 + x.co.x, y: 2.0 * (n / 2).to_f32() - 1.0 + x.co.y }
+        let .Some(v) = p.eyes[eye].color_at(p.skin, p.canvases, at) else { continue }
+        for j in 0..4 { sum[j] += v[j] * blur[n] }
+        total += blur[n]
+    }
+    if total == 0.0 { return .None }
+    for j in 0..4 { sum[j] *= 1.0 / total }
+    let c: view Canvas = p.canvases[x.canvas.to_u64()]
+    if !k.sharpen {
+        if c.is_float { return .Some(interpolate_float(float4(c.floats, i), sum, mask)) }
+        let soft = straight_bytes(sum)
+        return .Some(from_bytes(interpolate_byte(soft, byte4(c.bytes, i), soft, mask)))
+    }
+    let now = if c.is_float { float4(c.floats, i) } else { premultiply(byte4(c.bytes, i)) }
+    let edge = luminance([now[0] - sum[0], now[1] - sum[1], now[2] - sum[2], 0.0])
+    if !(geom.fabs(edge) > p.settings.sharp_threshold) { return .None }
+    let alpha = now[3]
+    let out = blend_float(now, [now[0], now[1], now[2], mask], [edge, edge, edge, mask], .Add)
+    out[3] = alpha
+    .Some(if c.is_float { out } else { from_bytes(straight_bytes(out)) })
+}
+
+/// do_projectpaint_draw, _mask and _clone
+priv fn Painter.lay(mut p: Painter, x: Pixel, i: u64, k: Stroke, mask: f32, tint: [f32; 4]) {
+    let c = x.canvas.to_u64()
+    let painted = p.texture is .Some(_) && k.tool == .Draw
+    if p.canvases[c].is_float {
+        let now = float4(p.canvases[c].floats, i)
+        let below = if p.rules.masking { float4(p.canvases[c].old_floats, i) } else { now }
+        let v = match k.tool {
+            .Clone => { if x.color[3] == 0.0 { return }; [x.color[0] * mask, x.color[1] * mask, x.color[2] * mask, x.color[3] * mask] },
+            .Mask => [k.value, k.value, k.value, mask],
+            _ => {
+                let rgb = k.color
+                if painted { for j in 0..3 { rgb[j] *= tint[j] } }
+                [rgb[0] * mask, rgb[1] * mask, rgb[2] * mask, mask]
+            },
+        }
+        p.write(c, i, blend_float(now, below, v, k.blend), k.lock_alpha)
+        return
+    }
+    let now = byte4(p.canvases[c].bytes, i)
+    let below = if p.rules.masking { byte4(p.canvases[c].old_bytes, i) } else { now }
+    let v: [u8; 4] = match k.tool {
+        .Clone => { if x.color[3] == 0.0 { return }; let u = as_bytes(x.color); u[3] = (x.color[3] * mask).to_i32().to_u8(); u },
+        .Mask => { let u = (k.value * 255.0).to_i32().to_u8(); [u, u, u, unit_to_byte(mask)] },
+        _ => {
+            let rgb = p.canvases[c].color
+            if painted { for j in 0..3 { rgb[j] = tint[j] * k.color[j]; if p.canvases[c].srgb { rgb[j] = linear_to_srgb(rgb[j]) } } }
+            let amount = p.settings.dither
+            let u = if amount > 0.0 { dither(rgb, amount, x.x, x.y) } else { [unit_to_byte(rgb[0]), unit_to_byte(rgb[1]), unit_to_byte(rgb[2])] }
+            [u[0], u[1], u[2], unit_to_byte(mask)]
+        },
+    }
+    p.write(c, i, from_bytes(blend_byte(now, below, v, k.blend)), k.lock_alpha)
+}
+
+/// do_projectpaint_thread for Fill: every pixel that can be painted, in one color or a gradient.
+priv fn Painter.fill(mut p: Painter, eye: u64, buckets: [u64], k: Stroke) {
+    let gradient = band(p.settings)
+    let along = geom.sub2(k.at, k.last)
+    let length_sq = geom.len_sq2(along)
+    for b in buckets {
+        let n = p.eyes[eye].pixels[b].len()
+        for j in 0..n {
+            let x = p.eyes[eye].pixels[b][n - 1 - j]
+            let c = x.canvas.to_u64()
+            let i = (x.y.to_u64() * p.canvases[c].w + x.x.to_u64()) * 4
+            let share = x.mask.to_f32() * (1.0 / 65535.0)
+            let paint: [f32; 4] = [k.color[0], k.color[1], k.color[2], share * k.alpha]
+            if p.settings.use_gradient {
+                let d = geom.sub2(x.co, k.last)
+                let f = if p.settings.gradient_fill_mode == .Linear { geom.dot2(d, along) * (1.0 / length_sq) } else { geom.len2(d) / length_sq.sqrt() }
+                paint = std.simd.f32x4.to_array(gradient.at(f))
+                paint[3] *= share * k.alpha
+            }
+            if p.canvases[c].is_float {
+                if p.settings.use_gradient { for m in 0..3 { paint[m] *= paint[3] } }
+                let v = blend_float(float4(p.canvases[c].floats, i), float4(p.canvases[c].old_floats, i), paint, k.blend)
+                p.write(c, i, v, k.lock_alpha)
+                continue
+            }
+            let rgb = p.canvases[c].color
+            let alpha = (share * 255.0 * k.alpha).to_i32().to_u8()
+            if p.settings.use_gradient {
+                for m in 0..3 { rgb[m] = if p.canvases[c].srgb { linear_to_srgb(paint[m]) } else { paint[m] } }
+                alpha = unit_to_byte(paint[3])
+            }
+            let u = if p.settings.use_gradient && p.settings.dither > 0.0 { dither(rgb, p.settings.dither, x.x, x.y) }
+                else { [unit_to_byte(rgb[0]), unit_to_byte(rgb[1]), unit_to_byte(rgb[2])] }
+            let v = blend_byte(byte4(p.canvases[c].bytes, i), byte4(p.canvases[c].old_bytes, i), [u[0], u[1], u[2], alpha], k.blend)
+            p.write(c, i, from_bytes(v), k.lock_alpha)
+        }
+    }
+}
