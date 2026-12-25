@@ -6,6 +6,8 @@ A case holds what oracle.py says, and:
     brush    properties of the brush, those of curves_sculpt_settings under "settings"
     stroke   where the brush paints, in pixels of the region from the lower left corner
     before   operators that run first, with their properties
+    random   the number that Blender gets where it asks for a random one, see fixed_random.c. The port gets seed, which is
+             what Blender makes of it: the first number of a Mersenne Twister.
     toggle   "SMOOTH" or "INVERT" for a stroke with Shift or Ctrl held
 "python3 pkg/hair/window.py" writes views.json.
 """
@@ -26,11 +28,16 @@ VIEWS = {"front": ("ORTHO", (0.7071068, 0.7071068, 0, 0), (0, 0, 1), 6), "side":
 CLIP = (0.5, 40)
 
 
-def start(program, args, folder):
+def start(program, args, folder, random=None):
     command = [program, "--factory-startup", "--enable-event-simulate", "-t", "2", "--python-exit-code", "1", "-P", str(Path(__file__).resolve()), "--", *args]
     if sys.platform == "linux":
         command = ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -dpi 96", *command]
-    return subprocess.run(command, env={**os.environ, "XDG_RUNTIME_DIR": folder}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+    env = {**os.environ, "XDG_RUNTIME_DIR": folder}
+    if random is not None:
+        library = os.path.join(folder, "fixed_random.so")
+        subprocess.run(["cc", "-shared", "-fPIC", "-o", library, str(HERE / "fixed_random.c")], check=True)
+        env.update(FIXED_RANDOM=str(random), LD_PRELOAD=library)
+    return subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
 
 
 def run(case, w):
@@ -38,7 +45,7 @@ def run(case, w):
     import bpy
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / "answer.json"
-        ran = start(bpy.app.binary_path, [json.dumps([case, sys.path[:4]]), str(out)], folder)
+        ran = start(bpy.app.binary_path, [json.dumps([case, sys.path[:4]]), str(out)], folder, case.get("random"))
         if not out.exists():
             raise RuntimeError(ran.stdout.decode(errors="replace")[-900:])
         answer = json.loads(out.read_text())
@@ -111,6 +118,11 @@ def paint(case):
     brush.stroke_method = "DOTS"
     brush.curve_distance_falloff_preset = "SMOOTH"
     brush.use_pressure_size = brush.use_pressure_strength = False
+    own = {"add_amount": 1, "points_per_curve": 8, "curve_length": 0.3, "curve_radius": 0.01, "use_length_interpolate": False, "use_radius_interpolate": False,
+           "use_shape_interpolate": False, "use_point_count_interpolate": False, "density_mode": "AUTO", "density_add_attempts": 100, "minimum_distance": 0.1}
+    for k, v in own.items():
+        setattr(brush.curves_sculpt_settings, k, v)
+    brush.use_frontface = False
     brush.curves_sculpt_brush_type = case["feature"].split(".")[-1]
     for key, value in case.get("brush", {}).items():
         if key == "settings":
