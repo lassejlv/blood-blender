@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Runs an operator on Grease Pencils in the real Blender.
+
+A case has: objects, a list of {"name", "tree", "materials", "active", "matrix", "props", "layer_attributes"}, or
+{"name", "empty": true} for an object without data. The first is active and selected.
+
+tree is the name of one in the file shapes, or lists what is in the pencil from the bottom up: {"layer": name, "frames": [..], "masks": [[name, props], ..]} or
+{"group": name, "inside": [..]}, with any property of the layer or group beside them. A frame has "at", "type", "select",
+and either "like", the name of a drawing in the file shapes, or "same", the frame whose drawing it shares.
+
+A drawing has "offsets", "positions", "attributes" and "types", the type of each curve when they are not all poly.
+materials lists the properties of the Grease Pencil settings of each material. Also in a case: active, the layer or
+group of the first object that is active; change, properties for its layers and groups by name; frame, mode, before
+(operators that run first), feature, props, times and selected, the names of the other objects that are selected.
+"""
+import json
+
+import bpy
+import numpy
+
+import drivers
+import items
+
+LAYER = ("opacity", "tint_factor", "radius_offset", "pass_index")
+FLAGS = ("hide", "lock", "select", "use_onion_skinning", "use_masks")
+LAYER_FLAGS = ("lock_frame", "use_lights", "use_viewlayer_masks", "ignore_locked_materials")
+OWN = {"layer", "group", "frames", "masks", "inside"}
+
+
+def set_all(owner, props):
+    for key, value in props.items():
+        setattr(owner, key, value)
+
+
+def set_drawing(d, spec):
+    offsets = spec["offsets"]
+    if len(offsets) < 2:
+        return
+    d.add_strokes([b - a for a, b in zip(offsets, offsets[1:])])
+    d.attributes["position"].data.foreach_set("vector", numpy.array(spec["positions"], numpy.float32))
+    for kind in sorted(set(spec.get("types", ()))):
+        d.set_types(type=kind, indices=[i for i, t in enumerate(spec["types"]) if t == kind])
+    for name, a in spec.get("attributes", {}).items():
+        if name in d.attributes:
+            d.attributes.remove(d.attributes[name])
+        items.add_attribute(d, name, a)
+    d.tag_positions_changed()
+
+
+def grow(gp, nodes, group, shapes, change):
+    for n in nodes:
+        rest = {k: v for k, v in n.items() if k not in OWN}
+        rest.update(change.get(n.get("layer") or n["group"], {}))
+        if "group" in n:
+            g = gp.layer_groups.new(n["group"], parent_group=group)
+            grow(gp, n["inside"], g, shapes, change)
+            set_all(g, rest)
+            continue
+        layer = gp.layers.new(n["layer"], set_active=False, layer_group=group)
+        for f in n.get("frames", ()):
+            if "same" in f:
+                frame = layer.frames.copy(f["same"], f["at"], instance_drawing=True)
+            else:
+                frame = layer.frames.new(f["at"])
+                set_drawing(frame.drawing, shapes["drawings"][f["like"]] if "like" in f else {"offsets": [0]})
+            frame.keyframe_type = f.get("type", "KEYFRAME")
+            frame.select = f.get("select", False)
+        set_all(layer, rest)
+
+
+def mask(gp, nodes):
+    for n in nodes:
+        mask(gp, n.get("inside", ()))
+        for name, props in n.get("masks", ()):
+            layer = gp.layers[n["layer"]]
+            layer.mask_layers.add(gp.layers[name])
+            set_all(layer.mask_layers[-1], props)
+
+
+def activate(gp, name):
+    if name is None:
+        gp.layers.active = None
+    elif name in gp.layers:
+        gp.layers.active = gp.layers[name]
+    else:
+        gp.layer_groups.active = gp.layer_groups[name]
+
+
+def add(spec, shapes, change):
+    if spec.get("empty"):
+        return drivers.add_object(spec["name"], None)
+    gp = bpy.data.grease_pencils.new(spec["name"])
+    ob = drivers.add_object(spec["name"], gp)
+    for i, props in enumerate(spec.get("materials", ())):
+        m = bpy.data.materials.new("%s %d" % (spec["name"], i))
+        bpy.data.materials.create_gpencil_data(m)
+        set_all(m.grease_pencil, props)
+        gp.materials.append(m)
+    ob.active_material_index = spec.get("slot", 0)
+    if "matrix" in spec:
+        ob.matrix_world = drivers.matrix(spec["matrix"])
+    tree = spec.get("tree", ())
+    tree = shapes["trees"][tree] if isinstance(tree, str) else tree
+    grow(gp, tree, None, shapes, change)
+    mask(gp, tree)
+    for name, a in spec.get("layer_attributes", {}).items():
+        items.add_attribute(gp, name, a)
+    activate(gp, spec.get("active"))
+    set_all(gp, spec.get("props", {}))
+    return ob
+
+
+def state(ob, w):
+    gp = ob.data
+    out = {"matrix": items.transforms([ob.matrix_world], w)}
+    if ob.type != "GREASEPENCIL":
+        return out
+    lines, numbers, known = [], [], {}
+
+    def walk(nodes, depth):
+        for n in nodes:
+            own = [f for f in FLAGS if getattr(n, f)]
+            numbers.extend(n.channel_color)
+            if isinstance(n, bpy.types.GreasePencilLayerGroup):
+                lines.append("%sgroup %s %s %s %s" % ("  " * depth, n.name, n.color_tag, n.is_expanded, " ".join(own)))
+                walk(n.children, depth + 1)
+                continue
+            own += [f for f in LAYER_FLAGS if getattr(n, f)]
+            parent = n.parent.name if n.parent else ""
+            lines.append("%slayer %s %s [%s] [%s] [%s] %s" % ("  " * depth, n.name, n.blend_mode, n.viewlayer_render, parent, n.parent_bone, " ".join(own)))
+            for m in n.mask_layers:
+                lines.append("%s  mask %s %s %s" % ("  " * depth, m.name, m.hide, m.invert))
+            if len(n.mask_layers):
+                lines.append("%s  active mask %d" % ("  " * depth, n.mask_layers.active_mask_index))
+            numbers.extend(getattr(n, k) for k in LAYER)
+            numbers.extend((*n.tint_color, *n.translation, *n.rotation, *n.scale))
+            numbers.extend(x for row in n.matrix_parent_inverse for x in row)
+            for f in n.frames:
+                d = f.drawing
+                if d is None:
+                    lines.append("%s  end %d" % ("  " * depth, f.frame_number))
+                    continue
+                at = known.setdefault(d.as_pointer(), "%s %d" % (n.name, f.frame_number))
+                lines.append("%s  frame %d %s %s %s" % ("  " * depth, f.frame_number, f.keyframe_type, f.select, at))
+                if at == "%s %d" % (n.name, f.frame_number):
+                    out["drawing " + at] = drawing(d, w)
+
+    walk(gp.root_nodes, 0)
+    active = gp.layers.active or gp.layer_groups.active
+    lines.append("active " + (active.name if active else ""))
+    lines.append("autolock %s" % gp.use_autolock_layers)
+    out["tree"] = items.text(lines)
+    out["numbers"] = items.values(numbers, w)
+    for a in gp.attributes:
+        if a.name.startswith("my "):
+            data, size, _kind = items.attribute_array(a, len(a.data))
+            out["attribute " + a.name] = items.values(data, w, size)
+    slots = ["%s" % (m.name if m else "") for m in gp.materials]
+    out["materials"] = items.text(["%d of %d" % (ob.active_material_index, len(slots))] + slots)
+    out["groups"] = items.text([g.name for g in ob.vertex_groups])
+    return out
+
+
+def drawing(d, w):
+    if len(d.curve_offsets) < 2:
+        return {"kind": "curves", "offsets": w.array([0], "i32"), "positions": w.array([]), "attributes": items.attributes(d, w, {a.name for a in d.attributes})}
+    offsets = numpy.empty(len(d.curve_offsets), numpy.int32)
+    d.curve_offsets.foreach_get("value", offsets)
+    at = d.attributes.get("position")
+    return {"kind": "curves", "offsets": w.array(offsets, "i32"),
+            "positions": w.array(items.attribute_array(at, len(at.data))[0]),
+            "attributes": items.attributes(d, w, {a.name for a in d.attributes})}
+
+
+SETTINGS = ("hide", "lock", "ghost", "pass_index", "mode", "stroke_style", "fill_style", "alignment_mode", "use_overlap_strokes",
+            "use_stroke_holdout", "use_fill_holdout")
+
+
+def everything(w):
+    obs = sorted(bpy.data.objects, key=lambda o: o.name)
+    active = bpy.context.view_layer.objects.active
+    out = {"scene": items.text(["%s %s" % (o.name, o.type) for o in obs] + ["active " + (active.name if active else "")] +
+                               ["selected " + " ".join(o.name for o in obs if o.select_get())])}
+    looks = [m for m in sorted(bpy.data.materials, key=lambda m: m.name) if m.grease_pencil]
+    out["looks"] = items.text(["%s %s" % (m.name, " ".join(str(getattr(m.grease_pencil, k)) for k in SETTINGS)) for m in looks])
+    out["colours"] = items.values([x for m in looks for x in (*m.grease_pencil.color, *m.grease_pencil.fill_color)], w, 4)
+    for ob in obs:
+        for key, item in state(ob, w).items():
+            out[ob.name + " " + key] = item
+    return out
+
+
+class Plain:
+    """Takes the place of the writer where a state is only compared."""
+
+    def array(self, values, kind="f32"):
+        return numpy.asarray(values, numpy.float32).ravel().tolist()
+
+
+def call(name, props):
+    module, op = name.split(".")
+    return getattr(getattr(bpy.ops, module), op)("EXEC_DEFAULT", **props)
+
+
+def run(case, w):
+    with open(case["shapes"]) as f:
+        shapes = json.load(f)
+    obs = []
+    for spec in case["objects"]:
+        first = {} if obs else {"active": case["active"]} if "active" in case else {}
+        obs.append(add({**spec, **first}, shapes, {} if obs else case.get("change", {})))
+    bpy.context.view_layer.objects.active = obs[0]
+    for ob in obs:
+        ob.select_set(ob is obs[0] or ob.name in case.get("selected", ()))
+    bpy.context.scene.frame_set(case.get("frame", 1))
+    with drivers.window_override():
+        if "mode" in case:
+            bpy.ops.object.mode_set(mode=case["mode"])
+        for op, props in case.get("before", ()):
+            call(op, props)
+        before = everything(Plain())
+        for _ in range(case.get("times", 1)):
+            result = call(case["feature"][3:], case.get("props", {}))
+            if "FINISHED" not in result:
+                raise RuntimeError("the operator answered %s" % sorted(result))
+        if bpy.context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.context.view_layer.update()
+        out = everything(w)
+    return {"out": out, "changed": everything(Plain()) != before}
