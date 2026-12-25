@@ -11,18 +11,19 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: status
+  group: status-${{ github.ref }}
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
 
 jobs:
   due:
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       count: ${{ steps.due.outputs.count }}
+      sha: ${{ steps.due.outputs.sha }}
     steps:
       - id: due
         env:
@@ -31,15 +32,23 @@ jobs:
           # Each count leaves its score behind.
           last=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=score&per_page=1" --jq '.artifacts[0].created_at // empty')
           count=true
-          if [[ -n $last ]] && (( $(date +%s) - $(date -d "$last" +%s) < 21600 )); then count=false; fi
+          if [[ $GITHUB_EVENT_NAME != workflow_dispatch && -n $last ]] && (( $(date +%s) - $(date -d "$last" +%s) < 21600 )); then count=false; fi
           echo "The last count is from ${last:-never}; count again: $count"
           echo "count=$count" >> "$GITHUB_OUTPUT"
+          # All shares count the same commit: the newest of main, or of the branch this was started on by hand.
+          sha=$GITHUB_SHA
+          if [[ $GITHUB_REF == refs/heads/main ]]; then sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha); fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-  status:
+  share:
     needs: due
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.due.outputs.count == 'true') }}
+    if: needs.due.outputs.count == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [0, 1, 2, 3]
     env:
       BLOOD_CC: clang-19
       BLENDER: /home/runner/blender/blender
@@ -47,15 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
-      # The compiler takes over 14 GB for the app, and a runner has 16. Without swap it is killed.
-      - name: swap for the compiler
-        run: |
-          sudo fallocate -l 16G /swap-blood
-          sudo chmod 600 /swap-blood
-          sudo mkswap -q /swap-blood
-          sudo swapon /swap-blood
-          free -m
+          ref: ${{ needs.due.outputs.sha }}
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood-blender-ui
@@ -81,20 +82,104 @@ jobs:
             -o "$RUNNER_TEMP/blendfile.py"
           echo "a82dbec57e0afea1d66c31152a2f738d48a69bdab8a4b295a209ed0da02560e6  $RUNNER_TEMP/blendfile.py" | sha256sum --check
           mv "$RUNNER_TEMP/blendfile.py" ~/blender/tools/modules/blendfile.py
-      # What Blender answered before. A question that changed is asked again.
-      - uses: actions/cache@v4
+      # What Blender answered before, and how long each program took. A question that changed is asked again.
+      - uses: actions/cache/restore@v4
         with:
-          path: out/parity/blender
+          path: |
+            out/parity/blender
+            out/parity/times.json
           key: answers-${{ github.run_id }}
           restore-keys: answers-
       - run: tools/wire/wire
       - run: blood pkg fetch
-      - run: tools/parity/parity readme
+      - run: .github/limit-memory.sh
+      - name: count
+        timeout-minutes: 120
+        run: |
+          mkdir -p out/parity/blender
+          touch out/parity/started
+          MINUTES=118 bash ~/limited tools/parity/parity part ${{ matrix.share }} 4
+      # Also after a limit: Blender need not answer twice.
+      - name: what Blender answered now
+        if: always()
+        run: |
+          mkdir -p out/share
+          cp out/parity/part-*.json out/share/ || true
+          find out/parity/blender -mindepth 1 -maxdepth 1 -newer out/parity/started -printf '%f\n' > new
+          tar -C out/parity/blender -I 'zstd -3' -cf out/share/answers-${{ matrix.share }}.tar.zst -T new
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: share-${{ matrix.share }}
+          path: out/share/
+          compression-level: 0
+          retention-days: 3
+
+  status:
+    needs: [due, share]
+    if: ${{ !cancelled() && needs.due.outputs.count == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.due.outputs.sha }}
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.22
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            out/parity/blender
+            out/parity/times.json
+          key: answers-${{ github.run_id }}
+          restore-keys: answers-
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: share-*
+          path: out/shares
+          merge-multiple: true
+      - run: tools/wire/wire
+      - run: blood pkg fetch
+      - name: the score before this one
+        run: |
+          mkdir -p out/before
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=score&per_page=1" --jq '.artifacts[0].id // empty')
+          if [[ -n $last ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$last/zip" > out/before.zip
+            unzip -q out/before.zip -d out/before
+          fi
+      - name: add up
+        run: tools/parity/parity sum --before out/before/score.json out/shares/part-*.json
+      - run: cat out/parity/summary.md >> "$GITHUB_STEP_SUMMARY"
+        if: always()
+      - name: put the answers of all shares together
+        if: always()
+        run: |
+          mkdir -p out/parity/blender
+          for a in out/shares/answers-*.tar.zst; do tar -C out/parity/blender -I zstd -xf "$a"; done
+          touch out/parity/times.json
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            out/parity/blender
+            out/parity/times.json
+          key: answers-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: drop the older ones
+        if: always() && github.ref == 'refs/heads/main'
+        run: |
+          gh cache list --key answers- --sort created_at --order desc --limit 100 --json id --jq '.[2:][].id' \
+            | while read -r id; do gh cache delete "$id" || true; done
       - uses: actions/upload-artifact@v4
         with:
-          name: score
+          name: ${{ github.ref == 'refs/heads/main' && 'score' || 'score-trial' }}
           path: out/parity/score.json
       - name: commit the README when a number changed
+        if: github.ref == 'refs/heads/main'
         run: |
           git diff --quiet -- README.md && exit 0
           git config user.name 'github-actions[bot]'

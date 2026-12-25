@@ -6,6 +6,8 @@ How much of Blender 5.3.1 the port covers, counted feature by feature against th
 tools/parity/parity                                  # the score
 tools/parity/parity readme                           # the score, written into the top README.md
 tools/parity/parity --json                           # the same as JSON; also in out/parity/score.json
+tools/parity/parity part 0 4                         # the first of four shares of the count, for several machines
+tools/parity/parity sum out/parity/part-*.json       # adds the shares up: score, README.md and out/parity/summary.md
 tools/parity/parity next --unit mesh-build           # what is not done, most needed first
 tools/parity/parity next --area modifiers --headless --size S
 tools/parity/parity show modifier.SUBSURF            # properties, ranges, modes, source files
@@ -13,6 +15,8 @@ tools/parity/parity list                             # make the list again (need
 ```
 
 The score needs Blender at `~/blender/blender` (or `$BLENDER`) as soon as one check exists. Answers of Blender are kept in `out/parity/blender` and used again until a case, an input file or a driver changes.
+
+GitHub counts every six hours in four shares (`.github/workflows/status.yml`). Programs are divided by how long they took the time before. One that crashes gets a new start for the cases after it. One that needs more than 15 minutes is stopped, and the cases it did not get to fail. The summary of the run has the time of every program, those with trouble, and with `--before score.json` the features that were done in the count before and no longer are.
 
 ## What counts
 
