@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports from source/blender/nodes/composite/nodes: node_composite_movie_clip.cc, node_composite_movie_distortion.cc,
+// node_composite_plane_track_deform.cc, node_composite_stabilize_2d.cc, node_composite_track_position.cc and
+// node_composite_keying_screen.cc.
+
+namespace compositor
+
+/// Input image or movie from a movie clip data-block, typically used for motion tracking
+@derive(core.Rna, std.Default, core.IsNode)
+@core.IsNode(id: "CompositorNodeMovieClip", name: "Movie Clip")
+pub struct CompositorNodeMovieClip {
+    clip: core.Ptr = core.Ptr.NONE,
+}
+impl core.NodeKind for CompositorNodeMovieClip {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [],
+            outputs: [rgba("Image", GREY), float("Alpha", 0.0), float("Offset X", 0.0), float("Offset Y", 0.0), float("Scale", 0.0), float("Angle", 0.0)],
+        }
+    }
+}
+fn CompositorNodeMovieClip.run(p: CompositorNodeMovieClip, mut e: Exec) needs { std.tasks.Tasks } fails { core.NodeError } {
+    let frame = e.s.moment.frame
+    let image: Option<pixels.comp.Result> = .None
+    if e.doc.main.movie_clips.has(p.clip) { image = e.clip_image(p.clip, frame)? }
+    let .Some(r) = image else {
+        e.put("Alpha", pixels.comp.Result.float(1.0))
+        e.put("Scale", pixels.comp.Result.float(1.0))
+        return
+    }
+    let (tracks, o) = stabilization(e.doc.main.movie_clips.at(p.clip))
+    let s = pixels.comp.stabilization_data(tracks, frame.to_i64(), r.w(), r.h(), o)
+    e.put("Offset X", pixels.comp.Result.float(s.x))
+    e.put("Offset Y", pixels.comp.Result.float(s.y))
+    e.put("Scale", pixels.comp.Result.float(s.scale))
+    e.put("Angle", pixels.comp.Result.float(s.angle))
+    if e.wants("Alpha") { let alpha = pixels.comp.extract_alpha(r); e.put("Alpha", alpha) }
+    e.put("Image", r)
+}
+
+/// The file of a clip that is shown at a frame of the scene, or empty for a movie.
+fn clip_path(c: core.MovieClip, frame: i32) -> str {
+    if c.source == .Movie { return "" }
+    let start = image_io.sequence_number(c.filepath)
+    if start is .Some(n) { image_io.sequence_path(c.filepath, n + frame - c.frame_start + c.frame_offset) } else { c.filepath.clone() }
+}
+
+/// The picture of a clip, as light.
+fn Exec.clip_image(mut e: Exec, clip: core.Ptr, frame: i32) -> Option<pixels.comp.Result> needs { std.tasks.Tasks } fails { core.NodeError } {
+    let path = clip_path(e.doc.main.movie_clips.at(clip), frame)
+    if path == "" { fail oops("The compositor can not read movie files yet, only clips of numbered images") }
+    e.file_image(path, "", .None)?
+}
+
+priv fn markers_of(t: core.TrackingTrack, weighted: bool) -> Vec<pixels.comp.TrackMarker> {
+    [pixels.comp.TrackMarker { frame: m.frame.to_i64(), x: m.co.x, y: m.co.y, disabled: m.mute, weight: if weighted { .Some(t.weight_stab) } else { .None } } for m in t.markers]
+}
+
+/// The settings of a clip for `stabilize_2d`, whose tracks are those of the camera.
+fn stabilization(c: core.MovieClip) -> (Vec<pixels.comp.StabilizationTrack>, pixels.comp.StabilizeOptions) {
+    let s: view core.TrackingStabilization = c.tracking.stabilization
+    let tracks: Vec<pixels.comp.StabilizationTrack> = []
+    for o in c.tracking.objects {
+        if !o.is_camera { continue }
+        for t in o.tracks {
+            let (location, rotation) = (s.tracks.contains(t.name), s.rotation_tracks.contains(t.name))
+            if location || rotation { tracks.push(pixels.comp.StabilizationTrack { markers: markers_of(t, true), location, rotation, weight: t.weight_stab }) }
+        }
+    }
+    (tracks, pixels.comp.StabilizeOptions {
+        enabled: s.use_2d_stabilization, clip_start: c.frame_start.to_i64(), anchor_frame: s.anchor_frame.to_i64(), pixel_aspect: c.tracking.camera.pixel_aspect,
+        rotation: s.use_stabilize_rotation, scale: s.use_stabilize_scale, autoscale: s.use_autoscale, scale_max: s.scale_max,
+        target_x: s.target_position.x, target_y: s.target_position.y, target_rotation: s.target_rotation, target_scale: s.target_scale,
+        influence: pixels.comp.StabilizationInfluence { location: s.influence_location, rotation: s.influence_rotation, scale: s.influence_scale },
+    })
+}
+
+/// Remove lens distortion from footage, using motion tracking camera lens settings
+@derive(core.Rna, std.Default, core.IsNode)
+@core.IsNode(id: "CompositorNodeMovieDistortion", name: "Movie Distortion")
+pub struct CompositorNodeMovieDistortion {
+    clip: core.Ptr = core.Ptr.NONE,
+}
+impl core.NodeKind for CompositorNodeMovieDistortion {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [rgba("Image", GREY), menu("Type", "Undistort")],
+            outputs: [rgba("Image", GREY)],
+        }
+    }
+}
+fn CompositorNodeMovieDistortion.run(p: CompositorNodeMovieDistortion, mut e: Exec) needs { std.tasks.Tasks } {
+    let image = e.image("Image")
+    let how: pixels.comp.DistortionType = if e.menu("Type") == "Distort" { .Distort } else { .Undistort }
+    if image.single || !e.doc.main.movie_clips.has(p.clip) { e.put("Image", image); return }
+    let camera = lens_of(e.doc.main.movie_clips.at(p.clip))
+    let out = pixels.comp.movie_distortion(image, camera, how)
+    e.put("Image", out)
+}
+
+priv fn lens_of(m: core.MovieClip) -> pixels.comp.TrackingCamera {
+    let c: view core.TrackingCamera = m.tracking.camera
+    let (model, k): (pixels.comp.LensModel, [f32; 6]) = match c.distortion_model {
+        .Polynomial => (.Polynomial, [c.k1, c.k2, c.k3, 0.0, 0.0, 0.0]),
+        .Division => (.Division, [c.division_k1, c.division_k2, 0.0, 0.0, 0.0, 0.0]),
+        .Nuke => (.Nuke, [c.nuke_k1, c.nuke_k2, 0.0, 0.0, c.nuke_p1, c.nuke_p2]),
+        .Brown => (.Brown, [c.brown_k1, c.brown_k2, c.brown_k3, c.brown_k4, c.brown_p1, c.brown_p2]),
+    }
+    pixels.comp.TrackingCamera {
+        model, width: m.size[0].to_i64(), height: m.size[1].to_i64(), focal: c.focal_length_pixels, principal_x: c.principal_point.x, principal_y: c.principal_point.y,
+        pixel_aspect: c.pixel_aspect, k1: k[0], k2: k[1], k3: k[2], k4: k[3], p1: k[4], p2: k[5],
+    }
+}
+
+/// Replace flat planes in footage by another image, detected by plane tracks from motion tracking
+@derive(core.Rna, std.Default, core.IsNode)
+@core.IsNode(id: "CompositorNodePlaneTrackDeform", name: "Plane Track Deform")
+pub struct CompositorNodePlaneTrackDeform {
+    clip: core.Ptr = core.Ptr.NONE,
+    tracking_object: str = "",
+    @core.Rna(name: "Plane Track")
+    plane_track_name: str = "",
+}
+impl core.NodeKind for CompositorNodePlaneTrackDeform {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [rgba("Image", GREY), flag("Motion Blur", false), titled("Samples", int("Motion Blur Samples", 16)), titled("Shutter", float("Motion Blur Shutter", 0.5))],
+            outputs: [rgba("Image", GREY), float("Plane", 0.0)],
+        }
+    }
+}
+fn CompositorNodePlaneTrackDeform.run(p: CompositorNodePlaneTrackDeform, mut e: Exec) needs { std.tasks.Tasks } {
+    let image = e.image("Image")
+    let blur = pixels.comp.PlaneBlur { enabled: e.flag("Motion Blur"), samples: e.int("Motion Blur Samples"), shutter: e.float("Motion Blur Shutter") }
+    let markers: Vec<pixels.comp.PlaneMarker> = []
+    let clip = pixels.comp.TrackClip { size: pixels.comp.Size { x: 1, y: 1 } }
+    if e.doc.main.movie_clips.has(p.clip) {
+        let c = e.doc.main.movie_clips.at(p.clip)
+        clip = track_clip(c)
+        markers = plane_markers(c.tracking, p.tracking_object, p.plane_track_name)
+    }
+    let out = pixels.comp.plane_track_deform(image, markers, clip, e.s.moment.frame.to_i64(), blur)
+    e.put("Image", out.image)
+    e.put("Plane", out.plane)
+}
+
+priv fn track_clip(c: core.MovieClip) -> pixels.comp.TrackClip {
+    pixels.comp.TrackClip { size: pixels.comp.Size { x: c.size[0].to_i64(), y: c.size[1].to_i64() }, start: c.frame_start.to_i64() }
+}
+
+/// Stabilize footage using 2D stabilization motion tracking settings
+@derive(core.Rna, std.Default, core.IsNode)
+@core.IsNode(id: "CompositorNodeStabilize", name: "Stabilize 2D")
+pub struct CompositorNodeStabilize {
+    clip: core.Ptr = core.Ptr.NONE,
+}
+impl core.NodeKind for CompositorNodeStabilize {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [rgba("Image", GREY), int("Frame", 0), flag("Invert", false), menu("Interpolation", "Bilinear"), menu("Extension X", "Clip"), menu("Extension Y", "Clip")],
+            outputs: [rgba("Image", GREY)],
+        }
+    }
+}
+fn CompositorNodeStabilize.run(p: CompositorNodeStabilize, mut e: Exec) needs { std.tasks.Tasks } {
+    let image = e.image("Image")
+    // Without a link the input is the frame of the scene, whatever its value.
+    let frame = if e.is_linked("Frame") { e.int("Frame") } else { e.s.moment.frame.to_i64() }
+    if image.single || !e.doc.main.movie_clips.has(p.clip) { e.put("Image", image); return }
+    let (tracks, o) = stabilization(e.doc.main.movie_clips.at(p.clip))
+    o.invert = e.flag("Invert")
+    o.sampling = e.sampling()
+    let out = pixels.comp.stabilize_2d(image, tracks, frame, o)
+    e.put("Image", out)
+}
+
+/// Provide information about motion tracking points, such as x and y values
+@derive(core.Rna, std.Default, core.IsNode)
+@core.IsNode(id: "CompositorNodeTrackPos", name: "Track Position")
+pub struct CompositorNodeTrackPos {
+    clip: core.Ptr = core.Ptr.NONE,
+    tracking_object: str = "",
+    @core.Rna(name: "Track")
+    track_name: str = "",
+}
+impl core.NodeKind for CompositorNodeTrackPos {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [menu("Mode", "Absolute"), int("Frame", 0)],
+            outputs: [float("X", 0.0), float("Y", 0.0), vector("Speed", [0.0, 0.0, 0.0, 0.0])],
+        }
+    }
+}
+fn CompositorNodeTrackPos.run(p: CompositorNodeTrackPos, mut e: Exec) needs { std.tasks.Tasks } {
+    let frame = e.int("Frame")
+    let mode: pixels.comp.TrackMode = match e.menu("Mode") {
+        "Relative Start" => .RelativeStart, "Relative Frame" => .RelativeFrame(frame), "Absolute Frame" => .AbsoluteFrame(frame), _ => .Absolute,
+    }
+    if !e.doc.main.movie_clips.has(p.clip) { return }
+    let markers: Vec<pixels.comp.TrackMarker> = []
+    let c = e.doc.main.movie_clips.at(p.clip)
+    let clip = track_clip(c)
+    // Without a name there is no object, unlike in the constraints.
+    if p.tracking_object != "" && c.tracking.object(p.tracking_object) is .Some(o) { if o.tracks.find_index({ t => t.name == p.track_name }) is .Some(i) { markers = markers_of(o.tracks[i], false) } }
+    let out = pixels.comp.track_position(markers, clip, e.s.moment.frame.to_i64(), mode)
+    e.put("X", out.x)
+    e.put("Y", out.y)
+    e.put("Speed", out.speed)
+}
+
+/// Create plates for use as a color reference for keying nodes
+@derive(core.Rna, std.Default, core.IsNode)
+@core.IsNode(id: "CompositorNodeKeyingScreen", name: "Keying Screen")
+pub struct CompositorNodeKeyingScreen {
+    clip: core.Ptr = core.Ptr.NONE,
+    tracking_object: str = "",
+}
+impl core.NodeKind for CompositorNodeKeyingScreen {
+    fn sockets(_p: Self) -> core.Sockets {
+        core.Sockets {
+            inputs: [float("Smoothness", 0.0)],
+            outputs: [rgba("Screen", GREY)],
+        }
+    }
+}
+fn CompositorNodeKeyingScreen.run(p: CompositorNodeKeyingScreen, mut e: Exec) needs { std.tasks.Tasks } fails { core.NodeError } {
+    let smoothness = e.float("Smoothness")
+    if !e.doc.main.movie_clips.has(p.clip) { return }
+    let at = e.s.moment.frame - e.doc.main.movie_clips.at(p.clip).frame_start + 1
+    let (objects, active) = screen_objects(e.doc.main.movie_clips.at(p.clip).tracking, at.to_i64())
+    let path = clip_path(e.doc.main.movie_clips.at(p.clip), at)
+    if path == "" { fail oops("The compositor can not read movie files yet, only clips of numbered images") }
+    let .Some((frame, byte)) = e.raw_image(path)? else { return }
+    let out = pixels.comp.keying_screen(frame, objects, pixels.comp.KeyingScreenOptions { tracking_object: p.tracking_object.clone(), active_object: active, smoothness, byte_srgb: byte })
+    e.put("Screen", out)
+}
+
+/// The tracks of every object of a clip at one of its frames, and which object is the active one.
+priv fn screen_objects(t: core.MovieTracking, at: i64) -> (Vec<pixels.comp.ScreenObject>, u64) {
+    let objects: Vec<pixels.comp.ScreenObject> = []
+    for i in 0..t.objects.len() {
+        let markers: Vec<pixels.comp.ScreenMarker> = []
+        for k in 0..t.objects[i].tracks.len() { if screen_marker(t.objects[i].tracks[k], at) is .Some(m) { markers.push(m) } }
+        objects.push(pixels.comp.ScreenObject { name: t.objects[i].name.clone(), markers })
+    }
+    (objects, if t.active_object_index < 0 { 0 } else { t.active_object_index.to_u64() })
+}
+
+priv fn screen_marker(track: core.TrackingTrack, at: i64) -> Option<pixels.comp.ScreenMarker> {
+    if track.markers.is_empty() { return .None }
+    let m = track.markers[pixels.comp.marker_index(markers_of(track, false), at)].clone()
+    let corners: [[f32; 2]; 4] = [[0.0; 2]; 4]
+    for i in 0..4 { corners[i] = [m.pattern_corners[i].x, m.pattern_corners[i].y] }
+    .Some(pixels.comp.ScreenMarker {
+        position: [m.co.x, m.co.y], offset: [track.offset.x, track.offset.y], disabled: m.mute, pattern_corners: corners,
+        search_min: [m.search_min.x, m.search_min.y], search_max: [m.search_max.x, m.search_max.y],
+    })
+}
+
+/// The markers of the plane track with this name.
+priv fn plane_markers(t: core.MovieTracking, object: str, name: str) -> Vec<pixels.comp.PlaneMarker> {
+    if object == "" { return [] }
+    let .Some(o) = t.object(object) else { return [] }
+    let .Some(i) = o.plane_tracks.find_index({ x => x.name == name }) else { return [] }
+    let out: Vec<pixels.comp.PlaneMarker> = []
+    for m in o.plane_tracks[i].markers {
+        let corners: [(f32, f32); 4] = [(0.0, 0.0); 4]
+        for k in 0..4 { corners[k] = (m.corners[k].x, m.corners[k].y) }
+        out.push(pixels.comp.PlaneMarker { frame: m.frame.to_i64(), quad: pixels.comp.PlaneQuad { corners } })
+    }
+    out
+}
