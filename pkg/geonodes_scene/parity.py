@@ -302,6 +302,8 @@ some=rnd('ids','INT',9,Min=0,Max=6)
 check('merge points',G+'MergePoints',[change('MergePoints',g,[some],[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,SUZ,ALL)]+[change('MergePoints',g,[some,sel],S+[['ids','Value','n','Merge ID']],'Geometry') for g in (PTS,CUBE,ALL)]+[change('MergePoints',ALL,socket='Geometry')],T)
 typed=lambda g,t:(lambda c:(c['inputs'].update(Type=t),c)[1])(change('PointsSetType',g,socket='Points',Type=t))
 check('set point cloud type',G+'PointsSetType',[typed(g,t) for g in (PTS,ALL) for t in ('3D Gaussian Splat','Points')],T)
+splat=change('PointsSetType',PTS,socket='Points',Type='3D Gaussian Splat',nodes=[N('m',G+'MergeByDistance',Distance=1.5)]); splat['links']=[['Group Input','Geometry','n','Points'],['n','Points','m','Geometry'],['m','Geometry','Group Output','Geometry']]; splat['inputs']['Type']='3D Gaussian Splat'
+check('merge keeps the type',G+'PointsSetType',[splat],T)
 # Node tools. What a node says is stored in an attribute, because a tool only leaves geometry.
 TOOL='./../geonodes_check/oracle.py:tool'
 def chain(nodes,links,stores,first='Group Input'):

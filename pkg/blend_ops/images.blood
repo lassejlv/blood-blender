@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/blenkernel/intern/image.cc (image_blend_write, image_blend_read_data, BKE_image_memorypack) and
+// packedFile.cc (BKE_packedfile_blend_write).
+namespace blend_ops
+
+priv const IMAGE: [Field; 10] = [
+    Field { id: "filepath", at: "filepath", how: .Text },
+    Field { id: "source", at: "source", how: .Choice(0, "FILE=1 SEQUENCE=2 MOVIE=3 GENERATED=4 VIEWER=5 TILED=6") },
+    Field { id: "use_view_as_render", at: "flag", how: .Set(2048) },
+    Field { id: "use_deinterlace", at: "flag", how: .Set(8192) },
+    Field { id: "use_multiview", at: "flag", how: .Set(16384) },
+    Field { id: "use_half_precision", at: "flag", how: .Clear(1) },
+    Field { id: "display_aspect", at: "aspx aspy", how: .Number },
+    Field { id: "alpha_mode", at: "alpha_mode", how: .Choice(0, "STRAIGHT=0 PREMUL=1 CHANNEL_PACKED=2 NONE=3") },
+    Field { id: "seam_margin", at: "seam_margin", how: .Number },
+    Field { id: "views_format", at: "views_format", how: .Choice(0, "INDIVIDUAL=0 STEREO_3D=1") },
+]
+/// These are in the tile, and an image without tiles has one.
+priv const IMAGE_TILE: [Field; 5] = [
+    Field { id: "generated_type", at: "gen_type", how: .Choice(0, "BLANK=0 UV_GRID=1 COLOR_GRID=2") },
+    Field { id: "generated_width", at: "gen_x", how: .Number },
+    Field { id: "generated_height", at: "gen_y", how: .Number },
+    Field { id: "use_generated_float", at: "gen_flag", how: .Set(1) },
+    Field { id: "generated_color", at: "gen_color", how: .Number },
+]
+priv const FIRST_TILE: i64 = 1001
+
+/// Whether an image only shows what was rendered or composited last. Every file has them, and they do not go into the document.
+priv fn shows_result(f: blendfile.File, at: blendfile.At) -> bool fails { blendfile.BlendError } { f.id_name(at)?.starts_with("IM") && f.int(at, "source")? == 5 }
+
+/// The contents of the `PackedFile` that a field points at, empty when it points at none.
+priv fn read_packed(f: blendfile.File, at: blendfile.At, path: str) -> Vec<u8> fails { blendfile.BlendError } {
+    let .Some(p) = f.follow(at, path)? else { return [] }
+    let .Some(b) = f.follow_block(p, "data")? else { return [] }
+    let bytes = f.bytes(b)
+    bytes[..std.num.min(count_of(f, p, "size")?, bytes.len())].to_vec()
+}
+
+/// Makes a field point at a `PackedFile` with these contents, or at none when they are empty.
+priv fn write_packed(mut f: blendfile.File, at: blendfile.At, path: str, want: [u8]) fails { blendfile.BlendError } {
+    if read_packed(f, at, path)? == want { return }
+    if f.follow(at, path)? is .Some(p) { f.drop_pointed(p, "data")? }
+    f.drop_pointed(at, path)?
+    if want.is_empty() { return }
+    let p = owned(mut f, at, path, "PackedFile")?
+    f.set_int(p, "size", want.len().to_i64())?
+    f.set_block(p, "data", want)?
+}
+
+/// The item of `packedfiles` for the image itself, not for a tile or a view.
+priv fn own_packed(f: blendfile.File, at: blendfile.At) -> Option<blendfile.At> fails { blendfile.BlendError } {
+    for x in f.list(at, "packedfiles")? { if f.int(x, "view")? == 0 && f.int(x, "tile_number")? is 0 | FIRST_TILE { return .Some(x) } }
+    .None
+}
+
+priv fn read_image(f: blendfile.File, at: blendfile.At, links: Links) -> core.Image fails { blendfile.BlendError } {
+    let im: core.Image = read_struct(f, at, IMAGE, links)?
+    im.colorspace_settings.name = f.text(at, "colorspace_settings.name")?
+    let tiles = f.list(at, "tiles")?
+    if !tiles.is_empty() { fill(mut im, read_fields(f, tiles[0], IMAGE_TILE, links)?) }
+    if im.source is .File { im.packed_file = if own_packed(f, at)? is .Some(x) { read_packed(f, x, "packedfile")? } else { read_packed(f, at, "packedfile")? } }
+    im
+}
+
+/// Gives the images that have no pixels yet those of the files that are packed. This is not part of `load`, because it needs the tables of Blender's color spaces.
+pub fn unpack_images(mut d: core.Doc) {
+    for p in d.main.images.all() {
+        if d.main.images.at(p).has_pixels() { continue }
+        let .Some(x) = unpacked(d.main.images.at(p)) else { continue }
+        let im = d.main.images.edit(p)
+        im[0].width = x.w.to_u32()
+        im[0].height = x.h.to_u32()
+        im[0].bytes = x.bytes
+        im[0].floats = x.floats
+    }
+}
+
+/// The files that keep the pixels of images.
+@derive(std.Default)
+pub struct Packs { files: Map<core.Ptr, (Vec<u8>, bool)> = Map.new() }
+
+/// What `save` needs to keep the pixels of the images that changed since a revision.
+pub fn packed_images(d: core.Doc, since: u64) -> Packs {
+    let out = Packs {}
+    for p in d.main.images.all() {
+        if d.main.rev_of(p) <= since || !d.main.images.at(p).has_pixels() { continue }
+        if to_pack(d.main.images.at(p)) is .Some(file) { out.files.insert(p, file) }
+    }
+    out
+}
+
+/// The pixels of the packed file, or none when there is none that can be read.
+priv fn unpacked(im: core.Image) -> Option<image_io.Picture> {
+    if im.packed_file.is_empty() { return .None }
+    let .Ok(c) = try color_tables.config() else { return .None }
+    provide { std.tasks.Tasks.Deterministic } { (try image_io.read(mut c, im.packed_file, im.colorspace_settings.name, .Some(im.alpha_mode))).ok() }
+}
+
+/// The file to pack, and whether it is a new one. The one there is stays while the pixels are still those in it. A new one
+/// is a PNG for bytes and an OpenEXR file for floats. Blender asks before it lets go of pixels that were painted; here
+/// they are always kept.
+priv fn to_pack(im: core.Image) -> Option<(Vec<u8>, bool)> {
+    if unpacked(im) is .Some(x) && x.bytes == im.bytes && x.floats == im.floats { return .Some((im.packed_file.clone(), false)) }
+    if new_file(im) is .Some(file) { .Some((file, true)) } else { .None }
+}
+
+priv fn new_file(im: core.Image) -> Option<Vec<u8>> {
+    let (w, h) = (im.width.to_u64(), im.height.to_u64())
+    if im.floats.is_empty() {
+        return (try pixels.png.write(.Byte(pixels.raster.Bytes { w, h, channels: 4, data: im.bytes.clone() }), pixels.png.Options { colour: .None })).ok()
+    }
+    let b = pixels.Buffer.from_data(w, h, 4, im.floats.clone())
+    provide { std.tasks.Tasks.Deterministic } { (try pixels.exr.write_image(b, true, pixels.exr.ColorSpace {}, pixels.exr.SaveOptions.new(.Zip))).ok() }
+}
+
+priv fn write_image(d: core.Doc, mut out: Saved, at: blendfile.At, p: core.Ptr, links: Links, packs: Packs) fails { blendfile.BlendError } {
+    let im: view core.Image = d.main.images.at(p)
+    // Pixels that nothing can make again are packed. As in Blender, a generated image is then one from a file.
+    let kept = im.source is .File | .Generated && (im.has_pixels() || !im.packed_file.is_empty())
+    write_struct(mut out.file, at, IMAGE, im, links)?
+    // IMA_TYPE_UV_TEST is what Blender calls the type of a generated image.
+    if kept && im.source is .Generated { out.file.set_int(at, "source", 1)?; out.file.set_int(at, "type", 0)? }
+    else if im.source is .Generated { out.file.set_int(at, "type", 2)? }
+    else if out.file.int(at, "type")? == 2 { out.file.set_int(at, "type", 0)? }
+    let file: Option<(Vec<u8>, bool)> = if !kept { .None } else if im.has_pixels() { packs.files.get_cloned(p) } else { .Some((im.packed_file.clone(), false)) }
+    let space = im.colorspace_settings.name.clone()
+    if file is .Some((_, true)) {
+        // How the numbers of the new file have to be read to give these pixels again.
+        if !(im.alpha_mode is .ChannelPacked | .None) { out.file.set_int(at, "alpha_mode", if im.floats.is_empty() { 0 } else { 1 })? }
+        if !im.floats.is_empty() && !(space is "Non-Color" | "Raw") { space = "Linear Rec.709" }
+    }
+    if out.file.text(at, "colorspace_settings.name")? != space {
+        out.file.set_text(at, "colorspace_settings.name", space)?
+        // Blender would go by this and not by the name.
+        out.file.set_text(at, "colorspace_settings.interop_id", "")?
+    }
+    if out.file.list(at, "tiles")?.is_empty() {
+        let tile = out.file.add_new(at.block, "ImageTile")?
+        out.file.set_int(tile, "tile_number", FIRST_TILE)?
+        out.file.set_list(at, "tiles", [tile])?
+    }
+    write_struct(mut out.file, out.file.list(at, "tiles")?[0], IMAGE_TILE, im, links)?
+    if !kept && !(im.source is .File) { return }
+    let .Some((want, _)) = (if kept { file } else { Option<(Vec<u8>, bool)>.Some(([], false)) }) else { out.left.push("the pixels of the image \"${d.main.id(p).name}\""); return }
+    let item = own_packed(out.file, at)?
+    if want.is_empty() {
+        if item is .Some(x) {
+            write_packed(mut out.file, x, "packedfile", [])?
+            let rest = [y for y in out.file.list(at, "packedfiles")? if y.block != x.block]
+            out.file.set_list(at, "packedfiles", rest)?
+            out.file.remove(x.block)?
+        }
+        write_packed(mut out.file, at, "packedfile", [])?
+        return
+    }
+    if item is .None {
+        let new = out.file.add_new(at.block, "ImagePackedFile")?
+        out.file.set_int(new, "tile_number", FIRST_TILE)?
+        out.file.set_text(new, "filepath", im.filepath)?
+        let all = out.file.list(at, "packedfiles")?
+        all.push(new)
+        out.file.set_list(at, "packedfiles", all)?
+        item = .Some(new)
+    }
+    let .Some(x) = item else { return }
+    write_packed(mut out.file, x, "packedfile", want)?
+    // Older versions look here, and Blender lets both point at the same.
+    out.file.set_address(at, "packedfile", out.file.address(x, "packedfile")?)?
+}
