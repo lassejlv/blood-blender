@@ -1,0 +1,947 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Writes a layer as text, `usda`. Follows OpenUSD 26.08: pxr/usd/sdf/fileIO_Common.cpp,
+// fileIO_Common.h and usdaFileFormat.cpp.
+
+namespace formats.usd
+
+/// Text on its way out. `going` turns false when the sink has enough.
+struct Pen { out: Vec<u8> = [], going: bool = true }
+
+const PEN_FULL: u64 = 262_144
+/// Elements formatted by one task.
+const SLICE: u64 = 16_384
+
+priv fn flush(mut p: Pen, least: u64, sink: [u8] -> bool) {
+    if p.out.len() < least || p.out.is_empty() { return }
+    if p.going { p.going = sink(p.out) }
+    p.out.clear()
+}
+
+/// Writes the layer, a piece at a time, until `sink` answers false.
+pub fn write_text(l: Layer, sink: [u8] -> bool) needs { std.tasks.Tasks } {
+    let p = Pen {}
+    p.out.push_str("#usda 1.0\n")
+    let root: u64 = l.find("/") ?? 0
+    if l.specs.is_empty() { return }
+    let head = p.out.len()
+    p.out.push_str("(\n")
+    let start = p.out.len()
+    put_comment(mut p.out, l, root, 1)
+    let names: Vec<str> = [f.name.clone() for f in l.specs[root].fields if !(f.name is "primChildren" | "primOrder" | "subLayerOffsets" | "comment" | "layerRelocates")]
+    names.sort()
+    for n in names {
+        let .Some(v) = l.get(root, n) else { continue }
+        if n == "documentation" {
+            let words = v.word() ?? ""
+            if !words.is_empty() {
+                p.out.push_str("    doc = ")
+                quote(mut p.out, words)
+                p.out.push_byte('\n')
+            }
+        }
+        else if n == "subLayers" { put_sublayers(mut p.out, l, root, v.words() ?? []) }
+        else if n == "hasOwnedSubLayers" { if v.is_true() { p.out.push_str("    hasOwnedSubLayers = true\n") } }
+        else { put_field(mut p.out, 1, n, v) }
+    }
+    if l.get(root, "layerRelocates") is .Some(v) { put_relocates(mut p.out, 1, v, "") }
+    if p.out.len() == start { p.out.truncate(head) } else { p.out.push_str(")\n") }
+    let order = l.names(root, "primOrder")
+    if order.len() > 1 {
+        p.out.push_str("\nreorder rootPrims = ")
+        put_names(mut p.out, order)
+        p.out.push_byte('\n')
+    }
+    for c in children(l, root, "primChildren") {
+        p.out.push_byte('\n')
+        put_prim(mut p, l, c, 0, sink)
+        if !p.going { return }
+    }
+    p.out.push_byte('\n')
+    flush(mut p, 1, sink)
+}
+
+/// The whole text at once.
+pub fn text_of(l: Layer) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = []
+    write_text(l) { b =>
+        out.push_bytes(b)
+        true
+    }
+    out
+}
+
+/// The specs a field like `primChildren` names, each once.
+pub fn children(l: Layer, spec: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let up: view str = l.specs[spec].path
+    let names = l.names(spec, name)
+    let seen: std.Set<u64> = std.Set.new()
+    for n in names {
+        let path = match name {
+            "properties" => "$up.$n",
+            "variantSetChildren" => "$up{$n=}",
+            "variantChildren" => "${up[..up.len() - 1]}$n}",
+            _ => child_path(up, n),
+        }
+        let .Some(i) = l.find(path) else { continue }
+        if i == spec { continue }
+        if names.len() > 1 && !seen.insert(i) { continue }
+        out.push(i)
+    }
+    out
+}
+
+priv fn indent(mut out: Vec<u8>, n: u64) { for _ in 0..n { out.push_str("    ") } }
+
+/// Quotes as `Sdf_FileIOUtility::Quote`.
+pub fn quote(mut out: Vec<u8>, s: str) {
+    let q: u8 = if s.contains("\"") && !s.contains("'") { '\'' } else { '"' }
+    let triple = s.contains("\n")
+    let marks: u64 = if triple { 3 } else { 1 }
+    for _ in 0..marks { out.push_byte(q) }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\n' && !triple { out.push_str("\\n") }
+        else if c == '\n' { out.push_byte(c) }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == q { out.push_byte('\\'); out.push_byte(c) }
+        else if c < 32 || c == 127 {
+            out.push_str("\\x")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        }
+        else { out.push_byte(c) }
+    }
+    for _ in 0..marks { out.push_byte(q) }
+}
+
+/// An asset path between `@`, or between `@@@` when it holds one.
+priv fn put_asset(mut out: Vec<u8>, s: str) {
+    if !s.contains("@") {
+        out.push_byte('@')
+        out.push_str(s)
+        out.push_byte('@')
+        return
+    }
+    out.push_str("@@@")
+    out.push_str(s.replace("@@@", "\\@@@"))
+    out.push_str("@@@")
+}
+
+priv fn put_path(mut out: Vec<u8>, s: str) {
+    out.push_byte('<')
+    out.push_str(s)
+    out.push_byte('>')
+}
+
+priv fn put_names(mut out: Vec<u8>, v: [str]) {
+    if v.len() > 1 { out.push_byte('[') }
+    for i in 0..v.len() {
+        if i > 0 { out.push_str(", ") }
+        quote(mut out, v[i])
+    }
+    if v.len() > 1 { out.push_byte(']') }
+}
+
+pub fn put_double(mut out: Vec<u8>, x: f64) {
+    if x.is_nan() || x.is_infinite() || (x.abs() < 1e15 && x.trunc() == x) {
+        put_whole(mut out, x)
+        return
+    }
+    if x < 0.0 { out.push_byte('-') }
+    let s = ""
+    std.text.push_f64_shortest(mut s, x.abs())
+    lay_out(mut out, s)
+}
+
+pub fn put_float(mut out: Vec<u8>, x: f32) {
+    if x.is_nan() || x.is_infinite() || (x.abs() < 16_777_216.0 && x.trunc() == x) {
+        put_whole(mut out, x.to_f64())
+        return
+    }
+    if x < 0.0 { out.push_byte('-') }
+    let s = ""
+    std.text.push_f32_shortest(mut s, x.abs())
+    lay_out(mut out, s)
+}
+
+/// Halves go through a C++ stream, which keeps six digits: `%g`.
+priv fn put_half(mut out: Vec<u8>, x: f32) {
+    if x.is_nan() || x.is_infinite() || (x.abs() < 1000.0 && x.trunc() == x) {
+        put_whole(mut out, x.to_f64())
+        return
+    }
+    if x < 0.0 { out.push_byte('-') }
+    let s = std.text.fmt_f64_sci(x.abs().to_f64(), 5)
+    if x.abs() >= 1e-4 {
+        lay_out(mut out, s)
+        return
+    }
+    // Two digits in the exponent, zeros at the end left out.
+    let mark = s.find("e") ?? s.len()
+    let end = mark
+    while end > 1 && s.byte(end - 1) == '0' { end -= 1 }
+    if s.byte(end - 1) == '.' { end -= 1 }
+    out.push_str(s[..end])
+    let e = formats.scan_i64(s, mark + 1, s.len()).value.abs().to_u64()
+    out.push_str(if e < 10 { "e-0" } else { "e-" })
+    out.push_u64(e)
+}
+
+priv fn put_whole(mut out: Vec<u8>, x: f64) {
+    if x.is_nan() {
+        out.push_str("nan")
+        return
+    }
+    if x.to_bits() >> 63 == 1 { out.push_byte('-') }
+    if x.is_infinite() { out.push_str("inf") } else { out.push_u64(x.abs().to_u64()) }
+}
+
+/// Lays shortest digits in any notation out as double-conversion does for USD: plain from 1e-6 up to
+/// 1e15, else with an exponent without sign or zeros.
+priv fn lay_out(mut out: Vec<u8>, s: str) {
+    let digits: [u8; 32] = [0; 32]
+    let n: u64 = 0
+    let point: i64 = 0
+    let after = false
+    let exp: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '.' { after = true }
+        else if c == 'e' || c == 'E' {
+            let t = i + 1
+            if t < s.len() && s.byte(t) == '+' { t += 1 }
+            exp = formats.scan_i64(s, t, s.len()).value
+            break
+        } else if n > 0 || c != '0' {
+            if n < 32 {
+                digits[n] = c
+                n += 1
+            }
+            if !after { point += 1 }
+        } else if after { point -= 1 }
+        i += 1
+    }
+    while n > 1 && digits[n - 1] == '0' { n -= 1 }
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    let e = point + exp - 1
+    if e < -6 || e >= 15 {
+        out.push_byte(digits[0])
+        if n > 1 {
+            out.push_byte('.')
+            out.push_bytes(digits[1..n])
+        }
+        out.push_byte('e')
+        out.push_i64(e)
+        return
+    }
+    if e < 0 {
+        out.push_str("0.")
+        for _ in 1..(-e).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits[0..n])
+        return
+    }
+    let whole = e.to_u64() + 1
+    if n <= whole {
+        out.push_bytes(digits[0..n])
+        for _ in n..whole { out.push_byte('0') }
+    } else {
+        out.push_bytes(digits[0..whole])
+        out.push_byte('.')
+        out.push_bytes(digits[whole..n])
+    }
+}
+
+@inline
+priv fn put_component(mut out: Vec<u8>, scalar: Scalar, data: Numbers, i: u64) {
+    match data {
+        .Byte(v) => out.push_u64(v[i].to_u64()),
+        .I32(v) => if scalar == .U32 { out.push_u64(v[i].to_u32().to_u64()) } else { out.push_i64(v[i].to_i64()) },
+        .I64(v) => if scalar == .U64 { out.push_u64(v[i].to_u64()) } else { out.push_i64(v[i]) },
+        .F32(v) => if scalar == .F16 { put_half(mut out, v[i]) } else { put_float(mut out, v[i]) },
+        .F64(v) => put_double(mut out, v[i]),
+    }
+}
+
+/// Elements `from..to`, separated by commas.
+priv fn put_elements(mut out: Vec<u8>, kind: Kind, data: Numbers, from: u64, to: u64) {
+    let w = kind.width()
+    let scalar = kind.scalar()
+    let rows = kind.rows()
+    for e in from..to {
+        if e > from { out.push_str(", ") }
+        if w == 1 { put_component(mut out, scalar, data, e) }
+        else if rows > 0 {
+            out.push_str("( ")
+            for r in 0..rows {
+                out.push_str(if r > 0 { ", (" } else { "(" })
+                for c in 0..rows {
+                    if c > 0 { out.push_str(", ") }
+                    put_component(mut out, scalar, data, e * w + r * rows + c)
+                }
+                out.push_byte(')')
+            }
+            out.push_str(" )")
+        } else {
+            // A quaternion is written with its real part first.
+            let turn: u64 = if kind.is_quat() { 3 } else { 0 }
+            out.push_byte('(')
+            for c in 0..w {
+                if c > 0 { out.push_str(", ") }
+                put_component(mut out, scalar, data, e * w + (c + turn) % w)
+            }
+            out.push_byte(')')
+        }
+    }
+}
+
+/// A value that fits a line. Large arrays go through `put_large`.
+pub fn put_value(mut out: Vec<u8>, v: Value) {
+    match v {
+        .Block => out.push_str("None"),
+        .AnimationBlock => out.push_str("AnimationBlock"),
+        .Number { kind, array, data } => {
+            if array { out.push_byte('[') }
+            put_elements(mut out, kind, data, 0, data.len() / kind.width())
+            if array { out.push_byte(']') }
+        },
+        .Word { kind, array, items } => {
+            if array { out.push_byte('[') }
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                if kind == .Asset { put_asset(mut out, items[i]) } else { quote(mut out, items[i]) }
+            }
+            if array { out.push_byte(']') }
+        },
+        .Tokens(items) | .Strings(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                quote(mut out, items[i])
+            }
+            out.push_byte(']')
+        },
+        .Doubles(x) => {
+            out.push_byte('[')
+            for i in 0..x.len() {
+                if i > 0 { out.push_str(", ") }
+                put_double(mut out, x[i])
+            }
+            out.push_byte(']')
+        },
+        _ => out.push_str("None"),
+    }
+}
+
+/// Large arrays are formatted by several threads.
+priv fn put_large(mut p: Pen, v: Value, sink: [u8] -> bool) needs { std.tasks.Tasks } {
+    match v {
+        .Number { kind, array, data } => {
+            let n = data.len() / kind.width()
+            if array && n > SLICE * 2 {
+                p.out.push_byte('[')
+                let from: u64 = 0
+                while from < n && p.going {
+                    let some: Vec<u64> = []
+                    while from < n && some.len() < std.tasks.Tasks.width() * 4 {
+                        some.push(from)
+                        from += SLICE
+                    }
+                    let texts = std.tasks.par_map_dynamic(some, 1) { a => slice_text(kind, data, a, std.num.min(n, a + SLICE)) }
+                    for t in texts {
+                        p.out.push_bytes(t)
+                        flush(mut p, PEN_FULL, sink)
+                    }
+                }
+                p.out.push_byte(']')
+                return
+            }
+        },
+        _ => {},
+    }
+    put_value(mut p.out, v)
+}
+
+/// The text of a slice, with a comma in front unless it is the first.
+priv fn slice_text(kind: Kind, data: Numbers, from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((to - from) * kind.width() * 10)
+    if from > 0 { out.push_str(", ") }
+    put_elements(mut out, kind, data, from, to)
+    out
+}
+
+/// The name of a value's type inside of a dictionary.
+priv fn type_name(v: Value) -> str {
+    match v {
+        .Number { kind, array, .. } | .Word { kind, array, .. } => if array { "${kind.name()}[]" } else { kind.name() },
+        .Tokens(_) => "token[]",
+        .Strings(_) => "string[]",
+        .Doubles(_) => "double[]",
+        _ => "",
+    }
+}
+
+pub fn is_identifier(s: str) -> bool {
+    if s.is_empty() || (s.byte(0) >= '0' && s.byte(0) <= '9') { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c | 0x20 >= 'a' && c | 0x20 <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+priv fn put_dictionary(mut out: Vec<u8>, depth: u64, list: [Entry]) {
+    out.push_str("{\n")
+    let order: Vec<u64> = [i for i in 0..list.len()]
+    order.sort_by { a, b => list[a].name.cmp(list[b].name) }
+    for i in order {
+        let e: view Entry = list[i]
+        let key: Vec<u8> = []
+        if is_identifier(e.name) { key.push_str(e.name) } else { quote(mut key, e.name) }
+        indent(mut out, depth + 1)
+        match e.value {
+            .Dictionary(inner) => {
+                out.push_str("dictionary ")
+                out.push_bytes(key)
+                out.push_str(" = ")
+                put_dictionary(mut out, depth + 1, inner)
+            },
+            _ => {
+                out.push_str(type_name(e.value))
+                out.push_byte(' ')
+                out.push_bytes(key)
+                out.push_str(" = ")
+                put_value(mut out, e.value)
+                out.push_byte('\n')
+            },
+        }
+    }
+    indent(mut out, depth)
+    out.push_str("}\n")
+}
+
+/// Strings and tokens on one line, paths one to a line.
+priv fn put_words_op(mut out: Vec<u8>, depth: u64, name: str, op: ListOp<str>, paths: bool) {
+    if op.is_explicit {
+        put_words(mut out, depth, name, "", op.items, paths)
+        return
+    }
+    if !op.deleted.is_empty() { put_words(mut out, depth, name, "delete ", op.deleted, paths) }
+    if !op.added.is_empty() { put_words(mut out, depth, name, "add ", op.added, paths) }
+    if !op.prepended.is_empty() { put_words(mut out, depth, name, "prepend ", op.prepended, paths) }
+    if !op.appended.is_empty() { put_words(mut out, depth, name, "append ", op.appended, paths) }
+    if !op.ordered.is_empty() { put_words(mut out, depth, name, "reorder ", op.ordered, paths) }
+}
+
+priv fn put_words(mut out: Vec<u8>, depth: u64, name: str, how: str, items: [str], paths: bool) {
+    indent(mut out, depth)
+    out.push_str("$how$name = ")
+    if items.is_empty() {
+        out.push_str("None\n")
+        return
+    }
+    if !paths {
+        out.push_byte('[')
+        for i in 0..items.len() {
+            if i > 0 { out.push_str(", ") }
+            quote(mut out, items[i])
+        }
+        out.push_str("]\n")
+        return
+    }
+    if items.len() == 1 {
+        put_path(mut out, items[0])
+        out.push_byte('\n')
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..items.len() {
+        indent(mut out, depth + 1)
+        put_path(mut out, items[i])
+        out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" })
+    }
+    indent(mut out, depth)
+    out.push_str("]\n")
+}
+
+priv fn put_ints_op(mut out: Vec<u8>, depth: u64, name: str, kind: Kind, op: ListOp<i64>) {
+    if op.is_explicit { put_int_list(mut out, depth, name, "", kind, op.items); return }
+    if !op.deleted.is_empty() { put_int_list(mut out, depth, name, "delete ", kind, op.deleted) }
+    if !op.added.is_empty() { put_int_list(mut out, depth, name, "add ", kind, op.added) }
+    if !op.prepended.is_empty() { put_int_list(mut out, depth, name, "prepend ", kind, op.prepended) }
+    if !op.appended.is_empty() { put_int_list(mut out, depth, name, "append ", kind, op.appended) }
+    if !op.ordered.is_empty() { put_int_list(mut out, depth, name, "reorder ", kind, op.ordered) }
+}
+
+priv fn put_int_list(mut out: Vec<u8>, depth: u64, name: str, how: str, kind: Kind, items: [i64]) {
+    indent(mut out, depth)
+    out.push_str("$how$name = ")
+    if items.is_empty() {
+        out.push_str("None\n")
+        return
+    }
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        match kind {
+            .UInt => out.push_u64(items[i].to_u32().to_u64()),
+            .UInt64 => out.push_u64(items[i].to_u64()),
+            _ => out.push_i64(items[i]),
+        }
+    }
+    out.push_str("]\n")
+}
+
+priv fn put_offset(mut out: Vec<u8>, depth: u64, lines: bool, o: Offset) {
+    if o.offset == 0.0 && o.scale == 1.0 { return }
+    if !lines { out.push_str(" (") }
+    if o.offset != 0.0 {
+        if lines { indent(mut out, depth) }
+        out.push_str("offset = ")
+        put_double(mut out, o.offset)
+        if lines { out.push_byte('\n') }
+    }
+    if o.scale != 1.0 {
+        if !lines && o.offset != 0.0 { out.push_str("; ") }
+        if lines { indent(mut out, depth) }
+        out.push_str("scale = ")
+        put_double(mut out, o.scale)
+        if lines { out.push_byte('\n') }
+    }
+    if !lines { out.push_byte(')') }
+}
+
+priv fn put_reference(mut out: Vec<u8>, depth: u64, r: Reference) {
+    if !r.asset.is_empty() {
+        put_asset(mut out, r.asset)
+        if !r.path.is_empty() { put_path(mut out, r.path) }
+    } else { put_path(mut out, r.path) }
+    let lines = !r.data.is_empty()
+    if lines { out.push_str(" (\n") }
+    put_offset(mut out, depth + 1, lines, r.offset)
+    if lines {
+        indent(mut out, depth + 1)
+        out.push_str("customData = ")
+        put_dictionary(mut out, depth + 1, r.data)
+        indent(mut out, depth)
+        out.push_byte(')')
+    }
+}
+
+priv fn put_references(mut out: Vec<u8>, depth: u64, name: str, op: ListOp<Reference>) {
+    if op.is_explicit { put_reference_list(mut out, depth, name, "", op.items); return }
+    if !op.deleted.is_empty() { put_reference_list(mut out, depth, name, "delete ", op.deleted) }
+    if !op.added.is_empty() { put_reference_list(mut out, depth, name, "add ", op.added) }
+    if !op.prepended.is_empty() { put_reference_list(mut out, depth, name, "prepend ", op.prepended) }
+    if !op.appended.is_empty() { put_reference_list(mut out, depth, name, "append ", op.appended) }
+    if !op.ordered.is_empty() { put_reference_list(mut out, depth, name, "reorder ", op.ordered) }
+}
+
+priv fn put_reference_list(mut out: Vec<u8>, depth: u64, name: str, how: str, items: [Reference]) {
+    indent(mut out, depth)
+    out.push_str("$how$name = ")
+    if items.is_empty() {
+        out.push_str("None\n")
+        return
+    }
+    if items.len() == 1 && items[0].data.is_empty() {
+        put_reference(mut out, 0, items[0])
+        out.push_byte('\n')
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..items.len() {
+        indent(mut out, depth + 1)
+        put_reference(mut out, depth + 1, items[i])
+        out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" })
+    }
+    indent(mut out, depth)
+    out.push_str("]\n")
+}
+
+priv fn put_sublayers(mut out: Vec<u8>, l: Layer, root: u64, paths: [str]) {
+    out.push_str("    subLayers = [\n")
+    let offsets: Vec<Offset> = []
+    if l.get(root, "subLayerOffsets") is .Some(v) { offsets = offsets_of(v) }
+    for i in 0..paths.len() {
+        out.push_str("        ")
+        put_asset(mut out, paths[i])
+        if i < offsets.len() { put_offset(mut out, 0, false, offsets[i]) }
+        out.push_str(if i + 1 < paths.len() { ",\n" } else { "\n" })
+    }
+    out.push_str("    ]\n")
+}
+
+pub fn offsets_of(v: Value) -> Vec<Offset> { match v { .Offsets(x) => x.clone(), _ => [] } }
+
+/// `from` is the prim the paths are written relative to, empty for a layer.
+priv fn put_relocates(mut out: Vec<u8>, depth: u64, v: Value, from: str) {
+    let list: Vec<(str, str)> = match v { .Relocates(x) => x.clone(), _ => [] }
+    if !from.is_empty() { list.sort_by { a, b => sort_key(a.0).cmp(sort_key(b.0)) } }
+    indent(mut out, depth)
+    out.push_str("relocates = {\n")
+    for i in 0..list.len() {
+        indent(mut out, depth + 1)
+        put_path(mut out, relative_path(list[i].0, from))
+        out.push_str(": ")
+        put_path(mut out, relative_path(list[i].1, from))
+        if i + 1 < list.len() { out.push_str(", ") }
+        out.push_byte('\n')
+    }
+    indent(mut out, depth)
+    out.push_str("}\n")
+}
+
+priv fn relative_path(path: str, from: str) -> str {
+    if !from.is_empty() && path.starts_with("$from/") { path[from.len() + 1..].clone() } else { path.clone() }
+}
+
+priv fn put_comment(mut out: Vec<u8>, l: Layer, spec: u64, depth: u64) {
+    let .Some(v) = l.get(spec, "comment") else { return }
+    let words = v.word() ?? ""
+    if words.is_empty() { return }
+    indent(mut out, depth)
+    quote(mut out, words)
+    out.push_byte('\n')
+}
+
+/// `Sdf_WriteSimpleField`: a field without a form of its own.
+priv fn put_field(mut out: Vec<u8>, depth: u64, name: str, v: Value) {
+    match v {
+        .TokenList(op) | .StringList(op) => put_words_op(mut out, depth, name, op, false),
+        .PathList(op) => put_words_op(mut out, depth, name, op, true),
+        .IntList { kind, list } => put_ints_op(mut out, depth, name, kind, list),
+        .Dictionary(list) => {
+            indent(mut out, depth)
+            out.push_str("$name = ")
+            put_dictionary(mut out, depth, list)
+        },
+        .Unregistered(inner) => {
+            if inner.is_empty() { return }
+            indent(mut out, depth)
+            out.push_str("$name = ")
+            match inner[0] {
+                .Dictionary(list) => put_dictionary(mut out, depth, list),
+                _ => {
+                    out.push_str(inner[0].word() ?? "")
+                    out.push_byte('\n')
+                },
+            }
+        },
+        .Number { kind, array, .. } if kind == .Bool && !array => {
+            indent(mut out, depth)
+            out.push_str("$name = ${v.is_true()}\n")
+        },
+        _ => {
+            indent(mut out, depth)
+            out.push_str("$name = ")
+            put_value(mut out, v)
+            out.push_byte('\n')
+        },
+    }
+}
+
+/// What the fields in parentheses are called, in the order they are written.
+priv fn metadata(l: Layer, spec: u64) -> Vec<str> {
+    let hidden: [str] = match l.specs[spec].kind {
+        .Attribute => ["custom", "variability", "typeName", "default", "timeSamples", "spline", "connectionPaths", "connectionChildren", "comment"],
+        .Relationship => ["custom", "variability", "typeName", "default", "targetPaths", "targetChildren", "comment"],
+        _ => ["specifier", "typeName", "comment", "primChildren", "primOrder", "properties", "propertyOrder", "variantSetChildren", "variantChildren"],
+    }
+    let names: Vec<str> = []
+    for f in l.specs[spec].fields { if !hidden.any({ h => h == f.name }) { names.push(f.name.clone()) } }
+    names.sort_by { a, b => dictionary_order(a, b) }
+    names
+}
+
+/// The fields in parentheses behind a name. Says whether there were any.
+priv fn put_metadata(mut out: Vec<u8>, l: Layer, spec: u64, depth: u64) -> bool {
+    let names = metadata(l, spec)
+    let note = if l.get(spec, "comment") is .Some(v) { v.word() ?? "" } else { "" }
+    if names.is_empty() && note.is_empty() { return false }
+    out.push_str(" (\n")
+    put_comment(mut out, l, spec, depth + 1)
+    for n in names { if l.get(spec, n) is .Some(v) { put_known(mut out, l, spec, depth + 1, n, v) } }
+    indent(mut out, depth)
+    out.push_byte(')')
+    true
+}
+
+/// What a single payload of an old file stands for. An empty one says there is none.
+pub fn payload_op(r: Reference) -> ListOp<Reference> {
+    let op: ListOp<Reference> = ListOp { is_explicit: true }
+    if !(r.asset.is_empty() && r.path.is_empty()) { op.items.push(r.clone()) }
+    op
+}
+
+priv fn put_known(mut out: Vec<u8>, l: Layer, spec: u64, depth: u64, name: str, v: Value) {
+    match name {
+        "documentation" => {
+            indent(mut out, depth)
+            out.push_str("doc = ")
+            quote(mut out, v.word() ?? "")
+            out.push_byte('\n')
+        },
+        "permission" => {
+            indent(mut out, depth)
+            out.push_str(if v is .Permission(p) && p == 1 { "permission = private\n" } else { "permission = public\n" })
+        },
+        "symmetryFunction" => {
+            indent(mut out, depth)
+            out.push_str("symmetryFunction = ${v.word() ?? ""}\n")
+        },
+        "displayUnit" => {
+            indent(mut out, depth)
+            out.push_str("displayUnit = ${v.word() ?? ""}\n")
+        },
+        "payload" => match v {
+            .Payloads(op) => put_references(mut out, depth, name, op),
+            .Payload(r) => put_references(mut out, depth, name, payload_op(r)),
+            _ => {},
+        },
+        "references" => if v is .References(op) { put_references(mut out, depth, name, op) },
+        "inheritPaths" => if v is .PathList(op) { put_words_op(mut out, depth, "inherits", op, true) },
+        "specializes" => if v is .PathList(op) { put_words_op(mut out, depth, name, op, true) },
+        "variantSetNames" => if v is .StringList(op) { put_set_names(mut out, depth, op) },
+        "variantSelection" => if v is .Variants(list) {
+            if !list.is_empty() {
+                indent(mut out, depth)
+                out.push_str("variants = ")
+                put_dictionary(mut out, depth, list)
+            }
+        },
+        "relocates" => put_relocates(mut out, depth, v, l.specs[spec].path),
+        "prefixSubstitutions" | "suffixSubstitutions" => if v is .Dictionary(list) {
+            indent(mut out, depth)
+            out.push_str("$name = {\n")
+            for i in 0..list.len() {
+                indent(mut out, depth + 1)
+                quote(mut out, list[i].name)
+                out.push_str(": ")
+                quote(mut out, list[i].value.word() ?? "")
+                if i + 1 < list.len() { out.push_str(", ") }
+                out.push_byte('\n')
+            }
+            indent(mut out, depth)
+            out.push_str("}\n")
+        },
+        _ => put_field(mut out, depth, name, v),
+    }
+}
+
+priv fn put_set_names(mut out: Vec<u8>, depth: u64, op: ListOp<str>) {
+    let ways: [(str, Vec<str>); 6] = [("", op.items.clone()), ("delete ", op.deleted.clone()), ("add ", op.added.clone()), ("prepend ", op.prepended.clone()), ("append ", op.appended.clone()), ("reorder ", op.ordered.clone())]
+    for i in 0..ways.len() {
+        if (i == 0) != op.is_explicit || (i > 0 && ways[i].1.is_empty()) { continue }
+        indent(mut out, depth)
+        out.push_str("${ways[i].0}variantSets = ")
+        put_names(mut out, ways[i].1)
+        out.push_byte('\n')
+    }
+}
+
+priv fn put_prim(mut p: Pen, l: Layer, spec: u64, depth: u64, sink: [u8] -> bool) needs { std.tasks.Tasks } {
+    let how: u8 = match l.get(spec, "specifier") { .Some(v) => if v is .Specifier(x) { x } else { 1 }, .None => 1 }
+    let kind = if l.get(spec, "typeName") is .Some(v) { v.word() ?? "" } else { "" }
+    if kind == "__AnyType__" { kind = "" }
+    indent(mut p.out, depth)
+    p.out.push_str(if how == 0 { "def " } else if how == 2 { "class " } else { "over " })
+    if !kind.is_empty() {
+        p.out.push_str(kind)
+        p.out.push_byte(' ')
+    }
+    quote(mut p.out, name_of(l.specs[spec].path))
+    let _ = put_metadata(mut p.out, l, spec, depth)
+    p.out.push_byte('\n')
+    indent(mut p.out, depth)
+    p.out.push_str("{\n")
+    put_body(mut p, l, spec, depth, sink)
+    indent(mut p.out, depth)
+    p.out.push_str("}\n")
+    flush(mut p, PEN_FULL, sink)
+}
+
+priv fn put_body(mut p: Pen, l: Layer, spec: u64, depth: u64, sink: [u8] -> bool) needs { std.tasks.Tasks } {
+    for (field, title) in [("propertyOrder", "properties"), ("primOrder", "nameChildren")] {
+        let names = l.names(spec, field)
+        if names.len() > 1 {
+            indent(mut p.out, depth + 1)
+            p.out.push_str("reorder $title = ")
+            put_names(mut p.out, names)
+            p.out.push_byte('\n')
+        }
+    }
+    let properties = children(l, spec, "properties")
+    let names: Vec<str> = [name_of(l.specs[i].path) for i in properties]
+    let order: Vec<u64> = [i for i in 0..properties.len()]
+    order.sort_by { a, b => dictionary_order(names[a], names[b]) }
+    for i in order {
+        let s = properties[i]
+        if l.specs[s].kind == .Relationship { put_relationship(mut p.out, l, s, names[i], depth + 1) }
+        else if l.specs[s].kind == .Attribute { put_attribute(mut p, l, s, names[i], depth + 1, sink) }
+        flush(mut p, PEN_FULL, sink)
+        if !p.going { return }
+    }
+    let below = children(l, spec, "primChildren")
+    if !properties.is_empty() && !below.is_empty() { p.out.push_byte('\n') }
+    for i in 0..below.len() {
+        if i > 0 { p.out.push_byte('\n') }
+        put_prim(mut p, l, below[i], depth + 1, sink)
+        if !p.going { return }
+    }
+    for set in children(l, spec, "variantSetChildren") {
+        let variants = children(l, set, "variantChildren")
+        if variants.is_empty() { continue }
+        variants.sort_by { a, b => l.specs[a].path.cmp(l.specs[b].path) }
+        indent(mut p.out, depth + 1)
+        p.out.push_str("variantSet ")
+        let (set_name, _) = selection_of(l.specs[set].path)
+        quote(mut p.out, set_name)
+        p.out.push_str(" = {\n")
+        for v in variants {
+            let (_, name) = selection_of(l.specs[v].path)
+            indent(mut p.out, depth + 2)
+            quote(mut p.out, name)
+            let _ = put_metadata(mut p.out, l, v, depth + 2)
+            p.out.push_str(" {\n")
+            put_body(mut p, l, v, depth + 2, sink)
+            p.out.push_byte('\n')
+            indent(mut p.out, depth + 2)
+            p.out.push_str("}\n")
+        }
+        indent(mut p.out, depth + 1)
+        p.out.push_str("}\n")
+    }
+}
+
+/// The set and the variant of a path that ends in `{set=variant}`.
+pub fn selection_of(path: str) -> (str, str) {
+    if !path.ends_with("}") { return ("", "") }
+    let name = name_of(path)
+    let eq = name.find("=") catch { std.NotFound {} => return (name[1..name.len() - 1].clone(), "") }
+    (name[1..eq].clone(), name[eq + 1..name.len() - 1].clone())
+}
+
+priv fn is_uniform(l: Layer, spec: u64) -> bool {
+    let .Some(v) = l.get(spec, "variability") else { return false }
+    v is .Variability(x) && x == 1
+}
+
+priv fn put_attribute(mut p: Pen, l: Layer, spec: u64, name: str, depth: u64, sink: [u8] -> bool) needs { std.tasks.Tasks } {
+    let kind = if l.get(spec, "typeName") is .Some(v) { v.word() ?? "" } else { "" }
+    let head = if is_uniform(l, spec) { "uniform $kind $name" } else { "$kind $name" }
+    let custom = if l.get(spec, "custom") is .Some(v) { v.is_true() } else { false }
+    let more = !metadata(l, spec).is_empty() || (if l.get(spec, "comment") is .Some(v) { !(v.word() ?? "").is_empty() } else { false })
+    let plain = l.get(spec, "default")
+    let samples = l.get(spec, "timeSamples")
+    let wires = l.get(spec, "connectionPaths")
+    let spline = l.get(spec, "spline")
+    if more || custom || plain is .Some(_) || (samples is .None && wires is .None && spline is .None) {
+        indent(mut p.out, depth)
+        if custom { p.out.push_str("custom ") }
+        p.out.push_str(head)
+        if plain is .Some(v) {
+            p.out.push_str(" = ")
+            put_large(mut p, v, sink)
+        }
+        let _ = put_metadata(mut p.out, l, spec, depth)
+        p.out.push_byte('\n')
+    }
+    if samples is .Some(s) {
+        indent(mut p.out, depth)
+        p.out.push_str("$head.timeSamples = {\n")
+        match s {
+            .Samples { times, values } => for i in 0..times.len() {
+                indent(mut p.out, depth + 1)
+                put_double(mut p.out, times[i])
+                p.out.push_str(": ")
+                put_large(mut p, l.values[values[i].to_u64()], sink)
+                p.out.push_str(",\n")
+                flush(mut p, PEN_FULL, sink)
+            },
+            _ => {},
+        }
+        indent(mut p.out, depth)
+        p.out.push_str("}\n")
+    }
+    if wires is .Some(v) { if v is .PathList(op) { put_targets(mut p.out, depth, "", "$head.connect", op, true) } }
+}
+
+/// Connections and targets: one on the line, more in brackets.
+priv fn put_targets(mut out: Vec<u8>, depth: u64, custom: str, head: str, op: ListOp<str>, wires: bool) {
+    if op.is_explicit {
+        if wires { put_target_list(mut out, depth, "$custom$head", op.items, wires) }
+        return
+    }
+    if !op.deleted.is_empty() { put_target_list(mut out, depth, "delete $head", op.deleted, wires) }
+    if !op.added.is_empty() { put_target_list(mut out, depth, "add $head", op.added, wires) }
+    if !op.prepended.is_empty() { put_target_list(mut out, depth, "prepend $head", op.prepended, wires) }
+    if !op.appended.is_empty() { put_target_list(mut out, depth, "append $head", op.appended, wires) }
+    if !op.ordered.is_empty() { put_target_list(mut out, depth, "reorder $head", op.ordered, wires) }
+}
+
+priv fn put_target_list(mut out: Vec<u8>, depth: u64, head: str, items: [str], newline: bool) {
+    indent(mut out, depth)
+    out.push_str("$head = ")
+    if items.is_empty() { out.push_str("None") }
+    else if items.len() == 1 { put_path(mut out, items[0]) }
+    else {
+        out.push_str("[\n")
+        for x in items {
+            indent(mut out, depth + 1)
+            put_path(mut out, x)
+            out.push_str(",\n")
+        }
+        indent(mut out, depth)
+        out.push_byte(']')
+    }
+    if newline { out.push_byte('\n') }
+}
+
+priv fn put_relationship(mut out: Vec<u8>, l: Layer, spec: u64, name: str, depth: u64) {
+    let head = if is_uniform(l, spec) { "rel $name" } else { "varying rel $name" }
+    let custom = if l.get(spec, "custom") is .Some(v) { v.is_true() } else { false }
+    let more = !metadata(l, spec).is_empty() || (if l.get(spec, "comment") is .Some(v) { !(v.word() ?? "").is_empty() } else { false })
+    let op: ListOp<str> = ListOp {}
+    let some = false
+    if l.get(spec, "targetPaths") is .Some(v) {
+        if v is .PathList(x) {
+            op = x.clone()
+            some = true
+        }
+    }
+    let edits = some && !op.is_explicit && op.deleted.len() + op.added.len() + op.prepended.len() + op.appended.len() + op.ordered.len() > 0
+    if more || (some && op.is_explicit) || (!edits && !custom) {
+        let start = if custom { "custom $head" } else { head.clone() }
+        if some && op.is_explicit { put_target_list(mut out, depth, start, op.items, false) } else {
+            indent(mut out, depth)
+            out.push_str(start)
+        }
+        let _ = put_metadata(mut out, l, spec, depth)
+        out.push_byte('\n')
+    } else if custom {
+        indent(mut out, depth)
+        out.push_str("custom $head\n")
+    }
+    if edits { put_targets(mut out, depth, "", head, op, true) }
+}
+
+test "numbers print as USD prints them" {
+    let cases: [(f64, str); 12] = [
+        (0.1, "0.1"), (-0.0, "-0"), (1e15, "1e15"), (123_456_789_012_345.0, "123456789012345"), (1e-6, "0.000001"), (1.5e-7, "1.5e-7"),
+        (-2.5, "-2.5"), (1.25e20, "1.25e20"), (std.f64.INFINITY, "inf"), (std.f64.NEG_INFINITY, "-inf"), (1e-300, "1e-300"), (0.3333333333333333, "0.3333333333333333"),
+    ]
+    let wrong: Vec<str> = []
+    for c in cases {
+        let out: Vec<u8> = []
+        put_double(mut out, c.0)
+        let s = formats.text_of(out)
+        if s != c.1 { wrong.push("$s for ${c.1}") }
+    }
+    assert wrong == []
+}
