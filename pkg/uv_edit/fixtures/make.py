@@ -273,6 +273,105 @@ def change_mode(rng, obj, case):
     return {"type": rng.choice([m for m in UV_MODES if m != case["rules"]["uv_mode"]])}
 
 
+def matrix_of(m):
+    return [r(x) for row in m for x in row]
+
+
+def images(rng, obj, case):
+    case["materials"] = ["a", "b", "a"]
+    if rng.random() < 0.5:
+        case["images"] = {"a": rng.choice(([512, 256], [300, 900])), "b": [64, 64]}
+
+
+def turned(rng):
+    from mathutils import Euler, Matrix
+    return Matrix.Translation([rng.uniform(-1, 1) for _ in range(3)]) @ Euler([rng.uniform(-3, 3) for _ in range(3)]).to_matrix().to_4x4()
+
+
+def look(rng, case, camera=False):
+    from mathutils import Euler, Matrix
+    case["matrix"] = matrix_of(turned(rng))
+    if rng.random() < 0.7 or camera:
+        view = Matrix.Translation((0, 0, -rng.uniform(6, 12))) @ Euler([rng.uniform(-3, 3) for _ in range(3)]).to_matrix().to_4x4()
+        near, far, side = 0.1, 100.0, oracle.PIXELS[1] / oracle.PIXELS[0]
+        win = Matrix(((2.0, 0, 0, 0), (0, 2.0 / side, 0, 0), (0, 0, -(far + near) / (far - near), -2 * far * near / (far - near)), (0, 0, -1, 0)))
+        case["view3d"] = {"view": matrix_of(view), "perspective": matrix_of(win @ view), "through_camera": camera and rng.random() < 0.6}
+        case["pivot3d"] = rng.choice(("BOUNDING_BOX_CENTER", "MEDIAN_POINT", "CURSOR", "INDIVIDUAL_ORIGINS", "ACTIVE_ELEMENT"))
+        case["cursor3d"] = [r(rng.uniform(-1, 1)) for _ in range(3)]
+    elif rng.random() < 0.6:
+        case["space"] = {}
+
+
+def fitted(rng, **more):
+    return {**more, "correct_aspect": rng.random() < 0.6, "clip_to_bounds": rng.random() < 0.3, "scale_to_bounds": rng.random() < 0.3}
+
+
+def cube(rng, obj, case):
+    images(rng, obj, case)
+    look(rng, case)
+    return fitted(rng, **({"cube_size": r(rng.uniform(0.5, 3))} if rng.random() < 0.5 else {}))
+
+
+def round_project(radius):
+    def props(rng, obj, case):
+        images(rng, obj, case)
+        look(rng, case)
+        marks(rng, obj, case)
+        case["seams"] = case["seams"] if rng.random() < 0.7 else []
+        return fitted(rng, direction=rng.choice(("VIEW_ON_EQUATOR", "VIEW_ON_POLES", "ALIGN_TO_OBJECT")), align=rng.choice(("POLAR_ZX", "POLAR_ZY")),
+                      pole=rng.choice(("PINCH", "FAN")), seam=rng.random() < 0.5, **({"radius": r(rng.uniform(0.5, 2))} if radius else {}))
+    return props
+
+
+def from_view(rng, obj, case):
+    images(rng, obj, case)
+    look(rng, case, camera=True)
+    m = turned(rng)
+    m.translation *= 4
+    case["camera"] = {"matrix": matrix_of(m), "type": rng.choice(("PERSP", "ORTHO")), "lens": r(rng.uniform(20, 90)), "ortho_scale": r(rng.uniform(2, 8)), "shift": [r(rng.uniform(-0.2, 0.2)), r(rng.uniform(-0.2, 0.2))]}
+    return fitted(rng, orthographic=rng.random() < 0.3, camera_bounds=rng.random() < 0.5)
+
+
+def smart(rng, obj, case):
+    images(rng, obj, case)
+    if rng.random() < 0.5:
+        case["space"] = {}
+    marks(rng, obj, case)
+    return {"angle_limit": r(rng.uniform(0.3, 1.5)), "area_weight": rng.choice((0.0, 0.5, 1.0)), "island_margin": rng.choice((0.0, 0.02)), "correct_aspect": rng.random() < 0.6,
+            "scale_to_bounds": rng.random() < 0.3, "margin_method": rng.choice(("SCALED", "ADD", "FRACTION")), "rotate_method": rng.choice(("AXIS_ALIGNED", "AXIS_ALIGNED_X", "AXIS_ALIGNED_Y"))}
+
+
+def pack(rng, obj, case):
+    images(rng, obj, case)
+    if rng.random() < 0.8:
+        with_space(rng, obj, case)
+        case["space"].update(tiles=rng.choice(([1, 1], [3, 2])), cursor=[r(rng.uniform(-1, 3)), r(rng.uniform(-1, 2))])
+    margin = rng.choice(("SCALED", "ADD", "FRACTION"))
+    # Together with pins a fraction can take Blender minutes.
+    return {"udim_source": rng.choice(("CLOSEST_UDIM", "ACTIVE_UDIM", "ORIGINAL_AABB", "CUSTOM_REGION")), "rotate": rng.random() < 0.8, "rotate_method": rng.choice(("ANY", "CARDINAL", "AXIS_ALIGNED", "AXIS_ALIGNED_X", "AXIS_ALIGNED_Y")),
+            "scale": rng.random() < 0.8, "merge_overlap": rng.random() < 0.3, "margin_method": margin, "margin": rng.choice((0.001, 0.02)),
+            "pin": margin != "FRACTION" and rng.random() < 0.5, "pin_method": rng.choice(("SCALE", "ROTATION", "ROTATION_SCALE", "LOCKED")), "shape_method": rng.choice(("CONCAVE", "CONVEX", "AABB"))}
+
+
+def unwrap(rng, obj, case):
+    images(rng, obj, case)
+    case["seams"] = some(rng, range(obj["edge count"]), rng.choice((0.1, 0.3)))
+    if rng.random() < 0.5:
+        case["space"] = {}
+    return {"method": rng.choice(("ANGLE_BASED", "CONFORMAL", "MINIMUM_STRETCH")), "fill_holes": rng.random() < 0.5, "correct_aspect": rng.random() < 0.6, "use_original_bounds": rng.random() < 0.2,
+            "margin_method": rng.choice(("SCALED", "ADD", "FRACTION")), "margin": rng.choice((0.001, 0.02)), "iterations": rng.choice((1, 10)), "no_flip": rng.random() < 0.3}
+
+
+def average(rng, obj, case):
+    images(rng, obj, case)
+    return {"scale_uv": rng.random() < 0.5, "shear": rng.random() < 0.5}
+
+
+def stretch(rng, obj, case):
+    images(rng, obj, case)
+    return {"fill_holes": rng.random() < 0.5, "blend": rng.choice((0.0, 0.3)), "iterations": rng.choice((1, 4))}
+
+
 # For each operator: how many cases, what makes its properties, and what the objects need.
 SETS = {
     "select_all": (40, lambda rng, o, c: {"action": rng.choice(("TOGGLE", "SELECT", "DESELECT", "INVERT", "INVERT"))}, {}),
@@ -292,8 +391,22 @@ SETS = {
     "select_box": (90, pinned_box, {"pins": 0.3}),
     "select_circle": (70, circle, {}),
     "select_lasso": (70, lasso, {}),
+    "cube_project": (30, cube, {"part": 0.6}),
+    "sphere_project": (50, round_project(False), {"part": 0.7}),
+    "cylinder_project": (50, round_project(True), {"part": 0.7}),
+    "project_from_view": (40, from_view, {"part": 0.6}),
+    "reset": (12, lambda rng, o, c: {}, {"part": 0.6}),
+    "smart_project": (40, smart, {"part": 0.8}),
+    "pack_islands": (70, pack, {"part": 0.8, "pins": 0.05}),
+    "unwrap": (60, unwrap, {"part": 0.8, "pins": 0.05}),
+    "average_islands_scale": (30, average, {"part": 0.8}),
+    "minimize_stretch": (30, stretch, {"part": 0.8, "pins": 0.05}),
     "select_similar": (90, similar, {"part": 0.12, "pins": 0.3, "space": True}),
 }
+
+
+# Cases that take Blender more than 20 seconds. The port ends on them too, but as slowly on some.
+SLOW = {"pack_islands": (2, 9, 16, 23, 33, 58)}
 
 
 def make(name):
@@ -321,6 +434,8 @@ def make(name):
             if name == "select_similar":
                 case["others"][0]["materials"] = ["b"]
         case["may_cancel"] = True
+        if i in SLOW.get(name, ()):
+            continue
         lines.append(json.dumps(case, separators=(",", ":")))
     with open(os.path.join(HERE, name + ".jsonl"), "w") as f:
         f.write("\n".join(lines) + "\n")

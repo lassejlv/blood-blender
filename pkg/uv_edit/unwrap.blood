@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the unwrap, pack, stretch and scale operators of
+// source/blender/editors/uvedit/uvedit_unwrap_ops.cc over the maths of `uv`.
+
+namespace uv_edit
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum UnwrapMethod {
+    AngleBased,
+    @std.Default(default)
+    Conformal,
+    MinimumStretch,
+}
+
+/// Unwrap the mesh of the object being edited
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "uv.unwrap", name: "Unwrap")
+pub struct Unwrap {
+    /// Unwrapping method (Angle Based usually gives better results than Conformal, while being somewhat slower)
+    method: UnwrapMethod = .Conformal,
+    /// Virtually fill holes in mesh before unwrapping, to better avoid overlaps and preserve symmetry
+    fill_holes: bool = false,
+    /// Map UVs taking aspect ratio of the image associated with the material into account
+    correct_aspect: bool = true,
+    /// Map UVs taking vertex position after Subdivision Surface modifier has been applied
+    @core.Rna(name: "Use Subdivision Surface")
+    use_subsurf_data: bool = false,
+    /// Unwrap islands into their original bounds, instead of re-packing
+    @core.Rna(name: "Original Bounds")
+    use_original_bounds: bool = false,
+    margin_method: PackIslandsMarginMethod = .Scaled,
+    /// Space between islands
+    @core.Rna(min: "0.0", max: "1.0", unit: "factor")
+    margin: f32 = 0.001,
+    /// Prevent flipping UV's, flipping may lower distortion depending on the position of pins
+    no_flip: bool = false,
+    /// Number of iterations when "Minimum Stretch" method is used
+    @core.Rna(min: "0", max: "10000", soft_min: "1", soft_max: "30")
+    iterations: i32 = 10,
+    /// Whether to take into account per-vertex importance weights
+    @core.Rna(name: "Importance Weights")
+    use_weights: bool = false,
+    /// Vertex group name for importance weights (modulating the deform)
+    weight_group: str = "uv_importance",
+    /// How much influence the weightmap has for weighted parameterization, 0 being no influence
+    @core.Rna(min: "-10000.0", max: "10000.0", soft_min: "-10.0", soft_max: "10.0")
+    weight_factor: f32 = 1.0,
+}
+
+impl ops.Operator for Unwrap {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let here = space(c).here
+        let scope = Scope { faces: !here || !rules(c).sync, uvs: here }
+        let s = open_with_maps(mut c, false)
+        if !s.has_work(scope) { return .Cancelled }
+        c.update()
+        for object in s.objects {
+            let m = c.graph.matrix_world(object)
+            let size = [m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length()]
+            if (size[0] - size[1]).abs() >= 1e-4 || (size[1] - size[2]).abs() >= 1e-4 {
+                c.info("Object has non-uniform scale, unwrap will operate on a non-scaled version of the mesh")
+                break
+            }
+            if m.determinant() < 0.0 { c.info("Object has negative scale, unwrap will operate on a non-flipped version of the mesh"); break }
+        }
+        if p.use_subsurf_data { c.warn("Unwrapping after Subdivision Surface is not ported yet: this unwraps the mesh without it") }
+        let bounds = p.use_original_bounds
+        if bounds && !s.stitch(uv.stitch.Options {}, true, 0) {
+            c.warn("Original Bounds could not stitch islands, ignoring")
+            bounds = false
+        }
+        let count = uv.param.Count {}
+        let how = uv.UnwrapOptions {
+            method: match p.method { .AngleBased => .AngleBased, .Conformal => .Conformal, .MinimumStretch => .MinimumStretch }
+            fill_holes: p.fill_holes, use_original_bounds: bounds, only_selected_uvs: scope.uvs
+            iterations: p.iterations.to_u32(), no_flip: p.no_flip, weight_factor: p.weight_factor
+        }
+        for i in 0..s.all.len() {
+            let a = s.all[i].flat()
+            if a.faces.is_empty() { continue }
+            let marks = uv.Marks { seams: a.seams.clone(), pins: a.pins.clone(), corners: a.corners.clone() }
+            if scope.faces { marks.faces = a.selected.clone() }
+            if p.use_weights && p.weight_group != "" { marks.weights = s.all[i].weights(c, s.objects[i], p.weight_group) }
+            how.aspect_y = if p.correct_aspect { s.all[i].aspect } else { 1.0 }
+            let n = uv.unwrap(a.solid.mesh(), mut a.uvs, marks, how)
+            count.changed += n.changed
+            count.failed += n.failed
+            s.all[i].take_uvs(a, 0)
+        }
+        if !bounds {
+            s.pack(.Square, uv.pack.Params {
+                rotate_method: .Any, pin_method: .Ignore, margin_method: p.margin_method.of(), margin: p.margin
+                only_selected_faces: scope.faces, only_selected_uvs: scope.uvs, pin_unselected: scope.uvs
+                use_seams: true, correct_aspect: p.correct_aspect, ..uv.pack.Params {}
+            })
+        }
+        if count.failed == 0 && count.changed == 0 { c.warn("Unwrap could not solve any island(s), edge seams may need to be added") }
+        else if count.failed > 0 { c.warn("Unwrap failed to solve ${count.failed} of ${count.changed + count.failed} island(s), edge seams may need to be added") }
+        s.save(mut c)
+        .Finished
+    }
+}
+
+/// The weight of each vertex in a vertex group.
+priv fn Sheet.weights(s: Sheet, c: ops.Context, object: core.Ptr, group: str) -> Vec<f32> {
+    let m = c.doc.main.meshes.at(c.doc.main.objects.at(object).data)
+    let .Some(g) = m.vertex_groups.find_index({ x => x.name == group }) else { return Vec.filled(m.verts_num(), 1.0) }
+    let out = Vec.filled(m.verts_num(), 0.0f32)
+    if !m.weight_offsets.is_empty() {
+        for v in 0..out.len() { for k in m.weight_offsets[v].to_u64()..m.weight_offsets[v + 1].to_u64() { if m.weights[k].group.to_u64() == g { out[v] = m.weights[k].weight } } }
+    }
+    out
+}
+
+/// Packs the islands of every sheet into one place. `uvedit_pack_islands_multi`.
+pub fn Sheets.pack(mut s: Sheets, target: uv.pack.Target, params: uv.pack.Params) {
+    let job = uv.pack.Job.new(params)
+    let flats = [x.flat() for x in s.all]
+    for i in 0..flats.len() {
+        let faces = if params.only_selected_uvs { flats[i].both.clone() } else { flats[i].selected.clone() }
+        // What is held back is told by the faces alone, see `island_has_pins`.
+        if params.pin_method is .Ignore && params.pin_unselected { faces = flats[i].selected.clone() }
+        let marks = uv.pack.Marks { seams: flats[i].seams, pins: flats[i].pins, faces, corners: flats[i].corners }
+        job.add(flats[i].solid.mesh(), flats[i].uvs, marks, if params.correct_aspect { s.all[i].aspect } else { 1.0 })
+    }
+    if !job.run(target) { return }
+    for i in 0..flats.len() {
+        let moved = flats[i].uvs.clone()
+        job.apply(i, flats[i].solid.mesh(), mut moved)
+        for k in 0..moved.len() { s.all[i].put(flats[i].loops[k], moved[k]) }
+    }
+}
+
+/// What packing reads of the UV editor.
+priv fn Space.packer(s: Space) -> uv.pack.Editor {
+    uv.pack.Editor { grid: s.tile_grid_shape, cursor: s.cursor_location, image: if s.image.is_none() { .None } else { .Single } }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum PackIslandsUdimSource {
+    /// Pack islands to closest UDIM
+    @core.Rna(name: "Closest UDIM")
+    @std.Default(default)
+    ClosestUdim,
+    /// Pack islands to active UDIM image tile or UDIM grid tile where 2D cursor is located
+    @core.Rna(name: "Active UDIM")
+    ActiveUdim,
+    /// Pack to starting bounding box of islands
+    @core.Rna(name: "Original bounding box")
+    OriginalAabb,
+    /// Pack islands to custom region
+    CustomRegion,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum PackIslandsRotateMethod {
+    /// Any angle is allowed for rotation
+    @std.Default(default)
+    Any,
+    /// Only 90 degree rotations are allowed
+    Cardinal,
+    /// Rotated to a minimal rectangle, either vertical or horizontal
+    @core.Rna(name: "Axis-aligned")
+    AxisAligned,
+    /// Rotate islands to be aligned horizontally
+    @core.Rna(name: "Axis-aligned (Horizontal)")
+    AxisAlignedX,
+    /// Rotate islands to be aligned vertically
+    @core.Rna(name: "Axis-aligned (Vertical)")
+    AxisAlignedY,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum PackIslandsMarginMethod {
+    /// Use scale of existing UVs to multiply margin
+    @std.Default(default)
+    Scaled,
+    /// Just add the margin, ignoring any UV scale
+    Add,
+    /// Specify a precise fraction of final UV output
+    Fraction,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum PackIslandsPinMethod {
+    /// Pinned islands won't rescale
+    Scale,
+    /// Pinned islands won't rotate
+    Rotation,
+    /// Pinned islands will translate only
+    @core.Rna(name: "Rotation and Scale")
+    RotationScale,
+    /// Pinned islands are locked in place
+    @core.Rna(name: "All")
+    @std.Default(default)
+    Locked,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum PackIslandsShapeMethod {
+    /// Uses exact geometry
+    @core.Rna(name: "Exact Shape (Concave)")
+    @std.Default(default)
+    Concave,
+    /// Uses convex hull
+    @core.Rna(name: "Boundary Shape (Convex)")
+    Convex,
+    /// Uses bounding boxes
+    @core.Rna(name: "Bounding Box")
+    Aabb,
+}
+
+/// Transform all islands so that they fill up the UV/UDIM space as much as possible
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "uv.pack_islands", name: "Pack Islands")
+pub struct PackIslands {
+    @core.Rna(name: "Pack to")
+    udim_source: PackIslandsUdimSource = .ClosestUdim,
+    /// Rotate islands to improve layout
+    rotate: bool = true,
+    @core.Rna(name: "Rotation Method")
+    rotate_method: PackIslandsRotateMethod = .Any,
+    /// Scale islands to fill unit square
+    scale: bool = true,
+    /// Overlapping islands stick together
+    @core.Rna(name: "Merge Overlapping")
+    merge_overlap: bool = false,
+    margin_method: PackIslandsMarginMethod = .Scaled,
+    /// Space between islands
+    @core.Rna(min: "0.0", max: "1.0", unit: "factor")
+    margin: f32 = 0.001,
+    /// Constrain islands containing any pinned UV's
+    @core.Rna(name: "Lock Pinned Islands")
+    pin: bool = false,
+    pin_method: PackIslandsPinMethod = .Locked,
+    shape_method: PackIslandsShapeMethod = .Concave,
+}
+
+priv fn PackIslandsMarginMethod.of(m: PackIslandsMarginMethod) -> uv.pack.MarginMethod { match m { .Scaled => .Scaled, .Add => .Add, .Fraction => .Fraction } }
+priv fn PackIslandsRotateMethod.of(m: PackIslandsRotateMethod) -> uv.pack.RotateMethod {
+    match m { .Any => .Any, .Cardinal => .Cardinal, .AxisAligned => .AxisAligned, .AxisAlignedX => .AxisAlignedX, .AxisAlignedY => .AxisAlignedY }
+}
+
+impl ops.Operator for PackIslands {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_uv(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let s = open_all(c)
+        if !s.has_work(Scope { uvs: true }) { return .Cancelled }
+        let v = space(c)
+        let target: uv.pack.Target = match p.udim_source {
+            .ClosestUdim => if v.here { .ClosestUdim(v.packer()) } else { .Square },
+            .ActiveUdim => if v.here { .ActiveUdim(v.packer()) } else { .Square },
+            .OriginalAabb => .OriginalBox,
+            .CustomRegion => {
+                let t = c.doc.active_scene().tool_settings
+                let r = if t.use_uv_custom_region { t.uv_custom_region } else { [0.0f32, 0.0, 1.0, 1.0] }
+                .Region { min: math.Vec2 { x: r[0], y: r[1] }, max: math.Vec2 { x: r[2], y: r[3] } }
+            },
+        }
+        s.pack(target, uv.pack.Params {
+            only_selected_uvs: true, only_selected_faces: true, correct_aspect: true
+            rotate_method: if p.rotate { p.rotate_method.of() } else { .None }
+            scale_to_fit: p.scale, merge_overlap: p.merge_overlap
+            pin_method: if !p.pin { .None } else { match p.pin_method { .Scale => .LockScale, .Rotation => .LockRotation, .RotationScale => .LockRotationScale, .Locked => .LockAll } }
+            margin_method: p.margin_method.of(), margin: p.margin
+            shape_method: match p.shape_method { .Concave => .Concave, .Convex => .Convex, .Aabb => .Aabb }
+            ..uv.pack.Params {}
+        })
+        s.save(mut c)
+        .Finished
+    }
+}
+
+/// Average the size of separate UV islands, based on their area in 3D space
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "uv.average_islands_scale", name: "Average Islands Scale")
+pub struct AverageIslandsScale {
+    /// Scale U and V independently
+    @core.Rna(name: "Non-Uniform")
+    scale_uv: bool = false,
+    /// Reduce shear within islands
+    shear: bool = false,
+}
+
+impl ops.Operator for AverageIslandsScale {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_uv(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let s = open_all(c)
+        if !s.has_work(Scope { uvs: true }) { return .Cancelled }
+        let a = s.flat()
+        let marks = a.marks()
+        uv.average_islands_scale(a.solid.mesh(), mut a.uvs, marks, s.all[0].aspect, uv.param.Average { scale_uv: p.scale_uv, shear: p.shear })
+        s.take_uvs(a)
+        s.save(mut c)
+        .Finished
+    }
+}
+
+/// What the solvers look at when only what is selected in both editors counts.
+priv fn Flat.marks(a: Flat) -> uv.Marks { uv.Marks { seams: a.seams.clone(), pins: a.pins.clone(), faces: a.selected.clone(), corners: a.corners.clone() } }
+
+/// Reduce UV stretching by relaxing angles
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "uv.minimize_stretch", name: "Minimize Stretch")
+pub struct MinimizeStretch {
+    /// Virtually fill holes in mesh before unwrapping, to better avoid overlaps and preserve symmetry
+    fill_holes: bool = true,
+    /// Blend factor between stretch minimized and original
+    @core.Rna(min: "0.0", max: "1.0", unit: "factor")
+    blend: f32 = 0.0,
+    /// Number of iterations to run, 0 is unlimited when run interactively
+    @core.Rna(min: "0", soft_max: "100")
+    iterations: i32 = 0,
+}
+
+impl ops.Operator for MinimizeStretch {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_uv(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let s = open_all(c)
+        if !s.has_work(Scope { uvs: true }) { return .Cancelled }
+        let a = s.flat()
+        let marks = a.marks()
+        uv.minimize_stretch(a.solid.mesh(), mut a.uvs, marks, uv.StretchOptions { iterations: p.iterations.to_u32(), blend: p.blend, fill_holes: p.fill_holes, aspect_y: s.all[0].aspect })
+        s.take_uvs(a)
+        s.save(mut c)
+        .Finished
+    }
+}

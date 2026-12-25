@@ -12,6 +12,10 @@ A case has a mesh with a UV map and the props of the operator, and also:
     others   more objects in edit mode, each with all of the above but rules and mode
     space    cursor, pivot, tiles, grid, image ([width, height]), view (left, right, bottom, top)
     region   the custom region: left, bottom, right, top
+    images   material name: [width, height] of the image its texture node shows
+    view3d   run in the 3D view: view and perspective (matrices, row by row), through_camera
+    camera   matrix, type, lens, ortho_scale, shift: the camera of the scene
+    pivot3d, cursor3d   the pivot and the cursor of the 3D view
 """
 import ctypes
 
@@ -107,8 +111,41 @@ def state(ob):
 
 
 def make_image(size):
-    im = bpy.data.images.new("shown", size[0], size[1])
-    return im
+    return bpy.data.images.new("shown", size[0], size[1])
+
+
+def set_images(case):
+    for name, size in case.get("images", {}).items():
+        m = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+        m.use_nodes = True
+        node = m.node_tree.nodes.new("ShaderNodeTexImage")
+        node.image = make_image(size)
+        m.node_tree.nodes.active = node
+
+
+def set_camera(case):
+    spec = case["camera"]
+    data = bpy.data.cameras.new("camera")
+    data.type, data.lens, data.ortho_scale = spec["type"], spec["lens"], spec["ortho_scale"]
+    data.shift_x, data.shift_y = spec["shift"]
+    ob = drivers.add_object("camera", data)
+    ob.matrix_world = drivers.matrix(spec["matrix"])
+    bpy.context.scene.camera = ob
+    return ob
+
+
+def set_view3d(case, camera):
+    spec = case["view3d"]
+    s, r = bpy.context.space_data, bpy.context.region_data
+    assert (bpy.context.region.width, bpy.context.region.height) == PIXELS
+    s.camera = camera
+    r.view_perspective = "CAMERA" if spec["through_camera"] else "PERSP"
+    # Blender works these out when it draws. DNA_view3d_types.h: RegionView3D starts with winmat,
+    # viewmat, viewinv and persmat, 16 numbers each, column by column.
+    numbers = (ctypes.c_float * 64).from_address(r.as_pointer())
+    columns = lambda m: [m[row * 4 + column] for column in range(4) for row in range(4)]
+    numbers[16:32] = columns(spec["view"])
+    numbers[48:64] = columns(spec["perspective"])
 
 
 def set_space(case):
@@ -164,10 +201,18 @@ def run(case, w):
     obs = [add("subject" if i == 0 else "other %d" % i, s) for i, s in enumerate(specs)]
     bpy.context.view_layer.objects.active = obs[0]
     set_rules(case.get("rules", {}), case.get("mode", ("verts",)))
+    set_images(case)
+    camera = set_camera(case) if "camera" in case else None
+    settings = bpy.context.scene.tool_settings
+    settings.transform_pivot_point = case.get("pivot3d", "MEDIAN_POINT")
+    bpy.context.scene.cursor.location = case.get("cursor3d", (0, 0, 0))
+    bpy.context.view_layer.update()
     module, name = case["feature"].split(".")[1:]
     props = {k: set(v) if isinstance(v, list) and (not v or isinstance(v[0], str)) else v for k, v in case.get("props", {}).items()}
     if "path" in props:
         props["path"] = [{"name": "", **p} for p in props["path"]]
+    # The areas come out the same size when the editor was changed once.
+    drivers.window_override("UV")
     with drivers.window_override("UV" if "space" in case else "VIEW_3D"):
         bpy.ops.object.mode_set(mode="EDIT")
         for ob, spec in zip(obs, specs):
@@ -175,7 +220,12 @@ def run(case, w):
         space = set_space(case) if "space" in case else None
         before = [state(ob) for ob in obs], outside(case), tuple(space.cursor_location) if space else None
     call = getattr(getattr(bpy.ops, module), name)
-    if space:
+    if "view3d" in case:
+        with drivers.window_override("VIEW_3D"):
+            set_view3d(case, camera)
+            result = call("EXEC_DEFAULT", **props)
+        cursor = None
+    elif space:
         with drivers.window_override("UV"):
             if name == "select_circle":
                 # Without a gesture it crashes. Invoked, it runs once where the mouse is.
