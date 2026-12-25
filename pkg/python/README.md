@@ -1,6 +1,6 @@
 # Python
 
-Runs Python scripts on a document, with Blender's modules: `bpy`, `mathutils`, `bl_math`, `idprop`, and `bpy_extras`. CPython is a library that is opened when the first script runs, so the program builds and starts without it.
+Runs Python scripts on a document, with Blender's modules: `bpy`, `bmesh`, `mathutils`, `bl_math`, `idprop`, and `bpy_extras`. CPython is a library that is opened when the first script runs, so the program builds and starts without it.
 
 ```blood
 let p = python.Python.new()
@@ -21,14 +21,16 @@ let out = p.run(mut session, python.Script { path, text, argv })?   // needs pyt
 | `run.blood`, `wire.blood` | start a script, and answer its questions: `_blood.call("doc.get", ..)`. Values cross as tagged bytes |
 | `answer.blood` | the questions: documents, objects, scenes, nodes, operators |
 | `mathutils.blood`, `geometry.blood`, `trees.blood`, `mesh.blood` | the calculations |
+| `bm.blood`, `bm_layers.blood`, `bm_ops.blood` | the meshes of `bmesh`, their attributes, and which function each operator of `bmesh.ops` calls |
 | `lib/mathutils` | the classes and functions of `mathutils` |
+| `lib/bmesh` | the classes and functions of `bmesh`; `_table.py`, made by `tools/bmesh_ops.py`, has the arguments and results of its operators |
 | `lib/_bpy` | what Blender's own `bpy` builds on. In Blender that is a C module |
 
 Blender's Python files run as they are: `bpy/__init__.py`, `_bpy_types.py`, `bpy_extras`, the panels in `bl_ui`, and the Cycles add-on with its settings.
 
 **Types.** `lib/_bpy/rna.json.xz` says what each type of `bpy.types` is called, based on and has, and how it starts out. `tools/rna.py` makes it inside the real Blender. A property then goes to the property system of `pkg/core` by its path, so what the document has there needs no code here. `getter`, `setter` and `sources` in `lib/_bpy` are for what the document stores in another way, such as the vertices of a mesh, or not at all, such as `matrix_world`.
 
-**What is missing.** A property that the document does not have reads as Blender's default. What a script sets there is kept while the program runs, and a warning says once that it changes nothing. A function that is missing raises `NotImplementedError`, an operator that is missing the `AttributeError` that Blender raises for a name it does not know.
+**What is missing.** `circularize`, `flatten`, `relax_edge_loops` and `space_edge_loops_evenly` of `bmesh.ops` raise an error. A property that the document does not have reads as Blender's default. What a script sets there is kept while the program runs, and a warning says once that it changes nothing. A function that is missing raises `NotImplementedError`, an operator that is missing the `AttributeError` that Blender raises for a name it does not know.
 
 ## Checks
 
