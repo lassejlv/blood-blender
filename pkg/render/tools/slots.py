@@ -22,11 +22,15 @@ def subject(name, materials, indices, selected):
     return ob
 
 
+def letter(material):
+    return ord(material.name) if material else 0
+
+
 def state(ob):
     mesh = ob.data
     values = [ob.active_material_index, len(ob.material_slots)]
     for i, slot in enumerate(ob.material_slots):
-        values += [ord(mesh.materials[i].name), slot.link == "OBJECT", ord(slot.material.name)]
+        values += [letter(mesh.materials[i]), slot.link == "OBJECT", letter(slot.material)]
     for f in mesh.polygons:
         values += [f.material_index, f.select]
         values += [mesh.vertices[v].select for v in f.vertices]

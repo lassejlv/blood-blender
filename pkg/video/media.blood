@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Movies for operators. An operator touches neither the disk nor FFmpeg: it names what it wants to
+/// read and hands back what is to be written. What it wants from a movie has a name as well,
+/// `movie_request` makes it, and `Context.file` takes it like any path. A movie it made is a `Reel`,
+/// whose bytes go to `Context.write_file`. The layer `Media`, laid over the disk where the program
+/// starts, does the rest.
+namespace video
+
+/// What an operator can ask of a sound or movie file.
+@derive(Eq, Show)
+pub enum Want {
+    /// Size, length and rate, and whether there is sound.
+    Info,
+    /// The frames `from` to `to`, counted from 0, `to` not included.
+    Frames { from: i64, to: i64, deinterlace: bool },
+    /// The samples.
+    Sound,
+    /// How many sounds there are, and how long they are.
+    Sounds,
+}
+
+/// What is asked and of whom, as JSON behind a mark.
+@derive(core.Rna, std.Default)
+priv struct Request {
+    file: str = "",
+    what: str = "",
+    @core.Rna(min: "0")
+    stream: u32 = 0,
+    from: i32 = 0,
+    to: i32 = 0,
+    deinterlace: bool = false,
+    reel: core.Value = core.Value.None,
+    /// The contents of a file that is not on the disk
+    packed: str = "",
+}
+
+const ASK: str = "movie:"
+
+/// The name for what is wanted of a file.
+pub fn movie_request(file: str, stream: u32, want: Want) -> str {
+    let r = Request { file: file.clone(), stream }
+    match want {
+        .Info => r.what = "info",
+        .Sound => r.what = "sound",
+        .Sounds => r.what = "sounds",
+        .Frames { from, to, deinterlace } => { r.what = "frames"; r.from = from.to_i32(); r.to = to.to_i32(); r.deinterlace = deinterlace }
+    }
+    "$ASK${to_json(core.read_all(r, 1000))}"
+}
+
+/// The name that asks whether a movie can be written with these settings, before the long work.
+pub fn writer_request(s: Spec) -> str {
+    "$ASK${to_json(core.read_all(Request { what: "write", reel: core.read_all(header(s), 1000) }, 1000))}"
+}
+
+/// The name that asks whether a sound can be written this way.
+pub fn sound_file_request(f: SoundFile) -> str {
+    let quiet = SoundFile { container: f.container, codec: f.codec, format: f.format, bits_per_second: f.bits_per_second, sound: Sound { channels: f.sound.channels, rate: f.sound.rate, data: Vec.filled(f.sound.channels * 4096, 0.0) } }
+    "$ASK${to_json(core.read_all(Request { what: "sound file", packed: std.enc.base64_str(quiet.bytes(), .Standard) }, 1000))}"
+}
+
+/// The same as `movie_request` for a file that is not on the disk.
+pub fn packed_request(bytes: [u8], stream: u32, want: Want) -> str {
+    let r = parse_request(movie_request("", stream, want)) ?? Request {}
+    r.packed = std.enc.base64_str(bytes, .Standard)
+    "$ASK${to_json(core.read_all(r, 1000))}"
+}
+
+/// The file a request is about, for messages.
+pub fn requested(name: str) -> str {
+    if !name.starts_with(ASK) { return name.clone() }
+    let r = parse_request(name) ?? Request {}
+    r.file.clone()
+}
+
+priv fn parse_request(name: str) -> Request fails { Error } { from_json<Request>(name[ASK.len()..].clone())? }
+
+priv fn from_json<T: core.Rna>(text: str) -> T fails { Error } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .Unreadable("a movie request that is not JSON") }
+    core.from_value<T>(core.Value.from_json(v)) catch { e => fail .Unreadable("$e") }
+}
+
+priv fn to_json(v: core.Value) -> str {
+    match v {
+        .Bool(b) => "$b",
+        .Int(n) => "$n",
+        .Single(x) => std.json.encode(x.to_f64()),
+        .Float(x) => std.json.encode(x),
+        .Str(s) => std.json.encode(s),
+        .List(items) => {
+            let out = "["
+            for i in 0..items.len() { if i > 0 { out.push(",") }; out.push(to_json(items[i])) }
+            out.push("]")
+            out
+        }
+        .Struct(fields) => {
+            let out = "{"
+            let first = true
+            for i in 0..fields.len() {
+                if fields[i].1 is .None { continue }
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(fields[i].0))
+                out.push(":")
+                out.push(to_json(fields[i].1))
+            }
+            out.push("}")
+            out
+        }
+        .None | .Ptr(_) | .Set(_) | .Head { .. } => "null",
+    }
+}
+
+// ---- Answers -----------------------------------------------------------------------------------
+
+/// Bytes as they come: the first says whether what follows is a message or an answer.
+priv struct Pen { out: Vec<u8> = [] }
+priv fn Pen.num(mut p: Pen, x: u64) { for i in 0u32..8 { p.out.push((x >> (8 * i)).to_u8()) } }
+priv fn Pen.real(mut p: Pen, x: f64) { p.num(x.to_bits()) }
+priv fn Pen.bytes(mut p: Pen, x: [u8]) { p.num(x.len()); p.out.push_bytes(x) }
+
+priv struct Eye { at: u64 = 0 }
+priv fn Eye.num(mut e: Eye, b: [u8]) -> u64 fails { Error } {
+    if e.at + 8 > b.len() { fail .Unreadable("a movie that was cut short") }
+    let x: u64 = 0
+    for i in 0u64..8 { x |= b[e.at + i].to_u64() << (8 * i).to_u32() }
+    e.at += 8
+    x
+}
+priv fn Eye.real(mut e: Eye, b: [u8]) -> f64 fails { Error } { std.f64.from_bits(e.num(b)?) }
+priv fn Eye.bytes(mut e: Eye, b: [u8]) -> [u8] fails { Error } {
+    let n = e.num(b)?
+    if n > b.len() - e.at { fail .Unreadable("a movie that was cut short") }
+    e.at += n
+    b[e.at - n..e.at]
+}
+
+priv fn put_picture(mut p: Pen, x: Picture) {
+    let raw: Vec<u8> = []
+    let (kind, w, h): (u64, u64, u64) = match x {
+        .Bytes(b) => { raw.push_bytes(b.data); (1, b.w, b.h) }
+        .Floats(b) => { raw = float_bytes(b.data); (2, b.w, b.h) }
+    }
+    p.num(kind)
+    p.num(w)
+    p.num(h)
+    // The fastest level: this is only for the way.
+    p.bytes(std.compress.deflate.deflate_level(raw, 1))
+}
+
+priv fn take_picture(b: [u8], mut e: Eye) -> Picture fails { Error } {
+    let kind = e.num(b)?
+    let (w, h) = (e.num(b)?, e.num(b)?)
+    let size = w * h * (if kind == 2 { 16 } else { 4 })
+    let packed = e.bytes(b)?
+    let raw = std.compress.deflate.inflate(packed, std.compress.deflate.Options { max_out: size }) catch { _ => fail .Unreadable("a picture that was damaged on its way") }
+    if raw.len() != size { fail .Unreadable("a picture that was damaged on its way") }
+    if kind == 1 { return .Bytes(pixels.raster.Bytes { w, h, channels: 4, data: raw }) }
+    .Floats(pixels.Buffer.from_data(w, h, 4, floats_from(raw)))
+}
+
+priv fn floats_from(raw: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(raw.len() / 4)
+    for i in 0..raw.len() / 4 { out.push(std.f32.from_bits(word(raw, i * 4, 4))) }
+    out
+}
+
+/// The answer to a request, and a message in its place when it cannot be had.
+pub fn answer(name: str, move bytes: Vec<u8>) -> Vec<u8> needs { ff.Lib } {
+    let p = Pen { out: [1] }
+    let done = try fill_answer(name, bytes, mut p)
+    match done {
+        .Ok(_) => p.out,
+        .Err(e) => { let q = Pen { out: [0] }; q.bytes(e.text()); q.out },
+    }
+}
+
+priv fn fill_answer(name: str, move bytes: Vec<u8>, mut p: Pen) needs { ff.Lib } fails { Error } {
+    let r = parse_request(name)?
+    if !r.packed.is_empty() { bytes = std.enc.base64_decode_vec(r.packed, .Standard) ?? [] }
+    if r.what == "sound file" { let _ = develop_sound(bytes)?; return }
+    if r.what == "write" {
+        let m = Writer.open(spec_of(core.from_value<Header>(r.reel) catch { e => fail .Settings("$e") }))?
+        m.drop()
+        return
+    }
+    if r.what == "sounds" {
+        for s in sound_streams(r.file, bytes)? {
+            p.num(s.channels)
+            p.num(s.rate.to_u64())
+            p.real(s.start)
+            p.real(s.seconds)
+        }
+        return
+    }
+    if r.what == "sound" {
+        let s = read_sound(r.file, bytes, r.stream)?
+        p.num(s.channels)
+        p.num(s.rate.to_u64())
+        p.real(s.start)
+        p.bytes(float_bytes(s.data))
+        return
+    }
+    let m = Reader.open(r.file, bytes, ReadOptions { stream: r.stream, deinterlace: r.deinterlace })?
+    defer m.close()
+    let i = m.info
+    for x in [i.width, i.height, i.frames.to_u64(), i.fps.to_u64(), i.streams.to_u64()] { p.num(x) }
+    p.real(i.fps_base)
+    p.real(i.start)
+    for b in [i.is_float, i.has_alpha, i.has_sound, i.cicp.full] { p.num(if b { 1 } else { 0 }) }
+    for x in [i.cicp.primaries, i.cicp.transfer, i.cicp.matrix] { p.num(x.to_u64()) }
+    if r.what != "frames" { return }
+    for n in r.from.to_i64()..r.to.to_i64() {
+        let x = m.frame(n)?
+        match x { .Some(x) => put_picture(mut p, x), .None => p.num(0) }
+    }
+}
+
+priv fn check(b: [u8], mut e: Eye) fails { Error } {
+    if b.is_empty() { fail .Unreadable("nothing came back") }
+    e.at = 1
+    if b[0] == 1 { return }
+    let why = e.bytes(b)?
+    fail .Unreadable(std.text.from_utf8_lossy(why))
+}
+
+priv fn take_info(b: [u8], mut e: Eye) -> MovieInfo fails { Error } {
+    check(b, mut e)?
+    let (width, height, frames, fps, streams) = (e.num(b)?, e.num(b)?, e.num(b)?, e.num(b)?, e.num(b)?)
+    let (fps_base, start) = (e.real(b)?, e.real(b)?)
+    let (is_float, has_alpha, has_sound, full) = (e.num(b)? == 1, e.num(b)? == 1, e.num(b)? == 1, e.num(b)? == 1)
+    let (primaries, transfer, matrix) = (e.num(b)?, e.num(b)?, e.num(b)?)
+    MovieInfo {
+        width, height, frames: frames.to_i64(), fps: fps.to_i32(), fps_base, start, is_float, has_alpha, streams: streams.to_u32(), has_sound,
+        cicp: Cicp { primaries: primaries.to_i32(), transfer: transfer.to_i32(), matrix: matrix.to_i32(), full },
+    }
+}
+
+/// What came back for `Want.Info`, `Want.Frames` and `Want.Sound`.
+pub fn answered_info(b: [u8]) -> MovieInfo fails { Error } { let e = Eye {}; take_info(b, mut e)? }
+
+/// The frames that were asked for. One before the start or after the end is none.
+/// One picture of an answer, counted from its first; the others are passed over.
+pub fn answered_frame(b: [u8], index: u64) -> Option<Picture> fails { Error } {
+    let e = Eye {}
+    let _ = take_info(b, mut e)?
+    let left = index
+    while e.at < b.len() {
+        if left == 0 { return if b[e.at] == 0 { .None } else { .Some(take_picture(b, mut e)?) } }
+        left -= 1
+        if b[e.at] == 0 { e.at += 8; continue }
+        for _ in 0..3 { let _ = e.num(b)? }
+        let _ = e.bytes(b)?
+    }
+    .None
+}
+
+pub fn answered_frames(b: [u8]) -> Vec<Option<Picture>> fails { Error } {
+    let e = Eye {}
+    let _ = take_info(b, mut e)?
+    let out: Vec<Option<Picture>> = []
+    while e.at < b.len() {
+        if b[e.at] == 0 { e.at += 8; out.push(.None); continue }
+        out.push(.Some(take_picture(b, mut e)?))
+    }
+    out
+}
+
+pub fn answered_sound(b: [u8]) -> Sound fails { Error } {
+    let e = Eye {}
+    check(b, mut e)?
+    let (channels, rate, start) = (e.num(b)?, e.num(b)?, e.real(b)?)
+    Sound { channels, rate: rate.to_i32(), start, data: floats_from(e.bytes(b)?) }
+}
+
+pub fn answered_sounds(b: [u8]) -> Vec<SoundStream> fails { Error } {
+    let e = Eye {}
+    check(b, mut e)?
+    let out: Vec<SoundStream> = []
+    while e.at < b.len() { out.push(SoundStream { channels: e.num(b)?, rate: e.num(b)?.to_i32(), start: e.real(b)?, seconds: e.real(b)? }) }
+    out
+}
+
+/// Fails with why a movie cannot be written; see `writer_request`.
+pub fn answered_writer(b: [u8]) fails { Error } { let e = Eye {}; check(b, mut e)? }
+
+// ---- Reels ----------------------------------------------------------------------------------------
+
+/// `Spec` with names that can be written down.
+@derive(core.Rna, std.Default)
+priv struct Header {
+    width: i32 = 0,
+    height: i32 = 0,
+    fps: i32 = 24,
+    fps_base: f32 = 1.0,
+    pixel_aspect_x: f32 = 1.0,
+    pixel_aspect_y: f32 = 1.0,
+    color_mode: core.ColorMode = .Rgb,
+    color_depth: core.ColorDepth = .Bits8,
+    ffmpeg: core.FFmpegSettings = core.FFmpegSettings {},
+    primaries: i32 = 1,
+    transfer: i32 = 1,
+    matrix: i32 = 1,
+    full: bool = false,
+    max_nits: i32 = 0,
+    spherical: bool = false,
+    threads: i32 = 8,
+    notes: Vec<Note> = [],
+}
+
+@derive(core.Rna, std.Default)
+priv struct Note { key: str = "", value: str = "" }
+
+priv fn header(s: Spec) -> Header {
+    Header {
+        width: s.width.to_i32(), height: s.height.to_i32(), fps: s.fps, fps_base: s.fps_base, pixel_aspect_x: s.pixel_aspect_x, pixel_aspect_y: s.pixel_aspect_y,
+        color_mode: s.color_mode, color_depth: s.color_depth, ffmpeg: s.ffmpeg.clone(),
+        primaries: s.cicp.primaries, transfer: s.cicp.transfer, matrix: s.cicp.matrix, full: s.cicp.full, max_nits: s.max_nits,
+        spherical: s.spherical, threads: s.threads, notes: [Note { key: n.0.clone(), value: n.1.clone() } for n in s.notes],
+    }
+}
+
+priv fn spec_of(h: Header) -> Spec {
+    Spec {
+        width: h.width.to_u64(), height: h.height.to_u64(), fps: h.fps, fps_base: h.fps_base, pixel_aspect_x: h.pixel_aspect_x, pixel_aspect_y: h.pixel_aspect_y,
+        color_mode: h.color_mode, color_depth: h.color_depth, ffmpeg: h.ffmpeg.clone(),
+        cicp: Cicp { primaries: h.primaries, transfer: h.transfer, matrix: h.matrix, full: h.full }, max_nits: h.max_nits,
+        spherical: h.spherical, threads: h.threads, notes: [(n.key.clone(), n.value.clone()) for n in h.notes],
+    }
+}
+
+/// A movie that is made but not yet encoded.
+pub struct Reel {
+    spec: Spec
+    /// The sound from the first frame on. It should reach a little further than the pictures, since
+    /// codecs take it in blocks; silence is added where it does not.
+    sound: Option<Sound> = .None
+    pictures: u64 = 0
+    priv pen: Pen = Pen {}
+}
+
+const REEL: [u8; 16] = [0, 'b', 'l', 'o', 'o', 'd', ' ', 'm', 'o', 'v', 'i', 'e', ' ', '1', 10, 0]
+
+pub fn Reel.new(spec: Spec) -> Reel { Reel { spec: spec.clone() } }
+
+pub fn Reel.add(mut r: Reel, p: Picture) { put_picture(mut r.pen, p); r.pictures += 1 }
+
+/// What to hand to `Context.write_file`. The disk gets the movie, not this.
+pub fn Reel.bytes(r: Reel) -> Vec<u8> {
+    let p = Pen {}
+    p.out.push_bytes(REEL)
+    p.bytes(to_json(core.read_all(header(r.spec), 1000)))
+    let sound = Sound { channels: 0, rate: 0, data: [] }
+    if r.sound is .Some(s) { sound = s.clone() }
+    p.num(sound.channels)
+    p.num(sound.rate.to_u64())
+    p.bytes(float_bytes(sound.data))
+    p.out.push_bytes(r.pen.out)
+    p.out
+}
+
+/// Encodes a reel. It stays one file, also where Blender would start another at 2 GB.
+pub fn develop(b: [u8]) -> Vec<u8> needs { ff.Lib } fails { Error } {
+    if !(b.starts_with(REEL)) { fail .Unreadable("not a reel") }
+    let e = Eye { at: REEL.len() }
+    let text = std.text.from_utf8_lossy(e.bytes(b)?)
+    let spec = spec_of(from_json<Header>(text)?)
+    spec.ffmpeg.use_autosplit = false
+    let sound = Sound { channels: e.num(b)?, rate: e.num(b)?.to_i32(), data: floats_from(e.bytes(b)?) }
+    let m = Writer.open(spec)?
+    let made = try develop_into(mut m, b, mut e, spec, sound)
+    if made is .Err(why) { let why = why.clone(); m.drop(); fail why }
+    let files = m.finish()?
+    files[0].clone()
+}
+
+priv fn develop_into(mut m: Writer, b: [u8], mut e: Eye, spec: Spec, sound: Sound) needs { ff.Lib } fails { Error } {
+    let at: u64 = 0
+    let shown: u64 = 0
+    while e.at < b.len() {
+        let p = take_picture(b, mut e)?
+        // A codec with more than 8 bits takes bytes as well as floats, the others only bytes.
+        m.picture(p)?
+        shown += 1
+        let .Some((channels, _)) = m.sound() else { continue }
+        let n = m.sound_due(shown.to_f64() * spec.fps_base.to_f64() / spec.fps.to_f64()) * channels
+        let part: Vec<f32> = Vec.with_capacity(n)
+        for i in at..at + n { part.push(if i < sound.data.len() && sound.channels == channels { sound.data[i] } else { 0.0 }) }
+        at += n
+        m.samples(part)?
+    }
+}
+
+const TAPE: [u8; 16] = [0, 'b', 'l', 'o', 'o', 'd', ' ', 's', 'o', 'u', 'n', 'd', ' ', '1', 10, 0]
+
+/// A file with nothing but sound, for `Context.write_file`.
+pub fn SoundFile.bytes(f: SoundFile) -> Vec<u8> {
+    let p = Pen {}
+    p.out.push_bytes(TAPE)
+    let container: u64 = match f.container { .Aac => 0, .Ac3 => 1, .Flac => 2, .Matroska => 3, .Mp2 => 4, .Mp3 => 5, .Ogg => 6, .Wav => 7 }
+    let codec: u64 = match f.codec { .Aac => 0, .Ac3 => 1, .Flac => 2, .Mp2 => 3, .Mp3 => 4, .Opus => 5, .Vorbis => 6, .Pcm | .None => 7 }
+    let format: u64 = match f.format { .U8 => 0, .S16 => 1, .S24 => 2, .S32 => 3, .F32 => 4, .F64 => 5 }
+    for x in [container, codec, format, f.bits_per_second.to_u64(), f.sound.channels, f.sound.rate.to_u64()] { p.num(x) }
+    p.bytes(float_bytes(f.sound.data))
+    p.out
+}
+
+/// Encodes what `SoundFile.bytes` packed.
+pub fn develop_sound(b: [u8]) -> Vec<u8> needs { ff.Lib } fails { Error } {
+    let e = Eye { at: TAPE.len() }
+    let container: SoundContainer = match e.num(b)? { 0 => .Aac, 1 => .Ac3, 2 => .Flac, 3 => .Matroska, 4 => .Mp2, 5 => .Mp3, 6 => .Ogg, _ => .Wav }
+    let codec: core.AudioCodec = match e.num(b)? { 0 => .Aac, 1 => .Ac3, 2 => .Flac, 3 => .Mp2, 4 => .Mp3, 5 => .Opus, 6 => .Vorbis, _ => .Pcm }
+    let format: SampleFormat = match e.num(b)? { 0 => .U8, 1 => .S16, 2 => .S24, 3 => .S32, 4 => .F32, _ => .F64 }
+    let bits_per_second = e.num(b)?.to_i32()
+    let sound = Sound { channels: e.num(b)?, rate: e.num(b)?.to_i32(), data: floats_from(e.bytes(b)?) }
+    write_sound(SoundFile { container, codec, format, bits_per_second, sound })?
+}
+
+/// The disk, with movies on top.
+pub layer Media: std.sys.Fs needs { std.sys.Fs, ff.Lib } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if !path.starts_with(ASK) { return std.sys.Fs.read(path)? }
+        let file = requested(path)
+        answer(path, if file.is_empty() { [] } else { std.sys.Fs.read(file)? })
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.starts_with(TAPE) {
+            let made = develop_sound(bytes) catch { _ => fail std.sys.IoError { kind: .Invalid, path: "" } }
+            return std.sys.Fs.write_all(fd, made)?
+        }
+        if !bytes.starts_with(REEL) { return std.sys.Fs.write_all(fd, bytes)? }
+        let movie = develop(bytes) catch { _ => fail std.sys.IoError { kind: .Invalid, path: "" } }
+        std.sys.Fs.write_all(fd, movie)?
+    }
+    ..
+}

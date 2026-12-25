@@ -313,6 +313,59 @@ fn node_mapping(kind: i32, v: vec3f, at: vec3f, rotation: vec3f, scale: vec3f, o
         default: { *out = normalize(m * safe_div3(v, scale)); }
     }
 }
+// A colour of a table that Blender reads as a texture: the first and last half texel stay the same.
+fn node_spectrum(first: i32, count: i32, from_x: f32, to_x: f32, x: f32, color: ptr<function, vec3f>) {
+    let at = (x - from_x) / (to_x - from_x) * f32(count) - 0.5;
+    *color = table_at(first, count, at / f32(count - 1)).rgb;
+}
+// kind: 0 around an axis, 1 to 3 around X, Y or Z, 4 by angles.
+fn node_vector_rotate(kind: i32, invert: f32, v: vec3f, center: vec3f, axis_in: vec3f, angle_in: f32, rotation: vec3f, out: ptr<function, vec3f>) {
+    let p = v - center;
+    if (kind == 4) {
+        let m = euler(rotation);
+        *out = select(m * p, transpose(m) * p, invert < 0.0) + center;
+        return;
+    }
+    var axis = vec3f(f32(kind == 1), f32(kind == 2), f32(kind == 3));
+    if (kind == 0) {
+        if (length(axis_in) == 0.0) { *out = v; return; }
+        axis = normalize(axis_in);
+    }
+    let angle = angle_in * invert;
+    *out = p * cos(angle) + cross(axis, p) * sin(angle) + axis * dot(axis, p) * (1.0 - cos(angle)) + center;
+}
+// kind: 0 point, 1 vector, 2 normal. Spaces: 0 world, 1 object, 2 camera, whose Z is turned around.
+fn node_vector_transform(kind: i32, from_space: i32, to_space: i32, v_in: vec3f, out: ptr<function, vec3f>) {
+    var v = v_in;
+    if (from_space != to_space) {
+        let ob = objects[sd.object];
+        let w = f32(kind == 0);
+        if (from_space == 1) {
+            if (kind == 2) { v = ob.normal0.xyz * v.x + ob.normal1.xyz * v.y + ob.normal2.xyz * v.z; } else { v = (ob.model * vec4f(v, w)).xyz; }
+        } else if (from_space == 2) { v = (u.viewinv * vec4f(v.xy, -v.z, w)).xyz; }
+        if (to_space == 1) {
+            if (kind == 2) { v = vec3f(dot(ob.model[0].xyz, v), dot(ob.model[1].xyz, v), dot(ob.model[2].xyz, v)); }
+            else {
+                v -= ob.model[3].xyz * w;
+                v = vec3f(dot(ob.normal0.xyz, v), dot(ob.normal1.xyz, v), dot(ob.normal2.xyz, v));
+            }
+        } else if (to_space == 2) { v = (u.viewmat * vec4f(v, w)).xyz * vec3f(1.0, 1.0, -1.0); }
+    }
+    *out = select(v, normalize_or(v, vec3f(0.0)), kind == 2);
+}
+// What asks for the colour: `u.ray`. Transparency and depth are not counted, as in Blender.
+fn node_light_path(camera: ptr<function, f32>, shadow: ptr<function, f32>, diffuse: ptr<function, f32>, glossy: ptr<function, f32>, singular: ptr<function, f32>,
+    reflection: ptr<function, f32>, transmission: ptr<function, f32>, volume: ptr<function, f32>, ray_length: ptr<function, f32>, depth: ptr<function, f32>,
+    diffuse_depth: ptr<function, f32>, glossy_depth: ptr<function, f32>, transparent_depth: ptr<function, f32>, transmission_depth: ptr<function, f32>, portal_depth: ptr<function, f32>) {
+    *camera = f32(sd.ray == 0);
+    *shadow = f32(sd.ray == 1);
+    *diffuse = f32(sd.ray == 2);
+    *glossy = f32(sd.ray == 3);
+    *singular = *glossy;
+    *reflection = *glossy;
+    *transmission = *glossy;
+    *ray_length = distance(sd.p, u.viewinv[3].xyz);
+}
 fn world_to_object(p: vec3f) -> vec3f {
     let ob = objects[sd.object];
     let d = p - ob.model[3].xyz;
@@ -351,6 +404,218 @@ fn hash_of(k: vec4u, n: u32) -> u32 {
     return hash_final(a + k.w, b, c);
 }
 fn hash_unit(k: vec4f, n: u32) -> f32 { return f32(hash_of(bitcast<vec4u>(k), n)) / 4294967295.0; }
+// The hashes over whole numbers, `hash_pcg2d_i` to `hash_pcg4d_i`.
+fn pcg_two(k: vec2i) -> vec2i {
+    var v = k * 1664525 + 1013904223;
+    v.x += v.y * 1664525; v.y += v.x * 1664525;
+    v = v ^ (v >> vec2u(16u));
+    v.x += v.y * 1664525; v.y += v.x * 1664525;
+    return v & vec2i(0x7fffffff);
+}
+fn pcg_three(k: vec3i) -> vec3i {
+    var v = k * 1664525 + 1013904223;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v = v ^ (v >> vec3u(16u));
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v & vec3i(0x7fffffff);
+}
+fn pcg_four(k: vec4i) -> vec4i {
+    var v = k * 1664525 + 1013904223;
+    v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+    v = v ^ (v >> vec4u(16u));
+    v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+    return v & vec4i(0x7fffffff);
+}
+
+// --- Voronoi: gpu_shader_material_voronoi and _fractal_voronoi, for one to four dimensions at once.
+// What a pattern has fewer of stays zero.
+
+const PCG_UNIT = 1.0 / 2147483647.0;
+struct Vor { dims: i32, metric: i32, exponent: f32, random: f32, smoothness: f32 }
+struct Cell { distance: f32, color: vec3f, at: vec4f }
+fn vor_point(v: Vor, cell: vec4i, off: vec4i) -> vec4f {
+    let k = cell + off;
+    var h = vec4f(0.0);
+    switch v.dims {
+        case 1: { h.x = hash_unit(vec4f(f32(k.x), 0.0, 0.0, 0.0), 1u); }
+        case 2: { h = vec4f(vec2f(pcg_two(k.xy)) * PCG_UNIT, 0.0, 0.0); }
+        case 3: { h = vec4f(vec3f(pcg_three(k.xyz)) * PCG_UNIT, 0.0); }
+        default: { h = vec4f(pcg_four(k)) * PCG_UNIT; }
+    }
+    return vec4f(off) + h * v.random;
+}
+fn vor_color(v: Vor, k: vec4i) -> vec3f {
+    let x = f32(k.x);
+    switch v.dims {
+        case 1: { return vec3f(hash_unit(vec4f(x, 0.0, 0.0, 0.0), 1u), hash_unit(vec4f(x, 1.0, 0.0, 0.0), 2u), hash_unit(vec4f(x, 2.0, 0.0, 0.0), 2u)); }
+        case 2: { return vec3f(pcg_three(vec3i(k.xy, 0))) * PCG_UNIT; }
+        case 3: { return vec3f(pcg_three(k.xyz)) * PCG_UNIT; }
+        default: { return vec3f(pcg_four(k).xyz) * PCG_UNIT; }
+    }
+}
+fn vor_distance(v: Vor, d: vec4f) -> f32 {
+    let a = abs(d);
+    if (v.dims == 1) { return a.x; }
+    switch v.metric {
+        case 0: { return length(d); }
+        case 1: { return a.x + a.y + a.z + a.w; }
+        case 2: { return max(max(a.x, a.y), max(a.z, a.w)); }
+        default: {
+            let p = pow(a, vec4f(v.exponent)) * vec4f(1.0, 1.0, f32(v.dims > 2), f32(v.dims > 3));
+            return pow(p.x + p.y + p.z + p.w, 1.0 / v.exponent);
+        }
+    }
+}
+// The steps from cell to cell: `side` to each side, along as many axes as there are.
+fn vor_reach(v: Vor, side: i32) -> vec4i { return select(vec4i(0), vec4i(side), vec4i(1, 2, 3, 4) <= vec4i(v.dims)); }
+fn vor_nearest(v: Vor, coord: vec4f, second: bool) -> Cell {
+    let base = floor(coord);
+    let local = coord - base;
+    let cell = vec4i(base);
+    let r = vor_reach(v, 1);
+    var da = 3.4e38; var db = 3.4e38;
+    var oa = vec4i(0); var ob = vec4i(0);
+    var pa = vec4f(0.0); var pb = vec4f(0.0);
+    for (var w = -r.w; w <= r.w; w++) { for (var z = -r.z; z <= r.z; z++) { for (var y = -r.y; y <= r.y; y++) { for (var x = -r.x; x <= r.x; x++) {
+        let off = vec4i(x, y, z, w);
+        let p = vor_point(v, cell, off);
+        let d = vor_distance(v, p - local);
+        if (d < da) { db = da; ob = oa; pb = pa; da = d; oa = off; pa = p; }
+        else if (d < db) { db = d; ob = off; pb = p; }
+    } } } }
+    if (second) { return Cell(db, vor_color(v, cell + ob), pb + base); }
+    return Cell(da, vor_color(v, cell + oa), pa + base);
+}
+fn vor_smooth(v: Vor, coord: vec4f) -> Cell {
+    let base = floor(coord);
+    let local = coord - base;
+    let cell = vec4i(base);
+    let r = vor_reach(v, 2);
+    let used = vec4f(r) * 0.5;
+    var c = Cell(0.0, vec3f(0.0), vec4f(0.0));
+    var first = true;
+    for (var w = -r.w; w <= r.w; w++) { for (var z = -r.z; z <= r.z; z++) { for (var y = -r.y; y <= r.y; y++) { for (var x = -r.x; x <= r.x; x++) {
+        let off = vec4i(x, y, z, w);
+        let p = vor_point(v, cell, off);
+        let d = vor_distance(v, p - local);
+        var h = 1.0;
+        if (!first) { h = smoothstep(0.0, 1.0, 0.5 + 0.5 * (c.distance - d) / v.smoothness); }
+        first = false;
+        var less = v.smoothness * h * (1.0 - h);
+        c.distance = mix(c.distance, d, h) - less;
+        less /= 1.0 + 3.0 * v.smoothness;
+        c.color = mix(c.color, vor_color(v, cell + off), h) - less;
+        c.at = mix(c.at, p, h) - less * used;
+    } } } }
+    c.at += base;
+    return c;
+}
+fn vor_edge(v: Vor, coord: vec4f) -> f32 {
+    let base = floor(coord);
+    let local = coord - base;
+    let cell = vec4i(base);
+    if (v.dims == 1) {
+        let mid = vor_point(v, cell, vec4i(0)).x;
+        let left = vor_point(v, cell, vec4i(-1, 0, 0, 0)).x;
+        let right = vor_point(v, cell, vec4i(1, 0, 0, 0)).x;
+        return min(abs((mid + left) * 0.5 - local.x), abs((mid + right) * 0.5 - local.x));
+    }
+    let r = vor_reach(v, 1);
+    var near = 3.4e38;
+    var closest = vec4f(0.0);
+    for (var w = -r.w; w <= r.w; w++) { for (var z = -r.z; z <= r.z; z++) { for (var y = -r.y; y <= r.y; y++) { for (var x = -r.x; x <= r.x; x++) {
+        let p = vor_point(v, cell, vec4i(x, y, z, w)) - local;
+        let d = dot(p, p);
+        if (d < near) { near = d; closest = p; }
+    } } } }
+    near = 3.4e38;
+    for (var w = -r.w; w <= r.w; w++) { for (var z = -r.z; z <= r.z; z++) { for (var y = -r.y; y <= r.y; y++) { for (var x = -r.x; x <= r.x; x++) {
+        let p = vor_point(v, cell, vec4i(x, y, z, w)) - local;
+        let across = p - closest;
+        if (dot(across, across) > 0.0001) { near = min(near, dot((closest + p) * 0.5, normalize(across))); }
+    } } } }
+    return near;
+}
+fn vor_radius(v: Vor, coord: vec4f) -> f32 {
+    let base = floor(coord);
+    let local = coord - base;
+    let cell = vec4i(base);
+    let r = vor_reach(v, 1);
+    var near = 3.4e38;
+    var closest = vec4f(0.0);
+    var at = vec4i(0);
+    for (var w = -r.w; w <= r.w; w++) { for (var z = -r.z; z <= r.z; z++) { for (var y = -r.y; y <= r.y; y++) { for (var x = -r.x; x <= r.x; x++) {
+        let off = vec4i(x, y, z, w);
+        let p = vor_point(v, cell, off);
+        let d = distance(p, local);
+        if (d < near) { near = d; closest = p; at = off; }
+    } } } }
+    near = 3.4e38;
+    for (var w = -r.w; w <= r.w; w++) { for (var z = -r.z; z <= r.z; z++) { for (var y = -r.y; y <= r.y; y++) { for (var x = -r.x; x <= r.x; x++) {
+        if (x == 0 && y == 0 && z == 0 && w == 0) { continue; }
+        near = min(near, distance(closest, vor_point(v, cell, vec4i(x, y, z, w) + at)));
+    } } } }
+    return near * 0.5;
+}
+// feature: 0 F1, 1 F2, 2 smooth F1, 3 distance to the edge, 4 radius of a cell.
+fn node_voronoi(dims: i32, feature: i32, metric: i32, normalized: i32, vector: vec3f, w_in: f32, scale_in: f32, detail_in: f32, roughness_in: f32, lacunarity: f32, smoothness: f32,
+    exponent: f32, random: f32, distance_out: ptr<function, f32>, color: ptr<function, vec3f>, position: ptr<function, vec3f>, w_out: ptr<function, f32>, radius: ptr<function, f32>) {
+    let v = Vor(dims, metric, exponent, saturate(random), clamp(smoothness * 0.5, 0.0, 0.5));
+    let detail = clamp(detail_in, 0.0, 15.0);
+    let roughness = saturate(roughness_in);
+    var at = vec4f(vector, w_in) * scale_in;
+    switch dims { case 1: { at = vec4f(at.w, 0.0, 0.0, 0.0); } case 2: { at = vec4f(at.xy, 0.0, 0.0); } case 3: { at.w = 0.0; } default: {} }
+    if (feature == 4) { *radius = vor_radius(v, at); return; }
+    let single = detail == 0.0 || roughness == 0.0;
+    let half_way = 0.5 + 0.5 * v.random;
+    var amplitude = 1.0;
+    var scale = 1.0;
+    let rest = detail - floor(detail);
+    if (feature == 3) {
+        var most = half_way;
+        var out = 8.0;
+        for (var i = 0; i <= i32(ceil(detail)); i++) {
+            let d = vor_edge(v, at * scale);
+            if (single) { out = d; break; }
+            let next = mix(out, min(out, d / scale), amplitude);
+            if (f32(i) <= detail) {
+                most = mix(most, half_way / scale, amplitude);
+                out = next;
+                scale *= lacunarity;
+                amplitude *= roughness;
+            } else if (rest != 0.0) {
+                most = mix(most, mix(most, half_way / scale, amplitude), rest);
+                out = mix(out, min(out, next), rest);
+            }
+        }
+        *distance_out = select(out, out / most, normalized != 0);
+        return;
+    }
+    var far = vor_distance(v, half_way * vec4f(vec4i(1, 2, 3, 4) <= vec4i(dims)));
+    if (feature == 1) { far *= 2.0; }
+    var most = 0.0;
+    var sum = Cell(0.0, vec3f(0.0), vec4f(0.0));
+    for (var i = 0; i <= i32(ceil(detail)); i++) {
+        var c: Cell;
+        if (feature == 2 && v.smoothness != 0.0) { c = vor_smooth(v, at * scale); } else { c = vor_nearest(v, at * scale, feature == 1); }
+        if (single) { most = 1.0; sum = c; break; }
+        let place = mix(sum.at, c.at / scale, amplitude);
+        if (f32(i) <= detail) {
+            most += amplitude;
+            sum = Cell(sum.distance + c.distance * amplitude, sum.color + c.color * amplitude, place);
+            scale *= lacunarity;
+            amplitude *= roughness;
+        } else if (rest != 0.0) {
+            most += amplitude * rest;
+            sum = Cell(sum.distance + c.distance * amplitude * rest, sum.color + c.color * amplitude * rest, mix(sum.at, place, rest));
+        }
+    }
+    if (normalized != 0) { sum.distance /= most * far; sum.color /= most; }
+    sum.at = select(vec4f(0.0), sum.at / scale_in, scale_in != 0.0);
+    *distance_out = sum.distance;
+    *color = sum.color;
+    if (dims == 1) { *w_out = sum.at.x; } else { *position = sum.at.xyz; *w_out = sum.at.w; }
+}
 fn node_white_noise(dims: i32, v: vec3f, w: f32, value: ptr<function, f32>, color: ptr<function, vec3f>) {
     switch dims {
         case 1: { *value = hash_unit(vec4f(w, 0.0, 0.0, 0.0), 1u); *color = vec3f(*value, hash_unit(vec4f(w, 1.0, 0.0, 0.0), 2u), hash_unit(vec4f(w, 2.0, 0.0, 0.0), 2u)); }
