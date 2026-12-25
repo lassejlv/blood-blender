@@ -12,6 +12,9 @@ Drawings in space, ported from Blender 5.3.1. The data is `core.GreasePencilData
 | `lamps.blood` | the lights of the scene on strokes |
 | `scene.blood` | the objects of a scene from the farthest to the nearest, and smooth edges |
 | `camera.blood` | what the camera sees |
+| `tree.blood`, `merge.blood` | adding, moving, removing and merging layers, groups and frames |
+| `selection.blood` | which drawings, strokes and points can be edited, and which are selected |
+| `edit/` | the operators |
 
 ## How strokes look
 
@@ -25,7 +28,13 @@ One thing is not as in Blender: with Cycles, Blender hides strokes behind other 
 
 Not there yet: textures on strokes and fills, gradients of more than one colour, random dots, motion blur, and shader effects. The settings for them are kept in the document and in files.
 
+## Operators
+
+They work on the active object at the current frame, and say what to do when they cannot. Two things that look wrong are Blender's own: merging puts groups below the layers beside them and leaves a drawing that stands alone where its own layer had it, and "Duplicate Layer to New Object" turns the layers that were there white when only the copied one has a tint.
+
 ## Checks
+
+`parity.json` runs each operator here and in Blender (`oracle.py`, `checks.blood`) and compares layers, groups, masks, frames, every attribute of the strokes, materials and the selection.
 
 `fixtures/look.py` draws two sheets and has Blender render them. The tests paint the same files and compare: the root of the mean square is below 0.03 and fewer than 0.2% of the pixels are off by more than a quarter. All of that is at edges, which Blender smooths with SMAA before it averages its eight samples.
 
