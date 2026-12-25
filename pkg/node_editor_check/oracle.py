@@ -1,0 +1,336 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Runs the operators of the node editor in a real Blender with a window, on a screen that only exists in memory.
+
+Where nodes are, and with that what a box or a cut touches, is only known once a window has drawn them. So one
+Blender with a window is started, and it answers one case after the other. A case holds:
+
+    tree       geometry (as it is without), shader, world or compositor
+    nodes      {"t": type, "n": name, "at": [x, y], "s": selected, "p": frame, "set": {property: value}, "in": {socket: value},
+                "group": a name in groups, "hide", "mute", "w", "label", "color", "closed", "hidden": [sockets], "marked": [["i" or "o", socket]]}
+    links      [from, socket, to, socket, muted]
+    pairs      the two ends of a zone
+    active     a node
+    interface  ["INPUT" or "OUTPUT", name, socket type, panel, {property: value}] or ["PANEL", name, panel, closed]
+    item       the active item of the interface
+    groups     {name: a tree with nodes, links and interface}
+    enter      group nodes that are entered, from the outside in
+    before     [operator, properties] that run first
+    props      the properties of the operator. "at", "box", "circle" and "path" instead of them are places among the nodes.
+    drag       places for an operator that follows the mouse: the button goes down at the first and up at the last
+    none       the object has no modifier or material
+"""
+import atexit
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+import bpy
+
+RUNNING = {}
+SIZE = (1600, 900)
+
+
+def run(case, writer):
+    import items
+    if not RUNNING:
+        folder = tempfile.mkdtemp()
+        command = [bpy.app.binary_path, "--factory-startup", "--enable-event-simulate", "-t", "2", "-P", str(Path(__file__).resolve()), "--", folder, str(os.getpid())]
+        if sys.platform == "linux":
+            command = ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -dpi 96", *command]
+        RUNNING["folder"] = Path(folder)
+        RUNNING["log"] = open(Path(folder) / "log", "wb")
+        RUNNING["child"] = subprocess.Popen(command, env={**os.environ, "XDG_RUNTIME_DIR": folder}, stdout=RUNNING["log"], stderr=subprocess.STDOUT)
+        atexit.register(lambda: (RUNNING["folder"] / "stop").write_text(""))
+        RUNNING["n"] = 0
+    RUNNING["n"] += 1
+    name = "%d" % RUNNING["n"]
+    question, answer = RUNNING["folder"] / (name + ".q"), RUNNING["folder"] / (name + ".a")
+    question.with_suffix(".tmp").write_text(json.dumps(case))
+    question.with_suffix(".tmp").rename(question)
+    until = time.time() + 60
+    while not answer.exists():
+        if time.time() > until or RUNNING["child"].poll() is not None:
+            log = (RUNNING["folder"] / "log").read_text(errors="replace")[-700:]
+            RUNNING["child"].kill()
+            RUNNING.clear()
+            raise RuntimeError("no answer: " + log)
+        time.sleep(0.02)
+    got = json.loads(answer.read_text())
+    if "error" in got:
+        raise RuntimeError(got["error"])
+    out = {}
+    for key, v in got["out"].items():
+        out[key] = items.text(v) if isinstance(v[0], str) else items.values(v, writer)
+    return {"out": out, "changed": got["changed"]}
+
+
+# What runs in the Blender with the window.
+
+TREES = {"geometry": "GeometryNodeTree", "shader": "ShaderNodeTree", "world": "ShaderNodeTree", "compositor": "CompositorNodeTree"}
+GROUPS = {"GeometryNodeTree": "GeometryNodeGroup", "ShaderNodeTree": "ShaderNodeGroup", "CompositorNodeTree": "CompositorNodeGroup"}
+
+
+def socket(side, name):
+    found = [s for s in side if s.identifier == name] or [s for s in side if s.name == name and s.enabled]
+    if not found:
+        raise KeyError("no socket " + name)
+    return found[0]
+
+
+def build(tree, spec):
+    panels = {}
+    for i in spec.get("interface", ()):
+        if i[0] == "PANEL":
+            panels[i[1]] = tree.interface.new_panel(i[1], default_closed=bool(i[3]) if len(i) > 3 else False)
+            if len(i) > 2 and i[2]:
+                tree.interface.move_to_parent(panels[i[1]], panels[i[2]], 99)
+        else:
+            s = tree.interface.new_socket(i[1], in_out=i[0], socket_type=i[2], parent=panels.get(i[3]) if len(i) > 3 else None)
+            for k, v in (i[4] if len(i) > 4 else {}).items():
+                setattr(s, k, v)
+    if "item" in spec:
+        tree.interface.active = next(i for i in tree.interface.items_tree if i.name == spec["item"])
+    for n in spec.get("nodes", ()):
+        node = tree.nodes.new(GROUPS[tree.bl_idname] if "group" in n else n["t"])
+        if "group" in n:
+            node.node_tree = bpy.data.node_groups[n["group"]]
+        node.name = n.get("n", node.name)
+        for k, v in n.get("set", {}).items():
+            setattr(node, k, v)
+        node.location = n.get("at", (0, 0))
+        node.select = bool(n.get("s"))
+        for key, k in (("hide", "hide"), ("mute", "mute"), ("w", "width"), ("h", "height"), ("label", "label"), ("options", "show_options"), ("preview", "show_preview")):
+            if key in n:
+                setattr(node, k, n[key])
+        if "color" in n:
+            node.use_custom_color, node.color = True, n["color"]
+        for k, v in n.get("in", {}).items():
+            socket(node.inputs, k).default_value = v
+        for k in n.get("hidden", ()):
+            s = [s for s in [*node.inputs, *node.outputs] if s.identifier == k]
+            s[0].hide = True
+        for side, k in n.get("marked", ()):
+            socket(node.inputs if side == "i" else node.outputs, k).select = True
+    for a, b in spec.get("pairs", ()):
+        tree.nodes[a].pair_with_output(tree.nodes[b])
+    for n in spec.get("nodes", ()):
+        if "p" in n:
+            at = tree.nodes[n["n"]].location_absolute[:]
+            tree.nodes[n["n"]].parent = tree.nodes[n["p"]]
+            tree.nodes[n["n"]].location_absolute = at
+    for l in spec.get("links", ()):
+        a, b = tree.nodes[l[0]], tree.nodes[l[2]]
+        link = tree.links.new(socket(a.outputs, l[1]), socket(b.inputs, l[3]), verify_limits=True)
+        link.is_muted = len(l) > 4 and bool(l[4])
+    if "active" in spec:
+        tree.nodes.active = tree.nodes[spec["active"]]
+    else:
+        tree.nodes.active = None
+
+
+def number(v):
+    return [float(x) for x in v] if hasattr(v, "__len__") else [float(v)]
+
+
+def look(tree):
+    """A tree in words and numbers."""
+    names, places, values, links = [], [], [], []
+    for n in sorted(tree.nodes, key=lambda n: n.name):
+        flags = "".join(c for c, on in zip("SAMHOPC", (n.select, tree.nodes.active == n, n.mute, n.hide, n.show_options, n.show_preview, n.use_custom_color)) if on)
+        names.append("%s | %s | %s | %s | %s" % (n.name, n.bl_idname, n.label, n.parent.name if n.parent else "", flags))
+        # A frame that fits its nodes has the size the window gave it.
+        places += [*n.location_absolute, n.width]
+        if n.use_custom_color:
+            places += n.color
+        for side, ss in (("in", n.inputs), ("out", n.outputs)):
+            for s in ss:
+                if not s.enabled:
+                    continue
+                names.append("  %s %s %s%s%s" % (side, s.name, s.type, " hidden" if s.hide else "", " marked" if s.select else ""))
+                if side == "in" and s.type in ("VALUE", "INT", "BOOLEAN", "VECTOR", "RGBA", "ROTATION") and not s.is_linked:
+                    values += number(s.default_value)
+    for l in tree.links:
+        same = sorted(x.multi_input_sort_id for x in tree.links if x.to_socket == l.to_socket)
+        links.append("%s.%s > %s.%s%s%s" % (l.from_node.name, l.from_socket.name + "#%d" % list(l.from_node.outputs).index(l.from_socket), l.to_node.name, l.to_socket.name + "#%d" % list(l.to_node.inputs).index(l.to_socket),
+                                            " %d" % same.index(l.multi_input_sort_id) if len(same) > 1 else "", " muted" if l.is_muted else ""))
+    face = []
+    for i in tree.interface.items_tree:
+        face.append("%s %s %s in %s%s" % (i.item_type if i.item_type == "PANEL" else i.in_out, i.name, "" if i.item_type == "PANEL" else i.socket_type, i.parent.name if i.parent and i.parent.index >= 0 else "",
+                                          " active" if tree.interface.active == i else ""))
+    return {"nodes": names, "places": places, "values": values, "links": sorted(links), "interface": face}
+
+
+def everything(space, region, case):
+    out = {}
+    trees = [("", space.node_tree)] if space.node_tree else []
+    trees += [(g.name + " ", g) for g in sorted(bpy.data.node_groups, key=lambda g: g.name) if g != space.node_tree]
+    if space.node_tree and space.node_tree in list(bpy.data.node_groups):
+        trees[0] = (space.node_tree.name + " ", space.node_tree)
+    for prefix, t in trees:
+        if t.name == "scratch":
+            continue
+        for k, v in look(t).items():
+            if v:
+                out[prefix + k] = v
+    out["path"] = [p.node_tree.name for p in space.path] if case["tree"] not in ("shader", "world") else ["%d" % len(space.path)]
+    if case["feature"].endswith(("view_all", "view_selected", "same_type_step")):
+        (x0, y0), (x1, y1) = region.view2d.region_to_view(0, 0), region.view2d.region_to_view(region.width, region.height)
+        out["view"] = [(x0 + x1) / 2, (y0 + y1) / 2, region.width / (x1 - x0)]
+    if case.get("objects"):
+        out["modifiers"] = ["%s %s %s" % (m.name, m.type, m.node_group.name if m.type == "NODES" and m.node_group else "") for m in bpy.context.object.modifiers] or ["none"]
+    return out
+
+
+def steps(case):
+    context = bpy.context
+    window = context.window_manager.windows[0]
+    area = max(window.screen.areas, key=lambda a: a.width * a.height)
+    case.setdefault("tree", "geometry")
+    kind = TREES[case["tree"]]
+    for ob in list(bpy.data.objects):
+        bpy.data.objects.remove(ob)
+    for g in list(bpy.data.node_groups):
+        bpy.data.node_groups.remove(g)
+    for m in list(bpy.data.materials):
+        bpy.data.materials.remove(m)
+    for m in list(bpy.data.meshes):
+        bpy.data.meshes.remove(m)
+    ob = bpy.data.objects.new("Cube", bpy.data.meshes.new("Cube"))
+    context.scene.collection.objects.link(ob)
+    window.view_layer.objects.active = ob
+    ob.select_set(True)
+    area.type = "NODE_EDITOR"
+    area.ui_type = kind
+    space = area.spaces.active
+    space.pin = False
+    space.node_tree = None if kind == "CompositorNodeTree" else space.node_tree
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    space.show_region_ui = space.show_region_toolbar = False
+    here = {"window": window, "area": area, "region": region}
+    for name, spec in case.get("groups", {}).items():
+        build(bpy.data.node_groups.new(name, kind), spec)
+    tree = None
+    if case["tree"] == "geometry":
+        space.node_tree_sub_type = case.get("sub", "MODIFIER")
+        if not case.get("none"):
+            tree = bpy.data.node_groups.new("Tree", kind)
+            ob.modifiers.new("GeometryNodes", "NODES").node_group = tree
+    elif case["tree"] == "shader":
+        space.shader_type = "OBJECT"
+        if not case.get("none"):
+            ob.data.materials.append(bpy.data.materials.new("Material"))
+            tree = ob.data.materials[0].node_tree
+    elif case["tree"] == "world":
+        space.shader_type = "WORLD"
+        tree = context.scene.world.node_tree
+    elif not case.get("none"):
+        tree = bpy.data.node_groups.new("Tree", kind)
+        context.scene.compositing_node_group = tree
+    if tree:
+        tree.nodes.clear()
+        build(tree, case)
+    yield
+    if tree and case["tree"] == "compositor":
+        space.node_tree = tree
+    with context.temp_override(**here):
+        for name in case.get("enter", ()):
+            t = space.edit_tree
+            space.path.append(t.nodes[name].node_tree, node=t.nodes[name])
+        bpy.ops.view2d.reset()
+        space.cursor_location = case.get("cursor", (0, 0))
+        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        for name, props in case.get("before", ()):
+            module, func = name.split(".")
+            getattr(getattr(bpy.ops, module), func)(**props)
+        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        before = everything(space, region, case)
+    to = lambda x, y: region.view2d.view_to_region(x, y, clip=False)
+    props = dict(case.get("props", {}))
+    if "at" in case:
+        props["location"] = to(*case["at"])
+    if "box" in case:
+        (props["xmin"], props["ymin"]), (props["xmax"], props["ymax"]) = to(*case["box"][:2]), to(*case["box"][2:])
+    if "circle" in case:
+        props["x"], props["y"] = to(*case["circle"][:2])
+        props["radius"] = case["circle"][2]
+    if "path" in case:
+        props["path"] = [{"name": "", "loc": to(*p), "time": 0.0} for p in case["path"]]
+    module, name = case["feature"][3:].split(".")
+    operator = getattr(getattr(bpy.ops, module), name)
+    if "drag" in case:
+        points = [(region.x + x, region.y + y) for x, y in (to(*p) for p in case["drag"])]
+        mods = {k: True for k in case.get("mods", ())}
+        event = lambda kind, value, p, **more: window.event_simulate(type=kind, value=value, x=p[0], y=p[1], **more)
+        event("MOUSEMOVE", "NOTHING", points[0])
+        yield
+        yield
+        with context.temp_override(**here):
+            answer = operator("INVOKE_DEFAULT", **props)
+        yield
+        for p in points[1:]:
+            event("MOUSEMOVE", "NOTHING", p, **mods)
+            yield
+            event("MOUSEMOVE", "NOTHING", (p[0] + 1, p[1]), **mods)
+            yield
+            event("MOUSEMOVE", "NOTHING", p, **mods)
+            yield
+        if case.get("release", True):
+            event("LEFTMOUSE", "RELEASE", points[-1], **mods)
+        for _ in range(4 + int(case.get("wait", 0))):
+            yield
+    else:
+        with context.temp_override(**here):
+            try:
+                answer = operator("EXEC_DEFAULT", **props)
+            except RuntimeError as e:
+                if "poll()" in str(e):
+                    raise
+                answer = {"CANCELLED"}
+    yield
+    with context.temp_override(**here):
+        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        out = everything(space, region, case)
+    changed = out != before
+    if not case.get("drag"):
+        out["status"] = [next(iter(answer - {"PASS_THROUGH"}), "PASS_THROUGH")]
+    return {"out": out, "changed": changed}
+
+
+def main():
+    folder, parent = Path(sys.argv[-2]), int(sys.argv[-1])
+    bpy.context.preferences.view.show_splash = False
+    bpy.context.preferences.view.smooth_view = 0
+    state = {"n": 1, "doing": None}
+
+    def tick():
+        answer = folder / ("%d.a" % state["n"])
+        try:
+            if state["doing"] is None:
+                question = folder / ("%d.q" % state["n"])
+                if (folder / "stop").exists() or not os.path.exists("/proc/%d" % parent):
+                    os._exit(0)
+                if not question.exists():
+                    return 0.03
+                state["doing"] = steps(json.loads(question.read_text()))
+            next(state["doing"])
+            return 0.02
+        except StopIteration as end:
+            got = end.value
+        except Exception as e:
+            traceback.print_exc()
+            got = {"error": "%s: %s" % (type(e).__name__, str(e).strip())}
+        answer.with_suffix(".tmp").write_text(json.dumps(got))
+        answer.with_suffix(".tmp").rename(answer)
+        state["doing"], state["n"] = None, state["n"] + 1
+        return 0.02
+
+    bpy.app.timers.register(tick, first_interval=0.5)
+
+
+if __name__ == "__main__":
+    main()
