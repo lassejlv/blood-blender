@@ -339,6 +339,8 @@ def tweak(case):
                 setattr(o, key, spec[key])
         for m in spec.get("modifiers", ()):
             items.set_props(o.modifiers.new(m["type"].lower(), m["type"]), m.get("props"))
+    if "range" in case:
+        bpy.context.scene.frame_start, bpy.context.scene.frame_end = case["range"]
     if "deselect" in case:
         for o in bpy.context.scene.objects:
             o.select_set(o.name not in case["deselect"])
@@ -415,6 +417,9 @@ def told_gltf(folder, name, data, out, w):
     # Channels with the same numbers share them, which noise decides, so animations are told by channel.
     animations = doc.pop("animations", [])
     playing = sorted({s[k] for a in animations for s in a["samplers"] for k in ("input", "output")})
+    # An armature that is left out still gets channels, of no node; readers skip those.
+    for a in animations:
+        a["channels"] = [c for c in a["channels"] if "node" in c["target"]]
     for s in doc.get("skins", ()):
         s["inverseBindMatrices"] -= sum(i < s["inverseBindMatrices"] for i in playing)
     walk("", doc)
