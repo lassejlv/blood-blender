@@ -8,11 +8,13 @@ const STATUS: f32 = 24.0
 
 enum Msg {
     Size { w: f32, h: f32, scale: f32, left: f32 },
-    Pointer { area: u64, part: u64, event: ui.InputEvent },
+    Pointer { area: u64, part: u64, node: ui.Id, event: ui.InputEvent },
     ViewCommand { area: u64, call: ops.Call },
     Brush(sculpt.Tool),
     Radial(bool),
     LinkedBone,
+    LinkedPoint(bool),
+    Typing(ui.InputEvent),
     Properties(panels.Msg),
     CloseEditor(ui.screen.WindowId),
     RefreshProject,
@@ -79,6 +81,12 @@ struct Desktop {
     kind: Kind = .Objects,
     bones: Vec<ui.view3d.BoneShape> = [],
     world: math.Mat4 = math.Mat4.IDENTITY,
+    cage: ui.view3d.Cage = ui.view3d.Cage {},
+    text_cursor: Option<[math.Vec3; 4]> = .None,
+    text_boxes: Vec<[math.Vec3; 4]> = [],
+    text_drag: Option<math.Vec2> = .None,
+    text_drawn: bool = false,
+    clipboard: Clip = .Idle,
     paint: Paint = Paint {},
     workspace_modes: Map<str, core.ObjectMode> = Map.new(),
     selection: u32 = 1,
@@ -136,10 +144,14 @@ fn refresh(mut a: Desktop, c: ops.Context) {
     if d.main.objects.get(p) is .Some(o) {
         a.active = d.main.objects.name(p).to_owned()
         a.object = o.to_owned()
-        a.kind = kind_of(o)
+        a.kind = kind_of(c, o)
         a.editing = a.kind == .Mesh
     }
     a.bones = if a.kind is .Bones | .Pose { ui.view3d.bone_shapes(c, p) } else { [] }
+    a.cage = ui.view3d.cage(c)
+    let (cursor, boxes) = ui.view3d.text_marks(c)
+    a.text_cursor = cursor
+    a.text_boxes = move boxes
     a.world = if a.kind == .Objects { math.Mat4.IDENTITY } else { c.graph.matrix_world(p) }
     sync_paint(mut a, c)
     a.properties.sync_editor(c)
@@ -250,6 +262,7 @@ fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.Input
     a.mouse = .Some(mouse)
     if a.transforming is .Some(_) { move_transform(mut a, mut s, e, mouse); return }
     if a.box_select { box_input(mut a, mut s, mouse, e); return }
+    if a.kind == .Text && text_input(mut a, mut s, mouse, e) { return }
     if a.object.mode == .Sculpt && paint_input(mut a, mut s.context, mouse, e) { return }
     if a.circle || a.lasso || (e.kind is .Down { button: .Right, .. } && (e.mods.cmd || e.mods.ctrl)) {
         stroke_input(mut a, mut s, mouse, e)
@@ -287,6 +300,7 @@ fn pointer(mut a: Desktop, mut s: ops.Session, r: viewport.Renderer, e: ui.Input
                 return
             }
             if a.kind == .Bones && (e.mods.cmd || e.mods.ctrl) { pick_linked_bone(mut a, mut s, "armature.shortest_path_pick"); return }
+            if a.kind == .Curve && (e.mods.cmd || e.mods.ctrl) { pick_linked_point(mut a, mut s, true); return }
             let px = (x * a.scale).to_u32()
             let py = std.f32.max(0.0, y * a.scale - 1.0).to_u32()
             let hit: Option<u32> = if a.kind != .Objects { .None } else { r.object_at(px, py)? }
@@ -329,6 +343,8 @@ fn handle(mut a: Desktop, mut s: ops.Session, renderers: [viewport.Renderer], mo
     match move msg {
         .Brush(tool) => { a.paint.tool = tool; a.menu = ""; a.dirty = true },
         .Radial(strength) => start_radial(mut a, mut s.context, strength),
+        .LinkedPoint(path) => pick_linked_point(mut a, mut s, path),
+        .Typing(event) => type_text(mut a, mut s, event),
         .LinkedBone => pick_linked_bone(mut a, mut s, if a.kind == .Bones { "armature.select_linked_pick" } else { "pose.select_linked_pick" }),
         .Size { w, h, scale, left } => {
             if w < a.width || h < a.height { a.initialized = false }
@@ -351,7 +367,7 @@ fn handle(mut a: Desktop, mut s: ops.Session, renderers: [viewport.Renderer], mo
             if a.result.visible { a.result.visible = false }
             else { a.result.load = true }
         },
-        .Pointer { area, part, event } => {
+        .Pointer { area, part, event, .. } => {
             if area >= workspace(a).areas.len() { return }
             let n = view_slot(workspace(a), area) + (if workspace(a).areas[area].quad { part } else { 0 })
             if n >= renderers.len() { return }
@@ -504,6 +520,17 @@ fn display(mut a: Desktop, mut server: mcp.Server, mut runner: ui.app.Runner<ui.
     }
     tick(mut a, mut server.session, std.sys.Clock.now())
     advance_render(mut a, mut cache, mut server.session, mut runner)
+    if a.clipboard != .Idle {
+        let what = std.mem.replace(mut a.clipboard, Clip.Idle)
+        let text = curve_edit.text.clip(server.session.context, "clipboard")
+        let _ = runner.with_window(ui.screen.WindowId.Main) { mut sh =>
+            if what == .Write { let _ = sh.clipboard_write(text) } else { text = sh.clipboard_read() ?? text }
+        }
+        if what == .Paste {
+            curve_edit.text.keep(mut server.session.context, "clipboard", .Str(text))
+            execute(mut a, mut server.session, ops.Call { id: "font.text_paste" })
+        }
+    }
     if a.properties.clipboard != "" {
         let path = std.mem.take(mut a.properties.clipboard)
         let _ = runner.with_window(ui.screen.WindowId.Main) { mut sh =>
@@ -559,7 +586,11 @@ fn turn(mut runner: ui.app.Runner<ui.screen.WindowId, Msg>, mut a: Desktop) -> b
         }
     }, { id, state, mut v =>
         if id == .Main { draw(state, mut v) } else { draw_editor(id, state, mut v) }
-    }, { mut state, _, move msg, mut _cmd =>
+    }, { mut state, _, move msg, mut cmd =>
+        // As in Blender, what is typed goes to the view under the mouse.
+        if state.kind == .Text && state.menu == "" {
+            if msg is .Pointer { node, event, .. } { if event.kind is .Move | .Down { .. } { cmd.focus(node) } }
+        }
         if !(msg is .Preferences(event) && panels.preview_preferences(mut state.preferences, event)) {
             state.pending.push(move msg)
         }

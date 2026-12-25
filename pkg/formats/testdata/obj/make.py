@@ -43,6 +43,10 @@ dump.save(out("splines.json"))
 bpy.ops.wm.obj_export(filepath=out("splines.obj"), check_existing=False, export_curves_as_nurbs=True,
                       export_materials=False)
 
+dump.clear()
+scenes.tubes()
+dump.save(out("tubes.json"))
+
 # Imports: files as other programs write them, and what Blender makes of them.
 IMPORTS = {
     "odd": {}, "odd_groups": dict(use_split_groups=True), "odd_whole": dict(use_split_objects=False, import_vertex_groups=True),

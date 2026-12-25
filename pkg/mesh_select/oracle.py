@@ -3,7 +3,7 @@
 
 A case has what the operator driver of tools/parity takes, and also: hide (as select), history (a
 list of ["verts", index], oldest first), active_face, times (how often to run the operator, at most until it cancels), may_cancel
-(true when the operator may refuse: then whether it finished is compared), and
+(true when the operator may refuse: then whether it finished is compared), normal_vector (that of the tool settings, compared too), and
 others: more objects in edit mode, each with mesh, select, hide, history, active_face, groups (name: [[vertex, weight]]),
 materials (names, or null for an empty slot), active_attribute, active_color, active_uv and matrix. view and cursor are rotations as w, x, y, z.
 """
@@ -11,6 +11,7 @@ import ctypes
 
 import bmesh
 import bpy
+import numpy
 from mathutils import Quaternion
 
 import drivers
@@ -60,11 +61,21 @@ def state(ob):
         "history": [x for e in bm.select_history for x in (kind[type(e)], e.index)],
         "active": [bm.faces.active.index if bm.faces.active else -1],
         "co": [x for v in bm.verts for x in v.co],
-        "numbers": [[e[layer] for e in s] for s in seqs for kind in (s.layers.float, s.layers.bool) for layer in kind.values()],
+        "numbers": [[e[layer] for e in s] for s in seqs for kind in (s.layers.float, s.layers.bool, s.layers.int) for layer in kind.values()],
         "corners": [x for f in bm.faces for l in f.loops for x in (l.vert.index, *(x for m in bm.loops.layers.uv.values() for x in l[m].uv),
                                                                   *(x for m in bm.loops.layers.float_color.values() for x in l[m]))],
         "marks": [[e.seam for e in bm.edges], [e.smooth for e in bm.edges], [f.smooth for f in bm.faces]],
     }
+
+
+def corner_normals(ob):
+    """The custom normals as they are stored, two numbers a corner. BMesh does not show them to scripts."""
+    a = ob.data.attributes.get("custom_normal")
+    if not a or a.data_type != "INT16_2D":
+        return []
+    out = [0] * (2 * len(a.data))
+    a.data.foreach_get("value", out)
+    return out
 
 
 def run(case, w):
@@ -82,7 +93,10 @@ def run(case, w):
             # starts with winmat, viewmat and viewinv, 16 numbers each, column by column.
             numbers = (ctypes.c_float * 48).from_address(bpy.context.region_data.as_pointer())
             numbers[32:48] = [x for column in Quaternion(case["view"]).to_matrix().to_4x4().col for x in column]
-        bpy.context.tool_settings.mesh_select_mode = mode
+        settings = bpy.context.tool_settings
+        settings.mesh_select_mode = mode
+        settings.normal_vector = case.get("normal_vector", (0, 0, 0))
+        stored = [corner_normals(ob) for ob in obs], list(settings.normal_vector)
         bpy.ops.object.mode_set(mode="EDIT")
         for ob, spec in zip(obs, specs):
             bm = bmesh.from_edit_mesh(ob.data)
@@ -103,14 +117,21 @@ def run(case, w):
                 raise RuntimeError("the operator answered %s" % sorted(result))
         after = [state(ob) for ob in obs], list(bpy.context.tool_settings.mesh_select_mode)
         bpy.ops.object.mode_set(mode="OBJECT")
+        stored_after = [corner_normals(ob) for ob in obs], list(settings.normal_vector)
     out = {"mode": items.values(after[1], w, 3)}
+    if "normal_vector" in case:
+        out["normal vector"] = items.values(stored_after[1], w, 3)
     if case.get("may_cancel"):
         out["finished"] = items.values([finished], w)
     for ob, s in zip(obs, after[0]):
         out[ob.name] = items.mesh(ob.data, w, case.get("attributes", []))
+        if "custom_normal" in out[ob.name]["attributes"] and corner_normals(ob):
+            # As parts of the whole range, so that a hundredth of it is a hundredth of an angle.
+            data = numpy.array(corner_normals(ob), numpy.float32) / numpy.float32(32767)
+            out[ob.name]["attributes"]["custom_normal"] = {"domain": "corner", "size": 2, "data": w.array(data)}
         for flag in ("select", "hide"):
             for key, domain, on in zip(KINDS, DOMAINS, s[flag]):
                 out[ob.name]["attributes"]["%s_%s" % (flag, key)] = {"domain": domain, "size": 1, "data": w.array(on, "u8")}
         out[ob.name + " history"] = items.values(s["history"], w, 2)
         out[ob.name + " active face"] = items.values(s["active"], w)
-    return {"out": out, "changed": before != after}
+    return {"out": out, "changed": before != after or stored != stored_after}
