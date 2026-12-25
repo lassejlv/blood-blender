@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/blenkernel/intern/undo_system.cc and the parts of scene.cc, collection.cc,
+// layer.cc and lib_id_delete.cc that keep a document consistent.
+
+namespace core
+
+/// The document: the data-blocks, their history, and where a person or an agent is working in it.
+pub struct Doc {
+    main: Main = Main {},
+    /// Counts every change, undo and redo included. What changed since a revision is always known.
+    rev: u64 = 1,
+    /// The scene operators work in.
+    scene: Ptr = Ptr.NONE,
+    /// How many steps are kept.
+    undo_limit: u64 = 256,
+    /// The contents of files that modifiers and nodes read, by path. Evaluation never opens a file, so
+    /// whoever starts one reads them first. Undo does not touch them.
+    files: Map<str, Vec<u8>> = Map.new(),
+    priv history: Vec<Done> = [],
+    /// How many of `history` are done; the rest can be redone.
+    priv done: u64 = 0,
+    priv next_step: u64 = 1,
+    priv recording: Option<Open> = .None,
+}
+
+/// A step of the history.
+@derive(Eq, Show)
+pub struct Done {
+    priv number: u64,
+    label: str,
+    /// The revision after the step.
+    rev: u64,
+    priv scene_before: Ptr,
+    priv scene_after: Ptr,
+}
+
+priv struct Open { number: u64, label: str, scene: Ptr }
+
+/// An empty document: one scene with a view layer, and nothing in it.
+pub fn Doc.new() -> Doc { Doc.new_after(0) }
+
+/// An empty document whose revisions go on after `rev`, so that whoever watched the one before it
+/// sees everything as new.
+pub fn Doc.new_after(rev: u64) -> Doc {
+    let d = Doc.empty_after(rev)
+    d.scene = d.add_scene("Scene")
+    d
+}
+
+/// The same without a scene, for reading a file into. Set `scene` before using it.
+pub fn Doc.empty_after(rev: u64) -> Doc {
+    let d = Doc { rev: rev + 1 }
+    d.main.begin(rev + 1, 0)
+    d
+}
+
+// Undo.
+
+/// Starts an undo step. Every change until `commit` or `rollback` belongs to it.
+pub fn Doc.begin(mut d: Doc, label: str) {
+    assert d.recording is .None
+    d.rev += 1
+    d.recording = .Some(Open { number: d.next_step, label: label.clone(), scene: d.scene })
+    d.main.begin(d.rev, d.next_step)
+    d.next_step += 1
+}
+
+/// Makes what changes from here on newer than everything before, also within a step.
+pub fn Doc.tick(mut d: Doc) {
+    d.rev += 1
+    d.main.set_rev(d.rev)
+}
+
+/// Ends the step. Without any change there is no step, and the answer is false.
+pub fn Doc.commit(mut d: Doc) -> bool {
+    let .Some(open) = std.mem.take(mut d.recording) else { return false }
+    let any = d.scene != open.scene
+    d.main.commit(mut any)
+    if !any { return false }
+    if d.done < d.history.len() {
+        d.history.truncate(d.done)
+        d.main.drop_redos()
+    }
+    d.history.push(Done { number: open.number, label: open.label.clone(), rev: d.rev, scene_before: open.scene, scene_after: d.scene })
+    d.done += 1
+    if d.history.len() > d.undo_limit {
+        d.main.forget(d.history[d.history.len() - d.undo_limit - 1].number)
+        let extra = d.history.len() - d.undo_limit
+        d.history.reverse()
+        d.history.truncate(d.undo_limit)
+        d.history.reverse()
+        d.done -= extra
+    }
+    true
+}
+
+/// Ends the step and takes back everything it did, as if it had never started.
+pub fn Doc.rollback(mut d: Doc) {
+    let .Some(open) = std.mem.take(mut d.recording) else { return }
+    d.rev += 1
+    d.main.rollback(d.rev)
+    d.scene = open.scene
+}
+
+pub fn Doc.is_recording(d: Doc) -> bool { d.recording is .Some(_) }
+
+/// Takes back the last step and answers its label.
+pub fn Doc.undo(mut d: Doc) -> Option<str> {
+    assert d.recording is .None
+    if d.done == 0 { return .None }
+    d.done -= 1
+    d.rev += 1
+    let step = d.history[d.done].clone()
+    d.main.undo(d.rev, step.number)
+    d.scene = step.scene_before
+    .Some(step.label)
+}
+
+/// Does the last undone step again and answers its label.
+pub fn Doc.redo(mut d: Doc) -> Option<str> {
+    assert d.recording is .None
+    if d.done == d.history.len() { return .None }
+    d.rev += 1
+    let step = d.history[d.done].clone()
+    d.done += 1
+    d.main.redo(d.rev, step.number)
+    d.scene = step.scene_after
+    .Some(step.label)
+}
+
+/// The steps that can be undone, oldest first.
+pub fn Doc.undo_steps(d: Doc) -> [Done] { d.history.view_of()[..d.done] }
+
+/// The steps that can be redone, next first.
+pub fn Doc.redo_steps(d: Doc) -> [Done] { d.history.view_of()[d.done..] }
+
+/// What is different from how it was at revision `since`.
+pub fn Doc.changes(d: Doc, since: u64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    d.main.changes(since, mut out)
+    out
+}
+
+// Data-blocks.
+
+/// How many places use `p`, counted as Blender counts: an object only by the collections it is in,
+/// since a parent or a camera setting does not keep an object alive, and a fake user as one.
+pub fn Doc.users(d: Doc, p: Ptr) -> u64 {
+    let n: u64 = if d.main.id(p).use_fake_user { 1 } else { 0 }
+    for q in uses(d) { if q == p { n += 1 } }
+    n
+}
+
+/// Every data-block with a user. Blender leaves the others out of a saved file, except scenes.
+pub fn Doc.used(d: Doc) -> Set<Ptr> {
+    let out: Set<Ptr> = Set.new()
+    for p in uses(d) { out.insert(p) }
+    for i in 0..std.arena.Ordinal.index(Kind.Library) + 1 {
+        for p in d.main.all(std.arena.Ordinal.of(i)) { if d.main.id(p).use_fake_user { out.insert(p) } }
+    }
+    out
+}
+
+/// What is used, once for each use.
+priv fn uses(d: Doc) -> Vec<Ptr> {
+    let out: Vec<Ptr> = []
+    let refs: Vec<(Ptr, Ptr)> = []
+    d.main.all_refs(mut refs)
+    for r in refs {
+        if r.0.kind == .Scene && r.1.kind != .Action { continue }
+        if r.1.kind != .Object || r.0.kind == .Collection { out.push(r.1) }
+    }
+    for s in d.main.scenes.all() {
+        let scene = d.main.scenes.at(s)
+        for q in scene.collection.objects { out.push(q) }
+        for q in scene.collection.children { out.push(q) }
+        if !scene.world.is_none() { out.push(scene.world) }
+    }
+    out
+}
+
+/// Deletes data-blocks and clears every pointer to them.
+pub fn Doc.delete(mut d: Doc, gone: [Ptr]) {
+    if gone.len() == 0 { return }
+    d.main.remap(gone, Ptr.NONE)
+    for p in gone { if d.main.has(p) { d.main.remove(p) } }
+}
+
+/// Deletes every data-block nothing uses, and then what only those used. Scenes stay.
+pub fn Doc.purge(mut d: Doc) -> u64 {
+    let refs: Vec<(Ptr, Ptr)> = []
+    d.main.all_refs(mut refs)
+    let targets: Map<Ptr, Vec<Ptr>> = Map.new()
+    for r in refs { targets.push_entry(r.0, r.1) }
+    let used: Set<Ptr> = Set.new()
+    let stack = d.main.scenes.all()
+    for i in 0..std.arena.Ordinal.index(Kind.Library) + 1 {
+        for p in d.main.all(std.arena.Ordinal.of(i)) { if d.main.id(p).use_fake_user { stack.push(p) } }
+    }
+    while stack.try_pop() is .Some(p) {
+        if !used.insert(p) { continue }
+        if targets.get_view(p) is .Some(more) { for i in 0..more.len() { stack.push(more[i]) } }
+    }
+    let gone: Vec<Ptr> = []
+    for i in 0..std.arena.Ordinal.index(Kind.Library) + 1 {
+        for p in d.main.all(std.arena.Ordinal.of(i)) { if !used.contains(p) { gone.push(p) } }
+    }
+    for p in gone { d.main.remove(p) }
+    gone.len()
+}
+
+// Properties, by path.
+
+/// Reads a property: `d.get(cube, "modifiers[\"Bevel\"].width")`. The name, the uid and custom
+/// properties are read here too: `name`, `["my property"]`.
+pub fn Doc.get(d: Doc, p: Ptr, path: str, max: u64) -> Value fails { RnaError } {
+    let steps = parse_path(path)?
+    if !d.main.has(p) { fail RnaError { at: path.clone(), problem: "the data-block does not exist any more" } }
+    if steps.len() > 0 {
+        let id = d.main.id(p)
+        match steps[0] {
+            .Name(s) if s == "name" => return .Str(id.name.clone()),
+            .Name(s) if s == "use_fake_user" => return .Bool(id.use_fake_user),
+            .Name(s) if s == "library" => return .Ptr(id.library),
+            .Name(s) if s == "animation_data" => return Rna.rna_read(id.animation_data, steps[1..], max)?,
+            .Name(s) if s == "users" => return .Int(d.users(p).to_i64()),
+            .Key(key) => {
+                for had in id.properties { if had.0 == key { return had.1.clone() } }
+                fail RnaError { at: path.clone(), problem: "there is no such custom property" }
+            },
+            _ => {},
+        }
+    }
+    d.main.read(p, steps, max) catch { RnaError { problem, expected, .. } => fail RnaError { at: path.clone(), problem, expected } }
+}
+
+/// Sets a property. A data-block may be given by name where a property holds one: the property
+/// says which kinds make sense, so `"parent"` finds objects and `"data"` finds the kind it has now.
+pub fn Doc.set(mut d: Doc, p: Ptr, path: str, v: Value) fails { RnaError } {
+    let steps = parse_path(path)?
+    if !d.main.has(p) { fail RnaError { at: path.clone(), problem: "the data-block does not exist any more" } }
+    if steps.is_empty() { fail RnaError { at: "", problem: "the path is empty", expected: "the name of a property" } }
+    match steps[0] {
+        .Name(s) if s == "name" => {
+            let .Str(name) = v else { fail RnaError { at: path.clone(), problem: "got ${v.kind_name()}", expected: "text" } }
+            let _ = d.main.rename(p, name)
+            return
+        },
+        .Name(s) if s == "use_fake_user" => {
+            let .Bool(on) = v else { fail RnaError { at: path.clone(), problem: "got ${v.kind_name()}", expected: "true or false" } }
+            d.main.set_fake_user(p, on)
+            return
+        },
+        .Name(s) if s == "animation_data" => {
+            d.set_animation_property(p, steps[1..], v)?
+            return
+        },
+        .Key(key) => { d.main.set_custom(p, key, v); return },
+        _ => {},
+    }
+    let resolved = v.clone()
+    if v is .Str(name) && d.main.read(p, steps, 1)? is .Ptr(now) { resolved = .Ptr(find_for(d, path, now, name)?) }
+    if v is .List(items) && holds_pointers(d.main.type_of(p.kind), steps) {
+        let found: Vec<Value> = []
+        for x in items { found.push(if x is .Str(name) { .Ptr(find_for(d, path, Ptr.NONE, name)?) } else { x.clone() }) }
+        resolved = .List(found)
+    }
+    d.main.write(p, steps, resolved)?
+}
+
+/// Whether the property at `path` is a list of data-blocks.
+priv fn holds_pointers(top: PropType, path: [Step]) -> bool {
+    let at = top.clone()
+    for step in path {
+        let next: Option<PropType> = match at {
+            .Struct(props) => {
+                let hit: Option<PropType> = .None
+                if step is .Name(name) { for q in props { if q.id == name { hit = .Some(q.type.clone()) } } }
+                hit
+            },
+            .List(of) => .Some(of.get().clone()),
+            .Array { of, .. } => .Some(of.get().clone()),
+            _ => .None,
+        }
+        let .Some(t) = next else { return false }
+        at = t
+    }
+    at is .List(of) && of.get() == .Ptr
+}
+
+/// `Material/Red` as the kind and the name, and `Material#3` as the kind and `#3`.
+pub fn split_block_name(text: str) -> Option<(Kind, str)> {
+    for i in 0..std.arena.Ordinal.index(Kind.Library) + 1 {
+        let kind: Kind = std.arena.Ordinal.of(i)
+        let start = std.text.lower("$kind")
+        if text.len() <= start.len() || !std.text.lower(text).starts_with(start) { continue }
+        if text.byte(start.len()) == '/' { return .Some((kind, text[start.len() + 1..].clone())) }
+        if text.byte(start.len()) == '#' { return .Some((kind, text[start.len()..].clone())) }
+    }
+    .None
+}
+
+/// The data-block that `Material/Red` or `Material#3` names.
+pub fn Doc.block_named(d: Doc, text: str) -> Option<Ptr> {
+    let .Some((kind, name)) = split_block_name(text) else { return .None }
+    if !name.starts_with("#") { return d.main.find(kind, name) }
+    let p = Ptr { kind, uid: std.num.parse_u32(name[1..]) ?? 0 }
+    if p.uid > 0 && d.main.has(p) { .Some(p) } else { .None }
+}
+
+/// The data-block called `name` that fits in the property at `path`.
+priv fn find_for(d: Doc, path: str, now: Ptr, name: str) -> Ptr fails { RnaError } {
+    if name == "" { return Ptr.NONE }
+    if d.block_named(name) is .Some(p) { return p }
+    let kinds: Vec<Kind> = []
+    if !now.is_none() { kinds.push(now.kind) }
+    else if path.contains("material") { kinds.push(.Material) }
+    else if path == "world" { kinds.push(.World) }
+    else if path == "node_tree" { kinds.push(.NodeTree) }
+    else if path.contains("collection") { kinds.push(.Collection) }
+    else if path == "data" { for i in 0..std.arena.Ordinal.index(Kind.Library) { let k: Kind = std.arena.Ordinal.of(i); if k.is_object_data() { kinds.push(k) } } }
+    else { kinds.push(.Object); kinds.push(.NodeTree); kinds.push(.Material); kinds.push(.Collection) }
+    for kind in kinds { if d.main.find(kind, name) is .Some(p) { return p } }
+    fail RnaError { at: path.clone(), problem: "there is no data-block called \"$name\" that fits here", expected: "the name of an existing one" }
+}
+
+/// How many places use `p`, a fake user not counted.
+pub fn Doc.real_users(d: Doc, p: Ptr) -> u64 { d.users(p) - (if d.main.id(p).use_fake_user { 1 } else { 0 }) }

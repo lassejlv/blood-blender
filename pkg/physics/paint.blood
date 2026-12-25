@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/modifiers/intern/MOD_dynamicpaint.cc and blenkernel/intern/dynamicpaint.cc
+namespace physics
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum PaintRole { @std.Default(default) Canvas, Brush }
+
+@derive(core.Rna, std.Default)
+pub struct CanvasSettings {
+    canvas_surfaces: Vec<PaintSurface> = [],
+    active_index: i32 = -1,
+}
+
+/// Paint, displace or generate waves with nearby objects
+@derive(core.Rna, std.Default, core.IsModifier)
+@core.IsModifier(id: "DYNAMIC_PAINT", name: "Dynamic Paint")
+pub struct DynamicPaint {
+    ui_type: PaintRole = .Canvas,
+    use_canvas: bool = false,
+    use_brush: bool = false,
+    canvas_settings: CanvasSettings = CanvasSettings {},
+    brush_settings: PaintBrush = PaintBrush {},
+}
+
+priv fn paint_brush(d: core.Doc, ob: core.Ptr) -> Option<PaintBrush> {
+    for m in d.main.objects.at(ob).modifiers {
+        if m.type != "DYNAMIC_PAINT" || !m.show_viewport { continue }
+        let .Ok(paint) = (try m.settings.open<DynamicPaint>()) else { continue }
+        if paint.use_brush && paint.ui_type == .Brush { return .Some(paint.brush_settings) }
+    }
+    .None
+}
+
+priv fn paint_dependencies(d: core.Doc, owner: core.Ptr, bag: core.Bag) -> Vec<core.Ptr> {
+    let .Ok(paint) = (try bag.open<DynamicPaint>()) else { return [] }
+    if !paint.use_canvas || paint.ui_type != .Canvas { return [] }
+    [p for p in d.all_objects(d.scene) if p != owner && (paint_brush(d, p) is .Some(_) || !d.main.objects.at(p).field.values.is_empty())]
+}
+
+priv fn paint_simulation() -> core.Simulation { core.Simulation { dependencies: paint_dependencies } }
+
+priv fn paint_normals(m: core.Mesh) -> Vec<math.Vec3> {
+    let input = sim.cloth.Mesh {
+        verts: m.positions.clone(), edges: m.edges.clone(), face_offsets: m.face_offsets.clone(),
+        corner_verts: m.corner_verts.clone(), corner_edges: m.corner_edges.clone(),
+    }
+    sim.cloth.vertex_normals(input, m.positions)
+}
+
+priv fn strokes(c: core.ModifierContext, surface: PaintSurface) -> Vec<sim.dpaint.Stroke> {
+    let out: Vec<sim.dpaint.Stroke> = []
+    let group = if c.doc.main.collections.has(surface.brush_collection) { surface.brush_collection } else { c.doc.scene }
+    for p in c.doc.all_objects(group) {
+        if p == c.object { continue }
+        let .Some(s) = paint_brush(c.doc, p) else { continue }
+        let matrix = c.graph.matrix_world(p)
+        let brush = s.solver()
+        let shape: sim.dpaint.Shape = if s.paint_source == .Point {
+            let now = matrix.w_axis.truncate()
+            .Point { co: c.doc.main.objects.at(p).location, now, prev: now }
+        } else if s.paint_source == .ParticleSystem {
+            let .Some(geo) = c.graph.geometry(p) else { continue }
+            let .Some(points) = geo.points else { continue }
+            let co = [matrix.transform_point3(v) for v in points.positions]
+            let vel: Vec<math.Vec3> = Vec.filled(co.len(), math.Vec3.ZERO)
+            let sizes: Vec<f32> = Vec.filled(co.len(), 0.05)
+            for attr in points.attributes {
+                if attr.name == "velocity" && attr.data is .FloatVector(xs) { vel = [matrix.transform_vector3(v) for v in xs] }
+                if attr.name == "radius" && attr.data is .Float(xs) { sizes = xs.clone() }
+            }
+            .Particles { co, vel, sizes, size: 0.05, random: true, timestep: 0.04 }
+        } else {
+            let .Some(m) = c.graph.mesh(c.doc, p) else { continue }
+            if m.faces_num() == 0 { continue }
+            .Mesh { verts: m.positions.clone(), prev: m.positions.clone(), normals: paint_normals(m), tris: triangles(m), matrix, prev_matrix: matrix }
+        }
+        out.push(sim.dpaint.Stroke { brush, shape })
+    }
+    out
+}
+
+priv fn output(mut m: core.Mesh, surface: PaintSurface, canvas: sim.dpaint.Canvas, normals: [math.Vec3]) {
+    match surface.surface_type {
+        .Displace | .Wave => { m.positions = canvas.displaced(m.positions, normals) },
+        .Weight => {
+            for index in 0..m.vertex_groups.len() {
+                if m.vertex_groups[index].name != surface.output_name_a { continue }
+                let rows = deform.groups.rows(m)
+                for i in 0..rows.len() { rows[i].put_weight(index, canvas.values[i]) }
+                deform.groups.store_rows(mut m, rows)
+                break
+            }
+        },
+        .Paint => {
+            if m.attribute_index(surface.output_name_a) is .Some(_) {
+                let colors = canvas.colors()
+                let paint: Vec<[u8; 4]> = []
+                for v in m.corner_verts {
+                    let color = colors[v.to_u64()]
+                    paint.push([sim.dpaint.byte(color[0]), sim.dpaint.byte(color[1]), sim.dpaint.byte(color[2]), sim.dpaint.byte(color[3])])
+                }
+                m.put(surface.output_name_a, .Corner, move paint)
+            }
+            if m.attribute_index(surface.output_name_b) is .Some(_) {
+                let wet: Vec<[u8; 4]> = []
+                for v in m.corner_verts {
+                    let w = sim.dpaint.byte(canvas.paint[v.to_u64()].wetness)
+                    wet.push([w, w, w, 255])
+                }
+                m.put(surface.output_name_b, .Corner, move wet)
+            }
+        },
+    }
+}
+
+priv fn paint_surface(surface: PaintSurface, c: core.ModifierContext, mut m: core.Mesh, mut cache: core.SimulationCache, index: u64) fails { core.ModifierError } {
+    let scene = c.doc.active_scene()
+    let end = std.num.min(surface.frame_end, scene.frame_current)
+    if !surface.is_active || end < surface.frame_start || m.positions.is_empty() || surface.surface_format == .Image { return }
+    let settings = surface.solver()
+    let canvas = sim.dpaint.Canvas.on_vertices(move settings, m.positions.len(), m.edges, m.corner_verts)
+    let frame = surface.frame_start
+    while cache.samples.len() <= index { cache.samples.push((0, [])) }
+    if !cache.samples[index].1.is_empty() && cache.samples[index].0 <= end {
+        canvas.load(std.mem.take(mut cache.samples[index].1)) catch { std.Malformed { .. } => fail core.ModifierError { why: "Invalid dynamic paint cache" } }
+        frame = cache.samples[index].0 + 1
+    } else {
+        initial_paint(surface, m, mut canvas)?
+    }
+    let mesh = sim.dpaint.Mesh {
+        verts: m.positions.clone(), normals: paint_normals(m), matrix: c.graph.matrix_world(c.object),
+        scale: c.doc.main.objects.at(c.object).scale,
+    }
+    let moments = strokes(c, surface)
+    let count = moments.len()
+    let velocity = moments.any({ stroke => stroke.brush.uses_velocity() })
+    for _ in 0..surface.frame_substeps.to_u64() { for j in 0..count { moments.push(moments[j].clone()) } }
+    while frame <= end {
+        let info = sim.dpaint.Frame { first: frame == surface.frame_start, brush_velocity: velocity, gravity: scene.gravity, use_gravity: scene.use_gravity }
+        let fields = effectors(c, frame)
+        canvas.frame_all(mesh, info, mut fields, moments, count)
+        frame += 1
+    }
+    cache.samples[index] = (end, canvas.save())
+    output(mut m, surface, canvas, mesh.normals)
+}
+
+impl core.ModifierKind for DynamicPaint {
+    fn simulation() -> Option<core.Simulation> { .Some(paint_simulation()) }
+    fn uses_time(p: Self) -> bool { p.use_canvas && p.ui_type == .Canvas }
+    fn modify_geometry(p: Self, c: core.ModifierContext, mut g: core.GeometrySet) fails { core.ModifierError } {
+        if !p.use_canvas || p.ui_type != .Canvas { return }
+        let .Some(m) = std.mem.take(mut g.mesh) else { return }
+        let cache = std.mem.take(mut g.cache) ?? core.SimulationCache {}
+        for i in 0..p.canvas_settings.canvas_surfaces.len() {
+            let result = try paint_surface(p.canvas_settings.canvas_surfaces[i], c, mut m, mut cache, i)
+            if result is .Err(e) { g.mesh = .Some(move m); fail e.clone() }
+        }
+        g.mesh = .Some(move m)
+        g.cache = .Some(move cache)
+    }
+}

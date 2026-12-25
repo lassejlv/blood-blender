@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1: nodes/composite/nodes/node_composite_stabilize_2d.cc,
+// blenkernel/intern/tracking_stabilize.cc and blenlib/intern/math_geom.cc.
+
+namespace pixels.comp
+
+pub struct StabilizationTrack {
+    pub markers: Vec<TrackMarker>
+    pub location: bool = true
+    pub rotation: bool = false
+    pub weight: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct StabilizationInfluence { pub location: f32 = 1.0, pub rotation: f32 = 1.0, pub scale: f32 = 1.0 }
+
+pub struct StabilizeOptions {
+    pub enabled: bool = true
+    pub clip_start: i64 = 1
+    /// In clip frames.
+    pub anchor_frame: i64 = 1
+    pub pixel_aspect: f32 = 1.0
+    pub rotation: bool = false
+    pub scale: bool = false
+    pub autoscale: bool = false
+    pub scale_max: f32 = 2.0
+    pub target_x: f32 = 0.0
+    pub target_y: f32 = 0.0
+    pub target_rotation: f32 = 0.0
+    pub target_scale: f32 = 1.0
+    pub influence: StabilizationInfluence = StabilizationInfluence {}
+    /// Optional evaluated animation samples in consecutive clip frames for autoscale.
+    pub first_sample: i64 = 1
+    pub influences: Vec<StabilizationInfluence> = []
+    pub invert: bool = false
+    pub sampling: Sampling = Sampling {}
+}
+
+priv const WEIGHT_EPSILON: f32 = 0.005
+priv const SCALE_BIAS: f32 = 0.01
+priv const FRAME_LIMIT: i64 = 1048574
+
+@derive(Copy)
+priv struct WorkingFrames { lower: i64 = -1048574, higher: i64 = 1048574 }
+
+priv fn working_frames(mut bounds: WorkingFrames, t: StabilizationTrack, frame: i64) {
+    if t.markers.is_empty() { return }
+    let start = marker_index(t.markers, frame)
+    for i in start..t.markers.len() {
+        let m = t.markers[i]
+        if m.frame >= frame && !m.disabled && (m.weight ?? t.weight) >= WEIGHT_EPSILON {
+            bounds.higher = std.num.min(bounds.higher, m.frame)
+            break
+        }
+    }
+    let i = start + 1
+    while i > 0 {
+        i -= 1
+        let m = t.markers[i]
+        if m.frame <= frame && !m.disabled && (m.weight ?? t.weight) >= WEIGHT_EPSILON {
+            bounds.lower = std.num.max(bounds.lower, m.frame)
+            break
+        }
+    }
+}
+
+@derive(Copy)
+priv struct StabBase {
+    ready: bool = false
+    x: f32 = 0.0
+    y: f32 = 0.0
+    rotation: Mat3 = Mat3.IDENTITY
+    scale: f32 = 1.0
+}
+
+@derive(Copy)
+priv struct StabMotion {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    pivot_x: f32 = 0.0
+    pivot_y: f32 = 0.0
+    angle: f32 = 0.0
+    step: f32 = 0.0
+}
+
+priv fn stab_length(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+
+/// Before initializing the tracks only the average pivot is needed, so all tracks count.
+priv fn average_motion(tracks: [StabilizationTrack], bases: [StabBase], frame: i64, aspect: f32, o: StabilizeOptions) -> Option<StabMotion> {
+    let a = StabMotion {}
+    let total: f32 = 0.0
+    for i in 0..tracks.len() {
+        if !tracks[i].location || (!bases.is_empty() && !bases[i].ready) { continue }
+        let .Some(m) = active_marker(tracks[i].markers, frame) else { continue }
+        let weight = m.weight ?? tracks[i].weight
+        total += weight
+        if !bases.is_empty() {
+            a.x += weight * (bases[i].x + m.x)
+            a.y += weight * (bases[i].y + m.y)
+        }
+        a.pivot_x += weight * m.x
+        a.pivot_y += weight * m.y
+    }
+    if total <= WEIGHT_EPSILON { return .None }
+    a.pivot_x /= total
+    a.pivot_y /= total
+    a.x /= total
+    a.y /= total
+    if bases.is_empty() || !o.rotation { return .Some(a) }
+    total = 0.0
+    let valid = false
+    for i in 0..tracks.len() {
+        if !tracks[i].rotation || !bases[i].ready { continue }
+        let .Some(m) = active_marker(tracks[i].markers, frame) else { continue }
+        let weight = m.weight ?? tracks[i].weight
+        let (x, y) = bases[i].rotation.point((m.x - a.pivot_x) * aspect, m.y - a.pivot_y)
+        let len = stab_length(x, y)
+        let quality = 1.0 - std.f64.exp((-len * len / SCALE_BIAS * SCALE_BIAS).to_f64()).to_f32()
+        let w = weight * quality
+        total += w
+        a.angle += pixels.aces.atan2f(y, x) * w
+        if o.scale { a.step += pixels.aces.logf((len + SCALE_BIAS) * bases[i].scale) * w }
+        if weight > WEIGHT_EPSILON { valid = true }
+    }
+    if valid && total > 0.0 {
+        a.angle /= total
+        a.step /= total
+    } else {
+        a.angle = 0.0
+        a.step = 0.0
+    }
+    .Some(a)
+}
+
+@derive(Copy)
+priv struct TrackOrder { distance: i64, index: u64, marker: TrackMarker }
+
+priv fn init_tracks(tracks: [StabilizationTrack], aspect: f32, o: StabilizeOptions) -> Vec<StabBase> {
+    let order: Vec<TrackOrder> = []
+    let frame = o.anchor_frame
+    let bounds = WorkingFrames {}
+    for i in 0..tracks.len() {
+        if !tracks[i].location && !tracks[i].rotation { continue }
+        let b = WorkingFrames {}
+        working_frames(mut b, tracks[i], frame)
+        if tracks[i].location {
+            bounds.lower = std.num.max(bounds.lower, b.lower)
+            bounds.higher = std.num.min(bounds.higher, b.higher)
+        }
+        let ref = if b.higher - frame < frame - b.lower { b.higher } else { b.lower }
+        if active_marker(tracks[i].markers, ref) is .Some(m) {
+            order.push(TrackOrder { distance: (ref - frame).abs(), index: i, marker: m })
+        }
+    }
+    order.sort_by_key { item => item.distance }
+    let bases: Vec<StabBase> = Vec.filled(tracks.len(), StabBase {})
+    let pivot_frame = if bounds.lower >= 0 { bounds.lower } else { bounds.higher }
+    let a = average_motion(tracks, [], frame, aspect, o) ?? (average_motion(tracks, [], pivot_frame, aspect, o) ?? StabMotion {})
+    for item in order {
+        let m = item.marker
+        if m.frame != frame {
+            frame = m.frame
+            a = average_motion(tracks, bases, frame, aspect, o) ?? StabMotion { pivot_x: a.pivot_x, pivot_y: a.pivot_y }
+        }
+        let x = (m.x - a.pivot_x) * aspect
+        let y = m.y - a.pivot_y
+        bases[item.index] = StabBase {
+            ready: true, x: a.x - m.x, y: a.y - m.y,
+            rotation: Mat3.rotation(a.angle - pixels.aces.atan2f(y, x)),
+            scale: std.f64.exp(a.step.to_f64()).to_f32() / (stab_length(x, y) + SCALE_BIAS),
+        }
+    }
+    bases
+}
+
+priv fn fill_motion_gap(tracks: [StabilizationTrack], bases: [StabBase], frame: i64, aspect: f32, o: StabilizeOptions) -> Option<StabMotion> {
+    let b = WorkingFrames {}
+    for i in 0..tracks.len() {
+        if bases[i].ready && tracks[i].location { working_frames(mut b, tracks[i], frame) }
+    }
+    if b.lower < 0 {
+        if b.higher >= FRAME_LIMIT { return .None }
+        return average_motion(tracks, bases, b.higher, aspect, o)
+    }
+    let lo = average_motion(tracks, bases, b.lower, aspect, o)?
+    if b.higher >= FRAME_LIMIT || b.higher == b.lower { return .Some(lo) }
+    let hi = average_motion(tracks, bases, b.higher, aspect, o)?
+    let t = (frame - b.lower).to_f32() / (b.higher - b.lower).to_f32()
+    let s = 1.0 - t
+    .Some(StabMotion {
+        x: s * lo.x + t * hi.x, y: s * lo.y + t * hi.y,
+        pivot_x: s * lo.pivot_x + t * hi.pivot_x, pivot_y: s * lo.pivot_y + t * hi.pivot_y,
+        angle: s * lo.angle + t * hi.angle, step: s * lo.step + t * hi.step,
+    })
+}
+
+@derive(Copy)
+priv struct Compensation { x: f32, y: f32, pivot_x: f32, pivot_y: f32, scale: f32, angle: f32 }
+
+priv fn compensate(a: StabMotion, h: f32, aspect: f32, o: StabilizeOptions, influence: StabilizationInfluence, target: f32) -> Compensation {
+    let scale = if o.scale { std.f64.exp((a.step * influence.scale).to_f64()).to_f32() } else { 1.0 }
+    if target != 0.0 { scale /= target }
+    if scale != 0.0 { scale = 1.0 / scale }
+    Compensation {
+        x: -(a.x * influence.location - o.target_x) * (h * aspect),
+        y: -(a.y * influence.location - o.target_y) * h,
+        pivot_x: a.pivot_x * (h * aspect), pivot_y: a.pivot_y * h,
+        angle: -(a.angle * influence.rotation - o.target_rotation), scale,
+    }
+}
+
+priv fn line_distance(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let d = dx * dx + dy * dy
+    let t = if d == 0.0 { 0.0 } else { (dx * (x - a.0) + dy * (y - a.1)) / d }
+    stab_length(a.0 + dx * t - x, a.1 + dy * t - y)
+}
+
+/// Size needed to cover all four corners after moving the frame around its tracking pivot.
+priv fn cover_scale(m: Compensation, h: f32, aspect: f32, pixel_aspect: f32) -> f32 {
+    let w = (aspect * h).to_i64().to_f32()
+    let points: [(f32, f32); 4] = [(0.0, 0.0), (0.0, h), (w, h), (w, 0.0)]
+    let ax = 1.0 / pixel_aspect
+    let mat = Mat3.scale(ax, 1.0).mul(Mat3.location(m.x, m.y)).mul(Mat3.location(m.pivot_x, m.pivot_y))
+        .mul(Mat3.scale(m.scale, m.scale)).mul(Mat3.rotation(m.angle)).mul(Mat3.location(-m.pivot_x, -m.pivot_y))
+        .mul(Mat3.scale(1.0 / ax, 1.0))
+    let scale: f32 = 1.0
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        let a = mat.point(points[i].0, points[i].1)
+        let b = mat.point(points[j].0, points[j].1)
+        let dx = b.0 - a.0
+        let dy = b.1 - a.1
+        for p in points {
+            if dx * (p.1 - a.1) - dy * (p.0 - a.0) < 0.0 { continue }
+            let x = m.pivot_x + m.x
+            let y = m.pivot_y + m.y
+            let real = line_distance(x, y, a, b)
+            let required = line_distance(x, y, p, (p.0 + dx, p.1 + dy))
+            if real > 0.0 { scale = std.f32.max(scale, required / real) }
+        }
+    }
+    scale
+}
+
+priv fn autoscale(tracks: [StabilizationTrack], bases: [StabBase], h: f32, aspect: f32, o: StabilizeOptions) -> f32 {
+    let first = FRAME_LIMIT
+    let last = -FRAME_LIMIT
+    for t in tracks {
+        if t.markers.is_empty() || !(t.location || (o.rotation && t.rotation)) { continue }
+        first = std.num.min(first, t.markers[0].frame)
+        last = std.num.max(last, t.markers[t.markers.len() - 1].frame)
+    }
+    let animated = true
+    let scale: f32 = 1.0
+    for frame in first..(last + 1) {
+        let motion = average_motion(tracks, bases, frame, aspect, o)
+        if motion is .None {
+            motion = fill_motion_gap(tracks, bases, frame, aspect, o)
+            animated = false
+        }
+        let .Some(a) = motion else { continue }
+        let influence = o.influence
+        let i = frame - o.first_sample
+        if animated && i >= 0 && i.to_u64() < o.influences.len() { influence = o.influences[i.to_u64()] }
+        let m = compensate(a, h, aspect, o, influence, 1.0)
+        scale = std.f32.max(scale, cover_scale(m, h, aspect, o.pixel_aspect))
+    }
+    if o.scale_max > 0.0 { std.f32.min(scale, o.scale_max) } else { scale }
+}
+
+/// Stabilize 2D applies a deferred transform, using the data size of the input, not the clip.
+/// No clip is represented by bypassing the node; a disabled clip still sets sampling options.
+pub fn stabilize_2d(move image: Result, tracks: [StabilizationTrack], scene_frame: i64, o: StabilizeOptions) -> Result {
+    if image.single { return move image }
+    if !o.enabled || tracks.is_empty() { return (move image).placed(Mat3.IDENTITY, o.sampling) }
+    let frame = scene_frame - o.clip_start + 1
+    let h = image.h().to_f32()
+    let aspect = image.w().to_f32() * o.pixel_aspect / h
+    let bases = init_tracks(tracks, aspect, o)
+    let motion = average_motion(tracks, bases, frame, aspect, o)
+    if motion is .None { motion = fill_motion_gap(tracks, bases, frame, aspect, o) }
+    let .Some(a) = motion else { return (move image).placed(Mat3.IDENTITY, o.sampling) }
+    let target = if o.autoscale { autoscale(tracks, bases, h, aspect, o) } else { o.target_scale }
+    let m = compensate(a, h, aspect, o, o.influence, target)
+    let x = 0.5 * aspect * h
+    let y = 0.5 * h
+    let (rx, ry) = Mat3.rotation(m.angle).point(m.pivot_x - x, m.pivot_y - y)
+    let tx = m.x + m.pivot_x - (rx * m.scale + x)
+    let ty = m.y + m.pivot_y - (ry * m.scale + y)
+    let by = Mat3.loc_rot_scale(tx, ty, m.angle, m.scale, m.scale)
+    (move image).placed(if o.invert { by.invert() } else { by }, o.sampling)
+}

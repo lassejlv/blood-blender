@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! F-curve modifiers: the ones that change the time a curve is read at, and the ones that change
+//! the value it gave. Ported from blenkernel `fmodifier.cc`.
+namespace anim
+
+/// What the Cycles modifier does on one side (`eFMod_Cycling_Modes`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum CycleMode { None, Repeat, RepeatOffset, RepeatMirror }
+
+/// `eFMod_Generator_Functions`
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Wave { Sin, Cos, Tan, Sqrt, Ln, Sinc }
+
+/// How noise joins the curve (`eFMod_Noise_Modifications`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum NoiseBlend { Replace, Add, Subtract, Multiply }
+
+/// A control point of the Envelope modifier.
+@derive(Copy, Eq, Show)
+pub struct EnvelopePoint { min: f32, max: f32, time: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct NoiseSettings {
+    blend: NoiseBlend = .Replace,
+    scale: f32 = 1.0,
+    strength: f32 = 1.0,
+    phase: f32 = 1.0,
+    offset: f32 = 0.0,
+    depth: i32 = 0,
+    lacunarity: f32 = 2.0,
+    roughness: f32 = 0.5,
+    legacy: bool = false,
+}
+
+/// `FMod_Limits`: a limit that is off is `.None`.
+@derive(Copy, Eq, Show)
+pub struct LimitSettings { min_x: Option<f32> = .None, max_x: Option<f32> = .None, min_y: Option<f32> = .None, max_y: Option<f32> = .None }
+
+pub enum FmodifierKind {
+    /// `y = c[0] + c[1] x + c[2] x^2 ..`
+    Polynomial { coefficients: Vec<f32>, additive: bool },
+    /// `y = (c[0] x + c[1]) (c[2] x + c[3]) ..`
+    Factorised { coefficients: Vec<f32>, additive: bool },
+    /// `y = amplitude * wave(phase_multiplier * x + phase_offset) + value_offset`
+    Function { wave: Wave, amplitude: f32, phase_multiplier: f32, phase_offset: f32, value_offset: f32, additive: bool },
+    /// The band from `reference + min` to `reference + max` is moved to the band the points give.
+    Envelope { reference: f32, min: f32, max: f32, points: Vec<EnvelopePoint> },
+    /// A count of 0 repeats without end.
+    Cycles { before: CycleMode, after: CycleMode, before_count: i32, after_count: i32 },
+    Noise(NoiseSettings),
+    Limits(LimitSettings),
+    /// Holds each value for `step` frames; outside `start` and `end` only when they are given.
+    Stepped { step: f32, offset: f32, start: Option<f32>, end: Option<f32> },
+    /// A Gaussian over whole frames.
+    Smooth { sigma: f32, filter_width: i32 },
+}
+
+pub struct Fmodifier {
+    kind: FmodifierKind,
+    name: str = "",
+    mute: bool = false,
+    active: bool = false,
+    /// Works only from `start` to `end`, fading over `blend_in` and `blend_out` frames.
+    use_range: bool = false,
+    start: f32 = 0.0,
+    end: f32 = 0.0,
+    blend_in: f32 = 0.0,
+    blend_out: f32 = 0.0,
+    use_influence: bool = false,
+    influence: f32 = 1.0,
+}
+
+/// A modifier with the settings Blender gives a new one, by Blender's type name (`GENERATOR`, ..).
+pub fn Fmodifier.new(type_name: str) -> Option<Fmodifier> {
+    let kind: FmodifierKind = match type_name {
+        "GENERATOR" => .Polynomial { coefficients: [0.0, 1.0], additive: false },
+        "FNGENERATOR" => .Function { wave: .Sin, amplitude: 1.0, phase_multiplier: 1.0, phase_offset: 0.0, value_offset: 0.0, additive: false },
+        "ENVELOPE" => .Envelope { reference: 0.0, min: -1.0, max: 1.0, points: [] },
+        "CYCLES" => .Cycles { before: .Repeat, after: .Repeat, before_count: 0, after_count: 0 },
+        "NOISE" => .Noise(NoiseSettings {}),
+        "LIMITS" => .Limits(LimitSettings {}),
+        "STEPPED" => .Stepped { step: 2.0, offset: 0.0, start: .None, end: .None },
+        "SMOOTH" => .Smooth { sigma: 0.33, filter_width: 6 },
+        _ => return .None,
+    }
+    .Some(Fmodifier { kind: move kind })
+}
+
+/// Cycles and Smooth read the curve itself, so Blender turns them off anywhere but at the bottom of
+/// the stack. `BKE_fmodifier_ensure_flag`
+priv fn works_at(m: Fmodifier, i: u64, t: f32) -> bool {
+    if m.mute || (m.use_range && !(m.start <= t && m.end >= t)) { return false }
+    i == 0 || !(m.kind is .Cycles { .. } | .Smooth { .. })
+}
+
+/// The stack around the curve: time from the last modifier to the first, then values from the first
+/// to the last. `evaluate_fcurve_ex`
+priv fn eval_modified(f: Fcurve, time: f32, value: f32) -> f32 {
+    let n = f.modifiers.len()
+    let cycle_offset: f32 = 0.0
+    let t = time
+    for k in 0..n {
+        let i = n - 1 - k
+        let m = f.modifiers.view_of()[i]
+        if !works_at(m, i, t) { continue }
+        let nt = t
+        match m.kind {
+            .Cycles { before, after, before_count, after_count } => {
+                let r = cycles_time(f, before, after, before_count, after_count, t)
+                nt = r.0
+                cycle_offset = r.1
+            },
+            .Limits(l) => nt = limits_time(l, t),
+            .Stepped { step, offset, start, end } => nt = stepped_time(step, offset, start, end, t),
+            _ => continue,
+        }
+        let w = modifier_influence(m, t)
+        t = w * nt + (1.0 - w) * t
+    }
+    let v = value
+    if !f.keys.is_empty() { v = eval_keys(f, t) } else if !f.samples.is_empty() { v = eval_samples(f.samples, t) }
+    for i in 0..n {
+        let m = f.modifiers.view_of()[i]
+        if works_at(m, i, t) { v = modify_value(f, m, cycle_offset, v, t) }
+    }
+    v
+}
+
+/// One modifier's change to the value, by its influence. The body of `evaluate_value_fmodifiers`.
+priv fn modify_value(f: Fcurve, m: Fmodifier, cycle_offset: f32, v: f32, t: f32) -> f32 {
+    let nv = v
+    match m.kind {
+        .Polynomial { coefficients, additive } => nv = polynomial(coefficients, additive, v, t),
+        .Factorised { coefficients, additive } => nv = factorised(coefficients, additive, v, t),
+        .Function { wave, amplitude, phase_multiplier, phase_offset, value_offset, additive } =>
+            nv = wave_value(wave, amplitude, phase_multiplier, phase_offset, value_offset, additive, v, t),
+        .Envelope { reference, min, max, points } => nv = envelope(reference, min, max, points, v, t),
+        .Cycles { .. } => nv = v + cycle_offset,
+        .Noise(s) => nv = noise_value(s, v, t),
+        .Limits(l) => nv = limits_value(l, v),
+        .Smooth { sigma, filter_width } => nv = smooth_value(f, sigma, filter_width, t),
+        .Stepped { .. } => return v,
+    }
+    let w = modifier_influence(m, t)
+    w * nv + (1.0 - w) * v
+}
+
+/// `eval_fmodifier_influence`
+priv fn modifier_influence(m: Fmodifier, t: f32) -> f32 {
+    let w = if m.use_influence { m.influence } else { 1.0 }
+    if !m.use_range { return w }
+    if t < m.start || t > m.end { return 0.0 }
+    if m.blend_in != 0.0 && t >= m.start && t <= m.start + m.blend_in {
+        let b = m.start + m.blend_in
+        return w * (t - m.start) / (b - m.start)
+    }
+    if m.blend_out != 0.0 && t <= m.end && t >= m.end - m.blend_out {
+        let b = m.end - m.blend_out
+        return w * (t - m.end) / (b - m.end)
+    }
+    w
+}
+
+priv fn polynomial(c: [f32], additive: bool, v: f32, t: f32) -> f32 {
+    if c.len() < 2 { return v }
+    let sum: f32 = 0.0
+    let power: f32 = 1.0
+    for i in 0..c.len() {
+        if i > 0 { power *= t }
+        sum += c[i] * power
+    }
+    if additive { v + sum } else { sum }
+}
+priv fn factorised(c: [f32], additive: bool, v: f32, t: f32) -> f32 {
+    if c.len() < 2 { return v }
+    let product: f32 = 1.0
+    for i in 0..c.len() / 2 { product *= c[2 * i] * t + c[2 * i + 1] }
+    if additive { v + product } else { product }
+}
+
+/// `fcm_fn_generator_evaluate`
+priv fn wave_value(wave: Wave, amplitude: f32, mult: f32, phase: f32, offset: f32, additive: bool, v: f32, t: f32) -> f32 {
+    let arg = (mult * t + phase).to_f64()
+    let none = if additive { v } else { 0.0 }
+    let y: f64 = match wave {
+        .Sin => std.f64.sin(arg),
+        .Cos => std.f64.cos(arg),
+        .Sinc => {
+            let x = std.f64.PI * arg
+            if std.f64.abs(arg) < 0.0001 { 1.0 } else { std.f64.sin(x) / x }
+        },
+        .Tan => {
+            if std.f64.abs((arg - std.f64.PI / 2.0) % std.f64.PI) < FLT_EPSILON.to_f64() { return none }
+            std.f64.tan(arg)
+        },
+        .Ln => {
+            if !(arg > 1.0) { return none }
+            std.f64.ln(arg)
+        },
+        .Sqrt => {
+            if !(arg > 0.0) { return none }
+            std.f64.sqrt(arg)
+        },
+    }
+    let value = amplitude * y.to_f32() + offset
+    if additive { v + value } else { value }
+}
+
+/// `fcm_envelope_evaluate`
+priv fn envelope(reference: f32, min: f32, max: f32, points: [EnvelopePoint], v: f32, t: f32) -> f32 {
+    let n = points.len()
+    if n == 0 { return v }
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    if points[0].time >= t {
+        lo = points[0].min
+        hi = points[0].max
+    } else if points[n - 1].time <= t {
+        lo = points[n - 1].min
+        hi = points[n - 1].max
+    } else {
+        for i in 0..n - 1 {
+            let a = points[i]
+            let b = points[i + 1]
+            if a.time <= t && b.time >= t {
+                let d = b.time - a.time
+                let fb = (t - a.time) / d
+                let fa = (b.time - t) / d
+                lo = fa * a.min + fb * b.min
+                hi = fa * a.max + fb * b.max
+                break
+            }
+        }
+    }
+    let fac = (v - (reference + min)) / (max - min)
+    lo + fac * (hi - lo)
+}
+
+/// Adds a control point, replacing one at the same time. `BKE_fcm_envelope_find_index`
+pub fn insert_envelope_point(mut points: Vec<EnvelopePoint>, p: EnvelopePoint) -> u64 {
+    let i: u64 = 0
+    while i < points.len() && points[i].time < p.time && !is_eqt(points[i].time, p.time, 0.0001) { i += 1 }
+    if i < points.len() && is_eqt(points[i].time, p.time, 0.0001) { points[i] = p }
+    else { points.insert(i, p) catch { std.NotFound { .. } => points.push(p) } }
+    i
+}
+
+/// `fcm_cycles_time`: the time inside the curve, and what to add to the value.
+priv fn cycles_time(f: Fcurve, before: CycleMode, after: CycleMode, before_count: i32, after_count: i32, t: f32) -> (f32, f32) {
+    let first: [f32; 2] = [0.0, 0.0]
+    let last: [f32; 2] = [0.0, 0.0]
+    if !f.keys.is_empty() {
+        first = f.keys[0].co
+        last = f.keys[f.keys.len() - 1].co
+    } else if !f.samples.is_empty() {
+        first = f.samples[0]
+        last = f.samples[f.samples.len() - 1]
+    } else {
+        return (t, 0.0)
+    }
+    let is_before = t < first[0]
+    if !is_before && !(t > last[0]) { return (t, 0.0) }
+    let mode = if is_before { before } else { after }
+    let count = if is_before { before_count } else { after_count }
+    let ofs = if is_before { first[0] } else { last[0] }
+    let side: f64 = if is_before { -1.0 } else { 1.0 }
+    if mode == .None { return (t, 0.0) }
+    let dx = last[0] - first[0]
+    let dy = last[1] - first[1]
+    if dx == 0.0 { return (t, 0.0) }
+    let cycle = side * (t.to_f64() - ofs.to_f64()) / dx.to_f64()
+    let within = (t - ofs) % dx
+    if count != 0 && cycle > count.to_f64() { return (t, 0.0) }
+    let offset: f32 = 0.0
+    if mode == .RepeatOffset {
+        let turns = (t - ofs) / dx
+        offset = (if is_before { std.f32.floor(turns) } else { std.f32.ceil(turns) }) * dy
+    }
+    let r = t
+    if within == 0.0 {
+        r = if is_before { first[0] } else { last[0] }
+        if mode == .RepeatMirror && cycle.to_i64() % 2 != 0 { r = if is_before { last[0] } else { first[0] } }
+    } else if mode == .RepeatMirror && (cycle + 1.0).to_i64() % 2 != 0 {
+        r = if is_before { first[0] - within } else { last[0] - within }
+    } else {
+        r = first[0] + within
+    }
+    if r < first[0] { r += dx }
+    (r, offset)
+}
+
+/// `fcm_noise_evaluate`
+priv fn noise_value(s: NoiseSettings, v: f32, t: f32) -> f32 {
+    let n: f32 = 0.0
+    if s.legacy {
+        n = old_turbulence(s.scale, t - s.offset, s.phase, 0.1, s.depth)
+    } else {
+        let scale: f32 = if s.scale == 0.0 { 0.0 } else { 1.0 / s.scale }
+        n = perlin_fbm2((t - s.offset) * scale + 0.618_034, s.phase, s.depth.to_f32(), s.roughness, s.lacunarity)
+    }
+    match s.blend {
+        .Add => v + n * s.strength,
+        .Subtract => v - n * s.strength,
+        .Multiply => v * n * s.strength,
+        .Replace => v + (n - 0.5) * s.strength,
+    }
+}
+
+priv fn limits_time(l: LimitSettings, t: f32) -> f32 {
+    if l.min_x is .Some(x) && t < x { return x }
+    if l.max_x is .Some(x) && t > x { return x }
+    t
+}
+priv fn limits_value(l: LimitSettings, v: f32) -> f32 {
+    let r = v
+    if l.min_y is .Some(y) && r < y { r = y }
+    if l.max_y is .Some(y) && r > y { r = y }
+    r
+}
+
+/// `fcm_stepped_time`
+priv fn stepped_time(step: f32, offset: f32, start: Option<f32>, end: Option<f32>, t: f32) -> f32 {
+    if start is .Some(s) && t < s { return t }
+    if end is .Some(e) && t > e { return t }
+    ((t - offset) / step).to_i32().to_f32() * step + offset
+}
+
+/// `fcm_smooth_frame`
+priv fn smooth_frame(f: Fcurve, sigma: f32, width: i32, frame: i32) -> f32 {
+    let at = frame.to_f32()
+    let w = width.to_f32()
+    let two_sigma_sq = 2.0 * sigma * sigma
+    let sum: f32 = 0.0
+    let total: f32 = 0.0
+    for i in frame - width..=frame + width {
+        let time = i.to_f32()
+        let d = (time - at) / w
+        let weight = std.f32.exp(-(d * d) / two_sigma_sq)
+        sum += f.evaluate_unmodified(time) * weight
+        total += weight
+    }
+    sum / total
+}
+priv fn smooth_value(f: Fcurve, sigma: f32, width: i32, t: f32) -> f32 {
+    if absf(std.f32.round(t) - t) <= FLT_EPSILON { return smooth_frame(f, sigma, width, t.to_i32()) }
+    let before = std.f32.floor(t)
+    let a = smooth_frame(f, sigma, width, before.to_i32())
+    let b = smooth_frame(f, sigma, width, std.f32.ceil(t).to_i32())
+    let w = t - before
+    w * b + (1.0 - w) * a
+}
+
+/// Replaces keys and modifiers by one sample a frame. `fcurve_bake_modifiers`
+pub fn Fcurve.bake_modifiers(mut f: Fcurve, start: i32, end: i32) {
+    if f.modifiers.is_empty() { return }
+    f.store_samples(start, end)
+    f.modifiers = []
+}
+
+/// Replaces the keys by the values at each frame. `fcurve_store_samples`
+pub fn Fcurve.store_samples(mut f: Fcurve, start: i32, end: i32) {
+    if start > end { return }
+    let samples: Vec<[f32; 2]> = []
+    for i in start..=end { samples.push([i.to_f32(), f.evaluate(i.to_f32())]) }
+    f.keys = []
+    f.samples = move samples
+}

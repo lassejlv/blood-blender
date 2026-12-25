@@ -209,7 +209,48 @@ uint64_t blood_ui_window_tab(uint64_t host, uint64_t op, int64_t arg) { (void)ho
 uint64_t blood_ui_tabs_in_titlebar(uint64_t host, uint64_t rgba) { (void)host; (void)rgba; return 0u; }
 uint64_t blood_ui_set_menu(const uint8_t *items, uint64_t len) { (void)items; (void)len; return 0u; }
 uint64_t blood_ui_popup_menu(uint64_t host, float x, float y, const uint8_t *items, uint64_t len) { (void)host; (void)x; (void)y; (void)items; (void)len; return 0u; }
-uint64_t blood_ui_alert(uint64_t host, const uint8_t *strings, uint64_t len) { (void)host; (void)strings; (void)len; return 0u; }
+#include <dlfcn.h>
+
+uint64_t blood_ui_alert(uint64_t host, const uint8_t *strings, uint64_t len) {
+    if (host || !strings || !len || strings[len - 1]) return 0;
+    static void *gtk;
+    if (!gtk) gtk = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!gtk) return 0;
+#define GTK_SYM(ret, fn, ...) ret (*fn)(__VA_ARGS__) = dlsym(gtk, #fn); if (!fn) return 0
+    GTK_SYM(int, gtk_init_check, int *, char ***);
+    GTK_SYM(void *, gtk_message_dialog_new, void *, int, int, int, const char *, ...);
+    GTK_SYM(void, gtk_message_dialog_format_secondary_text, void *, const char *, ...);
+    GTK_SYM(void, gtk_window_set_title, void *, const char *);
+    GTK_SYM(void *, gtk_dialog_add_button, void *, const char *, int);
+    GTK_SYM(void, gtk_dialog_set_default_response, void *, int);
+    GTK_SYM(int, gtk_dialog_run, void *);
+    GTK_SYM(void, gtk_widget_destroy, void *);
+    GTK_SYM(void, gdk_display_flush, void *);
+    GTK_SYM(void *, gdk_display_get_default, void);
+#undef GTK_SYM
+    if (!gtk_init_check(NULL, NULL)) return 0;
+    const char *p = (const char *)strings, *end = p + len, *field[5];
+    for (int i = 0; i < 5; i++) {
+        if (p >= end) return 0;
+        field[i] = p;
+        p += strlen(p) + 1;
+    }
+    if (p == end) return 0;
+    void *dialog = gtk_message_dialog_new(NULL, 1, 1, 0, "%s", field[3]);
+    if (!dialog) return 0;
+    gtk_window_set_title(dialog, field[2]);
+    gtk_message_dialog_format_secondary_text(dialog, "%s", field[4]);
+    int index = 0;
+    while (p < end && *p && index < 16) {
+        gtk_dialog_add_button(dialog, p + 1, ++index);
+        p += strlen(p) + 1;
+    }
+    gtk_dialog_set_default_response(dialog, (int)strtol(field[1], NULL, 10) + 1);
+    int result = gtk_dialog_run(dialog);
+    gtk_widget_destroy(dialog);
+    gdk_display_flush(gdk_display_get_default());
+    return result > 0 && result <= index ? (uint64_t)result : (uint64_t)index + 1;
+}
 
 // Sleeps until a window has something to say, or 'wait_ms' passed: one wait for all of them, so
 // several idle windows cost as little as one. On the thread that polls them.

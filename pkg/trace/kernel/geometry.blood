@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender: intern/cycles/kernel/geom/triangle.h, motion_triangle.h, motion_triangle_shader.h,
+// motion_curve.h, motion_point.h, point.h, point_intersect.h, curve_intersect.h (curve_shader_setup),
+// shader_data.h, object.h, kernel/util/differential.h, util/math_intersect.h (Apache-2.0, Blender Foundation).
+
+namespace trace
+
+@derive(Copy)
+pub struct Tri { a: math.Vec3, b: math.Vec3, c: math.Vec3 }
+
+/// Where in the time steps a moment falls. The middle step is stored first, the others follow it.
+@derive(Copy)
+struct Step { at: u32, next: u32, t: f32 }
+
+@inline(always)
+priv fn slot(step: u32, middle: u32) -> u32 { if step == middle { 0 } else if step < middle { step + 1 } else { step } }
+
+@inline(always)
+priv fn step_at(steps: u32, time: f32) -> Step {
+    let last = steps - 1
+    let x = time * last.to_f32()
+    let s = std.num.min(x.to_u32(), last - 1)
+    let middle = last / 2
+    Step { at: slot(s, middle), next: slot(s + 1, middle), t: x - s.to_f32() }
+}
+
+@inline(always)
+priv fn lerp3(a: math.Vec3, b: math.Vec3, t: f32) -> math.Vec3 {
+    let u = 1.0 - t
+    v3(u * a.x + t * b.x, u * a.y + t * b.y, u * a.z + t * b.z)
+}
+
+/// `triangle_vertices` and `motion_triangle_vertices`, in the space the mesh is stored in.
+@inline(always)
+pub fn Kernel.triangle(k: Kernel, object: u32, prim: u32, time: f32) -> Tri {
+    let ob = k.object(object)
+    let v = k.tri_verts[prim.to_u64()]
+    let o = ob.position_offset
+    if ob.flag & OB_VERTEX_MOTION == 0 {
+        return Tri { a: k.verts[(o + v[0]).to_u64()], b: k.verts[(o + v[1]).to_u64()], c: k.verts[(o + v[2]).to_u64()] }
+    }
+    let s = step_at(ob.geom_steps, time)
+    let p = o + s.at * ob.num_verts
+    let q = o + s.next * ob.num_verts
+    Tri {
+        a: lerp3(k.verts[(p + v[0]).to_u64()], k.verts[(q + v[0]).to_u64()], s.t),
+        b: lerp3(k.verts[(p + v[1]).to_u64()], k.verts[(q + v[1]).to_u64()], s.t),
+        c: lerp3(k.verts[(p + v[2]).to_u64()], k.verts[(q + v[2]).to_u64()], s.t),
+    }
+}
+
+/// `triangle_vertices`: at the middle of the shutter.
+pub fn Kernel.triangle_center(k: Kernel, object: u32, prim: u32) -> Tri {
+    let v = k.tri_verts[prim.to_u64()]
+    let o = k.object(object).position_offset
+    Tri { a: k.verts[(o + v[0]).to_u64()], b: k.verts[(o + v[1]).to_u64()], c: k.verts[(o + v[2]).to_u64()] }
+}
+
+priv fn Kernel.corner_normals(k: Kernel, ob: KObject, prim: u32, step: u32) -> Tri {
+    let corners = ob.flag & OB_CORNER_NORMALS != 0
+    let stride = if corners { ob.num_prims * 3 } else { ob.num_verts }
+    let o = ob.normal_offset + step * stride
+    let v = if corners { let i = (prim - ob.prim_offset) * 3; [i, i + 1, i + 2] } else { k.tri_verts[prim.to_u64()] }
+    Tri {
+        a: unpack_normal(k.normals[(o + v[0]).to_u64()]),
+        b: unpack_normal(k.normals[(o + v[1]).to_u64()]),
+        c: unpack_normal(k.normals[(o + v[2]).to_u64()]),
+    }
+}
+
+/// The three normals of a triangle at a time: `attribute_data_fetch_normals`, `motion_triangle_normals`.
+fn Kernel.normals_at(k: Kernel, object: u32, prim: u32, time: f32) -> Tri {
+    let ob = k.objects[object.to_u64()]
+    if ob.flag & OB_VERTEX_MOTION == 0 { return k.corner_normals(ob, prim, 0) }
+    let s = step_at(ob.geom_steps, time)
+    let p = k.corner_normals(ob, prim, s.at)
+    let q = k.corner_normals(ob, prim, s.next)
+    Tri { a: normalize(lerp3(p.a, q.a, s.t)), b: normalize(lerp3(p.b, q.b, s.t)), c: normalize(lerp3(p.c, q.c, s.t)) }
+}
+
+/// `triangle_smooth_normal`, in the space the mesh is stored in.
+pub fn Kernel.smooth_normal(k: Kernel, ng: math.Vec3, object: u32, prim: u32, u: f32, v: f32, time: f32) -> math.Vec3 {
+    if k.object(object).normal_offset == NONE { return ng }
+    let n = k.normals_at(object, prim, time)
+    let s = safe_normalize(blend3(n.a, 1.0 - u - v, n.b, u, n.c, v))
+    if is_zero3(s) { ng } else { s }
+}
+
+/// The four keys around a curve segment.
+@derive(Copy)
+pub struct Span4 { a: Key, b: Key, c: Key, d: Key }
+
+@inline(always)
+priv fn lerp_key(a: Key, b: Key, t: f32) -> Key { Key { p: lerp3(a.p, b.p, t), r: (1.0 - t) * a.r + t * b.r } }
+
+/// The keys of a segment at a time. `kind` holds the segment number above its `PRIM_*` bits.
+pub fn Kernel.segment(k: Kernel, object: u32, prim: u32, kind: u32, time: f32) -> Span4 {
+    let ob = k.object(object)
+    let c = k.curves[prim.to_u64()]
+    let k0 = c.first + (kind >> PRIM_BITS)
+    let k1 = k0 + 1
+    let ka = if k0 > c.first { k0 - 1 } else { k0 }
+    let kb = std.num.min(k1 + 1, c.first + c.count - 1)
+    let o = ob.position_offset
+    if kind & PRIM_MOTION == 0 {
+        return Span4 { a: k.keys[(o + ka).to_u64()], b: k.keys[(o + k0).to_u64()], c: k.keys[(o + k1).to_u64()], d: k.keys[(o + kb).to_u64()] }
+    }
+    let s = step_at(ob.geom_steps, time)
+    let p = o + s.at * ob.num_verts
+    let q = o + s.next * ob.num_verts
+    Span4 {
+        a: lerp_key(k.keys[(p + ka).to_u64()], k.keys[(q + ka).to_u64()], s.t),
+        b: lerp_key(k.keys[(p + k0).to_u64()], k.keys[(q + k0).to_u64()], s.t),
+        c: lerp_key(k.keys[(p + k1).to_u64()], k.keys[(q + k1).to_u64()], s.t),
+        d: lerp_key(k.keys[(p + kb).to_u64()], k.keys[(q + kb).to_u64()], s.t),
+    }
+}
+
+/// `motion_point`
+pub fn Kernel.point(k: Kernel, object: u32, prim: u32, time: f32) -> Key {
+    let ob = k.object(object)
+    let i = ob.position_offset + (prim - ob.prim_offset)
+    if ob.flag & OB_VERTEX_MOTION == 0 { return k.keys[i.to_u64()] }
+    let s = step_at(ob.geom_steps, time)
+    lerp_key(k.keys[(i + s.at * ob.num_verts).to_u64()], k.keys[(i + s.next * ob.num_verts).to_u64()], s.t)
+}
+
+/// `ray_triangle_cross` and `ray_triangle_dot`, with the same rounding as the SIMD packets.
+priv fn edge_test(a: math.Vec3, b: math.Vec3, d: math.Vec3) -> f32 {
+    let x = std.f32.fma(a.y, b.z, -a.z * b.y)
+    let y = std.f32.fma(a.z, b.x, -a.x * b.z)
+    let z = std.f32.fma(a.x, b.y, -a.y * b.x)
+    std.f32.fma(x, d.x, std.f32.fma(y, d.y, z * d.z))
+}
+
+/// `ray_triangle_intersect_self`: whether a ray leaving a triangle could hit a neighbour by rounding.
+priv fn clears_triangle(p: math.Vec3, d: math.Vec3, t: Tri, tolerance: f32) -> bool {
+    let v0 = t.a.sub(p)
+    let v1 = t.b.sub(p)
+    let v2_ = t.c.sub(p)
+    let u = edge_test(v2_.add(v0), v2_.sub(v0), d)
+    let v = edge_test(v0.add(v1), v0.sub(v1), d)
+    let w = edge_test(v1.add(v2_), v1.sub(v2_), d)
+    let eps = tolerance * (u + v + w).abs()
+    fmin(u, fmin(v, w)) >= eps || fmax(u, fmax(v, w)) <= -eps
+}
+
+/// `integrate_surface_ray_offset`
+pub fn Kernel.offset_ray(k: Kernel, s: Shading, p: math.Vec3, d: math.Vec3, tolerance: f32 = FLT_EPSILON) -> math.Vec3 {
+    if s.kind & PRIM_TRIANGLE == 0 { return p }
+    let t = k.triangle(s.object, s.prim, s.time)
+    let lp = p
+    let ld = d
+    if s.object_flag & OB_APPLIED == 0 {
+        lp = s.itfm.kernel_point(p)
+        ld = s.itfm.dir(d)
+    }
+    if clears_triangle(lp, ld, t, tolerance) { p } else { ray_offset(p, s.ng) }
+}
+
+const SHADOW_EPSILON: f32 = 2.0 * FLT_EPSILON
+
+@derive(Copy)
+pub struct TriHit { hit: bool, u: f32, v: f32, t: f32 }
+
+/// `ray_triangle_intersect`, one triangle at a time; the tree tests eight at once with the same formula.
+pub fn hit_triangle(p: math.Vec3, d: math.Vec3, tmin: f32, tmax: f32, t: Tri) -> TriHit {
+    test_triangle(p, d, tmin, tmax, t, FLT_EPSILON)
+}
+
+fn test_triangle(p: math.Vec3, d: math.Vec3, tmin: f32, tmax: f32, t: Tri, edge_epsilon: f32) -> TriHit {
+    let miss = TriHit { hit: false, u: 0.0, v: 0.0, t: 0.0 }
+    let v0 = t.a.sub(p)
+    let v1 = t.b.sub(p)
+    let v2_ = t.c.sub(p)
+    let e0 = v2_.sub(v0)
+    let e1 = v0.sub(v1)
+    let e2 = v1.sub(v2_)
+    let u = e0.cross(v2_.add(v0)).dot(d)
+    let v = e1.cross(v0.add(v1)).dot(d)
+    let w = e2.cross(v1.add(v2_)).dot(d)
+    let uvw = u + v + w
+    let eps = edge_epsilon * uvw.abs()
+    if !(fmin(u, fmin(v, w)) >= -eps || fmax(u, fmax(v, w)) <= eps) { return miss }
+    let ng = e1.cross(e0).scale(2.0)
+    let den = ng.dot(d)
+    if den == 0.0 { return miss }
+    let at = v0.dot(ng) / den
+    if !(at >= tmin && at <= tmax) { return miss }
+    let r = if uvw.abs() < 0.000000000000000001 { 0.0 } else { 1.0 / uvw }
+    TriHit { hit: true, u: fmin(u * r, 1.0), v: fmin(v * r, 1.0), t: at }
+}
+
+/// `ray_triangle_uv`, for a hit that is known.
+pub fn triangle_uv(p: math.Vec3, d: math.Vec3, t: Tri) -> math.Vec2 {
+    let v0 = t.a.sub(p)
+    let v1 = t.b.sub(p)
+    let v2_ = t.c.sub(p)
+    let u = v2_.sub(v0).cross(v2_.add(v0)).dot(d)
+    let v = v0.sub(v1).cross(v0.add(v1)).dot(d)
+    let w = v1.sub(v2_).cross(v1.add(v2_)).dot(d)
+    let uvw = u + v + w
+    let r = if uvw.abs() < 0.000000000000000001 { 0.0 } else { 1.0 / uvw }
+    v2(saturate(u * r), saturate(v * r))
+}
+
+/// `object_normal_transform`
+@inline(always)
+pub fn Shading.normal_to_world(s: Shading, n: math.Vec3) -> math.Vec3 { normalize(s.itfm.dir_transposed(n)) }
+
+priv fn Shading.start(mut s: Shading, k: Kernel, object: u32, time: f32) {
+    s.object = object
+    s.flag = 0
+    s.time = time
+    if object == NONE { s.object_flag = 0; return }
+    let ob = k.object(object)
+    s.object_flag = ob.flag
+    if ob.flag & OB_MOTION != 0 {
+        s.tfm = motion_at(k.motion, ob.motion_offset.to_u64(), ob.tfm_steps.to_u64(), time)
+        s.itfm = s.tfm.inverse()
+    } else {
+        s.tfm = ob.tfm
+        s.itfm = ob.itfm
+    }
+}
+
+priv fn Shading.face_ray(mut s: Shading) {
+    if s.ng.dot(s.wi) < 0.0 {
+        s.flag |= SR_BACKFACING
+        s.ng = s.ng.neg()
+        s.n = s.n.neg()
+        s.dpdu = s.dpdu.neg()
+        s.dpdv = s.dpdv.neg()
+    }
+}
+
+priv fn Shading.on_triangle(mut s: Shading, k: Kernel) {
+    let t = k.triangle(s.object, s.prim, s.time)
+    let e1 = t.b.sub(t.a)
+    let e2 = t.c.sub(t.a)
+    s.shader = k.tri_shader[s.prim.to_u64()]
+    let p = madd(madd(t.a, e1, s.u), e2, s.v)
+    let applied = s.object_flag & OB_APPLIED != 0
+    let flip = applied && s.object_flag & OB_NEGATIVE != 0
+    let ng = normalize(if flip { e2.cross(e1) } else { e1.cross(e2) })
+    s.p = p
+    s.ng = ng
+    s.n = ng
+    if s.shader & SHADER_SMOOTH != 0 { s.n = k.smooth_normal(ng, s.object, s.prim, s.u, s.v, s.time) }
+    s.dpdu = e1
+    s.dpdv = e2
+    if !applied {
+        s.p = s.tfm.kernel_point(p)
+        s.n = s.normal_to_world(s.n)
+        s.ng = s.normal_to_world(ng)
+        s.dpdu = s.tfm.dir(e1)
+        s.dpdv = s.tfm.dir(e2)
+    }
+}
+
+@inline(always)
+priv fn mix_keys(c: Span4, n0: f32, n1: f32, n2: f32, n3: f32) -> Key {
+    Key {
+        p: blend3(c.a.p, n0, c.b.p, n1, c.c.p, n2).add(c.d.p.scale(n3)),
+        r: c.a.r * n0 + c.b.r * n1 + c.c.r * n2 + c.d.r * n3,
+    }
+}
+
+/// `catmull_rom_basis_eval`
+@inline(always)
+pub fn curve_at(c: Span4, t: f32) -> Key {
+    let s = 1.0 - t
+    mix_keys(c, 0.5 * (-t * s * s), 0.5 * (2.0 + t * t * (3.0 * t - 5.0)), 0.5 * (2.0 + s * s * (3.0 * s - 5.0)), 0.5 * (-s * t * t))
+}
+
+/// `catmull_rom_basis_derivative`
+@inline(always)
+pub fn curve_slope(c: Span4, t: f32) -> Key {
+    let s = 1.0 - t
+    mix_keys(
+        c, 0.5 * (-s * s + 2.0 * s * t), 0.5 * (2.0 * t * (3.0 * t - 5.0) + 3.0 * t * t),
+        0.5 * (2.0 * s * (3.0 * t + 2.0) - 3.0 * s * s), 0.5 * (-2.0 * s * t + t * t),
+    )
+}
+
+/// `curve_shader_setup`
+priv fn Shading.on_curve(mut s: Shading, k: Kernel, ray: Ray, t: f32) {
+    let p = ray.p
+    let d = ray.d
+    let far = t
+    let applied = s.object_flag & OB_APPLIED != 0
+    if !applied {
+        p = s.itfm.point(p)
+        let l = normalize_len(s.itfm.dir(d.scale(t)))
+        d = l.d
+        far = l.t
+    }
+    let keys = k.segment(s.object, s.prim, s.kind, s.time)
+    p = madd(p, d, far)
+    let shape = s.kind & PRIM_CURVE
+    let linear = shape == PRIM_CURVE_LINEAR
+    s.dpdu = if linear { keys.c.p.sub(keys.b.p) } else { curve_slope(keys, s.u).p }
+    if shape == PRIM_CURVE_RIBBON {
+        let tangent = normalize(s.dpdu)
+        let across = normalize(tangent.cross(d.neg()))
+        s.n = normalize(across.scale(s.v).sub(normalize(tangent.cross(across)).scale(cos_from_sin(s.v))))
+    } else {
+        let inside = if linear { lerp3(keys.b.p, keys.c.p, s.u) } else { curve_at(keys, s.u).p }
+        let out = p.sub(inside)
+        s.n = if is_zero3(out) { s.wi.neg() } else { normalize(out) }
+        s.v = 0.0
+    }
+    if !applied {
+        p = s.tfm.point(p)
+        s.n = s.normal_to_world(s.n)
+        s.dpdu = s.tfm.dir(s.dpdu)
+    }
+    s.p = p
+    s.ng = if shape == PRIM_CURVE_RIBBON { s.wi } else { s.n }
+    s.dpdv = s.dpdu.cross(s.ng)
+    s.shader = k.curves[s.prim.to_u64()].shader
+}
+
+/// `point_shader_setup`
+priv fn Shading.on_point(mut s: Shading, k: Kernel, ray: Ray, t: f32) {
+    s.shader = k.point_shader[s.prim.to_u64()]
+    s.p = madd(ray.p, ray.d, t)
+    let center = k.point(s.object, s.prim, s.time).p
+    if s.object_flag & OB_APPLIED == 0 { center = s.tfm.point(center) }
+    s.ng = normalize(s.p.sub(center))
+    s.n = s.ng
+    let f = orthonormals(s.ng)
+    s.dpdu = f.t
+    s.dpdv = f.b
+}
+
+/// `shader_setup_from_ray`
+pub fn Shading.from_hit(mut s: Shading, k: Kernel, ray: Ray, h: Hit) {
+    s.u = h.u
+    s.v = h.v
+    s.ray_length = h.t
+    s.kind = h.kind
+    s.prim = h.prim
+    s.start(k, h.object, ray.time)
+    s.wi = ray.d.neg()
+    if h.kind & PRIM_CURVE != 0 { s.on_curve(k, ray, h.t) }
+    else if h.kind & PRIM_POINT != 0 { s.on_point(k, ray, h.t) }
+    else { s.on_triangle(k) }
+    s.shader_flag = k.flags_of(s.shader)
+    s.face_ray()
+    s.dp = ray.dp + h.t * ray.dd
+    s.di = ray.dd
+}
+
+/// `shader_setup_from_sample` for a light: a point on it, seen from `wi`.
+pub fn Shading.from_light(mut s: Shading, k: Kernel, p: math.Vec3, ng: math.Vec3, wi: math.Vec3, shader: u32, object: u32, lamp: u32, uv: math.Vec2, t: f32, time: f32) {
+    s.p = p
+    s.n = ng
+    s.ng = ng
+    s.wi = wi
+    s.shader = shader
+    s.kind = PRIM_LAMP
+    s.prim = lamp
+    s.u = uv.x
+    s.v = uv.y
+    s.ray_length = t
+    s.start(k, object, time)
+    s.shader_flag = k.flags_of(shader)
+    s.dpdu = ZERO3
+    s.dpdv = ZERO3
+    s.face_ray()
+    s.dp = 0.0
+    s.di = 0.0
+}
+
+/// `shader_setup_from_background`
+pub fn Shading.from_background(mut s: Shading, k: Kernel, p: math.Vec3, d: math.Vec3, dd: f32, time: f32) {
+    s.ray_p = p
+    s.p = d
+    s.n = d.neg()
+    s.ng = s.n
+    s.wi = s.n
+    s.shader = k.world.shader
+    s.shader_flag = k.flags_of(s.shader)
+    s.kind = 0
+    s.prim = NONE
+    s.u = 0.0
+    s.v = 0.0
+    s.ray_length = FLT_MAX
+    s.start(k, NONE, time)
+    let f = orthonormals(s.ng)
+    s.dpdu = f.t
+    s.dpdv = f.b
+    s.dp = dd
+    s.di = dd
+}
+
+/// `shader_setup_from_volume`
+pub fn Shading.from_volume(mut s: Shading, k: Kernel, ray: Ray, object: u32) {
+    s.p = madd(ray.p, ray.d, ray.tmin)
+    s.n = ray.d.neg()
+    s.ng = s.n
+    s.wi = s.n
+    s.shader = SHADER_MASK
+    s.shader_flag = 0
+    s.kind = PRIM_VOLUME
+    s.prim = NONE
+    s.u = 0.0
+    s.v = 0.0
+    s.ray_length = 0.0
+    s.start(k, object, ray.time)
+    s.dpdu = ZERO3
+    s.dpdv = ZERO3
+    s.dp = 0.0
+    s.di = 0.0
+    s.ray_p = ray.p
+}
+
+@derive(Copy)
+pub struct Differentials { du_dx: f32, du_dy: f32, dv_dx: f32, dv_dy: f32 }
+
+/// `differential_dudv_compact`: how much `u` and `v` change to the next pixel, for texture filtering.
+pub fn Shading.uv_differentials(s: Shading) -> Differentials {
+    if s.kind == 0 { return Differentials { du_dx: s.dp, du_dy: 0.0, dv_dx: 0.0, dv_dy: s.dp } }
+    let f = orthonormals(s.ng)
+    let x = f.t.scale(s.dp)
+    let y = f.b.scale(s.dp)
+    let xn = s.ng.x.abs()
+    let yn = s.ng.y.abs()
+    let zn = s.ng.z.abs()
+    let i: u64 = 0
+    let j: u64 = 1
+    if zn < xn || zn < yn {
+        if yn < xn || yn < zn { i = 1 }
+        j = 2
+    }
+    let ux = axis(s.dpdu, i)
+    let uy = axis(s.dpdu, j)
+    let vx = axis(s.dpdv, i)
+    let vy = axis(s.dpdv, j)
+    let det = ux * vy - vx * uy
+    if det != 0.0 { det = 1.0 / det }
+    Differentials {
+        du_dx: (axis(x, i) * vy - axis(x, j) * vx) * det,
+        du_dy: (axis(y, i) * vy - axis(y, j) * vx) * det,
+        dv_dx: (axis(x, j) * ux - axis(x, i) * uy) * det,
+        dv_dy: (axis(y, j) * ux - axis(y, i) * uy) * det,
+    }
+}
+
+@inline(always)
+pub fn axis(v: math.Vec3, i: u64) -> f32 { if i == 0 { v.x } else if i == 1 { v.y } else { v.z } }
+
+/// An attribute's value at the shaded point: up to four numbers, zero when it has none.
+pub fn Kernel.attribute(k: Kernel, s: Shading, name: str) -> Option<[f32; 4]> {
+    if s.object == NONE { return .None }
+    let ob = k.objects[s.object.to_u64()]
+    let shape: view Shape = k.shapes[ob.shape.to_u64()]
+    for a in shape.attributes { if a.name == name { return .Some(k.attribute_value(s, ob, a)) } }
+    .None
+}
+
+priv fn add_scaled(mut out: [f32; 4], a: Attribute, index: u32, w: f32) {
+    let n = a.size.to_u64()
+    let from = index.to_u64() * n
+    for i in 0..n { if from + i < a.data.len() && i < 4 { out[i] += a.data[from + i] * w } }
+}
+
+priv fn Kernel.attribute_value(k: Kernel, s: Shading, ob: KObject, a: Attribute) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    let prim = if s.prim == NONE { 0 } else { s.prim - ob.prim_offset }
+    let curve = s.kind & PRIM_CURVE != 0
+    match a.domain {
+        .Object | .Geometry => add_scaled(mut out, a, 0, 1.0),
+        .Face | .Curve => add_scaled(mut out, a, prim, 1.0),
+        .Key => {
+            let c = k.curves[s.prim.to_u64()]
+            let at = c.first + (s.kind >> PRIM_BITS)
+            add_scaled(mut out, a, at, 1.0 - s.u)
+            add_scaled(mut out, a, at + 1, s.u)
+        },
+        .Vertex | .Corner => {
+            if s.kind & PRIM_TRIANGLE == 0 {
+                if !curve { add_scaled(mut out, a, prim, 1.0) }
+                return out
+            }
+            let v = if a.domain is .Vertex { k.tri_verts[s.prim.to_u64()] } else { [prim * 3, prim * 3 + 1, prim * 3 + 2] }
+            add_scaled(mut out, a, v[0], 1.0 - s.u - s.v)
+            add_scaled(mut out, a, v[1], s.u)
+            add_scaled(mut out, a, v[2], s.v)
+        },
+    }
+    out
+}

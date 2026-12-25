@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/bmesh/tools/bmesh_intersect.cc.
+
+namespace bmesh
+
+@derive(Copy, Eq, Show)
+pub enum BooleanOp { Intersect, Union, Difference }
+
+/// How to cut faces with each other. See `BMesh.intersect`.
+@derive(Copy)
+pub struct Intersect {
+    /// Cut the faces of side 0 with each other, not with those of side 1.
+    use_self: bool = false,
+    /// Cut the mesh open along the new edges.
+    separate: bool = false,
+    /// Also join new edges to a face that they touch in just one vertex.
+    partial_connect: bool = false,
+    /// Leave `TAG` on the edges where faces meet.
+    tag_edges: bool = false,
+    /// Keep only what is inside or outside. Without it, all stays.
+    boolean: Option<BooleanOp> = .None,
+    /// What is this close counts as touching.
+    eps: f32 = 0.000001,
+}
+
+/// Where a line meets a triangle.
+@derive(Copy, Eq)
+enum Meet { Edge0, Edge1, Edge2, Inside }
+
+/// Four numbers that say which edge met which triangle or edge.
+@derive(Copy, Eq, std.Hash)
+struct MeetKey { a: i64, b: i64, c: i64, d: i64 }
+
+struct FaceCutter {
+    eps: f32, eps_two_sq: f32, eps_two: f32, margin: f32, margin_sq: f32,
+    /// Vertices that were made, by the edge and the triangle or edge they are on.
+    cache: Map<MeetKey, (Vert, Meet)>,
+    /// New vertices on each edge, in the order they were found.
+    on_edge: Vec<(Edge, Vec<Vert>)>, edge_at: Map<Edge, u64>,
+    /// New edges in each face.
+    in_face: Vec<(Face, Vec<Edge>)>, face_at: Map<Face, u64>,
+    wire: Set<Edge>,
+    /// Vertices that only the cut of a face into triangles brought about.
+    loose: Vec<Vert>,
+}
+
+fn FaceCutter.add_vert(mut c: FaceCutter, e: Edge, v: Vert, once: bool) {
+    let i = c.edge_at.get_cloned(e) ?? c.on_edge.len()
+    if i == c.on_edge.len() { c.edge_at.insert(e, i); c.on_edge.push((e, [])) }
+    if !once || !c.on_edge[i].1.contains(v) { c.on_edge[i].1.push(v) }
+}
+
+fn FaceCutter.add_edge(mut c: FaceCutter, f: Face, e: Edge, once: bool) {
+    let i = c.face_at.get_cloned(f) ?? c.in_face.len()
+    if i == c.in_face.len() { c.face_at.insert(f, i); c.in_face.push((f, [])) }
+    if !once || !c.in_face[i].1.contains(e) { c.in_face[i].1.push(e) }
+}
+
+fn dist_sq(a: math.Vec3, b: math.Vec3) -> f32 { let d = geom.sub3(a, b); geom.dot3(d, d) }
+
+/// Where the line between two points meets a triangle, away from corners and ends.
+/// `intersect_line_tri`.
+fn FaceCutter.meet(c: FaceCutter, a: math.Vec3, b: math.Vec3, t: [math.Vec3; 3], no: math.Vec3) -> Option<(Meet, math.Vec3)> {
+    let dir = geom.normalize3(geom.sub3(a, b))
+    let (lo, hi) = (c.margin, 1.0 - c.margin)
+    for i in 0..3 {
+        let (p, q) = (t[i], t[(i + 1) % 3])
+        if geom.fabs(geom.dot3(dir, geom.normalize3(geom.sub3(p, q)))) >= 1.0 - c.eps { continue }
+        let x = geom.isect_line_line_epsilon_v3(a, b, p, q, 0.0)
+        if x.count == 0 { continue }
+        let on_tri = if x.count == 1 { x.p1 } else { x.p2 }
+        if x.count != 1 && dist_sq(x.p1, on_tri) > c.margin_sq { continue }
+        let fac = geom.line_point_factor_v3(on_tri, p, q)
+        if fac < lo || fac > hi { continue }
+        fac = geom.line_point_factor_v3(x.p1, a, b)
+        if fac >= lo && fac <= hi { return .Some((if i == 0 { .Edge0 } else if i == 1 { .Edge1 } else { .Edge2 }, x.p1)) }
+    }
+    if geom.fabs(geom.dot3(dir, no)) < c.eps { return .None }
+    let .Some(hit) = geom.isect_line_segment_tri_epsilon_v3(a, b, t[0], t[1], t[2], 0.0) else { return .None }
+    if hit.lambda < lo || hit.lambda > hi { return .None }
+    let at = geom.interp3(a, b, hit.lambda)
+    for p in t { if dist_sq(p, at) < c.margin_sq { return .None } }
+    .Some((.Inside, at))
+}
+
+fn edge_pair_key(a: Vert, b: Vert, c: Vert, d: Vert) -> MeetKey {
+    let (x, y) = sorted_pair(c, d)
+    let k = MeetKey { a: a.i.to_i64(), b: b.i.to_i64(), c: x.i.to_i64(), d: y.i.to_i64() }
+    if k.a > k.c { MeetKey { a: k.c, b: k.d, c: k.a, d: k.b } } else { k }
+}
+
+/// The vertex where an edge meets a triangle, made when it is not there yet. `bm_isect_edge_tri`.
+fn FaceCutter.edge_tri(mut c: FaceCutter, mut bm: BMesh, v: Vert, w: Vert, t: [Vert; 3], index: i32, cos: [math.Vec3; 3], no: math.Vec3) -> Vert {
+    let (a, b) = sorted_pair(v, w)
+    let keys = [edge_pair_key(a, b, t[0], t[1]), edge_pair_key(a, b, t[1], t[2]), edge_pair_key(a, b, t[2], t[0]), MeetKey { a: a.i.to_i64(), b: b.i.to_i64(), c: index.to_i64(), d: -1 }]
+    for k in keys { if c.cache.get_cloned(k) is .Some(had) { return had.0 } }
+    let .Some((how, at)) = c.meet(a.co(bm), b.co(bm), cos, no) else { return Vert.NIL }
+    let out = bm.vert_create(at, Vert.NIL)
+    let e = bm.edge_exists(a, b)
+    if !e.is_nil() { c.add_vert(e, out, false) } else { out.on(mut bm, TAG); c.loose.push(out) }
+    let side: u64 = match how { .Edge0 => 0, .Edge1 => 1, .Edge2 => 2, .Inside => 3 }
+    if side < 3 { let x = bm.edge_exists(t[side], t[(side + 1) % 3]); if !x.is_nil() { c.add_vert(x, out, false) } }
+    c.cache.insert(keys[side], (out, how))
+    out
+}
+
+fn push_once(mut all: Vec<Vert>, v: Vert) { if !all.contains(v) { all.push(v) } }
+
+fn shrunk(t: [math.Vec3; 3], by: f32) -> [math.Vec3; 3] {
+    let p = math.Vec3 { x: (t[0].x + t[1].x + t[2].x) / 3.0, y: (t[0].y + t[1].y + t[2].y) / 3.0, z: (t[0].z + t[1].z + t[2].z) / 3.0 }
+    [geom.interp3(p, t[0], by), geom.interp3(p, t[1], by), geom.interp3(p, t[2], by)]
+}
+
+/// Vertices of one triangle that lie on an edge of the other.
+fn FaceCutter.verts_on_edges(mut c: FaceCutter, bm: BMesh, a: [Vert; 3], b: [Vert; 3], hit_a: Vec<Vert>, mut hit_b: Vec<Vert>) {
+    for v in a {
+        if hit_a.contains(v) { continue }
+        for i in 0..3 {
+            let (p, q) = (b[i], b[(i + 1) % 3])
+            if hit_b.contains(p) || hit_b.contains(q) { continue }
+            let fac = geom.line_point_factor_v3(v.co(bm), p.co(bm), q.co(bm))
+            if !(fac > 0.0 - c.eps && fac < 1.0 + c.eps) || dist_sq(geom.interp3(p.co(bm), q.co(bm), fac), v.co(bm)) > c.eps_two_sq { continue }
+            push_once(mut hit_b, v)
+            let e = bm.edge_exists(p, q)
+            if !e.is_nil() { c.add_vert(e, v, true) }
+            break
+        }
+    }
+}
+
+/// Vertices of one triangle that lie in the other.
+fn FaceCutter.verts_in_tri(c: FaceCutter, bm: BMesh, a: [Vert; 3], b: [Vert; 3], mut hit_a: Vec<Vert>, mut hit_b: Vec<Vert>) {
+    let t = shrunk([b[0].co(bm), b[1].co(bm), b[2].co(bm)], 1.0 - c.eps_two)
+    for v in a {
+        if hit_a.contains(v) { continue }
+        if geom.isect_point_tri_v3(v.co(bm), t[0], t[1], t[2]) is .Some(at) { if dist_sq(at, v.co(bm)) <= c.eps_two_sq { push_once(mut hit_a, v); push_once(mut hit_b, v) } }
+    }
+}
+
+/// Finds where two triangles meet, and makes an edge there. `bm_isect_tri_tri`.
+fn FaceCutter.tri_tri(mut c: FaceCutter, mut bm: BMesh, at: [i32; 2], la: [Loop; 3], lb: [Loop; 3], apart: bool) {
+    let (fa, fb) = (la[0].f(bm), lb[0].f(bm))
+    let (a, b) = ([la[0].v(bm), la[1].v(bm), la[2].v(bm)], [lb[0].v(bm), lb[1].v(bm), lb[2].v(bm)])
+    if apart { for v in a { for w in b { if v == w { return } } } } else { for e in fa.edges(bm) { if e.in_face(bm, fb) { return } } }
+    let (hit_a, hit_b): (Vec<Vert>, Vec<Vert>) = ([], [])
+    for v in a { for w in b { if dist_sq(v.co(bm), w.co(bm)) <= c.eps_two_sq { push_once(mut hit_a, v); push_once(mut hit_b, w) } } }
+    c.verts_on_edges(bm, a, b, hit_a.clone(), mut hit_b)
+    c.verts_on_edges(bm, b, a, hit_b.clone(), mut hit_a)
+    c.verts_in_tri(bm, a, b, mut hit_a, mut hit_b)
+    c.verts_in_tri(bm, b, a, mut hit_b, mut hit_a)
+    if hit_a.len() >= 3 && hit_b.len() >= 3 { return }
+    let (ca, cb) = ([a[0].co(bm), a[1].co(bm), a[2].co(bm)], [b[0].co(bm), b[1].co(bm), b[2].co(bm)])
+    let (na, nb) = (geom.normal_tri_v3(ca[0], ca[1], ca[2]), geom.normal_tri_v3(cb[0], cb[1], cb[2]))
+    for i in 0..3 {
+        let (v, w) = (a[i], a[(i + 1) % 3])
+        if hit_a.contains(v) || hit_a.contains(w) { continue }
+        let x = c.edge_tri(mut bm, v, w, b, at[1], cb, nb)
+        if !x.is_nil() { push_once(mut hit_a, x); push_once(mut hit_b, x) }
+    }
+    for i in 0..3 {
+        let (v, w) = (b[i], b[(i + 1) % 3])
+        if hit_b.contains(v) || hit_b.contains(w) { continue }
+        let x = c.edge_tri(mut bm, v, w, a, at[0], ca, na)
+        if !x.is_nil() { push_once(mut hit_a, x); push_once(mut hit_b, x) }
+    }
+    for side in 0..2 {
+        let (hits, f) = if side == 0 { (hit_a.clone(), fa) } else { (hit_b.clone(), fb) }
+        if hits.len() != 2 { continue }
+        let e = bm.edge_exists(hits[0], hits[1])
+        let had = !e.is_nil()
+        if !had { e = bm.edge_create(hits[0], hits[1], Edge.NIL) }
+        c.wire.insert(e)
+        if had && e.in_face(bm, f) { continue }
+        c.add_edge(f, e, had)
+    }
+}
+
+/// Puts the new vertices into the edges they are on.
+fn FaceCutter.split_edges(mut c: FaceCutter, mut bm: BMesh) {
+    for x in c.on_edge.clone() {
+        let (e, found) = x
+        let from = e.v1(bm).co(bm)
+        let order: Vec<(f32, Vert)> = []
+        let k = found.len()
+        while k > 0 { k -= 1; order.push((dist_sq(from, found[k].co(bm)), found[k])) }
+        order.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        let wired = c.wire.contains(e)
+        let prev = e.v1(bm)
+        for o in order {
+            let v = o.1
+            let fac = geom.line_point_factor_v3(v.co(bm), e.v1(bm).co(bm), e.v2(bm).co(bm))
+            if !e.has_vert(bm, prev) { continue }
+            let (made, e_new) = bm.edge_split(e, prev, std.f32.min(std.f32.max(fac, 0.0), 1.0))
+            if bm.edge_exists(made, v).is_nil() && !bm.vert_pair_share_face(made, v) && !bm.vert_splice_check_double_edge(made, v) && !bm.vert_splice_check_double_face(made, v) {
+                let _ = bm.vert_splice(v, made)
+            } else { bm.v[made.at()].co = v.co(bm) }
+            prev = v
+            if wired { c.wire.insert(e_new) }
+        }
+    }
+}
+
+/// Takes out vertices that are only there because faces were cut into triangles first.
+fn FaceCutter.join_across(mut c: FaceCutter, mut bm: BMesh, mut gone: Set<Face>) {
+    c.loose.reverse()
+    for v in c.loose { if v.has(bm, TAG) && !v.is_edge_pair(bm) { v.off(mut bm, TAG) } }
+    let joins: Vec<(Vert, Vert)> = []
+    for v in c.loose {
+        if !v.has(bm, TAG) { continue }
+        let (x, y) = (v.e(bm), v.e(bm).disk_next(bm, v))
+        if x.has(bm, TAG) || y.has(bm, TAG) || !c.wire.contains(x) || !c.wire.contains(y) { continue }
+        let (a, b) = (x.other_vert(bm, v), y.other_vert(bm, v))
+        if a.has(bm, TAG) && b.has(bm, TAG) { continue }
+        if !a.has(bm, TAG) && !b.has(bm, TAG) { y.on(mut bm, TAG); joins.push((v, b)); continue }
+        // Several in a row: walk to the end.
+        let (step, at) = (if a.has(bm, TAG) { x } else { y }, v)
+        while true {
+            let next = step.other_vert(bm, at)
+            step.on(mut bm, TAG)
+            if !next.has(bm, TAG) { joins.push((v, next)); break }
+            step = if next.e(bm) != step { next.e(bm) } else { next.e(bm).disk_next(bm, next) }
+            at = next
+            step.on(mut bm, TAG)
+        }
+    }
+    for x in mut c.in_face { x.1.retain { e => !e.has(bm, TAG) } }
+    for e in bm.edges_with(TAG) {
+        for f in e.faces(bm) { gone.insert(f) }
+        let _ = c.wire.remove(e)
+        bm.edge_kill(e)
+    }
+    let dead: Set<Vert> = Set.new()
+    for v in c.loose { if v.has(bm, TAG) && v.e(bm).is_nil() { dead.insert(v); bm.vert_kill(v) } }
+    for j in joins {
+        if dead.contains(j.0) || dead.contains(j.1) { continue }
+        if !bm.edge_exists(j.0, j.1).is_nil() || bm.vert_splice_check_double_edge(j.0, j.1) || bm.vert_splice_check_double_face(j.0, j.1) { continue }
+        let _ = bm.vert_splice(j.1, j.0)
+    }
+}
+
+/// How often a ray from a point along X meets the triangles. `isect_bvhtree_point_v3`.
+fn crossings(tris: [[math.Vec3; 3]], from: math.Vec3) -> u32 {
+    let ray = geom.IsectRayPrecalc { kx: 1, ky: 2, kz: 0, sx: 0.0, sy: 0.0, sz: 1.0 }
+    let depth: Vec<f32> = []
+    for t in tris { if geom.isect_ray_tri_watertight_v3(from, ray, t[0], t[1], t[2]) is .Some(hit) { if hit.lambda >= 0.0 { depth.push(hit.lambda) } } }
+    if depth.is_empty() { return 0 }
+    depth.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n: u32 = 1
+    let last = depth[0]
+    for d in depth { if d - last > 1.1920929e-06 { last = d; n += 1 } }
+    n
+}
+
+/// Cuts faces where they meet. `side` gives for each slot of a face 0 or 1, or -1 to leave it
+/// alone. Answers whether anything was cut. Fast, but without an answer for faces that lie in one
+/// plane. Normals must be right.
+pub fn BMesh.intersect(mut bm: BMesh, side: [i32], how: Intersect) -> bool {
+    let tris = bm.corner_tris()
+    bm.intersect_tris(side, how, tris)
+}
+
+/// `intersect` with triangles of your own for all faces, in the order of the faces.
+pub fn BMesh.intersect_tris(mut bm: BMesh, side: [i32], how: Intersect, tris: Vec<[Loop; 3]>) -> bool {
+    let two = how.eps * 2.0
+    let margin = two * 10.0
+    let c = FaceCutter {
+        eps: how.eps, eps_two: two, eps_two_sq: two * two, margin, margin_sq: margin * margin, cache: Map.new(),
+        on_edge: [], edge_at: Map.new(), in_face: [], face_at: Map.new(), wire: Set.new(), loose: [],
+    }
+    for v in bm.verts() { v.off(mut bm, TAG) }
+    for e in bm.edges() { e.off(mut bm, TAG) }
+    let cos: Vec<[math.Vec3; 3]> = [[t[0].co(bm), t[1].co(bm), t[2].co(bm)] for t in tris]
+    let sides: Vec<i32> = side.to_vec()
+    let (tree_a, tree_b) = (geom.bvhtree_new(tris.len(), margin, 8, 8), geom.bvhtree_new(tris.len(), margin, 8, 8))
+    let tri_side: Vec<i32> = [sides[t[0].f(bm).at()] for t in tris]
+    for i in 0..tris.len() {
+        let s = tri_side[i]
+        if s == 0 { tree_a.insert(i.to_i32(), cos[i]) }
+        if s == 1 && !how.use_self { tree_b.insert(i.to_i32(), cos[i]) }
+    }
+    tree_a.balance()
+    tree_b.balance()
+    let pairs = if how.use_self { tree_a.overlap_twice { _a, _b => true } } else { tree_b.overlap(tree_a) { _a, _b => true } }
+    for p in pairs { c.tri_tri(mut bm, [p.a, p.b], tris[p.a.to_u64()], tris[p.b.to_u64()], how.boolean is .Some(_)) }
+    c.split_edges(mut bm)
+    let gone: Set<Face> = Set.new()
+    if how.boolean is .None { c.join_across(mut bm, mut gone) }
+    for x in c.in_face.clone() {
+        let f = x.0
+        if gone.contains(f) { continue }
+        let found = x.1.clone()
+        found.reverse()
+        let net = found.clone()
+        if bm.edgenet_connect_islands(f, found, how.partial_connect) is .Some(all) { net = all }
+        for g in bm.face_split_edgenet(f, net) {
+            while sides.len() <= g.at() { sides.push(-1) }
+            sides[g.at()] = sides[f.at()]
+        }
+    }
+    if how.separate { for e in bm.edges() { e.off(mut bm, TAG) } }
+    if how.separate || how.tag_edges || how.boolean is .Some(_) { for e in bm.edges() { if c.wire.contains(e) { e.on(mut bm, TAG) } } }
+    if how.separate { bm.split_tagged_edges(false) }
+    let changed = c.in_face.len() > 0
+    if how.boolean is .Some(op) { if keep_solid(mut bm, c.loose, sides, cos, tri_side, op) { changed = true } }
+    bm.selected.clear()
+    changed
+}
+
+/// Removes and turns the parts between the new edges, by whether they are inside the other side.
+fn keep_solid(mut bm: BMesh, loose: [Vert], sides: [i32], cos: [[math.Vec3; 3]], tri_side: [i32], op: BooleanOp) -> bool {
+    let other: [Vec<[math.Vec3; 3]>; 2] = [[], []]
+    for i in 0..cos.len() { if tri_side[i] >= 0 { other[tri_side[i].to_u64()].push(cos[i]) } }
+    let over: Vec<bool> = Vec.filled(bm.l.len(), false)
+    for e in bm.edges() {
+        let loops = e.loops(bm)
+        if e.has(bm, TAG) || loops.len() < 2 { continue }
+        for l in loops {
+            let same = true
+            for x in loops { let s = sides[x.f(bm).at()]; if x != l && s != -1 && s != sides[l.f(bm).at()] { same = false } }
+            over[l.at()] = same
+        }
+    }
+    let changed = false
+    let remove: Vec<Face> = []
+    let groups = bm.calc_face_groups(0, EDGE) { l, _x => over[l.at()] }
+    for group in groups {
+        let s = sides[group[0].at()]
+        if s == -1 { continue }
+        let inside = crossings(other[(1 - s).to_u64()], group[0].calc_point_in_face(bm)) % 2 == 1
+        let (drop, flip) = match op { .Intersect => (!inside, false), .Union => (inside, false), .Difference => (inside == (s == 0), s == 1) }
+        if drop { for f in group { remove.push(f) } } else if flip { for f in group { bm.face_normal_flip(f) } }
+        if drop || flip { changed = true }
+    }
+    let k = loose.len()
+    while k > 0 {
+        k -= 1
+        let v = loose[k]
+        if !v.alive(bm) || !v.is_edge_pair(bm) { continue }
+        let ok = true
+        for f in v.e(bm).faces(bm) { if f.len(bm) == 3 { ok = false } }
+        if ok && !bm.vert_collapse_check_double_face(v) { let _ = bm.vert_collapse_edge(v.e(bm), v, true, false, false) }
+    }
+    for f in remove { bm.face_kill_loose(f) }
+    changed
+}

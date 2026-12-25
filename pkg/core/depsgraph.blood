@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the purpose of source/blender/depsgraph: what objects look like once parents and modifiers
+// have had their say, computed again only where something it depends on changed.
+
+namespace core
+
+/// Rigid bodies share one simulation per scene, before parenting and modifier evaluation.
+pub struct RigidEvaluator { evaluate: fn(Doc, mut RigidEvaluation) }
+
+/// Turns the data of a curve, surface, text or metaball object into geometry, before its modifiers.
+/// `as_mesh` is set when a modifier needs a mesh. The objects the data points at are evaluated already.
+/// `None` when there is nothing to show, as for a metaball that melts into another one.
+pub struct ShapeEvaluator {
+    evaluate: fn(Doc, Depsgraph, Ptr, bool) -> Option<GeometrySet>,
+    /// The path along the first spline of a curve, for what follows it. `None` when it is not valid.
+    path: Option<fn(Curve) -> Option<anim.ConstraintPath>> = .None,
+}
+
+/// Reads one element of an attribute of evaluated geometry as the matrix a Geometry Attribute
+/// constraint aims at. `None` when the geometry has nothing by that name.
+pub struct AttributeSampler { sample: fn(GeometrySet, anim.GeometryAttributeConstraint) -> Option<math.Mat4> }
+
+pub struct RigidEvaluation {
+    matrices: Map<Ptr, math.Mat4> = Map.new(),
+    state: Vec<u8> = [],
+    problem: str = "",
+}
+
+/// The evaluated state of a document. Call `update` after changing it.
+///
+/// Nothing has to be tagged: every data-block knows the revision that last changed it. An object
+/// whose own matrix comes out as it was does not disturb its children, and one whose shape comes
+/// out of the same data and settings is left alone.
+pub struct Depsgraph {
+    rigid: RigidEvaluation = RigidEvaluation {},
+    /// Whether it shows what a render sees rather than the viewport: other modifiers can be on, and
+    /// some of them do more.
+    render: bool = false,
+    /// Everything up to this revision has been looked at.
+    priv seen: u64 = 0,
+    priv frame: f32 = 0.0,
+    priv actions: Vec<PlayingAction> = [],
+    priv nla: Vec<PlayingTracks> = [],
+    /// By uid, less one.
+    priv objects: Vec<Evaluated> = [],
+    /// Every object, after the ones it depends on.
+    priv order: Vec<u32> = [],
+    /// What the last update had to do.
+    stats: Stats = Stats {},
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Matrices that were computed.
+    transforms: u64 = 0,
+    /// Modifier stacks that ran.
+    geometry: u64 = 0,
+    /// Whether the order of evaluation had to be found again.
+    sorted: bool = false,
+}
+
+priv struct Evaluated {
+    caches: Vec<SlotCache> = [],
+    dirty: bool = false,
+    alive: bool = false,
+    world: math.Mat4 = math.Mat4.IDENTITY,
+    /// Only when modifiers ran; without them the object shows its data.
+    has_geometry: bool = false,
+    geometry: GeometrySet = GeometrySet {},
+    /// What the shape was computed from.
+    data: Ptr = Ptr.NONE,
+    modifiers: Vec<Modifier> = [],
+    /// The objects this one needs first, and the other data-blocks its modifiers read.
+    needs: Vec<Ptr> = [],
+    reads: Vec<Ptr> = [],
+    parent: Ptr = Ptr.NONE,
+    constraints: ConstraintStack = ConstraintStack {},
+    poses: Vec<EvaluatedPose> = [],
+    /// Of a curve object, along its first spline.
+    path: Option<anim.ConstraintPath> = .None,
+    uses_time: bool = false,
+    /// A constraint reads a movie clip at the current frame.
+    tracked: bool = false,
+    /// In a circle of dependencies, evaluated with what was there.
+    cyclic: bool = false,
+    problems: Vec<Problem> = [],
+    moved_at: u64 = 0,
+    reshaped_at: u64 = 0,
+}
+
+/// A modifier that could not do its work.
+@derive(Eq, Show)
+pub struct Problem { modifier: str, why: str }
+
+/// Nothing evaluated yet.
+pub fn Depsgraph.new() -> Depsgraph { Depsgraph {} }
+
+/// Nothing evaluated yet, and `update` will give what a render sees.
+pub fn Depsgraph.for_render() -> Depsgraph { Depsgraph { render: true } }
+
+priv fn Depsgraph.shows(g: Depsgraph, m: Modifier) -> bool { if g.render { m.show_render } else { m.show_viewport } }
+
+/// Brings the evaluated state up to date with the document.
+pub fn Depsgraph.update(mut g: Depsgraph, mut d: Doc, types: Types) {
+    let since = g.seen
+    let frame = if d.main.scenes.has(d.scene) { d.active_scene().time() } else { 0.0 }
+    let new_frame = frame != g.frame
+    g.frame = frame
+    for p in d.main.objects.all() {
+        let data = d.main.objects.at(p).data
+        if data.kind == .Armature && d.main.armatures.has(data) && (d.main.objects.rev(p) > since || d.main.armatures.rev(data) > since) {
+            d.ensure_pose(p)
+        }
+    }
+    let driven = evaluate_actions(mut g, mut d, new_frame)
+    g.seen = d.rev
+    g.stats = Stats {}
+    let count = d.main.objects.slots.len()
+    while g.objects.len() < count { g.objects.push(Evaluated {}) }
+
+    let previous = std.mem.replace(mut g.rigid.matrices, Map.new())
+    if types.rigid_body is .Some(evaluator) && d.main.scenes.has(d.scene) && !d.active_scene().rigidbody_world.values.is_empty() {
+        let run = evaluator.evaluate
+        g.rigid.problem = ""
+        run(d, mut g.rigid)
+    } else {
+        g.rigid = RigidEvaluation {}
+    }
+
+    // Metaballs melt together by name, so any change to one can change what the others need.
+    let balls = types.shapes is .Some(_) && metaballs_changed(g, d, since)
+    let sort = false
+    for i in 0..count { if g.find_needs(d, types, i, since, balls) { sort = true } }
+    if sort { g.sort(d); g.stats.sorted = true }
+
+    // What became different in this update, so that whatever depends on it follows.
+    let moved: Vec<bool> = Vec.filled(count, false)
+    let reshaped: Vec<bool> = Vec.filled(count, false)
+    for at in 0..g.order.len() {
+        let i = g.order[at].to_u64() - 1
+        let p = Ptr { kind: .Object, uid: g.order[at] }
+        if !d.main.objects.id(p).animation_data.drivers.is_empty() {
+            if reads_own_pose(d, p) && d.main.armatures.get(d.main.objects.at(p).data) is .Some(arm) {
+                let prior = g.objects[i].world
+                let basis = world_matrix(g, d, d.main.objects.at(p))
+                g.objects[i].world = basis
+                let pose = evaluate_pose(g, d, types, p, arm)
+                let previous_pose = std.mem.replace(mut g.objects[i].poses, [move pose])
+                evaluate_drivers(g, mut d, p)
+                g.objects[i].poses = move previous_pose
+                g.objects[i].world = prior
+            } else { evaluate_drivers(g, mut d, p) }
+        }
+        let o = d.main.objects.at(p)
+        let changed = d.main.objects.slots[i].rev > since
+
+        let parent = if o.parent.is_none() { 0 } else { o.parent.uid.to_u64() }
+        let follow = parent > 0 && (moved[parent - 1] || (o.parent_type is .Vertex | .Vertex3 | .Bone || on_path(d, o)) && reshaped[parent - 1] ||
+            on_path(d, o) && d.main.rev_of(d.main.objects.at(o.parent).data) > since)
+        let constrained = new_frame && g.objects[i].tracked
+        if !o.constraints.is_empty() || o.data.kind == .Armature {
+            for r in g.objects[i].reads { if d.main.has(r) && d.main.rev_of(r) > since { constrained = true } }
+            for n in g.objects[i].needs {
+                let j = n.uid.to_u64() - 1
+                if moved[j] || reshaped[j] || d.main.objects.rev(n) > since { constrained = true }
+                let data = d.main.objects.at(n).data
+                if d.main.has(data) && d.main.rev_of(data) > since { constrained = true }
+            }
+        }
+        if changed || follow || constrained || previous.contains(p) || g.rigid.matrices.contains(p) {
+            g.stats.transforms += 1
+            let world = g.rigid.matrices.get_cloned(p) ?? world_matrix(g, d, o)
+            if !o.constraints.is_empty() {
+                let stack = std.mem.take(mut g.objects[i].constraints)
+                world = constrained_world(g, d, types, p, world, mut stack)
+                g.objects[i].constraints = move stack
+            } else if !g.objects[i].constraints.settings.is_empty() {
+                g.objects[i].constraints = ConstraintStack {}
+            }
+            if world != g.objects[i].world || g.objects[i].moved_at == 0 {
+                g.objects[i].world = world
+                g.objects[i].moved_at = g.seen
+                moved[i] = true
+            }
+        }
+
+        let other = g.objects[i].reshaped_at == 0 || o.data != g.objects[i].data || changed && o.modifiers != g.objects[i].modifiers
+        if d.main.armatures.get(o.data) is .Some(arm) {
+            if other || changed || constrained || moved[i] || d.main.armatures.rev(o.data) > since {
+                let pose = evaluate_pose(g, d, types, p, arm)
+                g.objects[i].poses = [move pose]
+                other = true
+            }
+        } else if !g.objects[i].poses.is_empty() {
+            g.objects[i].poses.clear()
+            other = true
+        }
+        let shaped = types.shapes is .Some(_) && o.data.kind is .Curve | .MetaBall
+        if balls && o.data.kind == .MetaBall { other = true }
+        if (o.data.kind == .Mesh || shaped) && d.main.has(o.data) && d.main.rev_of(o.data) > since { other = true }
+        let reset = other
+        if !g.objects[i].caches.is_empty() && (moved[i] || d.main.scenes.has(d.scene) && d.main.scenes.rev(d.scene) > since && !new_frame) { other = true }
+        // A modifier that looks at another object works in its own object's space.
+        let looks = false
+        let has_animation_targets = !o.constraints.is_empty() || !d.main.objects.id(p).animation_data.drivers.is_empty()
+        for n in g.objects[i].needs {
+            if (n == o.parent || has_animation_targets && g.objects[i].caches.is_empty()) && !in_modifiers(o, n) && !(shaped && shape_needs(d, p).0.contains(n)) { continue }
+            looks = true
+            if moved[n.uid.to_u64() - 1] || reshaped[n.uid.to_u64() - 1] { other = true }
+        }
+        if looks && moved[i] { other = true }
+        for r in g.objects[i].reads { if d.main.has(r) && d.main.rev_of(r) > since { other = true } }
+        if other || g.objects[i].dirty || new_frame && g.objects[i].uses_time {
+            g.reshape(d, types, i, p, reset || other && !new_frame)
+            reshaped[i] = true
+            if d.main.curves.get(o.data) is .Some(c) {
+                g.objects[i].path = .None
+                if c.kind == .Curve && types.shapes is .Some(shapes) && shapes.path is .Some(run) {
+                    let made = run(c)
+                    if made is .Some(path) { g.objects[i].path = .Some(path.clone()) }
+                }
+            }
+        }
+    }
+    for p in driven { evaluate_drivers(g, mut d, p) }
+    d.tick()
+}
+
+priv fn in_modifiers(o: Object, p: Ptr) -> bool {
+    let refs: Vec<Ptr> = []
+    Rna.rna_refs(o.modifiers, mut refs)
+    refs.contains(p)
+}
+
+/// Finds what object `i` depends on. Answers whether that, or the object being there, is new.
+priv fn Depsgraph.find_needs(mut g: Depsgraph, d: Doc, types: Types, i: u64, since: u64, balls: bool) -> bool {
+    let alive = d.main.objects.slots[i].alive
+    if !alive {
+        if !g.objects[i].alive { return false }
+        g.objects[i] = Evaluated {}
+        return true
+    }
+    let stale = !g.objects[i].alive || d.main.objects.slots[i].rev > since
+    for r in g.objects[i].reads { if !d.main.has(r) || d.main.rev_of(r) > since { stale = true } }
+    let p = Ptr { kind: .Object, uid: i.to_u32() + 1 }
+    let o = d.main.objects.at(p)
+    let shaped = types.shapes is .Some(_) && o.data.kind is .Curve | .MetaBall
+    if shaped && (balls && o.data.kind == .MetaBall || d.main.has(o.data) && d.main.rev_of(o.data) > since) { stale = true }
+    if !stale && g.objects[i].caches.is_empty() { return false }
+    let (needs, reads): (Vec<Ptr>, Vec<Ptr>) = ([], [])
+    let todo: Vec<Ptr> = []
+    Rna.rna_refs(o.modifiers, mut todo)
+    for mod in o.modifiers {
+        if !g.shows(mod) { continue }
+        let .Some(kind) = types.modifier(mod.type) else { continue }
+        if kind.simulation is .Some(sim) {
+            let dependencies = sim.dependencies
+            for dep in dependencies(d, p, mod.settings) { todo.push(dep) }
+        }
+    }
+    Rna.rna_refs(o.constraints, mut todo)
+    Rna.rna_refs(o.pose, mut todo)
+    for f in d.main.objects.id(p).animation_data.drivers {
+        if f.mute { continue }
+        for variable in f.driver.variables {
+            for t in variable.targets { if t.id.kind == .Object { todo.push(t.id) } }
+        }
+    }
+    if !o.parent.is_none() { todo.push(o.parent) }
+    let implied: Vec<Ptr> = []
+    let tracked = tracking_needs(d, o.constraints, mut implied, mut reads)
+    for b in o.pose.bones { if tracking_needs(d, b.constraints, mut implied, mut reads) { tracked = true } }
+    for n in implied { if n != p && d.main.has(n) { todo.push(n) } }
+    if shaped {
+        let (first, fonts) = shape_needs(d, p)
+        for n in first { if n != p && !needs.contains(n) { needs.push(n) } }
+        for f in fonts { if !reads.contains(f) { reads.push(f) } }
+    }
+    // Node groups and collections point at objects in turn.
+    while todo.try_pop() is .Some(r) {
+        if !d.main.has(r) { continue }
+        if r.kind == .Object { if r != p && !needs.contains(r) { needs.push(r) }; continue }
+        if reads.contains(r) { continue }
+        reads.push(r)
+        d.main.refs(r, mut todo)
+    }
+    let new = !g.objects[i].alive || needs != g.objects[i].needs
+    if new && !g.objects[i].caches.is_empty() {
+        g.objects[i].dirty = true
+        for slot in mut g.objects[i].caches { slot.cache.invalidate() }
+    }
+    g.objects[i].alive = true
+    g.objects[i].tracked = tracked
+    g.objects[i].needs = needs
+    g.objects[i].reads = reads
+    new
+}
+
+/// The objects and fonts that the shape of a curve or metaball object is made from.
+priv fn shape_needs(d: Doc, p: Ptr) -> (Vec<Ptr>, Vec<Ptr>) {
+    let (first, fonts): (Vec<Ptr>, Vec<Ptr>) = ([], [])
+    let data = d.main.objects.at(p).data
+    if d.main.curves.get(data) is .Some(cu) {
+        if cu.bevel_mode == .Object && d.main.objects.has(cu.bevel_object) { first.push(cu.bevel_object) }
+        if d.main.objects.has(cu.taper_object) { first.push(cu.taper_object) }
+        if cu.kind == .Font {
+            if d.main.objects.has(cu.text.follow_curve) { first.push(cu.text.follow_curve) }
+            for f in [cu.text.font, cu.text.font_bold, cu.text.font_italic, cu.text.font_bold_italic] { if d.main.fonts.has(f) { fonts.push(f) } }
+        }
+    }
+    if data.kind == .MetaBall && d.main.has(data) {
+        let family = d.ball_family(p)
+        // The first one shows them all, and the others show nothing.
+        if family[0] == p { for x in family { if x != p { first.push(x) } } }
+    }
+    (first, fonts)
+}
+
+/// A name without the number after its last point, and that number: 0 when there is none.
+priv fn split_number(name: str) -> (str, u64) {
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) >= '0' && name.byte(at - 1) <= '9' { at -= 1 }
+    if at == name.len() || at == 0 || name.byte(at - 1) != '.' || name.len() - at > 10 { return (name.clone(), 0) }
+    let n: u64 = 0
+    for i in at..name.len() { n = n * 10 + (name.byte(i) - '0').to_u64() }
+    if n > 2147483647 { return (name.clone(), 0) }
+    (name[..at - 1].clone(), n)
+}
+
+/// The metaball objects that flow together with `p`, by name: `Meta`, `Meta.001` and so on. The one
+/// that shows the surface of them all comes first, the rest in the order of the scene.
+pub fn Doc.ball_family(d: Doc, p: Ptr) -> Vec<Ptr> {
+    let own = d.main.objects.name(p).to_owned()
+    let (base, least) = split_number(own)
+    let first = p
+    let all: Vec<Ptr> = []
+    for v in d.visibility() {
+        let o = v.object
+        if d.main.objects.at(o).data.kind != .MetaBall || d.main.objects.at(o).data.is_none() { continue }
+        let its = d.main.objects.name(o).to_owned()
+        let (name, n) = split_number(its)
+        if name != base { continue }
+        all.push(o)
+        if n < least { least = n; first = o }
+    }
+    let out = [first].to_vec()
+    for o in all { if o != first { out.push(o) } }
+    out
+}
+
+priv fn metaballs_changed(g: Depsgraph, d: Doc, since: u64) -> bool {
+    for i in 0..d.main.objects.slots.len() {
+        if d.main.objects.slots[i].rev <= since { continue }
+        if g.objects[i].alive && g.objects[i].data.kind == .MetaBall { return true }
+        if d.main.objects.slots[i].alive && d.main.objects.data[i].data.kind == .MetaBall { return true }
+    }
+    false
+}
+
+/// Orders the objects so that each comes after the ones it needs, and otherwise by age.
+priv fn Depsgraph.sort(mut g: Depsgraph, d: Doc) {
+    let count = d.main.objects.slots.len()
+    let waiting: Vec<u32> = Vec.filled(count, 0)
+    let users: Vec<Vec<u32>> = Vec.from_fn(count) { _ => [] }
+    for i in 0..count {
+        if !g.objects[i].alive { continue }
+        g.objects[i].cyclic = false
+        for n in g.objects[i].needs {
+            waiting[i] += 1
+            users[n.uid.to_u64() - 1].push(i.to_u32())
+        }
+    }
+    let order: Vec<u32> = [i.to_u32() for i in 0..count if g.objects[i].alive && waiting[i] == 0]
+    let at: u64 = 0
+    while at < order.len() {
+        for u in users[order[at].to_u64()] {
+            waiting[u.to_u64()] -= 1
+            if waiting[u.to_u64()] == 0 { order.push(u) }
+        }
+        at += 1
+    }
+    for i in 0..count {
+        if g.objects[i].alive && waiting[i] > 0 { g.objects[i].cyclic = true; order.push(i.to_u32()) }
+    }
+    g.order = [i + 1 for i in order]
+}
+
+/// Runs the modifiers of an object.
+priv fn Depsgraph.reshape(mut g: Depsgraph, d: Doc, types: Types, i: u64, p: Ptr, invalidate: bool) {
+    let o = d.main.objects.at(p)
+    let made = false
+    let geometry = GeometrySet {}
+    let old = std.mem.take(mut g.objects[i].caches)
+    let problems: Vec<Problem> = []
+    let uses_time = false
+    let shown = o.modifiers.find_index({ m => g.shows(m) })
+    if types.shapes is .Some(shapes) && o.data.kind is .Curve | .MetaBall && d.main.has(o.data) {
+        g.stats.geometry += 1
+        made = true
+        // Only node trees work on curves. Any other modifier before them wants a mesh.
+        let as_mesh = shown is .Some(first) && o.modifiers[first].type != "NODES"
+        let evaluate = shapes.evaluate
+        if evaluate(d, g, p, as_mesh) is .Some(made) { geometry = made.clone() }
+    } else if shown is .Some(_) && d.main.meshes.get(o.data) is .Some(source) {
+        g.stats.geometry += 1
+        made = true
+        geometry.mesh = .Some(source.to_owned())
+    } else if o.modifiers.find_index({ m => g.shows(m) && m.type == "NODES" }) is .Some(_) && o.data.kind is .PointCloud | .Curves && d.main.has(o.data) {
+        g.stats.geometry += 1
+        made = true
+        if d.main.point_clouds.get(o.data) is .Some(source) { geometry.points = .Some(source.to_owned()) }
+        if d.main.hair_curves.get(o.data) is .Some(source) { geometry.curves = .Some(source.to_owned()) }
+    }
+    // Other modifiers have nothing to work on without a mesh.
+    let only_nodes = o.data.kind is .PointCloud | .Curves
+    // Blender leaves the modifiers of metaballs alone.
+    if made && shown is .Some(_) && o.data.kind != .MetaBall {
+        for mod in o.modifiers {
+            if !g.shows(mod) || only_nodes && mod.type != "NODES" { continue }
+            let .Some(type) = types.modifier(mod.type) else {
+                problems.push(Problem { modifier: mod.name.clone(), why: "the modifier ${mod.type} is not ported yet" })
+                continue
+            }
+            let time = type.uses_time
+            if time(mod.settings) { uses_time = true }
+            let modify = type.modify
+            if type.simulation is .Some(_) { geometry.cache = .Some(take_cache(mut old, mod, invalidate)) }
+            let r: Result<(), ModifierError> = modify(mod.settings, d, g, types, p, mut geometry).clone()
+            if std.mem.take(mut geometry.cache) is .Some(cache) {
+                g.objects[i].caches.push(SlotCache { name: mod.name.clone(), kind: mod.type.clone(), cache: move cache })
+            }
+            if r is .Err(e) { problems.push(Problem { modifier: mod.name.clone(), why: e.why.clone() }) }
+        }
+    }
+    g.objects[i].dirty = false
+    g.objects[i].has_geometry = made
+    g.objects[i].geometry = geometry
+    g.objects[i].problems = problems
+    g.objects[i].uses_time = uses_time
+    g.objects[i].data = o.data
+    g.objects[i].modifiers = o.modifiers.clone()
+    g.objects[i].reshaped_at = g.seen
+}
+
+priv fn world_matrix(g: Depsgraph, d: Doc, o: Object) -> math.Mat4 {
+    if !d.main.objects.has(o.parent) { return o.matrix_basis() }
+    parent_matrix(g, d, o).mul(o.matrix_parent_inverse).mul(o.matrix_basis())
+}
+
+/// Whether the parent of an object carries it along a path.
+priv fn on_path(d: Doc, o: Object) -> bool {
+    if o.parent_type != .Object || !d.main.objects.has(o.parent) { return false }
+    if d.main.curves.get(d.main.objects.at(o.parent).data) is .Some(c) { c.kind == .Curve && c.use_path } else { false }
+}
+
+priv fn parent_matrix(g: Depsgraph, d: Doc, o: Object) -> math.Mat4 { g.parent_matrix_at(d, o, g.objects[o.parent.uid.to_u64() - 1].world) }
+
+/// Where the parent of `o` puts things when it is at `world`: its own place, or that of one or three
+/// of its vertices.
+pub fn Depsgraph.parent_matrix_at(g: Depsgraph, d: Doc, o: Object, world: math.Mat4) -> math.Mat4 {
+    match o.parent_type {
+        .Vertex => math.Mat4.from_translation(world.transform_point3(parent_vertex(g, d, o, 0))),
+        .Vertex3 => {
+            let (a, b, c) = (parent_vertex(g, d, o, 0), parent_vertex(g, d, o, 1), parent_vertex(g, d, o, 2))
+            let place = math.Vec3 { x: (a.x + b.x + c.x) / 3.0, y: (a.y + b.y + c.y) / 3.0, z: (a.z + b.z + c.z) / 3.0 }
+            world.mul(math.Mat4.from_mat3_translation(quat_to_mat3(tri_to_quat(a, b, c)), place))
+        },
+        .Bone => {
+            if g.pose(o.parent) is .Some(pose) && pose.index(o.parent_bone) is .Some(i) {
+                return world.mul(doc_matrix(anim.bone_parent_space(pose.bones[i], pose.channels[i], o.parent_bone_head_tail_factor)))
+            }
+            world
+        },
+        .Object => {
+            if !on_path(d, o) { return world }
+            let c = d.main.curves.at(d.main.objects.at(o.parent).data)
+            let .Path(path) = constraint_path_data(g, d, o.parent) else { return world }
+            world.mul(doc_matrix(anim.path_parent_matrix(path, c.use_path_follow, c.use_radius)))
+        },
+        .Armature | .Lattice => world,
+    }
+}
+
+priv fn parent_vertex(g: Depsgraph, d: Doc, o: Object, which: u64) -> math.Vec3 {
+    let .Some(m) = g.mesh(d, o.parent) else { return math.Vec3.ZERO }
+    let v = o.parent_vertices[which]
+    if v < 0 || v.to_u64() >= m.positions.len() { return math.Vec3.ZERO }
+    m.positions[v.to_u64()]
+}
+
+/// The rotation that lays the x axis along the first side of a triangle and z along its normal.
+pub fn tri_to_quat(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> math.Quat {
+    let normal = a.sub(b).cross(b.sub(c)).normalize_or_zero()
+    let n = math.Vec3 { x: normal.y, y: -normal.x, z: 0.0 }.normalize_or_zero()
+    if n.x == 0.0 && n.y == 0.0 { n.x = 1.0 }
+    let angle = -0.5 * acosf(std.f32.clamp(normal.z, -1.0, 1.0))
+    let (co, si) = (cosf(angle), sinf(angle))
+    let q1 = math.Quat { w: co, x: n.x * si, y: n.y * si, z: 0.0 }
+    let side = quat_to_mat3(q1).transpose().mul_vec3(b.sub(a))
+    let turn = 0.5 * atan2f(side.y, side.x)
+    quat_mul(q1, math.Quat { w: cosf(turn), x: 0.0, y: 0.0, z: sinf(turn) })
+}
+
+/// Where an object is in the world.
+pub fn Depsgraph.matrix_world(g: Depsgraph, p: Ptr) -> math.Mat4 {
+    if p.uid == 0 || p.uid.to_u64() > g.objects.len() { return math.Mat4.IDENTITY }
+    g.objects[p.uid.to_u64() - 1].world
+}
+
+/// Everything above an object's own location, rotation and scale: what `matrix_basis` is
+/// multiplied with to get `matrix_world`.
+pub fn Depsgraph.parent_space(g: Depsgraph, d: Doc, p: Ptr) -> math.Mat4 {
+    let o = d.main.objects.at(p)
+    if !d.main.objects.has(o.parent) { return math.Mat4.IDENTITY }
+    parent_matrix(g, d, o).mul(o.matrix_parent_inverse)
+}
+
+/// The mesh an object shows, its modifiers applied. `None` for an object without a mesh.
+pub fn Depsgraph.mesh(g: Depsgraph, d: Doc, p: Ptr) -> Option<view Mesh> {
+    if p.uid == 0 || p.uid.to_u64() > g.objects.len() { return .None }
+    if g.objects[p.uid.to_u64() - 1].has_geometry {
+        if g.objects[p.uid.to_u64() - 1].geometry.mesh is .Some(m) { return .Some(m) }
+        return .None
+    }
+    if !d.main.objects.has(p) { return .None }
+    let o = d.main.objects.at(p)
+    d.main.meshes.get(o.data)
+}
+
+/// Everything the modifiers of an object made: its mesh, and the curves, points and instances that
+/// node trees add. `None` for an object without modifiers, which shows its data.
+pub fn Depsgraph.geometry(g: Depsgraph, p: Ptr) -> Option<view GeometrySet> {
+    if p.uid == 0 || p.uid.to_u64() > g.objects.len() { return .None }
+    if !g.objects[p.uid.to_u64() - 1].has_geometry { return .None }
+    .Some(g.objects[p.uid.to_u64() - 1].geometry)
+}
+
+/// The modifiers of an object that could not do their work, and why.
+pub fn Depsgraph.problems(g: Depsgraph, p: Ptr) -> Vec<Problem> {
+    let e = g.objects[p.uid.to_u64() - 1]
+    let out = e.problems.clone()
+    for problem in e.constraints.problems { out.push(problem.clone()) }
+    for pose in e.poses { for problem in pose.problems { out.push(problem.clone()) } }
+    if e.cyclic { out.push(Problem { modifier: "", why: "the object depends on itself through its parent, a modifier or a constraint" }) }
+    out
+}
+
+/// The revisions at which the place and the shape of an object last became different: what a
+/// viewport compares to know what to draw again.
+pub fn Depsgraph.moved_at(g: Depsgraph, p: Ptr) -> u64 { g.objects[p.uid.to_u64() - 1].moved_at }
+pub fn Depsgraph.reshaped_at(g: Depsgraph, p: Ptr) -> u64 { g.objects[p.uid.to_u64() - 1].reshaped_at }

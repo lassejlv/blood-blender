@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender source/blender/nodes/intern/shader_nodes_inline.cc and blenkernel/intern/node_tree_update.cc
+// (find_internally_linked_input).
+//
+// A node tree as one flat shader graph: groups are opened, reroutes and muted nodes are passed through.
+
+namespace render
+
+/// Groups inside groups deeper than this give nothing, like Blender's node stack limit.
+const DEEPEST: u64 = 100
+
+/// Links followed for one input, so that a loop ends.
+const MOST_HOPS: u32 = 1000
+
+/// One use of a tree: the tree itself, or a group node that shows it.
+priv struct Level {
+    tree: core.NodeTree
+    parent: u64
+    /// The group node in the parent.
+    host: str
+    depth: u64
+    /// Where each node went in the flat graph, and the levels of the group nodes.
+    ids: Map<str, u64> = Map.new()
+    inner: Map<str, u64> = Map.new()
+}
+
+/// What an input gets in the end.
+priv enum Source {
+    Node { level: u64, name: str, socket: str },
+    Constant { value: math.Vec3, kind: shade.SocketKind },
+    /// Nothing is there, so the input keeps the value it has.
+    Dangling,
+    /// Something is there that has no value, which counts as zero.
+    Nothing,
+}
+
+priv fn kind_of(t: core.SocketType) -> shade.SocketKind {
+    match t {
+        .Int | .Boolean => .Int,
+        .Vector | .Rotation => .Vector,
+        .Rgba => .Color,
+        .Shader => .Shader,
+        .String => .Text,
+        _ => .Float,
+    }
+}
+
+/// `get_internal_link_type_priority`; negative when a muted node does not join the two.
+priv fn affinity(from: shade.SocketKind, to: shade.SocketKind) -> i32 {
+    if to is .Color || to is .Vector {
+        if from == to { return 4 }
+        return match from { .Float => 3, .Int => 2, _ => -1 }
+    }
+    if to is .Float || to is .Int {
+        if from == to { return 5 }
+        return match from { .Float | .Int => 4, .Color => 2, .Vector => 1, _ => -1 }
+    }
+    if from == to { 1 } else { -1 }
+}
+
+/// `implicit_type_conversion.cc` for the types shaders have.
+priv fn converted(v: math.Vec3, from: shade.SocketKind, to: shade.SocketKind) -> math.Vec3 {
+    if from == to { return v }
+    let wide = from is .Color || from is .Vector
+    if to is .Color || to is .Vector { return if wide { v } else { trace.v3(v.x, v.x, v.x) } }
+    let x = if from is .Color { 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z } else if wide { (v.x + v.y + v.z) / 3.0 } else { v.x }
+    trace.v3(x, 0.0, 0.0)
+}
+
+priv fn catalog(id: str) -> Option<shade.NodeDef> {
+    for d in shade.NODES { if d.id() == id { return .Some(d) } }
+    .None
+}
+
+priv fn open_level(mut levels: Vec<Level>, trees: core.Store<core.NodeTree>, at: u64) {
+    if levels[at].depth >= DEEPEST { return }
+    for i in 0..levels[at].tree.nodes.len() {
+        let n: view core.Node = levels[at].tree.nodes[i]
+        if n.bl_idname != "ShaderNodeGroup" || n.mute { continue }
+        let name = n.name.clone()
+        let shown = core.Ptr.NONE
+        for pair in n.settings.values { if pair.0 == "node_tree" && pair.1 is .Ptr(p) { shown = p } }
+        let .Some(tree) = trees.get(shown) else { continue }
+        let next = Level { tree: tree.to_owned(), parent: at, host: name.clone(), depth: levels[at].depth + 1 }
+        levels.push(move next)
+        let index = levels.len() - 1
+        levels[at].inner.insert(name, index)
+        open_level(mut levels, trees, index)
+    }
+}
+
+priv fn find_node(t: core.NodeTree, name: str) -> Option<u64> { t.nodes.find_index({ n => n.name == name }) }
+
+/// `bNodeTree::group_output_node`: the active one, else the first.
+priv fn group_output(t: core.NodeTree) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].bl_idname != "NodeGroupOutput" { continue }
+        if first is .None { first = .Some(i) }
+        if t.nodes[i].settings.values.any({ p => p.0 == "is_active_output" && p.1 == core.Value.Bool(true) }) { return .Some(i) }
+    }
+    first
+}
+
+priv fn constant(sockets: [core.Socket], interface: [core.Socket], id: str) -> Source {
+    let declared = interface.find_index({ s => s.identifier == id })
+    let own = sockets.find_index({ s => s.identifier == id })
+    let kind = if declared is .Some(i) { kind_of(interface[i].type) } else if own is .Some(i) { kind_of(sockets[i].type) } else { return .Nothing }
+    if kind is .Shader { return .Nothing }
+    if own is .Some(i) && !(sockets[i].default_value is .None) { return .Constant { value: socket_value(sockets[i].default_value), kind } }
+    if declared is .Some(i) { return .Constant { value: socket_value(interface[i].default_value), kind } }
+    .Constant { value: trace.ZERO3, kind }
+}
+
+/// What feeds input `socket` of `node`, in the tree of `level`.
+priv fn into_input(levels: Vec<Level>, level: u64, node: u64, socket: str, left: u32) -> Source {
+    let t: view core.NodeTree = levels[level].tree
+    let i = t.links.len()
+    while i > 0 {
+        i -= 1
+        let l: view core.Link = t.links[i]
+        if l.is_muted || l.to_node != t.nodes[node].name || l.to_socket != socket { continue }
+        let .Some(from) = find_node(t, l.from_node) else { continue }
+        if left == 0 { return .Nothing }
+        return out_of(levels, level, from, l.from_socket, left - 1)
+    }
+    let n: view core.Node = t.nodes[node]
+    // `input_socket_may_have_dangling_value`
+    if n.mute || n.bl_idname == "NodeReroute" { return .Dangling }
+    if n.bl_idname == "NodeGroupOutput" { return constant(n.inputs, t.outputs, socket) }
+    if levels[level].inner.lookup(n.name) is .Some(inside) { return constant(n.inputs, levels[inside].tree.inputs, socket) }
+    let .Some(d) = catalog(n.bl_idname) else { return constant(n.inputs, [], socket) }
+    for j in d.inputs..d.inputs + d.input_count {
+        let def = shade.SOCKETS[j]
+        if def.id() != socket { continue }
+        if def.kind is .Shader { return .Nothing }
+        // `SOCK_HIDE_VALUE`: it has no value of its own to pass on.
+        if !(def.auto is .Nothing) { return .Dangling }
+        let value = def.value
+        for s in n.inputs { if s.identifier == socket && !(s.default_value is .None) { value = socket_value(s.default_value) } }
+        return .Constant { value, kind: def.kind }
+    }
+    .Nothing
+}
+
+/// `find_internally_linked_input`, without the sockets that say `no_muted_links`: the input a muted node passes to `output`.
+priv fn joined(levels: Vec<Level>, level: u64, node: u64, output: str) -> Option<str> {
+    let t: view core.NodeTree = levels[level].tree
+    let n: view core.Node = t.nodes[node]
+    let names: Vec<(str, shade.SocketKind)> = []
+    let to = shade.SocketKind.Float
+    if n.bl_idname is "ShaderNodeTexWave" | "ShaderNodeTexVoronoi" | "ShaderNodeTexSky" | "ShaderNodeTexNoise" | "ShaderNodeTexMagic"
+        | "ShaderNodeTexImage" | "ShaderNodeTexGradient" | "ShaderNodeTexEnvironment" | "ShaderNodeTexChecker" | "ShaderNodeTexBrick"
+        | "ShaderNodeRadialTiling" { return .None }
+    let mixes = n.bl_idname is "ShaderNodeMix" | "ShaderNodeMixRGB" | "ShaderNodeRGBCurve" | "ShaderNodeVectorCurve" | "ShaderNodeFloatCurve"
+    if catalog(n.bl_idname) is .Some(d) {
+        for j in d.outputs..d.outputs + d.output_count { if shade.SOCKETS[j].id() == output { to = shade.SOCKETS[j].kind } }
+        for j in d.inputs..d.inputs + d.input_count { names.push((shade.SOCKETS[j].id(), shade.SOCKETS[j].kind)) }
+    } else {
+        let .Some(o) = n.outputs.find_index({ s => s.identifier == output }) else { return .None }
+        to = kind_of(n.outputs[o].type)
+        for s in n.inputs { if s.enabled { names.push((s.identifier.clone(), kind_of(s.type))) } }
+    }
+    let best: i32 = -1
+    let best_linked = false
+    let found: Option<str> = .None
+    for (name, kind) in names {
+        let p = affinity(kind, to)
+        if p < 0 || (mixes && name is "Fac" | "Factor" | "Factor_Float" | "Factor_Vector") { continue }
+        let linked = t.links.any({ l => l.to_node == n.name && l.to_socket == name })
+        if p <= best && !(linked && !best_linked) { continue }
+        best = p
+        best_linked = linked
+        found = .Some(name.clone())
+    }
+    found
+}
+
+/// What comes out of output `socket` of `node`.
+priv fn out_of(levels: Vec<Level>, level: u64, node: u64, socket: str, left: u32) -> Source {
+    if left == 0 { return .Nothing }
+    let t: view core.NodeTree = levels[level].tree
+    let n: view core.Node = t.nodes[node]
+    if n.bl_idname == "NodeReroute" { return into_input(levels, level, node, if n.inputs.is_empty() { "Input" } else { n.inputs[0].identifier.clone() }, left - 1) }
+    if n.mute {
+        let .Some(input) = joined(levels, level, node, socket) else { return .Dangling }
+        return into_input(levels, level, node, input, left - 1)
+    }
+    if n.bl_idname == "NodeGroupInput" {
+        if levels[level].depth == 0 { return .Nothing }
+        let above = levels[level].parent
+        let .Some(host) = find_node(levels[above].tree, levels[level].host) else { return .Nothing }
+        return into_input(levels, above, host, socket, left - 1)
+    }
+    if n.bl_idname == "ShaderNodeGroup" {
+        let .Some(inside) = levels[level].inner.lookup(n.name) else { return .Nothing }
+        let .Some(end) = group_output(levels[inside].tree) else { return .Nothing }
+        return into_input(levels, inside, end, socket, left - 1)
+    }
+    .Node { level, name: n.name.clone(), socket: socket.clone() }
+}
+
+priv fn is_wiring(n: core.Node) -> bool {
+    n.mute || n.bl_idname is "ShaderNodeGroup" | "NodeGroupInput" | "NodeGroupOutput" | "NodeReroute" | "NodeFrame"
+}
+
+/// The flat graph of a tree. `trees` holds the groups it shows.
+pub fn expand(trees: core.Store<core.NodeTree>, tree: core.NodeTree) -> shade.Graph fails { shade.GraphError } {
+    let levels: Vec<Level> = []
+    levels.push(Level { tree: tree.clone(), parent: 0, host: "", depth: 0 })
+    open_level(mut levels, trees, 0)
+    flat(move levels)?
+}
+
+/// The graph of a tree whose groups are not at hand.
+pub fn graph(tree: core.NodeTree) -> shade.Graph fails { shade.GraphError } {
+    let levels: Vec<Level> = []
+    levels.push(Level { tree: tree.clone(), parent: 0, host: "", depth: 0 })
+    flat(move levels)?
+}
+
+priv fn flat(move levels: Vec<Level>) -> shade.Graph fails { shade.GraphError } {
+    let g = shade.Graph.new()
+    for at in 0..levels.len() {
+        for i in 0..levels[at].tree.nodes.len() {
+            if is_wiring(levels[at].tree.nodes[i]) { continue }
+            let name = levels[at].tree.nodes[i].name.clone()
+            let id = add_node(mut g, levels[at].tree.nodes[i])?
+            levels[at].ids.insert(name, id)
+        }
+    }
+    for at in 0..levels.len() {
+        let t: view core.NodeTree = levels[at].tree
+        for link in t.links {
+            if link.is_muted { continue }
+            let .Some(from) = find_node(t, link.from_node) else { fail .UnknownNode { id: link.from_node.clone() } }
+            let .Some(to) = find_node(t, link.to_node) else { fail .UnknownNode { id: link.to_node.clone() } }
+            if is_wiring(t.nodes[to]) { continue }
+            let target = levels[at].ids.get(link.to_node) ?? 0
+            let into = g.input_index(target, link.to_socket)?
+            let want = shade.SOCKETS[shade.NODES[g.nodes[target].def].inputs + into].kind
+            match out_of(levels, at, from, link.from_socket, MOST_HOPS) {
+                .Node { level, name, socket } => { g.link(levels[level].ids.get(name) ?? 0, socket, target, link.to_socket)? }
+                .Constant { value, kind } => {
+                    let v = converted(value, kind, want)
+                    if shade.SOCKETS[shade.NODES[g.nodes[target].def].inputs + into].auto is .Nothing { g.nodes[target].inputs[into].value = v } else {
+                        let holder = g.add("ShaderNodeRGB")?
+                        g.nodes[holder].value = v
+                        g.link(holder, "Color", target, link.to_socket)?
+                    }
+                }
+                .Nothing => { g.nodes[target].inputs[into].value = trace.ZERO3 }
+                .Dangling => {}
+            }
+        }
+    }
+    g
+}

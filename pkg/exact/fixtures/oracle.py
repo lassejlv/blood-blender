@@ -20,8 +20,9 @@ The file, little-endian:
             f32[3] positions, u32[2] edges, u32 face_offsets[faces + 1], u32 corner_verts, u32 corner_edges
             u32 attributes, each: u8 len, name, u8 domain, u8 type, values
     domain: 0 point, 1 edge, 2 face, 3 corner
-    type:   0 f32, 1 f32[2], 2 f32[3], 3 f32[4] colour, 4 i32, 5 i8, 6 bool, 7 i32[2], 8 u8[4] colour, 9 quaternion
+    type:   0 f32, 1 f32[2], 2 f32[3], 3 f32[4] colour, 4 i32, 5 i8, 6 bool, 7 i32[2], 8 u8[4] colour, 9 quaternion, 10 i16[2], 11 f32[4]
 """
+import gzip
 import struct
 
 import bpy
@@ -42,7 +43,31 @@ TYPES = {
     "INT32_2D": (7, "value", 2, np.int32),
     "BYTE_COLOR": (8, "color", 4, np.uint8),
     "QUATERNION": (9, "value", 4, np.float32),
+    "INT16_2D": (10, "value", 2, np.int16),
+    "FLOAT4": (11, "vector", 4, np.float32),
 }
+
+
+def material_remap(dest, src, mode, slots):
+    """What `MOD_boolean.cc` hands to the solver. `slots` are the result's materials so far ("TRANSFER")."""
+    if mode == "INDEX":
+        d, s = list(dest), list(src)
+        if not s:
+            return [0]
+        out = [i if len(d) >= len(s) or i < len(d) else 0 for i in range(len(s))]
+        for i, m in enumerate(s):
+            if not (i < len(d) and d[i] == m) and m in d:
+                out[i] = d.index(m)
+        return out
+    out = []
+    for m in src:
+        if m is None:
+            out.append(-1)
+            continue
+        if m not in slots:
+            slots.append(m)
+        out.append(slots.index(m))
+    return out
 
 
 def get(coll, prop, n, dtype):
@@ -109,6 +134,23 @@ def tag_attrs(me, rng, base=0):
     add("f_id", "INT", "FACE", np.arange(nf, dtype=np.int32) + 1000 * base)
     add("c_uv", "FLOAT2", "CORNER", rng.random(nc * 2, dtype=np.float32))
     add("c_v", "FLOAT_VECTOR", "CORNER", rng.random(nc * 3, dtype=np.float32))
+    add("p_b", "BOOLEAN", "POINT", rng.random(nv) < 0.4)
+    add("c_i", "INT", "CORNER", rng.integers(-1000, 1000, nc).astype(np.int32))
+    add("c_b", "BOOLEAN", "CORNER", rng.random(nc) < 0.4)
+    add("c_i8", "INT8", "CORNER", rng.integers(-100, 100, nc).astype(np.int32))
+    add("c_i2", "INT32_2D", "CORNER", rng.integers(-1000, 1000, nc * 2).astype(np.int32))
+    add("c_col", "BYTE_COLOR", "CORNER", rng.random(nc * 4, dtype=np.float32))
+    add("c_fcol", "FLOAT_COLOR", "CORNER", rng.random(nc * 4, dtype=np.float32))
+    q = rng.normal(size=(nc, 4))
+    add("c_q", "QUATERNION", "CORNER", (q / np.linalg.norm(q, axis=1, keepdims=True)).astype(np.float32) if nc else [])
+    add("c_f4", "FLOAT4", "CORNER", rng.random(nc * 4, dtype=np.float32))
+    add("c_s2", "INT16_2D", "CORNER", rng.integers(-1000, 1000, nc * 2).astype(np.int16))
+    if base != 2:
+        add("one_only", "FLOAT", "POINT", rng.random(nv, dtype=np.float32))
+    # One name, another domain and type in every operand.
+    kinds = [("BOOLEAN", "FACE", nf, 1), ("INT", "EDGE", ne, 1), ("FLOAT", "POINT", nv, 1), ("FLOAT_VECTOR", "CORNER", nc, 3), ("BOOLEAN", "EDGE", ne, 1), ("INT8", "FACE", nf, 1)]
+    kind, domain, n, w = kinds[int(rng.integers(len(kinds)))]
+    add("odd", kind, domain, rng.random(n) < 0.5 if kind == "BOOLEAN" else rng.integers(-9, 9, n * w).astype(np.float32 if "FLOAT" in kind else np.int32))
     if nf:
         me.polygons.foreach_set("material_index", rng.integers(0, 3, nf).astype(np.int32))
 
@@ -123,7 +165,7 @@ class Runner:
         self.coll = self.scene.collection
         self.extra = bpy.data.collections.new("operands")
 
-    def run(self, meshes, op, solver="EXACT", use_self=False, hole=False, transforms=None, threshold=1e-6, keep=False):
+    def run(self, meshes, op, solver="EXACT", use_self=False, hole=False, transforms=None, threshold=1e-6, keep=False, material_mode=None):
         transforms = transforms or [Matrix.Identity(4) for _ in meshes]
         obs = []
         for i, me in enumerate(meshes):
@@ -137,6 +179,8 @@ class Runner:
         md.use_self = use_self
         md.use_hole_tolerant = hole
         md.double_threshold = threshold
+        if material_mode:
+            md.material_mode = material_mode
         if len(meshes) == 2:
             md.object = obs[1]
         else:
@@ -151,11 +195,15 @@ class Runner:
         seconds = ev.modifiers[0].execution_time
         flags = (1 if use_self else 0) | (2 if hole else 0)
         body = [struct.pack("<4Bd", OPS.index(op), SOLVERS.index(solver), flags, len(meshes), seconds)]
-        inv = obs[0].matrix_world.inverted()
+        slots = []
+        for m in list(meshes[0].materials) or [None]:
+            if m not in slots:
+                slots.append(m)
         for i, m in enumerate(meshes):
             t = Matrix.Identity(4) if i == 0 else ev.matrix_world.inverted() @ obs[i].evaluated_get(dg).matrix_world
             body.append(np.array(t, np.float32).tobytes())
-            body.append(struct.pack("<I", 0))
+            remap = material_remap(meshes[0].materials, m.materials, material_mode, slots) if material_mode and i else []
+            body.append(struct.pack("<I%dh" % len(remap), len(remap), *remap))
             body.append(pack_mesh(m))
         body.append(struct.pack("<B", 1))
         body.append(pack_mesh(me))
@@ -170,7 +218,7 @@ class Runner:
 
 
 def write(path, cases):
-    with open(path, "wb") as f:
+    with (gzip.GzipFile(path, "wb", 9, mtime=0) if path.endswith(".gz") else open(path, "wb")) as f:
         f.write(b"BXC1" + struct.pack("<I", len(cases)))
         for c in cases:
             f.write(c)

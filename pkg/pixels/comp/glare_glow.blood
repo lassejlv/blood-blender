@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: the Bloom, Fog Glow and Sun Beams glares of
+// source/blender/nodes/composite/nodes/node_composite_glare.cc,
+// source/blender/compositor/cached_resources/intern/fog_glow_kernel.cc and the hashes of
+// source/blender/blenlib/intern/noise.cc.
+
+namespace pixels.comp
+
+/// compute_bloom_chain_length: how many sizes the bloom is made of, less than 2 for none.
+pub fn glare_bloom_length(highlights: Result, size: f32) -> i64 {
+    std.f32.log2(glare_max(1.0, std.num.min(highlights.w(), highlights.h()).to_f32() * size)).to_i64()
+}
+
+/// execute_bloom: halves the image again and again, then adds the small ones back up.
+priv fn glare_bloom(highlights: Result, size: f32) -> Result needs { std.tasks.Tasks } {
+    let count = glare_bloom_length(highlights, size)
+    let chain: Vec<Result> = [highlights.clone()]
+    for i in 1..count {
+        let next = bloom_down(chain[i.to_u64() - 1], i == 1)
+        chain.push(move next)
+    }
+    while chain.len() > 1 {
+        let .Some(small) = chain.try_pop() else { break }
+        let at = chain.len() - 1
+        bloom_up(small, mut chain[at])
+    }
+    let .Some(out) = chain.try_pop() else { return highlights.clone() }
+    out
+}
+
+/// compute_bloom_upsample_cpu: adds `small` to `out` through a 3x3 tent.
+priv fn bloom_up(small: Result, mut out: Result) needs { std.tasks.Tasks } {
+    let row = out.stride()
+    let (w, h) = (out.w().to_f32(), out.h().to_f32())
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => bloom_up_row(small, w, h, y.to_f32(), mut dst) }
+}
+
+priv fn bloom_up_row(small: Result, w: f32, h: f32, y: f32, mut dst: [f32]) {
+    let v = (y + 0.5) / h
+    let px = 1.0 / w
+    let py = 1.0 / h
+    let four = std.simd.f32x4.splat(4.0 / 16.0)
+    let two = std.simd.f32x4.splat(2.0 / 16.0)
+    let one = std.simd.f32x4.splat(1.0 / 16.0)
+    for i in 0..dst.len() / 4 {
+        let u = (i.to_f32() + 0.5) / w
+        let sum = four * small.sample_bilinear_extended(u, v)
+        sum = sum + two * small.sample_bilinear_extended(u - px, v)
+        sum = sum + two * small.sample_bilinear_extended(u, v + py)
+        sum = sum + two * small.sample_bilinear_extended(u + px, v)
+        sum = sum + two * small.sample_bilinear_extended(u, v - py)
+        sum = sum + one * small.sample_bilinear_extended(u - px, v - py)
+        sum = sum + one * small.sample_bilinear_extended(u - px, v + py)
+        sum = sum + one * small.sample_bilinear_extended(u + px, v - py)
+        sum = sum + one * small.sample_bilinear_extended(u + px, v + py)
+        std.simd.f32x4.store_slice(glare_with_alpha(load_px(dst, 4, i * 4) + sum, 1.0), mut dst, i * 4)
+    }
+}
+
+/// compute_bloom_downsample_cpu, where the first pass tames single bright pixels.
+priv fn bloom_down(r: Result, karis: bool) -> Result needs { std.tasks.Tasks } {
+    let out = Result.new(.Color, Domain.of(Size { x: r.w() / 2, y: r.h() / 2 }), false)
+    let row = out.stride()
+    let (w, h) = (out.w().to_f32(), out.h().to_f32())
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst => bloom_down_row(r, karis, w, (y.to_f32() + 0.5) / h, mut dst) }
+    out
+}
+
+priv fn bloom_down_row(r: Result, karis: bool, w: f32, v: f32, mut dst: [f32]) {
+    let px = 1.0 / r.w().to_f32()
+    let py = 1.0 / r.h().to_f32()
+    for i in 0..dst.len() / 4 {
+        let u = (i.to_f32() + 0.5) / w
+        let center = r.sample_bilinear_extended(u, v)
+        let near_ul = r.sample_bilinear_extended(u - px, v + py)
+        let near_ur = r.sample_bilinear_extended(u + px, v + py)
+        let near_ll = r.sample_bilinear_extended(u - px, v - py)
+        let near_lr = r.sample_bilinear_extended(u + px, v - py)
+        let left = r.sample_bilinear_extended(u - px * 2.0, v)
+        let right = r.sample_bilinear_extended(u + px * 2.0, v)
+        let upper = r.sample_bilinear_extended(u, v + py * 2.0)
+        let lower = r.sample_bilinear_extended(u, v - py * 2.0)
+        let far_ul = r.sample_bilinear_extended(u - px * 2.0, v + py * 2.0)
+        let far_ur = r.sample_bilinear_extended(u + px * 2.0, v + py * 2.0)
+        let far_ll = r.sample_bilinear_extended(u - px * 2.0, v - py * 2.0)
+        let far_lr = r.sample_bilinear_extended(u + px * 2.0, v - py * 2.0)
+        let sum = if karis {
+            std.simd.f32x4.splat(4.0 / 8.0) * bloom_karis(near_ul, near_ur, near_lr, near_ll)
+                + std.simd.f32x4.splat(1.0 / 8.0) * (bloom_karis(far_ul, upper, center, left) + bloom_karis(upper, far_ur, right, center)
+                    + bloom_karis(left, center, lower, far_ll) + bloom_karis(center, right, far_lr, lower))
+        } else {
+            std.simd.f32x4.splat(4.0 / 32.0) * center + std.simd.f32x4.splat(4.0 / 32.0) * (near_ul + near_ur + near_ll + near_lr)
+                + std.simd.f32x4.splat(2.0 / 32.0) * (left + right + upper + lower) + std.simd.f32x4.splat(1.0 / 32.0) * (far_ul + far_ur + far_ll + far_lr)
+        }
+        std.simd.f32x4.store_slice(sum, mut dst, i * 4)
+    }
+}
+
+@inline(always)
+priv fn bloom_weight(v: simd<f32, 4>) -> f32 {
+    let a = std.simd.f32x4.to_array(v)
+    1.0 / (glare_max(glare_max(a[0], a[1]), a[2]) + 1.0)
+}
+
+/// karis_brightness_weighted_sum
+@inline(always)
+priv fn bloom_karis(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>) -> simd<f32, 4> {
+    let (wa, wb, wc, wd) = (bloom_weight(a), bloom_weight(b), bloom_weight(c), bloom_weight(d))
+    let total = wa + wb + wc + wd
+    (a * std.simd.f32x4.splat(wa) + b * std.simd.f32x4.splat(wb) + c * std.simd.f32x4.splat(wc) + d * std.simd.f32x4.splat(wd)) * std.simd.f32x4.splat(if total != 0.0 { 1.0 / total } else { 0.0 })
+}
+
+/// compute_fog_glow_kernel_value
+@inline(always)
+priv fn fog_value(x: f32, y: f32, degrees: f32) -> f32 {
+    let theta = (x * x + y * y).sqrt() * degrees
+    let a = theta / 0.02
+    let b = theta + 0.02
+    let f0 = 2.61 * 1000000.0 * std.f32.exp(0.0 - a * a)
+    0.384 * f0 + 0.478 * (20.91 / (b * b * b)) + 0.138 * (72.37 / (b * b))
+}
+
+/// execute_fog_glow. The kernel mirrors itself in x and in y, so a quarter of it is enough.
+priv fn glare_fog_glow(highlights: Result, size: f32) -> Result needs { std.tasks.Tasks } {
+    let (w, h) = (highlights.w().to_u64(), highlights.h().to_u64())
+    let reach = std.num.max(w, h)
+    let plan = pixels.fft.Plan2.new(pixels.fft.optimal_size(w + reach - 1), pixels.fft.optimal_size(h + reach - 1))
+    let t = std.f32.pow(size, 1.0 / 3.0)
+    let field = (180.0 * (1.0 - t) + 10.0 * t) * (std.f64.PI / 180.0).to_f32()
+    let degrees = field / reach.to_f32() * (180.0 / std.f64.PI).to_f32()
+
+    let n = plan.w
+    let kernel: Vec<f32> = Vec.filled(n * (plan.h / 2 + 1), 0.0)
+    let d = kernel.slice_mut(0, kernel.len())
+    std.tasks.par_for_chunks_mut(mut d, n) { y, mut dst =>
+        for x in 0..n / 2 + 1 { dst[x] = fog_value(x.to_f32(), y.to_f32(), degrees) }
+        for x in n / 2 + 1..n { dst[x] = dst[n - x] }
+    }
+    let sum: f64 = 0.0
+    for y in 0..plan.h / 2 + 1 {
+        let line: f64 = 0.0
+        for x in 0..n { line += kernel[y * n + x].to_f64() }
+        sum += if y == 0 || y == plan.h / 2 { line } else { line * 2.0 }
+    }
+    let scale = 1.0 / (n.to_f32() * plan.h.to_f32() * sum.to_f32())
+    let a = plan.rows(highlights.data, w, h, 4, 3)
+    let k = plan.rows_mirrored(kernel)
+    let data = plan.convolve(a, k, [scale; 4], 0, 0, w, h, 4)
+    Result { kind: .Color, single: false, domain: highlights.domain, data: move data }
+}
+
+/// noise::hash_to_float of two numbers.
+@overflow(wrap)
+pub fn glare_hash2(x: u32, y: u32) -> f32 {
+    let c: u32 = 0xdeadbeef + (2 << 2) + 13
+    hash_final(c + x, c + y, c)
+}
+
+/// noise::hash_to_float of three numbers.
+@overflow(wrap)
+pub fn glare_hash3(x: u32, y: u32, z: u32) -> f32 {
+    let c: u32 = 0xdeadbeef + (3 << 2) + 13
+    hash_final(c + x, c + y, c + z)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hash_turn(x: u32, k: u32) -> u32 { (x << k) | (x >> (32 - k)) }
+
+/// hash_bit_final and uint_to_float_01
+@overflow(wrap)
+@inline(always)
+priv fn hash_final(a0: u32, b0: u32, c0: u32) -> f32 {
+    let (a, b, c) = (a0, b0, c0)
+    c = (c ^ b) - hash_turn(b, 14)
+    a = (a ^ c) - hash_turn(c, 11)
+    b = (b ^ a) - hash_turn(a, 25)
+    c = (c ^ b) - hash_turn(b, 16)
+    a = (a ^ c) - hash_turn(c, 4)
+    b = (b ^ a) - hash_turn(a, 14)
+    c = (c ^ b) - hash_turn(b, 24)
+    c.to_f32() / 4294967296.0
+}
+
+@derive(Copy)
+priv struct Beams { x: f32, y: f32, jitter: f32, steps: i64 }
+
+/// execute_sun_beams. Blender takes the length of the diagonal in whole pixels.
+priv fn glare_sun_beams(highlights: Result, o: GlareOptions) -> Result needs { std.tasks.Tasks } {
+    let (w, h) = (highlights.w(), highlights.h())
+    let diagonal = (w * w + h * h).to_f64().sqrt().to_i64()
+    let steps = (glare_size(o) * diagonal.to_f32()).to_i64()
+    if steps == 0 { return highlights.clone() }
+    let b = Beams { x: o.sun_x, y: o.sun_y, jitter: glare_clamp(o.jitter, 0.0, 1.0), steps }
+    let out = Result.new(.Color, highlights.domain, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        for x in 0..w { store_px(mut dst, 4, x, beam_px(highlights, b, x, y.to_i64())) }
+    }
+    out
+}
+
+priv fn beam_px(r: Result, b: Beams, x: i64, y: i64) -> simd<f32, 4> {
+    let src = r.data.view_of()
+    let wide = r.w().to_u64()
+    let w = r.w().to_f32()
+    let h = r.h().to_f32()
+    let ex = x.to_f32() - b.x * w
+    let ey = y.to_f32() - b.y * h
+    let far = glare_max(1.0, (ex * ex + ey * ey).sqrt())
+    let steps = std.num.min(b.steps, far.to_i64())
+    let u = (x.to_f32() + 0.5) / w
+    let v = (y.to_f32() + 0.5) / h
+    let du = (b.x - u) / far
+    let dv = (b.y - v) / far
+    let count = ((1.0 - b.jitter) * steps.to_f32()).to_i64()
+    let offset = if b.jitter != 0.0 { glare_hash2(x.to_u32(), y.to_u32()) } else { 0.0 }
+    let total: f32 = 0.0
+    let sum = std.simd.f32x4.splat(0.0)
+    for i in 0..count + 1 {
+        let at = if b.jitter == 0.0 { i.to_f32() }
+            else if b.jitter == 1.0 { 0.0 }
+            else { (i.to_f32() + offset) / (1.0 - b.jitter) }
+        let px = u + at * du
+        let py = v + at * dv
+        if px < 0.0 || py < 0.0 || px > 1.0 || py > 1.0 { break }
+        let fall = 1.0 - at / steps.to_f32()
+        let weight = fall * fall
+        total += weight
+        let tu = px * w - 0.5
+        let tv = py * h - 0.5
+        let sample = if tu >= 0.0 && tv >= 0.0 && tu + 1.0 < w && tv + 1.0 < h {
+            around_inside(tu, tv, wide).color(src)
+        } else { r.sample_bilinear_zero(px, py) }
+        sum = sum + sample * std.simd.f32x4.splat(weight)
+    }
+    if total != 0.0 { sum / std.simd.f32x4.splat(total) } else { r.sample_bilinear_zero(u, v) }
+}

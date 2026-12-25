@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender intern/cycles/kernel/{svm/ao,svm/bevel,svm/raycast,device/cpu/bvh,integrator/path_state}.h.
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation (Apache-2.0)
+
+namespace trace
+
+struct LocalHits {
+    object: u32
+    skip: u32 = NONE
+    any: bool = false
+    closest: bool = false
+    far: f32 = 0.0
+    hits: [Hit; 4] = [Hit {}; 4]
+    count: u32 = 0
+    random: Lcg = Lcg {}
+}
+
+impl Query for LocalHits {
+    fn edge_epsilon(q: Self) -> f32 { FLT_EPSILON }
+    fn far(q: Self) -> f32 { q.far }
+    fn offer(mut q: Self, _k: Kernel, h: Hit) -> bool {
+        if h.object != q.object || h.prim == q.skip || h.kind & PRIM_TRIANGLE == 0 { return false }
+        if q.any { return true }
+        if q.closest {
+            q.hits[0] = h
+            q.far = h.t
+            q.count = 1
+            return false
+        }
+        for i in 0..std.num.min(q.count, 4).to_u64() { if q.hits[i].t == h.t { return false } }
+        q.count += 1
+        let slot = q.count - 1
+        if slot >= 4 {
+            let _ = q.random.next()
+            slot = q.random.state % q.count
+        }
+        if slot < 4 { q.hits[slot.to_u64()] = h }
+        false
+    }
+}
+
+pub fn Kernel.raycast(k: Kernel, s: Shading, origin: math.Vec3, direction: math.Vec3, distance: f32, local: bool) -> Option<Hit> {
+    if distance <= 0.0 || s.object == NONE || is_zero3(direction) { return .None }
+    let ray = Ray { p: origin, d: direction, time: s.time, tmax: distance }
+    if is_zero3(origin.sub(s.p)) { ray.self_object = s.object; ray.self_prim = s.prim }
+    let st = Stack.new()
+    if local {
+        let q = LocalHits { object: s.object, skip: ray.self_prim, closest: true }
+        let _ = q.trace(k, ray, mut st)
+        if q.count == 0 { return .None }
+        return .Some(q.hits[0])
+    }
+    let hit = k.nearest(ray, VISIBLE_ALL, mut st)
+    if hit.object == NONE { .None } else { .Some(hit) }
+}
+
+fn LocalHits.trace(mut q: LocalHits, k: Kernel, ray: Ray, mut st: Stack) -> bool {
+    q.far = ray.tmax
+    q.count = 0
+    query_ray(k, ray, mut q, mut st)
+}
+
+priv fn branched(k: Kernel, r: Rng, i: u32, count: u32, dimension: u32) -> math.Vec2 {
+    k.sampler.d2(r.pixel, r.sample.wrapping_mul(count).wrapping_add(i), r.offset + dimension)
+}
+
+pub fn Kernel.ambient_occlusion(k: Kernel, s: Shading, path: PathInfo, normal: math.Vec3, distance: f32, samples: u32, inside: bool, local: bool) -> f32 {
+    if distance <= 0.0 || samples == 0 || s.object == NONE || k.bvh.root == NONE { return 1.0 }
+    let n = safe_normalize(if inside { normal.neg() } else { normal })
+    let st = Stack.new()
+    let unoccluded = 0u32
+    let q = LocalHits { object: s.object, skip: s.prim, any: true }
+    for i in 0u32..samples {
+        let d = sample_cos_hemisphere(n, branched(k, path.rng, i, samples, 4)).d
+        let ray = Ray { p: s.p, d, tmax: distance, time: s.time, self_prim: s.prim, self_object: s.object }
+        let hit = if local { q.trace(k, ray, mut st) } else { k.nearest(ray, VISIBLE_SHADOW_OPAQUE, mut st).object != NONE }
+        if !hit { unoccluded += 1 }
+    }
+    unoccluded.to_f32() / samples.to_f32()
+}
+
+priv fn bevel_radius(xi: f32) -> f32 {
+    let x = 0.25f32
+    for _ in 0..10 {
+        let x2 = x * x
+        let x3 = x2 * x
+        let nx = 1.0 - x
+        let f = 10.0 * x2 - 20.0 * x3 + 15.0 * x2 * x2 - 4.0 * x2 * x3 - xi
+        let slope = 20.0 * (x * nx) * (nx * nx)
+        if f.abs() < 0.000001 || slope == 0.0 { break }
+        x = saturate(x - f / slope)
+    }
+    x
+}
+
+priv fn bevel_pdf(radius: f32, distance: f32) -> f32 {
+    if distance >= radius { return 0.0 }
+    let f = radius - distance
+    let r2 = radius * radius
+    (10.0 * (f * f * f)) / (r2 * r2 * radius * PI)
+}
+
+pub fn Kernel.bevel(k: Kernel, s: Shading, path: PathInfo, radius: f32, samples: u32) -> math.Vec3 {
+    if radius <= 0.0 || samples == 0 || s.object == NONE || k.bvh.root == NONE || path.min_pdf < 8.0 { return s.n }
+    let q = LocalHits { object: s.object, random: Lcg.new(path.rng, 0x64c6a40e) }
+    let st = Stack.new()
+    let sum = ZERO3
+    let frame = orthonormals(s.ng)
+    let other = Shading {}
+    for sample in 0u32..samples {
+        let r = branched(k, path.rng, sample, samples, 5)
+        let (n, t, b, pick, angle) = if r.x < 0.5 {
+            (s.ng, frame.t, frame.b, v3(0.5, 0.25, 0.25), r.x * 2.0)
+        } else if r.x < 0.75 {
+            (frame.t, s.ng, frame.b, v3(0.25, 0.5, 0.25), (r.x - 0.5) * 4.0)
+        } else {
+            (frame.b, frame.t, s.ng, v3(0.25, 0.25, 0.5), (r.x - 0.75) * 4.0)
+        }
+        let phi = TWO_PI * angle
+        let disk = radius * bevel_radius(r.y)
+        let height = safe_sqrt(radius * radius - disk * disk)
+        let offset = t.scale(disk * phi.cos()).add(b.scale(disk * phi.sin()))
+        let ray = Ray { p: s.p.add(n.scale(height)).add(offset), d: n.neg(), time: s.time, tmax: 2.0 * height }
+        let _ = q.trace(k, ray, mut st)
+        let den = bevel_pdf(radius, disk)
+        if den == 0.0 { continue }
+        for i in 0..std.num.min(q.count, 4).to_u64() {
+            other.from_hit(k, ray, q.hits[i])
+            let normal = if other.flag & SR_BACKFACING != 0 { other.n.neg() } else { other.n }
+            let pdf = pick.mul(abs3(v3(n.dot(other.ng), t.dot(other.ng), b.dot(other.ng))))
+            let w = safe_div(pdf.x, pdf.dot(pdf))
+            if q.count > 4 { w *= q.count.to_f32() * 0.25 }
+            w *= bevel_pdf(radius, len3(other.p.sub(s.p))) / den
+            sum = sum.add(normal.scale(w))
+        }
+    }
+    if is_zero3(sum) { return s.n }
+    let result = safe_normalize(sum)
+    if s.flag & SR_BACKFACING != 0 { result.neg() } else { result }
+}

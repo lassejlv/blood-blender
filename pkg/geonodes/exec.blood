@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/nodes/NOD_geometry_exec.hh and the bookkeeping of
+// intern/geometry_nodes_lazy_function.cc.
+
+namespace geonodes
+
+/// Something a node wants to tell whoever looks at it.
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum WarningKind { @std.Default(default) Error, Warning, Info }
+
+@derive(Eq, Show)
+pub struct Warning { tree: core.Ptr, node: str, kind: WarningKind, text: str }
+
+/// What the nodes can ask about the moment they run in.
+@derive(Copy)
+pub struct Moment {
+    /// The object that has the modifier.
+    object: core.Ptr = core.Ptr.NONE,
+    frame: f32 = 1.0,
+    fps: f32 = 24.0,
+    is_viewport: bool = true,
+    /// Set when the tree runs as a tool and not as a modifier.
+    tool: Option<Tool> = .None,
+}
+
+/// What a node tool knows of the place it was started from: `GeoNodesOperatorData`.
+@derive(Copy)
+pub struct Tool {
+    mode: core.ObjectMode = .Object,
+    cursor: math.Vec3 = math.Vec3.ZERO,
+    cursor_rotation: math.Quat = math.Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 },
+    /// Pixels from the lower left corner of the region.
+    mouse: [i32; 2] = [0, 0],
+    region_size: [i32; 2] = [0, 0],
+    projection: math.Mat4 = math.Mat4.IDENTITY,
+    view: math.Mat4 = math.Mat4.IDENTITY,
+    is_perspective: bool = false,
+    /// The active vertex, edge, face and layer of what is edited, -1 for none.
+    active: [i32; 4] = [-1, -1, -1, -1],
+}
+
+/// Everything an evaluation knows, apart from the document. Nodes go through `Exec`.
+pub struct State {
+    moment: Moment = Moment {},
+    fields: Vec<FieldNode> = [],
+    field_ids: Map<str, u32> = Map.new(),
+    /// Geometry that fields are being evaluated on.
+    held: Vec<core.GeometrySet> = [],
+    /// What fields sample that were made from another geometry, see `keep_values`.
+    tables: Vec<core.Column> = [],
+    sources: Vec<core.GeometrySet> = [],
+    /// The bundles that geometries carry, by their number less one.
+    bundles: Vec<Bundle> = [],
+    closures: Vec<Closure> = [],
+    plans: Vec<Plan> = [],
+    frames: Vec<Frame> = [],
+    calls: Vec<Call> = [],
+    contexts: Vec<Context> = [],
+    /// What the simulation zones left behind in the frame before, and what they leave for the next.
+    before: Vec<ZoneState> = [],
+    after: Vec<ZoneState> = [],
+    /// What `GeoNode.field` answered last.
+    result: core.Column = no_values(),
+    warnings: Vec<Warning> = [],
+    names: u64 = 0,
+}
+
+impl std.Default for State { fn default() -> Self { State {} } }
+
+/// A node at work.
+struct Call { frame: u32, node: u32, inputs: Vec<(str, SocketValue)> = [], outputs: Vec<(str, SocketValue)> = [] }
+
+/// What a node is given: its inputs and outputs, and the means to evaluate fields.
+pub struct Exec { types: view core.Types, doc: view core.Doc, graph: view core.Depsgraph, s: State }
+
+pub fn Exec.new(types: core.Types, doc: core.Doc, graph: core.Depsgraph, moment: Moment) -> Exec { Exec { types, doc, graph, s: State { moment } } }
+
+priv fn oops(why: str) -> core.NodeError { core.NodeError { why: why.clone() } }
+
+/// Shows a message on the node.
+pub fn Exec.warn(mut e: Exec, kind: WarningKind, text: str) {
+    let (tree, node) = e.current_node()
+    e.s.warnings.push(Warning { tree, node, kind, text: text.clone() })
+}
+
+priv fn Exec.current_node(e: Exec) -> (core.Ptr, str) {
+    if e.s.calls.is_empty() { return (core.Ptr.NONE, "") }
+    let c = e.s.calls.len() - 1
+    let (f, n) = (e.s.calls[c].frame.to_u64(), e.s.calls[c].node.to_u64())
+    let tree = e.s.frames[f].tree
+    (tree, e.doc.main.node_trees.at(tree).nodes[n].name.clone())
+}
+
+/// Takes an input. A second time it gives nothing.
+pub fn Exec.input(mut e: Exec, id: str) -> SocketValue fails { core.NodeError } {
+    let c = e.s.calls.len() - 1
+    for i in 0..e.s.calls[c].inputs.len() {
+        if e.s.calls[c].inputs[i].0 == id { return std.mem.take(mut e.s.calls[c].inputs[i].1) }
+    }
+    let (f, n) = (e.s.calls[c].frame, e.s.calls[c].node)
+    e.pull_input(f, n, id)?
+}
+
+/// Everything that is linked to an input with room for many links.
+pub fn Exec.inputs(mut e: Exec, id: str) -> Vec<SocketValue> fails { core.NodeError } {
+    let c = e.s.calls.len() - 1
+    if e.links(id) == 0 { return [] }
+    // A single one was fetched before the node ran.
+    for i in 0..e.s.calls[c].inputs.len() {
+        if e.s.calls[c].inputs[i].0 == id { return [std.mem.take(mut e.s.calls[c].inputs[i].1)] }
+    }
+    let (f, n) = (e.s.calls[c].frame, e.s.calls[c].node)
+    e.pull_inputs(f, n, id)?
+}
+
+/// How many links go into an input.
+pub fn Exec.links(e: Exec, id: str) -> u64 {
+    let c = e.s.calls.len() - 1
+    let (f, n) = (e.s.calls[c].frame.to_u64(), e.s.calls[c].node.to_u64())
+    let .Some(k) = e.doc.main.node_trees.at(e.s.frames[f].tree).nodes[n].inputs.find_index({ s => s.identifier == id && s.enabled }) else { return 0 }
+    e.s.plans[e.s.frames[f].plan.to_u64()].from[n][k].len()
+}
+
+pub fn Exec.geometry(mut e: Exec, id: str) -> core.GeometrySet fails { core.NodeError } {
+    match move e.input(id)? { .Geometry(g) => g, _ => core.GeometrySet {} }
+}
+
+/// An input as a field, whatever it is. One value for everything is a field too.
+pub fn Exec.field(mut e: Exec, id: str) -> Field fails { core.NodeError } {
+    let v = e.input(id)?
+    e.as_field(move v)?
+}
+
+pub fn Exec.as_field(mut e: Exec, move v: SocketValue) -> Field fails { core.NodeError } {
+    match move v {
+        .Field(f) => f,
+        .One(c) => e.constant(move c),
+        .None => e.constant(core.Column.one(0.0f32)),
+        _ => fail core.NodeError { why: "expected a value or a field" },
+    }
+}
+
+/// An input that is the same for the whole geometry. A field that varies has no such value: then
+/// this is the default of its type, as in Blender.
+pub fn Exec.value<T: core.AttrType + std.Clone>(mut e: Exec, id: str) -> T fails { core.NodeError } {
+    let v = e.input(id)?
+    let c = e.single(move v)?
+    one_of(c)
+}
+
+priv fn one_of<T: core.AttrType + std.Clone>(c: core.Column) -> T from {} {
+    let v: Vec<T> = core.AttrType.attr_unwrap(c.data.clone())
+    v.try_pop() ?? core.AttrType.attr_zero()
+}
+
+/// The one value of a socket that is not a geometry or the like.
+pub fn Exec.single(mut e: Exec, move v: SocketValue) -> core.Column fails { core.NodeError } {
+    match move v {
+        .One(c) => c,
+        .Field(f) => {
+            if e.varies(f) { return if f.type == .Float4x4 { core.Column { data: f.type.blanks(1), single: true } } else { f.type.zero() } }
+            let r = e.evaluate(Context {}, [f])?
+            r.try_pop() ?? f.type.zero()
+        },
+        _ => core.Column.one(0.0f32),
+    }
+}
+
+pub fn Exec.text(mut e: Exec, id: str) -> str fails { core.NodeError } { e.value<str>(id)? }
+/// The identifier of the item a menu input has.
+pub fn Exec.menu(mut e: Exec, id: str) -> str fails { core.NodeError } { e.value<str>(id)? }
+
+pub fn Exec.set(mut e: Exec, id: str, move v: SocketValue) {
+    let c = e.s.calls.len() - 1
+    e.s.calls[c].outputs.push((id.clone(), move v))
+}
+pub fn Exec.set_geometry(mut e: Exec, id: str, move g: core.GeometrySet) { e.set(id, .Geometry(move g)) }
+pub fn Exec.set_field(mut e: Exec, id: str, f: Field) { e.set(id, .Field(f)) }
+pub fn Exec.set_one<T: core.AttrType>(mut e: Exec, id: str, move x: T) { e.set(id, .One(core.Column.one(move x))) }
+
+/// Whether anything uses this output. What nobody looks at need not be made.
+pub fn Exec.wants(e: Exec, id: str) -> bool {
+    let c = e.s.calls.len() - 1
+    let (f, n) = (e.s.calls[c].frame.to_u64(), e.s.calls[c].node.to_u64())
+    let node = e.doc.main.node_trees.at(e.s.frames[f].tree).nodes[n]
+    let plan = e.s.frames[f].plan.to_u64()
+    for i in 0..node.outputs.len() { if node.outputs[i].identifier == id { return e.s.plans[plan].uses[n][i] > 0 } }
+    false
+}
+
+/// A name for an attribute that only this node tree knows. It goes away with the evaluation.
+pub fn Exec.new_attribute(mut e: Exec) -> str { e.s.names += 1; ".a_${e.s.names}" }
+
+/// Lends a geometry to fields: they are evaluated on the number this gives. Take it back with
+/// `release`, in reverse order.
+pub fn Exec.hold(mut e: Exec, move g: core.GeometrySet) -> u32 { e.s.held.push(move g); e.s.held.len().to_u32() - 1 }
+pub fn Exec.release(mut e: Exec, held: u32) -> core.GeometrySet {
+    assert held.to_u64() + 1 == e.s.held.len()
+    e.s.held.try_pop() ?? core.GeometrySet {}
+}
+pub fn Exec.held(e: Exec, held: u32) -> view core.GeometrySet { e.s.held[held.to_u64()] }
+/// For changes in between: take it out, and put it back before the next field.
+pub fn Exec.take_held(mut e: Exec, held: u32) -> core.GeometrySet { std.mem.take(mut e.s.held[held.to_u64()]) }
+pub fn Exec.put_held(mut e: Exec, held: u32, move g: core.GeometrySet) { e.s.held[held.to_u64()] = g }
+
+/// Keeps values for a field that looks things up in them. The number goes into the field as an
+/// argument.
+pub fn Exec.keep_values(mut e: Exec, move c: core.Column) -> i32 { e.s.tables.push(move c); e.s.tables.len().to_i32() - 1 }
+pub fn Exec.kept_values(e: Exec, i: i32) -> view core.Column { e.s.tables[i.to_u64()] }
+/// The same for a whole geometry.
+pub fn Exec.keep_geometry(mut e: Exec, move g: core.GeometrySet) -> i32 { e.s.sources.push(move g); e.s.sources.len().to_i32() - 1 }
+pub fn Exec.kept_geometry(e: Exec, i: i32) -> view core.GeometrySet { e.s.sources[i.to_u64()] }
+
+/// A geometry set with all the geometry its instances show, each once: what a node changes that
+/// works on real geometry wherever it is.
+///
+///     let o = e.open(move g)
+///     for h in o.sets { .. e.held(h) .. }
+///     let g = e.close(move o)
+pub struct Opened { sets: Vec<u32>, priv ways: Vec<Way>, priv kept: Vec<Option<core.Instances>> }
+/// Where an opened set came from: reference `reference` of the instances in set `parent`.
+@derive(Copy)
+struct Way { parent: u32, reference: u32 }
+
+pub fn Exec.open(mut e: Exec, move g: core.GeometrySet) -> Opened {
+    let o = Opened { sets: [], ways: [], kept: [] }
+    e.open_inside(mut o, move g, Way { parent: 0xffff_ffff, reference: 0 })
+    o
+}
+
+priv fn Exec.open_inside(mut e: Exec, mut o: Opened, move g: core.GeometrySet, way: Way) {
+    let g = move g
+    let instances = std.mem.take(mut g.instances)
+    let own = o.sets.len()
+    o.sets.push(e.hold(move g))
+    o.ways.push(way)
+    o.kept.push(.None)
+    let .Some(x) = move instances else { return }
+    let x = move x
+    for i in 0..x.references.len() {
+        let r = std.mem.take(mut x.references[i])
+        match move r {
+            .Geometry(inner) => e.open_inside(mut o, move inner, Way { parent: own.to_u32(), reference: i.to_u32() }),
+            other => { x.references[i] = other },
+        }
+    }
+    o.kept[own] = .Some(x)
+}
+
+/// Puts everything back where `open` found it. Instances that were made in the meantime are added to
+/// the ones that were there.
+pub fn Exec.close(mut e: Exec, move o: Opened) -> core.GeometrySet {
+    let o = move o
+    let i = o.sets.len()
+    while i > 0 {
+        i -= 1
+        let g = e.release(o.sets[i])
+        let made = std.mem.take(mut g.instances)
+        let had = std.mem.take(mut o.kept[i])
+        g.instances = join_two(move had, move made)
+        let way = o.ways[i]
+        if way.parent == 0xffff_ffff { return g }
+        let .Some(x) = std.mem.take(mut o.kept[way.parent.to_u64()]) else { continue }
+        let x = move x
+        x.references[way.reference.to_u64()] = .Geometry(g)
+        o.kept[way.parent.to_u64()] = .Some(x)
+    }
+    core.GeometrySet {}
+}
+
+priv fn join_two(move a: Option<core.Instances>, move b: Option<core.Instances>) -> Option<core.Instances> {
+    let .Some(x) = move a else { return b }
+    let .Some(y) = move b else { return .Some(x) }
+    .Some(join_instances([x, y], false))
+}

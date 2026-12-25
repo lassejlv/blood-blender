@@ -1,0 +1,574 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Writes the mesh and the cases of the parity checks: python3 make.py
+
+painted.json has two UV maps and two color attributes, layers.json attributes of every type that has
+numbers. The other meshes are those of ../mesh_select/fixtures and tools/parity/fixtures. The cases are random but
+the same on every run.
+"""
+import json
+import math
+import os
+import random
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SHARED = os.path.join(HERE, "../../../tools/parity/fixtures")
+FLAGS = ["uv_seam", "sharp_edge", "sharp_face", "freestyle_edge", "freestyle_face"]
+ALL = FLAGS + ["material_index", "crease_vert", "crease_edge", "bevel_weight_edge", "UVMap"]
+
+
+def path(mesh):
+    return os.path.join(SHARED, mesh[8:] + ".json") if mesh.startswith("fixture:") else os.path.join(HERE, "..", mesh)
+
+
+def shape(mesh):
+    with open(path(mesh), encoding="utf-8") as f:
+        m = json.load(f)
+    return {"verts": len(m["positions"]) // 3, "edges": len(m["edges"]) // 2, "faces": len(m["face_offsets"]) - 1}
+
+
+def some(rng, count, most=8):
+    """A few elements, or about a third of all."""
+    if not count:
+        return []
+    n = rng.randint(1, min(most, count)) if rng.random() < 0.6 else max(1, count // 3)
+    return sorted(rng.sample(range(count), n))
+
+
+V, E, F = ("verts",), ("edges",), ("faces",)
+MODES = [V, E, F, ("verts", "edges"), ("edges", "faces"), ("verts", "edges", "faces")]
+PATCH, WALLS, MARKS, CELLS, RODS = ("./../mesh_select/fixtures/%s.json" % n for n in ("patch", "walls", "marks", "cells", "rods"))
+MIXED = [PATCH, MARKS, WALLS, CELLS, "fixture:suzanne", "fixture:cylinder", "fixture:torus"]
+
+
+def make(name, seed, count, meshes, modes, props, attributes=ALL, hide=0.3):
+    rng = random.Random(seed)
+    with open(os.path.join(HERE, name + ".jsonl"), "w", encoding="utf-8", newline="\n") as f:
+        for _ in range(count):
+            mesh, keys = rng.choice(meshes), rng.choice(modes)
+            size = shape(mesh)
+            if not size[keys[0]]:
+                mesh, size = PATCH, shape(PATCH)
+            case = {"mesh": mesh, "select": {k: some(rng, size[k]) if k == keys[0] else [] for k in keys}, "attributes": attributes}
+            if rng.random() < hide:
+                case["hide"] = {"faces": some(rng, size["faces"])}
+            case["props"] = props(rng, case, size)
+            # What is hidden is never selected.
+            if "hide" in case:
+                case["hide"]["faces"] = [i for i in case["hide"]["faces"] if i not in case["select"].get("faces", ())]
+            json.dump(case, f, separators=(",", ":"))
+            f.write("\n")
+
+
+def nothing(*_):
+    return {}
+
+
+def clear(rng, *_):
+    return {"clear": rng.random() < 0.5}
+
+
+def erase(rng, case, size):
+    """What there is to delete depends on the select mode."""
+    key = next(iter(case["select"]))
+    case["select"][key] = some(rng, size[key], 20)
+    return {"type": rng.choice({"verts": ("VERT",), "edges": ("VERT", "EDGE", "EDGE_FACE"), "faces": ("VERT", "EDGE", "FACE", "EDGE_FACE", "ONLY_FACE")}[key])}
+
+
+def loose(rng, case, size):
+    key = next(iter(case["select"]))
+    if rng.random() < 0.7:
+        case["select"][key] = list(range(size[key]))
+    if rng.random() < 0.3:
+        case["others"] = [{"mesh": "fixture:loose_parts", "select": {k: [0] if k == key else [] for k in case["select"]}, "attributes": ALL}]
+    return {k: rng.random() < 0.6 for k in ("use_verts", "use_edges", "use_faces")}
+
+
+def run(rng, size, mesh):
+    """A few rows of edges next to each other, as someone would select them."""
+    with open(path(mesh), encoding="utf-8") as f:
+        edges = json.load(f)["edges"]
+    pairs = [edges[i:i + 2] for i in range(0, len(edges), 2)]
+    on = set()
+    for _ in range(rng.randint(1, 3)):
+        at = rng.randrange(len(pairs))
+        for _ in range(rng.randint(1, 8)):
+            on.add(at)
+            near = [i for i, p in enumerate(pairs) if i not in on and set(p) & set(pairs[at])]
+            if not near:
+                break
+            at = rng.choice(near)
+    return sorted(on)
+
+
+def melt(rng, case, size):
+    key = next(iter(case["select"]))
+    if key == "edges" and rng.random() < 0.6:
+        case["select"][key] = run(rng, size, case["mesh"])
+        case.pop("hide", None)
+    out = {"use_face_split": rng.random() < 0.4}
+    if key == "verts":
+        out["use_boundary_tear"] = rng.random() < 0.4
+    if key == "edges":
+        out.update(use_verts=rng.random() < 0.7, use_preserve_quads=rng.random() < 0.5)
+        if rng.random() < 0.6:
+            out["angle_threshold"] = round(rng.uniform(0, 3.14), 4)
+    return out if key != "faces" else {"use_verts": rng.random() < 0.5}
+
+
+def melt_mode(rng, case, size):
+    out = melt(rng, case, size)
+    if rng.random() < 0.5:
+        out.pop("use_verts", None)
+    return out
+
+
+def melt_loop(rng, case, size):
+    return {"use_face_split": melt(rng, case, size)["use_face_split"]}
+
+
+def close(rng, size, mesh):
+    """Vertices near one of them, some of which merge."""
+    with open(path(mesh), encoding="utf-8") as f:
+        m = json.load(f)["positions"]
+    at = [m[i:i + 3] for i in range(0, len(m), 3)]
+    a = at[rng.randrange(len(at))]
+    order = sorted(range(len(at)), key=lambda i: sum((x - y) ** 2 for x, y in zip(at[i], a)))
+    return sorted(order[:rng.randint(2, 30)])
+
+
+def join(rng, case, size):
+    key = next(iter(case["select"]))
+    if key == "verts":
+        case["select"][key] = close(rng, size, case["mesh"])[:rng.choice((3, 30))]
+        kinds = ["CENTER", "CURSOR", "COLLAPSE", "COLLAPSE", "FIRST", "LAST"]
+    else:
+        kinds = ["CENTER", "COLLAPSE", "COLLAPSE"]
+        if key == "edges" and rng.random() < 0.6:
+            case["select"][key] = run(rng, size, case["mesh"])
+            case.pop("hide", None)
+    kind = rng.choice(kinds)
+    if kind in ("FIRST", "LAST") or key == "verts" and rng.random() < 0.3:
+        on = case["select"][key]
+        case["history"] = [[key, i] for i in rng.sample(on, min(3, len(on)))]
+    if rng.random() < 0.3:
+        case["matrix"] = [1, 0, 0, 0.5, 0, 0, -2, 0.25, 0, 1, 0, 1, 0, 0, 0, 1]
+    return {"type": kind, "uvs": rng.random() < 0.5}
+
+
+def doubles(rng, case, size):
+    key = next(iter(case["select"]))
+    if rng.random() < 0.6:
+        case["select"][key] = close(rng, size, case["mesh"]) if key == "verts" else list(range(size[key]))
+        case.pop("hide", None)
+    return {"threshold": rng.choice((0.0001, 0.1, 0.3, 0.5, 0.9)), "use_centroid": rng.random() < 0.5, "use_unselected": rng.random() < 0.4}
+
+
+def fold(rng, case, size):
+    key = next(iter(case["select"]))
+    if key == "edges" and rng.random() < 0.6:
+        case["select"][key] = run(rng, size, case["mesh"])
+        case.pop("hide", None)
+    return {}
+
+
+def turn(rng, case, size):
+    if rng.random() < 0.4:
+        case["select"]["edges"] = [rng.randrange(size["edges"])]
+    elif rng.random() < 0.5:
+        case["select"]["edges"] = run(rng, size, case["mesh"])
+    return {"use_ccw": rng.random() < 0.5}
+
+
+def split(rng, case, size):
+    fold(rng, case, size)
+    return {"type": rng.choice(("EDGE", "VERT"))}
+
+
+def limited(rng, case, size):
+    key = next(iter(case["select"]))
+    if rng.random() < 0.6:
+        case["select"][key] = list(range(size[key]))
+        case.pop("hide", None)
+    return {"angle_limit": rng.choice((0.0873, 0.3, 0.7, 1.5)), "use_dissolve_boundaries": rng.random() < 0.3,
+            "delimit": [n for n in ("NORMAL", "MATERIAL", "SEAM", "SHARP", "UV") if rng.random() < 0.3]}
+
+
+def thin(rng, case, size):
+    key = next(iter(case["select"]))
+    if rng.random() < 0.7:
+        case["select"][key] = list(range(size[key]))
+        case.pop("hide", None)
+    return {"threshold": rng.choice((0.0001, 0.05, 0.15, 0.3))}
+
+
+PAINTED = "./fixtures/painted.json"
+
+
+def painted(rng):
+    with open(path(MARKS), encoding="utf-8") as f:
+        m = json.load(f)
+    n = m["face_offsets"][-1]
+    numbers = lambda size: [round(rng.random(), 4) for _ in range(n * size)]
+    m["attributes"]["Second"] = {"domain": "corner", "size": 2, "type": "FLOAT2", "data": numbers(2)}
+    for name in ("Paint", "Light"):
+        m["attributes"][name] = {"domain": "corner", "size": 4, "type": "FLOAT_COLOR", "data": numbers(4)}
+    with open(path(PAINTED), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(m, f, separators=(",", ":"))
+        f.write("\n")
+
+
+def shuffled(rng, case, size):
+    case["active_uv"], case["active_color"] = rng.choice(("UVMap", "Second")), rng.choice(("Paint", "Light"))
+    return {}
+
+
+def shuffled_ccw(rng, case, size):
+    shuffled(rng, case, size)
+    return {"use_ccw": rng.random() < 0.5}
+
+
+def smooth(rng, *_):
+    return {"factor": rng.choice((0.5, 1.0, -0.3)), "repeat": rng.randint(1, 5), **{k: rng.random() < 0.8 for k in ("xaxis", "yaxis", "zaxis")}}
+
+
+def flatten(rng, case, size):
+    if "faces" in case["select"]:
+        case["select"] = {k: some(rng, size["faces"]) if k == "faces" else [] for k in case["select"]}
+        case.pop("hide", None)
+    return {"factor": rng.choice((1.0, 0.5)), "repeat": rng.randint(1, 20)}
+
+
+def link(rng, case, size):
+    key = "verts"
+    case["may_cancel"] = True
+    if rng.random() < 0.7:
+        near = close(rng, size, case["mesh"])
+        case["select"][key] = sorted(rng.sample(near, 2)) if rng.random() < 0.6 else near
+        if rng.random() < 0.5:
+            case.pop("hide", None)
+    elif rng.random() < 0.5:
+        case["select"][key] = sorted(rng.sample(range(size[key]), 2))
+    return {}
+
+
+LAYERS = "./fixtures/layers.json"
+SIZES = {"FLOAT": 1, "INT": 1, "BOOLEAN": 1, "INT8": 1, "FLOAT_VECTOR": 3, "QUATERNION": 4, "FLOAT4X4": 16, "INT16_2D": 2, "INT32_2D": 2, "FLOAT4": 4, "FLOAT_COLOR": 4,
+         "BYTE_COLOR": 4, "FLOAT2": 2}
+KINDS_OF = {
+    "a_float": ("FLOAT", "point"), "a_int": ("INT", "face"), "a_bool": ("BOOLEAN", "edge"), "a_vector": ("FLOAT_VECTOR", "point"), "a_quat": ("QUATERNION", "point"),
+    "a_matrix": ("FLOAT4X4", "face"), "a_int8": ("INT8", "edge"), "a_short2": ("INT16_2D", "corner"), "a_int2": ("INT32_2D", "corner"), "a_float4": ("FLOAT4", "edge"),
+    "c_point": ("FLOAT_COLOR", "point"), "c_corner": ("BYTE_COLOR", "corner"), "c_byte": ("BYTE_COLOR", "point"), "c_float": ("FLOAT_COLOR", "corner"),
+    "uv_one": ("FLOAT2", "corner"), "uv_two": ("FLOAT2", "corner"), ".sculpt_mask": ("FLOAT", "point"), ".sculpt_face_set": ("INT", "face"),
+    "skin_modifier_radius": ("FLOAT2", "point"), "skin_modifier_root": ("BOOLEAN", "point"), "custom_normal": ("INT16_2D", "corner")}
+PLAIN = [n for n in KINDS_OF if n[:2] in ("a_", "c_", "uv")]
+COLORS, UVS = [n for n in PLAIN if n[0] == "c"], [n for n in PLAIN if n[0] == "u"]
+
+
+def layers_file(rng):
+    with open(path(PATCH), encoding="utf-8") as f:
+        m = json.load(f)
+    count = {"point": len(m["positions"]) // 3, "edge": len(m["edges"]) // 2, "face": len(m["face_offsets"]) - 1, "corner": m["face_offsets"][-1]}
+    one = {"INT": lambda: rng.randint(-300, 300), "BOOLEAN": lambda: rng.randint(0, 1), "INT8": lambda: rng.randint(-128, 127), "INT16_2D": lambda: rng.randint(-3000, 3000),
+           "INT32_2D": lambda: rng.randint(-300, 300), "BYTE_COLOR": lambda: rng.randint(0, 255), "FLOAT_COLOR": lambda: round(rng.random(), 4)}
+
+    def quat():
+        q = [rng.gauss(0, 1) for _ in range(4)]
+        n = math.sqrt(sum(x * x for x in q))
+        return [round(x / n, 6) for x in q]
+
+    m["attributes"] = {}
+    for name, (kind, domain) in KINDS_OF.items():
+        n = count[domain]
+        make_one = one.get(kind, lambda: round(rng.uniform(-3, 3), 4))
+        data = [x for _ in range(n) for x in quat()] if kind == "QUATERNION" else [make_one() for _ in range(n * SIZES[kind])]
+        m["attributes"][name] = {"domain": domain, "size": SIZES[kind], "type": kind, "data": data}
+    with open(path(LAYERS), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(m, f, separators=(",", ":"))
+        f.write("\n")
+
+
+def with_layers(name, seed, count, props, edit=0.5, need=(), mode="w"):
+    """Cases with a few attributes in any order. need: groups of names of which one has to be there."""
+    rng = random.Random(seed)
+    size = shape(PATCH)
+    with open(os.path.join(HERE, name + ".jsonl"), mode, encoding="utf-8", newline="\n") as f:
+        for _ in range(count):
+            have = set(rng.sample(PLAIN, rng.randint(1, 7)))
+            for names in need:
+                have.add(rng.choice(names))
+            have = sorted(have)
+            rng.shuffle(have)
+            case = {"mesh": LAYERS, "layers": have, "edit": rng.random() < edit}
+            keys = rng.choice(MODES)
+            case["select"] = {k: some(rng, size[k]) if k == keys[0] else [] for k in keys}
+            case["active"] = rng.choice(have)
+            colors, uvs = [n for n in have if n in COLORS], [n for n in have if n in UVS]
+            if colors:
+                case["active_color"], case["render_color"] = rng.choice(colors), rng.choice(colors)
+            if uvs:
+                case["active_uv"], case["render_uv"] = rng.choice(uvs), rng.choice(uvs)
+            case["props"] = props(rng, case)
+            json.dump(case, f, separators=(",", ":"))
+            f.write("\n")
+
+
+TYPES = ["FLOAT", "INT", "BOOLEAN", "FLOAT_VECTOR", "FLOAT_COLOR", "QUATERNION", "FLOAT4X4", "INT8", "INT16_2D", "INT32_2D", "FLOAT2", "FLOAT4", "BYTE_COLOR"]
+DOMAINS = ["POINT", "EDGE", "FACE", "CORNER"]
+
+
+def new_layer(rng, case):
+    if rng.random() < 0.3:
+        case["groups"] = ["Mass", "Attribute"]
+    case["may_cancel"] = True
+    return {"name": rng.choice(("", "Mass", "Mass.007", "position", "sharp_face", "material_index", rng.choice(case["layers"]))), "domain": rng.choice(DOMAINS),
+            "data_type": rng.choice([*TYPES, "STRING", "FLOAT2", "FLOAT_COLOR"])}
+
+
+def elsewhere(rng, case):
+    """Domains of curves, instances and grease pencil, which a mesh refuses, and text, which nothing turns into."""
+    case["may_cancel"] = True
+    if rng.random() < 0.25:
+        return {"domain": "POINT", "data_type": "STRING"}
+    return {"domain": rng.choice(("CURVE", "INSTANCE", "LAYER")), "data_type": "FLOAT"}
+
+
+def turned(rng, case):
+    """Conversions through sines and arc tangents, on which C libraries differ in the last bit."""
+    name = rng.choice(("a_quat", "a_quat", "a_matrix", "a_vector", "a_float", "uv_one", "a_quat"))
+    if name not in case["layers"]:
+        case["layers"].append(name)
+    case["active"] = name
+    if name == "uv_one":
+        case["active_uv"] = case["render_uv"] = name
+    # Mixing whole matrices goes through more angles than the tolerance is for.
+    return {"domain": rng.choice(("FACE", "CORNER") if name == "a_matrix" else DOMAINS), "data_type": rng.choice(("FLOAT2", "FLOAT_VECTOR", "FLOAT4", "QUATERNION")) if name == "a_quat" else "QUATERNION"}
+
+
+def new_color(rng, case):
+    case["may_cancel"] = True
+    return {"name": rng.choice(("Color", "", "sharp_edge", rng.choice(case["layers"]))), "domain": rng.choice(("POINT", "CORNER")), "data_type": rng.choice(("FLOAT_COLOR", "BYTE_COLOR")),
+            "color": [round(rng.random(), 3) for _ in range(4)]}
+
+
+def converted(rng, case):
+    if rng.random() < 0.2:
+        case["groups"] = ["Attribute", "Mass"]
+        return {"mode": "VERTEX_GROUP"}
+    domain, kind = rng.choice(DOMAINS), rng.choice(TYPES)
+    # Those are in "turned", which has a tolerance.
+    if KINDS_OF[case["active"]][0] == "QUATERNION" and kind in ("FLOAT2", "FLOAT_VECTOR"):
+        kind = "FLOAT4"
+    if case["active"] == "a_quat" and domain in ("EDGE", "FACE"):
+        domain = "CORNER"
+    if kind == "QUATERNION" and KINDS_OF[case["active"]][0] in ("FLOAT4X4", "FLOAT_VECTOR", "FLOAT", "FLOAT2"):
+        kind = "FLOAT"
+    return {"domain": domain, "data_type": kind}
+
+
+def converted_color(rng, case):
+    return {"domain": rng.choice(("POINT", "CORNER")), "data_type": rng.choice(("FLOAT_COLOR", "BYTE_COLOR"))}
+
+
+def rendered(rng, case):
+    case["may_cancel"] = True
+    return {"name": rng.choice([*case["layers"], *COLORS, *[n for n in case["layers"] if n in COLORS]])}
+
+
+def filled(rng, case):
+    case["may_cancel"] = True
+    number = lambda: round(rng.uniform(-2, 2), 3)
+    case["props"] = {}
+    if rng.random() < 0.4:
+        keys = list(case["select"])
+        # Rotations are left to "turned".
+        case["others"] = [{"mesh": LAYERS, "layers": ["%s=%s" % (case["active"], rng.choice([n for n in PLAIN if n != "a_quat"]))], "select": {k: some(rng, 60) if k == keys[0] else [] for k in keys}}]
+    return {"value_float": number(), "value_float_vector_2d": [number(), number()], "value_float_vector_3d": [number() for _ in range(3)],
+            "value_float_vector_4d": [number() for _ in range(4)], "value_int": rng.randint(-100, 100), "value_int_vector_2d": [rng.randint(-100, 100) for _ in range(2)],
+            "value_color": [round(rng.random(), 3) for _ in range(4)], "value_bool": rng.random() < 0.5}
+
+
+def new_uv(rng, case):
+    if rng.random() < 0.4:
+        case["layers"] = [n for n in case["layers"] if n not in UVS] or ["a_float"]
+        case.pop("active_uv", None)
+        case.pop("render_uv", None)
+        case["active"] = rng.choice(case["layers"])
+    return {}
+
+
+def extra(names, share=1.0, alone=None):
+    """Adds layers that the operator is about. alone: the domain on which edit mode has nothing else,
+    because Blender frees the layer there without moving the ones after it, which then hold garbage."""
+    def props(rng, case):
+        if alone and case["edit"]:
+            case["layers"] = [n for n in case["layers"] if KINDS_OF[n][1] != alone] or ["a_short2"]
+            case["active"] = rng.choice(case["layers"])
+            for key, group in (("color", COLORS), ("uv", UVS)):
+                have = [n for n in case["layers"] if n in group]
+                for k in ("active_" + key, "render_" + key):
+                    case.pop(k, None)
+                    if have:
+                        case[k] = rng.choice(have)
+        for n in names:
+            if rng.random() < share:
+                case["layers"].insert(rng.randint(0, len(case["layers"])), n)
+        case["may_cancel"] = True
+        return {}
+    return props
+
+
+BENT, FREE, TURNED = ("./fixtures/%s.json" % n for n in ("bent", "free", "turned"))
+NORMALS = ["custom_normal", "sharp_edge", "sharp_face", "__mod_weightednormals_faceweight"]
+
+
+def normals_files(rng):
+    """bent.json is the mesh with marks and custom normals, free.json has them as vectors, and turned.json
+    is a torus with a hole and custom normals where some faces look the wrong way."""
+    def write(name, m):
+        with open(path(name), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(m, f, separators=(",", ":"))
+            f.write("\n")
+
+    def custom(m):
+        # Most are near the normal the corner has by itself.
+        data = [rng.randint(-32767, 32767) if rng.random() < 0.3 else rng.randint(0, 9000) for _ in range(2 * len(m["corner_verts"]))]
+        m["attributes"]["custom_normal"] = {"domain": "corner", "size": 2, "type": "INT16_2D", "data": data}
+
+    with open(path(MARKS), encoding="utf-8") as f:
+        m = json.load(f)
+    m["attributes"] = {k: v for k, v in m["attributes"].items() if k in ("sharp_edge", "sharp_face")}
+    custom(m)
+    write(BENT, m)
+    m["attributes"]["custom_normal"] = {"domain": "point", "size": 3, "type": "FLOAT_VECTOR", "data": [round(rng.uniform(-1, 1), 4) for _ in m["positions"]]}
+    write(FREE, m)
+    with open(path("fixture:torus"), encoding="utf-8") as f:
+        m = json.load(f)
+    m = {k: m[k] for k in ("positions", "edges", "face_offsets", "corner_verts", "corner_edges")}
+    m["attributes"] = {}
+    for a, b in zip(m["face_offsets"], m["face_offsets"][1:]):
+        if rng.random() < 0.3:
+            m["corner_verts"][a + 1:b] = m["corner_verts"][a + 1:b][::-1]
+            m["corner_edges"][a:b] = m["corner_edges"][a:b][::-1]
+    custom(m)
+    write(TURNED, m)
+
+
+def corner_of(rng, case):
+    """A vertex, and then a face it belongs to, which stand for one corner."""
+    with open(path(case["mesh"]), encoding="utf-8") as f:
+        m = json.load(f)
+    face = rng.randrange(len(m["face_offsets"]) - 1)
+    vert = rng.choice(m["corner_verts"][m["face_offsets"][face]:m["face_offsets"][face + 1]])
+    case.pop("hide", None)
+    case["select"] = {"verts": [vert], "faces": [face]}
+    case["history"] = [["verts", vert], ["faces", face]]
+
+
+def on_corners(props, share=0.2):
+    def inner(rng, case, size):
+        if rng.random() < share:
+            corner_of(rng, case)
+        return props(rng, case, size)
+    return inner
+
+
+def one_of(rng, case, size):
+    key = next(iter(case["select"]))
+    case["select"][key] = [rng.randrange(size[key])]
+
+
+def with_faces(props):
+    """In every mode the faces are what is selected."""
+    def inner(rng, case, size):
+        case["select"] = {k: some(rng, size[k], 30) if k == "faces" else [] for k in case["select"]}
+        return props(rng, case, size)
+    return inner
+
+
+def averaged(rng, *_):
+    return {"average_type": rng.choice(("CUSTOM_NORMAL", "FACE_AREA", "CORNER_ANGLE")), "weight": rng.choice((1, 20, 50, 70, 100)), "threshold": rng.choice((0.0, 0.01, 1.0, 5.0))}
+
+
+def vector(rng):
+    return [round(rng.uniform(-2, 2), 3) for _ in range(3)]
+
+
+def with_vector(rng, case, size):
+    mode = rng.choice(("COPY", "PASTE", "PASTE", "ADD", "MULTIPLY", "RESET"))
+    if mode == "COPY" and "history" not in case:
+        # More than one is an error.
+        case["select"] = {rng.choice(("verts", "faces")): []}
+        case.pop("hide", None)
+        one_of(rng, case, size)
+    case["normal_vector"] = vector(rng)
+    return {"mode": mode, "absolute": rng.random() < 0.5}
+
+
+def pointed(rng, *_):
+    out = {"mode": rng.choice(("COORDINATES", "MOUSE")), "target_location": vector(rng), "invert": rng.random() < 0.3, "align": rng.random() < 0.4, "spherize": rng.random() < 0.4}
+    return {**out, "spherize_strength": round(rng.random(), 3)}
+
+
+def strength(rng, *_):
+    return {"set": rng.random() < 0.6, "face_strength": rng.choice(("WEAK", "MEDIUM", "STRONG"))}
+
+
+if __name__ == "__main__":
+    painted(random.Random(19))
+    layers_file(random.Random(28))
+    make("clear", 1, 40, MIXED, MODES, clear, FLAGS)
+    make("sharp", 2, 50, MIXED, MODES, lambda rng, *_: {"clear": rng.random() < 0.5, "use_verts": rng.random() < 0.5}, FLAGS)
+    make("shade", 3, 40, [*MIXED, MARKS, MARKS, MARKS], MODES, nothing, FLAGS)
+    make("angle", 4, 50, MIXED, [E, ("edges", "faces"), F], lambda rng, *_: {"angle": round(rng.uniform(0.02, 1.6), 4), "extend": rng.random() < 0.5}, FLAGS)
+    make("erase", 5, 120, [*MIXED, RODS], [V, E, F], erase)
+    make("loose", 6, 60, [PATCH, MARKS, RODS, "fixture:loose_parts", "fixture:suzanne"], MODES, loose)
+    make("melt_verts", 7, 120, [*MIXED, RODS], [V], melt)
+    make("melt_edges", 8, 160, [*MIXED, "fixture:ico_sphere"], [E], melt)
+    make("melt_faces", 9, 80, MIXED, [F], melt)
+    make("melt_mode", 10, 80, MIXED, [V, E, F], melt_mode)
+    make("melt_loop", 11, 80, MIXED, [E], melt_loop)
+    make("collapse", 12, 80, [*MIXED, RODS], [V, E, F], fold)
+    make("join", 13, 160, [*MIXED, RODS], [V, V, E, F], join)
+    make("doubles", 14, 120, [*MIXED, RODS], [V, V, E, F], doubles)
+    make("turn", 15, 100, [PATCH, MARKS, "fixture:suzanne", "fixture:ico_sphere", "fixture:torus", "fixture:cylinder"], [E], turn)
+    make("split", 16, 100, [*MIXED, RODS], [V, E, F], split)
+    make("limited", 17, 140, [*MIXED, "fixture:grid", "fixture:ico_sphere"], [V, E, F, ("edges", "faces")], limited)
+    make("thin", 18, 80, [*MIXED, "fixture:three_fins"], [V, E, F], thin)
+    MAPS = ["UVMap", "Second", "Paint", "Light"]
+    make("shuffled", 20, 16, [PAINTED], [E, F, ("edges", "faces")], shuffled, MAPS)
+    make("shuffled_ccw", 21, 24, [PAINTED], [F, ("edges", "faces")], shuffled_ccw, MAPS)
+    make("turned", 22, 30, MIXED, [F, ("edges", "faces")], nothing)
+    make("smooth", 23, 60, [*MIXED, RODS], MODES, smooth)
+    make("planar", 24, 50, [*MIXED, "fixture:concave"], [F, ("edges", "faces")], flatten)
+    make("link", 25, 200, [*MIXED, "fixture:grid", "fixture:uv_sphere", "fixture:concave"], [V, ("verts", "edges")], link)
+    make("concave", 26, 40, [PATCH, MARKS, "fixture:concave", CELLS], [F, V], nothing)
+    make("bent", 27, 50, [*MIXED, "fixture:concave"], [F, ("edges", "faces")], lambda rng, *_: {"angle_limit": rng.choice((0.02, 0.0873, 0.3, 1.0))})
+    normals_files(random.Random(46))
+    WITH = [BENT, BENT, TURNED, PATCH, "fixture:cylinder"]
+    make("outward", 47, 80, [TURNED, TURNED, BENT, CELLS, MARKS, "fixture:suzanne"], [F, ("edges", "faces")], with_faces(lambda rng, *_: {"inside": rng.random() < 0.5}), NORMALS)
+    make("flip", 48, 80, WITH, [F, ("verts", "faces"), V], on_corners(lambda rng, case, _: {"only_clnors": "faces" not in case["select"] or rng.random() < 0.5}), NORMALS)
+    make("normals_merge", 49, 60, WITH, MODES, on_corners(nothing), NORMALS)
+    make("normals_average", 51, 120, WITH, MODES, averaged, NORMALS)
+    make("normals_vector", 52, 120, WITH, MODES, on_corners(with_vector), NORMALS)
+    make("normals_point", 53, 80, WITH, MODES, on_corners(pointed), NORMALS)
+    make("normals_faces", 54, 60, WITH, [F, ("edges", "faces")], with_faces(lambda rng, *_: {"keep_sharp": rng.random() < 0.5}), NORMALS)
+    make("normals_smooth", 55, 60, [*WITH, FREE], MODES, on_corners(lambda rng, *_: {"factor": round(rng.random(), 3)}), NORMALS)
+    make("strength", 56, 40, WITH, [F, ("edges", "faces")], with_faces(strength), NORMALS)
+    with_layers("layer_add", 29, 90, new_layer)
+    with_layers("layer_remove", 30, 80, nothing)
+    with_layers("layer_convert", 31, 160, converted, edit=0)
+    with_layers("layer_turn", 44, 40, turned, edit=0)
+    for name in "layer_add", "layer_convert":
+        with_layers(name, 45, 12, elsewhere, edit=0, mode="a")
+    with_layers("color_add", 32, 60, new_color)
+    with_layers("color_remove", 33, 60, nothing, need=[COLORS])
+    with_layers("color_copy", 34, 30, nothing, edit=0, need=[COLORS])
+    with_layers("color_convert", 35, 50, converted_color, edit=0, need=[COLORS])
+    with_layers("color_render", 36, 40, rendered, need=[COLORS])
+    with_layers("layer_set", 37, 120, filled, edit=1)
+    with_layers("uv_add", 38, 50, new_uv)
+    with_layers("uv_remove", 39, 40, nothing, need=[UVS])
+    with_layers("mask", 40, 30, extra([".sculpt_mask", ".sculpt_face_set"], 0.8, "point"))
+    with_layers("face_sets", 43, 30, extra([".sculpt_mask", ".sculpt_face_set"], 0.8, "face"))
+    with_layers("skin", 41, 30, extra(["skin_modifier_radius", "skin_modifier_root"], 0.5))
+    with_layers("normals", 42, 30, extra(["custom_normal"], 0.5))

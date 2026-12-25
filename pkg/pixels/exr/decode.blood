@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Reads an OpenEXR file from its bytes.
+// Ported from OpenEXR 3.4.10: src/lib/OpenEXRCore/{decoding.c,unpack.c,chunk.c}.
+// Copyright (c) Contributors to the OpenEXR Project. BSD-3-Clause.
+
+namespace pixels.exr
+
+@derive(Copy)
+pub struct DecodeOptions {
+    /// Leave samples at zero where a chunk is missing or damaged, instead of failing.
+    pub partial: bool = false
+    /// The most bytes of samples to make.
+    pub max_bytes: u64 = 1_099_511_627_776
+}
+
+/// The file in `b`. Every chunk must be there and in order.
+pub fn decode(b: [u8]) -> File needs { std.tasks.Tasks } fails { Error } { decode_with(b, DecodeOptions {})? }
+
+pub fn decode_with(b: [u8], options: DecodeOptions) -> File needs { std.tasks.Tasks } fails { Error } {
+    let (version, headers, at) = read_headers(b)?
+    let layouts: Vec<Layout> = []
+    let room = (b.len() - at) / 8
+    for h in headers {
+        let l = layout_of(h, room)?
+        room -= l.chunks
+        layouts.push(move l)
+    }
+    add_tables(mut layouts, false)
+    let chunks = find_chunks(b, at, version.multipart, layouts)?
+    if options.partial {
+        // Without its chunks nothing vouches for the size a header claims.
+        let total: f64 = 0.0
+        for l in layouts {
+            for v in l.levels { total += v.w.to_f64() * v.h.to_f64() * l.pixel.to_f64() }
+        }
+        if total > b.len().to_f64() * 2048.0 + 67108864.0 { fail .TooLarge }
+    }
+    let left = options.max_bytes
+    let parts: Vec<Part> = []
+    let i: u64 = 0
+    for h in move headers {
+        let levels = if layouts[i].deep {
+            decode_deep(b, i, layouts[i], chunks[i], options.partial, mut left)?
+        } else {
+            decode_flat(b, i, layouts[i], chunks[i], options.partial, mut left)?
+        }
+        parts.push(Part { header: move h, levels: move levels })
+        i += 1
+    }
+    File { parts: move parts }
+}
+
+priv fn check_missing(chunks: [ChunkRef], part: u64) fails { Error } {
+    let first: u64 = 0
+    let count: u64 = 0
+    for i in 0..chunks.len() {
+        if chunks[i].at == 0 {
+            if count == 0 { first = i }
+            count += 1
+        }
+    }
+    if count > 0 { fail .MissingChunks { part, chunk: first, count } }
+}
+
+priv fn indices(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+/// Chunks a task takes at a time.
+priv fn grain(n: u64) -> u64 { std.num.max(1, n / 128) }
+
+/// The unpacked bytes of a chunk. Empty when the file holds them as they are, or none at all.
+priv fn open_chunk(b: [u8], l: Layout, r: ChunkRef, i: u64) -> Option<Vec<u8>> {
+    if r.at == 0 { return .Some([]) }
+    let p = place_of(l, i)
+    let want = unpacked_size(l, p)
+    if r.size == want { return .Some([]) }
+    if r.size > want || r.size == 0 { return .None }
+    unpack_chunk(l, p, b[r.at..r.at + r.size], want)
+}
+
+priv fn decode_flat(b: [u8], part: u64, l: Layout, refs: Vec<ChunkRef>, partial: bool, mut left: u64) -> Vec<Level>
+    needs { std.tasks.Tasks } fails { Error }
+{
+    if !partial { check_missing(refs, part)? }
+    for v in l.levels {
+        let line = lines_size(l, 0, v.w, l.tile_h)
+        if line > left { fail .TooLarge }
+        for c in l.channels {
+            let n = v.w / c.xs * c.bytes
+            if n > 0 && v.h / c.ys > left / n { fail .TooLarge }
+            left -= n * (v.h / c.ys)
+        }
+    }
+    let kept: Vec<ChunkRef> = refs.clone()
+    let chunks: Vec<Vec<u8>> = Vec.with_capacity(l.chunks)
+    let all = indices(l.chunks)
+    let i: u64 = 0
+    for r in move std.tasks.par_map_dynamic(all, grain(l.chunks), { i => open_chunk(b, l, refs[i], i) }) {
+        match move r {
+            .Some(v) => chunks.push(move v),
+            .None => {
+                if !partial { fail .BadChunk { part, chunk: i } }
+                kept[i].at = 0
+                chunks.push([])
+            }
+        }
+        i += 1
+    }
+    let out: Vec<Level> = []
+    for k in 0..l.levels.len() {
+        let v = l.levels[k]
+        let planes: Vec<Samples> = []
+        for c in 0..l.channels.len() {
+            let n = (v.w / l.channels[c].xs) * (v.h / l.channels[c].ys)
+            planes.push(match l.channels[c].kind {
+                .Uint => {
+                    let d: Vec<u32> = Vec.filled(n, 0)
+                    scatter(b, l, kept, chunks, k, c, mut d)
+                    Samples.Uint(move d)
+                }
+                .Half => {
+                    let d: Vec<u16> = Vec.filled(n, 0)
+                    scatter(b, l, kept, chunks, k, c, mut d)
+                    Samples.Half(move d)
+                }
+                .Float => {
+                    let d: Vec<f32> = Vec.filled(n, 0.0)
+                    scatter(b, l, kept, chunks, k, c, mut d)
+                    Samples.Float(move d)
+                }
+            })
+        }
+        out.push(Level { x: v.x.to_u32(), y: v.y.to_u32(), w: v.w, h: v.h, planes: move planes, counts: [] })
+    }
+    out
+}
+
+/// A sample type that moves between little endian bytes and memory in bulk.
+trait Stored {
+    /// `n` samples from byte `from` of `src` to index `to` of `dst`.
+    fn read_samples(src: [u8], from: u64, mut dst: [Self], to: u64, n: u64)
+    fn append_samples(src: [Self], from: u64, n: u64, mut dst: Vec<u8>, at: u64)
+}
+
+impl Stored for u16 {
+    fn read_samples(src: [u8], from: u64, mut dst: [u16], to: u64, n: u64) {
+        let i: u64 = 0
+        while i + 16 <= n {
+            std.simd.u16x16.store_slice(std.simd.u16x16.load(src, from + 2 * i), mut dst, to + i)
+            i += 16
+        }
+        while i < n {
+            dst[to + i] = std.bytes.load_u16_le(src, from + 2 * i)
+            i += 1
+        }
+    }
+
+    fn append_samples(src: [u16], from: u64, n: u64, mut dst: Vec<u8>, at: u64) {
+        let out = dst.slice_mut(at, at + 2 * n)
+        let i: u64 = 0
+        while i + 16 <= n {
+            std.simd.u16x16.store(std.simd.u16x16.load_slice(src, from + i), mut out, 2 * i)
+            i += 16
+        }
+        while i < n {
+            let v = src[from + i]
+            out[2 * i] = v.to_u8()
+            out[2 * i + 1] = (v >> 8).to_u8()
+            i += 1
+        }
+    }
+}
+
+impl Stored for u32 {
+    fn read_samples(src: [u8], from: u64, mut dst: [u32], to: u64, n: u64) {
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load(src, from + 4 * i), mut dst, to + i)
+            i += 8
+        }
+        while i < n {
+            dst[to + i] = std.bytes.load_u32_le(src, from + 4 * i)
+            i += 1
+        }
+    }
+
+    fn append_samples(src: [u32], from: u64, n: u64, mut dst: Vec<u8>, at: u64) {
+        let i: u64 = 0
+        while i < n {
+            dst.put_u32_le(at + 4 * i, src[from + i])
+            i += 1
+        }
+    }
+}
+
+impl Stored for f32 {
+    fn read_samples(src: [u8], from: u64, mut dst: [f32], to: u64, n: u64) {
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load(src, from + 4 * i), mut dst, to + i)
+            i += 8
+        }
+        while i < n {
+            dst[to + i] = load_f32(src, from + 4 * i)
+            i += 1
+        }
+    }
+
+    fn append_samples(src: [f32], from: u64, n: u64, mut dst: Vec<u8>, at: u64) {
+        let out = dst.slice_mut(at, at + 4 * n)
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.simd.f32x8.store(std.simd.f32x8.load_slice(src, from + i), mut out, 4 * i)
+            i += 8
+        }
+        while i < n {
+            let v = src[from + i].to_bits()
+            out[4 * i] = v.to_u8()
+            out[4 * i + 1] = (v >> 8).to_u8()
+            out[4 * i + 2] = (v >> 16).to_u8()
+            out[4 * i + 3] = (v >> 24).to_u8()
+            i += 1
+        }
+    }
+}
+
+/// Copies channel `c` of level `k` out of the unpacked chunks.
+priv fn scatter<T: Stored + std.Portable>(
+    b: [u8], l: Layout, refs: Vec<ChunkRef>, chunks: Vec<Vec<u8>>, k: u64, c: u64, mut out: Vec<T>,
+) needs { std.tasks.Tasks } {
+    let w = l.levels[k].w / l.channels[c].xs
+    let rows = std.num.max(1, l.tile_h / l.channels[c].ys)
+    while rows * w < 16384 && rows * w < out.len() { rows *= 2 }
+    if w == 0 || out.is_empty() { return }
+    std.tasks.par_for_chunks_mut(mut out, rows * w, { i, mut part =>
+        scatter_rows(b, l, refs, chunks, k, c, i * rows, w, mut part)
+    })
+}
+
+priv fn scatter_rows<T: Stored + std.Portable>(
+    b: [u8], l: Layout, refs: Vec<ChunkRef>, chunks: Vec<Vec<u8>>, k: u64, c: u64, first: u64, w: u64, mut out: [T],
+) {
+    let v = l.levels[k]
+    let xs = l.channels[c].xs
+    let ys = l.channels[c].ys
+    for r in 0..out.len() / w {
+        let y = (first + r) * ys
+        let ty = y / l.tile_h
+        for tx in 0..v.nx {
+            let i = v.first + ty * v.nx + tx
+            if refs[i].at == 0 { continue }
+            let x = tx * l.tile_w
+            let p = Place {
+                level: k, tx, ty, x, y: ty * l.tile_h,
+                w: std.num.min(l.tile_w, v.w - x),
+                h: std.num.min(l.tile_h, v.h - ty * l.tile_h),
+            }
+            let from = row_offset(l, p, y, c)
+            if chunks[i].is_empty() {
+                Stored.read_samples(b, refs[i].at + from, mut out, r * w + x / xs, p.w / xs)
+            } else {
+                Stored.read_samples(chunks[i], from, mut out, r * w + x / xs, p.w / xs)
+            }
+        }
+    }
+}
+
+/// A deep chunk: the samples of each pixel, and the samples line by line and channel by channel.
+struct DeepChunk { counts: Vec<u32>, data: Vec<u8> }
+
+priv fn open_deep(b: [u8], l: Layout, r: ChunkRef, i: u64) -> Option<DeepChunk> {
+    let p = place_of(l, i)
+    if r.at == 0 { return .Some(DeepChunk { counts: [], data: [] }) }
+    let pixels = p.w * p.h
+    if r.table == 0 || pixels / 4096 > r.table { return .None }
+    let packed: [u8] = b[r.at..r.at + r.table]
+    let table: Vec<u8> = []
+    // OpenEXR pads the plain table of a tile at the edge to the size of a whole tile.
+    if r.table == pixels * 4 || (l.tiled && r.table == l.tile_w * l.tile_h * 4) {
+        table = packed.to_vec()
+    } else {
+        let .Some(t) = unpack_chunk(l, p, packed, pixels * 4) else { return .None }
+        table = move t
+    }
+    let counts: Vec<u32> = Vec.with_capacity(pixels)
+    let total: u64 = 0
+    for y in 0..p.h {
+        let last: u32 = 0
+        for x in 0..p.w {
+            let sum = std.bytes.load_u32_le(table, (y * p.w + x) * 4)
+            if sum < last { return .None }
+            counts.push(sum - last)
+            last = sum
+        }
+        total += last.to_u64()
+    }
+    let want = total * l.pixel
+    if r.unpacked != want || r.size > want { return .None }
+    let from = r.at + r.table
+    if r.size == want { return .Some(DeepChunk { counts: move counts, data: b[from..from + want].to_vec() }) }
+    if r.size == 0 { return .None }
+    let .Some(data) = unpack_chunk(l, p, b[from..from + r.size], want) else { return .None }
+    .Some(DeepChunk { counts: move counts, data: move data })
+}
+
+priv fn decode_deep(b: [u8], part: u64, l: Layout, refs: Vec<ChunkRef>, partial: bool, mut left: u64) -> Vec<Level>
+    needs { std.tasks.Tasks } fails { Error }
+{
+    if !partial { check_missing(refs, part)? }
+    for v in l.levels {
+        if v.h * 4 > left / v.w { fail .TooLarge }
+        left -= v.w * v.h * 4
+    }
+    let chunks: Vec<DeepChunk> = Vec.with_capacity(l.chunks)
+    let all = indices(l.chunks)
+    let i: u64 = 0
+    for r in move std.tasks.par_map_dynamic(all, grain(l.chunks), { i => open_deep(b, l, refs[i], i) }) {
+        match move r {
+            .Some(v) => {
+                if v.data.len() > left { fail .TooLarge }
+                left -= v.data.len()
+                chunks.push(move v)
+            }
+            .None => {
+                if !partial { fail .BadChunk { part, chunk: i } }
+                chunks.push(DeepChunk { counts: [], data: [] })
+            }
+        }
+        i += 1
+    }
+    let out: Vec<Level> = []
+    for k in 0..l.levels.len() {
+        let v = l.levels[k]
+        let counts: Vec<u32> = Vec.filled(v.w * v.h, 0)
+        for i in v.first..v.first + v.nx * v.ny {
+            if chunks[i].counts.is_empty() { continue }
+            let p = place_of(l, i)
+            for y in 0..p.h {
+                let to = (p.y + y) * v.w + p.x
+                for x in 0..p.w { counts[to + x] = chunks[i].counts[y * p.w + x] }
+            }
+        }
+        let starts = starts_of(counts)
+        let which = indices(l.channels.len())
+        let planes = std.tasks.par_map_dynamic(which, 1, { c => gather_deep(l, chunks, k, c, starts) })
+        out.push(Level { x: v.x.to_u32(), y: v.y.to_u32(), w: v.w, h: v.h, planes: move planes, counts: move counts })
+    }
+    out
+}
+
+/// The index of the first sample of each pixel, and the number of samples at the end.
+priv fn starts_of(counts: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(counts.len() + 1)
+    let at: u64 = 0
+    for n in counts {
+        out.push(at)
+        at += n.to_u64()
+    }
+    out.push(at)
+    out
+}
+
+priv fn gather_deep(l: Layout, chunks: Vec<DeepChunk>, k: u64, c: u64, starts: Vec<u64>) -> Samples {
+    let n = starts[starts.len() - 1]
+    match l.channels[c].kind {
+        .Uint => {
+            let d: Vec<u32> = Vec.filled(n, 0)
+            deep_plane(l, chunks, k, c, starts, mut d)
+            .Uint(move d)
+        }
+        .Half => {
+            let d: Vec<u16> = Vec.filled(n, 0)
+            deep_plane(l, chunks, k, c, starts, mut d)
+            .Half(move d)
+        }
+        .Float => {
+            let d: Vec<f32> = Vec.filled(n, 0.0)
+            deep_plane(l, chunks, k, c, starts, mut d)
+            .Float(move d)
+        }
+    }
+}
+
+priv fn deep_plane<T: Stored + std.Portable>(
+    l: Layout, chunks: Vec<DeepChunk>, k: u64, c: u64, starts: Vec<u64>, mut out: Vec<T>,
+) {
+    let v = l.levels[k]
+    for i in v.first..v.first + v.nx * v.ny {
+        if chunks[i].counts.is_empty() { continue }
+        let p = place_of(l, i)
+        let at: u64 = 0
+        for y in p.y..p.y + p.h {
+            let from = starts[y * v.w + p.x]
+            let n = starts[y * v.w + p.x + p.w] - from
+            let to = out.slice_mut(from, from + n)
+            Stored.read_samples(chunks[i].data, at + n * l.channels[c].before, mut to, 0, n)
+            at += n * l.pixel
+        }
+    }
+}

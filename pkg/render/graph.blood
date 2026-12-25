@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender intern/cycles/blender/shader.cpp and scene/shader.cpp.
+
+namespace render
+
+priv fn number(v: core.Value) -> f32 { (v.as_f64() ?? 0.0).to_f32() }
+
+fn socket_value(v: core.Value) -> math.Vec3 {
+    if v is .List(xs) && xs.len() >= 3 { return trace.v3(number(xs[0]), number(xs[1]), number(xs[2])) }
+    if v is .Bool(on) { return if on { math.Vec3.ONE } else { math.Vec3.ZERO } }
+    trace.v3(number(v), 0.0, 0.0)
+}
+
+/// Adds one node with its values and options, not its links.
+fn add_node(mut g: shade.Graph, node: core.Node) -> u64 fails { shade.GraphError } {
+    let i = g.add(node.bl_idname)?
+    for socket in node.inputs {
+        if !(socket.default_value is .None) { g.set(i, socket.identifier, socket_value(socket.default_value))? }
+    }
+    if g.nodes[i].kind is .Rgb | .Value | .InputVector | .InputInt | .InputBool && !node.outputs.is_empty() {
+        g.nodes[i].value = socket_value(node.outputs[0].default_value)
+    }
+    for pair in node.settings.values {
+        let v = match pair.1 {
+            .Str(text) => text.clone(),
+            .Bool(b) => if b { "True" } else { "False" },
+            .Single(x) => "$x",
+            .Float(x) => "$x",
+            .Int(x) => "$x",
+            _ => continue,
+        }
+        g.option(i, pair.0, v)?
+    }
+    i
+}
+
+priv fn emission_estimate(g: shade.Graph, node: u64, name: str, fallback: math.Vec3) -> math.Vec3 {
+    let i = g.input_index(node, name) ?? std.u64.MAX
+    if i == std.u64.MAX { return fallback }
+    let v = g.nodes[node].inputs[i]
+    if v.linked { fallback } else { v.value }
+}
+
+/// Whether an input is linked or larger than `least`.
+priv fn above(g: shade.Graph, node: u64, name: str, least: f32) -> bool {
+    let i = g.input_index(node, name) ?? std.u64.MAX
+    i != std.u64.MAX && (g.nodes[node].inputs[i].linked || g.nodes[node].inputs[i].value.x > least)
+}
+
+/// `subsurface_has_positive_weight`, and no thin wall, where diffuse lobes stand in for it.
+priv fn scatters(g: shade.Graph, node: u64) -> bool {
+    let wall = g.input_index(node, "Thin Wall") ?? std.u64.MAX
+    if wall != std.u64.MAX && !g.nodes[node].inputs[wall].linked && g.nodes[node].inputs[wall].value.x != 0.0 { return false }
+    above(g, node, "Subsurface Weight", 0.00001) && above(g, node, "Subsurface Scale", 0.0)
+}
+
+/// `has_surface_transparent`: shadow rays have to ask the material what gets through.
+priv fn see_through(g: shade.Graph, node: u64) -> bool {
+    let n: view shade.GraphNode = g.nodes[node]
+    if n.kind is .BsdfTransparent | .BsdfRayPortal { return true }
+    if n.kind is .BsdfHairPrincipled {
+        let i = g.input_index(node, "Aspect Ratio") ?? std.u64.MAX
+        return n.option_text("model", "CHIANG") == "HUANG" && i != std.u64.MAX && (n.inputs[i].linked || n.inputs[i].value.x != 1.0)
+    }
+    if !(n.kind is .BsdfPrincipled) { return false }
+    let alpha = g.input_index(node, "Alpha") ?? std.u64.MAX
+    if alpha != std.u64.MAX && (n.inputs[alpha].linked || n.inputs[alpha].value.x < 0.99999) { return true }
+    if !above(g, node, "Thin Wall", 0.0) || !above(g, node, "Transmission Weight", 0.0) { return false }
+    let rough = g.input_index(node, "Roughness") ?? std.u64.MAX
+    let ior = g.input_index(node, "IOR") ?? std.u64.MAX
+    if rough == std.u64.MAX || ior == std.u64.MAX || n.inputs[rough].linked || n.inputs[ior].linked { return true }
+    let a = shade.thin_glass_alpha(trace.sqr(n.inputs[rough].value.x), n.inputs[ior].value.x)
+    a * a <= trace.ALMOST_SPECULAR
+}
+
+/// `has_bssrdf_bump`: the Normal input is linked to more than the plain normal.
+priv fn own_normal(g: shade.Graph, node: u64) -> bool {
+    let i = g.input_index(node, "Normal") ?? std.u64.MAX
+    if i == std.u64.MAX { return false }
+    let v = g.nodes[node].inputs[i]
+    v.linked && !(g.nodes[v.from].kind is .NewGeometry)
+}
+
+/// Blender blenkernel/intern/node_tree_update.cc: lighting sockets cannot feed a regular output
+/// without a Light Accumulation zone. Cycles uses the disconnected input's default.
+priv fn lighting_only(n: shade.GraphNode) -> bool {
+    if n.kind is .Attribute { return n.option_text("attribute_type", "") == "LIGHT" }
+    n.kind is .VectorTransform && (n.option_text("convert_from", "") == "LIGHT" || n.option_text("convert_to", "") == "LIGHT")
+}
+
+pub fn Library.compile(lib: Library, move g: shade.Graph, output: u64) -> Material fails { shade.GraphError } {
+    if output >= g.nodes.len() { fail .NoSuchNode { index: output } }
+    for i in 0..g.nodes.len() {
+        if !(g.nodes[i].kind is .TexIes) || g.nodes[i].option_text("mode", "INTERNAL") != "EXTERNAL" { continue }
+        let path = g.nodes[i].option_text("filepath", "")
+        if lib.profiles.find_index({ entry => entry.0 == path }) is .Some(j) { g.option(i, "profile", lib.profiles[j].1)? }
+    }
+    let lighting = [lighting_only(n) for n in g.nodes]
+    for n in mut g.nodes {
+        for socket in mut n.inputs {
+            if socket.linked && socket.from < lighting.len() && lighting[socket.from] { socket.linked = false }
+        }
+    }
+    let textures = bind_textures(lib, mut g)?
+    let probes = bind_probes(mut g)?
+    let root: view shade.GraphNode = g.nodes[output]
+    let surface = !root.inputs.is_empty() && root.inputs[0].linked
+    let volume = root.inputs.len() > 1 && root.inputs[1].linked
+    let info = trace.Shader { has_surface: surface, has_volume: volume }
+    let reachable: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    let visit: Vec<u64> = [output]
+    while visit.len() > 0 {
+        let i = visit[visit.len() - 1]
+        visit.truncate(visit.len() - 1)
+        if reachable[i] { continue }
+        reachable[i] = true
+        let node: view shade.GraphNode = g.nodes[i]
+        for input in node.inputs { if input.linked { visit.push(input.from) } }
+        if (node.kind is .SubsurfaceScattering || (node.kind is .BsdfPrincipled && scatters(g, i))) && own_normal(g, i) { info.subsurface_bump = true }
+        if see_through(g, i) { info.transparent_shadow = true }
+        if node.kind is .Emission | .Background | .BsdfPrincipled {
+            let principled = node.kind is .BsdfPrincipled
+            let color = emission_estimate(g, i, if principled { "Emission Color" } else { "Color" }, trace.ONE3)
+            let strength = emission_estimate(g, i, if principled { "Emission Strength" } else { "Strength" }, trace.ONE3)
+            info.emission = info.emission.add(color.scale(strength.x))
+            if surface && root.inputs[0].from == i && !principled {
+                info.constant_emission = !node.inputs.any({ input => input.linked })
+            }
+        }
+    }
+    info.spatial_varying = root.kind is .OutputWorld && !info.constant_emission
+    info.volume_varies = volume && g.nodes.any({ n => n.kind is .TexCoord | .NewGeometry | .Attribute })
+    info.sampling = trace.Shader.auto_sampling(info.emission)
+    let result = Material { info, textures, probes }
+    for n in g.nodes {
+        if !(n.kind is .Attribute) { continue }
+        let name = n.option_text("attribute_name", "")
+        match n.option_text("attribute_type", "GEOMETRY") {
+            "OBJECT" | "INSTANCER" => { result.object_names.push(name) }
+            "VIEW_LAYER" => { result.layer_names.push(name) }
+            _ => {}
+        }
+    }
+    if surface { result.surface = .Some(g.compile(output, .Surface, true)?) }
+    result.dispersive = g.nodes.any({ n => n.kind is .BsdfPrincipled })
+    if volume { result.volume = .Some(g.compile(output, .Volume, false)?) }
+    result
+}
+
+/// Blender source/blender/nodes/shader/node_shader_tree.cc: ntreeShaderOutputNode.
+pub fn cycles_output(g: shade.Graph) -> Option<u64> {
+    let found: Option<u64> = .None
+    let best: u32 = 0
+    for i in 0..g.nodes.len() {
+        let n: view shade.GraphNode = g.nodes[i]
+        if !(n.kind is .OutputMaterial | .OutputWorld | .OutputLight) { continue }
+        let priority: u32 = match n.option_text("target", "ALL") { "CYCLES" => 3, "ALL" => 1, _ => continue }
+        if n.option_flag("is_active_output", false) { priority += 1 }
+        if priority > best { best = priority; found = .Some(i) }
+    }
+    found
+}
+
+pub fn Library.tree(lib: Library, trees: core.Store<core.NodeTree>, tree: core.NodeTree) -> Material fails { shade.GraphError } {
+    let g = expand(trees, tree)?
+    let .Some(output) = cycles_output(g) else {
+        fail .UnknownNode { id: "missing shader output" }
+    }
+    lib.compile(move g, output)?
+}

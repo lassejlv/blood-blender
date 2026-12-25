@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/source/blender/io/wavefront_obj/importer: obj_import_file_reader.cc,
+// obj_import_mesh.cc, obj_import_nurbs.cc and obj_importer.cc.
+
+namespace formats.obj
+
+/// The options of `wm.obj_import`, with its defaults.
+pub struct Import {
+    pub forward: formats.Axis = .NegZ
+    pub up: formats.Axis = .Y
+    pub scale: f32 = 1.0
+    /// Largest size of the whole import, 0 for no limit.
+    pub clamp_size: f32 = 0.0
+    pub split_objects: bool = true
+    pub split_groups: bool = false
+    pub vertex_groups: bool = false
+    pub validate: bool = true
+    /// Detect closed curves.
+    pub close_curves: bool = true
+    /// Makes objects: sorted by name, each with a name of its own, and none without geometry. The Import
+    /// OBJ node takes what the file has as it is.
+    pub objects: bool = true
+    /// Splits object names into collections, 0 for none.
+    pub separator: u8 = 0
+}
+
+const NONE: u32 = 0xffff_ffff
+const LARGEST: i64 = 2_147_483_647
+
+@derive(Copy)
+struct Corner { v: u32, t: u32, n: u32 }
+
+@derive(Copy)
+struct Face { start: u32, count: u32, material: u32, group: u32, smooth: bool }
+
+/// One object of the file before it becomes a mesh or a curve.
+struct Part {
+    name: str
+    curve: bool = false
+    materials: Vec<str> = []
+    groups: Vec<str> = []
+    corners: Vec<Corner> = []
+    faces: Vec<Face> = []
+    /// A face named something that does not exist and was left out.
+    broken: bool = false
+    edges: Vec<[u32; 2]> = []
+    /// Vertices named outside of valid faces and edges.
+    extra: Vec<u32> = []
+    low: u32 = NONE
+    high: u32 = 0
+    group: str = ""
+    degree: i64 = 0
+    points: Vec<u32> = []
+    knots: Vec<f32> = []
+}
+
+/// Everything in an OBJ file, before materials are looked up.
+pub struct Parsed {
+    /// Material libraries the file names, as written.
+    pub libraries: Vec<str>
+    pub warnings: Vec<str>
+    parts: Vec<Part>
+    positions: Vec<math.Vec3>
+    uvs: Vec<math.Vec2>
+    normals: Vec<math.Vec3>
+    colors: Vec<math.Vec3>
+    weights: Vec<f32>
+}
+
+struct State {
+    now: u64 = 0
+    smooth: bool = false
+    group_name: str = ""
+    group: u32 = NONE
+    material_name: str = ""
+    material: u32 = NONE
+    block: Vec<math.Vec3> = []
+    line: Vec<u8> = []
+    understood: u64 = 0
+    lines: u64 = 0
+}
+
+priv fn warn(mut p: Parsed, why: str) { if p.warnings.len() < 100 { p.warnings.push(why.clone()) } }
+
+/// Reads the text of an OBJ file. `name` names an object that has no name of its own.
+pub fn parse(d: [u8], name: str, o: Import) -> Parsed fails { formats.Bad } {
+    let p = Parsed { libraries: [], warnings: [], parts: [Part { name: if name.is_empty() { "New object" } else { name.clone() } }], positions: [], uvs: [], normals: [], colors: [], weights: [] }
+    let s = State {}
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte2(d, at, d.len(), '\n', '\\')
+        s.lines += 1
+        if end < d.len() && d[end] == '\\' {
+            at = join_lines(d, at, end, mut s.line)
+            let line = std.mem.take(mut s.line)
+            statement(line, 0, line.len(), o, mut p, mut s)
+            line.clear()
+            s.line = move line
+        } else {
+            statement(d, at, end, o, mut p, mut s)
+            at = end + 1
+        }
+        if p.positions.len() >= 0xffff_fff0 || p.uvs.len() >= 0xffff_fff0 { fail formats.bad("OBJ", at, "more than 4 billion vertices") }
+    }
+    flush_block(mut p, mut s)
+    if s.understood == 0 && s.lines > 0 && !d.is_empty() { fail formats.bad("OBJ", 0, "nothing in the file is an OBJ statement") }
+    let any = false
+    for x in p.parts { if x.low != NONE { any = true } }
+    if !any && !p.positions.is_empty() && !p.parts[s.now].curve {
+        for i in 0..p.positions.len() { p.parts[s.now].extra.push(i.to_u32()) }
+        p.parts[s.now].low = 0
+        p.parts[s.now].high = (p.positions.len() - 1).to_u32()
+    }
+    p
+}
+
+/// A backslash before the end of a line joins it with the next. Answers where the joined line ends.
+priv fn join_lines(d: [u8], from: u64, slash: u64, mut line: Vec<u8>) -> u64 {
+    line.clear()
+    line.push_bytes(d[from..slash])
+    let at = slash
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == '\\' {
+            let ahead = at
+            while ahead < d.len() && d[ahead] <= ' ' && d[ahead] != '\n' { ahead += 1 }
+            if ahead < d.len() && d[ahead] == '\n' {
+                line.push_byte(' ')
+                at = ahead + 1
+            } else { line.push_byte(c) }
+        } else if c == '\n' { break } else { line.push_byte(c) }
+    }
+    at
+}
+
+priv fn statement(d: [u8], from: u64, end: u64, o: Import, mut p: Parsed, mut s: State) {
+    let at = formats.skip_space(d, from, end)
+    if at >= end { return }
+    let c = d[at]
+    if c == 'v' && at + 1 < end {
+        let k = d[at + 1]
+        if k <= ' ' { add_vertex(d, at + 2, end, mut p, mut s); s.understood += 1; return }
+        if k == 'n' && at + 2 < end && d[at + 2] <= ' ' {
+            let (n, _) = floats3(d, at + 3, end, 0.0)
+            p.normals.push(formats.unit_v3(n))
+            s.understood += 1
+            return
+        }
+        if k == 't' && at + 2 < end && d[at + 2] <= ' ' {
+            let x = formats.parse_f32(d, at + 3, end, 0.0)
+            let y = formats.parse_f32(d, x.next, end, 0.0)
+            p.uvs.push(math.Vec2 { x: x.value, y: y.value })
+            s.understood += 1
+            return
+        }
+        return
+    }
+    s.understood += 1
+    if c == 'f' && at + 1 < end && d[at + 1] <= ' ' {
+        if s.material == NONE && !s.material_name.is_empty() && p.parts[s.now].materials.is_empty() {
+            p.parts[s.now].materials.push(s.material_name.clone())
+            s.material = 0
+        }
+        add_face(d, at + 2, end, mut p, s)
+        return
+    }
+    if keyword(d, at, end, "l") is .Some(q) { add_line(d, q, end, mut p, s.now) }
+    else if keyword(d, at, end, "o") is .Some(q) { if o.split_objects { new_object(d, q, end, mut p, mut s) } }
+    else if keyword(d, at, end, "g") is .Some(q) {
+        if o.split_groups { new_object(d, q, end, mut p, mut s) } else {
+            let name = trimmed(d, q, end)
+            s.group_name = if name.contains("off") || name.contains("null") || name.contains("default") { "" } else { move name }
+            s.group = find_or_add(mut p.parts[s.now].groups, s.group_name)
+        }
+    }
+    else if keyword(d, at, end, "s") is .Some(q) { s.smooth = smooth_state(d, q, end) }
+    else if keyword(d, at, end, "usemtl") is .Some(q) {
+        s.material_name = trimmed(d, q, end)
+        s.material = find_or_add(mut p.parts[s.now].materials, s.material_name)
+    }
+    else if keyword(d, at, end, "mtllib") is .Some(q) { add_library(mut p.libraries, trimmed(d, q, end)) }
+    else if keyword(d, at, end, "#MRGB") is .Some(q) { add_block(d, q, end, mut s.block) }
+    else if c == '#' {}
+    else if keyword(d, at, end, "cstype") is .Some(q) {
+        let kind = trimmed(d, q, end)
+        if kind.starts_with("bspline") || kind.starts_with("rat bspline") {
+            s.now = part_for(mut p.parts, s.now, true, s.group_name)
+            p.parts[s.now].group = s.group_name.clone()
+        } else { warn(mut p, "curve type not supported: $kind") }
+    }
+    else if keyword(d, at, end, "deg") is .Some(q) {
+        let r = formats.scan_i32(d, skip_plus(d, q, end), end)
+        p.parts[s.now].degree = if r.ok { r.value } else { 3 }
+    }
+    else if keyword(d, at, end, "curv") is .Some(q) { add_curve_points(d, q, end, mut p, s.now) }
+    else if keyword(d, at, end, "parm") is .Some(q) { add_knots(d, q, end, mut p, s.now) }
+    else if end - at >= 3 && d[at] == 'e' && d[at + 1] == 'n' && d[at + 2] == 'd' {}
+    else {
+        s.understood -= 1
+        warn(mut p, "statement not recognized: ${trimmed(d, at, std.num.min(end, at + 60))}")
+    }
+}
+
+priv fn skip_plus(d: [u8], from: u64, end: u64) -> u64 {
+    let at = formats.skip_space(d, from, end)
+    if at < end && d[at] == '+' { at + 1 } else { at }
+}
+
+priv fn find_or_add(mut list: Vec<str>, name: str) -> u32 {
+    // The last ones are the likely ones.
+    for i in 0..list.len() { if list[list.len() - 1 - i] == name { return (list.len() - 1 - i).to_u32() } }
+    list.push(name.clone())
+    (list.len() - 1).to_u32()
+}
+
+priv fn add_library(mut list: Vec<str>, path: str) {
+    let clean = if path.len() > 2 && path.starts_with("\"") && path.ends_with("\"") { path[1..path.len() - 1].clone() } else { path.clone() }
+    if !list.contains(clean) { list.push(clean) }
+}
+
+priv fn smooth_state(d: [u8], from: u64, end: u64) -> bool {
+    let word = trimmed(d, from, end)
+    if word == "0" || word.starts_with("off") || word.starts_with("null") { return false }
+    let r = formats.scan_i32(d, skip_plus(d, from, end), end)
+    r.ok && r.value != 0
+}
+
+/// `create_geometry`: a new part, or the current one when nothing was put in it yet.
+priv fn part_for(mut parts: Vec<Part>, now: u64, curve: bool, name: str) -> u64 {
+    if !parts[now].curve && parts[now].faces.is_empty() && parts[now].edges.is_empty() {
+        if curve { parts[now].curve = true } else { parts[now].name = name.clone() }
+        return now
+    }
+    parts.push(Part { name: if name.is_empty() { "New object" } else { name.clone() }, curve })
+    parts.len() - 1
+}
+
+priv fn new_object(d: [u8], from: u64, end: u64, mut p: Parsed, mut s: State) {
+    s.smooth = false
+    s.group_name = ""
+    s.material = NONE
+    s.now = part_for(mut p.parts, s.now, false, trimmed(d, from, end))
+}
+
+priv fn add_vertex(d: [u8], from: u64, end: u64, mut p: Parsed, mut s: State) {
+    if !s.block.is_empty() { flush_block(mut p, mut s) }
+    let (v, next) = floats3(d, from, end, 0.0)
+    p.positions.push(v)
+    if next >= end { return }
+    let at = formats.skip_space(d, next, end)
+    if at >= end { return }
+    let (c, _) = floats3(d, at, end, -1.0)
+    let i = p.positions.len() - 1
+    if c.x >= 0.0 && c.y >= 0.0 && c.z >= 0.0 {
+        while p.colors.len() < i { p.colors.push(NONE3) }
+        p.colors.push(math.Vec3 { x: formats.srgb_to_linear(c.x), y: formats.srgb_to_linear(c.y), z: formats.srgb_to_linear(c.z) })
+    } else if c.x > 0.0 {
+        while p.weights.len() < i { p.weights.push(1.0) }
+        p.weights.push(c.x)
+    }
+}
+
+/// `#MRGB MMRRGGBB...`: colours of the vertices before it.
+priv fn add_block(d: [u8], from: u64, end: u64, mut block: Vec<math.Vec3>) {
+    let at = formats.skip_space(d, from, end)
+    while at + 8 <= end {
+        let v: u32 = 0
+        for i in 0..8 {
+            let c = d[at + i] | 0x20
+            let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { 255 }
+            if x == 255 { return }
+            v = v << 4 | x.to_u32()
+        }
+        block.push(math.Vec3 { x: formats.srgb_byte_to_linear((v >> 16).to_u8()), y: formats.srgb_byte_to_linear((v >> 8).to_u8()), z: formats.srgb_byte_to_linear(v.to_u8()) })
+        at += 8
+    }
+}
+
+priv fn flush_block(mut p: Parsed, mut s: State) {
+    if s.block.is_empty() { return }
+    let start = if s.block.len() <= p.positions.len() { p.positions.len() - s.block.len() } else { 0 }
+    p.colors.truncate(start)
+    while p.colors.len() < start { p.colors.push(NONE3) }
+    for c in s.block { p.colors.push(c) }
+    s.block.clear()
+}
+
+@inline(always)
+priv fn note(mut part: Part, v: u32) {
+    if part.low == NONE || v < part.low { part.low = v }
+    if v > part.high { part.high = v }
+}
+
+/// One corner index: 1-based, or counted back from the end when negative.
+@inline(always)
+priv fn resolve(raw: i64, count: u64) -> u32 {
+    let i = if raw < 0 { raw + count.to_i64() } else { raw - 1 }
+    if i < 0 || i >= count.to_i64() { NONE } else { i.to_u32() }
+}
+
+@inline(always)
+priv fn skip_plus_here(d: [u8], at: u64, end: u64) -> u64 { if at < end && d[at] == '+' { at + 1 } else { at } }
+
+priv fn add_face(d: [u8], from: u64, end: u64, mut p: Parsed, s: State) {
+    let verts = p.positions.len()
+    let uvs = p.uvs.len()
+    let normals = p.normals.len()
+    let start = p.parts[s.now].corners.len()
+    let valid = true
+    let at = formats.skip_space(d, from, end)
+    while at < end && valid {
+        let r = formats.scan_i32(d, skip_plus_here(d, at, end), end)
+        if r.next < end && d[r.next] == '#' { break }
+        let c = Corner { v: NONE, t: NONE, n: NONE }
+        at = r.next
+        if at < end && d[at] == '/' {
+            at += 1
+            if at < end && d[at] != '/' {
+                let t = formats.scan_i32(d, skip_plus_here(d, at, end), end)
+                at = t.next
+                if t.ok && uvs > 0 {
+                    c.t = resolve(t.value, uvs)
+                    if c.t == NONE { valid = false }
+                }
+            }
+            if at < end && d[at] == '/' {
+                at += 1
+                let n = formats.scan_i32(d, skip_plus_here(d, at, end), end)
+                at = n.next
+                if n.ok && normals > 0 {
+                    c.n = resolve(n.value, normals)
+                    if c.n == NONE { valid = false }
+                }
+            }
+        }
+        if r.ok { c.v = resolve(r.value, verts) }
+        if c.v == NONE { valid = false } else { note(mut p.parts[s.now], c.v) }
+        p.parts[s.now].corners.push(c)
+        at = formats.skip_space(d, formats.skip_word(d, at, end), end)
+    }
+    let count = p.parts[s.now].corners.len() - start
+    if valid {
+        p.parts[s.now].faces.push(Face { start: start.to_u32(), count: count.to_u32(), material: s.material, group: s.group, smooth: s.smooth })
+    } else {
+        p.parts[s.now].broken = true
+        for i in start..start + count {
+            let v = p.parts[s.now].corners[i].v
+            if v != NONE { p.parts[s.now].extra.push(v) }
+        }
+        p.parts[s.now].corners.truncate(start)
+        warn(mut p, "a face points outside of the file and is left out: ${trimmed(d, from, std.num.min(end, from + 60))}")
+    }
+}
+
+priv fn add_line(d: [u8], from: u64, end: u64, mut p: Parsed, now: u64) {
+    let count = p.positions.len()
+    let r = formats.scan_i32(d, skip_plus(d, from, end), end)
+    let last = if r.ok { resolve(r.value, count) } else { NONE }
+    if last == NONE { return }
+    note(mut p.parts[now], last)
+    p.parts[now].extra.push(last)
+    let at = r.next
+    while at < end {
+        at = formats.skip_space(d, formats.skip_word(d, at, end), end)
+        let x = formats.scan_i32(d, skip_plus_here(d, at, end), end)
+        let v = if x.ok { resolve(x.value, count) } else { NONE }
+        if v == NONE { break }
+        at = x.next
+        p.parts[now].edges.push([last, v])
+        note(mut p.parts[now], v)
+        last = v
+    }
+}
+
+priv fn add_curve_points(d: [u8], from: u64, end: u64, mut p: Parsed, now: u64) {
+    let a = formats.parse_f32(d, from, end, 0.0)
+    let b = formats.parse_f32(d, a.next, end, 0.0)
+    let at = b.next
+    while at < end {
+        let r = formats.scan_i32(d, skip_plus(d, at, end), end)
+        if !r.ok { return }
+        at = r.next
+        let v = resolve(r.value, p.positions.len())
+        p.parts[now].points.push(if v == NONE { 0 } else { v })
+    }
+}
+
+priv fn add_knots(d: [u8], from: u64, end: u64, mut p: Parsed, now: u64) {
+    let at = formats.skip_space(d, from, end)
+    if at >= end { return }
+    if d[at] != 'u' {
+        warn(mut p, "curve surfaces are not supported")
+        return
+    }
+    at += 1
+    while at < end {
+        let r = formats.parse_f32(d, at, end, std.f32.MAX)
+        if r.value == std.f32.MAX { return }
+        p.parts[now].knots.push(r.value)
+        at = r.next
+    }
+}
+
+/// Turns what was read into a scene. `folder` is where the textures of the materials start from.
+pub fn build(move p: Parsed, library: [Mtl], folder: str, o: Import) -> formats.Scene {
+    let out = formats.Scene.new()
+    out.warnings = std.mem.take(mut p.warnings)
+    let order: Vec<u64> = [i for i in 0..p.parts.len()]
+    let keys: Vec<str> = [std.text.lower(x.name) for x in p.parts]
+    if o.objects { order.sort_by { a, b => keys[a].cmp(keys[b]).then(a.cmp(b)) } }
+    let found: std.Map<str, u32> = std.Map.new()
+    let local: Vec<u32> = Vec.filled(p.positions.len(), NONE)
+    let turn = formats.from_file_axes(o.forward, o.up)
+    let place = math.Mat4.from_mat3(math.Mat3.from_cols(formats.vscale(turn.x_axis, o.scale), formats.vscale(turn.y_axis, o.scale), formats.vscale(turn.z_axis, o.scale)))
+    let low = math.Vec3.splat(std.f32.INFINITY)
+    let high = math.Vec3.splat(std.f32.NEG_INFINITY)
+    for i in order {
+        let part = std.mem.replace(mut p.parts[i], Part { name: "" })
+        let name = last_part(part.name, o.separator)
+        let node = formats.Node { name: "" }
+        if part.curve {
+            if part.points.is_empty() { continue }
+            if name.is_empty() { name = part.group.clone() }
+            if name.is_empty() { name = "Untitled" }
+            node.data = .Curves(out.curves.len().to_u32())
+            out.curves.push(make_curve(part, p.positions, p.weights, name, o))
+            grow(out.curves[out.curves.len() - 1].positions, mut low, mut high)
+        } else {
+            if part.low == NONE {
+                if !o.objects { out.nodes.push(formats.Node { name: move name }) }
+                continue
+            }
+            if name.is_empty() && o.objects { name = "Untitled" }
+            let slots: Vec<Option<u32>> = []
+            for m in part.materials { slots.push(.Some(material_named(m, library, folder, mut out, mut found))) }
+            node.data = .Mesh(out.meshes.len().to_u32())
+            let full = part.name.clone()
+            let mesh = make_mesh(mut part, p.positions, p.uvs, p.normals, p.colors, mut local, o)
+            mesh.name = name.clone()
+            mesh.materials = move slots
+            grow(mesh.positions, mut low, mut high)
+            out.meshes.push(move mesh)
+            part.name = move full
+        }
+        node.name = move name
+        node.collection = collection_of(part.name, o.separator)
+        node.set_matrix(place)
+        out.nodes.push(move node)
+    }
+    if o.clamp_size > 0.0 && low.x <= high.x {
+        let size = std.f32.max(high.x - low.x, std.f32.max(high.y - low.y, high.z - low.z))
+        if o.clamp_size < size * o.scale {
+            let k = o.clamp_size / size
+            for n in mut out.nodes { n.scale = math.Vec3.splat(k) }
+        }
+    }
+    if o.objects { out.make_names_unique() }
+    out
+}
+
+priv fn grow(points: [math.Vec3], mut low: math.Vec3, mut high: math.Vec3) {
+    for p in points {
+        low = math.Vec3.min(low, p)
+        high = math.Vec3.max(high, p)
+    }
+}
+
+/// The object's own name: what follows the last separator.
+priv fn last_part(name: str, separator: u8) -> str {
+    if separator == 0 { return name.clone() }
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) != separator { at -= 1 }
+    name[at..].clone()
+}
+
+priv fn collection_of(name: str, separator: u8) -> str {
+    let out = ""
+    if separator == 0 { return out }
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == separator {
+            if i > start {
+                if !out.is_empty() { out.push("/") }
+                out.push(name[start..i])
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn material_named(name: str, library: [Mtl], folder: str, mut out: formats.Scene, mut found: std.Map<str, u32>) -> u32 {
+    if found.lookup(name) is .Some(i) { return i }
+    let made: Option<formats.Material> = .None
+    for m in library { if m.name == name && made is .None { made = .Some(material_of(m, mut out.images, folder)) } }
+    let at = out.materials.len().to_u32()
+    out.materials.push(if made is .Some(m) { m.clone() } else { material_of(Mtl { name: name.clone(), maps: [Map1 {} for _ in 0..10u64] }, mut out.images, folder) })
+    found.insert(name.clone(), at)
+    at
+}
+
+/// Faces with repeated vertices are cut, faces with fewer than three corners go. The order that results
+/// is Blender's: the last face moves into a gap and new ones go to the end.
+priv fn repair(mut part: Part, positions: [math.Vec3]) {
+    let i: u64 = 0
+    while i < part.faces.len() {
+        let f = part.faces[i]
+        let from = f.start.to_u64()
+        let n = f.count.to_u64()
+        if n >= 3 && !repeats(part.corners, from, n) {
+            i += 1
+            continue
+        }
+        let last = part.faces.len() - 1
+        let moved = part.faces[last]
+        part.faces[i] = moved
+        part.faces.truncate(last)
+        if n < 3 { continue }
+        let verts: Vec<u32> = [part.corners[from + k].v for k in 0..n]
+        for piece in formats.split_face(positions, verts) {
+            if piece.len() < 3 { continue }
+            let start = part.corners.len().to_u32()
+            for k in piece {
+                let c = part.corners[from + k.to_u64()]
+                part.corners.push(c)
+            }
+            part.faces.push(Face { start, count: piece.len().to_u32(), ..f })
+        }
+    }
+}
+
+@inline
+priv fn repeats(c: [Corner], from: u64, n: u64) -> bool {
+    if n <= 16 {
+        for i in 1..n { for j in 0..i { if c[from + i].v == c[from + j].v { return true } } }
+        return false
+    }
+    let sorted: Vec<u32> = [c[from + i].v for i in 0..n]
+    sorted.sort()
+    for i in 1..n { if sorted[i] == sorted[i - 1] { return true } }
+    false
+}
+
+priv fn make_mesh(mut part: Part, positions: [math.Vec3], uvs: [math.Vec2], normals: [math.Vec3], colors: [math.Vec3], mut local: Vec<u32>, o: Import) -> formats.Mesh {
+    let m = formats.Mesh { name: "" }
+    // Count first, so that vertices keep the order of the file.
+    for f in part.faces { for k in 0..f.count { local[part.corners[(f.start + k).to_u64()].v.to_u64()] = 0 } }
+    for e in part.edges {
+        local[e[0].to_u64()] = 0
+        local[e[1].to_u64()] = 0
+    }
+    for v in part.extra { local[v.to_u64()] = 0 }
+    let painted = !colors.is_empty()
+    for v in part.low.to_u64()..=part.high.to_u64() {
+        if local[v] == NONE { continue }
+        local[v] = m.positions.len().to_u32()
+        m.positions.push(positions[v])
+        if v >= colors.len() || colors[v].x < 0.0 { painted = false }
+    }
+    if painted {
+        let list: Vec<math.Vec4> = []
+        for v in part.low.to_u64()..=part.high.to_u64() {
+            if local[v] != NONE { list.push(math.Vec4 { x: colors[v].x, y: colors[v].y, z: colors[v].z, w: 1.0 }) }
+        }
+        m.attributes.push(formats.Attribute { name: "Color", domain: .Point, values: .Color(move list) })
+        m.active_color = "Color"
+    }
+    repair(mut part, positions)
+    let total: u64 = 0
+    for f in part.faces { total += f.count.to_u64() }
+    let with_normals = !normals.is_empty() && total > 0
+    let corner_verts: Vec<u32> = Vec.with_capacity(total)
+    let offsets: Vec<u32> = Vec.with_capacity(part.faces.len() + 1)
+    for f in part.faces {
+        offsets.push(corner_verts.len().to_u32())
+        for k in 0..f.count { corner_verts.push(local[part.corners[(f.start + k).to_u64()].v.to_u64()]) }
+    }
+    offsets.push(corner_verts.len().to_u32())
+    if !part.faces.is_empty() { m.face_offsets = move offsets }
+    m.corner_verts = move corner_verts
+    m.all_faces = true
+    m.material_index = [if f.material == NONE { 0 } else { f.material } for f in part.faces]
+    if !with_normals {
+        m.sharp_faces = [!f.smooth for f in part.faces]
+    } else {
+        let sharp: Vec<bool> = Vec.with_capacity(part.faces.len())
+        for f in 0..part.faces.len() {
+            let n = formats.newell(m.positions, m.corner_verts.view_of()[m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64()])
+            sharp.push(formats.vdot(n, n).sqrt() * 0.5 < 1.0e-12)
+        }
+        m.sharp_faces = move sharp
+    }
+    if !uvs.is_empty() { add_uvs(part, uvs, total, mut m) }
+    for e in part.edges { m.edges.push([local[e[0].to_u64()], local[e[1].to_u64()]]) }
+    if o.vertex_groups && !o.split_groups { add_groups(part, mut m) }
+    for v in part.low.to_u64()..=part.high.to_u64() { local[v] = NONE }
+    if with_normals {
+        let missing = false
+        let list: Vec<math.Vec3> = Vec.with_capacity(total)
+        for f in part.faces {
+            for k in 0..f.count {
+                let n = part.corners[(f.start + k).to_u64()].n
+                let v = if n == NONE { math.Vec3.ZERO } else { normals[n.to_u64()] }
+                if v == math.Vec3.ZERO { missing = true }
+                list.push(v)
+            }
+        }
+        m.corner_normals = move list
+        if missing { m.fill_zero_normals(false) }
+    }
+    if o.validate || part.broken { let _ = m.validate() } else { m.calc_edges() }
+    m
+}
+
+priv fn add_uvs(part: Part, uvs: [math.Vec2], total: u64, mut m: formats.Mesh) {
+    let any = false
+    let list: Vec<math.Vec2> = Vec.with_capacity(total)
+    for f in part.faces {
+        for k in 0..f.count {
+            let t = part.corners[(f.start + k).to_u64()].t
+            if t == NONE { list.push(math.Vec2.ZERO) } else {
+                any = true
+                list.push(uvs[t.to_u64()])
+            }
+        }
+    }
+    if !any { return }
+    m.attributes.push(formats.Attribute { name: "UVMap", domain: .Corner, values: .Vec2(move list) })
+    m.active_uv = "UVMap"
+}
+
+/// Every vertex of a face in a group gets the full weight.
+priv fn add_groups(part: Part, mut m: formats.Mesh) {
+    m.groups = part.groups.clone()
+    let used = false
+    let pairs: Vec<u64> = []
+    for f in 0..part.faces.len() {
+        let g = part.faces[f].group
+        if g == NONE || g.to_u64() >= part.groups.len() { continue }
+        used = true
+        for c in m.face_offsets[f].to_u64()..m.face_offsets[f + 1].to_u64() { pairs.push(m.corner_verts[c].to_u64() << 32 | g.to_u64()) }
+    }
+    if !used {
+        m.groups = []
+        return
+    }
+    pairs.sort()
+    let at: u64 = 0
+    m.weight_offsets.push(0)
+    for v in 0..m.positions.len() {
+        while at < pairs.len() && pairs[at] >> 32 == v {
+            if at == 0 || pairs[at] != pairs[at - 1] { m.weights.push(formats.Weight { group: pairs[at].to_u32(), weight: 1.0 }) }
+            at += 1
+        }
+        m.weight_offsets.push(m.weights.len().to_u32())
+    }
+}
+
+priv fn make_curve(part: Part, positions: [math.Vec3], weights: [f32], name: str, o: Import) -> formats.Curves {
+    let c = formats.Curves { name: name.clone() }
+    let n = part.points.len()
+    let most = std.num.min(part.degree, n.to_i64() - 1)
+    let degree = std.num.min(std.num.max(most, 1), 126).to_u64()
+    let (mode, cyclic) = formats.guess_knots(degree, part.points, part.knots, o.close_curves)
+    let keep = n - (if cyclic { formats.repeated_points(degree + 1, part.knots) } else { 0 })
+    if mode == .Custom && part.knots.len() != formats.knot_count(keep, degree + 1, cyclic) { mode = .Normal }
+    for i in 0..keep {
+        let v = part.points[i].to_u64()
+        c.positions.push(if v < positions.len() { positions[v] } else { math.Vec3.ZERO })
+        c.nurbs_weights.push(if v < weights.len() { weights[v] } else { 1.0 })
+        c.radii.push(1.0)
+        c.tilts.push(0.0)
+    }
+    c.offsets = [0, keep.to_u32()]
+    c.kinds = [.Nurbs]
+    c.cyclic = [cyclic]
+    c.orders = [(degree + 1).to_u32()]
+    c.knots = [mode]
+    if mode == .Custom { c.custom_knots = part.knots.clone() }
+    c.material_index = [0]
+    c
+}
+
+/// Reads an OBJ file and the material libraries it names. A library that is missing is a warning.
+pub fn read(path: str, o: Import) -> formats.Scene needs { std.sys.Fs } fails { std.sys.IoError, formats.Bad } {
+    let name = formats.stem(formats.base_name(path))
+    let parsed = formats.with_file<Parsed, formats.Bad>(path) { d => parse(d, name, o)? }?
+    let folder = formats.folder_of(path)
+    // Files in the wild count on the library with the name of the OBJ file being used as well.
+    let own = "${formats.stem(path)}.mtl"
+    if std.sys.Fs.exists(own) ?? false { add_library(mut parsed.libraries, formats.base_name(own)) }
+    let library: Vec<Mtl> = []
+    for l in parsed.libraries {
+        let file = if formats.is_absolute(l) { l.clone() } else { std.path.normalize("$folder$l") }
+        let bytes = std.sys.Fs.read(file) catch {
+            std.sys.IoError { .. } => {
+                parsed.warnings.push("cannot read the material library $file")
+                []
+            },
+        }
+        for m in parse_mtl(bytes) { library.push(m.clone()) }
+    }
+    let out = build(move parsed, library, folder, o)
+    find_textures(mut out, folder)
+    out
+}
+
+/// Blender looks for a texture beside the library, as written, with spaces for underscores, and by its
+/// bare name.
+priv fn find_textures(mut s: formats.Scene, folder: str) needs { std.sys.Fs } {
+    for i in 0..s.images.len() {
+        let path = s.images[i].path.clone()
+        if std.sys.Fs.exists(path) ?? false { continue }
+        for tried in [path.replace("_", " "), "$folder${formats.base_name(path)}"] {
+            if std.sys.Fs.exists(tried) ?? false {
+                s.images[i].name = formats.base_name(tried)
+                s.images[i].path = tried.clone()
+                break
+            }
+        }
+    }
+}

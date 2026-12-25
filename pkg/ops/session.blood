@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the ideas of source/blender/windowmanager/intern/wm_event_system.cc (wm_operator_invoke)
+// and editors/undo.
+
+namespace ops
+
+/// A document with the operators that work on it.
+pub struct Session { registry: Registry, context: Context, priv recent: Vec<Recipe> = [] }
+
+struct Recipe { rev: u64, label: str, calls: Vec<Call> }
+
+priv fn record(mut s: Session, calls: [Call]) {
+    let keep: Set<u64> = Set.new()
+    for step in s.context.doc.undo_steps() { keep.insert(step.rev) }
+    s.recent.retain { entry => keep.contains(entry.rev) }
+    if !s.context.files.read.is_empty() || !s.context.files.writes.is_empty() { return }
+    let steps = s.context.doc.undo_steps()
+    if steps.is_empty() { return }
+    let last = steps[steps.len() - 1]
+    if s.recent.len() >= 32 { s.recent.reverse(); s.recent.truncate(31); s.recent.reverse() }
+    s.recent.push(Recipe { rev: last.rev, label: last.label.clone(), calls: calls.to_vec() })
+}
+
+priv fn active_recipes(s: Session) -> Vec<u64> {
+    let steps = s.context.doc.undo_steps()
+    let indices: Vec<u64> = []
+    for i in 0..s.recent.len() {
+        for step in steps { if step.rev == s.recent[i].rev { indices.push(i); break } }
+    }
+    indices
+}
+
+pub fn Session.repeat_labels(s: Session) -> Vec<str> { [s.recent[i].label.clone() for i in active_recipes(s)] }
+
+priv fn repeat_at(mut s: Session, index: i32) -> Outcome fails { Error } {
+    let indices = active_recipes(s)
+    let i = if index == -1 { indices.len().saturating_sub(1) } else { index.to_u64() }
+    if i >= indices.len() { fail .Failed("No such command to repeat") }
+    let recipe = s.recent[indices[i]].clone()
+    s.run_all(recipe.calls, recipe.label)?
+}
+
+pub fn Session.new(move registry: Registry, move doc: core.Doc) -> Session {
+    let Registry { ops, types, by_id } = move registry
+    let context = Context.new(doc, types)
+    context.source.rev = context.doc.rev
+    Session { registry: Registry { ops, types: core.Types.new(), by_id }, context }
+}
+
+/// An operator to run and its properties: a struct value with the ones that differ from the
+/// defaults.
+@derive(Eq, Show)
+pub struct Call { id: str, args: core.Value = core.Value.None }
+
+/// What came of running an operator.
+@derive(Eq, Show)
+pub struct Outcome {
+    status: Status,
+    reports: Vec<Report>,
+    /// The revision before it ran. `Doc.changes` with this lists what it did.
+    since: u64,
+}
+
+/// Runs one operator as one undo step. Unless it finishes, the document is as it was.
+pub fn Session.run(mut s: Session, call: Call) -> Outcome fails { Error } {
+    let i = index_of(s.registry, call.id)?
+    let since = s.context.doc.rev
+    if !s.registry.ops[i].undo {
+        s.context.repeat_index = .None
+        let status = exec(s.registry.ops[i], mut s.context, call.args.clone())?
+        if status == .Finished && std.mem.take(mut s.context.repeat_index) is .Some(index) {
+            return repeat_at(mut s, index)?
+        }
+        return Outcome { status, reports: std.mem.take(mut s.context.reports), since }
+    }
+    s.context.doc.begin(s.registry.ops[i].name)
+    let ran: Result<Status, Error> = try exec(s.registry.ops[i], mut s.context, call.args.clone())
+    if ran is .Ok(.Finished) {
+        if s.context.doc.commit() { record(mut s, [call.clone()]) }
+    } else { give_up(mut s.context) }
+    match move ran {
+        .Ok(status) => Outcome { status, reports: std.mem.take(mut s.context.reports), since },
+        .Err(e) => fail e,
+    }
+}
+
+/// Runs a list of operators as one undo step. When one fails or is cancelled, none of them has
+/// happened.
+pub fn Session.run_all(mut s: Session, calls: [Call], label: str) -> Outcome fails { Error } {
+    group(mut s, calls, label, true)?
+}
+
+/// Preview on a scratch document, without affecting the real session's repeat list.
+pub fn Session.preview(mut s: Session, calls: [Call]) -> Outcome fails { Error } {
+    group(mut s, calls, "Preview", false)?
+}
+
+priv fn group(mut s: Session, calls: [Call], label: str, remember: bool) -> Outcome fails { Error } {
+    let since = s.context.doc.rev
+    s.context.doc.begin(label)
+    let ran = try run_steps(s.registry, mut s.context, calls)
+    if ran is .Ok(_) {
+        if s.context.doc.commit() && remember { record(mut s, calls) }
+    } else { give_up(mut s.context) }
+    match move ran {
+        .Ok(_) => Outcome { status: .Finished, reports: std.mem.take(mut s.context.reports), since },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_steps(r: Registry, mut c: Context, calls: [Call]) fails { Error } {
+    for at in 0..calls.len() {
+        let id = calls[at].id
+        let i = index_of(r, id) catch { e => fail .Step { at, id: id.clone(), why: "$e" } }
+        if !r.ops[i].undo { fail .Step { at, id: id.clone(), why: "it cannot be one of several steps; run it alone" } }
+        let status = exec(r.ops[i], mut c, calls[at].args.clone()) catch { Error.NotRead(path) => fail .NotRead(path.clone()), e => fail .Step { at, id: id.clone(), why: "$e" } }
+        if status == .Cancelled { fail .Step { at, id: id.clone(), why: "it found nothing to do" } }
+    }
+}
+
+priv fn give_up(mut c: Context) {
+    c.doc.rollback()
+    c.files.writes.clear()
+}
+
+priv fn exec(op: OpType, mut c: Context, move args: core.Value) -> Status fails { Error } {
+    let poll = op.poll
+    let refusal: Option<str> = poll(c).clone()
+    if refusal is .Some(why) { fail .Poll { id: op.id.clone(), why } }
+    let run = op.run
+    let ran: Result<Status, Error> = run(mut c, move args).clone()
+    match move ran {
+        .Ok(status) => status,
+        .Err(.Property { error, .. }) => fail .Property { id: op.id.clone(), error: error.clone() },
+        .Err(e) => fail e,
+    }
+}
+
+/// Runs an operator from inside another one, as part of its undo step.
+pub fn call<T: Operator>(mut c: Context, p: T) -> Status fails { Error } {
+    if Operator.op_poll<T>(c) is .Some(why) { fail .Failed(why) }
+    Operator.op_exec<T>(mut c, p)?
+}
+
+/// The files that running `calls` will read.
+pub fn Session.reads(s: Session, calls: [Call]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for call in calls {
+        let i = index_of(s.registry, call.id)?
+        let reads = s.registry.ops[i].reads
+        let paths: Result<Vec<str>, core.RnaError> = reads(call.args).clone()
+        match move paths {
+            .Ok(paths) => { for p in paths { if !out.contains(p) { out.push(p.clone()) } } },
+            .Err(error) => fail .Property { id: call.id.clone(), error },
+        }
+    }
+    out
+}
+
+/// Runs operators with the disk: reads what they ask for first and writes what they leave after.
+/// Several run as one undo step.
+pub fn Session.run_with_files(mut s: Session, calls: [Call], label: str) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let read: Vec<File> = []
+    let paths = s.reads(calls)?
+    for path in paths { read.push(read_file(path.clone())?) }
+    let missing: Vec<str> = []
+    let outcome = loop {
+        s.context.files = Files { read, missing: missing.clone() }
+        let ran: Result<Outcome, Error> = if calls.len() == 1 { try s.run(calls[0]) } else { try s.run_all(calls, label) }
+        match move ran {
+            .Ok(outcome) => break outcome,
+            .Err(.NotRead(path)) => {
+                read = std.mem.take(mut s.context.files.read)
+                // It starts over, and will say again what it had to say.
+                s.context.reports.clear()
+                match move try read_file(path.clone()) { .Ok(f) => read.push(f), .Err(_) => missing.push(path.clone()) }
+            },
+            .Err(e) => fail e,
+        }
+    }
+    let files = std.mem.replace(mut s.context.files, Files {})
+    for f in files.writes {
+        write_file(f) catch { e => {
+            // What was to be saved is not.
+            s.context.source.rev = 0
+            fail e
+        } }
+    }
+    outcome
+}
+
+priv fn read_file(move path: str) -> File needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail .Failed(cannot_read(path)) }
+    File { path, bytes }
+}
+
+priv fn write_file(f: File) needs { std.sys.Fs } fails { Error } {
+    if f.backup && (std.sys.Fs.exists(f.path) ?? false) {
+        let old = read_file(f.path.clone())?
+        std.sys.Fs.write_atomic("${f.path}1", old.bytes) catch { std.sys.IoError { .. } => fail .Failed("cannot write ${f.path}1, which keeps what ${f.path} held: nothing was saved") }
+    }
+    std.sys.Fs.write_atomic(f.path, f.bytes) catch { std.sys.IoError { .. } => fail .Failed("cannot write ${f.path}: check that the folder exists and that you may write there") }
+}

@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! F-curves: keyframes or samples, and the value they give at a time.
+//! Ported from blenkernel `fcurve.cc` and makesdna `DNA_anim_types.h`, `DNA_curve_types.h`.
+//! The enums list their cases in Blender's order, so `std.arena.Ordinal` gives Blender's numbers.
+namespace anim
+
+/// How a curve runs from a key to the next one (`eBezTriple_Interpolation`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Interp { Constant, Linear, Bezier, Back, Bounce, Circ, Cubic, Elastic, Expo, Quad, Quart, Quint, Sine }
+
+/// Which end of the segment the easing applies to (`eBezTriple_Easing`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Easing { Auto, In, Out, InOut }
+
+/// Handle types (`eBezTriple_Handle`). `AutoClamped` is what new keys get.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Handle { Free, Auto, Vector, Align, AutoClamped, AlignDoubleside }
+
+/// What a key stands for in the dope sheet (`eBezTriple_KeyframeType`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum KeyType { Keyframe, Extreme, Breakdown, Jitter, MovingHold, Generated }
+
+/// What a curve does before its first and after its last key (`eFCurve_Extend`).
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Extend { Constant, Linear }
+
+/// A key: a point and its two handles, `[time, value]` each.
+@derive(Copy, Eq, Show)
+pub struct Keyframe {
+    handle_left: [f32; 2],
+    co: [f32; 2],
+    handle_right: [f32; 2],
+    interp: Interp = .Bezier,
+    easing: Easing = .Auto,
+    left_type: Handle = .AutoClamped,
+    right_type: Handle = .AutoClamped,
+    key_type: KeyType = .Keyframe,
+    /// The handles are flat because the key is an extreme: smoothing leaves them alone.
+    auto_locked: bool = false,
+    select_left: bool = true,
+    select: bool = true,
+    select_right: bool = true,
+    back: f32 = 1.70158,
+    amplitude: f32 = 0.8,
+    period: f32 = 4.1,
+}
+
+pub struct Fcurve {
+    path: str = "",
+    index: i32 = 0,
+    /// Sorted by time. Used when there are any.
+    keys: Vec<Keyframe> = [],
+    /// `[time, value]` one frame apart, used when there are no keys.
+    samples: Vec<[f32; 2]> = [],
+    extend: Extend = .Constant,
+    /// `FCURVE_SMOOTH_CONT_ACCEL`: automatic handles without jumps in acceleration.
+    smooth: bool = true,
+    /// `FCURVE_INT_VALUES`: values are rounded.
+    int_values: bool = false,
+    /// `FCURVE_DISCRETE_VALUES`: no value between two keys.
+    discrete_values: bool = false,
+    selected: bool = true,
+    active: bool = false,
+    visible: bool = true,
+    disabled: bool = false,
+    mute: bool = false,
+    lock: bool = false,
+    modifiers_off: bool = false,
+    modifiers: Vec<Fmodifier> = [],
+    active_key: Option<u64> = .None,
+}
+
+/// A frame apart that still counts as the same key (`BEZT_BINARYSEARCH_THRESH`).
+pub const SAME_FRAME: f32 = 0.01
+
+@inline priv fn is_eqt(a: f32, b: f32, c: f32) -> bool { if a > b { a - b <= c } else { b - a <= c } }
+
+/// `BKE_fcurve_bezt_binarysearch_index_ex`: where `frame` is or would go, and whether a key is there.
+pub fn find_key(keys: [Keyframe], frame: f32, threshold: f32) -> (u64, bool) {
+    let n = keys.len()
+    if n == 0 { return (0, false) }
+    let first = keys[0].co[0]
+    if is_eqt(frame, first, threshold) { return (0, true) }
+    if frame < first { return (0, false) }
+    let last = keys[n - 1].co[0]
+    if is_eqt(frame, last, threshold) { return (n - 1, true) }
+    if frame > last { return (n, false) }
+    let start: i64 = 0
+    let end = n.to_i64()
+    while start <= end {
+        let mid = start + (end - start) / 2
+        let at = keys[mid.to_u64()].co[0]
+        if is_eqt(frame, at, threshold) { return (mid.to_u64(), true) }
+        if frame > at { start = mid + 1 } else { end = mid - 1 }
+    }
+    (start.to_u64(), false)
+}
+
+/// The value at a time, with modifiers. `evaluate_fcurve`
+pub fn Fcurve.evaluate(f: Fcurve, time: f32) -> f32 { eval_from(f, time, 0.0) }
+
+/// The value at a time without modifiers. `evaluate_fcurve_unmodified`
+pub fn Fcurve.evaluate_unmodified(f: Fcurve, time: f32) -> f32 {
+    if !f.keys.is_empty() { eval_keys(f, time) } else if !f.samples.is_empty() { eval_samples(f.samples, time) } else { 0.0 }
+}
+
+/// `evaluate_fcurve_ex`: `value` is what an empty curve starts with, which drivers use.
+priv fn eval_from(f: Fcurve, time: f32, value: f32) -> f32 {
+    let v = value
+    if f.modifiers.is_empty() || f.modifiers_off {
+        if !f.keys.is_empty() { v = eval_keys(f, time) } else if !f.samples.is_empty() { v = eval_samples(f.samples, time) }
+    } else {
+        v = eval_modified(f, time, value)
+    }
+    if f.int_values { std.f32.floor(v + 0.5) } else { v }
+}
+
+priv fn eval_keys(f: Fcurve, time: f32) -> f32 {
+    let keys = f.keys.view_of()
+    let last = keys.len() - 1
+    if time <= keys[0].co[0] { return extrapolate(f, 0, 1, 0, time) }
+    if keys[last].co[0] <= time { return extrapolate(f, last, if last > 0 { last - 1 } else { 0 }, 2, time) }
+    interpolate(f, time)
+}
+
+/// `fcurve_eval_keyframes_extrapolate`. `side` is 0 before the curve and 2 after it.
+priv fn extrapolate(f: Fcurve, end: u64, neighbour: u64, side: u8, time: f32) -> f32 {
+    let co = f.keys[end].co
+    let interp = f.keys[end].interp
+    if interp == .Constant || f.extend == .Constant || f.discrete_values { return co[1] }
+    if interp == .Linear {
+        if f.keys.len() == 1 { return co[1] }
+        let next = f.keys[neighbour].co
+        let fac = next[0] - co[0]
+        if fac == 0.0 { return co[1] }
+        return co[1] - ((next[1] - co[1]) / fac) * (co[0] - time)
+    }
+    let handle = if side == 0 { f.keys[end].handle_left } else { f.keys[end].handle_right }
+    let fac = co[0] - handle[0]
+    if fac == 0.0 { return co[1] }
+    co[1] - ((co[1] - handle[1]) / fac) * (co[0] - time)
+}
+
+/// `fcurve_eval_keyframes_interpolate`
+priv fn interpolate(f: Fcurve, time: f32) -> f32 {
+    let at = find_key(f.keys, time, 0.0001)
+    if at.1 { return f.keys[at.0].co[1] }
+    let next = f.keys.view_of()[at.0]
+    let prev = f.keys.view_of()[if at.0 > 0 { at.0 - 1 } else { at.0 }]
+    if absf(next.co[0] - time) < 1.0e-8 { return next.co[1] }
+    if time < prev.co[0] || next.co[0] < time { return 0.0 }
+    let begin = prev.co[1]
+    let change = next.co[1] - prev.co[1]
+    let duration = next.co[0] - prev.co[0]
+    let t = time - prev.co[0]
+    if prev.interp == .Constant || f.discrete_values || duration == 0.0 { return begin }
+    match prev.interp {
+        .Bezier => bezier_segment(prev.co, prev.handle_right, next.handle_left, next.co, time),
+        .Linear => change * t / duration + begin,
+        .Constant => begin,
+        .Back => ease_back(prev.easing, t, begin, change, duration, prev.back),
+        .Bounce => ease_bounce(prev.easing, t, begin, change, duration),
+        .Circ => ease_circ(prev.easing, t, begin, change, duration),
+        .Cubic => ease_cubic(prev.easing, t, begin, change, duration),
+        .Elastic => ease_elastic(prev.easing, t, begin, change, duration, prev.amplitude, prev.period),
+        .Expo => ease_expo(prev.easing, t, begin, change, duration),
+        .Quad => ease_quad(prev.easing, t, begin, change, duration),
+        .Quart => ease_quart(prev.easing, t, begin, change, duration),
+        .Quint => ease_quint(prev.easing, t, begin, change, duration),
+        .Sine => ease_sine(prev.easing, t, begin, change, duration),
+    }
+}
+
+priv fn bezier_segment(v1: [f32; 2], v2: [f32; 2], v3: [f32; 2], v4: [f32; 2], time: f32) -> f32 {
+    if absf(v1[1] - v4[1]) < FLT_EPSILON && absf(v2[1] - v3[1]) < FLT_EPSILON && absf(v3[1] - v4[1]) < FLT_EPSILON { return v1[1] }
+    let h = correct_handles(v1, v2, v3, v4)
+    let root = find_zero(time, v1[0], h.0[0], h.1[0], v4[0])
+    if !root.1 { return 0.0 }
+    let t = root.0
+    let c0 = v1[1]
+    let c1 = 3.0 * (h.0[1] - v1[1])
+    let c2 = 3.0 * (v1[1] - 2.0 * h.0[1] + h.1[1])
+    let c3 = v4[1] - v1[1] + 3.0 * (h.0[1] - h.1[1])
+    c0 + t * c1 + t * t * c2 + t * t * t * c3
+}
+
+/// `BKE_fcurve_correct_bezpart`: the two inner handles, shortened so that time never runs back.
+priv fn correct_handles(v1: [f32; 2], v2: [f32; 2], v3: [f32; 2], v4: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    let h1: [f32; 2] = [v1[0] - v2[0], v1[1] - v2[1]]
+    let h2: [f32; 2] = [v4[0] - v3[0], v4[1] - v3[1]]
+    let len = v4[0] - v1[0]
+    let len1 = absf(h1[0])
+    let len2 = absf(h2[0])
+    let a = v2
+    let b = v3
+    if len1 + len2 == 0.0 { return (a, b) }
+    if len1 > len {
+        let fac = len / len1
+        a = [v1[0] - fac * h1[0], v1[1] - fac * h1[1]]
+    }
+    if len2 > len {
+        let fac = len / len2
+        b = [v4[0] - fac * h2[0], v4[1] - fac * h2[1]]
+    }
+    (a, b)
+}
+
+@inline priv fn cube_root(d: f64) -> f64 {
+    if d == 0.0 { 0.0 } else if d < 0.0 { -std.f64.exp(std.f64.ln(-d) / 3.0) } else { std.f64.exp(std.f64.ln(d) / 3.0) }
+}
+@inline priv fn in_segment(o: f32) -> bool { o >= -1.0e-10f32 && o <= 1.000001 }
+
+/// `findzero` and `solve_cubic`: the first root between the two ends, and whether there is one.
+priv fn find_zero(x: f32, q0: f32, q1: f32, q2: f32, q3: f32) -> (f32, bool) {
+    let c0 = (q0 - x).to_f64()
+    let c1 = (3.0 * (q1 - q0)).to_f64()
+    let c2 = (3.0 * (q0 - 2.0 * q1 + q2)).to_f64()
+    let c3 = (q3 - q0 + 3.0 * (q1 - q2)).to_f64()
+    if c3 != 0.0 {
+        let a = c2 / c3 / 3.0
+        let b = c1 / c3
+        let c = c0 / c3
+        let p = b / 3.0 - a * a
+        let q = (2.0 * a * a * a - a * b + c) / 2.0
+        let d = q * q + p * p * p
+        if d > 0.0 {
+            let t = std.f64.sqrt(d)
+            let o = (cube_root(-q + t) + cube_root(-q - t) - a).to_f32()
+            return (o, in_segment(o))
+        }
+        if d == 0.0 {
+            let t = cube_root(-q)
+            let o = (2.0 * t - a).to_f32()
+            if in_segment(o) { return (o, true) }
+            o = (-t - a).to_f32()
+            return (o, in_segment(o))
+        }
+        let phi = std.f64.acos(-q / std.f64.sqrt(-(p * p * p)))
+        let t = std.f64.sqrt(-p)
+        let cp = std.f64.cos(phi / 3.0)
+        let cq = std.f64.sqrt(3.0 - 3.0 * cp * cp)
+        let o = (2.0 * t * cp - a).to_f32()
+        if in_segment(o) { return (o, true) }
+        o = (-t * (cp + cq) - a).to_f32()
+        if in_segment(o) { return (o, true) }
+        o = (-t * (cp - cq) - a).to_f32()
+        return (o, in_segment(o))
+    }
+    if c2 != 0.0 {
+        let p = c1 * c1 - 4.0 * c2 * c0
+        if p > 0.0 {
+            let r = std.f64.sqrt(p)
+            let o = ((-c1 - r) / (2.0 * c2)).to_f32()
+            if in_segment(o) { return (o, true) }
+            o = ((-c1 + r) / (2.0 * c2)).to_f32()
+            return (o, in_segment(o))
+        }
+        if p == 0.0 {
+            let o = (-c1 / (2.0 * c2)).to_f32()
+            return (o, in_segment(o))
+        }
+        return (0.0, false)
+    }
+    if c1 != 0.0 {
+        let o = (-c0 / c1).to_f32()
+        return (o, in_segment(o))
+    }
+    (0.0, c0 == 0.0)
+}
+
+/// `fcurve_eval_samples`
+priv fn eval_samples(s: [[f32; 2]], time: f32) -> f32 {
+    let last = s.len() - 1
+    if s[0][0] >= time { return s[0][1] }
+    if s[last][0] <= time { return s[last][1] }
+    let t = absf(time - std.f32.floor(time))
+    let i = (time.to_i32() - s[0][0].to_i32()).to_u64()
+    if t != 0.0 && t < 1.0 { (1.0 - t) * s[i][1] + (1.0 - (1.0 - t)) * s[i + 1][1] } else { s[i][1] }
+}

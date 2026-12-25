@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Blender 5.3.1: source/blender/nodes/composite/nodes/node_composite_transform.cc,
+// node_composite_translate.cc, node_composite_rotate.cc, node_composite_scale.cc,
+// node_composite_flip.cc and node_composite_crop.cc.
+
+namespace pixels.comp
+
+/// How an image is read where it does not meet the pixel grid: the Sampling panel of the nodes.
+@derive(Copy, Eq, Show)
+pub struct Sampling {
+    pub interpolation: Interpolation = .Bilinear
+    pub extension_x: Extension = .Clip
+    pub extension_y: Extension = .Clip
+}
+
+/// Moves the image in the compositor's space, on top of the transform it has. No pixel changes until
+/// the image meets another one: Result::transform with the options for realization.
+pub fn Result.placed(move r: Result, by: Mat3, how: Sampling) -> Result {
+    let out = move r
+    out.domain.transform = by.mul(out.domain.transform)
+    out.domain.interpolation = how.interpolation
+    out.domain.extension_x = how.extension_x
+    out.domain.extension_y = how.extension_y
+    out
+}
+
+/// Mat3.loc_rot_scale with the sine and cosine rounded once from f64, which gives the bits of the C
+/// library's sinf and cosf. std.f32.sin is one unit off for some angles, and that shows in a bicubic
+/// sample near a bright spot.
+pub fn place_matrix(x: f32, y: f32, angle: f32, scale_x: f32, scale_y: f32) -> Mat3 {
+    let c = std.f64.cos(angle.to_f64()).to_f32()
+    let s = std.f64.sin(angle.to_f64()).to_f32()
+    Mat3 { m: [c * scale_x, s * scale_x, 0.0, (0.0 - s) * scale_y, c * scale_y, 0.0, x, y, 1.0] }
+}
+
+@derive(Copy)
+pub struct TransformOptions {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// In radians.
+    pub angle: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub sampling: Sampling = Sampling {}
+}
+
+/// The Transform node. The image keeps its kind.
+pub fn transform(move image: Result, o: TransformOptions) -> Result {
+    (move image).placed(place_matrix(o.x, o.y, o.angle, o.scale, o.scale), o.sampling)
+}
+
+/// The Translate node. The image keeps its kind.
+pub fn translate(move image: Result, x: f32, y: f32, how: Sampling) -> Result {
+    (move image).placed(Mat3.location(x, y), how)
+}
+
+/// The Rotate node, with the angle in radians. The image keeps its kind.
+pub fn rotate(move image: Result, angle: f32, how: Sampling) -> Result {
+    (move image).placed(place_matrix(0.0, 0.0, angle, 1.0, 1.0), how)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScaleType {
+    Relative,
+    Absolute,
+    /// "Scene Size": by the resolution percentage of the render settings.
+    RenderPercent,
+    RenderSize,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScaleFrame { Stretch, Fit, Crop }
+
+@derive(Copy)
+pub struct ScaleOptions {
+    pub kind: ScaleType = .Relative
+    pub frame: ScaleFrame = .Stretch
+    pub sampling: Sampling = Sampling {}
+    /// The size of the compositing domain, for `RenderSize`.
+    pub render_width: i64 = 1920
+    pub render_height: i64 = 1080
+    /// 1 for a render at 100%.
+    pub render_percent: f32 = 1.0
+}
+
+/// The Scale node. `x` and `y` are factors, or pixels with `Absolute`. When one of them is an image
+/// and the type is `Relative`, the image is resampled on the domain of that input.
+pub fn scale(move image: Result, x: Result, y: Result, o: ScaleOptions) -> Result needs { std.tasks.Tasks } {
+    let input = if image.kind is .Color { move image } else { image.converted(.Color) }
+    if (o.kind is .Relative) && !(x.single && y.single) { return scale_variable(move input, x, y, o.sampling) }
+    let w = input.domain.display.x.to_f32()
+    let h = input.domain.display.y.to_f32()
+    let fx = o.render_width.to_f32() / w
+    let fy = o.render_height.to_f32() / h
+    let (sx, sy) = match o.kind {
+        .Relative => (scale_single(x), scale_single(y)),
+        .Absolute => (scale_single(x) / w, scale_single(y) / h),
+        .RenderPercent => (o.render_percent, o.render_percent),
+        .RenderSize => match o.frame {
+            .Stretch => (fx, fy),
+            .Fit => {
+                let s = std.f32.min(fx, fy)
+                (s, s)
+            },
+            .Crop => {
+                let s = std.f32.max(fx, fy)
+                (s, s)
+            },
+        },
+    }
+    (move input).placed(Mat3.scale(sx, sy), o.sampling)
+}
+
+/// A single factor as a float; an image where one value is expected counts as zero.
+priv fn scale_single(r: Result) -> f32 {
+    if !r.single { return 0.0 }
+    std.simd.f32x4.lane(convert_px(r.load(0, 0), r.kind, .Float), 0)
+}
+
+priv fn scale_variable(move image: Result, x: Result, y: Result, how: Sampling) -> Result needs { std.tasks.Tasks } {
+    if image.single { return move image }
+    let on = Common.new()
+    on.add(x, 0)
+    on.add(y, 1)
+    let domain = on.domain()
+    let x_own = prepare(x, .Float, domain)
+    let x = pick(x_own, x)
+    let y_own = prepare(y, .Float, domain)
+    let y = pick(y_own, y)
+    let out = Result.new(.Color, domain, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { j, mut dst => scale_row(image, x, y, how, domain.data, j.to_i64(), mut dst) }
+    out
+}
+
+priv fn scale_row(image: Result, sx: Result, sy: Result, how: Sampling, size: Size, y: i64, mut dst: [f32]) {
+    let v = (y.to_f32() + 0.5) / size.y.to_f32()
+    let w = size.x.to_f32()
+    for x in 0..size.x {
+        let u = (x.to_f32() + 0.5) / w
+        let su = 0.5 + (u - 0.5) / std.f32.max(sx.load1(x, y), 0.0001)
+        let sv = 0.5 + (v - 0.5) / std.f32.max(sy.load1(x, y), 0.0001)
+        store_px(mut dst, 4, x, image.sample(su, sv, how.interpolation, how.extension_x, how.extension_y))
+    }
+}
+
+/// An image input as the nodes with one image take it: a colour, upright and unscaled in its own
+/// place.
+priv fn transform_input(image: Result) -> Option<Result> needs { std.tasks.Tasks } {
+    prepare(image, .Color, image.domain.realized(false))
+}
+
+/// The Flip node: mirrors left and right with `flip_x`, top and bottom with `flip_y`.
+pub fn flip(image: Result, flip_x: bool, flip_y: bool) -> Result needs { std.tasks.Tasks } {
+    let own = transform_input(image)
+    let input = pick(own, image)
+    if input.single || !(flip_x || flip_y) { return input.to_owned() }
+    let out = Result.new(.Color, input.domain, false)
+    let row = out.stride()
+    let w = out.w()
+    let h = out.h()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { y, mut dst =>
+        let from = if flip_y { h - 1 - y.to_i64() } else { y.to_i64() }
+        for x in 0..w { store_px(mut dst, 4, x, input.load(if flip_x { w - 1 - x } else { x }, from)) }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct CropOptions {
+    /// The lower left corner of the region.
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: i64 = 1920
+    pub height: i64 = 1080
+    /// Keeps the size and makes everything outside the region transparent.
+    pub alpha_crop: bool = false
+}
+
+/// The Crop node. The region counts pixels of the image after its rotation and scale; what lies
+/// outside the image is left out.
+pub fn crop(image: Result, o: CropOptions) -> Result needs { std.tasks.Tasks } {
+    let own = transform_input(image)
+    let input = pick(own, image)
+    if input.single { return input.to_owned() }
+    let w = input.w()
+    let h = input.h()
+    let x0 = std.num.clamp(o.x, 0, w - 1)
+    let y0 = std.num.clamp(o.y, 0, h - 1)
+    let x1 = std.num.min(w, x0 + std.num.max(1, o.width))
+    let y1 = std.num.min(h, y0 + std.num.max(1, o.height))
+    if x0 == 0 && y0 == 0 && x1 == w && y1 == h { return input.to_owned() }
+    if o.alpha_crop {
+        let out = Result.new(.Color, input.domain, false)
+        let row = out.stride()
+        let d = out.pixels_mut()
+        std.tasks.par_for_chunks_mut(mut d, row) { j, mut dst =>
+            let y = j.to_i64()
+            if y >= y0 && y < y1 {
+                for x in x0..x1 { store_px(mut dst, 4, x, input.load(x, y)) }
+            }
+        }
+        return out
+    }
+    let out = Result.new(.Color, Domain { transform: input.domain.transform, ..Domain.of(Size { x: x1 - x0, y: y1 - y0 }) }, false)
+    let row = out.stride()
+    let d = out.pixels_mut()
+    std.tasks.par_for_chunks_mut(mut d, row) { j, mut dst =>
+        for x in x0..x1 { store_px(mut dst, 4, x - x0, input.load(x, y0 + j.to_i64())) }
+    }
+    out
+}

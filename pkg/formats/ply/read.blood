@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blender/source/blender/io/ply/importer: ply_import.cc, ply_import_buffer.cc,
+// ply_import_data.cc, ply_import_mesh.cc and ply_import_gsplat.cc.
+
+namespace formats.ply
+
+/// How the file stores colours.
+@derive(Copy, Eq, Show)
+pub enum Colors { None, Srgb, Linear }
+
+/// The options of `wm.ply_import`, with its defaults.
+pub struct Import {
+    pub forward: formats.Axis = .Y
+    pub up: formats.Axis = .Z
+    pub scale: f32 = 1.0
+    /// Metres per unit of the scene it goes into, when its units should count; else 1.
+    pub scene_unit: f32 = 1.0
+    pub colors: Colors = .Srgb
+    /// Other vertex properties become attributes.
+    pub attributes: bool = true
+    /// Join vertices closer than 0.0001.
+    pub merge: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Kind { None, Char, Uchar, Short, Ushort, Int, Uint, Float, Double }
+
+@derive(Copy, Eq)
+enum Layout { Text, Little, Big }
+
+struct Property { name: str, kind: Kind, list: Option<Kind> }
+
+struct Element { name: str, count: u64, properties: Vec<Property>, stride: u64 }
+
+struct Header { layout: Layout, elements: Vec<Element>, end: u64 }
+
+/// What a file holds before it becomes a mesh or a point cloud.
+struct Data {
+    positions: Vec<math.Vec3> = []
+    normals: Vec<math.Vec3> = []
+    colors: Vec<math.Vec4> = []
+    uvs: Vec<math.Vec2> = []
+    names: Vec<str> = []
+    columns: Vec<Vec<f32>> = []
+    edges: Vec<[u32; 2]> = []
+    corners: Vec<u32> = []
+    sizes: Vec<u32> = []
+    warnings: Vec<str> = []
+}
+
+priv fn size_of(k: Kind) -> u64 { match k { .None => 0, .Char | .Uchar => 1, .Short | .Ushort => 2, .Int | .Uint | .Float => 4, .Double => 8 } }
+
+/// What full scale is in a property that holds a colour.
+priv fn full(k: Kind) -> f32 {
+    match k { .Char => 127.0, .Uchar => 255.0, .Short => 32767.0, .Ushort => 65535.0, .Int => 2_147_483_647.0, .Uint => 4_294_967_295.0, _ => 1.0 }
+}
+
+priv fn kind_named(s: str) -> Kind {
+    match s {
+        "uchar" | "uint8" => .Uchar,
+        "char" | "int8" => .Char,
+        "ushort" | "uint16" => .Ushort,
+        "short" | "int16" => .Short,
+        "uint" | "uint32" => .Uint,
+        "int" | "int32" => .Int,
+        "float" | "float32" => .Float,
+        "double" | "float64" => .Double,
+        _ => .None,
+    }
+}
+
+priv fn no(at: u64, why: str) -> formats.Bad { formats.bad("PLY", at, why) }
+
+/// End of the line at `at` without its carriage return, and where the next one starts.
+@inline
+priv fn line_at(d: [u8], at: u64) -> (u64, u64) {
+    let end = std.bytes.find_byte(d, at, d.len(), '\n')
+    let stop = if end > at && d[end - 1] == '\r' { end - 1 } else { end }
+    (stop, std.num.min(end + 1, d.len()))
+}
+
+priv fn begins(d: [u8], at: u64, end: u64, word: str) -> Option<u64> {
+    if end - at < word.len() { return .None }
+    for i in 0..word.len() { if d[at + i] != word.byte(i) { return .None } }
+    .Some(at + word.len())
+}
+
+priv fn word_at(d: [u8], from: u64, end: u64) -> (str, u64) {
+    let a = formats.skip_space(d, from, end)
+    let b = formats.skip_word(d, a, end)
+    (formats.text_of(d[a..b]), b)
+}
+
+priv fn header(d: [u8]) -> Header fails { formats.Bad } {
+    let at: u64 = 0
+    while at < d.len() && d[at] == '\n' { at += 1 }
+    let (end, next) = line_at(d, at)
+    if d[at..end] != b"ply" { fail no(at, "the file does not start with 'ply'") }
+    let out = Header { layout: .Text, elements: [], end: 0 }
+    at = next
+    loop {
+        if at >= d.len() { fail no(at, "the header has no end_header") }
+        let start = at
+        let (e, n) = line_at(d, at)
+        at = n
+        if begins(d, start, e, "format") is .Some(p) {
+            let (word, _) = word_at(d, p, e)
+            out.layout = if word.starts_with("ascii") { .Text } else if word.starts_with("binary_big_endian") { .Big } else if word.starts_with("binary_little_endian") { .Little } else { fail no(start, "unknown format '$word'") }
+        } else if begins(d, start, e, "element") is .Some(p) {
+            let (name, q) = word_at(d, p, e)
+            let (_, w) = word_at(d, q, e)
+            let from = formats.skip_space(d, q, e)
+            let r = formats.scan_i32(d, from, e)
+            if !r.ok || r.next != w || r.value < 0 { fail no(start, "element $name has no valid count") }
+            out.elements.push(Element { name, count: r.value.to_u64(), properties: [], stride: 0 })
+        } else if begins(d, start, e, "property") is .Some(p) {
+            if out.elements.is_empty() { fail no(start, "a property comes before any element") }
+            let q = formats.skip_space(d, p, e)
+            let list: Option<Kind> = .None
+            if begins(d, q, e, "list") is .Some(r) {
+                let (count, s) = word_at(d, r, e)
+                list = .Some(kind_named(count))
+                q = s
+            }
+            let (kind, r) = word_at(d, q, e)
+            let (name, _) = word_at(d, r, e)
+            let k = kind_named(kind)
+            if list is .Some(.None) {
+                list = .Some(.Uint)
+                k = .None
+            }
+            out.elements[out.elements.len() - 1].properties.push(Property { name, kind: k, list })
+        } else if begins(d, start, e, "end_header") is .Some(_) { break }
+        else if start == e || (d[start] >= '0' && d[start] <= '9') || d[start] == '-' { fail no(start, "the header has no end_header") }
+    }
+    out.end = at
+    for i in 0..out.elements.len() { out.elements[i].stride = fixed_size(out.elements[i]) }
+    out
+}
+
+/// Bytes of a row, 0 when a list makes rows differ.
+priv fn fixed_size(e: Element) -> u64 {
+    let total: u64 = 0
+    for p in e.properties {
+        if p.list is .Some(_) { return 0 }
+        total += size_of(p.kind)
+    }
+    total
+}
+
+@inline(always)
+priv fn word16(d: [u8], at: u64, big: bool) -> u32 { if big { d[at].to_u32() << 8 | d[at + 1].to_u32() } else { d[at].to_u32() | d[at + 1].to_u32() << 8 } }
+
+@inline(always)
+priv fn word32(d: [u8], at: u64, big: bool) -> u32 {
+    let w: [u8] = d[at..at + 4]
+    if big { w[0].to_u32() << 24 | w[1].to_u32() << 16 | w[2].to_u32() << 8 | w[3].to_u32() } else { w[0].to_u32() | w[1].to_u32() << 8 | w[2].to_u32() << 16 | w[3].to_u32() << 24 }
+}
+
+priv fn word64(d: [u8], at: u64, big: bool) -> u64 {
+    let a = word32(d, at, big).to_u64()
+    let b = word32(d, at + 4, big).to_u64()
+    if big { a << 32 | b } else { b << 32 | a }
+}
+
+/// A number as f64, which holds every 32-bit integer.
+@inline
+priv fn value(d: [u8], at: u64, k: Kind, big: bool) -> f64 {
+    match k {
+        .None => 0.0,
+        .Char => d[at].to_i8().to_f64(),
+        .Uchar => d[at].to_f64(),
+        .Short => word16(d, at, big).to_u16().to_i16().to_f64(),
+        .Ushort => word16(d, at, big).to_f64(),
+        .Int => word32(d, at, big).to_i32().to_f64(),
+        .Uint => word32(d, at, big).to_f64(),
+        .Float => std.f32.from_bits(word32(d, at, big)).to_f64(),
+        .Double => std.f64.from_bits(word64(d, at, big)),
+    }
+}
+
+/// A list length or vertex index. What does not fit becomes the largest number, which later checks
+/// refuse; negative integers wrap, as in C.
+@inline
+priv fn index_value(d: [u8], at: u64, k: Kind, big: bool) -> u32 {
+    match k {
+        .Int | .Uint => word32(d, at, big),
+        .Uchar => d[at].to_u32(),
+        .Char => d[at].to_i8().to_i32().to_u32(),
+        .Short => word16(d, at, big).to_u16().to_i16().to_i32().to_u32(),
+        .Ushort => word16(d, at, big),
+        _ => {
+            let v = value(d, at, k, big)
+            if v >= 0.0 && v < 4_294_967_295.0 { v.to_u32() } else { 0xffff_ffff }
+        },
+    }
+}
+
+priv fn index_of(e: Element, name: str) -> Option<u64> {
+    for i in 0..e.properties.len() { if e.properties[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn pair_of(e: Element, a: str, b: str) -> Option<[u64; 2]> {
+    let .Some(x) = index_of(e, a) else { return .None }
+    let .Some(y) = index_of(e, b) else { return .None }
+    .Some([x, y])
+}
+
+priv fn three_of(e: Element, a: str, b: str, c: str) -> Option<[u64; 3]> {
+    let .Some(p) = pair_of(e, a, b) else { return .None }
+    let .Some(z) = index_of(e, c) else { return .None }
+    .Some([p[0], p[1], z])
+}
+
+const STANDARD: [str; 12] = ["x", "y", "z", "nx", "ny", "nz", "red", "green", "blue", "alpha", "s", "t"]
+const RESERVED: [str; 7] = [".corner", ".edge", ".select", ".sculpt", ".hide", ".uv", ".a_"]
+
+priv fn is_plain(name: str) -> bool {
+    if name.is_empty() || name == ".reference_index" { return false }
+    for s in STANDARD { if s == name { return false } }
+    for s in RESERVED { if name.starts_with(s) { return false } }
+    true
+}
+
+/// Which properties of a vertex mean what.
+@derive(Copy)
+struct Use { at: [u64; 3], normal: Option<[u64; 3]>, color: Option<[u64; 3]>, alpha: Option<u64>, uv: Option<[u64; 2]> }
+
+priv fn vertices(d: [u8], from: u64, h: Header, e: Element, mut out: Data) -> u64 fails { formats.Bad } {
+    let .Some(at) = three_of(e, "x", "y", "z") else { fail no(from, "the vertices have no positions") }
+    let use = Use { at, normal: three_of(e, "nx", "ny", "nz"), color: three_of(e, "red", "green", "blue"), alpha: index_of(e, "alpha"), uv: pair_of(e, "s", "t") }
+    let extra: Vec<u64> = []
+    for i in 0..e.properties.len() {
+        if e.properties[i].list is .None && is_plain(e.properties[i].name) {
+            extra.push(i)
+            out.names.push(e.properties[i].name.clone())
+            out.columns.push([])
+        }
+    }
+    let next = from
+    if h.layout == .Text { next = text_vertices(d, from, e, use, extra, mut out)? } else { next = binary_vertices(d, from, h.layout == .Big, e, use, extra, mut out)? }
+    if use.color is .Some(c) {
+        let k = [full(e.properties[c[0]].kind), full(e.properties[c[1]].kind), full(e.properties[c[2]].kind)]
+        let a: f32 = if use.alpha is .Some(i) { full(e.properties[i].kind) } else { 1.0 }
+        for v in mut out.colors { v = math.Vec4 { x: v.x / k[0], y: v.y / k[1], z: v.z / k[2], w: v.w / a } }
+    }
+    next
+}
+
+priv fn put_vertex(mut out: Data, use: Use, extra: [u64], row: [f32]) {
+    out.positions.push(math.Vec3 { x: row[use.at[0]], y: row[use.at[1]], z: row[use.at[2]] })
+    if use.normal is .Some(n) { out.normals.push(math.Vec3 { x: row[n[0]], y: row[n[1]], z: row[n[2]] }) }
+    if use.color is .Some(c) { out.colors.push(math.Vec4 { x: row[c[0]], y: row[c[1]], z: row[c[2]], w: if use.alpha is .Some(a) { row[a] } else { 1.0 } }) }
+    if use.uv is .Some(t) { out.uvs.push(math.Vec2 { x: row[t[0]], y: row[t[1]] }) }
+    for i in 0..extra.len() { out.columns[i].push(row[extra[i]]) }
+}
+
+priv fn binary_vertices(d: [u8], from: u64, big: bool, e: Element, use: Use, extra: [u64], mut out: Data) -> u64 fails { formats.Bad } {
+    if e.count == 0 { return from }
+    if e.stride == 0 { fail no(from, "vertices with list properties are not supported") }
+    let need = e.count * e.stride
+    if need > d.len() - from { fail no(d.len(), "the file ends inside of its ${e.count} vertices") }
+    let offsets: Vec<u64> = []
+    let total: u64 = 0
+    for p in e.properties {
+        offsets.push(total)
+        total += size_of(p.kind)
+    }
+    out.positions = Vec.with_capacity(e.count)
+    let plain = !big
+    for i in use.at { if e.properties[i].kind != .Float { plain = false } }
+    if plain && use.normal is .None && use.color is .None && use.uv is .None && extra.is_empty() {
+        let (a, b, c) = (offsets[use.at[0]], offsets[use.at[1]], offsets[use.at[2]])
+        for i in 0..e.count {
+            let r: [u8] = d[from + i * e.stride..from + (i + 1) * e.stride]
+            out.positions.push(math.Vec3 { x: std.f32.from_bits(word32(r, a, false)), y: std.f32.from_bits(word32(r, b, false)), z: std.f32.from_bits(word32(r, c, false)) })
+        }
+        return from + need
+    }
+    let row: Vec<f32> = Vec.filled(e.properties.len(), 0.0)
+    for i in 0..e.count {
+        let r: [u8] = d[from + i * e.stride..from + (i + 1) * e.stride]
+        for k in 0..row.len() {
+            let kind = e.properties[k].kind
+            row[k] = if kind == .Float { std.f32.from_bits(word32(r, offsets[k], big)) } else { value(r, offsets[k], kind, big).to_f32() }
+        }
+        put_vertex(mut out, use, extra, row)
+    }
+    from + need
+}
+
+/// Reads a row of numbers. Lists are skipped and count as zero.
+priv fn text_row(d: [u8], from: u64, end: u64, e: Element, mut row: Vec<f64>) {
+    let at = from
+    for i in 0..e.properties.len() {
+        if e.properties[i].list is .Some(_) {
+            let (count, p) = text_int(d, at, end)
+            at = p
+            let k: i64 = 0
+            while k < count && at < end {
+                at = formats.skip_word(d, formats.skip_space(d, at, end), end)
+                k += 1
+            }
+            row[i] = 0.0
+        } else {
+            at = formats.skip_space(d, at, end)
+            if at < end && d[at] == '+' { at += 1 }
+            let r = formats.scan_f64(d, at, end)
+            row[i] = if r.ok { r.value } else { 0.0 }
+            at = r.next
+        }
+    }
+}
+
+priv fn text_int(d: [u8], from: u64, end: u64) -> (i64, u64) {
+    let at = formats.skip_space(d, from, end)
+    if at < end && d[at] == '+' { at += 1 }
+    let r = formats.scan_i32(d, at, end)
+    (if r.ok { r.value } else { 0 }, r.next)
+}
+
+priv fn text_vertices(d: [u8], from: u64, e: Element, use: Use, extra: [u64], mut out: Data) -> u64 fails { formats.Bad } {
+    let at = from
+    let row: Vec<f64> = Vec.filled(e.properties.len(), 0.0)
+    let small: Vec<f32> = Vec.filled(e.properties.len(), 0.0)
+    for _ in 0..e.count {
+        let (end, next) = line_at(d, at)
+        if end == at { fail no(at, "the file ends inside of its ${e.count} vertices") }
+        text_row(d, at, end, e, mut row)
+        for i in 0..row.len() { small[i] = row[i].to_f32() }
+        put_vertex(mut out, use, extra, small)
+        at = next
+    }
+    at
+}
+
+/// Where a property ends, or none when the file ends first.
+priv fn skip_binary(d: [u8], at: u64, p: Property, big: bool) -> Option<u64> {
+    let n: u64 = 1
+    let from = at
+    if p.list is .Some(k) {
+        if size_of(k) > d.len() - at { return .None }
+        n = index_value(d, at, k, big).to_u64()
+        from += size_of(k)
+    }
+    if n * size_of(p.kind) > d.len() - from { return .None }
+    .Some(from + n * size_of(p.kind))
+}
+
+priv fn faces(d: [u8], from: u64, h: Header, e: Element, mut out: Data) -> u64 fails { formats.Bad } {
+    let found = index_of(e, "vertex_indices")
+    if found is .None { found = index_of(e, "vertex_index") }
+    if found is .None && e.properties.len() == 1 { found = .Some(0) }
+    let .Some(k) = found else { fail no(from, "the faces have no vertex indices") }
+    let .Some(counted) = e.properties[k].list else { fail no(from, "the vertex indices of the faces are not a list") }
+    if h.layout == .Text { return text_faces(d, from, e, k, mut out)? }
+    let big = h.layout == .Big
+    let kind = e.properties[k].kind
+    let size = size_of(kind)
+    let at = from
+    let few: u64 = 0
+    // The common layout: a byte of count and 32-bit indices, nothing else.
+    let plain = e.properties.len() == 1 && counted == .Uchar && size == 4 && kind != .Float
+    let room = std.num.min(e.count, d.len() - from)
+    out.sizes.reserve(room)
+    out.corners.reserve(std.num.min(room * 4, (d.len() - from) / std.num.max(size, 1)))
+    for i in 0..e.count {
+        let n: u64 = 0
+        if plain {
+            if at >= d.len() { fail no(at, "the file ends inside of face $i of ${e.count}") }
+            n = d[at].to_u64()
+            at += 1
+        } else {
+            for j in 0..k {
+                let .Some(p) = skip_binary(d, at, e.properties[j], big) else { fail no(at, "the file ends inside of face $i of ${e.count}") }
+                at = p
+            }
+            if size_of(counted) > d.len() - at { fail no(at, "the file ends inside of face $i of ${e.count}") }
+            n = index_value(d, at, counted, big).to_u64()
+            at += size_of(counted)
+        }
+        if n < 1 || n > 255 { fail no(at, "face $i has $n corners, and only 1 to 255 are allowed") }
+        if n * size > d.len() - at { fail no(at, "the file ends inside of face $i of ${e.count}") }
+        if n < 3 { few += 1 } else {
+            let w: [u8] = d[at..at + n * size]
+            for j in 0..n { out.corners.push(if plain { word32(w, j * 4, big) } else { index_value(w, j * size, kind, big) }) }
+            out.sizes.push(n.to_u32())
+        }
+        at += n * size
+        for j in k + 1..e.properties.len() {
+            let .Some(p) = skip_binary(d, at, e.properties[j], big) else { fail no(at, "the file ends inside of face $i of ${e.count}") }
+            at = p
+        }
+    }
+    if few > 0 { out.warnings.push("left out $few faces with fewer than three corners") }
+    at
+}
+
+priv fn text_faces(d: [u8], from: u64, e: Element, k: u64, mut out: Data) -> u64 fails { formats.Bad } {
+    let at = from
+    let few: u64 = 0
+    let short: u64 = 0
+    for i in 0..e.count {
+        let (end, next) = line_at(d, at)
+        let p = at
+        at = next
+        for j in 0..k {
+            p = formats.skip_space(d, p, end)
+            if e.properties[j].list is .None { p = formats.skip_word(d, p, end) } else {
+                let (count, q) = text_int(d, p, end)
+                p = q
+                let n: i64 = 0
+                while n < count && p < end {
+                    p = formats.skip_word(d, formats.skip_space(d, p, end), end)
+                    n += 1
+                }
+            }
+        }
+        let (count, q) = text_int(d, p, end)
+        p = q
+        if count < 1 || count > 255 { fail no(p, "face $i has $count corners, and only 1 to 255 are allowed") }
+        if count < 3 {
+            few += 1
+            continue
+        }
+        let start = out.corners.len()
+        let whole = true
+        for _ in 0..count {
+            p = formats.skip_space(d, p, end)
+            if p == end {
+                whole = false
+                break
+            }
+            let (v, r) = text_int(d, p, end)
+            p = r
+            out.corners.push(v.to_u32())
+        }
+        if whole { out.sizes.push(count.to_u32()) } else {
+            out.corners.truncate(start)
+            short += 1
+        }
+    }
+    if few > 0 { out.warnings.push("left out $few faces with fewer than three corners") }
+    if short > 0 { out.warnings.push("left out $short faces with missing vertex indices") }
+    at
+}
+
+/// Triangle strips, with -1 starting a new one.
+priv fn strips(d: [u8], from: u64, h: Header, e: Element, mut out: Data) -> u64 fails { formats.Bad } {
+    if e.count != 1 { fail no(from, "tristrips should have one row, not ${e.count}") }
+    if e.properties.len() != 1 { fail no(from, "tristrips should have one property") }
+    let .Some(counted) = e.properties[0].list else { fail no(from, "tristrips should be a list") }
+    let strip: Vec<i32> = []
+    let at = from
+    if h.layout == .Text {
+        let (end, next) = line_at(d, at)
+        let (count, p) = text_int(d, at, end)
+        if count < 0 { fail no(at, "tristrips have a negative length") }
+        for _ in 0..count {
+            p = formats.skip_space(d, p, end)
+            if p == end { fail no(p, "the file ends inside of the tristrips") }
+            let (v, q) = text_int(d, p, end)
+            if q == p || (q == p + 1 && d[p] == '+') { fail no(p, "tristrips hold something that is no number") }
+            p = q
+            strip.push(v.to_i32())
+        }
+        at = next
+    } else {
+        let big = h.layout == .Big
+        if size_of(counted) > d.len() - at { fail no(at, "the file ends before the tristrips") }
+        let n = index_value(d, at, counted, big).to_u64()
+        at += size_of(counted)
+        let kind = e.properties[0].kind
+        if n > 2_147_483_647 || n * size_of(kind) > d.len() - at { fail no(at, "the file ends inside of the tristrips") }
+        strip = Vec.with_capacity(n)
+        for i in 0..n { strip.push(index_value(d, at + i * size_of(kind), kind, big).to_i32()) }
+        at += n * size_of(kind)
+    }
+    let start: u64 = 0
+    for i in 0..strip.len() {
+        if strip[i] == -1 {
+            start = i + 1
+            continue
+        }
+        if i < start + 2 { continue }
+        let odd = (i - start) & 1 == 1
+        let a = if odd { strip[i - 1] } else { strip[i - 2] }
+        let b = if odd { strip[i - 2] } else { strip[i - 1] }
+        let c = strip[i]
+        if a != b && a != c && b != c {
+            for v in [a, b, c] { out.corners.push(v.to_u32()) }
+            out.sizes.push(3)
+        }
+    }
+    at
+}
+
+priv fn edge_index(v: f64) -> u32 { if v >= -2_147_483_648.0 && v < 2_147_483_647.0 { v.to_i32().to_u32() } else { 0x7fff_ffff } }
+
+priv fn edges(d: [u8], from: u64, h: Header, e: Element, mut out: Data) -> u64 fails { formats.Bad } {
+    let .Some(ends) = pair_of(e, "vertex1", "vertex2") else { fail no(from, "the edges have no vertex1 and vertex2") }
+    let at = from
+    if h.layout == .Text {
+        let row: Vec<f64> = Vec.filled(e.properties.len(), 0.0)
+        for i in 0..e.count {
+            let (end, next) = line_at(d, at)
+            if end == at { fail no(at, "the file ends inside of edge $i of ${e.count}") }
+            text_row(d, at, end, e, mut row)
+            out.edges.push([edge_index(row[ends[0]]), edge_index(row[ends[1]])])
+            at = next
+        }
+        return at
+    }
+    if e.count == 0 { return at }
+    if e.stride == 0 { fail no(at, "edges with list properties are not supported") }
+    if e.count * e.stride > d.len() - at { fail no(d.len(), "the file ends inside of its ${e.count} edges") }
+    let offset: [u64; 2] = [0, 0]
+    for k in 0..2 { for i in 0..ends[k] { offset[k] += size_of(e.properties[i].kind) } }
+    let big = h.layout == .Big
+    for i in 0..e.count {
+        let r = at + i * e.stride
+        out.edges.push([edge_index(value(d, r + offset[0], e.properties[ends[0]].kind, big)), edge_index(value(d, r + offset[1], e.properties[ends[1]].kind, big))])
+    }
+    at + e.count * e.stride
+}
+
+priv fn skip_element(d: [u8], from: u64, h: Header, e: Element) -> Option<u64> {
+    let at = from
+    if h.layout == .Text {
+        for _ in 0..e.count {
+            if at >= d.len() { return .None }
+            let (_, next) = line_at(d, at)
+            at = next
+        }
+        return .Some(at)
+    }
+    if e.stride > 0 || e.properties.is_empty() { return if e.count * e.stride <= d.len() - at { .Some(at + e.count * e.stride) } else { .None } }
+    for _ in 0..e.count {
+        for p in e.properties {
+            let .Some(q) = skip_binary(d, at, p, h.layout == .Big) else { return .None }
+            at = q
+        }
+    }
+    .Some(at)
+}
+
+priv fn load(d: [u8]) -> Data fails { formats.Bad } {
+    let h = header(d)?
+    let out = Data {}
+    let at = h.end
+    let got: [bool; 4] = [false; 4]
+    for e in h.elements {
+        let unknown = false
+        if h.layout != .Text && e.count > 0 { for p in e.properties { if p.kind == .None { unknown = true } } }
+        let which: u64 = match e.name { "vertex" => 0, "face" => 1, "tristrips" => 2, "edge" => 3, _ => 4 }
+        if which == 4 {
+            let next: Option<u64> = if unknown { .None } else { skip_element(d, at, h, e) }
+            let .Some(p) = next else {
+                out.warnings.push("cannot read element ${e.name}, so it and what follows are left out")
+                break
+            }
+            at = p
+            continue
+        }
+        if unknown { fail no(at, "element ${e.name} has a property of an unknown type") }
+        if which == 0 && got[0] { fail no(at, "more than one vertex element") }
+        at = match which { 0 => vertices(d, at, h, e, mut out)?, 1 => faces(d, at, h, e, mut out)?, 2 => strips(d, at, h, e, mut out)?, _ => edges(d, at, h, e, mut out)? }
+        got[which] = true
+        if got[0] && got[1] && got[2] && got[3] { break }
+    }
+    if out.positions.is_empty() { fail no(at, "the file has no vertices") }
+    out
+}
+
+const SPLAT: [str; 11] = ["f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+
+priv fn column_named(p: Data, name: str) -> Option<u64> {
+    for i in 0..p.names.len() { if p.names[i] == name { return .Some(i) } }
+    .None
+}
+
+/// Bare vertices with the properties of a 3D Gaussian splat.
+priv fn is_splat(p: Data) -> bool {
+    if !p.edges.is_empty() || !p.sizes.is_empty() || !p.uvs.is_empty() { return false }
+    for s in SPLAT { if column_named(p, s) is .None { return false } }
+    true
+}
+
+/// Reads PLY, text or binary of either byte order. `name` names the object.
+pub fn parse(d: [u8], name: str, o: Import) -> formats.Scene fails { formats.Bad } {
+    let p = load(d)?
+    let out = formats.Scene.new()
+    out.warnings = std.mem.take(mut p.warnings)
+    let title = if name.is_empty() { "Untitled" } else { name.clone() }
+    let n = formats.Node { name: title.clone() }
+    if is_splat(p) {
+        let cloud = splats(mut p, title, o, mut out.warnings)
+        out.points.push(move cloud)
+        n.data = .Points(0)
+    } else {
+        out.meshes.push(make_mesh(mut p, title, o))
+        n.data = .Mesh(0)
+    }
+    let turn = formats.from_file_axes(o.forward, o.up)
+    let s = o.scale / o.scene_unit
+    n.set_matrix(math.Mat4.from_mat3(math.Mat3.from_cols(formats.vscale(turn.x_axis, s), formats.vscale(turn.y_axis, s), formats.vscale(turn.z_axis, s))))
+    out.nodes.push(move n)
+    out
+}
+
+priv fn make_mesh(mut p: Data, name: str, o: Import) -> formats.Mesh {
+    let m = formats.Mesh.new(name)
+    m.positions = std.mem.take(mut p.positions)
+    let count = m.positions.len()
+    for e in p.edges { m.edges.push([if e[0].to_u64() < count { e[0] } else { 0 }, if e[1].to_u64() < count { e[1] } else { 0 }]) }
+    if !p.sizes.is_empty() {
+        m.face_offsets = Vec.with_capacity(p.sizes.len() + 1)
+        m.face_offsets.push(0)
+        let total: u32 = 0
+        for s in p.sizes {
+            total += s
+            m.face_offsets.push(total)
+        }
+    }
+    if !p.uvs.is_empty() {
+        let list: Vec<math.Vec2> = Vec.with_capacity(p.corners.len())
+        for v in p.corners { list.push(if v.to_u64() < p.uvs.len() { p.uvs[v.to_u64()] } else { math.Vec2.ZERO }) }
+        m.attributes.push(formats.Attribute { name: "UVMap", domain: .Corner, values: .Vec2(move list) })
+        m.active_uv = "UVMap"
+    }
+    m.corner_verts = std.mem.take(mut p.corners)
+    for v in mut m.corner_verts { if v.to_u64() >= count { v = 0 } }
+    if !p.colors.is_empty() && o.colors != .None {
+        let list = std.mem.take(mut p.colors)
+        if o.colors == .Srgb { for c in mut list { c = math.Vec4 { x: formats.srgb_to_linear(c.x), y: formats.srgb_to_linear(c.y), z: formats.srgb_to_linear(c.z), w: c.w } } }
+        m.attributes.push(formats.Attribute { name: "Col", domain: .Point, values: .Color(move list) })
+        m.active_color = "Col"
+    }
+    let with_normals = !p.normals.is_empty() && !p.sizes.is_empty()
+    if !p.normals.is_empty() && p.sizes.is_empty() && o.attributes {
+        m.attributes.push(formats.Attribute { name: "normal", domain: .Point, values: .Vec3(std.mem.take(mut p.normals)) })
+    }
+    if !with_normals && p.normals.is_empty() { m.sharp_faces = Vec.filled(p.sizes.len(), true) }
+    if o.attributes { add_columns(mut p, mut m.attributes) }
+    let _ = m.validate()
+    if with_normals && m.face_count() > 0 {
+        let n: Vec<math.Vec3> = [formats.unit(x) for x in p.normals]
+        m.corner_normals = [n[v.to_u64()] for v in m.corner_verts]
+        m.vertex_normals = true
+        m.fill_zero_normals(true)
+    }
+    if o.merge { m.merge_by_distance(0.0001) }
+    m
+}
+
+/// Adds what is not there yet by that name.
+priv fn add_columns(mut p: Data, mut to: Vec<formats.Attribute>) {
+    let columns = std.mem.take(mut p.columns)
+    columns.reverse()
+    for i in 0..p.names.len() {
+        let .Some(c) = (try columns.pop()).ok() else { return }
+        if p.names[i] == "position" || formats.find_attribute(to, p.names[i]) is .Some(_) { continue }
+        to.push(formats.Attribute { name: p.names[i].clone(), domain: .Point, values: .Float(c.clone()) })
+    }
+}
+
+/// Bands of spherical harmonics that fit in this many coefficients a channel.
+priv fn whole_bands(n: u64) -> u64 { if n < 3 { 0 } else if n < 8 { 3 } else if n < 15 { 8 } else if n < 24 { 15 } else { 24 } }
+
+priv fn splats(mut p: Data, name: str, o: Import, mut warnings: Vec<str>) -> formats.Points {
+    let at: [u64; 11] = [0; 11]
+    for i in 0..11 { at[i] = column_named(p, SPLAT[i]) ?? 0 }
+    let count = p.positions.len()
+    let base: Vec<math.Vec4> = Vec.with_capacity(count)
+    let scale: Vec<math.Vec3> = Vec.with_capacity(count)
+    let turn: Vec<math.Quat> = Vec.with_capacity(count)
+    for i in 0..count {
+        let opacity = std.f32.clamp(1.0 / (1.0 + std.f32.exp(-p.columns[at[3]][i])), 0.0, 1.0)
+        base.push(math.Vec4 { x: p.columns[at[0]][i], y: p.columns[at[1]][i], z: p.columns[at[2]][i], w: opacity })
+        scale.push(math.Vec3 { x: std.f32.exp(p.columns[at[4]][i]), y: std.f32.exp(p.columns[at[5]][i]), z: std.f32.exp(p.columns[at[6]][i]) })
+        turn.push(math.Quat.normalize_or_zero(math.Quat { w: p.columns[at[7]][i], x: p.columns[at[8]][i], y: p.columns[at[9]][i], z: p.columns[at[10]][i] }))
+    }
+    let out = formats.Points { name: name.clone(), splats: true }
+    out.attributes.push(formats.Attribute { name: "radiance:base", domain: .Point, values: .Color(move base) })
+    out.attributes.push(formats.Attribute { name: "scale", domain: .Point, values: .Vec3(move scale) })
+    out.attributes.push(formats.Attribute { name: "rotation", domain: .Point, values: .Quat(move turn) })
+    let rest: Vec<u64> = []
+    while rest.len() < 72 {
+        let .Some(k) = column_named(p, "f_rest_${rest.len()}") else { break }
+        rest.push(k)
+    }
+    let each = rest.len() / 3
+    if rest.len() == 72 && column_named(p, "f_rest_72") is .Some(_) {
+        warnings.push("spherical harmonics above degree 4 are not supported and left out")
+        each = 0
+    } else if rest.len() % 3 != 0 {
+        warnings.push("${rest.len()} f_rest properties do not make spherical harmonics and are left out")
+        each = 0
+    }
+    let used = whole_bands(each)
+    if used != each { warnings.push("spherical harmonics have an incomplete band: $used of $each coefficients are used") }
+    for k in 0..used {
+        let list: Vec<math.Vec3> = Vec.with_capacity(count)
+        for i in 0..count { list.push(math.Vec3 { x: p.columns[rest[k]][i], y: p.columns[rest[k + each]][i], z: p.columns[rest[k + 2 * each]][i] }) }
+        out.attributes.push(formats.Attribute { name: "radiance:sh_$k", domain: .Point, values: .Vec3(move list) })
+    }
+    if o.attributes {
+        for i in 0..p.names.len() {
+            let known = p.names[i].starts_with("f_rest_")
+            for s in SPLAT { if s == p.names[i] { known = true } }
+            if !known && formats.find_attribute(out.attributes, p.names[i]) is .None {
+                out.attributes.push(formats.Attribute { name: p.names[i].clone(), domain: .Point, values: .Float(p.columns[i].clone()) })
+            }
+        }
+    }
+    out.positions = std.mem.take(mut p.positions)
+    out
+}
+
+pub fn read(path: str, o: Import) -> formats.Scene needs { std.sys.Fs } fails { std.sys.IoError, formats.Bad } {
+    let name = formats.stem(formats.base_name(path))
+    formats.with_file<formats.Scene, formats.Bad>(path) { d => parse(d, name, o)? }?
+}

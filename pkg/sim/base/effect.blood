@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from blenkernel/intern/effect.cc and `BKE_fluid_get_velocity_at` in fluid.cc.
+
+/// Force fields: what pushes particles, cloth, soft bodies and rigid bodies around.
+namespace sim.effect
+
+/// `ePFieldType`, in Blender's order, which is also the order of `Weights.by_kind`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Kind { None, Force, Vortex, Magnet, Wind, Guide, Texture, Harmonic, Charge, LennardJones, Boid, Turbulence, Drag, Fluid }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Point, Plane, Surface, Points, Line }
+
+@derive(Copy, Eq, Show)
+pub enum Falloff { Sphere, Tube, Cone }
+
+@derive(Copy, Eq, Show)
+pub enum ZDirection { Both, Positive, Negative }
+
+@derive(Copy, Eq, Show)
+pub enum TextureMode { Rgb, Gradient, Curl }
+
+/// `PartDeflect`, with the names of `FieldSettings` in Python.
+@derive(Copy)
+pub struct Field {
+    kind: Kind
+    shape: Shape = .Point
+    falloff_type: Falloff = .Sphere
+    z_direction: ZDirection = .Both
+    texture_mode: TextureMode = .Rgb
+    strength: f32 = 1.0
+    /// `f_damp`: harmonic damping, linear drag.
+    damping: f32 = 1.0
+    flow: f32 = 0.0
+    wind_factor: f32 = 0.0
+    /// Noise size of turbulence, rest length of a harmonic field.
+    size: f32 = 0.0
+    falloff_power: f32 = 0.0
+    use_max_distance: bool = false
+    distance_max: f32 = 0.0
+    use_min_distance: bool = false
+    distance_min: f32 = 0.0
+    radial_falloff: f32 = 0.0
+    use_radial_max: bool = false
+    radial_max: f32 = 0.0
+    use_radial_min: bool = false
+    radial_min: f32 = 0.0
+    noise: f32 = 0.0
+    seed: u32 = 1
+    texture_nabla: f32 = 0.0
+    apply_to_location: bool = true
+    apply_to_rotation: bool = true
+    use_absorption: bool = false
+    use_global_coords: bool = false
+    use_object_coords: bool = false
+    use_2d_force: bool = false
+    use_gravity_falloff: bool = false
+    use_multiple_springs: bool = false
+    use_smoke_density: bool = false
+}
+
+/// `BKE_partdeflect_new`: a field as Blender adds it.
+pub fn Field.new(kind: Kind) -> Field {
+    let f = Field { kind }
+    match kind {
+        .Vortex => { f.shape = .Plane },
+        .Wind => { f.shape = .Plane; f.flow = 1.0; f.wind_factor = 1.0 },
+        .Texture => { f.size = 1.0 },
+        .Fluid => { f.flow = 1.0 },
+        _ => {},
+    }
+    f
+}
+
+/// `EffectorWeights`.
+@derive(Copy)
+pub struct Weights { gravity: f32 = 1.0, all: f32 = 1.0, by_kind: [f32; 14] = [1.0; 14] }
+
+/// A particle that acts as a source.
+@derive(Copy)
+pub struct Source { co: math.Vec3, vel: math.Vec3, rot: math.Quat, size: f32, exists: bool }
+
+/// What a fluid domain holds and where it lies, for a `.Fluid` field.
+pub struct Flow {
+    /// World to domain space, the domain's lower corner there, and the size of a cell.
+    imat: math.Mat4
+    obmat: math.Mat4
+    p0: math.Vec3
+    cell_size: math.Vec3
+    res: [u64; 3]
+    res_min: [i32; 3]
+    velocity: [Vec<f32>; 3]
+    /// Smoke and fuel. Empty when the domain has none.
+    density: Vec<f32>
+    fuel: Vec<f32> = []
+    /// The longest side of the domain in the world over the cells along it.
+    size: f32
+}
+
+/// What a field comes from.
+pub enum Origin {
+    Object,
+    /// Triangles in world space, and how far each vertex moved since the last frame.
+    Surface { mesh: sim.surface.Surface, velocities: Vec<math.Vec3> },
+    /// Vertices and normals in world space.
+    Points { positions: Vec<math.Vec3>, normals: Vec<math.Vec3> },
+    /// `amount` is "Effector Amount": 0 for all.
+    Particles { system: i32, amount: u64, sources: Vec<Source> },
+    Fluid(Flow),
+}
+
+/// `EffectorCache`: a field in its place at one frame.
+pub struct Effector {
+    field: Field
+    /// Colliders with the same `object` do not hide this field.
+    object: i32
+    matrix: math.Mat4
+    inverse: math.Mat4
+    origin: Origin
+    /// Set for a curve with a `.Surface` shape.
+    use_normal_data: bool = false
+    rng: sim.rand.Rng
+}
+
+/// `frame` picks the noise of the field together with its seed.
+pub fn Effector.new(field: Field, object: i32, matrix: math.Mat4, move origin: Origin, frame: f32) -> Effector {
+    let at = std.f32.abs(frame).to_u32()
+    Effector {
+        field
+        object
+        matrix
+        inverse: matrix.try_inverse() ?? math.Mat4.ZERO
+        origin: move origin
+        rng: sim.rand.Rng.new(field.seed.wrapping_add(at))
+    }
+}
+
+/// `BKE_effectors_create`'s test: does this field do anything to its user? Leave it out if not.
+pub fn relevant(f: Field, w: Weights, use_rotation: bool) -> bool {
+    if f.kind == .None || w.by_kind[std.arena.Ordinal.index(f.kind)] == 0.0 { return false }
+    let on = match f.kind {
+        .Boid | .Guide => true,
+        .Texture => f.apply_to_location,
+        _ => f.apply_to_location || (use_rotation && f.apply_to_rotation),
+    }
+    if !on { return false }
+    if f.strength != 0.0 { return true }
+    if f.kind == .Texture { return false }
+    if f.noise > 0.0 || f.flow != 0.0 { return true }
+    match f.kind {
+        .Boid | .Guide => true,
+        .Vortex => f.shape != .Point,
+        .Drag => f.damping != 0.0,
+        _ => false,
+    }
+}
+
+/// `EffectedPoint`: what is being pushed. Build it with `from_location`, `from_soft` or by hand.
+@derive(Copy)
+pub struct Point {
+    co: math.Vec3
+    vel: math.Vec3
+    index: i64 = 0
+    size: f32 = 0.0
+    charge: f32 = 0.0
+    vel_to_frame: f32 = 1.0
+    vel_to_sec: f32 = 1.0
+    /// The force also counts as moving air (soft bodies).
+    wind_as_speed: bool = false
+    /// The particle system it belongs to, so that it does not push itself.
+    system: i32 = -1
+    rotates: bool = false
+    ave: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+}
+
+/// `pd_point_from_loc`. `fps` is `render.fps`.
+pub fn Point.from_location(co: math.Vec3, vel: math.Vec3, index: i64, fps: f32) -> Point {
+    Point { co, vel, index, vel_to_sec: fps }
+}
+
+/// `pd_point_from_soft`.
+pub fn Point.from_soft(co: math.Vec3, vel: math.Vec3, index: i64, fps: f32) -> Point {
+    Point { co, vel, index, vel_to_sec: fps, wind_as_speed: true }
+}
+
+/// What the fields add up to. Rotation goes into the point's `ave`.
+@derive(Copy)
+pub struct Push { force: math.Vec3 = math.Vec3.ZERO, wind: math.Vec3 = math.Vec3.ZERO, impulse: math.Vec3 = math.Vec3.ZERO }
+
+/// A texture's answer at a point (`TexResult`).
+@derive(Copy)
+pub struct Texel { intensity: f32, r: f32, g: f32, b: f32, has_rgb: bool }
+
+/// `EffectorData`: the field as one point sees it.
+@derive(Copy)
+pub struct Reach {
+    loc: math.Vec3 = math.Vec3.ZERO
+    nor: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    to_point: math.Vec3 = math.Vec3.ZERO
+    distance: f32 = 0.0
+    falloff: f32 = 0.0
+    size: f32 = 0.0
+    nor2: math.Vec3 = math.Vec3.ZERO
+    to_point2: math.Vec3 = math.Vec3.ZERO
+    found: bool = false
+}
+
+/// `wind_func`.
+priv fn gust(mut rng: sim.rand.Rng, strength: f32) -> f32 {
+    let r = ((rng.uint().to_u64() + 1) % 128).to_f32()
+    let force: f32 = rng.float() + 1.0
+    let sign: f32 = if r > 64.0 { 1.0 } else { -1.0 }
+    sign * (r / force) * strength / 128.0
+}
+
+/// `falloff_func`.
+priv fn fall(d: f32, use_min: bool, min: f32, use_max: bool, max: f32, power: f32) -> f32 {
+    if use_max && d > max { return 0.0 }
+    if use_min && d < min { return 1.0 }
+    let from: f32 = if use_min { min } else { 0.0 }
+    std.f64.pow((1.0 + d - from).to_f64(), (-power).to_f64()).to_f32()
+}
+
+/// `effector_falloff`.
+pub fn falloff(f: Field, r: Reach, weights: Option<Weights>) -> f32 {
+    let v: f32 = 1.0
+    if weights is .Some(w) { v = w.all * w.by_kind[std.arena.Ordinal.index(f.kind)] }
+    let along = r.nor.dot(r.to_point2)
+    if (f.z_direction == .Positive && along < 0.0) || (f.z_direction == .Negative && along > 0.0) { return 0.0 }
+    if f.falloff_type == .Sphere {
+        return v * fall(r.distance, f.use_min_distance, f.distance_min, f.use_max_distance, f.distance_max, f.falloff_power)
+    }
+    v *= fall(std.f32.abs(along), f.use_min_distance, f.distance_min, f.use_max_distance, f.distance_max, f.falloff_power)
+    if v == 0.0 { return v }
+    let radial = if f.falloff_type == .Tube {
+        sim.vec.madd(r.to_point2, r.nor, -along).length()
+    } else {
+        sim.vec.safe_acos(along / r.to_point2.length()) * (180.0 / std.f32.PI)
+    }
+    v * fall(radial, f.use_radial_min, f.radial_min, f.use_radial_max, f.radial_max, f.radial_falloff)
+}
+
+/// `get_effector_data` for source number `k`. `found` is false when there is nothing there.
+pub fn Effector.reach(e: Effector, k: u64, p: Point, real_velocity: bool) -> Reach {
+    let r = Reach {}
+    let place = e.matrix.w_axis.truncate()
+    let up = sim.vec.unit(e.matrix.z_axis.truncate())
+    match e.origin {
+        .Surface { mesh, velocities } => {
+            // Where the point is going, so that it slides over the surface more easily.
+            let ahead = p.vel.scale(p.vel_to_frame).add(p.co)
+            let .Some(c) = mesh.closest(ahead, std.f32.INFINITY) else { return r }
+            r.loc = c.co
+            r.nor = mesh.normal(c.tri)
+            if real_velocity {
+                let t = mesh.tris[c.tri]
+                let sum = velocities[t[0].to_u64()].add(velocities[t[1].to_u64()]).add(velocities[t[2].to_u64()])
+                r.vel = sum.scale(1.0 / 3.0)
+            }
+        },
+        .Points { positions, normals } => {
+            r.loc = positions[k]
+            r.nor = normals[k]
+        },
+        .Particles { system, sources, .. } => {
+            if system == p.system && k.to_i64() == p.index { return r }
+            let s = sources[k]
+            if !s.exists { return r }
+            r.loc = s.co
+            r.nor = sim.vec.rotate(s.rot, math.Vec3.X)
+            if real_velocity { r.vel = s.vel }
+            r.size = s.size
+        },
+        .Object | .Fluid(_) => {
+            r.nor = up
+            r.loc = place
+            if e.field.shape == .Plane || e.field.shape == .Line {
+                let along = sim.vec.project(p.co.sub(place), up)
+                r.loc = if e.field.kind == .Vortex || e.field.shape == .Line { place.add(along) } else { p.co.sub(along) }
+            }
+        },
+    }
+    r.found = true
+    r.to_point = p.co.sub(r.loc)
+    r.distance = r.to_point.length()
+    if e.field.kind == .Harmonic && e.field.size != 0.0 {
+        r.to_point = r.to_point.scale((r.distance - e.field.size) / r.distance)
+    }
+    if e.use_normal_data {
+        r.to_point2 = r.to_point
+        r.nor2 = r.nor
+    } else {
+        r.to_point2 = p.co.sub(place)
+        r.nor2 = up
+    }
+    r
+}
+
+/// `get_effector_tot`: which sources act on a point.
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+priv fn Effector.sources(e: Effector, index: i64, mut step: u64) -> Span {
+    let one = e.field.kind == .Harmonic
+    match e.origin {
+        .Points { positions, .. } => {
+            let n = positions.len()
+            if n > 0 && one && index >= 0 {
+                let k = index.to_u64() % n
+                return Span { from: k, to: k + 1 }
+            }
+            Span { from: 0, to: n }
+        },
+        .Particles { amount, sources, .. } => {
+            let n = sources.len()
+            if amount > 0 { step = if n > amount { std.f32.ceil(n.to_f32() / amount.to_f32()).to_u64() } else { 1 } }
+            if n > 0 && one && !e.field.use_multiple_springs {
+                let k = index % n.to_i64()
+                // Blender reads before the array for a negative index (soft bodies count down).
+                if k < 0 { return Span { from: 0, to: 0 } }
+                return Span { from: k.to_u64(), to: k.to_u64() + 1 }
+            }
+            Span { from: 0, to: n }
+        },
+        _ => Span { from: 0, to: 1 },
+    }
+}
+
+/// `eff_calc_visibility`: what is left after the colliders in between. Their boxes count, not
+/// their triangles.
+priv fn visibility(e: Effector, r: Reach, p: Point, colliders: [sim.collider.Collider]) -> f32 {
+    if !e.field.use_absorption { return 1.0 }
+    let dir = sim.vec.normalize(r.to_point.neg())
+    let left: f32 = 1.0
+    for c in colliders {
+        if c.object == e.object { continue }
+        let ray = sim.bvh.Ray { origin: p.co, direction: dir.dir }
+        let hit = c.tree.ray(ray, sim.bvh.RayHit { dist: dir.len + sim.vec.FLT_EPSILON }) { _, mut h =>
+            h.dist = -1.0
+            h.index = 1
+        }
+        if hit.index != -1 {
+            left *= sim.vec.clamp(1.0 - c.settings.absorption, 0.0, 1.0)
+            if left <= 0.0 { break }
+        }
+    }
+    left
+}
+
+/// `BLI_voxel_sample_trilinear`.
+priv fn trilinear(data: [f32], res: [u64; 3], co: [f32; 3]) -> f32 {
+    let lo: [u64; 3] = [0; 3]
+    let hi: [u64; 3] = [0; 3]
+    let d: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let f: f32 = co[i] * res[i].to_f32() - 0.5
+        let at = std.f32.floor(f).to_i64()
+        d[i] = f - at.to_f32()
+        let last = res[i].to_i64() - 1
+        lo[i] = std.num.clamp(at, 0, last).to_u64()
+        hi[i] = std.num.clamp(at + 1, 0, last).to_u64()
+    }
+    let u: f32 = 1.0 - d[0]
+    let v: f32 = 1.0 - d[1]
+    let w: f32 = 1.0 - d[2]
+    let y0 = lo[1] * res[0]
+    let y1 = hi[1] * res[0]
+    let z0 = lo[2] * res[0] * res[1]
+    let z1 = hi[2] * res[0] * res[1]
+    w * (v * (u * data[lo[0] + y0 + z0] + d[0] * data[hi[0] + y0 + z0])
+        + d[1] * (u * data[lo[0] + y1 + z0] + d[0] * data[hi[0] + y1 + z0]))
+        + d[2] * (v * (u * data[lo[0] + y0 + z1] + d[0] * data[hi[0] + y0 + z1])
+            + d[1] * (u * data[lo[0] + y1 + z1] + d[0] * data[hi[0] + y1 + z1]))
+}
+
+/// `BKE_fluid_get_velocity_at`: the velocity at a place, and the density or -1 outside.
+pub fn Flow.at(f: Flow, co: math.Vec3) -> (math.Vec3, f32) {
+    let none = math.Vec3.ZERO
+    let c = f.imat.transform_point3(co).sub(f.p0)
+    let cell: [f32; 3] = [c.x * (1.0 / f.cell_size.x), c.y * (1.0 / f.cell_size.y), c.z * (1.0 / f.cell_size.z)]
+    let pos: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let lo = f.res_min[i].to_f32()
+        let n = f.res[i].to_f32()
+        if cell[i] < lo || cell[i] > (f.res_min[i] + f.res[i].to_i32()).to_f32() { return (none, -1.0) }
+        pos[i] = (cell[i] - lo) / n
+    }
+    let v = math.Vec3 {
+        x: trilinear(f.velocity[0], f.res, pos)
+        y: trilinear(f.velocity[1], f.res, pos)
+        z: trilinear(f.velocity[2], f.res, pos)
+    }
+    v = v.scale(f.size).scale(2.5)
+    let speed = v.length()
+    let density = if f.density.is_empty() { 0.0 } else { trilinear(f.density, f.res, pos) }
+    if !f.fuel.is_empty() { density = sim.vec.max(density, trilinear(f.fuel, f.res, pos)) }
+    (sim.vec.unit(f.obmat.transform_vector3(v)).scale(speed), density)
+}
+
+/// The force of one source, `do_physical_effector`. Turning goes into `p.ave`.
+priv fn physical(mut e: Effector, r: Reach, mut p: Point) -> math.Vec3 {
+    let f = e.field
+    let strength = f.strength
+    let damp = f.damping
+    let flow_falloff = r.falloff
+    if f.noise > 0.0 {
+        strength += gust(mut e.rng, f.noise)
+        if f.kind == .Harmonic || f.kind == .Drag { damp += gust(mut e.rng, f.noise) }
+    }
+    let force = r.to_point
+    match f.kind {
+        .Wind => { force = r.nor.scale(strength * r.falloff) },
+        .Force => {
+            force = sim.vec.unit(force)
+            if f.use_gravity_falloff {
+                strength = if r.distance < sim.vec.FLT_EPSILON { 0.0 } else { strength * sim.cmath.pow(r.distance, -2.0) }
+            }
+            force = force.scale(strength * r.falloff)
+        },
+        .Vortex => {
+            if f.shape == .Point {
+                force = sim.vec.unit(r.nor.cross(r.to_point)).scale(strength * r.distance * r.falloff)
+            } else {
+                let t = r.nor2.cross(r.to_point2).scale(strength * r.falloff)
+                force = r.nor2.cross(t).scale(strength * r.falloff)
+                force = force.add(sim.vec.madd(t, p.vel, -p.vel_to_sec))
+            }
+        },
+        .Magnet => {
+            let t = if f.shape == .Point || f.shape == .Line { r.nor.cross(r.to_point) } else { r.nor }
+            force = p.vel.cross(sim.vec.unit(t).scale(strength * r.falloff)).scale(p.vel_to_sec)
+        },
+        .Harmonic => {
+            force = force.scale(-strength * r.falloff)
+            let k: f32 = -damp * 2.0 * std.f32.sqrt(std.f32.abs(strength)) * p.vel_to_sec
+            force = force.add(p.vel.scale(k))
+        },
+        .Charge => { force = force.scale(p.charge * strength * r.falloff) },
+        .LennardJones => {
+            let q = std.f64.pow(((r.size + p.size) / r.distance).to_f64(), 6.0).to_f32()
+            q = -q * (1.0 - q) / r.distance
+            if q > 2.0 { q = 2.0 }
+            force = force.scale(strength * q)
+        },
+        .Boid => { return math.Vec3.ZERO },
+        .Turbulence => {
+            let t = if f.use_global_coords { p.co } else { r.to_point2.add(r.nor2) }
+            force = math.Vec3 {
+                x: -1.0 + 2.0 * sim.noise.turbulence(f.size, math.Vec3.new(t.x, t.y, t.z), 2, false, .NewPerlin)
+                y: -1.0 + 2.0 * sim.noise.turbulence(f.size, math.Vec3.new(t.y, t.z, t.x), 2, false, .NewPerlin)
+                z: -1.0 + 2.0 * sim.noise.turbulence(f.size, math.Vec3.new(t.z, t.x, t.y), 2, false, .NewPerlin)
+            }
+            force = force.scale(strength * r.falloff)
+        },
+        .Drag => {
+            let u = sim.vec.normalize(p.vel)
+            let speed = u.len * p.vel_to_sec
+            strength = sim.vec.min(strength, 2.0)
+            damp = sim.vec.min(damp, 2.0)
+            force = u.dir.scale(-r.falloff * speed * (strength * speed + damp))
+        },
+        .Fluid => {
+            force = math.Vec3.ZERO
+            flow_falloff = 0.0
+            if e.origin is .Fluid(flow) {
+                let (v, density) = flow.at(p.co)
+                if density >= 0.0 {
+                    let influence = strength * r.falloff
+                    if f.use_smoke_density { influence *= density }
+                    force = v.scale(influence)
+                    flow_falloff = influence
+                }
+            }
+        },
+        .None | .Guide | .Texture => {},
+    }
+    let total = math.Vec3.ZERO
+    if f.apply_to_location {
+        total = sim.vec.madd(total, force, 1.0 / p.vel_to_sec)
+        if f.kind != .Harmonic && f.kind != .Drag && f.flow != 0.0 {
+            total = sim.vec.madd(total, p.vel, -f.flow * flow_falloff)
+        }
+    }
+    if f.apply_to_rotation && p.rotates {
+        let turn = sim.vec.rotate(p.rot, math.Vec3.X).cross(force)
+        if f.flow != 0.0 { turn = sim.vec.madd(turn, p.ave, -f.flow * r.falloff) }
+        p.ave = p.ave.add(turn)
+    }
+    total
+}
+
+/// `do_texture_effector`. `tex` answers for a place in the field's texture.
+priv fn textured(e: Effector, r: Reach, p: Point, tex: math.Vec3 -> Texel) -> math.Vec3 {
+    let f = e.field
+    if !f.apply_to_location { return math.Vec3.ZERO }
+    let strength = f.strength * r.falloff
+    let at = p.co
+    if f.use_object_coords {
+        at = e.inverse.transform_point3(at)
+        if f.use_2d_force { at.z = 0.0 }
+    } else if f.use_2d_force {
+        at = sim.vec.madd(at, r.nor, -at.dot(r.nor))
+    }
+    let a = tex(at)
+    let force = math.Vec3.ZERO
+    let nabla = f.texture_nabla
+    if a.has_rgb && f.texture_mode == .Rgb {
+        force = math.Vec3.new((0.5 - a.r) * strength, (0.5 - a.g) * strength, (0.5 - a.b) * strength)
+    } else if nabla != 0.0 {
+        strength /= nabla
+        at.x += nabla
+        let x = tex(at)
+        at.x -= nabla
+        at.y += nabla
+        let y = tex(at)
+        at.y -= nabla
+        at.z += nabla
+        let z = tex(at)
+        if f.texture_mode == .Gradient || !a.has_rgb {
+            let i = level(a)
+            force = math.Vec3.new((i - level(x)) * strength, (i - level(y)) * strength, (i - level(z)) * strength)
+        } else {
+            force = math.Vec3 {
+                x: ((y.b - a.b) - (z.g - a.g)) * strength
+                y: ((z.r - a.r) - (x.b - a.b)) * strength
+                z: ((x.g - a.g) - (y.r - a.r)) * strength
+            }
+        }
+    }
+    if f.use_2d_force { force = sim.vec.madd(force, r.nor, -force.dot(r.nor)) }
+    force
+}
+
+priv fn level(t: Texel) -> f32 { if t.has_rgb { (1.0 / 3.0) * (t.r + t.g + t.b) } else { t.intensity } }
+
+/// `BKE_effectors_apply`: adds what every field does at `p` to `push`. With `split_wind`, the part
+/// that only acts across a surface goes to `push.wind`. A `.Texture` field does nothing here, see
+/// `apply_textured`. The fields change only in their random numbers, and only those with `noise`.
+pub fn apply(mut effectors: [Effector], colliders: [sim.collider.Collider], weights: Option<Weights>, split_wind: bool, mut p: Point, mut push: Push) {
+    apply_textured(mut effectors, colliders, weights, split_wind, mut p, mut push) { _, _ =>
+        Texel { intensity: 0.0, r: 0.0, g: 0.0, b: 0.0, has_rgb: false }
+    }
+}
+
+/// `apply` with textures: `tex(number of the effector, place)`.
+pub fn apply_textured(
+    mut effectors: [Effector],
+    colliders: [sim.collider.Collider],
+    weights: Option<Weights>,
+    split_wind: bool,
+    mut p: Point,
+    mut push: Push,
+    tex: (u64, math.Vec3) -> Texel,
+) {
+    // Blender's step outlives the field that set it.
+    let step: u64 = 1
+    for i in 0..effectors.len() {
+        let span = effectors[i].sources(p.index, mut step)
+        let k = span.from
+        while k < span.to {
+            let r = effectors[i].reach(k, p, false)
+            k += step
+            if !r.found { continue }
+            r.falloff = falloff(effectors[i].field, r, weights)
+            if r.falloff > 0.0 { r.falloff *= visibility(effectors[i], r, p, colliders) }
+            if !(r.falloff > 0.0) { continue }
+            let out = math.Vec3.ZERO
+            if effectors[i].field.kind == .Texture {
+                out = textured(effectors[i], r, p) { at => tex(i, at) }
+            } else {
+                out = physical(mut effectors[i], r, mut p)
+                if p.wind_as_speed { push.impulse = push.impulse.sub(out) }
+            }
+            if split_wind {
+                let w = effectors[i].field.wind_factor
+                push.force = sim.vec.madd(push.force, out, 1.0 - w)
+                push.wind = sim.vec.madd(push.wind, out, w)
+            } else {
+                push.force = push.force.add(out)
+            }
+        }
+    }
+}

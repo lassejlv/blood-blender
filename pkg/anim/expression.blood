@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The part of Python that Blender evaluates itself in driver expressions: numbers, names,
+//! arithmetic, comparisons that chain, `and`, `or`, `not`, `a if c else b`, and a few functions.
+//! Ported from blenlib `expr_pylike_eval.cc`.
+namespace anim
+
+@derive(Copy, Eq, Show)
+priv enum ExprFn {
+    Negate, Mul, Div, Add, Sub, Not, Eq, Ne, Lt, Le, Gt, Ge,
+    Radians, Degrees, Abs, Floor, Ceil, Trunc, Round, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Exp, Log, LogBase, Sqrt,
+    Pow, Fmod, Lerp, Clamp, ClampTo, Smoothstep,
+}
+
+/// One step of the stack machine. A jump counts from the step after it.
+@derive(Copy, Eq, Show)
+priv enum ExprOp {
+    Const(f64),
+    Param(u64),
+    Call(ExprFn),
+    Min(u64),
+    Max(u64),
+    Jump(u64),
+    JumpElse(u64),
+    JumpOr(u64),
+    JumpAnd(u64),
+    CompareChain(ExprFn, u64),
+}
+
+/// Why an expression has no value.
+@derive(Copy, Eq, Show)
+pub enum ExprError {
+    /// Something was divided by zero, or `log(0)`.
+    DivisionByZero,
+    /// Something outside a function's domain, like `sqrt(-1)`.
+    Domain,
+    /// Fewer values than names were given.
+    MissingValue,
+}
+
+/// A parsed expression, ready to evaluate any number of times.
+pub struct Expression { ops: Vec<ExprOp>, depth: u64 }
+
+/// Parses an expression over the given names. `.None` when it is not in the subset, which means
+/// Blender would hand it to Python. `BLI_expr_pylike_parse`
+pub fn Expression.parse(text: str, names: [str]) -> Option<Expression> {
+    let p = ExprParser { text: text.clone(), at: 0, token: .End, number: 0.0, from: 0, ops: [], barrier: 0, depth: 0, deepest: 0 }
+    if !expr_next(mut p) || !expr_ternary(mut p, names) || p.token != .End { return .None }
+    let ExprParser { ops, deepest, .. } = move p
+    .Some(Expression { ops: move ops, depth: deepest })
+}
+
+/// Whether the value never changes. `BLI_expr_pylike_is_constant`
+pub fn Expression.is_constant(e: Expression) -> bool { e.ops.len() == 1 && e.ops[0] is .Const(_) }
+/// Whether the name at `index` is used. `BLI_expr_pylike_is_using_param`
+pub fn Expression.uses(e: Expression, index: u64) -> bool {
+    for op in e.ops { if op == .Param(index) { return true } }
+    false
+}
+
+@inline priv fn truth(b: bool) -> f64 { if b { 1.0 } else { 0.0 } }
+
+/// Calls a function on one to three numbers, and says what went wrong as the floating point flags
+/// of the C code would.
+priv fn expr_call(f: ExprFn, a: f64, b: f64, c: f64) -> (f64, Option<ExprError>) {
+    let r: f64 = match f {
+        .Negate => -a,
+        .Mul => a * b,
+        .Div => a / b,
+        .Add => a + b,
+        .Sub => a - b,
+        .Not => truth(a == 0.0),
+        .Eq => return (truth(a == b), .None),
+        .Ne => return (truth(a != b), .None),
+        .Lt => truth(a < b),
+        .Le => truth(a <= b),
+        .Gt => truth(a > b),
+        .Ge => truth(a >= b),
+        .Radians => a * std.f64.PI / 180.0,
+        .Degrees => a * 180.0 / std.f64.PI,
+        .Abs => std.f64.abs(a),
+        .Floor => std.f64.floor(a),
+        .Ceil => std.f64.ceil(a),
+        .Trunc => std.f64.trunc(a),
+        .Round => std.f64.round(a),
+        .Sin => std.f64.sin(a),
+        .Cos => std.f64.cos(a),
+        .Tan => std.f64.tan(a),
+        .Asin => std.f64.asin(a),
+        .Acos => std.f64.acos(a),
+        .Atan => std.f64.atan(a),
+        .Atan2 => std.f64.atan2(a, b),
+        .Exp => std.f64.exp(a),
+        .Log => std.f64.ln(a),
+        .LogBase => std.f64.ln(a) / std.f64.ln(b),
+        .Sqrt => std.f64.sqrt(a),
+        .Pow => std.f64.pow(a, b),
+        .Fmod => a % b,
+        .Lerp => a * (1.0 - c) + b * c,
+        .Clamp => clamp64(a, 0.0, 1.0),
+        .ClampTo => clamp64(a, b, c),
+        .Smoothstep => {
+            let t = clamp64((c - a) / (b - a), 0.0, 1.0)
+            t * t * (3.0 - 2.0 * t)
+        },
+    }
+    let nan_in = std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_nan(c)
+    let error: Option<ExprError> = match f {
+        .Lt | .Le | .Gt | .Ge | .Clamp | .ClampTo => if nan_in { .Some(.Domain) } else { .None },
+        .Div => if b == 0.0 && a != 0.0 && std.f64.is_finite(a) { .Some(.DivisionByZero) } else { new_nan(r, nan_in) },
+        .Log => if a == 0.0 { .Some(.DivisionByZero) } else { new_nan(r, nan_in) },
+        .LogBase => if a < 0.0 || b < 0.0 || (a == 1.0 && b == 1.0) { .Some(.Domain) }
+            else if a == 0.0 || b == 0.0 || b == 1.0 { .Some(.DivisionByZero) } else { new_nan(r, nan_in) },
+        .Pow => if a == 0.0 && b < 0.0 { .Some(.DivisionByZero) } else { new_nan(r, nan_in) },
+        .Smoothstep => if b == a { .Some(if c == a { .Domain } else { .DivisionByZero }) } else { new_nan(r, nan_in) },
+        _ => new_nan(r, nan_in),
+    }
+    (r, error)
+}
+@inline priv fn new_nan(r: f64, nan_in: bool) -> Option<ExprError> { if std.f64.is_nan(r) && !nan_in { .Some(.Domain) } else { .None } }
+@inline priv fn clamp64(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else if x > hi { hi } else { x } }
+priv fn expr_arity(f: ExprFn) -> u64 {
+    match f {
+        .Negate | .Not | .Radians | .Degrees | .Abs | .Floor | .Ceil | .Trunc | .Round | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan
+            | .Exp | .Log | .Sqrt | .Clamp => 1,
+        .Lerp | .ClampTo | .Smoothstep => 3,
+        _ => 2,
+    }
+}
+
+/// The value with the names standing for `values`. A division by zero or a domain error anywhere on
+/// the way fails, even when the result would not show it. `BLI_expr_pylike_eval`
+pub fn Expression.evaluate(e: Expression, values: [f64]) -> f64 fails { ExprError } {
+    let small: [f64; 16] = [0.0; 16]
+    if e.depth <= 16 { return expr_run(e.ops, values, mut small)? }
+    let large: Vec<f64> = Vec.filled(e.depth, 0.0)
+    expr_run(e.ops, values, mut large)?
+}
+
+priv fn expr_run(ops: [ExprOp], values: [f64], mut s: [f64]) -> f64 fails { ExprError } {
+    let sp: u64 = 0
+    let pc: u64 = 0
+    let domain = false
+    let zero = false
+    while pc < ops.len() {
+        let op = ops[pc]
+        pc += 1
+        match op {
+            .Const(x) => {
+                s[sp] = x
+                sp += 1
+            },
+            .Param(i) => {
+                if i >= values.len() { fail .MissingValue }
+                s[sp] = values[i]
+                sp += 1
+            },
+            .Call(f) => {
+                let n = expr_arity(f)
+                let at = sp - n
+                let r = expr_call(f, s[at], if n > 1 { s[at + 1] } else { 0.0 }, if n > 2 { s[at + 2] } else { 0.0 })
+                if r.1 is .Some(why) { if why == .Domain { domain = true } else { zero = true } }
+                s[at] = r.0
+                sp = at + 1
+            },
+            .Min(n) => {
+                for _ in 1..n {
+                    if s[sp - 2] > s[sp - 1] { s[sp - 2] = s[sp - 1] }
+                    sp -= 1
+                }
+            },
+            .Max(n) => {
+                for _ in 1..n {
+                    if s[sp - 2] < s[sp - 1] { s[sp - 2] = s[sp - 1] }
+                    sp -= 1
+                }
+            },
+            .Jump(by) => pc += by,
+            .JumpElse(by) => {
+                sp -= 1
+                if s[sp] == 0.0 { pc += by }
+            },
+            .JumpOr(by) => if s[sp - 1] != 0.0 { pc += by } else { sp -= 1 },
+            .JumpAnd(by) => if s[sp - 1] == 0.0 { pc += by } else { sp -= 1 },
+            .CompareChain(f, by) => {
+                let r = expr_call(f, s[sp - 2], s[sp - 1], 0.0)
+                if r.1 is .Some(_) { domain = true }
+                if r.0 == 0.0 {
+                    s[sp - 2] = 0.0
+                    pc += by
+                } else {
+                    s[sp - 2] = s[sp - 1]
+                }
+                sp -= 1
+            },
+        }
+    }
+    if domain { fail .Domain }
+    if zero { fail .DivisionByZero }
+    s[0]
+}
+
+// The parser: one function per level of precedence, as in the C code.
+
+@derive(Copy, Eq, Show)
+priv enum ExprToken { End, Number, Name, Char(u8), Eq, Ne, Le, Ge, And, Or, Not, If, Else }
+
+priv struct ExprParser {
+    text: str,
+    at: u64,
+    token: ExprToken,
+    number: f64,
+    /// Where the last name began; it ends at `at`.
+    from: u64,
+    ops: Vec<ExprOp>,
+    /// Constants before this step are behind a jump and must stay.
+    barrier: u64,
+    depth: u64,
+    deepest: u64,
+}
+
+@inline priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || is_digit(c) }
+@inline priv fn byte_at(p: ExprParser, i: u64) -> u8 { if i < p.text.len() { p.text.byte(i) } else { 0 } }
+
+/// `parse_next_token`
+priv fn expr_next(mut p: ExprParser) -> bool {
+    while byte_at(p, p.at) == ' ' || (byte_at(p, p.at) >= 9 && byte_at(p, p.at) <= 13) { p.at += 1 }
+    let c = byte_at(p, p.at)
+    if c == 0 {
+        p.token = .End
+        return true
+    }
+    if is_digit(c) || (c == '.' && is_digit(byte_at(p, p.at + 1))) { return expr_number(mut p) }
+    let d = byte_at(p, p.at + 1)
+    if d == '=' && (c == '!' || c == '=' || c == '>' || c == '<') {
+        p.token = match c { '!' => .Ne, '=' => .Eq, '>' => .Ge, _ => .Le }
+        p.at += 2
+        return true
+    }
+    if is_name(c) {
+        p.from = p.at
+        while is_name(byte_at(p, p.at)) { p.at += 1 }
+        p.token = match p.text[p.from..p.at] { "and" => .And, "or" => .Or, "not" => .Not, "if" => .If, "else" => .Else, _ => .Name }
+        return true
+    }
+    if c <= 32 || c >= 127 { return false }
+    p.token = .Char(c)
+    p.at += 1
+    true
+}
+
+priv fn expr_number(mut p: ExprParser) -> bool {
+    let from = p.at
+    let whole = true
+    while is_digit(byte_at(p, p.at)) { p.at += 1 }
+    let int_end = p.at
+    let frac_end = p.at
+    if byte_at(p, p.at) == '.' {
+        whole = false
+        p.at += 1
+        while is_digit(byte_at(p, p.at)) { p.at += 1 }
+        frac_end = p.at
+    }
+    let exp_from = p.at
+    if byte_at(p, p.at) == 'e' || byte_at(p, p.at) == 'E' {
+        whole = false
+        p.at += 1
+        if byte_at(p, p.at) == '+' || byte_at(p, p.at) == '-' { p.at += 1 }
+        if !is_digit(byte_at(p, p.at)) { return false }
+        while is_digit(byte_at(p, p.at)) { p.at += 1 }
+    }
+    if whole && byte_at(p, from) == '0' {
+        for i in from..int_end { if byte_at(p, i) != '0' { return false } }
+    }
+    let digits = "0"
+    digits.push(p.text[from..int_end])
+    if frac_end > int_end + 1 { digits.push(p.text[int_end..frac_end]) }
+    digits.push(p.text[exp_from..p.at])
+    p.number = std.num.parse_f64(digits) ?? 0.0
+    p.token = .Number
+    true
+}
+
+priv fn expr_push(mut p: ExprParser, op: ExprOp, delta: i64) {
+    p.depth = (p.depth.to_i64() + delta).to_u64()
+    if p.depth > p.deepest { p.deepest = p.depth }
+    p.ops.push(op)
+}
+/// `parse_add_jump`: gives the step after the jump, for `expr_land`.
+priv fn expr_jump(mut p: ExprParser, op: ExprOp) -> u64 {
+    expr_push(mut p, op, -1)
+    p.barrier = p.ops.len()
+    p.barrier
+}
+/// `parse_set_jump`: the jump before step `after` lands here.
+priv fn expr_land(mut p: ExprParser, after: u64) {
+    let here = p.ops.len()
+    p.barrier = here
+    let by = here - after
+    p.ops[after - 1] = match p.ops[after - 1] {
+        .JumpElse(_) => .JumpElse(by),
+        .JumpOr(_) => .JumpOr(by),
+        .JumpAnd(_) => .JumpAnd(by),
+        .CompareChain(f, _) => .CompareChain(f, by),
+        _ => .Jump(by),
+    }
+}
+
+/// `parse_add_func`: works a call on constants out at once, unless it fails.
+priv fn expr_func(mut p: ExprParser, f: ExprFn) {
+    let n = expr_arity(f)
+    let len = p.ops.len()
+    if len - p.barrier >= n {
+        let a: [f64; 3] = [0.0, 0.0, 0.0]
+        let known = true
+        for i in 0..n { if p.ops[len - n + i] is .Const(x) { a[i] = x } else { known = false } }
+        if known {
+            let r = expr_call(f, a[0], a[1], a[2])
+            if r.1 is .None {
+                p.ops.truncate(len - n + 1)
+                p.ops[len - n] = .Const(r.0)
+                p.depth -= n - 1
+                return
+            }
+        }
+    }
+    expr_push(mut p, .Call(f), 1 - n.to_i64())
+}
+
+/// `parse_function_args`: how many there were.
+priv fn expr_args(mut p: ExprParser, names: [str]) -> Option<u64> {
+    if !expr_next(mut p) || p.token != .Char('(') || !expr_next(mut p) { return .None }
+    let count: u64 = 0
+    loop {
+        if !expr_ternary(mut p, names) { return .None }
+        count += 1
+        let more = p.token == .Char(',')
+        if !more && p.token != .Char(')') { return .None }
+        if !expr_next(mut p) { return .None }
+        if !more { return .Some(count) }
+    }
+}
+
+priv fn expr_builtin(name: str, args: u64) -> Option<ExprFn> {
+    let f: ExprFn = match name {
+        "radians" => .Radians, "degrees" => .Degrees, "abs" | "fabs" => .Abs, "floor" => .Floor, "ceil" => .Ceil,
+        "trunc" | "int" => .Trunc, "round" => .Round, "sin" => .Sin, "cos" => .Cos, "tan" => .Tan, "asin" => .Asin, "acos" => .Acos,
+        "atan" => .Atan, "atan2" => .Atan2, "exp" => .Exp, "log" => if args == 2 { .LogBase } else { .Log }, "sqrt" => .Sqrt, "pow" => .Pow,
+        "fmod" => .Fmod, "lerp" => .Lerp, "clamp" => if args == 3 { .ClampTo } else { .Clamp }, "smoothstep" => .Smoothstep,
+        _ => return .None,
+    }
+    if expr_arity(f) == args { .Some(f) } else { .None }
+}
+
+/// `parse_unary`
+priv fn expr_unary(mut p: ExprParser, names: [str]) -> bool {
+    match p.token {
+        .Char(c) => {
+            if c == '+' { return expr_next(mut p) && expr_unary(mut p, names) }
+            if c == '-' {
+                if !expr_next(mut p) || !expr_unary(mut p, names) { return false }
+                expr_func(mut p, .Negate)
+                return true
+            }
+            c == '(' && expr_next(mut p) && expr_ternary(mut p, names) && p.token == .Char(')') && expr_next(mut p)
+        },
+        .Number => {
+            let x = p.number
+            expr_push(mut p, .Const(x), 1)
+            expr_next(mut p)
+        },
+        .Name => {
+            let name = p.text[p.from..p.at].clone()
+            for b in 0..names.len() {
+                let i = names.len() - 1 - b
+                if names[i] == name {
+                    expr_push(mut p, .Param(i), 1)
+                    return expr_next(mut p)
+                }
+            }
+            let constant: Option<f64> = match name { "pi" => .Some(std.f64.PI), "True" => .Some(1.0), "False" => .Some(0.0), _ => .None }
+            if constant is .Some(x) {
+                expr_push(mut p, .Const(x), 1)
+                return expr_next(mut p)
+            }
+            let .Some(args) = expr_args(mut p, names) else { return false }
+            if name == "min" {
+                expr_push(mut p, .Min(args), 1 - args.to_i64())
+                return true
+            }
+            if name == "max" {
+                expr_push(mut p, .Max(args), 1 - args.to_i64())
+                return true
+            }
+            let .Some(f) = expr_builtin(name, args) else { return false }
+            expr_func(mut p, f)
+            true
+        },
+        _ => false,
+    }
+}
+/// `parse_mul`
+priv fn expr_mul(mut p: ExprParser, names: [str]) -> bool {
+    if !expr_unary(mut p, names) { return false }
+    while p.token == .Char('*') || p.token == .Char('/') {
+        let f: ExprFn = if p.token == .Char('*') { .Mul } else { .Div }
+        if !expr_next(mut p) || !expr_unary(mut p, names) { return false }
+        expr_func(mut p, f)
+    }
+    true
+}
+/// `parse_add`
+priv fn expr_add(mut p: ExprParser, names: [str]) -> bool {
+    if !expr_mul(mut p, names) { return false }
+    while p.token == .Char('+') || p.token == .Char('-') {
+        let f: ExprFn = if p.token == .Char('+') { .Add } else { .Sub }
+        if !expr_next(mut p) || !expr_mul(mut p, names) { return false }
+        expr_func(mut p, f)
+    }
+    true
+}
+priv fn expr_comparison(t: ExprToken) -> Option<ExprFn> {
+    match t {
+        .Eq => .Some(.Eq),
+        .Ne => .Some(.Ne),
+        .Le => .Some(.Le),
+        .Ge => .Some(.Ge),
+        .Char(c) => if c == '<' { .Some(.Lt) } else if c == '>' { .Some(.Gt) } else { .None },
+        _ => .None,
+    }
+}
+/// `parse_cmp` and `parse_cmp_chain`
+priv fn expr_compare(mut p: ExprParser, names: [str]) -> bool {
+    if !expr_add(mut p, names) { return false }
+    let .Some(f) = expr_comparison(p.token) else { return true }
+    if !expr_next(mut p) || !expr_add(mut p, names) { return false }
+    expr_chain(mut p, names, f)
+}
+priv fn expr_chain(mut p: ExprParser, names: [str], f: ExprFn) -> bool {
+    let .Some(next) = expr_comparison(p.token) else {
+        expr_func(mut p, f)
+        return true
+    }
+    let jump = expr_jump(mut p, .CompareChain(f, 0))
+    if !expr_next(mut p) || !expr_add(mut p, names) || !expr_chain(mut p, names, next) { return false }
+    expr_land(mut p, jump)
+    true
+}
+/// `parse_not`
+priv fn expr_not(mut p: ExprParser, names: [str]) -> bool {
+    if p.token != .Not { return expr_compare(mut p, names) }
+    if !expr_next(mut p) || !expr_not(mut p, names) { return false }
+    expr_func(mut p, .Not)
+    true
+}
+/// `parse_and`
+priv fn expr_and(mut p: ExprParser, names: [str]) -> bool {
+    if !expr_not(mut p, names) { return false }
+    if p.token != .And { return true }
+    let jump = expr_jump(mut p, .JumpAnd(0))
+    if !expr_next(mut p) || !expr_and(mut p, names) { return false }
+    expr_land(mut p, jump)
+    true
+}
+/// `parse_or`
+priv fn expr_or(mut p: ExprParser, names: [str]) -> bool {
+    if !expr_and(mut p, names) { return false }
+    if p.token != .Or { return true }
+    let jump = expr_jump(mut p, .JumpOr(0))
+    if !expr_next(mut p) || !expr_or(mut p, names) { return false }
+    expr_land(mut p, jump)
+    true
+}
+/// `parse_expr`: an expression with an optional `if .. else ..`.
+priv fn expr_ternary(mut p: ExprParser, names: [str]) -> bool {
+    let barrier_before = p.barrier
+    let start = p.ops.len()
+    p.barrier = start
+    if !expr_or(mut p, names) { return false }
+    if p.token != .If {
+        if p.barrier == start { p.barrier = barrier_before }
+        return true
+    }
+    let body: Vec<ExprOp> = [op for op in p.ops.view_of()[start..]]
+    p.ops.truncate(start)
+    p.barrier = start
+    p.depth -= 1
+    if !expr_next(mut p) || !expr_or(mut p, names) || p.token != .Else || !expr_next(mut p) { return false }
+    let to_else = expr_jump(mut p, .JumpElse(0))
+    for op in body { p.ops.push(op) }
+    p.depth += 1
+    let to_end = expr_jump(mut p, .Jump(0))
+    expr_land(mut p, to_else)
+    if !expr_ternary(mut p, names) { return false }
+    expr_land(mut p, to_end)
+    true
+}

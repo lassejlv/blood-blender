@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports from source/blender/nodes/geometry/nodes: node_geo_import_{text,csv,ply,stl,obj,spz}.cc, with
+// io/csv/importer/csv_reader.cc and blenlib/intern/csv_parse.cc.
+
+namespace geonodes_scene
+
+/// The contents of the file an import node names. Evaluation never opens a file: `load_files` reads them into the document first.
+priv fn contents(mut e: geonodes.Exec, path: str) -> Option<Vec<u8>> {
+    if path == "" { return .None }
+    if e.doc.files.lookup(path) is .Some(b) { return .Some(b) }
+    let why = "Cannot open file: $path"
+    e.warn(.Error, why)
+    .None
+}
+
+/// Every file that an import node of a document names itself, and those of its images. A path that a tree works out is not among them.
+pub fn named_files(d: core.Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.main.images.all() {
+        let i = d.main.images.at(p)
+        if i.source == .File && i.filepath != "" && !out.contains(i.filepath) { out.push(i.filepath.clone()) }
+    }
+    for t in d.main.node_trees.all() {
+        let tree = d.main.node_trees.at(t)
+        for n in tree.nodes {
+            if !n.bl_idname.starts_with("GeometryNodeImport") { continue }
+            for s in n.inputs { if s.name == "Path" && s.default_value is .Str(p) && p != "" && !out.contains(p) { out.push(p.clone()) } }
+        }
+    }
+    out
+}
+
+/// Reads the files that nodes need and the document does not have yet, and answers those that cannot be read.
+pub fn load_files(mut d: core.Doc) -> Vec<str> needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    for p in named_files(d) {
+        if d.files.contains(p) { continue }
+        let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(p)
+        match r { .Ok(b) => d.files.insert(p.clone(), b), .Err(_) => missing.push(p.clone()) }
+    }
+    missing
+}
+
+priv fn path_socket() -> core.Socket { geonodes.plain_socket("Path", .String) }
+
+/// Import a string from a text file
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeImportText", name: "Import Text")
+pub struct GeometryNodeImportText {}
+impl geonodes.GeoNode for GeometryNodeImportText {
+    fn sockets(_p: Self) -> core.Sockets { core.Sockets { inputs: [path_socket()], outputs: [geonodes.plain_socket("String", .String)] } }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let path = e.text("Path")?
+        let .Some(b) = contents(mut e, path) else { return }
+        let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(b)
+        match move text { .Ok(t) => e.set_one("String", t), .Err(_) => e.warn(.Error, "File contains invalid UTF-8 characters") }
+    }
+}
+
+/// Import a point cloud from a CSV file
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeImportCSV", name: "Import CSV")
+pub struct GeometryNodeImportCSV {}
+impl geonodes.GeoNode for GeometryNodeImportCSV {
+    fn sockets(_p: Self) -> core.Sockets { core.Sockets { inputs: [path_socket(), core.socket("Delimiter", .String, .Str(","))], outputs: [geonodes.plain_socket("Point Cloud", .Geometry)] } }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let (path, by) = (e.text("Path")?, e.text("Delimiter")?)
+        if path == "" { return }
+        if by.len() != 1 { e.warn(.Error, "Delimiter must be a single character"); return }
+        if by == "\n" || by == "\r" || by == "\"" || by == "\\" { e.warn(.Error, "Delimiter must not be \\n, \\r, \" or \\"); return }
+        let .Some(b) = contents(mut e, path) else { return }
+        let .Some(p) = points_of_csv(b, by.byte(0)) else { e.warn(.Error, "CSV import: failed to parse file"); return }
+        e.set_geometry("Point Cloud", core.GeometrySet.from_points(p))
+    }
+}
+
+const QUOTE: u8 = 34
+priv fn ends_line(c: u8) -> bool { c == 10 || c == 13 }
+
+/// `parse_record_fields`: where each field of the record from `start` begins and ends, and where the next
+/// record starts. `None` when a quote is never closed.
+priv fn record(b: [u8], start: u64, by: u8, mut out: Vec<(u64, u64)>) -> Option<u64> {
+    let i = start
+    while i < b.len() {
+        if b[i] == 10 { return .Some(i + 1) }
+        if b[i] == 13 { i += 1; continue }
+        if b[i] == by { out.push((i, i)); i += 1; if i >= b.len() || ends_line(b[i]) { out.push((i, i)) }; continue }
+        if b[i] == QUOTE {
+            i += 1
+            let from = i
+            while true {
+                if i >= b.len() { return .None }
+                // `""` and `\"` both stand for a quote.
+                if (b[i] == QUOTE || b[i] == 92) && i + 1 < b.len() && b[i + 1] == QUOTE { i += 2; continue }
+                if b[i] == QUOTE { break }
+                i += 1
+            }
+            out.push((from, i))
+        } else {
+            let from = i
+            while i < b.len() && b[i] != by && !ends_line(b[i]) { i += 1 }
+            out.push((from, i))
+        }
+        while i < b.len() && b[i] != by && !ends_line(b[i]) { i += 1 }
+        if i < b.len() && b[i] == by { i += 1; if i >= b.len() || ends_line(b[i]) { out.push((i, i)) } }
+    }
+    .Some(b.len())
+}
+
+/// `import_csv_as_pointcloud`: a point for every row, all at the origin, with the columns that hold numbers as attributes.
+pub fn points_of_csv(b: [u8], by: u8) -> Option<core.PointCloud> {
+    let head: Vec<(u64, u64)> = []
+    let .Some(at) = record(b, 0, by, mut head) else { return .None }
+    let rows: Vec<Vec<(u64, u64)>> = []
+    while at < b.len() {
+        let row: Vec<(u64, u64)> = []
+        let .Some(next) = record(b, at, by, mut row) else { return .None }
+        if row.len() > 0 { rows.push(row) }
+        at = next
+    }
+    let out = core.PointCloud { positions: Vec.filled(rows.len(), math.Vec3.ZERO) }
+    if rows.is_empty() { return .Some(out) }
+    for c in 0..head.len() {
+        let name = without_escapes(b[head[c].0..head[c].1])
+        if name == "" || !geonodes.allowed_name(name) || geonodes.is_anonymous(name) || out.attributes.any({ a => a.name == name }) { continue }
+        let cells: Vec<str> = []
+        for r in rows { cells.push(if c < r.len() { std.text.from_utf8_slice(b[r[c].0..r[c].1]) ?? "x" } else { "" }) }
+        let .Some(d) = column_of(cells) else { continue }
+        out.attributes.push(core.Attribute { name, domain: .Point, data: d })
+    }
+    .Some(out)
+}
+
+priv fn without_escapes(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() { if (b[i] == QUOTE || b[i] == 92) && i + 1 < b.len() && b[i + 1] == QUOTE { out.push(QUOTE); i += 2 } else { out.push(b[i]); i += 1 } }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// Whole numbers when all of them are, else numbers, else nothing.
+priv fn column_of(cells: Vec<str>) -> Option<core.AttrData> {
+    let (whole, real): (Vec<i32>, Vec<f32>) = ([], [])
+    let is_whole = true
+    for t in cells {
+        let s = trimmed(t)
+        if is_whole {
+            let n: Option<i32> = try std.num.parse_i32(s)
+            if n is .Some(x) { whole.push(x) } else if s.contains(".") { is_whole = false } else { return .None }
+        }
+        if (try std.num.parse_f32(s)) is .Ok(x) { real.push(x) } else { return .None }
+    }
+    .Some(if is_whole { .Int(whole) } else { .Float(real) })
+}
+
+/// Without the spaces and plus signs in front and the spaces behind.
+priv fn trimmed(t: str) -> str {
+    let (a, b) = (0u64, t.len())
+    while a < b && (t.byte(a) == 32 || t.byte(a) == 43) { a += 1 }
+    while b > a && t.byte(b - 1) == 32 { b -= 1 }
+    t[a..b].clone()
+}
+
+/// Import a point cloud from a PLY file
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeImportPLY", name: "Import PLY")
+pub struct GeometryNodeImportPLY {}
+impl geonodes.GeoNode for GeometryNodeImportPLY {
+    fn sockets(_p: Self) -> core.Sockets { core.Sockets { inputs: [path_socket()], outputs: [geonodes.plain_socket("Mesh", .Geometry)] } }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let path = e.text("Path")?
+        let .Some(b) = contents(mut e, path) else { return }
+        let r: Result<formats.Scene, formats.Bad> = try formats.ply.parse(b, "", formats.ply.Import {})
+        match r { .Ok(s) => e.set_geometry("Mesh", first_of(s, true)), .Err(x) => e.warn(.Error, x.why) }
+    }
+}
+
+/// Import a mesh from an STL file
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeImportSTL", name: "Import STL")
+pub struct GeometryNodeImportSTL {}
+impl geonodes.GeoNode for GeometryNodeImportSTL {
+    fn sockets(_p: Self) -> core.Sockets { core.Sockets { inputs: [path_socket()], outputs: [geonodes.plain_socket("Mesh", .Geometry)] } }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let path = e.text("Path")?
+        let .Some(b) = contents(mut e, path) else { return }
+        let r: Result<formats.Scene, formats.Bad> = try formats.stl.parse(b, "", formats.stl.Import { forward: .NegZ, up: .Y })
+        match r { .Ok(s) => e.set_geometry("Mesh", first_of(s, false)), .Err(x) => e.warn(.Error, x.why) }
+    }
+}
+
+/// Import geometry from an OBJ file
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeImportOBJ", name: "Import OBJ")
+pub struct GeometryNodeImportOBJ {}
+impl geonodes.GeoNode for GeometryNodeImportOBJ {
+    fn sockets(_p: Self) -> core.Sockets { core.Sockets { inputs: [path_socket()], outputs: [geonodes.plain_socket("Instances", .Geometry)] } }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let path = e.text("Path")?
+        let .Some(b) = contents(mut e, path) else { return }
+        let how = formats.obj.Import { objects: false }
+        let r: Result<formats.obj.Parsed, formats.Bad> = try formats.obj.parse(b, "", how)
+        match move r {
+            .Err(x) => { let why = x.why.clone(); e.warn(.Error, why) },
+            .Ok(p) => {
+                let s = formats.obj.build(move p, [], "", how)
+                let out = core.Instances {}
+                for n in s.nodes {
+                    let g = match n.data { .Mesh(i) => core.GeometrySet.from_mesh(obj_mesh(s.meshes[i.to_u64()])), .Curves(i) => core.GeometrySet.from_curves(curves_of(s.curves[i.to_u64()])), _ => core.GeometrySet {} }
+                    g.name = n.name.clone()
+                    out.handles.push(out.references.len().to_i32())
+                    out.references.push(.Geometry(g))
+                    out.transforms.push(math.Mat4.IDENTITY)
+                }
+                e.set_geometry("Instances", core.GeometrySet.from_instances(out))
+            },
+        }
+    }
+}
+
+/// Import a point cloud object that is rendered as gaussian splat from an SPZ file
+@derive(core.Rna, std.Default, geonodes.IsGeoNode)
+@geonodes.IsGeoNode(id: "GeometryNodeImportSPZ", name: "Import SPZ")
+pub struct GeometryNodeImportSPZ {}
+impl geonodes.GeoNode for GeometryNodeImportSPZ {
+    fn sockets(_p: Self) -> core.Sockets { core.Sockets { inputs: [path_socket()], outputs: [geonodes.plain_socket("Points", .Geometry)] } }
+    fn run(_p: Self, mut e: geonodes.Exec) fails { core.NodeError } {
+        let path = e.text("Path")?
+        let .Some(b) = contents(mut e, path) else { return }
+        match read_spz(b) { .Ok(p) => e.set_geometry("Points", core.GeometrySet.from_points(p)), .Err(why) => if why != "" { e.warn(.Error, why) } }
+    }
+}
+
+priv fn first_of(s: formats.Scene, by_vertex: bool) -> core.GeometrySet {
+    if s.meshes.len() > 0 { return core.GeometrySet.from_mesh(mesh_of(s.meshes[0], by_vertex)) }
+    if s.points.len() > 0 { return core.GeometrySet.from_points(core.PointCloud { positions: s.points[0].positions.clone(), attributes: attributes_of(s.points[0].attributes), type: if s.points[0].splats { .GaussianSplat } else { .Points } }) }
+    core.GeometrySet {}
+}
+
+priv fn attributes_of(list: Vec<formats.Attribute>) -> Vec<core.Attribute> {
+    let out: Vec<core.Attribute> = []
+    for a in list {
+        let domain: core.Domain = match a.domain { .Point => .Point, .Edge => .Edge, .Face => .Face, .Corner => .Corner }
+        let data: core.AttrData = match a.values {
+            // Blender keeps this one, which is a color and an opacity, as four plain numbers.
+            .Color(v) if a.name == "radiance:base" => .Float4([[c.x, c.y, c.z, c.w] for c in v]),
+            .Float(v) => .Float(v.clone()), .Vec2(v) => .Float2(v.clone()), .Vec3(v) => .FloatVector(v.clone()), .Color(v) => .FloatColor(v.clone()),
+            .ByteColor(v) => .ByteColor([[(x & 255).to_u8(), (x >> 8 & 255).to_u8(), (x >> 16 & 255).to_u8(), (x >> 24).to_u8()] for x in v]),
+            .Quat(v) => .Quaternion(v.clone()), .Int(v) => .Int(v.clone()), .Int8(v) => .Int8(v.clone()), .Bool(v) => .Boolean(v.clone()),
+            .Int2(v) => .Int32x2([[v[i * 2], v[i * 2 + 1]] for i in 0..v.len() / 2]),
+        }
+        out.push(core.Attribute { name: a.name.clone(), domain, data })
+    }
+    out
+}
+
+/// A mesh of a file as the document has it. `by_vertex` says that the file has normals of vertices and not
+/// of corners. Its materials stay behind, because these nodes import none.
+pub fn mesh_of(m: formats.Mesh, by_vertex: bool) -> core.Mesh {
+    let out = core.Mesh { positions: m.positions.clone(), edges: m.edges.clone(), corner_verts: m.corner_verts.clone(), corner_edges: m.corner_edges.clone(), attributes: attributes_of(m.attributes) }
+    if !m.face_offsets.is_empty() { out.face_offsets = m.face_offsets.clone() }
+    if !m.material_index.is_empty() { out.attributes.push(core.Attribute { name: "material_index", domain: .Face, data: .Int([x.to_i32() for x in m.material_index]) }) }
+    if !m.sharp_faces.is_empty() { out.attributes.push(core.Attribute { name: "sharp_face", domain: .Face, data: .Boolean(m.sharp_faces.clone()) }) }
+    if !m.sharp_edges.is_empty() { out.attributes.push(core.Attribute { name: "sharp_edge", domain: .Edge, data: .Boolean(m.sharp_edges.clone()) }) }
+    if !m.groups.is_empty() {
+        out.vertex_groups = [core.VertexGroup { name: g.clone() } for g in m.groups]
+        out.weight_offsets = m.weight_offsets.clone()
+        out.weights = [core.Weight { group: w.group, weight: w.weight } for w in m.weights]
+    }
+    if m.corner_normals.len() == out.corner_verts.len() && !m.corner_normals.is_empty() { store_normals(mut out, m, by_vertex) }
+    out
+}
+
+/// The OBJ importer always writes these two, also when they say nothing.
+priv fn obj_mesh(m: formats.Mesh) -> core.Mesh {
+    let out = mesh_of(m, false)
+    let n = out.faces_num()
+    if !out.attributes.any({ a => a.name == "material_index" }) { out.attributes.push(core.Attribute { name: "material_index", domain: .Face, data: .Int(Vec.filled(n, 0)) }) }
+    if !out.attributes.any({ a => a.name == "sharp_face" }) { out.attributes.push(core.Attribute { name: "sharp_face", domain: .Face, data: .Boolean(Vec.filled(n, false)) }) }
+    out
+}
+
+pub fn curves_of(c: formats.Curves) -> core.Curves {
+    let out = core.Curves { positions: c.positions.clone(), offsets: c.offsets.clone(), custom_knots: c.custom_knots.clone() }
+    let kinds: Vec<i8> = [match k { .CatmullRom => 0, .Poly => 1, .Bezier => 2, .Nurbs => 3 } for k in c.kinds]
+    if !kinds.is_empty() { out.attributes.push(core.Attribute { name: "curve_type", domain: .Curve, data: .Int8(kinds) }) }
+    if !c.cyclic.is_empty() { out.attributes.push(core.Attribute { name: "cyclic", domain: .Curve, data: .Boolean(c.cyclic.clone()) }) }
+    if !c.orders.is_empty() { out.attributes.push(core.Attribute { name: "nurbs_order", domain: .Curve, data: .Int8([x.to_i8() for x in c.orders]) }) }
+    if !c.knots.is_empty() { out.attributes.push(core.Attribute { name: "knots_mode", domain: .Curve, data: .Int8([match k { .Normal => 0, .Endpoint => 1, .Bezier => 2, .EndpointBezier => 3, .Custom => 4 } for k in c.knots]) }) }
+    if !c.nurbs_weights.is_empty() { out.attributes.push(core.Attribute { name: "nurbs_weight", domain: .Point, data: .Float(c.nurbs_weights.clone()) }) }
+    out
+}
+
+/// `mesh_set_custom_normals`: the normals of the file as turns within each smooth fan, with sharp edges
+/// where they differ. Those of vertices, `mesh_set_custom_normals_from_verts`, make no edge sharp.
+priv fn store_normals(mut out: core.Mesh, m: formats.Mesh, by_vertex: bool) {
+    let (verts, corners) = (out.positions.len(), out.corner_verts.len())
+    let map = geom.build_vert_to_face_map(out.face_offsets, out.corner_verts, verts)
+    let faces = geom.normals_calc_faces(out.positions, out.face_offsets, out.corner_verts)
+    let sharp: Vec<bool> = if m.sharp_edges.is_empty() { Vec.filled(out.edges.len(), false) } else { m.sharp_edges.clone() }
+    let flat: Vec<bool> = if m.sharp_faces.is_empty() { Vec.filled(out.faces_num(), false) } else { m.sharp_faces.clone() }
+    let custom: Vec<math.Vec3> = Vec.filled(if by_vertex { verts } else { corners }, math.Vec3.ZERO)
+    for c in 0..corners { custom[if by_vertex { out.corner_verts[c].to_u64() } else { c }] = geonodes.unit(m.corner_normals[c]) }
+    let codes: Vec<geom.Short2> = Vec.filled(corners, geom.Short2 { x: 0, y: 0 })
+    let (normals, data) = (custom.slice_mut(0, custom.len()), codes.slice_mut(0, corners))
+    if by_vertex {
+        let own = geom.normals_calc_verts(out.positions, out.face_offsets, out.corner_verts, faces)
+        geom.normals_corner_custom_set_from_verts(out.positions, out.face_offsets, out.corner_verts, out.corner_edges, map.span(), own, faces, flat, sharp, mut normals, mut data)
+    } else {
+        let edges = sharp.slice_mut(0, out.edges.len())
+        geom.normals_corner_custom_set(out.positions, out.face_offsets, out.corner_verts, out.corner_edges, map.span(), faces, flat, mut edges, mut normals, mut data)
+    }
+    let turns: Vec<[i16; 2]> = [[c.x, c.y] for c in codes]
+    out.attributes.retain { a => a.name != "sharp_edge" }
+    out.attributes.push(core.Attribute { name: "sharp_edge", domain: .Edge, data: .Boolean(sharp) })
+    out.attributes.push(core.Attribute { name: "custom_normal", domain: .Corner, data: .Int16x2(turns) })
+}

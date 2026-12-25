@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/editors/transform/{transform,transform_ops,transform_gizmo_3d}.cc
+namespace app
+
+struct Transform {
+    drag: transform.Drag,
+    action: transform.GizmoAction,
+    before: str,
+    grip: bool,
+    normal: bool = false,
+    shrink: bool = false,
+    lock: str = "",
+    /// An operator whose number the drag sets, in place of a move.
+    amount: Option<Amount> = .None,
+    /// A loop cut that comes before the slide.
+    first: Option<ops.Call> = .None,
+    only_first: bool = false,
+    revision: u64
+}
+
+@derive(Copy)
+struct RubberBand { start: math.Vec2, subtract: bool, extend: bool }
+
+fn pivot(c: ops.Context) -> Option<math.Vec3> {
+    let points: Vec<transform.Element> = []
+    let active = c.doc.active()
+    if !ui.view3d.editing_bones(c).is_none() {
+        let m = c.graph.matrix_world(active)
+        let posing = c.doc.main.objects.at(active).mode == .Pose
+        for b in ui.view3d.bone_shapes(c, active) {
+            if b.head_selected { points.push(transform.Element { position: m.transform_point3(b.head), active: b.active }) }
+            if b.tail_selected && !posing { points.push(transform.Element { position: m.transform_point3(b.tail) }) }
+        }
+    }
+    let edit = c.doc.main.objects.get(active) is .Some(o) && o.mode is .Edit
+    if ui.view3d.editing_cage(c) {
+        for p in ui.view3d.cage(c).points { if p.on { points.push(transform.Element { position: p.at, active: p.active }) } }
+    }
+    for id in (if ui.view3d.editing_bones(c).is_none() && !ui.view3d.editing_cage(c) { c.doc.selected() } else { [] }) {
+        let m = c.graph.matrix_world(id)
+        if edit {
+            let o = c.doc.main.objects.at(id)
+            if !(o.mode is .Edit) || !c.doc.main.meshes.has(o.data) { continue }
+            let mesh = c.doc.main.meshes.at(o.data)
+            if mesh.attribute<bool>(".select_vert") is .Some(mask) {
+                for i in 0..mesh.positions.len() {
+                    if mask[i] { points.push(transform.Element { position: m.transform_point3(mesh.positions[i]) }) }
+                }
+            }
+        } else { points.push(transform.Element { position: m.w_axis.truncate(), active: id == active }) }
+    }
+    if points.is_empty() { return .None }
+    let scene = c.doc.active_scene()
+    .Some(transform.pivot(points, scene.tool_settings.transform_pivot_point, scene.cursor.location))
+}
+
+fn handles(c: ops.Context, v: viewport.View, scale: f32) -> viewport.Handles {
+    let tools = ui.view3d.current(c).tools
+    let active = short(ui.view3d.active_tool(c))
+    if active is "move" | "transform" { tools.translate = true }
+    if active is "rotate" | "transform" { tools.rotate = true }
+    if active is "scale" | "scale_cage" | "transform" { tools.scale = true }
+    if !tools.translate && !tools.rotate && !tools.scale { return viewport.Handles {} }
+    let .Some(center) = pivot(c) else { return viewport.Handles {} }
+    let g = viewport.Gizmo {
+        pivot: center, pixel: scale,
+        translate: if tools.translate { viewport.XYZ } else { 0 },
+        rotate: if tools.rotate { viewport.XYZ } else { 0 },
+        scale: if tools.scale { viewport.XYZ } else { 0 }
+    }
+    g.handles(v.matrices())
+}
+
+/// Whether no selected pose bone can leave its place, since each one is connected to its parent.
+fn held(c: ops.Context) -> bool {
+    let id = c.doc.active()
+    let ob = c.doc.main.objects.at(id)
+    let bones = c.doc.main.armatures.at(ob.data).bones.view_of()
+    let any = false
+    for i in 0..std.num.min(bones.len(), ob.pose.bones.len()) {
+        if !ob.pose.bones[i].select || ob.pose.bones[i].hide { continue }
+        any = true
+        if !bones[i].use_connect || bones[i].parent == "" { return false }
+    }
+    any
+}
+
+fn lock_axis(mut t: Transform, axis: transform.Axis, plane: bool) {
+    if t.normal {
+        t.drag.params.constraint = [false; 3]
+        t.drag.params.basis = t.drag.initial
+        t.normal = false
+    }
+    if t.action == .Rotate { t.drag.initial = math.Mat3.IDENTITY }
+    t.drag.lock(axis, plane)
+    let constrained = t.drag.params.constraint
+    if !constrained[0] && !constrained[1] && !constrained[2] {
+        if t.action == .Rotate { t.drag.params.basis = t.drag.params.view_axes }
+        t.lock = ""
+        return
+    }
+    let name = match axis { .X => "X", .Y => "Y", .Z => "Z" }
+    let space = if t.drag.second_axis { "local" } else { "global" }
+    t.lock = if plane { "excluding $space $name" } else { "along $space $name" }
+}
+
+fn begin_transform(mut a: Desktop, mut c: ops.Context, action: transform.GizmoAction, before: str, grip: Option<viewport.Grip>) {
+    let .Some(at) = pivot(c) else { a.status = "Select something to transform"; return }
+    let view = ui.view3d.current(c).view(c)
+    let m = view.matrices()
+    let .Some(center) = m.project(at) else { a.status = "The selection is behind the view"; return }
+    let world = if c.doc.active().is_none() { math.Mat4.IDENTITY } else { c.graph.matrix_world(c.doc.active()) }
+    let axes = core.decompose(m.view_inv).rotation
+    let mouse = a.mouse ?? center.truncate().add(math.Vec2.new(64.0, 0.0))
+    // `initTranslation` on a pose where every bone hangs on its parent: it turns them instead.
+    let action = if action == .Translate && a.kind == .Pose && held(c) { transform.GizmoAction.Rotate } else { action }
+    let drag = transform.from_gizmo(action, mouse, center.truncate(), m.pixel_size(at), axes, core.decompose(world).rotation)
+    let t = Transform { drag, action, before: before.clone(), grip: grip is .Some(_), revision: c.doc.rev }
+    if before.starts_with("view3d.edit_mesh_extrude_") {
+        let faces = ui.view3d.selected_faces(c)
+        let individual = before.ends_with("individual_move")
+        t.shrink = faces > 0 && (before.ends_with("shrink_fatten") || (individual && faces > 1))
+        if faces > 0 && !t.shrink {
+            t.normal = true
+            t.drag.params.basis = transform.scene.basis_for(c, "NORMAL")
+            t.drag.params.constraint = [false, false, true]
+            t.lock = "along normal"
+        }
+    }
+    if grip is .Some(g) {
+        match g.axes {
+            1 | 6 => lock_axis(mut t, .X, g.axes == 6),
+            2 | 5 => lock_axis(mut t, .Y, g.axes == 5),
+            4 | 3 => lock_axis(mut t, .Z, g.axes == 3),
+            _ => {}
+        }
+    }
+    a.menu = ""
+    a.transforming = .Some(move t)
+    a.dirty = true
+}
+
+fn changed(t: Transform, c: ops.Context) -> bool {
+    c.doc.rev < t.revision || (c.doc.rev != t.revision && !c.doc.changes(t.revision).is_empty())
+}
+
+fn transform_label(t: Transform) -> str {
+    if t.amount is .Some(p) { return "${p.title}   ${t.drag.typed[0]}      Enter   Confirm      Esc   Cancel" }
+    if t.shrink { return "Shrink/Fatten   ${t.drag.typed[0]}      Enter   Confirm      Esc   Cancel" }
+    if t.before == "mesh.inset" { return "Inset Faces   ${t.drag.typed[0]}      Enter   Confirm      Esc   Cancel" }
+    let name = match t.action { .Translate => "Move", .Rotate => "Rotate", .Scale => "Scale" }
+    let value = std.text.join([s.clone() for s in t.drag.typed if s != ""], ", ")
+    "$name ${t.lock}   $value      X Y Z   Constrain      Enter   Confirm      Esc   Cancel"
+}
+
+fn transform_calls(t: Transform) -> Vec<ops.Call> {
+    let d = t.drag.clone()
+    if t.only_first || t.amount is .Some(_) {
+        let out: Vec<ops.Call> = []
+        if t.first is .Some(call) { out.push(call.clone()) }
+        if t.amount is .Some(p) { if p.call(d) is .Some(call) { out.push(call) } }
+        return out
+    }
+    if !d.key("Enter") { return [] }
+    if t.shrink {
+        let value = if d.typed[0] == "" { d.offset.x * d.pixel } else { std.num.parse_f32(d.typed[0]) ?? 0.0 }
+        return [ops.Call { id: t.before.clone() }, one("transform.shrink_fatten", "value", .Single(value))]
+    }
+    if t.before == "mesh.inset" {
+        let thickness = if d.typed[0] == "" { d.offset.length() * d.pixel } else { std.num.parse_f32(d.typed[0]) ?? 0.0 }
+        return [one(t.before, "thickness", .Single(thickness.abs()))]
+    }
+    let .Some(call) = d.gizmo_call() else { return [] }
+    if t.before == "view3d.edit_mesh_extrude_manifold_normal" {
+        return [one(t.before, "motion", call.args.clone())]
+    }
+    if t.before == "" { [call] } else { [ops.Call { id: t.before.clone() }, call] }
+}
+
+fn transform_key(mut a: Desktop, mut s: ops.Session, key: str) {
+    let .Some(t) = std.mem.take(mut a.transforming) else { return }
+    a.dirty = true
+    if changed(t, s.context) { a.status = "Scene changed; transform cancelled"; return }
+    if key == "Esc" { a.status = ""; return }
+    if key == "Enter" {
+        let calls = transform_calls(t)
+        if !calls.is_empty() {
+            a.status = ""
+            let label = if t.before.contains(".duplicate") { "Duplicate" }
+                else if t.first is .Some(_) { "Loop Cut and Slide" }
+                else if t.amount is .Some(p) { p.title.clone() }
+                else if t.before == "mesh.inset" { "Inset Faces" }
+                else if t.before != "" { "Extrude" }
+                else { match t.action { .Translate => "Move", .Rotate => "Rotate", .Scale => "Scale" } }
+            let _ = s.run_all(calls, label) catch { e => { a.status = "$e"; return } }
+            return
+        }
+    } else {
+        match key {
+            "x" | "X" => lock_axis(mut t, .X, key == "X"),
+            "y" | "Y" => lock_axis(mut t, .Y, key == "Y"),
+            "z" | "Z" => lock_axis(mut t, .Z, key == "Z"),
+            _ => { let _ = t.drag.key(key) }
+        }
+    }
+    a.transforming = .Some(move t)
+}
+
+fn move_transform(mut a: Desktop, mut s: ops.Session, e: ui.InputEvent, mouse: math.Vec2) {
+    match e.kind {
+        .Move => {
+            let .Some(t) = std.mem.take(mut a.transforming) else { return }
+            t.drag.precise = e.mods.shift
+            t.drag.step = if e.mods.cmd || e.mods.ctrl {
+                match t.action { .Rotate => std.f32.PI / 36.0, .Scale => 0.1, .Translate => 1.0 }
+            } else { 0.0 }
+            t.drag.motion(mouse)
+            a.transforming = .Some(move t)
+            a.dirty = true
+        },
+        .Down { button: .Right, .. } | .Cancel => transform_key(mut a, mut s, "Esc"),
+        .Down { button: .Left, .. } => transform_key(mut a, mut s, "Enter"),
+        .Up { button: .Left } => if a.transforming is .Some(t) && t.grip {
+            let key = if transform_calls(t).is_empty() { "Esc" } else { "Enter" }
+            transform_key(mut a, mut s, key)
+        },
+        _ => {}
+    }
+}
+
+fn preview(mut cache: Display, mut a: Desktop, mut s: ops.Session, t: Transform) {
+    let calls = transform_calls(t)
+    a.status = transform_label(t)
+    if calls.is_empty() { return }
+    show_calls(mut cache, mut a, mut s, calls)
+}
+
+/// Shows what operators would do, without doing it.
+fn show_calls(mut cache: Display, mut a: Desktop, mut s: ops.Session, calls: [ops.Call]) {
+    let copy = std.mem.take(mut cache.preview) ?? s.context.doc.clone()
+    let actual = std.mem.replace(mut s.context.doc, move copy)
+    let graph = std.mem.replace(mut s.context.graph, core.Depsgraph.new())
+    let reports = std.mem.take(mut s.context.reports)
+    defer {
+        cache.preview = .Some(std.mem.replace(mut s.context.doc, move actual))
+        s.context.graph = move graph
+        s.context.reports = move reports
+    }
+    if !calls.is_empty() {
+        let out = s.preview(calls) catch { e => { a.status = "$e"; return } }
+        if !(out.status is .Finished) { return }
+    }
+    s.context.update()
+    cache.scene = ui.view3d.scene(s.context)
+    cache.frame += 1
+    for mesh in mut cache.scene.meshes { mesh.revision = (1u64 << 63) | cache.frame }
+    refresh(mut a, s.context)
+    if !calls.is_empty() { let _ = s.context.doc.undo() }
+}
+
+fn box_input(mut a: Desktop, mut s: ops.Session, mouse: math.Vec2, e: ui.InputEvent) needs { std.sys.Fs } {
+    a.dirty = true
+    match e.kind {
+        .Down { button: .Left, .. } => a.box_drag = .Some(RubberBand { start: mouse, subtract: e.mods.cmd || e.mods.ctrl, extend: e.mods.shift }),
+        .Up { button: .Left } => if a.box_drag is .Some(box) {
+            let start = box.start
+            let mode = if box.subtract { "SUB" } else if box.extend { "ADD" } else { "SET" }
+            a.box_drag = .None
+            a.box_select = false
+            let fields: Vec<(str, core.Value)> = [
+                ("xmin", .Int(std.f32.min(start.x, mouse.x).to_i64())), ("xmax", .Int(std.f32.max(start.x, mouse.x).to_i64())),
+                ("ymin", .Int(std.f32.min(start.y, mouse.y).to_i64())), ("ymax", .Int(std.f32.max(start.y, mouse.y).to_i64()))
+            ]
+            if a.box_id == "view3d.select_box" { fields.push(("mode", .Str(mode))) }
+            let id = a.box_id.clone()
+            execute(mut a, mut s, ops.Call { id, args: .Struct(fields) })
+        },
+        .Down { button: .Right, .. } | .Cancel => { a.box_drag = .None; a.box_select = false; a.status = "" },
+        _ => {}
+    }
+}
+
+fn overlay(a: Desktop, c: ops.Context, v: viewport.View) -> viewport.Flat {
+    let ink = viewport.Flat {}
+    if a.box_select {
+        let mouse = (a.mouse ?? math.Vec2.ZERO).scale(a.scale)
+        if a.box_drag is .Some(b) {
+            let p = b.start.scale(a.scale)
+            let lo = math.Vec2.new(std.f32.min(p.x, mouse.x), std.f32.min(p.y, mouse.y))
+            let hi = math.Vec2.new(std.f32.max(p.x, mouse.x), std.f32.max(p.y, mouse.y))
+            ink.rect(lo, hi, [1.0, 1.0, 1.0, 0.07])
+            ink.frame(lo, hi, a.scale, [1.0, 1.0, 1.0, 0.8])
+        } else {
+            ink.line(math.Vec2.new(mouse.x, 0.0), math.Vec2.new(mouse.x, v.height), a.scale, [1.0, 1.0, 1.0, 0.5])
+            ink.line(math.Vec2.new(0.0, mouse.y), math.Vec2.new(v.width, mouse.y), a.scale, [1.0, 1.0, 1.0, 0.5])
+        }
+    } else if a.circle || a.lasso {
+        if a.circle {
+            let center = (a.mouse ?? math.Vec2.ZERO).scale(a.scale)
+            ink.circle(center, a.radius.to_f32() * a.scale, 1.5 * a.scale, [1.0, 1.0, 1.0, 0.95])
+        }
+        if a.stroke.len() > 1 {
+            for i in 1..a.stroke.len() {
+                ink.line(a.stroke[i - 1].loc.scale(a.scale), a.stroke[i].loc.scale(a.scale), a.scale, [1.0, 1.0, 1.0, 0.9])
+            }
+            if a.lasso {
+                ink.line(a.stroke[0].loc.scale(a.scale), a.stroke[a.stroke.len() - 1].loc.scale(a.scale), a.scale, [1.0, 1.0, 1.0, 0.45])
+            }
+        }
+    } else if a.object.mode == .Sculpt { paint_circle(a, mut ink) }
+    else if a.transforming is .None { ink = handles(c, v, a.scale).ink }
+    rig_overlay(a, v.matrices(), mut ink)
+    cage_overlay(a, v.matrices(), mut ink)
+    tool_overlay(a, c, v.matrices(), mut ink)
+    ink
+}
