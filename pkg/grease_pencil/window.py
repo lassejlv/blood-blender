@@ -60,6 +60,11 @@ def fill(case, w):
     return run({**case, "feature": "op.grease_pencil.fill"}, w)
 
 
+def lucky(case, w):
+    """Draws a recorded stroke with random settings, from random numbers that are known."""
+    return run({**case, "feature": "op.grease_pencil.brush_stroke"}, w)
+
+
 def brush(case, w):
     """Lets a brush of the mode `kind` go over the strokes."""
     return run({**case, "feature": "op.grease_pencil." + {"sculpt": "sculpt_paint", "vertex": "vertex_brush_stroke", "weight": "weight_brush_stroke"}[case["kind"]]}, w)
@@ -115,7 +120,12 @@ def steps(case):
     for _ in range(10):
         yield
     module, name = case["feature"][3:].split(".")
-    for i, (kind, value, x, y, *more) in enumerate(case["events"]):
+    if "line" in case:
+        # Something else in Blender takes the first number.
+        ctypes.CDLL(None).start_luck(ctypes.c_uint(case["luck"] - 1))
+        with drivers.window_override():
+            oracle.call(case["feature"][3:], {"stroke": oracle.record(case, shapes)})
+    for i, (kind, value, x, y, *more) in enumerate(case.get("events", ())):
         x, y = region.x + x, region.y + y
         window.event_simulate(type="MOUSEMOVE", value="NOTHING", x=x, y=y, **{m: True for m in more})
         yield

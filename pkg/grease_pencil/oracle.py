@@ -275,6 +275,8 @@ BRUSH = {"falloff": "curve_distance_falloff_preset", "size": "size", "unprojecte
 SETTING = {"smooth_factor": "pen_smooth_factor", "smooth_steps": "pen_smooth_steps", "subdivision_steps": "pen_subdivision_steps",
            "simplify_pixels": "simplify_pixel_threshold", "use_postprocess": "use_settings_postprocess", "eraser_strength_factor": "eraser_strength_factor",
            "auto_remove_fill_guides": "use_auto_remove_fill_guides", "use_keep_caps_eraser": "use_keep_caps_eraser", "use_cyclic": "use_cyclic_stroke"}
+RANDOM = {"random_size": ("gs", "random_pressure", "radius"), "random_strength": ("gs", "random_strength", "strength"), "random_rotation": ("gs", "uv_random", "uv"),
+          "random_hue": ("brush", "hue_jitter", "hue"), "random_saturation": ("brush", "saturation_jitter", "sat"), "random_value": ("brush", "value_jitter", "val")}
 CURVE = {"size_curve": "curve_sensitivity", "strength_curve": "curve_strength", "jitter_curve": "curve_jitter"}
 
 
@@ -304,6 +306,20 @@ def take_brush(case):
     for key, value in case.get("settings", {}).items():
         if key in CURVE:
             put_curve(getattr(gs, CURVE[key]), value)
+        elif key == "use_color_jitter":
+            brush.use_color_jitter = value
+        elif key == "use_random":
+            gs.use_settings_random = value
+        elif key == "jitter":
+            gs.pen_jitter = value
+        elif key == "use_pressure_jitter":
+            gs.use_jitter_pressure = value
+        elif key in RANDOM:
+            owner, amount, name = RANDOM[key]
+            owner = gs if owner == "gs" else brush
+            setattr(owner, amount, value["amount"])
+            setattr(owner, "use_stroke_random_" + name, value.get("per_stroke", False))
+            setattr(owner, "use_random_press_" + name, value.get("use_pressure", False))
         elif key == "falloff_curve":
             brush.curve_distance_falloff_preset = "CUSTOM"
             put_curve(brush.curve_distance_falloff, value)
