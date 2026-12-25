@@ -25,4 +25,15 @@ for name in names or sorted(p.stem for p in folder.glob("*.json")):
     x, y = show(a[..., :3]), show(b[..., :3])
     d = np.abs(x - y)
     print(f"{name:8} mean {d.mean():.3f}  p99 {np.percentile(d, 99):.2f}  max {d.max():.1f}  over 8: {(d.max(-1) > 8).mean() * 100:.2f} %")
+    n = len(s["objects"])
+    if len(s["materials"]) == n and n > 20:
+        side = int(np.ceil(np.sqrt(n)))
+        size = s["width"] / side
+        for i in range(n):
+            r, c = i // side, i % side
+            e = d[int(r * size):int((r + 1) * size), int(c * size):int((c + 1) * size)].mean()
+            if e > 1:
+                kinds = [w for w in s["materials"][i].splitlines() if w.startswith("node") and not any(k in w for k in ("Output", "Emission", "TexCoord", "SeparateXYZ"))]
+                op = [w.split("\t")[-1] for w in s["materials"][i].splitlines() if any(k in w for k in ("operation", "blend_type", "_type\t", "\tmode\t"))]
+                print(f"   tile {i}: mean {e:.2f} {kinds[:1]} {op}")
     Image.fromarray(np.concatenate([x, y, np.clip(d * 10, 0, 255)], 1).round().astype(np.uint8)).save(folder / f"{name}.side.png")

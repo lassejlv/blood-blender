@@ -13,6 +13,8 @@ struct Object {
     color: vec4f,
     info: vec4u,  // flags (8: mirrored), first material slot, slots, pass index
     extra: vec4f, // random number
+    space: vec4f, // where generated coordinates are zero in the middle
+    span: vec4f,  // and half their size
 }
 @group(0) @binding(1) var<storage, read> params: array<vec4f>; // the values of this material's sockets
 @group(0) @binding(2) var<storage, read> objects: array<Object>;
@@ -31,6 +33,7 @@ struct Shading {
     front: bool,
     object: u32,
     material: u32,
+    orco: vec3f,    // generated coordinates
     emission: vec3f,
     transmittance: vec3f,
     holdout: f32,
@@ -343,6 +346,7 @@ struct V {
     @location(0) world: vec3f,
     @location(1) normal: vec3f,
     @location(2) @interpolate(flat) ids: vec2u,
+    @location(3) local: vec3f,
 }
 fn unpack_normal(v: u32) -> vec3f {
     return max(vec3f(vec3i(i32(v << 22u) >> 22u, i32(v << 12u) >> 22u, i32(v << 2u) >> 22u)) / 511.0, vec3f(-1.0));
@@ -352,7 +356,8 @@ fn unpack_normal(v: u32) -> vec3f {
     let model = objects[o].model;
     let n = unpack_normal(c.y);
     var out: V;
-    out.world = (model * vec4f(positions[3u * c.x], positions[3u * c.x + 1u], positions[3u * c.x + 2u], 1.0)).xyz;
+    out.local = vec3f(positions[3u * c.x], positions[3u * c.x + 1u], positions[3u * c.x + 2u]);
+    out.world = (model * vec4f(out.local, 1.0)).xyz;
     out.pos = to_clip(u.winmat * (u.viewmat * vec4f(out.world, 1.0)));
     out.normal = objects[o].normal0.xyz * n.x + objects[o].normal1.xyz * n.y + objects[o].normal2.xyz * n.z;
     out.ids = vec2u(o, min(c.z, objects[o].info.z - 1u) + objects[o].info.y);
@@ -393,6 +398,7 @@ fn start(p: vec3f, n: vec3f, front: bool, noise: vec4f) {
     start(v.world, n, front, noise);
     sd.ng = ng;
     sd.object = v.ids.x;
+    sd.orco = 0.5 + 0.5 * safe_div3(v.local - objects[v.ids.x].space.xyz, objects[v.ids.x].span.xyz);
     nodetree();
     let holdout = saturate(sd.holdout);
     let through = saturate(to_average(sd.transmittance) + holdout);
@@ -423,6 +429,7 @@ fn world_color(dir: vec3f) -> vec4f {
     start(dir, -dir, true, vec4f(0.0));
     sd.v = -dir;
     sd.ng = -dir;
+    sd.orco = dir;
     nodetree();
     return vec4f(sd.emission * (1.0 - saturate(sd.holdout)), saturate(sd.holdout));
 }

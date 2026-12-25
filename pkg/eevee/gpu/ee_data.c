@@ -30,6 +30,8 @@ static const unsigned char common[] = {
 #embed "../shaders/common.wgsl"
 };
 static const unsigned char surface[] = {
+#embed "../shaders/nodes.wgsl"
+,
 #embed "../shaders/surface.wgsl"
 };
 static const unsigned char light[] = {

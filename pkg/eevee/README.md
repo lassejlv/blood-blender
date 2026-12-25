@@ -57,4 +57,5 @@ The tests compare two small pictures with `fixtures/`, made with `.. scene.py --
 fixtures`. They draw only with `VIEWPORT_GPU_TEST=1`.
 
 Not here yet: shadows, ray tracing, light probes, volumes, the blur of subsurface scattering, depth of
-field, motion blur, passes, bump and displacement, and most nodes that are not shaders.
+field, motion blur, passes, bump and displacement, images and UV maps, and Voronoi, Gabor and sky textures.
+`scene.py` also makes `textures`, `maths` and `colors`: a ball for each choice of each node.

@@ -103,8 +103,25 @@ def small(lit):
         lamp("AREA", 60, (-1, -3, 3), (0, 0.5, 0.5), shape="RECTANGLE", size=2, size_y=0.6)
 
 
+def some_nodes():
+    """A few of the tiles below, small, for the tests."""
+    tiles([
+        node("ShaderNodeTexNoise", out=1, Distortion=0.4, Detail=2.5), node("ShaderNodeTexNoise", {"noise_type": "RIDGED_MULTIFRACTAL", "noise_dimensions": "4D"}, W=1.3),
+        node("ShaderNodeTexWhiteNoise", {}, [], out=1, Vector=(0.3, 0.6, 0.2)), node("ShaderNodeTexBrick", Scale=3), node("ShaderNodeTexMagic", {"turbulence_depth": 5}),
+        node("ShaderNodeTexWave", Distortion=2), node("ShaderNodeMath", {"operation": "PINGPONG"}, ["Value"], Value_001=0.3),
+        node("ShaderNodeVectorMath", {"operation": "CROSS_PRODUCT"}, ["Vector"], Vector_001=(0.4, 0.7, 0.3)),
+        node("ShaderNodeMix", {"data_type": "RGBA", "blend_type": "HUE"}, ["A_Color"], Factor_Float=0.7, B_Color=(0.3, 0.6, 0.8, 1)),
+        node("ShaderNodeMapping", {}, ["Vector"], Rotation=(0.3, 0.5, 0.7), Scale=(1, 1.5, 0.7)), ramp("LINEAR"), curves])()
+    s = bpy.context.scene
+    s.render.resolution_x = s.render.resolution_y = 160
+    s.eevee.taa_render_samples = 8
+
+
 def fixture(out, name, step=5):
-    small(name == "lamps")
+    if name == "nodes":
+        some_nodes()
+    else:
+        small(name == "lamps")
     bpy.context.view_layer.update()
     export(out / f"{name}.json")
     render(out / name)
@@ -152,7 +169,113 @@ def world():
     camera((0, -6.5, 3.2), (0, 0.5, 0.4))
 
 
-SCENES = {"sun": shelf("sun"), "point": shelf("point"), "spot": shelf("spot"), "area": shelf("area"), "disk": shelf("disk"), "world": world, "all": shelf("all")}
+def tiles(kinds):
+    """One lit tile for each kind of node, so that a wrong one is easy to find."""
+    def build():
+        s = reset((0, 0, 0))
+        s.render.resolution_x = s.render.resolution_y = 400
+        s.eevee.taa_render_samples = 16
+        side = math.ceil(math.sqrt(len(kinds)))
+        for i, make in enumerate(kinds):
+            m = bpy.data.materials.new(f"tile {i}")
+            m.use_nodes = True
+            t = m.node_tree
+            t.nodes.clear()
+            out, light = t.nodes.new("ShaderNodeOutputMaterial"), t.nodes.new("ShaderNodeEmission")
+            t.links.new(light.outputs[0], out.inputs[0])
+            t.links.new(make(t), light.inputs[0])
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=0.47, location=(i % side - side / 2 + 0.5, 0, side / 2 - 0.5 - i // side), rotation=(0.3, 0.2, 0.5))
+            bpy.ops.object.shade_smooth()
+            bpy.context.object.data.materials.append(m)
+        camera((0, -20, 0), (0, 0, 0))
+        s.camera.data.type = "ORTHO"
+        s.camera.data.ortho_scale = side
+    return build
+
+
+def node(kind, options=(), into=None, out=0, **values):
+    """A node that reads generated coordinates; `into` makes that a colour or number input instead."""
+    def make(t):
+        n = t.nodes.new(kind)
+        for k, v in dict(options).items():
+            setattr(n, k, v)
+        for s in n.inputs:
+            k = s.identifier.replace(" ", "_")
+            if k in values:
+                s.default_value = values[k]
+        co = t.nodes.new("ShaderNodeTexCoord")
+        sep = t.nodes.new("ShaderNodeSeparateXYZ")
+        t.links.new(co.outputs["Generated"], sep.inputs[0])
+        for k in into or []:
+            s = next(x for x in n.inputs if x.identifier == k)
+            t.links.new(sep.outputs[into.index(k) % 3] if s.type == "VALUE" else co.outputs["Generated"], s)
+        return next(x for x in n.outputs if x.enabled) if out == 0 else n.outputs[out]
+    return make
+
+
+def ramp(mode):
+    def make(t):
+        n = t.nodes.new("ShaderNodeValToRGB")
+        n.color_ramp.interpolation = mode
+        n.color_ramp.elements.new(0.4).color = (1, 0.2, 0.1, 1)
+        g = t.nodes.new("ShaderNodeTexGradient")
+        t.links.new(g.outputs[1], n.inputs[0])
+        return n.outputs[0]
+    return make
+
+
+def curves(t):
+    n = t.nodes.new("ShaderNodeRGBCurve")
+    n.mapping.curves[0].points.new(0.3, 0.7)
+    n.mapping.curves[3].points.new(0.6, 0.3)
+    n.mapping.update()
+    t.links.new(t.nodes.new("ShaderNodeTexCoord").outputs["Generated"], n.inputs[1])
+    return n.outputs[0]
+
+
+def items(kind, prop):
+    n = bpy.data.materials.new("x")
+    n.use_nodes = True
+    return [i.identifier for i in n.node_tree.nodes.new(kind).bl_rna.properties[prop].enum_items]
+
+
+NOISE = [("FBM", 1), ("FBM", 2), ("FBM", 3), ("FBM", 4), ("MULTIFRACTAL", 3), ("RIDGED_MULTIFRACTAL", 3), ("HYBRID_MULTIFRACTAL", 3), ("HETERO_TERRAIN", 3), ("HETERO_TERRAIN", 2)]
+
+
+def textures():
+    made = [node("ShaderNodeTexNoise", {"noise_type": k, "noise_dimensions": f"{d}D"}, out=1, W=1.3, Distortion=0.4, Detail=2.5, Gain=1.4) for k, d in NOISE]
+    made.append(node("ShaderNodeTexNoise", {"normalize": False}, Detail=4))
+    made += [node("ShaderNodeTexWhiteNoise", {"noise_dimensions": f"{d}D"}, [], out=1, Vector=(0.3, 0.6, 0.2), W=0.7) for d in (1, 2, 3, 4)]
+    made += [node("ShaderNodeTexGradient", {"gradient_type": k}) for k in items("ShaderNodeTexGradient", "gradient_type")]
+    made += [node("ShaderNodeTexChecker", Scale=6), node("ShaderNodeTexMagic", {"turbulence_depth": 5}), node("ShaderNodeTexMagic", {"turbulence_depth": 10}, Distortion=1.7)]
+    made += [node("ShaderNodeTexWave", {"wave_type": a, "wave_profile": c, ("rings" if a == "RINGS" else "bands") + "_direction": b}, Scale=1.5, Distortion=2)
+             for a, b, c in (("BANDS", "X", "SIN"), ("BANDS", "DIAGONAL", "SAW"), ("RINGS", "Z", "TRI"), ("RINGS", "SPHERICAL", "SIN"))]
+    made += [node("ShaderNodeTexBrick", Scale=3), node("ShaderNodeTexBrick", {"offset": 0.3, "offset_frequency": 3, "squash": 1.5}, Scale=3, Mortar_Smooth=0.4, Bias=0.2)]
+    made += [ramp(k) for k in ("LINEAR", "CONSTANT", "EASE")] + [curves]
+    tiles(made)()
+
+
+def maths():
+    made = [node("ShaderNodeMath", {"operation": k, "use_clamp": i % 7 == 3}, ["Value", "Value_001"], Value_002=0.4) for i, k in enumerate(items("ShaderNodeMath", "operation"))]
+    made += [node("ShaderNodeVectorMath", {"operation": k}, ["Vector"], Vector_001=(0.4, 0.7, 0.3), Vector_002=(0.1, 0.2, 0.3), Scale=0.8) for k in items("ShaderNodeVectorMath", "operation")]
+    tiles(made)()
+
+
+def colors():
+    made = [node("ShaderNodeMix", {"data_type": "RGBA", "blend_type": k}, ["A_Color"], Factor_Float=0.7, B_Color=(0.3, 0.6, 0.8, 1)) for k in items("ShaderNodeMix", "blend_type")]
+    made += [node("ShaderNodeMix", {"data_type": k}, ["A_Float" if k == "FLOAT" else "A_Vector"], Factor_Float=0.3, B_Float=0.9, B_Vector=(0.9, 0.1, 0.5)) for k in ("FLOAT", "VECTOR")]
+    made += [node("ShaderNodeMapRange", {"interpolation_type": k}, ["Value"], From_Min=0.2, From_Max=0.8, To_Min=0.1, To_Max=1, Steps=4) for k in items("ShaderNodeMapRange", "interpolation_type")]
+    made += [node("ShaderNodeSeparateColor", {"mode": k}, ["Color"], out=1) for k in ("RGB", "HSV", "HSL")]
+    made += [node("ShaderNodeCombineColor", {"mode": k}, ["Red", "Green", "Blue"]) for k in ("RGB", "HSV", "HSL")]
+    made += [node("ShaderNodeHueSaturation", {}, ["Color"], Hue=0.7, Saturation=1.4), node("ShaderNodeInvert", {}, ["Color"], Fac=0.8), node("ShaderNodeGamma", {}, ["Color"], Gamma=2.2)]
+    made += [node("ShaderNodeBrightContrast", {}, ["Color"], Bright=0.1, Contrast=0.5), node("ShaderNodeRGBToBW", {}, ["Color"]), node("ShaderNodeClamp", {}, ["Value"], Min=0.3, Max=0.6)]
+    made += [node("ShaderNodeMapping", {"vector_type": k}, ["Vector"], Location=(0.1, 0.2, 0), Rotation=(0.3, 0.5, 0.7), Scale=(1, 1.5, 0.7)) for k in items("ShaderNodeMapping", "vector_type")]
+    made += [node("ShaderNodeTexCoord", out=i) for i in (1, 3, 4, 5, 6)]
+    made += [node("ShaderNodeFresnel", {}, IOR=1.3), node("ShaderNodeLayerWeight", out=1, Blend=0.3), node("ShaderNodeCameraData", out=0)]
+    tiles(made)()
+
+
+SCENES = {"textures": textures, "maths": maths, "colors": colors, "sun": shelf("sun"), "point": shelf("point"), "spot": shelf("spot"), "area": shelf("area"), "disk": shelf("disk"), "world": world, "all": shelf("all")}
 
 
 def rows(m):
@@ -215,6 +338,7 @@ if __name__ == "__main__":
     if names == ["fixtures"]:
         fixture(out, "lamps")
         fixture(out, "world")
+        fixture(out, "nodes")
         names = [None]
     for name in names or SCENES:
         if not name:

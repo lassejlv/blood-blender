@@ -53,7 +53,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&out)?;
     let common = fs::read_to_string(shaders.join("common.wgsl"))?;
     for name in ["surface", "light", "probe", "film"] {
-        let source = common.clone() + &fs::read_to_string(shaders.join(format!("{name}.wgsl")))?;
+        let mut source = common.clone();
+        if name == "surface" {
+            source += &fs::read_to_string(shaders.join("nodes.wgsl"))?;
+        }
+        source += &fs::read_to_string(shaders.join(format!("{name}.wgsl")))?;
         let module = naga::front::wgsl::parse_str(&source).map_err(|e| e.emit_to_string_with_path(&source, name))?;
         let info = Validator::new(ValidationFlags::all(), msl::supported_capabilities())
             .validate(&module)
