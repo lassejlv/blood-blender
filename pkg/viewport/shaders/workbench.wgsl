@@ -31,6 +31,9 @@ struct World {
 @group(0) @binding(8) var matcap: texture_2d_array<f32>;
 @group(0) @binding(12) var linear_clamp: sampler;
 @group(0) @binding(7) var<storage, read> cavity_samples: array<vec4f>;
+// Every picture after the other, sRGB with straight alpha, bottom row first.
+@group(0) @binding(7) var<storage, read> texels: array<u32>;
+@group(0) @binding(15) var<storage, read> uvs: array<vec2f>;
 @group(0) @binding(9) var depth_tx: texture_depth_2d;
 @group(0) @binding(10) var normal_tx: texture_2d<f32>;
 @group(0) @binding(11) var material_tx: texture_2d<f32>;
@@ -45,6 +48,8 @@ struct V {
     @location(3) @interpolate(flat) id: u32,
     @location(4) @interpolate(flat) mirrored: u32,
     @location(5) world_pos: vec3f,
+    @location(6) uv: vec2f,
+    @location(7) @interpolate(flat) picture: vec2u, // where it starts, its width and height
 }
 
 fn position(v: u32) -> vec3f { return vec3f(positions[3u * v], positions[3u * v + 1u], positions[3u * v + 2u]); }
@@ -62,6 +67,10 @@ fn position(v: u32) -> vec3f { return vec3f(positions[3u * v], positions[3u * v 
         let k = colors[i];
         out.color = vec3f(unpack2x16float(k.x), unpack2x16float(k.y).x);
     }
+    if (m.r == -2.0) {
+        out.picture = bitcast<vec2u>(m.gb);
+        out.uv = uvs[i];
+    }
     let bits = bitcast<u32>(m.w);
     out.surface = vec3f(vec3u((bits >> 16u) & 255u, (bits >> 8u) & 255u, bits & 255u)) / 255.0;
     out.id = ob.info.y;
@@ -78,6 +87,24 @@ fn normal_encode(front: bool, n_in: vec3f) -> vec2f {
 }
 fn pair_encode(a: f32, b: f32) -> f32 { return f32(i32(a * 31.0) | (i32(b * 7.0) << 5u)); }
 
+fn picture_texel(p: vec2u, size: vec2i, at: vec2i) -> vec4f {
+    let t = ((at % size) + size) % size;
+    let c = unpack4x8unorm(texels[p.x + u32(t.y * size.x + t.x)]);
+    return vec4f(select(pow((c.rgb + 0.055) / 1.055, vec3f(2.4)), c.rgb / 12.92, c.rgb < vec3f(0.04045)), c.a);
+}
+// workbench_image.bsl.hh, repeated and with linear light mixed between texels.
+fn surface_color(v: V) -> vec3f {
+    if (v.picture.y == 0u) { return v.color; }
+    let size = vec2i(i32(v.picture.y & 0xFFFFu), i32(v.picture.y >> 16u));
+    let at = fract(v.uv) * vec2f(size) - 0.5;
+    let low = vec2i(floor(at));
+    let f = at - floor(at);
+    let c = mix(mix(picture_texel(v.picture, size, low), picture_texel(v.picture, size, low + vec2i(1, 0)), f.x),
+        mix(picture_texel(v.picture, size, low + vec2i(0, 1)), picture_texel(v.picture, size, low + vec2i(1, 1)), f.x), f.y);
+    if (c.a < 0.1) { discard; }
+    return c.rgb;
+}
+
 struct GBuffer { @location(0) material: vec4f, @location(1) normal: vec2f, @location(2) id: u32 }
 
 fn faces_us(v: V, front: bool) -> bool { return front == (v.mirrored == 0u); }
@@ -87,7 +114,7 @@ fn faces_us(v: V, front: bool) -> bool { return front == (v.mirrored == 0u); }
     if (world.options.x != 0.0 && !front) { discard; }
     var out: GBuffer;
     out.normal = normal_encode(front, v.normal);
-    out.material = vec4f(v.color, pair_encode(v.surface.y, v.surface.z));
+    out.material = vec4f(surface_color(v), pair_encode(v.surface.y, v.surface.z));
     if (world.mode.x == 1.0) { out.material.a = f32(front); }
     out.id = v.id;
     return out;
@@ -182,7 +209,7 @@ struct Accum { @location(0) accum: vec4f, @location(1) weight: vec4f }
 @fragment fn fs_transparent(v: V, @builtin(front_facing) facing: bool) -> Accum {
     if (clipped(v.world_pos)) { discard; }
     if (world.options.x != 0.0 && !faces_us(v, facing)) { discard; }
-    let color = shade(v.color, v.surface.y, v.surface.z, normalize(v.normal), incident(px(v.pos) * view.size.zw));
+    let color = shade(surface_color(v), v.surface.y, v.surface.z, normalize(v.normal), incident(px(v.pos) * view.size.zw));
     let alpha = v.surface.x * world.mode.w;
     let w = weight(v.pos.z) * alpha;
     return Accum(vec4f(color * w, alpha), vec4f(w));

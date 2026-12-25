@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/sequencer/intern/sound.cc, the sound half of sequencer.cc and strip_retiming.cc,
+// and the scene sounds of source/blender/blenkernel/intern/sound.cc.
+
+namespace sequencer
+
+/// A part of a strip that plays at one speed, or at one for each frame.
+pub struct Range { from: i32, to: i32, speed: f32 = 1.0, table: Vec<f32> = [] }
+
+/// RetimingRangeData: the parts between the retiming keys of a strip.
+priv fn Cut.own_ranges(c: Cut, i: u64) -> Vec<Range> {
+    let keys = c.ed.strips_all[i].retiming_keys
+    let out: Vec<Range> = []
+    let (start, frames) = (c.start(i), c.content_length(i))
+    for k in 1..keys.len() {
+        if keys[k].strip_frame_index == 0.0 { continue }
+        let r = Range { from: (start.to_f64() + keys[k - 1].strip_frame_index).to_i32(), to: (start.to_f64() + keys[k].strip_frame_index).to_i32() }
+        if keys[k - 1].is_transition_in {
+            for frame in r.from..r.to + 1 {
+                let at = (frame.to_f32() - start).to_i32()
+                let step = retime(keys, at.to_f32(), frames).to_f64() - retime(keys, (at - 1).to_f32(), frames).to_f64()
+                r.table.push((step * (frames - 1).to_f64()).to_f32())
+            }
+        } else { r.speed = speed_of(keys, k, frames) }
+        out.push(move r)
+    }
+    out
+}
+
+/// How fast a range plays its frame `n`.
+priv fn Range.at(r: Range, frame: i32) -> f32 {
+    if r.table.is_empty() { r.speed } else { r.table[std.num.clamp(frame - r.from, 0, r.table.len().to_i32() - 1).to_u64()] }
+}
+
+/// strip_retiming_range_data_get: a strip in a retimed meta strip plays at both speeds.
+pub fn Cut.ranges(c: Cut, i: u64) -> Vec<Range> {
+    let own = c.own_ranges(i)
+    let .Some(p) = c.find(c.ed.strips_all[i].parent) else { return own }
+    let outer = c.own_ranges(p)
+    if own.is_empty() { return outer }
+    if outer.is_empty() { return own }
+    let out: Vec<Range> = []
+    for r in own {
+        let from = r.from
+        while from < r.to {
+            let to = r.to
+            let over: Option<u64> = .None
+            for k in 0..outer.len() {
+                if outer[k].from <= from && outer[k].to > from { over = .Some(k); to = std.num.min(to, outer[k].to); break }
+                if outer[k].from > from { to = std.num.min(to, outer[k].from) }
+            }
+            let part = Range { from, to }
+            let by = if over is .Some(k) { outer[k].clone() } else { Range { from, to } }
+            if r.table.is_empty() && by.table.is_empty() { part.speed = r.speed * by.speed } else { for f in from..to + 1 { part.table.push(r.at(f) * by.at(f)) } }
+            out.push(move part)
+            from = to
+        }
+    }
+    out
+}
+
+/// retiming_sound_animation_data_set, for strips that let the pitch follow the speed.
+priv fn Cut.pitch(c: Cut, i: u64) -> Track {
+    let t = Track {}
+    let (start, before) = (c.start(i).to_i32(), c.ed.strips_all[i].content_trim_start)
+    if before > 0 { t.write(1.0, start - before, start) }
+    let late = c.sound_frames(i)
+    for r in c.ranges(i) {
+        if r.table.is_empty() { t.write(r.speed, r.from + late, r.to + late); continue }
+        for f in r.from..r.to + 1 { t.write(r.at(f), f + late, f + late + 1) }
+    }
+    t
+}
+
+/// The same for strips that keep their pitch, when one of their parts has another speed.
+priv fn Cut.lasting(c: Cut, i: u64) -> Option<Track> {
+    if !c.ed.strips_all[i].pitch_correction || c.ed.strips_all[i].type != .Sound { return .None }
+    let ranges = c.ranges(i)
+    if !ranges.any({ r => r.table.is_empty() && r.speed != 1.0 }) { return .None }
+    let t = Track {}
+    let start = c.start(i).to_i32()
+    for r in ranges {
+        if r.table.is_empty() { t.write(if r.speed == 0.0 { 1.0 } else { 1.0 / r.speed }, r.from - start, r.to - start); continue }
+        for f in r.from..r.to + 1 { t.write((1.0 / r.at(f).to_f64()).to_f32(), f - start, f - start + 1) }
+    }
+    .Some(t)
+}
+
+/// A strip's volume or pan as sound.bake_animation leaves it: one for each frame when it is animated.
+priv fn Cut.level(c: Cut, i: u64, prop: str, still: f32, by: f32) -> Track {
+    let .Some(k) = c.curve(i, prop) else { return Track.still(still * by) }
+    let t = Track {}
+    let first = if c.first > 0 { c.first - 1 } else { 0 }
+    for f in first..c.last + 2 { t.write(c.curves[k].evaluate(f.to_f32()) * by, f, f + 1) }
+    t
+}
+
+/// Whether a strip is not heard: it, its row or a meta strip around it is muted, or another meta strip is
+/// open.
+priv fn Cut.is_silent(c: Cut, i: u64) -> bool {
+    let open = c.shown()
+    let at = i
+    loop {
+        if is_quiet(c, at) { return true }
+        let parent = c.ed.strips_all[at].parent
+        if parent == open { return false }
+        let .Some(p) = c.find(parent) else { return true }
+        at = p
+    }
+}
+
+/// The first and last frame of a strip that are heard, and how many frames of its content come before.
+/// strip_update_sound_bounds_recursive: a meta strip cuts off what is in it, and there a strip counts by the
+/// frames of its content, whatever its speed.
+priv fn Cut.bounds(c: Cut, i: u64) -> (i32, i32, i32) {
+    let s = c.ed.strips_all[i]
+    let before = (s.left_handle_offset + s.content_trim_start.to_f32()).to_i32()
+    let .Some(p) = c.find(s.parent) else {
+        // The sound of a scene starts at its first frame.
+        for x in c.scenes { if s.type == .Scene && x.scene == s.scene { before += x.first } }
+        return (c.left(i), c.right(i), before)
+    }
+    let (from, to) = (i32.MIN, i32.MAX)
+    let around: Option<u64> = .Some(p)
+    while around is .Some(m) {
+        let x = c.ed.strips_all[m]
+        from = std.num.max(from, (x.content_start + x.left_handle_offset).to_i32())
+        to = std.num.min(to, (x.content_start + c.content_length(m).to_f32() - c.end_offset(m)).to_i32())
+        around = c.find(x.parent)
+    }
+    let start = s.content_start
+    let (cut, short) = (s.left_handle_offset.to_i32(), c.end_offset(i).to_i32())
+    let length = c.content_length(i).to_f32()
+    if s.left_handle_offset + start < from.to_f32() { cut = (from.to_f32() - start).to_i32() }
+    if start + length - c.end_offset(i) > to.to_f32() { short = (start + length - to.to_f32()).to_i32() }
+    ((start + cut.to_f32()).to_i32(), (start + length - short.to_f32()).to_i32(), cut + s.content_trim_start)
+}
+
+/// What a strip plays, and when: BKE_sound_move_scene_sound. The sound starts `late` seconds after its
+/// frame.
+priv fn Cut.voice(c: Cut, i: u64, fps: f64, move sound: video.Sound, late: f64) -> Voice {
+    let s = c.ed.strips_all[i]
+    let (left, right, before) = c.bounds(i)
+    let offset = late - before.to_f64() / fps
+    let by = if c.find(s.parent) is .Some(p) { c.ed.strips_all[p].volume } else { 1.0 }
+    let lasts = c.lasting(i)
+    let pitch = if lasts is .None { c.pitch(i) } else { Track {} }
+    Voice {
+        lasts, sound, from: left.to_f64() / fps + std.f64.max(offset, 0.0), to: right.to_f64() / fps, skip: std.f64.max(0.0 - offset, 0.0),
+        volume: c.level(i, "volume", s.volume, by), pan: c.level(i, "pan", s.pan, 1.0), pitch, muted: c.is_silent(i), effects: effects_of(s),
+    }
+}
+
+/// All that a scene's strips play, for `rate` samples a second. Sounds that cannot be read are left out.
+/// `inside` are the scenes around this one, which it cannot play again.
+pub fn heard_of(x: ops.Context, d: core.Doc, scene: core.Ptr, rate: f64, channels: u64, inside: [core.Ptr]) -> Mixer fails { ops.Error } {
+    let c = Cut.of(d, scene)
+    let own = d.main.scenes.at(scene)
+    let mix = Mixer { fps: own.render.fps.to_f64() / own.render.fps_base.to_f64(), rate, channels, volume: Track.still(if own.use_audio { own.audio_volume } else { 0.0 }) }
+    for i in 0..c.ed.strips_all.len() {
+        let s = c.ed.strips_all[i]
+        if s.type == .Sound && d.main.sounds.has(s.sound) {
+            let from = d.main.sounds.at(s.sound)
+            let stream = from.stream_index.to_u32()
+            let ask = if from.packed_file.data.is_empty() { video.movie_request(beside(home(x), from.filepath), stream, .Sound) } else { video.packed_request(from.packed_file.data, stream, .Sound) }
+            let .Some(b) = x.file_if_there(ask)? else { continue }
+            let .Ok(sound) = try video.answered_sound(b) else { continue }
+            if from.use_mono { sound = video.Sound { channels: 1, rate: sound.rate, start: sound.start, data: video.sound.map_channels(sound.data, sound.channels, 1, 0.0) } }
+            mix.voices.push(c.voice(i, mix.fps, move sound, from.offset_time + s.sound_offset.to_f64()))
+        }
+        if s.type == .Scene && s.scene != scene && d.main.scenes.has(s.scene) && !inside.any({ p => p == s.scene }) {
+            let around = inside.to_vec()
+            around.push(scene)
+            let inner = heard_of(x, d, s.scene, 48000.0, 2, around)?
+            if !c.ed.strips_all.any({ o => o.scene == s.scene && o.use_scene_strips }) { inner.voices = [] }
+            let v = c.voice(i, mix.fps, video.Sound { channels: 2, rate: 48000, data: [] }, 0.0)
+            let seconds = v.skip + v.to - v.from
+            v.sound.data = inner.read((seconds * 48000.0).ceil().to_i64() + 48000)
+            mix.voices.push(move v)
+        }
+    }
+    mix
+}
+
+/// bke::sound_mixdown: the sound of the frames from `first` to `last`, mixed `piece` samples at a time and
+/// clipped at full loudness.
+pub fn Mixer.mixdown(mut m: Mixer, first: i32, last: i32, piece: i64) -> Vec<f32> {
+    m.at = (first.to_f64() * m.rate / m.fps).to_i64()
+    let left = ((last - first + 1).to_f64() * m.rate / m.fps).to_i64()
+    let out: Vec<f32> = Vec.with_capacity(left.to_u64() * m.channels)
+    while left > 0 {
+        let n = std.num.min(piece, left)
+        for x in m.read(n) { out.push(std.f32.clamp(x, -1.0, 1.0)) }
+        left -= n
+    }
+    out
+}
+
+/// What a movie of the frames from `first` to `last` is to be heard with, or none.
+pub fn movie_sound(c: ops.Context, spec: video.Spec, first: i32, last: i32) -> Option<video.Sound> fails { ops.Error } {
+    let s = c.doc.active_scene()
+    if spec.ffmpeg.audio_codec == .None || !s.sequence_editor.strips_all.any({ x => x.type is .Sound | .Scene }) { return .None }
+    let channels: u64 = match spec.ffmpeg.audio_channels { .Mono => 1, .Stereo => 2, .Surround4 => 4, .Surround51 => 6, .Surround71 => 8 }
+    let mix = heard_of(c, c.doc, c.doc.scene, spec.ffmpeg.audio_mixrate.to_f64(), channels, [])?
+    if mix.voices.is_empty() { return .None }
+    // Codecs take the sound in blocks, and the last one goes on after the last picture.
+    let data = mix.mixdown(first, last + 1 + (mix.fps / 10.0).ceil().to_i32(), 1024)
+    for x in mut data { x = std.f32.clamp(x * spec.ffmpeg.audio_volume, -1.0, 1.0) }
+    .Some(video.Sound { channels, rate: spec.ffmpeg.audio_mixrate, data })
+}

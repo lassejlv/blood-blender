@@ -18,27 +18,6 @@ pub struct Picture {
     metadata: Vec<(str, str)> = []
 }
 
-/// How a request wants its picture shown and saved.
-struct Finish {
-    saving: image_io.Saving
-    colors: pixels.colour.Config
-    shown: pixels.colour.DisplayProcessor
-    filepath: Option<str>
-}
-
-fn Finish.new(c: ops.Context, r: Render) -> Finish fails { ops.Error } {
-    let saving = output_options(c, r)?
-    let colors = color_tables.config() catch { e => fail .Failed("Color management: $e") }
-    let shown = view_processor(mut colors, saving)?
-    Finish { saving, colors, shown, filepath: if r.write_still { .Some(still_path(c, r)?) } else { .None } }
-}
-
-/// `to_bytes` fails only for buffers without four channels.
-fn Finish.show(f: Finish, image: pixels.Buffer) -> pixels.raster.Bytes needs { std.tasks.Tasks } {
-    let data = f.shown.to_bytes(image, f.saving.dither, .Premultiplied) ?? Vec.filled(image.w * image.h * 4, 0u8)
-    pixels.raster.Bytes.from_data(image.w, image.h, 4, move data)
-}
-
 /// Makes a picture the Render Result, after the compositor effects of the scene, and saves it when the request says so.
 /// `r` is the request the engine was run with, so that every engine shows and saves alike.
 pub fn publish(mut c: ops.Context, move p: Picture, r: Render) -> ops.Status fails { ops.Error } {
@@ -47,8 +26,52 @@ pub fn publish(mut c: ops.Context, move p: Picture, r: Render) -> ops.Status fai
     for pass in p.passes {
         if pass.channels == 0 || pass.data.len() != size * pass.channels.to_u64() { fail .Failed("The pass ${pass.name} does not have the size of the render") }
     }
-    let f = Finish.new(c, r)?
-    provide { std.tasks.Tasks.Deterministic } { p.finish(mut c, f)? }
+    provide { std.tasks.Tasks.Deterministic } {
+        p.finish(mut c, Finish.of(c, r)?, if r.write_still { .Some(still_path(c, r)?) } else { .None })?
+    }
+}
+
+priv fn raw(numbers: [f32]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(numbers.len() * 4)
+    for x in numbers {
+        let n = x.to_bits()
+        for i in 0u32..4 { bytes.push(((n >> (8 * i)) & 255).to_u8()) }
+    }
+    bytes
+}
+
+/// Lets the engine of the scene draw, when it is not Cycles.
+fn draw_elsewhere(mut c: ops.Context, r: Render) -> Option<ops.Status> fails { ops.Error } {
+    let engine = c.doc.active_scene().render.engine
+    if engine == .Cycles { return .None }
+    let id = match engine { .BlenderEevee => "BLENDER_EEVEE", _ => "BLENDER_WORKBENCH" }
+    let engines = c.engines.clone()
+    for other in engines {
+        if other.id != id { continue }
+        let draw = other.render
+        match draw(mut c, core.read_all(r, std.u64.MAX)) { .Ok(done) => return .Some(done), .Err(e) => fail e.clone() }
+    }
+    // Until EEVEE is there, new documents, which ask for it, are drawn by Cycles.
+    if engine != .BlenderEevee { fail .Failed("The render engine $id is not part of this program") }
+    .None
+}
+
+/// Animations are drawn by Cycles only: other engines answer over several runs of an operator, which does not suit many
+/// frames yet. Says so when the scene asks for one of them.
+fn animates(mut c: ops.Context) fails { ops.Error } {
+    let engine = c.doc.active_scene().render.engine
+    if engine == .BlenderWorkbench { fail .Failed("The render engine BLENDER_WORKBENCH is not part of this program") }
+    if engine == .BlenderEevee && c.engines.any({ e => e.id == "BLENDER_EEVEE" }) { c.warn("EEVEE does not render animations yet: Cycles draws this one") }
+}
+
+/// Renders the scene as it is now with Cycles, for a movie or a strip: the picture after the compositor effects, which
+/// does not become the Render Result.
+fn one_frame(mut c: ops.Context, r: Render, images: [Image]) -> pixels.Buffer needs { std.tasks.Tasks } fails { ops.Error } {
+    let copies: Vec<Image> = [i.clone() for i in images]
+    let job = Job.start(mut c, r, copies)?
+    let _ = job.step(job.progress().total)
+    let p = job.picture()
+    p.composite(mut c)? ?? p.image()
 }
 
 fn Picture.image(p: Picture) -> pixels.Buffer { p.buffer(p.pixels, 4) }
@@ -71,23 +94,18 @@ priv fn Picture.whole(p: Picture, c: ops.Context, composite: Option<pixels.Buffe
     pixels.exr.Render { views: [""], composite: shown, layers: [pixels.exr.RenderLayer { name: c.doc.layer().name.clone(), passes }] }
 }
 
-fn Picture.finish(p: Picture, mut c: ops.Context, f: Finish) -> ops.Status needs { std.tasks.Tasks } fails { ops.Error } {
+fn Picture.finish(p: Picture, mut c: ops.Context, f: Finish, filepath: Option<str>) -> ops.Status needs { std.tasks.Tasks } fails { ops.Error } {
     let composite = p.composite(mut c)?
     let image = match composite { .Some(x) => x.clone(), .None => p.image() }
     let picture = f.saving.clone()
     picture.format.file_format = .Png
     picture.format.color_mode = .Rgba
     picture.format.color_depth = .Bits8
-    let data = image_io.write_bytes(f.show(image), picture, image_io.tags(f.colors, picture)) catch { e => fail .Failed("Cannot encode Render Result: ${e.why}") }
+    let data = image_io.write_bytes(f.bytes(image), picture, image_io.tags(f.colors, picture)) catch { e => fail .Failed("Cannot encode Render Result: ${e.why}") }
     let passes: Vec<(str, core.Value)> = []
     for pass in p.passes {
-        let bytes: Vec<u8> = Vec.with_capacity(pass.data.len() * 4)
-        for x in pass.data {
-            let n = x.to_bits()
-            for i in 0u32..4 { bytes.push(((n >> (8 * i)) & 255).to_u8()) }
-        }
         passes.push((pass.name.clone(), core.Value.Struct([
-            ("channels", core.Value.Int(pass.channels.to_i64())), ("data", core.Value.Str(std.enc.base64_str(bytes, .Standard))),
+            ("channels", core.Value.Int(pass.channels.to_i64())), ("data", core.Value.Str(std.enc.base64_str(raw(pass.data), .Standard))),
         ])))
     }
     let fields: Vec<(str, core.Value)> = [
@@ -99,9 +117,8 @@ fn Picture.finish(p: Picture, mut c: ops.Context, f: Finish) -> ops.Status needs
         let metadata: Vec<(str, core.Value)> = [(pair.0.clone(), core.Value.Str(pair.1.clone())) for pair in p.metadata]
         fields.push(("metadata", core.Value.Struct(move metadata)))
     }
-    c.editor.values.retain { pair => pair.0 != "render.result" }
-    c.editor.values.push(("render.result", core.Value.Struct(move fields)))
-    if f.filepath is .Some(path) {
+    keep_result(mut c, move fields)
+    if filepath is .Some(path) {
         let colors = f.colors.clone()
         let format = f.saving.format
         let file: Result<Vec<u8>, image_io.Error> = if format.file_format == .OpenExrMultilayer { try image_io.save_render(mut colors, p.whole(c, composite), f.saving) } else { try image_io.save(mut colors, image, f.saving) }
