@@ -44,6 +44,7 @@ def constants():
                 if m.group(2):
                     e = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", m.group(2))
                     e = re.sub(r"static_cast<[\w ]+>", "", e)
+                    e = re.sub(r"\b(?:u?int|short|char)\(", "(", e)
                     e = re.sub(r"[A-Za-z_]\w*", lambda k: str(out.get(k.group(0), "None")), e)
                     try:
                         last = eval(e, {})

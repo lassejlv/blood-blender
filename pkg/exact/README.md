@@ -14,10 +14,13 @@ Coordinates go in and come out as the flat arrays of `exact.Mesh`; nothing here 
 | `exact.Mesh.calc_edges` | `blenkernel/intern/mesh_calc_edges.cc` | done |
 | `exact.solid.boolean`: any number of operands, transforms, materials, attributes, self intersection, hole tolerant | `mesh_intersect.cc`, `mesh_boolean.cc` (blenlib and geometry) | done |
 | `exact.polyfill` | `blenlib/intern/polyfill_2d.cc` | done |
-| the fast "Float" solver | `bmesh/tools/bmesh_intersect.cc` | on branch `exact-fast` |
-| the Manifold solver | Manifold 3.5.2, `mesh_boolean_manifold.cc` | on branch `exact-manifold` |
+| the "Float" solver | `bmesh/tools/bmesh_intersect.cc` | done, as `BMesh.intersect` in `pkg/bmesh` |
+| `exact.manifold`: the Manifold solver | Manifold 3.5.2, `mesh_boolean_manifold.cc` | done |
+| `exact.boolean`: the solver that `Options.solver` names, Exact or Manifold | `mesh_boolean.cc` (geometry) | done |
 
-`exact.cdt.delaunay` runs on `Doubles` or on `Fractions`, which are exact. The booleans take a list of `exact.Operand` and `exact.Options` and give an `exact.Output`. `exact.solid.boolean` ignores `Options.solver`: nothing chooses between solvers yet.
+`exact.cdt.delaunay` runs on `Doubles` or on `Fractions`, which are exact. The booleans take a list of `exact.Operand` and `exact.Options` and give an `exact.Output`. `exact.boolean` reads `Options.solver`; with `.Float` it fails with `.Unknown`, because that solver works on a `BMesh`. `exact.solid.boolean` is always the Exact solver.
+
+Blender tells the processor to take 32-bit numbers below about 1.2e-38 for zero. Where meshes cut themselves, that decides which corners count as straight, so `exact.manifold.flush` and `times` do it by hand in the triangle filler and in the conversion for Manifold. `fixtures/manifold_tiny.bin` holds 32 cases that come out differently without it.
 
 Not ported: attributes of type FLOAT4X4 and STRING, and computed normals for operands without `custom_normal` when others have free (Float3) ones; those get zeros.
 
