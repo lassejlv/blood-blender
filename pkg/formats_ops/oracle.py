@@ -49,6 +49,9 @@ def load(case, w):
     dump.clear()
     prepare(case)
     run(case, **({"filepath": case["file"]} if "file" in case else {}))
+    if case.get("rate"):
+        # Shape keys do not move before the frame changes.
+        bpy.context.scene.frame_set(bpy.context.scene.frame_current)
     out = state(w, case.get("rig"))
     if case.get("decoded"):
         for o in bpy.context.scene.objects:
