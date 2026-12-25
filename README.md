@@ -111,6 +111,7 @@ claude mcp add blood-blender -- $PWD/out/blood-blender mcp      # let an agent w
 | `pkg/core/` | the document: data-blocks, scenes, objects, meshes, undo, dependency graph |
 | `pkg/ops/` | the operator registry and the operators |
 | `pkg/mcp/` | the MCP server |
+| `pkg/python/` | Python scripts, with `bpy` and the modules beside it |
 | `pkg/<name>/` | one algorithm library each, with no knowledge of the document |
 | `tools/<name>/` | tools for building and measuring the port |
 
