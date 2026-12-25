@@ -63,6 +63,9 @@ def bake(case, settings, operator=False):
             t.links.new(t.nodes.new("ShaderNodeUVMap").outputs[0], shader.inputs["Color"])
     target = bpy.data.images.new("Target", width=cfg.width, height=cfg.height, alpha=True, float_buffer=True)
     target.colorspace_settings.name = "Non-Color"
+    if "start" in case:
+        # The picture baked onto: a pattern both sides can write down.
+        target.pixels.foreach_set(np.array([(i * 3 % 11) / 11 for i in range(cfg.width * cfg.height * 4)], dtype="<f4"))
     for mat in low.data.materials:
         n = mat.node_tree.nodes.new("ShaderNodeTexImage")
         n.image = target

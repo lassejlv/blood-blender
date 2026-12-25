@@ -5,6 +5,7 @@ A case can replace the shader graph of "paint" (the cubes), "ground" or "sky", a
 needs in "cycles", "cycles_object" (the cube), "cycles_ground" (the plane), "cycles_material", "cycles_light", "cycles_world", "render" and "layer".
 "groups" are node groups by name, inner ones first.
 "properties" are custom ones by owner. "shape" is another mesh for the cubes, "lamp" changes the light.
+"modifiers" go on the cube, with values that may have keys by frame; "frame" is the current one.
 "on" says which of these words the setting goes with, when that is not the one in its key.
 "raise" lifts the cube off the ground: where the two touch, the last bit of a hit decides what is seen. settings.blood reads the same words."""
 from pathlib import Path
@@ -105,6 +106,17 @@ def check(case, writer):
     lamp = next(o for o in s.objects if o.type == "LIGHT")
     for key, value in case.get("lamp", {}).items():
         setattr(lamp.data, key, value)
+    for kind, values in case.get("modifiers", []):
+        m = cube.modifiers.new(kind, kind)
+        for key, value in values.items():
+            if isinstance(value, dict):
+                for frame, x in value["keys"]:
+                    setattr(m, key, x)
+                    m.keyframe_insert(key, frame=frame)
+            else:
+                setattr(m, key, value)
+    if "frame" in case:
+        s.frame_set(case["frame"])
     if case.get("smooth"):
         for f in cube.data.polygons:
             f.use_smooth = True
