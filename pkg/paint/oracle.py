@@ -224,6 +224,8 @@ def image_editor(made, case):
     (ctypes.c_float * 4).from_address(at + 16)[:] = cur
     (ctypes.c_int * 4).from_address(at + 64)[:] = (0, v["width"], 0, v["height"])
     brush = bpy.context.tool_settings.image_paint.brush
+    if case["feature"] == "op.paint.sample_color" and (region.width, region.height) != (v["width"], v["height"]):
+        raise RuntimeError(f"this draws the editor, which is {region.width} by {region.height}")
     with bpy.context.temp_override(area=area, region=region):
         bpy.ops.wm.tool_set_by_id(name="builtin.brush", space_type="IMAGE_EDITOR")
         if bpy.context.tool_settings.image_paint.brush != brush:
@@ -258,6 +260,11 @@ def image(case):
     before = {n: pixels(im) for n, im in made.items()}
     bpy.ops.ed.undo_push()
     size = settings.get("brush.size", 70) / 2
+    if case["feature"] == "op.paint.sample_color":
+        with image_editor(made, case) if "image_view" in case else contextlib.nullcontext():
+            if bpy.ops.paint.sample_color(**case["props"]) != {"FINISHED"}:
+                raise RuntimeError("cancelled")
+        return {"out": {"color": {"kind": "values", "size": 3, "values": list(brush.color)}}, "changed": True}
     with image_editor(made, case) if "image_view" in case else contextlib.nullcontext():
         result = bpy.ops.paint.image_paint(stroke=samples(case, size), **case.get("props", {}))
     if result != {"FINISHED"}:
