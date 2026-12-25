@@ -40,7 +40,10 @@ struct Shading {
     object: u32,
     material: u32,
     orco: vec3f,    // generated coordinates
-    layers: array<vec4f, 4>,
+    layer_a: vec4f, // of the mesh, as many as the material asks for
+    layer_b: vec4f,
+    layer_c: vec4f,
+    layer_d: vec4f,
     emission: vec3f,
     transmittance: vec3f,
     holdout: f32,
@@ -554,7 +557,10 @@ fn alpha_threshold(p: vec3f, slope: f32) -> f32 {
     start(v.world, n, front, noise);
     sd.ng = ng;
     sd.object = v.ids.x;
-    sd.layers = array<vec4f, 4>(v.layer_a, v.layer_b, v.layer_c, v.layer_d);
+    sd.layer_a = v.layer_a;
+    sd.layer_b = v.layer_b;
+    sd.layer_c = v.layer_c;
+    sd.layer_d = v.layer_d;
     sd.orco = 0.5 + 0.5 * safe_div3(v.local - objects[v.ids.x].space.xyz, objects[v.ids.x].span.xyz);
     nodetree();
     let holdout = saturate(sd.holdout);
@@ -598,7 +604,10 @@ fn pcg_4d(v: vec4f) -> f32 {
     start(v.world, normalize(select(-v.normal, v.normal, front)), front, blue_noise(v.pos.xy));
     sd.ng = normalize(cross(dpdy(v.world), dpdx(v.world)));
     sd.object = v.ids.x;
-    sd.layers = array<vec4f, 4>(v.layer_a, v.layer_b, v.layer_c, v.layer_d);
+    sd.layer_a = v.layer_a;
+    sd.layer_b = v.layer_b;
+    sd.layer_c = v.layer_c;
+    sd.layer_d = v.layer_d;
     sd.orco = 0.5 + 0.5 * safe_div3(v.local - objects[v.ids.x].space.xyz, objects[v.ids.x].span.xyz);
     nodetree();
     if (to_average(sd.transmittance) > pcg_4d(vec4f(sd.p, u.rng.y))) { discard; }
