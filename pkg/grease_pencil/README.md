@@ -46,11 +46,27 @@ They work on the active object at the current frame, or on all selected frames w
 
 Filling by pixels is not ported: Blender draws the strokes on the GPU for it.
 
-Not ported: drawing onto surfaces and strokes, weights for new strokes, joining new strokes with others, and brushes that trim, outline or convert their stroke. Random brush settings are ported and not compared, because Blender asks the system for a random number at each stroke. The times of a stroke are not compared either: Blender takes them from the clock.
+Not ported: drawing onto surfaces and strokes, weights for new strokes, joining new strokes with others, and brushes that trim, outline or convert their stroke. The times of a stroke are not compared, because Blender takes them from the clock.
+
+## Sculpting, colours and weights
+
+`begin_touching` starts a stroke of one of the 18 brushes that change strokes which are there, and `Touch.pointer` takes each event of the pointer. The type of the brush says what it does and which mode it belongs to:
+
+- **Sculpt Mode:** Smooth, Thickness, Strength, Randomize, Grab, Pull, Twist, Pinch and Clone, along any of the drawing planes. `AutoMask` keeps them to the active layer or material, or to the strokes under the pointer.
+- **Vertex Paint:** Paint, Blur, Average, Smear and Replace, on strokes, fills or both.
+- **Weight Paint:** Weight, Weight Blur, Weight Average and Weight Smear, in the active vertex group. They make one when there is none.
+
+`touch_brushes()` lists the brushes Blender comes with, `touch_settings` and `set_touch_settings` hold the one in use in each mode, and `smoothing` is the brush for as long as Shift is held. The operators `grease_pencil.sculpt_paint`, `vertex_brush_stroke` and `weight_brush_stroke` run a recorded stroke, each place of which is one dab. `pkg/sculpt` spaces the dabs in a window.
+
+Not there yet: weights that add up to one when an armature deforms the drawing, and less effect on frames further away when several are edited at once. All of them look for strokes where they are without modifiers.
+
+Weight Smear takes the weight of one of the nearest points. When several points are in the same place on the picture, Blender's choice depends on rounding, so its cases have none.
 
 ## Checks
 
-What needs a window in Blender runs in one on a virtual screen: `window.py` starts a Blender for each case, which takes some seconds. Parity keeps the answers.
+What needs a window in Blender runs in one on a virtual screen: `window.py` starts a Blender for each case, which takes some seconds. Parity keeps the answers. A busy machine can make a Blender miss an event of the mouse, so a brush counts only once two Blenders give the same answer.
+
+Brushes with random settings are compared too: `luck.c` takes the place of the system's random numbers in Blender, and the port starts from the same number.
 
 `parity.json` runs each operator here and in Blender (`oracle.py`, `checks.blood`) and compares layers, groups, masks, frames, every attribute of the strokes, materials and the selection.
 
