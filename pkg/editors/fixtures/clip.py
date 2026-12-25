@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Records what copy, cut and paste do in Blender's text editor. Without a window it has no clipboard.
+"""Records what copy, cut and paste do in Blender's text editor and console. Without a window it has no clipboard.
 
 xvfb-run -a -s "-screen 0 1280x800x24" ~/blender/blender --factory-startup -P clip.py -- clip.json
 """
@@ -25,7 +25,7 @@ def record():
             continue
         for case in check["cases"]:
             case = {**check.get("case", {}), **case, "feature": check["feature"]}
-            answer = oracle.text(case, None)
+            answer = getattr(oracle, case["feature"].split(".")[1])(case, None)
             found[oracle.key_of(case)] = answer
     with open(OUT, "w", encoding="utf-8") as f:
         f.write("{\n" + ",\n".join("%s: %s" % (json.dumps(k, ensure_ascii=False), json.dumps(v, ensure_ascii=False)) for k, v in found.items()) + "\n}\n")

@@ -128,8 +128,44 @@ def text(case, w):
     return {"out": out, "changed": changed}
 
 
+def console_state(space):
+    return {
+        "space": items.text(["prompt " + space.prompt, "language " + space.language, "select %d %d" % (space.select_start, space.select_end)]),
+        "history": items.text(["%d|%s" % (line.current_character, line.body) for line in space.history]),
+        "scrollback": items.text(["%s|%s" % (line.type, line.body) for line in space.scrollback])}
+
+
+def console(case, w):
+    with drivers.window_override("CONSOLE"):
+        space = bpy.context.space_data
+        run = bpy.ops.console
+        run.clear(scrollback=True, history=True)
+        items.set_props(space, {"prompt": ">>> ", "language": "python", **case.get("space", {})})
+        space.select_start = space.select_end = 0
+        for name, props in case.get("steps", []):
+            getattr(run, name)(**props)
+        if "select" in case:
+            space.select_start, space.select_end = case["select"]
+        if "clipboard" in case:
+            bpy.context.window_manager.clipboard = case["clipboard"]
+        before = console_state(space)
+        status = []
+        for _ in range(case.get("times", 1)):
+            try:
+                status.append(sorted(getattr(run, case["feature"].split(".")[-1])(**case.get("props", {})))[0])
+            except RuntimeError:
+                status.append("ERROR")
+        out = console_state(space)
+        changed = before != out
+        if case.get("read_clipboard"):
+            out["clipboard"] = items.text(bpy.context.window_manager.clipboard.split("\n"))
+            changed = changed or bpy.context.window_manager.clipboard != case.get("clipboard")
+    out["status"] = items.text(status)
+    return {"out": out, "changed": changed}
+
+
 def key_of(case):
-    return json.dumps({k: case[k] for k in sorted(case) if k in ("feature", "texts", "clipboard", "props", "space", "times")}, sort_keys=True, ensure_ascii=False)
+    return json.dumps({k: case[k] for k in sorted(case) if k in ("feature", "texts", "clipboard", "props", "space", "times", "steps", "select")}, sort_keys=True, ensure_ascii=False)
 
 
 def recorded(case, w):
