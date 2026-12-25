@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/paint_image_proj.cc (texture_paint_camera_project_exec):
+// an image laid over the object as a camera sees it, for one that was painted on in another program.
+namespace paint
+
+/// The custom property that Image from View leaves on its image: both matrices, the clip range and whether the
+/// view is orthographic.
+const VIEW_DATA: str = "view_data"
+
+/// Project an edited render from the active camera back onto the object
+///
+/// An image that Image from View made comes from the view it was made in.
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "paint.project_image", name: "Project Image")
+pub struct ProjectImage {
+    /// The name of the image to project
+    image: str = "",
+    /// Settings to use for this once, over those of paint.image_settings
+    settings: core.Value = core.Value.None,
+}
+
+impl ops.Operator for ProjectImage {
+    fn op_poll(c: ops.Context) -> Option<str> { needs_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        c.update()
+        let s = merged(c.doc, p.settings)?
+        s.tool = .Draw
+        s.brush.size = 32
+        s.texture.image = ""
+        s.mask_texture.image = ""
+        let .Some(id) = c.doc.main.images.find(p.image) else { fail .Failed("Image could not be found") }
+        if !c.doc.main.images.at(id).has_pixels() && c.doc.main.images.at(id).source == .Generated { let im = c.doc.main.images.edit(id); generate(mut im[0]) }
+        if !c.doc.main.images.at(id).has_pixels() { fail .Failed("Image data could not be found") }
+        let source = Canvas.of(id, c.doc.main.images.at(id))
+        let view = if view_data(c.doc, id)? is .Some(v) { v } else { camera_view(c, source.w.to_u32(), source.h.to_u32())? }
+        let painter = project(c, s, view, source)?
+        ensure_pixels(mut c.doc, painter)
+        if painter.sync(mut c.doc) { .Finished } else { c.warn("the image does not reach the object"); .Cancelled }
+    }
+}
+
+priv fn view_data(d: core.Doc, id: core.Ptr) -> Option<View> fails { ops.Error } {
+    let im = d.main.images.at(id)
+    for prop in d.main.images.id(id).properties {
+        if prop.0 != VIEW_DATA { continue }
+        let .List(xs) = prop.1 else { fail .Failed("Image project data invalid") }
+        if xs.len() != 35 { fail .Failed("Image project data invalid") }
+        let v = [(x.as_f64() ?? 0.0).to_f32() for x in xs]
+        return .Some(View { width: im.width, height: im.height, window: matrix_of(v, 0), view: matrix_of(v, 16), clip_start: v[32], ortho: v[34] != 0.0 })
+    }
+    .None
+}
+priv fn matrix_of(v: [f32], at: u64) -> math.Mat4 {
+    let row = [math.Vec4 { x: v[at + 4 * i], y: v[at + 4 * i + 1], z: v[at + 4 * i + 2], w: v[at + 4 * i + 3] } for i in 0u64..4]
+    math.Mat4 { x_axis: row[0], y_axis: row[1], z_axis: row[2], w_axis: row[3] }
+}
+
+/// The custom property for a view, as Image from View stores it.
+pub fn view_property(v: View, clip_end: f32) -> core.Value {
+    let out: Vec<core.Value> = []
+    for m in [v.window, v.view] { for a in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { for x in [a.x, a.y, a.z, a.w] { out.push(.Single(x)) } } }
+    for x in [v.clip_start, clip_end, if v.ortho { 1.0f32 } else { 0.0 }] { out.push(.Single(x)) }
+    .List(out)
+}
+
+fn project(c: ops.Context, s: Settings, view: View, source: Canvas) -> Painter fails { ops.Error } {
+    let r = rules(s, .Draw)
+    r.masking = false
+    let (skin, canvases, _) = prepare_skin(c, s, r, .None)?
+    let world = c.graph.matrix_world(c.doc.active())
+    let flip = geom.dot3(geom.cross3(world.x_axis.truncate(), world.y_axis.truncate()), world.z_axis.truncate()) < 0.0
+    let eye = Eye.of(view, world, 0, flip)
+    eye.prepare(skin, r, view.clip_start, 32, true)
+    let p = Painter {
+        settings: s.clone(), curves: sculpt.stroke.Curves {}, rules: r, mode: .Normal, skin, canvases, eyes: [eye],
+        stencil: if r.stencil { [open(c.doc, find_image(c.doc, s.stencil_image, "of the stencil, stencil_image")?)?] } else { [] },
+    }
+    let bytes: Vec<u8> = if source.is_float { bytes_of(source) } else { source.bytes.clone() }
+    let floats: Vec<f32> = if source.is_float { source.floats.clone() } else if p.canvases.any({ x => x.is_float }) { floats_of(source) } else { [] }
+    for b in 0..p.eyes[0].ready.len() {
+        let look = Looks { canvases: p.canvases, clones: p.clones, stencil: p.stencil, cavity: p.cavity }
+        fill_bucket(mut p.eyes[0], mut p.skin, r, look, b)
+        // Blender puts each pixel in front of the ones before it, and the last one painted stays.
+        let found = p.eyes[0].pixels[b].clone()
+        for j in 0..found.len() {
+            let x = found[found.len() - 1 - j]
+            let k = x.canvas.to_u64()
+            let i = (x.y.to_u64() * p.canvases[k].w + x.x.to_u64()) * 4
+            let mask = x.mask.to_f32() * (1.0 / 65535.0)
+            if p.canvases[k].is_float {
+                let v = pixels.interp.cubic_bspline_fl(floats, source.w, source.h, 4, x.co.x, x.co.y)
+                if v[3] == 0.0 { continue }
+                let old = float4(p.canvases[k].old_floats, i)
+                p.write(k, i, blend_float(old, old, [v[0] * mask, v[1] * mask, v[2] * mask, v[3] * mask], .Mix), false)
+            } else {
+                let v = pixels.interp.cubic_bspline_byte(bytes, source.w, source.h, x.co.x, x.co.y)
+                if v[3] == 0 { continue }
+                v[3] = (v[3].to_f32() * mask).to_i32().to_u8()
+                let old = byte4(p.canvases[k].old_bytes, i)
+                p.write(k, i, from_bytes(blend_byte(old, old, v, .Mix)), false)
+            }
+        }
+    }
+    p
+}
+
+/// IMB_float_from_byte: linear light, multiplied by alpha.
+fn floats_of(c: Canvas) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(c.bytes.len())
+    for i in 0..c.w * c.h {
+        let b = byte4(c.bytes, i * 4)
+        let a = b[3].to_f32() * (1.0 / 255.0)
+        for k in 0..3 { let v = b[k].to_f32() * (1.0 / 255.0); out.push((if c.srgb { shade.srgb_to_linear(v) } else { v }) * a) }
+        out.push(a)
+    }
+    out
+}
+/// IMB_byte_from_float
+fn bytes_of(c: Canvas) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(c.floats.len())
+    for i in 0..c.w * c.h {
+        let v = straighten(float4(c.floats, i * 4))
+        for k in 0..3 { out.push(unit_to_byte(shade.linear_to_srgb(v[k]))) }
+        out.push(unit_to_byte(v[3]))
+    }
+    out
+}

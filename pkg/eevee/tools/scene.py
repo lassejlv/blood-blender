@@ -125,8 +125,8 @@ def fixture(out, name, step=5):
         s = bpy.context.scene
         s.render.resolution_x, s.render.resolution_y = 160, 90
         s.eevee.taa_render_samples = 64
-    elif name in ("images", "relief"):
-        (images if name == "images" else relief)(True)
+    elif name in ("images", "relief", "cells"):
+        {"images": images, "relief": relief, "cells": cells}[name](True)
         s = bpy.context.scene
         s.render.resolution_x = s.render.resolution_y = 160
         s.eevee.taa_render_samples = 8
@@ -456,6 +456,49 @@ def relief(small=False):
     named_layers()
 
 
+def cells(small=False):
+    """Voronoi in all its ways, turned and moved vectors, and colours of heat and light."""
+    v = lambda options=(), out=0, into=None, **more: node("ShaderNodeTexVoronoi", options, into, out=out, **{"Scale": 4, "W": 1.3, **more})
+    made = [v({"voronoi_dimensions": f"{d}D", "feature": f}, 4 if f == "N_SPHERE_RADIUS" else 0, ["W"] if d == 1 else None) for d in (1, 2, 3, 4) for f in items("ShaderNodeTexVoronoi", "feature")]
+    made += [v({"voronoi_dimensions": f"{d}D"}, 1) for d in (2, 3, 4)] + [v({"feature": f}, 2) for f in ("F1", "F2", "SMOOTH_F1")] + [v({"voronoi_dimensions": "4D"}, 3)]
+    made += [v({"distance": m, "feature": f}, Exponent=0.7) for m in ("MANHATTAN", "CHEBYCHEV", "MINKOWSKI") for f in ("F1", "F2")]
+    made += [v({"feature": f, "normalize": n}, Detail=2.4, Roughness=0.6, Lacunarity=2.2, Randomness=0.8) for f in ("F1", "SMOOTH_F1", "DISTANCE_TO_EDGE") for n in (False, True)]
+    made += [node("ShaderNodeVectorRotate", {"rotation_type": k, "invert": k == "Z_AXIS"}, ["Vector"], Center=(0.5, 0.4, 0.3), Axis=(1, 2, 0.5), Angle=0.8, Rotation=(0.3, 0.6, 0.9)) for k in items("ShaderNodeVectorRotate", "rotation_type")]
+    made += [node("ShaderNodeVectorTransform", {"vector_type": k, "convert_from": a, "convert_to": b}, ["Vector"]) for k in ("POINT", "VECTOR", "NORMAL") for a, b in (("WORLD", "OBJECT"), ("OBJECT", "CAMERA"), ("CAMERA", "WORLD"))]
+
+    def scaled(kind, low, high):
+        def make(t):
+            m, g, n = t.nodes.new("ShaderNodeMapRange"), t.nodes.new("ShaderNodeTexGradient"), t.nodes.new(kind)
+            m.inputs["To Min"].default_value, m.inputs["To Max"].default_value = low, high
+            t.links.new(g.outputs[1], m.inputs[0])
+            t.links.new(m.outputs[0], n.inputs[0])
+            return n.outputs[0]
+        return make
+
+    made += [scaled("ShaderNodeBlackbody", 700, 12500), scaled("ShaderNodeWavelength", 370, 790), node("ShaderNodeLightPath", {}, []), node("ShaderNodeLightPath", {}, [], out=1)]
+    if small:
+        made = [made[i] for i in (0, 2, 3, 6, 8, 9, 10, 13, 14, 17, 20, 26, 28, 32, 34, 35, 38, 42, 45, 48, 49, 50)]
+    tiles(made, 16 if small else 48)()
+
+
+def paths():
+    """A world that is one colour for the camera, another for diffuse light and a third for reflections."""
+    s = reset()
+    balls(["plain", "gold", "mirror", "gloss"])
+    camera((0, -5, 2.2), (0, 0, 0.5))
+    t = s.world.node_tree
+    ray, one, two = t.nodes.new("ShaderNodeLightPath"), t.nodes.new("ShaderNodeMix"), t.nodes.new("ShaderNodeMix")
+    for n in (one, two):
+        n.data_type = "RGBA"
+    socket = lambda n, k: next(x for x in n.inputs if x.identifier == k)
+    socket(one, "A_Color").default_value, socket(one, "B_Color").default_value = (0.1, 0.5, 1, 1), (1, 0.4, 0.1, 1)
+    socket(two, "B_Color").default_value = (0.2, 0.8, 0.2, 1)
+    t.links.new(ray.outputs["Is Glossy Ray"], socket(one, "Factor_Float"))
+    t.links.new(ray.outputs["Is Camera Ray"], socket(two, "Factor_Float"))
+    t.links.new(next(x for x in one.outputs if x.enabled), socket(two, "A_Color"))
+    t.links.new(next(x for x in two.outputs if x.enabled), next(x for x in t.nodes if x.bl_idname == "ShaderNodeBackground").inputs[0])
+
+
 def sky():
     """Light from a picture around everything."""
     s = reset()
@@ -467,7 +510,7 @@ def sky():
     t.links.new(n.outputs[0], next(x for x in t.nodes if x.bl_idname == "ShaderNodeBackground").inputs[0])
 
 
-SCENES.update(images=images, sky=sky, relief=relief)
+SCENES.update(images=images, sky=sky, relief=relief, cells=cells, paths=paths)
 
 
 def rows(m):
@@ -555,6 +598,7 @@ if __name__ == "__main__":
         fixture(out, "veil")
         fixture(out, "images")
         fixture(out, "relief")
+        fixture(out, "cells")
         names = [None]
     for name in names or SCENES:
         if not name:
