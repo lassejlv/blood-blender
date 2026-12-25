@@ -1,0 +1,799 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/editors/space_node/node_group.cc and node_copy_util.cc.
+namespace node_editor
+
+/// A socket of a node, by its names, and whether the link to it is muted.
+@derive(Eq)
+struct End { node: str, socket: str, muted: bool = false }
+
+/// An item of an interface and what it joins: `NodeTreeInterfaceMapping::InterfaceSocketData`.
+struct Joined { id: str, inner: Vec<End> = [], outer: Vec<End> = [], hidden: bool = false }
+
+fn group_type(k: core.TreeKind) -> str { match k { .Shader => "ShaderNodeGroup", .Geometry => "GeometryNodeGroup", .Compositing => "CompositorNodeGroup", .Texture => "TextureNodeGroup" } }
+/// A reroute is as wide as it is drawn.
+fn wide(n: core.Node) -> f32 { if is_reroute(n) { 10.0 } else { n.width } }
+fn is_io(n: core.Node) -> bool { n.bl_idname is "NodeGroupInput" | "NodeGroupOutput" }
+
+/// `nearest_node_grid_coord`: to the grid of 20, and towards zero below it.
+fn on_grid(x: f32) -> f32 {
+    let rest = x - (x / 20.0).trunc() * 20.0
+    x - rest + (if rest >= 10.0 { 20.0 } else { 0.0 })
+}
+/// The middle of where nodes are, on the grid.
+priv fn grid_center(nodes: Vec<core.Node>) -> math.Vec2 {
+    if nodes.is_empty() { return math.Vec2.ZERO }
+    let (lo, hi) = (nodes[0].location, nodes[0].location)
+    for n in nodes { lo = math.Vec2 { x: std.f32.min(lo.x, n.location.x), y: std.f32.min(lo.y, n.location.y) }; hi = math.Vec2 { x: std.f32.max(hi.x, n.location.x), y: std.f32.max(hi.y, n.location.y) } }
+    math.Vec2 { x: on_grid((lo.x + hi.x) * 0.5), y: on_grid((lo.y + hi.y) * 0.5) }
+}
+
+priv fn socket_of(t: core.NodeTree, node: str, id: str, output: bool) -> Option<core.Socket> from {} {
+    let .Some(n) = node_index(t, node) else { return .None }
+    let all = if output { t.nodes[n].outputs.view_of() } else { t.nodes[n].inputs.view_of() }
+    if all.find_index({ s => s.identifier == id }) is .Some(i) { .Some(all[i].clone()) } else { .None }
+}
+priv fn seen(t: core.NodeTree, node: str, id: str, output: bool) -> bool { socket_of(t, node, id, output) is .Some(s) && s.enabled && !s.hide }
+priv fn is_there(t: core.NodeTree, node: str, id: str, output: bool) -> bool { socket_of(t, node, id, output) is .Some(s) && s.enabled }
+/// Neither end is hidden.
+priv fn link_seen(t: core.NodeTree, l: core.Link) -> bool { seen(t, l.from_node, l.from_socket, true) && seen(t, l.to_node, l.to_socket, false) }
+
+/// The other ends of the links at a socket; the newest link into a socket comes first.
+fn others_at(t: core.NodeTree, node: str, id: str, output: bool) -> Vec<End> {
+    let out: Vec<End> = []
+    if output {
+        for l in t.links { if l.from_node == node && l.from_socket == id && is_there(t, l.to_node, l.to_socket, false) { out.push(End { node: l.to_node.clone(), socket: l.to_socket.clone(), muted: l.is_muted }) } }
+        return out
+    }
+    for k in 0..t.links.len() {
+        let l = t.links[t.links.len() - 1 - k]
+        if l.to_node == node && l.to_socket == id && is_there(t, l.from_node, l.from_socket, true) { out.push(End { node: l.from_node.clone(), socket: l.from_socket.clone(), muted: l.is_muted }) }
+    }
+    out
+}
+
+/// Adds a link, at a place in the list or at the end. When one socket shows, so does the other.
+priv fn add_link(mut t: core.NodeTree, from: End, to: End, muted: bool, at: Option<u64>) {
+    if !is_there(t, from.node, from.socket, true) || !is_there(t, to.node, to.socket, false) { return }
+    if seen(t, from.node, from.socket, true) || seen(t, to.node, to.socket, false) {
+        reveal(mut t, from.node, from.socket, true)
+        reveal(mut t, to.node, to.socket, false)
+    }
+    let l = core.Link { from_node: from.node.clone(), from_socket: from.socket.clone(), to_node: to.node.clone(), to_socket: to.socket.clone(), is_muted: muted }
+    if at is .Some(i) { put_at(mut t.links, i, move l) } else { t.links.push(move l) }
+}
+
+/// Shows a socket, and opens the panels of the node it is in.
+priv fn reveal(mut t: core.NodeTree, node: str, id: str, output: bool) {
+    let .Some(n) = node_index(t, node) else { return }
+    if output { for s in mut t.nodes[n].outputs { if s.identifier == id { s.hide = false } } } else { for s in mut t.nodes[n].inputs { if s.identifier == id { s.hide = false } } }
+    let .Some(k) = kind(t.nodes[n].bl_idname) else { return }
+    let at: str = ""
+    for (item, inside) in k.items {
+        match item {
+            .Input { id: x, .. } => if !output && x == id { at = inside.clone() },
+            .Output { id: x, .. } => if output && x == id { at = inside.clone() },
+            _ => {},
+        }
+    }
+    for _ in 0..8 {
+        if at == "" { return }
+        let (panel, up): (u64, str) = (0, "")
+        for (item, inside) in k.items {
+            let .Panel { name, .. } = item else { continue }
+            if name == at { if panel < t.nodes[n].panel_states.len() { t.nodes[n].panel_states[panel].is_collapsed = false }; up = inside.clone() }
+            panel += 1
+        }
+        at = move up
+    }
+}
+
+/// Follows reroutes to the socket that says what an interface socket is like: `find_socket_to_use_for_interface`.
+priv fn example(t: core.NodeTree, node: str, id: str, output: bool) -> End {
+    let at = End { node: node.clone(), socket: id.clone() }
+    // Blender only knows what is behind a reroute, not what it leads to.
+    if !output { return at }
+    for _ in 0..t.nodes.len() {
+        let .Some(n) = node_index(t, at.node) else { break }
+        if !is_reroute(t.nodes[n]) { break }
+        let next = others_at(t, at.node, "Input", false)
+        if next.is_empty() { return End { node: node.clone(), socket: id.clone() } }
+        at = End { node: next[0].node.clone(), socket: next[0].socket.clone() }
+    }
+    at
+}
+
+/// What decides which sockets of the nodes become part of the interface.
+priv struct Expose { skip_hidden: bool, skip_unconnected: bool, share: bool }
+
+/// Makes the interface sockets for one socket of a node that goes into the group.
+priv fn expose(d: core.Doc, t: core.NodeTree, inside: Vec<str>, how: Expose, mut g: core.NodeTree, mut all: Vec<(End, bool, Joined)>, node: core.Node, s: core.Socket, output: bool, panel: i32) {
+    if !s.enabled || (how.skip_hidden && s.hide) { return }
+    let me = End { node: node.name.clone(), socket: s.identifier.clone() }
+    let outer: Vec<End> = []
+    for e in others_at(t, me.node, me.socket, output) {
+        if inside.contains(e.node) { continue }
+        if how.skip_hidden && !(seen(t, e.node, e.socket, !output) && !s.hide) { continue }
+        outer.push(e.clone())
+    }
+    if outer.is_empty() {
+        if how.skip_unconnected { return }
+        let i = joined(d, t, mut g, mut all, me, output, output, panel)
+        all[i].2.inner.push(move me)
+        return
+    }
+    if !output && how.share {
+        // Inputs that take from one place share one socket.
+        for e in outer {
+            let key = End { node: e.node.clone(), socket: e.socket.clone() }
+            let i = joined(d, t, mut g, mut all, key, true, output, panel)
+            let own = End { node: node.name.clone(), socket: s.identifier.clone() }
+            if !all[i].2.inner.contains(own) { all[i].2.inner.push(move own) }
+            if !all[i].2.outer.contains(e) { all[i].2.outer.push(e.clone()) }
+        }
+        return
+    }
+    let i = joined(d, t, mut g, mut all, me, output, output, panel)
+    all[i].2.inner.push(move me)
+    all[i].2.outer = move outer
+}
+
+/// The interface socket for a key, which is made the first time. `key_output` is the side of the key.
+priv fn joined(d: core.Doc, t: core.NodeTree, mut g: core.NodeTree, mut all: Vec<(End, bool, Joined)>, key: End, key_output: bool, output: bool, panel: i32) -> u64 {
+    if all.find_index({ x => x.0 == key && x.1 == key_output }) is .Some(i) { return i }
+    let like = example(t, key.node, key.socket, key_output)
+    let own = socket_of(t, key.node, key.socket, key_output) ?? core.Socket {}
+    let from = socket_of(t, like.node, like.socket, key_output) ?? own.clone()
+    let id = "Socket_${next_uid(g)}"
+    let made = core.Socket {
+        name: from.name.clone(), identifier: id.clone(), type: from.type, default_value: from.default_value.clone(), default_input: from.default_input,
+        hide_value: from.hide_value, description: from.description.clone(), panel,
+    }
+    if node_index(t, key.node) is .Some(i) {
+        let n = t.nodes[i]
+        if is_io(n) || n.bl_idname == group_type(t.kind) { made.name = own.name.clone() }
+    }
+    if node_index(t, like.node) is .Some(i) && key_output == output && t.nodes[i].bl_idname == group_type(t.kind) {
+        // What another group says about its socket is kept.
+        if d.main.node_trees.get(ptr_setting(t.nodes[i].settings, "node_tree")) is .Some(x) {
+            let side = if output { x.outputs.view_of() } else { x.inputs.view_of() }
+            if side.find_index({ s => s.identifier == like.socket }) is .Some(k) {
+                made.name = side[k].name.clone()
+                made.description = side[k].description.clone()
+                made.default_input = side[k].default_input
+                made.attribute_domain = side[k].attribute_domain
+                made.hide_value = side[k].hide_value
+            }
+        }
+    }
+    if made.default_value is .None { made.default_value = socket_default(made.type, .None) }
+    if output { g.outputs.push(move made) } else { g.inputs.push(move made) }
+    all.push((End { node: key.node.clone(), socket: key.socket.clone() }, key_output, Joined { id, hidden: own.hide }))
+    all.len() - 1
+}
+
+/// Copies nodes with the links among them into another tree, around the middle of it. Answers with
+/// their old and new names.
+priv fn copy_into(from: core.NodeTree, picked: Vec<str>, mut to: core.NodeTree) -> Vec<(str, str)> {
+    let nodes = [n.clone() for n in from.nodes if picked.contains(n.name)]
+    let center = grid_center(nodes)
+    for n in mut nodes {
+        n.location.x -= center.x
+        n.location.y -= center.y
+        if !picked.contains(n.parent) { n.parent = "" }
+    }
+    add_copies(mut to, nodes, [l.clone() for l in from.links if picked.contains(l.from_node) && picked.contains(l.to_node) && link_seen(from, l)])
+}
+
+fn active_output(t: core.NodeTree) -> Option<u64> {
+    if t.nodes.find_index({ n => n.bl_idname == "NodeGroupOutput" && flag_setting(n.settings, "is_active_output", false) }) is .Some(i) { return .Some(i) }
+    t.nodes.find_index({ n => n.bl_idname == "NodeGroupOutput" })
+}
+
+/// Joins copied nodes with new inputs and outputs of their group: `connect_copied_nodes_to_interface`.
+priv fn join_inside(c: ops.Context, mut g: core.NodeTree, names: Vec<(str, str)>, all: Vec<Joined>) {
+    let out = if active_output(g) is .Some(i) { g.nodes[i].name.clone() } else {
+        let n = make_node(c.types, "NodeGroupOutput")
+        n.name = unique_name(g, n.name)
+        n.select = true
+        for v in mut n.settings.values { if v.0 == "is_active_output" { v.1 = .Bool(true) } }
+        let name = n.name.clone()
+        g.nodes.push(move n)
+        name
+    }
+    let n = make_node(c.types, "NodeGroupInput")
+    n.name = unique_name(g, n.name)
+    n.select = true
+    let input = n.name.clone()
+    g.nodes.push(move n)
+    sort_interface(mut g)
+    settle(c.types, c.doc, mut g)
+    for j in all {
+        let output = g.outputs.any { s => s.identifier == j.id }
+        for e in j.inner {
+            let me = End { node: renamed(names, e.node) ?? e.node.clone(), socket: e.socket.clone() }
+            if output { add_link(mut g, me, End { node: out.clone(), socket: j.id.clone() }, false, .None) }
+            else { add_link(mut g, End { node: input.clone(), socket: j.id.clone() }, me, false, .None) }
+        }
+    }
+    let copies = [n.clone() for n in g.nodes if names.any({ x => x.1 == n.name })]
+    if copies.is_empty() { return }
+    let (lo, hi) = (copies[0].location.x, copies[0].location.x + wide(copies[0]))
+    for n in copies { lo = std.f32.min(lo, n.location.x); hi = std.f32.max(hi, n.location.x + wide(n)) }
+    let y = grid_center(copies).y
+    if node_index(g, input) is .Some(i) { g.nodes[i].location = math.Vec2 { x: lo - 200.0, y } }
+    if node_index(g, out) is .Some(i) { g.nodes[i].location = math.Vec2 { x: hi + 60.0, y } }
+}
+
+/// Joins a group node with what its nodes were linked to: `connect_group_node_to_external_sockets`.
+priv fn join_outside(mut t: core.NodeTree, name: str, all: Vec<Joined>) {
+    let .Some(n) = node_index(t, name) else { return }
+    let sides = ([s.identifier.clone() for s in t.nodes[n].inputs], [s.identifier.clone() for s in t.nodes[n].outputs])
+    for id in sides.0 {
+        let .Some(k) = all.find_index({ j => j.id == id }) else { continue }
+        for e in all[k].outer { add_link(mut t, e, End { node: name.clone(), socket: id.clone() }, e.muted, .None) }
+        for s in mut t.nodes[n].inputs { if s.identifier == id { s.hide = all[k].hidden } }
+    }
+    // The place of each link among those into the same socket.
+    let ids: Vec<i64> = [places_before(t, i) for i in 0..t.links.len()]
+    let first = ids.clone()
+    for id in sides.1 {
+        let .Some(k) = all.find_index({ j => j.id == id }) else { continue }
+        for e in all[k].outer {
+            // Among other links into the same socket the new one takes the place of the old, and pushes
+            // only those back that were there before.
+            let at = t.links.find_index { l => l.to_node == e.node && l.to_socket == e.socket && all[k].inner.any({ x => x.node == l.from_node && x.socket == l.from_socket }) }
+            let place = if at is .Some(i) && i < first.len() { first[i] } else { 4096 }
+            for i in 0..first.len() { if t.links[i].to_node == e.node && t.links[i].to_socket == e.socket && ids[i] >= place { ids[i] += 1 } }
+            add_link(mut t, End { node: name.clone(), socket: id.clone() }, e, e.muted, .None)
+            if t.links.len() > ids.len() { ids.push(place) }
+        }
+        for s in mut t.nodes[n].outputs { if s.identifier == id { s.hide = all[k].hidden } }
+    }
+    // Links into one socket trade places until they are in that order.
+    for i in 1..t.links.len() {
+        let at = i
+        for back in 0..i {
+            let k = i - 1 - back
+            if t.links[k].to_node != t.links[at].to_node || t.links[k].to_socket != t.links[at].to_socket { continue }
+            if ids[k] <= ids[at] { break }
+            t.links.swap(k, at)
+            ids.swap(k, at)
+            at = k
+        }
+    }
+}
+
+priv fn places_before(t: core.NodeTree, i: u64) -> i64 {
+    let n: i64 = 0
+    for k in 0..i { if t.links[k].to_node == t.links[i].to_node && t.links[k].to_socket == t.links[i].to_socket { n += 1 } }
+    n
+}
+
+/// Why the nodes cannot go into a group together: `node_group_make_test_selected`.
+priv fn cannot_group(t: core.NodeTree, picked: Vec<str>) -> Option<str> {
+    if picked.is_empty() { return .Some("no nodes are selected that can go into a group") }
+    for n in t.nodes {
+        if picked.contains(n.name) { continue }
+        if t.links.any({ l => l.to_node == n.name && picked.contains(l.from_node) }) && t.links.any({ l => l.from_node == n.name && picked.contains(l.to_node) }) {
+            return .Some("${n.name} is between the selected nodes: select it too")
+        }
+    }
+    for n in t.nodes {
+        let end = text_setting(n.settings, "paired_output")
+        if end == "" || node_index(t, end) is .None { continue }
+        if picked.contains(n.name) && !picked.contains(end) { return .Some("Cannot add zone input node '${n.name}' to a group without its paired output '$end'") }
+        if picked.contains(end) && !picked.contains(n.name) { return .Some("Cannot add zone output node '$end' to a group without its paired input '${n.name}'") }
+    }
+    .None
+}
+
+/// The innermost frame that holds all these nodes.
+fn common_parent(t: core.NodeTree, picked: Vec<str>) -> str {
+    let common: Option<Vec<str>> = .None
+    for n in t.nodes {
+        if !picked.contains(n.name) { continue }
+        let up = parents(t, n.name)
+        let same: Vec<str> = []
+        if common is .Some(old) { for i in 0..std.num.min(old.len(), up.len()) { if old[i] != up[i] { break }; same.push(up[i].clone()) } } else { same = move up }
+        common = .Some(move same)
+    }
+    if common is .Some(all) && !all.is_empty() { all[all.len() - 1].clone() } else { "" }
+}
+/// The frames around a node, from the outside in.
+fn parents(t: core.NodeTree, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = name.clone()
+    for _ in 0..64 {
+        let .Some(i) = node_index(t, at) else { break }
+        at = t.nodes[i].parent.clone()
+        if at == "" { break }
+        out.push(at.clone())
+    }
+    out.reverse()
+    out
+}
+
+/// Puts nodes into the group of a node and links that node in their place.
+priv fn move_into(mut c: ops.Context, mut t: core.NodeTree, name: str, group: core.Ptr, picked: Vec<str>) {
+    let g = c.doc.main.node_trees.at(group).to_owned()
+    let all: Vec<(End, bool, Joined)> = []
+    let how = Expose { skip_hidden: true, skip_unconnected: picked.len() > 1, share: true }
+    for n in t.nodes {
+        if !picked.contains(n.name) { continue }
+        for s in n.inputs { expose(c.doc, t, picked, how, mut g, mut all, n, s, false, 0) }
+        for s in n.outputs { expose(c.doc, t, picked, how, mut g, mut all, n, s, true, 0) }
+    }
+    deselect_all(mut g)
+    let names = copy_into(t, picked, mut g)
+    if g.active == "" { g.active = renamed(names, t.active) ?? "" }
+    let joints = [Joined { id: x.2.id.clone(), inner: x.2.inner.clone(), outer: x.2.outer.clone(), hidden: x.2.hidden } for x in all]
+    join_inside(c, mut g, names, joints)
+    if g.active_item == "" { g.active_item = first_item(g) }
+    c.doc.main.node_trees.replace(group, move g)
+    settle(c.types, c.doc, mut t)
+    join_outside(mut t, name, joints)
+    // What stays behind of a frame that moves is in no frame at all, unlike when a frame is deleted.
+    for n in mut t.nodes { if picked.contains(n.parent) { n.parent = "" } }
+    remove_nodes(mut t, picked)
+}
+
+/// Makes one node into a group with all its sockets: `node_group_make_from_node_declaration`.
+priv fn wrap(mut c: ops.Context, mut t: core.NodeTree, name: str) -> str {
+    let .Some(i) = node_index(t, name) else { return "" }
+    let old = t.nodes[i].clone()
+    let kinds = Kinds.new()
+    kinds.need(old.bl_idname)
+    let inner = ptr_setting(old.settings, "node_tree")
+    let title = node_label(old, kinds, .None, if c.doc.main.node_trees.has(inner) { c.doc.main.node_trees.name(inner).to_owned() } else { "" })
+    let g = core.NodeTree { kind: t.kind }
+    if !is_reroute(old) { g.default_group_node_width = old.width.to_i32() }
+    let how = Expose { skip_hidden: false, skip_unconnected: false, share: false }
+    let all: Vec<(End, bool, Joined)> = []
+    let picked: Vec<str> = [name.clone()]
+    let panels: Vec<(str, i32, bool)> = []
+    let items: Vec<(Item, str)> = if kind(old.bl_idname) is .Some(k) { k.items.clone() } else { [] }
+    if !items.any({ x => x.0 is .Input { .. } || x.0 is .Output { .. } }) {
+        // A group in a group keeps the panels of its interface.
+        if c.doc.main.node_trees.get(inner) is .Some(x) {
+            for f in interface_items(x) {
+                if !(f is .Panel(_)) { continue }
+                let .Panel(k) = f else { continue }
+                let up = if x.panels.find_index({ p => p.identifier == x.panels[k].parent }) is .Some(u) && panels.find_index({ p => p.0 == "${x.panels[u].identifier}" }) is .Some(m) { panels[m].1 } else { 0 }
+                panels.push(("${x.panels[k].identifier}", add_panel(mut g, x.panels[k].name, x.panels[k].default_closed, up), false))
+            }
+        }
+        for s in old.outputs { expose(c.doc, t, picked, how, mut g, mut all, old, s, true, panel_in(c.doc, inner, s, panels)) }
+        for s in old.inputs { expose(c.doc, t, picked, how, mut g, mut all, old, s, false, panel_in(c.doc, inner, s, panels)) }
+    }
+    let nth: u64 = 0
+    for (item, inside) in items {
+        let up = if panels.find_index({ p => p.0 == inside }) is .Some(k) { panels[k].1 } else { 0 }
+        match item {
+            .Input { id, .. } => if index_of(old.inputs, id) is .Some(k) { expose(c.doc, t, picked, how, mut g, mut all, old, old.inputs[k], false, up) },
+            .Output { id, .. } => if index_of(old.outputs, id) is .Some(k) { expose(c.doc, t, picked, how, mut g, mut all, old, old.outputs[k], true, up) },
+            .Panel { name: panel, closed } => {
+                panels.push((panel.clone(), add_panel(mut g, panel, closed, up), nth < old.panel_states.len() && old.panel_states[nth].is_collapsed))
+                nth += 1
+            },
+            _ => {},
+        }
+    }
+    let names = copy_into(t, picked, mut g)
+    g.active = renamed(names, t.active) ?? ""
+    let joints = [Joined { id: x.2.id.clone(), inner: x.2.inner.clone(), outer: x.2.outer.clone(), hidden: x.2.hidden } for x in all]
+    join_inside(c, mut g, names, joints)
+    g.active_item = first_item(g)
+    let group = c.doc.main.node_trees.add(title, move g)
+    let made = make_node(c.types, group_type(t.kind))
+    let wanted = c.doc.main.node_trees.name(group).to_owned()
+    made.name = unique_name(t, wanted)
+    made.select = true
+    made.parent = old.parent.clone()
+    made.location = old.location
+    if !is_reroute(old) { made.width = std.f32.max(old.width, 60.0) }
+    for v in mut made.settings.values { if v.0 == "node_tree" { v.1 = .Ptr(group) } }
+    let new = made.name.clone()
+    t.nodes.push(move made)
+    settle(c.types, c.doc, mut t)
+    join_outside(mut t, new, joints)
+    remove_nodes(mut t, picked)
+    if node_index(t, new) is .Some(k) {
+        t.nodes[k].name = old.name.clone()
+        for l in mut t.links { if l.from_node == new { l.from_node = old.name.clone() }; if l.to_node == new { l.to_node = old.name.clone() } }
+    }
+    old.name.clone()
+}
+
+priv fn panel_in(d: core.Doc, tree: core.Ptr, s: core.Socket, panels: Vec<(str, i32, bool)>) -> i32 {
+    let .Some(t) = d.main.node_trees.get(tree) else { return 0 }
+    for side in [t.inputs.view_of(), t.outputs.view_of()] {
+        for x in side { if x.identifier == s.identifier && panels.find_index({ p => p.0 == "${x.panel}" }) is .Some(k) { return panels[k].1 } }
+    }
+    0
+}
+
+/// Shows the tree of a group node in the editor: `ED_node_tree_push`.
+priv fn enter(mut c: ops.Context, node: str, group: core.Ptr) {
+    let s = current(c)
+    let n = s.depth(c.doc)
+    s.path = [s.path[i].clone() for i in 0..n]
+    s.path.push(Level { node_tree: group, node: node.clone(), center: s.center, zoom: s.zoom })
+    s.center = math.Vec2.ZERO
+    save(mut c, s)
+}
+/// Goes back to the tree above; `false` at the outermost.
+priv fn leave(mut c: ops.Context) -> bool {
+    let s = current(c)
+    let n = s.depth(c.doc)
+    if n == 0 { return false }
+    s.center = s.path[n - 1].center
+    s.zoom = s.path[n - 1].zoom
+    s.path = [s.path[i].clone() for i in 0..n - 1]
+    save(mut c, s)
+    true
+}
+
+priv fn group_of(c: ops.Context, t: core.NodeTree, i: u64) -> Option<core.Ptr> {
+    if t.nodes[i].bl_idname != group_type(t.kind) { return .None }
+    let p = ptr_setting(t.nodes[i].settings, "node_tree")
+    if c.doc.main.node_trees.has(p) { .Some(p) } else { .None }
+}
+
+/// Make group from selected nodes
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.group_make", name: "Make Group")
+pub struct GroupMake {}
+impl ops.Operator for GroupMake {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        let picked = [n.name.clone() for n in e.tree.nodes if n.select && !is_io(n)]
+        if cannot_group(e.tree, picked) is .Some(why) { fail .Failed(why) }
+        let one = picked.len() == 1 && node_index(e.tree, picked[0]) is .Some(i) && !is_frame(e.tree.nodes[i])
+        let name = if one { wrap(mut c, mut e.tree, picked[0]) } else {
+            let group = c.doc.main.node_trees.add("NodeGroup", core.NodeTree { kind: e.tree.kind })
+            let made = make_node(c.types, group_type(e.tree.kind))
+            made.name = unique_name(e.tree, made.name)
+            made.select = true
+            made.location = grid_center([n.clone() for n in e.tree.nodes if n.select && !is_io(n)])
+            made.parent = common_parent(e.tree, picked)
+            for v in mut made.settings.values { if v.0 == "node_tree" { v.1 = .Ptr(group) } }
+            let name = made.name.clone()
+            e.tree.nodes.push(move made)
+            move_into(mut c, mut e.tree, name, group, picked)
+            name
+        }
+        let .Some(i) = node_index(e.tree, name) else { return .Cancelled }
+        activate(mut e.tree, i)
+        let group = ptr_setting(e.tree.nodes[i].settings, "node_tree")
+        let status = finish(mut c, move e)
+        enter(mut c, name, group)
+        status
+    }
+}
+
+/// Whether a tree uses another, however deep.
+fn uses_tree(d: core.Doc, t: core.Ptr, other: core.Ptr, depth: u64) -> bool {
+    if t == other { return true }
+    if depth > 64 { return false }
+    let .Some(tree) = d.main.node_trees.get(t) else { return false }
+    tree.nodes.any { n => let p = ptr_setting(n.settings, "node_tree"); !p.is_none() && uses_tree(d, p, other, depth + 1) }
+}
+
+/// Insert selected nodes into a node group
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.group_insert", name: "Group Insert")
+pub struct GroupInsert {}
+impl ops.Operator for GroupInsert {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        let .Some(a) = e.active() else { return .Cancelled }
+        let .Some(group) = group_of(c, e.tree, a) else { return .Cancelled }
+        let name = e.tree.nodes[a].name.clone()
+        let picked = [n.name.clone() for n in e.tree.nodes if n.select && !is_io(n) && n.name != name]
+        for n in e.tree.nodes {
+            let p = ptr_setting(n.settings, "node_tree")
+            if picked.contains(n.name) && !p.is_none() && uses_tree(c.doc, p, group, 0) { fail .Failed("Cannot insert group '${n.name}' in '$name'") }
+        }
+        if cannot_group(e.tree, picked) is .Some(why) { fail .Failed(why) }
+        move_into(mut c, mut e.tree, name, group, picked)
+        let status = finish(mut c, move e)
+        refresh_users(mut c, group, 0)
+        enter(mut c, name, group)
+        status
+    }
+}
+
+/// A node that holds the value of an interface socket nothing is linked to: `create_proxy_input_node`.
+priv fn value_node(c: ops.Context, kind: core.TreeKind, s: core.Socket, v: core.Value) -> Option<core.Node> {
+    let field = match s.default_input {
+        .Index => if s.type is .Int { "GeometryNodeInputIndex" } else { "" },
+        .IdOrIndex => if s.type is .Int { "GeometryNodeInputID" } else { "" },
+        .Normal => if s.type is .Vector { "GeometryNodeInputNormal" } else { "" },
+        .Position => if s.type is .Vector { "GeometryNodeInputPosition" } else { "" },
+        .InstanceTransform => if s.type is .Matrix { "GeometryNodeInstanceTransform" } else { "" },
+        .HandleLeft | .HandleRight => if s.type is .Vector { "GeometryNodeInputCurveHandlePositions" } else { "" },
+        .Value => "",
+    }
+    if field != "" {
+        let n = make_node(c.types, field)
+        for x in mut n.outputs {
+            if (x.name == "True Normal" && s.default_input is .Normal) || (x.name == "Right" && s.default_input is .HandleLeft) || (x.name == "Left" && s.default_input is .HandleRight) { x.hide = true }
+        }
+        for x in mut n.inputs { if x.name == "Relative" { x.hide = true } }
+        return .Some(n)
+    }
+    let (id, key) = match s.type {
+        .Value => ("ShaderNodeValue", ""),
+        .Rgba => match kind { .Shader => ("ShaderNodeRGB", ""), .Compositing => ("CompositorNodeRGB", ""), .Geometry => ("FunctionNodeInputColor", "value"), .Texture => return .None },
+        .Vector => ("FunctionNodeInputVector", "vector"),
+        .IntVector => ("FunctionNodeInputIntVector", "vector"),
+        .Boolean => ("FunctionNodeInputBool", "boolean"),
+        .Int => ("FunctionNodeInputInt", "integer"),
+        .String => ("FunctionNodeInputString", "string"),
+        .Rotation => ("FunctionNodeInputRotation", "rotation_euler"),
+        .Menu => ("FunctionNodeInputMenu", "value"),
+        .Object => ("GeometryNodeInputObject", "object"),
+        .Image => ("GeometryNodeInputImage", "image"),
+        .Collection => ("GeometryNodeInputCollection", "collection"),
+        .Material => ("GeometryNodeInputMaterial", "material"),
+        .Font => ("GeometryNodeInputFont", "font"),
+        _ => return .None,
+    }
+    let n = make_node(c.types, id)
+    if key == "" { if !n.outputs.is_empty() { n.outputs[0].default_value = v.clone() } }
+    else {
+        if !has_flag(n, key) { n.settings.values.push((key.clone(), .None)) }
+        for x in mut n.settings.values { if x.0 == key { x.1 = v.clone() } }
+    }
+    .Some(n)
+}
+
+/// A node that turns what goes into a socket into the type of the socket.
+priv fn converter_node(c: ops.Context, s: core.Socket, v: core.Value) -> core.Node {
+    let n = make_node(c.types, "NodeImplicitConversion")
+    let id = if core.read_all(s.type, 1) is .Str(x) { x.clone() } else { "" }
+    let type = if id == "VALUE" { "FLOAT" } else { id }
+    if !has_flag(n, "data_type") { n.settings.values.push(("data_type", .Str(type.clone()))) }
+    for x in mut n.settings.values { if x.0 == "data_type" { x.1 = .Str(type.clone()) } }
+    for x in mut n.inputs { x.type = s.type; x.default_value = v.clone() }
+    for x in mut n.outputs { x.type = s.type }
+    n.hide = true
+    n
+}
+
+priv fn differs(t: core.NodeTree, e: End, output: bool, type: core.SocketType) -> bool { if socket_of(t, e.node, e.socket, output) is .Some(x) { x.type != type } else { false } }
+
+priv struct Pending { from: End, to: End, muted: bool, order: u64 }
+
+/// Puts the nodes of a group in the place of its node: `node_group_ungroup`.
+priv fn ungroup(c: ops.Context, mut t: core.NodeTree, name: str, group: core.Ptr) {
+    let .Some(at) = node_index(t, name) else { return }
+    let host = t.nodes[at].clone()
+    let g = c.doc.main.node_trees.at(group).to_owned()
+    settle(c.types, c.doc, mut g)
+    let picked = [n.name.clone() for n in g.nodes if !is_io(n)]
+    let first = t.nodes.len()
+    // The links are added at the end, in the order they had in the group.
+    let bare = core.NodeTree { nodes: [n.clone() for n in g.nodes] }
+    let names = copy_into(bare, picked, mut t)
+    let out = if active_output(g) is .Some(i) { g.nodes[i].name.clone() } else { "" }
+    let made: Vec<Pending> = []
+    for k in 0..g.links.len() {
+        let l = g.links[k]
+        if picked.contains(l.from_node) && picked.contains(l.to_node) && link_seen(g, l) {
+            made.push(Pending { from: End { node: renamed(names, l.from_node) ?? "", socket: l.from_socket.clone() }, to: End { node: renamed(names, l.to_node) ?? "", socket: l.to_socket.clone() }, muted: l.is_muted, order: k })
+        }
+    }
+    let copies = [t.nodes[i].clone() for i in first..t.nodes.len()]
+    let (x0, x1, right) = (0.0f32, 0.0f32, 0.0f32)
+    if !copies.is_empty() {
+        x0 = copies[0].location.x
+        x1 = x0
+        right = x0 + wide(copies[0])
+        for n in copies { x0 = std.f32.min(x0, n.location.x); x1 = std.f32.max(x1, n.location.x); right = std.f32.max(right, n.location.x + wide(n)) }
+    }
+    let left_at = math.Vec2 { x: if copies.is_empty() { -50.0 } else { -50.0 - (x1 - x0) * 0.5 }, y: 0.0 }
+    let right_at = math.Vec2 { x: if copies.is_empty() { 50.0 } else { 50.0 - (x1 - x0) * 0.5 + right - x0 }, y: 0.0 }
+    let sorted = g.clone()
+    sort_interface(mut sorted)
+    for (side, output) in [(sorted.outputs.view_of(), true), (sorted.inputs.view_of(), false)] {
+        for s in side {
+            if !is_there(t, name, s.identifier, output) { continue }
+            let (incoming, outgoing): (Vec<End>, Vec<(End, u64)>) = ([], [])
+            let v = s.default_value.clone()
+            if output {
+                outgoing = [(e.clone(), 0) for e in others_at(t, name, s.identifier, true)]
+                for e in others_at(g, out, s.identifier, false) {
+                    let from = node_index(g, e.node) ?? 0
+                    if g.nodes[from].bl_idname == "NodeGroupInput" { for x in others_at(t, name, e.socket, false) { incoming.push(x.clone()) }; continue }
+                    incoming.push(End { node: renamed(names, e.node) ?? "", socket: e.socket.clone(), muted: e.muted })
+                }
+                if socket_of(g, out, s.identifier, false) is .Some(x) { v = x.default_value.clone() }
+            } else {
+                for e in others_at(t, name, s.identifier, false) { incoming.push(e.clone()) }
+                for k in 0..g.links.len() {
+                    let l = g.links[k]
+                    let from = node_index(g, l.from_node) ?? 0
+                    if g.nodes[from].bl_idname != "NodeGroupInput" || l.from_socket != s.identifier { continue }
+                    let to = node_index(g, l.to_node) ?? 0
+                    if g.nodes[to].bl_idname == "NodeGroupOutput" { if l.to_node == out { for x in others_at(t, name, l.to_socket, true) { outgoing.push((x.clone(), 0)) } }; continue }
+                    outgoing.push((End { node: renamed(names, l.to_node) ?? "", socket: l.to_socket.clone(), muted: l.is_muted }, k))
+                }
+                if socket_of(t, name, s.identifier, false) is .Some(x) { v = x.default_value.clone() }
+            }
+            if outgoing.is_empty() { continue }
+            let proxy: Option<core.Node> = .None
+            if incoming.is_empty() { proxy = value_node(c, t.kind, s, v) }
+            else {
+                if incoming.any({ e => differs(t, e, true, s.type) }) && outgoing.any({ x => differs(t, x.0, false, s.type) }) { proxy = .Some(converter_node(c, s, v)) }
+            }
+            if proxy is .Some(n) {
+                let n = n.clone()
+                n.name = unique_name(t, n.name)
+                n.label = s.name.clone()
+                let place = if output { right_at } else { math.Vec2 { x: left_at.x - n.width, y: left_at.y } }
+                n.location = place
+                if output { right_at.y -= n.height + 20.0 } else { left_at.y -= n.height + 20.0 }
+                let i = n.inputs.find_index { x => x.enabled && !x.hide }
+                let o = n.outputs.find_index { x => x.enabled && !x.hide }
+                if i is .Some(i) { for e in incoming { made.push(Pending { from: e.clone(), to: End { node: n.name.clone(), socket: n.inputs[i].identifier.clone() }, muted: e.muted, order: 0 }) } }
+                if o is .Some(o) { for (e, k) in outgoing { made.push(Pending { from: End { node: n.name.clone(), socket: n.outputs[o].identifier.clone() }, to: e.clone(), muted: e.muted, order: k }) } }
+                t.nodes.push(move n)
+            } else {
+                for a in incoming { for (b, k) in outgoing { made.push(Pending { from: a.clone(), to: b.clone(), muted: a.muted || b.muted, order: k }) } }
+            }
+        }
+    }
+    made.sort_by_key { p => p.order }
+    let done: Vec<(End, End)> = []
+    for p in made {
+        let key = (End { node: p.from.node.clone(), socket: p.from.socket.clone() }, End { node: p.to.node.clone(), socket: p.to.socket.clone() })
+        if done.contains(key) { continue }
+        done.push(move key)
+        // What the group node was linked to keeps its place among other links into the same socket.
+        let place = t.links.find_index { l => l.from_node == name && l.to_node == p.to.node && l.to_socket == p.to.socket }
+        add_link(mut t, p.from, p.to, p.muted, place)
+    }
+    for i in first..t.nodes.len() {
+        t.nodes[i].location.x += host.location.x
+        t.nodes[i].location.y += host.location.y
+        if host.parent != "" { t.nodes[i].parent = host.parent.clone() }
+        t.nodes[i].select = true
+    }
+    remove_nodes(mut t, [name.clone()])
+    if t.active == "" { t.active = renamed(names, g.active) ?? "" }
+}
+
+/// Ungroup selected nodes
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.group_ungroup", name: "Ungroup")
+pub struct GroupUngroup {}
+impl ops.Operator for GroupUngroup {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, _p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        let picked: Vec<(str, core.Ptr)> = []
+        for i in 0..e.tree.nodes.len() { if e.tree.nodes[i].select && group_of(c, e.tree, i) is .Some(p) { picked.push((e.tree.nodes[i].name.clone(), p)) } }
+        if picked.is_empty() { return .Cancelled }
+        deselect_all(mut e.tree)
+        for (name, group) in picked { ungroup(c, mut e.tree, name, group) }
+        finish(mut c, move e)
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum SeparateType {
+    /// Copy to parent node tree, keep group intact
+    @std.Default(default)
+    Copy,
+    /// Move to parent node tree, remove from group
+    Move,
+}
+
+/// Separate selected nodes from the node group
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.group_separate", name: "Separate")
+pub struct GroupSeparate { type: SeparateType = .Copy }
+impl ops.Operator for GroupSeparate {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        let s = e.space.clone()
+        let n = s.depth(c.doc)
+        if n == 0 { fail .Failed("Not inside node group") }
+        let above = if n == 1 { s.source(c.doc).1 } else { s.path[n - 2].node_tree }
+        let t = c.doc.main.node_trees.at(above).to_owned()
+        settle(c.types, c.doc, mut t)
+        deselect_all(mut t)
+        let picked = [x.name.clone() for x in e.tree.nodes if x.select && !is_io(x)]
+        let first = t.nodes.len()
+        let names = copy_into(e.tree, picked, mut t)
+        for i in first..t.nodes.len() {
+            t.nodes[i].location.x += s.center.x - s.path[n - 1].center.x
+            t.nodes[i].location.y += s.center.y - s.path[n - 1].center.y
+        }
+        if t.active == "" { t.active = renamed(names, e.tree.active) ?? "" }
+        if p.type is .Move { remove_nodes(mut e.tree, picked) }
+        let _ = finish(mut c, move e)
+        settle(c.types, c.doc, mut t)
+        c.doc.main.node_trees.replace(above, move t)
+        refresh_users(mut c, above, 0)
+        let _ = leave(mut c)
+        .Finished
+    }
+}
+
+/// Edit node group
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.group_edit", name: "Edit Group")
+pub struct GroupEdit { exit: bool = false }
+impl ops.Operator for GroupEdit {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        if !p.exit && e.active() is .Some(i) && e.tree.nodes[i].bl_idname == group_type(e.tree.kind) {
+            if group_of(c, e.tree, i) is .Some(group) { enter(mut c, e.tree.nodes[i].name, group) }
+        } else { let _ = leave(mut c) }
+        .Finished
+    }
+}
+
+/// Enter or exit node group based on cursor location
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.group_enter_exit", name: "Enter/Exit Group")
+pub struct GroupEnterExit {
+    /// Where the mouse is, in pixels from the lower left corner of the editor
+    location: math.Vec2 = math.Vec2.ZERO,
+}
+impl ops.Operator for GroupEnterExit {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        let at = e.space.to_node(p.location.x, p.location.y)
+        let hit = node_at(e.tree, e.layout(), draw_order(e.tree), at, e.space.zoom)
+        if hit is .None { return if leave(mut c) { .Finished } else { .Cancelled } }
+        let .Some(i) = hit else { return .Cancelled }
+        if is_frame(e.tree.nodes[i]) { return if leave(mut c) { .Finished } else { .Cancelled } }
+        let .Some(group) = group_of(c, e.tree, i) else { return .Cancelled }
+        enter(mut c, e.tree.nodes[i].name, group)
+        .Finished
+    }
+}
+
+/// Go to parent node tree
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.tree_path_parent", name: "Parent Node Tree")
+pub struct TreePathParent {
+    /// Parent index in context path
+    parent_tree_index: i32 = 0,
+}
+impl ops.Operator for TreePathParent {
+    fn op_poll(c: ops.Context) -> Option<str> { if current(c).depth(c.doc) == 0 { .Some("the editor shows the outermost tree") } else { .None } }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        while current(c).depth(c.doc) > std.num.max(0, p.parent_tree_index).to_u64() { if !leave(mut c) { break } }
+        .Finished
+    }
+}
+
+/// Add a group node with an empty group
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "node.add_empty_group", name: "Add Empty Group")
+pub struct AddEmptyGroup {
+    /// Settings to be applied on the newly created node
+    settings: Vec<NodeSetting> = [],
+    /// Start transform operator after inserting the node
+    use_transform: bool = false,
+}
+impl ops.Operator for AddEmptyGroup {
+    fn op_poll(c: ops.Context) -> Option<str> { poll(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let e = begin(mut c)?
+        let group = c.doc.main.node_trees.add("NodeGroup", empty_group(c, e.tree.kind, false, false))
+        deselect_all(mut e.tree)
+        let i = place_node(c, mut e, group_type(e.tree.kind), p.settings)?
+        for v in mut e.tree.nodes[i].settings.values { if v.0 == "node_tree" { v.1 = .Ptr(group) } }
+        finish(mut c, move e)
+    }
+}
