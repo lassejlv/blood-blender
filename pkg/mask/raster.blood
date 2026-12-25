@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/blenkernel/intern/mask_rasterize.cc.
+
+namespace mask
+
+const TRIANGLE: u32 = 0xffff_ffff
+
+/// What one layer covers: triangles that are full, and quads that fade from their first two corners to the
+/// other two. Each corner is a place with 0 for full and 1 for empty.
+priv struct Cover {
+    faces: Vec<[u32; 4]> = [],
+    corners: Vec<math.Vec3> = [],
+    low: math.Vec2 = math.Vec2 { x: -1.0, y: -1.0 },
+    high: math.Vec2 = math.Vec2 { x: -1.0, y: -1.0 },
+    /// The faces that touch each cell of a grid over the bounds: those of cell `i` are
+    /// `list[starts[i]..starts[i + 1]]`.
+    starts: Vec<u32> = [],
+    list: Vec<u32> = [],
+    cells: [u64; 2] = [0, 0],
+    scale: [f32; 2] = [0.0, 0.0],
+    alpha: f32 = 0.0,
+    blend: core.MaskLayerBlend = .Add,
+    invert: bool = false,
+    falloff: core.MaskFalloff = .Smooth,
+}
+
+/// A mask at one frame, ready to be sampled.
+pub struct Raster { priv layers: Vec<Cover> = [] }
+
+/// An outline without a fill, as it lies in `Lines.verts`: three places for each point, and then the caps.
+@derive(Copy)
+priv struct Open { start: u32, points: u32, head: u32 = 0, tail: u32 = 0, cyclic: bool }
+
+/// The splines of a layer as lines of points.
+priv struct Lines {
+    /// The filled ones, one after the other, and where the feather of each point ends.
+    filled: Vec<math.Vec2> = [],
+    ends: Vec<math.Vec2> = [],
+    offsets: Vec<u32> = [0],
+    verts: Vec<math.Vec3> = [],
+    open: Vec<Open> = [],
+}
+
+/// `BKE_maskrasterize_handle_init`, with the aspect corrected and edges a pixel wide.
+pub fn Raster.new(clips: core.Store<core.MovieClip>, m: core.Mask, frame: f32, w: i64, h: i64, use_feather: bool) -> Raster {
+    let out = Raster {}
+    let pixel = 1.0f32 / std.num.min(w, h).to_f32()
+    for l in m.layers {
+        if l.hide_render { continue }
+        let lines = Lines {}
+        for s in shapes_of(clips, l, frame) { lines.add(s, w, h, pixel, use_feather) }
+        let c = Cover { alpha: l.alpha, blend: l.blend, invert: l.invert, falloff: l.falloff }
+        if l.fill_solver == .Cdt { c.triangulate(lines, l.use_fill_holes) } else { c.sweep(lines, l.use_fill_holes, l.use_fill_overlap) }
+        c.finish(pixel)
+        out.layers.push(c)
+    }
+    out
+}
+
+/// `maskrasterize_spline_differentiate_point_outset`: at least a pixel of feather everywhere.
+priv fn widen(mut f: Vec<math.Vec2>, p: Vec<math.Vec2>, by: f32, all: bool) {
+    let n = p.len()
+    let prev = normal(sub(p[n - 2], p[n - 1]))
+    let cur = n - 1
+    for k in 0..n {
+        let next = normal(sub(p[cur], p[k]))
+        let gap = sub(p[k], f[k])
+        if all || dot(gap, gap) < by * by {
+            let d = normal(add(prev, next))
+            f[k] = v2(p[k].x + d.y * by, p[k].y + -d.x * by)
+        }
+        prev = next
+        cur = k
+    }
+}
+
+/// `rotate_point_v2`
+priv fn turned(p: math.Vec2, c: math.Vec2, angle: f32, aspect: [f32; 2]) -> math.Vec2 {
+    let (s, k) = (curves.sinf(angle), curves.cosf(angle))
+    let q = v2((p.x - c.x) / aspect[0], (p.y - c.y) / aspect[1])
+    v2((q.x * k - q.y * s) * aspect[0] + c.x, (q.x * s + q.y * k) * aspect[1] + c.y)
+}
+
+priv fn Lines.add(mut l: Lines, s: Shape, w: i64, h: i64, pixel: f32, use_feather: bool) {
+    let steps = std.num.clamp(std.num.max(resolution(s, w, h) / 4, feather_resolution(s, w, h) / 4), 4, 512).to_u64()
+    let p = outline(s, steps)
+    if p.len() <= 3 { return }
+    let f = if use_feather { feather(s, steps) } else { p.clone() }
+    if w != h {
+        let by = if w < h { w.to_f32() / h.to_f32() } else { h.to_f32() / w.to_f32() }
+        for q in mut p { if w < h { q.x = (q.x - 0.5) / by + 0.5 } else { q.y = (q.y - 0.5) / by + 0.5 } }
+        for q in mut f { if w < h { q.x = (q.x - 0.5) / by + 0.5 } else { q.y = (q.y - 0.5) / by + 0.5 } }
+    }
+    widen(mut f, p, pixel, !use_feather)
+    let check = s.spline.use_self_intersection_check
+    let cyclic = s.spline.use_cyclic
+    if s.spline.use_fill {
+        if check { collapse_loops(cyclic, mut f) }
+        for q in p { l.filled.push(q) }
+        for q in f { l.ends.push(q) }
+        l.offsets.push(l.filled.len().to_u32())
+        return
+    }
+    // An open one has a feather on both sides.
+    let g: Vec<math.Vec2> = [add(p[i], sub(p[i], f[i])) for i in 0..p.len()]
+    if check { collapse_loops(cyclic, mut f); collapse_loops(cyclic, mut g) }
+    let o = Open { start: l.verts.len().to_u32(), points: p.len().to_u32(), cyclic }
+    for i in 0..p.len() {
+        l.verts.push(math.Vec3 { x: p[i].x, y: p[i].y, z: 0.0 })
+        l.verts.push(math.Vec3 { x: f[i].x, y: f[i].y, z: 1.0 })
+        l.verts.push(math.Vec3 { x: g[i].x, y: g[i].y, z: 1.0 })
+    }
+    if !cyclic {
+        let aspect: [f32; 2] = [if w > h { h.to_f32() / w.to_f32() } else { 1.0 }, if w < h { w.to_f32() / h.to_f32() } else { 1.0 }]
+        o.head = l.cap(p[0], f[0], 1.0, aspect, pixel)
+        o.tail = l.cap(p[p.len() - 1], f[f.len() - 1], -1.0, aspect, pixel)
+    }
+    l.open.push(o)
+}
+
+/// The round end of an open spline, and how many pieces it has.
+priv fn Lines.cap(mut l: Lines, center: math.Vec2, from: math.Vec2, way: f32, aspect: [f32; 2], pixel: f32) -> u32 {
+    let n = std.num.clamp((distance(center, from) / (pixel * 2.0)).to_u32(), 8, 64)
+    for k in 1..n {
+        let q = turned(from, center, way * (k.to_f32() * (1.0 / n.to_f32()) * std.f32.PI), aspect)
+        l.verts.push(math.Vec3 { x: q.x, y: q.y, z: 1.0 })
+    }
+    n
+}
+
+/// `maskrasterize_layer_init_cdt`
+priv fn Cover.triangulate(mut c: Cover, l: Lines, holes: bool) {
+    if !l.filled.is_empty() {
+        let net = exact.cdt.Net.new()
+        let store = exact.cdt.Doubles { p: [exact.V2 { x: q.x.to_f64(), y: q.y.to_f64() } for q in l.filled], epsilon: 1e-8 }
+        let order: Vec<u32> = [i.to_u32() for i in 0..l.filled.len()]
+        let t = exact.cdt.delaunay(mut net, mut store, exact.cdt.Constraints { edges: [], face_offsets: l.offsets.view_of(), face_verts: order.view_of() },
+            if holes { .InsideWithHolesNonzero } else { .Inside }, exact.cdt.Needs { verts: true })
+        for v in t.points { let q = store.p[v.to_u64()]; c.corners.push(math.Vec3 { x: q.x.to_f32(), y: q.y.to_f32(), z: 0.0 }) }
+        for i in 1..t.faces.offsets.len() { let f = t.faces.of(i - 1); c.faces.push([f[0], f[1], f[2], TRIANGLE]) }
+        let made: Vec<u32> = Vec.filled(l.filled.len(), 0)
+        for i in 0..t.points.len() { for from in t.vert_from.of(i) { if from.to_u64() < made.len() { made[from.to_u64()] = i.to_u32() } } }
+        let base = c.corners.len().to_u32()
+        for i in 1..l.offsets.len() {
+            let (a, b) = (l.offsets[i - 1], l.offsets[i])
+            for j in a..b {
+                let k = if j + 1 == b { a } else { j + 1 }
+                c.faces.push([made[j.to_u64()], made[k.to_u64()], base + k, base + j])
+            }
+        }
+        for q in l.ends { c.corners.push(math.Vec3 { x: q.x, y: q.y, z: 1.0 }) }
+    }
+    c.add_open(l)
+}
+
+/// `maskrasterize_layer_fill_open_spline_feather_quads`
+priv fn Cover.add_open(mut c: Cover, l: Lines) {
+    let base = c.corners.len().to_u32()
+    for v in l.verts { c.corners.push(v) }
+    for o in l.open {
+        let start = base + o.start
+        let j = start
+        for _ in 1..o.points {
+            c.faces.push([j + 3, j, j + 1, j + 4])
+            c.faces.push([j, j + 3, j + 5, j + 2])
+            j += 3
+        }
+        if o.cyclic {
+            c.faces.push([start, j, j + 1, start + 1])
+            c.faces.push([j, start, start + 2, j + 2])
+            continue
+        }
+        let head = start + o.points * 3
+        for k in 0..o.head - 2 { c.faces.push([start, start, head + k, head + k + 1]) }
+        c.faces.push([start, start, start + 1, head])
+        c.faces.push([start, start, head + o.head - 2, start + 2])
+        let end = start + o.points * 3 - 3
+        let tail = head + o.head - 1
+        for k in 0..o.tail - 2 { c.faces.push([end, end, tail + k + 1, tail + k]) }
+        c.faces.push([end, end, tail, end + 1])
+        c.faces.push([end, end, end + 2, tail + o.tail - 2])
+    }
+}
+
+priv fn flat(p: math.Vec3) -> math.Vec2 { v2(p.x, p.y) }
+
+/// The bounds, and `layer_bucket_init`.
+priv fn Cover.finish(mut c: Cover, pixel: f32) {
+    if c.faces.is_empty() { return }
+    let (low, high) = (v2(1.0e30, 1.0e30), v2(-1.0e30, -1.0e30))
+    for p in c.corners { grow(mut low, mut high, flat(p)) }
+    low = v2(std.num.max(low.x, 0.0), std.num.max(low.y, 0.0))
+    high = v2(std.num.min(high.x, 1.0), std.num.min(high.y, 1.0))
+    if high.x < low.x || high.y < low.y { c.faces = []; return }
+    c.low = low
+    c.high = high
+    let size = sub(high, low)
+    let nx = std.num.clamp((size.x / pixel / 8.0).to_u64(), 8, 512)
+    let ny = std.num.clamp((size.y / pixel / 8.0).to_u64(), 8, 512)
+    c.cells = [nx, ny]
+    c.scale = [1.0 / (size.x + EPSILON) * nx.to_f32(), 1.0 / (size.y + EPSILON) * ny.to_f32()]
+    let cell = v2((size.x + EPSILON) / nx.to_f32(), (size.y + EPSILON) / ny.to_f32())
+    let hits: Vec<(u32, u32)> = []
+    let count: Vec<u32> = Vec.filled(nx * ny + 1, 0)
+    for i in 0..c.faces.len() {
+        let f = c.faces[i]
+        let (a, b) = (flat(c.corners[f[0].to_u64()]), flat(c.corners[f[0].to_u64()]))
+        for k in 1u64..4 { if f[k] != TRIANGLE { grow(mut a, mut b, flat(c.corners[f[k].to_u64()])) } }
+        if b.x < 0.0 || b.y < 0.0 || a.x > 1.0 || a.y > 1.0 { continue }
+        let (x0, x1) = (c.column(a.x, 0), c.column(b.x, 0))
+        let (y0, y1) = (c.column(a.y, 1), c.column(b.y, 1))
+        for y in y0..y1 + 1 {
+            for x in x0..x1 + 1 {
+                if !c.touches(f, v2(low.x + cell.x * x.to_f32(), low.y + cell.y * y.to_f32()), cell) { continue }
+                let at = y * nx + x
+                hits.push((at.to_u32(), i.to_u32()))
+                count[at + 1] += 1
+            }
+        }
+    }
+    for i in 1..count.len() { count[i] += count[i - 1] }
+    c.starts = count.clone()
+    c.list = Vec.filled(hits.len(), 0)
+    for h in hits { c.list[count[h.0.to_u64()].to_u64()] = h.1; count[h.0.to_u64()] += 1 }
+}
+
+priv fn Cover.column(c: Cover, at: f32, axis: u64) -> u64 {
+    let from = if axis == 0 { c.low.x } else { c.low.y }
+    std.num.min(((std.num.clamp(at, 0.0, 1.0) - from) * c.scale[axis]).to_u64(), c.cells[axis] - 1)
+}
+
+/// `layer_bucket_isect_test`
+priv fn Cover.touches(c: Cover, f: [u32; 4], low: math.Vec2, size: math.Vec2) -> bool {
+    let high = add(low, size)
+    let (a, b, d) = (flat(c.corners[f[0].to_u64()]), flat(c.corners[f[1].to_u64()]), flat(c.corners[f[2].to_u64()]))
+    box_meets(low, high, [a, b, d]) || f[3] != TRIANGLE && box_meets(low, high, [a, d, flat(c.corners[f[3].to_u64()])])
+}
+
+/// `isect_aabb_tri_v2`
+priv fn box_meets(low: math.Vec2, high: math.Vec2, t: [math.Vec2; 3]) -> bool {
+    for i in 0u64..3 {
+        let (a, b, c) = (t[i], t[(i + 1) % 3], t[(i + 2) % 3])
+        let nx = -(b.y - a.y)
+        let ny = b.x - a.x
+        let d = nx * (c.x - a.x) + ny * (c.y - a.y)
+        let most = nx * (if nx >= 0.0 { high.x } else { low.x }) - nx * a.x + ny * (if ny >= 0.0 { high.y } else { low.y }) - ny * a.y
+        let least = nx * (if nx >= 0.0 { low.x } else { high.x }) - nx * a.x + ny * (if ny >= 0.0 { low.y } else { high.y }) - ny * a.y
+        if most < std.num.min(0.0f32, d) || least > std.num.max(0.0f32, d) { return false }
+    }
+    true
+}
+
+/// `layer_bucket_depth_from_xy`: 0 where the layer is full, 1 where it is empty.
+priv fn Cover.depth(c: Cover, p: math.Vec2) -> f32 {
+    let at = ((p.x - c.low.x) * c.scale[0]).to_u64() + ((p.y - c.low.y) * c.scale[1]).to_u64() * c.cells[0]
+    let best: f32 = 1.0
+    for i in c.starts[at]..c.starts[at + 1] {
+        let f = c.faces[c.list[i.to_u64()].to_u64()]
+        let (a, b, d) = (flat(c.corners[f[0].to_u64()]), flat(c.corners[f[1].to_u64()]), flat(c.corners[f[2].to_u64()]))
+        if f[3] == TRIANGLE {
+            if geom.isect_point_tri_v2_cw(p, a, b, d) { return 0.0 }
+            continue
+        }
+        let e = flat(c.corners[f[3].to_u64()])
+        if geom.isect_point_tri_v2(p, a, b, d) == 0 && geom.isect_point_tri_v2(p, a, d, e) == 0 { continue }
+        let w = geom.barycentric_weights_v2_quad(a, b, d, e, p)
+        let z = w.z + w.w
+        if z < best { best = z; if best == 0.0 { return 0.0 } }
+    }
+    best
+}
+
+/// `BKE_maskrasterize_handle_sample`: how much of a place is covered. The picture goes from 0 to 1 on each side.
+pub fn Raster.sample(r: Raster, p: math.Vec2) -> f32 {
+    let value: f32 = 0.0
+    for i in 0..r.layers.len() {
+        let l: view Cover = r.layers[i]
+        let v: f32 = 0.0
+        if l.alpha != 0.0 && !l.faces.is_empty() && p.x >= l.low.x && p.x <= l.high.x && p.y >= l.low.y && p.y <= l.high.y {
+            v = 1.0 - l.depth(p)
+            v = match l.falloff {
+                .Smooth => 3.0 * v * v - 2.0 * v * v * v,
+                .Sphere => std.f32.sqrt(2.0 * v - v * v),
+                .Root => std.f32.sqrt(v),
+                .Sharp => v * v,
+                .InverseSquare => v * (2.0 - v),
+                .Linear => v,
+            }
+            if l.blend != .Replace { v *= l.alpha }
+        }
+        if l.invert { v = 1.0 - v }
+        value = match l.blend {
+            .MergeAdd => value + v * (1.0 - value),
+            .MergeSubtract => value - v * value,
+            .Add => value + v,
+            .Subtract => value - v,
+            .Lighten => std.num.max(value, v),
+            .Darken => std.num.min(value, v),
+            .Mul => value * v,
+            .Replace => value * (1.0 - l.alpha) + v * l.alpha,
+            .Difference => (value - v).abs(),
+        }
+        value = std.num.clamp(value, 0.0, 1.0)
+    }
+    value
+}
+
+priv fn Cover.sweep(mut c: Cover, l: Lines, holes: bool, overlap: bool) { c.triangulate(l, holes) }
