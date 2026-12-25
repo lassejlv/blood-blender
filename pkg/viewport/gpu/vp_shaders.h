@@ -24,7 +24,10 @@ static const char vp_post[] = {
 static const char vp_smaa[] = {
 #embed "../shaders/smaa.wgsl"
 , 0 };
-static const char *const vp_shader_files[] = { vp_mesh, vp_workbench, vp_overlay, vp_post, vp_smaa };
+static const char vp_ink[] = {
+#embed "../shaders/ink.wgsl"
+, 0 };
+static const char *const vp_shader_files[] = { vp_mesh, vp_workbench, vp_overlay, vp_post, vp_smaa, vp_ink };
 #define VP_SHADER_COUNT (sizeof(vp_shader_files) / sizeof(vp_shader_files[0]))
 
 // The first two channels of Blender's 64x64 blue noise, times 256 (eevee_lut.cc).

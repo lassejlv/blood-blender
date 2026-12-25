@@ -8,6 +8,7 @@ Drawings in space, ported from Blender 5.3.1. The data is `core.GreasePencilData
 | `layers.blood` | which layers, frames and onion skins are shown, and where a layer lies |
 | `strokes.blood` | a drawing made ready to be painted: evaluated curves, thickness, colours, corners, fills |
 | `paint.blood`, `dots.blood` | the painter: Blender's stroke shaders without a GPU, with masks and blend modes |
+| `inked.blood` | the painter's shapes as numbers for the GPU, and bare lines for picking |
 | `lamps.blood` | the lights of the scene on strokes |
 | `scene.blood` | the objects of a scene from the farthest to the nearest, and smooth edges |
 | `camera.blood` | what the camera sees |
@@ -15,6 +16,8 @@ Drawings in space, ported from Blender 5.3.1. The data is `core.GreasePencilData
 ## How strokes look
 
 `drawn_objects(doc, graph, eye, purpose)` gathers what is shown, and `paint_over(objects, eye, depth, picture, samples, filter)` paints it over a picture. `pkg/render` does this at the end of a render, so `render.render` has the strokes in it.
+
+In the 3D view the GPU fills the shapes: `inked(objects, eye)` gives the same quads, triangles and dots to `pkg/viewport`. Edges are smooth there without SMAA. Holdout materials show nothing in the view.
 
 What hides a stroke: whether its curve has `hide_stroke`, and a fill needs a `fill_id` other than 0. Blender 5.3 does not look at the "Stroke" and "Fill" switches of the material any more.
 

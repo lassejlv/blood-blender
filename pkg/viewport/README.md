@@ -32,6 +32,10 @@ with linear RGBA in bottom-up order and an empty array for absent highlights.
 after unloading a scene to evict meshes absent from the latest draw. Release
 the renderer once, with `close`, before closing its window.
 
+## Strokes
+
+The last argument of `draw` takes `Inks`: layers of Grease Pencil strokes as shapes in pixels, laid over the solid picture with their opacity, blend mode and masks, and hidden by what is nearer. `ui.view3d.strokes(context, view)` makes them for a document. They depend on the view, so make them anew for each picture.
+
 ## Handles and annotations
 
 `Gizmo { pivot, translate: XYZ, rotate: XYZ, scale: XYZ }.handles(view.matrices())`
