@@ -25,6 +25,8 @@ import drivers
 import items
 
 PIXELS = (1578, 956)
+# Where the ends of the line are in a Histogram: after mode and flag, shorts, comes the height, an int.
+ENDS = 8 + 5120 + 8 + 8
 
 
 def numbers(space):
@@ -60,6 +62,8 @@ def pixels(case, w):
             bpy.ops.image.tile_add(number=number, width=x, height=y, generated_type="COLOR_GRID", float=spec.get("float", False))
         if tiles:
             im.tiles.active_index = spec["active"]
+        if case["feature"] == "op.image.sample_line":
+            return line(case, w)
         # Adding tiles that are all there already is cancelled.
         getattr(bpy.ops.image, case["feature"].split(".")[2])("EXEC_DEFAULT", **case.get("props", {}))
         im = s.image
@@ -79,6 +83,23 @@ def pixels(case, w):
             out = {"pixels": items.image(after, *im.size, 4, w)}
     out.update(view=items.values(view, w), image=items.text(about))
     return {"out": out, "changed": before is None or bool(tiles) or before.tobytes() != after.tobytes()}
+
+
+def line(case, w):
+    """The histogram of a line. Python does not tell its numbers. DNA_color_types.h: Histogram has two
+    ints, 256 floats each of luma, r, g, b and a, xmax, ymax, mode, flag, height, and the ends."""
+    s, v = bpy.context.space_data, bpy.context.region.view2d.as_pointer()
+    (ctypes.c_float * 4).from_address(v + 16)[:] = case["space"]["view"]
+    (ctypes.c_int * 4).from_address(v + 64)[:] = (0, PIXELS[0] - 1, 0, PIXELS[1] - 1)
+    at = s.sample_histogram.as_pointer()
+    result = bpy.ops.image.sample_line("EXEC_DEFAULT", **case["props"])
+    assert result == {"FINISHED"}, result
+    all = (ctypes.c_float * 1280).from_address(at + 8)
+    size = numpy.frombuffer((ctypes.c_char * 64).from_address(at + 8 + 5120), numpy.float32)
+    assert tuple(size[:2]) == (1, 1), size
+    out = {name: items.values(all[i * 256:i * 256 + 256], w) for i, name in enumerate(("luma", "r", "g", "b", "a"))}
+    out["ends"] = items.values(list((ctypes.c_float * 4).from_address(at + ENDS)), w, 2)
+    return {"out": out, "changed": True}
 
 
 def read(im):
@@ -173,6 +194,11 @@ def folder(case, w):
                 props["files"] = [{"name": n} for n in props["files"]]
                 props["relative_path"] = False
             before = state(home)
+            if name == "image.file_browse":
+                # Without its window the operator is cancelled. This is what it does once a file was
+                # picked: it writes the path into the image.
+                s.image.filepath = props["filepath"]
+                continue
             try:
                 getattr(bpy.ops.image, name.split(".")[1])("EXEC_DEFAULT", **props)
             except RuntimeError:

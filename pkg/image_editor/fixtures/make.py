@@ -276,6 +276,15 @@ def sequence_saved(rng, case):
     case["files"] = [f.replace("deep", "clear") for f in case["files"]]
 
 
+def lined(rng, case):
+    subject(rng, case)
+    if rng.random() < 0.4:
+        tiled(rng, case)
+    x, y = rng.uniform(-0.4, 0.2), rng.uniform(-0.4, 0.2)
+    case["space"] = {"view": [r(x), r(x + rng.uniform(0.5, 2.6)), r(y), r(y + rng.uniform(0.5, 2.6))]}
+    return {"xstart": rng.randrange(1578), "xend": rng.randrange(1578), "ystart": rng.randrange(956), "yend": rng.randrange(956)}
+
+
 def framed(rng, case):
     then("change_frame", lambda rng, kind: {"frame": rng.choice((0, 1, 2, 3, 4, 9))}, ("walk",))(rng, case)
     # A frame that was painted on stays on show here, so these are only looked at.
@@ -288,7 +297,7 @@ MORE = {"open": many_opened, "open_images": images_opened, "reload": then("reloa
         "save_as": then("save_as", lambda rng, kind: {"filepath": rng.choice(("other.<UDIM>.png", "other_<UVTILE>.png", "other.png")), "copy": rng.random() < 0.3}),
         "save_all_modified": then("save_all_modified"), "save_sequence": sequence_saved, "change_frame": framed}
 
-OTHERS = {"new": new, "flip": flip, "rotate_orthogonal": turn, "invert": invert, "resize": resize, "tile_add": tile_add, "open": on_files(opened), "reload": on_files(reloaded),
+OTHERS = {"sample_line": lined, "file_browse": on_files(lambda rng, case, names: case["steps"].append(["image.file_browse", {"filepath": names[1]}])), "new": new, "flip": flip, "rotate_orthogonal": turn, "invert": invert, "resize": resize, "tile_add": tile_add, "open": on_files(opened), "reload": on_files(reloaded),
           "replace": on_files(lambda rng, case, names: case["steps"].append(["image.replace", {"filepath": names[1]}])), "pack": on_files(packed), "unpack": on_files(unpacked),
           "save": on_files(saved), "save_as": on_files(saved_as), "save_all_modified": on_files(saved_all), "tile_remove": tile_remove, "tile_fill": tile,
           "cycle_render_slot": lambda rng, case: {**rendered(rng, case), "reverse": rng.random() < 0.5}, "clear_render_slot": rendered,
