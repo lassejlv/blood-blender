@@ -416,7 +416,8 @@ fn alpha_threshold(p: vec3f, slope: f32) -> f32 {
     sd.orco = 0.5 + 0.5 * safe_div3(v.local - objects[v.ids.x].space.xyz, objects[v.ids.x].span.xyz);
     nodetree();
     let holdout = saturate(sd.holdout);
-    if (to_average(sd.transmittance) > alpha_threshold(sd.p, max(length(across), length(down)))) { discard; }
+    let clear = to_average(sd.transmittance);
+    if (clear > 0.0) { if (clear > alpha_threshold(sd.p, max(length(across), length(down)))) { discard; } }
     var out: GBuffer;
     out.emit = vec4f(sd.emission, holdout);
     // A pixel that is there stands for all that is not see-through.

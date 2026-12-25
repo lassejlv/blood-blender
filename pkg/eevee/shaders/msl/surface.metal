@@ -3786,98 +3786,100 @@ fragment fsOutput fs(
     float holdout = metal::saturate(_e63);
     metal::float3 _e67 = sd.transmittance;
     float _e68 = to_average(_e67);
-    metal::float3 _e71 = sd.p;
-    float _e75 = alpha_threshold(_e71, metal::max(metal::length(across), metal::length(down)), u);
-    if (_e68 > _e75) {
-        metal::discard_fragment();
+    if (_e68 > 0.0) {
+        metal::float3 _e73 = sd.p;
+        float _e77 = alpha_threshold(_e73, metal::max(metal::length(across), metal::length(down)), u);
+        if (_e68 > _e77) {
+            metal::discard_fragment();
+        }
     }
-    metal::float3 _e81 = sd.emission;
-    out_1.emit = metal::float4(_e81, holdout);
-    metal::float3 _e85 = sd.transmittance;
-    float _e86 = to_average(_e85);
-    float scale_11 = 1.0 / metal::max(1.0 - metal::saturate(_e86), 0.00001);
-    metal::float4 _e96 = out_1.emit;
-    out_1.emit = metal::float4((_e96.xyz * scale_11) * (1.0 - holdout), holdout);
+    metal::float3 _e83 = sd.emission;
+    out_1.emit = metal::float4(_e83, holdout);
+    metal::float3 _e87 = sd.transmittance;
+    float _e88 = to_average(_e87);
+    float scale_11 = 1.0 / metal::max(1.0 - metal::saturate(_e88), 0.00001);
+    metal::float4 _e98 = out_1.emit;
+    out_1.emit = metal::float4((_e98.xyz * scale_11) * (1.0 - holdout), holdout);
     uint2 loop_bound_9 = uint2(4294967295u);
     bool loop_init_9 = true;
     while(true) {
         if (metal::all(loop_bound_9 == uint2(0u))) { break; }
         loop_bound_9 -= uint2(loop_bound_9.y == 0u, 1u);
         if (!loop_init_9) {
-            uint _e163 = k;
-            k = _e163 + 1u;
+            uint _e165 = k;
+            k = _e165 + 1u;
         }
         loop_init_9 = false;
-        uint _e107 = k;
-        if (_e107 < 3u) {
+        uint _e109 = k;
+        if (_e109 < 3u) {
         } else {
             break;
         }
         {
-            uint _e112 = k;
-            uint _e115 = uint(_e112) < 3 ? sd.bins.inner[_e112].kind : DefaultConstructible();
-            if (_e115 == CL_NONE) {
-                uint _e120 = k;
-                metal::float3 _e125 = sd.n;
-                if (uint(_e120) < 3) {
-                    sd.bins.inner[_e120].n = _e125;
+            uint _e114 = k;
+            uint _e117 = uint(_e114) < 3 ? sd.bins.inner[_e114].kind : DefaultConstructible();
+            if (_e117 == CL_NONE) {
+                uint _e122 = k;
+                metal::float3 _e127 = sd.n;
+                if (uint(_e122) < 3) {
+                    sd.bins.inner[_e122].n = _e127;
                 }
                 continue;
             }
-            uint _e128 = k;
-            metal::float3 _e131 = uint(_e128) < 3 ? sd.bins.inner[_e128].color : DefaultConstructible();
-            uint _e134 = k;
-            float _e137 = uint(_e134) < 3 ? sd.bins.inner[_e134].total : DefaultConstructible();
-            uint _e140 = k;
-            float _e143 = uint(_e140) < 3 ? sd.bins.inner[_e140].chosen : DefaultConstructible();
-            if (uint(_e128) < 3) {
-                sd.bins.inner[_e128].color = _e131 * (((_e137 / _e143) * scale_11) * (1.0 - holdout));
+            uint _e130 = k;
+            metal::float3 _e133 = uint(_e130) < 3 ? sd.bins.inner[_e130].color : DefaultConstructible();
+            uint _e136 = k;
+            float _e139 = uint(_e136) < 3 ? sd.bins.inner[_e136].total : DefaultConstructible();
+            uint _e142 = k;
+            float _e145 = uint(_e142) < 3 ? sd.bins.inner[_e142].chosen : DefaultConstructible();
+            if (uint(_e130) < 3) {
+                sd.bins.inner[_e130].color = _e133 * (((_e139 / _e145) * scale_11) * (1.0 - holdout));
             }
-            uint _e150 = kinds;
-            uint _e153 = k;
-            uint _e156 = uint(_e153) < 3 ? sd.bins.inner[_e153].kind : DefaultConstructible();
-            uint _e158 = k;
-            kinds = _e150 | (_e156 << (4u * _e158));
+            uint _e152 = kinds;
+            uint _e155 = k;
+            uint _e158 = uint(_e155) < 3 ? sd.bins.inner[_e155].kind : DefaultConstructible();
+            uint _e160 = k;
+            kinds = _e152 | (_e158 << (4u * _e160));
         }
     }
-    metal::float3 _e170 = sd.bins.inner[0].color;
-    float _e176 = sd.bins.inner[0].data[0];
-    out_1.bin0_ = metal::float4(_e170, _e176);
-    metal::float3 _e183 = sd.bins.inner[1].color;
-    float _e189 = sd.bins.inner[1].data[0];
-    out_1.bin1_ = metal::float4(_e183, _e189);
-    metal::float3 _e196 = sd.bins.inner[2].color;
-    float _e202 = sd.bins.inner[2].data[0];
-    out_1.bin2_ = metal::float4(_e196, _e202);
-    metal::float3 _e209 = sd.bins.inner[0].n;
-    metal::float2 _e210 = normal_pack(_e209);
-    metal::float3 _e215 = sd.bins.inner[1].n;
-    metal::float2 _e216 = normal_pack(_e215);
-    out_1.normals = metal::float4(_e210, _e216);
-    metal::float3 _e223 = sd.bins.inner[2].n;
-    metal::float2 _e224 = normal_pack(_e223);
-    metal::float3 _e229 = sd.bins.inner[0].data;
-    out_1.extra = metal::float4(_e224, _e229.yz);
-    uint _e232 = kinds;
-    if (_e232 != 0u) {
-        metal::float3 _e239 = sd.bins.inner[0].n;
-        n0_ = _e239;
-        uint _e241 = kinds;
-        if ((_e241 & 15u) == 0u) {
-            metal::float3 _e250 = sd.bins.inner[1].n;
-            metal::float3 _e255 = sd.bins.inner[2].n;
-            uint _e256 = kinds;
-            n0_ = ((_e256 & 240u) == 0u) ? _e255 : _e250;
+    metal::float3 _e172 = sd.bins.inner[0].color;
+    float _e178 = sd.bins.inner[0].data[0];
+    out_1.bin0_ = metal::float4(_e172, _e178);
+    metal::float3 _e185 = sd.bins.inner[1].color;
+    float _e191 = sd.bins.inner[1].data[0];
+    out_1.bin1_ = metal::float4(_e185, _e191);
+    metal::float3 _e198 = sd.bins.inner[2].color;
+    float _e204 = sd.bins.inner[2].data[0];
+    out_1.bin2_ = metal::float4(_e198, _e204);
+    metal::float3 _e211 = sd.bins.inner[0].n;
+    metal::float2 _e212 = normal_pack(_e211);
+    metal::float3 _e217 = sd.bins.inner[1].n;
+    metal::float2 _e218 = normal_pack(_e217);
+    out_1.normals = metal::float4(_e212, _e218);
+    metal::float3 _e225 = sd.bins.inner[2].n;
+    metal::float2 _e226 = normal_pack(_e225);
+    metal::float3 _e231 = sd.bins.inner[0].data;
+    out_1.extra = metal::float4(_e226, _e231.yz);
+    uint _e234 = kinds;
+    if (_e234 != 0u) {
+        metal::float3 _e241 = sd.bins.inner[0].n;
+        n0_ = _e241;
+        uint _e243 = kinds;
+        if ((_e243 & 15u) == 0u) {
+            metal::float3 _e252 = sd.bins.inner[1].n;
+            metal::float3 _e257 = sd.bins.inner[2].n;
+            uint _e258 = kinds;
+            n0_ = ((_e258 & 240u) == 0u) ? _e257 : _e252;
         }
-        uint _e262 = kinds;
-        metal::float3 _e263 = n0_;
-        uint _e264 = face_normal_pack(ng_1, _e263);
-        kinds = _e262 | _e264;
+        uint _e264 = kinds;
+        metal::float3 _e265 = n0_;
+        uint _e266 = face_normal_pack(ng_1, _e265);
+        kinds = _e264 | _e266;
     }
-    uint _e267 = kinds;
-    out_1.kinds = _e267;
-    GBuffer _e268 = out_1;
-    const auto _tmp = _e268;
+    uint _e269 = kinds;
+    out_1.kinds = _e269;
+    GBuffer _e270 = out_1;
+    const auto _tmp = _e270;
     return fsOutput { _tmp.emit, _tmp.bin0_, _tmp.bin1_, _tmp.bin2_, _tmp.normals, _tmp.extra, _tmp.kinds };
 }
 
