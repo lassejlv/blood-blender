@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The conversions Blender makes for its displays and image files: exposure, white balance, look,
+// view, gamma and curves, whole images to bytes, and the way back.
+// Ported from Blender 5.3.1: source/blender/imbuf/intern/colormanagement.cc and
+// source/blender/imbuf/opencolorio/intern/libocio/libocio_display_processor.cc, libocio_config.cc,
+// libocio_display.cc, libocio_cpu_processor.cc, ../view_specific_look.cc.
+
+namespace pixels.colour
+
+@derive(Copy, Eq, Show)
+pub struct WhiteBalance { temperature: f32, tint: f32 }
+
+/// The colour management of a scene. An empty view converts to sRGB without tone mapping.
+pub struct ViewSettings {
+    display: str,
+    view: str,
+    look: str = "",
+    exposure: f32 = 0.0,
+    gamma: f32 = 1.0,
+    white_balance: Option<WhiteBalance> = .None,
+    /// After `Mapping.update`.
+    curves: Option<pixels.curve.Mapping> = .None,
+}
+
+/// What a converted image is for.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    /// Values of the display as they are, for the colour inspector and for video files.
+    Display,
+    /// An image file: PQ and HLG displays put white at 203 nits instead of 100.
+    ImageFile,
+    /// A window whose pixels are sRGB, on which another display is imitated. `hdr` for a window that
+    /// shows light above white, outside macOS and Windows.
+    Window { hdr: bool },
+}
+
+/// Curves and a conversion, ready to run.
+pub struct DisplayProcessor {
+    processor: Processor,
+    curves: Option<pixels.curve.Mapping>,
+    /// The display's colour space holds data, not colours.
+    is_data: bool,
+}
+
+const PQ_IMAGE: str = "blender:pq_rec2020_display_203nits"
+const HLG_IMAGE: str = "blender:hlg_rec2020_display_203nits"
+
+/// Reads a configuration as Blender loads it: with two more colour spaces for HDR image files.
+pub fn Config.load(text: [u8]) -> Config fails { Error } {
+    let c = Config.parse(text)?
+    c.add_hdr_image_spaces()?
+    c
+}
+
+/// PQ and HLG with white at 203 nits, hidden from lists: initialize_hdr_color_spaces.
+pub fn Config.add_hdr_image_spaces(mut c: Config) fails { Error } {
+    for pair in [("pq_rec2020_display", PQ_IMAGE), ("hlg_rec2020_display", HLG_IMAGE)] {
+        let .Some(i) = index_of(c.spaces, pair.0) else { continue }
+        let s = c.spaces[i].clone()
+        if s.interop_id != pair.0 || !s.display_referred { continue }
+        let children: Vec<Transform> = [plain(.Matrix(Matrix.scale(203.0 / 100.0)), false)]
+        if s.from_reference is .Some(t) { children.push(t.clone()) }
+        else if s.to_reference is .Some(t) { children.push(Transform.Group { children: [t.clone()], inverse: true }) }
+        else { continue }
+        c.add_space(ColourSpace {
+            name: pair.1.clone(), aliases: [], family: "", equality_group: "", description: "", encoding: "", interop_id: "",
+            icc_profile: "", is_data: false, display_referred: true, to_reference: .None,
+            from_reference: .Some(Transform.Group { children: move children, inverse: false }),
+        })?
+        c.inactive_spaces.push(pair.1.clone())
+    }
+}
+
+/// The colour space an image file gets instead of `name` when that is PQ or HLG.
+pub fn Config.hdr_image_space(c: Config, name: str) -> Option<str> {
+    let .Some(i) = index_of(c.spaces, name) else { return .None }
+    let id: view str = c.spaces[i].interop_id
+    let other = if id == "pq_rec2020_display" { PQ_IMAGE.clone() } else if id == "hlg_rec2020_display" { HLG_IMAGE.clone() } else { return .None }
+    if index_of(c.spaces, other) is .None { return .None }
+    .Some(other)
+}
+
+/// The view a look is made for: the part of its name before " - ", or nothing.
+pub fn look_view(name: str) -> str {
+    let at = name.find(" - ") catch { std.NotFound {} => return "" }
+    name[..at].clone()
+}
+
+/// The looks to offer for a view, without "None" which always comes first. A view with looks of its
+/// own, by its whole name or the part before " - ", hides the others.
+pub fn Config.looks_for_view(c: Config, view: str) -> Vec<str> {
+    let filter = look_filter(c, view)
+    let out: Vec<str> = []
+    for l in c.looks { if look_view(l.name) == filter && l.name != "None" { out.push(l.name.clone()) } }
+    out
+}
+
+priv fn look_filter(c: Config, view: str) -> str {
+    let short = look_view(view)
+    let found = false
+    for l in c.looks {
+        let v = look_view(l.name)
+        if v.is_empty() { continue }
+        if v == view { return v }
+        if v == short { found = true }
+    }
+    if found { short } else { "" }
+}
+
+/// The view of a display that adds no tone mapping.
+pub fn Config.untonemapped_view(c: Config, display: str) -> Option<str> fails { Error } {
+    let names = c.view_names(display)?
+    for n in names { if n == "Un-tone-mapped" || n == "Standard" { return .Some(n.clone()) } }
+    for n in names { if n == c.default_view_transform { return .Some(n.clone()) } }
+    .None
+}
+
+/// A look, if there is one, then the view and the display.
+pub fn Config.display_transform(c: Config, display: str, view: str, look: str, from: str) -> Transform fails { Error } {
+    let children: Vec<Transform> = []
+    let src = from.clone()
+    let has_look = !look.is_empty() && look != "None"
+    if has_look {
+        let end = looks_result(c, parse_looks(look))?
+        if end is .Some(i) {
+            // A view without colour is not converted on the way in, so the look must not be either.
+            let is_data = c.space(c.view_named(display, view)?.colour_space)?.is_data
+            let dst = if is_data { src.clone() } else { c.spaces[i].name.clone() }
+            children.push(Transform.Look { src, dst: dst.clone(), looks: look.clone(), skip_conversion: false, inverse: false })
+            src = dst
+        } else {
+            has_look = false
+        }
+    }
+    children.push(Transform.DisplayView { src, display: display.clone(), view: view.clone(), looks_bypass: has_look, data_bypass: true, inverse: false })
+    Transform.Group { children: move children, inverse: false }
+}
+
+priv fn matrix_transform(m: Float3x3) -> Transform {
+    let out = Matrix.identity()
+    for y in 0u64..3 { for x in 0u64..3 { out.m[y * 4 + x] = m.c[x][y].to_f64() } }
+    plain(.Matrix(out), false)
+}
+
+priv fn space_transform(src: str, dst: str) -> Transform {
+    Transform.ColourSpace { src: src.clone(), dst: dst.clone(), data_bypass: true, inverse: false }
+}
+
+/// Every step of the conversion but the curves: create_ocio_display_processor. A look that is not for
+/// this view is left out.
+pub fn Config.view_transform(c: Config, s: ViewSettings, target: Target, from: str) -> Transform fails { Error } {
+    let children: Vec<Transform> = []
+    let src = from.clone()
+    let scale: f32 = if s.exposure == 0.0 { 1.0 } else { powf(2.0, s.exposure) }
+    if scale != 1.0 || s.white_balance.is_some() {
+        children.push(space_transform(src, "scene_linear"))
+        src = "scene_linear"
+        let m = Float3x3.identity()
+        for i in 0u64..3 { m.c[i][i] = scale }
+        if s.white_balance is .Some(w) { m = m.mul(c.white_balance(w.temperature, w.tint)?) }
+        children.push(matrix_transform(m))
+    }
+    if s.view.is_empty() {
+        children.push(space_transform(src, "scene_linear"))
+        children.push(matrix_transform(c.working_space()?.scene_to_rec709))
+        let hdr = target is .Window { hdr: true } && shows_hdr(c, s.display, c.untonemapped_view(s.display)? ?? "")?
+        children.push(window_curve(hdr))
+        return Transform.Group { children: move children, inverse: false }
+    }
+    let use_look = !s.look.is_empty() && s.look != "None" && has_look(c, s.look) && look_view(s.look) == look_filter(c, s.view)
+    children.push(c.display_transform(s.display, s.view, if use_look { s.look.clone() } else { "" }, src)?)
+    let exponent: f32 = if s.gamma == 1.0 { 1.0 } else { 1.0 / std.f32.max(std.f32.EPSILON, s.gamma) }
+    if exponent != 1.0 {
+        let g = Gamma.power(exponent.to_f64(), .Clamp, false)
+        g.validate()?
+        children.push(plain(.Gamma(g), false))
+    }
+    match target {
+        .Display => {},
+        .ImageFile => {
+            let screen = c.space(c.view_named(s.display, s.view)?.colour_space)?
+            if screen.display_referred && c.hdr_image_space(screen.name) is .Some(other) { children.push(space_transform(screen.name, other)) }
+        }
+        .Window { hdr } => imitate_display(c, mut children, s.display, s.view, hdr)?,
+    }
+    Transform.Group { children: move children, inverse: false }
+}
+
+priv fn has_look(c: Config, name: str) -> bool {
+    for l in c.looks { if l.name == name { return true } }
+    false
+}
+
+pub fn Config.display_processor(c: Config, s: ViewSettings, target: Target, from: str) -> DisplayProcessor fails { Error } {
+    let t = c.view_transform(s, target, from)?
+    let is_data = if s.view.is_empty() { false } else { c.space(c.view_named(s.display, s.view)?.colour_space)?.is_data }
+    let curves: Option<pixels.curve.Mapping> = if s.curves is .Some(m) { .Some(m.premultiplied()) } else { .None }
+    DisplayProcessor { processor: Processor.new(c.ops(t)?)?, curves, is_data }
+}
+
+/// From the display back to `to`. The curves have no way back: as in Blender they are left out.
+pub fn Config.inverse_display_processor(c: Config, s: ViewSettings, to: str) -> Processor fails { Error } {
+    let t = c.view_transform(s, .Display, to)?
+    Processor.new(c.ops(Transform.Group { children: [move t], inverse: true })?)?
+}
+
+/// Converts an image in place. With `Premultiplied`, the colours of four channels are divided by
+/// alpha for the conversion and multiplied again after it.
+pub fn DisplayProcessor.apply(p: DisplayProcessor, mut b: pixels.Buffer, alpha: Alpha) needs { std.tasks.Tasks } fails { Error } {
+    if b.channels != 3 && b.channels != 4 { fail .BadParameter("an image of ${b.channels} channels") }
+    if p.curves is .Some(m) { apply_curves(m, mut b) }
+    apply_straight(p.processor, mut b, alpha)?
+}
+
+priv fn apply_curves(m: pixels.curve.Mapping, mut b: pixels.Buffer) needs { std.tasks.Tasks } {
+    if b.data.is_empty() { return }
+    let n = b.channels
+    std.tasks.par_for_chunks_mut(mut b.data.slice_mut(0, b.data.len()), b.w * n * 16) { _, mut part =>
+        for i in 0..part.len() / n {
+            let v = m.evaluate_premultiplied(std.simd.f32x4.from_array([part[i * n], part[i * n + 1], part[i * n + 2], 1.0]))
+            for c in 0u64..3 { part[i * n + c] = std.simd.f32x4.to_array(v)[c] }
+        }
+    }
+}
+
+/// Runs a processor on straight colours: LibOCIOCPUProcessor::apply_predivide for premultiplied ones.
+pub fn apply_straight(p: Processor, mut b: pixels.Buffer, alpha: Alpha) needs { std.tasks.Tasks } fails { Error } {
+    let divide = alpha == .Premultiplied && b.channels == 4 && !b.data.is_empty()
+    if divide { std.tasks.par_for_chunks_mut(mut b.data.slice_mut(0, b.data.len()), b.w * 64) { _, mut part => unpremultiply(mut part) } }
+    p.apply_buffer(mut b)?
+    if divide { std.tasks.par_for_chunks_mut(mut b.data.slice_mut(0, b.data.len()), b.w * 64) { _, mut part => multiply_back(mut part) } }
+}
+
+/// `unpremultiply` undone: colours without any alpha stay as they are.
+priv fn multiply_back(mut px: [f32]) {
+    for i in 0..px.len() / 4 {
+        let a = px[i * 4 + 3]
+        if a == 0.0 || a == 1.0 { continue }
+        for c in 0u64..3 { px[i * 4 + c] = px[i * 4 + c] * a }
+    }
+}
+
+/// The bytes of a scene-linear image on a display, as Blender saves a render: colours premultiplied
+/// in, straight out, four bytes a pixel, rows as in the image.
+pub fn DisplayProcessor.to_bytes(p: DisplayProcessor, image: pixels.Buffer, dither: f32, alpha: Alpha) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Error } {
+    let b = image.clone()
+    p.apply(mut b, alpha)?
+    bytes_from_float(b, dither, alpha)?
+}
+
+/// The same for an image of bytes with straight alpha in the colour space `from`.
+pub fn Config.bytes_to_display(c: Config, p: DisplayProcessor, w: u64, h: u64, bytes: [u8], from: str, dither: f32) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Error } {
+    let b = float_from_bytes(w, h, bytes)?
+    if !p.is_data && !c.space(from)?.is_data { c.processor(from, "scene_linear")?.apply_buffer(mut b)? }
+    p.apply(mut b, .Straight)?
+    bytes_from_float(b, dither, .Straight)?
+}
+
+/// True when bytes in `space` are already what the view shows, so that Blender does not touch them.
+pub fn Config.already_shown(c: Config, s: ViewSettings, space: str) -> bool fails { Error } {
+    if s.curves.is_some() || s.white_balance.is_some() || s.exposure != 0.0 || s.gamma != 1.0 { return false }
+    if !s.look.is_empty() && s.look != "None" && has_look(c, s.look) { return false }
+    if s.view.is_empty() { return false }
+    if space_index(c, c.view_named(s.display, s.view)?.colour_space)? != space_index(c, space)? { return false }
+    c.untonemapped_view(s.display)? is .Some(v) && v == s.view
+}
+
+/// Converts an image from one colour space to another: IMB_colormanagement_transform_float.
+pub fn Config.convert(c: Config, mut b: pixels.Buffer, from: str, to: str, alpha: Alpha) needs { std.tasks.Tasks } fails { Error } {
+    if from.is_empty() || from == to { return }
+    let p = c.processor(from, to)?
+    if p.is_noop() { return }
+    apply_straight(p, mut b, alpha)?
+}
+
+/// The same for bytes with straight alpha: IMB_colormanagement_transform_byte, which converts one
+/// pixel at a time.
+pub fn Config.convert_bytes(c: Config, mut bytes: [u8], from: str, to: str) fails { Error } {
+    if bytes.len() % 4 != 0 { fail .BadSize { want: bytes.len() / 4 * 4 + 4, got: bytes.len() } }
+    if from.is_empty() || from == to { return }
+    let p = c.processor(from, to)?
+    if p.is_noop() { return }
+    let v: Vec<f32> = Vec.with_capacity(bytes.len())
+    for x in bytes { v.push(x.to_f32() * (1.0 / 255.0)) }
+    p.apply(mut v.slice_mut(0, v.len()), 4, true)?
+    for i in 0..v.len() { bytes[i] = to_byte(v[i]) }
+}
+
+/// Bytes with straight alpha as a scene-linear image with premultiplied alpha: IMB_float_from_byte.
+pub fn Config.linear_from_bytes(c: Config, w: u64, h: u64, bytes: [u8], from: str) -> pixels.Buffer needs { std.tasks.Tasks } fails { Error } {
+    let b = float_from_bytes(w, h, bytes)?
+    c.processor(from, "scene_linear")?.apply_buffer(mut b)?
+    premultiply(mut b.data.slice_mut(0, b.data.len()))
+    b
+}
+
+/// A scene-linear image with premultiplied alpha as bytes with straight alpha in the colour space
+/// `to`: IMB_byte_from_float.
+pub fn Config.bytes_from_linear(c: Config, image: pixels.Buffer, to: str, dither: f32) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let b = image.clone()
+    if b.channels == 4 { unpremultiply(mut b.data.slice_mut(0, b.data.len())) }
+    if b.channels >= 3 { c.processor("scene_linear", to)?.apply_buffer(mut b)? }
+    bytes_from_float(b, dither, .Straight)?
+}
+
+@derive(Copy, Eq)
+enum Curve { Srgb, ExtendedSrgb, Pq, Hlg, Gamma18, Gamma22, Gamma24, Gamma26, Unknown }
+
+/// The primaries and the transfer function that an interop ID tells: LibOCIODisplay.
+priv fn known_display(interop_id: str) -> (Option<pixels.aces.Primaries>, Curve) {
+    let colon = interop_id.find(":") catch { std.NotFound {} => interop_id.len() }
+    let id = if colon < interop_id.len() { interop_id[colon + 1..].clone() } else { interop_id.clone() }
+    let gamut: Option<pixels.aces.Primaries> = if id.ends_with("_rec709_display") || id.ends_with("_rec709_scene") { .Some(pixels.aces.REC709) }
+        else if id.ends_with("_p3d65_display") || id.ends_with("_p3d65_scene") { .Some(pixels.aces.P3_D65) }
+        else if id.ends_with("_rec2020_display") || id.ends_with("_rec2020_scene") { .Some(pixels.aces.REC2020) }
+        else { .None }
+    let curve = if id.starts_with("srgb_") { Curve.Srgb } else if id.starts_with("srgbe_") { Curve.ExtendedSrgb }
+        else if id.starts_with("pq_") { Curve.Pq } else if id.starts_with("hlg_") { Curve.Hlg }
+        else if id.starts_with("g18_") { Curve.Gamma18 } else if id.starts_with("g22_") { Curve.Gamma22 }
+        else if id.starts_with("g24_") { Curve.Gamma24 } else if id.starts_with("g26_") { Curve.Gamma26 } else { Curve.Unknown }
+    (gamut, curve)
+}
+
+priv fn is_hdr(encoding: str) -> bool { encoding == "hdr-video" || encoding == "edr-video" }
+
+/// True when a display shows light above white in this view.
+priv fn shows_hdr(c: Config, display: str, view: str) -> bool fails { Error } {
+    if view.is_empty() { return false }
+    is_hdr(c.space(c.view_named(display, view)?.colour_space)?.encoding)
+}
+
+/// From linear Rec.709 to the pixels of a window: sRGB, or a gamma of 2.2 for light above white.
+priv fn window_curve(hdr: bool) -> Transform {
+    plain(.Gamma(if hdr { Gamma.power(2.2, .Mirror, true) } else { Gamma.with_toe(2.4, 0.055, .Mirror, true) }), false)
+}
+
+/// Clamps to 0 and, if there is a limit, to it.
+priv fn clamp_to(high: Option<f64>) -> Transform fails { Error } { plain(.Range(Range.new(.Some(0.0), high, .Some(0.0), high)?), false) }
+
+/// Shows on an sRGB window what the chosen display would show: display_as_extended_srgb.
+priv fn imitate_display(c: Config, mut out: Vec<Transform>, display: str, view: str, hdr: bool) fails { Error } {
+    let screen = c.space(c.view_named(display, view)?.colour_space)?
+    let (gamut, curve) = known_display(screen.interop_id)
+    let bright = hdr && is_hdr(screen.encoding)
+    let is_rec709 = gamut is .Some(g) && g == pixels.aces.REC709
+    let same_curve = if bright { curve == .Gamma22 } else { curve == .Srgb || curve == .ExtendedSrgb }
+    if same_curve && is_rec709 {
+        out.push(clamp_to(if curve == .ExtendedSrgb { .None } else { .Some(1.0) })?)
+        return
+    }
+    if !c.has_role("cie_xyz_d65_interchange") { return }
+    if !screen.display_referred {
+        let any_hdr = false
+        for v in c.view_names(display)? { if shows_hdr(c, display, v)? { any_hdr = true } }
+        if !any_hdr { out.push(clamp_to(.Some(1.0))?) }
+        return
+    }
+    let xyz = c.space("cie_xyz_d65_interchange")?.name.clone()
+    if curve == .Unknown || gamut is .None {
+        if curve != .Unknown { out.push(clamp_to(if curve == .ExtendedSrgb { .None } else { .Some(1.0) })?) }
+        out.push(space_transform(screen.name, xyz))
+        out.push(plain(.Matrix(from_xyz(pixels.aces.REC709, false)), false))
+        out.push(window_curve(bright))
+        return
+    }
+    let .Some(g) = gamut else { return }
+    out.push(space_transform(screen.name, xyz))
+    let to_gamut = from_xyz(g, false)
+    out.push(plain(.Matrix(to_gamut), false))
+    out.push(clamp_to(match curve {
+        .Pq => .Some(100.0),
+        .Hlg => .Some(10.0),
+        .ExtendedSrgb | .Unknown => .None,
+        .Srgb | .Gamma18 | .Gamma22 | .Gamma24 | .Gamma26 => .Some(1.0),
+    })?)
+    if !is_rec709 {
+        let m = Matrix { m: mul4(from_xyz(pixels.aces.REC709, false).m, to_gamut.inverse()?.m), o: [0.0; 4] }
+        out.push(plain(.Matrix(m), false))
+    }
+    out.push(window_curve(bright))
+}
