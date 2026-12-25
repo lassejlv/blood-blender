@@ -3,6 +3,7 @@
 
     python3 pkg/geonodes_mesh/parity.py     from the root of the repository
 """
+import random
 from cases import *
 
 C = Checks('pkg/geonodes_mesh')
@@ -210,9 +211,16 @@ check('set mesh normal', shade, [sharp(g, Edge_Sharpness=a, Face_Sharpness=b, Re
 SUZUV = 'fixture:suzanne_uv'
 unfold = G + 'UVUnwrap'
 seams = lambda p: some(12, p)
+def uneven(seed):
+    """A cube with moved corners. With this many seams the angles of a perfect cube have no one best answer: moving its corners by
+    1e-7 changes all of Blender's own UVs. With these seeds they hold still when the corners move by 1e-5."""
+    m, r = json.load(open('tools/parity/fixtures/cube_uv.json')), random.Random(100 + seed)
+    m['positions'] = [round(x + r.uniform(-.25, .25), 4) for x in m['positions']]
+    return C.shape('uneven_%d' % seed, m)
 def uv_table(n, g, i, out, menus, count=80):
     return table(n, g, 'CORNER', [(out, 'FLOAT_VECTOR')], i, count=count, menus=menus)
-check('uv unwrap', unfold, [uv_table(unfold, g, {'Method': m, 'Seam': s, **i}, 'UV', ('Method',)) for m in ('Angle Based', 'Conformal', 'Minimum Stretch') for g, s, i in ((CUBE, seams(.5), {}), ('fixture:cylinder', seams(.6), {'Margin': .02}), ('fixture:grid', False, {'Fill Holes': False}))] + [uv_table(unfold, SUZ, {'Method': 'Conformal', 'Seam': seams(.9), 'Selection': False}, 'UV', ('Method',))], (1e-5, 1e-5))
+UNEVEN = [uneven(k) for k in (1, 5, 6)]
+check('uv unwrap', unfold, [uv_table(unfold, g, {'Method': m, 'Seam': s, **i}, 'UV', ('Method',)) for m in ('Angle Based', 'Conformal', 'Minimum Stretch') for g, s, i in (*((g, seams(.5), {}) for g in (UNEVEN if m == 'Angle Based' else (CUBE,))), ('fixture:cylinder', seams(.6), {'Margin': .02}), ('fixture:grid', False, {'Fill Holes': False}))] + [uv_table(unfold, SUZ, {'Method': 'Conformal', 'Seam': seams(.9), 'Selection': False}, 'UV', ('Method',))], (1e-5, 1e-5))
 tight = G + 'UVPackIslands'
 check('uv pack islands', tight, [uv_table(tight, g, {'UV': attribute('UVMap', 'FLOAT_VECTOR'), 'Method': m, **i}, 'UV', ('Method',)) for m in ('Bounding Box', 'Convex Hull', 'Exact Shape') for g, i in ((SUZUV, {}), (CUBE, {'Rotate': False, 'Margin': .05}), (SUZUV, {'Selection': some(5), 'Bottom Left': [1, 2], 'Top Right': [3, 3]}))], (1e-5, 1e-5))
 lean = G + 'UVTangent'
