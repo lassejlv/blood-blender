@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 FRESH = True
 SETUP = """
-import bpy, bmesh
+import bpy, bmesh, math
 from mathutils import Matrix, Vector
 T = bmesh.types
 def grid(n=3, m=2):
@@ -28,6 +28,31 @@ b = grid(); c = cube()
 uv = b.loops.layers.uv.new("UV"); w = b.verts.layers.float.new("w")
 b.verts.ensure_lookup_table(); b.edges.ensure_lookup_table(); b.faces.ensure_lookup_table()
 v = b.verts[5]; e = b.edges[4]; f = b.faces[1]; l = f.loops[2]
+def noise(i, k): x = math.sin(i * 12.9898 + k * 78.233) * 43758.5453; return x - math.floor(x)
+def uvs(modes, seed, much=0.4):
+    """A grid with two islands of UVs, a hidden face and some of it selected."""
+    b = grid(4, 3); u = b.loops.layers.uv.new("UV"); look(b)
+    for f in b.faces:
+        for l in f.loops: l[u].uv = (l.vert.co.x + (3 if f.index % 4 > 1 else 0), l.vert.co.y)
+    b.select_mode = modes; b.faces[6].hide_set(seed % 2 == 0)
+    s = b.verts if "VERT" in modes else b.edges if "EDGE" in modes else b.faces
+    for x in s:
+        if not x.hide and noise(x.index, seed) < much: x.select_set(True)
+    b.select_flush_mode(); b.uv_select_sync_valid = True
+    return b
+def look(b):
+    for s in (b.verts, b.edges, b.faces): s.index_update(); s.ensure_lookup_table()
+def some(s, seed, much=0.3): return [x for i, x in enumerate(s) if noise(i, seed + 50) < much]
+def corners(b): return [l for f in b.faces for l in f.loops]
+def bits(s): return "".join("01"[bool(x)] for x in s)
+def flags(b): return bits(l.uv_select_vert for l in corners(b)), bits(l.uv_select_edge for l in corners(b)), bits(f.uv_select for f in b.faces), bits(v.select for v in b.verts), bits(e.select for e in b.edges), bits(f.select for f in b.faces)
+def mess(b, seed):
+    for i, l in enumerate(corners(b)): l.uv_select_vert = noise(i, seed + 1) < .6; l.uv_select_edge = noise(i, seed + 2) < .5
+    for i, f in enumerate(b.faces): f.uv_select = noise(i, seed + 3) < .4
+    return b
+def every(do, much=0.4): return [(sorted(m), seed, do(uvs(m, seed, much), seed)) for m in ({'VERT'}, {'EDGE'}, {'FACE'}, {'VERT', 'EDGE'}, {'EDGE', 'FACE'}) for seed in range(6)]
+def then(b, x): return flags(b)
+HOW = ('SHARED_LOCATION', 'DISABLED', 'SHARED_VERTEX')
 """
 NAMES = 'sorted(n for n in dir(T.%s) if n[0] != "_")'
 CASES = {
@@ -58,6 +83,26 @@ b.select_mode = 'VERT'
 f.select = True; b.select_flush_mode(); ids(x for x in b.verts if x.select), ids(x for x in b.edges if x.select)
 [setattr(x, "select", True) for x in b.verts]; b.select_flush(True); all(x.select for x in b.faces), all(x.select for x in b.edges)
 T.BMesh()
+every(lambda b, i: [then(b, b.uv_select_sync_from_mesh(sticky_select_mode=h)) for h in HOW])
+every(lambda b, i: [then(b, (mess(b, i), b.uv_select_flush_mode(flush_down=d))) for d in (False, True)])
+every(lambda b, i: [then(b, (mess(b, i), b.uv_select_flush(d))) for d in (False, True)])
+every(lambda b, i: then(b, (mess(b, i), b.uv_select_flush_shared(False))))
+every(lambda b, i: then(b, (mess(b, i), b.uv_select_flush_mode(flush_down=True), b.uv_select_sync_to_mesh())))
+every(lambda b, i: [then(b, (b.uv_select_sync_from_mesh(), b.uv_select_foreach_set(d, loop_verts=some(corners(b), i), loop_edges=some(corners(b), i + 9), faces=some(b.faces, i)))) for d in (True, False)], .6)
+every(lambda b, i: [then(b, (b.uv_select_sync_from_mesh(), b.uv_select_foreach_set(d, loop_edges=some(corners(b), i + 9)))) for d in (True, False)], .6)
+every(lambda b, i: [then(b, (b.uv_select_sync_from_mesh(), b.uv_select_foreach_set_from_mesh(d, verts=some(b.verts, i) if 'VERT' in b.select_mode else (), edges=some(b.edges, i + 9) if 'FACE' not in b.select_mode else (), faces=some(b.faces, i)))) for d in (True, False)], .6)
+every(lambda b, i: [then(b, (b.uv_select_sync_from_mesh(), b.uv_select_foreach_set_from_mesh(d, faces=some(b.faces, i), sticky_select_mode='DISABLED'))) for d in (True, False)], .6)
+b.uv_select_flush(True)
+b.uv_select_flush(3)
+b.uv_select_flush_shared(True)
+b.uv_select_flush_mode(flush_down=3)
+b.uv_select_sync_to_mesh()
+c.uv_select_sync_from_mesh()
+b.uv_select_sync_from_mesh(sticky_select_mode='X')
+b.uv_select_foreach_set(True, faces=b.faces)
+c.uv_select_sync_valid = True; c.uv_select_foreach_set(True, faces=c.faces)
+b.uv_select_sync_valid = True; b.uv_select_foreach_set(True, faces=[v])
+b.uv_select_sync_valid = True; b.uv_select_foreach_set(True, faces=list(c.faces))
 bmesh.new(use_operators=3)
 """,
     "BMVert": NAMES % "BMVert" + """
@@ -137,6 +182,9 @@ l[uv].uv = (0.5, 0.25); l[uv].uv, l.link_loop_next[uv].uv
 l[uv].uv.x = 3; l[uv].uv
 l.tag = True; l.tag, l.is_valid
 l.uv_select_vert = True; l.uv_select_vert, l.uv_select_edge
+l.uv_select_edge_set(True); flags(b)
+l.uv_select_vert_set(True); flags(b)
+f.uv_select_set(True); flags(b)
 l.co
 b.faces.remove(f); l.is_valid
 b.faces.remove(f); l.vert

@@ -81,5 +81,11 @@ U.loop_separate(v)
 b.uv_select_sync_valid = True; U.uv_select_check(b)
 b.uv_select_sync_valid = True; l.uv_select_vert = True; U.uv_select_check(b)
 b.uv_select_sync_valid = True; U.uv_select_check(b, flush=True, contiguous=True)
+every(lambda b, i: (mess(b, i), [U.uv_select_check(b, sync=x, flush=y, contiguous=z) for x in (False, True) for y in (False, True) for z in (False, True)])[1])
+every(lambda b, i: (b.uv_select_sync_from_mesh(), [U.uv_select_check(b, sync=x, flush=y, contiguous=z) for x in (False, True) for y in (False, True) for z in (False, True)])[1])
+U.uv_select_check(3)
+U.uv_select_check(b)
+U.uv_select_check(b, sync=7)
+U.uv_select_check(c, sync=False, contiguous=True)
 """,
 }

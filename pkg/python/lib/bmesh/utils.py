@@ -4,6 +4,7 @@
 from _blood import call as _call
 from mathutils._base import parse as _parse
 
+from . import types as _types
 from .types import BMEdge as _BMEdge, BMFace as _BMFace, BMLoop as _BMLoop, BMVert as _BMVert, elements as _elements, refs as _refs, same_mesh as _same_mesh
 
 
@@ -122,4 +123,15 @@ def loop_separate(loop, /):
 
 
 def uv_select_check(bm, /, *, sync=True, flush=False, contiguous=False):
-    raise NotImplementedError("bmesh.utils.uv_select_check() is not in this port of Blender yet")
+    """Verify that UV selection is valid. Returns None, or a dictionary with what is wrong."""
+    if not isinstance(bm, _types.BMesh):
+        raise TypeError("uv_select_check() argument 1 must be BMesh, not %s" % type(bm).__name__)
+    sync, flush, contiguous = _types.flag01(sync), _types.flag01(flush), _types.flag01(contiguous)
+    bm._check()
+    if sync:
+        bm._uv_ready("uv_select_check(...)")
+    uv = bm.loops.layers.uv
+    if contiguous and not uv.keys():
+        raise ValueError("contiguous=True for a mesh without UV coordinates")
+    found = _call("bm.uv", bm._id, "check", uv.keys().index(uv.active.name) if contiguous else -1, sync, flush, contiguous)
+    return found if any(found.values()) else None

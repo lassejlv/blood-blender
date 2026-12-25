@@ -56,6 +56,23 @@ def boolean(v, what):
     return bool(n)
 
 
+def flag01(v):
+    """PyC_ParseBool"""
+    if not hasattr(v, "__index__") or v.__index__() not in (0, 1):
+        raise ValueError("expected a bool or int (0/1), got %s" % type(v).__name__)
+    return bool(v.__index__())
+
+
+def sticky(v):
+    """PyC_ParseStringEnum"""
+    known = ("SHARED_LOCATION", "DISABLED", "SHARED_VERTEX")
+    if not isinstance(v, str):
+        raise ValueError("expected a string, got %s" % type(v).__name__)
+    if v not in known:
+        raise ValueError("expected a string in %s, got '%s'" % (known, v))
+    return v
+
+
 class _Held:
     """Something of a mesh: it is gone when the mesh or the element is."""
     __slots__ = ("_bm", "_n", "__weakref__")
@@ -287,8 +304,6 @@ class BMFace(_Selectable):
 
     def uv_select_set(self, select):
         call("bm.do", self._bm._id, "uv_face", self._n, boolean(select, ""))
-        for l in self.loops:
-            l.uv_select_vert = l.uv_select_edge = select
 
     def copy_from_face_interp(self, face, vert=True):
         """Interpolate the customdata from another face onto this one."""
@@ -1275,6 +1290,66 @@ class BMesh:
     def select_flush(self, select):
         """Flush selection from vertices, independent of the current selection mode."""
         call("bm.mesh", self._id, "select_flush", boolean(select, ""))
+
+    def _uv(self, what, *args):
+        uv = self.loops.layers.uv
+        call("bm.uv", self._id, what, uv.keys().index(uv.active.name) if uv.keys() else -1, *args)
+
+    def _uv_ready(self, prefix, shared=False):
+        if not self.uv_select_sync_valid:
+            raise ValueError("%s: bm.uv_select_sync_valid: must be true" % prefix)
+        if shared and not self.loops.layers.uv.keys():
+            raise ValueError("%s: failed, no UV layer found" % prefix)
+
+    def uv_select_flush_mode(self, *, flush_down=False):
+        """Flush selection based on the current mode current BMesh.select_mode."""
+        self._check()
+        self._uv("flush_mode", flag01(flush_down))
+
+    def uv_select_flush(self, select, /):
+        """Flush selection from UV vertices to edges & faces."""
+        self._check()
+        select = boolean(select, "")
+        self._uv_ready("uv_select_flush(...)")
+        self._uv("flush", select)
+
+    def uv_select_flush_shared(self, select, /):
+        """Flush selection from UV vertices to contiguous UV's independent of the current selection mode."""
+        self._check()
+        select = boolean(select, "")
+        self._uv_ready("uv_select_flush_shared(...)")
+        self._uv("flush_shared", select)
+
+    def uv_select_sync_from_mesh(self, *, sticky_select_mode="SHARED_LOCATION"):
+        """Sync selection from mesh to UVs."""
+        self._check()
+        how = sticky(sticky_select_mode)
+        if how == "SHARED_LOCATION" and not self.loops.layers.uv.keys():
+            raise ValueError("sticky_select_mode='SHARED_LOCATION' requires UV's")
+        self._uv("from_mesh", how)
+
+    def uv_select_sync_to_mesh(self, /):
+        """Sync selection from UVs to the mesh."""
+        self._check()
+        self._uv_ready("uv_select_sync_to_mesh(...)")
+        self._uv("to_mesh")
+
+    def _uv_set(self, name, select, how, kinds, given):
+        self._check()
+        prefix, select, how = name + "(...)", flag01(select), sticky(how)
+        self._uv_ready(prefix, how == "SHARED_LOCATION")
+        lists = [[] if x is None else elements(self, x, cls, 0, 2 ** 63 - 1, prefix) for cls, x in zip(kinds, given)]
+        uv = self.loops.layers.uv
+        at = uv.keys().index(uv.active.name) if how == "SHARED_LOCATION" else -1
+        call("bm.uv", self._id, "set" if kinds[0] is BMLoop else "set_from_mesh", at, select, *lists)
+
+    def uv_select_foreach_set(self, select, /, *, loop_verts=None, loop_edges=None, faces=None, sticky_select_mode="SHARED_LOCATION"):
+        """Set the UV selection state for loop-vertices, loop-edges & faces."""
+        self._uv_set("uv_select_foreach_set", select, sticky_select_mode, (BMLoop, BMLoop, BMFace), (loop_verts, loop_edges, faces))
+
+    def uv_select_foreach_set_from_mesh(self, select, /, *, verts=None, edges=None, faces=None, sticky_select_mode="SHARED_LOCATION"):
+        """Select or de-select mesh elements, updating the UV selection."""
+        self._uv_set("uv_select_foreach_set_from_mesh", select, sticky_select_mode, (BMVert, BMEdge, BMFace), (verts, edges, faces))
 
     def normal_update(self):
         """Update normals of mesh faces and verts."""
