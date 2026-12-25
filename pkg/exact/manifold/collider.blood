@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A tree of boxes over the triangles of a solid, built from Morton codes.
+//! Ported from the Manifold library v3.5.2, `src/collider.h` (Copyright 2021 The Manifold Authors,
+//! Apache License 2.0, see the notice in `base.blood`).
+namespace exact.manifold
+
+/// Marks what was removed, and sorts it to the end: a real code has 30 bits.
+pub const NO_CODE: u32 = 0xffff_ffff
+
+/// An inner node with the boxes of its two children, so that a step down reads one place. A child is a
+/// leaf when it is even (`2 * leaf`) and an inner node when it is odd (`2 * inner + 1`).
+@derive(Copy)
+priv struct Node { box1: Bounds, box2: Bounds, child1: i32, child2: i32 }
+
+pub struct Collider { nodes: Vec<Node> = [], leaves: u64 = 0 }
+
+priv const INITIAL_LENGTH: i64 = 128
+priv const LENGTH_MULTIPLE: i64 = 4
+
+@overflow(wrap)
+priv fn spread_bits3(x: u32) -> u32 {
+    let v = 0xFF00_00FF & (x * 0x0001_0001)
+    v = 0x0F00_F00F & (v * 0x0000_0101)
+    v = 0xC30C_30C3 & (v * 0x0000_0011)
+    0x4924_9249 & (v * 0x0000_0005)
+}
+
+@inline
+priv fn grid(x: f64, lo: f64, hi: f64) -> u32 {
+    spread_bits3(fmin(1023.0, fmax(0.0, 1024.0 * ((x - lo) / (hi - lo)))).to_u32())
+}
+
+/// The place of `p` on a curve that fills the box.
+pub fn morton_code(p: exact.V3, b: Bounds) -> u32 {
+    if is_nan3(p) { return NO_CODE }
+    grid(p.x, b.min.x, b.max.x) * 4 + grid(p.y, b.min.y, b.max.y) * 2 + grid(p.z, b.min.z, b.max.z)
+}
+
+/// How many leading bits the codes of two leaves share; the index breaks ties.
+@inline
+priv fn prefix_length(codes: [u32], i: i64, j: i64) -> i64 {
+    if j < 0 || j >= codes.len().to_i64() { return -1 }
+    let a = codes[i.to_u64()]
+    let b = codes[j.to_u64()]
+    if a == b { return 32 + (i.to_u32() ^ j.to_u32()).leading_zeros().to_i64() }
+    (a ^ b).leading_zeros().to_i64()
+}
+
+priv fn range_end(codes: [u32], i: i64) -> i64 {
+    let ahead = prefix_length(codes, i, i + 1)
+    let behind = prefix_length(codes, i, i - 1)
+    let dir: i64 = if ahead > behind { 1 } else if ahead < behind { -1 } else { 0 }
+    if dir == 0 { return i }
+    let common = prefix_length(codes, i, i - dir)
+    let max_length = INITIAL_LENGTH
+    while prefix_length(codes, i, i + dir * max_length) > common { max_length *= LENGTH_MULTIPLE }
+    let length: i64 = 0
+    let step = max_length / 2
+    while step > 0 {
+        if prefix_length(codes, i, i + dir * (length + step)) > common { length += step }
+        step /= 2
+    }
+    i + dir * length
+}
+
+priv fn find_split(codes: [u32], first: i64, last: i64) -> i64 {
+    let common = prefix_length(codes, first, last)
+    let split = first
+    let step = last - first
+    while true {
+        step = (step + 1) >> 1
+        let next_split = split + step
+        if next_split < last && prefix_length(codes, first, next_split) > common { split = next_split }
+        if step <= 1 { break }
+    }
+    split
+}
+
+priv fn make_node(codes: [u32], inner: i64) -> Node {
+    let a = inner
+    let b = range_end(codes, a)
+    let first = std.num.min(a, b)
+    let last = std.num.max(a, b)
+    let split = find_split(codes, first, last)
+    let child1 = if split == first { 2 * split } else { 2 * split + 1 }
+    let child2 = if split + 1 == last { 2 * (split + 1) } else { 2 * (split + 1) + 1 }
+    Node { box1: Bounds.empty(), box2: Bounds.empty(), child1: child1.to_i32(), child2: child2.to_i32() }
+}
+
+/// `boxes` and `codes` belong to the leaves, in the order of the codes.
+pub fn Collider.build(boxes: [Bounds], codes: [u32]) -> Collider needs { std.tasks.Tasks } {
+    let n = boxes.len()
+    if n < 2 { return Collider { leaves: n } }
+    let nodes: Vec<Node> = Vec.filled(n - 1, Node { box1: Bounds.empty(), box2: Bounds.empty(), child1: 0, child2: 0 })
+    let size = chunk(n - 1, 10000)
+    std.tasks.par_for_chunks_mut(mut nodes.view_of_mut(), size) { c, mut part =>
+        for i in 0..part.len() { part[i] = make_node(codes, (c * size + i).to_i64()) }
+    }
+    let c = Collider { nodes: move nodes, leaves: n }
+    c.update_boxes(boxes)
+    c
+}
+
+/// A part of the tree: the inner node at the top, and the leaves below it. Its inner nodes have the
+/// numbers from `first` to `last`.
+@derive(Copy)
+priv struct Subtree { root: u64, first: u64, last: u64 }
+
+/// `UpdateBoxes`. The subtrees below the top are filled side by side, then the top.
+pub fn Collider.update_boxes(mut c: Collider, boxes: [Bounds]) needs { std.tasks.Tasks } {
+    let n = c.nodes.len()
+    if n == 0 || boxes.len() != n + 1 { return }
+    let width = std.tasks.Tasks.width()
+    if n < 10000 || width == 1 {
+        let _ = c.fill_boxes(boxes, 0, 0, n)
+        return
+    }
+    let limit = n / (width * 4)
+    let top: Vec<u64> = []
+    let below: Vec<Subtree> = []
+    let todo: Vec<Subtree> = [Subtree { root: 0, first: 0, last: n }]
+    while todo.try_pop() is .Some(t) {
+        if t.last - t.first <= limit { below.push(t); continue }
+        top.push(t.root)
+        let node = c.nodes[t.root]
+        let split = (node.child1 / 2).to_u64()
+        if node.child1 % 2 == 1 { todo.push(Subtree { root: split, first: t.first, last: split }) }
+        if node.child2 % 2 == 1 { todo.push(Subtree { root: split + 1, first: split + 1, last: t.last }) }
+    }
+    let done = std.tasks.par_map_dynamic(below, 1) { t => filled(c, boxes, t) }
+    for i in 0..below.len() {
+        let at = below[i].first
+        for node in done[i] { c.nodes[at] = node; at += 1 }
+    }
+    for i in 0..top.len() {
+        let at = top[top.len() - 1 - i]
+        c.nodes[at].box1 = c.child_box(boxes, c.nodes[at].child1)
+        c.nodes[at].box2 = c.child_box(boxes, c.nodes[at].child2)
+    }
+}
+
+priv fn filled(c: Collider, boxes: [Bounds], t: Subtree) -> Vec<Node> {
+    let part = Collider { nodes: c.nodes.view_of()[t.first..std.num.min(t.last + 1, c.nodes.len())].to_vec() }
+    let _ = part.fill_boxes(boxes, t.root - t.first, t.first, part.nodes.len())
+    std.mem.take(mut part.nodes)
+}
+
+@inline
+priv fn Collider.child_box(c: Collider, boxes: [Bounds], child: i32) -> Bounds {
+    let i = (child / 2).to_u64()
+    if child % 2 == 0 { return boxes[i] }
+    c.nodes[i].box1.join(c.nodes[i].box2)
+}
+
+/// Fills the boxes below inner node `root`. `nodes[0]` is inner node `base` of the whole tree.
+priv fn Collider.fill_boxes(mut c: Collider, boxes: [Bounds], root: u64, base: u64, count: u64) -> bool {
+    // An inner node goes on the stack twice: the second time its children are ready.
+    let stack: Vec<i64> = [root.to_i64()]
+    while stack.try_pop() is .Some(top) {
+        if top >= 0 {
+            let at = top.to_u64()
+            let node = c.nodes[at]
+            stack.push(-top - 1)
+            if node.child1 % 2 == 1 { stack.push((node.child1 / 2).to_i64() - base.to_i64()) }
+            if node.child2 % 2 == 1 { stack.push((node.child2 / 2).to_i64() - base.to_i64()) }
+        } else {
+            let at = (-top - 1).to_u64()
+            c.nodes[at].box1 = c.box_below(boxes, c.nodes[at].child1, base)
+            c.nodes[at].box2 = c.box_below(boxes, c.nodes[at].child2, base)
+        }
+    }
+    count > 0
+}
+
+@inline
+priv fn Collider.box_below(c: Collider, boxes: [Bounds], child: i32, base: u64) -> Bounds {
+    let i = (child / 2).to_u64()
+    if child % 2 == 0 { return boxes[i] }
+    c.nodes[i - base].box1.join(c.nodes[i - base].box2)
+}
+
+pub fn Collider.bounds(c: Collider) -> Bounds {
+    if c.nodes.is_empty() { Bounds.empty() } else { c.nodes[0].box1.join(c.nodes[0].box2) }
+}
+
+/// Adds the leaves whose box meets `q` to `out`.
+pub fn Collider.box_hits(c: Collider, q: Bounds, mut out: Vec<i32>) {
+    if c.nodes.is_empty() || q.min.x == std.f64.INFINITY { return }
+    let stack: [i32; 64] = [0; 64]
+    let top: u64 = 0
+    let at: u64 = 0
+    while true {
+        let node: view Node = c.nodes[at]
+        let hit1 = node.box1.overlaps(q)
+        let hit2 = node.box2.overlaps(q)
+        if hit1 && node.child1 % 2 == 0 { out.push(node.child1 / 2); hit1 = false }
+        if hit2 && node.child2 % 2 == 0 { out.push(node.child2 / 2); hit2 = false }
+        if hit1 {
+            if hit2 { stack[top] = node.child2 / 2; top += 1 }
+            at = (node.child1 / 2).to_u64()
+        } else if hit2 {
+            at = (node.child2 / 2).to_u64()
+        } else {
+            if top == 0 { break }
+            top -= 1
+            at = stack[top].to_u64()
+        }
+    }
+}
+
+/// Adds the leaves whose box has `p` above or below it to `out`.
+pub fn Collider.point_hits(c: Collider, p: exact.V3, mut out: Vec<i32>) {
+    if c.nodes.is_empty() { return }
+    let stack: [i32; 64] = [0; 64]
+    let top: u64 = 0
+    let at: u64 = 0
+    while true {
+        let node: view Node = c.nodes[at]
+        let hit1 = node.box1.covers(p)
+        let hit2 = node.box2.covers(p)
+        if hit1 && node.child1 % 2 == 0 { out.push(node.child1 / 2); hit1 = false }
+        if hit2 && node.child2 % 2 == 0 { out.push(node.child2 / 2); hit2 = false }
+        if hit1 {
+            if hit2 { stack[top] = node.child2 / 2; top += 1 }
+            at = (node.child1 / 2).to_u64()
+        } else if hit2 {
+            at = (node.child2 / 2).to_u64()
+        } else {
+            if top == 0 { break }
+            top -= 1
+            at = stack[top].to_u64()
+        }
+    }
+}
+
+pub fn Collider.is_axis_aligned(m: Affine) -> bool {
+    zeros(m.x.x, m.y.x, m.z.x) == 2 && zeros(m.x.y, m.y.y, m.z.y) == 2 && zeros(m.x.z, m.y.z, m.z.z) == 2
+}
+priv fn zeros(a: f64, b: f64, c: f64) -> u32 {
+    let n: u32 = 0
+    if a == 0.0 { n += 1 }
+    if b == 0.0 { n += 1 }
+    if c == 0.0 { n += 1 }
+    n
+}
