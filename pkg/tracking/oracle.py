@@ -21,9 +21,16 @@ import bpy
 
 import items
 
-spec = importlib.util.spec_from_file_location("compositor_oracle", os.path.join(os.path.dirname(__file__), "..", "compositor", "oracle.py"))
-shared = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(shared)
+
+def beside(name, *path):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), *path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+shared = beside("compositor_oracle", "..", "compositor", "oracle.py")
+own = beside("tracking_own", "./own.py")
 
 HANDLES = ("FREE", "AUTO", "VECTOR", "ALIGNED", "ALIGNED_DOUBLESIDE")
 LATER = ("select_left_handle", "select_control_point", "select_right_handle")
@@ -250,9 +257,30 @@ def make_clip(spec):
             setattr(t, k, v)
     for k, v in spec.get("object", {}).items():
         setattr(ob, k, v)
+    if "annotation" in spec:
+        clip.annotation = drawing(spec["annotation"])
+    for k, v in spec.get("dopesheet", {}).items():
+        setattr(clip.tracking.dopesheet, k, v)
     for k, v in spec.get("settings", {}).items():
         setattr(clip.tracking.settings, k, v)
     return clip
+
+
+def drawing(spec):
+    """An annotation: "layers" of frames of strokes of points, and which is "active"."""
+    made = bpy.data.annotations.new("Drawing")
+    for frames in spec["layers"]:
+        layer = made.layers.new("Layer", set_active=False)
+        for i, strokes in enumerate(frames):
+            frame = layer.frames.new(i + 1)
+            for points in strokes:
+                stroke = frame.strokes.new()
+                stroke.points.add(len(points))
+                for p, at in zip(stroke.points, points):
+                    p.co = (*at, 0)
+    if spec["active"] >= 0:
+        made.layers.active_index = spec["active"]
+    return made
 
 
 def plane_words(plane):
@@ -365,7 +393,8 @@ def dump_space(w, clip):
     out["view"] = items.values([space.zoom_percentage / 100, *offsets(space), *space.cursor_location], w)
     out["frames"] = items.values([scene.frame_start, scene.frame_end, scene.frame_current], w)
     out["knots"] = items.values([f[0] >> 2 & 3 for o in clip.tracking.objects for t in o.tracks for f in knots(t)], w)
-    if space.view == "GRAPH":
+    out["listed"] = items.values([ctypes.c_int.from_address(t.as_pointer() + 152).value >> 10 & 1 for o in clip.tracking.objects for t in o.tracks], w)
+    if space.view != "CLIP":
         out["chart"] = items.values(list((ctypes.c_float * 4).from_address(bpy.context.region.view2d.as_pointer() + 16)), w)
     return {"space " + k: v for k, v in out.items()}
 
@@ -480,6 +509,15 @@ def dump_files(top, w):
 
 
 def tracks(case, w):
+    drawn = case.get("space", {}).get("view") == "DOPESHEET"
+    if "disk" in case or drawn:
+        # The job that builds proxies never ends without a window, and keeps later ones from starting. The dopesheet
+        # is only made when it is drawn.
+        return own.run(case, w, drawn)
+    return tracks_on(case, w)
+
+
+def tracks_here(case, w):
     if "disk" not in case:
         return tracks_on(case, w)
     # With files of its own, and "disk" are some more of them.
@@ -496,6 +534,17 @@ def tracks(case, w):
         out["out"].update(dump_files(top, w))
         out["changed"] = out["changed"] or files_below(top) != before
         return out
+
+
+def list_tracks(case):
+    """Draws the editor when it shows the dopesheet, which makes its list. Gives the region that operators need."""
+    if bpy.context.space_data.view != "DOPESHEET":
+        return bpy.context.region
+    assert bpy.context.preferences.system.ui_scale == 1
+    bpy.ops.wm.redraw_timer(type="DRAW_WIN", iterations=1)
+    region = next(r for r in bpy.context.area.regions if r.type == "PREVIEW")
+    (ctypes.c_float * 4).from_address(region.view2d.as_pointer() + 16)[:] = case["view"]
+    return region
 
 
 def tracks_on(case, w, top=None):
@@ -547,6 +596,7 @@ def tracks_on(case, w, top=None):
         for k, v in looks.items():
             setattr(space, k, v)
         offsets(space)[:] = (*moved[0], *moved[1])
+        list_tracks(case)
         for name, more in case.get("steps", ()):
             if name == "plane":
                 for k, v in more.items():
@@ -581,10 +631,13 @@ def tracks_on(case, w, top=None):
                 assert "FINISHED" in run(name, more), name
                 if name == "clip.rebuild_proxy":
                     settle(top, clip)
+        region = list_tracks(case)
         look = lambda: {**dump_clip(clip, w), **dump_space(w, clip), **(opened(w) if case["feature"] in ("op.clip.open", "op.clip.reload") else {}), **(plane_image(w, clip) if case["feature"].endswith("_plane_marker") else {}), **(dump_world(w, clip) if "world" in case else {})}
-        before = look(), scene.frame_current
+        with bpy.context.temp_override(region=region):
+            before = look(), scene.frame_current
         try:
-            result = run(case["feature"].split(".", 1)[1], props)
+            with bpy.context.temp_override(region=region):
+                result = run(case["feature"].split(".", 1)[1], props)
         except RuntimeError as e:
             # Python raises what an operator reports as an error.
             if not str(e).startswith("Error: "):
@@ -592,7 +645,8 @@ def tracks_on(case, w, top=None):
             result = {"CANCELLED"}
         if case["feature"] == "op.clip.rebuild_proxy":
             settle(top, clip)
-        out = look()
+        with bpy.context.temp_override(region=region):
+            out = look()
     changed = (out, scene.frame_current) != before
     out["frame"] = items.values([scene.frame_current], w)
     camera, r = scene.camera, scene.render

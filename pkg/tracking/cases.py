@@ -201,7 +201,9 @@ tracks("select_lasso", *[{**m, "view": VIEW, "props": {"path": p, "mode": mode}}
 clicks = [[0.24, 0.22], [0.2, 0.27], [0.8, 0.3], [0.31, 0.68], [0.36, 0.76], [0.2, 0.55], [0.45, 0.45], [0.02, 0.98], [0.73, 0.72], [0.505, 0.52]]
 tracks("select", *[{**m, "props": {"location": q, **how}} for m in ({"clip": PARTS, "active": "A", "frame": 5, "space": SEARCH}, {**PLANE4, "space": {"zoom_percentage": 200}}) for q in clicks for how in ({}, {"extend": True}, {"deselect_all": True})], {"clip": PARTS, "active": "D", "frame": 5, "props": {"location": [0.31, 0.68], "extend": True}})
 FLOOR = {"clip": {"file": SHOT}}
-tracks("detect_features", FLOOR, *[{"clip": picked("A"), "frame": f, "props": p} for f, p in ((1, {"min_distance": 20}), (4, {"min_distance": 0, "threshold": 20, "margin": 3}), (10, {"min_distance": 12, "threshold": 0.0001, "margin": 0}), (3, {"margin": 70}))])
+DRAWN = [[[0.1, 0.1], [0.9, 0.15], [0.6, 0.5], [0.8, 0.9], [0.2, 0.7]]], [[[0.55, 0.05], [0.95, 0.05], [0.95, 0.6]], [[0.0, 0.5], [0.4, 0.5], [0.2, 1.0]]]
+SKETCHED = [{"file": SHOT, "annotation": {"layers": [[DRAWN[0]], [DRAWN[1], DRAWN[0]], [DRAWN[1]]], "active": k}} for k in (0, 1, 2, -1)] + [{"file": SHOT}, {"file": SHOT, "annotation": {"layers": [[]], "active": 0}}]
+tracks("detect_features", FLOOR, *[{"clip": picked("A"), "frame": f, "props": p} for f, p in ((1, {"min_distance": 20}), (4, {"min_distance": 0, "threshold": 20, "margin": 3}), (10, {"min_distance": 12, "threshold": 0.0001, "margin": 0}), (3, {"margin": 70}))], *each("placement", ("INSIDE_GPENCIL", "OUTSIDE_GPENCIL"), *[{"clip": c, "props": {"min_distance": 15, "threshold": 0.01}} for c in SKETCHED]))
 MODELS = ("Perspective", "Affine", "LocRotScale", "LocScale", "LocRot", "Loc")
 
 
@@ -391,6 +393,16 @@ tracks("graph_delete_knot", charted(), charted(active="D"), charted(active="A"))
 tracks("graph_disable_markers", *each("action", ("DISABLE", "ENABLE", "TOGGLE"), charted(), charted(clip=clip(C={"lock": True}))))
 tracks("graph_center_current_frame", charted(frame=7), charted(frame=40))
 tracks("graph_view_all", *[{**m, "range": [3, 40]} for m in SHOWN], charted(clip={"file": SHOT}, active=None, steps=[]))
+# The dopesheet, whose lines are 18 high from 31 below the top.
+LIST = {"view": "DOPESHEET"}
+SHEET = clip(B={"lock": True}, D={"hide": True}, E=WHOLE)
+SHEET["tracks"]["b"] = {"markers": path([2, 3, 4, 8, 9, 10], 0.1, 0.1)}
+listed = lambda **k: {"clip": {**SHEET, "dopesheet": {"sort_method": "NAME", "use_invert_sort": False, **k}}, "view": [0, 20, -100, 0], "space": LIST}
+SORTS = [listed(sort_method=m, use_invert_sort=i) for m in ("NAME", "LONGEST", "TOTAL", "AVERAGE_ERROR", "START", "END") for i in (False, True)]
+line = lambda i: [5, -23 - 2 - 18 * i - 4]
+tracks("dopesheet_select_channel", *[{**m, "props": {"location": line(i)}} for m in SORTS for i in (0, 2, 5)], *[{**listed(**k), "steps": [["clip.dopesheet_select_channel", {"location": line(1)}]], "props": {"location": line(i), "extend": e}} for k in ({}, {"show_only_selected": True}, {"show_hidden": True}) for i in (1, 3) for e in (False, True)],
+       {"clip": {**shot(0.05), "dopesheet": {"use_invert_sort": True}}, "view": [0, 20, -100, 0], "space": LIST, "steps": [["clip.solve_camera", {}]], "props": {"location": line(3)}}, tolerance=(1e-3, 1e-3))
+tracks("dopesheet_view_all", listed(), listed(show_only_selected=True), {**listed(), "clip": {"file": SHOT}}, {**listed(), "clip": {**SHEET, "tracks": {"b": SHEET["tracks"]["b"]}}})
 # How far a solution misses the tracks is as exact as the solution.
 tracks("graph_view_all", solved, {**solved, "clip": bent}, {**solved, "clip": shot(aspect=1.5)}, tolerance=(1e-4, 1e-4))
 checks[-1]["name"] = "graph_view_all solved"
