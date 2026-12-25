@@ -3,6 +3,7 @@
 
 The `live` driver. A case holds, for both sides:
     before   operators that get the scene ready: [["object.mode_set", {"mode": "EDIT"}], ...]
+    area     IMAGE_EDITOR for the image editor in paint mode, on the first image, with 4 pixels to one of the image. Places are [u, v] then
     axis     where the 3D view looks from, FRONT unless set. It is orthographic, with 100 pixels to a unit
     tool     the tool of the toolbar to use
     events   what a person does:
@@ -13,11 +14,13 @@ The `live` driver. A case holds, for both sides:
              ["tool", "builtin.bevel"]        another tool from here on
              ["run", "mesh.split", {}]        an operator, as a menu starts it. Without arguments of its own it gets `props`
              ["select", "Circle"]             an object that is selected too, whatever the mode
+             ["stencil"]                      an image for the Mask brush
              ["drag", "DEFAULT"]              the Drag setting: the tool itself, or FALLBACK for the selection
     view     also compare where the view looks from
     props    {"VIEW_3D": "EDIT_MESH"} says which mode of a tool the case is for, and it has to be in that mode
 The scene is the one Blender starts with: a cube, a light and a camera.
 """
+import ctypes
 import json
 import os
 import subprocess
@@ -80,6 +83,11 @@ def scene(c):
     out["flags"] = {"kind": "values", "size": 1, "values": flags}
     out["matrices"] = {"kind": "transforms", "matrices": matrices}
     if c.mode == "SCULPT":
+        me = c.object.data
+        for a in me.color_attributes:
+            out["colors " + a.name] = {"kind": "values", "size": 4, "values": [x for v in a.data for x in v.color]}
+        if ".sculpt_mask" in me.attributes:
+            out["mask"] = {"kind": "values", "size": 1, "values": [v.value for v in me.attributes[".sculpt_mask"].data]}
         paint = c.tool_settings.sculpt
         brush, all_brushes = paint.brush, paint.unified_paint_settings
         out["brush"] = {"kind": "values", "size": 2, "values": [all_brushes.size if brush.use_unified_size else brush.size,
@@ -88,6 +96,16 @@ def scene(c):
         out.update(painted(c))
     out["cursor"] = {"kind": "values", "size": 3, "values": list(c.scene.cursor.location)}
     return out
+
+
+def flatten(area, region):
+    """Shows the image with 4 pixels to one and its corner on a whole pixel, and answers where that corner is.
+    DNA_space_types.h: xof, yof and zoom of SpaceImage."""
+    flat = area.spaces.active
+    low = [(n - 4 * size) / 2 - 2 for n, size in zip((region.width, region.height), flat.image.size)]
+    (ctypes.c_float * 3).from_address(flat.as_pointer() + 10536)[:] = [*((x - round(x)) / 4 for x in low), 4]
+    area.tag_redraw()
+    return low
 
 
 def painted(c):
@@ -139,17 +157,33 @@ def steps(case):
         r3d.view_location = (0, 0, 0)
     yield
     yield
+    images = case.get("area") == "IMAGE_EDITOR"
+    if images:
+        area.type = "IMAGE_EDITOR"
+        yield
+        yield
+        flat = area.spaces.active
+        flat.image = next(im for im in bpy.data.images if im.type not in ("RENDER_RESULT", "COMPOSITING"))
+        flat.ui_mode = "PAINT"
+        region = next(r for r in area.regions if r.type == "WINDOW")
+        here["region"] = region
+        low = flatten(area, region)
+        yield
+        yield
 
     def place(co):
+        if images:
+            return Vector(round(x) + 4 * size * u for x, size, u in zip(low, flat.image.size, co))
         r3d.update()
         return location_3d_to_region_2d(region, r3d, Vector(co))
 
-    # As many pixels to a unit as the other side has, with the middle of the world on a whole pixel.
-    right = r3d.view_rotation @ Vector((1, 0, 0))
-    up = r3d.view_rotation @ Vector((0, 1, 0))
-    r3d.view_distance *= (place(right) - place((0, 0, 0))).length / PIXELS
-    middle = place((0, 0, 0))
-    r3d.view_location += right * ((middle.x - round(middle.x)) / PIXELS) + up * ((middle.y - round(middle.y)) / PIXELS)
+    if not images:
+        # As many pixels to a unit as the other side has, with the middle of the world on a whole pixel.
+        right = r3d.view_rotation @ Vector((1, 0, 0))
+        up = r3d.view_rotation @ Vector((0, 1, 0))
+        r3d.view_distance *= (place(right) - place((0, 0, 0))).length / PIXELS
+        middle = place((0, 0, 0))
+        r3d.view_location += right * ((middle.x - round(middle.x)) / PIXELS) + up * ((middle.y - round(middle.y)) / PIXELS)
     start = r3d.view_distance
     yield
     watch = r3d if case.get("view") else None
@@ -163,6 +197,8 @@ def steps(case):
         return out
 
     mode = (case.get("props") or {}).get("VIEW_3D")
+    if images and flat.ui_mode != case["props"]["IMAGE_EDITOR"]:
+        raise RuntimeError("the image editor is in %s" % flat.ui_mode)
     if mode and c.mode != mode:
         raise RuntimeError("the case says %s and the view is in %s" % (mode, c.mode))
     before = look()
@@ -186,13 +222,18 @@ def steps(case):
             window.event_simulate(type=button + "MOUSE", value="PRESS" if what == "down" else "RELEASE", x=x, y=y, **held)
         elif what == "tool":
             with c.temp_override(**here):
-                bpy.ops.wm.tool_set_by_id(name=rest[0], space_type="VIEW_3D")
+                bpy.ops.wm.tool_set_by_id(name=rest[0], space_type="IMAGE_EDITOR" if images else "VIEW_3D")
         elif what == "select":
             c.view_layer.objects[rest[0]].select_set(True)
         elif what == "run":
             module, name = rest[0].split(".")
             with c.temp_override(**here):
                 getattr(getattr(bpy.ops, module), name)("INVOKE_DEFAULT", **(rest[1] if len(rest) > 1 else case.get("props") or {}))
+        elif what == "stencil":
+            c.tool_settings.image_paint.stencil_image = bpy.data.images.new("Mask", 64, 64)
+            yield
+            if images:
+                low = flatten(area, region)
         elif what == "drag":
             c.tool_settings.workspace_tool_type = rest[0]
         elif what == "wheel":
