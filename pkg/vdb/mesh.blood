@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+// Ports openvdb/tools/MeshToVolume.h, OpenVDB 13.0.0 (Apache-2.0, Contributors to the OpenVDB
+// Project). The steps and their order are the same; what runs on many threads there runs on one here,
+// and no step depends on which.
+namespace vdb
+
+/// The neighbours of a voxel: 6 over faces, 12 over edges, 8 over corners. `util::COORD_OFFSETS`.
+pub const NEIGHBOURS: [Coord; 26] = [
+    Coord { x: 1, y: 0, z: 0 }, Coord { x: -1, y: 0, z: 0 }, Coord { x: 0, y: 1, z: 0 }, Coord { x: 0, y: -1, z: 0 }, Coord { x: 0, y: 0, z: 1 }, Coord { x: 0, y: 0, z: -1 },
+    Coord { x: 1, y: 0, z: -1 }, Coord { x: -1, y: 0, z: -1 }, Coord { x: 1, y: 0, z: 1 }, Coord { x: -1, y: 0, z: 1 }, Coord { x: 1, y: 1, z: 0 }, Coord { x: -1, y: 1, z: 0 },
+    Coord { x: 1, y: -1, z: 0 }, Coord { x: -1, y: -1, z: 0 }, Coord { x: 0, y: -1, z: 1 }, Coord { x: 0, y: -1, z: -1 }, Coord { x: 0, y: 1, z: 1 }, Coord { x: 0, y: 1, z: -1 },
+    Coord { x: -1, y: -1, z: -1 }, Coord { x: -1, y: -1, z: 1 }, Coord { x: 1, y: -1, z: 1 }, Coord { x: 1, y: -1, z: -1 }, Coord { x: -1, y: 1, z: -1 }, Coord { x: -1, y: 1, z: 1 }, Coord { x: 1, y: 1, z: 1 }, Coord { x: 1, y: 1, z: -1 },
+]
+
+pub const FLT_MAX: f32 = 3.40282347e+38
+const NO_TRIANGLE: i32 = -1
+
+/// Triangles in the space of the voxels.
+pub struct Surface { points: [math.Vec3], tris: [[u32; 3]] }
+
+@inline(always)
+priv fn Surface.corners(s: Surface, tri: u64) -> (D3, D3, D3) {
+    let t = s.tris[tri]
+    (D3.of(s.points[t[0].to_u64()]), D3.of(s.points[t[1].to_u64()]), D3.of(s.points[t[2].to_u64()]))
+}
+
+@inline(always)
+priv fn Surface.closest(s: Surface, p: D3, tri: i32) -> D3 {
+    let (a, b, c) = s.corners(tri.to_u64())
+    closest_on_triangle(a, c, b, p)
+}
+
+/// The distance to the surface around it, and which triangle is the nearest. Both have the same
+/// blocks; `near_on` differs from the active voxels only while the band grows.
+struct Band { dist: Tree<f32>, tri: Vec<i32>, near_on: Vec<u64>, seen: Vec<u32>, visit: u32 }
+
+priv fn Band.touch(mut b: Band, c: Coord) -> u64 {
+    let f = b.dist.touch(c).to_u64()
+    let n = b.dist.topo.leaf_origin.len()
+    if n * LEAF > b.tri.len() {
+        b.tri.append_move(move Vec.filled(LEAF, NO_TRIANGLE))
+        b.seen.append_move(move Vec.filled(LEAF, 0u32))
+    }
+    f
+}
+
+/// The distances of `meshToVolume`: negative inside, from `-interior` to `exterior` voxels away.
+pub fn mesh_to_sdf(s: Surface, voxel_size: f64, exterior_width: f32, interior_width: f32) -> Tree<f32> {
+    let size = voxel_size.to_f32()
+    if !finite(exterior_width) || interior_width != interior_width || !finite(size) || size == 0.0 { return Tree.new(FLT_MAX) }
+    let exterior = exterior_width * size
+    let interior = if interior_width < FLT_MAX { interior_width * size } else { interior_width }
+    let b = Band { dist: Tree.new(FLT_MAX), tri: [], near_on: [], seen: [], visit: 0 }
+    for i in 0..s.tris.len() {
+        let (p, q, r) = s.corners(i)
+        let cuts = if s.tris.len() < 1000 { subdivisions(p, q, r) } else { 0 }
+        b.add(p, q, r, i.to_i32(), cuts, s.tris.len())
+    }
+    b.dist.mark_outside()
+    b.sign_crossings(s)
+    b.drop_false_crossings()
+    b.dist.prune_inactive(FLT_MAX)
+    if b.dist.topo.active_voxels() == 0 { return Tree.new(exterior) }
+    // From squares to distances. The sign turns round: until now it said what is outside.
+    for f in b.dist.topo.leaves() {
+        let n = f.to_u64() * LEAF
+        for i in 0..LEAF {
+            if !bit(b.dist.topo.leaf_on, n + i) { continue }
+            let x = b.dist.leaf[n + i]
+            b.dist.leaf[n + i] = (if x < 0.0 { size } else { -size }) * std.f32.sqrt(std.f32.abs(x))
+        }
+    }
+    b.dist.background = exterior
+    b.dist.flood_signs(exterior, -interior)
+    let least = size * 2.0
+    if interior > least || exterior > least { b.grow(s, exterior, interior, size) }
+    b.dist.renormalize(size)
+    if std.f32.min(interior, exterior) < size * 4.0 {
+        b.dist.trim(exterior, interior)
+        b.dist.prune_level_set(exterior, -interior)
+    }
+    std.mem.replace(mut b.dist, Tree.new(0.0))
+}
+
+pub fn finite(x: f32) -> bool { x - x == 0.0 }
+
+priv fn subdivisions(a: D3, b: D3, c: D3) -> i32 {
+    let dx = std.f64.max(a.x, std.f64.max(b.x, c.x)) - std.f64.min(a.x, std.f64.min(b.x, c.x))
+    let dy = std.f64.max(a.y, std.f64.max(b.y, c.y)) - std.f64.min(a.y, std.f64.min(b.y, c.y))
+    let dz = std.f64.max(a.z, std.f64.max(b.z, c.z)) - std.f64.min(a.z, std.f64.min(b.z, c.z))
+    (std.f64.max(dx, std.f64.max(dy, dz)) / 16.0).to_i32()
+}
+
+/// Large triangles of small meshes are cut into four again and again.
+priv fn Band.add(mut b: Band, p: D3, q: D3, r: D3, index: i32, cuts: i32, count: u64) {
+    if cuts <= 0 { b.voxelize(p, q, r, index); return }
+    let work: Vec<(D3, D3, D3, i32, u64)> = [(p, q, r, cuts, count)]
+    let first = true
+    while work.try_pop() is .Some(w) {
+        if !first && (w.3 <= 0 || w.4 >= 1000) { b.voxelize(w.0, w.1, w.2, index); continue }
+        first = false
+        let (pr, qr, pq) = (w.0.plus(w.2).times(0.5), w.1.plus(w.2).times(0.5), w.0.plus(w.1).times(0.5))
+        let (left, n) = (w.3 - 1, w.4 * 4)
+        work.push((w.0, pq, pr, left, n))
+        work.push((pq, qr, pr, left, n))
+        work.push((pq, w.1, qr, left, n))
+        work.push((pr, qr, w.2, left, n))
+    }
+}
+
+/// Goes from voxel to voxel as long as the triangle passes through them, and measures those around.
+priv fn Band.voxelize(mut b: Band, p: D3, q: D3, r: D3, index: i32) {
+    b.visit += 1
+    let stack: Vec<Coord> = []
+    let start = p.floor()
+    let near = Cursor {}
+    let _ = b.measure(mut near, start, p, q, r, index)
+    stack.push(start)
+    while stack.try_pop() is .Some(c) {
+        for i in 0u64..26 {
+            let n = c.plus(NEIGHBOURS[i])
+            let s = b.dist.topo.spot_near(mut near, n)
+            if s.level == 0 && b.seen[s.at] == b.visit { continue }
+            if b.measure(mut near, n, p, q, r, index) { stack.push(n) }
+        }
+    }
+}
+
+/// Whether the triangle passes through the voxel: it is not further away than half a diagonal.
+priv fn Band.measure(mut b: Band, mut near: Cursor, c: Coord, p: D3, q: D3, r: D3, index: i32) -> bool {
+    let center = c.d3()
+    let d = center.minus(closest_on_triangle(p, r, q, center))
+    let dist = d.dot(d).to_f32()
+    if dist != dist { return false }
+    let s = b.dist.topo.spot_near(mut near, c)
+    let at = if s.level == 0 { s.at } else {
+        if !(dist < FLT_MAX) { return false }
+        b.touch(c) * LEAF + leaf_offset(c)
+    }
+    b.seen[at] = b.visit
+    let old = b.dist.leaf[at]
+    if dist < old {
+        b.dist.leaf[at] = dist
+        set_bit(mut b.dist.topo.leaf_on, at, true)
+        b.tri[at] = index
+    } else if dist == old { b.tri[at] = std.num.min(index, b.tri[at]) }
+    !(dist > 0.75)
+}
+
+/// Makes everything outside negative that can be reached from outside, up to the voxels on the
+/// surface: `traceExteriorBoundaries`.
+priv fn Tree.mark_outside(mut t: Tree<f32>) {
+    let leaves = t.topo.leaves()
+    if leaves.is_empty() { return }
+    let rank: Vec<u32> = Vec.filled(t.topo.leaf_origin.len(), NONE)
+    for i in 0..leaves.len() { rank[leaves[i].to_u64()] = i.to_u32() }
+    let box = t.topo.leaf_box()
+    // For each leaf the next one in all six directions, however far away.
+    let next: Vec<[u32; 6]> = Vec.with_capacity(leaves.len())
+    for f in leaves {
+        let to: [u32; 6] = [NONE; 6]
+        for d in 0u64..6 {
+            let step = NEIGHBOURS[d]
+            let c = t.topo.leaf_origin[f.to_u64()].plus(ijk(step.x * 8, step.y * 8, step.z * 8))
+            while box.holds(c) {
+                let g = t.topo.leaf_at(c)
+                if g != NONE { to[d] = rank[g.to_u64()]; break }
+                c = c.plus(ijk(step.x * 8, step.y * 8, step.z * 8))
+            }
+        }
+        next.push(to)
+    }
+    sweep(mut t.leaf, leaves, next, 4, 1, 8, 64)
+    sweep(mut t.leaf, leaves, next, 2, 8, 1, 64)
+    sweep(mut t.leaf, leaves, next, 0, 64, 1, 8)
+
+    let changed: Vec<bool> = Vec.filled(leaves.len(), true)
+    let marks: Vec<bool> = Vec.filled(leaves.len() * LEAF, false)
+    loop {
+        for i in 0..leaves.len() { if changed[i] { let n = leaves[i].to_u64() * LEAF; spread(mut t.leaf[n..n + LEAF]) } }
+        let now: Vec<bool> = Vec.filled(leaves.len(), false)
+        let any = false
+        for i in 0..leaves.len() {
+            let n = leaves[i].to_u64() * LEAF
+            for d in 0u64..6 {
+                let o = next[i][d]
+                if o == NONE || !changed[o.to_u64()] { continue }
+                let m = leaves[o.to_u64()].to_u64() * LEAF
+                let (step, u, v): (u64, u64, u64) = if d < 2 { (64, 8, 1) } else if d < 4 { (8, 64, 1) } else { (1, 64, 8) }
+                // An even direction goes up, so its face is the last slice here and the first there.
+                let (here, there) = if d % 2 == 0 { (step * 7, 0u64) } else { (0u64, step * 7) }
+                for a in 0u64..8 {
+                    for c in 0u64..8 {
+                        let p = a * u + c * v
+                        if t.leaf[n + p + here] > 0.75 && t.leaf[m + p + there] < 0.0 { marks[i * LEAF + p + here] = true; now[i] = true }
+                    }
+                }
+            }
+            if now[i] { any = true }
+        }
+        if !any { break }
+        changed = now
+        for i in 0..leaves.len() {
+            if !changed[i] { continue }
+            let n = leaves[i].to_u64() * LEAF
+            for p in 0..LEAF { if marks[i * LEAF + p] { t.leaf[n + p] = -t.leaf[n + p]; marks[i * LEAF + p] = false } }
+        }
+    }
+}
+
+/// Goes along rows of voxels from both ends until each meets the surface. `up` is the direction in
+/// `next`, `step` from voxel to voxel, `a` and `b` go over the rows of a leaf.
+priv fn sweep(mut v: Vec<f32>, leaves: Vec<u32>, next: Vec<[u32; 6]>, up: u64, step: u64, a: u64, b: u64) {
+    for start in 0..leaves.len() {
+        if next[start][up + 1] != NONE { continue }
+        for i in 0u64..8 {
+            for j in 0u64..8 {
+                let row = i * a + j * b
+                let (at, last) = (start.to_u32(), start.to_u32())
+                while at != NONE && trace_row(mut v, leaves[at.to_u64()].to_u64() * LEAF + row, step, false) { last = at; at = next[at.to_u64()][up] }
+                at = last
+                while at != NONE { last = at; at = next[at.to_u64()][up] }
+                at = last
+                while at != NONE && trace_row(mut v, leaves[at.to_u64()].to_u64() * LEAF + row, step, true) { at = next[at.to_u64()][up + 1] }
+            }
+        }
+    }
+}
+
+priv fn trace_row(mut v: Vec<f32>, from: u64, step: u64, back: bool) -> bool {
+    let outside = true
+    for i in 0u64..8 {
+        let p = from + (if back { 7 - i } else { i }) * step
+        let d = v[p]
+        if d < 0.0 { outside = true } else {
+            if !(d > 0.75) { outside = false }
+            if outside { v[p] = -d }
+        }
+    }
+    outside
+}
+
+/// Spreads the outside from voxel to voxel within one leaf: `scanFill`.
+priv fn spread(mut v: [f32]) {
+    let again = true
+    while again {
+        again = false
+        for p in 0..LEAF {
+            if !(v[p] > 0.75) { continue }
+            let (x, y, z) = (p >> 6u8, (p >> 3u8) & 7, p & 7)
+            if (z != 0 && v[p - 1] < 0.0) || (z != 7 && v[p + 1] < 0.0) || (y != 0 && v[p - 8] < 0.0) || (y != 7 && v[p + 8] < 0.0) || (x != 0 && v[p - 64] < 0.0) || (x != 7 && v[p + 64] < 0.0) {
+                v[p] = -v[p]
+                again = true
+            }
+        }
+    }
+}
+
+/// Decides for the voxels on the surface whether their centre is outside, by looking at the side of
+/// the surface that a neighbour outside sees: `ComputeIntersectingVoxelSign`.
+priv fn Band.sign_crossings(mut b: Band, s: Surface) {
+    let points: Vec<D3> = Vec.filled(LEAF, d3(0.0, 0.0, 0.0))
+    let sides: Vec<D3> = Vec.filled(LEAF, d3(0.0, 0.0, 0.0))
+    for f in b.dist.topo.leaves() {
+        let n = f.to_u64() * LEAF
+        let whole = block(b.dist.topo.leaf_origin[f.to_u64()], LEAF_LOG)
+        let known: Vec<bool> = Vec.filled(LEAF, false)
+        for i in 0..LEAF {
+            if !bit(b.dist.topo.leaf_on, n + i) { continue }
+            let d = b.dist.leaf[n + i]
+            if d < 0.0 || d.to_f64() > 0.75 { continue }
+            let c = whole.lo.plus(leaf_local(i))
+            let around = Box { lo: c.offset(-1), hi: c.offset(1) }.common(whole)
+            if b.sees_outside(s, c, around, n, mut known, mut points, mut sides) || b.sees_outside_far(s, c, around) { b.dist.leaf[n + i] = -d }
+        }
+    }
+}
+
+priv fn Band.sees_outside(b: Band, s: Surface, c: Coord, around: Box, n: u64, mut known: Vec<bool>, mut points: Vec<D3>, mut sides: Vec<D3>) -> bool {
+    for x in around.lo.x..around.hi.x + 1 {
+        for y in around.lo.y..around.hi.y + 1 {
+            for z in around.lo.z..around.hi.z + 1 {
+                let p = leaf_offset(ijk(x, y, z))
+                if b.tri[n + p] == NO_TRIANGLE || !(b.dist.leaf[n + p].to_f64() < -0.75) { continue }
+                if !known[p] {
+                    known[p] = true
+                    let o = ijk(x, y, z).d3()
+                    points[p] = s.closest(o, b.tri[n + p])
+                    sides[p] = o.minus(points[p]).unit()
+                }
+                if sides[p].dot(c.d3().minus(points[p]).unit()) > 0.0 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn Band.sees_outside_far(b: Band, s: Surface, c: Coord, around: Box) -> bool {
+    for i in 0u64..26 {
+        let o = c.plus(NEIGHBOURS[i])
+        if around.holds(o) { continue }
+        let at = b.dist.topo.spot(o)
+        if at.level != 0 || !b.dist.topo.spot_on(at) || !(b.dist.leaf[at.at].to_f64() < -0.75) { continue }
+        let p = s.closest(o.d3(), b.tri[at.at])
+        if o.d3().minus(p).unit().dot(c.d3().minus(p).unit()) > 0.0 { return true }
+    }
+    false
+}
+
+/// Takes back voxels on parts of the surface that lie inside of others.
+priv fn Band.drop_false_crossings(mut b: Band) {
+    let leaves = b.dist.topo.leaves()
+    for f in leaves {
+        for i in 0..LEAF {
+            let at = f.to_u64() * LEAF + i
+            if !bit(b.dist.topo.leaf_on, at) { continue }
+            let d = b.dist.leaf[at]
+            if d < 0.0 || d.to_f64() > 0.75 { continue }
+            if !b.dist.any_neighbour(f, i, true) { b.dist.leaf[at] = 0.75f32 + 1.0e-7f32 }
+        }
+    }
+    let off: Vec<u64> = []
+    for f in leaves {
+        for i in 0..LEAF {
+            let at = f.to_u64() * LEAF + i
+            if !bit(b.dist.topo.leaf_on, at) || !(b.dist.leaf[at].to_f64() > 0.75) { continue }
+            if !b.dist.any_neighbour(f, i, false) { off.push(at) }
+        }
+    }
+    for at in off { set_bit(mut b.dist.topo.leaf_on, at, false) }
+}
+
+/// Whether a neighbour is outside (`negative`), or else not further than 0.75 from the surface.
+/// OpenVDB looks at x + 1 in the place of (x + 1, z - 1) when that is in the same leaf; so does this.
+priv fn Tree.any_neighbour(t: Tree<f32>, leaf: u32, i: u64, negative: bool) -> bool {
+    let l = leaf_local(i)
+    let o = t.topo.leaf_origin[leaf.to_u64()]
+    let near = Cursor {}
+    for k in 0u64..26 {
+        let c = l.plus(NEIGHBOURS[k])
+        let inside = (c.x | c.y | c.z) & ~7 == 0
+        if inside && k == 6 { c.z += 1 }
+        let v = if inside { t.leaf[leaf.to_u64() * LEAF + leaf_offset(c)] } else { t.near(mut near, o.plus(c)) }
+        if negative { if v < 0.0 { return true } } else if !(v > 0.75) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+struct Fragment { tri: i32, x: i32, y: i32, z: i32 }
+
+/// Adds layers of voxels until the band is wide enough: `ConstructVoxelMask` and `ExpandNarrowband`.
+priv fn Band.grow(mut b: Band, s: Surface, exterior: f32, interior: f32, size: f32) {
+    let mask: Tree<bool> = Tree.new(false)
+    for f in b.dist.topo.leaves() {
+        let o = b.dist.topo.leaf_origin[f.to_u64()]
+        let _ = mask.touch(o)
+        let near = Cursor {}
+        for i in 0..LEAF {
+            if !bit(b.dist.topo.leaf_on, f.to_u64() * LEAF + i) { continue }
+            for k in 0u64..6 {
+                let c = o.plus(leaf_local(i)).plus(NEIGHBOURS[k])
+                let at = b.dist.topo.spot_near(mut near, c)
+                if !b.dist.topo.spot_on(at) { mask.set_on(c, true) }
+            }
+        }
+    }
+    b.near_on = b.dist.topo.leaf_on.clone()
+    let least = size * 2.0
+    let rounds = 2.0 * std.f64.ceil(((std.f32.max(interior, exterior) - least) / size).to_f64())
+    let limit: u64 = if rounds < 4294967295.0 { rounds.to_u64() } else { 0xffff_ffff }
+    let count: u64 = 0
+    while mask.topo.leaf_count() > 0 {
+        mask = b.grow_once(s, mask, exterior, interior, size)
+        count += 1
+        if count >= limit { break }
+    }
+}
+
+/// A leaf that a layer needs and that is not there yet.
+struct NewLeaf { origin: Coord, dist: Vec<f32>, tri: Vec<i32>, on: [u64; 8] }
+
+priv fn Band.grow_once(mut b: Band, s: Surface, mask: Tree<bool>, exterior: f32, interior: f32, size: f32) -> Tree<bool> {
+    let wanted: Tree<bool> = Tree.new(false)
+    let fresh: Vec<NewLeaf> = []
+    let changed: Vec<u64> = []
+    let fragments: Vec<Fragment> = []
+    let reach = Reach { exterior, interior, size }
+    for m in mask.topo.leaves() {
+        let o = mask.topo.leaf_origin[m.to_u64()]
+        let whole = block(o, LEAF_LOG)
+        let f = b.dist.topo.leaf_at(o)
+        let bits: [u64; 8] = [0; 8]
+        for w in 0u64..8 { bits[w] = mask.topo.leaf_on[m.to_u64() * 8 + w] & (if f == NONE { 0xffff_ffff_ffff_ffff } else { ~b.dist.topo.leaf_on[f.to_u64() * 8 + w] }) }
+        let around = EMPTY_BOX
+        for i in 0..LEAF { if bit(bits, i) { let c = o.plus(leaf_local(i)); around = around.with(Box { lo: c, hi: c }) } }
+        if around.is_empty() { continue }
+        b.gather(mut fragments, around.grown(1))
+        let own = NewLeaf { origin: o, dist: [], tri: [], on: [0; 8] }
+        if f == NONE {
+            own.dist = Vec.filled(LEAF, b.dist.get(o))
+            own.tri = Vec.filled(LEAF, NO_TRIANGLE)
+        } else {
+            let n = f.to_u64() * LEAF
+            own.dist = b.dist.leaf[n..n + LEAF].to_vec()
+            own.tri = b.tri[n..n + LEAF].to_vec()
+            for w in 0u64..8 { own.on[w] = b.near_on[f.to_u64() * 8 + w] }
+        }
+        // The first layer is what the mask says, the second what is next to it in this leaf.
+        let second: [u64; 8] = [0; 8]
+        let updated = false
+        for i in 0..LEAF {
+            if !bit(bits, i) { continue }
+            let c = o.plus(leaf_local(i))
+            if !own.update(s, fragments, reach, c, 5, mut updated) { continue }
+            for k in 0u64..26 {
+                let n = c.plus(NEIGHBOURS[k])
+                if whole.holds(n) { set_bit(mut second, leaf_offset(n), true) } else if k < 6 { wanted.set_on(n, true) }
+            }
+        }
+        if !updated { continue }
+        let ignored = false
+        for i in 0..LEAF {
+            // A voxel that this loop reaches is not in its way.
+            if !bit(second, i) || bit(own.on, i) { continue }
+            let c = o.plus(leaf_local(i))
+            if own.update(s, fragments, reach, c, 6, mut ignored) { for k in 0u64..6 { wanted.set_on(c.plus(NEIGHBOURS[k]), true) } }
+        }
+        if f == NONE { fresh.push(move own); continue }
+        let n = f.to_u64() * LEAF
+        for i in 0..LEAF { b.dist.leaf[n + i] = own.dist[i]; b.tri[n + i] = own.tri[i] }
+        for w in 0u64..8 { b.near_on[f.to_u64() * 8 + w] = own.on[w] }
+        changed.push(f.to_u64())
+    }
+    for f in changed { for w in 0u64..8 { b.dist.topo.leaf_on[f * 8 + w] |= b.near_on[f * 8 + w] } }
+    for l in fresh {
+        let f = b.touch(l.origin)
+        while b.near_on.len() < b.dist.topo.leaf_on.len() { b.near_on.push(0) }
+        for i in 0..LEAF { b.dist.leaf[f * LEAF + i] = l.dist[i]; b.tri[f * LEAF + i] = l.tri[i] }
+        for w in 0u64..8 { b.dist.topo.leaf_on[f * 8 + w] = l.on[w]; b.near_on[f * 8 + w] = l.on[w] }
+    }
+    wanted
+}
+
+/// The triangles that active voxels in a box know, by number.
+priv fn Band.gather(b: Band, mut out: Vec<Fragment>, box: Box) {
+    out.clear()
+
+    let (lo, hi) = (box.lo.corner(LEAF_LOG), box.hi.corner(LEAF_LOG))
+    let x = lo.x
+    while x <= hi.x {
+        let y = lo.y
+        while y <= hi.y {
+            let z = lo.z
+            while z <= hi.z {
+                let f = b.dist.topo.leaf_at(ijk(x, y, z))
+                if f != NONE { b.gather_leaf(mut out, f, block(ijk(x, y, z), LEAF_LOG).common(box)) }
+                z += 8
+            }
+            y += 8
+        }
+        x += 8
+    }
+    out.sort_by { p, q => p.tri.cmp(q.tri) }
+}
+
+priv fn Band.gather_leaf(b: Band, mut out: Vec<Fragment>, f: u32, box: Box) {
+    for x in box.lo.x..box.hi.x + 1 {
+        for y in box.lo.y..box.hi.y + 1 {
+            for z in box.lo.z..box.hi.z + 1 {
+                let at = f.to_u64() * LEAF + leaf_offset(ijk(x, y, z))
+                if bit(b.dist.topo.leaf_on, at) { out.push(Fragment { tri: b.tri[at], x, y, z }) }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct Reach { exterior: f32, interior: f32, size: f32 }
+
+/// Measures a voxel by the triangles its neighbours know. True when its own neighbours are next.
+priv fn NewLeaf.update(mut l: NewLeaf, s: Surface, fragments: Vec<Fragment>, reach: Reach, c: Coord, limit: i32, mut updated: bool) -> bool {
+    let (best, tri, last) = (1.7976931348623157e308f64, 0i32, NO_TRIANGLE)
+    let p = c.d3()
+    for f in fragments {
+        if last == f.tri { continue }
+        if std.i32.abs(f.x - c.x) + std.i32.abs(f.y - c.y) + std.i32.abs(f.z - c.z) > limit { continue }
+        last = f.tri
+        let d = p.minus(s.closest(p, f.tri))
+        let far = d.dot(d)
+        if far < best { best = far; tri = f.tri }
+    }
+    let far = std.f64.sqrt(best).to_f32() * reach.size
+    let i = leaf_offset(c)
+    let inside = l.dist[i] < 0.0
+    let width = if inside { reach.interior } else { reach.exterior }
+    if !(far < width) { return false }
+    updated = true
+    l.dist[i] = if inside { -far } else { far }
+    l.tri[i] = tri
+    set_bit(mut l.on, i, true)
+    far + reach.size < width
+}
+
+/// Smooths out bumps where the mesh cuts itself: one step towards a slope of one, never upwards.
+priv fn Tree.renormalize(mut t: Tree<f32>, size: f32) {
+    let offset = (0.8 * size.to_f64()).to_f32()
+    let leaves = t.topo.leaves()
+    t.shift(leaves, -offset)
+    let new: Vec<f32> = Vec.filled(t.leaf.len(), 0.0)
+    let inv = 1.0f32 / size
+    for f in leaves {
+        let near = Cursor {}
+        let o = t.topo.leaf_origin[f.to_u64()]
+        for i in 0..LEAF {
+            let at = f.to_u64() * LEAF + i
+            if !bit(t.topo.leaf_on, at) { continue }
+            let phi = t.leaf[at]
+            let c = o.plus(leaf_local(i))
+            let up = [t.near(mut near, c.plus(ijk(1, 0, 0))) - phi, t.near(mut near, c.plus(ijk(0, 1, 0))) - phi, t.near(mut near, c.plus(ijk(0, 0, 1))) - phi]
+            let down = [phi - t.near(mut near, c.plus(ijk(-1, 0, 0))), phi - t.near(mut near, c.plus(ijk(0, -1, 0))), phi - t.near(mut near, c.plus(ijk(0, 0, -1)))]
+            let slope = godunov(phi > 0.0, down, up)
+            let diff = std.f32.sqrt(slope) * inv - 1.0
+            let sign = phi / std.f32.sqrt(phi * phi + slope)
+            new[at] = phi - size * sign * diff
+        }
+    }
+    for f in leaves { for at in f.to_u64() * LEAF..(f.to_u64() + 1) * LEAF { if bit(t.topo.leaf_on, at) && new[at] < t.leaf[at] { t.leaf[at] = new[at] } } }
+    t.shift(leaves, offset - 1.0e-7f32)
+}
+
+/// The squared length of the slope, by the neighbours that are nearer to the surface.
+pub fn godunov(outside: bool, down: [f32; 3], up: [f32; 3]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0u64..3 {
+        let (a, b) = if outside { (cmax(down[i], 0.0), cmin(up[i], 0.0)) } else { (cmin(down[i], 0.0), cmax(up[i], 0.0)) }
+        sum = if i == 0 { cmax(a * a, b * b) } else { sum + cmax(a * a, b * b) }
+    }
+    sum
+}
+/// `std::max` and `std::min`, which keep the first where they cannot tell.
+@inline(always)
+pub fn cmax(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+@inline(always)
+pub fn cmin(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+priv fn Tree.shift(mut t: Tree<f32>, leaves: Vec<u32>, by: f32) {
+    for f in leaves { for at in f.to_u64() * LEAF..(f.to_u64() + 1) * LEAF { if bit(t.topo.leaf_on, at) { t.leaf[at] += by } } }
+}
+
+/// Voxels beyond the band get its limit and are no longer active: `InactivateValues`.
+priv fn Tree.trim(mut t: Tree<f32>, exterior: f32, interior: f32) {
+    for f in t.topo.leaves() {
+        for at in f.to_u64() * LEAF..(f.to_u64() + 1) * LEAF {
+            if !bit(t.topo.leaf_on, at) { continue }
+            let x = t.leaf[at]
+            if x < 0.0 { if !(x > -interior) { t.leaf[at] = -interior; set_bit(mut t.topo.leaf_on, at, false) } }
+            else if !(x < exterior) { t.leaf[at] = exterior; set_bit(mut t.topo.leaf_on, at, false) }
+        }
+    }
+}
+
+/// Turns distances into fog: 0 outside, and inside from 0 at the surface to 1 as far in as the
+/// distances go. `sdfToFogVolume`.
+pub fn sdf_to_fog(t: Tree<f32>) -> Tree<f32> {
+    let least = FLT_MAX
+    for l in t.topo.lowers() { for s in l.to_u64() * LOWER..(l.to_u64() + 1) * LOWER { least = cmin(least, if t.topo.lower_child[s] == NONE { t.lower[s] } else { t.background }) } }
+    let leaves = t.topo.leaves()
+    if least > 0.0 { for f in leaves { for x in t.leaf[f.to_u64() * LEAF..(f.to_u64() + 1) * LEAF] { least = cmin(least, x) } } }
+    let cutoff = if least > -FLT_MAX { least } else { -FLT_MAX }
+    let weight = 1.0f32 / cutoff
+    let out: Tree<f32> = Tree.new(0.0)
+    for f in leaves {
+        let n = f.to_u64() * LEAF
+        let any = false
+        for i in 0..LEAF { if !(t.leaf[n + i] > 0.0) && t.leaf[n + i] * weight > 0.0 { any = true } }
+        if !any { continue }
+        let g = out.touch(t.topo.leaf_origin[f.to_u64()]).to_u64() * LEAF
+        for i in 0..LEAF {
+            let x = if t.leaf[n + i] > 0.0 { 0.0f32 } else { t.leaf[n + i] * weight }
+            out.leaf[g + i] = x
+            set_bit(mut out.topo.leaf_on, g + i, x > 0.0)
+        }
+    }
+    t.fill_inside(mut out, 1.0, 0.0)
+    out
+}
+
+/// Gives tiles of `out` a value where this one is below `iso`; the leaves of this one count as outside.
+priv fn Tree.fill_inside(t: Tree<f32>, mut out: Tree<f32>, x: f32, iso: f32) {
+    for l in out.topo.lowers() {
+        let o = out.topo.lower_origin[l.to_u64()]
+        for i in 0..LOWER {
+            let s = l.to_u64() * LOWER + i
+            if out.topo.lower_child[s] != NONE { continue }
+            let at = t.topo.spot(o.plus(lower_local(i)))
+            if (if at.level == 0 { t.background } else { t.at(at) }) < iso { out.lower[s] = x; set_bit(mut out.topo.lower_on, s, true) }
+        }
+    }
+    for u in out.topo.uppers() {
+        let o = out.topo.upper_origin[u.to_u64()]
+        for i in 0..UPPER {
+            let s = u.to_u64() * UPPER + i
+            if out.topo.upper_child[s] != NONE { continue }
+            let at = t.topo.spot(o.plus(upper_local(i)))
+            if (if at.level == 0 { t.background } else { t.at(at) }) < iso { out.upper[s] = x; set_bit(mut out.topo.upper_on, s, true) }
+        }
+    }
+    for r in 0..t.topo.root.len() {
+        if t.topo.root[r].child == NONE && t.root[r] < iso { out.add_tile(3, t.topo.root[r].origin, x, true) }
+    }
+}

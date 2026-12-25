@@ -44,6 +44,7 @@ fn run(p: Self, mut e: Exec) fails { core.NodeError } {
 | an output that is an attribute | `let name = e.new_attribute()`, store it, `e.set_field("Out", e.attribute_field(name, type))` |
 | an output that only geometry can answer (Edge Angle, Island Index) | `e.field_here(settings, args, type)` in `run`, and `GeoNode.field`, which reads `e.context()` |
 | skip work nobody uses | `e.wants("Rotation")` |
+| a volume grid | `e.grid("Grid")?`, `e.set_grid("Grid", g)`; `e.fields_to_grids(mask, transform, fields, inputs)?` evaluates fields on voxels, and `GeoNode.field` finds them with `e.voxels_here()` |
 | only read some inputs | `lazy: true` in `@geonodes.IsGeoNode(..)`: then `e.input` runs what it needs |
 | tell the user something | `e.warn(.Info, "..")`; a failure shows as an error and gives default outputs |
 
@@ -74,14 +75,13 @@ The driver `node` reads back only the letters from space to `~`. Compare other t
 
 ## Not here yet
 
-Of the 132 features of the unit `geometry-core` these seven do not count:
+Of the 132 features of the unit `geometry-core` these six do not count:
 
 | Node | Why |
 |---|---|
 | Frame, Comment | They do nothing, so a check of them has no effect. The nodes are there. |
 | Integer Vector | Nothing in a geometry tree takes its output. |
 | Viewer | It has no output; what it shows only reaches the editors. Not written. |
-| Field to Grid | `pkg/core` has no volumes with grids. Not written. |
 | Group in shader and texture trees | They run in `pkg/shade` and in the old textures, not here. |
 
 Math, Vector Math, Mix, Map Range, Clamp, Combine XYZ and Separate XYZ are in `pkg/value_nodes`, over the formulas of `pkg/shade`; `core.Columns.tree` says where geometry nodes and materials differ. The checks for them are here.
@@ -101,6 +101,7 @@ Transform Geometry leaves Grease Pencils where they are, because `core.GreasePen
 | `nodes/rotation.blood`, `matrix.blood`, `numbers.blood`, `text.blood` | `nodes/function/nodes/*.cc` |
 | `zones.blood`, `nodes/zones.blood` | `geometry_nodes_{repeat,foreach_geometry_element,closure}_zone.cc`, `extract_elements.cc`, `node_geo_simulation.cc` |
 | `nodes/lists.blood`, `nodes/bundles.blood` | `node_geo_*list*.cc`, `node_geo_*bundle*.cc`, `node_geo_closure.cc`, `geometry_nodes_bundle.cc` |
+| `grids.blood` | `volume_grid.cc`, `volume_grid_fields.cc`, `volume_grid_multi_function_eval.cc` |
 | `join.blood` | `join_geometries.cc` |
 | `elements.blood` | `mesh_copy_selection.cc`, `separate_geometry.cc`, `reorder.cc` |
 | `normals.blood`, `curve_data.blood` | `mesh_normals.cc`, `geometry_component_curves.cc` |

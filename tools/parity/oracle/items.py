@@ -106,23 +106,34 @@ def points(pc, w, only=None):
 
 
 def volume(vol, w):
-    """Every grid as the box of its active voxels: where the box starts, how big it is, the values in it."""
+    """Every grid of a volume: its active voxels and tiles in the order of the tree, as x, y, z and the length of the
+    side, with their values; every value in the box around them, unless that is very large; and the rest that a grid
+    has: background, class, transform and how many leaves there are."""
     import openvdb
     path = os.path.join(w.folder, "%s.vdb" % w.case)
     vol.grids.save(filepath=path)
     out = {}
     for grid in sorted(openvdb.readAll(path)[0], key=lambda g: g.name):
-        low, high = grid.evalActiveVoxelBoundingBox()
-        size = [b - a + 1 for a, b in zip(low, high)] if grid.activeVoxelCount() else [0, 0, 0]
+        name = "grid %s" % grid.name
         wide = 3 if isinstance(grid.background, tuple) else 1
-        a = numpy.zeros(size + ([3] if wide == 3 else []), numpy.float32)
-        if a.size:
+        places, found = [], []
+        for v in grid.citerOnValues():
+            low = v.min
+            places += (*low, v.max[0] - low[0] + 1)
+            found.append(v.value)
+        out[name + " voxels"] = values(places, w, 4, "i32")
+        out[name] = values(numpy.asarray(found, numpy.float32).ravel(), w, wide)
+        out[name + " background"] = values(numpy.asarray(grid.background, numpy.float32).ravel(), w, wide)
+        out[name + " leaves"] = values([grid.leafCount()], w, 1, "i32")
+        out[name + " class"] = text([grid.gridClass])
+        low, high = grid.evalActiveVoxelBoundingBox()
+        size = [b - a + 1 for a, b in zip(low, high)] if found else [0, 0, 0]
+        if 0 < size[0] * size[1] * size[2] <= 2000000:
+            a = numpy.zeros(size + ([3] if wide == 3 else []), numpy.float32)
             grid.copyToArray(a, ijk=low)
-        out["grid %s box" % grid.name] = values([*low, *size], w, 6, "i32")
-        out["grid %s" % grid.name] = values(a, w, wide)
-        out["grid %s transform" % grid.name] = transforms([list(zip(*grid.transform_matrix()))], w) if hasattr(
-            grid, "transform_matrix") else values([x for i in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1))
-                                                   for x in grid.transform.indexToWorld(i)], w, 3)
+            out[name + " box"] = values(a, w, wide)
+        out[name + " transform"] = values([x for i in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1))
+                                           for x in grid.transform.indexToWorld(i)], w, 3)
     os.remove(path)
     return out
 

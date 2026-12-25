@@ -347,10 +347,21 @@ def node(case, w):
     """The driver `node`, with the geometries described above."""
     drivers.fill_inputs = fill_inputs
     bpy.context.scene.frame_set(case.get("frame", 1))
+    plain = items.set_props
+
+    def set_props(owner, props, objects=None):
+        for k, v in (props or {}).items():
+            if owner.bl_rna.properties[k].type == "COLLECTION":
+                add_items(getattr(owner, k), v)
+            else:
+                plain(owner, {k: v}, objects)
+
+    items.set_props = set_props
     try:
         return drivers.node(case, w)
     finally:
         drivers.fill_inputs = fill_plain_inputs
+        items.set_props = plain
 
 
 def modifier(case, w):

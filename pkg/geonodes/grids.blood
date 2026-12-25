@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports source/blender/blenkernel/intern/{volume_grid,volume_grid_fields,volume_grid_multi_function_eval}.cc
+// and nodes/intern/volume_grid_function_eval.cc.
+
+namespace geonodes
+
+/// Voxels or tiles that fields are evaluated on.
+pub struct Voxels {
+    positions: Vec<math.Vec3>,
+    /// The voxel, or the first one of the tile.
+    coords: Vec<vdb.Coord>,
+    /// Voxels along each side, for tiles only.
+    sizes: Vec<i32>,
+    /// What the grids say here that go into the fields, under names no attribute can have.
+    columns: Vec<(str, core.AttrData)> = [],
+}
+
+/// Everything there is to read on voxels: where they are, and the grids.
+fn Voxels.column(v: Voxels, name: str, type: DataType) -> Option<core.Column> {
+    if name == "position" { return convert_column(core.Column { data: .FloatVector(v.positions.clone()) }, type) }
+    for c in v.columns { if c.0 == name { return convert_column(core.Column { data: c.1.clone() }, type) } }
+    .None
+}
+
+/// The kind of grid that holds values of a type: `cpp_type_to_grid_type`.
+pub fn grid_type_of(d: DataType) -> Option<vdb.GridType> {
+    match d { .Float => .Some(.Float), .Int => .Some(.Int), .Boolean => .Some(.Boolean), .FloatVector => .Some(.Vector), _ => .None }
+}
+pub fn type_of_grid(g: vdb.GridType) -> DataType { match g { .Float => .Float, .Int => .Int, .Boolean => .Boolean, .Vector => .FloatVector } }
+
+/// An input that takes a grid. Nothing when something else, or an empty grid, comes in.
+pub fn Exec.grid(mut e: Exec, id: str) -> Option<vdb.Grid> fails { core.NodeError } {
+    match move e.input(id)? { .Grid(g) => { let g = move g; g.try_pop() }, _ => .None }
+}
+pub fn Exec.set_grid(mut e: Exec, id: str, move g: vdb.Grid) { e.set(id, .Grid([g])) }
+
+/// The voxels of `State.voxels` that `GeoNode.field` is asked for, if it is asked for voxels.
+pub fn Exec.voxels_here(e: Exec) -> Option<view Voxels> {
+    let v = e.context().voxels
+    if v == 0xffff_ffff { return .None }
+    .Some(e.s.voxels[v.to_u64()])
+}
+
+/// Voxels handled at once.
+priv const BATCH: u64 = 65536
+
+/// Makes one grid for each field, with the blocks and active voxels of `mask`: `evaluate_fields_to_grid`.
+/// `inputs` are grids the fields read under the name `grid_name(i)`.
+pub fn Exec.fields_to_grids(mut e: Exec, mask: vdb.Tree<bool>, at: vdb.Transform, fields: [Field], inputs: [vdb.Grid]) -> Vec<vdb.Grid> fails { core.NodeError } {
+    let out: Vec<vdb.Grid> = []
+    for f in fields {
+        let .Some(type) = grid_type_of(f.type) else { fail oops("Grid type not supported") }
+        out.push(match type {
+            .Float => vdb.Grid.of_float(at, mask.topo.with_value(0.0f32)),
+            .Int => vdb.Grid.of_int(at, mask.topo.with_value(0i32)),
+            .Boolean => vdb.Grid.of_boolean(at, mask.topo.with_value(false)),
+            .Vector => vdb.Grid.of_vector(at, mask.topo.with_value(math.Vec3.ZERO)),
+        })
+    }
+    let spots: Vec<vdb.Tile> = []
+    let dense: Vec<bool> = []
+    for f in mask.topo.leaves() {
+        // Blender hands leaves with many active voxels to the function as they are, and then an
+        // inactive voxel of an input counts as background.
+        let many = mask.topo.leaf_active(f) > 64
+        let o = mask.topo.leaf_origin[f.to_u64()]
+        for i in 0..vdb.LEAF {
+            let s = f.to_u64() * vdb.LEAF + i
+            if vdb.bit(mask.topo.leaf_on, s) { spots.push(vdb.Tile { origin: o.plus(vdb.leaf_local(i)), spot: vdb.Spot { level: 0, at: s } }); dense.push(many) }
+        }
+        if spots.len() >= BATCH { e.fill_spots(mut out, spots, dense, at, fields, inputs)?; spots.clear(); dense.clear() }
+    }
+    // Tiles at the root stay zero, as in Blender.
+    for t in mask.topo.tiles(true) { if t.spot.level < 3 { spots.push(t); dense.push(false) } }
+    if !spots.is_empty() { e.fill_spots(mut out, spots, dense, at, fields, inputs)? }
+
+    // The background is a tile without end.
+    let v = Voxels { positions: [at.to_world(vdb.d3(-0.5, -0.5, -0.5)).vec3()], coords: [vdb.EMPTY_BOX.hi], sizes: [0] }
+    for i in 0..inputs.len() { v.columns.push((grid_name(i), background_of(inputs[i]))) }
+    let r = e.on_voxels(move v, fields)?
+    for i in 0..out.len() {
+        match out[i].type {
+            .Float => { if r[i].lane<f32>() is .Some(x) { out[i].float.set_background(x.at(0)) } },
+            .Int => { if r[i].lane<i32>() is .Some(x) { out[i].int.set_background(x.at(0)) } },
+            .Boolean => { if r[i].lane<bool>() is .Some(x) { out[i].boolean.set_background(x.at(0)) } },
+            .Vector => { if r[i].lane<math.Vec3>() is .Some(x) { out[i].vector.set_background(x.at(0)) } },
+        }
+    }
+    out
+}
+
+pub fn grid_name(i: u64) -> str { ".grid $i" }
+
+priv fn Exec.on_voxels(mut e: Exec, move v: Voxels, fields: [Field]) -> Vec<core.Column> fails { core.NodeError } {
+    let count = v.coords.len()
+    e.s.voxels.push(move v)
+    let at = Context { count, voxels: e.s.voxels.len().to_u32() - 1 }
+    let r = try e.evaluate(at, fields)
+    let _ = e.s.voxels.try_pop()
+    match move r { .Ok(c) => c, .Err(x) => fail oops(x.why) }
+}
+
+priv fn Exec.fill_spots(mut e: Exec, mut out: Vec<vdb.Grid>, spots: Vec<vdb.Tile>, dense: Vec<bool>, at: vdb.Transform, fields: [Field], inputs: [vdb.Grid]) fails { core.NodeError } {
+    let v = Voxels { positions: Vec.with_capacity(spots.len()), coords: Vec.with_capacity(spots.len()), sizes: Vec.with_capacity(spots.len()) }
+    for s in spots {
+        let size = 1i32 << vdb.level_log(s.spot.level).to_i32()
+        let half = (size - 1).to_f64() * 0.5
+        v.positions.push(at.to_world(s.origin.d3().plus(vdb.d3(half, half, half))).vec3())
+        v.coords.push(s.origin)
+        v.sizes.push(size)
+    }
+    for i in 0..inputs.len() { v.columns.push((grid_name(i), values_at(inputs[i], spots, dense))) }
+    let r = e.on_voxels(move v, fields)?
+    for i in 0..out.len() {
+        match out[i].type {
+            .Float => { if r[i].lane<f32>() is .Some(x) { for k in 0..spots.len() { out[i].float.put(spots[k].spot, x.at(k)) } } },
+            .Int => { if r[i].lane<i32>() is .Some(x) { for k in 0..spots.len() { out[i].int.put(spots[k].spot, x.at(k)) } } },
+            .Boolean => { if r[i].lane<bool>() is .Some(x) { for k in 0..spots.len() { out[i].boolean.put(spots[k].spot, x.at(k)) } } },
+            .Vector => { if r[i].lane<math.Vec3>() is .Some(x) { for k in 0..spots.len() { out[i].vector.put(spots[k].spot, x.at(k)) } } },
+        }
+    }
+}
+
+priv fn background_of(g: vdb.Grid) -> core.AttrData {
+    match g.type { .Float => .Float([g.float.background]), .Int => .Int([g.int.background]), .Boolean => .Boolean([g.boolean.background]), .Vector => .FloatVector([g.vector.background]) }
+}
+
+priv fn values_at(g: vdb.Grid, spots: Vec<vdb.Tile>, dense: Vec<bool>) -> core.AttrData {
+    match g.type {
+        .Float => .Float(take_values(g.float, spots, dense)),
+        .Int => .Int(take_values(g.int, spots, dense)),
+        // Bits have to be unpacked, so nothing is skipped there.
+        .Boolean => .Boolean(take_values(g.boolean, spots, [])),
+        .Vector => .FloatVector(take_values(g.vector, spots, dense)),
+    }
+}
+
+priv fn take_values<T: vdb.Value + std.Copy>(t: vdb.Tree<T>, spots: Vec<vdb.Tile>, dense: Vec<bool>) -> Vec<T> {
+    let near = vdb.Cursor {}
+    let out: Vec<T> = Vec.with_capacity(spots.len())
+    for i in 0..spots.len() {
+        let s = t.topo.spot_near(mut near, spots[i].origin)
+        let hidden = s.level == 0 && dense.len() > 0 && dense[i] && !vdb.bit(t.topo.leaf_on, s.at)
+        out.push(if hidden { vdb.Value.own(t.background) } else { t.at(s) })
+    }
+    out
+}
+
+/// A grid with another kind of value, or nothing when there is no way from one to the other.
+fn Exec.convert_grid(mut e: Exec, move g: Vec<vdb.Grid>, to: DataType) -> Vec<vdb.Grid> fails { core.NodeError } {
+    if g.is_empty() { return [] }
+    let from = type_of_grid(g[0].type)
+    if from == to { return g }
+    if grid_type_of(to) is .None { return [] }
+    let f = e.attribute_field(grid_name(0), from)
+    let .Some(f) = e.convert(f, to) else { return [] }
+    let mask: vdb.Tree<bool> = vdb.Tree.new(false)
+    mask.union_with(g[0].topo())
+    e.fields_to_grids(mask, g[0].transform, [f], g.view_of())?
+}
+
+/// Runs a value node where at least one input is a grid: `execute_multi_function_on_value_variant__volume_grid`.
+fn Exec.compute_grids(mut e: Exec, id: str, settings: core.Bag, move values: Vec<(str, SocketValue)>, outputs: Vec<(str, DataType)>) fails { core.NodeError } {
+    let values = move values
+    let grids: Vec<vdb.Grid> = []
+    let args: Vec<(str, Field)> = []
+    for i in 0..values.len() {
+        let v = std.mem.take(mut values[i].1)
+        let f = match move v {
+            .Grid(g) => {
+                let g = move g
+                let .Some(g) = g.try_pop() else { fail oops("No input grid found that can determine the topology") }
+                let name = grid_name(grids.len())
+                let type = type_of_grid(g.type)
+                grids.push(move g)
+                e.attribute_field(name, type)
+            },
+            other => e.as_field(move other)?,
+        }
+        args.push((values[i].0.clone(), f))
+    }
+    for g in grids { if !g.transform.eq(grids[0].transform) { fail oops("Input grids have incompatible transforms") } }
+    let mask: vdb.Tree<bool> = vdb.Tree.new(false)
+    for g in grids { mask.union_with(g.topo()) }
+    let all = e.compute_field(id, settings, move args, outputs.clone())
+    let fields: Vec<Field> = []
+    let names: Vec<str> = []
+    for i in 0..outputs.len() { if e.wants(outputs[i].0) { fields.push(all[i]); names.push(outputs[i].0.clone()) } }
+    let made = e.fields_to_grids(mask, grids[0].transform, fields.view_of(), grids.view_of())?
+    let made = move made
+    let i = made.len()
+    while made.try_pop() is .Some(g) { i -= 1; e.set_grid(names[i], move g) }
+}
