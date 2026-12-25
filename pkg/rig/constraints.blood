@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender editors/object/object_constraint.cc and scripts/startup/bl_operators/constraint.py.
+namespace rig
+
+priv fn setting(c: core.Constraint, key: str) -> core.Value {
+    for (name, v) in c.settings.values { if name == key { return v.clone() } }
+    .None
+}
+
+priv fn put(mut con: core.Constraint, key: str, value: core.Value) {
+    for field in mut con.settings.values { if field.0 == key { field.1 = value.clone(); return } }
+    con.settings.values.push((key.clone(), value.clone()))
+}
+
+priv fn constraint_owner(d: core.Doc, ob: core.Ptr, bone: bool) -> Option<u64> fails { ops.Error } {
+    if !bone { return .None }
+    let o = d.main.objects.at(ob)
+    if d.main.armatures.get(o.data) is .Some(a) && a.active_bone() is .Some(i) && i < o.pose.bones.len() { return .Some(i) }
+    fail .Failed("An active pose bone is required")
+}
+
+priv fn stack(o: core.Object, index: Option<u64>) -> Vec<core.Constraint> {
+    if index is .Some(i) { o.pose.bones[i].constraints.clone() } else { o.constraints.clone() }
+}
+
+priv fn write_stack(mut d: core.Doc, ob: core.Ptr, index: Option<u64>, move list: Vec<core.Constraint>) {
+    let o = d.main.objects.edit(ob)
+    if index is .Some(i) { o[0].pose.bones[i].constraints = move list } else { o[0].constraints = move list }
+}
+
+priv fn target_entry(target: core.Ptr, name: str) -> core.Value {
+    .Struct([("target", .Ptr(target)), ("subtarget", .Str(name.clone())), ("weight", .Single(1.0))])
+}
+
+priv fn pick_target(mut c: ops.Context, ob: core.Ptr, owner: Option<u64>, kind: str) -> (core.Ptr, str) {
+    let path = kind is "CLAMP_TO" | "FOLLOW_PATH" | "SPLINE_IK"
+    let mesh = kind == "SHRINKWRAP"
+    if !path && !mesh && owner is .Some(index) {
+        let bones = c.doc.main.objects.at(ob).pose.bones
+        for i in 0..bones.len() {
+            if i != index && bones[i].select && !bones[i].hide { return (ob, bones[i].name.clone()) }
+        }
+    }
+    let selected = c.doc.selected()
+    for id in selected {
+        if id == ob { continue }
+        let o = c.doc.main.objects.at(id)
+        if path && o.data.kind != .Curve || mesh && o.data.kind != .Mesh { continue }
+        if o.mode == .Pose && c.doc.main.armatures.get(o.data) is .Some(a) && a.active_bone() is .Some(i) {
+            return (id, a.bones[i].name.clone())
+        }
+        return (id, "")
+    }
+    if path || mesh || kind == "ARMATURE" { return (core.Ptr.NONE, "") }
+    let world = c.graph.matrix_world(ob)
+    let location = world.w_axis.truncate()
+    if owner is .Some(i) && c.graph.pose(ob) is .Some(pose) && pose.index(c.doc.main.objects.at(ob).pose.bones[i].name) is .Some(j) {
+        let p = if kind == "IK" { pose.channels[j].pose_tail } else { pose.channels[j].pose_head }
+        location = world.transform_point3(vec(p))
+    }
+    let id = c.doc.add_object("Empty", core.Object { location })
+    c.doc.select(selected, true)
+    c.doc.set_active(ob)
+    (id, "")
+}
+
+priv fn new_constraint(kind: str, bone: bool, existing: Vec<core.Constraint>) -> core.Constraint fails { ops.Error } {
+    let (base, json) = defaults(kind, bone)
+    if base.is_empty() || !bone && kind is "IK" | "SPLINE_IK" { fail .Failed("Invalid constraint type for owner: $kind") }
+    let name = objects.scene.unique_name([k.name.clone() for k in existing], base, ".")
+    let .Struct(fields) = core.Value.from_json(std.json.Value.parse(json) ?? .Null) else { fail .Failed("Invalid constraint defaults") }
+    for field in mut fields { if field.1 is .None { field.1 = .Ptr(core.Ptr.NONE) } }
+    core.Constraint { name, type: kind.clone(), settings: core.Bag { values: fields } }
+}
+
+priv fn add_constraint(mut c: ops.Context, bone: bool, targets: bool, value: core.Value) fails { ops.Error } {
+    let .Str(kind) = value else { fail .Failed("Choose a constraint type") }
+    c.update()
+    let id = c.doc.active()
+    let owner = constraint_owner(c.doc, id, bone)?
+    let list = stack(c.doc.main.objects.at(id), owner)
+    let con = new_constraint(kind, bone, list)?
+    if targets && !(kind is "LIMIT_LOCATION" | "LIMIT_ROTATION" | "LIMIT_SCALE" | "MAINTAIN_VOLUME") {
+        let (target, name) = pick_target(mut c, id, owner, kind)
+        if kind == "ARMATURE" && !target.is_none() {
+            put(mut con, "targets", .List([target_entry(target, name)]))
+        } else if setting(con, "target") is .Ptr(_) {
+            put(mut con, "target", .Ptr(target))
+            if setting(con, "subtarget") is .Str(_) { put(mut con, "subtarget", .Str(name)) }
+            if c.doc.main.objects.has(target) {
+                if kind == "CHILD_OF" { set_inverse(c, id, bone, mut con, false)? }
+                if kind is "STRETCH_TO" | "LIMIT_DISTANCE" {
+                    let source = c.graph.matrix_world(id)
+                    if owner is .Some(i) && c.graph.pose(id) is .Some(pose) && pose.index(c.doc.main.objects.at(id).pose.bones[i].name) is .Some(j) {
+                        source = source.mul(doc_mat(pose.channels[j].pose_mat))
+                    }
+                    let to = constraint_destination(c, con, target)
+                    let dist = source.w_axis.truncate().distance(to.w_axis.truncate())
+                    put(mut con, if kind == "STRETCH_TO" { "rest_length" } else { "distance" }, .Single(dist))
+                }
+            }
+        }
+    }
+    list.push(move con)
+    write_stack(mut c.doc, id, owner, move list)
+}
+
+priv fn copy_to_selected(mut c: ops.Context, ob: core.Ptr, index: Option<u64>, list: Vec<core.Constraint>, append: bool, clear: bool) {
+    let recipients = if index.is_some() { [ob].to_vec() } else { c.doc.selected() }
+    for id in recipients {
+        let destinations: Vec<Option<u64>> = []
+        if index.is_some() {
+            let pose = c.doc.main.objects.at(id).pose
+            for i in 0..pose.bones.len() { if pose.bones[i].select && !pose.bones[i].hide { destinations.push(.Some(i)) } }
+        } else { destinations.push(.None) }
+        for dest in destinations {
+            if !clear && id == ob && dest == index { continue }
+            let result: Vec<core.Constraint> = if append { stack(c.doc.main.objects.at(id), dest) } else { [] }
+            for source in list {
+                let copy = source.clone()
+                copy.name = objects.scene.unique_name([k.name.clone() for k in result], source.name, ".")
+                result.push(move copy)
+            }
+            write_stack(mut c.doc, id, dest, move result)
+        }
+    }
+}
+
+priv fn stack_edit(mut c: ops.Context, bone: bool, copy: bool) fails { ops.Error } {
+    let ob = c.doc.active()
+    let index = constraint_owner(c.doc, ob, bone)?
+    let list: Vec<core.Constraint> = if copy { stack(c.doc.main.objects.at(ob), index) } else { [] }
+    if copy && list.is_empty() { fail .Failed("No constraints to copy") }
+    copy_to_selected(mut c, ob, index, list, false, !copy)
+}
+
+@derive(Copy, Eq)
+priv enum StackAction {
+    Up, Down, To(i32), Duplicate, Delete, CopySelected, Apply, Disable, ResetDistance, ResetLength, ClearInverse, SetInverse,
+    Animate(i32, i32), Add, Remove(i32), Normalize,
+}
+
+priv fn move_constraint(mut list: Vec<core.Constraint>, from: u64, to: u64) {
+    let at = from
+    while at < to { list.swap(at, at + 1); at += 1 }
+    while at > to { list.swap(at, at - 1); at -= 1 }
+}
+
+priv fn change_targets(mut con: core.Constraint, action: StackAction) fails { ops.Error } {
+    if con.type != "ARMATURE" { fail .Failed("Select an Armature constraint") }
+    let .List(entries) = setting(con, "targets") else { fail .Failed("No armature targets") }
+    if action == .Add { entries.push(target_entry(core.Ptr.NONE, "")) }
+    if action is .Remove(i) {
+        if i < 0 { fail .Failed("Invalid target index") }
+        let _ = entries.remove(i.to_u64()) catch { std.NotFound {} => fail .Failed("Invalid target index") }
+    }
+    if action == .Normalize {
+        let total: f64 = 0.0
+        for entry in entries { if entry.field("weight") is .Some(v) { total += v.as_f64() ?? 0.0 } }
+        if total > 0.0 {
+            for i in 0..entries.len() {
+                let .Struct(fields) = entries[i].clone() else { continue }
+                for item in mut fields { if item.0 == "weight" { item.1 = .Single(((item.1.as_f64() ?? 0.0) / total).to_f32()) } }
+                entries[i] = .Struct(fields)
+            }
+        }
+    }
+    put(mut con, "targets", .List(entries))
+}
+
+priv fn doc_mat(m: [[f32; 4]; 4]) -> math.Mat4 {
+    math.Mat4 { x_axis: column(m[0]), y_axis: column(m[1]), z_axis: column(m[2]), w_axis: column(m[3]) }
+}
+
+priv fn column(v: [f32; 4]) -> math.Vec4 { math.Vec4 { x: v[0], y: v[1], z: v[2], w: v[3] } }
+
+priv fn constraint_destination(c: ops.Context, con: core.Constraint, t: core.Ptr) -> math.Mat4 {
+    let m = c.graph.matrix_world(t)
+    if setting(con, "subtarget") is .Str(name) && c.graph.pose(t) is .Some(pose) && pose.index(name) is .Some(i) {
+        return m.mul(doc_mat(pose.channels[i].pose_mat))
+    }
+    m
+}
+
+priv fn set_inverse(c: ops.Context, id: core.Ptr, bone: bool, mut con: core.Constraint, clear: bool) fails { ops.Error } {
+    let m = math.Mat4.IDENTITY
+    if !clear {
+        if con.type == "OBJECT_SOLVER" {
+            let .Some(inverse) = c.graph.solver_inverse(c.doc, con.settings) else { fail .Failed("Object Solver requires a solved movie clip") }
+            keep_inverse(mut con, inverse)
+            return
+        }
+        let .Ptr(t) = setting(con, "target") else { fail .Failed("Missing Child Of target") }
+        if !c.doc.main.objects.has(t) { fail .Failed("Missing Child Of target") }
+        m = core.invert(constraint_destination(c, con, t))
+        if bone { m = m.mul(c.graph.matrix_world(id)) }
+    }
+    keep_inverse(mut con, m)
+}
+
+priv fn keep_inverse(mut con: core.Constraint, m: math.Mat4) {
+    let values: Vec<core.Value> = []
+    for col in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
+        for n in [col.x, col.y, col.z, col.w] { values.push(.Single(n)) }
+    }
+    put(mut con, "inverse_matrix", .List(values))
+    put(mut con, "set_inverse_pending", .Bool(false))
+}
+
+priv fn apply_constraint(mut c: ops.Context, id: core.Ptr, owner: Option<u64>, con: core.Constraint, keep: bool) fails { ops.Error } {
+    let d = c.doc.clone()
+    if !keep { write_stack(mut d, id, owner, [con.clone()]) }
+    let g = core.Depsgraph.new()
+    g.update(mut d, c.types)
+    if !g.problems(id).is_empty() { fail .Failed(g.problems(id)[0].why.clone()) }
+    let edit = c.doc.main.objects.edit(id)
+    if owner is .Some(i) {
+        let .Some(pose) = g.pose(id) else { fail .Failed("Missing pose") }
+        let .Some(j) = pose.index(edit[0].pose.bones[i].name) else { fail .Failed("Missing bone") }
+        let m = anim.pose_to_bone(pose.bones, pose.channels, j, pose.channels[j].pose_mat)
+        let channel = edit[0].pose.bones[i].channel()
+        anim.set_channel_matrix(mut channel, m, true)
+        store_channel(mut edit[0].pose.bones[i], channel)
+    } else { edit[0].set_matrix_basis(core.invert(g.parent_space(d, id)).mul(g.matrix_world(id)), true) }
+}
+
+priv fn animate_path(mut c: ops.Context, id: core.Ptr, owner: Option<u64>, mut con: core.Constraint, start: i32, length: i32) fails { ops.Error } {
+    if con.type != "FOLLOW_PATH" || length < 1 { fail .Failed("Choose a Follow Path constraint and a positive duration") }
+    let subject = id
+    let prop = "constraints[${std.json.encode(con.name)}].offset_factor"
+    if owner is .Some(i) { prop = "pose.bones[${std.json.encode(c.doc.main.objects.at(id).pose.bones[i].name)}].$prop" }
+    let scale: f32 = 1.0
+    if setting(con, "target") is .Ptr(t) && c.doc.main.objects.has(t) {
+        subject = c.doc.main.objects.at(t).data
+        if !c.doc.main.curves.has(subject) { fail .Failed("Follow Path requires a curve target") }
+        prop = "eval_time"
+        scale = 100.0
+    } else { put(mut con, "use_fixed_location", .Bool(true)) }
+    let ad = c.doc.main.id(subject).animation_data
+    let action = ad.action
+    let slot = ad.action_slot_handle
+    let name = c.doc.main.id(subject).name.clone()
+    if !c.doc.main.actions.has(action) { action = c.doc.main.actions.add("${name}Action", core.Action {}) }
+    if slot == 0 {
+        let a = c.doc.main.actions.edit(action)
+        slot = a[0].data.add_slot(subject.kind.id_code(), name)
+        c.doc.assign_action(subject, action, .Some(slot)) catch { e => fail .Failed("$e") }
+    }
+    let a = c.doc.main.actions.edit(action)
+    let idx = a[0].data.ensure_bag(slot)
+    let i = a[0].data.layers[0].strips[0].bags[idx].ensure_curve(prop, 0, "")
+    let slope = scale / length.to_f32()
+    let generator = anim.Fmodifier { kind: .Polynomial { coefficients: [-start.to_f32() * slope, slope], additive: false } }
+    if !a[0].data.layers[0].strips[0].bags[idx].curves[i].keys.is_empty() ||
+        !a[0].data.layers[0].strips[0].bags[idx].curves[i].modifiers.is_empty() { fail .Failed("Path is already animated") }
+    a[0].data.layers[0].strips[0].bags[idx].curves[i].modifiers.push(generator)
+}
+
+priv fn edit_active(mut c: ops.Context, owner: Owner, name: str, action: StackAction) fails { ops.Error } {
+    edit_constraint(mut c, owner == .Bone || name.is_empty() && c.doc.main.objects.at(c.doc.active()).mode == .Pose, name, action)?
+}
+
+priv fn edit_constraint(mut c: ops.Context, bone: bool, name: str, action: StackAction) fails { ops.Error } {
+    c.update()
+    let id = c.doc.active()
+    let index = constraint_owner(c.doc, id, bone)?
+    let list = stack(c.doc.main.objects.at(id), index)
+    if list.is_empty() { fail .Failed("No constraints on the active owner") }
+    let i = if name.is_empty() { list.len() - 1 } else { list.find_index({ k => k.name == name }) ?? list.len() }
+    if i >= list.len() { fail .Failed("Constraint not found: $name") }
+    match action {
+        .Up => { if i > 0 { list.swap(i, i - 1) } },
+        .Down => { if i + 1 < list.len() { list.swap(i, i + 1) } },
+        .To(at) => {
+            if at < 0 || at.to_u64() >= list.len() { fail .Failed("Constraint index out of range") }
+            move_constraint(mut list, i, at.to_u64())
+        },
+        .Duplicate => {
+            let copy = list[i].clone()
+            copy.name = objects.scene.unique_name([k.name.clone() for k in list], copy.name, ".")
+            let last = list.len()
+            list.push(move copy)
+            move_constraint(mut list, last, i + 1)
+        },
+        .Apply | .Delete => {
+            if action == .Apply { apply_constraint(mut c, id, index, list[i], false)? }
+            let _ = list.remove(i) catch { std.NotFound {} => fail .Failed("Constraint no longer exists") }
+        },
+        .Disable => { apply_constraint(mut c, id, index, list[i], true)?; list[i].influence = 0.0 },
+        .ResetLength => put(mut list[i], "rest_length", .Single(0.0)),
+        .ResetDistance => put(mut list[i], "distance", .Single(0.0)),
+        .ClearInverse | .SetInverse => set_inverse(c, id, bone, mut list[i], action == .ClearInverse)?,
+        .CopySelected => { copy_to_selected(mut c, id, index, [list[i].clone()], true, false); return },
+        .Animate(start, length) => animate_path(mut c, id, index, mut list[i], start, length)?,
+        .Add | .Normalize | .Remove(_) => change_targets(mut list[i], action)?,
+    }
+    write_stack(mut c.doc, id, index, move list)
+}

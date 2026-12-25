@@ -34,6 +34,19 @@ def build():
     rig.data.bones["Shin"].inherit_scale = 'ALIGNED'
     leg = rig.pose.bones["Shin"]
     leg.select = True
+    arm = rig.data
+    arm.bones["Shin"].color.palette = "THEME05"
+    leg.color.palette = 'CUSTOM'
+    leg.color.custom.normal = (.1, .4, .7)
+    leg.color.custom.select = (.35, .5, .8)
+    leg.color.custom.active = (.4, .8, 1)
+    leg.color.custom.show_colored_constraints = True
+    leg.custom_shape = bpy.data.objects["Camera"]
+    leg.custom_shape_transform = rig.pose.bones["Goal"]
+    leg.custom_shape_scale_xyz = (.4, .6, .8)
+    leg.custom_shape_translation = (1, .25, .5)
+    leg.custom_shape_rotation_euler.z = .3
+    leg.custom_shape_wire_width = 2.0
     leg.bbone_curveinx = .15
     leg.lock_rotation = True, False, True
     leg.ik_stiffness_z = .12
@@ -48,6 +61,13 @@ def build():
     child.parent_type = "BONE"
     child.parent_bone = "Shin"
     child.parent_bone_head_tail_factor = .8
+    bpy.ops.object.posemode_toggle()
+    bpy.ops.poselib.create_pose_asset(pose_name="Stride")
+    asset = bpy.data.actions["Stride"].asset_data
+    asset.catalog_id = "a49bb86d-8fb2-4ae4-8756-123456789abc"
+    asset.author = "Rig fixture"
+    asset.description = "Step"
+    bpy.ops.object.posemode_toggle()
 
 
 def sample():
@@ -60,6 +80,15 @@ def sample():
              [(b.name, b.parent and b.parent.name, b.use_connect, b.use_deform, b.inherit_scale,
                b.bbone_segments) for b in arm.bones], leg.select, list(leg.lock_rotation), leg.ik_stiffness_z,
              leg.bbone_curveinx, ik.type, ik.target.name, ik.subtarget, ik.chain_count]
+    action = bpy.data.actions["Stride"]
+    asset = action.asset_data
+    state.extend([asset.author, asset.description, asset.catalog_id, action.use_fake_user,
+                  [(f.data_path, f.array_index, list(f.keyframe_points[0].co)) for f in
+                   action.layers[0].strips[0].channelbags[0].fcurves],
+                  arm.bones["Shin"].color.palette, leg.color.palette, list(leg.color.custom.normal),
+                  list(leg.color.custom.select), list(leg.color.custom.active), leg.color.custom.show_colored_constraints,
+                  leg.custom_shape.name, leg.custom_shape_transform.name, list(leg.custom_shape_scale_xyz),
+                  list(leg.custom_shape_translation), list(leg.custom_shape_rotation_euler), leg.custom_shape_wire_width])
     values = []
     for frame in (1, 5, 9, 3):
         bpy.context.scene.frame_set(frame)
