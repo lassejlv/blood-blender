@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports what the knife sees, hits and snaps to: source/blender/editors/mesh/editmesh_knife.cc (Blender 5.3.1),
+// and the rays of source/blender/editors/space_view3d/view3d_project.cc.
+namespace ui.view3d
+
+/// How near an edge has to be to snap to it, in pixels.
+const KNIFE_REACH: f32 = 10.0
+
+struct KnifeRay { from: math.Vec3, dir: math.Vec3, end: math.Vec3 }
+
+/// Where a point is on the screen, also when it cannot be seen. `knife_project_v2`
+pub fn Knife.screen(k: Knife, p: math.Vec3) -> math.Vec2 {
+    let c = k.m.pers.mul_vec4(p.extend(1.0))
+    let w = c.w.abs()
+    math.Vec2.new((k.m.width / 2.0) + (k.m.width / 2.0) * c.x / w, (k.m.height / 2.0) + (k.m.height / 2.0) * c.y / w)
+}
+
+/// `view3d_win_to_ray_segment`
+fn Knife.ray(k: Knife, at: math.Vec2) -> KnifeRay {
+    let m = k.m
+    if m.perspective {
+        let eye = m.position()
+        let dir = m.unproject(at.x, at.y, 0.25).sub(eye).normalize_or_zero()
+        return KnifeRay { from: eye.add(dir.scale(m.near)), dir, end: eye.add(dir.scale(m.far)) }
+    }
+    let dir = m.towards().scale(-1.0)
+    // Through a camera the near plane is in front of the viewer, elsewhere as far behind as the far one is in front.
+    let co = m.unproject(at.x, at.y, if m.near < 0.0 { 0.5 } else { 0.0 })
+    let (near, far) = if m.near < 0.0 { (-m.far, m.far) } else { (m.near, m.far) }
+    KnifeRay { from: co.add(dir.scale(near)), dir, end: co.add(dir.scale(far)) }
+}
+
+/// What a ray is allowed to hit: everything, or not what a point lies on. `bm_ray_cast_cb_elem_not_in_face_check`
+fn Knife.lies_on(k: Knife, on: Option<bmesh.Ele>, object: u32, f: bmesh.Face, own: u32) -> bool {
+    let .Some(e) = on else { return false }
+    if own != object { return false }
+    let bm = k.meshes[object.to_u64()]
+    match e {
+        .Face(g) => g == f,
+        .Vert(v) => f.has_vert(bm, v),
+        .Edge(e) => {
+            if e.in_face(bm, f) { return true }
+            if !e.is_boundary(bm) { return false }
+            let (a, b) = (e.v1(bm).co(bm), e.v2(bm).co(bm))
+            for o in f.edges(bm) { let (p, q) = (o.v1(bm).co(bm), o.v2(bm).co(bm)); if (a == p && b == q) || (a == q && b == p) { return true } }
+            false
+        },
+    }
+}
+
+/// The face a ray meets first, and where. `knife_bvh_raycast`
+fn Knife.cast(k: Knife, from: math.Vec3, dir: math.Vec3, radius: f32, reach: f32, on: Option<bmesh.Ele> = .None, own: u32 = NO) -> Option<(KnifeFace, math.Vec3)> {
+    let pre = geom.isect_ray_tri_watertight_v3_precalc(dir)
+    let hit = k.tree.ray_cast(geom.BvhRay { origin: from, direction: dir, radius }, geom.bvh_hit_none(reach)) { i, mut hit =>
+        let t = k.tris[i.to_u64()]
+        let f = t.corner.f(k.meshes[t.face.object.to_u64()])
+        if !k.lies_on(on, t.face.object, f, own) {
+            let found = if radius > 0.0 { geom.isect_ray_tri_epsilon_v3(from, dir, t.at[0], t.at[1], t.at[2], radius) }
+                else { geom.isect_ray_tri_watertight_v3(from, pre, t.at[0], t.at[1], t.at[2]) }
+            if found is .Some(x) && x.lambda < hit.dist {
+                let co = from.add(dir.scale(x.lambda))
+                if !k.m.clipped(co) { hit.co = co; hit.dist = x.lambda; hit.index = i }
+            }
+        }
+    }
+    if hit.index < 0 { return .None }
+    let t = k.tris[hit.index.to_u64()]
+    .Some((KnifeFace { object: t.face.object, f: t.corner.f(k.meshes[t.face.object.to_u64()]) }, hit.co))
+}
+
+/// Whether nothing is in front of a point. `point_is_visible`
+fn Knife.sees(k: Knife, p: math.Vec3, s: math.Vec2, on: Option<bmesh.Ele>, own: u32) -> bool {
+    let m = k.m
+    if m.perspective && m.pers.x_axis.w * p.x + m.pers.y_axis.w * p.y + m.pers.z_axis.w * p.z + m.pers.w_axis.w <= 0.0 { return false }
+    if m.clipped(p) { return false }
+    if k.through { return true }
+    let to = m.unproject(s.x, s.y, 0.0).sub(p)
+    let dist = to.length()
+    let dir = to.normalize_or_zero()
+    if !m.perspective && m.near < 0.0 { dist = m.far * 4.0 }
+    k.cast(p, dir, EPS, dist, on, own) is .None
+}
+
+fn Knife.ele_of_vert(k: Knife, v: u32) -> (Option<bmesh.Ele>, u32) {
+    let x = k.verts[v.to_u64()]
+    if !x.v.is_nil() { return (.Some(.Vert(x.v)), NO) }
+    let last = NO
+    for e in x.edges { last = e; if !k.edges[e.to_u64()].e.is_nil() { return (.Some(.Edge(k.edges[e.to_u64()].e)), e) } }
+    if last == NO || k.edges[last.to_u64()].faces.len() != 1 { return (.None, NO) }
+    (.Some(.Face(k.edges[last.to_u64()].faces[0].f)), NO)
+}
+
+fn Knife.ele_of_edge(k: Knife, e: u32) -> Option<bmesh.Ele> {
+    let x = k.edges[e.to_u64()]
+    if !x.e.is_nil() { .Some(.Edge(x.e)) } else if !x.base.is_nil() { .Some(.Face(x.base.f)) } else { .None }
+}
+
+// What a line on the screen crosses.
+
+fn Knife.hit(k: Knife, s1: math.Vec2, s2: math.Vec2, screen: math.Vec2, at: math.Vec3, object: u32, vert: u32, edge: u32) -> KnifeHit {
+    let co = math.Vec3.ZERO
+    if vert != NO { co = k.verts[vert.to_u64()].co }
+    else if edge != NO {
+        let (a, b) = (k.verts[k.edges[edge.to_u64()].v1.to_u64()].both(), k.verts[k.edges[edge.to_u64()].v2.to_u64()].both())
+        co = geom.transform_point_by_seg_v3(at, a.0, b.0, a.1, b.1)
+    }
+    let p = k.m.pers
+    KnifeHit { co, at, screen, object, vert, edge, face: KnifeFace.NIL, l: screen.distance(s1) / s2.distance(s1), m: p.x_axis.z * at.x + p.y_axis.z * at.y + p.z_axis.z * at.z }
+}
+fn KnifeVert.both(v: KnifeVert) -> (math.Vec3, math.Vec3) { (v.co, v.at) }
+
+fn blend(p: [math.Vec3; 3], x: geom.IsectTriHit) -> math.Vec3 { p[0].scale(1.0 - x.u - x.v).add(p[1].scale(x.u)).add(p[2].scale(x.v)) }
+
+/// `knife_ray_intersect_face`: where a face is hit, away from its edges.
+fn Knife.meets(k: Knife, s: math.Vec2, v1: math.Vec3, v2: math.Vec3, face: KnifeFace, list: [u32], tol_sq: f32) -> Option<(math.Vec3, math.Vec3)> {
+    let dir = v2.sub(v1).normalize_or_zero()
+    let i = k.first_tri.get(face) ?? return .None
+    while i < k.tris.len() && k.tris[i].face == face {
+        let t = k.tris[i]
+        i += 1
+        let .Some(x) = geom.isect_ray_tri_epsilon_v3(v1, dir, t.at[0], t.at[1], t.at[2], EPS) else { continue }
+        let plane = geom.plane_from_point_normal_v3(t.at[0], geom.normal_tri_v3(t.at[0], t.at[1], t.at[2]))
+        if geom.dist_squared_to_plane_v3(v1, plane) < EPS && geom.dist_squared_to_plane_v3(v2, plane) < EPS { return .None }
+        for n in list {
+            let e = k.edges[n.to_u64()]
+            if e.invalid { continue }
+            if geom.dist_squared_to_line_segment_v2(s, k.screen(k.verts[e.v1.to_u64()].at), k.screen(k.verts[e.v2.to_u64()].at)) < tol_sq { return .None }
+        }
+        return .Some((blend(t.co, x), blend(t.at, x)))
+    }
+    .None
+}
+
+/// Keeps a line near the middle of the meshes, where numbers are exact. `clip_to_ortho_planes`
+fn Knife.shorten(k: Knife, a: math.Vec3, b: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let dir = a.sub(b).normalize_or_zero()
+    let p = a.sub(k.center)
+    let near = p.sub(dir.scale(p.dot(dir))).add(k.center)
+    (near.add(dir.scale(k.extent + 10.0)), near.sub(dir.scale(k.extent + 10.0)))
+}
+
+/// `knife_find_line_hits`
+fn Knife.find_hits(mut k: Knife) {
+    k.hits.clear()
+    let (v1, v2) = (k.prev.at, k.curr.at)
+    let (s1, s2) = (k.screen(v1), k.screen(v2))
+    if s1.distance_sq(s2) < (if k.interactive { 1.0 } else { EPS * EPS }) { return }
+    let normal = if k.m.perspective { v1.sub(k.m.position()).cross(v2.sub(k.m.position())) } else { v2.sub(v1).cross(k.m.towards()) }
+    let plane = geom.plane_from_point_normal_v3(v1, normal)
+    let faces: Vec<(KnifeFace, u64)> = []
+    let seen: Set<KnifeFace> = Set.new()
+    let edges: Vec<u32> = []
+    let verts: Vec<u32> = []
+    let had_edge: Set<u32> = Set.new()
+    let had_vert: Set<u32> = Set.new()
+    for i in k.tree.intersect_plane(plane) {
+        let face = k.tris[i.to_u64()].face
+        if k.only_select && !face.f.has(k.meshes[face.object.to_u64()], bmesh.SELECT) { continue }
+        if !seen.insert(face) { continue }
+        let list = k.list_of(face)
+        faces.push((face, list))
+        for e in k.lists[list] {
+            if k.edges[e.to_u64()].invalid || !had_edge.insert(e) { continue }
+            edges.push(e)
+            for v in [k.edges[e.to_u64()].v1, k.edges[e.to_u64()].v2] { if had_vert.insert(v) { verts.push(v) } }
+        }
+    }
+    let tol: f32 = if k.interactive { 0.05 } else { 0.5 }
+    let hits: Vec<KnifeHit> = []
+    let used: Set<u32> = Set.new()
+    for v in verts {
+        let x = k.verts[v.to_u64()]
+        let (on, edge) = k.ele_of_vert(v)
+        let s = if v == k.prev.vert { k.prev.mouse } else if v == k.curr.vert { k.curr.mouse } else { k.screen(x.at) }
+        // The vertices that the ends snapped to are in the cut, however near they really are.
+        if v != k.prev.vert && v != k.curr.vert && (geom.dist_squared_to_line_segment_v2(s, s1, s2) > 0.25 || !k.sees(x.at, s, on, x.object)) { continue }
+        used.insert(v)
+        hits.push(k.hit(s1, s2, s, x.at, x.object, v, edge))
+    }
+    for e in edges {
+        let (a, b) = (k.edges[e.to_u64()].v1, k.edges[e.to_u64()].v2)
+        if used.contains(a) || used.contains(b) { continue }
+        let (pa, pb, object) = (k.verts[a.to_u64()].at, k.verts[b.to_u64()].at, k.verts[a.to_u64()].object)
+        if e == k.prev.edge { hits.push(k.hit(s1, s2, k.prev.mouse, k.prev.at, object, NO, e)); continue }
+        if e == k.curr.edge { hits.push(k.hit(s1, s2, k.curr.mouse, k.curr.at, object, NO, e)); continue }
+        let (e1, e2) = (k.screen(pa), k.screen(pb))
+        let cross = geom.isect_seg_seg_v2_point_ex(s1, s2, e1, e2, 0.0)
+        if cross is .None {
+            for s in [s1, s2] {
+                let p = geom.closest_to_line_segment_v2(s, e1, e2).0
+                if p.distance_sq(s) <= tol * tol { cross = .Some(p); break }
+            }
+        }
+        let .Some(s) = cross else { continue }
+        let (d1, d2) = (s.distance(e1), e2.distance(e1))
+        if d1 <= tol || d2 <= tol || (d1 - d2).abs() <= tol { continue }
+        let dir = pb.sub(pa)
+        let .Some(lambda) = geom.isect_ray_plane_v3(pa, dir, plane, false) else { continue }
+        let at = pa.add(dir.scale(lambda))
+        if !k.sees(at, s, k.ele_of_edge(e), object) { continue }
+        if k.midpoints { at = pa.add(pb).scale(0.5); s = e1.add(e2).scale(0.5) }
+        hits.push(k.hit(s1, s2, s, at, object, NO, e))
+    }
+    let from = (k.prev.vert == NO && k.prev.edge == NO) || k.through
+    let to = ((k.curr.vert == NO && k.curr.edge == NO) || k.through) && !k.drag_hold
+    for (use_it, s) in [(from, s1), (to, s2)] {
+        if !use_it { continue }
+        let r = k.ray(s)
+        let (p, q) = (r.from, r.end)
+        if geom.clip_segment_v3_plane_n(p, q, k.m.clip_planes) is .Some((x, y)) { p = x; q = y }
+        if !k.m.perspective && k.m.near < 0.0 { let (x, y) = k.shorten(p, q); p = x; q = y }
+        for (face, list) in faces {
+            let .Some((co, at)) = k.meets(s, p, q, face, k.lists[list], tol * tol) else { continue }
+            if !k.sees(at, s, .Some(.Face(face.f)), face.object) { continue }
+            hits.push(KnifeHit { co, face, ..k.hit(s1, s2, s, at, face.object, NO, NO) })
+        }
+    }
+    k.hits = move hits
+}
+
+// Snapping.
+
+/// The face under the mouse, or one a few pixels beside it, so that the outline of a mesh can be snapped to.
+fn Knife.face_at(k: Knife, at: math.Vec2, r: KnifeRay) -> Option<(KnifeFace, math.Vec3)> {
+    if k.cast(r.from, r.dir, 0.0, std.f32.MAX) is .Some((f, co)) && (!k.only_select || f.f.has(k.meshes[f.object.to_u64()], bmesh.SELECT)) { return .Some((f, co)) }
+    if !k.interactive { return .None }
+    let middle = math.Vec2.new(at.x.floor() + 0.5, at.y.floor() + 0.5)
+    for ring in 0..KNIFE_REACH.to_i32() + 1 {
+        for (dx, dy) in around(ring) {
+            let ray = k.ray(math.Vec2.new(middle.x + dx.to_f32(), middle.y + dy.to_f32()))
+            if k.cast(ray.from, ray.dir, 0.0, std.f32.MAX) is .Some((f, _)) { return .Some((f, r.from.add(r.dir))) }
+        }
+    }
+    .None
+}
+
+/// The pixels at a distance, in the order of `BLI_array_iter_spiral_square`.
+fn around(r: i32) -> Vec<(i32, i32)> {
+    if r == 0 { return [(0, 0)] }
+    let out: Vec<(i32, i32)> = []
+    for i in 1..2 * r + 1 { out.push((i - r, -r)) }
+    for i in 1..2 * r + 1 { out.push((r, i - r)) }
+    for i in 1..2 * r + 1 { out.push((r - i, r)) }
+    for i in 1..2 * r + 1 { out.push((-r, r - i)) }
+    out
+}
+
+/// Snapping reaches less far where vertices are close together. `knife_snap_size`
+fn Knife.reach(k: Knife, most: f32, list: [u32]) -> f32 {
+    let s = k.screen(k.curr.at)
+    let n: u32 = 0
+    for e in list {
+        if k.edges[e.to_u64()].invalid { continue }
+        for v in [k.edges[e.to_u64()].v1.to_u64(), k.edges[e.to_u64()].v2.to_u64()] {
+            if k.verts[v].invalid || k.m.clipped(k.verts[v].at) { continue }
+            if k.screen(k.verts[v].at).distance_sq(s) < most * most * 4.0 { n += 1 }
+        }
+    }
+    let size = if n > 0 { std.f32.min(most / (n.to_f32() * 0.5), most) } else { most }
+    if k.ignore_verts { size * 0.5 } else { size }
+}
+
+/// `knife_snap_curr`
+fn Knife.snap(mut k: Knife, at: math.Vec2, r: KnifeRay, held: Option<math.Vec3>) {
+    k.curr = KnifePos { mouse: at }
+    if k.face_at(at, r) is .Some((face, co)) {
+        k.curr = KnifePos { at: co, face, object: face.object, mouse: at }
+        if !k.ignore_edges || !k.ignore_verts {
+            let list = k.list_of(face)
+            if k.near_edge(k.lists[list], r, held) is .Some(p) {
+                let near = k.near_vert(k.lists[list], p)
+                if !k.ignore_edges { k.curr = p }
+                if !k.ignore_verts { if near is .Some((v, s)) { k.curr.vert = v; k.curr.at = k.verts[v.to_u64()].at; k.curr.mouse = s } }
+            }
+        }
+        return
+    }
+    if held is .Some(p) { k.curr.at = p; return }
+    // Beside the mesh: as deep in the view as the last point.
+    k.curr.at = geom.isect_line_plane_v3(r.from, r.from.add(r.dir), k.prev.at, k.m.towards()) ?? k.prev.at
+}
+
+/// `knife_find_closest_edge_of_face`
+fn Knife.near_edge(k: Knife, list: [u32], r: KnifeRay, held: Option<math.Vec3>) -> Option<KnifePos> {
+    let most = if k.interactive { k.reach(KNIFE_REACH, list) } else { EPS }
+    let best = most * most
+    let out: Option<KnifePos> = .None
+    let dir = (held ?? k.curr.at).sub(k.prev.at).normalize_or_zero()
+    for n in list {
+        let e = k.edges[n.to_u64()]
+        if e.invalid { continue }
+        let (a, b) = (k.verts[e.v1.to_u64()].at, k.verts[e.v2.to_u64()].at)
+        let at = a
+        if held is .Some(_) && n != k.prev.edge && k.dragging {
+            let .Some(lambda) = geom.isect_ray_line_v3(k.prev.at, dir, a, b) else { continue }
+            if lambda < -EPS_BIG || lambda > 1.0 + EPS_BIG { continue }
+            at = geom.interp3(a, b, lambda)
+        } else { at = geom.closest_ray_to_segment_v3(r.from, r.dir, a, b).0 }
+        let s = k.screen(at)
+        let d = s.distance_sq(k.curr.mouse)
+        if d >= best || k.m.clipped(at) { continue }
+        best = d
+        if k.midpoints { at = a.add(b).scale(0.5); s = k.screen(at) }
+        out = .Some(KnifePos { edge: n, at, mouse: s, ..k.curr })
+    }
+    out
+}
+
+/// `knife_find_closest_vert_of_edge`
+fn Knife.near_vert(k: Knife, list: [u32], p: KnifePos) -> Option<(u32, math.Vec2)> {
+    let most = if k.interactive { k.reach(KNIFE_REACH - 1.0, list) } else { EPS }
+    let best = most * most
+    let out: Option<(u32, math.Vec2)> = .None
+    let e = k.edges[p.edge.to_u64()]
+    for v in [e.v1, e.v2] {
+        let at = k.verts[v.to_u64()].at
+        let s = k.screen(at)
+        if (k.snapping || k.axis != 0) && k.dragging && geom.dist_squared_to_line_segment_v2(s, k.prev.mouse, k.curr.mouse) > EPS_BIG { continue }
+        let d = s.distance_sq(p.mouse)
+        if d < best && !k.m.clipped(at) { best = d; out = .Some((v, s)) }
+    }
+    out
+}
+
+/// The mouse moved: snaps, and finds what the cut would cross. `knifetool_update_mval`
+fn Knife.point_at(mut k: Knife, at: math.Vec2) {
+    let r = k.ray(at)
+    k.prev.mouse = k.screen(k.prev.at)
+    k.snapping = false
+    let held: Option<math.Vec3> = .None
+    if k.dragging {
+        if k.angles != .None { held = k.turned(r); k.snapping = held is .Some(_) }
+        if !k.snapping && k.axis != 0 { held = .Some(k.along_axis(r)) }
+    }
+    let s = at
+    if held is .Some(p) {
+        if k.m.perspective { r.dir = p.sub(r.from).normalize_or_zero() }
+        else { r.from = geom.isect_line_plane_v3(p, p.sub(r.dir), r.from, r.dir) ?? p.sub(r.dir) }
+        s = k.screen(p)
+    }
+    k.snap(s, r, held)
+    if k.dragging { k.find_hits() }
+}
+
+/// `knife_start_cut`
+fn Knife.start(mut k: Knife, at: math.Vec2) {
+    if k.prev.vert == NO && k.prev.edge == NO { k.prev.at = k.target }
+    k.snap(at, k.ray(at), .None)
+    k.prev = k.curr
+    k.init = k.curr
+    k.dragging = true
+}
+
+// Holding a cut to an angle or an axis.
+
+/// The edges in the face under the mouse that an angle can be measured from. `knife_calculate_snap_ref_edges`
+fn Knife.reference(k: Knife, f: KnifeFace) -> Vec<u32> {
+    if k.prev.vert == NO { return if k.prev.edge == NO { [] } else { [k.prev.edge] } }
+    let bm = k.meshes[f.object.to_u64()]
+    [e for e in k.verts[k.prev.vert.to_u64()].edges if !k.edges[e.to_u64()].invalid && (k.edges[e.to_u64()].e.is_nil() || k.edges[e.to_u64()].e.in_face(bm, f.f))]
+}
+
+/// `knife_snap_angle_screen` and `knife_snap_angle_relative`
+fn Knife.turned(mut k: Knife, r: KnifeRay) -> Option<math.Vec3> {
+    if k.angles == .Screen { return k.turn(k.m.view_inv.x_axis.truncate(), k.m.towards(), r) }
+    let (f, _) = k.cast(r.from, r.dir, 0.0, std.f32.MAX) ?? return .None
+    let refs = k.reference(f)
+    k.snap_edges = refs.len().to_u32()
+    let e = refs.get(k.snap_edge.to_u64()) ?? return .None
+    let (a, b) = (k.verts[k.edges[e.to_u64()].v1.to_u64()].at, k.verts[k.edges[e.to_u64()].v2.to_u64()].at)
+    let d = a.sub(k.prev.at)
+    let other = if d.x.abs() <= EPS_BIG && d.y.abs() <= EPS_BIG && d.z.abs() <= EPS_BIG { b } else { a }
+    let known = if k.prev.vert != NO && !k.verts[k.prev.vert.to_u64()].v.is_nil() { k.verts[k.prev.vert.to_u64()].faces.contains(f) }
+        else if k.prev.edge != NO { k.edges[k.prev.edge.to_u64()].faces.contains(f) }
+        else { let p = k.ray(k.prev.mouse); k.cast(p.from, p.dir, 0.0, std.f32.MAX) is .Some((g, _)) && g == f }
+    if !known { return .None }
+    let no = core.invert(k.worlds[f.object.to_u64()]).transpose().transform_vector3(f.f.no(k.meshes[f.object.to_u64()])).normalize_or_zero()
+    k.turn(other.sub(k.prev.at), no, r)
+}
+
+fn flat(v: math.Vec3, axis: math.Vec3) -> math.Vec3 { v.sub(axis.scale(v.dot(axis))) }
+
+/// `knife_snap_angle_impl`
+fn Knife.turn(mut k: Knife, x: math.Vec3, axis: math.Vec3, r: KnifeRay) -> Option<math.Vec3> {
+    let p = geom.isect_line_plane_v3(r.from, r.from.add(r.dir), k.prev.at, axis) ?? return .None
+    let d = p.sub(k.prev.at)
+    if d.x == 0.0 && d.y == 0.0 { return .None }
+    let step = (if k.step > 0.0 && k.step <= 180.0 { k.step } else { 30.0 }) * std.f32.PI / 180.0
+    let (u, v) = (flat(d, axis).normalize_or_zero(), flat(x, axis).normalize_or_zero())
+    let angle = std.f32.acos(std.num.clamp(u.dot(v), -1.0, 1.0))
+    if v.cross(u).dot(axis) < 0.0 { angle = 2.0 * std.f32.PI - angle }
+    k.angle = (angle / step).round() * step
+    .Some(k.prev.at.add(math.Quat.from_axis_angle(axis, k.angle - angle).mul_vec3(d)))
+}
+
+/// `knife_constrain_axis`, along the axes of the world or of the object.
+fn Knife.along_axis(k: Knife, r: KnifeRay) -> math.Vec3 {
+    let o = if k.prev.object == NO { 0u64 } else { k.prev.object.to_u64() }
+    let m = if k.axis_local { k.worlds[o] } else { math.Mat4.IDENTITY }
+    let dir = (if k.axis == 1 { m.x_axis } else if k.axis == 2 { m.y_axis } else { m.z_axis }).truncate().normalize_or_zero()
+    let .Some((lambda, _)) = geom.isect_ray_ray_v3(k.prev.at, dir, r.from, r.dir) else { return k.curr.at }
+    if lambda == 0.0 { k.curr.at } else { k.prev.at.add(dir.scale(lambda)) }
+}

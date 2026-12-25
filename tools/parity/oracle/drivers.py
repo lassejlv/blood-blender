@@ -773,5 +773,10 @@ def exporter(case, w):
     return {"file": items.text([x for x in data.decode("utf-8").splitlines() if not (skip and x.startswith(skip))])}
 
 
-DRIVERS = {"modifier": modifier, "operator": operator, "constraint": constraint, "fcurve": fcurve, "curve": curve,
+def live(case, w):
+    import live
+    return live.live(case, w)
+
+
+DRIVERS = {"live": live, "modifier": modifier, "operator": operator, "constraint": constraint, "fcurve": fcurve, "curve": curve,
            "node": node, "texture": texture_node, "import": importer, "export": exporter}
