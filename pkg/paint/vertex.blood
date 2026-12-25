@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender 5.3.1 editors/sculpt_paint/mesh/paint_vertex.cc
+namespace paint
+
+/// A stroke of vertex paint in progress (VPaintData).
+pub struct VertexPainter {
+    settings: MeshSettings,
+    curves: sculpt.stroke.Curves = sculpt.stroke.Curves {},
+    ground: Ground,
+    data: core.Ptr, name: str,
+    bytes: bool, corners: bool,
+    colors: Vec<Tint>,
+    /// As it was when the stroke came there, and what the stroke has laid down so far.
+    before: Vec<Option<Tint>> = [], laid: Vec<Tint> = [],
+    /// Smear takes from the colors as the last dab left them.
+    smear: Vec<Tint> = [], smeared: Vec<u32> = [],
+    paint: math.Vec3,
+    mirror: u32,
+    texture: Option<Stamp> = .None,
+    view: View, object: math.Mat4,
+    last: Option<math.Vec3> = .None,
+    changed: bool = false,
+    /// In object space, of the first dab.
+    radius: f32 = 0.0,
+}
+
+/// ED_mesh_color_ensure
+fn ensure_colors(mut d: core.Doc, data: core.Ptr) {
+    if d.main.meshes.at(data).attribute_index(d.main.meshes.at(data).active_color) is .Some(_) { return }
+    let taken = [a.name.clone() for a in d.main.meshes.at(data).attributes]
+    for g in d.main.meshes.at(data).vertex_groups { taken.push(g.name.clone()) }
+    let name = anim.unique_name("Attribute", ".", taken)
+    let m = d.main.meshes.edit(data)
+    m[0].put(name, .Corner, Vec.filled(m[0].corners_num(), [255u8; 4]))
+    m[0].active_color = name
+}
+
+pub fn begin_vertex(mut c: ops.Context, s: MeshSettings, view: View, mode: StrokeMode, smooth: bool) -> VertexPainter fails { ops.Error } {
+    let ob = c.doc.active()
+    let data = c.doc.main.objects.at(ob).data
+    if c.doc.main.meshes.at(data).faces_num() == 0 { fail .Failed("The mesh has no faces to paint") }
+    ensure_colors(mut c.doc, data)
+    c.update()
+    let m = c.doc.main.meshes.at(data)
+    let .Some(i) = m.attribute_index(m.active_color) else { fail .Failed("The mesh has no active color attribute") }
+    let (bytes, colors) = tints(m.attributes[i].data)?
+    let p = VertexPainter {
+        settings: s.clone(), data, name: m.active_color.clone(), bytes, corners: m.attributes[i].domain == .Corner,
+        ground: Ground.of(m, c.graph.mesh(c.doc, ob) ?? m, false), colors, view, object: c.graph.matrix_world(ob),
+        paint: if mode == .Invert { s.secondary_color } else { s.brush.color }, mirror: mirror_axes(m),
+    }
+    if smooth {
+        p.settings = blur_settings(s, false)
+        let curve = pixels.curve.Mapping.new(1, 0.0, 0.0, 1.0, 1.0)
+        curve.curves[0].points = [pixels.curve.Point { x: 0.0, y: 1.0 }, pixels.curve.Point { x: 0.25, y: 0.94 }, pixels.curve.Point { x: 0.75, y: 0.06 }, pixels.curve.Point { x: 1.0, y: 0.0 }]
+        curve.update()
+        p.curves.falloff = .Some(curve)
+    }
+    if p.settings.tool == .Smear { p.smear = p.colors.clone() }
+    if !p.piles_up() { p.before = Vec.filled(p.colors.len(), .None); p.laid = Vec.filled(p.colors.len(), Tint {}) }
+    if p.settings.tool != .Blur { p.texture = stamp(c.doc, s.texture, false)? }
+    p
+}
+
+/// The Blur brush of Blender's library with the size of this one, as while holding Shift.
+fn blur_settings(s: MeshSettings, weights: bool) -> MeshSettings {
+    let out = s.clone()
+    out.tool = .Blur
+    out.blend = .Mix
+    out.use_accumulate = true
+    out.use_alpha = true
+    out.use_frontface = false
+    out.falloff_shape = .Sphere
+    out.brush.strength = if weights { 0.5 } else { 1.0 }
+    out.brush.pressure_strength = true
+    out.brush.pressure_size = false
+    // Vertex paint has a falloff of its own, whose curve is the default one.
+    out.brush.falloff = if weights { .Smooth } else { .Custom }
+    out
+}
+
+fn mirror_axes(m: core.Mesh) -> u32 { (if m.use_mirror_x { 1 } else { 0 }) | (if m.use_mirror_y { 2 } else { 0 }) | (if m.use_mirror_z { 4 } else { 0 }) }
+
+fn tints(data: core.AttrData) -> (bool, Vec<Tint>) fails { ops.Error } {
+    match data {
+        .ByteColor(v) => (true, [Tint { v: from_bytes(c) } for c in v]),
+        .FloatColor(v) => (false, [Tint { v: [c.x, c.y, c.z, c.w] } for c in v]),
+        _ => fail .Failed("The active color attribute does not hold colors"),
+    }
+}
+
+/// brush_use_accumulate
+priv fn VertexPainter.piles_up(p: VertexPainter) -> bool { p.settings.use_accumulate || p.settings.tool == .Smear }
+
+/// One dab at a place in object space.
+pub fn VertexPainter.dab(mut p: VertexPainter, at: math.Vec3, pressure: f32) {
+    let s = p.settings.brush
+    if p.last is .None { p.radius = if p.settings.radius > 0.0 { p.settings.radius } else { object_radius(p.view, p.object, at, 0.5 * s.size.to_f32()) } }
+    let radius = p.radius
+    if s.pressure_size { radius *= sculpt.stroke.pressure(p.curves.size, pressure) }
+    let t = Touch { center: at, previous: p.last ?? math.Vec3.ZERO, radius, pressure, view_normal: view_normal(p.view, p.object), first: p.last is .None }
+    let alpha = if s.pressure_strength { sculpt.stroke.pressure(p.curves.strength, pressure) } else { 1.0 }
+    for x in sides(p.mirror, t) {
+        let front = p.ground.front(p.settings, x)
+        let list = p.ground.touched(p.settings, p.curves, x, front)
+        match p.settings.tool {
+            .Blur => p.blur(list, alpha),
+            .Smear => p.pull(x, list, alpha),
+            .Average => { let mean = p.mean(list); p.draw(list, alpha, mean) },
+            .Draw => p.draw(list, alpha, .None),
+        }
+    }
+    for i in p.smeared { p.smear[i.to_u64()] = p.colors[i.to_u64()] }
+    p.smeared.clear()
+    p.last = .Some(at)
+}
+
+/// Whether painting is not allowed on a face.
+priv fn VertexPainter.closed(p: VertexPainter, face: u32) -> bool { !p.ground.chosen_faces.is_empty() && !p.ground.chosen_faces[face.to_u64()] }
+
+/// vpaint_blend
+priv fn VertexPainter.blend(p: VertexPainter, now: Tint, first: Tint, paint: Tint, alpha: f32) -> Tint {
+    let full: f32 = if p.bytes { 255.0 } else { 1.0 }
+    let out = mix(p.settings.blend, now, paint, if p.bytes { as_byte(alpha) } else { alpha }, p.bytes)
+    if !p.piles_up() {
+        // Without accumulating a stroke goes no further than a single dab would.
+        let most = mix(p.settings.blend, first, paint, full * p.settings.brush.strength, p.bytes)
+        for i in 0..4 { out.v[i] = if most.v[i] < first.v[i] { geom.fmin(geom.fmax(out.v[i], most.v[i]), first.v[i]) } else { geom.fmin(geom.fmax(out.v[i], first.v[i]), most.v[i]) } }
+    }
+    if !p.settings.use_alpha && !(p.settings.blend is .EraseAlpha | .AddAlpha) { out.v[3] = now.v[3] }
+    out
+}
+priv fn as_byte(x: f32) -> f32 { (x.to_i32() & 255).to_f32() }
+
+priv fn VertexPainter.first(mut p: VertexPainter, i: u64) -> Tint {
+    if p.piles_up() { return Tint {} }
+    if p.before[i] is .Some(c) && !c.is_zero() { return c }
+    p.before[i] = .Some(p.colors[i])
+    p.colors[i]
+}
+
+priv fn VertexPainter.set(mut p: VertexPainter, i: u64, c: Tint) { p.colors[i] = c; p.changed = true }
+
+/// The corners of a vertex that may be painted, or the vertex itself.
+priv fn VertexPainter.places(p: VertexPainter, v: u32) -> Vec<u64> {
+    if !p.corners { return [v.to_u64()] }
+    let out: Vec<u64> = []
+    for f in p.ground.faces.span().group(v.to_u64()) { if !p.closed(f) { out.push(p.ground.corner(f.to_u64(), v)) } }
+    out
+}
+
+/// vpaint_do_draw
+priv fn VertexPainter.draw(mut p: VertexPainter, list: [(u32, f32)], pressure: f32, mean: Option<Tint>) {
+    let full: f32 = if p.bytes { 255.0 } else { 1.0 }
+    let strength = p.settings.brush.strength
+    let plain = mean ?? p.stored(p.paint)
+    for (v, fade) in list {
+        let color = plain
+        let share: f32 = 1.0
+        if p.texture is .Some(t) {
+            let at = p.ground.positions[v.to_u64()]
+            let q = p.view.window.mul(p.view.view.mul(p.object))
+            let d = Dab { mouse: math.Vec2.ZERO, radius: 0.5 * p.settings.brush.size.to_f32(), start_radius: 0.5 * p.settings.brush.size.to_f32() }
+            let c = t.sample(on_screen(q, p.view, at), at, d)
+            color = p.stored(math.Vec3 { x: p.paint.x * c[0], y: p.paint.y * c[1], z: p.paint.z * c[2] })
+            share = c[3]
+        }
+        let alpha = full * fade * strength * share * pressure
+        for i in p.places(v) {
+            let now = p.colors[i]
+            if p.piles_up() { p.set(i, p.blend(now, Tint {}, color, alpha)); continue }
+            let first = p.first(i)
+            if p.laid[i].is_zero() { p.laid[i] = now; p.laid[i].v[3] = 0.0 }
+            p.laid[i] = mix(.Mix, color, p.laid[i], p.laid[i].v[3], p.bytes)
+            p.set(i, p.blend(now, first, p.laid[i], alpha))
+        }
+    }
+}
+
+/// A color as the attribute stores it.
+priv fn VertexPainter.stored(p: VertexPainter, c: math.Vec3) -> Tint {
+    if p.bytes { Tint { v: from_bytes(geonodes.encode_color(c.extend(1.0))) } } else { Tint { v: [c.x, c.y, c.z, 1.0] } }
+}
+
+/// calculate_average_color, from the squares of the colors.
+priv fn VertexPainter.mean(p: VertexPainter, list: [(u32, f32)]) -> Option<Tint> {
+    let sum: [f64; 4] = [0.0; 4]
+    let n: u64 = 0
+    for (v, _) in list {
+        for f in p.ground.faces.span().group(v.to_u64()) {
+            n += 1
+            let c = p.colors[if p.corners { p.ground.corner(f.to_u64(), v) } else { v.to_u64() }].v
+            for i in 0..3 { sum[i] += (c[i] * c[i]).to_f64() }
+        }
+    }
+    if n == 0 { return .None }
+    let out = mean_square(sum, n, p.bytes)
+    out.v[3] = if p.bytes { 255.0 } else { 1.0 }
+    .Some(if p.bytes { p.stored(decoded(out)) } else { out })
+}
+priv fn decoded(c: Tint) -> math.Vec3 { geonodes.decode_color(as_bytes(c.v)).truncate() }
+
+/// do_vpaint_brush_blur_loops and _verts: towards the mean of the faces around.
+priv fn VertexPainter.blur(mut p: VertexPainter, list: [(u32, f32)], pressure: f32) {
+    let full: f32 = if p.bytes { 255.0 } else { 1.0 }
+    for (v, fade) in list {
+        let sum: [f64; 4] = [0.0; 4]
+        let n: u64 = 0
+        let stop = false
+        for f in p.ground.faces.span().group(v.to_u64()) {
+            if p.closed(f) { if p.corners { stop = true; break } else { continue } }
+            for c in p.ground.face_offsets[f.to_u64()].to_u64()..p.ground.face_offsets[f.to_u64() + 1].to_u64() {
+                n += 1
+                let x = p.colors[if p.corners { c } else { p.ground.corner_verts[c].to_u64() }].v
+                for i in 0..4 { sum[i] += (x[i] * x[i]).to_f64() }
+            }
+        }
+        if stop || n == 0 { continue }
+        let mean = mean_square(sum, n, p.bytes)
+        let alpha = full * fade * p.settings.brush.strength * pressure
+        for i in p.places(v) {
+            let first = p.first(i)
+            p.set(i, p.blend(p.colors[i], first, mean, alpha))
+        }
+    }
+}
+
+/// do_vpaint_brush_smear: takes the color from the neighbour that the brush comes from.
+priv fn VertexPainter.pull(mut p: VertexPainter, t: Touch, list: [(u32, f32)], pressure: f32) {
+    if t.first { return }
+    let .Some(dir) = t.motion() else { return }
+    let full: f32 = if p.bytes { 255.0 } else { 1.0 }
+    for (v, fade) in list {
+        let best: f32 = 0.0
+        let from: Option<u64> = .None
+        for f in p.ground.faces.span().group(v.to_u64()) {
+            if p.closed(f) { continue }
+            for c in p.ground.face_offsets[f.to_u64()].to_u64()..p.ground.face_offsets[f.to_u64() + 1].to_u64() {
+                let o = p.ground.corner_verts[c]
+                if o == v { continue }
+                let away = geom.normalize3(flattened(geom.sub3(p.ground.positions[v.to_u64()], p.ground.positions[o.to_u64()]), t.view_normal))
+                let dot = geom.dot3(away, dir)
+                if dot > best { best = dot; from = .Some(if p.corners { c } else { o.to_u64() }) }
+            }
+        }
+        let .Some(source) = from else { continue }
+        let color = p.smear[source]
+        let alpha = full * fade * p.settings.brush.strength * pressure
+        // A vertex is painted once for each of its faces, its corners once each.
+        for f in p.ground.faces.span().group(v.to_u64()) {
+            if p.closed(f) { continue }
+            let i = if p.corners { p.ground.corner(f.to_u64(), v) } else { v.to_u64() }
+            p.set(i, p.blend(p.colors[i], Tint {}, color, alpha))
+            p.smeared.push(i.to_u32())
+        }
+    }
+}
+
+/// Hands the colors that changed to the document.
+pub fn VertexPainter.sync(mut p: VertexPainter, mut d: core.Doc) -> bool {
+    if !p.changed { return false }
+    p.changed = false
+    let m = d.main.meshes.edit_part(p.data, .Attribute(p.name.clone()))
+    let k = m[0].attribute_index(p.name) ?? 0
+    m[0].attributes[k].data = if p.bytes { .ByteColor([as_bytes(c.v) for c in p.colors]) } else { .FloatColor([math.Vec4 { x: c.v[0], y: c.v[1], z: c.v[2], w: c.v[3] } for c in p.colors]) }
+    true
+}

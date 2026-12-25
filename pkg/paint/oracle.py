@@ -289,6 +289,133 @@ def uvs(case):
     return {"out": {"mesh": after}, "changed": after != before}
 
 
+# --- vertex and weight paint ---
+
+MODES = {"vertex": ("VERTEX_PAINT", "vertex_paint"), "weight": ("WEIGHT_PAINT", "weight_paint")}
+MESH_BRUSH = {"use_frontface": "use_frontface", "falloff_shape": "falloff_shape"}
+TOOL = {"use_auto_normalize": "use_auto_normalize", "use_lock_relative": "use_lock_relative", "use_multipaint": "use_multipaint"}
+
+
+def pick(rule, n):
+    """[m, r]: every index with i % m < r."""
+    return [i % rule[0] < rule[1] for i in range(n)]
+
+
+def dress(case, ob):
+    """Colors, groups, selection and bones of a case, from the same small formulas that checks.blood has."""
+    me = ob.data
+    for n, spec in enumerate(case.get("colors", [])):
+        a = me.color_attributes.new(spec.get("name", "Tint"), spec["type"], spec["domain"])
+        for i, d in enumerate(a.data):
+            c = [(i * 37 + n * 50) % 256, (i * 91 + 20) % 256, (i * 53) % 256, (i * 29) % 256 if spec.get("alpha") else 255]
+            if spec["type"] == "BYTE_COLOR":
+                d.color_srgb = [x / 255 for x in c]
+            else:
+                d.color = [x / 255 for x in c]
+    if "colors" in case:
+        me.color_attributes.active_color_index = 0
+    for g, name in enumerate(case.get("groups", [])):
+        group = ob.vertex_groups.new(name=name)
+        for i in range(len(me.vertices)):
+            if (i + g) % 4:
+                group.add([i], ((i * 7 + g * 3) % 11) / 10, "REPLACE")
+        group.lock_weight = name in case.get("locked", [])
+    if case.get("groups"):
+        ob.vertex_groups.active_index = case.get("active_group", 0)
+    if "bones" in case:
+        arm = bpy.data.armatures.new("rig")
+        rig = bpy.data.objects.new("rig", arm)
+        bpy.context.scene.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        for i, name in enumerate(case["bones"]):
+            b = arm.edit_bones.new(name)
+            b.head, b.tail = (i, 0, 0), (i, 0, 1)
+        bpy.ops.object.mode_set(mode="POSE")
+        for b in rig.pose.bones:
+            b.select = b.name in case.get("selected_bones", [])
+            b.bone.use_deform = b.name not in case.get("no_deform", [])
+        ob.modifiers.new("Armature", "ARMATURE").object = rig
+        if not case.get("posing"):
+            bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.context.view_layer.objects.active = ob
+    for name, on in (("verts", me.vertices), ("faces", me.polygons), ("edges", me.edges)):
+        on.foreach_set("select", pick(case.get("select_" + name, [1, 1]), len(on)))
+        if "hide_" + name in case:
+            on.foreach_set("hide", pick(case["hide_" + name], len(on)))
+    me.update()
+
+
+def painted(ob, case):
+    me = ob.data
+    number = lambda size, xs: {"kind": "values", "size": size, "values": [float(x) for x in xs]}
+    out = {}
+    if case["mode"] == "vertex":
+        a = me.color_attributes.active_color
+        out["colors"] = number(4, [x for d in a.data for x in d.color]) if a else {"kind": "text", "text": ["none"]}
+        out["names"] = {"kind": "text", "text": [f"{a.name} {a.domain} {a.data_type}" for a in me.color_attributes]}
+    else:
+        n = len(ob.vertex_groups)
+        rows = [[-1.0] * max(n, 1) for _ in me.vertices]
+        for v in me.vertices:
+            for g in v.groups:
+                rows[v.index][g.group] = g.weight
+        out["weights"] = number(max(n, 1), [x for r in rows for x in r])
+        out["names"] = {"kind": "text", "text": [f"{g.name} {g.lock_weight}" for g in ob.vertex_groups] + [str(ob.vertex_groups.active_index)]}
+    if case.get("selection"):
+        for name, on in (("verts", me.vertices), ("edges", me.edges), ("faces", me.polygons)):
+            for flag in ("select", "hide"):
+                out[f"{flag} {name}"] = number(1, [getattr(x, flag) for x in on])
+    return out
+
+
+def on_mesh(case):
+    """An operator of vertex or weight paint: a stroke, or one that needs none."""
+    ob = subject(case)
+    dress(case, ob)
+    mode, name = MODES[case["mode"]]
+    ts = bpy.context.tool_settings
+    bpy.ops.object.mode_set(mode=mode)
+    ob.data.use_paint_mask = case.get("mask") == "FACE"
+    ob.data.use_paint_mask_vertex = case.get("mask") == "VERT"
+    paint = getattr(ts, name)
+    settings = dict(case.get("settings", {}))
+    made = {n: picture(n, spec) for n, spec in case.get("images", {}).items()}
+    if case.get("library"):
+        # While Shift is held Blender paints with the kind and falloff of the brush before and the rest from
+        # Blur, or crashes. Both are the same brush here.
+        bpy.ops.brush.asset_activate(asset_library_type="ESSENTIALS", relative_asset_identifier=f"brushes/essentials_brushes-mesh_{case['mode']}.blend/Brush/Blur")
+        brush = paint.brush
+        paint.unified_paint_settings.use_unified_size = True
+        paint.unified_paint_settings.size = settings["brush.size"]
+    else:
+        brush = local_brush(paint, mode)
+        setattr(brush, "vertex_brush_type" if case["mode"] == "vertex" else "weight_brush_type", settings.pop("tool", "DRAW"))
+    for k in list(settings):
+        if k in MESH_BRUSH:
+            setattr(brush, MESH_BRUSH[k], settings.pop(k))
+        elif k in TOOL:
+            setattr(ts, TOOL[k], settings.pop(k))
+        elif k == "use_group_restrict":
+            paint.use_group_restrict = settings.pop(k)
+    if not case.get("library"):
+        set_brush(paint, brush, settings, made)
+    bpy.context.view_layer.update()
+    before = painted(ob, case)
+    bpy.ops.ed.undo_push()
+    props = dict(case.get("props", {}))
+    if "at" in case:
+        props["stroke"] = [dict(name="", mouse=(0, 0), mouse_event=(0, 0), location=x[:3], pressure=(*x, 1.0)[3], time=i / 60, is_start=i == 0, size=35, x_tilt=0, y_tilt=0) for i, x in enumerate(case["at"])]
+    elif "stroke" in case:
+        props.update(stroke=samples(case, 35), override_location=True)
+    module, op = case["feature"].split(".")[1:] if case["feature"].startswith("op.") else ("paint", name)
+    result = getattr(getattr(bpy.ops, module), op)(**props)
+    if result != {"FINISHED"} and not case.get("cancels"):
+        raise RuntimeError(str(result))
+    after = painted(ob, case)
+    return {"out": after, "changed": after != before}
+
+
 def answer(args):
     context = bpy.context
     area = max((a for a in context.screen.areas if a.type == "VIEW_3D"), key=lambda a: a.width * a.height)
