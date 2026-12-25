@@ -221,6 +221,9 @@ class BPyOpsCallable:
         if why:
             raise RuntimeError("Operator bpy.ops.%s.poll() failed, context is incorrect" % name + (": " + why if why else ""))
         given = convert(operator_struct(self._name), kw)
+        if name in ("object.mode_set", "object.editmode_toggle", "object.mode_set_with_submode"):
+            from .bones import leaving
+            leaving()
         status, reports = call("ops.call", name, given)
         if name in ("ed.undo", "ed.redo", "ed.undo_history", "wm.open_mainfile", "wm.read_homefile", "wm.revert_mainfile"):
             forget()

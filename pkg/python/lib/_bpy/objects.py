@@ -374,7 +374,7 @@ def renamer(self, value):
         self._path = owner + quoted(new)
 
 
-for _n in ("Modifier.name", "Constraint.name", "Node.name", "VertexGroup.name", "Bone.name", "BoneCollection.name", "TimelineMarker.name"):
+for _n in ("Modifier.name", "Constraint.name", "Node.name", "VertexGroup.name", "TimelineMarker.name"):
     setter(_n)(renamer)
 
 
@@ -466,17 +466,6 @@ def to_mesh_clear(self):
 def update_from_editmode(self):
     from . import bmesh_link
     return bmesh_link.flush(self)
-
-
-@function("Object.convert_space")
-def convert_space(self, pose_bone=None, matrix=None, from_space="WORLD", to_space="WORLD"):
-    m = _matrix.Matrix() if matrix is None else _matrix.make([matrix[r * 4 + c] for c in range(4) for r in range(4)], 4, 4)
-    world = self.matrix_world
-    if from_space == "LOCAL":
-        m = (world @ self.matrix_local.inverted_safe()) @ m
-    if to_space == "LOCAL":
-        m = self.matrix_local @ world.inverted_safe() @ m
-    return m
 
 
 def surface(self, depsgraph):

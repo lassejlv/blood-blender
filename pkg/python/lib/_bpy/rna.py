@@ -268,8 +268,8 @@ class bpy_struct:
             text = repr(embedded()[self._id]) + ".node_tree"
             return text + "." + self._path if self._path else text
         text = "bpy.data.%s[%r]" % (plural_of(self._id), block.name)
-        if self.bl_rna.identifier == "Keyframe":
-            return text + "...Keyframe"
+        if self.bl_rna.identifier in ("Keyframe", "KeyingSetPath"):
+            return text + "..." + self.bl_rna.identifier
         if self.bl_rna.identifier == "NodeLink":
             return text
         if self._path and self.bl_rna.pathless:
