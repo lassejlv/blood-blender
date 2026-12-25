@@ -17,6 +17,15 @@ Blender with a window is started, and it answers one case after the other. A cas
     enter      group nodes that are entered, from the outside in
     before     [operator, properties] that run first; "at" in the properties is a place among the nodes
     props      the properties of the operator. "at", "box", "circle" and "path" instead of them are places among the nodes.
+    offset     nodes slide to the left when one goes into a link
+    strips     what the video sequence editor holds: a colour strip, one with a MODIFIER, an effect with that many inputs, or NONE active
+    size       of a picture that is rendered first, for what looks at the image of a viewer
+    calls      what this program's operator takes instead of the way of the mouse
+    mods       keys that are held while the mouse is dragged
+    type       what is typed into the menu that an operator opens, before the return key
+    menu       whether the end of a drag opens a menu, which is closed again
+    events     what is done with mouse and keyboard: ["move", place], ["click", place, [keys that are held]],
+               ["drag", [places], "LEFT" or "RIGHT", [keys that are held]], ["key", name, [keys that are held]]
     drag       places for an operator that follows the mouse: the button goes down at the first and up at the last
     mouse      a place for an operator that only looks at where the mouse is
     make       {"objects" or another list of bpy.data: [names]} that are there as well. "PKG/" in a directory is the folder of the packages.
@@ -227,7 +236,17 @@ def everything(space, region, case):
     if case["feature"].endswith(("view_all", "view_selected", "same_type_step")):
         (x0, y0), (x1, y1) = region.view2d.region_to_view(0, 0), region.view2d.region_to_view(region.width, region.height)
         out["view"] = [(x0 + x1) / 2, (y0 + y1) / 2, region.width / (x1 - x0)]
-    if has_viewer(case):
+    if "strips" in case:
+        out["strips"] = []
+        for x in bpy.context.scene.sequence_editor.strips_all:
+            out["strips"].append(getattr(getattr(x, "node_group", None), "name", ""))
+            for m in x.modifiers:
+                out["strips"].append("  %s %s%s" % (m.name, getattr(getattr(m, "node_group", None), "name", ""), " active" if m.is_active else ""))
+    if "backimage" in case["feature"]:
+        out["backdrop"] = [space.backdrop_zoom, *space.backdrop_offset]
+    if "viewer_border" in case["feature"]:
+        out["viewer region"] = ["on" if space.node_tree.use_viewer_border else "off"]
+    if has_viewer(case) and case["tree"] == "geometry":
         # It takes the path over the next time it is drawn.
         bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=2)
         sheet = next(a for a in bpy.context.window_manager.windows[0].screen.areas if a.type == "SPREADSHEET")
@@ -253,7 +272,7 @@ def steps(case):
         bpy.data.materials.remove(m)
     for m in list(bpy.data.meshes):
         bpy.data.meshes.remove(m)
-    for m in [*bpy.data.images, *bpy.data.collections]:
+    for m in [*bpy.data.images, *bpy.data.collections, *bpy.data.masks]:
         bpy.data.batch_remove([m])
     for key, names in case.get("make", {}).items():
         for name in names:
@@ -300,6 +319,33 @@ def steps(case):
     yield
     if tree and case["tree"] == "compositor":
         space.node_tree = tree
+    space.insert_offset_direction = "LEFT" if "offset" in case else "RIGHT"
+    if "gltf" in case["feature"]:
+        context.preferences.addons["io_scene_gltf2"].preferences.settings_node_ui = True
+    if "strips" in case:
+        scene, what = context.scene, case["strips"]
+        window.workspace.sequencer_scene = scene
+        scene.sequence_editor_clear()
+        ed = scene.sequence_editor_create()
+        on = ed.strips.new_effect("Color", "COLOR", 1, 1, length=20)
+        if what.startswith("EFFECT"):
+            inputs = [on, ed.strips.new_effect("Color", "COLOR", 2, 1, length=20)] if what == "EFFECT2" else [on]
+            on = ed.strips.new_effect("Compositor", "COMPOSITOR", 3, 1, length=20, **dict(zip(("input1", "input2"), inputs if what != "EFFECT0" else [])))
+        if what == "MODIFIER":
+            on.modifiers.new("Compositor", "COMPOSITOR").node_group = tree
+        ed.active_strip = None if what == "NONE" else on
+    if "size" in case:
+        # Viewers have something to show once a render went through them.
+        eye = bpy.data.objects.new("Eye", bpy.data.cameras.new("Eye"))
+        context.scene.collection.objects.link(eye)
+        context.scene.camera = eye
+        r = context.scene.render
+        r.engine, r.resolution_x, r.resolution_y = "BLENDER_WORKBENCH", *case["size"]
+        space.show_backdrop = True
+        space.backdrop_zoom, space.backdrop_offset = 1.0, (0, 0)
+        bpy.ops.render.render()
+        for _ in range(10):
+            yield
     with context.temp_override(**here):
         for name in case.get("enter", ()):
             t = space.edit_tree
@@ -333,9 +379,86 @@ def steps(case):
         props["path"] = [{"name": "", "loc": to(*p), "time": 0.0} for p in case["path"]]
     # Drawing sets the cursor to where the mouse is.
     space.cursor_location = case.get("cursor", (0, 0))
-    module, name = case["feature"][3:].split(".")
-    operator = getattr(getattr(bpy.ops, module), name)
-    if "drag" in case:
+    if "events" not in case:
+        module, name = case["feature"][3:].split(".")
+        operator = getattr(getattr(bpy.ops, module), name)
+    if "events" in case:
+        answer = {"FINISHED"}
+        with context.temp_override(**here):
+            tool = case["feature"][5:] if case["feature"].startswith("tool.") else "builtin.select_box"
+            bpy.ops.wm.tool_set_by_id(name=tool, space_type="NODE_EDITOR")
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        # The keys of a tool count from the next event after it was set.
+        for _ in range(5):
+            yield
+        last = [region.x + 5, region.y + 5]
+
+        def send(kind, value, mods=(), **more):
+            window.event_simulate(type=kind, value=value, x=last[0], y=last[1], **{m: True for m in mods}, **more)
+
+        def move(p, mods=()):
+            x, y = to(*p)
+            last[:] = [region.x + x, region.y + y]
+            send("MOUSEMOVE", "NOTHING", mods)
+        def play():
+            for what, *e in case["events"]:
+                if what == "move":
+                    move(e[0])
+                    yield
+                elif what == "drag":
+                    button, mods = (e[1] if len(e) > 1 else "LEFT") + "MOUSE", e[2] if len(e) > 2 else ()
+                    move(e[0][0], mods)
+                    yield
+                    yield
+                    send(button, "PRESS", mods)
+                    yield
+                    for a, b in zip(e[0], e[0][1:]):
+                        for k in range(1, 7):
+                            move([a[0] + (b[0] - a[0]) * k / 6, a[1] + (b[1] - a[1]) * k / 6], mods)
+                            yield
+                    yield
+                    send(button, "RELEASE", mods)
+                    yield
+                elif what == "click":
+                    mods = e[1] if len(e) > 1 else ()
+                    move(e[0], mods)
+                    yield
+                    yield
+                    send("LEFTMOUSE", "PRESS", mods)
+                    yield
+                    send("LEFTMOUSE", "RELEASE", mods)
+                    yield
+                    # Two clicks in a row are a double click.
+                    until = time.time() + 0.5
+                    while time.time() < until:
+                        yield
+                elif what == "wait":
+                    until = time.time() + e[0]
+                    while time.time() < until:
+                        yield
+                elif what == "key":
+                    mods = e[1] if len(e) > 1 else ()
+                    letter = {"unicode": e[0].lower()} if len(e[0]) == 1 and not mods else {}
+                    send(e[0], "PRESS", mods, **letter)
+                    yield
+                    send(e[0], "RELEASE", mods)
+                    yield
+                    # A held key that is not let go would count for the next events, even for those of the next case.
+                    for m in mods:
+                        send("LEFT_" + m.upper(), "RELEASE")
+                        yield
+                yield
+                yield
+
+        yield from play()
+        # A tool that was only just chosen can miss a drag. A drag that does nothing does nothing again.
+        for _ in range(3 if case["feature"].startswith("tool.") else 0):
+            with context.temp_override(**here):
+                still = everything(space, region, case) == before
+            if not still:
+                break
+            yield from play()
+    elif "drag" in case:
         points = [(region.x + x, region.y + y) for x, y in (to(*p) for p in case["drag"])]
         mods = {k: True for k in case.get("mods", ())}
         event = lambda kind, value, p, **more: window.event_simulate(type=kind, value=value, x=p[0], y=p[1], **more)
@@ -345,6 +468,17 @@ def steps(case):
         with context.temp_override(**here):
             answer = operator("INVOKE_DEFAULT", **props)
         yield
+        if "type" in case:
+            for letter in case["type"]:
+                event(letter.upper() if letter.isalpha() else "SPACE" if letter == " " else "PERIOD", "PRESS", points[0], unicode=letter)
+                yield
+                yield
+            event("RET", "PRESS", points[0])
+            event("RET", "RELEASE", points[0])
+            yield
+        if "alt" in mods:
+            event("LEFT_ALT", "PRESS", points[0], alt=True)
+            yield
         for p in points[1:]:
             event("MOUSEMOVE", "NOTHING", p, **mods)
             yield
@@ -354,7 +488,14 @@ def steps(case):
             yield
         if case.get("release", True):
             event("LEFTMOUSE", "RELEASE", points[-1], **mods)
+        if "alt" in mods:
+            event("LEFT_ALT", "RELEASE", points[-1])
         for _ in range(4 + int(case.get("wait", 0))):
+            yield
+        if case.get("menu"):
+            event("ESC", "PRESS", points[-1])
+            event("ESC", "RELEASE", points[-1])
+            yield
             yield
     elif "mouse" in case:
         x, y = to(*case["mouse"])
@@ -379,9 +520,9 @@ def steps(case):
     # Where the view starts is not the same on both sides.
     if "view" in out and out["view"] == before["view"]:
         del out["view"]
-    if not case.get("drag"):
+    if not case.get("drag") and "events" not in case:
         # Some operators change the selection and still say that they did nothing.
-        out["status"] = ["FINISHED" if changed else next(iter(answer - {"PASS_THROUGH"}), "PASS_THROUGH")]
+        out["status"] = ["FINISHED" if changed else next(iter(answer - {"PASS_THROUGH"}), "CANCELLED")]
     return {"out": out, "changed": changed}
 
 
