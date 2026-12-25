@@ -1338,6 +1338,10 @@ class BMesh:
         self._check()
         prefix, select, how = name + "(...)", flag01(select), sticky(how)
         self._uv_ready(prefix, how == "SHARED_LOCATION")
+        given = [None if x is None else list(x) for x in given]
+        for x in given:
+            if x and all(hasattr(i, "_bm") and i.is_valid and i._bm is x[0]._bm for i in x) and x[0]._bm is not self:
+                raise ValueError("%s: elements must be from a singe BMesh" % prefix)
         lists = [[] if x is None else elements(self, x, cls, 0, 2 ** 63 - 1, prefix) for cls, x in zip(kinds, given)]
         uv = self.loops.layers.uv
         at = uv.keys().index(uv.active.name) if how == "SHARED_LOCATION" else -1

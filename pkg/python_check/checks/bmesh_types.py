@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 FRESH = True
+# uv_select_flush_shared is asked without a seam in the map: Blender 5.3.1 gives its True or False on as the place where
+# the UVs are, and so compares something else than the UVs.
 SETUP = """
 import bpy, bmesh, math
 from mathutils import Matrix, Vector
@@ -29,11 +31,11 @@ uv = b.loops.layers.uv.new("UV"); w = b.verts.layers.float.new("w")
 b.verts.ensure_lookup_table(); b.edges.ensure_lookup_table(); b.faces.ensure_lookup_table()
 v = b.verts[5]; e = b.edges[4]; f = b.faces[1]; l = f.loops[2]
 def noise(i, k): x = math.sin(i * 12.9898 + k * 78.233) * 43758.5453; return x - math.floor(x)
-def uvs(modes, seed, much=0.4):
-    """A grid with two islands of UVs, a hidden face and some of it selected."""
+def uvs(modes, seed, much=0.4, gap=3):
+    # A grid with two islands of UVs, a hidden face and some of it selected.
     b = grid(4, 3); u = b.loops.layers.uv.new("UV"); look(b)
     for f in b.faces:
-        for l in f.loops: l[u].uv = (l.vert.co.x + (3 if f.index % 4 > 1 else 0), l.vert.co.y)
+        for l in f.loops: l[u].uv = (l.vert.co.x + (gap if f.index % 4 > 1 else 0), l.vert.co.y)
     b.select_mode = modes; b.faces[6].hide_set(seed % 2 == 0)
     s = b.verts if "VERT" in modes else b.edges if "EDGE" in modes else b.faces
     for x in s:
@@ -50,7 +52,7 @@ def mess(b, seed):
     for i, l in enumerate(corners(b)): l.uv_select_vert = noise(i, seed + 1) < .6; l.uv_select_edge = noise(i, seed + 2) < .5
     for i, f in enumerate(b.faces): f.uv_select = noise(i, seed + 3) < .4
     return b
-def every(do, much=0.4): return [(sorted(m), seed, do(uvs(m, seed, much), seed)) for m in ({'VERT'}, {'EDGE'}, {'FACE'}, {'VERT', 'EDGE'}, {'EDGE', 'FACE'}) for seed in range(6)]
+def every(do, much=0.4, gap=3): return [(sorted(m), seed, do(uvs(m, seed, much, gap), seed)) for m in ({'VERT'}, {'EDGE'}, {'FACE'}, {'VERT', 'EDGE'}, {'EDGE', 'FACE'}) for seed in range(6)]
 def then(b, x): return flags(b)
 HOW = ('SHARED_LOCATION', 'DISABLED', 'SHARED_VERTEX')
 """
@@ -86,7 +88,7 @@ T.BMesh()
 every(lambda b, i: [then(b, b.uv_select_sync_from_mesh(sticky_select_mode=h)) for h in HOW])
 every(lambda b, i: [then(b, (mess(b, i), b.uv_select_flush_mode(flush_down=d))) for d in (False, True)])
 every(lambda b, i: [then(b, (mess(b, i), b.uv_select_flush(d))) for d in (False, True)])
-every(lambda b, i: then(b, (mess(b, i), b.uv_select_flush_shared(False))))
+every(lambda b, i: then(b, (mess(b, i), b.uv_select_flush_shared(False))), gap=0)
 every(lambda b, i: then(b, (mess(b, i), b.uv_select_flush_mode(flush_down=True), b.uv_select_sync_to_mesh())))
 every(lambda b, i: [then(b, (b.uv_select_sync_from_mesh(), b.uv_select_foreach_set(d, loop_verts=some(corners(b), i), loop_edges=some(corners(b), i + 9), faces=some(b.faces, i)))) for d in (True, False)], .6)
 every(lambda b, i: [then(b, (b.uv_select_sync_from_mesh(), b.uv_select_foreach_set(d, loop_edges=some(corners(b), i + 9)))) for d in (True, False)], .6)
