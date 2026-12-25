@@ -48,7 +48,7 @@ o = Op(f='-Z', u='Y'); M.axis_conversion_ensure(o, "f", "u"), o.f, o.u
 [(M.axis_conversion_ensure(o, "f", "u"), o.f, o.u) for a in AX for b in AX for o in [Op(f=a, u=b)]]
 """,
     "create_derived_objects": """
-a = add("A", grid()); b = add("B", grid("N")); c = D.collections.new("Col"); c.objects.link(D.objects.new("Q", grid("Z"))); i = add("I"); i.instance_type = 'COLLECTION'; i.instance_collection = c; i.location = (1, 2, 3); C.view_layer.update(); r = M.create_derived_objects(C.evaluated_depsgraph_get(), [a, b, i]); [(o.name, [(x.name, near(m)) for x, m in v]) for o, v in r.items()]
+a = add("A", grid()); b = add("B", grid("N")); c = D.collections.new("Col"); c.objects.link(D.objects.new("Q", grid("Z"))); i = add("I"); i.instance_type = 'COLLECTION'; i.instance_collection = c; i.location = (1, 2, 3); b.instance_type = "VERTS"; k = add("K2", grid("N2")); k.parent = b; k.location = (0, 0, 1); C.view_layer.update(); r = M.create_derived_objects(C.evaluated_depsgraph_get(), [a, b, i, k]); [(o.name, [(x.name, near(m)) for x, m in v]) for o, v in r.items()]
 """,
     "unpack_list": """
 M.unpack_list([(1, 2, 3), (4, 5, 6)]), M.unpack_list([])

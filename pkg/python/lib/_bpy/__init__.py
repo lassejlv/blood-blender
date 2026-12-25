@@ -52,6 +52,7 @@ from .register import (  # noqa: E402,F401
     register_class, unregister_class, resource_path, script_paths, user_resource, blend_paths, flip_name,
     escape_identifier, unescape_identifier, context_members, _bl_owner_id_get, _bl_owner_id_set, _wm_capabilities,
     system_resource, _driver_secure_code_test, _ghost_backend, register_cli_command, unregister_cli_command,
+    finish_operator as _finish_operator,
 )
 
 from .gizmos import (  # noqa: E402,F401
@@ -69,6 +70,7 @@ for _n, _c in list(vars(_external).items()):
             _s = _rna.schema.struct(_n)
             _rna.class_of(_s)
 
+_finish_operator()
 _context.start()
 app = _app.module
 msgbus = _msgbus.module

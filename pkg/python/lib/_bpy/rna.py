@@ -251,6 +251,8 @@ class bpy_struct:
             return "bpy.data.window_managers['WinMan']"
         if self.bl_rna.identifier in ("KeyConfig", "KeyMap", "KeyMapItem"):
             return "bpy.data.window_managers['WinMan']...%s" % self.bl_rna.identifier
+        if self._data is not None and is_operator(self.bl_rna):
+            return "bpy.data.window_managers['WinMan']...%s" % self.bl_rna.identifier
         if not self._id:
             return str(self)
         try:
@@ -279,7 +281,7 @@ class bpy_struct:
         if self._data is not None:
             if is_group(self.bl_rna):
                 from .properties import as_custom
-                return {k: as_custom(self, self.bl_rna.find(k), v) for k, v in self._data.items()}
+                return {k: as_custom(self, self.bl_rna.find(k), v) for k, v in self._data.items() if v != []}
             return self._data.get("custom", {})
         if not supports_custom(self.bl_rna):
             raise TypeError("this type doesn't support IDProperties")
@@ -344,15 +346,20 @@ class bpy_struct:
     def __iter__(self):
         raise TypeError("'%s' object is not iterable" % type(self).__name__)
 
+    def _custom(self, name):
+        if not supports_custom(self.bl_rna):
+            raise TypeError("bpy_struct.%s(): this type doesn't support IDProperties" % name)
+        return self.id_properties_ensure()
+
     def keys(self):
         """Returns the keys of this objects custom properties."""
-        return self.id_properties_ensure().keys()
+        return self._custom("keys").keys()
 
     def values(self):
-        return self.id_properties_ensure().values()
+        return self._custom("values").values()
 
     def items(self):
-        return self.id_properties_ensure().items()
+        return self._custom("items").items()
 
     def get(self, key, default=None, /):
         if not isinstance(key, str):
@@ -484,6 +491,9 @@ class bpy_struct:
         """The ID data-block this data belongs to."""
         if self._path.startswith("shape_keys"):
             return make(class_of(struct("Key")), self._id, "shape_keys")
+        if self._data is not None and is_operator(self.bl_rna):
+            from .context import window_manager
+            return window_manager()
         return block_of(self._id) if self._id else None
 
     @property
@@ -495,9 +505,11 @@ class bpy_struct:
         return None
 
     def __dir__(self):
-        out = set(object.__dir__(self))
+        out = set(getattr(self, "__dict__", ()))
+        out.update(vars(type(self)))
+        out.update(f.identifier for f in self.bl_rna.functions if not f.is_registered)
         out.update(p.identifier for p in self.bl_rna.properties)
-        return sorted(n for n in out if not n in ("_id", "_path", "_data", "_bag", "_store", "_property", "_context"))
+        return sorted(out - OURS)
 
 
 bpy_struct.bl_rna = None
@@ -607,14 +619,22 @@ def socket_type(n, path):
     return "NodeSocket"
 
 
+#: What only this port has on a class.
+OURS = {"_call", "_can", "_given", "_lifted", "_registered", "_key"}
+
+
+def is_operator(s):
+    return any(a.identifier in ("OperatorProperties", "Operator") for a in s.ancestors())
+
+
 def is_group(s):
     """Whether custom and registered properties are in one place, as in a PropertyGroup."""
-    return any(a.identifier in ("PropertyGroup", "OperatorProperties", "Operator") for a in s.ancestors())
+    return any(a.identifier in ("PropertyGroup", "OperatorProperties") for a in s.ancestors())
 
 
 def supports_custom(s):
     for a in s.ancestors():
-        if a.identifier in ("ID", "PropertyGroup", "Bone", "PoseBone", "EditBone", "Node", "NodeSocket", "Strip", "BoneCollection", "ViewLayer", "OperatorProperties", "Operator", "NodesModifier", "TimelineMarker", "AddonPreferences", "AssetMetaData"):
+        if a.identifier in ("ID", "PropertyGroup", "Bone", "PoseBone", "EditBone", "Node", "NodeSocket", "Strip", "BoneCollection", "ViewLayer", "OperatorProperties", "NodesModifier", "TimelineMarker", "AddonPreferences", "AssetMetaData"):
             return True
     return False
 

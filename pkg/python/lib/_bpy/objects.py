@@ -17,6 +17,11 @@ TYPES = {"Mesh": "MESH", "Light": "LIGHT", "Camera": "CAMERA", "Armature": "ARMA
          "GreasePencil": "GREASEPENCIL", "TextCurve": "FONT", "SurfaceCurve": "SURFACE", "Curve": "CURVE"}
 
 
+@getter("Object.is_instancer")
+def is_instancer(self):
+    return self.instance_type != "NONE"
+
+
 @getter("Object.type")
 def object_type(self):
     data = call("doc.get", self._id, "data")
@@ -812,14 +817,67 @@ sources["Depsgraph.ids"] = sources["Depsgraph.objects"]
 sources["Depsgraph.updates"] = CollectionSource(lambda s: 0, lambda s, i: None)
 
 
-def instance(i):
-    ob = visible_objects()[i]
-    return make(class_of(struct("DepsgraphObjectInstance")), 0, "", {
-        "object": ob, "instance_object": None, "parent": None, "is_instance": False, "show_self": True, "show_particles": True,
-        "matrix_world": matrix_world(ob), "random_id": 0, "persistent_id": [2147483647] * 8, "orco": [0.0] * 3, "uv": [0.0] * 2})
+def hash_two(x, y):
+    """BLI_hash_int_2d"""
+    a = b = c = 0xdeadbeef + (2 << 2) + 13
+    a, b = a + x & 0xffffffff, b + y & 0xffffffff
+
+    def turn(v, k):
+        return (v << k | v >> 32 - k) & 0xffffffff
+    c = (c ^ b) - turn(b, 14) & 0xffffffff
+    a = (a ^ c) - turn(c, 11) & 0xffffffff
+    b = (b ^ a) - turn(a, 25) & 0xffffffff
+    c = (c ^ b) - turn(b, 16) & 0xffffffff
+    a = (a ^ c) - turn(c, 4) & 0xffffffff
+    b = (b ^ a) - turn(a, 14) & 0xffffffff
+    return (c ^ b) - turn(b, 24) & 0xffffffff
 
 
-sources["Depsgraph.object_instances"] = CollectionSource(lambda s: len(visible_objects()), lambda s, i: instance(i))
+def hash_text(text):
+    """BLI_hash_string, where a byte above 127 counts as negative."""
+    h = 0
+    for c in text.encode():
+        h = h * 37 + (c - 256 if c > 127 else c) & 0xffffffff
+    return h
+
+
+NO_ID = 0x7fffffff
+
+
+def instances(graph):
+    """What `DEG_iterator_objects_next` goes through: every visible object, and after it what it copies."""
+    out = []
+    for ob in visible_objects():
+        if not ob.is_instancer or ob.show_instancer_for_viewport:
+            out.append({"object": ob, "instance_object": None, "parent": None, "is_instance": False, "matrix_world": matrix_world(ob),
+                        "random_id": 0, "persistent_id": [0] * 8})
+        if not ob.is_instancer:
+            continue
+        root = hash_two(hash_text(ob.name), 0)
+        for copy, world, ids in call("scene.instances", ob._id & ~EVALUATED):
+            shown = make(type(ob), copy._id | EVALUATED, "")
+            h = hash_text(shown.name)
+            for i in ids:
+                h = hash_two(h, i)
+            h ^= root
+            out.append({"object": shown, "instance_object": shown, "parent": ob, "is_instance": True, "matrix_world": world,
+                        "random_id": h - (1 << 32) if h >> 31 else h, "persistent_id": (ids + [NO_ID] * 8)[:8]})
+    return out
+
+
+def count_instances(graph):
+    graph._data["instances"] = instances(graph)
+    return len(graph._data["instances"])
+
+
+def instance(graph, i):
+    if "instances" not in graph._data:
+        count_instances(graph)
+    return make(class_of(struct("DepsgraphObjectInstance")), 0, "", dict(
+        graph._data["instances"][i], show_self=True, show_particles=True, orco=[0.0] * 3, uv=[0.0] * 2))
+
+
+sources["Depsgraph.object_instances"] = CollectionSource(count_instances, instance)
 
 
 # Lights and cameras

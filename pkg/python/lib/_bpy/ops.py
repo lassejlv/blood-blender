@@ -297,22 +297,51 @@ def convert(s, kw):
 
 
 def as_string(name, all_args=True):
+    from .rna import class_of, make
     s = operator_struct(name)
-    parts = []
-    for p in s.own.values():
-        if p.identifier.startswith("bl_"):
-            continue
-        v = p.start()
-        if isinstance(v, list):
-            v = tuple(v)
-        parts.append("%s=%s" % (p.identifier, format_value(v)))
-    return "bpy.ops.%s(%s)" % (lower(name), ", ".join(parts))
+    fresh = make(class_of(s), 0, "", {})
+    return "bpy.ops.%s(%s)" % (lower(name), ", ".join("%s=%s" % (p.identifier, value_text(fresh, p)) for p in s.own.values() if not p.identifier.startswith("bl_")))
 
 
-def format_value(v):
-    if isinstance(v, tuple):
-        return "(%s)" % ", ".join(format_value(x) for x in v)
-    return "%g" % v if isinstance(v, float) else repr(v)
+def value_text(obj, p):
+    """`RNA_property_as_string`."""
+    v = getattr(obj, p.identifier)
+    if p.type == "STRING":
+        return '"%s"' % escape(v)
+    if p.type == "ENUM":
+        if p.is_enum_flag:
+            return "{%s}" % ", ".join("'%s'" % i.identifier for i in p.enum_items if i.identifier in v) if v else "set()"
+        return "'%s'" % v if v else "'<UNKNOWN ENUM>'"
+    if p.type == "POINTER":
+        return struct_text(v)
+    if p.type == "COLLECTION":
+        return "[%s]" % ", ".join(struct_text(x) for x in v)
+    return number_text(v)
+
+
+def number_text(v):
+    if isinstance(v, float):
+        return "%g" % v
+    if isinstance(v, (bool, int)):
+        return str(v)
+    v = [number_text(x) for x in v]
+    return "(%s%s)" % (", ".join(v), ", " if len(v) == 1 else "")
+
+
+def struct_text(v):
+    from .rna import class_of
+    if v is None:
+        return "None"
+    if v.bl_rna.is_id:
+        return repr(v)
+    names = [p.identifier for p in v.bl_rna.properties if p.identifier != "rna_type"]
+    if "name" in names[:1] and isinstance(v, class_of(schema.struct("PropertyGroup"))):
+        names.append("name")
+    return "{%s}" % ", ".join('"%s":%s' % (n, value_text(v, v.bl_rna.find(n))) for n in names)
+
+
+def escape(text):
+    return "".join({"\\": "\\\\", '"': '\\"', "\t": "\\t", "\n": "\\n", "\r": "\\r", "\a": "\\a", "\b": "\\b", "\f": "\\f"}.get(c, c) for c in text)
 
 
 def create_function(module, func):

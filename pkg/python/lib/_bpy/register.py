@@ -6,7 +6,7 @@ import os
 import sys
 
 from . import ops, schema
-from .rna import Method, PropertyDeferred, Slot, bpy_struct, class_of, struct
+from .rna import Method, PropertyDeferred, Slot, bpy_struct, class_of, function, getter, make, struct
 
 #: What can be registered: the identifier that finds it, and whether it has to be there.
 KINDS = ("Operator", "Panel", "Menu", "Header", "UIList", "PropertyGroup", "AddonPreferences", "NodeTree", "Node", "NodeSocket", "NodeTreeInterfaceSocket", "RenderEngine",
@@ -76,7 +76,7 @@ def lift(cls):
     here the properties of the type would hide them."""
     lifted = []
     for name in dir(cls):
-        if not name.startswith("bl_") or name == "bl_rna" or name in cls.__dict__:
+        if not name.startswith("bl_") or name.startswith("bl_rna") or name in cls.__dict__:
             continue
         for c in cls.__mro__:
             v = c.__dict__.get(name, Slot)
@@ -122,7 +122,7 @@ def register_class(cls, /):
         old = found.get((kind, key))
         if old is not None:
             unregister_class(old)
-    s = schema.define(identifier, base.identifier, label, text)
+    s = schema.define(identifier, base.identifier, *((identifier, "") if kind in ("Operator", "Macro") else (label, text)))
     s.py_class = cls
     type.__setattr__(cls, "bl_rna", s)
     type.__setattr__(cls, "_registered", True)
@@ -137,9 +137,12 @@ def register_class(cls, /):
         raise
     if kind in ("Operator", "Macro"):
         # What an operator is called with has a type of its own, so that the class only lists what every operator has.
-        of = schema.Struct(identifier, {"n": cls.__name__, "d": text, "b": "OperatorProperties", "p": []})
+        of = schema.Struct(identifier, {"n": label, "d": text, "b": "OperatorProperties", "p": []})
+        s.translation_context = "Operator"
+        of.translation_context = getattr(cls, "bl_translation_context", None) if isinstance(getattr(cls, "bl_translation_context", None), str) else "Operator"
         for name in list(s.own):
             of.add(s.own.pop(name))
+            type.__delattr__(cls, name)
         type.__setattr__(cls, "_given", of)
         type.__setattr__(cls, "bl_idname", identifier)
         type.__setattr__(cls, "_call", classmethod(call_macro if kind == "Macro" else call_operator))
@@ -165,8 +168,7 @@ def unregister_class(cls, /):
     if hasattr(cls, "unregister"):
         cls.unregister()
     s = cls.__dict__["bl_rna"]
-    given = cls.__dict__.get("_given")
-    for name in given.own if given else s.own:
+    for name in s.own:
         if name in cls.__dict__:
             type.__delattr__(cls, name)
     if s.identifier in ops.registered:
@@ -214,26 +216,31 @@ def new_operator(cls, kw):
     own = {k: v for k, v in kw.items()}
     self = object.__new__(cls)
     self._id, self._path = 0, ""
-    self._data = {}
+    given = {}
+    self._data = {"properties": given, "reports": Reports()}
+    props = self.properties
     from .rna import checked
     for k, v in own.items():
         p = cls._given.own.get(k)
         if p is None:
             raise TypeError('%s: keyword "%s" unrecognized' % (PREFIX, k))
         if p.type == "COLLECTION":
-            self._data[k] = [dict(x) for x in v]
+            for x in v:
+                if "name" not in x:
+                    raise TypeError('%s %s.%s error converting a member of a collection from a dicts into an RNA collection, failed with: TypeError: '
+                                    'Converting a Python list to an RNA collection: keyword "name" missing' % (PREFIX, cls._given.identifier, k))
+            given[k] = [dict(x) for x in v]
         elif p.type == "POINTER" and not p.fixed_type.is_id:
-            self._data[k] = dict(v)
+            given[k] = dict(v)
         elif hasattr(p, "items_from"):
             from .properties import assign
-            assign(self, p, v, PREFIX)
+            assign(props, p, v, PREFIX)
         else:
             v = checked(v, p, PREFIX, cls._given)
             if p.type == "FLOAT":
                 from mathutils._base import single
                 v = single(v) if p.is_array else single([v])[0]
-            self._data[k] = v
-    self._data["reports"] = Reports()
+            given[k] = v
     init = cls.__init__
     if init is not bpy_struct.__init__:
         init(self)
@@ -308,9 +315,59 @@ def finish_operator():
     cls = class_of(struct("Operator"))
     type.__setattr__(cls, "report", report)
     type.__setattr__(cls, "poll_message_set", classmethod(poll_message_set))
-    type.__setattr__(cls, "has_reports", property(lambda self: bool(self._data.get("reports"))))
-    type.__setattr__(cls, "properties", property(lambda self: self))
     type.__setattr__(cls, "is_repeat", lambda self: False)
+    # The methods in `_bpy_types.py` look the properties up for every attribute, also for those that the look-up needs.
+    for name in ("__getattribute__", "__setattr__", "__delattr__"):
+        type.__setattr__(cls, name, through_properties(name))
+
+
+def through_properties(name):
+    plain = getattr(bpy_struct, name)
+
+    def f(self, attr, *value):
+        given = getattr(type(self), "_given", None) if attr[:1] != "_" else None
+        if given is not None and (attr in given.own or attr == "rna_type"):
+            return getattr(properties_of(self), name)(attr, *value)
+        return plain(self, attr, *value)
+    f.__name__ = name
+    return f
+
+
+@getter("Operator.properties")
+def properties_of(self):
+    given = getattr(type(self), "_given", None)
+    if given is None:
+        return None
+    return make(class_of(given), 0, "", self._data.setdefault("properties", {}))
+
+
+@getter("Operator.has_reports")
+def has_reports(self):
+    return bool(self._data.get("reports"))
+
+
+@getter("Operator.name")
+def operator_name(self):
+    return type(self)._given.name
+
+
+@getter("Operator.bl_description")
+def operator_description(self):
+    return type(self)._given.description
+
+
+_last = {}
+
+
+@function("WindowManager.operator_properties_last")
+def operator_properties_last(self, operator):
+    s = ops.operator_struct(ops.upper(operator))
+    return None if s is None else make(class_of(s), 0, "", _last.setdefault(s.identifier, {}))
+
+
+@getter("Operator.bl_cursor_pending")
+def operator_cursor(self):
+    return ""
 
 
 def poll_message_set(cls, message, *args):
@@ -519,5 +576,3 @@ def unregister_cli_command(handle, /):
         raise ValueError("The command has already been removed")
     del commands[handle.id]
 
-
-finish_operator()
