@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """What Blender's editors hold after an operator, for the checks in parity.json."""
+import os
+import shutil
+import tempfile
 import bpy
 import drivers
 import items
@@ -45,3 +48,80 @@ def spreadsheet(case, w):
         status = [sorted(getattr(bpy.ops.spreadsheet, name)(**case.get("props", {})))[0] for _ in range(case.get("times", 1))]
         after = sheet_state(space)
     return {"out": {"space": items.text(after), "status": items.text(status)}, "changed": before != after}
+
+
+TEXT_SPACE = ("top", "use_overwrite", "use_find_all", "use_find_wrap", "use_match_case", "find_text", "replace_text",
+              "show_line_numbers", "show_word_wrap", "show_syntax_highlight", "tab_width")
+
+
+def text_lines(text):
+    return ["%s|%s" % (text.name, "%s %s %s %s" % (
+        text.current_line_index, text.current_character, text.select_end_line_index, text.select_end_character)),
+        "path %s memory %s dirty %s %s" % (os.path.basename(text.filepath), text.is_in_memory, text.is_dirty, text.indentation)] + [
+        "%s" % line.body for line in text.lines]
+
+
+def texts_state(space):
+    out = {"active": items.text([space.text.name if space.text else "", *[
+        "%s %s" % (k, shown(getattr(space, k))) for k in TEXT_SPACE]])}
+    for text in bpy.data.texts:
+        out["text " + text.name] = items.text(text_lines(text))
+    return out
+
+
+def text(case, w):
+    folder = tempfile.mkdtemp()
+    for name, body in case.get("files", {}).items():
+        with open(os.path.join(folder, name), "w", encoding="utf-8", newline="") as f:
+            f.write(body)
+    for t in list(bpy.data.texts):
+        bpy.data.texts.remove(t)
+    texts = []
+    for spec in case.get("texts", []):
+        if "load" in spec:
+            t = bpy.data.texts.load(os.path.join(folder, spec["load"]))
+            if "body" in spec:
+                t.write(spec["body"])
+        else:
+            t = bpy.data.texts.new(spec.get("name", "Text"))
+            t.from_string(spec.get("body", ""))
+        t.indentation = spec.get("indentation", "SPACES")
+        if "path" in spec:
+            t.filepath = os.path.join(folder, spec["path"])
+        t.select_set(*spec.get("select", (0, 0, 0, 0)))
+        texts.append(t)
+    objects = set(bpy.data.objects)
+    with drivers.window_override("TEXT_EDITOR"):
+        space = bpy.context.space_data
+        space.text = texts[case.get("active", 0)] if texts else None
+        items.set_props(space, dict(use_find_all=False, use_find_wrap=False, use_match_case=False, find_text="",
+                                    replace_text="", use_overwrite=False, top=0, tab_width=4))
+        items.set_props(space, case.get("space"))
+        if "clipboard" in case:
+            bpy.context.window_manager.clipboard = case["clipboard"]
+        before = texts_state(space)
+        name = case["feature"].split(".")[-1]
+        props = {k: v.replace("//", folder + "/") if isinstance(v, str) else v for k, v in case.get("props", {}).items()}
+        status = []
+        for _ in range(case.get("times", 1)):
+            try:
+                status.append(sorted(getattr(bpy.ops.text, name)(**props))[0])
+            except RuntimeError as error:
+                status.append("ERROR")
+        out = texts_state(space)
+        changed = before != out
+        if case.get("read_clipboard"):
+            out["clipboard"] = items.text(bpy.context.window_manager.clipboard.split("\n"))
+            changed = True
+    for name in case.get("read_files", []):
+        with open(os.path.join(folder, name), encoding="utf-8", newline="") as f:
+            body = f.read()
+        out["file " + name] = items.text(body.split("\n"))
+        changed = changed or body != case.get("files", {}).get(name)
+    made = sorted((o for o in bpy.data.objects if o not in objects), key=lambda o: o.name)
+    if made:
+        changed = True
+        out["objects"] = items.text(["%s %s|%s" % (o.name, " ".join(number(round(x, 5) + 0.0) for x in o.location), o.data.body.replace("\n", "/")) for o in made])
+    out["status"] = items.text(status)
+    shutil.rmtree(folder)
+    return {"out": out, "changed": changed}
