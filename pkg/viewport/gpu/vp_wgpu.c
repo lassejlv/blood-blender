@@ -29,7 +29,7 @@ __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"wgpu_native\"\n.previo
 #define GROUPS 512u
 
 typedef struct { WGPUBuffer buf; uint64_t size; } Buffer;
-typedef struct { WGPUTexture tex; WGPUTextureView view; uint32_t w, h, layers, format, kind; } Texture;
+typedef struct { WGPUTexture tex; WGPUTextureView view; uint32_t w, h, layers, format, kind, mip, layer; } Texture; // mip and layer: where a view starts
 typedef struct { WGPURenderPipeline pso; WGPUComputePipeline cso; WGPUBindGroupLayout layout; uint32_t mask; uint64_t id; } Pipeline;
 
 typedef enum { SLOT_NONE, SLOT_BUFFER, SLOT_TEXTURE, SLOT_SAMPLER, SLOT_BYTES } SlotKind;
@@ -296,7 +296,9 @@ uint64_t vp_texture_view(uint64_t h, uint64_t tex, uint32_t kind, uint32_t mip, 
     if (!h || !t) return 0;
     wgpuTextureAddRef(t->tex);
     uint32_t w = t->w >> mip, ht = t->h >> mip;
-    return wrap(t->tex, kind, w ? w : 1, ht ? ht : 1, kind == VP_KIND_2D ? 1 : t->layers, mip, 1, layer, t->format);
+    uint64_t made = wrap(t->tex, kind, w ? w : 1, ht ? ht : 1, kind == VP_KIND_2D ? 1 : t->layers, mip, 1, layer, t->format);
+    if (made) { PTR(Texture, made)->mip = mip; PTR(Texture, made)->layer = kind == VP_KIND_2D ? layer : 0; }
+    return made;
 }
 uint32_t vp_texture_write_mip(uint64_t h, uint64_t tex, uint32_t mip, uint32_t layer, const uint8_t *bytes, size_t len) {
     Texture *t = PTR(Texture, tex);
@@ -720,7 +722,8 @@ uint64_t vp_texture_read(uint64_t h, uint64_t tex, uint32_t x, uint32_t y, uint3
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
     WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     from.texture = t->tex;
-    from.origin = (WGPUOrigin3D){ x, y, 0 };
+    from.mipLevel = t->mip;
+    from.origin = (WGPUOrigin3D){ x, y, t->layer };
     if (t->format == VP_FMT_DEPTH32F) from.aspect = WGPUTextureAspect_DepthOnly;
     WGPUTexelCopyBufferInfo to = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
     to.buffer = g->read_buf;
