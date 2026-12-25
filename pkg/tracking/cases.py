@@ -330,6 +330,13 @@ MOVING = [["clip.solve_camera", {}], ["solution", {"bundles": BUNDLES, "cameras"
 tracks("constraint_to_fcurve", *[{"clip": SOLVABLE, "steps": MOVING, "world": w, "frame": 4} for w in (
     world({**CAMERA, "select": True, "constraints": SOLVER}), world(RIG, {**CAMERA, "parent": "Rig", "select": True, "constraints": SOLVER}), world({**CAMERA, "props": {"location": [1.5, -4.0, 2.0], "rotation_mode": "QUATERNION", "rotation_quaternion": [0.8, 0.6, 0, 0]}, "select": True, "constraints": SOLVER}),
     follow(), follow(use_3d_position=True), follow(use_active_clip=False, clip=1), follow(use_active_clip=False), follow(object="Nothing"), world({**CAMERA, "constraints": SOLVER}), world({**CAMERA, "select": True}, {**THING, "select": True}))], **SOLVED_TOO)
+SOLVE = [["clip.solve_camera", {}]]
+SUN, BOX = {"name": "Sun", "kind": "LIGHT"}, {"name": "Box", "kind": "MESH"}
+tracks("setup_tracking_scene", *[{"clip": SOLVABLE, "steps": SOLVE, "world": w} for w in (
+    world(camera=None, clip=False), PLAIN, world({**CAMERA, "constraints": SOLVER * 2}, SUN, BOX, layers=["Second"], tree="Old", sky="Day"),
+    world(CAMERA, {**BOX, "collection": "Stuff"}), world({**CAMERA, "collection": "One"}, {**BOX, "collection": "background"}, {**THING, "collection": "background"}),
+    world(CAMERA, {**BOX, "name": "Floor", "custom": {"is_ground": True}}, layers=["Foreground"]))],
+    {"clip": SOLVABLE, "steps": SOLVE + [["clip.setup_tracking_scene", {}]], "world": PLAIN}, {"clip": {**SOLVABLE, "camera": {**SOLVABLE["camera"], "principal_point": [0.1, -0.05], "k1": 0.01}}, "steps": FILMED, "world": PLAIN, "space": {}}, **SOLVED_TOO)
 OWN = {"correlation_min": 0.5, "frames_limit": 7, "pattern_match": "PREV_FRAME", "margin": 12, "motion_model": "Affine", "use_brute": False, "use_normalization": True, "use_mask": True, "use_red_channel": False, "weight": 0.25}
 tracks("track_settings_as_default", {"clip": clip(D=OWN), "active": "D"}, {"clip": clip(A=OWN), "active": "A", "frame": 5}, {"clip": clip(), "active": "C", "frame": 30, "steps": [["area", ["C", 9, [[-0.2, -0.1], [0.2, -0.05], [0.25, 0.1], [-0.1, 0.2]], [-0.3, -0.3], [0.3, 0.4]]]]})
 tracks("track_settings_to_track", {"clip": picked("A", "B", "C", D=OWN), "active": "D", "frame": 5}, {"clip": clip(A=on("anchor"), B=on("search"), C={**OWN, **WHOLE}, E={"hide": True, **WHOLE}), "active": "C", "frame": 7, "steps": [["area", ["C", 7, [[-0.2, -0.1], [0.2, -0.05], [0.25, 0.1], [-0.1, 0.2]], [-0.3, -0.3], [0.3, 0.4]]]]},

@@ -341,12 +341,19 @@ def make_world(spec, clip):
     """Objects around a clip: "objects" with a "name", a "kind", "props", a "parent" and "constraints"."""
     scene, made = bpy.context.scene, {}
     for x in spec["objects"]:
-        data = {"CAMERA": bpy.data.cameras, "MESH": bpy.data.meshes}.get(x.get("kind"))
-        ob = made[x["name"]] = bpy.data.objects.new(x["name"], data.new(x["name"]) if data is not None else None)
-        scene.collection.objects.link(ob)
+        data = {"CAMERA": bpy.data.cameras, "MESH": bpy.data.meshes, "LIGHT": bpy.data.lights}.get(x.get("kind"))
+        ob = made[x["name"]] = bpy.data.objects.new(x["name"], data.new(x["name"], **({"type": "POINT"} if x["kind"] == "LIGHT" else {})) if data is not None else None)
+        if "collection" not in x:
+            scene.collection.objects.link(ob)
+        else:
+            if x["collection"] not in bpy.data.collections:
+                scene.collection.children.link(bpy.data.collections.new(x["collection"]))
+            bpy.data.collections[x["collection"]].objects.link(ob)
         for k, v in x.get("props", {}).items():
             setattr(ob, k, v)
         ob.select_set(x.get("select", False))
+        for k, v in x.get("custom", {}).items():
+            ob[k] = v
         if "parent" in x:
             ob.parent = made[x["parent"]]
     for x in spec["objects"]:
@@ -360,6 +367,12 @@ def make_world(spec, clip):
                 elif k != "type":
                     setattr(con, k, clip if k == "clip" else made[v] if k in ("camera", "depth_object") else v)
     scene.camera = made.get(spec.get("camera"))
+    for name in spec.get("layers", ()):
+        scene.view_layers.new(name)
+    if "tree" in spec:
+        scene.compositing_node_group = bpy.data.node_groups.new(spec["tree"], "CompositorNodeTree")
+    if "sky" in spec:
+        scene.world = bpy.data.worlds.new(spec["sky"])
     bpy.context.view_layer.objects.active = made.get(spec.get("active"))
     scene.active_clip = clip if spec.get("clip") else None
     scene.render.resolution_x, scene.render.resolution_y = 640, 480
@@ -418,6 +431,7 @@ def put_solution(clip, spec):
         start = ctypes.c_uint64.from_address(ob.as_pointer() + 152).value
         for i, (frame, m) in enumerate(spec["cameras"]):
             ctypes.c_int.from_address(start + 72 * i).value = frame
+            ctypes.c_float.from_address(start + 72 * i + 4).value = 0
             (ctypes.c_float * 16).from_address(start + 72 * i + 8)[:] = m
         assert [c.frame for c in ob.reconstruction.cameras] == [c[0] for c in spec["cameras"]]
 
@@ -444,6 +458,38 @@ def dump_world(w, clip):
     c = scene.camera.data if scene.camera and scene.camera.type == "CAMERA" else None
     out["background"] = items.text(["%s %d %d %s %d" % (b.source, b.clip == clip, b.use_camera_clip, b.clip_user.proxy_render_size, b.clip_user.use_render_undistorted) for b in c.background_images] + ["shown=%d" % c.show_background_images] if c else [])
     return {"world " + k: v for k, v in out.items()}
+
+
+def dump_setup(w):
+    """What clip.setup_tracking_scene makes, but for the objects."""
+    scene, out = bpy.context.scene, {}
+    world, r = scene.world, scene.render
+    out["layers"] = items.text(["%s sky=%d %s" % (l.name, l.use_sky, " ".join("%s:%d%d" % (c.name, c.holdout, c.indirect_only) for c in sorted(l.layer_collection.children, key=lambda c: c.name))) for l in scene.view_layers] + [bpy.context.view_layer.name, "blur=%d" % r.use_motion_blur])
+    out["collections"] = items.text(["%s: %s" % (c.name, " ".join(sorted(o.name for o in c.objects))) for c in sorted(scene.collection.children, key=lambda c: c.name)] + [" ".join(sorted(o.name for o in scene.collection.objects))])
+    out["world"] = items.values([world.light_settings.distance, world.light_settings.ao_factor], w) if world else items.text([])
+    trees = [world.node_tree if world else None, scene.compositing_node_group]
+    for name, tree in zip(("world nodes", "nodes"), trees):
+        def said(n):
+            words = [n.bl_idname, n.name, "%g %g" % tuple(n.location)]
+            for key in ("scene", "clip"):
+                if getattr(n, key, None):
+                    words.append(key)
+            if n.bl_idname == "CompositorNodeRLayers":
+                words.append(n.layer)
+            if n.bl_idname in ("CompositorNodeMovieDistortion", "CompositorNodeScale"):
+                words.append(n.inputs["Type"].default_value)
+            return " ".join(words)
+        out[name] = items.text([tree.name if name == "nodes" else "", *(said(n) for n in tree.nodes)] if tree else [])
+        out[name + " links"] = items.text(sorted("%s.%s > %s.%s" % (l.from_node.name, l.from_socket.name, l.to_node.name, l.to_socket.name) for l in tree.links) if tree else [])
+    out["trees"] = items.text(sorted("%s fake=%d" % (t.name, t.use_fake_user) for t in bpy.data.node_groups))
+    out["effects"] = items.text(["%s %s" % (e.name, e.is_active) for e in scene.compositor_effects])
+    out["catchers"] = items.text(sorted("%s %d %s" % (o.name, o.is_shadow_catcher, o.get("is_ground")) for o in scene.objects))
+    meshes = [o.data for o in sorted(scene.objects, key=lambda o: o.name) if o.type == "MESH"]
+    out["faces"] = items.values([i for m in meshes for p in m.polygons for i in p.vertices], w, 4)
+    out["edges"] = items.text(sorted("%d %d" % tuple(sorted(e.vertices)) for m in meshes for e in m.edges))
+    c = scene.camera.data if scene.camera else None
+    out["lens"] = items.values([c.sensor_width, c.lens, c.shift_x, c.shift_y, c.sensor_fit == "HORIZONTAL"], w) if c else items.text([])
+    return {"setup " + k: v for k, v in out.items()}
 
 
 def scale_interface():
@@ -632,7 +678,7 @@ def tracks_on(case, w, top=None):
                 if name == "clip.rebuild_proxy":
                     settle(top, clip)
         region = list_tracks(case)
-        look = lambda: {**dump_clip(clip, w), **dump_space(w, clip), **(opened(w) if case["feature"] in ("op.clip.open", "op.clip.reload") else {}), **(plane_image(w, clip) if case["feature"].endswith("_plane_marker") else {}), **(dump_world(w, clip) if "world" in case else {})}
+        look = lambda: {**dump_clip(clip, w), **dump_space(w, clip), **(opened(w) if case["feature"] in ("op.clip.open", "op.clip.reload") else {}), **(plane_image(w, clip) if case["feature"].endswith("_plane_marker") else {}), **(dump_world(w, clip) if "world" in case else {}), **(dump_setup(w) if case["feature"].endswith("setup_tracking_scene") else {})}
         with bpy.context.temp_override(region=region):
             before = look(), scene.frame_current
         try:
