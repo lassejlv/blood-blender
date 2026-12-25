@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Python scripts that work on a document, as Blender runs them.
+namespace python
+
+pub extern service Host {
+    fn open(@ptr library: [u8], @ptr home: [u8], @ptr path: [u8]) -> u64 = "bpyc_open"
+    fn error(@ptr mut into: [u8], len: u64) = "bpyc_error"
+    fn start(@ptr job: [u8], len: u64) -> u32 = "bpyc_start"
+    fn resume() -> u32 = "bpyc_resume"
+    fn len(calling: u32) -> u64 = "bpyc_len"
+    fn take(calling: u32, @ptr mut into: [u8], len: u64) = "bpyc_take"
+    fn reply(@ptr answer: [u8], len: u64) = "bpyc_reply"
+}
+
+/// The interpreter, and what scripts keep in this program: meshes being edited, search trees.
+pub struct Python {
+    /// Where Python was found; empty before the first script.
+    priv folder: str = "",
+    priv objects: Objects = Objects {},
+    /// How many scripts and expressions are running inside each other.
+    priv depth: u64 = 0,
+}
+
+pub fn Python.new() -> Python { Python {} }
+
+/// How a script ended.
+@derive(Eq, Show)
+pub struct Outcome {
+    /// What it printed, when that was asked for.
+    printed: str = "",
+    /// The traceback of the exception that ended it, or nothing.
+    error: str = "",
+    /// What it gave to `sys.exit`, 0 without that and 1 after an exception.
+    status: i64 = 0,
+    /// The value of the last line, when that is an expression, as `repr` writes it.
+    value: str = "",
+}
+
+/// Where scripts come from and how they run.
+pub struct Script {
+    /// The file it is in, or what to call it in a traceback.
+    path: str = "<script>",
+    text: str,
+    /// What the script finds in `sys.argv`.
+    argv: Vec<str> = [],
+    /// Whether to keep what it prints instead of writing it to standard output.
+    capture: bool = false,
+    /// What the undo step is called.
+    label: str = "Run Python Script",
+}
+
+/// The folder that `fetch.sh` fills: beside the program, in the resources of a Mac app, or in the
+/// person's own data folder.
+pub fn find_folder() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ops.Error } {
+    let places: Vec<str> = []
+    if std.sys.Env.var_non_empty("BLOOD_BLENDER_PYTHON") is .Some(p) { places.push(p) } else {
+        let own = parent(std.sys.Process.self_path() ?? "")
+        places.push("$own/python")
+        places.push("$own/../Resources/python")
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        places.push(if std.os.macos() { "$home/Library/Application Support/blood-blender/python" } else { "${std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"}/blood-blender/python" })
+    }
+    for p in places { if std.sys.Fs.exists("$p/version") ?? false { return p.clone() } }
+    fail .Failed("scripts need Python, which is not installed here. Run pkg/python/fetch.sh from the source of blood-blender: it puts Python, NumPy and Blender's scripts into ${places[places.len() - 1]} (looked in ${std.text.join(places, ", ")})")
+}
+
+/// The Python files of this package: beside the program, or where the source is.
+priv fn find_library(folder: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ops.Error } {
+    let own = parent(std.sys.Process.self_path() ?? "")
+    for p in [std.sys.Env.var_non_empty("BLOOD_BLENDER_PYTHON_LIB") ?? "", "$folder/blood", "$own/../pkg/python/lib", "pkg/python/lib"] {
+        if p != "" && (std.sys.Fs.exists("$p/blood_host.py") ?? false) { return p.clone() }
+    }
+    fail .Failed("Python is in $folder, but the files of blood-blender for it are not: copy pkg/python/lib to $folder/blood")
+}
+
+priv fn parent(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end == 0 { "." } else { path[..end - 1].clone() }
+}
+
+priv fn c_text(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 1)
+    out.push_bytes(s)
+    out.push(0)
+    out
+}
+
+/// Opens Python, once.
+priv fn Python.open(mut p: Python) needs { Host, std.sys.Fs, std.sys.Env, std.sys.Process } fails { ops.Error } {
+    if p.folder != "" { return }
+    let folder = find_folder()?
+    let lib = find_library(folder)?
+    let library = if std.os.macos() { "$folder/lib/libpython3.13.dylib" } else { "$folder/lib/libpython3.13.so.1.0" }
+    let n = Host.open(c_text(library), c_text(folder), c_text("$lib:$folder/scripts/modules"))
+    if n > 0 {
+        let why: Vec<u8> = Vec.filled(n, 0)
+        Host.error(mut why, n)
+        fail .Failed("Python cannot be opened: ${std.text.from_utf8_lossy(why)}")
+    }
+    p.folder = folder
+}
+
+/// Runs a job in Python, and answers what it asks for on the way.
+priv fn Python.job(mut p: Python, mut s: ops.Session, job: python.wire.Out) -> python.wire.In
+    needs { Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ops.Error }
+{
+    p.open()?
+    let bytes = job.bytes.view_of()
+    if Host.start(bytes, bytes.len()) == 0 { fail .Failed("too many Python expressions inside each other") }
+    p.depth += 1
+    while Host.resume() == 1 {
+        let question = python.wire.In { bytes: message(1) }
+        let out = python.wire.Out.new()
+        let done: Result<(), python.wire.Error> = try answer(mut p, mut s, mut question, mut out)
+        if done is .Err(e) {
+            out = python.wire.Out.new()
+            out.error(e)
+        }
+        let bytes = out.bytes.view_of()
+        Host.reply(bytes, bytes.len())
+    }
+    p.depth -= 1
+    python.wire.In { bytes: message(0) }
+}
+
+priv fn message(calling: u32) -> Vec<u8> needs { Host } {
+    let n = Host.len(calling)
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { Host.take(calling, mut out, n) }
+    out
+}
+
+/// Runs a script. Everything it changes, operators included, is one undo step.
+pub fn Python.run(mut p: Python, mut s: ops.Session, script: Script) -> Outcome
+    needs { Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ops.Error }
+{
+    p.open()?
+    let job = python.wire.Out.new()
+    job.dict(6)
+    job.str("job"); job.str("script")
+    job.str("folder"); job.str(p.folder)
+    job.str("path"); job.str(script.path)
+    job.str("text"); job.str(script.text)
+    job.str("argv"); job.strs(script.argv)
+    job.str("capture"); job.bool(script.capture)
+    let before = s.context.doc.undo_steps().len()
+    s.context.doc.begin(script.label)
+    let ran: Result<python.wire.In, ops.Error> = try p.job(mut s, job)
+    let _ = s.context.doc.commit()
+    s.context.doc.join(before, script.label)
+    s.context.update()
+    match move ran {
+        .Ok(r) => {
+            let r = move r
+            outcome(mut r) catch { python.wire.Error { why, .. } => fail .Failed(why) }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn outcome(mut r: python.wire.In) -> Outcome fails { python.wire.Error } {
+    let _ = r.list()?
+    Outcome { printed: r.str()?, error: r.str()?, status: r.int()?, value: r.str()? }
+}

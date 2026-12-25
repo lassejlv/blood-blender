@@ -30,14 +30,9 @@ PY
     tools/wire/wire
     blood pkg fetch
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-    manifest=tools/viewport_window/package.blood
-    if [[ -f app/window.blood ]] || grep -q '"ui.app"' app/package.blood; then
-        manifest=app/package.blood
-    fi
-    entry=$(sed -n 's/^ *entry: *"\([^"]*\)".*/\1/p' "$manifest")
-    test -n "$entry"
-    echo "$entry" | tee "$proof/entry.txt"
-    blood build "$entry" -o "$exe"
+    # Everything that is Blood was compiled on Linux: see mac-objects.sh.
+    zstd -dc out/mac-objects.tar.zst | tar -C out -xf -
+    /usr/bin/time -l .github/mac-link.sh out/mac-objects "$exe"
     cp tools/parity/fixtures/suzanne.json "$app/Contents/Resources/"
     icons="$RUNNER_TEMP/BloodBlender.iconset"
     mkdir -p "$icons"
@@ -83,7 +78,7 @@ if [[ $device != none ]]; then
     export VIEWPORT_GPU_TEST=1
     export VIEWPORT_GPU_OUTPUT="$proof/offscreen.png"
 fi
-MTL_DEBUG_LAYER=1 blood test pkg/viewport pkg/eevee --show-output
+MTL_DEBUG_LAYER=1 /usr/bin/time -l blood test pkg/viewport pkg/eevee --show-output
 if [[ $device == none ]]; then
     echo "::warning::The runner exposes no Metal device. Native CPU tests passed; no GPU image or window was verified."
     exit 0
@@ -106,6 +101,6 @@ for attempt in {1..20}; do
 done
 if [[ ! -s "$proof/window.png" ]]; then
     echo "::warning::No window capture on the runner. Inspect the offscreen render."
-elif [[ $(<"$proof/entry.txt") != viewport_window.main ]]; then
+else
     python3 "$script" "$wid" "$proof" | tee "$proof/interactions.txt"
 fi
