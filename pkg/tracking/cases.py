@@ -320,7 +320,7 @@ tracks("apply_solution_scale", *[{"clip": SOLVABLE, "steps": FILMED + [["select"
 tracks("bundles_to_mesh", *[{"clip": SOLVABLE, "steps": FILMED + [["select", ["P1", "P3", "P4", "P5"]]], "world": w, "frame": f} for w in (*SCENES, world(THING, camera=None)) for f in (1, 3, 9)], {"clip": SOLVABLE, "steps": FILMED + [["select", []]], "world": PLAIN}, **SOLVED_TOO)
 SET = {"world": PLAIN}
 tracks("set_active_clip", {"clip": clip(), "world": world(CAMERA, clip=False)}, {"clip": clip()})
-tracks("set_viewport_background", {"clip": clip(), **SET}, {"clip": clip(), "steps": [["clip.set_viewport_background", {}]], "world": world(CAMERA, clip=False)}, {"clip": clip(), "world": world(THING, camera="Thing")})
+tracks("set_viewport_background", {"clip": clip(), **SET}, {"clip": clip(), "steps": [["clip.set_viewport_background", {}]], "world": world(CAMERA, clip=False)}, *[{"clip": {**clip(), "camera": q}, **SET} for q in ({"k2": 0.1}, {"k1": 0.1, "distortion_model": "DIVISION"}, {"division_k1": 0.1, "distortion_model": "DIVISION"}, {"nuke_k1": 0.1, "distortion_model": "NUKE"})], {"clip": clip(), "world": world(THING, camera="Thing")})
 tracks("track_to_empty", {"clip": PARTS, **SET}, {"clip": PARTS, "space": SEARCH, "world": world({**CAMERA, "select": True}, active="Camera")}, {"clip": picked("A", "F"), "world": SECOND}, {"clip": picked("A"), "world": world(THING, camera="Thing", active="Thing")}, {"clip": picked("A", "B"), "steps": [["clip.copy_tracks", {}], ["clip.tracking_object_new", {}], ["clip.paste_tracks", {}]], **SET}, {"clip": clip(), **SET})
 tracks("filter_tracks", *[{"clip": shot(n), "range": [1, 12], "props": {"track_threshold": q}} for n, q in ((0.3, 5), (0.3, 1), (1, 1.2), (0, 0.5))], {"clip": {**shot(0.5, gaps=True)}, "range": [3, 9], "props": {"track_threshold": 1}})
 follow = lambda **k: world(CAMERA, {**THING, "select": True, "constraints": [{"type": "FOLLOW_TRACK", "track": "P2", "camera": "Camera", **k}]}, active="Thing")
@@ -341,6 +341,14 @@ LIGHT = {**clip(), "file": FILES + "open_exr_rgba_16.exr"}
 IMAGED = [{"clip": c, "frame": f, "steps": PLANE + more} for c, more in ((clip(), []), (LIGHT, [])) for f in (1,)] + [{"clip": clip(), "frame": 5, "steps": [["frame", 1]] + PLANE + [["frame", 5]]}, {"clip": clip(A={"offset": [-0.5, 0]}), "steps": PLANE}]
 tracks("new_image_from_plane_marker", *IMAGED)
 tracks("update_image_from_plane_marker", *[{**m, "frame": 1, "steps": m["steps"][:3] + [["clip.new_image_from_plane_marker", {}], ["frame", 6]]} for m in IMAGED[:2:2]], {**IMAGED[1], "steps": IMAGED[1]["steps"] + [["clip.new_image_from_plane_marker", {}], ["move", ["A", 1, [0.3, 0.3]]]]})
+
+# Proxies, in a folder of their own.
+BENT = {**clip(), "camera": {"focal_length_pixels": 120, "k1": -0.2, "k2": 0.05}}
+EVERY = {"use_proxy": True, "build_25": True, "build_50": True, "build_undistorted_25": True, "build_undistorted_100": True}
+OTHER_DIR = {**EVERY, "use_proxy_custom_directory": True, "directory": "made/here"}
+BUILT = [{"clip": BENT, "disk": [], "range": [2, 3], "proxy": p} for p in (EVERY, OTHER_DIR, {"use_proxy": True, "build_75": True, "build_100": True, "quality": 90})]
+tracks("rebuild_proxy", *BUILT, {"clip": clip(), "disk": [], "range": [9, 14], "proxy": {"use_proxy": True}}, {"clip": {**clip(), "frame_start": 3}, "disk": [], "range": [4, 5], "proxy": {"use_proxy": True}}, {"clip": clip(), "disk": [], "proxy": {}})
+tracks("delete_proxy", *[{**m, "disk": d, "steps": [["clip.rebuild_proxy", {}]]} for m in BUILT[:2] for d in ([], ["BL_proxy/floor_0001.png/notes.txt", "made/here/floor_0001.png/notes.txt"], ["BL_proxy/other.txt", "made/here/other.txt"])], {"clip": clip(), "disk": ["BL_proxy/other.txt"]}, {"clip": clip(), "disk": []})
 
 # The view, which a real Blender keeps without a window too.
 SOME = picked("A", "B", "D")

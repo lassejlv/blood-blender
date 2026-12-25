@@ -13,6 +13,9 @@ import copy
 import ctypes
 import importlib.util
 import os
+import shutil
+import tempfile
+import time
 
 import bpy
 
@@ -410,7 +413,7 @@ def dump_world(w, clip):
     r = scene.render
     out["scene"] = items.values([r.resolution_x, r.resolution_y, scene.active_clip == clip], w)
     c = scene.camera.data if scene.camera and scene.camera.type == "CAMERA" else None
-    out["background"] = items.text(["%s %d %d" % (b.source, b.clip == clip, b.use_camera_clip) for b in c.background_images] + ["shown=%d" % c.show_background_images] if c else [])
+    out["background"] = items.text(["%s %d %d %s %d" % (b.source, b.clip == clip, b.use_camera_clip, b.clip_user.proxy_render_size, b.clip_user.use_render_undistorted) for b in c.background_images] + ["shown=%d" % c.show_background_images] if c else [])
     return {"world " + k: v for k, v in out.items()}
 
 
@@ -445,7 +448,57 @@ def plane_image(w, clip):
             "image pixels": items.values([x if im.is_float else round(x * 255) for x in im.pixels], w, 4)}
 
 
+def files_below(top):
+    return sorted(os.path.relpath(os.path.join(d, x), top) + ("/" if x in ds else "") for d, ds, fs in os.walk(top) for x in ds + fs)
+
+
+def settle(top, clip):
+    """Proxies are built by a thread, and nothing tells without a window when it is done: when all files are there
+    and grow no more."""
+    scene, sizes = bpy.context.scene, sum(getattr(clip.proxy, k) for k in dir(clip.proxy) if k.startswith("build_"))
+    frames = 0
+    while scene.frame_start + frames <= scene.frame_end and scene.frame_start + frames - clip.frame_start < clip.frame_duration:
+        frames += 1
+    before, still, end = None, 0, time.time() + 20
+    while still < 8 or len(before) < (sizes * frames if clip.use_proxy else 0):
+        time.sleep(0.05)
+        assert time.time() < end, ("proxies are missing", before)
+        now = [(f, os.path.getsize(os.path.join(top, f))) for f in files_below(top) if f.endswith(".jpg")]
+        still = still + 1 if now == before else 0
+        before = now
+
+
+def dump_files(top, w):
+    files = [f for f in files_below(top) if not (f.startswith("floor_") and f.endswith(".png"))]
+    out = {"files": items.text(files)}
+    for f in files:
+        if f.endswith(".jpg"):
+            im = bpy.data.images.load(os.path.join(top, f))
+            out["file " + f] = items.values([round(x * 255) for x in im.pixels], w, 4)
+            bpy.data.images.remove(im)
+    return out
+
+
 def tracks(case, w):
+    if "disk" not in case:
+        return tracks_on(case, w)
+    # With files of its own, and "disk" are some more of them.
+    with tempfile.TemporaryDirectory() as top:
+        file = case["clip"]["file"]
+        for f in os.listdir(os.path.dirname(file)):
+            shutil.copy(os.path.join(os.path.dirname(file), f), top)
+        for f in case["disk"]:
+            os.makedirs(os.path.dirname(os.path.join(top, f)), exist_ok=True)
+            open(os.path.join(top, f), "w").close()
+        case = {**case, "clip": {**case["clip"], "file": os.path.join(top, os.path.basename(file))}}
+        before = files_below(top)
+        out = tracks_on(case, w, top)
+        out["out"].update(dump_files(top, w))
+        out["changed"] = out["changed"] or files_below(top) != before
+        return out
+
+
+def tracks_on(case, w, top=None):
     """An operator on tracks. "space" are properties of the clip editor, and "steps" as in `masks`; the step "plane"
     sets properties of the last plane."""
     scale_interface()
@@ -469,6 +522,8 @@ def tracks(case, w):
                 t.select_anchor, t.select_pattern, t.select_search = a, b, c
     for k, v in case.get("stabilization", {}).items():
         setattr(clip.tracking.stabilization, k, v)
+    for k, v in case.get("proxy", {}).items():
+        setattr(clip if k.startswith("use_") else clip.proxy, k, os.path.join(top, v) if k == "directory" else v)
     if "world" in case:
         make_world(case["world"], clip)
     mask = make_mask(case["mask"], clip) if "mask" in case else None
@@ -524,6 +579,8 @@ def tracks(case, w):
                 ob.tracks[t].markers.find_frame(frame).co = at
             else:
                 assert "FINISHED" in run(name, more), name
+                if name == "clip.rebuild_proxy":
+                    settle(top, clip)
         look = lambda: {**dump_clip(clip, w), **dump_space(w, clip), **(opened(w) if case["feature"] in ("op.clip.open", "op.clip.reload") else {}), **(plane_image(w, clip) if case["feature"].endswith("_plane_marker") else {}), **(dump_world(w, clip) if "world" in case else {})}
         before = look(), scene.frame_current
         try:
@@ -533,6 +590,8 @@ def tracks(case, w):
             if not str(e).startswith("Error: "):
                 raise
             result = {"CANCELLED"}
+        if case["feature"] == "op.clip.rebuild_proxy":
+            settle(top, clip)
         out = look()
     changed = (out, scene.frame_current) != before
     out["frame"] = items.values([scene.frame_current], w)

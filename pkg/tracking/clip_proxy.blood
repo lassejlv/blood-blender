@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the proxies of source/blender/editors/space_clip/clip_ops.cc and blenkernel/intern/movieclip.cc, the
+// undistortion of intern/libmv/libmv/simple_pipeline/camera_intrinsics_impl.h, and `clip.delete_proxy` of
+// scripts/startup/bl_operators/clip.py.
+
+namespace tracking
+
+/// The folder of all proxies and the name of the one for a clip. `get_proxy_filepath`
+priv fn proxy_place(c: core.MovieClip) -> (str, str) {
+    let slash = c.filepath.rfind("/") catch { std.NotFound {} => { return (c.proxy.directory.clone(), c.filepath.clone()) } }
+    (if c.use_proxy_custom_directory { c.proxy.directory.clone() } else { "${c.filepath[..slash]}/BL_proxy" }, c.filepath[slash + 1..].clone())
+}
+
+/// `IMB_scale_into_new` with the bilinear filter.
+priv fn scaled(b: pixels.raster.Bytes, w: u64, h: u64) -> pixels.raster.Bytes {
+    if b.w == w && b.h == h { return b.clone() }
+    let out = pixels.raster.Bytes.new(w, h, 4)
+    let (fx, fy) = (b.w.to_f32() / w.to_f32(), b.h.to_f32() / h.to_f32())
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5) * fy - 0.5
+        for x in 0..w {
+            let p = pixels.interp.bilinear_byte(b.data, b.w, b.h, (x.to_f32() + 0.5) * fx - 0.5, v)
+            for k in 0u64..4 { out.data[(y * w + x) * 4 + k] = p[k] }
+        }
+    }
+    out
+}
+
+/// `libmv_cameraIntrinsicsUndistortByte`: a picture as a lens without distortion shows it.
+priv fn straightened(b: pixels.raster.Bytes, lens: motion.Lens) -> pixels.raster.Bytes {
+    let out = pixels.raster.Bytes.new(b.w, b.h, 4)
+    let (w, h) = (b.w.to_i64(), b.h.to_i64())
+    if w < 2 || h < 2 { return b.clone() }
+    for y in 0..h { for x in 0..w {
+        let p = lens.place((x.to_f64() - lens.n[1]) / lens.n[0], (y.to_f64() - lens.n[2]) / lens.n[0])
+        let (at, part) = ([p[0].to_i64(), p[1].to_i64()], [0i64, 0i64])
+        for k in 0u64..2 {
+            let far = (if k == 0 { w } else { h }) - 2
+            part[k] = std.f64.round((p[k] - at[k].to_f64()) * 256.0).to_i64()
+            if part[k] == 256 { part[k] = 0; at[k] += 1 }
+            if at[k] < 0 { at[k] = 0; part[k] = 0 }
+            if at[k] >= far { at[k] = far }
+            // It is kept in a byte.
+            part[k] = part[k] & 255
+        }
+        let from = ((at[1] * w + at[0]) * 4).to_u64()
+        let row = b.w * 4
+        for k in 0u64..4 {
+            let (a, c, d, e) = (b.data[from + k].to_i64(), b.data[from + 4 + k].to_i64(), b.data[from + row + k].to_i64(), b.data[from + row + 4 + k].to_i64())
+            let v = (a * (256 - part[0]) + c * part[0]) * (256 - part[1]) + (d * (256 - part[0]) + e * part[0]) * part[1]
+            out.data[((y * w + x) * 4).to_u64() + k] = (v / 65536).to_u8()
+        }
+    } }
+    out
+}
+
+/// Rebuild all selected proxies in the background
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "clip.rebuild_proxy", name: "Rebuild Proxy", no_undo: true)
+pub struct ClipRebuildProxy {}
+impl ops.Operator for ClipRebuildProxy {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_clip(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let ptr = space(c).clip
+        let clip = c.doc.main.movie_clips.at(ptr)
+        if !clip.use_proxy { c.warn("the clip does not use proxies: set use_proxy first"); return .Cancelled }
+        let q: view core.MovieClipProxy = clip.proxy
+        let wanted: Vec<(u64, bool)> = []
+        for (on, size, straight) in [(q.build_25, 25u64, false), (q.build_50, 50u64, false), (q.build_75, 75u64, false), (q.build_100, 100u64, false),
+            (q.build_undistorted_25, 25u64, true), (q.build_undistorted_50, 50u64, true), (q.build_undistorted_75, 75u64, true), (q.build_undistorted_100, 100u64, true)] {
+            if on { wanted.push((size, straight)) }
+        }
+        let (folder, name) = proxy_place(clip)
+        let lens = lens_of(clip.tracking.camera, clip.size)
+        let (quality, number) = (q.quality, clip.frame_offset - clip.frame_start + 1)
+        let how = image_io.Saving { format: core.ImageFormatSettings { file_format: .Jpeg, quality, color_mode: .Rgb } }
+        let made: Vec<(str, Vec<u8>)> = []
+        for frame in c.doc.active_scene().frame_start..c.doc.active_scene().frame_end + 1 {
+            // Blender stops at the first picture that is not there.
+            let .Some(f) = frame_of(c, ptr, frame)? else { break }
+            if f.light { fail .Failed("proxies can only be built of pictures with 8 bits yet") }
+            let whole = pixels.raster.Bytes.from_data(f.w, f.h, 4, [(v * 255.0 + 0.5).to_u8() for v in f.rgba])
+            let straight = if wanted.any({ s => s.1 }) { straightened(whole, lens) } else { whole.clone() }
+            for (size, flat) in wanted {
+                let (w, h) = ((f.w.to_f32() * size.to_f32() / 100.0).to_u64(), (f.h.to_f32() * size.to_f32() / 100.0).to_u64())
+                let small = scaled(if flat { straight } else { whole }, std.num.max(w, 1), std.num.max(h, 1))
+                let bytes = image_io.write_bytes(small, how, .None) catch { e => fail .Failed("${e.why}") }
+                made.push((image_io.sequence_path("$folder/$name/proxy_$size${if flat { "_undistorted" } else { "" }}/00000000.jpg", frame + number), bytes))
+            }
+        }
+        for (path, bytes) in made { c.files.writes.push(ops.File { path: path.clone(), bytes: bytes.clone(), folder: true }) }
+        .Finished
+    }
+}
+
+/// Delete movie clip proxy files from the hard drive
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "clip.delete_proxy", name: "Delete Proxy", no_undo: true)
+pub struct ClipDeleteProxy {}
+impl ops.Operator for ClipDeleteProxy {
+    fn op_poll(c: ops.Context) -> Option<str> { poll_clip(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let (folder, name) = proxy_place(c.doc.main.movie_clips.at(space(c).clip))
+        if folder == "" || name == "" { fail .Failed("the clip has no folder for its proxies") }
+        let above = c.folder("$folder/")?
+        if !above.contains(name) { return .Finished }
+        // Only what `clip.rebuild_proxy` makes goes, and a folder when nothing else is in it.
+        let kept: u64 = 0
+        let gone: Vec<str> = []
+        for x in c.folder("$folder/$name/")? {
+            if x is "proxy_25" | "proxy_50" | "proxy_75" | "proxy_100" | "proxy_25_undistorted" | "proxy_50_undistorted" | "proxy_75_undistorted" | "proxy_100_undistorted" { gone.push("$folder/$name/$x/") }
+            else if x is "proxy_25.avi" | "proxy_50.avi" | "proxy_75.avi" | "proxy_100.avi" { gone.push("$folder/$name/$x") }
+            else { kept += 1 }
+        }
+        if kept == 0 { gone = [if above.len() == 1 { "$folder/" } else { "$folder/$name/" }] }
+        for path in gone { c.files.removes.push(path.clone()) }
+        .Finished
+    }
+}
