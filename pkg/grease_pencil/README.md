@@ -42,9 +42,15 @@ They work on the active object at the current frame, or on all selected frames w
 
 `begin_erasing` and `begin_tinting` start the eraser and the tint brush in the same way; both change the drawing with every event. `Eraser.finish` tidies up after the soft eraser. The same operator runs them: the type of the brush says which. Nothing is erased or tinted at the first point of a stroke, as in Blender. Both look for strokes where they are without modifiers.
 
+`begin_shape` starts a line, polyline, arc, curve, box or circle, and `Shape.event` takes what the pointer and the keys do, as the shape tools of Blender do; the operators `grease_pencil.primitive_*` take the control points instead. `grease_pencil.fill` and `fill_strokes` fill what is around some places, by triangles between the strokes. `grease_pencil.erase_box` and `erase_lasso` cut out a region.
+
+Filling by pixels is not ported: Blender draws the strokes on the GPU for it.
+
 Not ported: drawing onto surfaces and strokes, weights for new strokes, joining new strokes with others, and brushes that trim, outline or convert their stroke. Random brush settings are ported and not compared, because Blender seeds them by the clock; so are the times of a stroke.
 
 ## Checks
+
+What needs a window in Blender runs in one on a virtual screen: `window.py` starts a Blender for each case, which takes some seconds. Parity keeps the answers.
 
 `parity.json` runs each operator here and in Blender (`oracle.py`, `checks.blood`) and compares layers, groups, masks, frames, every attribute of the strokes, materials and the selection.
 
