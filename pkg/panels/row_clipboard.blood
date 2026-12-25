@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/editors/space_outliner/outliner_edit.cc and outliner_tools.cc
+namespace panels
+
+priv const CLIPBOARD: str = "memory://clipboard.blend"
+
+/// The .blend file that was copied to, and what in it was asked for, as Material/Paint
+@derive(core.Rna, std.Default)
+priv struct CopiedBlocks { paths: Vec<str> = [], data: str = "" }
+
+/// What the 3D view copies and pastes, which is the same file in Blender
+@derive(core.Rna, std.Default)
+priv struct CopiedObjects { names: Vec<str> = [], active_index: Option<u32> = .None, data: str = "" }
+
+priv fn editor_value(c: ops.Context, key: str) -> core.Value {
+    for (name, value) in c.editor.values { if name == key { return value.clone() } }
+    .None
+}
+
+priv fn set_editor_value(mut c: ops.Context, key: str, move value: core.Value) {
+    c.editor.values.retain { entry => entry.0 != key }
+    if !(value is .None) { c.editor.values.push((key.clone(), value)) }
+}
+
+/// What a kind is called inside a .blend file, for those this program can write.
+priv fn folder_of(kind: core.Kind) -> str {
+    match kind {
+        .Collection | .Object | .Mesh | .Curve | .Light | .Camera | .Material | .World | .GreasePencil => "$kind",
+        .Action | .Armature => "b$kind",
+        _ => "",
+    }
+}
+
+/// Copy the selected data-blocks to the internal clipboard
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "outliner.id_copy", name: "Outliner ID Data Copy", no_undo: true)
+pub struct RowsCopy {}
+
+impl ops.Operator for RowsCopy {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let t = outline(c)
+        let chosen: Vec<core.Ptr> = []
+        for i in t.everything() {
+            let key = t.nodes[i].key
+            if !t.picked(i) || !(key.type is .Id | .LayerCollection) || chosen.contains(key.id) || key.id.kind == .Scene { continue }
+            let name = c.doc.main.id(key.id).name.clone()
+            if !c.doc.main.id(key.id).library.is_none() { c.info("Cannot copy the linked data-block '$name' to the internal clipboard"); continue }
+            if folder_of(key.id.kind) == "" { c.warn("Copying '$name' is not possible: this program cannot write a ${key.id.kind} yet"); continue }
+            chosen.push(key.id)
+        }
+        if chosen.is_empty() { c.info("No valid selected data-blocks to copy"); return .Cancelled }
+        let keep: Set<core.Ptr> = Set.new()
+        let pending = chosen.clone()
+        while pending.try_pop() is .Some(x) {
+            if !c.doc.main.has(x) || !keep.insert(x) { continue }
+            c.doc.main.refs(x, mut pending)
+        }
+        let d = c.doc.clone()
+        // What an object hangs on does not count as used by it.
+        for x in d.main.objects.all() { if keep.contains(x) { d.main.set_fake_user(x, true) } }
+        for x in chosen { d.main.set_fake_user(x, true) }
+        let omit = [x for x in d.main.objects.all() if !keep.contains(x)]
+        for x in d.main.collections.all() { if !keep.contains(x) { omit.push(x) } }
+        go_home(mut d)
+        d.delete(omit)
+        let _ = d.purge()
+        let (f, ids) = blend_ops.empty_file(d)?
+        let saved = blend_ops.save(d, move f, ids, 0)?
+        for missing in saved.left { c.warn("Not copied: $missing") }
+        let data = std.enc.base64_str(saved.file.write(.Zstd), .Standard)
+        let paths: Vec<str> = []
+        let names: Vec<str> = []
+        for x in chosen {
+            let name = c.doc.main.id(x).name.clone()
+            paths.push("${folder_of(x.kind)}/$name")
+            if x.kind == .Object { names.push(name) }
+        }
+        let objects = if names.is_empty() { core.Value.None } else { core.read_all(CopiedObjects { names, data: data.clone() }, std.u64.MAX) }
+        set_editor_value(mut c, "copybuffer", objects)
+        set_editor_value(mut c, "outliner.copybuffer", core.read_all(CopiedBlocks { paths, data }, std.u64.MAX))
+        c.info("Copied ${chosen.len()} selected data-block(s)")
+        .Finished
+    }
+}
+
+/// Paste data-blocks from the internal clipboard
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "outliner.id_paste", name: "Outliner ID Data Paste")
+pub struct RowsPaste {}
+
+impl ops.Operator for RowsPaste {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let blocks = core.from_value<CopiedBlocks>(editor_value(c, "outliner.copybuffer")) ?? CopiedBlocks {}
+        let objects = core.from_value<CopiedObjects>(editor_value(c, "copybuffer")) ?? CopiedObjects {}
+        // Whatever the 3D view copied since then took the place of it.
+        if objects.data != "" && objects.data != blocks.data {
+            blocks = CopiedBlocks { paths: ["Object/$x" for x in objects.names], data: objects.data.clone() }
+        }
+        if blocks.paths.is_empty() { c.info("No data to paste"); return .Cancelled }
+        let bytes = std.enc.base64_decode_vec(blocks.data, .Standard) catch { e => fail .Failed("Invalid internal clipboard: $e") }
+        let t = outline(c)
+        let previous = std.mem.take(mut c.files.read)
+        defer { c.files.read = move previous }
+        c.files.read.push(ops.File { path: CLIPBOARD, bytes })
+        let files = [blend_ops.FileName { name: x.clone() } for x in blocks.paths]
+        let status = ops.call(mut c, blend_ops.Append { directory: CLIPBOARD, files, instance_object_data: false })?
+        c.info("${blocks.paths.len()} data-block(s) pasted")
+        // The rows stay as they are, although other objects are selected now.
+        t.space.synced = selection(c.doc)
+        t.store(mut c)
+        status
+    }
+}
+
+/// Make everything that uses one data-block use another one of its kind instead
+@derive(Copy, core.Rna, std.Default, ops.Op)
+@ops.Op(id: "outliner.id_remap", name: "Outliner ID Data Remap")
+pub struct RowsRemap {
+    id_type: core.Kind = .Object,
+    /// Old data-block to replace
+    @core.Rna(name: "Old ID") old_id: core.Ptr = core.Ptr.NONE,
+    /// New data-block to use instead
+    @core.Rna(name: "New ID") new_id: core.Ptr = core.Ptr.NONE,
+}
+
+impl ops.Operator for RowsRemap {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        if !c.doc.main.has(p.old_id) || !c.doc.main.has(p.new_id) || p.old_id == p.new_id || p.old_id.kind != p.new_id.kind {
+            fail .Failed("Choose two different data-blocks of the same kind")
+        }
+        let t = outline(c)
+        let picked = c.doc.selected().contains(p.old_id)
+        c.doc.main.remap([p.old_id], p.new_id)
+        c.doc.sync_layers()
+        if picked { c.doc.select([p.new_id], true) }
+        // The rows of the old one stand for the new one now, after those it has already.
+        for i in t.everything() {
+            let key = t.nodes[i].key
+            if key.id != p.old_id || !t.selected.remove(key) { continue }
+            for j in t.everything() {
+                let other = t.nodes[j].key
+                if other.id == p.new_id && other.type == key.type && other.index == key.index { key.copy += 1 }
+            }
+            key.id = p.new_id
+            t.space.selected.push(key)
+        }
+        t.space.selected.retain { k => k.id == p.new_id || t.selected.contains(k) }
+        t.space.synced = selection(c.doc)
+        t.keep(mut c)
+        .Finished
+    }
+}
+
+/// Change the active action used
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "outliner.action_set", name: "Outliner Set Action")
+pub struct RowsActionSet { action: str = "" }
+
+impl ops.Operator for RowsActionSet {
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let action = c.doc.main.actions.find(p.action) ?? core.Ptr.NONE
+        if action.is_none() { fail .Failed("No valid action to add") }
+        let t = outline(c)
+        let .Some(first) = t.active_row() else { return .Cancelled }
+        if !t.picked(first) { return .Cancelled }
+        // Blender looks for rows of a type that is no row type when the action itself is active, and changes nothing.
+        if t.nodes[first].key.type == .Id && t.nodes[first].key.id.kind == .Action { return .Finished }
+        if t.nodes[first].key.type != .AnimData { return .Cancelled }
+        for i in picked_rows(t, .AnimData) {
+            c.doc.assign_action(t.nodes[i].key.id, action, .None) catch { e => fail .Failed("$e") }
+        }
+        .Finished
+    }
+}
