@@ -5,6 +5,7 @@
                            sockets a setting shows, how high Blender draws it
     table_menus.blood      the Add menus
     nodes/shader.blood     the shader nodes as types of the registry
+    nodes/texture.blood    the texture nodes in the same way
 
     xvfb-run -a -s "-screen 0 1920x1080x24 -dpi 96" ~/blender/blender --factory-startup --python-exit-code 1 -P pkg/node_editor/tools/nodes.py
     tools/wire/wire
@@ -356,7 +357,7 @@ def main():
     places = trees()
     has = registered()
     records, drawn = {}, []
-    structs = []
+    structs, textures = [], []
     for name in node_types():
         kinds, node = "", None
         for tree, key in TREES.items():
@@ -387,7 +388,7 @@ def main():
         ins, outs = {s.identifier: socket(node, s) for s in node.inputs}, {s.identifier: socket(node, s) for s in node.outputs}
         base = signature(node)
         rec = {"c": node.color_tag, "k": kinds, "w": [node.bl_width_default, node.bl_width_min, node.bl_width_max], "n": rna.name, "d": rna.description}
-        if keys and name not in has and name.startswith(("Shader", "Compositor")):
+        if keys and name not in has and name.startswith(("Shader", "Compositor", "Texture")):
             # Sockets that appear only with other settings: make them once to know them.
             orders = set()
             for combo in table:
@@ -431,6 +432,8 @@ def main():
         if name not in has:
             if name.startswith("ShaderNode"):
                 structs.append(struct_of(node))
+            if name.startswith("TextureNode"):
+                textures.append(struct_of(node))
         if "S" in kinds and name not in has and "ShaderNode" not in name and name.startswith("Node") is False:
             print("shader tree also takes", name)
     measure(records)
@@ -443,7 +446,8 @@ def main():
             "source/blender/nodes/shader/nodes.\nnamespace node_editor\n\n")
     (HERE / "nodes").mkdir(exist_ok=True)
     (HERE / "nodes/shader.blood").write_text(note + "\n".join(structs))
-    print(len(records), "nodes,", len(structs), "structs")
+    (HERE / "nodes/texture.blood").write_text(note.replace("shader", "texture") + "\n".join(textures))
+    print(len(records), "nodes,", len(structs) + len(textures), "structs")
 
 
 def measure(records):

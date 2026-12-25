@@ -96,8 +96,8 @@ def ask(case, writer):
 
 # What runs in the Blender with the window.
 
-TREES = {"geometry": "GeometryNodeTree", "shader": "ShaderNodeTree", "world": "ShaderNodeTree", "compositor": "CompositorNodeTree"}
-GROUPS = {"GeometryNodeTree": "GeometryNodeGroup", "ShaderNodeTree": "ShaderNodeGroup", "CompositorNodeTree": "CompositorNodeGroup"}
+TREES = {"geometry": "GeometryNodeTree", "shader": "ShaderNodeTree", "world": "ShaderNodeTree", "compositor": "CompositorNodeTree", "texture": "TextureNodeTree"}
+GROUPS = {"GeometryNodeTree": "GeometryNodeGroup", "ShaderNodeTree": "ShaderNodeGroup", "CompositorNodeTree": "CompositorNodeGroup", "TextureNodeTree": "TextureNodeGroup"}
 
 
 def socket(side, name):
@@ -319,6 +319,10 @@ def steps(case):
     elif case["tree"] == "world":
         space.shader_type = "WORLD"
         tree = context.scene.world.node_tree
+    elif case["tree"] == "texture":
+        # The textures of brushes lead to a tree too, but nothing of the scene does.
+        tree = bpy.data.node_groups.new("Tree", kind)
+        space.pin, space.node_tree = True, tree
     elif not case.get("none"):
         tree = bpy.data.node_groups.new("Tree", kind)
         context.scene.compositing_node_group = tree

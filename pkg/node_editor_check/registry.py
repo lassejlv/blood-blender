@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 HERE = Path(__file__).parent
-used = set(re.findall(r'"((?:CompositorNode|GeometryNode|FunctionNode|ShaderNode|NodeClosure|NodeCombine|NodeSeparate|NodeEvaluate|NodeEnable)\w+)"', "".join(p.read_text() for p in HERE.glob("cases*.py"))))
+used = set(re.findall(r'"((?:CompositorNode|TextureNode|GeometryNode|FunctionNode|ShaderNode|NodeClosure|NodeCombine|NodeSeparate|NodeEvaluate|NodeEnable)\w+)"', "".join(p.read_text() for p in HERE.glob("cases*.py"))))
 lines = []
 for line in (HERE.parent / "wired/wired.blood").read_text().splitlines():
     m = re.match(r"\s+r\.(?:types\.)?add\w*\((\w+)\.(\w+)\.\w+\(\)\)", line)

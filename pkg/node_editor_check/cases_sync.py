@@ -78,3 +78,27 @@ BY_NAME = [{"name": "node_tree", "value": 'bpy.data.node_groups["Wide"]'}]
 for feature, more in (("add_node", {}), ("swap_node", {})):
     check(feature, [with_(picked(SWAPPED, ["Set Position"]), props={"type": "GeometryNodeGroup", "settings": BY_NAME})], {"abs": 1.0, "rel": 1e-3})
     CHECKS[-1]["name"] += "-group"
+
+# The nodes of textures.
+TEX = dict(
+    tree="texture",
+    nodes=[
+        {"t": "TextureNodeCoordinates", "n": "Coordinates", "at": [-700, 100]},
+        {"t": "TextureNodeRotate", "n": "Rotate", "at": [-500, 100]},
+        {"t": "TextureNodeChecker", "n": "Checker", "at": [-300, 100], "s": 1},
+        {"t": "TextureNodeMath", "n": "Math", "at": [-500, -120], "set": {"operation": "SINE"}},
+        {"t": "TextureNodeMixRGB", "n": "Mix", "at": [-80, 100], "set": {"blend_type": "MULTIPLY"}},
+        {"t": "TextureNodeOutput", "n": "Output", "at": [160, 100]},
+    ],
+    links=[["Coordinates", "Coordinates", "Rotate", "Color"], ["Checker", "Color", "Mix", "Color1"], ["Mix", "Color", "Output", "Color"]],
+    active="Checker",
+)
+window("editor.TextureNodeTree", [
+    does(TEX, ["click", [-430, 94]], ["click", [-230, 94], SHIFT]), does(TEX, ["drag", [[-230, 94], [-240, 200]]]), does(TEX, ["drag", [[-760, 160], [-420, -220]]]), does(TEX, OVER, ["key", "A"], ["key", "M"]), does(TEX, OVER, ["key", "X"]),
+    does(picked(TEX, ["Mix"]), OVER, ["key", "X", SHIFT]), does(TEX, OVER, ["key", "G", CTRL]), does(TEX, OVER, ["key", "C", CTRL], ["key", "V", CTRL]), does(picked(TEX, ["Math", "Mix"]), OVER, ["key", "J"]), does(TEX, OVER, ["key", "L"]), does(TEX, OVER, ["key", "H"]),
+    onto(LOOSE(TEX, {"t": "TextureNodeInvert", "n": "Flip", "at": [-300, -280]}), [-230, -290], [-130, 70]),
+])
+for feature, cases in (("add_node", [with_(TEX, props={"type": t}) for t in ("TextureNodeTexVoronoi", "TextureNodeCombineColor", "TextureNodeBricks", "TextureNodeCurveRGB", "TextureNodeValToRGB", "NodeGroupInput")]),
+                       ("swap_node", [with_(TEX, props={"type": "TextureNodeBricks"}), with_(picked(TEX, ["Math"]), props={"type": "TextureNodeMixRGB"})])):
+    check(feature, cases, {"abs": 1.0, "rel": 1e-3})
+    CHECKS[-1]["name"] += "-texture"
