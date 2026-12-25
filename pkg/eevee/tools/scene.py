@@ -125,8 +125,8 @@ def fixture(out, name, step=5):
         s = bpy.context.scene
         s.render.resolution_x, s.render.resolution_y = 160, 90
         s.eevee.taa_render_samples = 64
-    elif name == "images":
-        images(True)
+    elif name in ("images", "relief"):
+        (images if name == "images" else relief)(True)
         s = bpy.context.scene
         s.render.resolution_x = s.render.resolution_y = 160
         s.eevee.taa_render_samples = 8
@@ -379,6 +379,17 @@ def named(kind, prop, name, out=0):
     return make
 
 
+def named_layers():
+    """A second UV map and a colour attribute on every mesh."""
+    for o in bpy.context.scene.objects:
+        if o.type == "MESH":
+            m = o.data
+            uv = m.uv_layers.new(name="Second")
+            uv.data.foreach_set("uv", [x for c in m.loops for x in (m.vertices[c.vertex_index].co.z + 0.5, m.vertices[c.vertex_index].co.x + 0.5)])
+            paint = m.color_attributes.new("Paint", "FLOAT_COLOR", "CORNER")
+            paint.data.foreach_set("color", [x for c in m.loops for x in (*(0.5 + v for v in m.vertices[c.vertex_index].co), 1)])
+
+
 def images(small=False):
     def get(name, *how, **more):
         return lambda: bpy.data.images.get(name) or picture(name, *how, **more)
@@ -395,14 +406,54 @@ def images(small=False):
 
     def build():
         tiles(made, 12 if small else 48)()
-        for o in bpy.context.scene.objects:
-            if o.type == "MESH":
-                m = o.data
-                uv = m.uv_layers.new(name="Second")
-                uv.data.foreach_set("uv", [x for c in m.loops for x in (m.vertices[c.vertex_index].co.z + 0.5, m.vertices[c.vertex_index].co.x + 0.5)])
-                paint = m.color_attributes.new("Paint", "FLOAT_COLOR", "CORNER")
-                paint.data.foreach_set("color", [x for c in m.loops for x in (*(0.5 + v for v in m.vertices[c.vertex_index].co), 1)])
+        named_layers()
     build()
+
+
+def relief(small=False):
+    """Bump, normal maps and tangents, on Principled under a sun so that a wrong direction shows."""
+    def data():
+        im = bpy.data.images.get("bumps") or picture("bumps", 32, 32)
+        im.colorspace_settings.name = "Non-Color"
+        return im
+
+    def bump(height, invert=False, **values):
+        def make(t):
+            n = t.nodes.new("ShaderNodeBump")
+            n.invert = invert
+            for k, v in values.items():
+                n.inputs[k].default_value = v
+            t.links.new(height(t), n.inputs["Height"])
+            return n.outputs[0]
+        return make
+
+    def normals(space="TANGENT", strength=1.0, **options):
+        def make(t):
+            n = t.nodes.new("ShaderNodeNormalMap")
+            n.space = space
+            n.inputs["Strength"].default_value = strength
+            for k, v in options.items():
+                setattr(n, k, v)
+            t.links.new(image(data, co=None)(t), n.inputs["Color"])
+            return n.outputs[0]
+        return make
+
+    noise = node("ShaderNodeTexNoise", Scale=5, Detail=2)
+    made = [bump(noise, Distance=0.3), bump(noise, True, Distance=0.3, Strength=0.4), bump(image(data, co=None), Distance=0.1), bump(node("ShaderNodeTexWave", Scale=3), Distance=0.05)]
+    made += [normals(), normals(strength=0.4), normals(convention="DIRECTX"), normals(uv_map="Second"), normals("OBJECT", 0.5), normals("WORLD", 0.5), normals("BLENDER_OBJECT", 0.5)]
+    made += [node("ShaderNodeTangent", {"direction_type": "RADIAL", "axis": a}, []) for a in "XYZ"] + [node("ShaderNodeTangent", {"direction_type": "UV_MAP"}, [])]
+    made += [named("ShaderNodeVertexColor", "layer_name", "Paint")]
+    tiles(made, 16 if small else 48)()
+    lamp("SUN", 3, (3, -4, 5), angle=0.1)
+    for i in range(11):
+        t = bpy.data.materials[f"tile {i}"].node_tree
+        out, light = (next(n for n in t.nodes if n.bl_idname == k) for k in ("ShaderNodeOutputMaterial", "ShaderNodeEmission"))
+        p = t.nodes.new("ShaderNodeBsdfPrincipled")
+        p.inputs["Roughness"].default_value = 0.4
+        t.links.new(light.inputs[0].links[0].from_socket, p.inputs["Normal"])
+        t.links.new(p.outputs[0], out.inputs[0])
+        t.nodes.remove(light)
+    named_layers()
 
 
 def sky():
@@ -416,7 +467,7 @@ def sky():
     t.links.new(n.outputs[0], next(x for x in t.nodes if x.bl_idname == "ShaderNodeBackground").inputs[0])
 
 
-SCENES.update(images=images, sky=sky)
+SCENES.update(images=images, sky=sky, relief=relief)
 
 
 def rows(m):
@@ -503,6 +554,7 @@ if __name__ == "__main__":
         fixture(out, "shadows")
         fixture(out, "veil")
         fixture(out, "images")
+        fixture(out, "relief")
         names = [None]
     for name in names or SCENES:
         if not name:
