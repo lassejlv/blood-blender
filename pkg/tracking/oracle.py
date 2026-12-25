@@ -272,7 +272,7 @@ def dump_clip(clip, w):
     for i, o in enumerate(clip.tracking.objects):
         tracks, planes = list(o.tracks), list(o.plane_tracks)
         find = lambda all, x: next((k for k, y in enumerate(all) if x and y.as_pointer() == x.as_pointer()), -1)
-        # The active plane of an object is only there for the active object.
+        # Python gives what is active in the active object, whichever object is asked.
         plane = clip.tracking.plane_tracks.active if i == clip.tracking.active_object_index else None
         name = "object %d " % i
         out[name + "active"] = items.values([find(tracks, o.tracks.active), find(planes, plane), o.keyframe_a, o.keyframe_b], w)
@@ -285,14 +285,101 @@ def dump_clip(clip, w):
         out[name + "planes"] = items.text(["%s select=%d hide=%d auto=%d: %s" % (p.name, p.select, f >> 1 & 1, p.use_auto_keying, " ".join(names)) for p, (names, f, _) in zip(planes, words)])
         out[name + "plane markers"] = items.values([x for p, (_, _, tracked) in zip(planes, words) for m, t in zip(p.markers, tracked) for x in (m.frame, m.mute, t, *(v for q in m.corners for v in q))], w, 11)
         r = o.reconstruction
+        out[name + "scale"] = items.values([struct_float(o, 84)], w)
         out[name + "solution"] = items.values([r.is_valid, r.average_error if r.is_valid else 0, len(r.cameras)], w)
         out[name + "cameras"] = items.values([x for c in r.cameras for x in (c.frame, *(v for col in c.matrix.col for v in col))], w, 17)
         out[name + "camera errors"] = items.values([c.average_error for c in r.cameras], w)
         out[name + "bundles"] = items.values([x for t in tracks for x in (t.has_bundle, *(t.bundle if t.has_bundle else (0, 0, 0)))], w, 4)
         out[name + "track errors"] = items.values([t.average_error if t.has_bundle else 0 for t in tracks], w)
+    s = clip.tracking.settings
+    out["settings"] = items.text(["%s" % getattr(s, "default_" + k) for k in ("pattern_size", "search_size", "frames_limit", "pattern_match", "margin", "motion_model")] + ["%d" % getattr(s, "use_default_" + k) for k in USES])
+    out["setting numbers"] = items.values([s.default_correlation_min, s.default_weight], w)
     c = clip.tracking.camera
     out["lens"] = items.values([c.focal_length_pixels, *c.principal_point, c.k1, c.k2, c.k3, c.division_k1, c.division_k2, c.nuke_k1, c.nuke_k2, c.nuke_p1, c.nuke_p2, c.brown_k1, c.brown_k2, c.brown_k3, c.brown_k4, c.brown_p1, c.brown_p2], w)
     return out
+
+
+USES = ("brute", "normalization", "mask", "red_channel", "green_channel", "blue_channel")
+
+
+def struct_float(x, at):
+    return ctypes.c_float.from_address(x.as_pointer() + at).value
+
+
+def make_world(spec, clip):
+    """Objects around a clip: "objects" with a "name", a "kind", "props", a "parent" and "constraints"."""
+    scene, made = bpy.context.scene, {}
+    for x in spec["objects"]:
+        data = {"CAMERA": bpy.data.cameras, "MESH": bpy.data.meshes}.get(x.get("kind"))
+        ob = made[x["name"]] = bpy.data.objects.new(x["name"], data.new(x["name"]) if data is not None else None)
+        scene.collection.objects.link(ob)
+        for k, v in x.get("props", {}).items():
+            setattr(ob, k, v)
+        ob.select_set(x.get("select", False))
+        if "parent" in x:
+            ob.parent = made[x["parent"]]
+    for x in spec["objects"]:
+        for y in x.get("constraints", ()):
+            con = made[x["name"]].constraints.new(y["type"])
+            for k, v in y.items():
+                if k == "inverse":
+                    # DNA_constraint_types.h: `data` is 16 bytes into bConstraint, and `invmat` 80 bytes into bObjectSolverConstraint.
+                    con.set_inverse_pending = False
+                    (ctypes.c_float * 16).from_address(ctypes.c_uint64.from_address(con.as_pointer() + 16).value + 80)[:] = v
+                elif k != "type":
+                    setattr(con, k, clip if k == "clip" else made[v] if k in ("camera", "depth_object") else v)
+    scene.camera = made.get(spec.get("camera"))
+    bpy.context.view_layer.objects.active = made.get(spec.get("active"))
+    scene.active_clip = clip if spec.get("clip") else None
+    scene.render.resolution_x, scene.render.resolution_y = 640, 480
+    bpy.context.view_layer.update()
+
+
+def put_solution(clip, spec):
+    """What a solver finds, which Python does not let change. DNA_tracking_types.h: `bundle_pos` of a track is 136
+    bytes in and `flag` 152, whose second bit says that there is a bundle. `cameras` of an object is 152 bytes in,
+    after their number, and each is a frame, an error and a matrix."""
+    ob = clip.tracking.objects[clip.tracking.active_object_index]
+    for i, t in enumerate(ob.tracks):
+        at = spec["bundles"][i] if i < len(spec["bundles"]) else None
+        flag = ctypes.c_int.from_address(t.as_pointer() + 152)
+        flag.value = flag.value & ~2 | (2 if at else 0)
+        if at:
+            (ctypes.c_float * 3).from_address(t.as_pointer() + 136)[:] = at
+            assert max(abs(a - b) for a, b in zip(t.bundle, at)) < 1e-6
+    if "cameras" in spec:
+        count = ctypes.c_int.from_address(ob.as_pointer() + 148)
+        assert count.value >= len(spec["cameras"])
+        count.value = len(spec["cameras"])
+        start = ctypes.c_uint64.from_address(ob.as_pointer() + 152).value
+        for i, (frame, m) in enumerate(spec["cameras"]):
+            ctypes.c_int.from_address(start + 72 * i).value = frame
+            (ctypes.c_float * 16).from_address(start + 72 * i + 8)[:] = m
+        assert [c.frame for c in ob.reconstruction.cameras] == [c[0] for c in spec["cameras"]]
+
+
+def dump_world(w, clip):
+    """The objects of the scene, by name."""
+    scene, out = bpy.context.scene, {}
+    all = sorted(scene.objects, key=lambda o: o.name)
+    out["objects"] = items.text(["%s %s %s select=%d active=%d: %s" % (o.name, o.type, o.parent.name if o.parent else "-", o.select_get(), o == bpy.context.view_layer.objects.active, " ".join(c.type for c in o.constraints)) for o in all])
+    out["object places"] = items.values([x for o in all for v in (o.location, o.rotation_euler, o.scale) for x in v], w, 9)
+    follow = [c for o in all for c in o.constraints if c.type == "FOLLOW_TRACK"]
+    out["follow"] = items.text(["%s %s %s %s active=%d 3d=%d %d" % (c.name, c.object, c.track, c.camera.name if c.camera else "-", c.use_active_clip, c.use_3d_position, c.clip == clip) for c in follow])
+    out["points"] = items.values([x for o in all if o.type == "MESH" for v in o.data.vertices for x in v.co], w, 3)
+    names, keys = [], []
+    for o in all:
+        action = o.animation_data.action if o.animation_data else None
+        for f in action.layers[0].strips[0].channelbag(o.animation_data.action_slot).fcurves if action else ():
+            names.append("%s %s %d %s" % (o.name, f.data_path, f.array_index, f.group.name if f.group else "-"))
+            keys += [x for k in f.keyframe_points for v in (k.handle_left, k.co, k.handle_right) for x in v]
+    out["curves"] = items.text(names)
+    out["keys"] = items.values(keys, w, 6)
+    r = scene.render
+    out["scene"] = items.values([r.resolution_x, r.resolution_y, scene.active_clip == clip], w)
+    c = scene.camera.data if scene.camera and scene.camera.type == "CAMERA" else None
+    out["background"] = items.text(["%s %d %d" % (b.source, b.clip == clip, b.use_camera_clip) for b in c.background_images] + ["shown=%d" % c.show_background_images] if c else [])
+    return {"world " + k: v for k, v in out.items()}
 
 
 def scale_interface():
@@ -333,6 +420,8 @@ def tracks(case, w):
                 t.select_anchor, t.select_pattern, t.select_search = a, b, c
     for k, v in case.get("stabilization", {}).items():
         setattr(clip.tracking.stabilization, k, v)
+    if "world" in case:
+        make_world(case["world"], clip)
     props = dict(case.get("props", {}))
     if "path" in props:
         props["path"] = [{"name": "", "loc": p, "time": 0} for p in props["path"]]
@@ -353,12 +442,27 @@ def tracks(case, w):
             elif name == "frame":
                 scene.frame_set(more)
                 space.clip_user.frame_current = more
+            elif name == "select active":
+                for t in clip.tracking.objects[clip.tracking.active_object_index].tracks:
+                    t.select = t.name in more
+            elif name == "area":
+                t, frame, corners, low, high = more
+                m = ob.tracks[t].markers.find_frame(frame)
+                m.search_min, m.search_max, m.pattern_corners = low, high, corners
+            elif name == "solution":
+                put_solution(clip, more)
+                # The scene is evaluated from a copy of the clip.
+                clip.update_tag()
+                for o in scene.objects:
+                    o.update_tag()
+                bpy.context.view_layer.update()
             elif name == "move":
                 t, frame, at = more
                 ob.tracks[t].markers.find_frame(frame).co = at
             else:
                 assert "FINISHED" in run(name, more), name
-        before = dump_clip(clip, w), scene.frame_current
+        look = lambda: {**dump_clip(clip, w), **(dump_world(w, clip) if "world" in case else {})}
+        before = look(), scene.frame_current
         try:
             result = run(case["feature"].split(".", 1)[1], props)
         except RuntimeError as e:
@@ -366,7 +470,7 @@ def tracks(case, w):
             if not str(e).startswith("Error: "):
                 raise
             result = {"CANCELLED"}
-    out = dump_clip(clip, w)
+    out = look()
     changed = (out, scene.frame_current) != before
     out["frame"] = items.values([scene.frame_current], w)
     camera, r = scene.camera, scene.render

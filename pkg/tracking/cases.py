@@ -260,8 +260,77 @@ for model in ("DIVISION", "NUKE", "BROWN"):
         SOLVES.append({"clip": c})
 checks.append({**checks[-1], "name": "solve_camera noisy", "tolerance": {"abs": 1e-3, "rel": 1e-3}, "cases": SOLVES})
 tracks("clear_solution", {"clip": shot(), "steps": [["clip.solve_camera", {}]]}, tolerance=(2e-4, 2e-4))
-for turned, name in ((False, "stabilize_2d"), (True, "stabilize_2d_rotation")):
-    index = "active_rotation_track_index" if turned else "active_track_index"
+# A solved clip and the objects around it. The solution is given, and not solved.
+def turned(a, b, c, at):
+    """A matrix by columns: turned about z, y and x, and moved."""
+    (ca, sa), (cb, sb), (cc, sc) = [(math.cos(q), math.sin(q)) for q in (a, b, c)]
+    rows = [[cc * cb, cc * sb * sa - sc * ca, cc * sb * ca + sc * sa], [sc * cb, sc * sb * sa + cc * ca, sc * sb * ca - cc * sa], [-sb, cb * sa, cb * ca]]
+    return [round(x, 7) for k in range(3) for x in [rows[0][k], rows[1][k], rows[2][k], 0]] + [*at, 1]
+
+
+BUNDLES = [[0.4, 5.2, -0.7], [-1.3, 6.1, -0.9], [1.6, 7.4, 0.35], [-0.2, 8.0, 1.4], None, [0.9, 5.0, 0.6]]
+SOLVED = [["solution", {"bundles": BUNDLES}]]
+FILMED = [["clip.solve_camera", {}], ["solution", {"bundles": BUNDLES, "cameras": [[2, turned(0, 0, 0, [0, 0, 0])], [4, turned(0.1, -0.05, 0.2, [0.3, 0.1, -0.2])], [5, turned(0.2, -0.1, 0.3, [0.5, 0.2, -0.1])]]}]]
+CAMERA = {"name": "Camera", "kind": "CAMERA", "props": {"location": [1.5, -4.0, 2.0], "rotation_euler": [1.2, 0.1, 0.4]}}
+RIG = {"name": "Rig", "props": {"location": [0.5, 0.2, -0.3], "rotation_euler": [0.1, 0.2, -0.3], "scale": [1.5, 1.5, 1.5]}}
+SOLVER = [{"type": "CAMERA_SOLVER"}]
+
+
+def world(*objects, camera="Camera", clip=True, **more):
+    return {"objects": list(objects), "camera": camera, "clip": clip, **more}
+
+
+PLAIN = world(CAMERA)
+RIGGED = world(RIG, {**CAMERA, "parent": "Rig", "constraints": SOLVER})
+SECOND = world({**CAMERA, "name": "Wrong"}, {**CAMERA, "constraints": SOLVER, "props": {"location": [0.2, 0.1, -3.0], "scale": [2, 2, 2]}}, camera="Wrong")
+QUATERNION = world({**CAMERA, "props": {"location": [0.3, -2.0, 1.0], "rotation_mode": "QUATERNION", "rotation_quaternion": [0.8, 0.6, 0, 0], "delta_location": [0.1, 0.2, 0.3], "delta_scale": [2, 1, 1]}})
+THING = {"name": "Thing", "props": {"location": [0.3, 0.4, 0.5], "rotation_euler": [0.2, -0.3, 0.6], "scale": [1.2, 0.8, 1]}}
+INVERSE = turned(0.3, 0.1, -0.2, [0.4, -0.5, 0.6])
+FOLLOWS = world({**CAMERA, "props": {**CAMERA["props"], "scale": [2, 2, 2]}}, {**THING, "constraints": [{"type": "OBJECT_SOLVER", "inverse": INVERSE, "camera": "Camera"}]}, active="Thing")
+LOOSE = world(CAMERA, THING, active="Thing")
+CARRIED = world(CAMERA, RIG, {**THING, "parent": "Rig"}, active="Thing")
+FEW = shot(count=6)
+SOLVABLE = shot()
+# The error of the solution is solved, and not given.
+SOLVED_TOO = {"tolerance": (1e-5, 1e-5)}
+ob_steps = [["select", ["P0", "P1", "P2", "P3", "P4", "P5"]], ["clip.copy_tracks", {}], ["clip.tracking_object_new", {}], ["clip.paste_tracks", {}], ["solution", {"bundles": BUNDLES}]]
+
+
+def placed(names, active=None, other=False):
+    """Selects tracks of the camera, or of an object with the same bundles."""
+    c = copy.deepcopy(FEW)
+    if not other:
+        return {"clip": c, "steps": SOLVED + [["select", names]], **({"active": active} if active else {})}
+    return {"clip": c, "steps": ob_steps + [["select active", names]]}
+
+
+SCENES = (PLAIN, RIGGED, SECOND, QUATERNION)
+OTHERS = (FOLLOWS, LOOSE, CARRIED)
+NEAR = {"tolerance": (3e-6, 3e-6)}
+tracks("set_origin", *[{**placed(n), "world": w} for w in SCENES for n in (["P1"], ["P0", "P2", "P4"])], *[{**placed(["P1", "P3"], other=True), "world": w} for w in OTHERS], {**placed(["P4"]), "world": PLAIN}, {**placed(["P1"]), "world": world(THING, camera=None)}, **NEAR)
+# The third track must not stand almost above the first: how the axis then turns is all rounding.
+tracks("set_plane", *each("plane", ("FLOOR", "WALL"), *[{**placed(["P0", "P1", "P3"], a), "world": w} for w in SCENES for a in (None, "P1", "P3")], *[{**placed(["P0", "P2", "P3"], other=True), "world": w} for w in OTHERS]), {**placed(["P0", "P1"]), "world": PLAIN}, {**placed(["P2", "P1", "P0"]), "world": world({**CAMERA, "props": {"location": [0, 0, -5], "rotation_euler": [3, 0, 0]}})}, **NEAR)
+tracks("set_axis", *each("axis", ("X", "Y"), *[{**placed(["P2"]), "world": w} for w in SCENES], *[{**placed(["P3"], other=True), "world": w} for w in OTHERS], {**placed(["P0"]), "world": world({"name": "Camera", "kind": "CAMERA", "props": {"location": [-0.4, -5.2, 0]}})}, {**placed(["P0"]), "world": world({"name": "Camera", "kind": "CAMERA", "props": {"location": [-0.4, -3.2, 0]}})}, {**placed(["P0"]), "world": world({"name": "Camera", "kind": "CAMERA", "props": {"location": [1.4, -5.2, 0]}})}), {**placed(["P0", "P1"]), "world": PLAIN}, **NEAR)
+tracks("set_scale", *[{**placed(["P0", "P2"]), "world": w, "props": {"distance": d}} for w in SCENES for d in (1, 7.5)], *[{**placed(["P0", "P3"], other=True), "world": w, "props": {"distance": 2.5}} for w in OTHERS], {**placed(["P0"]), "world": PLAIN, "props": {"distance": 2}}, **NEAR)
+tracks("set_solution_scale", *[{**placed(["P0", "P3"], other=True), "world": w, "props": {"distance": 2.5}} for w in OTHERS], {**placed(["P0"], other=True), "world": LOOSE, "props": {"distance": 2.5}}, **NEAR)
+tracks("apply_solution_scale", *[{"clip": SOLVABLE, "steps": FILMED + [["select", ["P1", "P3"]]], "world": w, "props": {"distance": d}} for w in SCENES for d in (0.5, 3)], {"clip": SOLVABLE, "steps": FILMED, "world": PLAIN, "props": {"distance": 2}}, **SOLVED_TOO)
+tracks("bundles_to_mesh", *[{"clip": SOLVABLE, "steps": FILMED + [["select", ["P1", "P3", "P4", "P5"]]], "world": w, "frame": f} for w in (*SCENES, world(THING, camera=None)) for f in (1, 3, 9)], {"clip": SOLVABLE, "steps": FILMED + [["select", []]], "world": PLAIN}, **SOLVED_TOO)
+SET = {"world": PLAIN}
+tracks("set_active_clip", {"clip": clip(), "world": world(CAMERA, clip=False)}, {"clip": clip()})
+tracks("set_viewport_background", {"clip": clip(), **SET}, {"clip": clip(), "steps": [["clip.set_viewport_background", {}]], "world": world(CAMERA, clip=False)}, {"clip": clip(), "world": world(THING, camera="Thing")})
+tracks("track_to_empty", {"clip": PARTS, **SET}, {"clip": PARTS, "space": SEARCH, "world": world({**CAMERA, "select": True}, active="Camera")}, {"clip": picked("A", "F"), "world": SECOND}, {"clip": picked("A"), "world": world(THING, camera="Thing", active="Thing")}, {"clip": picked("A", "B"), "steps": [["clip.copy_tracks", {}], ["clip.tracking_object_new", {}], ["clip.paste_tracks", {}]], **SET}, {"clip": clip(), **SET})
+tracks("filter_tracks", *[{"clip": shot(n), "range": [1, 12], "props": {"track_threshold": q}} for n, q in ((0.3, 5), (0.3, 1), (1, 1.2), (0, 0.5))], {"clip": {**shot(0.5, gaps=True)}, "range": [3, 9], "props": {"track_threshold": 1}})
+follow = lambda **k: world(CAMERA, {**THING, "select": True, "constraints": [{"type": "FOLLOW_TRACK", "track": "P2", "camera": "Camera", **k}]}, active="Thing")
+MOVING = [["clip.solve_camera", {}], ["solution", {"bundles": BUNDLES, "cameras": [[k + 1, turned(0.02 * k, -0.01 * k, 0.03 * k, [0.1 * k, 0.02 * k, -0.05 * k])] for k in range(12)]}]]
+tracks("constraint_to_fcurve", *[{"clip": SOLVABLE, "steps": MOVING, "world": w, "frame": 4} for w in (
+    world({**CAMERA, "select": True, "constraints": SOLVER}), world(RIG, {**CAMERA, "parent": "Rig", "select": True, "constraints": SOLVER}), world({**CAMERA, "props": {"location": [1.5, -4.0, 2.0], "rotation_mode": "QUATERNION", "rotation_quaternion": [0.8, 0.6, 0, 0]}, "select": True, "constraints": SOLVER}),
+    follow(), follow(use_3d_position=True), follow(use_active_clip=False, clip=1), follow(use_active_clip=False), follow(object="Nothing"), world({**CAMERA, "constraints": SOLVER}), world({**CAMERA, "select": True}, {**THING, "select": True}))], **SOLVED_TOO)
+OWN = {"correlation_min": 0.5, "frames_limit": 7, "pattern_match": "PREV_FRAME", "margin": 12, "motion_model": "Affine", "use_brute": False, "use_normalization": True, "use_mask": True, "use_red_channel": False, "weight": 0.25}
+tracks("track_settings_as_default", {"clip": clip(D=OWN), "active": "D"}, {"clip": clip(A=OWN), "active": "A", "frame": 5}, {"clip": clip(), "active": "C", "frame": 30, "steps": [["area", ["C", 9, [[-0.2, -0.1], [0.2, -0.05], [0.25, 0.1], [-0.1, 0.2]], [-0.3, -0.3], [0.3, 0.4]]]]})
+tracks("track_settings_to_track", {"clip": picked("A", "B", "C", D=OWN), "active": "D", "frame": 5}, {"clip": clip(A=on("anchor"), B=on("search"), C={**OWN, **WHOLE}, E={"hide": True, **WHOLE}), "active": "C", "frame": 7, "steps": [["area", ["C", 7, [[-0.2, -0.1], [0.2, -0.05], [0.25, 0.1], [-0.1, 0.2]], [-0.3, -0.3], [0.3, 0.4]]]]},
+       {"clip": picked("A", "B", "D", D=OWN), "steps": [["clip.copy_tracks", {}], ["clip.tracking_object_new", {}], ["clip.paste_tracks", {}]], "active": "D"})
+for by_angle, name in ((False, "stabilize_2d"), (True, "stabilize_2d_rotation")):
+    index = "active_rotation_track_index" if by_angle else "active_track_index"
     tracks(name + "_add", {"clip": PARTS}, {"clip": picked("D", "E", "F")})
     tracks(name + "_remove", {"clip": clip()}, {"clip": clip(), "stabilization": {index: 1}}, {"clip": clip(), "stabilization": {index: 5}})
     tracks(name + "_select", {"clip": clip()}, {"clip": clip(C={"hide": True})})
