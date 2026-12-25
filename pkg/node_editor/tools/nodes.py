@@ -336,13 +336,13 @@ def struct_of(node):
         at = text.index("pub struct %s {" % name)
         end = text.index("\n}\nimpl", at)
         text = text[:end] + "\n" + "\n".join(doc(p.description, "    ") + ["    %s: str = %s," % (p.identifier, quoted(getattr(node, p.identifier)))]) + text[end:]
-    text = text.replace("    // color_ramp: ColorRamp\n", "    color_ramp: ColorRamp = ColorRamp {},\n")
-    if not re.search(r": (str|ColorRamp) =|// (mapping|curve): CurveMapping", text[text.index("pub struct %s {" % name):]):
+    text = text.replace("    // color_ramp: ColorRamp\n", "    color_ramp: core.ColorRamp = core.ColorRamp {},\n")
+    if not re.search(r": (str|core.ColorRamp) =|// (mapping|curve): CurveMapping", text[text.index("pub struct %s {" % name):]):
         text = text.replace("@derive(core.Rna, std.Default, core.IsNode)", "@derive(Copy, core.Rna, std.Default, core.IsNode)")
     mapping = next((getattr(node, k) for k in ("mapping", "curve") if hasattr(node, k)), None)
     if mapping:
         points = mapping.curves[0].points
-        text = re.sub(r"    // (mapping|curve): CurveMapping\n", "    \\1: CurveMapping = CurveMapping.new(%d, %s),\n" % (
+        text = re.sub(r"    // (mapping|curve): CurveMapping\n", "    \\1: core.CurveMapping = core.CurveMapping.straight(%d, %s),\n" % (
             len(mapping.curves), f32(points[0].location[0])), text)
     return text
 
