@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports the operators that Blender has in Python: uvcalc_follow_active.py, uvcalc_lightmap.py and
+// uvcalc_transform.py of scripts/startup/bl_operators, and bmesh_linked_uv_islands of
+// scripts/modules/bpy_extras/bmesh_utils.py.
+
+namespace uv_edit
+
+/// Whether the scripts see a face as selected. They look at the flags alone, not at the sticky
+/// mode. `is_face_uv_selected_fn_from_context`.
+priv fn Sheet.script_face_on(s: Sheet, f: bmesh.Face, any_edge: bool) -> bool {
+    if f.has(s.bm, bmesh.HIDDEN) || (!s.rules.sync && !f.has(s.bm, bmesh.SELECT)) { return false }
+    if f.has(s.bm, if s.script_mesh() { bmesh.SELECT } else { UV }) { return true }
+    any_edge && f.loops(s.bm).any({ l => s.script_edge_flag(l) })
+}
+priv fn Sheet.script_mesh(s: Sheet) -> bool { s.rules.sync && !s.bm.uv_select_sync_valid }
+priv fn Sheet.script_edge_flag(s: Sheet, l: bmesh.Loop) -> bool { if s.script_mesh() { l.e(s.bm).has(s.bm, bmesh.SELECT) } else { l.has(s.bm, UV_EDGE) } }
+/// `is_loop_edge_uv_selected_fn_from_context`
+priv fn Sheet.script_edge_on(s: Sheet, l: bmesh.Loop) -> bool {
+    let f = l.f(s.bm)
+    !f.has(s.bm, bmesh.HIDDEN) && (s.rules.sync || f.has(s.bm, bmesh.SELECT)) && s.script_edge_flag(l)
+}
+
+/// All faces, hidden ones too, by island: those that share a vertex with the very same UV.
+/// `bmesh_linked_uv_islands`.
+priv fn Sheet.exact_islands(s: Sheet) -> Vec<Vec<bmesh.Face>> {
+    let out: Vec<Vec<bmesh.Face>> = []
+    let used = Vec.filled(s.bm.f.len(), false)
+    for seed in s.bm.faces() {
+        if used[seed.at()] { continue }
+        used[seed.at()] = true
+        let island: Vec<bmesh.Face> = [seed]
+        let stack: Vec<bmesh.Face> = [seed]
+        while stack.try_pop() is .Some(f) {
+            for l in f.loops(s.bm) {
+                for x in l.v(s.bm).loops(s.bm) {
+                    let g = x.f(s.bm)
+                    if used[g.at()] || !s.share_vert(l, x) { continue }
+                    used[g.at()] = true
+                    island.push(g)
+                    stack.push(g)
+                }
+            }
+        }
+        out.push(move island)
+    }
+    out
+}
+
+/// The middle of the box round an island.
+priv fn Sheet.box_middle(s: Sheet, island: [bmesh.Face]) -> (f64, f64) {
+    let l = island[0].loops(s.bm)[0]
+    let r = Rect { min: s.at(l), max: s.at(l) }
+    for f in island { for l in f.loops(s.bm) { r.add(s.at(l)) } }
+    ((r.min.x.to_f64() + r.max.x.to_f64()) / 2.0, (r.min.y.to_f64() + r.max.y.to_f64()) / 2.0)
+}
+
+/// Turns, scales and moves an island round the middle of its box. The rows of the matrix are `u`
+/// and `v`.
+priv fn Sheet.transform_island(mut s: Sheet, island: [bmesh.Face], u: [f64; 3], v: [f64; 3]) {
+    let (mu, mv) = s.box_middle(island)
+    let (du, dv) = (u[2] + mu - u[0] * mu - u[1] * mv, v[2] + mv - v[0] * mu - v[1] * mv)
+    for f in island {
+        for l in f.loops(s.bm) {
+            let (x, y) = (s.at(l).x.to_f64(), s.at(l).y.to_f64())
+            s.put(l, math.Vec2 { x: (u[0] * x + u[1] * y + du).to_f32(), y: (v[0] * x + v[1] * y + dv).to_f32() })
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum FollowActiveQuadsMode {
+    /// Space all UVs evenly
+    Even,
+    /// Average space UVs edge length of each loop
+    Length,
+    /// Average space UVs edge length of each loop
+    @std.Default(default)
+    LengthAverage,
+}
+
+/// Follow UVs from active quads along continuous face loops
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "uv.follow_active_quads", name: "Follow Active Quads")
+pub struct FollowActiveQuads {
+    /// Method to space UV edge loops
+    @core.Rna(name: "Edge Length Mode")
+    mode: FollowActiveQuadsMode = .LengthAverage,
+}
+
+impl ops.Operator for FollowActiveQuads {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        // In the 3D view the selection of the UV editor does not count.
+        let own = view3d(c) is .None
+        let mode = match p.mode { .Even => uv.project.EdgeLength.Even, .Length => uv.project.EdgeLength.Length, .LengthAverage => uv.project.EdgeLength.LengthAverage }
+        let why: Option<str> = .None
+        let any = each_sheet(mut c) { mut s =>
+            if s.follow(mode, own) is .Some(x) { why = .Some(x.clone()); return false }
+            true
+        }
+        if !any { fail .Failed(why ?? "no mesh in edit mode has a UV map: add one with mesh.uv_texture_add") }
+        .Finished
+    }
+}
+
+/// `extend`. Answers why it did nothing.
+priv fn Sheet.follow(mut s: Sheet, mode: uv.project.EdgeLength, own: bool) -> Option<str> {
+    let active = s.bm.active_face(false, false)
+    if active.is_nil() { return .Some("there is no active face: click one of the quads to start from") }
+    if !active.has(s.bm, bmesh.SELECT) { return .Some("the active face is not selected: select it, or click another quad") }
+    if active.len(s.bm) != 4 { return .Some("the active face has to be a quad") }
+    let a = Flat {}
+    a.add(s, true)
+    let faces = [f.has(s.bm, bmesh.SELECT) && f.len(s.bm) == 4 && (!own || s.script_face_on(f, false)) for f in a.faces]
+    if !faces.contains(true) { return .Some("no quads are selected in the UV editor") }
+    let at = a.faces.find_index({ f => f == active }) ?? 0
+    // Blender starts from the active face even when the UV editor does not have it selected.
+    faces[at] = true
+    try { uv.project.follow_active_quads(a.solid.mesh(), mut a.uvs, faces, a.seams, at.to_u32(), mode)? } catch { _ => return .Some("the active face has to be a selected quad") }
+    s.take_uvs(a, 0)
+    .None
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum AlignRotationMethod {
+    /// Align from all edges
+    @std.Default(default)
+    Auto,
+    /// Only selected edges
+    Edge,
+    /// Align to Geometry axis
+    Geometry,
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum AlignRotationAxis {
+    /// X axis
+    @std.Default(default)
+    X,
+    /// Y axis
+    Y,
+    /// Z axis
+    Z,
+}
+
+/// Align the UV island's rotation
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "uv.align_rotation", name: "Align Rotation")
+pub struct AlignRotation {
+    /// Method to calculate rotation angle
+    method: AlignRotationMethod = .Auto,
+    /// Axis to align to
+    axis: AlignRotationAxis = .X,
+    /// Take image aspect ratio into account
+    correct_aspect: bool = false,
+}
+
+impl ops.Operator for AlignRotation {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let view = space(c)
+        let aspect: f64 = 1.0
+        if p.correct_aspect && !view.image.is_none() { let q = view.size(c); aspect = q[0].to_f64() / q[1].to_f64() }
+        let _ = each_sheet(mut c) { mut s =>
+            let changed = false
+            for island in s.exact_islands() { changed = s.align_turn(island, p, aspect) || changed }
+            changed
+        }
+        .Finished
+    }
+}
+
+/// `align_uv_rotation_island`
+priv fn Sheet.align_turn(mut s: Sheet, island: [bmesh.Face], p: AlignRotation, aspect: f64) -> bool {
+    let edges = p.method == .Edge
+    if !island.any({ f => s.script_face_on(f, edges) }) { return false }
+    let angle = if p.method == .Geometry { s.turn_by_geometry(island, p.axis, aspect) } else { s.turn_by_edges(island, edges, aspect) }
+    if angle == 0.0 { return false }
+    let (sin, cos) = std.f64.sin_cos(angle)
+    s.transform_island(island, [cos, -(sin / aspect), 0.0], [sin * aspect, cos, 0.0])
+    true
+}
+
+/// The turn that brings edges nearest to the axes, or with `selected` the selected ones nearest to
+/// upright. `find_rotation_auto` and `find_rotation_edge`.
+priv fn Sheet.turn_by_edges(s: Sheet, island: [bmesh.Face], selected: bool, aspect: f64) -> f64 {
+    let (u, v) = (0.0f64, 0.0f64)
+    let times: f64 = if selected { 2.0 } else { 4.0 }
+    for f in island {
+        for l in f.loops(s.bm) {
+            let from = l.prev(s.bm)
+            if selected && !s.script_edge_on(from) { continue }
+            let (a, b) = (s.at(from), s.at(l))
+            let turn = std.f64.atan2(b.y.to_f64() - a.y.to_f64(), (b.x.to_f64() - a.x.to_f64()) * aspect) * times
+            u += std.f64.cos(turn)
+            v += std.f64.sin(turn)
+        }
+    }
+    if selected { u = -u; v = -v }
+    -std.f64.atan2(v, u) / times
+}
+
+/// The turn that brings an axis of the mesh upright. `find_rotation_geometry`.
+priv fn Sheet.turn_by_geometry(s: Sheet, island: [bmesh.Face], axis: AlignRotationAxis, aspect: f64) -> f64 {
+    let (u, v) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    for f in island {
+        let loops = f.loops(s.bm)
+        let (p0, q0) = (loops[0].co(s.bm), s.at(loops[0]))
+        for i in 2..loops.len() {
+            let (q1, q2) = (s.at(loops[i - 1]), s.at(loops[i]))
+            let (a, b) = (((q1.x - q0.x).to_f64() * aspect).to_f32(), q1.y - q0.y)
+            let (c, d) = (((q2.x - q0.x).to_f64() * aspect).to_f32(), q2.y - q0.y)
+            let det = a * d - b * c
+            if det == 0.0 {
+                a += 1e-8
+                d += 1e-8
+                det = a * d - b * c
+                if det == 0.0 { det = 1.0 }
+            }
+            let (e1, e2) = (loops[i - 1].co(s.bm).sub(p0), loops[i].co(s.bm).sub(p0))
+            let w = e1.cross(e2).length()
+            u = u.add(e1.scale(d / det).add(e2.scale(-b / det)).scale(w))
+            v = v.add(e1.scale(-c / det).add(e2.scale(a / det)).scale(w))
+        }
+    }
+    let (x, y) = match axis { .X => (u.x, v.x), .Y => (u.y, v.y), .Z => (u.z, v.z) }
+    std.f64.atan2(x.to_f64(), y.to_f64())
+}
+
+/// Randomize the UV island's location, rotation, and scale
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "uv.randomize_uv_transform", name: "Randomize")
+pub struct RandomizeUvTransform {
+    /// Seed value for the random generator
+    @core.Rna(min: "0", max: "10000")
+    random_seed: i32 = 0,
+    /// Randomize the location values
+    @core.Rna(name: "Randomize Location")
+    use_loc: bool = true,
+    /// Maximum distance the objects can spread over each axis
+    @core.Rna(name: "Location", min: "-100.0", max: "100.0", unit: "translation")
+    loc: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 },
+    /// Randomize the rotation value
+    @core.Rna(name: "Randomize Rotation")
+    use_rot: bool = true,
+    /// Maximum rotation
+    @core.Rna(name: "Rotation", min: "-6.2831855", max: "6.2831855", unit: "angle")
+    rot: f32 = 0.0,
+    /// Randomize the scale values
+    @core.Rna(name: "Randomize Scale")
+    use_scale: bool = true,
+    /// Use the same scale value for both axes
+    scale_even: bool = false,
+    /// Maximum scale randomization over each axis
+    @core.Rna(min: "-100.0", max: "100.0")
+    scale: math.Vec2 = math.Vec2 { x: 1.0, y: 1.0 },
+}
+
+impl ops.Operator for RandomizeUvTransform {
+    fn op_poll(c: ops.Context) -> Option<str> { mesh_edit.poll_edit_mesh(c) }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let _ = each_sheet(mut c) { mut s =>
+            let order = Vec.filled(s.bm.f.len(), 0u32)
+            let n: u32 = 0
+            for f in s.bm.faces() { order[f.at()] = n; n += 1 }
+            for island in s.exact_islands() {
+                let on = false
+                let first = order[island[0].at()]
+                for f in island { on = on || s.script_face_on(f, false); if order[f.at()] < first { first = order[f.at()] } }
+                if on { let (u, v) = p.pick(first); s.transform_island(island, u, v) }
+            }
+            true
+        }
+        .Finished
+    }
+}
+
+/// `get_random_transform`: the same for an island whatever else is selected.
+priv fn RandomizeUvTransform.pick(p: RandomizeUvTransform, first: u32) -> ([f64; 3], [f64; 3]) {
+    let r = PythonRandom.new(p.random_seed.to_u32() + first)
+    let (x, y, turn, su, sv) = (r.next_part(), r.next_part(), r.next_part(), r.next_part(), r.next_part())
+    let (tx, ty) = if p.use_loc { (x * p.loc.x.to_f64(), y * p.loc.y.to_f64()) } else { (0.0f64, 0.0f64) }
+    let angle = if p.use_rot { turn * p.rot.to_f64() } else { 0.0f64 }
+    let (gu, gv) = (p.scale.x.to_f64(), p.scale.y.to_f64())
+    let (ku, kv) = if p.use_scale { (su * (2.0 * gu - 2.0) + 2.0 - gu, sv * (2.0 * gv - 2.0) + 2.0 - gv) } else { (1.0f64, 1.0f64) }
+    if p.scale_even { kv = ku }
+    let (sin, cos) = std.f64.sin_cos(angle)
+    ([ku * cos, -kv * sin, tx], [ku * sin, kv * cos, ty])
+}
+
+/// Python's `random.Random`: the Mersenne twister MT19937, seeded with a whole number.
+priv struct PythonRandom { state: Vec<u32>, at: u64 }
+
+@overflow(wrap)
+priv fn PythonRandom.new(seed: u32) -> PythonRandom {
+    let s: Vec<u32> = [19650218]
+    for i in 1u32..624 { let last = s[i.to_u64() - 1]; s.push(1812433253u32 * (last ^ (last >> 30u32)) + i) }
+    let i: u64 = 1
+    for _ in 0..624 {
+        s[i] = (s[i] ^ ((s[i - 1] ^ (s[i - 1] >> 30u32)) * 1664525u32)) + seed
+        i += 1
+        if i == 624 { s[0] = s[623]; i = 1 }
+    }
+    for _ in 0..623 {
+        s[i] = (s[i] ^ ((s[i - 1] ^ (s[i - 1] >> 30u32)) * 1566083941u32)) - i.to_u32()
+        i += 1
+        if i == 624 { s[0] = s[623]; i = 1 }
+    }
+    s[0] = 0x8000_0000
+    PythonRandom { state: s, at: 624 }
+}
+
+@overflow(wrap)
+priv fn PythonRandom.next(mut r: PythonRandom) -> u32 {
+    if r.at == 624 {
+        for i in 0..624 {
+            let y = (r.state[i] & 0x8000_0000) | (r.state[(i + 1) % 624] & 0x7fff_ffff)
+            r.state[i] = r.state[(i + 397) % 624] ^ (y >> 1u32) ^ (if y & 1 == 1 { 0x9908_b0df } else { 0 })
+        }
+        r.at = 0
+    }
+    let y = r.state[r.at]
+    r.at += 1
+    y = y ^ (y >> 11u32)
+    y = y ^ ((y << 7u32) & 0x9d2c_5680)
+    y = y ^ ((y << 15u32) & 0xefc6_0000)
+    y ^ (y >> 18u32)
+}
+
+/// `random.random()`, from 0 to 1.
+priv fn PythonRandom.next_part(mut r: PythonRandom) -> f64 {
+    let high = (r.next() >> 5u32).to_f64()
+    let low = (r.next() >> 6u32).to_f64()
+    (high * 67108864.0 + low) * (1.0 / 9007199254740992.0)
+}
+
+@derive(Copy, Eq, Show, core.Rna, std.Default)
+pub enum LightmapPackPrefContext {
+    /// Pack only selected faces
+    @core.Rna(name: "Selected Faces")
+    @std.Default(default)
+    SelFaces,
+    /// Pack all faces in the mesh
+    AllFaces,
+}
+
+/// Pack each face's UVs into the UV bounds
+@derive(core.Rna, std.Default, ops.Op)
+@ops.Op(id: "uv.lightmap_pack", name: "Lightmap Pack")
+pub struct LightmapPack {
+    @core.Rna(name: "Selection")
+    PREF_CONTEXT: LightmapPackPrefContext = .SelFaces,
+    /// Objects share texture space, map all objects into a single UV map
+    @core.Rna(name: "Share Texture Space")
+    PREF_PACK_IN_ONE: bool = true,
+    /// Create a new UV map for every mesh packed
+    @core.Rna(name: "New UV Map")
+    PREF_NEW_UVLAYER: bool = false,
+    /// Quality of the packing. Higher values will be slower but waste less space
+    @core.Rna(name: "Pack Quality", min: "1", max: "48")
+    PREF_BOX_DIV: i32 = 12,
+    /// Size of the margin as a division of the UV
+    @core.Rna(name: "Margin", min: "0.001", max: "1.0")
+    PREF_MARGIN_DIV: f32 = 0.1,
+}
+
+impl ops.Operator for LightmapPack {
+    fn op_poll(c: ops.Context) -> Option<str> {
+        let active = c.doc.active()
+        if active.is_none() || c.doc.main.objects.at(active).data.kind != .Mesh { return .Some("the active object is not a mesh: select one") }
+        .None
+    }
+    fn op_exec(mut c: ops.Context, p: Self) -> ops.Status fails { ops.Error } {
+        let edit = c.doc.main.objects.at(c.doc.active()).mode == .Edit
+        let objects = if edit { mesh_edit.edit_objects(c) } else { selected_meshes(c) }
+        objects.retain { o => c.doc.main.meshes.at(c.doc.main.objects.at(o).data).faces_num() != 0 }
+        if objects.is_empty() { fail .Failed("no selected mesh has faces") }
+        for o in objects {
+            let data = c.doc.main.objects.at(o).data
+            let had = uv_map(c.doc.main.meshes.at(data)) is .Some(_)
+            if had && p.PREF_NEW_UVLAYER { copy_map(mut c, data) } else if !had { add_map(mut c, data) }
+        }
+        let all = [begin(c, o) for o in objects]
+        let s = Sheets { objects, all }
+        // The script leaves edit mode on the way. Back in it, Blender forgets the UV editor's own
+        // selection when faces are selected.
+        for i in 0..s.all.len() {
+            if !edit || !s.all[i].bm.uv_select_sync_valid { continue }
+            if s.all[i].bm.selectmode == bmesh.SELECT_FACE { s.all[i].bm.uv_select_sync_valid = false } else { s.all[i].mode_flush(s.all[i].bm.selectmode, false) }
+        }
+        let o = uv.project.Lightmap { box_div: p.PREF_BOX_DIV.to_u32(), margin: p.PREF_MARGIN_DIV }
+        let only = edit && p.PREF_CONTEXT == .SelFaces
+        // The scripts take the faces of a mesh in the order it has them, hidden ones too.
+        let a = Flat {}
+        for i in 0..s.all.len() {
+            a.add(s.all[i], true)
+            if p.PREF_PACK_IN_ONE { continue }
+            uv.project.lightmap_pack(a.solid.mesh(), mut a.uvs, if only { a.selected.clone() } else { Vec.filled(a.faces.len(), true) }, o)
+            s.all[i].take_uvs(a, 0)
+            a = Flat {}
+        }
+        if p.PREF_PACK_IN_ONE {
+            uv.project.lightmap_pack(a.solid.mesh(), mut a.uvs, if only { a.selected.clone() } else { Vec.filled(a.faces.len(), true) }, o)
+            s.take_uvs(a)
+        }
+        s.save(mut c)
+        .Finished
+    }
+}
+
+/// The selected mesh objects, one for each mesh.
+priv fn selected_meshes(c: ops.Context) -> Vec<core.Ptr> {
+    let out: Vec<core.Ptr> = []
+    let seen: Vec<core.Ptr> = []
+    for o in c.doc.selected() {
+        let data = c.doc.main.objects.at(o).data
+        if data.kind != .Mesh || seen.contains(data) { continue }
+        seen.push(data)
+        out.push(o)
+    }
+    out
+}

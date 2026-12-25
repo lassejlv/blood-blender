@@ -11,8 +11,10 @@ A case has a mesh with a UV map and the props of the operator, and also:
     pins (corners), seams, sharp (edges), active_face, history ([[kind, index], ..]), materials, matrix
     others   more objects in edit mode, each with all of the above but rules and mode
     space    cursor, pivot, tiles, grid, image ([width, height]), view (left, right, bottom, top)
+    copy     what the UV editor has selected when uv.copy runs, before uv.paste runs on the rest
     region   the custom region: left, bottom, right, top
     images   material name: [width, height] of the image its texture node shows
+    may_fail an error counts as cancelled
     view3d   run in the 3D view: view and perspective (matrices, row by row), through_camera
     camera   matrix, type, lens, ortho_scale, shift: the camera of the scene
     pivot3d, cursor3d   the pivot and the cursor of the 3D view
@@ -59,6 +61,10 @@ def set_rules(rules, mode):
     t.uv_select_mode = rules.get("uv_mode", "VERTEX")
     t.use_uv_select_island = rules.get("island", False)
     t.use_uv_custom_region = False
+    # DNA_scene_types.h: `unwrapper` and `uvcalc_flag`, at bytes 99 and 100 of ToolSettings, are the
+    # method and options of the last unwrap, which live unwrap takes. Those of the start-up file are
+    # Angle Based and Fill Holes.
+    (ctypes.c_uint8 * 2).from_address(t.as_pointer() + 99)[:] = (0, 5)
     t.mesh_select_mode = [k in mode for k in KINDS]
 
 
@@ -221,6 +227,11 @@ def run(case, w):
         for ob, spec in zip(obs, specs):
             set_uv_state(bmesh.from_edit_mesh(ob.data), spec)
         space = set_space(case) if "space" in case else None
+        if "copy" in case:
+            set_uv_state(bmesh.from_edit_mesh(obs[0].data), {**case, "uv": case["copy"]})
+            assert bpy.ops.uv.copy() == {"FINISHED"}
+            set_uv_state(bmesh.from_edit_mesh(obs[0].data), case)
+            name = "paste"
         before = [state(ob) for ob in obs], outside(case), tuple(space.cursor_location) if space else None
     call = getattr(getattr(bpy.ops, module), name)
     if "view3d" in case:
@@ -240,7 +251,12 @@ def run(case, w):
             cursor = tuple(space.cursor_location)
     else:
         # Without a region the operators that take a place look everywhere for what is nearest.
-        result = call("EXEC_DEFAULT", **props)
+        try:
+            result = call("EXEC_DEFAULT", **props)
+        except RuntimeError:
+            if not case.get("may_fail"):
+                raise
+            result = {"CANCELLED"}
         cursor = None
     if "FINISHED" not in result and not case.get("may_cancel"):
         raise RuntimeError("the operator answered %s" % sorted(result))

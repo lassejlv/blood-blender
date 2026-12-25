@@ -416,6 +416,104 @@ def edit(props, seams=False, images_too=False):
     return make
 
 
+def clump(rng, obj, size):
+    """Some faces that hang together, with all their corners and edges."""
+    bm = bmesh.from_edit_mesh(bpy.context.object.data)
+    faces = [rng.choice(list(bm.faces))]
+    while len(faces) < size:
+        near = [f for g in faces for e in g.edges for f in e.link_faces if f not in faces]
+        if not near:
+            break
+        faces.append(rng.choice(near))
+    corners, start = [], 0
+    for f in bm.faces:
+        corners += range(start, start + len(f.verts)) if f in faces else ()
+        start += len(f.verts)
+    return {"verts": corners, "edges": corners, "faces": sorted(f.index for f in faces)}
+
+
+def paste(rng, obj, case):
+    size = rng.choice((1, 2, 3, 4, 6))
+    case["copy"] = clump(rng, obj, size)
+    case["uv"] = clump(rng, obj, size)
+    case["valid"] = False
+    case["select"] = {k: list(range(len(s))) for k, s in zip(oracle.KINDS, (bpy.context.object.data.vertices, bpy.context.object.data.edges, bpy.context.object.data.polygons))}
+    case.pop("hide", None)
+    return {}
+
+
+def quads(rng, obj, case):
+    bm = bmesh.from_edit_mesh(bpy.context.object.data)
+    case["seams"] = some(rng, range(obj["edge count"]), 0.05)
+    on = [f.index for f in bm.faces if len(f.verts) == 4 and f.select and (f.uv_select or case["rules"]["sync"] and not case.get("valid"))]
+    if not on:
+        return None
+    case["active_face"] = rng.choice(on)
+    if rng.random() < 0.3:
+        case["view3d"] = {"view": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], "perspective": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], "through_camera": False}
+    return {"mode": rng.choice(("EVEN", "LENGTH", "LENGTH_AVERAGE"))}
+
+
+def lightmap(rng, obj, case):
+    # With more than one mesh, "Share Texture Space" takes them in an order that changes from run to run.
+    return {"PREF_CONTEXT": rng.choice(("SEL_FACES", "ALL_FACES")), "PREF_PACK_IN_ONE": rng.random() < 0.5 and case["index"] % 5 != 4,
+            "PREF_NEW_UVLAYER": rng.random() < 0.3, "PREF_BOX_DIV": rng.choice((12, 4)), "PREF_MARGIN_DIV": rng.choice((0.1, 0.5))}
+
+
+def randomize(rng):
+    return {"random_seed": rng.randrange(100), "use_loc": rng.random() < 0.7, "loc": [0.5, -1.25], "use_rot": rng.random() < 0.7, "rot": rng.choice((1.2, -3.0)),
+            "use_scale": rng.random() < 0.7, "scale": [1.5, 0.75], "scale_even": rng.random() < 0.4}
+
+
+def picked(rng, obj, case, count):
+    """Selects only a few things, as clicks in the UV editor do, with the history they leave."""
+    ob = bpy.context.object
+    bpy.ops.uv.select_all(action="DESELECT")
+    bm = bmesh.from_edit_mesh(ob.data)
+    bm.select_history.clear()
+    bm.faces.active = None
+    for _ in range(count):
+        bpy.ops.uv.select(location=near_place(rng, obj), extend=True)
+    s = oracle.state(ob)
+    index = lambda flags: [i for i, on in enumerate(flags) if on]
+    case["select"] = {k: index(v) for k, v in zip(oracle.KINDS, s["select"]) if any(v)}
+    case["uv"] = {k: index(v) for k, v in zip(oracle.KINDS, s["own"]) if any(v)}
+    case["valid"] = s["valid"]
+    case["history"] = [[oracle.KINDS[k], i] for k, i in zip(s["history"][::2], s["history"][1::2])]
+    case["active_face"] = s["active"][0]
+
+
+def path_how(rng):
+    out = {"use_face_step": rng.random() < 0.4, "use_topology_distance": rng.random() < 0.3, "use_fill": rng.random() < 0.3}
+    if rng.random() < 0.3:
+        out.update(skip=rng.choice((1, 2)), nth=rng.choice((1, 2)), offset=rng.choice((0, 1, -1)))
+    return out
+
+
+def path_select(rng, obj, case):
+    images(rng, obj, case)
+    picked(rng, obj, case, 2)
+    case["space"] = {}
+    return path_how(rng)
+
+
+def path_pick(rng, obj, case):
+    images(rng, obj, case)
+    picked(rng, obj, case, 1)
+    case["space"] = {}
+    rules, mode = case["rules"], case["mode"]
+    faces = mode == ["faces"] if rules["sync"] else rules["uv_mode"] == "FACE"
+    return {**path_how(rng), "object_index": 0, "index": rng.randrange(len(bpy.context.object.data.polygons) if faces else len(obj["corners"]))}
+
+
+def rip(rng, obj, case):
+    images(rng, obj, case)
+    if rng.random() < 0.7:
+        picked(rng, obj, case, rng.choice((1, 1, 2, 3)))
+    case["may_fail"] = True
+    return {"location": near_place(rng, obj)}
+
+
 def merge(rng):
     how = rng.choice(({}, {"use_unselected": True}, {"use_shared_vertex": True}))
     return {"threshold": rng.choice((0.02, 0.12, 0.3)), **how}
@@ -471,6 +569,15 @@ SETS = {
     "hide": (80, edit(lambda rng: {"unselected": rng.random() < 0.5}), {}),
     "reveal": (60, edit(lambda rng: {"select": rng.random() < 0.6}), {"hide": 0.8}),
     "copy_mirrored_faces": (40, edit(lambda rng: {"mesh_axis": rng.choice(("POS_X", "POS_Y", "POS_Z", "NEG_X", "NEG_Y", "NEG_Z")), "uv_axis": rng.choice("XY"), "precision": rng.choice((3, 2))}), {"part": 0.8, "mesh": "cube.json"}),
+    "copy": (24, paste, {"sync": False, "large": False}),
+    "paste": (60, paste, {"sync": False, "large": False}),
+    "follow_active_quads": (50, quads, {"part": 0.8}),
+    "lightmap_pack": (30, lightmap, {"part": 0.7}),
+    "randomize_uv_transform": (30, edit(randomize), {"part": 0.5}),
+    "align_rotation": (50, edit(lambda rng: {"method": rng.choice(("AUTO", "EDGE", "GEOMETRY")), "axis": rng.choice("XYZ"), "correct_aspect": rng.random() < 0.5}), {"part": 0.5}),
+    "shortest_path_select": (90, path_select, {"large": False}),
+    "shortest_path_pick": (90, path_pick, {"large": False}),
+    "rip": (90, rip, {"part": 0.15, "alone": True}),
     "select_similar": (90, similar, {"part": 0.12, "pins": 0.3, "space": True}),
 }
 
@@ -480,6 +587,8 @@ SLOW = {"pack_islands": (2, 9, 16, 23, 33, 58)}
 
 # Corners exactly half a turn apart: the last bit of the matrix decides which way round Blender goes.
 TIES = {"sphere_project": (34,)}
+# Blender crashes.
+CRASHES = {"paste": (14,)}
 
 
 def make(name):
@@ -498,20 +607,24 @@ def make(name):
         mesh = need["mesh"] if "mesh" in need else "box.json" if i % 6 == 5 else "fixture:suzanne_uv" if need.get("large", True) and i % 23 == 22 else "sheet.json"
         obj = random_object(rng, mesh, rules, case["mode"], need.get("part", 0.3), pins=need.get("pins", 0.0) if rng.random() < 0.8 else 0.0)
         case.update({k: v for k, v in obj.items() if k not in ("corners", "edge count")})
+        case["index"] = i
         case["props"] = props(rng, obj, case)
+        del case["index"]
+        if case["props"] is None:
+            continue
         if name == "unwrap" and "suzanne" in mesh:
             # Leaves out packing. That has cases of its own, and here Blender's own islands land up to
             # 0.8 elsewhere when the vertices move by the last bit.
             case["props"]["use_original_bounds"] = True
         if need.get("space") and "space" not in case:
             with_space(rng, obj, case)
-        if i % 5 == 4:
+        if i % 5 == 4 and not need.get("alone"):
             other = random_object(rng, "box.json", rules, case["mode"], need.get("part", 0.3))
             case["others"] = [{k: v for k, v in other.items() if k not in ("corners", "edge count")}]
             if name == "select_similar":
                 case["others"][0]["materials"] = ["b"]
         case["may_cancel"] = True
-        if i in SLOW.get(name, ()) or i in TIES.get(name, ()):
+        if i in SLOW.get(name, ()) or i in TIES.get(name, ()) or i in CRASHES.get(name, ()):
             continue
         lines.append(json.dumps(case, separators=(",", ":")))
     with open(os.path.join(HERE, name + ".jsonl"), "w") as f:
