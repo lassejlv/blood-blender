@@ -66,7 +66,7 @@ def run(case, output):
             a = next(a for a in ctx.screen.areas if a.type == "OUTLINER")
             r = next(r for r in a.regions if r.type == "WINDOW")
             with ctx.temp_override(area=a, region=r):
-                collection = bpy.data.collections["Collection"]
+                collection = bpy.data.collections.get("Collection")
                 if step == 0:
                     if adding:
                         collection.color_tag = "COLOR_03"
