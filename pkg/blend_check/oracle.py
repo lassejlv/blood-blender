@@ -11,7 +11,7 @@ is there in the end. Scenes are built and written down by the checks of `pkg/obj
 
     copies     ["b.blend"]       names of copies of the library in $TMP
     around     {"find/a.png": 3}     files to put in $TMP, with their sizes
-    paths      true to write down every path to another file too, and what an operator of `file` reported
+    paths      true to write down every path to another file too, what is packed, what is in $TMP, and what an operator of `file` reported
 
 The step `copy` puts one file in the place of another. In a property `$TMP` is an empty folder, `$LIBRARY` the file and `$LIBRARY_DIR` the folder it is in. In a check of undo every operator is a step.
 """
@@ -68,6 +68,8 @@ def reported(run):
 
 def session(case, w):
     tmp = tempfile.mkdtemp()
+    # Where packs.py had its files: some cases put them back there.
+    shutil.rmtree("/tmp/blood blender packs", ignore_errors=True)
     # The port has its files here, just as deep.
     plain = lambda texts: items.text([x.replace(tmp, "/tmp/run") for x in texts])
 
@@ -118,6 +120,9 @@ def session(case, w):
         if case.get("paths"):
             if case["feature"].startswith("op.file."):
                 out["reports"] = plain(reports)
+            out["packed"] = items.text(sorted("%s %s: %d in %s" % (x.id_type, x.name, x.packed_file.size, x.filepath) for x in (*bpy.data.images, *bpy.data.fonts, *bpy.data.sounds) if x.packed_file))
+            out["disk"] = items.text(sorted("%s %d" % (os.path.relpath(os.path.join(at, n), tmp), os.path.getsize(os.path.join(at, n))) for at, _, names in os.walk(tmp) for n in names if ".blend" not in n))
+            out["autopack"] = items.text([str(bpy.data.use_autopack).lower()])
             out["paths"] = plain(bpy.utils.blend_paths(absolute=False, packed=True, local=False))
         return {"out": out, "changed": out != before}
     finally:

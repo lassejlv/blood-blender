@@ -15,6 +15,9 @@ DELETED = [["object.duplicate", {}], ["object.delete", {}], ["object.select_all"
 
 PATHS = {"library": "./paths.blend", "copies": ["a.blend"], "before": [["wm.open_mainfile", {"filepath": "$TMP/a.blend"}]], "paths": True}
 FIND = {"find/lamp.ies": 3, "find/deep/lamp.ies": 9, "find/deep/er/notes.txt": 1, "find/shot_1.png": 4, "find/deep/shot_3.png": 5, "find/beep.wav": 2, "find/empty/ocean": 0, "find/skin.1001.png": 3, "find/deep/wood.png": 2, "wood.png": 3}
+PACKS = {**PATHS, "library": "./packs.blend"}
+OUTSIDE = {"wood.png": 3, "beep.wav": 4, "letters.woff2": 5}
+THERE = {"textures/inside.png": 3, "deep/inside.wav": 4}
 SAVED = [["wm.save_as_mainfile", {"filepath": "$TMP/b.blend"}], ["wm.read_homefile", {"use_factory_startup": True}], ["wm.open_mainfile", {"filepath": "$TMP/b.blend"}]]
 
 
@@ -53,6 +56,12 @@ checks = {
     "op.file.make_paths_absolute": [{**PATHS, "after": after} for after in ([], SAVED)],
     "op.file.report_missing_files": [{**PATHS, "around": x} for x in ({}, FIND)],
     "op.file.find_missing_files": [{**PATHS, "around": FIND, "props": p, "after": after} for p in ({"directory": "$TMP/find/"}, {"directory": "$TMP/find/deep/"}, {"directory": "$TMP/find/", "find_all": True}, {"directory": "$TMP/none/"}) for after in ([], SAVED)],
+    "op.file.pack_all": [{**PACKS, "around": OUTSIDE, "after": after} for after in ([], SAVED)] + [{**PACKS, "around": OUTSIDE, "before": PACKS["before"] + [["file.pack_all", {}]]}],
+    "op.file.unpack_all": [{**PACKS, "around": THERE, "props": {"method": m}, "after": after} for m in ("USE_LOCAL", "WRITE_LOCAL", "USE_ORIGINAL", "WRITE_ORIGINAL", "KEEP") for after in ([], SAVED)]
+    # Without a file the pixels of an image are packed again on saving here, where Blender loses them.
+    + [{**PACKS, "around": THERE, "props": {"method": "REMOVE"}}],
+    "op.file.unpack_item": [{**PACKS, "props": {"id_name": "Inside", "id_type": t, "method": m}} for t in (19785, 20307) for m in ("USE_LOCAL", "WRITE_ORIGINAL")],
+    "op.file.autopack_toggle": [{**PACKS, "around": OUTSIDE, "after": after} for after in ([], SAVED, [["file.autopack_toggle", {}], *SAVED])],
     "op.wm.read_homefile": [{**YARD, **SHED, "props": p} for p in ({"use_factory_startup": True}, {"use_factory_startup": True, "use_empty": True})],
 }
 out = {"port": {"entry": "blend_check.main"}, "checks": [
