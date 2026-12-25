@@ -215,7 +215,7 @@ def rigged(o, out, w):
 def curves(owner, action, slot, lines, out, w):
     bag = action.layers[0].strips[0].channelbag(slot)
     for f in sorted(bag.fcurves, key=lambda f: (f.data_path, f.array_index)):
-        lines.append("    %s[%d] %d keys %s" % (f.data_path, f.array_index, len(f.keyframe_points), f.keyframe_points[0].interpolation))
+        lines.append("    %s[%d] %d keys %s" % (f.data_path, f.array_index, len(f.keyframe_points), f.keyframe_points[0].interpolation) + (" in " + f.group.name if f.group else ""))
         v = [x for k in f.keyframe_points for x in (*k.co, *((*k.handle_left, *k.handle_right) if k.interpolation == "BEZIER" else ()))]
         out["curve %s %s %s %d" % (owner, action.name, f.data_path, f.array_index)] = items.values(v, w)
 
