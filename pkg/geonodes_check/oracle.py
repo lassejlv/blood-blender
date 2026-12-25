@@ -23,11 +23,14 @@ A geometry can be more than a mesh. It is {"join": [..]} of any of these, or one
     {"instances": [geometry, ..], "handles": [0, 1, ..], "matrices": [[16 numbers, row by row], ..]}
 
 "scene" is what is there before the nodes: {"objects": {"a": {"geometry": .., "props": {"location": [1, 2, 3]}},
-"eye": {"camera": {"lens": 35}}},
+"eye": {"camera": {"lens": 35}},
+"rig": {"bones": [{"name": "b", "head": [0, 0, 0], "tail": [0, 0, 1], "roll": 0, "parent": "a", "connected": true, "props": {}, "pose": {"location": [1, 0, 0]}}]}},
 "skin": {"geometry": .., "data": {..}, "modifiers": [{"type": "CAST", "props": {"factor": 1}}]}}, "collections": {"c": {"objects": ["a"], "children": [], "props": {}}},
 "images": {"i": {"file": "./a.png"}, "g": {"props": {"generated_type": "UV_GRID"}}}, "props": {"render.resolution_x": 640}}. A collection comes after those inside it.
 
 `tool`: the group runs as a node tool instead, see there.
+
+"errors": true says that a node reports an error, which otherwise stops the case; its outputs are compared as ever.
 
 "inputs" and "props" are those of the group. What the group has no input for says which modes of the
 nodes inside it the case goes through, for the score.
@@ -94,6 +97,22 @@ def data_block(kind, name):
     return at.new(name)
 
 
+def pose_armature(ob, bones):
+    """Gives an armature its bones, each after its parent, and poses them."""
+    bpy.context.view_layer.objects.active = ob
+    bpy.ops.object.mode_set(mode="EDIT")
+    for w in bones:
+        made = ob.data.edit_bones.new(w["name"])
+        made.head, made.tail, made.roll = w["head"], w["tail"], w.get("roll", 0)
+        if "parent" in w:
+            made.parent = ob.data.edit_bones[w["parent"]]
+            made.use_connect = w.get("connected", False)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for w in bones:
+        items.set_props(ob.data.bones[w["name"]], w.get("props"))
+        items.set_props(ob.pose.bones[w["name"]], w.get("pose"))
+
+
 def make_scene(case):
     """The objects, collections and render settings of a case, before its nodes name them."""
     scene = bpy.context.scene
@@ -126,6 +145,8 @@ def make_scene(case):
         put(bpy.data.objects[name].data, w.get("camera") or w.get("data") or {})
         for m in w.get("modifiers") or ():
             items.set_props(bpy.data.objects[name].modifiers.new(m["type"], m["type"]), m.get("props"))
+        if "bones" in w:
+            pose_armature(bpy.data.objects[name], w["bones"])
     for name, w in (spec.get("collections") or {}).items():
         made = bpy.data.collections.new(name)
         put(made, w.get("props") or {})
