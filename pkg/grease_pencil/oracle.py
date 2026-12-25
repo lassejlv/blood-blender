@@ -17,6 +17,9 @@ A case that draws has: brush, the name of one of Blender's brushes; settings, wh
 DrawBrush of draw/brush.blood; plane; view, the name of one in views.json; and line, the name of a recorded stroke in the
 file shapes, whose points are x, y in pixels from the bottom left, pressure and seconds. fixtures/views.py makes the views.
 
+A case for window.py has events: what the mouse and the keys do, each with a place on the picture. The first one starts the
+operator. shape_curve is the curve for the thickness along shapes.
+
 one_by_one makes a stroke of each step of the pointer. Blender looks for strokes where they were at its last update, as long as
 they have as many points as then. In a window that is a moment ago, but in a recorded stroke it is the start, and the hard
 eraser then cuts at the wrong places now and then. Nothing else tells the two apart for this eraser.
@@ -231,8 +234,19 @@ BRUSH = {"falloff": "curve_distance_falloff_preset", "size": "size", "unprojecte
          "use_pressure_size": "use_pressure_size", "use_pressure_strength": "use_pressure_strength"}
 SETTING = {"smooth_factor": "pen_smooth_factor", "smooth_steps": "pen_smooth_steps", "subdivision_steps": "pen_subdivision_steps",
            "simplify_pixels": "simplify_pixel_threshold", "use_postprocess": "use_settings_postprocess", "eraser_strength_factor": "eraser_strength_factor",
-           "use_keep_caps_eraser": "use_keep_caps_eraser", "use_cyclic": "use_cyclic_stroke"}
+           "auto_remove_fill_guides": "use_auto_remove_fill_guides", "use_keep_caps_eraser": "use_keep_caps_eraser", "use_cyclic": "use_cyclic_stroke"}
 CURVE = {"size_curve": "curve_sensitivity", "strength_curve": "curve_strength", "jitter_curve": "curve_jitter"}
+
+
+def put_curve(curve, value):
+    points = curve.curves[0].points
+    while len(points) > 2:
+        points.remove(points[1])
+    for _ in value[2:]:
+        points.new(.5, .5)
+    for p, at in zip(points, value):
+        p.location = at
+    curve.update()
 
 
 def take_brush(case):
@@ -246,19 +260,15 @@ def take_brush(case):
     gs = brush.gpencil_settings
     for key, value in case.get("settings", {}).items():
         if key in CURVE:
-            curve = getattr(gs, CURVE[key])
-            points = curve.curves[0].points
-            while len(points) > 2:
-                points.remove(points[1])
-            for _ in value[2:]:
-                points.new(.5, .5)
-            for p, at in zip(points, value):
-                p.location = at
-            curve.update()
+            put_curve(getattr(gs, CURVE[key]), value)
         elif key == "use_scene_size":
             brush.use_locked_size = "SCENE" if value else "VIEW"
         elif key == "color_mode":
             tools.gpencil_paint.color_mode = value
+        elif key == "show_transparent":
+            gs.show_fill = not value
+        elif key == "fill_inverted":
+            gs.fill_direction = "INVERT" if value else "NORMAL"
         elif key == "use_flat_caps":
             gs.caps_type = "FLAT" if value else "ROUND"
         elif key in BRUSH:
@@ -273,15 +283,25 @@ def record(case, shapes):
             for i, p in enumerate(shapes["lines"][case["line"]])]
 
 
-def draw(case, w):
-    """Draws a recorded stroke."""
+def open_view(case):
+    """Opens the file with the view of a case, and makes sure that the port looks through the same one."""
     bpy.ops.wm.open_mainfile(filepath=case["blend"], load_ui=True)
     with drivers.window_override(), open(case["views"]) as f:
         rv, region, want = bpy.context.region_data, bpy.context.region, json.load(f)[case["view"]]
         got = [x for m in (rv.view_matrix, rv.window_matrix) for col in m.transposed() for x in col]
         assert (region.width, region.height) == (want["width"], want["height"]) and numpy.allclose(got, want["view"] + want["window"], atol=1e-7), "views.json is not of this Blender"
+
+
+def draw(case, w):
+    """Draws a recorded stroke."""
+    return seen({**case, "feature": "op.grease_pencil.brush_stroke"}, w)
+
+
+def seen(case, w):
+    """Runs an operator that works on what is in view, in Draw Mode."""
+    open_view(case)
     try:
-        return run({**case, "feature": "op.grease_pencil.brush_stroke", "mode": "PAINT_GREASE_PENCIL"}, w)
+        return run({"mode": "PAINT_GREASE_PENCIL", **case}, w)
     finally:
         # Other cases start from the settings of a new file, and from its view.
         drivers.start()
@@ -299,9 +319,8 @@ def call(name, props):
     return getattr(getattr(bpy.ops, module), op)("EXEC_DEFAULT", **props)
 
 
-def run(case, w):
-    with open(case["shapes"]) as f:
-        shapes = json.load(f)
+def prepare(case, shapes):
+    """Makes the objects and sets the tools."""
     # Blender moves the selection of the active object along when these change, so they come first.
     tools = bpy.context.scene.tool_settings
     tools.transform_pivot_point = "MEDIAN_POINT"
@@ -317,25 +336,51 @@ def run(case, w):
     for ob in obs:
         ob.select_set(ob is obs[0] or ob.name in case.get("selected", ()))
     bpy.context.scene.frame_set(case.get("frame", 1))
+    return obs
+
+
+def enter(case, obs):
+    """Goes to the mode of a case and does what comes before. In a 3D view."""
+    if "mode" in case:
+        bpy.ops.object.mode_set(mode=case["mode"])
+    for op, props in case.get("before", ()):
+        if op:
+            call(op, props)
+            continue
+        if "active" in props:
+            activate(obs[0].data, props["active"])
+        if "matrix" in props:
+            obs[0].matrix_world = drivers.matrix(props["matrix"])
+        if "frame" in props:
+            bpy.context.scene.frame_set(props["frame"])
+        bpy.context.view_layer.update()
+    if "brush" in case:
+        tools = bpy.context.scene.tool_settings
+        bpy.context.scene["draws"] = True
+        take_brush(case)
+        tools.gpencil_sculpt.lock_axis = case.get("plane", "VIEW")
+        tools.gpencil_sculpt.use_thickness_curve = "shape_curve" in case
+        if "shape_curve" in case:
+            put_curve(tools.gpencil_sculpt.thickness_primitive_curve, case["shape_curve"])
+
+
+def leave(w):
+    if bpy.context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.view_layer.update()
+    return everything(w)
+
+
+def run(case, w):
+    with open(case["shapes"]) as f:
+        shapes = json.load(f)
+    obs = prepare(case, shapes)
     with drivers.window_override():
-        if "mode" in case:
-            bpy.ops.object.mode_set(mode=case["mode"])
-        for op, props in case.get("before", ()):
-            if op:
-                call(op, props)
-                continue
-            if "active" in props:
-                activate(obs[0].data, props["active"])
-            if "matrix" in props:
-                obs[0].matrix_world = drivers.matrix(props["matrix"])
-            if "frame" in props:
-                bpy.context.scene.frame_set(props["frame"])
-            bpy.context.view_layer.update()
+        enter(case, obs)
         props = dict(case.get("props", {}))
-        if "brush" in case:
-            bpy.context.scene["draws"] = True
-            take_brush(case)
-            tools.gpencil_sculpt.lock_axis = case.get("plane", "VIEW")
+        for p in props.get("path", ()):
+            p["name"] = ""
+        if "line" in case:
             props["stroke"] = record(case, shapes)
         before = everything(Plain())
         for _ in range(case.get("times", 1)):
@@ -349,8 +394,5 @@ def run(case, w):
                 raise RuntimeError("the operator answered %s" % sorted(result))
         for op, props in case.get("after", ()):
             call(op, props)
-        if bpy.context.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-        bpy.context.view_layer.update()
-        out = everything(w)
+        out = leave(w)
     return {"out": out, "changed": everything(Plain()) != before}
