@@ -7,6 +7,7 @@ needs in "cycles", "cycles_object" (the cube), "cycles_ground" (the plane), "cyc
 "properties" are custom ones by owner. "shape" is another mesh for the cubes, "lamp" changes the light.
 "modifiers" go on the cube, with values that may have keys by frame; "frame" is the current one.
 "slide" moves the cube along X from frame 1 to 3 and "pan" the camera; the picture is frame 2, without motion blur.
+"picture" makes an image called Picture of that size, which image nodes name in "image".
 "camera" changes the camera and "catcher" makes the ground a shadow catcher.
 "on" says which of these words the setting goes with, when that is not the one in its key.
 "raise" lifts the cube off the ground: where the two touch, the last bit of a hit decides what is seen. settings.blood reads the same words."""
@@ -69,7 +70,7 @@ def graph(tree, spec):
             if key == "color_ramp":
                 ramp(n.color_ramp, value)
                 continue
-            setattr(n, key, bpy.data.node_groups[value] if key == "node_tree" else value)
+            setattr(n, key, bpy.data.node_groups[value] if key == "node_tree" else bpy.data.images[value] if key == "image" else value)
         for key, value in inputs.items():
             pick(n.inputs, key).default_value = value
     for a, out, b, into in spec["links"]:
@@ -94,6 +95,11 @@ def check(case, writer):
     node = case["feature"].startswith("node.")
     if node:
         before, _ = document.x.render()
+    if "picture" in case:
+        w, h = case["picture"]
+        at = np.arange(w * h)
+        made = bpy.data.images.new("Picture", w, h, alpha=True)
+        made.pixels[:] = (np.stack([at * 7 % 251, at // w * 11 % 256, (at % w) * (at // w) % 241, 255 - at % 90], axis=1).ravel() / 255.0).tolist()
     groups(case.get("groups", {}))
     for word, tree in (("paint", cube.data.materials[0].node_tree), ("ground", s.objects["Plane"].data.materials[0].node_tree),
                        ("sky", s.world.node_tree)):
