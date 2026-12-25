@@ -10,7 +10,7 @@ and either "like", the name of a drawing in the file shapes, or "same", the fram
 
 A drawing has "offsets", "positions", "attributes" and "types", the type of each curve when they are not all poly.
 materials lists the properties of the Grease Pencil settings of each material. Also in a case: active, the layer or
-group of the first object that is active; change, properties for its layers and groups by name; frame, mode, before
+group of the first object that is active; tools, the tool settings of the scene; change, properties for its layers and groups by name; frame, mode, before
 (operators that run first), feature, props, times and selected, the names of the other objects that are selected.
 """
 import json
@@ -176,12 +176,18 @@ SETTINGS = ("hide", "lock", "ghost", "pass_index", "mode", "stroke_style", "fill
             "use_stroke_holdout", "use_fill_holdout")
 
 
+TOOLS = ("gpencil_selectmode_edit", "use_gpencil_select_mask_point", "use_gpencil_select_mask_stroke", "use_gpencil_select_mask_segment",
+         "use_gpencil_vertex_select_mask_point", "use_gpencil_vertex_select_mask_stroke", "use_gpencil_vertex_select_mask_segment")
+
+
 def everything(w):
     obs = sorted(bpy.data.objects, key=lambda o: o.name)
     active = bpy.context.view_layer.objects.active
     out = {"scene": items.text(["%s %s" % (o.name, o.type) for o in obs] + ["active " + (active.name if active else "")] +
                                ["selected " + " ".join(o.name for o in obs if o.select_get())])}
     looks = [m for m in sorted(bpy.data.materials, key=lambda m: m.name) if m.grease_pencil]
+    tools = bpy.context.scene.tool_settings
+    out["tools"] = items.text(["%s %s" % (k, getattr(tools, k)) for k in TOOLS])
     out["looks"] = items.text(["%s %s" % (m.name, " ".join(str(getattr(m.grease_pencil, k)) for k in SETTINGS)) for m in looks])
     out["colours"] = items.values([x for m in looks for x in (*m.grease_pencil.color, *m.grease_pencil.fill_color)], w, 4)
     for ob in obs:
@@ -205,6 +211,11 @@ def call(name, props):
 def run(case, w):
     with open(case["shapes"]) as f:
         shapes = json.load(f)
+    # Blender moves the selection of the active object along when these change, so they come first.
+    tools = bpy.context.scene.tool_settings
+    for key in (*TOOLS, "use_grease_pencil_multi_frame_editing"):
+        setattr(tools, key, tools.bl_rna.properties[key].default)
+    set_all(tools, case.get("tools", {}))
     obs = []
     for spec in case["objects"]:
         first = {} if obs else {"active": case["active"]} if "active" in case else {}
