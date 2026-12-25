@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Every member of `bpy.context`, asked in nine situations."""
 STORY = True
+CLEAN = True
 SETUP = """
 import bpy
 C, D = bpy.context, bpy.data

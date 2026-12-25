@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """`bpy.types`: every type of Blender with every property and function it has, and how classes and objects of them behave."""
+CLEAN = True
 SETUP = """
 import bpy
 T = bpy.types; C, D = bpy.context, bpy.data
@@ -53,11 +54,11 @@ len(EVERY), EVERY
 [(n, getattr(T, n).bl_rna.identifier, getattr(T, n).bl_rna.name, getattr(T, n).bl_rna.description) for n in EVERY]
 [(n, [b.__name__ for b in getattr(T, n).__mro__]) for n in EVERY]
 [(n, getattr(T, n).bl_rna.base.identifier if getattr(T, n).bl_rna.base else None, getattr(T, n).bl_rna.nested.identifier if getattr(T, n).bl_rna.nested else None) for n in EVERY]
-[(n, [prop(p) for p in getattr(T, n).bl_rna.properties]) for n in part(0, 5)]
-[(n, [prop(p) for p in getattr(T, n).bl_rna.properties]) for n in part(1, 5)]
-[(n, [prop(p) for p in getattr(T, n).bl_rna.properties]) for n in part(2, 5)]
-[(n, [prop(p) for p in getattr(T, n).bl_rna.properties]) for n in part(3, 5)]
-[(n, [prop(p) for p in getattr(T, n).bl_rna.properties]) for n in part(4, 5)]
+[(n, [prop(p) for p in getattr(T, n).bl_rna.properties if not p.is_runtime or p.identifier.startswith("cycles")]) for n in part(0, 5)]
+[(n, [prop(p) for p in getattr(T, n).bl_rna.properties if not p.is_runtime or p.identifier.startswith("cycles")]) for n in part(1, 5)]
+[(n, [prop(p) for p in getattr(T, n).bl_rna.properties if not p.is_runtime or p.identifier.startswith("cycles")]) for n in part(2, 5)]
+[(n, [prop(p) for p in getattr(T, n).bl_rna.properties if not p.is_runtime or p.identifier.startswith("cycles")]) for n in part(3, 5)]
+[(n, [prop(p) for p in getattr(T, n).bl_rna.properties if not p.is_runtime or p.identifier.startswith("cycles")]) for n in part(4, 5)]
 [(n, p.identifier, [(i.identifier, i.name, i.description, i.icon, i.value) for i in p.enum_items_static]) for n in ("Object", "Modifier", "Constraint", "Light", "Image", "RenderSettings", "Mesh", "Material", "Camera", "FCurve", "Keyframe") for p in getattr(T, n).bl_rna.properties if p.type == "ENUM"]
 [(n, [(f.identifier, f.description, f.use_self, f.is_registered, f.is_registered_optional, [(p.identifier, p.type, p.is_output, p.is_required) for p in f.parameters]) for f in getattr(T, n).bl_rna.functions]) for n in EVERY]
 [(n, [x for x in NAMES[n].split() if not hasattr(getattr(T, n), x)]) for n in NAMES]

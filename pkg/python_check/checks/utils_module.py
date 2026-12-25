@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 STORY = True
+CLEAN = True
 SETUP = """
 import bpy, os, sys, tempfile, types
 U = bpy.utils; d = tempfile.mkdtemp(); base = os.path.dirname(os.path.dirname(os.path.dirname(U.__file__))); user = U.script_path_user()
@@ -13,7 +14,7 @@ def n(x):
     return type(x)(n(y) for y in x) if isinstance(x, (list, tuple)) else x
 os.makedirs(os.path.join(d, "presets", "mine")); open(os.path.join(d, "presets", "mine", "my_one.py"), "w").write("")
 os.makedirs(os.path.join(d, "pack")); open(os.path.join(d, "mod_a.py"), "w").write("X = 1\\ndef register(): print('reg a')\\ndef unregister(): pass\\n"); open(os.path.join(d, "pack", "__init__.py"), "w").write("")
-open(os.path.join(d, "pack", "sub.py"), "w").write("log = []\\ndef register(): log.append(1)\\ndef unregister(): log.append(2)\\n"); open(os.path.join(d, "run.py"), "w").write("Y = __file__\\n")
+open(os.path.join(d, "pack", "sub.py"), "w").write("log = []\\ndef register(): log.append(1)\\ndef unregister(): log.append(2)\\n"); open(os.path.join(d, "go.py"), "w").write("Y = __file__\\n")
 class A(bpy.types.PropertyGroup): pass
 class B(bpy.types.PropertyGroup): pass
 """
@@ -24,7 +25,7 @@ i = bpy.data.images.new("I", 4, 4); i.filepath = "//a/b.png"; i.source = "FILE";
 """,
     "escape_identifier": "[U.escape_identifier(x) for x in ('a', 'a\"b', 'a\\\\b', 'a\\nb\\tc', '\\x07', 'é')], t(U.escape_identifier), t(U.escape_identifier, 3)",
     "unescape_identifier": "[U.unescape_identifier(x) for x in ('a', 'a\\\\\"b', 'a\\\\\\\\b', 'a\\\\nb\\\\tc', '\\\\x', 'é', 'a\\\\')], t(U.unescape_identifier), t(U.unescape_identifier, 3)",
-    "execfile": "m = U.execfile(os.path.join(d, 'run.py')); type(m).__name__, m.__name__, n(m.Y), t(U.execfile, '/nope.py')",
+    "execfile": "m = U.execfile(os.path.join(d, 'go.py')); type(m).__name__, m.__name__, n(m.Y), t(U.execfile, '/nope.py')",
     "expose_bundled_modules": "type(U.expose_bundled_modules).__name__, U.expose_bundled_modules.__code__.co_argcount",
     "extension_path_user": "t(U.extension_path_user, 'bl_ext.user_default.x'), t(U.extension_path_user, 'bl_ext.user_default.x', path='y'), t(U.extension_path_user, 'other'), t(U.extension_path_user, 'bl_ext.a')",
     "flip_name": "[U.flip_name(x) for x in ('a.L', 'a.R', 'left_a', 'Right', 'a_l', 'a.L.001', 'mid', '', 'L_x', 'a-LEFT')], U.flip_name('a.L.001', strip_digits=True), t(U.flip_name), t(U.flip_name, 3), t(U.flip_name, 'a', True)",
@@ -49,15 +50,15 @@ sys.path.append(d); r, u = U.register_submodule_factory("pack", ["sub"]); r(), s
 """,
     "register_cli_command": "h = U.register_cli_command('mine', lambda a: 0); type(h).__name__, t(U.register_cli_command, 3, print), t(U.register_cli_command, 'x', 3), t(U.register_cli_command, 'a b', print), t(U.register_cli_command)",
     "unregister_cli_command": "h = U.register_cli_command('mine', lambda a: 0); U.unregister_cli_command(h), t(U.unregister_cli_command, h), t(U.unregister_cli_command, 3), t(U.unregister_cli_command)",
-    "register_manual_map": "f = lambda: ('p/', (('a', 'b'),)); U.register_manual_map(f), list(U.manual_map())[-1], len(list(U.manual_map()))",
+    "register_manual_map": "f = lambda: ('p/', (('a', 'b'),)); U.register_manual_map(f), list(U.manual_map())[-1], len(list(U.manual_map())), U.unregister_manual_map(f)",
     "unregister_manual_map": "f = lambda: ('p/', ()); U.register_manual_map(f), U.unregister_manual_map(f), t(U.unregister_manual_map, f), len(list(U.manual_map()))",
     "register_preset_path": "U.register_preset_path(d), t(U.preset_paths, 'mine'), t(U.preset_find, 'my_one', 'mine'), U.unregister_preset_path(d)",
     "unregister_preset_path": "U.register_preset_path(d), U.unregister_preset_path(d), t(U.preset_paths, 'mine'), t(U.unregister_preset_path, d)",
     "register_tool": """
-T = type("T", (bpy.types.WorkSpaceTool,), dict(bl_space_type="VIEW_3D", bl_context_mode="OBJECT", bl_idname="my.tool", bl_label="Mine", bl_icon="ops.generic.select_circle")); U.register_tool(T, separator=True), T._bl_tool.idname, T._bl_tool.label
+T = type("T", (bpy.types.WorkSpaceTool,), dict(bl_space_type="VIEW_3D", bl_context_mode="OBJECT", bl_idname="my." + os.path.basename(d), bl_label="Mine", bl_icon="ops.generic.select_circle")); U.register_tool(T, separator=True), T._bl_tool.idname == T.bl_idname, T._bl_tool.label, U.unregister_tool(T)
 """,
     "unregister_tool": """
-T = type("T", (bpy.types.WorkSpaceTool,), dict(bl_space_type="VIEW_3D", bl_context_mode="OBJECT", bl_idname="my.tool", bl_label="Mine")); U.register_tool(T), U.unregister_tool(T), hasattr(T, "_bl_tool")
+T = type("T", (bpy.types.WorkSpaceTool,), dict(bl_space_type="VIEW_3D", bl_context_mode="OBJECT", bl_idname="my." + os.path.basename(d), bl_label="Mine")); U.register_tool(T), U.unregister_tool(T), hasattr(T, "_bl_tool")
 """,
     "resource_path": "type(U.resource_path('USER')).__name__, U.resource_path('USER', major=1, minor=2).endswith('1.2'), t(U.resource_path, 'X'), t(U.resource_path), t(U.resource_path, 3), os.path.basename(U.resource_path('SYSTEM')) in ('', '5.3')",
     "script_path_user": "type(U.script_path_user()).__name__",

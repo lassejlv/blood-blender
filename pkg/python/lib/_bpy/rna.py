@@ -934,7 +934,7 @@ def type_name(v):
 
 
 def clamp(values, prop):
-    lo, hi = prop.hard_min, prop.hard_max
+    lo, hi = prop.slider or (prop.hard_min, prop.hard_max)
     if prop.type == "INT":
         return [min(max(x, lo), hi) for x in values]
     if lo > -FLT_MAX or hi < FLT_MAX:

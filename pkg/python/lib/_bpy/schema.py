@@ -70,6 +70,8 @@ class EnumPropertyItem(Meta):
 class Property(Meta):
     """One property of a type, as `bl_rna.properties` shows it."""
     kind = "BOOLEAN"
+    #: Limits that depend on the data, and are not the ones that Blender names.
+    slider = None
     is_registered = is_registered_optional = is_runtime = is_library_editable = False
     is_overridable = is_path_output = is_skip_preset = is_skip_save = is_argument_optional = False
     is_path_supports_blend_relative = is_path_supports_templates = is_deprecated = False

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Every member of `bpy.data`: what a new file has, and what can be done with it."""
 STORY = True
+CLEAN = True
 SETUP = """
 import bpy, os, tempfile
 C, D = bpy.context, bpy.data; d = tempfile.mkdtemp()

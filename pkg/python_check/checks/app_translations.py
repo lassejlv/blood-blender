@@ -3,6 +3,7 @@ STORY = True
 SETUP = """
 import bpy
 T = bpy.app.translations
+for name in ("mine", "a", "b", "c", "bad", "bad2"): T.unregister(name)
 def t(f, *a, **k):
     try: return f(*a, **k)
     except Exception as e: return type(e).__name__, str(e)

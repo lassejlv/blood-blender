@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """`bpy.ops`: how operators are found, described, asked and called, and what they do to a scene."""
+CLEAN = FRESH = True
 SETUP = """
 import bpy
 C, D, O = bpy.context, bpy.data, bpy.ops
 def t(f, *a, **k):
     try: return f(*a, **k)
     except Exception as e: return type(e).__name__, str(e).split(" at 0x")[0].split("context is incorrect")[0]  # After that this port says what is wrong, and Blender often nothing.
+for x in list(D.objects): D.objects.remove(x)
+for x in list(D.meshes): D.meshes.remove(x)
 def mesh(n):
     m = D.meshes.new(n); m.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)]); return m
 def add(n, d): o = D.objects.new(n, d); C.collection.objects.link(o); return o

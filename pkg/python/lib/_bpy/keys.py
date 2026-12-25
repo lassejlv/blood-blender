@@ -10,7 +10,7 @@ from .rna import CollectionSource, class_of, function, get, getter, getters, mak
 
 NEW = {"name": "", "select": False, "pos": 0.0, "value": 0.0, "interpolation": "KEY_LINEAR", "vertex_group": "", "relative": 0, "mute": False, "lock_shape": False, "slider_min": 0.0, "slider_max": 1.0}
 # Its slider decides how far a value goes.
-struct("ShapeKey").find("value").hard_min, struct("ShapeKey").find("value").hard_max = -10.0, 10.0
+struct("ShapeKey").find("value").slider = -10.0, 10.0
 FIELDS = {"select": "select", "mute": "mute", "lock_shape": "lock_shape", "interpolation": "interpolation", "vertex_group": "vertex_group"}
 
 

@@ -68,6 +68,10 @@ def ask(question, env, numbers):
 
 def run(case, w):
     checks = load(case["file"])
+    if getattr(checks, "CLEAN", False):
+        # Many cases share a process, and one must not find what another left behind.
+        import bpy
+        bpy.ops.wm.read_factory_settings(use_empty=True)
     base = {"__name__": "check"}
     exec(getattr(checks, "SETUP", ""), base)
     member = case.get("members")

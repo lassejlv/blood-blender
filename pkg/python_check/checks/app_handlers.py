@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 STORY = True
+CLEAN = True
 SETUP = """
 import bpy, os, tempfile
 H = bpy.app.handlers; C = bpy.context; D = bpy.data; seen = []
