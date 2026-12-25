@@ -10,6 +10,11 @@ struct Film {
 @group(0) @binding(1) var<uniform> film: Film;
 @group(0) @binding(8) var from_tx: texture_2d<f32>;
 @group(0) @binding(9) var before_tx: texture_2d<f32>;
+// Half as wide and high, for mipmaps.
+@fragment fn fs_shrink(@builtin(position) frag: vec4f) -> @location(0) vec4f {
+    let size = vec2f(max(textureDimensions(from_tx) / 2u, vec2u(1u)));
+    return textureSampleLevel(from_tx, smp, frag.xy / size, 0.0);
+}
 @group(0) @binding(10) var agx_tx: texture_3d<f32>;
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return fullscreen(i); }

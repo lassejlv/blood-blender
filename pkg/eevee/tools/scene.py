@@ -334,8 +334,101 @@ SCENES = {"textures": textures, "maths": maths, "colors": colors, "sun": shelf("
 SCENES.update({f"{k}_shadows": shelf(k, True) for k in ("sun", "point", "spot", "area", "disk", "all")}, ortho_shadows=ortho, street_shadows=street, veil_shadows=veil)
 
 
+def picture(name, w, h, alpha=False, floats=False):
+    """Coloured squares with a gradient over them, so that every way of reading it shows."""
+    y, x = np.mgrid[0:h, 0:w]
+    px = np.ones((h, w, 4), np.float32)
+    px[..., 0] = x / (w - 1)
+    px[..., 1] = y / (h - 1)
+    px[..., 2] = ((x * 8 // w + y * 8 // h) % 2) * 0.8 + 0.1
+    if alpha:
+        px[..., 3] = np.clip(1.4 - 2.4 * np.hypot(x / w - 0.5, y / h - 0.5), 0, 1)
+    if floats:
+        px[..., :3] *= 1.5
+    im = bpy.data.images.new(name, w, h, alpha=True, float_buffer=floats)
+    im.pixels.foreach_set(px.ravel())
+    im.pack()
+    return im
+
+
+def image(im, co="UV", out=0, kind="ShaderNodeTexImage", scale=1.0, **options):
+    def make(t):
+        n = t.nodes.new(kind)
+        n.image = im()
+        for k, v in options.items():
+            setattr(n, k, v)
+        if co:
+            m = t.nodes.new("ShaderNodeMapping")
+            m.inputs["Scale"].default_value = (scale,) * 3
+            t.links.new(t.nodes.new("ShaderNodeTexCoord").outputs[co], m.inputs[0])
+            t.links.new(m.outputs[0], n.inputs[0])
+        return n.outputs[out]
+    return make
+
+
+def named(kind, prop, name, out=0):
+    def make(t):
+        n = t.nodes.new(kind)
+        setattr(n, prop, name)
+        return n.outputs[out]
+    return make
+
+
+def images():
+    def get(name, *how, **more):
+        return lambda: bpy.data.images.get(name) or picture(name, *how, **more)
+    plain, clear, bright, large = get("plain", 32, 32), get("clear", 40, 24, alpha=True), get("bright", 16, 16, floats=True), get("large", 512, 256)
+    made = [image(plain, co=None), image(plain, scale=3, extension="EXTEND"), image(plain, scale=3, extension="CLIP"), image(plain, scale=3, extension="MIRROR")]
+    made += [image(plain, interpolation=k) for k in ("Closest", "Cubic", "Smart")] + [image(plain, scale=2, extension="CLIP", interpolation="Closest")]
+    made += [image(clear), image(clear, out=1), image(bright), image(large, scale=6)]
+    made += [image(plain, "Generated", projection="BOX", projection_blend=b) for b in (0, 0.4)] + [image(plain, "Generated", projection=p) for p in ("SPHERE", "TUBE")]
+    made += [image(large, "Generated", kind="ShaderNodeTexEnvironment", projection=p) for p in ("EQUIRECTANGULAR", "MIRROR_BALL")]
+    made += [named("ShaderNodeUVMap", "uv_map", "Second"), named("ShaderNodeAttribute", "attribute_name", "Paint"), named("ShaderNodeAttribute", "attribute_name", "Paint", 2)]
+
+    def build():
+        tiles(made)()
+        for o in bpy.context.scene.objects:
+            if o.type == "MESH":
+                m = o.data
+                uv = m.uv_layers.new(name="Second")
+                uv.data.foreach_set("uv", [x for c in m.loops for x in (m.vertices[c.vertex_index].co.z + 0.5, m.vertices[c.vertex_index].co.x + 0.5)])
+                paint = m.color_attributes.new("Paint", "FLOAT_COLOR", "CORNER")
+                paint.data.foreach_set("color", [x for c in m.loops for x in (*(0.5 + v for v in m.vertices[c.vertex_index].co), 1)])
+    build()
+
+
+def sky():
+    """Light from a picture around everything."""
+    s = reset()
+    balls(["plain", "gold", "mirror", "gloss"])
+    camera((0, -5, 2.2), (0, 0, 0.5))
+    t = s.world.node_tree
+    n = t.nodes.new("ShaderNodeTexEnvironment")
+    n.image = picture("sky", 256, 128, floats=True)
+    t.links.new(n.outputs[0], next(x for x in t.nodes if x.bl_idname == "ShaderNodeBackground").inputs[0])
+
+
+SCENES.update(images=images, sky=sky)
+
+
 def rows(m):
     return [x for r in Matrix(m) for x in r]
+
+
+def graph_of(tree):
+    """`dump` leaves out what a node points to."""
+    text = dump(tree)
+    return text.rstrip("\n") + "\n" + "".join(f"option\t{n.name}\timage\t{n.image.name}\n" for n in tree.nodes if getattr(n, "image", None))
+
+
+def export_image(im):
+    px = np.empty(len(im.pixels), np.float32)
+    im.pixels.foreach_get(px)
+    space = im.colorspace_settings.name
+    out = {"name": im.name, "width": im.size[0], "height": im.size[1], "srgb": space == "sRGB", "data": space == "Non-Color", "alpha": im.alpha_mode}
+    if im.is_float:
+        return {**out, "floats": [float(f"{x:.6g}") for x in px.tolist()]}
+    return {**out, "bytes": np.rint(px * 255).astype(int).tolist()}
 
 
 def export(path):
@@ -346,12 +439,15 @@ def export(path):
         if o.type == "MESH":
             m = o.evaluated_get(graph).data
             for slot in o.material_slots:
-                materials.setdefault(slot.material.name, (len(materials), dump(slot.material.node_tree)))
+                materials.setdefault(slot.material.name, (len(materials), graph_of(slot.material.node_tree)))
             if o.data.name not in places:
                 places[o.data.name] = len(meshes)
                 meshes.append({
                     "positions": [float(f"{x:.7g}") for v in m.vertices for x in v.co], "face_offsets": [p.loop_start for p in m.polygons] + [len(m.loops)],
-                    "corner_verts": [c.vertex_index for c in m.loops], "smooth": [p.use_smooth for p in m.polygons], "materials": [p.material_index for p in m.polygons]})
+                    "corner_verts": [c.vertex_index for c in m.loops], "smooth": [p.use_smooth for p in m.polygons], "materials": [p.material_index for p in m.polygons],
+                    "layers": [{"name": l.name, "values": [float(f"{x:.6g}") for d in l.data for x in (*d.uv, 0, 1)]} for l in m.uv_layers]
+                    + [{"name": l.name, "values": [float(f"{x:.6g}") for d in l.data for x in d.color]} for l in m.color_attributes if l.domain == "CORNER"],
+                    "uv": next((l.name for l in m.uv_layers if l.active_render), "")})
             objects.append({"mesh": places[o.data.name], "matrix": rows(o.matrix_world), "color": list(o.color), "index": o.pass_index,
                             "materials": [materials[x.material.name][0] for x in o.material_slots]})
         elif o.type == "LIGHT":
@@ -370,9 +466,9 @@ def export(path):
         "transparent": s.render.film_transparent, "clamp_indirect": s.eevee.clamp_surface_indirect, "light_threshold": s.eevee.light_threshold,
         "camera": {"matrix": rows(c.matrix_world), "lens": c.data.lens, "sensor": c.data.sensor_width, "ortho": c.data.type == "ORTHO", "ortho_scale": c.data.ortho_scale,
                    "near": c.data.clip_start, "far": c.data.clip_end},
-        "meshes": meshes, "objects": objects, "lamps": lamps, "materials": [t for _, t in materials.values()], "names": list(materials), "world": dump(s.world.node_tree),
+        "meshes": meshes, "objects": objects, "lamps": lamps, "materials": [t for _, t in materials.values()], "names": list(materials), "world": graph_of(s.world.node_tree),
         "sun_threshold": s.world.sun_threshold,
-        "shadows": s.eevee.use_shadows, "shadow_rays": s.eevee.shadow_ray_count, "shadow_steps": s.eevee.shadow_step_count}))
+        "images": [export_image(i) for i in bpy.data.images if i.users and i.type == "IMAGE"], "shadows": s.eevee.use_shadows, "shadow_rays": s.eevee.shadow_ray_count, "shadow_steps": s.eevee.shadow_step_count}))
 
 
 def render(path):

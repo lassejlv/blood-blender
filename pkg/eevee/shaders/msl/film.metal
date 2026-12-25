@@ -160,13 +160,13 @@ metal::float3 incident(
 }
 
 metal::float3 screen_to_world(
-    metal::float2 frag_3,
+    metal::float2 frag_4,
     float depth,
     constant Uniforms& u
 ) {
     float _e6 = u.size.z;
     float _e12 = u.size.w;
-    metal::float2 uv_3 = metal::float2(frag_3.x * _e6, 1.0 - (frag_3.y * _e12));
+    metal::float2 uv_3 = metal::float2(frag_4.x * _e6, 1.0 - (frag_4.y * _e12));
     metal::float4x4 _e19 = u.wininv;
     metal::float4 h = _e19 * metal::float4((metal::float3(uv_3, depth) * 2.0) - metal::float3(1.0), 1.0);
     metal::float4x4 _e31 = u.viewinv;
@@ -210,10 +210,10 @@ metal::int2 naga_mod(metal::int2 lhs, metal::int2 rhs) {
 }
 
 metal::float4 blue_noise(
-    metal::float2 frag_4,
+    metal::float2 frag_5,
     metal::texture2d_array<float, metal::access::sample> util_tx
 ) {
-    metal::int2 _e5 = naga_mod(naga_f2i32(frag_4), metal::int2(64));
+    metal::int2 _e5 = naga_mod(naga_f2i32(frag_5), metal::int2(64));
     metal::float4 _e8 = (uint(0) < util_tx.get_num_mip_levels() && uint(0) < util_tx.get_array_size() && metal::all(metal::uint2(_e5) < metal::uint2(util_tx.get_width(0), util_tx.get_height(0))) ? util_tx.read(metal::uint2(_e5), 0, 0): DefaultConstructible());
     return _e8;
 }
@@ -438,11 +438,31 @@ metal::float3 agx(
     metal::float3 _e140 = to_srgb(metal::pow(metal::max(out, metal::float3(0.0)), metal::float3(2.4)));
     return _e140;
 }
+metal::uint2 naga_div(metal::uint2 lhs, metal::uint2 rhs) {
+    return lhs / metal::select(rhs, 1u, rhs == 0u);
+}
+
+
+struct fs_shrinkInput {
+};
+struct fs_shrinkOutput {
+    metal::float4 member [[color(0)]];
+};
+fragment fs_shrinkOutput fs_shrink(
+  metal::float4 frag [[position]]
+, metal::sampler smp [[sampler(7)]]
+, metal::texture2d<float, metal::access::sample> from_tx [[texture(8)]]
+) {
+    metal::float2 size = static_cast<metal::float2>(metal::max(naga_div(metal::uint2(from_tx.get_width(), from_tx.get_height()), metal::uint2(2u)), metal::uint2(1u)));
+    metal::float4 _e15 = from_tx.sample(smp, frag.xy / size, metal::level(0.0));
+    return fs_shrinkOutput { _e15 };
+}
+
 
 struct vsInput {
 };
 struct vsOutput {
-    metal::float4 member [[position]];
+    metal::float4 member_1 [[position]];
 };
 vertex vsOutput vs(
   uint i [[vertex_id]]
@@ -455,10 +475,10 @@ vertex vsOutput vs(
 struct fs_addInput {
 };
 struct fs_addOutput {
-    metal::float4 member_1 [[color(0)]];
+    metal::float4 member_2 [[color(0)]];
 };
 fragment fs_addOutput fs_add(
-  metal::float4 frag [[position]]
+  metal::float4 frag_1 [[position]]
 , constant Film& film [[buffer(1)]]
 , metal::texture2d<float, metal::access::sample> from_tx [[texture(8)]]
 , metal::texture2d<float, metal::access::sample> before_tx [[texture(9)]]
@@ -466,7 +486,7 @@ fragment fs_addOutput fs_add(
     metal::float4 sum = {};
     uint i_1 = 0u;
     metal::int2 last = as_type<metal::int2>(as_type<metal::uint2>(static_cast<metal::int2>(metal::uint2(from_tx.get_width(), from_tx.get_height()))) - as_type<metal::uint2>(metal::int2(1)));
-    metal::int2 _e9 = naga_f2i32(frag.xy);
+    metal::int2 _e9 = naga_f2i32(frag_1.xy);
     metal::float4 _e11 = (uint(0) < before_tx.get_num_mip_levels() && metal::all(metal::uint2(_e9) < metal::uint2(before_tx.get_width(0), before_tx.get_height(0))) ? before_tx.read(metal::uint2(_e9), 0): DefaultConstructible());
     float _e15 = film.total.w;
     sum = _e11 * _e15;
@@ -489,7 +509,7 @@ fragment fs_addOutput fs_add(
         {
             uint _e29 = i_1;
             metal::float4 t = uint(_e29) < 16 ? film.texels.inner[_e29] : DefaultConstructible();
-            metal::int2 _e40 = metal::clamp(as_type<metal::int2>(as_type<metal::uint2>(naga_f2i32(frag.xy)) + as_type<metal::uint2>(naga_f2i32(t.xy))), metal::int2(0), last);
+            metal::int2 _e40 = metal::clamp(as_type<metal::int2>(as_type<metal::uint2>(naga_f2i32(frag_1.xy)) + as_type<metal::uint2>(naga_f2i32(t.xy))), metal::int2(0), last);
             metal::float4 c_5 = (uint(0) < from_tx.get_num_mip_levels() && metal::all(metal::uint2(_e40) < metal::uint2(from_tx.get_width(0), from_tx.get_height(0))) ? from_tx.read(metal::uint2(_e40), 0): DefaultConstructible());
             if (metal::all(c_5 == c_5)) {
                 metal::float4 _e45 = sum;
@@ -505,14 +525,14 @@ fragment fs_addOutput fs_add(
 struct fs_linearInput {
 };
 struct fs_linearOutput {
-    metal::float4 member_2 [[color(0)]];
+    metal::float4 member_3 [[color(0)]];
 };
 fragment fs_linearOutput fs_linear(
-  metal::float4 frag_1 [[position]]
+  metal::float4 frag_2 [[position]]
 , constant Film& film [[buffer(1)]]
 , metal::texture2d<float, metal::access::sample> from_tx [[texture(8)]]
 ) {
-    metal::int2 _e3 = naga_f2i32(frag_1.xy);
+    metal::int2 _e3 = naga_f2i32(frag_2.xy);
     metal::float4 _e5 = (uint(0) < from_tx.get_num_mip_levels() && metal::all(metal::uint2(_e3) < metal::uint2(from_tx.get_width(0), from_tx.get_height(0))) ? from_tx.read(metal::uint2(_e3), 0): DefaultConstructible());
     float _e9 = film.total.x;
     return fs_linearOutput { _e5 / metal::float4(_e9) };
@@ -522,17 +542,17 @@ fragment fs_linearOutput fs_linear(
 struct fs_showInput {
 };
 struct fs_showOutput {
-    metal::float4 member_3 [[color(0)]];
+    metal::float4 member_4 [[color(0)]];
 };
 fragment fs_showOutput fs_show(
-  metal::float4 frag_2 [[position]]
+  metal::float4 frag_3 [[position]]
 , constant Film& film [[buffer(1)]]
 , metal::texture2d<float, metal::access::sample> from_tx [[texture(8)]]
 , metal::texture3d<float, metal::access::sample> agx_tx [[texture(10)]]
 ) {
     metal::float3 c = {};
     bool local = {};
-    metal::int2 _e3 = naga_f2i32(frag_2.xy);
+    metal::int2 _e3 = naga_f2i32(frag_3.xy);
     metal::float4 _e5 = (uint(0) < from_tx.get_num_mip_levels() && metal::all(metal::uint2(_e3) < metal::uint2(from_tx.get_width(0), from_tx.get_height(0))) ? from_tx.read(metal::uint2(_e3), 0): DefaultConstructible());
     float _e9 = film.total.x;
     metal::float4 sum_1 = _e5 / metal::float4(_e9);

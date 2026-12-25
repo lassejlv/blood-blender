@@ -11,6 +11,20 @@
 @group(0) @binding(2) var<storage, read> objects: array<Object>;
 @group(0) @binding(3) var<storage, read> positions: array<f32>;
 @group(0) @binding(4) var<storage, read> corners: array<vec4u>; // vertex, normal, material, face
+@group(0) @binding(5) var<storage, read> layers: array<vec4f>;  // UV maps and colours, by corner
+@group(0) @binding(8) var<uniform> places: vec4f; // where the layers of this material start, or -1
+@group(0) @binding(9) var image_a: texture_2d<f32>;
+@group(0) @binding(10) var image_b: texture_2d<f32>;
+@group(0) @binding(11) var image_c: texture_2d<f32>;
+@group(0) @binding(12) var image_d: texture_2d<f32>;
+@group(0) @binding(13) var image_e: texture_2d<f32>;
+@group(0) @binding(14) var image_f: texture_2d<f32>;
+@group(0) @binding(15) var image_g: texture_2d<f32>;
+@group(0) @binding(17) var smp_repeat: sampler;
+@group(0) @binding(18) var smp_mirror: sampler;
+@group(0) @binding(19) var smp_near: sampler;
+@group(0) @binding(20) var smp_near_repeat: sampler;
+@group(0) @binding(21) var smp_near_mirror: sampler;
 
 struct Bin { kind: u32, color: vec3f, n: vec3f, data: vec3f, rand: f32, chosen: f32, total: f32 }
 
@@ -25,6 +39,7 @@ struct Shading {
     object: u32,
     material: u32,
     orco: vec3f,    // generated coordinates
+    layers: array<vec4f, 4>,
     emission: vec3f,
     transmittance: vec3f,
     holdout: f32,
@@ -327,8 +342,118 @@ fn node_object_info(location: ptr<function, vec3f>, color: ptr<function, vec3f>,
 fn to_gray(c: vec3f) -> f32 { return dot(c, vec3f(0.2126390059, 0.7151686788, 0.0721923154)); }
 fn to_average(v: vec3f) -> f32 { return sum3(v) / 3.0; }
 
+// --- Images: gpu_shader_material_tex_image and _tex_environment.
+
+fn image_cubic(tex: texture_2d<f32>, s: sampler, co: vec2f) -> vec4f {
+    let size = vec2f(textureDimensions(tex));
+    let at = co * size;
+    let c = floor(at - 0.5) + 0.5;
+    let f = at - c;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w3 = f3 / 6.0;
+    let w0 = -w3 + f2 * 0.5 - f * 0.5 + 1.0 / 6.0;
+    let w1 = f3 * 0.5 - f2 + 2.0 / 3.0;
+    let w2 = 1.0 - w0 - w1 - w3;
+    let sa = w0 + w1;
+    let sb = w2 + w3;
+    let a = (c - 1.0 + w1 / sa) / size;
+    let b = (c + 1.0 + w3 / sb) / size;
+    return textureSampleLevel(tex, s, a, 0.0) * sa.x * sa.y + textureSampleLevel(tex, s, vec2f(b.x, a.y), 0.0) * sb.x * sa.y
+        + textureSampleLevel(tex, s, vec2f(a.x, b.y), 0.0) * sa.x * sb.y + textureSampleLevel(tex, s, b, 0.0) * sb.x * sb.y;
+}
+// filter: 0 closest, 1 linear, 2 cubic. A cut image has nothing around it.
+fn image_at(tex: texture_2d<f32>, s: sampler, co: vec2f, dx: vec2f, dy: vec2f, kind: i32, cut: i32) -> vec4f {
+    var c: vec4f;
+    if (kind == 2) { c = image_cubic(tex, s, co); }
+    else if (kind == 1) { c = textureSampleGrad(tex, s, co, dx, dy); }
+    else { c = textureSampleLevel(tex, s, co, 0.0); }
+    if (cut != 0) {
+        if (kind == 0) { return select(vec4f(0.0), c, all(co >= vec2f(0.0)) && all(co < vec2f(1.0))); }
+        let edge = saturate((0.5 - abs(co - 0.5)) * vec2f(textureDimensions(tex)) + 0.5);
+        c *= edge.x * edge.y;
+    }
+    return c;
+}
+fn around(x: f32, y: f32) -> f32 { return (1.0 - atan2(x, y) / PI) * 0.5; }
+fn node_image(co: vec3f, tex: texture_2d<f32>, s: sampler, shape: i32, kind: i32, cut: i32, blend: f32, uses_alpha: i32, info: f32, color: ptr<function, vec3f>, alpha: ptr<function, f32>) {
+    let dx = dpdx(co);
+    let dy = dpdy(co);
+    var c: vec4f;
+    if (shape == 1) {
+        let ob = objects[sd.object];
+        let n = normalize_or(vec3f(dot(ob.model[0].xyz, sd.n), dot(ob.model[1].xyz, sd.n), dot(ob.model[2].xyz, sd.n)), vec3f(0.0));
+        let fx = select(co.y, 1.0 - co.y, n.x < 0.0);
+        let fy = select(co.x, 1.0 - co.x, n.y > 0.0);
+        let fz = select(co.y, 1.0 - co.y, n.z > 0.0);
+        let a = abs(n) / sum3(abs(n));
+        let limit = 0.5 + 0.5 * blend;
+        var w = saturate((a / (a.xyx + a.yzz) - 0.5 * (1.0 - blend)) / max(1e-8, blend));
+        if (a.z < (1.0 - limit) * (a.y + a.x)) { w.z = 0.0; w.y = 1.0 - w.x; }
+        else if (a.x < (1.0 - limit) * (a.y + a.z)) { w.x = 0.0; w.z = 1.0 - w.y; }
+        else if (a.y < (1.0 - limit) * (a.x + a.z)) { w.y = 0.0; w.x = 1.0 - w.z; }
+        else { w = ((2.0 - limit) * a + (limit - 1.0)) / max(1e-8, blend); }
+        c = image_at(tex, s, vec2f(fx, co.z), dx.yz, dy.yz, kind, cut) * w.x + image_at(tex, s, vec2f(fy, co.z), dx.xz, dy.xz, kind, cut) * w.y
+            + image_at(tex, s, vec2f(fz, co.x), dx.yx, dy.yx, kind, cut) * w.z;
+    } else if (shape == 0) { c = image_at(tex, s, co.xy, dx.xy, dy.xy, kind, cut); }
+    else {
+        // No mipmaps: their size jumps where the picture closes.
+        let q = co * 2.0 - 1.0;
+        var uv = vec2f(0.0);
+        if (shape == 2) {
+            let l = length(q);
+            if (l > 0.0) { uv = vec2f(select(around(q.x, q.y), 0.0, q.x == 0.0 && q.y == 0.0), 1.0 - acos(clamp(q.z / l, -1.0, 1.0)) / PI); }
+        } else {
+            let l = length(q.xy);
+            uv.y = (q.z + 1.0) * 0.5;
+            if (l > 0.0) { uv.x = around(q.x / l, q.y / l); } else { uv.y = 0.0; }
+        }
+        c = image_at(tex, s, uv, vec2f(0.0), vec2f(0.0), kind, cut);
+    }
+    *alpha = c.a;
+    if (info < 0.5) { if (uses_alpha == 0) { c = vec4f(c.rgb * c.a, c.a); } }
+    else if (info < 1.5) { if (uses_alpha != 0 && c.a != 0.0) { c = vec4f(c.rgb / c.a, c.a); } }
+    *color = c.rgb;
+}
+fn node_no_image(color: ptr<function, vec3f>, alpha: ptr<function, f32>) { *color = vec3f(0.0); *alpha = 1.0; }
+fn node_no_environment(color: ptr<function, vec3f>) { *color = vec3f(1.0, 0.0, 1.0); }
+fn node_environment(co: vec3f, tex: texture_2d<f32>, s: sampler, shape: i32, kind: i32, uses_alpha: i32, info: f32, color: ptr<function, vec3f>) {
+    var d = normalize_or(co, vec3f(0.0));
+    var uv = vec2f(0.0);
+    var dx = vec2f(0.0);
+    var dy = vec2f(0.0);
+    if (shape == 0) {
+        if (d.x != 0.0 && d.y != 0.0) { uv = vec2f(-atan2(d.y, d.x) / (2.0 * PI) + 0.5, atan2(d.z, length(d.xy)) / PI + 0.5); }
+        let half_texel = 0.5 / f32(textureDimensions(tex).y);
+        if (kind != 2) { uv.y = clamp(uv.y, half_texel, 1.0 - half_texel); }
+    } else {
+        d.y -= 1.0;
+        d /= max(1e-8, 2.0 * sqrt(max(-0.5 * d.y, 0.0)));
+        uv = 0.5 * d.xz + 0.5;
+        dx = dpdx(uv);
+        dy = dpdy(uv);
+    }
+    let c = image_at(tex, s, uv, dx, dy, kind, 0);
+    *color = select(c.rgb, c.rgb * c.a, info < 0.5);
+}
+fn node_uv_map(co: vec3f, uv: ptr<function, vec3f>) { *uv = co; }
+fn node_attribute(v: vec4f, color: ptr<function, vec3f>, vector: ptr<function, vec3f>, fac: ptr<function, f32>, alpha: ptr<function, f32>) {
+    *color = v.xyz;
+    *vector = v.xyz;
+    *fac = sum3(v.xyz) / 3.0;
+    *alpha = v.w;
+}
+
+// Every material has the same bindings, whatever it reads.
+fn touch_images() {
+    let o = vec2f(0.0);
+    _ = textureSampleLevel(image_a, smp_repeat, o, 0.0); _ = textureSampleLevel(image_b, smp_mirror, o, 0.0);
+    _ = textureSampleLevel(image_c, smp_near, o, 0.0); _ = textureSampleLevel(image_d, smp_near_repeat, o, 0.0);
+    _ = textureSampleLevel(image_e, smp_near_mirror, o, 0.0); _ = textureSampleLevel(image_f, smp_repeat, o, 0.0);
+    _ = textureSampleLevel(image_g, smp_repeat, o, 0.0);
+}
 // NODETREE
-fn nodetree() { _ = params[0]; _ = objects[0].color; _ = textureSampleLevel(util_tx, smp, vec2f(0.0), 0, 0.0); _ = u.size; sd.emission = vec3f(0.8); }
+fn nodetree() { touch_images(); _ = params[0]; _ = objects[0].color; _ = textureSampleLevel(util_tx, smp, vec2f(0.0), 0, 0.0); _ = u.size; sd.emission = vec3f(0.8); }
 
 // --- Vertices and pixels.
 
@@ -338,9 +463,17 @@ struct V {
     @location(1) normal: vec3f,
     @location(2) @interpolate(flat) ids: vec2u,
     @location(3) local: vec3f,
+    @location(4) layer_a: vec4f,
+    @location(5) layer_b: vec4f,
+    @location(6) layer_c: vec4f,
+    @location(7) layer_d: vec4f,
 }
 fn unpack_normal(v: u32) -> vec3f {
     return max(vec3f(vec3i(i32(v << 22u) >> 22u, i32(v << 12u) >> 22u, i32(v << 2u) >> 22u)) / 511.0, vec3f(-1.0));
+}
+fn layer(place: f32, corner: u32) -> vec4f {
+    if (place < 0.0) { return vec4f(0.0); }
+    return layers[u32(place) + corner];
 }
 @vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) o: u32) -> V {
     let c = corners[i];
@@ -351,6 +484,10 @@ fn unpack_normal(v: u32) -> vec3f {
     out.world = (model * vec4f(out.local, 1.0)).xyz;
     out.pos = to_clip(u.winmat * (u.viewmat * vec4f(out.world, 1.0)));
     out.normal = objects[o].normal0.xyz * n.x + objects[o].normal1.xyz * n.y + objects[o].normal2.xyz * n.z;
+    out.layer_a = layer(places.x, i);
+    out.layer_b = layer(places.y, i);
+    out.layer_c = layer(places.z, i);
+    out.layer_d = layer(places.w, i);
     out.ids = vec2u(o, min(c.z, objects[o].info.z - 1u) + objects[o].info.y);
     return out;
 }
@@ -366,6 +503,7 @@ struct GBuffer {
 }
 fn start(p: vec3f, n: vec3f, front: bool, noise: vec4f) {
     // The same bindings whatever the material uses.
+    touch_images();
     _ = params[0];
     _ = objects[0].extra;
     _ = textureSampleLevel(util_tx, smp, vec2f(0.0), 0, 0.0);
@@ -413,6 +551,7 @@ fn alpha_threshold(p: vec3f, slope: f32) -> f32 {
     start(v.world, n, front, noise);
     sd.ng = ng;
     sd.object = v.ids.x;
+    sd.layers = array<vec4f, 4>(v.layer_a, v.layer_b, v.layer_c, v.layer_d);
     sd.orco = 0.5 + 0.5 * safe_div3(v.local - objects[v.ids.x].space.xyz, objects[v.ids.x].span.xyz);
     nodetree();
     let holdout = saturate(sd.holdout);
@@ -456,6 +595,7 @@ fn pcg_4d(v: vec4f) -> f32 {
     start(v.world, normalize(select(-v.normal, v.normal, front)), front, blue_noise(v.pos.xy));
     sd.ng = normalize(cross(dpdy(v.world), dpdx(v.world)));
     sd.object = v.ids.x;
+    sd.layers = array<vec4f, 4>(v.layer_a, v.layer_b, v.layer_c, v.layer_d);
     sd.orco = 0.5 + 0.5 * safe_div3(v.local - objects[v.ids.x].space.xyz, objects[v.ids.x].span.xyz);
     nodetree();
     if (to_average(sd.transmittance) > pcg_4d(vec4f(sd.p, u.rng.y))) { discard; }

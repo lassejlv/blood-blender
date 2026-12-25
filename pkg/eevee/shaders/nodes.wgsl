@@ -318,12 +318,12 @@ fn world_to_object(p: vec3f) -> vec3f {
     let d = p - ob.model[3].xyz;
     return vec3f(dot(ob.normal0.xyz, d), dot(ob.normal1.xyz, d), dot(ob.normal2.xyz, d));
 }
-fn node_tex_coord(generated: ptr<function, vec3f>, normal: ptr<function, vec3f>, uv: ptr<function, vec3f>, object: ptr<function, vec3f>,
+fn node_tex_coord(uv_in: vec3f, generated: ptr<function, vec3f>, normal: ptr<function, vec3f>, uv: ptr<function, vec3f>, object: ptr<function, vec3f>,
     camera: ptr<function, vec3f>, window: ptr<function, vec3f>, reflection: ptr<function, vec3f>) {
     let ob = objects[sd.object];
     *generated = sd.orco;
     *normal = normalize_or(vec3f(dot(ob.model[0].xyz, sd.n), dot(ob.model[1].xyz, sd.n), dot(ob.model[2].xyz, sd.n)), vec3f(0.0));
-    *uv = vec3f(0.0);
+    *uv = uv_in;
     *object = world_to_object(sd.p);
     let c = (u.viewmat * vec4f(sd.p, 1.0)).xyz;
     *camera = vec3f(c.xy, -c.z);
