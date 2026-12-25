@@ -39,6 +39,7 @@ struct Shading {
     front: bool,
     object: u32,
     material: u32,
+    ray: i32,       // as in `u.ray`
     orco: vec3f,    // generated coordinates
     layer_a: vec4f, // of the mesh, as many as the material asks for
     layer_b: vec4f,
@@ -576,6 +577,7 @@ fn start(p: vec3f, n: vec3f, front: bool, noise: vec4f) {
     sd.p = p;
     sd.v = incident(p);
     sd.front = front;
+    sd.ray = i32(u.ray.x);
     sd.ni = n;
     sd.n = n;
     let r = fract(noise.x + u.rng.x);
