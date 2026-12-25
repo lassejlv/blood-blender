@@ -13,7 +13,7 @@ Geometry nodes over meshes, ported from Blender 5.3.1 for the evaluator in [geon
 | `groups.blood` | Face Group Boundaries, Edges to Face Groups, Shortest Edge Paths, Edge Paths to Selection, Cluster by Connected and by Distance |
 | `edits.blood` | Flip Faces, Triangulate, Split Edges, Merge by Distance, Subdivide Mesh, Subdivision Surface |
 | `extrude.blood` | Extrude Mesh |
-| `boolean.blood` | Mesh Boolean, with the solvers Exact and Float |
+| `boolean.blood` | Mesh Boolean, with the solvers Exact, Float and Manifold |
 | `sample.blood`, `weigh.blood` | Proximity, Raycast, Sample Nearest Surface, Sample UV Surface |
 | `scatter.blood` | Distribute Points on Faces, Instance on Points |
 | `scale.blood` | Scale Elements, Set Mesh Normal |
