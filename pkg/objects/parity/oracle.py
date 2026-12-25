@@ -359,7 +359,7 @@ def state(w, table):
             continue
         out[kind] = items.text(["%s, %d users%s" % (b.name, b.users, ", fake" if b.use_fake_user else "") if b.name not in MISCOUNTED else b.name for b in blocks])
         for b in blocks:
-            name, lines = "%s %s" % (kind, b.name), []
+            name, lines = "%s %s%s" % (kind, b.name, " of " + b.library.name if b.library and sum(o.name == b.name for o in blocks) > 1 else ""), []
             paths = [p for p in table[kind] if hasattr(b, p.split("|")[-1].split(".")[0])]
             fields(out, w, name, b, paths, lines)
             if kind == "Object":
