@@ -1,0 +1,663 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// source/blender/editors/space_outliner/{outliner_tree,outliner_sync,outliner_utils}.cc
+// and tree/{tree_display_view_layer,tree_element_*}.cc
+namespace panels
+
+/// What a row stands for (`eTreeStoreElemType`)
+@derive(Copy, Eq, Hash, core.Rna, std.Default)
+pub enum RowType {
+    @std.Default(default) Id,
+    ViewCollection, LayerCollection,
+    AnimData, ActionSlot, DriverBase, Nla, NlaTrack, NlaAction,
+    PoseBase, PoseBone, Bone, EditBone, BoneCollectionBase, BoneCollection,
+    ConstraintBase, Constraint, ModifierBase, Modifier, LinkedObject, LinkedParticles, LinkedNodes,
+    VertexGroupBase, VertexGroup, ShapeKeyBase, ShapeKey, GreasePencilNode,
+}
+
+/// Which row it is, whatever is above it now (`TreeStoreElem`)
+@derive(Copy, Eq, Hash, core.Rna, std.Default)
+pub struct RowKey {
+    type: RowType = .Id,
+    id: core.Ptr = core.Ptr.NONE,
+    index: u32 = 0,
+    /// The same thing can have several rows, such as an object in two collections
+    copy: u32 = 0,
+}
+
+/// Where something was put by hand among what a collection holds (`CollectionObject.sort_index`)
+@derive(Copy, Eq, core.Rna, std.Default)
+priv struct Placed {
+    collection: core.Ptr = core.Ptr.NONE,
+    child: core.Ptr = core.Ptr.NONE,
+    place: i32 = -1,
+    /// The same below the object it hangs on
+    below: i32 = -1,
+}
+
+/// What an outliner remembers about its rows, in the session and not in the document
+@derive(core.Rna, std.Default)
+pub struct OutlinerSpace {
+    /// Rows that are not as they start out: a collection starts open, everything else closed
+    toggled: Vec<RowKey> = [],
+    selected: Vec<RowKey> = [],
+    active: RowKey = RowKey {},
+    order: Vec<Placed> = [],
+    /// The selected objects, then the active one, when the rows last followed them
+    synced: Vec<core.Ptr> = [],
+}
+
+pub struct Node {
+    key: RowKey,
+    name: str,
+    parent: Option<u64>,
+    children: Vec<u64> = [],
+    /// `TreeElement.idcode`, for a data-block and for a link to one
+    kind: Option<core.Kind> = .None,
+    /// Position in the list it comes from, which a data-block's key leaves out
+    index: u32 = 0,
+    /// A child object that is not in the collection its parent is in
+    outside: bool = false,
+}
+
+pub struct Outline {
+    nodes: Vec<Node> = [],
+    roots: Vec<u64> = [],
+    space: OutlinerSpace = OutlinerSpace {},
+    toggled: Set<RowKey> = Set.new(),
+    selected: Set<RowKey> = Set.new(),
+    searching: bool = false,
+    /// The order or the selection moved on since it was stored
+    changed: bool = false,
+    copies: Map<RowKey, u32> = Map.new(),
+}
+
+priv const SPACE: str = "outliner.space"
+priv const VERSION: str = "outliner.version"
+
+priv fn space_version(c: ops.Context) -> i64 {
+    for (name, value) in c.editor.values { if name == VERSION && value is .Int(n) { return n } }
+    0
+}
+
+/// The rows of the active view layer, sorted, filtered, and following the selection of the scene.
+pub fn outline(c: ops.Context) -> Outline {
+    let t = Outline {}
+    for (name, value) in c.editor.values {
+        if name == SPACE { t.space = core.from_value<OutlinerSpace>(value) ?? OutlinerSpace {} }
+    }
+    for k in t.space.toggled { let _ = t.toggled.insert(k) }
+    for k in t.space.selected { let _ = t.selected.insert(k) }
+    let query = filter_of(c, "outliner.filter").query.clone()
+    if query.starts_with("\0") { query = "" }
+    t.searching = query != ""
+    t.build(c.doc)
+    let roots = t.roots.clone()
+    t.sort(c.doc)
+    if t.searching {
+        let glob = std.text.lower(query)
+        if !glob.starts_with("*") { glob = "*$glob" }
+        if !glob.ends_with("*") { glob = "$glob*" }
+        t.roots = t.matching(roots, glob)
+    }
+    t.follow(c.doc)
+    t
+}
+
+pub fn Outline.store(mut t: Outline, mut c: ops.Context) {
+    // What a row that is not here now was set to is kept, as for one that a search leaves out.
+    let known: Set<RowKey> = Set.new()
+    for k in t.space.toggled { let _ = known.insert(k) }
+    t.space.toggled.retain { k => t.toggled.contains(k) }
+    t.space.selected = []
+    for i in t.everything() {
+        let key = t.nodes[i].key
+        if t.toggled.contains(key) && !known.contains(key) { t.space.toggled.push(key) }
+        if t.selected.contains(key) { t.space.selected.push(key) }
+    }
+    let version = space_version(c) + 1
+    c.editor.values.retain { entry => entry.0 != SPACE && entry.0 != VERSION }
+    c.editor.values.push((SPACE, core.read_all(t.space, 0)))
+    c.editor.values.push((VERSION, .Int(version)))
+}
+
+pub fn Outline.is_open(t: Outline, i: u64) -> bool {
+    let key = t.nodes[i].key
+    t.searching || key.type == .ViewCollection || (key.type == .LayerCollection) != t.toggled.contains(key)
+}
+
+/// `TSE_CLOSED`, which rows without anything below them have as well.
+pub fn Outline.closed(t: Outline, i: u64) -> bool {
+    let key = t.nodes[i].key
+    key.type != .ViewCollection && (key.type == .LayerCollection) == t.toggled.contains(key)
+}
+
+pub fn Outline.set_closed(mut t: Outline, i: u64, closed: bool) {
+    let key = t.nodes[i].key
+    if key.type == .ViewCollection { return }
+    if closed == (key.type == .LayerCollection) { let _ = t.toggled.insert(key) } else { let _ = t.toggled.remove(key) }
+}
+
+/// Every row in the tree, also those inside closed ones, from top to bottom.
+pub fn Outline.everything(t: Outline) -> Vec<u64> { t.walk(true) }
+
+/// The rows that are drawn, from top to bottom.
+pub fn Outline.shown(t: Outline) -> Vec<u64> { t.walk(false) }
+
+pub fn Outline.walk(t: Outline, all: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let todo: Vec<u64> = t.roots.clone()
+    todo.reverse()
+    while todo.try_pop() is .Some(i) {
+        out.push(i)
+        if !all && !t.is_open(i) { continue }
+        let n = t.nodes[i].children.len()
+        for k in 0..n { todo.push(t.nodes[i].children[n - 1 - k]) }
+    }
+    out
+}
+
+pub fn Outline.depth(t: Outline, i: u64) -> u64 {
+    let n: u64 = 0
+    let at = t.nodes[i].parent
+    while at is .Some(p) { n += 1; at = t.nodes[p].parent }
+    n
+}
+
+/// `outliner_search_back`: the nearest data-block of a kind above a row.
+pub fn Outline.above(t: Outline, i: u64, kind: core.Kind) -> Option<u64> {
+    let at = t.nodes[i].parent
+    while at is .Some(p) {
+        if t.nodes[p].key.type == .Id && t.nodes[p].kind == .Some(kind) { return .Some(p) }
+        at = t.nodes[p].parent
+    }
+    .None
+}
+
+/// The collection or scene a row is in.
+pub fn Outline.home(t: Outline, i: u64) -> core.Ptr {
+    let at = t.nodes[i].parent
+    while at is .Some(p) {
+        if t.is_collection(p) { return t.nodes[p].key.id }
+        at = t.nodes[p].parent
+    }
+    core.Ptr.NONE
+}
+
+pub fn Outline.is_collection(t: Outline, i: u64) -> bool {
+    t.nodes[i].key.type is .LayerCollection | .ViewCollection || (t.nodes[i].key.type == .Id && t.nodes[i].kind == .Some(core.Kind.Collection))
+}
+
+pub fn Outline.is_object(t: Outline, i: u64) -> bool { t.nodes[i].key.type == .Id && t.nodes[i].kind == .Some(core.Kind.Object) }
+
+pub fn Outline.add(mut t: Outline, parent: Option<u64>, type: RowType, id: core.Ptr, index: u64, name: str) -> u64 {
+    let key = RowKey { type, id, index: if type == .Id { 0 } else { index.to_u32() } }
+    let copy = t.copies.get_cloned(key) ?? 0
+    t.copies.insert(key, copy + 1)
+    key.copy = copy
+    let kind = if type is .Id | .LinkedObject { Option<core.Kind>.Some(id.kind) } else { Option<core.Kind>.None }
+    let at = t.nodes.len()
+    t.nodes.push(Node { key, name: name.clone(), parent, kind, index: index.to_u32() })
+    if parent is .Some(p) { t.nodes[p].children.push(at) } else { t.roots.push(at) }
+    at
+}
+
+pub fn Outline.add_id(mut t: Outline, d: core.Doc, parent: u64, id: core.Ptr, index: u64) {
+    if id.is_none() { return }
+    let at = t.add(.Some(parent), .Id, id, index, d.main.id(id).name)
+    if id.kind != .Collection && id.kind != .Action { t.add_animation(d, at, id) }
+    match id.kind {
+        .Object => t.add_object(d, at, id),
+        .Mesh => { t.add_shape_keys(d, at, id); t.add_materials(d, at, d.data_materials(id)) },
+        .Curve | .MetaBall => t.add_materials(d, at, d.data_materials(id)),
+        .GreasePencil => { t.add_layers(d, at, id, ""); t.add_materials(d, at, d.data_materials(id)) },
+        .Armature => t.add_bones(d, at, id),
+        // A collection below an object is an instance, and stays without rows of its own.
+        _ => {},
+    }
+}
+
+pub fn Outline.add_materials(mut t: Outline, d: core.Doc, at: u64, materials: Vec<core.Ptr>) {
+    for i in 0..materials.len() { t.add_id(d, at, materials[i], i) }
+}
+
+pub fn Outline.add_animation(mut t: Outline, d: core.Doc, at: u64, id: core.Ptr) {
+    let a = d.main.id(id).animation_data
+    if a.action.is_none() && a.drivers.is_empty() && a.nla_tracks.is_empty() { return }
+    let top = t.add(.Some(at), .AnimData, id, 0, "Animation")
+    if d.main.actions.get(a.action) is .Some(action) {
+        let row = t.add(.Some(top), .Id, a.action, 0, d.main.id(a.action).name)
+        for s in action.data.slots { if s.handle == a.action_slot_handle { let _ = t.add(.Some(row), .ActionSlot, a.action, 0, s.name()) } }
+    }
+    if !a.drivers.is_empty() {
+        let base = t.add(.Some(top), .DriverBase, id, 0, "Drivers")
+        let last = core.Ptr.NONE
+        for x in a.drivers {
+            for v in x.driver.variables {
+                for target in v.targets {
+                    if target.id != last && !target.id.is_none() { let _ = t.add(.Some(base), .LinkedObject, target.id, 0, d.main.id(target.id).name) }
+                    last = target.id
+                }
+            }
+        }
+    }
+    if a.nla_tracks.is_empty() { return }
+    let nla = t.add(.Some(top), .Nla, id, 0, "NLA Tracks")
+    for i in 0..a.nla_tracks.len() {
+        let track = t.add(.Some(nla), .NlaTrack, id, i, a.nla_tracks[i].name)
+        for k in 0..a.nla_tracks[i].strips.len() {
+            let action = a.nla_tracks[i].strips[k].action
+            if !action.is_none() { let _ = t.add(.Some(track), .NlaAction, action, k, d.main.id(action).name) }
+        }
+    }
+}
+
+pub fn Outline.add_object(mut t: Outline, d: core.Doc, at: u64, id: core.Ptr) {
+    let o = d.main.objects.at(id)
+    if o.data.kind == .Armature && !o.data.is_none() { t.add_pose(d, at, id) }
+    t.add_id(d, at, o.data, 0)
+    for i in 0..o.material_slots.len() {
+        if o.material_slots[i].link == .Object { t.add_id(d, at, o.material_slots[i].material, i) }
+    }
+    if !o.constraints.is_empty() {
+        let base = t.add(.Some(at), .ConstraintBase, id, 0, "Constraints")
+        for i in 0..o.constraints.len() { let _ = t.add(.Some(base), .Constraint, id, i, o.constraints[i].name) }
+    }
+    if !o.modifiers.is_empty() {
+        let base = t.add(.Some(at), .ModifierBase, id, 0, "Modifiers")
+        for i in 0..o.modifiers.len() {
+            let row = t.add(.Some(base), .Modifier, id, i, o.modifiers[i].name)
+            for (name, value) in o.modifiers[i].settings.values {
+                if value is .Ptr(p) && !p.is_none() {
+                    if p.kind == .Object { let _ = t.add(.Some(row), .LinkedObject, p, 0, d.main.id(p).name) }
+                    if p.kind == .NodeTree { let _ = t.add(.Some(row), .LinkedNodes, p, 0, d.main.id(p).name) }
+                }
+                if name == "particle_system" { let _ = t.add(.Some(row), .LinkedParticles, id, 0, "ParticleSettings") }
+            }
+        }
+    }
+    let groups: Vec<str> = []
+    if d.main.meshes.get(o.data) is .Some(m) { for g in m.vertex_groups { groups.push(g.name.clone()) } }
+    if d.main.lattices.get(o.data) is .Some(m) { for g in m.vertex_groups { groups.push(g.name.clone()) } }
+    if d.main.grease_pencils.get(o.data) is .Some(m) { for g in m.vertex_groups { groups.push(g.name.clone()) } }
+    if !groups.is_empty() {
+        let base = t.add(.Some(at), .VertexGroupBase, id, 0, "Vertex Groups")
+        for i in 0..groups.len() { let _ = t.add(.Some(base), .VertexGroup, id, i, groups[i]) }
+    }
+    if o.instance_type == .Collection { t.add_id(d, at, o.instance_collection, 0) }
+}
+
+pub fn Outline.add_shape_keys(mut t: Outline, d: core.Doc, at: u64, id: core.Ptr) {
+    for (name, value) in d.main.meshes.id(id).properties {
+        if name != ".shape_keys" { continue }
+        let .Struct(fields) = value else { continue }
+        for (field, blocks) in fields {
+            if field != "blocks" { continue }
+            let .List(xs) = blocks else { continue }
+            if xs.is_empty() { continue }
+            let base = t.add(.Some(at), .ShapeKeyBase, id, 0, "Key")
+            for i in 0..xs.len() {
+                if xs[i] is .Struct(parts) {
+                    for (part, text) in parts { if part == "name" && text is .Str(s) { let _ = t.add(.Some(base), .ShapeKey, id, i, s.clone()) } }
+                }
+            }
+        }
+    }
+}
+
+pub fn Outline.add_pose(mut t: Outline, d: core.Doc, at: u64, id: core.Ptr) {
+    let o = d.main.objects.at(id)
+    let base = t.add(.Some(at), .PoseBase, id, 0, "Pose")
+    if o.mode != .Pose { return }
+    let bones = d.main.armatures.at(o.data).bones
+    let rows: Map<str, u64> = Map.new()
+    let held: u64 = 1000
+    for i in 0..bones.len() {
+        let parent = rows.get_cloned(bones[i].parent) ?? base
+        let row = t.add(.Some(parent), .PoseBone, id, i, bones[i].name)
+        rows.insert(bones[i].name.clone(), row)
+        for b in o.pose.bones {
+            if b.name != bones[i].name || b.constraints.is_empty() { continue }
+            let list = t.add(.Some(row), .ConstraintBase, id, 0, "Constraints")
+            for x in b.constraints { let _ = t.add(.Some(list), .Constraint, id, held, x.name) }
+            held += 1
+        }
+    }
+}
+
+pub fn Outline.add_bones(mut t: Outline, d: core.Doc, at: u64, id: core.Ptr) {
+    let a = d.main.armatures.at(id)
+    let mode = core.ObjectMode.Object
+    if t.nodes[at].parent is .Some(p) && t.is_object(p) { mode = d.main.objects.at(t.nodes[p].key.id).mode }
+    if mode != .Pose {
+        let type = if mode == .Edit { RowType.EditBone } else { RowType.Bone }
+        let rows: Map<str, u64> = Map.new()
+        for i in 0..a.bones.len() {
+            let row = t.add(.Some(rows.get_cloned(a.bones[i].parent) ?? at), type, id, i, a.bones[i].name)
+            rows.insert(a.bones[i].name.clone(), row)
+        }
+    }
+    if a.collections.is_empty() { return }
+    let base = t.add(.Some(at), .BoneCollectionBase, id, 0, "Bone Collections")
+    let rows: Map<str, u64> = Map.new()
+    for i in 0..a.collections.len() {
+        let row = t.add(.Some(rows.get_cloned(a.collections[i].parent) ?? base), .BoneCollection, id, i, a.collections[i].name)
+        rows.insert(a.collections[i].name.clone(), row)
+    }
+}
+
+pub fn Outline.add_layers(mut t: Outline, d: core.Doc, at: u64, id: core.Ptr, group: str) {
+    let g = d.main.grease_pencils.at(id)
+    // The top layer comes first. A group stands above the layers in it.
+    let n = g.layers.len()
+    let index: u64 = 0
+    for k in 0..n + 1 {
+        let left = n - k
+        for i in 0..g.layer_groups.len() {
+            let x = g.layer_groups[i]
+            if x.parent_group != group || layer_top(g, i) != left { continue }
+            let row = t.add(.Some(at), .GreasePencilNode, id, index, x.name)
+            index += 1
+            t.add_layers(d, row, id, x.name)
+        }
+        if left > 0 && g.layers[left - 1].parent_group == group {
+            let _ = t.add(.Some(at), .GreasePencilNode, id, index, g.layers[left - 1].name)
+            index += 1
+        }
+    }
+}
+
+/// How many layers are below the top of a group.
+priv fn layer_top(g: core.GreasePencilData, group: u64) -> u64 {
+    let top = g.layer_groups[group].first.to_u64()
+    for i in 0..g.layers.len() { if g.layers[i].parent_group == g.layer_groups[group].name { top = std.num.max(top, i + 1) } }
+    for i in 0..g.layer_groups.len() {
+        if i != group && g.layer_groups[i].parent_group == g.layer_groups[group].name { top = std.num.max(top, layer_top(g, i)) }
+    }
+    top
+}
+
+pub fn Outline.build(mut t: Outline, d: core.Doc) {
+    let top = t.add(.None, .ViewCollection, d.scene, 0, "Scene Collection")
+    let excluded: Set<core.Ptr> = Set.new()
+    for lc in d.layer().collections { if lc.exclude { let _ = excluded.insert(lc.collection) } }
+    let root = d.collection(d.scene)
+    for x in root.children { t.add_collection(d, top, x, excluded, 0) }
+    for o in root.objects { t.add_id(d, top, o, 0) }
+    t.hang_children(d, top)
+}
+
+pub fn Outline.add_collection(mut t: Outline, d: core.Doc, parent: u64, id: core.Ptr, excluded: Set<core.Ptr>, depth: u64) {
+    if depth > 1000 { return }
+    let at = t.add(.Some(parent), .LayerCollection, id, 0, d.main.id(id).name)
+    let c = d.collection(id)
+    for x in c.children { t.add_collection(d, at, x, excluded, depth + 1) }
+    if excluded.contains(id) { return }
+    for o in c.objects { t.add_id(d, at, o, 0) }
+}
+
+/// `ObjectsChildrenBuilder`: objects move below the object they hang on.
+pub fn Outline.hang_children(mut t: Outline, d: core.Doc, top: u64) {
+    let rows: Map<core.Ptr, Vec<u64>> = Map.new()
+    let order: Vec<core.Ptr> = []
+    let known: Set<core.Ptr> = Set.new()
+    for i in t.everything() {
+        if !t.is_object(i) { continue }
+        let id = t.nodes[i].key.id
+        let list = rows.get_cloned(id) ?? []
+        list.push(i)
+        rows.insert(id, move list)
+        let line: Vec<core.Ptr> = [id]
+        while line.len() < 1000 {
+            let up = d.main.objects.at(line[line.len() - 1]).parent
+            if up.is_none() { break }
+            line.push(up)
+        }
+        while line.try_pop() is .Some(o) { if known.insert(o) { order.push(o) } }
+    }
+    for id in order {
+        let up = d.main.objects.at(id).parent
+        if up.is_none() { continue }
+        let .Some(parents) = rows.get_cloned(up) else { continue }
+        let .Some(own) = rows.get_cloned(id) else { continue }
+        for p in parents {
+            let from = t.nodes[p].parent
+            while from is .Some(x) && !t.is_collection(x) { from = t.nodes[x].parent }
+            let .Some(shelf) = from else { continue }
+            let found = for i in own {
+                if t.nodes[i].parent != .Some(shelf) { continue }
+                t.nodes[shelf].children.retain { x => x != i }
+                t.nodes[p].children.push(i)
+                t.nodes[i].parent = .Some(p)
+                break true
+            } else { false }
+            if !found {
+                let i = t.add(.Some(p), .Id, id, 0, d.main.id(id).name)
+                t.nodes[i].outside = true
+                own.push(i)
+            }
+        }
+        rows.insert(id, move own)
+    }
+}
+
+priv struct SortRow { at: u64, sorts: bool, place: i32, object: bool, outside: bool, name: str }
+
+/// `treesort_custom`
+priv fn sorted_before(a: SortRow, b: SortRow) -> std.Ordering {
+    if a.place != b.place { return a.place.cmp(b.place) }
+    if a.object != b.object { return if b.object { .Less } else { .Greater } }
+    if !a.object { return .Equal }
+    if a.outside != b.outside { return if b.outside { .Less } else { .Greater } }
+    natural_cmp(a.name, b.name)
+}
+
+/// `outliner_sort_custom`: the places given by hand, then names. Every row gets a place, so that
+/// what is added later goes to the end.
+pub fn Outline.sort(mut t: Outline, d: core.Doc) {
+    let places: Map<(core.Ptr, core.Ptr), Placed> = Map.new()
+    let old: Map<(core.Ptr, core.Ptr), Placed> = Map.new()
+    for x in t.space.order { old.insert((x.collection, x.child), x) }
+    let any: Map<core.Ptr, core.Ptr> = Map.new()
+    for collection in d.scene_collections() {
+        let c = d.collection(collection)
+        for list in [c.objects.clone(), c.children.clone()] {
+            for child in list {
+                places.insert((collection, child), old.get_cloned((collection, child)) ?? Placed { collection, child })
+                any.insert(child, collection)
+            }
+        }
+    }
+    let todo: Vec<u64> = t.roots.clone()
+    todo.reverse()
+    while todo.try_pop() is .Some(parent) {
+        let home = if t.is_collection(parent) { t.nodes[parent].key.id } else { t.home(parent) }
+        let below = t.nodes[parent].kind == .Some(core.Kind.Object)
+        let rows: Vec<SortRow> = []
+        for i in t.nodes[parent].children {
+            let object = t.nodes[i].kind == .Some(core.Kind.Object)
+            let id = t.nodes[i].key.id
+            let place = std.i32.MAX
+            let at = (home, id)
+            if object && places.get_view(at) is .None { at = (any.get_cloned(id) ?? home, id) }
+            if (object || t.is_collection(i)) && places.get_cloned(at) is .Some(x) {
+                let n = if object && below { x.below } else { x.place }
+                if n >= 0 { place = n }
+            }
+            rows.push(SortRow { at: i, sorts: object || t.is_collection(i), place, object, outside: t.nodes[i].outside, name: t.nodes[i].name.clone() })
+        }
+        let order: Vec<u64> = []
+        let run: Vec<SortRow> = []
+        for row in rows {
+            if row.sorts { run.push(row.clone()); continue }
+            run.sort_by { a, b => sorted_before(a, b) }
+            for x in run { order.push(x.at) }
+            run.clear()
+            order.push(row.at)
+        }
+        run.sort_by { a, b => sorted_before(a, b) }
+        for x in run { order.push(x.at) }
+        let n: i32 = 0
+        for i in order {
+            let object = t.nodes[i].kind == .Some(core.Kind.Object)
+            if !object && !t.is_collection(i) { continue }
+            let id = t.nodes[i].key.id
+            let at = (home, id)
+            if object && places.get_view(at) is .None { at = (any.get_cloned(id) ?? home, id) }
+            let .Some(x) = places.get_cloned(at) else { continue }
+            if object && below { x.below = n } else { x.place = n }
+            places.insert(at, x)
+            n += 1
+        }
+        let k = order.len()
+        for i in 0..k { todo.push(order[k - 1 - i]) }
+        t.nodes[parent].children = move order
+    }
+    let before = std.mem.take(mut t.space.order)
+    for collection in d.scene_collections() {
+        let c = d.collection(collection)
+        for list in [c.objects.clone(), c.children.clone()] {
+            for child in list { if places.get_cloned((collection, child)) is .Some(x) { t.space.order.push(x) } }
+        }
+    }
+    if before != t.space.order { t.changed = true }
+}
+
+/// `outliner_filter_subtree`: a row stays when it matches or when something below it does.
+pub fn Outline.matching(mut t: Outline, rows: Vec<u64>, glob: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in rows {
+        let below = t.matching(t.nodes[i].children.clone(), glob)
+        let found = !below.is_empty()
+        t.nodes[i].children = move below
+        if found || matches(glob, 0, std.text.lower(t.nodes[i].name), 0) { out.push(i) }
+    }
+    out
+}
+
+/// `fnmatch` with `FNM_NOESCAPE`
+priv fn matches(glob: str, from: u64, name: str, at: u64) -> bool {
+    let (g, n) = (from, at)
+    while g < glob.len() {
+        if glob.byte(g) == '*' {
+            while g < glob.len() && glob.byte(g) == '*' { g += 1 }
+            if g == glob.len() { return true }
+            for k in n..name.len() + 1 { if matches(glob, g, name, k) { return true } }
+            return false
+        }
+        if n >= name.len() { return false }
+        if glob.byte(g) == '[' {
+            let k = g + 1
+            let flip = k < glob.len() && (glob.byte(k) == '!' || glob.byte(k) == '^')
+            if flip { k += 1 }
+            let start = k
+            let hit = false
+            while k < glob.len() && (glob.byte(k) != ']' || k == start) {
+                if k + 2 < glob.len() && glob.byte(k + 1) == '-' && glob.byte(k + 2) != ']' {
+                    if name.byte(n) >= glob.byte(k) && name.byte(n) <= glob.byte(k + 2) { hit = true }
+                    k += 3
+                } else {
+                    if name.byte(n) == glob.byte(k) { hit = true }
+                    k += 1
+                }
+            }
+            if k < glob.len() {
+                if hit == flip { return false }
+                g = k + 1
+                n += 1
+                continue
+            }
+        }
+        if glob.byte(g) != '?' && glob.byte(g) != name.byte(n) { return false }
+        g += 1
+        n += 1
+    }
+    n == name.len()
+}
+
+priv fn selection(d: core.Doc) -> Vec<core.Ptr> {
+    let out = d.selected()
+    out.push(d.active())
+    out
+}
+
+/// `outliner_sync_selection_to_outliner`: after a selection made elsewhere the rows of objects
+/// follow it, and no other row stays selected.
+pub fn Outline.follow(mut t: Outline, d: core.Doc) {
+    let now = selection(d)
+    if now == t.space.synced { return }
+    t.changed = true
+    let on: Set<core.Ptr> = Set.new()
+    for p in d.selected() { let _ = on.insert(p) }
+    t.selected.clear()
+    t.space.active = RowKey {}
+    for i in t.everything() {
+        if !t.is_object(i) { continue }
+        let key = t.nodes[i].key
+        if on.contains(key.id) { let _ = t.selected.insert(key) }
+        if key.id == d.active() && t.space.active.id.is_none() { t.space.active = key }
+    }
+    t.space.synced = move now
+}
+
+/// `outliner_sync_selection_from_outliner`: an object is selected when one of its rows is.
+pub fn Outline.lead(mut t: Outline, mut c: ops.Context) {
+    let can: Set<core.Ptr> = Set.new()
+    for v in c.doc.visibility() { if v.selectable { let _ = can.insert(v.object) } }
+    let on: Vec<core.Ptr> = []
+    let off: Vec<core.Ptr> = []
+    let had: Set<core.Ptr> = Set.new()
+    for p in c.doc.selected() { let _ = had.insert(p) }
+    let picked: Set<core.Ptr> = Set.new()
+    let rows = t.everything()
+    for i in rows { if t.is_object(i) && t.selected.contains(t.nodes[i].key) { let _ = picked.insert(t.nodes[i].key.id) } }
+    for i in rows {
+        let id = t.nodes[i].key.id
+        if !t.is_object(i) || !can.contains(id) { continue }
+        if picked.contains(id) && !had.contains(id) { on.push(id) }
+        if !picked.contains(id) && had.contains(id) { off.push(id) }
+    }
+    if !on.is_empty() { c.doc.select(on, true) }
+    if !off.is_empty() { c.doc.select(off, false) }
+    t.space.synced = selection(c.doc)
+}
+
+/// The data-blocks of the selected rows, as `context.selected_ids` lists them.
+pub fn Outline.selected_ids(t: Outline) -> Vec<core.Ptr> {
+    let out: Vec<core.Ptr> = []
+    for i in t.everything() {
+        if t.nodes[i].key.type is .Id | .LayerCollection && t.selected.contains(t.nodes[i].key) { out.push(t.nodes[i].key.id) }
+    }
+    out
+}
+
+priv fn is_digit(s: str, i: u64) -> bool { i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' }
+
+/// `BLI_strcasecmp_natural`: numbers by their value, letters without case.
+priv fn natural_cmp(a: str, b: str) -> std.Ordering {
+    let (i, j): (u64, u64) = (0, 0)
+    let tie = a.cmp(b)
+    while i < a.len() && j < b.len() {
+        if is_digit(a, i) && is_digit(b, j) {
+            let (x, y) = (i, j)
+            while is_digit(a, i) && a.byte(i) == '0' { i += 1 }
+            while is_digit(b, j) && b.byte(j) == '0' { j += 1 }
+            if i - x != j - y { tie = (i - x).cmp(j - y) }
+            let (u, v) = (i, j)
+            while is_digit(a, i) { i += 1 }
+            while is_digit(b, j) { j += 1 }
+            if i - u != j - v { return (i - u).cmp(j - v) }
+            if a[u..i] != b[v..j] { return a[u..i].cmp(b[v..j]) }
+            continue
+        }
+        let x = std.text.ascii_lower(a.byte(i))
+        let y = std.text.ascii_lower(b.byte(j))
+        if x != y {
+            if x == '.' { return .Less }
+            if y == '.' { return .Greater }
+            return x.cmp(y)
+        }
+        i += 1
+        j += 1
+    }
+    if i == a.len() && j == b.len() { tie } else { (a.len() - i).cmp(b.len() - j) }
+}
