@@ -11,35 +11,35 @@ One cube with a Subdivision Surface and an Array modifier.
 A feature counts as done when its result matches the real Blender 5.3.1 on the same input.
 
 <!-- status: written by tools/parity/parity readme -->
-**2,602 of 4,156 features done (62.6%)**, counted on 25 December 2026.
+**2,721 of 4,156 features done (65.5%)**, counted on 26 December 2026.
 
 | Area | Done | Of | Share |
 |---|--:|--:|--:|
 | Armature | 106 | 106 | 100.0% |
+| UV | 53 | 53 | 100.0% |
 | Geometry | 21 | 21 | 100.0% |
 | Constraint | 46 | 47 | 97.9% |
 | Compositor nodes | 83 | 86 | 96.5% |
+| Curve | 103 | 107 | 96.3% |
 | Mesh | 155 | 162 | 95.7% |
 | Function nodes | 51 | 54 | 94.4% |
 | Modifiers | 46 | 49 | 93.9% |
-| Curve | 100 | 107 | 93.5% |
+| Paint and sculpt | 169 | 181 | 93.4% |
 | Physics | 105 | 114 | 92.1% |
 | Animation | 211 | 230 | 91.7% |
-| UV | 47 | 53 | 88.7% |
 | Node editor | 91 | 103 | 88.3% |
 | Sequencer | 131 | 149 | 87.9% |
+| Transform | 27 | 31 | 87.1% |
 | Shared nodes | 13 | 15 | 86.7% |
 | Geometry nodes | 230 | 279 | 82.4% |
-| Transform | 25 | 31 | 80.6% |
 | Object | 217 | 270 | 80.4% |
-| 3D view | 53 | 71 | 74.6% |
+| 3D view | 55 | 71 | 77.5% |
 | Image editor | 35 | 49 | 71.4% |
 | Shader nodes | 69 | 101 | 68.3% |
-| Paint and sculpt | 107 | 181 | 59.1% |
+| Grease pencil | 116 | 185 | 62.7% |
 | Interface | 196 | 357 | 54.9% |
-| Grease pencil | 87 | 185 | 47.0% |
+| Render settings | 222 | 470 | 47.2% |
 | Formats | 38 | 86 | 44.2% |
-| Render settings | 207 | 470 | 44.0% |
 | Render | 57 | 140 | 40.7% |
 | Tracking and masks | 34 | 124 | 27.4% |
 | Editors | 7 | 46 | 15.2% |
