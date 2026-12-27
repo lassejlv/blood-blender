@@ -202,7 +202,7 @@ def table(core, rna, const, fields, struct):
     return const
 
 
-# Every modifier a mesh can have, with Blender's type and struct for each, also those this program
+# Every modifier a mesh or a Grease Pencil can have, with Blender's type and struct for each, also those this program
 # does not have yet: porting one must not need a change here.
 
 
@@ -231,7 +231,8 @@ def modifier_fields(id, rna, struct, base_type=bpy.types.Modifier):
             if size not in (0, 3) or size == 3 and len(args) < 3:
                 continue
         elif p.type == "STRING":
-            if not re.search(r"\bchar %s\[" % args[1], body):
+            # In a struct inside, such as the influence of a Grease Pencil modifier, or in this one.
+            if not re.search(r"\bchar %s\[" % args[1].split(".")[-1], HEADER if "." in args[1] else body):
                 continue
             kind = "str"
         else:
@@ -244,22 +245,28 @@ def generate():
     for core, rna, dna in TYPES:
         table(core, rna, re.sub(r"(?<!^)(?=[A-Z])", "_", core).upper(), FIELDS[core], dna)
     table("GreasePencilLayerGroup", "GreasePencilTreeNode", "GREASE_PENCIL_NODE", [f for f in FIELDS["GreasePencilLayerGroup"] if f[0] in NODE], "GreasePencilLayerTreeNode")
+    bpy.ops.object.grease_pencil_add(type="EMPTY")
+    pencil = bpy.context.object
     bpy.ops.mesh.primitive_cube_add()
     known = []
     for item in bpy.types.Modifier.bl_rna.properties["type"].enum_items:
         id = item.identifier
-        try:
-            rna = bpy.context.object.modifiers.new("x", id).bl_rna.identifier
-        except (AttributeError, RuntimeError, TypeError):
+        rna = None
+        for owner in (bpy.context.object, pencil):
+            try:
+                rna = rna or owner.modifiers.new("x", id).bl_rna.identifier
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+            owner.modifiers.clear()
+        if not rna:
             continue
-        bpy.context.object.modifiers.clear()
         struct = next(r["struct"] for r in STRUCTS if r["rna"] == rna)
         table(id, rna, "M_" + id, modifier_fields(id, rna, struct), struct)
         known.append((id, struct, "M_" + id))
     known.sort()
     tables.append("/// The settings of a modifier.\npriv fn read_modifier(f: blendfile.File, at: blendfile.At, id: str, links: Links) -> Vec<(str, core.Value)> fails { blendfile.BlendError } {\n    match id {\n%s\n        _ => [],\n    }\n}\n" % "\n".join('        "%s" => read_fields(f, at, %s, links)?,' % (k[0], k[2]) for k in known))
     tables.append("priv fn write_modifier(mut f: blendfile.File, at: blendfile.At, id: str, settings: core.Bag, links: Links) fails { blendfile.BlendError } {\n    match id {\n%s\n        _ => {},\n    }\n}\n" % "\n".join('        "%s" => write_struct(mut f, at, %s, settings, links)?,' % (k[0], k[2]) for k in known))
-    tables.append("/// The struct of a modifier in a file. Empty for one a mesh cannot have.\npriv fn modifier_struct(id: str) -> str {\n    match id {\n%s\n        _ => \"\",\n    }\n}\n" % "\n".join('        "%s" => "%s",' % k[:2] for k in known))
+    tables.append("/// The struct of a modifier in a file. Empty for one no object here can have.\npriv fn modifier_struct(id: str) -> str {\n    match id {\n%s\n        _ => \"\",\n    }\n}\n" % "\n".join('        "%s" => "%s",' % k[:2] for k in known))
     items = [(i.identifier, i.value) for i in bpy.types.Modifier.bl_rna.properties["type"].enum_items]
     tables.append('/// All modifiers of Blender with their numbers.\npriv const MODIFIER_IDS: str = "%s"\n' % " ".join("%s=%d" % i for i in items))
 
