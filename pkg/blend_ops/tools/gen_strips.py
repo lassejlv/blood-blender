@@ -44,7 +44,7 @@ MORE = {
                 ("volume", "volume", ".Number"), ("content_duration", "len", ".Number"), ("right_handle_offset", "endofs", ".Number"), ("left_handle_offset", "startofs", ".Number"), ("content_start", "start", ".Number"),
                 ("content_trim_start", "anim_startofs", ".Number"), ("content_trim_end", "anim_endofs", ".Number"), ("effect_start", "startdisp", ".Number"), ("effect_end", "enddisp", ".Number"),
                 ("media_playback_rate", "media_playback_rate", ".Number"), ("select_left_handle", "flag", flag("SEQ_LEFTSEL")), ("effect_fader", "effect_fader", ".Number"), ("channel", "channel", ".Number"),
-                ("sound", "sound", ".Pointer"), ("scene", "scene", ".Pointer"), ("use_proxy", "flag", flag("SEQ_USE_PROXY"))],
+                ("sound", "sound", ".Pointer"), ("scene", "scene", ".Pointer"), ("mask", "mask", ".Pointer"), ("use_proxy", "flag", flag("SEQ_USE_PROXY"))],
     "S_SEQUENCE_TIMELINE_CHANNEL": [("number", "index", ".Number")],
     "S_RETIMING_KEY": [("strip_frame_index", "strip_frame_index", ".Number"), ("retiming_factor", "retiming_factor", ".Number"), ("is_transition_in", "flag", flag("SEQ_SPEED_TRANSITION_IN")),
                        ("is_transition_out", "flag", flag("SEQ_SPEED_TRANSITION_OUT")), ("is_freeze_in", "flag", flag("SEQ_FREEZE_FRAME_IN")), ("is_freeze_out", "flag", flag("SEQ_FREEZE_FRAME_OUT")),

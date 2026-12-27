@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ports seq_render_movieclip_strip and seq_render_mask of source/blender/sequencer/intern/render.cc,
+// add_movieclip_strip and add_mask_strip of strip_add.cc, BKE_tracking_stabilize_frame of
+// source/blender/blenkernel/intern/tracking_stabilize.cc and LookupWarpGrid of
+// intern/libmv/libmv/simple_pipeline/camera_intrinsics_impl.h.
+
+/// Movie clips and masks as strips. A `Stage` asks for their pictures, and `Stage.read` makes them.
+namespace sequencer
+
+/// add_movieclip_strip
+pub fn Cut.add_clip(mut c: Cut, d: core.Doc, at: Spot, clip: core.Ptr) -> u64 {
+    let s = new_strip(.Movieclip, at.channel, at.start)
+    s.clip = clip
+    s.content_duration = std.num.max(d.main.movie_clips.at(clip).frame_duration, 1)
+    c.add(move s, if at.name.is_empty() { "${d.main.movie_clips.name(clip)}" } else { at.name.clone() })
+}
+
+/// add_mask_strip
+pub fn Cut.add_mask(mut c: Cut, d: core.Doc, at: Spot, shown: core.Ptr) -> u64 {
+    let s = new_strip(.Mask, at.channel, at.start)
+    let m = d.main.masks.at(shown)
+    s.mask = shown
+    s.content_duration = std.num.max(m.frame_end - m.frame_start, 1)
+    c.add(move s, if at.name.is_empty() { "${d.main.masks.name(shown)}" } else { at.name.clone() })
+}
+
+/// seq_render_mask, with `frame` counted from the start of the mask or, if it is absolute, as it is.
+priv fn mask_picture(d: core.Doc, shown: core.Ptr, frame: f32, absolute: bool, w: u64, h: u64, float: bool) -> Option<Picture> {
+    if !d.main.masks.has(shown) { return .None }
+    let m = d.main.masks.at(shown)
+    let raster = mask.Raster.new(d.main.movie_clips, m, if absolute { frame } else { m.frame_start.to_f32() + frame }, w.to_i64(), h.to_i64(), true)
+    let out = Picture.new(w, h, float)
+    out.opaque = true
+    let (across, up) = (1.0 / w.to_f32(), 1.0 / h.to_f32())
+    for y in 0..h {
+        for x in 0..w {
+            let v = raster.sample(math.Vec2 { x: x.to_f32() * across + across * 0.5, y: y.to_f32() * up + up * 0.5 })
+            let at = (y * w + x) * 4
+            if float { set_float4(mut out.floats, at, [v, v, v, 1.0]) } else { let b = (v * 255.0).to_u8(); set_byte4(mut out.bytes, at, [b, b, b, 255]) }
+        }
+    }
+    .Some(move out)
+}
+
+/// The place that a pixel is read from, in 256ths.
+@derive(Copy)
+priv struct Warp { x: u64, y: u64, fx: i32, fy: i32 }
+
+/// Offset of LookupWarpGrid::Compute
+priv fn warp(at: f64, size: u64) -> (u64, i32) {
+    let whole = at.trunc().to_i64()
+    let part = std.f64.round((at - whole.to_f64()) * 256.0).to_i32()
+    if part == 256 { part = 0; whole += 1 }
+    if whole < 0 { whole = 0; part = 0 }
+    // The part goes into a byte there.
+    (std.num.min(whole, size.to_i64() - 2).to_u64(), part & 255)
+}
+
+/// BKE_tracking_undistort_frame
+priv fn straightened(p: Picture, camera: pixels.comp.TrackingCamera) -> Picture {
+    if p.w < 2 || p.h < 2 { return p.clone() }
+    let lens = pixels.comp.Lens.new(camera)
+    let out = p.clone()
+    let tall = p.h.to_f64() / (p.h.to_f32() * (1.0 / camera.pixel_aspect)).trunc().to_f64()
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let (u, v) = lens.distort_exact(x.to_f64(), y.to_f64() / tall)
+            let ((ix, fx), (iy, fy)) = (warp(u, p.w), warp(v * tall, p.h))
+            let from = (iy * p.w + ix) * 4
+            let up = from + p.w * 4
+            for k in 0u64..4 {
+                let to = (y * p.w + x) * 4 + k
+                if p.is_float() {
+                    let low = p.floats[from + k] * (256 - fx).to_f32() + p.floats[from + 4 + k] * fx.to_f32()
+                    let high = p.floats[up + k] * (256 - fx).to_f32() + p.floats[up + 4 + k] * fx.to_f32()
+                    out.floats[to] = (low * (256 - fy).to_f32() + high * fy.to_f32()) / 65536.0
+                } else {
+                    let low = p.bytes[from + k].to_i32() * (256 - fx) + p.bytes[from + 4 + k].to_i32() * fx
+                    let high = p.bytes[up + k].to_i32() * (256 - fx) + p.bytes[up + 4 + k].to_i32() * fx
+                    out.bytes[to] = ((low * (256 - fy) + high * fy) / 65536).to_u8()
+                }
+            }
+        }
+    }
+    out
+}
+
+/// BKE_tracking_stabilize_frame
+priv fn steadied(p: Picture, c: core.MovieClip, frame: i32) -> Picture {
+    if !c.tracking.stabilization.use_2d_stabilization { return p.clone() }
+    let (tracks, how) = compositor.stabilization(c)
+    let d = pixels.comp.stabilization_data(tracks, frame.to_i64(), p.w.to_i64(), p.h.to_i64(), how)
+    let aspect = c.tracking.camera.pixel_aspect
+    let (px, py) = (0.5 * aspect * p.w.to_f32(), 0.5 * p.h.to_f32())
+    let wide = pixels.comp.Mat3.scale(1.0 / aspect, 1.0)
+    let turn = pixels.comp.Mat3.loc_rot_scale(px + d.x, py + d.y, d.angle, d.scale, d.scale)
+    let back = wide.mul(turn).mul(pixels.comp.Mat3.location(-px, -py)).mul(wide.invert()).invert()
+    let out = Picture.new(p.w, p.h, p.is_float())
+    out.linear = p.linear
+    out.opaque = p.opaque
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let (u, v) = back.point(x.to_f32(), y.to_f32())
+            let at = (y * p.w + x) * 4
+            if p.is_float() { set_float4(mut out.floats, at, pixels.interp.bilinear_border_fl(p.floats, p.w, p.h, 4, u, v)) } else { set_byte4(mut out.bytes, at, pixels.interp.bilinear_border_byte(p.bytes, p.w, p.h, u, v)) }
+        }
+    }
+    out
+}
+
+/// seq_get_movieclip_ibuf: the picture of a clip, `index` frames after its first.
+priv fn clip_picture(c: ops.Context, folder: str, clip: core.Ptr, index: i32, undistort: bool, stable: bool) -> Option<Picture> fails { ops.Error } {
+    if !c.doc.main.movie_clips.has(clip) { return .None }
+    let m = c.doc.main.movie_clips.at(clip)
+    let got: Option<Picture> = .None
+    if m.source == .Movie {
+        let at = std.num.clamp(index + m.frame_offset, 0, std.num.max(m.frame_duration, 1) - 1)
+        let part = Footage { path: m.filepath.clone(), stream: 0, from: at, to: at + 1, deinterlace: false }
+        if c.file_if_there(part.request(folder))? is .Some(b) { if (video.answered_frame(b, 0) ?? .None) is .Some(p) { got = .Some(from_movie(p, true)) } }
+    } else {
+        let start = image_io.sequence_number(m.filepath)
+        let path = if start is .Some(n) { image_io.sequence_path(m.filepath, n + index + m.frame_offset) } else { m.filepath.clone() }
+        if c.doc.files.get_view(path) is .Some(b) { got = decode(b.view_of(), "", false) } else if c.file_if_there(beside(folder, path))? is .Some(b) { got = decode(b, "", false) }
+    }
+    let .Some(p) = move got else { return .None }
+    if undistort { p = straightened(p, compositor.lens_of(m)) }
+    .Some(if stable { steadied(p, m, index + m.frame_start) } else { p })
+}
