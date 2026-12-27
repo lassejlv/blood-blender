@@ -165,11 +165,81 @@ def console(case, w):
 
 
 def key_of(case):
-    return json.dumps({k: case[k] for k in sorted(case) if k in ("feature", "texts", "clipboard", "props", "space", "times", "steps", "select", "tree", "start", "click", "type")}, sort_keys=True, ensure_ascii=False)
+    return json.dumps({k: case[k] for k in sorted(case) if k in ("feature", "texts", "clipboard", "props", "space", "times", "steps", "select", "tree", "start", "click", "type", "file")}, sort_keys=True, ensure_ascii=False)
 
 
 def recorded(case, w):
     """The answer of a Blender with a window, from fixtures/clip.py or fixtures/files.py."""
-    name = "files.json" if case["feature"].startswith("op.file.") else "clip.json"
+    name = {"op.file": "files.json", "op.asset": "catalogs.json"}.get(case["feature"].rsplit(".", 1)[0], "clip.json")
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", name), encoding="utf-8") as f:
         return json.load(f)[key_of(case)]
+
+
+def asset_blocks():
+    return [bpy.data.objects["Cube"], bpy.data.objects["Light"], bpy.data.materials["Material"], bpy.data.worlds["World"],
+            bpy.data.collections["Collection"], bpy.data.scenes["Scene"], bpy.data.actions["Hold"], bpy.data.actions["Walk"],
+            bpy.data.node_groups["Group"], bpy.data.meshes["Cube"]]
+
+
+def asset_state():
+    lines = []
+    for x in asset_blocks():
+        a = x.asset_data
+        line = "%s %s fake %s asset %s" % (x.id_type.lower(), x.name, x.use_fake_user, a is not None)
+        if a:
+            line += " tags %s active %d author %s description %s" % (",".join(t.name for t in a.tags), a.active_tag, a.author, a.description)
+            for k in ("dimensions", "is_single_frame"):
+                if k in a:
+                    line += " %s %s" % (k, shown(list(a[k]) if k == "dimensions" else a[k]))
+        lines.append(line)
+    lines.append("group description " + bpy.data.node_groups["Group"].description)
+    return lines
+
+
+def assets(case, w):
+    """Marks and clears data-blocks. The operators for tags are Python and only need the asset, so they get just that."""
+    from types import SimpleNamespace
+    bpy.ops.wm.read_homefile(use_factory_startup=True)
+    for name, keys in (("Hold", [(3, 1.0)]), ("Walk", [(1, 0.0), (9, 2.0)])):
+        action = bpy.data.actions.new(name)
+        ob = bpy.data.objects["Light"]
+        ob.animation_data_create().action = action
+        for frame, value in keys:
+            ob.location.x = value
+            ob.keyframe_insert("location", index=0, frame=frame)
+    bpy.data.objects["Light"].animation_data_clear()
+    group = bpy.data.node_groups.new("Group", "GeometryNodeTree")
+    group.description = "Makes a thing"
+    for name, values in case.get("set", {}).items():
+        items.set_props(bpy.data.objects[name], values)
+    bpy.context.view_layer.update()
+    lists = {"objects": bpy.data.objects, "materials": bpy.data.materials, "worlds": bpy.data.worlds, "collections": bpy.data.collections,
+             "scenes": bpy.data.scenes, "actions": bpy.data.actions, "node_groups": bpy.data.node_groups, "meshes": bpy.data.meshes}
+    status = []
+
+    def run(name, ids, props):
+        ids = [lists[k][n] for k, n in ids]
+        if name.startswith("tag_"):
+            a = ids[0].asset_data
+            fake = SimpleNamespace(asset=SimpleNamespace(metadata=a))
+            op = getattr(bpy.types, "ASSET_OT_" + name)
+            if name == "tag_remove" and a.active_tag not in range(len(a.tags)):
+                return "ERROR"
+            return sorted(op.execute(None, fake))[0]
+        over = {"id": ids[0]} if name.endswith("_single") else {"selected_ids": ids}
+        try:
+            with bpy.context.temp_override(**over):
+                return sorted(getattr(bpy.ops.asset, name)(**props))[0]
+        except RuntimeError:
+            return "ERROR"
+
+    for name, ids, props in case.get("steps", []):
+        if name == "set":
+            items.set_props(lists[ids[0][0]][ids[0][1]].asset_data, props)
+        else:
+            run(name, ids, props)
+    before = asset_state()
+    for _ in range(case.get("times", 1)):
+        status.append(run(case["feature"].split(".")[-1], case["ids"], case.get("props", {})))
+    after = asset_state()
+    return {"out": {"assets": items.text(after), "status": items.text(status)}, "changed": before != after}
