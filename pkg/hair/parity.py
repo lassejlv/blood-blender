@@ -440,6 +440,26 @@ CHECKS[-1]["case"]["forget_unused"] = True
 for name, mode, others in (("EDIT_CURVES", "EDIT", ("OBJECT", "SCULPT_CURVES")), ("SCULPT_CURVES", "SCULPT_CURVES", ("OBJECT", "EDIT"))):
     CHECKS.append({"name": name, "feature": "mode." + name, "driver": "./oracle.py:run", "tolerance": {"abs": 2e-6, "rel": 2e-6}, "case": {"shapes": "./shapes.json", "run": "object.mode_set"},
                    "cases": [{"objects": o, "mode": was, "props": {"mode": mode}} for was in others for o in POINTS + CURVES[:1] + NONE + (TWO if was == "OBJECT" else [])]})
+TO, FROM = "convert_to_particle_system", "convert_from_particle_system"
+BUMPS, MOVED_BUMPS = ground("Ground", 0.25), ground("Ground", 0.25, matrix=MOVED)
+TURNED = [-1, 0, 0, 0.1, 0, -1, 0, -0.05, 0, 0, 1, 0.02, 0, 0, 0, 1]
+
+
+def particles(op, cases):
+    CHECKS.append({"name": op, "feature": "op.curves." + op, "driver": "./oracle.py:particles", "tolerance": {"abs": 2e-5, "rel": 2e-5}, "case": {"shapes": "./shapes.json", "ops": [op]}, "cases": cases})
+
+
+def standing(shape, name="Hair", **more):
+    return {"name": name, "shape": shape, "surface": "Ground", **more}
+
+
+# A root whose nearest place on the ground is an edge may go to the face on either side, so the hair stays close to it.
+STANDING = [([standing(s, **q)], m) for s in ("hair", "lawn", "bezier", "mixed") for q, m in (({}, BUMPS), ({"matrix": MOVED}, MOVED_BUMPS), ({"matrix": TURNED}, BUMPS))]
+STANDING.append(([standing("hair"), standing("loops", "Other")], BUMPS))
+particles(TO, [{"objects": o, "meshes": [m], "ops": ops} for o, m in STANDING for ops in ([TO], [TO, TO])])
+GROWN = [{"count": 30, "hair_length": 1.5}, {"count": 12, "hair_step": 8, "display_step": 4, "hair_length": 0.7, "length_random": 0.6}, {"count": 9, "use_hair_bspline": True, "display_step": 3, "brownian_factor": 0.4},
+         {"count": 5, "child_type": "SIMPLE", "child_percent": 6, "hair_length": 1.1}, {"count": 5, "child_type": "SIMPLE", "child_percent": 6, "use_parent_particles": True}, {"count": 8, "child_type": "INTERPOLATED", "child_percent": 4, "clump_factor": 0.5}]
+particles(FROM, [{"meshes": [m], "grow": g} for m in (BUMPS, MOVED_BUMPS) for g in GROWN] + [{"objects": o, "meshes": [m], "ops": [TO, FROM]} for o, m in STANDING])
 merged = {}
 for c in CHECKS:
     key = json.dumps({k: v for k, v in c.items() if k != "cases"})
@@ -448,7 +468,16 @@ CHECKS = list(merged.values())
 
 with open(os.path.join(HERE, "shapes.json"), "w") as f:
     f.write("{\n" + ",\n".join('"%s": %s' % (k, json.dumps(v)) for k, v in SHAPES.items()) + "\n}\n")
-with open(os.path.join(HERE, "parity.json"), "w") as f:
-    f.write('{"port": {"entry": "hair.checks.main"}, "checks": [\n')
-    f.write(",\n".join(json.dumps({k: v for k, v in c.items() if k != "cases"})[:-1] + ', "cases": [\n  ' + ",\n  ".join(json.dumps(x) for x in c["cases"]) + "\n]}" for c in CHECKS))
-    f.write("\n]}\n")
+
+
+def write(folder, entry, checks):
+    with open(os.path.join(HERE, folder, "parity.json"), "w") as f:
+        f.write('{"port": {"entry": "%s"}, "checks": [\n' % entry)
+        f.write(",\n".join(json.dumps({k: v for k, v in c.items() if k != "cases"})[:-1] + ', "cases": [\n  ' + ",\n  ".join(json.dumps(x) for x in c["cases"]) + "\n]}" for c in checks))
+        f.write("\n]}\n")
+
+
+EMPTY = [{"meshes": [m]} for m in (BUMPS, MOVED_BUMPS, ground("Ground", 0.25, uv=False))] + [{"meshes": [BUMPS], "times": 2}]
+write("", "hair.checks.main", CHECKS)
+write("../hair_check", "hair_check.main", [{"name": "curves_empty_hair_add", "feature": "op.object.curves_empty_hair_add", "driver": "./../hair/oracle.py:empty", "tolerance": {"abs": 2e-5, "rel": 2e-5},
+                                            "case": {}, "cases": EMPTY}])

@@ -14,6 +14,7 @@ A shape has sizes, positions, types (one for each curve) and attributes as above
 "even", "thirds" or "none", gets that number everywhere, or true at every second, third or no element.
 """
 import json
+import math
 
 import bpy
 import numpy
@@ -41,6 +42,15 @@ def set_attribute(cu, name, spec):
 def add(spec, shapes):
     shape = shapes[spec["shape"]]
     cu = bpy.data.hair_curves.new(spec["name"])
+    fill(cu, shape, spec)
+    if "surface" in spec:
+        cu.surface = bpy.data.objects[spec["surface"]]
+    if "active_attribute" in spec:
+        cu.attributes.active = cu.attributes[spec["active_attribute"]]
+    return show(spec, cu)
+
+
+def fill(cu, shape, spec):
     cu.add_curves(shape["sizes"])
     cu.position_data.foreach_set("vector", numpy.array(shape["positions"], numpy.float32).ravel())
     for kind in sorted(set(shape.get("types", ()))):
@@ -49,11 +59,6 @@ def add(spec, shapes):
         set_attribute(cu, name, a)
     for key, value in spec.get("data", {}).items():
         setattr(cu, key, value)
-    if "surface" in spec:
-        cu.surface = bpy.data.objects[spec["surface"]]
-    if "active_attribute" in spec:
-        cu.attributes.active = cu.attributes[spec["active_attribute"]]
-    return show(spec, cu)
 
 
 def show(spec, data):
@@ -103,7 +108,10 @@ def everything(w, forget=False):
         for m in ob.modifiers:
             tree = m.node_group
             lines.append("%s has %s: %s, %s, %d links" % (ob.name, m.name, tree.name, " ".join(sorted(n.bl_idname for n in tree.nodes)), len(tree.links)))
-        out[ob.name + " curves"] = state(ob, w, forget)
+        if len(ob.data.curves):
+            out[ob.name + " curves"] = state(ob, w, forget)
+        else:
+            lines.append(ob.name + " is empty")
         out[ob.name + " place"] = items.values([*ob.location, *ob.rotation_euler, *ob.scale], w, 3)
     out["scene"] = items.text(lines)
     return out
@@ -114,6 +122,100 @@ class Plain:
 
     def array(self, values, kind="f32"):
         return numpy.asarray(values, numpy.float32).ravel().tolist()
+
+
+def systems(w):
+    """The particle systems of all objects, with their hairs."""
+    lines, out = [], {}
+    for ob in sorted(bpy.data.objects, key=lambda o: o.name):
+        for m in ob.modifiers:
+            if m.type != "PARTICLE_SYSTEM":
+                continue
+            p, s = m.particle_system, m.particle_system.settings
+            lines.append("%s %s %s %s %s %d %d %d %s" % (ob.name, m.name, p.name, s.name, s.type, s.count, s.display_step, s.hair_step, s.render_type))
+            if not p.is_edited:
+                continue
+            out[p.name + " sizes"] = items.values([len(x.hair_keys) for x in p.particles], w, 1)
+            out[p.name + " keys"] = items.values([v for x in p.particles for k in x.hair_keys for v in (*k.co_local, k.time, k.weight)], w, 5)
+    out["systems"] = items.text(lines)
+    return out
+
+
+def particles(case, w):
+    """Curves to particle hair, or particle hair to curves. "grow" has the settings of a hair system on the first mesh,
+    which is active then."""
+    with open(case["shapes"]) as f:
+        shapes = json.load(f)
+    for spec in case.get("meshes", ()):
+        add_mesh(spec)
+    obs = [add(spec, shapes) for spec in case.get("objects", ())]
+    bpy.ops.object.select_all(action="DESELECT")
+    ground = bpy.data.objects[case["meshes"][0]["name"]]
+    for left in list(bpy.data.particles):
+        bpy.data.particles.remove(left)
+    with drivers.window_override():
+        if "grow" in case:
+            bpy.context.view_layer.objects.active = ground
+            bpy.ops.object.particle_system_add()
+            for key, value in {"type": "HAIR", **case["grow"]}.items():
+                setattr(ground.particle_systems[0].settings, key, value)
+        for ob in obs:
+            ob.select_set(True)
+            bpy.context.view_layer.objects.active = obs[0]
+        for op in case["ops"]:
+            if op.endswith("from_particle_system"):
+                bpy.context.view_layer.objects.active = ground
+            bpy.context.view_layer.update()
+            result = getattr(bpy.ops.curves, op)("EXEC_DEFAULT")
+            if "FINISHED" not in result:
+                raise RuntimeError("the operator answered %s" % sorted(result))
+        bpy.context.view_layer.update()
+        return {"out": {**everything(w), **systems(w)}, "changed": True}
+
+
+def number(v):
+    return " = %d" % math.floor(v * 1000 + 0.5)
+
+
+def shown(v):
+    if isinstance(v, str):
+        return " = " + v
+    if isinstance(v, (bool, int, float)):
+        return number(v)
+    return "" if v is None or isinstance(v, bpy.types.ID) or not hasattr(v, "__len__") else " = " + "".join(number(x) for x in v)
+
+
+def groups():
+    """Every node group, in lines of text."""
+    lines = []
+    for t in bpy.data.node_groups:
+        for x in t.interface.items_tree:
+            if x.item_type == "SOCKET":
+                lines.append("%s %s %s %s%s" % (t.name, "takes" if x.in_out == "INPUT" else "gives", x.identifier, x.name, shown(getattr(x, "default_value", None)) if x.in_out == "INPUT" else ""))
+        for k in t.links:
+            lines.append("%s: %s/%s to %s/%s" % (t.name, k.from_node.name, k.from_socket.identifier, k.to_node.name, k.to_socket.identifier))
+        for n in t.nodes:
+            group = getattr(n, "node_tree", None)
+            lines.append("%s has %s %s%s in %s%s" % (t.name, n.name, n.bl_idname, " " + group.name if group else "", n.parent.name if n.parent else "", ", muted" if n.mute else ""))
+            for x in n.inputs:
+                v = "" if x.is_linked else shown(getattr(x, "default_value", None))
+                if v:
+                    lines.append("%s: %s/%s%s" % (t.name, n.name, x.identifier, v))
+    return sorted(lines)
+
+
+def empty(case, w):
+    """Adds empty hair to a mesh. The node groups that come with it are compared node by node."""
+    for t in list(bpy.data.node_groups):
+        bpy.data.node_groups.remove(t)
+    ground = add_mesh(case["meshes"][0])
+    bpy.ops.object.select_all(action="DESELECT")
+    with drivers.window_override():
+        for _ in range(case.get("times", 1)):
+            bpy.context.view_layer.objects.active = ground
+            bpy.ops.object.curves_empty_hair_add()
+        lines = ["Ground has %s: %s" % (m.name, m.node_group.name) for m in ground.modifiers]
+        return {"out": {"ground": items.text(lines), "groups": items.text(groups()), **everything(w)}, "changed": True}
 
 
 def run(case, w):
