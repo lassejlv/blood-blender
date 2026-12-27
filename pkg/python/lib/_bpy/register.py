@@ -6,7 +6,8 @@ import os
 import sys
 
 from . import ops, schema
-from .rna import Method, PropertyDeferred, Slot, bpy_struct, class_of, struct
+from .native import one, one_of, takes
+from .rna import Method, PropertyDeferred, Slot, bpy_struct, class_of, function, getter, make, struct
 
 #: What can be registered: the identifier that finds it, and whether it has to be there.
 KINDS = ("Operator", "Panel", "Menu", "Header", "UIList", "PropertyGroup", "AddonPreferences", "NodeTree", "Node", "NodeSocket", "NodeTreeInterfaceSocket", "RenderEngine",
@@ -76,7 +77,7 @@ def lift(cls):
     here the properties of the type would hide them."""
     lifted = []
     for name in dir(cls):
-        if not name.startswith("bl_") or name == "bl_rna" or name in cls.__dict__:
+        if not name.startswith("bl_") or name.startswith("bl_rna") or name in cls.__dict__:
             continue
         for c in cls.__mro__:
             v = c.__dict__.get(name, Slot)
@@ -87,6 +88,7 @@ def lift(cls):
     type.__setattr__(cls, "_lifted", lifted)
 
 
+@one("register_class")
 def register_class(cls, /):
     """Register a subclass of a Blender type."""
     registrable(cls, "register_class(...):")
@@ -122,7 +124,7 @@ def register_class(cls, /):
         old = found.get((kind, key))
         if old is not None:
             unregister_class(old)
-    s = schema.define(identifier, base.identifier, label, text)
+    s = schema.define(identifier, base.identifier, *((identifier, "") if kind in ("Operator", "Macro") else (label, text)))
     s.py_class = cls
     type.__setattr__(cls, "bl_rna", s)
     type.__setattr__(cls, "_registered", True)
@@ -136,6 +138,14 @@ def register_class(cls, /):
         schema.forget(identifier)
         raise
     if kind in ("Operator", "Macro"):
+        # What an operator is called with has a type of its own, so that the class only lists what every operator has.
+        of = schema.Struct(identifier, {"n": label, "d": text, "b": "OperatorProperties", "p": []})
+        s.translation_context = "Operator"
+        of.translation_context = getattr(cls, "bl_translation_context", None) if isinstance(getattr(cls, "bl_translation_context", None), str) else "Operator"
+        for name in list(s.own):
+            of.add(s.own.pop(name))
+            type.__delattr__(cls, name)
+        type.__setattr__(cls, "_given", of)
         type.__setattr__(cls, "bl_idname", identifier)
         type.__setattr__(cls, "_call", classmethod(call_macro if kind == "Macro" else call_operator))
         type.__setattr__(cls, "_can", classmethod(can_run))
@@ -149,6 +159,7 @@ def register_class(cls, /):
         cls.register()
 
 
+@one("unregister_class")
 def unregister_class(cls, /):
     """Unload the Python class from blender."""
     registrable(cls, "unregister_class(...):")
@@ -156,7 +167,7 @@ def unregister_class(cls, /):
         s = cls.__dict__.get("bl_rna")
         if s is not None:
             raise ValueError("unregister_class(...): can't unregister a built-in class '%s'" % cls.__name__)
-        raise RuntimeError("unregister_class(...):, missing bl_rna attribute from '%s' instance (may not be registered)" % cls.__name__)
+        raise RuntimeError("unregister_class(...):, missing bl_rna attribute from '%s' instance (may not be registered)" % type(cls).__name__)
     if hasattr(cls, "unregister"):
         cls.unregister()
     s = cls.__dict__["bl_rna"]
@@ -167,6 +178,7 @@ def unregister_class(cls, /):
         del ops.registered[s.identifier]
         type.__delattr__(cls, "_call")
         type.__delattr__(cls, "_can")
+        type.__delattr__(cls, "_given")
     elif "_key" in cls.__dict__:
         found.pop(cls._key, None)
         type.__delattr__(cls, "_key")
@@ -207,26 +219,31 @@ def new_operator(cls, kw):
     own = {k: v for k, v in kw.items()}
     self = object.__new__(cls)
     self._id, self._path = 0, ""
-    self._data = {}
+    given = {}
+    self._data = {"properties": given, "reports": Reports()}
+    props = self.properties
     from .rna import checked
     for k, v in own.items():
-        p = cls.bl_rna.own.get(k)
+        p = cls._given.own.get(k)
         if p is None:
             raise TypeError('%s: keyword "%s" unrecognized' % (PREFIX, k))
         if p.type == "COLLECTION":
-            self._data[k] = [dict(x) for x in v]
+            for x in v:
+                if "name" not in x:
+                    raise TypeError('%s %s.%s error converting a member of a collection from a dicts into an RNA collection, failed with: TypeError: '
+                                    'Converting a Python list to an RNA collection: keyword "name" missing' % (PREFIX, cls._given.identifier, k))
+            given[k] = [dict(x) for x in v]
         elif p.type == "POINTER" and not p.fixed_type.is_id:
-            self._data[k] = dict(v)
+            given[k] = dict(v)
         elif hasattr(p, "items_from"):
             from .properties import assign
-            assign(self, p, v, PREFIX)
+            assign(props, p, v, PREFIX)
         else:
-            v = checked(v, p, PREFIX, cls.bl_rna)
+            v = checked(v, p, PREFIX, cls._given)
             if p.type == "FLOAT":
                 from mathutils._base import single
                 v = single(v) if p.is_array else single([v])[0]
-            self._data[k] = v
-    self._data["reports"] = Reports()
+            given[k] = v
     init = cls.__init__
     if init is not bpy_struct.__init__:
         init(self)
@@ -290,7 +307,7 @@ def invoked_by_name(cls):
 def call_macro(cls, where, undo, kw):
     result = {"CANCELLED"}
     for step in getattr(cls, "_steps", []):
-        result = ops.BPyOpsCallable(ops.upper(step))(where)
+        result = ops.BPyOpFunction(ops.upper(step))(where)
         if "FINISHED" not in result:
             return result
     return result
@@ -301,9 +318,59 @@ def finish_operator():
     cls = class_of(struct("Operator"))
     type.__setattr__(cls, "report", report)
     type.__setattr__(cls, "poll_message_set", classmethod(poll_message_set))
-    type.__setattr__(cls, "has_reports", property(lambda self: bool(self._data.get("reports"))))
-    type.__setattr__(cls, "properties", property(lambda self: self))
     type.__setattr__(cls, "is_repeat", lambda self: False)
+    # The methods in `_bpy_types.py` look the properties up for every attribute, also for those that the look-up needs.
+    for name in ("__getattribute__", "__setattr__", "__delattr__"):
+        type.__setattr__(cls, name, through_properties(name))
+
+
+def through_properties(name):
+    plain = getattr(bpy_struct, name)
+
+    def f(self, attr, *value):
+        given = getattr(type(self), "_given", None) if attr[:1] != "_" else None
+        if given is not None and (attr in given.own or attr == "rna_type"):
+            return getattr(properties_of(self), name)(attr, *value)
+        return plain(self, attr, *value)
+    f.__name__ = name
+    return f
+
+
+@getter("Operator.properties")
+def properties_of(self):
+    given = getattr(type(self), "_given", None)
+    if given is None:
+        return None
+    return make(class_of(given), 0, "", self._data.setdefault("properties", {}))
+
+
+@getter("Operator.has_reports")
+def has_reports(self):
+    return bool(self._data.get("reports"))
+
+
+@getter("Operator.name")
+def operator_name(self):
+    return type(self)._given.name
+
+
+@getter("Operator.bl_description")
+def operator_description(self):
+    return type(self)._given.description
+
+
+_last = {}
+
+
+@function("WindowManager.operator_properties_last")
+def operator_properties_last(self, operator):
+    s = ops.operator_struct(ops.upper(operator))
+    return None if s is None else make(class_of(s), 0, "", _last.setdefault(s.identifier, {}))
+
+
+@getter("Operator.bl_cursor_pending")
+def operator_cursor(self):
+    return ""
 
 
 def poll_message_set(cls, message, *args):
@@ -327,11 +394,12 @@ def user_base():
     return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "blood-blender", "%d.%d" % VERSION[:2])
 
 
+@takes("user_resource", "type", "path create")
 def user_resource(type, path="", create=False):
     """Return a user resource path (normally from the users home directory)."""
     names = {"CONFIG": "config", "SCRIPTS": "scripts", "DATAFILES": "datafiles", "AUTOSAVE": "autosave", "EXTENSIONS": "extensions"}
-    if type not in names:
-        raise ValueError("user_resource: '%s' not found in ('DATAFILES', 'CONFIG', 'SCRIPTS', 'EXTENSIONS')" % type)
+    if type != "AUTOSAVE":
+        one_of(type, ("DATAFILES", "CONFIG", "SCRIPTS", "EXTENSIONS"))
     full = os.environ.get("BLENDER_USER_" + type) or os.path.join(user_base(), names[type])
     if path:
         full = os.path.join(full, path)
@@ -343,11 +411,11 @@ def user_resource(type, path="", create=False):
     return full
 
 
+@takes("system_resource", "type", "path")
 def system_resource(type, path=""):
     base = os.path.dirname(scripts_folder())
     names = {"DATAFILES": "datafiles", "SCRIPTS": "scripts", "PYTHON": "python", "EXTENSIONS": "extensions"}
-    if type not in names:
-        raise ValueError("system_resource: '%s' not found in ('DATAFILES', 'SCRIPTS', 'EXTENSIONS', 'PYTHON')" % type)
+    one_of(type, ("DATAFILES", "SCRIPTS", "EXTENSIONS", "PYTHON"))
     full = os.path.join(base, names[type], path) if path else os.path.join(base, names[type])
     return full if os.path.isdir(full) else ""
 
@@ -357,13 +425,13 @@ def scripts_folder():
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(bpy_extras.__file__))))
 
 
-def resource_path(type, *, major=VERSION[0], minor=VERSION[1]):
+@takes("resource_path", "type", "major minor")
+def resource_path(type, major=VERSION[0], minor=VERSION[1]):
     """Return the base path for storing system files."""
+    one_of(type, ("USER", "LOCAL", "SYSTEM", "SYSTEM_LIBS"))
     if type == "USER":
         return os.path.join(os.path.dirname(user_base()), "%d.%d" % (major, minor))
-    if type in ("LOCAL", "SYSTEM"):
-        return os.path.dirname(scripts_folder()) if type == "LOCAL" else ""
-    raise ValueError("resource_path: '%s' not found in ('USER', 'LOCAL', 'SYSTEM')" % type)
+    return os.path.dirname(scripts_folder()) if type == "LOCAL" else ""
 
 
 def script_paths():
@@ -371,7 +439,8 @@ def script_paths():
     return system_resource("SCRIPTS"), user_resource("SCRIPTS")
 
 
-def blend_paths(*, absolute=False, packed=False, local=False):
+@takes("blend_paths", "", "absolute packed local")
+def blend_paths(absolute=False, packed=False, local=False):
     """Returns a list of paths to external files referenced by the loaded .blend file."""
     from .data import root
     out = []
@@ -386,8 +455,11 @@ def blend_paths(*, absolute=False, packed=False, local=False):
     return out
 
 
+@takes("flip_name", "name", "strip_digits", counted=True)
 def flip_name(name, strip_digits=False):
     """Flip a name between left/right sides, useful for mirroring bone names."""
+    if not isinstance(name, str):
+        raise TypeError("a bytes-like object is required, not '%s'" % type(name).__name__)
     n = len(name)
     if n < 3:
         return name
@@ -424,12 +496,18 @@ def flip_name(name, strip_digits=False):
 ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r", "\a": "\\a", "\b": "\\b", "\f": "\\f"}
 
 
+@one("escape_identifier")
 def escape_identifier(string, /):
     """Simple string escaping function used for animation paths."""
+    if not isinstance(string, str):
+        raise TypeError("expected a string")
     return "".join(ESCAPES.get(c, c) for c in string)
 
 
+@one("unescape_identifier")
 def unescape_identifier(string, /):
+    if not isinstance(string, str):
+        raise TypeError("expected a string")
     out, i = "", 0
     back = {v[1]: k for k, v in ESCAPES.items()}
     while i < len(string):
@@ -489,12 +567,13 @@ class CLICommand:
     __slots__ = ("id", "execute")
 
 
-CLICommand.__name__ = CLICommand.__qualname__ = "bpy_cli_command"
+CLICommand.__name__ = CLICommand.__qualname__ = "PyCapsule"
 
 
+@takes("register_cli_command", "id execute", types={"id": "str"})
 def register_cli_command(id, execute):
     """Register a command, accessible via the (``-c`` / ``--command``) command-line argument."""
-    if not isinstance(id, str) or not id.isidentifier():
+    if not id.isidentifier():
         raise ValueError("The command id is not a valid identifier")
     if not callable(execute):
         raise ValueError("The execute argument must be callable")
@@ -504,13 +583,12 @@ def register_cli_command(id, execute):
     return c
 
 
+@one("unregister_cli_command")
 def unregister_cli_command(handle, /):
     """Unregister a CLI command."""
     if not isinstance(handle, CLICommand):
-        raise TypeError("Expected a cli command, not %s" % type(handle).__name__)
+        raise TypeError("Expected a capsule returned from register_cli_command(...), found a: %s" % type(handle).__name__)
     if commands.get(handle.id) is not handle:
         raise ValueError("The command has already been removed")
     del commands[handle.id]
 
-
-finish_operator()

@@ -54,16 +54,24 @@ class Named(tuple):
         return [(x.identifier, x) for x in self]
 
 
-class EnumPropertyItem:
+class Meta:
+    """What describes types is a struct to scripts too: `_bpy/__init__.py` puts `bpy_struct` in the place of this class."""
+    __slots__ = ("_id", "_path", "_data", "__weakref__")
+    __hash__ = object.__hash__
+
+
+class EnumPropertyItem(Meta):
     __slots__ = ("identifier", "name", "description", "icon", "value")
 
     def __init__(self, item):
         self.identifier, self.name, self.description, self.icon, self.value = item
 
 
-class Property:
+class Property(Meta):
     """One property of a type, as `bl_rna.properties` shows it."""
     kind = "BOOLEAN"
+    #: Limits that depend on the data, and are not the ones that Blender names.
+    slider = None
     is_registered = is_registered_optional = is_runtime = is_library_editable = False
     is_overridable = is_path_output = is_skip_preset = is_skip_save = is_argument_optional = False
     is_path_supports_blend_relative = is_path_supports_templates = is_deprecated = False
@@ -94,7 +102,8 @@ class Property:
         n = raw.get("a", 0)
         if self.type in ("BOOLEAN", "INT", "FLOAT"):
             self.array_length = n
-            self.is_array = n > 0
+            # The length of some depends on the data: `Image.pixels`.
+            self.is_array = n > 0 or "da" in raw
             self.array_dimensions = tuple((raw.get("ad") or [n]) + [0] * 3)[:3] if n else (0, 0, 0)
             v = raw.get("v")
             zero = {"BOOLEAN": False, "INT": 0, "FLOAT": 0.0}[self.type]
@@ -130,7 +139,12 @@ class Property:
                 self._items = Named(EnumPropertyItem(i) for i in self._raw.get("e", ()))
         return self._items
 
-    enum_items_static = enum_items_static_ui = enum_items
+    @property
+    def enum_items_static(self):
+        """The choices that do not depend on the situation."""
+        return Named(EnumPropertyItem(i) for i in self._raw.get("es", self._raw.get("e", ())))
+
+    enum_items_static_ui = enum_items_static
 
     @property
     def fixed_type(self):
@@ -168,7 +182,7 @@ def make_property(raw):
     return p
 
 
-class Function:
+class Function(Meta):
     """A function of a type, as `bl_rna.functions` shows it."""
 
     def __init__(self, raw):
@@ -184,10 +198,10 @@ class Function:
         return '<bpy_struct, Function("%s")>' % self.identifier
 
 
-Function.__module__ = EnumPropertyItem.__module__ = "bpy.types"
+Property.__module__ = Function.__module__ = EnumPropertyItem.__module__ = "bpy.types"
 
 
-class Struct:
+class Struct(Meta):
     """A type, as `bl_rna` shows it."""
     translation_context = "*"
     property_tags = ()
@@ -238,18 +252,15 @@ class Struct:
     def name_property(self):
         return self.find(self.name_id) if self.name_id else None
 
-    def _all(self, what):
-        out = {} if self.base is None else self.base._all(what)
-        out.update(self.load() if what == "p" else self.own_functions)
-        return out
-
     @property
     def properties(self):
-        return Named([RNA_TYPE] + list(self._all("p").values()))
+        """With what the types it is based on have, also where it has a property of the same name."""
+        return Named((list(self.base.properties) if self.base is not None else [RNA_TYPE]) + list(self.load().values()))
 
     @property
     def functions(self):
-        return Named(self._all("f").values())
+        """With what the types it is based on have, also where it has a function of the same name."""
+        return Named((list(self.base.functions) if self.base is not None else []) + list(self.own_functions.values()))
 
     def ancestors(self):
         s = self
@@ -265,7 +276,7 @@ class Struct:
 
 
 Struct.__module__ = "bpy.types"
-RNA_TYPE = make_property({"id": "rna_type", "t": "POINTER", "n": "RNA", "d": "RNA type definition", "f": "Struct", "ro": 1})
+RNA_TYPE = make_property({"id": "rna_type", "t": "POINTER", "n": "RNA", "d": "RNA type definition", "f": "Struct", "ro": 1, "h": 1})
 
 
 def struct(identifier):

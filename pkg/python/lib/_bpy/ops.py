@@ -1,9 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Ports source/blender/python/intern/bpy_operator.cc and bpy_operator_function.cc.
 """Operators: those of the program, and those that scripts register."""
+import json
+import os
+
 from _blood import call
 
 from . import schema
+
+
+def _table(name):
+    with open(os.path.join(os.path.dirname(__file__), name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+#: The operators that Blender builds from others: their names, and their steps with what each is told.
+MACROS = _table("macros.json")
+_flags = _table("options.json")
+#: The options of Blender's operators, by operator, and which of their properties are not saved with a preset.
+OPTIONS = {n: frozenset(k.split()) for k, names in _flags["options"].items() for n in names}
+NOT_SAVED = _flags["not saved"]
 
 CONTEXTS = ("INVOKE_DEFAULT", "INVOKE_REGION_WIN", "INVOKE_REGION_CHANNELS", "INVOKE_REGION_PREVIEW", "INVOKE_AREA", "INVOKE_SCREEN",
             "EXEC_DEFAULT", "EXEC_REGION_WIN", "EXEC_REGION_CHANNELS", "EXEC_REGION_PREVIEW", "EXEC_AREA", "EXEC_SCREEN")
@@ -17,6 +33,8 @@ def known():
     global _known
     if _known is None:
         _known = {upper(n) for n in call("ops.all") if not n.startswith("data.")}
+        # A combined operator is there when all its steps are.
+        _known.update([n for n, m in MACROS.items() if all(step in _known for step, _ in m["steps"])])
     return _known
 
 
@@ -38,7 +56,8 @@ def dir():
 
 
 def struct_names():
-    return dir()
+    """What `bpy.types` has of them: those that scripts registered."""
+    return sorted(registered)
 
 
 UNITS = {"distance": ("DISTANCE", "LENGTH"), "angle": ("ANGLE", "ROTATION"), "translation": ("TRANSLATION", "LENGTH"), "euler": ("EULER", "ROTATION"),
@@ -85,6 +104,11 @@ def raw_property(p):
         lo, hi = (x if y is None else y for x, y in zip((low, big), p["limits"][:2]))
         slo, shi = (x if y is None else y for x, y in zip((lo, hi), p["limits"][2:]))
         r["l"] = [int(x) if kind == "int" else x for x in (lo, hi, slo, shi)] + [1 if kind == "int" else 3.0] + ([3] if kind == "float" else [])
+    if kind == "list" and p["id"].endswith("matrix"):
+        # `pkg/core` has no rows for a matrix that was not given. Blender shows zeros.
+        del r["t"]
+        r.update({"t": "FLOAT", "a": 9, "ad": [3, 3], "st": "MATRIX", "v": [0.0] * 9, "l": [-3.4028234663852886e+38, 3.4028234663852886e+38] * 2 + [3.0, 3]})
+        return r
     if r["t"] in ("POINTER", "COLLECTION"):
         r["f"] = "ID" if kind == "ptr" else "PropertyGroup"
     else:
@@ -98,11 +122,17 @@ def operator_struct(name):
         return None
     cls = registered.get(name)
     if cls is not None:
-        return cls.bl_rna
+        return cls._given
     s = _structs.get(name)
-    if s is None and name in known():
+    if s is None and name in MACROS and name in known():
+        steps = [step for step, _ in MACROS[name]["steps"]]
+        props = [{"id": step, "n": operator_struct(step).name, "d": operator_struct(step).description, "t": "POINTER", "f": step, "ro": 1, "live": 1} for step in steps]
+        s = _structs[name] = schema.define(name, "OperatorProperties", MACROS[name]["name"], MACROS[name]["description"], {"p": props})
+    elif s is None and name in known():
         info = call("ops.info", lower(name))
         s = _structs[name] = schema.define(name, "OperatorProperties", info["name"], info["description"], {"p": [raw_property(p) for p in info["props"]]})
+        for p in s.load().values():
+            p.is_skip_save = p.identifier in NOT_SAVED.get(name, ())
     return s
 
 
@@ -132,6 +162,41 @@ def parse(args, with_undo=True):
 SPECIAL = {}
 
 
+#: What scripts want to hear about an operator: before it, after it, and when it failed.
+EVENTS = {"wm.save_mainfile": ("save_pre", "save_post", "save_post_fail"), "wm.save_as_mainfile": ("save_pre", "save_post", "save_post_fail"),
+          "wm.open_mainfile": ("load_pre", "load_post", "load_post_fail"), "wm.read_homefile": ("load_pre", "load_post", "load_post_fail"),
+          "wm.revert_mainfile": ("load_pre", "load_post", "load_post_fail"), "ed.undo": ("undo_pre", "undo_post", None), "ed.redo": ("redo_pre", "redo_post", None)}
+
+
+def around(name, given):
+    """Calls the handlers for the start of an operator, and answers what to call at its end."""
+    from .app import handlers
+    if name == "render.render":
+        scene = call("scene.current")
+        for n in ("render_init", "render_pre"):
+            handlers._run(n, scene)
+
+        def rendered(ok):
+            for n in (("render_post",) + ("render_write",) * bool(given.get("write_still")) + ("render_complete",) if ok else ("render_cancel",)):
+                handlers._run(n, scene)
+        return rendered
+    if name not in EVENTS:
+        return lambda ok: None
+    before, after, failed = EVENTS[name]
+    path = given.get("filepath") or call("doc.filepath")
+
+    def subject():
+        return call("scene.current") if after in ("undo_post", "redo_post") else path
+    handlers._run(before, subject())
+
+    def done(ok):
+        if ok and before == "load_pre":
+            handlers._forget()
+        if ok or failed:
+            handlers._run(after if ok else failed, subject())
+    return done
+
+
 def forget():
     """Another document is open, or an older state of this one: what Python kept about the last one is wrong."""
     from . import properties as props, rna
@@ -142,12 +207,14 @@ def forget():
 
 
 def undo_push(message="Add an undo step *function may be moved*"):
+    from .data import _File
     call("ops.step", message)
+    _File.stepped = True
     return {"FINISHED"}
 
 
 def read_factory_settings(use_factory_startup_app_template_only=False, app_template="Template", use_empty=False):
-    return BPyOpsCallable("WM_OT_read_homefile")(use_empty=use_empty)
+    return BPyOpFunction("WM_OT_read_homefile")(use_empty=use_empty)
 
 
 def render(**kw):
@@ -172,15 +239,17 @@ def render(**kw):
                 pass
     if cycles is None and "samples" not in kw:
         given["samples"] = scene.eevee.taa_render_samples
-    return BPyOpsCallable("RENDER_OT_render")._run(given)
+    return BPyOpFunction("RENDER_OT_render")._run(given)
 
 
 SPECIAL["ED_OT_undo_push"] = undo_push
+_structs["ED_OT_undo_push"] = schema.define("ED_OT_undo_push", "OperatorProperties", "Undo Push", "Add an undo state (internal use only)", {"p": [
+    {"id": "message", "t": "STRING", "n": "Undo Message", "v": "Add an undo step *function may be moved*"}]})
 SPECIAL["RENDER_OT_render"] = render
 SPECIAL["WM_OT_read_factory_settings"] = read_factory_settings
 
 
-class BPyOpsCallable:
+class BPyOpFunction:
     """A callable operator: `bpy.ops.mesh.primitive_cube_add`."""
     __slots__ = ("_name",)
     __module__ = "builtins"
@@ -196,7 +265,7 @@ class BPyOpsCallable:
             return registered[self._name]._can(where)[0]
         if self._name not in known():
             raise AttributeError('Polling operator "bpy.ops.%s" error, could not be found' % lower(self._name))
-        return call("ops.poll", lower(self._name)) == ""
+        return not refusal(self._name)
 
     def _check(self, where, text):
         if where not in CONTEXTS:
@@ -217,13 +286,25 @@ class BPyOpsCallable:
         self._check(where, "Calling operator \"bpy.ops.%s\" error, expected a string enum in (%s)")
         if cls is not None:
             return cls._call(where, undo, kw)
-        why = call("ops.poll", name)
+        why = refusal(self._name)
         if why:
             raise RuntimeError("Operator bpy.ops.%s.poll() failed, context is incorrect" % name + (": " + why if why else ""))
         given = convert(operator_struct(self._name), kw)
+        if self._name in MACROS:
+            return run_macro(self._name, given)
+        if name in ("object.mode_set", "object.editmode_toggle", "object.mode_set_with_submode"):
+            from .bones import leaving
+            leaving()
+        after = around(name, given)
         status, reports = call("ops.call", name, given)
         if name in ("ed.undo", "ed.redo", "ed.undo_history", "wm.open_mainfile", "wm.read_homefile", "wm.revert_mainfile"):
             forget()
+        if name in ("wm.open_mainfile", "wm.read_homefile", "wm.revert_mainfile"):
+            from . import kept
+            from .data import file_changed
+            kept.clear(bool(given.get("use_empty")))
+            file_changed(name, given)
+        after(status == "FINISHED")
         for level, text in reports:
             print("%s: %s" % (level, text))
         return {status}
@@ -247,8 +328,10 @@ class BPyOpsCallable:
         cls = registered.get(self._name)
         if cls is not None:
             return set(getattr(cls, "bl_options", {"REGISTER"}))
-        if self._name not in known():
+        if operator_struct(self._name) is None:
             raise KeyError('get_bl_options("%s") not found' % self._name)
+        if self._name in OPTIONS:
+            return set(OPTIONS[self._name])
         return {"REGISTER", "UNDO"} if call("ops.info", lower(self._name))["undo"] else {"REGISTER"}
 
     @property
@@ -265,13 +348,36 @@ class BPyOpsCallable:
         return "<function bpy.ops.%s at 0x%x>" % (lower(self._name), id(self))
 
     def __eq__(self, other):
-        return isinstance(other, BPyOpsCallable) and self._name == other._name
+        return isinstance(other, BPyOpFunction) and self._name == other._name
 
     def __hash__(self):
         return hash(self._name)
 
 
+def refusal(name):
+    """Why an operator cannot run now, or nothing."""
+    if name not in MACROS:
+        return call("ops.poll", lower(name))
+    return next((why for why in (refusal(step) for step, _ in MACROS[name]["steps"]) if why), "")
+
+
+def run_macro(name, given):
+    """`wm_macro_exec`: the steps one after the other, until one does not finish."""
+    done = {"CANCELLED"}
+    for step, told in MACROS[name]["steps"]:
+        # Not every setting that Blender turns off for a step is one that this port has.
+        own = operator_struct(step).own
+        result = BPyOpFunction(step)._run({**{k: v for k, v in told.items() if k in own}, **given.get(step, {})})
+        if "FINISHED" not in result:
+            break
+        done = {"FINISHED"}
+    return done
+
+
 PREFIX = "Converting py args to operator properties:"
+
+
+MACRO_STEPS = {step for m in MACROS.values() for step, _ in m["steps"]}
 
 
 def convert(s, kw):
@@ -283,6 +389,11 @@ def convert(s, kw):
         if p is None or p.identifier.startswith("bl_") or p.identifier in ("rna_type", "layout", "name", "properties", "has_reports", "options", "macros"):
             if p is None or p.identifier not in s.own:
                 raise TypeError('%s: keyword "%s" unrecognized' % (PREFIX, k))
+        if p.identifier in MACRO_STEPS:
+            if not isinstance(v, dict):
+                raise TypeError("%s %s.%s expected a %s type, not %s" % (PREFIX, s.identifier, k, k, type(v).__name__))
+            given[k] = convert(p.fixed_type, v)
+            continue
         if p.type == "COLLECTION" or p.type == "POINTER" and p.fixed_type.identifier == "PropertyGroup":
             given[k] = [dict(x) for x in v] if isinstance(v, (list, tuple)) else v
             continue
@@ -297,30 +408,59 @@ def convert(s, kw):
 
 
 def as_string(name, all_args=True):
+    from .rna import class_of, make
     s = operator_struct(name)
-    parts = []
-    for p in s.own.values():
-        if p.identifier.startswith("bl_"):
-            continue
-        v = p.start()
-        if isinstance(v, list):
-            v = tuple(v)
-        parts.append("%s=%s" % (p.identifier, format_value(v)))
-    return "bpy.ops.%s(%s)" % (lower(name), ", ".join(parts))
+    fresh = make(class_of(s), 0, "", {})
+    return "bpy.ops.%s(%s)" % (lower(name), ", ".join("%s=%s" % (p.identifier, value_text(fresh, p)) for p in s.own.values() if not p.identifier.startswith("bl_")))
 
 
-def format_value(v):
-    if isinstance(v, tuple):
-        return "(%s)" % ", ".join(format_value(x) for x in v)
-    return "%g" % v if isinstance(v, float) else repr(v)
+def value_text(obj, p):
+    """`RNA_property_as_string`."""
+    v = getattr(obj, p.identifier)
+    if p.type == "STRING":
+        return '"%s"' % escape(v)
+    if p.type == "ENUM":
+        if p.is_enum_flag:
+            return "{%s}" % ", ".join("'%s'" % i.identifier for i in p.enum_items if i.identifier in v) if v else "set()"
+        return "'%s'" % v if v else "'<UNKNOWN ENUM>'"
+    if p.type == "POINTER":
+        return struct_text(v)
+    if p.type == "COLLECTION":
+        return "[%s]" % ", ".join(struct_text(x) for x in v)
+    return number_text(v)
+
+
+def number_text(v):
+    if isinstance(v, float):
+        return "%g" % v
+    if isinstance(v, (bool, int)):
+        return str(v)
+    v = [number_text(x) for x in v]
+    return "(%s%s)" % (", ".join(v), ", " if len(v) == 1 else "")
+
+
+def struct_text(v):
+    from .rna import class_of
+    if v is None:
+        return "None"
+    if v.bl_rna.is_id:
+        return repr(v)
+    names = [p.identifier for p in v.bl_rna.properties if p.identifier != "rna_type"]
+    if "name" in names[:1] and isinstance(v, class_of(schema.struct("PropertyGroup"))):
+        names.append("name")
+    return "{%s}" % ", ".join('"%s":%s' % (n, value_text(v, v.bl_rna.find(n))) for n in names)
+
+
+def escape(text):
+    return "".join({"\\": "\\\\", '"': '\\"', "\t": "\\t", "\n": "\\n", "\r": "\\r", "\a": "\\a", "\b": "\\b", "\f": "\\f"}.get(c, c) for c in text)
 
 
 def create_function(module, func):
-    return BPyOpsCallable(module.upper() + "_OT_" + func)
+    return BPyOpFunction(module.upper() + "_OT_" + func)
 
 
 def poll(name, context="EXEC_DEFAULT"):
-    return BPyOpsCallable(upper(name)).poll(context)
+    return BPyOpFunction(upper(name)).poll(context)
 
 
 def macro_define(cls, operator):

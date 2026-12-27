@@ -24,6 +24,7 @@ def prop(p):
         d['f']=p.fixed_type.identifier
         if p.srna: d['s']=p.srna.identifier
     else:
+        if getattr(p,'is_array',False) and not p.array_length: d['da']=1
         if getattr(p,'array_length',0): d['a']=p.array_length; dims=[x for x in p.array_dimensions if x]; d['ad']=dims if len(dims)>1 else None
         try: d['v']=val(p.default_array) if getattr(p,'is_array',False) else val(p.default)
         except Exception: pass
@@ -31,10 +32,12 @@ def prop(p):
     if p.type=='STRING' and p.length_max: d['m']=p.length_max
     if p.type=='ENUM':
         d['e']=[[i.identifier,i.name,i.description,i.icon,i.value] for i in p.enum_items]
+        fixed=[[i.identifier,i.name,i.description,i.icon,i.value] for i in p.enum_items_static]
+        if fixed!=d['e']: d['es']=fixed
         if p.is_enum_flag: d['fl']=1; d['v']=sorted(p.default_flag)
     for k,a in (('h','is_hidden'),('r','is_required'),('o','is_output'),('an','is_animatable'),('nn','is_never_none')):
         if getattr(p,a,False): d[k]=1
-    return {k:v for k,v in d.items() if v is not None and v!=''}
+    return {k:v for k,v in d.items() if v is not None and (v!='' or k=='st')}
 out={}
 for n in dir(bpy.types):
     t=getattr(bpy.types,n,None); 
@@ -43,8 +46,9 @@ for n in dir(bpy.types):
     if '_OT_' in n or '_MT_' in n or '_PT_' in n or '_UL_' in n or '_HT_' in n: continue
     if t.__module__ not in ('bpy.types','bpy_types','_bpy_types'): continue
     base=b.base
-    own=[p for p in b.properties if not base or p.identifier not in base.properties]
-    fb=set(f.identifier for f in base.functions) if base else set()
+    above={p.as_pointer() for p in base.properties} if base else set()
+    own=[p for p in b.properties if p.as_pointer() not in above]
+    fb={f.as_pointer() for f in base.functions} if base else set()
     d={'n':b.name,'d':b.description}
     if base: d['b']=base.identifier
     if b.nested: d['ne']=b.nested.identifier
@@ -53,7 +57,7 @@ for n in dir(bpy.types):
     d['p']=[prop(p) for p in own if p.identifier!='rna_type' and not p.is_runtime]
     fs=[]
     for f in b.functions:
-        if f.identifier in fb: continue
+        if f.as_pointer() in fb: continue
         g={'id':f.identifier,'d':f.description,'p':[prop(q) for q in f.parameters]}
         if f.use_self is False: g['c']=1
         if f.is_registered: g['reg']=1

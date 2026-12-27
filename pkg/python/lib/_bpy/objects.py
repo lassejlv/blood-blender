@@ -17,6 +17,11 @@ TYPES = {"Mesh": "MESH", "Light": "LIGHT", "Camera": "CAMERA", "Armature": "ARMA
          "GreasePencil": "GREASEPENCIL", "TextCurve": "FONT", "SurfaceCurve": "SURFACE", "Curve": "CURVE"}
 
 
+@getter("Object.is_instancer")
+def is_instancer(self):
+    return self.instance_type != "NONE"
+
+
 @getter("Object.type")
 def object_type(self):
     data = call("doc.get", self._id, "data")
@@ -369,7 +374,7 @@ def renamer(self, value):
         self._path = owner + quoted(new)
 
 
-for _n in ("Modifier.name", "Constraint.name", "Node.name", "VertexGroup.name", "Bone.name", "BoneCollection.name", "TimelineMarker.name"):
+for _n in ("Modifier.name", "Constraint.name", "Node.name", "VertexGroup.name", "TimelineMarker.name"):
     setter(_n)(renamer)
 
 
@@ -461,17 +466,6 @@ def to_mesh_clear(self):
 def update_from_editmode(self):
     from . import bmesh_link
     return bmesh_link.flush(self)
-
-
-@function("Object.convert_space")
-def convert_space(self, pose_bone=None, matrix=None, from_space="WORLD", to_space="WORLD"):
-    m = _matrix.Matrix() if matrix is None else _matrix.make([matrix[r * 4 + c] for c in range(4) for r in range(4)], 4, 4)
-    world = self.matrix_world
-    if from_space == "LOCAL":
-        m = (world @ self.matrix_local.inverted_safe()) @ m
-    if to_space == "LOCAL":
-        m = self.matrix_local @ world.inverted_safe() @ m
-    return m
 
 
 def surface(self, depsgraph):
@@ -670,7 +664,8 @@ def remove_layer(self, layer):
 def layer_update(self):
     from .app import handlers
     handlers._run("depsgraph_update_pre", call("scene.current"))
-    call("scene.update")
+    from .drivers import update
+    update()
     handlers._run("depsgraph_update_post", call("scene.current"))
 
 
@@ -790,7 +785,8 @@ def graph_layer(self):
 
 @function("Depsgraph.update")
 def graph_update(self):
-    call("scene.update")
+    from .drivers import update
+    update()
 
 
 @function("Depsgraph.id_eval_get")
@@ -804,7 +800,7 @@ def id_type_updated(self, id_type):
 
 
 def visible_objects(self=None):
-    return [o.evaluated_get(None) for o, _, visible, _ in call("scene.visibility") if visible]
+    return [make(type(o), o._id | EVALUATED, "") for o, _, visible, _ in call("scene.visibility") if visible]
 
 
 sources["Depsgraph.objects"] = CollectionSource(lambda s: len(visible_objects()), lambda s, i: visible_objects()[i], lambda s: [o.name for o in visible_objects()])
@@ -812,17 +808,91 @@ sources["Depsgraph.ids"] = sources["Depsgraph.objects"]
 sources["Depsgraph.updates"] = CollectionSource(lambda s: 0, lambda s, i: None)
 
 
-def instance(i):
-    ob = visible_objects()[i]
-    return make(class_of(struct("DepsgraphObjectInstance")), 0, "", {
-        "object": ob, "instance_object": None, "parent": None, "is_instance": False, "show_self": True, "show_particles": True,
-        "matrix_world": matrix_world(ob), "random_id": 0, "persistent_id": [2147483647] * 8, "orco": [0.0] * 3, "uv": [0.0] * 2})
+def hash_two(x, y):
+    """BLI_hash_int_2d"""
+    a = b = c = 0xdeadbeef + (2 << 2) + 13
+    a, b = a + x & 0xffffffff, b + y & 0xffffffff
+
+    def turn(v, k):
+        return (v << k | v >> 32 - k) & 0xffffffff
+    c = (c ^ b) - turn(b, 14) & 0xffffffff
+    a = (a ^ c) - turn(c, 11) & 0xffffffff
+    b = (b ^ a) - turn(a, 25) & 0xffffffff
+    c = (c ^ b) - turn(b, 16) & 0xffffffff
+    a = (a ^ c) - turn(c, 4) & 0xffffffff
+    b = (b ^ a) - turn(a, 14) & 0xffffffff
+    return (c ^ b) - turn(b, 24) & 0xffffffff
 
 
-sources["Depsgraph.object_instances"] = CollectionSource(lambda s: len(visible_objects()), lambda s, i: instance(i))
+def hash_text(text):
+    """BLI_hash_string, where a byte above 127 counts as negative."""
+    h = 0
+    for c in text.encode():
+        h = h * 37 + (c - 256 if c > 127 else c) & 0xffffffff
+    return h
+
+
+NO_ID = 0x7fffffff
+
+
+def instances(graph):
+    """What `DEG_iterator_objects_next` goes through: every visible object, and after it what it copies."""
+    out = []
+    for ob in visible_objects():
+        if not ob.is_instancer or ob.show_instancer_for_viewport:
+            out.append({"object": ob, "instance_object": None, "parent": None, "is_instance": False, "matrix_world": matrix_world(ob),
+                        "random_id": 0, "persistent_id": [0] * 8})
+        if not ob.is_instancer:
+            continue
+        root = hash_two(hash_text(ob.name), 0)
+        for copy, world, ids in call("scene.instances", ob._id & ~EVALUATED):
+            shown = make(type(ob), copy._id | EVALUATED, "")
+            h = hash_text(shown.name)
+            for i in ids:
+                h = hash_two(h, i)
+            h ^= root
+            out.append({"object": shown, "instance_object": shown, "parent": ob, "is_instance": True, "matrix_world": world,
+                        "random_id": h - (1 << 32) if h >> 31 else h, "persistent_id": (ids + [NO_ID] * 8)[:8]})
+    return out
+
+
+def count_instances(graph):
+    graph._data["instances"] = instances(graph)
+    return len(graph._data["instances"])
+
+
+def instance(graph, i):
+    if "instances" not in graph._data:
+        count_instances(graph)
+    return make(class_of(struct("DepsgraphObjectInstance")), 0, "", dict(
+        graph._data["instances"][i], show_self=True, show_particles=True, orco=[0.0] * 3, uv=[0.0] * 2))
+
+
+sources["Depsgraph.object_instances"] = CollectionSource(count_instances, instance)
 
 
 # Lights and cameras
+
+@function("Camera.view_frame")
+def view_frame(self, scene=None):
+    """BKE_camera_view_frame"""
+    x, y = 1.0, 1.0
+    if scene is not None:
+        r = scene.render
+        w, h = r.resolution_x * r.pixel_aspect_x, r.resolution_y * r.pixel_aspect_y
+        fit = self.sensor_fit
+        if fit == "AUTO":
+            fit = "HORIZONTAL" if w >= h else "VERTICAL"
+        x, y = (1.0, h / w) if fit == "HORIZONTAL" else (w / h, 1.0)
+    if self.type == "ORTHO":
+        size, depth = 0.5 * self.ortho_scale, -1.0
+    else:
+        size = 0.5
+        depth = size * self.lens / (-0.5 * (self.sensor_height if self.sensor_fit == "VERTICAL" else self.sensor_width))
+    a, b = self.shift_x * size * 2.0, self.shift_y * size * 2.0
+    from mathutils import Vector
+    return tuple(Vector((a + i * size * x, b + j * size * y, depth)) for i, j in ((1, 1), (1, -1), (-1, -1), (-1, 1)))
+
 
 @getter("Camera.angle", "Camera.angle_x")
 def camera_angle(self):
@@ -846,11 +916,6 @@ def set_camera_angle(self, v):
 def set_camera_angle_y(self, v):
     from math import tan
     self.lens = self.sensor_height / 2.0 / tan(v / 2.0)
-
-
-@function("Object.shape_key_add", "Object.shape_key_remove")
-def shape_keys(self, *args):
-    raise NotImplementedError("shape keys are not in this port of Blender yet")
 
 
 def _parent_inverse():

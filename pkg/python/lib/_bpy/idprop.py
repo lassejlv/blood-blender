@@ -182,6 +182,9 @@ class Group(_Part):
     def name(self):
         """The name of this Group."""
         if not self._path:
+            from .rna import is_operator
+            if is_operator(self._owner.bl_rna):
+                return "system_properties" if self._owner._bag() else "wmOperatorProperties"
             return "user_properties" if self._owner._bag() else ""
         return self._path[-1] if isinstance(self._path[-1], str) else ""
 

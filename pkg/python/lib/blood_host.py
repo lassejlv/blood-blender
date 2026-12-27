@@ -23,6 +23,8 @@ def start():
         bpy.utils._sys_path_ensure_append(path)
     if importlib.util.find_spec("cycles"):
         addon_utils.enable("cycles", persistent=True, refresh_handled=True)
+    from _bpy import keymaps
+    keymaps.READY = True
 
 
 def job_script(folder, path, text, argv, capture):

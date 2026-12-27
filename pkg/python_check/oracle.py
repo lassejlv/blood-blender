@@ -5,6 +5,7 @@ SETUP    code that runs once, before the questions
 CASES    the questions for each member of the module: lines of code, the last part after a `;` is the question
 ALL      the questions for a module without members
 FRESH    whether SETUP runs before each question, for those that change what it made
+STORY    whether the questions of a member follow one another: SETUP runs before the first, and names carry over
 
 An answer is what the question gives, or the exception it raises. Its numbers are compared as numbers and everything
 else as text."""
@@ -67,15 +68,23 @@ def ask(question, env, numbers):
 
 def run(case, w):
     checks = load(case["file"])
+    if getattr(checks, "CLEAN", False):
+        # Many cases share a process, and one must not find what another left behind.
+        import bpy
+        bpy.ops.wm.read_factory_settings(use_empty=True)
     base = {"__name__": "check"}
     exec(getattr(checks, "SETUP", ""), base)
     member = case.get("members")
     text, numbers = [], []
+    story = getattr(checks, "STORY", False)
+    if story:
+        base = {"__name__": "check"}
+        exec(checks.SETUP, base)
     for line in (checks.CASES[member] if member else checks.ALL).strip().split("\n"):
         own = []
         if getattr(checks, "FRESH", False):
             base = {"__name__": "check"}
             exec(checks.SETUP, base)
-        text.append("%s = %s" % (line.strip(), ask(line, dict(base), own)))
+        text.append("%s = %s" % (line.strip(), ask(line, base if story else dict(base), own)))
         numbers += own
     return {"text": items.text(text), "numbers": items.values(numbers or [1.0], w, kind="f64")}

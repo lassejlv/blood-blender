@@ -24,6 +24,8 @@ functions = {}
 classes = {}
 #: Classes of `_bpy_types.py`, which add methods to the ones made here.
 external = {}
+#: What else a class needs once it is made: functions by the name of the type.
+prepared = {}
 
 
 def getter(*names):
@@ -178,6 +180,8 @@ class BoundFunction:
             else:
                 values.append(p.start())
                 continue
+            if isinstance(v, bpy_struct):
+                alive(v)
             values.append(checked(v, p, "%s(): error with %s \"%s\" - " % (name, "argument %d," % (i + 1) if i < len(args) else "keyword argument", p.identifier), FUNCTION))
         if kw:
             raise TypeError("%s(): was called with invalid keyword argument(s) (%s), expected (%s)" % (
@@ -203,7 +207,9 @@ class bpy_struct:
             self = object.__new__(cls)
             self._id, self._path, self._data = args[0]._id, args[0]._path, args[0]._data
             return self
-        if args or cls.__module__ == "bpy.types":
+        if len(args) == 1 and cls is not bpy_struct or args and not isinstance(args[0], bpy_struct) and len(args) == 1:
+            raise TypeError("bpy_struct.__new__(struct): struct type '%s' is not a subtype of bpy_struct" % type(args[0]).__name__)
+        if args or cls is bpy_struct or cls.__module__ in ("bpy.types", "_bpy_types", "bpy_types"):
             raise TypeError("bpy_struct.__new__(struct): expected a single argument")
         self = object.__new__(cls)
         self._id, self._path, self._data = 0, "", {}
@@ -247,25 +253,35 @@ class bpy_struct:
         return "<bpy_struct, %s%s at 0x%012x>" % (s.identifier, "" if name is None else '("%s")' % name, self.as_pointer())
 
     def __repr__(self):
-        if self.bl_rna.identifier == "WindowManager":
-            return "bpy.data.window_managers['WinMan']"
+        if self._path.startswith("@"):
+            from .kept import text
+            return text(self)
+        if self.bl_rna.identifier in ("KeyConfig", "KeyMap", "KeyMapItem"):
+            return "bpy.data.window_managers['WinMan']...%s" % self.bl_rna.identifier
+        if self._data is not None and is_operator(self.bl_rna):
+            return "bpy.data.window_managers['WinMan']...%s" % self.bl_rna.identifier
         if not self._id:
             return str(self)
         try:
             alive(self)
         except ReferenceError:
             return str(self)
+        if self._path.startswith("shape_keys"):
+            from .keys import text
+            return text(self)
         block = block_of(self._id)
         if block.is_embedded_data:
             from .data import embedded
             text = repr(embedded()[self._id]) + ".node_tree"
-            return text + "." + self._path if self._path else text
+            return text + "." + self._path if self._path and self.bl_rna.identifier != "FCurve" else text
         text = "bpy.data.%s[%r]" % (plural_of(self._id), block.name)
+        if self.bl_rna.identifier in ("Keyframe", "KeyingSetPath", "TimelineMarker", "Driver", "DriverVariable", "DriverTarget") or self._path.startswith("animation_data.drivers"):
+            return text + "..." + self.bl_rna.identifier
         if self.bl_rna.identifier == "NodeLink":
             return text
         if self._path and self.bl_rna.pathless:
             return text + "..." + self.bl_rna.identifier
-        return text + "." + self._path if self._path else text
+        return text + "." + public_path(self) if self._path else text
 
     # Custom properties.
 
@@ -274,7 +290,7 @@ class bpy_struct:
         if self._data is not None:
             if is_group(self.bl_rna):
                 from .properties import as_custom
-                return {k: as_custom(self, self.bl_rna.find(k), v) for k, v in self._data.items()}
+                return {k: as_custom(self, self.bl_rna.find(k), v) for k, v in self._data.items() if v != []}
             return self._data.get("custom", {})
         if not supports_custom(self.bl_rna):
             raise TypeError("this type doesn't support IDProperties")
@@ -339,15 +355,20 @@ class bpy_struct:
     def __iter__(self):
         raise TypeError("'%s' object is not iterable" % type(self).__name__)
 
+    def _custom(self, name):
+        if not supports_custom(self.bl_rna):
+            raise TypeError("bpy_struct.%s(): this type doesn't support IDProperties" % name)
+        return self.id_properties_ensure()
+
     def keys(self):
         """Returns the keys of this objects custom properties."""
-        return self.id_properties_ensure().keys()
+        return self._custom("keys").keys()
 
     def values(self):
-        return self.id_properties_ensure().values()
+        return self._custom("values").values()
 
     def items(self):
-        return self.id_properties_ensure().items()
+        return self._custom("items").items()
 
     def get(self, key, default=None, /):
         if not isinstance(key, str):
@@ -477,6 +498,14 @@ class bpy_struct:
     @property
     def id_data(self):
         """The ID data-block this data belongs to."""
+        if self._path.startswith("shape_keys"):
+            return make(class_of(struct("Key")), self._id, "shape_keys")
+        if self._data is not None and is_operator(self.bl_rna):
+            from .context import window_manager
+            return window_manager()
+        if self._path.startswith("@"):
+            from .kept import owner
+            return owner(self)
         return block_of(self._id) if self._id else None
 
     @property
@@ -488,9 +517,11 @@ class bpy_struct:
         return None
 
     def __dir__(self):
-        out = set(object.__dir__(self))
+        out = set(getattr(self, "__dict__", ()))
+        out.update(vars(type(self)))
+        out.update(f.identifier for f in self.bl_rna.functions if not f.is_registered)
         out.update(p.identifier for p in self.bl_rna.properties)
-        return sorted(n for n in out if not n in ("_id", "_path", "_data", "_bag", "_store", "_property", "_context"))
+        return sorted(out - OURS)
 
 
 bpy_struct.bl_rna = None
@@ -554,7 +585,7 @@ def alive(obj):
     if obj._data is None and obj._id:
         if not call("doc.has", obj._id):
             raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__)
-        if obj._path and "[" in obj._path and ".at[" not in obj._path and obj._path.partition("[")[0] not in VIRTUAL:
+        if obj._path and "[" in obj._path and ".at[" not in obj._path and not obj._path.startswith('animation_data.drivers["') and obj._path.partition("[")[0].partition(".")[0] not in VIRTUAL:
             try:
                 call("doc.len", obj._id, obj._path)
             except (AttributeError, IndexError):
@@ -562,7 +593,7 @@ def alive(obj):
 
 
 #: Lists that the property system stores as columns of numbers.
-VIRTUAL = {"vertices", "edges", "loops", "polygons", "uv_layers", "attributes", "vertex_colors", "loop_triangles", "color_attributes"}
+VIRTUAL = {"vertices", "edges", "loops", "polygons", "uv_layers", "attributes", "vertex_colors", "loop_triangles", "color_attributes", "shape_keys", "layers", "slots"}
 
 
 def name_of(obj):
@@ -600,14 +631,22 @@ def socket_type(n, path):
     return "NodeSocket"
 
 
+#: What only this port has on a class.
+OURS = {"_call", "_can", "_given", "_lifted", "_registered", "_key"}
+
+
+def is_operator(s):
+    return any(a.identifier in ("OperatorProperties", "Operator") for a in s.ancestors())
+
+
 def is_group(s):
     """Whether custom and registered properties are in one place, as in a PropertyGroup."""
-    return any(a.identifier in ("PropertyGroup", "OperatorProperties", "Operator") for a in s.ancestors())
+    return any(a.identifier in ("PropertyGroup", "OperatorProperties") for a in s.ancestors())
 
 
 def supports_custom(s):
     for a in s.ancestors():
-        if a.identifier in ("ID", "PropertyGroup", "Bone", "PoseBone", "EditBone", "Node", "NodeSocket", "Strip", "BoneCollection", "ViewLayer", "OperatorProperties", "Operator", "NodesModifier", "TimelineMarker", "AddonPreferences", "AssetMetaData"):
+        if a.identifier in ("ID", "PropertyGroup", "Bone", "PoseBone", "EditBone", "Node", "NodeSocket", "Strip", "BoneCollection", "ViewLayer", "OperatorProperties", "NodesModifier", "TimelineMarker", "AddonPreferences", "AssetMetaData"):
             return True
     return False
 
@@ -622,12 +661,17 @@ def extra(obj):
 
 
 def public_path(obj):
+    if obj._path.startswith("shape_keys"):
+        from .keys import inner
+        return inner(obj)
     f = PUBLIC.get(obj.bl_rna.identifier)
     return f(obj) if f else obj._path
 
 
 #: Types whose path in Blender is not the one in pkg/core.
 PUBLIC = {}
+#: Types that the property system of pkg/core does not know.
+UNSTORED = set()
 
 
 # Classes
@@ -643,8 +687,8 @@ def class_of(s):
     cls = external.get(name)
     if cls is None:
         base = class_of(s.base) if s.base is not None else bpy_struct
-        meta = bpy_struct_meta_idprop if s.base is None and (s.is_id or name in ("PropertyGroup", "ViewLayer", "NodeTree")) else type(base)
-        cls = meta(name, (base,), {"__slots__": (), "__module__": "bpy.types", "__doc__": s.description})
+        meta = bpy_struct_meta_idprop if s.base is None and (s.is_id or name in ("PropertyGroup", "ViewLayer", "NodeTree", "View3DShading")) else type(base)
+        cls = meta(name, (base,), {"__slots__": (), "__module__": "bpy.types"})
     install(cls, s)
     classes[name] = cls
     return cls
@@ -659,6 +703,8 @@ def install(cls, s):
     for f in s.own_functions.values():
         if not f.is_registered:
             type.__setattr__(cls, f.identifier, Method(f, s))
+    if s.identifier in prepared:
+        prepared[s.identifier](cls)
 
 
 # Reading
@@ -686,7 +732,7 @@ def get(obj, prop):
                 if isinstance(v, list):
                     data[name] = v
         if kind == "POINTER":
-            return make(class_of(prop.fixed_type), obj._id, step(obj._path, name), v) if isinstance(v, dict) else v
+            return make(typed(prop, v), obj._id, step(obj._path, name), v) if isinstance(v, dict) else v
         return to_python(obj, prop, v)
     path = step(obj._path, name)
     if kind == "COLLECTION":
@@ -694,6 +740,8 @@ def get(obj, prop):
             raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__)
         return bpy_prop_collection(obj, prop)
     try:
+        if obj.bl_rna.identifier in UNSTORED:
+            raise AttributeError(path)
         v = call("doc.get", obj._id, path)
     except (IndexError, ReferenceError):
         raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__) from None
@@ -712,6 +760,11 @@ def get(obj, prop):
             return v
         return from_path(obj._id, path, prop.fixed_type)
     return to_python(obj, prop, v)
+
+
+def typed(prop, v):
+    """The class for plain data: its own type when it has one, such as the kind of a space."""
+    return class_of(struct(v["rna:type"]) if type(v) is dict and "rna:type" in v else prop.fixed_type)
 
 
 #: What scripts gave to properties that this port does not have, by data-block and path.
@@ -881,7 +934,7 @@ def type_name(v):
 
 
 def clamp(values, prop):
-    lo, hi = prop.hard_min, prop.hard_max
+    lo, hi = prop.slider or (prop.hard_min, prop.hard_max)
     if prop.type == "INT":
         return [min(max(x, lo), hi) for x in values]
     if lo > -FLT_MAX or hi < FLT_MAX:
@@ -1000,6 +1053,9 @@ def checked(value, prop, prefix, owner):
         return value
     if kind == "ENUM":
         names = [i.identifier for i in prop.enum_items]
+        if names == ["DEFAULT"] and isinstance(value, str):
+            # A list that depends on what it is asked for. The function itself looks at the value.
+            return value
         if prop.identifier == "engine" and owner.identifier == "RenderSettings":
             names += [e for e in engines() if e not in names]
         if prop.is_enum_flag:
@@ -1053,12 +1109,21 @@ def store(obj, prop, v, write=None):
     if obj._data is not None:
         if isinstance(obj._data, Unported) and (flat(v) != flat(prop.start()) if isinstance(v, list) else v != prop.start()):
             tell(obj._data.name + "." + name)
+        if obj._path.startswith("@") and "." not in obj._path and (name == "name" or name == "type" and obj.bl_rna.base.identifier == "Texture"):
+            from . import kept
+            (kept.rename if name == "name" else kept.retype)(obj, v)
+            return
+        if prop.type == "FLOAT" and obj._path.startswith("@"):
+            # Blender keeps them with single precision.
+            v = single(v) if isinstance(v, list) else single([v])[0]
         obj._data[name] = v
         return
     if prop.type == "FLOAT" and prop.is_array and prop.subtype == "MATRIX" and prop.array_length in (9, 16):
         k = 3 if prop.array_length == 9 else 4
         v = [v[i:i + k] for i in range(0, k * k, k)]
     try:
+        if obj.bl_rna.identifier in UNSTORED:
+            raise AttributeError(name)
         call("doc.set", obj._id, step(obj._path, name), v)
     except IndexError:
         raise ReferenceError("StructRNA of type %s has been removed" % type(obj).__name__) from None
@@ -1255,7 +1320,7 @@ class bpy_prop_collection:
         """The item at a place that exists."""
         if self._items is not None:
             v = self._items[i]
-            return make(class_of(self._prop.fixed_type), self._obj._id, "%s[%d]" % (self._path(), i), v) if type(v) is dict else v
+            return make(typed(self._prop, v), self._obj._id, "%s[%d]" % (self._path(), i), v) if type(v) is dict else v
         source = self._source()
         if source is not None:
             return source.item(self._obj, i)
@@ -1296,7 +1361,7 @@ class bpy_prop_collection:
 
     def __getitem__(self, key):
         if isinstance(key, str):
-            i = self.find(key)
+            i = bpy_prop_collection.find(self, key)
             if i < 0:
                 if self._prop.fixed_type.name_property is None:
                     raise TypeError("bpy_prop_collection[key]: %s.%s does not support string lookups" % (self._obj.bl_rna.identifier, self._prop.identifier))
@@ -1330,8 +1395,7 @@ class bpy_prop_collection:
         raise TypeError("del bpy_prop_collection[key]: not supported")
 
     def __iter__(self):
-        for i in range(len(self)):
-            yield self._at(i)
+        return iter([self._at(i) for i in range(len(self))])
 
     def __contains__(self, key):
         if isinstance(key, tuple):
@@ -1342,7 +1406,7 @@ class bpy_prop_collection:
                 return False
         if not isinstance(key, str):
             raise TypeError("bpy_prop_collection.__contains__: expected a string or a tuple of strings")
-        return self.find(key) >= 0
+        return bpy_prop_collection.find(self, key) >= 0
 
     def __getattr__(self, name):
         raise AttributeError('bpy_prop_collection: attribute "%s" not found' % name)
@@ -1379,7 +1443,7 @@ class bpy_prop_collection:
             return self[key] if key in self else default
         if not isinstance(key, str):
             raise KeyError("bpy_prop_collection.get(key, ...): key must be a string or tuple, not %s" % type_name(key))
-        i = self.find(key)
+        i = bpy_prop_collection.find(self, key)
         return default if i < 0 else self._at(i)
 
     def foreach_get(self, attr, seq, /):
@@ -1388,7 +1452,8 @@ class bpy_prop_collection:
         fill_flat(seq, values, "foreach_get")
 
     def _item_property(self, attr, name):
-        p = self._prop.fixed_type.find(attr)
+        source = self._source() if self._items is None else None
+        p = (getattr(source, "item_type", None) or self._prop.fixed_type).find(attr)
         if p is None or p.type in ("STRING", "POINTER", "COLLECTION") or p.type == "ENUM" and False:
             raise AttributeError("%s(..) '%s.%s[...]' elements have no attribute '%s'" % (
                 name, self._obj.bl_rna.identifier, self._prop.identifier, attr) if p is None else
@@ -1435,7 +1500,7 @@ class bpy_prop_collection:
             setattr(self._at(i), attr, v)
 
     def __repr__(self):
-        if self._prop.is_runtime and self._obj._id:
+        if self._obj._id:
             return "%r.%s" % (self._obj, self._prop.identifier)
         return str(self)
 
@@ -1456,6 +1521,8 @@ class bpy_prop_collection:
 
     @property
     def bl_rna(self):
+        if self._prop.srna is None:
+            raise AttributeError('bpy_prop_collection: attribute "bl_rna" not found')
         return self._prop.srna
 
     def path_from_id(self):

@@ -3,50 +3,72 @@
 """`bpy.msgbus`: calls a function when a property changes."""
 import types
 
+from .native import one, takes
+
 module = types.ModuleType("bpy.msgbus")
 _subscribers = []
 _waiting = []
 
 
-def _key(key):
-    """What a subscription is about: a type or an object, and a property of it or any."""
+def _key(key, name):
+    """What a subscription is about: a type or an object, and a property of it or any. Anything else is about nothing."""
     from .rna import bpy_struct, bpy_prop_array, bpy_prop_collection
     if isinstance(key, (bpy_prop_array, bpy_prop_collection)):
         return key._obj, key._prop.identifier
     if isinstance(key, bpy_struct):
         return key, None
-    if isinstance(key, type) and getattr(key, "bl_rna", None) is not None:
-        return key.bl_rna.identifier, None
-    if isinstance(key, tuple):
+    if hasattr(key, "_obj") and hasattr(key, "_prop"):
+        return key._obj, key._prop.identifier
+    if isinstance(key, type):
+        return _kind(key, name), None
+    if type(key) is tuple:
         if len(key) != 2:
-            raise ValueError("Expected a pair (type, property_id), got a tuple of length %d" % len(key))
-        cls, name = key
-        if not isinstance(cls, type) or getattr(cls, "bl_rna", None) is None:
-            raise TypeError("subscribe_rna, missing bl_rna attribute from '%s' instance (may not be registered)" % type(cls).__name__)
-        if not isinstance(name, str):
-            raise ValueError("Expected the 2nd item in the tuple to be a string, not %s" % type(name).__name__)
-        if cls.bl_rna.find(name) is None:
-            raise TypeError("Property %s.%s not found" % (cls.bl_rna.identifier, name))
-        return cls.bl_rna.identifier, name
-    raise ValueError("Expected an a property or (type, property_id) pair, not %s" % type(key).__name__)
+            raise ValueError("%s: Expected a pair (type, property_id)" % name)
+        kind = _kind(key[0], name)
+        if type(key[1]) is not str:
+            raise TypeError("%s: expected property to be a string" % name)
+        if key[0].bl_rna.find(key[1]) is None:
+            raise TypeError("%s: struct %s does not contain property %s" % (name, kind, key[1]))
+        return kind, key[1]
+    return "", None
 
 
-def subscribe_rna(*, key, owner, args, notify, options=set()):
+def _kind(cls, name):
+    s = getattr(cls, "bl_rna", None)
+    if s is None:
+        raise RuntimeError("%s, missing bl_rna attribute from '%s' instance (may not be registered)" % (name, type(cls).__name__))
+    return s.identifier
+
+
+def subscribe_rna(*args, **kw):
     """Register a message bus subscription."""
-    bad = set(options) - {"PERSISTENT"}
-    if bad:
-        raise ValueError("subscribe_rna: '%s' not found in ('PERSISTENT')" % bad.pop())
-    where = _key(key)
-    if not isinstance(args, tuple):
-        raise TypeError("args must be a tuple, not %s" % type(args).__name__)
-    if not callable(notify):
-        raise TypeError("notify expects a callable, found %s" % type(notify).__name__)
-    _subscribers.append((where, owner, args, notify))
+    if args:
+        raise TypeError("subscribe_rna: only keyword arguments are supported")
+    _subscribe(**kw)
 
 
-def publish_rna(*, key):
+@takes("subscribe_rna", "key owner args notify", "options", {"args": "tuple", "options": "set"})
+def _subscribe(key, owner, args, notify, options=frozenset()):
+    import types as t
+    for o in options:
+        if o != "PERSISTENT":
+            raise ValueError("subscribe_rna: '%s' not found in ('PERSISTENT')" % o)
+    where = _key(key, "subscribe_rna")
+    if not isinstance(notify, t.FunctionType):
+        raise TypeError("notify expects a function, found %s" % type(notify).__name__)
+    _subscribers.append((where, owner, args, notify, "PERSISTENT" in options))
+
+
+def publish_rna(*args, **kw):
     """Notify subscribers of changes to this property."""
-    _tell(*_key(key))
+    if args:
+        raise TypeError("publish_rna: only keyword arguments are supported")
+    _publish(**kw)
+
+
+@takes("publish_rna", "key")
+def _publish(key):
+    _tell(*_key(key, "publish_rna"))
 
 
 def _tell(obj, name):
@@ -71,6 +93,7 @@ def deliver():
                 traceback.print_exc()
 
 
+@one("msgbus.clear_by_owner")
 def clear_by_owner(owner, /):
     """Clear all subscribers using this owner."""
     _subscribers[:] = [s for s in _subscribers if s[1] is not owner]

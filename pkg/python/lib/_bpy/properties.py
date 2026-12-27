@@ -214,6 +214,10 @@ def build(identifier, d, owner=""):
             raise TypeError("%s(...) expected an RNA type derived from %.200s" % (f, "ID or PropertyGroup" if kind == "POINTER" else "PropertyGroup") if isinstance(t, type) and s is not None else
                             "%s(...): expected an RNA type, failed with: %s, missing bl_rna attribute from '%.200s' instance (may not be registered)" % (f, f + "(...)", type(t).__name__))
         raw["f"] = s.identifier
+        if kind == "POINTER" and not s.is_id:
+            # A group is part of its owner: it is there from the start, and is not replaced.
+            raw["ro"] = 1
+            raw.pop("an", None)
     p = schema.make_property(raw)
     p.is_runtime = True
     p.is_skip_save = "SKIP_SAVE" in options
@@ -229,7 +233,7 @@ def build(identifier, d, owner=""):
     p.on = {k: kw[k] for k in ("get", "set", "update", "poll", "get_transform", "set_transform", "search") if kw.get(k) is not None}
     if kind == "ENUM" and callable(kw["items"]):
         p.items_from = kw["items"]
-    p.is_readonly = "get" in p.on and "set" not in p.on
+    p.is_readonly = "ro" in raw or "get" in p.on and "set" not in p.on
     if p.name == "" and "name" not in kw:
         p.name = identifier
     return p
